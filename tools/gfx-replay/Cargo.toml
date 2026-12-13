@@ -1,0 +1,22 @@
+[package]
+name = "gfx-replay"
+description = "Replays a front-end recording (SOR_GFX_RECORD) through sor-gfx, the native VU1 stage and the PC renderer, away from the game"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+sor-gfx = { path = "../../crates/sor-gfx" }
+sor-gs = { path = "../../crates/sor-gs" }
+sor-render = { path = "../../crates/sor-render" }
+sor-mod = { path = "../../crates/sor-mod" }
+sor-vu1 = { path = "../../crates/sor-vu1" }
+vu1-dis = { path = "../vu1-dis" }
+sor-platform.workspace = true
+ruzstd = "0.9"
+png = "0.18"
+
+[lints]
+workspace = true

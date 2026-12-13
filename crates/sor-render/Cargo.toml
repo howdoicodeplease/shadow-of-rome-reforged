@@ -1,0 +1,28 @@
+[package]
+name = "sor-render"
+description = "GPU renderer: draws sor-gs command lists with wgpu (D3D12/Vulkan/Metal), at any internal resolution"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+sor-native = { workspace = true, features = ["gpu", "rt"] }
+sor-rt-token = { path = "../sor-rt-token" }
+sor-gs = { path = "../sor-gs", default-features = false }
+wgpu = "31"
+rhi-vk = { path = "../rhi-vk", features = ["wgpu"] }
+sor-native-rhi = { path = "../sor-native-rhi" }
+bytemuck = { version = "1", features = ["derive"] }
+pollster = "0.4"
+ab_glyph = "0.2"
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+naga = { version = "31", features = ["wgsl-in"] }
+
+[target.'cfg(windows)'.dependencies]
+rhi-dx12 = { path = "../rhi-dx12", features = ["wgpu"] }

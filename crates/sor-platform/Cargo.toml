@@ -1,0 +1,19 @@
+[package]
+name = "sor-platform"
+description = "Rust replacements for the PS2 Sony libraries the game calls (HLE seam)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+filmcraft-mpeg2v = { version = "0.9", default-features = false }
+
+
+
+[dev-dependencies]
+ee-oracle = { path = "../../tools/ee-oracle" }
+
+[lints]
+workspace = true

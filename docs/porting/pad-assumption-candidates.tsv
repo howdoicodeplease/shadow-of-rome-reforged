@@ -1,0 +1,632 @@
+address	function	statement
+0x12c830	classPAD::input_data	key_ck = mPad_work_virtual[pad_id].Data.On
+0x12c830	classPAD::input_data	key_ck = mPad_work_virtual[pad_id].Data.Trg
+0x12c830	classPAD::input_data	key_ck = mPad_work_virtual[pad_id].Data.Rep
+0x12c830	classPAD::input_data	key_ck = mPad_work_virtual[pad_id].Custom.On
+0x12c830	classPAD::input_data	key_ck = mPad_work_virtual[pad_id].Custom.Trg
+0x12c830	classPAD::input_data	key_ck = mPad_work_virtual[pad_id].Custom.Rep
+0x12d000	classPAD::vib_set_small	vib_list_set__8classPADFP12PAD_VIB_LISTUcUcUs(this, (*PAD_VIB_LIST)(p + 6), 1, 1, a2)
+0x12d070	classPAD::vib_set_large	vib_list_set__8classPADFP12PAD_VIB_LISTUcUcUs(this, (*PAD_VIB_LIST)(p + 70), a2, a3, a4)
+0x12d270	classPAD::custom_read	(in_trg & input)
+0x12d270	classPAD::custom_read	out_trg |= output
+0x12d270	classPAD::custom_read	pCustom->Trg = out_trg
+0x12d270	classPAD::custom_read	pCustom->Rep = out_rep
+0x12d320	classPAD::repeat_read	(trg & mask)
+0x12d320	classPAD::repeat_read	pRepeat->Timer[i]--
+0x12d320	classPAD::repeat_read	(pRepeat->Timer[i] == 0)
+0x12d320	classPAD::repeat_read	pRepeat->Timer[i] = pRepeat->Next
+0x12d320	classPAD::repeat_read	pRepeat->Timer[i] = pRepeat->Start
+0x12d320	classPAD::repeat_read	pData->Rep = rep
+0x140b60	classGAME_TASK::pl_weapon_backup	pl_weapon_backup_sub(&DAT_004be200.slots[pl->mPad_no], pl)
+0x141110	classGAME_TASK::sub_task_exec_check	(trg & 0x40000000)
+0x141110	classGAME_TASK::sub_task_exec_check	(trg & 64)
+0x14a530	classPLAYER::fps_ctrl	analog_cross_get((*classPAD)&DAT_004bc400, mPad_no, 1, &analog_x, &analog_y, 64)
+0x14a530	classPLAYER::fps_ctrl	analog_x = -analog_x
+0x14a530	classPLAYER::fps_ctrl	analog_y = -analog_y
+0x14a530	classPLAYER::fps_ctrl	mb2 = ((mb2 - ((i16)(project * analog_x) / 3)) & 0xfff)
+0x14b090	classPLAYER::core_move	pad_data_copy(&DAT_004bc400, &mPad_data, &mPad_custom, mPad_no)
+0x14b090	classPLAYER::core_move	pad_data_clear(&DAT_004bc400, &mPad_data, &mPad_custom)
+0x14b090	classPLAYER::core_move	Pl_analog_data_get(this, 0, 10.0f, mModel.mPos)
+0x14b090	classPLAYER::core_move	mCom_attack_ctrl_on_c = mPad_custom.On
+0x14b090	classPLAYER::core_move	mCom_attack_ctrl_trg_c = mPad_custom.Trg
+0x14b090	classPLAYER::core_move	(mPad_custom.Trg & 0x10000)
+0x14b090	classPLAYER::core_move	(mPad_custom.Trg & 0x100000)
+0x14c540	classPLAYER::core_init	mLife_max = DAT_004be34a[(mPad_no * 68)]
+0x14c540	classPLAYER::core_init	mLife = DAT_004be348[(mPad_no * 68)]
+0x14c540	classPLAYER::core_init	mVital_max = DAT_004be34e[(mPad_no * 68)]
+0x14c540	classPLAYER::core_init	mVital = DAT_004be34c[(mPad_no * 68)]
+0x14c540	classPLAYER::core_init	mCarry_flag = DAT_004be350[(mPad_no * 136)]
+0x14c540	classPLAYER::core_init	mTorch_flag = DAT_004be351[(mPad_no * 136)]
+0x14c540	classPLAYER::core_init	mMuteki_flag = DAT_004be352[(mPad_no * 136)]
+0x14c540	classPLAYER::core_init	mArrow_flag = DAT_004be353[(mPad_no * 136)]
+0x14c540	classPLAYER::core_init	DAT_004be3b4[(mPad_no * 68)] = DAT_004be55a
+0x14c540	classPLAYER::core_init	DAT_004be3b6[(mPad_no * 68)] = 0
+0x14c540	classPLAYER::core_init	DAT_004be3ba[(mPad_no * 68)] = 0xffff
+0x159240	Pl_pad_input_check	(pPl->mStick_len > 2.0f)
+0x159240	Pl_pad_input_check	(((Dir_diff_get(pPl->mStick_dir, pPl->mStick_dir_old) < 0) ? -Dir_diff_get(pPl->mStick_dir, pPl->mStick_dir_old) : Dir_diff_get(pPl->mStick_dir, pPl->mStick_dir_old)) > 0x200)
+0x159240	Pl_pad_input_check	(pPl->mPad_trg & 0x1000)
+0x159240	Pl_pad_input_check	(pPl->mPad_trg & 0x4000)
+0x159240	Pl_pad_input_check	(pPl->mPad_trg & 0x2000)
+0x159240	Pl_pad_input_check	(pPl->mPad_trg & 0x8000)
+0x159310	Pl_analog_data_get	analog_rad_dist_get(&DAT_004bc400, (*PAD_DATA)pPl->mPad_data, pPl->mPad_no, lr_flg, &pInput->mRad, &pInput->mDist, dankai)
+0x159da0	Pl_wait_param_set	(pPl->mPad & 0x10000)
+0x159da0	Pl_wait_param_set	(!(pPl->mPad & 0x400000) || (pCarry && (pCarry->mAttr & 0x800000000000)))
+0x159da0	Pl_wait_param_set	(pPl->mPad & 0x800000)
+0x15a460	Pl_damage_result_check	set_common_vib(&DAT_004b1ba4, pPl->mPad_no, 2, 1)
+0x15a460	Pl_damage_result_check	set_common_vib(&DAT_004b1ba4, pPl->mPad_no, 2, 3)
+0x15a460	Pl_damage_result_check	set_common_vib(&DAT_004b1ba4, pPl->mPad_no, 2, 5)
+0x15a460	Pl_damage_result_check	set_common_vib(&DAT_004b1ba4, pPl->mPad_no, 2, 7)
+0x15c580	Pl_attack_result_check	set_common_vib(&DAT_004b1ba4, pPl->mPad_no, 0, (i8)pPl->mCom_attack_vib_level)
+0x15c580	Pl_attack_result_check	set_common_vib(&DAT_004b1ba4, pPl->mPad_no, 3, (i8)pPl->mCom_attack_vib_level)
+0x15ccd0	Pl_attack_ck_cmd_drop	(((pPl->mPad_on & 0x2000000) && pWep_rh) && (pWep_rh->mAttr & 0x100000000))
+0x15ccd0	Pl_attack_ck_cmd_drop	(pPl->mPad_on & 0x4000000)
+0x15ccd0	Pl_attack_ck_cmd_drop	((((pPl->mPad_on & 0x8000000) && pWep_hd) && (pWep_hd->mAttr & 0x100000000)) && !pPl->mCarry_flag)
+0x15ce10	Pl_attack_ck_cmd_appeal	pad = (mode ? pPl->mPad_on : pPl->mPad_trg)
+0x15ce10	Pl_attack_ck_cmd_appeal	((pad & 0x60000) == 0x60000)
+0x15d2c0	Pl_attack_ck_cmd_hold	((pPl->mPad_trg & 0x20000) && pList = DAT_004e69e8)
+0x15d2c0	Pl_attack_ck_cmd_hold	(pPl->mPad_trg & 0x40000)
+0x15dca0	Pl_attack_ck_cmd_item	((pPl->mPad_trg & 0x20000) && pWep_rh)
+0x15dca0	Pl_attack_ck_cmd_item	((pPl->mPad_trg & 0x40000) && pWep_lh)
+0x15e7a0	Pl_quickturn_ck	(((!(pPl->mPad_on & 0x10000) && (pPl->mStick_len > 2.0f)) && !pPl->m4ca) && ((((pPl->mDir - pPl->mStick_dir) - 0x700) & 0xfff) < 0x200))
+0x15e920	Pl_stepwalk_ck__FP11classPLAYER	((pPl->mPad_on & 0x10000) == 0)
+0x15e920	Pl_stepwalk_ck__FP11classPLAYER	((pPl->mPad_on & 0x400000) == 0)
+0x15ea60	Pl_guard_ck__FP11classPLAYER	((pPl->mPad_on & 0x1000000) == 0)
+0x15eaf0	Pl_lockon_ck__FP11classPLAYER	((pPl->mPad_on & 0x10000) == 0)
+0x15eaf0	Pl_lockon_ck__FP11classPLAYER	((pPl->mPad_on & 0x400000) == 0)
+0x15eb70	Pl_run_ck__FP11classPLAYER	(pPl->mPad_on & 0xc00000)
+0x15fdf0	Pl_crouch_walk_ck	(pPl->mPad & 0x800000)
+0x160130	Pl_walk_ck__FP11classPLAYER	((pPl->mInput_move.Spd > 2.0f) && ((pPl->mInput_move.Spd <= 9.0f) || (pPl->mPad_on & 0x400000)))
+0x161180	Pl_move_search_body	(pPl->mPad & 0x800000)
+0x1619f0	Pl_move_guard_reaction	set_common_vib(&DAT_004b1ba4, pPl->m6c2, 1, 4)
+0x161bc0	Pl_move_attack	(pPl->mPad_on & 0x10000)
+0x161bc0	Pl_move_attack	(!(pPl->mPad_on & 0x400000) || (pWep && (pWep->mWep_attr & 0x800000000000)))
+0x161cb0	Pl_move_throw	(pPl->mPad & 0x10000000)
+0x161cb0	Pl_move_throw	(pPl->mPad & 0x20000000)
+0x161cb0	Pl_move_throw	analog_cross_get(&DAT_004bc400, pPl->mPad_no, 0, &analog_x, &analog_y, 64)
+0x161cb0	Pl_move_throw	analog_x = -analog_x
+0x161cb0	Pl_move_throw	analog_y = -analog_y
+0x161cb0	Pl_move_throw	(((pPl->mThrow_camera_dir_x = ((pPl->mThrow_camera_dir_x - ((i16)(project * analog_y) / 4)) & 0xfff) + 0x280) & 0xfff) > 0x400)
+0x161cb0	Pl_move_throw	pPl->mDir_y = ((pPl->mDir_y - ((i16)(project * analog_x) / 3)) & 0xfff)
+0x161cb0	Pl_move_throw	(pad & 0x10000)
+0x161cb0	Pl_move_throw	(!(pad & 0x400000) || (pCarry && (pCarry->mAttr & 0x800000000000)))
+0x161cb0	Pl_move_throw	(pPl->mPad & 0x100000)
+0x161cb0	Pl_move_throw	(pPl->mPad & 0x800000)
+0x162b40	Pl_move_ladder	data = (pPl->mStick_y - 128)
+0x163b80	Pl_move_stepwalk	d0 = (((pPl->mDir_y - pPl->mStick_dir) & 0xfff) >> 10)
+0x163b80	Pl_move_stepwalk	pPl->m7b6 = ((i16)(i32)(651.8986f * pPl->mStick_rad) & 0xfff)
+0x163b80	Pl_move_stepwalk	rate0 = ((float)((pPl->mDir_y - pPl->mStick_dir) & 0xfff) / 1024.0f)
+0x163b80	Pl_move_stepwalk	rate0 = ((float)(0x800 - ((pPl->mDir_y - pPl->mStick_dir) & 0xfff)) / 1024.0f)
+0x163b80	Pl_move_stepwalk	rate0 = ((float)(((pPl->mDir_y - pPl->mStick_dir) & 0xfff) - 0x800) / 1024.0f)
+0x163b80	Pl_move_stepwalk	rate0 = ((float)(0x1000 - ((pPl->mDir_y - pPl->mStick_dir) & 0xfff)) / 1024.0f)
+0x163fc0	Pl_move_step	d0 = (((pPl->mDir_y - pPl->mStick_dir) & 0xfff) >> 10)
+0x163fc0	Pl_move_step	pPl->m7b6 = ((i16)(i32)(651.8986f * pPl->mStick_rad) & 0xfff)
+0x163fc0	Pl_move_step	rate0 = ((float)((pPl->mDir_y - pPl->mStick_dir) & 0xfff) / 1024.0f)
+0x163fc0	Pl_move_step	rate0 = ((float)(0x800 - ((pPl->mDir_y - pPl->mStick_dir) & 0xfff)) / 1024.0f)
+0x163fc0	Pl_move_step	rate0 = ((float)(((pPl->mDir_y - pPl->mStick_dir) & 0xfff) - 0x800) / 1024.0f)
+0x163fc0	Pl_move_step	rate0 = ((float)(0x1000 - ((pPl->mDir_y - pPl->mStick_dir) & 0xfff)) / 1024.0f)
+0x164990	Pl_move_burn_extinguish	(pPl->mPad_trg & 0x60000)
+0x164990	Pl_move_burn_extinguish	(pPl->mBurn && (pPl->mPad_trg & 0x60000))
+0x164990	Pl_move_burn_extinguish	(pPl->mPad_on & 0x1000000)
+0x164ec0	Pl_move_crouch_move	(pad & 0x10000)
+0x164ec0	Pl_move_crouch_move	(!(pad & 0x400000) || (pCarry && (pCarry->mAttr & 0x800000000000)))
+0x1650f0	Pl_move_crouch_stepwalk	d0 = (((pPl->mDir_y - pPl->mStick_dir) & 0xfff) >> 10)
+0x1650f0	Pl_move_crouch_stepwalk	rate0 = ((float)((pPl->mDir_y - pPl->mStick_dir) & 0xfff) / 1024.0f)
+0x1650f0	Pl_move_crouch_stepwalk	rate0 = ((float)(0x800 - ((pPl->mDir_y - pPl->mStick_dir) & 0xfff)) / 1024.0f)
+0x1650f0	Pl_move_crouch_stepwalk	rate0 = ((float)(((pPl->mDir_y - pPl->mStick_dir) & 0xfff) - 0x800) / 1024.0f)
+0x1650f0	Pl_move_crouch_stepwalk	rate0 = ((float)(0x1000 - ((pPl->mDir_y - pPl->mStick_dir) & 0xfff)) / 1024.0f)
+0x165530	Pl_move_crouch_walk	Dir_move(&pPl->mDir_y, pPl->mStick_dir, 64)
+0x165530	Pl_move_crouch_walk	Dir_move(&pPl->mDir_y, pPl->mStick_dir, (((Dir_diff_get(pPl->mDir_y, pPl->mStick_dir) / 64) < 0) ? -(Dir_diff_get(pPl->mDir_y, pPl->mStick_dir) / 64) : (Dir_diff_get(pPl->mDir_y, pPl->mStick_dir) / 64)))
+0x165740	Pl_move_crouch	(pad & 0x10000)
+0x165740	Pl_move_crouch	(!(pad & 0x400000) || (pCarry && (pCarry->mAttr & 0x800000000000)))
+0x165da0	Pl_check_cancel_common	((pPl->mPad_on & 0x10000) == 0)
+0x165da0	Pl_check_cancel_common	(pPl->mPad_on & 0xc00000)
+0x165da0	Pl_check_cancel_common	((pPl->mPad_on & 0x400000) == 0)
+0x165da0	Pl_check_cancel_common	(((!(pPl->mPad_on & 0x10000) && (pPl->mInput_move.Spd > 2.0f)) && !pPl->m4ca) && ((((pPl->mDir - pPl->mInput_move.Dir_y) - 0x700) & 0xfff) < 0x200))
+0x165da0	Pl_check_cancel_common	((pPl->mPad_on & 0x1000000) == 0)
+0x165da0	Pl_check_cancel_common	(!(pPl->mPad_on & 0x10000) && (pPl->mInput_move.Spd > 2.0f))
+0x165da0	Pl_check_cancel_common	(pPl->mPad_on & 0x800000)
+0x167090	Pl_check_quickturn	(pPl->mPad_on & 0x100000)
+0x167090	Pl_check_quickturn	((pPl->mPad_on & 0x10000) == 0)
+0x167090	Pl_check_quickturn	((pPl->mPad_on & 0x400000) == 0)
+0x167090	Pl_check_quickturn	(pPl->mPad_on & 0x800000)
+0x167670	Pl_check_turn	(pPl->mPad_on & 0x100000)
+0x167670	Pl_check_turn	((pPl->mPad_on & 0x10000) == 0)
+0x167670	Pl_check_turn	((pPl->mPad_on & 0x400000) == 0)
+0x167670	Pl_check_turn	((pPl->mPad_on & 0x1000000) == 0)
+0x167670	Pl_check_turn	(pPl->mPad_on & 0x800000)
+0x167cd0	Pl_check_stepwalk	((pPl->mPad_on & 0x10000) == 0)
+0x167cd0	Pl_check_stepwalk	(pPl->mPad_on & 0xc00000)
+0x167cd0	Pl_check_stepwalk	(pPl->mPad_on & 0x100000)
+0x167cd0	Pl_check_stepwalk	((pPl->mPad_on & 0x400000) == 0)
+0x167cd0	Pl_check_stepwalk	((pPl->mPad_on & 0x1000000) == 0)
+0x167cd0	Pl_check_stepwalk	(pPlayer->mPad_on & 0x800000)
+0x168480	Pl_check_step	((pPl->mPad_on & 0x10000) == 0)
+0x168480	Pl_check_step	(pPl->mPad_on & 0xc00000)
+0x1687e0	Pl_check_lockon	((pPl->mPad_on & 0x10000) == 0)
+0x1687e0	Pl_check_lockon	(pPl->mPad_on & 0xc00000)
+0x1687e0	Pl_check_lockon	(pPl->mPad_on & 0x100000)
+0x1687e0	Pl_check_lockon	((pPl->mPad_on & 0x400000) == 0)
+0x1687e0	Pl_check_lockon	((pPl->mPad_on & 0x1000000) == 0)
+0x1687e0	Pl_check_lockon	(pPl->mPad_on & 0x800000)
+0x168df0	Pl_check_run	(pPl->mPad_on & 0x100000)
+0x168df0	Pl_check_run	((pPl->mPad_on & 0x10000) == 0)
+0x168df0	Pl_check_run	((pPl->mPad_on & 0x400000) == 0)
+0x168df0	Pl_check_run	(((!(pPl->mPad_on & 0x10000) && (pPl->mInput_move.Spd > 2.0f)) && !pPl->m4ca) && ((((pPl->mDir - pPl->mInput_move.Dir_y) - 0x700) & 0xfff) < 0x200))
+0x168df0	Pl_check_run	((pPl->mPad_on & 0x1000000) == 0)
+0x168df0	Pl_check_run	(!(pPl->mPad_on & 0x10000) && (pPl->mInput_move.Spd > 2.0f))
+0x169390	Pl_check_burn_run	return ((pPl->mTrg & 0x60000) != 0)
+0x169530	Pl_check_burn	return ((pPl->mTrg & 0x60000) != 0)
+0x169920	Pl_check_crouch_stepwalk	(pPl->mPad_on & 0x100000)
+0x169920	Pl_check_crouch_stepwalk	((pPl->mPad_on & 0x1000000) == 0)
+0x169920	Pl_check_crouch_stepwalk	((pPl->mPad_on & 0x10000) == 0)
+0x169920	Pl_check_crouch_stepwalk	(pPlayer->mPad_on & 0x800000)
+0x169da0	Pl_check_crouch_walk	(pPl->mPad_on & 0x100000)
+0x169da0	Pl_check_crouch_walk	((pPl->mPad_on & 0x1000000) == 0)
+0x169da0	Pl_check_crouch_walk	(pPlayer->mPad_on & 0x800000)
+0x169da0	Pl_check_crouch_walk	((pPl->mPad_on & 0x10000) == 0)
+0x169da0	Pl_check_crouch_walk	(pPl->mPad_on & 0x10000)
+0x16a500	Pl_check_crouch	(pPl->mPad_on & 0x100000)
+0x16a500	Pl_check_crouch	((pPl->mPad_on & 0x1000000) == 0)
+0x16a500	Pl_check_crouch	(pPlayer->mPad_on & 0x800000)
+0x16a500	Pl_check_crouch	((pPl->mPad_on & 0x10000) == 0)
+0x16a500	Pl_check_crouch	(pPl->mPad_on & 0x10000)
+0x16ac70	Pl_check_walk	(pPl->mPad_on & 0x100000)
+0x16ac70	Pl_check_walk	((pPl->mPad_on & 0x10000) == 0)
+0x16ac70	Pl_check_walk	(pPl->mStick_len <= 2.0f)
+0x16ac70	Pl_check_walk	((pPl->mPad_on & 0x400000) == 0)
+0x16ac70	Pl_check_walk	(!(pPl->mPad_on & 0x10000) && (pPl->mStick_len > 2.0f))
+0x16ac70	Pl_check_walk	((((pPl->mDir - pPl->mStick_dir) - 0x900) & 0xfff) < 0x300)
+0x16ac70	Pl_check_walk	(((!(pPl->mPad_on & 0x10000) && (pPl->mStick_len > 2.0f)) && !pPl->m4ca) && ((((pPl->mDir - pPl->mStick_dir) - 0x700) & 0xfff) < 0x200))
+0x16ac70	Pl_check_walk	(pPl->mPad_on & 0x800000)
+0x16ac70	Pl_check_walk	((pPl->mPad_on & 0x1000000) == 0)
+0x16b420	Pl_check_wait	(pPl->mPad_on & 0x100000)
+0x16b420	Pl_check_wait	((pPl->mPad_on & 0x10000) == 0)
+0x16b420	Pl_check_wait	((pPl->mPad_on & 0x400000) == 0)
+0x16b420	Pl_check_wait	(((!(pPl->mPad_on & 0x10000) && (pPl->mInput_move.Spd > 2.0f)) && !pPl->m4ca) && ((((pPl->mDir - pPl->mInput_move.Dir_y) - 0x700) & 0xfff) < 0x200))
+0x16b420	Pl_check_wait	((pPl->mPad_on & 0x1000000) == 0)
+0x16b420	Pl_check_wait	(!(pPl->mPad_on & 0x10000) && (pPl->mInput_move.Spd > 2.0f))
+0x16b420	Pl_check_wait	(pPl->mPad_on & 0x800000)
+0x16cda0	Pl00_attack_ck	((pPl->mPad_trg & 0x20000) && (!pWep_rb || (pWep_rb->mWep_attr & 0x1000000)))
+0x16cda0	Pl00_attack_ck	(((pPl->mPad_trg & 0x40000) && (pPl->mArrow_flag == 3)) && (!pWep_lh || (pWep_lh->mWep_attr & 0x1000000)))
+0x16cda0	Pl00_attack_ck	((pPl->mPad_trg & 0x20000) && (flag == 16))
+0x16cda0	Pl00_attack_ck	((pPl->mPad_trg & 0x40000) && (flag == 32))
+0x16cda0	Pl00_attack_ck	(((pPl->mPad_trg & 0x80000) && pWep_rh) && (flag == 16))
+0x16d3b0	pl00_move_pull_lever	Com_attack_lever_pull(p)
+0x175dc0	classLOCKON_MAN::lockon_check_manual	analog_cross_get(&DAT_004bc400, pObj0->mPad_no, 1, &analog_x, &analog_y, 64)
+0x175dc0	classLOCKON_MAN::lockon_check_manual	((((analog_x < 0) ? -analog_x : analog_x) < 31) && (((analog_y < 0) ? -analog_y : analog_y) < 31))
+0x175dc0	classLOCKON_MAN::lockon_check_manual	ang1 = ((DAT_004c8b62 + Dir_get(0.0f, 0.0f, (float)analog_x, (float)analog_y)) - (i16)ang2)
+0x19af70	em00_damage_set	pFree->com_free.lever_release_req = 0
+0x19af70	em00_damage_set	(pFree->com_free.lever_damage_cnt < 2)
+0x19af70	em00_damage_set	pFree->com_free.lever_damage_cnt++
+0x19af70	em00_damage_set	pFree->com_free.lever_release_req = 1
+0x19af70	em00_damage_set	pEm->mCounter_guard_trg_count = ((DAT_004ec270 = ((((DAT_004ec270 << 1) + (DAT_004ec270 >> 31)) + 1) ^ 0x873ca9e5) % 3) + 2)
+0x19af70	em00_damage_set	pFree->com_free.lever_damage_cnt = 0
+0x1a1880	Em00_init	pEm->mCounter_guard_trg_count = 3
+0x1a1880	Em00_init	pEm->mCounter_guard_trg_count = 2
+0x1a1a80	classWEAPON::scr_hit_efc_set	set_common_vib(&DAT_004b1ba4, DAT_004e6e60->m6c2, 5, 7)
+0x1a44d0	classWEAPON::weapon_move_fall	set_common_vib(&DAT_004b1ba4, DAT_004e6e60->m6c2, 5, 7)
+0x1aa950	em01_damage_com_damage	(pEm->m66c && Human_down_attack_trg_check(pEm))
+0x1aaac0	Em01_damage_set	pFree->com_free.lever_release_req = 0
+0x1aaac0	Em01_damage_set	((!pFree->com_free.lever_damage_cnt && arm_enable_check(pEm, 0)) && arm_enable_check(pEm, 1))
+0x1aaac0	Em01_damage_set	pFree->com_free.lever_damage_cnt = 1
+0x1aaac0	Em01_damage_set	pFree->com_free.lever_release_req = 1
+0x1aaac0	Em01_damage_set	pFree->com_free.lever_damage_cnt = 0
+0x1ade50	Em01_action_lever_pull	Em01_lever_check_pos_get(vec, pEm, pObj)
+0x1ade50	Em01_action_lever_pull	pFree->pRel = Em0f_lever_rel_get((*classOBJ_MODEL)pEm->mpTarget)
+0x1b04a0	om02_set_ready_check	trg = DAT_004bd318
+0x1b04a0	om02_set_ready_check	(trg & 0x200000)
+0x1b1500	om02_move04	trg = DAT_004bd318
+0x1b1500	om02_move04	(pAhp_trg = act_atr_check(&DAT_004e8080, 0, 1, 1, pOm->mKind) != 0)
+0x1b1500	om02_move04	((trg & 0x200000) || (trg & 0xa0000))
+0x1b29d0	om05_gate_wait	set_common_vib(&DAT_004b1ba4, 0, 5, 1)
+0x1b29d0	om05_gate_wait	vib_size = 4
+0x1b29d0	om05_gate_wait	vib_size = 6
+0x1b29d0	om05_gate_wait	vib_size = 2
+0x1b29d0	om05_gate_wait	(vib_size >= 6)
+0x1b29d0	om05_gate_wait	set_common_vib(&DAT_004b1ba4, 0, 5, vib_size)
+0x1c6720	Com_damage_spear_spit	set_common_vib(&DAT_004b1ba4, pHold_char->m6c2, 4, 7)
+0x1cc8f0	om00_move	vib_size = 7
+0x1cc8f0	om00_move	vib_size = 2
+0x1cc8f0	om00_move	set_common_vib(DAT_004b1ba4, 0, 5, vib_size)
+0x1d8730	Om_explode_move	sys_timer_trg = (DAT_004ecd34 & 31)
+0x1d8730	Om_explode_move	(sys_timer_trg == 0)
+0x1d9650	classVIBRATION::set_common_vib	(vib_type > 6)
+0x1d9650	classVIBRATION::set_common_vib	(vib_size > 7)
+0x1d9650	classVIBRATION::set_common_vib	vib_size = 7
+0x1d9650	classVIBRATION::set_common_vib	(vib_size < 0)
+0x1d9650	classVIBRATION::set_common_vib	pVsw = &DAT_00437f80[((vib_type * 8) + vib_size)]
+0x1d9650	classVIBRATION::set_common_vib	vib_set_small((*classPAD)DAT_004bc400, pad_no, pVsw->mSmall_time)
+0x1d9650	classVIBRATION::set_common_vib	vib_set_large((*classPAD)DAT_004bc400, pad_no, pVsw->mLarge_a, pVsw->mLarge_b, pVsw->mLarge_time)
+0x1d9650	classVIBRATION::set_common_vib	return vib_size
+0x1d99e0	om03_wait	vib_size = 6
+0x1d99e0	om03_wait	vib_size = 4
+0x1d99e0	om03_wait	vib_size = 2
+0x1d99e0	om03_wait	set_common_vib(&DAT_004b1ba4, 0, 5, (i8)vib_size)
+0x1da270	Com_attack_tame_ck	pad_flag = (pPl->mPad_flag & 0x40000)
+0x1da270	Com_attack_tame_ck	pad_flag = (pPl->mPad_flag & 0x20000)
+0x1da270	Com_attack_tame_ck	(pad_flag && (pCom->mTame_max == 0))
+0x1da5b0	Com_attack_combo_ck	(pCom->mPad_trg & pad_data)
+0x1da5b0	Com_attack_combo_ck	(pad_data == 0x20000)
+0x1da5b0	Com_attack_combo_ck	(pad_data == 0x40000)
+0x1da5b0	Com_attack_combo_ck	(pad_data == 0x200000)
+0x1da5b0	Com_attack_combo_ck	((((pCom->mCombo_key == 1) && (pad_data == 0x20000)) || ((pCom->mCombo_key == 2) && (pad_data == 0x40000))) || ((pCom->mCombo_key == 3) && (pad_data == 0x200000)))
+0x1da5b0	Com_attack_combo_ck	((pCom->mPad_trg & 0x20000) && (frame >= start_frame))
+0x1daee0	Com_attack_sleeper_hold	set_common_vib(&DAT_004b1ba4, pCom->m6c2, 2, 7)
+0x1daee0	Com_attack_sleeper_hold	set_common_vib(&DAT_004b1ba4, pCom->m6c2, 2, 2)
+0x1daee0	Com_attack_sleeper_hold	set_common_vib(&DAT_004b1ba4, pCom->m6c2, 2, 1)
+0x1dbdd0	Com_attack_german_suplex	(pCom->mCom_attack_ctrl_trg_c & 0x60000)
+0x1dc4f0	Com_attack_rob_critical	set_common_vib(&DAT_004b1ba4, pCom->m6c2, 2, 7)
+0x1dc8b0	Com_attack_rob	set_common_vib(&DAT_004b1ba4, pCom->m6c2, 2, 7)
+0x1dc8b0	Com_attack_rob	set_common_vib(&DAT_004b1ba4, pCom->m6c2, 2, 2)
+0x1dd610	Com_attack_use_food	((pCom->mGroup == 0) && (pCom->mCom_attack_ctrl_trg_c & 0x40000))
+0x1e0790	Com_attack_sitatuki	vib = 1
+0x1e0790	Com_attack_sitatuki	vib = 3
+0x1e0790	Com_attack_sitatuki	set_common_vib(&DAT_004b1ba4, pCom->m6c2, 4, vib)
+0x1e2140	Com_attack_tuki	set_common_vib(&DAT_004b1ba4, pCom->m6c2, 4, 7)
+0x1e2fe0	Com_attack_spear_spit	((pCom->mCom_attack_ctrl_trg_c & 0x20000) || (DAT_004ea19c & 0x1000000))
+0x1e38e0	Com_attack_maul_normal	set_common_vib(&DAT_004b1ba4, pCom->m6c2, 4, 7)
+0x1e38e0	Com_attack_maul_normal	(pCom->mCom_attack_ctrl_trg_c & 0x20000)
+0x1e5730	om04_wait	set_common_vib(&DAT_004b1ba4, 0, 5, 1)
+0x1e5730	om04_wait	vib_size = 6
+0x1e5730	om04_wait	vib_size = 2
+0x1e5730	om04_wait	vib_size = 4
+0x1e5730	om04_wait	set_common_vib(&DAT_004b1ba4, 0, 5, (i8)vib_size)
+0x1e8160	Pad_custom	Pad.custom_init(no)
+0x1e8160	Pad_custom	Pad.custom_add(no, 1, ((DAT_00551401 == 1) ? 0x2000 : 0x6000))
+0x1e8160	Pad_custom	Pad.custom_add(no, 2, ((DAT_00551401 == 1) ? 0x4000 : 0x1000))
+0x1e8160	Pad_custom	Pad.custom_add(no, 4, 0x40020)
+0x1e8160	Pad_custom	Pad.custom_add(no, 8, 0x100080)
+0x1e8160	Pad_custom	Pad.custom_add(no, 16, 0x80040)
+0x1e8160	Pad_custom	Pad.custom_add(no, 32, 0x20010)
+0x1e8160	Pad_custom	Pad.custom_add(no, 64, 8)
+0x1e8160	Pad_custom	Pad.custom_add(no, 0x1000, 0x200000)
+0x1e8160	Pad_custom	Pad.custom_add(no, 0x2000, 0x800000)
+0x1e8160	Pad_custom	Pad.custom_add(no, 0x4000, 0x1000000)
+0x1e8160	Pad_custom	Pad.custom_add(no, 0x8000, 0x400000)
+0x1e8160	Pad_custom	Pad.custom_add(no, 0x100, 0x20000)
+0x1e8160	Pad_custom	Pad.custom_add(no, 0x200, 0x80000)
+0x1e8160	Pad_custom	Pad.custom_add(no, 0x400, 0x100000)
+0x1e8160	Pad_custom	Pad.custom_add(no, 0x800, 0x40000)
+0x1e8160	Pad_custom	Pad.custom_add(no, 0x10000, 0x800)
+0x1e8160	Pad_custom	Pad.custom_add(no, 0x20000, 0x4000)
+0x1e8160	Pad_custom	Pad.custom_add(no, 0x40000, 0x8000)
+0x1e8160	Pad_custom	Pad.custom_add(no, 0x80000, 0x1000)
+0x1e8160	Pad_custom	Pad.custom_add(no, 0x100000, 0x200)
+0x1e8160	Pad_custom	Pad.custom_add(no, 0x200000, 0x2000)
+0x1e8160	Pad_custom	Pad.custom_add(no, 0x400000, 0x400)
+0x1e8160	Pad_custom	Pad.custom_add(no, 0x800000, 0x100)
+0x1e8160	Pad_custom	Pad.custom_add(no, 0x1000000, 0x400)
+0x1e8160	Pad_custom	Pad.custom_add(no, 0x2000000, 32)
+0x1e8160	Pad_custom	Pad.custom_add(no, 0x4000000, 128)
+0x1e8160	Pad_custom	Pad.custom_add(no, 0x8000000, 16)
+0x1e8160	Pad_custom	Pad.custom_add(no, 0x10000000, 16)
+0x1e8160	Pad_custom	Pad.custom_add(no, 0x20000000, 64)
+0x1e8160	Pad_custom	Pad.custom_add(no, 128, 4)
+0x1e8160	Pad_custom	Pad.custom_add(no, 0x40000000, 1)
+0x1fa6d0	om06_gate_wait	vib_size = 6
+0x1fa6d0	om06_gate_wait	vib_size = 2
+0x1fa6d0	om06_gate_wait	set_common_vib(&DAT_004b1ba4, 0, 5, vib_size)
+0x1fca30	classAUDIENCE::move	trg3(pl_cond_old(0x2000000), pl_cond(0x2000000))
+0x1fdfe0	Suspicion_vibrate	vib_set_large((*classPAD)&DAT_004bc400, *((*u8)pPl + 0x6c2), 128, 84, 15)
+0x1fdfe0	Suspicion_vibrate	vib_set_large((*classPAD)&DAT_004bc400, *((*u8)pPl + 0x6c2), 164, 84, 10)
+0x1fdfe0	Suspicion_vibrate	vib_set_large((*classPAD)&DAT_004bc400, *((*u8)pPl + 0x6c2), 200, 128, 6)
+0x1fe3c0	Colosseum_Ext_Cockpit	vib_set_large(&DAT_004bc400, pPl->mPad_no, 180, 64, 12)
+0x1fe3c0	Colosseum_Ext_Cockpit	vib_set_large(&DAT_004bc400, pPl->mPad_no, 200, 92, 60)
+0x209c30	classCOCKPIT::check_round_items	trg = 0
+0x209c30	classCOCKPIT::check_round_items	rep = DAT_004bd318[pPl->mPad_no].rep
+0x209c30	classCOCKPIT::check_round_items	trg = DAT_004bd318[pPl->mPad_no].trg
+0x209c30	classCOCKPIT::check_round_items	hit_trg_set_call()
+0x209c30	classCOCKPIT::check_round_items	Pl_pull_lever_param_set(pPl, (*ACT_ATR_PARAM)DAT_004ff610.mRound_item[DAT_004ff610.mItem_cnt].Addr->mpObj)
+0x209c30	classCOCKPIT::check_round_items	(trg & 16)
+0x209c30	classCOCKPIT::check_round_items	(trg & 32)
+0x209c30	classCOCKPIT::check_round_items	(trg & 1)
+0x209c30	classCOCKPIT::check_round_items	(trg & 2)
+0x20d160	classCOCKPIT::move	Suspicion_vibrate()
+0x2135f0	classMESSAGE::mes_select_sub	((mSel_num > 1) && (pad != 0))
+0x2135f0	classMESSAGE::mes_select_sub	(pad & next_key)
+0x2135f0	classMESSAGE::mes_select_sub	(pad & prev_key)
+0x215880	classMESSAGE::disp	pad_flag = 0x1000
+0x215880	classMESSAGE::disp	pad_flag = 0x8000
+0x215880	classMESSAGE::disp	pad_flag = 0x4000
+0x215880	classMESSAGE::disp	pad_flag = 0x2000
+0x215880	classMESSAGE::disp	pad_flag = 8
+0x215880	classMESSAGE::disp	pad_flag = 0
+0x215880	classMESSAGE::disp	pad_flag
+0x215880	classMESSAGE::disp	button_disp(((pFpi->mOfs_x + (mWin_ofs_x + pFpi->mPos_x)) - 2), (((pFpi->mOfs_y + (mWin_ofs_y + pFpi->mPos_y)) - 4) - (8 - ((pFpi->mAttr >> 4) & 15))), 0xfffffc, pad_flag, 0, mAlpha)
+0x216150	classMESSAGE::button_disp	!pad_flag
+0x216150	classMESSAGE::button_disp	(pad_flag & 0x2000)
+0x216150	classMESSAGE::button_disp	(pad_flag & 0x8000)
+0x216150	classMESSAGE::button_disp	(pad_flag & 0x1000)
+0x216150	classMESSAGE::button_disp	(pad_flag & 0x4000)
+0x216150	classMESSAGE::button_disp	(pad_flag & 8)
+0x216a80	classMESSAGE::print_move_sub	pad_flag = 0x1000
+0x216a80	classMESSAGE::print_move_sub	pad_flag = 0x8000
+0x216a80	classMESSAGE::print_move_sub	pad_flag = 0x4000
+0x216a80	classMESSAGE::print_move_sub	pad_flag = 0x2000
+0x216a80	classMESSAGE::print_move_sub	pad_flag = 8
+0x216a80	classMESSAGE::print_move_sub	pad_flag = 0
+0x216a80	classMESSAGE::print_move_sub	pad_flag
+0x216a80	classMESSAGE::print_move_sub	button_disp((pos_x - 2), ((pos_y - 4) - (8 - zoom_y)), pos_z, pad_flag, 0, alpha)
+0x217200	classMESSAGE::queue_move	(!(mCommand_flag & 4) && trg_check((mWait_key | mWait_key_com)))
+0x217200	classMESSAGE::queue_move	sel_trg = DAT_004bd318
+0x217200	classMESSAGE::queue_move	sel_trg = DAT_004bd31c
+0x217200	classMESSAGE::queue_move	mNow_select_no = mes_select_sub(this, mNow_select_no, sel_trg)
+0x21a010	classDEMO01_TASK::move_main	trg = DAT_004bd318
+0x21a010	classDEMO01_TASK::move_main	((trg & 1) || (trg & 64))
+0x21a010	classDEMO01_TASK::move_main	(((trg & 1) || (trg & 64)) || (mTimer > 0x258))
+0x232240	coded_func0a__FP18classEM_CONTROLLERiiii	p = team_battle_stone_lever_get__14classCOLOSSEUMFi((*void)&DAT_0055f830, 1)
+0x232240	coded_func0a__FP18classEM_CONTROLLERiiii	p = team_battle_stone_lever_get__14classCOLOSSEUMFi((*void)&DAT_0055f830, 0)
+0x2485b0	classEMNPC_CORE::em_com_attack_prepare	mCom_attack_ctrl_trg_c = 0
+0x24a100	classEMNPC_CORE::stand_damage_cancel_check	(((((p->mLife >= 0) && !(p->mStatus2 & 8)) && !p->mJump_flag) && p->mCounter_guard_trg_count) && !(p->mCounter_check_count < p->mCounter_guard_trg_count))
+0x258210	em02_damage_com_damage	(pEm->m66c && Human_down_attack_trg_check(pEm))
+0x25a550	em02_action_lever_pull	Em01_lever_check_pos_get(vec, pEm, pObj)
+0x25a550	em02_action_lever_pull	pFree->pRel = Em0f_lever_rel_get((*classOBJ_MODEL)pEm->mpTarget)
+0x25bf40	classCAMERA_CTRL::hide_check	(!(mPad_key_on & 0xf000) && (pl_cam_dist < 180.0f))
+0x25bf40	classCAMERA_CTRL::hide_check	mPad_delay_y -= dir_y_chg
+0x25c760	classCAMERA_CTRL::move_type21	(mPad_key_on & 0xc000)
+0x25c760	classCAMERA_CTRL::move_type21	dir_y_rev -= (mCam_analog_rx / DAT_004b0d88[mAdmin])
+0x25c760	classCAMERA_CTRL::move_type21	(!(mPad_key_on & 0x1000) && (dist_tmp < 160.0f))
+0x25cff0	classCAMERA_CTRL::move_type20	(mPad_key_on & 0x4000)
+0x25cff0	classCAMERA_CTRL::move_type20	(mPad_key_on & 0x8000)
+0x25cff0	classCAMERA_CTRL::move_type20	mpCam->mDir_x -= (i16)(mCam_analog_ry / 8)
+0x25d380	classCAMERA_CTRL::move_type1f	((mCenter_cam_timer == 0) && (mPad_key_trg & 128))
+0x25d380	classCAMERA_CTRL::move_type1f	((pPl->mCondition & 0x44000000) && (mPad_anarog_lock > ((DAT_00551411 & 1) ? 0 : 80)))
+0x25d380	classCAMERA_CTRL::move_type1f	(mPad_key_on & 0xc000)
+0x25d380	classCAMERA_CTRL::move_type1f	dir_y_rev -= (mCam_analog_rx >> 3)
+0x25d380	classCAMERA_CTRL::move_type1f	(((mPad_key_on & 0x3000) && !(pPl->mCondition & 0x44000000)) && !(pPl->mCondition2 & 0x400000018))
+0x25d380	classCAMERA_CTRL::move_type1f	(mPad_key_on & 0x1000)
+0x25d380	classCAMERA_CTRL::move_type1f	dir_x += (i16)((-mCam_analog_ry * 0x154) / 128)
+0x25d380	classCAMERA_CTRL::move_type1f	dir_x += (i16)((mCam_analog_ry * -0x280) / 128)
+0x25d380	classCAMERA_CTRL::move_type1f	(mPad_key_on & 0x3000)
+0x25e600	classCAMERA_CTRL::move_type1e	((mCenter_cam_timer == 0) && (mPad_key_trg & 128))
+0x25e600	classCAMERA_CTRL::move_type1e	((pPl->mCondition & 0x44000000) && (mPad_anarog_lock > ((DAT_00551411 & 1) ? 0 : 80)))
+0x25e600	classCAMERA_CTRL::move_type1e	(mPad_key_on & 0xc000)
+0x25e600	classCAMERA_CTRL::move_type1e	dir_y_rev -= (mCam_analog_rx >> 2)
+0x25e600	classCAMERA_CTRL::move_type1e	(((mPad_key_on & 0x3000) && !(pPl->mCondition & 0x44000000)) && !(pPl->mCondition2 & 0x400000018))
+0x25e600	classCAMERA_CTRL::move_type1e	(mPad_key_on & 0x1000)
+0x25e600	classCAMERA_CTRL::move_type1e	dir_x += (i16)((-mCam_analog_ry * 0x154) / 128)
+0x25e600	classCAMERA_CTRL::move_type1e	dir_x += (i16)((mCam_analog_ry * -0x280) / 128)
+0x25e600	classCAMERA_CTRL::move_type1e	(mPad_key_on & 0x3000)
+0x25f870	classCAMERA_CTRL::move_type1d	((mCenter_cam_timer == 0) && (mPad_key_trg & 128))
+0x25f870	classCAMERA_CTRL::move_type1d	((pPl->mCondition & 0x44000000) && (mPad_anarog_lock > ((DAT_00551411 & 1) ? 0 : 80)))
+0x25f870	classCAMERA_CTRL::move_type1d	(mPad_key_on & 0xc000)
+0x25f870	classCAMERA_CTRL::move_type1d	dir_y_rev -= (mCam_analog_rx >> 2)
+0x25f870	classCAMERA_CTRL::move_type1d	(((mPad_key_on & 0x3000) && !(pPl->mCondition & 0x44000000)) && !(pPl->mCondition2 & 0x400000018))
+0x25f870	classCAMERA_CTRL::move_type1d	(mPad_key_on & 0x1000)
+0x25f870	classCAMERA_CTRL::move_type1d	dir_x += (i16)((-mCam_analog_ry * 0x154) / 128)
+0x25f870	classCAMERA_CTRL::move_type1d	dir_x += (i16)((mCam_analog_ry * -0x280) / 128)
+0x25f870	classCAMERA_CTRL::move_type1d	(mPad_key_on & 0x3000)
+0x260750	classCAMERA_CTRL::move_type1b	((mCenter_cam_timer == 0) && (mPad_key_trg & 128))
+0x260750	classCAMERA_CTRL::move_type1b	((pPl->mCondition & 0x44000000) && (mPad_anarog_lock > ((DAT_00551411 & 1) ? 0 : 80)))
+0x260750	classCAMERA_CTRL::move_type1b	(mPad_key_on & 0xc000)
+0x260750	classCAMERA_CTRL::move_type1b	dir_y_rev -= (mCam_analog_rx / 6)
+0x260750	classCAMERA_CTRL::move_type1b	(((mPad_key_on & 0x3000) && !(pPl->mCondition & 0x44000000)) && !(pPl->mCondition2 & 0x400000018))
+0x260750	classCAMERA_CTRL::move_type1b	(mPad_key_on & 0x1000)
+0x260750	classCAMERA_CTRL::move_type1b	dir_x += (i16)((-mCam_analog_ry * 0x154) / 128)
+0x260750	classCAMERA_CTRL::move_type1b	dir_x += (i16)((mCam_analog_ry * -0x280) / 128)
+0x260750	classCAMERA_CTRL::move_type1b	(mPad_key_on & 0x3000)
+0x2619e0	classCAMERA_CTRL::move_type19	(mPad_delay_timer < 180)
+0x2619e0	classCAMERA_CTRL::move_type19	mPad_delay_y += (i16)(mpCam->mDir_y - mDir_y_old)
+0x261db0	classCAMERA_CTRL::move_type18	analog = mCam_analog_ry
+0x261db0	classCAMERA_CTRL::move_type18	(((analog < 0) ? -analog : analog) > 48)
+0x261db0	classCAMERA_CTRL::move_type18	mAux_dir_x -= (i16)(analog / 4)
+0x261db0	classCAMERA_CTRL::move_type18	analog = mCam_analog_rx
+0x261db0	classCAMERA_CTRL::move_type18	mAux_dir_y -= (i16)(analog / 4)
+0x262020	classCAMERA_CTRL::move_type16	(mPad_key_on & 0x4000)
+0x262020	classCAMERA_CTRL::move_type16	(mPad_key_on & 0x8000)
+0x262020	classCAMERA_CTRL::move_type16	(mPad_key_on & 128)
+0x262020	classCAMERA_CTRL::move_type16	(mPad_key_on & 0x1000)
+0x262020	classCAMERA_CTRL::move_type16	(mPad_key_on & 0x2000)
+0x2626a0	classCAMERA_CTRL::move_type15	(mPad_key_on & 0x4000)
+0x2626a0	classCAMERA_CTRL::move_type15	(mPad_key_on & 0x8000)
+0x2626a0	classCAMERA_CTRL::move_type15	(mPad_key_on & 0x1000)
+0x2626a0	classCAMERA_CTRL::move_type15	(mPad_key_on & 0x2000)
+0x262d70	classCAMERA_CTRL::move_type14	DAT_004b1cc8 += (i16)((mCam_analog_rx - DAT_004b1cc8) / 16)
+0x262d70	classCAMERA_CTRL::move_type14	DAT_004b1ccc += (i16)((mCam_analog_ry - DAT_004b1ccc) / 16)
+0x263110	classCAMERA_CTRL::move_type0b	((DAT_004be2e8 != 55) && (mPad_key_on & 0xf000))
+0x263110	classCAMERA_CTRL::move_type0b	dir_d = (i16)((i16)(i32)(FUN_0011f840(-mCam_analog_rx, -mCam_analog_ry) * 651.8986206054688f) & 0xfff)
+0x264be0	classCAMERA_CTRL::move_type07	((mCenter_cam_timer == 0) && (mPad_key_trg & 128))
+0x264be0	classCAMERA_CTRL::move_type07	(mPad_anarog_lock > ((DAT_00551411 & 1) ? 0 : 80))
+0x264be0	classCAMERA_CTRL::move_type07	(mPad_key_on & 0xc000)
+0x264be0	classCAMERA_CTRL::move_type07	dir_y_rev -= (mCam_analog_rx / DAT_004b0d88[mAdmin])
+0x264be0	classCAMERA_CTRL::move_type07	((((DAT_004be2e8 != 81) && (mPad_key_on & 0x3000)) && !(pPl->mCondition & 0x44000000)) && !(pPl->mCondition2 & 0x400000018))
+0x264be0	classCAMERA_CTRL::move_type07	(mPad_key_on & 0x1000)
+0x264be0	classCAMERA_CTRL::move_type07	dir_x += (i16)((-mCam_analog_ry * 0x154) / 128)
+0x264be0	classCAMERA_CTRL::move_type07	dir_x += (i16)((mCam_analog_ry * -0x280) / 128)
+0x264be0	classCAMERA_CTRL::move_type07	(mPad_key_on & 0x3000)
+0x264be0	classCAMERA_CTRL::move_type07	(!(mPad_key_on & 0x1000) && (dist_tmp < 160.0f))
+0x2671b0	classCAMERA_CTRL::move_type02	mpCam->mDir_x -= (i16)(mCam_analog_ly / 8)
+0x2671b0	classCAMERA_CTRL::move_type02	mpCam->mDir_y -= (i16)(mCam_analog_lx / 8)
+0x2677e0	classCAMERA_CTRL::free_move	(mPad_delay_timer == 0)
+0x2677e0	classCAMERA_CTRL::free_move	mPad_delay_start_y = mCam_target_dir_y
+0x269450	classCAMERA_CTRL::move	mPad_key_on = DAT_004bd310
+0x269450	classCAMERA_CTRL::move	mPad_key_trg = DAT_004bd318
+0x269450	classCAMERA_CTRL::move	mPad_anarog_lock = DAT_004bd30d
+0x269450	classCAMERA_CTRL::move	analog_cross_get(&DAT_004bc400, 0, 1, &mPad_analog_rx, &mPad_analog_ry, 128)
+0x269450	classCAMERA_CTRL::move	analog_cross_get(&DAT_004bc400, 0, 0, &mPad_analog_lx, &mPad_analog_ly, 128)
+0x269450	classCAMERA_CTRL::move	mPad_key_on = 0
+0x269450	classCAMERA_CTRL::move	mPad_key_trg = 0
+0x269450	classCAMERA_CTRL::move	mPad_anarog_lock = 0
+0x269450	classCAMERA_CTRL::move	mPad_analog_rx = 0
+0x269450	classCAMERA_CTRL::move	mPad_analog_ry = 0
+0x269450	classCAMERA_CTRL::move	mPad_analog_lx = 0
+0x269450	classCAMERA_CTRL::move	mPad_analog_ly = 0
+0x269450	classCAMERA_CTRL::move	mPad_analog_rx = -mPad_analog_rx
+0x269450	classCAMERA_CTRL::move	mPad_analog_lx = -mPad_analog_lx
+0x269450	classCAMERA_CTRL::move	mPad_analog_ry = -mPad_analog_ry
+0x269450	classCAMERA_CTRL::move	mPad_analog_ly = -mPad_analog_ly
+0x269450	classCAMERA_CTRL::move	analog_delay(&mCam_analog_rx, &mPad_analog_rx)
+0x269450	classCAMERA_CTRL::move	analog_delay(&mCam_analog_ry, &mPad_analog_ry)
+0x269450	classCAMERA_CTRL::move	analog_delay(&mCam_analog_lx, &mPad_analog_lx)
+0x269450	classCAMERA_CTRL::move	analog_delay(&mCam_analog_ly, &mPad_analog_ly)
+0x269450	classCAMERA_CTRL::move	mPad_delay_y = dir_y_diff_tmp
+0x269450	classCAMERA_CTRL::move	mPad_delay_timer = 0
+0x269450	classCAMERA_CTRL::move	(((mPad_delay_y < 0) ? -mPad_delay_y : mPad_delay_y) > 16)
+0x269450	classCAMERA_CTRL::move	(Dir_ck(mCam_target_dir_y, mPad_delay_start_y, 0x200) == 0)
+0x269450	classCAMERA_CTRL::move	mPad_delay_y -= (i16)(mPad_delay_y >> 4)
+0x269450	classCAMERA_CTRL::move	(mPad_delay_timer > 180)
+0x269450	classCAMERA_CTRL::move	mPad_delay_y -= (i16)(mPad_delay_y >> 6)
+0x269450	classCAMERA_CTRL::move	mPad_delay_timer++
+0x269450	classCAMERA_CTRL::move	mPad_delay_y = 0
+0x269450	classCAMERA_CTRL::move	*pCam = *pPad
+0x2828d0	pl10_move_peep	((pPl->mPad_custom.On & 0x10000000) != 0)
+0x2828d0	pl10_move_peep	((pPl->mPad_custom.On & 0x20000000) != 0)
+0x282e00	pl10_move_into_vase	analog_cross_get(&DAT_004bc400, pPl->mPad_no, 0, &analog_x, &analog_y, 64)
+0x282e00	pl10_move_into_vase	analog_x = -analog_x
+0x282e00	pl10_move_into_vase	((float)((analog_x < 0) ? -analog_x : analog_x) > 2.0f)
+0x282e00	pl10_move_into_vase	((Pl_walk_ck(pPl) || Pl_run_ck(pPl)) && ((float)((analog_x < 0) ? -analog_x : analog_x) > 2.0f))
+0x282e00	pl10_move_into_vase	pPl->mDir_y = ((pPl->mDir_y - ((i16)(float)analog_x / 3)) & 0xfff)
+0x282e00	pl10_move_into_vase	(Pl_crouch_walk_ck(pPl) && ((float)((analog_x < 0) ? -analog_x : analog_x) > 2.0f))
+0x284260	pl10_move_stepwalk_hiddenhand	d0 = (((pPl->mDir_y - pPl->mStick_dir) & 0xfff) >> 10)
+0x284260	pl10_move_stepwalk_hiddenhand	pPl->m7b6 = ((i16)(i32)(651.8986f * pPl->mStick_rad) & 0xfff)
+0x284260	pl10_move_stepwalk_hiddenhand	rate0 = ((float)((pPl->mDir_y - pPl->mStick_dir) & 0xfff) / 1024.0f)
+0x284260	pl10_move_stepwalk_hiddenhand	rate0 = ((float)(0x800 - ((pPl->mDir_y - pPl->mStick_dir) & 0xfff)) / 1024.0f)
+0x284260	pl10_move_stepwalk_hiddenhand	rate0 = ((float)(((pPl->mDir_y - pPl->mStick_dir) & 0xfff) - 0x800) / 1024.0f)
+0x284260	pl10_move_stepwalk_hiddenhand	rate0 = ((float)(0x1000 - ((pPl->mDir_y - pPl->mStick_dir) & 0xfff)) / 1024.0f)
+0x29ffa0	CPK_open_partial_decode	return ((bzDecompressInit(&g_bzStream, 0, 0) != 0) ? ~0 : 0)
+0x2a0030	CPK_read_partial_decode	result = _CPK_fast_decompress_data(pSrc, pDst, size, 0)
+0x2a0030	CPK_read_partial_decode	result = _CPK_fast_decompress_data(pSrc, pDst, size, 1)
+0x2a0030	CPK_read_partial_decode	bzDecompressEnd(&g_bzStream)
+0x2a0130	CPK_close_partial_decode	bzDecompressEnd__FP9bz_stream(&g_bzStream)
+0x2a0170	bzDecompressInit	s->smallDecompress = small
+0x2a11a0	bzDecompress	s->smallDecompress
+0x2aba00	classEVENT::ev_scheduler_main	((DAT_004ea16c & 0x40000000) && (pad & 8))
+0x2ad7f0	pl03_move_guard_haziki	set_common_vib(&DAT_004b1ba4, pPl->m6c2, 1, 4)
+0x2ad910	pl03_move_guard_reaction	set_common_vib(&DAT_004b1ba4, pPl->m6c2, 1, 4)
+0x2aeef0	pl03_check_step	ck_button0(pPl)
+0x2aeef0	pl03_check_step	ck_button1(pPl)
+0x2aeef0	pl03_check_step	(pPl->mPad_trg & 0x10000)
+0x2aeef0	pl03_check_step	(pPl->mPad_trg & 0x1000000)
+0x2aeef0	pl03_check_step	(pPl->mPad_on & 0x40000)
+0x2aeef0	pl03_check_step	(pPl->mPad_trg & 0x20000)
+0x2af160	pl03_check_guard	ck_button0(pPl)
+0x2af160	pl03_check_guard	ck_button1(pPl)
+0x2af160	pl03_check_guard	(pPl->mPad_trg & 0x10000)
+0x2af160	pl03_check_guard	(pPl->mPad_trg & 0x1000000)
+0x2af160	pl03_check_guard	(pPl->mPad_on & 0x40000)
+0x2af160	pl03_check_guard	(pPl->mPad_trg & 0x20000)
+0x2aff00	Pl03_init	pPl->mLife_max = *(*i16)(g_addr_4be34a + (pPl->mPad_no * 136))
+0x2aff00	Pl03_init	pPl->mLife = *(*i16)(g_addr_4be348 + (pPl->mPad_no * 136))
+0x2aff00	Pl03_init	pPl->mVital_max = *(*i16)(g_addr_4be34e + (pPl->mPad_no * 136))
+0x2aff00	Pl03_init	pPl->mVital = *(*i16)(g_addr_4be34c + (pPl->mPad_no * 136))
+0x2f3b40	Set_stick_blood	efc1806_blood_stick_init__10classEFC18FPfPfUs(pEfc, pos, norm, radius)
+0x2f5e80	Efc18	p->efc1806_blood_stick()
+0x2f6210	classGAMEOVER_TASK::move_main	(trg & 1)
+0x2f6210	classGAMEOVER_TASK::move_main	(trg & 16)
+0x2f6210	classGAMEOVER_TASK::move_main	(trg & 32)
+0x2f88d0	classCONFIG::category_trans	value_disp((Configdata.mVibration + 0x1c2), 0x16a, ((i * 28) + 130), 0x138, 0x19c)
+0x2faa00	classCONFIG::bright	trg = DAT_004bd318
+0x2faa00	classCONFIG::bright	(trg & 2)
+0x2fac00	classCONFIG::mess_lang	Configdata.mMess_type = Pad.input_data(Configdata.mMess_type, 4, 8, 1, 0, 1, 0, 0)
+0x2faca0	classCONFIG::select_category	trg = DAT_004bd31c
+0x2faca0	classCONFIG::select_category	(trg & 1)
+0x2faca0	classCONFIG::select_category	(trg & 2)
+0x2faca0	classCONFIG::select_category	(trg & 48)
+0x2fdba0	classSTATUS::detail_mode	trg = DAT_004bd318
+0x2fdba0	classSTATUS::detail_mode	(trg & 2)
+0x2fdd80	classSTATUS::normal_mode	trg = DAT_004bd318
+0x2fdd80	classSTATUS::normal_mode	(trg & 2)
+0x2fdd80	classSTATUS::normal_mode	(trg & 1)
+0x2fdf00	classSTATUS::trans	trg = DAT_004bd310
+0x2fdf00	classSTATUS::trans	spr_gp_disp((*classANM_SPR)&DAT_00550148, (u8)((trg & 32) ? 11 : 22), 8, mDetail_pos_x, (mDetail_pos_y - 108), 0xfffff9, 3, 0x80808080, 0x100, 0x100, 0)
+0x2fdf00	classSTATUS::trans	spr_gp_disp((*classANM_SPR)&DAT_00550148, (u8)((trg & 16) ? 12 : 23), 8, mDetail_pos_x, (mDetail_pos_y + 91), 0xfffff9, 3, 0x80808080, 0x100, 0x100, 0)
+0x30af90	classSHOP::main	(trg & 1)
+0x30af90	classSHOP::main	pad_cancel()
+0x30d470	classJUMP_MAP_TASK::select_auto	trg = DAT_004bd318
+0x30d470	classJUMP_MAP_TASK::select_auto	((mTimer-- <= 0) || (trg & 1))
+0x30d5e0	classJUMP_MAP_TASK::select	trg = (DAT_004bd318 & 61)
+0x30d5e0	classJUMP_MAP_TASK::select	(trg & 1)
+0x30d5e0	classJUMP_MAP_TASK::select	((trg == 32) || (trg == 8))
+0x30d5e0	classJUMP_MAP_TASK::select	((trg == 16) || (trg == 4))
+0x30dd90	classJUMP_MAP_TASK::move_main	trg = DAT_004bd318
+0x30dd90	classJUMP_MAP_TASK::move_main	((mTimer-- < 0) || (trg & 1))
+0x32afa0	classPALSELECT_TASK::move_start_menu	(mTrg & 2)
+0x32afa0	classPALSELECT_TASK::move_start_menu	(mTrg & 1)
+0x32c310	classPHYSICS::physics_jnt_disable	pJnt->hit_trg = 0
+0x336590	classBRIEFING_TASK::move_main	trg = DAT_004bd2f4
+0x336590	classBRIEFING_TASK::move_main	(trg & 8)
+0x33ce40	classSAVELOAD::disp	disp_button_help()
+0x34c2b0	em03_damage_com_damage	(pEm->m66c && Human_down_attack_trg_check(pEm))
+0x3502b0	Em20_init	pEm20->mCounter_guard_trg_count = 4
+0x350b40	classBRIEFING_MEMO::main	trg = DAT_004bd31c
+0x350b40	classBRIEFING_MEMO::main	!(trg & 3)
+0x350b40	classBRIEFING_MEMO::main	(trg & 2)
+0x356fe0	em22_dash_straight	set_common_vib(&DAT_004b1ba4, DAT_004e6e60->m6c2, 4, 7)
+0x358250	em22_pl_ctrl02	set_common_vib(&DAT_004b1ba4, pCom->m6c2, 2, 5)
+0x358590	em22_pl_ctrl01	set_common_vib(&DAT_004b1ba4, pCom->m6c2, 2, 3)
+0x358590	em22_pl_ctrl01	set_common_vib(&DAT_004b1ba4, pCom->m6c2, 2, 5)
+0x358940	em22_pl_ctrl00	set_common_vib(&DAT_004b1ba4, pCom->m6c2, 2, 1)
+0x38d670	em42_last_func	em42_vib(pEm, pPl)
+0x38d670	em42_last_func	vib = (u8)n
+0x38d670	em42_last_func	(vib >= 0)
+0x38d670	em42_last_func	set_common_vib(&DAT_004b1ba4, pPl->m6c2, 5, 1)
+0x390f00	em42_attack_crush	vib = (u8)n
+0x390f00	em42_attack_crush	(vib >= 0)
+0x390f00	em42_attack_crush	set_common_vib(&DAT_004b1ba4, pPl->m6c2, 2, vib)
+0x3af460	classSALVO_CHECK::pressed_count_check	(s->pressed < 1)
+0x3af460	classSALVO_CHECK::pressed_count_check	s->pressed_count = 0
+0x3af460	classSALVO_CHECK::pressed_count_check	s->pressed = 20
+0x3af460	classSALVO_CHECK::pressed_count_check	(s->pressed_count < 127)
+0x3af460	classSALVO_CHECK::pressed_count_check	s->pressed_count = (s->pressed_count + 1)
+0x3af460	classSALVO_CHECK::pressed_count_check	return (i32)s->pressed_count
+0x3af830	classSALVO_CHECK::em_trg_check	mpTrg_em = 0
+0x3af830	classSALVO_CHECK::em_trg_check	mpTrg_em = pEm
+0x3af830	classSALVO_CHECK::em_trg_check	stop = pEm_trg_check_func_tbl[i](this, pPl, pEm)
+0x3af9e0	classSALVO_CHECK::pl_trg_check	Salvo_check_trg00(this)
+0x3af9e0	classSALVO_CHECK::pl_trg_check	Salvo_check_trg56(this, pPl)
+0x3af9e0	classSALVO_CHECK::pl_trg_check	Salvo_check_trg21(this)
+0x3af9e0	classSALVO_CHECK::pl_trg_check	Salvo_check_trg2e()
+0x3af9e0	classSALVO_CHECK::pl_trg_check	Salvo_check_trg1a(this)
+0x3af9e0	classSALVO_CHECK::pl_trg_check	Salvo_check_trg37(this)
+0x3af9e0	classSALVO_CHECK::pl_trg_check	Salvo_check_trg60(this, pPl)
+0x3af9e0	classSALVO_CHECK::pl_trg_check	Salvo_check_trg70(this, pPl)
+0x3af9e0	classSALVO_CHECK::pl_trg_check	Salvo_check_trgb2(this)
+0x3af9e0	classSALVO_CHECK::pl_trg_check	Salvo_check_trgb4(this)
+0x3af9e0	classSALVO_CHECK::pl_trg_check	Salvo_check_trgd2(this)
+0x3af9e0	classSALVO_CHECK::pl_trg_check	Salvo_check_trg4c(this, pPl)
+0x3b0010	classSALVO_CHECK::move	pl_trg_check()
+0x3b0010	classSALVO_CHECK::move	em_trg_check()
+0x3b0010	classSALVO_CHECK::move	om_trg_check()
+0x3b0010	classSALVO_CHECK::move	(mPressed_timer > 0)
+0x3b0010	classSALVO_CHECK::move	(--mPressed_timer <= 0)
+0x3b0010	classSALVO_CHECK::move	mPressed_timer = 0
+0x3b0010	classSALVO_CHECK::move	mPressed_counter = 0
+0x3dc570	classRESULT_TASK::free_view	trg = DAT_004bd318
+0x3dc570	classRESULT_TASK::free_view	(trg & 1)
+0x3e3000	classBIOGRAPHY::profile_mode	trg = DAT_004bd318
+0x3e3000	classBIOGRAPHY::profile_mode	(trg & 2)
+0x3e3000	classBIOGRAPHY::profile_mode	((trg & 16) && (mPage_num[mCursor] > 1))
+0x3e3000	classBIOGRAPHY::profile_mode	((trg & 32) && (mPage_num[mCursor] > 1))
+0x3e34b0	classBIOGRAPHY::menu_mode	trg = DAT_004bd31c
+0x3e34b0	classBIOGRAPHY::menu_mode	(trg & 2)
+0x3e34b0	classBIOGRAPHY::menu_mode	(trg & 32)
+0x3e34b0	classBIOGRAPHY::menu_mode	(trg & 16)
+0x3e34b0	classBIOGRAPHY::menu_mode	(trg & 1)
+0x3e3660	classBIOGRAPHY::trans	trg = DAT_004bd318
+0x3e3660	classBIOGRAPHY::trans	spr_gp_disp((*classANM_SPR)this, ((trg & 16) ? 5 : 3), 8, 0, 136, 0xfffff9, 3, 0x80808080, 0x100, 0x100, 0)
+0x3e4a00	area0c6_prog	vib_set_large__8classPADFiUcUcUs(DAT_004bc400, pPl->mPad_no, 255, 84, 60)
+0x3e4ec0	area0c6_lamp_fall_check	DAT_004bc400.vib_set_large(pPl->mPad_no, 255, 84, 60)
+0x3e8f50	ctrl34_move_main	set_common_vib(&DAT_004b1ba4, pPl->mPad_no, 2, 1)
+0x3ec250	classSALVO_LIST::pad_check	(trg & 2)
+0x3ec7a0	classSALVO_LIST::trans	trg = DAT_004bd2ec
+0x3ec7a0	classSALVO_LIST::trans	spr_gp_disp((*classANM_SPR)&DAT_00550148, (u8)((trg & 0x400) ? 13 : 21), 8, -186, -32, 0xfffff9, 3, 0x80808080, 0x100, 0x100, 0)
+0x3ec7a0	classSALVO_LIST::trans	spr_gp_disp((*classANM_SPR)&DAT_00550148, (u8)((trg & 0x800) ? 14 : 20), 8, 186, -32, 0xfffff9, 3, 0x80808080, 0x100, 0x100, 0)
+0x3edb70	classSALVO_LIST::main	pad_check()
+0x3f1210	om29_wait	DAT_004bc400.vib_set_large(pPl->mPad_no, 255, 84, 60)
+0x3f6520	classBATTLE_SELECT_TASK::move_main	trg = DAT_004bd31c
+0x3f6520	classBATTLE_SELECT_TASK::move_main	trg = 0
+0x3f6520	classBATTLE_SELECT_TASK::move_main	(trg & 32)
+0x3f6520	classBATTLE_SELECT_TASK::move_main	(trg & 16)
+0x3f6520	classBATTLE_SELECT_TASK::move_main	(trg & 1)
+0x3f6520	classBATTLE_SELECT_TASK::move_main	(trg & 2)
+0x3f7e70	classCREDIT_TASK::move_main	trg = DAT_004bd31c
+0x3f7e70	classCREDIT_TASK::move_main	(((Configdata.mCredit_2nd_flag & 1) && (trg & 64)) || ((mRno2 == 1) && (work_count() == 0)))
+0x3f7e70	classCREDIT_TASK::move_main	!((Configdata.mCredit_2nd_flag & 1) && (trg & 64))
+0x3f7e70	classCREDIT_TASK::move_main	(Message.mFlag && !(trg & 64))
+0x3f98f0	classOMAKE_TASK::move_main_cheat	trg = DAT_004bd318
+0x3f98f0	classOMAKE_TASK::move_main_cheat	(trg & 2)
+0x3f98f0	classOMAKE_TASK::move_main_cheat	(trg & 8)
+0x3f98f0	classOMAKE_TASK::move_main_cheat	(trg & 4)
+0x3fb6e0	classOMAKE_TASK::move_main_top	trg = DAT_004bd318
+0x3fb6e0	classOMAKE_TASK::move_main_top	(trg & 2)
+0x3fb6e0	classOMAKE_TASK::move_main_top	(trg & 1)

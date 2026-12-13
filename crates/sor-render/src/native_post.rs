@@ -1,0 +1,353 @@
+//! Native post effects (`Item::Post`): the game's own screen effects
+//! (`classSCREFC`, by `SCREFC_ID_*`) drawn from their parameters instead
+//! of their GS sprite strips.
+//!
+//! The capture (`sor-machine` `native/post.rs`) takes an effect off the GS
+//! path whole and hands its work (`PostDraw::wk`) and some game state
+//! (`PostDraw::env`). Here the effect draws into the frame it applies to:
+//! context 1's frame and depth buffer at the item's mark, the ones the
+//! scene was drawn into.
+//!
+//! Each group of effects has its own file and a `draw(&mut PostCtx) ->
+//! bool` (false: not drawn, counted in the stats) plus `IDS`, the effects
+//! it draws:
+//! - `post_glow.rs`: directional glow 7, light scattering 12, light glare
+//!   13, lens flare 14.
+//! - `post_color.rs`: gradation fog 5, random noise 11, colour correction
+//!   16, heat haze 17.
+//! - `post_edge.rs`: edge detect 2, depth of field 3, anti-flicker 6, edge
+//!   antialias 10.
+//!
+//! Frame values are stored the way the GS path keeps them (see `gs.wgsl`):
+//! the target is `Rgba16Float` with red, green, blue as `value / 255` and
+//! alpha as `value / 128`; depth is `Depth32Float` holding `z / 2^bits`
+//! (`PostCtx::zbits`).
+
+use std::collections::HashMap;
+
+use sor_gs::draw::NativeCtx;
+use sor_gs::LocalMemory;
+use sor_native::items::PostDraw;
+
+use crate::{Batch, Renderer, DEPTH_FORMAT, TARGET_FORMAT};
+
+/// Effects with a native pass, a bit per `SCREFC_ID_*`.
+pub(crate) fn native_passes() -> u32 {
+    crate::post_glow::IDS | crate::post_color::IDS | crate::post_edge::IDS
+}
+
+/// Textures and pipelines the native effects keep between frames.
+#[derive(Default)]
+pub(crate) struct PostPool {
+    textures: HashMap<(&'static str, u32), wgpu::Texture>,
+    pipelines: HashMap<&'static str, wgpu::RenderPipeline>,
+    samplers: HashMap<bool, wgpu::Sampler>,
+    /// Effects not drawn, by id (`SOR_NATIVE_TRACE` prints them once).
+    pub skipped: [u64; 24],
+    pub drawn: [u64; 24],
+}
+
+/// What a native effect draws with (not every group uses every field).
+#[allow(dead_code)]
+pub(crate) struct PostCtx<'a> {
+    pub device: &'a wgpu::Device,
+    pub queue: &'a wgpu::Queue,
+    pub enc: &'a mut wgpu::CommandEncoder,
+    pub draw: &'a PostDraw,
+    /// The frame the effect applies to (render attachment, sampled, copy
+    /// source and destination).
+    pub color: &'a wgpu::Texture,
+    pub color_view: &'a wgpu::TextureView,
+    /// The frame's depth buffer (render attachment, copy source). Sample a
+    /// copy: [`PostCtx::depth_copy`].
+    pub depth: Option<&'a wgpu::Texture>,
+    pub depth_view: Option<&'a wgpu::TextureView>,
+    /// Bits of the depth format (32, 24 or 16): depth `d` is GS z
+    /// `d * 2^zbits`.
+    pub zbits: f32,
+    /// The frame's size in GS pixels and in texture pixels (larger when
+    /// the renderer draws above PS2 resolution).
+    pub gs: [u32; 2],
+    pub px: [u32; 2],
+    /// Capture frame number.
+    pub frame: u64,
+    pub pool: &'a mut PostPool,
+    /// Set by a pass that blends into the frame with possible overflow: the
+    /// area (GS pixels: x0, y0, x1, y1) the renderer clamps to 0..=255 later.
+    pub dirty: Option<[u32; 4]>,
+    /// Every frame buffer the renderer holds, for effects that read another
+    /// one (see [`PostCtx::target_at`]).
+    pub targets: &'a HashMap<u32, crate::Target>,
+}
+
+impl PostCtx<'_> {
+    /// The frame buffer that starts at page `fbp` (any width), with its
+    /// size in GS pixels: what a GS texture at `TBP0 = fbp * 32` reads
+    /// (the anti-flicker pass reads the display buffer this way).
+    #[allow(dead_code)]
+    pub fn target_at(&self, fbp: u32) -> Option<(&wgpu::Texture, [u32; 2])> {
+        let mut keys: Vec<u32> = self.targets.keys().copied().filter(|k| k & 0xffff == fbp).collect();
+        keys.sort_unstable();
+        let t = &self.targets[keys.first()?];
+        Some((&t.tex, [t.width, t.height]))
+    }
+
+    /// A texture kept under `key` (and `slot`) between calls and frames,
+    /// remade when the size or format changes. Usage: render attachment,
+    /// sampled, copy source and destination.
+    pub fn scratch(&mut self, key: &'static str, slot: u32, size: [u32; 2], format: wgpu::TextureFormat) -> wgpu::Texture {
+        let size = [size[0].max(1), size[1].max(1)];
+        if let Some(t) = self.pool.textures.get(&(key, slot)) {
+            if t.width() == size[0] && t.height() == size[1] && t.format() == format {
+                return t.clone();
+            }
+        }
+        let usage = if format == DEPTH_FORMAT {
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::RENDER_ATTACHMENT
+        } else {
+            wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST
+        };
+        let t = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(key),
+            size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        self.pool.textures.insert((key, slot), t.clone());
+        t
+    }
+
+    /// A copy of the frame as it is now (same size and format), to sample
+    /// while drawing into the frame.
+    pub fn frame_copy(&mut self) -> wgpu::Texture {
+        let t = self.scratch("post frame copy", 0, self.px, TARGET_FORMAT);
+        self.enc.copy_texture_to_texture(
+            self.color.as_image_copy(),
+            t.as_image_copy(),
+            wgpu::Extent3d { width: self.px[0], height: self.px[1], depth_or_array_layers: 1 },
+        );
+        t
+    }
+
+    /// A sampleable copy of the depth buffer as it is now (`Depth32Float`,
+    /// see [`PostCtx::zbits`]), or None without one.
+    pub fn depth_copy(&mut self) -> Option<wgpu::Texture> {
+        let d = self.depth?;
+        let size = [d.width(), d.height()];
+        let t = self.scratch("post depth copy", 0, size, DEPTH_FORMAT);
+        self.enc.copy_texture_to_texture(
+            d.as_image_copy(),
+            t.as_image_copy(),
+            wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
+        );
+        Some(t)
+    }
+
+    /// A sampler: linear filtering or nearest, clamped to the edge.
+    pub fn sampler(&mut self, linear: bool) -> wgpu::Sampler {
+        let device = self.device;
+        self.pool
+            .samplers
+            .entry(linear)
+            .or_insert_with(|| {
+                let f = if linear { wgpu::FilterMode::Linear } else { wgpu::FilterMode::Nearest };
+                device.create_sampler(&wgpu::SamplerDescriptor {
+                    label: Some("post sampler"),
+                    mag_filter: f,
+                    min_filter: f,
+                    ..Default::default()
+                })
+            })
+            .clone()
+    }
+
+    /// A pipeline made once under `key` by `make`.
+    pub fn pipeline(&mut self, key: &'static str, make: impl FnOnce(&wgpu::Device) -> wgpu::RenderPipeline) -> wgpu::RenderPipeline {
+        let device = self.device;
+        self.pool.pipelines.entry(key).or_insert_with(|| make(device)).clone()
+    }
+}
+
+/// A full-screen pass helper: the vertex stage of [`FULLSCREEN_VS`] with
+/// the fragment entry `fs` of `module`, auto layout, one colour target.
+pub(crate) fn fullscreen_pipeline(
+    device: &wgpu::Device,
+    label: &str,
+    module: &wgpu::ShaderModule,
+    fs: &str,
+    format: wgpu::TextureFormat,
+    blend: Option<wgpu::BlendState>,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: None,
+        vertex: wgpu::VertexState {
+            module,
+            entry_point: Some("fullscreen_vs"),
+            buffers: &[],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module,
+            entry_point: Some(fs),
+            targets: &[Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL })],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+/// WGSL for a full-screen triangle (`fullscreen_vs`, draw 3 vertices):
+/// `uv` 0..1 across the target, top-left origin. Prepend it to a shader
+/// that uses [`fullscreen_pipeline`].
+pub(crate) const FULLSCREEN_VS: &str = r#"
+struct FsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn fullscreen_vs(@builtin(vertex_index) i: u32) -> FsOut {
+    let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+    var o: FsOut;
+    o.pos = vec4<f32>(p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, 0.0, 1.0);
+    o.uv = p;
+    return o;
+}
+"#;
+
+/// Runs one render pass into `view` with `pipeline` and `bind` (group 0),
+/// drawing `vertices` vertices (3 for [`FULLSCREEN_VS`]). `clear`: clear
+/// to transparent first, else load.
+pub(crate) fn run_pass(
+    enc: &mut wgpu::CommandEncoder,
+    label: &str,
+    view: &wgpu::TextureView,
+    clear: bool,
+    pipeline: &wgpu::RenderPipeline,
+    bind: &wgpu::BindGroup,
+    vertices: u32,
+) {
+    let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some(label),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: if clear { wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT) } else { wgpu::LoadOp::Load },
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, bind, &[]);
+    pass.draw(0..vertices, 0..1);
+}
+
+impl Renderer {
+    /// Draws a native post effect (or nothing, for an effect taken over to
+    /// be left out).
+    pub(crate) fn draw_post(
+        &mut self,
+        enc: &mut wgpu::CommandEncoder,
+        b: &mut Batch,
+        p: &PostDraw,
+        ctx: &NativeCtx,
+        mem: &LocalMemory,
+        frame: u64,
+    ) {
+        if !p.draw {
+            return;
+        }
+        // attr 0x800: the effect's update found nothing to draw (a light
+        // off screen or hidden) and the game skips the module this frame.
+        if p.u32(4) & 0x800 != 0 {
+            return;
+        }
+        let id = p.id();
+        // Context 1 at the mark: the scene's frame and depth buffer (the
+        // effects draw through context 2 into the same frame).
+        let c1 = ctx.env.ctx[0];
+        let (fbp, fbw, fpsm) = (c1.frame.fbp(), c1.frame.fbw(), c1.frame.psm());
+        let key = self.ensure_target(enc, b, fbp, fbw, fpsm, c1.scissor.y1() + 1, mem);
+        let (tw, th) = {
+            let t = &self.targets[&key];
+            (t.width, t.height)
+        };
+        let zpsm = c1.zbuf.psm();
+        let zkey = self.ensure_depth(enc, b, c1.zbuf.zbp(), zpsm, tw, th);
+        // Everything drawn so far must be in the frame first.
+        self.flush(enc, b);
+        self.rhi_flush(enc);
+        let zbits = match zpsm {
+            sor_gs::regs::psm::Z32 => 32.0,
+            sor_gs::regs::psm::Z24 => 24.0,
+            _ => 16.0,
+        };
+        let t = &self.targets[&key];
+        let d = self.depths.get(&zkey);
+        let mut pc = PostCtx {
+            device: &self.device,
+            queue: &self.queue,
+            enc,
+            draw: p,
+            color: &t.tex,
+            color_view: &t.view,
+            depth: d.map(|d| &d._tex),
+            depth_view: d.map(|d| &d.view),
+            zbits,
+            gs: [tw, th],
+            px: [t.tex.width(), t.tex.height()],
+            frame,
+            pool: &mut self.post_native,
+            dirty: None,
+            targets: &self.targets,
+        };
+        let drawn = if crate::post_glow::IDS & (1 << id) != 0 {
+            crate::post_glow::draw(&mut pc)
+        } else if crate::post_color::IDS & (1 << id) != 0 {
+            crate::post_color::draw(&mut pc)
+        } else if crate::post_edge::IDS & (1 << id) != 0 {
+            crate::post_edge::draw(&mut pc)
+        } else {
+            false
+        };
+        if let (Some(r), Some(t)) = (pc.dirty, self.targets.get_mut(&key)) {
+            if r[0] < r[2] && r[1] < r[3] {
+                t.dirty = if t.unclamped {
+                    [t.dirty[0].min(r[0]), t.dirty[1].min(r[1]), t.dirty[2].max(r[2]), t.dirty[3].max(r[3])]
+                } else {
+                    r
+                };
+                t.unclamped = true;
+            }
+        }
+        let i = (id as usize).min(23);
+        if drawn {
+            self.post_native.drawn[i] += 1;
+            self.work[0] += 1;
+        } else {
+            if self.post_native.skipped[i] == 0 && std::env::var_os("SOR_NATIVE_TRACE").is_some() {
+                eprintln!("native post: effect {id} ({}) not drawn", sor_native::post::NAMES[i]);
+            }
+            self.post_native.skipped[i] += 1;
+        }
+    }
+}

@@ -1,0 +1,1401 @@
+# decomp2rs translation report
+
+Translated 5101 of 5131 selected functions; 30 failed.
+
+## Failure reasons
+
+| Count | Reason |
+| ---: | --- |
+| 4 | parse: expected `;` |
+| 2 | 64-bit / |
+| 2 | call misses argument 4 |
+| 2 | parse: expected `)` |
+| 1 | 64-bit integer to float |
+| 1 | call misses argument 1 |
+| 1 | conversion Float -> Ptr(Rec(2)) |
+| 1 | conversion Int(4, true) -> Array(Float, Some(4)) |
+| 1 | conversion Ptr(Array(Float, Some(4))) -> Float |
+| 1 | file-local data kill_pos has no retail address |
+| 1 | file-local data rect0 has no retail address |
+| 1 | float to 64-bit integer |
+| 1 | in helper Vu0RotTransPersClip: inline assembly (needs a value-level po |
+| 1 | in helper Vu0RotTransPersClipZofs: inline assembly (needs a value-leve |
+| 1 | in helper Vu0ViewClipFlag5: inline assembly (needs a value-level port  |
+| 1 | inline assembly (needs a value-level port in sor_sim::vu0lib) |
+| 1 | no address for mpMove_func_tbl |
+| 1 | static local offvec |
+| 1 | static local ofs_l |
+| 1 | static local rad1 |
+| 1 | static local terrace_point_tbl |
+| 1 | string literal (needs rodata) |
+| 1 | this outside a member |
+| 1 | unknown name efc1c00_pckt_move |
+
+## Failed functions
+
+| Address | Symbol | Source | Error |
+| --- | --- | --- | --- |
+| 0x132c60 | `Vu0_rot_trans_pers_NClip_Zofs__FPiPfPA4_fPfi` | `calc/132c60_Vu0_rot_trans_pers_NClip_Zofs.cpp` | in helper Vu0RotTransPersClipZofs: inline assembly (needs a value-level port in sor_sim::vu0lib) |
+| 0x132d50 | `Vu0_rot_trans_pers_NClip__FPiPfPf` | `calc/132d50_Vu0_rot_trans_pers_NClip.cpp` | in helper Vu0RotTransPersClip: inline assembly (needs a value-level port in sor_sim::vu0lib) |
+| 0x151740 | `draw_entry_stencil_after__10classMODELFP25MD_STENCIL_TO_FRAME_TRANS` | `c_model/151740_draw_entry_stencil_after.cpp` | 64-bit / |
+| 0x18fdc0 | `init__12classEFC_SYSFv` | `c_effect/18fdc0_init.cpp` | no address for mpMove_func_tbl |
+| 0x1b5b00 | `weapon_throw_spd_set__14classCHARACTERFP14classOBJ_MODELP11classWEAPONPfPf` | `c_character/1b5b00_weapon_throw_spd_set.cpp` | conversion Float -> Ptr(Rec(2)) |
+| 0x1b8890 | `com_damage_life_set__14classCHARACTERFUli` | `c_character/1b8890_com_damage_life_set.cpp` | call misses argument 1 |
+| 0x21d520 | `fade_trans02__14classFADE_TASKFUiUcUiUi` | `c_fade_task/21d520_fade_trans02.cpp` | parse: expected `;` near `i * 14 ) _sx17 ; __typeof__ ( i *` |
+| 0x22dfd0 | `reg_value_size_test__16classEM_CTRLCODEFiii` | `c_em_ctrlcode/22dfd0_reg_value_size_test.cpp` | float to 64-bit integer |
+| 0x22e4b0 | `value_calc__16classEM_CTRLCODEFlli` | `c_em_ctrlcode/22e4b0_value_calc_lli.cpp` | 64-bit / |
+| 0x22e890 | `emc_read_core__16classEM_CTRLCODEFv` | `c_em_ctrlcode/22e890_emc_read_core.cpp` | 64-bit integer to float |
+| 0x2376d0 | `Em_control_code_cmd_prog__FP16classEM_CTRLCODEUi` | `c_em_controller/2376d0_Em_control_code_cmd_prog.cpp` | parse: expected `;` near `pCtrl -> mpCtrl_env_class ) _sh3 = pCtrl -> mpCtrl_env_class ;` |
+| 0x23fb80 | `ik_world_calc__18classMOTION_SPLINEFv` | `c_motion_spline/23fb80_ik_world_calc.c` | this outside a member |
+| 0x24ed10 | `init_param_hit_init__15classEMNPC_COREFP15EM_HIT_INIT_TBL` | `c_emnpc_core/24ed10_init_param_hit_init.cpp` | conversion Ptr(Array(Float, Some(4))) -> Float |
+| 0x27a320 | `area050_prog__FP9classAREAi` | `area050/27a320_area050_prog.cpp` | file-local data rect0 has no retail address |
+| 0x27e670 | `Cms_PulSendData__Fv` | `cms_ee/27e670_Cms_PulSendData.cpp` | inline assembly (needs a value-level port in sor_sim::vu0lib) |
+| 0x293740 | `Om0a_hit_work_set__FP7classOMif` | `om0a/293740_Om0a_hit_work_set.cpp` | static local ofs_l |
+| 0x2976d0 | `area_rect_suspend_set__16classWORLD_ROUTEFiiPfiPfPf` | `c_world_route/2976d0_area_rect_suspend_set.cpp` | call misses argument 4 |
+| 0x297800 | `area_rect_suspend_set__16classWORLD_ROUTEFiiPA4_fPfPf` | `c_world_route/297800_area_rect_suspend_set.cpp` | call misses argument 4 |
+| 0x2b63b0 | `area051_prog__FP9classAREAi` | `area051/2b63b0_area051_prog.cpp` | file-local data kill_pos has no retail address |
+| 0x2efbe0 | `background_load_main__13classFREE_MANFv` | `c_free_man/2efbe0_background_load_main.cpp` | string literal (needs rodata) |
+| 0x2f12a0 | `om10_init__FP7classOM` | `om10/2f12a0_om10_init.cpp` | static local rad1 |
+| 0x2f3f60 | `efc1806_blood_stick__10classEFC18Fv` | `c_efc18/2f3f60_efc1806_blood_stick.cpp` | parse: expected `;` near `) -> mCnt ) _sh24 = ( ( EFC_SPR_WORK *` |
+| 0x32dec0 | `move__14classRIGIDBODYFf` | `c_rigidbody/32dec0_move.cpp` | conversion Int(4, true) -> Array(Float, Some(4)) |
+| 0x32ff00 | `efc1c00_move__10classEFC1CFv` | `c_efc1c/32ff00_efc1c00_move.cpp` | unknown name efc1c00_pckt_move |
+| 0x3683b0 | `em43_move_attack__FP13classEMNPC_EX` | `em43/3683b0_em43_move_attack.cpp` | parse: expected `)` near `> ( enemy ) [ 1848 ] ) - 5` |
+| 0x375fb0 | `em2e_move00__FP13classEMNPC_EX` | `em2e/375fb0_em2e_move00.cpp` | parse: expected `;` near `> ( enemy ) [ 22 ] ; reinterpret_cast <` |
+| 0x392fe0 | `em30_last_func__FP15classEMNPC_CORE` | `em30/392fe0_em30_last_func.cpp` | static local offvec |
+| 0x3a6cb0 | `em31_special_terrace_jump__FP15classEMNPC_CORE` | `em31/3a6cb0_em31_special_terrace_jump.cpp` | static local terrace_point_tbl |
+| 0x3c1be0 | `shadowmap_draw__11classSHADOWFP17SHADOW_MODEL_WORK` | `c_shadow/3c1be0_shadowmap_draw.cpp` | in helper Vu0ViewClipFlag5: inline assembly (needs a value-level port in sor_sim::vu0lib) |
+| 0x408e30 | `emfa_move0_normal__FP13classEMNPC_EX` | `emfa/408e30_emfa_move0_normal.cpp` | parse: expected `)` near `> ( enemy ) [ 1848 ] ) ; Handler` |
+
+## Translator notes on translated functions
+
+- `0x12cad0` `classPAD::analog_rad_dist_get`: unsigned int to float conversion (sequence unverified)
+- `0x133960` `classPRIM_OT::draw_tag_make`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x1379a0` `classMEMCARD::mcd_search_dir_entry`: labels inside nested blocks: control flow lowered to gotos
+- `0x1480e0` `_CpCB_Null`: inline asm only masks interrupts or syncs (no effect in the port)
+- `0x1480f0` `_CpCB_CmdCpSendDataIOPToSPU2`: inline asm only masks interrupts or syncs (no effect in the port)
+- `0x148110` `_CpCB_CmdCpSendWaveToSPU2`: inline asm only masks interrupts or syncs (no effect in the port)
+- `0x14b090` `classPLAYER::core_move`: classMOTION_SPLINE has virtual functions: layout includes a vtable pointer; virtual calls dispatch through the object's vtable
+- `0x14c540` `classPLAYER::core_init`: classMOTION_SPLINE has virtual functions: layout includes a vtable pointer; virtual calls dispatch through the object's vtable
+- `0x14d1e0` `classPLAYER::player_main`: calls through a pointer to member function via `__ptmf_scall` (0x100390); the entry's address travels in `$t9`, which the port does not pass
+- `0x14dac0` `classMODEL::parts_disp_change_set`: labels inside nested blocks: control flow lowered to gotos
+- `0x1602d0` `Pl_move_die`: virtual calls dispatch through the object's vtable
+- `0x160790` `Pl_move_aux_control`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x160fd0` `pl_move_search_body_sub00`: virtual calls dispatch through the object's vtable
+- `0x161180` `Pl_move_search_body`: virtual calls dispatch through the object's vtable
+- `0x161cb0` `Pl_move_throw`: virtual calls dispatch through the object's vtable
+- `0x162b40` `Pl_move_ladder`: MOTION has virtual functions: layout includes a vtable pointer; virtual calls dispatch through the object's vtable
+- `0x163520` `Pl_move_search`: virtual calls dispatch through the object's vtable
+- `0x163790` `Pl_move_quickturn`: virtual calls dispatch through the object's vtable
+- `0x1639f0` `Pl_move_turn`: virtual calls dispatch through the object's vtable
+- `0x163b80` `Pl_move_stepwalk`: virtual calls dispatch through the object's vtable
+- `0x163fc0` `Pl_move_step`: virtual calls dispatch through the object's vtable
+- `0x1642a0` `Pl_move_guard`: virtual calls dispatch through the object's vtable
+- `0x164600` `Pl_move_lockon`: virtual calls dispatch through the object's vtable
+- `0x164700` `Pl_move_run`: virtual calls dispatch through the object's vtable
+- `0x164990` `Pl_move_burn_extinguish`: virtual calls dispatch through the object's vtable
+- `0x164ca0` `Pl_move_burn_run`: virtual calls dispatch through the object's vtable
+- `0x164dd0` `Pl_move_burn`: virtual calls dispatch through the object's vtable
+- `0x164ec0` `Pl_move_crouch_move`: virtual calls dispatch through the object's vtable
+- `0x1650f0` `Pl_move_crouch_stepwalk`: virtual calls dispatch through the object's vtable
+- `0x165530` `Pl_move_crouch_walk`: virtual calls dispatch through the object's vtable
+- `0x165740` `Pl_move_crouch`: virtual calls dispatch through the object's vtable
+- `0x165900` `Pl_move_walk`: virtual calls dispatch through the object's vtable
+- `0x165b20` `Pl_move_wait`: virtual calls dispatch through the object's vtable
+- `0x16bc00` `Pl00_drag_motion_set`: virtual calls dispatch through the object's vtable
+- `0x16be90` `pl00_attack_throw_l`: virtual calls dispatch through the object's vtable
+- `0x16c170` `pl00_attack_throw_r`: virtual calls dispatch through the object's vtable
+- `0x16d450` `pl00_move_drag_shift`: virtual calls dispatch through the object's vtable
+- `0x16d6a0` `pl00_move_drag_walk`: virtual calls dispatch through the object's vtable
+- `0x16d980` `pl00_move_drag`: virtual calls dispatch through the object's vtable
+- `0x16dc20` `Pl00_main`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x16ebf0` `classWORK_MAN::free_main`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x16f720` `Obj_floor_check`: double arithmetic: calls the soft-double runtime as the original does
+- `0x170680` `cylinder_2_cylinder_adjust_sub`: double arithmetic: calls the soft-double runtime as the original does
+- `0x174540` `classLOCKON_MAN::target_search_indicator`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x174730` `classLOCKON_MAN::target_search_around_ex_br`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x174a20` `classLOCKON_MAN::target_search_around_ex`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x174e60` `classLOCKON_MAN::target_search_sight_ex_br`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x1751d0` `classLOCKON_MAN::target_search_sight_ex`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x1771c0` `calc_efc_set_path_ofs`: unsigned int to float conversion (sequence unverified)
+- `0x177bc0` `classEFC_SET_GENERATOR_SUB::efc_set_kfrm_gen_sub_move`: double arithmetic: calls the soft-double runtime as the original does
+- `0x178d90` `efc_set_kfrm_mass_polygon_move`: double arithmetic: calls the soft-double runtime as the original does
+- `0x1800b0` `classEFC_SET_STAND::efc_set_polyline_move_event`: unsigned int to float conversion (sequence unverified)
+- `0x187370` `classEFC_SET_STAND::efc_set_polyline_move_area`: unsigned int to float conversion (sequence unverified)
+- `0x18e630` `classEFC_SET_STAND::efc_set_polyline_move`: unsigned int to float conversion (sequence unverified)
+- `0x1989e0` `classOM::core_move`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x198c70` `classOM::core_init`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them; classMODEL has virtual functions: layout includes a vtable pointer; placement new: calls operator new, then the implicit constructor's vtable stores
+- `0x199010` `classOM::om_main`: calls through a pointer to member function via `__ptmf_scall` (0x100390); the entry's address travels in `$t9`, which the port does not pass
+- `0x1991c0` `em00_demo`: virtual calls dispatch through the object's vtable
+- `0x199600` `em00_die_chop04`: virtual calls dispatch through the object's vtable
+- `0x199860` `em00_die_chop00`: virtual calls dispatch through the object's vtable
+- `0x199fc0` `Em00_die`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them; virtual calls dispatch through the object's vtable
+- `0x19a6c0` `em00_damage_pushed_reaction`: virtual calls dispatch through the object's vtable
+- `0x19a840` `em00_damage_dead`: virtual calls dispatch through the object's vtable
+- `0x19ab70` `em00_damage_counterguard`: virtual calls dispatch through the object's vtable
+- `0x19ac30` `em00_damage_downatck`: virtual calls dispatch through the object's vtable
+- `0x19ad50` `em00_damage_guard`: virtual calls dispatch through the object's vtable
+- `0x19af20` `em00_damage`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x19bfb0` `em00_atck_wep_throw`: virtual calls dispatch through the object's vtable
+- `0x19c4a0` `em20_atck_stonepole_break`: virtual calls dispatch through the object's vtable
+- `0x19c610` `em20_atck_stonepole_normal_h`: virtual calls dispatch through the object's vtable
+- `0x19c810` `em20_atck_stonepole_normal_v`: virtual calls dispatch through the object's vtable
+- `0x19cbf0` `em00_atck_morningstar_loop`: virtual calls dispatch through the object's vtable
+- `0x19ce90` `em20_atck_hammer_normal_fake`: virtual calls dispatch through the object's vtable
+- `0x19d220` `em20_atck_hammer_shaft`: virtual calls dispatch through the object's vtable
+- `0x19d370` `em20_atck_hammer_lower`: virtual calls dispatch through the object's vtable
+- `0x19d4c0` `em20_atck_hammer_upper`: virtual calls dispatch through the object's vtable
+- `0x19d700` `em00_atck_hammer_normal`: virtual calls dispatch through the object's vtable
+- `0x19daf0` `em20_atck_sword_straight`: virtual calls dispatch through the object's vtable
+- `0x19dc60` `em20_atck_sword_neck`: virtual calls dispatch through the object's vtable
+- `0x19def0` `em00_atck_sword_crazy`: virtual calls dispatch through the object's vtable
+- `0x19e190` `em00_atck_sword_normal`: virtual calls dispatch through the object's vtable
+- `0x19e300` `em20_atck_rock_kick`: classMOTION_SPLINE has virtual functions: layout includes a vtable pointer; virtual calls dispatch through the object's vtable
+- `0x19e800` `em20_atck_jump_kick`: virtual calls dispatch through the object's vtable
+- `0x19e930` `em00_sitatuki_hammer`: virtual calls dispatch through the object's vtable
+- `0x19eb60` `em20_sitatuki_kick`: classMOTION_SPLINE has virtual functions: layout includes a vtable pointer; virtual calls dispatch through the object's vtable
+- `0x19ed30` `em00_sitatuki_kneedrop`: classMOTION_SPLINE has virtual functions: layout includes a vtable pointer; virtual calls dispatch through the object's vtable
+- `0x19f160` `em00_atck_head_tackle`: virtual calls dispatch through the object's vtable
+- `0x19f680` `em00_atck_double_axe_handle`: virtual calls dispatch through the object's vtable
+- `0x19f860` `em00_atck_lariat`: virtual calls dispatch through the object's vtable
+- `0x19f9c0` `em00_attack_entrypoint`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x19fa10` `Em00_action_nuance`: virtual calls dispatch through the object's vtable
+- `0x19fb20` `em00_action_plead_life`: virtual calls dispatch through the object's vtable
+- `0x19fee0` `em00_action_burn_end`: virtual calls dispatch through the object's vtable
+- `0x19ffc0` `em00_action_burn_start`: virtual calls dispatch through the object's vtable
+- `0x1a00c0` `em20_action_dive`: classMOTION_SPLINE has virtual functions: layout includes a vtable pointer; virtual calls dispatch through the object's vtable
+- `0x1a0410` `em20_action_rock_catch`: virtual calls dispatch through the object's vtable
+- `0x1a07a0` `em20_action_wep_break`: virtual calls dispatch through the object's vtable
+- `0x1a09d0` `Em00_action_caution`: virtual calls dispatch through the object's vtable
+- `0x1a0b00` `em00_action_ex_entrypoint`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x1a0c60` `em00_mot_set`: virtual calls dispatch through the object's vtable
+- `0x1a5f20` `classWEAPON::weapon_move`: calls through a pointer to member function via `__ptmf_scall` (0x100390); the entry's address travels in `$t9`, which the port does not pass; calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them; virtual calls dispatch through the object's vtable
+- `0x1a6860` `classWEAPON::weapon_init`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them; placement new: calls operator new, then the implicit constructor's vtable stores; virtual calls dispatch through the object's vtable
+- `0x1a6f70` `classWEAPON::weapon_main`: calls through a pointer to member function via `__ptmf_scall` (0x100390); the entry's address travels in `$t9`, which the port does not pass
+- `0x1a7a80` `classEFC07_LIGHT::efc0708_whip_light_control`: unsigned int to float conversion (sequence unverified)
+- `0x1a8fa0` `em01_talk_turn`: virtual calls dispatch through the object's vtable
+- `0x1a91b0` `func_1a91b0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x1a91d0` `em01_demo`: virtual calls dispatch through the object's vtable
+- `0x1a97a0` `em01_die_chop00`: virtual calls dispatch through the object's vtable
+- `0x1a9f20` `Em01_die`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them; classMOTION_SPLINE has virtual functions: layout includes a vtable pointer; virtual calls dispatch through the object's vtable
+- `0x1aa6d0` `em01_damage_pushed_reaction2`: virtual calls dispatch through the object's vtable
+- `0x1aaa70` `Em01_damage`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x1ab970` `em01_atck_wep_throw`: virtual calls dispatch through the object's vtable
+- `0x1ad8c0` `em01_attack_entrypoint`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x1adaf0` `Em01_action_take_wep`: virtual calls dispatch through the object's vtable
+- `0x1adcf0` `Em01_action_appeal`: virtual calls dispatch through the object's vtable
+- `0x1ade50` `Em01_action_lever_pull`: classMOTION_SPLINE has virtual functions: layout includes a vtable pointer; virtual calls dispatch through the object's vtable
+- `0x1ae1b0` `Em01_action_nuance`: virtual calls dispatch through the object's vtable
+- `0x1ae3b0` `Em01_action_plead_life`: virtual calls dispatch through the object's vtable
+- `0x1ae730` `Em01_action_burn_end`: virtual calls dispatch through the object's vtable
+- `0x1ae810` `Em01_action_burn_start`: virtual calls dispatch through the object's vtable
+- `0x1ae900` `Em01_action_bow_wait`: virtual calls dispatch through the object's vtable
+- `0x1aee60` `Em01_action_crouch_walk_around`: virtual calls dispatch through the object's vtable
+- `0x1af0f0` `Em01_action_crouch_walk`: virtual calls dispatch through the object's vtable
+- `0x1af240` `em01_action_extra`: virtual calls dispatch through the object's vtable
+- `0x1af330` `em01_action_sit_wait`: virtual calls dispatch through the object's vtable
+- `0x1af420` `em01_action_ex_entrypoint`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x1af4c0` `em01_mot_set`: virtual calls dispatch through the object's vtable
+- `0x1b0610` `om02_pl_control_stone`: virtual calls dispatch through the object's vtable
+- `0x1b0920` `om02_pl_control`: virtual calls dispatch through the object's vtable
+- `0x1b0c10` `om02_move02`: unsigned int to float conversion (sequence unverified)
+- `0x1b2200` `Om02_prog`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x1b22b0` `Om01_prog`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x1b2640` `om05_gate_open`: double arithmetic: calls the soft-double runtime as the original does
+- `0x1b30b0` `om05_init`: double arithmetic: calls the soft-double runtime as the original does
+- `0x1b34b0` `Om05_prog`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x1b35b0` `Om07_prog`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x1b3dc0` `classCHARACTER::check_execute`: labels inside nested blocks: control flow lowered to gotos
+- `0x1b3fe0` `classCHARACTER::hit_stop_init`: virtual calls dispatch through the object's vtable
+- `0x1b4f60` `classCHARACTER::weapon_throw_spd_calc2`: double arithmetic: calls the soft-double runtime as the original does
+- `0x1b9580` `classCHARACTER::com_damage_move`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x1b9f00` `classCHARACTER::com_attack_move`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x1babb0` `classCHARACTER::com_motion_rate_set`: virtual calls dispatch through the object's vtable
+- `0x1bc060` `Com_damage_elephant_nose_hold`: virtual calls dispatch through the object's vtable
+- `0x1bc650` `Com_damage_dog`: virtual calls dispatch through the object's vtable
+- `0x1bc700` `Com_damage_duck_high`: classMOTION_SPLINE has virtual functions: layout includes a vtable pointer; virtual calls dispatch through the object's vtable
+- `0x1bcae0` `Com_damage_duck_fall`: virtual calls dispatch through the object's vtable
+- `0x1bcc00` `Com_damage_duck`: virtual calls dispatch through the object's vtable
+- `0x1bcd00` `Com_damage_decius_mount_punch`: virtual calls dispatch through the object's vtable
+- `0x1bd120` `Com_damage_decius_catch_kick`: virtual calls dispatch through the object's vtable
+- `0x1bd2c0` `Com_damage_decius_rash_punch`: virtual calls dispatch through the object's vtable
+- `0x1bd4d0` `Com_damage_tiger_neck_bite`: virtual calls dispatch through the object's vtable
+- `0x1bda90` `Com_damage_tiger_normal_bite`: virtual calls dispatch through the object's vtable
+- `0x1bdf50` `Com_damage_tiger_crash`: virtual calls dispatch through the object's vtable
+- `0x1be120` `Com_damage_tiger_high`: classMOTION_SPLINE has virtual functions: layout includes a vtable pointer; virtual calls dispatch through the object's vtable
+- `0x1be610` `Com_damage_tiger_low`: virtual calls dispatch through the object's vtable
+- `0x1be740` `Com_damage_bird_dead`: virtual calls dispatch through the object's vtable
+- `0x1be830` `Com_damage_bird_burn`: virtual calls dispatch through the object's vtable
+- `0x1be950` `Com_damage_bird_low`: virtual calls dispatch through the object's vtable
+- `0x1beae0` `Com_damage_claudia_high`: classMOTION_SPLINE has virtual functions: layout includes a vtable pointer; virtual calls dispatch through the object's vtable
+- `0x1bf3d0` `Com_damage_female_gladiator_fall`: virtual calls dispatch through the object's vtable
+- `0x1bf5a0` `Com_damage_female_gladiator_burn`: virtual calls dispatch through the object's vtable
+- `0x1bf640` `Com_damage_female_gladiator_sitatuki`: virtual calls dispatch through the object's vtable
+- `0x1bf780` `Com_damage_female_gladiator_kiriage`: classMOTION_SPLINE has virtual functions: layout includes a vtable pointer; virtual calls dispatch through the object's vtable
+- `0x1bfbc0` `Com_damage_female_gladiator_crash`: virtual calls dispatch through the object's vtable
+- `0x1bfd30` `Com_damage_female_gladiator_kirimomi`: classMOTION_SPLINE has virtual functions: layout includes a vtable pointer; virtual calls dispatch through the object's vtable
+- `0x1c0200` `Com_damage_female_gladiator_high`: classMOTION_SPLINE has virtual functions: layout includes a vtable pointer; virtual calls dispatch through the object's vtable
+- `0x1c1040` `Com_damage_small_gladiator_fall`: virtual calls dispatch through the object's vtable
+- `0x1c1210` `Com_damage_small_gladiator_burn`: virtual calls dispatch through the object's vtable
+- `0x1c12b0` `Com_damage_small_gladiator_guard`: virtual calls dispatch through the object's vtable
+- `0x1c1460` `Com_damage_small_gladiator_crash`: virtual calls dispatch through the object's vtable
+- `0x1c15d0` `Com_damage_small_gladiator_kiriage`: classMOTION_SPLINE has virtual functions: layout includes a vtable pointer; virtual calls dispatch through the object's vtable
+- `0x1c19b0` `Com_damage_small_gladiator_sitatuki`: virtual calls dispatch through the object's vtable
+- `0x1c1af0` `Com_damage_small_gladiator_kirimomi`: classMOTION_SPLINE has virtual functions: layout includes a vtable pointer; virtual calls dispatch through the object's vtable
+- `0x1c1f50` `Com_damage_small_gladiator_high`: classMOTION_SPLINE has virtual functions: layout includes a vtable pointer; virtual calls dispatch through the object's vtable
+- `0x1c2b30` `Com_damage_small_gladiator_middle`: virtual calls dispatch through the object's vtable
+- `0x1c2d20` `Com_damage_large_gladiator_hip_burn`: virtual calls dispatch through the object's vtable
+- `0x1c2f60` `Com_damage_large_gladiator_fall`: virtual calls dispatch through the object's vtable
+- `0x1c3130` `Com_damage_large_gladiator_burn`: virtual calls dispatch through the object's vtable
+- `0x1c32a0` `Com_damage_large_gladiator_crash`: virtual calls dispatch through the object's vtable
+- `0x1c33f0` `Com_damage_large_gladiator_kiriage`: classMOTION_SPLINE has virtual functions: layout includes a vtable pointer; virtual calls dispatch through the object's vtable
+- `0x1c3570` `Com_damage_large_gladiator_kirimomi`: virtual calls dispatch through the object's vtable
+- `0x1c36e0` `Com_damage_large_gladiator_high`: classMOTION_SPLINE has virtual functions: layout includes a vtable pointer; virtual calls dispatch through the object's vtable
+- `0x1c42e0` `Com_damage_large_gladiator_middle`: virtual calls dispatch through the object's vtable
+- `0x1c4670` `Com_damage_large_gladiator_low`: virtual calls dispatch through the object's vtable
+- `0x1c49e0` `Com_damage_swoon`: virtual calls dispatch through the object's vtable
+- `0x1c4ab0` `Com_damage_drag`: virtual calls dispatch through the object's vtable
+- `0x1c4df0` `Com_damage_sleeper_hold`: virtual calls dispatch through the object's vtable
+- `0x1c5330` `Com_damage_guard_chariot`: virtual calls dispatch through the object's vtable
+- `0x1c54b0` `Com_damage_haziki_chariot`: virtual calls dispatch through the object's vtable
+- `0x1c5610` `Com_damage_middle_chariot`: virtual calls dispatch through the object's vtable
+- `0x1c5780` `Com_damage_low_chariot`: virtual calls dispatch through the object's vtable
+- `0x1c5910` `Com_damage_lever_pull`: virtual calls dispatch through the object's vtable
+- `0x1c5a10` `Com_damage_strangle_chain`: virtual calls dispatch through the object's vtable
+- `0x1c60d0` `Com_damage_silent_kill`: virtual calls dispatch through the object's vtable
+- `0x1c6720` `Com_damage_spear_spit`: classMOTION_SPLINE has virtual functions: layout includes a vtable pointer; virtual calls dispatch through the object's vtable
+- `0x1c7050` `com_damage_backhold_sub00`: virtual calls dispatch through the object's vtable
+- `0x1c7310` `Com_damage_backhold`: virtual calls dispatch through the object's vtable
+- `0x1c7ca0` `Com_damage_wakeup`: virtual calls dispatch through the object's vtable
+- `0x1c8300` `Com_damage_rob_critical`: virtual calls dispatch through the object's vtable
+- `0x1c86a0` `Com_damage_rob`: virtual calls dispatch through the object's vtable
+- `0x1c8ac0` `Com_damage_slip`: virtual calls dispatch through the object's vtable
+- `0x1c8b90` `Com_damage_weapon_blow`: virtual calls dispatch through the object's vtable
+- `0x1c8c80` `Com_damage_guard`: virtual calls dispatch through the object's vtable
+- `0x1c9070` `Com_damage_haziki`: virtual calls dispatch through the object's vtable
+- `0x1c91e0` `Com_damage_panic`: virtual calls dispatch through the object's vtable
+- `0x1c9290` `Com_damage_shrink`: virtual calls dispatch through the object's vtable
+- `0x1c9490` `Com_damage_burn`: virtual calls dispatch through the object's vtable
+- `0x1c95e0` `Com_damage_stun`: virtual calls dispatch through the object's vtable
+- `0x1c9780` `Com_damage_dead_fall`: virtual calls dispatch through the object's vtable
+- `0x1c9970` `Com_damage_fall`: virtual calls dispatch through the object's vtable
+- `0x1c9c80` `Com_damage_hide`: virtual calls dispatch through the object's vtable
+- `0x1c9da0` `Com_damage_crouch`: virtual calls dispatch through the object's vtable
+- `0x1c9fb0` `Com_damage_sitatuki`: virtual calls dispatch through the object's vtable
+- `0x1ca100` `Com_damage_crash`: virtual calls dispatch through the object's vtable
+- `0x1ca260` `Com_damage_kiriage`: classMOTION_SPLINE has virtual functions: layout includes a vtable pointer; virtual calls dispatch through the object's vtable
+- `0x1ca6b0` `Com_damage_kirimomi`: classMOTION_SPLINE has virtual functions: layout includes a vtable pointer; virtual calls dispatch through the object's vtable
+- `0x1cab60` `Com_damage_high`: classMOTION_SPLINE has virtual functions: layout includes a vtable pointer; virtual calls dispatch through the object's vtable
+- `0x1cbb40` `Com_damage_middle`: virtual calls dispatch through the object's vtable
+- `0x1cbe40` `Com_damage_low`: virtual calls dispatch through the object's vtable
+- `0x1cdaf0` `Om00_prog`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x1ce860` `classEFC09::efc0901_halbert`: unsigned int to float conversion (sequence unverified)
+- `0x1cfd20` `classEFC0D::efc0d01_cloud_piece`: unsigned int to float conversion (sequence unverified)
+- `0x1d04f0` `classEFC0D::cloud_piece_init`: unsigned int to float conversion (sequence unverified)
+- `0x1d0990` `classEFC0E::efc0e02_move`: unsigned int to float conversion (sequence unverified)
+- `0x1d2130` `classENEMY_MAN::density_check_init`: double arithmetic: calls the soft-double runtime as the original does
+- `0x1da0d0` `Om03_prog`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x1da270` `Com_attack_tame_ck`: virtual calls dispatch through the object's vtable
+- `0x1da760` `Com_attack_switch_tread`: virtual calls dispatch through the object's vtable
+- `0x1da9b0` `Com_attack_small_gladiator_lever_pull`: classMOTION_SPLINE has virtual functions: layout includes a vtable pointer; virtual calls dispatch through the object's vtable
+- `0x1dac50` `Com_attack_lever_pull`: classMOTION_SPLINE has virtual functions: layout includes a vtable pointer; virtual calls dispatch through the object's vtable
+- `0x1daee0` `Com_attack_sleeper_hold`: virtual calls dispatch through the object's vtable
+- `0x1db4d0` `Com_attack_strangle_chain`: virtual calls dispatch through the object's vtable
+- `0x1db930` `Com_attack_silent_kill`: virtual calls dispatch through the object's vtable
+- `0x1dbdd0` `Com_attack_german_suplex`: virtual calls dispatch through the object's vtable
+- `0x1dc280` `Com_attack_raise`: virtual calls dispatch through the object's vtable
+- `0x1dc4f0` `Com_attack_rob_critical`: virtual calls dispatch through the object's vtable
+- `0x1dc8b0` `Com_attack_rob`: virtual calls dispatch through the object's vtable
+- `0x1dd110` `Com_attack_fake`: virtual calls dispatch through the object's vtable
+- `0x1dd3f0` `Com_attack_use_potion`: virtual calls dispatch through the object's vtable
+- `0x1dd610` `Com_attack_use_food`: virtual calls dispatch through the object's vtable
+- `0x1dddb0` `Com_attack_equip_drop`: virtual calls dispatch through the object's vtable
+- `0x1de340` `Com_attack_equip_exchange`: virtual calls dispatch through the object's vtable
+- `0x1dee50` `Com_attack_equip_hand`: virtual calls dispatch through the object's vtable
+- `0x1df270` `Com_attack_equip_back`: virtual calls dispatch through the object's vtable
+- `0x1df570` `Com_attack_item`: virtual calls dispatch through the object's vtable
+- `0x1df8e0` `Com_attack_chariot_whip`: virtual calls dispatch through the object's vtable
+- `0x1dfbb0` `Com_attack_chariot_gladius`: virtual calls dispatch through the object's vtable
+- `0x1dfe40` `Com_attack_rolling`: virtual calls dispatch through the object's vtable
+- `0x1e0150` `Com_attack_appeal`: virtual calls dispatch through the object's vtable
+- `0x1e02c0` `Com_attack_shield_tackle`: virtual calls dispatch through the object's vtable
+- `0x1e0410` `Com_attack_issen`: virtual calls dispatch through the object's vtable
+- `0x1e0590` `Com_attack_chop_arms`: virtual calls dispatch through the object's vtable
+- `0x1e0790` `Com_attack_sitatuki`: virtual calls dispatch through the object's vtable
+- `0x1e0ff0` `Com_attack_sling`: virtual calls dispatch through the object's vtable
+- `0x1e1340` `com_attack_bow_sub00`: virtual calls dispatch through the object's vtable
+- `0x1e1470` `Com_attack_bow`: virtual calls dispatch through the object's vtable
+- `0x1e1aa0` `Com_attack_knife`: virtual calls dispatch through the object's vtable
+- `0x1e1ba0` `Com_attack_torch`: virtual calls dispatch through the object's vtable
+- `0x1e1c90` `Com_attack_shield`: virtual calls dispatch through the object's vtable
+- `0x1e2000` `Com_attack_kick`: virtual calls dispatch through the object's vtable
+- `0x1e2140` `Com_attack_tuki`: labels inside nested blocks: control flow lowered to gotos; virtual calls dispatch through the object's vtable
+- `0x1e2b00` `Com_attack_great_sword_low`: virtual calls dispatch through the object's vtable
+- `0x1e2be0` `Com_attack_great_sword_normal`: virtual calls dispatch through the object's vtable
+- `0x1e2fe0` `Com_attack_spear_spit`: virtual calls dispatch through the object's vtable
+- `0x1e3400` `Com_attack_spear_low`: virtual calls dispatch through the object's vtable
+- `0x1e34e0` `Com_attack_spear_normal`: virtual calls dispatch through the object's vtable
+- `0x1e37a0` `Com_attack_maul_low`: virtual calls dispatch through the object's vtable
+- `0x1e38e0` `Com_attack_maul_normal`: virtual calls dispatch through the object's vtable
+- `0x1e3e80` `Com_attack_halbert_low`: virtual calls dispatch through the object's vtable
+- `0x1e4230` `Com_attack_halbert_normal`: virtual calls dispatch through the object's vtable
+- `0x1e4390` `Com_attack_morningstar_normal`: virtual calls dispatch through the object's vtable
+- `0x1e4540` `Com_attack_axe_normal`: virtual calls dispatch through the object's vtable
+- `0x1e4740` `Com_attack_scimitar_normal`: virtual calls dispatch through the object's vtable
+- `0x1e4a70` `Com_attack_gladius_normal`: virtual calls dispatch through the object's vtable
+- `0x1e4d80` `Com_attack_punch_l`: virtual calls dispatch through the object's vtable
+- `0x1e5000` `Com_attack_punch_r`: virtual calls dispatch through the object's vtable
+- `0x1e5c70` `om04_init`: double arithmetic: calls the soft-double runtime as the original does
+- `0x1e5fd0` `Om04_prog`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x1e6d60` `classAREA::area_main`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x1eb240` `classEFC_SYS_COMMON::entry`: calls through a pointer to member function via `__ptmf_scall` (0x100390); the entry's address travels in `$t9`, which the port does not pass; calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x1eb870` `classEFC_SYS_COMMON::move`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x1ed2e0` `classEFC_PCKT_SYS::move`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x1ed3a0` `classEFFECT::entry17_mass_packet_polygon`: unsigned int to float conversion (sequence unverified)
+- `0x1ed800` `classEFFECT::entry16_scissor_polygon`: unsigned int to float conversion (sequence unverified)
+- `0x1ee700` `classEFFECT::entry14_spline_polyline_h`: unsigned int to float conversion (sequence unverified)
+- `0x1ef380` `classEFFECT::entry13_polyline_h_stq`: unsigned int to float conversion (sequence unverified)
+- `0x1efe30` `classEFFECT::entry12_polyline_h`: unsigned int to float conversion (sequence unverified)
+- `0x1f06b0` `classEFFECT::entry11_packet_line8`: labels inside nested blocks: control flow lowered to gotos
+- `0x1f0990` `classEFFECT::entry10_polyline_stq`: unsigned int to float conversion (sequence unverified)
+- `0x1f3040` `classEFFECT::entry0a_packet_line4`: labels inside nested blocks: control flow lowered to gotos
+- `0x1f3340` `classEFFECT::entry09_packet_line2`: labels inside nested blocks: control flow lowered to gotos
+- `0x1f35c0` `classEFFECT::entry08_packet_particle`: labels inside nested blocks: control flow lowered to gotos
+- `0x1f37f0` `classEFFECT::entry07_movie_polygon`: unsigned int to float conversion (sequence unverified)
+- `0x1f4f40` `classEFFECT::entry06_divide_polygon`: unsigned int to float conversion (sequence unverified)
+- `0x1f6910` `classEFFECT::entry05_spline_polyline`: unsigned int to float conversion (sequence unverified)
+- `0x1f7590` `classEFFECT::entry04_spline_blur`: unsigned int to float conversion (sequence unverified)
+- `0x1f8030` `classEFFECT::entry03_polyline`: unsigned int to float conversion (sequence unverified)
+- `0x1f88c0` `classEFFECT::entry02_polygon`: unsigned int to float conversion (sequence unverified)
+- `0x1fab50` `Om06_prog`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x1fca30` `classAUDIENCE::move`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x1fe3c0` `Colosseum_Ext_Cockpit`: labels inside nested blocks: control flow lowered to gotos
+- `0x209430` `classCOCKPIT::entry_arrow`: unsigned int to float conversion (sequence unverified)
+- `0x20f400` `classGAUGE::entry00_life_gauge`: double arithmetic: calls the soft-double runtime as the original does; falls off the end of a non-void function
+- `0x212e80` `Om08_prog`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x213190` `Num_print`: double arithmetic: calls the soft-double runtime as the original does
+- `0x213d30` `classMESSAGE::command_check`: labels inside nested blocks: control flow lowered to gotos
+- `0x216a80` `classMESSAGE::print_move_sub`: labels inside nested blocks: control flow lowered to gotos
+- `0x217200` `classMESSAGE::queue_move`: labels inside nested blocks: control flow lowered to gotos
+- `0x219a10` `npc00_mot_set`: virtual calls dispatch through the object's vtable
+- `0x21b2b0` `classEFC06::efc0600_torch`: unsigned int to float conversion (sequence unverified)
+- `0x21eff0` `classMODEL_BASE::make_specular_parts_trans3`: unsigned int to float conversion (sequence unverified)
+- `0x21fac0` `classMODEL_BASE::make_specular_parts_trans2`: unsigned int to float conversion (sequence unverified)
+- `0x220b50` `classMODEL_BASE::parts_status_exec`: unsigned int to float conversion (sequence unverified)
+- `0x222660` `classMODEL_BASE::init`: virtual calls dispatch through the object's vtable
+- `0x225780` `classLIGHT::get_light_matrix`: unsigned int to float conversion (sequence unverified)
+- `0x225f10` `classLIGHT::apply`: unsigned int to float conversion (sequence unverified)
+- `0x226b30` `classSNDDRV::auto_delay_system`: unsigned int to float conversion (sequence unverified)
+- `0x227210` `classSNDDRV::sdt_extraction`: labels inside nested blocks: control flow lowered to gotos
+- `0x22c770` `classSNDSYS::route_se_set`: labels inside nested blocks: control flow lowered to gotos
+- `0x22d5c0` `classEM_CTRLCODE::free_arg_get_int`: falls off the end of a non-void function
+- `0x22e610` `classEM_CTRLCODE::write_reg`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x22e710` `classEM_CTRLCODE::read_reg`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them; falls off the end of a non-void function
+- `0x235860` `Em_parameter_read`: labels inside nested blocks: control flow lowered to gotos
+- `0x23c200` `Motion_class_set`: classMOTION_BASE has virtual functions: layout includes a vtable pointer; classMOTION_EVENT has virtual functions: layout includes a vtable pointer; classMOTION_SPLINE has virtual functions: layout includes a vtable pointer; placement new: calls operator new, then the implicit constructor's vtable stores
+- `0x23e740` `classMOTION_SPLINE::hokan`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x240080` `classMOTION_SPLINE::hermite`: unsigned int to float conversion (sequence unverified)
+- `0x240510` `classMOTION_SPLINE::move_sub`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them; unsigned int to float conversion (sequence unverified)
+- `0x2454a0` `classEMNPC_CORE::helmet_steal_req`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x245500` `classEMNPC_CORE::cloth_steal_req`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x2472b0` `classEMNPC_CORE::em_om_around_search`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x247440` `classEMNPC_CORE::em_om_sight_search`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x247800` `classEMNPC_CORE::em_useful_weapon_indicator_search`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x247ae0` `classEMNPC_CORE::em_useful_weapon_around_search`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x247dd0` `classEMNPC_CORE::em_useful_weapon_sight_search`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x249d10` `classEMNPC_CORE::die_start`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x24a400` `classEMNPC_CORE::damage_start`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x24a630` `Emnpc_attack_result_check`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x24b590` `Emnpc_damage_result_check`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x24d7f0` `classEMNPC_CORE::core_move`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them; classMOTION_SPLINE has virtual functions: layout includes a vtable pointer; virtual calls dispatch through the object's vtable
+- `0x24eb20` `classEMNPC_CORE::dead_set_check`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x24eee0` `classEMNPC_CORE::init_param_motion_init`: virtual calls dispatch through the object's vtable
+- `0x24f3f0` `classEMNPC_CORE::model_com_init`: classMODEL has virtual functions: layout includes a vtable pointer; placement new: calls operator new, then the implicit constructor's vtable stores
+- `0x24f5c0` `classEMNPC_CORE::core_init`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x24f9b0` `classEMNPC_CORE::emnpc_main`: calls through a pointer to member function via `__ptmf_scall` (0x100390); the entry's address travels in `$t9`, which the port does not pass
+- `0x2500e0` `func_2500e0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x250100` `Human_die`: virtual calls dispatch through the object's vtable
+- `0x250410` `Human_damage_emc_damage`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x250830` `Human_damage`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x250f80` `Human_motion_play_func_move`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x250fd0` `Human_motion_set`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x2510d0` `Human_task_motion`: virtual calls dispatch through the object's vtable
+- `0x251720` `Human_action_walk_fix_around`: virtual calls dispatch through the object's vtable
+- `0x251910` `action_ladder_main`: classMOTION_SPLINE has virtual functions: layout includes a vtable pointer; virtual calls dispatch through the object's vtable
+- `0x252b90` `Human_action_ladder`: classMOTION_SPLINE has virtual functions: layout includes a vtable pointer; virtual calls dispatch through the object's vtable
+- `0x2530f0` `human_wep_exchange_main`: virtual calls dispatch through the object's vtable
+- `0x2537a0` `Human_action_move_sidestep`: virtual calls dispatch through the object's vtable
+- `0x253920` `Human_action_move_step`: virtual calls dispatch through the object's vtable
+- `0x253a10` `Human_action_quick_turn`: virtual calls dispatch through the object's vtable
+- `0x253be0` `Human_task_action`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x2542d0` `Human_move_rot_spd_get`: falls off the end of a non-void function
+- `0x254320` `Human_move_approach_core`: falls off the end of a non-void function
+- `0x254960` `Human_task_move`: falls off the end of a non-void function; virtual calls dispatch through the object's vtable
+- `0x2560f0` `Human_task`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x256280` `Human_move`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x256830` `em02_demo`: virtual calls dispatch through the object's vtable
+- `0x257180` `em02_die_chop00`: virtual calls dispatch through the object's vtable
+- `0x257660` `em02_die`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them; virtual calls dispatch through the object's vtable
+- `0x257e50` `em02_damage_pushed_reaction`: virtual calls dispatch through the object's vtable
+- `0x257fd0` `em02_damage_fake_attack`: virtual calls dispatch through the object's vtable
+- `0x258350` `em02_damage`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x258d40` `em02_atck_fake`: virtual calls dispatch through the object's vtable
+- `0x258e40` `em02_atck_sword_normal`: virtual calls dispatch through the object's vtable
+- `0x259030` `em02_atck_wep_throw`: virtual calls dispatch through the object's vtable
+- `0x259300` `em02_atck_wall_kick`: classMOTION_SPLINE has virtual functions: layout includes a vtable pointer; virtual calls dispatch through the object's vtable
+- `0x259820` `em02_atck_kick_r`: virtual calls dispatch through the object's vtable
+- `0x259950` `em02_atck_punch_l`: virtual calls dispatch through the object's vtable
+- `0x259a90` `em02_atck_knife_downatck20`: classMOTION_SPLINE has virtual functions: layout includes a vtable pointer; virtual calls dispatch through the object's vtable
+- `0x259b60` `em02_atck_knife_downatck`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x259c40` `em02_atck_knife_jump30`: virtual calls dispatch through the object's vtable
+- `0x259cc0` `em02_atck_knife_jump20`: classMOTION_SPLINE has virtual functions: layout includes a vtable pointer; virtual calls dispatch through the object's vtable
+- `0x259d90` `em02_atck_knife_jump10`: virtual calls dispatch through the object's vtable
+- `0x259ea0` `em02_atck_knife_jump00`: virtual calls dispatch through the object's vtable
+- `0x259f30` `em02_atck_knife_jump`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x259ff0` `em02_atck_knife_thrust`: virtual calls dispatch through the object's vtable
+- `0x25a150` `em02_atck_knife_normal`: labels inside nested blocks: control flow lowered to gotos; virtual calls dispatch through the object's vtable
+- `0x25a500` `em02_attack_entrypoint`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x25a550` `em02_action_lever_pull`: classMOTION_SPLINE has virtual functions: layout includes a vtable pointer; virtual calls dispatch through the object's vtable
+- `0x25a950` `em02_action_plead_life`: virtual calls dispatch through the object's vtable
+- `0x25add0` `em02_action_burn_end`: virtual calls dispatch through the object's vtable
+- `0x25aeb0` `em02_action_burn_start`: virtual calls dispatch through the object's vtable
+- `0x25afa0` `em02_action_turn_wall`: virtual calls dispatch through the object's vtable
+- `0x25b140` `em02_action_jump_down`: classMOTION_SPLINE has virtual functions: layout includes a vtable pointer; virtual calls dispatch through the object's vtable
+- `0x25b350` `em02_action_back_roll`: virtual calls dispatch through the object's vtable
+- `0x25b420` `em02_action_side_roll`: virtual calls dispatch through the object's vtable
+- `0x25b5e0` `func_25b5e0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x25b650` `em02_mot_set`: virtual calls dispatch through the object's vtable
+- `0x262020` `classCAMERA_CTRL::move_type16`: unsigned int to float conversion (sequence unverified)
+- `0x266800` `classCAMERA_CTRL::move_type06`: double arithmetic: calls the soft-double runtime as the original does
+- `0x267440` `classCAMERA_CTRL::move_type01`: double arithmetic: calls the soft-double runtime as the original does
+- `0x268bf0` `classCAMERA_CTRL_DATA::hit_ck`: unsigned int to float conversion (sequence unverified)
+- `0x269450` `classCAMERA_CTRL::move`: labels inside nested blocks: control flow lowered to gotos
+- `0x26b4b0` `Wpcd_prog`: virtual calls dispatch through the object's vtable
+- `0x26b5a0` `wpcd_prog_sub`: virtual calls dispatch through the object's vtable
+- `0x271770` `Wp0c_prog`: unsigned int to float conversion (sequence unverified)
+- `0x2765f0` `Om09_prog`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x276d60` `efc1000_pckt_fog_move`: unsigned int to float conversion (sequence unverified)
+- `0x277070` `classEFC10::efc1000_fog`: unsigned int to float conversion (sequence unverified)
+- `0x2774e0` `func_2774e0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x277500` `npc01_fall`: classMOTION_BASE has virtual functions: layout includes a vtable pointer; virtual calls dispatch through the object's vtable
+- `0x277690` `npc01_damage_slip`: virtual calls dispatch through the object's vtable
+- `0x277770` `npc01_damage_swoon`: virtual calls dispatch through the object's vtable
+- `0x2778c0` `npc01_damage`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x277c10` `npc01_pl_ctrl`: virtual calls dispatch through the object's vtable
+- `0x277e10` `npc01_atck_revenge_punch`: virtual calls dispatch through the object's vtable
+- `0x277f10` `npc01_atck_punch_r`: virtual calls dispatch through the object's vtable
+- `0x278010` `npc01_atck_punch_l`: virtual calls dispatch through the object's vtable
+- `0x278110` `func_278110`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x278130` `Npc01_action_dmg_low`: virtual calls dispatch through the object's vtable
+- `0x278200` `npc01_action_dart_reaction`: virtual calls dispatch through the object's vtable
+- `0x278310` `npc01_action_shrink_powder`: virtual calls dispatch through the object's vtable
+- `0x2783e0` `npc01_action_sneeze`: virtual calls dispatch through the object's vtable
+- `0x2784c0` `Npc01_action_down`: virtual calls dispatch through the object's vtable
+- `0x278640` `Npc01_action_falldown`: virtual calls dispatch through the object's vtable
+- `0x278740` `Npc01_action_head_swim`: virtual calls dispatch through the object's vtable
+- `0x278850` `Npc01_action_article_reaction`: virtual calls dispatch through the object's vtable
+- `0x278a30` `npc01_action_pour`: virtual calls dispatch through the object's vtable
+- `0x278b00` `Npc01_action_pick_wep`: virtual calls dispatch through the object's vtable
+- `0x278cb0` `Npc01_action_confuse`: virtual calls dispatch through the object's vtable
+- `0x278ed0` `npc01_action_deg90_turn`: virtual calls dispatch through the object's vtable
+- `0x279070` `npc01_action_wait_talk`: virtual calls dispatch through the object's vtable
+- `0x279120` `npc01_action_fire_fail`: virtual calls dispatch through the object's vtable
+- `0x279260` `npc01_action_fire_success`: virtual calls dispatch through the object's vtable
+- `0x2793a0` `npc01_action_fire_ready`: virtual calls dispatch through the object's vtable
+- `0x279770` `npc01_action_entrypoint`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x279950` `npc01_mot_set`: virtual calls dispatch through the object's vtable
+- `0x27a0b0` `npc04_mot_set`: virtual calls dispatch through the object's vtable
+- `0x27b670` `classEFC11::efc1103_powder_smoke_screen`: unsigned int to float conversion (sequence unverified)
+- `0x281f40` `pl10_attack_throw_l`: virtual calls dispatch through the object's vtable
+- `0x2821b0` `pl10_attack_throw_r`: virtual calls dispatch through the object's vtable
+- `0x2828d0` `pl10_move_peep`: virtual calls dispatch through the object's vtable
+- `0x282e00` `pl10_move_into_vase`: virtual calls dispatch through the object's vtable
+- `0x283230` `pl10_move_leap`: classMOTION_SPLINE has virtual functions: layout includes a vtable pointer; virtual calls dispatch through the object's vtable
+- `0x2838b0` `pl10_move_climb`: classMOTION_SPLINE has virtual functions: layout includes a vtable pointer; virtual calls dispatch through the object's vtable
+- `0x283c60` `pl10_move_hang`: classMOTION_SPLINE has virtual functions: layout includes a vtable pointer; virtual calls dispatch through the object's vtable
+- `0x284260` `pl10_move_stepwalk_hiddenhand`: virtual calls dispatch through the object's vtable
+- `0x284670` `pl10_move_lockon_hiddenhand`: virtual calls dispatch through the object's vtable
+- `0x284720` `pl10_move_run_shift`: virtual calls dispatch through the object's vtable
+- `0x284830` `pl10_move_hide_crouch_move`: virtual calls dispatch through the object's vtable
+- `0x284980` `pl10_move_hide_crouch_search`: classMOTION has virtual functions: layout includes a vtable pointer; virtual calls dispatch through the object's vtable
+- `0x284c20` `pl10_move_hide_crouch_shift`: virtual calls dispatch through the object's vtable
+- `0x285040` `pl10_move_hide_crouch_turn`: virtual calls dispatch through the object's vtable
+- `0x285430` `pl10_move_hide_crouch_walk`: classMOTION has virtual functions: layout includes a vtable pointer; virtual calls dispatch through the object's vtable
+- `0x2856c0` `pl10_move_hide_crouch`: virtual calls dispatch through the object's vtable
+- `0x285800` `pl10_move_hide_search`: virtual calls dispatch through the object's vtable
+- `0x285ac0` `pl10_move_hide_shift`: virtual calls dispatch through the object's vtable
+- `0x285f00` `pl10_move_hide_turn`: virtual calls dispatch through the object's vtable
+- `0x2864d0` `pl10_move_hide_walk`: virtual calls dispatch through the object's vtable
+- `0x286750` `pl10_move_hide`: virtual calls dispatch through the object's vtable
+- `0x286890` `pl10_move_drag_shift`: virtual calls dispatch through the object's vtable
+- `0x286ba0` `pl10_move_drag_walk`: virtual calls dispatch through the object's vtable
+- `0x286ee0` `pl10_move_drag`: virtual calls dispatch through the object's vtable
+- `0x288010` `Pl10_main`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x2896c0` `classWORLD_MAP::appear_point_info_calc`: labels inside nested blocks: control flow lowered to gotos
+- `0x28d2d0` `classEMNPC_UNIT::core_move`: calls through a pointer to member function via `__ptmf_scall` (0x100390); the entry's address travels in `$t9`, which the port does not pass
+- `0x28d9e0` `classEMNPC_UNIT::unit_main`: calls through a pointer to member function via `__ptmf_scall` (0x100390); the entry's address travels in `$t9`, which the port does not pass
+- `0x28dbe0` `Emc_env_damage_ang_calc`: falls off the end of a non-void function
+- `0x28ef20` `env_com_wait_end_term_check_sub`: virtual calls dispatch through the object's vtable
+- `0x290ae0` `Emc_env_around_char_search`: labels inside nested blocks: control flow lowered to gotos
+- `0x290c50` `Emc_env_sight_char_search`: labels inside nested blocks: control flow lowered to gotos
+- `0x291970` `Emc_env_target_char_group_get`: falls off the end of a non-void function
+- `0x2919f0` `Emc_env_char_group_get`: falls off the end of a non-void function
+- `0x295f90` `Om0a_prog`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x2973b0` `Om0e_prog`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x298ef0` `classCTRL::ctrl_move`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x298fb0` `classCTRL::ctrl_init`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x2990c0` `classCTRL::ctrl_main`: calls through a pointer to member function via `__ptmf_scall` (0x100390); the entry's address travels in `$t9`, which the port does not pass
+- `0x29b280` `Om80_prog`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x29f7f0` `func_29f7f0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x29f830` `func_29f830`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x29f940` `em44_move_normal`: virtual calls dispatch through the object's vtable
+- `0x29fb50` `em44_move`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x2a0030` `CPK_read_partial_decode`: labels inside nested blocks: control flow lowered to gotos
+- `0x2a0170` `bzDecompressInit`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x2a0280` `unRLE_obuf_to_output_FAST`: labels inside nested blocks: control flow lowered to gotos
+- `0x2a12b0` `bzDecompressEnd`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x2a4a70` `area0a0_prog`: calls a function with fewer arguments than its mangled name declares: the rest pass through from this function's own registers
+- `0x2a6990` `func_2a6990`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x2a69b0` `func_2a69b0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x2a69f0` `func_2a69f0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x2a6a10` `efc1301_pckt_move`: double arithmetic: calls the soft-double runtime as the original does; unsigned int to float conversion (sequence unverified)
+- `0x2a6fd0` `efc1300_pckt_move`: double arithmetic: calls the soft-double runtime as the original does; unsigned int to float conversion (sequence unverified)
+- `0x2a8aa0` `classEVENT::ev_camera_d`: unsigned int to float conversion (sequence unverified)
+- `0x2aabc0` `classEVENT::event_main`: calls through a pointer to member function via `__ptmf_scall` (0x100390); the entry's address travels in `$t9`, which the port does not pass
+- `0x2aba00` `classEVENT::ev_scheduler_main`: labels inside nested blocks: control flow lowered to gotos
+- `0x2abe30` `classACTOR::act_motion_setup`: virtual calls dispatch through the object's vtable
+- `0x2ac130` `classACTOR::actor_move`: virtual calls dispatch through the object's vtable
+- `0x2acf20` `classACTOR::actor_main`: calls through a pointer to member function via `__ptmf_scall` (0x100390); the entry's address travels in `$t9`, which the port does not pass
+- `0x2ad370` `pl03_move_die`: virtual calls dispatch through the object's vtable
+- `0x2ada80` `pl03_move_equip_exchange`: virtual calls dispatch through the object's vtable
+- `0x2adcc0` `pl03_move_slide_attack`: virtual calls dispatch through the object's vtable
+- `0x2ade10` `pl03_move_step`: virtual calls dispatch through the object's vtable
+- `0x2adf70` `pl03_move_guard`: virtual calls dispatch through the object's vtable
+- `0x2ae3c0` `pl03_move_lockon`: virtual calls dispatch through the object's vtable
+- `0x2ae6f0` `pl03_move_demo_lose`: virtual calls dispatch through the object's vtable
+- `0x2ae770` `pl03_move_demo_win`: virtual calls dispatch through the object's vtable
+- `0x2ae7f0` `pl03_move_demo_start`: virtual calls dispatch through the object's vtable
+- `0x2ae860` `pl03_move_speed_down`: virtual calls dispatch through the object's vtable
+- `0x2ae900` `pl03_move_speed_up`: virtual calls dispatch through the object's vtable
+- `0x2aea70` `pl03_move_wait`: virtual calls dispatch through the object's vtable
+- `0x2afc90` `Pl03_main`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x2b1700` `efc1400_pckt_move`: unsigned int to float conversion (sequence unverified)
+- `0x2b1bb0` `classEFC14::efc1400_snow`: unsigned int to float conversion (sequence unverified)
+- `0x2b2790` `Em06_die`: virtual calls dispatch through the object's vtable
+- `0x2b2b20` `Em06_damage`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x2b2fd0` `em06_atck_normal_r`: virtual calls dispatch through the object's vtable
+- `0x2b31b0` `em2f_action_throw`: virtual calls dispatch through the object's vtable
+- `0x2b32c0` `em2f_action_front_keep`: classMOTION_SPLINE has virtual functions: layout includes a vtable pointer; virtual calls dispatch through the object's vtable
+- `0x2b3580` `em06_action_start_wait`: virtual calls dispatch through the object's vtable
+- `0x2b36f0` `em06_action_guard`: virtual calls dispatch through the object's vtable
+- `0x2b3970` `em06_action_step`: virtual calls dispatch through the object's vtable
+- `0x2b3c50` `em06_action_target_approach`: classMOTION_SPLINE has virtual functions: layout includes a vtable pointer; virtual calls dispatch through the object's vtable
+- `0x2b4050` `em06_action_speed_ctrl`: classMOTION_SPLINE has virtual functions: layout includes a vtable pointer; virtual calls dispatch through the object's vtable
+- `0x2b44a0` `em06_action_speed_down`: classMOTION_SPLINE has virtual functions: layout includes a vtable pointer; virtual calls dispatch through the object's vtable
+- `0x2b45c0` `action_speed_up_core`: classMOTION_SPLINE has virtual functions: layout includes a vtable pointer; virtual calls dispatch through the object's vtable
+- `0x2b46e0` `em06_action_speed_up`: virtual calls dispatch through the object's vtable
+- `0x2b4780` `em06_action_wait`: virtual calls dispatch through the object's vtable
+- `0x2b5ea0` `Em06_move`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x2bded0` `classSCREFC::update_cross_fade`: unsigned int to float conversion (sequence unverified)
+- `0x2be0e0` `classSCREFC::screfc_cross_fade`: unsigned int to float conversion (sequence unverified)
+- `0x2c04c0` `classSCREFC::screfc_gradation_fog`: unsigned int to float conversion (sequence unverified)
+- `0x2c1870` `classSCREFC::screfc_focus`: unsigned int to float conversion (sequence unverified)
+- `0x2c3070` `classSCREFC::update_light_scattering`: unsigned int to float conversion (sequence unverified)
+- `0x2c36f0` `classSCREFC::screfc_light_scattering`: unsigned int to float conversion (sequence unverified)
+- `0x2c6910` `classSCREFC::update_procedural_mist`: unsigned int to float conversion (sequence unverified)
+- `0x2c7060` `classSCREFC::screfc_procedural_mist`: unsigned int to float conversion (sequence unverified)
+- `0x2cde50` `classSCREFC::screfc_heat_haze`: unsigned int to float conversion (sequence unverified)
+- `0x2d0620` `classSCREFC::screfc_depth_of_field`: unsigned int to float conversion (sequence unverified)
+- `0x2d1830` `classSCREFC::update_lens_flare`: unsigned int to float conversion (sequence unverified)
+- `0x2d1fd0` `classSCREFC::screfc_lens_flare`: unsigned int to float conversion (sequence unverified)
+- `0x2d3a50` `classSCREFC::update_light_glare`: unsigned int to float conversion (sequence unverified)
+- `0x2d41b0` `classSCREFC::screfc_light_glare`: unsigned int to float conversion (sequence unverified)
+- `0x2d5670` `classSCREFC::update_directional_glow`: unsigned int to float conversion (sequence unverified)
+- `0x2d5c30` `classSCREFC::screfc_directional_glow`: unsigned int to float conversion (sequence unverified)
+- `0x2daeb0` `classSCREFC::screfc_thermography`: unsigned int to float conversion (sequence unverified)
+- `0x2e0d70` `classSCREFC::screfc_star_glare`: unsigned int to float conversion (sequence unverified)
+- `0x2e67e0` `efc1500_pckt_move`: unsigned int to float conversion (sequence unverified)
+- `0x2e7330` `classEFC16::efc1601_move`: unsigned int to float conversion (sequence unverified)
+- `0x2e79c0` `classEFC16::efc1600_move`: double arithmetic: calls the soft-double runtime as the original does
+- `0x2e8d60` `Em07_die`: virtual calls dispatch through the object's vtable
+- `0x2e8ec0` `damage_haziki`: virtual calls dispatch through the object's vtable
+- `0x2e8f80` `damage_guard`: virtual calls dispatch through the object's vtable
+- `0x2e9090` `damage_normal`: virtual calls dispatch through the object's vtable
+- `0x2e9150` `em07_damage`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x2e9280` `em07_attack_result_check`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x2e9480` `em07_atck_normal`: virtual calls dispatch through the object's vtable
+- `0x2e9630` `em07_attack_entrypoint`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x2e9650` `em07_action_guard`: virtual calls dispatch through the object's vtable
+- `0x2e9730` `func_2e9730`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x2e9760` `em07_mot_set`: virtual calls dispatch through the object's vtable
+- `0x2e9980` `Em07_init`: virtual calls dispatch through the object's vtable
+- `0x2e9ad0` `classMISSION_DEMO_IMAGE::img_entry_09`: unsigned int to float conversion (sequence unverified)
+- `0x2e9de0` `classMISSION_DEMO_IMAGE::img_entry_08`: unsigned int to float conversion (sequence unverified)
+- `0x2efa60` `func_2efa60`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x2efaa0` `func_2efaa0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x2efb80` `func_2efb80`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x2efbc0` `func_2efbc0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x2f14c0` `Om10_prog`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x2f29f0` `Em05_die_052`: virtual calls dispatch through the object's vtable
+- `0x2f2ba0` `em05_action_watch`: virtual calls dispatch through the object's vtable
+- `0x2f2cb0` `em05_action_whistle_call`: virtual calls dispatch through the object's vtable
+- `0x2f2da0` `em05_action_beckon_call`: virtual calls dispatch through the object's vtable
+- `0x2f2eb0` `em05_action_sleep_wake`: virtual calls dispatch through the object's vtable
+- `0x2f3030` `em05_action_sleep_wait`: virtual calls dispatch through the object's vtable
+- `0x2f3120` `em05_action_ex_entrypoint`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x2f3360` `em04_action_salute`: virtual calls dispatch through the object's vtable
+- `0x2f3440` `em04_action_ex_entrypoint`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x2f37e0` `Om42_prog`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x2f3ae0` `func_2f3ae0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x2f3b20` `func_2f3b20`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x2f7920` `classBGM_TASK::bgm_play_start`: unsigned int to float conversion (sequence unverified)
+- `0x2f7b00` `classBGM_TASK::task_move`: labels inside nested blocks: control flow lowered to gotos
+- `0x2fdf00` `classSTATUS::trans`: unsigned int to float conversion (sequence unverified)
+- `0x2ffff0` `em09_fall`: classMOTION_BASE has virtual functions: layout includes a vtable pointer; virtual calls dispatch through the object's vtable
+- `0x3001b0` `em09_damage_high`: classMOTION_SPLINE has virtual functions: layout includes a vtable pointer; virtual calls dispatch through the object's vtable
+- `0x3004f0` `em09_damage_slip`: virtual calls dispatch through the object's vtable
+- `0x300600` `em09_damage_pot`: virtual calls dispatch through the object's vtable
+- `0x300810` `Em09_damage_swoon`: virtual calls dispatch through the object's vtable
+- `0x300f30` `em09_damage_sprinkle_lime`: virtual calls dispatch through the object's vtable
+- `0x3010a0` `Em09_damage_emc_damage`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x301340` `em09_damage`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3016f0` `em09_pl_ctrl`: virtual calls dispatch through the object's vtable
+- `0x301a70` `em09_atck_sitatuki`: virtual calls dispatch through the object's vtable
+- `0x301df0` `em09_atck_tackle`: virtual calls dispatch through the object's vtable
+- `0x301f10` `em09_atck_gladius_side`: virtual calls dispatch through the object's vtable
+- `0x3020a0` `func_3020a0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3020c0` `em09_action_standup_chair`: virtual calls dispatch through the object's vtable
+- `0x3021b0` `em09_action_sit_chair`: virtual calls dispatch through the object's vtable
+- `0x302350` `em09_action_dmg_middle`: virtual calls dispatch through the object's vtable
+- `0x302410` `em09_action_dmg_low`: virtual calls dispatch through the object's vtable
+- `0x3024d0` `em09_action_stretch`: virtual calls dispatch through the object's vtable
+- `0x3025a0` `em09_action_relax`: virtual calls dispatch through the object's vtable
+- `0x302730` `em09_action_shake_up`: virtual calls dispatch through the object's vtable
+- `0x302b70` `em09_action_call_soldier`: virtual calls dispatch through the object's vtable
+- `0x302c40` `em09_action_look_around`: virtual calls dispatch through the object's vtable
+- `0x302d30` `em09_action_sword_fake`: virtual calls dispatch through the object's vtable
+- `0x302e40` `em09_action_doubt`: virtual calls dispatch through the object's vtable
+- `0x302ff0` `em09_action_drive_away`: virtual calls dispatch through the object's vtable
+- `0x303100` `em09_action_say_wait_end`: virtual calls dispatch through the object's vtable
+- `0x303210` `em09_action_say_wait`: virtual calls dispatch through the object's vtable
+- `0x303310` `em09_action_sword_put`: virtual calls dispatch through the object's vtable
+- `0x303480` `em09_action_look`: virtual calls dispatch through the object's vtable
+- `0x3036a0` `em09_action_stop`: virtual calls dispatch through the object's vtable
+- `0x303810` `em09_action_say_stop`: virtual calls dispatch through the object's vtable
+- `0x303980` `em09_action_doubt_watch`: virtual calls dispatch through the object's vtable
+- `0x303b00` `em09_action_sword_set`: virtual calls dispatch through the object's vtable
+- `0x303ce0` `func_303ce0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x303d40` `em09_mot_set`: virtual calls dispatch through the object's vtable
+- `0x304170` `ctrl06_move_main`: unsigned int to float conversion (sequence unverified)
+- `0x304590` `func_304590`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3045d0` `func_3045d0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x304610` `classWATER_SURFACE::add_impulse`: unsigned int to float conversion (sequence unverified)
+- `0x304740` `classWATER_SURFACE::draw`: unsigned int to float conversion (sequence unverified)
+- `0x30bce0` `classEFC19::efc1900_smoke`: unsigned int to float conversion (sequence unverified)
+- `0x30c4d0` `em34_action_sit_limp`: virtual calls dispatch through the object's vtable
+- `0x30c590` `func_30c590`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x30c5b0` `em34_mot_set`: virtual calls dispatch through the object's vtable
+- `0x30c990` `func_30c990`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x30c9b0` `func_30c9b0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x30c9f0` `func_30c9f0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x30ca10` `em2b_damage`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x30cb50` `em2b_pl_ctrl`: virtual calls dispatch through the object's vtable
+- `0x30ccd0` `func_30ccd0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x30ccf0` `em2b_action_climb_down`: classMOTION_SPLINE has virtual functions: layout includes a vtable pointer; virtual calls dispatch through the object's vtable
+- `0x30cea0` `em2b_action_climb_up`: classMOTION_SPLINE has virtual functions: layout includes a vtable pointer; virtual calls dispatch through the object's vtable
+- `0x30d050` `func_30d050`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x30d0e0` `em2b_mot_set`: virtual calls dispatch through the object's vtable
+- `0x30d3a0` `Em2b_init`: virtual calls dispatch through the object's vtable
+- `0x30e670` `Om40_prog`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x310b00` `Om18_prog`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3123e0` `Om1a_prog`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x313680` `om46_move`: unsigned int to float conversion (sequence unverified)
+- `0x313a70` `Om46_prog`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3140c0` `Om85_prog`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x314bb0` `em29_damage`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x314d20` `func_314d20`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x314d40` `func_314d40`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x314d70` `em29_mot_set`: virtual calls dispatch through the object's vtable
+- `0x3182a0` `area0e0_prog`: labels inside nested blocks: control flow lowered to gotos
+- `0x3190d0` `classEFC1A::efc1a02_move`: double arithmetic: calls the soft-double runtime as the original does; unsigned int to float conversion (sequence unverified)
+- `0x319cc0` `classEFC1A::efc1a01_move`: unsigned int to float conversion (sequence unverified)
+- `0x31a490` `classEFC1A::efc1a00_move`: unsigned int to float conversion (sequence unverified)
+- `0x31b940` `classMIMESEQ::seek_frame`: unsigned int to float conversion (sequence unverified)
+- `0x31c000` `classMIMESEQ::proceed_frame`: unsigned int to float conversion (sequence unverified)
+- `0x31c810` `classEFC1B::efc1b07_move`: unsigned int to float conversion (sequence unverified)
+- `0x31cdd0` `classEFC1B::efc1b06_move`: unsigned int to float conversion (sequence unverified)
+- `0x31d370` `classEFC1B::efc1b05_move`: double arithmetic: calls the soft-double runtime as the original does; unsigned int to float conversion (sequence unverified)
+- `0x31dc70` `classEFC1B::efc1b04_move`: unsigned int to float conversion (sequence unverified)
+- `0x31f200` `classEFC1B::efc1b00_move`: unsigned int to float conversion (sequence unverified)
+- `0x31fb90` `classEFC1B::efc1b01_init`: unsigned int to float conversion (sequence unverified)
+- `0x322b50` `Emf0_move`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x322e30` `Emf0_init`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x323900` `func_323900`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x323920` `func_323920`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x323960` `func_323960`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3241e0` `func_3241e0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x324200` `func_324200`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x324240` `func_324240`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3249a0` `Om21_prog`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3279e0` `classCHAIN::move`: unsigned int to float conversion (sequence unverified)
+- `0x328440` `func_328440`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x328480` `func_328480`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x328e40` `func_328e40`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x328e80` `func_328e80`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x329100` `func_329100`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x329140` `func_329140`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x329b30` `func_329b30`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x329b70` `func_329b70`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x330fb0` `classEFC1D::efc1d00_move`: labels inside nested blocks: control flow lowered to gotos; unsigned int to float conversion (sequence unverified)
+- `0x3331f0` `func_3331f0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x333230` `func_333230`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x333420` `func_333420`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x333450` `func_333450`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x333490` `func_333490`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3347e0` `func_3347e0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x334a20` `func_334a20`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3371f0` `em40_fall`: classMOTION_SPLINE has virtual functions: layout includes a vtable pointer; virtual calls dispatch through the object's vtable
+- `0x3373f0` `em40_dead_reaction_set`: virtual calls dispatch through the object's vtable
+- `0x337550` `em40_die`: virtual calls dispatch through the object's vtable
+- `0x337850` `em40_damage`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x337f60` `em40_atck_jump_atck`: virtual calls dispatch through the object's vtable
+- `0x338130` `em40_atck_neck_bite_pl_ctrl`: virtual calls dispatch through the object's vtable
+- `0x338470` `em40_atck_neck_bite`: classMOTION_SPLINE has virtual functions: layout includes a vtable pointer; virtual calls dispatch through the object's vtable
+- `0x338ee0` `em40_atck_normal_bite`: virtual calls dispatch through the object's vtable
+- `0x339290` `em40_atck_right_punch`: virtual calls dispatch through the object's vtable
+- `0x3393c0` `em40_attack_entrypoint`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x339410` `em40_action_stand_up`: virtual calls dispatch through the object's vtable
+- `0x339500` `em40_action_homing_backstep`: virtual calls dispatch through the object's vtable
+- `0x339670` `em40_action_quick_turn`: virtual calls dispatch through the object's vtable
+- `0x3398f0` `em40_action_jump21`: classMOTION_SPLINE has virtual functions: layout includes a vtable pointer; virtual calls dispatch through the object's vtable
+- `0x339aa0` `em40_action_jump10`: virtual calls dispatch through the object's vtable
+- `0x339c60` `em40_action_jump00`: virtual calls dispatch through the object's vtable
+- `0x339d80` `em40_action_jump`: classMOTION_SPLINE has virtual functions: layout includes a vtable pointer; virtual calls dispatch through the object's vtable
+- `0x339f00` `smooth_walk_move`: virtual calls dispatch through the object's vtable
+- `0x33a080` `smooth_walk_blend_l`: virtual calls dispatch through the object's vtable
+- `0x33a200` `smooth_walk_blend_r`: virtual calls dispatch through the object's vtable
+- `0x33a380` `smooth_walk_init`: virtual calls dispatch through the object's vtable
+- `0x33a9f0` `em40_action_roar`: virtual calls dispatch through the object's vtable
+- `0x33aad0` `em40_action_ex_entrypoint`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x33ab20` `em40_move`: virtual calls dispatch through the object's vtable
+- `0x33af40` `em40_task_move`: virtual calls dispatch through the object's vtable
+- `0x33b820` `Em40_task`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x33b920` `em40_mot_set`: virtual calls dispatch through the object's vtable
+- `0x34ab20` `em03_demo`: virtual calls dispatch through the object's vtable
+- `0x34b0c0` `em03_die_chop00`: virtual calls dispatch through the object's vtable
+- `0x34b850` `em03_die`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them; virtual calls dispatch through the object's vtable
+- `0x34be10` `em03_damage_breakdance_attack`: virtual calls dispatch through the object's vtable
+- `0x34c0e0` `em03_damage_sand_attack`: virtual calls dispatch through the object's vtable
+- `0x34c400` `em03_damage`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x34d070` `em03_atck_wep_throw`: virtual calls dispatch through the object's vtable
+- `0x34d570` `em03_atck_sling`: virtual calls dispatch through the object's vtable
+- `0x34d8e0` `em03_atck_knife_normal`: virtual calls dispatch through the object's vtable
+- `0x34da40` `em03_atck_breakdance`: virtual calls dispatch through the object's vtable
+- `0x34db90` `em03_atck_sword_tuki`: virtual calls dispatch through the object's vtable
+- `0x34dce0` `em03_atck_sword_fast_normal`: virtual calls dispatch through the object's vtable
+- `0x34df80` `em03_atck_sword_normal`: virtual calls dispatch through the object's vtable
+- `0x34e170` `em03_atck_roll_kick`: virtual calls dispatch through the object's vtable
+- `0x34e290` `em03_atck_sitatuki`: virtual calls dispatch through the object's vtable
+- `0x34e420` `em03_atck_high_kick`: virtual calls dispatch through the object's vtable
+- `0x34e520` `em03_atck_combo_kick`: virtual calls dispatch through the object's vtable
+- `0x34e9a0` `em03_attack_entrypoint`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x34e9f0` `em35_action_event_motion`: virtual calls dispatch through the object's vtable
+- `0x34eac0` `em03_action_plead_life`: virtual calls dispatch through the object's vtable
+- `0x34ee80` `em03_action_ex_entrypoint`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x34ef50` `em03_mot_set`: virtual calls dispatch through the object's vtable
+- `0x34f7e0` `func_34f7e0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x34f820` `func_34f820`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x34f860` `func_34f860`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x34f8f0` `em20_die`: virtual calls dispatch through the object's vtable
+- `0x352340` `classEFC1E::efc1e00_move`: unsigned int to float conversion (sequence unverified)
+- `0x353700` `ctrl12_move_main`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3537a0` `func_3537a0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3537e0` `func_3537e0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x353800` `func_353800`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x353840` `func_353840`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x353d00` `func_353d00`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x353e20` `func_353e20`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x353e60` `func_353e60`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x353e80` `func_353e80`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x353ec0` `func_353ec0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x354570` `em22_die`: virtual calls dispatch through the object's vtable
+- `0x354770` `em22_damage_guard`: virtual calls dispatch through the object's vtable
+- `0x3551b0` `em22_damage`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x355ac0` `em22_pick_up_wep`: virtual calls dispatch through the object's vtable
+- `0x355d50` `em22_catch`: virtual calls dispatch through the object's vtable
+- `0x3564a0` `em22_chohatsu`: virtual calls dispatch through the object's vtable
+- `0x356720` `em22_guard`: virtual calls dispatch through the object's vtable
+- `0x356f70` `em22_special`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x356fe0` `em22_dash_straight`: virtual calls dispatch through the object's vtable
+- `0x357c30` `em22_fake_attack`: virtual calls dispatch through the object's vtable
+- `0x358590` `em22_pl_ctrl01`: virtual calls dispatch through the object's vtable
+- `0x358940` `em22_pl_ctrl00`: virtual calls dispatch through the object's vtable
+- `0x358c80` `em22_attack_throw`: virtual calls dispatch through the object's vtable
+- `0x358e40` `em22_attack_stomp`: virtual calls dispatch through the object's vtable
+- `0x359110` `em22_attack_avoid`: virtual calls dispatch through the object's vtable
+- `0x359490` `em22_attack_sword2`: virtual calls dispatch through the object's vtable
+- `0x3598b0` `em22_attack_sword`: virtual calls dispatch through the object's vtable
+- `0x359a50` `em22_plead_life`: virtual calls dispatch through the object's vtable
+- `0x359cb0` `em22_mount_punch`: virtual calls dispatch through the object's vtable
+- `0x35a550` `em22_astride_dash`: virtual calls dispatch through the object's vtable
+- `0x35a6e0` `em22_attack_combo_6`: virtual calls dispatch through the object's vtable
+- `0x35ad20` `em22_attack_combo_4`: virtual calls dispatch through the object's vtable
+- `0x35af60` `em22_attack_combo_2_aux`: virtual calls dispatch through the object's vtable
+- `0x35b620` `em22_attack_combo_3`: virtual calls dispatch through the object's vtable
+- `0x35bc00` `em22_attack_combo_1`: virtual calls dispatch through the object's vtable
+- `0x35c420` `em22_attack`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x35c4a0` `em22_round_route`: virtual calls dispatch through the object's vtable
+- `0x35c720` `em22_move_around`: virtual calls dispatch through the object's vtable
+- `0x35cc40` `em22_move_sword_attack`: virtual calls dispatch through the object's vtable
+- `0x35cea0` `em22_turn`: virtual calls dispatch through the object's vtable
+- `0x35d0a0` `em22_step`: virtual calls dispatch through the object's vtable
+- `0x35d260` `em22_wait`: virtual calls dispatch through the object's vtable
+- `0x35d5e0` `em22_run`: virtual calls dispatch through the object's vtable
+- `0x35d730` `em22_walk`: virtual calls dispatch through the object's vtable
+- `0x35da00` `em22_avoid`: virtual calls dispatch through the object's vtable
+- `0x35db70` `em22_move00`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x35f6d0` `em22_battle_wep`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x35fbf0` `em22_move`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x35fcd0` `em22_attack_entrypoint`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x35fd20` `em22_action_ex_entrypoint`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x35fd70` `em22_mot_set`: virtual calls dispatch through the object's vtable
+- `0x361be0` `classWATER_CTRL::setImpulse`: unsigned int to float conversion (sequence unverified)
+- `0x364750` `em43_die`: virtual calls dispatch through the object's vtable
+- `0x365090` `em43_round_point`: virtual calls dispatch through the object's vtable
+- `0x365750` `em43_drop`: virtual calls dispatch through the object's vtable
+- `0x3659f0` `em43_carry_bow`: virtual calls dispatch through the object's vtable
+- `0x365cc0` `em43_carry_obj`: virtual calls dispatch through the object's vtable
+- `0x3660f0` `em43_appear`: virtual calls dispatch through the object's vtable
+- `0x366340` `em43_round_target`: virtual calls dispatch through the object's vtable
+- `0x3669f0` `em43_dif_atk_rush`: virtual calls dispatch through the object's vtable
+- `0x3671a0` `em43_dif_atk`: virtual calls dispatch through the object's vtable
+- `0x367db0` `em43_round_parent`: virtual calls dispatch through the object's vtable
+- `0x368360` `em43_move_special`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x368410` `em43_move_normal`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3690e0` `em43_battle_support`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x369430` `em43_battle_defensive`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x369f30` `em43_move`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x36a0d0` `Em43_init`: virtual calls dispatch through the object's vtable
+- `0x36a1b0` `em2a_damage`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x36a380` `em2a_attack_entrypoint`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x36a3d0` `em2a_action_ex_entrypoint`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x36a430` `em2a_mot_set`: virtual calls dispatch through the object's vtable
+- `0x36c930` `classCOLOSSEUM::battle_ctrl`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x36cab0` `pl_loser_control`: virtual calls dispatch through the object's vtable
+- `0x36d060` `pl_winner_control`: virtual calls dispatch through the object's vtable
+- `0x36d660` `pl_appear_control`: virtual calls dispatch through the object's vtable
+- `0x36e540` `classCOLOSSEUM::move`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3703d0` `em2e_die`: virtual calls dispatch through the object's vtable
+- `0x370a10` `Em2e_damage_guard`: virtual calls dispatch through the object's vtable
+- `0x370eb0` `em2e_damage`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x371880` `em2e_jump_b`: virtual calls dispatch through the object's vtable
+- `0x3719b0` `em2e_jump_f`: virtual calls dispatch through the object's vtable
+- `0x371b10` `em2e_jump_pole_down`: virtual calls dispatch through the object's vtable
+- `0x371ea0` `em2e_jump_pole_up`: classMOTION_SPLINE has virtual functions: layout includes a vtable pointer; virtual calls dispatch through the object's vtable
+- `0x372270` `em2e_jump_pole`: virtual calls dispatch through the object's vtable
+- `0x372850` `em2e_burn_run`: virtual calls dispatch through the object's vtable
+- `0x372920` `em2e_guard`: virtual calls dispatch through the object's vtable
+- `0x372a20` `em2e_escape`: virtual calls dispatch through the object's vtable
+- `0x372cf0` `em2e_pick_up_bow`: virtual calls dispatch through the object's vtable
+- `0x373090` `func_373090`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3733e0` `em2e_action_sup_bird`: virtual calls dispatch through the object's vtable
+- `0x373500` `em2e_fake_attack`: virtual calls dispatch through the object's vtable
+- `0x373770` `em2e_atck_dif_bird`: virtual calls dispatch through the object's vtable
+- `0x373870` `em2e_atck_move_arrow_shot`: virtual calls dispatch through the object's vtable
+- `0x373ef0` `em2e_action_bow_wait`: virtual calls dispatch through the object's vtable
+- `0x374380` `em2e_atck_combo_kick3`: virtual calls dispatch through the object's vtable
+- `0x374740` `em2e_atck_combo_kick2`: virtual calls dispatch through the object's vtable
+- `0x3749e0` `em2e_atck_combo_kick`: virtual calls dispatch through the object's vtable
+- `0x374d80` `func_374d80`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x374db0` `em2e_action_plead_life`: virtual calls dispatch through the object's vtable
+- `0x375340` `em2e_step`: virtual calls dispatch through the object's vtable
+- `0x375470` `em2e_run_sub`: virtual calls dispatch through the object's vtable
+- `0x3758b0` `em2e_walk`: virtual calls dispatch through the object's vtable
+- `0x375ba0` `em2e_wait`: virtual calls dispatch through the object's vtable
+- `0x377400` `em2e_battle_no_wep_pole`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x379400` `em2e_battle_wep_pole`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x379500` `em2e_battle_wep`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x379660` `em2e_move`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x37b2b0` `area102_prog`: labels inside nested blocks: control flow lowered to gotos
+- `0x37d860` `classWEAPON_SUPPLY::weapon_supply_normal`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x37dfa0` `emf2_damage_guard_slide`: virtual calls dispatch through the object's vtable
+- `0x37e1a0` `emf2_damage_guard_normal`: virtual calls dispatch through the object's vtable
+- `0x37e510` `emf2_damage`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x37f880` `emf2_special_get_up`: virtual calls dispatch through the object's vtable
+- `0x37fe10` `emf2_special_guard_wait`: virtual calls dispatch through the object's vtable
+- `0x37ff10` `emf2_special_stun_powder`: virtual calls dispatch through the object's vtable
+- `0x3800b0` `emf2_special_provoke`: virtual calls dispatch through the object's vtable
+- `0x3801f0` `func_3801f0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x380210` `emf2_attack_summer_solt`: classMOTION_SPLINE has virtual functions: layout includes a vtable pointer; virtual calls dispatch through the object's vtable
+- `0x3803d0` `emf2_attack_step_thrust`: virtual calls dispatch through the object's vtable
+- `0x380600` `emf2_attack_thrust_kick`: virtual calls dispatch through the object's vtable
+- `0x3807b0` `emf2_attack_thrust`: virtual calls dispatch through the object's vtable
+- `0x380a50` `emf2_attack_step_fb_triple`: virtual calls dispatch through the object's vtable
+- `0x380d10` `emf2_attack_slash_thrust`: virtual calls dispatch through the object's vtable
+- `0x380eb0` `emf2_attack_slash_h_combo`: virtual calls dispatch through the object's vtable
+- `0x381160` `emf2_attack_slash_v_combo`: virtual calls dispatch through the object's vtable
+- `0x381420` `emf2_attack_slash_h`: virtual calls dispatch through the object's vtable
+- `0x381580` `emf2_attack_slash_v`: virtual calls dispatch through the object's vtable
+- `0x3817e0` `func_3817e0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x381800` `emf2_normal_sit_down`: virtual calls dispatch through the object's vtable
+- `0x3818f0` `emf2_normal_sit_walk`: virtual calls dispatch through the object's vtable
+- `0x381a60` `emf2_normal_sit_wait`: virtual calls dispatch through the object's vtable
+- `0x381b80` `emf2_normal_stand_up`: virtual calls dispatch through the object's vtable
+- `0x381c70` `emf2_normal_avoid`: virtual calls dispatch through the object's vtable
+- `0x381e40` `emf2_normal_dash`: virtual calls dispatch through the object's vtable
+- `0x381f60` `emf2_normal_step`: virtual calls dispatch through the object's vtable
+- `0x382280` `emf2_normal_walk`: virtual calls dispatch through the object's vtable
+- `0x382550` `emf2_normal_turn`: virtual calls dispatch through the object's vtable
+- `0x382970` `emf2_normal_wait`: virtual calls dispatch through the object's vtable
+- `0x382bd0` `func_382bd0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x382bf0` `emf2_move`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x383350` `func_383350`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x383390` `func_383390`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3833b0` `func_3833b0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3833f0` `func_3833f0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3834f0` `func_3834f0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x383530` `func_383530`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x383550` `func_383550`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x383590` `func_383590`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x383840` `func_383840`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x383880` `func_383880`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3838a0` `func_3838a0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3838e0` `func_3838e0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x383ce0` `func_383ce0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x383d20` `func_383d20`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x383d40` `func_383d40`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x383d80` `func_383d80`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x383f10` `func_383f10`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x383f50` `func_383f50`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x383f70` `func_383f70`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x383fb0` `func_383fb0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x383fd0` `classSCR_BLOOD::search_parts_no`: double arithmetic: calls the soft-double runtime as the original does
+- `0x384f10` `classSCR_BLOOD::entry`: unsigned int to float conversion (sequence unverified)
+- `0x385980` `area023_prog`: virtual calls dispatch through the object's vtable
+- `0x386730` `Om9d_prog`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x386ca0` `ctrl1a_move_main`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x386d30` `func_386d30`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x386d70` `func_386d70`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x386d90` `func_386d90`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x386dd0` `func_386dd0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x38a5b0` `ctrl1b_move_main`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x38a660` `ctrl1b_move_init`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x38a8f0` `func_38a8f0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x38a910` `func_38a910`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x38a950` `func_38a950`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x38af90` `func_38af90`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x38afb0` `func_38afb0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x38afe0` `func_38afe0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x38b2f0` `ctrl1e_move_main`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x38b390` `func_38b390`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x38b3d0` `func_38b3d0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x38b3f0` `func_38b3f0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x38b430` `func_38b430`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x38c360` `func_38c360`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x38c380` `ctrl1d_init`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x38c410` `func_38c410`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x38c550` `ctrl1f_move_main`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x38c5e0` `func_38c5e0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x38c620` `func_38c620`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x38c640` `func_38c640`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x38c680` `func_38c680`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x38c770` `ctrl20_move_main`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x38c800` `func_38c800`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x38c840` `func_38c840`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x38c860` `func_38c860`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x38c8a0` `func_38c8a0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x38c930` `ctrl21_move_main`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x38c9c0` `func_38c9c0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x38ca00` `func_38ca00`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x38ca20` `func_38ca20`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x38ca60` `func_38ca60`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x38ca80` `efc2000_add_set`: unsigned int to float conversion (sequence unverified)
+- `0x38cf10` `classEFC20::efc2000_move`: unsigned int to float conversion (sequence unverified)
+- `0x38d5f0` `Efc21`: labels inside nested blocks: control flow lowered to gotos
+- `0x38d960` `em42_die`: virtual calls dispatch through the object's vtable
+- `0x38dcf0` `em42_damage_down`: virtual calls dispatch through the object's vtable
+- `0x38df60` `em42_damage_leg`: virtual calls dispatch through the object's vtable
+- `0x38e130` `em42_damage_elephant`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x38e170` `em42_damage`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x38f5f0` `em42_special_roar`: virtual calls dispatch through the object's vtable
+- `0x38f6b0` `em42_special_rock_hold`: virtual calls dispatch through the object's vtable
+- `0x38f840` `em42_special_faint`: virtual calls dispatch through the object's vtable
+- `0x38f940` `func_38f940`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x38f960` `em42_attack_rock_throw`: virtual calls dispatch through the object's vtable
+- `0x38ffb0` `em42_attack_hold`: virtual calls dispatch through the object's vtable
+- `0x3905e0` `em42_attack_tail`: virtual calls dispatch through the object's vtable
+- `0x390730` `em42_attack_gas`: virtual calls dispatch through the object's vtable
+- `0x390870` `em42_attack_rush`: virtual calls dispatch through the object's vtable
+- `0x390c20` `em42_attack_trunk`: virtual calls dispatch through the object's vtable
+- `0x390db0` `em42_attack_toss`: virtual calls dispatch through the object's vtable
+- `0x390f00` `em42_attack_crush`: virtual calls dispatch through the object's vtable
+- `0x391260` `func_391260`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x391280` `em42_normal_standup`: virtual calls dispatch through the object's vtable
+- `0x391370` `em42_normal_walk`: virtual calls dispatch through the object's vtable
+- `0x391510` `em42_normal_turn`: virtual calls dispatch through the object's vtable
+- `0x391690` `em42_normal_wait`: virtual calls dispatch through the object's vtable
+- `0x391790` `func_391790`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x391970` `em42_move`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x393150` `em30_die`: virtual calls dispatch through the object's vtable
+- `0x3932e0` `em30_damage_guard`: virtual calls dispatch through the object's vtable
+- `0x3937f0` `em30_damage`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x394930` `em30_ele_laugh`: virtual calls dispatch through the object's vtable
+- `0x394ac0` `em30_ele_provoke`: virtual calls dispatch through the object's vtable
+- `0x394c30` `em30_ele_ride_off`: classMOTION_SPLINE has virtual functions: layout includes a vtable pointer; virtual calls dispatch through the object's vtable
+- `0x394ee0` `em30_ele_attack_throw`: virtual calls dispatch through the object's vtable
+- `0x395180` `em30_ele_normal_wait`: virtual calls dispatch through the object's vtable
+- `0x395230` `em30_move_elephant`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x395260` `em30_special_guard_wait`: virtual calls dispatch through the object's vtable
+- `0x395390` `em30_special_get_up`: virtual calls dispatch through the object's vtable
+- `0x395890` `func_395890`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3958b0` `em30_attack_combo`: virtual calls dispatch through the object's vtable
+- `0x395b30` `em30_attack_chain`: virtual calls dispatch through the object's vtable
+- `0x395f30` `em30_attack_dash`: virtual calls dispatch through the object's vtable
+- `0x396140` `em30_attack_dive`: virtual calls dispatch through the object's vtable
+- `0x396250` `em30_attack_rise`: virtual calls dispatch through the object's vtable
+- `0x396360` `em30_attack_roll`: virtual calls dispatch through the object's vtable
+- `0x396520` `em30_attack_slash`: virtual calls dispatch through the object's vtable
+- `0x396690` `func_396690`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3966b0` `em30_normal_avoid`: virtual calls dispatch through the object's vtable
+- `0x396850` `em30_normal_step`: virtual calls dispatch through the object's vtable
+- `0x396a20` `em30_normal_walk`: virtual calls dispatch through the object's vtable
+- `0x396ca0` `em30_normal_turn`: virtual calls dispatch through the object's vtable
+- `0x396fa0` `em30_normal_wait`: virtual calls dispatch through the object's vtable
+- `0x3971e0` `func_3971e0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x397200` `em30_move`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x399d10` `ctrl22_move_main`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x399da0` `func_399da0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x399de0` `func_399de0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x399e00` `func_399e00`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x399e40` `func_399e40`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x39a0e0` `Om34_prog`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x39d3f0` `Om30_prog`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x39e190` `ctrl23_move_main`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x39e220` `func_39e220`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x39e260` `func_39e260`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x39e280` `func_39e280`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x39e2c0` `func_39e2c0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x39e320` `emf4_move_r2_wep_free`: virtual calls dispatch through the object's vtable
+- `0x39e3c0` `emf4_move_r2_wep_run`: virtual calls dispatch through the object's vtable
+- `0x39e470` `emf4_move_r2_wep_wait`: virtual calls dispatch through the object's vtable
+- `0x39e4f0` `emf4_move_r2_down`: virtual calls dispatch through the object's vtable
+- `0x39e5d0` `emf4_move_r2_rot`: virtual calls dispatch through the object's vtable
+- `0x39e650` `emf4_move_r2_run`: virtual calls dispatch through the object's vtable
+- `0x39e700` `emf4_move_r2_wait`: virtual calls dispatch through the object's vtable
+- `0x39e910` `emf4_think_move`: unsigned int to float conversion (sequence unverified)
+- `0x39ede0` `emf4_move`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x39f660` `emf5_die`: virtual calls dispatch through the object's vtable
+- `0x39f780` `emf5_damage_pushed_reaction`: virtual calls dispatch through the object's vtable
+- `0x39f930` `emf5_damage`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x39fd20` `emf5_attack_entrypoint`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x39fd70` `emf5_action_ex_entrypoint`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x39fdd0` `emf5_mot_set`: virtual calls dispatch through the object's vtable
+- `0x3a0200` `ctrl24_move_main`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3a0290` `func_3a0290`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3a02d0` `func_3a02d0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3a02f0` `func_3a02f0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3a0330` `func_3a0330`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3a0c10` `Om3a_prog`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3a0d00` `oma2_open`: unsigned int to float conversion (sequence unverified)
+- `0x3a1290` `Oma2_prog`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3a1e90` `ctrl25_move_main`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3a1f20` `func_3a1f20`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3a1f60` `func_3a1f60`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3a1f80` `func_3a1f80`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3a1fc0` `func_3a1fc0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3a28a0` `Om39_prog`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3a2a40` `em31_die`: virtual calls dispatch through the object's vtable
+- `0x3a2c30` `em31_damage_wep_broken`: virtual calls dispatch through the object's vtable
+- `0x3a2d80` `em31_damage_guard`: virtual calls dispatch through the object's vtable
+- `0x3a31e0` `em31_damage`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3a4bf0` `em31_special_guard_wait`: virtual calls dispatch through the object's vtable
+- `0x3a4d10` `em31_special_fall`: classMOTION_SPLINE has virtual functions: layout includes a vtable pointer; virtual calls dispatch through the object's vtable
+- `0x3a4ec0` `em31_special_get_up`: virtual calls dispatch through the object's vtable
+- `0x3a52d0` `em31_special_get_weapon`: virtual calls dispatch through the object's vtable
+- `0x3a54a0` `em31_special_weapon_receive`: virtual calls dispatch through the object's vtable
+- `0x3a5870` `em31_special_weapon_supply`: virtual calls dispatch through the object's vtable
+- `0x3a6110` `em31_special_inside_return`: classMOTION_SPLINE has virtual functions: layout includes a vtable pointer; unsigned int to float conversion (sequence unverified); virtual calls dispatch through the object's vtable
+- `0x3a6510` `em31_special_terrace_run_up`: classMOTION_SPLINE has virtual functions: layout includes a vtable pointer; unsigned int to float conversion (sequence unverified); virtual calls dispatch through the object's vtable
+- `0x3a6a90` `em31_special_terrace_fall`: classMOTION_SPLINE has virtual functions: layout includes a vtable pointer; virtual calls dispatch through the object's vtable
+- `0x3a7080` `em31_special_rear_somersault`: virtual calls dispatch through the object's vtable
+- `0x3a7190` `func_3a7190`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3a71b0` `em31_attack_unarmed_flying_knee`: virtual calls dispatch through the object's vtable
+- `0x3a72f0` `em31_attack_unarmed_hold_kick`: virtual calls dispatch through the object's vtable
+- `0x3a7440` `em31_attack_unarmed_uppercut`: virtual calls dispatch through the object's vtable
+- `0x3a7580` `em31_attack_unarmed_punch`: virtual calls dispatch through the object's vtable
+- `0x3a7760` `em31_attack_charge`: virtual calls dispatch through the object's vtable
+- `0x3a7b10` `em31_attack_spear_roll`: virtual calls dispatch through the object's vtable
+- `0x3a7d50` `em31_attack_double_stream`: classMOTION_SPLINE has virtual functions: layout includes a vtable pointer; unsigned int to float conversion (sequence unverified); virtual calls dispatch through the object's vtable
+- `0x3a8580` `em31_attack_double_spin`: classMOTION_SPLINE has virtual functions: layout includes a vtable pointer; unsigned int to float conversion (sequence unverified); virtual calls dispatch through the object's vtable
+- `0x3a8e50` `em31_attack_poison_blow`: virtual calls dispatch through the object's vtable
+- `0x3a8fa0` `em31_attack_hedge_go_round`: classMOTION_SPLINE has virtual functions: layout includes a vtable pointer; unsigned int to float conversion (sequence unverified); virtual calls dispatch through the object's vtable
+- `0x3a94a0` `em31_attack_hedge_thrust`: virtual calls dispatch through the object's vtable
+- `0x3a95e0` `em31_attack_strike`: classMOTION_SPLINE has virtual functions: layout includes a vtable pointer; virtual calls dispatch through the object's vtable
+- `0x3a9800` `em31_attack_upper`: virtual calls dispatch through the object's vtable
+- `0x3a9940` `em31_attack_thrust`: virtual calls dispatch through the object's vtable
+- `0x3a9c20` `func_3a9c20`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3a9da0` `em31_normal_go_around`: virtual calls dispatch through the object's vtable
+- `0x3a9fe0` `em31_normal_step`: virtual calls dispatch through the object's vtable
+- `0x3aa110` `em31_normal_walk`: virtual calls dispatch through the object's vtable
+- `0x3aa240` `em31_normal_turn`: virtual calls dispatch through the object's vtable
+- `0x3aa3c0` `em31_normal_back_to_back`: virtual calls dispatch through the object's vtable
+- `0x3aa510` `em31_unarmed_wait`: virtual calls dispatch through the object's vtable
+- `0x3aa660` `em31_normal_wait`: virtual calls dispatch through the object's vtable
+- `0x3aa7b0` `func_3aa7b0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3aa7d0` `em31_move`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3ab830` `ctrl26_move_main`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3ab9f0` `func_3ab9f0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3abb00` `func_3abb00`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3acde0` `Om3d_prog`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3ace90` `emf6_damage`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3adbd0` `emf6_special_weapon_put`: virtual calls dispatch through the object's vtable
+- `0x3add60` `emf6_special_weapon_supply`: virtual calls dispatch through the object's vtable
+- `0x3ae110` `func_3ae110`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3ae130` `emf6_attack_roll_kick`: virtual calls dispatch through the object's vtable
+- `0x3ae260` `emf6_attack_turn_kick`: virtual calls dispatch through the object's vtable
+- `0x3ae3d0` `emf6_attack_right_high_kick`: virtual calls dispatch through the object's vtable
+- `0x3ae5a0` `emf6_attack_left_low_kick`: virtual calls dispatch through the object's vtable
+- `0x3ae710` `emf6_attack_left_middle_kick`: virtual calls dispatch through the object's vtable
+- `0x3ae880` `emf6_attack_left_high_kick`: virtual calls dispatch through the object's vtable
+- `0x3ae9f0` `emf6_attack_onehand_combo`: virtual calls dispatch through the object's vtable
+- `0x3aeb20` `func_3aeb20`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3aeb40` `emf6_normal_dash`: virtual calls dispatch through the object's vtable
+- `0x3aec20` `emf6_normal_step`: virtual calls dispatch through the object's vtable
+- `0x3aed20` `emf6_normal_walk`: virtual calls dispatch through the object's vtable
+- `0x3aee90` `emf6_normal_turn`: virtual calls dispatch through the object's vtable
+- `0x3af0a0` `emf6_normal_wait`: virtual calls dispatch through the object's vtable
+- `0x3af2d0` `func_3af2d0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3af2f0` `emf6_move`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3af760` `classSALVO_CHECK::om_trg_check`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3af830` `classSALVO_CHECK::em_trg_check`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3b0010` `classSALVO_CHECK::move`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3b9090` `Om3e_prog`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3b9910` `Om49_prog`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3b9a70` `ctrl27_move_main`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3b9b00` `func_3b9b00`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3b9b40` `func_3b9b40`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3b9b60` `func_3b9b60`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3b9ba0` `func_3b9ba0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3b9c00` `om4a_init`: unsigned int to float conversion (sequence unverified)
+- `0x3b9df0` `Om4a_prog`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3ba1b0` `classPARTICLE::tag_make`: C++ references: passed as pointers
+- `0x3bbd20` `emf3_die`: virtual calls dispatch through the object's vtable
+- `0x3bbe80` `Emf3_damage_com_damage_ex`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3bbfa0` `emf3_damage`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3bbfe0` `emf3_damage_panic`: virtual calls dispatch through the object's vtable
+- `0x3bc440` `emf3_burn_run`: virtual calls dispatch through the object's vtable
+- `0x3bc510` `emf3_pick_up_wep`: virtual calls dispatch through the object's vtable
+- `0x3bc7d0` `emf3_escape_bird`: virtual calls dispatch through the object's vtable
+- `0x3bcb10` `emf3_escape`: virtual calls dispatch through the object's vtable
+- `0x3bccc0` `emf3_guard`: virtual calls dispatch through the object's vtable
+- `0x3bcdd0` `func_3bcdd0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3bce00` `emf3_atck_dash_slush`: virtual calls dispatch through the object's vtable
+- `0x3bd170` `emf3_atck_combo_kick`: virtual calls dispatch through the object's vtable
+- `0x3bd260` `func_3bd260`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3bd290` `emf3_move00`: virtual calls dispatch through the object's vtable
+- `0x3bd5f0` `emf3_battle_no_wep`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3bdf90` `emf3_battle_wep`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3be150` `emf3_move`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3bed70` `func_3bed70`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3bedd0` `classSHADOW::packet_scr_draw`: C++ references: passed as pointers
+- `0x3befa0` `classSHADOW::packet_obj_draw`: C++ references: passed as pointers
+- `0x3bf470` `classSHADOW::shadowreflect_draw`: C++ references: passed as pointers
+- `0x3bfd60` `classSHADOW::shadowplanner_draw`: C++ references: passed as pointers
+- `0x3c36b0` `classSHADOW::shadowmap_init`: C++ references: passed as pointers
+- `0x3c6af0` `make_light_view_mat`: unsigned int to float conversion (sequence unverified)
+- `0x3c7f50` `Om36_prog`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3c8d00` `Om4d_prog`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3c8dd0` `ctrl2a_move_main`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3c8e60` `func_3c8e60`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3c8ea0` `func_3c8ea0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3c8ec0` `func_3c8ec0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3c8f00` `func_3c8f00`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3c90a0` `ctrl2b_move_main`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3c9130` `func_3c9130`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3c9170` `func_3c9170`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3c9190` `func_3c9190`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3c91d0` `func_3c91d0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3c92d0` `em4c_damage`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3c94c0` `em4c_attack_entrypoint`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3c9510` `em4c_action_jump_turn`: virtual calls dispatch through the object's vtable
+- `0x3c96f0` `em4c_action_watch_out`: virtual calls dispatch through the object's vtable
+- `0x3c97d0` `em4c_action_pick_body`: virtual calls dispatch through the object's vtable
+- `0x3c98b0` `em4c_action_pick`: virtual calls dispatch through the object's vtable
+- `0x3c9990` `em4c_action_ex_entrypoint`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3c9a10` `em4c_mot_set`: virtual calls dispatch through the object's vtable
+- `0x3c9c60` `emf8_damage`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3c9cd0` `emf8_move`: virtual calls dispatch through the object's vtable
+- `0x3c9cf0` `Emf8_init`: classMODEL has virtual functions: layout includes a vtable pointer; placement new: calls operator new, then the implicit constructor's vtable stores; virtual calls dispatch through the object's vtable
+- `0x3caa70` `om53_dora_move`: unsigned int to float conversion (sequence unverified)
+- `0x3cb3d0` `om53_init`: unsigned int to float conversion (sequence unverified)
+- `0x3cb6f0` `Om53_prog`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3cb750` `em49_damage`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3cb8f0` `em49_attack_entrypoint`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3cb940` `em49_action_sit_wait_end`: virtual calls dispatch through the object's vtable
+- `0x3cba30` `em49_action_sit_wait`: virtual calls dispatch through the object's vtable
+- `0x3cbbb0` `em49_action_smell`: virtual calls dispatch through the object's vtable
+- `0x3cbc90` `em49_action_bark`: virtual calls dispatch through the object's vtable
+- `0x3cbd70` `em49_action_ex_entrypoint`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3cbde0` `em49_mot_set`: virtual calls dispatch through the object's vtable
+- `0x3cf230` `Om52_prog`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3cf320` `om55_fall`: unsigned int to float conversion (sequence unverified)
+- `0x3cfbb0` `Om55_prog`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3d0370` `Om56_prog`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3d0660` `em47_damage`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3d0840` `em47_attack_entrypoint`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3d0890` `em47_action_ex_entrypoint`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3d08e0` `em47_move01_run`: virtual calls dispatch through the object's vtable
+- `0x3d0b00` `em47_move01_run_start`: virtual calls dispatch through the object's vtable
+- `0x3d0c40` `em47_move01_wait`: virtual calls dispatch through the object's vtable
+- `0x3d0e50` `func_3d0e50`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3d0e80` `em47_mot_set`: virtual calls dispatch through the object's vtable
+- `0x3d18d0` `Oma4_prog`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3d19a0` `ctrl2c_move_main`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3d1a30` `func_3d1a30`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3d1a70` `func_3d1a70`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3d1a90` `func_3d1a90`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3d1ad0` `func_3d1ad0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3d2060` `func_3d2060`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3d20a0` `func_3d20a0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3d21b0` `npc11_die`: virtual calls dispatch through the object's vtable
+- `0x3d22f0` `npc11_dmg_high`: virtual calls dispatch through the object's vtable
+- `0x3d2410` `npc11_dmg_low`: virtual calls dispatch through the object's vtable
+- `0x3d2500` `npc11_damage`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3d2970` `npc11_action_appeal`: virtual calls dispatch through the object's vtable
+- `0x3d2a60` `npc11_action_plead_life`: virtual calls dispatch through the object's vtable
+- `0x3d2d30` `npc11_action_ex_entrypoint`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3d2d80` `npc11_mot_set`: virtual calls dispatch through the object's vtable
+- `0x3d35d0` `em23_die`: virtual calls dispatch through the object's vtable
+- `0x3d3770` `em23_damage_guard_invite`: virtual calls dispatch through the object's vtable
+- `0x3d38d0` `em23_damage_guard_slide`: virtual calls dispatch through the object's vtable
+- `0x3d3aa0` `em23_damage_guard_normal`: virtual calls dispatch through the object's vtable
+- `0x3d3ec0` `em23_damage`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3d53c0` `em23_special_fall`: classMOTION has virtual functions: layout includes a vtable pointer; virtual calls dispatch through the object's vtable
+- `0x3d57d0` `em23_special_fire_barrel`: virtual calls dispatch through the object's vtable
+- `0x3d5980` `em23_special_bows_jump`: classMOTION_SPLINE has virtual functions: layout includes a vtable pointer; virtual calls dispatch through the object's vtable
+- `0x3d5ef0` `em23_special_leave_jump`: virtual calls dispatch through the object's vtable
+- `0x3d5ff0` `em23_special_get_up`: virtual calls dispatch through the object's vtable
+- `0x3d6420` `em23_special_avoid_step`: virtual calls dispatch through the object's vtable
+- `0x3d65e0` `em23_special_invite_wait`: virtual calls dispatch through the object's vtable
+- `0x3d66f0` `em23_special_invite_start`: virtual calls dispatch through the object's vtable
+- `0x3d6800` `em23_special_guard_wait`: virtual calls dispatch through the object's vtable
+- `0x3d6990` `func_3d6990`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3d69b0` `em23_attack_double_kick`: virtual calls dispatch through the object's vtable
+- `0x3d6c30` `em23_attack_left_middle_kick`: virtual calls dispatch through the object's vtable
+- `0x3d6d80` `em23_attack_right_roll_kick`: virtual calls dispatch through the object's vtable
+- `0x3d6ed0` `em23_attack_bows_return`: classMOTION_SPLINE has virtual functions: layout includes a vtable pointer; virtual calls dispatch through the object's vtable
+- `0x3d73a0` `em23_attack_notice_slash`: virtual calls dispatch through the object's vtable
+- `0x3d7510` `em23_attack_invite_counter`: virtual calls dispatch through the object's vtable
+- `0x3d7660` `em23_attack_invite_slash`: virtual calls dispatch through the object's vtable
+- `0x3d79d0` `em23_attack_jump_slash`: classMOTION_SPLINE has virtual functions: layout includes a vtable pointer; virtual calls dispatch through the object's vtable
+- `0x3d7c30` `em23_attack_step_into_thrust`: virtual calls dispatch through the object's vtable
+- `0x3d7d80` `em23_attack_roll_slash`: virtual calls dispatch through the object's vtable
+- `0x3d7ed0` `em23_attack_triple_slash`: virtual calls dispatch through the object's vtable
+- `0x3d8130` `func_3d8130`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3d8150` `em23_normal_step`: virtual calls dispatch through the object's vtable
+- `0x3d8280` `em23_normal_walk`: virtual calls dispatch through the object's vtable
+- `0x3d8460` `em23_normal_turn`: virtual calls dispatch through the object's vtable
+- `0x3d86f0` `em23_normal_wait`: virtual calls dispatch through the object's vtable
+- `0x3d8850` `func_3d8850`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3d8870` `em23_move`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3d90d0` `Om5d_prog`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3dfd20` `ctrl2d_move_main`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3dfdb0` `func_3dfdb0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3dfdf0` `func_3dfdf0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3dfe10` `func_3dfe10`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3dfe50` `func_3dfe50`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3e0110` `ctrl2e_move_main`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3e01a0` `func_3e01a0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3e01e0` `func_3e01e0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3e0200` `func_3e0200`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3e0240` `func_3e0240`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3e05f0` `func_3e05f0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3e0630` `func_3e0630`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3e0980` `Om6e_prog`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3e2fa0` `Om44_prog`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3e45a0` `ctrl30_move_main`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3e4630` `func_3e4630`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3e4670` `func_3e4670`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3e4690` `func_3e4690`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3e46d0` `func_3e46d0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3e4710` `ctrl31_move_main`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3e47a0` `ctrl31_move_init`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3e4880` `func_3e4880`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3e48a0` `func_3e48a0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3e48e0` `func_3e48e0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3e5f40` `om5f_down`: double arithmetic: calls the soft-double runtime as the original does; unsigned int to float conversion (sequence unverified)
+- `0x3e6ee0` `Om5f_prog`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3e7390` `func_3e7390`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3e73b0` `func_3e73b0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3e73f0` `func_3e73f0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3e88c0` `func_3e88c0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3e88f0` `func_3e88f0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3e9430` `func_3e9430`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3e9460` `func_3e9460`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3e9590` `classEFC22::efc2200_hot_plate`: unsigned int to float conversion (sequence unverified)
+- `0x3ea930` `func_3ea930`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3ea950` `func_3ea950`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3ea990` `func_3ea990`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3eb560` `Omc3_prog`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3eb750` `Omc4_prog`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3f08a0` `func_3f08a0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3f0a30` `func_3f0a30`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3f0a50` `func_3f0a50`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3f0a90` `func_3f0a90`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3f1010` `Om54_prog`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3f1500` `Om29_prog`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3f4260` `Omc5_prog`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3f46f0` `omaf_init`: unsigned int to float conversion (sequence unverified)
+- `0x3f4910` `Omaf_prog`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3f50c0` `Omb0_prog`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3f5760` `Omc2_prog`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3f7670` `func_3f7670`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3f7e70` `classCREDIT_TASK::move_main`: labels inside nested blocks: control flow lowered to gotos
+- `0x3fca10` `func_3fca10`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3fca70` `Omc1_prog`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x3ffbe0` `emfd_damage`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x4001f0` `func_4001f0`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x400310` `func_400310`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x400420` `Om0f_prog`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x400630` `Om0c_prog`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x400880` `emfa_ex_damage`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x400900` `emfa_damage`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x401410` `emfa_damage_guard`: virtual calls dispatch through the object's vtable
+- `0x4017c0` `emfa_move_guard`: virtual calls dispatch through the object's vtable
+- `0x4021e0` `emfa_move_pick_up`: virtual calls dispatch through the object's vtable
+- `0x4027d0` `emfa_move_attack_sitatuki`: labels inside nested blocks: control flow lowered to gotos; virtual calls dispatch through the object's vtable
+- `0x402c50` `emfa_move_fake_attack`: virtual calls dispatch through the object's vtable
+- `0x403010` `emfa_move_shield_attack_tackle`: virtual calls dispatch through the object's vtable
+- `0x403140` `emfa_move_shield_attack_normal`: virtual calls dispatch through the object's vtable
+- `0x403440` `emfa_move_spear_attack_avoid`: virtual calls dispatch through the object's vtable
+- `0x403610` `emfa_move_spear_attack_kick`: virtual calls dispatch through the object's vtable
+- `0x403800` `emfa_move_spear_attack_rush`: virtual calls dispatch through the object's vtable
+- `0x403940` `emfa_move_spear_attack_around`: virtual calls dispatch through the object's vtable
+- `0x403c50` `emfa_move_spear_attack_normal2`: virtual calls dispatch through the object's vtable
+- `0x403fd0` `emfa_move_spear_attack_normal`: virtual calls dispatch through the object's vtable
+- `0x4044d0` `emfa_move_great_sword_attack_tuki`: classMOTION_SPLINE has virtual functions: layout includes a vtable pointer; virtual calls dispatch through the object's vtable
+- `0x404740` `emfa_move_great_sword_attack_jump`: classMOTION_SPLINE has virtual functions: layout includes a vtable pointer; virtual calls dispatch through the object's vtable
+- `0x404b70` `emfa_move_great_sword_attack_kiriage`: virtual calls dispatch through the object's vtable
+- `0x404ea0` `emfa_move_great_sword_attack_rush`: classMOTION_SPLINE has virtual functions: layout includes a vtable pointer; virtual calls dispatch through the object's vtable
+- `0x405470` `emfa_move_great_sword_attack_normal`: virtual calls dispatch through the object's vtable
+- `0x405b20` `emfa_move_mace_attack_jump`: virtual calls dispatch through the object's vtable
+- `0x405d70` `emfa_move_mace_attack_normal`: virtual calls dispatch through the object's vtable
+- `0x406050` `emfa_move_scimitar_attack_around`: virtual calls dispatch through the object's vtable
+- `0x4062a0` `emfa_move_scimitar_attack_normal`: virtual calls dispatch through the object's vtable
+- `0x406710` `emfa_move_gradius_attack_rush`: virtual calls dispatch through the object's vtable
+- `0x406960` `emfa_move_gradius_attack`: virtual calls dispatch through the object's vtable
+- `0x407080` `emfa_move_sude_attack_jab`: virtual calls dispatch through the object's vtable
+- `0x4074c0` `emfa_move_sude_attack_tackle`: virtual calls dispatch through the object's vtable
+- `0x407720` `emfa_move_sude_attack_seiken`: virtual calls dispatch through the object's vtable
+- `0x4079d0` `emfa_move_avoid`: virtual calls dispatch through the object's vtable
+- `0x407b70` `emfa_move_turn`: virtual calls dispatch through the object's vtable
+- `0x407cb0` `emfa_move_walk`: virtual calls dispatch through the object's vtable
+- `0x4088b0` `emfa_move_step`: virtual calls dispatch through the object's vtable
+- `0x4089e0` `emfa_move_wait`: virtual calls dispatch through the object's vtable
+- `0x408d60` `emfa_move0_special`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x408db0` `emfa_move0_attack`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x409610` `emfa_battle_wep_t`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x409d60` `emfa_battle_wep_r`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x40a0f0` `emfa_battle_no_wep`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x40a3b0` `emfa_battle`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x40a480` `emfa_move`: calls through a pointer: argument registers the declared type does not use are passed through from this function's own arguments, as the original leaves them
+- `0x40a780` `area05f_hokan_screfc`: unsigned int to float conversion (sequence unverified)

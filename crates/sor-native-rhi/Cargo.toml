@@ -1,0 +1,22 @@
+[package]
+name = "sor-native-rhi"
+description = "Draws the native renderer's scene items (models, level geometry) through the native backends: rhi-vk (Vulkan) and rhi-dx12 (Direct3D 12), on the device shared with sor-render's wgpu."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# Not `[lints] workspace = true`: like rhi-vk and rhi-dx12, this crate makes
+# Vulkan / D3D12 calls (unsafe). Every unsafe block says why it is sound.
+
+[dependencies]
+sor-native = { workspace = true, features = ["gpu"] }
+rhi-vk = { path = "../rhi-vk", features = ["wgpu"] }
+bytemuck = { version = "1", features = ["derive"] }
+wgpu = "31"
+
+[target.'cfg(windows)'.dependencies]
+rhi-dx12 = { path = "../rhi-dx12", features = ["wgpu"] }
+
+[dev-dependencies]
+pollster = "0.4"

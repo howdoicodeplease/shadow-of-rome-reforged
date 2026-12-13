@@ -1,0 +1,67 @@
+//! The guest-memory seam between ported code and whatever backs it.
+//!
+//! Ported functions see the game's memory the way the original code did:
+//! 32-bit guest addresses, little-endian, with loads and stores of fixed
+//! widths. They never hold host pointers. A [`Guest`] supplies that memory
+//! and dispatches calls to other game functions by their original address.
+//!
+//! Two implementations are expected: the sim's own memory (dispatching calls
+//! to ported Rust functions), and the differential tester (`tools/port-check`),
+//! which logs every store and call and compares them with `ee-oracle`.
+
+use sor_ps2::Ps2F32;
+
+/// Guest memory and calls, as seen by ported code.
+///
+/// Reads take `&mut self` so implementations may log or fault without
+/// interior mutability. Misaligned or unmapped accesses are the
+/// implementation's business: the original would raise an exception, so a
+/// test implementation should report it as a failure.
+pub trait Guest {
+    fn read_u8(&mut self, addr: u32) -> u8;
+    fn read_u16(&mut self, addr: u32) -> u16;
+    fn read_u32(&mut self, addr: u32) -> u32;
+    fn read_u64(&mut self, addr: u32) -> u64;
+    fn read_u128(&mut self, addr: u32) -> u128;
+    fn write_u8(&mut self, addr: u32, v: u8);
+    fn write_u16(&mut self, addr: u32, v: u16);
+    fn write_u32(&mut self, addr: u32, v: u32);
+    fn write_u64(&mut self, addr: u32, v: u64);
+    fn write_u128(&mut self, addr: u32, v: u128);
+
+    /// Calls the game function at `addr` with integer arguments (a0-a3,
+    /// t0-t3, then the stack) and float arguments (f12-f19). Returns `$v0`
+    /// (all 64 bits, as the callee left it) and `$f0`.
+    fn call(&mut self, addr: u32, int: &[u64], float: &[Ps2F32]) -> (u64, Ps2F32);
+
+    /// Snapshot resume (see [`crate::resume`]): finishes the call this
+    /// frame was parked in when the snapshot was taken, by resuming the
+    /// next frame down the parked chain, and returns its result. Only a
+    /// resume variant calls this, and only a guest that is rebuilding a
+    /// thread from a snapshot supports it.
+    fn resume_next(&mut self) -> (u64, Ps2F32) {
+        panic!("resume_next outside a snapshot resume")
+    }
+
+    /// `lwc1`: a float load into the FPU. A denormal pattern reads as a
+    /// signed zero (ADR 0003).
+    fn read_f32(&mut self, addr: u32) -> Ps2F32 {
+        Ps2F32::from_bits(self.read_u32(addr))
+    }
+    /// `swc1`: stores the register bits unchanged.
+    fn write_f32(&mut self, addr: u32, v: Ps2F32) {
+        self.write_u32(addr, v.to_bits());
+    }
+    fn read_i8(&mut self, addr: u32) -> i8 {
+        self.read_u8(addr) as i8
+    }
+    fn read_i16(&mut self, addr: u32) -> i16 {
+        self.read_u16(addr) as i16
+    }
+    fn read_i32(&mut self, addr: u32) -> i32 {
+        self.read_u32(addr) as i32
+    }
+    fn read_i64(&mut self, addr: u32) -> i64 {
+        self.read_u64(addr) as i64
+    }
+}

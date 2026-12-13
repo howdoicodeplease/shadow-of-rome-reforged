@@ -1,0 +1,601 @@
+//! Native renderer capture: builds draw items at the game's draw functions
+//! (`sor_native::hooks`) and records which guest memory each item's call
+//! wrote, so the front end can find the packets the item replaces.
+//!
+//! Off unless `SOR_NATIVE` turns a system on, and even then a hook only runs
+//! for addresses that have a [`Builder`]. The original function always
+//! runs: rendering never changes what the simulation sees. Builders only
+//! read guest memory.
+
+use std::ops::Range;
+
+use std::collections::HashSet;
+
+use sor_native::hooks::{self, Hook, Role};
+use sor_native::items::{MeshKey, ModelMesh, StageMesh};
+use sor_native::ownership::{Owner, WriteRanges};
+use sor_native::{Item, Mode, NativeFrame, Switches};
+use sor_sim::guest::Guest;
+
+mod frame;
+mod fx;
+mod hud;
+mod model;
+pub mod post;
+mod post_color;
+mod post_edge;
+pub use post_edge::install_test_patch as install_post_test_patch;
+mod post_glow;
+mod spec;
+mod shadow;
+mod stage;
+mod water;
+
+/// Reads one item's inputs at the start of a hooked call (`int` are the
+/// call's integer arguments). `None` when the call draws nothing.
+pub type Builder = fn(&mut dyn Guest, &[u64]) -> Option<Item>;
+
+/// Reads one item's inputs after a hooked call returned (`int` are the
+/// call's integer arguments), for systems whose call itself works out what
+/// is drawn (a model's lights, visible parts and VU1 programs). `None` when
+/// the call drew nothing native.
+pub type PostBuilder = fn(&mut dyn Guest, &[u64], &Seen) -> Option<Built>;
+
+/// What the capture has noticed about the game's calls so far, for
+/// builders that must leave something to the GS path.
+#[derive(Debug, Default, Clone)]
+pub struct Seen {
+    /// `classSCR`s drawn through the water reflection path
+    /// (`classSCR::entry(QWORD*)`, 0x223ac0). That pass calls the same
+    /// group chains as the normal one, so claiming them would hide the
+    /// reflection: these stay on the GS path.
+    pub mirrored: HashSet<u32>,
+    /// Model parts (`classMODEL_BASE`, part number) drawn into a shadow
+    /// map as well (`classSHADOW::packet_obj_draw` / `packet_scr_draw`).
+    /// The shadow pass reuses the parts' chains, so claiming them would
+    /// put the native item in the shadow pass and drop the part from the
+    /// picture: these parts stay on the GS path until shadows are native.
+    pub shadowed: HashSet<(u32, u32)>,
+}
+
+/// The water reflection's `classSCR::entry` (see [`Seen::mirrored`]).
+const SCR_MIRROR_ENTRY: u32 = 0x223ac0;
+/// `classMD_SYS::ot_semi_entry` / `ot_semi_entry_prim`: a model part's own
+/// packet linked into the ordering table (see `model::note_entry`).
+const OT_SEMI_ENTRY: u32 = 0x149d30;
+const OT_SEMI_ENTRY_PRIM: u32 = 0x149c60;
+/// `classMODEL::draw_entry`, the model builder's hook.
+const MODEL_DRAW_ENTRY: u32 = 0x1526f0;
+/// `classSHADOW::packet_obj_draw` / `packet_scr_draw(this, p, model,
+/// part, vu_type, ..)` (see [`Seen::shadowed`]).
+const SHADOW_OBJ_DRAW: u32 = 0x3befa0;
+const SHADOW_SCR_DRAW: u32 = 0x3bedd0;
+
+/// What a [`PostBuilder`] made.
+#[derive(Debug, Clone)]
+pub struct Built {
+    pub item: Item,
+    /// The guest ranges whose DMA tags carry the packets the item replaces.
+    /// These replace the call's write ranges: packet chains built once and
+    /// relinked every frame are not written by the call, and a call may
+    /// also build packets the item leaves to the GS path.
+    pub claims: Vec<Range<u32>>,
+    /// The meshes the item draws, loaded and sent once.
+    pub meshes: Vec<MeshSource>,
+}
+
+/// Where a mesh's data is, by its key.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MeshSource {
+    pub key: MeshKey,
+    /// A model group table, or a stage part's group table list.
+    pub group: u32,
+    pub kind: MeshKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MeshKind {
+    Model,
+    /// A level part: `groups` tables at `group + i * 8 + wb * 4`.
+    Stage { groups: u32, wb: u32 },
+}
+
+/// A loaded mesh.
+#[derive(Debug, Clone)]
+pub enum Mesh {
+    Model(ModelMesh),
+    Stage(StageMesh),
+}
+
+/// Loads a mesh named by [`Built::meshes`].
+pub fn load_mesh(g: &mut dyn Guest, src: &MeshSource) -> Mesh {
+    match src.kind {
+        MeshKind::Model => Mesh::Model(model::load_mesh(g, src)),
+        MeshKind::Stage { groups, wb } => Mesh::Stage(stage::load_mesh(g, src.group, groups, wb)),
+    }
+}
+
+/// How a hook builds its item.
+#[derive(Clone, Copy)]
+pub enum Build {
+    Pre(Builder),
+    Post(PostBuilder),
+}
+
+/// Builders by retail address. Each phase of the plan adds its system's.
+pub fn builder(addr: u32) -> Option<Builder> {
+    BUILDERS.iter().find(|(a, _)| *a == addr).map(|(_, b)| *b)
+}
+
+const BUILDERS: &[(u32, Builder)] = &[(0x30ec50, movie_frame)];
+
+/// Post-call builders by retail address (see [`PostBuilder`]).
+pub fn post_builder(addr: u32) -> Option<PostBuilder> {
+    POST_BUILDERS.iter().find(|(a, _)| *a == addr).map(|(_, b)| *b)
+}
+
+const POST_BUILDERS: &[(u32, PostBuilder)] =
+    &[
+    (0x1526f0, model::draw_entry), (0x223e30, stage::entry), (0x2e4960, post::apply_effect), (hud::DRAW, hud::entry),
+    (0x3ba060, fx::particles),
+    (0x384880, fx::blood),
+    (shadow::PLANNER_DRAW, shadow::planner),
+    (shadow::PANEL_DRAW, shadow::panel),
+    (0x304740, water::surface_draw),
+    (frame::DRAW_TO_DISP, frame::draw_to_disp),
+];
+
+/// A value a post-call builder needs from before the call (appended to its
+/// arguments), by retail address.
+pub fn pre_peek(g: &mut dyn Guest, addr: u32) -> Option<u64> {
+    match addr {
+        hud::DRAW => Some(hud::packet_start(g)),
+        shadow::PLANNER_DRAW | shadow::PANEL_DRAW => Some(shadow::packet_start(g)),
+        _ => None,
+    }
+}
+
+/// `Cms_MovieSetImage(mstr, image, packet, base)` (0x30ec50): uploads the
+/// decoded picture's macroblocks (RGBA32, 16x16, 1 KiB each, down each
+/// column) to frame buffer 0 at y = 32. Per column only the first
+/// `height / 2` macroblocks go up. The item is that same picture.
+fn movie_frame(g: &mut dyn Guest, int: &[u64]) -> Option<Item> {
+    use sor_native::items::{MovieFrame, TargetKey};
+    let (mstr, image) = (*int.first()? as u32, *int.get(1)? as u32);
+    // CMS_MOVIE_STREAM.CmsMoviePictureWidth / Height, in macroblocks.
+    let mbw = g.read_u8(mstr.wrapping_add(0x12c)) as u32;
+    let mbh = g.read_u8(mstr.wrapping_add(0x12d)) as u32;
+    let rows = mbh / 2;
+    if mbw == 0 || rows == 0 {
+        return None;
+    }
+    let (w, h) = (mbw * 16, rows * 16);
+    let mut rgba = vec![0u8; (w * h * 4) as usize];
+    for i in 0..mbw {
+        // The game steps `rows` macroblocks, then half a column more.
+        let column = image.wrapping_add(i * (rows * 0x400 + mbh * 0x400 / 2));
+        for j in 0..rows {
+            let mb = column.wrapping_add(j * 0x400);
+            for y in 0..16 {
+                for x in 0..16 {
+                    let p = g.read_u32(mb + (y * 16 + x) * 4).to_le_bytes();
+                    let o = (((j * 16 + y) * w + i * 16 + x) * 4) as usize;
+                    rgba[o..o + 4].copy_from_slice(&p);
+                }
+            }
+        }
+    }
+    Some(Item::Movie(MovieFrame {
+        width: w,
+        height: h,
+        rgba,
+        rect: [0.0, 32.0, w as f32, 32.0 + h as f32],
+        target: TargetKey { fbp: 0, fbw: (w / 64).max(1), psm: 0, zbuf: None },
+    }))
+}
+
+struct Active {
+    hook: &'static Hook,
+    /// Nested hooked calls inside this one (they write into its packets).
+    depth: u32,
+    writes: WriteRanges,
+    item: Option<Item>,
+    /// A post-call builder and the call's arguments.
+    post: Option<(PostBuilder, Vec<u64>)>,
+}
+
+pub struct Capture {
+    pub switches: Switches,
+    /// Frames since capture started (the frame number in [`Owner`]).
+    pub frame: u64,
+    /// This frame's items so far.
+    pub items: NativeFrame,
+    /// This frame's claims so far.
+    pub claims: Vec<(Owner, Vec<Range<u32>>)>,
+    active: Option<Active>,
+    /// Meshes already sent (in some frame's `uploads`).
+    sent: HashSet<MeshKey>,
+    pub seen: Seen,
+    /// Ranges post-call builders claimed this frame, and in the last two
+    /// frames (oldest first): part chains are persistent and double
+    /// buffered, so a chain claimed two frames ago and not since goes back
+    /// to the GS path (see [`sor_native::ownership::RELEASE`]).
+    post_claims: Vec<Range<u32>>,
+    post_history: std::collections::VecDeque<Vec<Range<u32>>>,
+    /// `SOR_NATIVE_TRACE`: a line per post-call build (what was built and
+    /// claimed), to see why a system draws nothing natively.
+    trace: bool,
+}
+
+impl Capture {
+    /// From `SOR_NATIVE`; `None` when every system is on the GS path.
+    pub fn from_env() -> Option<Capture> {
+        let switches = Switches::from_env();
+        switches.any().then(|| Capture::new(switches))
+    }
+
+    pub fn new(switches: Switches) -> Capture {
+        Capture {
+            switches,
+            frame: 0,
+            items: NativeFrame::default(),
+            claims: Vec::new(),
+            active: None,
+            sent: HashSet::new(),
+            seen: Seen::default(),
+            post_claims: Vec::new(),
+            post_history: std::collections::VecDeque::new(),
+            trace: std::env::var_os("SOR_NATIVE_TRACE").is_some(),
+        }
+    }
+
+    /// Whether writes are being recorded now.
+    pub fn recording(&self) -> bool {
+        self.active.is_some()
+    }
+
+    pub fn record(&mut self, addr: u32, len: u32) {
+        if let Some(a) = self.active.as_mut() {
+            a.writes.record(addr, len);
+        }
+    }
+
+    /// The hook to run for a call to `addr`, if any: an item hook of a
+    /// system that is on, with a builder, not inside another hooked call.
+    pub fn wants(&mut self, addr: u32) -> Option<(&'static Hook, Builder)> {
+        match self.wants_any(addr)? {
+            (h, Build::Pre(b)) => Some((h, b)),
+            (_, Build::Post(_)) => None,
+        }
+    }
+
+    /// `SOR_NATIVE_TRACE` output for one post-call build.
+    pub fn trace_built(&self, addr: u32, int: &[u64], built: Option<&Built>, uploads: usize) {
+        if !self.trace {
+            return;
+        }
+        let this = int.first().copied().unwrap_or(0) as u32;
+        match built {
+            None => eprintln!("native trace f{} {addr:#x} this={this:#x}: nothing native", self.frame),
+            Some(b) => {
+                let draws = match &b.item {
+                    Item::Models(m) => m.draws.len(),
+                    Item::Stage(s) => s.draws.len(),
+                    Item::Post(p) => {
+                        eprintln!("native trace f{} post effect {:?}", self.frame, p.effect);
+                        1
+                    }
+                    Item::Ui(u) => u.ops.len(),
+                    Item::Shadows(s) => s.casters.len(),
+                    _ => 1,
+                };
+                let bytes: u32 = b.claims.iter().map(|r| r.end - r.start).sum();
+                eprintln!(
+                    "native trace f{} {addr:#x} this={this:#x}: {draws} draws, {} claims ({bytes} bytes), {uploads} new meshes",
+                    self.frame,
+                    b.claims.len()
+                );
+            }
+        }
+    }
+
+    /// Notes calls builders need to know about (see [`Seen`]). Reads
+    /// nothing from the guest.
+    pub fn observe(&mut self, addr: u32, int: &[u64]) {
+        match addr {
+            SCR_MIRROR_ENTRY => {
+                if let Some(&this) = int.first() {
+                    self.seen.mirrored.insert(this as u32);
+                }
+            }
+            OT_SEMI_ENTRY | OT_SEMI_ENTRY_PRIM => {
+                if self.active.as_ref().is_some_and(|a| a.hook.addr == MODEL_DRAW_ENTRY) {
+                    if let (Some(&start), Some(&end)) = (int.get(1), int.get(2)) {
+                        model::note_entry(start as u32, end as u32);
+                    }
+                }
+            }
+            0x2e2ae0 => post::note_module(int),
+            SHADOW_OBJ_DRAW | SHADOW_SCR_DRAW => {
+                // Inside a native planar shadow pass the pass is claimed
+                // whole, its calls into the parts' chains with it: the parts
+                // can be native.
+                if self.active.as_ref().is_some_and(|a| a.hook.addr == shadow::PLANNER_DRAW) {
+                    return;
+                }
+                if let (Some(&model), Some(&part)) = (int.get(2), int.get(3)) {
+                    self.seen.shadowed.insert((model as u32, part as u32));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// As [`Capture::wants`], for both kinds of builder.
+    pub fn wants_any(&mut self, addr: u32) -> Option<(&'static Hook, Build)> {
+        if let Some(a) = self.active.as_mut() {
+            if hooks::lookup(addr).is_some() {
+                a.depth += 1;
+            }
+            return None;
+        }
+        let h = hooks::lookup(addr)?;
+        if h.role != Role::Item || self.switches.get(h.system) == Mode::Gs {
+            return None;
+        }
+        if let Some(b) = builder(addr) {
+            return Some((h, Build::Pre(b)));
+        }
+        Some((h, Build::Post(post_builder(addr)?)))
+    }
+
+    pub fn begin(&mut self, hook: &'static Hook, item: Option<Item>) {
+        self.active = Some(Active { hook, depth: 0, writes: WriteRanges::default(), item, post: None });
+    }
+
+    /// Starts a hooked call whose item is built after it returns.
+    pub fn begin_post(&mut self, hook: &'static Hook, post: PostBuilder, int: &[u64]) {
+        self.active = Some(Active {
+            hook,
+            depth: 0,
+            writes: WriteRanges::default(),
+            item: None,
+            post: Some((post, int.to_vec())),
+        });
+    }
+
+    /// The post-call builder to run now, when the return from `addr` ends
+    /// the active hooked call and it has one.
+    pub fn post_due(&self, addr: u32) -> Option<(PostBuilder, Vec<u64>)> {
+        let a = self.active.as_ref()?;
+        if a.hook.addr != addr || a.depth > 0 {
+            return None;
+        }
+        a.post.clone()
+    }
+
+    /// Of `meshes`, those not sent yet (now counted as sent).
+    pub fn unsent(&mut self, meshes: &[MeshSource]) -> Vec<MeshSource> {
+        meshes.iter().filter(|m| self.sent.insert(m.key)).copied().collect()
+    }
+
+    /// Ends a hooked call that has a post-call builder, with what it built
+    /// and the meshes loaded for it (see [`Capture::end`]).
+    pub fn end_built(
+        &mut self,
+        addr: u32,
+        dma_writes: Vec<(u32, u32)>,
+        built: Option<Built>,
+        uploads: Vec<(MeshKey, Mesh)>,
+    ) {
+        if self.post_due(addr).is_none() {
+            return self.end(addr, dma_writes);
+        }
+        let Some(a) = self.active.take() else { return };
+        for (k, m) in uploads {
+            match m {
+                Mesh::Model(m) => self.items.uploads.push((k, m)),
+                Mesh::Stage(m) => self.items.stage_uploads.push((k, m)),
+            }
+        }
+        for b in built.into_iter().chain(fx::take_more()).chain(water::take_more()) {
+            let anchor = self.items.push(a.hook.system, a.hook.addr, b.item);
+            self.post_claims.extend(b.claims.iter().cloned());
+            self.claims.push((Owner { frame: self.frame, anchor }, b.claims));
+        }
+    }
+
+    /// After a call to `addr` returns; `dma_writes` are guest ranges DMA
+    /// wrote during it (packets copied out of scratchpad).
+    pub fn end(&mut self, addr: u32, dma_writes: Vec<(u32, u32)>) {
+        let Some(a) = self.active.as_mut() else { return };
+        if a.hook.addr != addr || a.depth > 0 {
+            if hooks::lookup(addr).is_some() {
+                a.depth = a.depth.saturating_sub(1);
+            }
+            return;
+        }
+        let Some(mut a) = self.active.take() else { return };
+        for (at, len) in dma_writes {
+            a.writes.record(at, len);
+        }
+        if let Some(item) = a.item {
+            let anchor = self.items.push(a.hook.system, a.hook.addr, item);
+            self.claims.push((Owner { frame: self.frame, anchor }, a.writes.finish()));
+        }
+    }
+
+    /// Ends a frame: its items and claims, for the front end and renderer.
+    pub fn take_frame(&mut self, vsync: u64) -> (NativeFrame, Vec<(Owner, Vec<Range<u32>>)>) {
+        let mut f = std::mem::take(&mut self.items);
+        f.vsync = vsync;
+        f.frame = self.frame;
+        let mut claims = std::mem::take(&mut self.claims);
+        let cur = std::mem::take(&mut self.post_claims);
+        if self.post_history.len() == 2 {
+            let old = self.post_history.pop_front().unwrap_or_default();
+            let mut keep = cur.clone();
+            keep.extend(self.post_history.iter().flatten().cloned());
+            let gone = subtract(&old, &keep);
+            if !gone.is_empty() {
+                claims.push((Owner { frame: self.frame, anchor: sor_native::ownership::RELEASE }, gone));
+            }
+        }
+        self.post_history.push_back(cur);
+        if sor_native::declared::enabled() {
+            // Items that name their own textures: their data skips VU1 and
+            // the GS model (`sor_native::declared`).
+            for (i, e) in f.entries.iter().enumerate() {
+                if let Some(t) = sor_native::declared::textures(&e.item) {
+                    sor_native::declared::put(f.frame, i as u32, t);
+                }
+            }
+            sor_native::declared::retire_before(f.frame.saturating_sub(16));
+        }
+        self.frame += 1;
+        (f, claims)
+    }
+}
+
+/// Parts of `from` that no range of `minus` covers.
+fn subtract(from: &[Range<u32>], minus: &[Range<u32>]) -> Vec<Range<u32>> {
+    let mut out = Vec::new();
+    for r in from {
+        let mut pieces = vec![r.clone()];
+        for m in minus {
+            pieces = pieces
+                .into_iter()
+                .flat_map(|p| {
+                    if m.end <= p.start || p.end <= m.start {
+                        vec![p]
+                    } else {
+                        let mut v = Vec::new();
+                        if p.start < m.start {
+                            v.push(p.start..m.start);
+                        }
+                        if m.end < p.end {
+                            v.push(m.end..p.end);
+                        }
+                        v
+                    }
+                })
+                .collect();
+        }
+        out.extend(pieces);
+    }
+    out
+}
+
+#[cfg(test)]
+mod release_tests {
+    use super::subtract;
+
+    #[test]
+    fn subtract_keeps_uncovered_pieces() {
+        assert_eq!(subtract(&[0x100..0x200, 0x300..0x310], &[0x140..0x150, 0x300..0x400]), vec![0x100..0x140, 0x150..0x200]);
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sor_native::items::*;
+    use sor_native::System;
+
+    fn sprites() -> Item {
+        Item::Sprites(SpriteBatch {
+            layer: Layer::Ui,
+            sprites: vec![],
+            tex_size: [0, 0],
+            material: Material::default(),
+            target: TargetKey { fbp: 0, fbw: 10, psm: 0, zbuf: None },
+        })
+    }
+
+    #[test]
+    fn off_systems_and_unbuilt_hooks_do_nothing() {
+        let mut c = Capture::new(Switches::default());
+        assert!(c.wants(0x137850).is_none());
+        let mut on = Switches::default();
+        on.set(System::Hud, Mode::Shadow);
+        let mut c = Capture::new(on);
+        // No builder registered yet for PRIM_OT::draw.
+        assert!(c.wants(0x137850).is_none());
+        assert!(!c.recording());
+    }
+
+    #[test]
+    fn a_hooked_call_claims_what_it_and_its_nested_calls_wrote() {
+        let mut on = Switches::default();
+        on.set(System::Hud, Mode::Shadow);
+        let mut c = Capture::new(on);
+        let h = hooks::lookup(0x137850).unwrap();
+        c.begin(h, Some(sprites()));
+        c.record(0x1000, 16);
+        assert!(c.wants(0x133960).is_none()); // nested PRIM_OT::draw_tag_make
+        c.record(0x1010, 16);
+        c.end(0x133960, vec![]);
+        assert!(c.recording());
+        c.end(0x137850, vec![(0x8000, 32)]);
+        assert!(!c.recording());
+        let (f, claims) = c.take_frame(9);
+        assert_eq!(f.entries.len(), 1);
+        assert_eq!(f.vsync, 9);
+        assert_eq!(claims[0].1, vec![0x1000..0x1020, 0x8000..0x8020]);
+        assert_eq!(c.frame, 1);
+    }
+}
+
+/// Gives every model and level draw of a finished frame the scene camera
+/// as it stands at the frame's end.
+///
+/// The builders run inside `draw_entry`, but the game moves the camera
+/// later in the frame, and the GS path's VU1 programs see the camera only
+/// when the packets are kicked, so a camera read at draw time lags the
+/// GS path's by a frame on fast moves (characters drawn 2-10 pixels off).
+/// The read goes straight to RAM, not through the guest bus, so it changes
+/// nothing the game sees.
+pub fn late_camera(frame: &mut NativeFrame, ram: &mut crate::mem::Ram) {
+    let mut mat = |at: u32| {
+        let mut m = [[0.0f32; 4]; 4];
+        for (c, col) in m.iter_mut().enumerate() {
+            for (r, v) in col.iter_mut().enumerate() {
+                *v = f32::from_le_bytes(ram.read_n::<4>(at + c as u32 * 16 + r as u32 * 4));
+            }
+        }
+        m
+    };
+    let (wc, ws) = (mat(model::SCENE_WC), mat(model::SCENE_WS));
+    for e in frame.entries.iter_mut() {
+        match &mut e.item {
+            Item::Models(set) => {
+                for d in set.draws.iter_mut() {
+                    d.camera.wc = wc;
+                    d.camera.ws = ws;
+                }
+            }
+            Item::Stage(set) => {
+                for d in set.draws.iter_mut() {
+                    d.camera.wc = wc;
+                    d.camera.ws = ws;
+                }
+            }
+            Item::Fx(set) => {
+                for d in set.draws.iter_mut() {
+                    let c = d.camera_mut();
+                    c.wc = wc;
+                    c.ws = ws;
+                }
+            }
+            // The shadow pass sends its own flattened camera in its packet
+            // (`set_matrix`), so the GS path draws shadows with the camera
+            // as it was at draw time: no late camera for them.
+            Item::Water(set) => {
+                set.draw.camera.wc = wc;
+                set.draw.camera.ws = ws;
+            }
+            _ => {}
+        }
+    }
+}

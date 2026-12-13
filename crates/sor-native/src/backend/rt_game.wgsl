@@ -1,0 +1,248 @@
+// Ray tracing in the game frame (`rt::game`): the thin prepass the tracer
+// reads, and the composite that puts the traced shadows, ambient
+// occlusion, bounce light, reflections and PBR highlights onto the picture
+// the game's own passes drew.
+//
+// Prepended: pbr.wgsl.
+//
+// The game's lighting is baked into each pixel (vertex light times
+// texture), so the composite works as a relighting of that colour: the
+// share of each pixel's light that a traced ray finds blocked is taken
+// away, ambient occlusion darkens the ambient share, bounce light tints it,
+// and the PBR terms (GGX highlights from the game's own lights and traced
+// reflections) are added on top.
+
+// ---------------------------------------------------------------- prepass
+
+struct PreFrame {
+    // World -> (texel x, texel y, depth value, w) before the divide.
+    pixel_from_world: mat4x4<f32>,
+    // Target size in texels (xy).
+    size: vec4<f32>,
+    // Eye position (xyz).
+    eye: vec4<f32>,
+}
+
+struct PreDraw {
+    // Object -> world (identity for meshes already in world space).
+    model: mat4x4<f32>,
+    // roughness, metallic, kind (0.5 = character/object, 1 = level), shiny.
+    params: vec4<f32>,
+}
+
+@group(0) @binding(0) var<uniform> pf: PreFrame;
+@group(1) @binding(0) var<uniform> pd: PreDraw;
+
+struct PreOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) normal: vec3<f32>,
+    @location(1) world: vec3<f32>,
+}
+
+@vertex
+fn vs_pre(@location(0) p: vec3<f32>, @location(1) n: vec3<f32>) -> PreOut {
+    let w = (pd.model * vec4<f32>(p, 1.0)).xyz;
+    let h = pf.pixel_from_world * vec4<f32>(w, 1.0);
+    var o: PreOut;
+    o.pos = vec4<f32>(h.x * 2.0 / pf.size.x - h.w, h.w - h.y * 2.0 / pf.size.y, h.z, h.w);
+    o.normal = (pd.model * vec4<f32>(n, 0.0)).xyz;
+    o.world = w;
+    return o;
+}
+
+struct PreTargets {
+    @location(0) normal_rough: vec4<f32>,
+    @location(1) info: vec4<f32>,
+}
+
+@fragment
+fn fs_pre(i: PreOut) -> PreTargets {
+    var n = i.normal;
+    let l = length(n);
+    n = select(vec3<f32>(0.0, 1.0, 0.0), n / l, l > 1e-8);
+    // Level strips have no consistent winding and models are drawn two-
+    // sided: the normal faces the eye.
+    if dot(n, pf.eye.xyz - i.world) < 0.0 {
+        n = -n;
+    }
+    var o: PreTargets;
+    o.normal_rough = vec4<f32>(pbr_oct_encode(n), pd.params.x, pd.params.y);
+    o.info = vec4<f32>(pd.params.z, pd.params.w, 0.0, 1.0);
+    return o;
+}
+
+// -------------------------------------------------------------- composite
+
+struct Comp {
+    // (texel x, texel y, depth value, 1) -> homogeneous world.
+    world_from_pixel: mat4x4<f32>,
+    // xyz eye; w: debug view (0 = off).
+    eye: vec4<f32>,
+    // Depth match tolerance: relative, absolute; light count; flags
+    // (1 shadows, 2 ao, 4 gi, 8 reflections).
+    misc: vec4<f32>,
+    // Ambient colour (rgb).
+    ambient: vec4<f32>,
+    // Directions to the lights (xyz, unit).
+    light_dir: array<vec4<f32>, 3>,
+    // Light colours (rgb, 1 = the game's full light).
+    light_col: array<vec4<f32>, 3>,
+    // Level sun share, ambient occlusion strength, bounce light strength,
+    // highlight strength.
+    tune0: vec4<f32>,
+    // Reflection strength, metal darkening, character shadow strength, 0.
+    tune1: vec4<f32>,
+}
+
+@group(0) @binding(0) var<uniform> c: Comp;
+@group(0) @binding(1) var scene_color: texture_2d<f32>;
+@group(0) @binding(2) var game_depth: texture_depth_2d;
+@group(0) @binding(3) var pre_depth: texture_depth_2d;
+@group(0) @binding(4) var pre_normal: texture_2d<f32>;
+@group(0) @binding(5) var pre_info: texture_2d<f32>;
+@group(0) @binding(6) var rt_vis: texture_2d<f32>;
+@group(0) @binding(7) var rt_irr: texture_2d<f32>;
+@group(0) @binding(8) var rt_refl: texture_2d<f32>;
+
+@vertex
+fn vs_full(@builtin(vertex_index) v: u32) -> @builtin(position) vec4<f32> {
+    let x = f32((v << 1u) & 2u);
+    let y = f32(v & 2u);
+    return vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
+}
+
+fn luma(c: vec3<f32>) -> f32 {
+    return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+}
+
+// GGX highlight only (no diffuse: the game's colour already has it).
+fn highlight(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, f0: vec3<f32>, roughness: f32) -> vec3<f32> {
+    let r = clamp(roughness, PBR_MIN_ROUGHNESS, 1.0);
+    let a = r * r;
+    let h = normalize(v + l);
+    let n_dot_l = max(dot(n, l), 0.0);
+    let n_dot_v = max(abs(dot(n, v)), 1e-4);
+    let n_dot_h = max(dot(n, h), 0.0);
+    let v_dot_h = max(dot(v, h), 0.0);
+    return pbr_d_ggx(n_dot_h, a) * pbr_v_smith(n_dot_l, n_dot_v, a) * pbr_f_schlick(f0, v_dot_h) * n_dot_l;
+}
+
+@fragment
+fn fs_comp(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let p = vec2<i32>(pos.xy);
+    let pd = textureLoad(pre_depth, p, 0);
+    let gd = textureLoad(game_depth, p, 0);
+    // Only where the game's picture shows the same surface the prepass
+    // drew (not over effects, see-through parts or GS-drawn geometry).
+    // The game's picture shows the prepass surface, or something drawn on
+    // it without writing depth (sand and decal layers, blood, see-through
+    // parts): not where the game has a nearer surface the prepass lacks.
+    let matched = pd > 0.0 && gd - pd <= max(c.misc.y, pd * c.misc.x);
+    if u32(c.eye.w) == 8u {
+        // Debug: where the prepass and the game's depth agree.
+        if matched {
+            return vec4<f32>(0.0, 1.0, 0.0, 1.0);
+        }
+        if pd <= 0.0 {
+            return vec4<f32>(0.0, 0.0, select(0.0, 1.0, gd > 0.0), 1.0);
+        }
+        return vec4<f32>(1.0, select(0.0, 1.0, pd > gd) * 0.5, 0.0, 1.0);
+    }
+    if !matched {
+        discard;
+    }
+    let base = textureLoad(scene_color, p, 0).rgb;
+    let nr = textureLoad(pre_normal, p, 0);
+    let info = textureLoad(pre_info, p, 0);
+    let n = pbr_oct_decode(nr.xy);
+    let roughness = nr.z;
+    let metallic = nr.w;
+    let level = info.x > 0.75;
+    let h = c.world_from_pixel * vec4<f32>(vec2<f32>(p) + 0.5, pd, 1.0);
+    let world = h.xyz / h.w;
+    let v = normalize(c.eye.xyz - world);
+    let flags = u32(c.misc.w);
+    let lights = u32(c.misc.z);
+
+    let vis_ao = textureLoad(rt_vis, p, 0);
+    let irr = textureLoad(rt_irr, p, 0).rgb;
+    let refl = textureLoad(rt_refl, p, 0);
+    let ao = select(1.0, vis_ao.a, (flags & 2u) != 0u);
+    let ao_k = mix(1.0, ao, c.tune0.y);
+
+    // 1. Direct light the rays found blocked, and ambient occlusion.
+    var keep = 1.0;
+    if level {
+        // Baked level light: the key light's share goes where its shadow
+        // ray is blocked, on faces turned to it.
+        if (flags & 1u) != 0u && lights > 0u {
+            let facing = smoothstep(0.0, 0.25, dot(n, c.light_dir[0].xyz));
+            keep = 1.0 - c.tune0.x * (1.0 - vis_ao.r) * facing;
+        }
+        keep = keep * ao_k;
+    } else {
+        // Characters are lit by the game's three lights plus ambient, so
+        // the shares are known per pixel.
+        let amb = luma(c.ambient.rgb);
+        var total = amb;
+        var kept = amb * ao_k;
+        for (var i = 0u; i < min(lights, 3u); i = i + 1u) {
+            let d = luma(c.light_col[i].rgb) * max(dot(n, c.light_dir[i].xyz), 0.0);
+            total = total + d;
+            var vis = 1.0;
+            if (flags & 1u) != 0u {
+                vis = mix(1.0, vis_ao[i], c.tune1.z);
+            }
+            kept = kept + d * vis;
+        }
+        keep = kept / max(total, 1e-3);
+    }
+    var col = base * keep;
+
+    // 2. Bounce light: the traced irradiance against the flat ambient the
+    // game assumed, on the ambient share.
+    if (flags & 4u) != 0u {
+        let g = clamp(irr / max(c.ambient.rgb, vec3<f32>(0.05)), vec3<f32>(0.6), vec3<f32>(1.8));
+        col = col * mix(vec3<f32>(1.0), g, c.tune0.z);
+    }
+
+    // 3. PBR highlights from the game's lights and traced reflections.
+    let albedo = clamp(base * 1.4, vec3<f32>(0.0), vec3<f32>(1.0));
+    let f0 = pbr_f0(albedo, metallic);
+    var spec = vec3<f32>(0.0);
+    for (var i = 0u; i < min(lights, 3u); i = i + 1u) {
+        var vis = 1.0;
+        if (flags & 1u) != 0u {
+            vis = vis_ao[i];
+        }
+        spec = spec + highlight(n, v, c.light_dir[i].xyz, f0, roughness) * c.light_col[i].rgb * vis;
+    }
+    col = col * (1.0 - metallic * c.tune1.y) + spec * c.tune0.w;
+    if (flags & 8u) != 0u && refl.a >= 0.0 {
+        let n_dot_v = max(abs(dot(n, v)), 1e-4);
+        let r = clamp(roughness, PBR_MIN_ROUGHNESS, 1.0);
+        let w = pbr_env_brdf(f0, r, n_dot_v);
+        let so = clamp(pow(n_dot_v + ao, exp2(-16.0 * r - 1.0)) - 1.0 + ao, 0.0, 1.0);
+        col = col + refl.rgb * w * so * c.tune1.x;
+    }
+
+    // Debug views (SOR_RT_VIEW).
+    let view = u32(c.eye.w);
+    if view == 1u {
+        col = vis_ao.rgb;
+    } else if view == 2u {
+        col = vec3<f32>(ao);
+    } else if view == 3u {
+        col = irr * 0.5;
+    } else if view == 4u {
+        col = max(refl.rgb, vec3<f32>(0.0));
+    } else if view == 5u {
+        col = n * 0.5 + 0.5;
+    } else if view == 6u {
+        col = vec3<f32>(roughness, metallic, select(0.0, 1.0, level));
+    } else if view == 7u {
+        col = vec3<f32>(keep);
+    }
+    // GS colour steps (the target holds rgb / 255).
+    return vec4<f32>(round(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)) * 255.0) / 255.0, 1.0);
+}

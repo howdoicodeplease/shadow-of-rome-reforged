@@ -1,0 +1,1058 @@
+//! Display settings: fullscreen, borderless fullscreen or a window, and the
+//! picture shape. Kept in `display.ini` beside `controls.ini`; written with
+//! the defaults on first run, and again whenever F11 or F9 changes them.
+//!
+//! ```text
+//! mode = borderless        # fullscreen | borderless | windowed
+//! resolution = desktop     # fullscreen only: desktop or e.g. 2560x1440
+//! widescreen = true        # false for the PS2's 4:3
+//! aspect = auto            # auto | 16:9 | 16:10 | 21:9 | 32:9 | W:H
+//! hud = edges              # edges | 16:9 | 4:3
+//! ```
+
+use std::path::{Path, PathBuf};
+
+use sor_machine::pcboot::Language;
+use sor_render::effects::{Effect, Mode as EffectMode};
+use winit::dpi::PhysicalSize;
+use winit::monitor::MonitorHandle;
+use winit::window::{Fullscreen, Window, WindowAttributes};
+
+/// One of the game's screen effects that the renderer's effect switches do
+/// not cover, switched where the game applies it (`sor_machine::screen_fx`).
+/// The others (depth of field, depth fog, glow, anti-aliasing, film grain,
+/// colour grading, afterimage with its outline and flicker passes, light
+/// shafts, lens flare) are `Effect` rows, switched by the renderer.
+pub struct GameFx {
+    /// display.ini key.
+    pub key: &'static str,
+    pub label: &'static str,
+    pub help: &'static str,
+    pub kinds: &'static [sor_machine::screen_fx::Kind],
+}
+
+/// A starting point for every effect switch at once, shown as the first
+/// row of Display > Effects. Changing any switch afterwards makes it Custom.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FxPreset {
+    /// Every effect off: the sharp PC picture (the default).
+    Clean,
+    /// Every effect as the game drew it.
+    Original,
+    /// The modern full-resolution versions where they exist (edge
+    /// smoothing, glow, film grain, colour grading), the game's own for the
+    /// rest, no afterimage smear.
+    Modern,
+    Custom,
+}
+
+/// Effects that have a modern version in the native post chain.
+const HAS_MODERN: [Effect; 4] = [Effect::EdgeSmoothing, Effect::Bloom, Effect::FilmGrain, Effect::ColourGrading];
+
+impl FxPreset {
+    pub const CHOICES: [FxPreset; 3] = [FxPreset::Clean, FxPreset::Original, FxPreset::Modern];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            FxPreset::Clean => "clean",
+            FxPreset::Original => "original",
+            FxPreset::Modern => "modern",
+            FxPreset::Custom => "custom",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            FxPreset::Clean => "Clean",
+            FxPreset::Original => "Original",
+            FxPreset::Modern => "Modern",
+            FxPreset::Custom => "Custom",
+        }
+    }
+
+    /// The switches this preset sets (Custom: as Clean).
+    pub fn values(self) -> ([EffectMode; Effect::ALL.len()], [bool; GAME_FX.len()]) {
+        match self {
+            FxPreset::Clean | FxPreset::Custom => ([EffectMode::Off; Effect::ALL.len()], [false; GAME_FX.len()]),
+            FxPreset::Original => ([EffectMode::Original; Effect::ALL.len()], [true; GAME_FX.len()]),
+            FxPreset::Modern => (
+                Effect::ALL.map(|e| {
+                    if HAS_MODERN.contains(&e) {
+                        EffectMode::Modern
+                    } else if e == Effect::Afterimage {
+                        EffectMode::Off
+                    } else {
+                        EffectMode::Original
+                    }
+                }),
+                [true; GAME_FX.len()],
+            ),
+        }
+    }
+}
+
+pub const GAME_FX: [GameFx; 7] = {
+    use sor_machine::screen_fx::Kind as K;
+    [
+        GameFx { key: "focus_blur", label: "Focus blur", help: "The blur around the edges that pulls your eye to one spot, in some scenes and places.", kinds: &[K::Focus] },
+        GameFx { key: "heat_shimmer", label: "Heat shimmer", help: "The wavy shimmer over fires and hot air.", kinds: &[K::HeatHaze] },
+        GameFx { key: "water_ripples", label: "Water ripples", help: "The ripples drawn over the picture by water.", kinds: &[K::Water] },
+        GameFx { key: "glare", label: "Glare", help: "The bright streaks and star points around lights and shiny surfaces.", kinds: &[K::StarGlare, K::BloomGlare, K::LightGlare] },
+        GameFx { key: "bright_glow", label: "Bright glow", help: "The strong glow some places put around their brightest parts.", kinds: &[K::BloomGlow] },
+        GameFx { key: "mist", label: "Mist", help: "The drifting mist laid over the picture in some places.", kinds: &[K::ProceduralMist] },
+        GameFx { key: "gamma_curve", label: "Gamma curve", help: "The brightness curve some places apply to the picture.", kinds: &[K::GammaCorrect] },
+    ]
+};
+
+/// How frames are handed to the screen (`vsync` in `display.ini`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VSync {
+    /// Shown as soon as drawn (may tear; best with a G-Sync/FreeSync
+    /// screen and a frame cap a little under its refresh rate).
+    #[default]
+    Off,
+    /// Waits for the screen's refresh: no tearing, at most its rate.
+    On,
+    /// No tearing and no waiting: the newest frame is shown at each
+    /// refresh (Vulkan/DX12 "mailbox"; falls back to On where missing).
+    Fast,
+}
+
+impl VSync {
+    pub const ALL: [VSync; 3] = [VSync::Off, VSync::On, VSync::Fast];
+
+    pub fn parse(s: &str) -> Option<VSync> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "off" | "false" | "0" | "no" => Some(VSync::Off),
+            "on" | "true" | "1" | "yes" => Some(VSync::On),
+            "fast" | "mailbox" => Some(VSync::Fast),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            VSync::Off => "off",
+            VSync::On => "on",
+            VSync::Fast => "fast",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            VSync::Off => "Off",
+            VSync::On => "On",
+            VSync::Fast => "Fast (no tearing, no wait)",
+        }
+    }
+}
+
+/// Highest frame cap the slider offers (`fps_cap`; 0 = no cap).
+pub const FPS_CAP_MAX: u32 = 1000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// Exclusive fullscreen: the monitor switches to `resolution`.
+    Fullscreen,
+    /// Fullscreen windowed: a borderless window covering the monitor at
+    /// the desktop resolution.
+    Borderless,
+    /// An ordinary window with a title bar; resizable.
+    Windowed,
+}
+
+impl Mode {
+    fn parse(s: &str) -> Option<Mode> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "fullscreen" | "exclusive" => Some(Mode::Fullscreen),
+            "borderless" | "fullscreen windowed" | "fullscreen_windowed" => Some(Mode::Borderless),
+            "windowed" | "window" => Some(Mode::Windowed),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Mode::Fullscreen => "fullscreen",
+            Mode::Borderless => "borderless",
+            Mode::Windowed => "windowed",
+        }
+    }
+
+    /// The mode F11 switches to.
+    pub fn next(self) -> Mode {
+        match self {
+            Mode::Fullscreen => Mode::Borderless,
+            Mode::Borderless => Mode::Windowed,
+            Mode::Windowed => Mode::Fullscreen,
+        }
+    }
+}
+
+/// The wide picture's shape (with `widescreen` on).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Aspect {
+    /// The window's own shape.
+    Auto,
+    /// Width over height, e.g. 16:9 or 21:9.
+    Ratio(u32, u32),
+}
+
+/// The shapes the settings menu steps through.
+pub const ASPECTS: [Aspect; 5] = [
+    Aspect::Auto,
+    Aspect::Ratio(16, 9),
+    Aspect::Ratio(16, 10),
+    Aspect::Ratio(21, 9),
+    Aspect::Ratio(32, 9),
+];
+
+impl Aspect {
+    fn parse(s: &str) -> Option<Aspect> {
+        let s = s.trim();
+        if s.eq_ignore_ascii_case("auto") {
+            return Some(Aspect::Auto);
+        }
+        let (w, h) = s.split_once([':', 'x', 'X'])?;
+        let (w, h): (u32, u32) = (w.trim().parse().ok()?, h.trim().parse().ok()?);
+        (w > 0 && h > 0).then_some(Aspect::Ratio(w, h))
+    }
+
+    pub fn name(self) -> String {
+        match self {
+            Aspect::Auto => "auto".into(),
+            Aspect::Ratio(w, h) => format!("{w}:{h}"),
+        }
+    }
+
+    /// Width over height for a window of `w` x `h`. "21:9" means the
+    /// common ultrawide panels (2560x1080, 3440x1440): 64:27 and 43:18
+    /// are both shown as 21:9, so it follows the window when that is close.
+    pub fn ratio(self, w: u32, h: u32) -> f32 {
+        let win = w.max(1) as f32 / h.max(1) as f32;
+        let r = match self {
+            Aspect::Auto => win,
+            Aspect::Ratio(21, 9) if (2.3..2.45).contains(&win) => win,
+            Aspect::Ratio(a, b) => a as f32 / b as f32,
+        };
+        r.clamp(4.0 / 3.0, 32.0 / 9.0)
+    }
+}
+
+/// How wide the HUD spreads on a wide picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hud {
+    /// At the screen's edges.
+    Edges,
+    /// Within a 16:9 area in the middle (for ultrawide screens).
+    Wide,
+    /// The PS2's 4:3 layout in the middle.
+    Original,
+}
+
+impl Hud {
+    pub const ALL: [Hud; 3] = [Hud::Edges, Hud::Wide, Hud::Original];
+
+    fn parse(s: &str) -> Option<Hud> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "edges" => Some(Hud::Edges),
+            "16:9" => Some(Hud::Wide),
+            "4:3" | "original" => Some(Hud::Original),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Hud::Edges => "edges",
+            Hud::Wide => "16:9",
+            Hud::Original => "4:3",
+        }
+    }
+
+    /// The widest shape the HUD may spread to (`sor_render::Settings::hud_aspect`).
+    pub fn aspect(self) -> f32 {
+        match self {
+            Hud::Edges => f32::INFINITY,
+            Hud::Wide => 16.0 / 9.0,
+            Hud::Original => 4.0 / 3.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Display {
+    pub mode: Mode,
+    /// Exclusive fullscreen size; `None` is the desktop resolution.
+    pub resolution: Option<(u32, u32)>,
+    pub widescreen: bool,
+    /// With `widescreen`: the picture's shape.
+    pub aspect: Aspect,
+    /// With `widescreen`: where the HUD sits.
+    pub hud: Hud,
+    /// With `widescreen`: stretch the 2D (HUD, menus, movies) with the
+    /// picture instead of keeping its true shape.
+    pub stretch_2d: bool,
+    /// Field of view of the 3D, in percent of the game's (100). Only the
+    /// picture changes; the game's own camera keeps its view.
+    pub fov: u32,
+    /// With `widescreen`: show in-game cutscenes at the game's 4:3
+    /// framing (black bars at the sides) instead of wider.
+    pub cutscenes_43: bool,
+    /// With `widescreen`: screens with no 3D (title, menus, briefings,
+    /// game over) fill the screen, their sides a soft mirror of their
+    /// edges (true), or show 4:3 with black bars (false).
+    pub fill_menus: bool,
+    /// Text drawn from the high-resolution font (true) or the PS2's
+    /// bitmap font (false); F8 switches in game.
+    pub crisp_text: bool,
+    /// The performance overlay in the top-left corner (`performance`);
+    /// F7 cycles its levels in game.
+    pub perf: crate::perf_overlay::Level,
+    /// The frame-time graph (`frame_graph`).
+    pub frame_graph: bool,
+    /// Most frames shown a second (`fps_cap`, 0..=1000); 0 = no cap.
+    pub fps_cap: u32,
+    /// How frames reach the screen (`vsync`).
+    pub vsync: VSync,
+    /// Draw frames between the game's 60 a second, the native characters
+    /// and level moved to the time shown (`inbetween_frames`).
+    pub inbetween: bool,
+    /// Ray tracing and PBR on the native 3D (`ray_tracing`): 0 off,
+    /// 1 shadows, 2 medium, 3 high, 4 ultra (`sor_render::RT_LEVELS`).
+    pub ray_tracing: u8,
+    /// Play the enhanced (upscaled) movies from `game/movies-hd` when they
+    /// exist (`movies = hd`), or always the originals (`movies = original`).
+    pub hd_movies: bool,
+    /// The game's language, used from the next start (`--language`
+    /// overrides it).
+    pub language: Language,
+    /// The game's 60 Hz mode (false: 50 Hz), from the next start
+    /// (`--50hz` overrides it).
+    pub sixty_hz: bool,
+    /// Experimental delta time: when the PC draws fewer than ~48 frames a
+    /// second, one game tick stands for the time owed (animation and the
+    /// movement it carries keep real speed; frame timers do not). Off by
+    /// default: the game then runs exactly as the original.
+    pub delta_time: bool,
+    /// How each of the game's full-screen effects is drawn, in
+    /// `Effect::ALL` order (all off by default; was all on: the
+    /// original look); switched live from the settings menu.
+    pub effects: [EffectMode; Effect::ALL.len()],
+    /// Each effect's strength in `Effect::ALL` order: 1.0 is the game's,
+    /// 0 none, 2.0 double.
+    pub effect_strength: [f32; Effect::ALL.len()],
+    /// The game's other screen effects ([`GAME_FX`] order), switched at
+    /// their source (`sor_machine::screen_fx`); true = drawn (default).
+    pub game_fx: [bool; GAME_FX.len()],
+    /// `saves.ini` beside this file: where the saves go, read at start.
+    pub saves: SaveChoice,
+    /// `difficulty.ini` beside this file: the PC levels' switch and the
+    /// Custom level (see `crate::difficulty`).
+    pub difficulty: crate::difficulty::DiffSettings,
+    /// Renderer, graphics API and debug tools, used from the next start
+    /// (see `crate::startup`; the command line and `SOR_*` override them).
+    pub startup: crate::startup::Saved,
+    path: PathBuf,
+}
+
+/// Where `saves.ini` puts the saves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SaveFolder {
+    /// `saves` beside the game (the default).
+    Portable,
+    /// `Saved Games\Shadow of Rome Reforged` in the user's folder.
+    User,
+    /// A folder the player picked.
+    Path(PathBuf),
+}
+
+/// The settings in `saves.ini`, as the settings menu edits them. The game
+/// reads the file at start, so changes apply from the next start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SaveChoice {
+    pub folder: SaveFolder,
+    /// Earlier copies of the saves kept (0 = none).
+    pub backups: usize,
+    /// The last folder picked, kept while another choice is shown.
+    pub picked: Option<PathBuf>,
+}
+
+impl Default for SaveChoice {
+    fn default() -> Self {
+        SaveChoice { folder: SaveFolder::Portable, backups: 10, picked: None }
+    }
+}
+
+impl SaveChoice {
+    pub fn parse(text: &str) -> SaveChoice {
+        let mut s = SaveChoice::default();
+        for line in text.lines() {
+            let line = line.split('#').next().unwrap_or("").trim();
+            let Some((k, v)) = line.split_once('=') else { continue };
+            let v = v.trim();
+            match k.trim().to_ascii_lowercase().as_str() {
+                "folder" => {
+                    s.folder = match v.to_ascii_lowercase().as_str() {
+                        "" | "portable" => SaveFolder::Portable,
+                        "user" | "default" => SaveFolder::User,
+                        _ => SaveFolder::Path(PathBuf::from(v.trim_matches('"'))),
+                    }
+                }
+                "backups" => s.backups = v.parse().unwrap_or(s.backups),
+                _ => {}
+            }
+        }
+        if let SaveFolder::Path(p) = &s.folder {
+            s.picked = Some(p.clone());
+        }
+        s
+    }
+
+    pub fn to_ini(&self) -> String {
+        let folder = match &self.folder {
+            SaveFolder::Portable => "portable".to_string(),
+            SaveFolder::User => "user".to_string(),
+            SaveFolder::Path(p) => p.display().to_string(),
+        };
+        format!(
+            "# Shadow of Rome: Reforged save settings (used from the next start)\n\
+             # folder: portable (saves beside the game), user (Saved Games\\Shadow of Rome Reforged) or a folder path\n\
+             folder = {folder}\n\
+             # earlier copies of your saves kept in the backups folder (0 = none)\n\
+             backups = {}\n",
+            self.backups
+        )
+    }
+
+    /// The folder these settings name.
+    pub fn resolve(&self) -> PathBuf {
+        let game = game_folder();
+        match &self.folder {
+            SaveFolder::Portable => game.join("saves"),
+            SaveFolder::User => user_saves().unwrap_or_else(|| game.join("saves")),
+            SaveFolder::Path(p) if p.is_absolute() => p.clone(),
+            SaveFolder::Path(p) => game.join(p),
+        }
+    }
+}
+
+/// The game's folder: the one holding the exe, or, while the exe is still
+/// in Cargo's `target\release`, the folder holding `target`.
+pub fn game_folder() -> PathBuf {
+    let exe = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf));
+    let Some(dir) = exe else { return PathBuf::from(".") };
+    let up = dir.parent();
+    if up.and_then(|u| u.file_name()).is_some_and(|n| n.eq_ignore_ascii_case("target")) {
+        if let Some(root) = up.and_then(Path::parent) {
+            return root.to_path_buf();
+        }
+    }
+    dir
+}
+
+/// `%USERPROFILE%\Saved Games\Shadow of Rome Reforged` on Windows;
+/// `~/.local/share/shadow-of-rome-reforged` elsewhere.
+pub fn user_saves() -> Option<PathBuf> {
+    if cfg!(windows) {
+        let home = std::env::var_os("USERPROFILE")?;
+        return Some(PathBuf::from(home).join("Saved Games").join("Shadow of Rome Reforged"));
+    }
+    let home = std::env::var_os("HOME")?;
+    Some(PathBuf::from(home).join(".local/share/shadow-of-rome-reforged"))
+}
+
+/// Languages in the order the settings menu lists them.
+pub const LANGUAGES: [(Language, &str, &str); 5] = [
+    (Language::English, "english", "English"),
+    (Language::French, "french", "Français"),
+    (Language::German, "german", "Deutsch"),
+    (Language::Spanish, "spanish", "Español"),
+    (Language::Italian, "italian", "Italiano"),
+];
+
+pub fn language_index(l: Language) -> usize {
+    LANGUAGES.iter().position(|x| x.0 == l).unwrap_or(0)
+}
+
+impl Display {
+    /// Reads `display.ini` in `dir`, writing it with the defaults if it is
+    /// missing. Unknown or broken lines keep their defaults.
+    pub fn load(dir: &Path) -> Display {
+        let mut d = Display {
+            mode: Mode::Borderless,
+            resolution: None,
+            widescreen: true,
+            aspect: Aspect::Auto,
+            hud: Hud::Edges,
+            stretch_2d: false,
+            fov: 100,
+            cutscenes_43: false,
+            fill_menus: true,
+            crisp_text: true,
+            perf: crate::perf_overlay::Level::Off,
+            frame_graph: false,
+            fps_cap: 0,
+            vsync: VSync::Off,
+            inbetween: true,
+            ray_tracing: 0,
+            hd_movies: true,
+            language: Language::English,
+            sixty_hz: true,
+            delta_time: false,
+            effects: Default::default(),
+            effect_strength: [1.0; Effect::ALL.len()],
+            game_fx: [false; GAME_FX.len()],
+            saves: std::fs::read_to_string(dir.join("saves.ini")).map(|t| SaveChoice::parse(&t)).unwrap_or_default(),
+            difficulty: crate::difficulty::DiffSettings::load(dir),
+            startup: Default::default(),
+            path: dir.join("display.ini"),
+        };
+        match std::fs::read_to_string(&d.path) {
+            Ok(text) => d.parse(&text),
+            Err(_) => d.save(),
+        }
+        d
+    }
+
+    fn parse(&mut self, text: &str) {
+        // Effect settings count only from files written with the three-way
+        // modes (`effects_format = 2`): earlier files held only the old
+        // all-on default, and effects now start off.
+        let mut effects = Vec::new();
+        let mut format2 = false;
+        let mut has_preset = false;
+        for line in text.lines() {
+            let line = line.split('#').next().unwrap_or("").trim();
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            let v = v.trim();
+            match k.trim().to_ascii_lowercase().as_str() {
+                "mode" => match Mode::parse(v) {
+                    Some(m) => self.mode = m,
+                    None => eprintln!("display.ini: unknown mode {v}"),
+                },
+                "resolution" => {
+                    self.resolution = v
+                        .split_once(['x', 'X'])
+                        .and_then(|(w, h)| Some((w.trim().parse().ok()?, h.trim().parse().ok()?)))
+                }
+                "widescreen" => self.widescreen = !matches!(v, "false" | "0" | "no" | "off"),
+                "aspect" => match Aspect::parse(v) {
+                    Some(a) => self.aspect = a,
+                    None => eprintln!("display.ini: unknown aspect {v}"),
+                },
+                "hud" => match Hud::parse(v) {
+                    Some(h) => self.hud = h,
+                    None => eprintln!("display.ini: unknown hud {v}"),
+                },
+                "stretch_2d" => self.stretch_2d = matches!(v, "true" | "1" | "yes" | "on"),
+                "fov" => {
+                    if let Ok(f) = v.trim_end_matches('%').trim().parse::<u32>() {
+                        self.fov = f.clamp(FOV_MIN, FOV_MAX);
+                    }
+                }
+                "cutscenes" => self.cutscenes_43 = v.trim() == "4:3",
+                "menus" => self.fill_menus = v.trim() != "4:3",
+                // The old dust-layer switch, now part of the Haze effect. Every
+                // file had it on (the default), so it is not read as a choice.
+                "dust_layers" => {}
+                "haze" if matches!(v.trim(), "true" | "false") => {}
+                "text" => self.crisp_text = !v.eq_ignore_ascii_case("original"),
+                // The old on/off frame counter: on is the Compact level.
+                "show_fps" | "performance" => match crate::perf_overlay::Level::parse(v) {
+                    Some(l) => self.perf = l,
+                    None => eprintln!("display.ini: unknown performance level {v}"),
+                },
+                "frame_graph" => self.frame_graph = matches!(v.trim(), "true" | "1" | "yes" | "on"),
+                "fps_cap" => match v.trim().to_ascii_lowercase().as_str() {
+                    "off" | "none" | "unlimited" => self.fps_cap = 0,
+                    t => match t.parse::<u32>() {
+                        Ok(n) => self.fps_cap = n.min(FPS_CAP_MAX),
+                        Err(_) => eprintln!("display.ini: fps_cap {v} is not a number"),
+                    },
+                },
+                "inbetween_frames" => self.inbetween = matches!(v.trim().to_ascii_lowercase().as_str(), "on" | "true" | "1" | "yes"),
+                "ray_tracing" => {
+                    let v = v.trim().to_ascii_lowercase();
+                    match sor_render::RT_LEVELS.iter().position(|&n| n == v) {
+                        Some(i) => self.ray_tracing = i as u8,
+                        None => eprintln!("display.ini: unknown ray_tracing {v}"),
+                    }
+                }
+                "vsync" => match VSync::parse(v) {
+                    Some(x) => self.vsync = x,
+                    None => eprintln!("display.ini: unknown vsync {v}"),
+                },
+                "movies" => self.hd_movies = !v.eq_ignore_ascii_case("original"),
+                "language" => match Language::parse(v) {
+                    Some(l) => self.language = l,
+                    None => eprintln!("display.ini: unknown language {v}"),
+                },
+                "refresh" => self.sixty_hz = !v.trim_end_matches("hz").trim().eq("50"),
+                "delta_time" => self.delta_time = matches!(v.to_ascii_lowercase().as_str(), "on" | "true" | "1"),
+                "renderer" => match crate::startup::Renderer::parse(v) {
+                    Some(r) => self.startup.renderer = r,
+                    None => eprintln!("display.ini: unknown renderer {v}"),
+                },
+                "graphics_api" => match crate::startup::Api::parse(v) {
+                    Some(a) => self.startup.api = a,
+                    None => eprintln!("display.ini: unknown graphics_api {v}"),
+                },
+                "native_systems" => self.startup.native_systems = if v.eq_ignore_ascii_case("all") { String::new() } else { v.to_string() },
+                "debug_tools" => self.startup.debug_tools = matches!(v.to_ascii_lowercase().as_str(), "on" | "true" | "1" | "yes"),
+                "render_stats" => {
+                    self.startup.render_stats = match v.to_ascii_lowercase().as_str() {
+                        "on" | "true" | "1" | "yes" => Some(true),
+                        "off" | "false" | "0" | "no" => Some(false),
+                        _ => None,
+                    }
+                }
+                "effects_format" => format2 = v == "2",
+                // Written for the menu; the switches below it are what count.
+                "effects_preset" => has_preset = true,
+                k if GAME_FX.iter().any(|g| g.key == k) => {
+                    let i = GAME_FX.iter().position(|g| g.key == k).unwrap_or(0);
+                    self.game_fx[i] = !matches!(v.to_ascii_lowercase().as_str(), "off" | "false" | "0" | "no");
+                }
+                k if k.ends_with("_strength") => {
+                    let e = Effect::from_name(k.trim_end_matches("_strength"));
+                    if let (Some(e), Ok(x)) = (e, v.parse::<f32>()) {
+                        self.set_effect_strength(e, x);
+                    }
+                }
+                k => {
+                    if let (Some(e), Some(m)) = (Effect::from_name(k), EffectMode::from_name(&v.to_ascii_lowercase())) {
+                        effects.push((e, m));
+                    }
+                }
+            }
+        }
+        if format2 {
+            for (e, m) in effects {
+                self.set_effect(e, m);
+            }
+        }
+        // Files from before the presets had every game-effect switch on
+        // (then the default). With every effect off they were Clean.
+        if !has_preset && self.effects.iter().all(|&m| m == EffectMode::Off) {
+            self.game_fx = [false; GAME_FX.len()];
+        }
+    }
+
+    /// The preset the effect switches match now (Custom if none).
+    pub fn preset(&self) -> FxPreset {
+        FxPreset::CHOICES
+            .into_iter()
+            .find(|&p| p.values() == (self.effects, self.game_fx))
+            .unwrap_or(FxPreset::Custom)
+    }
+
+    /// Sets every effect switch from a preset (strengths are kept).
+    pub fn apply_preset(&mut self, p: FxPreset) {
+        if p != FxPreset::Custom {
+            (self.effects, self.game_fx) = p.values();
+        }
+    }
+
+    /// Hands the game-effect switches to the game.
+    pub fn apply_game_fx(&self, h: &sor_machine::screen_fx::Handle) {
+        for (g, on) in GAME_FX.iter().zip(self.game_fx) {
+            for &k in g.kinds {
+                h.set_off(k, !on);
+            }
+        }
+        // The game's lens flare (id 14) is the Lens flare row: the renderer
+        // can't tell its draws from torch glows, so Off skips it at source.
+        h.set_off(sor_machine::screen_fx::Kind::LensFlare, self.effect(Effect::LensFlare) == EffectMode::Off);
+    }
+
+    pub fn effect(&self, e: Effect) -> EffectMode {
+        let i = Effect::ALL.iter().position(|&x| x == e).unwrap_or(0);
+        self.effects[i]
+    }
+
+    pub fn effect_strength(&self, e: Effect) -> f32 {
+        let i = Effect::ALL.iter().position(|&x| x == e).unwrap_or(0);
+        self.effect_strength[i]
+    }
+
+    pub fn set_effect_strength(&mut self, e: Effect, x: f32) {
+        if let Some(i) = Effect::ALL.iter().position(|&x| x == e) {
+            self.effect_strength[i] = if x.is_finite() { x.clamp(0.0, 2.0) } else { 1.0 };
+        }
+    }
+
+    pub fn set_effect(&mut self, e: Effect, m: EffectMode) {
+        if let Some(i) = Effect::ALL.iter().position(|&x| x == e) {
+            self.effects[i] = m;
+        }
+    }
+
+    pub fn save(&self) {
+        let res = match self.resolution {
+            Some((w, h)) => format!("{w}x{h}"),
+            None => "desktop".into(),
+        };
+        let text = format!(
+            "# Shadow of Rome: Reforged display settings\n\
+             # mode: fullscreen | borderless | windowed (F11 switches in game)\n\
+             mode = {}\n\
+             # fullscreen only: desktop, or a size such as 2560x1440\n\
+             resolution = {res}\n\
+             # wide picture (true) or the PS2's 4:3 (false); F9 switches in game\n\
+             widescreen = {}\n\
+             # the wide picture's shape: auto (the screen's), 16:9, 16:10, 21:9, 32:9 or any W:H\n\
+             aspect = {}\n\
+             # where the HUD sits on a wide picture: edges, 16:9 (a 16:9 area in the middle) or 4:3\n\
+             hud = {}\n\
+             # stretch HUD, menus and movies with a wide picture (true) or keep their shape (false)\n\
+             stretch_2d = {}\n\
+             # field of view of the 3D in percent of the game's ({}-{})\n\
+             fov = {}\n\
+             # in-game cutscenes on a wide picture: wide, or 4:3 as the game framed them\n\
+             cutscenes = {}\n\
+             # title, menus and other screens with no 3D on a wide picture: fill, or 4:3 with bars\n\
+             menus = {}\n\
+             # text: crisp (sharp at any resolution) or original (the PS2's bitmap font); F8 switches in game\n\
+             text = {}\n\
+             # performance overlay, top left: off, fps, compact or full; F7 cycles in game\n\
+             performance = {}\n\
+             # frame-time graph under it: on or off\n\
+             frame_graph = {}\n\
+             # most frames shown a second, 0 to {}; 0 = no cap\n\
+             fps_cap = {}\n\
+             # vsync: off (may tear; use with G-Sync/FreeSync and a cap under the refresh rate),\n\
+             # on (waits for the screen) or fast (no tearing, no waiting)\n\
+             vsync = {}\n\
+             # in-between frames: on draws frames between the game's 60 a second (characters,\n\
+             # level and camera moved to the moment shown; the game itself stays at 60), or off\n\
+             inbetween_frames = {}\n\
+             # ray tracing and PBR on the 3D (needs a GPU with ray tracing): off, shadows,\n\
+             # medium (+ ambient occlusion), high (+ bounce light and reflections) or ultra (full resolution)\n\
+             ray_tracing = {}\n\
+             # movies: hd (the upscaled ones made by Enhance.bat, when they exist) or original\n\
+             movies = {}\n\
+             # the game's language: english, french, german, spanish or italian (from the next start)\n\
+             language = {}\n\
+             # the game's own speed (NTSC 60 or PAL 50), not the screen's refresh rate (from the next start)\n\
+             refresh = {}\n\
+             # experimental delta time: on keeps the game's speed below ~48 fps by stretching\n\
+             # animation steps (frame timers such as hit windows then lag); off = original timing\n\
+             delta_time = {}\n\
+             # what draws the game: native (the new PC renderer) or ps2 (the PS2 graphics translation)\n\
+             renderer = {}\n\
+             # the native renderer's systems: all, or a list such as model:native,stage:native\n\
+             native_systems = {}\n\
+             # graphics API: auto, vulkan or dx12 (both share the device with the native backends)\n\
+             graphics_api = {}\n\
+             # debug tools (F2 panel, F3 pause, F4 step, F10 views, F12 draw list): on or off\n\
+             debug_tools = {}\n\
+             # renderer timing lines in the log: auto (on with the native renderer), on or off\n\
+             render_stats = {}\n\
+             # (the five above apply from the next start; --renderer, --api, --debug override them)\n\
+             # the game's full-screen effects: off, modern or original (as the game drew them),\n\
+             # and each one's strength (1.0 = the game's, 0 = none, 2.0 = double)\n\
+             effects_format = 2\n\
+             # which preset the switches below match: clean, original, modern or custom\n\
+             effects_preset = {}\n\
+             {}\
+             # the game's other screen effects: on (as the game drew them) or off\n\
+             {}",
+            self.mode.name(),
+            self.widescreen,
+            self.aspect.name(),
+            self.hud.name(),
+            self.stretch_2d,
+            FOV_MIN,
+            FOV_MAX,
+            self.fov,
+            if self.cutscenes_43 { "4:3" } else { "wide" },
+            if self.fill_menus { "fill" } else { "4:3" },
+            if self.crisp_text { "crisp" } else { "original" },
+            self.perf.name(),
+            if self.frame_graph { "on" } else { "off" },
+            FPS_CAP_MAX,
+            self.fps_cap,
+            self.vsync.name(),
+            if self.inbetween { "on" } else { "off" },
+            sor_render::RT_LEVELS[self.ray_tracing.min(4) as usize],
+            if self.hd_movies { "hd" } else { "original" },
+            LANGUAGES[language_index(self.language)].1,
+            if self.sixty_hz { 60 } else { 50 },
+            if self.delta_time { "on" } else { "off" },
+            self.startup.renderer.name(),
+            if self.startup.native_systems.trim().is_empty() { "all" } else { self.startup.native_systems.trim() },
+            self.startup.api.name(),
+            if self.startup.debug_tools { "on" } else { "off" },
+            match self.startup.render_stats {
+                None => "auto",
+                Some(true) => "on",
+                Some(false) => "off",
+            },
+            self.preset().name(),
+            Effect::ALL
+                .iter()
+                .map(|&e| format!("{} = {}\n{}_strength = {:.1}\n", e.name(), self.effect(e).name(), e.name(), self.effect_strength(e)))
+                .collect::<String>(),
+            GAME_FX
+                .iter()
+                .zip(self.game_fx)
+                .map(|(g, on)| format!("{} = {}\n", g.key, if on { "on" } else { "off" }))
+                .collect::<String>(),
+        );
+        if let Err(e) = std::fs::write(&self.path, text) {
+            eprintln!("reforged: could not save {}: {e}", self.path.display());
+        }
+    }
+
+    /// Writes `saves.ini` beside `display.ini`.
+    pub fn save_saves(&self) {
+        let path = self.path.with_file_name("saves.ini");
+        if let Err(e) = std::fs::write(&path, self.saves.to_ini()) {
+            eprintln!("reforged: could not save {}: {e}", path.display());
+        }
+    }
+
+    /// The winit fullscreen setting for the mode on `monitor`.
+    pub fn fullscreen(&self, monitor: Option<MonitorHandle>) -> Option<Fullscreen> {
+        match self.mode {
+            Mode::Windowed => None,
+            Mode::Borderless => Some(Fullscreen::Borderless(monitor)),
+            Mode::Fullscreen => {
+                let Some(m) = monitor else {
+                    return Some(Fullscreen::Borderless(None));
+                };
+                let want = self
+                    .resolution
+                    .unwrap_or_else(|| (m.size().width, m.size().height));
+                // The requested size at the best refresh rate and depth.
+                let best = m
+                    .video_modes()
+                    .filter(|v| (v.size().width, v.size().height) == want)
+                    .max_by_key(|v| (v.refresh_rate_millihertz(), v.bit_depth()));
+                match best {
+                    Some(v) => Some(Fullscreen::Exclusive(v)),
+                    None => {
+                        eprintln!(
+                            "reforged: no {}x{} fullscreen mode on this monitor; using borderless",
+                            want.0, want.1
+                        );
+                        Some(Fullscreen::Borderless(Some(m)))
+                    }
+                }
+            }
+        }
+    }
+
+    /// Window attributes for opening in this mode.
+    pub fn attributes(
+        &self,
+        attrs: WindowAttributes,
+        monitor: Option<MonitorHandle>,
+    ) -> WindowAttributes {
+        let size = monitor.as_ref().map(|m| m.size());
+        let attrs = match (self.mode, size) {
+            (Mode::Windowed, Some(s)) => attrs.with_inner_size(window_size(s)),
+            _ => attrs,
+        };
+        // A window opens maximized (title bar and taskbar kept), not at
+        // winit's 800x600 default.
+        attrs
+            .with_maximized(self.mode == Mode::Windowed)
+            .with_fullscreen(self.fullscreen(monitor))
+    }
+
+    /// Switches an open window to this mode.
+    pub fn apply(&self, window: &Window) {
+        let monitor = window.current_monitor();
+        let size = monitor.as_ref().map(|m| m.size());
+        window.set_fullscreen(self.fullscreen(monitor));
+        if self.mode == Mode::Windowed {
+            if let Some(s) = size {
+                let _ = window.request_inner_size(window_size(s));
+            }
+            window.set_maximized(true);
+        }
+    }
+}
+
+/// Field of view limits, percent of the game's.
+pub const FOV_MIN: u32 = 80;
+pub const FOV_MAX: u32 = 130;
+
+impl Display {
+    /// The renderer's shape settings for a window of `w` x `h`.
+    pub fn apply_shape(&self, s: &mut sor_render::Settings, w: u32, h: u32) {
+        s.widescreen = self.widescreen;
+        s.aspect = self.aspect.ratio(w, h);
+        s.fix_2d = !self.stretch_2d;
+        s.hud_aspect = self.hud.aspect();
+        s.fov = self.fov as f32 / 100.0;
+        s.cutscenes_43 = self.cutscenes_43;
+        s.fill_menus = self.fill_menus;
+    }
+}
+
+/// Size of the window when it is not maximized: three quarters of the
+/// monitor.
+fn window_size(monitor: PhysicalSize<u32>) -> PhysicalSize<u32> {
+    PhysicalSize::new(monitor.width * 3 / 4, monitor.height * 3 / 4)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn game_fx_switches_round_trip() {
+        let mut d = Display::load(Path::new("no-such-folder-game-fx"));
+        assert!(d.game_fx.iter().all(|&on| !on));
+        assert_eq!(d.preset(), FxPreset::Clean);
+        d.parse("effects_preset = custom\nglare = off\ngamma_curve = false\nmist = on\n");
+        let at = |k: &str| GAME_FX.iter().position(|g| g.key == k).unwrap();
+        assert!(!d.game_fx[at("glare")]);
+        assert!(!d.game_fx[at("gamma_curve")]);
+        assert!(d.game_fx[at("mist")]);
+        let h = sor_machine::screen_fx::Handle::new();
+        d.apply_game_fx(&h);
+        use sor_machine::screen_fx::Kind;
+        assert!(h.is_off(Kind::StarGlare) && h.is_off(Kind::LightGlare) && h.is_off(Kind::GammaCorrect));
+        assert!(!h.is_off(Kind::ProceduralMist) && !h.is_off(Kind::DepthOfField));
+    }
+
+    #[test]
+    fn presets_set_every_switch() {
+        let mut d = Display::load(Path::new("no-such-folder-presets"));
+        assert_eq!(d.preset(), FxPreset::Clean);
+        d.apply_preset(FxPreset::Original);
+        assert_eq!(d.preset(), FxPreset::Original);
+        assert!(d.effects.iter().all(|&m| m == EffectMode::Original) && d.game_fx.iter().all(|&on| on));
+        d.apply_preset(FxPreset::Modern);
+        assert_eq!(d.preset(), FxPreset::Modern);
+        assert_eq!(d.effect(Effect::Bloom), EffectMode::Modern);
+        assert_eq!(d.effect(Effect::Afterimage), EffectMode::Off);
+        d.set_effect(Effect::FilmGrain, EffectMode::Off);
+        assert_eq!(d.preset(), FxPreset::Custom);
+        // Old files: every effect off and the game switches on = Clean.
+        let mut d = Display::load(Path::new("no-such-folder-presets"));
+        d.parse("effects_format = 2\nbloom = off\nglare = on\nmist = on\n");
+        assert_eq!(d.preset(), FxPreset::Clean);
+        let mut d = Display::load(Path::new("no-such-folder-presets"));
+        d.parse("effects_format = 2\neffects_preset = custom\nglare = on\n");
+        assert_eq!(d.preset(), FxPreset::Custom);
+    }
+
+    #[test]
+    fn effect_modes_need_the_new_format() {
+        let mut d = Display::load(Path::new("no-such-folder-effects"));
+        d.parse("bloom = on\nafterimage = original\n");
+        assert_eq!(d.effect(Effect::Bloom), EffectMode::Off);
+        d.parse("effects_format = 2\nbloom = modern\nafterimage = original\n");
+        assert_eq!(d.effect(Effect::Bloom), EffectMode::Modern);
+        assert_eq!(d.effect(Effect::Afterimage), EffectMode::Original);
+        assert_eq!(d.effect(Effect::FilmGrain), EffectMode::Off);
+        d.parse("bloom_strength = 1.5\nfilm_grain_strength = 9\n");
+        assert_eq!(d.effect_strength(Effect::Bloom), 1.5);
+        assert_eq!(d.effect_strength(Effect::FilmGrain), 2.0);
+        assert_eq!(d.effect_strength(Effect::Afterimage), 1.0);
+        // `haze` is the effect now; the old dust switch's true / false is
+        // passed over.
+        d.parse("effects_format = 2\nhaze = true\n");
+        assert_eq!(d.effect(Effect::Haze), EffectMode::Off);
+        d.parse("effects_format = 2\nhaze = original\ndust_layers = false\n");
+        assert_eq!(d.effect(Effect::Haze), EffectMode::Original);
+    }
+
+    #[test]
+    fn save_choice_round_trips() {
+        let s = SaveChoice::parse("");
+        assert_eq!(s.folder, SaveFolder::Portable);
+        assert_eq!(s.backups, 10);
+        let s = SaveChoice::parse("folder = user\nbackups = 0\n");
+        assert_eq!((s.folder.clone(), s.backups), (SaveFolder::User, 0));
+        assert_eq!(SaveChoice::parse(&s.to_ini()), s);
+        let s = SaveChoice::parse("folder = D:\\Games\\SoR saves  # mine\n");
+        assert_eq!(s.folder, SaveFolder::Path(PathBuf::from("D:\\Games\\SoR saves")));
+        assert_eq!(SaveChoice::parse(&s.to_ini()), s);
+    }
+
+    #[test]
+    fn parses_settings() {
+        let mut d = Display {
+            mode: Mode::Borderless,
+            resolution: None,
+            widescreen: true,
+            aspect: Aspect::Auto,
+            hud: Hud::Edges,
+            stretch_2d: false,
+            fov: 100,
+            cutscenes_43: false,
+            fill_menus: true,
+            crisp_text: true,
+            perf: crate::perf_overlay::Level::Off,
+            frame_graph: false,
+            fps_cap: 0,
+            vsync: VSync::Off,
+            inbetween: true,
+            ray_tracing: 0,
+            hd_movies: true,
+            language: Language::English,
+            sixty_hz: true,
+            delta_time: false,
+            effects: Default::default(),
+            effect_strength: [1.0; Effect::ALL.len()],
+            game_fx: [false; GAME_FX.len()],
+            saves: SaveChoice::default(),
+            difficulty: crate::difficulty::DiffSettings::load(Path::new("no-such-folder")),
+            startup: Default::default(),
+            path: PathBuf::new(),
+        };
+        d.parse("mode = Fullscreen # exclusive\nresolution = 2560x1440\nwidescreen = false\n");
+        assert_eq!(d.mode, Mode::Fullscreen);
+        assert_eq!(d.resolution, Some((2560, 1440)));
+        assert!(!d.widescreen);
+        d.parse("text = original\n");
+        assert!(!d.crisp_text);
+        d.parse("text = crisp\n");
+        assert!(d.crisp_text);
+        d.parse("show_fps = true\n");
+        assert_eq!(d.perf, crate::perf_overlay::Level::Compact);
+        d.parse("performance = full\nframe_graph = on\n");
+        assert_eq!(d.perf, crate::perf_overlay::Level::Full);
+        assert!(d.frame_graph);
+        d.parse("fps_cap = 240\nvsync = fast\n");
+        assert_eq!((d.fps_cap, d.vsync), (240, VSync::Fast));
+        d.parse("fps_cap = 5000\nvsync = off\n");
+        assert_eq!((d.fps_cap, d.vsync), (FPS_CAP_MAX, VSync::Off));
+        d.parse("fps_cap = off\n");
+        assert_eq!(d.fps_cap, 0);
+        d.parse("inbetween_frames = off\n");
+        assert!(!d.inbetween);
+        d.parse("language = german\nrefresh = 50\n");
+        assert_eq!(d.language, Language::German);
+        assert!(!d.sixty_hz);
+        d.parse("mode = windowed\nresolution = desktop\n");
+        assert_eq!(d.mode, Mode::Windowed);
+        assert_eq!(d.resolution, None);
+        assert_eq!(Mode::Windowed.next(), Mode::Fullscreen);
+        d.parse("aspect = 21:9\nhud = 16:9\nfov = 115\ncutscenes = 4:3\nstretch_2d = true\n");
+        assert_eq!(d.aspect, Aspect::Ratio(21, 9));
+        assert_eq!(d.hud, Hud::Wide);
+        assert_eq!(d.fov, 115);
+        assert!(d.cutscenes_43 && d.stretch_2d);
+        assert!(d.fill_menus);
+        d.parse("menus = 4:3\n");
+        assert!(!d.fill_menus);
+        d.parse("renderer = native\ngraphics_api = vulkan\nnative_systems = all\ndebug_tools = on\nrender_stats = off\n");
+        assert_eq!(d.startup.renderer, crate::startup::Renderer::Native);
+        assert_eq!(d.startup.api, crate::startup::Api::Vulkan);
+        assert!(d.startup.native_systems.is_empty() && d.startup.debug_tools);
+        assert_eq!(d.startup.render_stats, Some(false));
+        // 21:9 follows a 3440x1440 panel; a fixed shape does not.
+        assert!((Aspect::Ratio(21, 9).ratio(3440, 1440) - 3440.0 / 1440.0).abs() < 1e-4);
+        assert!((Aspect::Ratio(32, 9).ratio(1920, 1080) - 32.0 / 9.0).abs() < 1e-4);
+        assert!((Aspect::Auto.ratio(1280, 1024) - 4.0 / 3.0).abs() < 1e-4);
+    }
+}

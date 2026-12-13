@@ -1,0 +1,18 @@
+[package]
+name = "sor-machine"
+description = "Boot runtime: guest memory, guest threads and the call router that join sor-sim and sor-platform"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+sor-ps2.workspace = true
+sor-sim.workspace = true
+sor-platform.workspace = true
+sor-audio.workspace = true
+sor-native.workspace = true
+
+[lints]
+workspace = true

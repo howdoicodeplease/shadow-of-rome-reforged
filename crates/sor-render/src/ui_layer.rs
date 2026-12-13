@@ -1,0 +1,545 @@
+//! The UI layer: the HUD, menus and text kept apart from the scene.
+//!
+//! The game draws its HUD straight into the frame buffer after the post
+//! passes. An upscaler (DLSS, FSR, XeSS) or frame generation must see the
+//! scene without it, and the HUD must be laid over their output, sharp and
+//! never interpolated. This module finds the HUD's draws in each frame and
+//! draws them into a layer of their own, one per frame buffer, which the
+//! present pass lays over the scene.
+//!
+//! **The layer is exact for the GS blends the HUD uses.** Every blend
+//! `(A - B) * C + D` whose `Cd` terms do not depend on `Cd`'s alpha is
+//! affine in the destination: `Cd' = k * Cd + c`. A chain of them is too,
+//! so the layer keeps `c` in its colour channels and `k` in alpha, starting
+//! at `c = 0`, `k = 1`. Laying it over the scene gives
+//! `scene * k + c`, the same as drawing the HUD into the scene. A draw the
+//! layer cannot hold (destination-alpha blends or tests, bit masks) folds the
+//! layer into the scene and is drawn there, so nothing is ever lost.
+//!
+//! **Which draws are the HUD.** In each frame, the draws into the buffer the
+//! frame ends on, after the last full-screen draw into it (the last post
+//! pass, or the clear on a screen with no 3D), that are screen-space (texel
+//! coordinates, or untextured). Only a buffer that is displayed, or copied
+//! whole into one that is, gets a layer. A layer follows such a copy: this
+//! game shows the previous frame's buffer, copied at the start of the next
+//! frame.
+//!
+//! Nothing reads the layer back: a draw that samples the buffer sees the
+//! scene only. The one visible difference is that the PS2's motion blur no
+//! longer drags a faint copy of the previous frame's HUD across the scene.
+
+use std::collections::{HashMap, HashSet};
+
+use sor_gs::draw::{Command, Draw, DrawState};
+
+use super::{tkey, TARGET_FORMAT};
+
+/// One frame buffer's UI layer.
+pub(crate) struct Layer {
+    pub tex: wgpu::Texture,
+    pub view: wgpu::TextureView,
+    /// Frame it was started in.
+    pub frame: u64,
+}
+
+pub(crate) struct UiLayers {
+    /// Whether HUD draws are split off at all (`SOR_UI_LAYER=1`).
+    pub on: bool,
+    /// Set while the current draw is one of the HUD's.
+    pub route: bool,
+    /// A frame in which routing stopped (a draw the layer cannot hold).
+    pub stopped: Option<u64>,
+    /// Target key -> its layer.
+    pub layers: HashMap<u32, Layer>,
+    /// A layer no longer used, kept for reuse.
+    pub spare: Option<Layer>,
+    /// Target keys the last present showed.
+    pub displayed: HashSet<u32>,
+    /// 1x1 layer that changes nothing (`c = 0`, `k = 1`).
+    pub none: wgpu::TextureView,
+    _none_tex: wgpu::Texture,
+    fold_layout: wgpu::BindGroupLayout,
+    fold: wgpu::RenderPipeline,
+    /// Present the scene alone (`SOR_UI_LAYER=scene`, for checking the split).
+    pub hide: bool,
+    /// Draws drawn into layers, and folds (for SOR_RENDER_STATS).
+    pub drawn: u64,
+    pub folds: u64,
+}
+
+const FOLD_WGSL: &str = r#"
+@group(0) @binding(0) var ui: texture_2d<f32>;
+@vertex
+fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    let x = f32((i << 1u) & 2u);
+    let y = f32(i & 2u);
+    return vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
+}
+@fragment
+fn fs(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+    let d = vec2<i32>(textureDimensions(ui)) - 1;
+    return textureLoad(ui, min(vec2<i32>(p.xy), d), 0);
+}
+"#;
+
+impl UiLayers {
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+        let none_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("no ui layer"),
+            size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: TARGET_FORMAT,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        // Half floats 0, 0, 0, 1.
+        let px: [u16; 4] = [0, 0, 0, 0x3c00];
+        let bytes: Vec<u8> = px.iter().flat_map(|v| v.to_le_bytes()).collect();
+        queue.write_texture(
+            none_tex.as_image_copy(),
+            &bytes,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(8), rows_per_image: None },
+            wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+        );
+        let none = none_tex.create_view(&Default::default());
+        let fold_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ui fold"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            }],
+        });
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ui fold"),
+            source: wgpu::ShaderSource::Wgsl(FOLD_WGSL.into()),
+        });
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("ui fold"),
+            bind_group_layouts: &[Some(&fold_layout)],
+            immediate_size: 0,
+        });
+        let fold = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("ui fold"),
+            layout: Some(&pl),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: TARGET_FORMAT,
+                    // scene * k + c; the scene's alpha stays.
+                    blend: Some(wgpu::BlendState {
+                        color: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::One,
+                            dst_factor: wgpu::BlendFactor::SrcAlpha,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                        alpha: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::Zero,
+                            dst_factor: wgpu::BlendFactor::One,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                    }),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        UiLayers {
+            on: std::env::var("SOR_UI_LAYER").is_ok_and(|v| v == "1" || v == "scene"),
+            hide: std::env::var("SOR_UI_LAYER").is_ok_and(|v| v == "scene"),
+            route: false,
+            stopped: None,
+            layers: HashMap::new(),
+            spare: None,
+            displayed: HashSet::new(),
+            none,
+            _none_tex: none_tex,
+            fold_layout,
+            fold,
+            drawn: 0,
+            folds: 0,
+        }
+    }
+
+    /// Drops every layer (a rescale, or the layer turned off).
+    pub fn clear(&mut self) {
+        self.layers.clear();
+        self.spare = None;
+        self.route = false;
+    }
+
+    /// A layer of `size` for target `key`, started (cleared) if it was not
+    /// already in `frame`. A layer started earlier in the frame keeps its
+    /// contents, copied over if the target grew.
+    pub fn begin(
+        &mut self,
+        device: &wgpu::Device,
+        enc: &mut wgpu::CommandEncoder,
+        key: u32,
+        size: wgpu::Extent3d,
+        frame: u64,
+    ) {
+        let old = self.layers.remove(&key);
+        let keep = old.as_ref().is_some_and(|l| l.frame == frame);
+        if let (true, Some(l)) = (keep, &old) {
+            if l.tex.size() == size {
+                self.layers.insert(key, old.unwrap());
+                return;
+            }
+        }
+        let reuse = |l: Option<Layer>| l.filter(|l| l.tex.size() == size);
+        let (old_keep, old_spare) = if keep { (old, None) } else { (None, old) };
+        let l = match reuse(old_spare).or_else(|| reuse(self.spare.take())) {
+            Some(l) => l,
+            None => {
+                let tex = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("ui layer"),
+                    size,
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: TARGET_FORMAT,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::TEXTURE_BINDING
+                        | wgpu::TextureUsages::COPY_DST
+                        | wgpu::TextureUsages::COPY_SRC,
+                    view_formats: &[],
+                    texture_binding_view_dimension: None,
+                });
+                let view = tex.create_view(&Default::default());
+                Layer { tex, view, frame }
+            }
+        };
+        {
+            let _ = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("ui layer clear"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &l.view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+        }
+        if let Some(o) = old_keep {
+            let s = o.tex.size();
+            enc.copy_texture_to_texture(
+                o.tex.as_image_copy(),
+                l.tex.as_image_copy(),
+                wgpu::Extent3d {
+                    width: s.width.min(size.width),
+                    height: s.height.min(size.height),
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        self.layers.insert(key, Layer { frame, ..l });
+    }
+
+    /// Takes target `key`'s layer away (its picture is being redrawn).
+    pub fn drop_layer(&mut self, key: u32) {
+        if let Some(l) = self.layers.remove(&key) {
+            self.spare = Some(l);
+        }
+    }
+
+    /// Draws target `key`'s layer into the scene (`view`) and drops it.
+    pub fn fold(&mut self, device: &wgpu::Device, enc: &mut wgpu::CommandEncoder, key: u32, view: &wgpu::TextureView) {
+        let Some(l) = self.layers.remove(&key) else {
+            return;
+        };
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ui fold"),
+            layout: &self.fold_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&l.view),
+            }],
+        });
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("ui fold"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.fold);
+            pass.set_bind_group(0, &bind, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        self.folds += 1;
+        self.spare = Some(l);
+    }
+
+    /// The layer's view for target `key`, or the one that changes nothing.
+    pub fn view(&self, key: u32) -> &wgpu::TextureView {
+        self.layers.get(&key).filter(|_| !self.hide).map(|l| &l.view).unwrap_or(&self.none)
+    }
+}
+
+/// Whether a draw's result can be kept in a layer (see the module doc).
+pub(crate) fn holds(st: &DrawState) -> bool {
+    let t = st.test;
+    // Alpha-test fails that write only RGB still update the layer's k
+    // (the layer has no GS alpha to keep).
+    if t.date() {
+        return false;
+    }
+    // Colour channels must be written whole (alpha is the layer's own).
+    let m = st.frame.fbmsk();
+    if (0..3).any(|c| (m >> (c * 8)) & 0xff != 0) {
+        return false;
+    }
+    if !st.abe {
+        return true;
+    }
+    let al = st.alpha;
+    if al.c() == 1 {
+        return false;
+    }
+    // `(Cd - Cs) * C + D` and `(0 - Cs) * C + D` can go below 0, where the
+    // GS clamps against the scene below; the layer's `c` cannot hold that
+    // (the boot warning's subtractive glyphs went dark).
+    if al.b() == 0 && al.a() != 0 {
+        return false;
+    }
+    let da = (al.a() == 1) as i32 - (al.b() == 1) as i32;
+    let dd = (al.d() == 1) as i32;
+    // k = 0, 1, 1 - C or C.
+    matches!((da, dd), (0, 0) | (0, 1) | (-1, 1) | (1, 0))
+}
+
+/// The draw's bounding box.
+pub(crate) fn bbox(d: &Draw) -> [f32; 4] {
+    let mut r = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+    for v in &d.vertices {
+        r = [r[0].min(v.x), r[1].min(v.y), r[2].max(v.x), r[3].max(v.y)];
+    }
+    r
+}
+
+/// Whether a draw covers its whole buffer (a clear, a post pass, a copy).
+pub(crate) fn full_screen(d: &Draw) -> bool {
+    let w = d.state.frame.fbw().max(1) as f32 * 64.0;
+    let [x0, y0, x1, y1] = bbox(d);
+    x0 <= w * 0.05 && x1 >= w * 0.95 && y0 <= 8.0 && y1 - y0 >= w * 0.4
+}
+
+/// A whole-buffer copy: an opaque full-screen draw reading another buffer.
+/// Returns the page it reads.
+pub(crate) fn copy_source(d: &Draw) -> Option<u32> {
+    let st = &d.state;
+    let t0 = st.tex0;
+    let whole = st.frame.fbmsk() & 0x00ff_ffff == 0;
+    (st.tme && !st.abe && whole && t0.tbp0() % 32 == 0 && t0.tbp0() / 32 != st.frame.fbp() && full_screen(d))
+        .then_some(t0.tbp0() / 32)
+}
+
+/// Screen-space: texel coordinates, or no texture.
+fn flat(d: &Draw) -> bool {
+    d.state.fst || !d.state.tme
+}
+
+/// Marks the HUD's draws in `cmds`, frame by frame (see the module doc).
+/// `displayed` holds the target keys the last present showed.
+pub(crate) fn split(cmds: &[Command], displayed: &HashSet<u32>) -> Vec<bool> {
+    let mut out = vec![false; cmds.len()];
+    let mut start = 0;
+    for end in (0..=cmds.len()).filter(|&i| i == cmds.len() || matches!(cmds[i], Command::VSync { .. })) {
+        mark(&cmds[start..end], displayed, &mut out[start..end]);
+        start = end + 1;
+    }
+    out
+}
+
+fn mark(cmds: &[Command], displayed: &HashSet<u32>, out: &mut [bool]) {
+    let draws: Vec<(usize, &Draw)> = cmds
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| match c {
+            Command::Draw(d) => Some((i, d)),
+            _ => None,
+        })
+        .collect();
+    let key = |d: &Draw| tkey(d.state.frame.fbp(), d.state.frame.fbw());
+    let Some(&(_, last)) = draws.last() else {
+        return;
+    };
+    let t = key(last);
+    // Shown, or copied whole into a shown buffer.
+    let page = t & 0xffff;
+    let shown = displayed.contains(&t)
+        || draws
+            .iter()
+            .any(|(_, d)| copy_source(d) == Some(page) && displayed.contains(&key(d)));
+    if !shown {
+        return;
+    }
+    // The boundary: the last full-screen pass over the picture, which is a
+    // draw that reads a buffer drawn this frame (post effects, copies), an
+    // opaque untextured clear, or an opaque still image. Full-screen fades and 2D backdrops are not
+    // boundaries: they belong to the UI drawn after them.
+    let drawn: HashSet<u32> = draws
+        .iter()
+        .flat_map(|(_, d)| [d.state.frame.fbp(), d.state.zbuf.zbp()])
+        .collect();
+    let boundary = |d: &Draw| {
+        let st = &d.state;
+        let reads_target = st.tme && st.tex0.tbp0() % 32 == 0 && drawn.contains(&(st.tex0.tbp0() / 32));
+        let clear = !st.tme && !st.abe;
+        // An opaque full-screen picture (a still image) hides everything
+        // before it: it is the scene, not UI.
+        let still = st.tme && !st.abe;
+        full_screen(d) && (reads_target || clear || still)
+    };
+    // A picture written into the buffer (a movie frame's upload) is the
+    // scene too: the subtitles drawn over a movie are UI.
+    let fbp = last.state.frame.fbp();
+    let upload = cmds.iter().rposition(|c| {
+        matches!(c, Command::MemWrite { rect, pixels: Some(_) } if rect.bp == fbp * 32)
+    });
+    let drawn_at = draws.iter().rposition(|(_, d)| key(d) == t && boundary(d)).map(|l| draws[l].0);
+    let Some(at) = drawn_at.max(upload) else {
+        return;
+    };
+    let tail: Vec<(usize, &Draw)> = draws.iter().copied().filter(|(i, _)| *i > at).collect();
+    // Everything after the last draw elsewhere or in 3D.
+    let first = tail
+        .iter()
+        .rposition(|(_, d)| key(d) != t || !flat(d))
+        .map_or(0, |p| p + 1);
+    for (i, _) in &tail[first..] {
+        out[*i] = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sor_gs::draw::{DrawKind, Vertex};
+    use sor_gs::regs::{Alpha, Frame, Test, Tex0};
+
+    fn draw(fbp: u32, rect: [f32; 4], fst: bool, tme: bool, tbp: u32) -> Command {
+        let mut st = DrawState::default();
+        st.frame = Frame((fbp as u64) | (8 << 16));
+        st.fst = fst;
+        st.tme = tme;
+        st.tex0 = Tex0(tbp as u64);
+        let v = |x: f32, y: f32| Vertex { x, y, ..Default::default() };
+        Command::Draw(Draw {
+            state: st,
+            vertices: vec![v(rect[0], rect[1]), v(rect[2], rect[3])],
+            kind: DrawKind::Sprites,
+            texture: None,
+            palette: None,
+            path: if fst { 3 } else { 1 },
+        })
+    }
+
+    #[test]
+    fn hud_is_the_flat_tail_after_the_last_full_screen_draw() {
+        let full = [0.0, 0.0, 512.0, 224.0];
+        let cmds = vec![
+            draw(0x38, full, true, true, 0),            // copy fb0 -> 0x38
+            draw(0, full, false, false, 0),            // clear
+            draw(0, [10.0, 10.0, 90.0, 90.0], false, true, 0x1000), // 3D
+            draw(0, full, true, true, 0x700),          // post
+            draw(0, [5.0, 5.0, 50.0, 20.0], true, true, 0x1600), // HUD
+            draw(0, [5.0, 30.0, 50.0, 40.0], false, false, 0), // HUD, untextured
+            Command::VSync { field: 0 },
+        ];
+        let shown: HashSet<u32> = [tkey(0x38, 8)].into();
+        assert_eq!(split(&cmds, &shown), [false, false, false, false, true, true, false]);
+        // Not shown and not copied into a shown buffer: no layer.
+        assert!(split(&cmds, &HashSet::new()).iter().all(|&m| !m));
+    }
+
+    #[test]
+    fn subtitles_before_a_full_screen_fade_are_ui() {
+        let full = [0.0, 0.0, 512.0, 224.0];
+        let mut fade = draw(0, full, true, false, 0);
+        if let Command::Draw(d) = &mut fade {
+            d.state.abe = true;
+        }
+        let cmds = vec![
+            draw(0, full, false, false, 0),                      // clear
+            draw(0, [10.0, 10.0, 90.0, 90.0], false, true, 0x1000), // 3D
+            draw(0, [40.0, 190.0, 470.0, 210.0], true, true, 0x2320), // subtitle
+            fade,                                                // fade
+        ];
+        let shown: HashSet<u32> = [tkey(0, 8)].into();
+        assert_eq!(split(&cmds, &shown), [false, false, true, true]);
+    }
+
+    #[test]
+    fn a_3d_draw_after_the_hud_starts_ends_it() {
+        let full = [0.0, 0.0, 512.0, 224.0];
+        let cmds = vec![
+            draw(0, full, false, false, 0),
+            draw(0, [5.0, 5.0, 50.0, 20.0], true, true, 0x1600),
+            draw(0, [5.0, 5.0, 50.0, 20.0], false, true, 0x1600),
+            draw(0, [5.0, 5.0, 50.0, 20.0], true, true, 0x1600),
+        ];
+        let shown: HashSet<u32> = [tkey(0, 8)].into();
+        assert_eq!(split(&cmds, &shown), [false, false, false, true]);
+    }
+
+    #[test]
+    fn blends_the_layer_can_hold() {
+        let mut st = DrawState::default();
+        assert!(holds(&st));
+        st.abe = true;
+        // (Cs - Cd) * As + Cd, (Cs - 0) * As + Cd.
+        for a in [0b01_00_01_00u64, 0b01_00_10_00] {
+            st.alpha = Alpha(a);
+            assert!(holds(&st), "{a:#b}");
+        }
+        // (0 - Cs) * FIX + Cd and (Cd - Cs) * FIX + Cd go below 0, where
+        // the GS clamps.
+        for a in [0b01_10_00_10u64, 0b01_10_00_01] {
+            st.alpha = Alpha(a);
+            assert!(!holds(&st), "{a:#b}");
+        }
+        // C = Ad reads the layer's own alpha.
+        st.alpha = Alpha(0b01_01_01_00);
+        assert!(!holds(&st));
+        // Destination alpha test.
+        st.alpha = Alpha(0b01_00_01_00);
+        st.test = Test(1 << 14);
+        assert!(!holds(&st));
+    }
+}

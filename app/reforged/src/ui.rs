@@ -1,0 +1,567 @@
+//! Drawing for the PC-side menus: a small software canvas (rectangles,
+//! triangles, images and text from the Cinzel and Belleza fonts the crisp
+//! text already ships) and the GPU pass that lays a finished canvas over the
+//! game picture, with an optional dim behind it.
+//!
+//! Menus repaint the canvas only when something changes, so the cost is a
+//! texture upload on a hover or a key press, not per frame.
+
+use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
+
+static CINZEL_TTF: &[u8] = include_bytes!("../../../crates/sor-render/assets/fonts/Cinzel-Bold.ttf");
+static BELLEZA_TTF: &[u8] =
+    include_bytes!("../../../crates/sor-render/assets/fonts/Belleza-Regular.ttf");
+
+/// Straight (not premultiplied) colour, 0..1 each.
+pub type Rgba = [f32; 4];
+
+pub const fn rgb(hex: u32, a: f32) -> Rgba {
+    [
+        ((hex >> 16) & 0xff) as f32 / 255.0,
+        ((hex >> 8) & 0xff) as f32 / 255.0,
+        (hex & 0xff) as f32 / 255.0,
+        a,
+    ]
+}
+
+/// The two faces: Cinzel for headings, Belleza for everything else.
+pub struct Fonts {
+    pub cinzel: FontRef<'static>,
+    pub belleza: FontRef<'static>,
+}
+
+impl Fonts {
+    pub fn new() -> Fonts {
+        Fonts {
+            cinzel: FontRef::try_from_slice(CINZEL_TTF).expect("Cinzel font"),
+            belleza: FontRef::try_from_slice(BELLEZA_TTF).expect("Belleza font"),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Face {
+    Cinzel,
+    Belleza,
+}
+
+/// An RGBA canvas, premultiplied alpha, ready to upload.
+pub struct Canvas {
+    pub w: u32,
+    pub h: u32,
+    /// Premultiplied RGBA, 0..1.
+    px: Vec<[f32; 4]>,
+}
+
+impl Canvas {
+    pub fn new(w: u32, h: u32) -> Canvas {
+        Canvas { w: w.max(1), h: h.max(1), px: vec![[0.0; 4]; (w.max(1) * h.max(1)) as usize] }
+    }
+
+    /// Blends `c` over the pixel at (x, y) with extra coverage `cov`.
+    #[inline]
+    fn blend(&mut self, x: i32, y: i32, c: Rgba, cov: f32) {
+        if x < 0 || y < 0 || x >= self.w as i32 || y >= self.h as i32 {
+            return;
+        }
+        let a = (c[3] * cov).clamp(0.0, 1.0);
+        if a <= 0.0 {
+            return;
+        }
+        let p = &mut self.px[(y as u32 * self.w + x as u32) as usize];
+        for i in 0..3 {
+            p[i] = c[i] * a + p[i] * (1.0 - a);
+        }
+        p[3] = a + p[3] * (1.0 - a);
+    }
+
+    /// Fills a rectangle; fractional edges are blended.
+    pub fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, c: Rgba) {
+        self.rect_with(x, y, w, h, |_, _| c);
+    }
+
+    /// Fills a rectangle, colour from `f(u, v)` with u, v 0..1 across it.
+    pub fn rect_with(&mut self, x: f32, y: f32, w: f32, h: f32, f: impl Fn(f32, f32) -> Rgba) {
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        let (x0, y0, x1, y1) = (x, y, x + w, y + h);
+        for py in (y0.floor() as i32).max(0)..(y1.ceil() as i32).min(self.h as i32) {
+            let cy = (y1.min(py as f32 + 1.0) - y0.max(py as f32)).clamp(0.0, 1.0);
+            let v = ((py as f32 + 0.5 - y0) / h).clamp(0.0, 1.0);
+            for px in (x0.floor() as i32).max(0)..(x1.ceil() as i32).min(self.w as i32) {
+                let cx = (x1.min(px as f32 + 1.0) - x0.max(px as f32)).clamp(0.0, 1.0);
+                let u = ((px as f32 + 0.5 - x0) / w).clamp(0.0, 1.0);
+                self.blend(px, py, f(u, v), cx * cy);
+            }
+        }
+    }
+
+    /// A rectangle outline `t` thick, inside the given bounds.
+    pub fn frame(&mut self, x: f32, y: f32, w: f32, h: f32, t: f32, c: Rgba) {
+        self.rect(x, y, w, t, c);
+        self.rect(x, y + h - t, w, t, c);
+        self.rect(x, y + t, t, h - 2.0 * t, c);
+        self.rect(x + w - t, y + t, t, h - 2.0 * t, c);
+    }
+
+    /// A filled triangle, anti-aliased by 4x4 supersampling.
+    pub fn triangle(&mut self, a: (f32, f32), b: (f32, f32), c: (f32, f32), col: Rgba) {
+        let minx = a.0.min(b.0).min(c.0).floor() as i32;
+        let maxx = a.0.max(b.0).max(c.0).ceil() as i32;
+        let miny = a.1.min(b.1).min(c.1).floor() as i32;
+        let maxy = a.1.max(b.1).max(c.1).ceil() as i32;
+        let edge = |p: (f32, f32), q: (f32, f32), r: (f32, f32)| {
+            (q.0 - p.0) * (r.1 - p.1) - (q.1 - p.1) * (r.0 - p.0)
+        };
+        let area = edge(a, b, c);
+        if area.abs() < 1e-6 {
+            return;
+        }
+        for y in miny..maxy {
+            for x in minx..maxx {
+                let mut n = 0;
+                for sy in 0..4 {
+                    for sx in 0..4 {
+                        let p = (x as f32 + (sx as f32 + 0.5) / 4.0, y as f32 + (sy as f32 + 0.5) / 4.0);
+                        let (w0, w1, w2) = (edge(b, c, p), edge(c, a, p), edge(a, b, p));
+                        let inside = if area > 0.0 {
+                            w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0
+                        } else {
+                            w0 <= 0.0 && w1 <= 0.0 && w2 <= 0.0
+                        };
+                        n += inside as u32;
+                    }
+                }
+                if n > 0 {
+                    self.blend(x, y, col, n as f32 / 16.0);
+                }
+            }
+        }
+    }
+
+    /// A diamond (rotated square) centred on (x, y), `r` from centre to tip.
+    pub fn diamond(&mut self, x: f32, y: f32, r: f32, c: Rgba) {
+        self.triangle((x - r, y), (x, y - r), (x + r, y), c);
+        self.triangle((x - r, y), (x + r, y), (x, y + r), c);
+    }
+
+    /// Draws straight-alpha RGBA `img` (`iw` x `ih`) into a `size` square
+    /// at (x, y), rotated by `angle` radians about its centre.
+    pub fn image_rotated(&mut self, img: &[u8], iw: u32, ih: u32, x: f32, y: f32, size: f32, angle: f32) {
+        let (s, c) = angle.sin_cos();
+        let half = size / 2.0;
+        let (cx, cy) = (x + half, y + half);
+        let k = iw as f32 / size;
+        let reach = half * std::f32::consts::SQRT_2;
+        for py in (cy - reach).floor() as i32..(cy + reach).ceil() as i32 {
+            for px in (cx - reach).floor() as i32..(cx + reach).ceil() as i32 {
+                let mut acc = [0.0f32; 4];
+                for sy in 0..3 {
+                    for sx in 0..3 {
+                        let dx = px as f32 + (sx as f32 + 0.5) / 3.0 - cx;
+                        let dy = py as f32 + (sy as f32 + 0.5) / 3.0 - cy;
+                        // Inverse rotation back into the image.
+                        let u = (dx * c + dy * s) * k + iw as f32 / 2.0;
+                        let v = (-dx * s + dy * c) * k + ih as f32 / 2.0;
+                        if u < 0.0 || v < 0.0 || u >= iw as f32 || v >= ih as f32 {
+                            continue;
+                        }
+                        let o = ((v as u32 * iw + u as u32) * 4) as usize;
+                        let a = img[o + 3] as f32 / 255.0;
+                        for i in 0..3 {
+                            acc[i] += img[o + i] as f32 / 255.0 * a;
+                        }
+                        acc[3] += a;
+                    }
+                }
+                if acc[3] > 0.0 {
+                    let col = [acc[0] / acc[3], acc[1] / acc[3], acc[2] / acc[3], 1.0];
+                    self.blend(px, py, col, acc[3] / 9.0);
+                }
+            }
+        }
+    }
+
+    /// Fills the shape whose signed distance (pixels, negative inside) is
+    /// `d(x, y)`, within the bounds given; edges are anti-aliased.
+    pub fn sdf(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, c: Rgba, d: impl Fn(f32, f32) -> f32) {
+        for py in (y0 - 1.0).floor().max(0.0) as i32..((y1 + 1.0).ceil() as i32).min(self.h as i32) {
+            for px in ((x0 - 1.0).floor().max(0.0) as i32)..((x1 + 1.0).ceil() as i32).min(self.w as i32) {
+                let cov = (0.5 - d(px as f32 + 0.5, py as f32 + 0.5)).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    self.blend(px, py, c, cov);
+                }
+            }
+        }
+    }
+
+    /// A rounded rectangle, radius `r`.
+    pub fn rrect(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, c: Rgba) {
+        let (cx, cy, hx, hy) = (x + w / 2.0, y + h / 2.0, w / 2.0, h / 2.0);
+        let r = r.min(hx).min(hy);
+        self.sdf(x, y, x + w, y + h, c, |px, py| {
+            let qx = (px - cx).abs() - hx + r;
+            let qy = (py - cy).abs() - hy + r;
+            qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
+        });
+    }
+
+    /// A rounded-rectangle outline `t` thick.
+    pub fn rrect_line(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, t: f32, c: Rgba) {
+        let (cx, cy, hx, hy) = (x + w / 2.0, y + h / 2.0, w / 2.0, h / 2.0);
+        let r = r.min(hx).min(hy);
+        self.sdf(x, y, x + w, y + h, c, |px, py| {
+            let qx = (px - cx).abs() - hx + r;
+            let qy = (py - cy).abs() - hy + r;
+            let d = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r;
+            (d + t / 2.0).abs() - t / 2.0
+        });
+    }
+
+    /// A filled ellipse.
+    pub fn ellipse(&mut self, cx: f32, cy: f32, rx: f32, ry: f32, c: Rgba) {
+        let m = rx.min(ry);
+        self.sdf(cx - rx, cy - ry, cx + rx, cy + ry, c, |px, py| {
+            let (u, v) = ((px - cx) / rx, (py - cy) / ry);
+            (u.hypot(v) - 1.0) * m
+        });
+    }
+
+    /// An ellipse outline `t` thick.
+    pub fn ellipse_line(&mut self, cx: f32, cy: f32, rx: f32, ry: f32, t: f32, c: Rgba) {
+        let m = rx.min(ry);
+        self.sdf(cx - rx - t, cy - ry - t, cx + rx + t, cy + ry + t, c, |px, py| {
+            let (u, v) = ((px - cx) / rx, (py - cy) / ry);
+            ((u.hypot(v) - 1.0) * m).abs() - t / 2.0
+        });
+    }
+
+    /// A line `t` thick with round ends.
+    pub fn line(&mut self, a: (f32, f32), b: (f32, f32), t: f32, c: Rgba) {
+        let (x0, x1) = (a.0.min(b.0) - t, a.0.max(b.0) + t);
+        let (y0, y1) = (a.1.min(b.1) - t, a.1.max(b.1) + t);
+        self.sdf(x0, y0, x1, y1, c, |px, py| {
+            let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+            let l2 = (dx * dx + dy * dy).max(1e-6);
+            let k = (((px - a.0) * dx + (py - a.1) * dy) / l2).clamp(0.0, 1.0);
+            (px - a.0 - k * dx).hypot(py - a.1 - k * dy) - t / 2.0
+        });
+    }
+
+    /// Width of `text` at `size` pixels.
+    pub fn measure(fonts: &Fonts, face: Face, size: f32, text: &str) -> f32 {
+        match face {
+            Face::Cinzel => measure_with(&fonts.cinzel, size, text),
+            Face::Belleza => measure_with(&fonts.belleza, size, text),
+        }
+    }
+
+    /// Draws `text` with its baseline at `y`, starting at `x`; returns the
+    /// width.
+    pub fn text(&mut self, fonts: &Fonts, face: Face, size: f32, x: f32, y: f32, text: &str, c: Rgba) -> f32 {
+        match face {
+            Face::Cinzel => self.text_with(&fonts.cinzel, size, x, y, text, c),
+            Face::Belleza => self.text_with(&fonts.belleza, size, x, y, text, c),
+        }
+    }
+
+    /// Text centred on `cx`.
+    pub fn text_centred(&mut self, fonts: &Fonts, face: Face, size: f32, cx: f32, y: f32, text: &str, c: Rgba) {
+        let w = Canvas::measure(fonts, face, size, text);
+        self.text(fonts, face, size, cx - w / 2.0, y, text, c);
+    }
+
+    /// Text ending at `rx`.
+    pub fn text_right(&mut self, fonts: &Fonts, face: Face, size: f32, rx: f32, y: f32, text: &str, c: Rgba) {
+        let w = Canvas::measure(fonts, face, size, text);
+        self.text(fonts, face, size, rx - w, y, text, c);
+    }
+
+    fn text_with<F: Font>(&mut self, font: &F, size: f32, x: f32, y: f32, text: &str, c: Rgba) -> f32 {
+        let sf = font.as_scaled(PxScale::from(size));
+        let mut pen = x;
+        let mut prev = None;
+        for ch in text.chars() {
+            let id = sf.glyph_id(ch);
+            if let Some(p) = prev {
+                pen += sf.kern(p, id);
+            }
+            let g = id.with_scale_and_position(PxScale::from(size), ab_glyph::point(pen, y));
+            if let Some(o) = font.outline_glyph(g) {
+                let b = o.px_bounds();
+                o.draw(|gx, gy, cov| {
+                    self.blend(b.min.x as i32 + gx as i32, b.min.y as i32 + gy as i32, c, cov);
+                });
+            }
+            pen += sf.h_advance(id);
+            prev = Some(id);
+        }
+        pen - x
+    }
+
+    /// Replaces this canvas's pixels with `o`'s (same size).
+    pub fn copy_from(&mut self, o: &Canvas) {
+        if o.w == self.w && o.h == self.h {
+            self.px.copy_from_slice(&o.px);
+        }
+    }
+
+    /// Premultiplied RGBA8 bytes for upload.
+    pub fn bytes(&self) -> Vec<u8> {
+        self.px
+            .iter()
+            .flat_map(|p| p.map(|v| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8))
+            .collect()
+    }
+
+    /// Straight-alpha RGBA8 (for saving pictures).
+    #[cfg(test)]
+    pub fn straight(&self) -> Vec<u8> {
+        self.px
+            .iter()
+            .flat_map(|p| {
+                let a = p[3];
+                let k = if a > 0.0 { 1.0 / a } else { 0.0 };
+                [p[0] * k, p[1] * k, p[2] * k, a].map(|v| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8)
+            })
+            .collect()
+    }
+}
+
+fn measure_with<F: Font>(font: &F, size: f32, text: &str) -> f32 {
+    let sf = font.as_scaled(PxScale::from(size));
+    let mut w = 0.0;
+    let mut prev = None;
+    for ch in text.chars() {
+        let id = sf.glyph_id(ch);
+        if let Some(p) = prev {
+            w += sf.kern(p, id);
+        }
+        w += sf.h_advance(id);
+        prev = Some(id);
+    }
+    w
+}
+
+/// Lays one canvas over the window: a dim over the whole window (0 for
+/// none) and the canvas at a pixel rectangle.
+pub struct UiPass {
+    pipeline: wgpu::RenderPipeline,
+    layout: wgpu::BindGroupLayout,
+    uniform: wgpu::Buffer,
+    tex: Option<(wgpu::Texture, wgpu::BindGroup)>,
+    /// Where the uploaded canvas goes, in window pixels.
+    rect: [u32; 4],
+}
+
+impl UiPass {
+    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> UiPass {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ui"),
+            source: wgpu::ShaderSource::Wgsl(WGSL.into()),
+        });
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ui"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ui"),
+            size: 32,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("ui"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("ui"),
+            layout: Some(&pl),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        UiPass { pipeline, layout, uniform, tex: None, rect: [0; 4] }
+    }
+
+    /// Uploads a new canvas to show at window pixel (x, y).
+    pub fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, canvas: &Canvas, x: u32, y: u32) {
+        let size = wgpu::Extent3d { width: canvas.w, height: canvas.h, depth_or_array_layers: 1 };
+        let fits = self.tex.as_ref().is_some_and(|(t, _)| t.width() == canvas.w && t.height() == canvas.h);
+        if !fits {
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("ui"),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            let view = tex.create_view(&Default::default());
+            let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ui"),
+                layout: &self.layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
+                    wgpu::BindGroupEntry { binding: 1, resource: self.uniform.as_entire_binding() },
+                ],
+            });
+            self.tex = Some((tex, bind));
+        }
+        let (tex, _) = self.tex.as_ref().expect("ui texture");
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &canvas.bytes(),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(canvas.w * 4),
+                rows_per_image: Some(canvas.h),
+            },
+            size,
+        );
+        self.rect = [x, y, canvas.w, canvas.h];
+    }
+
+    /// Draws the last uploaded canvas over `dst` (`size` pixels), with the
+    /// window dimmed by `dim` (0..1) around it.
+    pub fn draw(
+        &self,
+        queue: &wgpu::Queue,
+        enc: &mut wgpu::CommandEncoder,
+        dst: &wgpu::TextureView,
+        size: (u32, u32),
+        dim: f32,
+    ) {
+        let Some((_, bind)) = &self.tex else { return };
+        let mut words = [0u8; 32];
+        for (i, v) in self.rect.iter().enumerate() {
+            words[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        words[16..20].copy_from_slice(&dim.to_le_bytes());
+        queue.write_buffer(&self.uniform, 0, &words);
+        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("ui"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: dst,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, bind, &[]);
+        if dim <= 0.0 {
+            // Only the canvas's own rectangle needs drawing.
+            let [x, y, w, h] = self.rect;
+            let x0 = x.min(size.0);
+            let y0 = y.min(size.1);
+            let w = w.min(size.0 - x0);
+            let h = h.min(size.1 - y0);
+            if w == 0 || h == 0 {
+                return;
+            }
+            pass.set_scissor_rect(x0, y0, w, h);
+        }
+        pass.draw(0..3, 0..1);
+    }
+}
+
+const WGSL: &str = r#"
+struct Ui {
+    rect: vec4<u32>,
+    dim: vec4<f32>,
+};
+@group(0) @binding(0) var src: texture_2d<f32>;
+@group(0) @binding(1) var<uniform> ui: Ui;
+@vertex
+fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    let x = f32((i << 1u) & 2u);
+    let y = f32(i & 2u);
+    return vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
+}
+@fragment
+fn fs(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+    let back = vec4<f32>(0.0, 0.0, 0.0, ui.dim.x);
+    let q = vec2<i32>(p.xy) - vec2<i32>(ui.rect.xy);
+    if (q.x < 0 || q.y < 0 || q.x >= i32(ui.rect.z) || q.y >= i32(ui.rect.w)) {
+        return back;
+    }
+    let c = textureLoad(src, q, 0);
+    // Premultiplied canvas over the dim.
+    return c + back * (1.0 - c.a);
+}
+"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shader_parses() {
+        naga::front::wgsl::parse_str(WGSL).expect("ui shader");
+    }
+
+    #[test]
+    fn text_and_shapes_draw() {
+        let f = Fonts::new();
+        let mut c = Canvas::new(200, 60);
+        let w = c.text(&f, Face::Cinzel, 30.0, 4.0, 40.0, "ROMA", [1.0; 4]);
+        assert!(w > 40.0 && (w - Canvas::measure(&f, Face::Cinzel, 30.0, "ROMA")).abs() < 0.01);
+        assert!(c.px.iter().any(|p| p[3] > 0.9));
+        c.triangle((150.0, 10.0), (190.0, 30.0), (150.0, 50.0), [1.0, 0.0, 0.0, 1.0]);
+        assert!(c.px[(30 * 200 + 160) as usize][0] > 0.9);
+    }
+}

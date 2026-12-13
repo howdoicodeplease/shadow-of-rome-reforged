@@ -1,0 +1,265 @@
+//! Native frame clear and display copy (`Item::Frame`, see `sor-machine`
+//! `native/frame.rs`): the two whole-frame sprites the game draws each
+//! frame, drawn here straight into the renderer's targets instead of as GS
+//! primitives.
+//!
+//! - Clear: fills a rectangle of the frame at the item's mark with a colour
+//!   and its depth buffer with a depth (when the mark's `ZBUF` writes).
+//! - Copy: copies a rectangle of one frame buffer 1:1 into the frame at the
+//!   mark (the display buffer), keeping the bits `FBMSK` masks.
+//!
+//! Values are stored the way the GS path keeps them (`gs.wgsl`): colour
+//! `Rgba16Float` with red, green, blue `value / 255` and alpha
+//! `value / 128`; depth `Depth32Float` holding `z / 2^bits`.
+
+use sor_gs::draw::NativeCtx;
+use sor_gs::regs::psm;
+use sor_gs::LocalMemory;
+use sor_native::items::{FrameOp, FrameOpKind};
+
+use crate::{Batch, Renderer, DEPTH_FORMAT, TARGET_FORMAT};
+
+const SHADER: &str = r#"
+struct U {
+    // Clear: colour (target units) and depth. Copy: source minus
+    // destination origin in target pixels (xy).
+    colour: vec4<f32>,
+    misc: vec4<f32>,
+};
+@group(0) @binding(0) var<uniform> u: U;
+
+@vertex
+fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+    return vec4<f32>(p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, 0.0, 1.0);
+}
+
+struct ClearOut {
+    @location(0) c: vec4<f32>,
+    @builtin(frag_depth) d: f32,
+};
+
+@fragment
+fn fs_clear() -> ClearOut {
+    var o: ClearOut;
+    o.c = u.colour;
+    o.d = u.misc.x;
+    return o;
+}
+
+@fragment
+fn fs_clear_colour() -> @location(0) vec4<f32> {
+    return u.colour;
+}
+
+@group(0) @binding(1) var src: texture_2d<f32>;
+
+@fragment
+fn fs_copy(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let p = vec2<i32>(floor(pos.xy)) + vec2<i32>(u.misc.xy);
+    let c = textureLoad(src, p, 0);
+    // A texture read gives 8-bit values (as the GS path's texel fetch:
+    // clamp, then floor with its +0.13 rounding guard).
+    let t = floor(vec4<f32>(clamp(c.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * 255.0, clamp(c.a * 128.0, 0.0, 255.0)) + 0.13);
+    return vec4<f32>(t.rgb / 255.0, t.a / 128.0);
+}
+"#;
+
+/// The colour channels `FBMSK` leaves writable (a channel is written when
+/// none of its bits is masked; a partly masked channel is not drawn
+/// natively).
+fn write_mask(fbmsk: u32, fpsm: u8) -> Option<wgpu::ColorWrites> {
+    let mut m = wgpu::ColorWrites::empty();
+    for (i, w) in [wgpu::ColorWrites::RED, wgpu::ColorWrites::GREEN, wgpu::ColorWrites::BLUE, wgpu::ColorWrites::ALPHA]
+        .into_iter()
+        .enumerate()
+    {
+        // CT24 has no alpha to write.
+        if i == 3 && fpsm == psm::CT24 {
+            continue;
+        }
+        match (fbmsk >> (8 * i)) & 0xff {
+            0 => m |= w,
+            0xff => {}
+            _ => return None,
+        }
+    }
+    Some(m)
+}
+
+#[derive(Default)]
+pub(crate) struct FramePool {
+    pipelines: std::collections::HashMap<(u8, u32, bool), wgpu::RenderPipeline>,
+    module: Option<wgpu::ShaderModule>,
+    pub drawn: u64,
+    pub skipped: u64,
+}
+
+impl FramePool {
+    fn pipeline(&mut self, device: &wgpu::Device, kind: u8, mask: wgpu::ColorWrites, depth: bool) -> wgpu::RenderPipeline {
+        let module = self
+            .module
+            .get_or_insert_with(|| {
+                device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("native frame"),
+                    source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+                })
+            })
+            .clone();
+        self.pipelines
+            .entry((kind, mask.bits(), depth))
+            .or_insert_with(|| {
+                let fs = match (kind, depth) {
+                    (0, true) => "fs_clear",
+                    (0, false) => "fs_clear_colour",
+                    _ => "fs_copy",
+                };
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("native frame"),
+                    layout: None,
+                    vertex: wgpu::VertexState {
+                        module: &module,
+                        entry_point: Some("vs"),
+                        buffers: &[],
+                        compilation_options: Default::default(),
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &module,
+                        entry_point: Some(fs),
+                        targets: &[Some(wgpu::ColorTargetState { format: TARGET_FORMAT, blend: None, write_mask: mask })],
+                        compilation_options: Default::default(),
+                    }),
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: depth.then(|| wgpu::DepthStencilState {
+                        format: DEPTH_FORMAT,
+                        depth_write_enabled: Some(true),
+                        depth_compare: Some(wgpu::CompareFunction::Always),
+                        stencil: Default::default(),
+                        bias: Default::default(),
+                    }),
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview_mask: None,
+                    cache: None,
+                })
+            })
+            .clone()
+    }
+}
+
+impl Renderer {
+    /// Draws a frame clear or display copy into the frame at the mark.
+    pub(crate) fn draw_frame_op(&mut self, enc: &mut wgpu::CommandEncoder, b: &mut Batch, op: &FrameOp, ctx: &NativeCtx, mem: &LocalMemory) {
+        let (fbp, fbw, fpsm) = (ctx.frame.fbp(), ctx.frame.fbw(), ctx.frame.psm());
+        let Some(mask) = write_mask(op.fbmsk, fpsm) else {
+            self.frame_native.skipped += 1;
+            return;
+        };
+        let r = op.rect;
+        let key = self.ensure_target(enc, b, fbp, fbw, fpsm, r[3], mem);
+        let src_key = match &op.kind {
+            FrameOpKind::Copy { fbp, fbw, psm, .. } => {
+                let k = self.ensure_target(enc, b, *fbp, *fbw, *psm, r[3], mem);
+                if k == key {
+                    // Copying a frame onto itself: nothing native for that.
+                    self.frame_native.skipped += 1;
+                    return;
+                }
+                Some(k)
+            }
+            FrameOpKind::Clear { .. } => None,
+        };
+        // Everything drawn so far must be in the frames first.
+        self.flush(enc, b);
+        self.rhi_flush(enc);
+        if let Some(k) = src_key {
+            self.clamp_target(enc, b, k, mem);
+            self.flush(enc, b);
+        }
+        let (tw, th) = {
+            let t = &self.targets[&key];
+            (t.width, t.height)
+        };
+        let zwrite = matches!(op.kind, FrameOpKind::Clear { .. }) && !ctx.zbuf.zmsk();
+        let zkey = zwrite.then(|| self.ensure_depth(enc, b, ctx.zbuf.zbp(), ctx.zbuf.psm(), tw, th));
+        let zbits = match ctx.zbuf.psm() {
+            psm::Z32 => 32.0f32,
+            psm::Z24 => 24.0,
+            _ => 16.0,
+        };
+        let t = &self.targets[&key];
+        let (sx, sy) = (t.tex.width() as f32 / t.width as f32, t.tex.height() as f32 / t.height as f32);
+        let px = |x: u32, s: f32| (x as f32 * s).round() as u32;
+        let (x0, y0) = (px(r[0], sx).min(t.tex.width()), px(r[1], sy).min(t.tex.height()));
+        let (x1, y1) = (px(r[2], sx).min(t.tex.width()), px(r[3], sy).min(t.tex.height()));
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let (kind, colour, misc) = match &op.kind {
+            FrameOpKind::Clear { rgba, z } => {
+                let c = [rgba[0] as f32 / 255.0, rgba[1] as f32 / 255.0, rgba[2] as f32 / 255.0, rgba[3] as f32 / 128.0];
+                let max = (2f64.powf(zbits as f64) - 1.0) as f32;
+                let z = (*z as f32).min(max) / 2f32.powf(zbits);
+                (0u8, c, [z, 0.0, 0.0, 0.0])
+            }
+            FrameOpKind::Copy { src, .. } => {
+                let (dx, dy) = (px(src[0], sx) as f32 - x0 as f32, px(src[1], sy) as f32 - y0 as f32);
+                (1u8, [0.0; 4], [dx, dy, 0.0, 0.0])
+            }
+        };
+        let mut bytes = Vec::with_capacity(32);
+        for v in colour.iter().chain(misc.iter()) {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let ubuf = wgpu::util::DeviceExt::create_buffer_init(
+            &self.device,
+            &wgpu::util::BufferInitDescriptor { label: Some("native frame"), contents: &bytes, usage: wgpu::BufferUsages::UNIFORM },
+        );
+        let pipe = self.frame_native.pipeline(&self.device, kind, mask, zwrite);
+        let src_view = src_key.map(|k| self.targets[&k].tex.create_view(&Default::default()));
+        let mut entries = vec![wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() }];
+        if let Some(v) = &src_view {
+            entries.push(wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(v) });
+        }
+        let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("native frame"),
+            layout: &pipe.get_bind_group_layout(0),
+            entries: &entries,
+        });
+        let t = &self.targets[&key];
+        let d = zkey.and_then(|k| self.depths.get(&k));
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("native frame"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &t.view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: d.map(|d| wgpu::RenderPassDepthStencilAttachment {
+                    view: &d.view,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&pipe);
+            pass.set_bind_group(0, &bind, &[]);
+            pass.set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
+            pass.draw(0..3, 0..1);
+        }
+        if let Some(t) = self.targets.get_mut(&key) {
+            if matches!(fpsm, psm::CT32 | psm::CT24) {
+                t.wrote16 = false;
+            }
+            t.last_used = self.frame;
+        }
+        // Copies of targets the GS path keeps for feedback reads may now be
+        // stale.
+        self.fb_copy = None;
+        self.frame_native.drawn += 1;
+        self.work[0] += 1;
+    }
+}

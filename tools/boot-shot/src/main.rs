@@ -1,0 +1,469 @@
+//! `boot-shot --partial IMG RANGES | --iso GAME.iso --elf ELF --out DIR
+//!            --frames N --every K [--lenient] [--pc-boot] [--press FRAME:BUTTONS ...]`
+//!
+//! Boots headless, feeds the live GS/VIF packets through sor-gfx and
+//! sor-render, and writes every K-th presented frame as PNG.
+
+#![forbid(unsafe_code)]
+
+use std::path::PathBuf;
+
+use sor_machine::disc::{FileDisc, PartialDisc};
+use sor_machine::{Boot, BootOptions, RunState};
+use sor_platform::cdvd::Disc;
+use sor_render::{Renderer, Settings};
+
+fn write_png(path: &std::path::Path, w: u32, h: u32, rgba: &[u8]) {
+    let f = std::fs::File::create(path).expect("create png");
+    let mut enc = png::Encoder::new(std::io::BufWriter::new(f), w, h);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.write_header().expect("png header").write_image_data(rgba).expect("png data");
+}
+
+fn main() {
+    let mut iso = None;
+    let mut partial = None;
+    let mut elf = None;
+    let mut out = PathBuf::from("shots");
+    let mut frames = 600u64;
+    let mut every = 60u64;
+    let mut presses: Vec<(u64, u16)> = Vec::new();
+    // (from, frames, left x, left y): the left stick held over a span.
+    let mut sticks: Vec<(u64, u64, u8, u8)> = Vec::new();
+    let mut opts = BootOptions::default();
+    let mut skip_events = false;
+    let mut snap_at: Option<u64> = None;
+    let mut snap_test: Option<u64> = None;
+    // Functions to watch (the menu probe): each frame they run is logged.
+    let mut watch: Vec<u32> = Vec::new();
+    let mut mods_dir: Option<PathBuf> = None;
+    let mut difficulty: Option<sor_machine::difficulty::Level> = None;
+    let mut difficulty_hooks = false;
+    // `--wide-cull W:T`: the shown view W times wider, T times taller.
+    let mut wide_cull: Option<(f32, f32)> = None;
+    // `--ram-dump F`: main RAM written to OUT/ram-F.bin after frame F.
+    let mut ram_dumps: Vec<u64> = Vec::new();
+    // PC button prompts (`--prompts kb|ps|xbox`) and output size.
+    let mut prompts: Option<String> = None;
+    // `--peek ADDR:LEN`: guest bytes printed whenever they change;
+    // `--watch-dump LEN`: the first LEN bytes of each watched call's `this`.
+    let mut peeks: Vec<(u32, u32)> = Vec::new();
+    let mut watch_dump = 0u32;
+    // `--poke-this FRAME:FUNC:OFF:VAL`: at FRAME, writes the 16-bit VAL
+    // (hex) at OFF (hex) into the `this` a watched FUNC last ran with.
+    let mut pokes: Vec<(u64, u32, u32, u16, bool)> = Vec::new();
+    let mut last_this: std::collections::HashMap<u32, u32> = Default::default();
+    let mut last_dump: std::collections::HashMap<(u32, u32), Vec<u8>> = Default::default();
+    let mut display: Option<(u32, u32)> = None;
+    let mut display_from = 0u64;
+    let mut it = std::env::args().skip(1);
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--iso" => iso = it.next().map(PathBuf::from),
+            "--partial" => partial = Some((PathBuf::from(it.next().expect("img")), PathBuf::from(it.next().expect("ranges")))),
+            "--elf" => elf = it.next().map(|p| std::fs::read(p).expect("elf")),
+            "--out" => out = it.next().map(PathBuf::from).expect("out"),
+            "--frames" => frames = it.next().and_then(|v| v.parse().ok()).expect("frames"),
+            "--every" => every = it.next().and_then(|v| v.parse().ok()).expect("every"),
+            "--lenient" => opts.lenient = true,
+            "--pc-boot" => opts.pc_boot = Some(Default::default()),
+            "--save-dir" => opts.save_dir = it.next().map(Into::into),
+            "--press" => {
+                let v = it.next().expect("FRAME:HEX");
+                let (f, b) = v.split_once(':').expect("FRAME:HEX");
+                presses.push((f.parse().expect("frame"), u16::from_str_radix(b, 16).expect("hex")));
+            }
+            "--stick" => {
+                let v = it.next().expect("FRAME:LEN:LX:LY");
+                let p: Vec<&str> = v.split(':').collect();
+                assert_eq!(p.len(), 4, "--stick FRAME:LEN:LX:LY (hex LX/LY)");
+                sticks.push((
+                    p[0].parse().expect("frame"),
+                    p[1].parse().expect("len"),
+                    u8::from_str_radix(p[2], 16).expect("lx"),
+                    u8::from_str_radix(p[3], 16).expect("ly"),
+                ));
+            }
+            "--skip-events" => skip_events = true,
+            "--snap-at" => snap_at = it.next().and_then(|v| v.parse().ok()),
+            "--snap-test" => snap_test = it.next().and_then(|v| v.parse().ok()),
+            "--mods" => mods_dir = it.next().map(PathBuf::from),
+            // The PC difficulty hooks, with LEVEL lit and the game's own
+            // list not drawn (as reforged runs them).
+            "--difficulty-hooks" => difficulty_hooks = true,
+            "--wide-cull" => {
+                let v = it.next().expect("W:T");
+                let (w, t) = v.split_once(':').expect("W:T");
+                wide_cull = Some((w.parse().expect("W"), t.parse().expect("T")));
+            }
+            "--ram-dump" => ram_dumps.push(it.next().and_then(|v| v.parse().ok()).expect("frame")),
+            "--difficulty" => {
+                let v = it.next().expect("level");
+                difficulty = Some(sor_machine::difficulty::Level::parse(&v).expect("--difficulty LEVEL"));
+            }
+            "--prompts" => prompts = it.next(),
+            "--display-from" => display_from = it.next().and_then(|v| v.parse().ok()).expect("frame"),
+            "--poke-this" => {
+                let v = it.next().expect("FRAME:FUNC:OFF:VAL");
+                let p: Vec<&str> = v.split(':').collect();
+                let h = |x: &str| u32::from_str_radix(x.trim_start_matches("0x"), 16).expect("hex");
+                // Two hex digits write one byte, more write two.
+                pokes.push((p[0].parse().expect("frame"), h(p[1]), h(p[2]), h(p[3]) as u16, p[3].len() > 2));
+            }
+            "--watch-dump" => watch_dump = it.next().and_then(|v| v.parse().ok()).expect("len"),
+            "--peek" => {
+                let v = it.next().expect("ADDR:LEN");
+                let (a, l) = v.split_once(':').expect("ADDR:LEN");
+                peeks.push((u32::from_str_radix(a.trim_start_matches("0x"), 16).expect("hex"), l.parse().expect("len")));
+            }
+            "--display" => {
+                let v = it.next().expect("WxH");
+                let (w, h) = v.split_once('x').expect("WxH");
+                display = Some((w.parse().expect("w"), h.parse().expect("h")));
+            }
+            "--watch" => watch.push(
+                u32::from_str_radix(it.next().expect("HEXADDR").trim_start_matches("0x"), 16).expect("hex"),
+            ),
+            o => panic!("unknown argument {o}"),
+        }
+    }
+    let disc: Box<dyn Disc + Send> = match (iso, partial) {
+        (Some(p), _) => Box::new(FileDisc::open(&p).expect("iso")),
+        (None, Some((i, r))) => Box::new(PartialDisc::open(&i, &r).expect("partial")),
+        _ => panic!("--iso or --partial"),
+    };
+    std::fs::create_dir_all(&out).expect("out dir");
+    let mut mods = mods_dir.map(|d| sor_mod::Mods::load(&d));
+    let disc = match &mut mods {
+        Some(m) => m.prepare_disc_with_elf(disc, elf.as_deref()),
+        None => disc,
+    };
+    let mut boot = Boot::new(disc, elf, opts).expect("boot");
+    if let (true, Some(m)) = (difficulty.is_some() || difficulty_hooks, boot.machine()) {
+        let h: sor_machine::difficulty::Handle = Default::default();
+        {
+            let mut s = h.lock().expect("difficulty");
+            s.highlight = difficulty;
+            s.overlay = difficulty.is_some();
+        }
+        sor_machine::difficulty::install(m, h);
+    }
+    if let (Some((w, t)), Some(m)) = (wide_cull, boot.machine()) {
+        let h = sor_machine::wide_cull::Handle::new();
+        h.set(w, t);
+        sor_machine::wide_cull::install(m, h);
+    }
+    // SOR_FX_OFF=name,name (classSCREFC ids, see sor_machine::screen_fx):
+    // switch those screen effects off at their source; SOR_FX_LOG=1 prints
+    // the effects the game draws and the effect draws the renderer finds.
+    let fx_log = std::env::var_os("SOR_FX_LOG").is_some();
+    let fx = (std::env::var_os("SOR_FX_OFF").is_some() || fx_log).then(sor_machine::screen_fx::Handle::new);
+    if let (Some(h), Some(m)) = (&fx, boot.machine()) {
+        let off = std::env::var("SOR_FX_OFF").unwrap_or_default();
+        for k in sor_machine::screen_fx::Kind::ALL {
+            if off.split(',').any(|n| n == k.name() || n == "all") {
+                h.set_off(k, true);
+            }
+        }
+        sor_machine::screen_fx::install(m, h.clone());
+    }
+    if let Some(m) = boot.machine() {
+        sor_machine::fxforce::install_from_env(m);
+    }
+    let mut fx_last = String::new();
+    if let (Some(md), Some(m)) = (&mut mods, boot.machine()) {
+        md.install(m);
+        print!("{}", md.report());
+        md.write_report();
+    }
+    let table = sor_vu1::ProgramTable::from_ram(&boot.machine().expect("machine").ram.main);
+    println!("VU1 programs recognised: {}", table.len());
+    let mut fe = sor_gfx::Frontend::new(table);
+    // The output size applies from `--display-from F` on (rendering every
+    // frame at full size is slow on a software adapter).
+    let mut settings = Settings::default();
+    // BOOT_SHOT_SHARP=1: the PS2 texture sampling (no smooth-texture mips),
+    // for exact native-vs-GS comparisons.
+    settings.smooth_textures = std::env::var_os("BOOT_SHOT_SHARP").is_none();
+    // BOOT_SHOT_FX=original: draw the game's full-screen effects as it did
+    // (they are off by default on PC).
+    if std::env::var("BOOT_SHOT_FX").as_deref() == Ok("original") {
+        settings.effects = sor_render::effects::Effects::ALL_ON;
+    }
+    // BOOT_SHOT_FX=modern: every effect as the PC's modern version (the
+    // native post chain).
+    if std::env::var("BOOT_SHOT_FX").as_deref() == Ok("modern") {
+        settings.modern_effects = sor_render::effects::Effects::ALL_ON;
+    }
+    // BOOT_SHOT_ASPECT=W:H: widescreen at that aspect (with --display).
+    if let Some((w, h)) = std::env::var("BOOT_SHOT_ASPECT").ok().and_then(|v| {
+        let (w, h) = v.split_once(':')?;
+        Some((w.parse::<f32>().ok()?, h.parse::<f32>().ok()?))
+    }) {
+        settings.widescreen = true;
+        settings.aspect = w / h;
+    }
+    let mut r = Renderer::new(settings).expect("renderer");
+    // BOOT_SHOT_VIEW=normal|tint|wire|overdraw|only:N|hide:N (N = position
+    // in debug_draws::Class::all()): the debug tools' picture views, with
+    // each saved frame's draw list written beside its picture.
+    let draw_debug = std::env::var("BOOT_SHOT_VIEW").ok().map(|v| {
+        use sor_render::debug_draws::{Class, DrawDebug, View};
+        let link = DrawDebug::default();
+        {
+            let mut c = link.config.lock().expect("config");
+            c.capture = true;
+            let class = |n: &str| Class::all()[n.parse::<usize>().expect("class number")];
+            match v.split_once(':') {
+                Some(("only", n)) => c.view = View::Isolate(class(n)),
+                Some(("hide", n)) => c.hidden_classes = class(n).bit(),
+                _ => {
+                    c.view = match v.as_str() {
+                        "tint" => View::Tint,
+                        "wire" => View::Wire,
+                        "overdraw" => View::Overdraw,
+                        _ => View::Normal,
+                    }
+                }
+            }
+        }
+        r.set_draw_debug(Some(link.clone()));
+        link
+    });
+    if let Some(md) = &mods {
+        r.set_texture_replacer(md.texture_replacer());
+    }
+    {
+        use sor_render::prompts::{Prompt, PromptSet};
+        let k = |s: &str| Prompt::Key(s.into());
+        let f = |s: &str, c: [u8; 3]| Prompt::Face(s.into(), c);
+        r.set_prompts(match prompts.as_deref() {
+            None => None,
+            Some("ps") => Some(PromptSet::playstation()),
+            Some("kb") => Some(PromptSet { cross: k("Space"), circle: k("Z"), square: Prompt::Mouse(0), triangle: Prompt::Mouse(1), start: k("Esc"), r2: k("R"), title: "Press Enter".into() }),
+            Some("xbox") => Some(PromptSet {
+                cross: f("A", [118, 196, 92]),
+                circle: f("A", [118, 196, 92]),
+                square: f("X", [92, 152, 236]),
+                triangle: f("B", [232, 92, 82]),
+                start: Prompt::Tab("Menu".into()),
+                r2: Prompt::Tab("RT".into()),
+                title: "Press Menu".into(),
+            }),
+            Some(o) => panic!("--prompts kb|ps|xbox, not {o}"),
+        });
+    }
+    // Snapshot test (game and front end): at the first frame >= snap_at a
+    // snapshot can be taken, take one; run snap_test frames, load it, run
+    // them again and compare the GS output frame by frame.
+    let mut taken: Option<(u64, Vec<u8>, Vec<u8>)> = None;
+    let mut first: Vec<u64> = Vec::new();
+    let mut second: Vec<u64> = Vec::new();
+    let mut replaying = false;
+    let mut f: u64 = 0;
+    while f < frames {
+        if f == display_from && display.is_some() {
+            r.set_output(display);
+        }
+        if let Some(m) = boot.machine() {
+            let buttons = presses.iter().filter(|p| p.0 <= f && f < p.0 + 6).fold(0u16, |a, p| a | p.1);
+            let mut input = sor_platform::pad::PadInput { buttons, ..Default::default() };
+            for &(from, len, lx, ly) in &sticks {
+                if from <= f && f < from + len {
+                    input.sticks[2] = lx;
+                    input.sticks[3] = ly;
+                }
+            }
+            // As reforged does while Start is held: skip in-engine scenes.
+            m.skip_event = skip_events && buttons & 0x800 != 0;
+            m.plat.pads.set_input(0, input);
+            for &(pf, func, off, val, wide) in &pokes {
+                if pf == f {
+                    if let Some(&this) = last_this.get(&func) {
+                        let a = this.wrapping_add(off);
+                        m.ram.wr(a, val as u8);
+                        if wide {
+                            m.ram.wr(a.wrapping_add(1), (val >> 8) as u8);
+                        }
+                        println!("POKE f{f} {a:#x} = {val:#x}");
+                    } else {
+                        println!("POKE f{f}: {func:#x} has not run");
+                    }
+                }
+            }
+            m.menu.watch.clone_from(&watch);
+            m.menu.calls.clear();
+            m.menu.seen = None;
+        }
+        let o = boot.frame();
+        if ram_dumps.contains(&(f as u64)) {
+            if let Some(m) = boot.machine() {
+                let b: Vec<u8> = (0..0x0200_0000u32).map(|a| m.ram.rd(a)).collect();
+                std::fs::write(out.join(format!("ram-{f}.bin")), b).expect("ram dump");
+            }
+        }
+        if !watch.is_empty() {
+            if let Some(m) = boot.machine() {
+                let mut seen: Vec<u32> = m.menu.calls.iter().map(|c| c.0).collect();
+                seen.dedup();
+                if !seen.is_empty() {
+                    let s: Vec<String> = seen.iter().map(|a| format!("{a:#x}")).collect();
+                    println!("WATCH f{f} {}", s.join(" "));
+                }
+                let calls = m.menu.calls.clone();
+                for c in &calls {
+                    last_this.insert(c.0, c.1);
+                }
+                let mut regions: Vec<(u32, u32)> = peeks.clone();
+                if watch_dump > 0 {
+                    for c in &calls {
+                        if !regions.contains(&(c.1, watch_dump)) {
+                            regions.push((c.1, watch_dump));
+                        }
+                    }
+                }
+                for (a, l) in regions {
+                    let b: Vec<u8> = (0..l).map(|i| m.ram.rd(a.wrapping_add(i))).collect();
+                    if last_dump.get(&(a, l)) != Some(&b) {
+                        let who = calls.iter().find(|c| c.1 == a).map_or(String::new(), |c| format!(" ({:#x})", c.0));
+                        let hex: Vec<String> = b.chunks(4).map(|w| w.iter().map(|x| format!("{x:02x}")).collect()).collect();
+                        println!("PEEK f{f} {a:#x}{who}: {}", hex.join(" "));
+                        last_dump.insert((a, l), b);
+                    }
+                }
+                if let Some(c) = m.menu.seen {
+                    println!("INPUT f{f} caller {:#x} this {:#x} cursor {} min {} max {}", c.caller, c.caller_this, c.cursor, c.min, c.max);
+                }
+            }
+        }
+        if std::env::var("BOOT_SHOT_DUMP").ok().and_then(|v| v.parse::<u64>().ok()) == Some(f) {
+            for (i, p) in o.packets.iter().enumerate() {
+                let path = out.join(format!("pk{f}_{i}_{:?}.bin", p.channel));
+                std::fs::write(&path, &p.data).expect("dump");
+                println!("dumped {} ({} bytes, {:?})", path.display(), p.data.len(), p.end);
+            }
+        }
+        fe.apply_writes(&o.writes);
+        // Native renderer (SOR_NATIVE): claims to the front end, items to
+        // the renderer, as the game does.
+        if let Some((nf, claims)) = o.native.clone() {
+            fe.native.retire_before(nf.frame.saturating_sub(8));
+            for (owner, ranges) in claims {
+                fe.native.claim(owner, ranges);
+            }
+            r.add_native(nf);
+        }
+        fe.submit(&o.packets);
+        let field = boot.machine().map_or(0, |m| m.plat.hw.field() as u8);
+        fe.vsync(field);
+        let cmds = fe.take_commands();
+        if let (true, Some(h)) = (fx_log, &fx) {
+            let seen: Vec<&str> = h.take_seen().iter().map(|k| k.name()).collect();
+            let mut found: Vec<String> = Vec::new();
+            for c in &cmds {
+                if let sor_gs::Command::Draw(d) = c {
+                    if let Some(e) = sor_render::effects::classify(d) {
+                        let n = e.name().to_string();
+                        if !found.contains(&n) {
+                            found.push(n);
+                        }
+                    }
+                }
+            }
+            let line = format!("game [{}] draws [{}]", seen.join(" "), found.join(" "));
+            if line != fx_last {
+                println!("FX f{f}: {line}");
+                fx_last = line;
+            }
+        }
+        if std::env::var_os("BOOT_SHOT_LOG").is_some() {
+            let draws = cmds.iter().filter(|c| matches!(c, sor_gs::Command::Draw(_))).count();
+            let writes = cmds.len() - draws;
+            let pr = &fe.gs.priv_regs;
+            println!(
+                "f{f}: pk {} (gif {} vif1 {}) draws {draws} other {writes} pmode {:x} dispfb {:x?} display {:x?}",
+                o.packets.len(),
+                o.packets.iter().filter(|p| p.channel == sor_platform::hw::Channel::Gif).count(),
+                o.packets.iter().filter(|p| p.channel == sor_platform::hw::Channel::Vif1).count(),
+                pr.pmode, pr.dispfb, pr.display
+            );
+        }
+        r.execute(&cmds, &fe.gs.mem);
+        let tex = r.present(&fe.gs.priv_regs, &fe.gs.mem);
+        if f % every == every - 1 {
+            match tex {
+                Some(t) => {
+                    let (w, h, px) = r.read_rgba(&t);
+                    let p = out.join(format!("f{f:05}.png"));
+                    write_png(&p, w, h, &px);
+                    if let Some(link) = &draw_debug {
+                        let rep = link.report.lock().expect("report").clone();
+                        let mut t = format!("# frame {} display {:?}\n", rep.frame, rep.display);
+                        for (c, n) in &rep.counts {
+                            t += &format!("#   {:<24} {n}\n", c.name());
+                        }
+                        for d in &rep.draws {
+                            t += &d.line();
+                            t.push('\n');
+                        }
+                        let _ = std::fs::write(p.with_extension("draws.txt"), t);
+                    }
+                    println!("frame {f}: {} cmds -> {}", cmds.len(), p.display());
+                }
+                None => println!("frame {f}: display off"),
+            }
+            // BOOT_SHOT_RAMHASH: a hash of main RAM, to check that a
+            // renderer option leaves the game's state bit-for-bit the same.
+            if std::env::var_os("BOOT_SHOT_RAMHASH").is_some() {
+                if let Some(m) = boot.machine() {
+                    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+                    for w in m.ram.main.chunks_exact(8) {
+                        h = (h ^ u64::from_le_bytes(w.try_into().expect("8 bytes"))).wrapping_mul(0x0100_0000_01b3);
+                    }
+                    println!("RAMHASH f{f} {h:016x}");
+                }
+            }
+        }
+        if boot.state != RunState::Running {
+            println!("stopped at frame {f}: {:?}", boot.state);
+            break;
+        }
+        if let Some((s, _, _)) = &taken {
+            if f > *s {
+                use std::hash::Hasher;
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                h.write(&fe.gs.mem.bytes);
+                h.write(format!("{cmds:?}").as_bytes());
+                if replaying { second.push(h.finish()) } else { first.push(h.finish()) }
+            }
+        }
+        if taken.is_none() && snap_at.is_some_and(|a| f >= a) {
+            match boot.snapshot() {
+                Ok(d) => {
+                    println!("SNAPSHOT taken after frame {f}");
+                    taken = Some((f, d, fe.save_state()));
+                }
+                Err(e) => println!("SNAPSHOT not at frame {f}: {e}"),
+            }
+        }
+        if let (Some(k), Some((s, d, fs))) = (snap_test, &taken) {
+            if f == s + k {
+                if !replaying {
+                    boot.restore(d).expect("restore");
+                    fe.load_state(fs).expect("front-end restore");
+                    replaying = true;
+                    f = s + 1;
+                    continue;
+                }
+                match first.iter().zip(&second).position(|(a, b)| a != b) {
+                    None => println!("SNAPSHOT-TEST PASS: GS output identical for {k} frames"),
+                    Some(i) => println!("SNAPSHOT-TEST FAIL: GS output differs from frame {}", s + 1 + i as u64),
+                }
+                break;
+            }
+        }
+        f += 1;
+    }
+    println!("{:?}", fe.stats);
+}

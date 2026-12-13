@@ -1,0 +1,21 @@
+[package]
+name = "boot-shot"
+description = "Boots the game headless and saves the presented frames as PNG (development aid)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+sor-machine = { path = "../../crates/sor-machine" }
+sor-platform.workspace = true
+sor-gfx = { path = "../../crates/sor-gfx" }
+sor-gs = { path = "../../crates/sor-gs" }
+sor-render = { path = "../../crates/sor-render" }
+sor-vu1 = { path = "../../crates/sor-vu1" }
+png = "0.18"
+sor-mod = { path = "../../crates/sor-mod" }
+
+[lints]
+workspace = true

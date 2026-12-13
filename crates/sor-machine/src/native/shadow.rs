@@ -1,0 +1,542 @@
+//! Shadows (`System::Shadows`): planar shadows (below) and blob shadows
+//! ([`panel`]).
+//!
+//! Planar shadows: `classSHADOW::shadowplanner_draw` (0x3bfd60) draws every
+//! planar shadow work (`SHADOW_MODEL_WORK::type` 2) of the frame into one
+//! packet. On the PS2 it
+//!
+//! 1. fills a scratch buffer (FBP 0x78) from the frame's alpha tags through
+//!    a CLUT: green bit `4 + k` is cleared where the tag is `0xf8 + k` (the
+//!    ground that receives group `k`'s shadow);
+//! 2. draws each caster model's shadow parts (`MOD_PARTS_TBL::flag` bit 1,
+//!    drawn this frame) with the VU1 model[0] program and the scene camera
+//!    times `Vu0_make_matrix_shadow(plane, -light_dir)`, writing 0 into
+//!    green bit `k` only (`FBMSK`), or bits `k` and `4 + k` when the work's
+//!    attr bit 1 is clear (falls on everything); attr bit 0 turns on the
+//!    depth test, cut-out parts (`MOD_PARTS_TBL::attr` bit 1) the alpha test
+//!    at 0x20;
+//! 3. moves green into alpha with 16-bit copies, then multiplies the frame's
+//!    colour by a CLUT of that byte: `(128 - alpha) / 128` where some `k` has
+//!    both bits clear, 1 elsewhere.
+//!
+//! The native item carries the casters (meshes, joints, flattening matrix,
+//! group) and the darkness; the backend builds the same mask at full
+//! resolution and does the one multiply. The whole packet (from its first
+//! tag to the end tag the function leaves the packet pointer after) is
+//! claimed: its scratch passes and the casters' `call`s into the model
+//! parts' chains go with it.
+
+use std::ops::Range;
+
+use sor_native::items::*;
+use sor_sim::guest::Guest;
+
+use super::model::{mat4, mesh_key, part_env, PART_STRIDE, SCENE_WC, SCENE_WS, WB_ID};
+use super::{Built, MeshKind, MeshSource, Seen};
+
+pub(super) const PLANNER_DRAW: u32 = 0x3bfd60;
+/// Next free quadword of the packet buffer.
+const PACKET_BUFFER_PTR: u32 = 0x4ecd3c;
+
+// classSHADOW
+const MODEL_NUM: u32 = 0x2000;
+const WORK_SIZE: u32 = 0x40;
+// SHADOW_MODEL_WORK
+const W_TYPE: u32 = 0x0;
+const W_MOD: u32 = 0x4;
+const W_MOD2: u32 = 0x8;
+const W_DIR: u32 = 0x10;
+const W_POS: u32 = 0x20;
+const W_ATTR: u32 = 0x30;
+const W_ID: u32 = 0x32;
+const W_ALPHA: u32 = 0x33;
+// classMODEL
+const MODEL_PARTS_HEAD: u32 = 0x78;
+const MODEL_PARTS_WORK: u32 = 0x7c;
+const MODEL_WNMAT: u32 = 0x164;
+// MOD_PARTS_HEAD / MOD_PARTS_TBL
+const HEAD_TBL: u32 = 0x10;
+const TBL_SIZE: u32 = 0x50;
+const TBL_FLAG: u32 = 0x18;
+const TBL_ATTR: u32 = 0x1c;
+
+/// Where the packet will start: the aligned packet pointer before the call.
+pub(super) fn packet_start(g: &mut dyn Guest) -> u64 {
+    ((g.read_u32(PACKET_BUFFER_PTR).wrapping_add(15)) & !15) as u64
+}
+
+/// `Vu0_make_matrix_shadow(m, plane, light_dir)` (0x132ec0): projects a
+/// point onto `plane` (a, b, c, d) along `light_dir`. Columns first, as the
+/// VU multiplies.
+pub fn flatten_matrix(plane: [f32; 4], light_dir: [f32; 3]) -> Mat4 {
+    let dot = plane[0] * light_dir[0] + plane[1] * light_dir[1] + plane[2] * light_dir[2];
+    let k = 1.0 / dot;
+    let l = [light_dir[0] * k, light_dir[1] * k, light_dir[2] * k];
+    let mut m = [[0.0f32; 4]; 4];
+    for (c, col) in m.iter_mut().enumerate() {
+        for r in 0..3 {
+            col[r] = if c == r { 1.0 } else { 0.0 } - l[r] * plane[c];
+        }
+    }
+    m[3][3] = 1.0;
+    m
+}
+
+/// `a * b` for column-first matrices (`sceVu0MulMatrix(out, a, b)`).
+pub fn mul(a: &Mat4, b: &Mat4) -> Mat4 {
+    let mut o = [[0.0f32; 4]; 4];
+    for c in 0..4 {
+        for r in 0..4 {
+            o[c][r] = (0..4).map(|k| a[k][r] * b[c][k]).sum();
+        }
+    }
+    o
+}
+
+fn vec4(g: &mut dyn Guest, at: u32) -> [f32; 4] {
+    [0, 4, 8, 12].map(|o| f32::from_bits(g.read_u32(at + o)))
+}
+
+/// `classSHADOW::shadowplanner_draw(this)` at 0x3bfd60, after it ran.
+/// `int` ends with [`packet_start`].
+pub(super) fn planner(g: &mut dyn Guest, int: &[u64], _seen: &Seen) -> Option<Built> {
+    let this = *int.first()? as u32;
+    let top = (*int.last()? as u32) & 0x0fff_ffff;
+    let end = g.read_u32(PACKET_BUFFER_PTR) & 0x0fff_ffff;
+    if top == 0 || end <= top || end - top > 0x10_0000 {
+        return None;
+    }
+    let wb = g.read_u8(WB_ID) as u32 & 1;
+    let scene_wc = mat4(g, SCENE_WC);
+    let scene_ws = mat4(g, SCENE_WS);
+    let mut casters = Vec::new();
+    let mut meshes = Vec::new();
+    let mut claims: Vec<Range<u32>> = vec![top..end];
+    let mut darkness = 64u8;
+    let n = g.read_u32(this + MODEL_NUM).min(128);
+    for i in 0..n {
+        let work = this + i * WORK_SIZE;
+        if g.read_u32(work + W_TYPE) != 2 {
+            continue;
+        }
+        let model = g.read_u32(work + W_MOD);
+        let model2 = g.read_u32(work + W_MOD2);
+        darkness = g.read_u8(work + W_ALPHA);
+        if model == 0 {
+            continue;
+        }
+        let attr = g.read_u16(work + W_ATTR);
+        let group = g.read_u8(work + W_ID);
+        if group > 3 {
+            continue;
+        }
+        let plane = vec4(g, work + W_POS);
+        let dir = vec4(g, work + W_DIR);
+        let flatten = flatten_matrix(plane, [-dir[0], -dir[1], -dir[2]]);
+        let camera = Camera {
+            wc: mul(&scene_wc, &flatten),
+            ws: mul(&scene_ws, &flatten),
+            offset: [0.0; 2],
+            fog_scale: 0.0,
+        };
+        // The joints the packet sends: the second model's when there is one.
+        let jm = if model2 != 0 { model2 } else { model };
+        let jhead = g.read_u32(jm + MODEL_PARTS_HEAD);
+        let wnmat = g.read_u32(jm + MODEL_WNMAT);
+        if jhead == 0 || wnmat == 0 {
+            continue;
+        }
+        let jnt = g.read_u16(jhead + 2) as u32;
+        let joints: Vec<Mat4> = (0..jnt.min(64)).map(|j| mat4(g, wnmat + j * 64)).collect();
+        let head = g.read_u32(model + MODEL_PARTS_HEAD);
+        let parts = g.read_u32(model + MODEL_PARTS_WORK);
+        if head == 0 || parts == 0 {
+            continue;
+        }
+        let num = g.read_u16(head) as u32;
+        let parts_num = g.read_u16(model + 0x68) as u32;
+        let tag_end = g.read_u32(model + 0x14c) & 0x0fff_ffff;
+        if std::env::var_os("SOR_SHADOW_DEBUG").is_some() {
+            eprintln!(
+                "shadow work {i}: model {model:#x} model2 {model2:#x} attr {attr:#x} id {group} alpha {darkness} parts {num} jnt {jnt} plane {plane:?} dir {dir:?}"
+            );
+            for k in 0..num.min(64) {
+                let tbl = head + HEAD_TBL + k * TBL_SIZE;
+                let part = parts + k * PART_STRIDE;
+                eprintln!(
+                    "  part {k}: tflag {:#x} tattr {:#x} pattr {:#x} vu {} groups {}",
+                    g.read_u8(tbl + TBL_FLAG),
+                    g.read_u32(tbl + TBL_ATTR),
+                    g.read_u32(part + 4),
+                    g.read_u8(part + 2),
+                    g.read_u8(part + 1)
+                );
+            }
+        }
+        for k in 0..num.min(256) {
+            let tbl = head + HEAD_TBL + k * TBL_SIZE;
+            let part = parts + k * PART_STRIDE;
+            if g.read_u8(tbl + TBL_FLAG) & 2 == 0 || g.read_u32(part + 4) & 0x300_0000 == 0 {
+                continue;
+            }
+            let nuki = g.read_u32(tbl + TBL_ATTR) & 2 != 0;
+            // Shadow-only parts (not drawn this frame): the pass `call`s
+            // their chains, which nothing else draws, so they are claimed
+            // with it (and their textures reach the renderer).
+            if g.read_u32(part + 4) & 0x800_0000 != 0 {
+                let start = g.read_u32(part + 0x40 + wb * 4) & 0x0fff_ffff;
+                let stop = if k + 1 < parts_num {
+                    g.read_u32(part + PART_STRIDE + 0x40 + wb * 4) & 0x0fff_ffff
+                } else {
+                    tag_end
+                };
+                if start != 0 && stop > start && stop - start < 0x10_0000 {
+                    claims.push(start..stop);
+                }
+            }
+            let env = part_env(g, part);
+            let groups = g.read_u8(part + 1) as u32;
+            let env_tbl = g.read_u32(part + 0xc);
+            let group_tbl = g.read_u32(part + 0x14);
+            let me0 = g.read_u32(part + 0xe0);
+            for gi in 0..groups {
+                let gtbl = g.read_u32(group_tbl + gi * 8 + wb * 4);
+                if gtbl == 0 || g.read_u16(gtbl) == 0 {
+                    continue;
+                }
+                let genv = if env_tbl != 0 { g.read_u32(env_tbl + gi * 4) } else { 0 };
+                let tex0 = if genv != 0 { g.read_u64(genv + 0x10) } else { 0 };
+                let tme = (env.prim >> 4) & 1 != 0;
+                let material = Material {
+                    texture: (nuki && tme && genv != 0).then_some(TexRef::Gs { tex0, texa: 0 }),
+                    filter: Filter::Nearest,
+                    tfx: match (tex0 >> 35) & 3 {
+                        0 => TexFunc::Modulate,
+                        1 => TexFunc::Decal,
+                        2 => TexFunc::Highlight,
+                        _ => TexFunc::Highlight2,
+                    },
+                    tcc: (tex0 >> 34) & 1 != 0,
+                    blend: Blend::Opaque,
+                    depth_test: if attr & 1 != 0 { DepthTest::GreaterEqual } else { DepthTest::Always },
+                    depth_write: false,
+                    alpha_ref: nuki.then_some(0x20),
+                    fog: None,
+                    repeat: true,
+                    alpha_fail: false,
+                };
+                let mesh = mesh_key(g, gtbl);
+                meshes.push(MeshSource { key: mesh, group: gtbl, kind: MeshKind::Model });
+                casters.push(ShadowCaster {
+                    draw: ModelDraw {
+                        // Its own history slot: not the part's normal draw.
+                        part: PartKey { instance: model ^ 0x8000_0000, part: k << 8 | gi },
+                        mesh,
+                        program: ModelProgram::Base,
+                        joints: joints.clone(),
+                        camera,
+                        lights: ModelLights::default(),
+                        alpha: me0 as u8,
+                        material,
+                        target: TargetKey { fbp: 0, fbw: 8, psm: 0, zbuf: None },
+                    },
+                    flatten,
+                    group,
+                    everywhere: attr & 2 == 0,
+                });
+            }
+        }
+    }
+    claims.sort_by_key(|r| r.start);
+    Some(Built {
+        item: Item::Shadows(PlanarShadows {
+            casters,
+            darkness,
+            target: TargetKey { fbp: 0, fbw: 8, psm: 0, zbuf: None },
+        }),
+        claims,
+        meshes,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flatten_puts_points_on_the_plane_along_the_light() {
+        // Ground y = 0 (plane 0,1,0,0), light straight down and slanted.
+        for dir in [[0.0, -1.0, 0.0], [0.5, -1.0, 0.25]] {
+            let m = flatten_matrix([0.0, 1.0, 0.0, 0.0], dir);
+            let p = [3.0f32, 5.0, -2.0, 1.0];
+            let o: Vec<f32> = (0..4).map(|r| (0..4).map(|c| m[c][r] * p[c]).sum()).collect();
+            assert!(o[1].abs() < 1e-5, "on the plane: {o:?}");
+            // Moved along the light: o = p - t * dir.
+            let t = (p[0] - o[0]) / dir[0].max(1e-9);
+            if dir[0] != 0.0 {
+                assert!((p[2] - t * dir[2] - o[2]).abs() < 1e-4);
+            } else {
+                assert_eq!((o[0], o[2]), (p[0], p[2]));
+            }
+            assert_eq!(o[3], 1.0);
+        }
+    }
+
+    #[test]
+    fn mul_is_column_first() {
+        let t: Mat4 = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [5.0, 6.0, 7.0, 1.0]];
+        let s: Mat4 = [[2.0, 0.0, 0.0, 0.0], [0.0, 2.0, 0.0, 0.0], [0.0, 0.0, 2.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        // Scale then translate.
+        let m = mul(&t, &s);
+        assert_eq!(m[0][0], 2.0);
+        assert_eq!(m[3], [5.0, 6.0, 7.0, 1.0]);
+    }
+}
+
+/// `classSHADOW::shadowpanel_draw(this)` (0x3c5dd0, a hand port in
+/// sor-sim): blob shadows.
+pub(super) const PANEL_DRAW: u32 = 0x3c5dd0;
+
+/// Blob shadows: `shadowpanel_draw` builds one GIF packet on the EE (a
+/// textured, Gouraud-alpha quad along each bone, flattened onto the ground
+/// and projected by the scene camera) and queues it with `DRAW_ENTRY`. The
+/// item is that packet's triangles as they are, so they land where the GS
+/// would put them; the packet is claimed whole (first tag to the end tag).
+pub(super) fn panel(g: &mut dyn Guest, int: &[u64], _seen: &Seen) -> Option<Built> {
+    let top = (*int.last()? as u32) & 0x0fff_ffff;
+    let end = g.read_u32(PACKET_BUFFER_PTR) & 0x0fff_ffff;
+    if top == 0 || end <= top + 0x20 || end - top > 0x10_0000 {
+        return None;
+    }
+    // The DMA tag (cnt) with the VIF DIRECT in its upper half; the end tag
+    // is the last quadword.
+    let tag = g.read_u32(top);
+    if tag >> 28 != 1 || g.read_u32(top + 12) >> 24 != 0x50 {
+        return None;
+    }
+    let gif = decode_gif(g, top + 16, end - 16)?;
+    if gif.tris.is_empty() {
+        return None;
+    }
+    // The state the port sets: alpha blend (Cs - Cd) * As + Cd, Z test
+    // GEQUAL with the alpha test always failing into FB_ONLY (colour, no
+    // depth), frame 0 with its alpha masked.
+    let frame = gif.frame?;
+    if gif.test != Some(0x51001) || frame & 0x3fff_ffff != 0x0008_0000 || frame >> 32 != 0xff00_0000 {
+        return None;
+    }
+    let tex0 = gif.tex0?;
+    let (tw, th) = (1u32 << ((tex0 >> 26) & 0xf), 1u32 << ((tex0 >> 30) & 0xf));
+    let verts = gif
+        .tris
+        .iter()
+        .map(|v| sor_native::fx::FxVertex {
+            xy: [v.xy[0] as f32 / 16.0, v.xy[1] as f32 / 16.0],
+            z: v.z as f32,
+            q: v.q,
+            st: if v.fst {
+                [v.st[0], v.st[1]]
+            } else {
+                [v.st[0] / v.q * tw as f32, v.st[1] / v.q * th as f32]
+            },
+            rgba: v.rgba,
+            fog: 255.0,
+        })
+        .collect();
+    let material = Material {
+        texture: Some(TexRef::Gs { tex0, texa: 0 }),
+        filter: Filter::Linear,
+        tfx: match (tex0 >> 35) & 3 {
+            0 => TexFunc::Modulate,
+            1 => TexFunc::Decal,
+            2 => TexFunc::Highlight,
+            _ => TexFunc::Highlight2,
+        },
+        tcc: (tex0 >> 34) & 1 != 0,
+        blend: Blend::Alpha,
+        depth_test: DepthTest::GreaterEqual,
+        depth_write: false,
+        alpha_ref: None,
+        fog: None,
+        repeat: false,
+        alpha_fail: false,
+    };
+    let draw = sor_native::fx::FxDraw::Screen(sor_native::fx::ScreenDraw {
+        camera: Camera { wc: mat4(g, SCENE_WC), ws: mat4(g, SCENE_WS), offset: [0.0; 2], fog_scale: 0.0 },
+        material,
+        gs_alpha: gif.alpha,
+        color_only: true,
+        alpha_rgb_only: None,
+        depth_on_pass: None,
+        verts,
+    });
+    Some(Built {
+        item: Item::Fx(sor_native::fx::FxSet {
+            instance: *int.first()? as u32,
+            draws: vec![draw],
+            target: TargetKey { fbp: 0, fbw: 8, psm: 0, zbuf: None },
+        }),
+        claims: vec![top..end],
+        meshes: Vec::new(),
+    })
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct GifVertex {
+    xy: [u16; 2],
+    z: u32,
+    q: f32,
+    /// S, T (times Q), or U, V in texels when `fst`.
+    st: [f32; 2],
+    fst: bool,
+    rgba: [u8; 4],
+}
+
+/// Context 1 state as the triangles of a GIF stream were drawn, and the
+/// triangles.
+#[derive(Debug, Default)]
+struct Gif {
+    tex0: Option<u64>,
+    alpha: Option<u64>,
+    test: Option<u64>,
+    frame: Option<u64>,
+    tris: Vec<GifVertex>,
+}
+
+/// TEX0, ALPHA, TEST, FRAME.
+type GsState = [Option<u64>; 4];
+
+/// Decodes the GIF tags in `[at, end)`: A+D register writes and REGLIST
+/// vertices, triangles, strips and fans only. `None` for anything else
+/// (images, other primitives, context 2), so the packet stays on the GS.
+fn decode_gif(g: &mut dyn Guest, mut at: u32, end: u32) -> Option<Gif> {
+    let mut out = Gif::default();
+    let mut now: GsState = [None; 4];
+    let mut drawn: Option<GsState> = None;
+    let mut prim = 0u64;
+    let mut cur = GifVertex::default();
+    let mut q = 1.0f32;
+    let mut queue: Vec<GifVertex> = Vec::with_capacity(3);
+    let mut fan_first: Option<GifVertex> = None;
+    let mut guard = 0u32;
+    let write = |out: &mut Gif, now: &mut GsState, drawn: &mut Option<GsState>, prim: &mut u64, reg: u64, data: u64, cur: &mut GifVertex, q: &mut f32, queue: &mut Vec<GifVertex>, fan_first: &mut Option<GifVertex>| -> Option<()> {
+        match reg {
+            0x00 => {
+                *prim = data;
+                queue.clear();
+                *fan_first = None;
+                if data & 0x200 != 0 || !matches!(data & 7, 3..=5) {
+                    return None;
+                }
+            }
+            0x01 => {
+                cur.rgba = (data as u32).to_le_bytes();
+                *q = f32::from_bits((data >> 32) as u32);
+            }
+            0x02 => cur.st = [f32::from_bits(data as u32), f32::from_bits((data >> 32) as u32)],
+            0x03 => cur.st = [(data & 0x3fff) as f32 / 16.0, ((data >> 16) & 0x3fff) as f32 / 16.0],
+            0x04 | 0x05 | 0x0c | 0x0d => {
+                cur.xy = [data as u16, (data >> 16) as u16];
+                cur.z = if matches!(reg, 0x04 | 0x0c) { (data >> 32) as u32 & 0xff_ffff } else { (data >> 32) as u32 };
+                cur.q = *q;
+                cur.fst = *prim & 0x100 != 0;
+                let kick = matches!(reg, 0x04 | 0x05);
+                // One state for every triangle, or the packet stays on the GS.
+                if kick {
+                    match drawn {
+                        None => *drawn = Some(*now),
+                        Some(d) if *d != *now => return None,
+                        _ => {}
+                    }
+                }
+                let v = *cur;
+                match *prim & 7 {
+                    5 => {
+                        if fan_first.is_none() {
+                            *fan_first = Some(v);
+                        } else {
+                            queue.push(v);
+                            if queue.len() > 2 {
+                                queue.remove(0);
+                            }
+                            if kick && queue.len() == 2 {
+                                out.tris.extend([fan_first.unwrap(), queue[0], queue[1]]);
+                            }
+                        }
+                    }
+                    p => {
+                        queue.push(v);
+                        if queue.len() > 3 {
+                            queue.remove(0);
+                        }
+                        if kick && queue.len() == 3 {
+                            out.tris.extend_from_slice(queue);
+                            if p == 3 {
+                                queue.clear();
+                            }
+                        }
+                    }
+                }
+            }
+            0x06 => now[0] = Some(data),
+            0x42 => now[1] = Some(data),
+            0x47 => now[2] = Some(data),
+            0x4c => now[3] = Some(data),
+            // Context 2, and registers that would change what is drawn in
+            // ways the item does not carry.
+            0x07 | 0x0f | 0x43 | 0x48 | 0x4d | 0x4e | 0x50..=0x54 => return None,
+            _ => {}
+        }
+        Some(())
+    };
+    while at < end {
+        guard += 1;
+        if guard > 0x1_0000 {
+            return None;
+        }
+        let lo = g.read_u64(at);
+        let regs = g.read_u64(at + 8);
+        at += 16;
+        let nloop = (lo & 0x7fff) as u32;
+        let nreg = match (lo >> 60) as u32 {
+            0 => 16,
+            n => n,
+        };
+        if lo >> 46 & 1 != 0 {
+            write(&mut out, &mut now, &mut drawn, &mut prim, 0, (lo >> 47) & 0x7ff, &mut cur, &mut q, &mut queue, &mut fan_first)?;
+        }
+        match (lo >> 58) & 3 {
+            0 => {
+                // Packed A+D only.
+                if regs & 0xf != 0xe || nreg != 1 {
+                    return None;
+                }
+                for _ in 0..nloop {
+                    if at >= end {
+                        return None;
+                    }
+                    let (d, hi) = (g.read_u64(at), g.read_u64(at + 8));
+                    at += 16;
+                    write(&mut out, &mut now, &mut drawn, &mut prim, hi & 0xff, d, &mut cur, &mut q, &mut queue, &mut fan_first)?;
+                }
+            }
+            1 => {
+                let n = nloop * nreg;
+                for i in 0..n {
+                    let r = (regs >> (4 * (i % nreg))) & 0xf;
+                    let d = g.read_u64(at + i * 8);
+                    if r == 0xe {
+                        return None;
+                    }
+                    if r != 0xf {
+                        write(&mut out, &mut now, &mut drawn, &mut prim, r, d, &mut cur, &mut q, &mut queue, &mut fan_first)?;
+                    }
+                }
+                at += (n * 8 + 15) & !15;
+            }
+            _ => return None,
+        }
+    }
+    let [tex0, alpha, test, frame] = drawn.unwrap_or([None; 4]);
+    Some(Gif { tex0, alpha, test, frame, ..out })
+}

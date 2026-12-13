@@ -1,0 +1,19 @@
+[package]
+name = "gladiators-blessing"
+version = "1.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+sor-mod-api = { path = "../../sor-mod-api" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"
+
+[workspace]

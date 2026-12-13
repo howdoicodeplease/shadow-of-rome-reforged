@@ -1,0 +1,25 @@
+# Sample mod for Shadow of Rome: Reforged.
+[mod]
+id = "gladiators-blessing"
+name = "Gladiator's Blessing"
+version = "1.0.0"
+author = "Reforged sample"
+description = "Keeps the player's health topped up (infinite health by default)."
+gameplay = true
+api = 1
+
+[script]
+wasm = "gladiators_blessing.wasm"
+
+[[hook]]
+function = "classTASK::manager"
+after = "after_tick"
+
+[config]
+enabled = true
+# Lowest the player's health can go, as a share of the maximum (100 = cannot be hurt).
+health_floor_percent = 100
+# Keep the stamina bar full too.
+endless_stamina = false
+# For mod authors: write the health to the log every N ticks (0 = off).
+log_every_ticks = 0

@@ -1,0 +1,14 @@
+[package]
+name = "sor-types"
+description = "Original data types of the game, generated from its DWARF debug data by tools/dwarf2rs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+sor-ps2 = { workspace = true }
+
+[lints]
+workspace = true

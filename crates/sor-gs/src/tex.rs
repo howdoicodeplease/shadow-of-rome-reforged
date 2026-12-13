@@ -1,0 +1,360 @@
+//! Texture decoding from local memory to RGBA8.
+
+use crate::mem::LocalMemory;
+use crate::regs::{psm, Tex0, Texa};
+
+/// A decoded texture. Alpha is kept raw (0..=255, 0x80 = opaque on the GS).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Texture {
+    /// Unique for this content: backends cache GPU copies by it.
+    pub id: u64,
+    pub width: u32,
+    pub height: u32,
+    /// `width * height` RGBA8 texels, row-major, as `u32` little-endian
+    /// (R in the low byte).
+    pub texels: Vec<u32>,
+    pub tex0: Tex0,
+}
+
+/// A texture as a draw sees it, decoded on first use.
+///
+/// Backends that sample a GPU frame buffer at the texture's address never
+/// need the texels (the post-process chain reads its buffers like this
+/// a dozen times a frame), so the CPU decode waits for [`TexRef::get`].
+/// The GS decodes it itself before any upload changes the pages it covers,
+/// so `get` always sees the memory the draw saw.
+pub struct TexRef {
+    pub tex0: Tex0,
+    pub width: u32,
+    pub height: u32,
+    texa: Texa,
+    palette: Option<Box<[u32; 256]>>,
+    /// Pages the texture reads.
+    pub(crate) pages: Vec<usize>,
+    /// The GS's `lazy` list epoch this is on (see `Gs::detach_textures`).
+    pub(crate) listed: std::sync::atomic::AtomicU64,
+    cell: std::sync::OnceLock<std::sync::Arc<Texture>>,
+}
+
+impl TexRef {
+    pub(crate) fn new(tex0: Tex0, texa: Texa, palette: Option<[u32; 256]>, pages: Vec<usize>) -> Self {
+        Self {
+            tex0,
+            width: tex0.width(),
+            height: tex0.height(),
+            texa,
+            palette: palette.map(Box::new),
+            pages,
+            listed: std::sync::atomic::AtomicU64::new(u64::MAX),
+            cell: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// A texture that is already decoded (tests and tools).
+    pub fn decoded(t: Texture) -> Self {
+        let cell = std::sync::OnceLock::new();
+        let _ = cell.set(std::sync::Arc::new(t.clone()));
+        Self {
+            tex0: t.tex0,
+            width: t.width,
+            height: t.height,
+            texa: Texa(0),
+            palette: None,
+            pages: Vec::new(),
+            listed: std::sync::atomic::AtomicU64::new(u64::MAX),
+            cell,
+        }
+    }
+
+    /// The texels, decoding them from `mem` (the GS's memory as it is now)
+    /// the first time.
+    pub fn get(&self, mem: &LocalMemory) -> &Texture {
+        self.cell.get_or_init(|| {
+            // The game uploads the same texels again every frame (GS memory
+            // is small): a texture whose memory bytes were decoded before
+            // is taken from the cache instead of decoded again.
+            let key = (self.width * self.height >= DECODE_CACHE_MIN_TEXELS).then(|| self.raw_key(mem));
+            if let Some(t) = key.and_then(decode_cache_get) {
+                return t;
+            }
+            let mut t = decode(mem, self.tex0, self.texa, self.palette.as_deref(), 0);
+            t.id = content_hash(&t);
+            let t = std::sync::Arc::new(t);
+            if let Some(k) = key {
+                decode_cache_put(k, &t);
+            }
+            t
+        })
+    }
+
+    /// Everything the decode reads: TEX0, TEXA, the palette and the bytes
+    /// of every page the texture covers (through each page's remembered
+    /// content hash, [`LocalMemory::page_hash`]).
+    fn raw_key(&self, mem: &LocalMemory) -> (u64, u64) {
+        let mut a: u64 = 0x9e37_79b9_7f4a_7c15 ^ self.tex0.0;
+        let mut b: u64 = 0xc2b2_ae3d_27d4_eb4f ^ self.texa.0;
+        let mut mix = |w: u64| {
+            a = (a ^ w).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(31);
+            b = (b.rotate_left(17) ^ w).wrapping_mul(0xff51_afd7_ed55_8ccd);
+        };
+        if let Some(p) = &self.palette {
+            for c in p.chunks(2) {
+                mix(u64::from(c[0]) | u64::from(c[1]) << 32);
+            }
+        }
+        for &page in &self.pages {
+            let (pa, pb) = mem.page_hash(page);
+            mix(page as u64);
+            mix(pa);
+            mix(pb);
+        }
+        (a, b)
+    }
+
+    pub fn is_decoded(&self) -> bool {
+        self.cell.get().is_some()
+    }
+}
+
+impl std::fmt::Debug for TexRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TexRef")
+            .field("tex0", &self.tex0)
+            .field("decoded", &self.is_decoded())
+            .finish()
+    }
+}
+
+impl PartialEq for TexRef {
+    fn eq(&self, o: &Self) -> bool {
+        std::ptr::eq(self, o) || (self.tex0 == o.tex0 && self.cell.get() == o.cell.get() && self.is_decoded())
+    }
+}
+
+/// Textures smaller than this are decoded every time (hashing their pages
+/// costs about as much).
+const DECODE_CACHE_MIN_TEXELS: u32 = 64 * 64;
+/// Decoded bytes the cache keeps in each of its two generations.
+const DECODE_CACHE_BYTES: usize = 192 << 20;
+
+/// Decoded textures by [`TexRef::raw_key`], shared by every GS model and
+/// renderer thread. Two generations: entries used since the newer one was
+/// started stay, the rest go when it fills up.
+#[derive(Default)]
+struct DecodeCache {
+    new: std::collections::HashMap<(u64, u64), std::sync::Arc<Texture>>,
+    old: std::collections::HashMap<(u64, u64), std::sync::Arc<Texture>>,
+    new_bytes: usize,
+}
+
+static DECODE_CACHE: std::sync::Mutex<Option<DecodeCache>> = std::sync::Mutex::new(None);
+
+fn decode_cache_get(k: (u64, u64)) -> Option<std::sync::Arc<Texture>> {
+    let mut g = DECODE_CACHE.lock().ok()?;
+    let c = g.as_mut()?;
+    if let Some(t) = c.new.get(&k) {
+        return Some(t.clone());
+    }
+    let t = c.old.remove(&k)?;
+    c.new_bytes += t.texels.len() * 4;
+    c.new.insert(k, t.clone());
+    Some(t)
+}
+
+fn decode_cache_put(k: (u64, u64), t: &std::sync::Arc<Texture>) {
+    let Ok(mut g) = DECODE_CACHE.lock() else { return };
+    let c = g.get_or_insert_with(DecodeCache::default);
+    if c.new_bytes > DECODE_CACHE_BYTES {
+        c.old = std::mem::take(&mut c.new);
+        c.new_bytes = 0;
+    }
+    c.new_bytes += t.texels.len() * 4;
+    c.new.insert(k, t.clone());
+}
+
+/// Texture ids: a hash of size and texels, so identical re-uploads share
+/// one GPU copy.
+pub fn content_hash(t: &Texture) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (u64::from(t.width) << 32 | u64::from(t.height));
+    for pair in t.texels.chunks(2) {
+        let v = u64::from(pair[0]) | u64::from(*pair.get(1).unwrap_or(&0)) << 32;
+        h = (h ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29);
+    }
+    h
+}
+
+/// Expands a 16-bit RGBA5551 value using `TEXA`.
+pub fn expand16(v: u32, texa: Texa) -> u32 {
+    let r = (v & 0x1f) << 3;
+    let g = ((v >> 5) & 0x1f) << 3;
+    let b = ((v >> 10) & 0x1f) << 3;
+    let a = if v & 0x8000 != 0 {
+        texa.ta1()
+    } else if texa.aem() && (v & 0x7fff) == 0 {
+        0
+    } else {
+        texa.ta0()
+    };
+    r | (g << 8) | (b << 16) | (a << 24)
+}
+
+/// Expands a 24-bit colour using `TEXA`.
+pub fn expand24(v: u32, texa: Texa) -> u32 {
+    let rgb = v & 0x00ff_ffff;
+    let a = if texa.aem() && rgb == 0 {
+        0
+    } else {
+        texa.ta0()
+    };
+    rgb | (a << 24)
+}
+
+/// Converts a raw frame-buffer pixel of format `p` to RGBA8 (raw alpha).
+pub fn fb_to_rgba(p: u8, v: u32) -> u32 {
+    match p {
+        psm::CT32 => v,
+        psm::CT24 => (v & 0x00ff_ffff) | 0x8000_0000,
+        psm::CT16 | psm::CT16S => expand16(v, Texa(0x80u64 << 32)),
+        _ => v,
+    }
+}
+
+/// Decodes a texture. `clut` is the palette in raw CLUT-buffer values
+/// (32-bit for `CPSM = CT32`, 16-bit otherwise), required for palettized
+/// formats.
+pub fn decode(
+    mem: &LocalMemory,
+    tex0: Tex0,
+    texa: Texa,
+    clut: Option<&[u32; 256]>,
+    id: u64,
+) -> Texture {
+    let w = tex0.width();
+    let h = tex0.height();
+    let (bp, bw, p) = (tex0.tbp0(), tex0.tbw().max(1), tex0.psm());
+    let mut texels = vec![0u32; (w * h) as usize];
+    let pal: [u32; 256] = if let Some(c) = clut {
+        let mut out = [0u32; 256];
+        for (o, &v) in out.iter_mut().zip(c.iter()) {
+            *o = if tex0.cpsm() == psm::CT32 {
+                v
+            } else {
+                expand16(v, texa)
+            };
+        }
+        out
+    } else {
+        [0; 256]
+    };
+    for y in 0..h {
+        for x in 0..w {
+            let raw = mem.read_pixel(p, bp, bw, x % 2048, y % 2048);
+            let c = match p {
+                psm::CT32 => raw,
+                psm::CT24 => expand24(raw, texa),
+                psm::CT16 | psm::CT16S => expand16(raw, texa),
+                psm::T8 | psm::T8H => pal[(raw & 0xff) as usize],
+                psm::T4 | psm::T4HL | psm::T4HH => pal[(raw & 0xf) as usize],
+                psm::Z32 => raw,
+                psm::Z24 => raw | 0x8000_0000,
+                psm::Z16 | psm::Z16S => expand16(raw, texa),
+                _ => raw,
+            };
+            texels[(y * w + x) as usize] = c;
+        }
+    }
+    Texture {
+        id,
+        width: w,
+        height: h,
+        texels,
+        tex0,
+    }
+}
+
+/// A replacement for a decoded texture (a mod's texture pack), any size.
+/// It is drawn in place of the original over the same texture
+/// coordinates, so a copy `k` times larger in each direction adds detail.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Replacement {
+    /// Cache id for the GPU copy (distinct from the original's id).
+    pub id: u64,
+    pub width: u32,
+    pub height: u32,
+    /// RGBA8 texels as in [`Texture::texels`] (alpha in the GS range,
+    /// 0x80 = opaque).
+    pub texels: Vec<u32>,
+    /// Material maps from the pack, for renderers that use them (the native
+    /// renderer's PBR and parallax): found next to the colour file as
+    /// `<id>_normal.png`, `_roughness`, `_metal`, `_ao`, `_height`. The GS
+    /// path draws colour only.
+    pub maps: Vec<MaterialMap>,
+}
+
+/// One material map of a [`Replacement`], RGBA8 as stored in the PNG
+/// (no alpha conversion).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MaterialMap {
+    /// `normal`, `roughness`, `metal`, `ao` or `height`.
+    pub kind: &'static str,
+    pub width: u32,
+    pub height: u32,
+    pub texels: Vec<u32>,
+}
+
+/// Looks up replacements for textures by their content id
+/// ([`Texture::id`]). Implemented by the mod loader; used by the GS
+/// renderer now and by the native renderer's texture cache later, so both
+/// draw the same packs.
+pub trait TextureReplacer: Send {
+    /// The replacement for `t`, if any. Called for every textured draw,
+    /// so it must be cheap when there is none (one map lookup).
+    fn replace(&mut self, t: &Texture) -> Option<std::sync::Arc<Replacement>>;
+}
+
+/// One piece of a full-screen picture (see [`WideArt`]): a draw's texture,
+/// the screen rectangle it covers and the texel rectangle it reads.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ArtStrip {
+    /// [`Texture::id`] (the texture-pack id).
+    pub id: u64,
+    pub tex_w: u32,
+    pub tex_h: u32,
+    /// Screen box `x0, y0, x1, y1` in frame-buffer pixels.
+    pub rect: [f32; 4],
+    /// Texel box `u0, v0, u1, v1` it reads.
+    pub uv: [f32; 4],
+}
+
+/// A full-screen picture the game draws at 4:3 (title, menus, briefings):
+/// the screen size and its pieces in drawing order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ArtScreen {
+    pub width: u32,
+    pub height: u32,
+    pub strips: Vec<ArtStrip>,
+}
+
+impl ArtScreen {
+    /// Stable id of the picture: its textures and where they go.
+    pub fn key(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (u64::from(self.width) << 32 | u64::from(self.height));
+        let mut mix = |v: u64| h = (h ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29);
+        for s in &self.strips {
+            mix(s.id);
+            for r in s.rect.iter().chain(&s.uv) {
+                mix(r.round() as i64 as u64);
+            }
+        }
+        h
+    }
+}
+
+/// Wide versions of full-screen 4:3 pictures (see `sor_mod::wideart`).
+pub trait WideArt: Send {
+    /// One replacement per strip of `screen` (`textures` in the same
+    /// order), made from a picture of `aspect` (width / height) if there is
+    /// one. Called every frame such a picture shows, so it must be cheap
+    /// after the first call for a screen.
+    fn pieces(&mut self, screen: &ArtScreen, textures: &[&Texture], aspect: f32) -> Option<Vec<std::sync::Arc<Replacement>>>;
+}

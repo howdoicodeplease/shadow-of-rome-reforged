@@ -1,0 +1,25 @@
+[package]
+name = "rhi-vk"
+description = "Vulkan backend for the native renderer (ash): device, resources, pipelines, frames in flight, and a device shared with wgpu during the move off the GS path."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# Not `[lints] workspace = true`: this crate is one of the few allowed to use
+# `unsafe` (Vulkan calls). Every unsafe block says why it is sound.
+
+[dependencies]
+ash = "0.38"
+gpu-allocator = { version = "0.28", default-features = false, features = ["std", "vulkan"] }
+naga = { version = "31", features = ["wgsl-in", "spv-out"] }
+log = "0.4"
+wgpu = { version = "31", optional = true }
+
+[features]
+# Open one Vulkan device shared with wgpu (the GS-path renderer), so both
+# draw into the same images while systems move over.
+wgpu = ["dep:wgpu"]
+
+[dev-dependencies]
+pollster = "0.4"

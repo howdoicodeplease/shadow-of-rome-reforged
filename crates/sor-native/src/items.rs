@@ -1,0 +1,675 @@
+//! What a game system hands the native backend: draw items in the game's
+//! own terms (meshes, joint matrices, lights, sprites, effect parameters),
+//! not GS packets.
+//!
+//! Formats follow the VU1 programs' inputs as documented in `docs/vu1`, so a
+//! hook can fill them straight from the memory the original packet code
+//! reads, and the same data can be checked against the VU1 ports in
+//! `sor-vu1` (see the plan's verification section).
+
+use serde::{Deserialize, Serialize};
+
+pub type Mat4 = [[f32; 4]; 4];
+
+/// A GS render target, keyed exactly as `sor-render` keys its GPU targets,
+/// so a native item draws into the same texture the GS path would have
+/// drawn into, and later GS passes (post effects) see its pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TargetKey {
+    /// `FRAME.FBP` (2 KB pages) and `FRAME.FBW` (64-pixel units).
+    pub fbp: u32,
+    pub fbw: u32,
+    /// `FRAME.PSM`.
+    pub psm: u8,
+    /// `ZBUF.ZBP` and `ZBUF.PSM`, when the item tests or writes depth.
+    pub zbuf: Option<(u32, u8)>,
+}
+
+/// Which picture an item belongs to. Upscalers and frame generation work on
+/// the 3D scene only; HUD, menus and text are drawn on their own layer at
+/// output resolution and composited after both, so they are never upscaled,
+/// jittered or interpolated (see the plan, "Upscaling and frame generation").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum Layer {
+    #[default]
+    Scene,
+    Ui,
+}
+
+/// Identity of one model part across frames (instance address and part
+/// number), so the backend can keep last frame's matrices for motion
+/// vectors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default, Serialize, Deserialize)]
+pub struct PartKey {
+    pub instance: u32,
+    pub part: u32,
+}
+
+/// Where a texture comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TexRef {
+    /// Decoded from GS local memory by `sor-gs` (`TEX0` as the game set it).
+    /// The transition form: textures are still uploaded by the game's own
+    /// transfers, so they are exactly what the GS path samples.
+    Gs { tex0: u64, texa: u64 },
+    /// A texture the backend already holds, by a key the hook chose (for
+    /// example the guest address of the texture data in a loaded file, plus a
+    /// CLUT address). The end state: no GS memory involved.
+    Native(u64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum Filter {
+    #[default]
+    Nearest,
+    Linear,
+}
+
+/// The GS blend `((A - B) * C >> 7) + D` in the forms the game uses. Other
+/// forms are added when a system needs them; `sor-render::blend_for` is the
+/// complete mapping to reuse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum Blend {
+    #[default]
+    Opaque,
+    /// `(Cs - Cd) * As + Cd`.
+    Alpha,
+    /// `Cs * As + Cd`.
+    Add,
+    /// `Cd - Cs * As`.
+    Subtract,
+    /// `Cs * FIX + Cd` (`ALPHA` 0x68, FIX 0x80 = 1.0): the specular
+    /// light-map pass of model[12].
+    AddFix(u8),
+    /// `Cs * Ad + Cd` (`ALPHA` 0x58): the same pass, weighted by the alpha
+    /// already in the target.
+    AddDst,
+}
+
+/// `TEST.ZTST`: the GS keeps the larger Z.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum DepthTest {
+    #[default]
+    Always,
+    GreaterEqual,
+    Greater,
+    Never,
+}
+
+/// `TEX0.TFX`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum TexFunc {
+    #[default]
+    Modulate,
+    Decal,
+    Highlight,
+    Highlight2,
+}
+
+/// Render state for one item. Mirrors the GS state the original packet set,
+/// so a shadow-mode item is drawn the way the GS path draws the same data.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct Material {
+    pub texture: Option<TexRef>,
+    pub filter: Filter,
+    pub tfx: TexFunc,
+    /// `TEX0.TCC`: texture alpha used.
+    pub tcc: bool,
+    pub blend: Blend,
+    pub depth_test: DepthTest,
+    pub depth_write: bool,
+    /// Alpha test `ATST = GEQUAL` reference, if on (the common form).
+    pub alpha_ref: Option<u8>,
+    /// Fog colour (`FOGCOL`) when the part is fogged.
+    pub fog: Option<[u8; 3]>,
+    /// `CLAMP` is REPEAT in both directions (texture coordinates wrap);
+    /// otherwise they clamp to the edge.
+    #[serde(default)]
+    pub repeat: bool,
+    /// The second pass of `TEST.AFAIL = RGB_ONLY`: draws only the pixels
+    /// that FAIL the alpha test (alpha below `alpha_ref`), colour only (the
+    /// target's alpha and depth are kept). Models and stage parts.
+    #[serde(default)]
+    pub alpha_fail: bool,
+}
+
+impl Material {
+    /// The shader's alpha-test parameter (`misc.z` of `model.wgsl` and
+    /// `stage.wgsl`): -1 = off, `r` >= 0 = keep alpha >= r, `-2 - r` = keep
+    /// alpha < r (the [`Material::alpha_fail`] pass).
+    pub fn alpha_param(&self) -> f32 {
+        match (self.alpha_ref, self.alpha_fail) {
+            (None, _) => -1.0,
+            (Some(r), false) => r as f32,
+            (Some(r), true) => -2.0 - r as f32,
+        }
+    }
+}
+
+/// The per-frame VU1 header the EE builds at 0x14d750 (`docs/vu1/README.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct Camera {
+    /// Clip matrix Wc (VU1 0x3f0): the guard-band volume used for rejects.
+    pub wc: Mat4,
+    /// Screen matrix Ws (VU1 0x3f4): to GS pixel coordinates, offset
+    /// included.
+    pub ws: Mat4,
+    /// `XYOFFSET` in pixels, to go from GS primitive space to the frame
+    /// buffer.
+    pub offset: [f32; 2],
+    /// Fog scale (0x3ee.w) and the XYZF2 fog word (0x3ef).
+    pub fog_scale: f32,
+}
+
+/// Model lights (VU1 0x3f8 colours, 0x3fc directions), as the program reads
+/// them: three directional lights in x/y/z and ambient in w.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct ModelLights {
+    /// Lv: rows multiply the world normal; Lv[3] carries the ambient 1.
+    pub lv: Mat4,
+    /// Lc' (colours already multiplied by the part's base colour / 128).
+    pub lc: Mat4,
+}
+
+/// One vertex of a VU1 model batch, as the unpacks lay it out: position with
+/// matrix address A, normal with matrix address B, 16-bit UV (/4096), and
+/// the flag word h (bits 0-4 weight A, 5-9 weight B, 10 back-face sense, 11
+/// no-kick).
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize, bytemuck::Pod, bytemuck::Zeroable)]
+#[repr(C)]
+pub struct ModelVertex {
+    pub pos: [f32; 3],
+    /// VU1 qword address of matrix A (joint = addr / 4).
+    pub mat_a: u32,
+    pub normal: [f32; 3],
+    /// VU1 qword address of matrix B; 0 = rigid on A, unweighted.
+    pub mat_b: u32,
+    pub uv: [u16; 2],
+    pub h: u32,
+}
+
+/// A mesh as uploaded once and drawn many times: the vertex batches of one
+/// part in VU order. Each batch is one XGKICK on the PS2, so strips restart
+/// at every batch.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ModelMesh {
+    pub vertices: Vec<ModelVertex>,
+    /// Vertex counts of the batches, in order.
+    pub batches: Vec<u32>,
+}
+
+/// Mesh identity: guest address of the part's vertex data and a generation
+/// the hook bumps when that memory is reloaded (area change).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct MeshKey {
+    pub addr: u32,
+    pub generation: u32,
+}
+
+/// Which VU1 model program the part was set to (`vu_type`); the native
+/// shader variant follows it. See `docs/vu1/model-base.md` §4.9.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum ModelProgram {
+    /// model[0]: two-matrix skinned, lit, guard-band triangle reject.
+    #[default]
+    Base,
+    /// model[1]: as Base without the reject.
+    NoReject,
+    /// model[2]: Base plus the screen-space back-face test.
+    BackFace,
+    /// model[3]/[4]/[13]: full polygon clipping (the GPU clips; drawn as
+    /// Base/BackFace without the reject).
+    Clipped { back_face: bool },
+    /// model[17]: skinned, unlit constant colour.
+    Unlit,
+    /// model[18]: no joint matrices (vertices already in world space).
+    World,
+    /// model[12]'s second pass (docs/vu1/model-effects.md, spec3): the
+    /// specular light map. Positions and the triangle reject as Base;
+    /// ST = 0.5 + Rate * (nV x H).xy with nV = R * nW; colour constant.
+    /// The draw's `lights` carry its inputs: `lv` columns 0-2 = R (VU
+    /// 0x3e8-0x3ea), column 3 = H (0x3eb); `lc` column 3 = the constant
+    /// RGB (0x3e7), `lc[0][0]` = Rate (0x3ec.w). The lit first pass is an
+    /// ordinary Base draw.
+    LightMap,
+    /// model[13]'s second pass: LightMap with model[3]'s clipping (the
+    /// lit first pass is a `Clipped { back_face: false }` draw).
+    LightMapClipped,
+    /// model[15] (`lit`, see-through parts with attr 0x400) and model[10]
+    /// (refraction, constant colour `lights.lc[3]`): ST from the screen
+    /// position and the world normal, `(S.xy - c) / 1024 + k * nW.xy`
+    /// (docs/vu1/model-effects.md; sor-vu1 effects.rs `screen_uv`). `c`
+    /// and `k` are f32 bits. Reject as Base.
+    ScreenUv { lit: bool, c: [u32; 2], k: u32 },
+    /// model[14] (mask, part attr 0x200): Base plus a per-vertex plane
+    /// test: the triangle a vertex completes is dropped when
+    /// `row . (pW, 1)` (VU 0x284 column z, f32 bits) is negative.
+    Mask { row: [u32; 4] },
+    /// model[11] (spec2, part attr 0x100): the light-map pass alone
+    /// (LightMap's ST and constant colour) with the screen-space
+    /// back-face test and the reject.
+    LightMapCull,
+    /// Effect passes (model[7], [9]-[12], [14]-[16]): not drawn natively
+    /// yet; an item with one of these is counted and left to the GS path.
+    Effect(u8),
+}
+
+/// One model part.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelDraw {
+    /// For motion vectors: last frame's draw of the same part is found by
+    /// this key.
+    pub part: PartKey,
+    pub mesh: MeshKey,
+    pub program: ModelProgram,
+    /// Joint matrices from VU1 address 0, 4 qwords each, columns first (the
+    /// VU multiplies `M[0]*x + M[1]*y + M[2]*z + M[3]`).
+    pub joints: Vec<Mat4>,
+    pub camera: Camera,
+    pub lights: ModelLights,
+    /// Per-part alpha (0x3ee.z): object ID or fade, written to the target's
+    /// alpha. Post effects read it, so it must match the GS path exactly.
+    pub alpha: u8,
+    pub material: Material,
+    pub target: TargetKey,
+}
+
+impl ModelProgram {
+    /// The shader's effect constants (`Params.fx`): ScreenUv `c.x, c.y, k`,
+    /// Mask the plane row; zero otherwise.
+    pub fn fx(&self) -> [f32; 4] {
+        match *self {
+            ModelProgram::ScreenUv { c, k, .. } => [f32::from_bits(c[0]), f32::from_bits(c[1]), f32::from_bits(k), 0.0],
+            ModelProgram::Mask { row } => row.map(f32::from_bits),
+            _ => [0.0; 4],
+        }
+    }
+}
+
+/// One model instance (`classMODEL::draw_entry`): every part and texture
+/// group the native path draws, in the order the game linked them. Parts
+/// the native path does not draw yet (semi-transparent, effect passes,
+/// clipped) are left to the GS path and are not in `draws`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelSet {
+    /// Guest address of the `classMODEL`.
+    pub instance: u32,
+    pub draws: Vec<ModelDraw>,
+}
+
+/// One vertex of a VU1 stage (level geometry) batch, as the unpacks lay it
+/// out (`docs/vu1/stage.md` §2.4): object-space position, 16-bit UV
+/// (/4096) and the prelit colour bytes with the flag byte f (bit 1: no
+/// triangle closes here, a strip restart; bit 0: winding parity for the
+/// back-face programs). Normals are uploaded by the game but no stage
+/// program reads them.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize, bytemuck::Pod, bytemuck::Zeroable)]
+#[repr(C)]
+pub struct StageVertex {
+    pub pos: [f32; 3],
+    pub uv: [u16; 2],
+    pub rgbf: [u8; 4],
+}
+
+/// The vertices of one stage part, all its texture groups in order. Unlike
+/// a model part, the strip runs on across the 20-vertex batches and from
+/// one group into the next (the GS vertex queue is only reset by the
+/// part's `PRIM`), so the triangle closed by vertex `i` is `(i-2, i-1, i)`
+/// for every `i >= 2` whose f bit 1 is clear, drawn with the texture of
+/// `i`'s group.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct StageMesh {
+    pub vertices: Vec<StageVertex>,
+    /// Vertex counts of the groups, in order.
+    pub groups: Vec<u32>,
+}
+
+/// Which VU1 stage program the part was set to (`vu_type`,
+/// `docs/vu1/stage.md` §1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum StageProgram {
+    /// stage[0]: prelit, guard-band triangle reject.
+    #[default]
+    Prelit,
+    /// stage[1]: as Prelit plus the screen-space back-face test.
+    PrelitBackFace,
+    /// stage[2]: prelit plus up to four point lights.
+    Lit,
+    /// stage[3]: as Lit plus the back-face test.
+    LitBackFace,
+}
+
+/// Point lights as stage[2]/[3] read them (VU1 0x3f8 / 0x3fc): `lc` rows
+/// are the light colours (rgb, 0..1 scale before the program's x128) and
+/// `lv` rows 0..2 the x, y, z of lights 0..3, row 3 the falloff `k^2`.
+/// Unused lights have zero colour; the builder zeroes their positions too
+/// (the game leaves stack garbage there, harmless on the VU, not on a GPU).
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct StageLights {
+    pub lc: Mat4,
+    pub lv: Mat4,
+}
+
+/// One stage part (`MD_PARTS_WORK` of a `classMODEL_SCR`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StageDraw {
+    pub part: PartKey,
+    pub mesh: MeshKey,
+    pub program: StageProgram,
+    /// `fog_scale` is 0x3ee.w (fs): fog `F = min(fs * Z, 255)`.
+    pub camera: Camera,
+    pub lights: StageLights,
+    /// The part's alpha tag (0x3ee.z), written to the target's alpha.
+    pub alpha: u8,
+    /// One material per texture group, in mesh order; `fog` is `FOGCOL`
+    /// when the part's `PRIM.FGE` is set.
+    pub groups: Vec<Material>,
+    pub target: TargetKey,
+    /// The full-clipping version of `program` (stage[4..7],
+    /// `docs/vu1/clipping.md` §7): a triangle with a vertex outside Wc is
+    /// clipped instead of dropped, and its piece is drawn without fog
+    /// (Prim1 clears `FGE`).
+    #[serde(default)]
+    pub clip: bool,
+}
+
+/// One `classSCR::entry` call: the parts of a level model the native path
+/// draws, in link order. Parts left to the GS path (semi, moving) are not
+/// in `draws`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StageSet {
+    /// Guest address of the `classMODEL_SCR`.
+    pub instance: u32,
+    pub draws: Vec<StageDraw>,
+}
+
+/// A screen-space quad, in frame-buffer pixels (GS coordinates minus
+/// `XYOFFSET`), with texel coordinates and GS colour (0x80 = 1.0).
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize, bytemuck::Pod, bytemuck::Zeroable)]
+#[repr(C)]
+pub struct Sprite {
+    pub rect: [f32; 4],
+    pub uv: [f32; 4],
+    pub rgba: [u8; 4],
+    /// Raw GS Z.
+    pub z: u32,
+}
+
+/// HUD, text, fades, letterbox, movie frames.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpriteBatch {
+    pub layer: Layer,
+    pub sprites: Vec<Sprite>,
+    /// Texture size in texels, for `uv` (unused without a texture).
+    pub tex_size: [u32; 2],
+    pub material: Material,
+    pub target: TargetKey,
+}
+
+/// A decoded movie frame, drawn as one sprite.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MovieFrame {
+    pub width: u32,
+    pub height: u32,
+    /// RGBA8 rows from the IPU decode in `sor-platform::mpeg`.
+    pub rgba: Vec<u8>,
+    pub rect: [f32; 4],
+    pub target: TargetKey,
+}
+
+/// A `classSCREFC` module call. Parameters are filled per effect when its
+/// phase starts; until then the effect is listed so traces show which ones a
+/// scene uses.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum PostEffect {
+    DepthOfField { focus: f32, range: f32, strength: f32 },
+    BloomGlow { threshold: u8, intensity: u8 },
+    BloomGlare,
+    StarGlare,
+    LightGlare,
+    DirectionalGlow,
+    ColorCorrection,
+    GradationFog,
+    LightScattering,
+    HeatHaze,
+    Water,
+    LensFlare,
+    CrossFade { alpha: u8 },
+    /// Any module not listed, by the address `call_module` dispatched to.
+    Other(u32),
+    /// An effect by its `SCREFC_ID_*` number, as `classSCREFC::apply_effect`
+    /// runs it (the whole effect: its work passes and its final pass).
+    Id(u8),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PostDraw {
+    pub effect: PostEffect,
+    pub target: TargetKey,
+    /// Draw the effect natively (`sor_native::post::drawn`); otherwise it
+    /// was taken over to be left out.
+    #[serde(default)]
+    pub draw: bool,
+    /// The effect's work slot (`SCREFC_WORK`, 0x200 bytes: the 16-byte
+    /// header, `data_size` words of parameters, then values the effect
+    /// keeps) as the game left it after `apply_effect`, so after the
+    /// effect's per-frame update.
+    #[serde(default)]
+    pub wk: Vec<u8>,
+    #[serde(default)]
+    pub env: PostEnv,
+    /// Whatever else the effect's native pass needs that only the guest
+    /// side can work out (tables computed with the PS2's float rules,
+    /// values read from its module), filled per effect by the capture
+    /// (`sor-machine` `native/post_*.rs` `extra`).
+    #[serde(default)]
+    pub extra: Vec<u32>,
+}
+
+/// Game state a native post effect may need besides its work.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PostEnv {
+    /// The `classSCREFC` (`this` of `apply_effect`).
+    pub this: u32,
+    /// `classSCREFC` bytes `0x7800..0x7900` (`pkt` 0x7820, `mpModule`
+    /// 0x7840, `mFrame` 0x7848, `mEnv` 0x78b4, `mClut_adr` 0x78d0), at
+    /// [`PostEnv::SCREFC_AT`] onwards.
+    pub screfc: Vec<u8>,
+    /// The scene matrices at 0x4d38b0..0x4d3a30 (six 4x4 float matrices,
+    /// column-major as the VU0 reads them; world-to-screen `mWs` is the
+    /// first, the one effects project lights with 0x4d39b0 the fifth).
+    pub cam: Vec<u8>,
+}
+
+impl PostEnv {
+    /// Offset in `classSCREFC` where [`PostEnv::screfc`] starts.
+    pub const SCREFC_AT: u32 = 0x7800;
+    /// Guest address [`PostEnv::cam`] starts at.
+    pub const CAM_AT: u32 = 0x4d38b0;
+    pub const CAM_LEN: u32 = 0x180;
+
+    /// A `u32` of `classSCREFC` at offset `off` (0 outside the copy).
+    pub fn screfc_u32(&self, off: u32) -> u32 {
+        let i = off.wrapping_sub(Self::SCREFC_AT) as usize;
+        self.screfc.get(i..i + 4).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    /// The 4x4 float matrix at guest address `addr` (inside the camera
+    /// copy), as 16 floats in memory order.
+    pub fn matrix(&self, addr: u32) -> Option<[f32; 16]> {
+        let i = addr.checked_sub(Self::CAM_AT)? as usize;
+        let b = self.cam.get(i..i + 64)?;
+        let mut m = [0f32; 16];
+        for (k, v) in m.iter_mut().enumerate() {
+            *v = f32::from_le_bytes([b[k * 4], b[k * 4 + 1], b[k * 4 + 2], b[k * 4 + 3]]);
+        }
+        Some(m)
+    }
+}
+
+impl PostDraw {
+    /// A byte of the effect's work at offset `off` (0 past its end).
+    pub fn u8(&self, off: usize) -> u8 {
+        self.wk.get(off).copied().unwrap_or(0)
+    }
+    pub fn u32(&self, off: usize) -> u32 {
+        self.wk.get(off..off + 4).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+    pub fn i32(&self, off: usize) -> i32 {
+        self.u32(off) as i32
+    }
+    pub fn f32(&self, off: usize) -> f32 {
+        f32::from_bits(self.u32(off))
+    }
+    /// The effect's `SCREFC_ID_*`.
+    pub fn id(&self) -> u8 {
+        match self.effect {
+            PostEffect::Id(id) => id,
+            _ => self.u8(0),
+        }
+    }
+}
+
+/// One GS register write of a 2D primitive list, as the game's primitive
+/// builder (`classPRIM_OT::draw_tag_make`) wrote it: a PACKED-mode
+/// descriptor with its 128-bit data (`packed`), or a register write
+/// (A+D or REGLIST) with `hi` unused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiOp {
+    pub packed: bool,
+    pub reg: u8,
+    pub lo: u64,
+    pub hi: u64,
+}
+
+/// One primitive list (`classPRIM_OT`) of the HUD, menus, text, fades and
+/// screen-space effects: the register writes its primitives make, in
+/// order. The renderer assembles them from the GS state at the item's
+/// mark, so the list draws exactly what its packets would have.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UiList {
+    /// Guest address of the `classPRIM_OT`.
+    pub ot: u32,
+    pub ops: Vec<UiOp>,
+}
+
+/// A whole-frame operation the game does with one GS sprite each frame:
+/// the clear of the frame and depth buffer before the scene, and the copy
+/// of the finished picture into the display buffer (`classSYSTEM::
+/// draw_to_disp`). The target is the frame (and depth) buffer at the
+/// item's mark (`NativeCtx`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FrameOp {
+    pub kind: FrameOpKind,
+    /// Destination rectangle in GS pixels: x0, y0, x1, y1 (exclusive).
+    pub rect: [u32; 4],
+    /// `FRAME.FBMSK`: bits of the target pixel kept.
+    pub fbmsk: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum FrameOpKind {
+    /// Fills the rectangle with `rgba` (GS 8-bit values) and depth `z`
+    /// (GS units), when the depth buffer at the mark is written.
+    Clear { rgba: [u8; 4], z: u32 },
+    /// Copies the frame buffer at page `fbp` (pixel `src` at the rectangle's
+    /// top-left) 1:1 into the rectangle.
+    Copy { fbp: u32, fbw: u32, psm: u8, src: [u32; 2] },
+}
+
+/// One model part drawn into the planar shadow mask
+/// (`classSHADOW::shadowplanner_draw`): the part's mesh skinned as usual,
+/// then flattened onto the shadow plane along the light.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ShadowCaster {
+    /// The part as the VU1 model[0] program draws it in the shadow pass:
+    /// `camera` is the scene camera times [`ShadowCaster::flatten`],
+    /// `material` holds only the depth test and, for cut-out parts, the
+    /// texture and alpha test.
+    pub draw: ModelDraw,
+    /// `Vu0_make_matrix_shadow(plane, -light_dir)`: world to its shadow on
+    /// the plane.
+    pub flatten: Mat4,
+    /// `SHADOW_MODEL_WORK::id`: which of the four mask bits the caster
+    /// sets.
+    pub group: u8,
+    /// `SHADOW_MODEL_WORK::attr` bit 1 clear: the shadow falls on
+    /// everything it covers, not only on the receiving ground (frame
+    /// alpha tag `0xf8 + group`).
+    pub everywhere: bool,
+}
+
+/// The planar shadows of one frame (`classSHADOW::shadowplanner_draw`).
+///
+/// The PS2 draws the casters into one bit per group of a scratch buffer's
+/// green channel, marks the receiving ground from the frame's alpha tags,
+/// moves the bits into alpha with 16-bit copies and multiplies the frame
+/// by a CLUT of that alpha. Natively: a full-resolution mask, then one
+/// multiply. A pixel is shadowed when some group both casts on it and
+/// receives there; shadowed colour is scaled by `(128 - darkness) / 128`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlanarShadows {
+    pub casters: Vec<ShadowCaster>,
+    /// `SHADOW_MODEL_WORK::alpha` of the last planar work (the game builds
+    /// one CLUT for all).
+    pub darkness: u8,
+    pub target: TargetKey,
+}
+
+/// Everything a system can hand the backend. Variants for particles, water,
+/// stage geometry and shadows are added by their phases (the plan lists the
+/// inputs each needs).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[allow(clippy::large_enum_variant)]
+pub enum Item {
+    Model(ModelDraw),
+    /// A whole model instance (characters, objects).
+    Models(ModelSet),
+    /// Level geometry of one `classSCR::entry` call.
+    Stage(StageSet),
+    Sprites(SpriteBatch),
+    Movie(MovieFrame),
+    Post(PostDraw),
+    /// One water surface path (`crate::water`).
+    Water(crate::water::WaterSet),
+    /// A 2D primitive list (`System::Hud`).
+    Ui(UiList),
+    /// Particles, blood decals, water (`crate::fx`).
+    Fx(crate::fx::FxSet),
+    /// Planar shadows (`System::Shadows`).
+    Shadows(PlanarShadows),
+    /// Frame clear / display copy (`FrameOp`).
+    Frame(FrameOp),
+}
+
+impl Item {
+    pub fn layer(&self) -> Layer {
+        match self {
+            Item::Sprites(d) => d.layer,
+            Item::Movie(_) | Item::Ui(_) | Item::Frame(_) => Layer::Ui,
+            Item::Model(_) | Item::Models(_) | Item::Stage(_) | Item::Post(_) | Item::Fx(_) | Item::Shadows(_) | Item::Water(_) => Layer::Scene,
+        }
+    }
+
+    pub fn target(&self) -> TargetKey {
+        match self {
+            Item::Model(d) => d.target,
+            Item::Models(m) => m.draws.first().map_or(
+                TargetKey { fbp: 0, fbw: 8, psm: 0, zbuf: None },
+                |d| d.target,
+            ),
+            Item::Stage(m) => m.draws.first().map_or(
+                TargetKey { fbp: 0, fbw: 8, psm: 0, zbuf: None },
+                |d| d.target,
+            ),
+            Item::Sprites(d) => d.target,
+            Item::Movie(d) => d.target,
+            Item::Post(d) => d.target,
+            Item::Fx(d) => d.target,
+            Item::Shadows(d) => d.target,
+            Item::Water(d) => d.target,
+            // The list sets its own target (from the state at its mark).
+            Item::Ui(_) | Item::Frame(_) => TargetKey { fbp: 0, fbw: 8, psm: 0, zbuf: None },
+        }
+    }
+}

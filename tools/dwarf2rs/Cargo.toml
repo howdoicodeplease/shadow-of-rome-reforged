@@ -1,0 +1,11 @@
+[package]
+name = "dwarf2rs"
+description = "Generates the sor-types crate from the DWARF 1 type information in the original ELF"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

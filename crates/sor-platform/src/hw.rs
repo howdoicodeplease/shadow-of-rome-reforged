@@ -1,0 +1,847 @@
+//! EE hardware registers as data: the DMA controller, the GS privileged
+//! registers and the few other registers the game and the libraries touch.
+//!
+//! Nothing is rendered here. A DMA transfer the game starts (by writing a
+//! channel's `CHCR` with `STR` set, directly or through `sceDmaSend*`) is
+//! carried out at once against guest memory and its payload is captured as
+//! a [`DmaPacket`]: the renderer later turns GIF/VIF1 packets into draw
+//! intents. Register writes are kept so reads return what the game wrote,
+//! and status registers answer as the hardware does once every transfer has
+//! finished (the port has no bus timing: a transfer completes when started).
+
+use std::collections::BTreeMap;
+
+use crate::mem::{physical, GuestMem};
+use crate::snapshot::{Reader, SnapError, Snapshot, Writer};
+
+/// The ten DMA channels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Channel {
+    Vif0,
+    Vif1,
+    Gif,
+    FromIpu,
+    ToIpu,
+    Sif0,
+    Sif1,
+    Sif2,
+    FromSpr,
+    ToSpr,
+}
+
+impl Channel {
+    pub const ALL: [Channel; 10] = [
+        Channel::Vif0,
+        Channel::Vif1,
+        Channel::Gif,
+        Channel::FromIpu,
+        Channel::ToIpu,
+        Channel::Sif0,
+        Channel::Sif1,
+        Channel::Sif2,
+        Channel::FromSpr,
+        Channel::ToSpr,
+    ];
+
+    /// Base address of the channel's registers.
+    pub const fn base(self) -> u32 {
+        match self {
+            Channel::Vif0 => 0x1000_8000,
+            Channel::Vif1 => 0x1000_9000,
+            Channel::Gif => 0x1000_a000,
+            Channel::FromIpu => 0x1000_b000,
+            Channel::ToIpu => 0x1000_b400,
+            Channel::Sif0 => 0x1000_c000,
+            Channel::Sif1 => 0x1000_c400,
+            Channel::Sif2 => 0x1000_c800,
+            Channel::FromSpr => 0x1000_d000,
+            Channel::ToSpr => 0x1000_d400,
+        }
+    }
+
+    pub fn from_base(base: u32) -> Option<Channel> {
+        Channel::ALL.into_iter().find(|c| c.base() == base)
+    }
+
+    fn index(self) -> u8 {
+        Channel::ALL.iter().position(|&c| c == self).unwrap_or(0) as u8
+    }
+
+    /// Channels whose source-chain mode reads tags from memory.
+    fn source_chain(self) -> bool {
+        matches!(
+            self,
+            Channel::Vif0
+                | Channel::Vif1
+                | Channel::Gif
+                | Channel::ToIpu
+                | Channel::Sif1
+                | Channel::ToSpr
+        )
+    }
+}
+
+/// Register offsets inside a channel.
+pub const CHCR: u32 = 0x00;
+pub const MADR: u32 = 0x10;
+pub const QWC: u32 = 0x20;
+pub const TADR: u32 = 0x30;
+pub const ASR0: u32 = 0x40;
+pub const ASR1: u32 = 0x50;
+pub const SADR: u32 = 0x80;
+
+/// `CHCR.STR`: start / busy.
+pub const CHCR_STR: u32 = 0x100;
+/// `CHCR.TTE`: transfer the tag's upper 64 bits with the data.
+pub const CHCR_TTE: u32 = 0x40;
+/// `CHCR.TIE`: stop at a tag with its IRQ bit set.
+pub const CHCR_TIE: u32 = 0x80;
+
+/// GS privileged register block.
+pub const GS_PRIV_BASE: u32 = 0x1200_0000;
+pub const GS_CSR: u32 = 0x1200_1000;
+/// `CSR.FIELD`: which field is being displayed (odd = 1).
+pub const CSR_FIELD: u64 = 1 << 13;
+/// `CSR.VSINT` / `CSR.FINISH` event bits (write 1 to clear).
+pub const CSR_VSINT: u64 = 1 << 3;
+pub const CSR_FINISH: u64 = 1 << 1;
+
+/// INTC status and mask.
+pub const I_STAT: u32 = 0x1000_f000;
+pub const I_MASK: u32 = 0x1000_f010;
+/// DMAC status.
+pub const D_STAT: u32 = 0x1000_e010;
+
+/// Upper bound on the tags one chain may walk (a corrupt chain must not
+/// hang the port).
+pub const MAX_TAGS: usize = 1 << 20;
+/// Upper bound on one transfer's payload.
+pub const MAX_PAYLOAD: usize = 64 << 20;
+
+/// One finished DMA transfer, as captured data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DmaPacket {
+    pub channel: Channel,
+    /// The bytes the channel delivered to its peripheral, in order (tag
+    /// words included when `CHCR.TTE` was set, as the VIF sees them).
+    pub data: Vec<u8>,
+    /// How the transfer ended.
+    pub end: DmaEnd,
+    /// Which DMA tag delivered each part of `data` (empty unless
+    /// [`Hardware::set_tracking`] is on). The native renderer uses this to
+    /// find the packets a hooked draw function wrote.
+    pub chunks: Vec<DmaChunk>,
+}
+
+/// Bytes `start..end` of a [`DmaPacket`]'s data, delivered because of the
+/// tag at `tag_addr` (for a normal-mode transfer, `MADR`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DmaChunk {
+    pub tag_addr: u32,
+    pub start: usize,
+    pub end: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DmaEnd {
+    /// Normal end (QWC exhausted, `end`/`refe` tag or `ret` with an empty
+    /// stack).
+    Done,
+    /// Stopped at a tag with its IRQ bit set while `CHCR.TIE` was on.
+    TagIrq,
+    /// A tag id the channel does not accept, or a runaway chain.
+    Fault,
+}
+
+/// Hardware register state plus captured output.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Hardware {
+    /// Last value written to each register (by physical address).
+    pub regs: BTreeMap<u32, u64>,
+    /// Transfers finished since the last [`Hardware::take_packets`].
+    packets: Vec<DmaPacket>,
+    /// Every register write in order since the last take (GS privileged and
+    /// timer writes are what the presenter reads).
+    pub log: Vec<(u32, u64)>,
+    /// Native-renderer tracking (off by default): fill
+    /// [`DmaPacket::chunks`] and keep the guest ranges DMA writes into
+    /// memory (fromSPR), since those are packet writes no guest store makes.
+    track: bool,
+    dma_writes: Vec<(u32, u32)>,
+}
+
+impl Hardware {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Turns native-renderer tracking on or off (see [`DmaPacket::chunks`]).
+    pub fn set_tracking(&mut self, on: bool) {
+        self.track = on;
+        self.dma_writes.clear();
+    }
+
+    /// Guest memory ranges `(address, bytes)` written by DMA since the last
+    /// call, while tracking is on.
+    pub fn take_dma_writes(&mut self) -> Vec<(u32, u32)> {
+        std::mem::take(&mut self.dma_writes)
+    }
+
+    /// How many DMA writes are waiting for [`Hardware::take_dma_writes`],
+    /// and those after the first `from` (the writer map, see
+    /// `sor-machine` `writers`).
+    pub fn dma_write_count(&self) -> usize {
+        self.dma_writes.len()
+    }
+    pub fn dma_writes_from(&self, from: usize) -> &[(u32, u32)] {
+        self.dma_writes.get(from..).unwrap_or(&[])
+    }
+
+    fn chunk(&self, chunks: &mut Vec<DmaChunk>, tag_addr: u32, start: usize, end: usize) {
+        if self.track && end > start {
+            chunks.push(DmaChunk { tag_addr, start, end });
+        }
+    }
+
+    /// Captured transfers, oldest first.
+    pub fn take_packets(&mut self) -> Vec<DmaPacket> {
+        std::mem::take(&mut self.packets)
+    }
+
+    /// Removes and returns the finished transfers of channel `ch` only
+    /// (the IPU's input is consumed by the platform itself).
+    pub fn take_channel_packets(&mut self, ch: Channel) -> Vec<DmaPacket> {
+        if !self.packets.iter().any(|p| p.channel == ch) {
+            return Vec::new();
+        }
+        let (mine, rest) = std::mem::take(&mut self.packets)
+            .into_iter()
+            .partition(|p| p.channel == ch);
+        self.packets = rest;
+        mine
+    }
+
+    /// Register writes, oldest first.
+    pub fn take_log(&mut self) -> Vec<(u32, u64)> {
+        std::mem::take(&mut self.log)
+    }
+
+    /// True for addresses this model owns.
+    pub fn claims(addr: u32) -> bool {
+        matches!(addr, 0x1000_0000..=0x1000_ffff | 0x1200_0000..=0x1200_1fff)
+    }
+
+    pub fn reg(&self, addr: u32) -> u64 {
+        self.regs.get(&addr).copied().unwrap_or(0)
+    }
+
+    /// A load from a hardware register.
+    pub fn read(&mut self, addr: u32) -> u64 {
+        match addr {
+            // Every transfer is finished: STR reads clear.
+            a if Channel::from_base(a & !0xff).is_some() && a & 0xff == CHCR => {
+                self.reg(a) & !u64::from(CHCR_STR)
+            }
+            // Channel interrupt status: every channel has completed.
+            D_STAT => self.reg(D_STAT) | 0x3ff,
+            _ => self.reg(addr),
+        }
+    }
+
+    /// A store to a hardware register. Starting a DMA channel runs it
+    /// against `mem` immediately.
+    pub fn write(&mut self, mem: &mut dyn GuestMem, addr: u32, v: u64) {
+        self.log.push((addr, v));
+        match addr {
+            GS_CSR => {
+                // Event bits are write-1-to-clear; FIELD is read-only.
+                let old = self.reg(GS_CSR);
+                let events = old & 0x1f & !v;
+                self.regs.insert(GS_CSR, (old & !0x1f) | events);
+            }
+            D_STAT => {
+                // Low 16 bits clear on 1, high bits toggle masks.
+                let old = self.reg(D_STAT);
+                let new = (old & !(v & 0xffff)) ^ (v & 0xffff_0000);
+                self.regs.insert(D_STAT, new);
+            }
+            I_STAT => {
+                let old = self.reg(I_STAT);
+                self.regs.insert(I_STAT, old & !v);
+            }
+            I_MASK => {
+                let old = self.reg(I_MASK);
+                self.regs.insert(I_MASK, old ^ v);
+            }
+            _ => {
+                self.regs.insert(addr, v);
+                if addr & 0xff == CHCR && v as u32 & CHCR_STR != 0 {
+                    if let Some(ch) = Channel::from_base(addr & !0xff) {
+                        self.run_channel(mem, ch);
+                    }
+                }
+            }
+        }
+    }
+
+    /// VBlank: flip the displayed field and raise the VSync event.
+    pub fn vblank(&mut self) {
+        let csr = self.reg(GS_CSR) ^ CSR_FIELD;
+        self.regs.insert(GS_CSR, csr | CSR_VSINT);
+    }
+
+    /// The field `sceGsSyncV` reports: 0 or 1.
+    pub fn field(&self) -> u32 {
+        u32::from(self.reg(GS_CSR) & CSR_FIELD != 0)
+    }
+
+    fn chan_reg(&self, ch: Channel, off: u32) -> u32 {
+        self.reg(ch.base() + off) as u32
+    }
+
+    fn set_chan_reg(&mut self, ch: Channel, off: u32, v: u32) {
+        self.regs.insert(ch.base() + off, u64::from(v));
+    }
+
+    /// Runs a started channel to completion and captures its payload.
+    pub fn run_channel(&mut self, mem: &mut dyn GuestMem, ch: Channel) {
+        let chcr = self.chan_reg(ch, CHCR);
+        let mode = (chcr >> 2) & 3;
+        let mut out = Vec::new();
+        let mut chunks = Vec::new();
+        let end = if matches!(ch, Channel::FromSpr | Channel::ToSpr) {
+            self.run_spr(mem, ch, chcr, mode, &mut out)
+        } else if mode == 1 && ch.source_chain() {
+            self.run_chain(mem, ch, chcr, &mut out, &mut chunks)
+        } else {
+            // Normal (and, for the data, interleave) mode: QWC quadwords
+            // from MADR.
+            let madr = self.chan_reg(ch, MADR);
+            let qwc = self.chan_reg(ch, QWC) & 0xffff;
+            copy_qw(mem, madr, qwc, &mut out);
+            self.chunk(&mut chunks, madr, 0, out.len());
+            self.set_chan_reg(ch, MADR, madr.wrapping_add(qwc * 16));
+            self.set_chan_reg(ch, QWC, 0);
+            DmaEnd::Done
+        };
+        self.set_chan_reg(ch, CHCR, chcr & !CHCR_STR);
+        let stat = self.reg(D_STAT) | (1 << ch.index());
+        self.regs.insert(D_STAT, stat);
+        self.packets.push(DmaPacket {
+            channel: ch,
+            data: out,
+            end,
+            chunks,
+        });
+    }
+
+    fn run_chain(
+        &mut self,
+        mem: &mut dyn GuestMem,
+        ch: Channel,
+        chcr: u32,
+        out: &mut Vec<u8>,
+        chunks: &mut Vec<DmaChunk>,
+    ) -> DmaEnd {
+        let tte = chcr & CHCR_TTE != 0;
+        let tie = chcr & CHCR_TIE != 0;
+        // A pending QWC is sent from MADR before the first tag.
+        let qwc = self.chan_reg(ch, QWC) & 0xffff;
+        if qwc > 0 {
+            let madr = self.chan_reg(ch, MADR);
+            copy_qw(mem, madr, qwc, out);
+            self.chunk(chunks, madr, 0, out.len());
+            self.set_chan_reg(ch, QWC, 0);
+        }
+        let mut tadr = self.chan_reg(ch, TADR);
+        let mut asp = (chcr >> 4) & 3;
+        let mut asr = [self.chan_reg(ch, ASR0), self.chan_reg(ch, ASR1)];
+        for _ in 0..MAX_TAGS {
+            if out.len() > MAX_PAYLOAD {
+                return DmaEnd::Fault;
+            }
+            let lo = mem.read_u64(bus(tadr));
+            let hi = mem.read_u64(bus(tadr) + 8);
+            let qwc = (lo & 0xffff) as u32;
+            let id = ((lo >> 28) & 7) as u8;
+            let irq = lo >> 31 & 1 != 0;
+            // Bit 31 (the tag's bit 63) selects scratchpad: keep it.
+            let addr = ((lo >> 32) as u32) & 0x8fff_fff0;
+            let chunk_start = out.len();
+            if tte {
+                // The VIF skips the tag's lower half and reads its upper
+                // half as two VIFcodes, whose data starts with the next
+                // quadword. Zeros (NOPs) stand in for the lower half so the
+                // stream stays quadword-aligned and the data follows the
+                // codes directly.
+                out.extend_from_slice(&[0; 8]);
+                out.extend_from_slice(&hi.to_le_bytes());
+            }
+            let after = tadr.wrapping_add(16);
+            let next: Option<u32>;
+            match id {
+                0 => {
+                    // refe
+                    copy_qw(mem, addr, qwc, out);
+                    next = None;
+                }
+                1 => {
+                    // cnt
+                    copy_qw(mem, after, qwc, out);
+                    next = Some(after.wrapping_add(qwc * 16));
+                }
+                2 => {
+                    // next
+                    copy_qw(mem, after, qwc, out);
+                    next = Some(addr);
+                }
+                3 | 4 => {
+                    // ref / refs
+                    copy_qw(mem, addr, qwc, out);
+                    next = Some(after);
+                }
+                5 => {
+                    // call
+                    copy_qw(mem, after, qwc, out);
+                    if asp >= 2 {
+                        return DmaEnd::Fault;
+                    }
+                    asr[asp as usize] = after.wrapping_add(qwc * 16);
+                    asp += 1;
+                    next = Some(addr);
+                }
+                6 => {
+                    // ret
+                    copy_qw(mem, after, qwc, out);
+                    if asp > 0 {
+                        asp -= 1;
+                        next = Some(asr[asp as usize]);
+                    } else {
+                        next = None;
+                    }
+                }
+                _ => {
+                    // end
+                    copy_qw(mem, after, qwc, out);
+                    next = None;
+                }
+            }
+            self.chunk(chunks, tadr, chunk_start, out.len());
+            if irq && tie {
+                self.finish_chain(ch, tadr, asp, asr);
+                return DmaEnd::TagIrq;
+            }
+            match next {
+                Some(n) => tadr = n,
+                None => {
+                    self.finish_chain(ch, tadr, asp, asr);
+                    return DmaEnd::Done;
+                }
+            }
+        }
+        DmaEnd::Fault
+    }
+
+    /// The scratchpad channels move data between main memory and the
+    /// 16 KB scratchpad (`SADR`): toSPR from `MADR` (normal, interleave or
+    /// source-chain mode) into scratchpad, fromSPR from scratchpad to `MADR`
+    /// (normal, interleave or destination-chain mode). The game builds
+    /// vertex data in scratchpad and copies it into its VIF packets this
+    /// way. The moved bytes are also captured, as for every channel.
+    fn run_spr(
+        &mut self,
+        mem: &mut dyn GuestMem,
+        ch: Channel,
+        chcr: u32,
+        mode: u32,
+        out: &mut Vec<u8>,
+    ) -> DmaEnd {
+        let mut sadr = self.chan_reg(ch, SADR) & SPR_MASK;
+        let sqwc = self.reg(D_SQWC) as u32;
+        // Interleave: TQWC quadwords moved, SQWC skipped, on the memory side.
+        let (skip, take) = if mode == 2 {
+            (sqwc & 0xff, (sqwc >> 16) & 0xff)
+        } else {
+            (0, 0)
+        };
+        let end = if ch == Channel::ToSpr {
+            let end = if mode == 1 {
+                // Source chain: tags in memory, payload into scratchpad.
+                self.run_chain(mem, ch, chcr, out, &mut Vec::new())
+            } else {
+                let madr = self.chan_reg(ch, MADR);
+                let qwc = self.chan_reg(ch, QWC) & 0xffff;
+                let madr = interleave(madr, qwc, skip, take, |a, n| copy_qw(mem, a, n, out));
+                self.set_chan_reg(ch, MADR, madr);
+                self.set_chan_reg(ch, QWC, 0);
+                DmaEnd::Done
+            };
+            spr_write(mem, &mut sadr, out);
+            end
+        } else if mode == 1 {
+            // Destination chain: tags come from scratchpad and name where
+            // the quadwords after them go.
+            self.from_spr_chain(mem, ch, chcr, &mut sadr, out)
+        } else {
+            let madr = self.chan_reg(ch, MADR);
+            let qwc = self.chan_reg(ch, QWC) & 0xffff;
+            spr_read(mem, &mut sadr, qwc, out);
+            let mut at = 0;
+            let madr = interleave(madr, qwc, skip, take, |a, n| {
+                let len = n as usize * 16;
+                mem.write_bytes(bus(a), &out[at..at + len]);
+                if self.track {
+                    self.dma_writes.push((a, len as u32));
+                }
+                at += len;
+            });
+            self.set_chan_reg(ch, MADR, madr);
+            self.set_chan_reg(ch, QWC, 0);
+            DmaEnd::Done
+        };
+        self.set_chan_reg(ch, SADR, sadr);
+        end
+    }
+
+    fn from_spr_chain(
+        &mut self,
+        mem: &mut dyn GuestMem,
+        ch: Channel,
+        chcr: u32,
+        sadr: &mut u32,
+        out: &mut Vec<u8>,
+    ) -> DmaEnd {
+        let tie = chcr & CHCR_TIE != 0;
+        for _ in 0..MAX_TAGS {
+            if out.len() > MAX_PAYLOAD {
+                return DmaEnd::Fault;
+            }
+            let mut tag = Vec::with_capacity(16);
+            spr_read(mem, sadr, 1, &mut tag);
+            let lo = u64::from_le_bytes(tag[..8].try_into().unwrap_or([0; 8]));
+            let qwc = (lo & 0xffff) as u32;
+            let id = ((lo >> 28) & 7) as u8;
+            let irq = lo >> 31 & 1 != 0;
+            let addr = ((lo >> 32) as u32) & 0x8fff_fff0;
+            let start = out.len();
+            spr_read(mem, sadr, qwc, out);
+            mem.write_bytes(bus(addr), &out[start..]);
+            if self.track {
+                self.dma_writes.push((addr, (out.len() - start) as u32));
+            }
+            self.set_chan_reg(ch, MADR, addr.wrapping_add(qwc * 16));
+            if irq && tie {
+                return DmaEnd::TagIrq;
+            }
+            match id {
+                0 | 1 => {}
+                7 => return DmaEnd::Done,
+                _ => return DmaEnd::Fault,
+            }
+        }
+        DmaEnd::Fault
+    }
+
+    fn finish_chain(&mut self, ch: Channel, tadr: u32, asp: u32, asr: [u32; 2]) {
+        self.set_chan_reg(ch, TADR, tadr);
+        self.set_chan_reg(ch, ASR0, asr[0]);
+        self.set_chan_reg(ch, ASR1, asr[1]);
+        let chcr = self.chan_reg(ch, CHCR);
+        self.set_chan_reg(ch, CHCR, (chcr & !0x30) | (asp << 4));
+    }
+}
+
+/// `D_SQWC`: interleave skip (bits 0-7) and transfer (bits 16-23) counts.
+const D_SQWC: u32 = 0x1000_e030;
+/// The port keeps scratchpad at its EE address.
+const SPR_BASE: u32 = 0x7000_0000;
+const SPR_MASK: u32 = 0x3ff0;
+
+/// Where a DMA address lands in guest memory: bit 31 selects scratchpad.
+fn bus(addr: u32) -> u32 {
+    if addr & 0x8000_0000 != 0 {
+        SPR_BASE | (addr & SPR_MASK)
+    } else {
+        physical(addr & !0xf)
+    }
+}
+
+fn copy_qw(mem: &mut dyn GuestMem, addr: u32, qwc: u32, out: &mut Vec<u8>) {
+    if qwc == 0 {
+        return;
+    }
+    let start = out.len();
+    out.resize(start + qwc as usize * 16, 0);
+    mem.read_bytes(bus(addr), &mut out[start..]);
+}
+
+/// Walks `qwc` quadwords of the memory side from `madr`: all at once, or in
+/// blocks of `take` with `skip` quadwords between them (interleave mode).
+/// Returns the final `MADR`.
+fn interleave(
+    mut madr: u32,
+    mut qwc: u32,
+    skip: u32,
+    take: u32,
+    mut each: impl FnMut(u32, u32),
+) -> u32 {
+    if take == 0 {
+        each(madr, qwc);
+        return madr.wrapping_add(qwc * 16);
+    }
+    while qwc > 0 {
+        let n = qwc.min(take);
+        each(madr, n);
+        madr = madr.wrapping_add(n * 16);
+        qwc -= n;
+        if n == take {
+            madr = madr.wrapping_add(skip * 16);
+        }
+    }
+    madr
+}
+
+/// Reads `qwc` quadwords from scratchpad at `sadr`, wrapping at 16 KB.
+fn spr_read(mem: &mut dyn GuestMem, sadr: &mut u32, qwc: u32, out: &mut Vec<u8>) {
+    let mut q = [0u8; 16];
+    for _ in 0..qwc {
+        mem.read_bytes(SPR_BASE | *sadr, &mut q);
+        out.extend_from_slice(&q);
+        *sadr = (*sadr + 16) & SPR_MASK;
+    }
+}
+
+/// Writes `data` (whole quadwords) to scratchpad at `sadr`, wrapping at 16 KB.
+fn spr_write(mem: &mut dyn GuestMem, sadr: &mut u32, data: &[u8]) {
+    for q in data.chunks_exact(16) {
+        mem.write_bytes(SPR_BASE | *sadr, q);
+        *sadr = (*sadr + 16) & SPR_MASK;
+    }
+}
+
+const TAG: u32 = u32::from_le_bytes(*b"HWR1");
+
+impl Snapshot for Hardware {
+    fn save(&self, w: &mut Writer) {
+        w.section(TAG);
+        w.len(self.regs.len());
+        for (&a, &v) in &self.regs {
+            w.u32(a);
+            w.u64(v);
+        }
+        // Captured packets and the log are output, drained every tick:
+        // a snapshot is taken between ticks, when both are empty.
+    }
+
+    fn load(r: &mut Reader<'_>) -> Result<Self, SnapError> {
+        r.section(TAG)?;
+        let mut regs = BTreeMap::new();
+        for _ in 0..r.len(1 << 16)? {
+            let a = r.u32()?;
+            regs.insert(a, r.u64()?);
+        }
+        Ok(Hardware {
+            regs,
+            packets: Vec::new(),
+            log: Vec::new(),
+            track: false,
+            dma_writes: Vec::new(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mem::PagedMem;
+
+    fn tag(m: &mut PagedMem, at: u32, id: u64, qwc: u64, addr: u32, irq: bool) {
+        let lo = qwc | (id << 28) | (u64::from(irq) << 31) | (u64::from(addr) << 32);
+        m.write_u64(at, lo);
+        m.write_u64(at + 8, 0x1122_3344_5566_7788);
+    }
+
+    fn fill(m: &mut PagedMem, at: u32, qwc: u32, byte: u8) {
+        for i in 0..qwc * 16 {
+            m.write_u8(at + i, byte);
+        }
+    }
+
+    #[test]
+    fn normal_mode_copies_qwc_and_clears_str() {
+        let mut m = PagedMem::new();
+        fill(&mut m, 0x10_0000, 2, 0xab);
+        let mut hw = Hardware::new();
+        hw.write(&mut m, 0x1000_a010, 0x10_0000);
+        hw.write(&mut m, 0x1000_a020, 2);
+        hw.write(&mut m, 0x1000_a000, 0x101);
+        let p = hw.take_packets();
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].channel, Channel::Gif);
+        assert_eq!(p[0].data, vec![0xab; 32]);
+        assert_eq!(hw.read(0x1000_a000) & 0x100, 0);
+        assert_eq!(hw.reg(0x1000_a020), 0);
+        assert_eq!(hw.reg(0x1000_a010), 0x10_0020);
+    }
+
+    #[test]
+    fn chain_cnt_next_ref_call_ret_end() {
+        let mut m = PagedMem::new();
+        // 0x1000: cnt 1 -> data 0x11, next tag at 0x1020
+        tag(&mut m, 0x1000, 1, 1, 0, false);
+        fill(&mut m, 0x1010, 1, 0x11);
+        // 0x1020: call 1 -> data 0x22, sub at 0x2000, return to 0x1040
+        tag(&mut m, 0x1020, 5, 1, 0x2000, false);
+        fill(&mut m, 0x1030, 1, 0x22);
+        // 0x2000: ref 1 -> data at 0x3000 (0x33), next 0x2010
+        tag(&mut m, 0x2000, 3, 1, 0x3000, false);
+        fill(&mut m, 0x3000, 1, 0x33);
+        // 0x2010: ret 0
+        tag(&mut m, 0x2010, 6, 0, 0, false);
+        // 0x1040: next 1 -> data 0x44, then tag at 0x4000
+        tag(&mut m, 0x1040, 2, 1, 0x4000, false);
+        fill(&mut m, 0x1050, 1, 0x44);
+        // 0x4000: end 1 -> 0x55
+        tag(&mut m, 0x4000, 7, 1, 0, false);
+        fill(&mut m, 0x4010, 1, 0x55);
+
+        let mut hw = Hardware::new();
+        hw.write(&mut m, 0x1000_9030, 0x1000);
+        hw.write(&mut m, 0x1000_9000, 0x105); // chain, STR
+        let p = hw.take_packets();
+        let want: Vec<u8> = [0x11u8, 0x22, 0x33, 0x44, 0x55]
+            .iter()
+            .flat_map(|&b| [b; 16])
+            .collect();
+        assert_eq!(p[0].data, want);
+        assert_eq!(p[0].end, DmaEnd::Done);
+        assert_eq!(hw.reg(0x1000_9030), 0x4000);
+    }
+
+    #[test]
+    fn tracking_records_the_tag_of_every_chunk() {
+        let mut m = PagedMem::new();
+        tag(&mut m, 0x1000, 1, 1, 0, false); // cnt -> 0x1010
+        fill(&mut m, 0x1010, 1, 0x11);
+        tag(&mut m, 0x1020, 3, 2, 0x3000, false); // ref 2 qw at 0x3000
+        fill(&mut m, 0x3000, 2, 0x33);
+        tag(&mut m, 0x1030, 7, 0, 0, false); // end
+        let run = |track: bool, m: &mut PagedMem| {
+            let mut hw = Hardware::new();
+            hw.set_tracking(track);
+            hw.write(m, 0x1000_9030, 0x1000);
+            hw.write(m, 0x1000_9000, 0x105);
+            hw.take_packets().remove(0)
+        };
+        let off = run(false, &mut m);
+        assert!(off.chunks.is_empty());
+        let on = run(true, &mut m);
+        assert_eq!(on.data, off.data);
+        assert_eq!(
+            on.chunks,
+            vec![
+                DmaChunk { tag_addr: 0x1000, start: 0, end: 16 },
+                DmaChunk { tag_addr: 0x1020, start: 16, end: 48 },
+            ]
+        );
+    }
+
+    #[test]
+    fn tte_includes_tag_words_and_tie_stops() {
+        let mut m = PagedMem::new();
+        tag(&mut m, 0x1000, 1, 0, 0, true);
+        tag(&mut m, 0x1010, 7, 0, 0, false);
+        let mut hw = Hardware::new();
+        hw.write(&mut m, 0x1000_9030, 0x1000);
+        hw.write(&mut m, 0x1000_9000, 0x1c5); // chain, TTE, TIE, STR
+        let p = hw.take_packets();
+        assert_eq!(p[0].end, DmaEnd::TagIrq);
+        assert_eq!(p[0].data.len(), 16);
+        assert_eq!(&p[0].data[..8], &[0; 8]);
+        assert_eq!(&p[0].data[8..], &0x1122_3344_5566_7788u64.to_le_bytes());
+    }
+
+    #[test]
+    fn runaway_chain_faults() {
+        let mut m = PagedMem::new();
+        tag(&mut m, 0x1000, 2, 0, 0x1000, false); // next -> itself
+        let mut hw = Hardware::new();
+        hw.write(&mut m, 0x1000_a030, 0x1000);
+        hw.write(&mut m, 0x1000_a000, 0x105);
+        assert_eq!(hw.take_packets()[0].end, DmaEnd::Fault);
+    }
+
+    #[test]
+    fn csr_field_flips_and_events_clear() {
+        let mut m = PagedMem::new();
+        let mut hw = Hardware::new();
+        assert_eq!(hw.field(), 0);
+        hw.vblank();
+        assert_eq!(hw.field(), 1);
+        assert_ne!(hw.read(GS_CSR) & CSR_VSINT, 0);
+        hw.write(&mut m, GS_CSR, CSR_VSINT);
+        assert_eq!(hw.read(GS_CSR) & CSR_VSINT, 0);
+        assert_eq!(hw.field(), 1);
+    }
+
+    #[test]
+    fn snapshot_round_trip() {
+        let mut m = PagedMem::new();
+        let mut hw = Hardware::new();
+        hw.write(&mut m, 0x1200_0070, 0x1234);
+        hw.vblank();
+        hw.take_log();
+        let back = Hardware::from_bytes(&hw.to_bytes()).unwrap();
+        assert_eq!(back, hw);
+    }
+
+    #[test]
+    fn from_spr_copies_scratchpad_into_ram() {
+        let mut m = PagedMem::new();
+        fill(&mut m, 0x7000_0f00, 2, 0x5a);
+        let mut hw = Hardware::new();
+        let ch = Channel::FromSpr.base();
+        hw.write(&mut m, ch + SADR, 0xf00);
+        hw.write(&mut m, ch + MADR, 0x20_0000);
+        hw.write(&mut m, ch + QWC, 2);
+        hw.write(&mut m, ch + CHCR, 0x100);
+        for i in 0..32 {
+            assert_eq!(m.read_u8(0x20_0000 + i), 0x5a);
+        }
+        assert_eq!(hw.reg(ch + SADR), 0xf20);
+        assert_eq!(hw.reg(ch + MADR), 0x20_0020);
+        assert_eq!(hw.take_packets()[0].data, vec![0x5a; 32]);
+    }
+
+    #[test]
+    fn to_spr_copies_ram_into_scratchpad_with_interleave() {
+        let mut m = PagedMem::new();
+        // Blocks of 1 quadword, skipping 2: 0x11 at 0x1000, 0x22 at 0x1030.
+        fill(&mut m, 0x1000, 1, 0x11);
+        fill(&mut m, 0x1010, 2, 0xee);
+        fill(&mut m, 0x1030, 1, 0x22);
+        let mut hw = Hardware::new();
+        hw.write(&mut m, D_SQWC, (1 << 16) | 2);
+        let ch = Channel::ToSpr.base();
+        hw.write(&mut m, ch + SADR, 0x3ff0);
+        hw.write(&mut m, ch + MADR, 0x1000);
+        hw.write(&mut m, ch + QWC, 2);
+        hw.write(&mut m, ch + CHCR, 0x108);
+        // The second quadword wraps to the start of scratchpad.
+        assert_eq!(m.read_u8(0x7000_3ff0), 0x11);
+        assert_eq!(m.read_u8(0x7000_0000), 0x22);
+        assert_eq!(hw.reg(ch + SADR), 0x10);
+    }
+
+    #[test]
+    fn chain_tag_with_bit_31_reads_scratchpad() {
+        let mut m = PagedMem::new();
+        fill(&mut m, 0x7000_0100, 1, 0x77);
+        fill(&mut m, 0x0000_0100, 1, 0x99);
+        tag(&mut m, 0x1000, 0, 1, 0x8000_0100, false);
+        let mut hw = Hardware::new();
+        hw.write(&mut m, 0x1000_9030, 0x1000);
+        hw.write(&mut m, 0x1000_9000, 0x104);
+        assert_eq!(hw.take_packets()[0].data, vec![0x77; 16]);
+    }
+}

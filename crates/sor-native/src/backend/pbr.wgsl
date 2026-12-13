@@ -1,0 +1,216 @@
+// PBR shading library: no bindings, only types and functions. Prepend it to
+// a shader that needs it (`concat!(include_str!("pbr.wgsl"), ...)`).
+//
+// Every function mirrors its namesake in `src/pbr.rs` line for line; that
+// file is the specification and `tests/pbr_gpu.rs` checks the two against
+// each other.
+
+const PBR_PI: f32 = 3.14159265358979;
+const PBR_MIN_ROUGHNESS: f32 = 0.045;
+
+// `pbr::flags`.
+const PBR_ALPHA_TEST: u32 = 1u;
+const PBR_BLENDED: u32 = 2u;
+const PBR_TWO_SIDED: u32 = 4u;
+const PBR_POM: u32 = 8u;
+const PBR_POM_SHADOW: u32 = 16u;
+const PBR_DERIVED: u32 = 32u;
+const PBR_PRELIT: u32 = 64u;
+const PBR_EMISSIVE: u32 = 128u;
+
+// `pbr::GpuPbrMaterial`, 80 bytes. Map slots are -1 when absent.
+struct PbrMaterial {
+    base_color: vec4<f32>,
+    emissive: vec3<f32>,
+    roughness: f32,
+    metallic: f32,
+    normal_scale: f32,
+    height_scale: f32,
+    ao_strength: f32,
+    flags: u32,
+    albedo: i32,
+    normal: i32,
+    orm: i32,
+    height: i32,
+    emissive_map: i32,
+    pad0: u32,
+    pad1: u32,
+}
+
+fn pbr_d_ggx(n_dot_h: f32, a: f32) -> f32 {
+    let a2 = a * a;
+    let d = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0;
+    return a2 / (PBR_PI * d * d);
+}
+
+fn pbr_v_smith(n_dot_l: f32, n_dot_v: f32, a: f32) -> f32 {
+    let a2 = a * a;
+    let gv = n_dot_l * sqrt(n_dot_v * n_dot_v * (1.0 - a2) + a2);
+    let gl = n_dot_v * sqrt(n_dot_l * n_dot_l * (1.0 - a2) + a2);
+    return 0.5 / max(gv + gl, 1e-5);
+}
+
+fn pbr_f_schlick(f0: vec3<f32>, v_dot_h: f32) -> vec3<f32> {
+    let f = pow(clamp(1.0 - v_dot_h, 0.0, 1.0), 5.0);
+    return f0 + (vec3<f32>(1.0) - f0) * f;
+}
+
+fn pbr_f0(albedo: vec3<f32>, metallic: f32) -> vec3<f32> {
+    return mix(vec3<f32>(0.04), albedo, metallic);
+}
+
+fn pbr_env_brdf(f0: vec3<f32>, roughness: f32, n_dot_v: f32) -> vec3<f32> {
+    let c0 = vec4<f32>(-1.0, -0.0275, -0.572, 0.022);
+    let c1 = vec4<f32>(1.0, 0.0425, 1.04, -0.04);
+    let r = roughness * c0 + c1;
+    let a004 = min(r.x * r.x, exp2(-9.28 * n_dot_v)) * r.x + r.y;
+    let ab = vec2<f32>(-1.04, 1.04) * a004 + r.zw;
+    return f0 * ab.x + vec3<f32>(ab.y);
+}
+
+// Reflected radiance per unit light radiance for one light, NdotL included.
+fn pbr_brdf(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, albedo: vec3<f32>, roughness: f32, metallic: f32) -> vec3<f32> {
+    let n_dot_l = dot(n, l);
+    if n_dot_l <= 0.0 {
+        return vec3<f32>(0.0);
+    }
+    let n_dot_v = max(abs(dot(n, v)), 1e-4);
+    let h = normalize(v + l);
+    let n_dot_h = clamp(dot(n, h), 0.0, 1.0);
+    let v_dot_h = clamp(dot(v, h), 0.0, 1.0);
+    let r = clamp(roughness, PBR_MIN_ROUGHNESS, 1.0);
+    let a = r * r;
+    let f0 = pbr_f0(albedo, metallic);
+    let f = pbr_f_schlick(f0, v_dot_h);
+    let spec = pbr_d_ggx(n_dot_h, a) * pbr_v_smith(n_dot_l, n_dot_v, a);
+    let left = pbr_env_brdf(f0, r, n_dot_v);
+    let kd = (1.0 - metallic) / PBR_PI;
+    return (albedo * kd * max(vec3<f32>(1.0) - left, vec3<f32>(0.0)) + f * spec) * n_dot_l;
+}
+
+// World normal for a tangent-space normal-map sample `t` (unit, +Z out).
+// MikkTSpace: bitangent = sign * cross(n, tangent).
+fn pbr_perturb_normal(n: vec3<f32>, tangent: vec3<f32>, sign: f32, t: vec3<f32>, strength: f32) -> vec3<f32> {
+    let b = cross(n, tangent) * sign;
+    let ts = normalize(vec3<f32>(t.xy * strength, t.z));
+    return normalize(tangent * ts.x + b * ts.y + n * ts.z);
+}
+
+// Decodes a two- or three-channel normal-map texel (0..1) to a unit vector.
+fn pbr_decode_normal(texel: vec3<f32>) -> vec3<f32> {
+    let xy = texel.xy * 2.0 - 1.0;
+    let z = sqrt(max(1.0 - dot(xy, xy), 0.0));
+    return vec3<f32>(xy, z);
+}
+
+struct Parallax {
+    uv: vec2<f32>,
+    depth: f32,
+}
+
+fn pbr_pom_steps(view_z: f32, distance_fade: f32) -> u32 {
+    let grazing = 1.0 - clamp(view_z, 0.0, 1.0);
+    let n = 8.0 + 24.0 * grazing;
+    return u32(max(round(n * clamp(distance_fade, 0.25, 1.0)), 4.0));
+}
+
+// Parallax occlusion mapping over a height texture (R channel, 1 = surface).
+// `view_ts`: unit vector from the surface to the eye in tangent space.
+// `ddx`/`ddy`: the uv derivatives of the undisplaced surface, so sampling
+// inside the loop keeps the right mip.
+fn pbr_pom(height_map: texture_2d<f32>, samp: sampler, uv: vec2<f32>, ddx: vec2<f32>, ddy: vec2<f32>,
+           view_ts: vec3<f32>, height_scale: f32, steps: u32) -> Parallax {
+    let vz = max(view_ts.z, 0.05);
+    let shift = -view_ts.xy / vz * height_scale;
+    let layer = 1.0 / f32(steps);
+    var depth = 0.0;
+    var cur = uv;
+    var surface = 1.0 - textureSampleGrad(height_map, samp, cur, ddx, ddy).r;
+    var prev_depth = 0.0;
+    var prev_surface = surface;
+    var i = 0u;
+    while i < steps && depth < surface {
+        prev_depth = depth;
+        prev_surface = surface;
+        depth += layer;
+        cur = uv + shift * depth;
+        surface = 1.0 - textureSampleGrad(height_map, samp, cur, ddx, ddy).r;
+        i += 1u;
+    }
+    let after = surface - depth;
+    let before = prev_surface - prev_depth;
+    let denom = before - after;
+    var t = 1.0;
+    if abs(denom) > 1e-6 {
+        t = clamp(before / denom, 0.0, 1.0);
+    }
+    let d = prev_depth + (depth - prev_depth) * t;
+    return Parallax(uv + shift * d, d);
+}
+
+// Soft self-shadow along the light for a POM hit. Returns visibility 0..1.
+fn pbr_pom_shadow(height_map: texture_2d<f32>, samp: sampler, hit: Parallax, ddx: vec2<f32>, ddy: vec2<f32>,
+                  light_ts: vec3<f32>, height_scale: f32, steps: u32) -> f32 {
+    if light_ts.z <= 0.0 {
+        return 0.0;
+    }
+    let lz = max(light_ts.z, 0.05);
+    let shift = light_ts.xy / lz * height_scale;
+    let start = hit.depth;
+    var vis = 1.0;
+    for (var i = 1u; i <= steps; i += 1u) {
+        let t = f32(i) / f32(steps);
+        let d = start * (1.0 - t);
+        let uv = hit.uv + shift * (start - d);
+        let surface = 1.0 - textureSampleGrad(height_map, samp, uv, ddx, ddy).r;
+        let block = (d - surface) * (1.0 - t) * 12.0;
+        vis = min(vis, 1.0 - clamp(block, 0.0, 1.0));
+    }
+    return vis;
+}
+
+// How far (in world units along the view ray) a POM hit lies behind the
+// flat surface, for the pixel depth offset: contact shadows and rays then
+// start from the displaced point. `world_per_uv` is the world size of one
+// texture tile.
+fn pbr_pom_view_offset(hit: Parallax, view_z: f32, height_scale: f32, world_per_uv: f32) -> f32 {
+    return hit.depth * height_scale * world_per_uv / max(view_z, 0.05);
+}
+
+// Octahedral normal encoding (the prepass's normal format).
+fn pbr_oct_encode(n: vec3<f32>) -> vec2<f32> {
+    let s = abs(n.x) + abs(n.y) + abs(n.z);
+    var e = n.xy / s;
+    if n.z < 0.0 {
+        let o = e;
+        e.x = (1.0 - abs(o.y)) * select(-1.0, 1.0, o.x >= 0.0);
+        e.y = (1.0 - abs(o.x)) * select(-1.0, 1.0, o.y >= 0.0);
+    }
+    return e * 0.5 + 0.5;
+}
+
+fn pbr_oct_decode(e: vec2<f32>) -> vec3<f32> {
+    let p = e * 2.0 - 1.0;
+    let z = 1.0 - abs(p.x) - abs(p.y);
+    let t = max(-z, 0.0);
+    return normalize(vec3<f32>(p.x + select(t, -t, p.x >= 0.0), p.y + select(t, -t, p.y >= 0.0), z));
+}
+
+// What the forward pass does with the ray-traced textures, in one place so
+// every scene shader shades the same way.
+//   direct:      sum over lights of pbr_brdf * light colour * visibility
+//   irradiance:  denoised bounce light arriving at the surface (radiance
+//                averaged over the cosine lobe), or the game's ambient
+//   reflection:  denoised radiance along the mirror direction
+//   ao:          ambient occlusion, 1 = open
+fn pbr_combine(direct: vec3<f32>, irradiance: vec3<f32>, reflection: vec3<f32>, ao: f32,
+               n: vec3<f32>, v: vec3<f32>, albedo: vec3<f32>, roughness: f32, metallic: f32) -> vec3<f32> {
+    let n_dot_v = max(abs(dot(n, v)), 1e-4);
+    let r = clamp(roughness, PBR_MIN_ROUGHNESS, 1.0);
+    let spec_w = pbr_env_brdf(pbr_f0(albedo, metallic), r, n_dot_v);
+    let diffuse = albedo * (1.0 - metallic) * max(vec3<f32>(1.0) - spec_w, vec3<f32>(0.0)) * irradiance * ao;
+    // Specular occlusion (Lagarde): AO matters less for smooth surfaces
+    // seen head-on.
+    let so = clamp(pow(n_dot_v + ao, exp2(-16.0 * r - 1.0)) - 1.0 + ao, 0.0, 1.0);
+    return direct + diffuse + reflection * spec_w * so;
+}

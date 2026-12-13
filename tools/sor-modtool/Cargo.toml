@@ -1,0 +1,16 @@
+[package]
+name = "sor-modtool"
+description = "Mod author tool: list and extract the game's files by asset ID, split and rebuild LINK packs, find hookable functions, start a new mod."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+sor-mod = { path = "../../crates/sor-mod" }
+sor-machine = { path = "../../crates/sor-machine" }
+sor-platform.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,296 @@
+//! Texture packs and the texture dump.
+//!
+//! Every texture the game draws has an id: a hash of its decoded texels
+//! (palette applied), `sor_gs::tex::content_hash`. The dump writes each one
+//! once as `mods/_dump/textures/<id>.png`; a pack is any folder of PNGs
+//! named `<id>.png` (16 hex digits, anything after them ignored, so
+//! `1a2b3c4d5e6f7a8b_gate.png` works) under a mod's `textures/`, in any
+//! sub-folders. A replacement may be any size: 2x or 4x the original adds
+//! detail. PS2 alpha runs 0-128 (0x80 opaque); PNGs use the usual 0-255,
+//! and both directions are converted.
+
+use std::collections::{HashMap, HashSet};
+use std::io::BufWriter;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Sender};
+use std::sync::Arc;
+
+use sor_gs::tex::{MaterialMap, Replacement, Texture, TextureReplacer};
+
+/// Material map suffixes a pack may add to a texture's file name.
+pub const MAP_KINDS: [&str; 5] = ["normal", "roughness", "metal", "ao", "height"];
+
+/// The material map a file is, from the end of its name (`..._normal.png`).
+pub fn map_kind(path: &Path) -> Option<&'static str> {
+    let stem = path.file_stem()?.to_string_lossy().to_ascii_lowercase();
+    MAP_KINDS
+        .into_iter()
+        .find(|k| stem.len() > 16 && stem.ends_with(&format!("_{k}")))
+}
+
+/// Id of a pack file from its name, if it starts with 16 hex digits.
+pub fn id_of(name: &str) -> Option<u64> {
+    let hex: String = name.chars().take(16).collect();
+    if hex.len() == 16 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        u64::from_str_radix(&hex, 16).ok()
+    } else {
+        None
+    }
+}
+
+/// All `<id>*.png` files under `dir`.
+pub fn scan(dir: &Path, out: &mut Vec<(u64, PathBuf)>) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut v: Vec<_> = rd.flatten().map(|e| e.path()).collect();
+    v.sort();
+    for p in v {
+        if p.is_dir() {
+            scan(&p, out);
+        } else if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")) {
+            if let Some(id) = p.file_name().and_then(|n| id_of(&n.to_string_lossy())) {
+                if map_kind(&p).is_none() {
+                    out.push((id, p));
+                }
+            }
+        }
+    }
+}
+
+/// GS alpha (0-128) to PNG alpha (0-255) and back.
+fn alpha_out(a: u32) -> u32 {
+    (a * 2).min(255)
+}
+fn alpha_in(a: u32) -> u32 {
+    a.div_ceil(2)
+}
+
+pub fn decode_png(path: &Path) -> Result<(u32, u32, Vec<u32>), String> {
+    decode_png_as(path, true)
+}
+
+/// `gs_alpha`: convert alpha to the GS range (colour); off for material maps.
+pub fn decode_png_as(path: &Path, gs_alpha: bool) -> Result<(u32, u32, Vec<u32>), String> {
+    let f = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut dec = png::Decoder::new(std::io::BufReader::new(f));
+    dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut r = dec.read_info().map_err(|e| e.to_string())?;
+    let mut buf = vec![0; r.output_buffer_size().ok_or("image too large")?];
+    let info = r.next_frame(&mut buf).map_err(|e| e.to_string())?;
+    let (w, h) = (info.width, info.height);
+    let px = &buf[..info.buffer_size()];
+    let ch = match info.color_type {
+        png::ColorType::Rgba => 4,
+        png::ColorType::Rgb => 3,
+        png::ColorType::GrayscaleAlpha => 2,
+        png::ColorType::Grayscale => 1,
+        png::ColorType::Indexed => return Err("indexed PNG not expanded".into()),
+    };
+    let mut texels = Vec::with_capacity((w * h) as usize);
+    for p in px.chunks_exact(ch) {
+        let (r, g, b, a) = match ch {
+            4 => (p[0], p[1], p[2], p[3]),
+            3 => (p[0], p[1], p[2], 255),
+            2 => (p[0], p[0], p[0], p[1]),
+            _ => (p[0], p[0], p[0], 255),
+        };
+        let a = if gs_alpha {
+            alpha_in(u32::from(a))
+        } else {
+            u32::from(a)
+        };
+        texels.push(u32::from(r) | u32::from(g) << 8 | u32::from(b) << 16 | a << 24);
+    }
+    Ok((w, h, texels))
+}
+
+pub fn encode_png(path: &Path, w: u32, h: u32, texels: &[u32]) -> Result<(), String> {
+    let f = std::fs::File::create(path).map_err(|e| e.to_string())?;
+    let mut enc = png::Encoder::new(BufWriter::new(f), w, h);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    let mut wr = enc.write_header().map_err(|e| e.to_string())?;
+    let mut data = Vec::with_capacity(texels.len() * 4);
+    for &t in texels {
+        data.extend_from_slice(&[
+            t as u8,
+            (t >> 8) as u8,
+            (t >> 16) as u8,
+            alpha_out(t >> 24) as u8,
+        ]);
+    }
+    wr.write_image_data(&data).map_err(|e| e.to_string())
+}
+
+/// The packs of all loaded mods, plus the optional dump.
+pub struct TexturePacks {
+    files: HashMap<u64, PathBuf>,
+    loaded: HashMap<u64, Option<Arc<Replacement>>>,
+    dump: Option<Dumper>,
+}
+
+struct Dumper {
+    seen: HashSet<u64>,
+    tx: Sender<(u64, u32, u32, Vec<u32>)>,
+}
+
+impl TexturePacks {
+    /// `files` in load order: a later file for the same id wins.
+    pub fn new(files: Vec<(u64, PathBuf)>, dump_dir: Option<PathBuf>) -> TexturePacks {
+        let dump = dump_dir.and_then(|dir| {
+            std::fs::create_dir_all(&dir).ok()?;
+            let mut seen = HashSet::new();
+            let mut existing = Vec::new();
+            scan(&dir, &mut existing);
+            seen.extend(existing.into_iter().map(|(id, _)| id));
+            let (tx, rx) = channel::<(u64, u32, u32, Vec<u32>)>();
+            std::thread::Builder::new()
+                .name("texture dump".into())
+                .spawn(move || {
+                    for (id, w, h, t) in rx {
+                        let p = dir.join(format!("{id:016x}.png"));
+                        if let Err(e) = encode_png(&p, w, h, &t) {
+                            eprintln!("mods: texture dump {}: {e}", p.display());
+                        }
+                    }
+                })
+                .ok()?;
+            Some(Dumper { seen, tx })
+        });
+        TexturePacks {
+            files: files.into_iter().collect(),
+            loaded: HashMap::new(),
+            dump,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.files.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty() && self.dump.is_none()
+    }
+}
+
+/// The material maps beside a colour file (`<stem>_normal.png` and so on).
+fn material_maps(colour: &Path) -> Vec<MaterialMap> {
+    let (Some(dir), Some(stem)) = (colour.parent(), colour.file_stem()) else {
+        return Vec::new();
+    };
+    let stem = stem.to_string_lossy();
+    let mut out = Vec::new();
+    for kind in MAP_KINDS {
+        let p = dir.join(format!("{stem}_{kind}.png"));
+        if !p.is_file() {
+            continue;
+        }
+        match decode_png_as(&p, false) {
+            Ok((width, height, texels)) => out.push(MaterialMap {
+                kind,
+                width,
+                height,
+                texels,
+            }),
+            Err(e) => eprintln!("mods: texture {}: {e}", p.display()),
+        }
+    }
+    out
+}
+
+impl TextureReplacer for TexturePacks {
+    fn replace(&mut self, t: &Texture) -> Option<Arc<Replacement>> {
+        if let Some(d) = &mut self.dump {
+            if d.seen.insert(t.id) {
+                let _ = d.tx.send((t.id, t.width, t.height, t.texels.clone()));
+            }
+        }
+        if let Some(r) = self.loaded.get(&t.id) {
+            return r.clone();
+        }
+        let path = self.files.get(&t.id)?;
+        let r = match decode_png(path) {
+            Ok((w, h, texels)) if w > 0 && h > 0 => Some(Arc::new(Replacement {
+                id: t.id ^ 0x6d6f_645f_7465_7821, // "mod_tex!"
+                width: w,
+                height: h,
+                texels,
+                maps: material_maps(path),
+            })),
+            Ok(_) => None,
+            Err(e) => {
+                eprintln!("mods: texture {}: {e}", path.display());
+                None
+            }
+        };
+        self.loaded.insert(t.id, r.clone());
+        r
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sor_gs::regs::Tex0;
+
+    #[test]
+    fn names() {
+        assert_eq!(id_of("00000000000000ff.png"), Some(255));
+        assert_eq!(id_of("1a2b3c4d5e6f7a8b_gate.png"), Some(0x1a2b3c4d5e6f7a8b));
+        assert_eq!(id_of("1a2b.png"), None);
+    }
+
+    #[test]
+    fn png_round_trip_and_replace() {
+        let dir = std::env::temp_dir().join(format!("sor-mod-tex-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let texels = vec![0x8011_2233, 0x0000_00ff, 0x4000_ff00, 0x80ff_0000];
+        let p = dir.join("sub").join("0000000000000abc_x.png");
+        encode_png(&p, 2, 2, &texels).unwrap();
+        let (w, h, back) = decode_png(&p).unwrap();
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(back, texels);
+        encode_png(
+            &dir.join("sub").join("0000000000000abc_x_normal.png"),
+            1,
+            1,
+            &[0x80ff_8080],
+        )
+        .unwrap();
+        let mut files = Vec::new();
+        scan(&dir, &mut files);
+        assert_eq!(files.len(), 1, "the normal map is not a colour file");
+        let mut packs = TexturePacks::new(files, Some(dir.join("dump")));
+        let t = Texture {
+            id: 0xabc,
+            width: 1,
+            height: 1,
+            texels: vec![0],
+            tex0: Tex0(0),
+        };
+        let r = packs.replace(&t).unwrap();
+        assert_eq!((r.width, r.texels[2]), (2, 0x4000_ff00));
+        assert_eq!(r.maps.len(), 1);
+        assert_eq!(
+            (r.maps[0].kind, r.maps[0].texels[0]),
+            ("normal", 0xffff_8080)
+        );
+        let other = Texture { id: 5, ..t };
+        assert!(packs.replace(&other).is_none());
+        drop(packs);
+        // The dump thread writes both textures.
+        let mut dumped = Vec::new();
+        for _ in 0..50 {
+            dumped.clear();
+            scan(&dir.join("dump"), &mut dumped);
+            if dumped.len() == 2 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(dumped.len(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

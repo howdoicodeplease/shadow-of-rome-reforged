@@ -1,0 +1,900 @@
+//! Vulkan: native scene items recorded with `rhi-vk` into wgpu's own
+//! command stream.
+//!
+//! Each hand-over is a command buffer made by [`rhi_vk::shared::record`]:
+//! wgpu submits it between its own, in one `queue.submit`, so it runs in
+//! place with no extra queue submissions. The integration first ends wgpu's
+//! use of the target with an empty render pass (colour then in
+//! `COLOR_ATTACHMENT_OPTIMAL`, depth in the layout wgpu-hal derives for a
+//! depth-write, stencil-read attachment), and this module records with the
+//! same layouts and full memory barriers before and after, so wgpu's
+//! tracking stays right.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use rhi_vk::ash::vk;
+use rhi_vk::pipeline::{Binding, DescriptorPool, Pipeline, SetLayout};
+use rhi_vk::resource::{Buffer, Image, MemoryLocation};
+use rhi_vk::shader::{Shader, Stage};
+use rhi_vk::Context;
+use sor_native::items::{Blend, DepthTest, Item, MeshKey, ModelMesh, StageMesh};
+
+use crate::prep_more::FxKey;
+use crate::{sampler_descs, texture_levels, Kind, PipeKey, Prep, Rec, Target, Tex, SAMPLERS};
+
+mod fs;
+mod fx;
+mod gs;
+mod shadow;
+
+pub const COLOR_FORMAT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
+pub const DEPTH_FORMAT: vk::Format = vk::Format::D32_SFLOAT;
+/// The layout wgpu-hal leaves a `Depth32Float` attachment in after a pass
+/// that writes depth with no stencil ops (`DEPTH_WRITE | STENCIL_READ`,
+/// `wgpu_hal::vulkan::conv::derive_image_layout`).
+pub const DEPTH_LAYOUT: vk::ImageLayout = vk::ImageLayout::DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL;
+
+/// Frames of per-draw data in flight.
+const SLOTS: usize = 3;
+const CHUNK: u64 = 4 << 20;
+const ALIGN: u64 = 256;
+const SETS_PER_POOL: u32 = 4096;
+
+/// The target of one hand-over: `sor-render`'s wgpu textures.
+pub struct VkTarget<'a> {
+    pub color: &'a wgpu::Texture,
+    pub color_view: &'a wgpu::TextureView,
+    pub depth: Option<(&'a wgpu::Texture, &'a wgpu::TextureView)>,
+    pub t: Target,
+}
+
+/// Host-visible memory for one frame's parameters and uploads.
+struct Arena {
+    chunks: Vec<Buffer>,
+    /// Chunk in use and the bytes used in it.
+    at: (usize, u64),
+    /// Uploads larger than a chunk.
+    big: Vec<Buffer>,
+}
+
+fn new_chunk(ctx: &Arc<Context>) -> Buffer {
+    Buffer::new(
+        ctx,
+        CHUNK,
+        vk::BufferUsageFlags::UNIFORM_BUFFER | vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::VERTEX_BUFFER,
+        MemoryLocation::CpuToGpu,
+        "native frame data",
+    )
+    .expect("native: host memory")
+}
+
+impl Arena {
+    fn alloc(&mut self, ctx: &Arc<Context>, data: &[u8]) -> (vk::Buffer, u64) {
+        let n = data.len() as u64;
+        if n > CHUNK / 2 {
+            let b = Buffer::with_data(
+                ctx,
+                data,
+                vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::UNIFORM_BUFFER | vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::VERTEX_BUFFER,
+                "native big upload",
+            )
+            .expect("native: host memory");
+            let raw = b.raw;
+            self.big.push(b);
+            return (raw, 0);
+        }
+        if self.chunks.is_empty() {
+            self.chunks.push(new_chunk(ctx));
+            self.at = (0, 0);
+        }
+        let mut off = self.at.1.next_multiple_of(ALIGN);
+        if off + n > CHUNK {
+            self.at.0 += 1;
+            if self.at.0 == self.chunks.len() {
+                self.chunks.push(new_chunk(ctx));
+            }
+            off = 0;
+        }
+        let c = &mut self.chunks[self.at.0];
+        c.write(off as usize, data);
+        self.at.1 = off + n;
+        (c.raw, off)
+    }
+
+    fn reset(&mut self) {
+        self.at = (0, 0);
+        self.big.clear();
+    }
+}
+
+/// Things dropped while the GPU may still use them.
+#[derive(Default)]
+struct Garbage {
+    buffers: Vec<Buffer>,
+    images: Vec<Image>,
+    wgpu: Vec<wgpu::Texture>,
+    views: Vec<wgpu::TextureView>,
+}
+
+struct Slot {
+    arena: Arena,
+    pools: Vec<DescriptorPool>,
+    pool_at: usize,
+    sets_in_pool: u32,
+    garbage: Garbage,
+    /// The wgpu submission that holds this slot's last commands.
+    wait: Option<wgpu::SubmissionIndex>,
+    /// Recorded since the last submission.
+    dirty: bool,
+}
+
+/// A copy waiting for the next hand-over; it owns its staging memory
+/// (moved to the slot's garbage once recorded).
+enum Upload {
+    Buffer { src: Buffer, dst: vk::Buffer },
+    Image { src: Vec<Buffer>, dst: vk::Image, levels: Vec<(u32, u32)> },
+}
+
+fn staging(ctx: &Arc<Context>, data: &[u8]) -> Buffer {
+    Buffer::with_data(ctx, data, vk::BufferUsageFlags::TRANSFER_SRC, "native upload").expect("native: host memory")
+}
+
+struct Mesh {
+    verts: Buffer,
+    tris: Buffer,
+    /// Model meshes: the continuous strip (clipping programs).
+    tris_cont: Option<Buffer>,
+}
+
+/// The Vulkan native scene renderer.
+pub struct VkNative {
+    ctx: Arc<Context>,
+    shaders: [Shader; 4],
+    model_set: SetLayout,
+    stage_set: SetLayout,
+    tex_set: SetLayout,
+    pipes: HashMap<PipeKey, Pipeline>,
+    meshes: HashMap<MeshKey, Mesh>,
+    stage_meshes: HashMap<MeshKey, Mesh>,
+    textures: HashMap<u64, Image>,
+    dummy: Image,
+    samplers: [vk::Sampler; SAMPLERS],
+    slots: Vec<Slot>,
+    cur: usize,
+    uploads: Vec<Upload>,
+    /// Particles, decals, water (`fx.rs`), made on first use.
+    fx: Option<fx::FxState>,
+    /// The GS draw path (`gs.rs`), made on first use.
+    gs: Option<gs::GsState>,
+    /// Planar shadows (`shadow.rs`), made on first use.
+    shadow: Option<Box<shadow::ShadowState>>,
+    /// Full-screen passes (`fs.rs`), made on first use.
+    fs: Option<fs::FsState>,
+    /// The last GS flush's uploads: (batch id, slot, uniform set, uniforms,
+    /// vertices).
+    gs_data: Option<(u64, usize, vk::DescriptorSet, (vk::Buffer, u64), (vk::Buffer, u64))>,
+    pub prep: Prep,
+    /// Last: everything above is freed while wgpu's device lives.
+    device: wgpu::Device,
+}
+
+fn compare(t: DepthTest) -> vk::CompareOp {
+    match t {
+        DepthTest::Always => vk::CompareOp::ALWAYS,
+        DepthTest::GreaterEqual => vk::CompareOp::GREATER_OR_EQUAL,
+        DepthTest::Greater => vk::CompareOp::GREATER,
+        DepthTest::Never => vk::CompareOp::NEVER,
+    }
+}
+
+fn storage(binding: u32) -> Binding {
+    Binding { binding, kind: vk::DescriptorType::STORAGE_BUFFER, count: 1, stages: vk::ShaderStageFlags::VERTEX }
+}
+
+fn uniform() -> Binding {
+    Binding {
+        binding: 0,
+        kind: vk::DescriptorType::UNIFORM_BUFFER,
+        count: 1,
+        stages: vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+    }
+}
+
+impl VkNative {
+    /// `ctx` must be the context opened on `device`
+    /// ([`rhi_vk::shared::open_shared`]).
+    pub fn new(ctx: Arc<Context>, device: wgpu::Device) -> rhi_vk::Result<Self> {
+        let shaders = [
+            Shader::from_wgsl(&ctx, crate::MODEL_WGSL, Stage::Vertex, "vs")?,
+            Shader::from_wgsl(&ctx, crate::MODEL_WGSL, Stage::Fragment, "fs")?,
+            Shader::from_wgsl(&ctx, crate::STAGE_WGSL, Stage::Vertex, "vs")?,
+            Shader::from_wgsl(&ctx, crate::STAGE_WGSL, Stage::Fragment, "fs")?,
+        ];
+        let model_set = SetLayout::new(&ctx, &[uniform(), storage(1), storage(2), storage(3), storage(4)])?;
+        let stage_set = SetLayout::new(&ctx, &[uniform(), storage(1), storage(2)])?;
+        let tex_set = SetLayout::new(
+            &ctx,
+            &[
+                Binding { binding: 0, kind: vk::DescriptorType::SAMPLED_IMAGE, count: 1, stages: vk::ShaderStageFlags::FRAGMENT },
+                Binding { binding: 1, kind: vk::DescriptorType::SAMPLER, count: 1, stages: vk::ShaderStageFlags::FRAGMENT },
+            ],
+        )?;
+        let samplers = sampler_descs().map(|d| {
+            let (f, m) = (
+                if d.linear { vk::Filter::LINEAR } else { vk::Filter::NEAREST },
+                if d.mip_linear { vk::SamplerMipmapMode::LINEAR } else { vk::SamplerMipmapMode::NEAREST },
+            );
+            let a = if d.repeat { vk::SamplerAddressMode::REPEAT } else { vk::SamplerAddressMode::CLAMP_TO_EDGE };
+            let ci = vk::SamplerCreateInfo::default()
+                .mag_filter(f)
+                .min_filter(f)
+                .mipmap_mode(m)
+                .address_mode_u(a)
+                .address_mode_v(a)
+                .address_mode_w(a)
+                .anisotropy_enable(d.anisotropy > 1)
+                .max_anisotropy(d.anisotropy as f32)
+                .min_lod(0.0)
+                .max_lod(d.max_lod);
+            // SAFETY: valid device and create info; destroyed in Drop.
+            unsafe { ctx.device.create_sampler(&ci, None) }.expect("native: vkCreateSampler")
+        });
+        let dummy = Image::new(
+            &ctx,
+            1,
+            1,
+            vk::Format::R8G8B8A8_UNORM,
+            vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+            1,
+            "native dummy",
+        )?;
+        let slots = (0..SLOTS)
+            .map(|_| Slot {
+                arena: Arena { chunks: Vec::new(), at: (0, 0), big: Vec::new() },
+                pools: Vec::new(),
+                pool_at: 0,
+                sets_in_pool: 0,
+                garbage: Garbage::default(),
+                wait: None,
+                dirty: false,
+            })
+            .collect();
+        let mut me = VkNative {
+            ctx,
+            device,
+            shaders,
+            model_set,
+            stage_set,
+            tex_set,
+            pipes: HashMap::new(),
+            meshes: HashMap::new(),
+            stage_meshes: HashMap::new(),
+            textures: HashMap::new(),
+            dummy,
+            samplers,
+            slots,
+            cur: 0,
+            uploads: Vec::new(),
+            fx: None,
+            gs: None,
+            shadow: None,
+            fs: None,
+            gs_data: None,
+            prep: Prep::default(),
+        };
+        let src = vec![staging(&me.ctx, &[0x80, 0x80, 0x80, 0x80])];
+        me.uploads.push(Upload::Image { src, dst: me.dummy.raw, levels: vec![(1, 1)] });
+        Ok(me)
+    }
+
+    fn device_buffer(&mut self, data: &[u8], name: &str) -> Buffer {
+        let b = Buffer::new(
+            &self.ctx,
+            data.len() as u64,
+            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+            MemoryLocation::GpuOnly,
+            name,
+        )
+        .expect("native: device memory");
+        let src = staging(&self.ctx, data);
+        self.uploads.push(Upload::Buffer { src, dst: b.raw });
+        b
+    }
+
+    pub fn upload_mesh(&mut self, key: MeshKey, mesh: &ModelMesh) {
+        let d = crate::model_mesh_data(mesh);
+        let m = Mesh {
+            verts: self.device_buffer(&d.verts, "native mesh vertices"),
+            tris: self.device_buffer(&d.tris, "native mesh triangles"),
+            tris_cont: Some(self.device_buffer(&d.tris_cont, "native mesh triangles (continuous)")),
+        };
+        if let Some(old) = self.meshes.insert(key, m) {
+            self.retire(old);
+        }
+        self.prep.model_tris.insert(key, (d.tri_count, d.tri_count_cont));
+    }
+
+    pub fn upload_stage_mesh(&mut self, key: MeshKey, mesh: &StageMesh) {
+        let d = crate::stage_mesh_data(mesh);
+        let m = Mesh {
+            verts: self.device_buffer(&d.verts, "native stage vertices"),
+            tris: self.device_buffer(&d.tris, "native stage triangles"),
+            tris_cont: None,
+        };
+        if let Some(old) = self.stage_meshes.insert(key, m) {
+            self.retire(old);
+        }
+        self.prep.stage_ranges.insert(key, d.ranges);
+    }
+
+    fn retire(&mut self, m: Mesh) {
+        let g = &mut self.slots[self.cur].garbage;
+        g.buffers.push(m.verts);
+        g.buffers.push(m.tris);
+        g.buffers.extend(m.tris_cont);
+    }
+
+    pub fn has_mesh(&self, key: &MeshKey) -> bool {
+        self.meshes.contains_key(key)
+    }
+
+    pub fn has_stage_mesh(&self, key: &MeshKey) -> bool {
+        self.stage_meshes.contains_key(key)
+    }
+
+    pub fn retire_meshes(&mut self, keep: impl Fn(&MeshKey) -> bool) {
+        let drop_m: Vec<MeshKey> = self.meshes.keys().filter(|k| !keep(k)).copied().collect();
+        for k in drop_m {
+            if let Some(m) = self.meshes.remove(&k) {
+                self.retire(m);
+            }
+            self.prep.model_tris.remove(&k);
+        }
+        let drop_s: Vec<MeshKey> = self.stage_meshes.keys().filter(|k| !keep(k)).copied().collect();
+        for k in drop_s {
+            if let Some(m) = self.stage_meshes.remove(&k) {
+                self.retire(m);
+            }
+            self.prep.stage_ranges.remove(&k);
+        }
+    }
+
+    /// Uploads an RGBA8 texture under a native key (mipmapped with the
+    /// smooth-textures option, as the wgpu backend does).
+    pub fn upload_texture(&mut self, key: u64, width: u32, height: u32, rgba: &[u8]) {
+        let levels = texture_levels(width, height, rgba, self.prep.smooth_textures);
+        let img = Image::new(
+            &self.ctx,
+            width,
+            height,
+            vk::Format::R8G8B8A8_UNORM,
+            vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+            levels.len() as u32,
+            "native texture",
+        )
+        .expect("native: texture memory");
+        let src = levels.iter().map(|(_, _, d)| staging(&self.ctx, d)).collect();
+        self.uploads.push(Upload::Image { src, dst: img.raw, levels: levels.iter().map(|l| (l.0, l.1)).collect() });
+        if let Some(old) = self.textures.insert(key, img) {
+            self.slots[self.cur].garbage.images.push(old);
+        }
+        self.prep.textures.insert(key, [width, height]);
+    }
+
+    pub fn has_texture(&self, key: u64) -> bool {
+        self.textures.contains_key(&key)
+    }
+
+    pub fn drop_texture(&mut self, key: u64) {
+        if let Some(old) = self.textures.remove(&key) {
+            self.slots[self.cur].garbage.images.push(old);
+        }
+        self.prep.textures.remove(&key);
+    }
+
+    /// Each VSync: motion history moves on, and the next slot of per-frame
+    /// memory is reused once the GPU is done with it.
+    pub fn end_frame(&mut self) {
+        self.prep.end_frame();
+        self.cur = (self.cur + 1) % SLOTS;
+        let slot = &mut self.slots[self.cur];
+        if let Some(i) = slot.wait.take() {
+            let _ = self.device.poll(wgpu::PollType::Wait { submission_index: Some(i), timeout: None });
+        }
+        slot.arena.reset();
+        for p in &slot.pools {
+            let _ = p.reset();
+        }
+        slot.pool_at = 0;
+        slot.sets_in_pool = 0;
+        slot.garbage = Garbage::default();
+    }
+
+    /// The renderer submitted wgpu's queue: everything recorded so far is
+    /// in that submission (or an earlier one).
+    pub fn submitted(&mut self, index: &wgpu::SubmissionIndex) {
+        for s in &mut self.slots {
+            if s.dirty {
+                s.wait = Some(index.clone());
+                s.dirty = false;
+            }
+        }
+    }
+
+    fn alloc_set(&mut self, layout: Kind3) -> vk::DescriptorSet {
+        let ctx = self.ctx.clone();
+        let l = match layout {
+            Kind3::Model => &self.model_set,
+            Kind3::Stage => &self.stage_set,
+            Kind3::Tex => &self.tex_set,
+            Kind3::Fx => &self.fx.as_ref().expect("fx made before its sets").set,
+            Kind3::GsUniform => &self.gs.as_ref().expect("gs made before its sets").uset,
+            Kind3::GsTex => &self.gs.as_ref().expect("gs made before its sets").tset,
+            Kind3::Shadow => &self.shadow.as_ref().expect("shadows made before their sets").set,
+            Kind3::ShadowMultiply => &self.shadow.as_ref().expect("shadows made before their sets").set_multiply,
+            Kind3::Fs(sh, ref sig) => &self.fs.as_ref().expect("fs made before its sets").layouts[&(sh, sig.clone())],
+        };
+        let slot = &mut self.slots[self.cur];
+        if slot.pools.is_empty() || slot.sets_in_pool >= SETS_PER_POOL {
+            if slot.pools.is_empty() || slot.pool_at + 1 >= slot.pools.len() {
+                slot.pools.push(DescriptorPool::new(&ctx, SETS_PER_POOL).expect("native: descriptor pool"));
+                slot.pool_at = slot.pools.len() - 1;
+            } else {
+                slot.pool_at += 1;
+            }
+            slot.sets_in_pool = 0;
+        }
+        slot.sets_in_pool += 1;
+        slot.pools[slot.pool_at].alloc(l).expect("native: descriptor set")
+    }
+
+    fn pipeline(&mut self, key: PipeKey) -> rhi_vk::Result<()> {
+        if self.pipes.contains_key(&key) {
+            return Ok(());
+        }
+        let (vs, fs, set) = match key.kind {
+            Kind::Model => (&self.shaders[0], &self.shaders[1], &self.model_set),
+            Kind::Stage => (&self.shaders[2], &self.shaders[3], &self.stage_set),
+        };
+        use rhi_vk::pipeline as p;
+        let blend = |src, dst, op| {
+            Some(p::Blend { src, dst, op, src_alpha: vk::BlendFactor::ONE, dst_alpha: vk::BlendFactor::ZERO, op_alpha: vk::BlendOp::ADD })
+        };
+        use vk::BlendFactor as F;
+        let blend = match key.blend {
+            Blend::Opaque => None,
+            Blend::Alpha => blend(F::SRC_ALPHA, F::ONE_MINUS_SRC_ALPHA, vk::BlendOp::ADD),
+            Blend::Add => blend(F::SRC_ALPHA, F::ONE, vk::BlendOp::ADD),
+            Blend::Subtract => blend(F::SRC_ALPHA, F::ONE, vk::BlendOp::REVERSE_SUBTRACT),
+            // FIX is applied in the shader (misc.w).
+            Blend::AddFix(_) => blend(F::ONE, F::ONE, vk::BlendOp::ADD),
+            Blend::AddDst => blend(F::DST_ALPHA, F::ONE, vk::BlendOp::ADD),
+        };
+        let write = if key.rgb_only {
+            vk::ColorComponentFlags::R | vk::ColorComponentFlags::G | vk::ColorComponentFlags::B
+        } else {
+            vk::ColorComponentFlags::RGBA
+        };
+        let color = [p::ColorTarget { format: COLOR_FORMAT, blend, write }];
+        let depth = key.depth.map(|(test, write)| p::Depth {
+            format: DEPTH_FORMAT,
+            test: true,
+            write,
+            compare: compare(test),
+        });
+        let pipe = Pipeline::graphics(
+            &self.ctx,
+            &p::GraphicsDesc {
+                vertex: vs,
+                fragment: Some(fs),
+                buffers: &[],
+                topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+                cull: vk::CullModeFlags::NONE,
+                front_ccw: true,
+                color: &color,
+                depth,
+                sets: &[set, &self.tex_set],
+                push: 0,
+            },
+        )?;
+        self.pipes.insert(key, pipe);
+        Ok(())
+    }
+
+    /// Records `items` into `target`, in order. `None` when nothing is to
+    /// be drawn; otherwise a command buffer to submit in place.
+    pub fn encode(&mut self, target: &VkTarget, items: &[&Item]) -> Option<wgpu::CommandBuffer> {
+        let color_view = rhi_vk::shared::raw_view(target.color_view)?;
+        let depth_view = match target.depth {
+            Some((_, v)) => Some(rhi_vk::shared::raw_view(v)?),
+            None => None,
+        };
+        // Pipelines and descriptor sets first (recording borrows nothing).
+        // Models and level geometry, and fx items, in item order.
+        let ctx = self.ctx.clone();
+        let mut draws = Vec::new();
+        let mut w = Writes::default();
+        let mut run: Vec<&Item> = Vec::new();
+        for (i, item) in items.iter().enumerate() {
+            let fx = matches!(item, Item::Fx(_) | Item::Shadows(_));
+            if !fx {
+                run.push(*item);
+            }
+            if (fx || i + 1 == items.len()) && !run.is_empty() {
+                let recs = self.prep.prepare(&target.t, &run);
+                run.clear();
+                self.scene_draws(&ctx, &recs, &mut draws, &mut w);
+            }
+            if let Item::Fx(set) = item {
+                self.fx_draws(&ctx, &target.t, set, &mut draws, &mut w);
+            }
+            if let Item::Shadows(set) = item {
+                self.shadow_draws(&ctx, &target.t, color_view, set, &mut draws, &mut w);
+            }
+        }
+        if draws.is_empty() && self.uploads.is_empty() {
+            return None;
+        }
+        self.write_sets(&ctx, &w);
+        self.record(target, color_view, depth_view, draws)
+    }
+
+    /// Sets and draws for prepared model/level records.
+    fn scene_draws(&mut self, ctx: &Arc<Context>, recs: &[Rec], draws: &mut Vec<Draw>, w: &mut Writes) {
+        let buf_infos = &mut w.bufs;
+        let img_infos = &mut w.imgs;
+        for r in recs {
+            let pipe = match r {
+                Rec::Model { pipe, .. } | Rec::Stage { pipe, .. } => *pipe,
+            };
+            if let Err(e) = self.pipeline(pipe) {
+                eprintln!("native vk: pipeline {pipe:?}: {e}");
+                continue;
+            }
+            let (tex, sampler) = match r {
+                Rec::Model { tex, sampler, .. } | Rec::Stage { tex, sampler, .. } => (*tex, *sampler),
+            };
+            let view = match tex {
+                Tex::Dummy => self.dummy.view,
+                Tex::Native(k) => match self.textures.get(&k) {
+                    Some(i) => i.view,
+                    None => continue,
+                },
+            };
+            let set1 = self.alloc_set(Kind3::Tex);
+            img_infos.push((set1, view, self.samplers[sampler]));
+            match r {
+                Rec::Model { params, mesh, joints, prev_joints, vertices, continuous, .. } => {
+                    let Some(m) = self.meshes.get(mesh) else { continue };
+                    let t = if *continuous { m.tris_cont.as_ref().unwrap_or(&m.tris) } else { &m.tris };
+                    let (verts, tris) = (m.verts.raw, t.raw);
+                    let (vsize, tsize) = (m.verts.size, t.size);
+                    let set0 = self.alloc_set(Kind3::Model);
+                    let arena = &mut self.slots[self.cur].arena;
+                    let u = arena.alloc(ctx, bytemuck::bytes_of(params));
+                    let mats = |j: &[sor_native::items::Mat4]| -> Vec<u8> {
+                        if j.is_empty() {
+                            vec![0u8; 64]
+                        } else {
+                            bytemuck::cast_slice(j).to_vec()
+                        }
+                    };
+                    let jb = mats(joints);
+                    let pb = mats(prev_joints.as_deref().unwrap_or(joints));
+                    let j = arena.alloc(ctx, &jb);
+                    let pj = arena.alloc(ctx, &pb);
+                    let info = |b: (vk::Buffer, u64), size: u64| vk::DescriptorBufferInfo { buffer: b.0, offset: b.1, range: size };
+                    buf_infos.push((set0, 0, vk::DescriptorType::UNIFORM_BUFFER, info(u, std::mem::size_of_val(params) as u64)));
+                    buf_infos.push((set0, 1, vk::DescriptorType::STORAGE_BUFFER, info((verts, 0), vsize)));
+                    buf_infos.push((set0, 2, vk::DescriptorType::STORAGE_BUFFER, info((tris, 0), tsize)));
+                    buf_infos.push((set0, 3, vk::DescriptorType::STORAGE_BUFFER, info(j, jb.len() as u64)));
+                    buf_infos.push((set0, 4, vk::DescriptorType::STORAGE_BUFFER, info(pj, pb.len() as u64)));
+                    draws.push(Draw { pipe: DrawPipe::Scene(pipe), sets: [set0, set1], first: 0, count: *vertices, vb: None, fix: 1.0, shadow: None });
+                }
+                Rec::Stage { params, mesh, first, count, per, .. } => {
+                    let Some(m) = self.stage_meshes.get(mesh) else { continue };
+                    let (verts, tris) = (m.verts.raw, m.tris.raw);
+                    let (vsize, tsize) = (m.verts.size, m.tris.size);
+                    let set0 = self.alloc_set(Kind3::Stage);
+                    let u = self.slots[self.cur].arena.alloc(ctx, bytemuck::bytes_of(params));
+                    let info = |b: (vk::Buffer, u64), size: u64| vk::DescriptorBufferInfo { buffer: b.0, offset: b.1, range: size };
+                    buf_infos.push((set0, 0, vk::DescriptorType::UNIFORM_BUFFER, info(u, std::mem::size_of_val(params) as u64)));
+                    buf_infos.push((set0, 1, vk::DescriptorType::STORAGE_BUFFER, info((verts, 0), vsize)));
+                    buf_infos.push((set0, 2, vk::DescriptorType::STORAGE_BUFFER, info((tris, 0), tsize)));
+                    draws.push(Draw { pipe: DrawPipe::Scene(pipe), sets: [set0, set1], first: first * per, count: count * per, vb: None, fix: 1.0, shadow: None });
+                }
+            }
+        }
+    }
+
+    /// Writes the collected descriptors.
+    fn write_sets(&self, ctx: &Arc<Context>, w: &Writes) {
+        let (buf_infos, img_infos) = (&w.bufs, &w.imgs);
+        let binfos: Vec<[vk::DescriptorBufferInfo; 1]> = buf_infos.iter().map(|b| [b.3]).collect();
+        let iinfos: Vec<([vk::DescriptorImageInfo; 1], [vk::DescriptorImageInfo; 1])> = img_infos
+            .iter()
+            .map(|&(_, view, s)| {
+                (
+                    [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL }],
+                    [vk::DescriptorImageInfo { sampler: s, image_view: vk::ImageView::null(), image_layout: vk::ImageLayout::UNDEFINED }],
+                )
+            })
+            .collect();
+        let mut writes = Vec::with_capacity(binfos.len() + iinfos.len() * 2);
+        for (b, info) in buf_infos.iter().zip(&binfos) {
+            writes.push(vk::WriteDescriptorSet::default().dst_set(b.0).dst_binding(b.1).descriptor_type(b.2).buffer_info(info));
+        }
+        for (i, (img, samp)) in img_infos.iter().zip(&iinfos) {
+            writes.push(vk::WriteDescriptorSet::default().dst_set(i.0).dst_binding(0).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(img));
+            writes.push(vk::WriteDescriptorSet::default().dst_set(i.0).dst_binding(1).descriptor_type(vk::DescriptorType::SAMPLER).image_info(samp));
+        }
+        let rinfos: Vec<[vk::DescriptorImageInfo; 1]> = w
+            .raw_imgs
+            .iter()
+            .map(|&(_, _, view)| [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL }])
+            .collect();
+        let sinfos: Vec<[vk::DescriptorImageInfo; 1]> = w
+            .samplers
+            .iter()
+            .map(|&(_, _, s)| [vk::DescriptorImageInfo { sampler: s, image_view: vk::ImageView::null(), image_layout: vk::ImageLayout::UNDEFINED }])
+            .collect();
+        for (i, info) in w.raw_imgs.iter().zip(&rinfos) {
+            writes.push(vk::WriteDescriptorSet::default().dst_set(i.0).dst_binding(i.1).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(info));
+        }
+        for (i, info) in w.samplers.iter().zip(&sinfos) {
+            writes.push(vk::WriteDescriptorSet::default().dst_set(i.0).dst_binding(i.1).descriptor_type(vk::DescriptorType::SAMPLER).image_info(info));
+        }
+        // SAFETY: sets from our pools, not in use by the GPU (their slot's
+        // pool was reset after the GPU finished it); infos are live.
+        unsafe { ctx.device.update_descriptor_sets(&writes, &[]) };
+    }
+
+    /// Records uploads and `draws` into one command buffer.
+    fn record(
+        &mut self,
+        target: &VkTarget,
+        color_view: vk::ImageView,
+        depth_view: Option<vk::ImageView>,
+        draws: Vec<Draw>,
+    ) -> Option<wgpu::CommandBuffer> {
+        let ctx = self.ctx.clone();
+
+        let uploads = std::mem::take(&mut self.uploads);
+        let uploads_ref = &uploads;
+        let pipes = &self.pipes;
+        let fx_pipes = self.fx.as_ref().map(|f| &f.pipes);
+        let (w, h) = (target.t.size[0], target.t.size[1]);
+        let has_shadows = draws.iter().any(|d| d.shadow.is_some());
+        let shadow_rec = match (has_shadows, self.shadow_state(), rhi_vk::shared::raw_image(target.color)) {
+            (true, Some(st), Some(color)) => Some(shadow::ShadowRec { st, color, color_view, depth_view, size: [w, h] }),
+            _ => None,
+        };
+        let mut fresh = self.shadow_state().and_then(|s| s.masks_fresh()).unwrap_or(false);
+        let cb = rhi_vk::shared::record(&self.device, |cb| {
+            let d = &ctx.device;
+            // SAFETY (whole closure): `cb` is recording; every handle is
+            // alive until this submission completes (per-frame slots, the
+            // renderer's targets are kept in the slot's garbage); barriers
+            // order everything with wgpu's work before and after.
+            unsafe {
+                record_uploads(d, cb, uploads_ref);
+                full_barrier(d, cb);
+                let color = [vk::RenderingAttachmentInfo::default()
+                    .image_view(color_view)
+                    .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .load_op(vk::AttachmentLoadOp::LOAD)
+                    .store_op(vk::AttachmentStoreOp::STORE)];
+                let depth = depth_view.map(|v| {
+                    vk::RenderingAttachmentInfo::default()
+                        .image_view(v)
+                        .image_layout(DEPTH_LAYOUT)
+                        .load_op(vk::AttachmentLoadOp::LOAD)
+                        .store_op(vk::AttachmentStoreOp::STORE)
+                });
+                let area = vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: w, height: h } };
+                let mut ri = vk::RenderingInfo::default().render_area(area).layer_count(1).color_attachments(&color);
+                if let Some(z) = depth.as_ref() {
+                    ri = ri.depth_attachment(z);
+                }
+                d.cmd_begin_rendering(cb, &ri);
+                // wgpu's convention: y flipped with a negative height.
+                d.cmd_set_viewport(
+                    cb,
+                    0,
+                    &[vk::Viewport { x: 0.0, y: h as f32, width: w as f32, height: -(h as f32), min_depth: 0.0, max_depth: 1.0 }],
+                );
+                d.cmd_set_scissor(cb, 0, &[area]);
+                for dr in &draws {
+                    if let (Some(sd), Some(r)) = (dr.shadow.as_deref(), shadow_rec.as_ref()) {
+                        shadow::record_shadow(d, &ctx, cb, r, sd, fresh);
+                        fresh = false;
+                        continue;
+                    }
+                    let p = match dr.pipe {
+                        DrawPipe::Scene(k) => pipes.get(&k),
+                        DrawPipe::Fx(k) => fx_pipes.and_then(|f| f.get(&k)),
+                        DrawPipe::Shadow => None,
+                    };
+                    let Some(p) = p else { continue };
+                    p.bind(cb);
+                    d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, p.layout, 0, &dr.sets, &[]);
+                    if let Some((buf, off)) = dr.vb {
+                        d.cmd_bind_vertex_buffers(cb, 0, &[buf], &[off]);
+                        d.cmd_set_blend_constants(cb, &[dr.fix; 4]);
+                    }
+                    d.cmd_draw(cb, dr.count, 1, dr.first, 0);
+                }
+                d.cmd_end_rendering(cb);
+                full_barrier(d, cb);
+            }
+        });
+        drop(shadow_rec);
+        if has_shadows {
+            self.shadows_recorded();
+        }
+        let slot = &mut self.slots[self.cur];
+        for u in uploads {
+            match u {
+                Upload::Buffer { src, .. } => slot.garbage.buffers.push(src),
+                Upload::Image { src, .. } => slot.garbage.buffers.extend(src),
+            }
+        }
+        let cb = cb?;
+        slot.dirty = true;
+        slot.garbage.wgpu.push(target.color.clone());
+        if let Some((t, _)) = target.depth {
+            slot.garbage.wgpu.push(t.clone());
+        }
+        self.prep.stats.segments += 1;
+        Some(cb)
+    }
+}
+
+#[derive(Clone)]
+enum Kind3 {
+    Model,
+    Stage,
+    Tex,
+    Fx,
+    GsUniform,
+    GsTex,
+    Shadow,
+    ShadowMultiply,
+    Fs(crate::fs::FsShader, Vec<(u32, bool)>),
+}
+
+/// Which pipeline a draw uses.
+#[derive(Clone, Copy)]
+enum DrawPipe {
+    Scene(PipeKey),
+    Fx(FxKey),
+    /// A shadow item (`Draw::shadow`).
+    Shadow,
+}
+
+/// One draw, its sets written, ready to record.
+struct Draw {
+    pipe: DrawPipe,
+    sets: [vk::DescriptorSet; 2],
+    first: u32,
+    count: u32,
+    /// Vertex buffer input (fx), and the blend constant.
+    vb: Option<(vk::Buffer, u64)>,
+    fix: f32,
+    shadow: Option<Box<shadow::ShadowDraw>>,
+}
+
+/// Descriptor writes collected while making draws.
+#[derive(Default)]
+struct Writes {
+    bufs: Vec<(vk::DescriptorSet, u32, vk::DescriptorType, vk::DescriptorBufferInfo)>,
+    imgs: Vec<(vk::DescriptorSet, vk::ImageView, vk::Sampler)>,
+    /// (set, binding, view) sampled images and (set, binding, sampler).
+    raw_imgs: Vec<(vk::DescriptorSet, u32, vk::ImageView)>,
+    samplers: Vec<(vk::DescriptorSet, u32, vk::Sampler)>,
+}
+
+/// Every earlier command's writes visible to every later command.
+///
+/// SAFETY: `cb` is recording.
+unsafe fn full_barrier(d: &rhi_vk::ash::Device, cb: vk::CommandBuffer) {
+    let m = [vk::MemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+        .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+        .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+        .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
+    d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&m));
+}
+
+/// SAFETY: `cb` is recording, outside rendering; sources and destinations
+/// are alive until the submission completes.
+unsafe fn record_uploads(d: &rhi_vk::ash::Device, cb: vk::CommandBuffer, uploads: &[Upload]) {
+    if uploads.is_empty() {
+        return;
+    }
+    let range = |levels: u32| vk::ImageSubresourceRange {
+        aspect_mask: vk::ImageAspectFlags::COLOR,
+        base_mip_level: 0,
+        level_count: levels,
+        base_array_layer: 0,
+        layer_count: 1,
+    };
+    let to = |img: vk::Image, levels: u32, from: vk::ImageLayout, to: vk::ImageLayout, src: (vk::PipelineStageFlags2, vk::AccessFlags2), dst: (vk::PipelineStageFlags2, vk::AccessFlags2)| {
+        vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(src.0)
+            .src_access_mask(src.1)
+            .dst_stage_mask(dst.0)
+            .dst_access_mask(dst.1)
+            .old_layout(from)
+            .new_layout(to)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(img)
+            .subresource_range(range(levels))
+    };
+    let copy = (vk::PipelineStageFlags2::ALL_TRANSFER, vk::AccessFlags2::TRANSFER_WRITE);
+    let none = (vk::PipelineStageFlags2::TOP_OF_PIPE, vk::AccessFlags2::NONE);
+    let read = (vk::PipelineStageFlags2::FRAGMENT_SHADER, vk::AccessFlags2::SHADER_SAMPLED_READ);
+    let before: Vec<vk::ImageMemoryBarrier2> = uploads
+        .iter()
+        .filter_map(|u| match u {
+            Upload::Image { dst, levels, .. } => {
+                Some(to(*dst, levels.len() as u32, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL, none, copy))
+            }
+            _ => None,
+        })
+        .collect();
+    d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&before));
+    for u in uploads {
+        match u {
+            Upload::Buffer { src, dst } => {
+                d.cmd_copy_buffer(cb, src.raw, *dst, &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: src.size }]);
+            }
+            Upload::Image { src, dst, levels } => {
+                let regions: Vec<vk::BufferImageCopy> = levels
+                    .iter()
+                    .enumerate()
+                    .map(|(l, &(w, h))| {
+                        vk::BufferImageCopy::default()
+                            .image_subresource(vk::ImageSubresourceLayers {
+                                aspect_mask: vk::ImageAspectFlags::COLOR,
+                                mip_level: l as u32,
+                                base_array_layer: 0,
+                                layer_count: 1,
+                            })
+                            .image_extent(vk::Extent3D { width: w, height: h, depth: 1 })
+                    })
+                    .collect();
+                for (r, s) in regions.iter().zip(src) {
+                    d.cmd_copy_buffer_to_image(cb, s.raw, *dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, std::slice::from_ref(r));
+                }
+            }
+        }
+    }
+    let after: Vec<vk::ImageMemoryBarrier2> = uploads
+        .iter()
+        .filter_map(|u| match u {
+            Upload::Image { dst, levels, .. } => Some(to(
+                *dst,
+                levels.len() as u32,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                copy,
+                read,
+            )),
+            _ => None,
+        })
+        .collect();
+    d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&after));
+}
+
+impl Drop for VkNative {
+    fn drop(&mut self) {
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        for s in self.samplers {
+            // SAFETY: the device is idle for our work (waited above).
+            unsafe { self.ctx.device.destroy_sampler(s, None) };
+        }
+    }
+}

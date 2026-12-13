@@ -1,0 +1,794 @@
+//! Wide screens: keeping 2D art its true shape.
+//!
+//! With `Settings::widescreen`, VU1 draws the 3D with a wider view squeezed
+//! horizontally into the PS2's 512-pixel frame buffer (`sor_vu1::Vif1`), and
+//! the picture is stretched back out when presented. Everything else the
+//! game draws into that frame buffer (HUD, menus, text, fades, its own
+//! post-processing) was laid out for 4:3, so the stretch would widen it too:
+//! by a third at 16:9, by 2.7 times at 32:9.
+//!
+//! This module plans, per frame, how to undo that for the 2D:
+//!
+//! - Draws that cover (nearly) the whole width stay as they are: fades,
+//!   letterbox bars and the game's full-screen post passes are meant to fill
+//!   the screen.
+//! - Other 2D draws into the scene's frame buffer are squeezed by the same
+//!   amount as the 3D, so they come out their original shape. Pieces that
+//!   touch each other (a frame and the bar or text inside it) are grouped,
+//!   and each group keeps its place relative to the screen: groups at the
+//!   left edge of the 4:3 frame go to the left edge of the HUD area, those
+//!   at the right edge to its right edge, the rest stay centred.
+//! - Depth-tested draws that did not come from VU1 are 3D the game projected
+//!   on the EE (effects): they are squeezed about the centre like VU1's 3D,
+//!   so they line up with it.
+//! - Screens with no 3D at all (menus, title, loading screens, movies) are
+//!   presented at 4:3 with bars at the sides (see [`WideState::flat`]).
+
+use std::collections::{HashMap, HashSet};
+
+use sor_gs::draw::{Draw, DrawKind};
+use sor_gs::Command;
+
+/// Frames in a row without any 3D before the picture is shown at 4:3: a
+/// fade or a loading frame between two 3D scenes must not make the picture
+/// jump.
+const FLAT_AFTER: u32 = 12;
+
+/// Pieces at least this share of the display wide are full-screen (fades,
+/// bars, the game's screen passes) and stay as drawn.
+const FULL: f32 = 0.97;
+
+/// `x' = to + (x - from) * k`, `y' = cy + (y - cy) * ky`, in
+/// frame-buffer pixels (`ky` is 1 but for 3D with a changed field of view).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Map {
+    pub from: f32,
+    pub to: f32,
+    pub k: f32,
+    pub cy: f32,
+    pub ky: f32,
+    /// The 3D squeeze: the draw keeps its own scissor (see [`apply`]).
+    pub world: bool,
+}
+
+const IDENT: Map = Map {
+    from: 0.0,
+    to: 0.0,
+    k: 1.0,
+    cy: 0.0,
+    ky: 1.0,
+    world: false,
+};
+
+impl Map {
+    fn x(from: f32, to: f32, k: f32) -> Map {
+        Map {
+            from,
+            to,
+            k,
+            ..IDENT
+        }
+    }
+
+    pub fn apply(&self, x: f32) -> f32 {
+        self.to + (x - self.from) * self.k
+    }
+
+    pub fn apply_y(&self, y: f32) -> f32 {
+        self.cy + (y - self.cy) * self.ky
+    }
+
+    fn is_ident(&self) -> bool {
+        self.k == 1.0 && self.ky == 1.0
+    }
+}
+
+/// What a frame's draws are, carried from frame to frame.
+#[derive(Debug, Default)]
+pub struct WideState {
+    /// Frames in a row with no 3D.
+    flat_run: u32,
+    /// No 3D for a while: present the picture at 4:3 and leave the 2D as
+    /// the game drew it.
+    pub flat: bool,
+    /// The frame buffer the 3D was last drawn into.
+    scene_fbp: Option<(u32, u32)>,
+    /// Frames since the last one with cutscene bars (black bands across
+    /// the top and bottom).
+    since_bars: u32,
+    /// An in-game cutscene is showing (bars seen in the last few frames).
+    pub cutscene: bool,
+    /// Native renderer marks (`Command::Native` frame, anchor) of models
+    /// and levels in the commands being planned: 3D whose VU1 draws are
+    /// off. Filled by the renderer before each `plan`.
+    pub native_3d: HashSet<(u64, u32)>,
+    /// Frames planned (for traces).
+    planned: u64,
+    /// Command indices of a full-screen picture drawn from its wide
+    /// version (`Renderer::scan_wide_art`): left full width, and the frame
+    /// is not flat.
+    pub art_draws: HashSet<usize>,
+}
+
+/// The shape changes for one frame: per command index, one map per
+/// primitive (six vertices for sprites, lines and points, three for
+/// triangles), or a single map for the whole draw.
+pub type Plan = HashMap<usize, Vec<Map>>;
+
+/// Vertices per primitive of a draw.
+pub fn prim_len(d: &Draw) -> usize {
+    match d.kind {
+        DrawKind::Triangles => 3,
+        _ => 6,
+    }
+}
+
+/// Geometry of the wide picture, in frame-buffer pixels.
+#[derive(Debug, Clone, Copy)]
+pub struct Layout {
+    /// Width of the game's display (512).
+    pub width: f32,
+    /// Vertical centre of the picture in frame-buffer lines.
+    pub cy: f32,
+    /// Field of view over the game's (1 = unchanged): EE-drawn 3D is
+    /// scaled by 1/fov about the centre, like VU1's.
+    pub fov: f32,
+    /// Cutscenes shown at the game's 4:3 framing: the 2D all stays in the
+    /// middle 4:3 part, the part that is shown.
+    pub cutscenes_43: bool,
+    /// Keep the 2D its true shape (off: stretched with the picture).
+    pub fix_2d: bool,
+    /// The squeeze: 4:3 over the picture's shape.
+    pub k: f32,
+    /// Half-width of the HUD area over half the display width (from `k`
+    /// for a 4:3 HUD to 1 for one at the screen's edges).
+    pub hud: f32,
+}
+
+impl Layout {
+    pub fn new(width: u32, aspect: f32, hud_aspect: f32) -> Self {
+        let aspect = aspect.max(4.0 / 3.0);
+        let k = (4.0 / 3.0) / aspect;
+        let hud = (hud_aspect.max(4.0 / 3.0).min(aspect)) / aspect;
+        Layout {
+            width: width.max(1) as f32,
+            cy: 224.0,
+            fov: 1.0,
+            cutscenes_43: false,
+            fix_2d: true,
+            k,
+            hud,
+        }
+    }
+
+    fn centre(&self) -> Map {
+        let c = self.width / 2.0;
+        Map::x(c, c, self.k)
+    }
+
+    /// EE-projected 3D: squeezed like VU1's, field of view included.
+    fn world(&self) -> Map {
+        let c = self.width / 2.0;
+        let f = self.fov.max(0.1);
+        Map {
+            from: c,
+            to: c,
+            k: self.k / f,
+            cy: self.cy,
+            ky: 1.0 / f,
+            world: true,
+        }
+    }
+
+    /// The map for a group spanning `x0..x1`, or `None` to leave it.
+    pub fn group(&self, x0: f32, x1: f32) -> Option<Map> {
+        let w = self.width;
+        let c = w / 2.0;
+        if !self.fix_2d {
+            return None;
+        }
+        // Layers are taken out piece by piece; a group that spans the
+        // screen is tiles of one (left alone), unless it hangs far off one
+        // side: then it is a box sliding in, kept centred below.
+        let off = 0.06 * w;
+        if covers(x0, x1, w) && x0 >= -off && x1 <= w + off {
+            return None;
+        }
+        // Wide elements (text boxes, a banner sliding across) stay centred:
+        // anchoring them would make them jump as they move.
+        // So do pieces hanging off the screen: they are sliding in or out,
+        // and anchoring them would move them when they stop.
+        if x1 - x0 > 0.6 * w || x0 < -2.0 || x1 > w + 2.0 {
+            return Some(self.centre());
+        }
+        let mid = (x0 + x1) / 2.0;
+        let half = c * self.hud;
+        Some(if x0 <= 0.25 * w && x1 <= 0.6 * w && mid < c {
+            Map::x(0.0, c - half, self.k)
+        } else if x1 >= 0.75 * w && x0 >= 0.4 * w && mid > c {
+            Map::x(w, c + half, self.k)
+        } else {
+            self.centre()
+        })
+    }
+}
+
+/// Whether `x0..x1` spans the whole display (a fade, a bar, a screen
+/// pass), as opposed to something wide that slides partly off it.
+pub(crate) fn covers(x0: f32, x1: f32, w: f32) -> bool {
+    // The dialogue box runs 14..498 of 512: close to the edges, but a
+    // box. A screen pass starts and ends within a few pixels of them, and
+    // may run well past them (haze, light shafts, a dimming panel): it is
+    // still a layer over the whole screen, and must not join the HUD.
+    let inside = 0.01 * w;
+    x0 <= inside && x1 >= w - inside
+}
+
+/// Whether a draw not from VU1 is 3D the game projected itself (effects,
+/// trails): depth that varies across it, or perspective texturing. The
+/// HUD is flat: one depth, and texel coordinates (`FST`) or a constant Q.
+/// A flat draw laid into the scene by depth: tested against the depth
+/// buffer (`GEQUAL` / `GREATER`) at one depth well in front of the far end,
+/// where the HUD sits (its depth is within a few steps of the maximum).
+/// Fog and dust layers, and screen-space particles.
+pub fn scene_layer(d: &Draw) -> bool {
+    let t = d.state.test;
+    let Some(v0) = d.vertices.first() else {
+        return false;
+    };
+    d.path != 1 && t.zte() && t.ztst() >= 2 && v0.z < 0x00ff_0000 && d.vertices.iter().all(|v| v.z == v0.z)
+}
+
+/// A [`scene_layer`] spanning much of the picture's width `w` (the sand
+/// haze in the arenas, fog): what the PC "haze" option leaves out.
+pub fn is_haze(d: &Draw, w: f32) -> bool {
+    if !d.state.tme || !d.state.abe {
+        return false;
+    }
+    let (x0, x1) = d
+        .vertices
+        .iter()
+        .fold((f32::MAX, f32::MIN), |a, v| (a.0.min(v.x), a.1.max(v.x)));
+    if scene_layer(d) {
+        return x1 - x0 >= 0.4 * w;
+    }
+    haze_sheet(d) && x1 - x0 >= w
+}
+
+/// The arena's sand haze as the game's CPU code draws it: big 3D sheets of
+/// palettised (8- or 4-bit) dust texture, blended `(Cs - Cd) * As + Cd`
+/// over the scene with the alpha channel kept, wider than the screen.
+fn haze_sheet(d: &Draw) -> bool {
+    let st = &d.state;
+    let a = st.alpha;
+    d.path == 2
+        && d.kind == sor_gs::draw::DrawKind::Triangles
+        && is_world(d)
+        && matches!(st.tex0.psm(), 0x13 | 0x14)
+        && st.frame.fbmsk() == 0xff00_0000
+        && (a.a(), a.b(), a.c(), a.d()) == (0, 1, 0, 1)
+}
+
+/// A [`scene_layer`] spanning much of the picture's width `w`, however it
+/// is blended: the haze itself, and the depth-tested passes that build its
+/// mask (the arena's sand haze writes one with blending off). Squeezed
+/// like the 3D, a mask left the haze in a 4:3 box in the middle.
+fn wide_layer(d: &Draw, w: f32) -> bool {
+    let (x0, x1) = d
+        .vertices
+        .iter()
+        .fold((f32::MAX, f32::MIN), |a, v| (a.0.min(v.x), a.1.max(v.x)));
+    x1 - x0 >= 0.4 * w
+}
+
+pub(crate) fn is_world(d: &Draw) -> bool {
+    let Some(v0) = d.vertices.first() else {
+        return false;
+    };
+    let z_varies = d.vertices.iter().any(|v| v.z != v0.z);
+    let q_varies = d.state.tme
+        && !d.state.fst
+        && d.vertices
+            .iter()
+            .any(|v| (v.q - v0.q).abs() > 1e-4 * v0.q.abs().max(1e-6));
+    (z_varies && d.state.test.zte()) || q_varies
+}
+
+fn trace() -> bool {
+    use std::sync::OnceLock;
+    static T: OnceLock<bool> = OnceLock::new();
+    *T.get_or_init(|| std::env::var_os("SOR_WIDE_TRACE").is_some())
+}
+
+struct Dsu(Vec<usize>);
+impl Dsu {
+    fn find(&mut self, mut a: usize) -> usize {
+        while self.0[a] != a {
+            self.0[a] = self.0[self.0[a]];
+            a = self.0[a];
+        }
+        a
+    }
+    fn join(&mut self, a: usize, b: usize) {
+        let (a, b) = (self.find(a), self.find(b));
+        if a != b {
+            self.0[a.max(b)] = a.min(b);
+        }
+    }
+}
+
+/// Above this many 2D primitives in a frame, whole draws are grouped
+/// instead (the pairwise grouping is quadratic).
+const MAX_PRIMS: usize = 3000;
+/// Pieces closer than this (GS pixels) belong together.
+const PAD: f32 = 6.0;
+
+impl WideState {
+    /// Plans the frames in `cmds` (one or more, each ended by a VSync) and
+    /// moves the state on. `is_target` tells whether a draw samples one of
+    /// the renderer's frame buffers (post-processing and screen copies: left
+    /// alone, their texture coordinates are tied to where they draw).
+    pub fn plan(
+        &mut self,
+        cmds: &[Command],
+        lay: Layout,
+        is_target: &dyn Fn(&Draw) -> bool,
+    ) -> Plan {
+        let mut plan = Plan::new();
+        let mut start = 0;
+        for (i, c) in cmds.iter().enumerate() {
+            if matches!(c, Command::VSync { .. }) {
+                self.plan_frame(cmds, start, i, lay, is_target, &mut plan);
+                start = i + 1;
+            }
+        }
+        if start < cmds.len() {
+            self.plan_frame(cmds, start, cmds.len(), lay, is_target, &mut plan);
+        }
+        plan
+    }
+
+    #[allow(clippy::needless_range_loop)]
+    fn plan_frame(
+        &mut self,
+        cmds: &[Command],
+        a: usize,
+        b: usize,
+        lay: Layout,
+        is_target: &dyn Fn(&Draw) -> bool,
+        plan: &mut Plan,
+    ) {
+        self.planned += 1;
+        let draws = || {
+            cmds[a..b]
+                .iter()
+                .enumerate()
+                .filter_map(move |(j, c)| match c {
+                    Command::Draw(d) => Some((a + j, d)),
+                    _ => None,
+                })
+        };
+        // The scene's buffer: where most of VU1's 3D went this frame.
+        let mut counts: HashMap<(u32, u32), usize> = HashMap::new();
+        for (_, d) in draws().filter(|(_, d)| d.path == 1) {
+            let f = d.state.frame;
+            if f.fbw() >= 8 {
+                *counts.entry((f.fbp(), f.fbw())).or_default() += d.vertices.len();
+            }
+        }
+        // With the native renderer on, models and levels turn VU1's draws
+        // off and leave a `Command::Native` mark: 3D all the same (without
+        // this every gameplay frame looked flat and was shown at 4:3).
+        for c in &cmds[a..b] {
+            if let Command::Native { frame, anchor, ctx } = c {
+                let f = ctx.frame;
+                if f.fbw() >= 8 && self.native_3d.contains(&(*frame, *anchor)) {
+                    *counts.entry((f.fbp(), f.fbw())).or_default() += 64;
+                }
+            }
+        }
+        let scene = counts.into_iter().max_by_key(|e| e.1).map(|e| e.0);
+        let art = draws().any(|(i, _)| self.art_draws.contains(&i));
+        if art {
+            // A wide picture fills the screen: as wide as the 3D, and its
+            // buffer is the scene's.
+            if let Some((_, d)) = draws().find(|(i, _)| self.art_draws.contains(i)) {
+                self.scene_fbp = Some((d.state.frame.fbp(), d.state.frame.fbw()));
+            }
+            self.flat_run = 0;
+            self.flat = false;
+        } else if scene.is_some() {
+            self.scene_fbp = scene;
+            self.flat_run = 0;
+            if self.flat && trace() {
+                eprintln!("wide: flat off at plan frame {}", self.planned);
+            }
+            self.flat = false;
+        } else {
+            self.flat_run = self.flat_run.saturating_add(1);
+            if self.flat_run >= FLAT_AFTER && lay.fix_2d {
+                if !self.flat && trace() {
+                    eprintln!("wide: flat on at plan frame {}", self.planned);
+                }
+                self.flat = true;
+            }
+        }
+        // Cutscene bars: full-width, untextured, dark bands at the top and
+        // the bottom of the scene's buffer.
+        if let Some(sc) = scene {
+            let (mut top, mut bottom) = (false, false);
+            for (_, d) in draws() {
+                let f = d.state.frame;
+                if d.path == 1 || (f.fbp(), f.fbw()) != sc || d.state.tme {
+                    continue;
+                }
+                for v in d.vertices.chunks(prim_len(d)) {
+                    let (mut x0, mut x1, mut y0, mut y1) = (f32::MAX, f32::MIN, f32::MAX, f32::MIN);
+                    for p in v {
+                        x0 = x0.min(p.x);
+                        x1 = x1.max(p.x);
+                        y0 = y0.min(p.y);
+                        y1 = y1.max(p.y);
+                    }
+                    let dark = v
+                        .iter()
+                        .all(|p| p.rgba[0] < 16 && p.rgba[1] < 16 && p.rgba[2] < 16);
+                    let h = y1 - y0;
+                    if !dark || x1 - x0 < FULL * lay.width || h < 8.0 || h > 0.3 * 2.0 * lay.cy {
+                        continue;
+                    }
+                    top |= y0 <= 2.0;
+                    bottom |= y1 >= 2.0 * lay.cy - 2.0;
+                }
+            }
+            if top && bottom {
+                self.since_bars = 0;
+                self.cutscene = true;
+            } else {
+                self.since_bars = self.since_bars.saturating_add(1);
+                if self.since_bars > 6 {
+                    self.cutscene = false;
+                }
+            }
+        }
+        let Some(scene) = self.scene_fbp.filter(|_| !self.flat) else {
+            return;
+        };
+        // Over a wide picture the 2D stays where it was on the picture.
+        let centred = lay.cutscenes_43 && self.cutscene || art;
+        if lay.k >= 0.999 && lay.fov == 1.0 {
+            return;
+        }
+        // 2D pieces to group: (command index, primitive, rect).
+        let mut pieces: Vec<(usize, usize, [f32; 4])> = Vec::new();
+        for (i, d) in draws() {
+            let f = d.state.frame;
+            if d.path == 1 || (f.fbp(), f.fbw()) != scene || d.vertices.is_empty() {
+                continue;
+            }
+            let t = d.state.test;
+            if trace() {
+                let r = d
+                    .vertices
+                    .iter()
+                    .fold([f32::MAX, f32::MIN], |a, v| [a[0].min(v.x), a[1].max(v.x)]);
+                let z = d
+                    .vertices
+                    .iter()
+                    .fold([u32::MAX, 0], |a, v| [a[0].min(v.z), a[1].max(v.z)]);
+                let q = d
+                    .vertices
+                    .iter()
+                    .fold([f32::MAX, f32::MIN], |a, v| [a[0].min(v.q), a[1].max(v.q)]);
+                eprintln!(
+                    "wide: draw {i} path {} zte {} ztst {} tme {} fst {} tgt {} kind {:?} n {} x {:.0}..{:.0} z {:x}..{:x} q {:.3}..{:.3} zmsk {}",
+                    d.path, t.zte(), t.ztst(), d.state.tme, d.state.fst, d.state.tme && is_target(d), d.kind, d.vertices.len(), r[0], r[1], z[0], z[1], q[0], q[1], d.state.zbuf.zmsk()
+                );
+            }
+            if d.state.tme && is_target(d) || self.art_draws.contains(&i) {
+                continue;
+            }
+            if is_world(d) {
+                // EE-projected 3D: squeezed like VU1's.
+                plan.insert(i, vec![lay.world()]);
+                continue;
+            }
+            if scene_layer(d) {
+                // Haze, dust and fog laid in the scene's depth: large ones
+                // cover the picture (left as drawn, stretched with it);
+                // small ones are particles, squeezed like the 3D. Never
+                // part of the HUD.
+                if !wide_layer(d, lay.width) {
+                    plan.insert(i, vec![lay.world()]);
+                }
+                continue;
+            }
+            let n = prim_len(d);
+            for (p, v) in d.vertices.chunks(n).enumerate() {
+                let mut r = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+                for v in v {
+                    r[0] = r[0].min(v.x);
+                    r[1] = r[1].min(v.y);
+                    r[2] = r[2].max(v.x);
+                    r[3] = r[3].max(v.y);
+                }
+                // Full-width pieces (clears, fades, bars) stay as drawn and
+                // must not tie everything they cover into one group.
+                if covers(r[0], r[2], lay.width) {
+                    continue;
+                }
+                pieces.push((i, p, r));
+            }
+        }
+        // Full-screen layers drawn as a grid of equal tiles (film grain,
+        // the game's screen filters): left as drawn, like a full-width
+        // piece. Keyed by the texture they repeat.
+        {
+            let mut tiles: HashMap<u64, ([f32; 2], usize, [f32; 2], bool)> = HashMap::new();
+            for (i, _, r) in &pieces {
+                let Command::Draw(d) = &cmds[*i] else {
+                    continue;
+                };
+                let key = if d.state.tme {
+                    d.state.tex0.0
+                } else {
+                    u64::MAX
+                };
+                let wh = [r[2] - r[0], r[3] - r[1]];
+                let e = tiles
+                    .entry(key)
+                    .or_insert(([f32::MAX, f32::MIN], 0, wh, true));
+                e.0 = [e.0[0].min(r[0]), e.0[1].max(r[2])];
+                e.1 += 1;
+                e.3 &= (wh[0] - e.2[0]).abs() <= 1.0 && (wh[1] - e.2[1]).abs() <= 1.0;
+            }
+            let layer = |d: &Draw| {
+                let key = if d.state.tme {
+                    d.state.tex0.0
+                } else {
+                    u64::MAX
+                };
+                tiles
+                    .get(&key)
+                    .is_some_and(|e| e.3 && e.1 >= 4 && e.0[1] - e.0[0] >= FULL * lay.width)
+            };
+            pieces.retain(|(i, _, _)| match &cmds[*i] {
+                Command::Draw(d) => !layer(d),
+                _ => false,
+            });
+        }
+        if trace() {
+            for (i, p, r) in &pieces {
+                eprintln!(
+                    "wide: piece {i}/{p} {:.0},{:.0}..{:.0},{:.0}",
+                    r[0], r[1], r[2], r[3]
+                );
+            }
+        }
+        if pieces.is_empty() {
+            return;
+        }
+        // Too many to pair up: one rect per draw.
+        if pieces.len() > MAX_PRIMS {
+            let mut per: Vec<(usize, usize, [f32; 4])> = Vec::new();
+            for (i, _, r) in pieces {
+                match per.last_mut() {
+                    Some(l) if l.0 == i => {
+                        l.2 = [
+                            l.2[0].min(r[0]),
+                            l.2[1].min(r[1]),
+                            l.2[2].max(r[2]),
+                            l.2[3].max(r[3]),
+                        ];
+                    }
+                    _ => per.push((i, usize::MAX, r)),
+                }
+            }
+            pieces = per;
+        }
+        let n = pieces.len();
+        let mut dsu = Dsu((0..n).collect());
+        // Pieces belong together when one mostly covers the other (a bar in
+        // its frame, text on its box), or when they touch and were drawn
+        // one after the other (the parts of one frame). Two elements that
+        // only brush each other (a banner over the end of the health bar)
+        // stay apart.
+        let area = |r: [f32; 4]| ((r[2] - r[0]).max(1.0)) * ((r[3] - r[1]).max(1.0));
+        let tex = |i: usize| match &cmds[i] {
+            Command::Draw(d) if d.state.tme => d.state.tex0.0,
+            _ => u64::MAX,
+        };
+        // Pieces hanging off screen that are mostly off it or wider than
+        // the HUD (sheets and banners sweeping across) never join others:
+        // they would make the health bar's group hang off the edge, and it
+        // would be centred.
+        let w = lay.width;
+        let off = |r: [f32; 4]| {
+            let rw = r[2] - r[0];
+            (r[0] < -2.0 || r[2] > w + 2.0)
+                && (rw > 0.6 * w || r[2].min(w) - r[0].max(0.0) < 0.5 * rw)
+        };
+        for x in 0..n {
+            let (dx, r) = (pieces[x].0, pieces[x].2);
+            for y in x + 1..n {
+                let (dy, s) = (pieces[y].0, pieces[y].2);
+                if off(r) != off(s) {
+                    continue;
+                }
+                // One draw's pieces on the same band are one element: a text
+                // box's left and right corners come in one draw, its middle
+                // pieces in later ones.
+                if dx == dy && r[1] < s[3] && s[1] < r[3] {
+                    dsu.join(x, y);
+                    continue;
+                }
+                if !(r[0] - PAD <= s[2]
+                    && s[0] - PAD <= r[2]
+                    && r[1] - PAD <= s[3]
+                    && s[1] - PAD <= r[3])
+                {
+                    continue;
+                }
+                let iw = r[2].min(s[2]) - r[0].max(s[0]);
+                let ih = r[3].min(s[3]) - r[1].max(s[1]);
+                let covered = iw > 0.0 && ih > 0.0 && iw * ih >= 0.5 * area(r).min(area(s));
+                // Touching pieces drawn one after the other, or cut from
+                // the same texture (the parts of one frame), belong together.
+                if covered || dx.abs_diff(dy) <= 2 || tex(dx) == tex(dy) {
+                    dsu.join(x, y);
+                }
+            }
+        }
+        let mut span: HashMap<usize, [f32; 2]> = HashMap::new();
+        for x in 0..n {
+            let g = dsu.find(x);
+            let r = pieces[x].2;
+            let e = span.entry(g).or_insert([f32::MAX, f32::MIN]);
+            e[0] = e[0].min(r[0]);
+            e[1] = e[1].max(r[2]);
+        }
+        let ident = IDENT;
+        if lay.k >= 0.999 {
+            // Only the field of view changed: the 2D stays as drawn.
+            plan.retain(|_, v| v.iter().any(|m| !m.is_ident()));
+            return;
+        }
+        if trace() {
+            for (g, s) in &span {
+                eprintln!(
+                    "wide: group {g} x {:.0}..{:.0} -> {:?}",
+                    s[0],
+                    s[1],
+                    lay.group(s[0], s[1])
+                );
+            }
+        }
+        for x in 0..n {
+            let s = span[&dsu.find(x)];
+            let m = match lay.group(s[0], s[1]) {
+                Some(_) if centred => lay.centre(),
+                g => g.unwrap_or(ident),
+            };
+            let (i, p) = (pieces[x].0, pieces[x].1);
+            let Command::Draw(d) = &cmds[i] else {
+                continue;
+            };
+            let prims = d.vertices.len().div_ceil(prim_len(d));
+            let e = plan.entry(i).or_insert_with(|| vec![ident; prims]);
+            if p == usize::MAX {
+                e.iter_mut().for_each(|q| *q = m);
+            } else if let Some(q) = e.get_mut(p) {
+                *q = m;
+            }
+        }
+        plan.retain(|_, v| v.iter().any(|m| !m.is_ident()));
+    }
+}
+
+/// `d` with `maps` applied (one per primitive, or one for all), its scissor
+/// widened to cover where the pieces went.
+pub fn apply(d: &Draw, maps: &[Map]) -> Draw {
+    let mut out = d.clone();
+    let n = prim_len(d);
+    let sc = d.state.scissor;
+    let (mut x0, mut x1) = (f32::MAX, f32::MIN);
+    for (p, v) in out.vertices.chunks_mut(n).enumerate() {
+        let m = maps.get(p).or(maps.first()).copied().unwrap_or(IDENT);
+        for v in v.iter_mut() {
+            v.x = m.apply(v.x);
+            v.y = m.apply_y(v.y);
+        }
+        x0 = x0.min(m.apply(sc.x0() as f32));
+        x1 = x1.max(m.apply(sc.x1() as f32 + 1.0) - 1.0);
+        if m.world {
+            // 3D squeezed into the wider view still reaches the screen's
+            // edges: the game's scissor (the screen) stays. Squeezing it
+            // too cut the arena's sand haze off at the 4:3 edges.
+            x0 = x0.min(sc.x0() as f32);
+            x1 = x1.max(sc.x1() as f32);
+        }
+    }
+    if x0 <= x1 {
+        let x0 = (x0.floor().max(0.0) as u64).min(2047);
+        let x1 = (x1.ceil().max(0.0) as u64).min(2047);
+        let s = sc.0 & !(0x7ff | (0x7ff << 16));
+        out.state.scissor = sor_gs::regs::Scissor(s | x0 | (x1 << 16));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn groups_go_to_their_edge() {
+        // 32:9, HUD at the screen's edges.
+        let l = Layout::new(512, 32.0 / 9.0, f32::INFINITY);
+        assert!((l.k - 0.375).abs() < 1e-6);
+        // A box at the left edge keeps touching the left edge.
+        let m = l.group(10.0, 200.0).unwrap();
+        assert!((m.apply(10.0) - 10.0 * 0.375).abs() < 1e-4);
+        // At the right edge, the right edge.
+        let m = l.group(400.0, 502.0).unwrap();
+        assert!((m.apply(512.0) - 512.0).abs() < 1e-4);
+        // In the middle, squeezed about the centre.
+        let m = l.group(200.0, 300.0).unwrap();
+        assert!((m.apply(256.0) - 256.0).abs() < 1e-4);
+        assert!((m.apply(200.0) - (256.0 - 56.0 * 0.375)).abs() < 1e-4);
+        // A box sliding in from the right stays centred, as does a wide
+        // one partly off screen, instead of jumping or being left alone.
+        let m = l.group(377.0, 572.0).unwrap();
+        assert!((m.apply(256.0) - 256.0).abs() < 1e-4);
+        let m = l.group(10.0, 572.0).unwrap();
+        assert!((m.apply(256.0) - 256.0).abs() < 1e-4);
+        // A wide box across the middle stays centred.
+        let m = l.group(10.0, 498.0).unwrap();
+        assert!((m.apply(256.0) - 256.0).abs() < 1e-4);
+        // Full width: left alone.
+        assert!(l.group(0.0, 512.0).is_none());
+        // A layer running past both edges (haze, light shafts): left alone.
+        assert!(covers(-60.0, 600.0, 512.0));
+    }
+
+    #[test]
+    fn native_3d_is_not_flat() {
+        // Gameplay with the native renderer: no VU1 draws, only marks.
+        let l = Layout::new(512, 16.0 / 9.0, f32::INFINITY);
+        let mark = |f: u64| Command::Native {
+            frame: f,
+            anchor: 0,
+            ctx: Box::new(sor_gs::draw::NativeCtx {
+                frame: sor_gs::regs::Frame(8 << 16),
+                ..Default::default()
+            }),
+        };
+        let vs = Command::VSync { field: 0 };
+        let mut w = WideState::default();
+        for f in 0..30 {
+            w.native_3d.clear();
+            w.native_3d.insert((f, 0));
+            w.plan(&[mark(f), vs.clone()], l, &|_| false);
+        }
+        assert!(!w.flat);
+        // The same marks when they are not models or levels: a menu.
+        for f in 30..60 {
+            w.native_3d.clear();
+            w.plan(&[mark(f), vs.clone()], l, &|_| false);
+        }
+        assert!(w.flat);
+    }
+
+    #[test]
+    fn hud_area_can_be_narrower() {
+        // 32:9 with a 16:9 HUD: the left edge of the HUD area is a quarter
+        // of the way in.
+        let l = Layout::new(512, 32.0 / 9.0, 16.0 / 9.0);
+        let m = l.group(0.0, 100.0).unwrap();
+        assert!((m.apply(0.0) - 128.0).abs() < 1e-4);
+        // A 4:3 HUD is the old frame, squeezed about the centre.
+        let l = Layout::new(512, 21.0 / 9.0, 4.0 / 3.0);
+        let m = l.group(0.0, 100.0).unwrap();
+        assert!((m.apply(0.0) - (256.0 - 256.0 * l.k)).abs() < 1e-3);
+    }
+}

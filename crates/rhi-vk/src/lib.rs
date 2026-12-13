@@ -1,0 +1,342 @@
+//! Vulkan backend for the native renderer, on `ash`.
+//!
+//! The native renderer draws through wgpu today. This crate is the
+//! dedicated Vulkan path the plan (`docs/native/PLAN.md`, "Backend
+//! choice") moves to: it owns the instance and device, so the vendor SDKs
+//! (DLSS / Streamline, FSR, XeSS, frame generation) get the raw handles and
+//! extensions they need, and per-frame cost is ours to control.
+//!
+//! Shaders stay in WGSL, shared with the wgpu backend, and are compiled to
+//! SPIR-V with naga ([`shader`]). Rendering uses dynamic rendering and
+//! synchronization2 (Vulkan 1.3), so there are no render-pass objects.
+//!
+//! Safety: every `unsafe` block is a Vulkan call. The rules this crate keeps
+//! are the usual ones: handles are destroyed once, after the GPU is done
+//! with them (`Context::wait_idle` before drop, or a fence), objects are
+//! created and destroyed from the device that made them, and all create-info
+//! structs outlive the call that reads them.
+
+pub mod cmd;
+pub mod pipeline;
+pub mod resource;
+pub mod shader;
+#[cfg(feature = "wgpu")]
+pub mod shared;
+
+use ash::vk;
+use std::ffi::{c_char, CStr};
+use std::sync::Mutex;
+
+pub use ash;
+
+/// Errors from this crate.
+#[derive(Debug)]
+pub enum Error {
+    /// The Vulkan loader could not be found.
+    Loader(String),
+    /// A Vulkan call failed.
+    Vk(&'static str, vk::Result),
+    /// No device has what the renderer needs.
+    NoDevice(String),
+    /// Memory allocation failed.
+    Alloc(String),
+    /// A shader did not compile.
+    Shader(String),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::Loader(e) => write!(f, "Vulkan loader: {e}"),
+            Error::Vk(what, r) => write!(f, "{what}: {r:?}"),
+            Error::NoDevice(e) => write!(f, "no suitable Vulkan device: {e}"),
+            Error::Alloc(e) => write!(f, "allocation: {e}"),
+            Error::Shader(e) => write!(f, "shader: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+pub(crate) trait VkCtx<T> {
+    fn ctx(self, what: &'static str) -> Result<T>;
+}
+
+impl<T> VkCtx<T> for std::result::Result<T, vk::Result> {
+    fn ctx(self, what: &'static str) -> Result<T> {
+        self.map_err(|r| Error::Vk(what, r))
+    }
+}
+
+/// How to open the device.
+#[derive(Clone, Debug, Default)]
+pub struct Options {
+    /// Turn on the Khronos validation layer when it is installed.
+    pub validation: bool,
+    /// Prefer this adapter by name (substring, any case), e.g. "5080".
+    pub prefer: Option<String>,
+    /// Instance extensions the caller needs (e.g. surface extensions for a
+    /// window, or what an SDK asks for).
+    pub instance_extensions: Vec<&'static CStr>,
+    /// Device extensions the caller needs beyond the core set (an SDK's
+    /// list, `VK_KHR_swapchain` for a window).
+    pub device_extensions: Vec<&'static CStr>,
+}
+
+/// What the chosen device is.
+#[derive(Clone, Debug)]
+pub struct DeviceInfo {
+    pub name: String,
+    pub vendor_id: u32,
+    pub device_type: vk::PhysicalDeviceType,
+    pub api_version: u32,
+    pub driver_version: u32,
+    /// The device can trace rays (acceleration structures and ray query).
+    pub ray_query: bool,
+}
+
+/// The instance, the device and its one graphics+compute queue.
+pub struct Context {
+    pub entry: ash::Entry,
+    pub instance: ash::Instance,
+    pub physical: vk::PhysicalDevice,
+    pub device: ash::Device,
+    pub queue: vk::Queue,
+    pub queue_family: u32,
+    pub info: DeviceInfo,
+    /// Extensions turned on, for handing the device to wgpu or an SDK.
+    pub instance_extensions: Vec<&'static CStr>,
+    pub device_extensions: Vec<&'static CStr>,
+    pub(crate) allocator: Mutex<Option<gpu_allocator::vulkan::Allocator>>,
+    /// Pool for one-shot command buffers ([`Context::submit_now`]).
+    pub(crate) oneshot_pool: Mutex<vk::CommandPool>,
+    /// False when the device and instance belong to wgpu ([`shared`]).
+    pub(crate) owns_device: bool,
+    /// The device was made with buffer device addresses on.
+    pub buffer_device_address: bool,
+}
+
+const VALIDATION: &CStr = c"VK_LAYER_KHRONOS_validation";
+
+fn name_of(raw: &[c_char]) -> String {
+    // SAFETY: Vulkan property names are NUL-terminated inside their array.
+    unsafe { CStr::from_ptr(raw.as_ptr()) }.to_string_lossy().into_owned()
+}
+
+impl Context {
+    /// Opens the best device: discrete first, then the `prefer` name, and
+    /// it must have Vulkan 1.3 (dynamic rendering, synchronization2,
+    /// timeline semaphores) and a graphics+compute queue.
+    pub fn new(opts: &Options) -> Result<Self> {
+        // SAFETY: loads the system Vulkan loader; nothing else runs during it.
+        let entry = unsafe { ash::Entry::load() }.map_err(|e| Error::Loader(e.to_string()))?;
+
+        // SAFETY: plain enumeration calls on a valid entry.
+        let layers = unsafe { entry.enumerate_instance_layer_properties() }.ctx("enumerate layers")?;
+        let has_validation = layers.iter().any(|l| name_of(&l.layer_name) == "VK_LAYER_KHRONOS_validation");
+        let layer_ptrs: Vec<*const c_char> = if opts.validation && has_validation {
+            vec![VALIDATION.as_ptr()]
+        } else {
+            if opts.validation {
+                log::warn!("rhi-vk: validation asked for but the layer is not installed");
+            }
+            Vec::new()
+        };
+        let mut instance_extensions = opts.instance_extensions.clone();
+        // SAFETY: as above.
+        let available = unsafe { entry.enumerate_instance_extension_properties(None) }.ctx("enumerate instance extensions")?;
+        let has_ext = |n: &CStr| available.iter().any(|e| name_of(&e.extension_name) == n.to_string_lossy());
+        if has_ext(ash::ext::debug_utils::NAME) && !instance_extensions.contains(&ash::ext::debug_utils::NAME) {
+            instance_extensions.push(ash::ext::debug_utils::NAME);
+        }
+        let ext_ptrs: Vec<*const c_char> = instance_extensions.iter().map(|e| e.as_ptr()).collect();
+
+        let app = vk::ApplicationInfo::default()
+            .application_name(c"Shadow of Rome Reforged")
+            .engine_name(c"sor-native")
+            .api_version(vk::API_VERSION_1_3);
+        let ci = vk::InstanceCreateInfo::default()
+            .application_info(&app)
+            .enabled_layer_names(&layer_ptrs)
+            .enabled_extension_names(&ext_ptrs);
+        // SAFETY: `ci` and everything it points at live through the call.
+        let instance = unsafe { entry.create_instance(&ci, None) }.ctx("vkCreateInstance")?;
+
+        match Self::open_device(&entry, &instance, opts, instance_extensions) {
+            Ok(c) => Ok(c),
+            Err(e) => {
+                // SAFETY: nothing was made from the instance on this path.
+                unsafe { instance.destroy_instance(None) };
+                Err(e)
+            }
+        }
+    }
+
+    fn open_device(
+        entry: &ash::Entry,
+        instance: &ash::Instance,
+        opts: &Options,
+        instance_extensions: Vec<&'static CStr>,
+    ) -> Result<Self> {
+        // SAFETY: enumeration on a valid instance.
+        let physicals = unsafe { instance.enumerate_physical_devices() }.ctx("enumerate devices")?;
+        let mut best: Option<(i32, vk::PhysicalDevice, u32, vk::PhysicalDeviceProperties)> = None;
+        let mut why = Vec::new();
+        for pd in physicals {
+            // SAFETY: queries on a physical device from this instance.
+            let props = unsafe { instance.get_physical_device_properties(pd) };
+            let name = name_of(&props.device_name);
+            if vk::api_version_major(props.api_version) < 1
+                || (vk::api_version_major(props.api_version) == 1 && vk::api_version_minor(props.api_version) < 3)
+            {
+                why.push(format!("{name}: Vulkan {}.{}", vk::api_version_major(props.api_version), vk::api_version_minor(props.api_version)));
+                continue;
+            }
+            // SAFETY: as above.
+            let families = unsafe { instance.get_physical_device_queue_family_properties(pd) };
+            let Some(family) = families
+                .iter()
+                .position(|f| f.queue_flags.contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE))
+            else {
+                why.push(format!("{name}: no graphics+compute queue"));
+                continue;
+            };
+            let mut score = match props.device_type {
+                vk::PhysicalDeviceType::DISCRETE_GPU => 300,
+                vk::PhysicalDeviceType::INTEGRATED_GPU => 200,
+                vk::PhysicalDeviceType::VIRTUAL_GPU => 100,
+                _ => 0,
+            };
+            if let Some(p) = &opts.prefer {
+                if name.to_lowercase().contains(&p.to_lowercase()) {
+                    score += 1000;
+                }
+            }
+            if best.as_ref().map_or(true, |b| score > b.0) {
+                best = Some((score, pd, family as u32, props));
+            }
+        }
+        let (_, physical, queue_family, props) = best.ok_or_else(|| Error::NoDevice(why.join("; ")))?;
+
+        // SAFETY: enumeration on a valid physical device.
+        let available = unsafe { instance.enumerate_device_extension_properties(physical) }.ctx("enumerate device extensions")?;
+        let has = |n: &CStr| available.iter().any(|e| name_of(&e.extension_name) == n.to_string_lossy());
+        let mut device_extensions: Vec<&'static CStr> = opts.device_extensions.clone();
+        for missing in device_extensions.iter().filter(|e| !has(e)) {
+            return Err(Error::NoDevice(format!("{} lacks {}", name_of(&props.device_name), missing.to_string_lossy())));
+        }
+        let ray_query = has(ash::khr::acceleration_structure::NAME)
+            && has(ash::khr::ray_query::NAME)
+            && has(ash::khr::deferred_host_operations::NAME);
+        if ray_query {
+            for e in [
+                ash::khr::acceleration_structure::NAME,
+                ash::khr::ray_query::NAME,
+                ash::khr::deferred_host_operations::NAME,
+            ] {
+                if !device_extensions.contains(&e) {
+                    device_extensions.push(e);
+                }
+            }
+        }
+        let ext_ptrs: Vec<*const c_char> = device_extensions.iter().map(|e| e.as_ptr()).collect();
+
+        let mut v13 = vk::PhysicalDeviceVulkan13Features::default()
+            .dynamic_rendering(true)
+            .synchronization2(true);
+        let mut v12 = vk::PhysicalDeviceVulkan12Features::default()
+            .timeline_semaphore(true)
+            .buffer_device_address(true)
+            .descriptor_indexing(true)
+            .runtime_descriptor_array(true)
+            .descriptor_binding_partially_bound(true)
+            .descriptor_binding_sampled_image_update_after_bind(true)
+            .shader_sampled_image_array_non_uniform_indexing(true);
+        let mut as_feat = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default().acceleration_structure(true);
+        let mut rq_feat = vk::PhysicalDeviceRayQueryFeaturesKHR::default().ray_query(true);
+        let base = vk::PhysicalDeviceFeatures::default()
+            .sampler_anisotropy(true)
+            .independent_blend(true)
+            .fill_mode_non_solid(true);
+        let mut f2 = vk::PhysicalDeviceFeatures2::default().features(base).push_next(&mut v12).push_next(&mut v13);
+        if ray_query {
+            f2 = f2.push_next(&mut as_feat).push_next(&mut rq_feat);
+        }
+        let prio = [1.0f32];
+        let qci = [vk::DeviceQueueCreateInfo::default().queue_family_index(queue_family).queue_priorities(&prio)];
+        let dci = vk::DeviceCreateInfo::default()
+            .queue_create_infos(&qci)
+            .enabled_extension_names(&ext_ptrs)
+            .push_next(&mut f2);
+        // SAFETY: `dci` and its chain live through the call.
+        let device = unsafe { instance.create_device(physical, &dci, None) }.ctx("vkCreateDevice")?;
+        // SAFETY: family and index 0 were requested above.
+        let queue = unsafe { device.get_device_queue(queue_family, 0) };
+
+        let allocator = gpu_allocator::vulkan::Allocator::new(&gpu_allocator::vulkan::AllocatorCreateDesc {
+            instance: instance.clone(),
+            device: device.clone(),
+            physical_device: physical,
+            debug_settings: Default::default(),
+            buffer_device_address: true,
+            allocation_sizes: Default::default(),
+        })
+        .map_err(|e| Error::Alloc(e.to_string()))?;
+
+        let pci = vk::CommandPoolCreateInfo::default()
+            .queue_family_index(queue_family)
+            .flags(vk::CommandPoolCreateFlags::TRANSIENT | vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
+        // SAFETY: valid device and create info.
+        let oneshot_pool = unsafe { device.create_command_pool(&pci, None) }.ctx("vkCreateCommandPool")?;
+
+        let info = DeviceInfo {
+            name: name_of(&props.device_name),
+            vendor_id: props.vendor_id,
+            device_type: props.device_type,
+            api_version: props.api_version,
+            driver_version: props.driver_version,
+            ray_query,
+        };
+        log::info!("rhi-vk: {} (Vulkan {}.{}), ray query {}", info.name, vk::api_version_major(info.api_version), vk::api_version_minor(info.api_version), ray_query);
+        Ok(Context {
+            entry: entry.clone(),
+            instance: instance.clone(),
+            physical,
+            device,
+            queue,
+            queue_family,
+            info,
+            instance_extensions,
+            device_extensions,
+            allocator: Mutex::new(Some(allocator)),
+            oneshot_pool: Mutex::new(oneshot_pool),
+            owns_device: true,
+            buffer_device_address: true,
+        })
+    }
+
+    /// Waits until the GPU has finished all submitted work.
+    pub fn wait_idle(&self) -> Result<()> {
+        // SAFETY: valid device.
+        unsafe { self.device.device_wait_idle() }.ctx("vkDeviceWaitIdle")
+    }
+}
+
+impl Drop for Context {
+    fn drop(&mut self) {
+        // SAFETY: waits for the GPU, then destroys what this context made,
+        // children before parents. Resources made from it must be dropped
+        // first (they hold a reference to it, so they are).
+        unsafe {
+            let _ = self.device.device_wait_idle();
+            self.device.destroy_command_pool(*self.oneshot_pool.get_mut().unwrap(), None);
+            drop(self.allocator.get_mut().unwrap().take());
+            if self.owns_device {
+                self.device.destroy_device(None);
+                self.instance.destroy_instance(None);
+            }
+        }
+    }
+}

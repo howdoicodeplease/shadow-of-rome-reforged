@@ -1,0 +1,304 @@
+// Native VU1 stage[0..7]: level geometry. Prelit vertex colours, optional
+// four point lights (stage[2]/[3]/[6]/[7]), guard-band triangle reject or
+// full clipping (stage[4..7]), optional screen-space back-face test
+// (stage[1]/[3]/[5]/[7]), per-vertex fog.
+// Follows `reference.rs` (`stage_vertex`, `stage_back_facing`) line for
+// line (docs/vu1/stage.md §3, §5).
+//
+// Vertices are pulled from storage buffers. `tris` holds, per triangle,
+// the index i of the vertex that closes it; the triangle is (i-2, i-1, i)
+// of the part's one long strip, so all three corners are read by every
+// corner (reject and back-face need them all).
+
+struct Params {
+    wc: mat4x4<f32>,
+    ws: mat4x4<f32>,
+    // Rows: light colour j (rgb, radius).
+    lc: mat4x4<f32>,
+    // Rows 0..2: x, y, z of lights 0..3; row 3: k^2 per light.
+    lv: mat4x4<f32>,
+    // xy: XYOFFSET in pixels; zw: target size in GS pixels.
+    offset_size: vec4<f32>,
+    // x: alpha (0..255 raw), y: depth scale, z: alpha-test reference (-1 =
+    // off), w: fog scale fs.
+    misc: vec4<f32>,
+    // x: bit 0 back-face test, bit 1 lit, bit 2 clipping; y: textured, z:
+    // tfx, w: tcc.
+    flags: vec4<u32>,
+    // rgb: FOGCOL (0..255); w: 1 when the part is fogged (PRIM.FGE).
+    fog: vec4<f32>,
+    prev_ws: mat4x4<f32>,
+    // xy: jitter in GS pixels; z: 1 when prev_ws is last frame's.
+    jitter: vec4<f32>,
+};
+
+struct Vertex {
+    pos: vec3<f32>,
+    uv: u32, // u16 u | u16 v << 16
+    rgbf: u32, // r | g << 8 | b << 16 | f << 24
+};
+
+@group(0) @binding(0) var<uniform> P: Params;
+@group(0) @binding(1) var<storage, read> verts: array<Vertex>;
+@group(0) @binding(2) var<storage, read> tris: array<u32>;
+@group(1) @binding(0) var tex: texture_2d<f32>;
+@group(1) @binding(1) var samp: sampler;
+
+struct VOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) @interpolate(linear) color: vec4<f32>,
+    @location(1) @interpolate(linear) stq: vec3<f32>,
+    @location(2) @interpolate(linear) motion: vec2<f32>,
+    // XYZF2.F, 0..255.
+    @location(3) @interpolate(linear) fog: f32,
+    // 1: PRIM.FGE cleared (a clipped piece, Prim1).
+    @location(4) @interpolate(flat) no_fog: u32,
+};
+
+fn outside(k: vec4<f32>) -> bool {
+    return any(abs(k.xyz) > vec3(abs(k.w)));
+}
+
+// VU CLIPw flags: bit 0 +x, 1 -x, 2 +y, 3 -y, 4 +z, 5 -z (against |w|).
+fn clip_flags(k: vec4<f32>) -> u32 {
+    let w = abs(k.w);
+    var f = 0u;
+    if (k.x > w) { f |= 1u; }
+    if (k.x < -w) { f |= 2u; }
+    if (k.y > w) { f |= 4u; }
+    if (k.y < -w) { f |= 8u; }
+    if (k.z > w) { f |= 16u; }
+    if (k.z < -w) { f |= 32u; }
+    return f;
+}
+
+fn lit(p: vec3<f32>, c: vec3<f32>) -> vec3<f32> {
+    let dx = P.lv[0] - vec4(p.x);
+    let dy = P.lv[1] - vec4(p.y);
+    let dz = P.lv[2] - vec4(p.z);
+    let a = max(vec4(1.0) - (dx * dx + dy * dy + dz * dz) * P.lv[3], vec4(0.0));
+    let col = c + P.lc[0].xyz * 128.0 * a.x + P.lc[1].xyz * 128.0 * a.y + P.lc[2].xyz * 128.0 * a.z + P.lc[3].xyz * 128.0 * a.w;
+    return trunc(clamp(col, vec3(0.0), vec3(255.0)));
+}
+
+// A clipper record (reference.rs `ClipRec`): clip-space position, object
+// position, output colour, UV.
+struct Rec {
+    k: vec4<f32>,
+    p: vec3<f32>,
+    col: vec3<f32>,
+    uv: vec2<f32>,
+};
+
+// Smallest clip w a clipped piece keeps (reference.rs CLIP_MIN_W).
+const CLIP_MIN_W: f32 = 1e-3;
+
+fn plane_out(k: vec4<f32>, pl: u32) -> bool {
+    if (pl == 0u) { return k.z < -abs(k.w); }
+    if (pl == 1u) { return k.z > abs(k.w); }
+    return k.w < CLIP_MIN_W;
+}
+
+fn plane_dist(k: vec4<f32>, pl: u32) -> f32 {
+    if (pl == 0u) { return k.z + k.w; }
+    if (pl == 1u) { return k.z - k.w; }
+    return k.w - CLIP_MIN_W;
+}
+
+fn cut(p: Rec, q: Rec, pl: u32) -> Rec {
+    let dp = plane_dist(p.k, pl);
+    let dq = plane_dist(q.k, pl);
+    let t = abs(dp / (dq - dp));
+    var r: Rec;
+    r.k = (q.k - p.k) * t + p.k;
+    r.p = (q.p - p.p) * t + p.p;
+    r.col = (q.col - p.col) * t + p.col;
+    r.uv = (q.uv - p.uv) * t + p.uv;
+    return r;
+}
+
+fn screen_xy(p: vec3<f32>) -> vec2<f32> {
+    let s = P.ws * vec4(p, 1.0);
+    return s.xy * (1.0 / s.w);
+}
+
+// cz of (p1 - p2) x (p0 - p2) against f bit 0 (stage.md §5.1).
+fn back_facing(p0: vec2<f32>, p1: vec2<f32>, p2: vec2<f32>, parity: bool) -> bool {
+    let a = p1 - p2;
+    let b = p0 - p2;
+    let cz = a.x * b.y - b.x * a.y;
+    if (parity) {
+        return cz < 0.0;
+    }
+    return cz >= 0.0;
+}
+
+// The GS vertex of an object-space point (reference.rs `stage_gs`).
+fn gs_vertex(pos: vec3<f32>, uv: vec2<f32>, rgb: vec3<f32>, no_fog: bool) -> VOut {
+    var o: VOut;
+    let p = vec4(pos, 1.0);
+    let s = P.ws * p;
+    let q = 1.0 / s.w;
+    let xy = trunc(s.xy * q * 16.0) / 16.0 - P.offset_size.xy;
+    let z = floor(trunc(s.z * q * 16.0) / 16.0);
+    let jx = xy + P.jitter.xy;
+    o.pos = vec4(jx.x / P.offset_size.z * 2.0 - 1.0, 1.0 - jx.y / P.offset_size.w * 2.0, clamp(z * P.misc.y, 0.0, 1.0), 1.0);
+    o.motion = vec2(0.0);
+    if (P.jitter.z != 0.0) {
+        let pp = P.prev_ws * p;
+        o.motion = pp.xy / pp.w - s.xy * q;
+    }
+    o.color = vec4(rgb, P.misc.x);
+    o.stq = vec3(uv * q, q);
+    // F = bits 4..11 of FTOI4(min(fs * z / w, 255)), no lower clamp.
+    let f = min(P.misc.w * s.z * q, 255.0);
+    o.fog = f32(u32(i32(trunc(f * 16.0)) >> 4u) & 0xffu);
+    o.no_fog = u32(no_fog);
+    return o;
+}
+
+fn dropped() -> VOut {
+    var o: VOut;
+    o.pos = vec4(-2.0, -2.0, 0.0, 1.0);
+    return o;
+}
+
+// Without clipping (flags.x bit 2 clear) three invocations per triangle:
+// the strip triangle, dropped if any vertex is outside Wc. With clipping
+// (stage[4..7]) nine: up to three fan triangles of the triangle's visible
+// piece (docs/vu1/clipping.md; reference.rs `stage_clip_polygon`).
+@vertex
+fn vs(@builtin(vertex_index) vi: u32) -> VOut {
+    let clip = (P.flags.x & 4u) != 0u;
+    var per = 3u;
+    if (clip) { per = 9u; }
+    let last = tris[vi / per];
+    let sub = (vi % per) / 3u;
+    let corner = vi % 3u;
+    var recs: array<Rec, 3>;
+    var flags: array<u32, 3>;
+    for (var c = 0u; c < 3u; c++) {
+        let v = verts[last - 2u + c];
+        var rgb = vec3(f32(v.rgbf & 0xffu), f32((v.rgbf >> 8u) & 0xffu), f32((v.rgbf >> 16u) & 0xffu));
+        if ((P.flags.x & 2u) != 0u) {
+            rgb = lit(v.pos, rgb);
+        }
+        recs[c].k = P.wc * vec4(v.pos, 1.0);
+        recs[c].p = v.pos;
+        recs[c].col = rgb;
+        recs[c].uv = vec2(f32(v.uv & 0xffffu), f32(v.uv >> 16u)) / 4096.0;
+        flags[c] = clip_flags(recs[c].k);
+    }
+    let parity = (verts[last].rgbf & 0x1000000u) != 0u;
+    let cull = (P.flags.x & 1u) != 0u;
+    let any_out = (flags[0] | flags[1] | flags[2]) != 0u;
+    if (!any_out || !clip) {
+        if (any_out || sub != 0u) {
+            return dropped();
+        }
+        if (cull && back_facing(screen_xy(recs[0].p), screen_xy(recs[1].p), screen_xy(recs[2].p), parity)) {
+            return dropped();
+        }
+        let r = recs[corner];
+        return gs_vertex(r.p, r.uv, r.col, false);
+    }
+    if ((flags[0] & flags[1] & flags[2]) != 0u) {
+        return dropped();
+    }
+    // Sutherland-Hodgman against -z, +z and the w floor: at most 6 points.
+    var a: array<Rec, 6>;
+    var b: array<Rec, 6>;
+    a[0] = recs[0];
+    a[1] = recs[1];
+    a[2] = recs[2];
+    var n = 3u;
+    for (var pl = 0u; pl < 3u; pl++) {
+        var m = 0u;
+        for (var e = 0u; e < n; e++) {
+            let p = a[e];
+            let q = a[(e + 1u) % n];
+            let po = plane_out(p.k, pl);
+            let qo = plane_out(q.k, pl);
+            if (!po) {
+                b[m] = p;
+                m++;
+            }
+            if (po != qo) {
+                b[m] = cut(p, q, pl);
+                m++;
+            }
+        }
+        if (m < 3u) {
+            return dropped();
+        }
+        n = m;
+        for (var e = 0u; e < n; e++) {
+            a[e] = b[e];
+        }
+    }
+    if (sub + 2u >= n) {
+        return dropped();
+    }
+    if (cull && back_facing(screen_xy(a[0].p), screen_xy(a[1].p), screen_xy(a[2].p), parity)) {
+        return dropped();
+    }
+    var idx = 0u;
+    if (corner != 0u) {
+        idx = sub + corner;
+    }
+    let r = a[idx];
+    return gs_vertex(r.p, r.uv, trunc(clamp(r.col, vec3(0.0), vec3(255.0))), true);
+}
+
+// Output convention shared with sor-render: rgb / 255, alpha / 128.
+fn shade(i: VOut) -> vec4<f32> {
+    var c = i.color;
+    if (P.flags.y != 0u) {
+        let t = textureSample(tex, samp, i.stq.xy / i.stq.z) * 255.0;
+        let tfx = P.flags.z;
+        if (tfx == 0u) { // MODULATE
+            let rgb = min(t.rgb * c.rgb / 128.0, vec3(255.0));
+            var a = c.a;
+            if (P.flags.w != 0u) { a = min(t.a * c.a / 128.0, 255.0); }
+            c = vec4(rgb, a);
+        } else if (tfx == 1u) { // DECAL
+            c = vec4(t.rgb, select(c.a, t.a, P.flags.w != 0u));
+        } else { // HIGHLIGHT / HIGHLIGHT2
+            let rgb = min(t.rgb * c.rgb / 128.0 + c.a, vec3(255.0));
+            var a = c.a;
+            if (P.flags.w != 0u) { a = select(t.a + c.a, t.a, tfx == 3u); }
+            c = vec4(rgb, a);
+        }
+    }
+    if (P.fog.w != 0.0 && i.no_fog == 0u) {
+        // GS fog: (F * C + (255 - F) * FOGCOL) >> 8.
+        let f = trunc(i.fog);
+        c = vec4(floor((f * c.rgb + (255.0 - f) * P.fog.rgb) / 256.0), c.a);
+    }
+    if (P.misc.z >= 0.0 && c.a < P.misc.z) {
+        discard;
+    }
+    // AFAIL = RGB_ONLY's second pass: only the pixels that failed.
+    if (P.misc.z <= -2.0 && c.a >= -2.0 - P.misc.z) {
+        discard;
+    }
+    return vec4(c.rgb / 255.0, c.a / 128.0);
+}
+
+@fragment
+fn fs(i: VOut) -> @location(0) vec4<f32> {
+    return shade(i);
+}
+
+struct MvOut {
+    @location(0) color: vec4<f32>,
+    @location(1) motion: vec2<f32>,
+};
+
+@fragment
+fn fs_mv(i: VOut) -> MvOut {
+    var o: MvOut;
+    o.color = shade(i);
+    o.motion = i.motion;
+    return o;
+}

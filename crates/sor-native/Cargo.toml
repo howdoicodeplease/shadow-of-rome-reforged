@@ -1,0 +1,48 @@
+[package]
+name = "sor-native"
+description = "Native renderer for the game's own rendering systems: draw items recorded at the game's draw functions, drawn with wgpu (D3D12/Vulkan) into the same targets sor-render uses. No game data."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+default = ["gpu"]
+# The wgpu backend. The front end (sor-gfx) and the runtime (sor-machine)
+# use the item, hook and ownership types without it.
+gpu = ["dep:wgpu"]
+# Ray tracing (BLAS/TLAS and inline ray queries through wgpu). Needs a device
+# created with `sor_rt_token::FEATURES`; see docs/native/RT_PBR.md.
+rt = ["gpu"]
+
+[dependencies]
+wgpu = { version = "31", optional = true }
+bytemuck = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+postcard = { version = "1", features = ["alloc"] }
+bevy_mikktspace = "1"
+
+[dev-dependencies]
+pollster = "0.4"
+sor-rt-token = { path = "../sor-rt-token" }
+png = "0.18"
+
+[[test]]
+name = "gpu"
+required-features = ["gpu"]
+
+[[test]]
+name = "rt"
+required-features = ["rt"]
+
+[[test]]
+name = "pbr_gpu"
+required-features = ["gpu"]
+
+[[example]]
+name = "rt_demo"
+required-features = ["rt"]
+
+[lints]
+workspace = true

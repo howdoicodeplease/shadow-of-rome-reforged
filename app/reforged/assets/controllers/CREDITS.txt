@@ -1,0 +1,26 @@
+Controller pictures for the PC settings menu
+============================================
+
+These pictures are community-made line art, not the console makers' own
+artwork. Logos were removed and the colours changed to the menu's bronze
+and gold (tools/controller-art/build.py). The pictures are altered from
+the originals.
+
+dualsense.png, dualsense_edge.png, dualshock4.png
+    From "dualsense-tester" by Xuezhou Dai (daidr):
+    https://github.com/daidr/dualsense-tester (design/*.svg)
+    MIT License, see LICENSE-dualsense-tester.txt.
+
+xbox.png, switch_pro.png
+    From the Open Joystick Display project by Anthony Mattera (KernelZechs)
+    and contributors: https://github.com/sidschingis/open-joystick-display
+    (app/themes/ojd-microsoft-xbox/images/xbo.svg,
+    app/themes/ojd-nintendo-switch/images/pro-gray.svg).
+    This product includes software developed by "Open Joystick Display
+    Project and 'Anthony Mattera' (http://www.ojdproject.com/)."
+    Licence: see LICENSE-open-joystick-display.txt.
+
+PlayStation, DualSense and DualShock are trademarks of Sony Interactive
+Entertainment; Xbox is a trademark of Microsoft; Nintendo Switch is a
+trademark of Nintendo. They are named only to say which controller a
+picture shows; this project is not affiliated with or endorsed by them.

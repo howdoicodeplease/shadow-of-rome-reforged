@@ -1,0 +1,11 @@
+[package]
+name = "sor-ps2"
+description = "Bit-exact PS2 Emotion Engine semantics for the ported game logic"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

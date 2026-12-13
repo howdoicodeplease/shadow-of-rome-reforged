@@ -1,0 +1,18 @@
+[package]
+name = "structgen"
+description = "Structure-aware inputs for port-check: builds well-formed object graphs from the ELF's DWARF types, the vcall hints and save-state memory, and refines them from where the original traps"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+dwarf2rs = { path = "../dwarf2rs" }
+ee-oracle = { path = "../ee-oracle" }
+ee-capture = { path = "../ee-capture" }
+port-check = { path = "../port-check" }
+sor-ps2.workspace = true
+
+[lints]
+workspace = true

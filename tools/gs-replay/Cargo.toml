@@ -1,0 +1,17 @@
+[package]
+name = "gs-replay"
+description = "Replays a PCSX2 GS dump through sor-gs and sor-render and writes frames as PNG"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+sor-gs = { path = "../../crates/sor-gs" }
+sor-render = { path = "../../crates/sor-render" }
+png = "0.18"
+wgpu = "31"
+
+[lints]
+workspace = true

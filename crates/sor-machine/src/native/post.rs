@@ -1,0 +1,152 @@
+//! Post effects (`classSCREFC`), by effect.
+//!
+//! Every frame `classSCREFC::move` (0x2e5460) walks the active effects in
+//! priority order and calls `apply_effect(this, pWk)` (0x2e4960) for each.
+//! `pWk` is the effect's work header (`SCREFC_HDR`): `id` names the effect
+//! (`SCREFC_ID_*`), and `pModule` is its packet, built once and kept while
+//! the effect's parameters hash the same. The call writes a DMA `call` tag
+//! into the frame's packet; the draws themselves sit in the module
+//! (`pData[buffer]`, `size` quadwords).
+//!
+//! So an effect's draws are its module. Claiming the module takes the whole
+//! effect off the GS path: its work-buffer passes as well as the final pass
+//! over the picture. The native post chain then draws the effect itself, or
+//! nothing when it is switched off. What the call writes into the frame's
+//! packet (the `call` tag and register set-up) carries no draws and stays.
+//!
+//! The shared helper modules (`call_module(this, id)`: depth to alpha, frame
+//! capture) are left on the GS path here, because an effect that stays
+//! there may read what they made.
+
+use sor_native::items::{PostDraw, PostEffect, PostEnv, TargetKey};
+use sor_native::Item;
+use sor_sim::guest::Guest;
+
+use super::{post_color, post_edge, post_glow, Built, Seen};
+
+/// `classSCREFC::mFrame`: which of the two packet buffers this frame uses.
+const SCREFC_BUFFER: u32 = 0x7848;
+/// `SCREFC_HDR::pModule`, `SCREFC_MODULE::pData` and `size`.
+const HDR_MODULE: u32 = 0xc;
+const MODULE_SIZE: u32 = 0xc;
+/// A work slot's size (`SCREFC_WORK`: 16-byte header, `data_size` words
+/// of parameters, then whatever the effect keeps).
+const WK_MAX: u32 = 0x200;
+
+/// Copies `len` guest bytes from `addr`.
+fn copy(g: &mut dyn Guest, addr: u32, len: u32) -> Vec<u8> {
+    (0..len).map(|i| g.read_u8(addr.wrapping_add(i))).collect()
+}
+
+/// After `classSCREFC::apply_effect(this, pWk)`.
+pub fn apply_effect(g: &mut dyn Guest, int: &[u64], _seen: &Seen) -> Option<Built> {
+    let (this, wk) = (*int.first()? as u32, *int.get(1)? as u32);
+    let id = g.read_u8(wk);
+    let called = CALLED.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    if id != 0 && id < sor_native::post::EFFECT_IDS {
+        SEEN.with(|m| m.set(m.get() | 1 << id));
+    }
+    if id == 0 || id >= sor_native::post::EFFECT_IDS || sor_native::post::own() & (1 << id) == 0 {
+        return None;
+    }
+    let mut claims = Vec::new();
+    let module = g.read_u32(wk.wrapping_add(HDR_MODULE));
+    if module != 0 {
+        let buffer = g.read_u32(this.wrapping_add(SCREFC_BUFFER)) & 1;
+        let data = g.read_u32(module.wrapping_add(buffer * 4)) & 0x0fff_ffff;
+        let size = g.read_u16(module.wrapping_add(MODULE_SIZE)) as u32;
+        if data != 0 && size != 0 {
+            claims.push(data..data + size * 16);
+        }
+    }
+    claims.extend(helper_claims(g, &called, module));
+    claims.sort_by_key(|r| r.start);
+    // The parameters a native pass draws from (see `PostDraw`).
+    let draw = sor_native::post::drawn() & (1 << id) != 0;
+    let (wk, env, extra) = if draw {
+        // The whole slot: some effects keep values past `data_size` (the
+        // glow's light direction), out of the hash so they don't rebuild.
+        let len = WK_MAX;
+        let env = PostEnv {
+            this,
+            screfc: copy(g, this.wrapping_add(PostEnv::SCREFC_AT), 0x100),
+            cam: copy(g, PostEnv::CAM_AT, PostEnv::CAM_LEN),
+        };
+        let extra = if post_glow::IDS & (1 << id) != 0 {
+            post_glow::extra(g, this, wk, id)
+        } else if post_color::IDS & (1 << id) != 0 {
+            post_color::extra(g, this, wk, id)
+        } else if post_edge::IDS & (1 << id) != 0 {
+            post_edge::extra(g, this, wk, id)
+        } else {
+            Vec::new()
+        };
+        (copy(g, wk, len), env, extra)
+    } else {
+        (Vec::new(), PostEnv::default(), Vec::new())
+    };
+    Some(Built {
+        item: Item::Post(PostDraw {
+            effect: PostEffect::Id(id),
+            target: TargetKey { fbp: 0, fbw: 10, psm: 0, zbuf: None },
+            draw,
+            wk,
+            env,
+            extra,
+        }),
+        claims,
+        meshes: Vec::new(),
+    })
+}
+
+thread_local! {
+    /// Every effect id `apply_effect` has run since start (bit per id).
+    static SEEN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// `classSCREFC::call_module(this, pMod)` (0x2e2ae0) ran (seen by
+/// `Capture::observe`, also inside an effect's call): the modules an effect
+/// called, for [`apply_effect`].
+pub fn note_module(int: &[u64]) {
+    if let (Some(&this), Some(&module)) = (int.first(), int.get(1)) {
+        CALLED.with(|c| {
+            let mut c = c.borrow_mut();
+            if c.len() > 64 {
+                c.clear();
+            }
+            c.push((this as u32, module as u32));
+        });
+    }
+}
+
+thread_local! {
+    static CALLED: std::cell::RefCell<Vec<(u32, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The shared helper modules (`call_module(this, id)`: depth to alpha,
+/// frame capture, reductions) an effect called leave the GS path with it
+/// once every effect the game has run is taken over (drawn natively or
+/// switched off): nothing on the GS path reads what they make then.
+/// `SOR_NATIVE_POST_HELPERS=0` keeps them on the GS.
+fn helper_claims(g: &mut dyn Guest, called: &[(u32, u32)], own_module: u32) -> Vec<std::ops::Range<u32>> {
+    if std::env::var("SOR_NATIVE_POST_HELPERS").is_ok_and(|v| v == "0") {
+        return Vec::new();
+    }
+    // BASE (1) draws nothing of its own.
+    if SEEN.with(|m| m.get()) & !sor_native::post::own() & !(1 << 1) != 0 {
+        return Vec::new();
+    }
+    let mut out: Vec<std::ops::Range<u32>> = Vec::new();
+    for &(this, module) in called {
+        if module == 0 || module == own_module {
+            continue;
+        }
+        let buffer = g.read_u32(this.wrapping_add(SCREFC_BUFFER)) & 1;
+        let data = g.read_u32(module.wrapping_add(buffer * 4)) & 0x0fff_ffff;
+        let size = g.read_u16(module.wrapping_add(MODULE_SIZE)) as u32;
+        if data != 0 && size != 0 && !out.iter().any(|r| r.start == data) {
+            out.push(data..data + size * 16);
+        }
+    }
+    out
+}

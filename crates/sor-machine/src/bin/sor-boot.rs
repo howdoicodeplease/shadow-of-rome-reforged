@@ -1,0 +1,481 @@
+//! Headless boot: runs the game from the disc image without a window and
+//! reports how far it gets.
+//!
+//! `sor-boot --iso GAME.iso [--frames N] [--elf SLES_529.50]
+//!           [--status PORT_STATUS.md] [--lenient] [--trace] [--pc-boot]
+//!           [--partial IMAGE RANGES] [--reads FILE]
+//!           [--press FRAME:HEXBUTTONS ...] [--difficulty LEVEL | --difficulty-hooks]`
+//!
+//! `--difficulty LEVEL` installs the PC difficulty hooks with LEVEL (Story,
+//! Easy, Normal, Hard, Extreme, Nightmare, Insane, Custom) highlighted, as
+//! the PC menu would, so the run's difficulty select commits it;
+//! `--difficulty-hooks` installs them with nothing highlighted.
+//!
+//! `--press` holds pad 1 buttons (libpad bits, e.g. 40 = Cross, 800 = Start)
+//! for six frames from FRAME.
+//! `--hold HEXBUTTONS` holds pad 1 buttons on every frame;
+//! `--crowd-latch` tells the machine R1 is held by the PC lock-on toggle
+//! (see `sor_machine::AUDIENCE_MOVE`).
+
+#![forbid(unsafe_code)]
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use sor_machine::disc::{FileDisc, LoggedDisc, PartialDisc};
+use sor_machine::{describe, Boot, BootOptions, RunState};
+use sor_platform::cdvd::Disc;
+
+fn main() {
+    std::panic::set_hook(Box::new(|info| {
+        if let Some(s) = info.payload().downcast_ref::<String>() {
+            let first = s.lines().next().unwrap_or("");
+            eprintln!("[panic] {first} at {:?}", info.location());
+        } else if let Some(s) = info.payload().downcast_ref::<&str>() {
+            eprintln!("[panic] {s} at {:?}", info.location());
+        }
+    }));
+    let mut iso: Option<PathBuf> = None;
+    let mut partial: Option<(PathBuf, PathBuf)> = None;
+    let mut elf: Option<PathBuf> = None;
+    let mut frames: u64 = 600;
+    let mut status: Option<PathBuf> = None;
+    let mut reads_out: Option<PathBuf> = None;
+    let mut dump_ram: Option<PathBuf> = None;
+    let mut presses: Vec<(u64, u16)> = Vec::new();
+    let mut hold: u16 = 0;
+    let mut crowd_latch = false;
+    // (from, frames, left x, left y) and (addr, len, from, to, every).
+    let mut sticks: Vec<(u64, u64, u8, u8)> = Vec::new();
+    let mut peeks: Vec<(u32, usize, u64, u64, u64)> = Vec::new();
+    let mut opts = BootOptions::default();
+    let mut skip_events = false;
+    let mut difficulty: Option<Option<sor_machine::difficulty::Level>> = None;
+    // Snapshot tests: take one at the first frame >= snap_at where it can
+    // be taken; with snap_test K, run K frames, load it again, run the same
+    // K frames and compare every frame's state and output.
+    let mut snap_at: Option<u64> = None;
+    let mut snap_test: Option<u64> = None;
+    let mut snap_out: Option<PathBuf> = None;
+    let mut snap_in: Option<PathBuf> = None;
+    let mut hash_log: Option<PathBuf> = None;
+    // Delta time: install the hook; scale S from frame F on ("S@F", or "S").
+    let mut delta: Option<(f32, u64)> = None;
+    // Debug tools (sor_machine::debug): installed, a start, warps, god mode,
+    // and how often to print where the game is.
+    let mut dbg_hook = false;
+    let mut dbg_start: Option<sor_machine::debug::Place> = None;
+    let mut dbg_warps: Vec<(u64, sor_machine::debug::Place)> = Vec::new();
+    let mut dbg_god = false;
+    let mut dbg_info: Option<u64> = None;
+    let mut it = std::env::args().skip(1);
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--iso" => iso = it.next().map(Into::into),
+            "--partial" => {
+                let img = it.next().map(PathBuf::from);
+                let rng = it.next().map(PathBuf::from);
+                partial = img.zip(rng);
+            }
+            "--elf" => elf = it.next().map(Into::into),
+            "--frames" => frames = it.next().and_then(|v| v.parse().ok()).unwrap_or(frames),
+            "--status" => status = it.next().map(Into::into),
+            "--reads" => reads_out = it.next().map(Into::into),
+            "--dump-ram" => dump_ram = it.next().map(Into::into),
+            "--hold" => hold = u16::from_str_radix(&it.next().unwrap_or_default(), 16).unwrap_or_else(|_| die("--hold HEXBUTTONS")),
+            "--crowd-latch" => crowd_latch = true,
+            "--press" => {
+                let v = it.next().unwrap_or_default();
+                let (f, b) = v.split_once(':').unwrap_or_else(|| die("--press FRAME:HEXBUTTONS"));
+                let f = f.parse().unwrap_or_else(|_| die("--press frame"));
+                let b = u16::from_str_radix(b, 16).unwrap_or_else(|_| die("--press buttons"));
+                presses.push((f, b));
+            }
+            "--stick" => {
+                let v = it.next().unwrap_or_default();
+                let p: Vec<&str> = v.split(':').collect();
+                if p.len() != 4 {
+                    die("--stick FRAME:LEN:LX:LY (hex LX/LY)");
+                }
+                sticks.push((
+                    p[0].parse().unwrap_or_else(|_| die("--stick frame")),
+                    p[1].parse().unwrap_or_else(|_| die("--stick len")),
+                    u8::from_str_radix(p[2], 16).unwrap_or_else(|_| die("--stick lx")),
+                    u8::from_str_radix(p[3], 16).unwrap_or_else(|_| die("--stick ly")),
+                ));
+            }
+            "--peek" => {
+                let v = it.next().unwrap_or_default();
+                let p: Vec<&str> = v.split(':').collect();
+                if p.len() != 5 {
+                    die("--peek HEXADDR:LEN:FROM:TO:EVERY");
+                }
+                peeks.push((
+                    u32::from_str_radix(p[0].trim_start_matches("0x"), 16).unwrap_or_else(|_| die("--peek addr")),
+                    p[1].parse().unwrap_or_else(|_| die("--peek len")),
+                    p[2].parse().unwrap_or_else(|_| die("--peek from")),
+                    p[3].parse().unwrap_or_else(|_| die("--peek to")),
+                    p[4].parse::<u64>().unwrap_or_else(|_| die("--peek every")).max(1),
+                ));
+            }
+            "--skip-events" => skip_events = true,
+            "--snap-at" => snap_at = it.next().and_then(|v| v.parse().ok()),
+            "--snap-test" => snap_test = it.next().and_then(|v| v.parse().ok()),
+            "--snap-out" => snap_out = it.next().map(Into::into),
+            "--snap-in" => snap_in = it.next().map(Into::into),
+            "--hash-log" => hash_log = it.next().map(Into::into),
+            "--lenient" => opts.lenient = true,
+            "--pc-boot" => opts.pc_boot = Some(Default::default()),
+            "--save-dir" => opts.save_dir = it.next().map(Into::into),
+            "--trace" => opts.trace_first_calls = true,
+            "--difficulty" => {
+                let v = it.next().unwrap_or_default();
+                difficulty = Some(Some(sor_machine::difficulty::Level::parse(&v).unwrap_or_else(|| die("--difficulty LEVEL"))));
+            }
+            "--difficulty-hooks" => difficulty = Some(None),
+            "--delta" => {
+                let v = it.next().unwrap_or_default();
+                let (sc, from) = v.split_once('@').unwrap_or((v.as_str(), "0"));
+                delta = Some((sc.parse().unwrap_or(1.0), from.parse().unwrap_or(0)));
+            }
+            "--debug-hook" => dbg_hook = true,
+            "--debug-god" => dbg_god = true,
+            "--debug-start" => dbg_start = Some(parse_place(&it.next().unwrap_or_default())),
+            "--debug-warp" => {
+                let v = it.next().unwrap_or_default();
+                let (fr, rest) = v.split_once(':').unwrap_or_else(|| die("--debug-warp FRAME:AREA[:DOOR[:SCENE]]"));
+                dbg_warps.push((fr.parse().unwrap_or_else(|_| die("--debug-warp frame")), parse_place(rest)));
+            }
+            "--debug-info" => dbg_info = it.next().and_then(|v| v.parse().ok()),
+            other => {
+                eprintln!("unknown argument {other}");
+                std::process::exit(2);
+            }
+        }
+    }
+    let inner: Box<dyn Disc + Send> = match (&iso, &partial) {
+        (Some(p), _) => Box::new(FileDisc::open(p).unwrap_or_else(|e| die(&format!("{}: {e}", p.display())))),
+        (None, Some((img, rng))) => Box::new(PartialDisc::open(img, rng).unwrap_or_else(|e| die(&format!("partial disc: {e}")))),
+        _ => die("give --iso GAME.iso"),
+    };
+    struct Dyn(Box<dyn Disc + Send>);
+    impl Disc for Dyn {
+        fn sectors(&self) -> u32 {
+            self.0.sectors()
+        }
+        fn read_sector(&mut self, lsn: u32, out: &mut [u8; 2048]) -> bool {
+            self.0.read_sector(lsn, out)
+        }
+    }
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let disc = LoggedDisc { inner: Dyn(inner), reads: Arc::clone(&reads) };
+    opts.port_status = status.and_then(|p| std::fs::read_to_string(p).ok());
+    let elf = elf.map(|p| std::fs::read(&p).unwrap_or_else(|e| die(&format!("{}: {e}", p.display()))));
+    let mut boot = Boot::new(Box::new(disc), elf, opts).unwrap_or_else(|e| die(&e));
+    let diff = difficulty.map(|hl| {
+        let h: sor_machine::difficulty::Handle = Default::default();
+        h.lock().expect("difficulty").highlight = hl;
+        if let Some(m) = boot.machine() {
+            sor_machine::difficulty::install(m, h.clone());
+        }
+        h
+    });
+    let delta_scale = delta.map(|_| {
+        let s = sor_machine::delta::Scale::default();
+        if let Some(m) = boot.machine() {
+            sor_machine::delta::install(m, s.clone());
+        }
+        s
+    });
+    let dbg = (dbg_hook || dbg_start.is_some() || dbg_god || !dbg_warps.is_empty()).then(|| {
+        let m = boot.machine().expect("machine");
+        let h = sor_machine::debug::install(m);
+        let mut c = h.lock().expect("debug");
+        c.start = dbg_start;
+        c.god = dbg_god;
+        drop(c);
+        h
+    });
+    let t0 = std::time::Instant::now();
+    let mut packets = 0usize;
+    let mut packet_bytes = 0usize;
+    let mut f: u64 = 0;
+    if let Some(p) = &snap_in {
+        let data = std::fs::read(p).unwrap_or_else(|e| die(&format!("{}: {e}", p.display())));
+        boot.restore(&data).unwrap_or_else(|e| die(&format!("snapshot: {e}")));
+        f = boot.frames;
+        println!("SNAPSHOT loaded {} ({} bytes), next frame {f}", p.display(), data.len());
+    }
+    let mut taken: Option<(u64, Vec<u8>)> = None;
+    let mut first_hashes: Vec<u64> = Vec::new();
+    let mut second_hashes: Vec<u64> = Vec::new();
+    let mut replaying = false;
+    #[allow(clippy::type_complexity)]
+    let mut first_rams: Vec<(Vec<u8>, (usize, usize, usize), Vec<Vec<u8>>, Vec<(u32, u64)>)> = Vec::new();
+    let mut hashes_out = String::new();
+    let mut last_reason = String::new();
+    while f < frames {
+        if let Some(m) = boot.machine() {
+            let buttons = presses.iter().filter(|p| p.0 <= f && f < p.0 + 6).fold(hold, |a, p| a | p.1);
+            m.crowd_r1_latched = crowd_latch;
+            let mut input = sor_platform::pad::PadInput { buttons, ..Default::default() };
+            for &(from, len, lx, ly) in &sticks {
+                if from <= f && f < from + len {
+                    input.sticks[2] = lx;
+                    input.sticks[3] = ly;
+                }
+            }
+            // As reforged does while Start is held: skip in-engine scenes and movies.
+            m.skip_event = skip_events && input.buttons & 0x800 != 0;
+            m.plat.pads.set_input(0, input);
+        }
+        if let Some(m) = boot.machine() {
+            for &(_, p) in dbg_warps.iter().filter(|w| w.0 == f) {
+                let ok = sor_machine::debug::warp(m, p);
+                println!("DEBUG f{f}: warp to area {:03x} door {} {}", p.area, p.door, if ok { "requested" } else { "refused" });
+            }
+            if dbg_info.is_some_and(|n| n > 0 && f % n == 0) {
+                let i = sor_machine::debug::info(m);
+                println!(
+                    "DEBUG f{f}: area {:03x} door {} scene {} next {:03x} kind {} type {} mission {} chapter {} {:?}",
+                    i.area, i.door, i.scene, i.next_area, i.area_kind, i.area_type, i.mission, i.chapter, i.chapter_name
+                );
+            }
+        }
+        if let (Some(ds), Some((sc, from))) = (&delta_scale, delta) {
+            ds.set(if f >= from { sc } else { 1.0 });
+        }
+        let __t0 = std::time::Instant::now();
+        let out = boot.frame();
+        if std::env::var_os("SOR_FRAME_TIME").is_some() {
+            use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+            static SUM: AtomicU64 = AtomicU64::new(0);
+            static MAX: AtomicU64 = AtomicU64::new(0);
+            let us = __t0.elapsed().as_micros() as u64;
+            SUM.fetch_add(us, Relaxed);
+            MAX.fetch_max(us, Relaxed);
+            if (f + 1) % 100 == 0 {
+                eprintln!("FRAMETIME f{f}: avg {:.2} ms max {:.2} ms", SUM.swap(0, Relaxed) as f64 / 100_000.0, MAX.swap(0, Relaxed) as f64 / 1000.0);
+            }
+        }
+        if let Some(h) = &dbg {
+            for n in h.lock().expect("debug").notes.drain(..) {
+                print!("{n}");
+            }
+        }
+        if let Some(h) = &diff {
+            if let Some(l) = h.lock().expect("difficulty").chosen.take() {
+                let game = boot.machine().map(|m| m.ram.rd(sor_machine::difficulty::GAME_LEVEL));
+                println!("DIFFICULTY f{f}: chose {} (game byte {game:?})", l.name());
+            }
+        }
+        if let Some(m) = boot.machine() {
+            for &(addr, len, from, to, every) in &peeks {
+                if from <= f && f <= to && (f - from) % every == 0 {
+                    let a = (addr & 0x01ff_ffff) as usize;
+                    let bytes = m.ram.main.get(a..a + len).unwrap_or(&[]);
+                    let hex: Vec<String> = bytes.iter().map(|b| format!("{b:02x}")).collect();
+                    println!("PEEK f{f} {addr:08x}: {}", hex.join(" "));
+                }
+            }
+        }
+        packets += out.packets.len();
+        packet_bytes += out.packets.iter().map(|p| p.data.len()).sum::<usize>();
+        for l in &out.log {
+            print!("[game] {l}");
+            if !l.ends_with('\n') {
+                println!();
+            }
+        }
+        if boot.state != RunState::Running {
+            break;
+        }
+        let missed: Vec<u32> = reads.lock().expect("reads").iter().filter(|r| !r.1).map(|r| r.0).collect();
+        if !missed.is_empty() {
+            println!("MISSING-SECTORS {}", missed[0]);
+            break;
+        }
+        if snap_test.is_some() || hash_log.is_some() || taken.is_some() {
+            let h = frame_hash(&mut boot, &out);
+            if hash_log.is_some() {
+                hashes_out += &format!("{f} {h:016x}\n");
+            }
+            if let Some((s, _)) = &taken {
+                if f > *s && std::env::var_os("SOR_DIFF").map_or(f == *s + 1, |_| true) {
+                    let ram = boot.machine().map(|m| m.ram.main.clone()).unwrap_or_default();
+                    let sum = (out.packets.len(), out.packets.iter().map(|p| p.data.len()).sum::<usize>(), out.writes.len());
+                    if !replaying {
+                        first_rams.push((ram, sum, out.packets.iter().map(|p| p.data.clone()).collect::<Vec<_>>(), out.writes.clone()));
+                    } else if let Some((r0, s0, p0, w0)) = first_rams.get((f - *s - 1) as usize) {
+                        if r0 == &ram && p0.iter().zip(&out.packets).all(|(a, b)| a == &b.data) && w0 == &out.writes {
+                            println!("DIFF frame {f}: same");
+                        } else {
+                        println!("DIFF frame {f}");
+                        for (i, (a, b)) in p0.iter().zip(&out.packets).enumerate() {
+                            if a != &b.data {
+                                let k = a.iter().zip(&b.data).position(|(x, y)| x != y).unwrap_or(a.len().min(b.data.len()));
+                                println!("DIFF packet {i} ({:?}) len {} vs {} first byte diff at {k}", b.channel, a.len(), b.data.len());
+                            }
+                        }
+                        if w0 != &out.writes {
+                            for (i, (a, b)) in w0.iter().zip(&out.writes).enumerate() {
+                                if a != b { println!("DIFF write {i}: {a:x?} vs {b:x?}"); break; }
+                            }
+                        }
+                        println!("DIFF out first {s0:?} second {sum:?}");
+                        let mut i = 0;
+                        let mut shown = 0;
+                        while i < ram.len() && shown < 40 {
+                            if ram[i] != r0[i] {
+                                let st = i;
+                                while i < ram.len() && ram[i] != r0[i] { i += 1; }
+                                let a: Vec<String> = r0[st..i.min(st + 16)].iter().map(|b| format!("{b:02x}")).collect();
+                                let b: Vec<String> = ram[st..i.min(st + 16)].iter().map(|b| format!("{b:02x}")).collect();
+                                println!("DIFF {st:08x}+{}: {} | {}", i - st, a.join(""), b.join(""));
+                                shown += 1;
+                            }
+                            i += 1;
+                        }
+                        }
+                    }
+                }
+                if f > *s {
+                    if replaying { second_hashes.push(h) } else { first_hashes.push(h) }
+                }
+            }
+        }
+        if taken.is_none() && snap_at.is_some_and(|a| f >= a) {
+            match boot.snapshot() {
+                Ok(data) => {
+                    println!("SNAPSHOT taken after frame {f}: {} bytes", data.len());
+                    if let Some(p) = &snap_out {
+                        std::fs::write(p, &data).unwrap_or_else(|e| die(&format!("{}: {e}", p.display())));
+                    }
+                    taken = Some((f, data));
+                }
+                Err(why) => {
+                    if why != last_reason {
+                        println!("SNAPSHOT not at frame {f}: {why}");
+                        last_reason = why;
+                    }
+                }
+            }
+        }
+        if let (Some(k), Some((s, data))) = (snap_test, &taken) {
+            if !replaying && f == s + k {
+                let t = std::time::Instant::now();
+                boot.restore(data).unwrap_or_else(|e| die(&format!("snapshot restore: {e}")));
+                println!("SNAPSHOT restored in {:.1} ms; replaying frames {}..={}", t.elapsed().as_secs_f64() * 1e3, s + 1, s + k);
+                replaying = true;
+                f = s + 1;
+                continue;
+            }
+            if replaying && f == s + k {
+                let bad = first_hashes.iter().zip(&second_hashes).position(|(a, b)| a != b);
+                match bad {
+                    None if first_hashes.len() == second_hashes.len() => {
+                        println!("SNAPSHOT-TEST PASS: {} frames identical after reload", k)
+                    }
+                    None => println!("SNAPSHOT-TEST FAIL: {} vs {} frames", first_hashes.len(), second_hashes.len()),
+                    Some(i) => println!("SNAPSHOT-TEST FAIL: first difference at frame {}", s + 1 + i as u64),
+                }
+                break;
+            }
+        }
+        f += 1;
+    }
+    if let Some(p) = &hash_log {
+        let _ = std::fs::write(p, hashes_out);
+    }
+    let secs = t0.elapsed().as_secs_f64();
+    println!("--- {} frames in {secs:.2}s; state {:?}", boot.frames, boot.state);
+    println!("GS/VIF packets: {packets}, {packet_bytes} bytes");
+    if let Some(m) = boot.machine() {
+        let k = &m.plat.kernel;
+        println!("threads:");
+        for (id, t) in &k.threads {
+            println!("  {id}: entry {} pri {} {:?} {:?}", describe(t.param.entry), t.priority, t.status, t.wait);
+        }
+        let r = &m.report;
+        println!("guest calls: {}, distinct functions: {}", r.calls, r.seen.len());
+        println!("unported calls: {}", r.unported.len());
+        for (a, n) in &r.unported {
+            println!("  {} x{n}", describe(*a));
+        }
+        println!("unverified ports run: {}", r.unverified.len());
+        for (a, (n, s)) in &r.unverified {
+            println!("  {a:#x} {n}: {s}");
+        }
+        println!("platform stubs used: {}", r.stubs.len());
+        for (a, n) in &r.stubs {
+            println!("  {} x{n}", describe(*a));
+        }
+        if diff.is_some() {
+            let cur = sor_machine::difficulty::current(m);
+            let act = sor_machine::difficulty::read_active(m);
+            println!("difficulty: {:?}, PC block {:?}", cur.map(|l| l.name()), act);
+            if let Some(h) = &m.hooks {
+                let mut c: Vec<_> = h.counts.iter().collect();
+                c.sort();
+                println!("difficulty hook calls: {}", c.iter().map(|(a, n)| format!("{a:#x} x{n}")).collect::<Vec<_>>().join(", "));
+            }
+        }
+        println!("memory faults: {} {:x?}", m.ram.fault_count, &m.ram.faults[..m.ram.faults.len().min(8)]);
+        if let Some(p) = dump_ram {
+            let _ = std::fs::write(p, &m.ram.main);
+        }
+    }
+    if let Some(p) = reads_out {
+        let r = reads.lock().expect("reads");
+        // Sorted, merged runs: "start count" per line.
+        let mut lsns: Vec<u32> = r.iter().map(|(l, _)| *l).collect();
+        lsns.sort_unstable();
+        lsns.dedup();
+        let mut text = String::new();
+        let mut i = 0;
+        while i < lsns.len() {
+            let mut j = i;
+            while j + 1 < lsns.len() && lsns[j + 1] == lsns[j] + 1 {
+                j += 1;
+            }
+            text += &format!("{} {}\n", lsns[i], j - i + 1);
+            i = j + 1;
+        }
+        let _ = std::fs::write(p, text);
+    }
+    let missing = reads.lock().expect("reads").iter().filter(|r| !r.1).count();
+    println!("disc sector reads: {}, failed: {missing}", reads.lock().expect("reads").len());
+}
+
+/// Hash of a frame's result: guest memory and everything sent to the host.
+fn frame_hash(boot: &mut sor_machine::Boot, out: &sor_machine::FrameOut) -> u64 {
+    use std::hash::Hasher;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    if let Some(m) = boot.machine() {
+        h.write(&m.ram.main);
+        h.write(&m.ram.spr);
+    }
+    for p in &out.packets {
+        h.write(&p.data);
+    }
+    for (a, v) in &out.writes {
+        h.write_u32(*a);
+        h.write_u64(*v);
+    }
+    h.finish()
+}
+
+fn die(msg: &str) -> ! {
+    eprintln!("sor-boot: {msg}");
+    std::process::exit(1);
+}
+
+/// `AREA[:DOOR[:SCENE]]`, numbers in hex for the area (as the game's file
+/// names), decimal otherwise.
+fn parse_place(v: &str) -> sor_machine::debug::Place {
+    let mut it = v.split(':');
+    let area = u16::from_str_radix(it.next().unwrap_or(""), 16).unwrap_or_else(|_| die("area (hex)"));
+    let door = it.next().map_or(0, |d| d.parse().unwrap_or_else(|_| die("door")));
+    let scene = it.next().map(|d| d.parse().unwrap_or_else(|_| die("scene")));
+    sor_machine::debug::Place { area, door, scene, ..Default::default() }
+}

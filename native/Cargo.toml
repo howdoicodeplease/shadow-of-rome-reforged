@@ -1,0 +1,20 @@
+# Native renderer groundwork. A workspace of its own on purpose: nothing here
+# is built by the main workspace (../Cargo.toml) until a phase starts and the
+# crates are moved into `crates/` and `tools/`. Build with
+#   cargo test --manifest-path native/Cargo.toml
+[workspace]
+resolver = "2"
+members = ["sor-native", "native-diff"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+rust-version = "1.80"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+debug = 1

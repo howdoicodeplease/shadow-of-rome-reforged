@@ -1,0 +1,2530 @@
+//! The PC settings menu: display mode, resolution, picture shape, text,
+//! frame counter, key and controller bindings, mouse and stick settings,
+//! cutscene skip, language and refresh mode, so nothing needs editing in
+//! the ini files.
+//!
+//! It is drawn by the PC side over the game picture (see `ui`), not by the
+//! game, in the Roman style of the rest of the port: Cinzel headings,
+//! Belleza text, bronze and gold on a dark panel, a gladius marking the
+//! chosen row. It works with the mouse (point and click, drag sliders,
+//! wheel to scroll), the keyboard (arrows, Enter, Q / E for tabs, Esc) and
+//! a controller (d-pad or stick, A / Cross, B / Circle, bumpers for tabs).
+//!
+//! F1 opens it at any time; while the game's own title or pause menu is up
+//! a "PC Settings" button shows in the corner, and Select / View opens it
+//! from a controller. The game waits while it is open. Every change is
+//! applied at once where it can be and written to `display.ini` or
+//! `controls.ini` straight away.
+
+use std::time::{Duration, Instant};
+
+use gilrs::Button;
+use winit::event::MouseButton;
+use winit::keyboard::KeyCode;
+
+use crate::display::{language_index, Aspect, Display, Hud, Mode, SaveFolder, ASPECTS, FOV_MAX, FOV_MIN, LANGUAGES};
+use crate::gamepad::{button_label, MenuPad, PadKind, PS2_BUTTONS};
+use crate::input::{display_name, Controls, Input, ACTION_LABELS, ACTION_PS2, ACTION_TAGS};
+use crate::pad::{self, Id as PadId, Kind as PadKind2, PadOptions};
+use crate::ui::{rgb, Canvas, Face, Fonts, Rgba};
+use sor_render::effects::{Effect, Mode as EffectMode};
+
+/// Keys the PC side keeps for itself; they cannot be bound to the pad.
+pub const RESERVED_KEYS: &[KeyCode] = &[KeyCode::F1, KeyCode::F7, KeyCode::F8, KeyCode::F9, KeyCode::F11];
+
+/// The key that opens the menu.
+pub const OPEN_KEY: KeyCode = KeyCode::F1;
+
+// Panel size in design units (pixels at 1080p).
+const PW: f32 = 1700.0;
+const PH: f32 = 960.0;
+const LIST_Y: f32 = 196.0;
+const ROW_H: f32 = 50.0;
+const VISIBLE: usize = 12;
+
+/// Where a tab's list sits: the highlight band, labels, values.
+#[derive(Clone, Copy)]
+struct Cols {
+    band0: f32,
+    band1: f32,
+    label: f32,
+    vx0: f32,
+    vx1: f32,
+}
+
+/// The keyboard and controller tabs put a picture on the left and the
+/// list on the right; the others centre the list.
+fn cols(tab: usize) -> Cols {
+    if has_picture(tab) {
+        Cols { band0: 930.0, band1: PW - 100.0, label: 958.0, vx0: 1262.0, vx1: PW - 124.0 }
+    } else {
+        let (b0, b1) = (300.0, PW - 300.0);
+        Cols { band0: b0, band1: b1, label: b0 + 40.0, vx0: b1 - 540.0, vx1: b1 - 40.0 }
+    }
+}
+
+fn has_picture(tab: usize) -> bool {
+    tab == 1 || tab == 2
+}
+
+// The palette of the game's own Options page: sepia parchment, a darker
+// inner panel, light text on it, dark ink on the lit row.
+/// Bright accent on the dark panel (lit text, frames, sliders).
+const GOLD: Rgba = rgb(0xf3e7cd, 1.0);
+/// Quiet accent: frames, rules, leader lines.
+const GOLD_DIM: Rgba = rgb(0xb49d7e, 1.0);
+const PARCH: Rgba = rgb(0xe9dcc2, 1.0);
+const MUTED: Rgba = rgb(0xc6b598, 1.0);
+const GREY: Rgba = rgb(0x968369, 1.0);
+/// The lit row's bar, as in the game.
+const RED: Rgba = rgb(0xb5a28a, 1.0);
+/// Dark ink: the title, and text on the lit row.
+const INK: Rgba = rgb(0x2a1a0d, 1.0);
+/// A row's bar.
+const BAR: Rgba = rgb(0x7a6652, 0.55);
+
+const TABS: [&str; 4] = ["Display", "Keyboard & Mouse", "Controller", "General"];
+
+/// The game's own Options page, first in the row of tabs when the PC
+/// pages are opened from it.
+const GAME_TAB: &str = "Game Options";
+/// The tab name used while the pause menu is up.
+pub const PAUSE_TAB: &str = "Pause Menu";
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Item {
+    Header(&'static str),
+    Mode,
+    Resolution,
+    Aspect,
+    HudArea,
+    Shape2d,
+    Fov,
+    Cutscenes,
+    Menus,
+    Text,
+    Fps,
+    /// The frame-time graph (`Display::frame_graph`).
+    FpsGraph,
+    /// Frame cap slider, 0 (none) to 1000 (`Display::fps_cap`).
+    FpsCap,
+    /// VSync off / on / fast (`Display::vsync`).
+    VSync,
+    /// Ray tracing preset (`Display::ray_tracing`).
+    RayTracing,
+    /// In-between frames on / off (`Display::inbetween`).
+    Inbetween,
+    Sensitivity,
+    InvertY,
+    OrbitCamera,
+    LockMode,
+    LockMarker,
+    MouseCamera,
+    Key(usize),
+    ResetKeys,
+    Confirm,
+    /// A row of the controller options (`crate::pad`).
+    PadRow(PadId),
+    Pad(usize),
+    ResetPad,
+    Skip,
+    Language,
+    Hz,
+    /// Experimental delta time (`Display::delta_time`).
+    Delta,
+    /// What draws the game, the graphics API and the debug tools, from the
+    /// next start (`Display::startup`, see `crate::startup`).
+    GfxRenderer,
+    GfxApi,
+    DebugTools,
+    /// One of the game's full-screen effects (index into `Effect::ALL`).
+    Effect(usize),
+    /// That effect's strength slider.
+    Strength(usize),
+    /// One of the game's other screen effects (index into `GAME_FX`).
+    GameFx(usize),
+    /// The effects preset (Clean, Original, Modern; Custom when changed).
+    FxPreset,
+    SaveFolder,
+    Browse,
+    Backups,
+    OpenSaves,
+    /// Modding: export every texture and model (`crate::asset_export`),
+    /// and open the folder they go to.
+    ExportAssets,
+    OpenExport,
+    /// Difficulty: the PC levels on / off, then the Custom level.
+    ExtraLevels,
+    CustomBase,
+    CustomAi,
+    Taken,
+    Dealt,
+    Health,
+    Crowd,
+    Weapons,
+    Healing,
+}
+
+/// The Custom level's percentage sliders.
+const PERCENTS: [Item; 6] = [Item::Taken, Item::Dealt, Item::Health, Item::Crowd, Item::Weapons, Item::Healing];
+
+fn items(tab: usize) -> Vec<Item> {
+    use Item::*;
+    match tab {
+        0 => {
+            let mut v = vec![Header("Screen"), Mode, Resolution, Aspect, HudArea, Shape2d, Fov, Cutscenes, Menus, Text, Fps, FpsGraph, FpsCap, VSync, Inbetween, Header("Ray tracing"), RayTracing];
+            v.push(Header("Effects"));
+            v.push(FxPreset);
+            for i in 0..sor_render::effects::Effect::ALL.len() {
+                v.extend([Item::Effect(i), Item::Strength(i)]);
+            }
+            v.extend((0..crate::display::GAME_FX.len()).map(Item::GameFx));
+            v
+        }
+        1 => {
+            let mut v = vec![Header("Mouse"), OrbitCamera, MouseCamera, Sensitivity, InvertY, Header("Movement and camera")];
+            v.extend((0..9).map(Key));
+            v.push(Header("Buttons"));
+            v.extend((9..ACTION_LABELS.len()).map(Key));
+            v.extend([Header("Lock-on"), LockMode, LockMarker]);
+            v.push(ResetKeys);
+            v
+        }
+        2 => {
+            let mut v = vec![Header("Menus"), Confirm];
+            v.extend(pad::ROWS.iter().map(|r| if r.kind == PadKind2::Header { Header(r.label) } else { PadRow(r.id) }));
+            v.push(Header("Buttons"));
+            v.extend((0..PS2_BUTTONS.len()).map(Pad));
+            v.push(ResetPad);
+            v
+        }
+        _ => vec![
+            Header("Game"),
+            Skip,
+            Language,
+            Hz,
+            Delta,
+            Header("Renderer"),
+            GfxRenderer,
+            GfxApi,
+            DebugTools,
+            Header("Difficulty"),
+            ExtraLevels,
+            Header("Custom difficulty"),
+            CustomBase,
+            CustomAi,
+            Taken,
+            Dealt,
+            Health,
+            Crowd,
+            Weapons,
+            Healing,
+            Header("Saves"),
+            SaveFolder,
+            Browse,
+            Backups,
+            OpenSaves,
+            Header("Modding"),
+            ExportAssets,
+            OpenExport,
+        ],
+    }
+}
+
+/// Everything the menu reads and changes.
+pub struct Ctx<'a> {
+    pub display: &'a mut Display,
+    pub controls: &'a mut Controls,
+    /// The controller options (`controller.ini`).
+    pub pad: &'a mut PadOptions,
+    /// The device used last (None: keyboard and mouse), for button names.
+    pub device: Option<PadKind>,
+}
+
+/// What the game must do after a change.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct Effects {
+    /// Display mode or resolution changed: re-apply to the window.
+    pub window: bool,
+    pub widescreen: bool,
+    pub crisp: bool,
+    /// Controller map or dead zones changed: copy them to the controller.
+    pub pads: bool,
+    /// The menu closed.
+    pub closed: bool,
+    /// The difficulty settings changed: hand them to the game.
+    pub difficulty: bool,
+    /// A full-screen effect was switched: hand the set to the renderer.
+    pub effects: bool,
+    /// VSync changed: reconfigure the window's swap chain.
+    pub present: bool,
+    /// Ray tracing preset changed: hand it to the renderer.
+    pub rt: bool,
+}
+
+impl Effects {
+    pub fn merge(&mut self, o: Effects) {
+        self.window |= o.window;
+        self.widescreen |= o.widescreen;
+        self.crisp |= o.crisp;
+        self.pads |= o.pads;
+        self.closed |= o.closed;
+        self.difficulty |= o.difficulty;
+        self.effects |= o.effects;
+        self.present |= o.present;
+        self.rt |= o.rt;
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Listen {
+    Key { action: usize, slot: usize },
+    Pad { index: usize, since: Instant },
+}
+
+/// Something under the pointer.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Hit {
+    Tab(usize),
+    /// A row (list index), and which part: -1 / +1 arrows, 0 the value,
+    /// 10 + n slot n, 20 the slider bar, 30 the row's label.
+    Row(usize, i32),
+    Close,
+}
+
+struct Rect {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+impl Rect {
+    fn has(&self, p: (f32, f32)) -> bool {
+        p.0 >= self.x && p.0 < self.x + self.w && p.1 >= self.y && p.1 < self.y + self.h
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct Repeat {
+    held: bool,
+    next: Option<Instant>,
+}
+
+impl Repeat {
+    /// True on press and then at a repeating rate while held.
+    fn fire(&mut self, held: bool, now: Instant) -> bool {
+        let was = self.held;
+        self.held = held;
+        if !held {
+            self.next = None;
+            return false;
+        }
+        if !was {
+            self.next = Some(now + Duration::from_millis(380));
+            return true;
+        }
+        match self.next {
+            Some(t) if now >= t => {
+                self.next = Some(now + Duration::from_millis(85));
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+pub struct SettingsMenu {
+    pub open: bool,
+    /// Opened from the game's Options screen: its own page is the first
+    /// tab, and leaving the PC pages goes back to it.
+    embedded: bool,
+    /// Name of the game's own page in the tabs: its Options or pause menu.
+    pub game_tab: &'static str,
+    /// The game's window, which owns the folder picker.
+    pub window: Option<std::sync::Arc<winit::window::Window>>,
+    fonts: Fonts,
+    /// The gladius pointer picture, for the row marker.
+    gladius: Vec<u8>,
+    tab: usize,
+    sel: usize,
+    /// Slot on a key row (0 or 1).
+    slot: usize,
+    scroll: usize,
+    listen: Option<Listen>,
+    /// Pointer in window pixels.
+    mouse: Option<(f32, f32)>,
+    /// Slider being dragged (list index).
+    drag: Option<usize>,
+    note: Option<(String, Instant)>,
+    dirty: bool,
+    /// `asset_export::status()` generation last painted.
+    export_seen: std::cell::Cell<u64>,
+    /// Fullscreen sizes the monitor offers, largest first.
+    resolutions: Vec<(u32, u32)>,
+    desktop: (u32, u32),
+    /// Panel placement in window pixels, and design-unit scale.
+    origin: (f32, f32),
+    scale: f32,
+    hits: Vec<(Rect, Hit)>,
+    reps: [Repeat; 4],
+    prev_pad: MenuPad,
+    /// The tab row over the game's Options screen: each PC tab's window
+    /// rectangle, and the one under the pointer.
+    strip_hits: Vec<([f32; 4], usize)>,
+    strip_hover: Option<usize>,
+    /// The page background for the last size drawn.
+    page: Option<Canvas>,
+}
+
+impl Default for SettingsMenu {
+    fn default() -> Self {
+        SettingsMenu::new()
+    }
+}
+
+impl SettingsMenu {
+    pub fn new() -> SettingsMenu {
+        SettingsMenu {
+            open: false,
+            embedded: false,
+            game_tab: GAME_TAB,
+            window: None,
+            fonts: Fonts::new(),
+            gladius: crate::cursor::gladius(96),
+            tab: 0,
+            sel: 0,
+            slot: 0,
+            scroll: 0,
+            listen: None,
+            mouse: None,
+            drag: None,
+            note: None,
+            dirty: true,
+            export_seen: std::cell::Cell::new(0),
+            resolutions: Vec::new(),
+            desktop: (1920, 1080),
+            origin: (0.0, 0.0),
+            scale: 1.0,
+            hits: Vec::new(),
+            reps: [Repeat::default(); 4],
+            prev_pad: MenuPad::default(),
+            strip_hits: Vec::new(),
+            strip_hover: None,
+            page: None,
+        }
+    }
+
+    /// Opens the menu; `modes` are the monitor's fullscreen sizes.
+    pub fn show(&mut self, modes: Vec<(u32, u32)>, desktop: (u32, u32), embedded: bool, tab: usize) {
+        self.embedded = embedded;
+        self.tab = tab.min(3);
+        let mut modes = modes;
+        modes.sort_by(|a, b| (b.0 * b.1, b.0).cmp(&(a.0 * a.1, a.0)));
+        modes.dedup();
+        modes.retain(|&(w, h)| w >= 640 && h >= 480);
+        self.resolutions = modes;
+        self.desktop = desktop;
+        self.open = true;
+        self.listen = None;
+        self.drag = None;
+        self.note = None;
+        self.dirty = true;
+        self.first_selectable();
+    }
+
+    fn close(&mut self) -> Effects {
+        self.open = false;
+        self.listen = None;
+        self.drag = None;
+        self.dirty = true;
+        Effects { closed: true, ..Default::default() }
+    }
+
+    pub fn needs_paint(&self) -> bool {
+        self.dirty
+            || self.note.as_ref().is_some_and(|(_, t)| t.elapsed() > Duration::from_secs(4))
+            || crate::asset_export::status().0 != self.export_seen.get()
+    }
+
+    /// True while a binding is being listened for.
+    #[cfg(test)]
+    pub fn listening(&self) -> bool {
+        self.listen.is_some()
+    }
+
+    fn first_selectable(&mut self) {
+        let list = items(self.tab);
+        self.sel = list.iter().position(|i| !matches!(i, Item::Header(_))).unwrap_or(0);
+        self.scroll = 0;
+        self.slot = 0;
+    }
+
+    /// The tab names shown, in order.
+    fn tab_names(&self) -> Vec<&'static str> {
+        let mut v = Vec::new();
+        if self.embedded {
+            v.push(self.game_tab);
+        }
+        v.extend(TABS);
+        v
+    }
+
+    /// Steps to the previous (-1) or next (+1) tab. From the PC pages'
+    /// first tab, back steps onto the game's own Options page.
+    fn step_tab(&mut self, dir: i32) -> Effects {
+        if self.embedded {
+            let t = self.tab as i32 + dir;
+            if t < 0 {
+                return self.close();
+            }
+            self.set_tab(t.min(3) as usize);
+        } else {
+            self.set_tab(((self.tab as i32 + dir).rem_euclid(4)) as usize);
+        }
+        Effects::default()
+    }
+
+    /// A click on a shown tab (display index).
+    fn click_tab(&mut self, i: usize) -> Effects {
+        if self.embedded {
+            if i == 0 {
+                return self.close();
+            }
+            self.set_tab(i - 1);
+        } else {
+            self.set_tab(i);
+        }
+        Effects::default()
+    }
+
+    fn set_tab(&mut self, t: usize) {
+        if t != self.tab {
+            self.tab = t;
+            self.first_selectable();
+            self.listen = None;
+        }
+        self.dirty = true;
+    }
+
+    fn move_sel(&mut self, dir: i32) {
+        let list = items(self.tab);
+        let mut i = self.sel as i32;
+        loop {
+            i += dir;
+            if i < 0 || i >= list.len() as i32 {
+                return;
+            }
+            if !matches!(list[i as usize], Item::Header(_)) {
+                break;
+            }
+        }
+        self.sel = i as usize;
+        self.slot = self.slot.min(1);
+        self.keep_visible();
+        self.dirty = true;
+    }
+
+    fn keep_visible(&mut self) {
+        let list = items(self.tab);
+        // Show the header above the first row of a section too.
+        let top = if self.sel > 0 && matches!(list[self.sel - 1], Item::Header(_)) {
+            self.sel - 1
+        } else {
+            self.sel
+        };
+        if top < self.scroll {
+            self.scroll = top;
+        }
+        if self.sel >= self.scroll + VISIBLE {
+            self.scroll = self.sel + 1 - VISIBLE;
+        }
+        self.scroll = self.scroll.min(list.len().saturating_sub(VISIBLE));
+    }
+
+    fn say(&mut self, s: impl Into<String>) {
+        self.note = Some((s.into(), Instant::now()));
+        self.dirty = true;
+    }
+
+    // ------------------------------------------------------------------
+    // Values
+
+    fn disabled(&self, item: Item, ctx: &Ctx) -> bool {
+        (item == Item::Resolution && ctx.display.mode != Mode::Fullscreen)
+            || matches!(item, Item::Strength(i) if ctx.display.effects[i] == EffectMode::Off)
+            || matches!(item, Item::PadRow(id) if ctx.pad.greyed(id))
+    }
+
+    /// Changes `item` one step in `dir` (-1, +1), or (0) activates it.
+    fn adjust(&mut self, item: Item, dir: i32, ctx: &mut Ctx) -> Effects {
+        let mut fx = Effects::default();
+        let step = if dir == 0 { 1 } else { dir };
+        let cycle = |v: usize, n: usize| ((v as i32 + step).rem_euclid(n as i32)) as usize;
+        let d = &mut *ctx.display;
+        let c = &mut *ctx.controls;
+        match item {
+            Item::Header(_) => return fx,
+            Item::Mode => {
+                const MODES: [Mode; 3] = [Mode::Fullscreen, Mode::Borderless, Mode::Windowed];
+                let i = MODES.iter().position(|&m| m == d.mode).unwrap_or(1);
+                d.mode = MODES[cycle(i, 3)];
+                fx.window = true;
+            }
+            Item::Resolution => {
+                if d.mode != Mode::Fullscreen {
+                    self.say("Resolution is used in Fullscreen mode only.");
+                    return fx;
+                }
+                let mut opts: Vec<Option<(u32, u32)>> = vec![None];
+                opts.extend(self.resolutions.iter().map(|&r| Some(r)));
+                let i = opts.iter().position(|&r| r == d.resolution).unwrap_or(0);
+                d.resolution = opts[cycle(i, opts.len())];
+                fx.window = true;
+            }
+            Item::Aspect => {
+                // Original 4:3, then the wide shapes.
+                let n = ASPECTS.len() + 1;
+                let i = if d.widescreen { ASPECTS.iter().position(|&a| a == d.aspect).map_or(1, |i| i + 1) } else { 0 };
+                let j = cycle(i, n);
+                d.widescreen = j > 0;
+                if j > 0 {
+                    d.aspect = ASPECTS[j - 1];
+                }
+                fx.widescreen = true;
+            }
+            Item::HudArea => {
+                let i = Hud::ALL.iter().position(|&h| h == d.hud).unwrap_or(0);
+                d.hud = Hud::ALL[cycle(i, Hud::ALL.len())];
+                fx.widescreen = true;
+            }
+            Item::Shape2d => {
+                d.stretch_2d = !d.stretch_2d;
+                fx.widescreen = true;
+            }
+            Item::Fov => {
+                let steps = (FOV_MAX - FOV_MIN) / 5 + 1;
+                let i = ((d.fov.clamp(FOV_MIN, FOV_MAX) - FOV_MIN) / 5) as usize;
+                // Stops at the ends rather than wrapping (0 = Enter wraps).
+                let j = if dir == 0 { cycle(i, steps as usize) } else { (i as i32 + dir).clamp(0, steps as i32 - 1) as usize };
+                d.fov = FOV_MIN + 5 * j as u32;
+                fx.widescreen = true;
+            }
+            Item::Cutscenes => {
+                d.cutscenes_43 = !d.cutscenes_43;
+                fx.widescreen = true;
+            }
+            Item::Menus => {
+                d.fill_menus = !d.fill_menus;
+                fx.widescreen = true;
+            }
+            Item::Text => {
+                d.crisp_text = !d.crisp_text;
+                fx.crisp = true;
+            }
+            Item::Fps => {
+                use crate::perf_overlay::Level;
+                let i = Level::ALL.iter().position(|&l| l == d.perf).unwrap_or(0);
+                d.perf = Level::ALL[cycle(i, Level::ALL.len())];
+            }
+            Item::FpsGraph => d.frame_graph = !d.frame_graph,
+            Item::FpsCap => {
+                // Arrows move by 10 (from 0 straight to 30); Enter wraps to no cap.
+                let v = d.fps_cap as i32;
+                d.fps_cap = if dir == 0 {
+                    0
+                } else if v == 0 && dir > 0 {
+                    30
+                } else if v <= 30 && dir < 0 {
+                    0
+                } else {
+                    (((v + 10 * dir) / 10) * 10).clamp(0, crate::display::FPS_CAP_MAX as i32) as u32
+                };
+            }
+            Item::Inbetween => d.inbetween = !d.inbetween,
+            Item::RayTracing => {
+                d.ray_tracing = cycle(d.ray_tracing.min(4) as usize, sor_render::RT_LEVELS.len()) as u8;
+                fx.rt = true;
+            }
+            Item::VSync => {
+                use crate::display::VSync;
+                let i = VSync::ALL.iter().position(|&x| x == d.vsync).unwrap_or(0);
+                d.vsync = VSync::ALL[cycle(i, VSync::ALL.len())];
+                fx.present = true;
+            }
+            Item::Language => {
+                d.language = LANGUAGES[cycle(language_index(d.language), LANGUAGES.len())].0;
+                self.say("The new language is used from the next start.");
+            }
+            Item::Hz => {
+                d.sixty_hz = !d.sixty_hz;
+                self.say("The game speed changes from the next start.");
+            }
+            Item::GfxRenderer => {
+                use crate::startup::Renderer;
+                let i = Renderer::ALL.iter().position(|&r| r == d.startup.renderer).unwrap_or(0);
+                d.startup.renderer = Renderer::ALL[cycle(i, Renderer::ALL.len())];
+                self.say("The renderer changes from the next start.");
+            }
+            Item::GfxApi => {
+                use crate::startup::Api;
+                let i = Api::ALL.iter().position(|&a| a == d.startup.api).unwrap_or(0);
+                d.startup.api = Api::ALL[cycle(i, Api::ALL.len())];
+                self.say("The graphics API changes from the next start.");
+            }
+            Item::DebugTools => {
+                d.startup.debug_tools = !d.startup.debug_tools;
+                self.say("Debug tools change from the next start (F2 opens them).");
+            }
+            Item::Delta => {
+                d.delta_time = !d.delta_time;
+                if d.delta_time {
+                    self.say("Experimental: hit windows and other frame timers lag when it engages.");
+                }
+            }
+            Item::Sensitivity => {
+                let v = slider(item, c, d).unwrap_or(1.0);
+                set_slider(item, (v + 0.1 * step as f32).clamp(0.1, 4.0), c, d);
+            }
+            Item::PadRow(id) => {
+                let p = &mut *ctx.pad;
+                let v = p.get(id, c);
+                let nv = match pad::row(id).kind {
+                    PadKind2::Header => return fx,
+                    PadKind2::Toggle => 1.0 - v,
+                    PadKind2::Choice(o) => cycle(v.round() as usize, o.len()) as f32,
+                    PadKind2::Slider { min, max, step: st, .. } => {
+                        if dir == 0 {
+                            return fx;
+                        }
+                        (((v + st * step as f32) / st).round() * st).clamp(min, max)
+                    }
+                };
+                if p.set(id, nv, c) {
+                    c.save();
+                }
+                fx.pads = true;
+            }
+            Item::ExtraLevels => {
+                d.difficulty.extra = !d.difficulty.extra;
+                fx.difficulty = true;
+            }
+            Item::CustomBase | Item::CustomAi => {
+                use sor_machine::difficulty::GAME_ORDER;
+                let t = &mut d.difficulty.custom;
+                let v = if item == Item::CustomBase { &mut t.base } else { &mut t.ai };
+                let i = GAME_ORDER.iter().position(|&l| l == *v).unwrap_or(1);
+                *v = GAME_ORDER[cycle(i, GAME_ORDER.len())];
+                fx.difficulty = true;
+                if item == Item::CustomBase {
+                    self.say("The base level is used from the next new game.");
+                }
+            }
+            Item::Strength(_) => {
+                let v = slider(item, c, d).unwrap_or(1.0);
+                let (lo, hi, st) = slider_range(item);
+                set_slider(item, (v + st * step as f32).clamp(lo, hi), c, d);
+                fx.effects = true;
+            }
+            Item::Taken | Item::Dealt | Item::Health | Item::Crowd | Item::Weapons | Item::Healing => {
+                let v = slider(item, c, d).unwrap_or(1.0);
+                let (lo, hi, st) = slider_range(item);
+                set_slider(item, (v + st * step as f32).clamp(lo, hi), c, d);
+                fx.difficulty = true;
+            }
+            Item::InvertY => c.invert_y = !c.invert_y,
+            Item::OrbitCamera => c.orbit_camera = !c.orbit_camera,
+            Item::LockMode => c.lockon_toggle = !c.lockon_toggle,
+            Item::LockMarker => c.lockon_marker = !c.lockon_marker,
+            Item::MouseCamera => c.native_camera = !c.native_camera,
+            Item::Confirm => c.circle_back = !c.circle_back,
+            Item::Skip => c.skip_cutscenes = !c.skip_cutscenes,
+            Item::FxPreset => {
+                use crate::display::FxPreset as P;
+                let j = match P::CHOICES.iter().position(|&p| p == d.preset()) {
+                    Some(i) => cycle(i, P::CHOICES.len()),
+                    None if step > 0 => 0,
+                    None => P::CHOICES.len() - 1,
+                };
+                d.apply_preset(P::CHOICES[j]);
+                fx.effects = true;
+            }
+            Item::GameFx(i) => {
+                d.game_fx[i] = !d.game_fx[i];
+                fx.effects = true;
+            }
+            Item::Effect(i) => {
+                const ORDER: [EffectMode; 3] = [EffectMode::Off, EffectMode::Modern, EffectMode::Original];
+                let e = Effect::ALL[i];
+                let j = ORDER.iter().position(|&m| m == d.effect(e)).unwrap_or(0);
+                d.set_effect(e, ORDER[cycle(j, 3)]);
+                fx.effects = true;
+            }
+            Item::SaveFolder => {
+                let mut opts = vec![SaveFolder::Portable, SaveFolder::User];
+                opts.extend(d.saves.picked.clone().map(SaveFolder::Path));
+                let i = opts.iter().position(|o| *o == d.saves.folder).unwrap_or(0);
+                d.saves.folder = opts[cycle(i, opts.len())].clone();
+                self.say(MOVE_NOTE);
+            }
+            Item::Browse => {
+                if dir != 0 {
+                    return fx;
+                }
+                let start = d.saves.resolve();
+                match pick_folder(&start, self.window.as_deref()) {
+                    Some(p) => {
+                        d.saves.picked = Some(p.clone());
+                        d.saves.folder = SaveFolder::Path(p);
+                        self.say(MOVE_NOTE);
+                    }
+                    None => return fx,
+                }
+            }
+            Item::Backups => {
+                let i = BACKUPS.iter().position(|&b| b == d.saves.backups).unwrap_or(2);
+                d.saves.backups = BACKUPS[cycle(i, BACKUPS.len())];
+                self.say("Used from the next start.");
+            }
+            Item::ExportAssets => {
+                if dir != 0 {
+                    return fx;
+                }
+                if crate::asset_export::running() {
+                    self.say("Already exporting.");
+                } else {
+                    crate::asset_export::start();
+                    self.say("Exporting in the background; you can keep playing.");
+                }
+                self.dirty = true;
+                return fx;
+            }
+            Item::OpenExport => {
+                if dir != 0 {
+                    return fx;
+                }
+                let dir = crate::launcher::extract_dir();
+                let _ = std::fs::create_dir_all(&dir);
+                if let Err(e) = open_folder(&dir) {
+                    self.say(format!("Could not open {}: {e}", dir.display()));
+                }
+                self.dirty = true;
+                return fx;
+            }
+            Item::OpenSaves => {
+                if dir != 0 {
+                    return fx;
+                }
+                let dir = d.saves.resolve();
+                let _ = std::fs::create_dir_all(&dir);
+                if let Err(e) = open_folder(&dir) {
+                    self.say(format!("Could not open {}: {e}", dir.display()));
+                }
+                self.dirty = true;
+                return fx;
+            }
+            Item::Key(a) => {
+                if dir == 0 {
+                    self.listen = Some(Listen::Key { action: a, slot: self.slot });
+                    self.dirty = true;
+                    return fx;
+                }
+                self.slot = if dir > 0 { 1 } else { 0 };
+                self.dirty = true;
+                return fx;
+            }
+            Item::Pad(i) => {
+                if dir == 0 {
+                    self.listen = Some(Listen::Pad { index: i, since: Instant::now() });
+                    self.dirty = true;
+                }
+                return fx;
+            }
+            Item::ResetKeys => {
+                if dir != 0 {
+                    return fx;
+                }
+                c.reset_keys();
+                self.say("Keyboard and mouse set back to the defaults.");
+            }
+            Item::ResetPad => {
+                if dir != 0 {
+                    return fx;
+                }
+                c.pad_map = Default::default();
+                c.pad_settings = Default::default();
+                ctx.pad.reset();
+                ctx.pad.save();
+                c.circle_back = true;
+                fx.pads = true;
+                self.say("Controller set back to the defaults.");
+            }
+        }
+        self.dirty = true;
+        save(item, ctx);
+        fx
+    }
+
+    fn clear_binding(&mut self, ctx: &mut Ctx) {
+        if let Some(Item::Key(a)) = items(self.tab).get(self.sel).copied() {
+            if let Ok(n) = ctx.controls.set_binding(a, self.slot, None) {
+                let _ = n;
+                ctx.controls.save();
+                self.dirty = true;
+            }
+        }
+    }
+
+    fn bind_key(&mut self, input: Input, ctx: &mut Ctx) {
+        let Some(Listen::Key { action, slot }) = self.listen else { return };
+        self.listen = None;
+        match ctx.controls.set_binding(action, slot, Some(input)) {
+            Ok(note) => {
+                ctx.controls.save();
+                match note {
+                    Some(n) => self.say(n),
+                    None => self.note = None,
+                }
+            }
+            Err(e) => self.say(e),
+        }
+        self.dirty = true;
+    }
+
+    // ------------------------------------------------------------------
+    // Input
+
+    /// A key press or release. Returns effects; all keys go to the menu
+    /// while it is open.
+    pub fn key(&mut self, code: KeyCode, pressed: bool, repeat: bool, ctx: &mut Ctx) -> Effects {
+        if !pressed {
+            return Effects::default();
+        }
+        if self.listen.is_some() {
+            if repeat {
+                return Effects::default();
+            }
+            match (code, self.listen) {
+                (KeyCode::Escape, _) => {
+                    self.listen = None;
+                    self.dirty = true;
+                }
+                (_, Some(Listen::Key { .. })) => self.bind_key(Input::Key(code), ctx),
+                // Waiting for a controller button: other keys do nothing.
+                _ => {}
+            }
+            return Effects::default();
+        }
+        let item = items(self.tab).get(self.sel).copied();
+        match code {
+            KeyCode::Escape | KeyCode::F1 if !repeat => return self.close(),
+            KeyCode::ArrowUp | KeyCode::KeyW => self.move_sel(-1),
+            KeyCode::ArrowDown | KeyCode::KeyS => self.move_sel(1),
+            KeyCode::ArrowLeft | KeyCode::KeyA => {
+                if let Some(i) = item {
+                    return self.adjust(i, -1, ctx);
+                }
+            }
+            KeyCode::ArrowRight | KeyCode::KeyD => {
+                if let Some(i) = item {
+                    return self.adjust(i, 1, ctx);
+                }
+            }
+            KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space if !repeat => {
+                if let Some(i) = item {
+                    return self.adjust(i, 0, ctx);
+                }
+            }
+            KeyCode::Delete | KeyCode::Backspace if !repeat => self.clear_binding(ctx),
+            KeyCode::KeyQ | KeyCode::PageUp if !repeat => return self.step_tab(-1),
+            KeyCode::KeyE | KeyCode::PageDown | KeyCode::Tab if !repeat => return self.step_tab(1),
+            _ if !repeat && ctx.controls.bindings(13).contains(&Input::Key(code)) => return self.step_tab(-1),
+            _ if !repeat && ctx.controls.bindings(14).contains(&Input::Key(code)) => return self.step_tab(1),
+            KeyCode::Home => {
+                self.first_selectable();
+                self.dirty = true;
+            }
+            _ => {}
+        }
+        Effects::default()
+    }
+
+    /// Pointer moved, in window pixels.
+    pub fn cursor(&mut self, p: Option<(f32, f32)>, ctx: &mut Ctx) -> Effects {
+        self.mouse = p;
+        let strip = p.and_then(|p| {
+            self.strip_hits.iter().find(|(r, _)| p.0 >= r[0] && p.0 < r[0] + r[2] && p.1 >= r[1] && p.1 < r[1] + r[3])
+        });
+        let strip = strip.map(|x| x.1);
+        if strip != self.strip_hover {
+            self.strip_hover = strip;
+            self.dirty = true;
+        }
+        if !self.open {
+            return Effects::default();
+        }
+        if let Some(row) = self.drag {
+            return self.drag_to(row, ctx);
+        }
+        if self.listen.is_none() {
+            if let Some(Hit::Row(r, part)) = self.hit() {
+                if r != self.sel || (part >= 10 && part < 20 && (part - 10) as usize != self.slot) {
+                    self.sel = r;
+                    if part >= 10 && part < 20 {
+                        self.slot = (part - 10) as usize;
+                    }
+                    self.dirty = true;
+                }
+            }
+        }
+        Effects::default()
+    }
+
+    /// The PC tab under the pointer on the tab row drawn over the game's
+    /// Options screen, if any.
+    pub fn strip_hovered(&self) -> Option<usize> {
+        self.strip_hover
+    }
+
+    fn hit(&self) -> Option<Hit> {
+        let p = self.mouse?;
+        let q = ((p.0 - self.origin.0) / self.scale, (p.1 - self.origin.1) / self.scale);
+        self.hits.iter().rev().find(|(r, _)| r.has(q)).map(|(_, h)| *h)
+    }
+
+    fn drag_to(&mut self, row: usize, ctx: &mut Ctx) -> Effects {
+        let Some(p) = self.mouse else { return Effects::default() };
+        let item = items(self.tab)[row];
+        let x = (p.0 - self.origin.0) / self.scale;
+        let (b0, b1) = slider_bar(self.tab);
+        let t = ((x - b0) / (b1 - b0)).clamp(0.0, 1.0);
+        if let Item::PadRow(id) = item {
+            let PadKind2::Slider { min, max, step, .. } = pad::row(id).kind else { return Effects::default() };
+            let v = (((min + t * (max - min)) / step).round() * step).clamp(min, max);
+            if ctx.pad.set(id, v, ctx.controls) {
+                ctx.controls.save();
+            }
+            self.dirty = true;
+            return Effects { pads: true, ..Default::default() };
+        }
+        let (lo, hi, st) = slider_range(item);
+        let v = ((lo + t * (hi - lo)) / st).round() * st;
+        set_slider(item, v.clamp(lo, hi), ctx.controls, ctx.display);
+        self.dirty = true;
+        if PERCENTS.contains(&item) {
+            return Effects { difficulty: true, ..Default::default() };
+        }
+        if matches!(item, Item::Strength(_)) {
+            return Effects { effects: true, ..Default::default() };
+        }
+        if item == Item::FpsCap {
+            return Effects::default();
+        }
+        Effects { pads: item != Item::Sensitivity, ..Default::default() }
+    }
+
+    /// A mouse button. While open, the menu takes every click.
+    pub fn mouse_button(&mut self, b: MouseButton, pressed: bool, ctx: &mut Ctx) -> Effects {
+        if !pressed {
+            if b == MouseButton::Left {
+                if let Some(row) = self.drag.take() {
+                    let item = items(self.tab)[row];
+                    save(item, ctx);
+                }
+            }
+            return Effects::default();
+        }
+        if let Some(Listen::Key { .. }) = self.listen {
+            self.bind_key(Input::Mouse(b), ctx);
+            return Effects::default();
+        }
+        if self.listen.is_some() {
+            // A click cancels waiting for a controller button.
+            self.listen = None;
+            self.dirty = true;
+            return Effects::default();
+        }
+        if b == MouseButton::Right {
+            return self.close();
+        }
+        if b != MouseButton::Left {
+            return Effects::default();
+        }
+        match self.hit() {
+            Some(Hit::Close) => self.close(),
+            Some(Hit::Tab(t)) => self.click_tab(t),
+            Some(Hit::Row(r, part)) => {
+                self.sel = r;
+                let item = items(self.tab)[r];
+                self.dirty = true;
+                match part {
+                    -1 | 1 => self.adjust(item, part, ctx),
+                    20 => {
+                        self.drag = Some(r);
+                        self.drag_to(r, ctx)
+                    }
+                    p if (10..20).contains(&p) => {
+                        self.slot = (p - 10) as usize;
+                        self.adjust(item, 0, ctx)
+                    }
+                    0 if !matches!(item, Item::Key(_)) => self.adjust(item, 0, ctx),
+                    _ => Effects::default(),
+                }
+            }
+            None => Effects::default(),
+        }
+    }
+
+    /// Wheel notches (positive = up).
+    pub fn wheel(&mut self, y: f32, ctx: &mut Ctx) {
+        if let Some(Listen::Key { .. }) = self.listen {
+            self.bind_key(if y > 0.0 { Input::WheelUp } else { Input::WheelDown }, ctx);
+            return;
+        }
+        let n = items(self.tab).len();
+        if y > 0.0 {
+            self.scroll = self.scroll.saturating_sub(1);
+        } else if y < 0.0 {
+            self.scroll = (self.scroll + 1).min(n.saturating_sub(VISIBLE));
+        }
+        self.dirty = true;
+    }
+
+    /// Controller input for this frame: held buttons (by position) and the
+    /// buttons pressed since last frame. Returns effects, and whether the
+    /// menu should open (Select while a game menu is up is handled by the
+    /// caller).
+    pub fn pad(&mut self, mp: Option<MenuPad>, pressed: Vec<Button>, ctx: &mut Ctx) -> Effects {
+        let now = Instant::now();
+        let mp = mp.unwrap_or_default();
+        let prev = std::mem::replace(&mut self.prev_pad, mp);
+        let edge = |a: bool, b: bool| a && !b;
+        if let Some(Listen::Pad { index, since }) = self.listen {
+            if let Some(&b) = pressed.first() {
+                self.listen = None;
+                ctx.controls.pad_map.assign(index, b);
+                ctx.controls.save();
+                self.say(format!(
+                    "{} is now {}.",
+                    pad_ps2_name(index),
+                    button_label(b, ctx.device.or(Some(PadKind::Xbox)))
+                ));
+                return Effects { pads: true, ..Default::default() };
+            }
+            if since.elapsed() > Duration::from_secs(8) {
+                self.listen = None;
+                self.say("No button pressed; binding unchanged.");
+            }
+            return Effects::default();
+        }
+        if self.listen.is_some() {
+            return Effects::default();
+        }
+        let item = items(self.tab).get(self.sel).copied();
+        let mut fx = Effects::default();
+        if self.reps[0].fire(mp.up, now) {
+            self.move_sel(-1);
+        }
+        if self.reps[1].fire(mp.down, now) {
+            self.move_sel(1);
+        }
+        if let Some(i) = item {
+            if self.reps[2].fire(mp.left, now) {
+                fx.merge(self.adjust(i, -1, ctx));
+            }
+            if self.reps[3].fire(mp.right, now) {
+                fx.merge(self.adjust(i, 1, ctx));
+            }
+            if edge(mp.confirm, prev.confirm) {
+                fx.merge(self.adjust(i, 0, ctx));
+            }
+        }
+        if edge(mp.clear, prev.clear) {
+            self.clear_binding(ctx);
+        }
+        if edge(mp.prev_tab, prev.prev_tab) {
+            fx.merge(self.step_tab(-1));
+        }
+        if edge(mp.next_tab, prev.next_tab) {
+            fx.merge(self.step_tab(1));
+        }
+        if edge(mp.back, prev.back) || edge(mp.close, prev.close) || edge(mp.open, prev.open) {
+            fx.merge(self.close());
+        }
+        fx
+    }
+
+    /// Notes the controller's held buttons while the menu is closed, so a
+    /// button held when it opens does not count as a press. True when
+    /// Select / View was just pressed.
+    pub fn idle_pad(&mut self, mp: Option<MenuPad>) -> bool {
+        let mp = mp.unwrap_or_default();
+        let prev = std::mem::replace(&mut self.prev_pad, mp);
+        mp.open && !prev.open
+    }
+
+    /// Asks for a repaint (button names or settings changed elsewhere).
+    pub fn refresh(&mut self) {
+        self.dirty = true;
+    }
+
+    // ------------------------------------------------------------------
+    // Drawing
+
+    /// Paints the PC pages for a `w` x `h` window. Returns the canvas and
+    /// its top-left corner in window pixels.
+    pub fn paint(&mut self, w: u32, h: u32, ctx: &Ctx) -> (Canvas, u32, u32) {
+        self.dirty = false;
+        self.export_seen.set(crate::asset_export::status().0);
+        if self.note.as_ref().is_some_and(|(_, t)| t.elapsed() > Duration::from_secs(4)) {
+            self.note = None;
+        }
+        let s = (w as f32 / 1920.0).min(h as f32 / 1080.0).max(0.4);
+        let cw = (PW * s).round() as u32;
+        let ch = (PH * s).round() as u32;
+        let x0 = w.saturating_sub(cw) / 2;
+        let y0 = h.saturating_sub(ch) / 2;
+        self.origin = (x0 as f32, y0 as f32);
+        self.scale = s;
+        let mut hits = Vec::new();
+        let mut c = Canvas::new(cw, ch);
+        let f = &self.fonts;
+        let co = cols(self.tab);
+        // All coordinates below are design units, scaled here.
+        let r = |v: f32| v * s;
+
+        // The page: torn sepia parchment with Greek-key bands down both
+        // sides, the title engraved top left, a darker panel inside.
+        // The page is costly to draw, so it is kept per size.
+        if self.page.as_ref().map(|p| (p.w, p.h)) != Some((cw, ch)) {
+            self.page = Some(page_canvas(cw, ch, s, f));
+        }
+        c.copy_from(self.page.as_ref().expect("page"));
+
+        // Close button.
+        let close_hover = self.mouse_hit_is(Hit::Close);
+        let cx = PW - 136.0;
+        c.rrect(r(cx), r(40.0), r(36.0), r(36.0), r(4.0), [0.0, 0.0, 0.0, if close_hover { 0.35 } else { 0.18 }]);
+        c.rrect_line(r(cx), r(40.0), r(36.0), r(36.0), r(4.0), r(1.5), if close_hover { INK } else { [INK[0], INK[1], INK[2], 0.6] });
+        c.text_centred(f, Face::Belleza, r(30.0), r(cx + 18.0), r(68.0), "×", if close_hover { PARCH } else { INK });
+        hits.push((Rect { x: cx, y: 40.0, w: 36.0, h: 36.0 }, Hit::Close));
+
+        // Tabs, with the bumper / key names either side.
+        let names = self.tab_names();
+        let shown = self.tab + usize::from(self.embedded);
+        let tabs_x0 = 190.0;
+        let tw = (PW - 2.0 * tabs_x0) / names.len() as f32;
+        for (i, name) in names.iter().enumerate() {
+            let tx = tabs_x0 + tw * i as f32;
+            let on = i == shown;
+            let hover = self.mouse_hit_is(Hit::Tab(i));
+            let col = if on { GOLD } else if hover { PARCH } else { MUTED };
+            let up = name.to_uppercase();
+            c.text_centred(f, Face::Cinzel, r(23.0), r(tx + tw / 2.0), r(160.0), &up, col);
+            if on {
+                let lw = Canvas::measure(f, Face::Cinzel, r(23.0), &up) / s;
+                c.rect(r(tx + tw / 2.0 - lw / 2.0), r(170.0), r(lw), r(2.5), GOLD);
+                c.diamond(r(tx + tw / 2.0), r(171.0), r(5.0), GOLD);
+            }
+            hits.push((Rect { x: tx, y: 128.0, w: tw, h: 52.0 }, Hit::Tab(i)));
+        }
+        let (lk, rk) = tab_keys(ctx);
+        key_cap(&mut c, f, s, 104.0, 134.0, &lk, GOLD_DIM, GOLD);
+        let rw = key_cap_width(f, s, &rk);
+        key_cap(&mut c, f, s, PW - 104.0 - rw, 134.0, &rk, GOLD_DIM, GOLD);
+        c.rect(r(96.0), r(184.0), r(PW - 192.0), r(1.0), [GOLD_DIM[0], GOLD_DIM[1], GOLD_DIM[2], 0.7]);
+
+        // The picture on the keyboard and controller tabs.
+        let list = items(self.tab);
+        let cur = list.get(self.sel).copied();
+        match self.tab {
+            1 => self.draw_keyboard(&mut c, ctx, cur),
+            2 => self.draw_controller(&mut c, ctx, cur),
+            _ => {}
+        }
+
+        // Rows.
+        let end = (self.scroll + VISIBLE).min(list.len());
+        for (row, li) in (self.scroll..end).enumerate() {
+            let item = list[li];
+            let y = LIST_Y + row as f32 * ROW_H;
+            if let Item::Header(name) = item {
+                let up = name.to_uppercase();
+                c.text(f, Face::Cinzel, r(19.0), r(co.band0 + 12.0), r(y + 34.0), &up, MUTED);
+                let tw = Canvas::measure(f, Face::Cinzel, r(19.0), &up) / s;
+                let lx = co.band0 + 24.0 + tw;
+                c.rect(r(lx), r(y + 28.0), r(co.vx1 - lx), r(1.0), [GOLD_DIM[0], GOLD_DIM[1], GOLD_DIM[2], 0.5]);
+                continue;
+            }
+            let sel = li == self.sel;
+            let dis = self.disabled(item, ctx);
+            // Every row sits on a bar, as in the game's Options; the lit
+            // one is pale with dark ink, and the gladius points at it.
+            c.rect(r(co.band0), r(y + 2.0), r(co.band1 - co.band0), r(ROW_H - 4.0), if sel { RED } else { BAR });
+            c.rect(r(co.band0), r(y + ROW_H - 2.0), r(co.band1 - co.band0), r(1.0), [INK[0], INK[1], INK[2], 0.35]);
+            if sel {
+                c.rect(r(co.band0), r(y + 2.0), r(3.0), r(ROW_H - 4.0), INK);
+                c.image_rotated(&self.gladius, 96, 96, r(co.band0 - 50.0), r(y - 2.0), r(54.0), 135f32.to_radians());
+            }
+            hits.push((Rect { x: co.band0, y, w: co.vx0 - co.band0, h: ROW_H }, Hit::Row(li, 30)));
+            let lc = if dis { GREY } else if sel { INK } else { PARCH };
+            let lw = c.text(f, Face::Belleza, r(26.0), r(co.label), r(y + 34.0), &label(item, ctx.device), lc) / s;
+            // The PS2 button behind a key binding, small and muted.
+            let ps2 = match item {
+                Item::Key(a) => Some(a),
+                Item::Pad(i) => Some(9 + i),
+                _ => None,
+            };
+            if let Some(a) = ps2 {
+                if let Some(p) = ACTION_PS2[a] {
+                    let pw = Canvas::measure(f, Face::Belleza, r(17.0), p) / s;
+                    if ACTION_LABELS[a] != p && co.label + lw + 10.0 + pw < co.vx0 - 8.0 {
+                        let pc = if sel { [INK[0], INK[1], INK[2], 0.6] } else { GREY };
+                        c.text(f, Face::Belleza, r(17.0), r(co.label + lw + 10.0), r(y + 33.0), p, pc);
+                    }
+                }
+            }
+            self.paint_value(&mut c, &mut hits, li, item, y, sel, dis, ctx);
+        }
+        // Scrollbar.
+        if list.len() > VISIBLE {
+            let (top, hgt) = (LIST_Y + 4.0, VISIBLE as f32 * ROW_H - 8.0);
+            let sx = co.band1 + 14.0;
+            c.rect(r(sx), r(top), r(3.0), r(hgt), [GOLD_DIM[0], GOLD_DIM[1], GOLD_DIM[2], 0.35]);
+            let th = hgt * VISIBLE as f32 / list.len() as f32;
+            let ty = top + (hgt - th) * self.scroll as f32 / (list.len() - VISIBLE) as f32;
+            c.rect(r(sx - 2.0), r(ty), r(7.0), r(th), GOLD_DIM);
+        }
+
+        // Help line (or a note), footer rule and key hints.
+        let line = LIST_Y + VISIBLE as f32 * ROW_H + 8.0;
+        c.rect(r(96.0), r(line), r(PW - 192.0), r(1.0), [GOLD_DIM[0], GOLD_DIM[1], GOLD_DIM[2], 0.7]);
+        let help = match (&self.note, self.listen) {
+            (_, Some(Listen::Key { action, .. })) => format!(
+                "Press a key or mouse button for {}. Esc cancels.",
+                ACTION_LABELS[action]
+            ),
+            (_, Some(Listen::Pad { index, .. })) => format!(
+                "Press a controller button for {}. Esc or a click cancels.",
+                ACTION_LABELS[9 + index]
+            ),
+            (Some((n, _)), None) => n.clone(),
+            (None, None) => cur.map_or(String::new(), |i| help(i, ctx)),
+        };
+        let help_col = if self.note.is_some() || self.listen.is_some() { GOLD } else { MUTED };
+        c.text(f, Face::Belleza, r(23.0), r(120.0), r(line + 36.0), &help, help_col);
+        c.rect(r(96.0), r(PH - 86.0), r(PW - 192.0), r(1.0), [GOLD_DIM[0], GOLD_DIM[1], GOLD_DIM[2], 0.4]);
+        let is_key = matches!(cur, Some(Item::Key(_)));
+        let back = if self.embedded { "Back" } else { "Close" };
+        let hints: Vec<(String, &str)> = match ctx.device {
+            None => {
+                let mut v = vec![("Arrows".to_string(), "Choose"), ("Enter".into(), "Select")];
+                if is_key {
+                    v.push(("Del".into(), "Clear"));
+                }
+                v.push(("Esc".into(), back));
+                v
+            }
+            Some(k) => {
+                let b = |x| button_label(x, Some(k));
+                let mut v = vec![("D-pad".to_string(), "Choose"), (b(Button::South), "Select")];
+                if is_key {
+                    v.push((b(Button::West), "Clear"));
+                }
+                v.push((b(Button::East), back));
+                v
+            }
+        };
+        let mut x = PW - 120.0;
+        for (key, what) in hints.iter().rev() {
+            let ww = Canvas::measure(f, Face::Belleza, r(21.0), what) / s;
+            x -= ww;
+            c.text(f, Face::Belleza, r(21.0), r(x), r(PH - 50.0), what, PARCH);
+            let kw = key_cap_width(f, s, key);
+            x -= kw + 8.0;
+            key_cap(&mut c, f, s, x, PH - 72.0, key, GOLD_DIM, GOLD);
+            x -= 28.0;
+        }
+        c.text(f, Face::Belleza, r(19.0), r(120.0), r(PH - 50.0), "Changes are saved as you go", MUTED);
+        self.hits = hits;
+        (c, x0, y0)
+    }
+
+    fn mouse_hit_is(&self, h: Hit) -> bool {
+        self.hit() == Some(h)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_value(&self, c: &mut Canvas, hits: &mut Vec<(Rect, Hit)>, li: usize, item: Item, y: f32, sel: bool, dis: bool, ctx: &Ctx) {
+        let f = &self.fonts;
+        let s = self.scale;
+        let r = |v: f32| v * s;
+        let Cols { vx0, vx1, .. } = cols(self.tab);
+        let mid = y + ROW_H / 2.0;
+        let vc = if dis { GREY } else if sel { INK } else { PARCH };
+        match item {
+            Item::Key(a) => {
+                let binds = ctx.controls.bindings(a);
+                let sw = (vx1 - vx0 - 12.0) / 2.0;
+                for slot in 0..2 {
+                    let sx = vx0 + slot as f32 * (sw + 12.0);
+                    let listening = self.listen == Some(Listen::Key { action: a, slot });
+                    let on = sel && self.slot == slot;
+                    let border = if listening || on { GOLD } else { GOLD_DIM };
+                    c.rect(r(sx), r(y + 7.0), r(sw), r(36.0), rgb(0x3e2f22, if on { 0.95 } else { 0.7 }));
+                    c.frame(r(sx), r(y + 7.0), r(sw), r(36.0), r(if on { 2.0 } else { 1.0 }), border);
+                    let (t, col) = if listening {
+                        ("Press a key…".to_string(), GOLD)
+                    } else {
+                        match binds.get(slot) {
+                            Some(&i) => (display_name(i), if on { GOLD } else { PARCH }),
+                            None => ("—".to_string(), GREY),
+                        }
+                    };
+                    c.text_centred(f, Face::Belleza, r(21.0), r(sx + sw / 2.0), r(y + 33.0), &t, col);
+                    hits.push((Rect { x: sx, y, w: sw, h: ROW_H }, Hit::Row(li, 10 + slot as i32)));
+                }
+            }
+            Item::Pad(i) => {
+                let listening = matches!(self.listen, Some(Listen::Pad { index, .. }) if index == i);
+                let b = ctx.controls.pad_map.0[i];
+                let t = if listening { "Press a button…".to_string() } else { button_label(b, ctx.device.or(Some(PadKind::Xbox))) };
+                let border = if listening || sel { GOLD } else { GOLD_DIM };
+                c.rect(r(vx0), r(y + 7.0), r(vx1 - vx0), r(36.0), rgb(0x3e2f22, if sel { 0.95 } else { 0.7 }));
+                c.frame(r(vx0), r(y + 7.0), r(vx1 - vx0), r(36.0), r(if sel { 2.0 } else { 1.0 }), border);
+                c.text_centred(f, Face::Belleza, r(22.0), r((vx0 + vx1) / 2.0), r(y + 33.0), &t, if listening || sel { GOLD } else { PARCH });
+                hits.push((Rect { x: vx0, y, w: vx1 - vx0, h: ROW_H }, Hit::Row(li, 10)));
+            }
+            Item::ResetKeys | Item::ResetPad | Item::Browse | Item::OpenSaves | Item::ExportAssets | Item::OpenExport => {
+                let (bx, bw) = (vx0 + (vx1 - vx0) * 0.2, (vx1 - vx0) * 0.6);
+                c.rect(r(bx), r(y + 7.0), r(bw), r(36.0), rgb(0x3e2f22, if sel { 0.95 } else { 0.7 }));
+                c.frame(r(bx), r(y + 7.0), r(bw), r(36.0), r(1.5), if sel { GOLD } else { GOLD_DIM });
+                c.text_centred(f, Face::Cinzel, r(19.0), r(bx + bw / 2.0), r(y + 32.0), button_text(item), if sel { GOLD } else { PARCH });
+                hits.push((Rect { x: bx, y, w: bw, h: ROW_H }, Hit::Row(li, 0)));
+            }
+            Item::Sensitivity | Item::Taken | Item::Dealt | Item::Health | Item::Crowd | Item::Weapons | Item::Healing | Item::Strength(_) | Item::FpsCap => {
+                let v = slider(item, ctx.controls, ctx.display).unwrap_or(0.0);
+                let (lo, hi, _) = slider_range(item);
+                let txt = match item {
+                    Item::Sensitivity => format!("{v:.1}"),
+                    Item::FpsCap if v < 1.0 => "No cap".to_string(),
+                    Item::FpsCap => format!("{v:.0} fps"),
+                    _ => format!("{:.0}%", v * 100.0),
+                };
+                self.draw_slider(c, hits, li, y, sel, ((v - lo) / (hi - lo)).clamp(0.0, 1.0), &txt, vc);
+            }
+            Item::PadRow(id) if matches!(pad::row(id).kind, PadKind2::Slider { .. }) => {
+                let PadKind2::Slider { min, max, .. } = pad::row(id).kind else { return };
+                let v = ctx.pad.get(id, ctx.controls);
+                let txt = ctx.pad.text(id, ctx.controls);
+                self.draw_slider(c, hits, li, y, sel, ((v - min) / (max - min)).clamp(0.0, 1.0), &txt, vc);
+            }
+            _ => {
+                // A choice: arrows either side of the value.
+                let t = value(item, ctx, &self.resolutions, self.desktop);
+                c.text_centred(f, Face::Belleza, r(25.0), r((vx0 + vx1) / 2.0), r(y + 34.0), &t, vc);
+                let ac = if dis { GREY } else if sel { INK } else { GOLD_DIM };
+                let (l, rr) = (vx0 + 14.0, vx1 - 14.0);
+                c.triangle((r(l), r(mid)), (r(l + 12.0), r(mid - 9.0)), (r(l + 12.0), r(mid + 9.0)), ac);
+                c.triangle((r(rr), r(mid)), (r(rr - 12.0), r(mid + 9.0)), (r(rr - 12.0), r(mid - 9.0)), ac);
+                hits.push((Rect { x: vx0 + 60.0, y, w: vx1 - vx0 - 120.0, h: ROW_H }, Hit::Row(li, 0)));
+                hits.push((Rect { x: vx0 - 10.0, y, w: 70.0, h: ROW_H }, Hit::Row(li, -1)));
+                hits.push((Rect { x: vx1 - 60.0, y, w: 70.0, h: ROW_H }, Hit::Row(li, 1)));
+            }
+        }
+    }
+
+    /// A slider row's bar, knob and value text (`t`: 0..1 along the bar).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_slider(&self, c: &mut Canvas, hits: &mut Vec<(Rect, Hit)>, li: usize, y: f32, sel: bool, t: f32, txt: &str, vc: Rgba) {
+        let (f, s) = (&self.fonts, self.scale);
+        let r = |v: f32| v * s;
+        let mid = y + ROW_H / 2.0;
+        let vx1 = cols(self.tab).vx1;
+        let (b0, b1) = slider_bar(self.tab);
+        c.rect(r(b0), r(mid - 3.0), r(b1 - b0), r(6.0), [0.0, 0.0, 0.0, 0.5]);
+        c.frame(r(b0), r(mid - 3.0), r(b1 - b0), r(6.0), r(1.0), GOLD_DIM);
+        c.rect(r(b0), r(mid - 3.0), r((b1 - b0) * t), r(6.0), if sel { INK } else { GOLD_DIM });
+        c.diamond(r(b0 + (b1 - b0) * t), r(mid), r(11.0), if sel { INK } else { PARCH });
+        c.text_right(f, Face::Belleza, r(24.0), r(vx1), r(y + 34.0), txt, vc);
+        hits.push((Rect { x: b0 - 14.0, y, w: b1 - b0 + 28.0, h: ROW_H }, Hit::Row(li, 20)));
+    }
+
+    /// The keyboard and mouse picture: every key bound to the pad shows
+    /// what it does; the keys of the chosen row are lit.
+    fn draw_keyboard(&self, c: &mut Canvas, ctx: &Ctx, cur: Option<Item>) {
+        let f = &self.fonts;
+        let s = self.scale;
+        let r = |v: f32| v * s;
+        let lit: Vec<Input> = match cur {
+            Some(Item::Key(a)) => ctx.controls.bindings(a).to_vec(),
+            _ => Vec::new(),
+        };
+        // What each input does: the first action bound to it.
+        let action_of = |i: Input| (0..ACTION_LABELS.len()).find(|&a| ctx.controls.bindings(a).contains(&i));
+        let (ox, oy, u) = (110.0, 214.0, 40.5);
+        for &(code, name, kx, ky, kw) in KEYBOARD {
+            let (x, y, w, h) = (ox + kx * u, oy + ky * u, kw * u - 4.0, u - 4.0);
+            let inp = Input::Key(code);
+            let act = action_of(inp);
+            let on = lit.contains(&inp);
+            let fill = if on {
+                [RED[0], RED[1], RED[2], 0.95]
+            } else if act.is_some() {
+                rgb(0x3b2a1a, 1.0)
+            } else {
+                rgb(0x1c1510, 1.0)
+            };
+            c.rrect(r(x), r(y), r(w), r(h), r(5.0), fill);
+            let edge = if on { GOLD } else if act.is_some() { GOLD_DIM } else { rgb(0x4a3d2e, 1.0) };
+            c.rrect_line(r(x), r(y), r(w), r(h), r(5.0), r(if on { 2.0 } else { 1.0 }), edge);
+            // Keys the PC side keeps for itself.
+            let pc = match code {
+                KeyCode::Escape => Some("Pause"),
+                KeyCode::F1 => Some("Options"),
+                KeyCode::F7 => Some("FPS"),
+                KeyCode::F8 => Some("Text"),
+                KeyCode::F9 => Some("16:9"),
+                KeyCode::F11 => Some("Window"),
+                _ => None,
+            };
+            let nc = if act.is_some() || pc.is_some() { PARCH } else { GREY };
+            c.text(f, Face::Belleza, r(13.0), r(x + 5.0), r(y + 15.0), name, nc);
+            if let (None, Some(t)) = (act, pc) {
+                c.text_centred(f, Face::Belleza, r(11.5), r(x + w / 2.0), r(y + h - 6.0), t, MUTED);
+            }
+            if let Some(a) = act {
+                let tag = ACTION_TAGS[a];
+                c.text_centred(f, Face::Belleza, r(12.5), r(x + w / 2.0), r(y + h - 6.0), tag, if on { PARCH } else { GOLD });
+            }
+        }
+        // The mouse, with its bindings listed beside it.
+        let (mx, my) = (ox + 40.0, oy + 6.6 * u + 34.0);
+        let (mw, mh) = (128.0, 196.0);
+        c.rrect(r(mx), r(my), r(mw), r(mh), r(60.0), rgb(0x2a1f15, 1.0));
+        c.rrect_line(r(mx), r(my), r(mw), r(mh), r(60.0), r(1.5), GOLD_DIM);
+        c.rect(r(mx + mw / 2.0 - 0.75), r(my + 4.0), r(1.5), r(74.0), GOLD_DIM);
+        c.rect(r(mx + 6.0), r(my + 78.0), r(mw - 12.0), r(1.5), GOLD_DIM);
+        let mouse_parts: [(Input, (f32, f32)); 7] = [
+            (Input::Mouse(MouseButton::Left), (mx + 32.0, my + 40.0)),
+            (Input::Mouse(MouseButton::Right), (mx + mw - 32.0, my + 40.0)),
+            (Input::Mouse(MouseButton::Middle), (mx + mw / 2.0, my + 40.0)),
+            (Input::WheelUp, (mx + mw / 2.0, my + 26.0)),
+            (Input::WheelDown, (mx + mw / 2.0, my + 54.0)),
+            (Input::Mouse(MouseButton::Forward), (mx + 4.0, my + 102.0)),
+            (Input::Mouse(MouseButton::Back), (mx + 4.0, my + 132.0)),
+        ];
+        // Wheel and side buttons.
+        c.rrect(r(mx + mw / 2.0 - 9.0), r(my + 20.0), r(18.0), r(40.0), r(9.0), rgb(0x1a130d, 1.0));
+        c.rrect_line(r(mx + mw / 2.0 - 9.0), r(my + 20.0), r(18.0), r(40.0), r(9.0), r(1.2), GOLD_DIM);
+        for yy in [my + 92.0, my + 122.0] {
+            c.rrect(r(mx - 4.0), r(yy), r(10.0), r(22.0), r(4.0), rgb(0x3b2a1a, 1.0));
+            c.rrect_line(r(mx - 4.0), r(yy), r(10.0), r(22.0), r(4.0), r(1.0), GOLD_DIM);
+        }
+        let names = ["Left click", "Right click", "Middle click", "Wheel up", "Wheel down", "Mouse forward", "Mouse back"];
+        let (lx, ly0, step) = (mx + mw + 110.0, my + 2.0, 28.0);
+        for (k, &(inp, (px, py))) in mouse_parts.iter().enumerate() {
+            let ly = ly0 + k as f32 * step;
+            let on = lit.contains(&inp);
+            let col = if on { GOLD } else { GOLD_DIM };
+            c.line((r(px), r(py)), (r(lx - 12.0), r(ly - 6.0)), r(if on { 2.0 } else { 1.0 }), [col[0], col[1], col[2], 0.8]);
+            c.diamond(r(px), r(py), r(4.0), col);
+            let what = action_of(inp).map_or("—", |a| ACTION_LABELS[a]);
+            let w = c.text(f, Face::Belleza, r(17.0), r(lx), r(ly), names[k], if on { GOLD } else { MUTED }) / s;
+            c.text(f, Face::Belleza, r(19.0), r(lx + w.max(118.0) + 12.0), r(ly), what, if on { GOLD } else { PARCH });
+        }
+        c.text(f, Face::Belleza, r(17.0), r(ox), r(my + mh + 40.0), "Click in the game to steer the camera with the mouse; Esc pauses.", GREY);
+    }
+
+    /// The controller picture, each button labelled with what it does;
+    /// the chosen row's button is lit. The connected pad's own picture
+    /// when there is one (pad::art), else a generic pad drawn by position.
+    fn draw_controller(&self, c: &mut Canvas, ctx: &Ctx, cur: Option<Item>) {
+        let f = &self.fonts;
+        let s = self.scale;
+        let r = |v: f32| v * s;
+        let kind = ctx.device.or(Some(PadKind::Xbox));
+        let map = &ctx.controls.pad_map;
+        let lit: Option<Button> = match cur {
+            Some(Item::Pad(i)) => Some(map.0[i]),
+            _ => None,
+        };
+        // What a physical button does: the PS2 button mapped to it.
+        let does = |b: Button| map.0.iter().position(|&x| x == b).map(|i| ACTION_LABELS[9 + i]);
+        let (cx, cy) = (500.0, 470.0);
+        let body = rgb(0x2e2218, 1.0);
+        let edge = GOLD_DIM;
+        // The connected pad's picture, 420 wide and centred where the
+        // generic pad sits.
+        const PIC_W: f32 = 420.0;
+        let pic = pad::art::picture(ctx.pad.model, r(PIC_W).round() as u32);
+        let mut pts = pad_points(cx, cy);
+        let mut rad = [0.0f32; 16];
+        if let Some(p) = &pic {
+            let (pw, ph) = (p.w as f32, p.h as f32);
+            let (ix, iy) = (cx - PIC_W / 2.0, cy + 10.0 - ph / s / 2.0);
+            // image_rotated draws into a pw-wide square, centred.
+            c.image_rotated(&p.rgba, p.w, p.h, r(ix), r(iy) - (pw - ph) / 2.0, pw, 0.0);
+            for (k, pt) in pts.iter_mut().enumerate() {
+                if let Some((ax, ay, ar)) = p.anchor(pt.0) {
+                    pt.1 = (ix + ax / s, iy + ay / s);
+                    rad[k] = ar / s;
+                }
+            }
+        }
+        // Triggers and bumpers behind the body.
+        for side in [-1.0f32, 1.0] {
+            if pic.is_some() {
+                break;
+            }
+            let x = cx + side * 128.0 - 56.0;
+            c.rrect(r(x), r(cy - 138.0), r(112.0), r(30.0), r(12.0), rgb(0x241a12, 1.0));
+            c.rrect_line(r(x), r(cy - 138.0), r(112.0), r(30.0), r(12.0), r(1.2), edge);
+            c.rrect(r(x + 4.0), r(cy - 112.0), r(104.0), r(24.0), r(10.0), rgb(0x30241a, 1.0));
+            c.rrect_line(r(x + 4.0), r(cy - 112.0), r(104.0), r(24.0), r(10.0), r(1.2), edge);
+        }
+        // Body: two grips and the middle.
+        for side in [-1.0f32, 1.0] {
+            if pic.is_some() {
+                break;
+            }
+            c.ellipse(r(cx + side * 132.0), r(cy + 40.0), r(86.0), r(118.0), body);
+            c.ellipse_line(r(cx + side * 132.0), r(cy + 40.0), r(86.0), r(118.0), r(1.5), edge);
+        }
+        if pic.is_none() {
+            c.rrect(r(cx - 190.0), r(cy - 96.0), r(380.0), r(170.0), r(60.0), body);
+            c.rrect_line(r(cx - 190.0), r(cy - 96.0), r(380.0), r(170.0), r(60.0), r(1.5), edge);
+            // Cover the grip outlines inside the body.
+            c.rrect(r(cx - 186.0), r(cy - 92.0), r(372.0), r(162.0), r(56.0), body);
+            // A small laurel-gold diamond in the middle.
+            c.diamond(r(cx), r(cy - 46.0), r(9.0), GOLD_DIM);
+        }
+
+        // Labels down each side, with leader lines.
+        for (k, &(b, (px, py), _, side, row)) in pts.iter().enumerate() {
+            let on = lit == Some(b);
+            let ly = 236.0 + row as f32 * 64.0;
+            let ax = if side < 0 { cx - 221.0 } else { cx + 221.0 };
+            let col = if on { GOLD } else { GOLD_DIM };
+            let t = if on { 2.0 } else { 1.0 };
+            // On a picture the line stops at the button's edge, with a dot.
+            let (dx, dy) = (ax - px, ly - 6.0 - py);
+            let len = (dx * dx + dy * dy).sqrt().max(1.0);
+            let (sx, sy) = (px + dx / len * rad[k], py + dy / len * rad[k]);
+            c.line((r(sx), r(sy)), (r(ax), r(ly - 6.0)), r(t), [col[0], col[1], col[2], if pic.is_some() { 0.85 } else { 0.7 }]);
+            if pic.is_some() {
+                c.ellipse(r(sx), r(sy), r(2.5), r(2.5), col);
+            }
+            c.diamond(r(ax), r(ly - 6.0), r(3.5), col);
+            let name = button_label(b, kind);
+            let what = does(b).unwrap_or("—");
+            let (nc, wc) = if on { (GOLD, GOLD) } else { (GOLD_DIM, PARCH) };
+            if side < 0 {
+                c.text_right(f, Face::Belleza, r(15.0), r(ax - 10.0), r(ly - 12.0), &name, nc);
+                c.text_right(f, Face::Belleza, r(19.0), r(ax - 10.0), r(ly + 12.0), what, wc);
+            } else {
+                c.text(f, Face::Belleza, r(15.0), r(ax + 10.0), r(ly - 12.0), &name, nc);
+                c.text(f, Face::Belleza, r(19.0), r(ax + 10.0), r(ly + 12.0), what, wc);
+            }
+        }
+        // On a picture, a ring around the chosen row's button.
+        if let Some(k) = pic.as_ref().and_then(|_| pts.iter().position(|p| lit == Some(p.0))) {
+            let (px, py) = pts[k].1;
+            let rr = rad[k] + 4.0;
+            c.ellipse(r(px), r(py), r(rr), r(rr), [GOLD[0], GOLD[1], GOLD[2], 0.22]);
+            c.ellipse_line(r(px), r(py), r(rr), r(rr), r(2.5), GOLD);
+        }
+        // Every physical button over the leader lines (generic pad only).
+        for &(b, (px, py), shape, _, _) in &pts {
+            if pic.is_some() {
+                break;
+            }
+            let on = lit == Some(b);
+            let used = does(b).is_some();
+            let fill = if on { RED } else if used { rgb(0x46331f, 1.0) } else { rgb(0x1e1710, 1.0) };
+            let line = if on { GOLD } else { edge };
+            match shape {
+                Shape::Round(rad) => {
+                    c.ellipse(r(px), r(py), r(rad), r(rad), fill);
+                    c.ellipse_line(r(px), r(py), r(rad), r(rad), r(if on { 2.5 } else { 1.2 }), line);
+                }
+                Shape::Pill(w, h) => {
+                    c.rrect(r(px - w / 2.0), r(py - h / 2.0), r(w), r(h), r(h / 2.0), fill);
+                    c.rrect_line(r(px - w / 2.0), r(py - h / 2.0), r(w), r(h), r(h / 2.0), r(if on { 2.5 } else { 1.2 }), line);
+                }
+                Shape::Arrow(dx, dy) => {
+                    let (w, h) = if dx != 0.0 { (26.0, 22.0) } else { (22.0, 26.0) };
+                    c.rrect(r(px - w / 2.0), r(py - h / 2.0), r(w), r(h), r(4.0), fill);
+                    c.rrect_line(r(px - w / 2.0), r(py - h / 2.0), r(w), r(h), r(4.0), r(if on { 2.5 } else { 1.2 }), line);
+                    let (ax, ay) = (px + dx * 3.0, py + dy * 3.0);
+                    let (nx, ny) = (-dy, dx);
+                    c.triangle(
+                        (r(ax + dx * 6.0), r(ay + dy * 6.0)),
+                        (r(ax - dx * 4.0 + nx * 6.0), r(ay - dy * 4.0 + ny * 6.0)),
+                        (r(ax - dx * 4.0 - nx * 6.0), r(ay - dy * 4.0 - ny * 6.0)),
+                        if on { GOLD } else { MUTED },
+                    );
+                }
+            }
+            let sym = if on { PARCH } else { GOLD };
+            let face_ps = kind == Some(PadKind::PlayStation)
+                && matches!(b, Button::South | Button::East | Button::West | Button::North);
+            if face_ps {
+                // The four shapes, drawn as simple strokes.
+                let k = 6.5;
+                match b {
+                    Button::North => {
+                        let p = [(px, py - k), (px + k * 0.95, py + k * 0.65), (px - k * 0.95, py + k * 0.65)];
+                        for i in 0..3 {
+                            c.line((r(p[i].0), r(p[i].1)), (r(p[(i + 1) % 3].0), r(p[(i + 1) % 3].1)), r(1.6), sym);
+                        }
+                    }
+                    Button::West => c.rrect_line(r(px - k * 0.8), r(py - k * 0.8), r(k * 1.6), r(k * 1.6), r(0.5), r(1.6), sym),
+                    Button::East => c.ellipse_line(r(px), r(py), r(k * 0.85), r(k * 0.85), r(1.6), sym),
+                    _ => {
+                        c.line((r(px - k * 0.8), r(py - k * 0.8)), (r(px + k * 0.8), r(py + k * 0.8)), r(1.6), sym);
+                        c.line((r(px - k * 0.8), r(py + k * 0.8)), (r(px + k * 0.8), r(py - k * 0.8)), r(1.6), sym);
+                    }
+                }
+            } else if matches!(shape, Shape::Round(_)) || matches!(shape, Shape::Pill(..)) {
+                let t = short_label(b, kind);
+                if !t.is_empty() {
+                    let size = if matches!(shape, Shape::Round(r) if r > 20.0) { 15.0 } else { 14.0 };
+                    c.text_centred(f, Face::Belleza, r(size), r(px), r(py + 5.0), &t, if on { PARCH } else { GOLD });
+                }
+            }
+        }
+        c.text_centred(f, Face::Belleza, r(17.0), r(cx), r(758.0), "Left stick moves; right stick turns the camera.", GREY);
+    }
+
+    /// Paints the row of tabs laid over the game's own Options screen, so
+    /// the PC pages read as more pages of it. Returns the canvas and where
+    /// it goes; `None` hides it.
+    pub fn paint_strip(&mut self, show: bool, pic: [f32; 4], ctx: &Ctx) -> Option<(Canvas, u32, u32)> {
+        self.dirty = false;
+        if !show || self.open {
+            self.strip_hits.clear();
+            self.strip_hover = None;
+            return None;
+        }
+        // Placed on the game's page, right of its "OPTIONS" title, in
+        // the picture's own coordinates (so 4:3 and 16:9 both fit).
+        let [px, py, pw, ph] = pic;
+        let s = (ph / 1080.0).max(0.4);
+        let f = &self.fonts;
+        let r = |v: f32| v * s;
+        let sw = 830.0;
+        let cw = r(sw).ceil() as u32;
+        let ch = r(70.0).ceil() as u32;
+        // The pause menu is a small scroll over the live scene, so there
+        // the row gets its own parchment band, centred above the scroll.
+        let pause = self.game_tab == PAUSE_TAB;
+        let mut c = Canvas::new(cw, ch);
+        if pause {
+            c.rrect(0.0, 0.0, cw as f32, ch as f32, r(10.0), rgb(0xa58b6c, 0.96));
+            c.rrect_line(r(3.0), r(3.0), cw as f32 - r(6.0), ch as f32 - r(6.0), r(8.0), r(1.5), [INK[0], INK[1], INK[2], 0.55]);
+        } else {
+            c.rect(0.0, 0.0, cw as f32, ch as f32, rgb(0x3b2d21, 0.35));
+            c.rect(0.0, r(68.0), cw as f32, r(1.5), [INK[0], INK[1], INK[2], 0.6]);
+        }
+        let (lk, rk) = tab_keys(ctx);
+        let ink_dim = [INK[0], INK[1], INK[2], 0.7];
+        key_cap(&mut c, f, s, 10.0, 20.0, &lk, ink_dim, PARCH);
+        let rw = key_cap_width(f, s, &rk);
+        key_cap(&mut c, f, s, sw - 10.0 - rw, 20.0, &rk, ink_dim, PARCH);
+        let (x0, y0) = if pause {
+            ((px + (pw - cw as f32) / 2.0).max(0.0) as u32, (py + ph * 0.035).max(0.0) as u32)
+        } else {
+            ((px + pw * 0.455).max(0.0) as u32, (py + ph * 0.115).max(0.0) as u32)
+        };
+        let names: Vec<&str> = std::iter::once(self.game_tab).chain(TABS).collect();
+        let lw = key_cap_width(f, s, &lk);
+        let inner0 = 10.0 + lw + 12.0;
+        let inner1 = sw - 10.0 - rw - 12.0;
+        let widths: Vec<f32> = names.iter().map(|n| Canvas::measure(f, Face::Cinzel, r(21.0), &n.to_uppercase()) / s).collect();
+        let gap = ((inner1 - inner0) - widths.iter().sum::<f32>()) / names.len() as f32;
+        let mut tx = inner0 + gap / 2.0;
+        self.strip_hits.clear();
+        for (i, name) in names.iter().enumerate() {
+            let tw = widths[i];
+            let hover = i > 0 && self.strip_hover == Some(i - 1);
+            let col = if i == 0 || hover { INK } else { [INK[0], INK[1], INK[2], 0.8] };
+            let up = name.to_uppercase();
+            c.text(f, Face::Cinzel, r(21.0), r(tx), r(43.0), &up, col);
+            if i == 0 || hover {
+                c.rect(r(tx), r(51.0), r(tw), r(2.0), INK);
+            }
+            if i == 0 {
+                c.diamond(r(tx + tw / 2.0), r(52.0), r(4.5), INK);
+            } else {
+                self.strip_hits.push(([x0 as f32 + r(tx - gap / 2.0), y0 as f32, r(tw + gap), ch as f32], i - 1));
+            }
+            tx += tw + gap;
+        }
+        Some((c, x0, y0))
+    }
+}
+
+fn slider_bar(tab: usize) -> (f32, f32) {
+    let c = cols(tab);
+    (c.vx0 + 20.0, c.vx1 - 90.0)
+}
+
+/// Names of the keys or buttons that step tabs (the ones bound to L1 and
+/// R1), for the hints beside the tabs.
+fn tab_keys(ctx: &Ctx) -> (String, String) {
+    match ctx.device {
+        Some(k) => (
+            button_label(ctx.controls.pad_map.0[4], Some(k)),
+            button_label(ctx.controls.pad_map.0[5], Some(k)),
+        ),
+        None => {
+            let first = |a: usize| ctx.controls.bindings(a).iter().find(|i| matches!(i, Input::Key(_))).map(|&i| display_name(i));
+            (first(13).unwrap_or_else(|| "Q".into()), first(14).unwrap_or_else(|| "E".into()))
+        }
+    }
+}
+
+fn key_cap_width(f: &Fonts, s: f32, key: &str) -> f32 {
+    Canvas::measure(f, Face::Belleza, 19.0 * s, key) / s + 18.0
+}
+
+/// A key name in a small frame, top-left at (x, y) in design units.
+#[allow(clippy::too_many_arguments)]
+fn key_cap(c: &mut Canvas, f: &Fonts, s: f32, x: f32, y: f32, key: &str, frame: Rgba, text: Rgba) {
+    let w = key_cap_width(f, s, key);
+    c.rrect(x * s, y * s, w * s, 30.0 * s, 4.0 * s, [0.0, 0.0, 0.0, 0.35]);
+    c.rrect_line(x * s, y * s, w * s, 30.0 * s, 4.0 * s, 1.2 * s, frame);
+    c.text_centred(f, Face::Belleza, 19.0 * s, (x + w / 2.0) * s, (y + 22.0) * s, key, text);
+}
+
+/// The keyboard picture: key, printed name, column and row (in key
+/// widths) and width.
+const KEYBOARD: &[(KeyCode, &str, f32, f32, f32)] = {
+    use KeyCode::*;
+    &[
+        (Escape, "Esc", 0.0, 0.0, 1.0),
+        (F1, "F1", 2.0, 0.0, 1.0), (F2, "F2", 3.0, 0.0, 1.0), (F3, "F3", 4.0, 0.0, 1.0), (F4, "F4", 5.0, 0.0, 1.0),
+        (F5, "F5", 6.5, 0.0, 1.0), (F6, "F6", 7.5, 0.0, 1.0), (F7, "F7", 8.5, 0.0, 1.0), (F8, "F8", 9.5, 0.0, 1.0),
+        (F9, "F9", 11.0, 0.0, 1.0), (F10, "F10", 12.0, 0.0, 1.0), (F11, "F11", 13.0, 0.0, 1.0), (F12, "F12", 14.0, 0.0, 1.0),
+        (Backquote, "`", 0.0, 1.2, 1.0), (Digit1, "1", 1.0, 1.2, 1.0), (Digit2, "2", 2.0, 1.2, 1.0), (Digit3, "3", 3.0, 1.2, 1.0),
+        (Digit4, "4", 4.0, 1.2, 1.0), (Digit5, "5", 5.0, 1.2, 1.0), (Digit6, "6", 6.0, 1.2, 1.0), (Digit7, "7", 7.0, 1.2, 1.0),
+        (Digit8, "8", 8.0, 1.2, 1.0), (Digit9, "9", 9.0, 1.2, 1.0), (Digit0, "0", 10.0, 1.2, 1.0), (Minus, "-", 11.0, 1.2, 1.0),
+        (Equal, "=", 12.0, 1.2, 1.0), (Backspace, "Back", 13.0, 1.2, 2.0),
+        (Tab, "Tab", 0.0, 2.2, 1.5), (KeyQ, "Q", 1.5, 2.2, 1.0), (KeyW, "W", 2.5, 2.2, 1.0), (KeyE, "E", 3.5, 2.2, 1.0),
+        (KeyR, "R", 4.5, 2.2, 1.0), (KeyT, "T", 5.5, 2.2, 1.0), (KeyY, "Y", 6.5, 2.2, 1.0), (KeyU, "U", 7.5, 2.2, 1.0),
+        (KeyI, "I", 8.5, 2.2, 1.0), (KeyO, "O", 9.5, 2.2, 1.0), (KeyP, "P", 10.5, 2.2, 1.0), (BracketLeft, "[", 11.5, 2.2, 1.0),
+        (BracketRight, "]", 12.5, 2.2, 1.0), (Backslash, "\\", 13.5, 2.2, 1.5),
+        (CapsLock, "Caps", 0.0, 3.2, 1.75), (KeyA, "A", 1.75, 3.2, 1.0), (KeyS, "S", 2.75, 3.2, 1.0), (KeyD, "D", 3.75, 3.2, 1.0),
+        (KeyF, "F", 4.75, 3.2, 1.0), (KeyG, "G", 5.75, 3.2, 1.0), (KeyH, "H", 6.75, 3.2, 1.0), (KeyJ, "J", 7.75, 3.2, 1.0),
+        (KeyK, "K", 8.75, 3.2, 1.0), (KeyL, "L", 9.75, 3.2, 1.0), (Semicolon, ";", 10.75, 3.2, 1.0), (Quote, "'", 11.75, 3.2, 1.0),
+        (Enter, "Enter", 12.75, 3.2, 2.25),
+        (ShiftLeft, "Shift", 0.0, 4.2, 2.25), (KeyZ, "Z", 2.25, 4.2, 1.0), (KeyX, "X", 3.25, 4.2, 1.0), (KeyC, "C", 4.25, 4.2, 1.0),
+        (KeyV, "V", 5.25, 4.2, 1.0), (KeyB, "B", 6.25, 4.2, 1.0), (KeyN, "N", 7.25, 4.2, 1.0), (KeyM, "M", 8.25, 4.2, 1.0),
+        (Comma, ",", 9.25, 4.2, 1.0), (Period, ".", 10.25, 4.2, 1.0), (Slash, "/", 11.25, 4.2, 1.0), (ShiftRight, "Shift", 12.25, 4.2, 2.75),
+        (ControlLeft, "Ctrl", 0.0, 5.2, 1.5), (AltLeft, "Alt", 2.5, 5.2, 1.5), (Space, "Space", 4.0, 5.2, 6.0),
+        (AltRight, "Alt", 10.0, 5.2, 1.5), (ControlRight, "Ctrl", 13.5, 5.2, 1.5),
+        (Insert, "Ins", 15.4, 1.2, 1.0), (Home, "Home", 16.4, 1.2, 1.0), (PageUp, "PgUp", 17.4, 1.2, 1.0),
+        (Delete, "Del", 15.4, 2.2, 1.0), (End, "End", 16.4, 2.2, 1.0), (PageDown, "PgDn", 17.4, 2.2, 1.0),
+        (ArrowUp, "Up", 16.4, 4.2, 1.0), (ArrowLeft, "Left", 15.4, 5.2, 1.0), (ArrowDown, "Down", 16.4, 5.2, 1.0),
+        (ArrowRight, "Right", 17.4, 5.2, 1.0),
+    ]
+};
+
+#[derive(Clone, Copy)]
+enum Shape {
+    Round(f32),
+    Pill(f32, f32),
+    /// A d-pad arm pointing (dx, dy).
+    Arrow(f32, f32),
+}
+
+/// Controller buttons in the picture: button, centre, shape, label side
+/// (-1 left, 1 right) and label row.
+fn pad_points(cx: f32, cy: f32) -> Vec<(Button, (f32, f32), Shape, i32, usize)> {
+    use Button::*;
+    let (dx, dy) = (cx - 132.0, cy - 22.0);
+    let (fx, fy) = (cx + 132.0, cy - 22.0);
+    vec![
+        (LeftTrigger2, (cx - 128.0, cy - 123.0), Shape::Pill(96.0, 22.0), -1, 0),
+        (LeftTrigger, (cx - 124.0, cy - 100.0), Shape::Pill(88.0, 18.0), -1, 1),
+        (DPadUp, (dx, dy - 25.0), Shape::Arrow(0.0, -1.0), -1, 2),
+        (DPadLeft, (dx - 25.0, dy), Shape::Arrow(-1.0, 0.0), -1, 3),
+        (DPadRight, (dx + 25.0, dy), Shape::Arrow(1.0, 0.0), -1, 4),
+        (DPadDown, (dx, dy + 25.0), Shape::Arrow(0.0, 1.0), -1, 5),
+        (Select, (cx - 46.0, cy - 6.0), Shape::Pill(34.0, 16.0), -1, 6),
+        (LeftThumb, (cx - 66.0, cy + 58.0), Shape::Round(28.0), -1, 7),
+        (RightTrigger2, (cx + 128.0, cy - 123.0), Shape::Pill(96.0, 22.0), 1, 0),
+        (RightTrigger, (cx + 124.0, cy - 100.0), Shape::Pill(88.0, 18.0), 1, 1),
+        (North, (fx, fy - 30.0), Shape::Round(16.0), 1, 2),
+        (West, (fx - 30.0, fy), Shape::Round(16.0), 1, 3),
+        (East, (fx + 30.0, fy), Shape::Round(16.0), 1, 4),
+        (South, (fx, fy + 30.0), Shape::Round(16.0), 1, 5),
+        (Start, (cx + 46.0, cy - 6.0), Shape::Pill(34.0, 16.0), 1, 6),
+        (RightThumb, (cx + 66.0, cy + 58.0), Shape::Round(28.0), 1, 7),
+    ]
+}
+
+/// The text printed on a button in the picture.
+fn short_label(b: Button, kind: Option<PadKind>) -> String {
+    use Button::*;
+    match b {
+        South | East | West | North => {
+            let l = button_label(b, kind);
+            if l.len() > 2 {
+                // PlayStation shapes by their initial.
+                l[..1].to_string()
+            } else {
+                l
+            }
+        }
+        LeftThumb => "L".into(),
+        RightThumb => "R".into(),
+        LeftTrigger | RightTrigger | LeftTrigger2 | RightTrigger2 => {
+            let l = button_label(b, kind);
+            if l.len() <= 3 { l } else { String::new() }
+        }
+        _ => String::new(),
+    }
+}
+
+fn slider_range(item: Item) -> (f32, f32, f32) {
+    match item {
+        Item::Sensitivity => (0.1, 4.0, 0.1),
+        Item::Strength(_) => (0.0, 2.0, 0.1),
+        Item::FpsCap => (0.0, crate::display::FPS_CAP_MAX as f32, 1.0),
+        i if PERCENTS.contains(&i) => {
+            use sor_machine::difficulty::Tuning;
+            (Tuning::MIN as f32 / 100.0, Tuning::MAX as f32 / 100.0, 0.05)
+        }
+        _ => (0.05, 0.95, 0.05),
+    }
+}
+
+fn slider(item: Item, c: &Controls, d: &Display) -> Option<f32> {
+    let t = &d.difficulty.custom;
+    let pct = |v: u16| v as f32 / 100.0;
+    Some(match item {
+        Item::Taken => pct(t.taken),
+        Item::Dealt => pct(t.dealt),
+        Item::Health => pct(t.health),
+        Item::Crowd => pct(t.crowd),
+        Item::Weapons => pct(t.weapons),
+        Item::Healing => pct(t.healing),
+        Item::Sensitivity => c.sensitivity(),
+        Item::Strength(i) => d.effect_strength[i],
+        Item::FpsCap => d.fps_cap as f32,
+        _ => return None,
+    })
+}
+
+fn set_slider(item: Item, v: f32, c: &mut Controls, d: &mut Display) {
+    let v = (v * 100.0).round() / 100.0;
+    let t = &mut d.difficulty.custom;
+    let pct = (v * 100.0).round() as u16;
+    match item {
+        Item::Taken => t.taken = pct,
+        Item::Dealt => t.dealt = pct,
+        Item::Health => t.health = pct,
+        Item::Crowd => t.crowd = pct,
+        Item::Weapons => t.weapons = pct,
+        Item::Healing => t.healing = pct,
+        Item::Sensitivity => c.set_sensitivity(v),
+        Item::Strength(i) => d.effect_strength[i] = v.clamp(0.0, 2.0),
+        Item::FpsCap => d.fps_cap = (v.round().max(0.0) as u32).min(crate::display::FPS_CAP_MAX),
+        _ => {}
+    }
+}
+
+/// Writes the file the item lives in.
+fn save(item: Item, ctx: &mut Ctx) {
+    match item {
+        Item::Mode
+        | Item::Resolution
+        | Item::Aspect
+        | Item::HudArea
+        | Item::Shape2d
+        | Item::Fov
+        | Item::Cutscenes
+        | Item::Menus
+        | Item::Text
+        | Item::Fps
+        | Item::FpsGraph
+        | Item::FpsCap
+        | Item::VSync
+        | Item::Inbetween
+        | Item::RayTracing
+        | Item::Language
+        | Item::Hz
+        | Item::Delta
+        | Item::GfxRenderer
+        | Item::GfxApi
+        | Item::DebugTools
+        | Item::Effect(_)
+        | Item::GameFx(_)
+        | Item::FxPreset
+        | Item::Strength(_) => {
+            ctx.display.save()
+        }
+        Item::Header(_) | Item::OpenSaves | Item::ExportAssets | Item::OpenExport => {}
+        Item::PadRow(_) => ctx.pad.save(),
+        Item::SaveFolder | Item::Browse | Item::Backups => ctx.display.save_saves(),
+        Item::ExtraLevels | Item::CustomBase | Item::CustomAi => ctx.display.difficulty.save(),
+        i if PERCENTS.contains(&i) => ctx.display.difficulty.save(),
+        _ => ctx.controls.save(),
+    }
+}
+
+fn pad_ps2_name(i: usize) -> &'static str {
+    const NAMES: [&str; 16] = [
+        "Cross", "Circle", "Square", "Triangle", "L1", "R1", "L2", "R2", "L3", "R3", "Start", "Select",
+        "D-pad up", "D-pad down", "D-pad left", "D-pad right",
+    ];
+    NAMES.get(i).copied().unwrap_or("?")
+}
+
+fn label(item: Item, _device: Option<PadKind>) -> String {
+    match item {
+        Item::Header(h) => h.to_string(),
+        Item::Mode => "Display mode".into(),
+        Item::Resolution => "Resolution".into(),
+        Item::Aspect => "Aspect ratio".into(),
+        Item::HudArea => "HUD position".into(),
+        Item::Shape2d => "Menus and HUD".into(),
+        Item::Fov => "Field of view".into(),
+        Item::Cutscenes => "Cutscenes".into(),
+        Item::Menus => "Menu screens".into(),
+        Item::Text => "Text".into(),
+        Item::Fps => "Performance overlay".into(),
+        Item::FpsGraph => "Frame-time graph".into(),
+        Item::FpsCap => "Frame rate cap".into(),
+        Item::VSync => "VSync".into(),
+        Item::Inbetween => "In-between frames".into(),
+        Item::RayTracing => "Ray tracing".into(),
+        Item::Sensitivity => "Mouse sensitivity".into(),
+        Item::InvertY => "Invert mouse look".into(),
+        Item::OrbitCamera => "Camera".into(),
+        Item::LockMode => "Lock-on".into(),
+        Item::LockMarker => "Lock-on marker".into(),
+        Item::MouseCamera => "Mouse camera".into(),
+        Item::Key(a) => ACTION_LABELS[a].into(),
+        Item::ResetKeys => "Default keys".into(),
+        Item::Confirm => "Menu buttons".into(),
+        Item::Pad(i) => ACTION_LABELS[9 + i].into(),
+        Item::ResetPad => "Default controller".into(),
+        Item::Skip => "Skip cutscenes".into(),
+        Item::Language => "Language".into(),
+        Item::Hz => "Game speed (PAL/NTSC)".into(),
+        Item::Delta => "Delta time (experimental)".into(),
+        Item::GfxRenderer => "Renderer".into(),
+        Item::GfxApi => "Graphics API".into(),
+        Item::DebugTools => "Debug tools".into(),
+        Item::Effect(i) => effect_text(Effect::ALL[i]).0.into(),
+        Item::GameFx(i) => crate::display::GAME_FX[i].label.into(),
+        Item::FxPreset => "Preset".into(),
+        Item::Strength(_) => "Strength".into(),
+        Item::PadRow(id) => pad::row(id).label.into(),
+        Item::SaveFolder => "Save location".into(),
+        Item::Browse => "Choose a folder".into(),
+        Item::Backups => "Backups kept".into(),
+        Item::OpenSaves => "Save folder".into(),
+        Item::ExportAssets => "Export textures and models".into(),
+        Item::OpenExport => "Exported files".into(),
+        Item::ExtraLevels => "Extra difficulty levels".into(),
+        Item::CustomBase => "Built on".into(),
+        Item::CustomAi => "Enemy tactics".into(),
+        Item::Taken => "Damage you take".into(),
+        Item::Dealt => "Damage you deal".into(),
+        Item::Health => "Enemy health".into(),
+        Item::Crowd => "Crowd (salvo) gain".into(),
+        Item::Weapons => "Weapon durability".into(),
+        Item::Healing => "Food healing".into(),
+    }
+}
+
+fn on_off(v: bool) -> String {
+    if v { "On" } else { "Off" }.into()
+}
+
+fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> String {
+    let d = &*ctx.display;
+    let c = &*ctx.controls;
+    match item {
+        Item::Mode => match d.mode {
+            Mode::Fullscreen => "Fullscreen",
+            Mode::Borderless => "Borderless",
+            Mode::Windowed => "Windowed",
+        }
+        .into(),
+        Item::Resolution => match (d.mode, d.resolution) {
+            (Mode::Fullscreen, Some((w, h))) => format!("{w} × {h}"),
+            _ => format!("Desktop ({} × {})", desktop.0, desktop.1),
+        },
+        Item::Aspect => match (d.widescreen, d.aspect) {
+            (false, _) => "Original 4:3".into(),
+            (true, Aspect::Auto) => "Match screen".into(),
+            (true, Aspect::Ratio(w, h)) => format!("{w}:{h}"),
+        },
+        Item::HudArea => match d.hud {
+            Hud::Edges => "Screen edges",
+            Hud::Wide => "16:9 area",
+            Hud::Original => "Original 4:3",
+        }
+        .into(),
+        Item::Shape2d => if d.stretch_2d { "Stretched" } else { "True shape" }.into(),
+        Item::Fov => if d.fov == 100 { "Original".into() } else { format!("{}%", d.fov) },
+        Item::Cutscenes => if d.cutscenes_43 { "Original 4:3" } else { "Wide" }.into(),
+        Item::Menus => if d.fill_menus { "Fill screen" } else { "Original 4:3" }.into(),
+        Item::Text => if d.crisp_text { "Crisp" } else { "Original" }.into(),
+        Item::Fps => d.perf.label().into(),
+        Item::FpsGraph => on_off(d.frame_graph),
+        Item::FpsCap => if d.fps_cap == 0 { "No cap".into() } else { format!("{} fps", d.fps_cap) },
+        Item::VSync => d.vsync.label().into(),
+        Item::Inbetween => on_off(d.inbetween),
+        Item::RayTracing => ["Off", "Shadows", "Medium", "High", "Ultra"][d.ray_tracing.min(4) as usize].into(),
+        Item::InvertY => on_off(c.invert_y),
+        Item::LockMode => if c.lockon_toggle { "Toggle" } else { "Hold" }.into(),
+        Item::LockMarker => on_off(c.lockon_marker),
+        Item::OrbitCamera => if c.orbit_camera { "Orbit" } else { "Original" }.into(),
+        Item::MouseCamera => if c.native_camera { "Direct" } else { "Like a stick" }.into(),
+        Item::Confirm => if c.circle_back { "Modern" } else { "Original PS2" }.into(),
+        Item::Skip => if c.skip_cutscenes { "Every scene" } else { "Original rules" }.into(),
+        Item::Language => LANGUAGES[language_index(d.language)].2.into(),
+        Item::SaveFolder => match &d.saves.folder {
+            SaveFolder::Portable => "Beside the game".into(),
+            SaveFolder::User => "Saved Games".into(),
+            SaveFolder::Path(p) => short_path(p),
+        },
+        Item::Backups => match d.saves.backups {
+            0 => "None".into(),
+            n => n.to_string(),
+        },
+        Item::PadRow(id) => ctx.pad.text(id, c),
+        Item::Effect(i) => match d.effect(Effect::ALL[i]) {
+            EffectMode::Off => "Off",
+            EffectMode::Modern => "Modern (coming)",
+            EffectMode::Original => "Original",
+        }
+        .into(),
+        Item::Hz => if d.sixty_hz { "60 Hz (NTSC)" } else { "50 Hz (PAL)" }.into(),
+        Item::GameFx(i) => on_off(d.game_fx[i]),
+        Item::FxPreset => d.preset().label().into(),
+        Item::Delta => on_off(d.delta_time),
+        Item::GfxRenderer => d.startup.renderer.label().into(),
+        Item::GfxApi => d.startup.api.label().into(),
+        Item::DebugTools => on_off(d.startup.debug_tools),
+        Item::ExtraLevels => if d.difficulty.extra { "Story to Insane, and Custom" } else { "The game's own only" }.into(),
+        Item::CustomBase => sor_machine::difficulty::level_name(d.difficulty.custom.base).into(),
+        Item::CustomAi => format!("As on {}", sor_machine::difficulty::level_name(d.difficulty.custom.ai)),
+        _ => String::new(),
+    }
+}
+
+fn help(item: Item, ctx: &Ctx) -> String {
+    let pad = |b| button_label(b, ctx.device.or(Some(PadKind::Xbox)));
+    match item {
+        Item::Header(_) => String::new(),
+        Item::Mode => "Borderless covers the screen and switches away instantly. F11 also cycles modes.".into(),
+        Item::Resolution if ctx.display.mode != Mode::Fullscreen => {
+            "Borderless and Windowed use the desktop resolution.".into()
+        }
+        Item::Resolution => "The screen resolution in Fullscreen mode.".into(),
+        Item::Aspect => "Wide shapes show more to the sides, for 16:9, 16:10 and ultrawide screens. Match screen follows the window. F9 switches to 4:3 and back.".into(),
+        Item::HudArea => "Where the HUD sits on a wide picture: at the screen's edges, within a 16:9 area in the middle, or where the PS2 put it.".into(),
+        Item::Shape2d => "True shape keeps the HUD, menus and movies as the game drew them, with bars beside 4:3 screens. Stretched fills the screen.".into(),
+        Item::Fov => "How much of the scene the camera shows. Only the picture changes; the game's own camera is not touched.".into(),
+        Item::Menus => "Fill screen shows the title, menus, briefings and other 2D screens across the whole screen: they keep their shape in the middle and the sides carry on their edges softly. Original 4:3 shows black bars at the sides.".into(),
+        Item::Cutscenes => "Wide shows in-game cutscenes as wide as the screen. Original 4:3 keeps the game's framing, with bars at the sides.".into(),
+        Item::Text => "Crisp redraws the game's text with a sharp font at any size. F8 also switches.".into(),
+        Item::Fps => "Top left. FPS only: frames per second and frame time. Compact adds the 1% low (the slowest frames) and CPU and GPU time. Full adds where each frame's time goes, which renderer and graphics API are drawing, and how much of the picture the native renderer draws. F7 also cycles.".into(),
+        Item::FpsCap => "Most frames shown a second (0 = no cap). The game itself always runs at 60; frames in between are drawn from the newest camera. With G-Sync/FreeSync, set it a few fps under the screen's refresh rate.".into(),
+        Item::RayTracing => "Ray-traced lighting on characters and levels, drawn over the game's own light. Shadows: characters cast real shadows. Medium adds ambient occlusion. High adds bounce light, reflections and PBR highlights. Ultra traces at full resolution. Needs a GPU with ray tracing; the game itself is unchanged.".into(),
+        Item::Inbetween => "Draws frames between the game's 60 a second: characters, level and camera are moved to the moment shown, the HUD stays as the game drew it. The game itself always runs at 60, exactly as before.".into(),
+        Item::VSync => "Off shows each frame at once (lowest delay, may tear). On waits for the screen. Fast never tears and never waits: the newest frame is shown at each refresh.".into(),
+        Item::FpsGraph => "A graph of the last 240 frame times, with lines at 60 and 30 fps. Spikes are stutters.".into(),
+        Item::Sensitivity => "How fast the mouse turns the camera (click in the game to use the mouse).".into(),
+        Item::InvertY => "Moving the mouse up looks down.".into(),
+        Item::LockMode => "Hold: lock on while the lock-on button is held. Toggle: press once to lock on, again to let go.".into(),
+        Item::LockMarker => "A marker over the enemy you are locked on to.".into(),
+        Item::OrbitCamera => "Orbit lets the mouse swing the camera freely around your fighter. Original keeps the game's own follow camera.".into(),
+        Item::MouseCamera => "Direct turns the camera by how far the mouse moves, as in PC games. Like a stick drives the right stick.".into(),
+        Item::Key(_) => "Enter or click to change; Delete clears. A key used elsewhere moves here.".into(),
+        Item::ResetKeys => "Put every key, mouse button and mouse setting back to the default.".into(),
+        Item::Confirm => format!(
+            "Modern: {} confirms, {} goes back. Original: either confirms, {} goes back.",
+            pad(Button::South),
+            pad(Button::East),
+            pad(Button::North)
+        ),
+        Item::Pad(_) => "Select, then press a button. Two buttons trade places when you reuse one.".into(),
+        Item::ResetPad => "Put every controller button and stick setting back to the default.".into(),
+        Item::Skip => "Every scene: hold Start or Esc to skip any cutscene. Original: only where the game allows.".into(),
+        Item::Language => "The game's text and speech language, from the next start.".into(),
+        Item::Hz => "The game's own speed, not your screen's refresh rate: 60 Hz is the smooth mode, 50 Hz the original European speed. From the next start. Frames shown a second follow Frame rate cap, VSync and In-between frames.".into(),
+        Item::Delta => "Below about 48 fps the game keeps its speed by stretching animation and movement. Frame timers (hit windows, AI, fades) do not stretch, so timing drifts. Off plays exactly as the original.".into(),
+        Item::GfxRenderer => "Native: the new PC renderer draws characters, levels, effects, HUD and movies. PS2 path: everything through the PS2 graphics translation. From the next start.".into(),
+        Item::GfxApi => "Automatic lets the system choose. Vulkan and DirectX 12 share one device with the native renderer's own backends. From the next start.".into(),
+        Item::DebugTools => "F2 debug panel (level select, draw inspector, views, cheats), F3 pause, F4 step a frame, F10 views, F12 draw list. From the next start.".into(),
+        Item::Effect(i) => effect_text(Effect::ALL[i]).1.into(),
+        Item::GameFx(i) => crate::display::GAME_FX[i].help.into(),
+        Item::FxPreset => "Sets every effect at once. Clean: all off. Original: as the game drew them. Modern: sharp new versions where there are some.".into(),
+        Item::PadRow(id) => pad::row(id).help.into(),
+        Item::Strength(i) => format!("How strong {} is: 100% is the game's own, 0% none, 200% double.", effect_text(Effect::ALL[i]).0.to_lowercase()),
+        Item::SaveFolder => format!("Saves go to {}. From the next start.", ctx.display.saves.resolve().display()),
+        Item::Browse => "Pick any folder for your saves, such as a cloud-synced one.".into(),
+        Item::Backups => "Earlier copies of your saves kept in the save folder's backups.".into(),
+        Item::OpenSaves => format!("Opens {} in Explorer.", ctx.display.saves.resolve().display()),
+        Item::ExportAssets => {
+            let (_, st) = crate::asset_export::status();
+            if st.is_empty() {
+                format!(
+                    "Every texture as a PNG named by its texture-pack id, and every model as glTF, sorted into UI, levels, enemies and NPCs, weapons and armour, and player, straight from the game files (no playing through). Goes to {}; takes about a minute.",
+                    crate::launcher::extract_dir().display()
+                )
+            } else {
+                st
+            }
+        }
+        Item::OpenExport => format!("Opens {} in Explorer.", crate::launcher::extract_dir().display()),
+        Item::ExtraLevels => "Adds Story, Nightmare, Insane and Custom to the game's difficulty select, and shows Easy and Extreme from the start. The game's own levels play exactly as on the PS2.".into(),
+        Item::CustomBase => "The game level Custom starts from: its enemy numbers, timings and records. Used from the next new game.".into(),
+        Item::CustomAi => "How the enemies fight: the level their tactics are written for.".into(),
+        Item::Taken => "Damage enemies, traps and falls do to you, on top of the base level's.".into(),
+        Item::Dealt => "Damage you do to enemies, on top of the base level's.".into(),
+        Item::Health => "How much punishment enemies can take. 200% takes twice the blows.".into(),
+        Item::Crowd => "How fast the crowd's cheering (and salvos) builds up.".into(),
+        Item::Weapons => "How long weapons and shields last before they break.".into(),
+        Item::Healing => "Life restored by food.".into(),
+    }
+}
+
+/// Said when the save location changes: nothing is moved for the player.
+const MOVE_NOTE: &str = "Used from the next start. Copy your saves to the new folder to keep playing them.";
+
+/// An effect's row label and help line.
+fn effect_text(e: Effect) -> (&'static str, &'static str) {
+    match e {
+        Effect::Afterimage => ("Afterimage trail", "The faint ghost that trails behind moving characters. Off gives a sharp picture in motion."),
+        Effect::Bloom => ("Glow", "The soft glow streaked around bright lights and skies (the game's directional glow)."),
+        Effect::LightHaze => ("Depth fog", "The coloured fog that fades distant parts of a place."),
+        Effect::MotionBlur => ("Depth of field", "The blur on things far from (or very near) the camera."),
+        Effect::EdgeSmoothing => ("Edge smoothing", "The PS2's edge anti-aliasing. Softens the whole picture and leaves faint lines at high resolution."),
+        Effect::FilmGrain => ("Film grain", "The fine moving noise laid over the picture."),
+        Effect::ColourGrading => ("Colour grading", "The game's colour tint. Off shows the colours untouched."),
+        Effect::Haze => ("Haze", "The sand haze, dust and fog over the arenas and other outdoor places."),
+        Effect::LightRays => ("Light rays", "The sun's shafts of light over the sky."),
+        Effect::LensFlare => ("Lens flare", "The coloured rings and hexagons when looking towards the sun."),
+    }
+}
+
+/// The "Backups kept" choices.
+const BACKUPS: [usize; 4] = [0, 5, 10, 20];
+
+/// The text on a button row.
+fn button_text(item: Item) -> &'static str {
+    match item {
+        Item::Browse => "BROWSE…",
+        Item::OpenSaves | Item::OpenExport => "OPEN",
+        Item::ExportAssets => "EXPORT",
+        _ => "RESET",
+    }
+}
+
+/// A folder path short enough for a value box: its last two parts.
+fn short_path(p: &std::path::Path) -> String {
+    let parts: Vec<String> = p.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+    if parts.len() <= 3 {
+        return p.display().to_string();
+    }
+    format!("…\\{}\\{}", parts[parts.len() - 2], parts[parts.len() - 1])
+}
+
+/// Asks for a folder with the system's folder picker.
+#[cfg(windows)]
+fn pick_folder(start: &std::path::Path, parent: Option<&winit::window::Window>) -> Option<std::path::PathBuf> {
+    let mut d = rfd::FileDialog::new().set_title("Choose a folder for your Shadow of Rome saves");
+    if let Some(w) = parent {
+        d = d.set_parent(w);
+    }
+    if start.is_dir() {
+        d = d.set_directory(start);
+    }
+    d.pick_folder()
+}
+
+#[cfg(not(windows))]
+fn pick_folder(_start: &std::path::Path, _parent: Option<&winit::window::Window>) -> Option<std::path::PathBuf> {
+    None
+}
+
+/// Shows a folder in the system's file manager.
+fn open_folder(dir: &std::path::Path) -> std::io::Result<()> {
+    let tool = if cfg!(windows) { "explorer" } else { "xdg-open" };
+    std::process::Command::new(tool).arg(dir).spawn().map(|_| ())
+}
+
+/// Smooth value noise, about 0..1.
+fn noise(x: f32, y: f32) -> f32 {
+    let h = |i: i32, j: i32| {
+        let mut n = (i as u32).wrapping_mul(0x27d4_eb2d) ^ (j as u32).wrapping_mul(0x1656_67b1);
+        n = (n ^ (n >> 15)).wrapping_mul(0x85eb_ca6b);
+        n ^= n >> 13;
+        (n & 0xffff) as f32 / 65535.0
+    };
+    let (i, j) = (x.floor() as i32, y.floor() as i32);
+    let (fx, fy) = (x - x.floor(), y - y.floor());
+    let (sx, sy) = (fx * fx * (3.0 - 2.0 * fx), fy * fy * (3.0 - 2.0 * fy));
+    let a = h(i, j) + (h(i + 1, j) - h(i, j)) * sx;
+    let b = h(i, j + 1) + (h(i + 1, j + 1) - h(i, j + 1)) * sx;
+    a + (b - a) * sy
+}
+
+/// The page behind the PC options, drawn like the game's Options page:
+/// mottled sepia parchment with torn, darkened edges, Greek-key bands down
+/// both sides, "OPTIONS" engraved top left and a darker panel inside.
+fn page_canvas(cw: u32, ch: u32, s: f32, f: &Fonts) -> Canvas {
+    let mut c = Canvas::new(cw, ch);
+    let (w, h) = (cw as f32, ch as f32);
+    c.rect_with(0.0, 0.0, w, h, |u, v| {
+        let (x, y) = (u * PW, v * PH);
+        // Distance in from the nearest edge, roughened for the tear.
+        let tear = noise(x / 9.0, y / 9.0) * 12.0 + noise(x / 31.0 + 7.0, y / 31.0) * 14.0;
+        let d = x.min(PW - x).min(y).min(PH - y) - tear;
+        let a = (d / 2.0).clamp(0.0, 1.0);
+        let m = 0.82 + 0.18 * (noise(x / 60.0, y / 60.0) * 0.6 + noise(x / 14.0, y / 14.0) * 0.4);
+        // Burnt edges.
+        let burn = (d / 70.0).clamp(0.0, 1.0);
+        let k = m * (0.55 + 0.45 * burn);
+        [0.47 * k, 0.39 * k, 0.31 * k, a]
+    });
+    let r = |v: f32| v * s;
+    // Greek-key bands down both sides.
+    for x in [24.0, PW - 66.0] {
+        meander_v(&mut c, r(x), r(40.0), r(42.0), r(PH - 80.0), [INK[0], INK[1], INK[2], 0.55]);
+    }
+    // Engraved title: a light edge under dark letters.
+    c.text(f, Face::Cinzel, r(62.0), r(98.0) + 1.5 * s, r(92.0) + 1.5 * s, "OPTIONS", [0.86, 0.79, 0.68, 0.45]);
+    c.text(f, Face::Cinzel, r(62.0), r(98.0), r(92.0), "OPTIONS", rgb(0x31241a, 1.0));
+    // The inner panel.
+    c.rect(r(90.0), r(118.0), r(PW - 180.0), r(PH - 160.0), rgb(0x3b2d21, 0.55));
+    c.frame(r(90.0), r(118.0), r(PW - 180.0), r(PH - 160.0), r(1.0), [INK[0], INK[1], INK[2], 0.5]);
+    c
+}
+
+/// A vertical Greek-key band, `w` wide and `h` tall.
+fn meander_v(c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, col: Rgba) {
+    let t = (w / 9.0).max(1.0);
+    c.rect(x, y, t, h, col);
+    c.rect(x + w - t, y, t, h, col);
+    let cell = w;
+    let n = (h / cell).floor().max(1.0) as i32;
+    let y = y + (h - n as f32 * cell) / 2.0;
+    let u = (w - 2.0 * t) / 4.0;
+    for k in 0..n {
+        let (cx, cy) = (x + t, y + k as f32 * cell);
+        // A square spiral in each cell.
+        c.rect(cx, cy, w - 2.0 * t, t, col);
+        c.rect(cx + w - 3.0 * t, cy, t, cell - u, col);
+        c.rect(cx + u, cy + cell - u - t, w - 3.0 * t - u, t, col);
+        c.rect(cx + u, cy + u + t, t, cell - 2.0 * u - t, col);
+        c.rect(cx + u, cy + u + t, 2.0 * u, t, col);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture(name: &str) -> (Display, Controls) {
+        let dir = std::env::temp_dir().join(format!("sor-settings-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        (Display::load(&dir), Controls::load(&dir))
+    }
+
+    #[test]
+    fn keyboard_navigation_changes_and_saves() {
+        let (mut d, mut c) = fixture("keys");
+        let mut po = PadOptions::default();
+        let mut m = SettingsMenu::new();
+        m.show(vec![(2560, 1440), (1920, 1080), (1920, 1080)], (2560, 1440), false, 0);
+        let mut ctx = Ctx { display: &mut d, controls: &mut c, pad: &mut po, device: None };
+        // Display mode: Borderless -> Windowed.
+        let fx = m.key(KeyCode::ArrowRight, true, false, &mut ctx);
+        assert!(fx.window);
+        assert_eq!(ctx.display.mode, Mode::Windowed);
+        // Tab to Keyboard, rebind Cross's first slot to G.
+        m.key(KeyCode::KeyE, true, false, &mut ctx);
+        assert_eq!(m.tab, 1);
+        while items(1)[m.sel] != Item::Key(9) {
+            m.key(KeyCode::ArrowDown, true, false, &mut ctx);
+        }
+        m.key(KeyCode::Enter, true, false, &mut ctx);
+        assert!(m.listening());
+        m.key(KeyCode::KeyG, true, false, &mut ctx);
+        assert!(!m.listening());
+        assert_eq!(ctx.controls.bindings(9)[0], Input::Key(KeyCode::KeyG));
+        // Esc closes.
+        assert!(m.key(KeyCode::Escape, true, false, &mut ctx).closed);
+        let dir = std::env::temp_dir().join(format!("sor-settings-keys-{}", std::process::id()));
+        let text = std::fs::read_to_string(dir.join("controls.ini")).unwrap();
+        assert!(text.contains("cross = G, Z"), "{text}");
+        let text = std::fs::read_to_string(dir.join("display.ini")).unwrap();
+        assert!(text.contains("mode = windowed"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn renderer_rows_step_and_save() {
+        let (mut d, mut c) = fixture("renderer");
+        let mut po = PadOptions::default();
+        let mut ctx = Ctx { display: &mut d, controls: &mut c, pad: &mut po, device: None };
+        let mut m = SettingsMenu::new();
+        m.adjust(Item::GfxRenderer, 1, &mut ctx);
+        m.adjust(Item::GfxApi, 1, &mut ctx);
+        m.adjust(Item::DebugTools, 0, &mut ctx);
+        save(Item::GfxRenderer, &mut ctx);
+        let dir = std::env::temp_dir().join(format!("sor-settings-renderer-{}", std::process::id()));
+        let back = Display::load(&dir);
+        assert_eq!(back.startup.renderer, crate::startup::Renderer::Native);
+        assert_eq!(back.startup.api, crate::startup::Api::Vulkan);
+        assert!(back.startup.debug_tools);
+        assert_eq!(back.startup.render_stats, None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pad_rows_step_and_save() {
+        let (mut d, mut c) = fixture("padrows");
+        let mut po = PadOptions::default();
+        let mut ctx = Ctx { display: &mut d, controls: &mut c, pad: &mut po, device: None };
+        let mut m = SettingsMenu::new();
+        m.show(vec![], (1920, 1080), false, 2);
+        m.sel = items(2).iter().position(|&i| i == Item::PadRow(PadId::LInner)).unwrap();
+        let before = ctx.pad.get(PadId::LInner, ctx.controls);
+        let fx = m.adjust(Item::PadRow(PadId::LInner), 1, &mut ctx);
+        assert!(fx.pads);
+        assert!((ctx.pad.get(PadId::LInner, ctx.controls) - before - 0.01).abs() < 1e-4);
+        let g = ctx.pad.get(PadId::Pressure, ctx.controls);
+        m.adjust(Item::PadRow(PadId::Pressure), 0, &mut ctx);
+        assert_eq!(ctx.pad.get(PadId::Pressure, ctx.controls), 1.0 - g);
+    }
+
+    #[test]
+    fn controller_rebinds_and_paints() {
+        let (mut d, mut c) = fixture("pad");
+        let mut po = PadOptions::default();
+        let mut m = SettingsMenu::new();
+        m.show(vec![], (1920, 1080), true, 0);
+        let mut ctx = Ctx { display: &mut d, controls: &mut c, pad: &mut po, device: Some(PadKind::PlayStation) };
+        let press = |m: &mut SettingsMenu, ctx: &mut Ctx, f: fn(&mut MenuPad)| {
+            let mut p = MenuPad::default();
+            f(&mut p);
+            m.pad(Some(p), vec![], ctx);
+            m.pad(Some(MenuPad::default()), vec![], ctx);
+        };
+        press(&mut m, &mut ctx, |p| p.next_tab = true);
+        press(&mut m, &mut ctx, |p| p.next_tab = true);
+        assert_eq!(m.tab, 2);
+        while !matches!(items(2)[m.sel], Item::Pad(0)) {
+            press(&mut m, &mut ctx, |p| p.down = true);
+        }
+        press(&mut m, &mut ctx, |p| p.confirm = true);
+        assert!(m.listening());
+        let fx = m.pad(None, vec![Button::East], &mut ctx);
+        assert!(fx.pads);
+        assert_eq!(ctx.controls.pad_map.0[0], Button::East);
+        assert_eq!(ctx.controls.pad_map.0[1], Button::South);
+        let (canvas, _, _) = m.paint(1920, 1080, &ctx);
+        assert_eq!((canvas.w, canvas.h), (1700, 960));
+    }
+
+    /// Writes pictures of each tab to `SOR_MENU_SHOTS` (a folder), over
+    /// `SOR_MENU_BACKDROP` (an RGBA8 file with its size in the name, e.g.
+    /// `title_1920x1080.rgba`) when given. Run with `--ignored`.
+    #[test]
+    #[ignore]
+    fn shots() {
+        let Ok(out) = std::env::var("SOR_MENU_SHOTS") else { return };
+        let (mut d, mut c) = fixture("shots");
+        let mut po = PadOptions::default();
+        let (w, h) = (1920u32, 1080u32);
+        let back = std::env::var("SOR_MENU_BACKDROP").ok().and_then(|p| std::fs::read(p).ok());
+        let mut m = SettingsMenu::new();
+        m.show(vec![(3840, 2160), (2560, 1440), (1920, 1080)], (3840, 2160), true, 0);
+        use crate::pad::art::Model;
+        for (tab, device, want, name, model) in [
+            (0usize, None, Item::Mode, "display", Model::None),
+            (1, None, Item::Key(9), "keyboard", Model::None),
+            (0, None, Item::Strength(1), "display-effects", Model::None),
+            (2, Some(PadKind::PlayStation), Item::PadRow(PadId::LInner), "controller-sticks", Model::DualSense),
+            (2, Some(PadKind::PlayStation), Item::PadRow(PadId::GyroSens), "controller-gyro", Model::DualSense),
+            (1, None, Item::LockMode, "keyboard-lockon", Model::None),
+            (2, Some(PadKind::Xbox), Item::Pad(0), "controller", Model::Xbox),
+            (2, Some(PadKind::PlayStation), Item::Pad(4), "controller-ps", Model::DualSense),
+            (2, Some(PadKind::PlayStation), Item::Pad(2), "controller-ds4", Model::DualShock4),
+            (2, Some(PadKind::PlayStation), Item::Pad(6), "controller-edge", Model::DualSenseEdge),
+            (2, Some(PadKind::Nintendo), Item::Pad(8), "controller-switch", Model::SwitchPro),
+            (2, None, Item::Pad(0), "controller-none", Model::None),
+            (3, None, Item::Language, "general", Model::None),
+            (3, None, Item::Health, "general-difficulty", Model::None),
+        ] {
+            po.model = model;
+            let mut ctx = Ctx { display: &mut d, controls: &mut c, pad: &mut po, device };
+            m.set_tab(tab);
+            m.sel = items(tab).iter().position(|&i| i == want).unwrap();
+            m.keep_visible();
+            m.mouse = None;
+            let (canvas, x0, y0) = m.paint(w, h, &ctx);
+            let mut img = back.clone().unwrap_or_else(|| vec![40; (w * h * 4) as usize]);
+            // Dim, then the panel.
+            for p in img.chunks_mut(4) {
+                for v in &mut p[..3] {
+                    *v = (*v as f32 * 0.45) as u8;
+                }
+                p[3] = 255;
+            }
+            let px = canvas.straight();
+            for y in 0..canvas.h {
+                for x in 0..canvas.w {
+                    let s = ((y * canvas.w + x) * 4) as usize;
+                    let a = px[s + 3] as f32 / 255.0;
+                    let o = (((y + y0) * w + x + x0) * 4) as usize;
+                    for i in 0..3 {
+                        img[o + i] = (px[s + i] as f32 * a + img[o + i] as f32 * (1.0 - a)) as u8;
+                    }
+                }
+            }
+            let file = std::fs::File::create(format!("{out}/settings-{name}.png")).unwrap();
+            let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.write_header().unwrap().write_image_data(&img).unwrap();
+            let _ = &mut ctx;
+        }
+        // The tab row over the game's Options screen.
+        m.open = false;
+        if std::env::var_os("SOR_MENU_PAUSE").is_some() {
+            m.game_tab = PAUSE_TAB;
+        }
+        let ctx = Ctx { display: &mut d, controls: &mut c, pad: &mut po, device: None };
+        let (canvas, x0, y0) = m.paint_strip(true, [0.0, 0.0, w as f32, h as f32], &ctx).unwrap();
+        let mut img = back.clone().unwrap_or_else(|| vec![40; (w * h * 4) as usize]);
+        let px = canvas.straight();
+        for y in 0..canvas.h {
+            for x in 0..canvas.w {
+                let s = ((y * canvas.w + x) * 4) as usize;
+                let a = px[s + 3] as f32 / 255.0;
+                let o = (((y + y0) * w + x + x0) * 4) as usize;
+                for i in 0..3 {
+                    img[o + i] = (px[s + i] as f32 * a + img[o + i] as f32 * (1.0 - a)) as u8;
+                }
+            }
+        }
+        let file = std::fs::File::create(format!("{out}/settings-strip.png")).unwrap();
+        let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.write_header().unwrap().write_image_data(&img).unwrap();
+    }
+}

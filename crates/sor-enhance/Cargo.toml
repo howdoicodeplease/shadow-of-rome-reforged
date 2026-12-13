@@ -1,0 +1,18 @@
+[package]
+name = "sor-enhance"
+description = "Optional enhance steps run on the player's PC: AI-upscaled movies, and upscaled textures with derived PBR maps"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+sor-platform.workspace = true
+sor-native.workspace = true
+filmcraft-mpeg2v = { version = "0.9", default-features = false }
+png = "0.18"
+sha2 = "0.10"
+
+[lints]
+workspace = true

@@ -1,0 +1,974 @@
+//! The native backends draw exactly what the wgpu backend draws.
+//!
+//! A small scene (skinned and textured model parts, alpha blending, depth,
+//! a two-group level part with fog) is drawn by `sor_native::backend` with
+//! wgpu into one target and by this crate into another, on one shared
+//! device, handed over the way `sor-render` does it; the two must be the
+//! same to the bit. Vulkan runs anywhere with a Vulkan 1.3 driver
+//! (lavapipe is enough); D3D12 on Windows. Each skips without its API.
+
+use sor_native::backend::{Backend, TargetViews, COLOR_FORMAT, DEPTH_FORMAT};
+use sor_native::items::*;
+use sor_native::reference::zpsm;
+
+const W: u32 = 96;
+const H: u32 = 64;
+const ID: Mat4 = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+
+fn adapter(backends: wgpu::Backends) -> Option<wgpu::Adapter> {
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = backends;
+    // RHI_DX12_VALIDATION=1: the D3D12 debug layer (wgpu turns it on), and
+    // the tests fail on its errors (`Context::check_validation`).
+    if std::env::var_os("RHI_DX12_VALIDATION").is_some() {
+        desc.flags |= wgpu::InstanceFlags::VALIDATION | wgpu::InstanceFlags::DEBUG;
+    }
+    let instance = wgpu::Instance::new(desc);
+    pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        force_fallback_adapter: false,
+        compatible_surface: None,
+        apply_limit_buckets: false,
+    }))
+    .ok()
+}
+
+fn desc(a: &wgpu::Adapter) -> wgpu::DeviceDescriptor<'static> {
+    wgpu::DeviceDescriptor {
+        label: Some("sor-native-rhi test"),
+        required_limits: wgpu::Limits::default().using_resolution(a.limits()),
+        ..Default::default()
+    }
+}
+
+struct Target {
+    color: wgpu::Texture,
+    depth: wgpu::Texture,
+    cv: wgpu::TextureView,
+    dv: wgpu::TextureView,
+}
+
+fn target(dev: &wgpu::Device, q: &wgpu::Queue) -> Target {
+    let mk = |format, usage| {
+        dev.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        })
+    };
+    // As sor-render makes them.
+    let color = mk(
+        COLOR_FORMAT,
+        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING,
+    );
+    let depth = mk(DEPTH_FORMAT, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC);
+    let cv = color.create_view(&Default::default());
+    let dv = depth.create_view(&Default::default());
+    let mut enc = dev.create_command_encoder(&Default::default());
+    pass(&mut enc, &cv, &dv, true);
+    q.submit([enc.finish()]);
+    Target { color, depth, cv, dv }
+}
+
+/// A pass that clears (setup) or only loads and stores (the hand-over).
+fn pass(enc: &mut wgpu::CommandEncoder, cv: &wgpu::TextureView, dv: &wgpu::TextureView, clear: bool) {
+    let _ = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: None,
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: cv,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: if clear { wgpu::LoadOp::Clear(wgpu::Color { r: 0.1, g: 0.2, b: 0.3, a: 0.5 }) } else { wgpu::LoadOp::Load },
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+            view: dv,
+            depth_ops: Some(wgpu::Operations {
+                load: if clear { wgpu::LoadOp::Clear(0.0) } else { wgpu::LoadOp::Load },
+                store: wgpu::StoreOp::Store,
+            }),
+            stencil_ops: None,
+        }),
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+}
+
+fn read(dev: &wgpu::Device, q: &wgpu::Queue, t: &wgpu::Texture) -> Vec<u8> {
+    let row = (W * 8).div_ceil(256) * 256;
+    let buf = dev.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: (row * H) as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut enc = dev.create_command_encoder(&Default::default());
+    enc.copy_texture_to_buffer(
+        t.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buf,
+            layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(H) },
+        },
+        wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+    );
+    q.submit([enc.finish()]);
+    buf.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+    let _ = dev.poll(wgpu::PollType::wait_indefinitely());
+    let data = buf.get_mapped_range(..).expect("mapped");
+    (0..H as usize).flat_map(|y| data[y * row as usize..y * row as usize + W as usize * 8].to_vec()).collect()
+}
+
+const TEX: u64 = 0xabc;
+
+fn checker() -> Vec<u8> {
+    let mut t = Vec::new();
+    for y in 0..8u32 {
+        for x in 0..8u32 {
+            let on = (x + y) % 2 == 0;
+            t.extend_from_slice(&if on { [250, 40, 10, 0x80] } else { [20, 200, 90, 0x40] });
+        }
+    }
+    t
+}
+
+fn model_part(n: u32, x: f32, z: f32, m: Material) -> ModelDraw {
+    let mut ws = ID;
+    ws[3] = [2048.0 + x, 2048.0, z, 1.0];
+    let mut wc = ID;
+    wc[3][3] = 200.0;
+    let mut lv = [[0.0; 4]; 4];
+    lv[0] = [0.0, 0.0, 1.0, 0.0];
+    lv[3][3] = 1.0;
+    let mut lc = [[0.0; 4]; 4];
+    lc[0] = [60.0, 30.0, 10.0, 0.0];
+    lc[3] = [100.0, 64.0, 32.0, 0.0];
+    let mut j1 = ID;
+    j1[3] = [3.0, -2.0, 0.0, 1.0];
+    ModelDraw {
+        part: PartKey { instance: 0x50_0000, part: n },
+        mesh: MeshKey { addr: 0x10_0000, generation: 0 },
+        program: ModelProgram::Base,
+        joints: vec![ID, j1],
+        camera: Camera { wc, ws, offset: [2048.0 - 48.0, 2048.0 - 32.0], fog_scale: 0.0 },
+        lights: ModelLights { lv, lc },
+        alpha: 0x70 + n as u8,
+        material: m,
+        target: TargetKey { fbp: 0, fbw: 2, psm: 0, zbuf: Some((0x40, zpsm::Z24)) },
+    }
+}
+
+fn model_mesh() -> ModelMesh {
+    let v = |x: f32, y: f32, u: u16, vv: u16, mat_b: u32| ModelVertex {
+        pos: [x, y, 0.0],
+        normal: [0.0, 0.0, 1.0],
+        uv: [u, vv],
+        mat_a: 0,
+        mat_b,
+        h: 16 | (16 << 5),
+        ..Default::default()
+    };
+    ModelMesh {
+        vertices: vec![v(-12.0, -12.0, 0, 0, 0), v(12.0, -12.0, 4096, 0, 4), v(-12.0, 12.0, 0, 4096, 0), v(12.0, 12.0, 4096, 4096, 4)],
+        batches: vec![4],
+    }
+}
+
+fn stage_mesh() -> StageMesh {
+    let v = |x: f32, y: f32, rgb: [u8; 3], f: u8| StageVertex { pos: [x, y, 0.0], uv: [(x as i32 * 64 + 2048) as u16, 100], rgbf: [rgb[0], rgb[1], rgb[2], f] };
+    // Group 0: one triangle; group 1: a strip of five (so it starts at an
+    // offset that needs the padding).
+    let mut vs = vec![v(-40.0, -30.0, [200, 10, 10], 2), v(-20.0, -30.0, [200, 10, 10], 2), v(-40.0, -10.0, [200, 10, 10], 0)];
+    for i in 0..7 {
+        let x = -30.0 + i as f32 * 8.0;
+        let y = if i % 2 == 0 { 10.0 } else { 28.0 };
+        vs.push(v(x, y, [10, 120, 220], if i < 2 { 2 } else { 0 }));
+    }
+    StageMesh { vertices: vs, groups: vec![3, 7] }
+}
+
+fn stage_draw(tex: bool) -> StageDraw {
+    let m = model_part(9, 0.0, 900.0, Material::default());
+    let mut g1 = Material { fog: Some([0x40, 0x50, 0x60]), depth_test: DepthTest::GreaterEqual, depth_write: true, ..Default::default() };
+    if tex {
+        g1.texture = Some(TexRef::Native(TEX));
+        g1.repeat = true;
+    }
+    StageDraw {
+        part: PartKey { instance: 0x60_0000, part: 0 },
+        mesh: MeshKey { addr: 0x20_0000, generation: 0 },
+        program: StageProgram::Prelit,
+        camera: Camera { fog_scale: 0.1, ..m.camera },
+        lights: StageLights::default(),
+        alpha: 0x81,
+        groups: vec![Material { depth_test: DepthTest::GreaterEqual, depth_write: true, ..Default::default() }, g1],
+        target: m.target,
+        clip: false,
+    }
+}
+
+const BIG: MeshKey = MeshKey { addr: 0x30_0000, generation: 0 };
+
+/// A quad far bigger than the clip box (half-size 200): the clipping
+/// programs cut it.
+fn big_mesh() -> ModelMesh {
+    let v = |x: f32, y: f32| ModelVertex { pos: [x, y, 0.0], normal: [0.0, 0.0, 1.0], ..Default::default() };
+    ModelMesh { vertices: vec![v(-260.0, -230.0), v(250.0, -240.0), v(-240.0, 250.0), v(230.0, 260.0)], batches: vec![4] }
+}
+
+/// model[12]'s second pass over a part: light-map UVs from the normal,
+/// constant colour.
+fn light_map(mut d: ModelDraw, rate: f32) -> ModelDraw {
+    d.program = ModelProgram::LightMap;
+    d.lights.lv = [[0.8, 0.1, 0.0, 0.0], [-0.1, 0.9, 0.2, 0.0], [0.0, -0.2, 0.7, 0.0], [0.3, 0.5, 0.8, 0.0]];
+    d.lights.lc[3] = [90.0, 140.0, 200.0, 0.0];
+    d.lights.lc[0][0] = rate;
+    d
+}
+
+fn scene() -> Vec<Item> {
+    let textured = Material {
+        texture: Some(TexRef::Native(TEX)),
+        tfx: TexFunc::Modulate,
+        tcc: true,
+        depth_test: DepthTest::GreaterEqual,
+        depth_write: true,
+        ..Default::default()
+    };
+    let blended = Material { blend: Blend::Alpha, depth_test: DepthTest::GreaterEqual, alpha_ref: Some(0x10), ..textured };
+    let added = Material { blend: Blend::Add, texture: None, ..Default::default() };
+    let mut big = model_part(7, 0.0, 400.0, Material { depth_test: DepthTest::GreaterEqual, depth_write: true, ..Default::default() });
+    big.mesh = BIG;
+    big.program = ModelProgram::Clipped { back_face: false };
+    let mut clipped_stage = stage_draw(false);
+    clipped_stage.clip = true;
+    clipped_stage.part.part = 1;
+    clipped_stage.camera.ws[3][0] += 30.0;
+    vec![
+        Item::Models(ModelSet { instance: 3, draws: vec![big] }),
+        Item::Stage(StageSet { instance: 1, draws: vec![stage_draw(true)] }),
+        Item::Stage(StageSet { instance: 4, draws: vec![clipped_stage] }),
+        Item::Models(ModelSet {
+            instance: 2,
+            draws: vec![
+                model_part(0, -20.0, 1000.0, textured),
+                model_part(1, -8.0, 1200.0, blended),
+                model_part(2, 20.0, 800.0, Material { filter: Filter::Linear, ..textured }),
+                model_part(3, 26.0, 1500.0, added),
+                light_map(model_part(4, 0.0, 1000.0, Material { blend: Blend::AddFix(0x60), ..textured }), 0.3),
+                light_map(model_part(5, -20.0, 1000.0, Material { blend: Blend::AddDst, ..textured }), 0.2),
+                // AFAIL = RGB_ONLY: the passing pixels, then the failing
+                // ones colour only.
+                model_part(6, 10.0, 900.0, Material { blend: Blend::Alpha, alpha_ref: Some(0x40), ..textured }),
+                model_part(
+                    7,
+                    10.0,
+                    900.0,
+                    Material { blend: Blend::Alpha, alpha_ref: Some(0x40), alpha_fail: true, depth_write: false, ..textured },
+                ),
+            ],
+        }),
+    ]
+}
+
+/// The wgpu backend's picture.
+fn wgpu_picture(dev: &wgpu::Device, q: &wgpu::Queue) -> Vec<u8> {
+    let mut b = Backend::new(dev.clone(), q.clone());
+    b.upload_mesh(MeshKey { addr: 0x10_0000, generation: 0 }, &model_mesh());
+    b.upload_mesh(BIG, &big_mesh());
+    b.upload_stage_mesh(MeshKey { addr: 0x20_0000, generation: 0 }, &stage_mesh());
+    b.upload_texture(TEX, 8, 8, &checker());
+    let t = target(dev, q);
+    let items = scene();
+    let views = TargetViews { color: &t.cv, depth: Some(&t.dv), gs_size: [W as f32, H as f32], zpsm: zpsm::Z24, motion: None };
+    for item in &items {
+        let mut enc = dev.create_command_encoder(&Default::default());
+        b.encode(&mut enc, &views, &[item]);
+        q.submit([enc.finish()]);
+    }
+    assert!(b.stats.skipped.is_empty(), "{:?}", b.stats.skipped);
+    read(dev, q, &t.color)
+}
+
+fn rhi_target() -> sor_native_rhi::Target {
+    sor_native_rhi::Target { gs_size: [W as f32, H as f32], size: [W, H], zpsm: zpsm::Z24, has_depth: true }
+}
+
+fn compare(a: &[u8], b: &[u8], what: &str) {
+    let differ = a.chunks(8).zip(b.chunks(8)).filter(|(x, y)| x != y).count();
+    let drawn = a.chunks(8).filter(|x| *x != &a[..8]).count();
+    assert!(drawn > 500, "scene drew too little ({drawn} pixels) to compare");
+    assert_eq!(differ, 0, "{what}: {differ} of {} pixels differ from wgpu", a.len() / 8);
+}
+
+#[test]
+fn vulkan_draws_what_wgpu_draws() {
+    let Some(a) = adapter(wgpu::Backends::VULKAN) else {
+        eprintln!("no Vulkan adapter: skipped");
+        return;
+    };
+    let sh = match rhi_vk::shared::open_shared(&a, &desc(&a), &[]) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("rhi-vk: {e}: skipped");
+            return;
+        }
+    };
+    let (dev, q) = (sh.device.clone(), sh.queue.clone());
+    let want = wgpu_picture(&dev, &q);
+    let mut r = sor_native_rhi::vk::VkNative::new(sh.ctx.clone(), dev.clone()).expect("native vk");
+    r.upload_mesh(MeshKey { addr: 0x10_0000, generation: 0 }, &model_mesh());
+    r.upload_mesh(BIG, &big_mesh());
+    r.upload_stage_mesh(MeshKey { addr: 0x20_0000, generation: 0 }, &stage_mesh());
+    r.upload_texture(TEX, 8, 8, &checker());
+    let t = target(&dev, &q);
+    let items = scene();
+    for item in &items {
+        // As sor-render: wgpu's pass ends its use, then ours follows.
+        let mut enc = dev.create_command_encoder(&Default::default());
+        pass(&mut enc, &t.cv, &t.dv, false);
+        let vt = sor_native_rhi::vk::VkTarget { color: &t.color, color_view: &t.cv, depth: Some((&t.depth, &t.dv)), t: rhi_target() };
+        let cb = r.encode(&vt, &[item]).expect("recorded");
+        let i = q.submit([enc.finish(), cb]);
+        if let Some(i) = i {
+            r.submitted(&i);
+        }
+    }
+    assert!(r.prep.stats.skipped.is_empty(), "{:?}", r.prep.stats.skipped);
+    let got = read(&dev, &q, &t.color);
+    compare(&want, &got, "Vulkan");
+    // Frames go round the slots without trouble.
+    for _ in 0..4 {
+        r.end_frame();
+    }
+    drop(r);
+}
+
+#[cfg(windows)]
+#[test]
+fn d3d12_draws_what_wgpu_draws() {
+    let Some(a) = adapter(wgpu::Backends::DX12) else {
+        eprintln!("no D3D12 adapter: skipped");
+        return;
+    };
+    let sh = match rhi_dx12::shared::open_shared(&a, &desc(&a)) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("rhi-dx12: {e}: skipped");
+            return;
+        }
+    };
+    let (dev, q) = (sh.device.clone(), sh.queue.clone());
+    let want = wgpu_picture(&dev, &q);
+    let mut r = sor_native_rhi::dx12::Dx12Native::new(sh.ctx.clone(), dev.clone()).expect("native dx12");
+    r.upload_mesh(MeshKey { addr: 0x10_0000, generation: 0 }, &model_mesh());
+    r.upload_mesh(BIG, &big_mesh());
+    r.upload_stage_mesh(MeshKey { addr: 0x20_0000, generation: 0 }, &stage_mesh());
+    r.upload_texture(TEX, 8, 8, &checker());
+    let t = target(&dev, &q);
+    let items = scene();
+    for item in &items {
+        let mut enc = dev.create_command_encoder(&Default::default());
+        pass(&mut enc, &t.cv, &t.dv, false);
+        q.submit([enc.finish()]);
+        let dt = sor_native_rhi::dx12::DxTarget { color: &t.color, depth: Some(&t.depth), t: rhi_target() };
+        r.encode(&dt, &[item]);
+    }
+    assert!(r.prep.stats.skipped.is_empty(), "{:?}", r.prep.stats.skipped);
+    // Our lists ran after wgpu's last submit: wait for them before reading.
+    sh.ctx.wait_idle().expect("idle");
+    sh.ctx.check_validation().expect("D3D12 debug layer");
+    let got = read(&dev, &q, &t.color);
+    compare(&want, &got, "D3D12");
+    for _ in 0..4 {
+        r.end_frame();
+    }
+    drop(r);
+}
+
+/// Screen-space fx draws (particles, decals and effects reach the backend
+/// in this form or are expanded to it): a textured alpha blend, a FIX
+/// additive one, a colour-only one with an alpha-test split, depth tested.
+fn fx_item() -> Item {
+    use sor_native::fx::{FxDraw, FxSet, FxVertex, ScreenDraw};
+    let quad = |x0: f32, y0: f32, x1: f32, y1: f32, z: f32, rgba: [u8; 4]| -> Vec<FxVertex> {
+        let v = |x: f32, y: f32, s: f32, t: f32| FxVertex { xy: [x, y], z, q: 1.0, st: [s, t], rgba, fog: 255.0 };
+        let (a, b, c, d) = (v(x0, y0, 0.0, 0.0), v(x1, y0, 8.0, 0.0), v(x0, y1, 0.0, 8.0), v(x1, y1, 8.0, 8.0));
+        vec![a, b, c, b, d, c]
+    };
+    let tex = Material {
+        texture: Some(TexRef::Native(TEX)),
+        tfx: TexFunc::Modulate,
+        tcc: true,
+        depth_test: DepthTest::GreaterEqual,
+        ..Default::default()
+    };
+    let screen = |material, gs_alpha, color_only, alpha_rgb_only, verts| {
+        FxDraw::Screen(ScreenDraw { camera: Camera::default(), material, gs_alpha, color_only, alpha_rgb_only, depth_on_pass: None, verts })
+    };
+    Item::Fx(FxSet {
+        instance: 9,
+        draws: vec![
+            screen(tex, Some(0x44), false, None, quad(10.0, 8.0, 50.0, 40.0, 3000.0, [0x80, 0x60, 0x40, 0x50])),
+            screen(
+                Material { texture: None, depth_test: DepthTest::Always, ..Default::default() },
+                Some(0x60_0000_0068),
+                false,
+                None,
+                quad(30.0, 20.0, 80.0, 60.0, 0.0, [0x40, 0x80, 0x20, 0x80]),
+            ),
+            screen(
+                Material { depth_write: true, alpha_ref: None, ..tex },
+                Some(0x44),
+                false,
+                Some(0x30),
+                quad(5.0, 30.0, 45.0, 62.0, 9000.0, [0x30, 0x30, 0x90, 0x40]),
+            ),
+        ],
+        target: TargetKey { fbp: 0, fbw: 2, psm: 0, zbuf: None },
+    })
+}
+
+#[cfg(windows)]
+#[test]
+fn d3d12_draws_fx_like_wgpu_in_one_batch() {
+    let Some(a) = adapter(wgpu::Backends::DX12) else {
+        eprintln!("no D3D12 adapter: skipped");
+        return;
+    };
+    let sh = match rhi_dx12::shared::open_shared(&a, &desc(&a)) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("rhi-dx12: {e}: skipped");
+            return;
+        }
+    };
+    let (dev, q) = (sh.device.clone(), sh.queue.clone());
+    // wgpu: the scene, then the fx item through `encode_fx`.
+    let mut items = scene();
+    items.insert(2, fx_item());
+    let want = {
+        let mut b = Backend::new(dev.clone(), q.clone());
+        b.upload_mesh(MeshKey { addr: 0x10_0000, generation: 0 }, &model_mesh());
+        b.upload_mesh(BIG, &big_mesh());
+        b.upload_stage_mesh(MeshKey { addr: 0x20_0000, generation: 0 }, &stage_mesh());
+        b.upload_texture(TEX, 8, 8, &checker());
+        let t = target(&dev, &q);
+        let views = TargetViews { color: &t.cv, depth: Some(&t.dv), gs_size: [W as f32, H as f32], zpsm: zpsm::Z24, motion: None };
+        for item in &items {
+            let mut enc = dev.create_command_encoder(&Default::default());
+            match item {
+                Item::Fx(set) => b.encode_fx(&mut enc, &views, set),
+                _ => b.encode(&mut enc, &views, &[item]),
+            }
+            q.submit([enc.finish()]);
+        }
+        assert!(b.stats.skipped.is_empty(), "{:?}", b.stats.skipped);
+        read(&dev, &q, &t.color)
+    };
+    // D3D12: everything in one hand-over, as `sor-render` batches it.
+    let mut r = sor_native_rhi::dx12::Dx12Native::new(sh.ctx.clone(), dev.clone()).expect("native dx12");
+    r.upload_mesh(MeshKey { addr: 0x10_0000, generation: 0 }, &model_mesh());
+    r.upload_mesh(BIG, &big_mesh());
+    r.upload_stage_mesh(MeshKey { addr: 0x20_0000, generation: 0 }, &stage_mesh());
+    r.upload_texture(TEX, 8, 8, &checker());
+    let t = target(&dev, &q);
+    let mut enc = dev.create_command_encoder(&Default::default());
+    pass(&mut enc, &t.cv, &t.dv, false);
+    q.submit([enc.finish()]);
+    let dt = sor_native_rhi::dx12::DxTarget { color: &t.color, depth: Some(&t.depth), t: rhi_target() };
+    let refs: Vec<&Item> = items.iter().collect();
+    r.encode(&dt, &refs);
+    assert!(r.prep.stats.skipped.is_empty(), "{:?}", r.prep.stats.skipped);
+    assert_eq!(r.prep.stats.segments, 1, "one hand-over");
+    sh.ctx.wait_idle().expect("idle");
+    sh.ctx.check_validation().expect("D3D12 debug layer");
+    let got = read(&dev, &q, &t.color);
+    compare(&want, &got, "D3D12 with fx");
+    for _ in 0..4 {
+        r.end_frame();
+    }
+    drop(r);
+}
+
+/// Planar shadows: one caster that falls on everything (group 0, depth
+/// tested), one that only falls on receiving ground (group 1, none here),
+/// one cut-out part with a texture and alpha test.
+fn shadow_item() -> Item {
+    let tex = Material {
+        texture: Some(TexRef::Native(TEX)),
+        tfx: TexFunc::Modulate,
+        tcc: true,
+        alpha_ref: Some(0x40),
+        depth_test: DepthTest::GreaterEqual,
+        ..Default::default()
+    };
+    let caster = |n, x, z, m, group, everywhere| ShadowCaster { draw: model_part(n, x, z, m), flatten: ID, group, everywhere };
+    Item::Shadows(PlanarShadows {
+        casters: vec![
+            caster(10, -12.0, 3000.0, Material { depth_test: DepthTest::GreaterEqual, ..Default::default() }, 0, true),
+            caster(11, 10.0, 2000.0, Material::default(), 1, false),
+            caster(12, 22.0, 2500.0, tex, 2, true),
+        ],
+        darkness: 0x30,
+        target: TargetKey { fbp: 0, fbw: 2, psm: 0, zbuf: Some((0x40, zpsm::Z24)) },
+    })
+}
+
+#[cfg(windows)]
+#[test]
+fn d3d12_draws_shadows_like_wgpu() {
+    let Some(a) = adapter(wgpu::Backends::DX12) else {
+        eprintln!("no D3D12 adapter: skipped");
+        return;
+    };
+    let sh = match rhi_dx12::shared::open_shared(&a, &desc(&a)) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("rhi-dx12: {e}: skipped");
+            return;
+        }
+    };
+    let (dev, q) = (sh.device.clone(), sh.queue.clone());
+    let mut items = scene();
+    items.push(shadow_item());
+    items.push(fx_item());
+    let want = {
+        let mut b = Backend::new(dev.clone(), q.clone());
+        b.upload_mesh(MeshKey { addr: 0x10_0000, generation: 0 }, &model_mesh());
+        b.upload_mesh(BIG, &big_mesh());
+        b.upload_stage_mesh(MeshKey { addr: 0x20_0000, generation: 0 }, &stage_mesh());
+        b.upload_texture(TEX, 8, 8, &checker());
+        let t = target(&dev, &q);
+        let views = TargetViews { color: &t.cv, depth: Some(&t.dv), gs_size: [W as f32, H as f32], zpsm: zpsm::Z24, motion: None };
+        for item in &items {
+            let mut enc = dev.create_command_encoder(&Default::default());
+            match item {
+                Item::Fx(set) => b.encode_fx(&mut enc, &views, set),
+                Item::Shadows(s) => b.encode_shadows(&mut enc, &views, [W, H], s),
+                _ => b.encode(&mut enc, &views, &[item]),
+            }
+            q.submit([enc.finish()]);
+        }
+        assert!(b.stats.skipped.is_empty(), "{:?}", b.stats.skipped);
+        read(&dev, &q, &t.color)
+    };
+    let mut r = sor_native_rhi::dx12::Dx12Native::new(sh.ctx.clone(), dev.clone()).expect("native dx12");
+    r.upload_mesh(MeshKey { addr: 0x10_0000, generation: 0 }, &model_mesh());
+    r.upload_mesh(BIG, &big_mesh());
+    r.upload_stage_mesh(MeshKey { addr: 0x20_0000, generation: 0 }, &stage_mesh());
+    r.upload_texture(TEX, 8, 8, &checker());
+    let t = target(&dev, &q);
+    // Twice (the second into a fresh target): the second run reuses the masks (their
+    // state carried from the first list).
+    for round in 0..2 {
+        let t2;
+        let tt = if round == 0 {
+            &t
+        } else {
+            t2 = target(&dev, &q);
+            &t2
+        };
+        let mut enc = dev.create_command_encoder(&Default::default());
+        pass(&mut enc, &tt.cv, &tt.dv, false);
+        q.submit([enc.finish()]);
+        let dt = sor_native_rhi::dx12::DxTarget { color: &tt.color, depth: Some(&tt.depth), t: rhi_target() };
+        let refs: Vec<&Item> = items.iter().collect();
+        r.encode(&dt, &refs);
+        assert!(r.prep.stats.skipped.is_empty(), "{:?}", r.prep.stats.skipped);
+        sh.ctx.wait_idle().expect("idle");
+        sh.ctx.check_validation().expect("D3D12 debug layer");
+        let got = read(&dev, &q, &tt.color);
+        compare(&want, &got, &format!("D3D12 with shadows, round {round}"));
+        r.end_frame();
+    }
+    for _ in 0..4 {
+        r.end_frame();
+    }
+    drop(r);
+}
+
+/// The scene with smooth textures (mips, trilinear + 16x anisotropic
+/// samplers, as the game runs by default), plus fx and shadows, through
+/// one D3D12 hand-over: shader compiler and sampler details show here.
+#[cfg(windows)]
+#[test]
+fn d3d12_smooth_textures_like_wgpu() {
+    let Some(a) = adapter(wgpu::Backends::DX12) else {
+        eprintln!("no D3D12 adapter: skipped");
+        return;
+    };
+    let sh = match rhi_dx12::shared::open_shared(&a, &desc(&a)) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("rhi-dx12: {e}: skipped");
+            return;
+        }
+    };
+    let (dev, q) = (sh.device.clone(), sh.queue.clone());
+    let mut items = scene();
+    items.push(fx_item());
+    items.push(shadow_item());
+    // A 64x64 texture (7 mip levels) so the smooth samplers have levels.
+    let big_tex: Vec<u8> = (0..64 * 64).flat_map(|i| {
+        let (x, y) = (i % 64, i / 64);
+        [(x * 4) as u8, (y * 4) as u8, ((x ^ y) * 4) as u8, 0x80]
+    }).collect();
+    let want = {
+        let mut b = Backend::new(dev.clone(), q.clone());
+        b.set_smooth_textures(true);
+        b.set_pixel_shift([2.0, 2.0]);
+        b.upload_mesh(MeshKey { addr: 0x10_0000, generation: 0 }, &model_mesh());
+        b.upload_mesh(BIG, &big_mesh());
+        b.upload_stage_mesh(MeshKey { addr: 0x20_0000, generation: 0 }, &stage_mesh());
+        b.upload_texture(TEX, 64, 64, &big_tex);
+        let t = target(&dev, &q);
+        let views = TargetViews { color: &t.cv, depth: Some(&t.dv), gs_size: [W as f32, H as f32], zpsm: zpsm::Z24, motion: None };
+        for item in &items {
+            let mut enc = dev.create_command_encoder(&Default::default());
+            match item {
+                Item::Fx(set) => b.encode_fx(&mut enc, &views, set),
+                Item::Shadows(s) => b.encode_shadows(&mut enc, &views, [W, H], s),
+                _ => b.encode(&mut enc, &views, &[item]),
+            }
+            q.submit([enc.finish()]);
+        }
+        assert!(b.stats.skipped.is_empty(), "{:?}", b.stats.skipped);
+        read(&dev, &q, &t.color)
+    };
+    let mut r = sor_native_rhi::dx12::Dx12Native::new(sh.ctx.clone(), dev.clone()).expect("native dx12");
+    r.prep.smooth_textures = true;
+    r.prep.set_pixel_shift([2.0, 2.0]);
+    r.upload_mesh(MeshKey { addr: 0x10_0000, generation: 0 }, &model_mesh());
+    r.upload_mesh(BIG, &big_mesh());
+    r.upload_stage_mesh(MeshKey { addr: 0x20_0000, generation: 0 }, &stage_mesh());
+    r.upload_texture(TEX, 64, 64, &big_tex);
+    let t = target(&dev, &q);
+    let mut enc = dev.create_command_encoder(&Default::default());
+    pass(&mut enc, &t.cv, &t.dv, false);
+    q.submit([enc.finish()]);
+    let dt = sor_native_rhi::dx12::DxTarget { color: &t.color, depth: Some(&t.depth), t: rhi_target() };
+    let refs: Vec<&Item> = items.iter().collect();
+    r.encode(&dt, &refs);
+    assert!(r.prep.stats.skipped.is_empty(), "{:?}", r.prep.stats.skipped);
+    sh.ctx.wait_idle().expect("idle");
+    sh.ctx.check_validation().expect("D3D12 debug layer");
+    compare(&want, &read(&dev, &q, &t.color), "D3D12 smooth textures");
+    for _ in 0..4 {
+        r.end_frame();
+    }
+    drop(r);
+}
+
+/// wgpu's picture of the scene with an fx item among the scene items.
+fn wgpu_picture_with_fx(dev: &wgpu::Device, q: &wgpu::Queue, items: &[Item]) -> Vec<u8> {
+    let mut b = Backend::new(dev.clone(), q.clone());
+    b.upload_mesh(MeshKey { addr: 0x10_0000, generation: 0 }, &model_mesh());
+    b.upload_mesh(BIG, &big_mesh());
+    b.upload_stage_mesh(MeshKey { addr: 0x20_0000, generation: 0 }, &stage_mesh());
+    b.upload_texture(TEX, 8, 8, &checker());
+    let t = target(dev, q);
+    let views = TargetViews { color: &t.cv, depth: Some(&t.dv), gs_size: [W as f32, H as f32], zpsm: zpsm::Z24, motion: None };
+    for item in items {
+        let mut enc = dev.create_command_encoder(&Default::default());
+        match item {
+            Item::Fx(set) => b.encode_fx(&mut enc, &views, set),
+            _ => b.encode(&mut enc, &views, &[item]),
+        }
+        q.submit([enc.finish()]);
+    }
+    assert!(b.stats.skipped.is_empty(), "{:?}", b.stats.skipped);
+    read(dev, q, &t.color)
+}
+
+#[test]
+fn vulkan_draws_fx_like_wgpu_in_one_batch() {
+    let Some(a) = adapter(wgpu::Backends::VULKAN) else {
+        eprintln!("no Vulkan adapter: skipped");
+        return;
+    };
+    let sh = match rhi_vk::shared::open_shared(&a, &desc(&a), &[]) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("rhi-vk: {e}: skipped");
+            return;
+        }
+    };
+    let (dev, q) = (sh.device.clone(), sh.queue.clone());
+    let mut items = scene();
+    items.insert(2, fx_item());
+    let want = wgpu_picture_with_fx(&dev, &q, &items);
+    let mut r = sor_native_rhi::vk::VkNative::new(sh.ctx.clone(), dev.clone()).expect("native vk");
+    r.upload_mesh(MeshKey { addr: 0x10_0000, generation: 0 }, &model_mesh());
+    r.upload_mesh(BIG, &big_mesh());
+    r.upload_stage_mesh(MeshKey { addr: 0x20_0000, generation: 0 }, &stage_mesh());
+    r.upload_texture(TEX, 8, 8, &checker());
+    let t = target(&dev, &q);
+    let mut enc = dev.create_command_encoder(&Default::default());
+    pass(&mut enc, &t.cv, &t.dv, false);
+    let vt = sor_native_rhi::vk::VkTarget { color: &t.color, color_view: &t.cv, depth: Some((&t.depth, &t.dv)), t: rhi_target() };
+    let refs: Vec<&Item> = items.iter().collect();
+    let cb = r.encode(&vt, &refs).expect("recorded");
+    if let Some(i) = q.submit([enc.finish(), cb]) {
+        r.submitted(&i);
+    }
+    assert!(r.prep.stats.skipped.is_empty(), "{:?}", r.prep.stats.skipped);
+    assert_eq!(r.prep.stats.segments, 1);
+    let got = read(&dev, &q, &t.color);
+    compare(&want, &got, "Vulkan with fx");
+    drop(r);
+}
+
+#[test]
+fn vulkan_draws_shadows_like_wgpu() {
+    let Some(a) = adapter(wgpu::Backends::VULKAN) else {
+        eprintln!("no Vulkan adapter: skipped");
+        return;
+    };
+    let sh = match rhi_vk::shared::open_shared(&a, &desc(&a), &[]) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("rhi-vk: {e}: skipped");
+            return;
+        }
+    };
+    let (dev, q) = (sh.device.clone(), sh.queue.clone());
+    let mut items = scene();
+    items.push(shadow_item());
+    items.push(fx_item());
+    let want = {
+        let mut b = Backend::new(dev.clone(), q.clone());
+        b.upload_mesh(MeshKey { addr: 0x10_0000, generation: 0 }, &model_mesh());
+        b.upload_mesh(BIG, &big_mesh());
+        b.upload_stage_mesh(MeshKey { addr: 0x20_0000, generation: 0 }, &stage_mesh());
+        b.upload_texture(TEX, 8, 8, &checker());
+        let t = target(&dev, &q);
+        let views = TargetViews { color: &t.cv, depth: Some(&t.dv), gs_size: [W as f32, H as f32], zpsm: zpsm::Z24, motion: None };
+        for item in &items {
+            let mut enc = dev.create_command_encoder(&Default::default());
+            match item {
+                Item::Fx(set) => b.encode_fx(&mut enc, &views, set),
+                Item::Shadows(s) => b.encode_shadows(&mut enc, &views, [W, H], s),
+                _ => b.encode(&mut enc, &views, &[item]),
+            }
+            q.submit([enc.finish()]);
+        }
+        assert!(b.stats.skipped.is_empty(), "{:?}", b.stats.skipped);
+        read(&dev, &q, &t.color)
+    };
+    let mut r = sor_native_rhi::vk::VkNative::new(sh.ctx.clone(), dev.clone()).expect("native vk");
+    r.upload_mesh(MeshKey { addr: 0x10_0000, generation: 0 }, &model_mesh());
+    r.upload_mesh(BIG, &big_mesh());
+    r.upload_stage_mesh(MeshKey { addr: 0x20_0000, generation: 0 }, &stage_mesh());
+    r.upload_texture(TEX, 8, 8, &checker());
+    // Twice, the second into a fresh target: the masks are reused (sampled
+    // on entry instead of undefined).
+    for round in 0..2 {
+        let t = target(&dev, &q);
+        let mut enc = dev.create_command_encoder(&Default::default());
+        pass(&mut enc, &t.cv, &t.dv, false);
+        let vt = sor_native_rhi::vk::VkTarget { color: &t.color, color_view: &t.cv, depth: Some((&t.depth, &t.dv)), t: rhi_target() };
+        let refs: Vec<&Item> = items.iter().collect();
+        let cb = r.encode(&vt, &refs).expect("recorded");
+        if let Some(i) = q.submit([enc.finish(), cb]) {
+            r.submitted(&i);
+        }
+        assert!(r.prep.stats.skipped.is_empty(), "{:?}", r.prep.stats.skipped);
+        let got = read(&dev, &q, &t.color);
+        compare(&want, &got, &format!("Vulkan with shadows, round {round}"));
+        r.end_frame();
+    }
+    drop(r);
+}
+
+/// A post-chain pass (`post.wgsl` `fs_up`: linear-clamp taps of a
+/// texture, added onto the target) inside a viewport, drawn by wgpu and
+/// by D3D12 after the same hand-over (the target cleared, the bind group
+/// set), must match to the bit.
+#[cfg(windows)]
+#[test]
+fn d3d12_post_pass_like_wgpu() {
+    use sor_native_rhi::fs::{FsBinding, FsPass, FsShader, POST_WGSL};
+    let Some(a) = adapter(wgpu::Backends::DX12) else {
+        eprintln!("no D3D12 adapter: skipped");
+        return;
+    };
+    let sh = match rhi_dx12::shared::open_shared(&a, &desc(&a)) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("rhi-dx12: {e}: skipped");
+            return;
+        }
+    };
+    let (dev, q) = (sh.device.clone(), sh.queue.clone());
+    let tex = |w: u32, h: u32, format, usage| {
+        dev.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        })
+    };
+    // Source: a 24x16 colour ramp (upsampled into the viewport).
+    let (sw, shh) = (24u32, 16u32);
+    let src = tex(sw, shh, wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST);
+    let px: Vec<u8> = (0..sw * shh).flat_map(|i| [(i * 7 % 256) as u8, (i * 13 % 256) as u8, (i * 29 % 256) as u8, 255]).collect();
+    q.write_texture(
+        src.as_image_copy(),
+        &px,
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(sw * 4), rows_per_image: Some(shh) },
+        wgpu::Extent3d { width: sw, height: shh, depth_or_array_layers: 1 },
+    );
+    let black = tex(1, 1, wgpu::TextureFormat::Rgba16Float, wgpu::TextureUsages::TEXTURE_BINDING);
+    let src_v = src.create_view(&Default::default());
+    let black_v = black.create_view(&Default::default());
+    let mut u = [0f32; 12];
+    u[..4].copy_from_slice(&[sw as f32, shh as f32, 1.0 / sw as f32, 1.0 / shh as f32]);
+    let ub: &[u8] = bytemuck::cast_slice(&u);
+    let ubuf = dev.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: ub.len() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    q.write_buffer(&ubuf, 0, ub);
+    let sampler = dev.create_sampler(&wgpu::SamplerDescriptor {
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        ..Default::default()
+    });
+    let frag = wgpu::ShaderStages::FRAGMENT;
+    let texb = |binding| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: frag,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    };
+    let bgl = dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: None,
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX | frag,
+                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                count: None,
+            },
+            texb(1),
+            wgpu::BindGroupLayoutEntry { binding: 2, visibility: frag, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
+            texb(3),
+            texb(4),
+        ],
+    });
+    let bind = dev.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &bgl,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&src_v) },
+            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&sampler) },
+            wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&black_v) },
+            wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&black_v) },
+        ],
+    });
+    let module = dev.create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Wgsl(POST_WGSL.into()) });
+    let layout = dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&bgl)], immediate_size: 0 });
+    let add = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add };
+    let pipe = dev.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: None,
+        layout: Some(&layout),
+        vertex: wgpu::VertexState { module: &module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+        fragment: Some(wgpu::FragmentState {
+            module: &module,
+            entry_point: Some("fs_up"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: wgpu::TextureFormat::Rgba16Float,
+                blend: Some(wgpu::BlendState { color: add, alpha: wgpu::BlendComponent::REPLACE }),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        primitive: Default::default(),
+        depth_stencil: None,
+        multisample: Default::default(),
+        multiview_mask: None,
+        cache: None,
+    });
+    let vp = [8.0f32, 4.0, 64.0, 48.0];
+    let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC;
+    let fmt = wgpu::TextureFormat::Rgba16Float;
+    let (want_t, got_t) = (tex(W, H, fmt, usage), tex(W, H, fmt, usage));
+    let (want_v, got_v) = (want_t.create_view(&Default::default()), got_t.create_view(&Default::default()));
+    let begin = |enc: &mut wgpu::CommandEncoder, v: &wgpu::TextureView, f: &dyn Fn(&mut wgpu::RenderPass)| {
+        let mut p = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: None,
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: v,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.25, g: 0.5, b: 0.125, a: 1.0 }), store: wgpu::StoreOp::Store },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        p.set_bind_group(0, &bind, &[]);
+        f(&mut p);
+    };
+    // wgpu.
+    let mut enc = dev.create_command_encoder(&Default::default());
+    begin(&mut enc, &want_v, &|p| {
+        p.set_pipeline(&pipe);
+        p.set_viewport(vp[0], vp[1], vp[2], vp[3], 0.0, 1.0);
+        p.draw(0..3, 0..1);
+    });
+    q.submit([enc.finish()]);
+    let want = read(&dev, &q, &want_t);
+    // D3D12, after the hand-over (cleared, bind group set).
+    let mut r = sor_native_rhi::dx12::Dx12Native::new(sh.ctx.clone(), dev.clone()).expect("native dx12");
+    assert!(r.fs_supported(fmt));
+    for round in 0..2 {
+        let mut enc = dev.create_command_encoder(&Default::default());
+        begin(&mut enc, &got_v, &|_| {});
+        q.submit([enc.finish()]);
+        let fp = FsPass {
+            shader: FsShader::Post,
+            entry: "fs_up",
+            blend: Some((wgpu::BlendFactor::One, wgpu::BlendFactor::One, wgpu::BlendOperation::Add)),
+            format: fmt,
+            dst: &got_v,
+            size: [W, H],
+            viewport: Some(vp),
+            uniforms: ub,
+            bindings: vec![(1, FsBinding::Texture(&src_v)), (2, FsBinding::LinearClamp), (3, FsBinding::Texture(&black_v)), (4, FsBinding::Texture(&black_v))],
+        };
+        assert!(r.encode_fs(&fp), "round {round}: not drawn");
+        sh.ctx.wait_idle().expect("idle");
+        sh.ctx.check_validation().expect("D3D12 debug layer");
+        let got = read(&dev, &q, &got_t);
+        compare(&want, &got, "D3D12 post pass");
+        r.end_frame();
+    }
+    assert_eq!(r.prep.stats.fs_passes, 2);
+    for _ in 0..4 {
+        r.end_frame();
+    }
+    drop(r);
+}

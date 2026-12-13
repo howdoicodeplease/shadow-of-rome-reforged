@@ -1,0 +1,17 @@
+[package]
+name = "sor-vu1"
+description = "Native VU1 stage: runs VIF1 packets (unpack, double buffering, MSCAL/MSCNT) and replaces the game's VU1 microprograms with Rust ports that emit the same GIF packets. No GPU code, no game data."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+sor-ps2.workspace = true
+
+[dev-dependencies]
+vu1-dis = { path = "../../tools/vu1-dis" }
+
+[lints]
+workspace = true

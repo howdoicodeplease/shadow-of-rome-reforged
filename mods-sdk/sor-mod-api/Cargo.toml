@@ -1,0 +1,10 @@
+[package]
+name = "sor-mod-api"
+description = "Bindings for Shadow of Rome: Reforged script mods (WebAssembly)."
+version = "1.0.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lib]
+path = "src/lib.rs"

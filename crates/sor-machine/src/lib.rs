@@ -1,0 +1,2083 @@
+//! The boot runtime: joins the ported game code (`sor-sim`) and the Sony
+//! library replacements (`sor-platform`) into one running console.
+//!
+//! * [`Machine`] is the whole guest: RAM, scratchpad, frame regions and the
+//!   platform. Exactly one host thread holds it at a time.
+//! * Every guest thread (the ELF's main thread and each `CreateThread`) runs
+//!   on its own host thread, because translated code keeps its call stack
+//!   on the host stack. When the kernel model says another thread runs, the
+//!   machine is handed over a channel and the old host thread blocks: only
+//!   one guest thread ever runs, in the order the kernel decides, so the run
+//!   is deterministic.
+//! * When every guest thread waits, the machine goes back to the host loop,
+//!   which moves time one VBlank ([`Boot::frame`]), collects GS packets and
+//!   hands the machine back.
+//!
+//! Calls are routed by retail address: a ported function from
+//! `sor_sim::gen::REGISTRY`, else a platform entry, else the call is
+//! reported as unported (see [`Report`]).
+
+#![forbid(unsafe_code)]
+
+pub mod ctors;
+pub mod delta;
+pub mod debug;
+pub mod fxforce;
+pub mod difficulty;
+pub mod disc;
+pub mod haptics;
+pub mod hooks;
+pub mod import;
+pub mod iop;
+pub mod mem;
+pub mod native;
+pub mod pcboot;
+pub mod pcsave;
+pub mod pctext;
+pub mod pcterms;
+pub mod savedir;
+pub mod snap;
+pub mod screen_fx;
+pub mod wide_cull;
+pub mod writers;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::panic::{self, AssertUnwindSafe};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use sor_platform::cdvd::Disc;
+use sor_platform::kernel::{ThreadStatus, MAIN_THREAD};
+use sor_platform::mpeg;
+use sor_platform::platform::{self, Event};
+use sor_platform::Platform;
+use sor_ps2::Ps2F32;
+use sor_sim::gen::GenFn;
+use sor_sim::guest::Guest;
+
+pub use mem::Ram;
+use mem::{classify, Region, FRAMES_BASE, FRAMES_END, FRAME_REGION};
+
+/// `$gp` the retail crt0 sets (0x100198: `lui a0,0x4c; addiu a0,a0,-0x7590`).
+pub const GAME_GP: u32 = 0x004b_8a70;
+/// `main` (0x133670), what crt0 calls after its setup.
+pub const MAIN: u32 = 0x0013_3670;
+/// crt0 passes `main(*(int*)0x4b2080, (char**)0x4b2084)`.
+pub const ARGC_ADDR: u32 = 0x004b_2080;
+
+/// `classMESSAGE::set(...)`, which opens a message box.
+const MESSAGE_SET: u32 = 0x0021_8760;
+/// `classSAVELOAD` fields: the error flag and the message timer.
+const SAVELOAD_ERR_PROC_FLAG: u32 = 0xa;
+const SAVELOAD_MSG_TIMER: u32 = 0x16;
+
+/// Host stack for each guest thread: translated frames are large.
+const HOST_STACK: usize = 256 * 1024 * 1024;
+
+/// What the run has met that the port does not cover yet.
+#[derive(Debug, Default, Clone)]
+pub struct Report {
+    /// Calls to addresses that are neither ported nor platform entries:
+    /// address -> times called.
+    pub unported: BTreeMap<u32, u64>,
+    /// Ported functions on the boot path that `PORT_STATUS.md` does not
+    /// list as verified: address -> (name, status).
+    pub unverified: BTreeMap<u32, (String, String)>,
+    /// Platform stubs called: address -> times.
+    pub stubs: BTreeMap<u32, u64>,
+    /// Guest calls made, in total.
+    pub calls: u64,
+    /// Distinct functions run.
+    pub seen: BTreeSet<u32>,
+    /// Bit per code word already in `seen` (a cheap check before the set,
+    /// which every guest call would otherwise walk).
+    pub seen_bits: Vec<u64>,
+}
+
+impl Report {
+    /// Adds `addr` to `seen`; true the first time.
+    #[inline]
+    pub fn first_call(&mut self, addr: u32) -> bool {
+        let i = (addr >> 2) as usize;
+        if let Some(w) = self.seen_bits.get(i / 64) {
+            if w & (1 << (i % 64)) != 0 {
+                return false;
+            }
+        }
+        let new = self.seen.insert(addr);
+        if let Some(w) = self.seen_bits.get_mut(i / 64) {
+            *w |= 1 << (i % 64);
+        }
+        new
+    }
+}
+
+/// The whole guest.
+pub struct Machine {
+    pub ram: Ram,
+    pub plat: Platform,
+    pub report: Report,
+    /// `printf` lines not yet taken by the host.
+    pub log: Vec<String>,
+    /// Verbose call trace (first-call of each function) when set.
+    pub trace_first_calls: bool,
+    /// EE timer counters `T0..T3_COUNT` (0x10000000 + 0x800 * n).
+    pub timers: [u32; 4],
+    /// Menu cursor probe for mouse menus (host input layer).
+    pub menu: MenuProbe,
+    /// PC option, set by the host for a tick: skip the running in-engine
+    /// cutscene even where the game would not allow it (see
+    /// [`EV_SCHEDULER_MAIN`]).
+    pub skip_event: bool,
+    /// Native mouse look for the coming tick (see [`CamMouse`]); `None`
+    /// leaves the camera to the pad.
+    pub cam_mouse: Option<CamMouse>,
+    /// PC orbit camera (see [`OrbitIn`]): `Some` replaces the game's
+    /// follow camera with a free orbit around the player; the host sets
+    /// this tick's turn in it. `None` keeps the original camera.
+    pub orbit: Option<OrbitIn>,
+    /// The orbit's own state while it has the camera.
+    pub orbit_state: Option<OrbitState>,
+    /// Host request: record the player's lock-on target each frame into
+    /// [`Machine::lock_out`] (marker, lock-on toggle). Reads only.
+    pub lock_watch: bool,
+    /// The player's lock-on target as of the last camera frame.
+    pub lock_out: Option<LockOut>,
+    /// PC lock-on toggle: R1 is latched for the game but not held by the
+    /// player this tick. The crowd meter then still drains (see
+    /// [`AUDIENCE_MOVE`]), as it would for a player not holding R1.
+    pub crowd_r1_latched: bool,
+    /// The orbit camera at its last two game frames (previous, latest),
+    /// for the renderer to blend between at display rate. Cleared when
+    /// the orbit hands back.
+    pub cam_ticks: [Option<CameraTick>; 2],
+    cam_tick_no: u64,
+    /// A movie-seen bit set for a PC movie skip, put back when the movie
+    /// task ends: (word address, bit).
+    movie_forced: Option<(u32, u32)>,
+    /// Skip the console-only boot screens (see [`pcboot`]).
+    pub pc_boot: Option<pcboot::PcBoot>,
+    /// The save screens' memory-card messages speak of the save folder
+    /// (see [`pctext`]); on whenever the card is a save folder.
+    pub pc_text: bool,
+    /// What the messages' controller words mean on the PC while keyboard
+    /// and mouse are in use (see [`pcterms`]); `None` keeps the game's.
+    pub pc_terms: Option<pcterms::Terms>,
+    pc_terms_state: pcterms::State,
+    /// Inside a save step whose messages are hidden (the PC boot's card
+    /// check, [`pcsave`]).
+    quiet_messages: bool,
+    /// Inside the PC boot's card check (`SAVELOAD_BOOT`); no snapshots then.
+    in_boot_check: bool,
+    /// The difficulty feature chose a level that is written again at the
+    /// next `classSAVEDATA::reset` (see [`difficulty`]); no snapshots then,
+    /// since the hook's state is not in them.
+    pub difficulty_unsettled: bool,
+    /// PC saving: the playthrough's save file (see [`pcsave`]).
+    pub pc_save: pcsave::PcSave,
+    /// Call hooks (mods, engine features), see [`hooks`]. `None`: none.
+    pub hooks: Option<Box<hooks::Hooks>>,
+    /// Native renderer capture (see [`native`]); `None` unless `SOR_NATIVE`
+    /// turns a system on.
+    pub native: Option<native::Capture>,
+    /// Who wrote each line of guest memory (see [`writers`]); `None`
+    /// unless a tool or `SOR_WRITERS` turns it on.
+    pub writers: Option<Box<writers::Writers>>,
+}
+
+
+/// `classPAD::input_data` (0x12c830): the shared helper every menu calls
+/// each frame to step its cursor. The host watches it to learn which menu
+/// is up and where its cursor is, and can set the cursor from the mouse.
+pub const MENU_INPUT: u32 = 0x0012_c830;
+
+/// `classEVENT::ev_scheduler_main` (0x2aba00): runs an in-engine cutscene
+/// each frame. It skips the scene when the event-running flag (bit
+/// 0x40000000 of the system word at 0x4ea16c) is set, Start is in the pad
+/// trigger word (bit 8 of 0x4bd2f4) and the scene is not marked
+/// unskippable (bit 0x8000 of `this + 0x284`). For a PC skip the host sets
+/// [`Machine::skip_event`]; around that call all three are made true, and
+/// put back afterwards, so the game runs its own skip (fade out, jump to
+/// the scene's end).
+pub const EV_SCHEDULER_MAIN: u32 = 0x002a_ba00;
+/// `classMOVIE_TASK::task_move` (0x308ca0): plays a whole movie in one call,
+/// fetching each frame with `Cms_MovieGetFrame` (0x30edc0). It reads Start
+/// (bit 8 of the pad repeat word 0x4bd2fc) each frame, but skips only when
+/// the movie's bit in the movie-seen flags (`SYSDATA::mMovie_flag`,
+/// 0x551a44, indexed by the movie number at 0x4be2da) is set, so a first
+/// viewing cannot be skipped. For a PC skip, while
+/// [`Machine::skip_event`] is held the bit is set at each frame fetch, and
+/// put back when `task_move` returns, so the game runs its own skip and
+/// the saved flags are not changed.
+const MOVIE_TASK_MOVE: u32 = 0x0030_8ca0;
+const MOVIE_GET_FRAME: u32 = 0x0030_edc0;
+const MOVIE_NO: u32 = 0x004b_e2da;
+const MOVIE_SEEN: u32 = 0x0055_1a44;
+const SYS_FLAGS: u32 = 0x004e_a16c;
+const PAD_TRG: u32 = 0x004b_d2f4;
+
+/// `classAUDIENCE::move` (0x1fca30, called by `classCOLOSSEUM::move` on the
+/// crowd at 0x4fe920): every 180 frames in which no pad button is held
+/// (`PAD_DATA::On` of pad 1, 0x4bd2ec, is 0) the crowd meter
+/// (`this + 0xc98`) drops by a tenth. The PC lock-on toggle holds the
+/// game's R1 for as long as it is latched, so the meter would never drain
+/// in a fight; while [`Machine::crowd_r1_latched`] is set, the call sees
+/// On without R1 (put back after it), so only buttons the player really
+/// holds stop the drain, as with the original's hold-to-lock.
+pub const AUDIENCE_MOVE: u32 = 0x001f_ca30;
+const PAD_ON: u32 = 0x004b_d2ec;
+/// R1 in the game's pad words.
+const PAD_R1: u32 = 0x0800;
+
+/// `classCAMERA_CTRL::move` (0x269450) reads the right stick each frame
+/// through `classPAD::analog_get` (0x12ceb0) into `mPad_analog_rx/ry`
+/// (+0xec/+0xee), smooths it into `mCam_analog_rx/ry` (+0xf4/+0xf6), and the
+/// camera types turn by `-mCam_analog_rx >> 3` angle units (4096 a turn) a
+/// frame and pitch to an offset set by `mCam_analog_ry`. Native mouse look
+/// writes both fields after the read: the yaw as an exact angle step for
+/// this frame (no smoothing, no full-tilt limit) and the pitch as a held
+/// offset, with the right-stick direction bits in `mPad_key_on` (+0xe0:
+/// 0x1000 up, 0x2000 down, 0x4000 / 0x8000 sideways) that the types test.
+pub const CAM_CTRL_MOVE: u32 = 0x0026_9450;
+pub const PAD_ANALOG_GET: u32 = 0x0012_ceb0;
+
+/// `classCAMERA::set` (0x146f90): with type 0 it aims the camera from
+/// `mPos` (+0x00) at `mTgt` (+0x10), works out `mDir_x/y` (+0x20/+0x22,
+/// which the player's movement is steered by) and builds the view matrix.
+/// `classCAMERA_CTRL::move` calls it once a frame, last. The orbit camera
+/// writes its own position and target just before that call, so the view,
+/// the camera angles and the controls all follow the orbit, and the game's
+/// camera picks up from there again whenever the orbit hands back.
+pub const CAM_SET: u32 = 0x0014_6f90;
+/// `classCAMERA_CTRL::free_move` (0x2677e0): the camera used wherever the
+/// stage gives no camera data. It ends with `classCAMERA::set` type 1
+/// (place the camera from `mDir_x/y` and `mDist` around `mTgt`); the orbit
+/// turns that call into type 0 with its own position and puts `mDist` and
+/// `mType` back after it, so the game's free camera keeps its own state.
+pub const CAM_FREE_MOVE: u32 = 0x0026_77e0;
+/// `GetPlayer`-style lookup: `0x16e300(0x4e69e0, 0, 0)` is the player.
+const GET_PLAYER: u32 = 0x0016_e300;
+const PLAYER_LIST: u32 = 0x004e_69e0;
+/// `classPLAYER::mPos`.
+const PL_POS: u32 = 0x90;
+/// The game's camera options: bit 0 inverts sideways, bit 1 up/down.
+const CAM_INVERT: u32 = 0x0055_140d;
+
+/// One tick's turn for the orbit camera, in radians. `yaw` positive turns
+/// the view right, `pitch` positive tilts it up. The mouse part is exact;
+/// the stick part follows the game's own camera-invert options.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct OrbitIn {
+    pub yaw: f32,
+    pub pitch: f32,
+    pub stick_yaw: f32,
+    pub stick_pitch: f32,
+}
+
+/// The orbit camera: angles around the target (radians; pitch positive
+/// with the camera below the target, looking up), distance and the
+/// smoothed target point.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct OrbitState {
+    pub yaw: f32,
+    pub pitch: f32,
+    pub dist: f32,
+    pub tgt: [f32; 3],
+    pub lift: f32,
+    /// Distance actually used this frame: `dist`, or less where a wall or
+    /// the floor stands between the target and the camera.
+    pub reach: f32,
+    /// The player's position last frame, the smoothed run lead (x, z) and
+    /// the extra distance the lock-on framing adds.
+    pub prev: [f32; 3],
+    pub lead: [f32; 2],
+    pub extra: f32,
+    /// The player object and the area (`Global` area number) the orbit
+    /// was started for: a new area, a Continue or a loaded game starts it
+    /// again from the game's own camera, so it never carries the old
+    /// place's view (or its wall distance) into a different room.
+    pub pl: u32,
+    pub area: u16,
+}
+
+/// The camera at one game frame, as the orbit placed it. `fov_y` is
+/// `classCAMERA::mFov` (+0x3c) as the game stores it; `up` is world up.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CameraTick {
+    pub tick: u64,
+    pub pos: [f32; 3],
+    pub target: [f32; 3],
+    pub up: [f32; 3],
+    pub fov_y: f32,
+}
+
+impl Machine {
+    /// The orbit camera's previous and latest game frames, when it has the
+    /// camera and has placed it twice in a row.
+    pub fn camera_ticks(&self) -> Option<[CameraTick; 2]> {
+        match self.cam_ticks {
+            [Some(a), Some(b)] => Some([a, b]),
+            _ => None,
+        }
+    }
+}
+
+/// The player's lock-on target: the object, its position and whether the
+/// lock-on button is held.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LockOut {
+    pub target: u32,
+    pub pos: [f32; 3],
+    pub held: bool,
+}
+
+/// `classPLAYER::mpLockon` (the object the player faces and strikes) and
+/// `mPad_custom.On` (+0x7ec), whose bit 0x10000 is the lock-on button
+/// (R1 in the default layout: `Pl_lockon_ck` holds the lock-on stance on
+/// it).
+const PL_LOCKON: u32 = 0x6d8;
+const PL_PAD_ON: u32 = 0x7ec;
+const PAD_LOCKON: u32 = 0x1_0000;
+/// The game's perspective matrix (`DAT_004d3930`, rows of 4 floats) that
+/// `Vu0_rot_trans_pers_NClip` (0x132d50) projects with.
+const PERS: u32 = 0x004d_3930;
+
+impl Machine {
+    /// Projects a world point with the game's current perspective matrix,
+    /// as `Vu0_rot_trans_pers_NClip` does, to the picture: (0, 0) top left,
+    /// (1, 1) bottom right. `None` behind the camera or off the picture.
+    /// Reads memory only.
+    pub fn project(&mut self, p: [f32; 3]) -> Option<(f32, f32)> {
+        let mut rows = [[0f32; 4]; 4];
+        for (r, row) in rows.iter_mut().enumerate() {
+            let b = self.ram.read_n::<16>(PERS + 16 * r as u32);
+            for (i, v) in row.iter_mut().enumerate() {
+                *v = f32::from_le_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]]);
+            }
+        }
+        let c = |i: usize| rows[0][i] * p[0] + rows[1][i] * p[1] + rows[2][i] * p[2] + rows[3][i];
+        let w = c(3);
+        if !(w > 1e-3) {
+            return None;
+        }
+        // GS coordinates; the picture is 512 x 224 from (0x700, 0x790).
+        let x = (c(0) / w - 1792.0) / 512.0;
+        let y = (c(1) / w - 1936.0) / 224.0;
+        ((0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y)).then_some((x, y))
+    }
+}
+
+/// `Obstruct_check_near(pWork, pos0, pos1, opt_flag, is_pos)` (0x276a20):
+/// tests the segment against the stage's walls and floors (`opt_flag` 3,
+/// no objects) and stores the hit nearest `pos1` in `is_pos`; nonzero on a
+/// hit.
+const OBSTRUCT_CHECK_NEAR: u32 = 0x0027_6a20;
+/// How far in front of a wall the orbit camera stops, and the closest it
+/// comes to the target.
+const ORBIT_WALL_GAP: f32 = 25.0;
+/// `Global`'s current area number (`classSAVEDATA::set_next_area` writes
+/// it), and how far the player may move in one frame before the orbit
+/// treats it as a teleport (a door, a respawn) and starts again.
+const ORBIT_AREA_NO: u32 = 0x004b_e2e8;
+const ORBIT_TELEPORT: f32 = 400.0;
+const ORBIT_MIN_REACH: f32 = 40.0;
+
+/// Lowest and highest the orbit tilts (radians): 65 degrees down onto the
+/// player, 25 degrees up from below.
+const ORBIT_PITCH_DOWN: f32 = -1.13;
+const ORBIT_PITCH_UP: f32 = 0.44;
+
+/// Mouse look for one tick.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CamMouse {
+    /// Yaw step this tick, in angle units (4096 a turn); positive turns right.
+    pub yaw: i32,
+    /// Pitch offset, in right-stick units (-128 up .. 128 down).
+    pub pitch: i16,
+}
+
+/// One `input_data` call: the cursor a menu has after this frame's step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MenuCall {
+    /// The function that called `input_data` and its first argument
+    /// (`this` for a member function).
+    pub caller: u32,
+    pub caller_this: u32,
+    pub cursor: i32,
+    pub min: i32,
+    pub max: i32,
+}
+
+/// Host side of the menu probe.
+#[derive(Debug, Default, Clone)]
+pub struct MenuProbe {
+    /// The last call this frame; the host clears it before each frame.
+    pub seen: Option<MenuCall>,
+    /// A cursor the host wants, applied to the next matching call
+    /// (same caller and range) in place of its result, then cleared.
+    pub set: Option<MenuCall>,
+    /// Functions to watch (menus that step their cursor only on a key
+    /// press): each call is noted in `calls` with its first argument.
+    pub watch: Vec<u32>,
+    /// Calls to `watch`ed functions this frame: (address, first argument).
+    pub calls: Vec<(u32, u32)>,
+}
+
+/// Timer `n` whose COUNT register is at `addr`.
+fn timer_of(addr: u32) -> Option<usize> {
+    match addr {
+        0x1000_0000 | 0x1000_0800 | 0x1000_1000 | 0x1000_1800 => Some(((addr >> 11) & 3) as usize),
+        _ => None,
+    }
+}
+
+impl Machine {
+    /// Sets what the messages' controller words say (see [`pcterms`]) and
+    /// rewrites the loaded messages to match; `None` puts the game's back.
+    pub fn set_pc_terms(&mut self, terms: Option<pcterms::Terms>) {
+        if self.pc_terms != terms {
+            self.pc_terms = terms;
+            pcterms::apply(self, None);
+        }
+    }
+
+    pub fn new() -> Self {
+        Machine {
+            ram: Ram::new(),
+            plat: Platform::new(GAME_GP),
+            report: Report { seen_bits: vec![0; (0x0080_0000 >> 2) / 64], ..Report::default() },
+            log: Vec::new(),
+            trace_first_calls: false,
+            pc_boot: None,
+            pc_text: false,
+            pc_terms: None,
+            pc_terms_state: Default::default(),
+            quiet_messages: false,
+            in_boot_check: false,
+            difficulty_unsettled: false,
+            pc_save: Default::default(),
+            timers: [0; 4],
+            menu: MenuProbe::default(),
+            skip_event: false,
+            movie_forced: None,
+            cam_mouse: None,
+            orbit: None,
+            orbit_state: None,
+            lock_watch: false,
+            lock_out: None,
+            crowd_r1_latched: false,
+            cam_ticks: [None; 2],
+            cam_tick_no: 0,
+            hooks: None,
+            native: None,
+            writers: None,
+        }
+    }
+}
+
+impl Default for Machine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Port status, from `PORT_STATUS.md`, keyed by address: (name, result).
+pub type StatusTable = HashMap<u32, (String, String)>;
+
+/// Reads the "Registered ports" table of `PORT_STATUS.md`.
+pub fn parse_port_status(text: &str) -> StatusTable {
+    let mut t = HashMap::new();
+    for line in text.lines() {
+        let cols: Vec<&str> = line.split('|').map(str::trim).collect();
+        if cols.len() < 10 {
+            continue;
+        }
+        let Some(a) = cols[1].trim_matches('`').strip_prefix("0x") else {
+            continue;
+        };
+        let Ok(addr) = u32::from_str_radix(a, 16) else {
+            continue;
+        };
+        let result = cols[cols.len() - 2].to_string();
+        t.insert(addr, (cols[2].to_string(), result));
+    }
+    t
+}
+
+fn registry() -> &'static HashMap<u32, GenFn> {
+    static R: OnceLock<HashMap<u32, GenFn>> = OnceLock::new();
+    R.get_or_init(|| {
+        let mut m = HashMap::new();
+        // Reviewed ports come first in REGISTRY and win at the same address.
+        for p in sor_sim::gen::REGISTRY.iter().chain(pending()) {
+            m.entry(p.addr).or_insert(p.run);
+        }
+        m
+    })
+}
+
+/// Ports written but not yet comparable on the oracle (`PENDING` lists).
+/// The boot runs them and reports them as unverified.
+fn pending() -> impl Iterator<Item = &'static sor_sim::gen::GenPort> {
+    use sor_sim::ports::{leaf4, system};
+    system::PENDING
+        .iter()
+        .chain(sor_sim::sdk::LIBRARY)
+        .chain(leaf4::part2::PENDING)
+        .chain(leaf4::dispatch::PENDING)
+}
+
+/// Name of a ported function, for logs.
+pub fn port_name(addr: u32) -> Option<&'static str> {
+    static N: OnceLock<HashMap<u32, &'static str>> = OnceLock::new();
+    N.get_or_init(|| {
+        let mut m = HashMap::new();
+        for p in sor_sim::gen::REGISTRY.iter().chain(pending()) {
+            m.entry(p.addr).or_insert(p.name);
+        }
+        m
+    })
+    .get(&addr)
+    .copied()
+}
+
+/// A guest address with its name, for logs.
+pub fn describe(addr: u32) -> String {
+    if let Some(e) = platform::entry(addr) {
+        format!("{addr:#x} {}", e.name)
+    } else if let Some(n) = port_name(addr) {
+        format!("{addr:#x} {n}")
+    } else {
+        format!("{addr:#x}")
+    }
+}
+
+enum Msg {
+    Run(Box<Machine>),
+    Die,
+}
+
+/// What the host loop hears back.
+enum HostMsg {
+    /// Every guest thread waits: time must move.
+    Idle(Box<Machine>),
+    /// The running thread spins on memory only an interrupt can change
+    /// (`while (flag == 0) {}`): the frame ends, and it resumes after the
+    /// next VBlank's handlers.
+    Spin(Box<Machine>),
+    /// The game called `Exit`, or main returned.
+    Exited(Box<Machine>, i32),
+    /// A guest thread panicked.
+    Crash(Option<Box<Machine>>, String),
+}
+
+/// Unwinding payload that ends a host thread whose guest thread was
+/// restarted (or whose run was replaced by a snapshot load).
+struct Killed;
+
+/// Keeps the panic hook quiet about [`Killed`] unwinds, which are how old
+/// host threads end, not errors.
+fn quiet_killed_threads() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let prev = panic::take_hook();
+        panic::set_hook(Box::new(move |info| {
+            if info.payload().downcast_ref::<Killed>().is_none() {
+                prev(info);
+            }
+        }));
+    });
+}
+
+struct Sched {
+    /// Host thread for each guest thread id: (start generation, sender).
+    threads: Mutex<HashMap<i32, (u32, Sender<Msg>)>>,
+    host: Sender<HostMsg>,
+    status: StatusTable,
+    /// Return 0 from unported calls instead of stopping.
+    lenient: bool,
+    /// Where each guest thread is parked (for snapshots), by thread id.
+    parked: Mutex<HashMap<i32, snap::Parked>>,
+}
+
+thread_local! {
+    /// Guest call stack of this host thread, for crash reports.
+    static STACK: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// First integer argument of each call on `STACK`.
+    static ARG0: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Every argument of each call on `STACK` (snapshots rebuild a parked
+    /// thread's calls with them).
+    static ARGS: std::cell::RefCell<Vec<snap::Args>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn guest_backtrace() -> String {
+    STACK.with(|s| {
+        s.borrow()
+            .iter()
+            .rev()
+            .take(40)
+            .map(|&a| format!("    {}", describe(a)))
+            .collect::<Vec<_>>()
+            .join("\n")
+    })
+}
+
+/// Top of a guest thread's frame region (thread 0 is the host loop).
+fn frame_top(tid: i32) -> u32 {
+    let top = FRAMES_BASE + (tid as u32 + 1) * FRAME_REGION - 0x1_0000;
+    assert!(top < FRAMES_END, "guest thread {tid}: no frame region left");
+    top
+}
+const FRAME_BANDS: u32 = FRAME_REGION / 0x1_0000;
+
+/// One host thread's view of the machine: the [`Guest`] ported code runs on.
+struct Ctx {
+    m: Option<Box<Machine>>,
+    tid: i32,
+    rx: Option<Receiver<Msg>>,
+    sched: Arc<Sched>,
+    /// Interrupt handlers running on this host thread.
+    in_handler: u32,
+    /// Loads since this thread last stored or called anything.
+    quiet_reads: u32,
+    /// Address of the previous load when it was a plain one (0 otherwise),
+    /// to see the main loop's VSync wait (see [`SYS_VSYNC_FLAG`]).
+    last_read: u32,
+    /// Start generation of the guest thread this host thread runs.
+    gen: u32,
+    /// What this thread is doing when it next waits for its turn.
+    park: snap::Park,
+    /// While rebuilding from a snapshot: the chain and the next level.
+    resume: Option<(Arc<snap::Parked>, usize)>,
+}
+
+/// Loads with no store or call in between after which a thread counts as
+/// spinning on an interrupt-set flag. Far above any real read-only loop
+/// on the boot path; low enough to cost well under a millisecond.
+const SPIN_READS: u32 = 200_000;
+
+/// `classSYSTEM::m0` (the system object at 0x4ea140): the VBlank handler
+/// sets it and `classSYSTEM::main_loop` waits on it with
+/// `while (m0 == 0) {}`, nothing else reads it. Two loads of it in a row
+/// with no store between mean that loop is spinning, and it would read
+/// the same 0 until [`SPIN_READS`] parks it: parking at once gives the
+/// same result without the ~200,000 loads (about a tenth of a gameplay
+/// tick).
+const SYS_VSYNC_FLAG: u32 = 0x004e_a140;
+
+impl Ctx {
+    #[inline]
+    fn m(&mut self) -> &mut Machine {
+        self.m.as_mut().expect("machine held by the running guest thread")
+    }
+
+    /// Blocks until this thread is given the machine again.
+    fn wait_turn(&mut self) {
+        if self.tid != 0 {
+            let frames = STACK.with(|s| s.borrow().clone());
+            let args = ARGS.with(|a| a.borrow().clone());
+            let p = snap::Parked { gen: self.gen, frames, args, park: self.park };
+            self.sched.parked.lock().expect("parked").insert(self.tid, p);
+        }
+        let rx = self.rx.as_ref().expect("guest thread has a receiver");
+        match rx.recv() {
+            Ok(Msg::Run(m)) => self.m = Some(m),
+            Ok(Msg::Die) | Err(_) => {
+                let mut p = self.sched.parked.lock().expect("parked");
+                if p.get(&self.tid).is_some_and(|e| e.gen == self.gen) {
+                    p.remove(&self.tid);
+                }
+                drop(p);
+                panic::panic_any(Killed)
+            }
+        }
+    }
+
+    /// Hands the machine to guest thread `tid`, starting a host thread for
+    /// it if this is a new start.
+    fn send_to(&mut self, tid: i32) {
+        let m = self.m.take().expect("machine held");
+        hand_to(&self.sched, m, tid);
+    }
+
+    /// Runs queued interrupt handlers (VSync callbacks, alarms).
+    fn run_handlers(&mut self) {
+        while let Some(h) = self.m().plat.kernel.take_handler() {
+            self.m().plat.kernel.enter_interrupt();
+            self.in_handler += 1;
+            let args: Vec<u64> = h.args.iter().map(|&a| a as i32 as i64 as u64).collect();
+            self.call(h.addr, &args, &[]);
+            self.in_handler -= 1;
+            self.m().plat.kernel.leave_interrupt();
+        }
+    }
+
+    /// After a kernel call: runs handlers, then lets whichever thread the
+    /// kernel picked run, and returns once this thread runs again.
+    fn settle(&mut self) {
+        if self.in_handler > 0 {
+            return;
+        }
+        loop {
+            self.run_handlers();
+            let tid = self.tid;
+            let k = &self.m().plat.kernel;
+            if k.idle() {
+                let m = self.m.take().expect("machine held");
+                let _ = self.sched.host.send(HostMsg::Idle(m));
+                self.wait_turn();
+                continue;
+            }
+            let cur = k.running();
+            let mine = cur == tid
+                && k.thread(cur)
+                    .is_some_and(|t| t.status == ThreadStatus::Running);
+            if mine {
+                return;
+            }
+            self.send_to(cur);
+            self.wait_turn();
+        }
+    }
+
+    fn check_exit(&mut self) {
+        if let Some(Event::Exit(code)) = self.m().plat.event {
+            let m = self.m.take().expect("machine held");
+            let _ = self.sched.host.send(HostMsg::Exited(m, code));
+            panic::panic_any(Killed);
+        }
+    }
+}
+
+/// Gives the machine to guest thread `tid` (host thread started on demand).
+fn hand_to(sched: &Arc<Sched>, m: Box<Machine>, tid: i32) {
+    let t = m
+        .plat
+        .kernel
+        .thread(tid)
+        .expect("scheduled thread exists");
+    let (gen, entry, arg) = (t.generation, t.param.entry, t.arg);
+    let mut threads = sched.threads.lock().expect("thread table");
+    let fresh = match threads.get(&tid) {
+        Some((g, _)) => *g != gen,
+        None => true,
+    };
+    if fresh {
+        if let Some((_, old)) = threads.remove(&tid) {
+            let _ = old.send(Msg::Die);
+        }
+        let (tx, rx) = channel();
+        let s = Arc::clone(sched);
+        std::thread::Builder::new()
+            .name(format!("guest-{tid}"))
+            .stack_size(HOST_STACK)
+            .spawn(move || guest_thread(s, tid, gen, rx, Start::Entry(entry, arg)))
+            .expect("spawn guest thread");
+        threads.insert(tid, (gen, tx));
+    }
+    let tx = threads.get(&tid).expect("inserted").1.clone();
+    drop(threads);
+    let _ = tx.send(Msg::Run(m));
+}
+
+/// How a guest thread's host thread begins.
+pub(crate) enum Start {
+    /// At the thread's entry (`main` for the main thread).
+    Entry(u32, u32),
+    /// Rebuilt from a snapshot where it was parked.
+    Resume(Arc<snap::Parked>),
+}
+
+/// Body of a guest thread's host thread.
+fn guest_thread(sched: Arc<Sched>, tid: i32, gen: u32, rx: Receiver<Msg>, start: Start) {
+    sor_sim::rt::set_frame_region(frame_top(tid), FRAME_BANDS);
+    sor_sim::rt::set_loop_budget(u64::MAX);
+    let mut ctx = Ctx {
+        m: None,
+        tid,
+        rx: Some(rx),
+        sched: Arc::clone(&sched),
+        in_handler: 0,
+        quiet_reads: 0,
+        last_read: 0,
+        gen,
+        park: snap::Park::Fresh,
+        resume: None,
+    };
+    let r = panic::catch_unwind(AssertUnwindSafe(|| {
+        ctx.wait_turn();
+        ctx.park = snap::Park::Other;
+        let (entry, arg) = match start {
+            Start::Entry(entry, arg) => (entry, arg),
+            Start::Resume(p) => {
+                // Parked in `settle` (a kernel call or a spin wait): what
+                // follows the wait there is another `settle`.
+                ctx.settle();
+                ctx.resume = Some((p, 0));
+                ctx.resume_level();
+                ctx.resume = None;
+                (u32::MAX, 0)
+            }
+        };
+        if tid == MAIN_THREAD {
+            if entry != u32::MAX {
+                // crt0: the ELF is loaded and bss is zero; `_InitSys`-style
+                // kernel setup has no counterpart in the model.
+                let argc = ctx.m().ram.read_n::<4>(ARGC_ADDR);
+                let argc = u32::from_le_bytes(argc);
+                ctx.call(MAIN, &[argc as i32 as i64 as u64, u64::from(ARGC_ADDR + 4)], &[]);
+            }
+            let m = ctx.m.take().expect("machine held");
+            let _ = sched.host.send(HostMsg::Exited(m, 0));
+            return;
+        }
+        if entry != u32::MAX {
+            ctx.call(entry, &[u64::from(arg)], &[]);
+        }
+        // Returning from the entry is ExitThread.
+        ctx.m().plat.kernel.exit_thread();
+        ctx.run_handlers();
+        let m = ctx.m.take().expect("machine held");
+        if m.plat.kernel.idle() {
+            let _ = sched.host.send(HostMsg::Idle(m));
+        } else {
+            let cur = m.plat.kernel.running();
+            hand_to(&sched, m, cur);
+        }
+    }));
+    if let Err(p) = r {
+        if p.downcast_ref::<Killed>().is_some() {
+            return;
+        }
+        let msg = p
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
+            .unwrap_or_else(|| "panic".into());
+        let msg = format!("guest thread {tid}: {msg}\nguest call stack:\n{}", guest_backtrace());
+        let _ = sched.host.send(HostMsg::Crash(ctx.m.take(), msg));
+    }
+}
+
+impl Ctx {
+    /// Snapshot resume: runs level `n` of the parked chain (see
+    /// [`sor_sim::resume`]) and returns what its parked call returned.
+    fn resume_level(&mut self) -> (u64, Ps2F32) {
+        let (p, n) = self.resume.clone().expect("resuming");
+        let addr = p.frames[n];
+        let a = p.args[n];
+        let int = &a.int[..a.n_int as usize];
+        let float: Vec<Ps2F32> = a.float[..a.n_float as usize].iter().map(|&b| Ps2F32::from_bits(b)).collect();
+        STACK.with(|s| s.borrow_mut().push(addr));
+        ARG0.with(|s| s.borrow_mut().push(int.first().copied().unwrap_or(0) as u32));
+        ARGS.with(|s| s.borrow_mut().push(a));
+        let last = n + 1 == p.frames.len();
+        let r = match (last, p.park) {
+            // The innermost frame is the kernel call itself: it already
+            // ran, and returns what it returned then.
+            (true, snap::Park::Kernel(v)) => (v, Ps2F32::ZERO),
+            _ => {
+                let callee = if last { sor_sim::resume::SPIN } else { p.frames[n + 1] };
+                let run = sor_sim::resume::lookup(addr, callee).expect("resumable chain");
+                self.resume = Some((Arc::clone(&p), n + 1));
+                run(self, int, &float)
+            }
+        };
+        ARGS.with(|s| s.borrow_mut().pop());
+        ARG0.with(|s| s.borrow_mut().pop());
+        STACK.with(|s| s.borrow_mut().pop());
+        r
+    }
+}
+
+impl Guest for Ctx {
+    fn resume_next(&mut self) -> (u64, Ps2F32) {
+        self.resume_level()
+    }
+    fn read_u8(&mut self, addr: u32) -> u8 {
+        self.read_u64_any(addr, 1) as u8
+    }
+    fn read_u16(&mut self, addr: u32) -> u16 {
+        self.read_u64_any(addr, 2) as u16
+    }
+    fn read_u32(&mut self, addr: u32) -> u32 {
+        self.read_u64_any(addr, 4) as u32
+    }
+    fn read_u64(&mut self, addr: u32) -> u64 {
+        self.read_u64_any(addr, 8)
+    }
+    fn read_u128(&mut self, addr: u32) -> u128 {
+        self.note_read();
+        if let Region::Hw(a) = classify(addr) {
+            let m = self.m();
+            let lo = m.plat.hw_read(a) as u128;
+            let hi = m.plat.hw_read(a + 8) as u128;
+            return lo | hi << 64;
+        }
+        u128::from_le_bytes(self.m().ram.read_n::<16>(addr))
+    }
+    fn write_u8(&mut self, addr: u32, v: u8) {
+        self.write_any(addr, 1, v as u64)
+    }
+    fn write_u16(&mut self, addr: u32, v: u16) {
+        self.write_any(addr, 2, v as u64)
+    }
+    fn write_u32(&mut self, addr: u32, v: u32) {
+        self.write_any(addr, 4, v as u64)
+    }
+    fn write_u64(&mut self, addr: u32, v: u64) {
+        self.write_any(addr, 8, v)
+    }
+    fn write_u128(&mut self, addr: u32, v: u128) {
+        self.quiet_reads = 0;
+        if let Some(c) = self.m().native.as_mut() {
+            c.record(addr, 16);
+        }
+        if self.m().writers.is_some() {
+            self.note_write(addr, 16);
+        }
+        if let Region::Hw(a) = classify(addr) {
+            // FIFO writes (VIF/GIF): two 64-bit halves.
+            let m = self.m();
+            m.plat.hw_write(&mut m.ram, a, v as u64);
+            m.plat.hw_write(&mut m.ram, a + 8, (v >> 64) as u64);
+            return;
+        }
+        self.m().ram.write_n::<16>(addr, v.to_le_bytes())
+    }
+
+    fn call(&mut self, addr: u32, int: &[u64], float: &[Ps2F32]) -> (u64, Ps2F32) {
+        if self
+            .m
+            .as_ref()
+            .and_then(|m| m.hooks.as_ref())
+            .is_some_and(|h| h.wants(addr))
+        {
+            return self.call_hooked(addr, int, float);
+        }
+        self.call_unhooked(addr, int, float)
+    }
+}
+
+impl hooks::HookHost for Ctx {
+    fn take_machine(&mut self) -> Box<Machine> {
+        self.m.take().expect("machine held by the running guest thread")
+    }
+    fn put_machine(&mut self, m: Box<Machine>) {
+        self.m = Some(m);
+    }
+}
+
+impl Ctx {
+    /// A call to a hooked address: the hooks' `before`, the call (unless a
+    /// hook answered it), then their `after` (see [`hooks`]).
+    fn call_hooked(&mut self, addr: u32, int: &[u64], float: &[Ps2F32]) -> (u64, Ps2F32) {
+        let caller = STACK.with(|s| s.borrow().last().copied().unwrap_or(0));
+        let mut c = hooks::Call {
+            addr,
+            caller,
+            int: int.to_vec(),
+            float: float.to_vec(),
+            ret: None,
+        };
+        if let Some(mut h) = self.m().hooks.take() {
+            h.before(&mut hooks::HookCx::new(self), &mut c);
+            self.m().hooks = Some(h);
+        }
+        let r = match c.ret.take() {
+            Some(r) => r,
+            None => self.call_unhooked(addr, &c.int, &c.float),
+        };
+        c.ret = Some(r);
+        if let Some(mut h) = self.m().hooks.take() {
+            h.after(&mut hooks::HookCx::new(self), &mut c);
+            self.m().hooks = Some(h);
+        }
+        c.ret.unwrap_or(r)
+    }
+
+    /// Every game call goes through here (after the hooks, if any).
+    fn call_unhooked(&mut self, addr: u32, int: &[u64], float: &[Ps2F32]) -> (u64, Ps2F32) {
+        self.quiet_reads = 0;
+        STACK.with(|s| s.borrow_mut().push(addr));
+        let arg0 = int.first().copied().unwrap_or(0) as u32;
+        ARG0.with(|s| s.borrow_mut().push(arg0));
+        ARGS.with(|s| s.borrow_mut().push(snap::Args::new(int, float)));
+        {
+            let menu = &mut self.m().menu;
+            if menu.watch.contains(&addr) {
+                menu.calls.push((addr, arg0));
+            }
+        }
+        let skip = if addr == EV_SCHEDULER_MAIN && self.m().skip_event {
+            self.force_skip(arg0)
+        } else {
+            None
+        };
+        if addr == MOVIE_GET_FRAME && self.m().skip_event {
+            self.force_movie_skip();
+        }
+        // Crowd meter under the lock-on toggle: R1 out of the idle check.
+        let crowd_on = if addr == AUDIENCE_MOVE && self.m().crowd_r1_latched {
+            let on = self.read_u32(PAD_ON);
+            if on & PAD_R1 != 0 {
+                self.write_u32(PAD_ON, on & !PAD_R1);
+                Some(on)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        // Orbit camera: (mDist, mType) to put back after a type-1 set.
+        let mut set_restore = None;
+        let mut set_int = Vec::new();
+        let mut lock_after = None;
+        if addr == CAM_SET {
+            let caller = STACK.with(|s| {
+                let v = s.borrow();
+                if v.len() >= 2 { v[v.len() - 2] } else { 0 }
+            });
+            let ty = int.get(1).map(|&t| t as u16).unwrap_or(u16::MAX);
+            let ours = (caller == CAM_CTRL_MOVE && ty == 0) || (caller == CAM_FREE_MOVE && ty == 1);
+            if ours && self.m().lock_watch {
+                lock_after = Some(());
+            }
+            if ours {
+                if self.m().orbit.is_none() {
+                    self.m().orbit_state = None;
+                } else if self.orbit_apply(arg0, ty) && ty == 1 {
+                    set_restore = Some((
+                        self.read_u32(arg0.wrapping_add(0x38)),
+                        self.read_u16(arg0.wrapping_add(0x26)),
+                    ));
+                    set_int = int.to_vec();
+                    set_int[1] = 0;
+                }
+            }
+        }
+        let call_int = if set_restore.is_some() { &set_int[..] } else { int };
+        let hooked = self.native_begin(addr, int);
+        let mut r = self.call_inner(addr, call_int, float);
+        if addr == pctext::SET_DATA {
+            let id = int.get(3).copied().unwrap_or(0) as u32;
+            pcterms::after_set_data(self.m(), arg0, id);
+        }
+        if addr == pctext::SET_DATA && self.m().pc_text {
+            let id = int.get(3).copied().unwrap_or(0) as u32;
+            let n = pctext::after_set_data(self, arg0, id);
+            if n > 0 {
+                self.m().log.push(format!("[saves] {n} memory-card messages now speak of the save folder\n"));
+            }
+        }
+        if hooked {
+            self.native_end(addr);
+        }
+        if let Some((dist, ty)) = set_restore {
+            self.write_u32(arg0.wrapping_add(0x38), dist);
+            self.write_u16(arg0.wrapping_add(0x26), ty);
+        }
+        if lock_after.is_some() {
+            self.lock_record();
+        }
+        if let Some(saved) = skip {
+            self.unforce_skip(arg0, saved);
+        }
+        if let Some(on) = crowd_on {
+            self.write_u32(PAD_ON, on);
+        }
+        if addr == MOVIE_TASK_MOVE {
+            if let Some((word, bit)) = self.m().movie_forced.take() {
+                let v = self.read_u32(word);
+                self.write_u32(word, v & !bit);
+            }
+        }
+        if addr == MENU_INPUT {
+            r.0 = self.menu_probe(int, r.0);
+        }
+        if addr == PAD_ANALOG_GET && self.m().cam_mouse.is_some() {
+            self.mouse_look(int);
+        }
+        ARGS.with(|s| s.borrow_mut().pop());
+        ARG0.with(|s| s.borrow_mut().pop());
+        STACK.with(|s| s.borrow_mut().pop());
+        r
+    }
+}
+
+impl Ctx {
+    /// Native renderer: before a call. True when a capture is running, so
+    /// [`Ctx::native_end`] must see the return.
+    fn native_begin(&mut self, addr: u32, int: &[u64]) -> bool {
+        let Some(c) = self.m().native.as_mut() else { return false };
+        let was = c.recording();
+        c.observe(addr, int);
+        match c.wants_any(addr) {
+            Some((hook, native::Build::Pre(build))) => {
+                // Builders only read; their reads must not count towards the
+                // game's spin detection (that would change its timing).
+                let quiet = self.quiet_reads;
+                let item = build(self, int);
+                self.quiet_reads = quiet;
+                let m = self.m();
+                m.plat.hw.take_dma_writes();
+                if let Some(c) = m.native.as_mut() {
+                    c.begin(hook, item);
+                }
+                true
+            }
+            Some((hook, native::Build::Post(post))) => {
+                let quiet = self.quiet_reads;
+                let peek = native::pre_peek(self, addr);
+                self.quiet_reads = quiet;
+                let m = self.m();
+                m.plat.hw.take_dma_writes();
+                if let Some(c) = m.native.as_mut() {
+                    match peek {
+                        Some(v) => c.begin_post(hook, post, &[int, &[v]].concat()),
+                        None => c.begin_post(hook, post, int),
+                    }
+                }
+                true
+            }
+            None => was,
+        }
+    }
+
+    fn native_end(&mut self, addr: u32) {
+        let m = self.m();
+        let dma = m.plat.hw.take_dma_writes();
+        let Some(c) = m.native.as_mut() else { return };
+        let Some((post, args)) = c.post_due(addr) else {
+            c.end(addr, dma);
+            return;
+        };
+        // Built after the call: its reads see what the call left. They do
+        // not count towards spin detection (see `native_begin`).
+        let seen = c.seen.clone();
+        let quiet = self.quiet_reads;
+        let built = post(self, &args, &seen);
+        let need = match (built.as_ref(), self.m().native.as_mut()) {
+            (Some(b), Some(c)) => c.unsent(&b.meshes),
+            _ => Vec::new(),
+        };
+        if let Some(c) = self.m().native.as_mut() {
+            c.trace_built(addr, &args, built.as_ref(), need.len());
+        }
+        let uploads: Vec<_> = need.iter().map(|s| (s.key, native::load_mesh(self, s))).collect();
+        self.quiet_reads = quiet;
+        if let Some(c) = self.m().native.as_mut() {
+            c.end_built(addr, dma, built, uploads);
+        }
+    }
+
+    /// The PC orbit camera, run just before the game's camera builds its
+    /// view (see [`CAM_SET`]). It hands back to the game's camera (and
+    /// starts again from wherever that leaves the view) during in-engine
+    /// cutscenes. `ty` is the `set` type the game asked for: 0 (from
+    /// `mPos` to `mTgt`) or 1 (`free_move`: from angles and `mDist`).
+    /// True when the orbit placed the camera.
+    ///
+    /// How it moves, as in PC third-person action games:
+    /// - the mouse turns it 1:1 (no smoothing here; the host smooths only
+    ///   the stick);
+    /// - it frames slightly ahead of where the player is running, and
+    ///   follows the player's height more softly than their ground
+    ///   position, so steps and attack hops do not shake the view;
+    /// - it never tilts below the player's feet (the floor would block it);
+    /// - walls pull it in quickly and it eases back out (three rays, so
+    ///   brushing past a corner does not pop);
+    /// - while the lock-on is held it swings round behind the player to
+    ///   face the target, and backs off to keep both in view.
+    fn orbit_apply(&mut self, cam: u32, ty: u16) -> bool {
+        use std::f32::consts::{PI, TAU};
+        let input = self.m().orbit.map(|o| {
+            let inv = self.read_u8(CAM_INVERT);
+            let sx = if inv & 1 != 0 { -o.stick_yaw } else { o.stick_yaw };
+            let sy = if inv & 2 != 0 { -o.stick_pitch } else { o.stick_pitch };
+            (o.yaw + sx, o.pitch + sy)
+        });
+        if let Some(o) = self.m().orbit.as_mut() {
+            *o = OrbitIn::default();
+        }
+        let Some((yaw_in, pitch_in)) = input else { return false };
+        let hand_back = |c: &mut Ctx, why: &str| {
+            c.m().cam_ticks = [None; 2];
+            if c.m().orbit_state.take().is_some() {
+                println!("reforged: orbit camera hands back ({why})");
+            }
+            false
+        };
+        if self.read_u32(SYS_FLAGS) & 0x4000_0000 != 0 {
+            return hand_back(self, "cutscene");
+        }
+        let pl = self.call(GET_PLAYER, &[PLAYER_LIST as u64, 0, 0], &[]).0 as u32;
+        if pl == 0 {
+            return hand_back(self, "no player");
+        }
+        let vec3 = |c: &mut Ctx, a: u32| {
+            [0u32, 4, 8].map(|o| f32::from_bits(c.read_u32(a.wrapping_add(o))))
+        };
+        let pos = vec3(self, cam);
+        let des = vec3(self, cam.wrapping_add(0x10));
+        let plp = vec3(self, pl.wrapping_add(PL_POS));
+        let v = [des[0] - pos[0], des[1] - pos[1], des[2] - pos[2]];
+        let vd = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        // The distance the game wants: `free_move` keeps it in `mDist`.
+        let d = if ty == 1 { f32::from_bits(self.read_u32(cam.wrapping_add(0x38))) } else { vd };
+        if !(d > 1.0) || !d.is_finite() || !(vd > 1.0) || plp.iter().any(|x| !x.is_finite()) {
+            return hand_back(self, "no view");
+        }
+        // Lock-on framing: only while the lock-on button is held (or
+        // latched by the toggle option) and the game has a target.
+        let target = self.read_u32(pl.wrapping_add(PL_LOCKON));
+        let held = self.read_u32(pl.wrapping_add(PL_PAD_ON)) & PAD_LOCKON != 0;
+        let tpos = if target != 0 && held {
+            Some(vec3(self, target.wrapping_add(PL_POS))).filter(|t| t.iter().all(|x| x.is_finite()))
+        } else {
+            None
+        };
+        let lift_now = (des[1] - plp[1]).clamp(60.0, 260.0);
+        let area = self.read_u16(ORBIT_AREA_NO);
+        if let Some(st) = self.m().orbit_state {
+            let jump = ((plp[0] - st.prev[0]).powi(2) + (plp[1] - st.prev[1]).powi(2) + (plp[2] - st.prev[2]).powi(2)).sqrt();
+            if st.pl != pl || st.area != area || !(jump < ORBIT_TELEPORT) {
+                self.m().orbit_state = None;
+                self.m().cam_ticks = [None; 2];
+                println!("reforged: orbit camera starts again (new area or player)");
+            }
+        }
+        if self.m().orbit_state.is_none() {
+            println!("reforged: orbit camera on ({})", if ty == 1 { "free camera" } else { "stage camera" });
+        }
+        let st = self.m().orbit_state.get_or_insert(OrbitState {
+            // pos = tgt - dist * (sin y cos x, sin x, cos y cos x), as the
+            // game's own camera types place it.
+            yaw: v[0].atan2(v[2]),
+            pitch: (v[1] / vd).clamp(-1.0, 1.0).asin(),
+            dist: d,
+            tgt: [plp[0], plp[1] + lift_now, plp[2]],
+            lift: lift_now,
+            reach: d,
+            prev: plp,
+            lead: [0.0; 2],
+            extra: 0.0,
+            pl,
+            area,
+        });
+        let wrap = |a: f32| {
+            let a = (a + PI).rem_euclid(TAU) - PI;
+            if a.is_finite() { a } else { 0.0 }
+        };
+        // Player speed on the ground this frame; a jump of more than a
+        // stride is a teleport, not running.
+        let mut vel = [plp[0] - st.prev[0], plp[2] - st.prev[2]];
+        st.prev = plp;
+        if vel[0].hypot(vel[1]) > 60.0 {
+            vel = [0.0, 0.0];
+        }
+        let mut focus = [plp[0], plp[2]];
+        let mut extra = 0.0;
+        if let Some(t) = tpos {
+            let dx = [t[0] - plp[0], t[2] - plp[2]];
+            let sep = dx[0].hypot(dx[1]);
+            if sep > 1.0 {
+                st.yaw = wrap(st.yaw + wrap(dx[0].atan2(dx[1]) - st.yaw) * 0.12);
+                let k = (0.3f32).min(150.0 / sep);
+                focus = [plp[0] + dx[0] * k, plp[2] + dx[1] * k];
+                extra = (sep * 0.35).min(200.0);
+            }
+            st.lead = [0.0, 0.0];
+        } else {
+            // Turning right lowers the yaw angle.
+            st.yaw = wrap(st.yaw - yaw_in);
+            let lead = [vel[0] * 9.0, vel[1] * 9.0];
+            let len = lead[0].hypot(lead[1]);
+            let k = if len > 70.0 { 70.0 / len } else { 1.0 };
+            st.lead[0] += (lead[0] * k - st.lead[0]) * 0.06;
+            st.lead[1] += (lead[1] * k - st.lead[1]) * 0.06;
+            focus = [plp[0] + st.lead[0], plp[2] + st.lead[1]];
+        }
+        // Distance and height follow the game's own choice, slowly.
+        st.dist += (d - st.dist) * 0.02;
+        st.lift += (lift_now - st.lift) * 0.03;
+        st.extra += (extra - st.extra) * 0.08;
+        let dist = st.dist + st.extra;
+        // Pitch: the mouse or stick turns it; it is held between looking
+        // well down onto the player and level with their feet from below.
+        let floor = ((st.lift - 25.0) / dist).clamp(-1.0, 1.0).asin().min(ORBIT_PITCH_UP);
+        if pitch_in > 0.0 {
+            st.pitch = (st.pitch + pitch_in).min(floor.max(st.pitch));
+        } else if pitch_in < 0.0 {
+            st.pitch = (st.pitch + pitch_in).max(ORBIT_PITCH_DOWN.min(st.pitch));
+        }
+        if st.pitch > floor {
+            st.pitch += (floor - st.pitch) * 0.25;
+        }
+        // Ground position is followed closely, height softly.
+        let goal = [focus[0], plp[1] + st.lift, focus[1]];
+        st.tgt[0] += (goal[0] - st.tgt[0]) * 0.32;
+        st.tgt[2] += (goal[2] - st.tgt[2]) * 0.32;
+        st.tgt[1] += (goal[1] - st.tgt[1]) * 0.12;
+        let (sy, cy) = st.yaw.sin_cos();
+        let (sx, cx) = st.pitch.sin_cos();
+        let t = st.tgt;
+        let reach = st.reach;
+        let back = [sy * cx, sx, cy * cx];
+        let side = [cy * 18.0, 0.0, -sy * 18.0];
+        let at = |r: f32, s: f32| {
+            [
+                t[0] - r * back[0] + s * side[0],
+                t[1] - r * back[1],
+                t[2] - r * back[2] + s * side[2],
+            ]
+        };
+        // Walls: the nearest of three rays (centre and either side) sets
+        // how far out the camera may go.
+        let mut wall: Option<f32> = None;
+        for s in [0.0f32, -1.0, 1.0] {
+            let from = [t[0] + s * side[0], t[1], t[2] + s * side[2]];
+            if let Some(h) = self.orbit_obstruct(pl, at(dist, s), from) {
+                let dh = ((h[0] - from[0]).powi(2) + (h[1] - from[1]).powi(2) + (h[2] - from[2]).powi(2)).sqrt();
+                let w = (dh - ORBIT_WALL_GAP).max(ORBIT_MIN_REACH).min(dist);
+                wall = Some(wall.map_or(w, |o: f32| o.min(w)));
+            }
+        }
+        let limit = wall.unwrap_or(dist);
+        let reach = if limit < reach {
+            // In quickly, and never more than a little behind the wall.
+            (reach + (limit - reach) * 0.6).min(limit + 8.0)
+        } else {
+            reach + (limit - reach) * 0.07
+        };
+        let st = self.m().orbit_state.as_mut().expect("orbit state");
+        st.reach = reach;
+        let p = at(reach, 0.0);
+        let fov_y = f32::from_bits(self.read_u32(cam.wrapping_add(0x3c)));
+        let m = self.m();
+        m.cam_tick_no += 1;
+        let now = CameraTick { tick: m.cam_tick_no, pos: p, target: t, up: [0.0, 1.0, 0.0], fov_y };
+        m.cam_ticks = [m.cam_ticks[1], Some(now)];
+        for i in 0..3u32 {
+            self.write_u32(cam.wrapping_add(4 * i), p[i as usize].to_bits());
+            self.write_u32(cam.wrapping_add(0x10 + 4 * i), t[i as usize].to_bits());
+        }
+        true
+    }
+
+    /// The player's lock-on target for the host (marker, toggle), read
+    /// once a frame after the camera is placed.
+    fn lock_record(&mut self) {
+        let pl = self.call(GET_PLAYER, &[PLAYER_LIST as u64, 0, 0], &[]).0 as u32;
+        // Nothing during in-engine cutscenes (their own cameras and crop).
+        let out = if pl == 0 || self.read_u32(SYS_FLAGS) & 0x4000_0000 != 0 {
+            None
+        } else {
+            let target = self.read_u32(pl.wrapping_add(PL_LOCKON));
+            let held = self.read_u32(pl.wrapping_add(PL_PAD_ON)) & PAD_LOCKON != 0;
+            let feet = [0u32, 4, 8].map(|o| f32::from_bits(self.read_u32(target.wrapping_add(PL_POS + o))));
+            // The hips: the first joint's world matrix (`mModel.mpWmat`,
+            // +0xe0; translation in its last row), which follows the body
+            // down when it falls. Standing height over the feet if the
+            // joints are not there.
+            let wm = if target != 0 { self.read_u32(target.wrapping_add(0xe0)) } else { 0 };
+            let hips = (wm != 0)
+                .then(|| [0x30u32, 0x34, 0x38].map(|o| f32::from_bits(self.read_u32(wm.wrapping_add(o)))))
+                .filter(|h| {
+                    h.iter().all(|x| x.is_finite())
+                        && (h[0] - feet[0]).hypot(h[2] - feet[2]) < 300.0
+                        && (h[1] - feet[1]).abs() < 300.0
+                });
+            let pos = hips.unwrap_or([feet[0], feet[1] + 100.0, feet[2]]);
+            (target != 0 && pos.iter().all(|x| x.is_finite())).then_some(LockOut { target, pos, held })
+        };
+        self.m().lock_out = out;
+    }
+
+    /// The stage's walls and floors between `from` and `to`: the hit
+    /// nearest `to`, if any (see [`OBSTRUCT_CHECK_NEAR`]).
+    fn orbit_obstruct(&mut self, pl: u32, from: [f32; 3], to: [f32; 3]) -> Option<[f32; 3]> {
+        let mut m = sor_sim::rt::Mem::new(self);
+        let fp = m.enter(0x30);
+        for i in 0..3u32 {
+            m.w_f32(fp + 4 * i, Ps2F32::from_bits(from[i as usize].to_bits()));
+            m.w_f32(fp + 0x10 + 4 * i, Ps2F32::from_bits(to[i as usize].to_bits()));
+        }
+        m.w_f32(fp + 0xc, Ps2F32::from_bits(1f32.to_bits()));
+        m.w_f32(fp + 0x1c, Ps2F32::from_bits(1f32.to_bits()));
+        let hit = m
+            .call(
+                OBSTRUCT_CHECK_NEAR,
+                &[pl as u64, (fp as i32) as i64 as u64, ((fp + 0x10) as i32) as i64 as u64, 3, ((fp + 0x20) as i32) as i64 as u64],
+                &[],
+            )
+            .0 as u32
+            != 0;
+        let h = [0u32, 4, 8].map(|o| f32::from_bits(m.r_u32(fp + 0x20 + o)));
+        m.leave(fp);
+        (hit && h.iter().all(|x| x.is_finite())).then_some(h)
+    }
+
+    /// After the camera's right-stick read: puts the mouse look in its place.
+    fn mouse_look(&mut self, int: &[u64]) {
+        let below = |v: &Vec<u32>| if v.len() >= 2 { v[v.len() - 2] } else { 0 };
+        let caller = STACK.with(|s| below(&s.borrow()));
+        let this = ARG0.with(|s| below(&s.borrow()));
+        let Some(cm) = self.m().cam_mouse else { return };
+        // While the orbit has the camera the mouse turns it there; this
+        // is for the frames it hands back to the game's camera.
+        if self.m().orbit_state.is_some() {
+            return;
+        }
+        if caller != CAM_CTRL_MOVE || int.get(3).map(|&a| a as u32) != Some(this.wrapping_add(0xec)) {
+            return;
+        }
+        let rx = (cm.yaw.clamp(-4000, 4000) * 8) as i16;
+        let ry = cm.pitch.clamp(-128, 128);
+        // The game's camera-invert options (0x55140d bit 0 sideways, bit 1
+        // up/down) negate `mPad_analog_*` after this read; the smoothed
+        // `mCam_analog_*` is given the inverted value already, so the
+        // smoothing sees no difference and the step lands exactly.
+        let inv = self.read_u8(0x0055_140d);
+        let crx = if inv & 1 != 0 { rx.wrapping_neg() } else { rx };
+        let cry = if inv & 2 != 0 { ry.wrapping_neg() } else { ry };
+        for (off, v) in [(0xec, rx), (0xf4, crx), (0xee, ry), (0xf6, cry)] {
+            self.write_u16(this.wrapping_add(off), v as u16);
+        }
+        // A sideways bit is always set while the mouse has the camera: with
+        // none, the camera swings itself back behind a running player,
+        // fighting the mouse whenever it rests.
+        let mut key = self.read_u32(this.wrapping_add(0xe0)) & !0xf000;
+        key |= if rx >= 0 { 0x4000 } else { 0x8000 };
+        if ry != 0 {
+            key |= if ry < 0 { 0x1000 } else { 0x2000 };
+        }
+        self.write_u32(this.wrapping_add(0xe0), key);
+    }
+
+    /// Makes the cutscene at `ev` skippable for one call of the scheduler
+    /// (not while it is starting: at `m290 == 0` the scheduler sets other
+    /// state). Returns the saved words.
+    fn force_skip(&mut self, ev: u32) -> Option<(u32, u32, u32)> {
+        if self.read_u8(ev.wrapping_add(0x290)) == 0 {
+            return None;
+        }
+        let saved = (
+            self.read_u32(SYS_FLAGS),
+            self.read_u32(PAD_TRG),
+            self.read_u32(ev.wrapping_add(0x284)),
+        );
+        self.write_u32(SYS_FLAGS, saved.0 | 0x4000_0000);
+        self.write_u32(PAD_TRG, saved.1 | 8);
+        self.write_u32(ev.wrapping_add(0x284), saved.2 & !0x8000);
+        Some(saved)
+    }
+
+    /// Marks the playing movie as seen so its own Start skip works (see
+    /// [`MOVIE_TASK_MOVE`]); remembers the bit if it was not set before.
+    fn force_movie_skip(&mut self) {
+        let no = u32::from(self.read_u8(MOVIE_NO));
+        let word = MOVIE_SEEN + (no / 32) * 4;
+        let bit = 1u32 << (no % 32);
+        let v = self.read_u32(word);
+        if v & bit == 0 && self.m().movie_forced.is_none() {
+            self.write_u32(word, v | bit);
+            self.m().movie_forced = Some((word, bit));
+        }
+    }
+
+    /// Puts back what [`Ctx::force_skip`] changed, keeping whatever else
+    /// the scheduler wrote.
+    fn unforce_skip(&mut self, ev: u32, saved: (u32, u32, u32)) {
+        let f = self.read_u32(SYS_FLAGS);
+        self.write_u32(SYS_FLAGS, (f & !0x4000_0000) | (saved.0 & 0x4000_0000));
+        self.write_u32(PAD_TRG, saved.1);
+        let st = self.read_u32(ev.wrapping_add(0x284));
+        self.write_u32(ev.wrapping_add(0x284), st | (saved.2 & 0x8000));
+    }
+
+    /// Records a menu's `input_data` result and applies a cursor the host
+    /// asked for. Args: this, now, up_key, down_key, num_max, num_min, ...
+    fn menu_probe(&mut self, int: &[u64], ret: u64) -> u64 {
+        // The caller is the entry below `input_data` on the call stack.
+        let below = |v: &Vec<u32>| if v.len() >= 2 { v[v.len() - 2] } else { 0 };
+        let caller = STACK.with(|s| below(&s.borrow()));
+        let caller_this = ARG0.with(|s| below(&s.borrow()));
+        let arg = |i: usize| int.get(i).copied().unwrap_or(0) as i32;
+        let (max, min) = (arg(4), arg(5));
+        let mut cursor = ret as i32;
+        let probe = &mut self.m().menu;
+        if let Some(want) = probe.set {
+            if want.caller == caller && want.min == min && want.max == max {
+                probe.set = None;
+                cursor = want.cursor.clamp(min, max);
+            }
+        }
+        probe.seen = Some(MenuCall { caller, caller_this, cursor, min, max });
+        cursor as i64 as u64
+    }
+
+    /// The two libmpeg entries that call back into the game
+    /// (`sceMpegDemuxPssRing` hands each PES packet to the game's stream
+    /// callbacks, `sceMpegGetPicture` calls its "no data" callback to refill
+    /// the IPU). The platform says which guest call to make; its result goes
+    /// back to the platform until the entry returns.
+    fn mpeg_call(&mut self, addr: u32, int: &[u64]) -> (u64, Ps2F32) {
+        let mut ret = None;
+        loop {
+            let m = self.m();
+            let step = if addr == mpeg::SCE_MPEG_DEMUX_PSS_RING {
+                m.plat.mpeg.demux_step(&mut m.ram, int, ret)
+            } else {
+                m.plat.mpeg.picture_step(&mut m.ram, int, ret)
+            };
+            match step {
+                mpeg::Step::Return(v) => return (v, Ps2F32::ZERO),
+                mpeg::Step::Call { func, args } => {
+                    let a = args.map(|x| x as i32 as i64 as u64);
+                    ret = Some(self.call(func, &a, &[]).0);
+                }
+            }
+        }
+    }
+
+    /// Compiler-runtime routines outside the game's function map, which
+    /// the map's functions call. Each is a few instructions; they are
+    /// written here from the retail code (address and listing noted).
+    fn boot_routine(&mut self, addr: u32, int: &[u64]) -> Option<(u64, Ps2F32)> {
+        let arg = |i: usize| int.get(i).copied().unwrap_or(0) as u32;
+        match addr {
+            // 0x100330, called by mwInit with the static-constructor table
+            // (0x4b0930..0x4b093c): `for (p = a0; p < a1; p++) (*p)();`
+            0x0010_0330 => {
+                let (mut p, end) = (arg(0), arg(1));
+                while p < end {
+                    let f = self.read_u32(p);
+                    self.call(f, &[], &[]);
+                    p += 4;
+                }
+                Some((0, Ps2F32::ZERO))
+            }
+            // DIntr / EIntr (0x118da0 / 0x118df0): the CPU interrupt
+            // enable. Nothing interrupts a guest thread in the runtime
+            // (handlers run only at kernel calls), so DIntr reports
+            // "was enabled" and EIntr reports "was disabled", as a caller
+            // that pairs them sees on hardware.
+            0x0011_8da0 => Some((1, Ps2F32::ZERO)),
+            0x0011_8df0 => Some((0, Ps2F32::ZERO)),
+            // scePrintf (0x1119c8): debug output to the SIO; goes to the log.
+            0x0011_19c8 => {
+                let m = self.m();
+                let (text, _) = sor_platform::printf::printf(&mut m.ram, arg(0), int.get(1..).unwrap_or(&[]));
+                m.log.push(String::from_utf8_lossy(&text).into_owned());
+                Some((0, Ps2F32::ZERO))
+            }
+            // __ptmf_scall (0x100390): the compiler's call through a pointer
+            // to member function. The original takes the 12-byte entry
+            // {this delta, vtable offset, function or vptr offset} in $t9,
+            // which a guest call cannot carry, so ports pass the entry's
+            // address as a third argument (see `hand_b_c_saveload`).
+            // `this` is adjusted by the delta; a negative vtable offset means
+            // a plain function, otherwise the target is read from the
+            // vtable. $a1.. go to the target unchanged.
+            0x0010_0390 if int.len() >= 3 => {
+                let entry = arg(2);
+                let delta = self.read_u32(entry);
+                let voff = self.read_u32(entry + 4);
+                let func = self.read_u32(entry + 8);
+                let this = arg(0).wrapping_add(delta);
+                let target = if (voff as i32) < 0 {
+                    func
+                } else {
+                    let vptr = self.read_u32(this.wrapping_add(func));
+                    self.read_u32(vptr.wrapping_add(voff))
+                };
+                let mut a = vec![this as i32 as i64 as u64];
+                a.push(int[1]);
+                Some(self.call(target, &a, &[]))
+            }
+            a if ctors::CTORS.contains(&a) => {
+                let m = self.m();
+                ctors::run(a, &mut m.ram);
+                Some((0, Ps2F32::ZERO))
+            }
+            _ => None,
+        }
+    }
+
+    /// Counts a load; a thread that only loads for long enough is waiting
+    /// for an interrupt, so the frame ends here (see [`HostMsg::Spin`]).
+    #[inline]
+    fn note_read(&mut self) {
+        self.last_read = 0;
+        self.quiet_reads += 1;
+        if self.quiet_reads >= SPIN_READS && self.in_handler == 0 {
+            self.quiet_reads = 0;
+            let m = self.m.take().expect("machine held");
+            let _ = self.sched.host.send(HostMsg::Spin(m));
+            self.park = snap::Park::Spin;
+            self.wait_turn();
+            // Another thread may have been picked after the VBlank.
+            self.settle();
+            self.park = snap::Park::Other;
+        }
+    }
+
+    fn read_u64_any(&mut self, addr: u32, n: usize) -> u64 {
+        if addr == SYS_VSYNC_FLAG && self.last_read == SYS_VSYNC_FLAG && self.quiet_reads > 0 {
+            self.quiet_reads = self.quiet_reads.max(SPIN_READS - 1);
+        }
+        self.note_read();
+        self.last_read = addr;
+        // Fast path: plain main RAM (the common case), no region lookup.
+        if (addr as usize) + n <= mem::RAM_SIZE {
+            let a = addr as usize;
+            let main = &self.m().ram.main;
+            return match n {
+                1 => main[a] as u64,
+                2 => u16::from_le_bytes([main[a], main[a + 1]]) as u64,
+                4 => u32::from_le_bytes(main[a..a + 4].try_into().unwrap()) as u64,
+                _ => u64::from_le_bytes(main[a..a + 8].try_into().unwrap()),
+            };
+        }
+        if let Region::Hw(a) = classify(addr) {
+            // The game polls a timer to wait a few HBLANK ticks (sound
+            // upload pacing). The machine has no cycle clock, so each poll
+            // sees one tick pass: deterministic, and every such wait ends.
+            if let Some(t) = timer_of(a) {
+                let m = self.m();
+                let v = m.timers[t] & 0xffff;
+                m.timers[t] = m.timers[t].wrapping_add(1);
+                return u64::from(v);
+            }
+            let v = self.m().plat.hw_read(a & !7);
+            let sh = (a & 7) * 8;
+            let v = v >> sh;
+            return if n == 8 { v } else { v & ((1u64 << (n * 8)) - 1) };
+        }
+        let ram = &mut self.m().ram;
+        match n {
+            1 => ram.read_n::<1>(addr)[0] as u64,
+            2 => u16::from_le_bytes(ram.read_n::<2>(addr)) as u64,
+            4 => u32::from_le_bytes(ram.read_n::<4>(addr)) as u64,
+            _ => u64::from_le_bytes(ram.read_n::<8>(addr)),
+        }
+    }
+
+    fn write_any(&mut self, addr: u32, n: usize, v: u64) {
+        self.quiet_reads = 0;
+        if let Some(c) = self.m().native.as_mut() {
+            c.record(addr, n as u32);
+        }
+        if self.m().writers.is_some() {
+            self.note_write(addr, n as u32);
+        }
+        // Fast path: plain main RAM (the common case), no region lookup.
+        if (addr as usize) + n <= mem::RAM_SIZE {
+            let a = addr as usize;
+            let main = &mut self.m().ram.main;
+            match n {
+                1 => main[a] = v as u8,
+                2 => main[a..a + 2].copy_from_slice(&(v as u16).to_le_bytes()),
+                4 => main[a..a + 4].copy_from_slice(&(v as u32).to_le_bytes()),
+                _ => main[a..a + 8].copy_from_slice(&v.to_le_bytes()),
+            }
+            return;
+        }
+        if let Region::Hw(a) = classify(addr) {
+            let m = self.m();
+            if let Some(t) = timer_of(a) {
+                m.timers[t] = v as u32 & 0xffff;
+            }
+            let dma_before = m.plat.hw.dma_write_count();
+            m.plat.hw_write(&mut m.ram, a, v);
+            if m.writers.is_some() {
+                self.note_dma(dma_before);
+            }
+            return;
+        }
+        let ram = &mut self.m().ram;
+        match n {
+            1 => ram.write_n::<1>(addr, [v as u8]),
+            2 => ram.write_n::<2>(addr, (v as u16).to_le_bytes()),
+            4 => ram.write_n::<4>(addr, (v as u32).to_le_bytes()),
+            _ => ram.write_n::<8>(addr, v.to_le_bytes()),
+        }
+    }
+
+    fn call_inner(&mut self, addr: u32, int: &[u64], float: &[Ps2F32]) -> (u64, Ps2F32) {
+        {
+            let sched = Arc::clone(&self.sched);
+            let m = self.m();
+            m.report.calls += 1;
+            if m.report.first_call(addr) {
+                if sor_sim::sdk::LIBRARY.iter().any(|p| p.addr == addr) {
+                    // Library ports: checked by tools/sdk-check, not port-check.
+                } else if pending().any(|p| p.addr == addr) {
+                    m.report
+                        .unverified
+                        .insert(addr, (describe(addr), "pending (not comparable on the oracle)".into()));
+                } else if let Some((name, st)) = sched.status.get(&addr) {
+                    if st != "verified" {
+                        m.report
+                            .unverified
+                            .insert(addr, (name.clone(), st.clone()));
+                    }
+                }
+                if m.trace_first_calls {
+                    eprintln!("[first] {}", describe(addr));
+                }
+            }
+        }
+        if addr == mpeg::SCE_MPEG_DEMUX_PSS_RING || addr == mpeg::SCE_MPEG_GET_PICTURE {
+            return self.mpeg_call(addr, int);
+        }
+        if mpeg::UNGUARDED.contains(&addr) {
+            let m = self.m();
+            let v = m.plat.mpeg.call(&mut m.ram, addr, int).unwrap_or(0);
+            return (v, Ps2F32::ZERO);
+        }
+        if let Some(e) = platform::entry(addr) {
+            if e.how == platform::How::Stub {
+                *self.m().report.stubs.entry(addr).or_default() += 1;
+            }
+            let m = self.m.as_mut().expect("machine held");
+            let v = m.plat.call(&mut m.ram, addr, int).unwrap_or(0);
+            for line in m.plat.log.drain(..) {
+                m.log.push(String::from_utf8_lossy(&line).into_owned());
+            }
+            self.check_exit();
+            self.park = snap::Park::Kernel(v);
+            self.settle();
+            self.park = snap::Park::Other;
+            return (v, Ps2F32::ZERO);
+        }
+        if addr == MESSAGE_SET && self.m().quiet_messages {
+            return (0, Ps2F32::ZERO);
+        }
+        if self.m().pc_text {
+            if let Some(r) = pcsave::hook(self, addr, int, float) {
+                return r;
+            }
+        }
+        if let Some(pc) = self.m().pc_boot {
+            // The game's own card check runs only when the save folder
+            // already holds saves (it loads them); otherwise it is skipped.
+            let has_saves = self.m().plat.mc.cards[0].as_ref().is_some_and(|c| !c.nodes.is_empty());
+            // With saves, the card check runs (it loads them) but quietly:
+            // its "checking" and "loaded" boxes are not opened and their
+            // waits are cut, so it is over in a few frames under the
+            // content warning. An error (a damaged save) still shows its
+            // messages, since those ask the player what to do.
+            if addr == pcboot::SAVELOAD_BOOT && has_saves {
+                let this = int.first().copied().unwrap_or(0) as u32;
+                let quiet = self.read_u8(this.wrapping_add(SAVELOAD_ERR_PROC_FLAG)) == 0;
+                if quiet {
+                    self.write_u16(this.wrapping_add(SAVELOAD_MSG_TIMER), 0);
+                }
+                self.m().quiet_messages = quiet;
+                self.m().in_boot_check = true;
+                let f = registry().get(&addr).copied();
+                let r = f.map(|f| f(self, int, float));
+                self.m().in_boot_check = false;
+                self.m().quiet_messages = false;
+                if let Some(r) = r {
+                    return r;
+                }
+            }
+            if let Some(v) = pcboot::hook(self, pc, has_saves, addr, int) {
+                return (v, Ps2F32::ZERO);
+            }
+        }
+        if let Some(f) = registry().get(&addr) {
+            return f(self, int, float);
+        }
+        if let Some(r) = self.boot_routine(addr, int) {
+            return r;
+        }
+        *self.m().report.unported.entry(addr).or_default() += 1;
+        if self.sched.lenient {
+            if self.m().report.unported[&addr] == 1 {
+                eprintln!(
+                    "[unported] call to {} returns 0 (lenient)\n{}",
+                    describe(addr),
+                    guest_backtrace()
+                );
+            }
+            return (0, Ps2F32::ZERO);
+        }
+        panic!(
+            "call to unported address {}\nguest call stack:\n{}",
+            describe(addr),
+            guest_backtrace()
+        );
+    }
+}
+
+/// Settings for a boot.
+#[derive(Default)]
+pub struct BootOptions {
+    /// `PORT_STATUS.md` contents, to flag unverified ports on the path.
+    pub port_status: Option<String>,
+    /// Keep going past unported calls (they return 0).
+    pub lenient: bool,
+    /// Print each function the first time it runs.
+    pub trace_first_calls: bool,
+    /// Skip the language, video-mode and memory-card screens (PC boot).
+    /// `None` runs the original screens.
+    pub pc_boot: Option<pcboot::PcBoot>,
+    /// Where the game's sound goes (the host audio device reads it).
+    /// `None`: mixed and discarded.
+    pub audio: Option<sor_audio::AudioOut>,
+    /// Keep memory card 1 as files in this save folder, with backups (see
+    /// [`savedir`]).
+    /// `None` leaves the slot empty, as a console with no card.
+    pub save_dir: Option<std::path::PathBuf>,
+    /// Backups kept in the save folder (`None`: [`savedir::DEFAULT_BACKUPS`]).
+    pub save_backups: Option<usize>,
+}
+
+/// What one frame produced.
+#[derive(Default)]
+pub struct FrameOut {
+    pub packets: Vec<sor_platform::hw::DmaPacket>,
+    pub writes: Vec<(u32, u64)>,
+    pub log: Vec<String>,
+    /// Native renderer: this frame's items and the guest memory each one
+    /// owns (empty unless `SOR_NATIVE` is set; see [`native`]).
+    pub native: Option<(sor_native::NativeFrame, Vec<(sor_native::ownership::Owner, Vec<std::ops::Range<u32>>)>)>,
+}
+
+/// State of the boot after a frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunState {
+    Running,
+    Exited(i32),
+    Crashed(String),
+}
+
+/// A booted console, driven one VBlank at a time by the host loop.
+pub struct Boot {
+    m: Option<Box<Machine>>,
+    sched: Arc<Sched>,
+    rx: Receiver<HostMsg>,
+    pub state: RunState,
+    pub frames: u64,
+    saves: Option<savedir::SaveStore>,
+}
+
+impl Boot {
+    /// Loads the boot ELF (from `elf`, or from the disc's `SYSTEM.CNF`) and
+    /// powers on. The main thread starts on the first [`Boot::frame`].
+    pub fn new(
+        mut disc: Box<dyn Disc + Send>,
+        elf: Option<Vec<u8>>,
+        opts: BootOptions,
+    ) -> Result<Boot, String> {
+        let elf = match elf {
+            Some(e) => e,
+            None => {
+                let path = disc::boot_path(&mut *disc).ok_or("no BOOT2 in SYSTEM.CNF")?;
+                disc::read_file(&mut *disc, &path).ok_or_else(|| {
+                    format!("boot file {} not found", String::from_utf8_lossy(&path))
+                })?
+            }
+        };
+        let mut m = Box::new(Machine::new());
+        let entry = mem::load_elf(&mut m.ram, &elf)?;
+        if entry != 0x0010_0008 {
+            return Err(format!("unexpected ELF entry {entry:#x}: not SLES_529.50 v1.00?"));
+        }
+        m.plat.disc = Some(disc);
+        // The sim ticks at 60 Hz in real time whatever the game's video
+        // mode, so the sound modules mix 800 frames per tick.
+        m.plat.iop = Box::new(iop::SoundIop::new(opts.audio.clone().unwrap_or_default()));
+        m.trace_first_calls = opts.trace_first_calls;
+        m.pc_boot = opts.pc_boot;
+        // Native renderer (SOR_NATIVE): capture items and tag DMA chunks.
+        m.native = native::Capture::from_env();
+        m.writers = writers::Writers::from_env();
+        if m.writers.is_some() {
+            m.plat.hw.set_tracking(true);
+        }
+        if m.native.is_some() {
+            m.plat.hw.set_tracking(true);
+        }
+        m.pc_text = opts.save_dir.is_some();
+        let saves = match &opts.save_dir {
+            Some(dir) => {
+                let keep = opts.save_backups.unwrap_or(savedir::DEFAULT_BACKUPS);
+                let mut s = savedir::SaveStore::new(dir, keep);
+                let card = s.load().map_err(|e| format!("save folder {}: {e}", dir.display()))?;
+                m.log.extend(s.notes.drain(..).map(|n| n + "\n"));
+                m.log.push(format!("[saves] memory card 1: {}\n", s.card_dir().display()));
+                m.plat.mc.insert(0, Some(card));
+                Some(s)
+            }
+            None => None,
+        };
+        let (htx, hrx) = channel();
+        let sched = Arc::new(Sched {
+            threads: Mutex::new(HashMap::new()),
+            host: htx,
+            status: opts
+                .port_status
+                .as_deref()
+                .map(parse_port_status)
+                .unwrap_or_default(),
+            lenient: opts.lenient,
+            parked: Mutex::new(HashMap::new()),
+        });
+        quiet_killed_threads();
+        // Thread 0's region serves interrupt handlers run by the host loop.
+        sor_sim::rt::set_frame_region(frame_top(0), FRAME_BANDS);
+        Ok(Boot {
+            m: Some(m),
+            sched,
+            rx: hrx,
+            state: RunState::Running,
+            frames: 0,
+            saves,
+        })
+    }
+
+    pub fn machine(&mut self) -> Option<&mut Machine> {
+        self.m.as_deref_mut()
+    }
+
+    /// Runs guest threads until all of them wait, then returns.
+    fn run_until_idle(&mut self) {
+        loop {
+            // Handlers queued by the VBlank run here, on the host loop.
+            let m = self.m.take().expect("machine at host");
+            let mut ctx = Ctx {
+                m: Some(m),
+                tid: 0,
+                rx: None,
+                sched: Arc::clone(&self.sched),
+                in_handler: 1,
+                quiet_reads: 0,
+                last_read: 0,
+                gen: 0,
+                park: snap::Park::Other,
+                resume: None,
+            };
+            let r = panic::catch_unwind(AssertUnwindSafe(|| {
+                ctx.in_handler = 0;
+                while let Some(h) = ctx.m().plat.kernel.take_handler() {
+                    ctx.m().plat.kernel.enter_interrupt();
+                    ctx.in_handler += 1;
+                    let args: Vec<u64> =
+                        h.args.iter().map(|&a| a as i32 as i64 as u64).collect();
+                    ctx.call(h.addr, &args, &[]);
+                    ctx.in_handler -= 1;
+                    ctx.m().plat.kernel.leave_interrupt();
+                }
+            }));
+            if let Err(p) = r {
+                let msg = p
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
+                    .unwrap_or_else(|| "panic".into());
+                self.m = ctx.m.take();
+                self.state = RunState::Crashed(format!("interrupt handler: {msg}"));
+                return;
+            }
+            let m = ctx.m.take().expect("machine");
+            if m.plat.kernel.idle() {
+                self.m = Some(m);
+                return;
+            }
+            let cur = m.plat.kernel.running();
+            hand_to(&self.sched, m, cur);
+            match self.rx.recv() {
+                Ok(HostMsg::Idle(m)) => {
+                    self.m = Some(m);
+                    // New handlers may be queued (an alarm set this frame
+                    // fires next VBlank, so normally none).
+                    if self.m.as_ref().is_some_and(|m| m.plat.kernel.idle()) {
+                        let pending = {
+                            let k = &mut self.m.as_mut().expect("m").plat.kernel;
+                            match k.take_handler() {
+                                Some(h) => {
+                                    k.queue_handler(h.addr, h.args);
+                                    true
+                                }
+                                None => false,
+                            }
+                        };
+                        if !pending {
+                            return;
+                        }
+                    }
+                }
+                Ok(HostMsg::Spin(m)) => {
+                    self.m = Some(m);
+                    return;
+                }
+                Ok(HostMsg::Exited(m, code)) => {
+                    self.m = Some(m);
+                    self.state = RunState::Exited(code);
+                    return;
+                }
+                Ok(HostMsg::Crash(m, msg)) => {
+                    self.m = m;
+                    self.state = RunState::Crashed(msg);
+                    return;
+                }
+                Err(_) => {
+                    self.state = RunState::Crashed("all guest threads ended".into());
+                    return;
+                }
+            }
+        }
+    }
+
+    /// One field: the first call runs boot up to the first wait; each later
+    /// call moves time one VBlank and runs the guest until it waits again.
+    pub fn frame(&mut self) -> FrameOut {
+        if self.state != RunState::Running {
+            return FrameOut::default();
+        }
+        if self.frames > 0 {
+            if let Some(m) = self.m.as_mut() {
+                m.plat.vblank();
+            }
+        }
+        self.frames += 1;
+        self.run_until_idle();
+        let Some(m) = self.m.as_mut() else {
+            return FrameOut::default();
+        };
+        if let Some(saves) = self.saves.as_mut() {
+            if m.plat.mc.take_dirty().contains(&0) {
+                if let Some(card) = &m.plat.mc.cards[0] {
+                    if let Err(e) = saves.store(card) {
+                        m.log.push(format!("[saves] could not write {}: {e}\n", saves.root.display()));
+                    }
+                    for n in saves.notes.drain(..) {
+                        m.log.push(n + "\n");
+                    }
+                }
+            }
+            // What the save just made holds, kept beside the card.
+            if let Some(info) = m.pc_save.saved_info.take() {
+                if let Err(e) = pcsave::write_info(&saves.root, &info) {
+                    m.log.push(format!("[saves] could not write the save's details: {e}\n"));
+                }
+            }
+        }
+        let frames = self.frames as u64;
+        FrameOut {
+            packets: m.plat.hw.take_packets(),
+            writes: m.plat.hw.take_log(),
+            log: std::mem::take(&mut m.log),
+            native: m.native.as_mut().map(|c| {
+                let mut out = c.take_frame(frames);
+                native::late_camera(&mut out.0, &mut m.ram);
+                out
+            }),
+        }
+    }
+}

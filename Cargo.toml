@@ -1,0 +1,75 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/sor-ps2",
+    "crates/sor-sim",
+    "crates/sor-platform",
+    "crates/sor-runtime",
+    "crates/sor-machine",
+    "crates/sor-types",
+    "crates/sor-gs",
+    "crates/sor-render",
+    "crates/sor-vu1",
+    "crates/sor-audio",
+    "crates/sor-gfx",
+    "crates/sor-mod",
+    "crates/sor-native",
+    "crates/rhi-vk",
+    "crates/rhi-dx12",
+    "crates/sor-native-rhi",
+    "crates/sor-install",
+    "crates/sor-enhance",
+    "crates/sor-extract",
+    "app/reforged",
+    "tools/ee-oracle",
+    "tools/port-check",
+    "tools/decomp2rs",
+    "tools/dwarf2rs",
+    "tools/fpu-probe",
+    "tools/vu1-dis",
+    "tools/gs-replay",
+    "tools/gfx-replay",
+    "tools/ee-capture",
+    "tools/structgen",
+    "tools/sdk-check",
+    "tools/boot-shot",
+    "tools/sor-modtool",
+    "tools/native-diff",
+    "tools/scene-test",
+    "tools/ps2-census",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+rust-version = "1.80"
+publish = false
+
+[workspace.dependencies]
+sor-ps2 = { path = "crates/sor-ps2" }
+sor-sim = { path = "crates/sor-sim" }
+sor-platform = { path = "crates/sor-platform" }
+sor-runtime = { path = "crates/sor-runtime" }
+sor-audio = { path = "crates/sor-audio" }
+sor-native = { path = "crates/sor-native", default-features = false }
+sor-install = { path = "crates/sor-install" }
+sor-enhance = { path = "crates/sor-enhance" }
+sor-extract = { path = "crates/sor-extract" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+debug = 1
+
+# The debug-profile exe for chasing crashes: release speed, full debug
+# symbols and debug assertions on. "Play Shadow of Rome (debug build).bat"
+# builds it: cargo build --profile debugging -p reforged ->
+# target\debugging\reforged.exe (a target\<x>\ folder, so it finds the
+# same game folder, settings and saves as target\release).
+[profile.debugging]
+inherits = "release"
+debug = "full"
+debug-assertions = true
+overflow-checks = false

@@ -1,0 +1,116 @@
+# Shadow of Rome: Reforged ships with NO game data. Players supply their own
+# disc. Nothing taken from the disc, extracted from it, dumped while playing,
+# or made on this PC may ever be committed. See docs/RELEASE_CHECKLIST.md.
+
+# Build output
+/target
+
+# Installed game data (the launcher extracts your disc into game/)
+/game/
+/game.partial/
+/game.damaged/
+# Tools the enhance step downloads (Real-ESRGAN, FFmpeg)
+/enhance-tools/
+/extracted/
+
+# Disc images and disc files
+*.iso
+*.ISO
+*.chd
+*.cso
+*.zso
+*.cue
+*.mdf
+*.mds
+*.nrg
+*.7z
+*.rar
+*.IMG
+*.img
+*.bin
+*.BIN
+*.IRX
+*.irx
+disc-sectors*
+# Retail executable (has no .elf extension), any ELF, decomp copies
+SLES_*
+SLUS_*
+SCES_*
+*.elf
+/decomp/
+
+# Movies, audio and textures from the game or dumped while playing
+*.pss
+*.PSS
+*.wav
+*.vag
+*.VAG
+mods/_dump/
+**/_dump/
+texture-dump/
+textures-dump/
+
+# Captures, GS dumps, graphics recordings, save states
+/captures/
+*.gs
+*.gs.zst
+*.gs.xz
+*.sorgfx
+*.sorgfx.zst
+*.p2s
+*.ps2
+*.psu
+*.max
+*.mcd
+
+# The player's own files: saves, settings, logs, installed mods
+/saves/
+/saves.ini
+/display.ini
+/controls.ini
+*.log
+play-log.txt
+/mods/*
+!/mods/README.md
+
+# Scratch, transfer and backup folders (can hold copies of the retail ELF,
+# decomp sources or game files)
+/_to_delete/
+/_uw/
+/.*-tmp/
+/target/transfer/
+/transfer/
+*.tgz
+*.tar.gz
+*.zip
+.*.tgz
+Cargo.lock.bak*
+__pycache__/
+
+# Build.bat outputs and logs
+/Shadow of Rome*.exe
+/build-log.txt
+/crash-log.txt
+
+# Added when the git repository was created (Dec 13)
+# Art made from game assets, offline exports, enhance tools output
+/wide-art/
+/extracted/
+# One-key bug reports (hold snapshots and gfx captures)
+/bugreports/
+# Any built executable or debug symbols
+*.exe
+*.pdb
+# Old backup copies of the source tree
+/backup-pre-snapshots/
+# More of the player's own settings and logs
+/controller.ini
+/debug.ini
+play-*log.txt
+census-out/
+# Save-anywhere snapshots and test baselines rendered from the game
+*.sorsnap
+*.game.gz
+/tests/scenes/baseline-*/**/*.png
+# Stray file
+/Renderer

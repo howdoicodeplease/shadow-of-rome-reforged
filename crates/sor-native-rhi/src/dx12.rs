@@ -1,0 +1,748 @@
+//! Direct3D 12: native scene items recorded with `rhi-dx12` and executed
+//! on the queue wgpu shares with us.
+//!
+//! wgpu-hal gives no access to its D3D12 command list, so a hand-over is a
+//! queue boundary: the integration submits wgpu's work so far, then
+//! [`Dx12Native::encode`] executes its own list on the same queue
+//! (`ExecuteCommandLists` runs lists in submission order). wgpu leaves the
+//! colour target in `RENDER_TARGET` and depth in a state with
+//! `DEPTH_WRITE` after the integration's empty pass; this module draws in
+//! those states and changes neither.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use rhi_dx12::cmd::{Frames, Targets, Use};
+use rhi_dx12::pipeline::{Binding, DescriptorPool, DescriptorSet, Kind as BindKind, Pipeline, SetLayout};
+use rhi_dx12::resource::{Buffer, BufferUsage, Extent, Image, ImageUsage, MemoryLocation, Sampler};
+use rhi_dx12::shader::{Shader, Stage};
+use rhi_dx12::windows::core::Interface;
+use rhi_dx12::windows::Win32::Foundation::HANDLE;
+use rhi_dx12::windows::Win32::Graphics::Direct3D12::*;
+use rhi_dx12::windows::Win32::Graphics::Dxgi::Common::*;
+use rhi_dx12::Context;
+use sor_native::items::{Blend, DepthTest, Item, MeshKey, ModelMesh, StageMesh};
+
+mod fs;
+mod fx;
+mod gs;
+mod shadow;
+
+use crate::{sampler_descs, texture_levels, Kind, PipeKey, Prep, Rec, Target, Tex, SAMPLERS};
+
+pub const COLOR_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
+pub const DEPTH_FORMAT: DXGI_FORMAT = DXGI_FORMAT_D32_FLOAT;
+
+const SLOTS: usize = 3;
+/// Command lists in flight (a frame has one per hand-over).
+const LISTS: usize = 96;
+const CHUNK: u64 = 4 << 20;
+const ALIGN: u64 = 256;
+const POOL_VIEWS: u32 = 16384;
+const POOL_SAMPLERS: u32 = 4096;
+/// Frames a wrapped wgpu target may go unused before its views go.
+const TARGET_FRAMES: u64 = 3;
+
+/// The target of one hand-over: `sor-render`'s wgpu textures.
+pub struct DxTarget<'a> {
+    pub color: &'a wgpu::Texture,
+    pub depth: Option<&'a wgpu::Texture>,
+    pub t: Target,
+}
+
+struct Arena {
+    chunks: Vec<Buffer>,
+    at: (usize, u64),
+}
+
+impl Arena {
+    /// Copies `data` in; returns the chunk and offset. Room is kept up to a
+    /// multiple of 256 bytes (constant buffer views cover that much).
+    fn alloc(&mut self, ctx: &Arc<Context>, data: &[u8]) -> (usize, u64) {
+        let n = (data.len() as u64).next_multiple_of(ALIGN);
+        assert!(n <= CHUNK, "native: per-draw data larger than a chunk");
+        if self.chunks.is_empty() {
+            self.chunks.push(new_chunk(ctx));
+            self.at = (0, 0);
+        }
+        let mut off = self.at.1.next_multiple_of(ALIGN);
+        if off + n > CHUNK {
+            self.at.0 += 1;
+            if self.at.0 == self.chunks.len() {
+                self.chunks.push(new_chunk(ctx));
+            }
+            off = 0;
+        }
+        self.chunks[self.at.0].write(off as usize, data);
+        self.at.1 = off + n;
+        (self.at.0, off)
+    }
+}
+
+fn new_chunk(ctx: &Arc<Context>) -> Buffer {
+    Buffer::new(ctx, CHUNK, BufferUsage::UNIFORM | BufferUsage::STORAGE, MemoryLocation::CpuToGpu, "native frame data")
+        .expect("native: host memory")
+}
+
+#[derive(Default)]
+struct Garbage {
+    buffers: Vec<Buffer>,
+    images: Vec<Image>,
+    wgpu: Vec<wgpu::Texture>,
+}
+
+struct Slot {
+    arena: Arena,
+    pools: Vec<DescriptorPool>,
+    pool_at: usize,
+    garbage: Garbage,
+    /// Fence value of this slot's last list.
+    wait: u64,
+}
+
+enum Upload {
+    Buffer { src: Buffer, dst: ID3D12Resource, size: u64 },
+    /// One staging buffer per level, rows at a 256-byte pitch.
+    Image { src: Vec<(Buffer, u32, u32, u32)>, dst: ID3D12Resource },
+}
+
+struct Mesh {
+    verts: Buffer,
+    tris: Buffer,
+    /// Bytes of data (the buffers are rounded up).
+    vsize: u64,
+    tsize: u64,
+    /// Model meshes: the continuous strip (clipping programs) and its size.
+    tris_cont: Option<(Buffer, u64)>,
+}
+
+/// A wgpu target wrapped for our views.
+struct Wrapped {
+    color: Image,
+    _tex: wgpu::Texture,
+    last: u64,
+}
+
+/// One recorded draw of a hand-over.
+enum Draw {
+    Scene { pipe: PipeKey, sets: [DescriptorSet; 2], count: u32 },
+    Fx(fx::FxDraw),
+    Shadow(Box<shadow::ShadowDraw>),
+}
+
+/// The D3D12 native scene renderer.
+pub struct Dx12Native {
+    ctx: Arc<Context>,
+    shaders: [Shader; 4],
+    model_set: SetLayout,
+    stage_set: SetLayout,
+    tex_set: SetLayout,
+    pipes: HashMap<PipeKey, Pipeline>,
+    meshes: HashMap<MeshKey, Mesh>,
+    stage_meshes: HashMap<MeshKey, Mesh>,
+    textures: HashMap<u64, Image>,
+    dummy: Image,
+    samplers: Vec<Sampler>,
+    slots: Vec<Slot>,
+    cur: usize,
+    frame: u64,
+    uploads: Vec<Upload>,
+    /// Render target and depth views of wgpu's textures, by resource.
+    colors: HashMap<usize, Wrapped>,
+    depths: HashMap<usize, Wrapped>,
+    frames: Frames,
+    pub prep: Prep,
+    /// Particles, decals, water (made on first use).
+    fx: Option<fx::FxState>,
+    /// Planar shadows (made on first use).
+    shadow: Option<Box<shadow::ShadowState>>,
+    /// The GS draw path (made on first use).
+    gs: Option<Box<gs::GsState>>,
+    /// Full-screen passes (`fs.rs`), made on first use.
+    fs: Option<Box<fs::FsState>>,
+    /// Last: everything above is freed while wgpu's device lives.
+    _device: wgpu::Device,
+}
+
+fn uniform() -> Binding {
+    Binding { binding: 0, kind: BindKind::Uniform, count: 1 }
+}
+
+fn storage(binding: u32) -> Binding {
+    Binding { binding, kind: BindKind::StorageRead, count: 1 }
+}
+
+fn staging(ctx: &Arc<Context>, data: &[u8]) -> Buffer {
+    Buffer::with_data(ctx, data, BufferUsage::COPY_SRC, "native upload").expect("native: host memory")
+}
+
+fn image_upload(ctx: &Arc<Context>, dst: &Image, levels: &[(u32, u32, Vec<u8>)]) -> Upload {
+    let src = levels
+        .iter()
+        .map(|(w, h, data)| {
+            let row = w * 4;
+            let pitch = row.next_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+            let mut padded = vec![0u8; (pitch * h) as usize];
+            for y in 0..*h as usize {
+                padded[y * pitch as usize..y * pitch as usize + row as usize]
+                    .copy_from_slice(&data[y * row as usize..(y + 1) * row as usize]);
+            }
+            (staging(ctx, &padded), *w, *h, pitch)
+        })
+        .collect();
+    Upload::Image { src, dst: dst.raw.clone() }
+}
+
+impl Dx12Native {
+    /// `ctx` must be the context opened on `device`
+    /// ([`rhi_dx12::shared::open_shared`]).
+    pub fn new(ctx: Arc<Context>, device: wgpu::Device) -> rhi_dx12::Result<Self> {
+        let shaders = [
+            Shader::from_wgsl(&ctx, crate::MODEL_WGSL, Stage::Vertex, "vs")?,
+            Shader::from_wgsl(&ctx, crate::MODEL_WGSL, Stage::Fragment, "fs")?,
+            Shader::from_wgsl(&ctx, crate::STAGE_WGSL, Stage::Vertex, "vs")?,
+            Shader::from_wgsl(&ctx, crate::STAGE_WGSL, Stage::Fragment, "fs")?,
+        ];
+        let model_set = SetLayout::new(&ctx, &[uniform(), storage(1), storage(2), storage(3), storage(4)])?;
+        let stage_set = SetLayout::new(&ctx, &[uniform(), storage(1), storage(2)])?;
+        let tex_set = SetLayout::new(
+            &ctx,
+            &[Binding { binding: 0, kind: BindKind::Texture, count: 1 }, Binding { binding: 1, kind: BindKind::Sampler, count: 1 }],
+        )?;
+        let mut samplers = Vec::with_capacity(SAMPLERS);
+        for d in sampler_descs() {
+            let filter = match (d.linear, d.mip_linear, d.anisotropy > 1) {
+                (_, _, true) => D3D12_FILTER_ANISOTROPIC,
+                (true, true, _) => D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+                (true, false, _) => D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT,
+                (false, _, _) => D3D12_FILTER_MIN_MAG_MIP_POINT,
+            };
+            let a = if d.repeat { D3D12_TEXTURE_ADDRESS_MODE_WRAP } else { D3D12_TEXTURE_ADDRESS_MODE_CLAMP };
+            samplers.push(Sampler::from_desc(
+                &ctx,
+                &D3D12_SAMPLER_DESC {
+                    Filter: filter,
+                    AddressU: a,
+                    AddressV: a,
+                    AddressW: a,
+                    MipLODBias: 0.0,
+                    MaxAnisotropy: d.anisotropy as u32,
+                    ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
+                    BorderColor: [0.0; 4],
+                    MinLOD: 0.0,
+                    MaxLOD: d.max_lod,
+                },
+            )?);
+        }
+        let dummy = Image::new(&ctx, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, ImageUsage::SAMPLED | ImageUsage::COPY_DST, 1, "native dummy")?;
+        let up = image_upload(&ctx, &dummy, &[(1, 1, vec![0x80; 4])]);
+        let slots = (0..SLOTS)
+            .map(|_| Slot { arena: Arena { chunks: Vec::new(), at: (0, 0) }, pools: Vec::new(), pool_at: 0, garbage: Garbage::default(), wait: 0 })
+            .collect();
+        let frames = Frames::new(&ctx, LISTS)?;
+        Ok(Dx12Native {
+            ctx,
+            shaders,
+            model_set,
+            stage_set,
+            tex_set,
+            pipes: HashMap::new(),
+            meshes: HashMap::new(),
+            stage_meshes: HashMap::new(),
+            textures: HashMap::new(),
+            dummy,
+            samplers,
+            slots,
+            cur: 0,
+            frame: 0,
+            uploads: vec![up],
+            colors: HashMap::new(),
+            depths: HashMap::new(),
+            frames,
+            prep: Prep::default(),
+            fx: None,
+            shadow: None,
+            gs: None,
+            fs: None,
+            _device: device,
+        })
+    }
+
+    fn device_buffer(&mut self, data: &[u8], name: &str) -> Buffer {
+        let b = Buffer::new(&self.ctx, data.len() as u64, BufferUsage::STORAGE | BufferUsage::COPY_DST, MemoryLocation::GpuOnly, name)
+            .expect("native: device memory");
+        self.uploads.push(Upload::Buffer { src: staging(&self.ctx, data), dst: b.raw.clone(), size: data.len() as u64 });
+        b
+    }
+
+    fn mesh(&mut self, verts: &[u8], tris: &[u8], cont: Option<&[u8]>, name: &str) -> Mesh {
+        let v = self.device_buffer(verts, name);
+        let t = self.device_buffer(tris, name);
+        let tris_cont = cont.map(|c| (self.device_buffer(c, name), c.len() as u64));
+        Mesh { verts: v, tris: t, vsize: verts.len() as u64, tsize: tris.len() as u64, tris_cont }
+    }
+
+    fn retire(&mut self, m: Mesh) {
+        let g = &mut self.slots[self.cur].garbage;
+        g.buffers.push(m.verts);
+        g.buffers.push(m.tris);
+        g.buffers.extend(m.tris_cont.map(|t| t.0));
+    }
+
+    pub fn upload_mesh(&mut self, key: MeshKey, mesh: &ModelMesh) {
+        let d = crate::model_mesh_data(mesh);
+        let m = self.mesh(&d.verts, &d.tris, Some(&d.tris_cont), "native mesh");
+        if let Some(old) = self.meshes.insert(key, m) {
+            self.retire(old);
+        }
+        self.prep.model_tris.insert(key, (d.tri_count, d.tri_count_cont));
+    }
+
+    pub fn upload_stage_mesh(&mut self, key: MeshKey, mesh: &StageMesh) {
+        let d = crate::stage_mesh_data(mesh);
+        let m = self.mesh(&d.verts, &d.tris, None, "native stage mesh");
+        if let Some(old) = self.stage_meshes.insert(key, m) {
+            self.retire(old);
+        }
+        self.prep.stage_ranges.insert(key, d.ranges);
+    }
+
+    pub fn has_mesh(&self, key: &MeshKey) -> bool {
+        self.meshes.contains_key(key)
+    }
+
+    pub fn has_stage_mesh(&self, key: &MeshKey) -> bool {
+        self.stage_meshes.contains_key(key)
+    }
+
+    pub fn upload_texture(&mut self, key: u64, width: u32, height: u32, rgba: &[u8]) {
+        let levels = texture_levels(width, height, rgba, self.prep.smooth_textures);
+        let img = Image::new(
+            &self.ctx,
+            width,
+            height,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            ImageUsage::SAMPLED | ImageUsage::COPY_DST,
+            levels.len() as u32,
+            "native texture",
+        )
+        .expect("native: texture memory");
+        self.uploads.push(image_upload(&self.ctx, &img, &levels));
+        if let Some(old) = self.textures.insert(key, img) {
+            self.slots[self.cur].garbage.images.push(old);
+        }
+        self.prep.textures.insert(key, [width, height]);
+    }
+
+    pub fn has_texture(&self, key: u64) -> bool {
+        self.textures.contains_key(&key)
+    }
+
+    pub fn drop_texture(&mut self, key: u64) {
+        if let Some(old) = self.textures.remove(&key) {
+            self.slots[self.cur].garbage.images.push(old);
+        }
+        self.prep.textures.remove(&key);
+    }
+
+    /// Each VSync: history moves on; the next slot is reused once the GPU
+    /// has finished its lists; wgpu targets unused for a while are let go.
+    pub fn end_frame(&mut self) {
+        self.prep.end_frame();
+        self.frame += 1;
+        self.gs_end_frame();
+        let frame = self.frame;
+        for map in [&mut self.colors, &mut self.depths] {
+            let old: Vec<usize> = map.iter().filter(|(_, w)| w.last + TARGET_FRAMES < frame).map(|(&k, _)| k).collect();
+            for k in old {
+                if let Some(w) = map.remove(&k) {
+                    let g = &mut self.slots[self.cur].garbage;
+                    g.images.push(w.color);
+                    g.wgpu.push(w._tex);
+                }
+            }
+        }
+        self.cur = (self.cur + 1) % SLOTS;
+        let fence = self.frames.fence().clone();
+        let slot = &mut self.slots[self.cur];
+        if slot.wait > 0 {
+            // SAFETY: live fence; a null event makes the call block until
+            // the value is reached.
+            unsafe {
+                if fence.GetCompletedValue() < slot.wait {
+                    let _ = fence.SetEventOnCompletion(slot.wait, HANDLE::default());
+                }
+            }
+        }
+        slot.arena.at = (0, 0);
+        for p in &slot.pools {
+            let _ = p.reset();
+        }
+        slot.pool_at = 0;
+        slot.garbage = Garbage::default();
+    }
+
+    fn alloc_set(&mut self, which: u8) -> DescriptorSet {
+        let ctx = self.ctx.clone();
+        let layout = match which {
+            0 => &self.model_set,
+            1 => &self.stage_set,
+            3 => &self.fx.as_ref().expect("fx made before its sets").set,
+            4 => self.shadow.as_ref().expect("shadows made before their sets").set(),
+            5 => self.shadow.as_ref().expect("shadows made before their sets").set_multiply(),
+            6 => &self.gs.as_ref().expect("gs made before its sets").uset,
+            7 => &self.gs.as_ref().expect("gs made before its sets").tset,
+            _ => &self.tex_set,
+        };
+        alloc_in(&ctx, &mut self.slots[self.cur], layout)
+    }
+
+    fn pipeline(&mut self, key: PipeKey) -> rhi_dx12::Result<()> {
+        if self.pipes.contains_key(&key) {
+            return Ok(());
+        }
+        let (vs, fs, set) = match key.kind {
+            Kind::Model => (&self.shaders[0], &self.shaders[1], &self.model_set),
+            Kind::Stage => (&self.shaders[2], &self.shaders[3], &self.stage_set),
+        };
+        use rhi_dx12::pipeline as p;
+        let blend = |src, dst, op| {
+            Some(p::Blend { src, dst, op, src_alpha: D3D12_BLEND_ONE, dst_alpha: D3D12_BLEND_ZERO, op_alpha: D3D12_BLEND_OP_ADD })
+        };
+        let blend = match key.blend {
+            Blend::Opaque => None,
+            Blend::Alpha => blend(D3D12_BLEND_SRC_ALPHA, D3D12_BLEND_INV_SRC_ALPHA, D3D12_BLEND_OP_ADD),
+            Blend::Add => blend(D3D12_BLEND_SRC_ALPHA, D3D12_BLEND_ONE, D3D12_BLEND_OP_ADD),
+            Blend::Subtract => blend(D3D12_BLEND_SRC_ALPHA, D3D12_BLEND_ONE, D3D12_BLEND_OP_REV_SUBTRACT),
+            // FIX is applied in the shader (misc.w).
+            Blend::AddFix(_) => blend(D3D12_BLEND_ONE, D3D12_BLEND_ONE, D3D12_BLEND_OP_ADD),
+            Blend::AddDst => blend(D3D12_BLEND_DEST_ALPHA, D3D12_BLEND_ONE, D3D12_BLEND_OP_ADD),
+        };
+        let color = [p::ColorTarget { format: COLOR_FORMAT, blend, write: if key.rgb_only { p::WRITE_ALL & 7 } else { p::WRITE_ALL } }];
+        let depth = key.depth.map(|(test, write)| p::Depth {
+            format: DEPTH_FORMAT,
+            test: true,
+            write,
+            compare: match test {
+                DepthTest::Always => D3D12_COMPARISON_FUNC_ALWAYS,
+                DepthTest::GreaterEqual => D3D12_COMPARISON_FUNC_GREATER_EQUAL,
+                DepthTest::Greater => D3D12_COMPARISON_FUNC_GREATER,
+                DepthTest::Never => D3D12_COMPARISON_FUNC_NEVER,
+            },
+        });
+        let pipe = Pipeline::graphics(
+            &self.ctx,
+            &p::GraphicsDesc {
+                vertex: vs,
+                fragment: Some(fs),
+                buffers: &[],
+                topology: p::Topology::TriangleList,
+                cull: p::Cull::None,
+                front_ccw: true,
+                color: &color,
+                depth,
+                sets: &[set, &self.tex_set],
+                push: 0,
+            },
+        )?;
+        self.pipes.insert(key, pipe);
+        Ok(())
+    }
+
+    /// Wraps (once) a wgpu colour texture of `format` for a render target
+    /// view (the GS path's targets: game frame buffers, UI layers).
+    fn wrap_as(&mut self, tex: &wgpu::Texture, format: DXGI_FORMAT) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+        if format == COLOR_FORMAT {
+            return self.wrap(tex, false);
+        }
+        let raw = rhi_dx12::shared::raw_texture(tex)?;
+        let key = raw.as_raw() as usize;
+        let frame = self.frame;
+        if !self.colors.contains_key(&key) {
+            let s = tex.size();
+            let img = Image::from_raw(&self.ctx, raw, format, s.width, s.height, 1, ImageUsage::COLOR_TARGET).ok()?;
+            self.colors.insert(key, Wrapped { color: img, _tex: tex.clone(), last: frame });
+        }
+        let w = self.colors.get_mut(&key)?;
+        w.last = frame;
+        Some(w.color.rtv())
+    }
+
+    /// Wraps (once) a wgpu texture for a render target or depth view.
+    fn wrap(&mut self, tex: &wgpu::Texture, depth: bool) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+        let raw = rhi_dx12::shared::raw_texture(tex)?;
+        let key = raw.as_raw() as usize;
+        let frame = self.frame;
+        let map = if depth { &mut self.depths } else { &mut self.colors };
+        if !map.contains_key(&key) {
+            let s = tex.size();
+            let (format, usage) = if depth { (DEPTH_FORMAT, ImageUsage::DEPTH_TARGET) } else { (COLOR_FORMAT, ImageUsage::COLOR_TARGET | ImageUsage::SAMPLED) };
+            let img = Image::from_raw(&self.ctx, raw, format, s.width, s.height, 1, usage).ok()?;
+            map.insert(key, Wrapped { color: img, _tex: tex.clone(), last: frame });
+        }
+        let w = map.get_mut(&key)?;
+        w.last = frame;
+        Some(if depth { w.color.dsv() } else { w.color.rtv() })
+    }
+
+    /// Records and executes `items` into `target`, in order, on the shared
+    /// queue. Call right after submitting wgpu's work up to this point.
+    pub fn encode(&mut self, target: &DxTarget, items: &[&Item]) {
+        let Some(rtv) = self.wrap(target.color, false) else { return };
+        let dsv = match target.depth {
+            Some(d) => match self.wrap(d, true) {
+                Some(h) => Some(h),
+                None => return,
+            },
+            None => None,
+        };
+        let ctx = self.ctx.clone();
+        let color_key = rhi_dx12::shared::raw_texture(target.color).map_or(0, |r| r.as_raw() as usize);
+        // Models and level geometry, fx items (particles, decals, water)
+        // and planar shadows, in item order, all on one list.
+        let mut draws: Vec<Draw> = Vec::new();
+        let mut run: Vec<&Item> = Vec::new();
+        for (i, item) in items.iter().enumerate() {
+            let fx = matches!(item, Item::Fx(_) | Item::Shadows(_));
+            if !fx {
+                run.push(item);
+            }
+            if (fx || i + 1 == items.len()) && !run.is_empty() {
+                let recs = self.prep.prepare(&target.t, &run);
+                run.clear();
+                for r in &recs {
+                    if let Some(d) = self.scene_draw(&ctx, r) {
+                        draws.push(d);
+                    }
+                }
+            }
+            match item {
+                Item::Fx(set) => self.fx_draws(&target.t, set, &mut draws),
+                Item::Shadows(s) => self.shadow_draws(&target.t, color_key, s, &mut draws),
+                _ => {}
+            }
+        }
+
+        self.flush_uploads();
+        if draws.is_empty() {
+            return;
+        }
+        let cl = match self.frames.begin() {
+            Ok(cl) => cl.clone(),
+            Err(e) => {
+                eprintln!("native dx12: {e}");
+                return;
+            }
+        };
+        let colors = [(rtv, None)];
+        rhi_dx12::cmd::begin_rendering(
+            &ctx,
+            &cl,
+            &Targets {
+                color: &colors,
+                depth: dsv.map(|h| (h, None)),
+                extent: Extent { width: target.t.size[0], height: target.t.size[1] },
+            },
+        );
+        for d in &draws {
+            match d {
+                Draw::Scene { pipe, sets, count } => {
+                    let Some(p) = self.pipes.get(pipe) else { continue };
+                    p.bind(&cl);
+                    p.bind_set(&cl, 0, &sets[0]);
+                    p.bind_set(&cl, 1, &sets[1]);
+                    // SAFETY: recording list with pipeline, root tables and targets set.
+                    unsafe { cl.DrawInstanced(*count, 1, 0, 0) };
+                }
+                Draw::Fx(f) => self.record_fx(&cl, f),
+                Draw::Shadow(sd) => {
+                    let extent = Extent { width: target.t.size[0], height: target.t.size[1] };
+                    self.record_shadow(&cl, sd, color_key, rtv, dsv, extent);
+                }
+            }
+        }
+        rhi_dx12::cmd::end_rendering(&ctx, &cl);
+        if let Err(e) = self.frames.submit() {
+            eprintln!("native dx12: submit: {e}");
+        }
+        self.slots[self.cur].wait = self.frames_value();
+        self.prep.stats.segments += 1;
+    }
+
+    /// Descriptor sets and count for one model or level record (`None`:
+    /// its mesh, texture or pipeline is missing).
+    fn scene_draw(&mut self, ctx: &Arc<Context>, r: &Rec) -> Option<Draw> {
+        let ctx = ctx.clone();
+        let pipe = match r {
+            Rec::Model { pipe, .. } | Rec::Stage { pipe, .. } => *pipe,
+        };
+        if let Err(e) = self.pipeline(pipe) {
+            eprintln!("native dx12: pipeline {pipe:?}: {e}");
+            return None;
+        }
+        let (tex, sampler) = match r {
+            Rec::Model { tex, sampler, .. } | Rec::Stage { tex, sampler, .. } => (*tex, *sampler),
+        };
+        if let Tex::Native(k) = tex {
+            if !self.textures.contains_key(&k) {
+                return None;
+            }
+        }
+        match r {
+            Rec::Model { mesh, .. } if !self.meshes.contains_key(mesh) => return None,
+            Rec::Stage { mesh, .. } if !self.stage_meshes.contains_key(mesh) => return None,
+            _ => {}
+        }
+        let set1 = self.alloc_set(2);
+        {
+            let img = match tex {
+                Tex::Dummy => &self.dummy,
+                Tex::Native(k) => &self.textures[&k],
+            };
+            let pool = &self.slots[self.cur].pools[self.slots[self.cur].pool_at];
+            pool.write_image(&set1, 0, 0, BindKind::Texture, img);
+            pool.write_sampler(&set1, 1, &self.samplers[sampler]);
+        }
+        match r {
+            Rec::Model { params, mesh, joints, prev_joints, vertices, continuous, .. } => {
+                let set0 = self.alloc_set(0);
+                let mats = |j: &[sor_native::items::Mat4]| -> Vec<u8> {
+                    if j.is_empty() {
+                        vec![0u8; 64]
+                    } else {
+                        bytemuck::cast_slice(j).to_vec()
+                    }
+                };
+                let jb = mats(joints);
+                let pb = mats(prev_joints.as_deref().unwrap_or(joints));
+                let slot = &mut self.slots[self.cur];
+                let u = slot.arena.alloc(&ctx, bytemuck::bytes_of(params));
+                let j = slot.arena.alloc(&ctx, &jb);
+                let pj = slot.arena.alloc(&ctx, &pb);
+                let m = &self.meshes[mesh];
+                let pool = &slot.pools[slot.pool_at];
+                let ch = &slot.arena.chunks;
+                pool.write_buffer(&set0, 0, BindKind::Uniform, &ch[u.0], u.1, std::mem::size_of_val(params) as u64);
+                pool.write_buffer(&set0, 1, BindKind::StorageRead, &m.verts, 0, m.vsize);
+                match (&m.tris_cont, *continuous) {
+                    (Some((t, size)), true) => pool.write_buffer(&set0, 2, BindKind::StorageRead, t, 0, *size),
+                    _ => pool.write_buffer(&set0, 2, BindKind::StorageRead, &m.tris, 0, m.tsize),
+                }
+                pool.write_buffer(&set0, 3, BindKind::StorageRead, &ch[j.0], j.1, jb.len() as u64);
+                pool.write_buffer(&set0, 4, BindKind::StorageRead, &ch[pj.0], pj.1, pb.len() as u64);
+                Some(Draw::Scene { pipe, sets: [set0, set1], count: *vertices })
+            }
+            Rec::Stage { params, mesh, first, count, per, .. } => {
+                let set0 = self.alloc_set(1);
+                let slot = &mut self.slots[self.cur];
+                let u = slot.arena.alloc(&ctx, bytemuck::bytes_of(params));
+                let m = &self.stage_meshes[mesh];
+                let pool = &slot.pools[slot.pool_at];
+                let ch = &slot.arena.chunks;
+                pool.write_buffer(&set0, 0, BindKind::Uniform, &ch[u.0], u.1, std::mem::size_of_val(params) as u64);
+                pool.write_buffer(&set0, 1, BindKind::StorageRead, &m.verts, 0, m.vsize);
+                // The group's triangles from the view's start: D3D's
+                // SV_VertexID starts at 0 whatever the draw's start.
+                pool.write_buffer(&set0, 2, BindKind::StorageRead, &m.tris, *first as u64 * 4, *count as u64 * 4);
+                Some(Draw::Scene { pipe, sets: [set0, set1], count: count * per })
+            }
+        }
+    }
+
+    /// Records pending uploads on a list of their own and executes it
+    /// (buffers go back to COMMON after it, where draws can read them).
+    fn flush_uploads(&mut self) {
+        if self.uploads.is_empty() {
+            return;
+        }
+        // Uploads on their own list first: buffers go back to COMMON after
+        // it, where draws can read them (implicit promotion).
+        let uploads = std::mem::take(&mut self.uploads);
+        if !uploads.is_empty() {
+            match self.frames.begin() {
+                Ok(cl) => {
+                    record_uploads(cl, &uploads);
+                    if let Err(e) = self.frames.submit() {
+                        eprintln!("native dx12: upload submit: {e}");
+                    }
+                }
+                Err(e) => eprintln!("native dx12: {e}"),
+            }
+        }
+        let slot_garbage = &mut self.slots[self.cur].garbage;
+        for u in uploads {
+            match u {
+                Upload::Buffer { src, .. } => slot_garbage.buffers.push(src),
+                Upload::Image { src, .. } => slot_garbage.buffers.extend(src.into_iter().map(|s| s.0)),
+            }
+        }
+        self.slots[self.cur].wait = self.frames.last_value();
+    }
+
+    /// The fence value of the last list submitted.
+    fn frames_value(&self) -> u64 {
+        self.frames.last_value()
+    }
+}
+
+/// SAFETY of the calls: `cl` is recording; resources are live until the
+/// slot's fence passes.
+/// A set of `layout` from `slot`'s pools (a new pool when they are full).
+fn alloc_in(ctx: &Arc<Context>, slot: &mut Slot, layout: &SetLayout) -> DescriptorSet {
+    loop {
+        if slot.pool_at == slot.pools.len() {
+            slot.pools.push(DescriptorPool::with_capacity(ctx, POOL_VIEWS, POOL_SAMPLERS).expect("native: descriptor pool"));
+        }
+        match slot.pools[slot.pool_at].alloc(layout) {
+            Ok(s) => return s,
+            Err(_) => slot.pool_at += 1,
+        }
+    }
+}
+
+fn record_uploads(cl: &ID3D12GraphicsCommandList, uploads: &[Upload]) {
+    for u in uploads {
+        match u {
+            Upload::Buffer { src, dst, size } => unsafe {
+                cl.CopyBufferRegion(dst, 0, &src.raw, 0, *size);
+            },
+            Upload::Image { src, dst } => {
+                rhi_dx12::cmd::transition_raw(cl, dst, Use::UNDEFINED, Use::COPY_DST);
+                for (level, (buf, w, h, pitch)) in src.iter().enumerate() {
+                    let to = D3D12_TEXTURE_COPY_LOCATION {
+                        // SAFETY: borrowed COM pointer for the call (never released by it).
+                        pResource: unsafe { std::mem::transmute_copy(dst) },
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: level as u32 },
+                    };
+                    let from = D3D12_TEXTURE_COPY_LOCATION {
+                        // SAFETY: as above.
+                        pResource: unsafe { std::mem::transmute_copy(&buf.raw) },
+                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                            PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                                Offset: 0,
+                                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                                    Width: *w,
+                                    Height: *h,
+                                    Depth: 1,
+                                    RowPitch: *pitch,
+                                },
+                            },
+                        },
+                    };
+                    // SAFETY: recording; locations describe live resources.
+                    unsafe { cl.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+                }
+                rhi_dx12::cmd::transition_raw(cl, dst, Use::COPY_DST, Use::SAMPLED);
+            }
+        }
+    }
+}
+
+impl Drop for Dx12Native {
+    fn drop(&mut self) {
+        let _ = self.frames.wait_all();
+    }
+}

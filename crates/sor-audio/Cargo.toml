@@ -1,0 +1,14 @@
+[package]
+name = "sor-audio"
+description = "PC-native sound: the game's IOP sound modules (CMS streams, Capcom sound driver) reimplemented on the host, mixed to 48 kHz stereo"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+sor-platform.workspace = true
+
+[lints]
+workspace = true

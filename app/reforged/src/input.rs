@@ -1,0 +1,920 @@
+//! Keyboard and mouse to PS2 pad 1.
+//!
+//! Every pad button and both sticks can be driven from the keyboard and
+//! mouse. Bindings live in `controls.ini` in the folder the game is started
+//! from; it is written with the defaults on first run and can be edited
+//! freely (one action per line, several inputs separated by commas).
+//!
+//! Mouse look: click inside the window to capture the mouse, and mouse
+//! movement then drives the right stick. Menus and focus loss release it.
+//! Esc always presses Start (pause, skip cutscenes); Alt+F4 quits.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use sor_platform::pad::PadInput;
+use winit::event::MouseButton;
+use winit::keyboard::KeyCode;
+
+/// libpad button bits, active high: `(data[2] << 8) | data[3]`.
+pub mod btn {
+    pub const SELECT: u16 = 0x0100;
+    pub const L3: u16 = 0x0200;
+    pub const R3: u16 = 0x0400;
+    pub const START: u16 = 0x0800;
+    pub const UP: u16 = 0x1000;
+    pub const RIGHT: u16 = 0x2000;
+    pub const DOWN: u16 = 0x4000;
+    pub const LEFT: u16 = 0x8000;
+    pub const L2: u16 = 0x0001;
+    pub const R2: u16 = 0x0002;
+    pub const L1: u16 = 0x0004;
+    pub const R1: u16 = 0x0008;
+    pub const TRIANGLE: u16 = 0x0010;
+    pub const CIRCLE: u16 = 0x0020;
+    pub const CROSS: u16 = 0x0040;
+    pub const SQUARE: u16 = 0x0080;
+}
+
+/// What a physical input does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Action {
+    Button(u16),
+    /// Left stick: 0 up, 1 down, 2 left, 3 right.
+    LStick(u8),
+    /// Right stick: 0 up, 1 down, 2 left, 3 right.
+    RStick(u8),
+    /// Held: the left stick moves at half tilt.
+    Walk,
+    /// PC: while locked on, switch to the next target (a short right-stick
+    /// flick, the game's own way of picking another target).
+    LockSwitch,
+}
+
+/// A physical input that can be bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Input {
+    Key(KeyCode),
+    Mouse(MouseButton),
+    WheelUp,
+    WheelDown,
+}
+
+/// Action names in `controls.ini`, in file order, with their defaults.
+const ACTIONS: &[(&str, Action, &str)] = &[
+    ("left_stick_up", Action::LStick(0), "W"),
+    ("left_stick_down", Action::LStick(1), "S"),
+    ("left_stick_left", Action::LStick(2), "A"),
+    ("left_stick_right", Action::LStick(3), "D"),
+    ("walk", Action::Walk, "LeftCtrl"),
+    ("right_stick_up", Action::RStick(0), "I"),
+    ("right_stick_down", Action::RStick(1), "K"),
+    ("right_stick_left", Action::RStick(2), "J"),
+    ("right_stick_right", Action::RStick(3), "L"),
+    ("cross", Action::Button(btn::CROSS), "Space, Z"),
+    ("circle", Action::Button(btn::CIRCLE), "E, X"),
+    ("square", Action::Button(btn::SQUARE), "Mouse1"),
+    ("triangle", Action::Button(btn::TRIANGLE), "Mouse2"),
+    ("l1", Action::Button(btn::L1), "Q"),
+    ("r1", Action::Button(btn::R1), "LeftShift, Mouse5"),
+    ("l2", Action::Button(btn::L2), "Tab, Mouse4"),
+    ("r2", Action::Button(btn::R2), "R"),
+    ("l3", Action::Button(btn::L3), "C"),
+    ("r3", Action::Button(btn::R3), "Mouse3, V"),
+    ("start", Action::Button(btn::START), "Enter"),
+    ("select", Action::Button(btn::SELECT), "Backspace"),
+    ("dpad_up", Action::Button(btn::UP), "Up, WheelUp"),
+    ("dpad_down", Action::Button(btn::DOWN), "Down, WheelDown"),
+    ("dpad_left", Action::Button(btn::LEFT), "Left"),
+    ("dpad_right", Action::Button(btn::RIGHT), "Right"),
+    ("lock_switch", Action::LockSwitch, "F"),
+];
+
+/// Names for the PC settings menu, in `ACTIONS` order.
+pub const ACTION_LABELS: &[&str] = &[
+    "Move forward",
+    "Move back",
+    "Move left",
+    "Move right",
+    "Walk (hold)",
+    "Camera up",
+    "Camera down",
+    "Camera left",
+    "Camera right",
+    "Main weapon attack",
+    "Search / pick up",
+    "Sub-weapon attack",
+    "Throw weapon / back",
+    "Guard",
+    "Lock-on (hold)",
+    "Crouch",
+    "R2",
+    "L3",
+    "Centre camera",
+    "Pause",
+    "Map",
+    "Drop helmet",
+    "D-pad down",
+    "Drop sub-weapon",
+    "Drop main weapon",
+    "Switch lock-on target",
+];
+
+/// The PS2 button behind each action, `None` for sticks and walk.
+pub const ACTION_PS2: &[Option<&str>] = &[
+    None, None, None, None, None, None, None, None, None,
+    Some("Cross"), Some("Circle"), Some("Square"), Some("Triangle"), Some("L1"), Some("R1"),
+    Some("L2"), Some("R2"), Some("L3"), Some("R3"), Some("Start"), Some("Select"),
+    Some("D-pad up"), Some("D-pad down"), Some("D-pad left"), Some("D-pad right"),
+    None,
+];
+
+/// Short names printed on the keyboard picture.
+pub const ACTION_TAGS: &[&str] = &[
+    "Fwd", "Back", "Left", "Right", "Walk", "Cam U", "Cam D", "Cam L", "Cam R",
+    "Attack", "Grab", "Sub", "Throw", "Guard", "Lock", "Crouch", "R2", "L3", "Centre", "Pause", "Map",
+    "Helmet", "D-Dn", "Drop S", "Drop W", "Switch",
+];
+
+pub struct Controls {
+    binds: HashMap<Input, Vec<Action>>,
+    /// Inputs bound to each action, in `ACTIONS` order (the file's lists).
+    lists: Vec<Vec<Input>>,
+    /// Mouse look speed (1.0 = full tilt at 40 mouse units a frame).
+    sensitivity: f32,
+    path: PathBuf,
+    /// Controller button for each PS2 button.
+    pub pad_map: crate::gamepad::PadMap,
+    /// Mouse units for a full right-stick tilt within one tick.
+    mouse_full: f32,
+    pub invert_y: bool,
+    /// Held inputs.
+    held: HashMap<Input, ()>,
+    /// Wheel notches: ticks left to hold the bound action.
+    wheel: [u8; 2],
+    /// Mouse motion since the last tick.
+    mouse_delta: (f64, f64),
+    /// Smoothed right-stick value from the mouse, -1..1.
+    mouse_stick: (f32, f32),
+    /// Native mouse look: the mouse turns the camera by angle (not as a
+    /// right stick). Motion since the last `take_look`, sensitivity and
+    /// invert applied.
+    pub native_camera: bool,
+    /// PC camera: a free orbit around the player that only the mouse and
+    /// right stick turn (no auto-recentring), held at a steady distance.
+    /// `false` keeps the original follow camera.
+    pub orbit_camera: bool,
+    look: (f32, f32),
+    pub captured: bool,
+    /// Controller dead zones and trigger threshold.
+    pub pad_settings: crate::gamepad::PadSettings,
+    /// In menus, Circle goes back (sent as the game's Triangle) and only
+    /// Cross confirms, as in most modern games. `false` keeps the
+    /// original PAL layout (Cross or Circle confirm, Triangle back).
+    pub circle_back: bool,
+    /// PC option: Start (Esc) skips any in-engine cutscene, not only the
+    /// ones the game lets you skip.
+    pub skip_cutscenes: bool,
+    /// PC lock-on (R1): `true` = press once to lock on and again to let go;
+    /// `false` = hold, as the original.
+    pub lockon_toggle: bool,
+    /// PC: a marker over the locked-on target.
+    pub lockon_marker: bool,
+    /// The switch-target input: held last tick, and pressed this tick.
+    switch_prev: bool,
+    switch_edge: bool,
+    /// Set when a key or mouse input arrived since `take_used`.
+    used: bool,
+}
+
+impl Controls {
+    /// Loads `controls.ini` from `dir`, writing the defaults if it is missing.
+    pub fn load(dir: &Path) -> Controls {
+        let path = dir.join("controls.ini");
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(_) => {
+                let t = default_file();
+                if let Err(e) = std::fs::write(&path, &t) {
+                    eprintln!("reforged: could not write {}: {e}", path.display());
+                } else {
+                    println!("reforged: wrote default controls to {}", path.display());
+                }
+                t
+            }
+        };
+        let c = Controls::parse(&text, &path);
+        println!("reforged: controls from {}", path.display());
+        c
+    }
+
+    fn parse(text: &str, path: &PathBuf) -> Controls {
+        let mut c = Controls {
+            binds: HashMap::new(),
+            lists: vec![Vec::new(); ACTIONS.len()],
+            sensitivity: 1.0,
+            path: path.clone(),
+            pad_map: Default::default(),
+            mouse_full: 40.0,
+            pad_settings: Default::default(),
+            circle_back: true,
+            skip_cutscenes: true,
+            lockon_toggle: false,
+            lockon_marker: true,
+            switch_prev: false,
+            switch_edge: false,
+            used: false,
+            invert_y: false,
+            held: HashMap::new(),
+            wheel: [0; 2],
+            mouse_delta: (0.0, 0.0),
+            mouse_stick: (0.0, 0.0),
+            native_camera: true,
+            orbit_camera: true,
+            look: (0.0, 0.0),
+            captured: false,
+        };
+        let mut seen: Vec<&str> = Vec::new();
+        for (n, line) in text.lines().enumerate() {
+            let line = line.split(['#', ';']).next().unwrap_or("").trim();
+            if line.is_empty() || line.starts_with('[') {
+                continue;
+            }
+            let Some((k, v)) = line.split_once('=') else {
+                eprintln!(
+                    "reforged: {}:{}: expected name = value",
+                    path.display(),
+                    n + 1
+                );
+                continue;
+            };
+            let (k, v) = (k.trim().to_ascii_lowercase(), v.trim());
+            match k.as_str() {
+                "mouse_sensitivity" => match v.parse::<f32>() {
+                    // 1.0 = full tilt at 40 mouse units per frame.
+                    Ok(s) if s > 0.0 => c.set_sensitivity(s),
+                    _ => eprintln!("reforged: {}:{}: bad sensitivity", path.display(), n + 1),
+                },
+                "invert_mouse_y" => c.invert_y = matches!(v, "1" | "true" | "yes" | "on"),
+                "native_mouse_camera" => {
+                    c.native_camera = !matches!(v, "0" | "false" | "no" | "off")
+                }
+                "orbit_camera" => c.orbit_camera = !matches!(v, "0" | "false" | "no" | "off"),
+                "lockon_mode" => c.lockon_toggle = v.eq_ignore_ascii_case("toggle"),
+                "lockon_marker" => c.lockon_marker = !matches!(v, "0" | "false" | "no" | "off"),
+                "skip_cutscenes" => c.skip_cutscenes = !matches!(v, "0" | "false" | "no" | "off"),
+                "menu_circle_goes_back" => {
+                    c.circle_back = !matches!(v, "0" | "false" | "no" | "off")
+                }
+                "stick_deadzone" | "stick_outer" | "trigger_threshold" => match v.parse::<f32>() {
+                    Ok(x) if (0.0..=1.0).contains(&x) => match k.as_str() {
+                        "stick_deadzone" => c.pad_settings.inner = x,
+                        "stick_outer" => c.pad_settings.outer = x,
+                        _ => c.pad_settings.trigger = x,
+                    },
+                    _ => eprintln!("reforged: {}:{}: expected 0..1", path.display(), n + 1),
+                },
+                _ if k.starts_with("pad_") => {
+                    let i = crate::gamepad::PS2_BUTTONS.iter().position(|b| b.1 == k);
+                    match (i, crate::gamepad::parse_button(v)) {
+                        (Some(i), Some(b)) => c.pad_map.assign(i, b),
+                        _ => eprintln!("reforged: {}:{}: bad controller binding", path.display(), n + 1),
+                    }
+                }
+                _ => {
+                    let Some(&(name, _, _)) = ACTIONS.iter().find(|a| a.0 == k) else {
+                        eprintln!(
+                            "reforged: {}:{}: unknown action `{k}`",
+                            path.display(),
+                            n + 1
+                        );
+                        continue;
+                    };
+                    seen.push(name);
+                    let i = ACTIONS.iter().position(|a| a.0 == name).unwrap_or(0);
+                    c.bind_list(i, v, &format!("{}:{}", path.display(), n + 1));
+                }
+            }
+        }
+        // Actions missing from an older file keep their defaults.
+        for (i, &(name, _, def)) in ACTIONS.iter().enumerate() {
+            if !seen.contains(&name) {
+                c.bind_list(i, def, "default");
+            }
+        }
+        c.rebuild();
+        c
+    }
+
+    fn bind_list(&mut self, action: usize, list: &str, at: &str) {
+        for name in list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            match parse_input(name) {
+                Some(i) => {
+                    if !self.lists[action].contains(&i) {
+                        self.lists[action].push(i)
+                    }
+                }
+                None => eprintln!("reforged: {at}: unknown key or button `{name}`"),
+            }
+        }
+    }
+
+    /// Rebuilds the input-to-action table from the per-action lists.
+    fn rebuild(&mut self) {
+        self.binds.clear();
+        for (i, list) in self.lists.iter().enumerate() {
+            for &inp in list {
+                self.binds.entry(inp).or_default().push(ACTIONS[i].1);
+            }
+        }
+        // Esc is the PC pause / skip key, whatever the file says.
+        self.binds
+            .entry(Input::Key(KeyCode::Escape))
+            .or_default()
+            .push(Action::Button(btn::START));
+    }
+
+    pub fn sensitivity(&self) -> f32 {
+        self.sensitivity
+    }
+
+    pub fn set_sensitivity(&mut self, s: f32) {
+        self.sensitivity = s.clamp(0.05, 10.0);
+        self.mouse_full = 40.0 / self.sensitivity;
+    }
+
+    /// The inputs bound to action `i`.
+    pub fn bindings(&self, i: usize) -> &[Input] {
+        &self.lists[i]
+    }
+
+    /// Binds `input` to action `i` in `slot` (0 first, 1 second), or
+    /// clears the slot. An input bound elsewhere moves here. Returns a
+    /// note for the player, or an error when the input cannot be bound.
+    pub fn set_binding(&mut self, i: usize, slot: usize, input: Option<Input>) -> Result<Option<String>, String> {
+        let mut note = None;
+        if let Some(inp) = input {
+            let name = input_name(inp).ok_or("That key can't be bound.")?;
+            if matches!(inp, Input::Key(KeyCode::Escape)) {
+                return Err("Esc is kept for pause and the menus.".into());
+            }
+            if let Input::Key(k) = inp {
+                if crate::settings_menu::RESERVED_KEYS.contains(&k) {
+                    return Err(format!("{} is kept for a PC function.", display_name(inp)));
+                }
+            }
+            if self.lists[i].contains(&inp) {
+                // Already here: just move it to this slot.
+                self.lists[i].retain(|&x| x != inp);
+            }
+            for (j, list) in self.lists.iter_mut().enumerate() {
+                if j != i && list.contains(&inp) {
+                    list.retain(|&x| x != inp);
+                    note = Some(format!("{} moved from {}.", display_name(inp), ACTION_LABELS[j]));
+                }
+            }
+            let _ = name;
+            let list = &mut self.lists[i];
+            if slot < list.len() {
+                list[slot] = inp;
+            } else {
+                list.push(inp);
+            }
+        } else if slot < self.lists[i].len() {
+            self.lists[i].remove(slot);
+        }
+        self.rebuild();
+        self.held.clear();
+        Ok(note)
+    }
+
+    /// Puts every keyboard and mouse binding back to its default.
+    pub fn reset_keys(&mut self) {
+        self.lists = vec![Vec::new(); ACTIONS.len()];
+        for (i, &(_, _, def)) in ACTIONS.iter().enumerate() {
+            self.bind_list(i, def, "default");
+        }
+        self.set_sensitivity(1.0);
+        self.invert_y = false;
+        self.rebuild();
+    }
+
+    /// Writes the settings back to `controls.ini`, in the default file's
+    /// layout.
+    pub fn save(&self) {
+        if let Err(e) = std::fs::write(&self.path, self.to_file()) {
+            eprintln!("reforged: could not save {}: {e}", self.path.display());
+        }
+    }
+
+    fn to_file(&self) -> String {
+        let p = &self.pad_settings;
+        let mut s = format!(
+            "{HEADER}\
+             mouse_sensitivity = {}\n\
+             invert_mouse_y = {}\n\
+             # The mouse turns the camera by angle, like a PC game (false = the\n\
+             # mouse acts as the right stick).\n\
+             native_mouse_camera = {}\n\
+             # Free orbit camera around the player, turned only by the mouse and\n\
+             # right stick (false = the original follow camera).\n\
+             orbit_camera = {}\n\n\
+             # Controllers: Xbox, PlayStation and others, by button position.\n\
+             # Dead zones are stick tilt from 0 to 1.\n\
+             stick_deadzone = {}\n\
+             stick_outer = {}\n\
+             trigger_threshold = {}\n\
+             # Menus: Cross / A confirms and Circle / B goes back (modern layout).\n\
+             # false = the original PAL layout (Cross or Circle confirm, Triangle back).\n\
+             menu_circle_goes_back = {}\n\
+             # Start / Esc skips every in-engine cutscene (false = only the ones\n\
+             # the original lets you skip).\n\
+             skip_cutscenes = {}\n\
+             # Lock-on (R1 on the PS2): hold (as the original) or toggle (press\n\
+             # to lock on, again to let go). Switch target with lock_switch below,\n\
+             # a flick of the mouse or the right stick.\n\
+             lockon_mode = {}\n\
+             # A marker over the target you are locked on to.\n\
+             lockon_marker = {}\n\n",
+            round2(self.sensitivity),
+            self.invert_y,
+            self.native_camera,
+            self.orbit_camera,
+            round2(p.inner),
+            round2(p.outer),
+            round2(p.trigger),
+            self.circle_back,
+            self.skip_cutscenes,
+            if self.lockon_toggle { "toggle" } else { "hold" },
+            self.lockon_marker,
+        );
+        for (i, &(name, _, _)) in ACTIONS.iter().enumerate() {
+            let list: Vec<String> = self.lists[i].iter().filter_map(|&x| input_name(x)).collect();
+            s.push_str(&format!("{name} = {}\n", list.join(", ")));
+        }
+        s.push_str(PAD_HEADER);
+        for (i, &(_, name, _)) in crate::gamepad::PS2_BUTTONS.iter().enumerate() {
+            let b = crate::gamepad::button_name(self.pad_map.0[i]).unwrap_or("South");
+            s.push_str(&format!("{name} = {b}\n"));
+        }
+        s
+    }
+
+    #[cfg(test)]
+    pub fn is_bound(&self, i: Input) -> bool {
+        self.binds.contains_key(&i)
+    }
+
+    pub fn press(&mut self, i: Input) {
+        self.used = true;
+        self.held.insert(i, ());
+    }
+
+    pub fn release(&mut self, i: Input) {
+        self.held.remove(&i);
+    }
+
+    /// One wheel notch (positive = up).
+    pub fn wheel(&mut self, notches: f32) {
+        self.used = true;
+        if notches > 0.0 {
+            self.wheel[0] = 3;
+        } else if notches < 0.0 {
+            self.wheel[1] = 3;
+        }
+    }
+
+    pub fn mouse_motion(&mut self, dx: f64, dy: f64) {
+        if self.captured {
+            self.used = true;
+            self.mouse_delta.0 += dx;
+            self.mouse_delta.1 += dy;
+        }
+    }
+
+    /// Lets go of everything (focus lost, mouse released).
+    pub fn clear(&mut self) {
+        self.held.clear();
+        self.wheel = [0; 2];
+        self.mouse_delta = (0.0, 0.0);
+        self.mouse_stick = (0.0, 0.0);
+    }
+
+    /// The pad state for the coming tick.
+    /// Mouse motion for native look since the last call (counts, with
+    /// sensitivity and invert applied).
+    pub fn take_look(&mut self) -> (f32, f32) {
+        std::mem::take(&mut self.look)
+    }
+
+    /// Mouse motion that has arrived since the last tick and not reached
+    /// the game yet (counts, sensitivity and invert applied), for turning
+    /// the view at display rate between game frames.
+    pub fn pending_look(&self) -> (f32, f32) {
+        let dy = if self.invert_y { -self.mouse_delta.1 } else { self.mouse_delta.1 };
+        (
+            self.mouse_delta.0 as f32 * self.sensitivity,
+            dy as f32 * self.sensitivity,
+        )
+    }
+
+    /// True on the tick the switch-target input went down.
+    pub fn take_switch(&mut self) -> bool {
+        std::mem::take(&mut self.switch_edge)
+    }
+
+    /// True once after keyboard or mouse input.
+    pub fn take_used(&mut self) -> bool {
+        std::mem::take(&mut self.used)
+    }
+
+    /// The pad state for the coming tick, from keyboard and mouse alone.
+    #[cfg(test)]
+    pub fn pad(&mut self) -> PadInput {
+        self.pad_with(None)
+    }
+
+    /// The pad state for the coming tick: keyboard and mouse merged with a
+    /// controller (buttons combined, the larger tilt wins on each stick).
+    pub fn pad_with(&mut self, gp: Option<crate::gamepad::PadState>) -> PadInput {
+        let mut buttons = 0u16;
+        let mut l = [false; 4];
+        let mut r = [false; 4];
+        let mut walk = false;
+        let mut sw = false;
+        let mut apply = |a: Action| match a {
+            Action::Button(b) => buttons |= b,
+            Action::LStick(d) => l[d as usize] = true,
+            Action::RStick(d) => r[d as usize] = true,
+            Action::Walk => walk = true,
+            Action::LockSwitch => sw = true,
+        };
+        let mut active: Vec<Input> = self.held.keys().copied().collect();
+        if self.wheel[0] > 0 {
+            active.push(Input::WheelUp);
+            self.wheel[0] -= 1;
+        }
+        if self.wheel[1] > 0 {
+            active.push(Input::WheelDown);
+            self.wheel[1] -= 1;
+        }
+        for i in active {
+            if let Some(acts) = self.binds.get(&i) {
+                for &a in acts {
+                    apply(a);
+                }
+            }
+        }
+
+        self.switch_edge = sw && !self.switch_prev;
+        self.switch_prev = sw;
+        let dir = |d: &[bool; 4]| {
+            let x = d[3] as i32 as f32 - d[2] as i32 as f32;
+            let y = d[1] as i32 as f32 - d[0] as i32 as f32;
+            // Diagonals go to the corner, as a DualShock 2 reports a stick
+            // pushed fully into its gate: the game reads each axis for the
+            // run speed, so a scaled-down diagonal would only walk.
+            (x, y)
+        };
+        let (mut lx, mut ly) = dir(&l);
+        if walk {
+            lx *= 0.5;
+            ly *= 0.5;
+        }
+
+        // Mouse: this tick's motion, blended with the last value so slow
+        // movement does not flicker between centre and tilt.
+        let mut dy = self.mouse_delta.1 as f32;
+        if self.invert_y {
+            dy = -dy;
+        }
+        let (mut mx, mut my) = (
+            (self.mouse_delta.0 as f32 / self.mouse_full).clamp(-1.0, 1.0),
+            (dy / self.mouse_full).clamp(-1.0, 1.0),
+        );
+        if self.native_camera || self.orbit_camera {
+            // The camera takes the motion itself (see `take_look`).
+            self.look.0 += self.mouse_delta.0 as f32 * self.sensitivity;
+            self.look.1 += dy * self.sensitivity;
+            (mx, my) = (0.0, 0.0);
+        }
+        self.mouse_delta = (0.0, 0.0);
+        self.mouse_stick.0 = self.mouse_stick.0 * 0.4 + mx * 0.6;
+        self.mouse_stick.1 = self.mouse_stick.1 * 0.4 + my * 0.6;
+        if self.mouse_stick.0.abs() < 0.01 {
+            self.mouse_stick.0 = 0.0;
+        }
+        if self.mouse_stick.1.abs() < 0.01 {
+            self.mouse_stick.1 = 0.0;
+        }
+        let (kx, ky) = dir(&r);
+        let rx = (kx + self.mouse_stick.0).clamp(-1.0, 1.0);
+        let ry = (ky + self.mouse_stick.1).clamp(-1.0, 1.0);
+        let (mut rx, mut ry, mut lx, mut ly) = (rx, ry, lx, ly);
+        if let Some(g) = gp {
+            buttons |= g.buttons;
+            let bigger = |a: (f32, f32), b: (f32, f32)| {
+                if b.0.hypot(b.1) > a.0.hypot(a.1) {
+                    b
+                } else {
+                    a
+                }
+            };
+            (lx, ly) = bigger((lx, ly), g.left);
+            (rx, ry) = bigger((rx, ry), g.right);
+        }
+
+        PadInput {
+            buttons,
+            sticks: [axis(rx), axis(ry), axis(lx), axis(ly)],
+            ..Default::default()
+        }
+    }
+}
+
+/// -1..1 to the pad's 0..255 with 0x80 centred (down / right positive).
+fn axis(v: f32) -> u8 {
+    let v = v.clamp(-1.0, 1.0);
+    let s = if v < 0.0 { 128.0 } else { 127.0 };
+    (128.0 + v * s).round().clamp(0.0, 255.0) as u8
+}
+
+const HEADER: &str = "# Shadow of Rome: Reforged keyboard and mouse controls (pad 1).\n\
+# The in-game PC Settings menu (F1) changes everything here; you can also\n\
+# edit this file by hand while the game is closed.\n\
+# One action per line; several inputs separated by commas.\n\
+# Keys: A-Z, 0-9, F1-F12, Space, Enter, Tab, Backspace, Up, Down, Left, Right,\n\
+#   LeftShift, RightShift, LeftCtrl, RightCtrl, LeftAlt, RightAlt, CapsLock,\n\
+#   Insert, Delete, Home, End, PageUp, PageDown, Numpad0-Numpad9, or any winit\n\
+#   KeyCode name such as Semicolon or Backquote.\n\
+# Mouse: Mouse1 (left), Mouse2 (right), Mouse3 (middle), Mouse4 (back),\n\
+#   Mouse5 (forward), Mouse6 and up for extra buttons, WheelUp, WheelDown.\n\
+# Click in the game window to capture the mouse for the right stick;\n\
+# menus give the pointer back. Esc is always Start (pause, skip\n\
+# cutscenes). Alt+F4 quits. F11 toggles fullscreen.\n\
+# Delete this file to get the defaults back.\n\n";
+
+const PAD_HEADER: &str = "\n# Controller buttons for each PS2 button, by position:\n\
+# South East West North (face buttons), L1 R1 (bumpers), L2 R2 (triggers),\n\
+# L3 R3 (stick clicks), Start, Select, Home, Up Down Left Right (d-pad).\n";
+
+fn round2(v: f32) -> f32 {
+    (v * 100.0).round() / 100.0
+}
+
+/// The `controls.ini` name of an input, if it has one that reads back.
+pub fn input_name(i: Input) -> Option<String> {
+    let n = match i {
+        Input::WheelUp => "WheelUp".to_string(),
+        Input::WheelDown => "WheelDown".to_string(),
+        Input::Mouse(MouseButton::Left) => "Mouse1".into(),
+        Input::Mouse(MouseButton::Right) => "Mouse2".into(),
+        Input::Mouse(MouseButton::Middle) => "Mouse3".into(),
+        Input::Mouse(MouseButton::Back) => "Mouse4".into(),
+        Input::Mouse(MouseButton::Forward) => "Mouse5".into(),
+        Input::Mouse(MouseButton::Other(n)) if n >= 5 => format!("Mouse{}", n + 1),
+        Input::Mouse(_) => return None,
+        Input::Key(k) => {
+            use KeyCode::*;
+            let d = format!("{k:?}");
+            match k {
+                ArrowUp => "Up".into(),
+                ArrowDown => "Down".into(),
+                ArrowLeft => "Left".into(),
+                ArrowRight => "Right".into(),
+                ShiftLeft => "LeftShift".into(),
+                ShiftRight => "RightShift".into(),
+                ControlLeft => "LeftCtrl".into(),
+                ControlRight => "RightCtrl".into(),
+                AltLeft => "LeftAlt".into(),
+                AltRight => "RightAlt".into(),
+                _ => {
+                    if let Some(l) = d.strip_prefix("Key") {
+                        l.to_string()
+                    } else if let Some(l) = d.strip_prefix("Digit") {
+                        l.to_string()
+                    } else {
+                        d
+                    }
+                }
+            }
+        }
+    };
+    (parse_input(&n) == Some(i)).then_some(n)
+}
+
+/// A friendlier name for the settings menu: "Left Shift", "Mouse 4".
+pub fn display_name(i: Input) -> String {
+    let Some(n) = input_name(i) else { return "?".into() };
+    match i {
+        Input::Mouse(MouseButton::Left) => return "Left Click".into(),
+        Input::Mouse(MouseButton::Right) => return "Right Click".into(),
+        Input::Mouse(MouseButton::Middle) => return "Middle Click".into(),
+        Input::Mouse(MouseButton::Back) => return "Mouse Back".into(),
+        Input::Mouse(MouseButton::Forward) => return "Mouse Forward".into(),
+        Input::WheelUp => return "Wheel Up".into(),
+        Input::WheelDown => return "Wheel Down".into(),
+        _ => {}
+    }
+    let mut out = String::new();
+    let b: Vec<char> = n.chars().collect();
+    for (k, &c) in b.iter().enumerate() {
+        // Space between words and before trailing digits: "Left Shift",
+        // "Mouse 6", "Numpad 4".
+        if k > 0 && ((c.is_ascii_uppercase() && b[k - 1].is_ascii_lowercase())
+            || (c.is_ascii_digit() && b[k - 1].is_ascii_alphabetic() && n.len() > 3 && !n.starts_with('F')))
+        {
+            out.push(' ');
+        }
+        out.push(c);
+    }
+    match out.as_str() {
+        "Up" => "Up Arrow".into(),
+        "Down" => "Down Arrow".into(),
+        "Left" => "Left Arrow".into(),
+        "Right" => "Right Arrow".into(),
+        _ => out,
+    }
+}
+
+fn default_file() -> String {
+    Controls::parse("", &PathBuf::from("controls.ini")).to_file()
+}
+
+fn parse_input(name: &str) -> Option<Input> {
+    let n = name.to_ascii_lowercase().replace(['_', ' ', '-'], "");
+    let mouse = |b| Some(Input::Mouse(b));
+    match n.as_str() {
+        "mouse1" | "mouseleft" | "lmb" => return mouse(MouseButton::Left),
+        "mouse2" | "mouseright" | "rmb" => return mouse(MouseButton::Right),
+        "mouse3" | "mousemiddle" | "mmb" => return mouse(MouseButton::Middle),
+        "mouse4" | "mouseback" => return mouse(MouseButton::Back),
+        "mouse5" | "mouseforward" => return mouse(MouseButton::Forward),
+        "wheelup" | "mousewheelup" => return Some(Input::WheelUp),
+        "wheeldown" | "mousewheeldown" => return Some(Input::WheelDown),
+        _ => {}
+    }
+    if let Some(num) = n.strip_prefix("mouse").and_then(|r| r.parse::<u16>().ok()) {
+        // winit numbers extra buttons from 0 in `Other`; Mouse6 is the first.
+        return (num >= 6).then_some(Input::Mouse(MouseButton::Other(num - 6 + 5)));
+    }
+    key_code(&n).map(Input::Key)
+}
+
+fn key_code(n: &str) -> Option<KeyCode> {
+    use KeyCode::*;
+    let b = n.as_bytes();
+    if b.len() == 1 {
+        let c = b[0];
+        const LETTERS: [KeyCode; 26] = [
+            KeyA, KeyB, KeyC, KeyD, KeyE, KeyF, KeyG, KeyH, KeyI, KeyJ, KeyK, KeyL, KeyM, KeyN,
+            KeyO, KeyP, KeyQ, KeyR, KeyS, KeyT, KeyU, KeyV, KeyW, KeyX, KeyY, KeyZ,
+        ];
+        const DIGITS: [KeyCode; 10] = [
+            Digit0, Digit1, Digit2, Digit3, Digit4, Digit5, Digit6, Digit7, Digit8, Digit9,
+        ];
+        if c.is_ascii_lowercase() {
+            return Some(LETTERS[(c - b'a') as usize]);
+        }
+        if c.is_ascii_digit() {
+            return Some(DIGITS[(c - b'0') as usize]);
+        }
+    }
+    let k = match n {
+        "space" => Space,
+        "enter" | "return" => Enter,
+        "tab" => Tab,
+        "backspace" => Backspace,
+        "escape" | "esc" => Escape,
+        "up" | "arrowup" => ArrowUp,
+        "down" | "arrowdown" => ArrowDown,
+        "left" | "arrowleft" => ArrowLeft,
+        "right" | "arrowright" => ArrowRight,
+        "leftshift" | "lshift" | "shift" | "shiftleft" => ShiftLeft,
+        "rightshift" | "rshift" | "shiftright" => ShiftRight,
+        "leftctrl" | "lctrl" | "ctrl" | "control" | "controlleft" => ControlLeft,
+        "rightctrl" | "rctrl" | "controlright" => ControlRight,
+        "leftalt" | "lalt" | "alt" | "altleft" => AltLeft,
+        "rightalt" | "ralt" | "altright" => AltRight,
+        "capslock" => CapsLock,
+        "insert" => Insert,
+        "delete" => Delete,
+        "home" => Home,
+        "end" => End,
+        "pageup" => PageUp,
+        "pagedown" => PageDown,
+        "semicolon" => Semicolon,
+        "quote" => Quote,
+        "comma" => Comma,
+        "period" => Period,
+        "slash" => Slash,
+        "backslash" => Backslash,
+        "backquote" | "grave" | "tilde" => Backquote,
+        "minus" => Minus,
+        "equal" | "equals" => Equal,
+        "bracketleft" | "leftbracket" => BracketLeft,
+        "bracketright" | "rightbracket" => BracketRight,
+        _ => {
+            if let Some(f) = n.strip_prefix('f').and_then(|r| r.parse::<u8>().ok()) {
+                const FS: [KeyCode; 12] = [F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12];
+                return FS.get((f as usize).wrapping_sub(1)).copied();
+            }
+            if let Some(d) = n.strip_prefix("numpad").and_then(|r| r.parse::<u8>().ok()) {
+                const NP: [KeyCode; 10] = [
+                    Numpad0, Numpad1, Numpad2, Numpad3, Numpad4, Numpad5, Numpad6, Numpad7,
+                    Numpad8, Numpad9,
+                ];
+                return NP.get(d as usize).copied();
+            }
+            if let Some(l) = n.strip_prefix("key").filter(|l| l.len() == 1) {
+                return key_code(l);
+            }
+            if let Some(d) = n.strip_prefix("digit").filter(|l| l.len() == 1) {
+                return key_code(d);
+            }
+            return None;
+        }
+    };
+    Some(k)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_parse_and_drive_the_pad() {
+        let mut c = Controls::parse(&default_file(), &PathBuf::from("controls.ini"));
+        for &(_, _, def) in ACTIONS {
+            for n in def.split(',') {
+                assert!(parse_input(n.trim()).is_some(), "{n}");
+            }
+        }
+        assert_eq!(c.pad().sticks, [0x80; 4]);
+        c.press(Input::Key(KeyCode::KeyW));
+        c.press(Input::Mouse(MouseButton::Left));
+        c.press(Input::Key(KeyCode::Space));
+        let p = c.pad();
+        assert_eq!(p.buttons, btn::SQUARE | btn::CROSS);
+        assert_eq!(p.sticks[3], 0);
+        assert_eq!(p.sticks[2], 0x80);
+        c.press(Input::Key(KeyCode::ControlLeft));
+        assert_eq!(c.pad().sticks[3], 0x40);
+        c.clear();
+        c.captured = true;
+        // Native look: the mouse leaves the stick alone and turns the
+        // camera through `take_look`.
+        c.mouse_motion(400.0, 0.0);
+        assert_eq!(c.pad().sticks[0], 0x80);
+        assert_eq!(c.take_look(), (400.0, 0.0));
+        // Stick mode: the mouse tilts the right stick.
+        c.native_camera = false;
+        c.orbit_camera = false;
+        c.mouse_motion(400.0, 0.0);
+        assert!(c.pad().sticks[0] > 0xc0);
+        c.wheel(1.0);
+        assert_eq!(c.pad().buttons, btn::UP);
+    }
+
+    #[test]
+    fn names_round_trip_and_save_reads_back() {
+        for &(_, _, def) in ACTIONS {
+            for n in def.split(',') {
+                let i = parse_input(n.trim()).unwrap();
+                assert!(input_name(i).is_some(), "{n}");
+            }
+        }
+        assert_eq!(input_name(Input::Key(KeyCode::Semicolon)).as_deref(), Some("Semicolon"));
+        assert_eq!(display_name(Input::Key(KeyCode::ShiftLeft)), "Left Shift");
+        assert_eq!(display_name(Input::Key(KeyCode::KeyW)), "W");
+        assert_eq!(display_name(Input::Key(KeyCode::F5)), "F5");
+        assert_eq!(display_name(Input::Key(KeyCode::Numpad4)), "Numpad 4");
+        let mut c = Controls::parse(&default_file(), &PathBuf::from("x"));
+        // Z moves from Cross to Circle.
+        let note = c.set_binding(10, 0, Some(Input::Key(KeyCode::KeyZ))).unwrap();
+        assert!(note.unwrap().contains("Main weapon attack"));
+        assert!(c.set_binding(10, 0, Some(Input::Key(KeyCode::Escape))).is_err());
+        c.set_sensitivity(2.5);
+        c.pad_map.assign(0, gilrs::Button::East);
+        c.circle_back = false;
+        let text = c.to_file();
+        let d = Controls::parse(&text, &PathBuf::from("x"));
+        assert_eq!(d.lists, c.lists);
+        assert_eq!(d.sensitivity(), 2.5);
+        assert_eq!(d.pad_map, c.pad_map);
+        assert!(!d.circle_back);
+        assert!(d.is_bound(Input::Key(KeyCode::Escape)));
+        let mut e = d;
+        e.reset_keys();
+        assert_eq!(e.bindings(9), &[Input::Key(KeyCode::Space), Input::Key(KeyCode::KeyZ)]);
+    }
+
+    #[test]
+    fn user_file_overrides_and_extra_mouse_buttons() {
+        let c = Controls::parse("cross = Mouse6, F5\n", &PathBuf::from("x"));
+        assert!(c.is_bound(Input::Mouse(MouseButton::Other(5))));
+        assert!(c.is_bound(Input::Key(KeyCode::F5)));
+        assert!(!c.is_bound(Input::Key(KeyCode::Space)));
+        assert!(c.is_bound(Input::Key(KeyCode::KeyW)));
+    }
+}

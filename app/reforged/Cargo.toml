@@ -1,0 +1,52 @@
+[package]
+name = "reforged"
+description = "Shadow of Rome: Reforged executable"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+png = "0.18"
+sor-ps2.workspace = true
+sor-sim.workspace = true
+sor-platform.workspace = true
+sor-runtime.workspace = true
+sor-gs = { path = "../../crates/sor-gs" }
+sor-render = { path = "../../crates/sor-render" }
+sor-machine = { path = "../../crates/sor-machine" }
+sor-gfx = { path = "../../crates/sor-gfx" }
+sor-mod = { path = "../../crates/sor-mod" }
+sor-install.workspace = true
+sor-enhance.workspace = true
+sor-extract.workspace = true
+sor-vu1 = { path = "../../crates/sor-vu1" }
+sor-native.workspace = true
+rhi-vk = { path = "../../crates/rhi-vk", features = ["wgpu"] }
+sor-audio.workspace = true
+cpal = "0.18"
+wgpu = "31"
+winit = "0.30"
+gilrs = "0.11"
+# DualSense / DualShock 4 over raw HID (pure-Rust backends, no C).
+hidapi = { version = "2.6", default-features = false, features = ["windows-native", "linux-native-basic-udev"] }
+pollster = "0.4"
+ab_glyph = "0.2"
+flate2 = "1"
+# Bug reports: the graphics recording is written zstd-packed (gfx-replay reads it).
+ruzstd = "0.9"
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+naga = { version = "31", features = ["wgsl-in"] }
+png = "0.18"
+
+# The folder picker on the settings menu's Saves rows.
+[target.'cfg(windows)'.dependencies]
+rhi-dx12 = { path = "../../crates/rhi-dx12", features = ["wgpu"] }
+rfd = "0.18"
+# Xbox impulse triggers (Windows.Gaming.Input).
+windows = { version = "0.62", features = ["Gaming_Input", "Foundation_Collections"] }

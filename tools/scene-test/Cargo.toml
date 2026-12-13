@@ -1,0 +1,25 @@
+[package]
+name = "scene-test"
+description = "Scene regression suite: runs saved moments of the game headless with the GS path and with native systems, compares pictures and RAM hashes, writes a contact sheet and a pass/fail report."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+sor-machine = { path = "../../crates/sor-machine" }
+sor-platform.workspace = true
+sor-gfx = { path = "../../crates/sor-gfx" }
+sor-gs = { path = "../../crates/sor-gs" }
+sor-render = { path = "../../crates/sor-render" }
+sor-vu1 = { path = "../../crates/sor-vu1" }
+native-diff = { path = "../native-diff" }
+png = "0.18"
+flate2 = "1"
+sor-install.workspace = true
+sor-mod = { path = "../../crates/sor-mod" }
+wgpu = "31"
+
+[lints]
+workspace = true

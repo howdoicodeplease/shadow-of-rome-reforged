@@ -1,0 +1,4416 @@
+//! GPU renderer for the GS command lists produced by `sor-gs`.
+//!
+//! The PS2 draws everything through the GS: a fixed-function rasteriser
+//! with its own blending formula, alpha/depth tests and swizzled 4 MB
+//! memory. This crate maps that onto a modern GPU through `wgpu` (D3D12,
+//! Vulkan or Metal):
+//!
+//! * Each GS frame buffer (`FRAME.FBP`) becomes a GPU render target at
+//!   `scale` × its GS size. With an output set, `scale` is whatever draws
+//!   the picture 1:1 on it (any size, any shape: not whole multiples), so
+//!   the game renders at the screen's resolution like a PC game. Targets
+//!   are `Rgba16Float` holding rgb/255 and alpha/128, which keeps the GS's
+//!   "0x80 = 1.0" alpha exact for blending and alpha tests.
+//! * The GS blend `((A - B) * C >> 7) + D` is split into a shader-side
+//!   premultiply (when C is the source alpha or FIX) and fixed-function
+//!   factors for the destination side (see [`blend_for`]).
+//! * Textures arrive already decoded by `sor-gs` (`Draw::texture`) and are
+//!   cached by id. A texture whose address is a render target is sampled
+//!   from the GPU copy instead, so render-to-texture effects work at any
+//!   scale.
+//! * [`Renderer::present`] reads the privileged registers (PMODE, DISPFB,
+//!   DISPLAY) to build the picture the TV would show.
+//!
+//! The renderer never reads or writes game state: it only consumes
+//! commands, so `sor-sim` stays independent of it.
+
+#![forbid(unsafe_code)]
+
+pub mod debug_draws;
+pub mod effects;
+pub mod font;
+pub mod prompts;
+pub mod thread;
+pub mod wide;
+mod native_gs;
+mod prof;
+mod native_frame;
+mod native_post;
+mod post_color;
+mod post_edge;
+mod post_glow;
+mod native_scene;
+mod native_rt;
+pub use native_rt::{instance_options, request_features, RT_LEVELS};
+mod native_ui;
+mod ui_layer;
+mod replay;
+pub mod post;
+
+pub use thread::RenderThread;
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use sor_gs::draw::{Command, Draw, DrawKind, DrawState, MemRect};
+use sor_gs::regs::{psm, Alpha, PrivRegs, Tex0};
+use sor_gs::tex::Texture as GsTexture;
+use sor_gs::LocalMemory;
+
+const TARGET_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+const OUT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+const UNIFORM_STRIDE: u64 = 256;
+
+/// The display the game sets up: 512 pixels by 224 lines per field.
+pub const GAME_DISPLAY: (u32, u32) = (512, 224);
+
+/// Video memory for decoded game textures, in bytes; the least recently
+/// used go first past it.
+const TEXTURE_BUDGET: u64 = 1024 * 1024 * 1024;
+
+/// Default video memory budget for GS frame buffers, in MiB. Buffers not
+/// used in the last two frames are dropped (and rebuilt from GS memory if
+/// the game comes back to them) when the total goes over it.
+/// At a 4K internal scale one buffer takes about 80 MiB and some scenes
+/// (the forest) use about 40: 3 GiB was full there (39 buffers, 2.9 GiB),
+/// so buffers were dropped and rebuilt from GS memory. `SOR_VRAM_MB`
+/// overrides it.
+pub const DEFAULT_VRAM_BUDGET_MB: u32 = 6144;
+
+/// The fewest lines a strip buffer is made with (see `fewest_lines`), from
+/// `SOR_TARGET_MIN_LINES` (default 32).
+static SMALLEST_TARGET_LINES_ENV: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+
+/// The feedback copy's contents: GS pixel rect `have` of target `key` as it
+/// was when copied, and the box GS draws have written in that target
+/// since (`[0; 4]`: nothing). A draw that reads the buffer it draws to
+/// reuses the copy when what it reads is in `have` and outside `dirty`,
+/// so it sees exactly what a fresh copy would hold. Forest scenes draw
+/// their haze in about 80 strips that each read the buffer: one whole
+/// 4K-scaled copy apiece was most of the frame.
+#[derive(Debug, Clone, Copy)]
+struct FbCopy {
+    key: u32,
+    have: [u32; 4],
+    dirty: [u32; 4],
+}
+
+fn rect_empty(r: [u32; 4]) -> bool {
+    r[0] >= r[2] || r[1] >= r[3]
+}
+
+fn rect_union(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
+    if rect_empty(a) {
+        return b;
+    }
+    if rect_empty(b) {
+        return a;
+    }
+    [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]
+}
+
+fn rect_contains(outer: [u32; 4], inner: [u32; 4]) -> bool {
+    outer[0] <= inner[0] && outer[1] <= inner[1] && outer[2] >= inner[2] && outer[3] >= inner[3]
+}
+
+fn rect_overlaps(a: [u32; 4], b: [u32; 4]) -> bool {
+    !rect_empty(a) && !rect_empty(b) && a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
+}
+
+/// The GS pixels a draw can touch: its vertices' box, padded (vertex
+/// shifts, wide lines, rounding) and cut to the scissor.
+fn write_box(d: &Draw) -> [u32; 4] {
+    let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for v in &d.vertices {
+        x0 = x0.min(v.x);
+        y0 = y0.min(v.y);
+        x1 = x1.max(v.x);
+        y1 = y1.max(v.y);
+    }
+    if x0 > x1 {
+        return [0; 4];
+    }
+    let sc = d.state.scissor;
+    [
+        ((x0 - 4.0).floor().max(0.0) as u32).max(sc.x0()),
+        ((y0 - 4.0).floor().max(0.0) as u32).max(sc.y0()),
+        ((x1 + 4.0).ceil().max(0.0) as u32).min(sc.x1() + 1),
+        ((y1 + 4.0).ceil().max(0.0) as u32).min(sc.y1() + 1),
+    ]
+}
+
+/// The texels a draw can sample, in GS pixels of the buffer it reads
+/// (padded for filtering and box sampling), or `None` when that is not
+/// a plain box (repeats past the texture's edge, region repeats).
+fn read_box(d: &Draw) -> Option<[u32; 4]> {
+    let st = &d.state;
+    let c = st.clamp;
+    let (tw, th) = (st.tex0.width() as f32, st.tex0.height() as f32);
+    let (mut u0, mut v0, mut u1, mut v1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for v in &d.vertices {
+        let (u, w) = if st.fst {
+            (v.s, v.t)
+        } else {
+            if v.q == 0.0 || !v.q.is_finite() {
+                return None;
+            }
+            (v.s / v.q * tw, v.t / v.q * th)
+        };
+        if !u.is_finite() || !w.is_finite() {
+            return None;
+        }
+        u0 = u0.min(u);
+        v0 = v0.min(w);
+        u1 = u1.max(u);
+        v1 = v1.max(w);
+    }
+    if u0 > u1 {
+        return None;
+    }
+    const PAD: f32 = 4.0;
+    // One axis: the range the wrap mode leaves the coordinates in.
+    let axis = |lo: f32, hi: f32, wm: u32, size: f32, min: u32, max: u32| -> Option<(u32, u32)> {
+        let (lo, hi) = match wm {
+            // Repeat: a box only while it stays inside the texture.
+            0 if lo < 0.0 || hi > size => return None,
+            0 | 1 => (lo, hi),
+            // Region clamp: held inside [min, max].
+            2 => (lo.clamp(min as f32, max as f32), hi.clamp(min as f32, max as f32)),
+            _ => return None,
+        };
+        Some(((lo - PAD).floor().clamp(0.0, size) as u32, (hi + PAD).ceil().clamp(0.0, size) as u32 + 1))
+    };
+    let (x0, x1) = axis(u0, u1, c.wms(), tw, c.minu(), c.maxu())?;
+    let (y0, y1) = axis(v0, v1, c.wmt(), th, c.minv(), c.maxv())?;
+    Some([x0, y0, x1, y1])
+}
+
+/// Renderer settings that do not change game behaviour.
+/// A render target read back for debugging: ((FBP, FBW), width, height,
+/// RGBA8 pixels).
+pub type TargetImage = ((u32, u32), u32, u32, Vec<u8>);
+
+#[derive(Debug, Clone, Copy)]
+pub struct Settings {
+    /// Size of one GS pixel in rendered pixels, per axis (1 = native PS2).
+    /// With `output` set this is worked out from it (`fit`), so the game is
+    /// drawn at the output's own resolution: one rendered pixel per screen
+    /// pixel, whatever the screen's size or shape.
+    pub scale: [f32; 2],
+    /// PC option: build mipmaps for 3D textures and sample them with
+    /// trilinear and anisotropic filtering. The game asks for mipmapped
+    /// filtering but ships no mip levels, so on the PS2 detailed floor and
+    /// wall textures shimmer and look grainy. Off gives the PS2 look.
+    pub smooth_textures: bool,
+    /// PC option: size of the presented picture in pixels, normally the
+    /// window's (the monitor's resolution when fullscreen). `None` gives
+    /// the PS2 display size times `scale`.
+    pub output: Option<(u32, u32)>,
+    /// With `output` set: keep the PS2's 4:3 shape (black bars at the sides
+    /// on a wide monitor) instead of stretching to fill it.
+    pub keep_aspect: bool,
+    /// PC option: when upscaling, smooth the edges of 2D art (HUD, menus,
+    /// text) that the PS2 draws with blocky nearest-texel sampling.
+    pub smooth_2d: bool,
+    /// PC option: show the picture 16:9 instead of 4:3. Pair it with
+    /// `sor_vu1::Vif1::widescreen`, which draws 3D with the wider view
+    /// squeezed into the frame buffer; the stretch here undoes the squeeze.
+    pub widescreen: bool,
+    /// With `widescreen`: the picture's shape, width over height (16:9 by
+    /// default; 21:9 and 32:9 for ultrawide screens). The squeeze VU1 draws
+    /// the 3D with must match (`sor_vu1::squeeze_for`).
+    pub aspect: f32,
+    /// PC option, with `widescreen`: keep the game's 2D (HUD, menus, text)
+    /// its true shape instead of stretched with the picture, and show
+    /// screens with no 3D (menus, movies) at 4:3. See [`wide`].
+    pub fix_2d: bool,
+    /// With `fix_2d`: the widest shape the HUD spreads to. Infinity puts it
+    /// at the screen's edges; 16:9 keeps it within a 16:9 area in the
+    /// middle of an ultrawide screen; 4:3 keeps the PS2 layout.
+    pub hud_aspect: f32,
+    /// PC option: field of view of the 3D over the game's (1 = as the
+    /// game). Pair with `sor_vu1::Vif1::fov`; EE-drawn 3D is matched here.
+    pub fov: f32,
+    /// PC option, with `widescreen`: show in-game cutscenes (detected by
+    /// their black bars) at the game's 4:3 framing, the middle of the wide
+    /// picture, with bars at the sides.
+    pub cutscenes_43: bool,
+    /// PC option, with `widescreen`: screens with no 3D (title, menus,
+    /// briefings, game over) fill the wide picture. They stay where the
+    /// 4:3 picture has them, at their true shape, and the sides show a
+    /// soft mirror of their edges. Off: 4:3 with black bars.
+    pub fill_menus: bool,
+    /// Unused: the in-scene haze layers ([`wide::is_haze`]) now follow the
+    /// Haze effect ([`effects::Effect::Haze`]), so there is one haze
+    /// setting. Kept until the app stops setting it.
+    pub haze: bool,
+    /// Video memory the GS frame buffers may use, in MiB.
+    pub vram_budget_mb: u32,
+    /// PC option: draw the game's text from a high-resolution copy of its
+    /// font sheet (see [`font`]), so it stays sharp at any resolution. Off
+    /// gives the PS2's bitmap text.
+    pub crisp_text: bool,
+    /// PC option: when upscaling, let the game's glow and blur passes
+    /// average every texel they shrink, so bright windows and lights glow
+    /// smoothly instead of in blocks. Off gives the PS2's sampling.
+    pub smooth_glow: bool,
+    /// PC option: which of the game's full-screen effects are drawn (see
+    /// [`effects`]). All on gives the game as it was.
+    /// The default is none of them (see [`effects::Mode`]).
+    pub effects: effects::Effects,
+    /// PC option: effects set to [`effects::Mode::Modern`], drawn by the
+    /// native post chain instead of the game's pass.
+    pub modern_effects: effects::Effects,
+    /// PC option: how strong each effect is, in [`effects::Effect::ALL`]
+    /// order: 1 is the game's own, 0 none, up to 2 (see
+    /// [`effects::with_strength`]).
+    pub effect_strength: [f32; effects::Effect::COUNT],
+    /// PC option: ray tracing and PBR on the native 3D (see [`native_rt`]):
+    /// 0 off, 1 shadows, 2 medium, 3 high, 4 ultra ([`RT_LEVELS`]). Needs
+    /// a device made with [`request_features`].
+    pub ray_tracing: u8,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            scale: [1.0, 1.0],
+            smooth_textures: true,
+            output: None,
+            keep_aspect: true,
+            smooth_2d: true,
+            widescreen: false,
+            aspect: 16.0 / 9.0,
+            fix_2d: true,
+            hud_aspect: f32::INFINITY,
+            fov: 1.0,
+            cutscenes_43: false,
+            fill_menus: true,
+            haze: true,
+            vram_budget_mb: DEFAULT_VRAM_BUDGET_MB,
+            crisp_text: true,
+            smooth_glow: true,
+            effects: effects::Effects::NONE,
+            modern_effects: effects::Effects::NONE,
+            effect_strength: [1.0; effects::Effect::COUNT],
+            ray_tracing: 0,
+        }
+    }
+}
+
+impl Settings {
+    /// Settings for an output (window or monitor) of `width` x `height`
+    /// pixels: the game is drawn at exactly the size the picture takes on
+    /// it, like a PC game at the screen's resolution.
+    pub fn for_display(width: u32, height: u32) -> Self {
+        let mut s = Settings {
+            output: Some((width.max(1), height.max(1))),
+            ..Default::default()
+        };
+        s.scale = s.fit(GAME_DISPLAY);
+        s
+    }
+
+    /// The per-axis scale that draws a `display` (GS read-out size) at
+    /// the size of the picture on the output: 1:1 with the screen. Without
+    /// an output, `scale` as set.
+    pub fn fit(&self, display: (u32, u32)) -> [f32; 2] {
+        let Some((w, h)) = self.output else {
+            return self.scale;
+        };
+        let r = self.picture_rect(w, h);
+        [
+            (r[2] / display.0.max(1) as f32).max(1.0),
+            (r[3] / display.1.max(1) as f32).max(1.0),
+        ]
+    }
+
+    /// Where the game picture sits inside an output of `w` x `h`:
+    /// (x, y, width, height).
+    pub fn picture_rect(&self, w: u32, h: u32) -> [f32; 4] {
+        let (w, h) = (w as f32, h as f32);
+        if self.output.is_none() || !self.keep_aspect {
+            return [0.0, 0.0, w, h];
+        }
+        let aspect = if self.widescreen {
+            self.picture_aspect()
+        } else {
+            4.0 / 3.0
+        };
+        Self::rect_at(w, h, aspect)
+    }
+
+    /// The widescreen picture's shape, kept between 4:3 and 32:9.
+    pub fn picture_aspect(&self) -> f32 {
+        if self.aspect.is_finite() {
+            self.aspect.clamp(4.0 / 3.0, 32.0 / 9.0)
+        } else {
+            16.0 / 9.0
+        }
+    }
+
+    /// Where the game's 4:3 menus and screens sit on an output of `w` x
+    /// `h` (for mapping the mouse onto them): with the 2D kept its true
+    /// shape on a wide picture, the middle 4:3 part; else the picture.
+    pub fn menu_rect(&self, w: u32, h: u32) -> [f32; 4] {
+        if self.widescreen && self.fix_2d && self.output.is_some() && self.keep_aspect {
+            Self::rect_at(w as f32, h as f32, 4.0 / 3.0)
+        } else {
+            self.picture_rect(w, h)
+        }
+    }
+
+    /// The largest `aspect`-shaped rectangle centred in `w` x `h`.
+    pub fn rect_at(w: f32, h: f32, aspect: f32) -> [f32; 4] {
+        let pw = (h * aspect).min(w);
+        let ph = (pw / aspect).min(h);
+        let (pw, ph) = (pw.round(), ph.round());
+        [((w - pw) / 2.0).floor(), ((h - ph) / 2.0).floor(), pw, ph]
+    }
+}
+
+#[derive(Debug)]
+pub enum RenderError {
+    NoAdapter(String),
+    Device(String),
+}
+
+impl std::fmt::Display for RenderError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RenderError::NoAdapter(e) => write!(f, "no GPU adapter: {e}"),
+            RenderError::Device(e) => write!(f, "device: {e}"),
+        }
+    }
+}
+impl std::error::Error for RenderError {}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct GpuVertex {
+    pos: [f32; 3],
+    color: [u8; 4],
+    stq: [f32; 3],
+    fog: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable, Default)]
+struct Uniforms {
+    rt: [f32; 4],
+    tex: [f32; 4],
+    f0: [u32; 4],
+    f1: [u32; 4],
+    f2: [u32; 4],
+    clampv: [u32; 4],
+    f3: [u32; 4],
+    fog: [f32; 4],
+    texa: [f32; 4],
+    // 16-bit Z view of a 32-bit depth buffer: source TBW, depth buffer width
+    // in 64-pixel units, Z16S flag.
+    zmap: [u32; 4],
+    // x: sample with the mipmapped sampler (1 repeat, 2 clamp)
+    opt: [u32; 4],
+    // Bit-level FBMSK (merge with a copy of the target in the shader):
+    // x: mask in the frame format's bits, y: 1 = on, z: ALPHA A|B<<2|C<<4|
+    // D<<6 plus 0x100 when blending, w: 16-bit frame buffer
+    msk: [u32; 4],
+    // x, y: rendered pixels per GS pixel of the texture source (1 for
+    // decoded textures); z, w: the half-pixel offset of the target, in GS
+    // pixels (applied when rt.w is 1)
+    sc: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable, Default)]
+struct PresentUniforms {
+    r1: [f32; 4],
+    r2: [f32; 4],
+    mode: [f32; 4],
+    bg: [f32; 4],
+}
+
+/// Fixed-function half of a GS blend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BlendKey {
+    pub src: wgpu::BlendFactor,
+    pub dst: wgpu::BlendFactor,
+    pub op: wgpu::BlendOperation,
+}
+
+/// How far to move a sprite's texture coordinates (in texels) so that a
+/// rendered pixel samples where the GS samples the pixel it belongs to: the
+/// GS pixel's corner, half a GS pixel before the middle the rendered pixels
+/// stand for. Zero at native resolution.
+fn sprite_uv_shift(v: &[sor_gs::draw::Vertex], scale: [f32; 2]) -> [f32; 2] {
+    let (Some(a), Some(b)) = (
+        v.iter().min_by(|p, q| (p.x + p.y).total_cmp(&(q.x + q.y))),
+        v.iter().max_by(|p, q| (p.x + p.y).total_cmp(&(q.x + q.y))),
+    ) else {
+        return [0.0; 2];
+    };
+    let grad = |d: f32, w: f32| if w.abs() > 1e-3 { d / w } else { 0.0 };
+    [
+        0.5 * (1.0 - 1.0 / scale[0].max(1.0)) * grad(b.s - a.s, b.x - a.x),
+        0.5 * (1.0 - 1.0 / scale[1].max(1.0)) * grad(b.t - a.t, b.y - a.y),
+    ]
+}
+
+/// Sprites moved to the GS pixel edges they cover, texture coordinates
+/// moved along. The GS fills pixel `p` of a sprite from `x0` to `x1` when
+/// `x0 <= p < x1`, the whole pixel; drawn at a higher resolution, only the
+/// rendered pixels left of `x1` were filled. The game's glow and blur
+/// chains (in front of the Senate) draw their small buffers with sprites
+/// offset by fractions of a pixel, so the last row and column were left
+/// part-filled with what the buffer held before. Fed back frame after
+/// frame, that built up into orange lines along the bottom and right of
+/// the screen at 4x and up. Same coverage at 1x, so no change there.
+fn snap_sprites(v: &[sor_gs::draw::Vertex]) -> Vec<sor_gs::draw::Vertex> {
+    let axis = |x: f32, s: f32, xa: f32, xb: f32, sa: f32, sb: f32| -> (f32, f32) {
+        let w = xb - xa;
+        if w.abs() < 1e-6 || !x.is_finite() {
+            return (x, s);
+        }
+        let xn = x.ceil();
+        (xn, s + (xn - x) * (sb - sa) / w)
+    };
+    let mut out = v.to_vec();
+    for q in out.chunks_mut(6) {
+        if q.len() < 6 {
+            break;
+        }
+        // p00, p10, p01, p10, p11, p01 (see sor_gs): corners 0 and 4.
+        let (a, b) = (q[0], q[4]);
+        for p in q.iter_mut() {
+            (p.x, p.s) = axis(p.x, p.s, a.x, b.x, a.s, b.s);
+            (p.y, p.t) = axis(p.y, p.t, a.y, b.y, a.t, b.t);
+        }
+    }
+    out
+}
+
+/// Splits `ALPHA` into the shader's source premultiply coefficients
+/// (`a + 1`, `d`, `c` select; `c = 3` means none) and fixed-function
+/// factors.
+pub fn blend_for(al: Alpha) -> ([u32; 3], BlendKey) {
+    use wgpu::BlendFactor as F;
+    // Coefficient of Cs and Cd in (A - B) * C + D, as (multiple of C, constant).
+    let coef = |sel: u32| -> (i32, i32) {
+        let a = (al.a() == sel) as i32;
+        let b = (al.b() == sel) as i32;
+        let d = (al.d() == sel) as i32;
+        (a - b, d)
+    };
+    let (sa, sd) = coef(0);
+    let (da, dd) = coef(1);
+    let c = al.c().min(2);
+    let cf = |one_minus: bool| -> F {
+        match (c, one_minus) {
+            (0, false) => F::SrcAlpha,
+            (0, true) => F::OneMinusSrcAlpha,
+            (1, false) => F::DstAlpha,
+            (1, true) => F::OneMinusDstAlpha,
+            (_, false) => F::Constant,
+            (_, true) => F::OneMinusConstant,
+        }
+    };
+    let factor = |m: i32, k: i32| -> (F, bool) {
+        match (m, k) {
+            (0, 0) => (F::Zero, false),
+            (0, _) => (F::One, false),
+            (1, 0) => (cf(false), false),
+            (-1, 1) => (cf(true), false),
+            (-1, 0) => (cf(false), true),
+            _ => (F::One, false), // 1 + C: not expressible, approximated
+        }
+    };
+    let (dst, dneg) = factor(da, dd);
+    let (src, sneg, shader) = if c == 1 {
+        let (f, n) = factor(sa, sd);
+        (f, n, [1, 0, 3])
+    } else {
+        let neg = sa == -1 && sd == 0;
+        let zero = sa == 0 && sd == 0;
+        (
+            if zero { F::Zero } else { F::One },
+            neg,
+            [(sa + 1) as u32, sd as u32, c],
+        )
+    };
+    let op = if sneg {
+        wgpu::BlendOperation::ReverseSubtract
+    } else if dneg {
+        wgpu::BlendOperation::Subtract
+    } else {
+        wgpu::BlendOperation::Add
+    };
+    (shader, BlendKey { src, dst, op })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct PipeKey {
+    blend: Option<BlendKey>,
+    write_mask: u32,
+    depth: Option<(wgpu::CompareFunction, bool)>,
+    /// Drawn into a UI layer: alpha keeps the layer's `k` (see `ui_layer`).
+    ui: bool,
+}
+
+struct Target {
+    tex: wgpu::Texture,
+    view: wgpu::TextureView,
+    /// Bind group that samples this target directly (for presenting).
+    _fbw: u32,
+    width: u32,
+    height: u32,
+    /// Whether the last draw into this target used a 16-bit format.
+    wrote16: bool,
+    /// A blended draw may have left values outside 0..=255 (the GS clamps
+    /// every blend result; float targets do not).
+    unclamped: bool,
+    /// The area blended draws touched since the last clamp, in GS pixels
+    /// (x0, y0, x1, y1, exclusive). Clamping only that area keeps it cheap
+    /// at high resolutions.
+    dirty: [u32; 4],
+    /// Frame this target was last drawn to or read (for eviction).
+    last_used: u64,
+}
+
+struct Depth {
+    _tex: wgpu::Texture,
+    psm: u8,
+    view: wgpu::TextureView,
+    width: u32,
+    height: u32,
+    last_used: u64,
+}
+
+struct CachedTex {
+    bind: Bind,
+    tex: wgpu::Texture,
+    last_used: u64,
+    /// A memory write's pixels (`blit_pixels`): dropped once submitted.
+    one_shot: bool,
+}
+
+/// One GPU draw recorded for the current batch.
+struct Recorded {
+    fbp: u32,
+    /// Into the target's UI layer instead of the target.
+    ui: bool,
+    zbp: Option<u32>,
+    pipe: PipeKey,
+    uniform_offset: u32,
+    tex_bind: TexBind,
+    first: u32,
+    count: u32,
+    scissor: [u32; 4],
+    blend_constant: f64,
+}
+
+#[derive(Clone)]
+enum TexBind {
+    None,
+    Cached(u64),
+    /// A copy of a render target taken before this draw.
+    TargetCopy(Arc<Bind>),
+}
+
+/// A texture bind group (`gs.wgsl` group 1) and the views in it (colour,
+/// palette, depth, destination copy), for the native backend's own sets.
+struct Bind {
+    group: wgpu::BindGroup,
+    views: [wgpu::TextureView; 4],
+    /// The textures behind `views` (dummies left out).
+    texs: Vec<wgpu::Texture>,
+}
+
+/// The renderer. Feed it commands with [`Renderer::execute`]; get the
+/// picture with [`Renderer::present`].
+pub struct Renderer {
+    pub device: wgpu::Device,
+    pub queue: wgpu::Queue,
+    settings: Settings,
+    shader: wgpu::ShaderModule,
+    _present_shader: wgpu::ShaderModule,
+    uniform_layout: wgpu::BindGroupLayout,
+    tex_layout: wgpu::BindGroupLayout,
+    present_layout: wgpu::BindGroupLayout,
+    layout: wgpu::PipelineLayout,
+    present_pipeline: wgpu::RenderPipeline,
+    pipelines: HashMap<PipeKey, wgpu::RenderPipeline>,
+    targets: HashMap<u32, Target>,
+    depths: HashMap<u32, Depth>,
+    textures: HashMap<u64, CachedTex>,
+    /// High-resolution copies of the font sheet (crisp text).
+    font: font::FontSwap,
+    /// The button icon texture's redrawn copies (PC prompts).
+    prompts: prompts::PromptSwap,
+    /// The prompts to draw; `None` keeps the game's icons.
+    prompt_set: Option<prompts::PromptSet>,
+    /// Moves the current draw's quads (crisp text's halo copies).
+    vertex_shift: Option<Vec<[f32; 2]>>,
+    dummy_bind: Option<Bind>,
+    dummy_color: wgpu::Texture,
+    /// Mipmapped samplers for the smooth-textures option: repeat, clamp.
+    samplers: [wgpu::Sampler; 2],
+    dummy_depth: wgpu::Texture,
+    frame: u64,
+    /// Draws seen since creation (for statistics).
+    pub draws: u64,
+    /// Ids for textures created from memory writes.
+    next_upload_id: u64,
+    /// Depth buffers created and not yet cleared.
+    fresh_depth: Vec<u32>,
+    /// Set while a format conversion draw runs (no nested conversion).
+    converting: bool,
+    /// Set while a colour clamp draw runs: 1 clamps above at 255, 2 below at 0.
+    clamping: u8,
+    /// Copy of the frame buffer for a draw with a bit-level FBMSK; bound by
+    /// the next `make_bind`.
+    pending_dst: Option<wgpu::Texture>,
+    /// GS read-out size of the last presented picture; with an output set,
+    /// the scale follows it so the picture stays 1:1 with the screen.
+    display: (u32, u32),
+    /// A new read-out size and how many presents in a row it has been seen.
+    display_next: ((u32, u32), u32),
+    /// Next frame to print `stats` at (SOR_RENDER_STATS).
+    stats_next: u64,
+    /// The presented picture's texture, reused frame to frame.
+    out: Option<wgpu::Texture>,
+    /// Wide screens: which frames have 3D, for the 2D shape fix.
+    wide: wide::WideState,
+    /// Reused copy textures (see `scratch`).
+    scratch: [Option<wgpu::Texture>; 2],
+    /// Areas of frame buffers written from the CPU (movie frames) since the
+    /// last draw: target key -> (psm, x0, y0, x1, y1) in GS pixels. They
+    /// are redrawn smoothly from GS memory before anything uses them.
+    lowres: HashMap<u32, (u8, [u32; 4])>,
+    /// Mod texture packs (see [`Renderer::set_texture_replacer`]).
+    texture_replacer: Option<Box<dyn sor_gs::tex::TextureReplacer>>,
+    /// Wide versions of full-screen 4:3 pictures (see `scan_wide_art`).
+    wide_art: Option<Box<dyn sor_gs::tex::WideArt>>,
+    /// The wide picture's piece for the draw being drawn.
+    art_now: Option<Arc<sor_gs::tex::Replacement>>,
+    /// Reused copy of a depth buffer sampled as a texture.
+    depth_scratch: Option<wgpu::Texture>,
+    /// Work since the last stats line: render passes, texture copies,
+    /// copied bytes, textures created.
+    work: [u64; 4],
+    /// Render-thread CPU time since the last stats line (SOR_RENDER_STATS),
+    /// by command: GS draws, native models, native levels, other native
+    /// items, memory writes, frame ends (flush and submit); then the queue
+    /// submits alone and `present`.
+    prof: [std::time::Duration; 8],
+    /// Frame buffers and depth buffers dropped for the budget, and frame
+    /// buffers (re)made, since the last stats line.
+    churn: [u64; 2],
+    /// What the feedback copy (`scratch` slot 0) holds, so draws that read
+    /// the buffer they draw to can share one copy (see `FbCopy`).
+    fb_copy: Option<FbCopy>,
+    /// The HUD and menus' own layers (see `ui_layer`).
+    ui: ui_layer::UiLayers,
+    /// Native renderer frames by capture frame number, waiting for their
+    /// `Command::Native` marks (see `add_native`).
+    native: std::collections::BTreeMap<u64, sor_native::NativeFrame>,
+    /// Frame-buffer areas the CPU wrote since the last present (movie
+    /// frames): target key -> (x0, y0, x1, y1) in GS pixels.
+    movie_acc: HashMap<u32, [u32; 4]>,
+    /// The movie playing, if any (see `movie_view`).
+    movie: Option<Movie>,
+    /// Pictures presented so far.
+    presents: u64,
+    /// 3D (VU1) draws since the last present.
+    movie_3d: u32,
+    /// Native scene items (characters, levels; see `native_scene`).
+    scene: native_scene::NativeScene,
+    /// Native 2D lists drawn (see `native_ui`), for SOR_RENDER_STATS.
+    ui_native: native_ui::Stats,
+    /// Native combat effects (`native_scene::efx`).
+    efx: native_scene::efx::State,
+    /// The game's colour grade, gathered while a frame is drawn.
+    grade: effects::GradeCapture,
+    /// The last finished frame's colour grade (see [`Renderer::grade_lut`]).
+    grade_lut: Option<effects::GradeLut>,
+    /// Debug tools' draw inspector and pass views (`None`: off).
+    draw_debug: Option<debug_draws::State>,
+    /// The native Vulkan backend on the same device (`SOR_VK=1`), for the
+    /// passes built on it. Dropped by `Drop` before the wgpu device goes.
+    vk: Option<std::sync::Arc<rhi_vk::Context>>,
+    /// The native D3D12 backend on the same device (`SOR_DX12=1`). Released by `Drop` before the wgpu device.
+    #[cfg(windows)]
+    dx12: Option<std::sync::Arc<rhi_dx12::Context>>,
+    /// The native post chain (effects set to Modern; see `post`).
+    post: post::Post,
+    /// The game's own effects drawn natively (`native_post`).
+    post_native: native_post::PostPool,
+    frame_native: native_frame::FramePool,
+    /// Frames between ticks (see `replay`).
+    replay: replay::ReplayState,
+}
+
+impl Renderer {
+    /// Creates a renderer on the best available adapter (headless).
+    pub fn new(settings: Settings) -> Result<Self, RenderError> {
+        // WGPU_BACKEND=dx12 / vulkan picks the API (headless backend
+        // comparisons); unset keeps wgpu's choice.
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        if let Some(b) = wgpu::Backends::from_env() {
+            desc.backends = b;
+        }
+        native_rt::instance_options(&mut desc);
+        let instance = wgpu::Instance::new(desc);
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            force_fallback_adapter: false,
+            compatible_surface: None,
+            apply_limit_buckets: false,
+        }))
+        .map_err(|e| RenderError::NoAdapter(e.to_string()))?;
+        let mut desc = wgpu::DeviceDescriptor {
+            label: Some("sor-render"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
+            ..Default::default()
+        };
+        native_rt::request_features(&adapter, &mut desc);
+        // SOR_VK=1 (headless runs too, so the scene suite can test the
+        // native Vulkan path): one Vulkan device shared with rhi-vk.
+        if std::env::var("SOR_VK").is_ok_and(|v| v == "1") && adapter.get_info().backend == wgpu::Backend::Vulkan {
+            match rhi_vk::shared::open_shared(&adapter, &desc, &[]) {
+                Ok(sh) => {
+                    let mut r = Self::with_device(sh.device, sh.queue, settings);
+                    r.set_vulkan(sh.ctx);
+                    return Ok(r);
+                }
+                Err(e) => eprintln!("sor-render: SOR_VK: {e}; using wgpu alone"),
+            }
+        }
+        // SOR_DX12=1 (Windows): the same with rhi-dx12.
+        #[cfg(windows)]
+        if std::env::var("SOR_DX12").is_ok_and(|v| v == "1") && adapter.get_info().backend == wgpu::Backend::Dx12 {
+            match rhi_dx12::shared::open_shared(&adapter, &desc) {
+                Ok(sh) => {
+                    let mut r = Self::with_device(sh.device, sh.queue, settings);
+                    r.set_dx12(sh.ctx);
+                    return Ok(r);
+                }
+                Err(e) => eprintln!("sor-render: SOR_DX12: {e}; using wgpu alone"),
+            }
+        }
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&desc)).map_err(|e| RenderError::Device(e.to_string()))?;
+        Ok(Self::with_device(device, queue, settings))
+    }
+
+    /// Name of the adapter in use.
+    pub fn describe(adapter: &wgpu::Adapter) -> String {
+        let i = adapter.get_info();
+        format!("{} ({:?})", i.name, i.backend)
+    }
+
+    /// Hands over the Vulkan context opened on this renderer's device
+    /// (`rhi_vk::shared::open_shared`).
+    pub fn set_vulkan(&mut self, ctx: std::sync::Arc<rhi_vk::Context>) {
+        if native_scene::rhi_wanted() && self.scene.rhi.is_none() {
+            match sor_native_rhi::vk::VkNative::new(ctx.clone(), self.device.clone()) {
+                Ok(r) => {
+                    eprintln!("sor-render: native scene items draw through Vulkan (rhi-vk)");
+                    self.scene.rhi = Some(native_scene::Rhi::Vk(r));
+                }
+                Err(e) => eprintln!("sor-render: native Vulkan scene renderer: {e}; drawing them with wgpu"),
+            }
+        }
+        self.vk = Some(ctx);
+    }
+
+    /// The Vulkan context on this renderer's device, if any.
+    pub fn vulkan(&self) -> Option<&std::sync::Arc<rhi_vk::Context>> {
+        self.vk.as_ref()
+    }
+
+    /// Hands over the D3D12 context opened on this renderer's device (`rhi_dx12::shared::open_shared`).
+    #[cfg(windows)]
+    pub fn set_dx12(&mut self, ctx: std::sync::Arc<rhi_dx12::Context>) {
+        if native_scene::rhi_wanted() && self.scene.rhi.is_none() {
+            match sor_native_rhi::dx12::Dx12Native::new(ctx.clone(), self.device.clone()) {
+                Ok(r) => {
+                    eprintln!("sor-render: native scene items draw through D3D12 (rhi-dx12)");
+                    self.scene.rhi = Some(native_scene::Rhi::Dx12(r));
+                }
+                Err(e) => eprintln!("sor-render: native D3D12 scene renderer: {e}; drawing them with wgpu"),
+            }
+        }
+        self.dx12 = Some(ctx);
+    }
+
+    /// The D3D12 context on this renderer's device, if any.
+    #[cfg(windows)]
+    pub fn dx12(&self) -> Option<&std::sync::Arc<rhi_dx12::Context>> {
+        self.dx12.as_ref()
+    }
+
+    pub fn with_device(device: wgpu::Device, queue: wgpu::Queue, mut settings: Settings) -> Self {
+        // With an output, the scale always comes from it and the picture's
+        // shape. Callers set `widescreen` after `Settings::for_display`, so
+        // the scale was fitted to a 4:3 picture: a 16:9 one was then drawn
+        // at three quarters of the screen's width and stretched (soft at
+        // any resolution, very visibly so at 4K).
+        if settings.output.is_some() {
+            settings.scale = settings.fit(GAME_DISPLAY);
+        }
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("gs"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("gs.wgsl").into()),
+        });
+        let present_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("present"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("present.wgsl").into()),
+        });
+        let uniform_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("uniforms"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: wgpu::BufferSize::new(std::mem::size_of::<Uniforms>() as u64),
+                },
+                count: None,
+            }],
+        });
+        let tex_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let tex_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("texture"),
+            entries: &[
+                tex_entry(0),
+                tex_entry(1),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                tex_entry(5),
+            ],
+        });
+        let present_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("present"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                tex_entry(1),
+                tex_entry(2),
+                // The circuits' UI layers.
+                tex_entry(3),
+                tex_entry(4),
+            ],
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("gs"),
+            bind_group_layouts: &[Some(&uniform_layout), Some(&tex_layout)],
+            immediate_size: 0,
+        });
+        let present_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("present"),
+            bind_group_layouts: &[Some(&present_layout)],
+            immediate_size: 0,
+        });
+        let present_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("present"),
+            layout: Some(&present_pl),
+            vertex: wgpu::VertexState {
+                module: &present_shader,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &present_shader,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: OUT_FORMAT,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let mk = |format: wgpu::TextureFormat, label: &str| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            })
+        };
+        let dummy_color = mk(wgpu::TextureFormat::Rgba8Unorm, "dummy colour");
+        let dummy_depth = mk(DEPTH_FORMAT, "dummy depth");
+        let sampler = |mode: wgpu::AddressMode| {
+            device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("smooth"),
+                address_mode_u: mode,
+                address_mode_v: mode,
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                mipmap_filter: wgpu::MipmapFilterMode::Linear,
+                anisotropy_clamp: 16,
+                ..Default::default()
+            })
+        };
+        let samplers = [
+            sampler(wgpu::AddressMode::Repeat),
+            sampler(wgpu::AddressMode::ClampToEdge),
+        ];
+        let ui = ui_layer::UiLayers::new(&device, &queue);
+        let post = post::Post::new(&device);
+        let mut r = Renderer {
+            ui,
+            post,
+            post_native: Default::default(),
+            frame_native: Default::default(),
+            replay: Default::default(),
+            native: std::collections::BTreeMap::new(),
+            movie_acc: HashMap::new(),
+            movie: None,
+            presents: 0,
+            movie_3d: 0,
+            scene: native_scene::NativeScene::default(),
+            ui_native: native_ui::Stats::default(),
+            efx: Default::default(),
+            grade: effects::GradeCapture::default(),
+            grade_lut: None,
+            draw_debug: None,
+            vk: None,
+            #[cfg(windows)]
+            dx12: None,
+            device,
+            queue,
+            settings: Settings {
+                scale: settings.scale.map(|x| x.clamp(1.0, 16.0)),
+                ..settings
+            },
+            shader,
+            _present_shader: present_shader,
+            uniform_layout,
+            tex_layout,
+            present_layout,
+            layout,
+            present_pipeline,
+            pipelines: HashMap::new(),
+            targets: HashMap::new(),
+            depths: HashMap::new(),
+            textures: HashMap::new(),
+            font: font::FontSwap::new(),
+            prompts: prompts::PromptSwap::new(),
+            prompt_set: None,
+            vertex_shift: None,
+            dummy_bind: None,
+            dummy_color,
+            dummy_depth,
+            samplers,
+            frame: 0,
+            draws: 0,
+            next_upload_id: 1 << 62,
+            fresh_depth: Vec::new(),
+            converting: false,
+            clamping: 0,
+            pending_dst: None,
+            display: GAME_DISPLAY,
+            scratch: [None, None],
+            lowres: HashMap::new(),
+            texture_replacer: None,
+            wide_art: None,
+            art_now: None,
+            depth_scratch: None,
+            work: [0; 4],
+            prof: Default::default(),
+            churn: [0; 2],
+            fb_copy: None,
+            out: None,
+            wide: wide::WideState::default(),
+            stats_next: 0,
+            display_next: ((0, 0), 0),
+        };
+        r.rt_apply();
+        r
+    }
+
+    pub fn settings(&self) -> Settings {
+        self.settings
+    }
+
+    fn pipeline(&mut self, key: PipeKey) -> &wgpu::RenderPipeline {
+        let (device, layout, shader) = (&self.device, &self.layout, &self.shader);
+        self.pipelines.entry(key).or_insert_with(|| {
+            let attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Unorm8x4, 2 => Float32x3, 3 => Float32];
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("gs draw"),
+                layout: Some(layout),
+                vertex: wgpu::VertexState {
+                    module: shader,
+                    entry_point: Some("vs"),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<GpuVertex>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &attrs,
+                    })],
+                },
+                primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
+                depth_stencil: key.depth.map(|(cmp, write)| wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(write),
+                    depth_compare: Some(cmp),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: shader,
+                    entry_point: Some("fs"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: TARGET_FORMAT,
+                        blend: key.blend.map(|b| wgpu::BlendState {
+                            color: wgpu::BlendComponent { src_factor: b.src, dst_factor: b.dst, operation: b.op },
+                            // A UI layer's alpha is the product of the
+                            // destination factors (`k`).
+                            alpha: if key.ui {
+                                wgpu::BlendComponent {
+                                    src_factor: wgpu::BlendFactor::Zero,
+                                    dst_factor: b.dst,
+                                    operation: wgpu::BlendOperation::Add,
+                                }
+                            } else {
+                                wgpu::BlendComponent::REPLACE
+                            },
+                        }),
+                        write_mask: wgpu::ColorWrites::from_bits_truncate(key.write_mask),
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        })
+    }
+
+    /// Rendered size of an area of `w` x `h` GS pixels.
+    fn px(&self, w: u32, h: u32) -> (u32, u32) {
+        let [sx, sy] = self.settings.scale;
+        let max = self.device.limits().max_texture_dimension_2d;
+        (
+            ((w as f32 * sx).round() as u32).clamp(1, max),
+            ((h as f32 * sy).round() as u32).clamp(1, max),
+        )
+    }
+
+    /// Changes the internal scale. Everything held at the old scale is
+    /// dropped; the game redraws its frame buffers every frame, and anything
+    /// not redrawn is seeded again from GS memory.
+    fn rescale(&mut self, want: [f32; 2]) {
+        let want = want.map(|x| x.clamp(1.0, 16.0));
+        let old = self.settings.scale;
+        let close = (0..2).all(|i| (want[i] - old[i]).abs() <= old[i] * 0.005);
+        if close {
+            return;
+        }
+        if std::env::var_os("SOR_RENDER_TRACE").is_some() {
+            eprintln!("render scale {old:?} -> {want:?}");
+        }
+        self.settings.scale = want;
+        self.targets.clear();
+        self.ui.clear();
+        self.depths.clear();
+        self.fresh_depth.clear();
+        self.pending_dst = None;
+        self.scratch = [None, None];
+        self.depth_scratch = None;
+    }
+
+    /// Follows the output: with one set, the scale is whatever draws the
+    /// current picture 1:1 on it.
+    fn refit(&mut self) {
+        if self.settings.output.is_some() {
+            let want = self.settings.fit(self.display);
+            self.rescale(want);
+        }
+    }
+
+    /// Frees frame and depth buffers not used in the last two frames, oldest
+    /// first, until `extra` more bytes fit in the video memory budget.
+    fn make_room(&mut self, extra: u64, keep_target: Option<u32>, keep_depth: Option<u32>) {
+        let mb = std::env::var("SOR_VRAM_MB").ok().and_then(|v| v.parse::<u64>().ok());
+        let budget = mb.unwrap_or(self.settings.vram_budget_mb as u64) * 1024 * 1024;
+        let tbytes = |t: &Target| t.tex.width() as u64 * t.tex.height() as u64 * 8;
+        let dbytes = |d: &Depth| d._tex.width() as u64 * d._tex.height() as u64 * 4;
+        let mut used: u64 = self.targets.values().map(tbytes).sum::<u64>()
+            + self.depths.values().map(dbytes).sum::<u64>();
+        while used + extra > budget {
+            let frame = self.frame;
+            let t = self
+                .targets
+                .iter()
+                .filter(|(k, t)| Some(**k) != keep_target && t.last_used + 2 <= frame)
+                .min_by_key(|(_, t)| t.last_used)
+                .map(|(k, t)| (*k, t.last_used));
+            let d = self
+                .depths
+                .iter()
+                .filter(|(k, d)| Some(**k) != keep_depth && d.last_used + 2 <= frame)
+                .min_by_key(|(_, d)| d.last_used)
+                .map(|(k, d)| (*k, d.last_used));
+            let freed = match (t, d) {
+                (Some(t), Some(d)) if d.1 < t.1 => self.depths.remove(&d.0).map(|d| dbytes(&d)),
+                (Some(t), _) => {
+                    self.ui.layers.remove(&t.0);
+                    self.targets.remove(&t.0).map(|t| tbytes(&t))
+                }
+                (None, Some(d)) => self.depths.remove(&d.0).map(|d| dbytes(&d)),
+                (None, None) => break,
+            };
+            if std::env::var_os("SOR_RENDER_TRACE").is_some() {
+                eprintln!("evicted {} bytes", freed.unwrap_or(0));
+            }
+            used -= freed.unwrap_or(0);
+            self.churn[0] += 1;
+        }
+    }
+
+    /// The fewest lines buffer `key` (`tkey`) is made with when `lines`
+    /// are asked for: 512 (a whole PS2 frame), except for a strip buffer,
+    /// one asked for at most 64 lines that starts inside another buffer of
+    /// the same width. In front of the Senate the game draws into ~60 of
+    /// those a page apart, and 512 lines apiece at a 4K scale was 7-8 GB of
+    /// video memory (1 fps). `SOR_TARGET_MIN_LINES` sets the strip size.
+    fn fewest_lines(&self, key: u32, lines: u32) -> u32 {
+        let strip_min = *SMALLEST_TARGET_LINES_ENV.get_or_init(|| {
+            std::env::var("SOR_TARGET_MIN_LINES").ok().and_then(|v| v.parse().ok()).unwrap_or(32).clamp(1, 2048)
+        });
+        let (fbp, fbw) = (key & 0xffff, key >> 16);
+        let strip = lines <= 64
+            && self.targets.iter().any(|(&k, t)| {
+                let p = k & 0xffff;
+                k != key && k >> 16 == fbw && p < fbp && fbp < p + fbw * (t.height / 32).max(1)
+            });
+        if strip {
+            strip_min
+        } else {
+            512
+        }
+    }
+
+    /// Records that a GS draw wrote box `r` of target `key` (for `FbCopy`).
+    fn note_write(&mut self, key: u32, r: [u32; 4]) {
+        if let Some(c) = self.fb_copy.as_mut() {
+            if c.key == key {
+                c.dirty = rect_union(c.dirty, r);
+            }
+        }
+    }
+
+    /// A reusable texture the size of target `key` (slot 0: feedback reads,
+    /// 1: FBMSK copies). Made once per size instead of once per draw: a copy
+    /// of a 4K-scaled buffer is hundreds of MB, and each one stayed alive
+    /// until the frame's commands were submitted.
+    fn scratch(&mut self, slot: usize, key: &u32) -> wgpu::Texture {
+        let t = &self.targets[key];
+        let size = t.tex.size();
+        if let Some(s) = &self.scratch[slot] {
+            if s.size() == size {
+                return s.clone();
+            }
+        }
+        let tex = self.new_color(t.width, t.height, ["feedback copy", "fbmsk copy"][slot]);
+        self.scratch[slot] = Some(tex.clone());
+        if slot == 0 {
+            self.fb_copy = None;
+        }
+        tex
+    }
+
+    /// Copies GS pixel rect `r` (x0, y0, x1, y1; clipped to the target) of
+    /// target `key` into `dst`, a texture of the same size.
+    fn copy_rect(
+        &mut self,
+        enc: &mut wgpu::CommandEncoder,
+        key: u32,
+        dst: &wgpu::Texture,
+        r: [u32; 4],
+    ) {
+        let t = &self.targets[&key];
+        let [sx, sy] = self.settings.scale;
+        let (tw, th) = (t.tex.width(), t.tex.height());
+        let x0 = ((r[0] as f32 * sx).floor() as u32).min(tw);
+        let y0 = ((r[1] as f32 * sy).floor() as u32).min(th);
+        let x1 = ((r[2] as f32 * sx).ceil() as u32).min(tw);
+        let y1 = ((r[3] as f32 * sy).ceil() as u32).min(th);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        fn at(tex: &wgpu::Texture, x: u32, y: u32) -> wgpu::TexelCopyTextureInfo<'_> {
+            wgpu::TexelCopyTextureInfo {
+                texture: tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x, y, z: 0 },
+                aspect: wgpu::TextureAspect::All,
+            }
+        }
+        enc.copy_texture_to_texture(
+            at(&t.tex, x0, y0),
+            at(dst, x0, y0),
+            wgpu::Extent3d {
+                width: x1 - x0,
+                height: y1 - y0,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.work[1] += 1;
+    }
+
+    fn new_color(&self, w: u32, h: u32, label: &str) -> wgpu::Texture {
+        let (pw, ph) = self.px(w, h);
+        self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width: pw,
+                height: ph,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: TARGET_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        })
+    }
+
+    /// Uploads an RGBA8 image as a sampled texture and caches it by id.
+    #[track_caller]
+    fn upload(&mut self, id: u64, w: u32, h: u32, texels: &[u32]) {
+        self.upload_as(id, w, h, texels, false);
+    }
+
+    /// [`Self::upload`]; `one_shot` textures are dropped at the next
+    /// submit. Texture ids are content hashes over all 64 bits, so being
+    /// one-shot is kept as a flag: telling them apart by id range dropped
+    /// three in four game textures every frame and uploaded them again.
+    #[track_caller]
+    fn upload_as(&mut self, id: u64, w: u32, h: u32, texels: &[u32], one_shot: bool) {
+        let _prof = prof::time(prof::Part::Upload);
+        if let Some(c) = self.textures.get_mut(&id) {
+            c.last_used = self.frame;
+            return;
+        }
+        let levels = if self.settings.smooth_textures {
+            32 - w.max(h).max(1).leading_zeros()
+        } else {
+            1
+        };
+        if std::env::var_os("SOR_UPLOAD_LOG").is_some() {
+            eprintln!("upload f{} {w}x{h} id {id:x} from {}", self.frame, std::panic::Location::caller());
+        }
+        prof::count(0, 1);
+        prof::count(1, u64::from(w) * u64::from(h));
+        prof::count(2, u64::from(levels - 1));
+        let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("gs texture"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: levels,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        self.queue.write_texture(
+            tex.as_image_copy(),
+            bytemuck::cast_slice(texels),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w * 4),
+                rows_per_image: Some(h),
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        let (mut lw, mut lh, mut level) = (w, h, texels.to_vec());
+        for mip in 1..levels {
+            (lw, lh, level) = downsample(lw, lh, &level);
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &tex,
+                    mip_level: mip,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                bytemuck::cast_slice(&level),
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(lw * 4),
+                    rows_per_image: Some(lh),
+                },
+                wgpu::Extent3d {
+                    width: lw,
+                    height: lh,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        let bind = self.make_bind(Some(&tex), None, None);
+        self.textures.insert(
+            id,
+            CachedTex {
+                bind,
+                tex,
+                last_used: self.frame,
+                one_shot,
+            },
+        );
+    }
+
+    /// Runs a list of GS commands. `mem` is the GS local memory as it is
+    /// now (used to seed new render targets).
+    pub fn execute(&mut self, cmds: &[Command], mem: &LocalMemory) {
+        self.replay_new_frame();
+        // Native 2D lists become the draws they make, in place, before
+        // anything else looks at the frame (see `native_ui`).
+        let expanded = self.expand_native_ui(cmds);
+        let cmds: &[Command] = expanded.as_deref().unwrap_or(cmds);
+        let mut b = Batch::default();
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        let mut since_submit = 0usize;
+        // Effects that are off need none of the game's own passes (taken
+        // off the GS path when the post system is native).
+        // Effects drawn the game's way whose native pass exists are taken
+        // over and drawn natively (`native_post`), unless a Modern setting
+        // still reads their passes.
+        let unused = effects::unused_game_effects(self.settings.effects, self.settings.modern_effects);
+        let passes = native_post::native_passes();
+        let modern = effects::Effect::ALL
+            .into_iter()
+            .filter(|&e| self.settings.modern_effects.on(e))
+            .fold(0u32, |m, e| e.game_ids().iter().fold(m, |m, &id| m | 1 << id));
+        let drawn = passes & !unused & !modern;
+        sor_native::post::set_native_passes(passes);
+        sor_native::post::set_drawn(drawn);
+        sor_native::post::set_own(unused);
+        // Crisp text: outlined characters' halo copies, pulled in.
+        let shifts = if self.settings.crisp_text { self.font.halo_shifts(cmds, mem) } else { Vec::new() };
+        let mut shifts = shifts.into_iter().peekable();
+        // Wide screens: 2D kept its true shape (see `wide`).
+        let art = self.scan_wide_art(cmds, mem);
+        self.wide.art_draws = art.keys().copied().collect();
+        let plan = self.plan_wide(cmds);
+        // The HUD's draws, for its own layer.
+        let hud = if self.ui.on { ui_layer::split(cmds, &self.ui.displayed) } else { Vec::new() };
+        // The debug tools name HUD draws even with the UI layer off.
+        let hud_dbg = if self.draw_debug.is_some() && !self.ui.on {
+            ui_layer::split(cmds, &self.ui.displayed)
+        } else {
+            Vec::new()
+        };
+        let profiling = std::env::var_os("SOR_RENDER_STATS").is_some();
+        let mut last: Option<(usize, std::time::Instant)> = None;
+        // Ray tracing runs after each frame's last native 3D item.
+        let rt_points = self.rt_points(cmds);
+        for (i, c) in cmds.iter().enumerate() {
+            if profiling {
+                if let Some((k, t)) = last {
+                    self.prof[k] += t.elapsed();
+                }
+                let k = match c {
+                    Command::Draw(_) => 0,
+                    Command::Native { frame, anchor, .. } => {
+                        match self.native.get(frame).and_then(|f| f.entries.get(*anchor as usize)).map(|e| &e.item) {
+                            Some(sor_native::Item::Models(_)) => 1,
+                            Some(sor_native::Item::Stage(_)) => 2,
+                            _ => 3,
+                        }
+                    }
+                    Command::MemWrite { .. } | Command::MemRead(_) => 4,
+                    Command::VSync { .. } => 5,
+                };
+                last = Some((k, std::time::Instant::now()));
+            }
+            if !matches!(c, Command::Draw(_)) {
+                // Native items, CPU writes and frame ends draw outside
+                // `draw`: the feedback copy's bookkeeping does not see them.
+                self.fb_copy = None;
+            }
+            if self.scene.rhi.is_some() && !self.is_native_scene_item(c) {
+                self.rhi_flush(&mut enc);
+            }
+            if !matches!(c, Command::Draw(_)) || !self.efx.idx.contains(&i) {
+                self.efx_flush(&mut enc, &mut b, mem);
+            }
+            match c {
+                Command::Draw(d) if self.replay.skip.is_some() && self.replay_skips(d) => continue,
+                Command::Draw(d) => {
+                    if !self.lowres.is_empty() {
+                        self.fb_copy = None;
+                        self.refilter_lowres(&mut b, mem);
+                    }
+                    self.vertex_shift = shifts.next_if(|s| s.0 == i).map(|s| s.1);
+                    self.grade.note(d);
+                    if (self.settings.effects != effects::Effects::ALL_ON
+                        && effects::classify(d).is_some_and(|e| !self.settings.effects.on(e)))
+                        || (!self.settings.effects.on(effects::Effect::Haze) && wide::is_haze(d, self.display.0 as f32))
+                    {
+                        self.vertex_shift = None;
+                        continue;
+                    }
+                    self.ui.route = hud.get(i).copied().unwrap_or(false);
+                    let strong;
+                    let d = match effects::classify(d) {
+                        Some(e) if self.settings.effect_strength[e as usize] != 1.0 => {
+                            strong = effects::with_strength(d, e, self.settings.effect_strength[e as usize]);
+                            &strong
+                        }
+                        _ => d,
+                    };
+                    let widened;
+                    let d = match plan.get(&i) {
+                        Some(maps) => {
+                            widened = wide::apply(d, maps);
+                            &widened
+                        }
+                        None => d,
+                    };
+                    let dbg = match self.draw_debug.is_some() {
+                        true => {
+                            let reads_fb = self.samples_target(d);
+                            let route = self.ui.route || hud_dbg.get(i).copied().unwrap_or(false);
+                            self.draw_debug.as_mut().map(|x| x.plan(d, route, reads_fb)).unwrap_or_default()
+                        }
+                        false => debug_draws::Plan::default(),
+                    };
+                    self.art_now = art.get(&i).cloned();
+                    if !dbg.skip && !self.efx_draw(&mut enc, &mut b, i, d, self.ui.route, mem) {
+                        self.draw(&mut enc, &mut b, dbg.replace.as_ref().unwrap_or(d), mem);
+                    }
+                    self.art_now = None;
+                    self.ui.route = false;
+                    self.vertex_shift = None;
+                    for x in &dbg.after {
+                        self.draw(&mut enc, &mut b, x, mem);
+                    }
+                }
+                Command::MemWrite { rect, pixels } => {
+                    if let Some(px) = pixels {
+                        self.mem_write(&mut enc, &mut b, rect, px);
+                    }
+                }
+                Command::MemRead(_) => {}
+                // Native renderer items (sor-native): drawn by the native
+                // host once it is attached; ignored otherwise.
+                Command::Native { frame, anchor, ctx } => {
+                    self.draw_native(&mut enc, &mut b, *frame, *anchor, ctx, mem);
+                    if rt_points.binary_search(&i).is_ok() {
+                        self.rt_run(&mut enc, &mut b);
+                    }
+                }
+                Command::VSync { .. } => {
+                    self.grade_lut = self.grade.finish();
+                    if let Some(x) = self.draw_debug.as_mut() {
+                        x.end_frame(self.frame, self.display);
+                    }
+                    self.native_end_frame();
+                    self.frame += 1;
+                    // Submit per frame: everything dropped while recording
+                    // (uploads' staging memory, replaced buffers) is only
+                    // freed once its commands are submitted, so a list
+                    // spanning many frames would hold all of it.
+                    enc = self.submit(enc, &mut b);
+                    since_submit = 0;
+                    continue;
+                }
+            }
+            since_submit += 1;
+            if since_submit >= 4096 {
+                enc = self.submit(enc, &mut b);
+                since_submit = 0;
+            }
+        }
+        self.efx_flush(&mut enc, &mut b, mem);
+        if let Some((k, t)) = last {
+            self.prof[k] += t.elapsed();
+        }
+        let t = std::time::Instant::now();
+        self.submit(enc, &mut b);
+        self.prof[5] += t.elapsed();
+    }
+
+    /// Debug tools: attaches the draw inspector and pass views (`None`
+    /// takes them off; see [`debug_draws`]).
+    pub fn set_draw_debug(&mut self, link: Option<debug_draws::DrawDebug>) {
+        self.draw_debug = link.map(debug_draws::State::new);
+    }
+
+    /// Whether a draw samples a frame buffer the game drew (as
+    /// `target_as_texture` would pick one).
+    fn samples_target(&self, d: &Draw) -> bool {
+        if !d.state.tme {
+            return false;
+        }
+        let tbp = d.state.tex0.tbp0();
+        if tbp % 32 != 0 {
+            return false;
+        }
+        let page = tbp / 32;
+        matches!(
+            d.state.tex0.psm(),
+            psm::CT32 | psm::CT24 | psm::CT16 | psm::CT16S | psm::T8H | psm::T4HL | psm::T4HH
+        ) && self.targets.keys().any(|k| k & 0xffff == page)
+    }
+
+    /// The 2D shape changes for `cmds` on a wide picture (empty otherwise).
+    fn plan_wide(&mut self, cmds: &[Command]) -> wide::Plan {
+        let st = self.settings;
+        if !st.widescreen && st.fov == 1.0 {
+            self.wide = wide::WideState::default();
+            return wide::Plan::new();
+        }
+        let aspect = if st.widescreen { st.picture_aspect() } else { 4.0 / 3.0 };
+        let mut lay = wide::Layout::new(self.display.0, aspect, st.hud_aspect);
+        lay.cy = self.display.1 as f32;
+        lay.fov = st.fov;
+        lay.cutscenes_43 = st.cutscenes_43 && st.widescreen;
+        lay.fix_2d = st.fix_2d;
+        let targets = &self.targets;
+        let is_target = |d: &Draw| {
+            let tbp = d.state.tex0.tbp0();
+            if tbp % 32 != 0 {
+                return false;
+            }
+            // As `target_as_texture` picks one: a buffer starting at the
+            // texture's page, read in a format it can reinterpret.
+            let page = tbp / 32;
+            matches!(
+                d.state.tex0.psm(),
+                psm::CT32 | psm::CT24 | psm::CT16 | psm::CT16S | psm::T8H | psm::T4HL | psm::T4HH
+            ) && targets.keys().any(|k| k & 0xffff == page)
+        };
+        // Native models and levels count as the frame's 3D (see
+        // `wide::WideState::native_3d`).
+        self.wide.native_3d.clear();
+        for c in cmds {
+            if let Command::Native { frame, anchor, .. } = c {
+                let is_3d = self.native.get(frame).and_then(|f| f.entries.get(*anchor as usize)).is_some_and(|e| {
+                    matches!(e.item, sor_native::Item::Model(_) | sor_native::Item::Models(_) | sor_native::Item::Stage(_))
+                });
+                if is_3d {
+                    self.wide.native_3d.insert((*frame, *anchor));
+                }
+            }
+        }
+        self.wide.plan(cmds, lay, &is_target)
+    }
+
+    /// Encodes the batch, submits the encoder, frees what is no longer
+    /// needed and returns a fresh encoder.
+    fn submit(&mut self, mut enc: wgpu::CommandEncoder, b: &mut Batch) -> wgpu::CommandEncoder {
+        self.flush(&mut enc, b);
+        self.rhi_flush(&mut enc);
+        let t = std::time::Instant::now();
+        if self.scene.rhi.is_some() {
+            // Native hand-overs recorded since the last submit go first,
+            // in order (see `native_scene::Rhi`).
+            let mut cbs = std::mem::take(&mut self.scene.queued);
+            cbs.push(enc.finish());
+            let index = self.queue.submit(cbs);
+            if let (Some(r), Some(i)) = (self.scene.rhi.as_mut(), index.as_ref()) {
+                r.submitted(i);
+            }
+        } else {
+            self.queue.submit([enc.finish()]);
+        }
+        self.prof[6] += t.elapsed();
+        // Drop textures unused for a while, and one-shot uploads (memory
+        // writes into frame buffers) now that their draws are submitted.
+        let frame = self.frame;
+        self.textures
+            .retain(|_, t| !t.one_shot && frame.saturating_sub(t.last_used) < 120);
+        // And keep decoded textures within a budget (oldest out first).
+        let bytes = |t: &CachedTex| {
+            let s = t.tex.size();
+            s.width as u64 * s.height as u64 * 4 * 4 / 3
+        };
+        let mut total: u64 = self.textures.values().map(bytes).sum();
+        if total > TEXTURE_BUDGET {
+            let mut old: Vec<(u64, u64, u64)> = self
+                .textures
+                .iter()
+                .map(|(&k, t)| (t.last_used, k, bytes(t)))
+                .collect();
+            old.sort_unstable();
+            for (used, k, n) in old {
+                if total <= TEXTURE_BUDGET * 3 / 4 || used == frame {
+                    break;
+                }
+                self.textures.remove(&k);
+                total -= n;
+            }
+        }
+        if std::env::var_os("SOR_RENDER_STATS").is_some() && frame >= self.stats_next {
+            self.stats_next = frame + 60;
+            let w = std::mem::take(&mut self.work);
+            let p = std::mem::take(&mut self.prof);
+            let c = std::mem::take(&mut self.churn);
+            let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0 / 60.0;
+            eprintln!(
+                "render stats frame {frame}: {}; last 60 frames: {} passes, {} copies, {} flushes, {} draw records; \
+                 cpu ms/frame: gs {:.2} models {:.2} stage {:.2} other-native {:.2} memwrite {:.2} frame-end {:.2} \
+                 (queue {:.2}) present {:.2}; {} buffers dropped for the budget, {} made",
+                self.stats(),
+                w[0],
+                w[1],
+                w[2],
+                w[3],
+                ms(p[0]),
+                ms(p[1]),
+                ms(p[2]),
+                ms(p[3]),
+                ms(p[4]),
+                ms(p[5]),
+                ms(p[6]),
+                ms(p[7]),
+                c[0],
+                c[1]
+            );
+            eprintln!("{}", prof::take(60.0));
+            if self.ui.on {
+                eprintln!("ui layer: {} draws, {} folds", self.ui.drawn, self.ui.folds);
+            }
+        }
+        self.device.create_command_encoder(&Default::default())
+    }
+
+    /// What the renderer holds, for diagnosing memory use.
+    pub fn stats(&self) -> String {
+        let mb = |b: u64| b / (1024 * 1024);
+        let t: u64 = self
+            .targets
+            .values()
+            .map(|t| t.tex.width() as u64 * t.tex.height() as u64 * 8)
+            .sum();
+        let d: u64 = self
+            .depths
+            .values()
+            .map(|d| d._tex.width() as u64 * d._tex.height() as u64 * 4)
+            .sum();
+        let x: u64 = self
+            .textures
+            .values()
+            .map(|c| c.tex.width() as u64 * c.tex.height() as u64 * 4)
+            .sum();
+        format!(
+            "{} targets {} MB, {} depths {} MB, {} textures {} MB, {} pipelines, scale {:?}",
+            self.targets.len(),
+            mb(t),
+            self.depths.len(),
+            mb(d),
+            self.textures.len(),
+            mb(x),
+            self.pipelines.len(),
+            self.settings.scale
+        )
+    }
+
+    /// Makes sure a target exists for `fbp`, `fbw` wide and at least
+    /// `height` lines. Returns true if a new one was made (and seeded from
+    /// memory).
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_target(
+        &mut self,
+        enc: &mut wgpu::CommandEncoder,
+        b: &mut Batch,
+        fbp: u32,
+        fbw: u32,
+        fpsm: u8,
+        height: u32,
+        mem: &LocalMemory,
+    ) -> u32 {
+        let _prof = prof::time(prof::Part::EnsureTarget);
+        let fbw = fbw.max(1);
+        let key = tkey(fbp, fbw);
+        let width = fbw * 64;
+        // At least 512 lines (a whole PS2 frame), in powers of two, so frame
+        // buffers sharing a depth buffer mostly have the same size and it is
+        // rarely remade mid-frame (depth buffers are kept per height too:
+        // a main buffer that started short and grew lost the native items'
+        // depth, arena sand). Strip buffers are the exception (see
+        // `fewest_lines`).
+        let max_lines = (self.device.limits().max_texture_dimension_2d as f32
+            / self.settings.scale[1])
+            .floor() as u32;
+        let height = height
+            .clamp(1, 2048)
+            .next_power_of_two()
+            .clamp(self.fewest_lines(key, height), 2048)
+            .min(max_lines.max(1));
+        let frame = self.frame;
+        if let Some(t) = self.targets.get_mut(&key) {
+            t.last_used = frame;
+            if t.height >= height {
+                return key;
+            }
+        }
+        self.flush(enc, b);
+        let (pw, ph) = self.px(width, height);
+        self.make_room(pw as u64 * ph as u64 * 8, Some(key), None);
+        self.churn[1] += 1;
+        self.fb_copy = None;
+        let tex = self.new_color(width, height, "gs target");
+        let view = tex.create_view(&Default::default());
+        let old = self.targets.remove(&key);
+        let had_old = old.is_some();
+        if let Some(o) = &old {
+            let (cw, ch) = self.px(o.width.min(width), o.height.min(height));
+            self.work[1] += 1;
+            enc.copy_texture_to_texture(
+                o.tex.as_image_copy(),
+                tex.as_image_copy(),
+                wgpu::Extent3d {
+                    width: cw,
+                    height: ch,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        self.targets.insert(
+            key,
+            Target {
+                tex,
+                view,
+                _fbw: fbw,
+                width,
+                height,
+                wrote16: old
+                    .as_ref()
+                    .map(|o| o.wrote16)
+                    .unwrap_or(matches!(fpsm, psm::CT16 | psm::CT16S)),
+                unclamped: old.as_ref().is_some_and(|o| o.unclamped),
+                dirty: old.as_ref().map_or([0, 0, width, height], |o| o.dirty),
+                last_used: frame,
+            },
+        );
+        // Seed the new area from local memory (the GS memory is the truth
+        // for anything not drawn on the GPU yet).
+        let p = if matches!(fpsm, psm::CT32 | psm::CT24 | psm::CT16 | psm::CT16S) {
+            fpsm
+        } else {
+            psm::CT32
+        };
+        let y0 = if had_old {
+            old.as_ref().map(|o| o.height).unwrap_or(0)
+        } else {
+            0
+        };
+        if y0 >= height {
+            return key;
+        }
+        let h = height - y0;
+        let mut px = Vec::with_capacity((width * h) as usize);
+        for y in y0..height {
+            for x in 0..width {
+                px.push(sor_gs::tex::fb_to_rgba(
+                    p,
+                    mem.read_pixel(p, fbp * 32, fbw, x, y),
+                ));
+            }
+        }
+        let rect = MemRect {
+            bp: fbp * 32,
+            bw: fbw,
+            psm: p,
+            x: 0,
+            y: y0,
+            w: width,
+            h,
+        };
+        self.blit_pixels(b, key, &rect, &px);
+        key
+    }
+
+    /// Writes RGBA8 pixels into a target rectangle by drawing a sprite.
+    fn blit_pixels(&mut self, b: &mut Batch, fbp: u32, rect: &MemRect, px: &[u32]) {
+        let id = self.next_upload_id;
+        self.next_upload_id += 1;
+        self.upload_as(id, rect.w, rect.h, px, true);
+        let Some(t) = self.targets.get(&fbp) else {
+            return;
+        };
+        let mut u = Uniforms {
+            rt: [t.width as f32, t.height as f32, 0.0, 0.0],
+            tex: [rect.w as f32, rect.h as f32, 1.0, 0.0],
+            f0: [1, 1, 1, 1],
+            sc: [1.0, 1.0, 0.0, 0.0],
+            ..Default::default()
+        };
+        u.f3 = [0, 1, 0, 3];
+        u.f2 = [0, 0, 1, 1];
+        let (x0, y0) = (rect.x as f32, rect.y as f32);
+        let (x1, y1) = (x0 + rect.w as f32, y0 + rect.h as f32);
+        let v = |x: f32, y: f32, s: f32, t: f32| GpuVertex {
+            pos: [x, y, 0.0],
+            color: [128; 4],
+            stq: [s, t, 1.0],
+            fog: 1.0,
+        };
+        let (w, h) = (rect.w as f32, rect.h as f32);
+        let verts = [
+            v(x0, y0, 0.0, 0.0),
+            v(x1, y0, w, 0.0),
+            v(x0, y1, 0.0, h),
+            v(x1, y0, w, 0.0),
+            v(x1, y1, w, h),
+            v(x0, y1, 0.0, h),
+        ];
+        // Pixel-exact copy: no half-pixel offset.
+        u.rt[3] = 0.0;
+        let mask = if rect.psm == psm::CT24 { 0x7 } else { 0xf };
+        b.push(
+            Recorded {
+                fbp,
+                ui: false,
+                zbp: None,
+                pipe: PipeKey {
+                    blend: None,
+                    write_mask: mask,
+                    depth: None,
+                    ui: false,
+                },
+                uniform_offset: 0,
+                tex_bind: TexBind::Cached(id),
+                first: 0,
+                count: 0,
+                scissor: [0, 0, t.width, t.height],
+                blend_constant: 0.0,
+            },
+            u,
+            &verts,
+        );
+    }
+
+    fn mem_write(
+        &mut self,
+        _enc: &mut wgpu::CommandEncoder,
+        b: &mut Batch,
+        rect: &MemRect,
+        px: &[u32],
+    ) {
+        // Only frame buffers we hold on the GPU need updating; textures are
+        // decoded from memory by sor-gs at draw time.
+        if rect.bp % 32 != 0 {
+            return;
+        }
+        let key = tkey(rect.bp / 32, rect.bw);
+        let fits = self
+            .targets
+            .get(&key)
+            .map(|t| rect.y + rect.h <= t.height)
+            .unwrap_or(false);
+        if fits {
+            let r = [rect.x, rect.y, rect.x + rect.w, rect.y + rect.h];
+            let e = self.movie_acc.entry(key).or_insert(r);
+            *e = [e[0].min(r[0]), e[1].min(r[1]), e[2].max(r[2]), e[3].max(r[3])];
+            if self.ui.layers.contains_key(&key) {
+                self.flush(_enc, b);
+                self.ui.drop_layer(key);
+            }
+            self.blit_pixels(b, key, rect, px);
+            let [sx, sy] = self.settings.scale;
+            if self.settings.smooth_2d && sx.max(sy) > 1.001 {
+                let r = [rect.x, rect.y, rect.x + rect.w, rect.y + rect.h];
+                let e = self.lowres.entry(key).or_insert((rect.psm, r));
+                if e.0 == rect.psm {
+                    e.1 = [e.1[0].min(r[0]), e.1[1].min(r[1]), e.1[2].max(r[2]), e.1[3].max(r[3])];
+                }
+            }
+        }
+    }
+
+    /// Redraws the frame-buffer areas the CPU wrote since the last draw
+    /// (`lowres`) from GS memory with smooth (bicubic) upscaling. The game
+    /// plays its movies by writing each frame into the frame buffer in
+    /// 16x16 blocks; copied pixel for pixel, a PS2-sized picture showed as
+    /// big square blocks at high resolutions. Done once the whole picture
+    /// is in, so filtering crosses the block edges without seams. Small
+    /// writes (lookup tables, noise patterns) are left exact.
+    fn refilter_lowres(&mut self, b: &mut Batch, mem: &LocalMemory) {
+        let pending: Vec<_> = self.lowres.drain().collect();
+        for (key, (p, r)) in pending {
+            let (w, h) = (r[2].saturating_sub(r[0]), r[3].saturating_sub(r[1]));
+            if w < 64 || h < 32 || w * h < 8192 {
+                continue;
+            }
+            let Some(t) = self.targets.get(&key) else {
+                continue;
+            };
+            if r[3] > t.height {
+                continue;
+            }
+            let (fbp, fbw) = (key & 0xffff, t._fbw);
+            let p = if matches!(p, psm::CT32 | psm::CT24 | psm::CT16 | psm::CT16S) {
+                p
+            } else {
+                continue;
+            };
+            let mut px = Vec::with_capacity((w * h) as usize);
+            for y in r[1]..r[3] {
+                for x in r[0]..r[2] {
+                    px.push(sor_gs::tex::fb_to_rgba(
+                        p,
+                        mem.read_pixel(p, fbp * 32, fbw, x % 2048, y % 2048),
+                    ));
+                }
+            }
+            let rect = MemRect {
+                bp: fbp * 32,
+                bw: fbw,
+                psm: p,
+                x: r[0],
+                y: r[1],
+                w,
+                h,
+            };
+            let n = b.draws.len();
+            self.blit_pixels(b, key, &rect, &px);
+            // Filtered (bicubic) instead of the exact copy.
+            if b.draws.len() > n {
+                let off = b.draws[n].uniform_offset as usize;
+                let mut u: Uniforms =
+                    bytemuck::pod_read_unaligned(&b.uniforms[off..off + std::mem::size_of::<Uniforms>()]);
+                u.f3[0] = 1;
+                u.opt[3] = 2;
+                b.uniforms[off..off + std::mem::size_of::<Uniforms>()].copy_from_slice(bytemuck::bytes_of(&u));
+            }
+        }
+    }
+
+    fn draw(&mut self, enc: &mut wgpu::CommandEncoder, b: &mut Batch, d: &Draw, mem: &LocalMemory) {
+        let _prof = prof::time(prof::Part::Draw);
+        // Taken first: the format-conversion and clamp passes below draw too.
+        let shift = if self.clamping == 0 && !self.converting { self.vertex_shift.take() } else { None };
+        let st = &d.state;
+        let fbp = st.frame.fbp();
+        let sc = st.scissor;
+        if sc.x0() > sc.x1() || sc.y0() > sc.y1() {
+            return;
+        }
+        self.draws += 1;
+        self.movie_overlay(d);
+        // The lines this draw can reach: the scissor, or less when its
+        // vertices stop short of it (strip buffers keep a full-height
+        // scissor but draw one strip).
+        let lowest = d.vertices.iter().fold(0.0f32, |m, v| m.max(v.y));
+        let lines = (sc.y1() + 1).min(lowest.ceil().max(0.0) as u32 + 2);
+        let fbp = self.ensure_target(
+            enc,
+            b,
+            fbp,
+            st.frame.fbw(),
+            st.frame.psm(),
+            lines,
+            mem,
+        );
+        // The GS keeps one memory; we keep each buffer as pixels of the
+        // width it was last drawn with. When the game switches a buffer
+        // between 16- and 32-bit formats, convert it first so the stored bits
+        // stay exactly what memory would hold.
+        let fb16 = matches!(st.frame.psm(), psm::CT16 | psm::CT16S);
+        if !self.converting && self.targets.get(&fbp).is_some_and(|t| t.wrote16 != fb16) {
+            let t = &self.targets[&fbp];
+            let conv = convert_draw(st.frame.fbp(), t._fbw, fb16, t.height);
+            self.converting = true;
+            self.draw(enc, b, &conv, mem);
+            self.converting = false;
+            self.draws -= 1;
+        }
+        // A blend that reads the frame buffer must see clamped values.
+        let reads_cd = st.abe && (st.alpha.a() == 1 || st.alpha.b() == 1 || st.alpha.d() == 1);
+        if reads_cd && self.clamping == 0 {
+            self.clamp_target(enc, b, fbp, mem);
+        }
+        let (tw, th) = {
+            let t = &self.targets[&fbp];
+            (t.width, t.height)
+        };
+        let top = self.clamping == 0 && !self.converting;
+        let ui = top && self.ui.route && self.ui.stopped != Some(self.frame) && ui_layer::holds(st);
+        if ui {
+            let size = self.targets[&fbp].tex.size();
+            self.ui.begin(&self.device, enc, fbp, size, self.frame);
+        } else if top
+            && self.ui.layers.contains_key(&fbp)
+            // A draw that writes only alpha leaves the picture (and its HUD).
+            && (self.ui.route || (0..3).any(|c| (st.frame.fbmsk() >> (c * 8)) & 0xff != 0xff))
+        {
+            self.flush(enc, b);
+            if self.ui.route {
+                // A HUD draw the layer cannot hold: the HUD so far goes
+                // into the scene, and the rest of the frame's HUD with it.
+                self.ui.fold(&self.device, enc, fbp, &self.targets[&fbp].view);
+                self.fb_copy = None;
+                self.ui.stopped = Some(self.frame);
+                if let Some(t) = self.targets.get_mut(&fbp) {
+                    t.dirty = [0, 0, t.width, t.height];
+                    t.unclamped = true;
+                }
+            } else {
+                // The buffer is being redrawn: its old HUD is gone.
+                self.ui.drop_layer(fbp);
+            }
+        }
+
+        // FBMSK that keeps part of a channel: the GPU can only mask whole
+        // channels, so merge the bits in the shader against a copy of the
+        // frame buffer (blending is done there too).
+        let fb16 = matches!(st.frame.psm(), psm::CT16 | psm::CT16S);
+        let fm = st.frame.fbmsk();
+        let fm_eff = if fb16 {
+            ((fm >> 3) & 0x1f) | ((fm >> 6) & 0x3e0) | ((fm >> 9) & 0x7c00) | ((fm >> 16) & 0x8000)
+        } else {
+            fm
+        };
+        let partial = self.clamping == 0
+            && if fb16 {
+                [0x1fu32, 0x3e0, 0x7c00]
+                    .iter()
+                    .any(|&f| fm_eff & f != 0 && fm_eff & f != f)
+            } else {
+                (0..4).any(|c| {
+                    let byte = (fm >> (c * 8)) & 0xff;
+                    byte != 0 && byte != 0xff
+                })
+            };
+        if partial {
+            self.flush(enc, b);
+            let copy = self.scratch(1, &fbp);
+            // Only the pixels this draw can touch are read back.
+            let sc = st.scissor;
+            let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+            for v in &d.vertices {
+                x0 = x0.min(v.x);
+                y0 = y0.min(v.y);
+                x1 = x1.max(v.x);
+                y1 = y1.max(v.y);
+            }
+            let r = [
+                (x0.floor().max(0.0) as u32).max(sc.x0()),
+                (y0.floor().max(0.0) as u32).max(sc.y0()),
+                (x1.ceil().max(0.0) as u32 + 1).min(sc.x1() + 1),
+                (y1.ceil().max(0.0) as u32 + 1).min(sc.y1() + 1),
+            ];
+            self.copy_rect(enc, fbp, &copy, r);
+            self.pending_dst = Some(copy);
+        }
+
+        // Texture source.
+        let mut u = Uniforms {
+            sc: [1.0, 1.0, 0.0, 0.0],
+            ..Default::default()
+        };
+        if partial {
+            let a = st.alpha;
+            u.msk = [
+                fm_eff,
+                1,
+                a.a() | a.b() << 2 | a.c() << 4 | a.d() << 6 | (st.abe as u32) << 8,
+                fb16 as u32,
+            ];
+        }
+        let mut tex_bind = TexBind::None;
+        let mut uv_shift = [0.0f32; 2];
+        let mut snap = false;
+        let wbox = write_box(d);
+        if !st.tme {
+            self.note_write(fbp, wbox);
+        }
+        if st.tme {
+            let t0 = st.tex0;
+            u.tex = [t0.width() as f32, t0.height() as f32, 1.0, 0.0];
+            let ta = st.texa;
+            u.texa = [
+                ta.ta0() as f32,
+                ta.ta1() as f32,
+                ta.aem() as u32 as f32,
+                0.0,
+            ];
+            let read = read_box(d);
+            let tat = self.target_as_texture(enc, b, t0, d.palette.as_deref(), mem, fbp, read);
+            self.note_write(fbp, wbox);
+            if let Some((bind, mode, zbits, zmap)) = tat {
+                u.zmap = zmap;
+                u.sc[0] = self.settings.scale[0];
+                u.sc[1] = self.settings.scale[1];
+                u.tex[3] = mode as f32;
+                u.texa[3] = zbits;
+                tex_bind = TexBind::TargetCopy(bind);
+                snap = d.kind == sor_gs::draw::DrawKind::Sprites && (1..=5).contains(&mode);
+                // A filtered sprite that shrinks its source (two or more
+                // texels per pixel): see `texel_box` in gs.wgsl.
+                if self.settings.smooth_glow
+                    && st.fst
+                    && st.tex1.mmag()
+                    && d.kind == sor_gs::draw::DrawKind::Sprites
+                {
+                    let (mut x0, mut x1, mut s0, mut s1) = (f32::MAX, f32::MIN, f32::MAX, f32::MIN);
+                    for v in &d.vertices {
+                        x0 = x0.min(v.x);
+                        x1 = x1.max(v.x);
+                        s0 = s0.min(v.s);
+                        s1 = s1.max(v.s);
+                    }
+                    if x1 > x0 && (s1 - s0) >= 1.5 * (x1 - x0) {
+                        u.opt[3] = 1;
+                    }
+                }
+                // The GS samples a pixel's texture coordinate at the pixel's
+                // corner, so a filtered copy whose UVs sit on whole texels
+                // reads between two texels (the game's own half-pixel blur).
+                // A rendered pixel is mapped to the middle of its GS pixel,
+                // so without this the copy lands up to half a GS pixel
+                // further along: the depth-of-field layer then sits a whole
+                // GS pixel off the picture it is blended over (a doubled,
+                // blocky outline at high resolutions).
+                // Format-reinterpreting views (mode 6 up) are read one GS
+                // pixel per GS pixel at full resolution (gs.wgsl) and take
+                // no shift.
+                if st.fst
+                    && st.tex1.mmag()
+                    && d.kind == sor_gs::draw::DrawKind::Sprites
+                    && (1..=5).contains(&mode)
+                {
+                    uv_shift = sprite_uv_shift(&d.vertices, self.settings.scale);
+                }
+            } else if let Some((r, w, hh)) = self
+                .art_now
+                .clone()
+                .and_then(|r| d.texture.as_ref().map(|t| (r, t.width, t.height)))
+            {
+                // A wide picture's piece (`scan_wide_art`): the texture's
+                // texel space cut from the wide image, read through the
+                // upscaled-source path.
+                self.upload(r.id, r.width, r.height, &r.texels);
+                tex_bind = TexBind::Cached(r.id);
+                u.sc[0] = r.width as f32 / w.max(1) as f32;
+                u.sc[1] = r.height as f32 / hh.max(1) as f32;
+                u.opt[2] = 1;
+            } else if let Some(h) = d
+                .texture
+                .as_ref()
+                .filter(|_| matches!(d.kind, sor_gs::draw::DrawKind::Sprites | sor_gs::draw::DrawKind::Triangles))
+                .and_then(|t| Some((t, self.prompt_set.as_ref()?)))
+                .and_then(|(t, set)| {
+                    let tex = t.get(mem);
+                    Some((self.prompts.hires(tex, set)?, tex.width as f32, tex.height as f32))
+                })
+                .filter(|(sw, tw, th)| {
+                    // Each primitive's texel box: sprites are vertex pairs,
+                    // quads two triangles (STQ coordinates are scaled to
+                    // texels; floating labels such as "Talk" use them).
+                    let per = if d.kind == sor_gs::draw::DrawKind::Sprites { 2 } else { 6 };
+                    let prims: Vec<[f32; 4]> = d
+                        .vertices
+                        .chunks(per)
+                        .map(|q| {
+                            let (mut a, mut b) = ([f32::MAX; 2], [f32::MIN; 2]);
+                            for v in q {
+                                let (s, t) = if st.fst {
+                                    (v.s, v.t)
+                                } else {
+                                    let q = if v.q != 0.0 { v.q } else { 1.0 };
+                                    (v.s / q * tw, v.t / q * th)
+                                };
+                                a = [a[0].min(s), a[1].min(t)];
+                                b = [b[0].max(s), b[1].max(t)];
+                            }
+                            [a[0], a[1], b[0], b[1]]
+                        })
+                        .collect();
+                    sw.takes(&prims)
+                })
+                .map(|(sw, _, _)| sw)
+                .map(|sw| sw.hires.clone())
+            {
+                // PC button prompts: an icon of the message or HUD texture,
+                // redrawn for the keys or controller in use.
+                self.upload(h.id, h.width, h.height, &h.texels);
+                tex_bind = TexBind::Cached(h.id);
+                u.sc[0] = prompts::SCALE as f32;
+                u.sc[1] = prompts::SCALE as f32;
+                u.opt[2] = 1;
+            } else if let Some(h) = d
+                .texture
+                .as_ref()
+                .filter(|_| self.settings.crisp_text && st.fst)
+                .and_then(|t| self.font.hires(t.get(mem)))
+            {
+                // Crisp text: the font sheet's high-resolution copy, read
+                // through the upscaled-source path with bilinear filtering.
+                self.upload(h.id, h.width, h.height, &h.texels);
+                tex_bind = TexBind::Cached(h.id);
+                u.sc[0] = font::SCALE as f32;
+                u.sc[1] = font::SCALE as f32;
+                u.opt[2] = 1;
+            } else if let Some(h) = d.texture.as_ref().and_then(|t| {
+                let t = t.get(mem);
+                let r = self.texture_replacer.as_mut()?.replace(t)?;
+                Some((r, t.width, t.height))
+            }) {
+                // A mod's texture pack: the replacement, read through the
+                // upscaled-source path when it is larger than the original.
+                let (r, w, hh) = h;
+                self.upload(r.id, r.width, r.height, &r.texels);
+                tex_bind = TexBind::Cached(r.id);
+                let (sx, sy) = (r.width as f32 / w.max(1) as f32, r.height as f32 / hh.max(1) as f32);
+                if sx.max(sy) > 1.001 {
+                    u.sc[0] = sx;
+                    u.sc[1] = sy;
+                    u.opt[2] = 1;
+                } else {
+                    let c = st.clamp;
+                    if self.settings.smooth_textures && !st.fst && c.wms() == c.wmt() && c.wms() <= 1 {
+                        u.opt[0] = 1 + c.wms();
+                    }
+                }
+            } else if let Some(t) = &d.texture {
+                let t = {
+                    let _prof = prof::time(prof::Part::TexGet);
+                    t.get(mem)
+                };
+                self.upload(t.id, t.width, t.height, &t.texels);
+                tex_bind = TexBind::Cached(t.id);
+                // Only perspective (STQ) 3D draws: sprites and HUD art keep
+                // their exact texels. Region clamp/repeat stays manual.
+                let c = st.clamp;
+                if self.settings.smooth_textures && !st.fst && c.wms() == c.wmt() && c.wms() <= 1 {
+                    u.opt[0] = 1 + c.wms();
+                }
+                // 2D art drawn with nearest sampling: sharp bilinear.
+                let sharp = self.settings.scale[0].max(self.settings.scale[1]).round() as u32;
+                if self.settings.smooth_2d && st.fst && sharp > 1 && !st.tex1.mmag() {
+                    u.opt[1] = sharp;
+                }
+            }
+        }
+        if partial {
+            // Rebind with the frame buffer copy alongside the texture.
+            tex_bind = match tex_bind {
+                TexBind::TargetCopy(bg) => TexBind::TargetCopy(bg),
+                TexBind::Cached(id) => {
+                    let t = self.textures[&id].tex.clone();
+                    TexBind::TargetCopy(Arc::new(self.make_bind(Some(&t), None, None)))
+                }
+                TexBind::None => TexBind::TargetCopy(Arc::new(self.make_bind(None, None, None))),
+            };
+            self.pending_dst = None;
+        }
+        let [sx, sy] = self.settings.scale;
+        u.rt = [tw as f32, th as f32, depth_scale(st), 1.0];
+        u.sc[2] = 0.5 / sx;
+        u.sc[3] = 0.5 / sy;
+        u.f0 = [
+            st.tme as u32,
+            st.fst as u32,
+            st.tex0.tfx(),
+            st.tex0.tcc() as u32,
+        ];
+        let test = st.test;
+        let atst_active = test.ate() && test.atst() != 1;
+        u.f1 = [st.fge as u32, atst_active as u32, test.atst(), test.aref()];
+        let c = st.clamp;
+        u.f2 = [
+            0,
+            (st.fba && st.frame.psm() == psm::CT32) as u32,
+            c.wms(),
+            c.wmt(),
+        ];
+        u.zmap[3] = (fb16 && self.clamping == 0 && !partial) as u32;
+        if let Some(t) = self.targets.get_mut(&fbp) {
+            t.wrote16 = fb16;
+            if self.clamping == 0 && st.abe {
+                // Bounding box of the draw, inside the scissor.
+                let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+                for v in &d.vertices {
+                    x0 = x0.min(v.x);
+                    y0 = y0.min(v.y);
+                    x1 = x1.max(v.x);
+                    y1 = y1.max(v.y);
+                }
+                let r = [
+                    (x0.floor().max(0.0) as u32).max(sc.x0()),
+                    (y0.floor().max(0.0) as u32).max(sc.y0()),
+                    (x1.ceil().max(0.0) as u32 + 1).min(sc.x1() + 1),
+                    (y1.ceil().max(0.0) as u32 + 1).min(sc.y1() + 1),
+                ];
+                if r[0] < r[2] && r[1] < r[3] {
+                    t.dirty = if t.unclamped {
+                        [
+                            t.dirty[0].min(r[0]),
+                            t.dirty[1].min(r[1]),
+                            t.dirty[2].max(r[2]),
+                            t.dirty[3].max(r[3]),
+                        ]
+                    } else {
+                        r
+                    };
+                    t.unclamped = true;
+                }
+            }
+        }
+        u.clampv = [c.minu(), c.maxu(), c.minv(), c.maxv()];
+        let bilinear = st.tme && st.tex1.mmag();
+        let (blend_shader, blend_key) = if self.clamping != 0 {
+            (
+                [1, 0, 3],
+                BlendKey {
+                    src: wgpu::BlendFactor::One,
+                    dst: wgpu::BlendFactor::One,
+                    op: if self.clamping == 1 {
+                        wgpu::BlendOperation::Min
+                    } else {
+                        wgpu::BlendOperation::Max
+                    },
+                },
+            )
+        } else if st.abe {
+            blend_for(st.alpha)
+        } else {
+            (
+                [1, 0, 3],
+                BlendKey {
+                    src: wgpu::BlendFactor::One,
+                    dst: wgpu::BlendFactor::Zero,
+                    op: wgpu::BlendOperation::Add,
+                },
+            )
+        };
+        u.f3 = [
+            bilinear as u32,
+            blend_shader[0],
+            blend_shader[1],
+            blend_shader[2],
+        ];
+        let fc = st.fogcol;
+        u.fog = [
+            (fc & 0xff) as f32,
+            ((fc >> 8) & 0xff) as f32,
+            ((fc >> 16) & 0xff) as f32,
+            st.alpha.fix() as f32,
+        ];
+
+        // Colour write mask from FBMSK (whole channels only) and the format.
+        let m = st.frame.fbmsk();
+        let mut mask = 0u32;
+        for ch in 0..4 {
+            if (m >> (ch * 8)) & 0xff != 0xff {
+                mask |= 1 << ch;
+            }
+        }
+        if partial {
+            mask = 0xf;
+        }
+        if matches!(st.frame.psm(), psm::CT24 | psm::Z24) || self.clamping != 0 {
+            mask &= 0x7;
+        }
+
+        // Depth.
+        let zmsk = st.zbuf.zmsk();
+        let ztst = if test.zte() { test.ztst() } else { 1 };
+        let cmp = match ztst {
+            0 => wgpu::CompareFunction::Never,
+            1 => wgpu::CompareFunction::Always,
+            2 => wgpu::CompareFunction::GreaterEqual,
+            _ => wgpu::CompareFunction::Greater,
+        };
+        let use_depth = !zmsk || ztst >= 2 || ztst == 0;
+        let zbp = if use_depth {
+            Some(self.ensure_depth(enc, b, st.zbuf.zbp(), st.zbuf.psm(), tw, th))
+        } else {
+            None
+        };
+
+        // Screen-effect sprites cover whole GS pixels, as on the PS2 (see
+        // `snap_sprites`).
+        let snapped = (snap && shift.is_none() && self.clamping == 0 && self.settings.scale.iter().any(|&s| s > 1.001))
+            .then(|| snap_sprites(&d.vertices));
+        let verts: Vec<GpuVertex> = snapped
+            .as_deref()
+            .unwrap_or(&d.vertices)
+            .iter()
+            .enumerate()
+            .map(|(i, v)| (v, shift.as_ref().and_then(|s| s.get(i / 6)).copied().unwrap_or([0.0; 2])))
+            .map(|(v, sh)| GpuVertex {
+                pos: [v.x + sh[0], v.y + sh[1], v.z as f32],
+                color: v.rgba,
+                stq: [v.s - uv_shift[0], v.t - uv_shift[1], v.q],
+                fog: v.fog as f32 / 255.0,
+            })
+            .collect();
+        let blend = if st.abe && !partial {
+            Some(blend_key)
+        } else if ui {
+            // Opaque: c = Cs, k = 0.
+            Some(BlendKey {
+                src: wgpu::BlendFactor::One,
+                dst: wgpu::BlendFactor::Zero,
+                op: wgpu::BlendOperation::Add,
+            })
+        } else {
+            None
+        };
+        if ui {
+            // The layer's alpha is k; FBA only marks the stored alpha.
+            u.f2[1] = 0;
+            mask |= 0x8;
+            self.ui.drawn += 1;
+        }
+        let scissor = [sc.x0(), sc.y0(), sc.x1() + 1, sc.y1() + 1];
+        let blend_constant = st.alpha.fix() as f64 / 128.0;
+        let rec = |pipe: PipeKey, tex_bind: TexBind| Recorded {
+            fbp,
+            ui,
+            zbp,
+            pipe,
+            uniform_offset: 0,
+            tex_bind,
+            first: 0,
+            count: 0,
+            scissor,
+            blend_constant,
+        };
+        let depth = zbp.map(|_| (cmp, !zmsk));
+        let afail = test.afail();
+        if atst_active && afail != 0 {
+            // Pass 1: pixels that pass the alpha test, full writes.
+            b.push(
+                rec(
+                    PipeKey {
+                        blend,
+                        write_mask: mask,
+                        depth,
+                        ui,
+                    },
+                    tex_bind.clone(),
+                ),
+                u,
+                &verts,
+            );
+            // Pass 2: pixels that fail, writing only what AFAIL allows.
+            let (fmask, zwrite) = match afail {
+                1 => (mask, false),       // FB_ONLY
+                2 => (0, !zmsk),          // ZB_ONLY
+                _ if ui => (mask, false), // RGB_ONLY: a UI layer's alpha is its k
+                _ => (mask & 0x7, false), // RGB_ONLY
+            };
+            let mut u2 = u;
+            u2.f2[0] = 1;
+            b.push(
+                rec(
+                    PipeKey {
+                        blend,
+                        write_mask: fmask,
+                        depth: zbp.map(|_| (cmp, zwrite)),
+                        ui,
+                    },
+                    tex_bind,
+                ),
+                u2,
+                &verts,
+            );
+        } else {
+            b.push(
+                rec(
+                    PipeKey {
+                        blend,
+                        write_mask: mask,
+                        depth,
+                        ui,
+                    },
+                    tex_bind,
+                ),
+                u,
+                &verts,
+            );
+        }
+        let _ = DrawKind::Triangles;
+        // A whole-buffer copy carries the source's HUD layer along.
+        if top && !ui && !self.ui.layers.is_empty() {
+            if let Some(page) = ui_layer::copy_source(d) {
+                let src = self.ui.layers.keys().copied().find(|&k| k & 0xffff == page && k != fbp);
+                if let Some(src) = src {
+                    self.flush(enc, b);
+                    let size = self.targets[&fbp].tex.size();
+                    if let Some(l) = self.ui.layers.remove(&src) {
+                        if l.tex.size() == size {
+                            self.ui.drop_layer(fbp);
+                            self.ui.layers.insert(fbp, l);
+                        } else {
+                            self.ui.spare = Some(l);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Clamps a target's colours to 0..=255 if a blend may have left them
+    /// outside, as the GS does after every blend (COLCLAMP).
+    fn clamp_target(
+        &mut self,
+        enc: &mut wgpu::CommandEncoder,
+        b: &mut Batch,
+        key: u32,
+        mem: &LocalMemory,
+    ) {
+        let _prof = prof::time(prof::Part::Clamp);
+        let Some(t) = self.targets.get(&key) else {
+            return;
+        };
+        if !t.unclamped || self.clamping != 0 {
+            return;
+        }
+        let (fbw, wrote16) = (t._fbw, t.wrote16);
+        let r = [
+            t.dirty[0],
+            t.dirty[1],
+            t.dirty[2].min(t.width),
+            t.dirty[3].min(t.height),
+        ];
+        for pass in [1u8, 2] {
+            if r[0] >= r[2] || r[1] >= r[3] {
+                break;
+            }
+            let d = clamp_draw(key & 0xffff, fbw, wrote16, r, pass == 1);
+            self.clamping = pass;
+            self.draw(enc, b, &d, mem);
+            self.clamping = 0;
+            self.draws -= 1;
+        }
+        if let Some(t) = self.targets.get_mut(&key) {
+            t.unclamped = false;
+        }
+    }
+
+    /// If `tex0` points at a frame buffer or depth buffer held on the GPU,
+    /// returns a bind group for a copy of it and the shader mode that reads
+    /// it in the texture's format (see `gs.wgsl`), plus the depth buffer's
+    /// bit depth for depth sources.
+    fn target_as_texture(
+        &mut self,
+        enc: &mut wgpu::CommandEncoder,
+        b: &mut Batch,
+        t0: Tex0,
+        palette: Option<&[u32; 256]>,
+        mem: &LocalMemory,
+        dst: u32,
+        read: Option<[u32; 4]>,
+    ) -> Option<(Arc<Bind>, u32, f32, [u32; 4])> {
+        let _prof = prof::time(prof::Part::TargetTex);
+        if t0.tbp0() % 32 != 0 {
+            return None;
+        }
+        let page = t0.tbp0() / 32;
+        let p = t0.psm();
+        // Depth buffers sampled as Z formats.
+        let want = page | ((t0.tbw().max(1) * 64) << 16);
+        let depth_key = if self.depths.contains_key(&want) {
+            Some(want)
+        } else {
+            self.depths.keys().find(|&&k| k & 0xffff == page).copied()
+        };
+        if let (true, Some(dkey)) = (
+            matches!(p, psm::Z32 | psm::Z24 | psm::Z16 | psm::Z16S),
+            depth_key,
+        ) {
+            let (w, h, zpsm) = self.depths.get(&dkey).map(|d| (d.width, d.height, d.psm))?;
+            self.flush(enc, b);
+            let (pw, ph) = self.px(w, h);
+            // One copy texture, reused while the size holds: at 4K a fresh
+            // one per draw was tens of MB each, several times a frame.
+            let size = wgpu::Extent3d {
+                width: pw,
+                height: ph,
+                depth_or_array_layers: 1,
+            };
+            let copy = match &self.depth_scratch {
+                Some(t) if t.size() == size => t.clone(),
+                _ => {
+                    let t = self.device.create_texture(&wgpu::TextureDescriptor {
+                        label: Some("depth copy"),
+                        size,
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: DEPTH_FORMAT,
+                        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                        view_formats: &[],
+                        texture_binding_view_dimension: None,
+                    });
+                    self.depth_scratch = Some(t.clone());
+                    t
+                }
+            };
+            let d = &self.depths[&dkey];
+            self.work[1] += 1;
+            enc.copy_texture_to_texture(
+                d._tex.as_image_copy(),
+                copy.as_image_copy(),
+                wgpu::Extent3d {
+                    width: pw,
+                    height: ph,
+                    depth_or_array_layers: 1,
+                },
+            );
+            let wide = matches!(zpsm, psm::Z32 | psm::Z24);
+            let mode = match p {
+                psm::Z32 => 6,
+                psm::Z24 => 7,
+                // A 16-bit view of a 32-bit buffer reads halves of words
+                // that sit at other pixels: remap through the swizzles.
+                _ if wide => 9,
+                _ => 8,
+            };
+            let zmap = [t0.tbw().max(1), (w / 64).max(1), (p == psm::Z16S) as u32, 0];
+            let bits = match zpsm {
+                psm::Z32 => 32.0,
+                psm::Z24 => 24.0,
+                _ => 16.0,
+            };
+            let bind = self.make_bind(None, None, Some(&copy));
+            return Some((Arc::new(bind), mode, bits, zmap));
+        }
+        // A Z format read from a colour buffer: the game copies buffers with
+        // Z swizzling on both sides (read and FRAME), which cancels out, so
+        // read it as the matching colour format.
+        let p = match p {
+            psm::Z32 => psm::CT32,
+            psm::Z24 => psm::CT24,
+            psm::Z16 => psm::CT16,
+            psm::Z16S => psm::CT16S,
+            p => p,
+        };
+        let mode = match p {
+            psm::CT32 | psm::CT16 | psm::CT16S => 1,
+            psm::CT24 => 2,
+            psm::T8H => 3,
+            psm::T4HL => 4,
+            psm::T4HH => 5,
+            _ => return None,
+        };
+        let key = {
+            let want = tkey(page, t0.tbw());
+            if self.targets.contains_key(&want) {
+                want
+            } else {
+                *self.targets.keys().find(|&&k| k & 0xffff == page)?
+            }
+        };
+        let frame = self.frame;
+        if let Some(t) = self.targets.get_mut(&key) {
+            t.last_used = frame;
+        }
+        self.clamp_target(enc, b, key, mem);
+        let t = &self.targets[&key];
+        let (wrote16, fbw) = (t.wrote16, t._fbw);
+        let copy = if key != dst {
+            // Another buffer: sampled in place. Passes run in draw order, so
+            // it reads what the GS would.
+            t.tex.clone()
+        } else {
+            // The buffer being drawn to (feedback): read a copy. Copies must
+            // sit between render passes; the scratch texture is reused, as
+            // every draw reading the last copy is encoded by then.
+            // Reinterpreting views (16-bit over 32-bit, palette reads) read
+            // texels away from their own pixel: those take the whole buffer.
+            // T8H/T4HL/T4HH read their own pixel's upper bits: still a box.
+            let plain = matches!(mode, 1..=5)
+                && !(wrote16 && p != psm::CT16 && p != psm::CT16S)
+                && !(!wrote16 && matches!(p, psm::CT16 | psm::CT16S));
+            let full = [0, 0, 4096, 4096];
+            // SOR_FB_COPY_FULL=1: one whole copy per draw, as before (checks).
+            let old_way = std::env::var_os("SOR_FB_COPY_FULL").is_some();
+            let need = if plain && !old_way { read.unwrap_or(full) } else { full };
+            // Made (or remade, which forgets `fb_copy`) before the check.
+            let copy = self.scratch(0, &key);
+            // The copy holds what is needed: reuse it as it is, or bring the
+            // part drawn since up to date (the rest is unchanged).
+            let held = self.fb_copy.filter(|c| !old_way && c.key == key && rect_contains(c.have, need));
+            let reuse = held.is_some_and(|c| !rect_overlaps(c.dirty, need));
+            if let (false, Some(c)) = (reuse, held) {
+                self.flush(enc, b);
+                let d = c.dirty;
+                let h = c.have;
+                let r = [d[0].max(h[0]), d[1].max(h[1]), d[2].min(h[2]), d[3].min(h[3])];
+                self.copy_rect(enc, key, &copy, r);
+                self.fb_copy = Some(FbCopy { key, have: h, dirty: [0; 4] });
+            } else if !reuse {
+                self.flush(enc, b);
+                self.copy_rect(enc, key, &copy, need);
+                self.fb_copy = Some(FbCopy { key, have: need, dirty: [0; 4] });
+            }
+            copy
+        };
+        let pal_tex = if mode >= 3 {
+            let pal = palette.copied().unwrap_or([0; 256]);
+            let pt = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("palette"),
+                size: wgpu::Extent3d {
+                    width: 256,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            self.queue.write_texture(
+                pt.as_image_copy(),
+                bytemuck::cast_slice(&pal),
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(1024),
+                    rows_per_image: Some(1),
+                },
+                wgpu::Extent3d {
+                    width: 256,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+            );
+            Some(pt)
+        } else {
+            None
+        };
+        let bind = self.make_bind(Some(&copy), pal_tex.as_ref(), None);
+        // A 32-bit format read from a buffer drawn as 16-bit: rebuild the
+        // words from pairs of 16-bit pixels.
+        if wrote16 && p != psm::CT16 && p != psm::CT16S {
+            return Some((Arc::new(bind), mode + 10, 0.0, [t0.tbw().max(1), fbw, 0, 0]));
+        }
+        // A 16-bit format read from a buffer drawn as 32-bit: each texel is
+        // one half of a word that sits at another pixel.
+        if !wrote16 && matches!(p, psm::CT16 | psm::CT16S) {
+            return Some((
+                Arc::new(bind),
+                16,
+                0.0,
+                [t0.tbw().max(1), fbw, (p == psm::CT16S) as u32, 0],
+            ));
+        }
+        Some((Arc::new(bind), mode, 0.0, [0; 4]))
+    }
+
+    /// A texture bind group; missing parts use 1x1 dummies.
+    fn make_bind(
+        &self,
+        color: Option<&wgpu::Texture>,
+        palette: Option<&wgpu::Texture>,
+        depth: Option<&wgpu::Texture>,
+    ) -> Bind {
+        let _prof = prof::time(prof::Part::Bind);
+        let v = |t: Option<&wgpu::Texture>, d: &wgpu::Texture| {
+            t.unwrap_or(d).create_view(&Default::default())
+        };
+        let (c, p, z) = (
+            v(color, &self.dummy_color),
+            v(palette, &self.dummy_color),
+            v(depth, &self.dummy_depth),
+        );
+        let d = v(self.pending_dst.as_ref(), &self.dummy_color);
+        let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("gs texture"),
+            layout: &self.tex_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&c),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&p),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&z),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&self.samplers[0]),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::Sampler(&self.samplers[1]),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(&d),
+                },
+            ],
+        });
+        let texs = [color, palette, depth, self.pending_dst.as_ref()].into_iter().flatten().cloned().collect();
+        Bind { group, views: [c, p, z, d], texs }
+    }
+
+    fn ensure_depth(
+        &mut self,
+        enc: &mut wgpu::CommandEncoder,
+        b: &mut Batch,
+        zbp: u32,
+        zpsm: u8,
+        w: u32,
+        h: u32,
+    ) -> u32 {
+        // Keyed by base, width and (power-of-two) height; a depth buffer used
+        // with frame buffers of two sizes is kept twice, as a render pass
+        // needs its colour and depth attachments the same size.
+        let zbp = zbp | (w << 16) | ((h.next_power_of_two().trailing_zeros() & 7) << 29);
+        let frame = self.frame;
+        if let Some(d) = self.depths.get_mut(&zbp) {
+            d.psm = zpsm;
+            d.last_used = frame;
+        }
+        let ok = self
+            .depths
+            .get(&zbp)
+            .map(|d| d.width == w && d.height == h)
+            .unwrap_or(false);
+        if !ok {
+            if std::env::var_os("SOR_RENDER_TRACE").is_some() {
+                eprintln!("depth {zbp:#x} (re)created {w}x{h} draw {}", self.draws);
+            }
+            let (pw, ph) = self.px(w, h);
+            if self.depths.contains_key(&zbp) {
+                // Draws already recorded with the old one must be encoded
+                // before it is replaced.
+                self.flush(enc, b);
+            }
+            self.depths.remove(&zbp);
+            self.make_room(pw as u64 * ph as u64 * 4, None, Some(zbp));
+            let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("gs depth"),
+                size: wgpu::Extent3d {
+                    width: pw,
+                    height: ph,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: DEPTH_FORMAT,
+                // COPY_DST: replays put depth back as it was (replay.rs).
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            let view = tex.create_view(&Default::default());
+            self.depths.insert(
+                zbp,
+                Depth {
+                    _tex: tex,
+                    psm: zpsm,
+                    view,
+                    width: w,
+                    height: h,
+                    last_used: frame,
+                },
+            );
+            self.fresh_depth.push(zbp);
+        }
+        zbp
+    }
+
+    /// Encodes the recorded draws as render passes.
+    fn flush(&mut self, enc: &mut wgpu::CommandEncoder, b: &mut Batch) {
+        let _prof = prof::time(prof::Part::Flush);
+        if b.draws.is_empty() {
+            return;
+        }
+        self.work[2] += 1;
+        self.work[3] += b.draws.len() as u64;
+        let ubuf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("gs uniforms"),
+            size: b.uniforms.len() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.queue.write_buffer(&ubuf, 0, &b.uniforms);
+        let vbuf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("gs vertices"),
+            size: (b.vertices.len() * std::mem::size_of::<GpuVertex>()).max(16) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.queue
+            .write_buffer(&vbuf, 0, bytemuck::cast_slice(&b.vertices));
+        let ubind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("gs uniforms"),
+            layout: &self.uniform_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &ubuf,
+                    offset: 0,
+                    size: wgpu::BufferSize::new(std::mem::size_of::<Uniforms>() as u64),
+                }),
+            }],
+        });
+        if self.dummy_bind.is_none() {
+            self.dummy_bind = Some(self.make_bind(None, None, None));
+        }
+        // Passes: runs of draws into one frame buffer. Draws without a
+        // depth buffer join a neighbour's pass that has one, with a
+        // pipeline that neither tests nor writes depth (the same result as
+        // no depth attachment): the game interleaves the two kinds one or
+        // two draws at a time, and a pass for each cost hundreds a frame.
+        let draws = std::mem::take(&mut b.draws);
+        let mut runs: Vec<(usize, usize, Option<u32>)> = Vec::new();
+        let mut i = 0;
+        while i < draws.len() {
+            let fbp = draws[i].fbp;
+            let mut zbp = draws[i].zbp;
+            let mut j = i;
+            while j < draws.len()
+                && draws[j].fbp == fbp
+                && draws[j].ui == draws[i].ui
+                && (draws[j].zbp == zbp || draws[j].zbp.is_none() || zbp.is_none())
+            {
+                zbp = zbp.or(draws[j].zbp);
+                j += 1;
+            }
+            runs.push((i, j, zbp));
+            i = j;
+        }
+        let no_depth = Some((wgpu::CompareFunction::Always, false));
+        let pipe_for = |r: &Recorded, zbp: Option<u32>| {
+            let mut k = r.pipe;
+            if zbp.is_some() && r.zbp.is_none() {
+                k.depth = no_depth;
+            }
+            k
+        };
+        if self.gs_on_rhi() {
+            self.flush_rhi(enc, b, draws, runs, pipe_for);
+            return;
+        }
+        // Make every pipeline first (needs &mut self).
+        for &(i, j, zbp) in &runs {
+            for r in &draws[i..j] {
+                self.pipeline(pipe_for(r, zbp));
+            }
+        }
+        let [sx, sy] = self.settings.scale;
+        for &(i, j, zbp) in &runs {
+            let fbp = draws[i].fbp;
+            let target = &self.targets[&fbp];
+            let color_view = if draws[i].ui {
+                match self.ui.layers.get(&fbp) {
+                    Some(l) => &l.view,
+                    None => continue,
+                }
+            } else {
+                &target.view
+            };
+            let depth_view = zbp.and_then(|z| self.depths.get(&z)).map(|d| &d.view);
+            let clear_depth = zbp.map(|z| self.fresh_depth.contains(&z)).unwrap_or(false);
+            self.work[0] += 1;
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("gs pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: color_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: depth_view.map(|v| {
+                    wgpu::RenderPassDepthStencilAttachment {
+                        view: v,
+                        depth_ops: Some(wgpu::Operations {
+                            load: if clear_depth {
+                                wgpu::LoadOp::Clear(0.0)
+                            } else {
+                                wgpu::LoadOp::Load
+                            },
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            if let Some(z) = zbp {
+                self.fresh_depth.retain(|&d| d != z);
+            }
+            pass.set_vertex_buffer(0, vbuf.slice(..));
+            let (tw, th) = (target.tex.width(), target.tex.height());
+            let fx = |v: u32| ((v as f32 * sx).round() as u32).min(tw);
+            let fy = |v: u32| ((v as f32 * sy).round() as u32).min(th);
+            for r in &draws[i..j] {
+                let (x0, y0) = (fx(r.scissor[0]), fy(r.scissor[1]));
+                let (x1, y1) = (fx(r.scissor[2]), fy(r.scissor[3]));
+                if x1 <= x0 || y1 <= y0 || r.count == 0 {
+                    continue;
+                }
+                pass.set_pipeline(&self.pipelines[&pipe_for(r, zbp)]);
+                pass.set_bind_group(0, &ubind, &[r.uniform_offset]);
+                match &r.tex_bind {
+                    TexBind::None => pass.set_bind_group(1, self.dummy_bind.as_ref().map(|b| &b.group), &[]),
+                    TexBind::Cached(id) => match self.textures.get(id) {
+                        Some(t) => pass.set_bind_group(1, &t.bind.group, &[]),
+                        None => pass.set_bind_group(1, self.dummy_bind.as_ref().map(|b| &b.group), &[]),
+                    },
+                    TexBind::TargetCopy(bg) => pass.set_bind_group(1, &bg.group, &[]),
+                }
+                pass.set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
+                pass.set_blend_constant(wgpu::Color {
+                    r: r.blend_constant,
+                    g: r.blend_constant,
+                    b: r.blend_constant,
+                    a: r.blend_constant,
+                });
+                pass.draw(r.first..r.first + r.count, 0..1);
+            }
+            drop(pass);
+        }
+        b.uniforms.clear();
+        b.vertices.clear();
+    }
+
+    /// Builds the displayed picture from the privileged registers and
+    /// returns it as an RGBA8 texture (`scale` × the read-out size).
+    pub fn present(&mut self, regs: &PrivRegs, mem: &LocalMemory) -> Option<wgpu::Texture> {
+        let t = std::time::Instant::now();
+        let out = self.present_inner(regs, mem);
+        self.prof[7] += t.elapsed();
+        out
+    }
+
+    fn present_inner(&mut self, regs: &PrivRegs, mem: &LocalMemory) -> Option<wgpu::Texture> {
+        self.fb_copy = None;
+        let en = [regs.en(0), regs.en(1)];
+        if !en[0] && !en[1] {
+            return None;
+        }
+        let main = if en[0] { 0 } else { 1 };
+        let circ = [regs.circuit(0), regs.circuit(1)];
+        let (w, h) = (circ[main].width.max(1), circ[main].height.max(1));
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        let mut b = Batch::default();
+        for (i, c) in circ.iter().enumerate() {
+            if en[i] {
+                self.ensure_target(&mut enc, &mut b, c.fbp, c.fbw, c.psm, c.dby + c.height, mem);
+            }
+        }
+        if !self.lowres.is_empty() {
+            self.refilter_lowres(&mut b, mem);
+        }
+        self.flush(&mut enc, &mut b);
+        // Effects set to Modern: the native post chain on the scene picture
+        // (the HUD and menus are in their own layer, laid over later).
+        let fx = self.settings.modern_effects;
+        let strength = |e: effects::Effect| if fx.on(e) { self.settings.effect_strength[e as usize] } else { 0.0 };
+        let pp = post::Params {
+            aa: strength(effects::Effect::EdgeSmoothing),
+            bloom: strength(effects::Effect::Bloom),
+            grain: strength(effects::Effect::FilmGrain),
+            grade: if fx.on(effects::Effect::ColourGrading) { self.grade_lut.as_ref() } else { None },
+            frame: self.presents as u32,
+        };
+        let main_key = tkey(circ[main].fbp, circ[main].fbw);
+        let post_view = match (pp.any(), self.targets.get(&main_key)) {
+            (true, Some(t)) => {
+                let mut f = native_gs::fs_hook(&mut self.scene, &self.device, &self.queue);
+                let hook: post::Hook = f.as_mut().map(|f| f as &mut dyn FnMut(&mut wgpu::CommandEncoder, &sor_native_rhi::fs::FsPass) -> bool);
+                self.post.run_with(&self.device, &self.queue, &mut enc, &t.tex, &pp, hook).cloned()
+            }
+            _ => None,
+        };
+        let [sx, sy] = self.settings.scale;
+        let (ow, oh) = self
+            .settings
+            .output
+            .unwrap_or(((w as f32 * sx) as u32, (h as f32 * sy) as u32));
+        // A movie: its picture alone, filling the screen (see `movie_view`).
+        let movie = self.movie_view(&circ[main], ow, oh);
+        // An in-game cutscene shown at the game's 4:3 framing: the middle
+        // of the wide picture.
+        let crop = if movie.is_some() {
+            1.0
+        } else if self.settings.widescreen && self.settings.cutscenes_43 && self.wide.cutscene && !self.wide.flat {
+            (4.0 / 3.0) / self.settings.picture_aspect()
+        } else {
+            1.0
+        };
+        let rect = |c: &sor_gs::regs::DisplayCircuit| {
+            let w = c.width as f32 * sx;
+            let r = [
+                c.dbx as f32 * sx + w * (1.0 - crop) / 2.0,
+                c.dby as f32 * sy,
+                w * crop,
+                c.height as f32 * sy,
+            ];
+            match &movie {
+                Some((f, _)) => [r[0] + f[0] * r[2], r[1] + f[1] * r[3], f[2] * r[2], f[3] * r[3]],
+                None => r,
+            }
+        };
+        let mut vp = self.settings.picture_rect(ow, oh);
+        // A wide picture with no 3D for a while (menus, title, briefings):
+        // shown 4:3, with its sides filled (see `fill_menus`) or black.
+        let flat = self.settings.widescreen
+            && (self.settings.fix_2d && self.wide.flat || crop < 1.0)
+            && self.settings.output.is_some();
+        let fill = flat && movie.is_none() && crop >= 1.0 && self.settings.fill_menus;
+        // The 4:3 part's share of the picture's width (0: no fill).
+        let mut fill_share = 0.0;
+        if fill && vp[2] > 0.0 {
+            fill_share = ((4.0 / 3.0) * vp[3] / vp[2]).min(1.0);
+        } else if flat {
+            vp = Settings::rect_at(ow as f32, oh as f32, 4.0 / 3.0);
+        }
+        if let Some((_, v)) = movie {
+            vp = v;
+        }
+        let alp = if regs.mmod() {
+            -1.0
+        } else {
+            regs.alp() as f32 / 255.0
+        };
+        let bg = regs.bg_rgb();
+        let pu = PresentUniforms {
+            r1: rect(&circ[0]),
+            r2: rect(&circ[1]),
+            mode: [en[0] as u32 as f32, en[1] as u32 as f32, alp, fill_share],
+            bg: [
+                bg[0] as f32 / 255.0,
+                bg[1] as f32 / 255.0,
+                bg[2] as f32 / 255.0,
+                1.0,
+            ],
+        };
+        let ubuf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("present uniforms"),
+            size: std::mem::size_of::<PresentUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.queue.write_buffer(&ubuf, 0, bytemuck::bytes_of(&pu));
+        let key_of = |i: usize| {
+            let c = circ[if en[i] { i } else { main }];
+            tkey(c.fbp, c.fbw)
+        };
+        let view_of = |i: usize| -> &wgpu::TextureView {
+            match &post_view {
+                Some(v) if key_of(i) == main_key => v,
+                _ => &self.targets[&key_of(i)].view,
+            }
+        };
+        let ui_of = |i: usize| -> &wgpu::TextureView { self.ui.view(key_of(i)) };
+        let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("present"),
+            layout: &self.present_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: ubuf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(view_of(0)),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(view_of(1)),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(ui_of(0)),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(ui_of(1)),
+                },
+            ],
+        });
+        // One output texture, reused while the size holds (drawing into it
+        // is ordered after any use of the last picture on the same queue).
+        let reuse = self
+            .out
+            .as_ref()
+            .filter(|t| t.width() == ow && t.height() == oh)
+            .cloned();
+        let out = reuse.unwrap_or_else(|| {
+            self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("display"),
+                size: wgpu::Extent3d {
+                    width: ow,
+                    height: oh,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: OUT_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            })
+        });
+        self.out = Some(out.clone());
+        let native = {
+            let view = out.create_view(&Default::default());
+            match native_gs::fs_hook(&mut self.scene, &self.device, &self.queue) {
+                Some(mut h) => {
+                    post::hand_over(&mut enc, &view, true, &bind);
+                    let fp = sor_native_rhi::fs::FsPass {
+                        shader: sor_native_rhi::fs::FsShader::Present,
+                        entry: "fs",
+                        blend: None,
+                        format: OUT_FORMAT,
+                        dst: &view,
+                        size: [ow, oh],
+                        viewport: Some(vp),
+                        uniforms: bytemuck::bytes_of(&pu),
+                        bindings: vec![
+                            (1, sor_native_rhi::fs::FsBinding::Texture(view_of(0))),
+                            (2, sor_native_rhi::fs::FsBinding::Texture(view_of(1))),
+                            (3, sor_native_rhi::fs::FsBinding::Texture(ui_of(0))),
+                            (4, sor_native_rhi::fs::FsBinding::Texture(ui_of(1))),
+                        ],
+                    };
+                    h(&mut enc, &fp)
+                }
+                None => false,
+            }
+        };
+        if !native {
+            let view = out.create_view(&Default::default());
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("present"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.present_pipeline);
+            pass.set_viewport(vp[0], vp[1], vp[2], vp[3], 0.0, 1.0);
+            pass.set_bind_group(0, &bind, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        self.submit_with_native(enc);
+        self.ui.displayed = (0..2).filter(|&i| en[i]).map(key_of).collect();
+        // A new read-out size (a mode change) refits the scale; it takes
+        // effect from the next frame.
+        // Only once it has held for half a second: a game that flips the
+        // read-out size every frame must not drop every buffer every frame.
+        if (w, h) == self.display {
+            self.display_next.1 = 0;
+        } else if (w, h) == self.display_next.0 {
+            self.display_next.1 += 1;
+            if self.display_next.1 >= 30 {
+                self.display = (w, h);
+                self.refit();
+            }
+        } else {
+            self.display_next = ((w, h), 1);
+        }
+        Some(out)
+    }
+
+    /// Changes the presented size (the window was resized or moved to a
+    /// screen with another resolution). The internal resolution follows,
+    /// so the picture stays 1:1 with the screen.
+    pub fn set_output(&mut self, output: Option<(u32, u32)>) {
+        self.settings.output = output;
+        self.refit();
+    }
+
+    /// Notes a small textured draw over a playing movie but below its
+    /// picture (a subtitle in the bottom bar), so the framing keeps it.
+    /// Prompts in the top bar (SKIP) are left out: keeping them framed the
+    /// movie in a box again. Also counts 3D draws: a frame with any is not
+    /// a movie (in-engine cutscenes stay as they are).
+    fn movie_overlay(&mut self, d: &Draw) {
+        if d.path == 1 {
+            self.movie_3d += 1;
+        }
+        let presents = self.presents;
+        let Some(m) = self.movie.as_mut().filter(|m| presents <= m.seen + 3) else {
+            return;
+        };
+        let st = &d.state;
+        if !st.tme || st.frame.fbw() != m.fbw || ui_layer::full_screen(d) {
+            return;
+        }
+        let [x0, y0, x1, y1] = ui_layer::bbox(d);
+        let w = m.fbw as f32 * 64.0;
+        if !(x0 >= 0.0 && y0 >= 0.0 && x1 <= w && x1 > x0 && y1 > y0) || x1 - x0 > w * 0.9 {
+            return;
+        }
+        let r = [x0 as u32, y0 as u32, x1.ceil() as u32, y1.ceil() as u32];
+        let below = r[3] > m.rect[3] && r[1] >= (m.rect[1] + m.rect[3]) / 2;
+        if below {
+            let o = m.over.get_or_insert(r);
+            *o = [o[0].min(r[0]), o[1].min(r[1]), o[2].max(r[2]), o[3].max(r[3])];
+        }
+    }
+
+    /// While a movie plays (and with an output that keeps the picture's
+    /// shape): the part of the read-out area to show, as fractions of it,
+    /// and where on the output it goes. The game's movies are wide pictures
+    /// with black bars baked in above and below; shown as is, inside the
+    /// 4:3 frame, they sat in a small box on a wide screen. `SOR_MOVIE_FILL=0`
+    /// turns this off.
+    fn movie_view(&mut self, c: &sor_gs::regs::DisplayCircuit, ow: u32, oh: u32) -> Option<([f32; 4], [f32; 4])> {
+        self.presents += 1;
+        let acc = std::mem::take(&mut self.movie_acc);
+        let has_3d = std::mem::take(&mut self.movie_3d) > 0;
+        if has_3d {
+            self.movie = None;
+            return None;
+        }
+        let (cx0, cy0) = (c.dbx as u32, c.dby as u32);
+        let (cw, ch) = (c.width.max(1) as u32, c.height.max(1) as u32);
+        let wrote = acc
+            .into_iter()
+            .filter(|(k, r)| {
+                (k >> 16) as u32 == c.fbw as u32
+                    && r[2] - r[0] >= cw / 2
+                    && r[3] - r[1] >= 32
+                    && r[0] >= cx0
+                    && r[1] >= cy0
+                    && r[2] <= cx0 + cw
+                    && r[3] <= cy0 + ch
+            })
+            .map(|(_, r)| r)
+            .reduce(|a, r| [a[0].min(r[0]), a[1].min(r[1]), a[2].max(r[2]), a[3].max(r[3])]);
+        let active = |m: &Movie, now: u64| now <= m.seen + 3;
+        if let Some(r) = wrote {
+            let now = self.presents;
+            self.movie = Some(match self.movie {
+                Some(m) if active(&m, now) && m.fbw == c.fbw as u32 => Movie {
+                    rect: [m.rect[0].min(r[0]), m.rect[1].min(r[1]), m.rect[2].max(r[2]), m.rect[3].max(r[3])],
+                    seen: now,
+                    ..m
+                },
+                _ => Movie {
+                    rect: r,
+                    fbw: c.fbw as u32,
+                    over: None,
+                    seen: now,
+                },
+            });
+        }
+        let m = self.movie.filter(|m| active(m, self.presents))?;
+        if self.settings.output.is_none() || !self.settings.keep_aspect || std::env::var("SOR_MOVIE_FILL").is_ok_and(|v| v == "0")
+        {
+            return None;
+        }
+        let mut r = m.rect;
+        if let Some(o) = m.over {
+            r = [r[0].min(o[0]), r[1].min(o[1]), r[2].max(o[2]), r[3].max(o[3])];
+        }
+        let r = [r[0].max(cx0), r[1].max(cy0), r[2].min(cx0 + cw), r[3].min(cy0 + ch)];
+        if r[2] <= r[0] || r[3] <= r[1] {
+            return None;
+        }
+        // The read-out area shows 4:3.
+        let f = [
+            (r[0] - cx0) as f32 / cw as f32,
+            (r[1] - cy0) as f32 / ch as f32,
+            (r[2] - r[0]) as f32 / cw as f32,
+            (r[3] - r[1]) as f32 / ch as f32,
+        ];
+        let a = 4.0 / 3.0 * f[2] / f[3];
+        let (k, vp) = movie_fit(a, ow, oh);
+        Some(([f[0] + k[0] * f[2], f[1] + k[1] * f[3], k[2] * f[2], k[3] * f[3]], vp))
+    }
+
+    /// Hands over a native renderer frame (`sor-native`): its items are
+    /// drawn where the front end placed their `Command::Native` marks, in
+    /// place of the GS data they own. Frames arrive before their commands;
+    /// the oldest are dropped once 16 are waiting.
+    pub fn add_native(&mut self, mut f: sor_native::NativeFrame) {
+        self.native_uploads(&mut f.uploads);
+        self.native_stage_uploads(&mut f.stage_uploads);
+        self.native.insert(f.frame, f);
+        while self.native.len() > 16 {
+            self.native.pop_first();
+        }
+    }
+
+    /// The frame's commands with each native 2D list's draws after its
+    /// mark (see `native_ui`); `None` when the frame has none.
+    fn expand_native_ui(&mut self, cmds: &[Command]) -> Option<Vec<Command>> {
+        let _prof = prof::time(prof::Part::NativeUi);
+        self.efx.idx.clear();
+        let is_ui = |r: &Self, frame: u64, anchor: u32| {
+            r.native
+                .get(&frame)
+                .and_then(|f| f.entries.get(anchor as usize))
+                .is_some_and(|e| matches!(e.item, sor_native::Item::Ui(_)))
+        };
+        if self.native.is_empty()
+            || !cmds.iter().any(|c| matches!(c, Command::Native { frame, anchor, .. } if is_ui(self, *frame, *anchor)))
+        {
+            return None;
+        }
+        let mut out = Vec::with_capacity(cmds.len() + 64);
+        for c in cmds {
+            out.push(c.clone());
+            let Command::Native { frame, anchor, ctx } = c else { continue };
+            let Some(sor_native::Item::Ui(list)) =
+                self.native.get(frame).and_then(|f| f.entries.get(*anchor as usize)).map(|e| &e.item)
+            else {
+                continue;
+            };
+            if std::env::var_os("SOR_NATIVE_HIDE").is_some() {
+                continue;
+            }
+            let (draws, missing) = native_ui::assemble(list, ctx);
+            if list.ot == native_scene::efx::EFFECT_OT && self.efx.on() {
+                self.efx.idx.extend(out.len()..out.len() + draws.len());
+            }
+            self.ui_native.lists += 1;
+            self.ui_native.draws += draws.len() as u64;
+            self.ui_native.missing += missing;
+            out.extend(draws);
+        }
+        Some(out)
+    }
+
+    /// Draws native item `anchor` of capture frame `frame`.
+    /// A native model/level item: drawn through `scene.rhi` with the
+    /// waiting ones when it can join them (`native_scene::rhi_flush`).
+    fn is_native_scene_item(&self, c: &Command) -> bool {
+        let Command::Native { frame, anchor, .. } = c else { return false };
+        let item = self.native.get(frame).and_then(|f| f.entries.get(*anchor as usize)).map(|e| &e.item);
+        let joins = match item {
+            Some(sor_native::Item::Models(_) | sor_native::Item::Stage(_)) => true,
+            // Fx joins on a backend that draws it (D3D12).
+            Some(i @ (sor_native::Item::Fx(_) | sor_native::Item::Shadows(_))) => {
+                self.scene.rhi.as_ref().is_some_and(|r| r.supports(i))
+            }
+            _ => false,
+        };
+        joins && std::env::var_os("SOR_NATIVE_HIDE").is_none()
+    }
+
+    fn draw_native(
+        &mut self,
+        enc: &mut wgpu::CommandEncoder,
+        b: &mut Batch,
+        frame: u64,
+        anchor: u32,
+        ctx: &sor_gs::draw::NativeCtx,
+        mem: &LocalMemory,
+    ) {
+        let _prof = prof::time(prof::Part::DrawNative);
+        // Frames two older than this one are done. One older is kept: the
+        // game's frame clear and display copy (claimed by capture frame N)
+        // come in the stream before frame N-1's scene items.
+        while self.native.first_key_value().is_some_and(|(&k, _)| k + 1 < frame) {
+            self.native.pop_first();
+        }
+        let Some(item) = self
+            .native
+            .get(&frame)
+            .and_then(|f| f.entries.get(anchor as usize))
+            .map(|e| e.item.clone())
+        else {
+            return;
+        };
+        let item = self.replay_item(item);
+        // SOR_NATIVE_HIDE=1 skips drawing native items (to check that they,
+        // not the GS path, draw what they own: those areas go black).
+        if std::env::var_os("SOR_NATIVE_HIDE").is_some() {
+            return;
+        }
+        match item {
+            sor_native::Item::Movie(m) => {
+                // The decoded picture, written where the game's upload went;
+                // drawn smoothly like any CPU-written picture (`lowres`).
+                if m.width == 0 || m.height == 0 || m.rgba.len() < (m.width * m.height * 4) as usize {
+                    return;
+                }
+                let px: Vec<u32> = m
+                    .rgba
+                    .chunks_exact(4)
+                    .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
+                let rect = MemRect {
+                    bp: m.target.fbp * 32,
+                    bw: m.target.fbw,
+                    psm: m.target.psm,
+                    x: m.rect[0] as u32,
+                    y: m.rect[1] as u32,
+                    w: m.width,
+                    h: m.height,
+                };
+                self.mem_write(enc, b, &rect, &px);
+            }
+            sor_native::Item::Models(m) => self.draw_models(enc, b, &m, ctx, mem),
+            sor_native::Item::Stage(m) => self.draw_stage(enc, b, &m, ctx, mem),
+            sor_native::Item::Fx(m) => self.draw_fx(enc, b, &m, ctx, mem),
+            sor_native::Item::Shadows(s) => self.draw_shadows(enc, b, &s, ctx, mem),
+            sor_native::Item::Water(m) => self.draw_water(enc, b, &m, ctx, mem),
+            sor_native::Item::Post(p) => self.draw_post(enc, b, &p, ctx, mem, frame),
+            sor_native::Item::Frame(f) => self.draw_frame_op(enc, b, &f, ctx, mem),
+            // Already in the command list as draws (`expand_native_ui`).
+            sor_native::Item::Ui(_) => {}
+            // Later phases draw these.
+            _ => {}
+        }
+    }
+
+    /// Draws the HUD and menus into their own layer, laid over the scene
+    /// when presenting (see `ui_layer`), so an upscaler or frame generation
+    /// sees the scene alone. Also on with `SOR_UI_LAYER=1`.
+    pub fn set_ui_layer(&mut self, on: bool) {
+        self.ui.on = on;
+        if !on {
+            self.ui.clear();
+        }
+    }
+
+    /// Whether the HUD is drawn into its own layer.
+    pub fn ui_layer(&self) -> bool {
+        self.ui.on
+    }
+
+    /// Switches the presented shape between 16:9 and 4:3 (see
+    /// `Settings::widescreen`).
+    pub fn set_widescreen(&mut self, on: bool) {
+        self.settings.widescreen = on;
+        self.refit();
+    }
+
+    /// Changes the widescreen picture's shape (see `Settings::aspect`).
+    pub fn set_aspect(&mut self, aspect: f32) {
+        self.settings.aspect = aspect;
+        self.refit();
+    }
+
+    /// Turns the wide-screen 2D shape fix on or off and sets how wide the
+    /// HUD spreads (see `Settings::fix_2d`, `Settings::hud_aspect`).
+    pub fn set_hud(&mut self, fix_2d: bool, hud_aspect: f32) {
+        self.settings.fix_2d = fix_2d;
+        self.settings.hud_aspect = hud_aspect;
+    }
+
+    /// Sets every wide-screen option at once from `s` (the shape, the 2D,
+    /// the field of view and the cutscene framing); the rest of the
+    /// settings stay.
+    pub fn set_shape(&mut self, s: &Settings) {
+        self.settings.widescreen = s.widescreen;
+        self.settings.aspect = s.aspect;
+        self.settings.fix_2d = s.fix_2d;
+        self.settings.hud_aspect = s.hud_aspect;
+        self.settings.fov = s.fov;
+        self.settings.cutscenes_43 = s.cutscenes_43;
+        self.settings.fill_menus = s.fill_menus;
+        self.settings.haze = s.haze;
+        self.refit();
+    }
+
+    /// Switches between crisp and the PS2's bitmap text (see
+    /// `Settings::crisp_text`).
+    pub fn set_crisp_text(&mut self, on: bool) {
+        self.settings.crisp_text = on;
+    }
+
+    /// Installs (or with `None` removes) the texture packs from mods: each
+    /// decoded texture with a replacement is drawn with it instead.
+    /// Wide versions of full-screen 4:3 pictures (`sor_mod::wideart`):
+    /// with one for the picture on screen, the screen stays wide instead
+    /// of showing 4:3 in the middle.
+    pub fn set_wide_art(&mut self, a: Option<Box<dyn sor_gs::tex::WideArt>>) {
+        self.wide_art = a;
+    }
+
+    /// Full-screen pictures in frames with no 3D: the textured draws that
+    /// cover the screen first. Each is offered to `wide_art` (which also
+    /// dumps it); draws whose picture has a wide version are returned with
+    /// their piece.
+    fn scan_wide_art(&mut self, cmds: &[Command], mem: &LocalMemory) -> HashMap<usize, Arc<sor_gs::tex::Replacement>> {
+        let mut out = HashMap::new();
+        let st = self.settings;
+        if self.wide_art.is_none() || !st.widescreen || !st.fix_2d {
+            return out;
+        }
+        let aspect = st.picture_aspect();
+        let (w, h) = (self.display.0 as f32, self.display.1 as f32);
+        if w < 64.0 || h < 64.0 {
+            return out;
+        }
+        let targets = &self.targets;
+        let is_target = |d: &Draw| {
+            let tbp = d.state.tex0.tbp0();
+            tbp % 32 == 0 && {
+                let page = tbp / 32;
+                matches!(
+                    d.state.tex0.psm(),
+                    psm::CT32 | psm::CT24 | psm::CT16 | psm::CT16S | psm::T8H | psm::T4HL | psm::T4HH
+                ) && targets.keys().any(|k| k & 0xffff == page)
+            }
+        };
+        let native = &self.native;
+        let is_3d = |c: &Command| match c {
+            Command::Draw(d) => d.path == 1,
+            Command::Native { frame, anchor, .. } => native
+                .get(frame)
+                .and_then(|f| f.entries.get(*anchor as usize))
+                .is_some_and(|e| matches!(e.item, sor_native::Item::Model(_) | sor_native::Item::Models(_) | sor_native::Item::Stage(_))),
+            _ => false,
+        };
+        const GX: usize = 32;
+        const GY: usize = 28;
+        let mut start = 0;
+        while start < cmds.len() {
+            let end = cmds[start..].iter().position(|c| matches!(c, Command::VSync { .. })).map_or(cmds.len(), |p| start + p + 1);
+            let seg = &cmds[start..end];
+            let base = start;
+            start = end;
+            if seg.iter().any(is_3d) {
+                continue;
+            }
+            let mut grid = [false; GX * GY];
+            let mut strips: Vec<(usize, sor_gs::tex::ArtStrip)> = Vec::new();
+            let mut full = false;
+            for (j, c) in seg.iter().enumerate() {
+                let Command::Draw(d) = c else { continue };
+                let Some(t) = d.texture.as_ref() else { continue };
+                if !d.state.tme || d.vertices.is_empty() || is_target(d) {
+                    continue;
+                }
+                let (tw, th) = (t.width as f32, t.height as f32);
+                let (mut r, mut uv) = ([f32::MAX, f32::MAX, f32::MIN, f32::MIN], [f32::MAX, f32::MAX, f32::MIN, f32::MIN]);
+                for v in &d.vertices {
+                    let (s, tt) = if d.state.fst {
+                        (v.s, v.t)
+                    } else {
+                        let q = if v.q != 0.0 { v.q } else { 1.0 };
+                        (v.s / q * tw, v.t / q * th)
+                    };
+                    r = [r[0].min(v.x), r[1].min(v.y), r[2].max(v.x), r[3].max(v.y)];
+                    uv = [uv[0].min(s), uv[1].min(tt), uv[2].max(s), uv[3].max(tt)];
+                }
+                // Pictures are often drawn a few lines taller than shown.
+                let inside = r[0] >= -1.0 && r[1] >= -1.0 && r[2] <= w + 1.0 && r[3] <= h * 1.1 + 1.0;
+                if !inside || (r[2] - r[0]) * (r[3] - r[1]) < 0.02 * w * h || uv[2] - uv[0] < 1.0 || uv[3] - uv[1] < 1.0 {
+                    continue;
+                }
+                // One draw covering (nearly) everything starts the picture
+                // again: what was under it doesn't show. Once the screen is
+                // covered, smaller draws are the 2D on top of the picture.
+                let alone = r[0] <= 0.02 * w && r[2] >= 0.98 * w && r[1] <= 0.02 * h && r[3] >= 0.9 * h;
+                if alone {
+                    strips.clear();
+                    grid = [false; GX * GY];
+                } else if full {
+                    continue;
+                }
+                strips.push((
+                    base + j,
+                    sor_gs::tex::ArtStrip { id: 0, tex_w: t.width, tex_h: t.height, rect: r, uv },
+                ));
+                for gy in 0..GY {
+                    for gx in 0..GX {
+                        let (cx, cy) = ((gx as f32 + 0.5) * w / GX as f32, (gy as f32 + 0.5) * h / GY as f32);
+                        if cx >= r[0] && cx <= r[2] && cy >= r[1] && cy <= r[3] {
+                            grid[gy * GX + gx] = true;
+                        }
+                    }
+                }
+                if grid.iter().filter(|&&g| g).count() * 100 >= GX * GY * 97 {
+                    full = true;
+                }
+            }
+            if !full {
+                continue;
+            }
+            let texs: Vec<&sor_gs::tex::Texture> = strips
+                .iter()
+                .filter_map(|(i, _)| match &cmds[*i] {
+                    Command::Draw(d) => d.texture.as_ref().map(|t| t.get(mem)),
+                    _ => None,
+                })
+                .collect();
+            if texs.len() != strips.len() {
+                continue;
+            }
+            let screen = sor_gs::tex::ArtScreen {
+                width: self.display.0,
+                height: self.display.1,
+                strips: strips
+                    .iter()
+                    .zip(&texs)
+                    .map(|((_, s), t)| sor_gs::tex::ArtStrip { id: t.id, ..s.clone() })
+                    .collect(),
+            };
+            let Some(art) = self.wide_art.as_mut() else { break };
+            if let Some(pieces) = art.pieces(&screen, &texs, aspect) {
+                for ((i, _), p) in strips.iter().zip(pieces) {
+                    out.insert(*i, p);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn set_texture_replacer(&mut self, r: Option<Box<dyn sor_gs::tex::TextureReplacer>>) {
+        self.texture_replacer = r;
+    }
+
+    /// Sets the button prompts drawn in place of the game's icons (see
+    /// [`prompts`]); `None` keeps the game's own.
+    pub fn set_prompts(&mut self, set: Option<prompts::PromptSet>) {
+        self.font.set_title(set.as_ref().map(|s| s.title.clone()));
+        self.prompt_set = set;
+    }
+
+    /// Switches one of the game's full-screen effects on or off (see
+    /// [`effects`]).
+    pub fn set_effect(&mut self, e: effects::Effect, on: bool) {
+        self.settings.effects.set(e, on);
+    }
+
+    /// Sets how one effect is drawn: off, the modern version or the game's
+    /// own pass (see [`effects::Mode`]).
+    pub fn set_effect_mode(&mut self, e: effects::Effect, mode: effects::Mode) {
+        self.settings.effects.set(e, mode == effects::Mode::Original);
+        self.settings.modern_effects.set(e, mode == effects::Mode::Modern);
+    }
+
+    /// The colour grade of the last finished frame: for each input value,
+    /// the red, green and blue the game's grading turns it into. None when
+    /// that frame had no grading. For the modern grade in the native post
+    /// chain.
+    pub fn grade_lut(&self) -> Option<&effects::GradeLut> {
+        self.grade_lut.as_ref()
+    }
+
+    /// Sets how strong one effect is: 1 the game's own, 0 none, up to 2.
+    /// Applies to the game's pass (`Original`); the native post chain reads
+    /// the same value for `Modern`.
+    pub fn set_effect_strength(&mut self, e: effects::Effect, strength: f32) {
+        self.settings.effect_strength[e as usize] = strength.clamp(0.0, 2.0);
+    }
+
+    /// How one effect is drawn now.
+    pub fn effect_mode(&self, e: effects::Effect) -> effects::Mode {
+        if self.settings.effects.on(e) {
+            effects::Mode::Original
+        } else if self.settings.modern_effects.on(e) {
+            effects::Mode::Modern
+        } else {
+            effects::Mode::Off
+        }
+    }
+
+    /// Switches the smooth glow on or off (see `Settings::smooth_glow`).
+    pub fn set_smooth_glow(&mut self, on: bool) {
+        self.settings.smooth_glow = on;
+    }
+
+    /// Reads an RGBA8 texture back to the CPU (for screenshots and tests).
+    pub fn read_rgba(&self, tex: &wgpu::Texture) -> (u32, u32, Vec<u8>) {
+        let (w, h) = (tex.width(), tex.height());
+        let row = (w * 4).div_ceil(256) * 256;
+        let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("readback"),
+            size: (row * h) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        enc.copy_texture_to_buffer(
+            tex.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buf,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit([enc.finish()]);
+        let slice = buf.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        let Ok(data) = buf.get_mapped_range(..) else {
+            return (w, h, Vec::new());
+        };
+        let mut out = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h as usize {
+            out.extend_from_slice(&data[y * row as usize..y * row as usize + w as usize * 4]);
+        }
+        drop(data);
+        buf.unmap();
+        (w, h, out)
+    }
+
+    /// Reads every render target back as RGBA8 (alpha as the GS stores it,
+    /// 0x80 = 1.0), keyed by `(fbp, fbw)`. For debugging.
+    pub fn read_targets(&self) -> Vec<TargetImage> {
+        let mut keys: Vec<u32> = self.targets.keys().copied().collect();
+        keys.sort_unstable();
+        let mut out = Vec::new();
+        for k in keys {
+            let t = &self.targets[&k];
+            let (w, h) = (t.tex.width(), t.tex.height());
+            let row = (w * 8).div_ceil(256) * 256;
+            let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("target readback"),
+                size: (row * h) as u64,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut enc = self.device.create_command_encoder(&Default::default());
+            enc.copy_texture_to_buffer(
+                t.tex.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &buf,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(row),
+                        rows_per_image: Some(h),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+            );
+            self.queue.submit([enc.finish()]);
+            buf.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+            let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+            let Ok(data) = buf.get_mapped_range(..) else {
+                continue;
+            };
+            let mut px = Vec::with_capacity((w * h * 4) as usize);
+            for y in 0..h as usize {
+                for x in 0..w as usize {
+                    let o = y * row as usize + x * 8;
+                    for c in 0..4 {
+                        let v =
+                            f16_to_f32(u16::from_le_bytes([data[o + c * 2], data[o + c * 2 + 1]]));
+                        let m = if c == 3 { 128.0 } else { 255.0 };
+                        px.push((v * m).round().clamp(0.0, 255.0) as u8);
+                    }
+                }
+            }
+            drop(data);
+            buf.unmap();
+            out.push(((k & 0xffff, k >> 16), w, h, px));
+        }
+        out
+    }
+
+    /// Number of live render targets (for statistics).
+    pub fn target_count(&self) -> usize {
+        self.targets.len()
+    }
+}
+
+impl Drop for Renderer {
+    fn drop(&mut self) {
+        // The Vulkan context wraps this renderer's device without owning
+        // it: let it go (and free what it made) while the device lives.
+        // The native scene renderer first: it frees on that context.
+        self.scene.rhi = None;
+        self.scene.queued.clear();
+        if let Some(vk) = self.vk.take() {
+            let _ = vk.wait_idle();
+        }
+        #[cfg(windows)]
+        if let Some(dx) = self.dx12.take() {
+            let _ = dx.wait_idle();
+        }
+    }
+}
+
+fn f16_to_f32(h: u16) -> f32 {
+    let s = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let e = ((h >> 10) & 0x1f) as i32;
+    let m = (h & 0x3ff) as f32;
+    match e {
+        0 => s * m * 2f32.powi(-24),
+        31 => s * f32::INFINITY,
+        _ => s * (1.0 + m / 1024.0) * 2f32.powi(e - 15),
+    }
+}
+
+/// Targets are keyed by base page and width: the same base drawn with a
+/// different width is a different memory layout.
+fn tkey(fbp: u32, fbw: u32) -> u32 {
+    fbp | (fbw.max(1) << 16)
+}
+
+fn depth_scale(st: &DrawState) -> f32 {
+    match st.zbuf.psm() {
+        psm::Z32 => 1.0 / 4_294_967_296.0,
+        psm::Z24 => 1.0 / 16_777_216.0,
+        _ => 1.0 / 65_536.0,
+    }
+}
+
+/// A movie being played (frames the CPU writes into a frame buffer).
+#[derive(Clone, Copy, Debug)]
+struct Movie {
+    /// The picture's area in GS pixels: x0, y0, x1, y1.
+    rect: [u32; 4],
+    /// Its buffer's width in 64-pixel units.
+    fbw: u32,
+    /// Subtitles and other small textured draws over it outside its area,
+    /// kept until the movie ends so the framing doesn't jump.
+    over: Option<[u32; 4]>,
+    /// The present it was last written before.
+    seen: u64,
+}
+
+/// Movies fill the screen: the picture without the black bars baked in
+/// around it, its sides cropped by up to this much to fill a screen
+/// narrower than it.
+const MOVIE_MAX_CROP: f32 = 0.15;
+
+/// Where the source `s` (display aspect `a`) sits on an `ow` x `oh` output:
+/// returns the part of it shown (x, y, w, h as fractions) and where it goes.
+fn movie_fit(a: f32, ow: u32, oh: u32) -> ([f32; 4], [f32; 4]) {
+    let o = ow as f32 / oh.max(1) as f32;
+    if a > o {
+        // Wider than the screen: crop the sides, then letterbox the rest.
+        let keep = (o / a).max(1.0 - MOVIE_MAX_CROP);
+        let shown = a * keep;
+        ([(1.0 - keep) / 2.0, 0.0, keep, 1.0], Settings::rect_at(ow as f32, oh as f32, shown))
+    } else {
+        // Narrower: never crop top or bottom (subtitles live there).
+        ([0.0, 0.0, 1.0, 1.0], Settings::rect_at(ow as f32, oh as f32, a))
+    }
+}
+
+/// Draws waiting to be encoded, with their uniform and vertex data.
+#[derive(Default)]
+struct Batch {
+    draws: Vec<Recorded>,
+    uniforms: Vec<u8>,
+    vertices: Vec<GpuVertex>,
+}
+
+impl Batch {
+    fn push(&mut self, mut r: Recorded, u: Uniforms, verts: &[GpuVertex]) {
+        r.uniform_offset = self.uniforms.len() as u32;
+        self.uniforms.extend_from_slice(bytemuck::bytes_of(&u));
+        self.uniforms.resize(
+            self.uniforms
+                .len()
+                .next_multiple_of(UNIFORM_STRIDE as usize),
+            0,
+        );
+        r.first = self.vertices.len() as u32;
+        r.count = verts.len() as u32;
+        self.vertices.extend_from_slice(verts);
+        self.draws.push(r);
+    }
+}
+
+#[allow(dead_code)]
+fn _assert_texture_type(_: &GsTexture) {}
+
+/// One mip level down: 2x2 box filter on RGBA8 texels (edges repeat).
+fn downsample(w: u32, h: u32, src: &[u32]) -> (u32, u32, Vec<u32>) {
+    let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
+    let mut out = Vec::with_capacity((nw * nh) as usize);
+    for y in 0..nh {
+        for x in 0..nw {
+            let mut acc = [0u32; 4];
+            for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                let sx = (x * 2 + dx).min(w - 1);
+                let sy = (y * 2 + dy).min(h - 1);
+                let p = src[(sy * w + sx) as usize];
+                for (c, a) in acc.iter_mut().enumerate() {
+                    *a += (p >> (c * 8)) & 0xff;
+                }
+            }
+            out.push(
+                acc.iter()
+                    .enumerate()
+                    .fold(0u32, |v, (c, a)| v | (((a + 2) / 4) << (c * 8))),
+            );
+        }
+    }
+    (nw, nh, out)
+}
+
+/// A draw that rewrites the whole buffer at `fbp` in the other bit width:
+/// as PSMCT32 from its PSMCT16 contents (`to16` false) or as PSMCT16 from
+/// its PSMCT32 contents. Both directions keep every bit.
+/// A colourless full-buffer sprite for a clamp pass: white for the upper
+/// bound (min), black for the lower (max).
+/// Clamps the rectangle `r` (x0, y0, x1, y1, exclusive) of a buffer.
+fn clamp_draw(fbp: u32, fbw: u32, is16: bool, r: [u32; 4], upper: bool) -> Draw {
+    use sor_gs::regs::{Frame, Scissor, Zbuf};
+    let [x0, y0, x1, y1] = r;
+    let fpsm = if is16 { psm::CT16 } else { psm::CT32 };
+    let state = DrawState {
+        frame: Frame(u64::from(fbp) | (u64::from(fbw.max(1)) << 16) | (u64::from(fpsm) << 24)),
+        zbuf: Zbuf(1 << 32),
+        abe: true,
+        tme: false,
+        scissor: Scissor(
+            u64::from(x0) | u64::from(x1 - 1) << 16 | u64::from(y0) << 32 | u64::from(y1 - 1) << 48,
+        ),
+        ..Default::default()
+    };
+    let c = if upper { 255 } else { 0 };
+    let v = |x: u32, y: u32| sor_gs::Vertex {
+        x: x as f32,
+        y: y as f32,
+        z: 0,
+        rgba: [c, c, c, c],
+        s: 0.0,
+        t: 0.0,
+        q: 1.0,
+        fog: 255,
+    };
+    Draw {
+        state,
+        vertices: vec![
+            v(x0, y0),
+            v(x1, y0),
+            v(x0, y1),
+            v(x1, y0),
+            v(x1, y1),
+            v(x0, y1),
+        ],
+        kind: DrawKind::Sprites,
+        texture: None,
+        palette: None,
+        path: 0,
+    }
+}
+
+fn convert_draw(fbp: u32, fbw: u32, to16: bool, height: u32) -> Draw {
+    use sor_gs::regs::{Clamp, Frame, Scissor, Test, Tex1, Texa, Zbuf};
+    let w = fbw.max(1) * 64;
+    // 32-bit rows converted; the 16-bit view of the same memory has twice
+    // as many.
+    let rows32 = (height / 2).clamp(1, 512);
+    let rows = if to16 { rows32 * 2 } else { rows32 };
+    let (dst_psm, src_psm) = if to16 {
+        (psm::CT16, psm::CT16)
+    } else {
+        (psm::CT32, psm::CT32)
+    };
+    let log2 = |v: u32| 32 - (v.max(1) - 1).leading_zeros();
+    let tex0 = u64::from(fbp * 32)
+        | (u64::from(fbw.max(1)) << 14)
+        | (u64::from(src_psm) << 20)
+        | (u64::from(log2(w).min(10)) << 26)
+        | (u64::from(log2(rows).min(10)) << 30)
+        | (1 << 34)
+        | (1 << 35);
+    let state = DrawState {
+        frame: Frame(u64::from(fbp) | (u64::from(fbw.max(1)) << 16) | (u64::from(dst_psm) << 24)),
+        zbuf: Zbuf(1 << 32),
+        test: Test(0),
+        alpha: Alpha(0),
+        abe: false,
+        tme: true,
+        fst: true,
+        fge: false,
+        tex0: Tex0(tex0),
+        tex1: Tex1(0),
+        clamp: Clamp(1 | (1 << 2)),
+        texa: Texa(0x80 << 32),
+        scissor: Scissor(u64::from(w - 1) << 16 | u64::from(rows - 1) << 48),
+        ..Default::default()
+    };
+    let v = |x: u32, y: u32| sor_gs::Vertex {
+        x: x as f32,
+        y: y as f32,
+        z: 0,
+        rgba: [128, 128, 128, 128],
+        s: x as f32,
+        t: y as f32,
+        q: 1.0,
+        fog: 255,
+    };
+    Draw {
+        state,
+        vertices: vec![
+            v(0, 0),
+            v(w, 0),
+            v(0, rows),
+            v(w, 0),
+            v(w, rows),
+            v(0, rows),
+        ],
+        kind: DrawKind::Sprites,
+        texture: None,
+        palette: None,
+        path: 0,
+    }
+}
+
+/// Copies a presented picture onto a window's surface texture, whatever its
+/// format (the display texture is RGBA8; swap chains are often BGRA/sRGB).
+pub struct Blit {
+    layout: wgpu::BindGroupLayout,
+    pipeline: wgpu::RenderPipeline,
+    format: wgpu::TextureFormat,
+}
+
+impl Blit {
+    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("blit"),
+            source: wgpu::ShaderSource::Wgsl(BLIT_WGSL.into()),
+        });
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("blit"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            }],
+        });
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("blit"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("blit"),
+            layout: Some(&pl),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        Blit {
+            layout,
+            pipeline,
+            format,
+        }
+    }
+
+    pub fn format(&self) -> wgpu::TextureFormat {
+        self.format
+    }
+
+    /// Draws `src` (same size as `dst`) into `dst`.
+    pub fn draw(
+        &self,
+        device: &wgpu::Device,
+        enc: &mut wgpu::CommandEncoder,
+        src: &wgpu::Texture,
+        dst: &wgpu::TextureView,
+    ) {
+        let view = src.create_view(&Default::default());
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("blit"),
+            layout: &self.layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&view),
+            }],
+        });
+        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("blit"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: dst,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &bind, &[]);
+        pass.draw(0..3, 0..1);
+    }
+}
+
+const BLIT_WGSL: &str = r#"
+@group(0) @binding(0) var src: texture_2d<f32>;
+@vertex
+fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    let x = f32((i << 1u) & 2u);
+    let y = f32(i & 2u);
+    return vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
+}
+@fragment
+fn fs(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+    let d = vec2<i32>(textureDimensions(src)) - 1;
+    return textureLoad(src, clamp(vec2<i32>(p.xy), vec2<i32>(0), d), 0);
+}
+"#;
+
+#[cfg(test)]
+mod display_tests {
+    use super::{movie_fit, Settings};
+
+    #[test]
+    fn movies_fill_the_screen() {
+        // The game's movie: 512x160 of a 512x224 read-out (bars baked in).
+        let a = 4.0 / 3.0 * 224.0 / 160.0;
+        // 16:9: the sides lose under 5% and the picture fills the screen.
+        let (k, vp) = movie_fit(a, 3840, 2160);
+        assert_eq!(vp, [0.0, 0.0, 3840.0, 2160.0]);
+        assert!((k[2] - (16.0 / 9.0) / a).abs() < 1e-4 && (k[0] - (1.0 - k[2]) / 2.0).abs() < 1e-6);
+        assert_eq!(k[3], 1.0);
+        // 32:9: whole, with bars only at the sides.
+        let (k, vp) = movie_fit(a, 5120, 1440);
+        assert_eq!(k, [0.0, 0.0, 1.0, 1.0]);
+        assert_eq!(vp, Settings::rect_at(5120.0, 1440.0, a));
+        // 4:3: at most 15% cropped, the rest letterboxed.
+        let (k, vp) = movie_fit(a, 1600, 1200);
+        assert!((k[2] - 0.85).abs() < 1e-6);
+        assert!(vp[1] > 0.0 && vp[2] == 1600.0);
+    }
+
+    #[test]
+    fn display_settings() {
+        let s = Settings::for_display(1920, 1080);
+        // 4:3 picture 1440x1080 from the 512x224 read-out: exactly 1:1.
+        assert_eq!(s.scale, [1440.0 / 512.0, 1080.0 / 224.0]);
+        assert_eq!(s.picture_rect(1920, 1080), [240.0, 0.0, 1440.0, 1080.0]);
+        let mut w = Settings::for_display(2560, 1440);
+        w.widescreen = true;
+        assert_eq!(w.fit((512, 224)), [2560.0 / 512.0, 1440.0 / 224.0]);
+        // Never below 1:1 with the PS2.
+        assert_eq!(Settings::for_display(320, 200).scale, [1.0, 1.0]);
+        let mut w = Settings::for_display(3840, 2160);
+        w.widescreen = true;
+        assert_eq!(w.picture_rect(3840, 2160), [0.0, 0.0, 3840.0, 2160.0]);
+        // A 4:3 or taller screen gets bars top and bottom instead.
+        assert_eq!(
+            Settings::for_display(1280, 1024).picture_rect(1280, 1024),
+            [0.0, 32.0, 1280.0, 960.0]
+        );
+        let mut st = Settings::for_display(1920, 1080);
+        st.keep_aspect = false;
+        assert_eq!(st.picture_rect(1920, 1080), [0.0, 0.0, 1920.0, 1080.0]);
+    }
+}

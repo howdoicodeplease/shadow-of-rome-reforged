@@ -1,0 +1,724 @@
+//! Native scene items (`sor-native`): characters, objects and level
+//! geometry, drawn by `sor_native::backend` on this renderer's device
+//! into the same targets the GS path draws into, at the place in the frame
+//! where the packets they replace were (`Command::Native`).
+//!
+//! What an item does not carry comes from the GS context at its mark
+//! ([`NativeCtx`]): the target and depth buffer, `XYOFFSET`, `ZBUF.ZMSK`,
+//! `CLAMP`, and the textures, which the GS model captured from the
+//! replaced packets as it fed them with drawing off, so an item samples
+//! exactly what the GS path would have.
+//!
+//! With a native backend on the device (`SOR_VK=1` / `SOR_DX12=1`), the
+//! items are drawn through it instead of wgpu (`sor_native_rhi`), into the
+//! same targets, at the same place in the frame: see [`Rhi`]. Off with
+//! `SOR_NATIVE_RHI=0`.
+
+use std::collections::HashMap;
+
+use sor_gs::draw::NativeCtx;
+use sor_gs::LocalMemory;
+use sor_native::backend::{Backend, TargetViews};
+use sor_native::items::{Camera, Item, Mat4, Material, MeshKey, ModelMesh, ModelSet, PlanarShadows, StageMesh, StageSet, TexRef};
+
+use crate::{Batch, Renderer};
+
+/// The native backend scene items are drawn through, when there is one.
+pub(crate) enum Rhi {
+    Vk(sor_native_rhi::vk::VkNative),
+    #[cfg(windows)]
+    Dx12(sor_native_rhi::dx12::Dx12Native),
+}
+
+impl Rhi {
+    /// Whether this backend draws every draw of `item` as wgpu would
+    /// (`sor_native_rhi::supports`: models, level geometry, fx, planar shadows).
+    pub(crate) fn supports(&self, item: &Item) -> bool {
+        let _ = self;
+        sor_native_rhi::supports(item)
+    }
+
+    fn prep(&mut self) -> &mut sor_native_rhi::Prep {
+        match self {
+            Rhi::Vk(r) => &mut r.prep,
+            #[cfg(windows)]
+            Rhi::Dx12(r) => &mut r.prep,
+        }
+    }
+
+    fn upload_mesh(&mut self, k: MeshKey, m: &ModelMesh) {
+        match self {
+            Rhi::Vk(r) => r.upload_mesh(k, m),
+            #[cfg(windows)]
+            Rhi::Dx12(r) => r.upload_mesh(k, m),
+        }
+    }
+
+    fn upload_stage_mesh(&mut self, k: MeshKey, m: &StageMesh) {
+        match self {
+            Rhi::Vk(r) => r.upload_stage_mesh(k, m),
+            #[cfg(windows)]
+            Rhi::Dx12(r) => r.upload_stage_mesh(k, m),
+        }
+    }
+
+    fn has_texture(&self, k: u64) -> bool {
+        match self {
+            Rhi::Vk(r) => r.has_texture(k),
+            #[cfg(windows)]
+            Rhi::Dx12(r) => r.has_texture(k),
+        }
+    }
+
+    fn upload_texture(&mut self, k: u64, w: u32, h: u32, rgba: &[u8]) {
+        match self {
+            Rhi::Vk(r) => r.upload_texture(k, w, h, rgba),
+            #[cfg(windows)]
+            Rhi::Dx12(r) => r.upload_texture(k, w, h, rgba),
+        }
+    }
+
+    fn drop_texture(&mut self, k: u64) {
+        match self {
+            Rhi::Vk(r) => r.drop_texture(k),
+            #[cfg(windows)]
+            Rhi::Dx12(r) => r.drop_texture(k),
+        }
+    }
+
+    fn end_frame(&mut self) {
+        match self {
+            Rhi::Vk(r) => r.end_frame(),
+            #[cfg(windows)]
+            Rhi::Dx12(r) => r.end_frame(),
+        }
+    }
+
+    /// After each `queue.submit` of the renderer's work.
+    pub(crate) fn submitted(&mut self, index: &wgpu::SubmissionIndex) {
+        match self {
+            Rhi::Vk(r) => r.submitted(index),
+            #[cfg(windows)]
+            Rhi::Dx12(_) => {}
+        }
+    }
+
+    pub(crate) fn name(&self) -> &'static str {
+        match self {
+            Rhi::Vk(_) => "Vulkan (rhi-vk)",
+            #[cfg(windows)]
+            Rhi::Dx12(_) => "D3D12 (rhi-dx12)",
+        }
+    }
+}
+
+/// Whether scene items go through a native backend when one is on the
+/// device (`SOR_NATIVE_RHI=0` keeps them on wgpu, for comparisons).
+pub(crate) fn rhi_wanted() -> bool {
+    std::env::var("SOR_NATIVE_RHI").map_or(true, |v| v != "0")
+}
+
+#[path = "native_fx.rs"]
+mod fx;
+#[path = "native_efx.rs"]
+pub(crate) mod efx;
+#[path = "native_water.rs"]
+mod water;
+
+/// The native host's state inside the renderer.
+#[derive(Default)]
+pub(crate) struct NativeScene {
+    backend: Option<Backend>,
+    /// Scene items' native backend (Vulkan or D3D12), when on.
+    pub(crate) rhi: Option<Rhi>,
+    /// Command buffers recorded so far for the next `queue.submit`, in
+    /// order (wgpu's, then a native hand-over, and so on).
+    pub(crate) queued: Vec<wgpu::CommandBuffer>,
+    /// Set once the GS path cannot go to the backend (`native_gs`).
+    pub(crate) gs_rhi_off: bool,
+    /// GS flushes drawn on the backend (each one's batch id).
+    pub(crate) gs_flushes: u64,
+    /// Native items waiting to be drawn through `rhi` in one hand-over:
+    /// consecutive model/level items on the same target with no wgpu work
+    /// between them (see `rhi_flush`).
+    waiting: Option<Pending>,
+    /// Meshes received before the backend existed.
+    pending: Vec<(MeshKey, ModelMesh)>,
+    pending_stage: Vec<(MeshKey, StageMesh)>,
+    /// Native textures held by the backend, by content id, with the frame
+    /// they were last drawn in.
+    textures: HashMap<u64, u64>,
+    /// Model draws dropped because their texture was not among the
+    /// replaced packets' (should stay 0).
+    pub missing_textures: u64,
+    stats_next: u64,
+    /// Ray tracing (`native_rt`), when the device can.
+    pub(crate) rt: Option<Box<sor_native::rt::game::GameRt>>,
+    pub(crate) rt_frame: crate::native_rt::RtFrame,
+}
+
+/// Frames a native texture may go undrawn before it is dropped.
+const TEXTURE_FRAMES: u64 = 120;
+
+/// The view changes the GS path's VU1 stage makes to the game's matrices
+/// (`sor_vu1::vif::widen`): the widescreen squeeze about the screen centre
+/// and the field of view, so native 3D lands exactly where the GS path's
+/// does.
+fn widen(wc: &mut Mat4, ws: &mut Mat4, kx: f32, ky: f32) {
+    const C: f32 = 2048.0;
+    for c in 0..4 {
+        wc[c][0] *= kx;
+        wc[c][1] *= ky;
+        ws[c][0] = ws[c][0] * kx + ws[c][3] * ((1.0 - kx) * C);
+        if ky != 1.0 {
+            ws[c][1] = ws[c][1] * ky + ws[c][3] * ((1.0 - ky) * C);
+        }
+    }
+}
+
+impl Renderer {
+    /// Meshes a native frame sends with it (each once).
+    pub(crate) fn native_uploads(&mut self, uploads: &mut Vec<(MeshKey, ModelMesh)>) {
+        // With a native backend, wgpu keeps a copy too: items it cannot
+        // draw yet fall back to wgpu (`sor_native_rhi::supports`).
+        if let Some(r) = self.scene.rhi.as_mut() {
+            for (k, m) in uploads.iter() {
+                r.upload_mesh(*k, m);
+            }
+        }
+        if let Some(rt) = self.scene.rt.as_mut() {
+            for (k, m) in uploads.iter() {
+                rt.add_model_mesh(*k, m);
+            }
+        }
+        match self.scene.backend.as_mut() {
+            Some(be) => {
+                for (k, m) in uploads.drain(..) {
+                    be.upload_mesh(k, &m);
+                }
+            }
+            None => self.scene.pending.append(uploads),
+        }
+    }
+
+    /// Level meshes a native frame sends with it (each once).
+    pub(crate) fn native_stage_uploads(&mut self, uploads: &mut Vec<(MeshKey, StageMesh)>) {
+        if let Some(r) = self.scene.rhi.as_mut() {
+            for (k, m) in uploads.iter() {
+                r.upload_stage_mesh(*k, m);
+            }
+        }
+        if let Some(rt) = self.scene.rt.as_mut() {
+            for (k, m) in uploads.iter() {
+                rt.add_stage_mesh(*k, m);
+            }
+        }
+        match self.scene.backend.as_mut() {
+            Some(be) => {
+                for (k, m) in uploads.drain(..) {
+                    be.upload_stage_mesh(k, &m);
+                }
+            }
+            None => self.scene.pending_stage.append(uploads),
+        }
+    }
+
+    fn scene_backend(&mut self) -> &mut Backend {
+        if self.scene.backend.is_none() {
+            let mut be = Backend::new(self.device.clone(), self.queue.clone());
+            for (k, m) in self.scene.pending.drain(..) {
+                be.upload_mesh(k, &m);
+            }
+            for (k, m) in self.scene.pending_stage.drain(..) {
+                be.upload_stage_mesh(k, &m);
+            }
+            self.scene.backend = Some(be);
+        }
+        let smooth = self.settings.smooth_textures;
+        let scale = self.settings.scale;
+        if let Some(r) = self.scene.rhi.as_mut() {
+            let p = r.prep();
+            p.smooth_textures = smooth;
+            p.set_pixel_shift(scale);
+        }
+        let be = self.scene.backend.as_mut().expect("just made");
+        be.set_smooth_textures(smooth);
+        be.set_pixel_shift(scale);
+        be
+    }
+
+    /// End of a frame: textures not drawn for a while are dropped, history
+    /// moves on.
+    pub(crate) fn native_end_frame(&mut self) {
+        let frame = self.frame;
+        if frame % 300 == 0 && self.ui_native.lists > 0 && std::env::var_os("SOR_RENDER_STATS").is_some() {
+            let u = self.ui_native;
+            eprintln!("native 2D: {} lists, {} draws, {} missing textures", u.lists, u.draws, u.missing);
+        }
+        if let Some(r) = self.scene.rhi.as_mut() {
+            r.prep().stats.frames += 1;
+            r.end_frame();
+            let old: Vec<u64> =
+                self.scene.textures.iter().filter(|(_, &f)| f + TEXTURE_FRAMES < frame).map(|(&k, _)| k).collect();
+            if let Some(be) = self.scene.backend.as_mut() {
+                be.end_frame();
+            }
+            for k in old {
+                r.drop_texture(k);
+                if let Some(be) = self.scene.backend.as_mut() {
+                    be.drop_texture(k);
+                }
+                self.scene.textures.remove(&k);
+            }
+            if std::env::var_os("SOR_RENDER_STATS").is_some() && st_due(&mut self.scene.stats_next, frame) {
+                let name = r.name();
+                let st = std::mem::take(&mut r.prep().stats);
+                let n = st.frames.max(1);
+                eprintln!(
+                    "native scene on {name}: per frame over {} frames: {} items, {} triangles, {} hand-overs, GS {} draws in {} passes, {} screen passes, {} textures, {} missing textures, skipped (total) {:?}",
+                    st.frames,
+                    st.items / n,
+                    st.triangles / n,
+                    st.segments / n,
+                    st.gs_draws / n,
+                    st.gs_passes / n,
+                    st.fs_passes / n,
+                    self.scene.textures.len(),
+                    self.scene.missing_textures,
+                    st.skipped
+                );
+            }
+            return;
+        }
+        let Some(be) = self.scene.backend.as_mut() else { return };
+        be.end_frame();
+        let old: Vec<u64> =
+            self.scene.textures.iter().filter(|(_, &f)| f + TEXTURE_FRAMES < frame).map(|(&k, _)| k).collect();
+        for k in old {
+            be.drop_texture(k);
+            self.scene.textures.remove(&k);
+        }
+        if std::env::var_os("SOR_RENDER_STATS").is_some() && frame >= self.scene.stats_next {
+            self.scene.stats_next = frame + 300;
+            eprintln!(
+                "native scene: {} items, {} triangles, {} textures, {} missing textures, skipped {:?}",
+                be.stats.items,
+                be.stats.triangles,
+                self.scene.textures.len(),
+                self.scene.missing_textures,
+                be.stats.skipped
+            );
+        }
+    }
+
+    /// The target, depth buffer and view changes for a scene item at its
+    /// mark; GS draws recorded so far are flushed first.
+    fn scene_prep(&mut self, enc: &mut wgpu::CommandEncoder, b: &mut Batch, ctx: &NativeCtx, mem: &LocalMemory) -> Prep {
+        let (fbp, fbw, fpsm) = (ctx.frame.fbp(), ctx.frame.fbw(), ctx.frame.psm());
+        let key = self.ensure_target(enc, b, fbp, fbw, fpsm, ctx.scissor.y1() + 1, mem);
+        if self.ui.layers.contains_key(&key) {
+            // The buffer is being redrawn: its old HUD layer is gone (as for
+            // any 3D draw on the GS path).
+            self.flush(enc, b);
+            self.ui.drop_layer(key);
+        }
+        let (tw, th) = {
+            let t = &self.targets[&key];
+            (t.width, t.height)
+        };
+        let zpsm = ctx.zbuf.psm();
+        let zkey = self.ensure_depth(enc, b, ctx.zbuf.zbp(), zpsm, tw, th);
+        self.flush(enc, b);
+        if self.fresh_depth.contains(&zkey) {
+            self.fresh_depth.retain(|&d| d != zkey);
+            let view = &self.depths[&zkey].view;
+            let _ = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("native depth clear"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Store }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+        }
+        let st = self.settings;
+        let squeeze = if st.widescreen {
+            let a = st.aspect;
+            if a.is_finite() && a > 0.0 { ((4.0 / 3.0) / a).clamp(0.375, 1.0) } else { 0.75 }
+        } else {
+            1.0
+        };
+        // `Settings::fov` is what the app also hands the VU1 stage.
+        let fov = st.fov.max(0.1);
+        self.scene_backend();
+        Prep { key, zkey, tw, th, zmsk: ctx.zbuf.zmsk(), zpsm, kx: squeeze / fov, ky: 1.0 / fov, offset: ctx.offset }
+    }
+
+    fn scene_encode(&mut self, enc: &mut wgpu::CommandEncoder, p: &Prep, item: Item) {
+        if self.scene.rhi.as_ref().is_some_and(|r| r.supports(&item)) {
+            self.rhi_encode(enc, p, item);
+            return;
+        }
+        self.rhi_flush(enc);
+        let views = TargetViews {
+            color: &self.targets[&p.key].view,
+            depth: Some(&self.depths[&p.zkey].view),
+            gs_size: [p.tw as f32, p.th as f32],
+            zpsm: p.zpsm,
+            motion: None,
+        };
+        let be = self.scene.backend.as_mut().expect("made in scene_prep");
+        be.encode(enc, &views, &[&item]);
+        self.work[0] += 1;
+    }
+
+    /// Draws an item through the native backend, at this point of the
+    /// frame. wgpu's use of the target ends with an empty pass (which puts
+    /// colour and depth in the attachment layouts/states the backend
+    /// records with), its encoder so far is closed, and the backend's
+    /// commands follow it.
+    fn rhi_encode(&mut self, enc: &mut wgpu::CommandEncoder, p: &Prep, item: Item) {
+        if self.scene.waiting.as_ref().is_some_and(|q| q.key != p.key || q.zkey != p.zkey) {
+            self.rhi_flush(enc);
+        }
+        let q = self.scene.waiting.get_or_insert_with(|| Pending {
+            key: p.key,
+            zkey: p.zkey,
+            sig: None,
+            gs_size: [p.tw as f32, p.th as f32],
+            zpsm: p.zpsm,
+            items: Vec::new(),
+        });
+        q.items.push(item);
+        self.work[0] += 1;
+    }
+
+    /// Draws the waiting native items (`NativeScene::waiting`), at this
+    /// point of the command stream. Called before anything else records
+    /// into `enc`: every command other than a native model/level item, a
+    /// submit, and a model/level item on another target or after GS draws.
+    pub(crate) fn rhi_flush(&mut self, enc: &mut wgpu::CommandEncoder) {
+        let _prof = crate::prof::time(crate::prof::Part::RhiFlush);
+        let Some(q) = self.scene.waiting.take() else { return };
+        if q.items.is_empty() || self.scene.rhi.is_none() {
+            return;
+        }
+        {
+            let color = &self.targets[&q.key].view;
+            let depth = &self.depths[&q.zkey].view;
+            let _ = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("native hand-over"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: color,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: depth,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+        }
+        let done = std::mem::replace(enc, self.device.create_command_encoder(&Default::default()));
+        let t = &self.targets[&q.key];
+        let size = t.tex.size();
+        let target = sor_native_rhi::Target { gs_size: q.gs_size, size: [size.width, size.height], zpsm: q.zpsm, has_depth: true };
+        let d = &self.depths[&q.zkey];
+        let items: Vec<&Item> = q.items.iter().collect();
+        match self.scene.rhi.as_mut().expect("checked") {
+            Rhi::Vk(r) => {
+                self.scene.queued.push(done.finish());
+                let vt = sor_native_rhi::vk::VkTarget {
+                    color: &t.tex,
+                    color_view: &t.view,
+                    depth: Some((&d._tex, &d.view)),
+                    t: target,
+                };
+                if let Some(cb) = r.encode(&vt, &items) {
+                    self.scene.queued.push(cb);
+                }
+            }
+            #[cfg(windows)]
+            Rhi::Dx12(r) => {
+                // D3D12: wgpu's work so far goes to the queue first, then
+                // ours, on the same queue (wgpu-hal gives no access to its
+                // command list).
+                let mut cbs = std::mem::take(&mut self.scene.queued);
+                cbs.push(done.finish());
+                self.queue.submit(cbs);
+                let dt = sor_native_rhi::dx12::DxTarget { color: &t.tex, depth: Some(&d._tex), t: target };
+                r.encode(&dt, &items);
+            }
+        }
+    }
+
+    /// Before a model/level item's own preparation: the waiting items are
+    /// drawn first unless this item can join them (same GS buffers, no GS
+    /// draws batched since, so its preparation records nothing).
+    pub(crate) fn rhi_flush_unless_joins(&mut self, enc: &mut wgpu::CommandEncoder, b: &Batch, ctx: &NativeCtx) {
+        let sig = (
+            ctx.frame.fbp() as u32,
+            ctx.frame.fbw() as u32,
+            ctx.frame.psm() as u32,
+            ctx.scissor.y1() as u32,
+            ctx.zbuf.zbp() as u32,
+            ctx.zbuf.psm() as u32,
+        );
+        let joins = self.scene.waiting.as_ref().is_some_and(|q| q.sig.is_none_or(|s| s == sig)) && b.draws.is_empty();
+        if !joins {
+            self.rhi_flush(enc);
+        }
+        if let Some(q) = self.scene.waiting.as_mut() {
+            q.sig = Some(sig);
+        }
+    }
+
+    /// Draws a model instance in place of its packets.
+    pub(crate) fn draw_models(
+        &mut self,
+        enc: &mut wgpu::CommandEncoder,
+        b: &mut Batch,
+        set: &ModelSet,
+        ctx: &NativeCtx,
+        mem: &LocalMemory,
+    ) {
+        if self.scene.rhi.is_some() {
+            self.rhi_flush_unless_joins(enc, b, ctx);
+        }
+        let p = self.scene_prep(enc, b, ctx, mem);
+        let frame = self.frame;
+        let mut out = ModelSet { instance: set.instance, draws: Vec::with_capacity(set.draws.len()) };
+        let wgpu_too = self.scene.rhi.is_none() || !set.draws.iter().all(sor_native_rhi::supports_model);
+        for d in &set.draws {
+            let mut d = d.clone();
+            p.view(&mut d.camera);
+            d.material.depth_write = !p.zmsk;
+            if !self.scene.native_texture_for(&mut d.material, ctx, mem, frame, wgpu_too) {
+                continue;
+            }
+            out.draws.push(d);
+        }
+        if !out.draws.is_empty() {
+            self.rt_collect_models(p.key, p.zkey, &out);
+            self.scene_encode(enc, &p, Item::Models(out));
+        }
+    }
+
+    /// Draws a level model's parts in place of their packets.
+    pub(crate) fn draw_stage(
+        &mut self,
+        enc: &mut wgpu::CommandEncoder,
+        b: &mut Batch,
+        set: &StageSet,
+        ctx: &NativeCtx,
+        mem: &LocalMemory,
+    ) {
+        if self.scene.rhi.is_some() {
+            self.rhi_flush_unless_joins(enc, b, ctx);
+        }
+        let p = self.scene_prep(enc, b, ctx, mem);
+        let frame = self.frame;
+        let fog = ctx.fogcol.to_le_bytes();
+        let mut out = StageSet { instance: set.instance, draws: Vec::with_capacity(set.draws.len()) };
+        let wgpu_too = self.scene.rhi.is_none();
+        for d in &set.draws {
+            let mut d = d.clone();
+            p.view(&mut d.camera);
+            for m in &mut d.groups {
+                m.depth_write = !p.zmsk;
+                // FOGCOL as the GS has it at the mark (the model's
+                // first-trans block comes before its parts).
+                if m.fog.is_some() {
+                    m.fog = Some([fog[0], fog[1], fog[2]]);
+                }
+                // A group whose texture the replaced packets never drew with
+                // drew nothing on the GS (all its triangles rejected or
+                // clipped away, e.g. behind the camera): the backend skips
+                // that group, the rest of the part is still drawn.
+                let _ = self.scene.native_texture_for(m, ctx, mem, frame, wgpu_too);
+            }
+            if d.groups.iter().all(|m| matches!(m.texture, Some(TexRef::Gs { .. }))) {
+                continue;
+            }
+            out.draws.push(d);
+        }
+        if !out.draws.is_empty() {
+            self.rt_collect_stage(p.key, p.zkey, &out);
+            self.scene_encode(enc, &p, Item::Stage(out));
+        }
+    }
+}
+
+impl Renderer {
+    /// Draws planar shadows in place of the game's shadow packet. The
+    /// packet's first primitive draws into its scratch buffer, so the
+    /// target and depth buffer are context 1's at the mark (the frame the
+    /// shadows multiply).
+    pub(crate) fn draw_shadows(
+        &mut self,
+        enc: &mut wgpu::CommandEncoder,
+        b: &mut Batch,
+        set: &PlanarShadows,
+        ctx: &NativeCtx,
+        mem: &LocalMemory,
+    ) {
+        let mut at = ctx.clone();
+        let c1 = ctx.env.ctx[0];
+        at.frame = c1.frame;
+        at.zbuf = c1.zbuf;
+        at.scissor = c1.scissor;
+        // On a backend that draws shadows (D3D12) they join the waiting
+        // native items.
+        let probe = Item::Shadows(PlanarShadows { casters: Vec::new(), ..set.clone() });
+        let rhi = self.scene.rhi.as_ref().is_some_and(|r| r.supports(&probe));
+        if rhi {
+            self.rhi_flush_unless_joins(enc, b, &at);
+        }
+        let p = self.scene_prep(enc, b, &at, mem);
+        let frame = self.frame;
+        let mut out = PlanarShadows { casters: Vec::with_capacity(set.casters.len()), ..set.clone() };
+        out.casters.clear();
+        for c in &set.casters {
+            let mut c = c.clone();
+            p.view(&mut c.draw.camera);
+            if !self.scene.native_texture_for(&mut c.draw.material, ctx, mem, frame, !rhi) {
+                continue;
+            }
+            out.casters.push(c);
+        }
+        if out.casters.is_empty() {
+            return;
+        }
+        if rhi {
+            self.scene_encode(enc, &p, Item::Shadows(out));
+            return;
+        }
+        self.rhi_flush(enc);
+        let px = {
+            let t = &self.targets[&p.key];
+            [t.tex.width(), t.tex.height()]
+        };
+        let views = TargetViews {
+            color: &self.targets[&p.key].view,
+            depth: Some(&self.depths[&p.zkey].view),
+            gs_size: [p.tw as f32, p.th as f32],
+            zpsm: p.zpsm,
+            motion: None,
+        };
+        let be = self.scene.backend.as_mut().expect("made in scene_prep");
+        be.encode_shadows(enc, &views, px, &out);
+        self.work[0] += 1;
+    }
+}
+
+/// What [`Renderer::scene_prep`] found for an item.
+/// Waiting native items (`NativeScene::waiting`).
+struct Pending {
+    key: u32,
+    zkey: u32,
+    /// GS FRAME/scissor/ZBUF of the items: a next item with the same ones
+    /// can join without its preparation recording any wgpu work.
+    sig: Option<(u32, u32, u32, u32, u32, u32)>,
+    gs_size: [f32; 2],
+    zpsm: u8,
+    items: Vec<Item>,
+}
+
+struct Prep {
+    key: u32,
+    zkey: u32,
+    tw: u32,
+    th: u32,
+    zmsk: bool,
+    zpsm: u8,
+    kx: f32,
+    ky: f32,
+    /// `XYOFFSET` at the mark, in pixels.
+    offset: [f32; 2],
+}
+
+impl Prep {
+    /// The GS context's offset and the renderer's view changes.
+    fn view(&self, c: &mut Camera) {
+        c.offset = self.offset;
+        if self.kx != 1.0 || self.ky != 1.0 {
+            widen(&mut c.wc, &mut c.ws, self.kx, self.ky);
+        }
+    }
+}
+
+impl NativeScene {
+    /// Resolves a GS texture to the one the GS model captured from the
+    /// replaced packets, uploaded under its content id (to the native
+    /// backend when there is one, and to wgpu when `wgpu_too`: it draws
+    /// the item). False when it was not among them (the draw is dropped
+    /// and counted).
+    fn native_texture_for(&mut self, m: &mut Material, ctx: &NativeCtx, mem: &LocalMemory, frame: u64, wgpu_too: bool) -> bool {
+        let Some(TexRef::Gs { tex0, .. }) = m.texture else { return true };
+        let Some(nt) = ctx.texture(tex0) else {
+            self.missing_textures += 1;
+            return false;
+        };
+        let t = nt.texture.get(mem);
+        Renderer::rt_texture(self, t.id, t.width, t.height, bytemuck::cast_slice(&t.texels));
+        if let Some(r) = self.rhi.as_mut() {
+            if !r.has_texture(t.id) {
+                r.upload_texture(t.id, t.width, t.height, bytemuck::cast_slice(&t.texels));
+            }
+        }
+        // wgpu holds it too when it draws the item (no native backend, or
+        // an item the backend cannot draw yet).
+        if wgpu_too {
+            let be = self.backend.as_mut().expect("made in scene_prep");
+            if !be.has_texture(t.id) {
+                be.upload_texture(t.id, t.width, t.height, bytemuck::cast_slice(&t.texels));
+            }
+        }
+        self.textures.insert(t.id, frame);
+        m.texture = Some(TexRef::Native(t.id));
+        m.repeat = nt.clamp.wms() == 0 && nt.clamp.wmt() == 0;
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn widen_matches_the_vu1_stage_squeeze() {
+        // A point at screen x = 2048 + 100 (w = 1) moves to 2048 + 75 at
+        // 16:9; the centre stays.
+        let id: Mat4 = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [2148.0, 2048.0, 0.0, 1.0]];
+        let (mut wc, mut ws) = (id, id);
+        widen(&mut wc, &mut ws, 0.75, 1.0);
+        assert_eq!(ws[3][0], 2148.0 * 0.75 + 0.25 * 2048.0);
+        assert_eq!(ws[3][0], 2048.0 + 75.0);
+        assert_eq!(ws[0][0], 0.75);
+        assert_eq!(wc[0][0], 0.75);
+        assert_eq!(ws[3][1], 2048.0);
+    }
+}
+
+/// Stats lines: the first one 60 frames in (after the scene has started),
+/// then every 300 frames.
+fn st_due(next: &mut u64, frame: u64) -> bool {
+    if *next == 0 {
+        *next = frame + 60;
+        return false;
+    }
+    if frame < *next {
+        return false;
+    }
+    *next = frame + 300;
+    true
+}

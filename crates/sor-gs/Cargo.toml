@@ -1,0 +1,20 @@
+[package]
+name = "sor-gs"
+description = "PS2 Graphics Synthesizer model for the renderer: GIF/VIF parsing, GS registers, local memory, primitive assembly into draw lists. No GPU code."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+default = ["pcsx2-dump"]
+# Reader for PCSX2 GS dumps (.gs, .gs.zst, .gs.xz), used to replay real captured frames.
+pcsx2-dump = ["dep:ruzstd", "dep:lzma-rs"]
+
+[dependencies]
+ruzstd = { version = "0.9", optional = true }
+lzma-rs = { version = "0.3", optional = true }
+
+[lints]
+workspace = true

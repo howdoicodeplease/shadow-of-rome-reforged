@@ -1,0 +1,15 @@
+[package]
+name = "sor-install"
+description = "Checks the player's disc image and extracts its files, so the game runs without it"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+sor-platform.workspace = true
+sha1 = "0.10"
+
+[lints]
+workspace = true

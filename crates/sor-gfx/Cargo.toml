@@ -1,0 +1,17 @@
+[package]
+name = "sor-gfx"
+description = "Graphics front end of the port: turns the platform layer's captured DMA transfers and GS register writes into GS draw commands (VIF1 through the native VU1 stage, GIF on its paths). No GPU code, no game data."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+sor-platform.workspace = true
+sor-gs = { path = "../sor-gs", default-features = false }
+sor-vu1 = { path = "../sor-vu1" }
+sor-native.workspace = true
+
+[lints]
+workspace = true

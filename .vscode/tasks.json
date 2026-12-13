@@ -1,0 +1,26 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Build both exes",
+      "type": "shell",
+      "command": "cmd /c \"set SOR_NO_PAUSE=1&& Build.bat\"",
+      "problemMatcher": ["$rustc"],
+      "group": { "kind": "build", "isDefault": true }
+    },
+    {
+      "label": "Build debug exe",
+      "type": "shell",
+      "command": "cargo build --profile debugging -p reforged",
+      "problemMatcher": ["$rustc"],
+      "group": "build"
+    },
+    {
+      "label": "Check (fast, no exe)",
+      "type": "shell",
+      "command": "cargo check -p reforged",
+      "problemMatcher": ["$rustc"],
+      "group": "build"
+    }
+  ]
+}

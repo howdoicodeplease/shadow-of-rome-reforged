@@ -1,0 +1,13 @@
+[package]
+name = "decomp2rs"
+description = "Translates the matching decomp's C++ into first-draft Rust for sor-sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

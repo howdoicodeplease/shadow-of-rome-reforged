@@ -1,0 +1,23 @@
+[package]
+name = "ps2-census"
+description = "Runs a scene headless and lists everything still going through the PS2 graphics path (VU1/GS) per frame, named by the game routine that wrote each packet; ordered per-frame draw lists with native marks; --blame names the draws over a picture region."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+sor-machine = { path = "../../crates/sor-machine" }
+sor-platform.workspace = true
+sor-sim.workspace = true
+sor-gfx = { path = "../../crates/sor-gfx" }
+sor-gs = { path = "../../crates/sor-gs" }
+sor-vu1 = { path = "../../crates/sor-vu1" }
+sor-native.workspace = true
+sor-install.workspace = true
+native-diff = { path = "../native-diff" }
+flate2 = "1"
+
+[lints]
+workspace = true

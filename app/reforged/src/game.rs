@@ -1,0 +1,1789 @@
+//! Plays the game: boots the player's disc image on the recomp runtime
+//! (`sor-machine`), runs one original frame per 60 Hz tick, and draws the
+//! live GS output through `sor-gfx` and the PC renderer.
+//!
+//! Pad 1 is driven from the keyboard and mouse; see `input` and the
+//! `controls.ini` it writes. Click to capture the mouse for the right stick,
+//! menus and focus loss free it. Esc is Start (pause, skip cutscenes, even
+//! the ones the original would not let you skip),
+//! Alt+F4 quits, F11 switches between fullscreen,
+//! borderless (fullscreen windowed) and windowed, F9 switches between
+//! widescreen (16:9, the default) and the PS2's 4:3, F8 between crisp
+//! text and the PS2's bitmap font, and ` (under Esc) saves a bug report
+//! (see `bugreport`). The display options are saved in
+//! `display.ini` (see `display`).
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+
+use sor_machine::{Boot, BootOptions, RunState};
+use sor_render::{Blit, RenderThread, Renderer, Settings};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use crate::timing::Part;
+use sor_runtime::FixedStep;
+use winit::application::ApplicationHandler;
+use winit::event::{
+    DeviceEvent, DeviceId, ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent,
+};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::window::{CursorGrabMode, CustomCursor, Window, WindowId};
+
+use crate::display::{Display, Mode};
+use crate::input::{btn, Controls, Input};
+use crate::gamepad::{Gamepads, PadKind};
+use crate::menus::MenuMouse;
+use crate::settings_menu::{Ctx, Effects, SettingsMenu, OPEN_KEY};
+
+/// Native mouse look: camera turn per mouse count at sensitivity 1
+/// (0.15 degrees, in the game's 4096-a-turn angle units).
+const YAW_PER_COUNT: f32 = 0.15 * 4096.0 / 360.0;
+/// The camera's pitch range at full right-stick tilt, in angle units
+/// (`classCAMERA_CTRL` camera types: up 0x154, down 640).
+const PITCH_UP: f32 = 340.0;
+const PITCH_DOWN: f32 = 640.0;
+/// Orbit camera: radians per mouse count at sensitivity 1 (0.15 degrees),
+/// and the right stick's top turn speed (radians a tick at 60 a second).
+const ORBIT_PER_COUNT: f32 = 0.15 * std::f32::consts::PI / 180.0;
+const ORBIT_STICK_YAW: f32 = 3.4 / 60.0;
+const ORBIT_STICK_PITCH: f32 = 2.0 / 60.0;
+/// Controller stick smoothing for the camera, per tick (the mouse is not
+/// smoothed).
+const STICK_EASE: f32 = 0.3;
+/// Lock-on: a sideways mouse move this fast (counts a tick, after
+/// sensitivity) switches target; the flick held on the right stick, and
+/// the rest after it, in ticks.
+const LOCK_FLICK: f32 = 45.0;
+const FLICK_TICKS: u8 = 8;
+const FLICK_REST: u8 = 12;
+/// Lock-on marker: height above the target's hips, in game units.
+const MARKER_LIFT: f32 = 10.0;
+
+pub struct GameArgs {
+    pub iso: PathBuf,
+    pub windowed: bool,
+    /// Keep going past unported calls (they return 0) instead of stopping.
+    pub lenient: bool,
+    /// Skip the console boot screens; `None` shows them (`--original-boot`).
+    pub pc_boot: Option<sor_machine::pcboot::PcBoot>,
+    /// Folder that holds memory card 1's saves; `None` plays with no card.
+    pub save_dir: Option<PathBuf>,
+    /// Backups kept in the save folder.
+    pub save_backups: usize,
+    /// `PORT_STATUS.md`, to list unverified functions the run used.
+    pub port_status: Option<PathBuf>,
+    /// `--language` / `--50hz` were given: they win over `display.ini`.
+    pub language_set: bool,
+    pub hz_set: bool,
+}
+
+struct Gpu {
+    window: Arc<Window>,
+    surface: wgpu::Surface<'static>,
+    config: wgpu::SurfaceConfiguration,
+    /// Present modes the window's surface offers (for the VSync option).
+    present_modes: Vec<wgpu::PresentMode>,
+    /// The renderer, on its own thread so drawing overlaps the game.
+    rt: RenderThread,
+    /// The renderer's settings as last read back (picture placement).
+    settings: Settings,
+    /// Finished pictures from the render thread; `true` = held (drawn but
+    /// not presented: in-between frames will show it, see `inbetween`).
+    pictures: Receiver<(Option<wgpu::Texture>, bool)>,
+    picture_tx: Sender<(Option<wgpu::Texture>, bool)>,
+    /// In-between pictures from the render thread, tagged with the count
+    /// of game pictures they were drawn after (stale ones are dropped).
+    replays: Receiver<(u64, bool, Option<wgpu::Texture>)>,
+    replay_tx: Sender<(u64, bool, Option<wgpu::Texture>)>,
+    blit: Blit,
+    /// The performance overlay and frame-time graph (F7).
+    perf: crate::perf_overlay::PerfOverlay,
+    /// GPU time per drawn frame, when the GPU has timestamp queries.
+    gpu_timer: Option<Arc<std::sync::Mutex<crate::gpu_timer::GpuTimer>>>,
+    /// The PC settings menu (or its corner button) over the picture.
+    ui: crate::ui::UiPass,
+    /// The PC difficulty list over the game's difficulty select.
+    /// Load Game's save list.
+    browser_ui: crate::ui::UiPass,
+    diff_ui: crate::ui::UiPass,
+    /// The lock-on marker, and where and how big it was last drawn.
+    marker_ui: crate::ui::UiPass,
+    marker_at: Option<(u32, u32, u32)>,
+}
+
+impl Gpu {
+    /// Changes a renderer setting (in order with the frames) and reads the
+    /// settings back for picture placement.
+    fn set(&mut self, f: impl FnOnce(&mut Renderer) + Send + 'static) {
+        if let Some(s) = self.rt.call(move |r| {
+            f(r);
+            r.settings()
+        }) {
+            self.settings = s;
+        }
+    }
+}
+
+/// What the UI texture holds now.
+#[derive(Clone, Copy, PartialEq)]
+enum UiShown {
+    Nothing,
+    Panel(u32, u32),
+    Strip(u32, u32),
+}
+
+struct Game {
+    /// The PC audio device playing the game's sound (None: silent).
+    _audio: Option<crate::audio::AudioDevice>,
+    _args: GameArgs,
+    boot: Boot,
+    /// VIF/VU1 and GS on worker threads, a frame or two behind the game.
+    fe: sor_gfx::Pipeline,
+    clock: FixedStep,
+    last: Instant,
+    picture: Option<wgpu::Texture>,
+    gpu: Option<Gpu>,
+    controls: Controls,
+    menus: MenuMouse,
+    gamepads: Gamepads,
+    /// The game's vibration events (`sor_machine::haptics`) and the mixer
+    /// that turns them and the game's rumble into controller haptics.
+    haptic_events: Option<sor_machine::haptics::Queue>,
+    mixer: crate::pad::haptics::Mixer,
+    /// Native mouse look: yaw not yet turned (angle units), held pitch.
+    yaw_acc: f32,
+    pitch: f32,
+    /// The device used last, for on-screen button names: `None` is
+    /// keyboard and mouse.
+    device: Option<PadKind>,
+    /// The button prompts last handed to the renderer.
+    prompts_sent: Option<sor_render::prompts::PromptSet>,
+    frames: u64,
+    ticks: u64,
+    /// Frame-time breakdown for the log and the performance overlay.
+    timing: crate::timing::Timing,
+    /// Triangle counts of native meshes, for the overlay's native share.
+    native_tris: crate::perf_overlay::NativeTriangles,
+    started: Instant,
+    reported: bool,
+    /// PC option: 16:9 (3D drawn with a wider view), F9 toggles.
+    widescreen: bool,
+    /// The shown view over the game's, for what the game culls before
+    /// drawing (see `sor_machine::wide_cull`).
+    cull: sor_machine::wide_cull::Handle,
+    /// The game's screen effects switched off at their source (see
+    /// `sor_machine::screen_fx`).
+    screen_fx: sor_machine::screen_fx::Handle,
+    /// Display mode and shape, from `display.ini`.
+    display: Display,
+    /// Experimental delta time (`display.ini` `delta_time`): the scale the
+    /// next tick's animation step is multiplied by.
+    delta: sor_machine::delta::Scale,
+    /// The PC settings menu (F1); the game waits while it is open.
+    settings: SettingsMenu,
+    /// The difficulty select with the PC levels.
+    diff: crate::difficulty::DiffMenu,
+    diff_shown: bool,
+    /// Load Game's save list (see `save_browser`).
+    browser: crate::save_browser::SaveBrowser,
+    browser_shown: bool,
+    ui_shown: UiShown,
+    /// After the settings menu closes, the pad stays neutral until every
+    /// button is let go, so the key that closed it does not reach the game.
+    hold_pad: bool,
+    /// L1 / R1 held last tick, for stepping onto the PC pages from the
+    /// game's Options screen.
+    tab_bits: u16,
+    /// Snapshot saves (F5 save, F6 load): where they go.
+    snap_dir: PathBuf,
+    /// F5 was pressed: take a snapshot at the first frame one can be
+    /// taken, giving up at this tick.
+    snap_pending: Option<u64>,
+    /// A snapshot being written on a worker thread.
+    snap_writing: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
+    /// A short message in the corner ("Saved", "Loaded", why not).
+    toast: Option<(String, Instant)>,
+    /// Lock-on toggle: latched on, R1 held last tick, ticks without a
+    /// target; switch-target flick: ticks left, direction, rest.
+    lock_latch: bool,
+    lock_r1: bool,
+    lock_lost: u16,
+    flick: u8,
+    flick_dir: i8,
+    flick_rest: u8,
+    /// Smoothed controller right stick for the camera.
+    stick_s: (f32, f32),
+    /// Where the lock-on marker goes on the picture (0..1), if shown.
+    marker: Option<(f32, f32)>,
+    /// Locked on last tick (the camera faces the target, not the mouse).
+    look_locked: bool,
+    /// Mouse look not yet in a game frame, sampled before each redraw (see
+    /// [`LookDelta`]).
+    pub look_delta: LookDelta,
+    /// Debug tools (off unless `debug.ini` or `SOR_DEBUG` turns them on).
+    debug: crate::debug::DebugTools,
+    /// The frame-rate cap (`display.ini` `fps_cap`).
+    pacer: crate::pacer::Pacer,
+    /// When to ask for in-between frames (`display.ini` `inbetween_frames`).
+    inbetween: crate::inbetween::Inbetween,
+    /// One-key bug reports (the ` key; see `bugreport`).
+    bugs: crate::bugreport::BugReports,
+}
+
+/// How long F5 keeps trying to find a frame it can save at (a movie or a
+/// card save in progress) before saying why it could not: 5 s.
+const SNAP_PATIENCE: u64 = 300;
+
+pub fn run(mut args: GameArgs) -> Result<(), String> {
+    let dir = std::env::current_dir().unwrap_or_default();
+    let mut display = Display::load(&dir);
+    // Language and refresh mode come from display.ini unless given on the
+    // command line.
+    if let Some(pb) = args.pc_boot.as_mut() {
+        if !args.language_set {
+            pb.language = display.language;
+        }
+        if !args.hz_set {
+            pb.sixty_hz = display.sixty_hz;
+        }
+    }
+    let disc = crate::launcher::open_disc(&args.iso)?;
+    // Mods: the mods folder next to the game (created on first run).
+    let mut mods = sor_mod::Mods::load(&dir.join("mods"));
+    let disc = mods.prepare_disc(disc);
+    let sound = sor_audio::AudioOut::new();
+    let opts = BootOptions {
+        port_status: args
+            .port_status
+            .as_ref()
+            .and_then(|p| std::fs::read_to_string(p).ok()),
+        lenient: args.lenient,
+        trace_first_calls: false,
+        pc_boot: args.pc_boot,
+        save_dir: args.save_dir.clone(),
+        save_backups: Some(args.save_backups),
+        audio: Some(sound.clone()),
+    };
+    let mut boot = Boot::new(disc, None, opts)?;
+    // PC difficulty levels first, so mods hooking the same calls have the
+    // last word.
+    let cull = sor_machine::wide_cull::Handle::new();
+    let screen_fx = sor_machine::screen_fx::Handle::new();
+    display.apply_game_fx(&screen_fx);
+    let delta = sor_machine::delta::Scale::default();
+    let diff = crate::difficulty::DiffMenu::new(&display.difficulty);
+    diff.handle.lock().unwrap_or_else(|e| e.into_inner()).overlay = true;
+    let browser = crate::save_browser::SaveBrowser::new(args.save_dir.clone());
+    if let Some(m) = boot.machine() {
+        browser.install(m);
+        sor_machine::difficulty::install(m, diff.handle.clone());
+        sor_machine::wide_cull::install(m, cull.clone());
+        sor_machine::screen_fx::install(m, screen_fx.clone());
+        sor_machine::delta::install(m, delta.clone());
+        mods.install(m);
+    }
+    // Controller haptics: a read-only view of the game's vibration calls.
+    let haptic_events = boot.machine().map(sor_machine::haptics::install);
+    print!("{}", mods.report());
+    mods.write_report();
+    crate::mods::set_textures(mods.texture_replacer());
+    let table = sor_vu1::ProgramTable::from_ram(&boot.machine().ok_or("no machine")?.ram.main);
+    println!("reforged: VU1 programs recognised: {}", table.len());
+    if args.windowed {
+        // --windowed overrides display.ini for this run.
+        display.mode = Mode::Windowed;
+    }
+    let controls = Controls::load(&dir);
+    let gamepads = Gamepads::new(controls.pad_settings, controls.pad_map)
+        .with_options(crate::pad::PadOptions::load(&dir, controls.pad_settings));
+    let snap_dir = crate::snapshots::dir(args.save_dir.as_deref());
+    let debug = crate::debug::DebugTools::load(&dir);
+    if debug.enabled {
+        println!("reforged: debug tools on (F2 panel, F3 pause, F4 step, F10 views, F12 draw list)");
+    }
+    let bugs = crate::bugreport::BugReports::new(&dir);
+    let mut g = Game {
+        bugs,
+        debug,
+        _args: args,
+        boot,
+        fe: sor_gfx::Pipeline::new(table, display.widescreen),
+        clock: FixedStep::original(),
+        last: Instant::now(),
+        picture: None,
+        gpu: None,
+        prompts_sent: None,
+        controls,
+        menus: MenuMouse::default(),
+        gamepads,
+        haptic_events,
+        mixer: crate::pad::haptics::Mixer::new(),
+        yaw_acc: 0.0,
+        pitch: 0.0,
+        device: None,
+        frames: 0,
+        ticks: 0,
+        timing: crate::timing::Timing::new(),
+        native_tris: Default::default(),
+        started: Instant::now(),
+        reported: false,
+        widescreen: display.widescreen,
+        cull,
+        screen_fx,
+        display,
+        delta,
+        settings: SettingsMenu::new(),
+        diff,
+        diff_shown: false,
+        browser,
+        browser_shown: false,
+        ui_shown: UiShown::Nothing,
+        hold_pad: false,
+        tab_bits: 0,
+        snap_dir,
+        snap_pending: None,
+        snap_writing: None,
+        toast: None,
+        lock_latch: false,
+        lock_r1: false,
+        lock_lost: 0,
+        flick: 0,
+        flick_dir: 1,
+        flick_rest: 0,
+        stick_s: (0.0, 0.0),
+        marker: None,
+        look_locked: false,
+        look_delta: LookDelta::default(),
+        pacer: Default::default(),
+        inbetween: Default::default(),
+        _audio: crate::audio::start(sound),
+    };
+    // Bug reports keep the last seconds of graphics input in memory.
+    let (ring_secs, ring_max) = crate::bugreport::BugReports::ring_config();
+    g.fe.set_ring(ring_secs, ring_max);
+    if ring_secs > 0 {
+        println!("reforged: ` saves a bug report (keeps the last {ring_secs} s of graphics)");
+    }
+    let el = EventLoop::new().map_err(|e| e.to_string())?;
+    el.run_app(&mut g).map_err(|e| e.to_string())?;
+    g.report();
+    let secs = g.started.elapsed().as_secs_f64();
+    println!(
+        "reforged: {} frames in {secs:.1} s ({:.0} fps), {} game ticks",
+        g.frames,
+        g.frames as f64 / secs,
+        g.ticks
+    );
+    Ok(())
+}
+
+impl Game {
+    fn init_gpu(&mut self, el: &ActiveEventLoop) -> Result<(), String> {
+        let attrs = self.display.attributes(
+            Window::default_attributes().with_title("Shadow of Rome: Reforged"),
+            el.primary_monitor(),
+        );
+        let window = Arc::new(el.create_window(attrs).map_err(|e| e.to_string())?);
+        // Gladius pointer, sized for the display's scale.
+        let size = (32.0 * window.scale_factor()).round().clamp(32.0, 128.0) as u16;
+        let hot = (size as u32 / 32) as u16;
+        match CustomCursor::from_rgba(crate::cursor::gladius(size as u32), size, size, hot, hot) {
+            Ok(src) => window.set_cursor(el.create_custom_cursor(src)),
+            Err(e) => eprintln!("reforged: pointer image: {e}"),
+        }
+        // SOR_VK=1: Vulkan, with one device shared with the native Vulkan
+        // backend (rhi-vk), which the post chain, upscalers and frame
+        // generation build on.
+        let use_vk = std::env::var("SOR_VK").is_ok_and(|v| v == "1");
+        // SOR_DX12=1 (Windows): Direct3D 12, with one device shared with the
+        // native D3D12 backend (rhi-dx12). Wins over SOR_VK when both are set.
+        let use_dx12 = cfg!(windows) && std::env::var("SOR_DX12").is_ok_and(|v| v == "1");
+        if use_dx12 && use_vk {
+            println!("reforged: SOR_DX12 and SOR_VK both set; using DX12");
+        }
+        let use_vk = use_vk && !use_dx12;
+        let mut instance_desc = if use_dx12 {
+            wgpu::InstanceDescriptor {
+                backends: wgpu::Backends::DX12,
+                ..wgpu::InstanceDescriptor::new_without_display_handle()
+            }
+        } else if use_vk {
+            wgpu::InstanceDescriptor {
+                backends: wgpu::Backends::VULKAN,
+                ..wgpu::InstanceDescriptor::new_without_display_handle()
+            }
+        } else {
+            wgpu::InstanceDescriptor::new_without_display_handle()
+        };
+        // Direct3D 12 with DXC (shader model 6.5+) so ray tracing can run.
+        sor_render::instance_options(&mut instance_desc);
+        let instance = wgpu::Instance::new(instance_desc);
+        let surface = instance
+            .create_surface(Arc::clone(&window))
+            .map_err(|e| e.to_string())?;
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            force_fallback_adapter: false,
+            compatible_surface: Some(&surface),
+            apply_limit_buckets: false,
+        }))
+        .map_err(|e| e.to_string())?;
+        let mut desc = wgpu::DeviceDescriptor {
+            label: Some("reforged"),
+            // Timestamps for the performance overlay's GPU time, when the
+            // GPU has them.
+            required_features: adapter.features() & wgpu::Features::TIMESTAMP_QUERY,
+            required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
+            ..Default::default()
+        };
+        // Ray tracing (F1 > Display > Ray tracing) when the GPU has it.
+        sor_render::request_features(&adapter, &mut desc);
+        let shared = if use_vk {
+            match rhi_vk::shared::open_shared(&adapter, &desc, &[]) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    eprintln!("reforged: SOR_VK: {e}; using wgpu alone");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        #[cfg(windows)]
+        let mut dx12_ctx: Option<std::sync::Arc<rhi_dx12::Context>> = None;
+        #[cfg(windows)]
+        let dx12_dq: Option<(wgpu::Device, wgpu::Queue)> = if use_dx12 {
+            match rhi_dx12::shared::open_shared(&adapter, &desc) {
+                Ok(s) => {
+                    println!("reforged: Direct3D 12 backend on, device shared with rhi-dx12 ({})", s.ctx.info.name);
+                    dx12_ctx = Some(s.ctx);
+                    Some((s.device, s.queue))
+                }
+                Err(e) => {
+                    eprintln!("reforged: SOR_DX12: {e}; using wgpu alone");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        #[cfg(not(windows))]
+        let dx12_dq: Option<(wgpu::Device, wgpu::Queue)> = None;
+        let (device, queue, vk) = match shared {
+            Some(s) => {
+                println!("reforged: Vulkan backend on, device shared with rhi-vk ({})", s.ctx.info.name);
+                (s.device, s.queue, Some(s.ctx))
+            }
+            None => {
+                let (d, q) = match dx12_dq {
+                    Some(dq) => dq,
+                    None => pollster::block_on(adapter.request_device(&desc)).map_err(|e| e.to_string())?,
+                };
+                (d, q, None)
+            }
+        };
+        let size = window.inner_size();
+        let mut config = surface
+            .get_default_config(&adapter, size.width.max(1), size.height.max(1))
+            .ok_or("surface not supported by the adapter")?;
+        config.format = config.format.remove_srgb_suffix();
+        let present_modes = surface.get_capabilities(&adapter).present_modes;
+        config.present_mode = present_mode(self.display.vsync, &present_modes);
+        // Two frames queued at most: less delay with VSync on.
+        config.desired_maximum_frame_latency = 2;
+        surface.configure(&device, &config);
+        println!("reforged: vsync {} -> {:?} (offered {:?}), fps cap {}", self.display.vsync.name(), config.present_mode, present_modes, self.display.fps_cap);
+        let monitor = window.current_monitor().map(|m| m.size()).unwrap_or(size);
+        let mut settings = Settings::for_display(monitor.width.max(1), monitor.height.max(1));
+        settings.output = Some((config.width, config.height));
+        settings.widescreen = self.widescreen;
+        self.display.apply_shape(&mut settings, config.width, config.height);
+        self.fe.set_aspect(settings.aspect);
+        self.fe.set_fov(settings.fov);
+        settings.crisp_text = self.display.crisp_text;
+        settings.ray_tracing = self.display.ray_tracing;
+        for e in sor_render::effects::Effect::ALL {
+            let m = self.display.effect(e);
+            settings.effects.set(e, m == sor_render::effects::Mode::Original);
+            settings.modern_effects.set(e, m == sor_render::effects::Mode::Modern);
+            settings.effect_strength[e as usize] = self.display.effect_strength(e);
+        }
+        println!(
+            "reforged: {} on {:?}, {}, internal {:.2}x{:.2} (follows the window), output {}x{}",
+            adapter.get_info().name,
+            adapter.get_info().backend,
+            self.display.mode.name(),
+            settings.scale[0],
+            settings.scale[1],
+            config.width,
+            config.height
+        );
+        let blit = Blit::new(&device, config.format);
+        #[cfg(windows)]
+        let dx12_shared = dx12_ctx.is_some();
+        #[cfg(not(windows))]
+        let dx12_shared = false;
+        let mut perf = crate::perf_overlay::PerfOverlay::new(&device, config.format);
+        perf.info = crate::perf_overlay::RenderInfo::new(
+            &sor_native::Switches::from_env(),
+            adapter.get_info().backend,
+            vk.is_some() || cfg!(windows) && dx12_shared,
+            &adapter.get_info().name,
+        );
+        let gpu_timer = crate::gpu_timer::GpuTimer::new(&device, &queue).map(|t| Arc::new(std::sync::Mutex::new(t)));
+        let ui = crate::ui::UiPass::new(&device, config.format);
+        let diff_ui = crate::ui::UiPass::new(&device, config.format);
+        let browser_ui = crate::ui::UiPass::new(&device, config.format);
+        let marker_ui = crate::ui::UiPass::new(&device, config.format);
+        let mut renderer = Renderer::with_device(device, queue, settings);
+        if let Some(vk) = vk {
+            renderer.set_vulkan(vk);
+        }
+        #[cfg(windows)]
+        if let Some(dx) = dx12_ctx {
+            renderer.set_dx12(dx);
+        }
+        renderer.set_texture_replacer(crate::mods::take_textures());
+        // 16:9 versions of the game's 4:3 full-screen pictures (wide-art\);
+        // each picture shown is also written to wide-art\_dump to extend
+        // (SOR_WIDE_ART_DUMP=0 turns that off).
+        {
+            let dump = std::env::var("SOR_WIDE_ART_DUMP").map_or(true, |v| v != "0");
+            let dir = crate::display::game_folder().join("wide-art");
+            renderer.set_wide_art(Some(Box::new(sor_mod::wideart::WideArtDir::new(&dir, dump))));
+        }
+        let settings = renderer.settings();
+        let rt = RenderThread::new(renderer);
+        let (picture_tx, pictures) = channel();
+        let (replay_tx, replays) = channel();
+        self.gpu = Some(Gpu {
+            window,
+            surface,
+            config,
+            present_modes,
+            rt,
+            settings,
+            pictures,
+            picture_tx,
+            replays,
+            replay_tx,
+            blit,
+            perf,
+            gpu_timer,
+            ui,
+            diff_ui,
+            browser_ui,
+            marker_ui,
+            marker_at: None,
+        });
+        Ok(())
+    }
+
+    /// The last picture shown, scaled down for a save's thumbnail.
+    fn capture_thumb(&mut self) -> Option<crate::save_browser::Thumb> {
+        let gpu = self.gpu.as_mut()?;
+        let tex = self.picture.clone()?;
+        let (w, h, px) = gpu.rt.call(move |r| r.read_rgba(&tex))?;
+        crate::save_browser::Thumb::from_frame(w, h, &px)
+    }
+
+    /// A snapshot picked in Load Game.
+    fn load_picked_snapshot(&mut self, p: &std::path::Path) {
+        match self.load_snapshot(p) {
+            Ok(()) => self.say("Game loaded"),
+            Err(e) => self.say(format!("Could not load: {e}")),
+        }
+    }
+
+    fn say(&mut self, msg: impl Into<String>) {
+        let msg = msg.into();
+        println!("reforged: {msg}");
+        self.toast = Some((msg, Instant::now()));
+    }
+
+    /// F5: asks for a snapshot (taken by [`Game::snapshot_tick`]).
+    fn quick_save(&mut self) {
+        if self.snap_pending.is_none() && self.snap_writing.is_none() {
+            self.snap_pending = Some(self.ticks + SNAP_PATIENCE);
+        }
+    }
+
+    /// After a tick: takes a pending snapshot if this frame allows one, and
+    /// reports a finished write.
+    fn snapshot_tick(&mut self) {
+        if let Some(rx) = &self.snap_writing {
+            if let Ok(r) = rx.try_recv() {
+                self.snap_writing = None;
+                match r {
+                    Ok(()) => self.say("Game saved (F6 loads it)"),
+                    Err(e) => self.say(format!("Could not save: {e}")),
+                }
+            }
+        }
+        let Some(deadline) = self.snap_pending else { return };
+        match self.boot.snapshot() {
+            Ok(game) => {
+                self.snap_pending = None;
+                let Some(fe) = self.fe.save_state() else {
+                    self.say("Could not save: graphics stopped");
+                    return;
+                };
+                // The picture is read here (the GPU is on this thread);
+                // it is written beside the file once that is in place.
+                let thumb = self.capture_thumb();
+                let frame = self.boot.frames;
+                let path = crate::snapshots::quick(&self.snap_dir);
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let bytes = crate::snapshots::encode(&game, &fe, frame);
+                    let r = crate::snapshots::write(&path, &bytes).map_err(|e| format!("{}: {e}", path.display()));
+                    if r.is_ok() {
+                        if let Some(t) = &thumb {
+                            crate::save_browser::SaveBrowser::snapshot_thumb(&path, t);
+                        }
+                    }
+                    let _ = tx.send(r);
+                });
+                self.snap_writing = Some(rx);
+                self.say("Saving...");
+            }
+            Err(why) if self.ticks >= deadline => {
+                self.snap_pending = None;
+                self.say(format!("Can't save right now: {why}"));
+            }
+            Err(_) => {}
+        }
+    }
+
+    /// A snapshot of this moment in F5's file format, or why not.
+    fn snapshot_bytes(&mut self) -> Result<Vec<u8>, String> {
+        let game = self.boot.snapshot()?;
+        let fe = self.fe.save_state().ok_or("graphics stopped")?;
+        Ok(crate::snapshots::encode(&game, &fe, self.boot.frames))
+    }
+
+    /// The ` key: saves a bug report (see `bugreport`).
+    fn bug_report(&mut self) {
+        use std::fmt::Write as _;
+        let mut game = String::new();
+        if let Some(m) = self.boot.machine() {
+            let i = sor_machine::debug::info(m);
+            let _ = writeln!(game, "area        0x{:x} (door {}, scene {}, next area 0x{:x})", i.area, i.door, i.scene, i.next_area);
+            let _ = writeln!(game, "chapter     {} {}", i.chapter, i.chapter_name.as_deref().unwrap_or(""));
+            let _ = writeln!(
+                game,
+                "kind/type   {}/{}  mission {}  story {}  fight {}  difficulty {}  game time {}",
+                i.area_kind, i.area_type, i.mission, i.story, i.fight, i.difficulty, i.game_time
+            );
+        }
+        let _ = writeln!(game, "run state   {:?}", self.boot.state);
+        let _ = writeln!(game, "delta time  {}", self.display.delta_time);
+        let d = &self.display;
+        let mut picture = String::new();
+        let _ = writeln!(
+            picture,
+            "mode {}, widescreen {}, aspect {}, hud {}, fov {}, crisp text {}, performance overlay {}",
+            d.mode.name(),
+            d.widescreen,
+            d.aspect.name(),
+            d.hud.name(),
+            d.fov,
+            d.crisp_text,
+            d.perf.name()
+        );
+        if let Some(gpu) = &self.gpu {
+            let s = &gpu.settings;
+            let _ = writeln!(
+                picture,
+                "window {}x{}, internal scale {:.2}x{:.2}, renderer aspect {:.3}, fov {:.2}",
+                gpu.config.width, gpu.config.height, s.scale[0], s.scale[1], s.aspect, s.fov
+            );
+        }
+        for e in sor_render::effects::Effect::ALL {
+            let _ = writeln!(picture, "effect {e:?}: {:?} (strength {:.2})", d.effect(e), d.effect_strength(e));
+        }
+        // Graphics and snapshot from the same point: both are taken after
+        // the last frame handed to the front end.
+        let gfx = self.fe.dump_ring();
+        let snapshot = self.snapshot_bytes().ok();
+        let screenshot = match (self.gpu.as_mut(), self.picture.clone()) {
+            (Some(gpu), Some(tex)) => gpu.rt.call(move |r| r.read_rgba(&tex)),
+            _ => None,
+        };
+        let name = self.bugs.start(crate::bugreport::Capture {
+            frame: self.boot.frames,
+            ticks: self.ticks,
+            game,
+            picture,
+            fps: self.timing.stats.lines(),
+            screenshot,
+            gfx,
+            snapshot,
+        });
+        self.say(format!("Saving bug report {name}..."));
+    }
+
+    /// F6: loads the quick save.
+    fn quick_load(&mut self) {
+        let path = crate::snapshots::quick(&self.snap_dir);
+        if !path.exists() {
+            self.say("No quick save yet (F5 saves)");
+            return;
+        }
+        match self.load_snapshot(&path) {
+            Ok(()) => self.say("Game loaded"),
+            Err(e) => self.say(format!("Could not load: {e}")),
+        }
+    }
+
+    /// Loads the snapshot file at `path` (between ticks). On error the
+    /// running game is unchanged. Used by F6 and by the save browser.
+    pub fn load_snapshot(&mut self, path: &std::path::Path) -> Result<(), String> {
+        let file = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let (game, fe) = crate::snapshots::decode(&file)?;
+        self.boot.restore_keep_cards(&game).map_err(|e| e.to_string())?;
+        if let Err(e) = self.fe.load_state(fe) {
+            eprintln!("reforged: snapshot graphics state: {e}");
+        }
+        self.snap_pending = None;
+        self.hold_pad = true;
+        Ok(())
+    }
+
+    /// One original frame: input, guest run to the next VBlank, graphics.
+    fn tick(&mut self) {
+        if self.boot.state != RunState::Running {
+            return;
+        }
+        if let Some(m) = self.boot.machine() {
+            self.debug.before_frame(m);
+        }
+        let tick = self.ticks;
+        self.gamepads.poll();
+        self.track_device();
+        let menu = self.menus.active(tick);
+        self.send_prompts(menu);
+        let mut open_tab = None;
+        let mut want_thumb = false;
+        let mut thumb_for = None;
+        if let Some(m) = self.boot.machine() {
+            let mut pad = self.controls.pad_with(self.gamepads.state());
+            // Just after the PC settings menu closed: nothing reaches the
+            // game until everything is let go.
+            if self.hold_pad {
+                if pad.buttons == 0 && pad.sticks == [0x80; 4] {
+                    self.hold_pad = false;
+                } else {
+                    pad = Default::default();
+                    pad.sticks = [0x80; 4];
+                }
+            }
+            // Modern menu buttons: Circle backs out (the game's Triangle)
+            // and only Cross confirms.
+            if menu && self.controls.circle_back && pad.buttons & btn::CIRCLE != 0 {
+                pad.buttons = (pad.buttons & !btn::CIRCLE) | btn::TRIANGLE;
+            }
+            // On the game's Options screen L1 / R1 step to the PC pages
+            // (the tabs drawn over it), so they do not reach the game.
+            if self.menus.options_active(tick) || self.menus.pause_active(tick) {
+                let bits = pad.buttons & (btn::L1 | btn::R1);
+                let new = bits & !self.tab_bits;
+                self.tab_bits = bits;
+                pad.buttons &= !(btn::L1 | btn::R1);
+                if new & btn::R1 != 0 {
+                    open_tab = Some(0);
+                } else if new & btn::L1 != 0 {
+                    open_tab = Some(3);
+                }
+            } else {
+                self.tab_bits = pad.buttons & (btn::L1 | btn::R1);
+            }
+            self.menus.difficulty_overlay = self.diff.active;
+            pad.buttons |= self.menus.before_frame(m, tick);
+            let (moved, clicked) = self.menus.overlay_input;
+            pad.buttons |= self.diff.before_frame(&pad, self.menus.pos, moved, clicked);
+            // Load Game's save list: while it is up the title waits and
+            // gets no buttons.
+            self.menus.browser_overlay = self.browser.active;
+            if self.browser.before_frame(m, &pad, self.menus.pos, moved, clicked) {
+                pad.buttons = 0;
+                pad.sticks = [0x80; 4];
+            }
+            // Saving: keep the picture when a mission ends, write it with
+            // the save that follows.
+            if std::mem::take(&mut m.pc_save.thumb_now) {
+                want_thumb = true;
+            }
+            thumb_for = m.pc_save.thumb_for.take();
+            // PC cutscene skip: holding Start skips the running in-engine
+            // scene as soon as the game can (sor-machine makes the game's
+            // own skip run).
+            m.skip_event = self.controls.skip_cutscenes && pad.buttons & btn::START != 0;
+            // Native mouse look: the mouse turns the camera by angle while it
+            // is captured and keyboard and mouse are in use.
+            let look = self.controls.take_look();
+            // Lock-on is the game's R1 (hold). The toggle option latches it.
+            m.lock_watch = self.controls.lockon_marker || self.controls.lockon_toggle || self.controls.orbit_camera;
+            let lock = m.lock_out;
+            let r1 = pad.buttons & btn::R1 != 0;
+            if self.controls.lockon_toggle && !menu {
+                if r1 && !self.lock_r1 {
+                    self.lock_latch = !self.lock_latch;
+                    self.lock_lost = 0;
+                }
+                // Let go by itself once there is nothing left to lock on to.
+                if self.lock_latch && lock.is_none() {
+                    self.lock_lost += 1;
+                    if self.lock_lost > 90 {
+                        self.lock_latch = false;
+                    }
+                } else {
+                    self.lock_lost = 0;
+                }
+                pad.buttons &= !btn::R1;
+                if self.lock_latch {
+                    pad.buttons |= btn::R1;
+                }
+                // Held by the latch, not by the player: the crowd meter
+                // still drains (sor-machine AUDIENCE_MOVE).
+                m.crowd_r1_latched = self.lock_latch && !r1;
+            } else {
+                self.lock_latch = false;
+                m.crowd_r1_latched = false;
+            }
+            self.lock_r1 = r1;
+            // Switch target: while locked on, a short right-stick flick,
+            // which is how the game picks another target that way. The
+            // switch input flicks right; a fast sideways mouse move flicks
+            // its way.
+            let locked = !menu && lock.is_some_and(|l| l.held);
+            self.look_locked = locked;
+            let switch = self.controls.take_switch();
+            if locked && self.flick == 0 && self.flick_rest == 0 {
+                let mx = if self.controls.captured { look.0 } else { 0.0 };
+                if switch {
+                    (self.flick, self.flick_dir) = (FLICK_TICKS, 1);
+                } else if mx.abs() > LOCK_FLICK {
+                    (self.flick, self.flick_dir) = (FLICK_TICKS, if mx > 0.0 { 1 } else { -1 });
+                }
+            }
+            if self.flick > 0 {
+                self.flick -= 1;
+                pad.sticks[0] = if self.flick_dir > 0 { 0xff } else { 0x00 };
+                pad.sticks[1] = 0x80;
+                if self.flick == 0 {
+                    self.flick_rest = FLICK_REST;
+                }
+            } else if self.flick_rest > 0 {
+                self.flick_rest -= 1;
+            }
+            // Orbit camera: the mouse turns it by angle, 1:1; the right
+            // stick (controller or keys) by speed, eased in and out.
+            // Gyro aim (DualSense / DualShock 4), in camera degrees; not
+            // in menus or while locked on (the lock-on camera frames the
+            // target itself).
+            let gyro = self.gamepads.gyro_look(menu || locked);
+            m.orbit = if self.controls.orbit_camera {
+                let mouse = self.controls.captured && !menu;
+                let (mx, my) = if mouse { look } else { (0.0, 0.0) };
+                // Gyro joins the mouse, in the same counts (0.15 degrees).
+                let (mx, my) = (mx + gyro.0 / 0.15, my + gyro.1 / 0.15);
+                let stick = |s: u8| {
+                    let v = (s as f32 - 128.0) / 127.0;
+                    let v = v.clamp(-1.0, 1.0);
+                    v * v.abs()
+                };
+                let raw = if menu || self.flick > 0 { (0.0, 0.0) } else { (stick(pad.sticks[0]), stick(pad.sticks[1])) };
+                self.stick_s.0 += (raw.0 - self.stick_s.0) * STICK_EASE;
+                self.stick_s.1 += (raw.1 - self.stick_s.1) * STICK_EASE;
+                if raw.0 == 0.0 && self.stick_s.0.abs() < 0.01 {
+                    self.stick_s.0 = 0.0;
+                }
+                if raw.1 == 0.0 && self.stick_s.1.abs() < 0.01 {
+                    self.stick_s.1 = 0.0;
+                }
+                let (sx, sy) = self.stick_s;
+                Some(sor_machine::OrbitIn {
+                    yaw: mx * ORBIT_PER_COUNT,
+                    pitch: -my * ORBIT_PER_COUNT,
+                    stick_yaw: sx * ORBIT_STICK_YAW,
+                    stick_pitch: -sy * ORBIT_STICK_PITCH,
+                })
+            } else {
+                None
+            };
+            // Plain mouse look also runs with the orbit on: it turns the
+            // game's camera whenever the orbit hands back (cutscene
+            // cameras, places the orbit cannot take).
+            let native = (self.controls.orbit_camera || self.controls.native_camera)
+                && self.controls.captured
+                && self.device.is_none()
+                && !menu;
+            m.cam_mouse = if native {
+                self.yaw_acc += look.0 * YAW_PER_COUNT;
+                let step = self.yaw_acc.trunc();
+                self.yaw_acc -= step;
+                // Pitch is held as an angle (up positive). The game tilts
+                // up to 0x154 units for full stick up and 640 for full down,
+                // so the angle is turned into the stick value that gives it.
+                self.pitch = (self.pitch - look.1 * YAW_PER_COUNT).clamp(-PITCH_DOWN, PITCH_UP);
+                let ry = if self.pitch >= 0.0 {
+                    -self.pitch * 128.0 / PITCH_UP
+                } else {
+                    -self.pitch * 128.0 / PITCH_DOWN
+                };
+                Some(sor_machine::CamMouse { yaw: step as i32, pitch: ry.round() as i16 })
+            } else {
+                self.yaw_acc = 0.0;
+                self.pitch = 0.0;
+                None
+            };
+            // Analog pressure (off by default: the game never reads it).
+            if let Some(p) = self.gamepads.pressure(pad.buttons) {
+                pad.pressure = Some(p);
+            }
+            m.plat.pads.set_input(0, pad);
+        }
+        if want_thumb {
+            self.browser.pending_thumb = self.capture_thumb();
+        }
+        if let Some(f) = thumb_for {
+            let shot = self.browser.pending_thumb.is_none().then(|| self.capture_thumb()).flatten();
+            self.browser.save_thumb(f, || shot);
+        }
+        if let Some(p) = self.browser.take_snapshot() {
+            // Snapshots: loads the picked file (the title is back on its
+            // menu under it).
+            self.load_picked_snapshot(&p);
+        }
+        if let Some(t) = open_tab {
+            self.open_settings(true, t);
+            return;
+        }
+        let out = {
+            let boot = &mut self.boot;
+            self.timing.time(Part::Sim, || boot.frame())
+        };
+        let saved = self.boot.machine().and_then(|m| m.pc_save.saved.take());
+        if let Some(f) = saved {
+            self.say(format!("Progress saved (save {})", f + 1));
+        }
+        if let Some(m) = self.boot.machine() {
+            // Haptics: the game's motors (read, not taken, so the pad's
+            // state is untouched), its vibration events and the player's
+            // health for the lightbar.
+            self.mixer.set_motors(m.plat.pads.ports[0].actuator);
+            self.mixer.set_health(sor_machine::haptics::player_health(m));
+            if let Some(q) = &self.haptic_events {
+                let evs = std::mem::take(&mut *q.lock().unwrap_or_else(|e| e.into_inner()));
+                for e in &evs {
+                    self.mixer.event(e, &self.gamepads.map);
+                }
+            }
+            let paused = self.menus.active(tick);
+            self.gamepads.haptics(&mut self.mixer, paused);
+            self.menus.after_frame(m, tick);
+            // The lock-on marker, on the target's hips (it follows them
+            // down when they fall).
+            self.marker = if self.controls.lockon_marker && !self.menus.active(tick) {
+                m.lock_out
+                    .filter(|l| l.held)
+                    .and_then(|l| m.project([l.pos[0], l.pos[1] + MARKER_LIFT, l.pos[2]]))
+            } else {
+                None
+            };
+        }
+        // A menu (pause, options, title) gives the pointer back.
+        if self.controls.captured && self.menus.active(tick) {
+            self.set_capture(false);
+        }
+        for l in &out.log {
+            print!("[game] {l}");
+            if !l.ends_with('\n') {
+                println!();
+            }
+        }
+        let field = self.boot.machine().map_or(0, |m| m.plat.hw.field() as u8);
+        let mut out = out;
+        // The graphics run on the pipeline's workers; the screen shows the
+        // frame from two ticks ago (or the last one, once the game stops).
+        let keep = if self.boot.state == RunState::Running { 2 } else { 0 };
+        // Native renderer (SOR_NATIVE): the front end hands the GS path's
+        // copy of what the items own to the GS with drawing off and marks
+        // where each item goes; the renderer draws the items there.
+        if let Some((nf, claims)) = out.native.take() {
+            let tris = self.native_tris.count(&nf);
+            self.timing.add_triangles(tris, 0, true);
+            self.fe.claim(claims, nf.frame.saturating_sub(8));
+            if let Some(gpu) = self.gpu.as_mut() {
+                gpu.rt.run(move |r| r.add_native(nf));
+            }
+        }
+        let frames = {
+            let fe = &mut self.fe;
+            self.timing.time(Part::Frontend, || {
+                fe.submit(std::mem::take(&mut out.writes), std::mem::take(&mut out.packets), field);
+                fe.frames_keeping(keep)
+            })
+        };
+        self.snapshot_tick();
+        if self.bugs.wants_snapshot() {
+            let r = self.snapshot_bytes();
+            self.bugs.snapshot(self.ticks, r);
+        }
+        self.ticks += 1;
+        self.timing.tick();
+        // Every finished frame is drawn, oldest first: the renderer's GPU
+        // buffers carry over between frames, so none may be skipped.
+        for fr in frames {
+            self.timing.add(Part::Vu1, fr.vu1_time);
+            self.timing.add(Part::Gs, fr.gs_time);
+            self.timing.add_triangles(0, crate::perf_overlay::ps2_triangles(&fr.commands), false);
+            if let Some(gpu) = self.gpu.as_mut() {
+                // Drawn on the render thread; the picture comes back over
+                // `pictures` and is shown by the next redraw. The frame's
+                // memory copy is dropped there.
+                let tx = gpu.picture_tx.clone();
+                let timer = gpu.gpu_timer.clone();
+                let keep = self.display.inbetween;
+                let queue = gpu.rt.pending_counter();
+                self.timing.time(Part::Present, || {
+                    gpu.rt.run(move |r| {
+                        let lock = |t: &Arc<std::sync::Mutex<crate::gpu_timer::GpuTimer>>| {
+                            t.lock().unwrap_or_else(|e| e.into_inner()).begin()
+                        };
+                        let slot = timer.as_ref().and_then(lock);
+                        if keep {
+                            r.before_frame(&fr.commands);
+                        }
+                        r.execute(&fr.commands, &fr.mem);
+                        if keep {
+                            // Kept for the in-between frames, which also
+                            // show it (at alpha 1, see `inbetween`).
+                            r.keep_frame(fr.commands, *fr.mem, fr.priv_regs);
+                            // Held for the in-between frames only when the
+                            // render thread keeps up (nothing waits behind
+                            // this job): when it is behind, the frame is
+                            // shown at once as without them.
+                            let behind = queue.load(std::sync::atomic::Ordering::Acquire) > 1;
+                            if r.can_replay() && !behind {
+                                let _ = tx.send((None, true));
+                            } else {
+                                let _ = tx.send((r.present_kept(), false));
+                            }
+                        } else {
+                            let _ = tx.send((r.present(&fr.priv_regs, &fr.mem), false));
+                        }
+                        if let (Some(t), Some(s)) = (&timer, slot) {
+                            t.lock().unwrap_or_else(|e| e.into_inner()).end(s);
+                        }
+                    })
+                });
+            } else {
+                fr.recycle(&self.fe);
+            }
+        }
+        if let Some(gpu) = self.gpu.as_mut() {
+            self.timing.add(Part::Execute, gpu.rt.busy());
+            if let Some(t) = &gpu.gpu_timer {
+                let done = t.lock().unwrap_or_else(|e| e.into_inner()).take();
+                self.timing.add_gpu(&done);
+            }
+        }
+        self.take_pictures();
+        if self.boot.state != RunState::Running {
+            self.report();
+        }
+    }
+
+    /// Hands the renderer the button prompts for the device in use and the
+    /// current bindings, when they change.
+    fn send_prompts(&mut self, menu: bool) {
+        // The messages' controller words: on the PC while keyboard and
+        // mouse are in use.
+        let terms = self.device.is_none().then(|| crate::prompts::message_terms(&self.controls));
+        if let Some(m) = self.boot.machine() {
+            m.set_pc_terms(terms);
+        }
+        let set = crate::prompts::prompt_set(&self.controls, self.device, menu);
+        if self.prompts_sent.as_ref() == Some(&set) {
+            return;
+        }
+        if let Some(gpu) = self.gpu.as_mut() {
+            let s = set.clone();
+            gpu.set(move |r| r.set_prompts(Some(s)));
+            self.prompts_sent = Some(set);
+        }
+    }
+
+    /// Notes whether keyboard and mouse or a controller was used last.
+    fn track_device(&mut self) {
+        let now = if self.gamepads.take_used() {
+            Some(self.gamepads.kind().unwrap_or(PadKind::Other))
+        } else if self.controls.take_used() {
+            None
+        } else {
+            return;
+        };
+        if now != self.device {
+            self.device = now;
+            match now {
+                None => println!("reforged: using keyboard and mouse"),
+                Some(k) => println!("reforged: using a controller ({k:?})"),
+            }
+        }
+    }
+
+    /// Captures the mouse for the right stick, or lets it go.
+    fn set_capture(&mut self, on: bool) {
+        self.controls.captured = on;
+        if !on {
+            self.controls.clear();
+        }
+        let Some(gpu) = &self.gpu else { return };
+        if on {
+            let ok = gpu
+                .window
+                .set_cursor_grab(CursorGrabMode::Locked)
+                .or_else(|_| gpu.window.set_cursor_grab(CursorGrabMode::Confined));
+            if let Err(e) = ok {
+                eprintln!("reforged: could not capture the mouse: {e}");
+            }
+        } else {
+            let _ = gpu.window.set_cursor_grab(CursorGrabMode::None);
+        }
+        gpu.window.set_cursor_visible(!on);
+    }
+
+    fn report(&mut self) {
+        if self.reported {
+            return;
+        }
+        self.reported = true;
+        println!(
+            "reforged: game state {:?} after {} ticks",
+            self.boot.state, self.ticks
+        );
+        if let Some(m) = self.boot.machine() {
+            let r = &m.report;
+            if !r.unported.is_empty() {
+                println!("reforged: unported functions called:");
+                for (a, n) in &r.unported {
+                    println!("  {} x{n}", sor_machine::describe(*a));
+                }
+            }
+            if !r.unverified.is_empty() {
+                println!("reforged: unverified ports used: {}", r.unverified.len());
+            }
+        }
+    }
+
+    /// Opens the PC settings menu: the game waits, the pointer is freed.
+    fn open_settings(&mut self, embedded: bool, tab: usize) {
+        self.settings.game_tab = if self.menus.pause_active(self.ticks) { crate::settings_menu::PAUSE_TAB } else { "Game Options" };
+        let Some(gpu) = &self.gpu else { return };
+        let monitor = gpu.window.current_monitor();
+        let desktop = monitor
+            .as_ref()
+            .map(|m| (m.size().width, m.size().height))
+            .unwrap_or((gpu.config.width, gpu.config.height));
+        let modes: Vec<(u32, u32)> = monitor
+            .map(|m| m.video_modes().map(|v| (v.size().width, v.size().height)).collect())
+            .unwrap_or_default();
+        self.settings.window = Some(gpu.window.clone());
+        self.settings.show(modes, desktop, embedded, tab);
+        self.set_capture(false);
+        self.controls.clear();
+        println!("reforged: PC settings opened");
+    }
+
+    /// Controller input to the open settings menu.
+    fn settings_pad(&mut self) {
+        self.gamepads.poll();
+        // The game is stopped under the menu: no rumble, triggers free.
+        self.mixer.set_motors([0; 6]);
+        self.gamepads.haptics(&mut self.mixer, true);
+        let before = self.device;
+        if self.gamepads.take_used() {
+            self.device = Some(self.gamepads.kind().unwrap_or(PadKind::Other));
+        }
+        if self.device != before {
+            self.settings.refresh();
+        }
+        let mp = self.gamepads.menu_pad();
+        let pressed = self.gamepads.take_pressed();
+        let mut ctx = Ctx { display: &mut self.display, controls: &mut self.controls, pad: &mut self.gamepads.opts, device: self.device };
+        let fx = self.settings.pad(mp, pressed, &mut ctx);
+        self.apply_settings(fx);
+    }
+
+    /// Sends the picture's shape, the 2D options and the field of view from
+    /// `display` to VU1 and the renderer (after a settings change, F9, or a
+    /// resize when the shape follows the window).
+    fn push_shape(&mut self) {
+        self.fe.set_widescreen(self.widescreen);
+        let Some(gpu) = self.gpu.as_mut() else {
+            return;
+        };
+        let mut s = gpu.settings;
+        s.widescreen = self.widescreen;
+        self.display.apply_shape(&mut s, gpu.config.width, gpu.config.height);
+        self.fe.set_aspect(s.aspect);
+        self.fe.set_fov(s.fov);
+        // Culling follows the view the VU1 rewrite shows (`squeeze_for`).
+        let wide = if s.widescreen { (4.0 / 3.0) / sor_vu1::squeeze_for(s.aspect) } else { 1.0 };
+        self.cull.set(wide * s.fov, s.fov);
+        gpu.set(move |r| r.set_shape(&s));
+    }
+
+    /// Carries out what a settings change needs beyond the ini files.
+    fn apply_settings(&mut self, fx: Effects) {
+        if fx.window {
+            if let Some(gpu) = &self.gpu {
+                self.display.apply(&gpu.window);
+            }
+            println!("reforged: {}", self.display.mode.name());
+        }
+        if fx.widescreen {
+            self.widescreen = self.display.widescreen;
+            self.push_shape();
+        }
+        if fx.crisp {
+            if let Some(gpu) = self.gpu.as_mut() {
+                let crisp = self.display.crisp_text;
+                gpu.set(move |r| r.set_crisp_text(crisp));
+            }
+        }
+        if fx.pads {
+            self.gamepads.settings = self.controls.pad_settings;
+            self.gamepads.map = self.controls.pad_map;
+        }
+        if fx.effects {
+            self.display.apply_game_fx(&self.screen_fx);
+            if let Some(gpu) = self.gpu.as_mut() {
+                let modes = self.display.effects;
+                let strength = self.display.effect_strength;
+                gpu.set(move |r| {
+                    for (i, e) in sor_render::effects::Effect::ALL.into_iter().enumerate() {
+                        r.set_effect_mode(e, modes[i]);
+                        r.set_effect_strength(e, strength[i]);
+                    }
+                });
+            }
+        }
+        if fx.rt {
+            if let Some(gpu) = self.gpu.as_mut() {
+                let level = self.display.ray_tracing;
+                gpu.set(move |r| r.set_ray_tracing(level));
+            }
+        }
+        if fx.difficulty {
+            self.diff.apply(&self.display.difficulty, self.boot.machine());
+        }
+        if fx.present {
+            if let Some(gpu) = self.gpu.as_mut() {
+                gpu.config.present_mode = present_mode(self.display.vsync, &gpu.present_modes);
+                gpu.surface.configure(&gpu.rt.device, &gpu.config);
+                println!("reforged: vsync {} -> {:?}", self.display.vsync.name(), gpu.config.present_mode);
+            }
+        }
+        if fx.closed {
+            self.hold_pad = true;
+            self.controls.clear();
+            self.last = Instant::now();
+            println!("reforged: PC settings closed");
+        }
+    }
+
+    /// Repaints and uploads the settings panel or the corner button when
+    /// they changed.
+    fn update_ui(&mut self) {
+        let Some(gpu) = self.gpu.as_mut() else { return };
+        let (w, h) = (gpu.config.width, gpu.config.height);
+        // The difficulty list, under the settings panel.
+        if let Some((canvas, x, y)) = self.diff.paint(w, h, gpu.settings.menu_rect(w, h)) {
+            gpu.diff_ui.upload(&gpu.rt.device, &gpu.rt.queue, &canvas, x, y);
+        }
+        self.diff_shown = self.diff.active;
+        if let Some((canvas, x, y)) = self.browser.paint(w, h, gpu.settings.menu_rect(w, h)) {
+            gpu.browser_ui.upload(&gpu.rt.device, &gpu.rt.queue, &canvas, x, y);
+        }
+        self.browser_shown = self.browser.active;
+        let want = if self.settings.open {
+            UiShown::Panel(w, h)
+        } else if self.menus.options_active(self.ticks) || self.menus.pause_active(self.ticks) {
+            UiShown::Strip(w, h)
+        } else {
+            UiShown::Nothing
+        };
+        if !self.settings.open {
+            // The first tab names the game's page under the row: its pause
+            // menu or its Options screen (the pause menu's Options included).
+            let tab = if self.menus.pause_active(self.ticks) { crate::settings_menu::PAUSE_TAB } else { "Game Options" };
+            if tab != self.settings.game_tab {
+                self.settings.game_tab = tab;
+                self.ui_shown = UiShown::Nothing;
+            }
+        }
+        if want == self.ui_shown && !self.settings.needs_paint() {
+            return;
+        }
+        let pic = gpu.settings.menu_rect(w, h);
+        let ctx = Ctx { display: &mut self.display, controls: &mut self.controls, pad: &mut self.gamepads.opts, device: self.device };
+        let painted = match want {
+            UiShown::Panel(..) => Some(self.settings.paint(w, h, &ctx)),
+            UiShown::Strip(..) => self.settings.paint_strip(true, pic, &ctx),
+            UiShown::Nothing => {
+                self.settings.paint_strip(false, pic, &ctx);
+                None
+            }
+        };
+        if let Some((canvas, x, y)) = painted {
+            gpu.ui.upload(&gpu.rt.device, &gpu.rt.queue, &canvas, x, y);
+        }
+        self.ui_shown = want;
+    }
+
+    /// Takes the game's finished pictures from the render thread.
+    fn take_pictures(&mut self) {
+        let Some(gpu) = self.gpu.as_mut() else { return };
+        while let Ok((p, held)) = gpu.pictures.try_recv() {
+            if held {
+                self.inbetween.real(Instant::now(), true);
+            } else if p.is_some() {
+                self.picture = p;
+                self.inbetween.real(Instant::now(), false);
+                self.timing.shown();
+            }
+        }
+    }
+
+    /// In-between frames: takes a finished one, and asks for the next when
+    /// the render thread is idle (see `crate::inbetween`).
+    fn inbetween_frames(&mut self, now: Instant) {
+        let Some(gpu) = self.gpu.as_mut() else { return };
+        while let Ok((gen, replay, p)) = gpu.replays.try_recv() {
+            if self.inbetween.done(gen, replay, now) {
+                if let Some(p) = p {
+                    self.picture = Some(p);
+                    self.timing.shown();
+                }
+            }
+        }
+        let on = self.display.inbetween && !self.settings.open && self.boot.state == RunState::Running;
+        let tx = gpu.replay_tx.clone();
+        match self.inbetween.want(on, gpu.rt.pending() == 0, now) {
+            Some(crate::inbetween::Want::Replay(gen, alpha)) => gpu.rt.run(move |r| {
+                let _ = tx.send((gen, true, r.replay(alpha)));
+            }),
+            Some(crate::inbetween::Want::Present(gen)) => gpu.rt.run(move |r| {
+                let _ = tx.send((gen, false, r.present_kept()));
+            }),
+            None => {}
+        }
+    }
+
+    fn redraw(&mut self) {
+        let now = Instant::now();
+        self.pacer.drawn(self.display.fps_cap, now);
+        if self.settings.open {
+            // The game waits while the settings menu is open.
+            self.last = now;
+            self.settings_pad();
+        } else {
+            let step = if self.display.delta_time {
+                self.clock.advance_delta(now - self.last, sor_machine::delta::MAX_SCALE)
+            } else {
+                self.clock.advance(now - self.last)
+            };
+            self.last = now;
+            // 1.0 (the original step) unless delta time is on and this
+            // frame came late.
+            self.delta.set(step.scale);
+            for _ in 0..self.debug.ticks(step.ticks) {
+                self.tick();
+            }
+            self.settings.idle_pad(self.gamepads.menu_pad());
+        }
+        // Subtick look: the mouse motion since the latest game frame, as
+        // the orbit will turn by it on the next one, so the renderer can
+        // turn the view now.
+        let tick = self.ticks;
+        self.look_delta = if self.controls.orbit_camera
+            && self.controls.captured
+            && !self.settings.open
+            && !self.look_locked
+            && !self.menus.active(tick)
+        {
+            let (x, y) = self.controls.pending_look();
+            LookDelta { yaw: x * ORBIT_PER_COUNT, pitch: -y * ORBIT_PER_COUNT }
+        } else {
+            LookDelta::default()
+        };
+        for msg in self.bugs.finished() {
+            self.say(msg);
+        }
+        self.take_pictures();
+        self.inbetween_frames(Instant::now());
+        self.update_ui();
+        self.timing.redraw();
+        let Some(gpu) = self.gpu.as_mut() else { return };
+        if let Some(link) = self.debug.renderer_link() {
+            gpu.set(move |r| r.set_draw_debug(Some(link)));
+        }
+        self.debug.prepare(&gpu.rt.device, &gpu.rt.queue, gpu.config.format, (gpu.config.width, gpu.config.height), self.frames);
+        let acquired = self.timing.time(Part::Acquire, || gpu.surface.get_current_texture());
+        let frame = match acquired {
+            wgpu::CurrentSurfaceTexture::Success(f)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                gpu.surface.configure(&gpu.rt.device, &gpu.config);
+                return;
+            }
+            _ => return,
+        };
+        let view = frame.texture.create_view(&wgpu::TextureViewDescriptor {
+            format: Some(gpu.config.format),
+            ..Default::default()
+        });
+        // The lock-on marker: where the game's 4:3 3D lands on the picture
+        // (the widescreen and field-of-view options widen it about the
+        // centre), redrawn only when it moves.
+        let marker = self.marker.map(|(u, v)| {
+            let (w, h) = (gpu.config.width, gpu.config.height);
+            let st = &gpu.settings;
+            let r = st.picture_rect(w, h);
+            let fov = st.fov.max(0.1);
+            let kx = if st.widescreen { (4.0 / 3.0) / st.picture_aspect() } else { 1.0 } / fov;
+            let ky = 1.0 / fov;
+            let x = r[0] + r[2] * (0.5 + (u - 0.5) * kx);
+            let y = r[1] + r[3] * (0.5 + (v - 0.5) * ky);
+            let size = ((r[3] / 11.0).round() as u32).clamp(24, 220);
+            let at = ((x - size as f32 / 2.0).max(0.0) as u32, (y - size as f32 / 2.0).max(0.0) as u32, size);
+            if gpu.marker_at != Some(at) {
+                let canvas = crate::cursor::wreath(size);
+                gpu.marker_ui.upload(&gpu.rt.device, &gpu.rt.queue, &canvas, at.0, at.1);
+                gpu.marker_at = Some(at);
+            }
+        });
+        let picture = &self.picture;
+        let perf_level = self.display.perf;
+        let frame_graph = self.display.frame_graph;
+        if self.toast.as_ref().is_some_and(|(_, at)| at.elapsed() >= std::time::Duration::from_secs(3)) {
+            self.toast = None;
+        }
+        let toast = self.toast.as_ref().map(|(m, _)| m.as_str());
+        let perf_stats = self.timing.stats.clone();
+        let samples: Vec<f32> = if frame_graph {
+            self.timing.recent(crate::timing::GRAPH_SAMPLES).collect()
+        } else {
+            Vec::new()
+        };
+        let ui_shown = self.ui_shown;
+        let diff_shown = self.diff_shown;
+        let browser_shown = self.browser_shown;
+        let dbg = &self.debug;
+        self.timing.time(Part::Show, || {
+            let mut enc = gpu.rt.device
+                .create_command_encoder(&Default::default());
+            if let Some(pic) = picture {
+                if pic.width() == gpu.config.width && pic.height() == gpu.config.height {
+                    gpu.blit.draw(&gpu.rt.device, &mut enc, pic, &view);
+                }
+            }
+            if marker.is_some() {
+                let size = (gpu.config.width, gpu.config.height);
+                gpu.marker_ui.draw(&gpu.rt.queue, &mut enc, &view, size, 0.0);
+            }
+            {
+                let size = (gpu.config.width, gpu.config.height);
+                gpu.perf.draw(
+                    &gpu.rt.device,
+                    &gpu.rt.queue,
+                    &mut enc,
+                    &view,
+                    size,
+                    perf_level,
+                    frame_graph,
+                    &perf_stats,
+                    &samples,
+                    toast,
+                );
+            }
+            if diff_shown {
+                let size = (gpu.config.width, gpu.config.height);
+                gpu.diff_ui.draw(&gpu.rt.queue, &mut enc, &view, size, 0.0);
+            }
+            if browser_shown {
+                let size = (gpu.config.width, gpu.config.height);
+                gpu.browser_ui.draw(&gpu.rt.queue, &mut enc, &view, size, 0.45);
+            }
+            match ui_shown {
+                UiShown::Panel(..) => {
+                    let size = (gpu.config.width, gpu.config.height);
+                    gpu.ui.draw(&gpu.rt.queue, &mut enc, &view, size, 0.55);
+                }
+                UiShown::Strip(..) => {
+                    let size = (gpu.config.width, gpu.config.height);
+                    gpu.ui.draw(&gpu.rt.queue, &mut enc, &view, size, 0.0);
+                }
+                UiShown::Nothing => {}
+            }
+            dbg.draw(&gpu.rt.queue, &mut enc, &view, (gpu.config.width, gpu.config.height));
+            gpu.rt.queue.submit([enc.finish()]);
+            gpu.rt.queue.present(frame);
+        });
+        self.frames += 1;
+    }
+}
+
+/// Mouse look since the latest game frame, in radians (yaw positive turns
+/// right, pitch positive tilts up), for the renderer to turn the view by
+/// between game frames. Zero while locked on, in menus or with the mouse
+/// free.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct LookDelta {
+    pub yaw: f32,
+    pub pitch: f32,
+}
+
+impl ApplicationHandler for Game {
+    fn resumed(&mut self, el: &ActiveEventLoop) {
+        if self.gpu.is_none() {
+            if let Err(e) = self.init_gpu(el) {
+                eprintln!("reforged: {e}");
+                el.exit();
+            }
+            self.last = Instant::now();
+        }
+    }
+
+    fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        match event {
+            WindowEvent::CloseRequested => el.exit(),
+            WindowEvent::Resized(size) => {
+                if let Some(gpu) = self.gpu.as_mut() {
+                    gpu.config.width = size.width.max(1);
+                    gpu.config.height = size.height.max(1);
+                    gpu.surface.configure(&gpu.rt.device, &gpu.config);
+                    let out = Some((gpu.config.width, gpu.config.height));
+                    gpu.set(move |r| r.set_output(out));
+                    self.picture = None;
+                    // An automatic shape follows the window.
+                    self.push_shape();
+                }
+            }
+            WindowEvent::KeyboardInput {
+                event:
+                    KeyEvent {
+                        physical_key: PhysicalKey::Code(code),
+                        state,
+                        repeat,
+                        ..
+                    },
+                ..
+            } => {
+                let pressed = state == ElementState::Pressed;
+                if !self.settings.open {
+                    let was_open = self.debug.open;
+                    if self.debug.key(code, pressed, repeat) {
+                        if self.debug.open && !was_open {
+                            self.set_capture(false);
+                        }
+                        return;
+                    }
+                }
+                let pc_key = matches!(code, KeyCode::F7 | KeyCode::F8 | KeyCode::F9 | KeyCode::F11 | crate::bugreport::KEY);
+                if self.settings.open && !pc_key {
+                    if pressed && self.device.is_some() {
+                        self.device = None;
+                        self.settings.refresh();
+                    }
+                    let mut ctx =
+                        Ctx { display: &mut self.display, controls: &mut self.controls, pad: &mut self.gamepads.opts, device: self.device };
+                    let fx = self.settings.key(code, pressed, repeat, &mut ctx);
+                    self.apply_settings(fx);
+                    return;
+                }
+                if pc_key {
+                    self.settings.refresh();
+                }
+                match code {
+                    OPEN_KEY if pressed && !repeat => {
+                        let embedded = self.menus.options_active(self.ticks) || self.menus.pause_active(self.ticks);
+                        self.open_settings(embedded, 0);
+                    }
+                    OPEN_KEY => {}
+                    // Esc is Start: it pauses and skips cutscenes. The
+                    // pause menu frees the mouse; Alt+F4 quits.
+                    KeyCode::Escape if repeat => {}
+                    KeyCode::F9 if pressed && !repeat => {
+                        self.widescreen = !self.widescreen;
+                        self.display.widescreen = self.widescreen;
+                        self.display.save();
+                        self.push_shape();
+                        println!(
+                            "reforged: {}",
+                            if self.widescreen {
+                                format!("widescreen {}", self.display.aspect.name())
+                            } else {
+                                "4:3".into()
+                            }
+                        );
+                    }
+                    crate::bugreport::KEY if pressed && !repeat => self.bug_report(),
+                    crate::bugreport::KEY => {}
+                    KeyCode::F5 if pressed && !repeat => self.quick_save(),
+                    KeyCode::F6 if pressed && !repeat => self.quick_load(),
+                    KeyCode::F5 | KeyCode::F6 => {}
+                    KeyCode::F8 if pressed && !repeat => {
+                        self.display.crisp_text = !self.display.crisp_text;
+                        self.display.save();
+                        if let Some(gpu) = self.gpu.as_mut() {
+                            let crisp = self.display.crisp_text;
+                gpu.set(move |r| r.set_crisp_text(crisp));
+                        }
+                        println!(
+                            "reforged: {} text",
+                            if self.display.crisp_text { "crisp" } else { "original" }
+                        );
+                    }
+                    KeyCode::F7 if pressed && !repeat => {
+                        self.display.perf = self.display.perf.next();
+                        self.display.save();
+                        println!("reforged: performance overlay {}", self.display.perf.name());
+                    }
+                    KeyCode::F11 if pressed && !repeat => {
+                        self.display.mode = self.display.mode.next();
+                        self.display.save();
+                        if let Some(gpu) = &self.gpu {
+                            self.display.apply(&gpu.window);
+                        }
+                        println!("reforged: {}", self.display.mode.name());
+                    }
+                    _ if pressed => self.controls.press(Input::Key(code)),
+                    _ => self.controls.release(Input::Key(code)),
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                let pressed = state == ElementState::Pressed;
+                if self.settings.open {
+                    if pressed && self.device.is_some() {
+                        self.device = None;
+                        self.settings.refresh();
+                    }
+                    let mut ctx =
+                        Ctx { display: &mut self.display, controls: &mut self.controls, pad: &mut self.gamepads.opts, device: self.device };
+                    let fx = self.settings.mouse_button(button, pressed, &mut ctx);
+                    self.apply_settings(fx);
+                    return;
+                }
+                if pressed && button == MouseButton::Left && self.debug.open {
+                    if let Some(gpu) = &self.gpu {
+                        let r = gpu.settings.picture_rect(gpu.config.width, gpu.config.height);
+                        if self.debug.click(r) {
+                            return;
+                        }
+                    }
+                }
+                if pressed && button == MouseButton::Left && !self.controls.captured {
+                    if let Some(t) = self.settings.strip_hovered() {
+                        self.open_settings(true, t);
+                        return;
+                    }
+                }
+                // In a menu the pointer stays free: a left click picks the
+                // item under it.
+                if !self.controls.captured && self.menus.active(self.ticks) {
+                    if pressed && button == MouseButton::Left {
+                        self.menus.click();
+                        return;
+                    }
+                    if button == MouseButton::Left {
+                        return;
+                    }
+                }
+                // The click that captures the mouse is not passed to the game.
+                if pressed && !self.controls.captured {
+                    self.set_capture(true);
+                    return;
+                }
+                if pressed {
+                    self.controls.press(Input::Mouse(button));
+                } else {
+                    self.controls.release(Input::Mouse(button));
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.debug.mouse_moved(position.x as f32, position.y as f32);
+                let mut ctx = Ctx { display: &mut self.display, controls: &mut self.controls, pad: &mut self.gamepads.opts, device: self.device };
+                let fx = self.settings.cursor(Some((position.x as f32, position.y as f32)), &mut ctx);
+                self.apply_settings(fx);
+                if let Some(gpu) = &self.gpu {
+                    let [x, y, w, h] = gpu
+                        .settings
+                        .menu_rect(gpu.config.width, gpu.config.height);
+                    let p = ((position.x as f32 - x) / w, (position.y as f32 - y) / h);
+                    self.menus.moved_to(Some(p));
+                }
+            }
+            WindowEvent::CursorLeft { .. } => {
+                let mut ctx = Ctx { display: &mut self.display, controls: &mut self.controls, pad: &mut self.gamepads.opts, device: self.device };
+                self.settings.cursor(None, &mut ctx);
+                self.menus.moved_to(None);
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let y = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y,
+                    MouseScrollDelta::PixelDelta(p) => p.y as f32,
+                };
+                if self.settings.open {
+                    let mut ctx =
+                        Ctx { display: &mut self.display, controls: &mut self.controls, pad: &mut self.gamepads.opts, device: self.device };
+                    self.settings.wheel(y, &mut ctx);
+                    return;
+                }
+                self.controls.wheel(y);
+            }
+            WindowEvent::Focused(false) => {
+                self.set_capture(false);
+                self.controls.clear();
+            }
+            WindowEvent::RedrawRequested => self.redraw(),
+            _ => {}
+        }
+    }
+
+    fn device_event(&mut self, _el: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
+        if let DeviceEvent::MouseMotion { delta } = event {
+            self.controls.mouse_motion(delta.0, delta.1);
+        }
+    }
+
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        let Some(gpu) = &self.gpu else { return };
+        // The frame cap: sleep (still taking input) until close to the
+        // next frame's time; the pacer spins the last stretch.
+        match self.pacer.ready(self.display.fps_cap) {
+            Err(at) => el.set_control_flow(ControlFlow::WaitUntil(at)),
+            Ok(()) => {
+                el.set_control_flow(ControlFlow::Poll);
+                gpu.window.request_redraw();
+            }
+        }
+    }
+}
+
+/// The swap chain's present mode for a VSync choice, from what the surface
+/// offers (`Fifo` is always there).
+fn present_mode(v: crate::display::VSync, offered: &[wgpu::PresentMode]) -> wgpu::PresentMode {
+    use crate::display::VSync;
+    use wgpu::PresentMode as P;
+    let first = |want: &[P]| want.iter().copied().find(|m| offered.contains(m)).unwrap_or(P::Fifo);
+    match v {
+        VSync::Off => first(&[P::Immediate, P::Mailbox]),
+        VSync::On => P::Fifo,
+        VSync::Fast => first(&[P::Mailbox]),
+    }
+}
