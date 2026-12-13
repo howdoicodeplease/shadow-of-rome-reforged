@@ -147,6 +147,50 @@ pub fn copy_image_to_buffer(ctx: &Context, cb: vk::CommandBuffer, image: &Image,
     unsafe { ctx.device.cmd_copy_image_to_buffer(cb, image.raw, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, dst.raw, &r) };
 }
 
+/// Copies the shared area of `src` into `dst` (both in `COPY_SRC` /
+/// `COPY_DST`; formats should match). Mip 0 only.
+pub fn copy_image(ctx: &Context, cb: vk::CommandBuffer, src: &Image, dst: &Image) {
+    let extent = vk::Extent3D {
+        width: src.extent.width.min(dst.extent.width),
+        height: src.extent.height.min(dst.extent.height),
+        depth: 1,
+    };
+    let region = [vk::ImageCopy::default()
+        .src_subresource(image_subresource(src))
+        .dst_subresource(image_subresource(dst))
+        .extent(extent)];
+    // SAFETY: `cb` is recording; both images are live and in the named
+    // layouts.
+    unsafe {
+        ctx.device.cmd_copy_image(
+            cb,
+            src.raw,
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            dst.raw,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            &region,
+        )
+    };
+}
+
+/// Copies `size` bytes between buffers (buffers have no layout; the caller
+/// puts the writes before the later reads).
+pub fn copy_buffer(ctx: &Context, cb: vk::CommandBuffer, src: &Buffer, dst: &Buffer, size: u64) {
+    let n = size.min(src.size).min(dst.size);
+    let region = [vk::BufferCopy::default().size(n)];
+    // SAFETY: `cb` is recording; both buffers are live.
+    unsafe { ctx.device.cmd_copy_buffer(cb, src.raw, dst.raw, &region) };
+}
+
+fn image_subresource(image: &Image) -> vk::ImageSubresourceLayers {
+    vk::ImageSubresourceLayers {
+        aspect_mask: image.aspect(),
+        mip_level: 0,
+        base_array_layer: 0,
+        layer_count: 1,
+    }
+}
+
 fn buffer_image_region(image: &Image) -> vk::BufferImageCopy {
     vk::BufferImageCopy::default()
         .image_subresource(vk::ImageSubresourceLayers {

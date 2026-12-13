@@ -158,6 +158,41 @@ pub fn copy_image_to_buffer(_ctx: &Context, cl: &CommandList, image: &Image, dst
     unsafe { cl.CopyTextureRegion(&buf, 0, 0, 0, &tex, None) };
 }
 
+/// Copies the shared area of `src` into `dst` (both in `COPY_SRC` /
+/// `COPY_DST`; formats should match). Mip 0 only.
+pub fn copy_image(_ctx: &Context, cl: &CommandList, src: &Image, dst: &Image) {
+    let src_loc = D3D12_TEXTURE_COPY_LOCATION {
+        // SAFETY: borrowed COM pointer, as in `transition_raw`.
+        pResource: unsafe { std::mem::transmute_copy(&src.raw) },
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+    };
+    let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
+        // SAFETY: as above.
+        pResource: unsafe { std::mem::transmute_copy(&dst.raw) },
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+    };
+    let region = D3D12_BOX {
+        left: 0,
+        top: 0,
+        front: 0,
+        right: src.extent.width.min(dst.extent.width) as u32,
+        bottom: src.extent.height.min(dst.extent.height) as u32,
+        back: 1,
+    };
+    // SAFETY: recording; both resources live and in the copy states.
+    unsafe { cl.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, Some(&region)) };
+}
+
+/// Copies `size` bytes between buffers (the caller puts the writes before
+/// the later reads).
+pub fn copy_buffer(_ctx: &Context, cl: &CommandList, src: &Buffer, dst: &Buffer, size: u64) {
+    let n = size.min(src.size).min(dst.size);
+    // SAFETY: recording; both buffers live.
+    unsafe { cl.CopyBufferRegion(&dst.raw, 0, &src.raw, 0, n) };
+}
+
 /// Removes the row padding of a read-back image: tightly packed rows.
 pub fn unpad(image: &Image, data: &[u8]) -> Vec<u8> {
     let pitch = row_pitch(image) as usize;
