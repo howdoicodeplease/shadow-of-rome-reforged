@@ -185,7 +185,38 @@ struct Pass {
     draws: Vec<Draw>,
 }
 
+/// One draw for [`VkNative::encode_gs_native`]: like [`crate::gs::GsDraw`]
+/// but with raw Vulkan image views, for a renderer that owns its targets.
+pub struct GsDrawVk {
+    pub pipe: GsPipe,
+    pub uniform_offset: u32,
+    /// Colour, palette, depth source, destination copy.
+    pub views: [vk::ImageView; 4],
+    pub first: u32,
+    pub count: u32,
+    pub scissor: [u32; 4],
+    pub blend_constant: f32,
+}
+
+/// A run of native GS draws into one colour target (and depth buffer).
+pub struct GsPassVk {
+    pub color: vk::ImageView,
+    pub size: [u32; 2],
+    pub depth: Option<vk::ImageView>,
+    pub draws: Vec<GsDrawVk>,
+}
+
+/// One native GS flush (no wgpu handles anywhere).
+pub struct GsBatchVk<'a> {
+    pub id: u64,
+    pub uniforms: &'a [u8],
+    pub uniform_size: u64,
+    pub vertices: &'a [u8],
+    pub passes: Vec<GsPassVk>,
+}
+
 impl VkNative {
+
     /// Makes the GS shaders and layouts; false when they cannot be made
     /// (the caller keeps the GS path on wgpu).
     pub fn gs_ready(&mut self) -> bool {
@@ -389,5 +420,168 @@ impl VkNative {
         self.prep.stats.gs_draws += stats.0;
         self.prep.stats.gs_passes += stats.1;
         Some(cb)
+    }
+
+    /// Records a native GS batch into `cb`. The caller owns the targets and
+    /// their images: colour must be in `COLOR_ATTACHMENT_OPTIMAL`, depth in
+    /// `DEPTH_ATTACHMENT_OPTIMAL`, and every sampled view in
+    /// `SHADER_READ_ONLY_OPTIMAL` (depth sources in
+    /// `DEPTH_STENCIL_READ_ONLY_OPTIMAL`) before the call. Returns false
+    /// when the GS shaders could not be made.
+    pub fn encode_gs_native(&mut self, batch: &GsBatchVk<'_>, cb: vk::CommandBuffer) -> bool {
+        let ctx = self.ctx.clone();
+        if self.gs.is_none() && GsState::new(&ctx).is_err() {
+            return false;
+        }
+        let mut tex_sets: HashMap<[vk::ImageView; 4], vk::DescriptorSet> = HashMap::new();
+        let mut new_sets: Vec<(vk::DescriptorSet, [vk::ImageView; 4])> = Vec::new();
+        let mut passes = Vec::with_capacity(batch.passes.len());
+        for gp in &batch.passes {
+            let mut draws = Vec::with_capacity(gp.draws.len());
+            for d in &gp.draws {
+                if !self.gs.as_mut().expect("made above").pipeline(d.pipe) {
+                    continue;
+                }
+                let tex = match tex_sets.get(&d.views) {
+                    Some(&s) => s,
+                    None => {
+                        let s = self.alloc_set(Kind3::GsTex);
+                        tex_sets.insert(d.views, s);
+                        new_sets.push((s, d.views));
+                        s
+                    }
+                };
+                draws.push(Draw {
+                    pipe: d.pipe,
+                    tex,
+                    offset: d.uniform_offset,
+                    first: d.first,
+                    count: d.count,
+                    scissor: d.scissor,
+                    constant: d.blend_constant,
+                });
+            }
+            passes.push(Pass { color: gp.color, depth: gp.depth, size: gp.size, draws });
+        }
+        let (uset, ub, vb) = match self.gs_data {
+            Some((id, slot, set, ub, vb)) if id == batch.id && slot == self.cur => (set, ub, vb),
+            _ => {
+                let uset = self.alloc_set(Kind3::GsUniform);
+                let arena = &mut self.slots[self.cur].arena;
+                let ub = arena.alloc(&ctx, batch.uniforms);
+                let vb = arena.alloc(&ctx, if batch.vertices.is_empty() { &[0u8; 16] } else { batch.vertices });
+                self.gs_data = None;
+                (uset, ub, vb)
+            }
+        };
+        let fresh = self.gs_data.is_none();
+        self.gs_data = Some((batch.id, self.cur, uset, ub, vb));
+        {
+            let gs = self.gs.as_ref().expect("made above");
+            let binfo = [vk::DescriptorBufferInfo { buffer: ub.0, offset: ub.1, range: batch.uniform_size }];
+            let img = |v: vk::ImageView, depth: bool| {
+                [vk::DescriptorImageInfo {
+                    sampler: vk::Sampler::null(),
+                    image_view: v,
+                    image_layout: if depth {
+                        vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                    } else {
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                    },
+                }]
+            };
+            let smp = |s: vk::Sampler| [vk::DescriptorImageInfo { sampler: s, image_view: vk::ImageView::null(), image_layout: vk::ImageLayout::UNDEFINED }];
+            let infos: Vec<[[vk::DescriptorImageInfo; 1]; 6]> = new_sets
+                .iter()
+                .map(|(_, v)| [img(v[0], false), img(v[1], false), img(v[2], true), smp(gs.samplers[0]), smp(gs.samplers[1]), img(v[3], false)])
+                .collect();
+            let mut writes = Vec::new();
+            if fresh {
+                writes.push(
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(uset)
+                        .dst_binding(0)
+                        .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC)
+                        .buffer_info(&binfo),
+                );
+            }
+            for ((set, _), info) in new_sets.iter().zip(&infos) {
+                for (b, i) in info.iter().enumerate() {
+                    let kind = if b == 3 || b == 4 { vk::DescriptorType::SAMPLER } else { vk::DescriptorType::SAMPLED_IMAGE };
+                    writes.push(vk::WriteDescriptorSet::default().dst_set(*set).dst_binding(b as u32).descriptor_type(kind).image_info(i));
+                }
+            }
+            // SAFETY: sets from this slot's pools, not in use by the GPU;
+            // infos live through the call.
+            unsafe { ctx.device.update_descriptor_sets(&writes, &[]) };
+        }
+        let uploads = std::mem::take(&mut self.uploads);
+        let pipes = &self.gs.as_ref().expect("made above").pipes;
+        let mut stats = (0u64, 0u64);
+        // SAFETY: `cb` is recording; every handle lives until the caller's
+        // frame fence, and the caller put the images in the layouts above.
+        unsafe {
+            let d = &ctx.device;
+            record_uploads(d, cb, &uploads);
+            for pass in &passes {
+                if pass.draws.is_empty() {
+                    continue;
+                }
+                full_barrier(d, cb);
+                let color = [vk::RenderingAttachmentInfo::default()
+                    .image_view(pass.color)
+                    .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .load_op(vk::AttachmentLoadOp::LOAD)
+                    .store_op(vk::AttachmentStoreOp::STORE)];
+                let depth = pass.depth.map(|v| {
+                    vk::RenderingAttachmentInfo::default()
+                        .image_view(v)
+                        .image_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
+                        .load_op(vk::AttachmentLoadOp::LOAD)
+                        .store_op(vk::AttachmentStoreOp::STORE)
+                });
+                let [w, h] = pass.size;
+                let area = vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: w, height: h } };
+                let mut ri = vk::RenderingInfo::default().render_area(area).layer_count(1).color_attachments(&color);
+                if let Some(z) = depth.as_ref() {
+                    ri = ri.depth_attachment(z);
+                }
+                d.cmd_begin_rendering(cb, &ri);
+                d.cmd_set_viewport(
+                    cb,
+                    0,
+                    &[vk::Viewport { x: 0.0, y: h as f32, width: w as f32, height: -(h as f32), min_depth: 0.0, max_depth: 1.0 }],
+                );
+                d.cmd_bind_vertex_buffers(cb, 0, &[vb.0], &[vb.1]);
+                let mut bound: Option<GsPipe> = None;
+                for dr in &pass.draws {
+                    let Some(p) = pipes.get(&dr.pipe) else { continue };
+                    if bound != Some(dr.pipe) {
+                        p.bind(cb);
+                        bound = Some(dr.pipe);
+                    }
+                    d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, p.layout, 0, &[uset, dr.tex], &[dr.offset]);
+                    let [x, y, sw, sh] = dr.scissor;
+                    d.cmd_set_scissor(cb, 0, &[vk::Rect2D { offset: vk::Offset2D { x: x as i32, y: y as i32 }, extent: vk::Extent2D { width: sw, height: sh } }]);
+                    d.cmd_set_blend_constants(cb, &[dr.constant; 4]);
+                    d.cmd_draw(cb, dr.count, 1, dr.first, 0);
+                    stats.0 += 1;
+                }
+                d.cmd_end_rendering(cb);
+                stats.1 += 1;
+            }
+            full_barrier(d, cb);
+        }
+        let slot = &mut self.slots[self.cur];
+        for u in uploads {
+            match u {
+                super::Upload::Buffer { src, .. } => slot.garbage.buffers.push(src),
+                super::Upload::Image { src, .. } => slot.garbage.buffers.extend(src),
+            }
+        }
+        slot.dirty = true;
+        self.prep.stats.gs_draws += stats.0;
+        self.prep.stats.gs_passes += stats.1;
+        true
     }
 }
