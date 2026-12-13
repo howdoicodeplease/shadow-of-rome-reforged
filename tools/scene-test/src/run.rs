@@ -324,6 +324,10 @@ fn run_inner(scene: &Scene, d: Box<dyn Disc + Send>, disc: &DiscArgs, out: &Path
         }
     }
     let mut r = Renderer::new(settings).map_err(|e| e.to_string())?;
+    // The mods' texture packs (and their material maps), as the game uses them.
+    if let Some(md) = &mods {
+        r.set_texture_replacer(md.texture_replacer());
+    }
     if scene.display.is_some() {
         r.set_output(scene.display);
     }

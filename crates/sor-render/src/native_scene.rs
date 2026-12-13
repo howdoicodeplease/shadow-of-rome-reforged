@@ -521,8 +521,15 @@ impl Renderer {
             let mut d = d.clone();
             p.view(&mut d.camera);
             d.material.depth_write = !p.zmsk;
+            let tex0 = match d.material.texture {
+                Some(TexRef::Gs { tex0, .. }) => Some(tex0),
+                _ => None,
+            };
             if !self.scene.native_texture_for(&mut d.material, ctx, mem, frame, wgpu_too) {
                 continue;
+            }
+            if let Some(tex0) = tex0 {
+                self.rt_pack_maps(tex0, ctx, mem);
             }
             out.draws.push(d);
         }
@@ -573,7 +580,11 @@ impl Renderer {
                     Some(TexRef::Gs { tex0, .. }) => Some(tex0),
                     _ => None,
                 };
-                if self.scene.native_texture_for(m, ctx, mem, frame, wgpu_too) && depth > 0.0 {
+                let drawn = self.scene.native_texture_for(m, ctx, mem, frame, wgpu_too);
+                if let (true, Some(tex0)) = (drawn, tex0) {
+                    self.rt_pack_maps(tex0, ctx, mem);
+                }
+                if drawn && depth > 0.0 {
                     if let Some(tex0) = tex0 {
                         self.parallax_for(m, tex0, ctx, mem, frame, wgpu_too, depth);
                     }
@@ -749,6 +760,9 @@ impl Renderer {
             // Ray tracing sees the plain colour (alpha opaque).
             let plain: Vec<u32> = v.texels.iter().map(|&c| (c & 0x00ff_ffff) | 0x8000_0000).collect();
             Renderer::rt_texture(&mut self.scene, v.id, v.w, v.h, bytemuck::cast_slice(&plain));
+            if let Some(rt) = self.scene.rt.as_mut() {
+                rt.alias_texture_maps(v.id, id);
+            }
         }
         if let Some(r) = self.scene.rhi.as_mut() {
             if !r.has_texture(v.id) {

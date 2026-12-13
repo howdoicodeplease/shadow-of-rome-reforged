@@ -189,6 +189,31 @@ impl Renderer {
     }
 
     /// A texture a native draw used (once per texture while tracing).
+    /// Hands ray tracing a texture's pack maps (`_normal`, `_roughness`,
+    /// `_metal`, `_ao`), looked up once per texture while it is on.
+    pub(crate) fn rt_pack_maps(&mut self, tex0: u64, ctx: &sor_gs::draw::NativeCtx, mem: &sor_gs::LocalMemory) {
+        let Some(rt) = self.scene.rt.as_ref() else { return };
+        let Some(nt) = ctx.texture(tex0) else { return };
+        let t = nt.texture.get(mem);
+        if !rt.wants_maps(t.id) {
+            return;
+        }
+        let id = t.id;
+        let r = self.texture_replacer.as_mut().and_then(|r| r.replace(t));
+        let maps: Vec<sor_native::rt::game::PackMap> = r
+            .as_ref()
+            .map(|r| {
+                r.maps
+                    .iter()
+                    .map(|m| sor_native::rt::game::PackMap { kind: m.kind, width: m.width, height: m.height, texels: &m.texels })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(rt) = self.scene.rt.as_mut() {
+            rt.add_texture_maps(id, &maps);
+        }
+    }
+
     pub(crate) fn rt_texture(
         scene: &mut crate::native_scene::NativeScene,
         id: u64,

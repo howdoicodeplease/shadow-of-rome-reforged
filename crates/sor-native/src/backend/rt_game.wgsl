@@ -21,6 +21,8 @@ struct PreFrame {
     size: vec4<f32>,
     // Eye position (xyz).
     eye: vec4<f32>,
+    // Direction to the key light (xyz), w = 1 when there is one.
+    key_light: vec4<f32>,
 }
 
 struct PreDraw {
@@ -28,25 +30,34 @@ struct PreDraw {
     model: mat4x4<f32>,
     // roughness, metallic, kind (0.5 = character/object, 1 = level), shiny.
     params: vec4<f32>,
+    // Texture-pack maps: slot (-1 none), bits (1 normal, 2 roughness,
+    // 4 metal, 8 ao).
+    maps: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> pf: PreFrame;
 @group(1) @binding(0) var<uniform> pd: PreDraw;
+// Two layers per slot: tangent-space normal (y along +v, as the enhance
+// step writes it), then roughness / metal / ao.
+@group(2) @binding(0) var pack_maps: texture_2d_array<f32>;
+@group(2) @binding(1) var pack_samp: sampler;
 
 struct PreOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) normal: vec3<f32>,
     @location(1) world: vec3<f32>,
+    @location(2) uv: vec2<f32>,
 }
 
 @vertex
-fn vs_pre(@location(0) p: vec3<f32>, @location(1) n: vec3<f32>) -> PreOut {
+fn vs_pre(@location(0) p: vec3<f32>, @location(1) n: vec3<f32>, @location(2) uv: vec2<f32>) -> PreOut {
     let w = (pd.model * vec4<f32>(p, 1.0)).xyz;
     let h = pf.pixel_from_world * vec4<f32>(w, 1.0);
     var o: PreOut;
     o.pos = vec4<f32>(h.x * 2.0 / pf.size.x - h.w, h.w - h.y * 2.0 / pf.size.y, h.z, h.w);
     o.normal = (pd.model * vec4<f32>(n, 0.0)).xyz;
     o.world = w;
+    o.uv = uv;
     return o;
 }
 
@@ -65,9 +76,53 @@ fn fs_pre(i: PreOut) -> PreTargets {
     if dot(n, pf.eye.xyz - i.world) < 0.0 {
         n = -n;
     }
+    // Texture-pack maps. Derivatives first (uniform control flow).
+    let dp1 = dpdx(i.world);
+    let dp2 = dpdy(i.world);
+    let du1 = dpdx(i.uv);
+    let du2 = dpdy(i.uv);
+    var rough = pd.params.x;
+    var metal = pd.params.y;
+    var ao = 1.0;
+    var bump = 1.0;
+    if pd.maps.x >= 0.0 {
+        let layer = i32(pd.maps.x) * 2;
+        let bits = u32(pd.maps.y);
+        if (bits & 1u) != 0u {
+            let t = textureSampleGrad(pack_maps, pack_samp, i.uv, layer, du1, du2).xyz * 2.0 - 1.0;
+            // Tangent frame from screen derivatives (no tangents needed).
+            let dp2perp = cross(dp2, n);
+            let dp1perp = cross(n, dp1);
+            let tt = dp2perp * du1.x + dp1perp * du2.x;
+            let bb = dp2perp * du1.y + dp1perp * du2.y;
+            let m = max(dot(tt, tt), dot(bb, bb));
+            if m > 1e-30 {
+                let k = inverseSqrt(m);
+                let nm = normalize(tt * (k * t.x) + bb * (k * t.y) + n * max(t.z, 0.05));
+                if pf.key_light.w > 0.5 {
+                    // The bumps' own shading against the key light: the
+                    // game's colour was lit with the flat normal.
+                    let l = pf.key_light.xyz;
+                    bump = clamp((0.4 + 0.6 * max(dot(nm, l), 0.0)) / (0.4 + 0.6 * max(dot(n, l), 0.0)), 0.5, 1.5);
+                }
+                n = nm;
+            }
+        }
+        let orm = textureSampleGrad(pack_maps, pack_samp, i.uv, layer + 1, du1, du2);
+        if (bits & 2u) != 0u {
+            rough = orm.r;
+        }
+        if (bits & 4u) != 0u {
+            metal = orm.g;
+        }
+        if (bits & 8u) != 0u {
+            ao = orm.b;
+        }
+    }
     var o: PreTargets;
-    o.normal_rough = vec4<f32>(pbr_oct_encode(n), pd.params.x, pd.params.y);
-    o.info = vec4<f32>(pd.params.z, pd.params.w, 0.0, 1.0);
+    o.normal_rough = vec4<f32>(pbr_oct_encode(n), rough, metal);
+    // z: the pack's ambient occlusion, w: bump shading / 2.
+    o.info = vec4<f32>(pd.params.z, pd.params.w, ao, bump * 0.5);
     return o;
 }
 
@@ -197,7 +252,12 @@ fn fs_comp(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         }
         keep = kept / max(total, 1e-3);
     }
-    var col = base * keep;
+    // Texture-pack maps (1 where a texture has none): bump shading and
+    // half of the pack's ambient occlusion (the picture's colour already
+    // carries some of it).
+    let bump = info.w * 2.0;
+    let pack_ao = mix(1.0, info.z, 0.5);
+    var col = base * keep * bump * pack_ao;
 
     // 2. Bounce light: the traced irradiance against the flat ambient the
     // game assumed, on the ambient share.

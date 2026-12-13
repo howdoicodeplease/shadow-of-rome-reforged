@@ -277,6 +277,7 @@ impl GpuTimes {
 struct PreVertex {
     pos: [f32; 3],
     normal: [f32; 3],
+    uv: [f32; 2],
 }
 
 #[repr(C)]
@@ -285,6 +286,9 @@ struct PreFrame {
     pixel_from_world: Mat4,
     size: [f32; 4],
     eye: [f32; 4],
+    /// Direction to the key light (xyz), w = 1 when there is one: shades
+    /// normal-mapped bumps.
+    key_light: [f32; 4],
 }
 
 #[repr(C)]
@@ -292,7 +296,44 @@ struct PreFrame {
 struct PreDraw {
     model: Mat4,
     params: [f32; 4],
-    _pad: [f32; 44],
+    /// Texture-pack maps: map slot (-1 none), which maps (bits: 1 normal,
+    /// 2 roughness, 4 metal, 8 ao), 0, 0.
+    maps: [f32; 4],
+    _pad: [f32; 40],
+}
+
+/// A material map from a texture pack (`<id>_normal.png` and so on), RGBA8
+/// texels with red in the low byte, as the PNG stores it.
+pub struct PackMap<'a> {
+    /// `normal`, `roughness`, `metal`, `ao` (others are ignored).
+    pub kind: &'a str,
+    pub width: u32,
+    pub height: u32,
+    pub texels: &'a [u32],
+}
+
+/// Side of each map layer; pack maps are resampled to it.
+const MAP_SIZE: u32 = 256;
+/// Most map slots (two array layers each: normal, then roughness/metal/ao).
+const MAP_SLOTS: u32 = 120;
+
+#[derive(Clone, Copy, Debug)]
+struct MapInfo {
+    slot: u32,
+    bits: u32,
+    roughness: f32,
+    metallic: f32,
+}
+
+/// The texture-pack maps the prepass reads, one texture array.
+struct MapStore {
+    by_id: HashMap<u64, Option<MapInfo>>,
+    /// CPU copies of every slot's two layers (re-uploaded when the array grows).
+    layers: Vec<[Vec<u8>; 2]>,
+    texture: wgpu::Texture,
+    bg: wgpu::BindGroup,
+    cap: u32,
+    full_warned: bool,
 }
 
 const PRE_DRAW_STRIDE: u64 = std::mem::size_of::<PreDraw>() as u64;
@@ -394,6 +435,9 @@ pub struct GameRt {
     pre_frame_bg: wgpu::BindGroup,
     pre_draw_buf: wgpu::Buffer,
     pre_draw_bg: wgpu::BindGroup,
+    map_layout: wgpu::BindGroupLayout,
+    map_sampler: wgpu::Sampler,
+    maps: MapStore,
     pre_draw_layout: wgpu::BindGroupLayout,
     model_vbuf: wgpu::Buffer,
     model_ibuf: wgpu::Buffer,
@@ -603,9 +647,40 @@ impl GameRt {
             label: Some("rt pre draw"),
             entries: &[uniform(0, true)],
         });
+        let map_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("rt pre maps"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let map_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("rt pre maps"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+        let maps = MapStore::new(device, &map_layout, &map_sampler, 1);
         let pre_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("rt pre"),
-            bind_group_layouts: &[Some(&frame_layout), Some(&pre_draw_layout)],
+            bind_group_layouts: &[Some(&frame_layout), Some(&pre_draw_layout), Some(&map_layout)],
             immediate_size: 0,
         });
         let pre_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -618,7 +693,7 @@ impl GameRt {
                 buffers: &[Some(wgpu::VertexBufferLayout {
                     array_stride: std::mem::size_of::<PreVertex>() as u64,
                     step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3],
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2],
                 })],
             },
             primitive: wgpu::PrimitiveState {
@@ -727,6 +802,9 @@ impl GameRt {
             pre_frame_bg,
             pre_draw_buf,
             pre_draw_bg,
+            map_layout,
+            map_sampler,
+            maps,
             pre_draw_layout,
             model_vbuf: buffer(device, "rt pre model verts", 1 << 16, wgpu::BufferUsages::VERTEX),
             model_ibuf: buffer(device, "rt pre model indices", 1 << 16, wgpu::BufferUsages::INDEX),
@@ -855,6 +933,35 @@ impl GameRt {
         self.textures.contains_key(&id)
     }
 
+    /// True when texture `id`'s pack maps have not been looked for yet
+    /// (and ray tracing is on): call [`Self::add_texture_maps`] once.
+    pub fn wants_maps(&self, id: u64) -> bool {
+        self.enabled() && !self.maps.by_id.contains_key(&id)
+    }
+
+    /// A texture pack's material maps for texture `id` (empty: none). The
+    /// prepass then takes normals, roughness, metalness and ambient
+    /// occlusion per pixel from them.
+    pub fn add_texture_maps(&mut self, id: u64, maps: &[PackMap]) {
+        if self.maps.by_id.contains_key(&id) {
+            return;
+        }
+        let info = self.maps.add(&self.device, &self.queue, &self.map_layout, &self.map_sampler, maps);
+        if info.is_some() && std::env::var_os("SOR_RENDER_STATS").is_some() {
+            let kinds: Vec<&str> = maps.iter().map(|m| m.kind).collect();
+            eprintln!("ray tracing: texture {id:016x} uses pack maps {}", kinds.join(", "));
+        }
+        self.maps.by_id.insert(id, info);
+    }
+
+    /// Texture `variant` (a copy the renderer made of `original`, e.g. the
+    /// parallax one) uses `original`'s pack maps.
+    pub fn alias_texture_maps(&mut self, variant: u64, original: u64) {
+        if let Some(&info) = self.maps.by_id.get(&original) {
+            self.maps.by_id.insert(variant, info);
+        }
+    }
+
     /// Collects a drawn item (only while enabled). Cameras must already
     /// carry the renderer's view changes and `XYOFFSET`.
     pub fn add_models(&mut self, set: &ModelSet) {
@@ -889,6 +996,16 @@ impl GameRt {
             roughness: info.map_or(0.8, |t| t.roughness),
             ..PbrMaterial::default()
         };
+        // A texture pack's maps: their averages for the traced hits (the
+        // prepass reads them per pixel).
+        if let Some(Some(mi)) = self.maps.by_id.get(&id) {
+            if mi.bits & 2 != 0 {
+                m.roughness = mi.roughness;
+            }
+            if mi.bits & 4 != 0 {
+                m.metallic = mi.metallic;
+            }
+        }
         if shiny {
             m.roughness = m.roughness.min(0.3);
             m.metallic = 0.85;
@@ -976,7 +1093,7 @@ impl GameRt {
                     // Baked light: 0x80 = 1.0 on the PS2.
                     let c = |x: u8| ((x as u32 * 2).min(255)) as u8;
                     verts.push(RtVertex::new(v.pos, n, uv, [c(v.rgbf[0]), c(v.rgbf[1]), c(v.rgbf[2]), 255]));
-                    pre.push(PreVertex { pos: v.pos, normal: n });
+                    pre.push(PreVertex { pos: v.pos, normal: n, uv });
                     for k in 0..3 {
                         lo[k] = lo[k].min(v.pos[k]);
                         hi[k] = hi[k].max(v.pos[k]);
@@ -1190,7 +1307,8 @@ impl GameRt {
                             draws.push(PreDraw {
                                 model: identity,
                                 params: [rough, metal, KIND_MODEL, is_shiny as u32 as f32],
-                                _pad: [0.0; 44],
+                                maps: self.maps.params(tex),
+                                _pad: [0.0; 40],
                             });
                         }
                         st.model_draws += 1;
@@ -1264,7 +1382,8 @@ impl GameRt {
                             draws.push(PreDraw {
                                 model,
                                 params: [rough, metal, KIND_LEVEL, 0.0],
-                                _pad: [0.0; 44],
+                                maps: self.maps.params(tex),
+                                _pad: [0.0; 40],
                             });
                             st.triangles += count as u64 / 3;
                         }
@@ -1285,6 +1404,10 @@ impl GameRt {
                 pixel_from_world: pfw,
                 size: [size[0] as f32, size[1] as f32, 0.0, 0.0],
                 eye: [eye[0], eye[1], eye[2], 1.0],
+                key_light: match lights.first().map(|l| l.kind) {
+                    Some(RtLightKind::Directional { to_light, .. }) => [to_light[0], to_light[1], to_light[2], 1.0],
+                    _ => [0.0; 4],
+                },
             }),
         );
         let need = draws.len() as u64 * PRE_DRAW_STRIDE;
@@ -1364,6 +1487,7 @@ impl GameRt {
             });
             pass.set_pipeline(&self.pre_pipeline);
             pass.set_bind_group(0, &self.pre_frame_bg, &[]);
+            pass.set_bind_group(2, &self.maps.bg, &[]);
             for &(slot, key, g) in &stage_calls {
                 let geo = &self.stages[&key];
                 let grp = &geo.groups[g];
@@ -1573,6 +1697,117 @@ fn tri_report(pos: &dyn Fn(u32) -> [f32; 3], indices: &[u32], long: f32) -> Stri
     format!("{} tris, box {:?}..{:?}, max edge {max_edge:.0}, {n_long} over {long}, {degenerate} degenerate, {bad} non-finite", indices.len() / 3, lo, hi)
 }
 
+impl MapStore {
+    fn new(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, sampler: &wgpu::Sampler, cap: u32) -> Self {
+        let (texture, bg) = Self::make(device, layout, sampler, cap);
+        MapStore { by_id: HashMap::new(), layers: Vec::new(), texture, bg, cap, full_warned: false }
+    }
+
+    fn make(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, sampler: &wgpu::Sampler, cap: u32) -> (wgpu::Texture, wgpu::BindGroup) {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("rt pack maps"),
+            size: wgpu::Extent3d { width: MAP_SIZE, height: MAP_SIZE, depth_or_array_layers: cap * 2 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2Array),
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("rt pack maps"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
+            ],
+        });
+        (texture, bg)
+    }
+
+    fn upload(&self, queue: &wgpu::Queue, layer: u32, data: &[u8]) {
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x: 0, y: 0, z: layer },
+                aspect: wgpu::TextureAspect::All,
+            },
+            data,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(MAP_SIZE * 4), rows_per_image: Some(MAP_SIZE) },
+            wgpu::Extent3d { width: MAP_SIZE, height: MAP_SIZE, depth_or_array_layers: 1 },
+        );
+    }
+
+    /// Resamples `maps` into a new slot; None when there is nothing usable
+    /// (or no room).
+    fn add(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, layout: &wgpu::BindGroupLayout, sampler: &wgpu::Sampler, maps: &[PackMap]) -> Option<MapInfo> {
+        let find = |k: &str| maps.iter().find(|m| m.kind == k && m.width > 0 && m.height > 0 && m.texels.len() >= (m.width * m.height) as usize);
+        let (normal, rough, metal, ao) = (find("normal"), find("roughness"), find("metal"), find("ao"));
+        let bits = normal.is_some() as u32 | (rough.is_some() as u32) << 1 | (metal.is_some() as u32) << 2 | (ao.is_some() as u32) << 3;
+        if bits == 0 {
+            return None;
+        }
+        let slot = self.layers.len() as u32;
+        if slot >= MAP_SLOTS {
+            if !self.full_warned {
+                eprintln!("ray tracing: more than {MAP_SLOTS} textures with pack maps; the rest use their colour only");
+                self.full_warned = true;
+            }
+            return None;
+        }
+        let n = (MAP_SIZE * MAP_SIZE) as usize;
+        // Red channel at a resampled texel (nearest; maps are smooth).
+        let at = |m: &PackMap, i: usize| -> u32 {
+            let (x, y) = ((i as u32 % MAP_SIZE) as u64, (i as u32 / MAP_SIZE) as u64);
+            let sx = (x * m.width as u64 / MAP_SIZE as u64) as u32;
+            let sy = (y * m.height as u64 / MAP_SIZE as u64) as u32;
+            m.texels[(sy * m.width + sx) as usize]
+        };
+        let mut a = vec![0u8; n * 4];
+        let mut b = vec![0u8; n * 4];
+        let (mut rs, mut ms) = (0u64, 0u64);
+        for i in 0..n {
+            let nt = normal.map_or(0x00ff_8080, |m| at(m, i));
+            a[i * 4..i * 4 + 4].copy_from_slice(&[nt as u8, (nt >> 8) as u8, (nt >> 16) as u8, 255]);
+            let r = rough.map_or(204, |m| at(m, i) as u8);
+            let me = metal.map_or(0, |m| at(m, i) as u8);
+            let o = ao.map_or(255, |m| at(m, i) as u8);
+            rs += r as u64;
+            ms += me as u64;
+            b[i * 4..i * 4 + 4].copy_from_slice(&[r, me, o, 255]);
+        }
+        if slot >= self.cap {
+            let cap = (self.cap * 2).max(8).min(MAP_SLOTS);
+            let (t, bg) = Self::make(device, layout, sampler, cap);
+            self.texture = t;
+            self.bg = bg;
+            self.cap = cap;
+            for (k, [la, lb]) in self.layers.iter().enumerate() {
+                self.upload(queue, k as u32 * 2, la);
+                self.upload(queue, k as u32 * 2 + 1, lb);
+            }
+        }
+        self.upload(queue, slot * 2, &a);
+        self.upload(queue, slot * 2 + 1, &b);
+        self.layers.push([a, b]);
+        Some(MapInfo { slot, bits, roughness: rs as f32 / (n as f32 * 255.0), metallic: ms as f32 / (n as f32 * 255.0) })
+    }
+
+    /// `PreDraw.maps` for a draw with texture `tex`.
+    fn params(&self, tex: Option<u64>) -> [f32; 4] {
+        match tex.and_then(|t| self.by_id.get(&t).copied().flatten()) {
+            Some(mi) => [mi.slot as f32, mi.bits as f32, 0.0, 0.0],
+            None => [-1.0, 0.0, 0.0, 0.0],
+        }
+    }
+}
+
 fn skin_model(d: &ModelDraw, geo: &ModelGeo) -> (Vec<RtVertex>, Vec<PreVertex>) {
     let mut rv = Vec::with_capacity(geo.mesh.vertices.len());
     let mut pv = Vec::with_capacity(geo.mesh.vertices.len());
@@ -1588,6 +1823,7 @@ fn skin_model(d: &ModelDraw, geo: &ModelGeo) -> (Vec<RtVertex>, Vec<PreVertex>) 
         pv.push(PreVertex {
             pos: [p[0], p[1], p[2]],
             normal: n,
+            uv,
         });
     }
     (rv, pv)
