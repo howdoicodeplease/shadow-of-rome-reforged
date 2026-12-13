@@ -130,8 +130,7 @@ tracking) because every pass needs them. Do not delete wgpu types from
 - Next: native target/texture types in `sor-render` (colour targets, depth,
   decoded GS textures) and the first native present pass.
 
-The branch `rhi-native` in
-`C:\Users\user\.local\share\opencode\worktree\ca0097\native-rhi` is an
-earlier copy of the same commits and can be removed; `main` is the working
-path.
+The branch `rhi-native` (created in a temporary worktree) was merged into
+`main` and the worktree was removed; `main` at `E:\shadow of rome recomp`
+is the single working path.
 
