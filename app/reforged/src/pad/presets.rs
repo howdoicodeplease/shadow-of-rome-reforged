@@ -4,8 +4,10 @@
 //!
 //! What the PS2 buttons do in the game (see `input::ACTION_LABELS`):
 //! Cross main weapon, Square sub-weapon, Triangle throw, Circle search /
-//! pick up, L1 guard, R1 lock-on, L2 crouch, R3 centre camera, Select map,
-//! d-pad up / left / right drop helmet / sub-weapon / main weapon.
+//! pick up, L1 guard, R1 lock-on, L2 crouch, R2 first-person view (toggles
+//! `mCamera_fps_mode`), L3 nothing, R3 centre camera, Select map, d-pad up /
+//! left / right drop helmet / sub-weapon / main weapon, d-pad up / down
+//! also look up / down while peeking (pl10 peep).
 
 use gilrs::Button;
 
@@ -16,10 +18,12 @@ use crate::input::{Controls, Input};
 pub enum Preset {
     /// The PS2 layout, button for button.
     Original,
-    /// Modernised: guard on the left trigger, lock-on on the left bumper,
-    /// crouch on the left stick click.
+    /// Modern: attacks on the right trigger and bumper, guard on the left
+    /// trigger, lock-on on the right stick click (toggle), map on Menu,
+    /// pause on View, crouch on B.
     Remastered,
-    /// Both attacks on the right shoulder so the thumbs stay on the sticks.
+    /// As Modern, with crouch on the left stick click so the thumbs stay
+    /// on the sticks.
     Claw,
     /// For first-person play: attack on the right trigger, lock-on (aim)
     /// on the left trigger.
@@ -34,7 +38,7 @@ impl Preset {
     pub fn label(self) -> &'static str {
         match self {
             Preset::Original => "Original",
-            Preset::Remastered => "Remastered",
+            Preset::Remastered => "Modern",
             Preset::Claw => "Claw grip",
             Preset::Fps => "FPS-style",
             Preset::Custom => "Custom",
@@ -46,11 +50,11 @@ impl Preset {
     pub fn help(self, keyboard: bool) -> &'static str {
         match (self, keyboard) {
             (Preset::Original, false) => "The exact PS2 layout.",
-            (Preset::Remastered, false) => "Guard on the left trigger, lock-on on the left bumper, crouch on the left stick click.",
-            (Preset::Claw, false) => "Main and sub-weapon attacks on the right bumper and trigger, so your thumbs never leave the sticks.",
+            (Preset::Remastered, false) => "Main attack on the right trigger, sub-weapon on the right bumper, guard on the left trigger, lock-on on the right stick click, map on Menu, pause on View.",
+            (Preset::Claw, false) => "As Modern, with crouch on the left stick click so your thumbs never leave the sticks.",
             (Preset::Fps, false) => "For first-person play: attack on the right trigger, lock-on on the left trigger.",
             (Preset::Original, true) => "The PS2 buttons on the keys: face buttons on I J K L, camera on the arrow keys.",
-            (Preset::Remastered, true) => "Modern defaults: WASD and the mouse, combat on the mouse buttons.",
+            (Preset::Remastered, true) => "WASD and the mouse: left click main attack, right click sub-weapon, Space throws.",
             (Preset::Claw, true) => "Not used for keyboard and mouse: same as Remastered.",
             (Preset::Fps, true) => "WASD and mouse look in the usual shooter layout.",
             (Preset::Custom, _) => "Your own bindings.",
@@ -68,20 +72,23 @@ impl Preset {
         };
         match self {
             Preset::Original => {}
-            Preset::Remastered => {
+            Preset::Remastered | Preset::Claw => {
+                set(&mut m, "pad_cross", RightTrigger2); // main attack
+                set(&mut m, "pad_square", RightTrigger); // sub attack
                 set(&mut m, "pad_l1", LeftTrigger2); // guard
-                set(&mut m, "pad_r1", LeftTrigger); // lock-on
-                set(&mut m, "pad_l2", LeftThumb); // crouch
-                set(&mut m, "pad_r2", RightTrigger);
-                set(&mut m, "pad_l3", RightTrigger2);
-            }
-            Preset::Claw => {
-                set(&mut m, "pad_cross", RightTrigger); // main attack
-                set(&mut m, "pad_square", RightTrigger2); // sub attack
-                set(&mut m, "pad_r1", LeftTrigger2); // lock-on
-                set(&mut m, "pad_l2", LeftThumb); // crouch
-                set(&mut m, "pad_l3", South);
-                set(&mut m, "pad_r2", West);
+                set(&mut m, "pad_r1", RightThumb); // lock-on
+                set(&mut m, "pad_r3", LeftTrigger); // centre camera
+                set(&mut m, "pad_circle", South); // search / pick up
+                set(&mut m, "pad_r2", West); // first-person view
+                set(&mut m, "pad_select", Start); // map
+                set(&mut m, "pad_start", Select); // pause
+                if self == Preset::Claw {
+                    set(&mut m, "pad_l2", LeftThumb); // crouch
+                    set(&mut m, "pad_l3", East); // unused
+                } else {
+                    set(&mut m, "pad_l2", East); // crouch
+                    set(&mut m, "pad_l3", LeftThumb); // unused
+                }
             }
             Preset::Fps => {
                 set(&mut m, "pad_cross", RightTrigger2); // attack
@@ -147,10 +154,10 @@ impl Preset {
                 ("right_stick_down", "K"),
                 ("right_stick_left", "J"),
                 ("right_stick_right", "L"),
-                ("cross", "Space, Z"),
+                ("cross", "Mouse1, Z"),
                 ("circle", "E, X"),
-                ("square", "Mouse1"),
-                ("triangle", "Mouse2"),
+                ("square", "Mouse2"),
+                ("triangle", "Space"),
                 ("l1", "Q"),
                 ("r1", "LeftShift, Mouse5"),
                 ("l2", "Tab, Mouse4"),

@@ -127,6 +127,7 @@ enum Item {
     OrbitCamera,
     LockMode,
     LockMarker,
+    CrouchMode,
     MouseCamera,
     Key(usize),
     ResetKeys,
@@ -194,12 +195,13 @@ fn items(tab: usize) -> Vec<Item> {
             v.extend((0..9).map(Key));
             v.push(Header("Buttons"));
             v.extend((9..ACTION_LABELS.len()).map(Key));
-            v.extend([Header("Lock-on"), LockMode, LockMarker]);
+            v.extend([Header("Lock-on and crouch"), LockMode, LockMarker, CrouchMode]);
+            v.extend([Header("Layout"), PadRow(PadId::KeyPreset)]);
             v.push(ResetKeys);
             v
         }
         2 => {
-            let mut v = vec![Header("Menus"), Confirm];
+            let mut v = vec![Header("Menus"), Confirm, Header("Lock-on and crouch"), LockMode, CrouchMode];
             v.extend(pad::ROWS.iter().map(|r| if r.kind == PadKind2::Header { Header(r.label) } else { PadRow(r.id) }));
             v.push(Header("Buttons"));
             v.extend((0..PS2_BUTTONS.len()).map(Pad));
@@ -771,6 +773,7 @@ impl SettingsMenu {
             Item::InvertY => c.invert_y = !c.invert_y,
             Item::OrbitCamera => c.orbit_camera = !c.orbit_camera,
             Item::LockMode => c.lockon_toggle = !c.lockon_toggle,
+            Item::CrouchMode => c.crouch_toggle = !c.crouch_toggle,
             Item::LockMarker => c.lockon_marker = !c.lockon_marker,
             Item::MouseCamera => c.native_camera = !c.native_camera,
             Item::Confirm => c.circle_back = !c.circle_back,
@@ -1144,7 +1147,7 @@ impl SettingsMenu {
                 self.say(format!(
                     "{} is now {}.",
                     pad_ps2_name(index),
-                    button_label(b, ctx.device.or(Some(PadKind::Xbox)))
+                    button_label(b, Some(pad_kind(ctx)))
                 ));
                 return Effects { pads: true, ..Default::default() };
             }
@@ -1425,7 +1428,7 @@ impl SettingsMenu {
             Item::Pad(i) => {
                 let listening = matches!(self.listen, Some(Listen::Pad { index, .. }) if index == i);
                 let b = ctx.controls.pad_map.0[i];
-                let t = if listening { "Press a button…".to_string() } else { button_label(b, ctx.device.or(Some(PadKind::Xbox))) };
+                let t = if listening { "Press a button…".to_string() } else { button_label(b, Some(pad_kind(ctx))) };
                 let border = if listening || sel { GOLD } else { GOLD_DIM };
                 c.rect(r(vx0), r(y + 7.0), r(vx1 - vx0), r(36.0), rgb(0x3e2f22, if sel { 0.95 } else { 0.7 }));
                 c.frame(r(vx0), r(y + 7.0), r(vx1 - vx0), r(36.0), r(if sel { 2.0 } else { 1.0 }), border);
@@ -1580,7 +1583,7 @@ impl SettingsMenu {
         let f = &self.fonts;
         let s = self.scale;
         let r = |v: f32| v * s;
-        let kind = ctx.device.or(Some(PadKind::Xbox));
+        let kind = Some(pad_kind(ctx));
         let map = &ctx.controls.pad_map;
         let lit: Option<Button> = match cur {
             Some(Item::Pad(i)) => Some(map.0[i]),
@@ -1811,10 +1814,9 @@ fn slider_bar(tab: usize) -> (f32, f32) {
 /// R1), for the hints beside the tabs.
 fn tab_keys(ctx: &Ctx) -> (String, String) {
     match ctx.device {
-        Some(k) => (
-            button_label(ctx.controls.pad_map.0[4], Some(k)),
-            button_label(ctx.controls.pad_map.0[5], Some(k)),
-        ),
+        // The menus step tabs with the bumpers themselves (gamepad.rs
+        // MenuPad), whatever the game's L1/R1 are bound to.
+        Some(k) => (button_label(Button::LeftTrigger, Some(k)), button_label(Button::RightTrigger, Some(k))),
         None => {
             let first = |a: usize| ctx.controls.bindings(a).iter().find(|i| matches!(i, Input::Key(_))).map(|&i| display_name(i));
             (first(13).unwrap_or_else(|| "Q".into()), first(14).unwrap_or_else(|| "E".into()))
@@ -2050,6 +2052,7 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::InvertY => "Invert mouse look".into(),
         Item::OrbitCamera => "Camera".into(),
         Item::LockMode => "Lock-on".into(),
+        Item::CrouchMode => "Crouch".into(),
         Item::LockMarker => "Lock-on marker".into(),
         Item::MouseCamera => "Mouse camera".into(),
         Item::Key(a) => ACTION_LABELS[a].into(),
@@ -2160,6 +2163,7 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         Item::Bodies => if d.bodies == 0 { "Off".into() } else { format!("Keep {}", d.bodies) },
         Item::InvertY => on_off(c.invert_y),
         Item::LockMode => if c.lockon_toggle { "Toggle" } else { "Hold" }.into(),
+        Item::CrouchMode => if c.crouch_toggle { "Toggle" } else { "Hold" }.into(),
         Item::LockMarker => on_off(c.lockon_marker),
         Item::OrbitCamera => if c.orbit_camera { "Orbit" } else { "Original" }.into(),
         Item::MouseCamera => if c.native_camera { "Direct" } else { "Like a stick" }.into(),
@@ -2196,8 +2200,19 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
     }
 }
 
+/// The pad whose button names to show: the one used last, else the one
+/// connected (its picture), else Xbox names.
+fn pad_kind(ctx: &Ctx) -> PadKind {
+    use crate::pad::art::Model;
+    ctx.device.unwrap_or(match ctx.pad.model {
+        Model::DualSense | Model::DualSenseEdge | Model::DualShock4 => PadKind::PlayStation,
+        Model::SwitchPro => PadKind::Nintendo,
+        _ => PadKind::Xbox,
+    })
+}
+
 fn help(item: Item, ctx: &Ctx) -> String {
-    let pad = |b| button_label(b, ctx.device.or(Some(PadKind::Xbox)));
+    let pad = |b| button_label(b, Some(pad_kind(ctx)));
     match item {
         Item::Header(_) => String::new(),
         Item::Mode => "Borderless covers the screen and switches away instantly. F11 also cycles modes.".into(),
@@ -2225,16 +2240,19 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::Sensitivity => "How fast the mouse turns the camera (click in the game to use the mouse).".into(),
         Item::InvertY => "Moving the mouse up looks down.".into(),
         Item::LockMode => "Hold: lock on while the lock-on button is held. Toggle: press once to lock on, again to let go.".into(),
+        Item::CrouchMode => "Hold: crouch while the crouch button is held. Toggle: press once to crouch, again to stand up.".into(),
         Item::LockMarker => "A marker over the enemy you are locked on to.".into(),
         Item::OrbitCamera => "Orbit lets the mouse swing the camera freely around your fighter. Original keeps the game's own follow camera.".into(),
         Item::MouseCamera => "Direct turns the camera by how far the mouse moves, as in PC games. Like a stick drives the right stick.".into(),
         Item::Key(_) => "Enter or click to change; Delete clears. A key used elsewhere moves here.".into(),
         Item::ResetKeys => "Put every key, mouse button and mouse setting back to the default.".into(),
         Item::Confirm => format!(
-            "Modern: {} confirms, {} goes back. Original: either confirms, {} goes back.",
-            pad(Button::South),
-            pad(Button::East),
-            pad(Button::North)
+            "Game menus: Modern {s} confirms, {e} back; Original {s} or {e} confirms, {n} back. Options menus: {s} select, {e} back, {l} / {r} tabs.",
+            s = pad(Button::South),
+            e = pad(Button::East),
+            n = pad(Button::North),
+            l = pad(Button::LeftTrigger),
+            r = pad(Button::RightTrigger),
         ),
         Item::Pad(_) => "Select, then press a button. Two buttons trade places when you reuse one.".into(),
         Item::ResetPad => "Put every controller button and stick setting back to the default.".into(),

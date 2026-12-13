@@ -143,10 +143,12 @@ pub struct Machine {
     pub lock_watch: bool,
     /// The player's lock-on target as of the last camera frame.
     pub lock_out: Option<LockOut>,
-    /// PC lock-on toggle: R1 is latched for the game but not held by the
-    /// player this tick. The crowd meter then still drains (see
-    /// [`AUDIENCE_MOVE`]), as it would for a player not holding R1.
-    pub crowd_r1_latched: bool,
+    /// PC hold/toggle options (lock-on R1, crouch L2): the game pad bits
+    /// (`PAD_DATA::On` layout, R1 0x800, L2 0x100) latched for the game but
+    /// not held by the player this tick. The crowd meter then still drains
+    /// (see [`AUDIENCE_MOVE`]), as it would for a player not holding them.
+    /// 0 = nothing latched (the original).
+    pub crowd_latched: u32,
     /// The orbit camera at its last two game frames (previous, latest),
     /// for the renderer to blend between at display rate. Cleared when
     /// the orbit hands back.
@@ -221,13 +223,15 @@ const PAD_TRG: u32 = 0x004b_d2f4;
 /// (`PAD_DATA::On` of pad 1, 0x4bd2ec, is 0) the crowd meter
 /// (`this + 0xc98`) drops by a tenth. The PC lock-on toggle holds the
 /// game's R1 for as long as it is latched, so the meter would never drain
-/// in a fight; while [`Machine::crowd_r1_latched`] is set, the call sees
-/// On without R1 (put back after it), so only buttons the player really
+/// in a fight; the crouch toggle holds L2 the same way. While
+/// [`Machine::crowd_latched`] has bits, the call sees On without them
+/// (put back after it), so only buttons the player really
 /// holds stop the drain, as with the original's hold-to-lock.
 pub const AUDIENCE_MOVE: u32 = 0x001f_ca30;
 const PAD_ON: u32 = 0x004b_d2ec;
-/// R1 in the game's pad words.
-const PAD_R1: u32 = 0x0800;
+/// R1 and L2 in the game's pad words (for [`Machine::crowd_latched`]).
+pub const PAD_R1: u32 = 0x0800;
+pub const PAD_L2: u32 = 0x0100;
 
 /// `classCAMERA_CTRL::move` (0x269450) reads the right stick each frame
 /// through `classPAD::analog_get` (0x12ceb0) into `mPad_analog_rx/ry`
@@ -465,7 +469,7 @@ impl Machine {
             orbit_state: None,
             lock_watch: false,
             lock_out: None,
-            crowd_r1_latched: false,
+            crowd_latched: 0,
             cam_ticks: [None; 2],
             cam_tick_no: 0,
             hooks: None,
@@ -1017,11 +1021,13 @@ impl Ctx {
         if addr == MOVIE_GET_FRAME && self.m().skip_event {
             self.force_movie_skip();
         }
-        // Crowd meter under the lock-on toggle: R1 out of the idle check.
-        let crowd_on = if addr == AUDIENCE_MOVE && self.m().crowd_r1_latched {
+        // Crowd meter under the lock-on / crouch toggles: the latched
+        // buttons out of the idle check.
+        let latched = self.m().crowd_latched;
+        let crowd_on = if addr == AUDIENCE_MOVE && latched != 0 {
             let on = self.read_u32(PAD_ON);
-            if on & PAD_R1 != 0 {
-                self.write_u32(PAD_ON, on & !PAD_R1);
+            if on & latched != 0 {
+                self.write_u32(PAD_ON, on & !latched);
                 Some(on)
             } else {
                 None

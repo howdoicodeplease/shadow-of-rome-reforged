@@ -372,9 +372,9 @@ pub struct Row {
 }
 
 #[allow(dead_code)]
-const PRESETS: &[&str] = &["Original", "Remastered", "Claw grip", "FPS-style", "Custom"];
+const PRESETS: &[&str] = &["Original", "Modern", "Claw grip", "FPS-style", "Custom"];
 #[allow(dead_code)]
-const KEY_PRESETS: &[&str] = &["Original", "Remastered", "FPS-style", "Custom"];
+const KEY_PRESETS: &[&str] = &["Original", "Modern", "FPS-style", "Custom"];
 #[allow(dead_code)]
 const SHAPES: &[&str] = &["Radial", "Axial"];
 #[allow(dead_code)]
@@ -502,6 +502,10 @@ impl PadOptions {
             Id::PadPreset => {
                 if let Some(m) = Preset::ALL[i].pad_map() {
                     controls.pad_map = m;
+                    // Lock-on sits on a stick click there: press, not hold.
+                    if matches!(Preset::ALL[i], Preset::Remastered | Preset::Claw) {
+                        controls.lockon_toggle = true;
+                    }
                     controls.save();
                     return true;
                 }

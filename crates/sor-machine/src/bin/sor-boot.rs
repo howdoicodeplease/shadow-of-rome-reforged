@@ -15,7 +15,8 @@
 //! for six frames from FRAME.
 //! `--hold HEXBUTTONS` holds pad 1 buttons on every frame;
 //! `--crowd-latch` tells the machine R1 is held by the PC lock-on toggle
-//! (see `sor_machine::AUDIENCE_MOVE`).
+//! (see `sor_machine::AUDIENCE_MOVE`); `--crowd-latch-mask HEX` names the
+//! latched game pad bits (800 = R1 lock-on, 100 = L2 crouch).
 
 #![forbid(unsafe_code)]
 
@@ -44,7 +45,7 @@ fn main() {
     let mut dump_ram: Option<PathBuf> = None;
     let mut presses: Vec<(u64, u16)> = Vec::new();
     let mut hold: u16 = 0;
-    let mut crowd_latch = false;
+    let mut crowd_latch = 0u32;
     // (from, frames, left x, left y) and (addr, len, from, to, every).
     let mut sticks: Vec<(u64, u64, u8, u8)> = Vec::new();
     let mut peeks: Vec<(u32, usize, u64, u64, u64)> = Vec::new();
@@ -83,7 +84,8 @@ fn main() {
             "--reads" => reads_out = it.next().map(Into::into),
             "--dump-ram" => dump_ram = it.next().map(Into::into),
             "--hold" => hold = u16::from_str_radix(&it.next().unwrap_or_default(), 16).unwrap_or_else(|_| die("--hold HEXBUTTONS")),
-            "--crowd-latch" => crowd_latch = true,
+            "--crowd-latch" => crowd_latch |= sor_machine::PAD_R1,
+            "--crowd-latch-mask" => crowd_latch |= u32::from_str_radix(&it.next().unwrap_or_default(), 16).unwrap_or_else(|_| die("--crowd-latch-mask HEX")),
             "--press" => {
                 let v = it.next().unwrap_or_default();
                 let (f, b) = v.split_once(':').unwrap_or_else(|| die("--press FRAME:HEXBUTTONS"));
@@ -217,7 +219,7 @@ fn main() {
     while f < frames {
         if let Some(m) = boot.machine() {
             let buttons = presses.iter().filter(|p| p.0 <= f && f < p.0 + 6).fold(hold, |a, p| a | p.1);
-            m.crowd_r1_latched = crowd_latch;
+            m.crowd_latched = crowd_latch;
             let mut input = sor_platform::pad::PadInput { buttons, ..Default::default() };
             for &(from, len, lx, ly) in &sticks {
                 if from <= f && f < from + len {

@@ -248,7 +248,8 @@ mod tests {
         assert!(t["R1"].starts_with("Left Shift key"), "{}", t["R1"]);
         assert_eq!(t["SELECT"].split('\t').next(), Some("Backspace key"));
         assert_eq!(t["DPADS"], "arrow keys");
-        assert_eq!(t["ICON2"], "key");
+        assert_eq!(t["ICON0"], "key");
+        assert_eq!(t["ICON2"], "button");
         assert_eq!(t["ICON3"], "button");
     }
 

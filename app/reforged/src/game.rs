@@ -209,6 +209,9 @@ struct Game {
     lock_latch: bool,
     lock_r1: bool,
     lock_lost: u16,
+    /// Crouch toggle: latched on, L2 held last tick.
+    crouch_latch: bool,
+    crouch_l2: bool,
     flick: u8,
     flick_dir: i8,
     flick_rest: u8,
@@ -351,6 +354,8 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         lock_latch: false,
         lock_r1: false,
         lock_lost: 0,
+        crouch_latch: false,
+        crouch_l2: false,
         flick: 0,
         flick_dir: 1,
         flick_rest: 0,
@@ -789,7 +794,17 @@ impl Game {
         let mut want_thumb = false;
         let mut thumb_for = None;
         if let Some(m) = self.boot.machine() {
-            let mut pad = self.controls.pad_with(self.gamepads.state());
+            // The game's own menus read the controller in the PS2 layout
+            // (Cross / A confirms wherever a preset put the main attack).
+            let state = if menu {
+                let map = std::mem::take(&mut self.gamepads.map);
+                let s = self.gamepads.state();
+                self.gamepads.map = map;
+                s
+            } else {
+                self.gamepads.state()
+            };
+            let mut pad = self.controls.pad_with(state);
             // Just after the PC settings menu closed: nothing reaches the
             // game until everything is let go.
             if self.hold_pad {
@@ -866,14 +881,29 @@ impl Game {
                 if self.lock_latch {
                     pad.buttons |= btn::R1;
                 }
-                // Held by the latch, not by the player: the crowd meter
-                // still drains (sor-machine AUDIENCE_MOVE).
-                m.crowd_r1_latched = self.lock_latch && !r1;
             } else {
                 self.lock_latch = false;
-                m.crowd_r1_latched = false;
             }
             self.lock_r1 = r1;
+            // Crouch is the game's L2 (hold). The toggle option latches it
+            // the same way: press to crouch, press again to stand.
+            let l2 = pad.buttons & btn::L2 != 0;
+            if self.controls.crouch_toggle && !menu {
+                if l2 && !self.crouch_l2 {
+                    self.crouch_latch = !self.crouch_latch;
+                }
+                pad.buttons &= !btn::L2;
+                if self.crouch_latch {
+                    pad.buttons |= btn::L2;
+                }
+            } else {
+                self.crouch_latch = false;
+            }
+            self.crouch_l2 = l2;
+            // Held by a latch, not by the player: the crowd meter still
+            // drains (sor-machine AUDIENCE_MOVE).
+            m.crowd_latched = if self.lock_latch && !r1 { sor_machine::PAD_R1 } else { 0 }
+                | if self.crouch_latch && !l2 { sor_machine::PAD_L2 } else { 0 };
             // Switch target: while locked on, a short right-stick flick,
             // which is how the game picks another target that way. The
             // switch input flicks right; a fast sideways mouse move flicks

@@ -71,10 +71,10 @@ const ACTIONS: &[(&str, Action, &str)] = &[
     ("right_stick_down", Action::RStick(1), "K"),
     ("right_stick_left", Action::RStick(2), "J"),
     ("right_stick_right", Action::RStick(3), "L"),
-    ("cross", Action::Button(btn::CROSS), "Space, Z"),
+    ("cross", Action::Button(btn::CROSS), "Mouse1, Z"),
     ("circle", Action::Button(btn::CIRCLE), "E, X"),
-    ("square", Action::Button(btn::SQUARE), "Mouse1"),
-    ("triangle", Action::Button(btn::TRIANGLE), "Mouse2"),
+    ("square", Action::Button(btn::SQUARE), "Mouse2"),
+    ("triangle", Action::Button(btn::TRIANGLE), "Space"),
     ("l1", Action::Button(btn::L1), "Q"),
     ("r1", Action::Button(btn::R1), "LeftShift, Mouse5"),
     ("l2", Action::Button(btn::L2), "Tab, Mouse4"),
@@ -106,15 +106,15 @@ pub const ACTION_LABELS: &[&str] = &[
     "Sub-weapon attack",
     "Throw weapon / back",
     "Guard",
-    "Lock-on (hold)",
+    "Lock-on",
     "Crouch",
-    "R2",
-    "L3",
+    "First-person view",
+    "Unused",
     "Centre camera",
     "Pause",
     "Map",
     "Drop helmet",
-    "D-pad down",
+    "Peek: look down",
     "Drop sub-weapon",
     "Drop main weapon",
     "Switch lock-on target",
@@ -132,8 +132,8 @@ pub const ACTION_PS2: &[Option<&str>] = &[
 /// Short names printed on the keyboard picture.
 pub const ACTION_TAGS: &[&str] = &[
     "Fwd", "Back", "Left", "Right", "Walk", "Cam U", "Cam D", "Cam L", "Cam R",
-    "Attack", "Grab", "Sub", "Throw", "Guard", "Lock", "Crouch", "R2", "L3", "Centre", "Pause", "Map",
-    "Helmet", "D-Dn", "Drop S", "Drop W", "Switch",
+    "Attack", "Grab", "Sub", "Throw", "Guard", "Lock", "Crouch", "1st P", "Unused", "Centre", "Pause", "Map",
+    "Helmet", "Look Dn", "Drop S", "Drop W", "Switch",
 ];
 
 pub struct Controls {
@@ -178,6 +178,9 @@ pub struct Controls {
     /// PC lock-on (R1): `true` = press once to lock on and again to let go;
     /// `false` = hold, as the original.
     pub lockon_toggle: bool,
+    /// PC crouch (L2): `true` = press once to crouch and again to stand;
+    /// `false` = hold, as the original.
+    pub crouch_toggle: bool,
     /// PC: a marker over the locked-on target.
     pub lockon_marker: bool,
     /// The switch-target input: held last tick, and pressed this tick.
@@ -220,6 +223,7 @@ impl Controls {
             circle_back: true,
             skip_cutscenes: true,
             lockon_toggle: false,
+            crouch_toggle: false,
             lockon_marker: true,
             switch_prev: false,
             switch_edge: false,
@@ -261,6 +265,7 @@ impl Controls {
                 }
                 "orbit_camera" => c.orbit_camera = !matches!(v, "0" | "false" | "no" | "off"),
                 "lockon_mode" => c.lockon_toggle = v.eq_ignore_ascii_case("toggle"),
+                "crouch_mode" => c.crouch_toggle = v.eq_ignore_ascii_case("toggle"),
                 "lockon_marker" => c.lockon_marker = !matches!(v, "0" | "false" | "no" | "off"),
                 "skip_cutscenes" => c.skip_cutscenes = !matches!(v, "0" | "false" | "no" | "off"),
                 "menu_circle_goes_back" => {
@@ -434,6 +439,9 @@ impl Controls {
              # to lock on, again to let go). Switch target with lock_switch below,\n\
              # a flick of the mouse or the right stick.\n\
              lockon_mode = {}\n\
+             # Crouch (L2 on the PS2): hold (as the original) or toggle (press\n\
+             # to crouch, again to stand up).\n\
+             crouch_mode = {}\n\
              # A marker over the target you are locked on to.\n\
              lockon_marker = {}\n\n",
             round2(self.sensitivity),
@@ -446,6 +454,7 @@ impl Controls {
             self.circle_back,
             self.skip_cutscenes,
             if self.lockon_toggle { "toggle" } else { "hold" },
+            if self.crouch_toggle { "toggle" } else { "hold" },
             self.lockon_marker,
         );
         for (i, &(name, _, _)) in ACTIONS.iter().enumerate() {
@@ -855,7 +864,7 @@ mod tests {
         c.press(Input::Mouse(MouseButton::Left));
         c.press(Input::Key(KeyCode::Space));
         let p = c.pad();
-        assert_eq!(p.buttons, btn::SQUARE | btn::CROSS);
+        assert_eq!(p.buttons, btn::CROSS | btn::TRIANGLE);
         assert_eq!(p.sticks[3], 0);
         assert_eq!(p.sticks[2], 0x80);
         c.press(Input::Key(KeyCode::ControlLeft));
@@ -906,7 +915,7 @@ mod tests {
         assert!(d.is_bound(Input::Key(KeyCode::Escape)));
         let mut e = d;
         e.reset_keys();
-        assert_eq!(e.bindings(9), &[Input::Key(KeyCode::Space), Input::Key(KeyCode::KeyZ)]);
+        assert_eq!(e.bindings(9), &[Input::Mouse(MouseButton::Left), Input::Key(KeyCode::KeyZ)]);
     }
 
     #[test]
@@ -914,7 +923,7 @@ mod tests {
         let c = Controls::parse("cross = Mouse6, F5\n", &PathBuf::from("x"));
         assert!(c.is_bound(Input::Mouse(MouseButton::Other(5))));
         assert!(c.is_bound(Input::Key(KeyCode::F5)));
-        assert!(!c.is_bound(Input::Key(KeyCode::Space)));
+        assert!(!c.is_bound(Input::Mouse(MouseButton::Left)));
         assert!(c.is_bound(Input::Key(KeyCode::KeyW)));
     }
 }
