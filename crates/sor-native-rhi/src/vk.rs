@@ -175,8 +175,9 @@ pub struct VkNative {
     /// vertices).
     gs_data: Option<(u64, usize, vk::DescriptorSet, (vk::Buffer, u64), (vk::Buffer, u64))>,
     pub prep: Prep,
-    /// Last: everything above is freed while wgpu's device lives.
-    device: wgpu::Device,
+    /// Last: everything above is freed while wgpu's device lives (when the
+    /// renderer was opened on a shared wgpu device).
+    device: Option<wgpu::Device>,
 }
 
 fn compare(t: DepthTest) -> vk::CompareOp {
@@ -203,8 +204,18 @@ fn uniform() -> Binding {
 
 impl VkNative {
     /// `ctx` must be the context opened on `device`
-    /// ([`rhi_vk::shared::open_shared`]).
+    /// ([`rhi_vk::shared::open_shared`]). The wgpu device only orders
+    /// destruction; the native-only [`VkNative::new_native`] has none.
     pub fn new(ctx: Arc<Context>, device: wgpu::Device) -> rhi_vk::Result<Self> {
+        Self::build(ctx, Some(device))
+    }
+
+    /// Opens the native renderer on a context this crate owns (no wgpu).
+    pub fn new_native(ctx: Arc<Context>) -> rhi_vk::Result<Self> {
+        Self::build(ctx, None)
+    }
+
+    fn build(ctx: Arc<Context>, device: Option<wgpu::Device>) -> rhi_vk::Result<Self> {
         let shaders = [
             Shader::from_wgsl(&ctx, crate::MODEL_WGSL, Stage::Vertex, "vs")?,
             Shader::from_wgsl(&ctx, crate::MODEL_WGSL, Stage::Fragment, "fs")?,
@@ -400,7 +411,9 @@ impl VkNative {
         self.cur = (self.cur + 1) % SLOTS;
         let slot = &mut self.slots[self.cur];
         if let Some(i) = slot.wait.take() {
-            let _ = self.device.poll(wgpu::PollType::Wait { submission_index: Some(i), timeout: None });
+            if let Some(d) = &self.device {
+                let _ = d.poll(wgpu::PollType::Wait { submission_index: Some(i), timeout: None });
+            }
         }
         slot.arena.reset();
         for p in &slot.pools {
@@ -671,7 +684,7 @@ impl VkNative {
             _ => None,
         };
         let mut fresh = self.shadow_state().and_then(|s| s.masks_fresh()).unwrap_or(false);
-        let cb = rhi_vk::shared::record(&self.device, |cb| {
+        let cb = rhi_vk::shared::record(self.device.as_ref().expect("native vk: encode needs a wgpu device"), |cb| {
             let d = &ctx.device;
             // SAFETY (whole closure): `cb` is recording; every handle is
             // alive until this submission completes (per-frame slots, the
@@ -891,7 +904,14 @@ unsafe fn record_uploads(d: &rhi_vk::ash::Device, cb: vk::CommandBuffer, uploads
 
 impl Drop for VkNative {
     fn drop(&mut self) {
-        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        match &self.device {
+            Some(d) => {
+                let _ = d.poll(wgpu::PollType::wait_indefinitely());
+            }
+            None => {
+                let _ = self.ctx.wait_idle();
+            }
+        }
         for s in self.samplers {
             // SAFETY: the device is idle for our work (waited above).
             unsafe { self.ctx.device.destroy_sampler(s, None) };
