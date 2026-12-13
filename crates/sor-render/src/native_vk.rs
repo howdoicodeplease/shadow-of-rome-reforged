@@ -154,6 +154,10 @@ impl Targets {
         &self.targets[&key]
     }
 
+    pub fn has(&self, key: u32) -> bool {
+        self.targets.contains_key(&key)
+    }
+
     pub fn target_mut(&mut self, key: u32) -> &mut Target {
         self.targets.get_mut(&key).expect("native vk: target")
     }
@@ -474,13 +478,17 @@ pub struct NativeRenderer {
     ctx: Arc<rhi_vk::Context>,
     frames: rhi_vk::cmd::Frames,
     gs: GsFrame,
+    /// Swapchain images that have been used at least once (first transition
+    /// comes from UNDEFINED, later ones from PRESENT).
+    presented: Vec<bool>,
+    present_frame: usize,
 }
 
 impl NativeRenderer {
     pub fn new(ctx: Arc<rhi_vk::Context>, scale: [f32; 2]) -> Result<Self, String> {
         let frames = rhi_vk::cmd::Frames::new(&ctx, 2).map_err(|e| e.to_string())?;
         let gs = GsFrame::new(ctx.clone(), scale)?;
-        Ok(NativeRenderer { ctx, frames, gs })
+        Ok(NativeRenderer { ctx, frames, gs, presented: Vec::new(), present_frame: 0 })
     }
 
     pub fn settings_scale(&self) -> [f32; 2] {
@@ -519,6 +527,66 @@ impl NativeRenderer {
             self.frames.submit(&[], &[]).expect("native vk: submit");
         }
         let _ = self.frames.wait_all();
+    }
+
+    /// Presents the displayed target to the swapchain with an image blit.
+    /// The caller recreates the swapchain when this returns `false`.
+    pub fn present(&mut self, swapchain: &mut rhi_vk::swapchain::Swapchain, regs: &sor_gs::regs::PrivRegs) -> bool {
+        let main = if regs.en(0) { 0 } else if regs.en(1) { 1 } else { return false };
+        let c = regs.circuit(main);
+        let key = tkey(c.fbp, c.fbw);
+        if !self.gs.targets.has(key) {
+            return false;
+        }
+        let (src, src_extent) = {
+            let t = self.gs.targets.target(key);
+            (t.image.raw, t.image.extent)
+        };
+        let n = swapchain.images.len();
+        if self.presented.len() < n {
+            self.presented.resize(n, false);
+        }
+        let frame = self.present_frame;
+        self.present_frame += 1;
+        let a = match swapchain.acquire(frame) {
+            Ok(a) => a,
+            Err(_) => return false,
+        };
+        let cb = match self.frames.begin() {
+            Ok(cb) => cb,
+            Err(_) => return false,
+        };
+        let from = if self.presented.get(a.image as usize).copied().unwrap_or(false) {
+            Use::PRESENT
+        } else {
+            Use::UNDEFINED
+        };
+        let dst = swapchain.image(a.image);
+        let dst_extent = swapchain.extent;
+        cmd::transition(&self.ctx, cb, &self.gs.targets.target(key).image, Use::COLOR_TARGET, Use::COPY_SRC);
+        cmd::transition_raw(&self.ctx, cb, dst, vk::ImageAspectFlags::COLOR, 1, from, Use::COPY_DST);
+        cmd::blit_raw(
+            &self.ctx,
+            cb,
+            src,
+            vk::ImageAspectFlags::COLOR,
+            src_extent,
+            dst,
+            vk::ImageAspectFlags::COLOR,
+            dst_extent,
+        );
+        cmd::transition_raw(&self.ctx, cb, dst, vk::ImageAspectFlags::COLOR, 1, Use::COPY_DST, Use::PRESENT);
+        cmd::transition(&self.ctx, cb, &self.gs.targets.target(key).image, Use::COPY_SRC, Use::COLOR_TARGET);
+        let waits = [(a.acquired, vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)];
+        let signals = [a.render_done];
+        if self.frames.submit(&waits, &signals).is_err() {
+            return false;
+        }
+        if self.presented.len() <= a.image as usize {
+            self.presented.resize(a.image as usize + 1, false);
+        }
+        self.presented[a.image as usize] = true;
+        matches!(swapchain.present(&a), Ok(rhi_vk::swapchain::Presented::Ok | rhi_vk::swapchain::Presented::Suboptimal))
     }
 
     /// Reads the displayed frame as RGBA8, top-left first.

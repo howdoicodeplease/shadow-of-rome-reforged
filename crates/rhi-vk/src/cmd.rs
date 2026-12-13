@@ -191,6 +191,70 @@ fn image_subresource(image: &Image) -> vk::ImageSubresourceLayers {
     }
 }
 
+/// Blits `src` into `dst` (both in `COPY_SRC` / `COPY_DST`), scaling to the
+/// destination's size. Formats must be blit-compatible; the caller checks
+/// the device's format features.
+pub fn blit_image(ctx: &Context, cb: vk::CommandBuffer, src: &Image, dst: &Image) {
+    blit_raw(
+        ctx,
+        cb,
+        src.raw,
+        src.aspect(),
+        src.extent,
+        dst.raw,
+        dst.aspect(),
+        dst.extent,
+    );
+}
+
+/// [`blit_image`] for an image we do not own (a swapchain image).
+pub fn blit_raw(
+    ctx: &Context,
+    cb: vk::CommandBuffer,
+    src: vk::Image,
+    src_aspect: vk::ImageAspectFlags,
+    src_extent: vk::Extent2D,
+    dst: vk::Image,
+    dst_aspect: vk::ImageAspectFlags,
+    dst_extent: vk::Extent2D,
+) {
+    let region = [vk::ImageBlit {
+        src_subresource: vk::ImageSubresourceLayers {
+            aspect_mask: src_aspect,
+            mip_level: 0,
+            base_array_layer: 0,
+            layer_count: 1,
+        },
+        src_offsets: [
+            vk::Offset3D::default(),
+            vk::Offset3D { x: src_extent.width as i32, y: src_extent.height as i32, z: 1 },
+        ],
+        dst_subresource: vk::ImageSubresourceLayers {
+            aspect_mask: dst_aspect,
+            mip_level: 0,
+            base_array_layer: 0,
+            layer_count: 1,
+        },
+        dst_offsets: [
+            vk::Offset3D::default(),
+            vk::Offset3D { x: dst_extent.width as i32, y: dst_extent.height as i32, z: 1 },
+        ],
+    }];
+    // SAFETY: `cb` is recording; both images are live and in the layouts the
+    // caller transitioned them to.
+    unsafe {
+        ctx.device.cmd_blit_image(
+            cb,
+            src,
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            dst,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            &region,
+            vk::Filter::LINEAR,
+        )
+    };
+}
+
 fn buffer_image_region(image: &Image) -> vk::BufferImageCopy {
     vk::BufferImageCopy::default()
         .image_subresource(vk::ImageSubresourceLayers {
