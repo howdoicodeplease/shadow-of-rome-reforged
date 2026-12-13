@@ -172,6 +172,11 @@ pub struct OverlayDisc {
     read: Vec<bool>,
 }
 
+/// Sectors after the last replacement file that read as zeros: the game
+/// reads in chunks of up to 0x40000 bytes (128 sectors) and may run past a
+/// file's end.
+const OVERRUN: u32 = 0x400;
+
 /// First sector used for replacements: past the disc, on a round number.
 pub fn overlay_base(disc_sectors: u32) -> u32 {
     disc_sectors.div_ceil(0x1000) * 0x1000
@@ -247,7 +252,11 @@ impl OverlayDisc {
             .iter()
             .position(|e| lsn >= e.lsn && lsn < e.lsn + e.sectors.div_ceil(16) * 16)
         else {
-            return false;
+            // The game reads files in whole chunks (up to 128 sectors past a
+            // file's end), as on the disc where the next file follows: give
+            // zeros there rather than a read error, which it retries forever.
+            out.fill(0);
+            return lsn < self.sectors();
         };
         let e = &self.extents[i];
         if !self.read[i] {
@@ -276,8 +285,9 @@ impl OverlayDisc {
 
 impl Disc for OverlayDisc {
     fn sectors(&self) -> u32 {
+        // Room for chunked reads past the last file (see `read_extra`).
         self.extents.last().map_or(self.inner.sectors(), |e| {
-            e.lsn + e.sectors.div_ceil(16) * 16
+            e.lsn + e.sectors.div_ceil(16) * 16 + OVERRUN
         })
     }
     fn read_sector(&mut self, lsn: u32, out: &mut [u8; SECTOR]) -> bool {

@@ -6,7 +6,10 @@
 //!   textures in the game's own format, stages, text, sound banks, music,
 //!   voice and movies;
 //! * replace textures with PNGs of any size ([`texpack`]), found with the
-//!   texture dump;
+//!   texture dump or the export;
+//! * replace models with edited glTF / glb files from the export
+//!   (`models/`, same skeleton; built into game files at start, cached in
+//!   `mods/_cache/models`);
 //! * run a WebAssembly script before and after any game function
 //!   ([`script`]), reading and changing its arguments, its result and game
 //!   memory;
@@ -75,6 +78,8 @@ pub struct Mods {
     pub errors: Vec<String>,
     files: Vec<(AssetId, PathBuf, String)>,
     textures: Vec<(u64, PathBuf)>,
+    /// Edited models (`models/` of each mod), later mods winning.
+    models: Vec<(sor_extract::swap::Swap, String)>,
     table_writes: Vec<(u32, Vec<u8>)>,
 }
 
@@ -149,6 +154,7 @@ impl Mods {
             errors: Vec::new(),
             files: Vec::new(),
             textures: Vec::new(),
+            models: Vec::new(),
             table_writes: Vec::new(),
         };
         if let Err(e) = std::fs::create_dir_all(root) {
@@ -312,6 +318,17 @@ impl Mods {
                 }
             }
         }
+        let mut models: BTreeMap<String, (sor_extract::swap::Swap, String)> = BTreeMap::new();
+        for m in &self.mods {
+            for sw in sor_extract::swap::find(&m.dir.join("models")) {
+                if let Some((_, other)) = models.insert(sw.model.clone(), (sw.clone(), m.id.clone())) {
+                    if other != m.id {
+                        self.log.push(format!("mods: model {}: {} replaces {other}'s", sw.model, m.id));
+                    }
+                }
+            }
+        }
+        self.models = models.into_values().collect();
         self.files = files.into_iter().map(|(id, (p, m))| (id, p, m)).collect();
         let mut t: Vec<(u64, PathBuf)> = tex.into_iter().map(|(id, (p, _))| (id, p)).collect();
         t.sort();
@@ -327,6 +344,121 @@ impl Mods {
             .collect()
     }
 
+    /// Builds the game files for the mods' edited models (or takes them from
+    /// the cache) and adds them to the replaced files.
+    fn build_models(&mut self, disc: &mut dyn Disc, cat: &Catalogue, names: &[String]) {
+        let count = vfs::BANKS[0].count;
+        let replaced: HashMap<u16, PathBuf> =
+            self.files.iter().filter(|f| f.0.bank == 0).map(|f| (f.0.index, f.1.clone())).collect();
+        // Cache key: the glTF files and everything beside them (buffers),
+        // the replaced files, and where the game's files are.
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut mix = |b: &[u8]| {
+            for &x in b {
+                h = (h ^ u64::from(x)).wrapping_mul(0x100_0000_01b3);
+            }
+            h = h.rotate_left(5) ^ b.len() as u64;
+        };
+        mix(b"models-v1");
+        let stamp = |p: &Path| {
+            std::fs::metadata(p)
+                .map(|m| format!("{}:{}:{:?}", p.display(), m.len(), m.modified().ok()))
+                .unwrap_or_default()
+        };
+        for (sw, _) in &self.models {
+            mix(sw.model.as_bytes());
+            if let Some(dir) = sw.gltf.parent() {
+                let mut ents: Vec<PathBuf> =
+                    std::fs::read_dir(dir).map(|r| r.flatten().map(|e| e.path()).collect()).unwrap_or_default();
+                ents.sort();
+                for e in ents {
+                    mix(stamp(&e).as_bytes());
+                }
+            }
+        }
+        for (i, p) in &replaced {
+            mix(&i.to_le_bytes());
+            mix(stamp(p).as_bytes());
+        }
+        for i in 0..count {
+            let (l, n) = cat.locate(AssetId { bank: 0, index: i }).unwrap_or_default();
+            mix(&l.to_le_bytes());
+            mix(&n.to_le_bytes());
+        }
+        let dir = self.root.join("_cache").join("models").join(format!("{h:016x}"));
+        let done = dir.join("done.txt");
+        let built: Vec<(u16, PathBuf)> = if let Ok(text) = std::fs::read_to_string(&done) {
+            self.log.push(format!("mods: models: built files from the cache ({})", dir.display()));
+            for l in text.lines().filter(|l| l.starts_with("log ")) {
+                self.log.push(l[4..].to_string());
+            }
+            text.lines()
+                .filter_map(|l| l.strip_prefix("file "))
+                .filter_map(|n| n.parse::<u16>().ok())
+                .map(|n| (n, dir.join("IMAGE0").join(format!("{n:04}.bin"))))
+                .collect()
+        } else {
+            let t0 = std::time::Instant::now();
+            let swaps: Vec<sor_extract::swap::Swap> = self.models.iter().map(|m| m.0.clone()).collect();
+            let files: Vec<usize> = (0..usize::from(count)).collect();
+            let mut read = |n: usize| -> Option<Vec<u8>> {
+                match replaced.get(&(n as u16)) {
+                    Some(p) => std::fs::read(p).ok(),
+                    None => vfs::read_original(disc, cat, AssetId { bank: 0, index: n as u16 }),
+                }
+            };
+            let o = sor_extract::swap::build(names, &files, &mut read, &swaps, &mut |_, _| {});
+            for e in &o.errors {
+                self.errors.push(format!("models: {e}"));
+            }
+            self.log.extend(o.log.iter().cloned());
+            let _ = std::fs::create_dir_all(dir.join("IMAGE0"));
+            let mut list = Vec::new();
+            let mut ok = true;
+            for b in &o.built {
+                let p = dir.join("IMAGE0").join(format!("{:04}.bin", b.file));
+                if let Err(e) = std::fs::write(&p, &b.bytes) {
+                    self.errors.push(format!("models: {}: {e}", p.display()));
+                    ok = false;
+                    continue;
+                }
+                list.push((b.file as u16, p));
+            }
+            self.log.push(format!(
+                "mods: models: {} edited model(s) built into {} game file(s) in {:.1} s",
+                swaps.len(),
+                list.len(),
+                t0.elapsed().as_secs_f64()
+            ));
+            // Only a clean build is reused; errors are shown again next start.
+            if ok && o.errors.is_empty() {
+                let mut text = String::new();
+                for l in &o.log {
+                    text.push_str(&format!("log {l}\n"));
+                }
+                for (n, _) in &list {
+                    text.push_str(&format!("file {n}\n"));
+                }
+                let _ = std::fs::write(&done, text);
+                // Older builds are of no use any more.
+                if let (Some(parent), Some(mine)) = (dir.parent(), dir.file_name()) {
+                    for e in std::fs::read_dir(parent).into_iter().flatten().flatten() {
+                        if e.file_name() != mine && e.path().join("done.txt").is_file() {
+                            let _ = std::fs::remove_dir_all(e.path());
+                        }
+                    }
+                }
+            }
+            list
+        };
+        for (n, p) in built {
+            let id = AssetId { bank: 0, index: n };
+            self.files.retain(|f| f.0 != id);
+            self.files.push((id, p, "models".into()));
+        }
+        self.files.sort_by(|a, b| a.0.cmp(&b.0));
+    }
+
     /// Wraps the player's disc so replaced files are found. Call before
     /// `Boot::new`; [`Mods::install`] then points the game at them.
     pub fn prepare_disc(&mut self, disc: Box<dyn Disc + Send>) -> Box<dyn Disc + Send> {
@@ -340,20 +472,20 @@ impl Mods {
         mut disc: Box<dyn Disc + Send>,
         elf: Option<&[u8]>,
     ) -> Box<dyn Disc + Send> {
-        if self.files.is_empty() {
+        if self.files.is_empty() && self.models.is_empty() {
             return disc;
         }
         // The file tables live in the executable: read them from the disc.
+        let mut elf_owned: Option<Vec<u8>> = None;
         let cat = (|| -> Result<Catalogue, String> {
-            let owned;
             let elf = match elf {
                 Some(e) => e,
                 None => {
                     let path =
                         sor_machine::disc::boot_path(&mut *disc).ok_or("no BOOT2 in SYSTEM.CNF")?;
-                    owned = sor_machine::disc::read_file(&mut *disc, &path)
-                        .ok_or("boot file not on the disc")?;
-                    &owned[..]
+                    elf_owned = Some(sor_machine::disc::read_file(&mut *disc, &path)
+                        .ok_or("boot file not on the disc")?);
+                    elf_owned.as_deref().unwrap_or_default()
                 }
             };
             let mut ram = sor_machine::Ram::new();
@@ -367,6 +499,14 @@ impl Mods {
                 return disc;
             }
         };
+        if !self.models.is_empty() {
+            let elf_bytes: Option<&[u8]> = elf.or(elf_owned.as_deref());
+            let names = elf_bytes.map(sor_extract::pack::file_names).unwrap_or_default();
+            self.build_models(&mut *disc, &cat, &names);
+            if self.files.is_empty() {
+                return disc;
+            }
+        }
         let list: Vec<(AssetId, PathBuf)> =
             self.files.iter().map(|(i, p, _)| (*i, p.clone())).collect();
         match OverlayDisc::new(disc, list, &cat) {

@@ -10,6 +10,8 @@ publish.workspace = true
 [dependencies]
 sor-gs = { path = "../sor-gs", default-features = false }
 png = "0.18"
+# Reads edited models back (import); no image or base64 decoding needed.
+gltf = { version = "1.4", default-features = false, features = ["utils", "names"] }
 
 [lints]
 workspace = true

@@ -3,6 +3,7 @@
 //! PNGs named by their texture-pack id.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use crate::oim::{self, Image};
@@ -33,31 +34,44 @@ fn hash(data: &[&[u8]]) -> u64 {
     h
 }
 
-/// Writes `models/<folder>/<name>/<name>.gltf` for every model, plus
-/// `models/index.csv`. Returns the number written.
-pub fn export(game: &Path, out: &Path, progress: &mut dyn FnMut(usize, usize)) -> Result<usize, String> {
-    let names = std::fs::read(game.join("disc").join("SLES_529.50")).map(|e| pack::file_names(&e)).unwrap_or_default();
-    let dir = game.join("IMAGE0");
-    let mut files: Vec<(usize, PathBuf)> = std::fs::read_dir(&dir)
-        .map_err(|e| format!("{}: {e} (install the game first)", dir.display()))?
-        .flatten()
-        .filter_map(|e| {
-            let p = e.path();
-            Some((p.file_stem()?.to_str()?.parse().ok()?, p))
-        })
-        .collect();
-    files.sort();
-    let root = out.join("models");
-    std::fs::create_dir_all(&root).map_err(|e| format!("{}: {e}", root.display()))?;
+/// One model of one `IMAGE0` file, as the exporter names it.
+#[derive(Debug, Clone)]
+pub struct Entry {
+    /// `folder/name`: where the export put it (`models/<model>.gltf`).
+    /// Models with the same content in several files share it.
+    pub model: String,
+    /// `IMAGE0` file number and its `LINK` entry index.
+    pub file: usize,
+    pub part: usize,
+    /// True for the first file the content was seen in (the one exported).
+    pub first: bool,
+}
+
+/// What [`scan`] hands its callback for each model part.
+pub struct Found<'a> {
+    pub entry: &'a Entry,
+    pub file_name: &'a str,
+    pub link: &'a pack::Part,
+    pub texture: Option<&'a pack::Part>,
+}
+
+/// Walks the model parts of `files` (number, bytes from `read`) the way the
+/// export names them; `names` = [`pack::file_names`].
+pub fn scan(
+    names: &[String],
+    files: &[usize],
+    read: &mut dyn FnMut(usize) -> Option<Vec<u8>>,
+    progress: &mut dyn FnMut(usize, usize),
+    on: &mut dyn FnMut(&Found<'_>) -> Result<(), String>,
+) -> Result<Vec<Entry>, String> {
     let mut seen: HashMap<u64, String> = HashMap::new();
-    let mut used_dirs: HashSet<String> = HashSet::new();
-    let mut csv = String::from("model,image0_file,original_name,part,kind,group,res,sub,parts,joints,triangles,same_as\n");
-    let mut count = 0;
-    for (fi, (num, path)) in files.iter().enumerate() {
+    let mut used: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    for (fi, &num) in files.iter().enumerate() {
         progress(fi, files.len());
-        let Ok(b) = std::fs::read(path) else { continue };
+        let Some(b) = read(num) else { continue };
         let Some(parts) = pack::link(&b) else { continue };
-        let name = names.get(*num).cloned().unwrap_or_default();
+        let name = names.get(num).cloned().unwrap_or_default();
         for (pi, p) in parts.iter().enumerate() {
             if !is_model_kind(p.kind) || !model::is_model(&p.data) {
                 continue;
@@ -75,8 +89,14 @@ pub fn export(game: &Path, out: &Path, progress: &mut dyn FnMut(usize, usize)) -
                 })
                 .or_else(|| if p.kind == 0x18 { parts.iter().find(|t| t.kind == 0x17 && oim::is_oim(&t.data)) } else { None });
             let key = hash(&[&p.data, tex_part.map_or(&[][..], |t| &t.data[..])]);
+            if let Some(first) = seen.get(&key) {
+                let e = Entry { model: first.clone(), file: num, part: pi, first: false };
+                on(&Found { entry: &e, file_name: &name, link: p, texture: tex_part })?;
+                out.push(e);
+                continue;
+            }
             let src = Source {
-                file: *num,
+                file: num,
                 name: name.clone(),
                 part: pi,
                 kind: if p.kind == 0xc0 { 0x84 } else { p.kind },
@@ -103,65 +123,105 @@ pub fn export(game: &Path, out: &Path, progress: &mut dyn FnMut(usize, usize)) -
                 }
             };
             let Some(m) = model::parse(&p.data) else { continue };
-            let tris: usize = m.parts.iter().flatten().map(|x| x.indices.len() / 3).sum();
-            let rel = format!("{folder}/{mname}");
-            let line = |same: &str| {
-                format!(
-                    "{rel},{num:04},{},{pi},{:02x},{:02x},{:02x},{:02x},{},{},{tris},{same}\n",
-                    name.replace(',', "_"),
-                    p.kind,
-                    p.group,
-                    p.id,
-                    p.sub,
-                    m.parts.len(),
-                    m.joints.len()
-                )
-            };
-            if let Some(first) = seen.get(&key) {
-                csv.push_str(&line(first));
-                continue;
-            }
-            if tris == 0 {
+            if m.parts.iter().flatten().all(|x| x.indices.is_empty()) {
                 continue;
             }
             // Same name, different content (a level's version of an enemy):
             // keep both, numbered.
+            let rel = format!("{folder}/{mname}");
             let mut rel_u = rel.clone();
             let mut k = 2;
-            while used_dirs.contains(&rel_u) {
+            while used.contains(&rel_u) {
                 rel_u = format!("{rel}_{k}");
                 k += 1;
             }
-            used_dirs.insert(rel_u.clone());
-            let mdir = root.join(&folder);
-            let images: Vec<Image> = tex_part.map(|t| oim::decode(&t.data)).unwrap_or_default();
-            let written: std::cell::RefCell<HashSet<u64>> = Default::default();
-            let err: std::cell::RefCell<Option<String>> = Default::default();
-            let mname_u = rel_u.rsplit('/').next().unwrap_or(&mname).to_string();
-            std::fs::create_dir_all(&mdir).map_err(|e| format!("{}: {e}", mdir.display()))?;
-            let tex = |tex_no: u8, clut: u8| -> gltf::TexName {
-                let img = images
-                    .iter()
-                    .find(|i| i.pix == tex_no as usize && i.palette == clut as usize)
-                    .or_else(|| images.iter().find(|i| i.pix == tex_no as usize))?;
-                let file = format!("{:016x}.png", img.id);
-                if written.borrow_mut().insert(img.id) {
-                    if let Err(e) = write_png(&mdir.join(&file), img.width, img.height, &img.texels) {
-                        *err.borrow_mut() = Some(e);
-                    }
-                }
-                Some(file)
-            };
-            gltf::write(&m, &mdir, &mname_u, &tex)?;
-            if let Some(e) = err.into_inner() {
-                return Err(e);
-            }
+            used.insert(rel_u.clone());
             seen.insert(key, rel_u.clone());
-            csv.push_str(&line(""));
-            count += 1;
+            let e = Entry { model: rel_u, file: num, part: pi, first: true };
+            on(&Found { entry: &e, file_name: &name, link: p, texture: tex_part })?;
+            out.push(e);
         }
     }
     progress(files.len(), files.len());
+    Ok(out)
+}
+
+/// The `IMAGE0` file numbers in `game/IMAGE0`, sorted.
+fn image0_files(game: &Path) -> Result<Vec<(usize, PathBuf)>, String> {
+    let dir = game.join("IMAGE0");
+    let mut files: Vec<(usize, PathBuf)> = std::fs::read_dir(&dir)
+        .map_err(|e| format!("{}: {e} (install the game first)", dir.display()))?
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            Some((p.file_stem()?.to_str()?.parse().ok()?, p))
+        })
+        .collect();
+    files.sort();
+    Ok(files)
+}
+
+/// Writes `models/<folder>/<name>.gltf` for every model, plus
+/// `models/index.csv`. Returns the number written.
+pub fn export(game: &Path, out: &Path, progress: &mut dyn FnMut(usize, usize)) -> Result<usize, String> {
+    let names = std::fs::read(game.join("disc").join("SLES_529.50")).map(|e| pack::file_names(&e)).unwrap_or_default();
+    let files = image0_files(game)?;
+    let paths: HashMap<usize, PathBuf> = files.iter().cloned().collect();
+    let nums: Vec<usize> = files.iter().map(|f| f.0).collect();
+    let root = out.join("models");
+    std::fs::create_dir_all(&root).map_err(|e| format!("{}: {e}", root.display()))?;
+    let mut csv = String::from("model,image0_file,original_name,part,kind,group,res,sub,parts,joints,triangles,copy\n");
+    let mut count = 0;
+    let mut read = |n: usize| std::fs::read(paths.get(&n)?).ok();
+    scan(&names, &nums, &mut read, progress, &mut |f: &Found<'_>| {
+        let p = f.link;
+        let Some(m) = model::parse(&p.data) else { return Ok(()) };
+        let tris: usize = m.parts.iter().flatten().map(|x| x.indices.len() / 3).sum();
+        let rel = &f.entry.model;
+        let _ = writeln!(
+            csv,
+            "{},{:04},{},{},{:02x},{:02x},{:02x},{:02x},{},{},{tris},{}",
+            rel,
+            f.entry.file,
+            f.file_name.replace(',', "_"),
+            f.entry.part,
+            p.kind,
+            p.group,
+            p.id,
+            p.sub,
+            m.parts.len(),
+            m.joints.len(),
+            if f.entry.first { "" } else { "copy" }
+        );
+        if !f.entry.first {
+            return Ok(());
+        }
+        let (folder, mname) = rel.rsplit_once('/').unwrap_or(("", rel));
+        let mdir = root.join(folder);
+        let images: Vec<Image> = f.texture.map(|t| oim::decode(&t.data)).unwrap_or_default();
+        let written: std::cell::RefCell<HashSet<u64>> = Default::default();
+        let err: std::cell::RefCell<Option<String>> = Default::default();
+        std::fs::create_dir_all(&mdir).map_err(|e| format!("{}: {e}", mdir.display()))?;
+        let tex = |tex_no: u8, clut: u8| -> gltf::TexName {
+            let img = images
+                .iter()
+                .find(|i| i.pix == tex_no as usize && i.palette == clut as usize)
+                .or_else(|| images.iter().find(|i| i.pix == tex_no as usize))?;
+            let file = format!("{:016x}.png", img.id);
+            if written.borrow_mut().insert(img.id) {
+                if let Err(e) = write_png(&mdir.join(&file), img.width, img.height, &img.texels) {
+                    *err.borrow_mut() = Some(e);
+                }
+            }
+            Some(file)
+        };
+        gltf::write(&m, &mdir, mname, &tex)?;
+        if let Some(e) = err.into_inner() {
+            return Err(e);
+        }
+        count += 1;
+        Ok(())
+    })?;
     std::fs::write(root.join("index.csv"), csv).map_err(|e| e.to_string())?;
     Ok(count)
 }

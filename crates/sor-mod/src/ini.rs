@@ -61,7 +61,8 @@ enabled = true
 # Writes each texture the game draws to mods/_dump/textures as a PNG named
 # by its id, for making texture packs (slow while it runs; off to play).
 # To get every texture without playing: Options > Game > Modding > Export
-# textures and models (or run the game exe with --extract).
+# textures and models (or run the game exe with --extract). Edited models
+# from there go in a mod's models folder (see extracted/README.txt).
 dump_textures = false
 # Prints each mod hook call to the log (for mod authors).
 trace_hooks = false

@@ -74,9 +74,9 @@ Get the textures first, either way:
   `fullscreen.csv` lists the full-screen pictures. Takes about a minute.
   Every model comes out too, as glTF 2.0 in `extracted/models/` (skinned
   characters in their bind pose, levels with their vertex lighting as
-  `COLOR_0`), with the same id-named PNGs beside them. The game does not
-  load edited models yet. (`crates/sor-extract`; the ids were checked
-  against the running game.)
+  `COLOR_0`), with the same id-named PNGs beside them; see "Model swaps"
+  below. (`crates/sor-extract`; the ids were checked against the running
+  game.)
 * **Dump while playing:** set `dump_textures = true` in `mods/mods.ini` and
   play: every texture the game draws is written once to
   `mods/_dump/textures/<id>.png`. This also catches the few textures no
@@ -98,6 +98,39 @@ Turn the dump off to play; writing PNGs costs time while it runs.
 
 `Enhance.bat` (`--enhance textures`) upscales the dump if there is one, else
 the exported textures (exporting them first when needed).
+
+### 2b. Model swaps
+
+Edit an exported model (`extracted/models/...`, see above) in Blender and
+export it as glTF 2.0 (`.glb` or `.gltf`) into `mods/<mod>/models/` under the
+folder and name the export gave it:
+`mods/my-mod/models/enemies-and-npcs/ch05/ch05.glb` (just `ch05.glb` works
+when that name is unique). At start the mod loader builds the game's own
+file for it (`crates/sor-extract/src/import.rs` + `swap.rs`), puts it in
+every `IMAGE0` file that holds that model and replaces those files like
+`files/` does. Built files are cached in `mods/_cache/models/` (rebuilt when
+a glTF, a file beside it or a replaced file changes). `mods-log.txt` lists
+what was swapped, part by part, or why not.
+
+* Same skeleton: keep the bones (`joint00`...) and their rest positions; the
+  game's animations drive them. Weights are free; the game blends the two
+  strongest joints per vertex (in 1/31 steps).
+* Parts: objects/meshes `part00`, `part01`... map to the model's parts. A
+  part missing from the file stays as it was; to hide one, scale it to
+  nothing.
+* Materials: each must use one of the model's own textures (material or
+  image named by the texture id, as exported). New pictures: repaint an
+  existing texture with a texture pack (any size).
+* Free: vertices, triangles, UVs (repeats are fine), normals, more detail.
+  Face shapes (morphs) are kept: each new vertex follows the nearest
+  original one. Level geometry (`*_level`) keeps its baked light from
+  `COLOR_0`.
+* The new model reuses the old one's space in the file, so a model about
+  the size of the original costs no extra memory; much bigger models take
+  more of the area's memory.
+
+Checked headless: a boot to the cell with the player model swapped for its
+own unchanged export, and with an edited one.
 
 ### 3. Scripts: hooks on any game function
 

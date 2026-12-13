@@ -13,6 +13,8 @@ sor-sim.workspace = true
 sor-platform.workspace = true
 sor-machine = { path = "../sor-machine" }
 sor-gs = { path = "../sor-gs", default-features = false }
+# Model swaps: edited glTF models -> game model files.
+sor-extract.workspace = true
 # Pure-Rust WebAssembly interpreter for script mods (deterministic, fuel-limited).
 wasmi = { version = "2", default-features = false, features = ["std", "validate"] }
 toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }

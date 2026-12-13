@@ -11,6 +11,8 @@ pub mod model;
 pub mod models;
 pub mod gltf;
 pub mod fullscreen;
+pub mod import;
+pub mod swap;
 
 use std::path::Path;
 
@@ -77,7 +79,24 @@ models\\
   (File > Import > glTF 2.0). The textures beside each model are the same
   id-named PNGs, so an edited texture goes into a mod as above.
   index.csv lists every model, where it comes from and which copies are
-  the same. The game cannot load edited models yet.
+  the same.
+
+  To swap a model: edit it in Blender and export it as glTF 2.0 (.glb or
+  .gltf) into mods\\<your mod>\\models\\ under the same folder and name the
+  export gave it, for example
+    mods\\my-mod\\models\\enemies-and-npcs\\ch05\\ch05.glb
+  (a mod folder needs a mod.toml with at least: [mod] name = \"My mod\").
+  The game builds its own files from it at start (cached afterwards) and
+  replaces the model everywhere it is used. Rules:
+    - keep the skeleton: same bones (joint00, joint01, ...), not moved;
+      weights are free (the game blends the two strongest per vertex)
+    - keep the objects named part00, part01, ...: a part you delete from
+      the file stays as it was in the game
+    - materials must use one of the model's own textures (the PNG names);
+      repaint them with a texture mod as above
+    - mesh, UVs and normals are free, and you can add detail; face shapes
+      (expressions) follow the nearest original vertex
+  mods\\mods-log.txt says what was swapped, or why not.
 
 Making this again: in the game, Options (F1) > Game > Modding > Export
 textures and models, or run \"Shadow of Rome.exe\" --extract.

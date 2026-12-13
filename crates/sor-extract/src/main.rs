@@ -1,10 +1,41 @@
 //! `sor-extract GAME_FOLDER OUT [--no-models] [--no-textures]`: every
 //! texture and model of the installed game, sorted into folders. The same
 //! as `reforged --extract`.
+//!
+//! `sor-extract --import GAME_FOLDER MODELS_DIR OUT`: builds the game files
+//! for the edited models in MODELS_DIR (a mod's `models` folder) into
+//! OUT/IMAGE0/NNNN.bin, as the mod loader does at start.
 
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let pos: Vec<&String> = a.iter().filter(|x| !x.starts_with("--")).collect();
+    if a.iter().any(|x| x == "--import") {
+        if pos.len() < 3 {
+            eprintln!("usage: sor-extract --import GAME_FOLDER MODELS_DIR OUT");
+            std::process::exit(2);
+        }
+        let game = std::path::Path::new(pos[0]);
+        let names = std::fs::read(game.join("disc").join("SLES_529.50")).map(|e| sor_extract::pack::file_names(&e)).unwrap_or_default();
+        let files: Vec<usize> = (0..622).filter(|n| game.join("IMAGE0").join(format!("{n:04}.bin")).exists()).collect();
+        let swaps = sor_extract::swap::find(std::path::Path::new(pos[1]));
+        let o = sor_extract::swap::build(&names, &files, &mut |n| std::fs::read(game.join("IMAGE0").join(format!("{n:04}.bin"))).ok(), &swaps, &mut |_, _| {});
+        let dir = std::path::Path::new(pos[2]).join("IMAGE0");
+        let _ = std::fs::create_dir_all(&dir);
+        for l in &o.log {
+            eprintln!("{l}");
+        }
+        for b in &o.built {
+            let p = dir.join(format!("{:04}.bin", b.file));
+            if let Err(e) = std::fs::write(&p, &b.bytes) {
+                eprintln!("{}: {e}", p.display());
+            }
+        }
+        for e in &o.errors {
+            eprintln!("error: {e}");
+        }
+        eprintln!("{} file(s) built", o.built.len());
+        std::process::exit(i32::from(!o.errors.is_empty()));
+    }
     if pos.len() < 2 {
         eprintln!("usage: sor-extract GAME_FOLDER OUT [--no-models] [--no-textures]   (GAME_FOLDER = the installed game/ folder)");
         std::process::exit(2);
