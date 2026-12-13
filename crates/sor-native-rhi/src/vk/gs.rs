@@ -430,8 +430,14 @@ impl VkNative {
     /// when the GS shaders could not be made.
     pub fn encode_gs_native(&mut self, batch: &GsBatchVk<'_>, cb: vk::CommandBuffer) -> bool {
         let ctx = self.ctx.clone();
-        if self.gs.is_none() && GsState::new(&ctx).is_err() {
-            return false;
+        if self.gs.is_none() {
+            match GsState::new(&ctx) {
+                Ok(s) => self.gs = Some(s),
+                Err(e) => {
+                    eprintln!("native vk: gs shaders: {e}");
+                    return false;
+                }
+            }
         }
         let mut tex_sets: HashMap<[vk::ImageView; 4], vk::DescriptorSet> = HashMap::new();
         let mut new_sets: Vec<(vk::DescriptorSet, [vk::ImageView; 4])> = Vec::new();

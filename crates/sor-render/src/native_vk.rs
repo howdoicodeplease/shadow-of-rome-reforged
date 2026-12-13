@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use rhi_vk::ash::vk;
 use rhi_vk::cmd::{self, Use};
-use rhi_vk::resource::{Buffer, Image};
+use rhi_vk::resource::{Buffer, Image, MemoryLocation};
 use sor_gs::regs::psm;
 
 /// The colour format the GS passes write (`Rgba16Float` in wgpu).
@@ -468,6 +468,117 @@ fn depth_scale(st: &sor_gs::draw::DrawState) -> f32 {
     }
 }
 
+/// A native Vulkan renderer for a GS command list: batches draws per
+/// target, submits at every VSync, and reads the displayed target back.
+pub struct NativeRenderer {
+    ctx: Arc<rhi_vk::Context>,
+    frames: rhi_vk::cmd::Frames,
+    gs: GsFrame,
+}
+
+impl NativeRenderer {
+    pub fn new(ctx: Arc<rhi_vk::Context>, scale: [f32; 2]) -> Result<Self, String> {
+        let frames = rhi_vk::cmd::Frames::new(&ctx, 2).map_err(|e| e.to_string())?;
+        let gs = GsFrame::new(ctx.clone(), scale)?;
+        Ok(NativeRenderer { ctx, frames, gs })
+    }
+
+    pub fn settings_scale(&self) -> [f32; 2] {
+        self.gs.scale()
+    }
+
+    pub fn set_scale(&mut self, scale: [f32; 2]) {
+        self.gs.set_scale(scale);
+    }
+
+    /// Runs one frame's GS commands; submits at VSyncs (and at the end when
+    /// the list has none).
+    pub fn execute(&mut self, cmds: &[sor_gs::draw::Command], mem: &sor_gs::LocalMemory) {
+        let mut cb = self.frames.begin().expect("native vk: begin frame");
+        let mut open = true;
+        for c in cmds {
+            match c {
+                sor_gs::draw::Command::Draw(d) => {
+                    self.gs.draw(d, mem);
+                }
+                sor_gs::draw::Command::VSync { .. } => {
+                    self.gs.encode(cb);
+                    self.frames.submit(&[], &[]).expect("native vk: submit");
+                    cb = self.frames.begin().expect("native vk: begin frame");
+                    open = true;
+                }
+                // Native items and CPU memory writes are not on this path
+                // yet; the PS2 GS draws carry the picture.
+                sor_gs::draw::Command::Native { .. }
+                | sor_gs::draw::Command::MemWrite { .. }
+                | sor_gs::draw::Command::MemRead(_) => {}
+            }
+        }
+        if open {
+            self.gs.encode(cb);
+            self.frames.submit(&[], &[]).expect("native vk: submit");
+        }
+        let _ = self.frames.wait_all();
+    }
+
+    /// Reads the displayed frame as RGBA8, top-left first.
+    pub fn read_display(&mut self, regs: &sor_gs::regs::PrivRegs) -> Option<(u32, u32, Vec<u8>)> {
+        let main = if regs.en(0) { 0 } else if regs.en(1) { 1 } else { return None };
+        let c = regs.circuit(main);
+        self.read_target(tkey(c.fbp, c.fbw))
+    }
+
+    /// Reads one target as RGBA8.
+    pub fn read_target(&mut self, key: u32) -> Option<(u32, u32, Vec<u8>)> {
+        let _ = self.frames.wait_all();
+        let t = self.gs.targets.target(key);
+        let (w, h) = (t.image.extent.width, t.image.extent.height);
+        let n = (w as u64) * (h as u64) * 8;
+        let out = Buffer::new(&self.ctx, n, vk::BufferUsageFlags::TRANSFER_DST, MemoryLocation::GpuToCpu, "native readback").ok()?;
+        self.ctx
+            .submit_now(|cb| {
+                cmd::transition(&self.ctx, cb, &t.image, Use::COLOR_TARGET, Use::COPY_SRC);
+                cmd::copy_image_to_buffer(&self.ctx, cb, &t.image, &out);
+                cmd::transition(&self.ctx, cb, &t.image, Use::COPY_SRC, Use::COLOR_TARGET);
+            })
+            .ok()?;
+        let data = out.read()?;
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for i in (0..data.len()).step_by(8) {
+            for c in 0..4 {
+                let h = u16::from_le_bytes([data[i + c * 2], data[i + c * 2 + 1]]);
+                rgba.push((half_to_f32(h).clamp(0.0, 1.0) * 255.0).round() as u8);
+            }
+        }
+        Some((w, h, rgba))
+    }
+}
+
+/// IEEE half to f32 (the target format is `Rgba16Float`).
+fn half_to_f32(h: u16) -> f32 {
+    let sign = (h >> 15) as u32;
+    let exp = ((h >> 10) & 0x1f) as u32;
+    let frac = (h & 0x3ff) as u32;
+    let bits = if exp == 0 {
+        if frac == 0 {
+            sign << 31
+        } else {
+            let mut e = 127 - 15 + 1;
+            let mut f = frac;
+            while f & 0x400 == 0 {
+                f <<= 1;
+                e -= 1;
+            }
+            (sign << 31) | ((e as u32) << 23) | ((f & 0x3ff) << 13)
+        }
+    } else if exp == 0x1f {
+        (sign << 31) | 0x7f80_0000 | (frac << 13)
+    } else {
+        (sign << 31) | ((exp + 127 - 15) << 23) | (frac << 13)
+    };
+    f32::from_bits(bits)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -476,5 +587,52 @@ mod tests {
     fn keys_keep_fbp_and_width() {
         assert_eq!(tkey(0x1234, 10), 0x1234 | (10 << 16));
         assert_eq!(tkey(0x1234, 0), 0x1234 | (1 << 16));
+    }
+
+    /// Draws one opaque triangle through the native GS path and reads it
+    /// back. Skips when the machine has no Vulkan 1.3 device.
+    #[test]
+    fn draws_a_triangle_without_wgpu() {
+        use sor_gs::draw::{Command, Draw, DrawKind, DrawState, Vertex};
+        use sor_gs::regs::Scissor;
+        let ctx = match rhi_vk::Context::new(&rhi_vk::Options::default()) {
+            Ok(c) => Arc::new(c),
+            Err(e) => {
+                eprintln!("skipping native-vk test: {e}");
+                return;
+            }
+        };
+        let mut r = match NativeRenderer::new(ctx, [1.0, 1.0]) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("skipping native-vk test: {e}");
+                return;
+            }
+        };
+        let mut st = DrawState::default();
+        st.scissor = Scissor(0 | (63 << 16) | (0 << 32) | (63 << 48));
+        st.abe = false;
+        let v = |x: f32, y: f32| Vertex { x, y, z: 0, rgba: [255, 0, 0, 128], s: 0.0, t: 0.0, q: 1.0, fog: 255 };
+        let d = Draw {
+            state: st,
+            vertices: vec![v(4.0, 4.0), v(60.0, 4.0), v(4.0, 60.0)],
+            kind: DrawKind::Triangles,
+            texture: None,
+            palette: None,
+            path: 1,
+        };
+        let mem = sor_gs::LocalMemory::default();
+        r.execute(&[Command::Draw(d), Command::VSync { field: 0 }], &mem);
+        let (w, h, px) = r.read_target(tkey(0, 1)).expect("read native target");
+        assert!(w >= 64 && h >= 64);
+        let at = |x: u32, y: u32| {
+            let i = ((y * w + x) * 4) as usize;
+            [px[i], px[i + 1], px[i + 2], px[i + 3]]
+        };
+        // Inside the triangle is red; the untouched corner is still black.
+        let inside = at(8, 8);
+        assert!(inside[0] > 200 && inside[1] < 40, "inside {inside:?}");
+        let outside = at(56, 56);
+        assert!(outside[0] < 40, "outside {outside:?}");
     }
 }
