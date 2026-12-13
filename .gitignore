@@ -118,3 +118,9 @@ census-out/
 # NVIDIA DLSS SDK (not ours to commit; see docs/BUILDING.md)
 /dlss-sdk/
 nvngx_dlss.dll
+
+# Release output (Make release.bat, Pack mod.bat) and what the launcher's
+# extras download or make on this PC
+/dist/
+/wide-art-tools/
+/launcher.ini

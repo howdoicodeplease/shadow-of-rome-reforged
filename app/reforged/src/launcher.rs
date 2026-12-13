@@ -279,3 +279,49 @@ pub fn extract(what: &str) -> Result<(), String> {
     println!("Done. See {} for what is where and how to use it in a mod.", out.join("README.txt").display());
     Ok(())
 }
+
+/// The mod folder `--wide-art` writes the 16:9 pictures into.
+pub const WIDE_ART_MOD: &str = "widescreen-pictures";
+
+/// `--wide-art`: makes 16:9 versions of the game's full-screen 4:3 pictures
+/// on this PC, from the player's own installed game: exports the textures
+/// if needed, then runs the outpainting script in `tools\wide-art` (SDXL
+/// inpainting through Python; the script sets up its own environment on
+/// first use). The pictures go into `mods\widescreen-pictures\wide-art`.
+/// Nothing game-derived ships with the release: it is all made here.
+pub fn wide_art() -> Result<(), String> {
+    let folder = crate::display::game_folder();
+    let _ = std::env::set_current_dir(&folder);
+    let game = ensure_installed(None)?;
+    let out = extract_dir();
+    let src = out.join("textures");
+    if !src.join("ui").is_dir() {
+        println!("Exporting the game's textures into {} first", src.display());
+        export(&game, &out, sor_extract::What { textures: true, models: false })?;
+    }
+    let tools = folder.join("tools").join("wide-art");
+    let mod_dir = folder.join("mods").join(WIDE_ART_MOD);
+    let status = if cfg!(windows) {
+        let script = tools.join("generate.bat");
+        if !script.is_file() {
+            return Err(format!("{} is missing: download the release again", script.display()));
+        }
+        std::process::Command::new(&script).arg(&src).arg(&mod_dir).status()
+    } else {
+        std::process::Command::new("python3")
+            .arg(tools.join("generate_wide_art.py"))
+            .arg(&src)
+            .arg(&mod_dir)
+            .arg("--keep")
+            .arg(tools.join("keep.csv"))
+            .status()
+    };
+    match status {
+        Ok(s) if s.success() => {
+            println!("16:9 menu art is in {}. In game: F1 > Display > Menu screens.", mod_dir.join("wide-art").display());
+            Ok(())
+        }
+        Ok(s) => Err(format!("the 16:9 menu art generator stopped ({s})")),
+        Err(e) => Err(format!("could not run the 16:9 menu art generator: {e}")),
+    }
+}

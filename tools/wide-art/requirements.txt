@@ -1,0 +1,7 @@
+# The 16:9 menu art generator (generate_wide_art.py). PyTorch is installed
+# first, from download.pytorch.org (CUDA build); see generate.bat.
+diffusers>=0.30
+transformers>=4.44
+accelerate>=0.33
+safetensors>=0.4
+pillow>=10

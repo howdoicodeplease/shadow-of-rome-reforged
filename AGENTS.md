@@ -87,14 +87,17 @@ audio, PC features) is built around it without changing it. Not a remake.
 | `crates/sor-install` | First-run install from the disc image into `game/` |
 | `crates/sor-extract` | Texture + glTF model export, model swaps |
 | `crates/sor-enhance` | Offline enhance steps (`Enhance.bat`) |
-| `app/reforged` | The exe: window, settings (`display.rs`, `settings_menu.rs`), pacing (`pacer.rs`, `inbetween.rs`), overlay |
+| `app/reforged` | The exe: launcher window (`launcher_ui.rs`, softbuffer; jobs in `launcher.rs`), window, settings (`display.rs`, `settings_menu.rs`), pacing (`pacer.rs`, `inbetween.rs`), overlay |
 
 Tools (`tools/`): `scene-test` (regression suite), `ps2-census` (what still
 uses VU1/GS and which game routine sent it), `gfx-replay` (replays a
 `.sorgfx.zst` recording headless to PNGs), `native-diff` (picture diff),
 `boot-shot`, `ee-oracle` / `port-check` / `structgen` / `ee-capture`
 (port verification), `decomp2rs`, `dwarf2rs`, `resumegen`, `sor-modtool`,
-`e-install/sorpkg.py` (safe installs + commit).
+`e-install/sorpkg.py` (safe installs + commit), `release/` (`Make release.bat`: the
+Windows release zip, no game data; `Pack mod.bat`: a mod folder as a drop-in zip;
+see docs/release/RELEASING.md), `wide-art/` (16:9 menu art generator the launcher runs
+on the player's PC).
 
 ## 5. Build and test
 
@@ -206,6 +209,10 @@ Each item: where it stands and where to start. Owner's hardware: RTX 5080,
     cloth/hair rules per character (code built in `sor-native`, not wired),
     Mega Geometry (needs own TLAS in rhi-vk), RT on DX12 checks, finishing the
     function-by-function port.
+
+Releases: never put game data or anything made from it (16:9 pictures,
+texture packs, extracted assets) in the release zip; the release script
+checks an allowlist. The 16:9 pictures are generated on the player's PC.
 
 ## 8. Gotchas
 

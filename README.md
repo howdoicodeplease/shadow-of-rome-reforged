@@ -10,6 +10,11 @@ function and checked against the original machine code. A modern engine
 **No game content is included or distributed.** To play, you need your own
 copy of the game as a disc image.
 
+**Players:** download the release zip, run `Shadow of Rome.exe` and install
+from your disc image in the launcher; see [docs/release/README.txt](docs/release/README.txt).
+Licence: MIT OR Apache-2.0 ([LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE));
+third-party notices in [docs/release/THIRD-PARTY-NOTICES.md](docs/release/THIRD-PARTY-NOTICES.md).
+
 > **AI agents and new contributors:** read [AGENTS.md](AGENTS.md) first: rules, workspace map, how to build and test, how to prove the sim is still bit-exact, and the prioritised TODO list.
 
 ## Rules

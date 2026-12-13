@@ -1,0 +1,453 @@
+id,folder,picture,part,keep,type,visible_rows,reason
+00414f6c3eda20fe,ui/story/story14,0,1,yes,plain,0-448,
+014acec65fd5d22f,ui/mission/miss06_e,0,0,yes,scene,0-512,
+01b6a56a4c9d8dcc,ui/etc/controller_a_j,1,0,no,,4-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+031520b852d5254b,ui/etc/gameover_f,2,0,yes,plain,0-448,
+0322033d5b6161b5,ui/levels/stage05/area052,0,21,no,,2-432,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+03282dcaa126b0c1,ui/etc/picture_10,0,0,yes,scene,0-448,
+03b8148366f2efdc,ui/etc/gameover_i,3,0,no,,17-489,mostly transparent (14% opaque): text/graphic overlay drawn over another screen
+0428aa20f2874bcd,ui/story/story15,0,1,yes,plain,0-448,
+04ae1cb84c5e3412,ui/etc/battle_result,2,0,no,scene,0-448,wide version not good enough yet
+04fa30b0509ac765,ui/etc/controller_o_s,1,0,no,,4-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+050f4e25d5ea8cf5,ui/levels/stage10/area102,0,23,no,,33-416,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+053571ed52893142,ui/levels/stage0c/area0c7,0,17,no,,1-403,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+054fd5fec9495cfa,ui/etc/controller_c_g,1,0,no,,0-0,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+055d0962af6e16e2,ui/etc/omake_top_s,3,0,yes,framed,0-448,
+059f5b21724a1949,ui/etc/omake_title_05,0,0,yes,scene,0-448,
+05d8e263210dd9f2,ui/etc/controller_c_e,1,0,no,,5-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+05db26be902790e2,ui/story/story0f,0,1,yes,plain,0-448,
+0647f941bff4e31f,ui/levels/stage0b/area0bd,0,23,no,,1-448,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+0776d6fa12b9a9b0,ui/story/story02,0,1,yes,framed,0-448,
+08307cef23c3b271,ui/etc/controller_c_i,1,0,no,,0-0,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+083fd5e63dee5e25,ui/etc/picture_34,0,0,yes,scene,0-448,
+085c4e7f99cb5e74,ui/etc/controller_o_g,1,0,no,,4-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+091d2b524a5983db,ui/etc/picture_25,0,0,yes,scene,0-448,
+0980bac1b055407f,ui/etc/demo01,0,0,yes,scene,0-512,
+09e18e4b2b86e639,ui/levels/stage0e/area0e2,0,24,no,,1-448,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+09ed77c601766b11,ui/etc/picture_45,0,0,yes,scene,0-448,
+0b2a97a73a5d63e7,ui/briefing/brief0004,0,0,yes,framed,0-448,
+0bdd3b6b65949fcf,ui/briefing/brief0024,0,0,yes,framed,0-448,
+0cdcdcd762679765,ui/levels/stage0c/area0cd,0,21,no,,0-512,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+0e291864ae70d6dc,ui/chapter/chapter13,0,0,yes,scene,0-448,
+0e63b95370e0c833,ui/etc/controller_a_j,1,0,no,,4-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+0ee1d5adc6c0cb7d,ui/etc/jumpmap00,0,9,no,,5-158,area-select menu: button sprite sheet / font
+0f4b7a4f92eb59af,ui/etc/omake_title_04_f,0,0,yes,scene,0-448,
+1089855db216395f,ui/levels/stage0d/area0d1,0,24,no,,0-448,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+10e9a3bac0946a1b,ui/etc/omake_title_03_i,0,0,yes,scene,0-448,
+1194db0501f04f5d,ui/etc/demo01,0,1,yes,scene,0-512,
+11be9a85af488a66,ui/etc/picture_35,0,0,yes,scene,0-448,
+1202274f4f5d05f4,ui/chapter/chapter0b,0,0,yes,scene,0-448,
+12b87e3aa7211434,ui/levels/stage0b/area0b4,0,23,no,,28-407,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+144ab7a3fca72206,ui/story/story10,0,1,yes,plain,0-448,
+1467959548bdc16b,ui/result/result00,0,0,yes,scene,0-448,
+146b06bb95f01fd6,ui/etc/gameover_f,0,0,yes,plain,0-448,
+14c26839d1e0ac56,ui/etc/controller_e,1,0,no,,4-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+14c5e61239fbb9d8,ui/etc/picture_40,0,0,yes,scene,0-448,
+150272cf79477c20,ui/etc/sys_lang,0,0,no,,0-498,font / text glyph sheet
+155f54dc281220e5,ui/etc/omake_title_03_f,0,0,yes,scene,0-448,
+15629832cb98e4f6,ui/levels/stage0a/area0a6,0,19,no,,1-448,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+15ad4fe01fe40557,ui/story/story03,1,5,no,,1-504,story file extra page: menu sprites / font
+16bf0de939d19086,ui/etc/omake_top_s,0,0,yes,framed,0-448,
+1718c7fc836411a5,ui/chapter/chapter08,0,0,yes,plain,0-448,
+172a852d6643380a,ui/etc/controller_a_s,1,0,no,,5-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+182951ae617864ac,ui/etc/picture_27,0,0,yes,scene,0-448,
+19c2535702af0274,ui/etc/picture_46,0,0,yes,scene,0-448,
+19edc6375b30b8cf,ui/etc/controller_a_e,1,0,no,,4-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+1aa2770a8b040eaa,ui/levels/stage01/area010,0,17,no,,37-393,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+1ac9d7eb0e95e27f,ui/etc/controller_c_s,1,0,no,,4-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+1b51d218d8e20cfc,ui/etc/controller_o_e,1,0,no,,0-0,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+1b65e577dfedcd73,ui/levels/stage0e/area0ee,0,21,no,,1-448,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+1bad093e8f065be1,ui/briefing/brief0003,0,0,yes,framed,0-448,
+1c6261d561a321d7,ui/levels/stage11/area113,0,14,no,,17-431,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+1c76352c6679cd8d,ui/etc/controller_o_j,1,0,no,,6-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+1fb103941ec622fa,ui/levels/stage02/area023,0,24,no,,38-412,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+2018c14cabbbc958,ui/etc/controller_c_e,1,0,no,,4-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+20497384d9e5bcb6,ui/mission/miss05_e,0,0,yes,scene,0-512,
+20bbca88101021b4,ui/etc/omake_title_05_i,0,0,yes,scene,0-448,
+224ba36706a0a384,ui/etc/controller_o_f,1,0,no,,4-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+225c512776077088,ui/etc/omake_title_02_i,0,0,yes,scene,0-448,
+2298d9226f713132,ui/etc/picture_39,0,0,yes,scene,0-448,
+22c321cbbd436387,ui/levels/stage11/area112,0,15,no,,17-431,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+22fd7f4a55277a66,ui/story/story03,1,7,no,,1-504,story file extra page: menu sprites / font
+232ed06d4e71e0cb,ui/etc/picture_06,0,0,yes,plain,0-448,
+23a4c6c010599a05,ui/chapter/chapter06,0,0,yes,scene,0-448,
+244e4ad6d5cacbe8,ui/briefing/brief0002,0,0,yes,framed,0-448,
+2471d1270ca6f8ef,ui/etc/controller_c_f,1,0,no,,4-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+26085d4adc9d306c,ui/etc/controller_a_i,1,0,no,,4-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+269413c9d7bb1891,ui/etc/controller_o_j,1,0,no,,0-0,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+26bad1f8703124d9,ui/etc/gameover_g,3,0,no,,24-490,mostly transparent (13% opaque): text/graphic overlay drawn over another screen
+270c729fc75ef063,ui/etc/picture_47,0,0,yes,scene,0-448,
+2820ce42714f27c3,ui/levels/stage08/area082,0,21,no,,60-386,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+2910f7ab882832ad,ui/levels/stage03/area035,0,11,no,,64-370,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+2916f7dc54268532,ui/levels/stage11/area115,0,17,no,,17-431,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+298fcc4b35c01896,ui/etc/init_e,0,1,no,,0-512,font / text glyph sheet
+299bf72a801f3f91,ui/etc/controller_o_i,1,0,no,,4-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+29b7581475f82881,ui/etc/controller_o_e,1,0,no,,4-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+29dc8eb75c5b1956,ui/etc/omake_title_01_s,0,0,yes,plain,0-448,
+2a0c48781fa23e3d,ui/story/story08,0,1,yes,framed,0-448,
+2aa5b3391c9b2e36,ui/briefing/brief0008,0,0,yes,framed,0-448,
+2b291bf83f0c7c03,ui/story/story03,1,6,no,,1-504,story file extra page: menu sprites / font
+2b8dd2ab28a9507b,ui/levels/stage02/area025,0,24,no,,1-448,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+2bb2c41ce22c1ccd,ui/briefing/brief0010,0,0,yes,framed,0-448,
+2d1d38deb010a69e,ui/etc/picture_24,0,0,yes,scene,0-448,
+2d3c861e8a615933,ui/etc/controller_a_i,1,0,no,,5-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+2d4f53b28fd74cce,ui/mission/miss00_e,0,0,yes,scene,0-512,
+2d6b456337ab21b7,ui/levels/stage04/area040,0,24,no,,15-428,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+2eb2b729ee30b161,ui/chapter/chapter0e,0,0,yes,scene,0-448,
+2f05e23eea4eff7f,ui/etc/controller_o_s,1,0,no,,4-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+2f499b7620880252,ui/etc/omake_title_01_g,0,0,yes,plain,0-448,
+30b2449e1e471a4d,ui/briefing/brief0031,0,0,yes,framed,0-448,
+32855c94b4c149a6,ui/story/story03,0,1,yes,framed,0-448,
+32ccb319ac937d58,ui/levels/stage01/area011,0,17,no,,11-441,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+33f9aab57fe5a1fd,ui/etc/picture_17,0,0,yes,plain,0-448,
+357e9d46a123f482,ui/etc/controller_a_s,1,0,no,,4-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+368c3b139f723ccd,ui/briefing/brief0000,0,0,yes,framed,0-448,
+36a88309db129c80,ui/levels/stage0e/area0e7,0,25,no,,67-364,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+3728e26aa6aca075,ui/etc/omake_title_03_g,0,0,yes,scene,0-448,
+3749e23fba19f93d,ui/etc/gameover,2,0,yes,plain,0-448,
+3827314fc810c7f2,ui/etc/credit,1,0,no,,0-448,credits: flat grey / scrolling text overlay
+38580b52986e5420,ui/levels/stage11/area114,0,23,no,,17-431,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+391941f16a1b6e33,ui/etc/controller_a_i,1,0,no,,0-0,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+3933701d2e1e0054,ui/levels/stage0b/area0b0,0,23,no,,29-400,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+39792a50914cf6f5,ui/levels/stage10/area106,0,14,no,,33-416,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+397b0192e8fda83b,ui/chapter/chapter10,0,0,yes,scene,0-448,
+3a7a62f178f9863b,ui/etc/picture_29,0,0,yes,scene,0-448,
+3ad215943f9fb1b3,ui/etc/picture_21,0,0,yes,scene,0-448,
+3bb7f75367dad46d,ui/levels/stage02/area022,0,19,no,,34-509,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+3cb4e0db9023b589,ui/etc/art_gallery,1,0,no,,0-254,"half-height texture (thumbnail strip / banner), not a full screen"
+3d1016196b82e20d,ui/mission/miss04_e,0,0,yes,scene,0-512,
+3d5f0a6d889fe5dd,ui/etc/omake_title_02_s,0,0,yes,scene,0-448,
+3eb053ce6090d63f,ui/etc/art_gallery_i,0,0,yes,framed,0-506,
+3eb46252e2e9ce4f,ui/briefing/brief0009,0,0,yes,framed,0-448,
+40b06476c2cbc59d,ui/etc/controller_a_i,1,0,no,,4-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+40c90f88dcd1e05a,ui/etc/sys_lang,0,2,no,,4-59,font / text glyph sheet
+40e10bf75045cd8c,ui/etc/picture_19,0,0,yes,plain,0-448,
+42b4a707bb5a5c33,ui/etc/battleselect,1,0,no,,4-253,menu button sprite sheet
+42e9192edd71a82e,ui/etc/controller_o_i,1,0,no,,4-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+43159cf9979ffdc0,ui/levels/stage07/area072,0,19,no,,11-431,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+43504c65503e5384,ui/etc/gameover_s,2,0,yes,plain,0-448,
+446cc23ad1759fa0,ui/levels/stage08/area08c,0,24,no,,42-404,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+45cd744a43a036f1,ui/etc/picture_09,0,0,yes,plain,0-448,
+45d3b271c6a10f1f,ui/chapter/chapter03,0,0,yes,scene,0-448,
+469ffa9ff11e729f,ui/etc/picture_44,0,0,yes,scene,0-448,
+46e3e8f34040861d,ui/etc/battle_result,3,0,yes,scene,0-448,
+4740a8aea3ca8b72,ui/etc/gameover_i,2,0,yes,plain,0-448,
+47547f5108f1f7fa,ui/chapter/chapter14,0,0,yes,scene,0-448,
+47681e92889e3711,ui/etc/controller_c_j,1,0,no,,4-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+47e6f4905d33b2bc,ui/etc/gameover,1,0,no,,49-207,mostly transparent (6% opaque): text/graphic overlay drawn over another screen
+48459c17cfc6b51e,ui/levels/stage0e/area0e9,0,22,no,,28-425,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+488264917da9e260,ui/etc/omake_top_g,3,0,yes,framed,0-448,
+495e36e683d78f72,ui/etc/controller_a_g,1,0,no,,5-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+49aebe6b2e5cef25,ui/levels/stage0c/area0c2,0,21,no,,35-407,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+4acba4dad38edf08,ui/story/story0d,0,1,yes,plain,0-448,
+4bba39dd85a64483,ui/etc/controller_c_s,1,0,no,,0-0,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+4cbcf32384456e92,ui/etc/controller_a_f,1,0,no,,0-0,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+4cc6c7cc7a4a2445,ui/etc/picture_08,0,0,yes,scene,0-448,
+4cfac8230e96dddc,ui/briefing/brief0022,0,0,yes,framed,0-448,
+4cfe76dbdc5a8d6b,ui/mission/miss0a_e,0,0,yes,plain,0-512,
+4d99c3df7177c2a7,ui/etc/controller_o_g,1,0,no,,6-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+4e9901e79f691ced,ui/etc/controller_c_e,1,0,no,,0-0,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+4fa11ec8003b915e,ui/levels/stage0d/area0d0,0,19,no,,0-448,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+509f92c4934facfa,ui/etc/jumpmap00,0,3,no,,1-504,area-select menu: button sprite sheet / font
+50c6bcf00a777fd1,ui/etc/art_gallery,3,0,no,,0-254,"half-height texture (thumbnail strip / banner), not a full screen"
+510bc71789baa6e1,ui/levels/stage04/area045,0,19,no,,27-419,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+5186b0c338b3e287,ui/levels/stage08/area089,0,20,no,,42-404,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+5195e367c36d1279,ui/etc/controller_a_f,1,0,no,,5-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+51b2b96c172ca2dd,ui/levels/stage08/area086,0,17,no,,42-404,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+51ed20cc772d6a51,ui/etc/picture_23,0,0,yes,plain,0-448,
+53ad9b908e7c7b5a,ui/levels/stage0b/area0b1,0,22,no,,5-410,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+541882b45c5aba1b,ui/story/story00,0,0,no,,0-448,story file extra page: menu sprites / font
+543447841cf8a9a7,ui/etc/title,1,0,yes,scene,0-499,
+5481130e6e46a6c2,ui/levels/stage0b/area0b7,0,18,no,,19-429,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+54f0175aa6369707,ui/etc/gameover_s,3,0,no,,22-490,mostly transparent (15% opaque): text/graphic overlay drawn over another screen
+557784eb8d16b0e1,ui/etc/controller01e,1,0,no,,4-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+557d864efe974dd8,ui/etc/picture_05,0,0,yes,plain,0-448,
+558ed80f21ba5827,ui/levels/stage0b/area0b5,0,23,no,,0-448,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+55905103a2b9e7de,ui/levels/stage0c/area0c9,0,28,no,,16-432,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+55911ccb4168e4ec,ui/etc/controller_c_f,1,0,no,,5-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+55d0087574a6f489,ui/story/story12,0,1,yes,plain,0-448,
+571ffd31dbffa706,ui/etc/picture_38,0,0,yes,scene,0-448,
+5740054571ad9a6b,ui/levels/stage11/area119,0,19,no,,20-428,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+578bf40a48318343,ui/etc/controller_a_g,1,0,no,,4-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+588b97118732adc5,ui/etc/picture_01,0,0,yes,plain,0-448,
+5927523da85c65f3,ui/briefing/brief0005,0,0,yes,framed,0-448,
+5aa6e7a67028fead,ui/etc/controller01e,1,0,no,,0-0,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+5d10fb74b50139fc,ui/levels/stage05/area051,0,23,no,,6-430,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+5d9eb5f890793298,ui/etc/picture_12,0,0,yes,scene,0-448,
+5ddbf17d0ae18f13,ui/chapter/chapter12,0,0,yes,scene,0-448,
+5e8f24d92b6ba9d3,ui/levels/stage10/area103,0,14,no,,33-416,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+5f24521762cdc75d,ui/result/result00,1,0,no,,13-244,"half-height texture (thumbnail strip / banner), not a full screen"
+5f45b4ad07c41f2b,ui/etc/omake_top,3,0,yes,framed,0-448,
+5f69cc60d8eecde6,ui/levels/stage08/area087,0,23,no,,42-404,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+5fe2b0fc1d5b4d0d,ui/briefing/brief0016,0,0,yes,framed,0-448,
+602c8c0b1b90de1b,ui/etc/controller_c_f,1,0,no,,4-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+60f46e776cf3a6a0,ui/etc/controller_o_e,1,0,no,,4-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+61cbf45c6492cf77,ui/etc/controller_a_e,1,0,no,,6-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+635c1e8a1cdf6e96,ui/etc/art_gallery,4,0,no,,0-254,"half-height texture (thumbnail strip / banner), not a full screen"
+63af5b6033dd1345,ui/etc/credit,0,0,no,,0-0,credits: flat grey / scrolling text overlay
+63bd213849208e78,ui/levels/stage02/area020,0,18,no,,23-416,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+63ff473259d3fc50,ui/etc/picture_13,0,0,yes,scene,0-448,
+64d8bef6a3e29984,ui/levels/stage0e/area0e5,0,23,no,,65-393,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+64ef95e6ce61c2db,ui/etc/controller_o_s,1,0,no,,0-0,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+6586bb2f8f0f9fe9,ui/mission/miss01_e,0,0,yes,scene,0-512,
+65af0abef80fc079,ui/etc/controller_c_i,1,0,no,,5-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+665497cc0a969baf,ui/levels/stage0e/area0e4,0,17,no,,48-399,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+66d15f1bf9f390bd,ui/levels/stage09/area094,0,20,no,,14-431,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+68027a27938ca6b8,ui/etc/controller_e,1,0,no,,5-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+686bde23bea00d0e,ui/etc/jumpmap00i,0,2,no,,1-504,area-select menu: button sprite sheet / font
+68ae0b981eef3cad,ui/briefing/brief0033,0,0,yes,framed,0-448,
+68c02af0a61187c9,ui/etc/controller_c_i,1,0,no,,4-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+6927ac8893d9a6b0,ui/etc/picture_43,0,0,yes,scene,0-448,
+695125031dbc1995,ui/mission/miss09_e,0,0,yes,plain,0-512,
+6a5ea2700aa0bfe9,ui/chapter/chapter09,0,0,yes,scene,0-448,
+6a6c1302a80815c8,ui/etc/gameover,0,0,yes,plain,0-448,
+6a7a720ba7d4d009,ui/briefing/brief0006,0,0,yes,framed,0-448,
+6a8e0ce0b56ec672,ui/etc/picture_31,0,0,yes,scene,0-448,
+6bbcf8f1e4a2d888,ui/etc/omake_title_01_f,0,0,yes,plain,0-448,
+6cbd90b87ddc1282,ui/etc/controller01e,1,0,no,,6-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+6cdfd9af078c3303,ui/etc/controller_c_g,1,0,no,,4-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+6db3c7497642c878,ui/mission/mis000,0,0,no,,0-512,"two halves of one wider picture (picture 0 and 1): needs joint handling, left for later"
+6ddb0027664b6267,ui/etc/gameover_s,0,0,yes,plain,0-448,
+6e129d7f151b682f,ui/etc/gameover_i,0,0,yes,plain,0-448,
+6e6f278df6b9e6f7,ui/etc/omake_top_g,0,0,yes,framed,0-448,
+6e7129d0c1f8d452,ui/etc/omake_title_03_s,0,0,yes,scene,0-448,
+6eca910c9babea5f,ui/etc/picture_16,0,0,yes,plain,0-448,
+6ee6cf80ac61720d,ui/levels/stage0b/area0b2,0,23,no,,30-422,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+6f8eaf75edd800e5,ui/etc/sys_lang,0,0,no,,4-499,font / text glyph sheet
+6fe0cb9cbe8f0b5b,ui/story/story03,0,2,no,,0-448,story file extra page: menu sprites / font
+705fd5ef19ac5b26,ui/etc/jumpmap00s,0,2,no,,1-504,area-select menu: button sprite sheet / font
+7074ad569b228b08,ui/story/story16,0,1,yes,plain,0-448,
+7094a069cb126a12,ui/etc/omake_top_i,3,0,yes,framed,0-448,
+7173963e61593fdc,ui/etc/controller_c_g,1,0,no,,4-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+734a3c2ffd73d7a3,ui/etc/controller_o_j,1,0,no,,4-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+740137f87ea6af10,ui/etc/gameover_g,1,0,no,,49-205,mostly transparent (6% opaque): text/graphic overlay drawn over another screen
+741c022684627f65,ui/levels/stage08/area085,0,18,no,,42-404,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+74307e7c019f3e31,ui/etc/controller_e,1,0,no,,4-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+7499ccf88eacd8be,ui/levels/stage0a/area0a0,0,19,no,,1-448,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+75a9a2e813e8fa55,ui/etc/gameover_j,3,0,no,,26-475,mostly transparent (8% opaque): text/graphic overlay drawn over another screen
+75f942783b995136,ui/levels/stage04/area043,0,22,no,,13-509,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+764a27aaab37f78f,ui/etc/gameover_f,3,0,no,,25-489,mostly transparent (11% opaque): text/graphic overlay drawn over another screen
+768ec27acce068ac,ui/story/story17,0,1,yes,plain,0-448,
+76cef4c1b0371ccb,ui/etc/picture_26,0,0,yes,scene,0-448,
+77b4d79491ffb157,ui/etc/controller_o_g,1,0,no,,0-0,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+77dc38fc46e96b16,ui/levels/stage0c/area0cf,0,25,no,,10-400,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+77e951f8d0607379,ui/etc/controller_a_f,1,0,no,,4-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+794b938e352673db,ui/etc/controller_o_f,1,0,no,,0-0,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+79b6c50a11f51650,ui/story/story20,0,1,yes,framed,0-448,
+79e6ceeb6857c252,ui/etc/controller_a_g,1,0,no,,4-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+7a1f8cba33bb1227,ui/story/story01,0,1,yes,framed,0-448,
+7ca3279cc96e6ea6,ui/levels/stage09/area093,0,22,no,,1-448,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+7e01aa0f7ed4f355,ui/levels/stage07/area076,0,24,no,,11-431,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+7e157da595924978,ui/story/story21,0,1,yes,framed,0-448,
+801954ce35e1ed7c,ui/story/story00,0,1,yes,framed,0-448,
+807d438453759da5,ui/etc/omake_title_02_g,0,0,yes,scene,0-448,
+80c8ac7ab1d9e545,ui/briefing/brief0019,0,0,yes,framed,0-448,
+81322cc8b241a7ee,ui/etc/picture_18,0,0,yes,plain,0-448,
+81fb7f130c48618a,ui/etc/picture_07,0,0,yes,plain,0-448,
+8206891b2847510a,ui/etc/picture_11,0,0,yes,plain,0-448,
+8227cbbd7d52aeb6,ui/etc/controller_o_e,1,0,no,,4-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+83921768e2d3936b,ui/etc/omake_title_02_f,0,0,yes,scene,0-448,
+850d946e1a7b97a3,ui/levels/stage04/area042,0,24,no,,15-430,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+862db082bafabf5e,ui/etc/controller_a_j,1,0,no,,0-0,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+87bc5757911a0da5,ui/mission/miss02_e,0,0,yes,scene,0-512,
+88a249b9effadd19,ui/etc/controller_c_f,1,0,no,,4-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+890a32d98a455fbb,ui/levels/stage01/area012,0,19,no,,41-396,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+8a353026f1e6fbf9,ui/levels/stage0c/area0c6,0,15,no,,77-357,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+8a7518d49ab1688e,ui/levels/stage0e/area0e3,0,22,no,,0-447,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+8c63548ffdf8643f,ui/etc/picture_15,0,0,yes,plain,0-448,
+8cf005fd67e8d0ce,ui/levels/stage07/area077,0,26,no,,10-431,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+8dec15abb8a021b8,ui/etc/battle_result,1,0,yes,scene,0-512,
+8e02241466595242,ui/levels/stage0b/area0b3,0,23,no,,22-420,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+8e277fb03e09349b,ui/etc/picture_36,0,0,yes,scene,0-448,
+8ede84eda99d54f9,ui/chapter/chapter11,0,0,yes,scene,0-448,
+8f706a0c37c940a7,ui/briefing/brief0026,0,0,yes,framed,0-448,
+8fa1166a7076e5a5,ui/briefing/brief0023,0,0,yes,framed,0-448,
+90522b967ab73709,ui/etc/picture_14,0,0,yes,plain,0-448,
+922549fff8942531,ui/story/story03,1,4,no,,1-504,story file extra page: menu sprites / font
+935b8ae12f2733ba,ui/etc/controller_o_g,1,0,no,,4-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+948b53e12723324a,ui/story/story07,0,1,yes,framed,0-448,
+94b61fbab5ecd3a9,ui/levels/stage07/area075,0,22,no,,11-431,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+94dcc46f1dc044d3,ui/etc/controller_a_s,1,0,no,,4-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+955b10d7fa5ed551,ui/etc/picture_30,0,0,yes,scene,0-448,
+957cfe3772bd83d5,ui/story/story11,0,1,yes,plain,0-448,
+95816566dcbd6337,ui/levels/stage0b/area0b8,0,39,no,,21-427,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+96378943c103568c,ui/etc/controller_o_i,1,0,no,,4-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+97072d749f6bf809,ui/etc/controller_a_f,1,0,no,,4-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+9747e26ee7c2a779,ui/etc/init_e,0,2,no,,0-512,font / text glyph sheet
+97702d8e2ccc103c,ui/story/story05,0,1,yes,plain,0-448,
+984c2973b30f580c,ui/briefing/brief0025,0,0,yes,framed,0-448,
+986682ca46134b62,ui/etc/palselect,0,4,no,,0-448,language / video-mode menu sprites
+98b022d4dde643cb,ui/etc/omake_title_05_f,0,0,yes,scene,0-448,
+995b1e904412fe8f,ui/etc/controller_c_i,1,0,no,,4-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+999b6a562b0d68bc,ui/etc/battle_result,0,0,yes,scene,0-448,
+999bb62215459771,ui/etc/palselect,0,1,no,,0-448,language / video-mode menu sprites
+9a553574cad747cb,ui/levels/stage0a/area0a4,0,26,no,,1-448,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+9a9c17a87a4e139c,ui/etc/controller_c_j,1,0,no,,0-0,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+9ac84309701c80aa,ui/etc/omake_title_04,0,0,yes,scene,0-448,
+9b522efafda3f1ae,ui/briefing/brief0012,0,0,yes,framed,0-448,
+9be4cbbd571a81e7,ui/levels/stage0c/area0c5,0,23,no,,0-499,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+9e2f2fce73fb0620,ui/levels/stage01/area014,0,19,no,,21-427,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+9f5fcc1fa0b050e0,ui/etc/controller_o_s,1,0,no,,4-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+a02e9e3f1ea18e96,ui/etc/battle_result_j,2,0,yes,scene,0-448,
+a0e064d3b7cd4ef2,ui/chapter/chapter00,0,0,yes,scene,0-448,
+a14c0ed1d1bbf5c3,ui/story/story04,0,1,yes,framed,0-448,
+a1acf124676e4c3f,ui/mission/miss0b_e,0,0,yes,plain,0-512,
+a22f6d29d41ace62,ui/levels/stage0e/area0e8,0,18,no,,85-368,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+a2fe250728c8de9e,ui/etc/controller_o_i,1,0,no,,6-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+a3e5ecd318fbec02,ui/etc/omake_top_i,0,0,yes,framed,0-448,
+a60ea55817b5ccfe,ui/levels/stage0c/area0c0,0,22,no,,45-400,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+a7a10adbadc29a54,ui/etc/controller_c_j,1,0,no,,4-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+a7d6a7a6e4843588,ui/chapter/chapter05,0,0,yes,scene,0-448,
+a8317479c5883c6b,ui/etc/palselect,0,3,no,,3-152,language / video-mode menu sprites
+a8992dae02f4e676,ui/etc/battle_result,4,0,yes,scene,0-512,
+aa2637de549f6696,ui/etc/controller_o_j,1,0,no,,4-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+ab6131cb27eaf54d,ui/etc/controller_c_e,1,0,no,,4-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+ab6ce803c5ab382a,ui/etc/omake_top,0,0,yes,framed,0-448,
+aca9baea2a9874d1,ui/etc/picture_42,0,0,yes,scene,0-448,
+ad5eee28d88139a2,ui/etc/controller01e,1,0,no,,4-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+ad611eb9c27a6471,ui/etc/palselect,3,1,no,,2-462,language / video-mode menu sprites
+adf1473549c3f14a,ui/etc/art_gallery,0,0,yes,framed,0-506,
+af35e8563423c26c,ui/chapter/chapter0a,0,0,yes,scene,0-448,
+af76b6d0b0bb861a,ui/levels/stage10/area105,0,23,no,,33-416,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+afcf8089302bd1b6,ui/etc/gameover_i,1,0,no,,49-201,mostly transparent (5% opaque): text/graphic overlay drawn over another screen
+affd743186a91c04,ui/briefing/brief0011,0,0,yes,framed,0-448,
+b0581c1c04d39525,ui/etc/omake_title_04_s,0,0,yes,scene,0-448,
+b1246716966e3b45,ui/levels/stage07/area073,0,22,no,,11-431,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+b13240b3e194cf8a,ui/etc/omake_title_04_g,0,0,yes,scene,0-448,
+b14ccac49709e6a9,ui/etc/omake_title_02,0,0,yes,scene,0-448,
+b171dc34f211fa95,ui/briefing/brief0014,0,0,yes,framed,0-448,
+b1879f63a6bcac0b,ui/etc/controller_c_i,1,0,no,,4-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+b1891d913adf89b8,ui/etc/controller_c_j,1,0,no,,4-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+b20e0d2f54cf0bc7,ui/levels/stage11/area117,0,25,no,,17-431,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+b2193b2b556bf865,ui/etc/jumpmap00,0,4,no,,1-504,area-select menu: button sprite sheet / font
+b26f630504e0c19b,ui/levels/stage03/area031,0,34,no,,30-416,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+b29d0b8ca685a806,ui/etc/controller_a_s,1,0,no,,0-0,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+b384a40f59d8b8fe,ui/etc/palselect,1,1,yes,scene,0-448,
+b51644ec35f69629,ui/etc/picture_04,0,0,yes,plain,0-448,
+b533332627b09cf6,ui/etc/controller_a_e,1,0,no,,0-0,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+b563928e5f822429,ui/levels/stage01/area016,0,18,no,,13-431,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+b5b3b9c958b15f1a,ui/etc/gameover_s,1,0,no,,49-197,mostly transparent (6% opaque): text/graphic overlay drawn over another screen
+b76b45644d4273e0,ui/etc/controller_a_s,1,0,no,,4-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+b84a68546dbe62a2,ui/etc/picture_37,0,0,yes,scene,0-448,
+b89a78d9f2316806,ui/levels/stage0b/area0b6,0,14,no,,19-424,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+b89ab3467967c967,ui/briefing/brief0030,0,0,yes,framed,0-448,
+b8d1e875592e7304,ui/result/result00,0,10,no,,4-156,"half-height texture (thumbnail strip / banner), not a full screen"
+b8d773fa0f947897,ui/etc/picture_33,0,0,yes,scene,0-448,
+b99b8d4bcfa8226f,ui/chapter/chapter0c,0,0,yes,scene,0-448,
+ba2fa162e0449f2e,ui/levels/stage01/area013,0,21,no,,41-397,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+bc15afb22fa1f015,ui/levels/stage0c/area0c8,0,15,no,,82-357,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+bc1903db54876663,ui/etc/controller_a_j,1,0,no,,4-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+bd5939d9c82346c3,ui/etc/controller_a_g,1,0,no,,0-0,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+bd9512d689376c0f,ui/mission/mis000,1,0,no,,0-512,"two halves of one wider picture (picture 0 and 1): needs joint handling, left for later"
+bd97329182e6a8e6,ui/etc/omake_title_04_i,0,0,yes,scene,0-448,
+bdec5ba4459b391d,ui/levels/stage02/area024,0,22,no,,26-427,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+bf9cd548cf259b8a,ui/etc/controller_e,1,0,no,,4-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+bfa462fc5bb358d5,ui/etc/omake_title_01_i,0,0,yes,plain,0-448,
+bfc1e29b9585117a,ui/story/story0c,0,1,yes,plain,0-448,
+c05c1fd614c41983,ui/etc/controller_a_f,1,0,no,,4-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+c0878d323bdda164,ui/levels/stage09/area095,0,11,no,,19-419,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+c096e01d9656c6e8,ui/mission/miss08_e,0,0,yes,plain,0-512,
+c0a27afb61c47a5d,ui/mission/result,0,0,yes,plain,0-512,
+c136435bc33e4ce1,ui/mission/miss00,0,2,no,,0-512,extra part 2 of a multi-part file: sprite/overlay page
+c33fad8a3b344315,ui/etc/controller_o_s,1,0,no,,6-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+c39a83eed84c30b7,ui/etc/jumpmap00,0,5,no,,1-504,area-select menu: button sprite sheet / font
+c45d422e53a12a30,ui/etc/controller_c_e,1,0,no,,4-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+c4f95fe062989679,ui/levels/stage0c/area0c4,0,20,no,,0-448,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+c51dc12541af5f30,ui/etc/controller_a_g,1,0,no,,4-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+c56d7864b42ab5b0,ui/etc/omake_title_05_g,0,0,yes,scene,0-448,
+c7231e52e208462b,ui/etc/jumpmap00,0,6,no,,1-504,area-select menu: button sprite sheet / font
+c7b8ef0e172a9d50,ui/chapter/chapter0f,0,0,yes,scene,0-448,
+c97d60ff4e9ee1fa,ui/etc/omake_top_f,3,0,yes,framed,0-448,
+ca35add3681d057b,ui/etc/controller_a_j,1,0,no,,5-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+ca3d73aadae4f5f1,ui/levels/stage01/area015,0,18,no,,22-438,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+cac7c5a58f9d4136,ui/mission/miss07_e,0,0,yes,scene,0-512,
+cb765a38bc4c44b5,ui/etc/title_f,1,0,yes,scene,0-503,
+cb9c2f30c0129ee5,ui/etc/controller_c_s,1,0,no,,5-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+cba299ffe14a2d13,ui/etc/art_gallery,2,0,no,,0-254,"half-height texture (thumbnail strip / banner), not a full screen"
+cbcb962bc27786b4,ui/chapter/chapter04,0,0,yes,scene,0-448,
+cc4023c6ca950bb8,ui/levels/stage0c/area0c3,0,25,no,,16-427,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+cd5a1880493a8c9d,ui/chapter/chapter01,0,0,yes,scene,0-448,
+cd72a55b1df0ac65,ui/etc/controller_o_f,1,0,no,,4-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+ce03c3a6e918131c,ui/etc/picture_41,0,0,yes,scene,0-448,
+cf0e45a8ec519473,ui/etc/controller_a_e,1,0,no,,4-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+d13ad6037d3267cd,ui/etc/omake_title_05_s,0,0,yes,scene,0-448,
+d17e3c00dbb75c12,ui/etc/art_gallery_g,0,0,yes,framed,0-506,
+d30af6a3547c8a8d,ui/etc/picture_20,0,0,yes,scene,0-448,
+d331bb2374b18d3d,ui/story/story0a,0,1,yes,framed,0-448,
+d4cb295791d57fe5,ui/levels/stage0b/area0ba,0,24,no,,60-390,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+d5a8b74112cb09c3,ui/levels/stage08/area088,0,22,no,,42-404,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+d6506865a25d4f3d,ui/etc/gameover_g,0,0,yes,plain,0-448,
+d7b5aae9bfe710a1,ui/etc/demo,0,0,no,,0-512,SMPTE colour bars test card
+d7f5df62a91b3117,ui/etc/controller_o_g,1,0,no,,4-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+d85a5e7af2d7bd58,ui/etc/picture_22,0,0,yes,scene,0-448,
+d86cdb8d26709b00,ui/story/story13,0,1,yes,plain,0-448,
+db85a87f67705405,ui/etc/gameover_g,2,0,yes,plain,0-448,
+dda6a0e2af1a96b0,ui/briefing/brief0021,0,0,yes,framed,0-448,
+de3199283a0fd3d6,ui/briefing/brief00,0,0,yes,framed,0-448,
+de68f49a677a4e54,ui/levels/stage0a/area0a2,0,21,no,,1-448,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+df3528b99d557eb8,ui/etc/controller_o_i,1,0,no,,0-0,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+df601e5fc90320af,ui/etc/svld_sys,0,0,yes,framed,0-448,
+df7d531dfecf8978,ui/etc/picture_28,0,0,yes,scene,0-448,
+e02e2fcf2cd5c958,ui/story/story04,0,17,no,,5-159,"half-height texture (thumbnail strip / banner), not a full screen"
+e04296cbca1766b9,ui/levels/stage02/area021,0,17,no,,75-372,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+e2196b2be9440f32,ui/story/story03,1,3,no,,1-504,story file extra page: menu sprites / font
+e35087a2ffed8d82,ui/levels/stage10/area109,0,21,no,,58-372,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+e4e4d7322f9496ef,ui/levels/stage04/area041,0,24,no,,0-490,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+e548257d0d75d1fc,ui/etc/controller_c_f,1,0,no,,0-0,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+e574906e88fb90fb,ui/story/story03,1,8,no,,1-504,story file extra page: menu sprites / font
+e5872d051e83b668,ui/chapter/chapter07,0,0,yes,scene,0-448,
+e66805ac7e3d1fa3,ui/levels/stage0c/area0c1,0,27,no,,25-435,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+e688920f3e6bd62c,ui/etc/controller_c_g,1,0,no,,4-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+e6ebbd1813561c8b,ui/etc/controller_c_g,1,0,no,,5-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+e70b0f1a761e6284,ui/levels/stage08/area084,0,21,no,,42-404,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+e7bc202ff5c280f5,ui/etc/art_gallery_f,0,0,yes,framed,0-506,
+e9228cde33a71125,ui/levels/stage0b/area0b9,0,18,no,,29-414,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+ea3a28e190fb57b7,ui/levels/stage07/area079,0,18,no,,14-429,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+ea499ebd96b9dd3f,ui/etc/art_gallery_s,0,0,yes,framed,0-506,
+ea4c6f3cec0a915f,ui/etc/picture_32,0,0,yes,scene,0-448,
+ea55f2b72500bc36,ui/briefing/brief0027,0,0,yes,framed,0-448,
+eaa76d2c87551196,ui/etc/init_e,0,1,no,,1-64,font / text glyph sheet
+eb23c57c6b00d228,ui/briefing/brief0001,0,0,yes,framed,0-448,
+ebb4cf587a4ef8ec,ui/story/story09,0,1,yes,plain,0-448,
+ec546b985dcfca98,ui/etc/controller_a_e,1,0,no,,4-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+eccf91d7304f9b39,ui/etc/gameover,3,0,no,,23-489,mostly transparent (8% opaque): text/graphic overlay drawn over another screen
+ed470db02c720ac7,ui/etc/savesys,0,0,yes,framed,0-448,
+ed5da694624c2097,ui/etc/controller_o_f,1,0,no,,4-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+eda54ed1d3ce018e,ui/story/story0e,0,1,yes,plain,0-448,
+ee34c46d5c38e225,ui/levels/stage0e/area0ef,0,22,no,,1-448,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+ee6a6db020c7ce68,ui/etc/controller_o_e,1,0,no,,6-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+ee80ac2178e3e8e9,ui/etc/controller_o_j,1,0,no,,4-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+ee9b6ba5977c5885,ui/etc/omake_top_f,0,0,yes,framed,0-448,
+f03e3a91e92333ec,ui/briefing/brief0020,0,0,yes,framed,0-448,
+f0c244ab38b11d05,ui/etc/controller_c_s,1,0,no,,4-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+f1214c90982f182c,ui/briefing/brief0007,0,0,yes,framed,0-448,
+f134c6f0ca2fdea6,ui/story/story06,0,1,yes,framed,0-448,
+f1d49c7517a1e8fd,ui/levels/stage11/area116,0,16,no,,17-431,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+f2ab28314e4942d7,ui/etc/controller_a_i,1,0,no,,4-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+f2ca716e8bda9b54,ui/etc/omake_title_03,0,0,yes,scene,0-448,
+f302b4be45b2e524,ui/briefing/brief0015,0,0,yes,framed,0-448,
+f3a293a4ce8c5f53,ui/levels/stage10/area107,0,26,no,,33-416,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+f4e4bad0645e441d,ui/etc/controller_c_s,1,0,no,,4-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+f55c1329a0e2c66b,ui/etc/demo01,0,2,yes,scene,0-512,
+f6b0a969f09a953c,ui/etc/picture_48,0,0,yes,scene,0-448,
+f72f899b9bb882cb,ui/levels/stage05/area056,0,27,no,,1-448,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+f86fe9f498884cdc,ui/etc/omake_title_01,0,0,yes,plain,0-448,
+f880501ca56cbc00,ui/levels/stage07/area074,0,12,no,,11-431,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+f8932bc92da80cfa,ui/story/story0b,0,1,yes,framed,0-448,
+f92d654dd939c99f,ui/etc/saveload,0,0,yes,framed,0-448,
+f9e54ecf90fff2a0,ui/etc/picture_03,0,0,yes,scene,0-448,
+fa2d383c5f8506b3,ui/levels/stage07/area071,0,23,no,,11-431,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+fa81f589f3cd3d01,ui/mission/result,0,1,no,,0-512,extra part 1 of a multi-part file: sprite/overlay page
+fa91ac91941b64d5,ui/chapter/chapter0d,0,0,yes,scene,0-448,
+fb41e76d21dfe8e5,ui/etc/palselect,2,1,no,,9-416,language / video-mode menu sprites
+fc14ccc6554f080a,ui/briefing/brief0028,0,0,yes,framed,0-448,
+fc325c4f7d6a6326,ui/etc/controller_o_f,1,0,no,,6-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+fc36c268d38bd988,ui/etc/controller_c_j,1,0,no,,6-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+fc834ecc012c0106,ui/mission/miss03_e,0,0,yes,scene,0-512,
+fc8c2d6e29db3f9f,ui/etc/jumpmap00,0,0,no,,0-448,area-select menu: button sprite sheet / font
+fc9ab61f291b2059,ui/briefing/brief0029,0,0,yes,framed,0-448,
+fcff93043f369fc7,ui/etc/picture_02,0,0,yes,scene,0-448,
+fdb985b8f120dfc7,ui/levels/stage05/area050,0,22,no,,32-408,"pause-screen area map: parchment overlay with transparent surround, not full-screen"
+fe0e12a95dfa0a9b,ui/etc/controller_e,1,0,no,,0-0,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+fe301eef60b8e64b,ui/etc/controller01e,1,0,no,,4-500,"controls help screen: sprite sheet (diagram, labels, icons packed together)"
+ff7ffa71af530aae,ui/etc/battleselect,0,0,no,,0-448,menu button sprite sheet

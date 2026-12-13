@@ -108,6 +108,26 @@ folder as `Shadow of Rome.exe` and `Shadow of Rome (debug).exe`, launched
 directly (the debug exe turns debug tools and full backtraces on by itself).
 Both append crashes to `crash-log.txt`. See docs/BUILDING.md.
 
+## The launcher window (Dec 13)
+
+`Shadow of Rome.exe` with no arguments opens the launcher window
+(`app/reforged/src/launcher_ui.rs`): the main `display.ini` settings (click
+cycles, right-click goes back; written at once, other lines and comments
+kept), install from disc image / check game files, the optional extras
+(enhanced textures, upscale movies, 16:9 menu art, export) and Play. It is
+drawn with the menus' software canvas through `softbuffer` (no GPU needed).
+Each job runs as the same exe with its flag (`--install ISO`,
+`--verify-data`, `--enhance textures|movies`, `--wide-art`, `--extract all`)
+in its own console window that waits for a key at the end; Play starts
+`--play game` as a new process and closes the launcher (winit allows one
+event loop per process). `launcher.ini` `show = off` skips it when the game
+is installed; `--launcher` shows it anyway. A disc image dropped onto the
+exe still installs and plays straight away.
+
+`--wide-art` exports the textures if needed, then runs
+`tools\wide-art\generate.bat` (Python venv + PyTorch + SDXL inpainting in
+`wide-art-tools\`) into `mods\widescreen-pictures\wide-art`.
+
 ## Not done yet
 
 Textures and models stay inside the LINK packs in the game's own formats.

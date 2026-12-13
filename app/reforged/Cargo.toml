@@ -29,6 +29,8 @@ sor-audio.workspace = true
 cpal = "0.18"
 wgpu = "31"
 winit = "0.30"
+# The launcher window: the menus' software canvas shown without a GPU.
+softbuffer = "0.4"
 gilrs = "0.11"
 # DualSense / DualShock 4 over raw HID (pure-Rust backends, no C).
 hidapi = { version = "2.6", default-features = false, features = ["windows-native", "linux-native-basic-udev"] }

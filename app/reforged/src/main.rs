@@ -36,6 +36,7 @@ mod timing;
 mod gamepad;
 mod input;
 mod launcher;
+mod launcher_ui;
 mod menus;
 mod mods;
 mod inbetween;
@@ -78,6 +79,10 @@ struct Args {
     dropped: Option<std::path::PathBuf>,
     /// `--enhance movies|textures|all`, `--fast`, `--only IMAGE1/0005`.
     enhance: Option<String>,
+    /// `--wide-art`: generate the 16:9 menu art on this PC.
+    wide_art: bool,
+    /// `--launcher`: show the launcher even when it is switched off.
+    show_launcher: bool,
     /// `--extract [textures|models|all]`: export the game's textures and
     /// models for modding (see `sor_extract`).
     extract: Option<String>,
@@ -110,6 +115,8 @@ fn parse_args() -> Args {
         timing_demo: false,
         dropped: None,
         enhance: None,
+        wide_art: false,
+        show_launcher: false,
         extract: None,
         fast: false,
         only: Vec::new(),
@@ -156,6 +163,8 @@ fn parse_args() -> Args {
             "--verify-data" => args.verify_data = true,
             "--timing-demo" => args.timing_demo = true,
             "--enhance" => args.enhance = it.next(),
+            "--wide-art" => args.wide_art = true,
+            "--launcher" => args.show_launcher = true,
             "--extract" => {
                 let mut what = "all".to_string();
                 if let Some(v) = it.next() {
@@ -173,6 +182,8 @@ fn parse_args() -> Args {
                 println!("reforged [GAME.iso] [--windowed]   (the launcher: on first run, installs the game from your disc image, then plays)");
                 println!("reforged --install GAME.iso   (install the game data into the game folder, then exit)");
                 println!("reforged --verify-data   (check the installed game data against the disc it came from)");
+                println!("reforged --launcher   (show the launcher window even when it is switched off in launcher.ini)");
+                println!("reforged --wide-art   (optional: make 16:9 versions of the menu and briefing pictures on this PC with AI outpainting)");
                 println!("reforged --enhance movies|textures|all [--fast] [--only IMAGE1/0005]   (optional: AI-upscale movies; upscale the game's textures and make PBR maps)");
                 println!("reforged --extract [textures|models|all]   (export every texture as id-named PNGs and every model as glTF into the extracted folder, for modding)");
                 println!("reforged --timing-demo [--seconds S] [--fps N]   (--fps 0 = uncapped)");
@@ -227,6 +238,13 @@ fn main() {
         }
         return;
     }
+    if args.wide_art {
+        if let Err(e) = launcher::wide_art() {
+            launcher::show_error(&e);
+            std::process::exit(1);
+        }
+        return;
+    }
     if let Some(iso) = args.install.clone() {
         if let Err(e) = launcher::ensure_installed(Some(iso)) {
             launcher::show_error(&e);
@@ -248,6 +266,17 @@ fn main() {
         let folder = display::game_folder();
         if let Err(e) = std::env::set_current_dir(&folder) {
             eprintln!("reforged: {}: {e}", folder.display());
+        }
+        // The launcher window (settings, install, extras, Play), unless the
+        // player switched it off and the game is installed, or a disc image
+        // was dropped onto the exe (that installs and plays straight away).
+        let installed = sor_install::installed(&launcher::data_dir()).is_ok();
+        if args.dropped.is_none() && (args.show_launcher || !installed || launcher_ui::wanted(&folder)) {
+            if let Err(e) = launcher_ui::run(folder) {
+                launcher::show_error(&e);
+                std::process::exit(1);
+            }
+            return;
         }
         match launcher::ensure_installed(args.dropped.take()) {
             Ok(dir) => args.play = Some(dir),
