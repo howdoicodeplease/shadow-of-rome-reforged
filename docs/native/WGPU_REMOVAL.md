@@ -23,6 +23,28 @@ change.
 
 Parity tests: `crates/sor-native-rhi/tests/match_wgpu.rs`.
 
+## Headless native-Vulkan picture work (2026-12-13)
+
+`tools/native-vk-scene` loads a scene snapshot, runs the game headless and
+draws the whole GS stream with `sor_render::native_vk::NativeRenderer`
+(no wgpu, no window), writing the displayed target to PNG. This is the
+parity loop for the GS path while the app still renders with wgpu.
+
+The cell scene now comes through that path with its geometry, HUD and
+palettes. Fixes that made it work (all in `sor_render/src/native_vk.rs`):
+
+- Passes only merge while consecutive, so clears/copies keep GS order.
+- FBMSK masks channels (alpha-only masks and single R/G/B writes).
+- Frame-buffer sources keep TEX0's window for wrapping; palettized reads
+  (T8H/T4HL/T4HH) bind the CLUT; Z buffers are copied in for modes 6-9.
+- Fresh colour/depth targets clear on first use; sampled targets copy
+  before the pass that reads them (feedback allowed).
+
+Remaining: the scene's light-map composition still shows vertical
+darkening bands (the game's per-64px lighting blocks). Next step: capture
+`0x80078` at composite time (mid-frame readback) and compare its alpha
+indices and palette against the wgpu GS run.
+
 ## What is still wgpu
 
 | Area | Files | Why it blocks removal |

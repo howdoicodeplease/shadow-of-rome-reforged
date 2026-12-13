@@ -452,7 +452,9 @@ impl GsFrame {
                 } else {
                     self.targets.keys().into_iter().find(|&k| k & 0xffff == page)
                 };
-                if let Some(src) = target.filter(|&k| k != key) {
+                if let Some(src) = target {
+                    // The draw target itself is allowed (feedback): the
+                    // scratch copy is made before the pass reads it.
                     source = Some(src);
                     tex_mode = match p {
                         psm::CT24 => 2,
