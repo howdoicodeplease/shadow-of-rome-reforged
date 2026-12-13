@@ -34,39 +34,117 @@ pub struct Inbetween {
     finished: bool,
     /// When the request in flight was made (None: none in flight).
     asked_at: Option<Instant>,
+    /// When a request of the frame before was made, still unanswered.
+    stale_asked: Option<Instant>,
     /// A picture of the held frame came back.
     shown: bool,
+    /// An in-between frame (not the fallback) of it was shown.
+    shown_replay: bool,
     /// How long a replay takes, smoothed (asked to answered).
     cost: Option<Duration>,
+    /// Held game frames in a row of which no in-between frame was shown,
+    /// and until when frames are not held after too many (see `hold`).
+    misses: u32,
+    backoff_until: Option<Instant>,
+    /// Counts since start, for bug reports (`line`).
+    pub stats: Stats,
 }
+
+/// Counts of what happened, for bug reports.
+#[derive(Default, Clone, Copy, Debug)]
+pub struct Stats {
+    pub real: u64,
+    pub held: u64,
+    pub asked: u64,
+    pub shown: u64,
+    pub stale: u64,
+    pub fallback: u64,
+    pub backoffs: u64,
+}
+
+/// Held frames in a row with no in-between frame shown before holding
+/// stops for a while (it only adds delay then).
+const MISSES: u32 = 8;
+const BACKOFF: Duration = Duration::from_secs(2);
 
 impl Inbetween {
     /// A game picture came in; `held` when it was not drawn for showing
     /// (in-between frames will show it).
     pub fn real(&mut self, now: Instant, held: bool) {
+        self.stats.real += 1;
+        if self.held {
+            // The frame before: did any in-between frame of it show?
+            if self.shown_replay {
+                self.misses = 0;
+            } else {
+                self.misses += 1;
+                if self.misses >= MISSES {
+                    self.misses = 0;
+                    self.backoff_until = Some(now + BACKOFF);
+                    self.stats.backoffs += 1;
+                }
+            }
+        }
+        if held {
+            self.stats.held += 1;
+        }
+        self.shown_replay = false;
         self.gen += 1;
         self.real_at = Some(now);
         self.held = held;
         self.finished = !held;
-        self.asked_at = None;
+        // An answer still on its way belongs to the frame before.
+        self.stale_asked = self.asked_at.take();
         self.shown = false;
     }
 
     /// A request made with `gen` came back: whether to show its picture.
     pub fn done(&mut self, gen: u64, replay: bool, now: Instant) -> bool {
-        if gen != self.gen {
-            return false;
-        }
-        if let (Some(at), true) = (self.asked_at, replay) {
+        // The cost counts late answers too (a stale one took longer than
+        // the game frame: the estimate must learn that).
+        if let (Some(at), true) = (self.asked_at.or(self.stale_asked), replay) {
             let took = now.saturating_duration_since(at);
             self.cost = Some(match self.cost {
                 Some(c) => (c * 3 + took) / 4,
                 None => took,
             });
         }
+        if gen != self.gen {
+            self.stale_asked = None;
+            self.stats.stale += 1;
+            return false;
+        }
         self.asked_at = None;
         self.shown = true;
+        if replay {
+            self.shown_replay = true;
+            self.stats.shown += 1;
+        } else {
+            self.stats.fallback += 1;
+        }
         true
+    }
+
+    /// Whether to hold the next game frame for in-between frames (false
+    /// for a while after many held frames got none).
+    pub fn hold(&self, now: Instant) -> bool {
+        self.backoff_until.is_none_or(|t| now >= t)
+    }
+
+    /// One line for bug reports.
+    pub fn line(&self) -> String {
+        let s = self.stats;
+        format!(
+            "in-between frames: game frames {} (held {}), asked {}, shown {}, late {}, shown without {}, paused {}x, cost {}",
+            s.real,
+            s.held,
+            s.asked,
+            s.shown,
+            s.stale,
+            s.fallback,
+            s.backoffs,
+            self.cost.map_or("n/a".into(), |c| format!("{:.1} ms", c.as_secs_f32() * 1000.0))
+        )
     }
 
     /// What to ask for next. `show` is false when in-between frames are not
@@ -93,6 +171,7 @@ impl Inbetween {
         let ready = since + cost;
         if idle && ready + Duration::from_millis(1) <= TICK {
             self.asked_at = Some(now);
+            self.stats.asked += 1;
             let alpha = (ready.as_secs_f32() / TICK.as_secs_f32()).clamp(0.0, 1.0);
             return Some(Want::Replay(self.gen, alpha));
         }
@@ -167,6 +246,19 @@ mod tests {
     }
 
     #[test]
+    fn holding_pauses_after_frames_with_none_shown() {
+        let mut b = Inbetween::default();
+        let t = Instant::now();
+        for i in 0..=MISSES as u64 {
+            assert!(b.hold(t + ms(i * 17)));
+            b.real(t + ms(i * 17), true);
+        }
+        assert!(!b.hold(t + ms(200)));
+        assert!(b.hold(t + ms(200) + BACKOFF));
+        assert_eq!(b.stats.backoffs, 1);
+    }
+
+    #[test]
     fn not_showing_draws_the_game_picture_at_once() {
         let mut b = Inbetween::default();
         let t = Instant::now();
@@ -181,8 +273,17 @@ mod tests {
         b.real(t, true);
         let g = b.gen;
         assert!(b.want(true, true, t).is_some());
-        b.real(t + ms(16), true);
-        assert!(!b.done(g, true, t + ms(17)));
-        assert!(b.want(true, true, t + ms(17)).is_some());
+        b.real(t + ms(3), true);
+        assert!(!b.done(g, true, t + ms(5)));
+        assert_eq!(b.stats.stale, 1);
+        assert!(b.want(true, true, t + ms(5)).is_some());
+        // A late answer teaches the cost: 17 ms never fits.
+        let mut c = Inbetween::default();
+        c.real(t, true);
+        let g = c.gen;
+        assert!(c.want(true, true, t).is_some());
+        c.real(t + ms(16), true);
+        assert!(!c.done(g, true, t + ms(17)));
+        assert_eq!(c.want(true, true, t + ms(17)), None);
     }
 }

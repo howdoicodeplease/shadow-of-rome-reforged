@@ -550,7 +550,6 @@ impl Game {
         let marker_ui = crate::ui::UiPass::new(&device, config.format);
         let mut renderer = Renderer::with_device(device, queue, settings);
         renderer.set_anti_aliasing(self.display.anti_aliasing);
-        renderer.set_upscale_quality(self.display.upscaling);
         if let Some(vk) = vk {
             renderer.set_vulkan(vk);
         }
@@ -733,7 +732,11 @@ impl Game {
             ticks: self.ticks,
             game,
             picture,
-            fps: self.timing.stats.lines(),
+            fps: {
+                let mut l = self.timing.stats.lines();
+                l.push(self.inbetween.line());
+                l
+            },
             screenshot,
             gfx,
             snapshot,
@@ -1063,7 +1066,7 @@ impl Game {
                 // memory copy is dropped there.
                 let tx = gpu.picture_tx.clone();
                 let timer = gpu.gpu_timer.clone();
-                let keep = self.display.inbetween;
+                let keep = self.display.inbetween && self.inbetween.hold(Instant::now());
                 let queue = gpu.rt.pending_counter();
                 self.timing.time(Part::Present, || {
                     gpu.rt.run(move |r| {
@@ -1293,12 +1296,10 @@ impl Game {
             if let Some(gpu) = self.gpu.as_mut() {
                 let level = self.display.ray_tracing;
                 let aa = self.display.anti_aliasing;
-                let up = self.display.upscaling;
                 let parallax = self.display.parallax;
                 gpu.set(move |r| {
                     r.set_ray_tracing(level);
                     r.set_anti_aliasing(aa);
-                    r.set_upscale_quality(up);
                     r.set_parallax(parallax);
                 });
             }
