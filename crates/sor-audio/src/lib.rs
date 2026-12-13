@@ -16,6 +16,7 @@
 
 pub mod adpcm;
 pub mod cms;
+pub mod mix;
 pub mod out;
 pub mod snddrv;
 pub mod spu;
@@ -142,9 +143,14 @@ impl IopServices for SoundIop {
         let mut mix = vec![[0i32; 2]; n];
         self.cms.render(ram, &mut mix);
         self.snd.render(&mut mix);
+        // Player volumes (host only: the game never sees the mix).
+        let master = mix::gain(mix::Bus::Master);
         let frames: Vec<[i16; 2]> = mix
             .iter()
-            .map(|f| [f[0].clamp(-32768, 32767) as i16, f[1].clamp(-32768, 32767) as i16])
+            .map(|f| {
+                let (l, r) = (mix::scale(f[0], master), mix::scale(f[1], master));
+                [l.clamp(-32768, 32767) as i16, r.clamp(-32768, 32767) as i16]
+            })
             .collect();
         if let Some(w) = &mut self.wav {
             w.write(&frames);

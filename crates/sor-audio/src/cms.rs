@@ -114,6 +114,11 @@ pub struct Cms {
     status: [[u32; 3]; STREAMS],
     /// Mode 0: frames mixed but not yet handed out.
     mixed: std::collections::VecDeque<[i16; 2]>,
+    /// Host only, not in snapshots: the same frames split into music
+    /// (stream 0) and the other streams (left, right, left, right), so the
+    /// player's volumes can weigh them. Empty after a snapshot load, when
+    /// `mixed` is used as it is.
+    split: std::collections::VecDeque<[i32; 4]>,
     /// The mixer ran since the status was last read.
     fresh: bool,
     /// Commands the module did not know (logged once each).
@@ -158,6 +163,7 @@ impl Cms {
                     s.reset();
                 }
                 self.mixed.clear();
+                self.split.clear();
                 self.master = 0;
                 reply(recv, &[0]);
             }
@@ -235,6 +241,7 @@ impl Cms {
                     st.reset();
                 }
                 self.mixed.clear();
+                self.split.clear();
                 self.voice_mode = p.get(4).copied().unwrap_or(0) == 1;
                 self.voice_mode_b = p.get(2).copied().unwrap_or(0) == 1;
                 if !(self.voice_mode && self.voice_mode_b) {
@@ -286,10 +293,21 @@ impl Cms {
             while self.mixed.len() < out.len() {
                 self.period(ram);
             }
+            use crate::mix::{gain, scale, Bus};
+            let (gm, gv) = (gain(Bus::Music), gain(Bus::Voice));
             for o in out.iter_mut() {
                 let f = self.mixed.pop_front().unwrap_or([0, 0]);
-                o[0] += i32::from(f[0]);
-                o[1] += i32::from(f[1]);
+                let sp = self.split.pop_front();
+                match sp {
+                    Some(p) if gm != gv => {
+                        o[0] += scale(p[0], gm) + scale(p[2], gv);
+                        o[1] += scale(p[1], gm) + scale(p[3], gv);
+                    }
+                    _ => {
+                        o[0] += scale(i32::from(f[0]), gm);
+                        o[1] += scale(i32::from(f[1]), gm);
+                    }
+                }
             }
         }
     }
@@ -298,6 +316,9 @@ impl Cms {
     fn period(&mut self, ram: &mut PagedMem) {
         self.fresh = true;
         let mut buf = [0i16; (HALF / 2) as usize];
+        // Host only: music (stream 0) and the rest, for the volumes.
+        let mut music = [0i32; (HALF / 2) as usize];
+        let mut other = [0i32; (HALF / 2) as usize];
         let mut first = true;
         let mut tmp = vec![0u8; HALF as usize];
         for idx in (0..STREAMS).rev() {
@@ -375,6 +396,11 @@ impl Cms {
                         let x = i32::from(i16::from_le_bytes([tmp[2 * k], tmp[2 * k + 1]]));
                         // (x * v) / 65536, rounding toward zero as the module does.
                         let y = (x * v) / 65536;
+                        if idx == 0 {
+                            music[k] += y;
+                        } else {
+                            other[k] += y;
+                        }
                         *d = if first {
                             y as i16
                         } else {
@@ -396,12 +422,24 @@ impl Cms {
         }
         // Blocks of 256 left then 256 right samples.
         let m = self.master.clamp(0, MASTER_FULL);
-        for blk in buf.chunks_exact(512) {
+        for (b, blk) in buf.chunks_exact(512).enumerate() {
             for k in 0..256 {
                 let l = i32::from(blk[k]) * m / MASTER_FULL;
                 let r = i32::from(blk[256 + k]) * m / MASTER_FULL;
                 self.mixed.push_back([l as i16, r as i16]);
+                let (il, ir) = (b * 512 + k, b * 512 + 256 + k);
+                self.split.push_back([
+                    music[il] * m / MASTER_FULL,
+                    music[ir] * m / MASTER_FULL,
+                    other[il] * m / MASTER_FULL,
+                    other[ir] * m / MASTER_FULL,
+                ]);
             }
+        }
+        // Never more split frames than mixed ones (after a load, `split`
+        // starts empty and the two line up again once `mixed` drains).
+        while self.split.len() > self.mixed.len() {
+            self.split.pop_front();
         }
     }
 
@@ -437,10 +475,11 @@ impl Cms {
                 s.pending.extend(dl.into_iter().zip(dr).map(|(a, b)| [a, b]));
             }
             let vol = s.vol.clamp(0, MASTER_FULL);
+            let g = crate::mix::gain(crate::mix::Bus::Movie);
             for o in out.iter_mut() {
                 let Some(f) = s.pending.pop_front() else { break };
-                o[0] += i32::from(f[0]) * vol / MASTER_FULL;
-                o[1] += i32::from(f[1]) * vol / MASTER_FULL;
+                o[0] += crate::mix::scale(i32::from(f[0]) * vol / MASTER_FULL, g);
+                o[1] += crate::mix::scale(i32::from(f[1]) * vol / MASTER_FULL, g);
             }
             if s.total <= 0 && s.pending.is_empty() {
                 s.state = 0;

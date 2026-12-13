@@ -1,62 +1,297 @@
 //! The PC's audio device: plays what the game's sound modules (`sor-audio`)
-//! mix, 48 kHz stereo, through the system's default output with `cpal`.
+//! mix, 48 kHz stereo, with `cpal`.
+//!
+//! Which device: `audio.ini` `device =`
+//! * `auto` (default): the system's default output, except that a game
+//!   controller (a DualSense or DualShock 4 adds its speaker / headset jack
+//!   as a sound device when plugged in, and Windows often makes it the
+//!   default) is skipped for the next device. When the system default
+//!   changes to another real device, the sound follows it.
+//! * `system`: always the system default, controllers included.
+//! * any other text: the output device with that name; until it is
+//!   connected, `auto` is used.
+//!
+//! The stream lives on its own thread, which reopens it when the choice
+//! changes, when the device goes away and when the default moves.
+//!
+//! Volumes (`master`, `music`, `effects`, `voice`, `movies`, 0-100) are
+//! applied in the host mix (`sor_audio::mix`): the game never sees them.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SizedSample};
+use sor_audio::mix::{self, Bus};
 use sor_audio::{AudioOut, Player, RATE};
 
-/// Keeps the output stream open; sound stops when dropped.
-pub struct AudioDevice {
-    _stream: cpal::Stream,
+/// The volume buses in menu order, with their ini keys and labels.
+pub const BUSES: [(Bus, &str, &str); 5] = [
+    (Bus::Master, "master", "Master volume"),
+    (Bus::Music, "music", "Music"),
+    (Bus::Sfx, "effects", "Sound effects"),
+    (Bus::Voice, "voice", "Voices and ambience"),
+    (Bus::Movie, "movies", "Movies"),
+];
+
+/// What `audio.ini` holds.
+#[derive(Debug, Clone)]
+pub struct AudioOptions {
+    /// "auto", "system" or a device name.
+    pub device: String,
+    /// Per bus, 0..1, in [`BUSES`] order.
+    pub volume: [f32; 5],
+    /// Output devices seen last (names), for the menu. Not saved.
+    pub devices: Vec<String>,
+    /// The device playing now. Not saved.
+    pub playing: String,
+    path: Option<PathBuf>,
 }
 
-/// Opens the default output device and starts pulling from `out`.
-/// `None` (with a message) when there is no usable device: the game then
-/// runs silent.
-pub fn start(out: AudioOut) -> Option<AudioDevice> {
-    let host = cpal::default_host();
-    let Some(device) = host.default_output_device() else {
-        eprintln!("reforged: no audio output device; running without sound");
-        return None;
-    };
-    let supported = match device.default_output_config() {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("reforged: audio device: {e}; running without sound");
-            return None;
+impl Default for AudioOptions {
+    fn default() -> Self {
+        AudioOptions { device: "auto".into(), volume: [1.0; 5], devices: Vec::new(), playing: String::new(), path: None }
+    }
+}
+
+const FILE: &str = "audio.ini";
+
+impl AudioOptions {
+    fn load(dir: &Path) -> AudioOptions {
+        let path = dir.join(FILE);
+        let mut o = AudioOptions { path: Some(path.clone()), ..Default::default() };
+        if let Ok(t) = std::fs::read_to_string(&path) {
+            o.parse(&t);
         }
-    };
+        o
+    }
+
+    fn parse(&mut self, text: &str) {
+        for line in text.lines() {
+            let line = line.split(['#', ';']).next().unwrap_or("").trim();
+            let Some((k, v)) = line.split_once('=') else { continue };
+            let (k, v) = (k.trim().to_ascii_lowercase(), v.trim());
+            if k == "device" {
+                self.device = if v.is_empty() { "auto".into() } else { v.to_string() };
+                continue;
+            }
+            if let Some(i) = BUSES.iter().position(|b| b.1 == k) {
+                if let Ok(x) = v.parse::<f32>() {
+                    if x.is_finite() {
+                        self.volume[i] = (x / 100.0).clamp(0.0, 1.0);
+                    }
+                }
+            }
+        }
+    }
+
+    fn to_file(&self) -> String {
+        let mut s = String::from(
+            "# Shadow of Rome PC audio settings (also in F1 > Audio).\n\
+             # device = auto (system default, but never a game controller's speaker),\n\
+             #          system (always the system default) or a device's name.\n",
+        );
+        s += &format!("device = {}\n", self.device);
+        s += "# Volumes, 0-100.\n";
+        for (i, b) in BUSES.iter().enumerate() {
+            s += &format!("{} = {}\n", b.1, (self.volume[i] * 100.0).round() as u32);
+        }
+        s
+    }
+
+    pub fn save(&self) {
+        if let Some(p) = &self.path {
+            if let Err(e) = std::fs::write(p, self.to_file()) {
+                eprintln!("reforged: could not save {}: {e}", p.display());
+            }
+        }
+    }
+
+    /// Hands the volumes to the mixer.
+    pub fn apply_volumes(&self) {
+        for (i, b) in BUSES.iter().enumerate() {
+            mix::set_gain(b.0, self.volume[i]);
+        }
+    }
+
+    /// The device choices for the menu: Automatic, System default, then
+    /// every device seen (and the saved one, if it is not connected now).
+    pub fn choices(&self) -> Vec<String> {
+        let mut v = vec!["auto".to_string(), "system".to_string()];
+        for d in &self.devices {
+            if !v.contains(d) {
+                v.push(d.clone());
+            }
+        }
+        if !v.contains(&self.device) {
+            v.push(self.device.clone());
+        }
+        v
+    }
+
+    /// Picks the next (+1) or previous (-1) device and asks the audio
+    /// thread to switch.
+    pub fn step_device(&mut self, dir: i32) {
+        let c = self.choices();
+        let i = c.iter().position(|d| *d == self.device).unwrap_or(0) as i32;
+        let j = (i + if dir < 0 { -1 } else { 1 }).rem_euclid(c.len() as i32) as usize;
+        self.device = c[j].clone();
+        REOPEN.store(true, Ordering::Relaxed);
+    }
+}
+
+/// How a device choice reads in the menu.
+pub fn device_label(d: &str) -> String {
+    match d {
+        "auto" => "Automatic".into(),
+        "system" => "System default".into(),
+        other => other.to_string(),
+    }
+}
+
+static OPTIONS: OnceLock<Mutex<AudioOptions>> = OnceLock::new();
+/// The device choice changed: reopen.
+static REOPEN: AtomicBool = AtomicBool::new(false);
+
+/// The audio settings (loaded by [`start`]; defaults before that).
+pub fn options() -> MutexGuard<'static, AudioOptions> {
+    OPTIONS
+        .get_or_init(|| Mutex::new(AudioOptions::default()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// Keeps the audio thread running; sound stops when dropped.
+pub struct AudioDevice {
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for AudioDevice {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Loads `audio.ini` from the working folder and starts the audio thread,
+/// which pulls from `out`. With no usable device the game runs silent
+/// (and keeps looking, so plugging one in brings sound).
+pub fn start(out: AudioOut) -> Option<AudioDevice> {
+    let dir = std::env::current_dir().unwrap_or_default();
+    {
+        let loaded = AudioOptions::load(&dir);
+        loaded.apply_volumes();
+        *options() = loaded;
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let s2 = stop.clone();
+    std::thread::Builder::new()
+        .name("audio-device".into())
+        .spawn(move || run(out, &s2))
+        .ok()?;
+    Some(AudioDevice { stop })
+}
+
+/// A game controller's own sound device (speaker / headset jack).
+pub fn is_controller(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n.contains("dualsense") || n.contains("wireless controller") || n.contains("dualshock") || n.contains("controller")
+}
+
+fn name_of(d: &cpal::Device) -> String {
+    d.description().map(|n| n.name().to_string()).unwrap_or_default()
+}
+
+/// The device the setting names now, by name.
+fn pick(host: &cpal::Host, choice: &str) -> Option<cpal::Device> {
+    let default = host.default_output_device();
+    if choice == "system" {
+        return default;
+    }
+    let all: Vec<cpal::Device> = host.output_devices().map(|i| i.collect()).unwrap_or_default();
+    if choice != "auto" {
+        if let Some(d) = all.iter().find(|d| name_of(d) == choice) {
+            return Some(d.clone());
+        }
+    }
+    match default {
+        Some(d) if !is_controller(&name_of(&d)) => Some(d),
+        d => all.into_iter().find(|x| !is_controller(&name_of(x))).or(d),
+    }
+}
+
+fn run(out: AudioOut, stop: &AtomicBool) {
+    let host = cpal::default_host();
+    let failed = Arc::new(AtomicBool::new(false));
+    let mut current: Option<(String, cpal::Stream)> = None;
+    let mut last_check = Instant::now() - Duration::from_secs(10);
+    let mut said_none = false;
+    while !stop.load(Ordering::Relaxed) {
+        let reopen = REOPEN.swap(false, Ordering::Relaxed) || failed.swap(false, Ordering::Relaxed);
+        if reopen || current.is_none() || last_check.elapsed() >= Duration::from_secs(2) {
+            last_check = Instant::now();
+            // Device list for the menu.
+            let names: Vec<String> = host
+                .output_devices()
+                .map(|i| i.map(|d| name_of(&d)).filter(|n| !n.is_empty()).collect())
+                .unwrap_or_default();
+            let choice = {
+                let mut o = options();
+                o.devices = names;
+                o.device.clone()
+            };
+            let want = pick(&host, &choice);
+            let want_name = want.as_ref().map(name_of);
+            let same = matches!((&current, &want_name), (Some((a, _)), Some(b)) if a == b);
+            if reopen || !same {
+                current = None; // close the old stream first
+                match want {
+                    Some(dev) => match open(&dev, out.clone(), failed.clone()) {
+                        Ok(s) => {
+                            let n = name_of(&dev);
+                            println!("reforged: audio on \"{n}\" ({})", device_label(&choice));
+                            options().playing = n.clone();
+                            current = Some((n, s));
+                            said_none = false;
+                        }
+                        Err(e) => {
+                            eprintln!("reforged: audio device \"{}\": {e}", name_of(&dev));
+                            options().playing.clear();
+                        }
+                    },
+                    None => {
+                        if !said_none {
+                            eprintln!("reforged: no audio output device; running without sound");
+                            said_none = true;
+                        }
+                        options().playing.clear();
+                    }
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn open(device: &cpal::Device, out: AudioOut, failed: Arc<AtomicBool>) -> Result<cpal::Stream, String> {
+    let supported = device.default_output_config().map_err(|e| e.to_string())?;
     let format = supported.sample_format();
     let config: cpal::StreamConfig = supported.config();
     let stream = match format {
-        cpal::SampleFormat::F32 => build::<f32>(&device, config.clone(), out),
-        cpal::SampleFormat::I16 => build::<i16>(&device, config.clone(), out),
-        cpal::SampleFormat::I32 => build::<i32>(&device, config.clone(), out),
-        cpal::SampleFormat::U16 => build::<u16>(&device, config.clone(), out),
-        other => {
-            eprintln!("reforged: audio sample format {other} not supported; running without sound");
-            return None;
-        }
-    };
-    let stream = match stream {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("reforged: audio stream: {e}; running without sound");
-            return None;
-        }
-    };
-    if let Err(e) = stream.play() {
-        eprintln!("reforged: audio start: {e}; running without sound");
-        return None;
+        cpal::SampleFormat::F32 => build::<f32>(device, config.clone(), out, failed),
+        cpal::SampleFormat::I16 => build::<i16>(device, config.clone(), out, failed),
+        cpal::SampleFormat::I32 => build::<i32>(device, config.clone(), out, failed),
+        cpal::SampleFormat::U16 => build::<u16>(device, config.clone(), out, failed),
+        other => return Err(format!("sample format {other} not supported")),
     }
-    println!(
-        "reforged: audio {} Hz, {} channels ({format})",
-        config.sample_rate, config.channels
-    );
-    Some(AudioDevice { _stream: stream })
+    .map_err(|e| e.to_string())?;
+    stream.play().map_err(|e| e.to_string())?;
+    println!("reforged: audio {} Hz, {} channels ({format})", config.sample_rate, config.channels);
+    Ok(stream)
 }
 
-fn build<T>(device: &cpal::Device, config: cpal::StreamConfig, out: AudioOut) -> Result<cpal::Stream, cpal::Error>
+fn build<T>(device: &cpal::Device, config: cpal::StreamConfig, out: AudioOut, failed: Arc<AtomicBool>) -> Result<cpal::Stream, cpal::Error>
 where
     T: SizedSample + FromSample<f32>,
 {
@@ -79,7 +314,11 @@ where
                 }
             }
         },
-        |e| eprintln!("reforged: audio: {e}"),
+        move |e| {
+            eprintln!("reforged: audio: {e}");
+            // Device gone or invalidated: the thread reopens.
+            failed.store(true, Ordering::Relaxed);
+        },
         None,
     )
 }
@@ -126,5 +365,37 @@ impl Resampler {
             self.prev[0] + (self.cur[0] - self.prev[0]) * t,
             self.prev[1] + (self.cur[1] - self.prev[1]) * t,
         ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ini_round_trip() {
+        let mut o = AudioOptions::default();
+        o.parse("device = Speakers (Realtek)\nmusic = 40\nvoice=150\n");
+        assert_eq!(o.device, "Speakers (Realtek)");
+        assert!((o.volume[1] - 0.4).abs() < 1e-6);
+        assert_eq!(o.volume[3], 1.0);
+        let mut p = AudioOptions::default();
+        p.parse(&o.to_file());
+        assert_eq!(p.device, o.device);
+        assert_eq!(p.volume, o.volume);
+    }
+
+    #[test]
+    fn controllers_are_skipped() {
+        assert!(is_controller("Speakers (DualSense Wireless Controller)"));
+        assert!(is_controller("Headset Earphone (Xbox Controller)"));
+        assert!(!is_controller("Speakers (Realtek(R) Audio)"));
+        let mut o = AudioOptions::default();
+        o.devices = vec!["A".into(), "B".into()];
+        o.step_device(1);
+        assert_eq!(o.device, "system");
+        o.step_device(-1);
+        o.step_device(-1);
+        assert_eq!(o.device, "B");
     }
 }

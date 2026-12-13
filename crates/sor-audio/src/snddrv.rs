@@ -386,7 +386,17 @@ impl SndDrv {
     }
 
     pub fn render(&mut self, out: &mut [[i32; 2]]) {
-        self.spu.render(out);
+        let g = crate::mix::gain(crate::mix::Bus::Sfx);
+        if g == 1.0 {
+            self.spu.render(out);
+            return;
+        }
+        let mut se = vec![[0i32; 2]; out.len()];
+        self.spu.render(&mut se);
+        for (o, s) in out.iter_mut().zip(&se) {
+            o[0] += crate::mix::scale(s[0], g);
+            o[1] += crate::mix::scale(s[1], g);
+        }
     }
 }
 
