@@ -82,7 +82,7 @@ audio, PC features) is built around it without changing it. Not a remake.
 | `crates/sor-native` | Native drawing of models/levels (WGSL backend), PBR (`pbr.rs`), ray tracing (`rt/`), parallax, cloth/hair/cluster LOD (built, not wired), interpolation (`interp.rs`) |
 | `crates/sor-native-rhi`, `rhi-vk`, `rhi-dx12` | Own Vulkan / D3D12 backends for native items (`SOR_VK=1`, `SOR_DX12=1`) |
 | `crates/sor-rt-token`, `crates/sor-upscale` | The unsafe exceptions (RT opt-in, DLSS) |
-| `crates/sor-audio` | Game sound on the host: IOP sound RPCs (Capcom driver `snddrv.rs`, CMS streams `cms.rs`), SPU2 voices, 48 kHz stereo mix |
+| `crates/sor-audio` | Game sound on the host: IOP sound RPCs (Capcom driver `snddrv.rs`, CMS streams `cms.rs`), SPU2 voices, 48 kHz stereo mix; `mix.rs` = player volumes + DualSense-speaker crowd route (host-only gains, sim unaffected). Device choice/audio.ini: `app/reforged/src/audio.rs` |
 | `crates/sor-mod` | Mods, texture packs (`texpack.rs`, material maps `_normal/_roughness/_metal/_ao/_height`), wide art (`wideart.rs`), scripts |
 | `crates/sor-install` | First-run install from the disc image into `game/` |
 | `crates/sor-extract` | Texture + glTF model export, model swaps |
