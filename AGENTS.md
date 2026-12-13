@@ -82,7 +82,7 @@ audio, PC features) is built around it without changing it. Not a remake.
 | `crates/sor-native` | Native drawing of models/levels (WGSL backend), PBR (`pbr.rs`), ray tracing (`rt/`), parallax, cloth/hair/cluster LOD (built, not wired), interpolation (`interp.rs`) |
 | `crates/sor-native-rhi`, `rhi-vk`, `rhi-dx12` | Own Vulkan / D3D12 backends for native items (`SOR_VK=1`, `SOR_DX12=1`) |
 | `crates/sor-rt-token`, `crates/sor-upscale` | The unsafe exceptions (RT opt-in, DLSS) |
-| `crates/sor-audio` | Audio |
+| `crates/sor-audio` | Game sound on the host: IOP sound RPCs (Capcom driver `snddrv.rs`, CMS streams `cms.rs`), SPU2 voices, 48 kHz stereo mix |
 | `crates/sor-mod` | Mods, texture packs (`texpack.rs`, material maps `_normal/_roughness/_metal/_ao/_height`), wide art (`wideart.rs`), scripts |
 | `crates/sor-install` | First-run install from the disc image into `game/` |
 | `crates/sor-extract` | Texture + glTF model export, model swaps |
@@ -201,8 +201,8 @@ Each item: where it stands and where to start. Owner's hardware: RTX 5080,
     install what the owner approves, into `wide-art\`. Loader:
     `sor-mod/src/wideart.rs`.
 11. **Rest of the plan** (see the engineering plan doc and PLAN.md): HDR
-    output (RGBA16F scene, tonemap after upscaler, HDR10/scRGB), audio
-    upgrades, co-op, VR via OpenXR (`sor-xr` crate, UI layer as quad layer),
+    output (RGBA16F scene, tonemap after upscaler, HDR10/scRGB), 3D audio
+    (full task guide: [docs/tasks/3d-audio.md](docs/tasks/3d-audio.md)), co-op, VR via OpenXR (`sor-xr` crate, UI layer as quad layer),
     cloth/hair rules per character (code built in `sor-native`, not wired),
     Mega Geometry (needs own TLAS in rhi-vk), RT on DX12 checks, finishing the
     function-by-function port.
