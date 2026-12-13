@@ -218,6 +218,42 @@ pub fn blit_raw(
     dst_aspect: vk::ImageAspectFlags,
     dst_extent: vk::Extent2D,
 ) {
+    blit_rect_raw(
+        ctx,
+        cb,
+        src,
+        src_aspect,
+        [0, 0, src_extent.width as i32, src_extent.height as i32],
+        dst,
+        dst_aspect,
+        [0, 0, dst_extent.width as i32, dst_extent.height as i32],
+    );
+}
+
+/// Blits the source rectangle into the destination rectangle (both in
+/// `COPY_SRC` / `COPY_DST`), with linear filtering.
+pub fn blit_rect(
+    ctx: &Context,
+    cb: vk::CommandBuffer,
+    src: &Image,
+    src_rect: [i32; 4],
+    dst: &Image,
+    dst_rect: [i32; 4],
+) {
+    blit_rect_raw(ctx, cb, src.raw, src.aspect(), src_rect, dst.raw, dst.aspect(), dst_rect);
+}
+
+/// [`blit_rect`] with raw images (a swapchain's).
+pub fn blit_rect_raw(
+    ctx: &Context,
+    cb: vk::CommandBuffer,
+    src: vk::Image,
+    src_aspect: vk::ImageAspectFlags,
+    src_rect: [i32; 4],
+    dst: vk::Image,
+    dst_aspect: vk::ImageAspectFlags,
+    dst_rect: [i32; 4],
+) {
     let region = [vk::ImageBlit {
         src_subresource: vk::ImageSubresourceLayers {
             aspect_mask: src_aspect,
@@ -226,8 +262,8 @@ pub fn blit_raw(
             layer_count: 1,
         },
         src_offsets: [
-            vk::Offset3D::default(),
-            vk::Offset3D { x: src_extent.width as i32, y: src_extent.height as i32, z: 1 },
+            vk::Offset3D { x: src_rect[0], y: src_rect[1], z: 0 },
+            vk::Offset3D { x: src_rect[2], y: src_rect[3], z: 1 },
         ],
         dst_subresource: vk::ImageSubresourceLayers {
             aspect_mask: dst_aspect,
@@ -236,8 +272,8 @@ pub fn blit_raw(
             layer_count: 1,
         },
         dst_offsets: [
-            vk::Offset3D::default(),
-            vk::Offset3D { x: dst_extent.width as i32, y: dst_extent.height as i32, z: 1 },
+            vk::Offset3D { x: dst_rect[0], y: dst_rect[1], z: 0 },
+            vk::Offset3D { x: dst_rect[2], y: dst_rect[3], z: 1 },
         ],
     }];
     // SAFETY: `cb` is recording; both images are live and in the layouts the
@@ -251,6 +287,27 @@ pub fn blit_raw(
             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
             &region,
             vk::Filter::LINEAR,
+        )
+    };
+}
+
+/// Clears `dst` (in `COPY_DST`) to `color`.
+pub fn clear_color(ctx: &Context, cb: vk::CommandBuffer, dst: vk::Image, color: [f32; 4]) {
+    let range = [vk::ImageSubresourceRange {
+        aspect_mask: vk::ImageAspectFlags::COLOR,
+        base_mip_level: 0,
+        level_count: 1,
+        base_array_layer: 0,
+        layer_count: 1,
+    }];
+    // SAFETY: `cb` is recording; `dst` is live and in TRANSFER_DST_OPTIMAL.
+    unsafe {
+        ctx.device.cmd_clear_color_image(
+            cb,
+            dst,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            &vk::ClearColorValue { float32: color },
+            &range,
         )
     };
 }

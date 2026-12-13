@@ -158,6 +158,10 @@ impl Targets {
         self.targets.contains_key(&key)
     }
 
+    pub fn keys(&self) -> Vec<u32> {
+        self.targets.keys().copied().collect()
+    }
+
     pub fn target_mut(&mut self, key: u32) -> &mut Target {
         self.targets.get_mut(&key).expect("native vk: target")
     }
@@ -273,14 +277,25 @@ struct GpuVertex {
 
 const UNIFORM_STRIDE: usize = 256;
 
+/// A draw waiting for its batch, and the target it samples (if any) so
+/// `encode` can copy that target before the batch records.
+struct Pending {
+    draw: sor_native_rhi::vk::gs::GsDrawVk,
+    source: Option<u32>,
+}
+
 /// A frame's GS draws, recorded into native Vulkan batches.
 pub struct GsFrame {
     pub targets: Targets,
     native: sor_native_rhi::vk::VkNative,
     uniforms: Vec<u8>,
     vertices: Vec<u8>,
-    passes: HashMap<u32, (Option<u32>, Vec<sor_native_rhi::vk::gs::GsDrawVk>)>,
+    passes: Vec<(u32, Option<u32>, Vec<Pending>)>,
+    /// Sampled copies of frame buffers read by a later draw.
+    scratch: HashMap<u32, Image>,
     batch_id: u64,
+    /// Draws accepted since creation (for `SOR_NATIVE_VK_TRACE`).
+    pub draws: u64,
 }
 
 impl GsFrame {
@@ -291,8 +306,10 @@ impl GsFrame {
             native,
             uniforms: Vec::new(),
             vertices: Vec::new(),
-            passes: HashMap::new(),
+            passes: Vec::new(),
+            scratch: HashMap::new(),
             batch_id: 1,
+            draws: 0,
         })
     }
 
@@ -317,6 +334,17 @@ impl GsFrame {
         let lowest = d.vertices.iter().fold(0.0f32, |m, v| m.max(v.y));
         let lines = (st.scissor.y1() + 1).min(lowest.ceil().max(0.0) as u32 + 2);
         let key = self.targets.ensure_target(fbp, st.frame.fbw(), st.frame.psm(), lines);
+        if std::env::var_os("SOR_NATIVE_VK_TRACE").is_some() && key == 0x80038 && self.draws < 100_000 {
+            eprintln!(
+                "draw to display {}: tme {} sc {} {} {} {}",
+                self.draws,
+                st.tme,
+                st.scissor.x0(),
+                st.scissor.y0(),
+                st.scissor.x1(),
+                st.scissor.y1()
+            );
+        }
         let (tw, th) = {
             let t = self.targets.target(key);
             (t.width, t.height)
@@ -332,30 +360,55 @@ impl GsFrame {
         };
         let use_depth = !zmsk || ztst >= 2 || ztst == 0;
         let depth = use_depth.then(|| self.targets.ensure_depth(st.zbuf.zbp(), st.zbuf.psm(), tw, th));
-        // Texture: decoded, or the dummy.
+        // Texture: a decoded texture, or a frame buffer sampled as a texture
+        // (the game's display copy reads the scene buffer this way).
         let dummy = self.targets.dummy_view();
-        let (tex_view, tex_w, tex_h) = if st.tme {
-            match d.texture.as_ref().map(|t| t.get(mem)) {
-                Some(t) => {
-                    self.targets.texture(t.id, t.width, t.height, &t.texels);
-                    let x = self.targets.sampled(t.id).expect("just uploaded");
-                    (x.image.view, t.width, t.height)
-                }
-                None => (dummy, 1, 1),
+        let mut source = None;
+        let mut tex_view = dummy;
+        let (mut tex_w, mut tex_h) = (1u32, 1u32);
+        if st.tme {
+            let t0 = st.tex0;
+            let page = t0.tbp0().checked_div(32).unwrap_or(u32::MAX);
+            let want = tkey(page, t0.tbw());
+            let target = if self.targets.has(want) {
+                Some(want)
+            } else {
+                self.targets.keys().into_iter().find(|&k| k & 0xffff == page)
+            };
+            if let Some(src) = target.filter(|&k| k != key) {
+                source = Some(src);
+            } else if let Some(t) = d.texture.as_ref().map(|t| t.get(mem)) {
+                self.targets.texture(t.id, t.width, t.height, &t.texels);
+                let x = self.targets.sampled(t.id).expect("just uploaded");
+                tex_view = x.image.view;
+                tex_w = t.width;
+                tex_h = t.height;
             }
-        } else {
-            (dummy, 1, 1)
-        };
+        }
         let mut u = Uniforms { sc: [1.0, 1.0, 0.0, 0.0], ..Default::default() };
         if st.tme {
             u.tex = [tex_w as f32, tex_h as f32, 1.0, 0.0];
             let ta = st.texa;
             u.texa = [ta.ta0() as f32, ta.ta1() as f32, ta.aem() as u32 as f32, 0.0];
+            if let Some(src) = source {
+                let t = self.targets.target(src);
+                u.tex = [t.width as f32, t.height as f32, 1.0, 1.0];
+                u.texa[3] = match st.frame.psm() {
+                    psm::CT16 | psm::CT16S => 16.0,
+                    psm::CT24 => 24.0,
+                    _ => 32.0,
+                };
+            }
         }
         let [sx, sy] = self.targets.scale;
         u.rt = [tw as f32, th as f32, depth_scale(st), 1.0];
         u.sc[2] = 0.5 / sx;
         u.sc[3] = 0.5 / sy;
+        if source.is_some() {
+            u.sc[0] = sx;
+            u.sc[1] = sy;
+            u.zmap = [st.tex0.tbw().max(1), (tw / 64).max(1), 0, 0];
+        }
         u.f0 = [st.tme as u32, st.fst as u32, st.tex0.tfx(), st.tex0.tcc() as u32];
         let test = st.test;
         let atst_active = test.ate() && test.atst() != 1;
@@ -416,7 +469,13 @@ impl GsFrame {
             scissor: [x0, y0, x1 - x0, y1 - y0],
             blend_constant: st.alpha.fix() as f32 / 128.0,
         };
-        self.passes.entry(key).or_insert((depth, Vec::new())).1.push(draw);
+        let pending = Pending { draw, source };
+        if let Some(p) = self.passes.iter_mut().rev().find(|(k, d, _)| *k == key && *d == depth) {
+            p.2.push(pending);
+        } else {
+            self.passes.push((key, depth, vec![pending]));
+        }
+        self.draws += 1;
         true
     }
 
@@ -427,8 +486,10 @@ impl GsFrame {
             return true;
         }
         let ctx = self.targets.ctx.clone();
-        let keys: Vec<(u32, Option<u32>)> = self.passes.iter().map(|(&k, (d, _))| (k, *d)).collect();
-        for (key, depth) in keys {
+        let mut passes_in = std::mem::take(&mut self.passes);
+        let mut copied: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        let mut passes = Vec::with_capacity(passes_in.len());
+        for (key, depth, draws) in passes_in.drain(..) {
             let t = self.targets.target_mut(key);
             let from = if t.fresh { Use::UNDEFINED } else { Use::COLOR_TARGET };
             cmd::transition(&ctx, cb, &t.image, from, Use::COLOR_TARGET);
@@ -439,14 +500,47 @@ impl GsFrame {
                 cmd::transition(&ctx, cb, &d.image, from, Use::DEPTH_TARGET);
                 d.fresh = false;
             }
-        }
-        let mut passes = Vec::with_capacity(self.passes.len());
-        for (&key, (depth, draws)) in self.passes.iter_mut() {
+            let mut out = Vec::with_capacity(draws.len());
+            for mut p in draws {
+                if let Some(src_key) = p.source {
+                    let src = self.targets.target(src_key);
+                    let (w, h) = (src.image.extent.width, src.image.extent.height);
+                    let need_new = self
+                        .scratch
+                        .get(&src_key)
+                        .map_or(true, |s| s.extent.width != w || s.extent.height != h);
+                    if need_new {
+                        let img = Image::new(
+                            &ctx,
+                            w.max(1),
+                            h.max(1),
+                            COLOR_FORMAT,
+                            vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+                            1,
+                            "gs sampled target",
+                        )
+                        .expect("native vk: sampled target");
+                        self.scratch.insert(src_key, img);
+                    }
+                    if copied.insert(src_key) {
+                        let scratch = &self.scratch[&src_key];
+                        cmd::transition(&ctx, cb, &src.image, Use::COLOR_TARGET, Use::COPY_SRC);
+                        cmd::transition(&ctx, cb, scratch, Use::UNDEFINED, Use::COPY_DST);
+                        cmd::copy_image(&ctx, cb, &src.image, scratch);
+                        cmd::transition(&ctx, cb, scratch, Use::COPY_DST, Use::SAMPLED);
+                        cmd::transition(&ctx, cb, &src.image, Use::COPY_SRC, Use::COLOR_TARGET);
+                    }
+                    p.draw.views[0] = self.scratch[&src_key].view;
+                }
+                p.draw.views[1] = self.targets.dummy_view();
+                p.draw.views[3] = self.targets.dummy_view();
+                out.push(p.draw);
+            }
             let t = self.targets.target(key);
             let color = t.image.view;
             let size = [t.image.extent.width, t.image.extent.height];
             let depth = depth.map(|z| self.targets.depth(z).image.view);
-            passes.push(sor_native_rhi::vk::gs::GsPassVk { color, size, depth, draws: std::mem::take(draws) });
+            passes.push(sor_native_rhi::vk::gs::GsPassVk { color, size, depth, draws: out });
         }
         let batch = sor_native_rhi::vk::gs::GsBatchVk {
             id: self.batch_id,
@@ -459,7 +553,6 @@ impl GsFrame {
         self.batch_id += 1;
         self.uniforms.clear();
         self.vertices.clear();
-        self.passes.clear();
         ok
     }
 }
@@ -495,6 +588,10 @@ impl NativeRenderer {
         self.gs.scale()
     }
 
+    pub fn target_keys(&self) -> Vec<u32> {
+        self.gs.targets.keys()
+    }
+
     pub fn set_scale(&mut self, scale: [f32; 2]) {
         self.gs.set_scale(scale);
     }
@@ -504,9 +601,11 @@ impl NativeRenderer {
     pub fn execute(&mut self, cmds: &[sor_gs::draw::Command], mem: &sor_gs::LocalMemory) {
         let mut cb = self.frames.begin().expect("native vk: begin frame");
         let mut open = true;
+        let mut draws = 0u32;
         for c in cmds {
             match c {
                 sor_gs::draw::Command::Draw(d) => {
+                    draws += 1;
                     self.gs.draw(d, mem);
                 }
                 sor_gs::draw::Command::VSync { .. } => {
@@ -527,21 +626,70 @@ impl NativeRenderer {
             self.frames.submit(&[], &[]).expect("native vk: submit");
         }
         let _ = self.frames.wait_all();
+        if std::env::var_os("SOR_NATIVE_VK_TRACE").is_some() {
+            eprintln!(
+                "native vk: {} commands, {draws} draws, {} accepted so far",
+                cmds.len(),
+                self.gs.draws
+            );
+        }
     }
 
     /// Presents the displayed target to the swapchain with an image blit.
     /// The caller recreates the swapchain when this returns `false`.
     pub fn present(&mut self, swapchain: &mut rhi_vk::swapchain::Swapchain, regs: &sor_gs::regs::PrivRegs) -> bool {
+        self.present_rect(swapchain, regs, None)
+    }
+
+    /// [`present`] with an explicit destination rectangle in swapchain
+    /// pixels (the picture's place on the window; `None` = the whole window).
+    pub fn present_rect(
+        &mut self,
+        swapchain: &mut rhi_vk::swapchain::Swapchain,
+        regs: &sor_gs::regs::PrivRegs,
+        dst_rect: Option<[i32; 4]>,
+    ) -> bool {
         let main = if regs.en(0) { 0 } else if regs.en(1) { 1 } else { return false };
         let c = regs.circuit(main);
         let key = tkey(c.fbp, c.fbw);
         if !self.gs.targets.has(key) {
             return false;
         }
-        let (src, src_extent) = {
-            let t = self.gs.targets.target(key);
-            (t.image.raw, t.image.extent)
-        };
+        let [sx, sy] = self.gs.targets.scale;
+        let src_extent = self.gs.targets.target(key).image.extent;
+        let src_rect = [
+            ((c.dbx as f32 * sx).floor() as i32).clamp(0, src_extent.width as i32),
+            ((c.dby as f32 * sy).floor() as i32).clamp(0, src_extent.height as i32),
+            (((c.dbx + c.width) as f32 * sx).ceil() as i32).clamp(0, src_extent.width as i32),
+            (((c.dby + c.height) as f32 * sy).ceil() as i32).clamp(0, src_extent.height as i32),
+        ];
+        let bg = regs.bg_rgb();
+        self.present_image(swapchain, key, src_rect, bg, dst_rect)
+    }
+
+    /// Presents a target directly, with its whole image as the source.
+    pub fn present_key(
+        &mut self,
+        swapchain: &mut rhi_vk::swapchain::Swapchain,
+        key: u32,
+        dst_rect: Option<[i32; 4]>,
+    ) -> bool {
+        if !self.gs.targets.has(key) {
+            return false;
+        }
+        let e = self.gs.targets.target(key).image.extent;
+        self.present_image(swapchain, key, [0, 0, e.width as i32, e.height as i32], [0, 0, 0], dst_rect)
+    }
+
+    fn present_image(
+        &mut self,
+        swapchain: &mut rhi_vk::swapchain::Swapchain,
+        key: u32,
+        src_rect: [i32; 4],
+        bg: [u8; 3],
+        dst_rect: Option<[i32; 4]>,
+    ) -> bool {
+        let src = self.gs.targets.target(key).image.raw;
         let n = swapchain.images.len();
         if self.presented.len() < n {
             self.presented.resize(n, false);
@@ -563,17 +711,24 @@ impl NativeRenderer {
         };
         let dst = swapchain.image(a.image);
         let dst_extent = swapchain.extent;
+        let dst_rect = dst_rect.unwrap_or([0, 0, dst_extent.width as i32, dst_extent.height as i32]);
         cmd::transition(&self.ctx, cb, &self.gs.targets.target(key).image, Use::COLOR_TARGET, Use::COPY_SRC);
         cmd::transition_raw(&self.ctx, cb, dst, vk::ImageAspectFlags::COLOR, 1, from, Use::COPY_DST);
-        cmd::blit_raw(
+        cmd::clear_color(
+            &self.ctx,
+            cb,
+            dst,
+            [bg[0] as f32 / 255.0, bg[1] as f32 / 255.0, bg[2] as f32 / 255.0, 1.0],
+        );
+        cmd::blit_rect_raw(
             &self.ctx,
             cb,
             src,
             vk::ImageAspectFlags::COLOR,
-            src_extent,
+            src_rect,
             dst,
             vk::ImageAspectFlags::COLOR,
-            dst_extent,
+            dst_rect,
         );
         cmd::transition_raw(&self.ctx, cb, dst, vk::ImageAspectFlags::COLOR, 1, Use::COPY_DST, Use::PRESENT);
         cmd::transition(&self.ctx, cb, &self.gs.targets.target(key).image, Use::COPY_SRC, Use::COLOR_TARGET);
@@ -598,6 +753,9 @@ impl NativeRenderer {
 
     /// Reads one target as RGBA8.
     pub fn read_target(&mut self, key: u32) -> Option<(u32, u32, Vec<u8>)> {
+        if !self.gs.targets.has(key) {
+            return None;
+        }
         let _ = self.frames.wait_all();
         let t = self.gs.targets.target(key);
         let (w, h) = (t.image.extent.width, t.image.extent.height);

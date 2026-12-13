@@ -244,7 +244,28 @@ impl Swapchain {
     /// Waits until the GPU is done with the old one.
     pub fn recreate(&mut self, width: u32, height: u32, vsync: bool) -> Result<()> {
         self.ctx.wait_idle()?;
+        // The old swapchain must be gone before a new one can be made for
+        // the same surface (NATIVE_WINDOW_IN_USE otherwise).
+        self.destroy_swapchain();
         self.create(width, height, vsync)
+    }
+
+    fn destroy_swapchain(&mut self) {
+        for v in self.views.drain(..) {
+            // SAFETY: the GPU is idle and the old swapchain is destroyed
+            // right after.
+            unsafe { self.ctx.device.destroy_image_view(v, None) };
+        }
+        if self.swapchain != vk::SwapchainKHR::null() {
+            // SAFETY: as above.
+            unsafe { self.swapchain_fn.destroy_swapchain(self.swapchain, None) };
+            self.swapchain = vk::SwapchainKHR::null();
+        }
+        destroy_semaphores(&self.ctx, &self.acquire);
+        destroy_semaphores(&self.ctx, &self.render_done);
+        self.acquire.clear();
+        self.render_done.clear();
+        self.images.clear();
     }
 
     /// Acquires the next image, with the semaphores the submit and present
@@ -308,14 +329,7 @@ impl Drop for Swapchain {
         // before the surface. The context outlives us (Arc).
         unsafe {
             let _ = self.ctx.device.device_wait_idle();
-            for v in self.views.drain(..) {
-                self.ctx.device.destroy_image_view(v, None);
-            }
-            if self.swapchain != vk::SwapchainKHR::null() {
-                self.swapchain_fn.destroy_swapchain(self.swapchain, None);
-            }
-            destroy_semaphores(&self.ctx, &self.acquire);
-            destroy_semaphores(&self.ctx, &self.render_done);
+            self.destroy_swapchain();
             self.surface_fn.destroy_surface(self.surface, None);
         }
     }
