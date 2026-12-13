@@ -2,8 +2,7 @@
 //!
 //! - `dlss`: NVIDIA DLSS through NGX on wgpu's Vulkan backend (`dlss.rs`,
 //!   declarations in `ngx.rs`). First version: DLAA (DLSS at the screen's
-//!   own resolution) in place of the built-in TAA; render-resolution
-//!   upscaling comes next.
+//!   own resolution) or Super Resolution (render below the output).
 //!
 //! Without features every entry point reports "not built", so the
 //! renderer falls back to its own TAA, and this crate has no unsafe code.
@@ -50,16 +49,18 @@ mod stub {
         pub output: &'a wgpu::TextureView,
         pub jitter: [f32; 2],
         pub mv_scale: [f32; 2],
+        pub base: [u32; 2],
+        pub render: [u32; 2],
         pub reset: bool,
     }
 
     pub struct Dlss;
     impl Dlss {
-        pub fn new(_sdk: &Arc<Mutex<Sdk>>, _queue: &wgpu::Queue, _size: [u32; 2]) -> Result<Self, String> {
+        pub fn new(_sdk: &Arc<Mutex<Sdk>>, _queue: &wgpu::Queue, _render: [u32; 2], _out: [u32; 2], _quality: i32) -> Result<Self, String> {
             Err(NOT_BUILT.into())
         }
-        pub fn size(&self) -> [u32; 2] {
-            [0, 0]
+        pub fn size(&self) -> ([u32; 2], [u32; 2], i32) {
+            ([0, 0], [0, 0], 0)
         }
         pub fn evaluate(&mut self, _enc: &mut wgpu::CommandEncoder, _i: &Inputs) -> Result<wgpu::CommandBuffer, String> {
             Err(NOT_BUILT.into())

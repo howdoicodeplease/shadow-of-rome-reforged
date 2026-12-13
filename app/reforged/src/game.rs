@@ -289,6 +289,7 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
     print!("{}", mods.report());
     mods.write_report();
     crate::mods::set_textures(mods.texture_replacer());
+    crate::mods::set_wide_art(mods.wide_art_on(), mods.wide_art_dirs());
     let table = sor_vu1::ProgramTable::from_ram(&boot.machine().ok_or("no machine")?.ram.main);
     println!("reforged: VU1 programs recognised: {}", table.len());
     if args.windowed {
@@ -549,6 +550,7 @@ impl Game {
         let marker_ui = crate::ui::UiPass::new(&device, config.format);
         let mut renderer = Renderer::with_device(device, queue, settings);
         renderer.set_anti_aliasing(self.display.anti_aliasing);
+        renderer.set_upscale_quality(self.display.upscaling);
         if let Some(vk) = vk {
             renderer.set_vulkan(vk);
         }
@@ -557,13 +559,16 @@ impl Game {
             renderer.set_dx12(dx);
         }
         renderer.set_texture_replacer(crate::mods::take_textures());
-        // 16:9 versions of the game's 4:3 full-screen pictures (wide-art\);
-        // each picture shown is also written to wide-art\_dump to extend
-        // (SOR_WIDE_ART_DUMP=0 turns that off).
-        {
+        // 16:9 versions of the game's 4:3 full-screen pictures: mods'
+        // wide-art packs in load order, then wide-art\ (wins); each picture
+        // shown is also written to wide-art\_dump to extend
+        // (SOR_WIDE_ART_DUMP=0 turns that off). wide_art = false in
+        // mods.ini turns them all off.
+        let (wide_on, wide_packs) = crate::mods::wide_art();
+        if wide_on {
             let dump = std::env::var("SOR_WIDE_ART_DUMP").map_or(true, |v| v != "0");
             let dir = crate::display::game_folder().join("wide-art");
-            renderer.set_wide_art(Some(Box::new(sor_mod::wideart::WideArtDir::new(&dir, dump))));
+            renderer.set_wide_art(Some(Box::new(sor_mod::wideart::WideArtDir::with_packs(&dir, &wide_packs, dump))));
         }
         let settings = renderer.settings();
         let rt = RenderThread::new(renderer);
@@ -1288,10 +1293,12 @@ impl Game {
             if let Some(gpu) = self.gpu.as_mut() {
                 let level = self.display.ray_tracing;
                 let aa = self.display.anti_aliasing;
+                let up = self.display.upscaling;
                 let parallax = self.display.parallax;
                 gpu.set(move |r| {
                     r.set_ray_tracing(level);
                     r.set_anti_aliasing(aa);
+                    r.set_upscale_quality(up);
                     r.set_parallax(parallax);
                 });
             }

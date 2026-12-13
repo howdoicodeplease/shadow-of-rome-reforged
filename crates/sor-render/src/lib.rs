@@ -45,7 +45,8 @@ pub use native_rt::{instance_options, request_features, RT_LEVELS};
 mod native_ui;
 mod ui_layer;
 mod taa;
-pub use taa::{dlss_built, AntiAliasing};
+mod upscale;
+pub use taa::{dlss_built, AntiAliasing, UpscaleQuality};
 mod replay;
 pub mod post;
 
@@ -243,6 +244,9 @@ pub struct Settings {
     /// 4:3 picture has them, at their true shape, and the sides show a
     /// soft mirror of their edges. Off: 4:3 with black bars.
     pub fill_menus: bool,
+    /// Full-screen 4:3 pictures with a wide version (`set_wide_art`) are
+    /// drawn with it, so those screens stay wide. Off: the 4:3 pictures.
+    pub wide_art: bool,
     /// Unused: the in-scene haze layers ([`wide::is_haze`]) now follow the
     /// Haze effect ([`effects::Effect::Haze`]), so there is one haze
     /// setting. Kept until the app stops setting it.
@@ -276,6 +280,10 @@ pub struct Settings {
     /// (`sor_native::parallax`): 0 off, 1 low, 2 medium, 3 high
     /// ([`PARALLAX_LEVELS`]).
     pub parallax: u8,
+    /// Share of the output resolution the 3D is drawn at, per axis (1 =
+    /// native). Below 1 only while an upscaler (DLSS / FSR) is on and 3D
+    /// is shown (`upscale`); menus stay native.
+    pub render_ratio: f32,
 }
 
 /// `Settings::parallax` names, in order (display.ini `parallax`).
@@ -296,6 +304,7 @@ impl Default for Settings {
             fov: 1.0,
             cutscenes_43: false,
             fill_menus: true,
+            wide_art: true,
             haze: true,
             vram_budget_mb: DEFAULT_VRAM_BUDGET_MB,
             crisp_text: true,
@@ -305,6 +314,7 @@ impl Default for Settings {
             effect_strength: [1.0; effects::Effect::COUNT],
             ray_tracing: 0,
             parallax: 0,
+            render_ratio: 1.0,
         }
     }
 }
@@ -330,9 +340,10 @@ impl Settings {
             return self.scale;
         };
         let r = self.picture_rect(w, h);
+        let q = self.render_ratio.clamp(0.2, 1.0);
         [
-            (r[2] / display.0.max(1) as f32).max(1.0),
-            (r[3] / display.1.max(1) as f32).max(1.0),
+            (r[2] * q / display.0.max(1) as f32).max(1.0),
+            (r[3] * q / display.1.max(1) as f32).max(1.0),
         ]
     }
 
@@ -772,7 +783,13 @@ impl Renderer {
             desc.backends = b;
         }
         native_rt::instance_options(&mut desc);
-        let instance = wgpu::Instance::new(desc);
+        // With DLSS built and SOR_VK=1: the Vulkan instance and device get
+        // the extensions NGX needs, as in the game.
+        let dlss_vk = sor_upscale::DLSS_BUILT && std::env::var("SOR_VK").is_ok_and(|v| v == "1");
+        let instance = match dlss_vk.then(|| sor_upscale::create_instance(&desc)).flatten() {
+            Some(i) => i,
+            None => wgpu::Instance::new(desc),
+        };
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             force_fallback_adapter: false,
@@ -790,7 +807,8 @@ impl Renderer {
         // SOR_VK=1 (headless runs too, so the scene suite can test the
         // native Vulkan path): one Vulkan device shared with rhi-vk.
         if std::env::var("SOR_VK").is_ok_and(|v| v == "1") && adapter.get_info().backend == wgpu::Backend::Vulkan {
-            match rhi_vk::shared::open_shared(&adapter, &desc, &[]) {
+            let ext = if dlss_vk { sor_upscale::device_extensions(&adapter) } else { Vec::new() };
+            match rhi_vk::shared::open_shared(&adapter, &desc, &ext) {
                 Ok(sh) => {
                     let mut r = Self::with_device(sh.device, sh.queue, settings);
                     r.set_vulkan(sh.ctx);
@@ -1098,9 +1116,13 @@ impl Renderer {
             display_next: ((0, 0), 0),
         };
         r.rt_apply();
-        // SOR_AA=off|taa|dlss: anti-aliasing for headless runs and tests.
+        // SOR_AA=off|taa|dlss|fsr: anti-aliasing for headless runs and tests.
         if let Some(m) = std::env::var("SOR_AA").ok().and_then(|v| AntiAliasing::parse(&v)) {
             r.set_anti_aliasing(m);
+        }
+        // SOR_UPSCALE=native|quality|balanced|performance|ultra.
+        if let Some(q) = std::env::var("SOR_UPSCALE").ok().and_then(|v| UpscaleQuality::parse(&v)) {
+            r.set_upscale_quality(q);
         }
         r
     }
@@ -3203,6 +3225,10 @@ impl Renderer {
             self.refilter_lowres(&mut b, mem);
         }
         self.flush(&mut enc, &mut b);
+        // An upscaler's output-size picture stands in for the displayed
+        // buffer (`upscale`).
+        let shown_keys: Vec<u32> = (0..2).filter(|&i| en[i]).map(|i| tkey(circ[i].fbp, circ[i].fbw)).collect();
+        let up = self.upscale_for_present(&mut enc, &shown_keys);
         // Effects set to Modern: the native post chain on the scene picture
         // (the HUD and menus are in their own layer, laid over later).
         let fx = self.settings.modern_effects;
@@ -3215,11 +3241,15 @@ impl Renderer {
             frame: self.presents as u32,
         };
         let main_key = tkey(circ[main].fbp, circ[main].fbw);
-        let post_view = match (pp.any(), self.targets.get(&main_key)) {
-            (true, Some(t)) => {
+        let post_src = match &up {
+            Some(u) => Some(u.tex.clone()),
+            None => self.targets.get(&main_key).map(|t| t.tex.clone()),
+        };
+        let post_view = match (pp.any(), post_src) {
+            (true, Some(tex)) => {
                 let mut f = native_gs::fs_hook(&mut self.scene, &self.device, &self.queue);
                 let hook: post::Hook = f.as_mut().map(|f| f as &mut dyn FnMut(&mut wgpu::CommandEncoder, &sor_native_rhi::fs::FsPass) -> bool);
-                self.post.run_with(&self.device, &self.queue, &mut enc, &t.tex, &pp, hook).cloned()
+                self.post.run_with(&self.device, &self.queue, &mut enc, &tex, &pp, hook).cloned()
             }
             _ => None,
         };
@@ -3275,9 +3305,13 @@ impl Renderer {
             regs.alp() as f32 / 255.0
         };
         let bg = regs.bg_rgb();
+        let tr = |r: [f32; 4]| match &up {
+            Some(u) => [(r[0] - u.origin[0]) * u.k[0], (r[1] - u.origin[1]) * u.k[1], r[2] * u.k[0], r[3] * u.k[1]],
+            None => r,
+        };
         let pu = PresentUniforms {
-            r1: rect(&circ[0]),
-            r2: rect(&circ[1]),
+            r1: tr(rect(&circ[0])),
+            r2: tr(rect(&circ[1])),
             mode: [en[0] as u32 as f32, en[1] as u32 as f32, alp, fill_share],
             bg: [
                 bg[0] as f32 / 255.0,
@@ -3298,12 +3332,18 @@ impl Renderer {
             tkey(c.fbp, c.fbw)
         };
         let view_of = |i: usize| -> &wgpu::TextureView {
-            match &post_view {
-                Some(v) if key_of(i) == main_key => v,
+            match (&post_view, &up) {
+                (Some(v), _) if key_of(i) == main_key => v,
+                (_, Some(u)) => &u.view,
                 _ => &self.targets[&key_of(i)].view,
             }
         };
-        let ui_of = |i: usize| -> &wgpu::TextureView { self.ui.view(key_of(i)) };
+        let ui_of = |i: usize| -> &wgpu::TextureView {
+            match &up {
+                Some(u) => &u.ui,
+                None => self.ui.view(key_of(i)),
+            }
+        };
         let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("present"),
             layout: &self.present_layout,
@@ -3408,6 +3448,7 @@ impl Renderer {
         }
         self.submit_with_native(enc);
         self.ui.displayed = (0..2).filter(|&i| en[i]).map(key_of).collect();
+        self.upscale_ratio_update();
         // A new read-out size (a mode change) refits the scale; it takes
         // effect from the next frame.
         // Only once it has held for half a second: a game that flips the
@@ -3718,6 +3759,7 @@ impl Renderer {
         self.settings.fov = s.fov;
         self.settings.cutscenes_43 = s.cutscenes_43;
         self.settings.fill_menus = s.fill_menus;
+        self.settings.wide_art = s.wide_art;
         self.settings.haze = s.haze;
         self.refit();
     }
@@ -3751,7 +3793,7 @@ impl Renderer {
     fn scan_wide_art(&mut self, cmds: &[Command], mem: &LocalMemory) -> HashMap<usize, Arc<sor_gs::tex::Replacement>> {
         let mut out = HashMap::new();
         let st = self.settings;
-        if self.wide_art.is_none() || !st.widescreen || !st.fix_2d {
+        if self.wide_art.is_none() || !st.wide_art || !st.widescreen || !st.fix_2d {
             return out;
         }
         let aspect = st.picture_aspect();

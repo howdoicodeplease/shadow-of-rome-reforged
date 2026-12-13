@@ -114,6 +114,8 @@ enum Item {
     RayTracing,
     /// Anti-aliasing off / TAA / DLSS (`Display::anti_aliasing`).
     AntiAliasing,
+    /// Upscaler render resolution (`Display::upscaling`).
+    Upscaling,
     /// Parallax surfaces off / low / medium / high (`Display::parallax`).
     Parallax,
     /// Persistent bodies off / cap (`Display::bodies`).
@@ -178,7 +180,7 @@ fn items(tab: usize) -> Vec<Item> {
     use Item::*;
     match tab {
         0 => {
-            let mut v = vec![Header("Screen"), Mode, Resolution, Aspect, HudArea, Shape2d, Fov, Cutscenes, Menus, Text, Fps, FpsGraph, FpsCap, VSync, Inbetween, Header("Ray tracing"), RayTracing, Parallax, Header("Anti-aliasing"), AntiAliasing, Header("World"), Bodies];
+            let mut v = vec![Header("Screen"), Mode, Resolution, Aspect, HudArea, Shape2d, Fov, Cutscenes, Menus, Text, Fps, FpsGraph, FpsCap, VSync, Inbetween, Header("Ray tracing"), RayTracing, Parallax, Header("Anti-aliasing"), AntiAliasing, Upscaling, Header("World"), Bodies];
             v.push(Header("Effects"));
             v.push(FxPreset);
             for i in 0..sor_render::effects::Effect::ALL.len() {
@@ -622,7 +624,12 @@ impl SettingsMenu {
                 fx.widescreen = true;
             }
             Item::Menus => {
-                d.fill_menus = !d.fill_menus;
+                // Wide pictures -> soft sides -> 4:3 -> wide pictures.
+                (d.fill_menus, d.wide_pictures) = match (d.fill_menus, d.wide_pictures) {
+                    (true, true) => (true, false),
+                    (true, false) => (false, false),
+                    _ => (true, true),
+                };
                 fx.widescreen = true;
             }
             Item::Text => {
@@ -657,6 +664,12 @@ impl SettingsMenu {
                 use sor_render::AntiAliasing as Aa;
                 let i = Aa::ALL.iter().position(|&x| x == d.anti_aliasing).unwrap_or(0);
                 d.anti_aliasing = Aa::ALL[cycle(i, Aa::ALL.len())];
+                fx.rt = true;
+            }
+            Item::Upscaling => {
+                use sor_render::UpscaleQuality as Q;
+                let i = Q::ALL.iter().position(|&x| x == d.upscaling).unwrap_or(0);
+                d.upscaling = Q::ALL[cycle(i, Q::ALL.len())];
                 fx.rt = true;
             }
             Item::Bodies => {
@@ -1979,6 +1992,7 @@ fn save(item: Item, ctx: &mut Ctx) {
         | Item::Inbetween
         | Item::RayTracing
         | Item::AntiAliasing
+        | Item::Upscaling
         | Item::Parallax
         | Item::Bodies
         | Item::Language
@@ -2029,6 +2043,7 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::Inbetween => "In-between frames".into(),
         Item::RayTracing => "Ray tracing".into(),
         Item::AntiAliasing => "Anti-aliasing".into(),
+        Item::Upscaling => "Upscaling".into(),
         Item::Parallax => "Parallax surfaces".into(),
         Item::Bodies => "Persistent bodies".into(),
         Item::Sensitivity => "Mouse sensitivity".into(),
@@ -2104,7 +2119,12 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         Item::Shape2d => if d.stretch_2d { "Stretched" } else { "True shape" }.into(),
         Item::Fov => if d.fov == 100 { "Original".into() } else { format!("{}%", d.fov) },
         Item::Cutscenes => if d.cutscenes_43 { "Original 4:3" } else { "Wide" }.into(),
-        Item::Menus => if d.fill_menus { "Fill screen" } else { "Original 4:3" }.into(),
+        Item::Menus => match (d.fill_menus, d.wide_pictures) {
+            (true, true) => "16:9 pictures",
+            (true, false) => "Fill screen",
+            _ => "Original 4:3",
+        }
+        .into(),
         Item::Text => if d.crisp_text { "Crisp" } else { "Original" }.into(),
         Item::Fps => d.perf.label().into(),
         Item::FpsGraph => on_off(d.frame_graph),
@@ -2117,13 +2137,25 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
             sor_render::AntiAliasing::Taa => "TAA",
             sor_render::AntiAliasing::Dlss => {
                 if sor_render::dlss_built() {
-                    "DLSS (DLAA)"
+                    "DLSS"
                 } else {
-                    "DLSS (not in this build: TAA)"
+                    "DLSS (not in this build: FSR)"
                 }
             }
+            sor_render::AntiAliasing::Fsr => "FSR 1",
         }
         .into(),
+        Item::Upscaling => {
+            use sor_render::{AntiAliasing as Aa, UpscaleQuality as Q};
+            let q = match d.upscaling {
+                Q::Native => if d.anti_aliasing == Aa::Dlss { "Native (DLAA)" } else { "Native" },
+                Q::Quality => "Quality (67%)",
+                Q::Balanced => "Balanced (58%)",
+                Q::Performance => "Performance (50%)",
+                Q::UltraPerformance => "Ultra Performance (33%)",
+            };
+            if matches!(d.anti_aliasing, Aa::Dlss | Aa::Fsr) { q.to_string() } else { format!("{q} (with DLSS or FSR)") }
+        }
         Item::Parallax => ["Off", "Low", "Medium", "High"][d.parallax.min(3) as usize].into(),
         Item::Bodies => if d.bodies == 0 { "Off".into() } else { format!("Keep {}", d.bodies) },
         Item::InvertY => on_off(c.invert_y),
@@ -2177,12 +2209,13 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::HudArea => "Where the HUD sits on a wide picture: at the screen's edges, within a 16:9 area in the middle, or where the PS2 put it.".into(),
         Item::Shape2d => "True shape keeps the HUD, menus and movies as the game drew them, with bars beside 4:3 screens. Stretched fills the screen.".into(),
         Item::Fov => "How much of the scene the camera shows. Only the picture changes; the game's own camera is not touched.".into(),
-        Item::Menus => "Fill screen shows the title, menus, briefings and other 2D screens across the whole screen: they keep their shape in the middle and the sides carry on their edges softly. Original 4:3 shows black bars at the sides.".into(),
+        Item::Menus => "16:9 pictures draws the title, menus, briefings and other 2D screens from 16:9 versions of their pictures (wide-art folder, or a mod's), so they fill the screen like the game; screens without one use Fill screen. Fill screen keeps them their shape in the middle with the sides carrying on their edges softly. Original 4:3 shows black bars at the sides.".into(),
         Item::Cutscenes => "Wide shows in-game cutscenes as wide as the screen. Original 4:3 keeps the game's framing, with bars at the sides.".into(),
         Item::Text => "Crisp redraws the game's text with a sharp font at any size. F8 also switches.".into(),
         Item::Fps => "Top left. FPS only: frames per second and frame time. Compact adds the 1% low (the slowest frames) and CPU and GPU time. Full adds where each frame's time goes, which renderer and graphics API are drawing, and how much of the picture the native renderer draws. F7 also cycles.".into(),
         Item::FpsCap => "Most frames shown a second (0 = no cap). The game itself always runs at 60; frames in between are drawn from the newest camera. With G-Sync/FreeSync, set it a few fps under the screen's refresh rate.".into(),
-        Item::AntiAliasing => "Smooths jagged edges and shimmer on characters and levels by blending each frame with the last ones (the HUD and text stay sharp). TAA works on any GPU. DLSS uses NVIDIA's AI anti-aliasing at your screen's resolution (DLAA); it needs an RTX GPU, the Vulkan API and a build with DLSS.".into(),
+        Item::AntiAliasing => "Smooths jagged edges and shimmer on characters and levels by blending each frame with the last ones (the HUD and text stay sharp). TAA works on any GPU at your screen's resolution. DLSS (NVIDIA AI; needs an RTX GPU, the Vulkan API and a build with DLSS) and FSR 1 (AMD, any GPU) can also draw the 3D at a lower resolution and upscale it: see Upscaling.".into(),
+        Item::Upscaling => "With DLSS or FSR: the resolution the 3D is drawn at before it is upscaled to your screen. Lower is faster; Native draws at full resolution (DLSS: DLAA, the sharpest). Menus always use your screen's resolution.".into(),
         Item::Bodies => "Defeated enemies stay on the ground instead of fading away, up to this many (oldest go first; cleared when you leave the area). Only the picture changes: the game still removes them, so spawns, AI and saves are exactly as before. Native renderer only; held weapons stay with the body, blood and dropped weapons are not kept yet.".into(),
         Item::Parallax => "Gives floors and walls real depth: sand, stone and brick show relief that shifts with the camera (parallax occlusion mapping). Uses a texture pack's height maps, or reads them from the textures. Native renderer only; the Original effects preset turns it off.".into(),
         Item::RayTracing => "Ray-traced lighting on characters and levels, drawn over the game's own light. Shadows: characters cast real shadows. Medium adds ambient occlusion. High adds bounce light, reflections and PBR highlights. Ultra traces at full resolution. Needs a GPU with ray tracing; the game itself is unchanged.".into(),

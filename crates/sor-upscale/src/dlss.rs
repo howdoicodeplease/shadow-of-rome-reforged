@@ -233,7 +233,7 @@ impl Drop for Sdk {
     }
 }
 
-/// The textures of one DLSS evaluation (all `size`, render = output).
+/// The textures of one DLSS evaluation.
 pub struct Inputs<'a> {
     pub color: &'a wgpu::TextureView,
     /// Depth, larger = nearer (the GS convention): the feature is made
@@ -246,14 +246,18 @@ pub struct Inputs<'a> {
     /// This frame's sub-pixel jitter, in pixels.
     pub jitter: [f32; 2],
     pub mv_scale: [f32; 2],
+    /// The rendered rectangle in `color`, `depth` and `motion`: top-left
+    /// and size (the feature's render size at most).
+    pub base: [u32; 2],
+    pub render: [u32; 2],
     pub reset: bool,
 }
 
-/// One DLSS feature (DLAA at one size).
+/// One DLSS feature: render size, output size, quality.
 pub struct Dlss {
     sdk: Arc<Mutex<Sdk>>,
     handle: *mut ngx::Handle,
-    size: [u32; 2],
+    size: ([u32; 2], [u32; 2], i32),
 }
 
 // SAFETY: the handle is only used under the SDK's mutex.
@@ -321,17 +325,19 @@ fn resource(view: &wgpu::TextureView) -> Option<ngx::ResourceVk> {
 }
 
 impl Dlss {
-    /// Makes DLAA for pictures of `size` (input and output the same).
-    pub fn new(sdk: &Arc<Mutex<Sdk>>, queue: &wgpu::Queue, size: [u32; 2]) -> Result<Self, String> {
+    /// Makes DLSS from `render` to `out` pixels at NGX quality `quality`
+    /// (`PerfQualityValue`: 0 performance, 1 balanced, 2 quality, 3 ultra
+    /// performance, 5 DLAA with render = out).
+    pub fn new(sdk: &Arc<Mutex<Sdk>>, queue: &wgpu::Queue, render: [u32; 2], out: [u32; 2], quality: i32) -> Result<Self, String> {
         let s = sdk.lock().map_err(|_| "NGX lock")?;
         let p = s.params;
         set_ui(p, name::CREATION_NODE_MASK, 1);
         set_ui(p, name::VISIBILITY_NODE_MASK, 1);
-        set_ui(p, name::WIDTH, size[0]);
-        set_ui(p, name::HEIGHT, size[1]);
-        set_ui(p, name::OUT_WIDTH, size[0]);
-        set_ui(p, name::OUT_HEIGHT, size[1]);
-        set_i(p, name::PERF_QUALITY_VALUE, ngx::PERF_QUALITY_DLAA);
+        set_ui(p, name::WIDTH, render[0]);
+        set_ui(p, name::HEIGHT, render[1]);
+        set_ui(p, name::OUT_WIDTH, out[0]);
+        set_ui(p, name::OUT_HEIGHT, out[1]);
+        set_i(p, name::PERF_QUALITY_VALUE, quality);
         set_i(p, name::DLSS_FEATURE_CREATE_FLAGS, ngx::DLSS_FLAG_DEPTH_INVERTED | ngx::DLSS_FLAG_AUTO_EXPOSURE);
         set_i(p, name::DLSS_ENABLE_OUTPUT_SUBRECTS, 0);
         let mut enc = s.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("dlss create") });
@@ -348,10 +354,11 @@ impl Dlss {
         queue.submit([enc.finish()]);
         check(r, "DLSS create")?;
         drop(s);
-        Ok(Dlss { sdk: sdk.clone(), handle, size })
+        Ok(Dlss { sdk: sdk.clone(), handle, size: (render, out, quality) })
     }
 
-    pub fn size(&self) -> [u32; 2] {
+    /// (render size, output size, quality) it was made for.
+    pub fn size(&self) -> ([u32; 2], [u32; 2], i32) {
         self.size
     }
 
@@ -393,20 +400,20 @@ impl Dlss {
         set_ptr(p, name::EXPOSURE_TEXTURE, std::ptr::null_mut());
         set_ptr(p, name::BIAS_CURRENT_COLOR_MASK, std::ptr::null_mut());
         set_ui(p, name::TONEMAPPER_TYPE, 0);
-        for n in [
-            name::COLOR_SUBRECT_BASE_X,
-            name::COLOR_SUBRECT_BASE_Y,
-            name::DEPTH_SUBRECT_BASE_X,
-            name::DEPTH_SUBRECT_BASE_Y,
-            name::MV_SUBRECT_BASE_X,
-            name::MV_SUBRECT_BASE_Y,
-            name::OUTPUT_SUBRECT_BASE_X,
-            name::OUTPUT_SUBRECT_BASE_Y,
+        for (n, v) in [
+            (name::COLOR_SUBRECT_BASE_X, i.base[0]),
+            (name::COLOR_SUBRECT_BASE_Y, i.base[1]),
+            (name::DEPTH_SUBRECT_BASE_X, i.base[0]),
+            (name::DEPTH_SUBRECT_BASE_Y, i.base[1]),
+            (name::MV_SUBRECT_BASE_X, i.base[0]),
+            (name::MV_SUBRECT_BASE_Y, i.base[1]),
+            (name::OUTPUT_SUBRECT_BASE_X, 0),
+            (name::OUTPUT_SUBRECT_BASE_Y, 0),
         ] {
-            set_ui(p, n, 0);
+            set_ui(p, n, v);
         }
-        set_ui(p, name::RENDER_SUBRECT_WIDTH, self.size[0]);
-        set_ui(p, name::RENDER_SUBRECT_HEIGHT, self.size[1]);
+        set_ui(p, name::RENDER_SUBRECT_WIDTH, i.render[0].min(self.size.0[0]));
+        set_ui(p, name::RENDER_SUBRECT_HEIGHT, i.render[1].min(self.size.0[1]));
         set_f(p, name::PRE_EXPOSURE, 1.0);
         set_f(p, name::EXPOSURE_SCALE, 1.0);
         set_f(p, name::FRAME_TIME_DELTA, 0.0);

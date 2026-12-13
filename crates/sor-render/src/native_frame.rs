@@ -176,7 +176,11 @@ impl Renderer {
         if let Some(k) = src_key {
             self.clamp_target(enc, b, k, mem);
             self.flush(enc, b);
-            resolved = self.taa_resolve(enc, k);
+            let region = match &op.kind {
+                FrameOpKind::Copy { src, .. } => Some(crate::upscale::CopyRegion { dst: key, rect: [r[0], r[1], r[2], r[3]], src: [src[0], src[1]] }),
+                _ => None,
+            };
+            resolved = self.taa_resolve(enc, k, region);
         }
         let (tw, th) = {
             let t = &self.targets[&key];

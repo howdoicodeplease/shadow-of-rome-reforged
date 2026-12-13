@@ -303,6 +303,10 @@ pub struct Display {
     /// game over) fill the screen, their sides a soft mirror of their
     /// edges (true), or show 4:3 with black bars (false).
     pub fill_menus: bool,
+    /// With `fill_menus`: full-screen pictures that have a 16:9 version
+    /// (wide-art\ and mods' wide-art\) are drawn with it, so those screens
+    /// stay wide (`pictures = 16:9`, the default).
+    pub wide_pictures: bool,
     /// Text drawn from the high-resolution font (true) or the PS2's
     /// bitmap font (false); F8 switches in game.
     pub crisp_text: bool,
@@ -324,6 +328,9 @@ pub struct Display {
     /// Anti-aliasing on the 3D (`anti_aliasing`): off, TAA, or DLSS
     /// (DLAA, at the screen's resolution) where the build and GPU have it.
     pub anti_aliasing: sor_render::AntiAliasing,
+    /// Render resolution for DLSS / FSR (`upscaling`): native, quality,
+    /// balanced, performance or ultra.
+    pub upscaling: sor_render::UpscaleQuality,
     /// Parallax occlusion mapping on native floors and walls
     /// (`parallax`): 0 off, 1 low, 2 medium, 3 high
     /// (`sor_render::PARALLAX_LEVELS`). Off by default and with the
@@ -501,6 +508,7 @@ impl Display {
             fov: 100,
             cutscenes_43: false,
             fill_menus: true,
+            wide_pictures: true,
             crisp_text: true,
             perf: crate::perf_overlay::Level::Off,
             frame_graph: false,
@@ -509,6 +517,7 @@ impl Display {
             inbetween: true,
             ray_tracing: 0,
             anti_aliasing: sor_render::AntiAliasing::Off,
+            upscaling: sor_render::UpscaleQuality::Quality,
             parallax: 0,
             bodies: 0,
             hd_movies: true,
@@ -570,6 +579,7 @@ impl Display {
                 }
                 "cutscenes" => self.cutscenes_43 = v.trim() == "4:3",
                 "menus" => self.fill_menus = v.trim() != "4:3",
+                "pictures" => self.wide_pictures = v.trim() != "original",
                 // The old dust-layer switch, now part of the Haze effect. Every
                 // file had it on (the default), so it is not read as a choice.
                 "dust_layers" => {}
@@ -616,6 +626,10 @@ impl Display {
                 "anti_aliasing" => match sor_render::AntiAliasing::parse(v) {
                     Some(m) => self.anti_aliasing = m,
                     None => eprintln!("display.ini: unknown anti_aliasing {v}"),
+                },
+                "upscaling" => match sor_render::UpscaleQuality::parse(v) {
+                    Some(q) => self.upscaling = q,
+                    None => eprintln!("display.ini: unknown upscaling {v}"),
                 },
                 "vsync" => match VSync::parse(v) {
                     Some(x) => self.vsync = x,
@@ -755,6 +769,9 @@ impl Display {
              cutscenes = {}\n\
              # title, menus and other screens with no 3D on a wide picture: fill, or 4:3 with bars\n\
              menus = {}\n\
+             # with menus = fill: draw full-screen pictures from their 16:9 versions (wide-art folder\n\
+             # and mods' wide-art folders) where there are any: 16:9, or original\n\
+             pictures = {}\n\
              # text: crisp (sharp at any resolution) or original (the PS2's bitmap font); F8 switches in game\n\
              text = {}\n\
              # performance overlay, top left: off, fps, compact or full; F7 cycles in game\n\
@@ -772,9 +789,12 @@ impl Display {
              # ray tracing and PBR on the 3D (needs a GPU with ray tracing): off, shadows,\n\
              # medium (+ ambient occlusion), high (+ bounce light and reflections) or ultra (full resolution)\n\
              ray_tracing = {}\n\
-             # anti-aliasing on the 3D (the HUD and text stay sharp): off, taa, or dlss\n\
-             # (NVIDIA DLAA; needs a build with DLSS, an RTX GPU and Vulkan, otherwise TAA)\n\
+             # anti-aliasing on the 3D (the HUD and text stay sharp): off, taa, dlss or fsr\n\
+             # (dlss: NVIDIA, needs a build with DLSS, an RTX GPU and Vulkan, otherwise fsr)\n\
              anti_aliasing = {}\n\
+             # with dlss or fsr, the resolution the 3D is drawn at before upscaling: native (dlss: DLAA),\n\
+             # quality (67%), balanced (58%), performance (50%) or ultra (33%)\n\
+             upscaling = {}\n\
              # parallax surfaces (native renderer): off, low, medium or high relief on floors and walls\n\
              parallax = {}\n\
              # persistent bodies: how many dead enemies stay on the ground instead of fading\n\
@@ -818,6 +838,7 @@ impl Display {
             self.fov,
             if self.cutscenes_43 { "4:3" } else { "wide" },
             if self.fill_menus { "fill" } else { "4:3" },
+            if self.wide_pictures { "16:9" } else { "original" },
             if self.crisp_text { "crisp" } else { "original" },
             self.perf.name(),
             if self.frame_graph { "on" } else { "off" },
@@ -827,6 +848,7 @@ impl Display {
             if self.inbetween { "on" } else { "off" },
             sor_render::RT_LEVELS[self.ray_tracing.min(4) as usize],
             self.anti_aliasing.name(),
+            self.upscaling.name(),
             sor_render::PARALLAX_LEVELS[self.parallax.min(3) as usize],
             if self.bodies == 0 { "off".to_string() } else { self.bodies.to_string() },
             if self.hd_movies { "hd" } else { "original" },
@@ -943,6 +965,7 @@ impl Display {
         s.fov = self.fov as f32 / 100.0;
         s.cutscenes_43 = self.cutscenes_43;
         s.fill_menus = self.fill_menus;
+        s.wide_art = self.fill_menus && self.wide_pictures;
     }
 }
 
@@ -1041,6 +1064,7 @@ mod tests {
             fov: 100,
             cutscenes_43: false,
             fill_menus: true,
+            wide_pictures: true,
             crisp_text: true,
             perf: crate::perf_overlay::Level::Off,
             frame_graph: false,
@@ -1049,6 +1073,7 @@ mod tests {
             inbetween: true,
             ray_tracing: 0,
             anti_aliasing: sor_render::AntiAliasing::Off,
+            upscaling: sor_render::UpscaleQuality::Quality,
             parallax: 0,
             bodies: 0,
             hd_movies: true,
@@ -1099,6 +1124,9 @@ mod tests {
         assert!(d.fill_menus);
         d.parse("menus = 4:3\n");
         assert!(!d.fill_menus);
+        assert!(d.wide_pictures);
+        d.parse("pictures = original\n");
+        assert!(!d.wide_pictures);
         d.parse("renderer = native\ngraphics_api = vulkan\nnative_systems = all\ndebug_tools = on\nrender_stats = off\n");
         assert_eq!(d.startup.renderer, crate::startup::Renderer::Native);
         assert_eq!(d.startup.api, crate::startup::Api::Vulkan);

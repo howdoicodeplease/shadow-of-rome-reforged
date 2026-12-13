@@ -46,19 +46,93 @@ pub enum AntiAliasing {
     Off,
     /// Built-in TAA (WGSL, any GPU).
     Taa,
-    /// NVIDIA DLSS at the output resolution (DLAA), when built with the
-    /// `dlss` feature on an NVIDIA GPU under Vulkan; otherwise TAA.
+    /// NVIDIA DLSS (DLAA at Native quality, Super Resolution below it),
+    /// when built with the `dlss` feature on an NVIDIA GPU under Vulkan;
+    /// otherwise FSR.
     Dlss,
+    /// AMD FSR 1 (EASU upscale + sharpening, WGSL, any GPU) after TAA at
+    /// the render resolution; at Native quality the same as TAA.
+    Fsr,
+}
+
+/// Render resolution for the upscalers (F1 > Display > Upscaling).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UpscaleQuality {
+    /// The output resolution (DLSS: DLAA).
+    Native,
+    /// 67% per axis.
+    #[default]
+    Quality,
+    /// 58%.
+    Balanced,
+    /// 50%.
+    Performance,
+    /// 33%.
+    UltraPerformance,
+}
+
+impl UpscaleQuality {
+    pub const ALL: [UpscaleQuality; 5] = [
+        UpscaleQuality::Native,
+        UpscaleQuality::Quality,
+        UpscaleQuality::Balanced,
+        UpscaleQuality::Performance,
+        UpscaleQuality::UltraPerformance,
+    ];
+
+    /// Render size per axis as a share of the output's.
+    pub fn ratio(self) -> f32 {
+        match self {
+            UpscaleQuality::Native => 1.0,
+            UpscaleQuality::Quality => 1.0 / 1.5,
+            UpscaleQuality::Balanced => 1.0 / 1.72,
+            UpscaleQuality::Performance => 0.5,
+            UpscaleQuality::UltraPerformance => 1.0 / 3.0,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            UpscaleQuality::Native => "native",
+            UpscaleQuality::Quality => "quality",
+            UpscaleQuality::Balanced => "balanced",
+            UpscaleQuality::Performance => "performance",
+            UpscaleQuality::UltraPerformance => "ultra",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "native" | "dlaa" | "100" => Some(UpscaleQuality::Native),
+            "quality" | "67" => Some(UpscaleQuality::Quality),
+            "balanced" | "58" => Some(UpscaleQuality::Balanced),
+            "performance" | "50" => Some(UpscaleQuality::Performance),
+            "ultra" | "ultra_performance" | "ultraperformance" | "33" => Some(UpscaleQuality::UltraPerformance),
+            _ => None,
+        }
+    }
+
+    /// NGX `PerfQualityValue`.
+    pub(crate) fn ngx(self) -> i32 {
+        match self {
+            UpscaleQuality::Performance => 0,
+            UpscaleQuality::Balanced => 1,
+            UpscaleQuality::Quality => 2,
+            UpscaleQuality::UltraPerformance => 3,
+            UpscaleQuality::Native => 5,
+        }
+    }
 }
 
 impl AntiAliasing {
-    pub const ALL: [AntiAliasing; 3] = [AntiAliasing::Off, AntiAliasing::Taa, AntiAliasing::Dlss];
+    pub const ALL: [AntiAliasing; 4] = [AntiAliasing::Off, AntiAliasing::Taa, AntiAliasing::Dlss, AntiAliasing::Fsr];
 
     pub fn name(self) -> &'static str {
         match self {
             AntiAliasing::Off => "off",
             AntiAliasing::Taa => "taa",
             AntiAliasing::Dlss => "dlss",
+            AntiAliasing::Fsr => "fsr",
         }
     }
 
@@ -67,6 +141,7 @@ impl AntiAliasing {
             "off" | "0" | "none" => Some(AntiAliasing::Off),
             "taa" | "on" | "1" => Some(AntiAliasing::Taa),
             "dlss" | "dlaa" => Some(AntiAliasing::Dlss),
+            "fsr" | "fsr1" => Some(AntiAliasing::Fsr),
             _ => None,
         }
     }
@@ -122,16 +197,22 @@ pub(crate) struct Taa {
     prev_ws: HashMap<PartKey, Mat4>,
     cur_ws: HashMap<PartKey, Mat4>,
     /// The next resolve starts over (a cut, a size change, a mode change).
-    reset: bool,
+    pub(crate) reset: bool,
     /// Whether the UI layer was on before anti-aliasing turned it on.
     ui_before: bool,
     /// DLSS (`sor-upscale`): NGX for this device, the feature for the
     /// current size, its output, and why it can't run (then TAA is used).
     dlss_sdk: Option<std::sync::Arc<std::sync::Mutex<sor_upscale::Sdk>>>,
-    dlss: Option<sor_upscale::Dlss>,
+    pub(crate) dlss: Option<sor_upscale::Dlss>,
     dlss_out: Option<(wgpu::Texture, wgpu::TextureView)>,
     pub dlss_error: Option<String>,
     pub dlss_frames: u64,
+    /// Upscaler resolution and its result for the present
+    /// (`crate::upscale`).
+    pub quality: UpscaleQuality,
+    pub(crate) up: crate::upscale::UpState,
+    /// Renderer frame of the last resolve with 3D (menus go native).
+    pub last_3d: u64,
     /// For SOR_RENDER_STATS: resolves, resets, cuts.
     pub resolves: u64,
     pub resets: u64,
@@ -431,6 +512,12 @@ impl Taa {
         self.dlss_out = None;
         self.dlss_error = None;
         self.shown = None;
+        self.up = Default::default();
+    }
+
+    /// Whether the 3D is drawn below the output resolution and upscaled.
+    pub fn upscaling(&self) -> bool {
+        matches!(self.mode, AntiAliasing::Dlss | AntiAliasing::Fsr) && self.quality != UpscaleQuality::Native
     }
 }
 
@@ -456,6 +543,12 @@ impl Renderer {
         self.taa.clear();
         // No jitter until the next frame decides it; motion history over.
         self.scene.backend_begin_frame([0.0; 2], true);
+    }
+
+    /// Jitter phases: more when upscaling (8 x the pixel-count ratio).
+    fn taa_phases(&self) -> u32 {
+        let q = self.settings.render_ratio.clamp(0.2, 1.0);
+        sor_native::upscale::phase_count((1000.0 * q) as u32, 1000)
     }
 
     pub(crate) fn replay_alpha(&self) -> Option<f32> {
@@ -499,7 +592,7 @@ impl Renderer {
                 return None;
             }
             self.taa.index += 1;
-            let j = sor_native::upscale::jitter(self.taa.index, sor_native::upscale::phase_count(1, 1));
+            let j = sor_native::upscale::jitter(self.taa.index, self.taa_phases());
             self.taa.jitter_px = j;
             return Some((gs(j), false));
         }
@@ -529,8 +622,7 @@ impl Renderer {
             self.taa.reset = true;
         }
         self.taa.index += 1;
-        let phases = sor_native::upscale::phase_count(1, 1);
-        let j = sor_native::upscale::jitter(self.taa.index, phases);
+        let j = sor_native::upscale::jitter(self.taa.index, self.taa_phases());
         self.taa.jitter_px = j;
         Some((gs(j), cut))
     }
@@ -587,7 +679,11 @@ impl Renderer {
     /// picture (same size as `src`'s texture). `None` (copy as it is) when
     /// off, or when no native 3D was drawn into `src` lately (menus,
     /// movies; the history starts over after them).
-    pub(crate) fn taa_resolve(&mut self, enc: &mut wgpu::CommandEncoder, src: u32) -> Option<wgpu::TextureView> {
+    ///
+    /// With an upscaler (`crate::upscale`) and the display copy's `region`
+    /// given, the output-size picture is kept for `present`; the copy then
+    /// gets the TAA picture at the render scale (FSR) or `None` (DLSS).
+    pub(crate) fn taa_resolve(&mut self, enc: &mut wgpu::CommandEncoder, src: u32, region: Option<crate::upscale::CopyRegion>) -> Option<wgpu::TextureView> {
         if !self.taa.active() {
             return None;
         }
@@ -600,14 +696,27 @@ impl Renderer {
         let recent = self.taa.motion.get(&src).is_some_and(|m| m.size == size && m.drawn + 2 >= frame);
         if !recent {
             self.taa.reset = true;
+            self.taa.up.result = None;
             return None;
+        }
+        self.taa.last_3d = frame;
+        let plan = region.and_then(|g| self.upscale_plan(size, k, g));
+        if plan.is_none() {
+            self.taa.up.result = None;
         }
         let replay = self.replay_alpha().is_some();
         if self.taa.mode == AntiAliasing::Dlss && self.taa.dlss_error.is_none() {
-            match self.dlss_resolve(enc, src, size, k) {
-                Ok(v) => return Some(v),
+            match self.dlss_resolve(enc, src, size, k, plan.as_ref()) {
+                Ok(v) => {
+                    if let Some(p) = &plan {
+                        let tex = self.taa.dlss_out.as_ref().expect("made by dlss_resolve").0.clone();
+                        self.upscale_store(p, tex, v);
+                        return None;
+                    }
+                    return Some(v);
+                }
                 Err(e) => {
-                    eprintln!("anti-aliasing: DLSS off ({e}); using TAA");
+                    eprintln!("anti-aliasing: DLSS off ({e}); using {}", if self.taa.upscaling() { "FSR" } else { "TAA" });
                     self.taa.dlss_error = Some(e);
                     self.taa.dlss = None;
                     self.taa.reset = true;
@@ -698,7 +807,12 @@ impl Renderer {
         }
         let mut out = h.views[write].clone();
         let sharpen = std::env::var("SOR_TAA_SHARPEN").ok().and_then(|v| v.parse().ok()).unwrap_or(SHARPEN);
-        if sharpen > 0.0 {
+        if let Some(p) = &plan {
+            // FSR 1: EASU up to the output size, then sharpening there.
+            let hi = self.fsr_easu(enc, &out, p);
+            let hi = if sharpen > 0.0 { self.taa_sharpen(enc, &hi, (p.out[0], p.out[1]), sharpen) } else { hi };
+            self.upscale_store(p, hi.texture().clone(), hi);
+        } else if sharpen > 0.0 {
             out = self.taa_sharpen(enc, &out, size, sharpen);
         }
         self.taa.resolves += 1;
@@ -813,20 +927,27 @@ impl Renderer {
     /// DLSS (DLAA) in place of the TAA resolve: same inputs plus the depth
     /// buffer. Its command buffer goes after everything recorded so far
     /// (`scene.queued`), and `enc` starts afresh.
-    fn dlss_resolve(&mut self, enc: &mut wgpu::CommandEncoder, src: u32, size: (u32, u32), k: [f32; 2]) -> Result<wgpu::TextureView, String> {
+    fn dlss_resolve(&mut self, enc: &mut wgpu::CommandEncoder, src: u32, size: (u32, u32), k: [f32; 2], plan: Option<&crate::upscale::Plan>) -> Result<wgpu::TextureView, String> {
         if !sor_upscale::DLSS_BUILT {
             return Err("this build has no DLSS".into());
         }
         if self.taa.dlss_sdk.is_none() {
             self.taa.dlss_sdk = Some(sor_upscale::Sdk::new(&self.device)?);
         }
-        let want = [size.0, size.1];
+        // DLAA: the whole buffer at its own size; upscaling: the copied
+        // rectangle up to the output size.
+        let (base, render, out, quality) = match plan {
+            Some(p) => (p.base, p.render, p.out, self.taa.quality),
+            None => ([0, 0], [size.0, size.1], [size.0, size.1], crate::UpscaleQuality::Native),
+        };
+        let want = (render, out, quality.ngx());
         if self.taa.dlss.as_ref().is_none_or(|d| d.size() != want) {
             self.taa.dlss = None;
             let sdk = self.taa.dlss_sdk.as_ref().expect("made above");
-            self.taa.dlss = Some(sor_upscale::Dlss::new(sdk, &self.queue, want)?);
+            self.taa.dlss = Some(sor_upscale::Dlss::new(sdk, &self.queue, render, out, quality.ngx())?);
             self.taa.reset = true;
         }
+        let size = (out[0], out[1]);
         if self.taa.dlss_out.as_ref().is_none_or(|(t, _)| t.width() != size.0 || t.height() != size.1) {
             let tex = self.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("dlss output"),
@@ -856,6 +977,8 @@ impl Renderer {
             output: &self.taa.dlss_out.as_ref().expect("made above").1,
             jitter: [j[0] * sign, j[1] * sign],
             mv_scale: k,
+            base,
+            render,
             reset: self.taa.reset,
         };
         let cb = self.taa.dlss.as_mut().expect("made above").evaluate(enc, &inputs)?;

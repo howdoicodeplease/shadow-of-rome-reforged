@@ -1,0 +1,461 @@
+//! Upscaling: the 3D drawn below the output resolution and brought up to
+//! it by DLSS Super Resolution or FSR 1 (EASU + sharpening).
+//!
+//! The render scale (`Settings::render_ratio`) drops only while an
+//! upscaler is on and 3D is shown; menus and movies stay native. Every
+//! frame buffer is drawn at the lower scale. At the display copy
+//! (`native_frame`) the upscaler turns the copied rectangle of the
+//! finished frame into an output-size picture, kept here with where it
+//! sits in the displayed buffer. `present` then reads that picture in
+//! place of the displayed buffer, and the HUD layer (`ui_layer`, drawn at
+//! the render scale) is brought up to the same size with a bicubic filter.
+//! The low-resolution copy into the displayed buffer still happens, for
+//! effects that read the last frame.
+
+use super::{Renderer, TARGET_FORMAT};
+
+/// The finished upscaled picture of a frame.
+pub(crate) struct Upscaled {
+    /// Displayed buffer (target key) the copy wrote.
+    pub dst: u32,
+    pub tex: wgpu::Texture,
+    pub view: wgpu::TextureView,
+    /// Where the picture's top-left sits in `dst`, in render pixels.
+    pub origin: [f32; 2],
+    /// Output pixels per render pixel.
+    pub k: [f32; 2],
+    pub frame: u64,
+}
+
+/// What one display copy upscales.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Plan {
+    pub dst: u32,
+    /// Copied rectangle in the source buffer, render pixels.
+    pub base: [u32; 2],
+    pub render: [u32; 2],
+    /// Output size.
+    pub out: [u32; 2],
+    pub origin: [f32; 2],
+    pub k: [f32; 2],
+}
+
+/// A display copy: destination buffer, its rectangle (GS pixels
+/// x0,y0,x1,y1) and the source's top-left (GS pixels).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CopyRegion {
+    pub dst: u32,
+    pub rect: [u32; 4],
+    pub src: [u32; 2],
+}
+
+#[derive(Default)]
+pub(crate) struct UpState {
+    pub result: Option<Upscaled>,
+    easu: Option<wgpu::RenderPipeline>,
+    blit: Option<(wgpu::RenderPipeline, wgpu::Sampler)>,
+    hi: Option<(wgpu::Texture, wgpu::TextureView)>,
+    ui_hi: Option<(wgpu::Texture, wgpu::TextureView)>,
+}
+
+/// The upscaled picture and HUD layer for `present`.
+pub(crate) struct PresentUp {
+    pub tex: wgpu::Texture,
+    pub view: wgpu::TextureView,
+    pub ui: wgpu::TextureView,
+    pub origin: [f32; 2],
+    pub k: [f32; 2],
+}
+
+fn target(device: &wgpu::Device, label: &str, size: [u32; 2], storage: bool) -> (wgpu::Texture, wgpu::TextureView) {
+    let mut usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC;
+    usage |= if storage { wgpu::TextureUsages::STORAGE_BINDING } else { wgpu::TextureUsages::RENDER_ATTACHMENT };
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d { width: size[0].max(1), height: size[1].max(1), depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: TARGET_FORMAT,
+        usage,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let view = tex.create_view(&Default::default());
+    (tex, view)
+}
+
+/// A texture of `size`, kept in `slot` while the size holds.
+pub(crate) fn keep(device: &wgpu::Device, slot: &mut Option<(wgpu::Texture, wgpu::TextureView)>, label: &str, size: [u32; 2], storage: bool) -> (wgpu::Texture, wgpu::TextureView) {
+    if slot.as_ref().is_none_or(|(t, _)| t.width() != size[0] || t.height() != size[1]) {
+        *slot = Some(target(device, label, size, storage));
+    }
+    slot.clone().expect("made above")
+}
+
+fn pipeline(device: &wgpu::Device, label: &str, src: &str) -> wgpu::RenderPipeline {
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(src.into()) });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: None,
+        vertex: wgpu::VertexState { module: &module, entry_point: Some("vs"), buffers: &[], compilation_options: Default::default() },
+        fragment: Some(wgpu::FragmentState {
+            module: &module,
+            entry_point: Some("fs"),
+            targets: &[Some(wgpu::ColorTargetState { format: TARGET_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+fn draw(enc: &mut wgpu::CommandEncoder, label: &str, pipe: &wgpu::RenderPipeline, bind: &wgpu::BindGroup, dst: &wgpu::TextureView) {
+    let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some(label),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: dst,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+    pass.set_pipeline(pipe);
+    pass.set_bind_group(0, bind, &[]);
+    pass.draw(0..3, 0..1);
+}
+
+fn uniforms(device: &wgpu::Device, v: &[f32; 8]) -> wgpu::Buffer {
+    wgpu::util::DeviceExt::create_buffer_init(
+        device,
+        &wgpu::util::BufferInitDescriptor { label: Some("upscale"), contents: bytemuck::cast_slice(v), usage: wgpu::BufferUsages::UNIFORM },
+    )
+}
+
+/// FSR 1 EASU (edge-adaptive spatial upsampling), after AMD's
+/// ffx_fsr1.h (MIT): 12 taps, a direction and length from the luma of the
+/// four nearest 2x2 quads, a stretched Lanczos-like kernel along the edge,
+/// clamped to the nearest four (no ringing).
+const EASU: &str = r#"
+struct U {
+    base: vec2<f32>,
+    size: vec2<f32>,
+    // render pixels per output pixel
+    step: vec2<f32>,
+    _p: vec2<f32>,
+}
+@group(0) @binding(0) var<uniform> u: U;
+@group(0) @binding(1) var src: texture_2d<f32>;
+
+@vertex
+fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    let x = f32((i << 1u) & 2u);
+    let y = f32(i & 2u);
+    return vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
+}
+
+fn tap(p: vec2<i32>) -> vec4<f32> {
+    let lo = vec2<i32>(u.base);
+    let hi = lo + vec2<i32>(u.size) - 1;
+    return textureLoad(src, clamp(p + lo, lo, hi), 0);
+}
+
+fn luma(c: vec4<f32>) -> f32 {
+    return c.b * 0.5 + c.r * 0.5 + c.g;
+}
+
+struct Acc {
+    dir: vec2<f32>,
+    len: f32,
+}
+
+fn set_f(a: Acc, w: f32, la: f32, lb: f32, lc: f32, ld: f32, le: f32) -> Acc {
+    var o = a;
+    let dc = ld - lc;
+    let cb = lc - lb;
+    var lx = max(abs(dc), abs(cb));
+    lx = 1.0 / max(lx, 1e-5);
+    let dx = ld - lb;
+    o.dir.x = o.dir.x + dx * w;
+    lx = clamp(abs(dx) * lx, 0.0, 1.0);
+    lx = lx * lx;
+    o.len = o.len + lx * w;
+    let ec = le - lc;
+    let ca = lc - la;
+    var ly = max(abs(ec), abs(ca));
+    ly = 1.0 / max(ly, 1e-5);
+    let dy = le - la;
+    o.dir.y = o.dir.y + dy * w;
+    ly = clamp(abs(dy) * ly, 0.0, 1.0);
+    ly = ly * ly;
+    o.len = o.len + ly * w;
+    return o;
+}
+
+struct Sum {
+    c: vec3<f32>,
+    w: f32,
+}
+
+fn tap_w(s: Sum, off: vec2<f32>, dir: vec2<f32>, len: vec2<f32>, lob: f32, clp: f32, c: vec3<f32>) -> Sum {
+    var v = vec2<f32>(off.x * dir.x + off.y * dir.y, off.x * (-dir.y) + off.y * dir.x);
+    v = v * len;
+    let d2 = min(v.x * v.x + v.y * v.y, clp);
+    var wb = 0.4 * d2 - 1.0;
+    var wa = lob * d2 - 1.0;
+    wb = wb * wb;
+    wa = wa * wa;
+    wb = 1.5625 * wb - 0.5625;
+    let w = wb * wa;
+    return Sum(s.c + c * w, s.w + w);
+}
+
+@fragment
+fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let pp = pos.xy * u.step - 0.5;
+    let fp = floor(pp);
+    let f = pp - fp;
+    let ip = vec2<i32>(fp);
+    let b = tap(ip + vec2<i32>(0, -1));
+    let c = tap(ip + vec2<i32>(1, -1));
+    let e = tap(ip + vec2<i32>(-1, 0));
+    let ff = tap(ip + vec2<i32>(0, 0));
+    let g = tap(ip + vec2<i32>(1, 0));
+    let h = tap(ip + vec2<i32>(2, 0));
+    let i = tap(ip + vec2<i32>(-1, 1));
+    let j = tap(ip + vec2<i32>(0, 1));
+    let k = tap(ip + vec2<i32>(1, 1));
+    let l = tap(ip + vec2<i32>(2, 1));
+    let n = tap(ip + vec2<i32>(0, 2));
+    let o = tap(ip + vec2<i32>(1, 2));
+    let bl = luma(b); let cl = luma(c); let el = luma(e); let fl = luma(ff);
+    let gl = luma(g); let hl = luma(h); let il = luma(i); let jl = luma(j);
+    let kl = luma(k); let ll = luma(l); let nl = luma(n); let ol = luma(o);
+    var a = Acc(vec2<f32>(0.0), 0.0);
+    a = set_f(a, (1.0 - f.x) * (1.0 - f.y), bl, el, fl, gl, jl);
+    a = set_f(a, f.x * (1.0 - f.y), cl, fl, gl, hl, kl);
+    a = set_f(a, (1.0 - f.x) * f.y, fl, il, jl, kl, nl);
+    a = set_f(a, f.x * f.y, gl, jl, kl, ll, ol);
+    var dir = a.dir;
+    let dir2 = dir * dir;
+    var dr = dir2.x + dir2.y;
+    let zro = dr < 1.0 / 32768.0;
+    dr = select(inverseSqrt(max(dr, 1e-12)), 1.0, zro);
+    dir.x = select(dir.x, 1.0, zro);
+    dir = dir * dr;
+    var len = a.len * 0.5;
+    len = len * len;
+    let stretch = (dir.x * dir.x + dir.y * dir.y) / max(abs(dir.x), abs(dir.y));
+    let len2 = vec2<f32>(1.0 + (stretch - 1.0) * len, 1.0 - 0.5 * len);
+    let lob = 0.5 + ((1.0 / 4.0 - 0.04) - 0.5) * len;
+    let clp = 1.0 / lob;
+    var s = Sum(vec3<f32>(0.0), 0.0);
+    s = tap_w(s, vec2<f32>(0.0, -1.0) - f, dir, len2, lob, clp, b.rgb);
+    s = tap_w(s, vec2<f32>(1.0, -1.0) - f, dir, len2, lob, clp, c.rgb);
+    s = tap_w(s, vec2<f32>(-1.0, 1.0) - f, dir, len2, lob, clp, i.rgb);
+    s = tap_w(s, vec2<f32>(0.0, 1.0) - f, dir, len2, lob, clp, j.rgb);
+    s = tap_w(s, vec2<f32>(0.0, 0.0) - f, dir, len2, lob, clp, ff.rgb);
+    s = tap_w(s, vec2<f32>(-1.0, 0.0) - f, dir, len2, lob, clp, e.rgb);
+    s = tap_w(s, vec2<f32>(1.0, 1.0) - f, dir, len2, lob, clp, k.rgb);
+    s = tap_w(s, vec2<f32>(2.0, 1.0) - f, dir, len2, lob, clp, l.rgb);
+    s = tap_w(s, vec2<f32>(2.0, 0.0) - f, dir, len2, lob, clp, h.rgb);
+    s = tap_w(s, vec2<f32>(1.0, 0.0) - f, dir, len2, lob, clp, g.rgb);
+    s = tap_w(s, vec2<f32>(1.0, 2.0) - f, dir, len2, lob, clp, o.rgb);
+    s = tap_w(s, vec2<f32>(0.0, 2.0) - f, dir, len2, lob, clp, n.rgb);
+    let mn = min(min(ff.rgb, g.rgb), min(j.rgb, k.rgb));
+    let mx = max(max(ff.rgb, g.rgb), max(j.rgb, k.rgb));
+    let rgb = clamp(s.c / max(s.w, 1e-5), mn, mx);
+    // Alpha: the nearest texel's.
+    let near = select(select(ff, g, f.x >= 0.5), select(j, k, f.x >= 0.5), f.y >= 0.5);
+    return vec4<f32>(rgb, near.a);
+}
+"#;
+
+/// The HUD layer at the upscaled picture's size: bicubic (Catmull-Rom)
+/// from the render-scale layer, premultiplied as it is stored.
+const BLIT: &str = r#"
+struct U {
+    // render pixels per output pixel
+    step: vec2<f32>,
+    origin: vec2<f32>,
+    inv: vec2<f32>,
+    _p: vec2<f32>,
+}
+@group(0) @binding(0) var<uniform> u: U;
+@group(0) @binding(1) var src: texture_2d<f32>;
+@group(0) @binding(2) var smp: sampler;
+
+@vertex
+fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    let x = f32((i << 1u) & 2u);
+    let y = f32(i & 2u);
+    return vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
+}
+
+fn s(p: vec2<f32>) -> vec4<f32> {
+    return textureSampleLevel(src, smp, p * u.inv, 0.0);
+}
+
+@fragment
+fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let p = pos.xy * u.step + u.origin;
+    let c = floor(p - 0.5) + 0.5;
+    let f = p - c;
+    let w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    let w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    let w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    let w3 = f * f * (-0.5 + 0.5 * f);
+    let w12 = w1 + w2;
+    let o12 = c + w2 / w12;
+    let o0 = c - 1.0;
+    let o3 = c + 2.0;
+    var r = s(vec2<f32>(o12.x, o0.y)) * w12.x * w0.y
+        + s(vec2<f32>(o0.x, o12.y)) * w0.x * w12.y
+        + s(o12) * w12.x * w12.y
+        + s(vec2<f32>(o3.x, o12.y)) * w3.x * w12.y
+        + s(vec2<f32>(o12.x, o3.y)) * w12.x * w3.y;
+    let wsum = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
+    r = r / wsum;
+    // No overshoot past what the layer holds.
+    return clamp(r, vec4<f32>(0.0), vec4<f32>(8.0));
+}
+"#;
+
+impl Renderer {
+    /// What a display copy of `region` from a frame buffer of texture size
+    /// `size` (texels per GS pixel `k`) upscales, when upscaling.
+    pub(crate) fn upscale_plan(&self, size: (u32, u32), k: [f32; 2], g: CopyRegion) -> Option<Plan> {
+        if !self.taa.upscaling() || self.settings.output.is_none() {
+            return None;
+        }
+        let mut full = self.settings;
+        full.render_ratio = 1.0;
+        let full = full.fit(self.display);
+        let [sx, sy] = self.settings.scale;
+        let ku = [full[0] / sx.max(1e-3), full[1] / sy.max(1e-3)];
+        if ku[0] < 1.01 && ku[1] < 1.01 {
+            return None;
+        }
+        let px = |v: u32, s: f32| (v as f32 * s).round() as u32;
+        let base = [px(g.src[0], k[0]).min(size.0 - 1), px(g.src[1], k[1]).min(size.1 - 1)];
+        let w = g.rect[2].saturating_sub(g.rect[0]);
+        let h = g.rect[3].saturating_sub(g.rect[1]);
+        let render = [px(w, k[0]).clamp(1, size.0 - base[0]), px(h, k[1]).clamp(1, size.1 - base[1])];
+        let out = [(render[0] as f32 * ku[0]).round() as u32, (render[1] as f32 * ku[1]).round() as u32];
+        let max = self.device.limits().max_texture_dimension_2d;
+        if out[0] > max || out[1] > max {
+            return None;
+        }
+        Some(Plan {
+            dst: g.dst,
+            base,
+            render,
+            out,
+            origin: [g.rect[0] as f32 * k[0], g.rect[1] as f32 * k[1]],
+            k: [out[0] as f32 / render[0] as f32, out[1] as f32 / render[1] as f32],
+        })
+    }
+
+    /// FSR 1 EASU of `plan`'s rectangle of `src` into the output-size
+    /// picture.
+    pub(crate) fn fsr_easu(&mut self, enc: &mut wgpu::CommandEncoder, src: &wgpu::TextureView, plan: &Plan) -> wgpu::TextureView {
+        let device = self.device.clone();
+        let pipe = self.taa.up.easu.get_or_insert_with(|| pipeline(&device, "fsr easu", EASU)).clone();
+        let (_, view) = keep(&device, &mut self.taa.up.hi, "fsr easu", plan.out, false);
+        let ub = uniforms(
+            &device,
+            &[plan.base[0] as f32, plan.base[1] as f32, plan.render[0] as f32, plan.render[1] as f32, 1.0 / plan.k[0], 1.0 / plan.k[1], 0.0, 0.0],
+        );
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("fsr easu"),
+            layout: &pipe.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: ub.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(src) },
+            ],
+        });
+        draw(enc, "fsr easu", &pipe, &bind, &view);
+        self.work[0] += 1;
+        view
+    }
+
+    /// Keeps a frame's upscaled picture for `present`.
+    pub(crate) fn upscale_store(&mut self, plan: &Plan, tex: wgpu::Texture, view: wgpu::TextureView) {
+        self.taa.up.result = Some(Upscaled { dst: plan.dst, tex, view, origin: plan.origin, k: plan.k, frame: self.frame });
+    }
+
+    /// The upscaled picture for a present showing buffers `keys`, with the
+    /// HUD layer brought up to its size. `None`: present as usual.
+    pub(crate) fn upscale_for_present(&mut self, enc: &mut wgpu::CommandEncoder, keys: &[u32]) -> Option<PresentUp> {
+        let r = self.taa.up.result.as_ref()?;
+        if !self.taa.upscaling() || r.frame + 2 < self.frame || keys.is_empty() || keys.iter().any(|&k| k != r.dst) {
+            return None;
+        }
+        let (tex, view, origin, k, dst) = (r.tex.clone(), r.view.clone(), r.origin, r.k, r.dst);
+        let device = self.device.clone();
+        let (pipe, smp) = self
+            .taa
+            .up
+            .blit
+            .get_or_insert_with(|| {
+                let smp = device.create_sampler(&wgpu::SamplerDescriptor {
+                    label: Some("hud upscale"),
+                    mag_filter: wgpu::FilterMode::Linear,
+                    min_filter: wgpu::FilterMode::Linear,
+                    ..Default::default()
+                });
+                (pipeline(&device, "hud upscale", BLIT), smp)
+            })
+            .clone();
+        let src = self.ui.view(dst).clone();
+        let (uw, uh) = (src.texture().width().max(1), src.texture().height().max(1));
+        let (_, ui) = keep(&device, &mut self.taa.up.ui_hi, "hud upscale", [tex.width(), tex.height()], false);
+        let ub = uniforms(&device, &[1.0 / k[0], 1.0 / k[1], origin[0], origin[1], 1.0 / uw as f32, 1.0 / uh as f32, 0.0, 0.0]);
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("hud upscale"),
+            layout: &pipe.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: ub.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&src) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&smp) },
+            ],
+        });
+        draw(enc, "hud upscale", &pipe, &bind, &ui);
+        Some(PresentUp { tex, view, ui, origin, k })
+    }
+
+    /// After a present: the render scale follows the upscaler and whether
+    /// 3D is on screen (menus and movies go back to native after half a
+    /// second without 3D).
+    pub(crate) fn upscale_ratio_update(&mut self) {
+        let three_d = self.taa.last_3d + 30 >= self.frame && self.taa.last_3d > 0;
+        let want = if self.taa.upscaling() && three_d { self.taa.quality.ratio() } else { 1.0 };
+        if (want - self.settings.render_ratio).abs() > 1e-3 {
+            self.settings.render_ratio = want;
+            self.taa.reset = true;
+            self.taa.up.result = None;
+            self.refit();
+        }
+    }
+
+    /// Picks the upscaler's render resolution (F1 > Display > Upscaling).
+    pub fn set_upscale_quality(&mut self, q: crate::UpscaleQuality) {
+        if self.taa.quality != q {
+            self.taa.quality = q;
+            self.taa.dlss = None;
+            self.taa.reset = true;
+            self.taa.up.result = None;
+        }
+    }
+
+    pub fn upscale_quality(&self) -> crate::UpscaleQuality {
+        self.taa.quality
+    }
+}

@@ -52,11 +52,18 @@ An exe in `target\<anything>\` or in the project folder itself finds the same
 
 ## Anti-aliasing: TAA and DLSS
 
-F1 > Display > Anti-aliasing (`display.ini`: `anti_aliasing = off|taa|dlss`)
-smooths the 3D; the HUD and text are drawn after it and stay sharp. TAA is in
-every build. DLSS (NVIDIA DLAA, at the screen's resolution) needs a build with
-the `dlss` feature, an RTX GPU and the Vulkan API; anywhere else the game logs
-`anti-aliasing: DLSS off (...)` and uses TAA.
+F1 > Display > Anti-aliasing (`display.ini`: `anti_aliasing =
+off|taa|dlss|fsr`) smooths the 3D; the HUD and text are drawn after it. TAA
+and FSR 1 (EASU + sharpening, after TAA) are in every build. DLSS needs a
+build with the `dlss` feature, an RTX GPU and the Vulkan API; anywhere else
+the game logs `anti-aliasing: DLSS off (...)` and uses FSR (or TAA at
+Native).
+
+F1 > Display > Upscaling (`upscaling = native|quality|balanced|performance|ultra`,
+67/58/50/33%) is the resolution DLSS and FSR draw the 3D at
+(`crates/sor-render/src/upscale.rs`). Native with DLSS is DLAA. Menus and
+movies always draw at the screen's resolution (after half a second with no
+3D); the HUD is drawn at the 3D's resolution and scaled up bicubically.
 
 To build with DLSS, put NVIDIA's DLSS SDK (https://github.com/NVIDIA/DLSS,
 tag v310.9.1; only these files are needed) in `dlss-sdk\` here:
@@ -75,7 +82,8 @@ All the NVIDIA calls are in `crates/sor-upscale` (the only crate besides
 `sor-rt-token` allowed `unsafe`); the default build has none of it.
 `dlss-sdk\` and `nvngx_dlss.dll` are git-ignored: they are NVIDIA's.
 
-Test switches: `SOR_AA=off|taa|dlss` overrides the setting;
+Test switches: `SOR_AA=off|taa|dlss|fsr` and
+`SOR_UPSCALE=native|quality|...` override the settings;
 `SOR_TAA_SHARPEN` (default 0.5), `SOR_TAA_WEIGHT` (new-frame share, 0.1),
 `SOR_TAA_NOMV=1` (no motion vectors); with `SOR_RENDER_STATS=1` a line every
 60 frames shows resolves, history resets and camera cuts.
