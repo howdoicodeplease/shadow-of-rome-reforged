@@ -26,6 +26,11 @@ Milestones 1-3 are implemented:
   and an ignored 48-voice CPU cost test (`cargo test -p sor-audio --release
   cost_48_voices -- --ignored --nocapture`; about 1.5 ms per tick with all
   48 voices in HRTF).
+- Headless arena-fight: RAM hash identical with `SOR_AUDIO3D=off` and
+  `hrtf` (240 frames, 4 + 4 shots); the mix WAV with 3D off is byte-identical
+  across runs, and `hrtf` changes it; `SOR_SOUND3D_TRACE=1` logged the
+  expected voice directions. Listening check on the owner's headphones is
+  still the one open item for milestone 3.
 
 Still to do: reverb (milestone 4), occlusion, the controller/OS speaker
 modes and the vendor SDK (milestone 5), and listening checks on the owner's
