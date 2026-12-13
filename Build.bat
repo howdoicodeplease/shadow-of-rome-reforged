@@ -28,11 +28,10 @@ if defined FEAT copy /y "%~dp0dlss-sdk\lib\Windows_x86_64\rel\nvngx_dlss.dll" "%
 
 if /i "%WHAT%"=="debug" goto debug
 echo Building the game (first build can take several minutes)...
-"%CARGO%" build --release -p reforged --bins %FEAT% >> "%LOG%" 2>&1
+"%CARGO%" build --release -p reforged %FEAT% >> "%LOG%" 2>&1
 if errorlevel 1 goto buildfail
 copy /y "%~dp0target\release\reforged.exe" "%~dp0Shadow of Rome.exe" >nul
 if errorlevel 1 goto copyfail
-if exist "%~dp0target\release\native_vk.exe" copy /y "%~dp0target\release\native_vk.exe" "%~dp0Native Vulkan test.exe" >nul
 echo   Shadow of Rome.exe is ready.
 if /i "%WHAT%"=="game" goto done
 
