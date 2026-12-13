@@ -367,6 +367,9 @@ pub struct Prep {
     /// Model meshes' triangle counts: separate batches, continuous strip.
     pub model_tris: HashMap<MeshKey, (u32, u32)>,
     pub textures: HashMap<u64, [u32; 2]>,
+    /// Parallax relief depth of native textures that carry a height in
+    /// alpha (`sor_native::parallax`), by key; as the wgpu backend's.
+    pub parallax: HashMap<u64, f32>,
     pub stats: Stats,
 }
 
@@ -541,7 +544,10 @@ impl Prep {
                     self.jitter[0] + self.pixel_shift[0],
                     self.jitter[1] + self.pixel_shift[1],
                     prev.is_some() as u32 as f32,
-                    0.0,
+                    match m.texture {
+                        Some(TexRef::Native(k)) => self.parallax.get(&k).copied().unwrap_or(0.0),
+                        _ => 0.0,
+                    },
                 ],
             };
             recs.push(Rec::Stage {

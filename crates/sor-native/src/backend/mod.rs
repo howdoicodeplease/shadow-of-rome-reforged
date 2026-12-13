@@ -211,6 +211,9 @@ pub struct Backend {
     source: Option<Box<dyn TextureSource + Send>>,
     /// Sub-pixel offset of this frame's scene draws (see `crate::upscale`).
     jitter: [f32; 2],
+    /// Parallax relief depth of the native textures that carry a height in
+    /// alpha (`crate::parallax`), by key.
+    parallax: HashMap<u64, f32>,
     /// Joints and Ws of every part drawn last frame / this frame.
     history: HashMap<PartKey, (Vec<Mat4>, Mat4)>,
     current: HashMap<PartKey, (Vec<Mat4>, Mat4)>,
@@ -374,6 +377,7 @@ impl Backend {
             dummy,
             source: None,
             jitter: [0.0; 2],
+            parallax: HashMap::new(),
             history: HashMap::new(),
             current: HashMap::new(),
             stats: Stats::default(),
@@ -484,6 +488,16 @@ impl Backend {
     /// `size` texels. Drop it with [`Backend::drop_texture`] once encoded.
     pub fn set_view_texture(&mut self, key: u64, view: wgpu::TextureView, size: [u32; 2]) {
         self.textures.insert(TexRef::Native(key), (view, size));
+    }
+
+    /// Marks a native texture as a parallax variant (height in alpha,
+    /// `crate::parallax`) with relief depth `depth` (0 = plain).
+    pub fn set_parallax(&mut self, key: u64, depth: f32) {
+        if depth > 0.0 {
+            self.parallax.insert(key, depth);
+        } else {
+            self.parallax.remove(&key);
+        }
     }
 
     /// Whether a native texture is held.
@@ -957,7 +971,10 @@ impl Backend {
                 self.jitter[0] + self.pixel_shift[0],
                 self.jitter[1] + self.pixel_shift[1],
                 prev.is_some() as u32 as f32,
-                0.0,
+                match m.texture {
+                    Some(TexRef::Native(k)) => self.parallax.get(&k).copied().unwrap_or(0.0),
+                    _ => 0.0,
+                },
             ],
             };
             let uniform = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {

@@ -503,6 +503,7 @@ impl Game {
         self.fe.set_fov(settings.fov);
         settings.crisp_text = self.display.crisp_text;
         settings.ray_tracing = self.display.ray_tracing;
+        settings.parallax = self.display.parallax;
         for e in sor_render::effects::Effect::ALL {
             let m = self.display.effect(e);
             settings.effects.set(e, m == sor_render::effects::Mode::Original);
@@ -1275,7 +1276,11 @@ impl Game {
         if fx.rt {
             if let Some(gpu) = self.gpu.as_mut() {
                 let level = self.display.ray_tracing;
-                gpu.set(move |r| r.set_ray_tracing(level));
+                let parallax = self.display.parallax;
+                gpu.set(move |r| {
+                    r.set_ray_tracing(level);
+                    r.set_parallax(parallax);
+                });
             }
         }
         if fx.difficulty {

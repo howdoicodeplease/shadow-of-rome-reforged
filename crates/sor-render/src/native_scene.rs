@@ -155,6 +155,20 @@ pub(crate) struct NativeScene {
     /// Ray tracing (`native_rt`), when the device can.
     pub(crate) rt: Option<Box<sor_native::rt::game::GameRt>>,
     pub(crate) rt_frame: crate::native_rt::RtFrame,
+    /// Parallax variants of level textures (`sor_native::parallax`), by
+    /// the original's content id: the variant's id, size and texels, or
+    /// None when the texture can't have one (not opaque).
+    parallax: HashMap<u64, Option<std::sync::Arc<ParallaxTex>>>,
+}
+
+/// A level texture with its height in alpha (`sor_native::parallax`).
+pub(crate) struct ParallaxTex {
+    id: u64,
+    w: u32,
+    h: u32,
+    texels: Vec<u32>,
+    /// From a texture pack's `_height` map (else derived from the colour).
+    from_pack: bool,
 }
 
 /// Frames a native texture may go undrawn before it is dropped.
@@ -528,6 +542,7 @@ impl Renderer {
         let p = self.scene_prep(enc, b, ctx, mem);
         let frame = self.frame;
         let fog = ctx.fogcol.to_le_bytes();
+        let depth = sor_native::parallax::strength(self.settings.parallax);
         let mut out = StageSet { instance: set.instance, draws: Vec::with_capacity(set.draws.len()) };
         let wgpu_too = self.scene.rhi.is_none();
         for d in &set.draws {
@@ -544,7 +559,15 @@ impl Renderer {
                 // drew nothing on the GS (all its triangles rejected or
                 // clipped away, e.g. behind the camera): the backend skips
                 // that group, the rest of the part is still drawn.
-                let _ = self.scene.native_texture_for(m, ctx, mem, frame, wgpu_too);
+                let tex0 = match m.texture {
+                    Some(TexRef::Gs { tex0, .. }) => Some(tex0),
+                    _ => None,
+                };
+                if self.scene.native_texture_for(m, ctx, mem, frame, wgpu_too) && depth > 0.0 {
+                    if let Some(tex0) = tex0 {
+                        self.parallax_for(m, tex0, ctx, mem, frame, wgpu_too, depth);
+                    }
+                }
             }
             if d.groups.iter().all(|m| matches!(m.texture, Some(TexRef::Gs { .. }))) {
                 continue;
@@ -653,6 +676,81 @@ impl Prep {
         if self.kx != 1.0 || self.ky != 1.0 {
             widen(&mut c.wc, &mut c.ws, self.kx, self.ky);
         }
+    }
+}
+
+impl Renderer {
+    /// Parallax occlusion mapping for a level group (`sor_native::parallax`):
+    /// swaps its texture for the variant with the height in alpha (made
+    /// once per texture: a pack's `_height` map, else derived from the
+    /// colour) and gives the backends its relief depth. Only tiling, plain
+    /// MODULATE groups whose texture is fully opaque (alpha 0x80).
+    #[allow(clippy::too_many_arguments)]
+    fn parallax_for(&mut self, m: &mut Material, tex0: u64, ctx: &NativeCtx, mem: &LocalMemory, frame: u64, wgpu_too: bool, depth: f32) {
+        use sor_native::items::{Blend, TexFunc};
+        use sor_native::parallax as px;
+        let Some(TexRef::Native(id)) = m.texture else { return };
+        // The alpha test and its fail pass stay exact: the texture's alpha
+        // is 0x80 everywhere and the shader gives it back as 0x80.
+        if !m.repeat || m.tfx != TexFunc::Modulate || !matches!(m.blend, Blend::Opaque | Blend::Alpha) {
+            return;
+        }
+        let v = match self.scene.parallax.get(&id) {
+            Some(v) => v.clone(),
+            None => {
+                let Some(nt) = ctx.texture(tex0) else { return };
+                let t = nt.texture.get(mem);
+                let v = if !px::opaque(&t.texels) {
+                    None
+                } else {
+                    let pack = self.texture_replacer.as_mut().and_then(|r| r.replace(t)).and_then(|r| {
+                        let hm = r.maps.iter().find(|mm| mm.kind == "height")?;
+                        let opaque_colour: Vec<u32> = r.texels.iter().map(|&c| (c & 0x00ff_ffff) | 0x8000_0000).collect();
+                        let h = px::pack_height(hm.width, hm.height, &hm.texels, r.width, r.height);
+                        Some(ParallaxTex { id: px::variant_id(r.id), w: r.width, h: r.height, texels: px::pack(&opaque_colour, &h), from_pack: true })
+                    });
+                    Some(std::sync::Arc::new(pack.unwrap_or_else(|| {
+                        let h = px::derive_height(t.width, t.height, &t.texels);
+                        ParallaxTex { id: px::variant_id(t.id), w: t.width, h: t.height, texels: px::pack(&t.texels, &h), from_pack: false }
+                    })))
+                };
+                if let Some(v) = &v {
+                    if std::env::var_os("SOR_RENDER_STATS").is_some() {
+                        eprintln!(
+                            "parallax: texture {:016x} {}x{} height from {}",
+                            id,
+                            v.w,
+                            v.h,
+                            if v.from_pack { "pack" } else { "colour" }
+                        );
+                    }
+                }
+                self.scene.parallax.insert(id, v.clone());
+                v
+            }
+        };
+        let Some(v) = v else { return };
+        let bytes: &[u8] = bytemuck::cast_slice(&v.texels);
+        if !self.scene.textures.contains_key(&v.id) {
+            // Ray tracing sees the plain colour (alpha opaque).
+            let plain: Vec<u32> = v.texels.iter().map(|&c| (c & 0x00ff_ffff) | 0x8000_0000).collect();
+            Renderer::rt_texture(&mut self.scene, v.id, v.w, v.h, bytemuck::cast_slice(&plain));
+        }
+        if let Some(r) = self.scene.rhi.as_mut() {
+            if !r.has_texture(v.id) {
+                r.upload_texture(v.id, v.w, v.h, bytes);
+            }
+            r.prep().parallax.insert(v.id, depth);
+        }
+        if wgpu_too {
+            let be = self.scene.backend.as_mut().expect("made in scene_prep");
+            if !be.has_texture(v.id) {
+                be.upload_texture(v.id, v.w, v.h, bytes);
+            }
+            be.set_parallax(v.id, depth);
+        }
+        self.scene.textures.insert(v.id, frame);
+        m.texture = Some(TexRef::Native(v.id));
     }
 }
 

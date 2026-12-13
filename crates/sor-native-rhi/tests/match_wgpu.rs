@@ -281,13 +281,20 @@ fn scene() -> Vec<Item> {
 
 /// The wgpu backend's picture.
 fn wgpu_picture(dev: &wgpu::Device, q: &wgpu::Queue) -> Vec<u8> {
+    wgpu_picture_parallax(dev, q, 0.0)
+}
+
+/// The wgpu backend's picture with the level texture marked as a parallax
+/// one (height in alpha, `sor_native::parallax`) of relief `depth`.
+fn wgpu_picture_parallax(dev: &wgpu::Device, q: &wgpu::Queue, depth: f32) -> Vec<u8> {
     let mut b = Backend::new(dev.clone(), q.clone());
+    b.set_parallax(TEX, depth);
+    let items = if depth > 0.0 { parallax_scene() } else { scene() };
     b.upload_mesh(MeshKey { addr: 0x10_0000, generation: 0 }, &model_mesh());
     b.upload_mesh(BIG, &big_mesh());
     b.upload_stage_mesh(MeshKey { addr: 0x20_0000, generation: 0 }, &stage_mesh());
     b.upload_texture(TEX, 8, 8, &checker());
     let t = target(dev, q);
-    let items = scene();
     let views = TargetViews { color: &t.cv, depth: Some(&t.dv), gs_size: [W as f32, H as f32], zpsm: zpsm::Z24, motion: None };
     for item in &items {
         let mut enc = dev.create_command_encoder(&Default::default());
@@ -349,6 +356,60 @@ fn vulkan_draws_what_wgpu_draws() {
     for _ in 0..4 {
         r.end_frame();
     }
+    drop(r);
+}
+
+/// `scene` with the level draws seen in perspective (the eye at z =
+/// -20000; the other cameras are orthographic, where parallax has no eye).
+fn parallax_scene() -> Vec<Item> {
+    let mut items = scene();
+    for item in &mut items {
+        if let Item::Stage(set) = item {
+            for d in &mut set.draws {
+                d.camera.wc[2][3] = 0.01;
+            }
+        }
+    }
+    items
+}
+
+/// Parallax occlusion mapping on a level group (the stage shader's
+/// march): Vulkan draws what wgpu draws, and it changes the picture.
+#[test]
+fn vulkan_draws_parallax_like_wgpu() {
+    let Some(a) = adapter(wgpu::Backends::VULKAN) else {
+        eprintln!("no Vulkan adapter: skipped");
+        return;
+    };
+    let sh = match rhi_vk::shared::open_shared(&a, &desc(&a), &[]) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("rhi-vk: {e}: skipped");
+            return;
+        }
+    };
+    let (dev, q) = (sh.device.clone(), sh.queue.clone());
+    let plain = wgpu_picture(&dev, &q);
+    let want = wgpu_picture_parallax(&dev, &q, 0.3);
+    assert_ne!(plain, want, "parallax changed nothing");
+    let mut r = sor_native_rhi::vk::VkNative::new(sh.ctx.clone(), dev.clone()).expect("native vk");
+    r.prep.parallax.insert(TEX, 0.3);
+    r.upload_mesh(MeshKey { addr: 0x10_0000, generation: 0 }, &model_mesh());
+    r.upload_mesh(BIG, &big_mesh());
+    r.upload_stage_mesh(MeshKey { addr: 0x20_0000, generation: 0 }, &stage_mesh());
+    r.upload_texture(TEX, 8, 8, &checker());
+    let t = target(&dev, &q);
+    for item in &parallax_scene() {
+        let mut enc = dev.create_command_encoder(&Default::default());
+        pass(&mut enc, &t.cv, &t.dv, false);
+        let vt = sor_native_rhi::vk::VkTarget { color: &t.color, color_view: &t.cv, depth: Some((&t.depth, &t.dv)), t: rhi_target() };
+        let cb = r.encode(&vt, &[item]).expect("recorded");
+        if let Some(i) = q.submit([enc.finish(), cb]) {
+            r.submitted(&i);
+        }
+    }
+    let got = read(&dev, &q, &t.color);
+    compare(&want, &got, "Vulkan parallax");
     drop(r);
 }
 

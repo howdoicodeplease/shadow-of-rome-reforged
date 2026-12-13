@@ -34,6 +34,7 @@ pub mod ownership;
 pub mod cloth;
 pub mod cluster;
 pub mod declared;
+pub mod parallax;
 pub mod pbr;
 pub mod reference;
 #[cfg(feature = "rt")]

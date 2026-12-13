@@ -28,7 +28,9 @@ struct Params {
     // rgb: FOGCOL (0..255); w: 1 when the part is fogged (PRIM.FGE).
     fog: vec4<f32>,
     prev_ws: mat4x4<f32>,
-    // xy: jitter in GS pixels; z: 1 when prev_ws is last frame's.
+    // xy: jitter in GS pixels; z: 1 when prev_ws is last frame's; w:
+    // parallax relief depth (fraction of a texture repeat; 0 = off). With
+    // it on, the texture's alpha is the height (sor_native::parallax).
     jitter: vec4<f32>,
 };
 
@@ -53,6 +55,9 @@ struct VOut {
     @location(3) @interpolate(linear) fog: f32,
     // 1: PRIM.FGE cleared (a clipped piece, Prim1).
     @location(4) @interpolate(flat) no_fog: u32,
+    // Object-space position * q (perspective-correct like stq), for the
+    // parallax tangent frame.
+    @location(5) @interpolate(linear) pq: vec3<f32>,
 };
 
 fn outside(k: vec4<f32>) -> bool {
@@ -150,6 +155,7 @@ fn gs_vertex(pos: vec3<f32>, uv: vec2<f32>, rgb: vec3<f32>, no_fog: bool) -> VOu
     }
     o.color = vec4(rgb, P.misc.x);
     o.stq = vec3(uv * q, q);
+    o.pq = pos * q;
     // F = bits 4..11 of FTOI4(min(fs * z / w, 255)), no lower clamp.
     let f = min(P.misc.w * s.z * q, 255.0);
     o.fog = f32(u32(i32(trunc(f * 16.0)) >> 4u) & 0xffu);
@@ -250,11 +256,123 @@ fn vs(@builtin(vertex_index) vi: u32) -> VOut {
     return gs_vertex(r.p, r.uv, trunc(clamp(r.col, vec3(0.0), vec3(255.0))), true);
 }
 
+// The eye in object space: the point the clip matrix sends to x = y = w = 0.
+fn eye_object() -> vec4<f32> {
+    let a = vec3(P.wc[0].x, P.wc[1].x, P.wc[2].x);
+    let b = vec3(P.wc[0].y, P.wc[1].y, P.wc[2].y);
+    let c = vec3(P.wc[0].w, P.wc[1].w, P.wc[2].w);
+    let d = -vec3(P.wc[3].x, P.wc[3].y, P.wc[3].w);
+    let bc = cross(b, c);
+    let det = dot(a, bc);
+    if (abs(det) < 1e-20) {
+        return vec4(0.0);
+    }
+    return vec4((d.x * bc + d.y * cross(c, a) + d.z * cross(a, b)) / det, 1.0);
+}
+
+// The relief height (texture alpha, 1 = surface) at uv, bilinear from the
+// top level with wrapping (parallax textures always repeat), whatever the
+// sampler filters: a nearest-sampled height marches in visible steps.
+fn height_at(uv: vec2<f32>) -> f32 {
+    let size = vec2<i32>(textureDimensions(tex));
+    let x = uv * vec2<f32>(size) - 0.5;
+    let i0 = vec2<i32>(floor(x));
+    let f = x - floor(x);
+    let a = textureLoad(tex, ((i0 % size) + size) % size, 0).a;
+    let b = textureLoad(tex, ((i0 + vec2(1, 0)) % size + size) % size, 0).a;
+    let c = textureLoad(tex, ((i0 + vec2(0, 1)) % size + size) % size, 0).a;
+    let d = textureLoad(tex, ((i0 + vec2(1, 1)) % size + size) % size, 0).a;
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+// Parallax occlusion mapping (sor_native::parallax): the UV where the view
+// ray meets the height field in the texture's alpha (1 = surface), and the
+// height there (z). The tangent frame is the triangle's, from screen
+// derivatives of the object position and UV (gradients of u and v in the
+// surface plane), so level meshes need no tangents. Fades out where a
+// texel is smaller than a pixel.
+fn parallax(i: VOut, uv: vec2<f32>, du1: vec2<f32>, du2: vec2<f32>) -> vec3<f32> {
+    let p = i.pq / i.stq.z;
+    let dp1 = dpdx(p);
+    let dp2 = dpdy(p);
+    let e = eye_object();
+    var n = cross(dp1, dp2);
+    let nl = length(n);
+    let v = e.xyz - p;
+    let vl = length(v);
+    if (e.w == 0.0 || nl < 1e-20 || vl < 1e-6) {
+        return vec3(uv, 1.0);
+    }
+    n = n / nl;
+    let vn = v / vl;
+    if (dot(n, vn) < 0.0) {
+        n = -n;
+    }
+    let p2 = cross(dp2, n);
+    let p1 = cross(n, dp1);
+    let det = dot(dp1, p2);
+    if (abs(det) < 1e-20) {
+        return vec3(uv, 1.0);
+    }
+    let gu = (p2 * du1.x + p1 * du2.x) / det;
+    let gv = (p2 * du1.y + p1 * du2.y) / det;
+    let size = vec2<f32>(textureDimensions(tex));
+    let footprint = max(length(du1 * size), length(du2 * size));
+    let fade = 1.0 - smoothstep(1.5, 4.0, footprint);
+    if (fade <= 0.0) {
+        return vec3(uv, 1.0);
+    }
+    let ndv = max(dot(n, vn), 0.2);
+    // UV move from the top of the relief to its bottom: the ray goes
+    // depth / (n.v) along -v; depth is a share of one texture repeat.
+    let repeat_len = 2.0 / max(length(gu) + length(gv), 1e-20);
+    let depth = P.jitter.w * fade * repeat_len;
+    let shift = -vec2(dot(vn, gu), dot(vn, gv)) / ndv * depth;
+    let steps = u32(round(mix(8.0, 32.0, 1.0 - ndv) * max(fade, 0.25)));
+    let layer = 1.0 / f32(max(steps, 4u));
+    var d = 0.0;
+    var pd = 0.0;
+    var s = 1.0 - height_at(uv);
+    var ps = s;
+    var k = 0u;
+    loop {
+        if (k >= 32u || d >= s) {
+            break;
+        }
+        pd = d;
+        ps = s;
+        d += layer;
+        s = 1.0 - height_at(uv + shift * d);
+        k++;
+    }
+    let after = s - d;
+    let before = ps - pd;
+    let den = before - after;
+    var t = 1.0;
+    if (abs(den) > 1e-6) {
+        t = clamp(before / den, 0.0, 1.0);
+    }
+    let hit = pd + (d - pd) * t;
+    return vec3(uv + shift * hit, 1.0 - hit * fade);
+}
+
 // Output convention shared with sor-render: rgb / 255, alpha / 128.
 fn shade(i: VOut) -> vec4<f32> {
     var c = i.color;
     if (P.flags.y != 0u) {
-        let t = textureSample(tex, samp, i.stq.xy / i.stq.z) * 255.0;
+        let uv0 = i.stq.xy / i.stq.z;
+        var t: vec4<f32>;
+        if (P.jitter.w > 0.0) {
+            let du1 = dpdx(uv0);
+            let du2 = dpdy(uv0);
+            let r = parallax(i, uv0, du1, du2);
+            t = textureSampleGrad(tex, samp, r.xy, du1, du2) * 255.0;
+            // Alpha carries the height: the texture is opaque. Crevices
+            // darken a little (light reaches less of them).
+            t = vec4(t.rgb * mix(0.78, 1.0, r.z), 128.0);
+        } else {
+            t = textureSample(tex, samp, uv0) * 255.0;
+        }
         let tfx = P.flags.z;
         if (tfx == 0u) { // MODULATE
             let rgb = min(t.rgb * c.rgb / 128.0, vec3(255.0));

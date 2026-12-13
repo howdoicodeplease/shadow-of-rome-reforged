@@ -270,7 +270,14 @@ pub struct Settings {
     /// 0 off, 1 shadows, 2 medium, 3 high, 4 ultra ([`RT_LEVELS`]). Needs
     /// a device made with [`request_features`].
     pub ray_tracing: u8,
+    /// PC option: parallax occlusion mapping on native level geometry
+    /// (`sor_native::parallax`): 0 off, 1 low, 2 medium, 3 high
+    /// ([`PARALLAX_LEVELS`]).
+    pub parallax: u8,
 }
+
+/// `Settings::parallax` names, in order (display.ini `parallax`).
+pub const PARALLAX_LEVELS: [&str; 4] = sor_native::parallax::LEVELS;
 
 impl Default for Settings {
     fn default() -> Self {
@@ -295,6 +302,7 @@ impl Default for Settings {
             modern_effects: effects::Effects::NONE,
             effect_strength: [1.0; effects::Effect::COUNT],
             ray_tracing: 0,
+            parallax: 0,
         }
     }
 }
@@ -852,6 +860,9 @@ impl Renderer {
     }
 
     pub fn with_device(device: wgpu::Device, queue: wgpu::Queue, mut settings: Settings) -> Self {
+        if let Some(i) = std::env::var("SOR_PARALLAX").ok().and_then(|v| PARALLAX_LEVELS.iter().position(|&n| n.eq_ignore_ascii_case(v.trim()))) {
+            settings.parallax = i as u8;
+        }
         // With an output, the scale always comes from it and the picture's
         // shape. Callers set `widescreen` after `Settings::for_display`, so
         // the scale was fitted to a 4:3 picture: a 16:9 one was then drawn
@@ -3700,6 +3711,13 @@ impl Renderer {
 
     /// Switches between crisp and the PS2's bitmap text (see
     /// `Settings::crisp_text`).
+    /// Parallax occlusion mapping on native level geometry: 0 off .. 3 high
+    /// (`Settings::parallax`). `SOR_PARALLAX=off|low|medium|high` overrides.
+    pub fn set_parallax(&mut self, level: u8) {
+        let env = std::env::var("SOR_PARALLAX").ok().and_then(|v| PARALLAX_LEVELS.iter().position(|&n| n.eq_ignore_ascii_case(v.trim())));
+        self.settings.parallax = env.map_or(level, |i| i as u8).min(3);
+    }
+
     pub fn set_crisp_text(&mut self, on: bool) {
         self.settings.crisp_text = on;
     }
