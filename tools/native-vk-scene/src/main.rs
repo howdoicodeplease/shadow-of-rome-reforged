@@ -86,7 +86,7 @@ fn run(game: &Path, snap: Option<&Path>, frames: u64, shots: &str, out: &Path, s
         let field = boot.machine().map_or(0, |m| m.plat.hw.field() as u8);
         let o = boot.frame();
         fe.submit(o.writes, o.packets, field);
-        for fr in fe.frames_keeping(2) {
+        for (sub, fr) in fe.frames_keeping(2).into_iter().enumerate() {
             if std::env::var_os("SOR_NATIVE_VK_TRACE").is_some() {
                 let mut paths = [0u32; 4];
                 let mut targets: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
@@ -104,7 +104,7 @@ fn run(game: &Path, snap: Option<&Path>, frames: u64, shots: &str, out: &Path, s
             if shots.contains(&f) {
                 let pic = match target { Some(k) => r.read_target(k), None => r.read_display_rect(&fr.priv_regs) };
                 if let Some((w, h, px)) = pic {
-                    let path = out.join(format!("f{f:05}.png"));
+                    let path = out.join(format!("f{f:05}_{sub}.png"));
                     write_png(&path, w, h, &px)?;
                     println!("f{f}: {}x{} -> {}", w, h, path.display());
                     written += 1;

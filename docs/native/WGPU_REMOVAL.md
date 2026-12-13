@@ -41,9 +41,13 @@ palettes. Fixes that made it work (all in `sor_render/src/native_vk.rs`):
   before the pass that reads them (feedback allowed).
 
 Remaining: the scene's light-map composition still shows vertical
-darkening bands (the game's per-64px lighting blocks). Next step: capture
-`0x80078` at composite time (mid-frame readback) and compare its alpha
-indices and palette against the wgpu GS run.
+darkening bands (the game's per-64px lighting blocks). The display
+buffer `0x80038` gets its alpha (the light index) from eight 64px-wide
+alpha-only fills; the final palette pass reads it back as an index
+(`mode 3`). Dropping the draws that read `0x80038` removes the bands and
+leaves a clean picture, so the next step is to compare those eight alpha
+fills and the palette with the wgpu GS run. The glow/blur chains also
+needed `u.opt[3]` (box-filtered shrink), which is now set like wgpu.
 
 ## What is still wgpu
 

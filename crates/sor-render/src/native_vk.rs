@@ -351,6 +351,10 @@ pub struct GsFrame {
     batch_id: u64,
     /// Draws accepted since creation (for `SOR_NATIVE_VK_TRACE`).
     pub draws: u64,
+    /// PC option: average every texel of a shrinking glow/blur source.
+    pub smooth_glow: bool,
+    /// PC option: filtered sampling of unscaled textures.
+    pub smooth_textures: bool,
 }
 
 impl GsFrame {
@@ -366,6 +370,8 @@ impl GsFrame {
             depth_scratch: HashMap::new(),
             batch_id: 1,
             draws: 0,
+            smooth_glow: true,
+            smooth_textures: true,
         })
     }
 
@@ -488,6 +494,32 @@ impl GsFrame {
                 u.sc[0] = sx;
                 u.sc[1] = sy;
                 u.zmap = tex_map;
+            }
+            if source.is_some() {
+                // The game's glow and blur chains shrink a frame buffer in
+                // sprites; average every source texel (as the wgpu path
+                // does) so the result is smooth instead of blocky.
+                if self.smooth_glow
+                    && st.fst
+                    && st.tex1.mmag()
+                    && d.kind == sor_gs::draw::DrawKind::Sprites
+                {
+                    let (mut x0, mut x1, mut s0, mut s1) = (f32::MAX, f32::MIN, f32::MAX, f32::MIN);
+                    for v in &d.vertices {
+                        x0 = x0.min(v.x);
+                        x1 = x1.max(v.x);
+                        s0 = s0.min(v.s);
+                        s1 = s1.max(v.s);
+                    }
+                    if x1 > x0 && (s1 - s0) >= 1.5 * (x1 - x0) {
+                        u.opt[3] = 1;
+                    }
+                }
+            } else if st.tme && tex_mode == 0 && self.smooth_textures && !st.fst {
+                let c = st.clamp;
+                if c.wms() == c.wmt() && c.wms() <= 1 {
+                    u.opt[0] = 1 + c.wms();
+                }
             }
         }
         let [sx, sy] = self.targets.scale;
