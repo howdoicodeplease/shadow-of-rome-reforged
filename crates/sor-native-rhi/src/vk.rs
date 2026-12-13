@@ -25,7 +25,7 @@ use crate::{sampler_descs, texture_levels, Kind, PipeKey, Prep, Rec, Target, Tex
 
 mod fs;
 mod fx;
-mod gs;
+pub mod gs;
 mod shadow;
 
 pub const COLOR_FORMAT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;

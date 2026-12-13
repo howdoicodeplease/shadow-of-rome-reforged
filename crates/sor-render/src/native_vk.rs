@@ -40,6 +40,8 @@ pub struct Target {
     pub height: u32,
     /// The last draw wrote a 16-bit format (see `convert_draw`).
     pub wrote16: bool,
+    /// The image has never been used, so its layout is still undefined.
+    fresh: bool,
 }
 
 /// A depth buffer.
@@ -49,6 +51,7 @@ pub struct Depth {
     pub psm: u8,
     pub width: u32,
     pub height: u32,
+    fresh: bool,
 }
 
 /// A decoded GS texture, ready to sample.
@@ -66,16 +69,38 @@ pub struct Targets {
     targets: HashMap<u32, Target>,
     depths: HashMap<u32, Depth>,
     textures: HashMap<u64, Texture>,
+    /// 1x1 grey, for a texture slot the first native frame does not fill
+    /// (palette, frame-buffer source, destination copy).
+    dummy: Image,
 }
 
 impl Targets {
     pub fn new(ctx: Arc<rhi_vk::Context>, scale: [f32; 2]) -> Self {
+        let dummy = Image::new(
+            &ctx,
+            1,
+            1,
+            TEXTURE_FORMAT,
+            vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+            1,
+            "native dummy",
+        )
+        .expect("native vk: dummy texture");
+        let src = Buffer::with_data(&ctx, &[0x80, 0x80, 0x80, 0x80], vk::BufferUsageFlags::TRANSFER_SRC, "dummy upload")
+            .expect("native vk: dummy staging");
+        ctx.submit_now(|cb| {
+            cmd::transition(&ctx, cb, &dummy, Use::UNDEFINED, Use::COPY_DST);
+            cmd::copy_buffer_to_image(&ctx, cb, &src, &dummy);
+            cmd::transition(&ctx, cb, &dummy, Use::COPY_DST, Use::SAMPLED);
+        })
+        .expect("native vk: dummy upload");
         Targets {
             ctx,
             scale: [scale[0].clamp(1.0, 16.0), scale[1].clamp(1.0, 16.0)],
             targets: HashMap::new(),
             depths: HashMap::new(),
             textures: HashMap::new(),
+            dummy,
         }
     }
 
@@ -121,7 +146,7 @@ impl Targets {
         )
         .expect("native vk: colour target");
         let wrote16 = matches!(psm, psm::CT16 | psm::CT16S);
-        self.targets.insert(key, Target { image, width, height, wrote16 });
+        self.targets.insert(key, Target { image, width, height, wrote16, fresh: true });
         key
     }
 
@@ -149,7 +174,7 @@ impl Targets {
                 "gs depth",
             )
             .expect("native vk: depth target");
-            self.depths.insert(key, Depth { image, psm: zpsm, width, height });
+            self.depths.insert(key, Depth { image, psm: zpsm, width, height, fresh: true });
         } else if let Some(d) = self.depths.get_mut(&key) {
             d.psm = zpsm;
         }
@@ -158,6 +183,10 @@ impl Targets {
 
     pub fn depth(&self, key: u32) -> &Depth {
         &self.depths[&key]
+    }
+
+    pub fn depth_mut(&mut self, key: u32) -> &mut Depth {
+        self.depths.get_mut(&key).expect("native vk: depth")
     }
 
     /// A decoded GS texture (RGBA8), uploaded once by content hash.
@@ -196,11 +225,246 @@ impl Targets {
         self.textures.get(&id)
     }
 
+    /// The 1x1 grey image used for slots the first native pass leaves empty.
+    pub fn dummy_view(&self) -> vk::ImageView {
+        self.dummy.view
+    }
+
     /// Drops every target and texture; they are rebuilt from the game.
     pub fn clear(&mut self) {
         self.targets.clear();
         self.depths.clear();
         self.textures.clear();
+    }
+}
+
+/// One draw's parameter block: `gs.wgsl`'s `Uniforms`, field for field.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable, Default)]
+struct Uniforms {
+    rt: [f32; 4],
+    tex: [f32; 4],
+    f0: [u32; 4],
+    f1: [u32; 4],
+    f2: [u32; 4],
+    clampv: [u32; 4],
+    f3: [u32; 4],
+    fog: [f32; 4],
+    texa: [f32; 4],
+    zmap: [u32; 4],
+    opt: [u32; 4],
+    msk: [u32; 4],
+    sc: [f32; 4],
+}
+
+/// `GpuVertex`: (location, byte offset) as `sor_native_rhi::gs::GS_ATTRS`.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct GpuVertex {
+    pos: [f32; 3],
+    color: [u8; 4],
+    stq: [f32; 3],
+    fog: f32,
+}
+
+const UNIFORM_STRIDE: usize = 256;
+
+/// A frame's GS draws, recorded into native Vulkan batches.
+pub struct GsFrame {
+    pub targets: Targets,
+    native: sor_native_rhi::vk::VkNative,
+    uniforms: Vec<u8>,
+    vertices: Vec<u8>,
+    passes: HashMap<u32, (Option<u32>, Vec<sor_native_rhi::vk::gs::GsDrawVk>)>,
+    batch_id: u64,
+}
+
+impl GsFrame {
+    pub fn new(ctx: Arc<rhi_vk::Context>, scale: [f32; 2]) -> Result<Self, String> {
+        let native = sor_native_rhi::vk::VkNative::new_native(ctx.clone()).map_err(|e| e.to_string())?;
+        Ok(GsFrame {
+            targets: Targets::new(ctx, scale),
+            native,
+            uniforms: Vec::new(),
+            vertices: Vec::new(),
+            passes: HashMap::new(),
+            batch_id: 1,
+        })
+    }
+
+    pub fn scale(&self) -> [f32; 2] {
+        self.targets.scale
+    }
+
+    pub fn set_scale(&mut self, scale: [f32; 2]) {
+        let s = [scale[0].clamp(1.0, 16.0), scale[1].clamp(1.0, 16.0)];
+        if (s[0] - self.targets.scale[0]).abs() > 1e-4 || (s[1] - self.targets.scale[1]).abs() > 1e-4 {
+            self.targets.scale = s;
+            self.targets.clear();
+        }
+    }
+
+    /// Turns one GS draw into a native batch entry. The first native pass
+    /// supports decoded textures; palette lookups, frame-buffer sources and
+    /// FBMSK copies use the grey dummy until those paths move over.
+    pub fn draw(&mut self, d: &sor_gs::draw::Draw, mem: &sor_gs::LocalMemory) -> bool {
+        let st = &d.state;
+        let fbp = st.frame.fbp();
+        let lowest = d.vertices.iter().fold(0.0f32, |m, v| m.max(v.y));
+        let lines = (st.scissor.y1() + 1).min(lowest.ceil().max(0.0) as u32 + 2);
+        let key = self.targets.ensure_target(fbp, st.frame.fbw(), st.frame.psm(), lines);
+        let (tw, th) = {
+            let t = self.targets.target(key);
+            (t.width, t.height)
+        };
+        let fb16 = matches!(st.frame.psm(), psm::CT16 | psm::CT16S);
+        let zmsk = st.zbuf.zmsk();
+        let ztst = if st.test.zte() { st.test.ztst() } else { 1 };
+        let cmp = match ztst {
+            0 => wgpu::CompareFunction::Never,
+            1 => wgpu::CompareFunction::Always,
+            2 => wgpu::CompareFunction::GreaterEqual,
+            _ => wgpu::CompareFunction::Greater,
+        };
+        let use_depth = !zmsk || ztst >= 2 || ztst == 0;
+        let depth = use_depth.then(|| self.targets.ensure_depth(st.zbuf.zbp(), st.zbuf.psm(), tw, th));
+        // Texture: decoded, or the dummy.
+        let dummy = self.targets.dummy_view();
+        let (tex_view, tex_w, tex_h) = if st.tme {
+            match d.texture.as_ref().map(|t| t.get(mem)) {
+                Some(t) => {
+                    self.targets.texture(t.id, t.width, t.height, &t.texels);
+                    let x = self.targets.sampled(t.id).expect("just uploaded");
+                    (x.image.view, t.width, t.height)
+                }
+                None => (dummy, 1, 1),
+            }
+        } else {
+            (dummy, 1, 1)
+        };
+        let mut u = Uniforms { sc: [1.0, 1.0, 0.0, 0.0], ..Default::default() };
+        if st.tme {
+            u.tex = [tex_w as f32, tex_h as f32, 1.0, 0.0];
+            let ta = st.texa;
+            u.texa = [ta.ta0() as f32, ta.ta1() as f32, ta.aem() as u32 as f32, 0.0];
+        }
+        let [sx, sy] = self.targets.scale;
+        u.rt = [tw as f32, th as f32, depth_scale(st), 1.0];
+        u.sc[2] = 0.5 / sx;
+        u.sc[3] = 0.5 / sy;
+        u.f0 = [st.tme as u32, st.fst as u32, st.tex0.tfx(), st.tex0.tcc() as u32];
+        let test = st.test;
+        let atst_active = test.ate() && test.atst() != 1;
+        u.f1 = [st.fge as u32, atst_active as u32, test.atst(), test.aref()];
+        let c = st.clamp;
+        u.f2 = [0, (st.fba && st.frame.psm() == psm::CT32) as u32, c.wms(), c.wmt()];
+        u.zmap[3] = fb16 as u32;
+        u.clampv = [c.minu(), c.maxu(), c.minv(), c.maxv()];
+        let bilinear = st.tme && st.tex1.mmag();
+        let ([b0, b1, b2], blend) = if st.abe {
+            let (sh, key) = crate::blend_for(st.alpha);
+            (sh, Some((key.src, key.dst, key.op)))
+        } else {
+            ([1, 0, 3], None)
+        };
+        u.f3 = [bilinear as u32, b0, b1, b2];
+        let fc = st.fogcol;
+        u.fog = [
+            (fc & 0xff) as f32,
+            ((fc >> 8) & 0xff) as f32,
+            ((fc >> 16) & 0xff) as f32,
+            st.alpha.fix() as f32,
+        ];
+        let uniform_offset = self.uniforms.len() as u32;
+        self.uniforms.extend_from_slice(bytemuck::bytes_of(&u));
+        self.uniforms.resize(self.uniforms.len().next_multiple_of(UNIFORM_STRIDE), 0);
+        let first = (self.vertices.len() / std::mem::size_of::<GpuVertex>()) as u32;
+        for v in &d.vertices {
+            let g = GpuVertex {
+                pos: [v.x, v.y, v.z as f32],
+                color: v.rgba,
+                stq: [v.s, v.t, v.q],
+                fog: v.fog as f32 / 255.0,
+            };
+            self.vertices.extend_from_slice(bytemuck::bytes_of(&g));
+        }
+        let count = d.vertices.len() as u32;
+        // Scissor: GS pixels to target pixels.
+        let sc = st.scissor;
+        let image = &self.targets.target(key).image;
+        let fx = |v: u32| ((v as f32 * sx).round() as u32).min(image.extent.width);
+        let fy = |v: u32| ((v as f32 * sy).round() as u32).min(image.extent.height);
+        let x0 = fx(sc.x0());
+        let y0 = fy(sc.y0());
+        let x1 = fx(sc.x1() + 1);
+        let y1 = fy(sc.y1() + 1);
+        if x1 <= x0 || y1 <= y0 || count == 0 {
+            return false;
+        }
+        let depth_state = depth.map(|_| (cmp, !zmsk));
+        let pipe = sor_native_rhi::gs::GsPipe { blend, write_mask: 0xf, depth: depth_state, ui: false };
+        let draw = sor_native_rhi::vk::gs::GsDrawVk {
+            pipe,
+            uniform_offset,
+            views: [tex_view, dummy, depth.map_or(dummy, |z| self.targets.depth(z).image.view), dummy],
+            first,
+            count,
+            scissor: [x0, y0, x1 - x0, y1 - y0],
+            blend_constant: st.alpha.fix() as f32 / 128.0,
+        };
+        self.passes.entry(key).or_insert((depth, Vec::new())).1.push(draw);
+        true
+    }
+
+    /// Records everything drawn since the last call into `cb` and presents
+    /// it later. Returns false when the GS pipeline could not be made.
+    pub fn encode(&mut self, cb: vk::CommandBuffer) -> bool {
+        if self.passes.is_empty() {
+            return true;
+        }
+        let ctx = self.targets.ctx.clone();
+        let keys: Vec<(u32, Option<u32>)> = self.passes.iter().map(|(&k, (d, _))| (k, *d)).collect();
+        for (key, depth) in keys {
+            let t = self.targets.target_mut(key);
+            let from = if t.fresh { Use::UNDEFINED } else { Use::COLOR_TARGET };
+            cmd::transition(&ctx, cb, &t.image, from, Use::COLOR_TARGET);
+            t.fresh = false;
+            if let Some(z) = depth {
+                let d = self.targets.depth_mut(z);
+                let from = if d.fresh { Use::UNDEFINED } else { Use::DEPTH_TARGET };
+                cmd::transition(&ctx, cb, &d.image, from, Use::DEPTH_TARGET);
+                d.fresh = false;
+            }
+        }
+        let mut passes = Vec::with_capacity(self.passes.len());
+        for (&key, (depth, draws)) in self.passes.iter_mut() {
+            let t = self.targets.target(key);
+            let color = t.image.view;
+            let size = [t.image.extent.width, t.image.extent.height];
+            let depth = depth.map(|z| self.targets.depth(z).image.view);
+            passes.push(sor_native_rhi::vk::gs::GsPassVk { color, size, depth, draws: std::mem::take(draws) });
+        }
+        let batch = sor_native_rhi::vk::gs::GsBatchVk {
+            id: self.batch_id,
+            uniforms: &self.uniforms,
+            uniform_size: UNIFORM_STRIDE as u64,
+            vertices: &self.vertices,
+            passes,
+        };
+        let ok = self.native.encode_gs_native(&batch, cb);
+        self.batch_id += 1;
+        self.uniforms.clear();
+        self.vertices.clear();
+        self.passes.clear();
+        ok
+    }
+}
+
+fn depth_scale(st: &sor_gs::draw::DrawState) -> f32 {
+    match st.zbuf.psm() {
+        psm::Z32 => 1.0 / 4_294_967_296.0,
+        psm::Z24 => 1.0 / 16_777_216.0,
+        _ => 1.0 / 65_536.0,
     }
 }
 
