@@ -131,6 +131,17 @@ impl Voice {
         Some(out)
     }
 
+    /// Renders the voice as a mono source for the 3D bus. `gain` already
+    /// includes the game's volume (the average of its left and right
+    /// levels), so the spatialiser only has to place it. A voice that ends
+    /// mid-block leaves silence, which lets the spatialiser's convolution
+    /// tail ring out naturally.
+    pub fn render_mono(&mut self, ram: &[u8], out: &mut [f32], gain: f32) {
+        for o in out.iter_mut() {
+            *o = self.sample(ram).map_or(0.0, |s| s as f32 * gain);
+        }
+    }
+
     /// Advances the ADSR envelope one sample; returns the level.
     fn envelope(&mut self) -> i32 {
         let (exp, dec, shift, step, target): (bool, bool, u32, i32, Option<i32>) = match self.phase {
@@ -236,16 +247,33 @@ impl Spu {
 
     /// Mixes all voices into `out`.
     pub fn render(&mut self, out: &mut [[i32; 2]]) {
-        self.render_split(out, &mut [], &[false; VOICES]);
+        self.render_split(out, &mut [], &[false; VOICES], None);
     }
 
     /// Mixes voices into `out`, except those marked in `side`, which go to
     /// `side_out` (as long as it is; every voice advances the same either
-    /// way, so the voices' state does not depend on the split).
-    pub fn render_split(&mut self, out: &mut [[i32; 2]], side_out: &mut [[i32; 2]], side: &[bool; VOICES]) {
+    /// way, so the voices' state does not depend on the split). Voices that
+    /// have a 3D position (`spatial.has`) go to the spatial bus instead.
+    pub fn render_split(
+        &mut self,
+        out: &mut [[i32; 2]],
+        side_out: &mut [[i32; 2]],
+        side: &[bool; VOICES],
+        spatial: Option<&mut crate::spatial::Spatialiser>,
+    ) {
         let ram = &self.ram;
+        let mut spatial = spatial;
         for (i, v) in self.voices.iter_mut().enumerate().filter(|(_, v)| v.active()) {
             let to_side = side[i] && side_out.len() >= out.len();
+            if !to_side && spatial.as_ref().is_some_and(|s| s.has(i)) {
+                // The game's own volume still sets loudness; the pan is
+                // replaced by the 3D direction, so use the louder channel
+                // (the other one is only the pan's loss).
+                let gain = i32::from(v.vol[0].max(v.vol[1])) as f32 / 16384.0;
+                let s = spatial.as_mut().expect("checked");
+                s.render_voice_from(i, v, ram, gain);
+                continue;
+            }
             let out: &mut [[i32; 2]] = if to_side { &mut *side_out } else { &mut *out };
             let vl = i32::from(v.vol[0]);
             let vr = i32::from(v.vol[1]);
@@ -408,5 +436,26 @@ mod tests {
         let mut out = vec![[0i32; 2]; 100];
         spu.render(&mut out);
         assert!(!spu.voices[1].active());
+    }
+
+    /// With no spatialiser the split path is the original integer mix, bit
+    /// for bit (the path 3D audio off takes).
+    #[test]
+    fn split_without_spatial_is_the_plain_mix() {
+        let mut a = Spu::default();
+        tone(&mut a, 0x1000);
+        let v = &mut a.voices[0];
+        v.ssa = 0x1000;
+        v.pitch = 0x1000;
+        v.vol = [0x2fff, 0x1fff];
+        v.dry = [true, true];
+        v.adsr1 = 0x000f;
+        a.key_on(0);
+        let mut b = a.clone();
+        let mut plain = vec![[0i32; 2]; 800];
+        let mut split = vec![[0i32; 2]; 800];
+        a.render(&mut plain);
+        b.render_split(&mut split, &mut [], &[false; VOICES], None);
+        assert_eq!(plain, split);
     }
 }

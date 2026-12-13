@@ -56,6 +56,12 @@ pub fn scale(x: i32, g: f32) -> i32 {
     }
 }
 
+/// Scales an f32 bus sample (the 3D path) to the integer mix's scale.
+#[inline]
+pub fn scale_f32(x: f32, g: f32) -> i32 {
+    (x * g) as i32
+}
+
 // ---- the controller speaker ----
 
 /// Where the arena crowd plays when the player turns the controller

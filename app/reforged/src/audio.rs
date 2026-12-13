@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SizedSample};
 use sor_audio::mix::{self, Bus, Speaker};
+use sor_audio::spatial::{self, Mode};
 use sor_audio::{AudioOut, Player, RATE};
 
 /// The volume buses in menu order, with their ini keys and labels.
@@ -47,6 +48,8 @@ pub struct AudioOptions {
     pub speaker: Speaker,
     /// Its volume, 0..1.
     pub speaker_volume: f32,
+    /// How positional effects are heard (off, binaural HRTF, speakers).
+    pub spatial: Mode,
     /// Output devices seen last (names), for the menu. Not saved.
     pub devices: Vec<String>,
     /// The device playing now. Not saved.
@@ -61,6 +64,7 @@ impl Default for AudioOptions {
             volume: [1.0; 5],
             speaker: Speaker::Off,
             speaker_volume: 0.8,
+            spatial: Mode::Off,
             devices: Vec::new(),
             playing: String::new(),
             path: None,
@@ -76,6 +80,9 @@ impl AudioOptions {
         let mut o = AudioOptions { path: Some(path.clone()), ..Default::default() };
         if let Ok(t) = std::fs::read_to_string(&path) {
             o.parse(&t);
+        }
+        if let Ok(v) = std::env::var("SOR_AUDIO3D") {
+            o.spatial = Mode::parse(&v);
         }
         o
     }
@@ -99,6 +106,10 @@ impl AudioOptions {
                         self.speaker_volume = (x / 100.0).clamp(0.0, 1.0);
                     }
                 }
+                continue;
+            }
+            if k == "audio_3d" {
+                self.spatial = Mode::parse(v);
                 continue;
             }
             if k == "device" {
@@ -133,6 +144,8 @@ impl AudioOptions {
             Speaker::Both => "both",
         });
         s += &format!("pad_speaker_volume = {}\n", (self.speaker_volume * 100.0).round() as u32);
+        s += "# Positional effects: off (original stereo), hrtf (headphones) or speakers.\n";
+        s += &format!("audio_3d = {}\n", self.spatial.key());
         s
     }
 
@@ -150,6 +163,20 @@ impl AudioOptions {
             mix::set_gain(b.0, self.volume[i]);
         }
         mix::set_speaker(self.speaker, self.speaker_volume);
+        spatial::set_mode(self.spatial);
+        if self.spatial == Mode::Hrtf {
+            // Build the HRIR sphere now (a menu change), not on the first
+            // sound in the game.
+            spatial::warm();
+        }
+    }
+
+    /// Steps the 3D audio choice (off, HRTF, speakers).
+    pub fn step_spatial(&mut self, dir: i32) {
+        let all = Mode::ALL;
+        let i = all.iter().position(|&m| m == self.spatial).unwrap_or(0) as i32;
+        self.spatial = all[(i + if dir < 0 { -1 } else { 1 }).rem_euclid(all.len() as i32) as usize];
+        self.apply_volumes();
     }
 
     /// Steps the controller speaker choice.
@@ -192,6 +219,15 @@ pub fn speaker_label(s: Speaker) -> &'static str {
         Speaker::Off => "Off",
         Speaker::Pad => "Crowd on controller",
         Speaker::Both => "Crowd on both",
+    }
+}
+
+/// How the 3D audio choice reads in the menu.
+pub fn spatial_label(m: Mode) -> &'static str {
+    match m {
+        Mode::Off => "Off (original stereo)",
+        Mode::Hrtf => "HRTF (headphones)",
+        Mode::Speakers => "Speakers (stereo pan)",
     }
 }
 
@@ -441,6 +477,12 @@ mod tests {
         q.parse(&o.to_file());
         assert_eq!(q.speaker, Speaker::Both);
         assert!((q.speaker_volume - 0.3).abs() < 1e-6);
+        assert_eq!(q.spatial, Mode::Off);
+        o.parse("audio_3d = hrtf\n");
+        assert_eq!(o.spatial, Mode::Hrtf);
+        let mut r = AudioOptions::default();
+        r.parse(&o.to_file());
+        assert_eq!(r.spatial, Mode::Hrtf);
     }
 
     #[test]

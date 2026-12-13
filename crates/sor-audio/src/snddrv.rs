@@ -19,6 +19,7 @@
 
 use sor_platform::{GuestMem, PagedMem};
 
+use crate::spatial::{self, Spatialiser};
 use crate::spu::{Spu, VOICES};
 
 pub const QUEUE_SERVER: u32 = 0x7777_7777;
@@ -76,6 +77,12 @@ pub struct SndDrv {
     crowd: [bool; VOICES],
     /// Host only: the arena crowd is running (set each tick).
     pub(crate) crowd_on: bool,
+    /// Host only: where each SPU voice was placed by the sim this
+    /// extraction (`dir` in listener space, and the extraction generation
+    /// that produced it).
+    sources: [Option<([f32; 3], u64)>; VOICES],
+    /// Host only: binaural/3D rendering for voices with a source.
+    spatial: Spatialiser,
 }
 
 impl Default for SndDrv {
@@ -88,6 +95,8 @@ impl Default for SndDrv {
             unknown: 0,
             crowd: [false; VOICES],
             crowd_on: false,
+            sources: [None; VOICES],
+            spatial: Spatialiser::new(),
         }
     }
 }
@@ -292,6 +301,18 @@ impl SndDrv {
         let kon = [le32(p, 0x18) & 0xff_ffff, le32(p, 0x1c) & 0xff_ffff];
         self.key_off_mask(0, kon[0]);
         self.key_off_mask(1, kon[1]);
+        // A voice that starts sounding now only goes 3D if the extraction
+        // that built this command placed it. Otherwise the position left
+        // on the voice belongs to a previous sound.
+        let gen = spatial::generation();
+        for voice in 0..VOICES {
+            if kon[voice / 24] & (1 << (voice % 24)) != 0 {
+                self.spatial.reset_voice(voice);
+                if !self.sources[voice].is_some_and(|(_, g)| gen.saturating_sub(g) <= 16) {
+                    self.sources[voice] = None;
+                }
+            }
+        }
         let m = self.se_volume;
         let crowd = self.crowd_on;
         for slot in 0..0x30 {
@@ -399,16 +420,18 @@ impl SndDrv {
     pub fn render(&mut self, out: &mut [[i32; 2]], pad: &mut [[i32; 2]]) {
         let g = crate::mix::gain(crate::mix::Bus::Sfx);
         let route = crate::mix::speaker_route();
-        if g == 1.0 && route.is_none() {
+        let three = spatial::enabled();
+        if g == 1.0 && route.is_none() && !three {
             self.spu.render(out);
             return;
         }
         let mut se = vec![[0i32; 2]; out.len()];
         let mut side = vec![[0i32; 2]; out.len()];
+        self.spatial.begin(out.len(), &self.sources);
         if route.is_some() {
-            self.spu.render_split(&mut se, &mut side, &self.crowd);
+            self.spu.render_split(&mut se, &mut side, &self.crowd, Some(&mut self.spatial));
         } else {
-            self.spu.render(&mut se);
+            self.spu.render_split(&mut se, &mut [], &[false; VOICES], Some(&mut self.spatial));
         }
         let (both, pg) = route.unwrap_or((true, 1.0));
         for (i, (o, s)) in out.iter_mut().zip(&se).enumerate() {
@@ -420,6 +443,21 @@ impl SndDrv {
                 p[0] += crate::mix::scale(c[0], pg);
                 p[1] += crate::mix::scale(c[1], pg);
             }
+        }
+        if three {
+            for (i, (l, r)) in self.spatial.bus().iter().enumerate().take(out.len()) {
+                out[i][0] += crate::mix::scale_f32(*l, g);
+                out[i][1] += crate::mix::scale_f32(*r, g);
+            }
+        }
+    }
+
+    /// Places a voice for the block being mixed (from `SoundIop`'s drain of
+    /// the sim's position records).
+    pub(crate) fn set_source(&mut self, r: spatial::Record) {
+        let v = usize::from(r.voice);
+        if v < VOICES {
+            self.sources[v] = Some((r.dir, r.generation));
         }
     }
 }
@@ -454,7 +492,7 @@ impl SndDrv {
             let a = r.u32()?;
             queue.push((a, r.bytes()?));
         }
-        Ok(SndDrv { spu, banks, queue, se_volume: r.i32()?, unknown: r.u64()?, crowd: [false; VOICES], crowd_on: false })
+        Ok(SndDrv { spu, banks, queue, se_volume: r.i32()?, unknown: r.u64()?, crowd: [false; VOICES], crowd_on: false, sources: [None; VOICES], spatial: Spatialiser::new() })
     }
 }
 

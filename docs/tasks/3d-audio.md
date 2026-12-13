@@ -5,6 +5,33 @@ rule for this task: **the game picks which sound plays and when (the sim);
 3D audio only changes how it is heard (render side).** Game RAM must stay
 bit-exact with 3D audio on or off.
 
+## Status (2026-12-13)
+
+Milestones 1-3 are implemented:
+
+- `crates/sor-audio/src/spatial.rs`: a self-contained HRIR set generated
+  from a small spherical-head model (ITD, head shadow, elevation notch,
+  rear tilt), per-voice 64-tap convolution shared across voices, filter
+  smoothing between ticks, and an equal-power `speakers` pan.
+- `crates/sor-machine/src/sound3d.rs`: read-only hooks on
+  `vol_calculator 0x228750` and `sdt_extraction 0x227210`. Positions travel
+  through a host-only queue (`sor_audio::spatial::record`) and are keyed by
+  the SPU voice the play command uses; nothing is written to game memory.
+- `sor-audio/src/spu.rs`, `snddrv.rs`: positional voices leave the integer
+  stereo bus for the 3D bus. The `Off` path is the old integer mix.
+- Settings: `audio.ini` `audio_3d = off|hrtf|speakers`, F1 > Audio >
+  "3D audio", `SOR_AUDIO3D` for tests. The Original effects preset turns it
+  off. Default off.
+- Unit tests: left/right, front-centre, silence, smooth motion, HRIR set,
+  and an ignored 48-voice CPU cost test (`cargo test -p sor-audio --release
+  cost_48_voices -- --ignored --nocapture`; about 1.5 ms per tick with all
+  48 voices in HRTF).
+
+Still to do: reverb (milestone 4), occlusion, the controller/OS speaker
+modes and the vendor SDK (milestone 5), and listening checks on the owner's
+headphones.
+
+
 ## Goal
 
 Sound effects come from where their source is in the world, heard through

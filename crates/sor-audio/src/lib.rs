@@ -19,6 +19,7 @@ pub mod cms;
 pub mod mix;
 pub mod out;
 pub mod snddrv;
+pub mod spatial;
 pub mod spu;
 pub mod stretch;
 pub mod wav;
@@ -62,6 +63,7 @@ impl SoundIop {
     /// Sound going to `out`. If `SOR_AUDIO_WAV` names a file, everything
     /// mixed is also written there as a WAV file (for headless checks).
     pub fn new(out: AudioOut) -> Self {
+        spatial::init_from_env();
         let wav = std::env::var_os("SOR_AUDIO_WAV").and_then(|p| match wav::WavWriter::create(&p) {
             Ok(w) => Some(w),
             Err(e) => {
@@ -97,6 +99,14 @@ impl SoundIop {
         self.carry = total % self.tick_hz;
         n as usize
     }
+
+    /// Hands the positions the sim recorded to the sound driver. This is a
+    /// host-only side channel: nothing here touches RPC replies or game RAM.
+    fn drain_sources(&mut self) {
+        for r in spatial::take_records() {
+            self.snd.set_source(r);
+        }
+    }
 }
 
 const SNAP_TAG: u32 = u32::from_le_bytes(*b"SND1");
@@ -124,11 +134,15 @@ impl IopServices for SoundIop {
         self.carry = carry;
         self.cms = cms;
         self.snd = snd;
+        spatial::discard_records();
         Ok(())
     }
 
     fn rpc(&mut self, rpc_id: u32, fno: u32, send: &[u8], recv: &mut [u8], ram: &mut PagedMem) {
         self.calls += 1;
+        // Positions recorded during this tick reach the driver before the
+        // play command built after them.
+        self.drain_sources();
         if rpc_id == cms::SERVER {
             self.cms.rpc(fno, send, recv, ram);
             return;
@@ -139,6 +153,7 @@ impl IopServices for SoundIop {
     }
 
     fn vblank(&mut self, ram: &mut PagedMem) {
+        self.drain_sources();
         let n = self.frames_this_tick();
         let mut mix = vec![[0i32; 2]; n];
         self.cms.render(ram, &mut mix);

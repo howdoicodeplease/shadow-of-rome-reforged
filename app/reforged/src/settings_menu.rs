@@ -183,6 +183,8 @@ enum Item {
     /// Audio: the arena crowd on the controller speaker, and its volume.
     PadSpeaker,
     SpeakerVolume,
+    /// Audio: positional effects off, HRTF (headphones) or speakers.
+    Audio3d,
 }
 
 /// The Custom level's percentage sliders.
@@ -222,7 +224,7 @@ fn items(tab: usize) -> Vec<Item> {
         AUDIO_TAB => {
             let mut v = vec![Header("Output"), AudioDevice, Header("Volume")];
             v.extend((0..crate::audio::BUSES.len()).map(Volume));
-            v.extend([Header("Controller speaker"), PadSpeaker, SpeakerVolume]);
+            v.extend([Header("3D audio"), Audio3d, Header("Controller speaker"), PadSpeaker, SpeakerVolume]);
             v
         }
         _ => vec![
@@ -747,6 +749,7 @@ impl SettingsMenu {
             }
             Item::AudioDevice => crate::audio::options().step_device(step),
             Item::PadSpeaker => crate::audio::options().step_speaker(step),
+            Item::Audio3d => crate::audio::options().step_spatial(step),
             Item::Volume(_) | Item::SpeakerVolume => {
                 if dir == 0 {
                     return fx;
@@ -817,6 +820,16 @@ impl SettingsMenu {
                     None => P::CHOICES.len() - 1,
                 };
                 d.apply_preset(P::CHOICES[j]);
+                if P::CHOICES[j] == P::Original {
+                    // The Original effects preset is the game as it was,
+                    // stereo included.
+                    let mut o = crate::audio::options();
+                    if o.spatial != sor_audio::spatial::Mode::Off {
+                        o.spatial = sor_audio::spatial::Mode::Off;
+                        o.apply_volumes();
+                        o.save();
+                    }
+                }
                 fx.effects = true;
                 fx.rt = true;
             }
@@ -2055,7 +2068,7 @@ fn save(item: Item, ctx: &mut Ctx) {
             ctx.display.save()
         }
         Item::Header(_) | Item::OpenSaves | Item::ExportAssets | Item::OpenExport => {}
-        Item::AudioDevice | Item::Volume(_) | Item::PadSpeaker | Item::SpeakerVolume => crate::audio::options().save(),
+        Item::AudioDevice | Item::Volume(_) | Item::PadSpeaker | Item::SpeakerVolume | Item::Audio3d => crate::audio::options().save(),
         Item::PadRow(_) => ctx.pad.save(),
         Item::SaveFolder | Item::Browse | Item::Backups => ctx.display.save_saves(),
         Item::ExtraLevels | Item::CustomBase | Item::CustomAi => ctx.display.difficulty.save(),
@@ -2098,6 +2111,7 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::AudioDevice => "Output device".into(),
         Item::PadSpeaker => "Arena crowd".into(),
         Item::SpeakerVolume => "Controller speaker volume".into(),
+        Item::Audio3d => "3D audio".into(),
         Item::Volume(i) => crate::audio::BUSES[i].2.into(),
         Item::Sensitivity => "Mouse sensitivity".into(),
         Item::InvertY => "Invert mouse look".into(),
@@ -2214,6 +2228,7 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         Item::Parallax => ["Off", "Low", "Medium", "High"][d.parallax.min(3) as usize].into(),
         Item::AudioDevice => crate::audio::device_label(&crate::audio::options().device),
         Item::PadSpeaker => crate::audio::speaker_label(crate::audio::options().speaker).into(),
+        Item::Audio3d => crate::audio::spatial_label(crate::audio::options().spatial).into(),
         Item::Bodies => if d.bodies == 0 { "Off".into() } else { format!("Keep {}", d.bodies) },
         Item::InvertY => on_off(c.invert_y),
         Item::LockMode => if c.lockon_toggle { "Toggle" } else { "Hold" }.into(),
@@ -2360,6 +2375,7 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::Volume(_) => "Sound of the full-motion movies.".into(),
         Item::PadSpeaker => "Plays the arena crowd's cheers and boos from the DualSense's own speaker (or headphones plugged into it), Astro Bot style: on the controller only, or on both. Needs the DualSense on USB; over Bluetooth the crowd stays on your speakers. Only what you hear changes.".into(),
         Item::SpeakerVolume => "How loud the controller speaker plays.".into(),
+        Item::Audio3d => "Places effects around you where the game puts them: HRTF is binaural, for headphones (sounds to your left, right, above, behind); Speakers is a plain left/right pan. Music, speech, movies and effects without a position stay exactly as they were. Off is the original stereo mix, bit for bit.".into(),
     }
 }
 

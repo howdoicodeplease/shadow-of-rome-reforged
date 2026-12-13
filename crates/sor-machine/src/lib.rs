@@ -38,6 +38,7 @@ pub mod pcterms;
 pub mod savedir;
 pub mod snap;
 pub mod screen_fx;
+pub mod sound3d;
 pub mod wide_cull;
 pub mod writers;
 
@@ -1902,6 +1903,10 @@ impl Boot {
         // The sim ticks at 60 Hz in real time whatever the game's video
         // mode, so the sound modules mix 800 frames per tick.
         m.plat.iop = Box::new(iop::SoundIop::new(opts.audio.clone().unwrap_or_default()));
+        // 3D audio: a read-only hook that records where the game places
+        // each effect. It does nothing until SOR_AUDIO3D/audio.ini turns
+        // the spatial path on.
+        sound3d::install(&mut m);
         m.trace_first_calls = opts.trace_first_calls;
         m.pc_boot = opts.pc_boot;
         // Native renderer (SOR_NATIVE): capture items and tag DMA chunks.

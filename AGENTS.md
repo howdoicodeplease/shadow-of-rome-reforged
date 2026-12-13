@@ -205,7 +205,10 @@ Each item: where it stands and where to start. Owner's hardware: RTX 5080,
     `sor-mod/src/wideart.rs`.
 11. **Rest of the plan** (see the engineering plan doc and PLAN.md): HDR
     output (RGBA16F scene, tonemap after upscaler, HDR10/scRGB), 3D audio
-    (full task guide: [docs/tasks/3d-audio.md](docs/tasks/3d-audio.md)), co-op, VR via OpenXR (`sor-xr` crate, UI layer as quad layer),
+    (milestones 1-3 done: `audio.ini` `audio_3d = off|hrtf|speakers`, F1 >
+    Audio, `SOR_AUDIO3D`, `crates/sor-audio/src/spatial.rs` +
+    `crates/sor-machine/src/sound3d.rs`; reverb/occlusion remain: full task
+    guide [docs/tasks/3d-audio.md](docs/tasks/3d-audio.md)), co-op, VR via OpenXR (`sor-xr` crate, UI layer as quad layer),
     cloth/hair rules per character (code built in `sor-native`, not wired),
     Mega Geometry (needs own TLAS in rhi-vk), RT on DX12 checks, finishing the
     function-by-function port.
