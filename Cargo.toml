@@ -17,6 +17,7 @@ members = [
     "crates/rhi-vk",
     "crates/rhi-dx12",
     "crates/sor-native-rhi",
+    "crates/sor-upscale",
     "crates/sor-install",
     "crates/sor-enhance",
     "crates/sor-extract",

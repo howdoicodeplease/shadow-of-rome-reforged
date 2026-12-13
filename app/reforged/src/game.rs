@@ -418,7 +418,12 @@ impl Game {
         };
         // Direct3D 12 with DXC (shader model 6.5+) so ray tracing can run.
         sor_render::instance_options(&mut instance_desc);
-        let instance = wgpu::Instance::new(instance_desc);
+        // DLSS builds on Vulkan: the instance gets the extensions NGX needs
+        // (F1 > Display > Anti-aliasing > DLSS works without a restart).
+        let instance = match (sor_upscale::DLSS_BUILT && use_vk).then(|| sor_upscale::create_instance(&instance_desc)).flatten() {
+            Some(i) => i,
+            None => wgpu::Instance::new(instance_desc),
+        };
         let surface = instance
             .create_surface(Arc::clone(&window))
             .map_err(|e| e.to_string())?;
@@ -440,7 +445,11 @@ impl Game {
         // Ray tracing (F1 > Display > Ray tracing) when the GPU has it.
         sor_render::request_features(&adapter, &mut desc);
         let shared = if use_vk {
-            match rhi_vk::shared::open_shared(&adapter, &desc, &[]) {
+            let dlss_ext = if sor_upscale::DLSS_BUILT { sor_upscale::device_extensions(&adapter) } else { Vec::new() };
+            if sor_upscale::DLSS_BUILT {
+                println!("reforged: DLSS device extensions: {}", if dlss_ext.is_empty() { "none (DLSS unavailable on this GPU)".to_string() } else { format!("{dlss_ext:?}") });
+            }
+            match rhi_vk::shared::open_shared(&adapter, &desc, &dlss_ext) {
                 Ok(s) => Some(s),
                 Err(e) => {
                     eprintln!("reforged: SOR_VK: {e}; using wgpu alone");
@@ -538,6 +547,7 @@ impl Game {
         let browser_ui = crate::ui::UiPass::new(&device, config.format);
         let marker_ui = crate::ui::UiPass::new(&device, config.format);
         let mut renderer = Renderer::with_device(device, queue, settings);
+        renderer.set_anti_aliasing(self.display.anti_aliasing);
         if let Some(vk) = vk {
             renderer.set_vulkan(vk);
         }
@@ -1276,9 +1286,11 @@ impl Game {
         if fx.rt {
             if let Some(gpu) = self.gpu.as_mut() {
                 let level = self.display.ray_tracing;
+                let aa = self.display.anti_aliasing;
                 let parallax = self.display.parallax;
                 gpu.set(move |r| {
                     r.set_ray_tracing(level);
+                    r.set_anti_aliasing(aa);
                     r.set_parallax(parallax);
                 });
             }

@@ -1,0 +1,22 @@
+[package]
+name = "sor-upscale"
+description = "Vendor upscalers (NVIDIA DLSS) for the native renderer, through FFI behind Cargo features. The default build has none and uses no unsafe code."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# Not `[lints] workspace = true`: with the `dlss` feature this crate calls
+# NVIDIA's NGX library (C) and reads wgpu's Vulkan handles, which needs
+# `unsafe`. It is the one place outside the RHI crates that may; every
+# unsafe block says why it is sound. Without features it has none.
+
+[dependencies]
+wgpu = "31"
+ash = { version = "0.38", optional = true }
+
+[features]
+# NVIDIA DLSS (Super Resolution / DLAA) on wgpu's Vulkan backend. Building
+# needs the DLSS SDK (github.com/NVIDIA/DLSS, tag v310.9.1): set DLSS_SDK to
+# its folder. The game needs nvngx_dlss.dll next to the exe at run time.
+dlss = ["dep:ash"]

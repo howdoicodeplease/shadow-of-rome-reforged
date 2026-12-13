@@ -44,6 +44,8 @@ mod native_rt;
 pub use native_rt::{instance_options, request_features, RT_LEVELS};
 mod native_ui;
 mod ui_layer;
+mod taa;
+pub use taa::{dlss_built, AntiAliasing};
 mod replay;
 pub mod post;
 
@@ -756,6 +758,8 @@ pub struct Renderer {
     frame_native: native_frame::FramePool,
     /// Frames between ticks (see `replay`).
     replay: replay::ReplayState,
+    /// Anti-aliasing (TAA / DLSS; see `taa`).
+    taa: taa::Taa,
 }
 
 impl Renderer {
@@ -1030,6 +1034,7 @@ impl Renderer {
             post_native: Default::default(),
             frame_native: Default::default(),
             replay: Default::default(),
+            taa: Default::default(),
             native: std::collections::BTreeMap::new(),
             movie_acc: HashMap::new(),
             movie: None,
@@ -1093,6 +1098,10 @@ impl Renderer {
             display_next: ((0, 0), 0),
         };
         r.rt_apply();
+        // SOR_AA=off|taa|dlss: anti-aliasing for headless runs and tests.
+        if let Some(m) = std::env::var("SOR_AA").ok().and_then(|v| AntiAliasing::parse(&v)) {
+            r.set_anti_aliasing(m);
+        }
         r
     }
 
@@ -1686,9 +1695,9 @@ impl Renderer {
         self.flush(&mut enc, b);
         self.rhi_flush(&mut enc);
         let t = std::time::Instant::now();
-        if self.scene.rhi.is_some() {
-            // Native hand-overs recorded since the last submit go first,
-            // in order (see `native_scene::Rhi`).
+        if self.scene.rhi.is_some() || !self.scene.queued.is_empty() {
+            // Native hand-overs (and DLSS, `taa`) recorded since the last
+            // submit go first, in order (see `native_scene::Rhi`).
             let mut cbs = std::mem::take(&mut self.scene.queued);
             cbs.push(enc.finish());
             let index = self.queue.submit(cbs);
@@ -2979,7 +2988,11 @@ impl Renderer {
                 dimension: wgpu::TextureDimension::D2,
                 format: DEPTH_FORMAT,
                 // COPY_DST: replays put depth back as it was (replay.rs).
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+                // TEXTURE_BINDING: DLSS reads it (taa.rs).
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::COPY_DST
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
                 texture_binding_view_dimension: None,
             });

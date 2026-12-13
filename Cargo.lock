@@ -2132,6 +2132,7 @@ dependencies = [
  "sor-render",
  "sor-runtime",
  "sor-sim",
+ "sor-upscale",
  "sor-vu1",
  "wgpu",
  "windows",
@@ -2618,6 +2619,7 @@ dependencies = [
  "sor-native",
  "sor-native-rhi",
  "sor-rt-token",
+ "sor-upscale",
  "wgpu",
 ]
 
@@ -2646,6 +2648,14 @@ name = "sor-types"
 version = "0.1.0"
 dependencies = [
  "sor-ps2",
+]
+
+[[package]]
+name = "sor-upscale"
+version = "0.1.0"
+dependencies = [
+ "ash",
+ "wgpu",
 ]
 
 [[package]]

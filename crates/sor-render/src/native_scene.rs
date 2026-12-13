@@ -373,17 +373,21 @@ impl Renderer {
     }
 
     fn scene_encode(&mut self, enc: &mut wgpu::CommandEncoder, p: &Prep, item: Item) {
-        if self.scene.rhi.as_ref().is_some_and(|r| r.supports(&item)) {
+        // Anti-aliasing: models and levels go through wgpu, which writes
+        // motion vectors (`taa`).
+        let mv_item = matches!(item, Item::Models(_) | Item::Model(_) | Item::Stage(_));
+        if self.scene.rhi.as_ref().is_some_and(|r| r.supports(&item)) && !(mv_item && self.taa_wgpu()) {
             self.rhi_encode(enc, p, item);
             return;
         }
         self.rhi_flush(enc);
+        let motion = if mv_item { self.taa_motion(enc, p.key, p.zkey).cloned() } else { None };
         let views = TargetViews {
             color: &self.targets[&p.key].view,
             depth: Some(&self.depths[&p.zkey].view),
             gs_size: [p.tw as f32, p.th as f32],
             zpsm: p.zpsm,
-            motion: None,
+            motion: motion.as_ref(),
         };
         let be = self.scene.backend.as_mut().expect("made in scene_prep");
         be.encode(enc, &views, &[&item]);
@@ -505,13 +509,14 @@ impl Renderer {
         ctx: &NativeCtx,
         mem: &LocalMemory,
     ) {
-        if self.scene.rhi.is_some() {
+        let rhi = self.scene.rhi.is_some() && !self.taa_wgpu();
+        if rhi {
             self.rhi_flush_unless_joins(enc, b, ctx);
         }
         let p = self.scene_prep(enc, b, ctx, mem);
         let frame = self.frame;
         let mut out = ModelSet { instance: set.instance, draws: Vec::with_capacity(set.draws.len()) };
-        let wgpu_too = self.scene.rhi.is_none() || !set.draws.iter().all(sor_native_rhi::supports_model);
+        let wgpu_too = !rhi || !set.draws.iter().all(sor_native_rhi::supports_model);
         for d in &set.draws {
             let mut d = d.clone();
             p.view(&mut d.camera);
@@ -522,6 +527,10 @@ impl Renderer {
             out.draws.push(d);
         }
         if !out.draws.is_empty() {
+            let parts: Vec<_> = out.draws.iter().map(|d| (d.part, d.camera.ws)).collect();
+            if let Some((j, cut)) = self.taa_frame_parts(&parts) {
+                self.scene.backend_begin_frame(j, cut);
+            }
             self.rt_collect_models(p.key, p.zkey, &out);
             self.scene_encode(enc, &p, Item::Models(out));
         }
@@ -536,7 +545,8 @@ impl Renderer {
         ctx: &NativeCtx,
         mem: &LocalMemory,
     ) {
-        if self.scene.rhi.is_some() {
+        let rhi = self.scene.rhi.is_some() && !self.taa_wgpu();
+        if rhi {
             self.rhi_flush_unless_joins(enc, b, ctx);
         }
         let p = self.scene_prep(enc, b, ctx, mem);
@@ -544,7 +554,7 @@ impl Renderer {
         let fog = ctx.fogcol.to_le_bytes();
         let depth = sor_native::parallax::strength(self.settings.parallax);
         let mut out = StageSet { instance: set.instance, draws: Vec::with_capacity(set.draws.len()) };
-        let wgpu_too = self.scene.rhi.is_none();
+        let wgpu_too = !rhi;
         for d in &set.draws {
             let mut d = d.clone();
             p.view(&mut d.camera);
@@ -575,6 +585,10 @@ impl Renderer {
             out.draws.push(d);
         }
         if !out.draws.is_empty() {
+            let parts: Vec<_> = out.draws.iter().map(|d| (d.part, d.camera.ws)).collect();
+            if let Some((j, cut)) = self.taa_frame_parts(&parts) {
+                self.scene.backend_begin_frame(j, cut);
+            }
             self.rt_collect_stage(p.key, p.zkey, &out);
             self.scene_encode(enc, &p, Item::Stage(out));
         }
@@ -755,6 +769,14 @@ impl Renderer {
 }
 
 impl NativeScene {
+    /// Sets the wgpu backend's jitter and drops its motion history on a
+    /// cut (`taa`).
+    pub(crate) fn backend_begin_frame(&mut self, jitter: [f32; 2], cut: bool) {
+        if let Some(be) = self.backend.as_mut() {
+            be.begin_frame(jitter, cut);
+        }
+    }
+
     /// Resolves a GS texture to the one the GS model captured from the
     /// replaced packets, uploaded under its content id (to the native
     /// backend when there is one, and to wgpu when `wgpu_too`: it draws

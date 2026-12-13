@@ -14,9 +14,15 @@ sor-gs = { path = "../sor-gs", default-features = false }
 wgpu = "31"
 rhi-vk = { path = "../rhi-vk", features = ["wgpu"] }
 sor-native-rhi = { path = "../sor-native-rhi" }
+sor-upscale = { path = "../sor-upscale" }
 bytemuck = { version = "1", features = ["derive"] }
 pollster = "0.4"
 ab_glyph = "0.2"
+
+[features]
+# NVIDIA DLSS (F1 > Display > Anti-aliasing > DLSS); needs the DLSS SDK to
+# build (see sor-upscale).
+dlss = ["sor-upscale/dlss"]
 
 [lints]
 workspace = true

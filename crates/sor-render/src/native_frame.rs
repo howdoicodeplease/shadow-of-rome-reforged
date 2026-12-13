@@ -171,9 +171,12 @@ impl Renderer {
         // Everything drawn so far must be in the frames first.
         self.flush(enc, b);
         self.rhi_flush(enc);
+        // Anti-aliasing resolves the finished frame here (`taa`).
+        let mut resolved = None;
         if let Some(k) = src_key {
             self.clamp_target(enc, b, k, mem);
             self.flush(enc, b);
+            resolved = self.taa_resolve(enc, k);
         }
         let (tw, th) = {
             let t = &self.targets[&key];
@@ -215,7 +218,7 @@ impl Renderer {
             &wgpu::util::BufferInitDescriptor { label: Some("native frame"), contents: &bytes, usage: wgpu::BufferUsages::UNIFORM },
         );
         let pipe = self.frame_native.pipeline(&self.device, kind, mask, zwrite);
-        let src_view = src_key.map(|k| self.targets[&k].tex.create_view(&Default::default()));
+        let src_view = resolved.or_else(|| src_key.map(|k| self.targets[&k].tex.create_view(&Default::default())));
         let mut entries = vec![wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() }];
         if let Some(v) = &src_view {
             entries.push(wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(v) });

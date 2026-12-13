@@ -114,3 +114,7 @@ census-out/
 /tests/scenes/baseline-*/**/*.png
 # Stray file
 /Renderer
+
+# NVIDIA DLSS SDK (not ours to commit; see docs/BUILDING.md)
+/dlss-sdk/
+nvngx_dlss.dll

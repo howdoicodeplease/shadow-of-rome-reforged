@@ -1,0 +1,916 @@
+//! Temporal anti-aliasing (TAA) on the native 3D, and the hooks the
+//! vendor upscalers share with it (jitter, motion vectors, history,
+//! camera cuts; see `sor_native::upscale`).
+//!
+//! How a frame goes, with anti-aliasing on:
+//!
+//! 1. **Jitter.** Each real frame moves every native model and level part
+//!    by a sub-pixel offset (Halton 2,3, `sor_native::upscale::jitter`),
+//!    so over a few frames each pixel sees several points of its area.
+//! 2. **Motion vectors.** Native models and levels are drawn through the
+//!    wgpu backend with a motion attachment per frame buffer: last frame's
+//!    position minus this one's, in GS pixels, per part (`PartKey`
+//!    history, skinned joints included). Pixels no native 3D covers keep
+//!    zero motion. (The Vulkan/D3D12 recorders have no motion attachment
+//!    yet, so with anti-aliasing on these items go through wgpu, which
+//!    draws them identically: `tests/match_wgpu.rs`.)
+//! 3. **Resolve at the display copy.** The game shows the previous frame:
+//!    each frame starts with a copy of the frame buffer into the displayed
+//!    buffer (`Item::Frame` Copy). That copy reads the finished scene with
+//!    its motion, so the resolve runs there: the frame buffer, blended with
+//!    the history moved by the motion vectors (Catmull-Rom), the history
+//!    clipped to the current neighbourhood's colour box (YCoCg variance
+//!    clipping) so moving things and particles do not ghost. The display
+//!    copy then copies the resolved picture.
+//! 4. **The HUD stays crisp.** Anti-aliasing turns the UI layer on
+//!    (`ui_layer`): the HUD, menus and text are drawn into their own layer,
+//!    never jittered or blended with history, and laid over the picture
+//!    when presenting.
+//! 5. **Camera cuts** (more than 45 degrees of turn or a jump in one frame,
+//!    or a level with none of last frame's parts) drop the history.
+//!
+//! In-between frames (`replay`) resolve against the last real frame's
+//! history without replacing it, with the real frame's jitter.
+
+use std::collections::HashMap;
+
+use sor_native::items::{Mat4, PartKey};
+
+use crate::{Renderer, TARGET_FORMAT};
+
+/// The anti-aliasing / upscaling choice (F1 > Display > Anti-aliasing).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AntiAliasing {
+    /// The PS2's picture: no jitter, no history.
+    #[default]
+    Off,
+    /// Built-in TAA (WGSL, any GPU).
+    Taa,
+    /// NVIDIA DLSS at the output resolution (DLAA), when built with the
+    /// `dlss` feature on an NVIDIA GPU under Vulkan; otherwise TAA.
+    Dlss,
+}
+
+impl AntiAliasing {
+    pub const ALL: [AntiAliasing; 3] = [AntiAliasing::Off, AntiAliasing::Taa, AntiAliasing::Dlss];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            AntiAliasing::Off => "off",
+            AntiAliasing::Taa => "taa",
+            AntiAliasing::Dlss => "dlss",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "off" | "0" | "none" => Some(AntiAliasing::Off),
+            "taa" | "on" | "1" => Some(AntiAliasing::Taa),
+            "dlss" | "dlaa" => Some(AntiAliasing::Dlss),
+            _ => None,
+        }
+    }
+}
+
+/// Whether this build has DLSS (Cargo feature `dlss`).
+pub fn dlss_built() -> bool {
+    cfg!(feature = "dlss")
+}
+
+const MOTION_FORMAT: wgpu::TextureFormat = sor_native::backend::MOTION_FORMAT;
+
+/// A frame buffer's motion vectors (same size as its texture).
+struct Motion {
+    _tex: wgpu::Texture,
+    view: wgpu::TextureView,
+    size: (u32, u32),
+    /// Renderer frame it was last cleared in.
+    cleared: u64,
+    /// Renderer frame native 3D last wrote it.
+    drawn: u64,
+    /// The depth buffer drawn with it (DLSS reads it).
+    zkey: u32,
+}
+
+/// The resolved pictures: two in turn (read last, write next), and a
+/// scratch one for in-between frames (which must not replace history).
+struct History {
+    _texs: [wgpu::Texture; 3],
+    views: [wgpu::TextureView; 3],
+    size: (u32, u32),
+    /// Index of the last committed picture (0 or 1).
+    cur: usize,
+    valid: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct Taa {
+    pub mode: AntiAliasing,
+    motion: HashMap<u32, Motion>,
+    history: Option<History>,
+    pipe: Option<(wgpu::RenderPipeline, wgpu::BindGroupLayout, wgpu::Sampler)>,
+    sharpen_pipe: Option<wgpu::RenderPipeline>,
+    /// The sharpened picture the display copy reads.
+    shown: Option<(wgpu::Texture, wgpu::TextureView)>,
+    /// Real frames jittered so far (picks the Halton phase).
+    index: u64,
+    /// Renderer frame whose jitter/cut was decided, and its jitter (render
+    /// pixels).
+    started: Option<u64>,
+    jitter_px: [f32; 2],
+    /// Level and model parts' screen matrices last real frame (cut check).
+    prev_ws: HashMap<PartKey, Mat4>,
+    cur_ws: HashMap<PartKey, Mat4>,
+    /// The next resolve starts over (a cut, a size change, a mode change).
+    reset: bool,
+    /// Whether the UI layer was on before anti-aliasing turned it on.
+    ui_before: bool,
+    /// DLSS (`sor-upscale`): NGX for this device, the feature for the
+    /// current size, its output, and why it can't run (then TAA is used).
+    dlss_sdk: Option<std::sync::Arc<std::sync::Mutex<sor_upscale::Sdk>>>,
+    dlss: Option<sor_upscale::Dlss>,
+    dlss_out: Option<(wgpu::Texture, wgpu::TextureView)>,
+    pub dlss_error: Option<String>,
+    pub dlss_frames: u64,
+    /// For SOR_RENDER_STATS: resolves, resets, cuts.
+    pub resolves: u64,
+    pub resets: u64,
+    pub cuts: u64,
+}
+
+/// Turn of more than 45 degrees, or a move of more than this many world
+/// units (~cm), in one frame is a cut.
+const CUT_MOVE: f32 = 800.0;
+
+/// Whether the camera cut between two screen matrices of the same part.
+pub(crate) fn is_cut(prev: &Mat4, cur: &Mat4) -> bool {
+    use sor_native::interp::{inverse, mul};
+    let Some(inv) = inverse(cur) else { return true };
+    let m = mul(prev, &inv);
+    // Rows of the 3x3 part, normalised (a zoom changes their length).
+    let row = |r: usize| {
+        let v = [m[r][0], m[r][1], m[r][2]];
+        let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        if l > 1e-6 { [v[0] / l, v[1] / l, v[2] / l] } else { [0.0; 3] }
+    };
+    let trace = row(0)[0] + row(1)[1] + row(2)[2];
+    if !trace.is_finite() || trace < 1.0 + 2.0 * 45f32.to_radians().cos() {
+        return true;
+    }
+    let w = if m[3][3].abs() > 1e-6 { m[3][3] } else { 1.0 };
+    let t = [m[3][0] / w, m[3][1] / w, m[3][2] / w];
+    (t[0] * t[0] + t[1] * t[1] + t[2] * t[2]).sqrt() > CUT_MOVE
+}
+
+const SHADER: &str = r#"
+struct U {
+    // xy: GS pixels -> texels (motion scale); zw: 1 / size.
+    k: vec4<f32>,
+    // x: weight of the new frame; y: 1 = no history (reset).
+    w: vec4<f32>,
+};
+@group(0) @binding(0) var<uniform> u: U;
+@group(0) @binding(1) var cur: texture_2d<f32>;
+@group(0) @binding(2) var mv: texture_2d<f32>;
+@group(0) @binding(3) var hist: texture_2d<f32>;
+@group(0) @binding(4) var smp: sampler;
+
+@vertex
+fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+    return vec4<f32>(p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, 0.0, 1.0);
+}
+
+fn ycocg(c: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        0.25 * c.r + 0.5 * c.g + 0.25 * c.b,
+        0.5 * c.r - 0.5 * c.b,
+        -0.25 * c.r + 0.5 * c.g - 0.25 * c.b);
+}
+
+fn rgb(y: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(y.x + y.y - y.z, y.x + y.z, y.x - y.y - y.z);
+}
+
+fn load(t: texture_2d<f32>, p: vec2<i32>) -> vec4<f32> {
+    let d = vec2<i32>(textureDimensions(t)) - 1;
+    return textureLoad(t, clamp(p, vec2<i32>(0), d), 0);
+}
+
+// History at `uv`, Catmull-Rom with 5 bilinear taps (keeps it sharp).
+fn history(uv: vec2<f32>) -> vec3<f32> {
+    let size = vec2<f32>(textureDimensions(hist));
+    let p = uv * size;
+    let c = floor(p - 0.5) + 0.5;
+    let f = p - c;
+    let w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    let w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    let w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    let w3 = f * f * (-0.5 + 0.5 * f);
+    let w12 = w1 + w2;
+    let o12 = w2 / w12;
+    let t0 = (c - 1.0) / size;
+    let t3 = (c + 2.0) / size;
+    let t12 = (c + o12) / size;
+    var s = vec3<f32>(0.0);
+    s += textureSampleLevel(hist, smp, vec2<f32>(t12.x, t0.y), 0.0).rgb * w12.x * w0.y;
+    s += textureSampleLevel(hist, smp, vec2<f32>(t0.x, t12.y), 0.0).rgb * w0.x * w12.y;
+    s += textureSampleLevel(hist, smp, vec2<f32>(t12.x, t12.y), 0.0).rgb * w12.x * w12.y;
+    s += textureSampleLevel(hist, smp, vec2<f32>(t3.x, t12.y), 0.0).rgb * w3.x * w12.y;
+    s += textureSampleLevel(hist, smp, vec2<f32>(t12.x, t3.y), 0.0).rgb * w12.x * w3.y;
+    let n = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
+    return max(s / n, vec3<f32>(0.0));
+}
+
+// Clips `h` towards the box centre until it is inside the box.
+fn clip_box(h: vec3<f32>, lo: vec3<f32>, hi: vec3<f32>) -> vec3<f32> {
+    let c = 0.5 * (hi + lo);
+    let e = 0.5 * (hi - lo) + 1e-5;
+    let v = h - c;
+    let a = abs(v / e);
+    let m = max(a.x, max(a.y, a.z));
+    if (m > 1.0) {
+        return c + v / m;
+    }
+    return h;
+}
+
+@fragment
+fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let p = vec2<i32>(floor(pos.xy));
+    let c = load(cur, p);
+    if (u.w.y > 0.5) {
+        return c;
+    }
+    // Neighbourhood colour box (YCoCg mean +- 1.25 sigma, within min/max)
+    // and the longest motion around (keeps edges of moving things).
+    var m1 = vec3<f32>(0.0);
+    var m2 = vec3<f32>(0.0);
+    var lo = vec3<f32>(1e9);
+    var hi = vec3<f32>(-1e9);
+    var v = vec2<f32>(0.0);
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            let q = p + vec2<i32>(x, y);
+            let s = ycocg(load(cur, q).rgb);
+            m1 += s;
+            m2 += s * s;
+            lo = min(lo, s);
+            hi = max(hi, s);
+            let m = load(mv, q).xy;
+            if (dot(m, m) > dot(v, v)) {
+                v = m;
+            }
+        }
+    }
+    let mean = m1 / 9.0;
+    let sigma = sqrt(max(m2 / 9.0 - mean * mean, vec3<f32>(0.0)));
+    let blo = max(lo, mean - 1.25 * sigma);
+    let bhi = min(hi, mean + 1.25 * sigma);
+    // Motion is last frame minus this one, in GS pixels.
+    let back = pos.xy + v * u.k.xy;
+    let uv = back * u.k.zw;
+    if (any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0))) {
+        return c;
+    }
+    let h = rgb(clip_box(ycocg(history(uv)), blo, bhi));
+    // Fast motion trusts the new frame more (less smear).
+    let speed = length(v * u.k.xy);
+    let a = clamp(u.w.x + speed * 0.01, u.w.x, 0.5);
+    // Luma weights: bright edges do not flicker.
+    let wc = a / (1.0 + ycocg(c.rgb).x);
+    let wh = (1.0 - a) / (1.0 + ycocg(h).x);
+    let o = (c.rgb * wc + h * wh) / (wc + wh);
+    return vec4<f32>(o, c.a);
+}
+"#;
+
+/// Weight of the new frame in the blend (0.1: about ten frames of history).
+const NEW_WEIGHT: f32 = 0.1;
+
+/// Sharpening after the resolve (contrast-adaptive, after AMD's CAS):
+/// gives back the detail the jitter and history blend soften. 0 = none,
+/// 1 = most. `SOR_TAA_SHARPEN` overrides it.
+const SHARPEN: f32 = 0.5;
+
+const SHARPEN_SHADER: &str = r#"
+struct U {
+    // x: sharpness 0..1.
+    k: vec4<f32>,
+};
+@group(0) @binding(0) var<uniform> u: U;
+@group(0) @binding(1) var src: texture_2d<f32>;
+
+@vertex
+fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+    return vec4<f32>(p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, 0.0, 1.0);
+}
+
+fn load(p: vec2<i32>) -> vec4<f32> {
+    let d = vec2<i32>(textureDimensions(src)) - 1;
+    return textureLoad(src, clamp(p, vec2<i32>(0), d), 0);
+}
+
+@fragment
+fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let p = vec2<i32>(floor(pos.xy));
+    let e4 = load(p);
+    let e = clamp(e4.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    let b = clamp(load(p + vec2<i32>(0, -1)).rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    let d = clamp(load(p + vec2<i32>(-1, 0)).rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    let f = clamp(load(p + vec2<i32>(1, 0)).rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    let h = clamp(load(p + vec2<i32>(0, 1)).rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    let mn = min(e, min(min(b, d), min(f, h)));
+    let mx = max(e, max(max(b, d), max(f, h)));
+    // Less sharpening where the contrast is already high (no halos).
+    let amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, vec3<f32>(1e-4)), vec3<f32>(0.0), vec3<f32>(1.0)));
+    let peak = -1.0 / mix(8.0, 5.0, clamp(u.k.x, 0.0, 1.0));
+    let w = amp * peak;
+    let o = (e + (b + d + f + h) * w) / (1.0 + 4.0 * w);
+    return vec4<f32>(clamp(o, vec3<f32>(0.0), vec3<f32>(1.0)), e4.a);
+}
+"#;
+
+impl Taa {
+    pub fn active(&self) -> bool {
+        self.mode != AntiAliasing::Off
+    }
+
+    fn pipeline(&mut self, device: &wgpu::Device) -> &(wgpu::RenderPipeline, wgpu::BindGroupLayout, wgpu::Sampler) {
+        self.pipe.get_or_insert_with(|| {
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("taa"),
+                source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+            });
+            let tex = |binding: u32, filterable: bool| wgpu::BindGroupLayoutEntry {
+                binding,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            };
+            let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("taa"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    tex(1, false),
+                    tex(2, false),
+                    tex(3, true),
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 4,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                ],
+            });
+            let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("taa"),
+                bind_group_layouts: &[Some(&layout)],
+                immediate_size: 0,
+            });
+            let pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("taa"),
+                layout: Some(&pl),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("vs"),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some("fs"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: TARGET_FORMAT,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+            let smp = device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("taa history"),
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                address_mode_u: wgpu::AddressMode::ClampToEdge,
+                address_mode_v: wgpu::AddressMode::ClampToEdge,
+                ..Default::default()
+            });
+            (pipe, layout, smp)
+        })
+    }
+
+    /// Drops everything kept (mode change, device loss).
+    pub fn clear(&mut self) {
+        self.motion.clear();
+        self.history = None;
+        self.prev_ws.clear();
+        self.cur_ws.clear();
+        self.started = None;
+        self.reset = true;
+        self.dlss = None;
+        self.dlss_out = None;
+        self.dlss_error = None;
+        self.shown = None;
+    }
+}
+
+impl Renderer {
+    /// Picks anti-aliasing (F1 > Display > Anti-aliasing). Any mode but
+    /// off turns the UI layer on (the HUD must not be jittered or blended
+    /// with history).
+    pub fn set_anti_aliasing(&mut self, mode: AntiAliasing) {
+        if self.taa.mode == mode {
+            return;
+        }
+        let was_ui = self.ui_layer();
+        if mode != AntiAliasing::Off {
+            if !self.taa.active() {
+                self.taa.ui_before = was_ui;
+            }
+            self.set_ui_layer(true);
+        } else if self.taa.active() {
+            let back = self.taa.ui_before || std::env::var("SOR_UI_LAYER").is_ok_and(|v| v != "0");
+            self.set_ui_layer(back);
+        }
+        self.taa.mode = mode;
+        self.taa.clear();
+        // No jitter until the next frame decides it; motion history over.
+        self.scene.backend_begin_frame([0.0; 2], true);
+    }
+
+    pub(crate) fn replay_alpha(&self) -> Option<f32> {
+        self.replay.alpha
+    }
+
+    pub fn anti_aliasing(&self) -> AntiAliasing {
+        self.taa.mode
+    }
+
+    /// Whether native models and levels must be drawn through wgpu (the
+    /// one that writes motion vectors).
+    pub(crate) fn taa_wgpu(&self) -> bool {
+        self.taa.active()
+    }
+
+    /// Called with each native model/level item's parts before it is
+    /// drawn. The first in a frame decides the frame's jitter and whether
+    /// the camera cut; returns (jitter in GS pixels, cut) when it is the
+    /// first.
+    pub(crate) fn taa_frame_parts(&mut self, parts: &[(PartKey, Mat4)]) -> Option<([f32; 2], bool)> {
+        if !self.taa.active() {
+            return None;
+        }
+        let replay = self.replay_alpha().is_some();
+        let first = self.taa.started != Some(self.frame);
+        if first {
+            self.taa.started = Some(self.frame);
+        }
+        let [sx, sy] = self.settings.scale;
+        let gs = |j: [f32; 2]| [j[0] / sx.max(1e-3), j[1] / sy.max(1e-3)];
+        let dlss = self.taa.mode == AntiAliasing::Dlss && self.taa.dlss_error.is_none();
+        if replay && !dlss {
+            // Same jitter as the real frame; history is not touched.
+            return first.then(|| (gs(self.taa.jitter_px), false));
+        }
+        if replay {
+            // DLSS keeps its own history, so every drawn frame (in-between
+            // ones too) is a new sample with the next jitter.
+            if !first {
+                return None;
+            }
+            self.taa.index += 1;
+            let j = sor_native::upscale::jitter(self.taa.index, sor_native::upscale::phase_count(1, 1));
+            self.taa.jitter_px = j;
+            return Some((gs(j), false));
+        }
+        if !first {
+            for (k, ws) in parts {
+                self.taa.cur_ws.insert(*k, *ws);
+            }
+            return None;
+        }
+        // A new real frame: last frame's matrices move on.
+        self.taa.prev_ws = std::mem::take(&mut self.taa.cur_ws);
+        for (k, ws) in parts {
+            self.taa.cur_ws.insert(*k, *ws);
+        }
+        let mut matched = false;
+        let mut cut = false;
+        for (k, ws) in parts {
+            if let Some(p) = self.taa.prev_ws.get(k) {
+                matched = true;
+                cut = is_cut(p, ws);
+                break;
+            }
+        }
+        let cut = cut || !matched;
+        if cut {
+            self.taa.cuts += 1;
+            self.taa.reset = true;
+        }
+        self.taa.index += 1;
+        let phases = sor_native::upscale::phase_count(1, 1);
+        let j = sor_native::upscale::jitter(self.taa.index, phases);
+        self.taa.jitter_px = j;
+        Some((gs(j), cut))
+    }
+
+    /// The motion-vector attachment for frame buffer `key` (made, or
+    /// cleared at its first use in a frame).
+    pub(crate) fn taa_motion(&mut self, enc: &mut wgpu::CommandEncoder, key: u32, zkey: u32) -> Option<&wgpu::TextureView> {
+        if !self.taa.active() {
+            return None;
+        }
+        let t = self.targets.get(&key)?;
+        let size = (t.tex.width(), t.tex.height());
+        let frame = self.frame;
+        let fresh = self.taa.motion.get(&key).is_none_or(|m| m.size != size);
+        if fresh {
+            let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("motion vectors"),
+                size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: MOTION_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            let view = tex.create_view(&Default::default());
+            self.taa.motion.insert(key, Motion { _tex: tex, view, size, cleared: u64::MAX, drawn: 0, zkey });
+        }
+        let m = self.taa.motion.get_mut(&key).expect("just made");
+        if m.cleared != frame {
+            m.cleared = frame;
+            let _ = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("motion clear"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &m.view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+        }
+        m.drawn = frame;
+        m.zkey = zkey;
+        Some(&m.view)
+    }
+
+    /// The display copy's source, anti-aliased: resolves frame buffer
+    /// `src` with its motion and the history, and returns the resolved
+    /// picture (same size as `src`'s texture). `None` (copy as it is) when
+    /// off, or when no native 3D was drawn into `src` lately (menus,
+    /// movies; the history starts over after them).
+    pub(crate) fn taa_resolve(&mut self, enc: &mut wgpu::CommandEncoder, src: u32) -> Option<wgpu::TextureView> {
+        if !self.taa.active() {
+            return None;
+        }
+        let frame = self.frame;
+        let (size, k) = {
+            let t = self.targets.get(&src)?;
+            let size = (t.tex.width(), t.tex.height());
+            (size, [t.tex.width() as f32 / t.width.max(1) as f32, t.tex.height() as f32 / t.height.max(1) as f32])
+        };
+        let recent = self.taa.motion.get(&src).is_some_and(|m| m.size == size && m.drawn + 2 >= frame);
+        if !recent {
+            self.taa.reset = true;
+            return None;
+        }
+        let replay = self.replay_alpha().is_some();
+        if self.taa.mode == AntiAliasing::Dlss && self.taa.dlss_error.is_none() {
+            match self.dlss_resolve(enc, src, size, k) {
+                Ok(v) => return Some(v),
+                Err(e) => {
+                    eprintln!("anti-aliasing: DLSS off ({e}); using TAA");
+                    self.taa.dlss_error = Some(e);
+                    self.taa.dlss = None;
+                    self.taa.reset = true;
+                }
+            }
+        }
+        let device = self.device.clone();
+        if self.taa.history.as_ref().is_none_or(|h| h.size != size) {
+            let make = |i: usize| {
+                let tex = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some(["taa history 0", "taa history 1", "taa in-between"][i]),
+                    size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: TARGET_FORMAT,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                    texture_binding_view_dimension: None,
+                });
+                let view = tex.create_view(&Default::default());
+                (tex, view)
+            };
+            let [a, b, c] = [make(0), make(1), make(2)];
+            self.taa.history = Some(History {
+                _texs: [a.0, b.0, c.0],
+                views: [a.1, b.1, c.1],
+                size,
+                cur: 0,
+                valid: false,
+            });
+        }
+        let reset = self.taa.reset || !self.taa.history.as_ref().is_some_and(|h| h.valid);
+        let (read, write) = {
+            let h = self.taa.history.as_ref().expect("made above");
+            (h.cur, if replay { 2 } else { 1 - h.cur })
+        };
+        let mut u = [0f32; 8];
+        u[0] = k[0];
+        u[1] = k[1];
+        u[2] = 1.0 / size.0 as f32;
+        u[3] = 1.0 / size.1 as f32;
+        u[4] = std::env::var("SOR_TAA_WEIGHT").ok().and_then(|v| v.parse().ok()).unwrap_or(NEW_WEIGHT);
+        if std::env::var_os("SOR_TAA_NOMV").is_some() {
+            u[0] = 0.0;
+            u[1] = 0.0;
+        }
+        u[5] = if reset { 1.0 } else { 0.0 };
+        let ubuf = wgpu::util::DeviceExt::create_buffer_init(
+            &device,
+            &wgpu::util::BufferInitDescriptor { label: Some("taa"), contents: bytemuck::cast_slice(&u), usage: wgpu::BufferUsages::UNIFORM },
+        );
+        let cur_view = self.targets[&src].tex.create_view(&Default::default());
+        let (pipe, layout, smp) = {
+            let p = self.taa.pipeline(&device);
+            (p.0.clone(), p.1.clone(), p.2.clone())
+        };
+        let h = self.taa.history.as_ref().expect("made above");
+        let mv = &self.taa.motion[&src].view;
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("taa"),
+            layout: &layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&cur_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(mv) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&h.views[read]) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&smp) },
+            ],
+        });
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("taa resolve"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &h.views[write],
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&pipe);
+            pass.set_bind_group(0, &bind, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        let mut out = h.views[write].clone();
+        let sharpen = std::env::var("SOR_TAA_SHARPEN").ok().and_then(|v| v.parse().ok()).unwrap_or(SHARPEN);
+        if sharpen > 0.0 {
+            out = self.taa_sharpen(enc, &out, size, sharpen);
+        }
+        self.taa.resolves += 1;
+        if reset {
+            self.taa.resets += 1;
+        }
+        if self.taa.resolves % 60 == 0 && std::env::var_os("SOR_RENDER_STATS").is_some() {
+            eprintln!(
+                "anti-aliasing {}: {} resolves, {} history resets, {} camera cuts, jitter {:?} px, size {}x{}",
+                self.taa.mode.name(),
+                self.taa.resolves,
+                self.taa.resets,
+                self.taa.cuts,
+                self.taa.jitter_px,
+                size.0,
+                size.1
+            );
+        }
+        if !replay {
+            let h = self.taa.history.as_mut().expect("made above");
+            h.cur = write;
+            h.valid = true;
+            self.taa.reset = false;
+        }
+        self.work[0] += 1;
+        Some(out)
+    }
+}
+
+impl Renderer {
+    /// Contrast-adaptive sharpening of the resolved picture into the one
+    /// the display copy reads (the history keeps the unsharpened one).
+    fn taa_sharpen(&mut self, enc: &mut wgpu::CommandEncoder, src: &wgpu::TextureView, size: (u32, u32), amount: f32) -> wgpu::TextureView {
+        let device = self.device.clone();
+        let pipe = self
+            .taa
+            .sharpen_pipe
+            .get_or_insert_with(|| {
+                let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("taa sharpen"),
+                    source: wgpu::ShaderSource::Wgsl(SHARPEN_SHADER.into()),
+                });
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("taa sharpen"),
+                    layout: None,
+                    vertex: wgpu::VertexState { module: &module, entry_point: Some("vs"), buffers: &[], compilation_options: Default::default() },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &module,
+                        entry_point: Some("fs"),
+                        targets: &[Some(wgpu::ColorTargetState { format: TARGET_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+                        compilation_options: Default::default(),
+                    }),
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview_mask: None,
+                    cache: None,
+                })
+            })
+            .clone();
+        if self.taa.shown.as_ref().is_none_or(|(t, _)| t.width() != size.0 || t.height() != size.1) {
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("taa shown"),
+                size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: TARGET_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            let view = tex.create_view(&Default::default());
+            self.taa.shown = Some((tex, view));
+        }
+        let u = [amount, 0.0, 0.0, 0.0];
+        let ubuf = wgpu::util::DeviceExt::create_buffer_init(
+            &device,
+            &wgpu::util::BufferInitDescriptor { label: Some("taa sharpen"), contents: bytemuck::cast_slice(&u), usage: wgpu::BufferUsages::UNIFORM },
+        );
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("taa sharpen"),
+            layout: &pipe.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(src) },
+            ],
+        });
+        let view = self.taa.shown.as_ref().expect("made above").1.clone();
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("taa sharpen"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&pipe);
+            pass.set_bind_group(0, &bind, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        self.work[0] += 1;
+        view
+    }
+
+    /// DLSS (DLAA) in place of the TAA resolve: same inputs plus the depth
+    /// buffer. Its command buffer goes after everything recorded so far
+    /// (`scene.queued`), and `enc` starts afresh.
+    fn dlss_resolve(&mut self, enc: &mut wgpu::CommandEncoder, src: u32, size: (u32, u32), k: [f32; 2]) -> Result<wgpu::TextureView, String> {
+        if !sor_upscale::DLSS_BUILT {
+            return Err("this build has no DLSS".into());
+        }
+        if self.taa.dlss_sdk.is_none() {
+            self.taa.dlss_sdk = Some(sor_upscale::Sdk::new(&self.device)?);
+        }
+        let want = [size.0, size.1];
+        if self.taa.dlss.as_ref().is_none_or(|d| d.size() != want) {
+            self.taa.dlss = None;
+            let sdk = self.taa.dlss_sdk.as_ref().expect("made above");
+            self.taa.dlss = Some(sor_upscale::Dlss::new(sdk, &self.queue, want)?);
+            self.taa.reset = true;
+        }
+        if self.taa.dlss_out.as_ref().is_none_or(|(t, _)| t.width() != size.0 || t.height() != size.1) {
+            let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("dlss output"),
+                size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: TARGET_FORMAT,
+                usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            let view = tex.create_view(&Default::default());
+            self.taa.dlss_out = Some((tex, view));
+        }
+        let m = &self.taa.motion[&src];
+        let depth = self.depths.get(&m.zkey).ok_or("no depth buffer for the frame")?;
+        let color = self.targets[&src].tex.create_view(&Default::default());
+        // The picture moved by +jitter; DLSS wants the offset that undoes
+        // it (SOR_DLSS_JITTER=+ flips it, for checking).
+        let sign = if std::env::var("SOR_DLSS_JITTER").is_ok_and(|v| v == "+") { 1.0 } else { -1.0 };
+        let j = self.taa.jitter_px;
+        let inputs = sor_upscale::Inputs {
+            color: &color,
+            depth: &depth.view,
+            motion: &m.view,
+            output: &self.taa.dlss_out.as_ref().expect("made above").1,
+            jitter: [j[0] * sign, j[1] * sign],
+            mv_scale: k,
+            reset: self.taa.reset,
+        };
+        let cb = self.taa.dlss.as_mut().expect("made above").evaluate(enc, &inputs)?;
+        let done = std::mem::replace(enc, self.device.create_command_encoder(&Default::default()));
+        self.scene.queued.push(done.finish());
+        self.scene.queued.push(cb);
+        self.taa.reset = false;
+        self.taa.dlss_frames += 1;
+        self.work[0] += 1;
+        Ok(self.taa.dlss_out.as_ref().expect("made above").1.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ident() -> Mat4 {
+        [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]
+    }
+
+    fn turn(deg: f32) -> Mat4 {
+        let (s, c) = deg.to_radians().sin_cos();
+        [[c, 0.0, -s, 0.0], [0.0, 1.0, 0.0, 0.0], [s, 0.0, c, 0.0], [0.0, 0.0, 0.0, 1.0]]
+    }
+
+    #[test]
+    fn small_moves_are_not_cuts() {
+        assert!(!is_cut(&ident(), &ident()));
+        assert!(!is_cut(&ident(), &turn(10.0)));
+        let mut m = ident();
+        m[3] = [50.0, 0.0, 20.0, 1.0];
+        assert!(!is_cut(&ident(), &m));
+        // A zoom (rows scaled) is not a cut either.
+        let mut z = ident();
+        z[0][0] = 1.3;
+        z[1][1] = 1.3;
+        assert!(!is_cut(&ident(), &z));
+    }
+
+    #[test]
+    fn big_turns_and_jumps_are_cuts() {
+        assert!(is_cut(&ident(), &turn(60.0)));
+        assert!(is_cut(&ident(), &turn(180.0)));
+        let mut m = ident();
+        m[3] = [3000.0, 0.0, 0.0, 1.0];
+        assert!(is_cut(&ident(), &m));
+    }
+
+    #[test]
+    fn modes_parse() {
+        for m in AntiAliasing::ALL {
+            assert_eq!(AntiAliasing::parse(m.name()), Some(m));
+        }
+        assert_eq!(AntiAliasing::parse("DLAA"), Some(AntiAliasing::Dlss));
+        assert_eq!(AntiAliasing::parse("x"), None);
+    }
+}

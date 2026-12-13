@@ -17,10 +17,18 @@ where cargo >nul 2>&1 || set "CARGO=%USERPROFILE%\.cargo\bin\cargo.exe"
 set "WHAT=%~1"
 if "%WHAT%"=="" set "WHAT=both"
 type nul > "%LOG%"
+rem DLSS: with NVIDIA's DLSS SDK in dlss-sdk\ (lib\Windows_x86_64\x64 and
+rem \rel, from github.com/NVIDIA/DLSS) the game is built with DLSS and
+rem nvngx_dlss.dll is copied next to the exes. Without it: TAA only.
+set "FEAT="
+if exist "%~dp0dlss-sdk\lib\Windows_x86_64\x64\nvsdk_ngx_d.lib" set "FEAT=--features dlss"
+if defined FEAT set "DLSS_SDK=%~dp0dlss-sdk"
+if defined FEAT echo DLSS SDK found: building with DLSS.
+if defined FEAT copy /y "%~dp0dlss-sdk\lib\Windows_x86_64\rel\nvngx_dlss.dll" "%~dp0nvngx_dlss.dll" >nul
 
 if /i "%WHAT%"=="debug" goto debug
 echo Building the game (first build can take several minutes)...
-"%CARGO%" build --release -p reforged >> "%LOG%" 2>&1
+"%CARGO%" build --release -p reforged %FEAT% >> "%LOG%" 2>&1
 if errorlevel 1 goto buildfail
 copy /y "%~dp0target\release\reforged.exe" "%~dp0Shadow of Rome.exe" >nul
 if errorlevel 1 goto copyfail
@@ -29,7 +37,7 @@ if /i "%WHAT%"=="game" goto done
 
 :debug
 echo Building the debug build (first build can take several minutes)...
-"%CARGO%" build --profile debugging -p reforged >> "%LOG%" 2>&1
+"%CARGO%" build --profile debugging -p reforged %FEAT% >> "%LOG%" 2>&1
 if errorlevel 1 goto buildfail
 copy /y "%~dp0target\debugging\reforged.exe" "%~dp0Shadow of Rome (debug).exe" >nul
 if errorlevel 1 goto copyfail

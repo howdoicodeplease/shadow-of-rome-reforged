@@ -15,6 +15,7 @@ sor-platform.workspace = true
 sor-runtime.workspace = true
 sor-gs = { path = "../../crates/sor-gs" }
 sor-render = { path = "../../crates/sor-render" }
+sor-upscale = { path = "../../crates/sor-upscale" }
 sor-machine = { path = "../../crates/sor-machine" }
 sor-gfx = { path = "../../crates/sor-gfx" }
 sor-mod = { path = "../../crates/sor-mod" }
@@ -36,6 +37,10 @@ ab_glyph = "0.2"
 flate2 = "1"
 # Bug reports: the graphics recording is written zstd-packed (gfx-replay reads it).
 ruzstd = "0.9"
+
+[features]
+# NVIDIA DLSS: build with `--features dlss` and DLSS_SDK set (docs/BUILDING.md).
+dlss = ["sor-render/dlss", "sor-upscale/dlss"]
 
 [lints]
 workspace = true

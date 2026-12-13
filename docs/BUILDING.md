@@ -49,3 +49,33 @@ folder in its properties, and press F5. Build with Build.bat first.
 
 An exe in `target\<anything>\` or in the project folder itself finds the same
 `game` folder, settings and saves.
+
+## Anti-aliasing: TAA and DLSS
+
+F1 > Display > Anti-aliasing (`display.ini`: `anti_aliasing = off|taa|dlss`)
+smooths the 3D; the HUD and text are drawn after it and stay sharp. TAA is in
+every build. DLSS (NVIDIA DLAA, at the screen's resolution) needs a build with
+the `dlss` feature, an RTX GPU and the Vulkan API; anywhere else the game logs
+`anti-aliasing: DLSS off (...)` and uses TAA.
+
+To build with DLSS, put NVIDIA's DLSS SDK (https://github.com/NVIDIA/DLSS,
+tag v310.9.1; only these files are needed) in `dlss-sdk\` here:
+
+    dlss-sdk\lib\Windows_x86_64\x64\nvsdk_ngx_d.lib
+    dlss-sdk\lib\Windows_x86_64\rel\nvngx_dlss.dll
+    dlss-sdk\LICENSE.txt
+
+Build.bat then builds with `--features dlss` and copies `nvngx_dlss.dll` next
+to the exes (the game needs it there). By hand:
+
+    set DLSS_SDK=%CD%\dlss-sdk
+    cargo build --release -p reforged --features dlss
+
+All the NVIDIA calls are in `crates/sor-upscale` (the only crate besides
+`sor-rt-token` allowed `unsafe`); the default build has none of it.
+`dlss-sdk\` and `nvngx_dlss.dll` are git-ignored: they are NVIDIA's.
+
+Test switches: `SOR_AA=off|taa|dlss` overrides the setting;
+`SOR_TAA_SHARPEN` (default 0.5), `SOR_TAA_WEIGHT` (new-frame share, 0.1),
+`SOR_TAA_NOMV=1` (no motion vectors); with `SOR_RENDER_STATS=1` a line every
+60 frames shows resolves, history resets and camera cuts.

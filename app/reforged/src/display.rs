@@ -321,6 +321,9 @@ pub struct Display {
     /// Ray tracing and PBR on the native 3D (`ray_tracing`): 0 off,
     /// 1 shadows, 2 medium, 3 high, 4 ultra (`sor_render::RT_LEVELS`).
     pub ray_tracing: u8,
+    /// Anti-aliasing on the 3D (`anti_aliasing`): off, TAA, or DLSS
+    /// (DLAA, at the screen's resolution) where the build and GPU have it.
+    pub anti_aliasing: sor_render::AntiAliasing,
     /// Parallax occlusion mapping on native floors and walls
     /// (`parallax`): 0 off, 1 low, 2 medium, 3 high
     /// (`sor_render::PARALLAX_LEVELS`). Off by default and with the
@@ -501,6 +504,7 @@ impl Display {
             vsync: VSync::Off,
             inbetween: true,
             ray_tracing: 0,
+            anti_aliasing: sor_render::AntiAliasing::Off,
             parallax: 0,
             hd_movies: true,
             language: Language::English,
@@ -594,6 +598,10 @@ impl Display {
                         None => eprintln!("display.ini: unknown ray_tracing {v}"),
                     }
                 }
+                "anti_aliasing" => match sor_render::AntiAliasing::parse(v) {
+                    Some(m) => self.anti_aliasing = m,
+                    None => eprintln!("display.ini: unknown anti_aliasing {v}"),
+                },
                 "vsync" => match VSync::parse(v) {
                     Some(x) => self.vsync = x,
                     None => eprintln!("display.ini: unknown vsync {v}"),
@@ -749,6 +757,9 @@ impl Display {
              # ray tracing and PBR on the 3D (needs a GPU with ray tracing): off, shadows,\n\
              # medium (+ ambient occlusion), high (+ bounce light and reflections) or ultra (full resolution)\n\
              ray_tracing = {}\n\
+             # anti-aliasing on the 3D (the HUD and text stay sharp): off, taa, or dlss\n\
+             # (NVIDIA DLAA; needs a build with DLSS, an RTX GPU and Vulkan, otherwise TAA)\n\
+             anti_aliasing = {}\n\
              # parallax surfaces (native renderer): off, low, medium or high relief on floors and walls\n\
              parallax = {}\n\
              # movies: hd (the upscaled ones made by Enhance.bat, when they exist) or original\n\
@@ -797,6 +808,7 @@ impl Display {
             self.vsync.name(),
             if self.inbetween { "on" } else { "off" },
             sor_render::RT_LEVELS[self.ray_tracing.min(4) as usize],
+            self.anti_aliasing.name(),
             sor_render::PARALLAX_LEVELS[self.parallax.min(3) as usize],
             if self.hd_movies { "hd" } else { "original" },
             LANGUAGES[language_index(self.language)].1,
@@ -1017,6 +1029,7 @@ mod tests {
             vsync: VSync::Off,
             inbetween: true,
             ray_tracing: 0,
+            anti_aliasing: sor_render::AntiAliasing::Off,
             parallax: 0,
             hd_movies: true,
             language: Language::English,

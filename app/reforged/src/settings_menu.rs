@@ -112,6 +112,8 @@ enum Item {
     VSync,
     /// Ray tracing preset (`Display::ray_tracing`).
     RayTracing,
+    /// Anti-aliasing off / TAA / DLSS (`Display::anti_aliasing`).
+    AntiAliasing,
     /// Parallax surfaces off / low / medium / high (`Display::parallax`).
     Parallax,
     /// In-between frames on / off (`Display::inbetween`).
@@ -174,7 +176,7 @@ fn items(tab: usize) -> Vec<Item> {
     use Item::*;
     match tab {
         0 => {
-            let mut v = vec![Header("Screen"), Mode, Resolution, Aspect, HudArea, Shape2d, Fov, Cutscenes, Menus, Text, Fps, FpsGraph, FpsCap, VSync, Inbetween, Header("Ray tracing"), RayTracing, Parallax];
+            let mut v = vec![Header("Screen"), Mode, Resolution, Aspect, HudArea, Shape2d, Fov, Cutscenes, Menus, Text, Fps, FpsGraph, FpsCap, VSync, Inbetween, Header("Ray tracing"), RayTracing, Parallax, Header("Anti-aliasing"), AntiAliasing];
             v.push(Header("Effects"));
             v.push(FxPreset);
             for i in 0..sor_render::effects::Effect::ALL.len() {
@@ -260,7 +262,8 @@ pub struct Effects {
     pub effects: bool,
     /// VSync changed: reconfigure the window's swap chain.
     pub present: bool,
-    /// Ray tracing preset changed: hand it to the renderer.
+    /// Ray tracing preset or anti-aliasing changed: hand them to the
+    /// renderer.
     pub rt: bool,
 }
 
@@ -646,6 +649,12 @@ impl SettingsMenu {
             Item::Inbetween => d.inbetween = !d.inbetween,
             Item::RayTracing => {
                 d.ray_tracing = cycle(d.ray_tracing.min(4) as usize, sor_render::RT_LEVELS.len()) as u8;
+                fx.rt = true;
+            }
+            Item::AntiAliasing => {
+                use sor_render::AntiAliasing as Aa;
+                let i = Aa::ALL.iter().position(|&x| x == d.anti_aliasing).unwrap_or(0);
+                d.anti_aliasing = Aa::ALL[cycle(i, Aa::ALL.len())];
                 fx.rt = true;
             }
             Item::Parallax => {
@@ -1961,6 +1970,7 @@ fn save(item: Item, ctx: &mut Ctx) {
         | Item::VSync
         | Item::Inbetween
         | Item::RayTracing
+        | Item::AntiAliasing
         | Item::Parallax
         | Item::Language
         | Item::Hz
@@ -2009,6 +2019,7 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::VSync => "VSync".into(),
         Item::Inbetween => "In-between frames".into(),
         Item::RayTracing => "Ray tracing".into(),
+        Item::AntiAliasing => "Anti-aliasing".into(),
         Item::Parallax => "Parallax surfaces".into(),
         Item::Sensitivity => "Mouse sensitivity".into(),
         Item::InvertY => "Invert mouse look".into(),
@@ -2091,6 +2102,18 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         Item::VSync => d.vsync.label().into(),
         Item::Inbetween => on_off(d.inbetween),
         Item::RayTracing => ["Off", "Shadows", "Medium", "High", "Ultra"][d.ray_tracing.min(4) as usize].into(),
+        Item::AntiAliasing => match d.anti_aliasing {
+            sor_render::AntiAliasing::Off => "Off",
+            sor_render::AntiAliasing::Taa => "TAA",
+            sor_render::AntiAliasing::Dlss => {
+                if sor_render::dlss_built() {
+                    "DLSS (DLAA)"
+                } else {
+                    "DLSS (not in this build: TAA)"
+                }
+            }
+        }
+        .into(),
         Item::Parallax => ["Off", "Low", "Medium", "High"][d.parallax.min(3) as usize].into(),
         Item::InvertY => on_off(c.invert_y),
         Item::LockMode => if c.lockon_toggle { "Toggle" } else { "Hold" }.into(),
@@ -2148,6 +2171,7 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::Text => "Crisp redraws the game's text with a sharp font at any size. F8 also switches.".into(),
         Item::Fps => "Top left. FPS only: frames per second and frame time. Compact adds the 1% low (the slowest frames) and CPU and GPU time. Full adds where each frame's time goes, which renderer and graphics API are drawing, and how much of the picture the native renderer draws. F7 also cycles.".into(),
         Item::FpsCap => "Most frames shown a second (0 = no cap). The game itself always runs at 60; frames in between are drawn from the newest camera. With G-Sync/FreeSync, set it a few fps under the screen's refresh rate.".into(),
+        Item::AntiAliasing => "Smooths jagged edges and shimmer on characters and levels by blending each frame with the last ones (the HUD and text stay sharp). TAA works on any GPU. DLSS uses NVIDIA's AI anti-aliasing at your screen's resolution (DLAA); it needs an RTX GPU, the Vulkan API and a build with DLSS.".into(),
         Item::Parallax => "Gives floors and walls real depth: sand, stone and brick show relief that shifts with the camera (parallax occlusion mapping). Uses a texture pack's height maps, or reads them from the textures. Native renderer only; the Original effects preset turns it off.".into(),
         Item::RayTracing => "Ray-traced lighting on characters and levels, drawn over the game's own light. Shadows: characters cast real shadows. Medium adds ambient occlusion. High adds bounce light, reflections and PBR highlights. Ultra traces at full resolution. Needs a GPU with ray tracing; the game itself is unchanged.".into(),
         Item::Inbetween => "Draws frames between the game's 60 a second: characters, level and camera are moved to the moment shown, the HUD stays as the game drew it. The game itself always runs at 60, exactly as before.".into(),
