@@ -94,8 +94,8 @@ struct Gpu {
     picture_tx: Sender<(Option<wgpu::Texture>, bool)>,
     /// In-between pictures from the render thread, tagged with the count
     /// of game pictures they were drawn after (stale ones are dropped).
-    replays: Receiver<(u64, bool, Option<wgpu::Texture>)>,
-    replay_tx: Sender<(u64, bool, Option<wgpu::Texture>)>,
+    replays: Receiver<(u64, Option<std::time::Duration>, Option<wgpu::Texture>)>,
+    replay_tx: Sender<(u64, Option<std::time::Duration>, Option<wgpu::Texture>)>,
     blit: Blit,
     /// The performance overlay and frame-time graph (F7).
     perf: crate::perf_overlay::PerfOverlay,
@@ -294,6 +294,7 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
     println!("reforged: VU1 programs recognised: {}", table.len());
     if args.windowed {
         // --windowed overrides display.ini for this run.
+        display.saved_mode = Some(display.mode);
         display.mode = Mode::Windowed;
     }
     let controls = Controls::load(&dir);
@@ -1260,6 +1261,7 @@ impl Game {
     /// Carries out what a settings change needs beyond the ini files.
     fn apply_settings(&mut self, fx: Effects) {
         if fx.window {
+            self.display.saved_mode = None;
             if let Some(gpu) = &self.gpu {
                 self.display.apply(&gpu.window);
             }
@@ -1401,10 +1403,12 @@ impl Game {
         let tx = gpu.replay_tx.clone();
         match self.inbetween.want(on, gpu.rt.pending() == 0, now) {
             Some(crate::inbetween::Want::Replay(gen, alpha)) => gpu.rt.run(move |r| {
-                let _ = tx.send((gen, true, r.replay(alpha)));
+                let t = Instant::now();
+                let p = r.replay(alpha);
+                let _ = tx.send((gen, Some(t.elapsed()), p));
             }),
             Some(crate::inbetween::Want::Present(gen)) => gpu.rt.run(move |r| {
-                let _ = tx.send((gen, false, r.present_kept()));
+                let _ = tx.send((gen, None, r.present_kept()));
             }),
             None => {}
         }
@@ -1682,6 +1686,7 @@ impl ApplicationHandler for Game {
                     }
                     KeyCode::F11 if pressed && !repeat => {
                         self.display.mode = self.display.mode.next();
+                        self.display.saved_mode = None;
                         self.display.save();
                         if let Some(gpu) = &self.gpu {
                             self.display.apply(&gpu.window);

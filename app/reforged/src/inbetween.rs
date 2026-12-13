@@ -34,8 +34,6 @@ pub struct Inbetween {
     finished: bool,
     /// When the request in flight was made (None: none in flight).
     asked_at: Option<Instant>,
-    /// When a request of the frame before was made, still unanswered.
-    stale_asked: Option<Instant>,
     /// A picture of the held frame came back.
     shown: bool,
     /// An in-between frame (not the fallback) of it was shown.
@@ -94,25 +92,25 @@ impl Inbetween {
         self.held = held;
         self.finished = !held;
         // An answer still on its way belongs to the frame before.
-        self.stale_asked = self.asked_at.take();
+        self.asked_at = None;
         self.shown = false;
     }
 
     /// A request made with `gen` came back: whether to show its picture.
-    pub fn done(&mut self, gen: u64, replay: bool, now: Instant) -> bool {
-        // The cost counts late answers too (a stale one took longer than
-        // the game frame: the estimate must learn that).
-        if let (Some(at), true) = (self.asked_at.or(self.stale_asked), replay) {
-            // At most two game frames: one very late answer (a hitch, a
+    /// `took`: how long the replay ran on the render thread (`None`: the
+    /// fallback present).
+    pub fn done(&mut self, gen: u64, took: Option<Duration>, _now: Instant) -> bool {
+        let replay = took.is_some();
+        if let Some(took) = took {
+            // At most two game frames: one very slow replay (a hitch, a
             // load) must not stop in-between frames for long.
-            let took = now.saturating_duration_since(at).min(TICK * 2);
+            let took = took.min(TICK * 2);
             self.cost = Some(match self.cost {
                 Some(c) => (c * 3 + took) / 4,
                 None => took,
             });
         }
         if gen != self.gen {
-            self.stale_asked = None;
             self.stats.stale += 1;
             return false;
         }
@@ -226,13 +224,13 @@ mod tests {
         // One at a time.
         assert_eq!(b.want(true, true, t + ms(1)), None);
         // It took 6 ms.
-        assert!(b.done(b.gen, true, t + ms(6)));
+        assert!(b.done(b.gen, Some(ms(6)), t + ms(6)));
         // Not while the render thread is busy.
         assert_eq!(b.want(true, false, t + ms(6)), None);
         let a = alpha(b.want(true, true, t + ms(6)));
         // 6 + cost 6 (the first one measured) -> 12 ms.
         assert!((a - 0.72).abs() < 0.01, "{a}");
-        b.done(b.gen, true, t + ms(10));
+        b.done(b.gen, Some(ms(4)), t + ms(10));
         // No time left before the next game frame.
         assert_eq!(b.want(true, true, t + ms(13)), None);
     }
@@ -276,7 +274,7 @@ mod tests {
         let g = b.gen;
         assert!(b.want(true, true, t).is_some());
         b.real(t + ms(3), true);
-        assert!(!b.done(g, true, t + ms(5)));
+        assert!(!b.done(g, Some(ms(5)), t + ms(5)));
         assert_eq!(b.stats.stale, 1);
         assert!(b.want(true, true, t + ms(5)).is_some());
         // A late answer teaches the cost: 17 ms never fits.
@@ -285,7 +283,7 @@ mod tests {
         let g = c.gen;
         assert!(c.want(true, true, t).is_some());
         c.real(t + ms(16), true);
-        assert!(!c.done(g, true, t + ms(17)));
+        assert!(!c.done(g, Some(ms(17)), t + ms(17)));
         assert_eq!(c.want(true, true, t + ms(17)), None);
     }
 }
