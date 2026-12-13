@@ -251,6 +251,74 @@ fn read_png_rgba(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
     Ok((w, h, rgba))
 }
 
+/// Puts the alpha of the PNG `orig` (scaled to `w` x `h`, bilinear) into
+/// `rgba`. Fully opaque originals change nothing.
+fn alpha_from(orig: &Path, w: u32, h: u32, rgba: &mut [u8]) -> Result<bool, String> {
+    let (ow, oh, o) = read_png_rgba(orig)?;
+    if o.chunks_exact(4).all(|p| p[3] == 255) || ow == 0 || oh == 0 {
+        return Ok(false);
+    }
+    let a = |x: u32, y: u32| f32::from(o[((y.min(oh - 1) * ow + x.min(ow - 1)) * 4 + 3) as usize]);
+    for y in 0..h {
+        let fy = ((y as f32 + 0.5) * oh as f32 / h as f32 - 0.5).max(0.0);
+        let (y0, ty) = (fy as u32, fy.fract());
+        for x in 0..w {
+            let fx = ((x as f32 + 0.5) * ow as f32 / w as f32 - 0.5).max(0.0);
+            let (x0, tx) = (fx as u32, fx.fract());
+            let top = a(x0, y0) * (1.0 - tx) + a(x0 + 1, y0) * tx;
+            let bot = a(x0, y0 + 1) * (1.0 - tx) + a(x0 + 1, y0 + 1) * tx;
+            rgba[((y * w + x) * 4 + 3) as usize] = (top * (1.0 - ty) + bot * ty + 0.5) as u8;
+        }
+    }
+    Ok(true)
+}
+
+/// Packs enhanced before alpha was kept: give every finished texture its
+/// original's alpha again (no new upscaling). Runs once per pack.
+fn repair_alpha(originals: &[PathBuf], out: &Path, log: &mut dyn FnMut(&str)) -> Result<(), String> {
+    let mark = out.join(".alpha-fixed");
+    if mark.is_file() {
+        return Ok(());
+    }
+    let jobs: Vec<(&PathBuf, PathBuf)> = originals
+        .iter()
+        .filter_map(|p| {
+            let stem = p.file_stem()?.to_str()?;
+            let up = out.join(format!("{stem}.png"));
+            (out.join(format!("{stem}_height.png")).is_file() && up.is_file()).then_some((p, up))
+        })
+        .collect();
+    if !jobs.is_empty() {
+        let fixed = std::sync::atomic::AtomicUsize::new(0);
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let per = jobs.len().div_ceil(threads).max(1);
+        let results: Vec<Result<(), String>> = std::thread::scope(|s| {
+            let fixed = &fixed;
+            let hs: Vec<_> = jobs
+                .chunks(per)
+                .map(|part| {
+                    s.spawn(move || {
+                        part.iter().try_for_each(|(orig, up)| {
+                            let (w, h, mut rgba) = read_png_rgba(up)?;
+                            if alpha_from(orig, w, h, &mut rgba)? {
+                                write_png(up, w, h, png::ColorType::Rgba, &rgba)?;
+                                fixed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            Ok(())
+                        })
+                    })
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("a worker failed".into()))).collect()
+        });
+        for r in results {
+            r?;
+        }
+        log(&format!("see-through parts restored in {} already enhanced textures", fixed.into_inner()));
+    }
+    fs::write(&mark, b"").map_err(|e| e.to_string())
+}
+
 fn clear_dir(d: &Path) {
     let _ = fs::remove_dir_all(d);
 }
@@ -592,6 +660,7 @@ pub fn textures(dump: &Path, mods: &Path, tools: &Tools, model: Model, log: &mut
             dump.display()
         ));
     }
+    repair_alpha(&pngs, &out, log)?;
     let mut total = 0u64;
     for p in pngs {
         total += 1;
@@ -632,10 +701,10 @@ pub fn textures(dump: &Path, mods: &Path, tools: &Tools, model: Model, log: &mut
             let results: Vec<Result<(), String>> = std::thread::scope(|s| {
                 let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
                 let per = ups.len().div_ceil(threads).max(1);
-                let out = &out;
+                let (out, inp) = (&out, &inp);
                 let handles: Vec<_> = ups
                     .chunks(per)
-                    .map(|part| s.spawn(move || part.iter().try_for_each(|p| texture_maps(p, out))))
+                    .map(|part| s.spawn(move || part.iter().try_for_each(|p| texture_maps(p, inp, out))))
                     .collect();
                 handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("a worker failed".into()))).collect()
             });
@@ -651,10 +720,13 @@ pub fn textures(dump: &Path, mods: &Path, tools: &Tools, model: Model, log: &mut
     Ok(made)
 }
 
-fn texture_maps(up: &Path, out: &Path) -> Result<(), String> {
+fn texture_maps(up: &Path, originals: &Path, out: &Path) -> Result<(), String> {
     use sor_native::pbr::{derive_maps, DeriveOptions};
     let stem = up.file_stem().and_then(|s| s.to_str()).ok_or("bad name")?.to_string();
-    let (w, h, rgba) = read_png_rgba(up)?;
+    let (w, h, mut rgba) = read_png_rgba(up)?;
+    // The upscaler loses the see-through parts (leaves, tassels, plumes):
+    // take the alpha from the original, scaled up.
+    alpha_from(&originals.join(format!("{stem}.png")), w, h, &mut rgba)?;
     let m = derive_maps(w, h, &rgba, DeriveOptions::default());
     let gray = |v: &[f32]| v.iter().map(|x| (x.clamp(0.0, 1.0) * 255.0 + 0.5) as u8).collect::<Vec<u8>>();
     let normal: Vec<u8> = m
@@ -690,11 +762,26 @@ mod tests {
         write_png(&dir.join("abc.png"), w, h, png::ColorType::Rgba, &rgba).unwrap();
         let out = dir.join("out");
         fs::create_dir_all(&out).unwrap();
-        texture_maps(&dir.join("abc.png"), &out).unwrap();
+        texture_maps(&dir.join("abc.png"), &dir, &out).unwrap();
         for s in ["", "_normal", "_roughness", "_ao", "_height"] {
             assert!(out.join(format!("abc{s}.png")).is_file(), "{s}");
         }
         assert_eq!(read_png_rgba(&out.join("abc.png")).unwrap().2, rgba);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn alpha_comes_from_the_original_scaled_up() {
+        let dir = std::env::temp_dir().join(format!("sor-enhance-a-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // 2x1 original: left see-through, right solid.
+        write_png(&dir.join("o.png"), 2, 1, png::ColorType::Rgba, &[9, 9, 9, 0, 9, 9, 9, 255]).unwrap();
+        let mut up = vec![50u8; 8 * 4 * 4];
+        assert!(alpha_from(&dir.join("o.png"), 8, 4, &mut up).unwrap());
+        assert_eq!(up[3], 0);
+        assert_eq!(up[7 * 4 + 3], 255);
+        assert_eq!(up[0], 50);
         let _ = fs::remove_dir_all(&dir);
     }
 }
