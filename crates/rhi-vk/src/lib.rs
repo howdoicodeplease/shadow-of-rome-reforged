@@ -20,6 +20,7 @@ pub mod cmd;
 pub mod pipeline;
 pub mod resource;
 pub mod shader;
+pub mod swapchain;
 #[cfg(feature = "wgpu")]
 pub mod shared;
 

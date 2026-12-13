@@ -121,4 +121,7 @@ tracking) because every pass needs them. Do not delete wgpu types from
 Done so far: B5's copy helpers exist in both backends
 (`rhi_vk::cmd::copy_image` / `copy_buffer`,
 `rhi_dx12::cmd::copy_image` / `copy_buffer`). Nothing is wired to them yet.
+A1/A2's swapchains exist too: `rhi_vk::swapchain::Swapchain` (surface,
+acquire/present, resize, FIFO/Mailbox) and `rhi_dx12::swapchain::Swapchain`
+(flip model, tearing, resize). The app still uses wgpu.
 

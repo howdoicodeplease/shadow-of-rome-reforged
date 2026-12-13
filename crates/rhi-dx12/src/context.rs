@@ -48,6 +48,9 @@ pub(crate) fn wait_fence(fence: &ID3D12Fence, event: &Event, value: u64) -> Resu
 /// The adapter, device and direct queue.
 pub struct Context {
     pub adapter: Option<IDXGIAdapter1>,
+    /// The DXGI factory that made the adapter, kept for a swapchain (None
+    /// when the device is wgpu's, [`crate::shared`]).
+    pub factory: Option<IDXGIFactory6>,
     pub device: ID3D12Device,
     pub queue: ID3D12CommandQueue,
     pub info: DeviceInfo,
@@ -138,6 +141,7 @@ impl Context {
         // SAFETY: valid device and description.
         let queue: ID3D12CommandQueue = unsafe { device.CreateCommandQueue(&qd) }.ctx("CreateCommandQueue")?;
         let mut ctx = Self::wrap(device, queue, Some(adapter.clone()))?;
+        ctx.factory = Some(factory);
         if opts.validation {
             ctx.info_queue = ctx.device.cast::<ID3D12InfoQueue>().ok();
             if let Some(q) = &ctx.info_queue {
@@ -181,6 +185,7 @@ impl Context {
         unsafe { cl.Close() }.ctx("Close")?;
         Ok(Context {
             adapter,
+            factory: None,
             device,
             queue,
             info,
