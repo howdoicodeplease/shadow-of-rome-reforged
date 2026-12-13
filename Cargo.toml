@@ -37,6 +37,7 @@ members = [
     "tools/sor-modtool",
     "tools/native-diff",
     "tools/scene-test",
+    "tools/native-vk-scene",
     "tools/ps2-census",
 ]
 

@@ -108,7 +108,7 @@ impl App {
     fn tick(&mut self) -> Result<bool, String> {
         if let Some(m) = self.boot.machine() {
             let mut buttons = self.buttons;
-            if self.frame_limit.is_some() && self.frames < 240 {
+            if self.frame_limit.is_some() && self.frames < 1200 {
                 // Smoke test: press Start and Cross through the boot screens.
                 buttons |= 0x0008 | 0x4000;
             }
@@ -339,7 +339,14 @@ fn main() {    let event_loop = EventLoop::new().expect("event loop");
         let mut boot = Boot::new(
             disc,
             None,
-            sor_machine::BootOptions { pc_boot: None, audio: None, ..Default::default() },
+            sor_machine::BootOptions {
+                // The same PC boot as the normal game: skip the PS2 language
+                // and memory-card screens and use a save folder.
+                pc_boot: Some(Default::default()),
+                save_dir: Some(std::env::current_dir().unwrap_or_default().join("saves")),
+                audio: None,
+                ..Default::default()
+            },
         )?;
         let table = sor_vu1::ProgramTable::from_ram(&boot.machine().ok_or("no machine")?.ram.main);
         let fe = sor_gfx::Pipeline::new(table, true);

@@ -1,0 +1,23 @@
+[package]
+name = "native-vk-scene"
+description = "Renders a .sorsnap through the native Vulkan renderer, headless, for picture parity checks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+sor-machine = { path = "../../crates/sor-machine" }
+sor-gfx = { path = "../../crates/sor-gfx" }
+sor-vu1 = { path = "../../crates/sor-vu1" }
+sor-render = { path = "../../crates/sor-render" }
+sor-install = { path = "../../crates/sor-install" }
+sor-platform = { path = "../../crates/sor-platform" }
+sor-gs = { path = "../../crates/sor-gs" }
+rhi-vk = { path = "../../crates/rhi-vk" }
+png = "0.18"
+flate2 = "1"
+
+[lints]
+workspace = true

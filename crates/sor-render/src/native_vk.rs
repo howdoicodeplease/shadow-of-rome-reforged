@@ -334,6 +334,26 @@ impl GsFrame {
         let lowest = d.vertices.iter().fold(0.0f32, |m, v| m.max(v.y));
         let lines = (st.scissor.y1() + 1).min(lowest.ceil().max(0.0) as u32 + 2);
         let key = self.targets.ensure_target(fbp, st.frame.fbw(), st.frame.psm(), lines);
+        if std::env::var_os("SOR_NATIVE_VK_TRACE").is_some() && d.path == 1 && self.draws < 10 {
+            let xs = d.vertices.iter().map(|v| v.x).fold((f32::MAX, f32::MIN), |(a, b), x| (a.min(x), b.max(x)));
+            let ys = d.vertices.iter().map(|v| v.y).fold((f32::MAX, f32::MIN), |(a, b), y| (a.min(y), b.max(y)));
+            let zs = d.vertices.iter().map(|v| v.z).fold((u32::MAX, u32::MIN), |(a, b), z| (a.min(z), b.max(z)));
+            eprintln!(
+                "3d draw {}: key {key:#x} tme {} fst {} sc {} {} {} {} verts {} x {:?} y {:?} z {:?} zpsm {}",
+                self.draws,
+                st.tme,
+                st.fst,
+                st.scissor.x0(),
+                st.scissor.y0(),
+                st.scissor.x1(),
+                st.scissor.y1(),
+                d.vertices.len(),
+                xs,
+                ys,
+                zs,
+                st.zbuf.psm()
+            );
+        }
         if std::env::var_os("SOR_NATIVE_VK_TRACE").is_some() && key == 0x80038 && self.draws < 100_000 {
             eprintln!(
                 "draw to display {}: tme {} sc {} {} {} {}",
@@ -365,7 +385,6 @@ impl GsFrame {
         let dummy = self.targets.dummy_view();
         let mut source = None;
         let mut tex_view = dummy;
-        let (mut tex_w, mut tex_h) = (1u32, 1u32);
         if st.tme {
             let t0 = st.tex0;
             let page = t0.tbp0().checked_div(32).unwrap_or(u32::MAX);
@@ -379,15 +398,12 @@ impl GsFrame {
                 source = Some(src);
             } else if let Some(t) = d.texture.as_ref().map(|t| t.get(mem)) {
                 self.targets.texture(t.id, t.width, t.height, &t.texels);
-                let x = self.targets.sampled(t.id).expect("just uploaded");
-                tex_view = x.image.view;
-                tex_w = t.width;
-                tex_h = t.height;
+                tex_view = self.targets.sampled(t.id).expect("just uploaded").image.view;
             }
         }
         let mut u = Uniforms { sc: [1.0, 1.0, 0.0, 0.0], ..Default::default() };
         if st.tme {
-            u.tex = [tex_w as f32, tex_h as f32, 1.0, 0.0];
+            u.tex = [st.tex0.width() as f32, st.tex0.height() as f32, 1.0, 0.0];
             let ta = st.texa;
             u.texa = [ta.ta0() as f32, ta.ta1() as f32, ta.aem() as u32 as f32, 0.0];
             if let Some(src) = source {
@@ -491,9 +507,11 @@ impl GsFrame {
         let mut passes = Vec::with_capacity(passes_in.len());
         for (key, depth, draws) in passes_in.drain(..) {
             let t = self.targets.target_mut(key);
+            let clear_color = t.fresh;
             let from = if t.fresh { Use::UNDEFINED } else { Use::COLOR_TARGET };
             cmd::transition(&ctx, cb, &t.image, from, Use::COLOR_TARGET);
             t.fresh = false;
+            let clear_depth = depth.is_some_and(|z| self.targets.depth(z).fresh);
             if let Some(z) = depth {
                 let d = self.targets.depth_mut(z);
                 let from = if d.fresh { Use::UNDEFINED } else { Use::DEPTH_TARGET };
@@ -540,7 +558,7 @@ impl GsFrame {
             let color = t.image.view;
             let size = [t.image.extent.width, t.image.extent.height];
             let depth = depth.map(|z| self.targets.depth(z).image.view);
-            passes.push(sor_native_rhi::vk::gs::GsPassVk { color, size, depth, draws: out });
+            passes.push(sor_native_rhi::vk::gs::GsPassVk { color, size, depth, clear_depth, clear_color, draws: out });
         }
         let batch = sor_native_rhi::vk::gs::GsBatchVk {
             id: self.batch_id,
@@ -749,6 +767,33 @@ impl NativeRenderer {
         let main = if regs.en(0) { 0 } else if regs.en(1) { 1 } else { return None };
         let c = regs.circuit(main);
         self.read_target(tkey(c.fbp, c.fbw))
+    }
+
+    /// Reads just the display circuit's rectangle (the picture, not the
+    /// whole frame-buffer target), which is what a screenshot should hold.
+    pub fn read_display_rect(&mut self, regs: &sor_gs::regs::PrivRegs) -> Option<(u32, u32, Vec<u8>)> {
+        let main = if regs.en(0) { 0 } else if regs.en(1) { 1 } else { return None };
+        let c = regs.circuit(main);
+        let key = tkey(c.fbp, c.fbw);
+        if !self.gs.targets.has(key) {
+            return None;
+        }
+        let [sx, sy] = self.gs.targets.scale;
+        let (fw, fh, px) = self.read_target(key)?;
+        let x0 = ((c.dbx as f32 * sx).floor() as u32).min(fw);
+        let y0 = ((c.dby as f32 * sy).floor() as u32).min(fh);
+        let x1 = (((c.dbx + c.width) as f32 * sx).ceil() as u32).min(fw);
+        let y1 = (((c.dby + c.height) as f32 * sy).ceil() as u32).min(fh);
+        let (w, h) = (x1.saturating_sub(x0), y1.saturating_sub(y0));
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let mut out = Vec::with_capacity((w * h * 4) as usize);
+        for y in y0..y1 {
+            let at = ((y * fw + x0) * 4) as usize;
+            out.extend_from_slice(&px[at..at + (w * 4) as usize]);
+        }
+        Some((w, h, out))
     }
 
     /// Reads one target as RGBA8.

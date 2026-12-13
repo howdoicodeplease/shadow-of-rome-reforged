@@ -182,6 +182,8 @@ struct Pass {
     color: vk::ImageView,
     depth: Option<vk::ImageView>,
     size: [u32; 2],
+    clear_depth: bool,
+    clear_color: bool,
     draws: Vec<Draw>,
 }
 
@@ -203,6 +205,10 @@ pub struct GsPassVk {
     pub color: vk::ImageView,
     pub size: [u32; 2],
     pub depth: Option<vk::ImageView>,
+    /// Clear the depth buffer before the pass (a newly made one).
+    pub clear_depth: bool,
+    /// Clear the colour target before the pass (a newly made one).
+    pub clear_color: bool,
     pub draws: Vec<GsDrawVk>,
 }
 
@@ -286,7 +292,7 @@ impl VkNative {
                     constant: d.blend_constant,
                 });
             }
-            passes.push(Pass { color, depth, size: gp.size, draws });
+            passes.push(Pass { color, depth, size: gp.size, clear_depth: false, clear_color: false, draws });
         }
         let (uset, ub, vb) = match self.gs_data {
             Some((id, slot, set, ub, vb)) if id == batch.id && slot == self.cur => (set, ub, vb),
@@ -467,7 +473,7 @@ impl VkNative {
                     constant: d.blend_constant,
                 });
             }
-            passes.push(Pass { color: gp.color, depth: gp.depth, size: gp.size, draws });
+            passes.push(Pass { color: gp.color, depth: gp.depth, size: gp.size, clear_depth: gp.clear_depth, clear_color: gp.clear_color, draws });
         }
         let (uset, ub, vb) = match self.gs_data {
             Some((id, slot, set, ub, vb)) if id == batch.id && slot == self.cur => (set, ub, vb),
@@ -537,13 +543,15 @@ impl VkNative {
                 let color = [vk::RenderingAttachmentInfo::default()
                     .image_view(pass.color)
                     .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                    .load_op(vk::AttachmentLoadOp::LOAD)
+                    .load_op(if pass.clear_color { vk::AttachmentLoadOp::CLEAR } else { vk::AttachmentLoadOp::LOAD })
+                    .clear_value(vk::ClearValue { color: vk::ClearColorValue { float32: [0.0; 4] } })
                     .store_op(vk::AttachmentStoreOp::STORE)];
                 let depth = pass.depth.map(|v| {
                     vk::RenderingAttachmentInfo::default()
                         .image_view(v)
                         .image_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
-                        .load_op(vk::AttachmentLoadOp::LOAD)
+                        .load_op(if pass.clear_depth { vk::AttachmentLoadOp::CLEAR } else { vk::AttachmentLoadOp::LOAD })
+                        .clear_value(vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: 0.0, stencil: 0 } })
                         .store_op(vk::AttachmentStoreOp::STORE)
                 });
                 let [w, h] = pass.size;
