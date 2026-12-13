@@ -31,12 +31,16 @@ struct Voice {
     t: f32,
     ph: f32,
     ph2: f32,
+    /// Smoothed noise (for `Cue::soft`).
+    lp: f32,
+    /// A crackle click's remaining strength.
+    click: f32,
 }
 
 impl Synth {
     pub fn play(&mut self, c: Cue) {
         if self.voices.len() < 12 {
-            self.voices.push(Voice { cue: c, t: 0.0, ph: 0.0, ph2: 0.0 });
+            self.voices.push(Voice { cue: c, t: 0.0, ph: 0.0, ph2: 0.0, lp: 0.0, click: 0.0 });
         }
     }
 
@@ -67,16 +71,28 @@ impl Synth {
         let mut i = 0;
         while i < self.voices.len() {
             let n = self.noise();
+            let roll = self.noise();
             let v = &mut self.voices[i];
             let c = v.cue;
             if v.t >= c.len {
                 self.voices.swap_remove(i);
                 continue;
             }
-            // Sharp attack, exponential fall.
-            let env = (v.t / 0.004).min(1.0) * (-5.0 * v.t / c.len).exp();
-            v.ph = (v.ph + c.freq * dt).fract();
-            let mut s = (v.ph * tau).sin() * (1.0 - c.grit) + n * c.grit;
+            // Attack, then an exponential fall.
+            let env = (v.t / c.attack.max(0.0005)).min(1.0) * (-5.0 * v.t / c.len).exp();
+            // Pitch glides from freq to freq * sweep over the cue.
+            let f = c.freq * (1.0 + (c.sweep - 1.0) * (v.t / c.len).min(1.0));
+            v.ph = (v.ph + f * dt).fract();
+            // Soft noise: one-pole low-pass, made up in level.
+            let k = 1.0 - c.soft.clamp(0.0, 0.98);
+            v.lp += (n - v.lp) * k;
+            let n = v.lp / k.sqrt();
+            // Crackle: random sharp clicks that die in a couple of ms.
+            if c.crackle > 0.0 && (roll * 0.5 + 0.5) < c.crackle * dt {
+                v.click = 1.0;
+            }
+            v.click *= 0.985;
+            let mut s = (v.ph * tau).sin() * (1.0 - c.grit) + n * c.grit + v.click * if v.lp >= 0.0 { 1.0 } else { -1.0 };
             if c.ring > 0.0 {
                 v.ph2 = (v.ph2 + c.ring * dt).fract();
                 s = s * 0.7 + (v.ph2 * tau).sin() * 0.3;
@@ -196,7 +212,7 @@ mod tests {
     #[test]
     fn cues_pan_and_end() {
         let mut s = Synth::default();
-        s.play(Cue { freq: 100.0, amp: 1.0, len: 0.05, pan: 1.0, grit: 0.0, ring: 0.0 });
+        s.play(Cue { freq: 100.0, amp: 1.0, len: 0.05, pan: 1.0, ..Cue::BASE });
         let (mut l, mut r) = (0.0f32, 0.0f32);
         for _ in 0..2500 {
             let (a, b) = s.next(48_000.0);

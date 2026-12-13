@@ -65,6 +65,9 @@ fn main() {
     // Debug tools (sor_machine::debug): installed, a start, warps, god mode,
     // and how often to print where the game is.
     let mut dbg_hook = false;
+    // Haptics: install the read-only hook and print its events.
+    let mut haptics = false;
+    let mut catalog = false;
     let mut dbg_start: Option<sor_machine::debug::Place> = None;
     let mut dbg_warps: Vec<(u64, sor_machine::debug::Place)> = Vec::new();
     let mut dbg_god = false;
@@ -141,6 +144,8 @@ fn main() {
                 delta = Some((sc.parse().unwrap_or(1.0), from.parse().unwrap_or(0)));
             }
             "--debug-hook" => dbg_hook = true,
+            "--haptics" => haptics = true,
+            "--catalog" => catalog = true,
             "--debug-god" => dbg_god = true,
             "--debug-start" => dbg_start = Some(parse_place(&it.next().unwrap_or_default())),
             "--debug-warp" => {
@@ -198,6 +203,7 @@ fn main() {
         drop(c);
         h
     });
+    let hap_q = if haptics { boot.machine().map(sor_machine::haptics::install) } else { None };
     let t0 = std::time::Instant::now();
     let mut packets = 0usize;
     let mut packet_bytes = 0usize;
@@ -258,6 +264,19 @@ fn main() {
             MAX.fetch_max(us, Relaxed);
             if (f + 1) % 100 == 0 {
                 eprintln!("FRAMETIME f{f}: avg {:.2} ms max {:.2} ms", SUM.swap(0, Relaxed) as f64 / 100_000.0, MAX.swap(0, Relaxed) as f64 / 1000.0);
+            }
+        }
+        if catalog && f == 1100 {
+            if let Some(m) = boot.machine() {
+                let (areas, _) = sor_machine::debug::catalog(m);
+                for a in &areas {
+                    println!("AREA {:03x} sections {}", a.area, a.sections.len());
+                }
+            }
+        }
+        if let Some(q) = &hap_q {
+            for e in std::mem::take(&mut *q.lock().expect("haptics")) {
+                println!("HAPTICS f{f}: {:?} size {} weapon class {} id {}", e.kind, e.size, e.weapon.class, e.weapon.id);
             }
         }
         if let Some(h) = &dbg {

@@ -180,6 +180,17 @@ impl PadOptions {
                 }
                 ("haptics", "impulse_triggers") => self.haptics.impulse_triggers = on,
                 ("haptics", "hd_haptics") => self.haptics.hd_haptics = on,
+                ("haptics", "footsteps") => self.haptics.footsteps = on,
+                ("haptics", "footstep_strength") => {
+                    self.haptics.footstep_strength = num(0.0, 1.0).unwrap_or(self.haptics.footstep_strength)
+                }
+                ("haptics", "footstep_surfaces") => {
+                    for (i, k) in v.split(',').enumerate().take(16) {
+                        if let Some(sf) = haptics::Surface::from_key(k) {
+                            self.haptics.surfaces[i] = sf;
+                        }
+                    }
+                }
                 ("haptics", "lightbar") => {
                     self.haptics.lightbar =
                         Lightbar::ALL.into_iter().find(|l| l.key().eq_ignore_ascii_case(v)).unwrap_or(self.haptics.lightbar)
@@ -240,6 +251,15 @@ impl PadOptions {
              impulse_triggers = {}\n\
              # DualSense on USB: textured haptics through the voice coils.\n\
              hd_haptics = {}\n\
+             # Feel your footsteps, textured by the ground (sand, stone, grass,\n\
+             # water, wood): voice coils on a USB DualSense, a light rumble on\n\
+             # other pads. Strength 0..1.\n\
+             footsteps = {}\n\
+             footstep_strength = {}\n\
+             # How each of the game's ground ids 0-15 feels: stone | sand | dirt |\n\
+             # gravel | grass | wood | water | metal. (The log names each id the\n\
+             # first time you step on it: \"haptics: ground id N\".)\n\
+             footstep_surfaces = {}\n\
              # DualSense / DualShock 4 lightbar: off | gold | health.\n\
              lightbar = {}\n\n\
              [gyro]\n\
@@ -267,6 +287,9 @@ impl PadOptions {
             r2(h.trigger_strength),
             h.impulse_triggers,
             h.hd_haptics,
+            h.footsteps,
+            r2(h.footstep_strength),
+            h.surfaces.iter().map(|s| s.key()).collect::<Vec<_>>().join(","),
             h.lightbar.key(),
             self.gyro_mode.key(),
             r2(g.sens),
@@ -352,6 +375,8 @@ pub enum Id {
     TriggerStrength,
     Impulse,
     Hd,
+    Footsteps,
+    FootstepStrength,
     LightbarRow,
     HGyro,
     GyroModeRow,
@@ -415,10 +440,12 @@ pub const ROWS: &[Row] = &[
     Row { id: Id::Mash, label: "Hold to mash (assist)", help: "Holding a face button repeats it. Changes the game's timing.", kind: Kind::Toggle },
     Row { id: Id::HHaptics, label: "Vibration and haptics", help: "", kind: Kind::Header },
     Row { id: Id::Rumble, label: "Vibration strength", help: "The game's own rumble. 100% is as the game asks.", kind: pct(0.0, 2.0) },
-    Row { id: Id::Adaptive, label: "Adaptive triggers", help: "DualSense: resistance on the triggers by what they do (weapon, guard, lock-on) and a kick-back when a hit lands.", kind: Kind::Toggle },
+    Row { id: Id::Adaptive, label: "Adaptive triggers", help: "DualSense: resistance on the triggers by what they do (weapon, guard, lock-on), heavier for heavier weapons, and the attack trigger pushes back against your finger when a hit lands.", kind: Kind::Toggle },
     Row { id: Id::TriggerStrength, label: "Trigger effect strength", help: "How strong the adaptive and impulse trigger effects are.", kind: pct(0.0, 1.0) },
     Row { id: Id::Impulse, label: "Impulse triggers", help: "Xbox One and Series controllers: the triggers kick when you hit or block.", kind: Kind::Toggle },
     Row { id: Id::Hd, label: "HD haptics", help: "DualSense on a USB cable: textured haptics per weapon and hit instead of plain rumble.", kind: Kind::Toggle },
+    Row { id: Id::Footsteps, label: "Footstep haptics", help: "Feel every step, different on sand, stone, grass and leaves, water and wood. Best on a DualSense over USB; other controllers get a light tap.", kind: Kind::Toggle },
+    Row { id: Id::FootstepStrength, label: "Footstep strength", help: "How strong the footsteps feel.", kind: pct(0.0, 1.0) },
     Row { id: Id::LightbarRow, label: "Lightbar", help: "DualSense and DualShock 4 lightbar colour.", kind: Kind::Choice(LIGHTBARS) },
     Row { id: Id::HGyro, label: "Gyro aim", help: "", kind: Kind::Header },
     Row { id: Id::GyroModeRow, label: "Gyro aim", help: "Turn the camera by turning the controller (DualSense and DualShock 4).", kind: Kind::Choice(GYRO_MODES) },
@@ -473,6 +500,8 @@ impl PadOptions {
             Id::TriggerStrength => self.haptics.trigger_strength,
             Id::Impulse => b(self.haptics.impulse_triggers),
             Id::Hd => b(self.haptics.hd_haptics),
+            Id::Footsteps => b(self.haptics.footsteps),
+            Id::FootstepStrength => self.haptics.footstep_strength,
             Id::LightbarRow => Lightbar::ALL.iter().position(|&l| l == self.haptics.lightbar).unwrap_or(0) as f32,
             Id::GyroModeRow => GyroMode::ALL.iter().position(|&m| m == self.gyro_mode).unwrap_or(0) as f32,
             Id::GyroSens => self.gyro.sens,
@@ -537,6 +566,8 @@ impl PadOptions {
             Id::TriggerStrength => self.haptics.trigger_strength = v,
             Id::Impulse => self.haptics.impulse_triggers = on,
             Id::Hd => self.haptics.hd_haptics = on,
+            Id::Footsteps => self.haptics.footsteps = on,
+            Id::FootstepStrength => self.haptics.footstep_strength = v,
             Id::LightbarRow => self.haptics.lightbar = Lightbar::ALL[i],
             Id::GyroModeRow => self.gyro_mode = GyroMode::ALL[i],
             Id::GyroSens => self.gyro.sens = v,
@@ -581,6 +612,7 @@ impl PadOptions {
         let gyro_off = self.gyro_mode == GyroMode::Off;
         match id {
             Id::TriggerStrength => !self.haptics.adaptive_triggers && !self.haptics.impulse_triggers,
+            Id::FootstepStrength => !self.haptics.footsteps,
             Id::GyroSens | Id::GyroVertical | Id::GyroInvertX | Id::GyroInvertY | Id::GyroSpace | Id::GyroSmooth => gyro_off,
             _ => false,
         }
@@ -610,6 +642,9 @@ mod tests {
         o.pressure = true;
         o.haptics.lightbar = Lightbar::Gold;
         o.haptics.rumble = 1.5;
+        o.haptics.footsteps = false;
+        o.haptics.footstep_strength = 0.35;
+        o.haptics.surfaces[7] = haptics::Surface::Wood;
         o.gyro_mode = GyroMode::Touch;
         o.gyro.space = Space::Local;
         o.gyro.invert_y = true;

@@ -16,6 +16,14 @@
 //! | 4 | spear spit, thrusts, maul, `em22` dash | a piercing / crushing hit on the player |
 //! | 5 | gates, falling weapons, `om00`/`om03`/`om04`/`om06` | the world: gates, falls, impacts |
 //!
+//! Footsteps come from the motion sound sequence: when a foot lands,
+//! `classCHARACTER::snd_seq_call_main` (0x1b4650, `(this, seq)`) asks the
+//! sound attribute map under the foot (`Get_sndatr_id` 0x3ac2d0) what the
+//! ground is and passes that id to `Set_foot_efc` (0x1ce450, `(pos,
+//! sndatr_id, efc_type)`) for the dust puff. The hook notes when the
+//! character in `snd_seq_call_main` is the player and reports each
+//! `Set_foot_efc` inside it as a [`Kind::Footstep`] with the ground id.
+//!
 //! [`HapticsHook`] only reads: it never writes guest memory, never answers
 //! a call and never changes arguments, so the game runs exactly as without
 //! it. Besides the call itself it reads the player's weapon (the pointer at
@@ -29,6 +37,10 @@ use crate::hooks::{Call, CallHook, HookCx};
 
 /// `classVIBRATION::set_common_vib`.
 pub const SET_COMMON_VIB: u32 = 0x1d9650;
+/// `classCHARACTER::snd_seq_call_main(this, seq)`.
+pub const SND_SEQ_CALL_MAIN: u32 = 0x1b4650;
+/// `Set_foot_efc(pos, sndatr_id, efc_type)`.
+pub const SET_FOOT_EFC: u32 = 0x1ce450;
 /// The player (`classPLAYER *`).
 const PLAYER_PTR: u32 = 0x4e6e60;
 /// `classPLAYER::mpWeapon[2]` (right hand, left hand).
@@ -40,6 +52,13 @@ const PL_WEP_CLASS: u32 = 0x4e3;
 const PL_ATTACK_MODE: u32 = 0x63c;
 /// `classWORK_CORE::mRes_id`.
 const RES_ID: u32 = 9;
+/// `classWEAPON::mId`: the row of the weapon table.
+const WEP_ID: u32 = 2;
+/// The weapon table (`WEP_DATA_TBL`, 0x28 a row) and its `mPower` (i16):
+/// 100 for light blades up to 400 for the heaviest, so it stands in for
+/// weight on the triggers.
+const WEP_TBL: u32 = 0x451fc0;
+const WEP_POWER: u32 = 2;
 
 /// What a vibration call was about (its `vib_type`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +75,10 @@ pub enum Kind {
     World,
     /// Any other type.
     Other(u8),
+    /// The player's foot landed on ground with this sound attribute id
+    /// (`SNDATR_INFO::mId`, 255 = none); `size` is the game's foot effect
+    /// type (0 walk, 1-3 by the player's status).
+    Footstep(u8),
 }
 
 impl Kind {
@@ -93,6 +116,8 @@ pub struct Weapon {
     pub id: u8,
     /// The left hand did it (for left / right haptics).
     pub left: bool,
+    /// The weapon's power from the game's weapon table (0 when none).
+    pub power: u16,
 }
 
 /// Events the game raised, waiting for the host.
@@ -101,11 +126,21 @@ pub type Queue = Arc<Mutex<Vec<Event>>>;
 /// The read-only hook (see the module docs).
 pub struct HapticsHook {
     queue: Queue,
+    /// For each `snd_seq_call_main` running: is it the player's?
+    seq_stack: Vec<bool>,
 }
 
 impl HapticsHook {
     pub fn new(queue: Queue) -> Self {
-        Self { queue }
+        Self { queue, seq_stack: Vec::new() }
+    }
+
+    fn push(&self, ev: Event) {
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        // The host takes them every frame; cap the queue if it does not.
+        if q.len() < 64 {
+            q.push(ev);
+        }
     }
 }
 
@@ -121,13 +156,20 @@ pub fn install(m: &mut crate::Machine) -> Queue {
 pub fn weapon(g: &mut dyn sor_sim::guest::Guest) -> Weapon {
     let pl = g.read_u32(PLAYER_PTR);
     if pl == 0 || pl >= 0x0200_0000 {
-        return Weapon { bare: true, class: 255, id: 255, left: false };
+        return Weapon { bare: true, class: 255, id: 255, left: false, power: 0 };
     }
     let mode = g.read_u8(pl + PL_ATTACK_MODE);
     let left = mode == 2;
     let wep = g.read_u32(pl + PL_WEAPON + if left { 4 } else { 0 });
     let valid = wep != 0 && wep < 0x0200_0000;
+    let power = if valid {
+        let row = g.read_u8(wep + WEP_ID) as u32;
+        if row < 64 { (g.read_u16(WEP_TBL + row * 0x28 + WEP_POWER) as i16).max(0) as u16 } else { 0 }
+    } else {
+        0
+    };
     Weapon {
+        power,
         bare: mode == 0 || !valid,
         class: g.read_u8(pl + PL_WEP_CLASS),
         id: if valid { g.read_u8(wep + RES_ID) } else { 255 },
@@ -160,11 +202,34 @@ impl CallHook for HapticsHook {
     }
 
     fn addrs(&self) -> Vec<u32> {
-        vec![SET_COMMON_VIB]
+        vec![SET_COMMON_VIB, SND_SEQ_CALL_MAIN, SET_FOOT_EFC]
+    }
+
+    fn after(&mut self, _cx: &mut HookCx<'_>, call: &mut Call) {
+        if call.addr == SND_SEQ_CALL_MAIN {
+            self.seq_stack.pop();
+        }
     }
 
     fn before(&mut self, cx: &mut HookCx<'_>, call: &mut Call) {
         let arg = |i: usize| call.int.get(i).copied().unwrap_or(0);
+        if call.addr == SND_SEQ_CALL_MAIN {
+            let pl = cx.guest().read_u32(PLAYER_PTR);
+            // Never let a lost `after` grow this without end.
+            if self.seq_stack.len() > 8 {
+                self.seq_stack.clear();
+            }
+            self.seq_stack.push(pl != 0 && arg(0) as u32 == pl);
+            return;
+        }
+        if call.addr == SET_FOOT_EFC {
+            if self.seq_stack.last() == Some(&true) {
+                let weapon = weapon(cx.guest());
+                let ev = Event { pad: 0, kind: Kind::Footstep(arg(1) as u8), size: (arg(2) as u8).min(7), weapon };
+                self.push(ev);
+            }
+            return;
+        }
         let (pad, ty, size) = (arg(1) as u8, arg(2) as u8, arg(3) as u8 as i8);
         // The game ignores these too (it returns -1 without rumbling).
         if ty > 6 || size < 0 {
@@ -172,11 +237,7 @@ impl CallHook for HapticsHook {
         }
         let weapon = weapon(cx.guest());
         let ev = Event { pad, kind: Kind::from_type(ty), size: (size as u8).min(7), weapon };
-        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-        // The host takes them every frame; cap the queue if it does not.
-        if q.len() < 64 {
-            q.push(ev);
-        }
+        self.push(ev);
     }
 }
 

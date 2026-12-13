@@ -555,7 +555,7 @@ impl Gamepads {
     /// One tick of rumble and haptics for the active pad. `paused`: a
     /// menu or the pause screen is up (trigger effects let go).
     pub fn haptics(&mut self, mixer: &mut Mixer, paused: bool) {
-        let f = mixer.frame(&self.opts.haptics, &self.map, paused);
+        let mut f = mixer.frame(&self.opts.haptics, &self.map, paused);
         let cues = mixer.take_cues();
         let sony = self.sony_pad();
         if let Some(sp) = &self.sony {
@@ -583,9 +583,15 @@ impl Gamepads {
                 hd.play(c);
             }
         }
+        // Footsteps on pads without voice coils: a light tap on the motors.
+        let coils = self.hd.is_some() && self.opts.haptics.hd_haptics;
+        if !coils && f.step > 0.0 {
+            f.weak = f.weak.max(f.step);
+            f.strong = f.strong.max(f.step * 0.5);
+        }
         let kind = self.kind();
         if let (Some(p), Some(sp)) = (&sony, &self.sony) {
-            sp.set_output(p.id, sony_output(&f, p.model.is_dualsense(), self.hd.is_some()));
+            sp.set_output(p.id, sony_output(&f, p.model.is_dualsense(), coils));
             self.xbox.set(0.0, 0.0, 0.0, 0.0);
             self.ff_set(0.0, 0.0);
             return;
