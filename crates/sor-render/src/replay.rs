@@ -173,7 +173,10 @@ impl Renderer {
         let main = if regs.en(0) { 0 } else { 1 };
         let shown = regs.circuit(main).fbp;
         let expanded = self.expand_native_ui(&cmds);
-        let copy = expanded.as_deref().unwrap_or(&cmds).iter().enumerate().find_map(|(i, c)| match c {
+        // No in-between frames of a movie: nothing in it moves between
+        // ticks, and drawing it again re-uploads its picture.
+        let movie = self.movie.is_some();
+        let copy = if movie { None } else { expanded.as_deref().unwrap_or(&cmds).iter().enumerate().find_map(|(i, c)| match c {
             Command::Draw(d) if d.state.frame.fbp() == shown => {
                 crate::ui_layer::copy_source(d).map(|src| (i, src))
             }
@@ -188,7 +191,7 @@ impl Renderer {
                 }
             }
             _ => None,
-        });
+        }) };
         if std::env::var_os("SOR_REPLAY_DEBUG").is_some() {
             let list = expanded.as_deref().unwrap_or(&cmds);
             eprintln!("keep_frame: shown fbp {shown:#x}, {} cmds ({} expanded), copy {copy:?}", cmds.len(), list.len());

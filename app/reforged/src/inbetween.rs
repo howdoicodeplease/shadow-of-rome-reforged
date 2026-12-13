@@ -103,7 +103,9 @@ impl Inbetween {
         // The cost counts late answers too (a stale one took longer than
         // the game frame: the estimate must learn that).
         if let (Some(at), true) = (self.asked_at.or(self.stale_asked), replay) {
-            let took = now.saturating_duration_since(at);
+            // At most two game frames: one very late answer (a hitch, a
+            // load) must not stop in-between frames for long.
+            let took = now.saturating_duration_since(at).min(TICK * 2);
             self.cost = Some(match self.cost {
                 Some(c) => (c * 3 + took) / 4,
                 None => took,
