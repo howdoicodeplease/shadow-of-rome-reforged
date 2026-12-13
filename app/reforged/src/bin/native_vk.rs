@@ -264,7 +264,9 @@ impl ApplicationHandler for App {
                 .with_title("Shadow of Rome: native Vulkan test")
                 .with_position(winit::dpi::PhysicalPosition::new(-10000, -10000))
         } else {
-            Window::default_attributes().with_title("Shadow of Rome: native Vulkan test")
+            Window::default_attributes()
+                .with_title("Shadow of Rome: native Vulkan test")
+                .with_inner_size(winit::dpi::LogicalSize::new(1280.0, 720.0))
         };
         match el.create_window(attrs) {
             Ok(w) => {
