@@ -315,7 +315,10 @@ pub struct PackMap<'a> {
 /// Side of each map layer; pack maps are resampled to it.
 const MAP_SIZE: u32 = 256;
 /// Most map slots (two array layers each: normal, then roughness/metal/ao).
-const MAP_SLOTS: u32 = 120;
+/// `SOR_RT_MAP_SLOTS` lowers it (tests of slot reuse).
+fn map_slots() -> u32 {
+    std::env::var("SOR_RT_MAP_SLOTS").ok().and_then(|v| v.parse().ok()).unwrap_or(120u32).clamp(1, 120)
+}
 
 #[derive(Clone, Copy, Debug)]
 struct MapInfo {
@@ -330,6 +333,12 @@ struct MapStore {
     by_id: HashMap<u64, Option<MapInfo>>,
     /// CPU copies of every slot's two layers (re-uploaded when the array grows).
     layers: Vec<[Vec<u8>; 2]>,
+    /// Texture ids (with aliases) using each slot, and the frame it was last
+    /// drawn: when all slots are taken, the least recently drawn is reused
+    /// (its textures are looked up again if they come back).
+    owners: Vec<Vec<u64>>,
+    last_used: Vec<u64>,
+    frame: u64,
     texture: wgpu::Texture,
     bg: wgpu::BindGroup,
     cap: u32,
@@ -946,12 +955,14 @@ impl GameRt {
         if self.maps.by_id.contains_key(&id) {
             return;
         }
-        let info = self.maps.add(&self.device, &self.queue, &self.map_layout, &self.map_sampler, maps);
+        self.maps.frame = self.stats.frames + 1;
+        let Ok(info) = self.maps.add(&self.device, &self.queue, &self.map_layout, &self.map_sampler, maps) else { return };
         if info.is_some() && std::env::var_os("SOR_RENDER_STATS").is_some() {
             let kinds: Vec<&str> = maps.iter().map(|m| m.kind).collect();
             eprintln!("ray tracing: texture {id:016x} uses pack maps {}", kinds.join(", "));
         }
         self.maps.by_id.insert(id, info);
+        self.maps.own(id);
     }
 
     /// Texture `variant` (a copy the renderer made of `original`, e.g. the
@@ -959,6 +970,7 @@ impl GameRt {
     pub fn alias_texture_maps(&mut self, variant: u64, original: u64) {
         if let Some(&info) = self.maps.by_id.get(&original) {
             self.maps.by_id.insert(variant, info);
+            self.maps.own(variant);
         }
     }
 
@@ -1234,6 +1246,7 @@ impl GameRt {
             lights: lights.len() as u32,
             ..Default::default()
         };
+        self.maps.frame = st.frames;
         let debug2 = std::env::var("SOR_RT_DEBUG").as_deref() == Ok("2");
         for c in &items {
             match c {
@@ -1700,7 +1713,7 @@ fn tri_report(pos: &dyn Fn(u32) -> [f32; 3], indices: &[u32], long: f32) -> Stri
 impl MapStore {
     fn new(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, sampler: &wgpu::Sampler, cap: u32) -> Self {
         let (texture, bg) = Self::make(device, layout, sampler, cap);
-        MapStore { by_id: HashMap::new(), layers: Vec::new(), texture, bg, cap, full_warned: false }
+        MapStore { by_id: HashMap::new(), layers: Vec::new(), owners: Vec::new(), last_used: Vec::new(), frame: 0, texture, bg, cap, full_warned: false }
     }
 
     fn make(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, sampler: &wgpu::Sampler, cap: u32) -> (wgpu::Texture, wgpu::BindGroup) {
@@ -1744,22 +1757,32 @@ impl MapStore {
         );
     }
 
-    /// Resamples `maps` into a new slot; None when there is nothing usable
-    /// (or no room).
-    fn add(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, layout: &wgpu::BindGroupLayout, sampler: &wgpu::Sampler, maps: &[PackMap]) -> Option<MapInfo> {
+    /// Resamples `maps` into a slot: Ok(None) when there is nothing usable,
+    /// Err(()) when every slot is in use this frame (try again later).
+    fn add(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, layout: &wgpu::BindGroupLayout, sampler: &wgpu::Sampler, maps: &[PackMap]) -> Result<Option<MapInfo>, ()> {
         let find = |k: &str| maps.iter().find(|m| m.kind == k && m.width > 0 && m.height > 0 && m.texels.len() >= (m.width * m.height) as usize);
         let (normal, rough, metal, ao) = (find("normal"), find("roughness"), find("metal"), find("ao"));
         let bits = normal.is_some() as u32 | (rough.is_some() as u32) << 1 | (metal.is_some() as u32) << 2 | (ao.is_some() as u32) << 3;
         if bits == 0 {
-            return None;
+            return Ok(None);
         }
-        let slot = self.layers.len() as u32;
-        if slot >= MAP_SLOTS {
-            if !self.full_warned {
-                eprintln!("ray tracing: more than {MAP_SLOTS} textures with pack maps; the rest use their colour only");
-                self.full_warned = true;
+        let mut slot = self.layers.len() as u32;
+        let max = map_slots();
+        let reuse = slot >= max;
+        if reuse {
+            // The least recently drawn slot, if not drawn this frame.
+            let (k, &last) = self.last_used.iter().enumerate().min_by_key(|(_, &f)| f).expect("slots exist");
+            if last >= self.frame {
+                if !self.full_warned {
+                    eprintln!("ray tracing: more than {max} textures with pack maps in one frame; the rest use their colour only");
+                    self.full_warned = true;
+                }
+                return Err(());
             }
-            return None;
+            slot = k as u32;
+            for id in std::mem::take(&mut self.owners[k]) {
+                self.by_id.remove(&id);
+            }
         }
         let n = (MAP_SIZE * MAP_SIZE) as usize;
         // Red channel at a resampled texel (nearest; maps are smooth).
@@ -1782,8 +1805,8 @@ impl MapStore {
             ms += me as u64;
             b[i * 4..i * 4 + 4].copy_from_slice(&[r, me, o, 255]);
         }
-        if slot >= self.cap {
-            let cap = (self.cap * 2).max(8).min(MAP_SLOTS);
+        if !reuse && slot >= self.cap {
+            let cap = (self.cap * 2).max(8).min(max);
             let (t, bg) = Self::make(device, layout, sampler, cap);
             self.texture = t;
             self.bg = bg;
@@ -1795,14 +1818,34 @@ impl MapStore {
         }
         self.upload(queue, slot * 2, &a);
         self.upload(queue, slot * 2 + 1, &b);
-        self.layers.push([a, b]);
-        Some(MapInfo { slot, bits, roughness: rs as f32 / (n as f32 * 255.0), metallic: ms as f32 / (n as f32 * 255.0) })
+        if reuse {
+            self.layers[slot as usize] = [a, b];
+            self.last_used[slot as usize] = self.frame;
+        } else {
+            self.layers.push([a, b]);
+            self.owners.push(Vec::new());
+            self.last_used.push(self.frame);
+        }
+        Ok(Some(MapInfo { slot, bits, roughness: rs as f32 / (n as f32 * 255.0), metallic: ms as f32 / (n as f32 * 255.0) }))
     }
 
-    /// `PreDraw.maps` for a draw with texture `tex`.
-    fn params(&self, tex: Option<u64>) -> [f32; 4] {
+    /// Records `id` as a user of its slot (for reuse).
+    fn own(&mut self, id: u64) {
+        if let Some(Some(mi)) = self.by_id.get(&id) {
+            let owners = &mut self.owners[mi.slot as usize];
+            if !owners.contains(&id) {
+                owners.push(id);
+            }
+        }
+    }
+
+    /// `PreDraw.maps` for a draw with texture `tex` (marks its slot used).
+    fn params(&mut self, tex: Option<u64>) -> [f32; 4] {
         match tex.and_then(|t| self.by_id.get(&t).copied().flatten()) {
-            Some(mi) => [mi.slot as f32, mi.bits as f32, 0.0, 0.0],
+            Some(mi) => {
+                self.last_used[mi.slot as usize] = self.frame;
+                [mi.slot as f32, mi.bits as f32, 0.0, 0.0]
+            }
             None => [-1.0, 0.0, 0.0, 0.0],
         }
     }
