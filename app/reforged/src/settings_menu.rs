@@ -114,6 +114,8 @@ enum Item {
     VSync,
     /// Ray tracing preset (`Display::ray_tracing`).
     RayTracing,
+    /// Ray tracing style (`Display::rt_full`).
+    RayTracingStyle,
     /// Anti-aliasing off / TAA / DLSS (`Display::anti_aliasing`).
     AntiAliasing,
     /// Upscaler render resolution (`Display::upscaling`).
@@ -187,7 +189,7 @@ fn items(tab: usize) -> Vec<Item> {
     use Item::*;
     match tab {
         0 => {
-            let mut v = vec![Header("Screen"), Mode, Resolution, Aspect, HudArea, Shape2d, Fov, Cutscenes, Menus, Text, Fps, FpsGraph, FpsCap, VSync, Inbetween, Header("Ray tracing"), RayTracing, Parallax, Header("Anti-aliasing"), AntiAliasing, Upscaling, Header("World"), Bodies];
+            let mut v = vec![Header("Screen"), Mode, Resolution, Aspect, HudArea, Shape2d, Fov, Cutscenes, Menus, Text, Fps, FpsGraph, FpsCap, VSync, Inbetween, Header("Ray tracing"), RayTracing, RayTracingStyle, Parallax, Header("Anti-aliasing"), AntiAliasing, Upscaling, Header("World"), Bodies];
             v.push(Header("Effects"));
             v.push(FxPreset);
             for i in 0..sor_render::effects::Effect::ALL.len() {
@@ -671,6 +673,10 @@ impl SettingsMenu {
             Item::Inbetween => d.inbetween = !d.inbetween,
             Item::RayTracing => {
                 d.ray_tracing = cycle(d.ray_tracing.min(4) as usize, sor_render::RT_LEVELS.len()) as u8;
+                fx.rt = true;
+            }
+            Item::RayTracingStyle => {
+                d.rt_full = !d.rt_full;
                 fx.rt = true;
             }
             Item::AntiAliasing => {
@@ -2020,6 +2026,7 @@ fn save(item: Item, ctx: &mut Ctx) {
         | Item::VSync
         | Item::Inbetween
         | Item::RayTracing
+        | Item::RayTracingStyle
         | Item::AntiAliasing
         | Item::Upscaling
         | Item::Parallax
@@ -2072,6 +2079,7 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::VSync => "VSync".into(),
         Item::Inbetween => "In-between frames".into(),
         Item::RayTracing => "Ray tracing".into(),
+        Item::RayTracingStyle => "Ray tracing style".into(),
         Item::AntiAliasing => "Anti-aliasing".into(),
         Item::Upscaling => "Upscaling".into(),
         Item::Parallax => "Parallax surfaces".into(),
@@ -2165,6 +2173,7 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         Item::VSync => d.vsync.label().into(),
         Item::Inbetween => on_off(d.inbetween),
         Item::RayTracing => ["Off", "Shadows", "Medium", "High", "Ultra"][d.ray_tracing.min(4) as usize].into(),
+        Item::RayTracingStyle => if d.rt_full { "Full" } else { "Faithful" }.into(),
         Item::AntiAliasing => match d.anti_aliasing {
             sor_render::AntiAliasing::Off => "Off",
             sor_render::AntiAliasing::Taa => "TAA",
@@ -2264,6 +2273,7 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::Upscaling => "With DLSS or FSR: the resolution the 3D is drawn at before it is upscaled to your screen. Lower is faster; Native draws at full resolution (DLSS: DLAA, the sharpest). Menus always use your screen's resolution.".into(),
         Item::Bodies => "Defeated enemies stay on the ground instead of fading away, up to this many (oldest go first; cleared when you leave the area). Only the picture changes: the game still removes them, so spawns, AI and saves are exactly as before. Native renderer only; held weapons stay with the body, blood and dropped weapons are not kept yet.".into(),
         Item::Parallax => "Gives floors and walls real depth: sand, stone and brick show relief that shifts with the camera (parallax occlusion mapping). Uses a texture pack's height maps, or reads them from the textures. Native renderer only; the Original effects preset turns it off.".into(),
+        Item::RayTracingStyle => "Faithful keeps the game's own lighting look: only characters cast shadows and nothing gets darker than the original. Full lets levels and props cast shadows too, removes that floor and doubles the bounce light: more real, less like the original, and it can get dark indoors. Only matters with Ray tracing on.".into(),
         Item::RayTracing => "Ray-traced lighting on characters and levels, drawn over the game's own light. Shadows: characters cast real shadows. Medium adds ambient occlusion. High adds bounce light, reflections and PBR highlights. Ultra traces at full resolution. Needs a GPU with ray tracing; the game itself is unchanged.".into(),
         Item::Inbetween => "Draws frames between the game's 60 a second: characters, level and camera are moved to the moment shown, the HUD stays as the game drew it. The game itself always runs at 60, exactly as before.".into(),
         Item::VSync => "Off shows each frame at once (lowest delay, may tear). On waits for the screen. Fast never tears and never waits: the newest frame is shown at each refresh.".into(),

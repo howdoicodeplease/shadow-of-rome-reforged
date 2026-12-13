@@ -20,6 +20,12 @@ use sor_native::rt::RtQuality;
 
 use crate::{Batch, Command, Renderer};
 
+/// Ray tracing styles (`set_ray_tracing_style`): faithful keeps the game's
+/// look (only characters cast shadows, a brightness floor, subtle bounce
+/// light); full lets everything cast shadows, drops the floor and doubles
+/// the bounce light. `SOR_RT_STYLE` overrides.
+pub const RT_STYLES: [&str; 2] = ["faithful", "full"];
+
 /// Preset names, in `Settings::ray_tracing` order.
 pub const RT_LEVELS: [&str; 5] = ["off", "shadows", "medium", "high", "ultra"];
 
@@ -107,6 +113,12 @@ impl Renderer {
         self.rt_apply();
     }
 
+    /// Ray tracing style: false faithful, true full ([`RT_STYLES`]).
+    pub fn set_ray_tracing_style(&mut self, full: bool) {
+        self.scene.rt_full = full;
+        self.rt_apply();
+    }
+
     /// Makes the tracer (when the device can) and gives it the preset.
     pub(crate) fn rt_apply(&mut self) {
         let level = env_level().unwrap_or(self.settings.ray_tracing);
@@ -126,7 +138,13 @@ impl Renderer {
                 crate::TARGET_FORMAT,
             )));
         }
+        let full = match std::env::var("SOR_RT_STYLE").as_deref() {
+            Ok("full") => true,
+            Ok("faithful") => false,
+            _ => self.scene.rt_full,
+        };
         let rt = self.scene.rt.as_mut().expect("made above");
+        rt.set_full(full);
         rt.set_quality(quality(level));
         if !rt.enabled() {
             self.scene.rt_frame = RtFrame::default();

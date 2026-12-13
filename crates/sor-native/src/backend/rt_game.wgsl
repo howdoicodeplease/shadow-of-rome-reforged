@@ -145,7 +145,8 @@ struct Comp {
     // Level sun share, ambient occlusion strength, bounce light strength,
     // highlight strength.
     tune0: vec4<f32>,
-    // Reflection strength, metal darkening, character shadow strength, 0.
+    // Reflection strength, metal darkening, character shadow strength,
+    // brightness floor scale (0 = none, the full style).
     tune1: vec4<f32>,
 }
 
@@ -255,9 +256,12 @@ fn fs_comp(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     // Texture-pack maps (1 where a texture has none): bump shading and
     // half of the pack's ambient occlusion (the picture's colour already
     // carries some of it).
-    let bump = info.w * 2.0;
-    let pack_ao = mix(1.0, info.z, 0.5);
-    var col = base * keep * bump * pack_ao;
+    let bump = mix(1.0, info.w * 2.0, 0.6);
+    let pack_ao = mix(1.0, info.z, 0.35);
+    // Never darker than this share of the game's own shading: its colour
+    // already carries the light, so a fully blocked pixel keeps some.
+    let floor = select(0.4, 0.3, level) * c.tune1.w;
+    var col = base * max(keep * bump * pack_ao, floor);
 
     // 2. Bounce light: the traced irradiance against the flat ambient the
     // game assumed, on the ambient share.

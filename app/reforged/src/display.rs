@@ -283,6 +283,10 @@ impl Hud {
 #[derive(Debug, Clone)]
 pub struct Display {
     pub mode: Mode,
+    /// The mode display.ini holds while `--windowed` overrides it for
+    /// one run: written back instead of `mode`, so the override is not
+    /// saved. Cleared when the player picks a mode.
+    pub saved_mode: Option<Mode>,
     /// Exclusive fullscreen size; `None` is the desktop resolution.
     pub resolution: Option<(u32, u32)>,
     pub widescreen: bool,
@@ -325,6 +329,10 @@ pub struct Display {
     /// Ray tracing and PBR on the native 3D (`ray_tracing`): 0 off,
     /// 1 shadows, 2 medium, 3 high, 4 ultra (`sor_render::RT_LEVELS`).
     pub ray_tracing: u8,
+    /// Ray tracing style (`ray_tracing_style`): false faithful (keeps the
+    /// game's lighting look), true full (levels and props cast shadows, no
+    /// brightness floor, stronger bounce light).
+    pub rt_full: bool,
     /// Anti-aliasing on the 3D (`anti_aliasing`): off, TAA, or DLSS
     /// (DLAA, at the screen's resolution) where the build and GPU have it.
     pub anti_aliasing: sor_render::AntiAliasing,
@@ -500,6 +508,7 @@ impl Display {
     pub fn load(dir: &Path) -> Display {
         let mut d = Display {
             mode: Mode::Borderless,
+            saved_mode: None,
             resolution: None,
             widescreen: true,
             aspect: Aspect::Auto,
@@ -516,6 +525,7 @@ impl Display {
             vsync: VSync::Off,
             inbetween: true,
             ray_tracing: 0,
+            rt_full: false,
             anti_aliasing: sor_render::AntiAliasing::Off,
             upscaling: sor_render::UpscaleQuality::Quality,
             parallax: 0,
@@ -623,6 +633,11 @@ impl Display {
                         None => eprintln!("display.ini: unknown ray_tracing {v}"),
                     }
                 }
+                "ray_tracing_style" => match v.trim().to_ascii_lowercase().as_str() {
+                    "faithful" => self.rt_full = false,
+                    "full" => self.rt_full = true,
+                    v => eprintln!("display.ini: unknown ray_tracing_style {v}"),
+                },
                 "anti_aliasing" => match sor_render::AntiAliasing::parse(v) {
                     Some(m) => self.anti_aliasing = m,
                     None => eprintln!("display.ini: unknown anti_aliasing {v}"),
@@ -789,6 +804,9 @@ impl Display {
              # ray tracing and PBR on the 3D (needs a GPU with ray tracing): off, shadows,\n\
              # medium (+ ambient occlusion), high (+ bounce light and reflections) or ultra (full resolution)\n\
              ray_tracing = {}\n\
+             # ray tracing style: faithful (keeps the game's look) or full (levels and props cast\n\
+             # shadows, no brightness floor, stronger bounce light; can get dark indoors)\n\
+             ray_tracing_style = {}\n\
              # anti-aliasing on the 3D (the HUD and text stay sharp): off, taa, dlss or fsr\n\
              # (dlss: NVIDIA, needs a build with DLSS, an RTX GPU and Vulkan, otherwise fsr)\n\
              anti_aliasing = {}\n\
@@ -828,7 +846,7 @@ impl Display {
              {}\
              # the game's other screen effects: on (as the game drew them) or off\n\
              {}",
-            self.mode.name(),
+            self.saved_mode.unwrap_or(self.mode).name(),
             self.widescreen,
             self.aspect.name(),
             self.hud.name(),
@@ -847,6 +865,7 @@ impl Display {
             self.vsync.name(),
             if self.inbetween { "on" } else { "off" },
             sor_render::RT_LEVELS[self.ray_tracing.min(4) as usize],
+            sor_render::RT_STYLES[self.rt_full as usize],
             self.anti_aliasing.name(),
             self.upscaling.name(),
             sor_render::PARALLAX_LEVELS[self.parallax.min(3) as usize],
@@ -1056,6 +1075,7 @@ mod tests {
     fn parses_settings() {
         let mut d = Display {
             mode: Mode::Borderless,
+            saved_mode: None,
             resolution: None,
             widescreen: true,
             aspect: Aspect::Auto,
@@ -1072,6 +1092,7 @@ mod tests {
             vsync: VSync::Off,
             inbetween: true,
             ray_tracing: 0,
+            rt_full: false,
             anti_aliasing: sor_render::AntiAliasing::Off,
             upscaling: sor_render::UpscaleQuality::Quality,
             parallax: 0,

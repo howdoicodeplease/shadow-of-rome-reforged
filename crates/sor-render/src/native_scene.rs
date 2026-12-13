@@ -155,6 +155,8 @@ pub(crate) struct NativeScene {
     /// Ray tracing (`native_rt`), when the device can.
     pub(crate) rt: Option<Box<sor_native::rt::game::GameRt>>,
     pub(crate) rt_frame: crate::native_rt::RtFrame,
+    /// Ray tracing style: false faithful (the game's look kept), true full.
+    pub(crate) rt_full: bool,
     /// Parallax variants of level textures (`sor_native::parallax`), by
     /// the original's content id: the variant's id, size and texels, or
     /// None when the texture can't have one (not opaque).

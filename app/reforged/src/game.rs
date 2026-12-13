@@ -556,6 +556,7 @@ impl Game {
         let marker_ui = crate::ui::UiPass::new(&device, config.format);
         let mut renderer = Renderer::with_device(device, queue, settings);
         renderer.set_anti_aliasing(self.display.anti_aliasing);
+        renderer.set_ray_tracing_style(self.display.rt_full);
         if let Some(vk) = vk {
             renderer.set_vulkan(vk);
         }
@@ -1327,9 +1328,11 @@ impl Game {
         if fx.rt {
             if let Some(gpu) = self.gpu.as_mut() {
                 let level = self.display.ray_tracing;
+                let rt_full = self.display.rt_full;
                 let aa = self.display.anti_aliasing;
                 let parallax = self.display.parallax;
                 gpu.set(move |r| {
+                    r.set_ray_tracing_style(rt_full);
                     r.set_ray_tracing(level);
                     r.set_anti_aliasing(aa);
                     r.set_parallax(parallax);

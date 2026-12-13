@@ -72,6 +72,11 @@ pub struct Tuning {
     /// the level and each other; the level still occludes ambient light
     /// and shows in reflections.
     pub level_shadows: bool,
+    /// Rigid (unskinned) models cast shadow rays too (`propshadow=1`).
+    pub prop_shadows: bool,
+    /// Brightness floor scale: 1 keeps at least ~40% of the game's own
+    /// shading on blocked pixels, 0 lets them go black (`floor=`).
+    pub floor: f32,
     /// Experiments (`SOR_RT_TUNE`): denoise=0, maxdist=N (longest ray),
     /// opaque=1 (treat every model as opaque: no alpha-test candidates),
     /// half=0|1 (force trace resolution), lights=N (shadowed lights).
@@ -96,6 +101,8 @@ impl Default for Tuning {
             ao_radius: 60.0,
             sky_span: 8000.0,
             level_shadows: false,
+            prop_shadows: false,
+            floor: 1.0,
             denoise: None,
             max_distance: None,
             force_opaque: false,
@@ -125,6 +132,8 @@ impl Tuning {
                     "aorad" => t.ao_radius = v,
                     "sky" => t.sky_span = v,
                     "levelshadow" => t.level_shadows = v != 0.0,
+                    "propshadow" => t.prop_shadows = v != 0.0,
+                    "floor" => t.floor = v,
                     "denoise" => t.denoise = Some(v != 0.0),
                     "maxdist" => t.max_distance = Some(v),
                     "opaque" => t.force_opaque = v != 0.0,
@@ -428,6 +437,9 @@ pub struct GameRt {
     view: Option<RtView>,
     quality: RtQuality,
     pub tuning: Tuning,
+    /// The tuning before the style ([`Self::set_full`]).
+    base_tuning: Tuning,
+    full: bool,
     debug_view: u32,
     materials: MaterialTable,
     /// Material keys already handed to the scene.
@@ -796,6 +808,8 @@ impl GameRt {
             view: None,
             quality: RtQuality::Off,
             tuning: Tuning::from_env(),
+            base_tuning: Tuning::from_env(),
+            full: false,
             debug_view,
             materials: MaterialTable::new(),
             scene_materials: HashMap::new(),
@@ -877,6 +891,31 @@ impl GameRt {
         let t = self.times.as_mut()?;
         t.collect(&self.device);
         t.take()
+    }
+
+    /// Full style: levels and props cast shadows, no brightness floor,
+    /// stronger bounce light and character shadows. Off: the faithful
+    /// defaults (with `SOR_RT_TUNE`).
+    pub fn set_full(&mut self, full: bool) {
+        if full == self.full {
+            return;
+        }
+        self.full = full;
+        let b = self.base_tuning;
+        self.tuning = if full {
+            Tuning {
+                level_shadows: true,
+                prop_shadows: true,
+                floor: 0.0,
+                gi: (b.gi * 2.0).min(1.0),
+                character_shadows: 1.0,
+                sun_share: b.sun_share.max(0.75),
+                ..b
+            }
+        } else {
+            b
+        };
+        self.reset_history = true;
     }
 
     pub fn quality(&self) -> RtQuality {
@@ -1251,6 +1290,12 @@ impl GameRt {
         for c in &items {
             match c {
                 Collected::Models(set) => {
+                    // Only skinned models (characters, animals) cast shadow
+                    // rays: rigid props (gates, doors, ceilings drawn as
+                    // models) would black out characters indoors, as the
+                    // game's character light ignores them.
+                    let casts = self.tuning.prop_shadows || set.draws.iter().any(|d| d.joints.len() > 1);
+                    let model_mask = if casts { MASK_ALL } else { MASK_ALL & !MASK_SHADOW };
                     // Parts the game draws with its specular light map.
                     let shiny: Vec<MeshKey> = set
                         .draws
@@ -1307,7 +1352,7 @@ impl GameRt {
                                 },
                             );
                             self.scene.add_instance(RtInstance {
-                                mask: MASK_ALL,
+                                mask: model_mask,
                                 ..RtInstance::new(key, pid)
                             });
                         }
@@ -1597,7 +1642,7 @@ impl GameRt {
             light_dir,
             light_col,
             tune0: [tu.sun_share, tu.ao, tu.gi, tu.highlights],
-            tune1: [tu.reflections, tu.metal_darken, tu.character_shadows, 0.0],
+            tune1: [tu.reflections, tu.metal_darken, tu.character_shadows, tu.floor],
         };
         self.queue.write_buffer(&self.comp_buf, 0, bytemuck::bytes_of(&comp));
         let out = view.outputs();

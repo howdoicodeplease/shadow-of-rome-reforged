@@ -41,7 +41,7 @@ mod post_edge;
 mod post_glow;
 mod native_scene;
 mod native_rt;
-pub use native_rt::{instance_options, request_features, RT_LEVELS};
+pub use native_rt::{instance_options, request_features, RT_LEVELS, RT_STYLES};
 mod native_ui;
 mod ui_layer;
 mod taa;
