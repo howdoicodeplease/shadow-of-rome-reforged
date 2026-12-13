@@ -19,3 +19,21 @@
 Device recipe: put the package and sorpkg.py under `_to_delete\claude-<thread>\` with
 device_commit_files, then in device_bash:
 `cd "$HOME/mnt/shadow of rome recomp" && python3 -I _to_delete/claude-x/sorpkg.py apply _to_delete/claude-x/NAME.tgz --root . --expect MD5`
+
+## Every install is a git commit (since Dec 13)
+
+E:\shadow of rome recomp is a git repository (branch `main`, local only, no remote).
+`apply` now ends by committing exactly the files it wrote, as `sorpkg: apply NAME`
+with the receipt in the message. Other threads' uncommitted edits are not swept in.
+`--no-commit` skips it. If the commit fails (a stale `.git/*.lock`, or git can't run),
+the files stay written and it prints how to finish: `sorpkg.py commit --root . --name NAME
+--files ...`.
+
+Use this copy of sorpkg.py (`tools/e-install/sorpkg.py` on E:) or a newer one; older
+copies in `_to_delete\claude-*\` do not commit.
+
+Device VM note: git deletes its own `.lock` files, and deleting in the connected folder
+is off until the user allows it. Before running apply (or any git) from the device VM,
+call device_request_delete_permission for the folder once per session. Without it, git
+leaves `.git/index.lock` behind and every later git command (the user's own too) fails.
+If that happened: `mv .git/index.lock .git/stale-index-lock` (only when no git is running).

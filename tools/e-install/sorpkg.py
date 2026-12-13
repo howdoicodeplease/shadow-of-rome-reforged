@@ -9,7 +9,9 @@ on the PC (E:\\shadow of rome recomp) safely, in one command each way.
                      merged (git merge-file); a conflict stops everything
                      before anything is written. Backs up every file it
                      touches first, verifies every write, writes a receipt
-                     with the new md5s (to tell other threads).
+                     with the new md5s (to tell other threads), then
+                     git commits exactly those files ("sorpkg: apply NAME").
+  commit    (device) commit files an earlier apply wrote (if its commit failed).
   snapshot  (device) the source tree as a .tgz for the cloud (no target/,
                      captures, saves or game data).
   status    (device) which package files are base / applied / changed.
@@ -227,6 +229,55 @@ def cmd_apply(a):
     for r in receipt:
         rel, m, act = r.split("\t")
         print(f"  {m[:8]} {rel} ({act})")
+    if not a.no_commit:
+        git_commit(a.root, name, [r.split("\t")[0] for r in receipt], "\n".join(receipt))
+
+
+def git_commit(root, name, rels, note=""):
+    """Commit exactly these files (the package's) in the E: git repo.
+    Other threads' uncommitted edits are left alone. Returns True on success."""
+    if not os.path.isdir(os.path.join(root, ".git")):
+        print("commit: no .git in root, skipped")
+        return True
+    locks = [os.path.join(dp, f) for dp, _, fs in os.walk(os.path.join(root, ".git"))
+             for f in fs if f.endswith(".lock")]
+    if locks:
+        print("commit: git lock file(s) present, not committing:\n  " + "\n  ".join(locks) +
+              "\n  If no git is running, a crashed git (or a device VM without delete permission) left them."
+              f"\n  Clear them, then run: sorpkg.py commit --root ROOT --name {name} --files ...")
+        return False
+    def git(*args, check=True):
+        r = subprocess.run(["git", "-C", root] + list(args), capture_output=True, text=True)
+        if check and r.returncode != 0:
+            raise RuntimeError(f"git {' '.join(args[:2])}: {r.stderr.strip() or r.stdout.strip()}")
+        return r
+    ident = []
+    if git("config", "user.email", check=False).returncode != 0:
+        ident = ["-c", "user.name=sorpkg", "-c", "user.email=sorpkg@shadow-of-rome.local"]
+    keep = [r for r in rels if git("check-ignore", "-q", "--", r, check=False).returncode != 0]
+    if not keep:
+        print("commit: every file is git-ignored, nothing to commit")
+        return True
+    try:
+        git("add", "--", *keep)
+        if not git("diff", "--cached", "--quiet", "--", *keep, check=False).returncode:
+            print("commit: files already match HEAD, nothing to commit")
+            return True
+        msg = f"sorpkg: apply {name}\n\n{note}".rstrip() + "\n"
+        git(*ident, "commit", "-q", "-m", msg, "--", *keep)
+    except RuntimeError as e:
+        print(f"commit: FAILED ({e}).\n  Files are written; commit them later with: "
+              f"sorpkg.py commit --root ROOT --name {name} --files <the files above>\n"
+              "  On the device VM, git needs delete permission for the folder (it removes its own .lock files).")
+        return False
+    head = git("rev-parse", "--short", "HEAD").stdout.strip()
+    print(f"commit: {head} sorpkg: apply {name} ({len(keep)} file(s))")
+    return True
+
+
+def cmd_commit(a):
+    ok = git_commit(a.root, a.name, a.files, a.note or "")
+    sys.exit(0 if ok else 1)
 
 
 def cmd_snapshot(a):
@@ -257,11 +308,18 @@ def main():
         if n == "apply":
             p.add_argument("--dry-run", action="store_true")
             p.add_argument("--backup-dir", help="relative to --root (default _to_delete/claude-sorpkg/NAME)")
+            p.add_argument("--no-commit", action="store_true", help="do not git commit the written files")
+    p = sub.add_parser("commit", help="git commit files an earlier apply wrote")
+    p.add_argument("--root", required=True)
+    p.add_argument("--name", required=True)
+    p.add_argument("--files", nargs="+", required=True)
+    p.add_argument("--note")
     p = sub.add_parser("snapshot")
     p.add_argument("--root", required=True)
     p.add_argument("--out", required=True)
     a = ap.parse_args()
-    {"pack": cmd_pack, "apply": cmd_apply, "status": cmd_status, "snapshot": cmd_snapshot}[a.cmd](a)
+    {"pack": cmd_pack, "apply": cmd_apply, "status": cmd_status, "snapshot": cmd_snapshot,
+     "commit": cmd_commit}[a.cmd](a)
 
 
 if __name__ == "__main__":
