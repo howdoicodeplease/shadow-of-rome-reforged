@@ -33,6 +33,7 @@ pub mod prompts;
 pub mod thread;
 pub mod wide;
 mod native_gs;
+pub mod native_vk;
 mod prof;
 mod native_frame;
 mod native_post;

@@ -94,6 +94,8 @@ pub struct DeviceInfo {
     pub device_type: vk::PhysicalDeviceType,
     pub api_version: u32,
     pub driver_version: u32,
+    /// The largest 2D image the device can make.
+    pub max_texture_2d: u32,
     /// The device can trace rays (acceleration structures and ray query).
     pub ray_query: bool,
 }
@@ -298,6 +300,7 @@ impl Context {
             device_type: props.device_type,
             api_version: props.api_version,
             driver_version: props.driver_version,
+            max_texture_2d: props.limits.max_image_dimension2_d,
             ray_query,
         };
         log::info!("rhi-vk: {} (Vulkan {}.{}), ray query {}", info.name, vk::api_version_major(info.api_version), vk::api_version_minor(info.api_version), ray_query);

@@ -133,6 +133,7 @@ pub fn open_shared(adapter: &wgpu::Adapter, desc: &wgpu::DeviceDescriptor, extra
             }),
             api_version: props.api_version,
             driver_version: props.driver_version,
+            max_texture_2d: props.limits.max_image_dimension2_d,
             ray_query: desc.required_features.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY),
         },
         instance_extensions,
