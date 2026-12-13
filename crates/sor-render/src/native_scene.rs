@@ -731,11 +731,11 @@ impl Renderer {
                     let pack = self.texture_replacer.as_mut().and_then(|r| r.replace(t)).and_then(|r| {
                         let hm = r.maps.iter().find(|mm| mm.kind == "height")?;
                         let opaque_colour: Vec<u32> = r.texels.iter().map(|&c| (c & 0x00ff_ffff) | 0x8000_0000).collect();
-                        let h = px::pack_height(hm.width, hm.height, &hm.texels, r.width, r.height);
+                        let h = px::soften(r.width, r.height, &px::pack_height(hm.width, hm.height, &hm.texels, r.width, r.height));
                         Some(ParallaxTex { id: px::variant_id(r.id), w: r.width, h: r.height, texels: px::pack(&opaque_colour, &h), from_pack: true })
                     });
                     Some(std::sync::Arc::new(pack.unwrap_or_else(|| {
-                        let h = px::derive_height(t.width, t.height, &t.texels);
+                        let h = px::soften(t.width, t.height, &px::derive_height(t.width, t.height, &t.texels));
                         ParallaxTex { id: px::variant_id(t.id), w: t.width, h: t.height, texels: px::pack(&t.texels, &h), from_pack: false }
                     })))
                 };

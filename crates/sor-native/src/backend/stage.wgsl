@@ -270,6 +270,9 @@ fn eye_object() -> vec4<f32> {
     return vec4((d.x * bc + d.y * cross(c, a) + d.z * cross(a, b)) / det, 1.0);
 }
 
+// Longest texture repeat (world units, ~cm) the relief depth scales with.
+const MAX_REPEAT: f32 = 200.0;
+
 // The relief height (texture alpha, 1 = surface) at uv, bilinear from the
 // top level with wrapping (parallax textures always repeat), whatever the
 // sampler filters: a nearest-sampled height marches in visible steps.
@@ -322,11 +325,19 @@ fn parallax(i: VOut, uv: vec2<f32>, du1: vec2<f32>, du2: vec2<f32>) -> vec3<f32>
     if (fade <= 0.0) {
         return vec3(uv, 1.0);
     }
-    let ndv = max(dot(n, vn), 0.2);
+    let cosv = dot(n, vn);
+    let ndv = max(cosv, 0.2);
     // UV move from the top of the relief to its bottom: the ray goes
-    // depth / (n.v) along -v; depth is a share of one texture repeat.
-    let repeat_len = 2.0 / max(length(gu) + length(gv), 1e-20);
-    let depth = P.jitter.w * fade * repeat_len;
+    // depth / (n.v) along -v; depth is a share of one texture repeat, but
+    // never as if the repeat were longer than MAX_REPEAT world units (~cm):
+    // a texture stretched over a whole hillside would otherwise grow
+    // relief tens of centimetres tall. It also flattens at grazing angles,
+    // where a march draws its layers as spikes.
+    let repeat_len = min(2.0 / max(length(gu) + length(gv), 1e-20), MAX_REPEAT);
+    let depth = P.jitter.w * fade * smoothstep(0.1, 0.35, cosv) * repeat_len;
+    if (depth <= 0.0) {
+        return vec3(uv, 1.0);
+    }
     let shift = -vec2(dot(vn, gu), dot(vn, gv)) / ndv * depth;
     let steps = u32(round(mix(8.0, 32.0, 1.0 - ndv) * max(fade, 0.25)));
     let layer = 1.0 / f32(max(steps, 4u));

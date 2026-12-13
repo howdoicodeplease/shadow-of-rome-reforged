@@ -98,6 +98,15 @@ pub fn derive_height(w: u32, h: u32, texels: &[u32]) -> Vec<u8> {
         .collect()
 }
 
+/// Softens a height map (wrapping box blur, about 1/256 of the texture's
+/// size, at least one texel): single-texel peaks (grass blades, specks,
+/// upscaler noise in an enhanced pack) otherwise march as thin spikes.
+pub fn soften(w: u32, h: u32, height: &[u8]) -> Vec<u8> {
+    let (w, h) = (w as usize, h as usize);
+    let f: Vec<f32> = height.iter().map(|&v| v as f32).collect();
+    box_blur(&f, w, h, (w.min(h) / 256).max(1)).iter().map(|v| v.round().clamp(0.0, 255.0) as u8).collect()
+}
+
 /// A pack's height map (RGBA8, red = height) resampled to `w` x `h`
 /// (nearest; packs ship maps at the colour's size).
 pub fn pack_height(map_w: u32, map_h: u32, map: &[u32], w: u32, h: u32) -> Vec<u8> {
@@ -192,6 +201,15 @@ mod tests {
         // Flat top: the hit is at depth 0.
         let (uv, d) = march(&hf, [0.2, 0.0], [0.1, 0.0], 16);
         assert_eq!((uv, d), ([0.2, 0.0], 0.0));
+    }
+
+    #[test]
+    fn soften_rounds_off_a_spike() {
+        let mut hm = vec![0u8; 16 * 16];
+        hm[8 * 16 + 8] = 255;
+        let s = soften(16, 16, &hm);
+        assert!(s[8 * 16 + 8] < 40, "peak {}", s[8 * 16 + 8]);
+        assert!(s[8 * 16 + 9] > 0);
     }
 
     #[test]
