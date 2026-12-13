@@ -97,6 +97,12 @@ pub struct HdHaptics {
     _stream: cpal::Stream,
 }
 
+impl Drop for HdHaptics {
+    fn drop(&mut self) {
+        sor_audio::mix::set_speaker_live(false);
+    }
+}
+
 impl HdHaptics {
     /// Opens the DualSense's audio device, if one is connected by USB.
     pub fn open() -> Option<HdHaptics> {
@@ -114,18 +120,21 @@ impl HdHaptics {
         let channels = config.channels as usize;
         let synth: Arc<Mutex<Synth>> = Arc::default();
         let s2 = synth.clone();
+        // Channels 1 and 2: the pad's speaker / headset jack, fed with the
+        // sounds the audio settings send there (`sor_audio::mix::Speaker`).
+        let mut speaker = sor_audio::Player::new(sor_audio::mix::speaker_out());
         let err = |e| eprintln!("reforged: HD haptics: {e}");
         let stream = match format {
             cpal::SampleFormat::F32 => device.build_output_stream(
                 config,
-                move |data: &mut [f32], _: &cpal::OutputCallbackInfo| fill(data, channels, &s2, |v| v),
+                move |data: &mut [f32], _: &cpal::OutputCallbackInfo| fill(data, channels, &s2, &mut speaker, |v| v),
                 err,
                 None,
             ),
             cpal::SampleFormat::I16 => device.build_output_stream(
                 config,
                 move |data: &mut [i16], _: &cpal::OutputCallbackInfo| {
-                    fill(data, channels, &s2, |v| (v * 32767.0) as i16)
+                    fill(data, channels, &s2, &mut speaker, |v| (v * 32767.0) as i16)
                 },
                 err,
                 None,
@@ -138,6 +147,7 @@ impl HdHaptics {
         let stream = stream.map_err(|e| eprintln!("reforged: HD haptics: {e}")).ok()?;
         stream.play().ok()?;
         println!("reforged: DualSense HD haptics on");
+        sor_audio::mix::set_speaker_live(true);
         Some(HdHaptics { synth, _stream: stream })
     }
 
@@ -150,13 +160,22 @@ impl HdHaptics {
     }
 }
 
-fn fill<T: Copy + Default>(data: &mut [T], channels: usize, synth: &Mutex<Synth>, conv: impl Fn(f32) -> T) {
+fn fill<T: Copy + Default>(
+    data: &mut [T],
+    channels: usize,
+    synth: &Mutex<Synth>,
+    speaker: &mut sor_audio::Player,
+    conv: impl Fn(f32) -> T,
+) {
     let mut s = synth.lock().unwrap_or_else(|e| e.into_inner());
     for frame in data.chunks_mut(channels) {
         let (l, r) = s.next(RATE as f32);
+        let sp = speaker.next_frame();
         for (i, d) in frame.iter_mut().enumerate() {
-            // Speaker / headphones stay silent; 3 and 4 are the actuators.
+            // 1 and 2: speaker / headphones; 3 and 4: the actuators.
             *d = match i {
+                0 => conv(sp[0]),
+                1 => conv(sp[1]),
                 2 => conv(l),
                 3 => conv(r),
                 _ => T::default(),

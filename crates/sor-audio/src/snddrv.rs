@@ -71,6 +71,11 @@ pub struct SndDrv {
     /// SE master volume (0..0xff).
     se_volume: i32,
     unknown: u64,
+    /// Host only, not in snapshots: voices playing the arena crowd (for
+    /// the controller speaker, `crate::mix::Speaker`).
+    crowd: [bool; VOICES],
+    /// Host only: the arena crowd is running (set each tick).
+    pub(crate) crowd_on: bool,
 }
 
 impl Default for SndDrv {
@@ -81,6 +86,8 @@ impl Default for SndDrv {
             queue: Vec::new(),
             se_volume: 0xff,
             unknown: 0,
+            crowd: [false; VOICES],
+            crowd_on: false,
         }
     }
 }
@@ -286,6 +293,7 @@ impl SndDrv {
         self.key_off_mask(0, kon[0]);
         self.key_off_mask(1, kon[1]);
         let m = self.se_volume;
+        let crowd = self.crowd_on;
         for slot in 0..0x30 {
             let b = 0x20 + slot * 16;
             let voice = u8_(b + 7);
@@ -296,6 +304,7 @@ impl SndDrv {
             if voice >= VOICES {
                 continue;
             }
+            self.crowd[voice] = usize::from(u8_(b + 8)) == crate::mix::CROWD_BANK && crowd;
             let bank = self.banks.get(usize::from(u8_(b + 8))).copied().unwrap_or_default();
             let Some((pt, t)) = self.lookup(ram, bank, u32::from(u8_(b + 9) & 0xf), i32::from(s8(b + 0xa)), u32::from(u8_(b + 0xb) & 0xf)) else {
                 continue;
@@ -385,17 +394,32 @@ impl SndDrv {
         self.key_on_mask(1, kon[1]);
     }
 
-    pub fn render(&mut self, out: &mut [[i32; 2]]) {
+    /// Mixes the effects into `out`; crowd voices go to `pad` instead
+    /// when the controller speaker takes them (`crate::mix::speaker_route`).
+    pub fn render(&mut self, out: &mut [[i32; 2]], pad: &mut [[i32; 2]]) {
         let g = crate::mix::gain(crate::mix::Bus::Sfx);
-        if g == 1.0 {
+        let route = crate::mix::speaker_route();
+        if g == 1.0 && route.is_none() {
             self.spu.render(out);
             return;
         }
         let mut se = vec![[0i32; 2]; out.len()];
-        self.spu.render(&mut se);
-        for (o, s) in out.iter_mut().zip(&se) {
-            o[0] += crate::mix::scale(s[0], g);
-            o[1] += crate::mix::scale(s[1], g);
+        let mut side = vec![[0i32; 2]; out.len()];
+        if route.is_some() {
+            self.spu.render_split(&mut se, &mut side, &self.crowd);
+        } else {
+            self.spu.render(&mut se);
+        }
+        let (both, pg) = route.unwrap_or((true, 1.0));
+        for (i, (o, s)) in out.iter_mut().zip(&se).enumerate() {
+            let c = side[i];
+            let (l, r) = if both { (s[0] + c[0], s[1] + c[1]) } else { (s[0], s[1]) };
+            o[0] += crate::mix::scale(l, g);
+            o[1] += crate::mix::scale(r, g);
+            if let Some(p) = pad.get_mut(i) {
+                p[0] += crate::mix::scale(c[0], pg);
+                p[1] += crate::mix::scale(c[1], pg);
+            }
         }
     }
 }
@@ -430,7 +454,7 @@ impl SndDrv {
             let a = r.u32()?;
             queue.push((a, r.bytes()?));
         }
-        Ok(SndDrv { spu, banks, queue, se_volume: r.i32()?, unknown: r.u64()? })
+        Ok(SndDrv { spu, banks, queue, se_volume: r.i32()?, unknown: r.u64()?, crowd: [false; VOICES], crowd_on: false })
     }
 }
 

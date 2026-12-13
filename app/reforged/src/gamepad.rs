@@ -562,7 +562,9 @@ impl Gamepads {
             sp.quiet_others(sony.as_ref().map(|p| p.id));
         }
         // HD haptics: a DualSense on USB, while it is the pad in use.
-        let want_hd = self.opts.haptics.hd_haptics
+        // The same stream carries the pad speaker (audio settings).
+        let speaker = sor_audio::mix::speaker_mode() != sor_audio::mix::Speaker::Off;
+        let want_hd = (self.opts.haptics.hd_haptics || speaker)
             && sony.as_ref().is_some_and(|p| p.model.is_dualsense() && !p.bluetooth);
         if want_hd && self.hd.is_none() {
             if self.hd_retry == 0 {
@@ -575,7 +577,7 @@ impl Gamepads {
             self.hd = None;
             self.hd_retry = 0;
         }
-        if let Some(hd) = &self.hd {
+        if let Some(hd) = self.hd.as_ref().filter(|_| self.opts.haptics.hd_haptics) {
             hd.motors(f.strong, f.weak);
             for c in cues {
                 hd.play(c);

@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SizedSample};
-use sor_audio::mix::{self, Bus};
+use sor_audio::mix::{self, Bus, Speaker};
 use sor_audio::{AudioOut, Player, RATE};
 
 /// The volume buses in menu order, with their ini keys and labels.
@@ -43,6 +43,10 @@ pub struct AudioOptions {
     pub device: String,
     /// Per bus, 0..1, in [`BUSES`] order.
     pub volume: [f32; 5],
+    /// The arena crowd on the controller's speaker (DualSense on USB).
+    pub speaker: Speaker,
+    /// Its volume, 0..1.
+    pub speaker_volume: f32,
     /// Output devices seen last (names), for the menu. Not saved.
     pub devices: Vec<String>,
     /// The device playing now. Not saved.
@@ -52,7 +56,15 @@ pub struct AudioOptions {
 
 impl Default for AudioOptions {
     fn default() -> Self {
-        AudioOptions { device: "auto".into(), volume: [1.0; 5], devices: Vec::new(), playing: String::new(), path: None }
+        AudioOptions {
+            device: "auto".into(),
+            volume: [1.0; 5],
+            speaker: Speaker::Off,
+            speaker_volume: 0.8,
+            devices: Vec::new(),
+            playing: String::new(),
+            path: None,
+        }
     }
 }
 
@@ -73,6 +85,22 @@ impl AudioOptions {
             let line = line.split(['#', ';']).next().unwrap_or("").trim();
             let Some((k, v)) = line.split_once('=') else { continue };
             let (k, v) = (k.trim().to_ascii_lowercase(), v.trim());
+            if k == "pad_speaker" {
+                self.speaker = match v.to_ascii_lowercase().as_str() {
+                    "pad" | "controller" => Speaker::Pad,
+                    "both" => Speaker::Both,
+                    _ => Speaker::Off,
+                };
+                continue;
+            }
+            if k == "pad_speaker_volume" {
+                if let Ok(x) = v.parse::<f32>() {
+                    if x.is_finite() {
+                        self.speaker_volume = (x / 100.0).clamp(0.0, 1.0);
+                    }
+                }
+                continue;
+            }
             if k == "device" {
                 self.device = if v.is_empty() { "auto".into() } else { v.to_string() };
                 continue;
@@ -98,6 +126,13 @@ impl AudioOptions {
         for (i, b) in BUSES.iter().enumerate() {
             s += &format!("{} = {}\n", b.1, (self.volume[i] * 100.0).round() as u32);
         }
+        s += "# The arena crowd on a DualSense's speaker (USB only): off, pad (only there) or both.\n";
+        s += &format!("pad_speaker = {}\n", match self.speaker {
+            Speaker::Off => "off",
+            Speaker::Pad => "pad",
+            Speaker::Both => "both",
+        });
+        s += &format!("pad_speaker_volume = {}\n", (self.speaker_volume * 100.0).round() as u32);
         s
     }
 
@@ -114,6 +149,15 @@ impl AudioOptions {
         for (i, b) in BUSES.iter().enumerate() {
             mix::set_gain(b.0, self.volume[i]);
         }
+        mix::set_speaker(self.speaker, self.speaker_volume);
+    }
+
+    /// Steps the controller speaker choice.
+    pub fn step_speaker(&mut self, dir: i32) {
+        let all = Speaker::ALL;
+        let i = all.iter().position(|&s| s == self.speaker).unwrap_or(0) as i32;
+        self.speaker = all[(i + if dir < 0 { -1 } else { 1 }).rem_euclid(all.len() as i32) as usize];
+        self.apply_volumes();
     }
 
     /// The device choices for the menu: Automatic, System default, then
@@ -139,6 +183,15 @@ impl AudioOptions {
         let j = (i + if dir < 0 { -1 } else { 1 }).rem_euclid(c.len() as i32) as usize;
         self.device = c[j].clone();
         REOPEN.store(true, Ordering::Relaxed);
+    }
+}
+
+/// How the controller speaker choice reads in the menu.
+pub fn speaker_label(s: Speaker) -> &'static str {
+    match s {
+        Speaker::Off => "Off",
+        Speaker::Pad => "Crowd on controller",
+        Speaker::Both => "Crowd on both",
     }
 }
 
@@ -383,6 +436,11 @@ mod tests {
         p.parse(&o.to_file());
         assert_eq!(p.device, o.device);
         assert_eq!(p.volume, o.volume);
+        o.parse("pad_speaker = both\npad_speaker_volume = 30\n");
+        let mut q = AudioOptions::default();
+        q.parse(&o.to_file());
+        assert_eq!(q.speaker, Speaker::Both);
+        assert!((q.speaker_volume - 0.3).abs() < 1e-6);
     }
 
     #[test]

@@ -1024,6 +1024,10 @@ impl Ctx {
         // Crowd meter under the lock-on / crouch toggles: the latched
         // buttons out of the idle check.
         let latched = self.m().crowd_latched;
+        if addr == AUDIENCE_MOVE {
+            // Host only: the controller speaker's crowd route.
+            sor_audio::mix::crowd_seen();
+        }
         let crowd_on = if addr == AUDIENCE_MOVE && latched != 0 {
             let on = self.read_u32(PAD_ON);
             if on & latched != 0 {

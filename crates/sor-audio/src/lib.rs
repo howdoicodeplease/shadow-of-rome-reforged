@@ -142,7 +142,14 @@ impl IopServices for SoundIop {
         let n = self.frames_this_tick();
         let mut mix = vec![[0i32; 2]; n];
         self.cms.render(ram, &mut mix);
-        self.snd.render(&mut mix);
+        self.snd.crowd_on = mix::crowd_tick();
+        let live = mix::speaker_live();
+        let mut pad = if live { vec![[0i32; 2]; n] } else { Vec::new() };
+        self.snd.render(&mut mix, &mut pad);
+        if live {
+            let pf: Vec<[i16; 2]> = pad.iter().map(|f| [f[0].clamp(-32768, 32767) as i16, f[1].clamp(-32768, 32767) as i16]).collect();
+            mix::speaker_out().push(&pf);
+        }
         // Player volumes (host only: the game never sees the mix).
         let master = mix::gain(mix::Bus::Master);
         let frames: Vec<[i16; 2]> = mix

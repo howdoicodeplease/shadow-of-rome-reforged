@@ -180,6 +180,9 @@ enum Item {
     AudioDevice,
     /// Audio: a volume slider (index into `crate::audio::BUSES`).
     Volume(usize),
+    /// Audio: the arena crowd on the controller speaker, and its volume.
+    PadSpeaker,
+    SpeakerVolume,
 }
 
 /// The Custom level's percentage sliders.
@@ -219,6 +222,7 @@ fn items(tab: usize) -> Vec<Item> {
         AUDIO_TAB => {
             let mut v = vec![Header("Output"), AudioDevice, Header("Volume")];
             v.extend((0..crate::audio::BUSES.len()).map(Volume));
+            v.extend([Header("Controller speaker"), PadSpeaker, SpeakerVolume]);
             v
         }
         _ => vec![
@@ -742,7 +746,8 @@ impl SettingsMenu {
                 set_slider(item, (v + 0.1 * step as f32).clamp(0.1, 4.0), c, d);
             }
             Item::AudioDevice => crate::audio::options().step_device(step),
-            Item::Volume(_) => {
+            Item::PadSpeaker => crate::audio::options().step_speaker(step),
+            Item::Volume(_) | Item::SpeakerVolume => {
                 if dir == 0 {
                     return fx;
                 }
@@ -1083,7 +1088,7 @@ impl SettingsMenu {
         if matches!(item, Item::Strength(_)) {
             return Effects { effects: true, ..Default::default() };
         }
-        if item == Item::FpsCap || matches!(item, Item::Volume(_)) {
+        if item == Item::FpsCap || matches!(item, Item::Volume(_) | Item::SpeakerVolume) {
             return Effects::default();
         }
         Effects { pads: item != Item::Sensitivity, ..Default::default() }
@@ -1468,7 +1473,7 @@ impl SettingsMenu {
                 c.text_centred(f, Face::Cinzel, r(19.0), r(bx + bw / 2.0), r(y + 32.0), button_text(item), if sel { GOLD } else { PARCH });
                 hits.push((Rect { x: bx, y, w: bw, h: ROW_H }, Hit::Row(li, 0)));
             }
-            Item::Sensitivity | Item::Taken | Item::Dealt | Item::Health | Item::Crowd | Item::Weapons | Item::Healing | Item::Strength(_) | Item::FpsCap | Item::Volume(_) => {
+            Item::Sensitivity | Item::Taken | Item::Dealt | Item::Health | Item::Crowd | Item::Weapons | Item::Healing | Item::Strength(_) | Item::FpsCap | Item::Volume(_) | Item::SpeakerVolume => {
                 let v = slider(item, ctx.controls, ctx.display).unwrap_or(0.0);
                 let (lo, hi, _) = slider_range(item);
                 let txt = match item {
@@ -1957,7 +1962,7 @@ fn slider_range(item: Item) -> (f32, f32, f32) {
     match item {
         Item::Sensitivity => (0.1, 4.0, 0.1),
         Item::Strength(_) => (0.0, 2.0, 0.1),
-        Item::Volume(_) => (0.0, 1.0, 0.05),
+        Item::Volume(_) | Item::SpeakerVolume => (0.0, 1.0, 0.05),
         Item::FpsCap => (0.0, crate::display::FPS_CAP_MAX as f32, 1.0),
         i if PERCENTS.contains(&i) => {
             use sor_machine::difficulty::Tuning;
@@ -1981,6 +1986,7 @@ fn slider(item: Item, c: &Controls, d: &Display) -> Option<f32> {
         Item::Strength(i) => d.effect_strength[i],
         Item::FpsCap => d.fps_cap as f32,
         Item::Volume(i) => crate::audio::options().volume[i],
+        Item::SpeakerVolume => crate::audio::options().speaker_volume,
         _ => return None,
     })
 }
@@ -2002,6 +2008,11 @@ fn set_slider(item: Item, v: f32, c: &mut Controls, d: &mut Display) {
         Item::Volume(i) => {
             let mut o = crate::audio::options();
             o.volume[i] = v.clamp(0.0, 1.0);
+            o.apply_volumes();
+        }
+        Item::SpeakerVolume => {
+            let mut o = crate::audio::options();
+            o.speaker_volume = v.clamp(0.0, 1.0);
             o.apply_volumes();
         }
         _ => {}
@@ -2044,7 +2055,7 @@ fn save(item: Item, ctx: &mut Ctx) {
             ctx.display.save()
         }
         Item::Header(_) | Item::OpenSaves | Item::ExportAssets | Item::OpenExport => {}
-        Item::AudioDevice | Item::Volume(_) => crate::audio::options().save(),
+        Item::AudioDevice | Item::Volume(_) | Item::PadSpeaker | Item::SpeakerVolume => crate::audio::options().save(),
         Item::PadRow(_) => ctx.pad.save(),
         Item::SaveFolder | Item::Browse | Item::Backups => ctx.display.save_saves(),
         Item::ExtraLevels | Item::CustomBase | Item::CustomAi => ctx.display.difficulty.save(),
@@ -2085,6 +2096,8 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::Parallax => "Parallax surfaces".into(),
         Item::Bodies => "Persistent bodies".into(),
         Item::AudioDevice => "Output device".into(),
+        Item::PadSpeaker => "Arena crowd".into(),
+        Item::SpeakerVolume => "Controller speaker volume".into(),
         Item::Volume(i) => crate::audio::BUSES[i].2.into(),
         Item::Sensitivity => "Mouse sensitivity".into(),
         Item::InvertY => "Invert mouse look".into(),
@@ -2200,6 +2213,7 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         }
         Item::Parallax => ["Off", "Low", "Medium", "High"][d.parallax.min(3) as usize].into(),
         Item::AudioDevice => crate::audio::device_label(&crate::audio::options().device),
+        Item::PadSpeaker => crate::audio::speaker_label(crate::audio::options().speaker).into(),
         Item::Bodies => if d.bodies == 0 { "Off".into() } else { format!("Keep {}", d.bodies) },
         Item::InvertY => on_off(c.invert_y),
         Item::LockMode => if c.lockon_toggle { "Toggle" } else { "Hold" }.into(),
@@ -2344,6 +2358,8 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::Volume(2) => "Hits, footsteps, weapons, the crowd and other effects.".into(),
         Item::Volume(3) => "Spoken lines and the arena's streamed ambience.".into(),
         Item::Volume(_) => "Sound of the full-motion movies.".into(),
+        Item::PadSpeaker => "Plays the arena crowd's cheers and boos from the DualSense's own speaker (or headphones plugged into it), Astro Bot style: on the controller only, or on both. Needs the DualSense on USB; over Bluetooth the crowd stays on your speakers. Only what you hear changes.".into(),
+        Item::SpeakerVolume => "How loud the controller speaker plays.".into(),
     }
 }
 
@@ -2618,6 +2634,7 @@ mod tests {
             (3, None, Item::Language, "general", Model::None),
             (3, None, Item::Health, "general-difficulty", Model::None),
             (AUDIO_TAB, None, Item::Volume(1), "audio", Model::None),
+            (AUDIO_TAB, None, Item::PadSpeaker, "audio-speaker", Model::None),
         ] {
             po.model = model;
             let mut ctx = Ctx { display: &mut d, controls: &mut c, pad: &mut po, device };

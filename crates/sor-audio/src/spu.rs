@@ -236,8 +236,17 @@ impl Spu {
 
     /// Mixes all voices into `out`.
     pub fn render(&mut self, out: &mut [[i32; 2]]) {
+        self.render_split(out, &mut [], &[false; VOICES]);
+    }
+
+    /// Mixes voices into `out`, except those marked in `side`, which go to
+    /// `side_out` (as long as it is; every voice advances the same either
+    /// way, so the voices' state does not depend on the split).
+    pub fn render_split(&mut self, out: &mut [[i32; 2]], side_out: &mut [[i32; 2]], side: &[bool; VOICES]) {
         let ram = &self.ram;
-        for v in self.voices.iter_mut().filter(|v| v.active()) {
+        for (i, v) in self.voices.iter_mut().enumerate().filter(|(_, v)| v.active()) {
+            let to_side = side[i] && side_out.len() >= out.len();
+            let out: &mut [[i32; 2]] = if to_side { &mut *side_out } else { &mut *out };
             let vl = i32::from(v.vol[0]);
             let vr = i32::from(v.vol[1]);
             for o in out.iter_mut() {
