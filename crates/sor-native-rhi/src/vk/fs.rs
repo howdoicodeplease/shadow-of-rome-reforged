@@ -199,7 +199,7 @@ impl VkNative {
         let pipe = &self.fs.as_ref().expect("made above").pipes[&key];
         let [w, h] = pass.size;
         let vp = pass.viewport.unwrap_or([0.0, 0.0, w as f32, h as f32]);
-        let cb = rhi_vk::shared::record(&self.device, |cb| {
+        let cb = rhi_vk::shared::record(self.device.as_ref().expect("native vk: encode needs a wgpu device"), |cb| {
             let d = &ctx.device;
             // SAFETY: `cb` is recording; handles live until the slot's
             // submission completes; barriers order it with wgpu's work.

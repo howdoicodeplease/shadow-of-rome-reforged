@@ -313,7 +313,7 @@ impl VkNative {
         let uploads = std::mem::take(&mut self.uploads);
         let pipes = &self.gs.as_ref().expect("made above").pipes;
         let mut stats = (0u64, 0u64);
-        let cb = rhi_vk::shared::record(&self.device, |cb| {
+        let cb = rhi_vk::shared::record(self.device.as_ref().expect("native vk: encode needs a wgpu device"), |cb| {
             let d = &ctx.device;
             // SAFETY (whole closure): `cb` is recording; every handle lives
             // until this submission completes (the slot keeps the views);
