@@ -298,11 +298,9 @@ fn vk_format(f: wgpu::TextureFormat) -> vk::Format {
 fn resource(view: &wgpu::TextureView) -> Option<ngx::ResourceVk> {
     let tex = view.texture();
     // SAFETY: read-only use of the hal handles of live wgpu objects.
-    let (iv, img) = unsafe {
-        let v = view.as_hal::<Vulkan>()?;
-        let t = tex.as_hal::<Vulkan>()?;
-        (v.raw_handle(), t.raw_handle())
-    };
+    // One hal guard at a time: wgpu's debug builds panic on a nested one.
+    let iv = unsafe { view.as_hal::<Vulkan>()?.raw_handle() };
+    let img = unsafe { tex.as_hal::<Vulkan>()?.raw_handle() };
     let depth = tex.format().is_depth_stencil_format();
     Some(ngx::ResourceVk {
         image_view_info: ngx::ImageViewInfoVk {
