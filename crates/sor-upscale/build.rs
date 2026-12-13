@@ -26,6 +26,8 @@ fn main() {
     if os == "windows" {
         // The /MD build (Rust links the dynamic C runtime by default).
         println!("cargo:rustc-link-lib=static=nvsdk_ngx_d");
+        // NGX reads the driver's DLSS path from the registry.
+        println!("cargo:rustc-link-lib=dylib=advapi32");
     } else {
         println!("cargo:rustc-link-lib=static=nvsdk_ngx");
         println!("cargo:rustc-link-lib=dylib=stdc++");
