@@ -17,6 +17,7 @@ use sor_native::ownership::{Owner, WriteRanges};
 use sor_native::{Item, Mode, NativeFrame, Switches};
 use sor_sim::guest::Guest;
 
+pub mod bodies;
 mod frame;
 mod fx;
 mod hud;
@@ -225,6 +226,8 @@ pub struct Capture {
     /// `SOR_NATIVE_TRACE`: a line per post-call build (what was built and
     /// claimed), to see why a system draws nothing natively.
     trace: bool,
+    /// Persistent bodies (`bodies`): kept dead enemies, render side only.
+    bodies: bodies::Bodies,
 }
 
 impl Capture {
@@ -246,6 +249,7 @@ impl Capture {
             post_claims: Vec::new(),
             post_history: std::collections::VecDeque::new(),
             trace: std::env::var_os("SOR_NATIVE_TRACE").is_some(),
+            bodies: bodies::Bodies::default(),
         }
     }
 
@@ -422,6 +426,15 @@ impl Capture {
         if let Some(item) = a.item {
             let anchor = self.items.push(a.hook.system, a.hook.addr, item);
             self.claims.push((Owner { frame: self.frame, anchor }, a.writes.finish()));
+        }
+    }
+
+    /// Persistent bodies: keeps dead enemies' last poses in this frame's
+    /// items (reads RAM directly; see `bodies`). Call before
+    /// [`Capture::take_frame`].
+    pub fn keep_bodies(&mut self, ram: &crate::mem::Ram) {
+        if self.switches.any() {
+            self.bodies.apply(&mut self.items, ram);
         }
     }
 

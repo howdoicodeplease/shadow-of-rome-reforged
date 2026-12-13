@@ -238,6 +238,7 @@ const SNAP_PATIENCE: u64 = 300;
 pub fn run(mut args: GameArgs) -> Result<(), String> {
     let dir = std::env::current_dir().unwrap_or_default();
     let mut display = Display::load(&dir);
+    sor_machine::native::bodies::set_cap(display.bodies);
     // Language and refresh mode come from display.ini unless given on the
     // command line.
     if let Some(pb) = args.pc_boot.as_mut() {

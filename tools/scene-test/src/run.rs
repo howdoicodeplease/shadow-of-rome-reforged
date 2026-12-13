@@ -212,7 +212,7 @@ fn run_inner(scene: &Scene, d: Box<dyn Disc + Send>, disc: &DiscArgs, out: &Path
     }
     let dbg = match &scene.start {
         Start::Debug(_) => true,
-        _ => scene.god || !scene.warps.is_empty(),
+        _ => scene.god || !scene.warps.is_empty() || std::env::var_os("SOR_SCENE_ONE_HIT").is_some(),
     };
     let warps: Vec<(u64, sor_machine::debug::Place)> =
         scene.warps.iter().map(|(f, p)| parse_place(p).map(|p| (*f, p))).collect::<Result<_, _>>()?;
@@ -244,6 +244,8 @@ fn run_inner(scene: &Scene, d: Box<dyn Disc + Send>, disc: &DiscArgs, out: &Path
                 c.start = Some(parse_place(p)?);
             }
             c.god = scene.god;
+            // SOR_SCENE_ONE_HIT=1: enemies die in one hit (to test deaths).
+            c.one_hit = std::env::var_os("SOR_SCENE_ONE_HIT").is_some();
         }
         Some(h)
     } else {

@@ -329,6 +329,10 @@ pub struct Display {
     /// (`sor_render::PARALLAX_LEVELS`). Off by default and with the
     /// Original effects preset.
     pub parallax: u8,
+    /// Persistent bodies (`persistent_bodies`): how many dead enemies stay
+    /// on the ground instead of fading out (0 = off, the game's own fade).
+    /// Render side only (`sor_machine::native::bodies`).
+    pub bodies: u32,
     /// Play the enhanced (upscaled) movies from `game/movies-hd` when they
     /// exist (`movies = hd`), or always the originals (`movies = original`).
     pub hd_movies: bool,
@@ -506,6 +510,7 @@ impl Display {
             ray_tracing: 0,
             anti_aliasing: sor_render::AntiAliasing::Off,
             parallax: 0,
+            bodies: 0,
             hd_movies: true,
             language: Language::English,
             sixty_hz: true,
@@ -584,6 +589,16 @@ impl Display {
                     },
                 },
                 "inbetween_frames" => self.inbetween = matches!(v.trim().to_ascii_lowercase().as_str(), "on" | "true" | "1" | "yes"),
+                "persistent_bodies" => {
+                    let v = v.trim().to_ascii_lowercase();
+                    match v.as_str() {
+                        "off" | "no" | "false" => self.bodies = 0,
+                        _ => match v.parse::<u32>() {
+                            Ok(n) => self.bodies = n.min(1024),
+                            Err(_) => eprintln!("display.ini: persistent_bodies {v} is not off or a number"),
+                        },
+                    }
+                }
                 "parallax" => {
                     let v = v.trim().to_ascii_lowercase();
                     match sor_render::PARALLAX_LEVELS.iter().position(|&n| n == v) {
@@ -762,6 +777,9 @@ impl Display {
              anti_aliasing = {}\n\
              # parallax surfaces (native renderer): off, low, medium or high relief on floors and walls\n\
              parallax = {}\n\
+             # persistent bodies: how many dead enemies stay on the ground instead of fading\n\
+             # out (off or a number; native renderer only, the game itself is unchanged)\n\
+             persistent_bodies = {}\n\
              # movies: hd (the upscaled ones made by Enhance.bat, when they exist) or original\n\
              movies = {}\n\
              # the game's language: english, french, german, spanish or italian (from the next start)\n\
@@ -810,6 +828,7 @@ impl Display {
             sor_render::RT_LEVELS[self.ray_tracing.min(4) as usize],
             self.anti_aliasing.name(),
             sor_render::PARALLAX_LEVELS[self.parallax.min(3) as usize],
+            if self.bodies == 0 { "off".to_string() } else { self.bodies.to_string() },
             if self.hd_movies { "hd" } else { "original" },
             LANGUAGES[language_index(self.language)].1,
             if self.sixty_hz { 60 } else { 50 },
@@ -1031,6 +1050,7 @@ mod tests {
             ray_tracing: 0,
             anti_aliasing: sor_render::AntiAliasing::Off,
             parallax: 0,
+            bodies: 0,
             hd_movies: true,
             language: Language::English,
             sixty_hz: true,

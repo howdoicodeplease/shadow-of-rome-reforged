@@ -2074,6 +2074,7 @@ impl Boot {
             writes: m.plat.hw.take_log(),
             log: std::mem::take(&mut m.log),
             native: m.native.as_mut().map(|c| {
+                c.keep_bodies(&m.ram);
                 let mut out = c.take_frame(frames);
                 native::late_camera(&mut out.0, &mut m.ram);
                 out
