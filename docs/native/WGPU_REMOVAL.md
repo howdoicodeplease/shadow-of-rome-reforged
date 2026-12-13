@@ -118,10 +118,20 @@ depends on the app owning the device, then B5/B6 (copies and layout
 tracking) because every pass needs them. Do not delete wgpu types from
 `sor-native-rhi` before E19: they are the hand-over currency today.
 
-Done so far: B5's copy helpers exist in both backends
-(`rhi_vk::cmd::copy_image` / `copy_buffer`,
-`rhi_dx12::cmd::copy_image` / `copy_buffer`). Nothing is wired to them yet.
-A1/A2's swapchains exist too: `rhi_vk::swapchain::Swapchain` (surface,
-acquire/present, resize, FIFO/Mailbox) and `rhi_dx12::swapchain::Swapchain`
-(flip model, tearing, resize). The app still uses wgpu.
+## Current work (committed in `main`)
+
+- `ae0fb56`: both swapchains (`rhi_vk::swapchain`, `rhi_dx12::swapchain`).
+- `2f57eed` + `caf0c01`: `sor_native_rhi::vk::VkNative::new_native` — the
+  native renderer builds on a `rhi-vk` context the app owns, with no wgpu
+  device. `sor-native-rhi` checks clean.
+- Copy helpers exist in both backends (`rhi_vk::cmd::copy_image` /
+  `copy_buffer`, `rhi_dx12::cmd::copy_image` / `copy_buffer`); nothing is
+  wired to them yet.
+- Next: native target/texture types in `sor-render` (colour targets, depth,
+  decoded GS textures) and the first native present pass.
+
+The branch `rhi-native` in
+`C:\Users\user\.local\share\opencode\worktree\ca0097\native-rhi` is an
+earlier copy of the same commits and can be removed; `main` is the working
+path.
 
