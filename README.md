@@ -10,6 +10,8 @@ function and checked against the original machine code. A modern engine
 **No game content is included or distributed.** To play, you need your own
 copy of the game as a disc image.
 
+> **AI agents and new contributors:** read [AGENTS.md](AGENTS.md) first: rules, workspace map, how to build and test, how to prove the sim is still bit-exact, and the prioritised TODO list.
+
 ## Rules
 
 - **Pure Rust.** No C or C++ is compiled anywhere in this tree. Closed vendor
