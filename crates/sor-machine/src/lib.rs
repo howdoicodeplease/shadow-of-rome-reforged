@@ -1780,6 +1780,11 @@ impl Ctx {
             return (v, Ps2F32::ZERO);
         }
         if addr == MESSAGE_SET && self.m().quiet_messages {
+            // The box stays closed, but the answer is cleared as `set`
+            // does: an answer left from before (3 = "save" at a save
+            // book) would otherwise be read again and save in a loop.
+            let this = int.first().copied().unwrap_or(0) as u32;
+            self.write_u16(this.wrapping_add(MESSAGE_ANSWER_OFFSET), 0xffff);
             return (0, Ps2F32::ZERO);
         }
         if self.m().pc_text {
@@ -2114,3 +2119,7 @@ impl Boot {
         }
     }
 }
+
+/// `classMESSAGE`'s answer (1 yes, 2 no, 3 the save book's "save"; -1
+/// none), cleared by `classMESSAGE::set` (0x218760).
+const MESSAGE_ANSWER_OFFSET: u32 = 0x4f0e;

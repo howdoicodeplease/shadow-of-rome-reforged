@@ -13,6 +13,7 @@ sor-sim.workspace = true
 sor-platform.workspace = true
 sor-audio.workspace = true
 sor-native.workspace = true
+sor-install.workspace = true
 
 [lints]
 workspace = true

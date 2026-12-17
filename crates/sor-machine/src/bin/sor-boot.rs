@@ -2,6 +2,7 @@
 //! reports how far it gets.
 //!
 //! `sor-boot --iso GAME.iso [--frames N] [--elf SLES_529.50]
+//!           [--play GAME_FOLDER (an installed game\ folder instead of --iso)]
 //!           [--status PORT_STATUS.md] [--lenient] [--trace] [--pc-boot]
 //!           [--partial IMAGE RANGES] [--reads FILE]
 //!           [--press FRAME:HEXBUTTONS ...] [--difficulty LEVEL | --difficulty-hooks]`
@@ -37,6 +38,7 @@ fn main() {
         }
     }));
     let mut iso: Option<PathBuf> = None;
+    let mut play: Option<PathBuf> = None;
     let mut partial: Option<(PathBuf, PathBuf)> = None;
     let mut elf: Option<PathBuf> = None;
     let mut frames: u64 = 600;
@@ -91,6 +93,7 @@ fn main() {
     while let Some(a) = it.next() {
         match a.as_str() {
             "--iso" => iso = it.next().map(Into::into),
+            "--play" => play = it.next().map(Into::into),
             "--partial" => {
                 let img = it.next().map(PathBuf::from);
                 let rng = it.next().map(PathBuf::from);
@@ -219,6 +222,7 @@ fn main() {
     let inner: Box<dyn Disc + Send> = match (&iso, &partial) {
         (Some(p), _) => Box::new(FileDisc::open(p).unwrap_or_else(|e| die(&format!("{}: {e}", p.display())))),
         (None, Some((img, rng))) => Box::new(PartialDisc::open(img, rng).unwrap_or_else(|e| die(&format!("partial disc: {e}")))),
+        _ if play.is_some() => Box::new(sor_install::ExtractedDisc::open(play.as_deref().unwrap()).unwrap_or_else(|e| die(&e))),
         _ => die("give --iso GAME.iso"),
     };
     struct Dyn(Box<dyn Disc + Send>);

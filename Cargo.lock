@@ -2744,6 +2744,7 @@ name = "sor-machine"
 version = "0.1.0"
 dependencies = [
  "sor-audio",
+ "sor-install",
  "sor-native",
  "sor-platform",
  "sor-ps2",
