@@ -10,7 +10,10 @@
 //!   else from a screen-space march through the depth buffer toward the
 //!   sun.
 //! - **Cloud shadows**: slow-moving patches of shade on the ground and
-//!   walls outdoors, and the same clouds dimming the sun in the fog.
+//!   walls outdoors, and the same clouds dimming the sun in the fog. With
+//!   the physical sky on, these are the sky's own clouds
+//!   (`clouds_common.wgsl`, `Renderer::cloud_params`); otherwise a cloud
+//!   noise of this pass.
 //!
 //! Runs inside `world_fx_run` (`ground.rs`) after the ground effects,
 //! reusing its view and scratch images. Off draws nothing.
@@ -43,6 +46,7 @@ struct VolumeU {
     march: [f32; 4],
     cloud: [f32; 4],
     cloud2: [f32; 4],
+    clouds: [[f32; 4]; 3],
 }
 
 /// Volume state between frames.
@@ -126,6 +130,7 @@ impl Renderer {
         let view = match std::env::var("SOR_VOLUME_VIEW").as_deref() {
             Ok("fog") => 1.0,
             Ok("clouds") => 2.0,
+            Ok("outdoor") => 3.0,
             _ => 0.0,
         };
         u.march = [steps, tune("sun").unwrap_or(4.0), rt as u32 as f32, view];
@@ -136,6 +141,11 @@ impl Renderer {
             tune("altitude").unwrap_or(3000.0),
             tune("strength").unwrap_or(0.35),
         ];
+        // The physical sky's clouds when it draws them (else own noise).
+        let cp = self.cloud_params();
+        if cp.on && tune("own").is_none() {
+            u.clouds = cp.uniform();
+        }
         u.cloud2 = [wind * 0.8, wind * 0.6, tune("scale").unwrap_or(1600.0), (level > 0) as u32 as f32];
 
         let Some(s) = self.ground.scratch.as_ref() else { return };

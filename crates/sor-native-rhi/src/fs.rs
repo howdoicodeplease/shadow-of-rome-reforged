@@ -17,7 +17,7 @@ pub const LENS_WGSL: &str = include_str!("../../sor-render/src/lens.wgsl");
 /// Footprints, dust and wet surfaces (`sor-render` `ground.rs`).
 pub const GROUND_WGSL: &str = include_str!("../../sor-render/src/ground.wgsl");
 /// Volumetric light and cloud shadows (`sor-render` `volume.rs`).
-pub const VOLUME_WGSL: &str = include_str!("../../sor-render/src/volume.wgsl");
+pub const VOLUME_WGSL: &str = concat!(include_str!("../../sor-render/src/clouds_common.wgsl"), include_str!("../../sor-render/src/volume.wgsl"));
 /// Physical sky and clouds (`sor-render` `sky.rs`), after the shared
 /// cloud layer.
 pub const SKY_WGSL: &str = concat!(include_str!("../../sor-render/src/clouds_common.wgsl"), include_str!("../../sor-render/src/sky.wgsl"));

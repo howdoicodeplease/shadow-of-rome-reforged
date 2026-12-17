@@ -1,3 +1,5 @@
+// Prepended with `clouds_common.wgsl` (see sor-native-rhi `fs.rs`).
+//
 // Volumetric light (see `volume.rs`): fog that the sun lights and that
 // shadows fall through, and moving cloud shadows on the ground. A
 // half-size march along each view ray, then applied to the frame buffer
@@ -29,6 +31,9 @@ struct U {
     cloud: vec4<f32>,
     // xy: wind (units per second), z: noise scale, w: volumetric on (1).
     cloud2: vec4<f32>,
+    // The physical sky's clouds (`clouds_common.wgsl`); b.w 0 = sky off,
+    // then the shadows use this pass's own cloud noise.
+    clouds: Clouds,
 };
 
 @group(0) @binding(0) var<uniform> u: U;
@@ -111,9 +116,8 @@ fn ign(p: vec2<f32>) -> f32 {
 
 // How outdoors the view is: sky in view, or open space beyond a room.
 fn outdoors() -> f32 {
-    let sky_s = textureLoad(sky, vec2<i32>(0, 0), 0).a;
-    let open = textureLoad(sky, vec2<i32>(1, 0), 0).r;
-    return max(smoothstep(0.0005, 0.02, sky_s), smoothstep(0.05, 0.25, open));
+    // Measured by the ground pass's `fs_sky`, held a few seconds.
+    return textureLoad(sky, vec2<i32>(2, 0), 0).r;
 }
 
 fn sky_colour() -> vec3<f32> {
@@ -128,6 +132,10 @@ fn sky_colour() -> vec3<f32> {
 fn cloud_light(w: vec3<f32>) -> f32 {
     if (u.cloud.x < 0.5 || u.sun.w < 0.5) {
         return 1.0;
+    }
+    if (u.clouds.b.w > 0.5) {
+        // The same clouds the sky draws.
+        return 1.0 - cloud_shadow(w, u.clouds);
     }
     let up = u.eye.w;
     let sy = u.sun.y * up;
@@ -264,6 +272,11 @@ fn fs_apply(i: VOut) -> @location(0) vec4<f32> {
         }
     }
     let is_sky = w.w <= 0.0 || dist > u.sun_col.w;
+    if (u.march.w > 2.5) {
+        let sk = textureLoad(sky, vec2<i32>(0, 0), 0).a;
+        let op = textureLoad(sky, vec2<i32>(1, 0), 0).r;
+        return vec4<f32>(sk * 10.0, op, outdoors(), s.a);
+    }
     // Cloud shadows on the ground and walls (outdoors only).
     if (u.cloud.x > 0.5 && !is_sky) {
         let outdoor = outdoors();

@@ -28,6 +28,8 @@ struct U {
     wet: vec4<f32>,
     // x: prints, y: puffs, z: dust on, w: frame number (noise).
     counts: vec4<f32>,
+    // x: last frame's sky texture valid (1), y: outdoor memory decay per frame.
+    sky_mem: vec4<f32>,
     // Two entries per print: (pos.xyz, size), (dir.xz, kind, alpha * side).
     prints: array<vec4<f32>, 192>,
     // Two entries per puff: (pos.xyz, radius), (density, age 0..1, seed, 0).
@@ -40,7 +42,9 @@ struct U {
 @group(0) @binding(2) var lin: sampler;
 // The depth buffer as R32Float: z / 2^bits, larger is nearer, 0 = cleared.
 @group(0) @binding(3) var depth: texture_2d<f32>;
-// 1x1: rgb = mean sky colour (linear), a = sky share of the view.
+// 3x1: texel 0 rgb = mean sky colour (premultiplied), a = sky share;
+// texel 1 r = open-space share; texel 2 r = outdoor memory 0..1. In
+// `fs_sky` this is last frame's copy.
 @group(0) @binding(4) var sky: texture_2d<f32>;
 
 struct VOut {
@@ -131,12 +135,16 @@ fn puddle_at(xz: vec2<f32>) -> f32 {
 @fragment
 fn fs_sky(i: VOut) -> @location(0) vec4<f32> {
     // Texel 0: sky colour (premultiplied) and sky share; texel 1: share of
-    // the view that is open space (sky, or farther than a big room).
+    // the view that is open space (sky, or farther than a big room);
+    // texel 2: outdoor memory (holds a few seconds after the sky leaves
+    // the view, e.g. while the camera looks down at the sand).
+    // Sky test as the physical sky's (`sky.wgsl`): soft over the last
+    // fifth of the sky distance.
     var acc = vec4<f32>(0.0);
     var open = 0.0;
-    for (var a = 0; a < 16; a = a + 1) {
-        for (var b = 0; b < 8; b = b + 1) {
-            let p = (vec2<f32>(f32(a), f32(b)) + 0.5) / vec2<f32>(16.0, 8.0) * u.size.xy;
+    for (var a = 0; a < 32; a = a + 1) {
+        for (var b = 0; b < 16; b = b + 1) {
+            let p = (vec2<f32>(f32(a), f32(b)) + 0.5) / vec2<f32>(32.0, 16.0) * u.size.xy;
             let d = depth_load(vec2<i32>(p));
             var s = 1.0;
             var o = 1.0;
@@ -144,9 +152,7 @@ fn fs_sky(i: VOut) -> @location(0) vec4<f32> {
                 let w = world_at(p, d);
                 if (w.w > 0.0) {
                     let t = length(w.xyz - u.eye.xyz);
-                    if (t < u.sun_col.w) {
-                        s = 0.0;
-                    }
+                    s = smoothstep(u.sun_col.w * 0.8, u.sun_col.w, t);
                     if (t < 2500.0) {
                         o = 0.0;
                     }
@@ -156,10 +162,20 @@ fn fs_sky(i: VOut) -> @location(0) vec4<f32> {
             open = open + o;
         }
     }
-    if (i.pos.x > 1.0) {
-        return vec4<f32>(open / 128.0, 0.0, 0.0, 1.0);
+    acc = acc / 512.0;
+    open = open / 512.0;
+    if (i.pos.x > 2.0) {
+        let now = max(smoothstep(0.0002, 0.006, acc.a), smoothstep(0.05, 0.25, open));
+        var mem = now;
+        if (u.sky_mem.x > 0.5) {
+            mem = max(now, textureLoad(sky, vec2<i32>(2, 0), 0).r - u.sky_mem.y);
+        }
+        return vec4<f32>(clamp(mem, 0.0, 1.0), now, 0.0, 1.0);
     }
-    return acc / 128.0;
+    if (i.pos.x > 1.0) {
+        return vec4<f32>(open, 0.0, 0.0, 1.0);
+    }
+    return acc;
 }
 
 fn sky_colour() -> vec3<f32> {

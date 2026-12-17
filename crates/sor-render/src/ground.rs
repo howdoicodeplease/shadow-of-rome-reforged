@@ -655,6 +655,9 @@ struct GroundU {
     size: [f32; 4],
     wet: [f32; 4],
     counts: [f32; 4],
+    /// x: last frame's sky texture is valid (1), y: outdoor memory decay
+    /// per frame.
+    sky: [f32; 4],
     prints: [[f32; 4]; MAX_PRINTS * 2],
     puffs: [[f32; 4]; MAX_PUFFS * 2],
 }
@@ -666,7 +669,12 @@ pub(crate) struct Scratch {
     pub h: u32,
     pub colour: gpu::Texture,
     pub depth: gpu::Texture,
+    /// 3x1: sky colour/share, open-space share, outdoor memory.
     pub sky: gpu::Texture,
+    /// Last frame's `sky` (the outdoor memory reads it).
+    sky_prev: gpu::Texture,
+    /// Frames drawn with these images (0: `sky_prev` holds nothing yet).
+    sky_frames: u32,
     buf: gpu::Buffer,
 }
 
@@ -769,7 +777,9 @@ impl Renderer {
                 h,
                 colour: photo::image(&device, "ground colour", w, h, photo::FORMAT),
                 depth: photo::image(&device, "ground depth", w, h, photo::DEPTH_COPY),
-                sky: photo::image(&device, "ground sky", 2, 1, photo::FORMAT),
+                sky: photo::image(&device, "ground sky", 3, 1, photo::FORMAT),
+                sky_prev: photo::image(&device, "ground sky", 3, 1, photo::FORMAT),
+                sky_frames: 0,
                 buf: device.create_buffer(&gpu::BufferDescriptor {
                     label: Some("ground depth"),
                     size: row as u64 * h as u64,
@@ -893,11 +903,21 @@ impl Renderer {
             u.puffs[i * 2] = [p.pos[0], p.pos[1], p.pos[2], r];
             u.puffs[i * 2 + 1] = [p.density, t, p.seed, 0.0];
         }
+        if sky_only {
+            if let Some(s) = self.ground.scratch.as_mut() {
+                std::mem::swap(&mut s.sky, &mut s.sky_prev);
+                s.sky_frames = s.sky_frames.saturating_add(1);
+            }
+        }
+        let valid = self.ground.scratch.as_ref().is_some_and(|s| s.sky_frames > 1);
+        // The outdoor memory falls from 1 to 0 over ~8 s without sky in view.
+        u.sky = [valid as u32 as f32, 1.0 / 480.0, 0.0, 0.0];
         u.counts = [if fx.footprints { np as f32 } else { 0.0 }, if fx.dust { nf as f32 } else { 0.0 }, fx.dust as u32 as f32, self.ground.frame_no as f32];
 
         let device = self.device.clone();
         let Some(s) = self.ground.scratch.as_ref() else { return false };
         let (cv, dv, skv) = (photo::view(&s.colour), photo::view(&s.depth), photo::view(&s.sky));
+        let prev = photo::view(&s.sky_prev);
         let Some(t) = self.targets.get(&v.key) else { return false };
         let target_view = t.view.clone();
         let Some(mut f) = crate::native_gs::fs_hook(&mut self.scene, &self.device, &self.queue) else {
@@ -911,7 +931,7 @@ impl Renderer {
         let l = &mut self.ground.layouts;
         let ub = bytemuck::bytes_of(&u);
         let ok = if sky_only {
-            photo::pass(&device, l, enc, &mut *hook, FsShader::Ground, "fs_sky", (&skv, [2, 1], None), ub, &[(1, &cv), (3, &dv)], true)
+            photo::pass(&device, l, enc, &mut *hook, FsShader::Ground, "fs_sky", (&skv, [3, 1], None), ub, &[(1, &cv), (3, &dv), (4, &prev)], true)
         } else {
             let vp = Some([0.0, 0.0, v.w as f32, v.h as f32]);
             photo::pass(&device, l, enc, &mut *hook, FsShader::Ground, "fs_ground", (&target_view, [v.tw, v.th], vp), ub, &[(1, &cv), (3, &dv), (4, &skv)], true)
