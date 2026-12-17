@@ -842,6 +842,12 @@ impl PartialEq for Texture {
 }
 
 impl Texture {
+    /// True when nothing else holds this texture: no clone, no view and no
+    /// submitted work the GPU has not finished (those keep it alive).
+    pub fn is_unique(&self) -> bool {
+        Arc::strong_count(&self.inner) == 1
+    }
+
     pub fn create_view(&self, desc: &TextureViewDescriptor) -> TextureView {
         let t = &self.inner;
         let format = desc.format.unwrap_or(t.format);

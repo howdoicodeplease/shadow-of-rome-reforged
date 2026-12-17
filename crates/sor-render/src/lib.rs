@@ -707,8 +707,13 @@ pub struct Renderer {
     display_next: ((u32, u32), u32),
     /// Next frame to print `stats` at (SOR_RENDER_STATS).
     stats_next: u64,
-    /// The presented picture's texture, reused frame to frame.
-    out: Option<gpu::Texture>,
+    /// Textures for the presented picture, least recently drawn first.
+    /// A picture goes to the main thread, which shows it while this thread
+    /// draws the next ones (real and in-between frames), so each is drawn
+    /// into a texture nobody holds any more (`out_texture`).
+    out: Vec<gpu::Texture>,
+    /// The ring grew to its limit with every texture still held (logged once).
+    out_full_logged: bool,
     /// Wide screens: which frames have 3D, for the 2D shape fix.
     wide: wide::WideState,
     /// Reused copy textures (see `scratch`).
@@ -1130,7 +1135,8 @@ impl Renderer {
             prof: Default::default(),
             churn: [0; 2],
             fb_copy: None,
-            out: None,
+            out: Vec::new(),
+            out_full_logged: false,
             wide: wide::WideState::default(),
             stats_next: 0,
             display_next: ((0, 0), 0),
@@ -3342,6 +3348,46 @@ impl Renderer {
 
     /// Builds the displayed picture from the privileged registers and
     /// returns it as an RGBA8 texture (`scale` × the read-out size).
+    /// A texture to draw the next presented picture into: one of the ring
+    /// (`out`) that no thread holds and the GPU is done with, or a new one.
+    /// Never one the main thread may still show: drawing into that would
+    /// replace the picture it chose with a later one (a shaking picture
+    /// with in-between frames).
+    /// (Fields passed apart: `present_inner` holds other fields borrowed.)
+    fn out_texture(device: &gpu::Device, ring: &mut Vec<gpu::Texture>, full_logged: &mut bool, w: u32, h: u32, format: gpu::TextureFormat) -> gpu::Texture {
+        /// At most this many; past it the least recently drawn is reused.
+        const MAX: usize = 6;
+        ring.retain(|t| t.width() == w && t.height() == h && t.format() == format);
+        let at = match ring.iter().position(|t| t.is_unique()) {
+            Some(i) => i,
+            None if ring.len() < MAX => {
+                ring.push(device.create_texture(&gpu::TextureDescriptor {
+                    label: Some("display"),
+                    size: gpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: gpu::TextureDimension::D2,
+                    format,
+                    usage: gpu::TextureUsages::RENDER_ATTACHMENT | gpu::TextureUsages::COPY_SRC | gpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                    texture_binding_view_dimension: None,
+                }));
+                ring.len() - 1
+            }
+            None => {
+                if !*full_logged {
+                    *full_logged = true;
+                    eprintln!("sor-render: all {MAX} picture textures still in use; reusing the oldest");
+                }
+                0
+            }
+        };
+        // Most recently drawn last.
+        let t = ring.remove(at);
+        ring.push(t.clone());
+        t
+    }
+
     pub fn present(&mut self, regs: &PrivRegs, mem: &LocalMemory) -> Option<gpu::Texture> {
         let t = std::time::Instant::now();
         let out = self.present_inner(regs, mem);
@@ -3570,33 +3616,7 @@ impl Renderer {
                 },
             ],
         });
-        // One output texture, reused while the size holds (drawing into it
-        // is ordered after any use of the last picture on the same queue).
-        let reuse = self
-            .out
-            .as_ref()
-            .filter(|t| t.width() == ow && t.height() == oh && t.format() == out_format)
-            .cloned();
-        let out = reuse.unwrap_or_else(|| {
-            self.device.create_texture(&gpu::TextureDescriptor {
-                label: Some("display"),
-                size: gpu::Extent3d {
-                    width: ow,
-                    height: oh,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: gpu::TextureDimension::D2,
-                format: out_format,
-                usage: gpu::TextureUsages::RENDER_ATTACHMENT
-                    | gpu::TextureUsages::COPY_SRC
-                    | gpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-                texture_binding_view_dimension: None,
-            })
-        });
-        self.out = Some(out.clone());
+        let out = Self::out_texture(&self.device, &mut self.out, &mut self.out_full_logged, ow, oh, out_format);
         let native = {
             let view = out.create_view(&Default::default());
             match native_gs::fs_hook(&mut self.scene, &self.device, &self.queue) {
