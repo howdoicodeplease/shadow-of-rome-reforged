@@ -15,6 +15,7 @@ use crate::{Context, Error, Result, VkCtx};
 use ash::vk;
 use gpu_allocator::vulkan::{Allocation, AllocationCreateDesc, AllocationScheme};
 pub use gpu_allocator::MemoryLocation;
+use std::collections::HashMap;
 use std::ffi::CStr;
 use std::sync::{Arc, Mutex};
 
@@ -579,23 +580,25 @@ pub fn timestamp_period(ctx: &Context) -> f32 {
 /// The queue: command buffers, submissions on a timeline semaphore.
 pub struct Queue {
     ctx: Arc<Context>,
-    pool: Mutex<vk::CommandPool>,
+    /// Command pools not in use. Each command buffer gets a pool of its
+    /// own: Vulkan requires a pool to be externally synchronised for every
+    /// call on any command buffer allocated from it (recording included),
+    /// and `sor-gpu` records on several threads at once (main thread and
+    /// render thread). A pool is reset and reused once its buffer is freed.
+    idle_pools: Mutex<Vec<vk::CommandPool>>,
+    /// The pool each live command buffer came from.
+    owners: Mutex<HashMap<vk::CommandBuffer, vk::CommandPool>>,
     timeline: vk::Semaphore,
     next: Mutex<u64>,
 }
 
 impl Queue {
     pub fn new(ctx: &Arc<Context>) -> Result<Self> {
-        let pci = vk::CommandPoolCreateInfo::default()
-            .queue_family_index(ctx.queue_family)
-            .flags(vk::CommandPoolCreateFlags::TRANSIENT | vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
-        // SAFETY: valid device and create info.
-        let pool = unsafe { ctx.device.create_command_pool(&pci, None) }.ctx("vkCreateCommandPool")?;
         let mut ti = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
         let sci = vk::SemaphoreCreateInfo::default().push_next(&mut ti);
         // SAFETY: valid device and create info.
         let timeline = unsafe { ctx.device.create_semaphore(&sci, None) }.ctx("vkCreateSemaphore")?;
-        Ok(Queue { ctx: ctx.clone(), pool: Mutex::new(pool), timeline, next: Mutex::new(1) })
+        Ok(Queue { ctx: ctx.clone(), idle_pools: Mutex::new(Vec::new()), owners: Mutex::new(HashMap::new()), timeline, next: Mutex::new(1) })
     }
 
     pub fn ctx(&self) -> &Arc<Context> {
@@ -604,12 +607,29 @@ impl Queue {
 
     /// A fresh command buffer, begun.
     pub fn begin(&self) -> Result<vk::CommandBuffer> {
-        let pool = self.pool.lock().unwrap();
-        let ai = vk::CommandBufferAllocateInfo::default().command_pool(*pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1);
-        // SAFETY: the pool is locked.
-        let cb = unsafe { self.ctx.device.allocate_command_buffers(&ai) }.ctx("vkAllocateCommandBuffers")?[0];
+        let reused = self.idle_pools.lock().unwrap().pop();
+        let pool = match reused {
+            Some(p) => p,
+            None => {
+                let pci = vk::CommandPoolCreateInfo::default()
+                    .queue_family_index(self.ctx.queue_family)
+                    .flags(vk::CommandPoolCreateFlags::TRANSIENT);
+                // SAFETY: valid device and create info.
+                unsafe { self.ctx.device.create_command_pool(&pci, None) }.ctx("vkCreateCommandPool")?
+            }
+        };
+        let ai = vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1);
+        // SAFETY: the pool is idle and now only this call uses it.
+        let cb = match unsafe { self.ctx.device.allocate_command_buffers(&ai) }.ctx("vkAllocateCommandBuffers") {
+            Ok(v) => v[0],
+            Err(e) => {
+                self.idle_pools.lock().unwrap().push(pool);
+                return Err(e);
+            }
+        };
+        self.owners.lock().unwrap().insert(cb, pool);
         let bi = vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-        // SAFETY: fresh command buffer.
+        // SAFETY: fresh command buffer; its pool has no other user.
         unsafe { self.ctx.device.begin_command_buffer(cb, &bi) }.ctx("vkBeginCommandBuffer")?;
         Ok(cb)
     }
@@ -625,9 +645,16 @@ impl Queue {
         if cbs.is_empty() {
             return;
         }
-        let pool = self.pool.lock().unwrap();
-        // SAFETY: the GPU is done with them; pool locked.
-        unsafe { self.ctx.device.free_command_buffers(*pool, cbs) };
+        for &cb in cbs {
+            let Some(pool) = self.owners.lock().unwrap().remove(&cb) else { continue };
+            // SAFETY: the GPU is done with `cb`, and `pool` holds only it,
+            // so no other thread uses the pool now.
+            unsafe {
+                self.ctx.device.free_command_buffers(pool, &[cb]);
+                let _ = self.ctx.device.reset_command_pool(pool, vk::CommandPoolResetFlags::empty());
+            }
+            self.idle_pools.lock().unwrap().push(pool);
+        }
     }
 
     /// Submits ended command buffers in order; returns the timeline value
@@ -636,6 +663,7 @@ impl Queue {
     pub fn submit(&self, cbs: &[vk::CommandBuffer], waits: &[(vk::Semaphore, vk::PipelineStageFlags2)], signals: &[(vk::Semaphore, u64)]) -> Result<u64> {
         let mut next = self.next.lock().unwrap();
         let value = *next;
+        let _q = self.ctx.queue_lock.lock().unwrap();
         let w: Vec<vk::SemaphoreSubmitInfo> = waits.iter().map(|(s, st)| vk::SemaphoreSubmitInfo::default().semaphore(*s).stage_mask(*st)).collect();
         let mut sg: Vec<vk::SemaphoreSubmitInfo> = signals
             .iter()
@@ -644,7 +672,7 @@ impl Queue {
         sg.push(vk::SemaphoreSubmitInfo::default().semaphore(self.timeline).value(value).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS));
         let c: Vec<vk::CommandBufferSubmitInfo> = cbs.iter().map(|&cb| vk::CommandBufferSubmitInfo::default().command_buffer(cb)).collect();
         let si = [vk::SubmitInfo2::default().wait_semaphore_infos(&w).command_buffer_infos(&c).signal_semaphore_infos(&sg)];
-        // SAFETY: submissions are serialised by the `next` lock; command
+        // SAFETY: the queue is locked (`queue_lock`); command
         // buffers are ended and their objects kept alive by the caller.
         unsafe { self.ctx.device.queue_submit2(self.ctx.queue, &si, vk::Fence::null()) }.ctx("vkQueueSubmit2")?;
         *next += 1;
@@ -694,7 +722,12 @@ impl Drop for Queue {
         // SAFETY: all work is finished.
         unsafe {
             self.ctx.device.destroy_semaphore(self.timeline, None);
-            self.ctx.device.destroy_command_pool(*self.pool.lock().unwrap(), None);
+            for p in self.idle_pools.get_mut().unwrap().drain(..) {
+                self.ctx.device.destroy_command_pool(p, None);
+            }
+            for (_, p) in self.owners.get_mut().unwrap().drain() {
+                self.ctx.device.destroy_command_pool(p, None);
+            }
         }
     }
 }

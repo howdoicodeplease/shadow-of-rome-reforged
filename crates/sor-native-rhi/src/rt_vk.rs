@@ -524,7 +524,10 @@ impl RtVk {
         // SAFETY: the host does not use the queue during this call (module
         // docs); the command buffer is ended and everything it uses is kept
         // until the timeline reaches `serial`.
+        let _q = self.ctx.queue_lock.lock().unwrap();
+        // SAFETY: see above; the queue is locked.
         unsafe { self.ctx.device.queue_submit2(self.ctx.queue, &si, vk::Fence::null()) }.expect("rt_vk: vkQueueSubmit2");
+        drop(_q);
         Some(self.close(Some(cb)))
     }
 

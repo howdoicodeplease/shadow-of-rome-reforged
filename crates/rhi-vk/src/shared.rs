@@ -140,6 +140,7 @@ pub fn open_shared(adapter: &wgpu::Adapter, desc: &wgpu::DeviceDescriptor, extra
         device_extensions: enabled_out.lock().unwrap().clone(),
         allocator: Mutex::new(Some(allocator)),
         oneshot_pool: Mutex::new(oneshot_pool),
+        queue_lock: Mutex::new(()),
         owns_device: false,
         buffer_device_address: bda,
         robust_image_access: false,

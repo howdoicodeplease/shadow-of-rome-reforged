@@ -524,7 +524,11 @@ impl Swapchain {
             .image_indices(&indices);
         // SAFETY: the frame that signals `render_done` was submitted before
         // this call; the queue and swapchain are live.
-        let r = unsafe { self.swapchain_fn.queue_present(self.ctx.queue, &pi) };
+        let r = {
+            let _q = self.ctx.queue_lock.lock().unwrap();
+            // SAFETY: as above; the queue is locked.
+            unsafe { self.swapchain_fn.queue_present(self.ctx.queue, &pi) }
+        };
         match r {
             Ok(false) if !a.suboptimal => Ok(Presented::Ok),
             Ok(_) => Ok(Presented::Suboptimal),

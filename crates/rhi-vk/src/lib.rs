@@ -123,6 +123,11 @@ pub struct Context {
     pub(crate) allocator: Mutex<Option<gpu_allocator::vulkan::Allocator>>,
     /// Pool for one-shot command buffers ([`Context::submit_now`]).
     pub(crate) oneshot_pool: Mutex<vk::CommandPool>,
+    /// Held for every `vkQueueSubmit2` and `vkQueuePresentKHR` on `queue`:
+    /// Vulkan requires the queue to be externally synchronised, and it is
+    /// used from more than one thread (main thread presents, render thread
+    /// submits). Take it only around the call itself.
+    pub queue_lock: Mutex<()>,
     /// False when the device and instance belong to wgpu ([`shared`]).
     pub(crate) owns_device: bool,
     /// The device was made with buffer device addresses on.
@@ -352,6 +357,7 @@ impl Context {
             device_extensions,
             allocator: Mutex::new(Some(allocator)),
             oneshot_pool: Mutex::new(oneshot_pool),
+            queue_lock: Mutex::new(()),
             owns_device: true,
             buffer_device_address: true,
             robust_image_access: robust_image,

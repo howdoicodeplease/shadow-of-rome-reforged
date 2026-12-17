@@ -27,9 +27,13 @@ impl Context {
         let fence = unsafe { self.device.create_fence(&vk::FenceCreateInfo::default(), None) }.ctx("vkCreateFence")?;
         let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
         let si = [vk::SubmitInfo2::default().command_buffer_infos(&cbs)];
-        // SAFETY: the queue is used from one thread at a time by the owner
-        // of the context; the fence and command buffer are ours.
-        let r = unsafe { self.device.queue_submit2(self.queue, &si, fence) }
+        let submitted = {
+            let _q = self.queue_lock.lock().unwrap();
+            // SAFETY: the queue is locked; the fence and command buffer are
+            // ours.
+            unsafe { self.device.queue_submit2(self.queue, &si, fence) }
+        };
+        let r = submitted
             .ctx("vkQueueSubmit2")
             .and_then(|_| unsafe { self.device.wait_for_fences(&[fence], true, u64::MAX) }.ctx("vkWaitForFences"));
         // SAFETY: the work is finished (or failed to submit), so both can go.
@@ -501,8 +505,10 @@ impl Frames {
             .wait_semaphore_infos(&waits)
             .command_buffer_infos(&cbs)
             .signal_semaphore_infos(&signals)];
-        // SAFETY: as in `submit_now`.
+        let _q = self.ctx.queue_lock.lock().unwrap();
+        // SAFETY: as in `submit_now`; the queue is locked.
         unsafe { self.ctx.device.queue_submit2(self.ctx.queue, &si, vk::Fence::null()) }.ctx("vkQueueSubmit2")?;
+        drop(_q);
         self.done_at[self.slot] = value;
         Ok(value)
     }
