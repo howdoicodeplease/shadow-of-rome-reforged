@@ -65,6 +65,8 @@ fn main() {
     let mut pad2: Vec<(u64, u64, u16, u8, u8)> = Vec::new();
     let mut coop_log: u64 = 0;
     let mut coop_join = false;
+    let mut coop_life: Vec<(u64, u32, i16)> = Vec::new();
+    let mut coop_tp: Vec<(u64, u32, u32)> = Vec::new();
     let mut set_level: Option<sor_machine::difficulty::Level> = None;
     let mut enemy_log: Option<u64> = None;
     let mut hash_log: Option<PathBuf> = None;
@@ -164,6 +166,18 @@ fn main() {
             "--difficulty-hooks" => difficulty = Some(None),
             "--coop" => coop_players = Some(it.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| die("--coop PLAYERS"))),
             "--coop-join" => coop_join = true,
+            "--coop-tp" => {
+                let v = it.next().unwrap_or_default();
+                let p: Vec<u64> = v.split(':').map(|x| x.parse().unwrap_or_else(|_| die("--coop-tp FRAME:PLAYER:BESIDE"))).collect();
+                if p.len() != 3 { die("--coop-tp FRAME:PLAYER:BESIDE"); }
+                coop_tp.push((p[0], p[1] as u32, p[2] as u32));
+            }
+            "--coop-life" => {
+                let v = it.next().unwrap_or_default();
+                let p: Vec<&str> = v.split(':').collect();
+                if p.len() != 3 { die("--coop-life FRAME:PLAYER(1-4):LIFE"); }
+                coop_life.push((p[0].parse().unwrap_or_else(|_| die("frame")), p[1].parse().unwrap_or_else(|_| die("player")), p[2].parse().unwrap_or_else(|_| die("life"))));
+            }
             "--coop-log" => coop_log = it.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| die("--coop-log N")),
             "--enemies" => enemies_pct = Some(it.next().and_then(|v| v.trim_end_matches('%').parse().ok()).unwrap_or_else(|| die("--enemies PERCENT"))),
             "--set-level" => {
@@ -503,6 +517,31 @@ fn main() {
             }
         }
         if let Some(h) = &coop {
+            for &(lf, lp, lv) in &coop_life {
+                if lf == f {
+                    if let Some(m) = boot.machine() {
+                        let a = sor_machine::coop::PLAYER_SLOTS + 4 * (lp - 1);
+                        let w = (0..4).fold(0u32, |v, i| v | (m.ram.rd(a + i) as u32) << (8 * i));
+                        if w != 0 { m.ram.wr(w + sor_machine::coop::LIFE, lv as u16 as u8); m.ram.wr(w + sor_machine::coop::LIFE + 1, (lv as u16 >> 8) as u8); println!("f{f} COOP-LIFE P{lp} = {lv}"); }
+                    }
+                }
+            }
+            for &(tf, tp, tq) in &coop_tp {
+                if tf == f {
+                    if let Some(m) = boot.machine() {
+                        let slot = |m: &mut sor_machine::Machine, p: u32| { let a = sor_machine::coop::PLAYER_SLOTS + 4 * (p - 1); (0..4).fold(0u32, |v, i| v | (m.ram.rd(a + i) as u32) << (8 * i)) };
+                        let (w, q) = (slot(m, tp), slot(m, tq));
+                        if w != 0 && q != 0 {
+                            for base in [0x90u32, 0xa0, 0x390] {
+                                for i in 0..12u32 { let b = m.ram.rd(q + 0x90 + i); m.ram.wr(w + base + i, b); }
+                                let x = f32::from_bits((0..4).fold(0u32, |v, i| v | (m.ram.rd(w + base + i) as u32) << (8 * i))) + 60.0;
+                                for (i, b) in x.to_bits().to_le_bytes().into_iter().enumerate() { m.ram.wr(w + base + i as u32, b); }
+                            }
+                            println!("f{f} COOP-TP P{tp} beside P{tq}");
+                        }
+                    }
+                }
+            }
             for l in h.lock().expect("coop").log.drain(..) {
                 println!("f{f} {l}");
             }
@@ -514,7 +553,7 @@ fn main() {
                         let w = rd(m, sor_machine::coop::PLAYER_SLOTS + 4 * s, 4);
                         if w == 0 { continue; }
                         let (x, y, z) = (f32::from_bits(rd(m, w + 0x90, 4)), f32::from_bits(rd(m, w + 0x94, 4)), f32::from_bits(rd(m, w + 0x98, 4)));
-                        parts.push(format!("P{}:{w:x} act{} pad{} hp{} @({x:.0},{y:.0},{z:.0})", s + 1, rd(m, w, 1), rd(m, w + sor_machine::coop::PAD_NO, 1), rd(m, w + sor_machine::coop::LIFE, 2) as i16));
+                        parts.push(format!("P{}:{w:x} act{} pad{} hp{} rno{:08x} t{} @({x:.0},{y:.0},{z:.0})", s + 1, rd(m, w, 1), rd(m, w + sor_machine::coop::PAD_NO, 1), rd(m, w + sor_machine::coop::LIFE, 2) as i16, rd(m, w + 0x14, 4).swap_bytes(), rd(m, w + 0x270, 2) as i16));
                     }
                     if std::env::var_os("SOR_COOP_PADS").is_some() { println!("PADS {:?}", m.plat.pads.ports.iter().map(|p| (p.open, p.input.0.connected, p.main_mode)).collect::<Vec<_>>()); }
                     { let st = h.lock().expect("coop"); println!("COOP-STATS swaps {} enemy calls {}", st.swaps, st.enemy_calls); }

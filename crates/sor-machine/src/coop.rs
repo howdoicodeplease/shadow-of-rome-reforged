@@ -63,6 +63,23 @@ pub const PL_RECALC: u32 = 0x0014_ce60;
 pub const CAM_MOVE: u32 = 0x0026_9450;
 /// `classWORK_MAN::get_pl_work_adr(mode, pos)`.
 pub const GET_PL: u32 = 0x0016_e300;
+/// `Pl_move_die(classPLAYER*)`: the death routine (mRno1 0x44). Step 2
+/// counts mTimer0 down and at 0 starts the game over.
+pub const PL_MOVE_DIE: u32 = 0x0016_02d0;
+/// mRno0..mRno3 (routine numbers, one byte each).
+const RNO: u32 = 0x14;
+const RNO_DIE: u8 = 0x44;
+const TIMER0: u32 = 0x270;
+/// classPLAYER::m30 (u64 flags); Pl_move_die sets bit 34 each tick.
+const FLAGS30: u32 = 0x30;
+/// A downed player's mTimer0 while held: HELD + revive progress.
+const HELD: i16 = 0x4000;
+/// Revive: a standing partner within this distance...
+const REVIVE_RANGE: f64 = 140.0;
+/// ...for this many ticks (2 s) brings a downed player back...
+pub const REVIVE_TICKS: i16 = 120;
+/// ...with this share of full life.
+const REVIVE_LIFE_DIV: i16 = 3;
 const SPACING: f32 = 80.0;
 /// `classWORK_MAN::mpPlayer_work[4]`.
 pub const PLAYER_SLOTS: u32 = WORK_MAN + 0x480;
@@ -95,6 +112,8 @@ pub struct State {
     pub swaps: u64,
     /// Enemy calls seen.
     pub enemy_calls: u64,
+    /// Players brought back by a partner.
+    pub revives: u32,
 }
 
 pub type Handle = Arc<Mutex<State>>;
@@ -153,7 +172,7 @@ fn players(g: &mut dyn Guest) -> Vec<(u32, u32)> {
 /// deterministic.
 fn target_for(g: &mut dyn Guest, em: u32, ps: &[(u32, u32)]) -> u32 {
     let t = g.read_u32(em + TARGET);
-    if ps.iter().any(|&(_, w)| w == t) {
+    if ps.iter().any(|&(_, w)| w == t) && (g.read_i16(t + LIFE) >= 0 || !ps.iter().any(|&(_, w)| g.read_i16(w + LIFE) >= 0)) {
         return t;
     }
     let ex = g.read_f32(em + POS).to_f64();
@@ -162,13 +181,45 @@ fn target_for(g: &mut dyn Guest, em: u32, ps: &[(u32, u32)]) -> u32 {
     for &(_, w) in ps {
         let dx = g.read_f32(w + POS).to_f64() - ex;
         let dz = g.read_f32(w + POS + 8).to_f64() - ez;
-        let down = g.read_i16(w + LIFE) <= 0;
+        let down = g.read_i16(w + LIFE) < 0;
         let k = (down, dx * dx + dz * dz, w);
         if best.is_none_or(|b| (k.0, k.1) < (b.0, b.1)) {
             best = Some(k);
         }
     }
-    best.map_or(ps[0].1, |b| b.2)
+    let pick = best.map_or(ps[0].1, |b| b.2);
+    // Its target went down: it turns to a player still standing, for
+    // good (the enemy's own code reads mpTarget too).
+    if ps.iter().any(|&(_, w)| w == t) && g.read_i16(pick + LIFE) >= 0 {
+        g.write_u32(em + TARGET, pick);
+    }
+    pick
+}
+
+/// A player who is down (dying routine, life below 0).
+pub fn is_down(g: &mut dyn Guest, w: u32) -> bool {
+    g.read_i16(w + LIFE) < 0 && g.read_u8(w + RNO + 1) == RNO_DIE
+}
+
+/// Offsets for reading a player's down state straight from RAM (hosts):
+/// (mLife, mRno1, mRno2, mTimer0).
+pub const DOWN_FIELDS: (u32, u32, u32, u32) = (LIFE, RNO + 1, RNO + 2, TIMER0);
+
+/// Down state from those fields: None = standing; Some(None) = down,
+/// still falling; Some(Some(p)) = lying, revive progress p of
+/// `REVIVE_TICKS`.
+pub fn down_state(life: i16, rno1: u8, rno2: u8, timer: i16) -> Option<Option<i16>> {
+    if life >= 0 || rno1 != RNO_DIE {
+        return None;
+    }
+    Some((rno2 == 2 && timer >= HELD).then_some(timer - HELD))
+}
+
+/// Revive progress (0..REVIVE_TICKS) of a held, downed player; None when
+/// not held.
+pub fn revive_progress(g: &mut dyn Guest, w: u32) -> Option<i16> {
+    let (l, r1, r2, t) = DOWN_FIELDS;
+    down_state(g.read_i16(w + l), g.read_u8(w + r1), g.read_u8(w + r2), g.read_i16(w + t)).flatten()
 }
 
 impl CoopHooks {
@@ -287,6 +338,67 @@ impl CoopHooks {
     }
 
     /// Before `classAREA::area_init`: how many players it creates.
+    /// Downed, not dead: while another player stands, a player's death
+    /// routine stops at its last step (lying on the ground) instead of
+    /// running out into the game over. A partner standing close for
+    /// `REVIVE_TICKS` brings them back. Progress lives in the downed
+    /// player's mTimer0 (guest RAM), so snapshots and rollback keep it.
+    /// Returns true when the call is to be skipped (just revived).
+    fn die_tick(&mut self, g: &mut dyn Guest, pl: u32) -> bool {
+        if std::env::var_os("SOR_COOP_DIEDBG").is_some() {
+            let (r2, t) = (g.read_u8(pl + RNO + 2), g.read_i16(pl + TIMER0));
+            lock(&self.st).log.push(format!("DIE {pl:x} rno2 {r2} t {t}"));
+        }
+        if g.read_u8(pl + RNO + 2) != 2 {
+            return false;
+        }
+        let t = g.read_i16(pl + TIMER0);
+        if t < HELD && t > 1 {
+            return false; // still falling: the game's own count
+        }
+        let mut ps = players(g);
+        // Inside a swapped call (player 2's own routine), slot 0 holds the
+        // swapped-in player: the real player 1 is the outermost saved one.
+        if let (Some(&p1), Some(first)) = (self.swapped.iter().find(|&&w| w != 0), ps.first_mut()) {
+            if first.0 == 0 {
+                first.1 = p1;
+            }
+        }
+        let standing: Vec<u32> = ps.iter().map(|&(_, w)| w).filter(|&w| w != pl && g.read_i16(w + LIFE) >= 0).collect();
+        if standing.is_empty() {
+            // Everyone is down: let the count run out (game over).
+            if t >= HELD {
+                g.write_u16(pl + TIMER0, (1) as u16);
+            }
+            return false;
+        }
+        let mut progress = if t >= HELD { t - HELD } else { 0 };
+        let (x, z) = (g.read_f32(pl + POS).to_f64(), g.read_f32(pl + POS + 8).to_f64());
+        let near = standing.iter().any(|&w| {
+            let dx = g.read_f32(w + POS).to_f64() - x;
+            let dz = g.read_f32(w + POS + 8).to_f64() - z;
+            dx * dx + dz * dz <= REVIVE_RANGE * REVIVE_RANGE
+        });
+        progress = if near { progress + 1 } else { (progress - 2).max(0) };
+        if progress >= REVIVE_TICKS {
+            let max = g.read_i16(pl + LIFE - 2);
+            g.write_u16(pl + LIFE, ((max / REVIVE_LIFE_DIV).max(1)) as u16);
+            for (i, v) in [1u8, 0, 0, 0].into_iter().enumerate() {
+                g.write_u8(pl + RNO + i as u32, v);
+            }
+            g.write_u16(pl + TIMER0, (0) as u16);
+            let f = g.read_u64(pl + FLAGS30);
+            g.write_u64(pl + FLAGS30, f & !0x4_0000_0000);
+            let mut st = lock(&self.st);
+            st.revives += 1;
+            st.log.push(format!("COOP revived {pl:x}"));
+            return true;
+        }
+        // Pl_move_die takes one off before it checks for 0.
+        g.write_u16(pl + TIMER0, (HELD + progress + 1) as u16);
+        false
+    }
+
     fn before_area(&mut self, g: &mut dyn Guest) {
         let want = lock(&self.st).want.min(4);
         if want > 1 {
@@ -328,7 +440,7 @@ impl CallHook for CoopHooks {
     }
 
     fn addrs(&self) -> Vec<u32> {
-        vec![AREA_INIT, PLAYER_MOVE, CAM_MOVE, EM_MAIN, EM_RECALC, PL_MAIN, PL_AFTER, PL_RECALC, GET_PL]
+        vec![AREA_INIT, PLAYER_MOVE, CAM_MOVE, EM_MAIN, EM_RECALC, PL_MAIN, PL_AFTER, PL_RECALC, GET_PL, PL_MOVE_DIE]
     }
 
     fn before(&mut self, cx: &mut HookCx<'_>, call: &mut Call) {
@@ -341,6 +453,12 @@ impl CallHook for CoopHooks {
             PLAYER_MOVE => self.join(g),
             CAM_MOVE => self.camera_in(g),
             GET_PL => self.redirect_get_pl(g, call),
+            PL_MOVE_DIE => {
+                let pl = call.int.first().copied().unwrap_or(0) as u32;
+                if self.die_tick(g, pl) {
+                    call.ret = Some((0, sor_ps2::Ps2F32::ZERO));
+                }
+            }
             _ => self.swap_in(g, call),
         }
     }
@@ -353,7 +471,7 @@ impl CallHook for CoopHooks {
         match call.addr {
             AREA_INIT => self.after_area(g),
             CAM_MOVE => self.camera_out(g),
-            PLAYER_MOVE | GET_PL => {}
+            PLAYER_MOVE | GET_PL | PL_MOVE_DIE => {}
             _ => self.swap_out(g),
         }
     }
