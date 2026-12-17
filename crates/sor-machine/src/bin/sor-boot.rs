@@ -251,8 +251,36 @@ fn main() {
     });
     let oct = octavian.and_then(|mo| {
         sor_machine::octavian::set_mode(mo);
+        sor_machine::octavian::set_recap(std::env::var("SOR_OCT_RECAP").map_or(true, |v| v != "0"));
+        sor_machine::octavian::set_coins(std::env::var("SOR_OCT_COINS").map_or(true, |v| v != "0"));
         boot.machine().map(sor_machine::octavian::install)
     });
+    // Census/test aid: an event that calls a sub-script its area did not
+    // load (warped in) is passed over instead of jumping to 0.
+    if std::env::var_os("SOR_SCRIPT_GUARD").is_some() {
+        struct Guard;
+        impl sor_machine::hooks::CallHook for Guard {
+            fn name(&self) -> &str {
+                "script guard"
+            }
+            fn addrs(&self) -> Vec<u32> {
+                vec![0x002a_ab30]
+            }
+            fn before(&mut self, cx: &mut sor_machine::hooks::HookCx<'_>, call: &mut sor_machine::hooks::Call) {
+                let ev = call.int.first().copied().unwrap_or(0) as u32;
+                let g = cx.guest();
+                let p = g.read_u32(ev.wrapping_add(0x2b0));
+                let id = u32::from(g.read_u8(p.wrapping_add(1)));
+                if g.read_u32(0x004b_fa04) <= id {
+                    g.write_u32(ev.wrapping_add(0x2b0), p.wrapping_add(2));
+                    call.ret = Some((1, sor_ps2::Ps2F32::ZERO));
+                }
+            }
+        }
+        if let Some(m) = boot.machine() {
+            m.hooks.get_or_insert_with(|| Box::new(sor_machine::hooks::Hooks::new())).add(Box::new(Guard));
+        }
+    }
     let story = std::env::var_os("SOR_STORY_TRACE").and_then(|_| boot.machine().map(sor_machine::story_trace::install));
     let mut story_state: Vec<u8> = Vec::new();
     let hap_q = if haptics { boot.machine().map(sor_machine::haptics::install) } else { None };
@@ -346,6 +374,9 @@ fn main() {
                 let (areas, _) = sor_machine::debug::catalog(m);
                 for a in &areas {
                     println!("AREA {:03x} sections {}", a.area, a.sections.len());
+                    for s in &a.sections {
+                        println!("  SECTION {:03x} scene {}..{:?} wp {} om {} em {}", a.area, s.scene, s.last, s.wp_set, s.om_set, s.em_set);
+                    }
                 }
                 for c in 0..48u8 {
                     println!("CHAPTER {c} {:?}", sor_machine::debug::chapter_name(m, c));
@@ -357,6 +388,36 @@ fn main() {
                 if let Some(m) = boot.machine() {
                     for (l, no, s) in sor_machine::debug::loaded_messages(m) {
                         println!("MSG {l} {no}: {s}");
+                    }
+                }
+            }
+        }
+        if let Ok(v) = std::env::var("SOR_WORK_DUMP") {
+            if v.split(',').any(|x| x.parse::<u64>().ok() == Some(f as u64)) {
+                if let Some(m) = boot.machine() {
+                    let r32 = |m: &mut sor_machine::Machine, a: u32| {
+                        u32::from_le_bytes([0, 1, 2, 3].map(|i| m.ram.rd(a + i)))
+                    };
+                    let area = r32(m, 0x4be2e8) & 0xffff;
+                    println!("WORKS f{f} area {area:03x} gold {:?}", (0..4).map(|i| r32(m, 0x551c00 + i * 4)).collect::<Vec<_>>());
+                    let brk: Vec<u32> = (0..16).map(|i| r32(m, 0x552264 + i * 4)).collect();
+                    println!("BREAK {brk:08x?}");
+                    for l in 0..16u32 {
+                        let mut p = r32(m, 0x4e69e0 + l * 4);
+                        let mut n = 0;
+                        while p != 0 && n < 4096 {
+                            let w = r32(m, p + 4);
+                            if w != 0 {
+                                let b = |m: &mut sor_machine::Machine, o: u32| m.ram.rd(w + o);
+                                let gf = u16::from_le_bytes([b(m, 0x6b0), b(m, 0x6b1)]);
+                                println!(
+                                    "W l{l} {w:08x} id {:02x} k{:02x} f{:02x} item {:02x}x{} get {gf:x} vt {:08x}",
+                                    b(m, 2), b(m, 1), b(m, 0), b(m, 0x696), b(m, 0x697), r32(m, w + 0x4)
+                                );
+                            }
+                            p = r32(m, p);
+                            n += 1;
+                        }
                     }
                 }
             }

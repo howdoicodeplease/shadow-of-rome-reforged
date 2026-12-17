@@ -27,7 +27,7 @@
 //! The host shows a recap card for the skipped mission when
 //! [`Ctl::recap`] is set (see `app/reforged/src/octavian_recap.rs`).
 
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::hooks::{Call, CallHook, HookCx};
@@ -125,6 +125,37 @@ pub fn mode() -> Mode {
     }
 }
 
+static RECAP: AtomicBool = AtomicBool::new(true);
+static COINS: AtomicBool = AtomicBool::new(true);
+
+/// Whether a skipped mission ends with its recap card (the host reads
+/// [`Ctl::recap`] only when this is on).
+pub fn set_recap(on: bool) {
+    RECAP.store(on, Ordering::Relaxed);
+}
+
+pub fn recap_on() -> bool {
+    RECAP.load(Ordering::Relaxed)
+}
+
+/// Whether a skipped mission's Fortune Coins are added to Octavianus's
+/// purse ([`Mission::coins`]).
+pub fn set_coins(on: bool) {
+    COINS.store(on, Ordering::Relaxed);
+}
+
+pub fn coins_on() -> bool {
+    COINS.load(Ordering::Relaxed)
+}
+
+/// `classSCENARIO::mGold[1]`: Octavianus's Fortune Coins, counted in
+/// silver (a gold coin is 16, `classSCENARIO::item_add` items 3 and 4),
+/// capped at 99999 like the game does. Group 1 is what
+/// `classSHOP::goods_get` and the pick-ups use while the player is
+/// Octavianus (`Global` +0x138 kind 1).
+pub const OCT_GOLD: u32 = SAVEDATA + 4;
+const GOLD_CAP: i32 = 99_999;
+
 /// An (area, scene) pair: where the game's event table keeps an event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Place {
@@ -161,6 +192,10 @@ pub struct Mission {
     /// What the mission shows and tells, for the recap card: from the
     /// game's own dialogue and story texts for these scenes.
     pub recap: &'static [&'static str],
+    /// The Fortune Coins the mission's areas hold, in silver (gold = 16),
+    /// counted from the game's own object, guard and item sets for those
+    /// areas and scenes (`docs/OCTAVIANUS_SKIP.md`, coin census).
+    pub coins: u16,
 }
 
 impl Mission {
@@ -187,6 +222,7 @@ pub static MISSIONS: &[Mission] = &[
             "A Senator tells Octavianus he saw Vipsanius with Caesar's blood on his hands. The Senate will decide Vipsanius' fate the next day.",
             "Old Pansa, once Caesar's most trusted agent, owes his life to Octavianus' family. He offers to teach Octavianus the art of stealth and help him find the truth.",
         ],
+        coins: 0,
     },
     Mission {
         id: "senate-meeting-hall",
@@ -202,6 +238,7 @@ pub static MISSIONS: &[Mission] = &[
             "Maecenas, Antonius' secretary, proposes gladiatorial games across the provinces. The champion will become Vipsanius' executioner. Antonius approves.",
             "The Senate also agrees to the public execution of Vipsania, Agrippa's mother.",
         ],
+        coins: 40,
     },
     Mission {
         id: "syracuse-prison",
@@ -217,6 +254,7 @@ pub static MISSIONS: &[Mission] = &[
             "Vipsanius swears he did not kill Caesar. He was there when Caesar died, and Caesar's last words were \"Et tu, Brute?\"",
             "The guards raise the alarm. Vipsanius stays behind so they can escape, and begs Agrippa to uncover the truth.",
         ],
+        coins: 24,
     },
     Mission {
         id: "follow-cicero",
@@ -231,6 +269,7 @@ pub static MISSIONS: &[Mission] = &[
             "Cicero meets Marcus Brutus in secret. Marcus says he is glad Caesar is gone, and Cicero scolds him for slipping off to the taverns every night.",
             "Octavianus decides to follow Marcus to his tavern.",
         ],
+        coins: 18,
     },
     Mission {
         id: "the-tavern",
@@ -245,6 +284,7 @@ pub static MISSIONS: &[Mission] = &[
             "Cassius warns that many Senators believe Vipsanius is innocent and the truth will come out. He tells Marcus he must take responsibility. Marcus refuses.",
             "Octavianus follows them both into the quiet streets of the Roman night. Soon after, Cassius is murdered and his body disappears.",
         ],
+        coins: 34,
     },
     Mission {
         id: "tail-maecenas",
@@ -258,6 +298,7 @@ pub static MISSIONS: &[Mission] = &[
             "The trail leads to Antonius' estate. The house once belonged to Pompeius, Caesar's sworn enemy; Antonius took it, though Caesar had ordered it returned to Pompeius' heirs.",
             "Octavianus slips inside the estate.",
         ],
+        coins: 0,
     },
     Mission {
         id: "follow-maecenas",
@@ -272,6 +313,7 @@ pub static MISSIONS: &[Mission] = &[
             "A Valcross commander, shamed because Agrippa killed one of his men, gets Antonius to put Agrippa in the coming chariot race.",
             "Maecenas sees through Octavianus' disguise. Asked why he hid Cassius' body and whether Marcus is the killer, he denies everything, says the news would only harm the games, and warns Octavianus to stop prying.",
         ],
+        coins: 67,
     },
     Mission {
         id: "senate-offices",
@@ -285,6 +327,7 @@ pub static MISSIONS: &[Mission] = &[
             "A list of suspected conspirators is posted all over the city with Marcus' name at the top, and Cicero is now confined in the Senate Offices.",
             "Octavianus gets past the guards and into the Senate House.",
         ],
+        coins: 21,
     },
     // Started by the result of an arena fight (`STAGE_TBL` return flag 2:
     // `classRESULT_TASK::task_exit` switches to Octavianus), so found only
@@ -302,6 +345,7 @@ pub static MISSIONS: &[Mission] = &[
             "His last words are \"Another Brutus...\"",
             "Octavianus is found beside the body, and is now wanted for Cicero's murder.",
         ],
+        coins: 19,
     },
     Mission {
         id: "temple-square",
@@ -315,6 +359,7 @@ pub static MISSIONS: &[Mission] = &[
             "He warns Marcus that the real killer is silencing everyone who knows the truth: Cassius, then Cicero, who blamed Vipsanius to protect Marcus. Marcus is next. Marcus will not say who \"the other Brutus\" is.",
             "Octavianus tells Maecenas that a group of assassins killed Caesar and Vipsanius must be freed. Maecenas only cares that the games run smoothly, but will propose Vipsanius' release to Antonius if Octavianus brings proof.",
         ],
+        coins: 6,
     },
     Mission {
         id: "decius-whereabouts",
@@ -328,6 +373,7 @@ pub static MISSIONS: &[Mission] = &[
             "Beneath the residence Octavianus finds Caesar's letter: the other Brutus is Decius.",
             "A servant tells him General Decius has just left for the temple outside the city.",
         ],
+        coins: 40,
     },
     Mission {
         id: "marcus-last-moments",
@@ -342,6 +388,7 @@ pub static MISSIONS: &[Mission] = &[
             "Marcus confesses he was Caesar's unacknowledged son. He joined the conspirators out of hurt, but could not kill his father.",
             "When Octavianus brings the evidence to Maecenas, Maecenas has him arrested so he cannot disrupt the games.",
         ],
+        coins: 0,
     },
 ];
 
@@ -465,7 +512,9 @@ impl CallHook for Hook {
             GAME_TASK_INIT => {
                 c.guard = false;
                 if let Some(m) = c.done.take() {
-                    c.recap = Some(m);
+                    if recap_on() {
+                        c.recap = Some(m);
+                    }
                 }
                 // The scene this area starts at: its saved progress, which
                 // task_init is about to copy into Scene_no.
@@ -574,6 +623,14 @@ impl CallHook for Hook {
             if k + 1 == m.stops.len() {
                 c.state = State::Idle;
                 c.done = Some(m);
+                // Before the closing event's checkpoint save, so the save
+                // holds them.
+                if coins_on() && m.coins > 0 {
+                    let had = g.read_u32(OCT_GOLD) as i32;
+                    let now = had.saturating_add(i32::from(m.coins)).min(GOLD_CAP).max(had);
+                    g.write_u32(OCT_GOLD, now as u32);
+                    c.notes.push(format!("[octavian] {} Fortune Coins: {had} + {} = {now}\n", m.id, m.coins));
+                }
             } else {
                 c.state = State::InMission(i, k + 1, 0);
             }

@@ -299,8 +299,10 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
     }
     // Octavianus missions: the hook does nothing while they are played
     // (the default), so the original game runs unchanged.
-    let oct_mode = std::env::var("SOR_OCTAVIAN").ok().and_then(|v| sor_machine::octavian::Mode::parse(&v)).unwrap_or(display.octavian);
-    sor_machine::octavian::set_mode(oct_mode);
+    display.apply_octavian();
+    if let Some(m) = std::env::var("SOR_OCTAVIAN").ok().and_then(|v| sor_machine::octavian::Mode::parse(&v)) {
+        sor_machine::octavian::set_mode(m);
+    }
     let octavian = boot.machine().map(sor_machine::octavian::install);
     // Controller haptics: a read-only view of the game's vibration calls.
     let haptic_events = boot.machine().map(sor_machine::haptics::install);

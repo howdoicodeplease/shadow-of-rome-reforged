@@ -395,9 +395,16 @@ pub struct Display {
     /// (Make materials.bat). Vulkan or DX12 renderer only.
     pub materials: bool,
     /// Octavianus's stealth missions (`octavianus_missions`): played (the
-    /// original game), skipped with a recap card, or skipped with their
-    /// cutscenes kept (`sor_machine::octavian`). `SOR_OCTAVIAN` overrides.
+    /// original game, `Mode::Play`) or skipped (`Mode::Skip`); how a skip
+    /// goes is set by the three switches below. `SOR_OCTAVIAN` overrides.
+    /// The hook's mode is [`Display::octavian_mode`].
     pub octavian: sor_machine::octavian::Mode,
+    /// Skipped missions still play their cutscenes (`octavianus_cutscenes`).
+    pub octavian_cutscenes: bool,
+    /// A recap card after a skipped mission (`octavianus_recap`).
+    pub octavian_recap: bool,
+    /// A skipped mission's Fortune Coins are added (`octavianus_coins`).
+    pub octavian_coins: bool,
     /// Play the enhanced (upscaled) movies from `game/movies-hd` when they
     /// exist (`movies = hd`), or always the originals (`movies = original`).
     pub hd_movies: bool,
@@ -609,6 +616,9 @@ impl Display {
             hdr_peak: 0,
             bodies: 0,
             octavian: sor_machine::octavian::Mode::Play,
+            octavian_cutscenes: false,
+            octavian_recap: true,
+            octavian_coins: true,
             draw_distance: 200,
             shadows: 1,
             blood_pools: 256,
@@ -714,9 +724,17 @@ impl Display {
                     None => eprintln!("display.ini: shadows {v} is not one of {SHADOW_LEVELS:?}"),
                 },
                 "octavianus_missions" => match sor_machine::octavian::Mode::parse(v) {
+                    // The first version's third choice: skip, cutscenes kept.
+                    Some(sor_machine::octavian::Mode::SkipKeepCutscenes) => {
+                        self.octavian = sor_machine::octavian::Mode::Skip;
+                        self.octavian_cutscenes = true;
+                    }
                     Some(m) => self.octavian = m,
-                    None => eprintln!("display.ini: octavianus_missions {v} is not play, skip or cutscenes"),
+                    None => eprintln!("display.ini: octavianus_missions {v} is not play or skip"),
                 },
+                "octavianus_cutscenes" => self.octavian_cutscenes = matches!(v.trim().to_ascii_lowercase().as_str(), "on" | "true" | "1" | "yes"),
+                "octavianus_recap" => self.octavian_recap = matches!(v.trim().to_ascii_lowercase().as_str(), "on" | "true" | "1" | "yes"),
+                "octavianus_coins" => self.octavian_coins = matches!(v.trim().to_ascii_lowercase().as_str(), "on" | "true" | "1" | "yes"),
                 "persistent_bodies" => {
                     let v = v.trim().to_ascii_lowercase();
                     match v.as_str() {
@@ -1015,9 +1033,13 @@ impl Display {
              # persistent bodies: how many dead enemies stay on the ground instead of fading\n\
              # out (off or a number; native renderer only, the game itself is unchanged)\n\
              persistent_bodies = {}\n\
-             # Octavianus's stealth missions: play (the original game), skip (a recap card instead)\n\
-             # or cutscenes (skip the sneaking but still watch the mission's cutscenes)\n\
+             # Octavianus's stealth missions: play (the original game) or skip\n\
              octavianus_missions = {}\n\
+             # skipped missions: still play their cutscenes (on/off), show a recap card of what\n\
+             # Octavianus learns (on/off), add the Fortune Coins the mission holds (on/off)\n\
+             octavianus_cutscenes = {}\n\
+             octavianus_recap = {}\n\
+             octavianus_coins = {}\n\
              # draw distance: how far models stay detailed and models and level parts stay drawn,\n\
              # original or a factor 1.5x, 2x, 3x, 4x (drawing only; the game itself is unchanged)\n\
              draw_distance = {}\n\
@@ -1095,7 +1117,10 @@ impl Display {
             self.hdr_paper,
             if self.hdr_peak == 0 { "auto".to_string() } else { self.hdr_peak.to_string() },
             if self.bodies == 0 { "off".to_string() } else { self.bodies.to_string() },
-            self.octavian.as_str(),
+            if self.octavian == sor_machine::octavian::Mode::Play { "play" } else { "skip" },
+            if self.octavian_cutscenes { "on" } else { "off" },
+            if self.octavian_recap { "on" } else { "off" },
+            if self.octavian_coins { "on" } else { "off" },
             draw_distance_name(self.draw_distance),
             SHADOW_LEVELS[self.shadows.min(2) as usize],
             self.blood_pools,
@@ -1231,6 +1256,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn octavianus_switches_round_trip() {
+        use sor_machine::octavian::Mode;
+        let mut d = Display::load(Path::new("no-such-folder-octavian"));
+        assert_eq!(d.octavian_mode(), Mode::Play);
+        assert!(!d.octavian_cutscenes && d.octavian_recap && d.octavian_coins);
+        // The first version's "cutscenes" is skip with cutscenes on.
+        d.parse("octavianus_missions = cutscenes\n");
+        assert_eq!((d.octavian, d.octavian_cutscenes), (Mode::Skip, true));
+        assert_eq!(d.octavian_mode(), Mode::SkipKeepCutscenes);
+        d.parse("octavianus_cutscenes = off\noctavianus_recap = off\noctavianus_coins = off\n");
+        assert_eq!(d.octavian_mode(), Mode::Skip);
+        let dir = std::env::temp_dir().join(format!("sor-oct-ini-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut d2 = Display::load(&dir);
+        d2.parse("octavianus_missions = skip\noctavianus_cutscenes = off\noctavianus_recap = off\noctavianus_coins = off\n");
+        d2.save();
+        let e = Display::load(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!((e.octavian, e.octavian_cutscenes, e.octavian_recap, e.octavian_coins), (Mode::Skip, false, false, false));
+    }
+
+    #[test]
     fn game_fx_switches_round_trip() {
         let mut d = Display::load(Path::new("no-such-folder-game-fx"));
         assert!(d.game_fx.iter().all(|&on| !on));
@@ -1340,6 +1387,9 @@ mod tests {
             hdr_peak: 0,
             bodies: 0,
             octavian: sor_machine::octavian::Mode::Play,
+            octavian_cutscenes: false,
+            octavian_recap: true,
+            octavian_coins: true,
             draw_distance: 100,
             shadows: 0,
             blood_pools: 256,
@@ -1432,5 +1482,23 @@ impl Display {
         use std::sync::atomic::Ordering::Relaxed;
         sor_sim::ports::draw_distance::DRAW_DISTANCE.store(self.draw_distance.clamp(100, 1600), Relaxed);
         sor_native::items::SHADOW_QUALITY.store(self.shadows.min(2), Relaxed);
+    }
+    /// The Octavianus hook's mode from the missions row and the cutscenes
+    /// switch.
+    pub fn octavian_mode(&self) -> sor_machine::octavian::Mode {
+        use sor_machine::octavian::Mode;
+        match (self.octavian, self.octavian_cutscenes) {
+            (Mode::Play, _) => Mode::Play,
+            (_, true) => Mode::SkipKeepCutscenes,
+            (_, false) => Mode::Skip,
+        }
+    }
+
+    /// Hands every Octavianus switch to the hook (F1 changes take effect
+    /// at once).
+    pub fn apply_octavian(&self) {
+        sor_machine::octavian::set_mode(self.octavian_mode());
+        sor_machine::octavian::set_recap(self.octavian_recap);
+        sor_machine::octavian::set_coins(self.octavian_coins);
     }
 }

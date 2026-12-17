@@ -167,9 +167,13 @@ enum Item {
     Pad(usize),
     ResetPad,
     Skip,
-    /// Octavianus's missions: play, skip, or skip but keep the cutscenes
-    /// (`Display::octavian`).
+    /// Octavianus's missions: play or skip (`Display::octavian`).
     Octavianus,
+    /// Skipped missions: cutscenes, recap card, Fortune Coins
+    /// (`Display::octavian_cutscenes` / `_recap` / `_coins`).
+    OctCutscenes,
+    OctRecap,
+    OctCoins,
     Language,
     Hz,
     /// Delta time (`Display::delta_time`).
@@ -270,6 +274,9 @@ fn items(tab: usize) -> Vec<Item> {
             Header("Game"),
             Skip,
             Octavianus,
+            OctCutscenes,
+            OctRecap,
+            OctCoins,
             Language,
             Hz,
             Delta,
@@ -631,6 +638,8 @@ impl SettingsMenu {
         (item == Item::Resolution && ctx.display.mode != Mode::Fullscreen)
             || matches!(item, Item::Strength(i) if ctx.display.effects[i] == EffectMode::Off)
             || matches!(item, Item::PadRow(id) if ctx.pad.greyed(id))
+            || (matches!(item, Item::OctCutscenes | Item::OctRecap | Item::OctCoins)
+                && ctx.display.octavian == sor_machine::octavian::Mode::Play)
     }
 
     /// Changes `item` one step in `dir` (-1, +1), or (0) activates it.
@@ -777,9 +786,20 @@ impl SettingsMenu {
             }
             Item::Octavianus => {
                 use sor_machine::octavian::Mode;
-                let i = Mode::ALL.iter().position(|&x| x == d.octavian).unwrap_or(0);
-                d.octavian = Mode::ALL[cycle(i, Mode::ALL.len())];
-                sor_machine::octavian::set_mode(d.octavian);
+                d.octavian = if d.octavian == Mode::Play { Mode::Skip } else { Mode::Play };
+                d.apply_octavian();
+            }
+            Item::OctCutscenes => {
+                d.octavian_cutscenes = !d.octavian_cutscenes;
+                d.apply_octavian();
+            }
+            Item::OctRecap => {
+                d.octavian_recap = !d.octavian_recap;
+                d.apply_octavian();
+            }
+            Item::OctCoins => {
+                d.octavian_coins = !d.octavian_coins;
+                d.apply_octavian();
             }
             Item::Bodies => {
                 use sor_machine::native::bodies::CAPS;
@@ -2194,6 +2214,9 @@ fn save(item: Item, ctx: &mut Ctx) {
         | Item::HdrBrightness
         | Item::Bodies
         | Item::Octavianus
+        | Item::OctCutscenes
+        | Item::OctRecap
+        | Item::OctCoins
         | Item::DrawDistance
         | Item::Shadows
         | Item::BloodPools
@@ -2285,6 +2308,9 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::ResetPad => "Default controller".into(),
         Item::Skip => "Skip cutscenes".into(),
         Item::Octavianus => "Octavianus missions".into(),
+        Item::OctCutscenes => "  Skipped: cutscenes".into(),
+        Item::OctRecap => "  Skipped: recap card".into(),
+        Item::OctCoins => "  Skipped: Fortune Coins".into(),
         Item::Language => "Language".into(),
         Item::Hz => "Game speed (PAL/NTSC)".into(),
         Item::Delta => "Delta time".into(),
@@ -2418,12 +2444,10 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         Item::MouseCamera => if c.native_camera { "Direct" } else { "Like a stick" }.into(),
         Item::Confirm => if c.circle_back { "Modern" } else { "Original PS2" }.into(),
         Item::Skip => if c.skip_cutscenes { "Every scene" } else { "Original rules" }.into(),
-        Item::Octavianus => match d.octavian {
-            sor_machine::octavian::Mode::Play => "Play",
-            sor_machine::octavian::Mode::Skip => "Skip (recap)",
-            sor_machine::octavian::Mode::SkipKeepCutscenes => "Skip, keep cutscenes",
-        }
-        .into(),
+        Item::Octavianus => if d.octavian == sor_machine::octavian::Mode::Play { "Play" } else { "Skip" }.into(),
+        Item::OctCutscenes => if d.octavian_cutscenes { "Watch" } else { "Skip" }.into(),
+        Item::OctRecap => on_off(d.octavian_recap),
+        Item::OctCoins => if d.octavian_coins { "Add" } else { "Lose" }.into(),
         Item::Language => LANGUAGES[language_index(d.language)].2.into(),
         Item::SaveFolder => match &d.saves.folder {
             SaveFolder::Portable => "Beside the game".into(),
@@ -2529,7 +2553,10 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::Pad(_) => "Select, then press a button. Two buttons trade places when you reuse one.".into(),
         Item::ResetPad => "Put every controller button and stick setting back to the default.".into(),
         Item::Skip => "Every scene: hold Start or Esc to skip any cutscene. Original: only where the game allows.".into(),
-        Item::Octavianus => "Play: the original game. Skip: each stealth mission is replaced by a short recap of what Octavianus learns. Skip, keep cutscenes: the sneaking is skipped but the mission's cutscenes still play. Progress, saves and chapters stay as if the mission was played; Fortune Coins in skipped missions are not collected.".into(),
+        Item::Octavianus => "Play: the original game. Skip: Octavianus's stealth missions are skipped; the three rows below choose whether their cutscenes still play, whether a recap card tells what he learns, and whether the Fortune Coins they hold are added. Progress, saves and chapters stay as if the mission was played.".into(),
+        Item::OctCutscenes => "Watch: a skipped mission's opening, middle and closing cutscenes still play, only the sneaking is skipped. Skip: straight to the end of the mission.".into(),
+        Item::OctRecap => "After a skipped mission, a 16:9 card sums up what Octavianus saw and learned. Press Enter, Space or Cross to go on.".into(),
+        Item::OctCoins => "Add: the Fortune Coins a skipped mission holds (on the ground, in breakable objects and on guards) go into Octavianus's purse, as if he had picked them all up. Lose: no coins, like an unplayed mission.".into(),
         Item::Language => "The game's text and speech language, from the next start.".into(),
         Item::Hz => "The game's own speed, not your screen's refresh rate: 60 Hz is the smooth mode, 50 Hz the original European speed. From the next start. Frames shown a second follow Frame rate cap, VSync and In-between frames.".into(),
         Item::Delta => "Below 60 fps the game keeps its real speed: it runs every 60 Hz step it owes, so gravity, timers, AI and the camera all behave exactly as at 60. Off: the game slows down instead, as on the PS2. Above 60 fps, see In-between frames.".into(),
