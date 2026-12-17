@@ -55,12 +55,24 @@ pub fn scan(dir: &Path, out: &mut Vec<(u64, PathBuf)>) {
             scan(&p, out);
         } else if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")) {
             if let Some(id) = p.file_name().and_then(|n| id_of(&n.to_string_lossy())) {
-                if map_kind(&p).is_none() {
-                    out.push((id, p));
+                match map_kind(&p) {
+                    None => out.push((id, p)),
+                    // A map with no colour file beside it belongs to a
+                    // maps-only pack (sor-matgen's): it is listed too and
+                    // [`TexturePacks::new`] files it under its id.
+                    Some(kind) if !colour_of_map(&p, kind).is_file() => out.push((id, p)),
+                    Some(_) => {}
                 }
             }
         }
     }
+}
+
+/// `<stem>.png` for the map `<stem>_<kind>.png`.
+fn colour_of_map(map: &Path, kind: &str) -> PathBuf {
+    let stem = map.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let base = &stem[..stem.len().saturating_sub(kind.len() + 1)];
+    map.with_file_name(format!("{base}.png"))
 }
 
 /// GS alpha (0-128) to PNG alpha (0-255) and back.
@@ -131,6 +143,10 @@ pub fn encode_png(path: &Path, w: u32, h: u32, texels: &[u32]) -> Result<(), Str
 /// The packs of all loaded mods, plus the optional dump.
 pub struct TexturePacks {
     files: HashMap<u64, PathBuf>,
+    /// Maps from maps-only packs, by texture id, in load order (a later
+    /// map of the same kind wins over earlier ones and over the maps
+    /// beside the colour file).
+    maps: HashMap<u64, Vec<PathBuf>>,
     loaded: HashMap<u64, Option<Arc<Replacement>>>,
     dump: Option<Dumper>,
 }
@@ -163,8 +179,18 @@ impl TexturePacks {
                 .ok()?;
             Some(Dumper { seen, tx })
         });
+        let mut colours = HashMap::new();
+        let mut maps: HashMap<u64, Vec<PathBuf>> = HashMap::new();
+        for (id, p) in files {
+            if map_kind(&p).is_some() {
+                maps.entry(id).or_default().push(p);
+            } else {
+                colours.insert(id, p);
+            }
+        }
         TexturePacks {
-            files: files.into_iter().collect(),
+            files: colours,
+            maps,
             loaded: HashMap::new(),
             dump,
         }
@@ -204,6 +230,22 @@ fn material_maps(colour: &Path) -> Vec<MaterialMap> {
     out
 }
 
+/// Loads `extra` (maps-only pack files, load order) over `maps`: each
+/// replaces an earlier map of the same kind.
+fn overlay_maps(maps: &mut Vec<MaterialMap>, extra: Option<&Vec<PathBuf>>) {
+    for p in extra.into_iter().flatten() {
+        let Some(kind) = map_kind(p) else { continue };
+        match decode_png_as(p, false) {
+            Ok((width, height, texels)) if width > 0 && height > 0 => {
+                maps.retain(|m| m.kind != kind);
+                maps.push(MaterialMap { kind, width, height, texels });
+            }
+            Ok(_) => {}
+            Err(e) => eprintln!("mods: texture {}: {e}", p.display()),
+        }
+    }
+}
+
 impl TextureReplacer for TexturePacks {
     fn replace(&mut self, t: &Texture) -> Option<Arc<Replacement>> {
         if let Some(d) = &mut self.dump {
@@ -214,19 +256,39 @@ impl TextureReplacer for TexturePacks {
         if let Some(r) = self.loaded.get(&t.id) {
             return r.clone();
         }
-        let path = self.files.get(&t.id)?;
-        let r = match decode_png(path) {
-            Ok((w, h, texels)) if w > 0 && h > 0 => Some(Arc::new(Replacement {
-                id: t.id ^ 0x6d6f_645f_7465_7821, // "mod_tex!"
-                width: w,
-                height: h,
-                texels,
-                maps: material_maps(path),
-            })),
-            Ok(_) => None,
-            Err(e) => {
-                eprintln!("mods: texture {}: {e}", path.display());
-                None
+        let extra = self.maps.get(&t.id);
+        let r = match self.files.get(&t.id) {
+            Some(path) => match decode_png(path) {
+                Ok((w, h, texels)) if w > 0 && h > 0 => {
+                    let mut maps = material_maps(path);
+                    overlay_maps(&mut maps, extra);
+                    Some(Arc::new(Replacement {
+                        id: t.id ^ 0x6d6f_645f_7465_7821, // "mod_tex!"
+                        width: w,
+                        height: h,
+                        texels,
+                        maps,
+                    }))
+                }
+                Ok(_) => None,
+                Err(e) => {
+                    eprintln!("mods: texture {}: {e}", path.display());
+                    None
+                }
+            },
+            // Maps only: the game's own colour, with the pack's maps.
+            None => {
+                let mut maps = Vec::new();
+                overlay_maps(&mut maps, Some(extra?));
+                (!maps.is_empty()).then(|| {
+                    Arc::new(Replacement {
+                        id: t.id ^ 0x6d61_7073_6f6e_6c79, // "mapsonly"
+                        width: t.width,
+                        height: t.height,
+                        texels: t.texels.clone(),
+                        maps,
+                    })
+                })
             }
         };
         self.loaded.insert(t.id, r.clone());
@@ -244,6 +306,41 @@ mod tests {
         assert_eq!(id_of("00000000000000ff.png"), Some(255));
         assert_eq!(id_of("1a2b3c4d5e6f7a8b_gate.png"), Some(0x1a2b3c4d5e6f7a8b));
         assert_eq!(id_of("1a2b.png"), None);
+    }
+
+    #[test]
+    fn maps_only_packs() {
+        let dir = std::env::temp_dir().join(format!("sor-mod-maps-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(b.join("sub")).unwrap();
+        // Pack a: colour + normal + roughness for 0xabc.
+        encode_png(&a.join("0000000000000abc.png"), 2, 1, &[0x8000_0001, 0x8000_0002]).unwrap();
+        encode_png(&a.join("0000000000000abc_normal.png"), 1, 1, &[0x8000_0011]).unwrap();
+        encode_png(&a.join("0000000000000abc_roughness.png"), 1, 1, &[0x8000_0012]).unwrap();
+        // Pack b (later): maps only, for 0xabc (overrides roughness) and 0xdef.
+        encode_png(&b.join("sub").join("0000000000000abc_roughness.png"), 1, 1, &[0x8000_0022]).unwrap();
+        encode_png(&b.join("sub").join("0000000000000abc_sss.png"), 1, 1, &[0x8000_0023]).unwrap();
+        encode_png(&b.join("0000000000000def_metal.png"), 1, 1, &[0x8000_0024]).unwrap();
+        let mut files = Vec::new();
+        scan(&a, &mut files);
+        assert_eq!(files.len(), 1, "maps beside their colour are not listed");
+        scan(&b, &mut files);
+        assert_eq!(files.len(), 4);
+        let mut packs = TexturePacks::new(files, None);
+        assert_eq!(packs.len(), 1);
+        let tex = |id: u64| Texture { id, width: 1, height: 1, texels: vec![0x8012_3456], tex0: Tex0(0) };
+        let r = packs.replace(&tex(0xabc)).unwrap();
+        assert_eq!(r.texels, vec![0x8000_0001, 0x8000_0002]);
+        let kinds: Vec<(&str, u32)> = r.maps.iter().map(|m| (m.kind, m.texels[0] & 0xff)).collect();
+        assert_eq!(kinds, vec![("normal", 0x11), ("roughness", 0x22), ("sss", 0x23)]);
+        // Maps only: the game's own texels, with the maps.
+        let r = packs.replace(&tex(0xdef)).unwrap();
+        assert_eq!((r.width, r.texels.clone()), (1, vec![0x8012_3456]));
+        assert_eq!(r.maps[0].kind, "metal");
+        assert!(packs.replace(&tex(0x123)).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

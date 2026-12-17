@@ -2,15 +2,17 @@
 //!
 //! ```text
 //! sor-matgen [--game DIR] [--only PREFIX[,PREFIX..]] [--force] [--preview]
-//!            [--extracted DIR] [--enhanced DIR] [--out DIR] [--threads N]
+//!            [--map-size N] [--extracted DIR] [--enhanced DIR] [--out DIR]
+//!            [--threads N]
 //! ```
 //!
 //! Defaults (from the game folder, `.` unless --game): reads
 //! `extracted/textures` (made by F1 > Game > Modding > Export textures and
 //! models, or `reforged --extract`), takes the upscaled colour from
 //! `mods/enhanced-textures/textures` when the enhance step made one, and
-//! writes the mod `mods/pbr-materials` (colour + `_albedo _normal
-//! _roughness _metal _ao _height _sss`). `mods/pbr-materials/materials.txt`
+//! writes the maps-only mod `mods/pbr-materials` (`_albedo _normal
+//! _roughness _metal _ao _height _sss`, at most --map-size wide, default
+//! 512; 0 = as big as the colour). The colour stays where it is. `mods/pbr-materials/materials.txt`
 //! holds hand corrections (see `sor_matgen::Overrides`). Resumes: textures
 //! whose `_albedo` exists are skipped unless --force.
 
@@ -33,12 +35,14 @@ struct Args {
     force: bool,
     preview: bool,
     threads: usize,
+    map_size: u32,
 }
 
 fn args() -> Result<Args, String> {
     let mut game = PathBuf::from(".");
     let (mut extracted, mut enhanced, mut out) = (None, None, None);
     let (mut only, mut force, mut preview, mut threads) = (Vec::new(), false, false, 0usize);
+    let mut map_size = 512u32;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         let mut val = || it.next().ok_or(format!("{a} needs a value"));
@@ -55,6 +59,7 @@ fn args() -> Result<Args, String> {
                     .collect()
             }
             "--threads" => threads = val()?.parse().map_err(|_| "bad --threads")?,
+            "--map-size" => map_size = val()?.parse().map_err(|_| "bad --map-size")?,
             "--force" => force = true,
             "--preview" => preview = true,
             "-h" | "--help" => {
@@ -90,6 +95,7 @@ fn args() -> Result<Args, String> {
         force,
         preview,
         threads,
+        map_size,
     })
 }
 
@@ -102,9 +108,9 @@ fn write_mod_toml(out: &Path) -> Result<(), String> {
     std::fs::write(
         &p,
         "# Made by sor-matgen from extracted/textures (and the enhanced-textures\n\
-         # upscales when present): every texture with a full PBR material set.\n\
-         # Put it after enhanced-textures in mods/load-order.txt (it includes\n\
-         # the upscaled colour). Hand corrections: materials.txt.\n\
+         # upscales when present): material maps for every texture, no colour.\n\
+         # Keep it after enhanced-textures in mods/load-order.txt so its maps\n\
+         # win. Hand corrections: materials.txt.\n\
          [mod]\nid = \"pbr-materials\"\nname = \"PBR materials (albedo, normal, roughness, metal, AO, height, subsurface)\"\n\
          version = \"1.0.0\"\nauthor = \"Shadow of Rome: Reforged sor-matgen\"\n\
          description = \"Full material sets for the native renderer's PBR and skin shading.\"\ngameplay = false\napi = 1\n",
@@ -183,6 +189,7 @@ fn run() -> Result<(), String> {
                 let r = (|| -> Result<(), String> {
                     let src = colour_source(e, &a.extracted, a.enhanced.as_deref());
                     let (w, h, rgba) = read_png_rgba(&src)?;
+                    let (w, h, rgba) = sor_matgen::shrink_to(w, h, rgba, a.map_size);
                     let set = build(e.id, w, h, &rgba, Kind::of_folder(&e.folder), &overrides);
                     {
                         let mut st = stats.lock().unwrap_or_else(|p| p.into_inner());
@@ -215,7 +222,7 @@ fn run() -> Result<(), String> {
                             &sheet,
                         )?;
                     }
-                    write_set(&dir, &stem, &rgba, &set)
+                    write_set(&dir, &stem, &set)
                 })();
                 match r {
                     Ok(()) => {

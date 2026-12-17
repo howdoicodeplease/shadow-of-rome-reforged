@@ -5,7 +5,6 @@
 //!
 //! | file | holds |
 //! | --- | --- |
-//! | `<id>.png` | the colour the game draws (the upscaled one when the enhance step made it), untouched |
 //! | `<id>_albedo.png` | the colour with the painted-in light taken out (for PBR lighting) |
 //! | `<id>_normal.png` | tangent-space normal, +Y along +v |
 //! | `<id>_roughness.png` | perceptual roughness |
@@ -22,6 +21,11 @@
 //! atlases (a character's skin, belts and armour in one texture) get
 //! per-texel classes. `materials.txt` overrides whole textures or boxes in
 //! them when the guess is wrong (see [`Overrides`]).
+//!
+//! The pack holds maps only (no copy of the colour): the loader attaches
+//! them to whichever colour wins for that id (the enhance step's upscale,
+//! or the game's own texture). Maps are at most `--map-size` (512) wide,
+//! read from the best colour available (the upscale when there is one).
 //!
 //! Deterministic and CPU-only: the same input gives the same files.
 
@@ -803,13 +807,12 @@ pub const SUFFIXES: [&str; 7] = [
     "_albedo",
 ];
 
-/// Writes the colour (as given) and every map as `<dir>/<stem><suffix>.png`.
-pub fn write_set(dir: &Path, stem: &str, colour: &[u8], set: &MaterialSet) -> Result<(), String> {
+/// Writes every map as `<dir>/<stem><suffix>.png` (`_albedo` last).
+pub fn write_set(dir: &Path, stem: &str, set: &MaterialSet) -> Result<(), String> {
     use png::ColorType::{Grayscale, Rgb, Rgba};
     fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let (w, h) = (set.width, set.height);
     let p = |s: &str| dir.join(format!("{stem}{s}.png"));
-    write_png(&p(""), w, h, Rgba, colour)?;
     write_png(&p("_normal"), w, h, Rgb, &set.normal)?;
     write_png(&p("_roughness"), w, h, Grayscale, &set.roughness)?;
     write_png(&p("_metal"), w, h, Grayscale, &set.metal)?;
@@ -817,6 +820,38 @@ pub fn write_set(dir: &Path, stem: &str, colour: &[u8], set: &MaterialSet) -> Re
     write_png(&p("_height"), w, h, Grayscale, &set.height_map)?;
     write_png(&p("_sss"), w, h, Grayscale, &set.sss)?;
     write_png(&p("_albedo"), w, h, Rgba, &set.albedo)
+}
+
+/// Halves an RGBA8 image (2x2 box, colour in linear light, alpha plain)
+/// until it is at most `max` wide and high. `max == 0` keeps it.
+pub fn shrink_to(w: u32, h: u32, rgba: Vec<u8>, max: u32) -> (u32, u32, Vec<u8>) {
+    let (mut w, mut h, mut img) = (w, h, rgba);
+    while max > 0 && (w > max || h > max) && w >= 2 && h >= 2 {
+        let (nw, nh) = (w / 2, h / 2);
+        let mut out = Vec::with_capacity((nw * nh * 4) as usize);
+        for y in 0..nh {
+            for x in 0..nw {
+                let at = |dx: u32, dy: u32, c: usize| {
+                    img[(((2 * y + dy) * w + 2 * x + dx) * 4) as usize + c] as f32 / 255.0
+                };
+                for c in 0..4 {
+                    let v = if c < 3 {
+                        linear_to_srgb(
+                            (0..4)
+                                .map(|k| srgb_to_linear(at(k & 1, k >> 1, c)))
+                                .sum::<f32>()
+                                / 4.0,
+                        )
+                    } else {
+                        (0..4).map(|k| at(k & 1, k >> 1, c)).sum::<f32>() / 4.0
+                    };
+                    out.push((v * 255.0 + 0.5) as u8);
+                }
+            }
+        }
+        (w, h, img) = (nw, nh, out);
+    }
+    (w, h, img)
 }
 
 /// One row of the extractor's `index.csv` that matters here.
@@ -1008,6 +1043,18 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn shrink_halves_until_it_fits() {
+        let img: Vec<u8> = (0..16 * 8)
+            .flat_map(|i| [255, 0, (i % 2 * 255) as u8, 255])
+            .collect();
+        let (w, h, out) = shrink_to(16, 8, img.clone(), 4);
+        assert_eq!((w, h, out.len()), (4, 2, 32));
+        assert_eq!(&out[..4], &[255, 0, 188, 255]); // linear-light average of 0 and 255
+        assert_eq!(shrink_to(16, 8, img.clone(), 0).2, img);
+        assert_eq!(shrink_to(16, 8, img.clone(), 16).2, img);
     }
 
     #[test]
