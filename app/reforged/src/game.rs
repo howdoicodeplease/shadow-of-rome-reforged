@@ -134,6 +134,8 @@ enum UiShown {
 }
 
 struct Game {
+    /// The sim's sound queue (fast transitions drop what their ticks make).
+    sound_out: sor_audio::AudioOut,
     /// The PC audio device playing the game's sound (None: silent).
     _audio: Option<crate::audio::AudioDevice>,
     _args: GameArgs,
@@ -359,6 +361,7 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         look_delta: LookDelta::default(),
         pacer: Default::default(),
         inbetween: Default::default(),
+        sound_out: sound.clone(),
         _audio: crate::audio::start(sound),
     };
     // Bug reports keep the last seconds of graphics input in memory.
@@ -1441,6 +1444,31 @@ impl Game {
         }
     }
 
+    /// Fast area transitions: while the screen is fully faded out between
+    /// areas, runs further ticks back to back (up to ~8 ms of work per
+    /// drawn frame, while the renderer keeps up), with their sound
+    /// dropped. Every tick still runs in order with the same input, so the
+    /// game is unchanged; only the wait is gone.
+    fn fast_transition(&mut self, start: Instant) {
+        const BUDGET: std::time::Duration = std::time::Duration::from_millis(8);
+        let mut n = 0;
+        while n < 600 && start.elapsed() < BUDGET {
+            let covered = self.boot.machine().is_some_and(|m| sor_machine::transition::covered(m));
+            let behind = self.gpu.as_ref().is_some_and(|g| g.rt.pending() > 2);
+            if !covered || behind || self.boot.state != RunState::Running {
+                break;
+            }
+            self.sound_out.set_discard(true);
+            self.tick();
+            n += 1;
+        }
+        self.sound_out.set_discard(false);
+        if n > 0 {
+            // The clock owes nothing for ticks run early.
+            self.last = Instant::now();
+        }
+    }
+
     fn redraw(&mut self) {
         let now = Instant::now();
         self.pacer.drawn(self.display.fps_cap, now);
@@ -1459,8 +1487,13 @@ impl Game {
             if !self.display.delta_time {
                 step.ticks = step.ticks.min(1);
             }
-            for _ in 0..self.debug.ticks(step.ticks) {
+            sor_sim::ports::finish::FAST_LZSS.store(self.display.fast_decompress, std::sync::atomic::Ordering::Relaxed);
+            let ran = self.debug.ticks(step.ticks);
+            for _ in 0..ran {
                 self.tick();
+            }
+            if ran > 0 && self.display.fast_transitions {
+                self.fast_transition(now);
             }
             self.settings.idle_pad(self.gamepads.menu_pad());
         }

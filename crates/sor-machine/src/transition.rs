@@ -1,0 +1,46 @@
+//! Fast area transitions: when the game sits behind a fully faded-out
+//! screen between areas, the PC may run its ticks back to back instead of
+//! one per 1/60 s.
+//!
+//! The game itself is untouched (every tick runs, in order, with the same
+//! input), so RAM stays bit-exact with a normal run; only wall time and the
+//! host's sound output for those ticks change. On the PS2 the screen stays
+//! black for ~2 s after each area change while the music fades out
+//! (`classGAME_TASK::task_move_clear` 0x141730 waits on `bgm_fade_ck_all`
+//! and the fade), then the next area loads (`task_move_init` 0x142750).
+//!
+//! Read only; see [`covered`].
+
+use crate::Machine;
+
+/// Ticks without a movie frame before running ahead (movies fetch one
+/// every other tick).
+const MOVIE_QUIET: u32 = 8;
+/// `classFADE_TASK` object (the full-screen fade).
+const FADE: usize = 0x503b40;
+/// `classFADE_TASK::mFade_attr`: bit 0 running, bit 1 finished, bit 2
+/// fading out. All three: the screen is fully covered by the fade colour.
+const FADE_ATTR: usize = FADE + 8;
+/// Game task step bytes (`mRno0`, `mRno1`): 1,1 = playing an area.
+const GAME_RNO: usize = 0x4c45b0;
+
+/// The screen is fully faded out and the game is between areas (not in an
+/// area's own play step), so ticks can run back to back with nothing to see
+/// or hear missed.
+pub fn covered(m: &Machine) -> bool {
+    // A movie plays above a full fade (one starts inside the first
+    // area's load): never while one has shown a frame lately.
+    if m.movie_quiet < MOVIE_QUIET {
+        return false;
+    }
+    let ram = &m.ram.main;
+    let attr = u32::from_le_bytes([ram[FADE_ATTR], ram[FADE_ATTR + 1], ram[FADE_ATTR + 2], ram[FADE_ATTR + 3]]);
+    if attr & 7 != 7 {
+        return false;
+    }
+    // Only the game task's own between-areas steps: 0 loading the next
+    // area, 2 leaving one (music fade), 3 handing over. Title, movies,
+    // results and menus (mRno0 other than 1) never run ahead, even when a
+    // fade covers the screen (movies play above a full fade).
+    ram[GAME_RNO] == 1 && matches!(ram[GAME_RNO + 1], 0 | 2 | 3)
+}

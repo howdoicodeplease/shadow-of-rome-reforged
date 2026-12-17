@@ -37,6 +37,7 @@ pub mod pctext;
 pub mod pcterms;
 pub mod savedir;
 pub mod snap;
+pub mod transition;
 pub mod screen_fx;
 pub mod sound3d;
 pub mod wide_cull;
@@ -158,6 +159,9 @@ pub struct Machine {
     /// A movie-seen bit set for a PC movie skip, put back when the movie
     /// task ends: (word address, bit).
     movie_forced: Option<(u32, u32)>,
+    /// Ticks since the game last asked for a movie frame (host only, not in
+    /// snapshots; see [`transition::covered`]).
+    pub movie_quiet: u32,
     /// Skip the console-only boot screens (see [`pcboot`]).
     pub pc_boot: Option<pcboot::PcBoot>,
     /// The save screens' memory-card messages speak of the save folder
@@ -465,6 +469,7 @@ impl Machine {
             menu: MenuProbe::default(),
             skip_event: false,
             movie_forced: None,
+            movie_quiet: u32::MAX,
             cam_mouse: None,
             orbit: None,
             orbit_state: None,
@@ -1019,6 +1024,9 @@ impl Ctx {
         } else {
             None
         };
+        if addr == MOVIE_GET_FRAME {
+            self.m().movie_quiet = 0;
+        }
         if addr == MOVIE_GET_FRAME && self.m().skip_event {
             self.force_movie_skip();
         }
@@ -2058,6 +2066,7 @@ impl Boot {
         if self.frames > 0 {
             if let Some(m) = self.m.as_mut() {
                 m.plat.vblank();
+                m.movie_quiet = m.movie_quiet.saturating_add(1);
             }
         }
         self.frames += 1;

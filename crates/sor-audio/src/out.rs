@@ -18,6 +18,9 @@ struct Inner {
     pushed: u64,
     /// The device has started pulling.
     started: bool,
+    /// Pushes are dropped (ticks run ahead of real time, see
+    /// [`AudioOut::set_discard`]).
+    discard: bool,
 }
 
 /// A shared queue of stereo frames. Clones share the queue.
@@ -38,12 +41,21 @@ impl AudioOut {
     pub fn push(&self, frames: &[[i16; 2]]) {
         let Ok(mut q) = self.0.lock() else { return };
         q.pushed += frames.len() as u64;
-        if !q.started {
+        if !q.started || q.discard {
             return;
         }
         q.frames.extend(frames.iter().copied());
         let excess = q.frames.len().saturating_sub(Self::MAX_LATENCY);
         q.frames.drain(..excess);
+    }
+
+    /// While on, frames from the sim are not queued: for ticks the PC runs
+    /// faster than real time (fast area transitions), whose sound would
+    /// otherwise pile up and play late.
+    pub fn set_discard(&self, on: bool) {
+        if let Ok(mut q) = self.0.lock() {
+            q.discard = on;
+        }
     }
 
     /// Fills `out` (interleaved stereo) for the device; silence when empty.

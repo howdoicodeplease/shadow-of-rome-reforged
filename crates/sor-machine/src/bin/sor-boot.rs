@@ -255,6 +255,19 @@ fn main() {
         }
         let __t0 = std::time::Instant::now();
         let out = boot.frame();
+        // Per tick: host time, disc sectors read, whether a fast
+        // transition could run ahead (see sor_machine::transition).
+        if std::env::var_os("SOR_LOAD_LOG").is_some() {
+            use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+            static LAST: AtomicU64 = AtomicU64::new(0);
+            let us = __t0.elapsed().as_micros() as u64;
+            if let Some(m) = boot.machine() {
+                let s = m.plat.cdvd.sectors_read;
+                let d = s - LAST.swap(s, Relaxed);
+                let cov = sor_machine::transition::covered(m);
+                println!("LOADLOG f{f} us {us} sectors {d} covered {}", cov as u8);
+            }
+        }
         if std::env::var_os("SOR_FRAME_TIME").is_some() {
             use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
             static SUM: AtomicU64 = AtomicU64::new(0);

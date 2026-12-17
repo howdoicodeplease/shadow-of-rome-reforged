@@ -383,6 +383,15 @@ pub struct Display {
     /// frame (the game slows down below 60, as the PS2 did). On by default.
     /// (Before Dec 17 2026 "on" stretched only animation steps.)
     pub delta_time: bool,
+    /// Fast area transitions: while the screen is fully faded out between
+    /// areas the game's ticks run back to back (the ~2 s the PS2 waits for
+    /// the music to fade, plus the load), sound for them dropped. The game
+    /// itself runs exactly as before. On by default.
+    pub fast_transitions: bool,
+    /// Fast decompression: the game's resource decompressor runs at host
+    /// speed (same result byte for byte); off runs the original routine
+    /// instruction by instruction, as slow as before. On by default.
+    pub fast_decompress: bool,
     /// How each of the game's full-screen effects is drawn, in
     /// `Effect::ALL` order (all off by default; was all on: the
     /// original look); switched live from the settings menu.
@@ -562,6 +571,8 @@ impl Display {
             language: Language::English,
             sixty_hz: true,
             delta_time: true,
+            fast_transitions: true,
+            fast_decompress: true,
             effects: Default::default(),
             effect_strength: [1.0; Effect::ALL.len()],
             game_fx: [false; GAME_FX.len()],
@@ -724,6 +735,8 @@ impl Display {
                 },
                 "refresh" => self.sixty_hz = !v.trim_end_matches("hz").trim().eq("50"),
                 "delta_time" => self.delta_time = matches!(v.to_ascii_lowercase().as_str(), "on" | "true" | "1"),
+                "fast_transitions" => self.fast_transitions = !matches!(v.to_ascii_lowercase().as_str(), "off" | "false" | "0"),
+                "fast_decompress" => self.fast_decompress = !matches!(v.to_ascii_lowercase().as_str(), "off" | "false" | "0"),
                 "renderer" => match crate::startup::Renderer::parse(v) {
                     Some(r) => self.startup.renderer = r,
                     None => eprintln!("display.ini: unknown renderer {v}"),
@@ -913,6 +926,10 @@ impl Display {
              # delta time: on keeps the game's real speed below 60 fps by running every 60 Hz\n\
              # game step owed (up to 4 a frame, all values exactly as at 60); off = slows down like the PS2\n\
              delta_time = {}\n\
+             # fast area transitions: on skips the black screen between areas (the PS2 waited ~2 s for the music to fade); off = original\n\
+             fast_transitions = {}\n\
+             # fast decompression: on unpacks game data at PC speed (same data, ~10x quicker loads); off = original speed\n\
+             fast_decompress = {}\n\
              # what draws the game: native (the new PC renderer) or ps2 (the PS2 graphics translation)\n\
              renderer = {}\n\
              # the native renderer's systems: all, or a list such as model:native,stage:native\n\
@@ -967,6 +984,8 @@ impl Display {
             LANGUAGES[language_index(self.language)].1,
             if self.sixty_hz { 60 } else { 50 },
             if self.delta_time { "on" } else { "off" },
+            if self.fast_transitions { "on" } else { "off" },
+            if self.fast_decompress { "on" } else { "off" },
             self.startup.renderer.name(),
             if self.startup.native_systems.trim().is_empty() { "all" } else { self.startup.native_systems.trim() },
             self.startup.api.name(),
@@ -1201,6 +1220,8 @@ mod tests {
             language: Language::English,
             sixty_hz: true,
             delta_time: false,
+            fast_transitions: true,
+            fast_decompress: true,
             effects: Default::default(),
             effect_strength: [1.0; Effect::ALL.len()],
             game_fx: [false; GAME_FX.len()],
