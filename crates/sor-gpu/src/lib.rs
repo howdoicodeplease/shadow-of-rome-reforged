@@ -162,10 +162,15 @@ impl Shared {
     }
 
     fn submit_inner(&self, user: Vec<CommandBuffer>, signals: &[(vk::Semaphore, u64)]) -> u64 {
-        let (pending_cb, mut keep, waits) = {
-            let mut p = self.pending.lock().unwrap();
-            (p.cb.take(), std::mem::take(&mut p.keep), std::mem::take(&mut p.waits))
-        };
+        // The pending uploads stay locked until this submission is on the
+        // queue. Two threads submit (main thread: window; render thread:
+        // frames), and either may carry the other's uploads, layout set-ups
+        // and acquire waits. Unlocked, the other thread could submit work
+        // that needs those uploads in between, ahead of them on the queue,
+        // and draw from stale or uninitialised textures (glitches across
+        // the screen).
+        let mut p = self.pending.lock().unwrap();
+        let (pending_cb, mut keep, waits) = (p.cb.take(), std::mem::take(&mut p.keep), std::mem::take(&mut p.waits));
         let mut cbs = Vec::with_capacity(user.len() + 1);
         let mut signals = signals.to_vec();
         if let Some(cb) = pending_cb {
@@ -184,6 +189,8 @@ impl Shared {
         }
         let value = must(self.queue.submit(&cbs, &waits, &signals), "submit");
         self.inflight.lock().unwrap().push_back(InFlight { value, cbs, _keep: keep });
+        // Unlocked before `retire`: buffer-map callbacks may upload.
+        drop(p);
         self.retire();
         value
     }

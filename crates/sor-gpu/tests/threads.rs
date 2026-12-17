@@ -55,3 +55,67 @@ fn record_and_submit_on_two_threads() {
     });
     device.poll(gpu::PollType::wait_indefinitely()).unwrap();
 }
+
+/// One thread uploads into a fresh texture and reads it back while the
+/// other thread keeps submitting. The upload sits in the shared pending
+/// command buffer; whichever thread submits next carries it, and it must
+/// reach the queue before the reading thread's own submit.
+#[test]
+fn upload_then_read_while_other_thread_submits() {
+    let Some((device, queue)) = device() else {
+        eprintln!("no Vulkan device: skipped");
+        return;
+    };
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    const N: u32 = 64;
+    std::thread::scope(|s| {
+        let (device, queue, stop) = (&device, &queue, &stop);
+        s.spawn(move || {
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let enc = device.create_command_encoder(&Default::default());
+                queue.submit([enc.finish()]);
+            }
+        });
+        let readback = device.create_buffer(&gpu::BufferDescriptor {
+            label: Some("readback"),
+            size: (N * N * 4) as u64,
+            usage: gpu::BufferUsages::MAP_READ | gpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut bad = 0;
+        for i in 0..3000u32 {
+            let tex = device.create_texture(&gpu::TextureDescriptor {
+                label: Some("up"),
+                size: gpu::Extent3d { width: N, height: N, depth_or_array_layers: 1 },
+                format: gpu::TextureFormat::Rgba8Unorm,
+                usage: gpu::TextureUsages::COPY_DST | gpu::TextureUsages::COPY_SRC,
+                ..Default::default()
+            });
+            let v = (i % 250) as u8 + 1;
+            let data = vec![v; (N * N * 4) as usize];
+            queue.write_texture(
+                gpu::TexelCopyTextureInfo { texture: &tex, mip_level: 0, origin: gpu::Origin3d::ZERO, aspect: gpu::TextureAspect::All },
+                &data,
+                gpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(N * 4), rows_per_image: Some(N) },
+                gpu::Extent3d { width: N, height: N, depth_or_array_layers: 1 },
+            );
+            let mut enc = device.create_command_encoder(&Default::default());
+            enc.copy_texture_to_buffer(
+                gpu::TexelCopyTextureInfo { texture: &tex, mip_level: 0, origin: gpu::Origin3d::ZERO, aspect: gpu::TextureAspect::All },
+                gpu::TexelCopyBufferInfo {
+                    buffer: &readback,
+                    layout: gpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(N * 4), rows_per_image: Some(N) },
+                },
+                gpu::Extent3d { width: N, height: N, depth_or_array_layers: 1 },
+            );
+            let at = queue.submit([enc.finish()]);
+            device.poll(gpu::PollType::Wait { submission_index: Some(at), timeout: None }).unwrap();
+            let got = readback.slice(..).get_mapped_range().unwrap();
+            if got.iter().any(|&b| b != v) {
+                bad += 1;
+            }
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(bad, 0, "{bad} of 3000 read-backs did not see their upload");
+    });
+}
