@@ -34,6 +34,51 @@ pub struct Acquired {
 /// left native.
 pub type UpgradeFactory<'a> = &'a mut dyn FnMut(*mut *mut core::ffi::c_void) -> bool;
 
+/// HDR output of the swapchain ([`Swapchain::set_hdr`]).
+///
+/// - `Hdr10`: `R10G10B10A2_UNORM` in `RGB_FULL_G2084_NONE_P2020`: the app
+///   writes PQ code values in BT.2020. Works with DLSS frame generation.
+/// - `ScRgb`: `R16G16B16A16_FLOAT` in `RGB_FULL_G10_NONE_P709`: linear
+///   BT.709, 1.0 = 80 nits. Not usable with DLSS frame generation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Hdr {
+    #[default]
+    Off,
+    Hdr10,
+    ScRgb,
+}
+
+impl Hdr {
+    fn format(self) -> (DXGI_FORMAT, DXGI_COLOR_SPACE_TYPE) {
+        match self {
+            Hdr::Off => (DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709),
+            Hdr::Hdr10 => (DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020),
+            Hdr::ScRgb => (DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709),
+        }
+    }
+}
+
+/// HDR10 mastering metadata, in nits ([`Swapchain::set_hdr_metadata`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HdrMetadata {
+    pub max_luminance: f32,
+    pub min_luminance: f32,
+    /// Brightest pixel the content holds (MaxCLL).
+    pub max_content_light: f32,
+    /// Brightest frame average the content holds (MaxFALL).
+    pub max_frame_average: f32,
+}
+
+/// What the display the window is on can show ([`Swapchain::display`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DisplayHdr {
+    /// Windows has HDR switched on for this display.
+    pub hdr_on: bool,
+    pub max_luminance: f32,
+    pub min_luminance: f32,
+    pub max_full_frame_luminance: f32,
+}
+
 /// Whether the system can show torn frames (VSync off really off).
 fn tearing_supported(factory: &IDXGIFactory6) -> bool {
     let mut allow = windows::core::BOOL(0);
@@ -61,6 +106,8 @@ pub struct Swapchain {
     tearing: bool,
     /// Made from Streamline's proxy factory ([`Swapchain::new_with`]).
     pub upgraded: bool,
+    /// HDR in use (`Off` when the display or system cannot).
+    pub hdr: Hdr,
 }
 
 impl Swapchain {
@@ -129,6 +176,7 @@ impl Swapchain {
             images: Vec::new(),
             tearing,
             upgraded,
+            hdr: Hdr::Off,
         };
         s.make_images()?;
         Ok(s)
@@ -204,6 +252,85 @@ impl Swapchain {
         self.extent = (width.max(1), height.max(1));
         self.vsync = vsync;
         self.make_images()
+    }
+
+    /// Switches HDR output on or off: new back-buffer format and colour
+    /// space (waits for the GPU). Returns what is in use after: `Off` when
+    /// the display cannot show the colour space (HDR off in Windows, or an
+    /// SDR display). With frame generation, turn it off around this call
+    /// as for a resize, and ask for `Hdr10` (it does not take scRGB).
+    pub fn set_hdr(&mut self, hdr: Hdr) -> Result<Hdr> {
+        if hdr == self.hdr {
+            return Ok(hdr);
+        }
+        self.ctx.wait_idle()?;
+        self.images.clear();
+        let flags = if self.tearing { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) };
+        let apply = |s: &IDXGISwapChain4, h: Hdr, extent: (u32, u32)| -> bool {
+            let (format, space) = h.format();
+            // SAFETY: the GPU is idle and no back buffer is referenced.
+            if unsafe { s.ResizeBuffers(0, extent.0, extent.1, format, flags) }.is_err() {
+                return false;
+            }
+            // SAFETY: plain queries/sets on the live swapchain.
+            let ok = unsafe { s.CheckColorSpaceSupport(space) }
+                .is_ok_and(|f| f & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT.0 as u32 != 0);
+            ok && unsafe { s.SetColorSpace1(space) }.is_ok()
+        };
+        let got = if apply(&self.swapchain, hdr, self.extent) {
+            hdr
+        } else {
+            // Back to SDR; that must work.
+            if !apply(&self.swapchain, Hdr::Off, self.extent) {
+                return Err(Error::NoDevice("swapchain: could not return to SDR after HDR failed".into()));
+            }
+            Hdr::Off
+        };
+        self.hdr = got;
+        self.format = got.format().0;
+        self.make_images()?;
+        Ok(got)
+    }
+
+    /// Tells the display the content's range (HDR10 metadata, BT.2020
+    /// primaries, D65). False when the swapchain is SDR or DXGI refused.
+    pub fn set_hdr_metadata(&self, m: HdrMetadata) -> bool {
+        if self.hdr == Hdr::Off {
+            return false;
+        }
+        let xy = |x: f32, y: f32| [(x * 50_000.0).round() as u16, (y * 50_000.0).round() as u16];
+        let md = DXGI_HDR_METADATA_HDR10 {
+            RedPrimary: xy(0.708, 0.292),
+            GreenPrimary: xy(0.170, 0.797),
+            BluePrimary: xy(0.131, 0.046),
+            WhitePoint: xy(0.3127, 0.3290),
+            MaxMasteringLuminance: m.max_luminance.max(0.0).round() as u32,
+            // In 0.0001-nit units.
+            MinMasteringLuminance: (m.min_luminance.max(0.0) * 10_000.0).round() as u32,
+            MaxContentLightLevel: m.max_content_light.clamp(0.0, 65_535.0) as u16,
+            MaxFrameAverageLightLevel: m.max_frame_average.clamp(0.0, 65_535.0) as u16,
+        };
+        // SAFETY: the bytes of `md` (plain data) live through the call.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(&md as *const DXGI_HDR_METADATA_HDR10 as *const u8, std::mem::size_of::<DXGI_HDR_METADATA_HDR10>())
+        };
+        // SAFETY: plain call on the live swapchain.
+        unsafe { self.swapchain.SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, Some(bytes)) }.is_ok()
+    }
+
+    /// The display the window is on: whether Windows runs it in HDR and
+    /// its brightness range (`None` when DXGI cannot say).
+    pub fn display(&self) -> Option<DisplayHdr> {
+        // SAFETY: plain queries on live objects.
+        let out = unsafe { self.swapchain.GetContainingOutput() }.ok()?;
+        let out6: IDXGIOutput6 = out.cast().ok()?;
+        let d = unsafe { out6.GetDesc1() }.ok()?;
+        Some(DisplayHdr {
+            hdr_on: d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+            max_luminance: d.MaxLuminance,
+            min_luminance: d.MinLuminance,
+            max_full_frame_luminance: d.MaxFullFrameLuminance,
+        })
     }
 
     /// The swapchain (Streamline's proxy when [`Swapchain::upgraded`]).

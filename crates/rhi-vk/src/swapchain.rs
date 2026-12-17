@@ -16,6 +16,43 @@ use crate::{Context, Error, Result, VkCtx};
 use ash::vk;
 use std::sync::Arc;
 
+/// HDR output of a swapchain ([`Swapchain::set_hdr`]).
+///
+/// - `Hdr10`: 10-bit `A2B10G10R10` (or `A2R10G10B10`) in
+///   `HDR10_ST2084_EXT`: the app writes PQ code values in BT.2020.
+/// - `ScRgb`: `R16G16B16A16_SFLOAT` in `EXTENDED_SRGB_LINEAR_EXT`: linear
+///   BT.709, 1.0 = 80 nits. Not usable with DLSS frame generation (it takes
+///   HDR10 only).
+///
+/// Both need `VK_EXT_swapchain_colorspace` on the instance
+/// ([`HDR_INSTANCE_EXTENSIONS`]); metadata needs `VK_EXT_hdr_metadata` on
+/// the device ([`HDR_DEVICE_EXTENSIONS`]). When the surface offers no such
+/// format the swapchain stays SDR and [`Swapchain::hdr`] says `Off`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Hdr {
+    #[default]
+    Off,
+    Hdr10,
+    ScRgb,
+}
+
+/// Instance extensions HDR output needs (add when the driver has them).
+pub const HDR_INSTANCE_EXTENSIONS: [&std::ffi::CStr; 1] = [ash::ext::swapchain_colorspace::NAME];
+/// Device extensions for HDR metadata (optional: without it the display
+/// guesses the content's range).
+pub const HDR_DEVICE_EXTENSIONS: [&std::ffi::CStr; 1] = [ash::ext::hdr_metadata::NAME];
+
+/// HDR10 mastering metadata, in nits ([`Swapchain::set_hdr_metadata`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HdrMetadata {
+    pub max_luminance: f32,
+    pub min_luminance: f32,
+    /// Brightest pixel the content holds (MaxCLL).
+    pub max_content_light: f32,
+    /// Brightest frame average the content holds (MaxFALL).
+    pub max_frame_average: f32,
+}
+
 /// What [`Swapchain::acquire`] handed out.
 #[derive(Clone, Copy, Debug)]
 pub struct Acquired {
@@ -60,6 +97,10 @@ pub struct Swapchain {
     render_done: Vec<vk::Semaphore>,
     /// Frames in flight, from the surface's minimum image count + 1.
     pub max_frames: usize,
+    /// HDR asked for ([`Swapchain::set_hdr`]) and in use (`Off` when the
+    /// surface could not do it).
+    hdr_want: Hdr,
+    pub hdr: Hdr,
 }
 
 impl Swapchain {
@@ -123,6 +164,8 @@ impl Swapchain {
             acquire: Vec::new(),
             render_done: Vec::new(),
             max_frames: 2,
+            hdr_want: Hdr::Off,
+            hdr: Hdr::Off,
         };
         if let Err(e) = s.create(width, height, vsync) {
             // SAFETY: nothing uses the surface; the context is still alive.
@@ -153,7 +196,12 @@ impl Swapchain {
             .ctx("vkGetPhysicalDeviceSurfaceFormatsKHR")?;
         let modes = unsafe { self.surface_fn.get_physical_device_surface_present_modes(self.ctx.physical, self.surface) }
             .ctx("vkGetPhysicalDeviceSurfacePresentModesKHR")?;
-        let (format, color_space) = pick_format(&formats).ok_or_else(|| Error::NoDevice("the window surface offers no format".into()))?;
+        let colorspace_ext = has_extension(&self.ctx.instance_extensions, ash::ext::swapchain_colorspace::NAME);
+        let (hdr, picked) = match pick_hdr_format(&formats, if colorspace_ext { self.hdr_want } else { Hdr::Off }) {
+            Some(f) => (self.hdr_want, Some(f)),
+            None => (Hdr::Off, pick_format(&formats)),
+        };
+        let (format, color_space) = picked.ok_or_else(|| Error::NoDevice("the window surface offers no format".into()))?;
         let extent = if caps.current_extent.width != u32::MAX {
             caps.current_extent
         } else {
@@ -237,7 +285,43 @@ impl Swapchain {
         self.extent = extent;
         self.present_mode = present_mode;
         self.max_frames = count.max(1) as usize;
+        self.hdr = hdr;
         Ok(())
+    }
+
+    /// Asks for HDR output (or SDR with `Hdr::Off`) and rebuilds the
+    /// swapchain. Check [`Swapchain::hdr`] after: `Off` when the display,
+    /// driver or instance (no `VK_EXT_swapchain_colorspace`) cannot.
+    pub fn set_hdr(&mut self, hdr: Hdr, width: u32, height: u32, vsync: bool) -> Result<()> {
+        if hdr == self.hdr_want && hdr == self.hdr {
+            return Ok(());
+        }
+        self.hdr_want = hdr;
+        self.recreate(width, height, vsync)
+    }
+
+    /// Tells the display the content's range (HDR10, BT.2020 primaries,
+    /// D65). False when the device lacks `VK_EXT_hdr_metadata` or the
+    /// swapchain is SDR.
+    pub fn set_hdr_metadata(&self, m: HdrMetadata) -> bool {
+        if self.hdr == Hdr::Off || !has_extension(&self.ctx.device_extensions, ash::ext::hdr_metadata::NAME) {
+            return false;
+        }
+        let xy = |x: f32, y: f32| vk::XYColorEXT { x, y };
+        let md = vk::HdrMetadataEXT::default()
+            .display_primary_red(xy(0.708, 0.292))
+            .display_primary_green(xy(0.170, 0.797))
+            .display_primary_blue(xy(0.131, 0.046))
+            .white_point(xy(0.3127, 0.3290))
+            .max_luminance(m.max_luminance)
+            .min_luminance(m.min_luminance)
+            .max_content_light_level(m.max_content_light)
+            .max_frame_average_light_level(m.max_frame_average);
+        let f = ash::ext::hdr_metadata::Device::new(&self.ctx.instance, &self.ctx.device);
+        // SAFETY: the swapchain is live and made on this device; the
+        // extension is enabled (checked above).
+        unsafe { f.set_hdr_metadata(&[self.swapchain], &[md]) };
+        true
     }
 
     /// Rebuilds the swapchain for a new window size (or after out-of-date).
@@ -336,7 +420,7 @@ impl Drop for Swapchain {
 }
 
 fn has_extension(list: &[&'static std::ffi::CStr], name: &std::ffi::CStr) -> bool {
-    list.iter().any(|e| *e == name)
+    list.contains(&name)
 }
 
 fn create_semaphores(ctx: &Arc<Context>, n: usize) -> Result<Vec<vk::Semaphore>> {
@@ -360,6 +444,19 @@ fn destroy_semaphores(ctx: &Context, list: &[vk::Semaphore]) {
         // SAFETY: made by this device, and the queue is idle when this runs.
         unsafe { ctx.device.destroy_semaphore(s, None) };
     }
+}
+
+/// The surface format for an HDR mode, if the surface offers one.
+fn pick_hdr_format(formats: &[vk::SurfaceFormatKHR], hdr: Hdr) -> Option<(vk::Format, vk::ColorSpaceKHR)> {
+    let (space, prefer): (vk::ColorSpaceKHR, &[vk::Format]) = match hdr {
+        Hdr::Off => return None,
+        Hdr::Hdr10 => (vk::ColorSpaceKHR::HDR10_ST2084_EXT, &[vk::Format::A2B10G10R10_UNORM_PACK32, vk::Format::A2R10G10B10_UNORM_PACK32]),
+        Hdr::ScRgb => (vk::ColorSpaceKHR::EXTENDED_SRGB_LINEAR_EXT, &[vk::Format::R16G16B16A16_SFLOAT]),
+    };
+    prefer
+        .iter()
+        .find_map(|&p| formats.iter().find(|f| f.format == p && f.color_space == space))
+        .map(|f| (f.format, f.color_space))
 }
 
 /// A format the game can render into without a colour-space conversion:
