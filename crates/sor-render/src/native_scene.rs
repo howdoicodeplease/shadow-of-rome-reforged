@@ -912,6 +912,11 @@ impl Renderer {
             return;
         }
         for (k, m) in uploads.iter_mut() {
+            // Cloth parts (sor-machine native cloth) are re-sent every frame
+            // under keys of their own: never a detailed mesh, skip hashing.
+            if k.addr & 0xffff_0000 == 0xc10f_0000 {
+                continue;
+            }
             let h = sor_native::hdmesh::hash(m);
             let Some(bytes) = tr.hd_mesh(h) else { continue };
             let Some(hd) = sor_native::hdmesh::decode(&bytes).filter(|m| m.vertices.len() >= 3) else {
