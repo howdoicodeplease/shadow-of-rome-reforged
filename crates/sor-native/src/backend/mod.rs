@@ -222,6 +222,11 @@ pub struct Backend {
     /// While an in-between frame is drawn: the real frame's own matrices,
     /// put back as the history when it ends (see `replay_begin`).
     replay_kept: Option<HashMap<PartKey, (Vec<Mat4>, Mat4)>>,
+    /// While an in-between frame is drawn (`begin_replay`): the pose each
+    /// part had one game tick before the one drawn, which its motion
+    /// vectors point back to in place of `history`. Real frames' history
+    /// is left alone by in-between frames.
+    replay_prev: Option<HashMap<PartKey, (Vec<Mat4>, Mat4)>>,
     pub stats: Stats,
     /// Particles, blood decals and water (`fx.rs`).
     fx: fx::FxPipes,
@@ -387,6 +392,7 @@ impl Backend {
             current: HashMap::new(),
             before: HashMap::new(),
             replay_kept: None,
+            replay_prev: None,
             stats: Stats::default(),
             fx: Default::default(),
             shadow: None,
@@ -575,6 +581,14 @@ impl Backend {
         }
     }
 
+    /// The pose `part` had one tick before the in-between frame being
+    /// drawn (see [`Self::replay_begin`]).
+    pub fn set_motion_prev(&mut self, part: PartKey, joints: Vec<Mat4>, ws: Mat4) {
+        if let Some(m) = self.replay_prev.as_mut() {
+            m.insert(part, (joints, ws));
+        }
+    }
+
     /// Ends a frame (each VSync): this frame's part matrices become the
     /// history, and GS-memory textures are dropped (the game may rewrite
     /// local memory between frames).
@@ -592,6 +606,9 @@ impl Backend {
     /// it) starts: its motion vectors are measured from where the parts
     /// were in the frame before the real one, as the real frame's were.
     pub fn replay_begin(&mut self) {
+        // Motion vectors of the parts given by `set_motion_prev` point
+        // there instead (one tick back from the pose drawn).
+        self.replay_prev = Some(HashMap::new());
         if self.replay_kept.is_none() {
             self.replay_kept = Some(std::mem::replace(&mut self.history, self.before.clone()));
         }
@@ -600,6 +617,7 @@ impl Backend {
     /// The in-between frame ended: the real frame's matrices are the
     /// history again (for the next real frame's motion vectors).
     pub fn replay_end(&mut self) {
+        self.replay_prev = None;
         if let Some(h) = self.replay_kept.take() {
             self.history = h;
             self.current.clear();
@@ -883,7 +901,7 @@ impl Backend {
         };
         let (b1, _, textured) = self.tex_bind(&d.material, true)?;
         let m = &d.material;
-        let prev = self.history.get(&d.part).cloned();
+        let prev = self.replay_prev.as_ref().unwrap_or(&self.history).get(&d.part).cloned();
         let prev = prev.as_ref();
         let params = ModelParams {
             wc: d.camera.wc,
@@ -964,7 +982,7 @@ impl Backend {
             return Err("stage mesh groups differ from the draw's");
         }
         let (verts, tris, ranges) = (mesh.verts.clone(), mesh.tris.clone(), mesh.ranges.clone());
-        let prev = self.history.get(&d.part).map(|p| p.1);
+        let prev = self.replay_prev.as_ref().unwrap_or(&self.history).get(&d.part).map(|p| p.1);
         let mut out = Vec::new();
         for (m, &(first, count)) in d.groups.iter().zip(&ranges) {
             if count == 0 {

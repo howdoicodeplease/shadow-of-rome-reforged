@@ -161,7 +161,7 @@ struct Motion {
     size: (u32, u32),
     /// Renderer frame it was last cleared in.
     cleared: u64,
-    /// Renderer frame native 3D last wrote it.
+    /// Real frame (`Taa::ticks`) native 3D last wrote it.
     drawn: u64,
     /// The depth buffer drawn with it (DLSS reads it).
     zkey: u32,
@@ -181,7 +181,11 @@ struct History {
 #[derive(Default)]
 pub(crate) struct Taa {
     pub mode: AntiAliasing,
-    motion: HashMap<u32, Motion>,
+    /// Motion vectors by (frame buffer, in-between frame): in-between
+    /// frames write their own, so a real frame's survive them for its
+    /// display copy (which runs after them: the game shows the previous
+    /// frame).
+    motion: HashMap<(u32, bool), Motion>,
     history: Option<History>,
     pipe: Option<(gpu::RenderPipeline, gpu::BindGroupLayout, gpu::Sampler)>,
     sharpen_pipe: Option<gpu::RenderPipeline>,
@@ -210,26 +214,33 @@ pub(crate) struct Taa {
     /// Upscaler resolution and its result for the present
     /// (`crate::upscale`).
     pub quality: UpscaleQuality,
+    /// Sharpening after the resolve, 0 (none) to 1 (F1 > Display >
+    /// Sharpening); `SOR_TAA_SHARPEN` overrides it.
+    pub sharpen: f32,
     pub(crate) up: crate::upscale::UpState,
     /// Renderer frame of the last resolve with 3D (menus go native).
     pub last_3d: u64,
+    /// Real frames run (motion buffers count as recent by these, not by
+    /// renderer frames, which in-between frames add to).
+    pub(crate) ticks: u64,
+    /// Time of pictures in game ticks: a real frame's display copy shows
+    /// tick `real_copies`, an in-between frame `real_copies + alpha`.
+    /// Motion vectors are one tick long; the resolve scales them by the
+    /// time since the picture DLSS saw last (`t_dlss`) or since the TAA
+    /// history (`t_hist`).
+    real_copies: u64,
+    t_dlss: Option<f64>,
+    t_hist: Option<f64>,
+    /// In an in-between frame: whether its 3D has been drawn yet (its
+    /// first display copy shows the restored real picture and is not
+    /// anti-aliased again).
+    pub(crate) replay_drawn: bool,
     /// For SOR_RENDER_STATS: resolves, resets, cuts.
     pub resolves: u64,
     pub resets: u64,
     pub cuts: u64,
-    /// DLSS with in-between frames: where (alpha between the real frame's
-    /// previous one and it) the last picture DLSS was given stands, so
-    /// each picture's motion vectors are scaled to the step since that one
-    /// (see `dlss_resolve`), and the display copies an in-between frame
-    /// has run so far (its first copies last tick's picture again, which
-    /// is not a new picture for DLSS).
-    pub(crate) sample_alpha: f32,
-    pub(crate) replay_copies: u32,
 }
 
-/// Motion-vector buffers copied aside: texture, cleared, drawn, depth key.
-#[derive(Default)]
-pub(crate) struct MotionSaved(HashMap<u32, (gpu::Texture, u64, u64, u32)>);
 
 /// Turn of more than 45 degrees, or a move of more than this many world
 /// units (~cm), in one frame is a cut.
@@ -426,6 +437,11 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 "#;
 
 impl Taa {
+    pub(crate) fn new() -> Self {
+        Taa { sharpen: SHARPEN, ..Default::default() }
+    }
+
+
     pub fn active(&self) -> bool {
         self.mode != AntiAliasing::Off
     }
@@ -524,6 +540,8 @@ impl Taa {
         self.dlss_out = None;
         self.dlss_error = None;
         self.shown = None;
+        self.t_dlss = None;
+        self.t_hist = None;
         self.up = Default::default();
     }
 
@@ -563,8 +581,35 @@ impl Renderer {
         sor_native::upscale::phase_count((1000.0 * q) as u32, 1000)
     }
 
+    /// Before an in-between frame: what it must leave as it was for the
+    /// next real frame's display copy (the real frame's jitter).
+    pub(crate) fn taa_replay_begin(&mut self) -> [f32; 2] {
+        self.taa.replay_drawn = false;
+        self.taa.jitter_px
+    }
+
+    /// After an in-between frame (see `taa_replay_begin`).
+    pub(crate) fn taa_replay_end(&mut self, jitter: [f32; 2]) {
+        self.taa.jitter_px = jitter;
+        self.taa.replay_drawn = false;
+    }
+
     pub(crate) fn replay_alpha(&self) -> Option<f32> {
         self.replay.alpha
+    }
+
+    /// Sharpening after anti-aliasing, 0 (off) to 1 (F1 > Display >
+    /// Sharpening).
+    pub fn set_sharpening(&mut self, amount: f32) {
+        self.taa.sharpen = amount.clamp(0.0, 1.0);
+    }
+
+    pub fn sharpening(&self) -> f32 {
+        self.taa.sharpen
+    }
+
+    fn taa_sharpness(&self) -> f32 {
+        std::env::var("SOR_TAA_SHARPEN").ok().and_then(|v| v.parse().ok()).unwrap_or(self.taa.sharpen)
     }
 
     pub fn anti_aliasing(&self) -> AntiAliasing {
@@ -586,6 +631,9 @@ impl Renderer {
             return None;
         }
         let replay = self.replay_alpha().is_some();
+        if replay {
+            self.taa.replay_drawn = true;
+        }
         let first = self.taa.started != Some(self.frame);
         if first {
             self.taa.started = Some(self.frame);
@@ -639,54 +687,6 @@ impl Renderer {
         Some((gs(j), cut))
     }
 
-    /// Copies every motion-vector buffer aside (with its frame marks),
-    /// reusing `old`'s textures where they fit: taken after a real frame
-    /// and put back after each in-between frame (`replay`), so the next
-    /// real frame's display copy resolves with the real frame's motion.
-    pub(crate) fn taa_motion_save(&mut self, mut old: MotionSaved) -> MotionSaved {
-        let mut out = MotionSaved::default();
-        if self.taa.motion.is_empty() {
-            return out;
-        }
-        let mut enc = self.device.create_command_encoder(&Default::default());
-        for (&k, m) in &self.taa.motion {
-            let tex = match old.0.remove(&k) {
-                Some((t, ..)) if t.size() == m._tex.size() && t.format() == m._tex.format() => t,
-                _ => self.device.create_texture(&gpu::TextureDescriptor {
-                    label: Some("motion vectors saved"),
-                    size: m._tex.size(),
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: gpu::TextureDimension::D2,
-                    format: m._tex.format(),
-                    usage: gpu::TextureUsages::COPY_DST | gpu::TextureUsages::COPY_SRC,
-                    view_formats: &[],
-                    texture_binding_view_dimension: None,
-                }),
-            };
-            enc.copy_texture_to_texture(m._tex.as_image_copy(), tex.as_image_copy(), m._tex.size());
-            out.0.insert(k, (tex, m.cleared, m.drawn, m.zkey));
-        }
-        self.queue.submit([enc.finish()]);
-        out
-    }
-
-    /// Puts back what `taa_motion_save` copied.
-    pub(crate) fn taa_motion_restore(&mut self, saved: &MotionSaved) {
-        if saved.0.is_empty() {
-            return;
-        }
-        let mut enc = self.device.create_command_encoder(&Default::default());
-        for (k, (t, cleared, drawn, zkey)) in &saved.0 {
-            let Some(m) = self.taa.motion.get_mut(k) else { continue };
-            if t.size() != m._tex.size() || t.format() != m._tex.format() {
-                continue;
-            }
-            enc.copy_texture_to_texture(t.as_image_copy(), m._tex.as_image_copy(), t.size());
-            (m.cleared, m.drawn, m.zkey) = (*cleared, *drawn, *zkey);
-        }
-        self.queue.submit([enc.finish()]);
-    }
 
     /// The motion-vector attachment for frame buffer `key` (made, or
     /// cleared at its first use in a frame).
@@ -697,7 +697,9 @@ impl Renderer {
         let t = self.targets.get(&key)?;
         let size = (t.tex.width(), t.tex.height());
         let frame = self.frame;
-        let fresh = self.taa.motion.get(&key).is_none_or(|m| m.size != size);
+        let tick = self.taa.ticks;
+        let mkey = (key, self.replay_alpha().is_some());
+        let fresh = self.taa.motion.get(&mkey).is_none_or(|m| m.size != size);
         if fresh {
             let tex = self.device.create_texture(&gpu::TextureDescriptor {
                 label: Some("motion vectors"),
@@ -715,9 +717,9 @@ impl Renderer {
                 texture_binding_view_dimension: None,
             });
             let view = tex.create_view(&Default::default());
-            self.taa.motion.insert(key, Motion { _tex: tex, view, size, cleared: u64::MAX, drawn: 0, zkey });
+            self.taa.motion.insert(mkey, Motion { _tex: tex, view, size, cleared: u64::MAX, drawn: 0, zkey });
         }
-        let m = self.taa.motion.get_mut(&key).expect("just made");
+        let m = self.taa.motion.get_mut(&mkey).expect("just made");
         if m.cleared != frame {
             m.cleared = frame;
             let _ = enc.begin_render_pass(&gpu::RenderPassDescriptor {
@@ -734,7 +736,7 @@ impl Renderer {
                 multiview_mask: None,
             });
         }
-        m.drawn = frame;
+        m.drawn = tick;
         m.zkey = zkey;
         Some(&m.view)
     }
@@ -752,24 +754,29 @@ impl Renderer {
         if !self.taa.active() {
             return None;
         }
-        if self.replay_alpha().is_some() && self.taa.mode == AntiAliasing::Dlss {
-            // An in-between frame's first display copy copies the real
-            // frame's previous picture again: DLSS already had it, and
-            // giving it again (with this frame's motion) shook the
-            // picture. Copied as it is; the in-between picture itself is
-            // the last copy.
-            self.taa.replay_copies += 1;
-            if self.taa.replay_copies == 1 {
-                return None;
-            }
-        }
         let frame = self.frame;
         let (size, k) = {
             let t = self.targets.get(&src)?;
             let size = (t.tex.width(), t.tex.height());
             (size, [t.tex.width() as f32 / t.width.max(1) as f32, t.tex.height() as f32 / t.height.max(1) as f32])
         };
-        let recent = self.taa.motion.get(&src).is_some_and(|m| m.size == size && m.drawn + 2 >= frame);
+        let replay = self.replay_alpha().is_some();
+        if replay && !self.taa.replay_drawn {
+            // An in-between frame's first display copy: the frame buffer
+            // holds the real picture again (restored), which was resolved
+            // already; resolving it again would feed the history a picture
+            // from the past. Its copy is drawn over before it is shown.
+            if self.taa.mode == AntiAliasing::Dlss && self.taa.dlss_error.is_none() {
+                return if region.and_then(|g| self.upscale_plan(size, k, g)).is_some() {
+                    None
+                } else {
+                    self.taa.dlss_out.as_ref().filter(|(t, _)| (t.width(), t.height()) == size).map(|(_, v)| v.clone())
+                };
+            }
+            return self.taa.history.as_ref().filter(|h| h.valid && h.size == size).map(|h| h.views[h.cur].clone());
+        }
+        let mkey = (src, replay);
+        let recent = self.taa.motion.get(&mkey).is_some_and(|m| m.size == size && m.drawn + 2 >= self.taa.ticks);
         if !recent {
             self.taa.reset = true;
             self.taa.up.result = None;
@@ -780,13 +787,24 @@ impl Renderer {
         if plan.is_none() {
             self.taa.up.result = None;
         }
-        let replay = self.replay_alpha().is_some();
+        // When this picture is (`Taa::real_copies`).
+        let now = match self.replay_alpha() {
+            Some(a) => self.taa.real_copies as f64 + f64::from(a),
+            None => {
+                self.taa.real_copies += 1;
+                self.taa.real_copies as f64
+            }
+        };
         if self.taa.mode == AntiAliasing::Dlss && self.taa.dlss_error.is_none() {
-            match self.dlss_resolve(enc, src, size, k, plan.as_ref()) {
+            match self.dlss_resolve(enc, mkey, size, k, plan.as_ref(), now) {
                 Ok(v) => {
+                    // DLSS keeps its own history: the sharpened picture is
+                    // only shown.
+                    let sharpen = self.taa_sharpness();
+                    let out_size = plan.as_ref().map_or(size, |p| (p.out[0], p.out[1]));
+                    let v = if sharpen > 0.0 { self.taa_sharpen(enc, &v, out_size, sharpen) } else { v };
                     if let Some(p) = &plan {
-                        let tex = self.taa.dlss_out.as_ref().expect("made by dlss_resolve").0.clone();
-                        self.upscale_store(p, tex, v);
+                        self.upscale_store(p, v.texture().clone(), v);
                         return None;
                     }
                     return Some(v);
@@ -830,9 +848,14 @@ impl Renderer {
             let h = self.taa.history.as_ref().expect("made above");
             (h.cur, if replay { 2 } else { 1 - h.cur })
         };
+        // Motion is one tick long; the history is `now - t_hist` ticks old.
+        let f = match self.taa.t_hist {
+            Some(t) if !reset => (now - t).clamp(0.0, 3.0) as f32,
+            _ => 1.0,
+        };
         let mut u = [0f32; 8];
-        u[0] = k[0];
-        u[1] = k[1];
+        u[0] = k[0] * f;
+        u[1] = k[1] * f;
         u[2] = 1.0 / size.0 as f32;
         u[3] = 1.0 / size.1 as f32;
         u[4] = std::env::var("SOR_TAA_WEIGHT").ok().and_then(|v| v.parse().ok()).unwrap_or(NEW_WEIGHT);
@@ -851,7 +874,7 @@ impl Renderer {
             (p.0.clone(), p.1.clone(), p.2.clone())
         };
         let h = self.taa.history.as_ref().expect("made above");
-        let mv = &self.taa.motion[&src].view;
+        let mv = &self.taa.motion[&mkey].view;
         let bind = device.create_bind_group(&gpu::BindGroupDescriptor {
             label: Some("taa"),
             layout: &layout,
@@ -882,7 +905,7 @@ impl Renderer {
             pass.draw(0..3, 0..1);
         }
         let mut out = h.views[write].clone();
-        let sharpen = std::env::var("SOR_TAA_SHARPEN").ok().and_then(|v| v.parse().ok()).unwrap_or(SHARPEN);
+        let sharpen = self.taa_sharpness();
         if let Some(p) = &plan {
             // FSR 1: EASU up to the output size, then sharpening there.
             let hi = self.fsr_easu(enc, &out, p);
@@ -912,6 +935,7 @@ impl Renderer {
             h.cur = write;
             h.valid = true;
             self.taa.reset = false;
+            self.taa.t_hist = Some(now);
         }
         self.work[0] += 1;
         Some(out)
@@ -1003,7 +1027,16 @@ impl Renderer {
     /// DLSS (DLAA) in place of the TAA resolve: same inputs plus the depth
     /// buffer. Its command buffer goes after everything recorded so far
     /// (`scene.queued`), and `enc` starts afresh.
-    fn dlss_resolve(&mut self, enc: &mut gpu::CommandEncoder, src: u32, size: (u32, u32), k: [f32; 2], plan: Option<&crate::upscale::Plan>) -> Result<gpu::TextureView, String> {
+    fn dlss_resolve(
+        &mut self,
+        enc: &mut gpu::CommandEncoder,
+        mkey: (u32, bool),
+        size: (u32, u32),
+        k: [f32; 2],
+        plan: Option<&crate::upscale::Plan>,
+        now: f64,
+    ) -> Result<gpu::TextureView, String> {
+        let src = mkey.0;
         if !sor_upscale::DLSS_BUILT {
             return Err("this build has no DLSS".into());
         }
@@ -1039,38 +1072,34 @@ impl Renderer {
             let view = tex.create_view(&Default::default());
             self.taa.dlss_out = Some((tex, view));
         }
-        let m = &self.taa.motion[&src];
-        let depth = self.depths.get(&m.zkey).ok_or("no depth buffer for the frame")?;
-        let color = self.targets[&src].tex.create_view(&Default::default());
-        // The picture moved by +jitter; DLSS wants the offset that undoes
-        // it (SOR_DLSS_JITTER=+ flips it, for checking).
-        let sign = if std::env::var("SOR_DLSS_JITTER").is_ok_and(|v| v == "+") { 1.0 } else { -1.0 };
-        let j = self.taa.jitter_px;
-        // Motion vectors are measured from the real frame's previous one
-        // (in-between frames too, see `Backend::replay_begin`); DLSS wants
-        // them from the last picture it was given, which may be an
-        // in-between one: scaled to that step (camera and joints move
-        // close to linearly within one game frame).
-        let step = match self.replay_alpha() {
-            Some(a) => {
-                let f = if a > 1e-3 { ((a - self.taa.sample_alpha) / a).clamp(0.0, 1.0) } else { 0.0 };
-                self.taa.sample_alpha = a;
-                f
-            }
-            None => {
-                let f = (1.0 - self.taa.sample_alpha).clamp(0.0, 1.0);
-                self.taa.sample_alpha = 0.0;
-                f
+        // Motion is one tick long: scaled to the time since the picture
+        // DLSS saw last (in-between frames are fractions of a tick; a
+        // picture shown again after its alpha-1 in-between is no time).
+        let f = match self.taa.t_dlss {
+            Some(t) if !self.taa.reset && now >= t - 1e-6 && now - t <= 3.0 => (now - t) as f32,
+            _ => {
+                self.taa.reset = true;
+                1.0
             }
         };
-        let k = [k[0] * step, k[1] * step];
+        self.taa.t_dlss = Some(now);
+        let f = f.max(1e-4);
+        let m = &self.taa.motion[&mkey];
+        let depth = self.depths.get(&m.zkey).ok_or("no depth buffer for the frame")?;
+        let color = self.targets[&src].tex.create_view(&Default::default());
+        // The picture moved by +jitter, and DLSS takes that same offset:
+        // measured on an RTX 5080 (Dec 17 2026), the other sign left DLAA
+        // a quarter to half a pixel off and much softer.
+        // SOR_DLSS_JITTER=- flips it, for checking.
+        let sign = if std::env::var("SOR_DLSS_JITTER").is_ok_and(|v| v == "-") { -1.0 } else { 1.0 };
+        let j = self.taa.jitter_px;
         let inputs = sor_upscale::Inputs {
             color: &color,
             depth: &depth.view,
             motion: &m.view,
             output: &self.taa.dlss_out.as_ref().expect("made above").1,
             jitter: [j[0] * sign, j[1] * sign],
-            mv_scale: k,
+            mv_scale: [k[0] * f, k[1] * f],
             base,
             render,
             reset: self.taa.reset,

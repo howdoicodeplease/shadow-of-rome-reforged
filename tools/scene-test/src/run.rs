@@ -286,6 +286,20 @@ fn run_inner(scene: &Scene, d: Box<dyn Disc + Send>, disc: &DiscArgs, out: &Path
         .map(|v| v.split(',').filter_map(|a| a.trim().parse().ok()).collect())
         .unwrap_or_default();
     let replay_every = std::env::var_os("SOR_SCENE_REPLAY_EVERY").is_some();
+    // SOR_SCENE_REPLAY_EVERY=all: every frame at every alpha (as the game
+    // does with in-between frames on: the real frame, then replays).
+    let replay_every_all = std::env::var("SOR_SCENE_REPLAY_EVERY").is_ok_and(|v| v == "all");
+    // SOR_SCENE_SEQ=FROM-TO: every picture shown in those frames, in the
+    // order shown (real frame, then its replays), as seq/NNNNN-fF[-rA].png
+    // (checking anti-aliasing over moving pictures).
+    let seq: Option<(u64, u64)> = std::env::var("SOR_SCENE_SEQ").ok().and_then(|v| {
+        let (a, b) = v.split_once('-')?;
+        Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
+    });
+    let mut seq_n = 0u32;
+    if seq.is_some() {
+        std::fs::create_dir_all(out.join("seq")).map_err(|e| e.to_string())?;
+    }
     // SOR_SCENE_REPLAY_HOLD=1: as the game does with in-between frames on:
     // a frame is not presented, only replayed at every alpha (the list
     // should end with 1), and the alpha-1 replay is the shot.
@@ -394,6 +408,14 @@ fn run_inner(scene: &Scene, d: Box<dyn Disc + Send>, disc: &DiscArgs, out: &Path
         let t1 = std::time::Instant::now();
         let tex = if replay_hold { None } else { r.present(&fe.gs.priv_regs, &fe.gs.mem) };
         let t2 = std::time::Instant::now();
+        let in_seq = seq.is_some_and(|(a, b)| f >= a && f <= b);
+        if in_seq {
+            if let Some(t) = &tex {
+                let (w, h, px) = r.read_rgba(t);
+                write_png(&out.join(format!("seq/{seq_n:05}-f{f:05}.png")), w, h, &px)?;
+                seq_n += 1;
+            }
+        }
         if !replay_alphas.is_empty() {
             let shot = scene.shots.binary_search(&f).is_ok();
             // The shot itself first: a replay draws over the frame buffer.
@@ -404,7 +426,7 @@ fn run_inner(scene: &Scene, d: Box<dyn Disc + Send>, disc: &DiscArgs, out: &Path
                 }
             }
             r.keep_frame(cmds.clone(), fe.gs.mem.clone(), fe.gs.priv_regs);
-            let alphas: &[f32] = if shot || replay_hold {
+            let alphas: &[f32] = if shot || replay_hold || replay_every_all {
                 &replay_alphas
             } else if replay_every {
                 &replay_alphas[..1]
@@ -419,6 +441,13 @@ fn run_inner(scene: &Scene, d: Box<dyn Disc + Send>, disc: &DiscArgs, out: &Path
                 }
                 rsum += rt.elapsed().as_secs_f64() * 1000.0;
                 rn += 1;
+                if in_seq {
+                    if let Some(t) = &pic {
+                        let (w, h, px) = r.read_rgba(t);
+                        write_png(&out.join(format!("seq/{seq_n:05}-f{f:05}-r{a}.png")), w, h, &px)?;
+                        seq_n += 1;
+                    }
+                }
                 if shot {
                     match pic {
                         Some(t) => {

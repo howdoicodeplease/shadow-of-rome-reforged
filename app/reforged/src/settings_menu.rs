@@ -128,6 +128,8 @@ enum Item {
     AntiAliasing,
     /// Upscaler render resolution (`Display::upscaling`).
     Upscaling,
+    /// Sharpening after anti-aliasing, 0-100% (`Display::sharpening`).
+    Sharpening,
     /// Parallax surfaces off / low / medium / high (`Display::parallax`).
     Parallax,
     /// Material shading on characters on / off (`Display::materials`).
@@ -263,7 +265,7 @@ fn items(tab: usize) -> Vec<Item> {
     use Item::*;
     match tab {
         0 => {
-            let mut v = vec![Header("Screen"), Mode, Resolution, Aspect, HudArea, Shape2d, Fov, Cutscenes, Menus, Text, HudRenderer, TextureSource, Fps, FpsGraph, FpsCap, VSync, Inbetween, Header("Ray tracing"), RayTracing, RayTracingStyle, PathTracing, RayReconstruction, Parallax, Materials, EyeGloss, Sweat, HdModels, Header("Anti-aliasing"), AntiAliasing, Upscaling, Header("Light and colour"), ToneMapping, AutoExposure, Fog, VolumetricLight, CloudShadows, Hdr, HdrBrightness, Header("World"), DrawDistance, Shadows, Bodies, BloodPools, Footprints, Dust, WetSurfaces];
+            let mut v = vec![Header("Screen"), Mode, Resolution, Aspect, HudArea, Shape2d, Fov, Cutscenes, Menus, Text, HudRenderer, TextureSource, Fps, FpsGraph, FpsCap, VSync, Inbetween, Header("Ray tracing"), RayTracing, RayTracingStyle, PathTracing, RayReconstruction, Parallax, Materials, EyeGloss, Sweat, HdModels, Header("Anti-aliasing"), AntiAliasing, Upscaling, Sharpening, Header("Light and colour"), ToneMapping, AutoExposure, Fog, VolumetricLight, CloudShadows, Hdr, HdrBrightness, Header("World"), DrawDistance, Shadows, Bodies, BloodPools, Footprints, Dust, WetSurfaces];
             // Upscaled texture set, first in World (its own line, so other rows' edits merge).
             if let Some(i) = v.iter().position(|x| matches!(x, DrawDistance)) {
                 v.insert(i, Textures);
@@ -801,6 +803,11 @@ impl SettingsMenu {
                 use sor_render::AntiAliasing as Aa;
                 let i = Aa::ALL.iter().position(|&x| x == d.anti_aliasing).unwrap_or(0);
                 d.anti_aliasing = Aa::ALL[cycle(i, Aa::ALL.len())];
+                fx.rt = true;
+            }
+            Item::Sharpening => {
+                let v = d.sharpening as i32 + 5 * step;
+                d.sharpening = v.clamp(0, 100) as u8;
                 fx.rt = true;
             }
             Item::Upscaling => {
@@ -1343,6 +1350,9 @@ impl SettingsMenu {
         if item == Item::FpsCap || matches!(item, Item::Volume(_) | Item::SpeakerVolume) {
             return Effects::default();
         }
+        if item == Item::Sharpening {
+            return Effects { rt: true, ..Default::default() };
+        }
         Effects { pads: item != Item::Sensitivity, ..Default::default() }
     }
 
@@ -1725,11 +1735,12 @@ impl SettingsMenu {
                 c.text_centred(f, Face::Cinzel, r(19.0), r(bx + bw / 2.0), r(y + 32.0), button_text(item), if sel { GOLD } else { PARCH });
                 hits.push((Rect { x: bx, y, w: bw, h: ROW_H }, Hit::Row(li, 0)));
             }
-            Item::Sensitivity | Item::Taken | Item::Dealt | Item::Health | Item::Crowd | Item::Weapons | Item::Healing | Item::Enemies | Item::Strength(_) | Item::FpsCap | Item::Volume(_) | Item::SpeakerVolume => {
+            Item::Sensitivity | Item::Taken | Item::Dealt | Item::Health | Item::Crowd | Item::Weapons | Item::Healing | Item::Enemies | Item::Strength(_) | Item::FpsCap | Item::Volume(_) | Item::SpeakerVolume | Item::Sharpening => {
                 let v = slider(item, ctx.controls, ctx.display).unwrap_or(0.0);
                 let (lo, hi, _) = slider_range(item);
                 let txt = match item {
                     Item::Sensitivity => format!("{v:.1}"),
+                    Item::Sharpening if v < 0.005 => "Off".to_string(),
                     Item::FpsCap if v < 1.0 => "No cap".to_string(),
                     Item::FpsCap => format!("{v:.0} fps"),
                     _ => format!("{:.0}%", v * 100.0),
@@ -2214,7 +2225,7 @@ fn slider_range(item: Item) -> (f32, f32, f32) {
     match item {
         Item::Sensitivity => (0.1, 4.0, 0.1),
         Item::Strength(_) => (0.0, 2.0, 0.1),
-        Item::Volume(_) | Item::SpeakerVolume => (0.0, 1.0, 0.05),
+        Item::Volume(_) | Item::SpeakerVolume | Item::Sharpening => (0.0, 1.0, 0.05),
         Item::FpsCap => (0.0, crate::display::FPS_CAP_MAX as f32, 1.0),
         Item::Enemies => {
             use sor_machine::difficulty::Tuning;
@@ -2242,6 +2253,7 @@ fn slider(item: Item, c: &Controls, d: &Display) -> Option<f32> {
         Item::Sensitivity => c.sensitivity(),
         Item::Strength(i) => d.effect_strength[i],
         Item::FpsCap => d.fps_cap as f32,
+        Item::Sharpening => d.sharpening as f32 / 100.0,
         Item::Volume(i) => crate::audio::options().volume[i],
         Item::SpeakerVolume => crate::audio::options().speaker_volume,
         _ => return None,
@@ -2263,6 +2275,7 @@ fn set_slider(item: Item, v: f32, c: &mut Controls, d: &mut Display) {
         Item::Sensitivity => c.set_sensitivity(v),
         Item::Strength(i) => d.effect_strength[i] = v.clamp(0.0, 2.0),
         Item::FpsCap => d.fps_cap = (v.round().max(0.0) as u32).min(crate::display::FPS_CAP_MAX),
+        Item::Sharpening => d.sharpening = (v * 100.0).round().clamp(0.0, 100.0) as u8,
         Item::Volume(i) => {
             let mut o = crate::audio::options();
             o.volume[i] = v.clamp(0.0, 1.0);
@@ -2302,6 +2315,7 @@ fn save(item: Item, ctx: &mut Ctx) {
         | Item::RayReconstruction
         | Item::AntiAliasing
         | Item::Upscaling
+        | Item::Sharpening
         | Item::Parallax
         | Item::Materials
         | Item::HdModels
@@ -2388,6 +2402,7 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::RayReconstruction => "Ray Reconstruction".into(),
         Item::AntiAliasing => "Anti-aliasing".into(),
         Item::Upscaling => "Upscaling".into(),
+        Item::Sharpening => "Sharpening".into(),
         Item::Parallax => "Parallax surfaces".into(),
         Item::Materials => "Material shading".into(),
         Item::HdModels => "Detailed models".into(),
@@ -2653,6 +2668,7 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::Fps => "Top left. FPS only: frames per second and frame time. Compact adds the 1% low (the slowest frames) and CPU and GPU time. Full adds where each frame's time goes, which renderer and graphics API are drawing, and how much of the picture the native renderer draws. F7 also cycles.".into(),
         Item::FpsCap => "Most frames shown a second (0 = no cap). The game itself always runs at 60; frames in between are drawn from the newest camera. With G-Sync/FreeSync, set it a few fps under the screen's refresh rate.".into(),
         Item::AntiAliasing => "Smooths jagged edges and shimmer on characters and levels by blending each frame with the last ones (the HUD and text stay sharp). TAA works on any GPU at your screen's resolution. DLSS (NVIDIA AI; needs an RTX GPU, the Vulkan API and a build with DLSS) and FSR 1 (AMD, any GPU) can also draw the 3D at a lower resolution and upscale it: see Upscaling.".into(),
+        Item::Sharpening => "Gives back fine detail after anti-aliasing (TAA, DLSS or FSR), which blends frames and softens the picture a little. 0% is off; around 50% suits most screens; higher looks crisper but can add halos on edges. The HUD and text are never sharpened.".into(),
         Item::Upscaling => "With DLSS or FSR: the resolution the 3D is drawn at before it is upscaled to your screen. Lower is faster; Native draws at full resolution (DLSS: DLAA, the sharpest). Menus always use your screen's resolution.".into(),
         Item::BloodPools => "How many pools of blood stay on floors and walls before the oldest fades. The PS2 game keeps 64. Only the picture changes, but fades come later, so later random rolls differ from the original. Original keeps the game exactly as it was.".into(),
         Item::DrawDistance => "Keeps characters and objects in full detail further away, and draws models and level parts that the game would drop in the distance. 2x doubles every distance. Only the picture changes: the game, its AI and saves run exactly as before. Original uses the PS2's distances; the Original effects preset sets it back.".into(),

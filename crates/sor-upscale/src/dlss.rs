@@ -267,6 +267,24 @@ fn resource(view: &gpu::TextureView) -> Option<ngx::ResourceVk> {
     })
 }
 
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset` values (SDK 310.x).
+const PRESET_K: u32 = 11;
+const PRESET_L: u32 = 12;
+const PRESET_M: u32 = 13;
+
+/// A preset by letter (J-M) or number (`SOR_DLSS_PRESET`).
+fn preset_value(v: &str) -> Option<u32> {
+    let v = v.trim().to_ascii_uppercase();
+    match v.as_str() {
+        "J" => Some(10),
+        "K" => Some(PRESET_K),
+        "L" => Some(PRESET_L),
+        "M" => Some(PRESET_M),
+        "DEFAULT" => Some(0),
+        n => n.parse().ok(),
+    }
+}
+
 impl Dlss {
     /// Makes DLSS from `render` to `out` pixels at NGX quality `quality`
     /// (`PerfQualityValue`: 0 performance, 1 balanced, 2 quality, 3 ultra
@@ -282,6 +300,21 @@ impl Dlss {
         set_ui(p, name::OUT_HEIGHT, out[1]);
         set_i(p, name::PERF_QUALITY_VALUE, quality);
         set_i(p, name::DLSS_FEATURE_CREATE_FLAGS, ngx::DLSS_FLAG_DEPTH_INVERTED | ngx::DLSS_FLAG_AUTO_EXPOSURE);
+        // The transformer model (preset K: least ghosting and smearing) for
+        // DLAA and the quality modes, NVIDIA's own picks (M, L) for the
+        // performance ones. SOR_DLSS_PRESET=J..M (or 0, the driver's
+        // default) overrides all of them, for comparisons.
+        let forced = std::env::var("SOR_DLSS_PRESET").ok().and_then(|v| preset_value(&v));
+        for (n, v) in [
+            (name::PRESET_DLAA, PRESET_K),
+            (name::PRESET_QUALITY, PRESET_K),
+            (name::PRESET_BALANCED, PRESET_K),
+            (name::PRESET_ULTRA_QUALITY, PRESET_K),
+            (name::PRESET_PERFORMANCE, PRESET_M),
+            (name::PRESET_ULTRA_PERFORMANCE, PRESET_L),
+        ] {
+            set_ui(p, n, forced.unwrap_or(v));
+        }
         set_i(p, name::DLSS_ENABLE_OUTPUT_SUBRECTS, 0);
         let mut enc = s.device.create_command_encoder(&gpu::CommandEncoderDescriptor { label: Some("dlss create") });
         let mut handle = std::ptr::null_mut();

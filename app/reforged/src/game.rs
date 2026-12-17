@@ -476,6 +476,8 @@ impl Game {
         let marker_ui = crate::ui::UiPass::new(&device, config.format);
         let mut renderer = Renderer::with_device(device, queue, settings);
         renderer.set_anti_aliasing(self.display.anti_aliasing);
+        renderer.set_upscale_quality(self.display.upscaling);
+        renderer.set_sharpening(self.display.sharpening as f32 / 100.0);
         renderer.set_hud_native(hud_native);
         renderer.set_ray_tracing_style(self.display.rt_full);
         renderer.set_path_tracing(self.display.path_tracing, self.display.ray_reconstruction);
@@ -1306,6 +1308,7 @@ impl Game {
                 let rt_full = self.display.rt_full;
                 let (pt, rr) = (self.display.path_tracing, self.display.ray_reconstruction);
                 let aa = self.display.anti_aliasing;
+                let (upscaling, sharpening) = (self.display.upscaling, self.display.sharpening as f32 / 100.0);
                 let parallax = self.display.parallax;
                 let materials = self.display.materials;
                 let hd_models = self.display.hd_models;
@@ -1322,6 +1325,8 @@ impl Game {
                     r.set_path_tracing(pt, rr);
                     r.set_ray_tracing(level);
                     r.set_anti_aliasing(aa);
+                    r.set_upscale_quality(upscaling);
+                    r.set_sharpening(sharpening);
                     r.set_parallax(parallax);
                     r.set_materials(materials);
                     r.set_hd_models(hd_models);

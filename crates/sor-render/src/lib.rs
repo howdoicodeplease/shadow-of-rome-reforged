@@ -1087,7 +1087,7 @@ impl Renderer {
             post_native: Default::default(),
             frame_native: Default::default(),
             replay: Default::default(),
-            taa: Default::default(),
+            taa: taa::Taa::new(),
             native: std::collections::BTreeMap::new(),
             movie_acc: HashMap::new(),
             movie: None,

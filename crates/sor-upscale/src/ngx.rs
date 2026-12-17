@@ -203,6 +203,12 @@ pub mod name {
     pub const PRE_EXPOSURE: &[u8] = b"DLSS.Pre.Exposure\0";
     pub const EXPOSURE_SCALE: &[u8] = b"DLSS.Exposure.Scale\0";
     pub const FRAME_TIME_DELTA: &[u8] = b"FrameTimeDeltaInMsec\0";
+    pub const PRESET_DLAA: &[u8] = b"DLSS.Hint.Render.Preset.DLAA\0";
+    pub const PRESET_QUALITY: &[u8] = b"DLSS.Hint.Render.Preset.Quality\0";
+    pub const PRESET_BALANCED: &[u8] = b"DLSS.Hint.Render.Preset.Balanced\0";
+    pub const PRESET_PERFORMANCE: &[u8] = b"DLSS.Hint.Render.Preset.Performance\0";
+    pub const PRESET_ULTRA_PERFORMANCE: &[u8] = b"DLSS.Hint.Render.Preset.UltraPerformance\0";
+    pub const PRESET_ULTRA_QUALITY: &[u8] = b"DLSS.Hint.Render.Preset.UltraQuality\0";
 }
 
 /// A result as text (the header's names).

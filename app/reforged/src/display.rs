@@ -354,6 +354,8 @@ pub struct Display {
     /// Render resolution for DLSS / FSR (`upscaling`): native, quality,
     /// balanced, performance or ultra.
     pub upscaling: sor_render::UpscaleQuality,
+    /// Sharpening after anti-aliasing (`sharpening`), 0 (none) to 100.
+    pub sharpening: u8,
     /// Parallax occlusion mapping on native floors and walls
     /// (`parallax`): 0 off, 1 low, 2 medium, 3 high
     /// (`sor_render::PARALLAX_LEVELS`). Off by default and with the
@@ -636,7 +638,8 @@ impl Display {
             path_tracing: false,
             ray_reconstruction: true,
             anti_aliasing: sor_render::AntiAliasing::Off,
-            upscaling: sor_render::UpscaleQuality::Quality,
+            upscaling: sor_render::UpscaleQuality::Native,
+            sharpening: 50,
             parallax: 0,
             tone_mapping: 0,
             auto_exposure: true,
@@ -937,6 +940,10 @@ impl Display {
                     Some(q) => self.upscaling = q,
                     None => eprintln!("display.ini: unknown upscaling {v}"),
                 },
+                "sharpening" => match v.trim().trim_end_matches('%').parse::<u32>() {
+                    Ok(n) => self.sharpening = n.min(100) as u8,
+                    Err(_) => eprintln!("display.ini: unknown sharpening {v}"),
+                },
                 "vsync" => match VSync::parse(v) {
                     Some(x) => self.vsync = x,
                     None => eprintln!("display.ini: unknown vsync {v}"),
@@ -1134,6 +1141,8 @@ impl Display {
              # with dlss or fsr, the resolution the 3D is drawn at before upscaling: native (dlss: DLAA),\n\
              # quality (67%), balanced (58%), performance (50%) or ultra (33%)\n\
              upscaling = {}\n\
+             # sharpening after anti-aliasing, 0 (none) to 100\n\
+             sharpening = {}\n\
              # parallax surfaces (native renderer): off, low, medium or high relief on floors and walls\n\
              parallax = {}\n\
              # tone mapping (native renderer): off (the picture as it was), filmic (AgX) or aces;\n\
@@ -1258,6 +1267,7 @@ impl Display {
             if self.ray_reconstruction { "on" } else { "off" },
             self.anti_aliasing.name(),
             self.upscaling.name(),
+            self.sharpening,
             sor_render::PARALLAX_LEVELS[self.parallax.min(3) as usize],
             sor_render::TONE_MAPPING[self.tone_mapping.min(2) as usize],
             if self.auto_exposure { "on" } else { "off" },
@@ -1565,7 +1575,8 @@ mod tests {
             path_tracing: false,
             ray_reconstruction: true,
             anti_aliasing: sor_render::AntiAliasing::Off,
-            upscaling: sor_render::UpscaleQuality::Quality,
+            upscaling: sor_render::UpscaleQuality::Native,
+            sharpening: 50,
             parallax: 0,
             tone_mapping: 0,
             auto_exposure: true,

@@ -67,6 +67,15 @@ pub(crate) struct ReplayState {
     /// Matrices of the frame before the newest, and of the newest.
     pub prev: Parts,
     pub cur: Parts,
+    /// Planar shadow casters' joints, by part, of the frame before the
+    /// newest and of the newest (casters are drawn with the scene camera
+    /// times their flattening, so only their joints are kept).
+    shadow_prev: HashMap<PartKey, Vec<Mat4>>,
+    shadow_cur: HashMap<PartKey, Vec<Mat4>>,
+    /// During a replay: the scene camera's move from the newest frame to
+    /// the moment drawn (Ws, Wc), from the first model drawn; shadow
+    /// casters get the same move.
+    cam_move: Option<(Mat4, Mat4, Mat4)>,
     /// Replays drawn and those that could not move the camera.
     pub replays: u64,
     pub still_camera: u64,
@@ -85,9 +94,6 @@ pub(crate) struct ReplayState {
     after: Saved,
     /// The targets (keys) the kept frame draws into.
     keys: Vec<u32>,
-    /// The real frame's motion vectors (anti-aliasing), put back with
-    /// `after`.
-    after_motion: crate::taa::MotionSaved,
 }
 
 /// Copies of targets and depth buffers with their bookkeeping.
@@ -110,6 +116,8 @@ impl Renderer {
     pub(crate) fn replay_new_frame(&mut self) {
         if self.replay.alpha.is_none() {
             self.replay.prev = std::mem::take(&mut self.replay.cur);
+            self.replay.shadow_prev = std::mem::take(&mut self.replay.shadow_cur);
+            self.taa.ticks += 1;
         }
     }
 
@@ -179,9 +187,6 @@ impl Renderer {
         let saved = std::mem::take(&mut self.replay.after);
         self.restore_state(&saved);
         self.replay.after = saved;
-        let motion = std::mem::take(&mut self.replay.after_motion);
-        self.taa_motion_restore(&motion);
-        self.replay.after_motion = motion;
     }
 
     fn restore_state(&mut self, saved: &Saved) {
@@ -253,8 +258,6 @@ impl Renderer {
             let keys = self.replay.keys.clone();
             let old = std::mem::take(&mut self.replay.after);
             self.replay.after = self.save_state(&keys, old);
-            let old = std::mem::take(&mut self.replay.after_motion);
-            self.replay.after_motion = self.taa_motion_save(old);
         }
         self.replay.kept = Some(Kept { cmds, mem, regs, expanded, copy });
     }
@@ -289,11 +292,15 @@ impl Renderer {
         let layers = self.ui.assignment();
         let stopped = self.ui.stopped;
         self.replay.alpha = Some(alpha.clamp(0.0, 1.0));
+        self.replay.cam_move = None;
+        // Motion vectors and anti-aliasing state of an in-between frame
+        // (`taa`): one tick of motion back from the pose drawn; the real
+        // frame's jitter and motion are kept for its own display copy.
+        let taa_saved = self.taa_replay_begin();
         // From the targets as they were before the frame: the frame runs
         // as it did, display copy included (it carries the previous
         // picture, which the frame may read).
         self.restore_before();
-        self.taa.replay_copies = 0;
         if let Some(be) = self.scene.backend.as_mut() {
             be.replay_begin();
         }
@@ -322,6 +329,7 @@ impl Renderer {
         if let Some(be) = self.scene.backend.as_mut() {
             be.replay_end();
         }
+        self.taa_replay_end(taa_saved);
         self.replay.alpha = None;
         self.replay.skip = None;
         self.ui.displayed = displayed;
@@ -388,47 +396,120 @@ impl Renderer {
                         self.replay.cur.insert(d.part, (Vec::new(), d.camera.ws, d.camera.wc));
                     }
                 }
+                Item::Shadows(s) => {
+                    for c in &s.casters {
+                        self.replay.shadow_cur.insert(c.draw.part, c.draw.joints.clone());
+                    }
+                }
                 _ => {}
             }
             return item;
         };
         let prev = &self.replay.prev;
         let mut still = false;
-        let mut cam = |part: &PartKey, c: &mut sor_native::items::Camera| {
-            let Some((_, ws0, wc0)) = prev.get(part) else { return };
-            match (interp::ws_between(ws0, &c.ws, alpha), interp::ws_between(wc0, &c.wc, alpha)) {
-                (Some(ws), Some(wc)) => {
+        // Motion vectors of an in-between frame point one tick back from
+        // the pose drawn (alpha - 1 between the two real frames), so they
+        // have the same length as a real frame's; the anti-aliasing scales
+        // them by the time since the picture before (`taa`).
+        let mut motion: Vec<(PartKey, Vec<Mat4>, Mat4)> = Vec::new();
+        // The camera's move to the moment drawn and one tick before it
+        // (Ws, Wc, Ws one tick back), from the first part that moves
+        // rigidly; parts that change shape between ticks (growing blood
+        // pools) or have no last pose follow the camera with it.
+        let mut first_move: Option<(Mat4, Mat4, Mat4)> = self.replay.cam_move;
+        let mut cam = |part: &PartKey, c: &mut sor_native::items::Camera, joints: Option<&[Mat4]>, motion: &mut Vec<(PartKey, Vec<Mat4>, Mat4)>, first: &mut Option<(Mat4, Mat4, Mat4)>| -> Option<Vec<Mat4>> {
+            let Some((j0, ws0, wc0)) = prev.get(part) else {
+                if let Some((mws, mwc, mback)) = *first {
+                    motion.push((*part, joints.map_or_else(Vec::new, |j| j.to_vec()), interp::mul(&mback, &c.ws)));
+                    c.ws = interp::mul(&mws, &c.ws);
+                    c.wc = interp::mul(&mwc, &c.wc);
+                }
+                return None;
+            };
+            let back = interp::ws_between(ws0, &c.ws, alpha - 1.0);
+            let jt = joints.map(|j| interp::lerp_joints(j0, j, alpha));
+            let jb = joints.map_or_else(Vec::new, |j| interp::lerp_joints(j0, j, alpha - 1.0));
+            match (interp::ws_between(ws0, &c.ws, alpha), interp::ws_between(wc0, &c.wc, alpha), back) {
+                (Some(ws), Some(wc), Some(back)) => {
+                    if first.is_none() {
+                        if let (Some(a), Some(b)) = (interp::inverse(&c.ws), interp::inverse(&c.wc)) {
+                            *first = Some((interp::mul(&ws, &a), interp::mul(&wc, &b), interp::mul(&back, &a)));
+                        }
+                    }
+                    motion.push((*part, jb, back));
                     c.ws = ws;
                     c.wc = wc;
                 }
-                _ => still = true,
+                _ => match *first {
+                    Some((mws, mwc, mback)) => {
+                        motion.push((*part, jb, interp::mul(&mback, &c.ws)));
+                        c.ws = interp::mul(&mws, &c.ws);
+                        c.wc = interp::mul(&mwc, &c.wc);
+                    }
+                    None => still = true,
+                },
             }
+            jt
         };
         let item = match item {
             Item::Models(mut s) => {
                 for d in &mut s.draws {
-                    cam(&d.part, &mut d.camera);
-                    if let Some((j0, _, _)) = prev.get(&d.part) {
-                        d.joints = interp::lerp_joints(j0, &d.joints, alpha);
+                    if let Some(j) = cam(&d.part, &mut d.camera, Some(&d.joints), &mut motion, &mut first_move) {
+                        d.joints = j;
                     }
                 }
                 Item::Models(s)
             }
             Item::Model(mut d) => {
-                cam(&d.part, &mut d.camera);
-                if let Some((j0, _, _)) = prev.get(&d.part) {
-                    d.joints = interp::lerp_joints(j0, &d.joints, alpha);
+                if let Some(j) = cam(&d.part, &mut d.camera, Some(&d.joints), &mut motion, &mut first_move) {
+                    d.joints = j;
                 }
                 Item::Model(d)
             }
             Item::Stage(mut s) => {
                 for d in &mut s.draws {
-                    cam(&d.part, &mut d.camera);
+                    cam(&d.part, &mut d.camera, None, &mut motion, &mut first_move);
                 }
                 Item::Stage(s)
             }
+            Item::Fx(mut s) => {
+                // World-space effects (blood decals, particles) follow the
+                // camera to the moment drawn; screen-space ones were
+                // projected by the game and stay.
+                if let Some((mws, mwc, _)) = first_move {
+                    for d in &mut s.draws {
+                        if matches!(d, sor_native::fx::FxDraw::Strip(_) | sor_native::fx::FxDraw::Particles(_)) {
+                            let c = d.camera_mut();
+                            c.ws = interp::mul(&mws, &c.ws);
+                            c.wc = interp::mul(&mwc, &c.wc);
+                        }
+                    }
+                }
+                Item::Fx(s)
+            }
+            Item::Shadows(mut s) => {
+                // Casters: the scene camera's move (taken from the models)
+                // and their joints in between, so shadows stay under the
+                // in-between characters.
+                if let Some((mws, mwc, _)) = self.replay.cam_move {
+                    for c in &mut s.casters {
+                        c.draw.camera.ws = interp::mul(&mws, &c.draw.camera.ws);
+                        c.draw.camera.wc = interp::mul(&mwc, &c.draw.camera.wc);
+                        if let Some(j0) = self.replay.shadow_prev.get(&c.draw.part) {
+                            c.draw.joints = interp::lerp_joints(j0, &c.draw.joints, alpha);
+                        }
+                    }
+                }
+                Item::Shadows(s)
+            }
             other => other,
         };
+        self.replay.cam_move = first_move;
+        if let Some(be) = self.scene.backend.as_mut() {
+            for (part, joints, ws) in motion {
+                be.set_motion_prev(part, joints, ws);
+            }
+        }
         if still {
             self.replay.still_camera += 1;
         }
