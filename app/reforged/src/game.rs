@@ -114,6 +114,10 @@ struct Gpu {
     /// The lock-on marker, and where and how big it was last drawn.
     marker_ui: crate::ui::UiPass,
     marker_at: Option<(u32, u32, u32)>,
+    /// Local co-op: player 2's life bar, and what it last showed where.
+    coop_ui: crate::ui::UiPass,
+    coop_at: Option<(u32, u32, u32, u32, crate::coop_hud::P2Bar)>,
+    coop_fonts: crate::ui::Fonts,
 }
 
 impl Gpu {
@@ -160,6 +164,8 @@ struct Game {
     /// The game's vibration events (`sor_machine::haptics`) and the mixer
     /// that turns them and the game's rumble into controller haptics.
     haptic_events: Option<sor_machine::haptics::Queue>,
+    /// Local co-op (sor_machine::coop): player 2 on a second controller.
+    coop: Option<sor_machine::coop::Handle>,
     mixer: crate::pad::haptics::Mixer,
     /// Native mouse look: yaw not yet turned (angle units), held pitch.
     yaw_acc: f32,
@@ -234,6 +240,8 @@ struct Game {
     stick_s: (f32, f32),
     /// Where the lock-on marker goes on the picture (0..1), if shown.
     marker: Option<(f32, f32)>,
+    /// Player 2's life bar (local co-op), when player 2 is in the game.
+    p2_bar: Option<crate::coop_hud::P2Bar>,
     /// Locked on last tick (the camera faces the target, not the mouse).
     look_locked: bool,
     /// Mouse look not yet in a game frame, sampled before each redraw (see
@@ -314,6 +322,9 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
     let octavian = boot.machine().map(sor_machine::octavian::install);
     // Controller haptics: a read-only view of the game's vibration calls.
     let haptic_events = boot.machine().map(sor_machine::haptics::install);
+    // Local co-op: wants one player (does nothing) until a second
+    // controller joins with the F1 option on.
+    let coop = boot.machine().map(sor_machine::coop::install);
     print!("{}", mods.report());
     mods.write_report();
     crate::mods::set_textures(mods.texture_replacer());
@@ -350,6 +361,7 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         menus: MenuMouse::default(),
         gamepads,
         haptic_events,
+        coop,
         mixer: crate::pad::haptics::Mixer::new(),
         yaw_acc: 0.0,
         pitch: 0.0,
@@ -390,6 +402,7 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         flick_rest: 0,
         stick_s: (0.0, 0.0),
         marker: None,
+        p2_bar: None,
         look_locked: false,
         look_delta: LookDelta::default(),
         pacer: Default::default(),
@@ -482,6 +495,7 @@ impl Game {
         let diff_ui = crate::ui::UiPass::new(&device, config.format);
         let browser_ui = crate::ui::UiPass::new(&device, config.format);
         let marker_ui = crate::ui::UiPass::new(&device, config.format);
+        let coop_ui = crate::ui::UiPass::new(&device, config.format);
         let mut renderer = Renderer::with_device(device, queue, settings);
         renderer.set_anti_aliasing(self.display.anti_aliasing);
         renderer.set_upscale_quality(self.display.upscaling);
@@ -537,6 +551,9 @@ impl Game {
             browser_ui,
             marker_ui,
             marker_at: None,
+            coop_ui,
+            coop_at: None,
+            coop_fonts: crate::ui::Fonts::new(),
         });
         Ok(())
     }
@@ -939,6 +956,33 @@ impl Game {
                 pad.pressure = Some(p);
             }
             m.plat.pads.set_input(0, pad);
+            // Local co-op: player 2's controller on the multitap's slot B,
+            // where the game reads player 2. Joins (drop-in) when it
+            // presses Start with the option on.
+            if let Some(h) = &self.coop {
+                self.gamepads.coop_armed = self.controls.local_coop;
+                if !self.controls.local_coop {
+                    self.gamepads.seat2 = None;
+                }
+                let seated = self.gamepads.seat2.is_some();
+                {
+                    let mut st = h.lock().unwrap_or_else(|e| e.into_inner());
+                    st.want = if seated { 2 } else { 1 };
+                    if std::mem::take(&mut self.gamepads.seat2_joined) {
+                        st.join_now = true;
+                        println!("reforged: player 2 joined");
+                    }
+                    for l in st.log.drain(..) {
+                        println!("reforged: {l}");
+                    }
+                }
+                if seated {
+                    let s2 = self.gamepads.state2().unwrap_or_default();
+                    m.plat.pads.set_player_input(1, crate::input::pad_from_state(s2));
+                } else if m.plat.pads.tap.iter().any(|p| p.input.0.connected) {
+                    m.plat.pads.unplug_tap();
+                }
+            }
         }
         if want_thumb {
             self.browser.pending_thumb = self.capture_thumb();
@@ -981,6 +1025,7 @@ impl Game {
             self.menus.after_frame(m, tick);
             // The lock-on marker, on the target's hips (it follows them
             // down when they fall).
+            self.p2_bar = if self.coop.is_some() && !self.menus.active(tick) { crate::coop_hud::read(m) } else { None };
             self.marker = if self.controls.lockon_marker && !self.menus.active(tick) {
                 m.lock_out
                     .filter(|l| l.held)
@@ -1586,6 +1631,18 @@ impl Game {
                 gpu.marker_at = Some(at);
             }
         });
+        // Player 2's life bar (local co-op), top right of the picture.
+        let p2_shown = self.p2_bar.map(|bar| {
+            let (w, h) = (gpu.config.width, gpu.config.height);
+            let r = gpu.settings.picture_rect(w, h);
+            let (bw, bh, x, y) = crate::coop_hud::layout(r);
+            let at = (bw, bh, x, y, bar);
+            if gpu.coop_at != Some(at) {
+                let canvas = crate::coop_hud::paint(&gpu.coop_fonts, bw, bh, bar);
+                gpu.coop_ui.upload(&gpu.rt.device, &gpu.rt.queue, &canvas, x, y);
+                gpu.coop_at = Some(at);
+            }
+        });
         let picture = &self.picture;
         let perf_level = self.display.perf;
         let frame_graph = self.display.frame_graph;
@@ -1638,6 +1695,10 @@ impl Game {
             if marker.is_some() {
                 let size = (gpu.config.width, gpu.config.height);
                 gpu.marker_ui.draw(&gpu.rt.queue, &mut enc, &view, size, 0.0);
+            }
+            if p2_shown.is_some() {
+                let size = (gpu.config.width, gpu.config.height);
+                gpu.coop_ui.draw(&gpu.rt.queue, &mut enc, &view, size, 0.0);
             }
             {
                 let size = (gpu.config.width, gpu.config.height);

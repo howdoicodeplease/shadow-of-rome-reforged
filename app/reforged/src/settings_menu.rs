@@ -191,6 +191,7 @@ enum Item {
     OrbitCamera,
     LockMode,
     LockMarker,
+    Coop,
     CrouchMode,
     MouseCamera,
     Key(usize),
@@ -312,6 +313,7 @@ fn items(tab: usize) -> Vec<Item> {
         }
         2 => {
             let mut v = vec![Header("Menus"), Confirm, Header("Lock-on and crouch"), LockMode, CrouchMode];
+            v.extend([Header("Local co-op"), Coop]);
             v.extend(pad::ROWS.iter().map(|r| if r.kind == PadKind2::Header { Header(r.label) } else { PadRow(r.id) }));
             v.push(Header("Buttons"));
             v.extend((0..PS2_BUTTONS.len()).map(Pad));
@@ -1086,6 +1088,7 @@ impl SettingsMenu {
             Item::LockMode => c.lockon_toggle = !c.lockon_toggle,
             Item::CrouchMode => c.crouch_toggle = !c.crouch_toggle,
             Item::LockMarker => c.lockon_marker = !c.lockon_marker,
+            Item::Coop => c.local_coop = !c.local_coop,
             Item::MouseCamera => c.native_camera = !c.native_camera,
             Item::Confirm => c.circle_back = !c.circle_back,
             Item::Skip => c.skip_cutscenes = !c.skip_cutscenes,
@@ -2492,6 +2495,7 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::LockMode => "Lock-on".into(),
         Item::CrouchMode => "Crouch".into(),
         Item::LockMarker => "Lock-on marker".into(),
+        Item::Coop => "Second player".into(),
         Item::MouseCamera => "Mouse camera".into(),
         Item::Key(a) => ACTION_LABELS[a].into(),
         Item::ResetKeys => "Default keys".into(),
@@ -2649,6 +2653,7 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         Item::LockMode => if c.lockon_toggle { "Toggle" } else { "Hold" }.into(),
         Item::CrouchMode => if c.crouch_toggle { "Toggle" } else { "Hold" }.into(),
         Item::LockMarker => on_off(c.lockon_marker),
+        Item::Coop => if c.local_coop { "Press Start to join" } else { "Off" }.into(),
         Item::OrbitCamera => if c.orbit_camera { "Orbit" } else { "Original" }.into(),
         Item::MouseCamera => if c.native_camera { "Direct" } else { "Like a stick" }.into(),
         Item::Confirm => if c.circle_back { "Modern" } else { "Original PS2" }.into(),
@@ -2765,6 +2770,7 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::LockMode => "Hold: lock on while the lock-on button is held. Toggle: press once to lock on, again to let go.".into(),
         Item::CrouchMode => "Hold: crouch while the crouch button is held. Toggle: press once to crouch, again to stand up.".into(),
         Item::LockMarker => "A marker over the enemy you are locked on to.".into(),
+        Item::Coop => "A second controller joins as player 2 when you press its Start (Options), right in the fight. Made for arena fights; story levels are experimental. Off plays exactly as the original.".into(),
         Item::OrbitCamera => "Orbit lets the mouse swing the camera freely around your fighter. Original keeps the game's own follow camera.".into(),
         Item::MouseCamera => "Direct turns the camera by how far the mouse moves, as in PC games. Like a stick drives the right stick.".into(),
         Item::Key(_) => "Enter or click to change; Delete clears. A key used elsewhere moves here.".into(),

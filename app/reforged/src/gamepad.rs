@@ -55,9 +55,9 @@ pub struct PadState {
     pub right: (f32, f32),
 }
 
-/// Which controller drives pad 1.
+/// Which controller drives pad 1 (or seat 2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Active {
+pub enum Active {
     Gilrs(GamepadId),
     /// A Sony pad on raw HID, by its `pad::hid` id.
     Sony(u64),
@@ -90,6 +90,13 @@ pub struct Gamepads {
     held: [u16; 4],
     /// The analog triggers of the active pad this tick (0..1).
     triggers: (f32, f32),
+    /// Local co-op: while armed, Start on a controller other than player
+    /// 1's seats it as player 2 (`seat2`); player 1's "last used" switch
+    /// then never takes it.
+    pub coop_armed: bool,
+    pub seat2: Option<Active>,
+    /// Set once when a controller took seat 2.
+    pub seat2_joined: bool,
 }
 
 /// PS2 buttons a controller drives, with their `controls.ini` names and
@@ -267,6 +274,9 @@ impl Gamepads {
             gyro: Gyro::default(),
             held: [0; 4],
             triggers: (0.0, 0.0),
+            coop_armed: false,
+            seat2: None,
+            seat2_joined: false,
         };
         if let Some(g) = &pads.gilrs {
             for (id, gp) in g.gamepads() {
@@ -318,6 +328,9 @@ impl Gamepads {
                         }
                     }
                     EventType::Disconnected => {
+                        if self.seat2 == Some(Active::Gilrs(ev.id)) {
+                            self.seat2 = None;
+                        }
                         if self.active == Some(Active::Gilrs(ev.id)) {
                             self.active = g
                                 .gamepads()
@@ -327,6 +340,16 @@ impl Gamepads {
                         }
                     }
                     _ if sony_dup => {}
+                    // Seat 2's controller is player 2's alone.
+                    _ if self.seat2 == Some(Active::Gilrs(ev.id)) => {}
+                    EventType::ButtonPressed(Button::Start, _)
+                        if self.coop_armed
+                            && self.seat2.is_none()
+                            && self.active.is_some_and(|a| a != Active::Gilrs(ev.id)) =>
+                    {
+                        self.seat2 = Some(Active::Gilrs(ev.id));
+                        self.seat2_joined = true;
+                    }
                     EventType::ButtonPressed(b, _) => {
                         if self.pressed.len() < 16 {
                             self.pressed.push(b);
@@ -344,12 +367,29 @@ impl Gamepads {
         }
         let Some(sp) = self.sony.as_ref() else { return };
         for id in sp.take_used() {
+            if self.seat2 == Some(Active::Sony(id)) {
+                continue;
+            }
+            if self.coop_armed
+                && self.seat2.is_none()
+                && self.active.is_some_and(|a| a != Active::Sony(id))
+                && sp.pad(id).is_some_and(|p| p.input.buttons & sb::START != 0)
+            {
+                self.seat2 = Some(Active::Sony(id));
+                self.seat2_joined = true;
+                continue;
+            }
             if self.active != Some(Active::Sony(id)) {
                 self.sony_prev = sp.pad(id).map_or(0, |p| p.input.buttons);
                 self.gyro.reset_motion();
             }
             self.active = Some(Active::Sony(id));
             self.used = true;
+        }
+        if let Some(Active::Sony(id)) = self.seat2 {
+            if sp.pad(id).is_none() {
+                self.seat2 = None;
+            }
         }
         // A pad that went away hands over to any other.
         if let Some(Active::Sony(id)) = self.active {
@@ -438,6 +478,27 @@ impl Gamepads {
 
     /// The active controller's state, if one is connected: bindings
     /// applied, sticks and triggers shaped.
+    /// Player 2's controller this tick (button map and stick shaping as
+    /// player 1's; no mash assist, gyro or haptics yet).
+    pub fn state2(&self) -> Option<PadState> {
+        let (raw, left, right, l2, r2) = self.raw_of(self.seat2?)?;
+        let mut s = PadState::default();
+        for (i, &(bit, _, _)) in PS2_BUTTONS.iter().enumerate() {
+            let down = match self.map.0[i] {
+                Button::LeftTrigger2 => shape::trigger_pressed(l2, self.opts.l2_point),
+                Button::RightTrigger2 => shape::trigger_pressed(r2, self.opts.r2_point),
+                b => raw(b),
+            };
+            if down {
+                s.buttons |= bit;
+            }
+        }
+        let (lx, ly) = self.opts.left.apply(left.0, left.1);
+        s.left = to_square(lx, ly);
+        s.right = self.opts.right.apply(right.0, right.1);
+        Some(s)
+    }
+
     pub fn state(&mut self) -> Option<PadState> {
         let mut s = PadState::default();
         let (left, right, l2, r2) = {
@@ -472,13 +533,19 @@ impl Gamepads {
     /// (down / right positive) and the analog triggers.
     #[allow(clippy::type_complexity)]
     fn raw(&self) -> Option<(Box<dyn Fn(Button) -> bool + '_>, (f32, f32), (f32, f32), f32, f32)> {
-        if let Some(p) = self.sony_pad() {
+        self.raw_of(self.active?)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn raw_of(&self, a: Active) -> Option<(Box<dyn Fn(Button) -> bool + '_>, (f32, f32), (f32, f32), f32, f32)> {
+        if let Active::Sony(id) = a {
+            let p = self.sony.as_ref()?.pad(id)?;
             let i = p.input;
             let held: Box<dyn Fn(Button) -> bool> = Box::new(move |b| sony_bit(b).is_some_and(|bit| i.buttons & bit != 0));
             return Some((held, i.left, i.right, i.l2, i.r2));
         }
         let g = self.gilrs.as_ref()?;
-        let Active::Gilrs(id) = self.active? else { return None };
+        let Active::Gilrs(id) = a else { return None };
         let gp = g.connected_gamepad(id)?;
         let trig = |b| gp.button_data(b).map_or(0.0, |d| d.value());
         let (l2, r2) = (trig(Button::LeftTrigger2), trig(Button::RightTrigger2));

@@ -80,10 +80,34 @@ pub struct Port {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PadInputSnap(pub PadInput);
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pads {
     pub inited: bool,
     pub ports: [Port; 2],
+    /// A multitap on port 1: its slots B, C, D (the game's sockets 1..3,
+    /// which it reads for players 2..4). Nothing is plugged in there
+    /// unless the host gives a slot input (co-op), so the game sees what
+    /// it always saw: no multitap.
+    pub tap: [Port; 3],
+}
+
+impl Port {
+    /// A multitap slot with nothing plugged in.
+    fn tap_default() -> Port {
+        let mut p = Port::default();
+        p.input.0.connected = false;
+        p
+    }
+}
+
+impl Default for Pads {
+    fn default() -> Self {
+        Pads {
+            inited: false,
+            ports: Default::default(),
+            tap: [Port::tap_default(); 3],
+        }
+    }
 }
 
 impl Pads {
@@ -98,12 +122,46 @@ impl Pads {
         }
     }
 
-    fn port(&self, port: i32) -> Option<&Port> {
-        self.ports.get(usize::try_from(port).ok()?)
+    /// Host input for player `n` (0 = port 1, 1..3 = the multitap's
+    /// slots B..D on port 1, where the game looks for players 2..4).
+    pub fn set_player_input(&mut self, n: usize, input: PadInput) {
+        if n == 0 {
+            self.set_input(0, input);
+        } else if let Some(p) = self.tap.get_mut(n - 1) {
+            p.input = PadInputSnap(input);
+        }
     }
 
-    fn port_mut(&mut self, port: i32) -> Option<&mut Port> {
-        self.ports.get_mut(usize::try_from(port).ok()?)
+    /// Unplugs the multitap's controllers (back to single player).
+    pub fn unplug_tap(&mut self) {
+        for p in &mut self.tap {
+            p.input.0.connected = false;
+        }
+    }
+
+    /// Whether a controller is (or was) in a multitap slot: then
+    /// snapshots carry the slots ("PAD2").
+    fn tap_used(&self) -> bool {
+        self.tap.iter().any(|p| {
+            p.input.0.connected || p.press_mode || p.main_mode != 0 || p.actuator != [0; 6]
+        })
+    }
+
+    /// The port (and slot) a socket names.
+    fn socket(&self, port: i32, slot: i32) -> Option<&Port> {
+        match (port, slot) {
+            (_, 0) => self.ports.get(usize::try_from(port).ok()?),
+            (0, 1..=3) => self.tap.get(slot as usize - 1),
+            _ => None,
+        }
+    }
+
+    fn socket_mut(&mut self, port: i32, slot: i32) -> Option<&mut Port> {
+        match (port, slot) {
+            (_, 0) => self.ports.get_mut(usize::try_from(port).ok()?),
+            (0, 1..=3) => self.tap.get_mut(slot as usize - 1),
+            _ => None,
+        }
     }
 
     /// Actuator changes since the last call: (port, data).
@@ -126,10 +184,14 @@ impl Pads {
 
     /// `scePadPortOpen(port, slot, dma_buf)`: 1, or 0 for a bad port.
     pub fn port_open(&mut self, port: i32, slot: i32, buf: u32) -> i32 {
-        match self.port_mut(port) {
-            Some(p) if slot == 0 => {
+        match self.socket_mut(port, slot) {
+            Some(p) => {
                 p.open = true;
-                p.dma_buf = buf;
+                // (Only port slots keep it: a multitap slot's is not
+                // saved in single-player snapshots, and nothing reads it.)
+                if slot == 0 {
+                    p.dma_buf = buf;
+                }
                 p.press_mode = false;
                 1
             }
@@ -138,8 +200,8 @@ impl Pads {
     }
 
     fn live(&self, port: i32, slot: i32) -> Option<&Port> {
-        self.port(port)
-            .filter(|p| slot == 0 && p.open && p.input.0.connected)
+        self.socket(port, slot)
+            .filter(|p| p.open && p.input.0.connected)
     }
 
     /// `scePadGetState(port, slot)`.
@@ -180,7 +242,7 @@ impl Pads {
         if self.live(port, slot).is_none() || !(0..2).contains(&offs) {
             return 0;
         }
-        if let Some(p) = self.port_mut(port) {
+        if let Some(p) = self.socket_mut(port, slot) {
             p.main_mode = offs;
         }
         1
@@ -196,7 +258,7 @@ impl Pads {
         if self.live(port, slot).is_none() {
             return 0;
         }
-        if let Some(p) = self.port_mut(port) {
+        if let Some(p) = self.socket_mut(port, slot) {
             p.press_mode = true;
         }
         1
@@ -215,7 +277,7 @@ impl Pads {
         }
         let mut a = [0u8; 6];
         m.read_bytes(data, &mut a);
-        if let Some(p) = self.port_mut(port) {
+        if let Some(p) = self.socket_mut(port, slot) {
             if p.actuator != a {
                 p.actuator = a;
                 p.actuator_changed = true;
@@ -263,67 +325,101 @@ pub fn frame(input: PadInput, press_mode: bool) -> [u8; 32] {
 
 const TAG: u32 = u32::from_le_bytes(*b"PAD1");
 
+/// Single player (no multitap slot ever used): "PAD1", exactly as
+/// before co-op, so those snapshots stay byte for byte the same. With the
+/// multitap used: "PAD2", the same then its three slots.
+const TAG2: u32 = u32::from_le_bytes(*b"PAD2");
+
+fn save_port(w: &mut Writer, p: &Port) {
+    w.bool(p.open);
+    w.u32(p.dma_buf);
+    w.bool(p.press_mode);
+    w.i32(p.main_mode);
+    let i = p.input.0;
+    w.bool(i.connected);
+    w.u16(i.buttons);
+    w.buf.extend_from_slice(&i.sticks);
+    match i.pressure {
+        Some(pr) => {
+            w.bool(true);
+            w.buf.extend_from_slice(&pr);
+        }
+        None => w.bool(false),
+    }
+    w.buf.extend_from_slice(&p.actuator);
+    w.bool(p.actuator_changed);
+}
+
+fn load_port(r: &mut Reader<'_>, p: &mut Port) -> Result<(), SnapError> {
+    p.open = r.bool()?;
+    p.dma_buf = r.u32()?;
+    p.press_mode = r.bool()?;
+    p.main_mode = r.i32()?;
+    let connected = r.bool()?;
+    let buttons = r.u16()?;
+    let mut sticks = [0; 4];
+    for b in &mut sticks {
+        *b = r.u8()?;
+    }
+    let pressure = if r.bool()? {
+        let mut pr = [0; 12];
+        for b in &mut pr {
+            *b = r.u8()?;
+        }
+        Some(pr)
+    } else {
+        None
+    };
+    p.input = PadInputSnap(PadInput {
+        connected,
+        buttons,
+        sticks,
+        pressure,
+    });
+    for b in &mut p.actuator {
+        *b = r.u8()?;
+    }
+    p.actuator_changed = r.bool()?;
+    Ok(())
+}
+
 impl Snapshot for Pads {
     fn save(&self, w: &mut Writer) {
-        w.section(TAG);
+        let tap = self.tap_used();
+        w.section(if tap { TAG2 } else { TAG });
         w.bool(self.inited);
         for p in &self.ports {
-            w.bool(p.open);
-            w.u32(p.dma_buf);
-            w.bool(p.press_mode);
-            w.i32(p.main_mode);
-            let i = p.input.0;
-            w.bool(i.connected);
-            w.u16(i.buttons);
-            w.buf.extend_from_slice(&i.sticks);
-            match i.pressure {
-                Some(pr) => {
-                    w.bool(true);
-                    w.buf.extend_from_slice(&pr);
-                }
-                None => w.bool(false),
+            save_port(w, p);
+        }
+        if tap {
+            for p in &self.tap {
+                save_port(w, p);
             }
-            w.buf.extend_from_slice(&p.actuator);
-            w.bool(p.actuator_changed);
         }
     }
 
     fn load(r: &mut Reader<'_>) -> Result<Self, SnapError> {
-        r.section(TAG)?;
+        let tag = r.u32()?;
+        if tag != TAG && tag != TAG2 {
+            return Err(SnapError::Section { expected: TAG, found: tag });
+        }
         let mut s = Pads {
             inited: r.bool()?,
             ..Pads::default()
         };
         for p in &mut s.ports {
-            p.open = r.bool()?;
-            p.dma_buf = r.u32()?;
-            p.press_mode = r.bool()?;
-            p.main_mode = r.i32()?;
-            let connected = r.bool()?;
-            let buttons = r.u16()?;
-            let mut sticks = [0; 4];
-            for b in &mut sticks {
-                *b = r.u8()?;
+            load_port(r, p)?;
+        }
+        if tag == TAG2 {
+            for p in &mut s.tap {
+                load_port(r, p)?;
             }
-            let pressure = if r.bool()? {
-                let mut pr = [0; 12];
-                for b in &mut pr {
-                    *b = r.u8()?;
-                }
-                Some(pr)
-            } else {
-                None
-            };
-            p.input = PadInputSnap(PadInput {
-                connected,
-                buttons,
-                sticks,
-                pressure,
-            });
-            for b in &mut p.actuator {
-                *b = r.u8()?;
+        } else {
+            // The game opens every socket together at boot; slots saved
+            // without a controller were open as port 1 was.
+            for p in &mut s.tap {
+                p.open = s.ports[0].open;
             }
-            p.actuator_changed = r.bool()?;
         }
         Ok(s)
     }
@@ -333,6 +429,31 @@ impl Snapshot for Pads {
 mod tests {
     use super::*;
     use crate::mem::PagedMem;
+
+    #[test]
+    fn multitap_slots_empty_until_plugged_and_snapshot_compatible() {
+        let mut pads = Pads::new();
+        pads.init();
+        for slot in 0..4 {
+            pads.port_open(0, slot, 0x1000);
+        }
+        assert_eq!(pads.get_state(0, 1), STATE_DISCONN);
+        // Single player saves exactly the old "PAD1" layout.
+        let mut w = Writer::new();
+        pads.save(&mut w);
+        assert_eq!(&w.buf[..4], b"PAD1");
+        let back = Pads::load(&mut Reader::new(&w.buf)).unwrap();
+        assert_eq!(back, pads);
+        // Player 2 plugged in: slot B is live and saved ("PAD2").
+        pads.set_player_input(1, PadInput { buttons: 0x4000, ..Default::default() });
+        assert_eq!(pads.get_state(0, 1), STATE_STABLE);
+        let mut w = Writer::new();
+        pads.save(&mut w);
+        assert_eq!(&w.buf[..4], b"PAD2");
+        assert_eq!(Pads::load(&mut Reader::new(&w.buf)).unwrap(), pads);
+        pads.unplug_tap();
+        assert_eq!(pads.get_state(0, 1), STATE_DISCONN);
+    }
 
     #[test]
     fn pad_read_handshake_reaches_pressure_mode() {

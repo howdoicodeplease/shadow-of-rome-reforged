@@ -60,6 +60,11 @@ fn main() {
     let mut snap_out: Option<PathBuf> = None;
     let mut snap_in: Option<PathBuf> = None;
     let mut enemies_pct: Option<u16> = None;
+    let mut coop_players: Option<u8> = None;
+    // Player 2's pad: (from, frames, buttons, lx, ly).
+    let mut pad2: Vec<(u64, u64, u16, u8, u8)> = Vec::new();
+    let mut coop_log: u64 = 0;
+    let mut coop_join = false;
     let mut set_level: Option<sor_machine::difficulty::Level> = None;
     let mut enemy_log: Option<u64> = None;
     let mut hash_log: Option<PathBuf> = None;
@@ -104,6 +109,17 @@ fn main() {
                 let b = u16::from_str_radix(b, 16).unwrap_or_else(|_| die("--press buttons"));
                 presses.push((f, b));
             }
+            "--stick2" | "--press2" => {
+                // Player 2's pad (port 2): --press2 F:HEX, --stick2 F:LEN:LX:LY.
+                let v = it.next().unwrap_or_default();
+                let p: Vec<&str> = v.split(':').collect();
+                let n = |i: usize| p.get(i).copied().unwrap_or_else(|| die("--press2 F:HEX / --stick2 F:LEN:LX:LY"));
+                if p.len() == 2 {
+                    pad2.push((n(0).parse().unwrap_or(0), 6, u16::from_str_radix(n(1), 16).unwrap_or(0), 0x80, 0x80));
+                } else {
+                    pad2.push((n(0).parse().unwrap_or(0), n(1).parse().unwrap_or(0), 0, u8::from_str_radix(n(2), 16).unwrap_or(0x80), u8::from_str_radix(n(3), 16).unwrap_or(0x80)));
+                }
+            }
             "--stick" => {
                 let v = it.next().unwrap_or_default();
                 let p: Vec<&str> = v.split(':').collect();
@@ -146,6 +162,9 @@ fn main() {
                 difficulty = Some(Some(sor_machine::difficulty::Level::parse(&v).unwrap_or_else(|| die("--difficulty LEVEL"))));
             }
             "--difficulty-hooks" => difficulty = Some(None),
+            "--coop" => coop_players = Some(it.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| die("--coop PLAYERS"))),
+            "--coop-join" => coop_join = true,
+            "--coop-log" => coop_log = it.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| die("--coop-log N")),
             "--enemies" => enemies_pct = Some(it.next().and_then(|v| v.trim_end_matches('%').parse().ok()).unwrap_or_else(|| die("--enemies PERCENT"))),
             "--set-level" => {
                 let v = it.next().unwrap_or_default();
@@ -231,6 +250,16 @@ fn main() {
         let (over, stats) = sor_machine::enemies::install(m, Box::new(none));
         *over.lock().expect("enemies") = Some(sor_machine::enemies::Scale::percent(p));
         stats
+    });
+    // --coop N: N players (the extra ones made by the co-op hook).
+    let coop = coop_players.map(|n| {
+        let m = boot.machine().expect("machine");
+        let h = sor_machine::coop::install(m);
+        let mut st = h.lock().expect("coop");
+        st.want = n;
+        st.join_now = coop_join;
+        drop(st);
+        h
     });
     let delta_scale = delta.map(|_| {
         let s = sor_machine::delta::Scale::default();
@@ -326,6 +355,19 @@ fn main() {
             // As reforged does while Start is held: skip in-engine scenes and movies.
             m.skip_event = skip_events && input.buttons & 0x800 != 0;
             m.plat.pads.set_input(0, input);
+            if !pad2.is_empty() {
+                let mut in2 = sor_platform::pad::PadInput::default();
+                for &(from, len, b, lx, ly) in &pad2 {
+                    if from <= f && f < from + len {
+                        in2.buttons |= b;
+                        if (lx, ly) != (0x80, 0x80) {
+                            in2.sticks[2] = lx;
+                            in2.sticks[3] = ly;
+                        }
+                    }
+                }
+                m.plat.pads.set_player_input(1, in2);
+            }
         }
         if let Some(m) = boot.machine() {
             for &(_, p) in dbg_warps.iter().filter(|w| w.0 == f) {
@@ -457,6 +499,26 @@ fn main() {
                     let i = sor_machine::debug::info(m);
                     println!("f{f} STATE area {:03x} door {} scene {} jump {:?} type/kind/mission/story/memo/fight {:?} chapter {} game_id {} pl {:?} {:?}", i.area, i.door, i.scene, &st[5..7], &st[7..14], i.chapter, st[15], &st[16..18], i.chapter_name);
                     story_state = st;
+                }
+            }
+        }
+        if let Some(h) = &coop {
+            for l in h.lock().expect("coop").log.drain(..) {
+                println!("f{f} {l}");
+            }
+            if coop_log > 0 && f % coop_log == 0 {
+                if let Some(m) = boot.machine() {
+                    let rd = |m: &mut sor_machine::Machine, a: u32, n: u32| (0..n).fold(0u32, |v, i| v | (m.ram.rd(a + i) as u32) << (8 * i));
+                    let mut parts = Vec::new();
+                    for s in 0..4u32 {
+                        let w = rd(m, sor_machine::coop::PLAYER_SLOTS + 4 * s, 4);
+                        if w == 0 { continue; }
+                        let (x, y, z) = (f32::from_bits(rd(m, w + 0x90, 4)), f32::from_bits(rd(m, w + 0x94, 4)), f32::from_bits(rd(m, w + 0x98, 4)));
+                        parts.push(format!("P{}:{w:x} act{} pad{} hp{} @({x:.0},{y:.0},{z:.0})", s + 1, rd(m, w, 1), rd(m, w + sor_machine::coop::PAD_NO, 1), rd(m, w + sor_machine::coop::LIFE, 2) as i16));
+                    }
+                    if std::env::var_os("SOR_COOP_PADS").is_some() { println!("PADS {:?}", m.plat.pads.ports.iter().map(|p| (p.open, p.input.0.connected, p.main_mode)).collect::<Vec<_>>()); }
+                    { let st = h.lock().expect("coop"); println!("COOP-STATS swaps {} enemy calls {}", st.swaps, st.enemy_calls); }
+                    println!("COOP f{f}: num {} {}", rd(m, sor_machine::coop::PLAYER_NUM, 1) as i8, parts.join(" "));
                 }
             }
         }

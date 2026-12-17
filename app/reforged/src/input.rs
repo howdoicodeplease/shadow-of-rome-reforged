@@ -183,6 +183,9 @@ pub struct Controls {
     pub crouch_toggle: bool,
     /// PC: a marker over the locked-on target.
     pub lockon_marker: bool,
+    /// Local co-op: Start on a second controller joins as player 2
+    /// (`false` = the original single player; nothing changes).
+    pub local_coop: bool,
     /// The switch-target input: held last tick, and pressed this tick.
     switch_prev: bool,
     switch_edge: bool,
@@ -225,6 +228,7 @@ impl Controls {
             lockon_toggle: false,
             crouch_toggle: false,
             lockon_marker: true,
+            local_coop: false,
             switch_prev: false,
             switch_edge: false,
             used: false,
@@ -267,6 +271,7 @@ impl Controls {
                 "lockon_mode" => c.lockon_toggle = v.eq_ignore_ascii_case("toggle"),
                 "crouch_mode" => c.crouch_toggle = v.eq_ignore_ascii_case("toggle"),
                 "lockon_marker" => c.lockon_marker = !matches!(v, "0" | "false" | "no" | "off"),
+                "local_coop" => c.local_coop = matches!(v, "1" | "true" | "yes" | "on"),
                 "skip_cutscenes" => c.skip_cutscenes = !matches!(v, "0" | "false" | "no" | "off"),
                 "menu_circle_goes_back" => {
                     c.circle_back = !matches!(v, "0" | "false" | "no" | "off")
@@ -443,7 +448,9 @@ impl Controls {
              # to crouch, again to stand up).\n\
              crouch_mode = {}\n\
              # A marker over the target you are locked on to.\n\
-             lockon_marker = {}\n\n",
+             lockon_marker = {}\n\
+             # Local co-op: Start on a second controller joins as player 2.\n\
+             local_coop = {}\n\n",
             round2(self.sensitivity),
             self.invert_y,
             self.native_camera,
@@ -456,6 +463,7 @@ impl Controls {
             if self.lockon_toggle { "toggle" } else { "hold" },
             if self.crouch_toggle { "toggle" } else { "hold" },
             self.lockon_marker,
+            self.local_coop,
         );
         for (i, &(name, _, _)) in ACTIONS.iter().enumerate() {
             let list: Vec<String> = self.lists[i].iter().filter_map(|&x| input_name(x)).collect();
@@ -924,5 +932,15 @@ mod tests {
         assert!(c.is_bound(Input::Key(KeyCode::F5)));
         assert!(!c.is_bound(Input::Mouse(MouseButton::Left)));
         assert!(c.is_bound(Input::Key(KeyCode::KeyW)));
+    }
+}
+
+/// A controller's state as the PS2 pad it stands for (player 2 in co-op:
+/// the controller alone, no keyboard or mouse).
+pub fn pad_from_state(g: crate::gamepad::PadState) -> PadInput {
+    PadInput {
+        buttons: g.buttons,
+        sticks: [axis(g.right.0), axis(g.right.1), axis(g.left.0), axis(g.left.1)],
+        ..Default::default()
     }
 }

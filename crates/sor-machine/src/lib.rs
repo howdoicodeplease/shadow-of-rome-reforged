@@ -29,6 +29,7 @@ pub mod octavian;
 pub mod fxforce;
 pub mod difficulty;
 pub mod enemies;
+pub mod coop;
 pub mod disc;
 pub mod haptics;
 pub mod hooks;

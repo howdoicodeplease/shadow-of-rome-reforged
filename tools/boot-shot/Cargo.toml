@@ -15,6 +15,7 @@ sor-gs = { path = "../../crates/sor-gs" }
 sor-render = { path = "../../crates/sor-render" }
 sor-vu1 = { path = "../../crates/sor-vu1" }
 png = "0.18"
+flate2 = "1"
 sor-mod = { path = "../../crates/sor-mod" }
 
 [lints]

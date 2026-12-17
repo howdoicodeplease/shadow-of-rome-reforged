@@ -57,6 +57,16 @@ fn main() {
     let mut last_dump: std::collections::HashMap<(u32, u32), Vec<u8>> = Default::default();
     let mut display: Option<(u32, u32)> = None;
     let mut display_from = 0u64;
+    // `--snap-in FILE.sorsnap`: start from a save-anywhere snapshot (game
+    // and graphics state); frame numbers then go on from the snapshot's.
+    let mut snap_in: Option<PathBuf> = None;
+    // `--coop N`: N players (sor_machine::coop); `--warp F:AREA` (hex):
+    // the debug tools' warp at frame F.
+    let mut coop: Option<u8> = None;
+    let mut warps: Vec<(u64, u16)> = Vec::new();
+    let mut coop_join = false;
+    // Player 2's pad: (from, frames, buttons, lx, ly).
+    let mut pad2: Vec<(u64, u64, u16, u8, u8)> = Vec::new();
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -65,6 +75,24 @@ fn main() {
             "--elf" => elf = it.next().map(|p| std::fs::read(p).expect("elf")),
             "--out" => out = it.next().map(PathBuf::from).expect("out"),
             "--frames" => frames = it.next().and_then(|v| v.parse().ok()).expect("frames"),
+            "--snap-in" => snap_in = it.next().map(PathBuf::from),
+            "--coop-join" => coop_join = true,
+            "--press2" => {
+                let v = it.next().expect("--press2 F:HEX");
+                let (a, b) = v.split_once(':').expect("--press2 F:HEX");
+                pad2.push((a.parse().expect("frame"), 6, u16::from_str_radix(b, 16).expect("buttons"), 0x80, 0x80));
+            }
+            "--stick2" => {
+                let v = it.next().expect("--stick2 F:LEN:LX:LY");
+                let p: Vec<&str> = v.split(':').collect();
+                pad2.push((p[0].parse().expect("frame"), p[1].parse().expect("len"), 0, u8::from_str_radix(p[2], 16).expect("lx"), u8::from_str_radix(p[3], 16).expect("ly")));
+            }
+            "--coop" => coop = it.next().and_then(|v| v.parse().ok()),
+            "--warp" => {
+                let v = it.next().expect("--warp F:AREA");
+                let (a, b) = v.split_once(':').expect("--warp F:AREA");
+                warps.push((a.parse().expect("warp frame"), u16::from_str_radix(b, 16).expect("warp area (hex)")));
+            }
             "--every" => every = it.next().and_then(|v| v.parse().ok()).expect("every"),
             "--lenient" => opts.lenient = true,
             "--pc-boot" => opts.pc_boot = Some(Default::default()),
@@ -177,9 +205,30 @@ fn main() {
         print!("{}", md.report());
         md.write_report();
     }
+    let coop_h = coop.map(|n| {
+        let h = sor_machine::coop::install(boot.machine().expect("machine"));
+        let mut st = h.lock().expect("coop");
+        st.want = n;
+        st.join_now = coop_join;
+        drop(st);
+        h
+    });
+    if !warps.is_empty() {
+        sor_machine::debug::install(boot.machine().expect("machine"));
+    }
+    let mut fe_state = None;
+    if let Some(p) = &snap_in {
+        let (game, fes) = read_sorsnap(p);
+        boot.restore(&game).expect("snapshot restore");
+        fe_state = Some(fes);
+        println!("SNAPSHOT loaded {}, next frame {}", p.display(), boot.frames);
+    }
     let table = sor_vu1::ProgramTable::from_ram(&boot.machine().expect("machine").ram.main);
     println!("VU1 programs recognised: {}", table.len());
     let mut fe = sor_gfx::Frontend::new(table);
+    if let Some(s) = &fe_state {
+        fe.load_state(s).expect("front-end restore");
+    }
     // The output size applies from `--display-from F` on (rendering every
     // frame at full size is slow on a software adapter).
     let mut settings = Settings::default();
@@ -261,8 +310,19 @@ fn main() {
     let mut first: Vec<u64> = Vec::new();
     let mut second: Vec<u64> = Vec::new();
     let mut replaying = false;
-    let mut f: u64 = 0;
+    let mut f: u64 = if snap_in.is_some() { boot.frames } else { 0 };
     while f < frames {
+        if let Some(m) = boot.machine() {
+            for &(_, area) in warps.iter().filter(|w| w.0 == f) {
+                let p = sor_machine::debug::Place { area, ..Default::default() };
+                println!("WARP f{f} area {area:03x}: {}", sor_machine::debug::warp(m, p));
+            }
+        }
+        if let Some(h) = &coop_h {
+            for l in h.lock().expect("coop").log.drain(..) {
+                println!("f{f} {l}");
+            }
+        }
         if f == display_from && display.is_some() {
             r.set_output(display);
         }
@@ -278,6 +338,19 @@ fn main() {
             // As reforged does while Start is held: skip in-engine scenes.
             m.skip_event = skip_events && buttons & 0x800 != 0;
             m.plat.pads.set_input(0, input);
+            if !pad2.is_empty() {
+                let mut in2 = sor_platform::pad::PadInput::default();
+                for &(from, len, b, lx, ly) in &pad2 {
+                    if from <= f && f < from + len {
+                        in2.buttons |= b;
+                        if (lx, ly) != (0x80, 0x80) {
+                            in2.sticks[2] = lx;
+                            in2.sticks[3] = ly;
+                        }
+                    }
+                }
+                m.plat.pads.set_player_input(1, in2);
+            }
             for &(pf, func, off, val, wide) in &pokes {
                 if pf == f {
                     if let Some(&this) = last_this.get(&func) {
@@ -466,4 +539,23 @@ fn main() {
         f += 1;
     }
     println!("{:?}", fe.stats);
+}
+
+/// A `.sorsnap` (as app/reforged/src/snapshots.rs writes it): the game
+/// part and the graphics front end's part.
+fn read_sorsnap(p: &std::path::Path) -> (Vec<u8>, Vec<u8>) {
+    use std::io::Read;
+    let file = std::fs::read(p).expect("snapshot file");
+    const HEADER: usize = 8 + 4 + 4 + 8 + 8 + 4 + 8;
+    assert!(file.starts_with(b"SORSNAP1") && file.len() > HEADER, "not a .sorsnap");
+    let len = u64::from_le_bytes(file[36..44].try_into().expect("len"));
+    let mut body = Vec::new();
+    flate2::read::DeflateDecoder::new(&file[HEADER..]).take(len).read_to_end(&mut body).expect("snapshot body");
+    let part = |at: usize| {
+        let n = u32::from_le_bytes(body[at..at + 4].try_into().expect("part")) as usize;
+        (at + 4, at + 4 + n)
+    };
+    let (a, b) = part(0);
+    let (c, d) = part(b);
+    (body[a..b].to_vec(), body[c..d].to_vec())
 }
