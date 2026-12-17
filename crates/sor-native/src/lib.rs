@@ -27,6 +27,7 @@ pub mod backend;
 pub mod frame;
 pub mod fx;
 pub mod hair;
+pub mod hdmesh;
 pub mod hooks;
 pub mod interp;
 pub mod items;

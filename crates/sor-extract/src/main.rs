@@ -5,10 +5,41 @@
 //! `sor-extract --import GAME_FOLDER MODELS_DIR OUT`: builds the game files
 //! for the edited models in MODELS_DIR (a mod's `models` folder) into
 //! OUT/IMAGE0/NNNN.bin, as the mod loader does at start.
+//!
+//! `sor-extract --hd GAME_FOLDER HD_MODELS_DIR OUT`: builds the detailed
+//! models in HD_MODELS_DIR (a mod's `hd-models` folder, laid out like the
+//! export) into OUT (that mod's `hd-meshes` folder): drawn by the renderer
+//! in place of the originals when "Detailed models" is on.
 
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let pos: Vec<&String> = a.iter().filter(|x| !x.starts_with("--")).collect();
+    if a.iter().any(|x| x == "--hd") {
+        if pos.len() < 3 {
+            eprintln!("usage: sor-extract --hd GAME_FOLDER HD_MODELS_DIR OUT");
+            std::process::exit(2);
+        }
+        let game = std::path::Path::new(pos[0]);
+        let names = std::fs::read(game.join("disc").join("SLES_529.50")).map(|e| sor_extract::pack::file_names(&e)).unwrap_or_default();
+        let files: Vec<usize> = (0..622).filter(|n| game.join("IMAGE0").join(format!("{n:04}.bin")).exists()).collect();
+        let swaps = sor_extract::swap::find(std::path::Path::new(pos[1]));
+        let o = sor_extract::hdmesh::build(
+            &names,
+            &files,
+            &mut |n| std::fs::read(game.join("IMAGE0").join(format!("{n:04}.bin"))).ok(),
+            &swaps,
+            std::path::Path::new(pos[2]),
+            &mut |_, _| {},
+        );
+        for l in &o.log {
+            eprintln!("{l}");
+        }
+        for e in &o.errors {
+            eprintln!("error: {e}");
+        }
+        eprintln!("{} detailed mesh file(s) written from {} model(s)", o.written, swaps.len());
+        std::process::exit(i32::from(!o.errors.is_empty()));
+    }
     if a.iter().any(|x| x == "--import") {
         if pos.len() < 3 {
             eprintln!("usage: sor-extract --import GAME_FOLDER MODELS_DIR OUT");

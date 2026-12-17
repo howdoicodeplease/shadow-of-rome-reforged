@@ -13,6 +13,7 @@ pub mod gltf;
 pub mod fullscreen;
 pub mod import;
 pub mod swap;
+pub mod hdmesh;
 
 use std::path::Path;
 

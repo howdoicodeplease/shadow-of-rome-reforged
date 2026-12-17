@@ -400,6 +400,18 @@ pub trait TextureReplacer: Send {
     /// The replacement for `t`, if any. Called for every textured draw,
     /// so it must be cheap when there is none (one map lookup).
     fn replace(&mut self, t: &Texture) -> Option<std::sync::Arc<Replacement>>;
+
+    /// A detailed model mesh (a `sor_native::hdmesh` file) for the native
+    /// group mesh with this content hash, if a mod has one.
+    fn hd_mesh(&mut self, _hash: u64) -> Option<Vec<u8>> {
+        None
+    }
+
+    /// Whether any mod has detailed meshes (the renderer skips hashing
+    /// meshes when none does).
+    fn has_hd_meshes(&self) -> bool {
+        false
+    }
 }
 
 /// One piece of a full-screen picture (see [`WideArt`]): a draw's texture,

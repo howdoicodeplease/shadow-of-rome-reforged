@@ -43,8 +43,21 @@ pub fn id_of(name: &str) -> Option<u64> {
     }
 }
 
-/// All `<id>*.png` files under `dir`.
+/// All `<id>*.png` files under `dir`. For a mod's `textures` folder, also
+/// the detailed meshes beside it (`hd-meshes/<hash>.mesh`, see
+/// `sor_native::hdmesh`; [`TexturePacks::new`] files them apart).
 pub fn scan(dir: &Path, out: &mut Vec<(u64, PathBuf)>) {
+    if dir.file_name().is_some_and(|n| n.eq_ignore_ascii_case("textures")) {
+        if let Some(rd) = dir.parent().and_then(|m| std::fs::read_dir(m.join("hd-meshes")).ok()) {
+            let mut v: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| is_mesh(p)).collect();
+            v.sort();
+            for p in v {
+                if let Some(id) = p.file_name().and_then(|n| id_of(&n.to_string_lossy())) {
+                    out.push((mesh_key(id), p));
+                }
+            }
+        }
+    }
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
     };
@@ -60,12 +73,32 @@ pub fn scan(dir: &Path, out: &mut Vec<(u64, PathBuf)>) {
                     // A map with no colour file beside it belongs to a
                     // maps-only pack (sor-matgen's): it is listed too and
                     // [`TexturePacks::new`] files it under its id.
-                    Some(kind) if !colour_of_map(&p, kind).is_file() => out.push((id, p)),
+                    Some(kind) if !colour_of_map(&p, kind).is_file() => out.push((map_key(id, kind), p)),
                     Some(_) => {}
                 }
             }
         }
     }
+}
+
+/// The key [`scan`] lists a maps-only map under: one per texture id and
+/// kind, never a colour's id. The mod loader keeps one file per key (the
+/// last mod's), so a colour from one mod and maps of the same texture from
+/// another all survive; [`TexturePacks::new`] reads the real id from the
+/// file name.
+fn map_key(id: u64, kind: &str) -> u64 {
+    let k = MAP_KINDS.iter().position(|&m| m == kind).unwrap_or(0) as u64 + 1;
+    id ^ k.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+}
+
+/// The key [`scan`] lists a detailed mesh under (see [`map_key`]).
+fn mesh_key(hash: u64) -> u64 {
+    hash ^ 0xd1b5_4a32_d192_ed03
+}
+
+/// A detailed mesh file (`<hash>.mesh`).
+fn is_mesh(p: &Path) -> bool {
+    p.extension().is_some_and(|e| e.eq_ignore_ascii_case("mesh"))
 }
 
 /// `<stem>.png` for the map `<stem>_<kind>.png`.
@@ -147,6 +180,8 @@ pub struct TexturePacks {
     /// map of the same kind wins over earlier ones and over the maps
     /// beside the colour file).
     maps: HashMap<u64, Vec<PathBuf>>,
+    /// Detailed meshes by the original mesh's hash (later mods win).
+    meshes: HashMap<u64, PathBuf>,
     loaded: HashMap<u64, Option<Arc<Replacement>>>,
     dump: Option<Dumper>,
 }
@@ -181,16 +216,26 @@ impl TexturePacks {
         });
         let mut colours = HashMap::new();
         let mut maps: HashMap<u64, Vec<PathBuf>> = HashMap::new();
-        for (id, p) in files {
-            if map_kind(&p).is_some() {
+        let mut meshes = HashMap::new();
+        for (key, p) in files {
+            // Maps and meshes are listed under keys of their own
+            // ([`map_key`]); their names carry the id.
+            let named = p.file_name().and_then(|n| id_of(&n.to_string_lossy()));
+            if is_mesh(&p) {
+                if let Some(id) = named {
+                    meshes.insert(id, p);
+                }
+            } else if map_kind(&p).is_some() {
+                let id = named.unwrap_or(key);
                 maps.entry(id).or_default().push(p);
             } else {
-                colours.insert(id, p);
+                colours.insert(key, p);
             }
         }
         TexturePacks {
             files: colours,
             maps,
+            meshes,
             loaded: HashMap::new(),
             dump,
         }
@@ -201,7 +246,7 @@ impl TexturePacks {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.files.is_empty() && self.dump.is_none()
+        self.files.is_empty() && self.maps.is_empty() && self.meshes.is_empty() && self.dump.is_none()
     }
 }
 
@@ -247,6 +292,21 @@ fn overlay_maps(maps: &mut Vec<MaterialMap>, extra: Option<&Vec<PathBuf>>) {
 }
 
 impl TextureReplacer for TexturePacks {
+    fn hd_mesh(&mut self, hash: u64) -> Option<Vec<u8>> {
+        let p = self.meshes.get(&hash)?;
+        match std::fs::read(p) {
+            Ok(b) => Some(b),
+            Err(e) => {
+                eprintln!("mods: {}: {e}", p.display());
+                None
+            }
+        }
+    }
+
+    fn has_hd_meshes(&self) -> bool {
+        !self.meshes.is_empty()
+    }
+
     fn replace(&mut self, t: &Texture) -> Option<Arc<Replacement>> {
         if let Some(d) = &mut self.dump {
             if d.seen.insert(t.id) {
@@ -342,6 +402,44 @@ mod tests {
         assert_eq!((r.id, r.width, r.texels.clone()), (0xdef, 1, vec![0x8012_3456]));
         assert_eq!(r.maps[0].kind, "metal");
         assert!(packs.replace(&tex(0x123)).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Several mods as the mod loader joins them (one file per listed key,
+    /// the later mod's): an upscale pack's colour and a later maps-only
+    /// pack's maps of the same texture all reach the renderer, and so do a
+    /// mod's detailed meshes.
+    #[test]
+    fn colours_maps_and_meshes_from_different_mods() {
+        let dir = std::env::temp_dir().join(format!("sor-mod-join-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (up, pbr) = (dir.join("up").join("textures"), dir.join("pbr").join("textures"));
+        std::fs::create_dir_all(&up).unwrap();
+        std::fs::create_dir_all(&pbr).unwrap();
+        std::fs::create_dir_all(dir.join("pbr").join("hd-meshes")).unwrap();
+        encode_png(&up.join("0000000000000abc.png"), 1, 1, &[0x8000_0001]).unwrap();
+        for (k, v) in [("normal", 0x11), ("roughness", 0x12), ("sss", 0x13), ("albedo", 0x14)] {
+            encode_png(&pbr.join(format!("0000000000000abc_{k}.png")), 1, 1, &[0x8000_0000 | v]).unwrap();
+        }
+        std::fs::write(dir.join("pbr").join("hd-meshes").join("00000000deadbeef.mesh"), b"mesh").unwrap();
+        let mut joined: HashMap<u64, PathBuf> = HashMap::new();
+        for d in [&up, &pbr] {
+            let mut t = Vec::new();
+            scan(d, &mut t);
+            joined.extend(t);
+        }
+        let mut files: Vec<(u64, PathBuf)> = joined.into_iter().collect();
+        files.sort();
+        let mut packs = TexturePacks::new(files, None);
+        let tex = Texture { id: 0xabc, width: 1, height: 1, texels: vec![0x8012_3456], tex0: Tex0(0) };
+        let r = packs.replace(&tex).unwrap();
+        assert_eq!(r.texels, vec![0x8000_0001], "the upscale's colour is kept");
+        let mut kinds: Vec<&str> = r.maps.iter().map(|m| m.kind).collect();
+        kinds.sort();
+        assert_eq!(kinds, vec!["albedo", "normal", "roughness", "sss"]);
+        assert!(packs.has_hd_meshes());
+        assert_eq!(packs.hd_mesh(0xdead_beef).as_deref(), Some(&b"mesh"[..]));
+        assert!(packs.hd_mesh(0xabc).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
