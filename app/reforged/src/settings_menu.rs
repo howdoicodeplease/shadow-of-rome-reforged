@@ -165,6 +165,9 @@ enum Item {
     Pad(usize),
     ResetPad,
     Skip,
+    /// Octavianus's missions: play, skip, or skip but keep the cutscenes
+    /// (`Display::octavian`).
+    Octavianus,
     Language,
     Hz,
     /// Delta time (`Display::delta_time`).
@@ -264,6 +267,7 @@ fn items(tab: usize) -> Vec<Item> {
         _ => vec![
             Header("Game"),
             Skip,
+            Octavianus,
             Language,
             Hz,
             Delta,
@@ -764,6 +768,12 @@ impl SettingsMenu {
             Item::Shadows => {
                 d.shadows = cycle(d.shadows.min(2) as usize, crate::display::SHADOW_LEVELS.len()) as u8;
                 d.apply_world();
+            }
+            Item::Octavianus => {
+                use sor_machine::octavian::Mode;
+                let i = Mode::ALL.iter().position(|&x| x == d.octavian).unwrap_or(0);
+                d.octavian = Mode::ALL[cycle(i, Mode::ALL.len())];
+                sor_machine::octavian::set_mode(d.octavian);
             }
             Item::Bodies => {
                 use sor_machine::native::bodies::CAPS;
@@ -2176,6 +2186,7 @@ fn save(item: Item, ctx: &mut Ctx) {
         | Item::Hdr
         | Item::HdrBrightness
         | Item::Bodies
+        | Item::Octavianus
         | Item::DrawDistance
         | Item::Shadows
         | Item::BloodPools
@@ -2265,6 +2276,7 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::Pad(i) => ACTION_LABELS[9 + i].into(),
         Item::ResetPad => "Default controller".into(),
         Item::Skip => "Skip cutscenes".into(),
+        Item::Octavianus => "Octavianus missions".into(),
         Item::Language => "Language".into(),
         Item::Hz => "Game speed (PAL/NTSC)".into(),
         Item::Delta => "Delta time".into(),
@@ -2397,6 +2409,12 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         Item::MouseCamera => if c.native_camera { "Direct" } else { "Like a stick" }.into(),
         Item::Confirm => if c.circle_back { "Modern" } else { "Original PS2" }.into(),
         Item::Skip => if c.skip_cutscenes { "Every scene" } else { "Original rules" }.into(),
+        Item::Octavianus => match d.octavian {
+            sor_machine::octavian::Mode::Play => "Play",
+            sor_machine::octavian::Mode::Skip => "Skip (recap)",
+            sor_machine::octavian::Mode::SkipKeepCutscenes => "Skip, keep cutscenes",
+        }
+        .into(),
         Item::Language => LANGUAGES[language_index(d.language)].2.into(),
         Item::SaveFolder => match &d.saves.folder {
             SaveFolder::Portable => "Beside the game".into(),
@@ -2501,6 +2519,7 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::Pad(_) => "Select, then press a button. Two buttons trade places when you reuse one.".into(),
         Item::ResetPad => "Put every controller button and stick setting back to the default.".into(),
         Item::Skip => "Every scene: hold Start or Esc to skip any cutscene. Original: only where the game allows.".into(),
+        Item::Octavianus => "Play: the original game. Skip: each stealth mission is replaced by a short recap of what Octavianus learns. Skip, keep cutscenes: the sneaking is skipped but the mission's cutscenes still play. Progress, saves and chapters stay as if the mission was played; Fortune Coins in skipped missions are not collected.".into(),
         Item::Language => "The game's text and speech language, from the next start.".into(),
         Item::Hz => "The game's own speed, not your screen's refresh rate: 60 Hz is the smooth mode, 50 Hz the original European speed. From the next start. Frames shown a second follow Frame rate cap, VSync and In-between frames.".into(),
         Item::Delta => "Below 60 fps the game keeps its real speed: it runs every 60 Hz step it owes, so gravity, timers, AI and the camera all behave exactly as at 60. Off: the game slows down instead, as on the PS2. Above 60 fps, see In-between frames.".into(),

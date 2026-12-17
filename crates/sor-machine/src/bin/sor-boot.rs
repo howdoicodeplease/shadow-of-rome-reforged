@@ -68,6 +68,7 @@ fn main() {
     // Debug tools (sor_machine::debug): installed, a start, warps, god mode,
     // and how often to print where the game is.
     let mut dbg_hook = false;
+    let mut octavian: Option<sor_machine::octavian::Mode> = None;
     // Haptics: install the read-only hook and print its events.
     let mut haptics = false;
     let mut shelf = false;
@@ -157,6 +158,7 @@ fn main() {
                 delta = Some((sc.parse().unwrap_or(1.0), from.parse().unwrap_or(0)));
             }
             "--debug-hook" => dbg_hook = true,
+            "--octavian" => octavian = Some(sor_machine::octavian::Mode::parse(&it.next().unwrap_or_default()).unwrap_or_else(|| die("--octavian play|skip|cutscenes"))),
             "--haptics" => haptics = true,
             // More than ten saves: the save folder's shelf is on.
             "--shelf" => shelf = true,
@@ -247,6 +249,12 @@ fn main() {
         drop(c);
         h
     });
+    let oct = octavian.and_then(|mo| {
+        sor_machine::octavian::set_mode(mo);
+        boot.machine().map(sor_machine::octavian::install)
+    });
+    let story = std::env::var_os("SOR_STORY_TRACE").and_then(|_| boot.machine().map(sor_machine::story_trace::install));
+    let mut story_state: Vec<u8> = Vec::new();
     let hap_q = if haptics { boot.machine().map(sor_machine::haptics::install) } else { None };
     let t0 = std::time::Instant::now();
     let mut packets = 0usize;
@@ -333,11 +341,61 @@ fn main() {
                 eprintln!("FRAMETIME f{f}: avg {:.2} ms max {:.2} ms", SUM.swap(0, Relaxed) as f64 / 100_000.0, MAX.swap(0, Relaxed) as f64 / 1000.0);
             }
         }
-        if catalog && f == 1100 {
+        if catalog && f == std::env::var("SOR_CAT_AT").ok().and_then(|v| v.parse().ok()).unwrap_or(1100) {
             if let Some(m) = boot.machine() {
                 let (areas, _) = sor_machine::debug::catalog(m);
                 for a in &areas {
                     println!("AREA {:03x} sections {}", a.area, a.sections.len());
+                }
+                for c in 0..48u8 {
+                    println!("CHAPTER {c} {:?}", sor_machine::debug::chapter_name(m, c));
+                }
+            }
+        }
+        if let Ok(v) = std::env::var("SOR_MSG_DUMP") {
+            if v.split(',').any(|x| x.parse::<u64>().ok() == Some(f as u64)) {
+                if let Some(m) = boot.machine() {
+                    for (l, no, s) in sor_machine::debug::loaded_messages(m) {
+                        println!("MSG {l} {no}: {s}");
+                    }
+                }
+            }
+        }
+        if let Ok(v) = std::env::var("SOR_WHO_WROTE") {
+            if let Some(m) = boot.machine() {
+                if let Some(w) = m.writers.as_ref() {
+                    for a in v.split(',').filter_map(|x| u32::from_str_radix(x.trim_start_matches("0x"), 16).ok()) {
+                        let site = w.at(a);
+                        if site != 0 && f % 50 == 0 {
+                            println!("f{f} WROTE {a:x} by {:x?}", w.path(site));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(h) = &oct {
+            let mut c = h.lock().expect("octavian");
+            for n in c.notes.drain(..) {
+                print!("f{f} {n}");
+            }
+            if let Some(m) = c.recap.take() {
+                println!("f{f} OCTAVIAN RECAP {}", m.id);
+            }
+        }
+        if let Some(l) = &story {
+            for n in l.lock().expect("story").drain(..) {
+                println!("f{f} {n}");
+            }
+            if let Some(m) = boot.machine() {
+                let g = 0x4be200usize;
+                let mut st: Vec<u8> = Vec::new();
+                for (a, n) in [(g + 0xe0, 2), (g + 0xe8, 2), (g + 0xf4, 1), (g + 0xf8, 2), (g + 0xfd, 7), (g + 0x10b, 1), (g + 0x118, 1), (0x552668usize, 2)] {
+                    st.extend_from_slice(&m.ram.main[a..a + n]);
+                }
+                if st != story_state {
+                    let i = sor_machine::debug::info(m);
+                    println!("f{f} STATE area {:03x} door {} scene {} jump {:?} type/kind/mission/story/memo/fight {:?} chapter {} game_id {} pl {:?} {:?}", i.area, i.door, i.scene, &st[5..7], &st[7..14], i.chapter, st[15], &st[16..18], i.chapter_name);
+                    story_state = st;
                 }
             }
         }
@@ -576,12 +634,13 @@ fn die(msg: &str) -> ! {
     std::process::exit(1);
 }
 
-/// `AREA[:DOOR[:SCENE]]`, numbers in hex for the area (as the game's file
+/// `AREA[:DOOR[:SCENE[:PLAYER]]]`, numbers in hex for the area (as the game's file
 /// names), decimal otherwise.
 fn parse_place(v: &str) -> sor_machine::debug::Place {
     let mut it = v.split(':');
     let area = u16::from_str_radix(it.next().unwrap_or(""), 16).unwrap_or_else(|_| die("area (hex)"));
     let door = it.next().map_or(0, |d| d.parse().unwrap_or_else(|_| die("door")));
     let scene = it.next().map(|d| d.parse().unwrap_or_else(|_| die("scene")));
-    sor_machine::debug::Place { area, door, scene, ..Default::default() }
+    let player = it.next().map(|d| u16::from_str_radix(d, 16).unwrap_or_else(|_| die("player (hex)")));
+    sor_machine::debug::Place { area, door, scene, player, ..Default::default() }
 }

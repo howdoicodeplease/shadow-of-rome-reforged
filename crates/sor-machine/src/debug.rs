@@ -434,3 +434,20 @@ impl Guest for RamGuest<'_> {
         (0, Ps2F32::ZERO)
     }
 }
+
+/// Every loaded message as (list, number, text): for tools that look up
+/// what a scene says (e.g. the Octavianus recap texts).
+pub fn loaded_messages(m: &mut Machine) -> Vec<(u32, u32, String)> {
+    let mut g = RamGuest(&mut m.ram);
+    let mut out = Vec::new();
+    for l in 0..16u32 {
+        for no in 0..4096u32 {
+            match crate::pctext::message_text(&mut g, MESSAGE, l, no) {
+                Some(s) => out.push((l, no, s)),
+                None if g.read_u32(MESSAGE + 0) == u32::MAX => break,
+                None => {}
+            }
+        }
+    }
+    out
+}

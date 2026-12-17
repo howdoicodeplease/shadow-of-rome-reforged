@@ -389,6 +389,10 @@ pub struct Display {
     /// normal maps, skin subsurface and specular from a material pack
     /// (Make materials.bat). Vulkan or DX12 renderer only.
     pub materials: bool,
+    /// Octavianus's stealth missions (`octavianus_missions`): played (the
+    /// original game), skipped with a recap card, or skipped with their
+    /// cutscenes kept (`sor_machine::octavian`). `SOR_OCTAVIAN` overrides.
+    pub octavian: sor_machine::octavian::Mode,
     /// Play the enhanced (upscaled) movies from `game/movies-hd` when they
     /// exist (`movies = hd`), or always the originals (`movies = original`).
     pub hd_movies: bool,
@@ -598,6 +602,7 @@ impl Display {
             hdr_paper: 200,
             hdr_peak: 0,
             bodies: 0,
+            octavian: sor_machine::octavian::Mode::Play,
             draw_distance: 200,
             shadows: 1,
             blood_pools: 256,
@@ -700,6 +705,10 @@ impl Display {
                 "shadows" => match SHADOW_LEVELS.iter().position(|&n| n.eq_ignore_ascii_case(v.trim())) {
                     Some(i) => self.shadows = i as u8,
                     None => eprintln!("display.ini: shadows {v} is not one of {SHADOW_LEVELS:?}"),
+                },
+                "octavianus_missions" => match sor_machine::octavian::Mode::parse(v) {
+                    Some(m) => self.octavian = m,
+                    None => eprintln!("display.ini: octavianus_missions {v} is not play, skip or cutscenes"),
                 },
                 "persistent_bodies" => {
                     let v = v.trim().to_ascii_lowercase();
@@ -996,6 +1005,9 @@ impl Display {
              # persistent bodies: how many dead enemies stay on the ground instead of fading\n\
              # out (off or a number; native renderer only, the game itself is unchanged)\n\
              persistent_bodies = {}\n\
+             # Octavianus's stealth missions: play (the original game), skip (a recap card instead)\n\
+             # or cutscenes (skip the sneaking but still watch the mission's cutscenes)\n\
+             octavianus_missions = {}\n\
              # draw distance: how far models stay detailed and models and level parts stay drawn,\n\
              # original or a factor 1.5x, 2x, 3x, 4x (drawing only; the game itself is unchanged)\n\
              draw_distance = {}\n\
@@ -1072,6 +1084,7 @@ impl Display {
             self.hdr_paper,
             if self.hdr_peak == 0 { "auto".to_string() } else { self.hdr_peak.to_string() },
             if self.bodies == 0 { "off".to_string() } else { self.bodies.to_string() },
+            self.octavian.as_str(),
             draw_distance_name(self.draw_distance),
             SHADOW_LEVELS[self.shadows.min(2) as usize],
             self.blood_pools,
@@ -1314,6 +1327,7 @@ mod tests {
             hdr_paper: 200,
             hdr_peak: 0,
             bodies: 0,
+            octavian: sor_machine::octavian::Mode::Play,
             draw_distance: 100,
             shadows: 0,
             blood_pools: 256,

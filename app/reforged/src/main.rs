@@ -39,6 +39,7 @@ mod launcher;
 mod launcher_ui;
 mod menus;
 mod mods;
+mod octavian_recap;
 mod inbetween;
 mod pacer;
 mod pad;

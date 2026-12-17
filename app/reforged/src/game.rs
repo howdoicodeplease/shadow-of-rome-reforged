@@ -131,6 +131,8 @@ enum UiShown {
     Nothing,
     Panel(u32, u32),
     Strip(u32, u32),
+    /// The recap card of a skipped Octavianus mission.
+    Recap(u32, u32),
 }
 
 struct Game {
@@ -189,6 +191,12 @@ struct Game {
     /// Load Game's save list (see `save_browser`).
     browser: crate::save_browser::SaveBrowser,
     browser_shown: bool,
+    /// Octavianus missions skip (`sor_machine::octavian`) and its recap
+    /// card; the game waits while the card is up.
+    octavian: Option<sor_machine::octavian::Handle>,
+    recap: crate::octavian_recap::Recap,
+    /// A pad button was down on the card's last frame.
+    recap_pad_held: bool,
     ui_shown: UiShown,
     /// After the settings menu closes, the pad stays neutral until every
     /// button is let go, so the key that closed it does not reach the game.
@@ -289,6 +297,11 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         sor_machine::screen_fx::install(m, screen_fx.clone());
         mods.install(m);
     }
+    // Octavianus missions: the hook does nothing while they are played
+    // (the default), so the original game runs unchanged.
+    let oct_mode = std::env::var("SOR_OCTAVIAN").ok().and_then(|v| sor_machine::octavian::Mode::parse(&v)).unwrap_or(display.octavian);
+    sor_machine::octavian::set_mode(oct_mode);
+    let octavian = boot.machine().map(sor_machine::octavian::install);
     // Controller haptics: a read-only view of the game's vibration calls.
     let haptic_events = boot.machine().map(sor_machine::haptics::install);
     print!("{}", mods.report());
@@ -346,6 +359,9 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         diff_shown: false,
         browser,
         browser_shown: false,
+        octavian,
+        recap: crate::octavian_recap::Recap::new(),
+        recap_pad_held: true,
         ui_shown: UiShown::Nothing,
         hold_pad: false,
         tab_bits: 0,
@@ -1154,6 +1170,43 @@ impl Game {
     }
 
     /// Controller input to the open settings menu.
+    /// A skipped Octavianus mission is over: show its recap card.
+    fn take_recap(&mut self) -> bool {
+        let Some(h) = &self.octavian else { return false };
+        let Ok(mut c) = h.lock() else { return false };
+        for n in c.notes.drain(..) {
+            print!("reforged: {n}");
+        }
+        let Some(m) = c.recap.take() else { return false };
+        drop(c);
+        self.recap.show(m);
+        true
+    }
+
+    /// Repaint the recap card (its prompt names the device last used).
+    fn recap_dirty(&mut self) {
+        self.ui_shown = UiShown::Nothing;
+    }
+
+    /// The pad while the recap card is up: confirm, Start or back close it.
+    fn recap_pad(&mut self) {
+        self.gamepads.poll();
+        self.mixer.set_motors([0; 6]);
+        self.gamepads.haptics(&mut self.mixer, true);
+        if self.gamepads.take_used() && self.device.is_none() {
+            self.device = Some(self.gamepads.kind().unwrap_or(PadKind::Other));
+            self.recap_dirty();
+        }
+        let mp = self.gamepads.menu_pad().unwrap_or_default();
+        let go = (mp.confirm || mp.back || mp.close) && !self.recap_pad_held;
+        self.recap_pad_held = mp.confirm || mp.back || mp.close;
+        if go && self.recap.confirm() {
+            // As after the settings menu: the button that closed the card
+            // does not reach the game.
+            self.hold_pad = true;
+        }
+    }
+
     fn settings_pad(&mut self) {
         self.gamepads.poll();
         // The game is stopped under the menu: no rumble, triggers free.
@@ -1289,6 +1342,8 @@ impl Game {
         self.browser_shown = self.browser.active;
         let want = if self.settings.open {
             UiShown::Panel(w, h)
+        } else if self.recap.active() {
+            UiShown::Recap(w, h)
         } else if self.menus.options_active(self.ticks) || self.menus.pause_active(self.ticks) {
             UiShown::Strip(w, h)
         } else {
@@ -1303,7 +1358,7 @@ impl Game {
                 self.ui_shown = UiShown::Nothing;
             }
         }
-        if want == self.ui_shown && !self.settings.needs_paint() {
+        if want == self.ui_shown && !self.settings.needs_paint() && !(matches!(want, UiShown::Recap(..)) && self.recap.needs_paint(w, h)) {
             return;
         }
         let pic = gpu.settings.menu_rect(w, h);
@@ -1311,6 +1366,10 @@ impl Game {
         let painted = match want {
             UiShown::Panel(..) => Some(self.settings.paint(w, h, &ctx)),
             UiShown::Strip(..) => self.settings.paint_strip(true, pic, &ctx),
+            UiShown::Recap(..) => {
+                let prompt = if self.device.is_some() { "Press the confirm button to continue" } else { "Press Enter to continue" };
+                self.recap.paint(w, h, prompt)
+            }
             UiShown::Nothing => {
                 self.settings.paint_strip(false, pic, &ctx);
                 None
@@ -1390,6 +1449,10 @@ impl Game {
             // The game waits while the settings menu is open.
             self.last = now;
             self.settings_pad();
+        } else if self.recap.active() {
+            // ... and while a skipped mission's recap card is up.
+            self.last = now;
+            self.recap_pad();
         } else {
             let mut step = self.clock.advance(now - self.last);
             self.last = now;
@@ -1407,6 +1470,9 @@ impl Game {
             let ran = self.debug.ticks(step.ticks);
             for _ in 0..ran {
                 self.tick();
+                if self.take_recap() {
+                    break;
+                }
             }
             if ran > 0 && self.display.fast_transitions {
                 self.fast_transition(now);
@@ -1535,6 +1601,10 @@ impl Game {
                     let size = (gpu.config.width, gpu.config.height);
                     gpu.ui.draw(&gpu.rt.queue, &mut enc, &view, size, 0.0);
                 }
+                UiShown::Recap(..) => {
+                    let size = (gpu.config.width, gpu.config.height);
+                    gpu.ui.draw(&gpu.rt.queue, &mut enc, &view, size, 0.6);
+                }
                 UiShown::Nothing => {}
             }
             dbg.draw(&gpu.rt.queue, &mut enc, &view, (gpu.config.width, gpu.config.height));
@@ -1615,6 +1685,17 @@ impl ApplicationHandler for Game {
                 }
                 if pc_key {
                     self.settings.refresh();
+                }
+                if self.recap.active() && pressed && code != OPEN_KEY && !pc_key {
+                    // The recap card takes the keyboard until it closes.
+                    if self.device.is_some() {
+                        self.device = None;
+                        self.recap_dirty();
+                    }
+                    if !repeat && matches!(code, KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space | KeyCode::Escape) {
+                        self.recap.confirm();
+                    }
+                    return;
                 }
                 match code {
                     OPEN_KEY if pressed && !repeat => {
