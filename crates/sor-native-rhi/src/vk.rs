@@ -164,6 +164,8 @@ pub struct VkNative {
     shaders: [Shader; 4],
     /// `fs_material` (model.wgsl + shaders/model_material.wgsl).
     material_fs: Shader,
+    /// `fs_material` for levels (stage.wgsl + shaders/stage_material.wgsl).
+    stage_material_fs: Shader,
     /// Group 2 of material draws: constants, normal map, rmas map, sampler.
     mat_set: SetLayout,
     /// Material maps by native texture key: (normal, rmas).
@@ -240,6 +242,7 @@ impl VkNative {
             Shader::from_wgsl(&ctx, crate::STAGE_WGSL, Stage::Fragment, "fs")?,
         ];
         let material_fs = Shader::from_wgsl(&ctx, &crate::model_material_wgsl(), Stage::Fragment, "fs_material")?;
+        let stage_material_fs = Shader::from_wgsl(&ctx, &crate::stage_material_wgsl(), Stage::Fragment, "fs_material")?;
         let frag = |binding, kind| Binding { binding, kind, count: 1, stages: vk::ShaderStageFlags::FRAGMENT };
         let mat_set = SetLayout::new(
             &ctx,
@@ -304,6 +307,7 @@ impl VkNative {
             device,
             shaders,
             material_fs,
+            stage_material_fs,
             mat_set,
             materials: HashMap::new(),
             model_set,
@@ -537,6 +541,7 @@ impl VkNative {
         let (vs, fs, set) = match key.kind {
             Kind::Model if key.material => (&self.shaders[0], &self.material_fs, &self.model_set),
             Kind::Model => (&self.shaders[0], &self.shaders[1], &self.model_set),
+            Kind::Stage if key.material => (&self.shaders[2], &self.stage_material_fs, &self.stage_set),
             Kind::Stage => (&self.shaders[2], &self.shaders[3], &self.stage_set),
         };
         let sets3 = [set, &self.tex_set, &self.mat_set];
@@ -648,23 +653,26 @@ impl VkNative {
             };
             let set1 = self.alloc_set(Kind3::Tex);
             img_infos.push((set1, view, self.samplers[sampler]));
+            // Material draws: group 2 (constants, maps, sampler).
+            let material = match r {
+                Rec::Model { material, .. } | Rec::Stage { material, .. } => material,
+            };
+            let mat = match material {
+                Some((k, mp)) if pipe.material => {
+                    let Some((nm, rm)) = self.materials.get(k).map(|(a, b)| (a.view, b.view)) else { continue };
+                    let ms = self.alloc_set(Kind3::Material);
+                    let u = self.slots[self.cur].arena.alloc(ctx, bytemuck::bytes_of(mp));
+                    let info = vk::DescriptorBufferInfo { buffer: u.0, offset: u.1, range: std::mem::size_of_val(mp) as u64 };
+                    buf_infos.push((ms, 0, vk::DescriptorType::UNIFORM_BUFFER, info));
+                    w.raw_imgs.push((ms, 1, nm));
+                    w.raw_imgs.push((ms, 2, rm));
+                    w.samplers.push((ms, 3, self.samplers[MATERIAL_SAMPLER]));
+                    Some(ms)
+                }
+                _ => None,
+            };
             match r {
-                Rec::Model { params, mesh, joints, prev_joints, vertices, continuous, material, .. } => {
-                    // Material draws: group 2 (constants, maps, sampler).
-                    let mat = match material {
-                        Some((k, mp)) if pipe.material => {
-                            let Some((nm, rm)) = self.materials.get(k).map(|(a, b)| (a.view, b.view)) else { continue };
-                            let ms = self.alloc_set(Kind3::Material);
-                            let u = self.slots[self.cur].arena.alloc(ctx, bytemuck::bytes_of(mp));
-                            let info = vk::DescriptorBufferInfo { buffer: u.0, offset: u.1, range: std::mem::size_of_val(mp) as u64 };
-                            buf_infos.push((ms, 0, vk::DescriptorType::UNIFORM_BUFFER, info));
-                            w.raw_imgs.push((ms, 1, nm));
-                            w.raw_imgs.push((ms, 2, rm));
-                            w.samplers.push((ms, 3, self.samplers[MATERIAL_SAMPLER]));
-                            Some(ms)
-                        }
-                        _ => None,
-                    };
+                Rec::Model { params, mesh, joints, prev_joints, vertices, continuous, .. } => {
                     let Some(m) = self.meshes.get(mesh) else { continue };
                     let t = if *continuous { m.tris_cont.as_ref().unwrap_or(&m.tris) } else { &m.tris };
                     let (verts, tris) = (m.verts.raw, t.raw);
@@ -701,7 +709,7 @@ impl VkNative {
                     buf_infos.push((set0, 0, vk::DescriptorType::UNIFORM_BUFFER, info(u, std::mem::size_of_val(params) as u64)));
                     buf_infos.push((set0, 1, vk::DescriptorType::STORAGE_BUFFER, info((verts, 0), vsize)));
                     buf_infos.push((set0, 2, vk::DescriptorType::STORAGE_BUFFER, info((tris, 0), tsize)));
-                    draws.push(Draw { pipe: DrawPipe::Scene(pipe), sets: [set0, set1], mat: None, first: first * per, count: count * per, vb: None, fix: 1.0, shadow: None });
+                    draws.push(Draw { pipe: DrawPipe::Scene(pipe), sets: [set0, set1], mat, first: first * per, count: count * per, vb: None, fix: 1.0, shadow: None });
                 }
             }
         }

@@ -553,7 +553,7 @@ impl Renderer {
             if let Some(tex0) = tex0 {
                 self.rt_pack_maps(tex0, ctx, mem);
                 if rhi {
-                    self.material_maps_for(tex0, ctx, mem);
+                    self.material_maps_for(tex0, None, ctx, mem);
                 }
             }
             out.draws.push(d);
@@ -620,6 +620,11 @@ impl Renderer {
                     if let Some(tex0) = tex0 {
                         self.parallax_for(m, tex0, ctx, mem, frame, wgpu_too, depth);
                     }
+                }
+                // Material maps under the key the group draws with (a
+                // parallax variant's own key too).
+                if let (true, true, Some(tex0), Some(TexRef::Native(k))) = (rhi, drawn, tex0, m.texture) {
+                    self.material_maps_for(tex0, Some(k), ctx, mem);
                 }
             }
             if d.groups.iter().all(|m| matches!(m.texture, Some(TexRef::Gs { .. }))) {
@@ -872,8 +877,9 @@ impl Renderer {
 
     /// Material shading (`SOR_MATERIALS`): hands the native backend the
     /// texture's pack maps (normal, roughness, metal, AO, subsurface) once,
-    /// so its models draw with `fs_material`. Off: nothing happens.
-    fn material_maps_for(&mut self, tex0: u64, ctx: &NativeCtx, mem: &LocalMemory) {
+    /// so its models and level groups draw with `fs_material`, under `key`
+    /// (default: the texture's own id). Off: nothing happens.
+    fn material_maps_for(&mut self, tex0: u64, key: Option<u64>, ctx: &NativeCtx, mem: &LocalMemory) {
         let m = *self.scene.materials.get_or_insert_with(sor_native_rhi::Materials::from_env);
         let Some(r) = self.scene.rhi.as_mut() else { return };
         r.prep().materials = m;
@@ -882,14 +888,15 @@ impl Renderer {
         }
         let Some(nt) = ctx.texture(tex0) else { return };
         let t = nt.texture.get(mem);
-        if r.has_material(t.id) {
+        let key = key.unwrap_or(t.id);
+        if r.has_material(key) {
             return;
         }
         let Some(rep) = self.texture_replacer.as_mut().and_then(|tr| tr.replace(t)) else { return };
         let maps: Vec<(&str, u32, u32, &[u32])> = rep.maps.iter().map(|m| (m.kind, m.width, m.height, m.texels.as_slice())).collect();
         if let Some((w, h, normal, rmas)) = sor_native_rhi::material_layers(&maps) {
             if let Some(r) = self.scene.rhi.as_mut() {
-                r.upload_material(t.id, w, h, &normal, &rmas);
+                r.upload_material(key, w, h, &normal, &rmas);
             }
         }
     }

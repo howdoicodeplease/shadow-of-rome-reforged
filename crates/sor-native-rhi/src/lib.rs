@@ -46,6 +46,15 @@ pub fn model_material_wgsl() -> String {
     format!("{MODEL_WGSL}\n{MATERIAL_WGSL}")
 }
 
+/// Per-pixel material shading for level geometry (`fs_material`):
+/// appended to [`STAGE_WGSL`], see [`stage_material_wgsl`].
+pub const STAGE_MATERIAL_WGSL: &str = include_str!("../shaders/stage_material.wgsl");
+
+/// `stage.wgsl` with the material fragment entry `fs_material` added.
+pub fn stage_material_wgsl() -> String {
+    format!("{STAGE_WGSL}\n{STAGE_MATERIAL_WGSL}")
+}
+
 /// `model_material.wgsl`'s `MatParams` (group 2, binding 0).
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable, Debug, PartialEq)]
@@ -302,6 +311,9 @@ pub enum Rec {
         per: u32,
         tex: Tex,
         sampler: usize,
+        /// With `pipe.material`: the texture whose maps to bind, and the
+        /// material constants.
+        material: Option<(u64, MaterialParams)>,
     },
 }
 
@@ -695,13 +707,25 @@ impl Prep {
                     },
                 ],
             };
+            // Material shading: textured MODULATE groups whose texture has
+            // maps (the eye comes from the clip matrix in the shader).
+            let material = match tex {
+                Tex::Native(k) if self.materials.on && textured && m.tfx == TexFunc::Modulate && self.material_maps.contains(&k) => {
+                    let mt = &self.materials;
+                    Some((k, MaterialParams { eye: [0.0; 4], tune: [mt.specular, mt.subsurface, mt.normal, mt.ao] }))
+                }
+                _ => None,
+            };
+            if material.is_some() {
+                *self.stats.skipped.entry("level material shading (drawn)").or_default() += 1;
+            }
             recs.push(Rec::Stage {
                 pipe: PipeKey {
                     kind: Kind::Stage,
                     blend: pipe_blend(m.blend),
                     depth: Self::depth_key(m, t.has_depth),
                     rgb_only: m.alpha_fail,
-                    material: false,
+                    material: material.is_some(),
                 },
                 params,
                 mesh: d.mesh,
@@ -710,6 +734,7 @@ impl Prep {
                 per: if d.clip { 9 } else { 3 },
                 tex,
                 sampler: self.sampler(m, true),
+                material,
             });
         }
         for r in &recs {
@@ -779,6 +804,10 @@ mod tests {
         let src = model_material_wgsl();
         let module = naga::front::wgsl::parse_str(&src).expect("model + material WGSL");
         assert!(module.entry_points.iter().any(|e| e.name == "fs_material"));
+        let src = stage_material_wgsl();
+        let module = naga::front::wgsl::parse_str(&src).expect("stage + material WGSL");
+        assert!(module.entry_points.iter().any(|e| e.name == "fs_material"));
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&module).expect("stage material validates");
         assert!(module.entry_points.iter().any(|e| e.name == "fs"));
         let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
             .validate(&module)

@@ -137,6 +137,8 @@ pub struct Dx12Native {
     shaders: [Shader; 4],
     /// `fs_material` (model.wgsl + shaders/model_material.wgsl).
     material_fs: Shader,
+    /// `fs_material` for levels (stage.wgsl + shaders/stage_material.wgsl).
+    stage_material_fs: Shader,
     /// Group 2 of material draws: constants, normal map, rmas map, sampler.
     mat_set: SetLayout,
     /// Material maps by native texture key: (normal, rmas).
@@ -211,6 +213,7 @@ impl Dx12Native {
             Shader::from_wgsl(&ctx, crate::STAGE_WGSL, Stage::Fragment, "fs")?,
         ];
         let material_fs = Shader::from_wgsl(&ctx, &crate::model_material_wgsl(), Stage::Fragment, "fs_material")?;
+        let stage_material_fs = Shader::from_wgsl(&ctx, &crate::stage_material_wgsl(), Stage::Fragment, "fs_material")?;
         let mat_set = SetLayout::new(
             &ctx,
             &[
@@ -261,6 +264,7 @@ impl Dx12Native {
             ctx,
             shaders,
             material_fs,
+            stage_material_fs,
             mat_set,
             materials: HashMap::new(),
             model_set,
@@ -458,6 +462,7 @@ impl Dx12Native {
         let (vs, fs, set) = match key.kind {
             Kind::Model if key.material => (&self.shaders[0], &self.material_fs, &self.model_set),
             Kind::Model => (&self.shaders[0], &self.shaders[1], &self.model_set),
+            Kind::Stage if key.material => (&self.shaders[2], &self.stage_material_fs, &self.stage_set),
             Kind::Stage => (&self.shaders[2], &self.shaders[3], &self.stage_set),
         };
         let sets3 = [set, &self.tex_set, &self.mat_set];
@@ -649,7 +654,10 @@ impl Dx12Native {
             }
         }
         // Material draws: their maps must be here too.
-        if let Rec::Model { material: Some((k, _)), .. } = r {
+        let material = match r {
+            Rec::Model { material, .. } | Rec::Stage { material, .. } => material,
+        };
+        if let Some((k, _)) = material {
             if pipe.material && !self.materials.contains_key(k) {
                 return None;
             }
@@ -669,23 +677,23 @@ impl Dx12Native {
             pool.write_image(&set1, 0, 0, BindKind::Texture, img);
             pool.write_sampler(&set1, 1, &self.samplers[sampler]);
         }
+        let mat = match material {
+            Some((k, mp)) if pipe.material => {
+                let ms = self.alloc_set(8);
+                let slot = &mut self.slots[self.cur];
+                let u = slot.arena.alloc(&ctx, bytemuck::bytes_of(mp));
+                let pool = &slot.pools[slot.pool_at];
+                let (nm, rm) = &self.materials[k];
+                pool.write_buffer(&ms, 0, BindKind::Uniform, &slot.arena.chunks[u.0], u.1, std::mem::size_of_val(mp) as u64);
+                pool.write_image(&ms, 1, 0, BindKind::Texture, nm);
+                pool.write_image(&ms, 2, 0, BindKind::Texture, rm);
+                pool.write_sampler(&ms, 3, &self.samplers[5]);
+                Some(ms)
+            }
+            _ => None,
+        };
         match r {
-            Rec::Model { params, mesh, joints, prev_joints, vertices, continuous, material, .. } => {
-                let mat = match material {
-                    Some((k, mp)) if pipe.material => {
-                        let ms = self.alloc_set(8);
-                        let slot = &mut self.slots[self.cur];
-                        let u = slot.arena.alloc(&ctx, bytemuck::bytes_of(mp));
-                        let pool = &slot.pools[slot.pool_at];
-                        let (nm, rm) = &self.materials[k];
-                        pool.write_buffer(&ms, 0, BindKind::Uniform, &slot.arena.chunks[u.0], u.1, std::mem::size_of_val(mp) as u64);
-                        pool.write_image(&ms, 1, 0, BindKind::Texture, nm);
-                        pool.write_image(&ms, 2, 0, BindKind::Texture, rm);
-                        pool.write_sampler(&ms, 3, &self.samplers[5]);
-                        Some(ms)
-                    }
-                    _ => None,
-                };
+            Rec::Model { params, mesh, joints, prev_joints, vertices, continuous, .. } => {
                 let set0 = self.alloc_set(0);
                 let mats = |j: &[sor_native::items::Mat4]| -> Vec<u8> {
                     if j.is_empty() {
@@ -725,7 +733,7 @@ impl Dx12Native {
                 // The group's triangles from the view's start: D3D's
                 // SV_VertexID starts at 0 whatever the draw's start.
                 pool.write_buffer(&set0, 2, BindKind::StorageRead, &m.tris, *first as u64 * 4, *count as u64 * 4);
-                Some(Draw::Scene { pipe, sets: [set0, set1], mat: None, count: count * per })
+                Some(Draw::Scene { pipe, sets: [set0, set1], mat, count: count * per })
             }
         }
     }

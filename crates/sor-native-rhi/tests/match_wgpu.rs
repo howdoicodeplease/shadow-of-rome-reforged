@@ -1061,7 +1061,8 @@ fn vk_picture(
         let i = q.submit([enc.finish(), cb]);
             r.submitted(&i);
     }
-    let drawn = r.prep.stats.skipped.get("material shading (drawn)").copied().unwrap_or(0);
+    let drawn = r.prep.stats.skipped.get("material shading (drawn)").copied().unwrap_or(0)
+        + r.prep.stats.skipped.get("level material shading (drawn)").copied().unwrap_or(0);
     let pic = read(dev, q, &t.color);
     drop(r);
     (pic, drawn)
@@ -1099,4 +1100,34 @@ fn vulkan_material_shading() {
     let (worst, changed) = diff(&plain, &rich, 2.0 / 255.0);
     assert!(changed > 50 && worst > 0.02, "materials changed too little ({changed} px, worst {worst})");
     eprintln!("material shading: {changed} px changed, worst {worst}");
+}
+
+/// Material shading on a level group (`stage_material.wgsl`): off and
+/// flat maps leave the game's prelit picture, bumps and specular change it.
+#[test]
+fn vulkan_stage_material_shading() {
+    let Some(sh) = open_vk() else { return };
+    let (dev, q) = (sh.device.clone(), sh.queue.clone());
+    // Only the level: perspective camera (the shader needs an eye).
+    let items: Vec<Item> = parallax_scene().into_iter().filter(|i| matches!(i, Item::Stage(_))).collect();
+    assert!(!items.is_empty());
+    let (plain, n0) = vk_picture(&dev, &q, &sh.ctx, &items, None);
+    assert_eq!(n0, 0);
+    let flat_n: Vec<u8> = (0..64).flat_map(|_| [128u8, 128, 255, 255]).collect();
+    let flat_m: Vec<u8> = (0..64).flat_map(|_| [255u8, 0, 255, 0]).collect();
+    let off = sor_native_rhi::Materials::default();
+    let (same, _) = vk_picture(&dev, &q, &sh.ctx, &items, Some((&flat_n, &flat_m, off)));
+    assert_eq!(diff(&plain, &same, 0.0).1, 0, "materials off changed the level");
+    let quiet = sor_native_rhi::Materials { on: true, specular: 0.0, subsurface: 0.0, normal: 1.0, ao: 1.0 };
+    let (flat, n2) = vk_picture(&dev, &q, &sh.ctx, &items, Some((&flat_n, &flat_m, quiet)));
+    assert!(n2 > 0, "no level group took the material path");
+    let (worst, _) = diff(&plain, &flat, 0.0);
+    assert!(worst <= 1.5 / 255.0, "flat level material differs from the prelit picture by {worst}");
+    let bumpy_n: Vec<u8> = (0..64u32).flat_map(|i| if (i / 2) % 2 == 0 { [220u8, 128, 200, 255] } else { [36u8, 128, 200, 255] }).collect();
+    let shiny_m: Vec<u8> = (0..64).flat_map(|_| [60u8, 0, 140, 0]).collect();
+    let on = sor_native_rhi::Materials { on: true, ..Default::default() };
+    let (rich, _) = vk_picture(&dev, &q, &sh.ctx, &items, Some((&bumpy_n, &shiny_m, on)));
+    let (worst, changed) = diff(&plain, &rich, 2.0 / 255.0);
+    assert!(changed > 20 && worst > 0.02, "level materials changed too little ({changed} px, worst {worst})");
+    eprintln!("level material shading: {changed} px changed, worst {worst}");
 }
