@@ -1,5 +1,6 @@
 //! The difficulty select with the PC levels: Story, Easy, Normal, Hard,
-//! Extreme (both shown from the start), Nightmare, Insane and Custom.
+//! Extreme (both shown from the start), Nightmare, Insane, Shadow of Rome
+//! and Custom.
 //!
 //! The game's own select still runs underneath (`classTITLE_TASK`, mRno2
 //! 5): this draws the list instead of the game (`sor_machine::difficulty`
@@ -42,13 +43,18 @@ impl DiffSettings {
     }
 }
 
-// Where the list sits, as shares of the game's 4:3 menu picture. The
+// Where the list sits, as shares of the game's menu picture. The
 // game's own list starts at line 175.5 of 224 under its heading; with up
-// to eight lines it is moved up into the space below the logo.
+// to nine lines it is moved up into the space below the logo.
 const TOP: f32 = 0.535;
 const HEAD_Y: f32 = 0.585;
 const LIST_Y: f32 = 0.632;
+/// Line step: 0.037 up to eight lines, tighter for nine so the note
+/// under the list stays on the picture.
 const STEP: f32 = 0.037;
+fn step(lines: usize) -> f32 {
+    if lines > 8 { 0.0335 } else { STEP }
+}
 const X0: f32 = 0.30;
 const X1: f32 = 0.70;
 
@@ -197,8 +203,9 @@ impl DiffMenu {
         if p.0 < X0 || p.0 > X1 {
             return None;
         }
-        let i = ((p.1 - LIST_Y) / STEP).round() as i32;
-        (0..self.list.len() as i32).contains(&i).then_some(i as usize).filter(|&i| (p.1 - (LIST_Y + i as f32 * STEP)).abs() <= STEP * 0.55)
+        let st = step(self.list.len());
+        let i = ((p.1 - LIST_Y) / st).round() as i32;
+        (0..self.list.len() as i32).contains(&i).then_some(i as usize).filter(|&i| (p.1 - (LIST_Y + i as f32 * st)).abs() <= st * 0.55)
     }
 
     /// A new canvas when the list changed, placed over `pic` (the game's
@@ -230,7 +237,8 @@ impl DiffMenu {
                 [0.08, 0.05, 0.03, a * (1.0 - t * t)]
             });
         };
-        band(&mut c, y(HEAD_Y) - ph * 0.045, ph * (STEP * self.list.len() as f32 + LIST_Y - HEAD_Y + 0.085), 0.6);
+        let st = step(self.list.len());
+        band(&mut c, y(HEAD_Y) - ph * 0.045, ph * (st * self.list.len() as f32 + LIST_Y - HEAD_Y + 0.085), 0.6);
         let shadowed = |c: &mut Canvas, face: Face, size: f32, yy: f32, t: &str, col: Rgba| {
             let o = (size * 0.06).max(1.0);
             c.text_centred(f, face, size, cx + o, yy + o, t, SHADOW);
@@ -239,7 +247,7 @@ impl DiffMenu {
         shadowed(&mut c, Face::Cinzel, ph * 0.042, y(HEAD_Y), "Select a Difficulty Level:", LIT);
         for (i, l) in self.list.iter().enumerate() {
             let lit = i == self.cursor;
-            let yy = y(LIST_Y + STEP * i as f32) + ph * 0.013;
+            let yy = y(LIST_Y + st * i as f32) + ph * 0.013;
             let size = ph * if lit { 0.036 } else { 0.032 };
             if lit {
                 // A thin rule each side of the lit word.
@@ -254,7 +262,7 @@ impl DiffMenu {
             shadowed(&mut c, Face::Cinzel, size, yy, l.name(), if lit { LIT } else { DIM });
         }
         if let Some(l) = self.list.get(self.cursor) {
-            let yy = y(LIST_Y + STEP * self.list.len() as f32) + ph * 0.012;
+            let yy = y(LIST_Y + st * self.list.len() as f32) + ph * 0.012;
             shadowed(&mut c, Face::Belleza, ph * 0.026, yy, l.blurb(), NOTE);
         }
         Some((c, x0 as u32, y0 as u32))
@@ -278,7 +286,7 @@ mod tests {
         let pad = sor_platform::pad::PadInput { sticks: [0x80; 4], ..Default::default() };
         m.before_frame(&pad, None, false, false);
         assert!(m.active);
-        assert_eq!(m.list.len(), 8);
+        assert_eq!(m.list.len(), 9);
         assert_eq!(m.list[m.cursor], Level::Normal);
         assert_eq!(m.handle.lock().unwrap().highlight, Some(Level::Normal));
         let down = sor_platform::pad::PadInput { buttons: btn::DOWN, sticks: [0x80; 4], ..Default::default() };
@@ -288,7 +296,7 @@ mod tests {
         m.before_frame(&down, None, false, false);
         assert_eq!(m.handle.lock().unwrap().highlight, Some(Level::Hard));
         // The pointer on the last line, clicked: lit and Cross pressed.
-        let p = (0.5, LIST_Y + STEP * 7.0);
+        let p = (0.5, LIST_Y + step(9) * 8.0);
         let b = m.before_frame(&pad, Some(p), true, true);
         assert_eq!(m.handle.lock().unwrap().highlight, Some(Level::Custom));
         assert_eq!(b & btn::CROSS, btn::CROSS);

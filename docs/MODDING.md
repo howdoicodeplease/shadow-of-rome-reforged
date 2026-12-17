@@ -205,7 +205,7 @@ Unknown keys are errors (so a typo does not silently do nothing).
 
 ## Difficulty levels
 
-The PC difficulty levels (Story, Nightmare, Insane, Custom; see
+The PC difficulty levels (Story, Nightmare, Insane, Shadow of Rome, Custom; see
 `crates/sor-machine/src/difficulty.rs`) are built from the same call hooks
 a mod uses, installed before any mod, so a mod hooking the same functions
 runs after them and has the last word. The game's own byte at `0x4be304`
@@ -217,14 +217,26 @@ A PC level is a 32-byte block at `0x552b10` (the end of
 | --- | --- | --- |
 | 0 | 4 | `PCDF` |
 | 4 | 1 | version (1) |
-| 5 | 1 | level: 1 Story, 2 Easy, 3 Normal, 4 Hard, 5 Extreme, 6 Nightmare, 7 Insane, 8 Custom |
+| 5 | 1 | level: 1 Story, 2 Easy, 3 Normal, 4 Hard, 5 Extreme, 6 Nightmare, 7 Insane, 8 Custom, 9 Shadow of Rome |
 | 6 | 1 | base (the game's level id) |
 | 7 | 1 | level the enemy AI scripts see |
 | 8 | 2 x 6 | percentages: damage taken, damage dealt, enemy health, crowd gain, weapon durability, food healing |
+| 20 | 2 | enemy numbers, percent (100..400; 0 in older saves = 100) |
 
 No block (or a base that no longer matches `0x4be304`) means an original
 level. A script can read the block to scale its own effects, or write it
 (keeping the base equal to the game's byte) to change the tuning.
+
+## More enemies
+
+`crates/sor-machine/src/enemies.rs` adds copies of the enemies the game
+places (start-of-room sets and reinforcements; bosses and story
+characters are never copied). The difficulty levels drive it from the
+block's enemy numbers. Other modes (co-op and the like) install it with
+their own `ScaleSource`, or set the `Override` handle
+(`difficulty::Shared::enemy_override` when the difficulty hooks are in)
+to force a `Scale` while they run. Headless: `sor-boot --enemies 200
+--enemy-log 150`, or `--difficulty-hooks --set-level "Shadow of Rome"`.
 
 ## For engine code
 

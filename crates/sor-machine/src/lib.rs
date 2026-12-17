@@ -24,6 +24,7 @@ pub mod delta;
 pub mod debug;
 pub mod fxforce;
 pub mod difficulty;
+pub mod enemies;
 pub mod disc;
 pub mod haptics;
 pub mod hooks;

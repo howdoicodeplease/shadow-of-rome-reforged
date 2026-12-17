@@ -1,5 +1,5 @@
-//! PC difficulty levels: Story, Nightmare, Insane and Custom on top of the
-//! game's own Easy, Normal, Hard and Extreme.
+//! PC difficulty levels: Story, Nightmare, Insane, Shadow of Rome and
+//! Custom on top of the game's own Easy, Normal, Hard and Extreme.
 //!
 //! # How the game does difficulty
 //!
@@ -29,6 +29,7 @@
 //! | Crowd | `classAUDIENCE::cheer_cnt_add` (0x1fc6a0): positive cheer counts |
 //! | Weapon durability | `classWEAPON::weapon_init` (0x1a6860): `mLife_max` of weapons the game scales by level |
 //! | Food healing | `Pl_life_set` gains made inside `Com_attack_use_food` (0x1dd610) |
+//! | Enemy numbers | `classENEMY_MAN::character_set` (0x1d68f0): extra copies, see [`crate::enemies`] |
 //!
 //! The level and its tuning live in guest RAM, in the last 32 bytes of
 //! `classSAVEDATA::reserve` (see [`BLOCK`]): unused by the game, copied
@@ -100,10 +101,14 @@ pub enum Level {
     Nightmare,
     Insane,
     Custom,
+    /// The hardest: Insane, with more enemies in every fight.
+    ShadowOfRome,
 }
 
 impl Level {
-    pub const ALL: [Level; 8] = [
+    /// Menu order. Codes in the save block are positions here, so new
+    /// levels go at the end.
+    pub const ALL: [Level; 9] = [
         Level::Story,
         Level::Easy,
         Level::Normal,
@@ -111,6 +116,20 @@ impl Level {
         Level::Extreme,
         Level::Nightmare,
         Level::Insane,
+        Level::Custom,
+        Level::ShadowOfRome,
+    ];
+
+    /// Menu order: the PC's hardest sits under Insane, Custom last.
+    pub const MENU: [Level; 9] = [
+        Level::Story,
+        Level::Easy,
+        Level::Normal,
+        Level::Hard,
+        Level::Extreme,
+        Level::Nightmare,
+        Level::Insane,
+        Level::ShadowOfRome,
         Level::Custom,
     ];
 
@@ -124,12 +143,15 @@ impl Level {
             Level::Nightmare => "Nightmare",
             Level::Insane => "Insane",
             Level::Custom => "Custom",
+            Level::ShadowOfRome => "Shadow of Rome",
         }
     }
 
+    /// Case, spaces, dashes and underscores ignored ("shadow-of-rome").
     pub fn parse(s: &str) -> Option<Level> {
-        let s = s.trim().to_ascii_lowercase();
-        Level::ALL.into_iter().find(|l| l.name().to_ascii_lowercase() == s)
+        let key = |s: &str| s.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_ascii_lowercase();
+        let s = key(s);
+        Level::ALL.into_iter().find(|l| key(l.name()) == s)
     }
 
     /// The code kept in the block.
@@ -159,6 +181,7 @@ impl Level {
             Level::Story => Tuning::STORY,
             Level::Nightmare => Tuning::NIGHTMARE,
             Level::Insane => Tuning::INSANE,
+            Level::ShadowOfRome => Tuning::SHADOW_OF_ROME,
             Level::Custom => *custom,
             _ => return None,
         })
@@ -175,6 +198,7 @@ impl Level {
             Level::Nightmare => "Hard, with tougher, smarter enemies who hit harder, and a colder crowd.",
             Level::Insane => "Nightmare and worse: every blow can be your last.",
             Level::Custom => "Your own rules, set in PC Settings > General > Custom difficulty (F1).",
+            Level::ShadowOfRome => "Insane, and twice the enemies in every fight. Only for true gladiators.",
         }
     }
 }
@@ -199,21 +223,30 @@ pub struct Tuning {
     pub weapons: u16,
     /// Life restored by food.
     pub healing: u16,
+    /// Enemies in a fight, in percent of the game's
+    /// ([`ENEMIES_MIN`](Self::ENEMIES_MIN)..[`ENEMIES_MAX`](Self::ENEMIES_MAX));
+    /// see [`crate::enemies`].
+    pub enemies: u16,
 }
 
 impl Default for Tuning {
     fn default() -> Self {
-        Tuning { base: NORMAL, ai: NORMAL, taken: 100, dealt: 100, health: 100, crowd: 100, weapons: 100, healing: 100 }
+        Tuning { base: NORMAL, ai: NORMAL, taken: 100, dealt: 100, health: 100, crowd: 100, weapons: 100, healing: 100, enemies: 100 }
     }
 }
 
 impl Tuning {
     pub const STORY: Tuning =
-        Tuning { base: EASY, ai: EASY, taken: 40, dealt: 150, health: 75, crowd: 150, weapons: 200, healing: 200 };
+        Tuning { base: EASY, ai: EASY, taken: 40, dealt: 150, health: 75, crowd: 150, weapons: 200, healing: 200, enemies: 100 };
     pub const NIGHTMARE: Tuning =
-        Tuning { base: HARD, ai: EXTREME, taken: 150, dealt: 85, health: 130, crowd: 80, weapons: 80, healing: 75 };
+        Tuning { base: HARD, ai: EXTREME, taken: 150, dealt: 85, health: 130, crowd: 80, weapons: 80, healing: 75, enemies: 100 };
     pub const INSANE: Tuning =
-        Tuning { base: HARD, ai: EXTREME, taken: 220, dealt: 70, health: 160, crowd: 65, weapons: 60, healing: 50 };
+        Tuning { base: HARD, ai: EXTREME, taken: 220, dealt: 70, health: 160, crowd: 65, weapons: 60, healing: 50, enemies: 100 };
+    pub const SHADOW_OF_ROME: Tuning = Tuning { enemies: 200, ..Tuning::INSANE };
+
+    /// Limits for the enemy numbers (percent).
+    pub const ENEMIES_MIN: u16 = crate::enemies::Scale::MIN_PERCENT;
+    pub const ENEMIES_MAX: u16 = crate::enemies::Scale::MAX_PERCENT;
 
     /// Percent limits for the sliders.
     pub const MIN: u16 = 10;
@@ -230,6 +263,7 @@ impl Tuning {
         ] {
             *v = (*v).clamp(Self::MIN, Self::MAX);
         }
+        self.enemies = self.enemies.clamp(Self::ENEMIES_MIN, Self::ENEMIES_MAX);
         if self.base > 3 {
             self.base = NORMAL;
         }
@@ -258,6 +292,7 @@ impl Tuning {
                 "crowd" => t.crowd = pct.unwrap_or(t.crowd),
                 "weapon_durability" => t.weapons = pct.unwrap_or(t.weapons),
                 "food_healing" => t.healing = pct.unwrap_or(t.healing),
+                "enemy_numbers" => t.enemies = pct.unwrap_or(t.enemies),
                 _ => {}
             }
         }
@@ -267,13 +302,15 @@ impl Tuning {
     pub fn to_ini(&self, extra: bool) -> String {
         format!(
             "# Shadow of Rome Reforged: difficulty\n\
-             # extra_levels: on shows Story, Nightmare, Insane and Custom in the\n\
-             # game's difficulty select; off shows only the game's own levels.\n\
+             # extra_levels: on shows Story, Nightmare, Insane, Shadow of Rome and\n\
+             # Custom in the game's difficulty select; off shows only the game's\n\
+             # own levels.\n\
              extra_levels = {}\n\
              \n\
              # The Custom level. base: the game level it builds on (Easy, Normal,\n\
              # Hard, Extreme); enemy_ai: how the enemies think; the rest are\n\
-             # percentages of the base level ({}..{}).\n\
+             # percentages of the base level ({}..{}); enemy_numbers: enemies per\n\
+             # fight in percent of the game's ({}..{}).\n\
              [custom]\n\
              base = {}\n\
              enemy_ai = {}\n\
@@ -282,10 +319,13 @@ impl Tuning {
              enemy_health = {}\n\
              crowd = {}\n\
              weapon_durability = {}\n\
-             food_healing = {}\n",
+             food_healing = {}\n\
+             enemy_numbers = {}\n",
             if extra { "on" } else { "off" },
             Self::MIN,
             Self::MAX,
+            Self::ENEMIES_MIN,
+            Self::ENEMIES_MAX,
             level_name(self.base),
             level_name(self.ai),
             self.taken,
@@ -293,7 +333,8 @@ impl Tuning {
             self.health,
             self.crowd,
             self.weapons,
-            self.healing
+            self.healing,
+            self.enemies
         )
     }
 }
@@ -361,7 +402,7 @@ pub struct Active {
 /// original level), or when the game's byte no longer matches the block's
 /// base (the block is then stale and ignored).
 pub fn read_active(m: &mut (impl Bytes + ?Sized)) -> Option<Active> {
-    let mut b = [0u8; 20];
+    let mut b = [0u8; 22];
     for (i, x) in b.iter_mut().enumerate() {
         *x = m.rd8(BLOCK + i as u32);
     }
@@ -379,6 +420,8 @@ pub fn read_active(m: &mut (impl Bytes + ?Sized)) -> Option<Active> {
         crowd: h(14),
         weapons: h(16),
         healing: h(18),
+        // Blocks written before enemy numbers existed hold 0 here.
+        enemies: if h(20) == 0 { 100 } else { h(20) },
     }
     .clamp();
     if m.rd8(GAME_LEVEL) != tuning.base {
@@ -407,7 +450,7 @@ pub fn write_active(m: &mut (impl Bytes + ?Sized), a: Option<Active>) {
             b[5] = level.code();
             b[6] = t.base;
             b[7] = t.ai;
-            for (i, v) in [t.taken, t.dealt, t.health, t.crowd, t.weapons, t.healing].into_iter().enumerate() {
+            for (i, v) in [t.taken, t.dealt, t.health, t.crowd, t.weapons, t.healing, t.enemies].into_iter().enumerate() {
                 b[8 + 2 * i..10 + 2 * i].copy_from_slice(&v.to_le_bytes());
             }
             for (i, &x) in b.iter().enumerate() {
@@ -451,11 +494,24 @@ pub struct Shared {
     pub menu: Option<Vec<u8>>,
     /// Set when a level was chosen (for the host's log).
     pub chosen: Option<Level>,
+    /// The enemy numbers hook ([`crate::enemies`]): a mode can force a
+    /// scale here; counts for logs.
+    pub enemy_override: crate::enemies::Override,
+    pub enemy_stats: crate::enemies::StatsHandle,
 }
 
 impl Default for Shared {
     fn default() -> Self {
-        Shared { extra_levels: true, overlay: false, highlight: None, custom: Tuning::default(), menu: None, chosen: None }
+        Shared {
+            extra_levels: true,
+            overlay: false,
+            highlight: None,
+            custom: Tuning::default(),
+            menu: None,
+            chosen: None,
+            enemy_override: Default::default(),
+            enemy_stats: Default::default(),
+        }
     }
 }
 
@@ -463,7 +519,7 @@ pub type Handle = Arc<Mutex<Shared>>;
 
 /// The levels the list shows, given the game's own offer (`ids`).
 pub fn offered(ids: &[u8], extra: bool) -> Vec<Level> {
-    Level::ALL
+    Level::MENU
         .into_iter()
         .filter(|l| match l.original() {
             // Easy and Extreme are always offered with the extra levels
@@ -515,10 +571,22 @@ impl DifficultyHooks {
     }
 }
 
-/// Installs the difficulty hooks in `m` and returns the shared state.
+/// Installs the difficulty hooks in `m`, with the enemy numbers hook
+/// ([`crate::enemies`]) reading the PC block.
 pub fn install(m: &mut crate::Machine, shared: Handle) {
+    let (over, stats) = {
+        let s = shared.lock().unwrap_or_else(|e| e.into_inner());
+        (s.enemy_override.clone(), s.enemy_stats.clone())
+    };
     let set = m.hooks.get_or_insert_with(|| Box::new(crate::hooks::Hooks::new()));
     set.add(Box::new(DifficultyHooks::new(shared)));
+    set.add(Box::new(crate::enemies::EnemyHooks::new(Box::new(enemy_scale), over, stats)));
+}
+
+/// The enemy numbers of the level being played (`None`: as the game).
+pub fn enemy_scale(g: &mut dyn sor_sim::guest::Guest) -> Option<crate::enemies::Scale> {
+    let a = read_active(g)?;
+    (a.tuning.enemies > 100).then(|| crate::enemies::Scale::percent(a.tuning.enemies))
 }
 
 // classWEAPON
@@ -804,7 +872,7 @@ mod tests {
 
     #[test]
     fn ini_round_trips() {
-        let t = Tuning { base: HARD, ai: EXTREME, taken: 175, dealt: 60, health: 250, crowd: 30, weapons: 400, healing: 10 };
+        let t = Tuning { base: HARD, ai: EXTREME, taken: 175, dealt: 60, health: 250, crowd: 30, weapons: 400, healing: 10, enemies: 250 };
         let text = t.to_ini(false);
         assert_eq!(Tuning::parse_ini(&text), (t, false));
         assert_eq!(Tuning::parse_ini(""), (Tuning::default(), true));
@@ -824,8 +892,8 @@ mod tests {
     #[test]
     fn offered_levels() {
         let names = |v: Vec<Level>| v.into_iter().map(Level::name).collect::<Vec<_>>().join(",");
-        assert_eq!(names(offered(&[NORMAL, HARD], true)), "Story,Easy,Normal,Hard,Extreme,Nightmare,Insane,Custom");
-        assert_eq!(names(offered(&[EASY, NORMAL, HARD, EXTREME], true)), "Story,Easy,Normal,Hard,Extreme,Nightmare,Insane,Custom");
+        assert_eq!(names(offered(&[NORMAL, HARD], true)), "Story,Easy,Normal,Hard,Extreme,Nightmare,Insane,Shadow of Rome,Custom");
+        assert_eq!(names(offered(&[EASY, NORMAL, HARD, EXTREME], true)), "Story,Easy,Normal,Hard,Extreme,Nightmare,Insane,Shadow of Rome,Custom");
         assert_eq!(names(offered(&[NORMAL, HARD], false)), "Normal,Hard");
     }
 
@@ -836,5 +904,23 @@ mod tests {
             assert_eq!(Level::parse(l.name()), Some(l));
         }
         assert_eq!(Level::from_code(0), None);
+        // Codes of the levels saves already hold never move.
+        assert_eq!(Level::Custom.code(), 8);
+        assert_eq!(Level::ShadowOfRome.code(), 9);
+        assert_eq!(Level::parse("shadow-of-rome"), Some(Level::ShadowOfRome));
+    }
+
+    #[test]
+    fn enemy_numbers_in_the_block() {
+        let mut r = Ram(vec![0; 0x60_0000]);
+        r.0[GAME_LEVEL as usize] = HARD;
+        let a = Active { level: Level::ShadowOfRome, tuning: Tuning::SHADOW_OF_ROME };
+        write_active(&mut r, Some(a));
+        assert_eq!(read_active(&mut r), Some(a));
+        assert_eq!(read_active(&mut r).unwrap().tuning.enemies, 200);
+        // A block from before enemy numbers (bytes 20..22 zero) plays as the game.
+        r.0[BLOCK as usize + 20] = 0;
+        r.0[BLOCK as usize + 21] = 0;
+        assert_eq!(read_active(&mut r).unwrap().tuning.enemies, 100);
     }
 }

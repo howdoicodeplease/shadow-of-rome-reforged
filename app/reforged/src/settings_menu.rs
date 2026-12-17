@@ -198,6 +198,8 @@ enum Item {
     Crowd,
     Weapons,
     Healing,
+    /// Custom: enemies per fight (`sor_machine::enemies`).
+    Enemies,
     /// Audio: the output device (`crate::audio`, `audio.ini`).
     AudioDevice,
     /// Audio: a volume slider (index into `crate::audio::BUSES`).
@@ -274,6 +276,7 @@ fn items(tab: usize) -> Vec<Item> {
             Crowd,
             Weapons,
             Healing,
+            Enemies,
             Header("Saves"),
             SaveFolder,
             Browse,
@@ -870,7 +873,7 @@ impl SettingsMenu {
                 set_slider(item, (v + st * step as f32).clamp(lo, hi), c, d);
                 fx.effects = true;
             }
-            Item::Taken | Item::Dealt | Item::Health | Item::Crowd | Item::Weapons | Item::Healing => {
+            Item::Taken | Item::Dealt | Item::Health | Item::Crowd | Item::Weapons | Item::Healing | Item::Enemies => {
                 let v = slider(item, c, d).unwrap_or(1.0);
                 let (lo, hi, st) = slider_range(item);
                 set_slider(item, (v + st * step as f32).clamp(lo, hi), c, d);
@@ -1168,7 +1171,7 @@ impl SettingsMenu {
         let v = ((lo + t * (hi - lo)) / st).round() * st;
         set_slider(item, v.clamp(lo, hi), ctx.controls, ctx.display);
         self.dirty = true;
-        if PERCENTS.contains(&item) {
+        if PERCENTS.contains(&item) || item == Item::Enemies {
             return Effects { difficulty: true, ..Default::default() };
         }
         if matches!(item, Item::Strength(_)) {
@@ -1559,7 +1562,7 @@ impl SettingsMenu {
                 c.text_centred(f, Face::Cinzel, r(19.0), r(bx + bw / 2.0), r(y + 32.0), button_text(item), if sel { GOLD } else { PARCH });
                 hits.push((Rect { x: bx, y, w: bw, h: ROW_H }, Hit::Row(li, 0)));
             }
-            Item::Sensitivity | Item::Taken | Item::Dealt | Item::Health | Item::Crowd | Item::Weapons | Item::Healing | Item::Strength(_) | Item::FpsCap | Item::Volume(_) | Item::SpeakerVolume => {
+            Item::Sensitivity | Item::Taken | Item::Dealt | Item::Health | Item::Crowd | Item::Weapons | Item::Healing | Item::Enemies | Item::Strength(_) | Item::FpsCap | Item::Volume(_) | Item::SpeakerVolume => {
                 let v = slider(item, ctx.controls, ctx.display).unwrap_or(0.0);
                 let (lo, hi, _) = slider_range(item);
                 let txt = match item {
@@ -2050,6 +2053,10 @@ fn slider_range(item: Item) -> (f32, f32, f32) {
         Item::Strength(_) => (0.0, 2.0, 0.1),
         Item::Volume(_) | Item::SpeakerVolume => (0.0, 1.0, 0.05),
         Item::FpsCap => (0.0, crate::display::FPS_CAP_MAX as f32, 1.0),
+        Item::Enemies => {
+            use sor_machine::difficulty::Tuning;
+            (Tuning::ENEMIES_MIN as f32 / 100.0, Tuning::ENEMIES_MAX as f32 / 100.0, 0.25)
+        }
         i if PERCENTS.contains(&i) => {
             use sor_machine::difficulty::Tuning;
             (Tuning::MIN as f32 / 100.0, Tuning::MAX as f32 / 100.0, 0.05)
@@ -2068,6 +2075,7 @@ fn slider(item: Item, c: &Controls, d: &Display) -> Option<f32> {
         Item::Crowd => pct(t.crowd),
         Item::Weapons => pct(t.weapons),
         Item::Healing => pct(t.healing),
+        Item::Enemies => pct(t.enemies),
         Item::Sensitivity => c.sensitivity(),
         Item::Strength(i) => d.effect_strength[i],
         Item::FpsCap => d.fps_cap as f32,
@@ -2088,6 +2096,7 @@ fn set_slider(item: Item, v: f32, c: &mut Controls, d: &mut Display) {
         Item::Crowd => t.crowd = pct,
         Item::Weapons => t.weapons = pct,
         Item::Healing => t.healing = pct,
+        Item::Enemies => t.enemies = pct,
         Item::Sensitivity => c.set_sensitivity(v),
         Item::Strength(i) => d.effect_strength[i] = v.clamp(0.0, 2.0),
         Item::FpsCap => d.fps_cap = (v.round().max(0.0) as u32).min(crate::display::FPS_CAP_MAX),
@@ -2154,7 +2163,7 @@ fn save(item: Item, ctx: &mut Ctx) {
         Item::AudioDevice | Item::Volume(_) | Item::PadSpeaker | Item::SpeakerVolume | Item::Audio3d | Item::SmoothSound => crate::audio::options().save(),
         Item::PadRow(_) => ctx.pad.save(),
         Item::SaveFolder | Item::Browse | Item::Backups | Item::MoreSaves => ctx.display.save_saves(),
-        Item::ExtraLevels | Item::CustomBase | Item::CustomAi => ctx.display.difficulty.save(),
+        Item::ExtraLevels | Item::CustomBase | Item::CustomAi | Item::Enemies => ctx.display.difficulty.save(),
         i if PERCENTS.contains(&i) => ctx.display.difficulty.save(),
         _ => ctx.controls.save(),
     }
@@ -2247,6 +2256,7 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::Crowd => "Crowd (salvo) gain".into(),
         Item::Weapons => "Weapon durability".into(),
         Item::Healing => "Food healing".into(),
+        Item::Enemies => "Enemy numbers".into(),
     }
 }
 
@@ -2372,7 +2382,7 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         Item::GfxRenderer => d.startup.renderer.label().into(),
         Item::GfxApi => d.startup.api.label().into(),
         Item::DebugTools => on_off(d.startup.debug_tools),
-        Item::ExtraLevels => if d.difficulty.extra { "Story to Insane, and Custom" } else { "The game's own only" }.into(),
+        Item::ExtraLevels => if d.difficulty.extra { "Story to Shadow of Rome, and Custom" } else { "The game's own only" }.into(),
         Item::CustomBase => sor_machine::difficulty::level_name(d.difficulty.custom.base).into(),
         Item::CustomAi => format!("As on {}", sor_machine::difficulty::level_name(d.difficulty.custom.ai)),
         _ => String::new(),
@@ -2475,7 +2485,7 @@ fn help(item: Item, ctx: &Ctx) -> String {
             }
         }
         Item::OpenExport => format!("Opens {} in Explorer.", crate::launcher::extract_dir().display()),
-        Item::ExtraLevels => "Adds Story, Nightmare, Insane and Custom to the game's difficulty select, and shows Easy and Extreme from the start. The game's own levels play exactly as on the PS2.".into(),
+        Item::ExtraLevels => "Adds Story, Nightmare, Insane, Shadow of Rome (Insane with twice the enemies) and Custom to the game's difficulty select, and shows Easy and Extreme from the start. The game's own levels play exactly as on the PS2.".into(),
         Item::CustomBase => "The game level Custom starts from: its enemy numbers, timings and records. Used from the next new game.".into(),
         Item::CustomAi => "How the enemies fight: the level their tactics are written for.".into(),
         Item::Taken => "Damage enemies, traps and falls do to you, on top of the base level's.".into(),
@@ -2484,6 +2494,7 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::Crowd => "How fast the crowd's cheering (and salvos) builds up.".into(),
         Item::Weapons => "How long weapons and shields last before they break.".into(),
         Item::Healing => "Life restored by food.".into(),
+        Item::Enemies => "How many enemies each fight sends at you. 200% doubles every ordinary enemy (bosses and story characters stay single). 100% is the game's own.".into(),
         Item::AudioDevice => {
             let o = crate::audio::options();
             let now = if o.playing.is_empty() { "nothing (no device found)".to_string() } else { o.playing.clone() };

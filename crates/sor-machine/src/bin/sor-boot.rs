@@ -59,6 +59,9 @@ fn main() {
     let mut snap_test: Option<u64> = None;
     let mut snap_out: Option<PathBuf> = None;
     let mut snap_in: Option<PathBuf> = None;
+    let mut enemies_pct: Option<u16> = None;
+    let mut set_level: Option<sor_machine::difficulty::Level> = None;
+    let mut enemy_log: Option<u64> = None;
     let mut hash_log: Option<PathBuf> = None;
     // Delta time: install the hook; scale S from frame F on ("S@F", or "S").
     let mut delta: Option<(f32, u64)> = None;
@@ -73,6 +76,7 @@ fn main() {
     let mut dbg_start: Option<sor_machine::debug::Place> = None;
     let mut dbg_warps: Vec<(u64, sor_machine::debug::Place)> = Vec::new();
     let mut dbg_god = false;
+    let mut dbg_one_hit = false;
     let mut dbg_info: Option<u64> = None;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
@@ -140,6 +144,12 @@ fn main() {
                 difficulty = Some(Some(sor_machine::difficulty::Level::parse(&v).unwrap_or_else(|| die("--difficulty LEVEL"))));
             }
             "--difficulty-hooks" => difficulty = Some(None),
+            "--enemies" => enemies_pct = Some(it.next().and_then(|v| v.trim_end_matches('%').parse().ok()).unwrap_or_else(|| die("--enemies PERCENT"))),
+            "--set-level" => {
+                let v = it.next().unwrap_or_default();
+                set_level = Some(sor_machine::difficulty::Level::parse(&v).unwrap_or_else(|| die("--set-level LEVEL")));
+            }
+            "--enemy-log" => enemy_log = it.next().and_then(|v| v.parse().ok()),
             "--delta" => {
                 let v = it.next().unwrap_or_default();
                 let (sc, from) = v.split_once('@').unwrap_or((v.as_str(), "0"));
@@ -154,6 +164,7 @@ fn main() {
             "--bring-back" => bring_back = it.next(),
             "--catalog" => catalog = true,
             "--debug-god" => dbg_god = true,
+            "--debug-one-hit" => dbg_one_hit = true,
             "--debug-start" => dbg_start = Some(parse_place(&it.next().unwrap_or_default())),
             "--debug-warp" => {
                 let v = it.next().unwrap_or_default();
@@ -204,6 +215,15 @@ fn main() {
         }
         h
     });
+    // --enemies PCT: the enemy numbers hook on its own, scale forced
+    // through its override (as a game mode would set it).
+    let enemy_stats = enemies_pct.map(|p| {
+        let m = boot.machine().expect("machine");
+        let none = |_: &mut dyn sor_sim::guest::Guest| None;
+        let (over, stats) = sor_machine::enemies::install(m, Box::new(none));
+        *over.lock().expect("enemies") = Some(sor_machine::enemies::Scale::percent(p));
+        stats
+    });
     let delta_scale = delta.map(|_| {
         let s = sor_machine::delta::Scale::default();
         if let Some(m) = boot.machine() {
@@ -211,12 +231,13 @@ fn main() {
         }
         s
     });
-    let dbg = (dbg_hook || dbg_start.is_some() || dbg_god || !dbg_warps.is_empty()).then(|| {
+    let dbg = (dbg_hook || dbg_start.is_some() || dbg_god || dbg_one_hit || !dbg_warps.is_empty()).then(|| {
         let m = boot.machine().expect("machine");
         let h = sor_machine::debug::install(m);
         let mut c = h.lock().expect("debug");
         c.start = dbg_start;
         c.god = dbg_god;
+        c.one_hit = dbg_one_hit;
         drop(c);
         h
     });
@@ -230,6 +251,16 @@ fn main() {
         boot.restore(&data).unwrap_or_else(|e| die(&format!("snapshot: {e}")));
         f = boot.frames;
         println!("SNAPSHOT loaded {} ({} bytes), next frame {f}", p.display(), data.len());
+    }
+    // --set-level LEVEL: puts a PC level's block in RAM now (on the
+    // game's current level as its base), as if the game had been started
+    // on it. Needs --difficulty-hooks for the hooks to act on it.
+    if let (Some(l), Some(m)) = (set_level, boot.machine()) {
+        use sor_machine::difficulty as d;
+        let base = m.ram.rd(d::GAME_LEVEL);
+        let active = l.tuning(&d::Tuning::default()).map(|t| d::Active { level: l, tuning: d::Tuning { base, ..t } });
+        d::write_active(m, active);
+        println!("LEVEL set {} (base {}): {:?}", l.name(), d::level_name(base), d::read_active(m));
     }
     let mut taken: Option<(u64, Vec<u8>)> = None;
     let mut first_hashes: Vec<u64> = Vec::new();
@@ -301,6 +332,24 @@ fn main() {
                 let (areas, _) = sor_machine::debug::catalog(m);
                 for a in &areas {
                     println!("AREA {:03x} sections {}", a.area, a.sections.len());
+                }
+            }
+        }
+        if enemy_log.is_some_and(|n| n > 0 && f % n == 0) {
+            if let Some(m) = boot.machine() {
+                let alive = sor_machine::enemies::alive_in(m);
+                let st = enemy_stats.as_ref().map(|s| *s.lock().expect("enemies"));
+                println!("ENEMIES f{f}: alive {alive} {st:?}");
+                for (name, head) in [("em", sor_machine::enemies::EM_LIST), ("npc", sor_machine::enemies::WORK_MAN + 8)] {
+                    let l = sor_machine::enemies::works_in(m, head);
+                    let mut parts = Vec::new();
+                    for w in &l {
+                        let rd = |m: &mut sor_machine::Machine, a: u32, n: u32| (0..n).fold(0u32, |v, i| v | (m.ram.rd(a + i) as u32) << (8 * i));
+                        let life = w.4;
+                        let (x, z) = (f32::from_bits(rd(m, w.0 + 0x90, 4)), f32::from_bits(rd(m, w.0 + 0x98, 4)));
+                        parts.push(format!("{:x}:id{:02x}/f{:02x}/g{}/hp{life}@({x:.0},{z:.0})", w.0, w.1, w.2, w.3));
+                    }
+                    println!("  {name}: {}", parts.join(" "));
                 }
             }
         }
