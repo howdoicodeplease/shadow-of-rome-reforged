@@ -1,10 +1,12 @@
 //! A window surface and swapchain, so the app can present without wgpu.
 //!
-//! Windows first (the game's platform): the `HWND` / `HINSTANCE` are plain
-//! `isize`s, exactly what winit's raw handle gives. The app passes
-//! `VK_KHR_surface` and `VK_KHR_win32_surface` in [`Context`]'s instance
-//! extensions and `VK_KHR_swapchain` in its device extensions; this module
-//! fails with a clear message if they are missing.
+//! Windows (the game's platform, and Steam Deck under Proton): the `HWND` /
+//! `HINSTANCE` are plain `isize`s, exactly what winit's raw handle gives.
+//! Native Linux (Steam Deck desktop/gamescope): Xlib or Wayland handles,
+//! through [`Swapchain::new_for`] and [`RawSurface`]. The app passes
+//! [`surface_instance_extensions`] in [`Context`]'s instance extensions and
+//! `VK_KHR_swapchain` in its device extensions; this module fails with a
+//! clear message if they are missing.
 //!
 //! Semaphores: [`Swapchain::acquire`] owns one binary semaphore per frame in
 //! flight (signalled by the acquire), and [`Swapchain::present`] waits on one
@@ -15,6 +17,57 @@
 use crate::{Context, Error, Result, VkCtx};
 use ash::vk;
 use std::sync::Arc;
+
+/// The window to present to, as raw handles (winit's `raw-window-handle`).
+#[derive(Clone, Copy, Debug)]
+pub enum RawSurface {
+    /// `HINSTANCE` (0 when unknown) and `HWND`.
+    Win32 { hinstance: isize, hwnd: isize },
+    /// Xlib `Display*` and `Window`.
+    Xlib {
+        display: *mut std::ffi::c_void,
+        window: u64,
+    },
+    /// Wayland `wl_display*` and `wl_surface*`.
+    Wayland {
+        display: *mut std::ffi::c_void,
+        surface: *mut std::ffi::c_void,
+    },
+}
+
+/// The instance extensions a [`RawSurface`] kind needs (pass them when
+/// opening the [`Context`]).
+pub fn surface_instance_extensions(kind: &RawSurface) -> [&'static std::ffi::CStr; 2] {
+    let platform = match kind {
+        RawSurface::Win32 { .. } => ash::khr::win32_surface::NAME,
+        RawSurface::Xlib { .. } => ash::khr::xlib_surface::NAME,
+        RawSurface::Wayland { .. } => ash::khr::wayland_surface::NAME,
+    };
+    [ash::khr::surface::NAME, platform]
+}
+
+/// How frames reach the screen (the game's VSync setting).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum PresentMode {
+    /// VSync on: waits for the display (always available).
+    #[default]
+    Fifo,
+    /// VSync "fast": no waiting, no tearing; newest frame wins.
+    Mailbox,
+    /// VSync off: tearing, lowest latency.
+    Immediate,
+}
+
+impl From<bool> for PresentMode {
+    /// The old `vsync: bool`: true = FIFO, false = MAILBOX (else IMMEDIATE).
+    fn from(vsync: bool) -> Self {
+        if vsync {
+            PresentMode::Fifo
+        } else {
+            PresentMode::Mailbox
+        }
+    }
+}
 
 /// HDR output of a swapchain ([`Swapchain::set_hdr`]).
 ///
@@ -105,42 +158,89 @@ pub struct Swapchain {
 
 impl Swapchain {
     /// Creates a surface for `hwnd` (and `hinstance`, 0 when unknown) and a
-    /// swapchain for it. `vsync` picks FIFO when true, MAILBOX/IMMEDIATE
-    /// otherwise (whichever the surface offers).
-    #[cfg(windows)]
+    /// swapchain for it. `vsync` is a [`PresentMode`] or the old bool
+    /// (true = FIFO, false = MAILBOX, else IMMEDIATE).
     pub fn new(
         ctx: &Arc<Context>,
         hinstance: isize,
         hwnd: isize,
         width: u32,
         height: u32,
-        vsync: bool,
+        vsync: impl Into<PresentMode>,
     ) -> Result<Self> {
-        if !has_extension(&ctx.instance_extensions, ash::khr::surface::NAME)
-            || !has_extension(&ctx.instance_extensions, ash::khr::win32_surface::NAME)
+        Self::new_for(
+            ctx,
+            RawSurface::Win32 { hinstance, hwnd },
+            width,
+            height,
+            vsync,
+        )
+    }
+
+    /// A surface and swapchain for any [`RawSurface`] kind. The handles must
+    /// outlive the swapchain.
+    pub fn new_for(
+        ctx: &Arc<Context>,
+        window: RawSurface,
+        width: u32,
+        height: u32,
+        mode: impl Into<PresentMode>,
+    ) -> Result<Self> {
+        let need = surface_instance_extensions(&window);
+        if !need
+            .iter()
+            .all(|e| has_extension(&ctx.instance_extensions, e))
             || !has_extension(&ctx.device_extensions, ash::khr::swapchain::NAME)
         {
-            return Err(Error::NoDevice(
-                "swapchain: open the Context with VK_KHR_surface, VK_KHR_win32_surface and VK_KHR_swapchain".into(),
-            ));
+            return Err(Error::NoDevice(format!(
+                "swapchain: open the Context with {} and {} (instance) and VK_KHR_swapchain (device)",
+                need[0].to_string_lossy(),
+                need[1].to_string_lossy()
+            )));
         }
         let surface_fn = ash::khr::surface::Instance::new(&ctx.entry, &ctx.instance);
-        let win32_fn = ash::khr::win32_surface::Instance::new(&ctx.entry, &ctx.instance);
-        let ci = vk::Win32SurfaceCreateInfoKHR::default()
-            .hinstance(hinstance)
-            .hwnd(hwnd);
-        // SAFETY: the HWND/HINSTANCE belong to the caller and outlive the
-        // surface; `ci` lives through the call.
-        let surface = unsafe { win32_fn.create_win32_surface(&ci, None) }.ctx("vkCreateWin32SurfaceKHR")?;
+        let surface = match window {
+            RawSurface::Win32 { hinstance, hwnd } => {
+                let f = ash::khr::win32_surface::Instance::new(&ctx.entry, &ctx.instance);
+                let ci = vk::Win32SurfaceCreateInfoKHR::default()
+                    .hinstance(hinstance)
+                    .hwnd(hwnd);
+                // SAFETY: the HWND/HINSTANCE belong to the caller and outlive
+                // the surface; `ci` lives through the call.
+                unsafe { f.create_win32_surface(&ci, None) }.ctx("vkCreateWin32SurfaceKHR")?
+            }
+            RawSurface::Xlib { display, window } => {
+                let f = ash::khr::xlib_surface::Instance::new(&ctx.entry, &ctx.instance);
+                let ci = vk::XlibSurfaceCreateInfoKHR::default()
+                    .dpy(display.cast())
+                    .window(window as vk::Window);
+                // (`Window` is a C `unsigned long`: 32-bit on Windows, where
+                // Xlib never runs.)
+                // SAFETY: as above, for the X display and window.
+                unsafe { f.create_xlib_surface(&ci, None) }.ctx("vkCreateXlibSurfaceKHR")?
+            }
+            RawSurface::Wayland { display, surface } => {
+                let f = ash::khr::wayland_surface::Instance::new(&ctx.entry, &ctx.instance);
+                let ci = vk::WaylandSurfaceCreateInfoKHR::default()
+                    .display(display)
+                    .surface(surface);
+                // SAFETY: as above, for the Wayland display and surface.
+                unsafe { f.create_wayland_surface(&ci, None) }.ctx("vkCreateWaylandSurfaceKHR")?
+            }
+        };
         // SAFETY: `ctx` uses one graphics+compute queue family; ask whether
         // it can present on this surface.
-        let support = unsafe { surface_fn.get_physical_device_surface_support(ctx.physical, ctx.queue_family, surface) };
+        let support = unsafe {
+            surface_fn.get_physical_device_surface_support(ctx.physical, ctx.queue_family, surface)
+        };
         match support {
             Ok(true) => {}
             Ok(false) => {
                 // SAFETY: nothing uses the surface yet.
                 unsafe { surface_fn.destroy_surface(surface, None) };
-                return Err(Error::NoDevice("the render queue family cannot present to this window".into()));
+                return Err(Error::NoDevice(
+                    "the render queue family cannot present to this window".into(),
+                ));
             }
             Err(e) => {
                 // SAFETY: as above.
@@ -167,7 +267,7 @@ impl Swapchain {
             hdr_want: Hdr::Off,
             hdr: Hdr::Off,
         };
-        if let Err(e) = s.create(width, height, vsync) {
+        if let Err(e) = s.create(width, height, mode.into()) {
             // SAFETY: nothing uses the surface; the context is still alive.
             unsafe { s.surface_fn.destroy_surface(s.surface, None) };
             return Err(e);
@@ -175,47 +275,60 @@ impl Swapchain {
         Ok(s)
     }
 
-    /// On other platforms the app still has wgpu; a clear error.
-    #[cfg(not(windows))]
-    pub fn new(
-        _ctx: &Arc<Context>,
-        _hinstance: isize,
-        _hwnd: isize,
-        _width: u32,
-        _height: u32,
-        _vsync: bool,
-    ) -> Result<Self> {
-        Err(Error::NoDevice("the rhi-vk swapchain is implemented for Windows only".into()))
-    }
-
-    fn create(&mut self, width: u32, height: u32, vsync: bool) -> Result<()> {
+    fn create(&mut self, width: u32, height: u32, mode: PresentMode) -> Result<()> {
         // SAFETY: queries on the instance/surface made together.
-        let caps = unsafe { self.surface_fn.get_physical_device_surface_capabilities(self.ctx.physical, self.surface) }
-            .ctx("vkGetPhysicalDeviceSurfaceCapabilitiesKHR")?;
-        let formats = unsafe { self.surface_fn.get_physical_device_surface_formats(self.ctx.physical, self.surface) }
-            .ctx("vkGetPhysicalDeviceSurfaceFormatsKHR")?;
-        let modes = unsafe { self.surface_fn.get_physical_device_surface_present_modes(self.ctx.physical, self.surface) }
-            .ctx("vkGetPhysicalDeviceSurfacePresentModesKHR")?;
-        let colorspace_ext = has_extension(&self.ctx.instance_extensions, ash::ext::swapchain_colorspace::NAME);
-        let (hdr, picked) = match pick_hdr_format(&formats, if colorspace_ext { self.hdr_want } else { Hdr::Off }) {
+        let caps = unsafe {
+            self.surface_fn
+                .get_physical_device_surface_capabilities(self.ctx.physical, self.surface)
+        }
+        .ctx("vkGetPhysicalDeviceSurfaceCapabilitiesKHR")?;
+        let formats = unsafe {
+            self.surface_fn
+                .get_physical_device_surface_formats(self.ctx.physical, self.surface)
+        }
+        .ctx("vkGetPhysicalDeviceSurfaceFormatsKHR")?;
+        let modes = unsafe {
+            self.surface_fn
+                .get_physical_device_surface_present_modes(self.ctx.physical, self.surface)
+        }
+        .ctx("vkGetPhysicalDeviceSurfacePresentModesKHR")?;
+        let colorspace_ext = has_extension(
+            &self.ctx.instance_extensions,
+            ash::ext::swapchain_colorspace::NAME,
+        );
+        let (hdr, picked) = match pick_hdr_format(
+            &formats,
+            if colorspace_ext {
+                self.hdr_want
+            } else {
+                Hdr::Off
+            },
+        ) {
             Some(f) => (self.hdr_want, Some(f)),
             None => (Hdr::Off, pick_format(&formats)),
         };
-        let (format, color_space) = picked.ok_or_else(|| Error::NoDevice("the window surface offers no format".into()))?;
+        let (format, color_space) =
+            picked.ok_or_else(|| Error::NoDevice("the window surface offers no format".into()))?;
         let extent = if caps.current_extent.width != u32::MAX {
             caps.current_extent
         } else {
             vk::Extent2D {
-                width: width.clamp(caps.min_image_extent.width, caps.max_image_extent.width).max(1),
-                height: height.clamp(caps.min_image_extent.height, caps.max_image_extent.height).max(1),
+                width: width
+                    .clamp(caps.min_image_extent.width, caps.max_image_extent.width)
+                    .max(1),
+                height: height
+                    .clamp(caps.min_image_extent.height, caps.max_image_extent.height)
+                    .max(1),
             }
         };
-        let present_mode = pick_present_mode(&modes, vsync);
+        let present_mode = pick_present_mode(&modes, mode);
         let mut count = caps.min_image_count + 1;
         if caps.max_image_count != 0 {
             count = count.min(caps.max_image_count);
         }
-        let usage = vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC;
+        let usage = vk::ImageUsageFlags::COLOR_ATTACHMENT
+            | vk::ImageUsageFlags::TRANSFER_DST
+            | vk::ImageUsageFlags::TRANSFER_SRC;
         let ci = vk::SwapchainCreateInfoKHR::default()
             .surface(self.surface)
             .min_image_count(count)
@@ -231,9 +344,11 @@ impl Swapchain {
             .clipped(true);
         // SAFETY: `ci` lives through the call; the old swapchain is null on
         // first creation and waited on before recreation.
-        let swapchain = unsafe { self.swapchain_fn.create_swapchain(&ci, None) }.ctx("vkCreateSwapchainKHR")?;
+        let swapchain =
+            unsafe { self.swapchain_fn.create_swapchain(&ci, None) }.ctx("vkCreateSwapchainKHR")?;
         // SAFETY: queries on the swapchain just made.
-        let images = unsafe { self.swapchain_fn.get_swapchain_images(swapchain) }.ctx("vkGetSwapchainImagesKHR")?;
+        let images = unsafe { self.swapchain_fn.get_swapchain_images(swapchain) }
+            .ctx("vkGetSwapchainImagesKHR")?;
         let mut views = Vec::with_capacity(images.len());
         for &image in &images {
             let vci = vk::ImageViewCreateInfo::default()
@@ -292,7 +407,13 @@ impl Swapchain {
     /// Asks for HDR output (or SDR with `Hdr::Off`) and rebuilds the
     /// swapchain. Check [`Swapchain::hdr`] after: `Off` when the display,
     /// driver or instance (no `VK_EXT_swapchain_colorspace`) cannot.
-    pub fn set_hdr(&mut self, hdr: Hdr, width: u32, height: u32, vsync: bool) -> Result<()> {
+    pub fn set_hdr(
+        &mut self,
+        hdr: Hdr,
+        width: u32,
+        height: u32,
+        vsync: impl Into<PresentMode>,
+    ) -> Result<()> {
         if hdr == self.hdr_want && hdr == self.hdr {
             return Ok(());
         }
@@ -304,7 +425,9 @@ impl Swapchain {
     /// D65). False when the device lacks `VK_EXT_hdr_metadata` or the
     /// swapchain is SDR.
     pub fn set_hdr_metadata(&self, m: HdrMetadata) -> bool {
-        if self.hdr == Hdr::Off || !has_extension(&self.ctx.device_extensions, ash::ext::hdr_metadata::NAME) {
+        if self.hdr == Hdr::Off
+            || !has_extension(&self.ctx.device_extensions, ash::ext::hdr_metadata::NAME)
+        {
             return false;
         }
         let xy = |x: f32, y: f32| vk::XYColorEXT { x, y };
@@ -326,12 +449,17 @@ impl Swapchain {
 
     /// Rebuilds the swapchain for a new window size (or after out-of-date).
     /// Waits until the GPU is done with the old one.
-    pub fn recreate(&mut self, width: u32, height: u32, vsync: bool) -> Result<()> {
+    pub fn recreate(
+        &mut self,
+        width: u32,
+        height: u32,
+        vsync: impl Into<PresentMode>,
+    ) -> Result<()> {
         self.ctx.wait_idle()?;
         // The old swapchain must be gone before a new one can be made for
         // the same surface (NATIVE_WINDOW_IN_USE otherwise).
         self.destroy_swapchain();
-        self.create(width, height, vsync)
+        self.create(width, height, vsync.into())
     }
 
     fn destroy_swapchain(&mut self) {
@@ -359,8 +487,12 @@ impl Swapchain {
         let r = unsafe {
             // SAFETY: valid swapchain; the semaphore is ours and not in use
             // by an earlier submit (the caller spaces frames).
-            self.swapchain_fn
-                .acquire_next_image(self.swapchain, u64::MAX, acquired, vk::Fence::null())
+            self.swapchain_fn.acquire_next_image(
+                self.swapchain,
+                u64::MAX,
+                acquired,
+                vk::Fence::null(),
+            )
         };
         match r {
             Ok((image, suboptimal)) => Ok(Acquired {
@@ -370,7 +502,12 @@ impl Swapchain {
                 suboptimal,
             }),
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) | Err(vk::Result::SUBOPTIMAL_KHR) => {
-                Ok(Acquired { image: 0, acquired, render_done: self.render_done[0], suboptimal: true })
+                Ok(Acquired {
+                    image: 0,
+                    acquired,
+                    render_done: self.render_done[0],
+                    suboptimal: true,
+                })
             }
             Err(e) => Err(Error::Vk("vkAcquireNextImageKHR", e)),
         }
@@ -447,15 +584,31 @@ fn destroy_semaphores(ctx: &Context, list: &[vk::Semaphore]) {
 }
 
 /// The surface format for an HDR mode, if the surface offers one.
-fn pick_hdr_format(formats: &[vk::SurfaceFormatKHR], hdr: Hdr) -> Option<(vk::Format, vk::ColorSpaceKHR)> {
+fn pick_hdr_format(
+    formats: &[vk::SurfaceFormatKHR],
+    hdr: Hdr,
+) -> Option<(vk::Format, vk::ColorSpaceKHR)> {
     let (space, prefer): (vk::ColorSpaceKHR, &[vk::Format]) = match hdr {
         Hdr::Off => return None,
-        Hdr::Hdr10 => (vk::ColorSpaceKHR::HDR10_ST2084_EXT, &[vk::Format::A2B10G10R10_UNORM_PACK32, vk::Format::A2R10G10B10_UNORM_PACK32]),
-        Hdr::ScRgb => (vk::ColorSpaceKHR::EXTENDED_SRGB_LINEAR_EXT, &[vk::Format::R16G16B16A16_SFLOAT]),
+        Hdr::Hdr10 => (
+            vk::ColorSpaceKHR::HDR10_ST2084_EXT,
+            &[
+                vk::Format::A2B10G10R10_UNORM_PACK32,
+                vk::Format::A2R10G10B10_UNORM_PACK32,
+            ],
+        ),
+        Hdr::ScRgb => (
+            vk::ColorSpaceKHR::EXTENDED_SRGB_LINEAR_EXT,
+            &[vk::Format::R16G16B16A16_SFLOAT],
+        ),
     };
     prefer
         .iter()
-        .find_map(|&p| formats.iter().find(|f| f.format == p && f.color_space == space))
+        .find_map(|&p| {
+            formats
+                .iter()
+                .find(|f| f.format == p && f.color_space == space)
+        })
         .map(|f| (f.format, f.color_space))
 }
 
@@ -463,7 +616,10 @@ fn pick_hdr_format(formats: &[vk::SurfaceFormatKHR], hdr: Hdr) -> Option<(vk::Fo
 /// preferred 8-bit UNORM, then any 8-bit, then the first.
 fn pick_format(formats: &[vk::SurfaceFormatKHR]) -> Option<(vk::Format, vk::ColorSpaceKHR)> {
     if formats.len() == 1 && formats[0].format == vk::Format::UNDEFINED {
-        return Some((vk::Format::B8G8R8A8_UNORM, vk::ColorSpaceKHR::SRGB_NONLINEAR));
+        return Some((
+            vk::Format::B8G8R8A8_UNORM,
+            vk::ColorSpaceKHR::SRGB_NONLINEAR,
+        ));
     }
     let prefer = [
         vk::Format::B8G8R8A8_UNORM,
@@ -479,12 +635,44 @@ fn pick_format(formats: &[vk::SurfaceFormatKHR]) -> Option<(vk::Format, vk::Colo
     formats.first().map(|f| (f.format, f.color_space))
 }
 
-fn pick_present_mode(modes: &[vk::PresentModeKHR], vsync: bool) -> vk::PresentModeKHR {
-    if vsync {
-        return vk::PresentModeKHR::FIFO;
-    }
-    [vk::PresentModeKHR::MAILBOX, vk::PresentModeKHR::IMMEDIATE]
-        .into_iter()
+/// The mode asked for, then the nearest the surface offers, then FIFO
+/// (always there).
+fn pick_present_mode(modes: &[vk::PresentModeKHR], mode: PresentMode) -> vk::PresentModeKHR {
+    use vk::PresentModeKHR as M;
+    let order: &[M] = match mode {
+        PresentMode::Fifo => &[],
+        PresentMode::Mailbox => &[M::MAILBOX, M::IMMEDIATE],
+        PresentMode::Immediate => &[M::IMMEDIATE, M::MAILBOX],
+    };
+    order
+        .iter()
+        .copied()
         .find(|m| modes.contains(m))
-        .unwrap_or(vk::PresentModeKHR::FIFO)
+        .unwrap_or(M::FIFO)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ash::vk::PresentModeKHR as M;
+
+    #[test]
+    fn present_mode_falls_back() {
+        let all = [M::FIFO, M::MAILBOX, M::IMMEDIATE];
+        assert_eq!(
+            pick_present_mode(&all, PresentMode::Immediate),
+            M::IMMEDIATE
+        );
+        assert_eq!(pick_present_mode(&all, PresentMode::Mailbox), M::MAILBOX);
+        assert_eq!(pick_present_mode(&all, PresentMode::Fifo), M::FIFO);
+        assert_eq!(
+            pick_present_mode(&[M::FIFO, M::MAILBOX], PresentMode::Immediate),
+            M::MAILBOX
+        );
+        assert_eq!(
+            pick_present_mode(&[M::FIFO], PresentMode::Immediate),
+            M::FIFO
+        );
+        assert_eq!(PresentMode::from(true), PresentMode::Fifo);
+    }
 }
