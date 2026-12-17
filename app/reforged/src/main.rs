@@ -185,7 +185,7 @@ fn parse_args() -> Args {
                 println!("reforged --verify-data   (check the installed game data against the disc it came from)");
                 println!("reforged --launcher   (show the launcher window even when it is switched off in launcher.ini)");
                 println!("reforged --wide-art   (optional: make 16:9 versions of the menu and briefing pictures on this PC with AI outpainting)");
-                println!("reforged --enhance movies|textures|all [--fast] [--only IMAGE1/0005]   (optional: AI-upscale movies; upscale the game's textures and make PBR maps)");
+                println!("reforged --enhance movies|textures|remaster|all [--fast] [--only IMAGE1/0005]   (optional: AI-upscale movies; upscale the game's textures and make PBR maps; remaster: every texture 4x with a game-texture model)");
                 println!("reforged --extract [textures|models|all]   (export every texture as id-named PNGs and every model as glTF into the extracted folder, for modding)");
                 println!("reforged --timing-demo [--seconds S] [--fps N]   (--fps 0 = uncapped)");
                 println!("reforged --replay DUMP.gs.zst [--windowed]   (GS dump viewer)");

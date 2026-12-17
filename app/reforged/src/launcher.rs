@@ -185,11 +185,14 @@ pub fn show_error(msg: &str) {
 pub fn enhance(what: &str, fast: bool, only: &[String]) -> Result<(), String> {
     let folder = crate::display::game_folder();
     let _ = std::env::set_current_dir(&folder);
+    if what == "remaster" {
+        return remaster(&folder, only);
+    }
     let (movies, textures) = match what {
         "movies" => (true, false),
         "textures" => (false, true),
         "all" => (true, true),
-        other => return Err(format!("--enhance {other}: use movies, textures or all")),
+        other => return Err(format!("--enhance {other}: use movies, textures, remaster or all")),
     };
     let model = if fast { sor_enhance::Model::Fast } else { sor_enhance::Model::Quality };
     let mut log = |m: &str| println!("{m}");
@@ -238,6 +241,31 @@ pub fn enhance(what: &str, fast: bool, only: &[String]) -> Result<(), String> {
             mods.join(sor_enhance::TEXTURE_MOD).display()
         );
     }
+    Ok(())
+}
+
+/// `--enhance remaster`: the remastered texture set (`sor_enhance::remaster`):
+/// every texture of the game, exported first if needed, upscaled 4x by a
+/// model trained on game textures, on this PC's GPU. `only`: parts of
+/// texture paths (e.g. `stage04` or an id) to do just those.
+fn remaster(folder: &Path, only: &[String]) -> Result<(), String> {
+    let mut log = |m: &str| println!("{m}");
+    let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf));
+    let tools = sor_enhance::remaster::RemasterTools::setup(&folder.join("enhance-tools"), exe_dir.as_deref(), &mut log)?;
+    let out = extract_dir();
+    let src = out.join("textures");
+    if !sor_enhance::has_pngs(&src) {
+        println!("Exporting every texture from the game files into {} first", src.display());
+        let game = ensure_installed(None)?;
+        export(&game, &out, sor_extract::What { textures: true, models: false })?;
+    }
+    let mods = folder.join("mods");
+    let mut p = progress_printer();
+    let n = sor_enhance::remaster::remaster(&src, &mods, &tools, only, &mut |m| println!("{m}"), &mut p)?;
+    println!(
+        "\n{n} textures remastered into {}. Choose them in F1 > Display > World > Textures.",
+        mods.join(sor_enhance::remaster::REMASTER_MOD).display()
+    );
     Ok(())
 }
 

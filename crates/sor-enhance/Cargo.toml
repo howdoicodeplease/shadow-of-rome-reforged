@@ -13,6 +13,12 @@ sor-native.workspace = true
 filmcraft-mpeg2v = { version = "0.9", default-features = false }
 png = "0.18"
 sha2 = "0.10"
+# The remastered texture set: ONNX Runtime, loaded at run time from the DLL
+# the enhance step downloads (no build-time download, no linking).
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-24"] }
+
+[target.'cfg(windows)'.dependencies]
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-24", "directml"] }
 
 [lints]
 workspace = true

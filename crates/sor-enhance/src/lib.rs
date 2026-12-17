@@ -21,6 +21,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod remaster;
+
 use std::fmt::Write as _;
 use std::fs;
 use std::io::BufWriter;
