@@ -606,6 +606,13 @@ impl MemoryCards {
 
     /// Carries over which cards still need writing to disk, for a load
     /// that keeps the current cards.
+    /// Marks the card in `port` written (the host changed its files).
+    pub fn mark_dirty(&mut self, port: usize) {
+        if port < 2 {
+            self.dirty[port] = true;
+        }
+    }
+
     pub fn keep_dirty_from(&mut self, other: &MemoryCards) {
         self.dirty = other.dirty;
     }

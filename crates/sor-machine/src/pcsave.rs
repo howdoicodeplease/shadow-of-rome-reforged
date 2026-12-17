@@ -137,6 +137,9 @@ pub struct PcSave {
     pub thumb_now: bool,
     /// A save to this file just finished: the host may write its picture.
     pub thumb_for: Option<u8>,
+    /// More than ten saves ([`crate::shelf`]): the save folder, set by the
+    /// host while the option is on. `None`: the game's ten files only.
+    pub shelf_root: Option<std::path::PathBuf>,
 }
 
 impl PcSave {
@@ -582,7 +585,35 @@ fn target(cx: &mut crate::Ctx, this: u32) -> Option<u8> {
     }
     let slot = u32::from(cx.read_u8(this + SLOT_NO) & 1);
     let index = this + INDEX + slot * INDEX_SIZE;
-    (0..FILES).find(|&i| cx.read_u8(index + u32::from(i) * INDEX_ENTRY) == 0)
+    let free = (0..FILES).find(|&i| cx.read_u8(index + u32::from(i) * INDEX_ENTRY) == 0);
+    if free.is_none() {
+        if let Some(f) = shelve_oldest(cx) {
+            // This playthrough's file from now on (the next calls of the
+            // same save must not shelve again).
+            cx.m().pc_save.file = Some(f);
+            return Some(f);
+        }
+    }
+    free
+}
+
+/// All ten files used and the shelf on: moves the save used longest ago
+/// to the shelf, for a new playthrough to take its file.
+fn shelve_oldest(cx: &mut crate::Ctx) -> Option<u8> {
+    let root = cx.m().pc_save.shelf_root.clone()?;
+    let m = cx.m();
+    let card = m.plat.mc.cards[0].as_ref()?.nodes.get(crate::shelf::CARD_NODE)?.data.clone();
+    let f = crate::shelf::oldest(&root, &card)?;
+    match crate::shelf::put(&root, &card, f) {
+        Ok(id) => {
+            m.log.push(format!("[saves] all ten files used: save {} moved to the shelf ({id})\n", f + 1));
+            Some(f)
+        }
+        Err(e) => {
+            m.log.push(format!("[saves] could not move save {} to the shelf: {e}\n", f + 1));
+            None
+        }
+    }
 }
 
 /// Runs a step, with its messages kept closed when `quiet`.

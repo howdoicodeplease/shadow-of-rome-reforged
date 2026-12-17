@@ -121,6 +121,8 @@ pub enum Source {
     Card(u8),
     /// A snapshot file.
     Snapshot(PathBuf),
+    /// A save on the shelf (more than ten saves, `sor_machine::shelf`).
+    Shelf(String),
 }
 
 /// One line of the list.
@@ -138,8 +140,9 @@ pub struct Entry {
     pub thumb: Option<Thumb>,
 }
 
-/// Every save in the save folder, newest first.
-pub fn scan(save_root: &Path) -> Vec<Entry> {
+/// Every save in the save folder, newest first; with `shelf`, the saves
+/// on the shelf too.
+pub fn scan(save_root: &Path, shelf: bool) -> Vec<Entry> {
     let mut v = Vec::new();
     let card_path = save_root.join("card1").join(pcsave::CARD_FILE);
     if let Ok(bytes) = std::fs::read(&card_path) {
@@ -157,6 +160,23 @@ pub fn scan(save_root: &Path) -> Vec<Entry> {
                 play_secs: Some(s.play_frames / 60),
                 time,
                 thumb: Thumb::read(&pcsave::info_path(save_root, s.file, "png")),
+            });
+        }
+    }
+    if shelf {
+        for s in sor_machine::shelf::list(save_root) {
+            let (place, level, time) = match &s.info {
+                Some(i) => (i.place.clone(), i.level.clone(), Some(i.time).filter(|&t| t > 0)),
+                None => (String::new(), pcsave::base_level_name(s.entry[1]).to_string(), None),
+            };
+            v.push(Entry {
+                source: Source::Shelf(s.id.clone()),
+                title: "Shelved save".into(),
+                place,
+                level,
+                play_secs: Some(sor_machine::shelf::entry_play_frames(&s.entry) / 60),
+                time,
+                thumb: Thumb::read(&s.picture()),
             });
         }
     }
@@ -360,7 +380,7 @@ impl SaveBrowser {
     pub fn before_frame(&mut self, m: &mut Machine, pad: &sor_platform::pad::PadInput, pointer: Option<(f32, f32)>, moved: bool, clicked: bool) -> bool {
         let want = m.pc_save.browser_open && m.pc_save.pick.is_none();
         if want && !self.active {
-            self.open();
+            self.open(m.pc_save.shelf_root.is_some());
         }
         if !want {
             if self.active {
@@ -425,6 +445,19 @@ impl SaveBrowser {
                 println!("reforged: loading {}", e.title);
                 match &e.source {
                     Source::Card(f) => m.pc_save.pick = Some(Pick::File(*f)),
+                    Source::Shelf(id) => {
+                        // Back into a file of the card first; the game's
+                        // load then reads the index afresh.
+                        let back = self.save_root.as_deref().map(|r| sor_machine::shelf::bring_back_into(m, r, id));
+                        m.pc_save.pick = Some(match back {
+                            Some(Ok(f)) => Pick::File(f),
+                            Some(Err(e)) => {
+                                eprintln!("reforged: could not load the shelved save: {e}");
+                                Pick::Cancel
+                            }
+                            None => Pick::Cancel,
+                        });
+                    }
                     Source::Snapshot(p) => {
                         self.snapshot = Some(p.clone());
                         m.pc_save.pick = Some(Pick::Cancel);
@@ -437,8 +470,13 @@ impl SaveBrowser {
         true
     }
 
-    fn open(&mut self) {
-        self.entries = self.save_root.as_deref().map(scan).unwrap_or_default();
+    /// The save folder, if any.
+    pub fn root(&self) -> Option<&Path> {
+        self.save_root.as_deref()
+    }
+
+    fn open(&mut self, shelf: bool) {
+        self.entries = self.save_root.as_deref().map(|r| scan(r, shelf)).unwrap_or_default();
         self.cursor = 0;
         self.top = 0;
         // Buttons already down (the Cross that chose Load Game) count only
@@ -572,6 +610,9 @@ impl SaveBrowser {
             if matches!(e.source, Source::Snapshot(_)) {
                 line.push("Exactly where you left".into());
             }
+            if matches!(e.source, Source::Shelf(_)) {
+                line.push("On the shelf".into());
+            }
             text(&mut c, Face::Belleza, sy(0.026), wx, ty + sy(0.11), &line.join("  ·  "), FAINT);
         }
         // Scroll arrows.
@@ -633,13 +674,13 @@ mod tests {
         b[at + 1] = 1;
         b[at + 8..at + 12].copy_from_slice(&(3600u32 * 60).to_le_bytes());
         std::fs::write(&card, &b).unwrap();
-        let e = scan(&dir);
+        let e = scan(&dir, true);
         assert_eq!(e.len(), 1);
         assert_eq!(e[0].source, Source::Card(2));
         assert_eq!(e[0].level, "Hard");
         assert_eq!(e[0].play_secs, Some(3600));
         pcsave::write_info(&dir, &pcsave::SaveInfo { file: 2, time: 100, level: "Nightmare".into(), place: "Colosseum".into(), play_frames: 1 }).unwrap();
-        let e = scan(&dir);
+        let e = scan(&dir, true);
         assert_eq!((e[0].level.as_str(), e[0].place.as_str(), e[0].time), ("Nightmare", "Colosseum", Some(100)));
         std::fs::remove_dir_all(&dir).ok();
     }

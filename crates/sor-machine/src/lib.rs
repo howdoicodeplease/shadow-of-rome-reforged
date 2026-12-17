@@ -36,6 +36,7 @@ pub mod pcsave;
 pub mod pctext;
 pub mod pcterms;
 pub mod savedir;
+pub mod shelf;
 pub mod snap;
 pub mod transition;
 pub mod screen_fx;

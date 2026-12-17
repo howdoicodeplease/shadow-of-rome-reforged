@@ -29,11 +29,13 @@ pub struct SaveSettings {
     pub folder: Option<PathBuf>,
     pub portable: bool,
     pub backups: usize,
+    /// More than ten saves (see `display::SaveChoice::more_saves`).
+    pub more_saves: bool,
 }
 
 impl Default for SaveSettings {
     fn default() -> Self {
-        SaveSettings { folder: None, portable: true, backups: DEFAULT_BACKUPS }
+        SaveSettings { folder: None, portable: true, backups: DEFAULT_BACKUPS, more_saves: true }
     }
 }
 
@@ -55,6 +57,7 @@ impl SaveSettings {
                             _ => (s.folder, s.portable) = (Some(PathBuf::from(v.trim_matches('"'))), false),
                         },
                         "backups" => s.backups = v.parse().unwrap_or(s.backups),
+                        "more_saves" => s.more_saves = !matches!(v.to_ascii_lowercase().as_str(), "off" | "false" | "0"),
                         _ => {}
                     }
                 }
@@ -77,8 +80,11 @@ impl SaveSettings {
              # folder: portable (saves beside the game), user (Saved Games\\Shadow of Rome Reforged) or a folder path\n\
              folder = {folder}\n\
              # earlier copies of your saves kept in the backups folder (0 = none)\n\
-             backups = {}\n",
-            self.backups
+             backups = {}\n\
+             # more than 10 saves: on moves the oldest save to the shelf folder when all 10 are used; off = the game asks which to overwrite\n\
+             more_saves = {}\n",
+            self.backups,
+            if self.more_saves { "on" } else { "off" }
         )
     }
 

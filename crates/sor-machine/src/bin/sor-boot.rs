@@ -67,6 +67,8 @@ fn main() {
     let mut dbg_hook = false;
     // Haptics: install the read-only hook and print its events.
     let mut haptics = false;
+    let mut shelf = false;
+    let mut bring_back: Option<String> = None;
     let mut catalog = false;
     let mut dbg_start: Option<sor_machine::debug::Place> = None;
     let mut dbg_warps: Vec<(u64, sor_machine::debug::Place)> = Vec::new();
@@ -145,6 +147,11 @@ fn main() {
             }
             "--debug-hook" => dbg_hook = true,
             "--haptics" => haptics = true,
+            // More than ten saves: the save folder's shelf is on.
+            "--shelf" => shelf = true,
+            // Moves a shelved save back into the card first (as Load Game
+            // does), printing the file it went to.
+            "--bring-back" => bring_back = it.next(),
             "--catalog" => catalog = true,
             "--debug-god" => dbg_god = true,
             "--debug-start" => dbg_start = Some(parse_place(&it.next().unwrap_or_default())),
@@ -178,7 +185,17 @@ fn main() {
     let disc = LoggedDisc { inner: Dyn(inner), reads: Arc::clone(&reads) };
     opts.port_status = status.and_then(|p| std::fs::read_to_string(p).ok());
     let elf = elf.map(|p| std::fs::read(&p).unwrap_or_else(|e| die(&format!("{}: {e}", p.display()))));
+    let shelf_root = shelf.then(|| opts.save_dir.clone()).flatten();
     let mut boot = Boot::new(Box::new(disc), elf, opts).unwrap_or_else(|e| die(&e));
+    if let (Some(r), Some(m)) = (shelf_root, boot.machine()) {
+        if let Some(id) = &bring_back {
+            match sor_machine::shelf::bring_back_into(m, &r, id) {
+                Ok(f) => eprintln!("BRING-BACK {id} -> file {}", f + 1),
+                Err(e) => die(&format!("--bring-back: {e}")),
+            }
+        }
+        m.pc_save.shelf_root = Some(r);
+    }
     let diff = difficulty.map(|hl| {
         let h: sor_machine::difficulty::Handle = Default::default();
         h.lock().expect("difficulty").highlight = hl;

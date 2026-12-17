@@ -735,6 +735,11 @@ impl Game {
             // Load Game's save list: while it is up the title waits and
             // gets no buttons.
             self.menus.browser_overlay = self.browser.active;
+            // More than ten saves (F1 > Saves): the shelf's folder, or none.
+            let shelf = if self.display.saves.more_saves { self.browser.root() } else { None };
+            if m.pc_save.shelf_root.as_deref() != shelf {
+                m.pc_save.shelf_root = shelf.map(std::path::Path::to_path_buf);
+            }
             if self.browser.before_frame(m, &pad, self.menus.pos, moved, clicked) {
                 pad.buttons = 0;
                 pad.sticks = [0x80; 4];
