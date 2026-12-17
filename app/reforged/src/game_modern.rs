@@ -46,6 +46,76 @@ pub(super) struct State {
     book: crate::achievements::Book,
     book_saved: Option<Instant>,
     pub bench: Option<Bench>,
+    /// Chapter checkpoints: when to take one.
+    pub watch: ChapterWatch,
+    /// A checkpoint to take for this chapter, until this tick.
+    ch_due: Option<(u8, u64)>,
+    /// A checkpoint is being written.
+    ch_writing: Option<Receiver<()>>,
+    /// Tick the chapter was last looked at.
+    ch_check: u64,
+    /// The chapter list was read from the folder.
+    ch_listed: bool,
+}
+
+/// Decides when a chapter checkpoint is due, from the chapter the game is
+/// in (`Global.Save_name_id`) and its play time, read while playing.
+/// A checkpoint is taken when the chapter changes in continuous play, and
+/// at the start of a new game; not when a save is loaded mid-chapter.
+#[derive(Debug, Default)]
+pub(super) struct ChapterWatch {
+    /// Chapter and play time last seen.
+    last: Option<(u8, u32)>,
+    /// The chapter that has its checkpoint (or that was loaded into).
+    done: Option<u8>,
+}
+
+/// Play time (game frames) a new game may have and still count as its start.
+const NEW_GAME_FRAMES: u32 = 60 * 60;
+/// Largest play-time step between two looks that still counts as the same
+/// run (a load jumps further).
+const SAME_RUN_FRAMES: u32 = 60 * 120;
+
+impl ChapterWatch {
+    /// The game jumped (a snapshot or save was loaded): the next look
+    /// decides afresh.
+    pub fn jumped(&mut self) {
+        self.last = None;
+    }
+
+    /// One look while playing; the chapter to checkpoint now, if any.
+    pub fn see(&mut self, chapter: u8, time: u32) -> Option<u8> {
+        let same_run = self.last.is_some_and(|(_, t)| time >= t && time - t <= SAME_RUN_FRAMES);
+        if !same_run {
+            self.done = if time < NEW_GAME_FRAMES { None } else { Some(chapter) };
+        }
+        self.last = Some((chapter, time));
+        if self.done == Some(chapter) {
+            return None;
+        }
+        self.done = Some(chapter);
+        Some(chapter)
+    }
+}
+
+/// A chapter checkpoint's file.
+pub(crate) fn chapter_file(dir: &std::path::Path, chapter: u8) -> PathBuf {
+    dir.join(format!("chapter{chapter:02}.sorsnap"))
+}
+
+/// The chapters with a checkpoint in `dir`, with their names.
+pub(crate) fn chapter_list(dir: &std::path::Path) -> Vec<(u8, String)> {
+    let mut v: Vec<(u8, String)> = (0..sor_machine::debug::CHAPTER_MSG.len() as u8)
+        .filter(|&c| chapter_file(dir, c).exists())
+        .map(|c| {
+            let name = std::fs::read_to_string(chapter_file(dir, c).with_extension("txt")).unwrap_or_default();
+            let name = name.trim();
+            let label = if name.is_empty() { format!("Chapter {}", c + 1) } else { format!("{}. {name}", c + 1) };
+            (c, label)
+        })
+        .collect();
+    v.sort_by_key(|e| e.0);
+    v
 }
 
 /// A benchmark run: 30 s of the quick save with no input.
@@ -127,6 +197,11 @@ impl State {
             book: crate::achievements::Book::load(&std::env::current_dir().unwrap_or_default()),
             book_saved: None,
             bench: None,
+            watch: ChapterWatch::default(),
+            ch_due: None,
+            ch_writing: None,
+            ch_check: 0,
+            ch_listed: false,
         }
     }
 }
@@ -201,6 +276,7 @@ impl Game {
         }
         self.stats_frame(now, dt);
         self.bench_frame(now);
+        self.chapters_frame();
         let bg = !self.modern.focused;
         let mute = (bg && self.display.modern.background >= 1) || self.modern.photo.is_some();
         if mute != self.modern.muted {
@@ -319,6 +395,101 @@ impl Game {
         }
     }
 
+    fn chapter_dir(&self) -> PathBuf {
+        self.snap_dir.join("chapters")
+    }
+
+    /// Chapter checkpoints: looks at the chapter twice a second and keeps
+    /// a snapshot (out of menus) when a new one begins.
+    fn chapters_frame(&mut self) {
+        if !self.modern.ch_listed {
+            self.modern.ch_listed = true;
+            self.display.modern.chapters = chapter_list(&self.chapter_dir());
+        }
+        if let Some(rx) = &self.modern.ch_writing {
+            if rx.try_recv().is_ok() {
+                self.modern.ch_writing = None;
+                self.display.modern.chapters = chapter_list(&self.chapter_dir());
+            }
+        }
+        if self.boot.state != sor_machine::RunState::Running || self.ticks < self.modern.ch_check + 30 {
+            return;
+        }
+        self.modern.ch_check = self.ticks;
+        let playing = !self.settings.open
+            && self.modern.photo.is_none()
+            && self.modern.bench.is_none()
+            && !self.menus.active(self.ticks);
+        let Some(m) = self.boot.machine() else { return };
+        let i = sor_machine::debug::info(m);
+        let (chapter, area, time) = (i.chapter, i.area, i.game_time as u32);
+        let busy = m.pc_save.busy();
+        if area != 0 && usize::from(chapter) < sor_machine::debug::CHAPTER_MSG.len() {
+            if let Some(c) = self.modern.watch.see(chapter, time) {
+                self.modern.ch_due = Some((c, self.ticks + 60 * 300));
+            }
+        }
+        let Some((c, deadline)) = self.modern.ch_due else { return };
+        if !playing {
+            return;
+        }
+        if c != chapter {
+            // Moved on before a checkpoint could be taken.
+            self.modern.ch_due = None;
+            return;
+        }
+        if busy || self.snap_writing.is_some() || self.modern.ch_writing.is_some() {
+            return;
+        }
+        match self.boot.snapshot() {
+            Ok(game) => {
+                self.modern.ch_due = None;
+                let Some(fe) = self.fe.save_state() else { return };
+                let thumb = self.capture_thumb();
+                let name = self.boot.machine().and_then(|m| sor_machine::debug::chapter_name(m, c)).unwrap_or_default();
+                let frame = self.boot.frames;
+                let dir = self.chapter_dir();
+                let (tx, rx) = channel();
+                std::thread::spawn(move || {
+                    let path = chapter_file(&dir, c);
+                    let _ = std::fs::create_dir_all(&dir);
+                    let bytes = crate::snapshots::encode(&game, &fe, frame);
+                    match crate::snapshots::write(&path, &bytes) {
+                        Ok(()) => {
+                            let _ = std::fs::write(path.with_extension("txt"), name.trim());
+                            if let Some(t) = &thumb {
+                                crate::save_browser::SaveBrowser::snapshot_thumb(&path, t);
+                            }
+                            println!("reforged: chapter {} checkpoint kept ({})", c + 1, name.trim());
+                        }
+                        Err(e) => eprintln!("reforged: chapter checkpoint {}: {e}", path.display()),
+                    }
+                    let _ = tx.send(());
+                });
+                self.modern.ch_writing = Some(rx);
+            }
+            Err(_) if self.ticks >= deadline => self.modern.ch_due = None,
+            Err(_) => {}
+        }
+    }
+
+    /// Plays a chapter from its checkpoint.
+    fn chapter_play(&mut self, i: usize) {
+        let Some((c, label)) = self.display.modern.chapters.get(i).cloned() else { return };
+        let path = chapter_file(&self.chapter_dir(), c);
+        match self.load_snapshot(&path) {
+            Ok(()) => {
+                // A replay is a new run: its next save takes a new file
+                // instead of the playthrough the checkpoint came from.
+                if let Some(m) = self.boot.machine() {
+                    m.pc_save.file = None;
+                }
+                self.say(format!("Playing chapter {label}. Its next save goes to a new save file"));
+            }
+            Err(e) => self.say(format!("Could not start the chapter: {e}")),
+        }
+    }
+
     fn modern_action(&mut self, a: Action) {
         match a {
             Action::Photo => {
@@ -339,7 +510,14 @@ impl Game {
                 }
                 self.bench_start();
             }
-            Action::Stats | Action::Chapter(_) => self.say("Coming in a later update"),
+            Action::Chapter(i) => {
+                if self.settings.open {
+                    let fx = self.settings.close_now();
+                    self.apply_settings(fx);
+                }
+                self.chapter_play(i);
+            }
+            Action::Stats => self.say("Coming in a later update"),
         }
     }
 
@@ -664,5 +842,30 @@ mod bench_tests {
         let (avg, low) = super::bench_result(&f).unwrap();
         assert!((avg - 100.0 / 1.04).abs() < 0.5, "{avg}");
         assert!((low - 20.0).abs() < 0.01, "{low}");
+    }
+}
+
+#[cfg(test)]
+mod chapter_tests {
+    use super::ChapterWatch;
+
+    #[test]
+    fn checkpoints_on_new_game_and_chapter_change_only() {
+        let mut w = ChapterWatch::default();
+        // New game: chapter 0 at its start.
+        assert_eq!(w.see(0, 30), Some(0));
+        assert_eq!(w.see(0, 60), None);
+        // Next chapter in the same run.
+        assert_eq!(w.see(1, 400), Some(1));
+        assert_eq!(w.see(1, 430), None);
+        // A save loaded mid-chapter: no checkpoint for it...
+        w.jumped();
+        assert_eq!(w.see(5, 90_000), None);
+        assert_eq!(w.see(5, 90_030), None);
+        // ...but the next chapter gets one.
+        assert_eq!(w.see(6, 90_200), Some(6));
+        // A load noticed only by the play-time jump.
+        assert_eq!(w.see(9, 200_000), None);
+        assert_eq!(w.see(3, 9_000), None);
     }
 }

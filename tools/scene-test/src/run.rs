@@ -370,6 +370,10 @@ fn run_inner(scene: &Scene, d: Box<dyn Disc + Send>, disc: &DiscArgs, out: &Path
     let mut log = String::new();
     let mut stats = String::new();
     let frames = capture.map_or(scene.frames, |c| c.at + 600);
+    if let Some(m) = boot.machine() {
+        let i = sor_machine::debug::info(m);
+        let _ = writeln!(log, "start: area {:03x} chapter {} game time {}", i.area, i.chapter, i.game_time);
+    }
     for f in 0..frames {
         if let Some(m) = boot.machine() {
             let buttons = scene.presses.iter().filter(|p| p.0 <= f && f < p.0 + 6).fold(0u16, |a, p| a | p.1);
@@ -585,7 +589,7 @@ fn run_inner(scene: &Scene, d: Box<dyn Disc + Send>, disc: &DiscArgs, out: &Path
     }
     if let Some(m) = boot.machine() {
         let i = sor_machine::debug::info(m);
-        let _ = writeln!(log, "end: area {:03x} door {} scene {} chapter {} {:?}", i.area, i.door, i.scene, i.chapter, i.chapter_name);
+        let _ = writeln!(log, "end: area {:03x} door {} scene {} chapter {} {:?} game time {}", i.area, i.door, i.scene, i.chapter, i.chapter_name, i.game_time);
     }
     std::fs::write(out.join("hashes.txt"), &hashes).map_err(|e| e.to_string())?;
     if let Some(h) = &stat_hook {

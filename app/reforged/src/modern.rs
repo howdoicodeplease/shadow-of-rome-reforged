@@ -107,15 +107,15 @@ pub const ROWS: &[Row] = &[
     Row { id: Id::Popups, label: "Achievement pop-ups", help: "A short note in the corner when you earn an achievement. Achievements and stats are kept on this PC (achievements.ini beside the game) and never change the game.", kind: Kind::Choice(POPUPS) },
     Row { id: Id::ShowStats, label: "Achievements and lifetime stats", help: "Shows what you have earned and your totals.", kind: Kind::Action("Show") },
     Row { id: Id::HChapters, label: "Chapter select", help: "", kind: Kind::Header },
-    Row { id: Id::Chapter, label: "Chapter", help: "Any chapter you have reached in one of your saves. Starting one begins a new run at that chapter's start with your current difficulty; your saves are not touched until you save.", kind: Kind::Choice(&[]) },
-    Row { id: Id::ChapterGo, label: "Play this chapter", help: "Starts the chosen chapter from the title screen.", kind: Kind::Action("Start") },
+    Row { id: Id::Chapter, label: "Chapter", help: "Any chapter you have reached on this PC. When a chapter begins the game keeps a checkpoint of it (in the snapshots\\chapters folder); playing one puts you back at that chapter's start, with the difficulty, weapons and progress you had then.", kind: Kind::Choice(&[]) },
+    Row { id: Id::ChapterGo, label: "Play this chapter", help: "Plays the chosen chapter from its start. The run you are in is left as it was saved, and the next save of the replayed chapter goes to a new save file, so it never overwrites the playthrough it came from.", kind: Kind::Action("Start") },
     Row { id: Id::HBenchmark, label: "Benchmark", help: "", kind: Kind::Header },
     Row { id: Id::BenchRun, label: "Run the benchmark", help: "Plays 30 seconds from your quick save (F5) with no input, the same every time, and reports the average frame rate and the 1% lows, to compare settings. The game goes back to where it was afterwards.", kind: Kind::Action("Run") },
     Row { id: Id::BenchLast, label: "Last result", help: "The latest benchmark result (all results are in benchmarks.txt beside the game).", kind: Kind::Choice(&[]) },
 ];
 
 /// Rows still being built (left out of the menu until they work).
-const PENDING: &[Id] = &[Id::HudScale, Id::ShowStats, Id::HChapters, Id::Chapter, Id::ChapterGo];
+const PENDING: &[Id] = &[Id::HudScale, Id::ShowStats];
 
 /// Whether the menu shows the row.
 pub fn shown(id: Id) -> bool {
