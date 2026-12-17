@@ -1,0 +1,484 @@
+//! The Vulkan ray tracing backend on whatever device is here (lavapipe in
+//! CI), with the validation layer on: acceleration structures and ray
+//! queries, raster passes, staged writes, and the real RT shaders compile.
+
+use rhi_vk::Options;
+use sor_native::rt::gpu::*;
+use sor_native_rhi::rt_vk::RtVk;
+
+fn gpu() -> Option<RtVk> {
+    match RtVk::standalone_with(&Options { validation: true, ..Default::default() }) {
+        Ok(g) => Some(g),
+        Err(e) => {
+            eprintln!("skipped: no Vulkan device ({e})");
+            None
+        }
+    }
+}
+
+fn floats(bytes: &[u8]) -> Vec<f32> {
+    bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+}
+
+fn f16_to_f32(h: u16) -> f32 {
+    let s = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let e = ((h >> 10) & 0x1f) as i32;
+    let m = (h & 0x3ff) as f32;
+    s * match e {
+        0 => m * 2f32.powi(-24),
+        31 => f32::INFINITY,
+        _ => (1.0 + m / 1024.0) * 2f32.powi(e - 15),
+    }
+}
+
+fn bytes_f32(v: &[f32]) -> Vec<u8> {
+    v.iter().flat_map(|f| f.to_le_bytes()).collect()
+}
+
+fn bytes_u32(v: &[u32]) -> Vec<u8> {
+    v.iter().flat_map(|f| f.to_le_bytes()).collect()
+}
+
+const SIZE: u32 = 8;
+
+const TRACE: &str = r#"
+enable wgpu_ray_query;
+@group(0) @binding(0) var tlas: acceleration_structure;
+@group(0) @binding(1) var out_img: texture_storage_2d<rgba32float, write>;
+
+fn shoot(p: vec2<f32>, mask: u32) -> vec2<f32> {
+    var rq: ray_query;
+    rayQueryInitialize(&rq, tlas, RayDesc(0u, mask, 0.0, 100.0, vec3<f32>(p, 10.0), vec3<f32>(0.0, 0.0, -1.0)));
+    while rayQueryProceed(&rq) {}
+    let h = rayQueryGetCommittedIntersection(&rq);
+    if h.kind == RAY_QUERY_INTERSECTION_NONE {
+        return vec2<f32>(-1.0, 0.0);
+    }
+    return vec2<f32>(f32(h.instance_custom_data), h.t);
+}
+
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let p = vec2<f32>(id.xy) + 0.5;
+    let a = shoot(p, 0xFFu);
+    let b = shoot(p, 2u);
+    let c = shoot(p, 4u);
+    textureStore(out_img, vec2<i32>(id.xy), vec4<f32>(a.x, a.y, b.x, c.x));
+}
+"#;
+
+struct Scene {
+    verts: Buffer,
+    idx: Buffer,
+    blas: Blas,
+    tlas: Tlas,
+    out: Image,
+    pipe: Pipeline,
+}
+
+/// One triangle (0,0)-(2,0)-(0,2) at local z = `z`.
+fn triangle(z: f32) -> Vec<u8> {
+    bytes_f32(&[0.0, 0.0, z, 2.0, 0.0, z, 0.0, 2.0, z])
+}
+
+fn scene(g: &mut RtVk, z: f32) -> Scene {
+    let verts = g.create_buffer("verts", 36, BufferUsage::GEOMETRY);
+    let idx = g.create_buffer("idx", 12, BufferUsage::GEOMETRY);
+    g.write_buffer(verts, 0, &triangle(z));
+    g.write_buffer(idx, 0, &bytes_u32(&[0, 1, 2]));
+    let blas = g.create_blas(&BlasDesc { vertex_count: 3, index_count: 3, opaque: true, fast_build: true });
+    let tlas = g.create_tlas(4);
+    let out = g.create_image(&ImageDesc {
+        label: "out",
+        width: SIZE,
+        height: SIZE,
+        layers: 1,
+        format: Format::Rgba32Float,
+        usage: ImageUsage { sampled: false, storage: true, target: false },
+    });
+    let pipe = g.compute_pipeline("trace test", TRACE, "main");
+    Scene { verts, idx, blas, tlas, out, pipe }
+}
+
+fn trace(g: &mut RtVk, s: &Scene, instances: &[TlasInstance]) -> Vec<f32> {
+    let build = BlasBuild { blas: s.blas, vertices: s.verts, first_vertex: 0, vertex_stride: 12, indices: s.idx, first_index: 0 };
+    g.build_acceleration_structures(&[build], s.tlas, instances);
+    g.dispatch(s.pipe, &[Bind::new(0, 0, Res::Tlas(s.tlas)), Bind::new(0, 1, Res::StorageImage(s.out))], [1, 1, 1]);
+    floats(&g.read_image(s.out).expect("standalone read-back"))
+}
+
+/// Covers pixel centres with x + y < 8.5, at world z 2 + local z.
+const A: [f32; 12] = [4.25, 0.0, 0.0, 0.0, 0.0, 4.25, 0.0, 0.0, 0.0, 0.0, 1.0, 2.0];
+/// Covers the whole grid, at world z -3.
+const B: [f32; 12] = [100.0, 0.0, 0.0, -1.0, 0.0, 100.0, 0.0, -1.0, 0.0, 0.0, 1.0, -3.0];
+
+#[test]
+fn tlas_two_instances_masks() {
+    let Some(mut g) = gpu() else { return };
+    assert!(g.ray_tracing(), "device has no ray query");
+    let s = scene(&mut g, 0.0);
+    let inst = [
+        TlasInstance { blas: s.blas, transform: A, custom_index: 7, mask: 1 },
+        TlasInstance { blas: s.blas, transform: B, custom_index: 42, mask: 2 },
+    ];
+    let px = trace(&mut g, &s, &inst);
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let p = &px[((y * SIZE + x) * 4) as usize..][..4];
+            let in_a = (x + y + 1) as f32 + 0.0 < 8.5;
+            let (id, t) = if in_a { (7.0, 8.0) } else { (42.0, 13.0) };
+            assert_eq!(p[0], id, "pixel {x},{y}: {p:?}");
+            assert!((p[1] - t).abs() < 1e-4, "pixel {x},{y}: {p:?}");
+            assert_eq!(p[2], 42.0, "mask 2 at {x},{y}: {p:?}");
+            assert_eq!(p[3], -1.0, "mask 4 at {x},{y}: {p:?}");
+        }
+    }
+    assert_eq!(g.validation_errors(), 0);
+}
+
+#[test]
+fn blas_rebuilt_with_moved_vertices() {
+    let Some(mut g) = gpu() else { return };
+    let s = scene(&mut g, 0.0);
+    let inst = [TlasInstance { blas: s.blas, transform: A, custom_index: 5, mask: 0xff }];
+    let first = trace(&mut g, &s, &inst);
+    assert_eq!(first[0], 5.0);
+    assert!((first[1] - 8.0).abs() < 1e-4, "{:?}", &first[..4]);
+    // Second frame: the vertices move 3 down (world z -1).
+    g.write_buffer(s.verts, 0, &triangle(-3.0));
+    let second = trace(&mut g, &s, &inst);
+    assert_eq!(second[0], 5.0);
+    assert!((second[1] - 11.0).abs() < 1e-4, "{:?}", &second[..4]);
+    // A pixel outside the triangle misses in both.
+    let last = ((SIZE * SIZE - 1) * 4) as usize;
+    assert_eq!(second[last], -1.0);
+    // Destroy and rebuild a new one in the same backend (deferred frees).
+    g.destroy_blas(s.blas);
+    let blas2 = g.create_blas(&BlasDesc { vertex_count: 3, index_count: 3, opaque: true, fast_build: false });
+    let s2 = Scene { blas: blas2, ..s };
+    let third = trace(&mut g, &s2, &[TlasInstance { blas: blas2, transform: A, custom_index: 9, mask: 0xff }]);
+    assert_eq!(third[0], 9.0);
+    assert!((third[1] - 11.0).abs() < 1e-4);
+    assert_eq!(g.validation_errors(), 0);
+}
+
+const RASTER: &str = r#"
+struct D { color: vec4<f32>, z: vec4<f32> }
+@group(0) @binding(0) var<uniform> d: D;
+struct O { @location(0) c: vec4<f32>, @location(1) n: vec4<f32> }
+@vertex
+fn vs(@location(0) p: vec3<f32>) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(p.xy, d.z.x, 1.0);
+}
+@fragment
+fn fs() -> O {
+    return O(d.color, vec4<f32>(d.z.x, 0.5, 0.25, 1.0));
+}
+
+@group(0) @binding(1) var t1: texture_2d<f32>;
+@group(0) @binding(2) var dep: texture_depth_2d;
+@vertex
+fn vs_full(@builtin(vertex_index) v: u32) -> @builtin(position) vec4<f32> {
+    let x = f32((v << 1u) & 2u);
+    let y = f32(v & 2u);
+    return vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
+}
+@fragment
+fn fs_comp(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let p = vec2<i32>(pos.xy);
+    return vec4<f32>(textureLoad(t1, p, 0).x, textureLoad(dep, p, 0), 1.0, 0.0);
+}
+"#;
+
+#[test]
+fn raster_depth_greater_two_targets_then_rgb_only() {
+    let Some(mut g) = gpu() else { return };
+    let target = |g: &mut RtVk, label, format| {
+        g.create_image(&ImageDesc {
+            label,
+            width: SIZE,
+            height: SIZE,
+            layers: 1,
+            format,
+            usage: ImageUsage { sampled: true, storage: false, target: true },
+        })
+    };
+    let c0 = target(&mut g, "c0", Format::Rgba8Unorm);
+    let c1 = target(&mut g, "c1", Format::Rgba16Float);
+    let depth = target(&mut g, "depth", Format::Depth32Float);
+    let out = target(&mut g, "out", Format::Rgba8Unorm);
+
+    let pre = g.raster_pipeline(&RasterDesc {
+        label: "pre",
+        wgsl: RASTER,
+        vs: "vs",
+        fs: "fs",
+        vertex_stride: 12,
+        attributes: &[VertexAttr { location: 0, format: VertexFormat::Float32x3, offset: 0 }],
+        targets: &[
+            ColorTarget { format: Format::Rgba8Unorm, write_alpha: true },
+            ColorTarget { format: Format::Rgba16Float, write_alpha: true },
+        ],
+        depth: Some(DepthState { format: Format::Depth32Float, compare: Compare::Greater, write: true }),
+    });
+    let comp = g.raster_pipeline(&RasterDesc {
+        label: "comp",
+        wgsl: RASTER,
+        vs: "vs_full",
+        fs: "fs_comp",
+        vertex_stride: 0,
+        attributes: &[],
+        targets: &[ColorTarget { format: Format::Rgba8Unorm, write_alpha: false }],
+        depth: None,
+    });
+
+    // Full-screen triangle, then the left half (x < 0).
+    let verts = g.create_buffer("verts", 72, BufferUsage::VERTEX);
+    g.write_buffer(
+        verts,
+        0,
+        &bytes_f32(&[-1.0, -1.0, 0.0, 3.0, -1.0, 0.0, -1.0, 3.0, 0.0, 0.0, -3.0, 0.0, 0.0, 3.0, 0.0, -3.0, 0.0, 0.0]),
+    );
+    let idx = g.create_buffer("idx", 12, BufferUsage::INDEX);
+    g.write_buffer(idx, 0, &bytes_u32(&[0, 1, 2]));
+    let ubuf = g.create_buffer("draws", 768, BufferUsage::UNIFORM);
+    let draw = |color: [f32; 4], z: f32| {
+        let mut v = color.to_vec();
+        v.extend([z, 0.0, 0.0, 0.0]);
+        bytes_f32(&v)
+    };
+    g.write_buffer(ubuf, 0, &draw([0.0, 1.0, 0.0, 1.0], 0.2));
+    g.write_buffer(ubuf, 256, &draw([1.0, 0.0, 0.0, 1.0], 0.8));
+    g.write_buffer(ubuf, 512, &draw([0.0, 0.0, 1.0, 1.0], 0.4));
+    let u = |offset| [Bind::new(0, 0, Res::Uniform { buffer: ubuf, offset, size: 32 })];
+    let (u0, u1, u2) = (u(0), u(256), u(512));
+    g.render(
+        pre,
+        &[Attachment { image: c0, clear: Some([0.0; 4]) }, Attachment { image: c1, clear: Some([0.0; 4]) }],
+        Some(DepthAttachment { image: depth, clear: Some(0.0) }),
+        &[
+            Draw { binds: &u0, vertices: Some((verts, 0)), indices: None, count: 3 },
+            Draw { binds: &u1, vertices: Some((verts, 36)), indices: None, count: 3 },
+            Draw { binds: &u2, vertices: Some((verts, 0)), indices: Some((idx, 0)), count: 3 },
+        ],
+    );
+    let binds = [Bind::new(0, 1, Res::Texture(c1)), Bind::new(0, 2, Res::Texture(depth))];
+    g.render(comp, &[Attachment { image: out, clear: Some([0.0, 0.0, 0.0, 0.6]) }], None, &[Draw { binds: &binds, vertices: None, indices: None, count: 3 }]);
+
+    let c0_px = g.read_image(c0).unwrap();
+    let c1_px = g.read_image(c1).unwrap();
+    let d_px = floats(&g.read_image(depth).unwrap());
+    let out_px = g.read_image(out).unwrap();
+    for y in 0..SIZE as usize {
+        for x in 0..SIZE as usize {
+            let i = y * SIZE as usize + x;
+            let left = x < 4;
+            let at = format!("pixel {x},{y}");
+            assert_eq!(&c0_px[i * 4..][..4], if left { &[255, 0, 0, 255] } else { &[0, 0, 255, 255] }, "{at}");
+            let z = if left { 0.8 } else { 0.4 };
+            let h = |c: usize| f16_to_f32(u16::from_le_bytes([c1_px[i * 8 + c * 2], c1_px[i * 8 + c * 2 + 1]]));
+            assert!((h(0) - z).abs() < 1e-3 && h(1) == 0.5 && h(2) == 0.25 && h(3) == 1.0, "{at}");
+            assert!((d_px[i] - z).abs() < 1e-6, "{at}: depth {}", d_px[i]);
+            let zb = if left { 204 } else { 102 };
+            assert_eq!(&out_px[i * 4..][..4], &[zb, zb, 255, 153], "{at}");
+        }
+    }
+    assert_eq!(g.validation_errors(), 0);
+}
+
+const UNIFORM: &str = r#"
+struct U { v: vec4<f32>, x: vec4<u32> }
+@group(0) @binding(0) var<uniform> u: U;
+@group(0) @binding(1) var out_img: texture_storage_2d<rgba32float, write>;
+@compute @workgroup_size(1)
+fn main() {
+    textureStore(out_img, vec2<i32>(i32(u.x.x), 0), u.v);
+}
+"#;
+
+#[test]
+fn two_writes_between_dispatches() {
+    let Some(mut g) = gpu() else { return };
+    g.set_timers(true);
+    let pipe = g.compute_pipeline("uniform test", UNIFORM, "main");
+    let out = g.create_image(&ImageDesc {
+        label: "out",
+        width: 4,
+        height: 1,
+        layers: 1,
+        format: Format::Rgba32Float,
+        usage: ImageUsage { sampled: false, storage: true, target: false },
+    });
+    let ubuf = g.create_buffer("u", 512, BufferUsage::UNIFORM);
+    let value = |v: f32, x: u32| {
+        let mut b = bytes_f32(&[v, v + 1.0, v + 2.0, v + 3.0]);
+        b.extend(bytes_u32(&[x, 0, 0, 0]));
+        b
+    };
+    let binds = |offset| [Bind::new(0, 0, Res::Uniform { buffer: ubuf, offset, size: 32 }), Bind::new(0, 1, Res::StorageImage(out))];
+    g.timer("first");
+    g.write_buffer(ubuf, 0, &value(11.0, 0));
+    g.dispatch(pipe, &binds(0), [1, 1, 1]);
+    g.timer("second");
+    g.write_buffer(ubuf, 0, &value(22.0, 1));
+    g.dispatch(pipe, &binds(0), [1, 1, 1]);
+    g.write_buffer(ubuf, 256, &value(33.0, 2));
+    g.dispatch(pipe, &binds(256), [1, 1, 1]);
+    g.end_timer();
+    let px = floats(&g.read_image(out).unwrap());
+    assert_eq!(&px[0..4], &[11.0, 12.0, 13.0, 14.0]);
+    assert_eq!(&px[4..8], &[22.0, 23.0, 24.0, 25.0]);
+    assert_eq!(&px[8..12], &[33.0, 34.0, 35.0, 36.0]);
+    let times = g.take_times().expect("timers on");
+    let names: Vec<&str> = times.iter().map(|t| t.0).collect();
+    assert_eq!(names, ["first", "second"]);
+    assert_eq!(g.validation_errors(), 0);
+}
+
+const PBR: &str = include_str!("../../sor-native/src/backend/pbr.wgsl");
+const RT_COMMON: &str = include_str!("../../sor-native/src/backend/rt_common.wgsl");
+
+#[test]
+fn real_shaders_compile() {
+    let Some(mut g) = gpu() else { return };
+    let common = format!("{PBR}\n{RT_COMMON}\n");
+    g.compute_pipeline("rt trace", &format!("enable wgpu_ray_query;\n{common}{}", include_str!("../../sor-native/src/backend/rt_trace.wgsl")), "main");
+    g.compute_pipeline("rt temporal", &format!("{common}{}", include_str!("../../sor-native/src/backend/rt_temporal.wgsl")), "main");
+    g.compute_pipeline("rt atrous", &format!("{common}{}", include_str!("../../sor-native/src/backend/rt_atrous.wgsl")), "main");
+    g.compute_pipeline("rt resolve", &format!("{common}{}", include_str!("../../sor-native/src/backend/rt_resolve.wgsl")), "main");
+    let game = format!("{PBR}\n{}", include_str!("../../sor-native/src/backend/rt_game.wgsl"));
+    g.raster_pipeline(&RasterDesc {
+        label: "rt prepass",
+        wgsl: &game,
+        vs: "vs_pre",
+        fs: "fs_pre",
+        vertex_stride: 32,
+        attributes: &[
+            VertexAttr { location: 0, format: VertexFormat::Float32x3, offset: 0 },
+            VertexAttr { location: 1, format: VertexFormat::Float32x3, offset: 12 },
+            VertexAttr { location: 2, format: VertexFormat::Float32x2, offset: 24 },
+        ],
+        targets: &[
+            ColorTarget { format: Format::Rgba16Float, write_alpha: true },
+            ColorTarget { format: Format::Rgba8Unorm, write_alpha: true },
+        ],
+        depth: Some(DepthState { format: Format::Depth32Float, compare: Compare::Greater, write: true }),
+    });
+    g.raster_pipeline(&RasterDesc {
+        label: "rt composite",
+        wgsl: &game,
+        vs: "vs_full",
+        fs: "fs_comp",
+        vertex_stride: 0,
+        attributes: &[],
+        targets: &[ColorTarget { format: Format::Rgba16Float, write_alpha: false }],
+        depth: None,
+    });
+    assert_eq!(g.validation_errors(), 0);
+}
+
+
+const FILL: &str = r#"
+struct U { c: vec4<f32> }
+@group(0) @binding(0) var<uniform> u: U;
+@vertex
+fn vs_full(@builtin(vertex_index) v: u32) -> @builtin(position) vec4<f32> {
+    let x = f32((v << 1u) & 2u);
+    let y = f32(v & 2u);
+    return vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
+}
+@fragment
+fn fs() -> @location(0) vec4<f32> {
+    return u.c;
+}
+"#;
+
+/// Host mode: frames recorded into the host's command buffer, an imported
+/// target returned to its layout, the timeline signalled by the host.
+#[test]
+fn host_frames_with_imported_target() {
+    use rhi_vk::ash::vk;
+    use rhi_vk::cmd::{copy_image_to_buffer, transition, Use};
+    use rhi_vk::resource::{Buffer as VkBuffer, Image as VkImage, MemoryLocation};
+
+    let Some(mut g) = gpu() else { return };
+    let ctx = g.context().clone();
+    let host = VkImage::new(
+        &ctx,
+        SIZE,
+        SIZE,
+        vk::Format::R8G8B8A8_UNORM,
+        vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC,
+        1,
+        "host target",
+    )
+    .unwrap();
+    ctx.submit_now(|cb| transition(&ctx, cb, &host, Use::UNDEFINED, Use::SAMPLED)).unwrap();
+    let target = g.import_image(host.raw, host.view, Format::Rgba8Unorm, [SIZE, SIZE], vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+    let pipe = g.raster_pipeline(&RasterDesc {
+        label: "fill",
+        wgsl: FILL,
+        vs: "vs_full",
+        fs: "fs",
+        vertex_stride: 0,
+        attributes: &[],
+        targets: &[ColorTarget { format: Format::Rgba8Unorm, write_alpha: true }],
+        depth: None,
+    });
+    let ubuf = g.create_buffer("u", 16, BufferUsage::UNIFORM);
+
+    // SAFETY (test): a pool and command buffer of our own on the context's
+    // device, used from this thread only.
+    let pool = unsafe {
+        ctx.device.create_command_pool(
+            &vk::CommandPoolCreateInfo::default()
+                .queue_family_index(ctx.queue_family)
+                .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+            None,
+        )
+    }
+    .unwrap();
+    let cbs = unsafe {
+        ctx.device.allocate_command_buffers(
+            &vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(3),
+        )
+    }
+    .unwrap();
+    let mut last = (vk::Semaphore::null(), 0);
+    for (frame, &cb) in cbs.iter().enumerate() {
+        unsafe { ctx.device.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default()) }.unwrap();
+        g.begin(cb);
+        let v = frame as f32 / 4.0;
+        g.write_buffer(ubuf, 0, &bytes_f32(&[v, 0.5, 1.0 - v, 1.0]));
+        g.render(pipe, &[Attachment { image: target, clear: None }], None, &[Draw { binds: &[Bind::new(0, 0, uniform(ubuf, 16))], vertices: None, indices: None, count: 3 }]);
+        assert!(g.read_image(target).is_none(), "no read-back inside a host frame");
+        let (sem, value) = g.end();
+        unsafe { ctx.device.end_command_buffer(cb) }.unwrap();
+        let sig = [vk::SemaphoreSubmitInfo::default().semaphore(sem).value(value).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+        let cbi = [vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
+        let si = [vk::SubmitInfo2::default().command_buffer_infos(&cbi).signal_semaphore_infos(&sig)];
+        unsafe { ctx.device.queue_submit2(ctx.queue, &si, vk::Fence::null()) }.unwrap();
+        assert!(value > last.1);
+        last = (sem, value);
+    }
+    g.wait(last.1);
+
+    // The host finds its image in its own layout, with the last frame's colour.
+    let rb = VkBuffer::new(&ctx, (SIZE * SIZE * 4) as u64, vk::BufferUsageFlags::TRANSFER_DST, MemoryLocation::GpuToCpu, "rb").unwrap();
+    ctx.submit_now(|cb| {
+        transition(&ctx, cb, &host, Use::SAMPLED, Use::COPY_SRC);
+        copy_image_to_buffer(&ctx, cb, &host, &rb);
+    })
+    .unwrap();
+    let px = rb.read().unwrap();
+    assert_eq!(&px[..4], &[128, 128, 128, 255]);
+    g.release_image(target);
+    unsafe { ctx.device.destroy_command_pool(pool, None) };
+    assert_eq!(g.validation_errors(), 0);
+}
+
+#[test]
+fn backend_is_send() {
+    fn send<T: Send>() {}
+    send::<RtVk>();
+}

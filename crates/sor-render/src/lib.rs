@@ -41,10 +41,6 @@ mod post_color;
 mod post_edge;
 mod post_glow;
 mod native_scene;
-#[cfg(feature = "rt")]
-mod native_rt;
-#[cfg(not(feature = "rt"))]
-#[path = "native_rt_off.rs"]
 mod native_rt;
 pub use native_rt::{RT_LEVELS, RT_STYLES};
 mod native_ui;

@@ -14,10 +14,25 @@ publish = false
 [dependencies]
 gpu = { package = "sor-gpu", path = "../sor-gpu" }
 rhi-vk = { path = "../rhi-vk" }
-ash = { version = "0.38", optional = true }
+# Always on: the Ray Reconstruction API (`rr.rs`) takes raw Vulkan handles
+# in both builds, so callers compile with or without `dlss`.
+ash = "0.38"
+
+# The D3D12 side of Ray Reconstruction takes windows-crate interfaces (same
+# version as rhi-dx12, which already pulls it in on Windows); on, like ash,
+# so the stub API has the same signatures.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+] }
 
 [features]
 # NVIDIA DLSS (Super Resolution / DLAA) on our Vulkan backend. Building
 # needs the DLSS SDK (github.com/NVIDIA/DLSS, tag v310.9.1): set DLSS_SDK to
-# its folder. The game needs nvngx_dlss.dll next to the exe at run time.
-dlss = ["dep:ash"]
+# its folder. The game needs nvngx_dlss.dll (Super Resolution) and
+# nvngx_dlssd.dll (Ray Reconstruction) next to the exe at run time.
+dlss = []

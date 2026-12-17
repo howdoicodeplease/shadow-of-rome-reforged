@@ -7,18 +7,32 @@
 //! shadows, ambient occlusion, bounce light, reflections and PBR
 //! highlights into that frame buffer. The GS path and the native backends
 //! (Vulkan, D3D12) have finished their draws into it by then
-//! (`rhi_flush`), and everything here is ordinary wgpu work on the same
-//! device, so it runs the same on all of them.
+//! (`rhi_flush`). The tracer records Vulkan commands through
+//! `sor_native_rhi::rt_vk::RtVk` into the renderer's encoder
+//! (`record_vk`); Direct3D 12 (`rt_dx12`) joins when sor-gpu has its D3D12
+//! backend.
+//!
+//! With path tracing on, the frame is `render_pt`, then DLSS Ray
+//! Reconstruction (`sor_native_rhi::rt_rr`, when F1 > Display > Ray
+//! Reconstruction is on, the build has `dlss` and RR starts on this GPU),
+//! else the path tracer's own denoiser, then `composite_pt`.
 //!
 //! Setting: `Settings::ray_tracing` (0 off .. 4 ultra; F1 > Display), or
-//! `SOR_RT=off|shadows|medium|high|ultra` over it. Needs a device made
-//! with `sor_rt_token::FEATURES` (see [`request_features`]).
+//! `SOR_RT=off|shadows|medium|high|ultra` over it. Needs a Vulkan device
+//! with ray queries (rhi-vk turns them on when the GPU has them);
+//! `SOR_RT_DEVICE=0` keeps it off.
 
 use sor_native::items::{ModelSet, StageSet};
-use sor_native::rt::game::{GameRt, RtTarget};
+use sor_native::rt::game::RtTarget;
+use sor_native::rt::gpu::Format;
+use sor_native_rhi::rt_rr::PtDenoiser;
+use sor_native_rhi::rt_vk::RtVk;
 use sor_native::rt::RtQuality;
 
 use crate::{Batch, Command, Renderer};
+
+/// The frame buffers' format (`crate::TARGET_FORMAT`) as the tracer names it.
+const TARGET_FORMAT_RT: Format = Format::Rgba16Float;
 
 /// Ray tracing styles (`set_ray_tracing_style`): faithful keeps the game's
 /// look (only characters cast shadows, a brightness floor, subtle bounce
@@ -50,43 +64,45 @@ fn env_level() -> Option<u8> {
         .or_else(|| v.parse::<u8>().ok().map(|n| n.min(4)))
 }
 
-/// Lets wgpu's Direct3D 12 backend compile with DXC (shader model 6.5+,
-/// which ray queries need) by handing it the DXC that rhi-dx12 finds in the
-/// Windows SDK; wgpu alone only looks on the DLL path and otherwise falls
-/// back to FXC (shader model 5.1, no ray tracing). Call on the instance
-/// descriptor before creating the instance. `WGPU_DX12_COMPILER` (wgpu's
-/// own switch) or `SOR_DX12_WGPU_FXC=1` leave wgpu's choice.
-pub fn instance_options(desc: &mut wgpu::InstanceDescriptor) {
-    #[cfg(windows)]
-    {
-        if desc.backends.contains(wgpu::Backends::DX12) && std::env::var_os("WGPU_DX12_COMPILER").is_none() {
-            if let Some(path) = rhi_dx12::shader::dxc_for_wgpu() {
-                eprintln!("sor-render: Direct3D 12 shaders compile with DXC at {}", path.display());
-                desc.backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::DynamicDxc { dxc_path: path.display().to_string() };
-            }
-        }
-    }
-    #[cfg(not(windows))]
-    let _ = desc;
+/// The tracer and the backend it records with. RT records its own
+/// Vulkan commands (`sor_native_rhi::rt_vk`, through the
+/// `sor_native::rt::gpu::RtGpu` interface) inside the renderer's encoder,
+/// on the renderer's device.
+pub(crate) struct GameRt {
+    gpu: RtVk,
+    rt: sor_native::rt::game::GameRt,
+    /// The path tracer's denoiser choice: DLSS Ray Reconstruction (made on
+    /// the first path-traced frame that wants it; once it fails it stays
+    /// off, with the reason logged once) or the path tracer's own.
+    pt: PtDenoiser,
 }
 
-/// Adds what ray tracing needs to a device descriptor when the adapter
-/// can trace (`SOR_RT_DEVICE=0` leaves the device as before). Call before
-/// creating the renderer's device; without it the setting does nothing.
-pub fn request_features(adapter: &wgpu::Adapter, desc: &mut wgpu::DeviceDescriptor) {
-    if std::env::var("SOR_RT_DEVICE").is_ok_and(|v| v == "0") || !sor_rt_token::supported(adapter) {
-        return;
+impl std::ops::Deref for GameRt {
+    type Target = sor_native::rt::game::GameRt;
+    fn deref(&self) -> &Self::Target {
+        &self.rt
     }
-    desc.required_features |= sor_rt_token::FEATURES;
-    desc.required_limits = sor_rt_token::limits(adapter, desc.required_limits.clone());
-    desc.experimental_features = sor_rt_token::experimental();
-    // GPU time per ray tracing phase in the stats line.
-    let times = wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
-    if std::env::var("SOR_RT_GPU_TIMES").is_ok_and(|v| v == "1")
-        && adapter.features().contains(times)
-    {
-        desc.required_features |= times;
+}
+
+impl std::ops::DerefMut for GameRt {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.rt
     }
+}
+
+impl Drop for GameRt {
+    fn drop(&mut self) {
+        self.pt.destroy(&mut self.gpu);
+        self.rt.destroy(&mut self.gpu);
+    }
+}
+
+/// The Vulkan context ray tracing runs on, when the device can trace.
+fn rt_context(device: &gpu::Device) -> Option<std::sync::Arc<rhi_vk::Context>> {
+    if std::env::var("SOR_RT_DEVICE").is_ok_and(|v| v == "0") {
+        return None;
+    }
+    device.raw_vk().filter(|c| c.info.ray_query).cloned()
 }
 
 /// This frame's collected items and where they were drawn.
@@ -94,6 +110,10 @@ pub fn request_features(adapter: &wgpu::Adapter, desc: &mut wgpu::DeviceDescript
 pub(crate) struct RtFrame {
     /// (frame buffer key, depth key, item) in draw order.
     items: Vec<(u32, u32, Collected)>,
+    /// Path-traced lighting is on (`set_path_tracing`).
+    path_tracing: bool,
+    /// DLSS Ray Reconstruction is wanted as the path tracer's denoiser.
+    ray_reconstruction: bool,
 }
 
 enum Collected {
@@ -104,7 +124,7 @@ enum Collected {
 impl Renderer {
     /// Whether this device can ray trace.
     pub fn ray_tracing_supported(&self) -> bool {
-        GameRt::supported(&self.device)
+        rt_context(&self.device).is_some()
     }
 
     /// Ray tracing preset: 0 off, 1 shadows, 2 medium, 3 high, 4 ultra.
@@ -119,24 +139,49 @@ impl Renderer {
         self.rt_apply();
     }
 
+    /// Path-traced lighting on or off (F1 > Display > Path tracing), and
+    /// whether DLSS Ray Reconstruction may denoise it. `SOR_RT_PT=1|0`
+    /// overrides the first. Off (the default) keeps the hybrid ray tracing
+    /// or, with Ray tracing off, the original lighting.
+    pub fn set_path_tracing(&mut self, on: bool, ray_reconstruction: bool) {
+        self.scene.rt_frame.path_tracing = on;
+        self.scene.rt_frame.ray_reconstruction = ray_reconstruction;
+        self.rt_apply();
+    }
+
     /// Makes the tracer (when the device can) and gives it the preset.
     pub(crate) fn rt_apply(&mut self) {
         let level = env_level().unwrap_or(self.settings.ray_tracing);
+        let pt = match std::env::var("SOR_RT_PT").as_deref() {
+            Ok("1") | Ok("on") => true,
+            Ok("0") | Ok("off") => false,
+            _ => self.scene.rt_frame.path_tracing,
+        };
+        if self.scene.rt.is_none() && level == 0 && !pt {
+            // Nothing asked for: no device work at all (original look).
+            return;
+        }
         if self.scene.rt.is_none() {
-            if !GameRt::supported(&self.device) {
-                if level > 0 {
+            let Some(ctx) = rt_context(&self.device) else {
+                if level > 0 || pt {
                     eprintln!(
-                        "sor-render: ray tracing is set to {} but this device was made without ray queries (GPU, driver or, on Direct3D 12, no DXC); it stays off",
-                        RT_LEVELS[level.min(4) as usize]
+                        "sor-render: ray tracing is set to {} (path tracing {}) but this device can't trace (needs Vulkan with ray queries; Direct3D 12 tracing comes with its sor-gpu backend); it stays off",
+                        RT_LEVELS[level.min(4) as usize],
+                        if pt { "on" } else { "off" }
                     );
                 }
                 return;
-            }
-            self.scene.rt = Some(Box::new(GameRt::new(
-                &self.device,
-                &self.queue,
-                crate::TARGET_FORMAT,
-            )));
+            };
+            let mut gpu = match RtVk::new(ctx) {
+                Ok(g) => g,
+                Err(e) => {
+                    eprintln!("sor-render: ray tracing could not start: {e}");
+                    return;
+                }
+            };
+            gpu.set_timers(std::env::var("SOR_RT_GPU_TIMES").is_ok_and(|v| v == "1"));
+            let rt = sor_native::rt::game::GameRt::new(&mut gpu, TARGET_FORMAT_RT);
+            self.scene.rt = Some(Box::new(GameRt { gpu, rt, pt: PtDenoiser::new() }));
         }
         let full = match std::env::var("SOR_RT_STYLE").as_deref() {
             Ok("full") => true,
@@ -146,8 +191,9 @@ impl Renderer {
         let rt = self.scene.rt.as_mut().expect("made above");
         rt.set_full(full);
         rt.set_quality(quality(level));
+        rt.set_path_tracing(pt);
         if !rt.enabled() {
-            self.scene.rt_frame = RtFrame::default();
+            self.scene.rt_frame.items.clear();
         }
     }
 
@@ -248,8 +294,12 @@ impl Renderer {
 
     /// Traces this frame's collected items and composites the result into
     /// the frame buffer most of them were drawn to.
-    pub(crate) fn rt_run(&mut self, enc: &mut wgpu::CommandEncoder, b: &mut Batch) {
+    pub(crate) fn rt_run(&mut self, enc: &mut gpu::CommandEncoder, b: &mut Batch) {
         let frame = std::mem::take(&mut self.scene.rt_frame);
+        // The settings stay; only the items are per frame.
+        self.scene.rt_frame.path_tracing = frame.path_tracing;
+        self.scene.rt_frame.ray_reconstruction = frame.ray_reconstruction;
+        let want_rr = frame.ray_reconstruction;
         if frame.items.is_empty() || !self.rt_enabled() {
             return;
         }
@@ -282,28 +332,34 @@ impl Renderer {
         }
         let t = &self.targets[&key];
         let d = &self.depths[&zkey];
-        let target = RtTarget {
-            color: &t.tex,
-            depth: &d._tex,
-            gs_size: [t.width as f32, t.height as f32],
-            zpsm: d.psm,
-        };
-        if rt.render(enc, &target) {
+        let (color, color_view, size) = (t.tex.raw_vk(), t.view.raw_vk(), [t.width, t.height]);
+        let (depth, depth_view, dsize) = (d._tex.raw_vk(), d.view.raw_vk(), [d.width, d.height]);
+        let gs_size = [t.width as f32, t.height as f32];
+        let zpsm = d.psm;
+        let host = &mut **self.scene.rt.as_mut().expect("enabled");
+        let mut ran = false;
+        let mut signal = None;
+        enc.record_vk(|_, cb| {
+            let gpu = &mut host.gpu;
+            gpu.begin(cb);
+            // sor-gpu keeps every image in GENERAL.
+            let c = gpu.import_image(color, color_view, TARGET_FORMAT_RT, size, rhi_vk::ash::vk::ImageLayout::GENERAL);
+            let z = gpu.import_image(depth, depth_view, Format::Depth32Float, dsize, rhi_vk::ash::vk::ImageLayout::GENERAL);
+            let target = RtTarget { color: c, depth: z, gs_size, zpsm };
+            ran = if host.rt.path_tracing() {
+                host.pt.render(gpu, &mut host.rt, &target, want_rr)
+            } else {
+                host.rt.render(gpu, &target)
+            };
+            gpu.release_image(c);
+            gpu.release_image(z);
+            signal = Some(gpu.end());
+        });
+        if let Some((sem, value)) = signal {
+            enc.signal_vk(sem, value);
+        }
+        if ran {
             self.work[0] += 1;
-            // Submit here so the GPU timestamps can be read back.
-            if std::env::var("SOR_RT_GPU_TIMES").is_ok_and(|v| v == "1") {
-                let done =
-                    std::mem::replace(enc, self.device.create_command_encoder(&Default::default()));
-                let mut cbs = std::mem::take(&mut self.scene.queued);
-                cbs.push(done.finish());
-                let index = self.queue.submit(cbs);
-                if let (Some(r), Some(i)) = (self.scene.rhi.as_mut(), index.as_ref()) {
-                    r.submitted(i);
-                }
-                if let Some(rt) = self.scene.rt.as_mut() {
-                    rt.submitted();
-                }
-            }
         }
         let rt = self.scene.rt.as_mut().expect("enabled");
         if std::env::var_os("SOR_RENDER_STATS").is_some() && self.frame % 60 == 0 {
@@ -320,7 +376,10 @@ impl Renderer {
                 s.materials,
                 s.cpu_ms
             );
-            if let Some(t) = rt.gpu_times() {
+            if rt.path_tracing() {
+                eprintln!("path tracing denoiser: {}", if rt.pt.active() { "DLSS Ray Reconstruction" } else { "own" });
+            }
+            if let Some(t) = { let GameRt { gpu, rt, .. } = &mut **rt; rt.gpu_times(gpu) } {
                 let parts: Vec<String> = sor_native::rt::game::PHASES
                     .iter()
                     .zip(t)

@@ -333,6 +333,13 @@ pub struct Display {
     /// game's lighting look), true full (levels and props cast shadows, no
     /// brightness floor, stronger bounce light).
     pub rt_full: bool,
+    /// Path-traced lighting (`path_tracing`): replaces the game's lighting
+    /// with ReSTIR direct + bounce light. Off = the hybrid ray tracing above
+    /// (or the original look with Ray tracing off).
+    pub path_tracing: bool,
+    /// DLSS Ray Reconstruction as the path tracer's denoiser
+    /// (`ray_reconstruction`), when the GPU and build have it; else our own.
+    pub ray_reconstruction: bool,
     /// Anti-aliasing on the 3D (`anti_aliasing`): off, TAA, or DLSS
     /// (DLAA, at the screen's resolution) where the build and GPU have it.
     pub anti_aliasing: sor_render::AntiAliasing,
@@ -564,6 +571,8 @@ impl Display {
             inbetween: true,
             ray_tracing: 0,
             rt_full: false,
+            path_tracing: false,
+            ray_reconstruction: true,
             anti_aliasing: sor_render::AntiAliasing::Off,
             upscaling: sor_render::UpscaleQuality::Quality,
             parallax: 0,
@@ -723,6 +732,16 @@ impl Display {
                     "faithful" => self.rt_full = false,
                     "full" => self.rt_full = true,
                     v => eprintln!("display.ini: unknown ray_tracing_style {v}"),
+                },
+                "path_tracing" => match v.trim().to_ascii_lowercase().as_str() {
+                    "on" => self.path_tracing = true,
+                    "off" => self.path_tracing = false,
+                    v => eprintln!("display.ini: unknown path_tracing {v}"),
+                },
+                "ray_reconstruction" => match v.trim().to_ascii_lowercase().as_str() {
+                    "on" => self.ray_reconstruction = true,
+                    "off" => self.ray_reconstruction = false,
+                    v => eprintln!("display.ini: unknown ray_reconstruction {v}"),
                 },
                 "anti_aliasing" => match sor_render::AntiAliasing::parse(v) {
                     Some(m) => self.anti_aliasing = m,
@@ -898,6 +917,11 @@ impl Display {
              # ray tracing style: faithful (keeps the game's look) or full (levels and props cast\n\
              # shadows, no brightness floor, stronger bounce light; can get dark indoors)\n\
              ray_tracing_style = {}\n\
+             # path-traced lighting (needs a GPU with ray tracing): on replaces the game's lighting\n\
+             # with traced sun, torch and bounce light; off keeps the original lighting\n\
+             path_tracing = {}\n\
+             # DLSS Ray Reconstruction cleans up path tracing (NVIDIA RTX, build with DLSS): on or off\n\
+             ray_reconstruction = {}\n\
              # anti-aliasing on the 3D (the HUD and text stay sharp): off, taa, dlss or fsr\n\
              # (dlss: NVIDIA, needs a build with DLSS, an RTX GPU and Vulkan, otherwise fsr)\n\
              anti_aliasing = {}\n\
@@ -977,6 +1001,8 @@ impl Display {
             if self.inbetween { "on" } else { "off" },
             sor_render::RT_LEVELS[self.ray_tracing.min(4) as usize],
             sor_render::RT_STYLES[self.rt_full as usize],
+            if self.path_tracing { "on" } else { "off" },
+            if self.ray_reconstruction { "on" } else { "off" },
             self.anti_aliasing.name(),
             self.upscaling.name(),
             sor_render::PARALLAX_LEVELS[self.parallax.min(3) as usize],
@@ -1213,6 +1239,8 @@ mod tests {
             inbetween: true,
             ray_tracing: 0,
             rt_full: false,
+            path_tracing: false,
+            ray_reconstruction: true,
             anti_aliasing: sor_render::AntiAliasing::Off,
             upscaling: sor_render::UpscaleQuality::Quality,
             parallax: 0,

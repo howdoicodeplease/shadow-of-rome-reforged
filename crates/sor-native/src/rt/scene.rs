@@ -7,8 +7,7 @@
 //!   an area load;
 //! - **dynamic** meshes (skinned characters, anything animated per vertex)
 //!   are handed over every frame already in their posed shape, and their
-//!   BLAS is rebuilt every frame (fast-build). wgpu cannot refit a BLAS yet,
-//!   and at PS2 triangle counts (a character is a few thousand triangles) a
+//!   BLAS is rebuilt every frame (fast-build). At PS2 triangle counts (a character is a few thousand triangles) a
 //!   full rebuild costs less than the bookkeeping to avoid it.
 //!
 //! The TLAS is rebuilt every frame from this frame's instances.
@@ -17,6 +16,7 @@ use std::collections::HashMap;
 
 use bytemuck::{Pod, Zeroable};
 
+use super::gpu::{Bind, Blas, BlasBuild, BlasDesc, Buffer, BufferUsage, Format, Image, ImageDesc, ImageUsage, Res, RtGpu, Sampler, Tlas, TlasInstance};
 use crate::pbr::{GpuPbrMaterial, PbrId, PbrMaterial};
 
 /// Instance mask bit: casts shadows and occludes ambient light. Leave it
@@ -106,15 +106,16 @@ struct GpuInstance {
 struct Pool {
     verts: Vec<RtVertex>,
     indices: Vec<u32>,
-    vbuf: wgpu::Buffer,
-    ibuf: wgpu::Buffer,
+    vbuf: Option<Buffer>,
+    ibuf: Option<Buffer>,
     /// How much of the CPU copy the GPU buffers already hold.
     uploaded: (usize, usize),
+    label: &'static str,
 }
 
 impl Pool {
-    fn new(device: &wgpu::Device, label: &str) -> Self {
-        Pool { verts: Vec::new(), indices: Vec::new(), vbuf: vertex_buffer(device, label, 1024), ibuf: index_buffer(device, label, 4096), uploaded: (0, 0) }
+    fn new(label: &'static str) -> Self {
+        Pool { verts: Vec::new(), indices: Vec::new(), vbuf: None, ibuf: None, uploaded: (0, 0), label }
     }
 
     fn push(&mut self, mesh: &RtMesh) -> (u32, u32) {
@@ -130,49 +131,44 @@ impl Pool {
         self.uploaded = (0, 0);
     }
 
+    fn buffers(&self) -> (Buffer, Buffer) {
+        (self.vbuf.expect("pool uploaded"), self.ibuf.expect("pool uploaded"))
+    }
+
     /// Brings the GPU buffers up to date with the CPU copy.
-    fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, label: &str) {
-        let vcap = (self.vbuf.size() / VERTEX_STRIDE) as usize;
-        if self.verts.len() > vcap {
-            self.vbuf = vertex_buffer(device, label, self.verts.len().next_power_of_two());
+    fn upload(&mut self, gpu: &mut dyn RtGpu) {
+        let need_v = self.verts.len().max(1) as u64 * VERTEX_STRIDE;
+        if self.vbuf.is_none_or(|b| gpu.buffer_size(b) < need_v) {
+            if let Some(old) = self.vbuf.take() {
+                gpu.destroy_buffer(old);
+            }
+            let size = (self.verts.len().max(1024).next_power_of_two()) as u64 * VERTEX_STRIDE;
+            self.vbuf = Some(gpu.create_buffer(self.label, size, BufferUsage::GEOMETRY));
             self.uploaded.0 = 0;
         }
-        let icap = (self.ibuf.size() / 4) as usize;
-        if self.indices.len() > icap {
-            self.ibuf = index_buffer(device, label, self.indices.len().next_power_of_two());
+        let need_i = self.indices.len().max(1) as u64 * 4;
+        if self.ibuf.is_none_or(|b| gpu.buffer_size(b) < need_i) {
+            if let Some(old) = self.ibuf.take() {
+                gpu.destroy_buffer(old);
+            }
+            let size = (self.indices.len().max(4096).next_power_of_two()) as u64 * 4;
+            self.ibuf = Some(gpu.create_buffer(self.label, size, BufferUsage::GEOMETRY));
             self.uploaded.1 = 0;
         }
+        let (vbuf, ibuf) = self.buffers();
         if self.verts.len() > self.uploaded.0 {
-            queue.write_buffer(&self.vbuf, self.uploaded.0 as u64 * VERTEX_STRIDE, bytemuck::cast_slice(&self.verts[self.uploaded.0..]));
+            gpu.write_buffer(vbuf, self.uploaded.0 as u64 * VERTEX_STRIDE, bytemuck::cast_slice(&self.verts[self.uploaded.0..]));
         }
         if self.indices.len() > self.uploaded.1 {
-            queue.write_buffer(&self.ibuf, self.uploaded.1 as u64 * 4, bytemuck::cast_slice(&self.indices[self.uploaded.1..]));
+            gpu.write_buffer(ibuf, self.uploaded.1 as u64 * 4, bytemuck::cast_slice(&self.indices[self.uploaded.1..]));
         }
         self.uploaded = (self.verts.len(), self.indices.len());
     }
 }
 
-fn vertex_buffer(device: &wgpu::Device, label: &str, vertices: usize) -> wgpu::Buffer {
-    device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some(label),
-        size: vertices.max(1) as u64 * VERTEX_STRIDE,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::BLAS_INPUT | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    })
-}
-
-fn index_buffer(device: &wgpu::Device, label: &str, indices: usize) -> wgpu::Buffer {
-    device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some(label),
-        size: indices.max(1) as u64 * 4,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::BLAS_INPUT | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    })
-}
-
 struct MeshEntry {
-    blas: wgpu::Blas,
-    size: wgpu::BlasTriangleGeometrySizeDescriptor,
+    blas: Option<Blas>,
+    desc: BlasDesc,
     first_vertex: u32,
     first_index: u32,
     dynamic: bool,
@@ -194,52 +190,31 @@ pub struct SceneStats {
     pub blas_builds: u32,
 }
 
+/// The scene's GPU objects for this frame's trace (group 1 of
+/// `rt_trace.wgsl`): see [`RtScene::binds`].
 pub struct RtScene {
-    device: wgpu::Device,
-    queue: wgpu::Queue,
     statics: Pool,
     dynamics: Pool,
     meshes: HashMap<u64, MeshEntry>,
+    /// BLASes to free at the next build (meshes dropped since).
+    dead: Vec<Blas>,
     instances: Vec<RtInstance>,
-    tlas: wgpu::Tlas,
+    tlas: Option<Tlas>,
     tlas_capacity: u32,
-    instance_buf: wgpu::Buffer,
+    instance_buf: Option<Buffer>,
     materials: Vec<GpuPbrMaterial>,
     materials_dirty: bool,
-    material_buf: wgpu::Buffer,
-    albedo: wgpu::Texture,
-    albedo_view: wgpu::TextureView,
+    material_buf: Option<Buffer>,
+    albedo: Option<Image>,
     albedo_layers: u32,
     /// CPU copies of the layers, so the array can grow.
     albedo_data: Vec<Vec<u8>>,
-    albedo_sampler: wgpu::Sampler,
+    /// Layers to upload at the next build.
+    albedo_dirty: Vec<u32>,
+    albedo_rebuild: bool,
+    albedo_sampler: Option<Sampler>,
     frame: u64,
     stats: SceneStats,
-}
-
-fn make_tlas(device: &wgpu::Device, capacity: u32) -> wgpu::Tlas {
-    device.create_tlas(&wgpu::CreateTlasDescriptor {
-        label: Some("rt tlas"),
-        max_instances: capacity,
-        flags: wgpu::AccelerationStructureFlags::PREFER_FAST_BUILD,
-        update_mode: wgpu::AccelerationStructureUpdateMode::Build,
-    })
-}
-
-fn make_albedo(device: &wgpu::Device, layers: u32) -> (wgpu::Texture, wgpu::TextureView) {
-    let tex = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("rt albedo layers"),
-        size: wgpu::Extent3d { width: ALBEDO_SIZE, height: ALBEDO_SIZE, depth_or_array_layers: layers },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-        texture_binding_view_dimension: None,
-    });
-    let view = tex.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
-    (tex, view)
 }
 
 /// Resamples an image to one albedo layer (box filter down, nearest up).
@@ -269,38 +244,33 @@ fn to_layer(img: &AlbedoImage) -> Vec<u8> {
     out
 }
 
+impl Default for RtScene {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl RtScene {
-    /// The device must have been created with `sor_rt_token::FEATURES`.
-    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
-        let (albedo, albedo_view) = make_albedo(device, 16);
-        let storage = |label, size| {
-            device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false })
-        };
+    /// GPU objects are made at the first [`build`](Self::build).
+    pub fn new() -> Self {
         let mut scene = RtScene {
-            device: device.clone(),
-            queue: queue.clone(),
-            statics: Pool::new(device, "rt static"),
-            dynamics: Pool::new(device, "rt dynamic"),
+            statics: Pool::new("rt static"),
+            dynamics: Pool::new("rt dynamic"),
             meshes: HashMap::new(),
+            dead: Vec::new(),
             instances: Vec::new(),
-            tlas: make_tlas(device, 256),
-            tlas_capacity: 256,
-            instance_buf: storage("rt instances", 256 * 16),
+            tlas: None,
+            tlas_capacity: 0,
+            instance_buf: None,
             materials: Vec::new(),
             materials_dirty: true,
-            material_buf: storage("rt materials", 64 * 80),
-            albedo,
-            albedo_view,
+            material_buf: None,
+            albedo: None,
             albedo_layers: 16,
             albedo_data: Vec::new(),
-            albedo_sampler: device.create_sampler(&wgpu::SamplerDescriptor {
-                label: Some("rt albedo"),
-                address_mode_u: wgpu::AddressMode::Repeat,
-                address_mode_v: wgpu::AddressMode::Repeat,
-                mag_filter: wgpu::FilterMode::Linear,
-                min_filter: wgpu::FilterMode::Linear,
-                ..Default::default()
-            }),
+            albedo_dirty: Vec::new(),
+            albedo_rebuild: true,
+            albedo_sampler: None,
             frame: 0,
             stats: SceneStats::default(),
         };
@@ -308,14 +278,11 @@ impl RtScene {
         scene
     }
 
-    /// Whether the device can trace at all.
-    pub fn supported(device: &wgpu::Device) -> bool {
-        device.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
-    }
-
     /// Drops everything (area load).
     pub fn clear(&mut self) {
-        self.meshes.clear();
+        for (_, m) in self.meshes.drain() {
+            self.dead.extend(m.blas);
+        }
         self.statics.reset();
         self.dynamics.reset();
         self.instances.clear();
@@ -325,23 +292,8 @@ impl RtScene {
         self.meshes.contains_key(&key)
     }
 
-    fn make_blas(&self, mesh: &RtMesh, dynamic: bool) -> (wgpu::Blas, wgpu::BlasTriangleGeometrySizeDescriptor) {
-        let size = wgpu::BlasTriangleGeometrySizeDescriptor {
-            vertex_format: wgpu::VertexFormat::Float32x3,
-            vertex_count: mesh.vertices.len() as u32,
-            index_format: Some(wgpu::IndexFormat::Uint32),
-            index_count: Some(mesh.indices.len() as u32),
-            flags: if mesh.opaque { wgpu::AccelerationStructureGeometryFlags::OPAQUE } else { wgpu::AccelerationStructureGeometryFlags::empty() },
-        };
-        let blas = self.device.create_blas(
-            &wgpu::CreateBlasDescriptor {
-                label: Some(if dynamic { "rt dynamic blas" } else { "rt static blas" }),
-                flags: if dynamic { wgpu::AccelerationStructureFlags::PREFER_FAST_BUILD } else { wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE },
-                update_mode: wgpu::AccelerationStructureUpdateMode::Build,
-            },
-            wgpu::BlasGeometrySizeDescriptors::Triangles { descriptors: vec![size.clone()] },
-        );
-        (blas, size)
+    fn desc(mesh: &RtMesh, dynamic: bool) -> BlasDesc {
+        BlasDesc { vertex_count: mesh.vertices.len() as u32, index_count: mesh.indices.len() as u32, opaque: mesh.opaque, fast_build: dynamic }
     }
 
     /// Adds level geometry under `key`. A key that already exists is kept
@@ -351,9 +303,9 @@ impl RtScene {
         if mesh.indices.len() < 3 || self.meshes.contains_key(&key) {
             return;
         }
-        let (blas, size) = self.make_blas(mesh, false);
+        let desc = Self::desc(mesh, false);
         let (first_vertex, first_index) = self.statics.push(mesh);
-        self.meshes.insert(key, MeshEntry { blas, size, first_vertex, first_index, dynamic: false, dirty: true, frame: self.frame });
+        self.meshes.insert(key, MeshEntry { blas: None, desc, first_vertex, first_index, dynamic: false, dirty: true, frame: self.frame });
     }
 
     /// Hands over this frame's shape of an animated mesh, vertices in world
@@ -365,21 +317,20 @@ impl RtScene {
             return;
         }
         let (first_vertex, first_index) = self.dynamics.push(mesh);
-        let reuse = self.meshes.get(&key).is_some_and(|m| {
-            m.dynamic
-                && m.size.vertex_count == mesh.vertices.len() as u32
-                && m.size.index_count == Some(mesh.indices.len() as u32)
-                && m.size.flags.contains(wgpu::AccelerationStructureGeometryFlags::OPAQUE) == mesh.opaque
-        });
-        if reuse {
-            let m = self.meshes.get_mut(&key).expect("checked");
-            m.first_vertex = first_vertex;
-            m.first_index = first_index;
-            m.dirty = true;
-            m.frame = self.frame;
-        } else {
-            let (blas, size) = self.make_blas(mesh, true);
-            self.meshes.insert(key, MeshEntry { blas, size, first_vertex, first_index, dynamic: true, dirty: true, frame: self.frame });
+        let desc = Self::desc(mesh, true);
+        let frame = self.frame;
+        match self.meshes.get_mut(&key) {
+            Some(m) if m.dynamic && m.desc == desc => {
+                m.first_vertex = first_vertex;
+                m.first_index = first_index;
+                m.dirty = true;
+                m.frame = frame;
+            }
+            _ => {
+                if let Some(old) = self.meshes.insert(key, MeshEntry { blas: None, desc, first_vertex, first_index, dynamic: true, dirty: true, frame }) {
+                    self.dead.extend(old.blas);
+                }
+            }
         }
     }
 
@@ -410,14 +361,9 @@ impl RtScene {
             if layer >= self.albedo_layers {
                 // Grow the array and put every layer back.
                 self.albedo_layers = (layer + 1).next_power_of_two();
-                let (tex, view) = make_albedo(&self.device, self.albedo_layers);
-                self.albedo = tex;
-                self.albedo_view = view;
-                for l in 0..self.albedo_data.len() as u32 {
-                    self.write_layer(l);
-                }
+                self.albedo_rebuild = true;
             } else {
-                self.write_layer(layer);
+                self.albedo_dirty.push(layer);
             }
             gpu.albedo = layer as i32;
         } else if layer >= 0 {
@@ -427,107 +373,131 @@ impl RtScene {
         self.materials_dirty = true;
     }
 
-    fn write_layer(&self, layer: u32) {
-        self.queue.write_texture(
-            wgpu::TexelCopyTextureInfo { texture: &self.albedo, mip_level: 0, origin: wgpu::Origin3d { x: 0, y: 0, z: layer }, aspect: wgpu::TextureAspect::All },
-            &self.albedo_data[layer as usize],
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(ALBEDO_SIZE * 4), rows_per_image: Some(ALBEDO_SIZE) },
-            wgpu::Extent3d { width: ALBEDO_SIZE, height: ALBEDO_SIZE, depth_or_array_layers: 1 },
-        );
+    fn upload_albedo(&mut self, gpu: &mut dyn RtGpu) {
+        if self.albedo_rebuild {
+            if let Some(old) = self.albedo.take() {
+                gpu.destroy_image(old);
+            }
+            self.albedo = Some(gpu.create_image(&ImageDesc {
+                label: "rt albedo layers",
+                width: ALBEDO_SIZE,
+                height: ALBEDO_SIZE,
+                layers: self.albedo_layers,
+                format: Format::Rgba8Unorm,
+                usage: ImageUsage { sampled: true, ..Default::default() },
+            }));
+            self.albedo_dirty = (0..self.albedo_data.len() as u32).collect();
+            self.albedo_rebuild = false;
+        }
+        let img = self.albedo.expect("made above");
+        self.albedo_dirty.sort_unstable();
+        self.albedo_dirty.dedup();
+        for l in self.albedo_dirty.drain(..) {
+            gpu.write_image(img, l, &self.albedo_data[l as usize]);
+        }
     }
 
     /// Uploads what changed, builds the BLASes that need it and the TLAS,
     /// and ends the frame's instance list. Call once per frame, before any
-    /// [`RtView::render`](super::RtView::render) in the same encoder.
-    pub fn build(&mut self, encoder: &mut wgpu::CommandEncoder) {
+    /// [`RtView::render`](super::RtView::render) recorded after it.
+    pub fn build(&mut self, gpu: &mut dyn RtGpu) {
         // Dynamic meshes not submitted this frame are gone.
         let frame = self.frame;
-        self.meshes.retain(|_, m| !m.dynamic || m.frame == frame);
-
-        self.statics.upload(&self.device, &self.queue, "rt static");
-        self.dynamics.upload(&self.device, &self.queue, "rt dynamic");
-
-        if self.materials_dirty {
-            let bytes: &[u8] = bytemuck::cast_slice(&self.materials);
-            if bytes.len() as u64 > self.material_buf.size() {
-                self.material_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("rt materials"),
-                    size: (bytes.len() as u64).next_power_of_two(),
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
+        let mut dead = std::mem::take(&mut self.dead);
+        self.meshes.retain(|_, m| {
+            let keep = !m.dynamic || m.frame == frame;
+            if !keep {
+                dead.extend(m.blas.take());
             }
-            self.queue.write_buffer(&self.material_buf, 0, bytes);
+            keep
+        });
+        for b in dead {
+            gpu.destroy_blas(b);
+        }
+        if self.albedo_sampler.is_none() {
+            self.albedo_sampler = Some(gpu.create_sampler(true, true));
+        }
+        self.upload_albedo(gpu);
+
+        self.statics.upload(gpu);
+        self.dynamics.upload(gpu);
+
+        if self.materials_dirty || self.material_buf.is_none() {
+            let bytes: &[u8] = bytemuck::cast_slice(&self.materials);
+            if self.material_buf.is_none_or(|b| gpu.buffer_size(b) < bytes.len() as u64) {
+                if let Some(old) = self.material_buf.take() {
+                    gpu.destroy_buffer(old);
+                }
+                self.material_buf = Some(gpu.create_buffer("rt materials", (bytes.len() as u64).next_power_of_two().max(64 * 80), BufferUsage::STORAGE));
+            }
+            gpu.write_buffer(self.material_buf.expect("made"), 0, bytes);
             self.materials_dirty = false;
         }
 
         // Instances whose mesh is missing are skipped.
         let placed: Vec<RtInstance> = self.instances.drain(..).filter(|i| self.meshes.contains_key(&i.mesh)).collect();
-        if placed.len() as u32 > self.tlas_capacity {
-            self.tlas_capacity = (placed.len() as u32).next_power_of_two();
-            self.tlas = make_tlas(&self.device, self.tlas_capacity);
+        if self.tlas.is_none() || placed.len() as u32 > self.tlas_capacity {
+            if let Some(old) = self.tlas.take() {
+                gpu.destroy_tlas(old);
+            }
+            self.tlas_capacity = (placed.len() as u32).next_power_of_two().max(256);
+            self.tlas = Some(gpu.create_tlas(self.tlas_capacity));
         }
+
+        // BLASes: make missing ones, build the dirty ones.
+        let (sv, si) = self.statics.buffers();
+        let (dv, di) = self.dynamics.buffers();
+        let mut builds = Vec::new();
+        for m in self.meshes.values_mut() {
+            if m.blas.is_none() {
+                m.blas = Some(gpu.create_blas(&m.desc));
+                m.dirty = true;
+            }
+            if m.dirty {
+                let (vertices, indices) = if m.dynamic { (dv, di) } else { (sv, si) };
+                builds.push(BlasBuild {
+                    blas: m.blas.expect("made"),
+                    vertices,
+                    first_vertex: m.first_vertex,
+                    vertex_stride: VERTEX_STRIDE as u32,
+                    indices,
+                    first_index: m.first_index,
+                });
+                m.dirty = false;
+            }
+        }
+
         let mut table = Vec::with_capacity(placed.len().max(1));
+        let mut tlas_instances = Vec::with_capacity(placed.len());
         let mut triangles = 0u64;
         for (slot, inst) in placed.iter().enumerate() {
             let m = &self.meshes[&inst.mesh];
             let material = (inst.material.0 as usize).min(self.materials.len() - 1) as u32;
             table.push(GpuInstance { first_index: m.first_index, base_vertex: m.first_vertex, material, flags: m.dynamic as u32 });
-            triangles += m.size.index_count.unwrap_or(0) as u64 / 3;
-            self.tlas[slot] = Some(wgpu::TlasInstance::new(&m.blas, inst.transform, slot as u32, inst.mask, 0, wgpu::AccelerationStructureInstanceFlags::empty()));
-        }
-        for slot in placed.len()..self.tlas_capacity as usize {
-            if self.tlas[slot].is_some() {
-                self.tlas[slot] = None;
-            }
+            triangles += m.desc.index_count as u64 / 3;
+            tlas_instances.push(TlasInstance { blas: m.blas.expect("made"), transform: inst.transform, custom_index: slot as u32, mask: inst.mask });
         }
         if table.is_empty() {
             table.push(GpuInstance::zeroed());
         }
         let bytes: &[u8] = bytemuck::cast_slice(&table);
-        if bytes.len() as u64 > self.instance_buf.size() {
-            self.instance_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("rt instances"),
-                size: (bytes.len() as u64).next_power_of_two(),
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
+        if self.instance_buf.is_none_or(|b| gpu.buffer_size(b) < bytes.len() as u64) {
+            if let Some(old) = self.instance_buf.take() {
+                gpu.destroy_buffer(old);
+            }
+            self.instance_buf = Some(gpu.create_buffer("rt instances", (bytes.len() as u64).next_power_of_two().max(256 * 16), BufferUsage::STORAGE));
         }
-        self.queue.write_buffer(&self.instance_buf, 0, bytes);
+        gpu.write_buffer(self.instance_buf.expect("made"), 0, bytes);
 
-        let dirty: Vec<&MeshEntry> = self.meshes.values().filter(|m| m.dirty).collect();
-        let entries: Vec<wgpu::BlasBuildEntry> = dirty
-            .iter()
-            .map(|m| {
-                let pool = if m.dynamic { &self.dynamics } else { &self.statics };
-                wgpu::BlasBuildEntry {
-                    blas: &m.blas,
-                    geometry: wgpu::BlasGeometries::TriangleGeometries(vec![wgpu::BlasTriangleGeometry {
-                        size: &m.size,
-                        vertex_buffer: &pool.vbuf,
-                        first_vertex: m.first_vertex,
-                        vertex_stride: VERTEX_STRIDE,
-                        index_buffer: Some(&pool.ibuf),
-                        first_index: Some(m.first_index),
-                        transform_buffer: None,
-                        transform_buffer_offset: None,
-                    }]),
-                }
-            })
-            .collect();
-        encoder.build_acceleration_structures(entries.iter(), std::iter::once(&self.tlas));
+        gpu.build_acceleration_structures(&builds, self.tlas.expect("made"), &tlas_instances);
 
         self.stats = SceneStats {
             static_meshes: self.meshes.values().filter(|m| !m.dynamic).count() as u32,
             dynamic_meshes: self.meshes.values().filter(|m| m.dynamic).count() as u32,
             instances: placed.len() as u32,
             triangles,
-            blas_builds: entries.len() as u32,
+            blas_builds: builds.len() as u32,
         };
-        drop(entries);
-        for m in self.meshes.values_mut() {
-            m.dirty = false;
-        }
         // Next frame's dynamic meshes start a fresh pool.
         self.dynamics.reset();
         self.frame += 1;
@@ -537,24 +507,40 @@ impl RtScene {
         self.stats
     }
 
-    /// The scene's bind group for the trace pass (group 1 of
-    /// `rt_trace.wgsl`). Made per frame: buffers move when they grow.
-    pub(super) fn bind_group(&self, layout: &wgpu::BindGroupLayout) -> wgpu::BindGroup {
-        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("rt scene"),
-            layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: self.tlas.as_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: self.statics.vbuf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: self.statics.ibuf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: self.dynamics.vbuf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 4, resource: self.dynamics.ibuf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 5, resource: self.instance_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 6, resource: self.material_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&self.albedo_view) },
-                wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::Sampler(&self.albedo_sampler) },
-            ],
-        })
+    /// The scene's bindings for a trace pass, at `group` (group 1 of
+    /// `rt_trace.wgsl`). Valid after [`build`](Self::build).
+    pub fn binds(&self, group: u32) -> Vec<Bind> {
+        let (sv, si) = self.statics.buffers();
+        let (dv, di) = self.dynamics.buffers();
+        vec![
+            Bind::new(group, 0, Res::Tlas(self.tlas.expect("built"))),
+            Bind::new(group, 1, Res::Storage(sv)),
+            Bind::new(group, 2, Res::Storage(si)),
+            Bind::new(group, 3, Res::Storage(dv)),
+            Bind::new(group, 4, Res::Storage(di)),
+            Bind::new(group, 5, Res::Storage(self.instance_buf.expect("built"))),
+            Bind::new(group, 6, Res::Storage(self.material_buf.expect("built"))),
+            Bind::new(group, 7, Res::Texture(self.albedo.expect("built"))),
+            Bind::new(group, 8, Res::Sampler(self.albedo_sampler.expect("built"))),
+        ]
+    }
+
+    /// Frees every GPU object (before the backend goes away).
+    pub fn destroy(&mut self, gpu: &mut dyn RtGpu) {
+        self.clear();
+        for b in self.dead.drain(..) {
+            gpu.destroy_blas(b);
+        }
+        for b in [self.statics.vbuf.take(), self.statics.ibuf.take(), self.dynamics.vbuf.take(), self.dynamics.ibuf.take(), self.instance_buf.take(), self.material_buf.take()].into_iter().flatten() {
+            gpu.destroy_buffer(b);
+        }
+        if let Some(t) = self.tlas.take() {
+            gpu.destroy_tlas(t);
+        }
+        if let Some(i) = self.albedo.take() {
+            gpu.destroy_image(i);
+        }
+        self.albedo_rebuild = true;
     }
 }
 

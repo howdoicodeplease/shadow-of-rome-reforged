@@ -268,102 +268,25 @@ pub mod shapes {
     }
 }
 
-/// Uploads a [`Prepass`] as the two textures the tracer reads. Depth
-/// textures cannot be written from the CPU, so the depth values go through
-/// a one-triangle render pass that writes them as fragment depth.
-pub fn upload_prepass(device: &wgpu::Device, queue: &wgpu::Queue, pre: &Prepass) -> (wgpu::Texture, wgpu::Texture) {
-    use wgpu::util::DeviceExt;
-    let size = wgpu::Extent3d { width: pre.size[0], height: pre.size[1], depth_or_array_layers: 1 };
-    let desc = |format, usage| wgpu::TextureDescriptor {
-        label: Some("rt reference prepass"),
-        size,
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+/// Uploads a [`Prepass`] as the two images the tracer reads: depth
+/// (`Depth32Float`) and normal + roughness ([`super::PREPASS_NORMAL_FORMAT`]).
+/// Both are written directly ([`RtGpu::write_image`] copies into depth
+/// images too).
+pub fn upload_prepass(gpu: &mut dyn super::gpu::RtGpu, pre: &Prepass) -> (super::gpu::Image, super::gpu::Image) {
+    use super::gpu::{Format, ImageDesc, ImageUsage};
+    let desc = |format| ImageDesc {
+        label: "rt reference prepass",
+        width: pre.size[0],
+        height: pre.size[1],
+        layers: 1,
         format,
-        usage,
-        view_formats: &[],
-        texture_binding_view_dimension: None,
+        usage: ImageUsage { sampled: true, storage: false, target: false },
     };
     let halves: Vec<u16> = pre.normal_rough.iter().flatten().map(|&f| f32_to_f16(f)).collect();
-    let normal = device.create_texture_with_data(
-        queue,
-        &desc(super::PREPASS_NORMAL_FORMAT, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST),
-        wgpu::util::TextureDataOrder::LayerMajor,
-        bytemuck::cast_slice(&halves),
-    );
-    let source = device.create_texture_with_data(
-        queue,
-        &desc(wgpu::TextureFormat::R32Float, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST),
-        wgpu::util::TextureDataOrder::LayerMajor,
-        bytemuck::cast_slice(&pre.depth),
-    );
-    let depth = device.create_texture(&desc(wgpu::TextureFormat::Depth32Float, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT));
-    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("rt reference depth"),
-        source: wgpu::ShaderSource::Wgsl(
-            "@group(0) @binding(0) var src: texture_2d<f32>;
-             @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
-                 return vec4<f32>(f32(i32(i & 1u) * 4 - 1), f32(i32(i >> 1u) * 4 - 1), 0.0, 1.0);
-             }
-             @fragment fn fs(@builtin(position) p: vec4<f32>) -> @builtin(frag_depth) f32 {
-                 return textureLoad(src, vec2<i32>(p.xy), 0).r;
-             }"
-            .into(),
-        ),
-    });
-    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: None,
-        entries: &[wgpu::BindGroupLayoutEntry {
-            binding: 0,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
-            count: None,
-        }],
-    });
-    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("rt reference depth"),
-        layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&layout)], immediate_size: 0 })),
-        vertex: wgpu::VertexState { module: &module, entry_point: Some("vs"), buffers: &[], compilation_options: Default::default() },
-        primitive: Default::default(),
-        depth_stencil: Some(wgpu::DepthStencilState {
-            format: wgpu::TextureFormat::Depth32Float,
-            depth_write_enabled: Some(true),
-            depth_compare: Some(wgpu::CompareFunction::Always),
-            stencil: Default::default(),
-            bias: Default::default(),
-        }),
-        multisample: Default::default(),
-        fragment: Some(wgpu::FragmentState { module: &module, entry_point: Some("fs"), targets: &[], compilation_options: Default::default() }),
-        multiview_mask: None,
-        cache: None,
-    });
-    let source_view = source.create_view(&Default::default());
-    let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: None,
-        layout: &layout,
-        entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&source_view) }],
-    });
-    let depth_view = depth.create_view(&Default::default());
-    let mut enc = device.create_command_encoder(&Default::default());
-    {
-        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("rt reference depth"),
-            color_attachments: &[],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: &depth_view,
-                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
-                stencil_ops: None,
-            }),
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &bind, &[]);
-        pass.draw(0..3, 0..1);
-    }
-    queue.submit([enc.finish()]);
+    let normal = gpu.create_image(&desc(super::PREPASS_NORMAL_FORMAT));
+    gpu.write_image(normal, 0, bytemuck::cast_slice(&halves));
+    let depth = gpu.create_image(&desc(Format::Depth32Float));
+    gpu.write_image(depth, 0, bytemuck::cast_slice(&pre.depth));
     (depth, normal)
 }
 

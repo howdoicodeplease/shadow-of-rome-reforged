@@ -72,15 +72,19 @@ tag v310.9.1; only these files are needed) in `dlss-sdk\` here:
     dlss-sdk\lib\Windows_x86_64\rel\nvngx_dlss.dll
     dlss-sdk\LICENSE.txt
 
-Build.bat then builds with `--features dlss` and copies `nvngx_dlss.dll` next
-to the exes (the game needs it there). By hand:
+Build.bat then builds with `--features dlss` and copies `nvngx_dlss.dll`
+(Super Resolution) and, when the SDK has it, `nvngx_dlssd.dll` (Ray
+Reconstruction, the path tracer's denoiser) next to the exes (the game needs
+them there). By hand:
 
     set DLSS_SDK=%CD%\dlss-sdk
     cargo build --release -p reforged --features dlss
 
-All the NVIDIA calls are in `crates/sor-upscale` (the only crate besides
-`sor-rt-token` allowed `unsafe`); the default build has none of it.
-`dlss-sdk\` and `nvngx_dlss.dll` are git-ignored: they are NVIDIA's.
+All the NVIDIA calls are in `crates/sor-upscale` (with `sor-native-rhi`'s
+`rt_rr.rs` handing it the path tracer's Vulkan images); the default build has
+none of it. Ray tracing needs no extra crate: it runs on our own Vulkan
+(`rhi-vk`) / D3D12 (`rhi-dx12`) through `sor_native::rt::gpu::RtGpu`.
+`dlss-sdk\` and the `nvngx_*.dll` files are git-ignored: they are NVIDIA's.
 
 Test switches: `SOR_AA=off|taa|dlss|fsr` and
 `SOR_UPSCALE=native|quality|...` override the settings;

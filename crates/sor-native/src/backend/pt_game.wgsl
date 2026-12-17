@@ -1,0 +1,199 @@
+// Path tracing in the game frame (`rt::game`, path tracing on): the
+// prepass with the extra targets the path tracer and DLSS Ray
+// Reconstruction need, and the composite of the path-traced colour.
+//
+// Prepended: pbr.wgsl.
+
+// ---------------------------------------------------------------- prepass
+
+struct PtPreFrame {
+    // World -> (texel x, texel y, depth value, w) before the divide, this
+    // frame and last frame.
+    pixel_from_world: mat4x4<f32>,
+    prev_pixel_from_world: mat4x4<f32>,
+    // Target size in texels (xy).
+    size: vec4<f32>,
+    // Eye position (xyz).
+    eye: vec4<f32>,
+    // Direction to the key light (xyz), w = 1 when there is one.
+    key_light: vec4<f32>,
+}
+
+// `game::PreDraw` (the hybrid prepass's record, whose padding carries the
+// path tracer's two extra vectors).
+struct PtPreDraw {
+    // Object -> world (identity for meshes already in world space).
+    model: mat4x4<f32>,
+    // roughness, metallic, kind (0.5 = character/object, 1 = level), shiny.
+    params: vec4<f32>,
+    // Texture-pack maps: slot (-1 none), bits (1 normal, 2 roughness,
+    // 4 metal, 8 ao).
+    maps: vec4<f32>,
+    // x: albedo layer (-1: none, use `base`), y: 1 = level (vertex colour
+    // is baked light).
+    pt: vec4<f32>,
+    // Linear colour when there is no albedo layer.
+    base: vec4<f32>,
+}
+
+@group(0) @binding(0) var<uniform> pf: PtPreFrame;
+@group(1) @binding(0) var<uniform> pd: PtPreDraw;
+@group(2) @binding(0) var pack_maps: texture_2d_array<f32>;
+@group(2) @binding(1) var pack_samp: sampler;
+// The game's textures, 256 x 256 per layer, as drawn (display-referred).
+@group(2) @binding(2) var albedo_layers: texture_2d_array<f32>;
+
+struct PtPreOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) normal: vec3<f32>,
+    @location(1) world: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) prev_world: vec3<f32>,
+    @location(4) color: vec4<f32>,
+}
+
+@vertex
+fn vs_pt(@location(0) p: vec3<f32>, @location(1) n: vec3<f32>, @location(2) uv: vec2<f32>, @location(3) prev: vec3<f32>, @location(4) color: vec4<f32>) -> PtPreOut {
+    let w = (pd.model * vec4<f32>(p, 1.0)).xyz;
+    let h = pf.pixel_from_world * vec4<f32>(w, 1.0);
+    var o: PtPreOut;
+    o.pos = vec4<f32>(h.x * 2.0 / pf.size.x - h.w, h.w - h.y * 2.0 / pf.size.y, h.z, h.w);
+    o.normal = (pd.model * vec4<f32>(n, 0.0)).xyz;
+    o.world = w;
+    o.uv = uv;
+    o.prev_world = (pd.model * vec4<f32>(prev, 1.0)).xyz;
+    o.color = color;
+    return o;
+}
+
+struct PtPreTargets {
+    @location(0) normal_rough: vec4<f32>,
+    @location(1) info: vec4<f32>,
+    // Linear base colour.
+    @location(2) albedo: vec4<f32>,
+    // Baked vertex light (display-referred, 1 = the PS2's 0x80), a = 1 on
+    // level geometry.
+    @location(3) bake: vec4<f32>,
+    // Current minus previous position, texels.
+    @location(4) motion: vec4<f32>,
+}
+
+@fragment
+fn fs_pt(i: PtPreOut) -> PtPreTargets {
+    var n = i.normal;
+    let l = length(n);
+    n = select(vec3<f32>(0.0, 1.0, 0.0), n / l, l > 1e-8);
+    if dot(n, pf.eye.xyz - i.world) < 0.0 {
+        n = -n;
+    }
+    let dp1 = dpdx(i.world);
+    let dp2 = dpdy(i.world);
+    let du1 = dpdx(i.uv);
+    let du2 = dpdy(i.uv);
+    var rough = pd.params.x;
+    var metal = pd.params.y;
+    var ao = 1.0;
+    var bump = 1.0;
+    if pd.maps.x >= 0.0 {
+        let layer = i32(pd.maps.x) * 2;
+        let bits = u32(pd.maps.y);
+        if (bits & 1u) != 0u {
+            let t = textureSampleGrad(pack_maps, pack_samp, i.uv, layer, du1, du2).xyz * 2.0 - 1.0;
+            let dp2perp = cross(dp2, n);
+            let dp1perp = cross(n, dp1);
+            let tt = dp2perp * du1.x + dp1perp * du2.x;
+            let bb = dp2perp * du1.y + dp1perp * du2.y;
+            let m = max(dot(tt, tt), dot(bb, bb));
+            if m > 1e-30 {
+                let k = inverseSqrt(m);
+                n = normalize(tt * (k * t.x) + bb * (k * t.y) + n * max(t.z, 0.05));
+            }
+        }
+        let orm = textureSampleGrad(pack_maps, pack_samp, i.uv, layer + 1, du1, du2);
+        if (bits & 2u) != 0u {
+            rough = orm.r;
+        }
+        if (bits & 4u) != 0u {
+            metal = orm.g;
+        }
+        if (bits & 8u) != 0u {
+            ao = orm.b;
+        }
+    }
+    var albedo = pd.base.rgb;
+    if pd.pt.x >= 0.0 {
+        let t = textureSampleGrad(albedo_layers, pack_samp, i.uv, i32(pd.pt.x), du1, du2).rgb;
+        albedo = pow(max(t, vec3<f32>(0.0)), vec3<f32>(2.2));
+    }
+    var mv = vec2<f32>(0.0);
+    let c = pf.pixel_from_world * vec4<f32>(i.world, 1.0);
+    let pr = pf.prev_pixel_from_world * vec4<f32>(i.prev_world, 1.0);
+    if c.w > 0.0 && pr.w > 0.0 {
+        mv = c.xy / c.w - pr.xy / pr.w;
+    }
+    var o: PtPreTargets;
+    o.normal_rough = vec4<f32>(pbr_oct_encode(n), rough, metal);
+    o.info = vec4<f32>(pd.params.z, pd.params.w, ao, bump * 0.5);
+    o.albedo = vec4<f32>(clamp(albedo, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+    o.bake = select(vec4<f32>(0.0), vec4<f32>(i.color.rgb, 1.0), pd.pt.y > 0.5);
+    o.motion = vec4<f32>(mv, 0.0, 0.0);
+    return o;
+}
+
+// -------------------------------------------------------------- composite
+
+struct PtComp {
+    // Depth match tolerance: relative, absolute; exposure; view (0 the
+    // tonemapped colour, 1 raw [0, 1], 2 normals, 3 motion, 4 match mask).
+    misc: vec4<f32>,
+}
+
+@group(0) @binding(0) var<uniform> pc: PtComp;
+@group(0) @binding(1) var game_depth: texture_depth_2d;
+@group(0) @binding(2) var pre_depth: texture_depth_2d;
+@group(0) @binding(3) var hdr: texture_2d<f32>;
+
+@vertex
+fn vs_pt_full(@builtin(vertex_index) v: u32) -> @builtin(position) vec4<f32> {
+    let x = f32((v << 1u) & 2u);
+    let y = f32(v & 2u);
+    return vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
+}
+
+// Linear HDR to the game's display-referred range: identity up to 0.8 (so
+// a surface the path tracer lights as the PS2 did keeps its colour), then
+// a Reinhard shoulder that reaches 1 only at infinity, per channel.
+fn pt_tonemap(x: vec3<f32>) -> vec3<f32> {
+    let k = 0.8;
+    let t = max(x - vec3<f32>(k), vec3<f32>(0.0)) / (1.0 - k);
+    let s = vec3<f32>(k) + (1.0 - k) * t / (vec3<f32>(1.0) + t);
+    return select(max(x, vec3<f32>(0.0)), s, x > vec3<f32>(k));
+}
+
+@fragment
+fn fs_pt_comp(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let p = vec2<i32>(pos.xy);
+    let pdp = textureLoad(pre_depth, p, 0);
+    let gd = textureLoad(game_depth, p, 0);
+    let matched = pdp > 0.0 && gd - pdp <= max(pc.misc.y, pdp * pc.misc.x);
+    let view = u32(pc.misc.w);
+    if view == 4u {
+        return vec4<f32>(select(1.0, 0.0, matched), select(0.0, 1.0, matched), 0.0, 1.0);
+    }
+    if !matched {
+        discard;
+    }
+    let c = textureLoad(hdr, p, 0);
+    var col = vec3<f32>(0.0);
+    if view == 1u {
+        col = c.rgb;
+    } else if view == 2u {
+        col = c.rgb * 0.5 + 0.5;
+    } else if view == 3u {
+        col = vec3<f32>(abs(c.xy) * 0.25, 0.0);
+    } else {
+        col = pow(pt_tonemap(c.rgb * pc.misc.z), vec3<f32>(1.0 / 2.2));
+    }
+    // GS colour steps (the target holds rgb / 255).
+    return vec4<f32>(round(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)) * 255.0) / 255.0, 1.0);
+}

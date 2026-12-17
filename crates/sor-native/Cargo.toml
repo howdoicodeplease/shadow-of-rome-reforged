@@ -13,38 +13,28 @@ default = ["gpu"]
 # and the runtime (sor-machine) use the item, hook and ownership types
 # without it.
 gpu = ["dep:gpu"]
-# Ray tracing (BLAS/TLAS and inline ray queries). Still on wgpu until it
-# moves to sor-gpu; off in the game meanwhile. See docs/native/RT_PBR.md.
-rt = ["gpu", "dep:wgpu"]
+# Ray tracing (BLAS/TLAS and inline ray queries), written against the
+# backend-neutral `rt::gpu::RtGpu` trait that sor-native-rhi implements on
+# Vulkan and Direct3D 12. Needs no wgpu; see docs/native/RT_PBR.md.
+rt = []
 
 [dependencies]
 gpu = { package = "sor-gpu", path = "../sor-gpu", optional = true }
-wgpu = { version = "31", optional = true }
-bytemuck = { version = "1", features = ["derive"] }
+bytemuck = { version = "1", features = ["derive", "min_const_generics"] }
 serde = { version = "1", features = ["derive"] }
 postcard = { version = "1", features = ["alloc"] }
 bevy_mikktspace = "1"
 
 [dev-dependencies]
 pollster = "0.4"
-sor-rt-token = { path = "../sor-rt-token" }
-png = "0.18"
 
 [[test]]
 name = "gpu"
 required-features = ["gpu"]
 
 [[test]]
-name = "rt"
-required-features = ["rt"]
-
-[[test]]
 name = "pbr_gpu"
 required-features = ["gpu"]
-
-[[example]]
-name = "rt_demo"
-required-features = ["rt"]
 
 [lints]
 workspace = true

@@ -19,12 +19,14 @@ if "%WHAT%"=="" set "WHAT=both"
 type nul > "%LOG%"
 rem DLSS: with NVIDIA's DLSS SDK in dlss-sdk\ (lib\Windows_x86_64\x64 and
 rem \rel, from github.com/NVIDIA/DLSS) the game is built with DLSS and
-rem nvngx_dlss.dll is copied next to the exes. Without it: TAA only.
+rem nvngx_dlss.dll (Super Resolution) and nvngx_dlssd.dll (Ray
+rem Reconstruction) are copied next to the exes. Without it: TAA only.
 set "FEAT="
 if exist "%~dp0dlss-sdk\lib\Windows_x86_64\x64\nvsdk_ngx_d.lib" set "FEAT=--features dlss"
 if defined FEAT set "DLSS_SDK=%~dp0dlss-sdk"
 if defined FEAT echo DLSS SDK found: building with DLSS.
 if defined FEAT copy /y "%~dp0dlss-sdk\lib\Windows_x86_64\rel\nvngx_dlss.dll" "%~dp0nvngx_dlss.dll" >nul
+if defined FEAT if exist "%~dp0dlss-sdk\lib\Windows_x86_64\rel\nvngx_dlssd.dll" copy /y "%~dp0dlss-sdk\lib\Windows_x86_64\rel\nvngx_dlssd.dll" "%~dp0nvngx_dlssd.dll" >nul
 
 if /i "%WHAT%"=="debug" goto debug
 echo Building the game (first build can take several minutes)...

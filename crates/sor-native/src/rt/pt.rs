@@ -1,0 +1,771 @@
+//! Path-traced lighting: the opt-in replacement for the hybrid relighting
+//! ([`super::RtView`]), shaped for NVIDIA DLSS Ray Reconstruction.
+//!
+//! Where the hybrid path keeps the PS2's baked look and only takes light
+//! away or adds highlights, this computes the light itself:
+//!
+//! - **direct light** with ReSTIR DI (`pt_di.wgsl`): per pixel a reservoir
+//!   over the whole light list (a storage buffer, any number of lights:
+//!   the characters' directional lights and every stage point light),
+//!   reused from last frame along the motion vectors and from a few
+//!   neighbours, then one shadow ray for the chosen light against all
+//!   geometry;
+//! - **indirect diffuse** with ReSTIR GI (`pt_gi.wgsl`): one cosine bounce
+//!   per pixel shaded with next-event estimation (a light sample and its
+//!   shadow ray) times the hit's albedo, the sky on a miss, and last
+//!   frame's lit picture at the hit for further bounces; reservoirs reused
+//!   in time and space with the solid-angle Jacobian and a visibility ray;
+//! - **indirect specular** (`pt_spec.wgsl`): a GGX ray from the visible-
+//!   normal distribution for surfaces up to a roughness threshold, shaded
+//!   the same way; metals use their albedo as F0;
+//! - an optional **baked fill**: albedo times the PS2's baked vertex light
+//!   times [`PtSettings::fill`], since the levels' real lighting lives in
+//!   their vertex colours and they carry few light sources.
+//!
+//! Outputs ([`PtViewOutputs`], render resolution) are what DLSS RR takes:
+//! the noisy HDR colour plus noise-free guides (diffuse albedo, specular
+//! albedo, world normal + roughness, linear depth; the prepass supplies
+//! hardware depth and motion vectors). Without RR the fallback denoiser
+//! (`pt_denoise.wgsl`, SVGF-style on the demodulated signals) makes
+//! [`PtView::final_image`]; with RR, hand its result to
+//! [`PtView::accept_denoised`] instead (it also feeds the next frame's
+//! further bounces).
+//!
+//! Conventions (see `pt_common.wgsl`): linear light; the game's display-
+//! referred colours are decoded with a 2.2 power; a light's colour is the
+//! radiance a white Lambertian surface facing it reflects.
+
+use bytemuck::{Pod, Zeroable};
+
+use super::gpu::{uniform, Bind, Buffer, BufferUsage, Format, Image, ImageDesc, ImageUsage, Pipeline, Res, RtGpu};
+use super::{RtLight, RtLightKind, RtScene};
+use crate::items::Mat4;
+
+/// The path tracer's knobs. [`PtSettings::from_env`] applies `SOR_RT_TUNE`
+/// overrides (keys in brackets).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PtSettings {
+    /// Diffuse and specular paths per pixel per frame, 1..=4 (`ptsamples`).
+    pub samples: u32,
+    /// Diffuse bounces per path, 1 or 2 (`ptbounces`). With 1, light from
+    /// further away comes from last frame's picture where the bounce hit
+    /// something on screen (`multi_bounce`), else from the sky with a fixed
+    /// openness guess; 2 traces one more bounce there.
+    pub bounces: u32,
+    /// Reservoir reuse across frames and neighbours (`restir`). Off: plain
+    /// per-frame RIS and Monte Carlo.
+    pub restir: bool,
+    /// Neighbours merged per pixel in the spatial reuse (`ptnb`).
+    pub spatial_neighbours: u32,
+    /// Spatial reuse radius, render pixels (`ptradius`).
+    pub spatial_radius: f32,
+    /// Point-light candidates per pixel per frame (`ptlights`; directional
+    /// lights are always weighed). With no more point lights than this,
+    /// every one is weighed exactly.
+    pub max_lights_per_pixel: u32,
+    /// Temporal M cap of the direct-light reservoirs, frames (`ptdihist`).
+    pub di_history: f32,
+    /// Temporal M cap of the bounce-light reservoirs, frames (`ptgihist`).
+    pub gi_history: f32,
+    /// Share of the PS2's baked vertex light added as diffuse light on level
+    /// geometry, 0..=1 (`fill`).
+    pub fill: f32,
+    /// Exposure before the tone curve (`exposure`).
+    pub exposure: f32,
+    /// Sky colour (display-referred, like the game's colours); `None`: the
+    /// game's ambient colour (`skyr`, `skyg`, `skyb`).
+    pub sky_color: Option<[f32; 3]>,
+    /// Sky radiance scale (`sky`).
+    pub sky_intensity: f32,
+    /// Roughest surface that gets a traced specular ray (`ptspec`).
+    pub spec_max_roughness: f32,
+    /// Feed last frame's picture in at bounce hits (`ptmb`).
+    pub multi_bounce: bool,
+    /// Run the fallback denoiser (`ptdenoise`). Off: the final image is the
+    /// noisy colour.
+    pub denoise: bool,
+    /// Longest denoiser history, frames (`pthist`).
+    pub history: f32,
+    /// Brightest single bounce sample kept, luminance (`ptclamp`).
+    pub firefly_clamp: f32,
+    /// Longest ray, world units.
+    pub max_distance: f32,
+    /// Constant ray-origin offset, world units (`ptbias`; a distance-
+    /// proportional part is added).
+    pub bias: f32,
+}
+
+impl Default for PtSettings {
+    fn default() -> Self {
+        PtSettings {
+            samples: 1,
+            bounces: 1,
+            restir: true,
+            spatial_neighbours: 4,
+            spatial_radius: 16.0,
+            max_lights_per_pixel: 8,
+            di_history: 20.0,
+            gi_history: 30.0,
+            fill: 0.4,
+            exposure: 1.0,
+            sky_color: None,
+            sky_intensity: 1.0,
+            spec_max_roughness: 0.6,
+            multi_bounce: true,
+            denoise: true,
+            history: 32.0,
+            firefly_clamp: 16.0,
+            max_distance: 20_000.0,
+            bias: 2.0,
+        }
+    }
+}
+
+impl PtSettings {
+    /// `base` with the `SOR_RT_TUNE` overrides of the keys above.
+    pub fn from_env(base: PtSettings) -> Self {
+        match std::env::var("SOR_RT_TUNE") {
+            Ok(s) => base.with_tune(&s),
+            Err(_) => base,
+        }
+    }
+
+    /// `base` with `key=value,...` overrides (the `SOR_RT_TUNE` syntax;
+    /// unknown keys are ignored).
+    pub fn with_tune(mut self, s: &str) -> Self {
+        for kv in s.split(',') {
+            let Some((k, v)) = kv.split_once('=') else { continue };
+            let Ok(v) = v.trim().parse::<f32>() else { continue };
+            let sky = |t: &mut PtSettings, i: usize| {
+                let mut c = t.sky_color.unwrap_or([0.5; 3]);
+                c[i] = v;
+                t.sky_color = Some(c);
+            };
+            match k.trim() {
+                "ptsamples" => self.samples = (v as u32).clamp(1, 4),
+                "ptbounces" => self.bounces = (v as u32).clamp(1, 2),
+                "restir" => self.restir = v != 0.0,
+                "ptnb" => self.spatial_neighbours = (v as u32).min(16),
+                "ptradius" => self.spatial_radius = v.max(1.0),
+                "ptlights" => self.max_lights_per_pixel = (v as u32).clamp(1, 64),
+                "ptdihist" => self.di_history = v.max(1.0),
+                "ptgihist" => self.gi_history = v.max(1.0),
+                "fill" => self.fill = v.clamp(0.0, 1.0),
+                "exposure" => self.exposure = v.max(0.0),
+                "sky" => self.sky_intensity = v.max(0.0),
+                "skyr" => sky(&mut self, 0),
+                "skyg" => sky(&mut self, 1),
+                "skyb" => sky(&mut self, 2),
+                "ptspec" => self.spec_max_roughness = v.clamp(0.0, 1.0),
+                "ptmb" => self.multi_bounce = v != 0.0,
+                "ptdenoise" => self.denoise = v != 0.0,
+                "pthist" => self.history = v.max(1.0),
+                "ptclamp" => self.firefly_clamp = v.max(0.01),
+                "ptbias" => self.bias = v.max(0.0),
+                _ => {}
+            }
+        }
+        self
+    }
+
+    /// Rays per pixel per frame at most: the direct light's shadow ray, per
+    /// path the bounce ray and its hit's shadow ray (two more with a second
+    /// bounce), the specular ray and its hit's shadow ray, and a
+    /// visibility ray per spatial GI neighbour.
+    pub fn rays_per_pixel(&self) -> f32 {
+        let per_path = if self.bounces >= 2 { 4.0 } else { 2.0 };
+        let spatial = if self.restir { self.spatial_neighbours as f32 } else { 0.0 };
+        1.0 + self.samples as f32 * (per_path + 2.0) + spatial
+    }
+}
+
+/// Display-referred colour to linear (the path tracer's decoding).
+pub fn linear(c: [f32; 3]) -> [f32; 3] {
+    c.map(|x| x.max(0.0).powf(2.2))
+}
+
+/// This frame's inputs for one view.
+pub struct PtFrameInput<'a> {
+    /// `Depth32Float`, the prepass's (the GS convention: larger is nearer,
+    /// `depth_clear` where nothing was drawn).
+    pub depth: Image,
+    /// [`super::PREPASS_NORMAL_FORMAT`]: oct normal, roughness, metal.
+    pub normal_rough: Image,
+    /// `Rgba8Unorm`, linear base colour.
+    pub albedo: Image,
+    /// `Rgba8Unorm`, baked vertex light (display-referred), a = 1 where the
+    /// fill applies.
+    pub bake: Image,
+    /// `Rg16Float`, current minus previous position, texels.
+    pub motion: Image,
+    pub world_from_pixel: Mat4,
+    pub pixel_from_world: Mat4,
+    pub prev_pixel_from_world: Mat4,
+    pub camera_position: [f32; 3],
+    pub depth_clear: f32,
+    /// Every light, colours linear.
+    pub lights: &'a [RtLight],
+    /// Sky radiance, linear.
+    pub sky: [f32; 3],
+    pub reset_history: bool,
+}
+
+/// What the path tracer leaves for DLSS Ray Reconstruction (or any other
+/// denoiser), render resolution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PtViewOutputs {
+    /// `Rgba16Float`, noisy HDR radiance, linear (exposure not applied).
+    pub color: Image,
+    /// `Rgba8Unorm`, linear: base colour * (1 - metal).
+    pub diffuse_albedo: Image,
+    /// `Rgba8Unorm`, linear: the split-sum environment BRDF of F0 (what the
+    /// specular lobe reflects in total).
+    pub specular_albedo: Image,
+    /// `Rgba16Float`: world normal (xyz, unit), roughness (a, perceptual).
+    pub normal_roughness: Image,
+    /// `R32Float`: linear view depth (the camera's w), 0 where nothing was
+    /// drawn.
+    pub linear_depth: Image,
+    /// `Rgba16Float`, demodulated diffuse illumination (`color` = diffuse
+    /// albedo * this + specular albedo * `specular_illumination`).
+    pub diffuse_illumination: Image,
+    /// `Rgba16Float`, demodulated specular illumination.
+    pub specular_illumination: Image,
+    /// `Rgba16Float`, the denoised (or accepted) colour the composite uses.
+    pub final_color: Image,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GpuLight {
+    pos_dir: [f32; 4],
+    color: [f32; 4],
+}
+
+impl GpuLight {
+    fn from(l: &RtLight) -> Self {
+        match l.kind {
+            RtLightKind::Directional { to_light, angular_radius } => GpuLight {
+                pos_dir: [to_light[0], to_light[1], to_light[2], 0.0],
+                color: [l.color[0], l.color[1], l.color[2], angular_radius],
+            },
+            RtLightKind::Point { position, range } => GpuLight {
+                pos_dir: [position[0], position[1], position[2], 1.0],
+                color: [l.color[0], l.color[1], l.color[2], 1.0 / range.max(1e-6)],
+            },
+        }
+    }
+}
+
+/// `RtFrame` in `rt_common.wgsl` (the same record `RtView` fills).
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GpuFrame {
+    world_from_pixel: Mat4,
+    prev_pixel_from_world: Mat4,
+    camera: [f32; 4],
+    size: [f32; 4],
+    p0: [f32; 4],
+    p1: [f32; 4],
+    ambient: [f32; 4],
+    counts: [u32; 4],
+    extra: [u32; 4],
+    lights: [GpuLight; 4],
+}
+
+/// `PtParams` in `pt_common.wgsl`.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GpuParams {
+    pixel_from_world: Mat4,
+    counts: [u32; 4],
+    counts2: [u32; 4],
+    reuse: [f32; 4],
+    sky: [f32; 4],
+    misc: [f32; 4],
+    counts3: [u32; 4],
+}
+
+const FRAME_SIZE: u64 = std::mem::size_of::<GpuFrame>() as u64;
+const PARAMS_SIZE: u64 = std::mem::size_of::<GpuParams>() as u64;
+const LIGHT_SIZE: u64 = std::mem::size_of::<GpuLight>() as u64;
+
+const FLAG_RESTIR: u32 = 1;
+const FLAG_FEEDBACK: u32 = 2;
+const FLAG_DENOISE: u32 = 4;
+
+/// The shader sources (for the backends' translation tests too).
+pub mod sources {
+    const COMMON: &str = concat!(include_str!("../backend/pbr.wgsl"), "\n", include_str!("../backend/rt_common.wgsl"), "\n");
+    const TRACE: &str = concat!(include_str!("../backend/rt_trace.wgsl"), "\n");
+    const PT_COMMON: &str = concat!(include_str!("../backend/pt_common.wgsl"), "\n");
+    const PT_LIGHT: &str = concat!(include_str!("../backend/pt_light.wgsl"), "\n");
+
+    fn traced(pass: &str) -> String {
+        format!("enable wgpu_ray_query;\n{COMMON}{TRACE}{PT_COMMON}{PT_LIGHT}{pass}")
+    }
+
+    /// Direct light: entries `di_initial`, `di_spatial`.
+    pub fn di() -> String {
+        traced(include_str!("../backend/pt_di.wgsl"))
+    }
+
+    /// Bounce light: entries `gi_initial`, `gi_spatial`.
+    pub fn gi() -> String {
+        traced(include_str!("../backend/pt_gi.wgsl"))
+    }
+
+    /// Specular and the noisy colour: entry `spec_main`.
+    pub fn spec() -> String {
+        traced(include_str!("../backend/pt_spec.wgsl"))
+    }
+
+    /// Fallback denoiser: entries `dn_temporal`, `dn_atrous`, `dn_remod`.
+    pub fn denoise() -> String {
+        format!("{COMMON}{PT_COMMON}{}", include_str!("../backend/pt_denoise.wgsl"))
+    }
+
+    /// Game-frame prepass (`vs_pt`, `fs_pt`) and composite (`vs_pt_full`,
+    /// `fs_pt_comp`).
+    pub fn game() -> String {
+        format!("{}\n{}", include_str!("../backend/pbr.wgsl"), include_str!("../backend/pt_game.wgsl"))
+    }
+}
+
+fn tex(gpu: &mut dyn RtGpu, label: &str, size: [u32; 2], format: Format) -> Image {
+    gpu.create_image(&ImageDesc {
+        label,
+        width: size[0].max(1),
+        height: size[1].max(1),
+        layers: 1,
+        format,
+        usage: ImageUsage { sampled: true, storage: true, target: false },
+    })
+}
+
+struct Targets {
+    geo: [Image; 2],
+    normal: Image,
+    diff_albedo: Image,
+    spec_albedo: Image,
+    lin_depth: Image,
+    di: [Image; 2],
+    gi_a: [Image; 2],
+    gi_b: [Image; 2],
+    gi_c: [Image; 2],
+    sig_d: Image,
+    sig_s: Image,
+    diff_illum: Image,
+    gi_irr: Image,
+    spec_illum: Image,
+    color: Image,
+    hist_diff: [Image; 2],
+    hist_spec: [Image; 2],
+    mom: [Image; 2],
+    filt_diff: [Image; 2],
+    filt_spec: [Image; 2],
+    final_color: Image,
+}
+
+impl Targets {
+    fn new(gpu: &mut dyn RtGpu, size: [u32; 2]) -> Self {
+        let mut t = |label: &str, f| tex(gpu, label, size, f);
+        use Format::*;
+        Targets {
+            geo: [t("pt geo", Rgba16Float), t("pt geo", Rgba16Float)],
+            normal: t("pt normal roughness", Rgba16Float),
+            diff_albedo: t("pt diffuse albedo", Rgba8Unorm),
+            spec_albedo: t("pt specular albedo", Rgba8Unorm),
+            lin_depth: t("pt linear depth", R32Float),
+            di: [t("pt di reservoirs", Rgba32Float), t("pt di reservoirs", Rgba32Float)],
+            gi_a: [t("pt gi reservoirs a", Rgba32Float), t("pt gi reservoirs a", Rgba32Float)],
+            gi_b: [t("pt gi reservoirs b", Rgba32Float), t("pt gi reservoirs b", Rgba32Float)],
+            gi_c: [t("pt gi reservoirs c", Rgba32Float), t("pt gi reservoirs c", Rgba32Float)],
+            sig_d: t("pt direct diffuse", Rgba16Float),
+            sig_s: t("pt direct specular", Rgba16Float),
+            diff_illum: t("pt diffuse illumination", Rgba16Float),
+            gi_irr: t("pt indirect diffuse", Rgba16Float),
+            spec_illum: t("pt specular illumination", Rgba16Float),
+            color: t("pt noisy colour", Rgba16Float),
+            hist_diff: [t("pt hist diffuse", Rgba16Float), t("pt hist diffuse", Rgba16Float)],
+            hist_spec: [t("pt hist specular", Rgba16Float), t("pt hist specular", Rgba16Float)],
+            mom: [t("pt moments", Rgba16Float), t("pt moments", Rgba16Float)],
+            filt_diff: [t("pt filter diffuse", Rgba16Float), t("pt filter diffuse", Rgba16Float)],
+            filt_spec: [t("pt filter specular", Rgba16Float), t("pt filter specular", Rgba16Float)],
+            final_color: t("pt final colour", Rgba16Float),
+        }
+    }
+
+    fn all(&self) -> Vec<Image> {
+        let mut v = vec![
+            self.normal,
+            self.diff_albedo,
+            self.spec_albedo,
+            self.lin_depth,
+            self.sig_d,
+            self.sig_s,
+            self.diff_illum,
+            self.gi_irr,
+            self.spec_illum,
+            self.color,
+            self.final_color,
+        ];
+        for p in [&self.geo, &self.di, &self.gi_a, &self.gi_b, &self.gi_c, &self.hist_diff, &self.hist_spec, &self.mom, &self.filt_diff, &self.filt_spec] {
+            v.extend_from_slice(p);
+        }
+        v
+    }
+
+    fn destroy(&self, gpu: &mut dyn RtGpu) {
+        for i in self.all() {
+            gpu.destroy_image(i);
+        }
+    }
+}
+
+/// One view's path tracing passes and history.
+pub struct PtView {
+    settings: PtSettings,
+    size: [u32; 2],
+    targets: Targets,
+    frame_buf: Buffer,
+    params_buf: Buffer,
+    light_buf: Buffer,
+    step_bufs: [Buffer; 4],
+    di_initial: Pipeline,
+    di_spatial: Pipeline,
+    gi_initial: Pipeline,
+    gi_spatial: Pipeline,
+    spec: Pipeline,
+    dn_temporal: Pipeline,
+    dn_atrous: Pipeline,
+    dn_remod: Pipeline,
+    frame_index: u32,
+    fresh: bool,
+    /// Parity of the frame the last [`PtView::render`] recorded.
+    cur: usize,
+    rendered: bool,
+    /// The motion vectors of the last [`PtView::render`] (the denoiser's
+    /// reprojection).
+    motion: Option<Image>,
+}
+
+fn t(binding: u32, image: Image) -> Bind {
+    Bind::new(0, binding, Res::Texture(image))
+}
+
+fn w(binding: u32, image: Image) -> Bind {
+    Bind::new(0, binding, Res::StorageImage(image))
+}
+
+impl PtView {
+    /// `size` is the render resolution (the prepass's size). The backend
+    /// must trace rays.
+    pub fn new(gpu: &mut dyn RtGpu, size: [u32; 2], settings: PtSettings) -> Self {
+        let step_bufs = std::array::from_fn(|i| {
+            let b = gpu.create_buffer("pt atrous step", 16, BufferUsage::UNIFORM);
+            gpu.write_buffer(b, 0, bytemuck::cast_slice(&[1u32 << i, 0, 0, 0]));
+            b
+        });
+        let di = sources::di();
+        let gi = sources::gi();
+        let dn = sources::denoise();
+        PtView {
+            settings,
+            size,
+            targets: Targets::new(gpu, size),
+            frame_buf: gpu.create_buffer("pt frame", FRAME_SIZE, BufferUsage::UNIFORM),
+            params_buf: gpu.create_buffer("pt params", PARAMS_SIZE, BufferUsage::UNIFORM),
+            light_buf: gpu.create_buffer("pt lights", LIGHT_SIZE * 64, BufferUsage::STORAGE),
+            step_bufs,
+            di_initial: gpu.compute_pipeline("pt di initial", &di, "di_initial"),
+            di_spatial: gpu.compute_pipeline("pt di spatial", &di, "di_spatial"),
+            gi_initial: gpu.compute_pipeline("pt gi initial", &gi, "gi_initial"),
+            gi_spatial: gpu.compute_pipeline("pt gi spatial", &gi, "gi_spatial"),
+            spec: gpu.compute_pipeline("pt specular", &sources::spec(), "spec_main"),
+            dn_temporal: gpu.compute_pipeline("pt denoise temporal", &dn, "dn_temporal"),
+            dn_atrous: gpu.compute_pipeline("pt denoise atrous", &dn, "dn_atrous"),
+            dn_remod: gpu.compute_pipeline("pt denoise remodulate", &dn, "dn_remod"),
+            frame_index: 0,
+            fresh: true,
+            cur: 0,
+            rendered: false,
+            motion: None,
+        }
+    }
+
+    /// Frees the view's GPU objects (pipelines live as long as the backend).
+    pub fn destroy(&self, gpu: &mut dyn RtGpu) {
+        self.targets.destroy(gpu);
+        for b in [self.frame_buf, self.params_buf, self.light_buf] {
+            gpu.destroy_buffer(b);
+        }
+        for b in self.step_bufs {
+            gpu.destroy_buffer(b);
+        }
+    }
+
+    pub fn settings(&self) -> &PtSettings {
+        &self.settings
+    }
+
+    pub fn set_settings(&mut self, settings: PtSettings) {
+        if settings != self.settings {
+            self.settings = settings;
+            self.fresh = true;
+        }
+    }
+
+    pub fn size(&self) -> [u32; 2] {
+        self.size
+    }
+
+    /// Call when the render resolution changes.
+    pub fn resize(&mut self, gpu: &mut dyn RtGpu, size: [u32; 2]) {
+        if size != self.size {
+            self.size = size;
+            self.targets.destroy(gpu);
+            self.targets = Targets::new(gpu, size);
+            self.fresh = true;
+        }
+    }
+
+    pub fn outputs(&self) -> PtViewOutputs {
+        let t = &self.targets;
+        PtViewOutputs {
+            color: t.color,
+            diffuse_albedo: t.diff_albedo,
+            specular_albedo: t.spec_albedo,
+            normal_roughness: t.normal,
+            linear_depth: t.lin_depth,
+            diffuse_illumination: t.diff_illum,
+            specular_illumination: t.spec_illum,
+            final_color: t.final_color,
+        }
+    }
+
+    /// The colour the composite shows: written by [`Self::denoise`] or
+    /// [`Self::accept_denoised`].
+    pub fn final_image(&self) -> Image {
+        self.targets.final_color
+    }
+
+    fn groups(&self) -> [u32; 3] {
+        [self.size[0].div_ceil(8), self.size[1].div_ceil(8), 1]
+    }
+
+    /// Records this frame's lighting up to the noisy outputs
+    /// ([`Self::outputs`]). [`RtScene::build`] must have been recorded
+    /// first. Timer phases: "pt_di", "pt_gi", "pt_spec".
+    pub fn render(&mut self, gpu: &mut dyn RtGpu, scene: &RtScene, input: &PtFrameInput) {
+        let s = self.settings;
+        let reset = input.reset_history || self.fresh;
+        let cur = (self.frame_index & 1) as usize;
+        let prev = cur ^ 1;
+
+        // Lights: a storage buffer of any length (one zero record when
+        // there are none: storage bindings must not be empty).
+        // Directional lights first (every pixel weighs each of them every
+        // frame), then point lights (sampled).
+        let mut ordered: Vec<&RtLight> = input.lights.iter().filter(|l| matches!(l.kind, RtLightKind::Directional { .. })).collect();
+        let dirs = ordered.len() as u32;
+        ordered.extend(input.lights.iter().filter(|l| matches!(l.kind, RtLightKind::Point { .. })));
+        let mut lights: Vec<GpuLight> = ordered.into_iter().map(GpuLight::from).collect();
+        let count = lights.len() as u32;
+        if lights.is_empty() {
+            lights.push(GpuLight::zeroed());
+        }
+        let bytes: &[u8] = bytemuck::cast_slice(&lights);
+        if bytes.len() as u64 > gpu.buffer_size(self.light_buf) {
+            gpu.destroy_buffer(self.light_buf);
+            self.light_buf = gpu.create_buffer("pt lights", (bytes.len() as u64).next_power_of_two(), BufferUsage::STORAGE);
+        }
+        gpu.write_buffer(self.light_buf, 0, bytes);
+
+        let frame = GpuFrame {
+            world_from_pixel: input.world_from_pixel,
+            prev_pixel_from_world: input.prev_pixel_from_world,
+            camera: [input.camera_position[0], input.camera_position[1], input.camera_position[2], input.depth_clear],
+            size: [self.size[0] as f32, self.size[1] as f32, self.size[0] as f32, self.size[1] as f32],
+            p0: [0.0, s.max_distance, 0.0, s.bias],
+            p1: [1.0, s.firefly_clamp, 1.0, s.history.max(1.0)],
+            ambient: [input.sky[0], input.sky[1], input.sky[2], 0.0],
+            counts: [self.frame_index, 0, 0, 1],
+            extra: [0, 0, 0, reset as u32],
+            lights: [GpuLight::zeroed(); 4],
+        };
+        gpu.write_buffer(self.frame_buf, 0, bytemuck::bytes_of(&frame));
+        let mut flags = 0;
+        for (on, bit) in [(s.restir, FLAG_RESTIR), (s.multi_bounce, FLAG_FEEDBACK), (s.denoise, FLAG_DENOISE)] {
+            if on {
+                flags |= bit;
+            }
+        }
+        let params = GpuParams {
+            pixel_from_world: input.pixel_from_world,
+            counts: [count, s.max_lights_per_pixel.max(1), s.spatial_neighbours, flags],
+            counts2: [s.samples.clamp(1, 4), s.bounces.clamp(1, 2), self.frame_index, reset as u32],
+            reuse: [s.di_history.max(1.0), s.gi_history.max(1.0), s.spatial_radius.max(1.0), s.spec_max_roughness],
+            sky: [input.sky[0], input.sky[1], input.sky[2], s.fill.clamp(0.0, 1.0)],
+            misc: [s.firefly_clamp.max(0.01), s.history.max(1.0), s.exposure, s.max_distance],
+            counts3: [dirs, 0, 0, 0],
+        };
+        gpu.write_buffer(self.params_buf, 0, bytemuck::bytes_of(&params));
+
+        let tg = &self.targets;
+        let mut binds = vec![
+            Bind::new(0, 0, uniform(self.frame_buf, FRAME_SIZE)),
+            t(1, input.depth),
+            t(2, input.normal_rough),
+            Bind::new(0, 9, uniform(self.params_buf, PARAMS_SIZE)),
+            Bind::new(0, 10, Res::Storage(self.light_buf)),
+            t(11, tg.geo[prev]),
+            t(12, tg.final_color),
+        ];
+        binds.extend(scene.binds(1));
+        let groups = self.groups();
+
+        gpu.timer("pt_di");
+        let mut b = binds.clone();
+        b.extend([
+            t(13, input.albedo),
+            t(14, input.motion),
+            t(15, tg.di[prev]),
+            w(16, tg.di[cur]),
+            w(17, tg.geo[cur]),
+            w(18, tg.normal),
+            w(19, tg.diff_albedo),
+            w(20, tg.spec_albedo),
+            w(21, tg.lin_depth),
+        ]);
+        gpu.dispatch(self.di_initial, &b, groups);
+        let mut b = binds.clone();
+        b.extend([t(13, input.albedo), t(22, tg.di[cur]), t(23, tg.geo[cur]), t(24, input.bake), w(25, tg.sig_d), w(26, tg.sig_s)]);
+        gpu.dispatch(self.di_spatial, &b, groups);
+
+        gpu.timer("pt_gi");
+        let mut b = binds.clone();
+        b.extend([
+            t(13, input.motion),
+            t(14, tg.gi_a[prev]),
+            t(15, tg.gi_b[prev]),
+            t(16, tg.gi_c[prev]),
+            w(17, tg.gi_a[cur]),
+            w(18, tg.gi_b[cur]),
+            w(19, tg.gi_c[cur]),
+        ]);
+        gpu.dispatch(self.gi_initial, &b, groups);
+        let mut b = binds.clone();
+        b.extend([
+            t(20, tg.gi_a[cur]),
+            t(21, tg.gi_b[cur]),
+            t(22, tg.gi_c[cur]),
+            t(23, tg.geo[cur]),
+            t(24, tg.sig_d),
+            w(25, tg.diff_illum),
+            w(26, tg.gi_irr),
+        ]);
+        gpu.dispatch(self.gi_spatial, &b, groups);
+
+        gpu.timer("pt_spec");
+        let mut b = binds;
+        b.extend([t(13, input.albedo), t(14, tg.sig_s), t(15, tg.gi_irr), t(16, tg.diff_illum), w(17, tg.spec_illum), w(18, tg.color)]);
+        gpu.dispatch(self.spec, &b, groups);
+        gpu.end_timer();
+
+        self.cur = cur;
+        self.rendered = true;
+        self.motion = Some(input.motion);
+        self.frame_index = self.frame_index.wrapping_add(1);
+        self.fresh = false;
+    }
+
+    /// The fallback denoiser over this frame's noisy outputs, into
+    /// [`Self::final_image`] (timer phase "pt_denoise"). With
+    /// [`PtSettings::denoise`] off it copies the noisy colour.
+    pub fn denoise(&mut self, gpu: &mut dyn RtGpu) {
+        if !self.rendered {
+            return;
+        }
+        let tg = &self.targets;
+        gpu.timer("pt_denoise");
+        if !self.settings.denoise {
+            gpu.copy_image(tg.color, tg.final_color);
+            gpu.end_timer();
+            return;
+        }
+        let cur = self.cur;
+        let prev = cur ^ 1;
+        let motion = self.motion.expect("rendered");
+        let groups = self.groups();
+        let base = [Bind::new(0, 0, uniform(self.frame_buf, FRAME_SIZE)), Bind::new(0, 9, uniform(self.params_buf, PARAMS_SIZE))];
+        let mut b = base.to_vec();
+        b.extend([
+            t(13, tg.diff_illum),
+            t(14, tg.spec_illum),
+            t(15, motion),
+            t(16, tg.geo[cur]),
+            t(17, tg.geo[prev]),
+            t(18, tg.hist_diff[prev]),
+            t(19, tg.hist_spec[prev]),
+            t(20, tg.mom[prev]),
+            t(21, tg.normal),
+            w(22, tg.hist_diff[cur]),
+            w(23, tg.hist_spec[cur]),
+            w(24, tg.mom[cur]),
+        ]);
+        gpu.dispatch(self.dn_temporal, &b, groups);
+        let (mut d, mut sp) = (tg.hist_diff[cur], tg.hist_spec[cur]);
+        for (i, step) in self.step_bufs.iter().enumerate() {
+            let dst = i & 1;
+            let mut b = base.to_vec();
+            b.extend([
+                t(13, d),
+                t(14, sp),
+                t(16, tg.geo[cur]),
+                t(26, tg.mom[cur]),
+                Bind::new(0, 25, uniform(*step, 16)),
+                w(22, tg.filt_diff[dst]),
+                w(23, tg.filt_spec[dst]),
+            ]);
+            gpu.dispatch(self.dn_atrous, &b, groups);
+            d = tg.filt_diff[dst];
+            sp = tg.filt_spec[dst];
+        }
+        let mut b = base.to_vec();
+        b.extend([t(13, d), t(14, sp), t(27, tg.diff_albedo), t(28, tg.spec_albedo), w(29, tg.final_color)]);
+        gpu.dispatch(self.dn_remod, &b, groups);
+        gpu.end_timer();
+    }
+
+    /// Takes an externally denoised colour (DLSS Ray Reconstruction's
+    /// output: `Rgba16Float`, render resolution, linear HDR like
+    /// [`PtViewOutputs::color`]) as this frame's final colour (timer phase
+    /// "pt_denoise"). It also lights the next frame's further bounces.
+    pub fn accept_denoised(&mut self, gpu: &mut dyn RtGpu, image: Image) {
+        gpu.timer("pt_denoise");
+        gpu.copy_image(image, self.targets.final_color);
+        gpu.end_timer();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn records_match_the_shaders() {
+        assert_eq!(std::mem::size_of::<GpuParams>(), 160);
+        assert_eq!(std::mem::size_of::<GpuLight>(), 32);
+    }
+
+    #[test]
+    fn tune_overrides_apply() {
+        let s = PtSettings::default().with_tune("ptsamples=2,ptbounces=5,restir=0,fill=0.25,exposure=1.5,skyb=0.9,ptlights=4,unknown=3,sun=0.1");
+        assert_eq!((s.samples, s.bounces, s.restir, s.max_lights_per_pixel), (2, 2, false, 4));
+        assert_eq!((s.fill, s.exposure), (0.25, 1.5));
+        assert_eq!(s.sky_color, Some([0.5, 0.5, 0.9]));
+        assert!(s.rays_per_pixel() > 1.0);
+        assert_eq!(linear([1.0, 0.0, 0.5])[0], 1.0);
+    }
+}

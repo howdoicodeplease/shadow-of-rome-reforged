@@ -20,6 +20,7 @@ pub mod cmd;
 pub mod gpu;
 pub mod pipeline;
 pub mod resource;
+pub mod rt;
 pub mod shader;
 pub mod swapchain;
 #[cfg(feature = "wgpu")]

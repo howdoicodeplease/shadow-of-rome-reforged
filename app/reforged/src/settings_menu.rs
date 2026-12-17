@@ -116,6 +116,10 @@ enum Item {
     RayTracing,
     /// Ray tracing style (`Display::rt_full`).
     RayTracingStyle,
+    /// Path-traced lighting (`Display::path_tracing`).
+    PathTracing,
+    /// DLSS Ray Reconstruction (`Display::ray_reconstruction`).
+    RayReconstruction,
     /// Anti-aliasing off / TAA / DLSS (`Display::anti_aliasing`).
     AntiAliasing,
     /// Upscaler render resolution (`Display::upscaling`).
@@ -214,7 +218,7 @@ fn items(tab: usize) -> Vec<Item> {
     use Item::*;
     match tab {
         0 => {
-            let mut v = vec![Header("Screen"), Mode, Resolution, Aspect, HudArea, Shape2d, Fov, Cutscenes, Menus, Text, Fps, FpsGraph, FpsCap, VSync, Inbetween, Header("Ray tracing"), RayTracing, RayTracingStyle, Parallax, Materials, Header("Anti-aliasing"), AntiAliasing, Upscaling, Header("Light and colour"), ToneMapping, AutoExposure, Fog, Hdr, HdrBrightness, Header("World"), Bodies];
+            let mut v = vec![Header("Screen"), Mode, Resolution, Aspect, HudArea, Shape2d, Fov, Cutscenes, Menus, Text, Fps, FpsGraph, FpsCap, VSync, Inbetween, Header("Ray tracing"), RayTracing, RayTracingStyle, PathTracing, RayReconstruction, Parallax, Materials, Header("Anti-aliasing"), AntiAliasing, Upscaling, Header("Light and colour"), ToneMapping, AutoExposure, Fog, Hdr, HdrBrightness, Header("World"), Bodies];
             v.push(Header("Effects"));
             v.push(FxPreset);
             for i in 0..sor_render::effects::Effect::ALL.len() {
@@ -702,6 +706,14 @@ impl SettingsMenu {
             Item::Inbetween => d.inbetween = !d.inbetween,
             Item::RayTracing => {
                 d.ray_tracing = cycle(d.ray_tracing.min(4) as usize, sor_render::RT_LEVELS.len()) as u8;
+                fx.rt = true;
+            }
+            Item::PathTracing => {
+                d.path_tracing = !d.path_tracing;
+                fx.rt = true;
+            }
+            Item::RayReconstruction => {
+                d.ray_reconstruction = !d.ray_reconstruction;
                 fx.rt = true;
             }
             Item::RayTracingStyle => {
@@ -2112,6 +2124,8 @@ fn save(item: Item, ctx: &mut Ctx) {
         | Item::Inbetween
         | Item::RayTracing
         | Item::RayTracingStyle
+        | Item::PathTracing
+        | Item::RayReconstruction
         | Item::AntiAliasing
         | Item::Upscaling
         | Item::Parallax
@@ -2173,6 +2187,8 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::Inbetween => "In-between frames".into(),
         Item::RayTracing => "Ray tracing".into(),
         Item::RayTracingStyle => "Ray tracing style".into(),
+        Item::PathTracing => "Path tracing".into(),
+        Item::RayReconstruction => "Ray Reconstruction".into(),
         Item::AntiAliasing => "Anti-aliasing".into(),
         Item::Upscaling => "Upscaling".into(),
         Item::Parallax => "Parallax surfaces".into(),
@@ -2280,6 +2296,8 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         Item::Inbetween => on_off(d.inbetween),
         Item::RayTracing => ["Off", "Shadows", "Medium", "High", "Ultra"][d.ray_tracing.min(4) as usize].into(),
         Item::RayTracingStyle => if d.rt_full { "Full" } else { "Faithful" }.into(),
+        Item::PathTracing => if d.path_tracing { "On" } else { "Off" }.into(),
+        Item::RayReconstruction => if d.ray_reconstruction { "On" } else { "Off" }.into(),
         Item::AntiAliasing => match d.anti_aliasing {
             sor_render::AntiAliasing::Off => "Off",
             sor_render::AntiAliasing::Taa => "TAA",
@@ -2400,6 +2418,8 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::HdrBrightness => "With HDR: how bright white menus, text and the game's normal brightness are, in nits. Raise it in a bright room, lower it in the dark. Highlights above that use the rest of your display's range.".into(),
         Item::Materials => "Shades characters and weapons with full materials: bumps from normal maps, soft light through skin (subsurface scattering) and shine on metal and leather. Needs the material pack from Make materials.bat and the Vulkan or DX12 renderer. Off draws them exactly as the game does; the Original effects preset turns it off.".into(),
         Item::Parallax => "Gives floors and walls real depth: sand, stone and brick show relief that shifts with the camera (parallax occlusion mapping). Uses a texture pack's height maps, or reads them from the textures. Native renderer only; the Original effects preset turns it off.".into(),
+        Item::PathTracing => "Lights the 3D with path tracing: the sun, torches and other lights cast real shadows from everything, light bounces between surfaces and shiny parts get traced reflections. It replaces the game's own lighting, so it looks less like the original. Needs a GPU with ray tracing (Vulkan for now); heavy. Off keeps the original lighting.".into(),
+        Item::RayReconstruction => "Uses NVIDIA DLSS Ray Reconstruction to clean up the path tracer's noise: sharper, steadier light than the built-in denoiser. Needs an RTX GPU, a recent driver and a build with DLSS; otherwise the built-in denoiser is used. Only matters with Path tracing on.".into(),
         Item::RayTracingStyle => "Faithful keeps the game's own lighting look: only characters cast shadows and nothing gets darker than the original. Full lets levels and props cast shadows too, removes that floor and doubles the bounce light: more real, less like the original, and it can get dark indoors. Only matters with Ray tracing on.".into(),
         Item::RayTracing => "Ray-traced lighting on characters and levels, drawn over the game's own light. Shadows: characters cast real shadows. Medium adds ambient occlusion. High adds bounce light, reflections and PBR highlights. Ultra traces at full resolution. Needs a GPU with ray tracing; the game itself is unchanged.".into(),
         Item::Inbetween => "Adds frames between the game's 60 a second, on top of the game's own: characters, level and camera are moved to the moment shown, the HUD stays as the game drew it. The frame rate goes above 60 as far as your GPU allows (Frame rate cap limits it). The game itself always runs at 60, exactly as before.".into(),

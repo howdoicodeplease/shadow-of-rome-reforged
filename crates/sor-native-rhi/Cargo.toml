@@ -10,14 +10,24 @@ publish = false
 # Vulkan / D3D12 calls (unsafe). Every unsafe block says why it is sound.
 
 [dependencies]
-sor-native = { workspace = true, features = ["gpu"] }
+sor-native = { workspace = true, features = ["gpu", "rt"] }
 rhi-vk = { path = "../rhi-vk" }
 bytemuck = { version = "1", features = ["derive"] }
 gpu = { package = "sor-gpu", path = "../sor-gpu" }
+naga = { version = "31", features = ["wgsl-in", "spv-out"] }
+# DLSS Ray Reconstruction as the path tracer's denoiser (`rt_rr`). Without
+# the `dlss` feature its constructors fail and the path tracer's own
+# denoiser runs.
+sor-upscale = { path = "../sor-upscale" }
 
 [target.'cfg(windows)'.dependencies]
 rhi-dx12 = { path = "../rhi-dx12" }
 
+[features]
+# NVIDIA DLSS Ray Reconstruction (needs DLSS_SDK at build time, see
+# sor-upscale).
+dlss = ["sor-upscale/dlss"]
+
 [dev-dependencies]
 pollster = "0.4"
-naga = { version = "31", features = ["wgsl-in"] }
+png = "0.18"

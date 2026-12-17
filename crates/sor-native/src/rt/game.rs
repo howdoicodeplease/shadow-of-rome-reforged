@@ -32,11 +32,16 @@ use std::collections::HashMap;
 
 use bytemuck::{Pod, Zeroable};
 
+use super::gpu::{
+    uniform, Attachment, Bind, Buffer, BufferUsage, ColorTarget, Compare, DepthAttachment, DepthState, Draw, Format, Image, ImageDesc, ImageUsage, Pipeline,
+    RasterDesc, Res, RtGpu, Sampler, VertexAttr, VertexFormat,
+};
 use super::{
     invert, mul, pixel_from_world, world_from_pixel, AlbedoImage, RtFrameInput, RtInstance, RtLight, RtLightKind, RtMesh, RtQuality, RtScene, RtSettings,
     RtVertex, RtView, MASK_ALL, MASK_SHADOW, PREPASS_NORMAL_FORMAT,
 };
-use crate::items::{Blend, Mat4, MeshKey, ModelDraw, ModelMesh, ModelProgram, ModelSet, StageMesh, StageSet, TexRef};
+use super::pt::{self as ptm, PtFrameInput, PtSettings, PtView};
+use crate::items::{Blend, Mat4, MeshKey, ModelDraw, ModelMesh, ModelProgram, ModelSet, StageLights, StageMesh, StageProgram, StageSet, TexRef};
 use crate::pbr::{flags, MaterialTable, PbrId, PbrMaterial};
 use crate::reference;
 
@@ -147,11 +152,15 @@ impl Tuning {
     }
 }
 
-/// The frame buffer the scene was drawn into, as the renderer holds it.
-pub struct RtTarget<'a> {
-    pub color: &'a wgpu::Texture,
-    /// The game's depth buffer (`Depth32Float`), needs `COPY_SRC`.
-    pub depth: &'a wgpu::Texture,
+/// The frame buffer the scene was drawn into, as the renderer holds it:
+/// images the host imported into the [`RtGpu`] backend.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RtTarget {
+    /// The game's colour target (format: the `color_format` given to
+    /// [`GameRt::new`]). The composite draws into it.
+    pub color: Image,
+    /// The game's depth buffer (`Depth32Float`), same size as `color`.
+    pub depth: Image,
     /// Size of the frame buffer in GS pixels.
     pub gs_size: [f32; 2],
     /// `ZBUF.PSM` of the depth buffer.
@@ -173,113 +182,17 @@ pub struct GameRtStats {
     pub cpu_ms: f32,
 }
 
-/// GPU time of each phase (`SOR_RT_GPU_TIMES=1`, needs timestamp queries
-/// inside encoders): build, prepass, trace + denoise, copies, composite.
-pub const PHASES: [&str; 8] = ["build", "prepass", "trace", "temporal", "atrous", "resolve", "copy", "composite"];
+/// GPU time of each phase (`SOR_RT_GPU_TIMES=1`, and the backend's timers
+/// on): build, prepass, trace + denoise, copies, composite. These are the
+/// [`RtGpu::timer`] names [`GameRt::render`] (and [`RtView::render`]) use.
+///
+/// Path tracing ([`GameRt::set_path_tracing`]) uses "build", "prepass" and
+/// "copy" too, then "pt_di" (direct light), "pt_gi" (bounce light),
+/// "pt_spec" (specular and the noisy colour), "pt_denoise" (the fallback
+/// denoiser, or taking the host's denoised image) and "pt_composite".
+pub const PHASES: [&str; 13] =
+    ["build", "prepass", "trace", "temporal", "atrous", "resolve", "copy", "composite", "pt_di", "pt_gi", "pt_spec", "pt_denoise", "pt_composite"];
 const NPH: usize = PHASES.len();
-
-struct GpuTimes {
-    set: wgpu::QuerySet,
-    resolve: wgpu::Buffer,
-    read: [wgpu::Buffer; 3],
-    ready: [std::sync::Arc<std::sync::atomic::AtomicU8>; 3],
-    slot: usize,
-    period_ns: f32,
-    /// Sums (ms) and count since the last report.
-    sum: [f64; NPH],
-    n: u32,
-}
-
-impl GpuTimes {
-    const N: u32 = NPH as u32 + 1;
-
-    fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Self> {
-        let need = wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
-        if !device.features().contains(need) {
-            return None;
-        }
-        let size = Self::N as u64 * 8;
-        let set = device.create_query_set(&wgpu::QuerySetDescriptor {
-            label: Some("rt times"),
-            ty: wgpu::QueryType::Timestamp,
-            count: Self::N,
-        });
-        let resolve = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("rt times resolve"),
-            size,
-            usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let read = std::array::from_fn(|_| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("rt times read"),
-                size,
-                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            })
-        });
-        Some(GpuTimes {
-            set,
-            resolve,
-            read,
-            ready: std::array::from_fn(|_| Default::default()),
-            slot: 0,
-            period_ns: queue.get_timestamp_period(),
-            sum: [0.0; NPH],
-            n: 0,
-        })
-    }
-
-    /// Collects finished read-backs (0 idle, 1 mapping, 2 mapped).
-    fn collect(&mut self, device: &wgpu::Device) {
-        let _ = device.poll(wgpu::PollType::Poll);
-        for i in 0..3 {
-            if self.ready[i].load(std::sync::atomic::Ordering::Acquire) != 2 {
-                continue;
-            }
-            if let Ok(data) = self.read[i].slice(..).get_mapped_range() {
-                let t: Vec<u64> = data.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap_or([0; 8]))).collect();
-                for k in 0..NPH {
-                    self.sum[k] += t[k + 1].saturating_sub(t[k]) as f64 * self.period_ns as f64 / 1e6;
-                }
-                self.n += 1;
-            }
-            self.read[i].unmap();
-            self.ready[i].store(0, std::sync::atomic::Ordering::Release);
-        }
-    }
-
-    /// After the last timestamp: resolve into a free read-back buffer.
-    fn finish(&mut self, enc: &mut wgpu::CommandEncoder) -> Option<usize> {
-        let i = (0..3)
-            .map(|k| (self.slot + k) % 3)
-            .find(|&k| self.ready[k].load(std::sync::atomic::Ordering::Acquire) == 0)?;
-        enc.resolve_query_set(&self.set, 0..Self::N, &self.resolve, 0);
-        enc.copy_buffer_to_buffer(&self.resolve, 0, &self.read[i], 0, Self::N as u64 * 8);
-        self.slot = (i + 1) % 3;
-        Some(i)
-    }
-
-    /// Call after the encoder was submitted.
-    fn map(&mut self, i: usize) {
-        let flag = self.ready[i].clone();
-        flag.store(1, std::sync::atomic::Ordering::Release);
-        self.read[i].slice(..).map_async(wgpu::MapMode::Read, move |r| {
-            flag.store(if r.is_ok() { 2 } else { 0 }, std::sync::atomic::Ordering::Release);
-        });
-    }
-
-    /// Average ms per phase since the last call.
-    fn take(&mut self) -> Option<[f32; NPH]> {
-        if self.n == 0 {
-            return None;
-        }
-        let out = std::array::from_fn(|k| (self.sum[k] / self.n as f64) as f32);
-        self.sum = [0.0; NPH];
-        self.n = 0;
-        Some(out)
-    }
-}
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -309,6 +222,119 @@ struct PreDraw {
     /// 2 roughness, 4 metal, 8 ao), 0, 0.
     maps: [f32; 4],
     _pad: [f32; 40],
+}
+
+/// The path tracer's prepass vertex: [`PreVertex`] plus last frame's
+/// position (same space as `pos`) and the vertex colour (level geometry's
+/// baked light, RGBA8 with 255 = the PS2's 0x80).
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct PtVertex {
+    pos: [f32; 3],
+    normal: [f32; 3],
+    uv: [f32; 2],
+    prev: [f32; 3],
+    color: [u8; 4],
+}
+
+const PT_VERTEX_SIZE: u64 = std::mem::size_of::<PtVertex>() as u64;
+
+/// `PtPreFrame` in `pt_game.wgsl`.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct PtPreFrame {
+    pixel_from_world: Mat4,
+    prev_pixel_from_world: Mat4,
+    size: [f32; 4],
+    eye: [f32; 4],
+    key_light: [f32; 4],
+}
+
+/// `PtComp` in `pt_game.wgsl`.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct PtComp {
+    misc: [f32; 4],
+}
+
+const PT_PRE_FRAME_SIZE: u64 = std::mem::size_of::<PtPreFrame>() as u64;
+const PT_COMP_SIZE: u64 = std::mem::size_of::<PtComp>() as u64;
+
+/// What [`GameRt::render_pt`] leaves for DLSS Ray Reconstruction, render
+/// resolution (the size of the game's colour target). Formats:
+///
+/// | field | format | holds |
+/// |---|---|---|
+/// | `color` | Rgba16Float | noisy linear HDR radiance (exposure not applied) |
+/// | `diffuse_albedo` | Rgba8Unorm | linear, base * (1 - metal) |
+/// | `specular_albedo` | Rgba8Unorm | linear, split-sum env BRDF of F0 |
+/// | `normal_roughness` | Rgba16Float | world normal xyz, perceptual roughness a |
+/// | `depth` | Depth32Float | hardware depth, GS convention: larger is nearer, 0 = nothing drawn (reversed-Z style) |
+/// | `linear_depth` | R32Float | view depth (the camera's w, world units), 0 = nothing drawn |
+/// | `motion` | Rg16Float | current minus previous position, render pixels (DLSS wants previous minus current: scale by -1) |
+///
+/// The camera is not jittered here; a host that jitters the game's camera
+/// passes its jitter to RR itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PtOutputs {
+    pub size: [u32; 2],
+    pub color: Image,
+    pub diffuse_albedo: Image,
+    pub specular_albedo: Image,
+    pub normal_roughness: Image,
+    pub depth: Image,
+    pub linear_depth: Image,
+    pub motion: Image,
+}
+
+/// The camera of a path-traced frame ([`GameRt::pt_camera`]), as DLSS Ray
+/// Reconstruction takes it: column-vector matrices stored column-major
+/// (what the RR guide calls "row major, left multiplication"), no jitter.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PtCamera {
+    /// World to view: x right, y up, z forward (distance in front of the
+    /// eye), world units.
+    pub world_to_view: [f32; 16],
+    /// View to clip: x and y in -w..w (y up), z/w the game's hardware
+    /// depth (larger is nearer), w the view z times a constant.
+    pub view_to_clip: [f32; 16],
+    /// The frame dropped history (first frame, camera cut, mode change).
+    pub reset: bool,
+}
+
+/// Splits a perspective `pixel_from_world` (world to `(x w, y w, depth w,
+/// w)`, pixels of a `size` frame, y down) into a rigid world-to-view matrix
+/// and the view-to-clip rest, so `ndc_from_pixel * pixel_from_world =
+/// view_to_clip * world_to_view` exactly. The view axes come from the
+/// matrix's rows (Gram-Schmidt: forward from the w row, up from the y row,
+/// right from the x row), the eye from its null space ([`eye_of`]).
+pub fn view_and_projection(pixel_from_world: &Mat4, size: [u32; 2]) -> Option<([f32; 16], [f32; 16])> {
+    let m = pixel_from_world;
+    let row = |r: usize| [m[0][r] as f64, m[1][r] as f64, m[2][r] as f64];
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let unit = |a: [f64; 3]| {
+        let l = dot(a, a).sqrt();
+        (l > 1e-12 && l.is_finite()).then(|| a.map(|x| x / l))
+    };
+    let reject = |a: [f64; 3], n: [f64; 3]| {
+        let d = dot(a, n);
+        [a[0] - d * n[0], a[1] - d * n[1], a[2] - d * n[2]]
+    };
+    let f = unit(row(3))?;
+    // Pixel y grows downward: the y row's direction points down.
+    let down = unit(reject(row(1), f))?;
+    let up = down.map(|x| -x);
+    let right = unit(reject(reject(row(0), f), up))?;
+    let eye = eye_of(m)?.map(|x| x as f64);
+    let t = |a: [f64; 3]| -dot(a, eye) as f32;
+    let (r, u) = (right.map(|x| x as f32), up.map(|x| x as f32));
+    let fw = f.map(|x| x as f32);
+    let view: Mat4 = [[r[0], u[0], fw[0], 0.0], [r[1], u[1], fw[1], 0.0], [r[2], u[2], fw[2], 0.0], [t(right), t(up), t(f), 1.0]];
+    let (w, h) = (size[0].max(1) as f32, size[1].max(1) as f32);
+    let ndc_from_pixel: Mat4 = [[2.0 / w, 0.0, 0.0, 0.0], [0.0, -2.0 / h, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [-1.0, 1.0, 0.0, 1.0]];
+    let proj = super::mul(&super::mul(&ndc_from_pixel, m), &super::invert(&view)?);
+    let flat = |a: &Mat4| -> [f32; 16] { std::array::from_fn(|i| a[i / 4][i % 4]) };
+    Some((flat(&view), flat(&proj)))
 }
 
 /// A material map from a texture pack (`<id>_normal.png` and so on), RGBA8
@@ -348,13 +374,20 @@ struct MapStore {
     owners: Vec<Vec<u64>>,
     last_used: Vec<u64>,
     frame: u64,
-    texture: wgpu::Texture,
-    bg: wgpu::BindGroup,
+    /// The array on the GPU (made at the first render) and how many slots
+    /// it holds; remade when `cap` grew.
+    image: Option<Image>,
+    image_cap: u32,
+    /// Slots whose layers changed since the last upload.
+    dirty: Vec<u32>,
     cap: u32,
     full_warned: bool,
 }
 
 const PRE_DRAW_STRIDE: u64 = std::mem::size_of::<PreDraw>() as u64;
+const PRE_FRAME_SIZE: u64 = std::mem::size_of::<PreFrame>() as u64;
+const PRE_VERTEX_SIZE: u64 = std::mem::size_of::<PreVertex>() as u64;
+const COMP_SIZE: u64 = std::mem::size_of::<Comp>() as u64;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -379,7 +412,10 @@ const KEY_SHINY: u64 = 0xc2b2_ae3d_27d4_eb4f;
 /// A level mesh split by texture group, in its own space.
 struct StageGeo {
     groups: Vec<StageGroup>,
-    vbuf: wgpu::Buffer,
+    vbuf: Buffer,
+    /// The path tracer's prepass vertices ([`PtVertex`], same order), made
+    /// the first time path tracing draws the mesh.
+    pt_vbuf: Option<Buffer>,
 }
 
 struct StageGroup {
@@ -405,6 +441,12 @@ struct TexInfo {
     w: u32,
     h: u32,
     rgba: Vec<u8>,
+    /// The path tracer's copy: at most 256 texels a side (PS2 textures are
+    /// rarely bigger), and the mean colour, linear (when it has no layer).
+    full_w: u32,
+    full_h: u32,
+    full: Vec<u8>,
+    mean: [f32; 3],
     roughness: f32,
     /// Lowest texel alpha (PS2 scale, 0x80 = 1.0): a part whose alpha test
     /// every texel passes is traced as opaque (no any-hit work).
@@ -418,21 +460,50 @@ enum Collected {
 
 struct Targets {
     size: [u32; 2],
-    _depth: wgpu::Texture,
-    depth_view: wgpu::TextureView,
-    _normal: wgpu::Texture,
-    normal_view: wgpu::TextureView,
-    _info: wgpu::Texture,
-    info_view: wgpu::TextureView,
-    color_copy: wgpu::Texture,
-    color_copy_view: wgpu::TextureView,
-    game_depth: wgpu::Texture,
-    game_depth_view: wgpu::TextureView,
+    /// Prepass depth, normal and roughness, and kind / material info.
+    depth: Image,
+    normal: Image,
+    info: Image,
+    /// Copies of the game's colour and depth: the composite samples them
+    /// while it draws into the colour target.
+    color_copy: Image,
+    game_depth: Image,
+}
+
+impl Targets {
+    fn images(&self) -> [Image; 5] {
+        [self.depth, self.normal, self.info, self.color_copy, self.game_depth]
+    }
+}
+
+/// GPU objects to free at the next [`GameRt::render`] (or
+/// [`GameRt::destroy`]): dropped by calls that take no GPU.
+#[derive(Default)]
+struct Trash {
+    buffers: Vec<Buffer>,
+    images: Vec<Image>,
+    views: Vec<RtView>,
+    pt_views: Vec<PtView>,
+}
+
+impl Trash {
+    fn empty(&mut self, gpu: &mut dyn RtGpu) {
+        for b in self.buffers.drain(..) {
+            gpu.destroy_buffer(b);
+        }
+        for i in self.images.drain(..) {
+            gpu.destroy_image(i);
+        }
+        for v in self.views.drain(..) {
+            v.destroy(gpu);
+        }
+        for v in self.pt_views.drain(..) {
+            v.destroy(gpu);
+        }
+    }
 }
 
 pub struct GameRt {
-    device: wgpu::Device,
-    queue: wgpu::Queue,
     scene: RtScene,
     view: Option<RtView>,
     quality: RtQuality,
@@ -450,58 +521,119 @@ pub struct GameRt {
     stages: HashMap<MeshKey, StageGeo>,
     items: Vec<Collected>,
     targets: Option<Targets>,
-    color_format: wgpu::TextureFormat,
-    pre_pipeline: wgpu::RenderPipeline,
-    pre_frame_buf: wgpu::Buffer,
-    pre_frame_bg: wgpu::BindGroup,
-    pre_draw_buf: wgpu::Buffer,
-    pre_draw_bg: wgpu::BindGroup,
-    map_layout: wgpu::BindGroupLayout,
-    map_sampler: wgpu::Sampler,
+    color_format: Format,
+    pre_pipeline: Pipeline,
+    pre_frame_buf: Buffer,
+    pre_draw_buf: Buffer,
+    map_sampler: Sampler,
     maps: MapStore,
-    pre_draw_layout: wgpu::BindGroupLayout,
-    model_vbuf: wgpu::Buffer,
-    model_ibuf: wgpu::Buffer,
-    comp_pipeline: wgpu::RenderPipeline,
-    comp_buf: wgpu::Buffer,
+    model_vbuf: Buffer,
+    model_ibuf: Buffer,
+    comp_pipeline: Pipeline,
+    comp_buf: Buffer,
     prev_pixel_from_world: Option<Mat4>,
     /// Mesh generation the static scene was built for (area loads bump it).
     generation: Option<u32>,
     reset_history: bool,
+    /// The preset changed: the view takes the new settings at the next
+    /// render.
+    settings_changed: bool,
+    trash: Trash,
     pub stats: GameRtStats,
-    times: Option<GpuTimes>,
-    /// Read-back buffer the last frame's timestamps went to, mapped after
-    /// its submit ([`GameRt::submitted`]).
-    times_pending: Option<usize>,
+    /// `SOR_RT_GPU_TIMES=1`: [`GameRt::gpu_times`] reports.
+    times: bool,
+    /// Path tracing ([`Self::set_path_tracing`]).
+    path_tracing: bool,
+    /// The path tracer's knobs (`SOR_RT_TUNE` overrides at start); changes
+    /// reach the view at the next render.
+    pub pt_settings: PtSettings,
+    pt: Option<PtState>,
+    /// The game's textures at full size for the path tracer's prepass.
+    albedo: AlbedoStore,
+    /// Last frame's skinned world positions per (draw key, occurrence).
+    prev_skinned: HashMap<(u64, u32), Vec<[f32; 3]>>,
+    /// `SOR_RT_VIEW` for the path tracer's composite.
+    pt_debug: u32,
 }
 
-fn texture(device: &wgpu::Device, label: &str, size: [u32; 2], format: wgpu::TextureFormat, usage: wgpu::TextureUsages) -> (wgpu::Texture, wgpu::TextureView) {
-    let t = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some(label),
-        size: wgpu::Extent3d {
-            width: size[0].max(1),
-            height: size[1].max(1),
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+/// The path tracer's GPU objects (made at its first frame).
+struct PtState {
+    view: PtView,
+    pre_pipeline: Pipeline,
+    comp_pipeline: Pipeline,
+    pre_frame_buf: Buffer,
+    comp_buf: Buffer,
+    model_vbuf: Buffer,
+    /// Prepass targets beyond [`Targets`]: albedo, baked light, motion.
+    albedo: Image,
+    bake: Image,
+    motion: Image,
+    size: [u32; 2],
+    /// [`GameRt::render_pt`] recorded a frame [`GameRt::composite_pt`] has
+    /// not shown yet.
+    pending: bool,
+    /// The last [`GameRt::render_pt`] frame's camera (world to render
+    /// pixel and depth) and whether it dropped history.
+    pixel_from_world: Mat4,
+    reset: bool,
+}
+
+/// This frame's camera, lights and prepass draws ([`GameRt::collect`]).
+struct Frame {
+    t0: std::time::Instant,
+    size: [u32; 2],
+    pfw: Mat4,
+    wfp: Mat4,
+    eye: [f32; 3],
+    lights: Vec<RtLight>,
+    ambient: [f32; 3],
+    draws: Vec<PreDraw>,
+    stage_calls: Vec<(u32, MeshKey, usize)>,
+    model_calls: Vec<(u32, u32, u32)>,
+    model_verts: Vec<PreVertex>,
+    model_idx: Vec<u32>,
+    st: GameRtStats,
+    pt_model_verts: Vec<PtVertex>,
+    point_lights: Vec<RtLight>,
+}
+
+/// Side of the path tracer's albedo layers.
+const ALBEDO_LAYER: u32 = 256;
+
+/// Most albedo layers (`SOR_RT_ALBEDO_SLOTS`, default 192: 48 MB).
+fn albedo_slots() -> u32 {
+    std::env::var("SOR_RT_ALBEDO_SLOTS").ok().and_then(|v| v.parse().ok()).unwrap_or(192u32).clamp(1, 1024)
+}
+
+/// The game's textures as one array the path tracer's prepass samples, one
+/// 256 x 256 layer per texture id; when every layer is taken, the least
+/// recently drawn is reused.
+#[derive(Default)]
+struct AlbedoStore {
+    slot_of: HashMap<u64, u32>,
+    /// Texture id in each slot.
+    ids: Vec<u64>,
+    last_used: Vec<u64>,
+    frame: u64,
+    image: Option<Image>,
+    image_cap: u32,
+    dirty: Vec<u32>,
+    full_warned: bool,
+}
+
+fn texture(gpu: &mut dyn RtGpu, label: &str, size: [u32; 2], format: Format, target: bool) -> Image {
+    gpu.create_image(&ImageDesc {
+        label,
+        width: size[0].max(1),
+        height: size[1].max(1),
+        layers: 1,
         format,
-        usage,
-        view_formats: &[],
-        texture_binding_view_dimension: None,
-    });
-    let v = t.create_view(&Default::default());
-    (t, v)
+        usage: ImageUsage { sampled: true, storage: false, target },
+    })
 }
 
-fn buffer(device: &wgpu::Device, label: &str, size: u64, usage: wgpu::BufferUsages) -> wgpu::Buffer {
-    device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some(label),
-        size: size.max(16),
-        usage: usage | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    })
+fn buffer(gpu: &mut dyn RtGpu, label: &str, size: u64, usage: BufferUsage) -> Buffer {
+    gpu.create_buffer(label, size.max(16), usage)
 }
 
 fn hash64(parts: &[u64]) -> u64 {
@@ -638,158 +770,44 @@ fn small_copy(w: u32, h: u32, rgba: &[u8], max: u32) -> (u32, u32, Vec<u8>) {
 }
 
 impl GameRt {
-    /// Whether ray tracing can run on this device.
-    pub fn supported(device: &wgpu::Device) -> bool {
-        RtScene::supported(device)
+    /// Whether ray tracing can run on this backend.
+    pub fn supported(gpu: &dyn RtGpu) -> bool {
+        gpu.ray_tracing()
     }
 
     /// `color_format` is the format of the frame buffers it composites into.
-    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, color_format: wgpu::TextureFormat) -> Self {
+    pub fn new(gpu: &mut dyn RtGpu, color_format: Format) -> Self {
         let source = format!("{}\n{}", include_str!("../backend/pbr.wgsl"), include_str!("../backend/rt_game.wgsl"));
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("rt game"),
-            source: wgpu::ShaderSource::Wgsl(source.into()),
-        });
-        let uniform = |binding, dynamic| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Uniform,
-                has_dynamic_offset: dynamic,
-                min_binding_size: None,
-            },
-            count: None,
-        };
-        let frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("rt pre frame"),
-            entries: &[uniform(0, false)],
-        });
-        let pre_draw_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("rt pre draw"),
-            entries: &[uniform(0, true)],
-        });
-        let map_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("rt pre maps"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2Array,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
+        let map_sampler = gpu.create_sampler(true, true);
+        let pre_pipeline = gpu.raster_pipeline(&RasterDesc {
+            label: "rt prepass",
+            wgsl: &source,
+            vs: "vs_pre",
+            fs: "fs_pre",
+            vertex_stride: PRE_VERTEX_SIZE as u32,
+            attributes: &[
+                VertexAttr { location: 0, format: VertexFormat::Float32x3, offset: 0 },
+                VertexAttr { location: 1, format: VertexFormat::Float32x3, offset: 12 },
+                VertexAttr { location: 2, format: VertexFormat::Float32x2, offset: 24 },
             ],
+            targets: &[ColorTarget { format: PREPASS_NORMAL_FORMAT, write_alpha: true }, ColorTarget { format: Format::Rgba8Unorm, write_alpha: true }],
+            // The GS keeps the larger Z.
+            depth: Some(DepthState { format: Format::Depth32Float, compare: Compare::Greater, write: true }),
         });
-        let map_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("rt pre maps"),
-            address_mode_u: wgpu::AddressMode::Repeat,
-            address_mode_v: wgpu::AddressMode::Repeat,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
-            ..Default::default()
+        let pre_frame_buf = buffer(gpu, "rt pre frame", PRE_FRAME_SIZE, BufferUsage::UNIFORM);
+        let pre_draw_buf = buffer(gpu, "rt pre draws", PRE_DRAW_STRIDE * 256, BufferUsage::UNIFORM);
+        let comp_pipeline = gpu.raster_pipeline(&RasterDesc {
+            label: "rt composite",
+            wgsl: &source,
+            vs: "vs_full",
+            fs: "fs_comp",
+            vertex_stride: 0,
+            attributes: &[],
+            // The target's alpha is the game's (post effects read it).
+            targets: &[ColorTarget { format: color_format, write_alpha: false }],
+            depth: None,
         });
-        let maps = MapStore::new(device, &map_layout, &map_sampler, 1);
-        let pre_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("rt pre"),
-            bind_group_layouts: &[Some(&frame_layout), Some(&pre_draw_layout), Some(&map_layout)],
-            immediate_size: 0,
-        });
-        let pre_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("rt prepass"),
-            layout: Some(&pre_layout),
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: Some("vs_pre"),
-                compilation_options: Default::default(),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<PreVertex>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2],
-                })],
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: Some(true),
-                // The GS keeps the larger Z.
-                depth_compare: Some(wgpu::CompareFunction::Greater),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some("fs_pre"),
-                compilation_options: Default::default(),
-                targets: &[
-                    Some(wgpu::ColorTargetState {
-                        format: PREPASS_NORMAL_FORMAT,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    }),
-                    Some(wgpu::ColorTargetState {
-                        format: wgpu::TextureFormat::Rgba8Unorm,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    }),
-                ],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
-        let pre_frame_buf = buffer(device, "rt pre frame", std::mem::size_of::<PreFrame>() as u64, wgpu::BufferUsages::UNIFORM);
-        let pre_frame_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("rt pre frame"),
-            layout: &frame_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: pre_frame_buf.as_entire_binding(),
-            }],
-        });
-        let pre_draw_buf = buffer(device, "rt pre draws", PRE_DRAW_STRIDE * 256, wgpu::BufferUsages::UNIFORM);
-        let pre_draw_bg = Self::draw_bg(device, &pre_draw_layout, &pre_draw_buf);
-
-        let comp_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("rt composite"),
-            layout: None,
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: Some("vs_full"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            primitive: Default::default(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some("fs_comp"),
-                compilation_options: Default::default(),
-                // The target's alpha is the game's (post effects read it).
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: color_format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::COLOR,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
-        let comp_buf = buffer(device, "rt composite", std::mem::size_of::<Comp>() as u64, wgpu::BufferUsages::UNIFORM);
+        let comp_buf = buffer(gpu, "rt composite", COMP_SIZE, BufferUsage::UNIFORM);
         let debug_view = match std::env::var("SOR_RT_VIEW").as_deref() {
             Ok("vis") | Ok("shadows") => 1,
             Ok("ao") => 2,
@@ -802,9 +820,7 @@ impl GameRt {
             _ => 0,
         };
         GameRt {
-            device: device.clone(),
-            queue: queue.clone(),
-            scene: RtScene::new(device, queue),
+            scene: RtScene::new(),
             view: None,
             quality: RtQuality::Off,
             tuning: Tuning::from_env(),
@@ -822,43 +838,73 @@ impl GameRt {
             color_format,
             pre_pipeline,
             pre_frame_buf,
-            pre_frame_bg,
             pre_draw_buf,
-            pre_draw_bg,
-            map_layout,
             map_sampler,
-            maps,
-            pre_draw_layout,
-            model_vbuf: buffer(device, "rt pre model verts", 1 << 16, wgpu::BufferUsages::VERTEX),
-            model_ibuf: buffer(device, "rt pre model indices", 1 << 16, wgpu::BufferUsages::INDEX),
+            maps: MapStore::new(1),
+            model_vbuf: buffer(gpu, "rt pre model verts", 1 << 16, BufferUsage::VERTEX),
+            model_ibuf: buffer(gpu, "rt pre model indices", 1 << 16, BufferUsage::INDEX),
             comp_pipeline,
             comp_buf,
             prev_pixel_from_world: None,
             generation: None,
             reset_history: true,
+            settings_changed: false,
+            trash: Trash::default(),
             stats: GameRtStats::default(),
-            times: if std::env::var("SOR_RT_GPU_TIMES").is_ok_and(|v| v == "1") {
-                GpuTimes::new(device, queue)
-            } else {
-                None
+            times: std::env::var("SOR_RT_GPU_TIMES").is_ok_and(|v| v == "1"),
+            path_tracing: std::env::var("SOR_RT_PT").is_ok_and(|v| v == "1"),
+            pt_settings: PtSettings::from_env(PtSettings::default()),
+            pt: None,
+            albedo: AlbedoStore::default(),
+            prev_skinned: HashMap::new(),
+            pt_debug: match std::env::var("SOR_RT_VIEW").as_deref() {
+                Ok("pt_noisy") => 1,
+                Ok("pt_albedo") => 2,
+                Ok("pt_normal") => 3,
+                Ok("pt_motion") => 4,
+                Ok("pt_match") => 5,
+                _ => 0,
             },
-            times_pending: None,
         }
     }
 
-    fn draw_bg(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, buf: &wgpu::Buffer) -> wgpu::BindGroup {
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("rt pre draw"),
-            layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                    buffer: buf,
-                    offset: 0,
-                    size: wgpu::BufferSize::new(std::mem::size_of::<PreDraw>() as u64),
-                }),
-            }],
-        })
+    /// Frees every GPU object (before the backend goes away). Pipelines
+    /// and samplers live as long as the backend.
+    pub fn destroy(&mut self, gpu: &mut dyn RtGpu) {
+        self.trash.empty(gpu);
+        self.scene.destroy(gpu);
+        if let Some(v) = self.view.take() {
+            v.destroy(gpu);
+        }
+        if let Some(t) = self.targets.take() {
+            for i in t.images() {
+                gpu.destroy_image(i);
+            }
+        }
+        for (_, g) in self.stages.drain() {
+            gpu.destroy_buffer(g.vbuf);
+            if let Some(b) = g.pt_vbuf {
+                gpu.destroy_buffer(b);
+            }
+        }
+        if let Some(i) = self.maps.image.take() {
+            gpu.destroy_image(i);
+        }
+        if let Some(p) = self.pt.take() {
+            p.view.destroy(gpu);
+            for b in [p.pre_frame_buf, p.comp_buf, p.model_vbuf] {
+                gpu.destroy_buffer(b);
+            }
+            for i in [p.albedo, p.bake, p.motion] {
+                gpu.destroy_image(i);
+            }
+        }
+        if let Some(i) = self.albedo.image.take() {
+            gpu.destroy_image(i);
+        }
+        for b in [self.pre_frame_buf, self.pre_draw_buf, self.model_vbuf, self.model_ibuf, self.comp_buf] {
+            gpu.destroy_buffer(b);
+        }
     }
 
     fn settings(&self) -> RtSettings {
@@ -877,20 +923,23 @@ impl GameRt {
         }
     }
 
-    /// After the encoder `render` recorded into was submitted: starts the
-    /// read-back of its GPU timestamps.
-    pub fn submitted(&mut self) {
-        if let (Some(t), Some(i)) = (self.times.as_mut(), self.times_pending.take()) {
-            t.map(i);
+    /// Average GPU ms per phase ([`PHASES`], 0 for a phase that did not
+    /// run) since the last call, with `SOR_RT_GPU_TIMES=1` and the backend's
+    /// timers on. Takes the backend's times ([`RtGpu::take_times`]), so
+    /// phases other code timed on the same backend are dropped.
+    pub fn gpu_times(&mut self, gpu: &mut dyn RtGpu) -> Option<[f32; NPH]> {
+        if !self.times {
+            return None;
         }
-    }
-
-    /// Average GPU ms per phase ([`PHASES`]) since the last call, with
-    /// `SOR_RT_GPU_TIMES=1`.
-    pub fn gpu_times(&mut self) -> Option<[f32; NPH]> {
-        let t = self.times.as_mut()?;
-        t.collect(&self.device);
-        t.take()
+        let mut out = [0.0f32; NPH];
+        let mut any = false;
+        for (name, ms) in gpu.take_times()? {
+            if let Some(k) = PHASES.iter().position(|&p| p == name) {
+                out[k] = ms;
+                any = true;
+            }
+        }
+        any.then_some(out)
     }
 
     /// Full style: levels and props cast shadows, no brightness floor,
@@ -922,27 +971,61 @@ impl GameRt {
         self.quality
     }
 
-    /// Sets the preset. Off drops the per-view targets and history.
+    /// Sets the preset. Off drops the per-view targets and history (their
+    /// GPU objects are freed at the next [`Self::render`] or
+    /// [`Self::destroy`]); another preset reaches the view at the next
+    /// render.
     pub fn set_quality(&mut self, q: RtQuality) {
         if q == self.quality {
             return;
         }
         self.quality = q;
         if q == RtQuality::Off {
-            self.view = None;
-            self.targets = None;
-            self.items.clear();
-        } else {
-            let s = self.settings();
-            if let Some(v) = self.view.as_mut() {
-                v.set_settings(s);
+            self.trash.views.extend(self.view.take());
+            if let Some(t) = self.targets.take() {
+                self.trash.images.extend(t.images());
             }
+            self.items.clear();
+            self.settings_changed = false;
+        } else {
+            self.settings_changed = true;
         }
         self.reset_history = true;
     }
 
+    /// Ray tracing runs: a preset other than Off, or path tracing.
     pub fn enabled(&self) -> bool {
-        self.quality != RtQuality::Off
+        self.quality != RtQuality::Off || self.path_tracing
+    }
+
+    pub fn path_tracing(&self) -> bool {
+        self.path_tracing
+    }
+
+    /// Path-traced lighting instead of the hybrid relighting (`SOR_RT_PT=1`
+    /// at start). Works with any preset, Off included; the knobs are
+    /// [`Self::pt_settings`]. The other mode's per-view objects are freed at
+    /// the next render, and history restarts.
+    pub fn set_path_tracing(&mut self, on: bool) {
+        if on == self.path_tracing {
+            return;
+        }
+        self.path_tracing = on;
+        if on {
+            self.trash.views.extend(self.view.take());
+        } else if let Some(p) = self.pt.take() {
+            self.trash.pt_views.push(p.view);
+            self.trash.buffers.extend([p.pre_frame_buf, p.comp_buf, p.model_vbuf]);
+            self.trash.images.extend([p.albedo, p.bake, p.motion]);
+        }
+        if let Some(t) = self.targets.take() {
+            self.trash.images.extend(t.images());
+        }
+        if !self.enabled() {
+            self.items.clear();
+        }
+        self.settings_changed = false;
+        self.reset_history = true;
     }
 
     /// A model mesh the renderer received (each once).
@@ -954,7 +1037,10 @@ impl GameRt {
     /// A level mesh the renderer received (each once).
     pub fn add_stage_mesh(&mut self, key: MeshKey, mesh: &StageMesh) {
         self.stage_src.insert(key, mesh.clone());
-        self.stages.remove(&key);
+        if let Some(old) = self.stages.remove(&key) {
+            self.trash.buffers.push(old.vbuf);
+            self.trash.buffers.extend(old.pt_vbuf);
+        }
     }
 
     /// A texture a native draw used, by its content id (each once).
@@ -964,6 +1050,9 @@ impl GameRt {
         }
         let (sw, sh, small) = small_copy(w, h, rgba, 64);
         let roughness = guess_roughness(&small);
+        let (full_w, full_h, full) = small_copy(w, h, rgba, ALBEDO_LAYER);
+        let n = (small.len() / 4).max(1) as f32;
+        let mean = std::array::from_fn(|c| (small.chunks_exact(4).map(|p| p[c] as f32 / 255.0).sum::<f32>() / n).powf(2.2));
         let min_alpha = rgba[..(w * h * 4) as usize].chunks_exact(4).map(|c| c[3]).min().unwrap_or(0);
         self.textures.insert(
             id,
@@ -971,6 +1060,10 @@ impl GameRt {
                 w: sw,
                 h: sh,
                 rgba: small,
+                full_w,
+                full_h,
+                full,
+                mean,
                 roughness,
                 min_alpha,
             },
@@ -995,7 +1088,7 @@ impl GameRt {
             return;
         }
         self.maps.frame = self.stats.frames + 1;
-        let Ok(info) = self.maps.add(&self.device, &self.queue, &self.map_layout, &self.map_sampler, maps) else { return };
+        let Ok(info) = self.maps.add(maps) else { return };
         if info.is_some() && std::env::var_os("SOR_RENDER_STATS").is_some() {
             let kinds: Vec<&str> = maps.iter().map(|m| m.kind).collect();
             eprintln!("ray tracing: texture {id:016x} uses pack maps {}", kinds.join(", "));
@@ -1078,52 +1171,33 @@ impl GameRt {
         (pid, m.roughness, m.metallic)
     }
 
-    fn ensure_targets(&mut self, size: [u32; 2]) {
+    fn ensure_targets(&mut self, gpu: &mut dyn RtGpu, size: [u32; 2]) {
         if self.targets.as_ref().is_some_and(|t| t.size == size) {
             return;
         }
-        let d = &self.device;
-        use wgpu::TextureUsages as U;
-        let (depth, depth_view) = texture(
-            d,
-            "rt pre depth",
-            size,
-            wgpu::TextureFormat::Depth32Float,
-            U::RENDER_ATTACHMENT | U::TEXTURE_BINDING,
-        );
-        let (normal, normal_view) = texture(d, "rt pre normal", size, PREPASS_NORMAL_FORMAT, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING);
-        let (info, info_view) = texture(
-            d,
-            "rt pre info",
-            size,
-            wgpu::TextureFormat::Rgba8Unorm,
-            U::RENDER_ATTACHMENT | U::TEXTURE_BINDING,
-        );
-        let (color_copy, color_copy_view) = texture(d, "rt scene colour", size, self.color_format, U::COPY_DST | U::TEXTURE_BINDING);
-        let (game_depth, game_depth_view) = texture(d, "rt game depth", size, wgpu::TextureFormat::Depth32Float, U::COPY_DST | U::TEXTURE_BINDING);
-        self.targets = Some(Targets {
-            size,
-            _depth: depth,
-            depth_view,
-            _normal: normal,
-            normal_view,
-            _info: info,
-            info_view,
-            color_copy,
-            color_copy_view,
-            game_depth,
-            game_depth_view,
-        });
+        if let Some(old) = self.targets.take() {
+            for i in old.images() {
+                gpu.destroy_image(i);
+            }
+        }
+        let depth = texture(gpu, "rt pre depth", size, Format::Depth32Float, true);
+        let normal = texture(gpu, "rt pre normal", size, PREPASS_NORMAL_FORMAT, true);
+        let info = texture(gpu, "rt pre info", size, Format::Rgba8Unorm, true);
+        let color_copy = texture(gpu, "rt scene colour", size, self.color_format, false);
+        let game_depth = texture(gpu, "rt game depth", size, Format::Depth32Float, false);
+        self.targets = Some(Targets { size, depth, normal, info, color_copy, game_depth });
         match self.view.as_mut() {
-            Some(v) => v.resize(size),
-            None => self.view = Some(RtView::new(&self.device, &self.queue, size, self.settings())),
+            Some(v) => v.resize(gpu, size),
+            // The path tracer has its own view (`PtState`).
+            None if self.path_tracing => {}
+            None => self.view = Some(RtView::new(gpu, size, self.settings())),
         }
         self.reset_history = true;
     }
 
     /// Splits a level mesh by texture group and uploads its prepass copy;
     /// the static meshes go to the scene.
-    fn stage_geo(&mut self, key: MeshKey) -> bool {
+    fn stage_geo(&mut self, gpu: &mut dyn RtGpu, key: MeshKey) -> bool {
         if self.stages.contains_key(&key) {
             return true;
         }
@@ -1175,32 +1249,22 @@ impl GameRt {
                 hi,
             });
         }
-        let vbuf = buffer(
-            &self.device,
-            "rt pre level",
-            (pre.len().max(1) * std::mem::size_of::<PreVertex>()) as u64,
-            wgpu::BufferUsages::VERTEX,
-        );
+        let vbuf = buffer(gpu, "rt pre level", pre.len().max(1) as u64 * PRE_VERTEX_SIZE, BufferUsage::VERTEX);
         if !pre.is_empty() {
-            self.queue.write_buffer(&vbuf, 0, bytemuck::cast_slice(&pre));
+            gpu.write_buffer(vbuf, 0, bytemuck::cast_slice(&pre));
         }
-        self.stages.insert(key, StageGeo { groups, vbuf });
+        self.stages.insert(key, StageGeo { groups, vbuf, pt_vbuf: None });
         true
     }
 
-    /// Runs this frame's ray tracing over the collected items and
-    /// composites it into `target`. Returns false (and draws nothing) when
-    /// there was nothing to trace.
-    pub fn render(&mut self, enc: &mut wgpu::CommandEncoder, target: &RtTarget) -> bool {
-        let items = std::mem::take(&mut self.items);
-        if !self.enabled() || items.is_empty() {
-            return false;
-        }
+    /// This frame's camera, lights, scene instances and prepass draws from
+    /// the collected items (shared by both lighting modes; `pt` adds what
+    /// the path tracer needs).
+    fn collect(&mut self, gpu: &mut dyn RtGpu, target: &RtTarget, items: &[Collected], pt: bool) -> Option<Frame> {
         let t0 = std::time::Instant::now();
-        let ext = target.color.size();
-        let size = [ext.width, ext.height];
-        if target.depth.size() != ext {
-            return false;
+        let size = gpu.image_size(target.color);
+        if gpu.image_size(target.depth) != size {
+            return None;
         }
         // The world: the scene camera of the characters (their joints are
         // object to world), else the first level part's.
@@ -1215,14 +1279,14 @@ impl GameRt {
         let camera = match (first_model, first_stage) {
             (Some(d), _) => d.camera,
             (None, Some(d)) => d.camera,
-            _ => return false,
+            _ => return None,
         };
         let screen = screen_matrix(&camera.ws, camera.offset);
         let texels = [size[0] as f32 / target.gs_size[0].max(1.0), size[1] as f32 / target.gs_size[1].max(1.0)];
         let dscale = reference::depth_scale(target.zpsm);
         let pfw = pixel_from_world(&screen, texels, dscale);
-        let Some(wfp) = world_from_pixel(&screen, texels, dscale) else { return false };
-        let Some(screen_inv) = invert(&screen) else { return false };
+        let wfp = world_from_pixel(&screen, texels, dscale)?;
+        let screen_inv = invert(&screen)?;
         let eye = eye_of(&screen).unwrap_or([0.0; 3]);
 
         // Lights: the characters' three directional lights and ambient.
@@ -1264,13 +1328,24 @@ impl GameRt {
         if gen.is_some() && gen != self.generation {
             if self.generation.is_some() {
                 self.scene.clear();
-                self.stages.clear();
+                for (_, g) in self.stages.drain() {
+                    gpu.destroy_buffer(g.vbuf);
+                    if let Some(b) = g.pt_vbuf {
+                        gpu.destroy_buffer(b);
+                    }
+                }
                 self.reset_history = true;
             }
             self.generation = gen;
         }
 
-        self.ensure_targets(size);
+        if std::mem::take(&mut self.settings_changed) {
+            let s = self.settings();
+            if let Some(v) = self.view.as_mut() {
+                v.set_settings(gpu, s);
+            }
+        }
+        self.ensure_targets(gpu, size);
 
         // Geometry: scene instances and prepass draws.
         let identity: Mat4 = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
@@ -1286,8 +1361,16 @@ impl GameRt {
             ..Default::default()
         };
         self.maps.frame = st.frames;
+        self.albedo.frame = st.frames;
         let debug2 = std::env::var("SOR_RT_DEBUG").as_deref() == Ok("2");
-        for c in &items {
+        // Path tracing: prepass vertices with last frame's positions, the
+        // stage point lights, and this frame's skinned positions for the
+        // next frame's motion vectors (by draw key and occurrence).
+        let mut pt_model_verts: Vec<PtVertex> = Vec::new();
+        let mut point_lights: Vec<RtLight> = Vec::new();
+        let mut skinned_seen: HashMap<u64, u32> = HashMap::new();
+        let mut skinned_now: HashMap<(u64, u32), Vec<[f32; 3]>> = HashMap::new();
+        for c in items {
             match c {
                 Collected::Models(set) => {
                     // Only skinned models (characters, animals) cast shadow
@@ -1295,7 +1378,8 @@ impl GameRt {
                     // models) would black out characters indoors, as the
                     // game's character light ignores them.
                     let casts = self.tuning.prop_shadows || set.draws.iter().any(|d| d.joints.len() > 1);
-                    let model_mask = if casts { MASK_ALL } else { MASK_ALL & !MASK_SHADOW };
+                    // The path tracer shadows with everything.
+                    let model_mask = if casts || pt { MASK_ALL } else { MASK_ALL & !MASK_SHADOW };
                     // Parts the game draws with its specular light map.
                     let shiny: Vec<MeshKey> = set
                         .draws
@@ -1357,16 +1441,37 @@ impl GameRt {
                             });
                         }
                         if opaque_blend && d.program != ModelProgram::Unlit {
-                            let base = model_verts.len() as u32;
+                            let base = if pt { pt_model_verts.len() } else { model_verts.len() } as u32;
                             let first = model_idx.len() as u32;
-                            model_verts.extend_from_slice(&pv);
+                            let mut pad = [0.0; 40];
+                            if pt {
+                                let key = hash64(&[d.part.instance as u64, d.part.part as u64, mesh_word(d.mesh), 0x4d4f]);
+                                let seen = skinned_seen.entry(key).or_insert(0);
+                                let occ = *seen;
+                                *seen += 1;
+                                // Last frame's skinned positions when the
+                                // same draw had the same vertex count, else
+                                // the current ones (camera motion only).
+                                let prev = self.prev_skinned.get(&(key, occ)).filter(|p| p.len() == pv.len());
+                                pt_model_verts.extend(pv.iter().enumerate().map(|(i, v)| PtVertex {
+                                    pos: v.pos,
+                                    normal: v.normal,
+                                    uv: v.uv,
+                                    prev: prev.map_or(v.pos, |p| p[i]),
+                                    color: [255; 4],
+                                }));
+                                skinned_now.insert((key, occ), pv.iter().map(|v| v.pos).collect());
+                                pad = self.pt_pad(tex, false);
+                            } else {
+                                model_verts.extend_from_slice(&pv);
+                            }
                             model_idx.extend(indices.iter().map(|i| i + base));
                             model_calls.push((draws.len() as u32, first, indices.len() as u32));
                             draws.push(PreDraw {
                                 model: identity,
                                 params: [rough, metal, KIND_MODEL, is_shiny as u32 as f32],
                                 maps: self.maps.params(tex),
-                                _pad: [0.0; 40],
+                                _pad: pad,
                             });
                         }
                         st.model_draws += 1;
@@ -1375,7 +1480,7 @@ impl GameRt {
                 }
                 Collected::Stage(set) => {
                     for d in &set.draws {
-                        if !self.stage_geo(d.mesh) {
+                        if !self.stage_geo(gpu, d.mesh) {
                             continue;
                         }
                         // Object to world: the scene camera's inverse after
@@ -1396,6 +1501,9 @@ impl GameRt {
                             model[2][2],
                             model[3][2],
                         ];
+                        if pt && matches!(d.program, StageProgram::Lit | StageProgram::LitBackFace) {
+                            stage_point_lights(&d.lights, &model, &mut point_lights);
+                        }
                         let ngroups = self.stages[&d.mesh].groups.len();
                         let eye_local = invert(&model).map(|inv| {
                             let e = xform(&inv, [eye[0], eye[1], eye[2], 1.0]);
@@ -1430,18 +1538,19 @@ impl GameRt {
                                 continue;
                             }
                             let (pid, rough, metal) = self.material(tex, true, false);
-                            let mask = if self.tuning.level_shadows { MASK_ALL } else { MASK_ALL & !MASK_SHADOW };
+                            let mask = if self.tuning.level_shadows || pt { MASK_ALL } else { MASK_ALL & !MASK_SHADOW };
                             self.scene.add_instance(RtInstance {
                                 transform,
                                 mask,
                                 ..RtInstance::new(skey, pid)
                             });
                             stage_calls.push((draws.len() as u32, d.mesh, g));
+                            let pad = if pt { self.pt_pad(tex, true) } else { [0.0; 40] };
                             draws.push(PreDraw {
                                 model,
                                 params: [rough, metal, KIND_LEVEL, 0.0],
                                 maps: self.maps.params(tex),
-                                _pad: [0.0; 40],
+                                _pad: pad,
                             });
                             st.triangles += count as u64 / 3;
                         }
@@ -1450,13 +1559,56 @@ impl GameRt {
                 }
             }
         }
+        if pt {
+            self.prev_skinned = skinned_now;
+        }
         if draws.is_empty() {
+            return None;
+        }
+        Some(Frame {
+            t0,
+            size,
+            pfw,
+            wfp,
+            eye,
+            lights,
+            ambient,
+            draws,
+            stage_calls,
+            model_calls,
+            model_verts,
+            model_idx,
+            st,
+            pt_model_verts,
+            point_lights,
+        })
+    }
+
+    /// Records this frame's ray tracing over the collected items and the
+    /// composite into `target`. Returns false (and records nothing) when
+    /// there was nothing to trace. Also frees what [`Self::set_quality`]
+    /// and [`Self::add_stage_mesh`] dropped. With GPU timers on, the phases
+    /// are [`PHASES`].
+    ///
+    /// With path tracing on ([`Self::set_path_tracing`]) this is
+    /// [`Self::render_pt`] then [`Self::composite_pt`] with the fallback
+    /// denoiser.
+    pub fn render(&mut self, gpu: &mut dyn RtGpu, target: &RtTarget) -> bool {
+        if self.path_tracing {
+            return self.render_pt(gpu, target) && self.composite_pt(gpu, target, None);
+        }
+        self.trash.empty(gpu);
+        let items = std::mem::take(&mut self.items);
+        if !self.enabled() || items.is_empty() {
             return false;
         }
+        let Some(Frame { t0, size, pfw, wfp, eye, lights, ambient, draws, stage_calls, model_calls, model_verts, model_idx, mut st, .. }) = self.collect(gpu, target, &items, false) else {
+            return false;
+        };
 
         // Uploads.
-        self.queue.write_buffer(
-            &self.pre_frame_buf,
+        gpu.write_buffer(
+            self.pre_frame_buf,
             0,
             bytemuck::bytes_of(&PreFrame {
                 pixel_from_world: pfw,
@@ -1469,33 +1621,30 @@ impl GameRt {
             }),
         );
         let need = draws.len() as u64 * PRE_DRAW_STRIDE;
-        if need > self.pre_draw_buf.size() {
-            self.pre_draw_buf = buffer(&self.device, "rt pre draws", need.next_power_of_two(), wgpu::BufferUsages::UNIFORM);
-            self.pre_draw_bg = Self::draw_bg(&self.device, &self.pre_draw_layout, &self.pre_draw_buf);
+        if need > gpu.buffer_size(self.pre_draw_buf) {
+            gpu.destroy_buffer(self.pre_draw_buf);
+            self.pre_draw_buf = buffer(gpu, "rt pre draws", need.next_power_of_two(), BufferUsage::UNIFORM);
         }
-        self.queue.write_buffer(&self.pre_draw_buf, 0, bytemuck::cast_slice(&draws));
+        gpu.write_buffer(self.pre_draw_buf, 0, bytemuck::cast_slice(&draws));
         if !model_verts.is_empty() {
-            let vb = (model_verts.len() * std::mem::size_of::<PreVertex>()) as u64;
-            if vb > self.model_vbuf.size() {
-                self.model_vbuf = buffer(&self.device, "rt pre model verts", vb.next_power_of_two(), wgpu::BufferUsages::VERTEX);
+            let vb = model_verts.len() as u64 * PRE_VERTEX_SIZE;
+            if vb > gpu.buffer_size(self.model_vbuf) {
+                gpu.destroy_buffer(self.model_vbuf);
+                self.model_vbuf = buffer(gpu, "rt pre model verts", vb.next_power_of_two(), BufferUsage::VERTEX);
             }
             let ib = (model_idx.len() * 4) as u64;
-            if ib > self.model_ibuf.size() {
-                self.model_ibuf = buffer(&self.device, "rt pre model indices", ib.next_power_of_two(), wgpu::BufferUsages::INDEX);
+            if ib > gpu.buffer_size(self.model_ibuf) {
+                gpu.destroy_buffer(self.model_ibuf);
+                self.model_ibuf = buffer(gpu, "rt pre model indices", ib.next_power_of_two(), BufferUsage::INDEX);
             }
-            self.queue.write_buffer(&self.model_vbuf, 0, bytemuck::cast_slice(&model_verts));
-            self.queue.write_buffer(&self.model_ibuf, 0, bytemuck::cast_slice(&model_idx));
+            gpu.write_buffer(self.model_vbuf, 0, bytemuck::cast_slice(&model_verts));
+            gpu.write_buffer(self.model_ibuf, 0, bytemuck::cast_slice(&model_idx));
         }
+        let map_image = self.maps.sync(gpu);
 
-        if let Some(t) = self.times.as_mut() {
-            t.collect(&self.device);
-            enc.write_timestamp(&t.set, 0);
-        }
         // 1. Acceleration structures.
-        self.scene.build(enc);
-        if let Some(t) = self.times.as_ref() {
-            enc.write_timestamp(&t.set, 1);
-        }
+        gpu.timer("build");
+        self.scene.build(gpu);
         let sst = self.scene.stats();
         st.instances = sst.instances;
         st.blas_builds = sst.blas_builds;
@@ -1503,79 +1652,50 @@ impl GameRt {
 
         let tg = self.targets.as_ref().expect("made above");
         // 2. Prepass.
+        gpu.timer("prepass");
         {
-            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("rt prepass"),
-                color_attachments: &[
-                    Some(wgpu::RenderPassColorAttachment {
-                        view: &tg.normal_view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color {
-                                r: 0.0,
-                                g: 0.0,
-                                b: 1.0,
-                                a: 0.0,
-                            }),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    }),
-                    Some(wgpu::RenderPassColorAttachment {
-                        view: &tg.info_view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    }),
-                ],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &tg.depth_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(0.0),
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&self.pre_pipeline);
-            pass.set_bind_group(0, &self.pre_frame_bg, &[]);
-            pass.set_bind_group(2, &self.maps.bg, &[]);
-            for &(slot, key, g) in &stage_calls {
+            let frame = Bind::new(0, 0, uniform(self.pre_frame_buf, PRE_FRAME_SIZE));
+            let maps = Bind::new(2, 0, Res::Texture(map_image));
+            let sampler = Bind::new(2, 1, Res::Sampler(self.map_sampler));
+            let per_draw = |slot: u32| Bind::new(1, 0, Res::Uniform { buffer: self.pre_draw_buf, offset: slot as u64 * PRE_DRAW_STRIDE, size: PRE_DRAW_STRIDE });
+            let binds: Vec<[Bind; 4]> = stage_calls
+                .iter()
+                .map(|c| c.0)
+                .chain(model_calls.iter().map(|c| c.0))
+                .map(|slot| [frame, per_draw(slot), maps, sampler])
+                .collect();
+            let mut calls: Vec<Draw> = Vec::with_capacity(binds.len());
+            for (k, &(_, key, g)) in stage_calls.iter().enumerate() {
                 let geo = &self.stages[&key];
                 let grp = &geo.groups[g];
-                pass.set_bind_group(1, &self.pre_draw_bg, &[(slot as u64 * PRE_DRAW_STRIDE) as u32]);
-                pass.set_vertex_buffer(0, geo.vbuf.slice(..));
-                pass.draw(grp.first..grp.first + grp.count, 0..1);
+                calls.push(Draw { binds: &binds[k], vertices: Some((geo.vbuf, grp.first as u64 * PRE_VERTEX_SIZE)), indices: None, count: grp.count });
             }
-            if !model_calls.is_empty() {
-                pass.set_vertex_buffer(0, self.model_vbuf.slice(..));
-                pass.set_index_buffer(self.model_ibuf.slice(..), wgpu::IndexFormat::Uint32);
-                for &(slot, first, count) in &model_calls {
-                    pass.set_bind_group(1, &self.pre_draw_bg, &[(slot as u64 * PRE_DRAW_STRIDE) as u32]);
-                    pass.draw_indexed(first..first + count, 0, 0..1);
-                }
+            for (k, &(_, first, count)) in model_calls.iter().enumerate() {
+                calls.push(Draw {
+                    binds: &binds[stage_calls.len() + k],
+                    vertices: Some((self.model_vbuf, 0)),
+                    indices: Some((self.model_ibuf, first as u64 * 4)),
+                    count,
+                });
             }
+            gpu.render(
+                self.pre_pipeline,
+                &[Attachment { image: tg.normal, clear: Some([0.0, 0.0, 1.0, 0.0]) }, Attachment { image: tg.info, clear: Some([0.0; 4]) }],
+                Some(DepthAttachment { image: tg.depth, clear: Some(0.0) }),
+                &calls,
+            );
         }
 
-        if let Some(t) = self.times.as_ref() {
-            enc.write_timestamp(&t.set, 2);
-        }
-        // 3. Trace and denoise.
+        // 3. Trace and denoise ("trace", "temporal", "atrous", "resolve").
         let reset = std::mem::take(&mut self.reset_history);
         let prev = self.prev_pixel_from_world.unwrap_or(pfw);
         let view = self.view.as_mut().expect("made with the targets");
-        view.render_stamped(
-            enc,
+        view.render(
+            gpu,
             &self.scene,
             &RtFrameInput {
-                depth: &tg.depth_view,
-                normal_rough: &tg.normal_view,
+                depth: tg.depth,
+                normal_rough: tg.normal,
                 motion: None,
                 world_from_pixel: wfp,
                 prev_pixel_from_world: prev,
@@ -1586,36 +1706,14 @@ impl GameRt {
                 ambient,
                 reset_history: reset,
             },
-            self.times.as_ref().map(|t| (&t.set, 3)),
         );
         self.prev_pixel_from_world = Some(pfw);
 
-        if let Some(t) = self.times.as_ref() {
-            enc.write_timestamp(&t.set, 6);
-        }
         // 4. Composite onto the game's picture.
-        let copy = |enc: &mut wgpu::CommandEncoder, src: &wgpu::Texture, dst: &wgpu::Texture| {
-            enc.copy_texture_to_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: src,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                wgpu::TexelCopyTextureInfo {
-                    texture: dst,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                ext,
-            );
-        };
-        copy(enc, target.color, &tg.color_copy);
-        copy(enc, target.depth, &tg.game_depth);
-        if let Some(t) = self.times.as_ref() {
-            enc.write_timestamp(&t.set, 7);
-        }
+        gpu.timer("copy");
+        gpu.copy_image(target.color, tg.color_copy);
+        gpu.copy_image(target.depth, tg.game_depth);
+        gpu.timer("composite");
         let s = view.settings();
         let mut flags = 0u32;
         for (on, bit) in [(s.shadows, 1u32), (s.ao, 2), (s.gi, 4), (s.reflections, 8)] {
@@ -1644,79 +1742,501 @@ impl GameRt {
             tune0: [tu.sun_share, tu.ao, tu.gi, tu.highlights],
             tune1: [tu.reflections, tu.metal_darken, tu.character_shadows, tu.floor],
         };
-        self.queue.write_buffer(&self.comp_buf, 0, bytemuck::bytes_of(&comp));
+        gpu.write_buffer(self.comp_buf, 0, bytemuck::bytes_of(&comp));
         let out = view.outputs();
-        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("rt composite"),
-            layout: &self.comp_pipeline.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.comp_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&tg.color_copy_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&tg.game_depth_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&tg.depth_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::TextureView(&tg.normal_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: wgpu::BindingResource::TextureView(&tg.info_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: wgpu::BindingResource::TextureView(out.visibility),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: wgpu::BindingResource::TextureView(out.irradiance),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 8,
-                    resource: wgpu::BindingResource::TextureView(out.reflection),
-                },
-            ],
-        });
-        let color_view = target.color.create_view(&Default::default());
-        {
-            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("rt composite"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &color_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&self.comp_pipeline);
-            pass.set_bind_group(0, &bg, &[]);
-            pass.draw(0..3, 0..1);
-        }
-        if let Some(t) = self.times.as_mut() {
-            enc.write_timestamp(&t.set, 8);
-            self.times_pending = t.finish(enc);
-        }
+        let t = |binding: u32, image: Image| Bind::new(0, binding, Res::Texture(image));
+        let binds = [
+            Bind::new(0, 0, uniform(self.comp_buf, COMP_SIZE)),
+            t(1, tg.color_copy),
+            t(2, tg.game_depth),
+            t(3, tg.depth),
+            t(4, tg.normal),
+            t(5, tg.info),
+            t(6, out.visibility),
+            t(7, out.irradiance),
+            t(8, out.reflection),
+        ];
+        gpu.render(
+            self.comp_pipeline,
+            &[Attachment { image: target.color, clear: None }],
+            None,
+            &[Draw { binds: &binds, vertices: None, indices: None, count: 3 }],
+        );
+        gpu.end_timer();
         st.cpu_ms = t0.elapsed().as_secs_f32() * 1000.0;
         self.stats = st;
         true
+    }
+}
+
+// ------------------------------------------------------------ path tracing
+
+impl GameRt {
+    /// `PreDraw._pad` for the path tracer: albedo layer and level flag,
+    /// then the linear fallback colour (the hybrid prepass never reads
+    /// them).
+    fn pt_pad(&mut self, tex: Option<u64>, level: bool) -> [f32; 40] {
+        let mut pad = [0.0f32; 40];
+        pad[0] = self.albedo_slot(tex);
+        pad[1] = if level { 1.0 } else { 0.0 };
+        let mean = tex.and_then(|id| self.textures.get(&id)).map_or([0.5f32.powf(2.2); 3], |t| t.mean);
+        pad[4..8].copy_from_slice(&[mean[0], mean[1], mean[2], 1.0]);
+        pad
+    }
+
+    /// The albedo layer of texture `tex` (-1: none, the draw uses its mean
+    /// colour), marking it used this frame.
+    fn albedo_slot(&mut self, tex: Option<u64>) -> f32 {
+        let Some(id) = tex.filter(|id| self.textures.contains_key(id)) else { return -1.0 };
+        let a = &mut self.albedo;
+        if let Some(&slot) = a.slot_of.get(&id) {
+            a.last_used[slot as usize] = a.frame;
+            return slot as f32;
+        }
+        let max = albedo_slots();
+        let slot = if (a.ids.len() as u32) < max {
+            a.ids.push(id);
+            a.last_used.push(a.frame);
+            a.ids.len() as u32 - 1
+        } else {
+            let (k, &last) = a.last_used.iter().enumerate().min_by_key(|(_, &f)| f).expect("slots exist");
+            if last >= a.frame {
+                if !a.full_warned {
+                    eprintln!("path tracing: more than {max} textures in one frame; the rest use their mean colour");
+                    a.full_warned = true;
+                }
+                return -1.0;
+            }
+            a.slot_of.remove(&a.ids[k]);
+            a.ids[k] = id;
+            a.last_used[k] = a.frame;
+            k as u32
+        };
+        a.slot_of.insert(id, slot);
+        a.dirty.push(slot);
+        slot as f32
+    }
+
+    /// Brings the albedo array up to date (remade with every layer when it
+    /// grew) and returns it.
+    fn sync_albedo(&mut self, gpu: &mut dyn RtGpu) -> Image {
+        let a = &mut self.albedo;
+        let want = (a.ids.len() as u32).max(1).next_power_of_two().max(8).min(albedo_slots().next_power_of_two());
+        if a.image.is_none() || a.image_cap < want {
+            if let Some(old) = a.image.take() {
+                gpu.destroy_image(old);
+            }
+            a.image = Some(gpu.create_image(&ImageDesc {
+                label: "pt albedo layers",
+                width: ALBEDO_LAYER,
+                height: ALBEDO_LAYER,
+                layers: want,
+                format: Format::Rgba8Unorm,
+                usage: ImageUsage { sampled: true, ..Default::default() },
+            }));
+            a.image_cap = want;
+            a.dirty = (0..a.ids.len() as u32).collect();
+        }
+        let image = a.image.expect("made above");
+        a.dirty.sort_unstable();
+        a.dirty.dedup();
+        let n = ALBEDO_LAYER as usize;
+        for slot in a.dirty.drain(..) {
+            let Some(t) = self.textures.get(&a.ids[slot as usize]) else { continue };
+            // Nearest up to the layer size (keeps the PS2's texel look; the
+            // prepass samples it bilinearly).
+            let (w, h) = (t.full_w.max(1) as usize, t.full_h.max(1) as usize);
+            let mut layer = vec![0u8; n * n * 4];
+            for y in 0..n {
+                let sy = y * h / n;
+                for x in 0..n {
+                    let sx = x * w / n;
+                    let i = (sy * w + sx) * 4;
+                    layer[(y * n + x) * 4..(y * n + x) * 4 + 4].copy_from_slice(&t.full[i..i + 4]);
+                }
+            }
+            gpu.write_image(image, slot, &layer);
+        }
+        image
+    }
+
+    /// The path tracer's prepass vertices of a level mesh (same order as
+    /// `stage_geo`'s).
+    fn pt_stage_vbuf(&mut self, gpu: &mut dyn RtGpu, key: MeshKey) -> Option<Buffer> {
+        if let Some(b) = self.stages.get(&key)?.pt_vbuf {
+            return Some(b);
+        }
+        let mesh = self.stage_src.get(&key)?;
+        let strip = reference::stage_strip(mesh);
+        let mut out: Vec<PtVertex> = Vec::new();
+        for g in 0..mesh.groups.len() as u32 {
+            for &(_, i) in strip.iter().filter(|(gg, _)| *gg == g) {
+                let vs = [&mesh.vertices[i as usize - 2], &mesh.vertices[i as usize - 1], &mesh.vertices[i as usize]];
+                let n = normalize(cross(sub(vs[1].pos, vs[0].pos), sub(vs[2].pos, vs[0].pos)));
+                for v in vs {
+                    let c = |x: u8| ((x as u32 * 2).min(255)) as u8;
+                    out.push(PtVertex {
+                        pos: v.pos,
+                        normal: n,
+                        uv: [v.uv[0] as f32 / 4096.0, v.uv[1] as f32 / 4096.0],
+                        prev: v.pos,
+                        color: [c(v.rgbf[0]), c(v.rgbf[1]), c(v.rgbf[2]), 255],
+                    });
+                }
+            }
+        }
+        let vbuf = buffer(gpu, "pt pre level", out.len().max(1) as u64 * PT_VERTEX_SIZE, BufferUsage::VERTEX);
+        if !out.is_empty() {
+            gpu.write_buffer(vbuf, 0, bytemuck::cast_slice(&out));
+        }
+        self.stages.get_mut(&key)?.pt_vbuf = Some(vbuf);
+        Some(vbuf)
+    }
+
+    /// The path tracer's pipelines, buffers, prepass targets and view for
+    /// render size `size`.
+    fn ensure_pt(&mut self, gpu: &mut dyn RtGpu, size: [u32; 2]) {
+        let settings = self.pt_settings;
+        let make_images = |gpu: &mut dyn RtGpu| {
+            (
+                texture(gpu, "pt pre albedo", size, Format::Rgba8Unorm, true),
+                texture(gpu, "pt pre baked light", size, Format::Rgba8Unorm, true),
+                texture(gpu, "pt pre motion", size, Format::Rg16Float, true),
+            )
+        };
+        match self.pt.as_mut() {
+            Some(p) => {
+                if p.size != size {
+                    for i in [p.albedo, p.bake, p.motion] {
+                        gpu.destroy_image(i);
+                    }
+                    (p.albedo, p.bake, p.motion) = make_images(gpu);
+                    p.size = size;
+                    p.view.resize(gpu, size);
+                }
+                p.view.set_settings(settings);
+            }
+            None => {
+                let source = ptm::sources::game();
+                let pre_pipeline = gpu.raster_pipeline(&RasterDesc {
+                    label: "pt prepass",
+                    wgsl: &source,
+                    vs: "vs_pt",
+                    fs: "fs_pt",
+                    vertex_stride: PT_VERTEX_SIZE as u32,
+                    attributes: &[
+                        VertexAttr { location: 0, format: VertexFormat::Float32x3, offset: 0 },
+                        VertexAttr { location: 1, format: VertexFormat::Float32x3, offset: 12 },
+                        VertexAttr { location: 2, format: VertexFormat::Float32x2, offset: 24 },
+                        VertexAttr { location: 3, format: VertexFormat::Float32x3, offset: 32 },
+                        VertexAttr { location: 4, format: VertexFormat::Unorm8x4, offset: 44 },
+                    ],
+                    targets: &[
+                        ColorTarget { format: PREPASS_NORMAL_FORMAT, write_alpha: true },
+                        ColorTarget { format: Format::Rgba8Unorm, write_alpha: true },
+                        ColorTarget { format: Format::Rgba8Unorm, write_alpha: true },
+                        ColorTarget { format: Format::Rgba8Unorm, write_alpha: true },
+                        ColorTarget { format: Format::Rg16Float, write_alpha: true },
+                    ],
+                    // The GS keeps the larger Z.
+                    depth: Some(DepthState { format: Format::Depth32Float, compare: Compare::Greater, write: true }),
+                });
+                let comp_pipeline = gpu.raster_pipeline(&RasterDesc {
+                    label: "pt composite",
+                    wgsl: &source,
+                    vs: "vs_pt_full",
+                    fs: "fs_pt_comp",
+                    vertex_stride: 0,
+                    attributes: &[],
+                    targets: &[ColorTarget { format: self.color_format, write_alpha: false }],
+                    depth: None,
+                });
+                let (albedo, bake, motion) = make_images(gpu);
+                self.pt = Some(PtState {
+                    view: PtView::new(gpu, size, settings),
+                    pre_pipeline,
+                    comp_pipeline,
+                    pre_frame_buf: buffer(gpu, "pt pre frame", PT_PRE_FRAME_SIZE, BufferUsage::UNIFORM),
+                    comp_buf: buffer(gpu, "pt composite", PT_COMP_SIZE, BufferUsage::UNIFORM),
+                    model_vbuf: buffer(gpu, "pt pre model verts", 1 << 16, BufferUsage::VERTEX),
+                    albedo,
+                    bake,
+                    motion,
+                    size,
+                    pending: false,
+                    pixel_from_world: [[0.0; 4]; 4],
+                    reset: true,
+                });
+            }
+        }
+    }
+
+    /// Path tracing, step one: records the scene build, the prepass and the
+    /// path tracer up to its noisy outputs ([`Self::pt_outputs`]), for the
+    /// host to denoise (DLSS Ray Reconstruction) before
+    /// [`Self::composite_pt`]. Returns false (and records nothing) when
+    /// there was nothing to trace or path tracing is off. Timer phases:
+    /// "build", "prepass", "pt_di", "pt_gi", "pt_spec".
+    pub fn render_pt(&mut self, gpu: &mut dyn RtGpu, target: &RtTarget) -> bool {
+        self.trash.empty(gpu);
+        if let Some(p) = self.pt.as_mut() {
+            p.pending = false;
+        }
+        let items = std::mem::take(&mut self.items);
+        if !self.path_tracing || items.is_empty() {
+            return false;
+        }
+        let Some(f) = self.collect(gpu, target, &items, true) else { return false };
+        let Frame { t0, size, pfw, wfp, eye, lights, ambient, draws, stage_calls, model_calls, model_idx, mut st, pt_model_verts, point_lights, .. } = f;
+        self.ensure_pt(gpu, size);
+        let prev = self.prev_pixel_from_world.unwrap_or(pfw);
+
+        // Uploads.
+        let mut stage_vbufs = Vec::with_capacity(stage_calls.len());
+        for &(_, key, _) in &stage_calls {
+            stage_vbufs.push(self.pt_stage_vbuf(gpu, key));
+        }
+        let key_light = match lights.first().map(|l| l.kind) {
+            Some(RtLightKind::Directional { to_light, .. }) => [to_light[0], to_light[1], to_light[2], 1.0],
+            _ => [0.0; 4],
+        };
+        let need = draws.len() as u64 * PRE_DRAW_STRIDE;
+        if need > gpu.buffer_size(self.pre_draw_buf) {
+            gpu.destroy_buffer(self.pre_draw_buf);
+            self.pre_draw_buf = buffer(gpu, "rt pre draws", need.next_power_of_two(), BufferUsage::UNIFORM);
+        }
+        gpu.write_buffer(self.pre_draw_buf, 0, bytemuck::cast_slice(&draws));
+        if !pt_model_verts.is_empty() {
+            let ib = (model_idx.len() * 4) as u64;
+            if ib > gpu.buffer_size(self.model_ibuf) {
+                gpu.destroy_buffer(self.model_ibuf);
+                self.model_ibuf = buffer(gpu, "rt pre model indices", ib.next_power_of_two(), BufferUsage::INDEX);
+            }
+            gpu.write_buffer(self.model_ibuf, 0, bytemuck::cast_slice(&model_idx));
+        }
+        let map_image = self.maps.sync(gpu);
+        let albedo_image = self.sync_albedo(gpu);
+        {
+            let p = self.pt.as_mut().expect("made above");
+            gpu.write_buffer(
+                p.pre_frame_buf,
+                0,
+                bytemuck::bytes_of(&PtPreFrame {
+                    pixel_from_world: pfw,
+                    prev_pixel_from_world: prev,
+                    size: [size[0] as f32, size[1] as f32, 0.0, 0.0],
+                    eye: [eye[0], eye[1], eye[2], 1.0],
+                    key_light,
+                }),
+            );
+            if !pt_model_verts.is_empty() {
+                let vb = pt_model_verts.len() as u64 * PT_VERTEX_SIZE;
+                if vb > gpu.buffer_size(p.model_vbuf) {
+                    gpu.destroy_buffer(p.model_vbuf);
+                    p.model_vbuf = buffer(gpu, "pt pre model verts", vb.next_power_of_two(), BufferUsage::VERTEX);
+                }
+                gpu.write_buffer(p.model_vbuf, 0, bytemuck::cast_slice(&pt_model_verts));
+            }
+        }
+
+        // 1. Acceleration structures.
+        gpu.timer("build");
+        self.scene.build(gpu);
+        let sst = self.scene.stats();
+        st.instances = sst.instances;
+        st.blas_builds = sst.blas_builds;
+        st.materials = self.materials.len() as u32;
+
+        let tg = self.targets.as_ref().expect("made by collect");
+        let p = self.pt.as_mut().expect("made above");
+        // 2. Prepass, with the path tracer's extra targets.
+        gpu.timer("prepass");
+        {
+            let frame = Bind::new(0, 0, uniform(p.pre_frame_buf, PT_PRE_FRAME_SIZE));
+            let maps = Bind::new(2, 0, Res::Texture(map_image));
+            let sampler = Bind::new(2, 1, Res::Sampler(self.map_sampler));
+            let albedo = Bind::new(2, 2, Res::Texture(albedo_image));
+            let pre_draw_buf = self.pre_draw_buf;
+            let per_draw = |slot: u32| Bind::new(1, 0, Res::Uniform { buffer: pre_draw_buf, offset: slot as u64 * PRE_DRAW_STRIDE, size: PRE_DRAW_STRIDE });
+            let binds: Vec<[Bind; 5]> = stage_calls
+                .iter()
+                .map(|c| c.0)
+                .chain(model_calls.iter().map(|c| c.0))
+                .map(|slot| [frame, per_draw(slot), maps, sampler, albedo])
+                .collect();
+            let mut calls: Vec<Draw> = Vec::with_capacity(binds.len());
+            for (k, &(_, key, g)) in stage_calls.iter().enumerate() {
+                let Some(vbuf) = stage_vbufs[k] else { continue };
+                let grp = &self.stages[&key].groups[g];
+                calls.push(Draw { binds: &binds[k], vertices: Some((vbuf, grp.first as u64 * PT_VERTEX_SIZE)), indices: None, count: grp.count });
+            }
+            for (k, &(_, first, count)) in model_calls.iter().enumerate() {
+                calls.push(Draw {
+                    binds: &binds[stage_calls.len() + k],
+                    vertices: Some((p.model_vbuf, 0)),
+                    indices: Some((self.model_ibuf, first as u64 * 4)),
+                    count,
+                });
+            }
+            gpu.render(
+                p.pre_pipeline,
+                &[
+                    Attachment { image: tg.normal, clear: Some([0.0, 0.0, 1.0, 0.0]) },
+                    Attachment { image: tg.info, clear: Some([0.0; 4]) },
+                    Attachment { image: p.albedo, clear: Some([0.0; 4]) },
+                    Attachment { image: p.bake, clear: Some([0.0; 4]) },
+                    Attachment { image: p.motion, clear: Some([0.0; 4]) },
+                ],
+                Some(DepthAttachment { image: tg.depth, clear: Some(0.0) }),
+                &calls,
+            );
+        }
+
+        // 3. Path tracing ("pt_di", "pt_gi", "pt_spec"). Every light, in
+        // linear colour: the characters' directional lights and the stage's
+        // point lights.
+        let mut all: Vec<RtLight> = lights.iter().chain(point_lights.iter()).copied().collect();
+        for l in &mut all {
+            l.color = ptm::linear(l.color);
+        }
+        let ps = self.pt_settings;
+        let sky = ptm::linear(ps.sky_color.unwrap_or(ambient)).map(|c| c * ps.sky_intensity);
+        st.lights = all.len() as u32;
+        let reset = std::mem::take(&mut self.reset_history);
+        p.view.render(
+            gpu,
+            &self.scene,
+            &PtFrameInput {
+                depth: tg.depth,
+                normal_rough: tg.normal,
+                albedo: p.albedo,
+                bake: p.bake,
+                motion: p.motion,
+                world_from_pixel: wfp,
+                pixel_from_world: pfw,
+                prev_pixel_from_world: prev,
+                camera_position: eye,
+                depth_clear: 0.0,
+                lights: &all,
+                sky,
+                reset_history: reset,
+            },
+        );
+        p.pending = true;
+        p.pixel_from_world = pfw;
+        p.reset = reset;
+        self.prev_pixel_from_world = Some(pfw);
+        st.cpu_ms = t0.elapsed().as_secs_f32() * 1000.0;
+        self.stats = st;
+        true
+    }
+
+    /// The path tracer's outputs for DLSS Ray Reconstruction, valid after
+    /// [`Self::render_pt`] (see [`PtOutputs`] for the formats).
+    pub fn pt_outputs(&self) -> Option<PtOutputs> {
+        let (p, tg) = (self.pt.as_ref()?, self.targets.as_ref()?);
+        let o = p.view.outputs();
+        Some(PtOutputs {
+            size: p.size,
+            color: o.color,
+            diffuse_albedo: o.diffuse_albedo,
+            specular_albedo: o.specular_albedo,
+            normal_roughness: o.normal_roughness,
+            depth: tg.depth,
+            linear_depth: o.linear_depth,
+            motion: p.motion,
+        })
+    }
+
+    /// The camera of the last [`Self::render_pt`] frame, for DLSS Ray
+    /// Reconstruction (see [`PtCamera`]). `None` before the first frame or
+    /// when the game's screen matrix has no perspective decomposition.
+    pub fn pt_camera(&self) -> Option<PtCamera> {
+        let p = self.pt.as_ref()?;
+        let (world_to_view, view_to_clip) = view_and_projection(&p.pixel_from_world, p.size)?;
+        Some(PtCamera { world_to_view, view_to_clip, reset: p.reset })
+    }
+
+    /// The path tracer's own buffers (demodulated illumination, the final
+    /// colour), for tools and tests.
+    pub fn pt_view_outputs(&self) -> Option<ptm::PtViewOutputs> {
+        Some(self.pt.as_ref()?.view.outputs())
+    }
+
+    /// Path tracing, step two: denoises (with `denoised`: takes the host's
+    /// denoised colour, `Rgba16Float` at render resolution, linear HDR like
+    /// [`PtOutputs::color`]; without: the fallback denoiser) and composites
+    /// onto the game's picture where the prepass matches the game's depth
+    /// (the hybrid composite's rule); elsewhere, and in alpha, the game's
+    /// picture stays. The colour is exposed ([`PtSettings::exposure`]), put
+    /// through a tone curve that is the identity up to 0.8 and rolls off
+    /// toward 1 above, then encoded with the 2.2 power the inputs were
+    /// decoded with, so a surface lit as the PS2 lit it keeps the game's
+    /// colour. Returns false when no [`Self::render_pt`] frame is pending.
+    /// Timer phases: "pt_denoise", "copy", "pt_composite".
+    pub fn composite_pt(&mut self, gpu: &mut dyn RtGpu, target: &RtTarget, denoised: Option<Image>) -> bool {
+        let Some(p) = self.pt.as_mut().filter(|p| p.pending) else { return false };
+        let Some(tg) = self.targets.as_ref() else { return false };
+        p.pending = false;
+        match denoised {
+            Some(image) => p.view.accept_denoised(gpu, image),
+            None => p.view.denoise(gpu),
+        }
+        gpu.timer("copy");
+        gpu.copy_image(target.depth, tg.game_depth);
+        gpu.timer("pt_composite");
+        let o = p.view.outputs();
+        let (image, mode) = match self.pt_debug {
+            1 => (o.color, 0.0),
+            2 => (o.diffuse_albedo, 1.0),
+            3 => (o.normal_roughness, 2.0),
+            4 => (p.motion, 3.0),
+            5 => (o.final_color, 4.0),
+            _ => (o.final_color, 0.0),
+        };
+        let comp = PtComp { misc: [2e-3, 4e-6, self.pt_settings.exposure, mode] };
+        gpu.write_buffer(p.comp_buf, 0, bytemuck::bytes_of(&comp));
+        let t = |binding: u32, image: Image| Bind::new(0, binding, Res::Texture(image));
+        let binds = [Bind::new(0, 0, uniform(p.comp_buf, PT_COMP_SIZE)), t(1, tg.game_depth), t(2, tg.depth), t(3, image)];
+        gpu.render(
+            p.comp_pipeline,
+            &[Attachment { image: target.color, clear: None }],
+            None,
+            &[Draw { binds: &binds, vertices: None, indices: None, count: 3 }],
+        );
+        gpu.end_timer();
+        true
+    }
+}
+
+/// The point lights of a lit stage part (stage[2]/[3]: `lc[j]` colour of
+/// light j, `lv` columns 0..2 its object-space x, y, z, column 3 the
+/// falloff `k^2`), placed in the world by `model`, skipping duplicates
+/// (parts of one level share their lights).
+fn stage_point_lights(sl: &StageLights, model: &Mat4, out: &mut Vec<RtLight>) {
+    let scale = (model[0][0] * model[0][0] + model[0][1] * model[0][1] + model[0][2] * model[0][2]).sqrt().max(1e-6);
+    for j in 0..4 {
+        let color = [sl.lc[j][0], sl.lc[j][1], sl.lc[j][2]];
+        let k2 = sl.lv[3][j];
+        if color.iter().all(|&c| c <= 1e-4) || !(k2 > 0.0 && k2.is_finite()) {
+            continue;
+        }
+        let h = xform(model, [sl.lv[0][j], sl.lv[1][j], sl.lv[2][j], 1.0]);
+        if h[3].abs() < 1e-12 {
+            continue;
+        }
+        let position = [h[0] / h[3], h[1] / h[3], h[2] / h[3]];
+        if !position.iter().all(|c| c.is_finite()) {
+            continue;
+        }
+        let range = scale / k2.sqrt();
+        let dup = out.iter().any(|l| match l.kind {
+            RtLightKind::Point { position: q, .. } => l.color == color && (0..3).all(|k| (q[k] - position[k]).abs() < 1e-2),
+            _ => false,
+        });
+        if !dup {
+            out.push(RtLight { kind: RtLightKind::Point { position, range }, color });
+        }
     }
 }
 
@@ -1756,55 +2276,53 @@ fn tri_report(pos: &dyn Fn(u32) -> [f32; 3], indices: &[u32], long: f32) -> Stri
 }
 
 impl MapStore {
-    fn new(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, sampler: &wgpu::Sampler, cap: u32) -> Self {
-        let (texture, bg) = Self::make(device, layout, sampler, cap);
-        MapStore { by_id: HashMap::new(), layers: Vec::new(), owners: Vec::new(), last_used: Vec::new(), frame: 0, texture, bg, cap, full_warned: false }
+    fn new(cap: u32) -> Self {
+        MapStore {
+            by_id: HashMap::new(),
+            layers: Vec::new(),
+            owners: Vec::new(),
+            last_used: Vec::new(),
+            frame: 0,
+            image: None,
+            image_cap: 0,
+            dirty: Vec::new(),
+            cap,
+            full_warned: false,
+        }
     }
 
-    fn make(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, sampler: &wgpu::Sampler, cap: u32) -> (wgpu::Texture, wgpu::BindGroup) {
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("rt pack maps"),
-            size: wgpu::Extent3d { width: MAP_SIZE, height: MAP_SIZE, depth_or_array_layers: cap * 2 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-            texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2Array),
-        });
-        let view = texture.create_view(&wgpu::TextureViewDescriptor {
-            dimension: Some(wgpu::TextureViewDimension::D2Array),
-            ..Default::default()
-        });
-        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("rt pack maps"),
-            layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
-            ],
-        });
-        (texture, bg)
-    }
-
-    fn upload(&self, queue: &wgpu::Queue, layer: u32, data: &[u8]) {
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d { x: 0, y: 0, z: layer },
-                aspect: wgpu::TextureAspect::All,
-            },
-            data,
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(MAP_SIZE * 4), rows_per_image: Some(MAP_SIZE) },
-            wgpu::Extent3d { width: MAP_SIZE, height: MAP_SIZE, depth_or_array_layers: 1 },
-        );
+    /// Brings the GPU array up to date (remade with every layer when the
+    /// store grew) and returns it.
+    fn sync(&mut self, gpu: &mut dyn RtGpu) -> Image {
+        if self.image.is_none() || self.image_cap != self.cap {
+            if let Some(old) = self.image.take() {
+                gpu.destroy_image(old);
+            }
+            self.image = Some(gpu.create_image(&ImageDesc {
+                label: "rt pack maps",
+                width: MAP_SIZE,
+                height: MAP_SIZE,
+                layers: self.cap * 2,
+                format: Format::Rgba8Unorm,
+                usage: ImageUsage { sampled: true, ..Default::default() },
+            }));
+            self.image_cap = self.cap;
+            self.dirty = (0..self.layers.len() as u32).collect();
+        }
+        let image = self.image.expect("made above");
+        self.dirty.sort_unstable();
+        self.dirty.dedup();
+        for slot in self.dirty.drain(..) {
+            let [a, b] = &self.layers[slot as usize];
+            gpu.write_image(image, slot * 2, a);
+            gpu.write_image(image, slot * 2 + 1, b);
+        }
+        image
     }
 
     /// Resamples `maps` into a slot: Ok(None) when there is nothing usable,
     /// Err(()) when every slot is in use this frame (try again later).
-    fn add(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, layout: &wgpu::BindGroupLayout, sampler: &wgpu::Sampler, maps: &[PackMap]) -> Result<Option<MapInfo>, ()> {
+    fn add(&mut self, maps: &[PackMap]) -> Result<Option<MapInfo>, ()> {
         let find = |k: &str| maps.iter().find(|m| m.kind == k && m.width > 0 && m.height > 0 && m.texels.len() >= (m.width * m.height) as usize);
         let (normal, rough, metal, ao) = (find("normal"), find("roughness"), find("metal"), find("ao"));
         let bits = normal.is_some() as u32 | (rough.is_some() as u32) << 1 | (metal.is_some() as u32) << 2 | (ao.is_some() as u32) << 3;
@@ -1851,18 +2369,10 @@ impl MapStore {
             b[i * 4..i * 4 + 4].copy_from_slice(&[r, me, o, 255]);
         }
         if !reuse && slot >= self.cap {
-            let cap = (self.cap * 2).max(8).min(max);
-            let (t, bg) = Self::make(device, layout, sampler, cap);
-            self.texture = t;
-            self.bg = bg;
-            self.cap = cap;
-            for (k, [la, lb]) in self.layers.iter().enumerate() {
-                self.upload(queue, k as u32 * 2, la);
-                self.upload(queue, k as u32 * 2 + 1, lb);
-            }
+            // The GPU array is remade with every layer at the next sync.
+            self.cap = (self.cap * 2).max(8).min(max);
         }
-        self.upload(queue, slot * 2, &a);
-        self.upload(queue, slot * 2 + 1, &b);
+        self.dirty.push(slot);
         if reuse {
             self.layers[slot as usize] = [a, b];
             self.last_used[slot as usize] = self.frame;
@@ -1920,6 +2430,37 @@ fn skin_model(d: &ModelDraw, geo: &ModelGeo) -> (Vec<RtVertex>, Vec<PreVertex>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pt_camera_splits_the_pixel_matrix() {
+        let size = [64, 48];
+        let cam = crate::rt::reference::PinholeCamera::look_at([3.0, 4.0, -20.0], [10.0, 1.0, 30.0], 55.0, size);
+        let pfw = cam.pixel_from_world();
+        let (v, p) = view_and_projection(&pfw, size).expect("perspective");
+        let un = |a: &[f32; 16]| -> Mat4 { std::array::from_fn(|c| std::array::from_fn(|r| a[c * 4 + r])) };
+        let (v, p) = (un(&v), un(&p));
+        // Rigid: orthonormal axes; forward toward the target; eye at the origin.
+        for i in 0..3 {
+            for j in 0..3 {
+                let d: f32 = (0..3).map(|k| v[k][i] * v[k][j]).sum();
+                assert!((d - if i == j { 1.0 } else { 0.0 }).abs() < 1e-4, "axes {i} {j}: {d}");
+            }
+        }
+        let e = super::super::transform(&v, [3.0, 4.0, -20.0, 1.0]);
+        assert!(e[..3].iter().all(|c| c.abs() < 1e-3), "{e:?}");
+        let t = super::super::transform(&v, [10.0, 1.0, 30.0, 1.0]);
+        assert!(t[2] > 0.0 && t[0].abs() < 1e-3 && t[1].abs() < 1e-3, "{t:?}");
+        // A point above the line of sight is up in view space.
+        assert!(super::super::transform(&v, [10.0, 9.0, 30.0, 1.0])[1] > 0.0);
+        // view_to_clip * world_to_view = NDC from pixels: same pixel back.
+        for w in [[0.0f32, 0.0, 10.0, 1.0], [12.0, 5.0, 40.0, 1.0], [-3.0, 2.0, 5.0, 1.0]] {
+            let px = super::super::transform(&pfw, w);
+            let c = super::super::transform(&p, super::super::transform(&v, w));
+            let (x, y) = ((c[0] / c[3] + 1.0) * 0.5 * 64.0, (1.0 - c[1] / c[3]) * 0.5 * 48.0);
+            assert!((x - px[0] / px[3]).abs() < 1e-2 && (y - px[1] / px[3]).abs() < 1e-2, "{c:?} vs {px:?}");
+            assert!((c[2] / c[3] - px[2] / px[3]).abs() < 1e-4);
+        }
+    }
 
     #[test]
     fn eye_is_where_the_screen_matrix_has_no_w() {

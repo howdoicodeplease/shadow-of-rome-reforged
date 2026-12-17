@@ -117,21 +117,20 @@ let out = view.outputs();                       // visibility, irradiance, refle
 
 One `RtScene` is shared by all views. VR uses one `RtView` per eye.
 
-### Turning it on in the device
+### The GPU interface (`RtGpu`)
 
-The workspace forbids `unsafe`, and wgpu marks experimental features as an
-`unsafe fn`. The tiny crate `crates/sor-rt-token` holds that one call:
-
-```rust
-if sor_rt_token::supported(&adapter) {
-    desc.required_features |= sor_rt_token::FEATURES;
-    desc.required_limits = sor_rt_token::limits(&adapter, desc.required_limits);
-    desc.experimental_features = sor_rt_token::experimental();
-}
-```
-
-Without it `RtScene::supported(&device)` is false and the renderer should skip
-the RT passes.
+No wgpu. `sor_native::rt` records everything through the trait
+`sor_native::rt::gpu::RtGpu` (buffers, images, BLAS/TLAS, compute and raster
+pipelines from WGSL, timers), with plain handles. The backends live in
+`sor-native-rhi` (the crate allowed `unsafe`): `rt_vk::RtVk` on `rhi-vk`
+(VK_KHR_acceleration_structure + VK_KHR_ray_query; rhi-vk turns them on when
+the GPU has them, `ctx.info.ray_query`) and `rt_dx12` on `rhi-dx12` (DXR
+1.1). The renderer (`sor-render/src/native_rt.rs`) records RT into its own
+frame command buffer (`RtVk::begin` / `end` plus a timeline signal). Without
+ray queries `GameRt::supported` is false and the renderer skips the RT
+passes. With path tracing, `sor-native-rhi/src/rt_rr.rs` hands the path
+tracer's outputs to DLSS Ray Reconstruction (`RAY_RECONSTRUCTION.md`) when it
+is on and available, else the path tracer's own denoiser runs.
 
 ## Cloth (visual only)
 
@@ -221,11 +220,8 @@ model with a million triangles does.
 - **NVIDIA Mega Geometry**: clusters already respect the limits of
   `VK_NV_cluster_acceleration_structure`, and `Cluster::local()` returns
   exactly what that API takes (a vertex list and 8-bit indices).
-  `sor_rt_token::mega_geometry(&adapter)` reports whether the driver offers
-  the extensions. **The NVIDIA build call itself is not wired**: wgpu 31
-  cannot create a device with that extension's structures, build a cluster
-  BLAS, or put a raw BLAS into its TLAS, so it needs the raw Vulkan backend
-  (rhi-vk) with its own TLAS and trace passes. What it would add over the
+  **The NVIDIA build call itself is not wired** yet: it needs rhi-vk to turn
+  that extension on and `RtVk` to build cluster BLASes into its own TLAS. What it would add over the
   path above is build cost: clusters are built once and only re-linked when
   the cut changes, instead of rebuilding the cut's BLAS.
 
@@ -256,9 +252,10 @@ Run them with:
 
 ```
 cargo test -p sor-native --features rt
-cargo run --release -p sor-native --features rt --example rt_demo -- --out DIR --size 1920x1080
-cargo run --release -p sor-native --features rt --example rt_demo -- --out DIR --bench --stress
-cargo run --release -p sor-native --features rt --example rt_demo -- --out DIR --lod
+cargo test -p sor-native-rhi --test rt_scene --test rt_vk
+cargo run --release -p sor-native-rhi --example rt_demo -- --out DIR --size 1920x1080
+cargo run --release -p sor-native-rhi --example rt_demo -- --out DIR --bench --stress
+cargo run --release -p sor-native-rhi --example rt_demo -- --out DIR --lod
 ```
 
 The demo is a small Roman courtyard with procedural textures (the PC has no

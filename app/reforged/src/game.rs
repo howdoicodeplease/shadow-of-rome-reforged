@@ -450,6 +450,7 @@ impl Game {
         let mut renderer = Renderer::with_device(device, queue, settings);
         renderer.set_anti_aliasing(self.display.anti_aliasing);
         renderer.set_ray_tracing_style(self.display.rt_full);
+        renderer.set_path_tracing(self.display.path_tracing, self.display.ray_reconstruction);
         renderer.set_tone_mapping(self.display.tone_mapping, self.display.auto_exposure);
         renderer.set_materials(self.display.materials);
         renderer.set_fog(self.display.fog);
@@ -1223,6 +1224,7 @@ impl Game {
             if let Some(gpu) = self.gpu.as_mut() {
                 let level = self.display.ray_tracing;
                 let rt_full = self.display.rt_full;
+                let (pt, rr) = (self.display.path_tracing, self.display.ray_reconstruction);
                 let aa = self.display.anti_aliasing;
                 let parallax = self.display.parallax;
                 let materials = self.display.materials;
@@ -1231,6 +1233,7 @@ impl Game {
                     r.set_tone_mapping(tone, auto_ev);
                     r.set_fog(fog);
                     r.set_ray_tracing_style(rt_full);
+                    r.set_path_tracing(pt, rr);
                     r.set_ray_tracing(level);
                     r.set_anti_aliasing(aa);
                     r.set_parallax(parallax);

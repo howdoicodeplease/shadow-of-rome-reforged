@@ -4,16 +4,27 @@
 //!   declarations in `ngx.rs`). First version: DLAA (DLSS at the screen's
 //!   own resolution) or Super Resolution (render below the output).
 //!
+//! - `dlss` also: DLSS Ray Reconstruction (denoise + upscale of ray-traced
+//!   frames) on raw Vulkan / D3D12 handles (`rr.rs`, declarations in
+//!   `ngx_rr.rs`), re-exported at the crate root.
+//!
 //! Without features every entry point reports "not built", so the
-//! renderer falls back to its own TAA, and this crate has no unsafe code.
+//! renderer falls back to its own TAA, and this crate runs no unsafe code
+//! (the Ray Reconstruction stubs keep the real `unsafe fn` signatures).
 
 #[cfg(feature = "dlss")]
 mod ngx;
+// Compiled in tests without the feature too: layout and header checks.
+#[cfg(any(feature = "dlss", test))]
+mod ngx_rr;
+pub mod rr;
 #[cfg(feature = "dlss")]
 mod dlss;
 
 #[cfg(feature = "dlss")]
 pub use dlss::{device_extensions, instance_extensions, Dlss, Inputs, Sdk};
+
+pub use rr::*;
 
 /// Whether this build has DLSS.
 pub const DLSS_BUILT: bool = cfg!(feature = "dlss");

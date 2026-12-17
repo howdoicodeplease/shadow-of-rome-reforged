@@ -2707,13 +2707,10 @@ version = "0.1.0"
 dependencies = [
  "bevy_mikktspace",
  "bytemuck",
- "png",
  "pollster 0.4.0",
  "postcard",
  "serde",
  "sor-gpu",
- "sor-rt-token",
- "wgpu",
 ]
 
 [[package]]
@@ -2722,11 +2719,13 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "naga",
+ "png",
  "pollster 0.4.0",
  "rhi-dx12",
  "rhi-vk",
  "sor-gpu",
  "sor-native",
+ "sor-upscale",
 ]
 
 [[package]]
@@ -2759,14 +2758,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "sor-rt-token"
-version = "0.1.0"
-dependencies = [
- "ash",
- "wgpu",
-]
-
-[[package]]
 name = "sor-runtime"
 version = "0.1.0"
 
@@ -2792,6 +2783,7 @@ dependencies = [
  "ash",
  "rhi-vk",
  "sor-gpu",
+ "windows",
 ]
 
 [[package]]

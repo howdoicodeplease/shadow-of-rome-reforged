@@ -20,8 +20,9 @@ audio, PC features) is built around it without changing it. Not a remake.
    XeSS, ...) only through FFI, each behind its own Cargo feature; the default
    build uses none.
 2. **No `unsafe`**, except in these crates: `rhi-vk`, `rhi-dx12`,
-   `sor-native-rhi` (Vulkan/D3D12 calls), `sor-rt-token` (the one wgpu
-   ray-tracing opt-in), `sor-upscale` (DLSS FFI, feature `dlss`). The
+   `sor-native-rhi` (Vulkan/D3D12 calls, ray tracing backends behind
+   `sor_native::rt::gpu::RtGpu`, DLSS Ray Reconstruction hand-off `rt_rr.rs`),
+   `sor-upscale` (DLSS FFI, feature `dlss`). The
    workspace sets `unsafe_code = "forbid"`; every other crate has
    `#![forbid(unsafe_code)]`. Every allowed unsafe block says why it is sound.
 3. **Fixed 60 Hz, bit-exact sim.** `sor-sim`/`sor-machine` run one original
@@ -86,7 +87,7 @@ audio, PC features) is built around it without changing it. Not a remake.
 | `crates/sor-render` | wgpu renderer: executes the frame command list; native items (`native_scene.rs`, `native_post.rs`, `native_ui.rs`, `native_frame.rs`, `native_rt.rs`), wide/ultrawide (`wide.rs`), UI layer, TAA (`taa.rs`), in-between frames (`replay.rs`), timers (`prof.rs`) |
 | `crates/sor-native` | Native drawing of models/levels (WGSL backend), PBR (`pbr.rs`), ray tracing (`rt/`), parallax, cloth/hair/cluster LOD (built, not wired), interpolation (`interp.rs`) |
 | `crates/sor-native-rhi`, `rhi-vk`, `rhi-dx12` | Own Vulkan / D3D12 backends for native items (`SOR_VK=1`, `SOR_DX12=1`) |
-| `crates/sor-rt-token`, `crates/sor-upscale` | The unsafe exceptions (RT opt-in, DLSS) |
+| `crates/sor-upscale` | The unsafe DLSS exception (Super Resolution, Ray Reconstruction; feature `dlss`) |
 | `crates/sor-audio` | Game sound on the host: IOP sound RPCs (Capcom driver `snddrv.rs`, CMS streams `cms.rs`), SPU2 voices, 48 kHz stereo mix; `mix.rs` = player volumes + DualSense-speaker crowd route (host-only gains, sim unaffected). Device choice/audio.ini: `app/reforged/src/audio.rs` |
 | `crates/sor-mod` | Mods, texture packs (`texpack.rs`, material maps `_normal/_roughness/_metal/_ao/_height`), wide art (`wideart.rs`), scripts |
 | `crates/sor-install` | First-run install from the disc image into `game/` |

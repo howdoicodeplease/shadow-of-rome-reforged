@@ -21,22 +21,30 @@
 //!   resolve.
 //! - [`RtSettings`] and [`RtQuality`] choose how many rays and at what
 //!   resolution.
+//! - [`PtView`] ([`pt`]) is the opt-in path-traced alternative to the
+//!   hybrid passes: ReSTIR DI and GI, GGX specular, outputs ready for DLSS
+//!   Ray Reconstruction and a fallback denoiser
+//!   ([`game::GameRt::set_path_tracing`], `SOR_RT_PT=1`).
 //!
-//! Everything runs on wgpu's inline ray queries (`Features::
-//! EXPERIMENTAL_RAY_QUERY`, Vulkan and D3D12), so it needs no vendor SDK and
-//! works on any GPU with hardware ray tracing. `docs/native/RT_PBR.md` has
+//! Everything runs on inline ray queries through the backend-neutral
+//! [`gpu::RtGpu`] trait (`sor-native-rhi` implements it on Vulkan with
+//! `VK_KHR_ray_query` and on Direct3D 12 with DXR 1.1; no wgpu), so it needs
+//! no vendor SDK and works on any GPU with hardware ray tracing. `docs/native/RT_PBR.md` has
 //! the design, the contract with the forward pass and the measurements.
 //!
 //! Render-only: nothing here reads or writes game state. With ray tracing
 //! off (the default, and always in the Original preset) none of it runs.
 
 pub mod game;
+pub mod gpu;
 pub mod lod;
+pub mod pt;
 pub mod reference;
 mod scene;
 mod view;
 
 pub use lod::ClusterLod;
+pub use pt::{PtFrameInput, PtSettings, PtView, PtViewOutputs};
 pub use scene::{AlbedoImage, RtInstance, RtMesh, RtScene, RtVertex, SceneStats, ALBEDO_SIZE, MASK_ALL, MASK_SHADOW};
 pub use view::{RtFrameInput, RtOutputs, RtView, PREPASS_NORMAL_FORMAT};
 

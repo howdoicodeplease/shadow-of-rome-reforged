@@ -26,9 +26,13 @@ pub mod fs;
 pub mod gs;
 pub mod prep_more;
 pub mod prep_shadows;
+pub mod rt_rr;
+pub mod rt_vk;
 pub mod vk;
 #[cfg(windows)]
 pub mod dx12;
+#[cfg(windows)]
+pub mod rt_dx12;
 
 /// The shaders, shared with the wgpu backend.
 pub const MODEL_WGSL: &str = include_str!("../../sor-native/src/backend/model.wgsl");

@@ -24,6 +24,7 @@
 //! all descriptor structs outlive the call that reads them.
 
 pub mod shader;
+pub mod rt;
 
 #[cfg(windows)]
 pub mod cmd;
