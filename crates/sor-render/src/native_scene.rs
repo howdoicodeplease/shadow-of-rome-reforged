@@ -146,7 +146,7 @@ mod water;
 /// The native host's state inside the renderer.
 #[derive(Default)]
 pub(crate) struct NativeScene {
-    backend: Option<Backend>,
+    pub(crate) backend: Option<Backend>,
     /// Scene items' native backend (Vulkan or D3D12), when on.
     pub(crate) rhi: Option<Rhi>,
     /// Command buffers recorded so far for the next `queue.submit`, in

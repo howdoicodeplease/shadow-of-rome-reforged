@@ -217,6 +217,11 @@ pub struct Backend {
     /// Joints and Ws of every part drawn last frame / this frame.
     history: HashMap<PartKey, (Vec<Mat4>, Mat4)>,
     current: HashMap<PartKey, (Vec<Mat4>, Mat4)>,
+    /// The history the last real frame drew against (the frame before it).
+    before: HashMap<PartKey, (Vec<Mat4>, Mat4)>,
+    /// While an in-between frame is drawn: the real frame's own matrices,
+    /// put back as the history when it ends (see `replay_begin`).
+    replay_kept: Option<HashMap<PartKey, (Vec<Mat4>, Mat4)>>,
     pub stats: Stats,
     /// Particles, blood decals and water (`fx.rs`).
     fx: fx::FxPipes,
@@ -380,6 +385,8 @@ impl Backend {
             parallax: HashMap::new(),
             history: HashMap::new(),
             current: HashMap::new(),
+            before: HashMap::new(),
+            replay_kept: None,
             stats: Stats::default(),
             fx: Default::default(),
             shadow: None,
@@ -572,8 +579,31 @@ impl Backend {
     /// history, and GS-memory textures are dropped (the game may rewrite
     /// local memory between frames).
     pub fn end_frame(&mut self) {
-        self.history = std::mem::take(&mut self.current);
+        if self.replay_kept.is_some() {
+            // An in-between frame: the history stays the real frame's.
+            self.current.clear();
+        } else {
+            self.before = std::mem::replace(&mut self.history, std::mem::take(&mut self.current));
+        }
         self.textures.retain(|k, _| matches!(k, TexRef::Native(_)));
+    }
+
+    /// An in-between frame (between the last real frame's previous one and
+    /// it) starts: its motion vectors are measured from where the parts
+    /// were in the frame before the real one, as the real frame's were.
+    pub fn replay_begin(&mut self) {
+        if self.replay_kept.is_none() {
+            self.replay_kept = Some(std::mem::replace(&mut self.history, self.before.clone()));
+        }
+    }
+
+    /// The in-between frame ended: the real frame's matrices are the
+    /// history again (for the next real frame's motion vectors).
+    pub fn replay_end(&mut self) {
+        if let Some(h) = self.replay_kept.take() {
+            self.history = h;
+            self.current.clear();
+        }
     }
 
     fn texture(&mut self, t: TexRef) -> Option<(gpu::TextureView, [u32; 2])> {

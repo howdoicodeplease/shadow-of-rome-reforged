@@ -90,8 +90,8 @@ struct Gpu {
     settings: Settings,
     /// Finished pictures from the render thread; `true` = kept for
     /// in-between frames (see `inbetween`).
-    pictures: Receiver<(Option<gpu::Texture>, bool)>,
-    picture_tx: Sender<(Option<gpu::Texture>, bool)>,
+    pictures: Receiver<(Option<gpu::Texture>, bool, Instant)>,
+    picture_tx: Sender<(Option<gpu::Texture>, bool, Instant)>,
     /// In-between pictures from the render thread, tagged with the count
     /// of game pictures they were drawn after (stale ones are dropped).
     replays: Receiver<(u64, std::time::Duration, Option<gpu::Texture>)>,
@@ -1027,6 +1027,10 @@ impl Game {
                 let timer = gpu.gpu_timer.clone();
                 let keep = self.display.inbetween;
                 let queue = gpu.rt.pending_counter();
+                // When this game frame was handed over: the next one comes
+                // about a game frame later (in-between frames must be done
+                // by then, see `inbetween`).
+                let submitted = Instant::now();
                 self.timing.time(Part::Present, || {
                     gpu.rt.run(move |r| {
                         let lock = |t: &Arc<std::sync::Mutex<crate::gpu_timer::GpuTimer>>| {
@@ -1047,9 +1051,9 @@ impl Game {
                             // is behind (a job waits behind this one).
                             let behind = queue.load(std::sync::atomic::Ordering::Acquire) > 1;
                             let replayable = r.can_replay() && !behind;
-                            let _ = tx.send((r.present_kept(), replayable));
+                            let _ = tx.send((r.present_kept(), replayable, submitted));
                         } else {
-                            let _ = tx.send((r.present(&fr.priv_regs, &fr.mem), false));
+                            let _ = tx.send((r.present(&fr.priv_regs, &fr.mem), false, submitted));
                         }
                         if let (Some(t), Some(s)) = (&timer, slot) {
                             t.lock().unwrap_or_else(|e| e.into_inner()).end(s);
@@ -1393,10 +1397,10 @@ impl Game {
     /// Takes the game's finished pictures from the render thread.
     fn take_pictures(&mut self) {
         let Some(gpu) = self.gpu.as_mut() else { return };
-        while let Ok((p, replayable)) = gpu.pictures.try_recv() {
+        while let Ok((p, replayable, submitted)) = gpu.pictures.try_recv() {
             if p.is_some() {
                 self.picture = p;
-                self.inbetween.real(Instant::now(), replayable);
+                self.inbetween.real(Instant::now(), replayable, submitted, self.display.fps_cap);
                 self.timing.shown();
             }
         }
@@ -1416,8 +1420,7 @@ impl Game {
         }
         let on = self.display.inbetween && !self.settings.open && self.boot.state == RunState::Running;
         let tx = gpu.replay_tx.clone();
-        let gap = crate::inbetween::cap_gap(self.display.fps_cap);
-        if let Some(crate::inbetween::Want::Replay(gen, alpha)) = self.inbetween.want(on, gpu.rt.pending() == 0, gap, now) {
+        if let Some(crate::inbetween::Want::Replay(gen, alpha)) = self.inbetween.want(on, gpu.rt.pending() == 0, now) {
             gpu.rt.run(move |r| {
                 let t = Instant::now();
                 let p = r.replay(alpha);

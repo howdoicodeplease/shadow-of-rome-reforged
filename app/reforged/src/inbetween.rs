@@ -29,16 +29,25 @@ pub enum Want {
 pub struct Inbetween {
     /// Game pictures come in so far; replies for an older one are dropped.
     gen: u64,
-    /// When the newest game picture came in.
+    /// When the newest game picture came in, and when its drawing was
+    /// handed to the render thread (the next one follows about a game
+    /// frame after that).
     real_at: Option<Instant>,
+    submitted: Option<Instant>,
     /// The newest game picture can be drawn again.
     replayable: bool,
     /// When the request in flight was made (None: none in flight).
     asked_at: Option<Instant>,
-    /// When the last picture (game or in-between) was shown.
-    shown_at: Option<Instant>,
-    /// How long a replay takes, smoothed (its render-thread time).
+    /// In-between pictures of the newest game frame shown so far.
+    done: u32,
+    /// In-between pictures per game frame now (`plan`), and game frames in
+    /// a row that had room for more.
+    plan: u32,
+    roomy: u32,
+    /// How long a replay takes and how long a game frame takes from hand-
+    /// over to picture, smoothed.
     cost: Option<Duration>,
+    latency: Option<Duration>,
     /// Counts since start, for bug reports (`line`).
     pub stats: Stats,
 }
@@ -51,44 +60,97 @@ pub struct Stats {
     pub asked: u64,
     pub shown: u64,
     pub stale: u64,
+    pub skipped: u64,
 }
 
-/// Leave at least this much of a game frame free: an in-between picture
-/// ready later than this would show just before the next game frame.
+/// Leave at least this much of a game frame free: the render thread must
+/// be idle again before the next game frame is handed over, or that frame
+/// (and every picture after it) comes late.
 const MARGIN: Duration = Duration::from_millis(1);
+/// Most in-between pictures per game frame (480 fps).
+const MAX_PLAN: u32 = 7;
+/// Game frames in a row with room for more before more are drawn (fewer
+/// are drawn at once): the number shown per game frame stays steady, as an
+/// uneven one (60 then 120 then 60) looks like shaking.
+const RAISE_AFTER: u32 = 60;
+
+fn ema(old: Option<Duration>, new: Duration) -> Duration {
+    match old {
+        Some(c) => (c * 7 + new) / 8,
+        None => new,
+    }
+}
 
 impl Inbetween {
     /// A game picture came in and is shown now; `replayable` when the
-    /// render thread kept it for in-between frames.
-    pub fn real(&mut self, now: Instant, replayable: bool) {
+    /// render thread kept it for in-between frames; `submitted`: when its
+    /// drawing was handed over; `fps_cap` the frame rate cap (0 = none).
+    pub fn real(&mut self, now: Instant, replayable: bool, submitted: Instant, fps_cap: u32) {
         self.stats.real += 1;
         if replayable {
             self.stats.replayable += 1;
         }
+        if self.replayable && self.done < self.plan {
+            self.stats.skipped += u64::from(self.plan - self.done);
+        }
+        // At most two game frames: one hitch (a load) must not stop
+        // in-between frames for long.
+        self.latency = Some(ema(self.latency, now.saturating_duration_since(submitted).min(TICK * 2)));
         self.gen += 1;
         self.real_at = Some(now);
-        self.shown_at = Some(now);
+        self.submitted = Some(submitted);
         self.replayable = replayable;
+        self.done = 0;
         // An answer still on its way belongs to the frame before.
         self.asked_at = None;
+        let fit = self.fit(fps_cap);
+        if fit < self.plan {
+            self.plan = fit;
+            self.roomy = 0;
+        } else if fit > self.plan {
+            self.roomy += 1;
+            if self.roomy >= RAISE_AFTER || self.plan == 0 && self.roomy >= RAISE_AFTER / 2 {
+                self.plan += 1;
+                self.roomy = 0;
+            }
+        } else {
+            self.roomy = 0;
+        }
+    }
+
+    /// How many in-between pictures fit in a game frame now: each one
+    /// shown at an even step between two game pictures, all finished
+    /// before the next game frame is handed over, and no more than the
+    /// cap allows.
+    fn fit(&self, fps_cap: u32) -> u32 {
+        let cost = self.cost.unwrap_or(Duration::from_millis(4)).as_secs_f64();
+        let lat = self.latency.unwrap_or(TICK).as_secs_f64();
+        let t = TICK.as_secs_f64();
+        let budget = t - lat - MARGIN.as_secs_f64();
+        let by_cap = if fps_cap == 0 { MAX_PLAN } else { (fps_cap / 60).saturating_sub(1).min(MAX_PLAN) };
+        (0..=by_cap.min(MAX_PLAN))
+            .rev()
+            .find(|&n| {
+                let n = f64::from(n);
+                // The n-th starts no sooner than its slot minus its cost and
+                // after the one before it.
+                let last_end = (1..=n as u32)
+                    .fold(0.0f64, |end, i| (f64::from(i) * t / (n + 1.0)).max(end + cost));
+                n == 0.0 || last_end <= budget
+            })
+            .unwrap_or(0)
     }
 
     /// A request made with `gen` came back: whether to show its picture.
     /// `took`: how long the replay ran on the render thread.
-    pub fn done(&mut self, gen: u64, took: Duration, now: Instant) -> bool {
-        // At most two game frames: one very slow replay (a hitch, a load)
-        // must not stop in-between frames for long.
-        let took = took.min(TICK * 2);
-        self.cost = Some(match self.cost {
-            Some(c) => (c * 3 + took) / 4,
-            None => took,
-        });
+    pub fn done(&mut self, gen: u64, took: Duration, _now: Instant) -> bool {
+        self.cost = Some(ema(self.cost, took.min(TICK * 2)));
         if gen != self.gen {
             self.stats.stale += 1;
             return false;
         }
         self.asked_at = None;
-        self.shown_at = Some(now);
+        self.done += 1;
         self.stats.shown += 1;
         true
     }
@@ -96,57 +158,52 @@ impl Inbetween {
     /// One line for bug reports.
     pub fn line(&self) -> String {
         let s = self.stats;
+        let ms = |d: Option<Duration>| d.map_or("n/a".into(), |c| format!("{:.1} ms", c.as_secs_f32() * 1000.0));
         format!(
-            "in-between frames: game frames {} (replayable {}), asked {}, shown {}, late {}, cost {}",
+            "in-between frames: game frames {} (replayable {}), {} per game frame now, asked {}, shown {}, late {}, skipped {}, cost {}, game frame drawn in {}",
             s.real,
             s.replayable,
+            self.plan,
             s.asked,
             s.shown,
             s.stale,
-            self.cost.map_or("n/a".into(), |c| format!("{:.1} ms", c.as_secs_f32() * 1000.0))
+            s.skipped,
+            ms(self.cost),
+            ms(self.latency),
         )
     }
 
     /// What to ask for next. `show` is false when in-between frames are not
     /// wanted now (menu open, paused, turned off). `idle`: the render
-    /// thread has nothing queued. `gap`: the shortest time between two
-    /// pictures (from the frame rate cap; zero for none).
+    /// thread has nothing queued.
     ///
-    /// One request at a time, only when the render thread is idle, and
-    /// only when its picture can be ready before the next game frame is
-    /// due (so the game's own frames never wait on it). Its alpha is the
-    /// time it will be shown at; with a cap it is asked for so that it
-    /// shows no sooner than `gap` after the picture before.
-    pub fn want(&mut self, show: bool, idle: bool, gap: Duration, now: Instant) -> Option<Want> {
-        if !show || !self.replayable || self.asked_at.is_some() || !idle {
+    /// The planned number of in-between pictures per game frame are spaced
+    /// evenly between two game pictures (alpha 1/(n+1), 2/(n+1), ...):
+    /// each is asked for its cost ahead of its moment, one at a time, only
+    /// when the render thread is idle and only when it is finished before
+    /// the next game frame is handed over.
+    pub fn want(&mut self, show: bool, idle: bool, now: Instant) -> Option<Want> {
+        if !show || !self.replayable || self.asked_at.is_some() || !idle || self.done >= self.plan {
             return None;
         }
-        let real_at = self.real_at?;
-        let since = now.saturating_duration_since(real_at);
+        let (real_at, submitted) = (self.real_at?, self.submitted?);
         let cost = self.cost.unwrap_or(Duration::from_millis(4));
-        let shown = self.shown_at.map_or(Duration::ZERO, |t| t.saturating_duration_since(real_at));
-        let earliest = shown + gap;
-        let ready = since + cost;
-        if ready < earliest {
-            // Too soon for the cap: ask later.
+        let slot = self.done + 1;
+        let alpha = slot as f32 / (self.plan + 1) as f32;
+        let at = real_at + TICK.mul_f32(alpha);
+        if now + cost < at {
+            // Too early: it would show before its moment.
             return None;
         }
-        if ready + MARGIN > TICK {
+        if now + cost + MARGIN > submitted + TICK {
+            // It would hold up the next game frame.
+            self.stats.skipped += u64::from(self.plan - self.done);
+            self.done = self.plan;
             return None;
         }
         self.asked_at = Some(now);
         self.stats.asked += 1;
-        let alpha = (ready.as_secs_f32() / TICK.as_secs_f32()).clamp(0.0, 1.0);
         Some(Want::Replay(self.gen, alpha))
-    }
-}
-
-/// The shortest time between two pictures for a frame rate cap (0 = none).
-pub fn cap_gap(fps_cap: u32) -> Duration {
-    if fps_cap == 0 {
-        Duration::ZERO
-    } else {
-        Duration::from_nanos(1_000_000_000 / u64::from(fps_cap))
     }
 }
 
@@ -158,111 +215,119 @@ mod tests {
         Duration::from_millis(n)
     }
 
-    fn alpha(w: Option<Want>) -> f32 {
-        match w {
-            Some(Want::Replay(_, a)) => a,
-            other => panic!("{other:?}"),
+    /// Runs `frames` game frames: each handed over at k*TICK, its picture
+    /// in `lat` later, replays taking `cost`. Returns the alphas shown in
+    /// the last frame and the stats.
+    fn run(frames: u32, lat: Duration, cost: Duration, cap: u32) -> (Vec<f32>, Inbetween) {
+        let mut b = Inbetween::default();
+        let t0 = Instant::now();
+        let mut last = Vec::new();
+        for f in 0..frames {
+            let sub = t0 + TICK * f;
+            let arrive = sub + lat;
+            b.real(arrive, true, sub, cap);
+            last.clear();
+            let mut now = arrive;
+            let end = sub + TICK;
+            while now < end {
+                match b.want(true, true, now) {
+                    Some(Want::Replay(g, a)) => {
+                        now += cost;
+                        assert!(now <= end, "replay ran into the next game frame");
+                        assert!(b.done(g, cost, now));
+                        last.push(a);
+                    }
+                    None => now += Duration::from_micros(250),
+                }
+            }
         }
+        (last, b)
     }
 
     #[test]
     fn frames_that_cannot_be_replayed_need_nothing() {
         let mut b = Inbetween::default();
         let t = Instant::now();
-        assert_eq!(b.want(true, true, ms(0), t), None);
-        b.real(t, false);
-        assert_eq!(b.want(true, true, ms(0), t + ms(8)), None);
+        b.real(t, false, t, 0);
+        assert_eq!(b.want(true, true, t + ms(8)), None);
     }
 
     #[test]
-    fn in_betweens_add_to_the_game_frame() {
-        // Replays of 4 ms with no cap: three fit after the game frame
-        // (ready at 4, 8, 12 ms; 16 + margin would not), so 4 pictures a
-        // game frame = 240 a second.
-        let mut b = Inbetween::default();
-        let t = Instant::now();
-        b.real(t, true);
-        let mut now = t;
-        let mut alphas = Vec::new();
-        while let Some(w) = b.want(true, true, ms(0), now) {
-            alphas.push(alpha(Some(w)));
-            now += ms(4);
-            assert!(b.done(b.gen, ms(4), now));
+    fn cheap_replays_give_a_steady_number_evenly_spaced() {
+        // Game frame drawn in 3 ms, replays 2 ms: several fit.
+        let (alphas, b) = run(200, ms(3), ms(2), 0);
+        let n = alphas.len();
+        assert!(n >= 3, "{alphas:?}");
+        for (i, a) in alphas.iter().enumerate() {
+            assert!((a - (i + 1) as f32 / (n + 1) as f32).abs() < 1e-5);
         }
-        assert_eq!(alphas.len(), 3, "{alphas:?}");
-        assert!((alphas[0] - 0.24).abs() < 0.01);
-        assert!(alphas.windows(2).all(|w| w[1] > w[0]));
-        assert_eq!(b.stats.shown, 3);
+        assert_eq!(b.plan as usize, n);
     }
 
     #[test]
-    fn one_at_a_time_and_only_when_idle() {
-        let mut b = Inbetween::default();
-        let t = Instant::now();
-        b.real(t, true);
-        assert_eq!(b.want(true, false, ms(0), t), None);
-        assert!(b.want(true, true, ms(0), t).is_some());
-        assert_eq!(b.want(true, true, ms(0), t + ms(1)), None);
+    fn slow_frames_get_none_rather_than_late_frames() {
+        // Game frame 12 ms on the render thread, replay 7 ms: none fit
+        // (12 + 7 > 16.7), so 60 steady, never a late game frame.
+        let (alphas, b) = run(200, ms(12), ms(7), 0);
+        assert!(alphas.is_empty());
+        assert_eq!(b.plan, 0);
     }
 
     #[test]
-    fn slow_replays_still_give_one() {
-        // Ray tracing at 4K: about 8.6 ms each -> one fits (120 fps).
-        let mut b = Inbetween::default();
-        let t = Instant::now();
-        b.real(t, true);
-        assert!(b.want(true, true, ms(0), t).is_some());
-        assert!(b.done(b.gen, Duration::from_micros(8600), t + Duration::from_micros(8600)));
-        // cost is now 8.6: 8.6 + 8.6 > 15.7.
-        assert_eq!(b.want(true, true, ms(0), t + Duration::from_micros(8600)), None);
-        b.real(t + ms(17), true);
-        let a = alpha(b.want(true, true, ms(0), t + ms(17)));
-        assert!((a - 0.516).abs() < 0.01, "{a}");
+    fn ray_tracing_case_gives_one() {
+        // 5 ms frame, 6 ms replay: one at alpha 0.5 (120 fps).
+        let (alphas, _) = run(200, ms(5), ms(6), 0);
+        assert_eq!(alphas, vec![0.5]);
     }
 
     #[test]
-    fn the_cap_spaces_pictures() {
-        // Cap 120: one in-between, shown about 8.3 ms after the game frame.
+    fn the_cap_limits_the_number() {
+        let (alphas, _) = run(200, ms(2), ms(1), 144);
+        assert_eq!(alphas.len(), 1);
+        let (alphas, _) = run(200, ms(2), ms(1), 60);
+        assert!(alphas.is_empty());
+    }
+
+    #[test]
+    fn fewer_at_once_more_only_after_a_while() {
         let mut b = Inbetween::default();
         let t = Instant::now();
-        let gap = cap_gap(120);
-        b.real(t, true);
-        // cost 4 ms by default: at 1 ms it would show at 5 ms, too soon.
-        assert_eq!(b.want(true, true, gap, t + ms(1)), None);
-        let a = alpha(b.want(true, true, gap, t + ms(5)));
-        assert!((a - 0.54).abs() < 0.01, "{a}");
-        assert!(b.done(b.gen, ms(4), t + ms(9)));
-        // The next would show at >= 17.3 ms: past the next game frame.
-        assert_eq!(b.want(true, true, gap, t + ms(14)), None);
-        assert_eq!(cap_gap(0), Duration::ZERO);
+        b.plan = 3;
+        b.cost = Some(ms(2));
+        b.latency = Some(ms(14));
+        b.real(t + ms(14), true, t, 0);
+        assert_eq!(b.plan, 0);
+        b.latency = Some(ms(2));
+        for i in 1..RAISE_AFTER / 2 {
+            b.real(t + TICK * i + ms(2), true, t + TICK * i, 0);
+            assert_eq!(b.plan, 0, "{i}");
+        }
+        b.real(t + TICK * 40 + ms(2), true, t + TICK * 40, 0);
+        assert_eq!(b.plan, 1);
     }
 
     #[test]
     fn not_wanted_asks_nothing() {
         let mut b = Inbetween::default();
         let t = Instant::now();
-        b.real(t, true);
-        assert_eq!(b.want(false, true, ms(0), t + ms(1)), None);
+        b.plan = 1;
+        b.real(t, true, t, 0);
+        assert_eq!(b.want(false, true, t + ms(8)), None);
     }
 
     #[test]
     fn stale_replies_are_dropped() {
         let mut b = Inbetween::default();
         let t = Instant::now();
-        b.real(t, true);
+        b.plan = 1;
+        b.cost = Some(ms(2));
+        b.latency = Some(ms(2));
+        b.real(t, true, t, 0);
+        b.plan = 1;
         let g = b.gen;
-        assert!(b.want(true, true, ms(0), t).is_some());
-        b.real(t + ms(3), true);
-        assert!(!b.done(g, ms(5), t + ms(5)));
+        assert!(b.want(true, true, t + ms(7)).is_some());
+        b.real(t + ms(16), true, t + ms(14), 0);
+        assert!(!b.done(g, ms(2), t + ms(17)));
         assert_eq!(b.stats.stale, 1);
-        assert!(b.want(true, true, ms(0), t + ms(5)).is_some());
-        // A late answer teaches the cost: 17 ms never fits.
-        let mut c = Inbetween::default();
-        c.real(t, true);
-        let g = c.gen;
-        assert!(c.want(true, true, ms(0), t).is_some());
-        c.real(t + ms(16), true);
-        assert!(!c.done(g, ms(17), t + ms(17)));
-        assert_eq!(c.want(true, true, ms(0), t + ms(17)), None);
     }
 }

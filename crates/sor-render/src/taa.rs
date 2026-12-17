@@ -217,7 +217,19 @@ pub(crate) struct Taa {
     pub resolves: u64,
     pub resets: u64,
     pub cuts: u64,
+    /// DLSS with in-between frames: where (alpha between the real frame's
+    /// previous one and it) the last picture DLSS was given stands, so
+    /// each picture's motion vectors are scaled to the step since that one
+    /// (see `dlss_resolve`), and the display copies an in-between frame
+    /// has run so far (its first copies last tick's picture again, which
+    /// is not a new picture for DLSS).
+    pub(crate) sample_alpha: f32,
+    pub(crate) replay_copies: u32,
 }
+
+/// Motion-vector buffers copied aside: texture, cleared, drawn, depth key.
+#[derive(Default)]
+pub(crate) struct MotionSaved(HashMap<u32, (gpu::Texture, u64, u64, u32)>);
 
 /// Turn of more than 45 degrees, or a move of more than this many world
 /// units (~cm), in one frame is a cut.
@@ -627,6 +639,55 @@ impl Renderer {
         Some((gs(j), cut))
     }
 
+    /// Copies every motion-vector buffer aside (with its frame marks),
+    /// reusing `old`'s textures where they fit: taken after a real frame
+    /// and put back after each in-between frame (`replay`), so the next
+    /// real frame's display copy resolves with the real frame's motion.
+    pub(crate) fn taa_motion_save(&mut self, mut old: MotionSaved) -> MotionSaved {
+        let mut out = MotionSaved::default();
+        if self.taa.motion.is_empty() {
+            return out;
+        }
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        for (&k, m) in &self.taa.motion {
+            let tex = match old.0.remove(&k) {
+                Some((t, ..)) if t.size() == m._tex.size() && t.format() == m._tex.format() => t,
+                _ => self.device.create_texture(&gpu::TextureDescriptor {
+                    label: Some("motion vectors saved"),
+                    size: m._tex.size(),
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: gpu::TextureDimension::D2,
+                    format: m._tex.format(),
+                    usage: gpu::TextureUsages::COPY_DST | gpu::TextureUsages::COPY_SRC,
+                    view_formats: &[],
+                    texture_binding_view_dimension: None,
+                }),
+            };
+            enc.copy_texture_to_texture(m._tex.as_image_copy(), tex.as_image_copy(), m._tex.size());
+            out.0.insert(k, (tex, m.cleared, m.drawn, m.zkey));
+        }
+        self.queue.submit([enc.finish()]);
+        out
+    }
+
+    /// Puts back what `taa_motion_save` copied.
+    pub(crate) fn taa_motion_restore(&mut self, saved: &MotionSaved) {
+        if saved.0.is_empty() {
+            return;
+        }
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        for (k, (t, cleared, drawn, zkey)) in &saved.0 {
+            let Some(m) = self.taa.motion.get_mut(k) else { continue };
+            if t.size() != m._tex.size() || t.format() != m._tex.format() {
+                continue;
+            }
+            enc.copy_texture_to_texture(t.as_image_copy(), m._tex.as_image_copy(), t.size());
+            (m.cleared, m.drawn, m.zkey) = (*cleared, *drawn, *zkey);
+        }
+        self.queue.submit([enc.finish()]);
+    }
+
     /// The motion-vector attachment for frame buffer `key` (made, or
     /// cleared at its first use in a frame).
     pub(crate) fn taa_motion(&mut self, enc: &mut gpu::CommandEncoder, key: u32, zkey: u32) -> Option<&gpu::TextureView> {
@@ -645,7 +706,11 @@ impl Renderer {
                 sample_count: 1,
                 dimension: gpu::TextureDimension::D2,
                 format: MOTION_FORMAT,
-                usage: gpu::TextureUsages::RENDER_ATTACHMENT | gpu::TextureUsages::TEXTURE_BINDING,
+                // Copied aside and back around in-between frames.
+                usage: gpu::TextureUsages::RENDER_ATTACHMENT
+                    | gpu::TextureUsages::TEXTURE_BINDING
+                    | gpu::TextureUsages::COPY_SRC
+                    | gpu::TextureUsages::COPY_DST,
                 view_formats: &[],
                 texture_binding_view_dimension: None,
             });
@@ -686,6 +751,17 @@ impl Renderer {
     pub(crate) fn taa_resolve(&mut self, enc: &mut gpu::CommandEncoder, src: u32, region: Option<crate::upscale::CopyRegion>) -> Option<gpu::TextureView> {
         if !self.taa.active() {
             return None;
+        }
+        if self.replay_alpha().is_some() && self.taa.mode == AntiAliasing::Dlss {
+            // An in-between frame's first display copy copies the real
+            // frame's previous picture again: DLSS already had it, and
+            // giving it again (with this frame's motion) shook the
+            // picture. Copied as it is; the in-between picture itself is
+            // the last copy.
+            self.taa.replay_copies += 1;
+            if self.taa.replay_copies == 1 {
+                return None;
+            }
         }
         let frame = self.frame;
         let (size, k) = {
@@ -970,6 +1046,24 @@ impl Renderer {
         // it (SOR_DLSS_JITTER=+ flips it, for checking).
         let sign = if std::env::var("SOR_DLSS_JITTER").is_ok_and(|v| v == "+") { 1.0 } else { -1.0 };
         let j = self.taa.jitter_px;
+        // Motion vectors are measured from the real frame's previous one
+        // (in-between frames too, see `Backend::replay_begin`); DLSS wants
+        // them from the last picture it was given, which may be an
+        // in-between one: scaled to that step (camera and joints move
+        // close to linearly within one game frame).
+        let step = match self.replay_alpha() {
+            Some(a) => {
+                let f = if a > 1e-3 { ((a - self.taa.sample_alpha) / a).clamp(0.0, 1.0) } else { 0.0 };
+                self.taa.sample_alpha = a;
+                f
+            }
+            None => {
+                let f = (1.0 - self.taa.sample_alpha).clamp(0.0, 1.0);
+                self.taa.sample_alpha = 0.0;
+                f
+            }
+        };
+        let k = [k[0] * step, k[1] * step];
         let inputs = sor_upscale::Inputs {
             color: &color,
             depth: &depth.view,

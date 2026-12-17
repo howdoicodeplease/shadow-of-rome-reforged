@@ -85,6 +85,9 @@ pub(crate) struct ReplayState {
     after: Saved,
     /// The targets (keys) the kept frame draws into.
     keys: Vec<u32>,
+    /// The real frame's motion vectors (anti-aliasing), put back with
+    /// `after`.
+    after_motion: crate::taa::MotionSaved,
 }
 
 /// Copies of targets and depth buffers with their bookkeeping.
@@ -176,6 +179,9 @@ impl Renderer {
         let saved = std::mem::take(&mut self.replay.after);
         self.restore_state(&saved);
         self.replay.after = saved;
+        let motion = std::mem::take(&mut self.replay.after_motion);
+        self.taa_motion_restore(&motion);
+        self.replay.after_motion = motion;
     }
 
     fn restore_state(&mut self, saved: &Saved) {
@@ -247,6 +253,8 @@ impl Renderer {
             let keys = self.replay.keys.clone();
             let old = std::mem::take(&mut self.replay.after);
             self.replay.after = self.save_state(&keys, old);
+            let old = std::mem::take(&mut self.replay.after_motion);
+            self.replay.after_motion = self.taa_motion_save(old);
         }
         self.replay.kept = Some(Kept { cmds, mem, regs, expanded, copy });
     }
@@ -280,6 +288,10 @@ impl Renderer {
         // as it did, display copy included (it carries the previous
         // picture, which the frame may read).
         self.restore_before();
+        self.taa.replay_copies = 0;
+        if let Some(be) = self.scene.backend.as_mut() {
+            be.replay_begin();
+        }
         self.execute(&kept.cmds, &kept.mem);
         // The display copy last, so the shown buffer holds this frame
         // (made the way the game makes it: its copy may filter). The game
@@ -302,6 +314,9 @@ impl Renderer {
         }
         // Every target and depth buffer as the real frame left them.
         self.restore_after();
+        if let Some(be) = self.scene.backend.as_mut() {
+            be.replay_end();
+        }
         self.replay.alpha = None;
         self.replay.skip = None;
         self.ui.displayed = displayed;
