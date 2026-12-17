@@ -164,6 +164,27 @@ struct Comp {
 @group(0) @binding(7) var rt_irr: texture_2d<f32>;
 @group(0) @binding(8) var rt_refl: texture_2d<f32>;
 
+// Dynamic lights (`rt::game::dynlights`, F1 "Dynamic lights").
+struct DynComp {
+    // x: 1 = dyn_light holds this frame's traced lights, y: extra light,
+    // z: the rest of a pixel's light the fires' share is weighed against,
+    // w: shadow strength.
+    on: vec4<f32>,
+    // x: moon boost on its lit side (0 = not night), y: share of a level
+    // pixel's light the moon's traced shadow removes.
+    moon: vec4<f32>,
+    moon_tint: vec4<f32>,
+    // x: heat glow count.
+    glow_n: vec4<f32>,
+    // Per flame: centre (xyz), size (w); colour times strength.
+    glow_pos: array<vec4<f32>, 8>,
+    glow_col: array<vec4<f32>, 8>,
+}
+// rgb: fire light arriving (flicker, shadows); a: luma of the same light
+// unshadowed and steady.
+@group(0) @binding(9) var dyn_light: texture_2d<f32>;
+@group(0) @binding(10) var<uniform> dc: DynComp;
+
 @vertex
 fn vs_full(@builtin(vertex_index) v: u32) -> @builtin(position) vec4<f32> {
     let x = f32((v << 1u) & 2u);
@@ -267,6 +288,48 @@ fn fs_comp(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let floor = select(0.4, 0.3, level) * c.tune1.w;
     var col = base * max(keep * bump * pack_ao, floor);
 
+    // 1b. Dynamic lights. The moon at night: its traced shadow takes its
+    // share of level light (more than the day's sun share: at night the
+    // moon is most of what lights the ground), and its lit side gets a
+    // little cool light.
+    if dc.moon.x > 0.0 && lights > 0u && (flags & 1u) != 0u {
+        let facing = smoothstep(0.0, 0.25, dot(n, c.light_dir[0].xyz));
+        let mv = vis_ao.r;
+        if level {
+            let extra = max(dc.moon.y - c.tune0.x, 0.0);
+            col = col * (1.0 - extra * (1.0 - mv) * facing);
+        }
+        col = col * mix(vec3<f32>(1.0), dc.moon_tint.rgb * (1.0 + dc.moon.x), facing * mv);
+    }
+    // Fires and other point lights: the share of this pixel's light they
+    // give (against the rest, `dc.on.z` plus the ambient) follows the
+    // traced visibility and the flicker; then extra fire light on top.
+    if dc.on.x > 0.5 {
+        let dl = textureLoad(dyn_light, p, 0);
+        let u = dl.a;
+        if u > 1e-4 {
+            let rest = dc.on.z + luma(c.ambient.rgb);
+            let s = u / (u + rest);
+            let v = luma(dl.rgb) / u;
+            col = col * (1.0 - s * dc.on.w + s * dc.on.w * v);
+            let tint = dl.rgb / max(luma(dl.rgb), 1e-4);
+            col = col * (vec3<f32>(1.0) + dc.on.y * s * v * tint);
+        }
+    }
+
+    // Heat glow: light scattered in the warm air around each flame, along
+    // the view ray up to this surface.
+    let ng = u32(dc.glow_n.x);
+    for (var gi = 0u; gi < min(ng, 8u); gi = gi + 1u) {
+        let gp = dc.glow_pos[gi];
+        let seg = world - c.eye.xyz;
+        let len = length(seg);
+        let dir = seg / max(len, 1e-3);
+        let t = clamp(dot(gp.xyz - c.eye.xyz, dir), 0.0, len);
+        let d = distance(c.eye.xyz + dir * t, gp.xyz) / max(gp.w, 1.0);
+        col = col + dc.glow_col[gi].rgb * exp(-d * d) + dc.glow_col[gi].rgb * 0.25 * exp(-d * 0.35);
+    }
+
     // 2. Bounce light: the traced irradiance against the flat ambient the
     // game assumed, on the ambient share.
     if (flags & 4u) != 0u {
@@ -310,6 +373,9 @@ fn fs_comp(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         col = vec3<f32>(roughness, metallic, select(0.0, 1.0, level));
     } else if view == 7u {
         col = vec3<f32>(keep);
+    } else if view == 9u {
+        let dl = textureLoad(dyn_light, p, 0);
+        col = vec3<f32>(dl.rgb * 0.5);
     }
     // GS colour steps (the target holds rgb / 255).
     return vec4<f32>(round(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)) * 255.0) / 255.0, 1.0);

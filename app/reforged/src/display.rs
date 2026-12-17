@@ -349,6 +349,10 @@ pub struct Display {
     /// with ReSTIR direct + bounce light. Off = the hybrid ray tracing above
     /// (or the original look with Ray tracing off).
     pub path_tracing: bool,
+    /// Dynamic lights (`dynamic_lights = off|on|strong`): the game's fires,
+    /// torches and moon traced with soft shadows, fires flicker (needs ray
+    /// tracing; `sor_render::DYN_LIGHTS`). 0 off, 1 on, 2 strong.
+    pub dyn_lights: u8,
     /// DLSS Ray Reconstruction as the path tracer's denoiser
     /// (`ray_reconstruction`), when the GPU and build have it; else our own.
     pub ray_reconstruction: bool,
@@ -651,6 +655,7 @@ impl Display {
             ray_tracing: 0,
             rt_full: false,
             path_tracing: false,
+            dyn_lights: 1,
             ray_reconstruction: true,
             anti_aliasing: sor_render::AntiAliasing::Off,
             upscaling: sor_render::UpscaleQuality::Native,
@@ -951,6 +956,13 @@ impl Display {
                     "full" => self.rt_full = true,
                     v => eprintln!("display.ini: unknown ray_tracing_style {v}"),
                 },
+                "dynamic_lights" => {
+                    let v = v.trim().to_ascii_lowercase();
+                    match sor_render::DYN_LIGHTS.iter().position(|&n| n == v) {
+                        Some(i) => self.dyn_lights = i as u8,
+                        None => eprintln!("display.ini: unknown dynamic_lights {v}"),
+                    }
+                }
                 "path_tracing" => match v.trim().to_ascii_lowercase().as_str() {
                     "on" => self.path_tracing = true,
                     "off" => self.path_tracing = false,
@@ -1074,6 +1086,10 @@ impl Display {
         if p == FxPreset::Original {
             self.cloth = false;
         }
+        // Dynamic lights (its own lines, so other rows' edits merge).
+        if p == FxPreset::Original {
+            self.dyn_lights = 0;
+        }
         // Detailed crowd (its own lines, so other rows' edits merge).
         if p == FxPreset::Original {
             self.crowd = false;
@@ -1175,6 +1191,9 @@ impl Display {
              path_tracing = {}\n\
              # DLSS Ray Reconstruction cleans up path tracing (NVIDIA RTX, build with DLSS): on or off\n\
              ray_reconstruction = {}\n\
+             # dynamic lights (with ray tracing on): fires, torches and the moon cast soft traced\n\
+             # shadows and fires flicker: off, on or strong (more firelight)\n\
+             dynamic_lights = {}\n\
              # anti-aliasing on the 3D (the HUD and text stay sharp): off, taa, dlss or fsr\n\
              # (dlss: NVIDIA, needs a build with DLSS, an RTX GPU and Vulkan, otherwise fsr)\n\
              anti_aliasing = {}\n\
@@ -1311,6 +1330,7 @@ impl Display {
             sor_render::RT_STYLES[self.rt_full as usize],
             if self.path_tracing { "on" } else { "off" },
             if self.ray_reconstruction { "on" } else { "off" },
+            sor_render::DYN_LIGHTS[self.dyn_lights.min(2) as usize],
             self.anti_aliasing.name(),
             self.upscaling.name(),
             self.sharpening,
@@ -1624,6 +1644,7 @@ mod tests {
             ray_tracing: 0,
             rt_full: false,
             path_tracing: false,
+            dyn_lights: 1,
             ray_reconstruction: true,
             anti_aliasing: sor_render::AntiAliasing::Off,
             upscaling: sor_render::UpscaleQuality::Native,

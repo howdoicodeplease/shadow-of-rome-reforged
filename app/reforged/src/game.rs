@@ -266,6 +266,7 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
     let mut display = Display::load(&dir);
     sor_machine::native::bodies::set_cap(display.bodies);
     sor_machine::native::cloth::set_enabled(display.cloth);
+    sor_machine::native::lights::set_enabled(display.dyn_lights > 0);
     sor_machine::native::crowd::set_enabled(display.crowd);
     {
         // The detailed crowd's spectators come from the installed game's
@@ -510,6 +511,7 @@ impl Game {
         renderer.set_hud_native(hud_native);
         renderer.set_pc_frame(self.display.pc_frame);
         renderer.set_ray_tracing_style(self.display.rt_full);
+        renderer.set_dynamic_lights(self.display.dyn_lights);
         renderer.set_path_tracing(self.display.path_tracing, self.display.ray_reconstruction);
         renderer.set_tone_mapping(self.display.tone_mapping, self.display.auto_exposure);
         renderer.set_materials(self.display.materials);
@@ -1373,6 +1375,7 @@ impl Game {
             if let Some(gpu) = self.gpu.as_mut() {
                 let level = self.display.ray_tracing;
                 let rt_full = self.display.rt_full;
+                let dyn_lights = self.display.dyn_lights;
                 let (pt, rr) = (self.display.path_tracing, self.display.ray_reconstruction);
                 let aa = self.display.anti_aliasing;
                 let (upscaling, sharpening) = (self.display.upscaling, self.display.sharpening as f32 / 100.0);
@@ -1391,6 +1394,7 @@ impl Game {
                     r.set_motion_blur(mblur);
                     r.set_lens(lens.0, lens.1, lens.2);
                     r.set_ray_tracing_style(rt_full);
+                    r.set_dynamic_lights(dyn_lights);
                     r.set_path_tracing(pt, rr);
                     r.set_ray_tracing(level);
                     r.set_anti_aliasing(aa);

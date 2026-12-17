@@ -45,6 +45,9 @@ use crate::items::{Blend, Mat4, MeshKey, ModelDraw, ModelMesh, ModelProgram, Mod
 use crate::pbr::{flags, MaterialTable, PbrId, PbrMaterial};
 use crate::reference;
 
+#[path = "dynlights.rs"]
+pub mod dynlights;
+
 /// How strongly each traced term changes the picture. `SOR_RT_TUNE` can
 /// override them for tuning: `sun=0.6,ao=0.85,...`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -191,7 +194,7 @@ pub struct GameRtStats {
 /// "pt_spec" (specular and the noisy colour), "pt_denoise" (the fallback
 /// denoiser, or taking the host's denoised image) and "pt_composite". The
 /// host times DLSS Ray Reconstruction as "pt_rr" (`sor_native_rhi::rt_rr`).
-pub const PHASES: [&str; 15] = [
+pub const PHASES: [&str; 16] = [
     "build",
     "prepass",
     "trace",
@@ -207,6 +210,7 @@ pub const PHASES: [&str; 15] = [
     "pt_composite",
     "pt_rr",
     "volume",
+    "dynamic",
 ];
 const NPH: usize = PHASES.len();
 
@@ -580,6 +584,8 @@ pub struct GameRt {
     prev_skinned: HashMap<(u64, u32), Vec<[f32; 3]>>,
     /// `SOR_RT_VIEW` for the path tracer's composite.
     pt_debug: u32,
+    /// Dynamic lights (fires, moon; [`dynlights`]).
+    dynl: dynlights::DynLights,
 }
 
 /// The path tracer's GPU objects (made at its first frame).
@@ -843,6 +849,7 @@ impl GameRt {
             Ok("material") => 6,
             Ok("keep") => 7,
             Ok("match") => 8,
+            Ok("dyn") => 9,
             _ => 0,
         };
         GameRt {
@@ -896,6 +903,7 @@ impl GameRt {
                 Ok("pt_match") => 5,
                 _ => 0,
             },
+            dynl: dynlights::DynLights::default(),
         }
     }
 
@@ -903,6 +911,7 @@ impl GameRt {
     /// and samplers live as long as the backend.
     pub fn destroy(&mut self, gpu: &mut dyn RtGpu) {
         self.trash.empty(gpu);
+        self.dyn_destroy(gpu);
         self.scene.destroy(gpu);
         if let Some(b) = self.vol_buf.take() {
             gpu.destroy_buffer(b);
@@ -1768,6 +1777,11 @@ impl GameRt {
         );
         self.prev_pixel_from_world = Some(pfw);
 
+        // 3b. Dynamic lights (fires, moon): their own shadow rays.
+        let (dyn_image, dyn_buf) = self.dyn_trace(gpu, wfp, eye, size, &lights);
+        let tg = self.targets.as_ref().expect("made above");
+        let view = self.view.as_mut().expect("made with the targets");
+
         // 4. Composite onto the game's picture.
         gpu.timer("copy");
         gpu.copy_image(target.color, tg.color_copy);
@@ -1814,6 +1828,8 @@ impl GameRt {
             t(6, out.visibility),
             t(7, out.irradiance),
             t(8, out.reflection),
+            t(9, dyn_image),
+            Bind::new(0, 10, uniform(dyn_buf, dynlights::DYN_COMP_SIZE)),
         ];
         gpu.render(
             self.comp_pipeline,

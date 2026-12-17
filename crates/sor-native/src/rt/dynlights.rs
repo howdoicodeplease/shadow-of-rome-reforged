@@ -1,0 +1,356 @@
+//! Dynamic lights on top of the hybrid ray tracing (F1 > Display >
+//! "Dynamic lights", display.ini `dynamic_lights = off | on | strong`).
+//!
+//! The game bakes its fires into vertex colours and hands each character
+//! the nearest fire as one of three directional lights, so a campfire
+//! never throws a shadow and never flickers, and the moon only lights the
+//! characters. With this on:
+//!
+//! - every point light of the game's light list ([`SceneLights`], read
+//!   from RAM by `sor-machine`) near the camera is traced from each pixel
+//!   (`rt_dyn.wgsl`): soft shadows from characters (and, with the full
+//!   style, from levels and props) toward the flame;
+//! - warm lights (fires, torches, braziers) flicker: brightness and a
+//!   small wobble of the light's position ([`crate::lights::flicker`]), so
+//!   the light and the shadows move like firelight;
+//! - the composite (`rt_game.wgsl`, `dyn_*` bindings) removes the share of
+//!   each pixel's light that the fire would have given where the shadow
+//!   rays are blocked, applies the flicker to that share, and adds some
+//!   more of the fire's light (Strong adds more);
+//! - at night (the key light is the game's cool infinite light, the moon)
+//!   the moon's lit side gets a little brighter and cooler, so its traced
+//!   shadows read.
+//!
+//! Off, nothing here runs and the composite's dynamic terms are zero
+//! (pictures identical). Render side only.
+
+use bytemuck::{Pod, Zeroable};
+
+use crate::rt::gpu::{uniform, Bind, Buffer, BufferUsage, Format, Image, ImageDesc, ImageUsage, Pipeline, Res, RtGpu};
+use super::{GameRt, GpuVolFrame, Mat4, RtLight, RtLightKind, MASK_ALL, MASK_SHADOW};
+use crate::lights::{flicker, LightKind, SceneLights};
+
+/// Most lights traced per frame (nearest to the camera first).
+pub const MAX_LIGHTS: usize = 8;
+
+/// The setting's choices, in menu order.
+pub const DYN_MODES: [&str; 3] = ["off", "on", "strong"];
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GpuDynLight {
+    pos: [f32; 4],
+    col: [f32; 4],
+    nominal: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GpuDynFrame {
+    counts: [u32; 4],
+    misc: [f32; 4],
+    lights: [GpuDynLight; MAX_LIGHTS],
+}
+
+/// The composite's dynamic-light terms (`DynComp` in `rt_game.wgsl`).
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(super) struct GpuDynComp {
+    /// x: 1 when the dynamic image holds this frame's lights, y: extra
+    /// light strength, z: the rest of a pixel's light the fire's share is
+    /// measured against, w: shadow strength.
+    pub on: [f32; 4],
+    /// Moon (night key light): x boost on its lit side, y share of its
+    /// light the traced shadow removes on levels, z, w unused.
+    pub moon: [f32; 4],
+    /// Moon tint (rgb, 1 = none).
+    pub moon_tint: [f32; 4],
+    /// Heat glow around flames: x count, y unused.
+    pub glow_n: [f32; 4],
+    /// Per flame: world centre (xyz) and size (w).
+    pub glow_pos: [[f32; 4]; MAX_LIGHTS],
+    /// Per flame: colour times strength (rgb, flicker applied).
+    pub glow_col: [[f32; 4]; MAX_LIGHTS],
+}
+
+pub(super) const DYN_COMP_SIZE: u64 = std::mem::size_of::<GpuDynComp>() as u64;
+
+/// Knobs, `SOR_DYN_TUNE=key=value,...` (range, radius, rays, boost, share,
+/// shadow, moon, moonshadow, wrap).
+#[derive(Debug, Clone, Copy)]
+pub struct DynTuning {
+    /// Reach scale over the game's own `end` (the game's fires reach ~5 m,
+    /// lit only the characters standing at them).
+    pub range: f32,
+    /// Flame radius for soft shadows, world units (~cm).
+    pub radius: f32,
+    pub rays: u32,
+    /// Extra light added on top of the game's (On; Strong doubles it).
+    pub boost: f32,
+    /// What the rest of a pixel's light weighs against the fire's.
+    pub share: f32,
+    /// How much of the fire's share a blocked ray removes.
+    pub shadow: f32,
+    pub moon: f32,
+    pub moon_shadow: f32,
+    pub wrap: f32,
+    /// Fires: how far above the game's light point the flames' light
+    /// centre sits (the game puts it at the logs).
+    pub lift: f32,
+    /// Heat glow strength around flames (On; Strong x1.5) and its size.
+    pub glow: f32,
+    pub glow_size: f32,
+}
+
+impl Default for DynTuning {
+    fn default() -> Self {
+        DynTuning { range: 2.5, radius: 18.0, rays: 4, boost: 2.0, share: 0.25, shadow: 0.9, moon: 0.35, moon_shadow: 0.85, wrap: 0.3, lift: 60.0, glow: 0.18, glow_size: 70.0 }
+    }
+}
+
+impl DynTuning {
+    pub fn from_env() -> Self {
+        let mut t = DynTuning::default();
+        if let Ok(v) = std::env::var("SOR_DYN_TUNE") {
+            for kv in v.split(',') {
+                let Some((k, x)) = kv.split_once('=') else { continue };
+                let Ok(x) = x.trim().parse::<f32>() else { continue };
+                match k.trim() {
+                    "range" => t.range = x,
+                    "radius" => t.radius = x,
+                    "rays" => t.rays = x as u32,
+                    "boost" => t.boost = x,
+                    "share" => t.share = x,
+                    "shadow" => t.shadow = x,
+                    "moon" => t.moon = x,
+                    "moonshadow" => t.moon_shadow = x,
+                    "wrap" => t.wrap = x,
+                    "lift" => t.lift = x,
+                    "glow" => t.glow = x,
+                    "glowsize" => t.glow_size = x,
+                    _ => {}
+                }
+            }
+        }
+        t
+    }
+}
+
+/// The dynamic lights' state inside [`GameRt`].
+#[derive(Default)]
+pub struct DynLights {
+    /// 0 off, 1 on, 2 strong.
+    mode: u8,
+    lights: SceneLights,
+    /// Seconds, for the flicker.
+    time: f32,
+    tuning: Option<DynTuning>,
+    pipeline: Option<Pipeline>,
+    frame_buf: Option<Buffer>,
+    dyn_buf: Option<Buffer>,
+    comp_buf: Option<Buffer>,
+    image: Option<(Image, [u32; 2])>,
+    dummy: Option<Image>,
+    frame: u32,
+    /// Lights traced in the last frame (stats).
+    pub traced: u32,
+}
+
+impl GameRt {
+    /// Dynamic lights: 0 off, 1 on, 2 strong ([`DYN_MODES`]).
+    pub fn set_dynamic_lights(&mut self, mode: u8) {
+        self.dynl.mode = mode.min(2);
+    }
+
+    pub fn dynamic_lights(&self) -> u8 {
+        self.dynl.mode
+    }
+
+    /// This frame's game lights and the time (seconds) for the flicker.
+    pub fn set_scene_lights(&mut self, lights: &SceneLights, time: f32) {
+        self.dynl.lights.clone_from(lights);
+        self.dynl.time = time;
+    }
+
+    /// Lights traced last frame.
+    pub fn dynamic_lights_traced(&self) -> u32 {
+        self.dynl.traced
+    }
+
+    /// Traces this frame's dynamic lights into their image and fills the
+    /// composite's terms. Returns the image and uniform buffer for the
+    /// composite (a cleared 1x1 image and zero terms when off). Call after
+    /// the prepass and the scene build.
+    pub(super) fn dyn_trace(&mut self, gpu: &mut dyn RtGpu, wfp: Mat4, eye: [f32; 3], size: [u32; 2], lights: &[RtLight]) -> (Image, Buffer) {
+        let comp_buf = *self.dynl.comp_buf.get_or_insert_with(|| gpu.create_buffer("rt dyn composite", DYN_COMP_SIZE, BufferUsage::UNIFORM));
+        let dummy = *self.dynl.dummy.get_or_insert_with(|| {
+            let i = gpu.create_image(&ImageDesc {
+                label: "rt dyn none",
+                width: 1,
+                height: 1,
+                layers: 1,
+                format: Format::Rgba16Float,
+                usage: ImageUsage { sampled: true, ..Default::default() },
+            });
+            gpu.write_image(i, 0, &[0u8; 8]);
+            i
+        });
+        let mut comp = GpuDynComp::zeroed();
+        self.dynl.traced = 0;
+        if self.dynl.mode == 0 {
+            gpu.write_buffer(comp_buf, 0, bytemuck::bytes_of(&comp));
+            return (dummy, comp_buf);
+        }
+        let tu = *self.dynl.tuning.get_or_insert_with(DynTuning::from_env);
+        let strong = self.dynl.mode == 2;
+
+        // Moon: the key light at night (a cool infinite light).
+        if let Some(RtLight { kind: RtLightKind::Directional { .. }, color }) = lights.first() {
+            let night = self.dynl.lights.infinite.iter().any(|l| l.color[2] > l.color[0] * 1.1)
+                || (color[2] > color[0] * 1.1 && color[1] >= color[0]);
+            if night {
+                let m = tu.moon * if strong { 1.6 } else { 1.0 };
+                comp.moon = [m, tu.moon_shadow, 0.0, 0.0];
+                let mx = color[0].max(color[1]).max(color[2]).max(1e-3);
+                comp.moon_tint = [0.75 + 0.25 * color[0] / mx, 0.75 + 0.25 * color[1] / mx, 0.75 + 0.25 * color[2] / mx, 1.0];
+            }
+        }
+
+        // Point lights: nearest first, those that can reach the view.
+        let mut pts: Vec<(f32, GpuDynLight)> = Vec::new();
+        for l in &self.dynl.lights.points {
+            let end = l.end * tu.range;
+            let d = ((l.pos[0] - eye[0]).powi(2) + (l.pos[1] - eye[1]).powi(2) + (l.pos[2] - eye[2]).powi(2)).sqrt();
+            // Beyond its reach plus the furthest a lit pixel matters.
+            if d > end + 6000.0 {
+                continue;
+            }
+            let (k, wob) = flicker(l.kind, l.id, self.dynl.time);
+            // Fires: the game's colour is the flame's; a touch more red in
+            // the dips, as embers glow when the flame drops.
+            let ember = if l.kind == LightKind::Fire { (1.0 - k).max(0.0) * 0.6 } else { 0.0 };
+            let col = [l.color[0] * k, l.color[1] * k * (1.0 - ember * 0.5), l.color[2] * k * (1.0 - ember)];
+            let radius = if l.kind == LightKind::Fire { tu.radius } else { tu.radius * 0.5 };
+            let lift = if l.kind == LightKind::Fire { tu.lift } else { 0.0 };
+            pts.push((
+                d,
+                GpuDynLight {
+                    pos: [l.pos[0] + wob[0], l.pos[1] + (lift + wob[1].abs()) * self.up, l.pos[2] + wob[2], l.start * tu.range],
+                    col: [col[0], col[1], col[2], end],
+                    nominal: [l.color[0], l.color[1], l.color[2], radius],
+                },
+            ));
+        }
+        pts.sort_by(|a, b| a.0.total_cmp(&b.0));
+        pts.truncate(MAX_LIGHTS);
+        // Heat glow: fires only, a soft halo around the flames that pulses
+        // with them.
+        let gk = tu.glow * if strong { 1.5 } else { 1.0 };
+        let mut ng = 0;
+        for (_, l) in &pts {
+            let warm = l.nominal[0] > l.nominal[2] * 1.6 && l.nominal[0] >= l.nominal[1] * 1.15;
+            if warm && gk > 0.0 && ng < MAX_LIGHTS {
+                comp.glow_pos[ng] = [l.pos[0], l.pos[1], l.pos[2], tu.glow_size];
+                comp.glow_col[ng] = [l.col[0] * gk, l.col[1] * gk, l.col[2] * gk, 0.0];
+                ng += 1;
+            }
+        }
+        comp.glow_n = [ng as f32, 0.0, 0.0, 0.0];
+        if std::env::var_os("SOR_DYN_LOG").is_some() && self.dynl.frame % 30 == 0 {
+            eprintln!(
+                "dynamic lights: {} game point lights, {} infinite, {} traced, moon {:?}, eye {eye:?}, first {:?}",
+                self.dynl.lights.points.len(),
+                self.dynl.lights.infinite.len(),
+                pts.len(),
+                comp.moon,
+                pts.first().map(|p| (p.0, p.1.pos, p.1.col))
+            );
+        }
+        let Some(tg) = self.targets.as_ref() else {
+            gpu.write_buffer(comp_buf, 0, bytemuck::bytes_of(&comp));
+            return (dummy, comp_buf);
+        };
+        if pts.is_empty() {
+            gpu.write_buffer(comp_buf, 0, bytemuck::bytes_of(&comp));
+            return (dummy, comp_buf);
+        }
+        let (depth, normal, info) = (tg.depth, tg.normal, tg.info);
+
+        let image = match self.dynl.image {
+            Some((i, s)) if s == size => i,
+            old => {
+                if let Some((i, _)) = old {
+                    gpu.destroy_image(i);
+                }
+                let i = gpu.create_image(&ImageDesc {
+                    label: "rt dyn lights",
+                    width: size[0],
+                    height: size[1],
+                    layers: 1,
+                    format: Format::Rgba16Float,
+                    usage: ImageUsage { sampled: true, storage: true, target: false },
+                });
+                self.dynl.image = Some((i, size));
+                i
+            }
+        };
+        let pipeline = *self.dynl.pipeline.get_or_insert_with(|| {
+            let src = format!(
+                "enable wgpu_ray_query;\n{}\n{}\n{}\n{}",
+                include_str!("../backend/pbr.wgsl"),
+                include_str!("../backend/rt_common.wgsl"),
+                include_str!("../backend/rt_trace.wgsl"),
+                include_str!("../backend/rt_dyn.wgsl")
+            );
+            gpu.compute_pipeline("rt dynamic lights", &src, "dyn_lights")
+        });
+        let fsize = std::mem::size_of::<GpuVolFrame>() as u64;
+        let frame_buf = *self.dynl.frame_buf.get_or_insert_with(|| gpu.create_buffer("rt dyn frame", fsize, BufferUsage::UNIFORM));
+        let dsize = std::mem::size_of::<GpuDynFrame>() as u64;
+        let dyn_buf = *self.dynl.dyn_buf.get_or_insert_with(|| gpu.create_buffer("rt dyn lights", dsize, BufferUsage::UNIFORM));
+        let mut f = GpuVolFrame::zeroed();
+        f.world_from_pixel = wfp;
+        f.camera = [eye[0], eye[1], eye[2], 0.0];
+        f.size = [size[0] as f32, size[1] as f32, size[0] as f32, size[1] as f32];
+        f.p0 = [0.0, self.settings().max_distance, 0.0, self.tuning.bias];
+        gpu.write_buffer(frame_buf, 0, bytemuck::bytes_of(&f));
+        let mut d = GpuDynFrame::zeroed();
+        // Who casts: characters always; levels and props with the style
+        // that lets them shadow the key light too.
+        let casters = if self.tuning.level_shadows { MASK_ALL } else { MASK_SHADOW };
+        self.dynl.frame = self.dynl.frame.wrapping_add(1);
+        d.counts = [pts.len() as u32, tu.rays.clamp(1, 8), 0, casters as u32];
+        d.misc = [tu.wrap, 0.0, 0.0, 0.0];
+        for (k, (_, l)) in pts.iter().enumerate() {
+            d.lights[k] = *l;
+        }
+        gpu.write_buffer(dyn_buf, 0, bytemuck::bytes_of(&d));
+        let mut binds = vec![
+            Bind::new(0, 0, uniform(frame_buf, fsize)),
+            Bind::new(0, 20, Res::Texture(depth)),
+            Bind::new(0, 21, Res::StorageImage(image)),
+            Bind::new(0, 22, uniform(dyn_buf, dsize)),
+            Bind::new(0, 23, Res::Texture(normal)),
+            Bind::new(0, 24, Res::Texture(info)),
+        ];
+        binds.extend(self.scene.binds(1));
+        gpu.timer("dynamic");
+        gpu.dispatch(pipeline, &binds, [size[0].div_ceil(8), size[1].div_ceil(8), 1]);
+        self.dynl.traced = pts.len() as u32;
+        let boost = tu.boost * if strong { 1.75 } else { 1.0 };
+        comp.on = [1.0, boost, tu.share, tu.shadow];
+        gpu.write_buffer(comp_buf, 0, bytemuck::bytes_of(&comp));
+        (image, comp_buf)
+    }
+
+    /// Frees the dynamic lights' GPU objects.
+    pub(super) fn dyn_destroy(&mut self, gpu: &mut dyn RtGpu) {
+        let d = &mut self.dynl;
+        for b in [d.frame_buf.take(), d.dyn_buf.take(), d.comp_buf.take()].into_iter().flatten() {
+            gpu.destroy_buffer(b);
+        }
+        for i in [d.image.take().map(|x| x.0), d.dummy.take()].into_iter().flatten() {
+            gpu.destroy_image(i);
+        }
+    }
+}

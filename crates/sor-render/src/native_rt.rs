@@ -40,6 +40,37 @@ const TARGET_FORMAT_RT: Format = Format::Rgba16Float;
 /// the bounce light. `SOR_RT_STYLE` overrides.
 pub const RT_STYLES: [&str; 2] = ["faithful", "full"];
 
+/// Dynamic lights (`Renderer::set_dynamic_lights`): off, on, strong. The
+/// game's fires, torches and moon become traced lights with soft shadows,
+/// and fires flicker (`sor_native::rt::game::dynlights`). Needs ray tracing
+/// on; `SOR_DYNAMIC_LIGHTS=off|on|strong` (or 0/1/2) overrides.
+pub const DYN_LIGHTS: [&str; 3] = ["off", "on", "strong"];
+
+/// The dynamic lights setting (0 off, 1 on, 2 strong; 255 = unset).
+static DYN_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(255);
+
+/// The dynamic lights mode: `SOR_DYNAMIC_LIGHTS`, else the setting.
+pub fn dynamic_lights_mode() -> u8 {
+    match std::env::var("SOR_DYNAMIC_LIGHTS").ok().as_deref().map(str::trim) {
+        Some("0" | "off") => 0,
+        Some("1" | "on") => 1,
+        Some("2" | "strong") => 2,
+        _ => match DYN_MODE.load(std::sync::atomic::Ordering::Relaxed) {
+            255 => 0,
+            m => m,
+        },
+    }
+}
+
+/// Seconds for the fires' flicker (`SOR_DYN_TIME` pins it, for tests).
+fn dyn_time() -> f32 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    if let Some(t) = std::env::var("SOR_DYN_TIME").ok().and_then(|v| v.trim().parse::<f32>().ok()) {
+        return t;
+    }
+    START.get_or_init(std::time::Instant::now).elapsed().as_secs_f32() % 3600.0
+}
+
 /// Preset names, in `Settings::ray_tracing` order.
 pub const RT_LEVELS: [&str; 5] = ["off", "shadows", "medium", "high", "ultra"];
 
@@ -134,6 +165,13 @@ impl Renderer {
     pub fn set_ray_tracing(&mut self, level: u8) {
         self.settings.ray_tracing = level.min(4);
         self.rt_apply();
+    }
+
+    /// Dynamic lights: 0 off, 1 on, 2 strong ([`DYN_LIGHTS`]). The game
+    /// side (`sor_machine::native::lights`) must be on too, or there are no
+    /// lights to trace.
+    pub fn set_dynamic_lights(&mut self, mode: u8) {
+        DYN_MODE.store(mode.min(2), std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Ray tracing style: false faithful, true full ([`RT_STYLES`]).
@@ -372,8 +410,15 @@ impl Renderer {
         self.rhi_flush(enc);
         // Wet ground (F1 world effects, SOR_WET) reaches the prepass too.
         let wet = self.world_fx().effective().wet;
+        // Dynamic lights: the newest native frame's game lights.
+        let dyn_mode = dynamic_lights_mode();
+        let dyn_lights = if dyn_mode > 0 { self.native.values().next_back().map(|f| f.lights.clone()) } else { None };
         let rt = self.scene.rt.as_mut().expect("enabled");
         rt.set_wetness(wet);
+        rt.set_dynamic_lights(dyn_mode);
+        if let Some(l) = dyn_lights {
+            rt.set_scene_lights(&l, dyn_time());
+        }
         for (k, z, c) in frame.items {
             if (k, z) != (key, zkey) {
                 continue;

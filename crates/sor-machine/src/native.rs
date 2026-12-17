@@ -18,6 +18,7 @@ use sor_native::{Item, Mode, NativeFrame, Switches};
 use sor_sim::guest::Guest;
 
 pub mod bodies;
+pub mod lights;
 pub mod cloth;
 pub mod crowd;
 mod frame;
@@ -452,6 +453,10 @@ impl Capture {
             self.cloth.apply(&mut self.items, ram);
             self.bodies.apply(&mut self.items, ram);
             self.crowd.apply(&mut self.items, ram);
+            if lights::enabled() {
+                let log = std::env::var_os("SOR_LIGHTS_LOG").is_some() && self.frame % 120 == 0;
+                self.items.lights = lights::read(ram, log);
+            }
         }
     }
 

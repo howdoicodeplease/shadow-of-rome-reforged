@@ -54,6 +54,10 @@ pub struct NativeFrame {
     /// again now and then, so a replay starting mid-way has them.
     #[serde(default)]
     pub textures: Vec<crate::crowd::Texture>,
+    /// The game's light sources (fires, torches, sun, moon), read from RAM
+    /// for the renderer's dynamic lights; empty when that is off.
+    #[serde(default)]
+    pub lights: crate::lights::SceneLights,
 }
 
 /// One view of the scene. The game's camera stays the logic camera; a view

@@ -43,6 +43,7 @@ mod post_glow;
 mod native_scene;
 mod native_rt;
 pub use native_rt::{RT_LEVELS, RT_STYLES};
+pub use native_rt::{dynamic_lights_mode, DYN_LIGHTS};
 pub mod access;
 mod native_ui;
 mod ui_layer;

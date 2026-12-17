@@ -31,6 +31,7 @@ pub mod hdmesh;
 pub mod hooks;
 pub mod interp;
 pub mod items;
+pub mod lights;
 pub mod ownership;
 pub mod cloth;
 pub mod crowd;
