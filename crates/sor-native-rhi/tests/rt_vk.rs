@@ -471,7 +471,12 @@ fn host_frames_with_imported_target() {
     })
     .unwrap();
     let px = rb.read().unwrap();
-    assert_eq!(&px[..4], &[128, 128, 128, 255]);
+    // 0.5 in a UNORM8 target is 127.5: drivers may round either way
+    // (NVIDIA writes 127), so allow ±1.
+    for &c in &px[..3] {
+        assert!((127..=128).contains(&c), "grey {:?}", &px[..4]);
+    }
+    assert_eq!(px[3], 255);
     g.release_image(target);
     unsafe { ctx.device.destroy_command_pool(pool, None) };
     assert_eq!(g.validation_errors(), 0);
