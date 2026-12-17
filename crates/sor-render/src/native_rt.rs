@@ -385,8 +385,10 @@ impl Renderer {
         }
         let t = &self.targets[&key];
         let d = &self.depths[&zkey];
-        let (color, color_view, size) = (t.tex.raw_vk(), t.view.raw_vk(), [t.width, t.height]);
-        let (depth, depth_view, dsize) = (d._tex.raw_vk(), d.view.raw_vk(), [d.width, d.height]);
+        // Texel sizes (the targets are drawn at the display scale; `width`
+        // and `height` are GS pixels, kept in `gs_size`).
+        let (color, color_view, size) = (t.tex.raw_vk(), t.view.raw_vk(), [t.tex.width(), t.tex.height()]);
+        let (depth, depth_view, dsize) = (d._tex.raw_vk(), d.view.raw_vk(), [d._tex.width(), d._tex.height()]);
         let gs_size = [t.width as f32, t.height as f32];
         let zpsm = d.psm;
         let host = &mut **self.scene.rt.as_mut().expect("enabled");
