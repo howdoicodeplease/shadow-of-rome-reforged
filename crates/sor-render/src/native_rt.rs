@@ -213,7 +213,7 @@ impl Renderer {
     /// The indices of `cmds` after which a frame's ray tracing runs: each
     /// frame's last native model or level item.
     pub(crate) fn rt_points(&self, cmds: &[Command]) -> Vec<usize> {
-        if !self.rt_enabled() && !self.atmos_on() {
+        if !self.rt_enabled() && !self.atmos_on() && !self.world_fx_on() {
             return Vec::new();
         }
         let mut out = Vec::new();

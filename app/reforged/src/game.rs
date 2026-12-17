@@ -482,6 +482,7 @@ impl Game {
         renderer.set_materials(self.display.materials);
         renderer.set_hd_models(self.display.hd_models);
         renderer.set_skin_detail(self.display.eye_gloss, crate::display::sweat_amount(self.display.sweat));
+        renderer.set_world_fx(self.display.world);
         renderer.set_fog(self.display.fog);
         renderer.set_motion_blur(self.display.motion_blur);
         renderer.set_lens(self.display.lens_glare, self.display.chromatic, self.display.vignette);
@@ -1308,6 +1309,7 @@ impl Game {
                 let materials = self.display.materials;
                 let hd_models = self.display.hd_models;
                 let skin = (self.display.eye_gloss, crate::display::sweat_amount(self.display.sweat));
+                let world = self.display.world;
                 let (tone, auto_ev, fog) = (self.display.tone_mapping, self.display.auto_exposure, self.display.fog);
                 let (mblur, lens) = (self.display.motion_blur, (self.display.lens_glare, self.display.chromatic, self.display.vignette));
                 gpu.set(move |r| {
@@ -1323,6 +1325,7 @@ impl Game {
                     r.set_materials(materials);
                     r.set_hd_models(hd_models);
                     r.set_skin_detail(skin.0, skin.1);
+                    r.set_world_fx(world);
                 });
             }
         }

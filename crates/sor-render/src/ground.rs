@@ -1,0 +1,1064 @@
+//! Ground effects on the native 3D, each opt-in (F1 > Display > World):
+//!
+//! - **Footprints** in sand: every character's feet are followed from
+//!   their joint matrices (the lowest joints of a skinned model); where a
+//!   foot comes to rest on the ground a sole-shaped dent is pressed into
+//!   the sand, and a body that hits the ground leaves its outline. Marks
+//!   are drawn only on texels that look like sand (warm, unsaturated) and
+//!   face up, and fade after a while.
+//! - **Dust** kicked up by running steps, landings and falls: soft puffs in
+//!   the colour of the ground under them, lit by the sun.
+//! - **Wet surfaces**: damp, darker ground with glossy screen-space
+//!   reflections, puddles that mirror the scene and the sky, and rain
+//!   ripples ([`WET_LEVELS`]). [`wetness_at`] gives the same puddles to ray
+//!   tracing.
+//!
+//! All of it reads the game's pictures and joint matrices only: the game
+//! (RAM, timing) is unchanged. Drawn as [`FsPass`]es on the native
+//! backends (Vulkan, Direct3D 12) into the frame buffer right after the
+//! frame's 3D, before the game's own screen effects and the HUD; off draws
+//! nothing. Volumetric light and cloud shadows are in `volume.rs` and share
+//! [`View`] and the scratch images here.
+//!
+//! Environment: `SOR_FOOTPRINTS=0|1`, `SOR_DUST=0|1`,
+//! `SOR_WET=off|damp|puddles|rain`, `SOR_GROUND_VIEW=marks|wet` (debug),
+//! `SOR_GROUND_LOG=1` (tracker log), `SOR_GROUND_TEST=1` (a ring of test
+//! prints and puffs around the first character).
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use sor_native::items::{Camera, MeshKey, ModelDraw, ModelLights, ModelMesh, ModelProgram, ModelSet};
+use sor_native_rhi::fs::FsShader;
+
+use crate::photo::{self, m4, Hook, Layouts};
+use crate::Renderer;
+
+/// Wet surface levels, in `Settings`/ini order.
+pub const WET_LEVELS: [&str; 4] = ["off", "damp", "puddles", "rain"];
+
+const MAX_PRINTS: usize = 96;
+const MAX_PUFFS: usize = 32;
+/// Prints kept (the nearest `MAX_PRINTS` are drawn).
+const KEEP_PRINTS: usize = 400;
+/// Seconds a print lasts, and how long it fades out at the end.
+const PRINT_LIFE: f32 = 90.0;
+const PRINT_FADE: f32 = 25.0;
+
+/// The world effects' settings (`Renderer::set_world_fx`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WorldFx {
+    pub footprints: bool,
+    pub dust: bool,
+    /// 0 off, 1 damp, 2 puddles, 3 rain ([`WET_LEVELS`]).
+    pub wet: u8,
+    /// Volumetric light: 0 off, 1 light, 2 medium, 3 heavy
+    /// (`crate::VOLUME_LEVELS`).
+    pub volume: u8,
+    pub cloud_shadows: bool,
+}
+
+fn env_bool(name: &str) -> Option<bool> {
+    match std::env::var(name).ok()?.trim() {
+        "1" | "on" | "true" => Some(true),
+        "0" | "off" | "false" => Some(false),
+        _ => None,
+    }
+}
+
+impl WorldFx {
+    /// The settings with environment overrides.
+    pub(crate) fn effective(&self) -> WorldFx {
+        let mut w = *self;
+        if let Some(b) = env_bool("SOR_FOOTPRINTS") {
+            w.footprints = b;
+        }
+        if let Some(b) = env_bool("SOR_DUST") {
+            w.dust = b;
+        }
+        if let Some(v) = std::env::var("SOR_WET").ok() {
+            if let Some(i) = WET_LEVELS.iter().position(|&n| n == v.trim()) {
+                w.wet = i as u8;
+            }
+        }
+        if let Some(v) = std::env::var("SOR_VOLUME").ok() {
+            if let Some(i) = crate::volume::VOLUME_LEVELS.iter().position(|&n| n == v.trim()) {
+                w.volume = i as u8;
+            }
+        }
+        if let Some(b) = env_bool("SOR_CLOUD_SHADOWS") {
+            w.cloud_shadows = b;
+        }
+        w
+    }
+
+    pub(crate) fn ground_on(&self) -> bool {
+        self.footprints || self.dust || self.wet > 0
+    }
+
+    pub(crate) fn any(&self) -> bool {
+        self.ground_on() || self.volume > 0 || self.cloud_shadows
+    }
+}
+
+// ------------------------------------------------------------ shared maths
+
+/// Same hash and value noise as `ground.wgsl` (f32 maths in the same
+/// order, so CPU and GPU agree closely).
+fn fract(x: f32) -> f32 {
+    x - x.floor()
+}
+
+fn hash2(p: [f32; 2]) -> f32 {
+    let q = [fract(p[0] * 0.1031), fract(p[1] * 0.1030)];
+    let d = q[0] * (q[1] + 33.33) + q[1] * (q[0] + 33.33);
+    let r = [q[0] + d, q[1] + d];
+    fract((r[0] + r[1]) * r[0])
+}
+
+fn noise2(p: [f32; 2]) -> f32 {
+    let i = [p[0].floor(), p[1].floor()];
+    let f = [p[0] - i[0], p[1] - i[1]];
+    let s = [f[0] * f[0] * (3.0 - 2.0 * f[0]), f[1] * f[1] * (3.0 - 2.0 * f[1])];
+    let a = hash2(i);
+    let b = hash2([i[0] + 1.0, i[1]]);
+    let c = hash2([i[0], i[1] + 1.0]);
+    let d = hash2([i[0] + 1.0, i[1] + 1.0]);
+    let mix = |x: f32, y: f32, t: f32| x + (y - x) * t;
+    mix(mix(a, b, s[0]), mix(c, d, s[0]), s[1])
+}
+
+fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Standing water at a ground position (x, z in world units): 0 dry .. 1
+/// puddle. Same as `ground.wgsl` `puddle_at`.
+pub fn puddle_at(x: f32, z: f32) -> f32 {
+    let n = noise2([x / 900.0, z / 900.0]) * 0.6 + noise2([x / 260.0 + 17.0, z / 260.0 + 5.0]) * 0.3 + noise2([x / 70.0, z / 70.0]) * 0.1;
+    smoothstep(0.5, 0.58, n)
+}
+
+/// How wet an upward-facing surface at `world` is with wet level `wet`
+/// (0 off .. 3 rain): 0 dry .. 1 standing water. For ray tracing's
+/// roughness (wet = smoother). Matches `ground.wgsl` on flat ground.
+pub fn wetness_at(world: [f32; 3], wet: u8) -> f32 {
+    match wet {
+        0 => 0.0,
+        1 => 0.8,
+        2 => puddle_at(world[0], world[2]).max(0.8),
+        _ => 1.0f32.min(0.8f32.max(puddle_at(world[0], world[2]))),
+    }
+}
+
+// ------------------------------------------------------------------- view
+
+/// This frame's 3D view, shared by the ground and volume passes.
+pub(crate) struct View {
+    pub key: u32,
+    /// 3D area (texels) and the whole target.
+    pub w: u32,
+    pub h: u32,
+    pub tw: u32,
+    pub th: u32,
+    pub wfp: m4::Mat4,
+    pub pfw: m4::Mat4,
+    pub eye: [f32; 3],
+    pub up: f32,
+    /// Direction to the sun and its linear colour (brightest channel 1).
+    pub sun: Option<([f32; 3], [f32; 3])>,
+}
+
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn norm(a: [f32; 3]) -> [f32; 3] {
+    let l = dot(a, a).sqrt().max(1e-12);
+    [a[0] / l, a[1] / l, a[2] / l]
+}
+
+/// The sun: the characters' brightest directional light (as `photo`).
+pub(crate) fn sun_of(l: &ModelLights) -> Option<([f32; 3], [f32; 3])> {
+    let mut best = 0.0f32;
+    let mut sun = None;
+    for i in 0..3 {
+        let v = [l.lv[0][i], l.lv[1][i], l.lv[2][i]];
+        let len = dot(v, v).sqrt();
+        let col = [l.lc[i][0] / 128.0 * len, l.lc[i][1] / 128.0 * len, l.lc[i][2] / 128.0 * len];
+        let s = col[0] + col[1] + col[2];
+        if len > 1e-6 && s > best {
+            best = s;
+            let m = col[0].max(col[1]).max(col[2]).max(1e-4);
+            sun = Some((norm(v), [(col[0] / m).powf(2.2), (col[1] / m).powf(2.2), (col[2] / m).powf(2.2)]));
+        }
+    }
+    sun
+}
+
+impl View {
+    pub(crate) fn new(
+        key: u32,
+        _zkey: u32,
+        target: (u32, u32, u32, u32),
+        dpsm: u8,
+        camera: &Camera,
+        lights: Option<&ModelLights>,
+        up_was: f32,
+    ) -> Option<View> {
+        let (tw, th, gw, gh) = target;
+        let k = [tw as f32 / gw.max(1) as f32, th as f32 / gh.max(1) as f32];
+        let rows = ((gh.min(512) as f32) * k[1]).round().clamp(1.0, th as f32) as u32;
+        let (w, h) = (tw, rows);
+        let screen = photo::screen_matrix(camera);
+        let mut sc = [[0.0f32; 4]; 4];
+        sc[0][0] = k[0];
+        sc[1][1] = k[1];
+        sc[2][2] = photo::depth_scale(dpsm);
+        sc[3][3] = 1.0;
+        let pfw = m4::mul(&sc, &screen);
+        let wfp = m4::invert(&pfw)?;
+        let eye = photo::eye_of(&screen)?;
+        // Up: a point ahead of the eye and one 100 units higher along +y;
+        // if the higher one is higher on screen, +y is up.
+        let mut up = up_was;
+        let wrow = [screen[0][3], screen[1][3], screen[2][3]];
+        let l = dot(wrow, wrow).sqrt();
+        if l > 1e-12 {
+            let fwd = [wrow[0] / l, wrow[1] / l, wrow[2] / l];
+            let p = [eye[0] + fwd[0] * 1000.0, eye[1] + fwd[1] * 1000.0, eye[2] + fwd[2] * 1000.0];
+            let a = m4::transform(&screen, [p[0], p[1], p[2], 1.0]);
+            let b = m4::transform(&screen, [p[0], p[1] + 100.0, p[2], 1.0]);
+            if a[3] > 1e-6 && b[3] > 1e-6 {
+                let dy = b[1] / b[3] - a[1] / a[3];
+                if dy.abs() > 1e-3 {
+                    // Screen y grows downward.
+                    up = if dy < 0.0 { 1.0 } else { -1.0 };
+                }
+            }
+        }
+        Some(View { key, w, h, tw, th, wfp, pfw, eye, up, sun: lights.and_then(sun_of) })
+    }
+}
+
+// ---------------------------------------------------------------- tracker
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Print {
+    pub pos: [f32; 3],
+    /// Unit direction along the ground (x, z).
+    pub dir: [f32; 2],
+    /// 0 foot, 1 body, 2 skid.
+    pub kind: u8,
+    /// +1 right foot, -1 left (mirrors the sole).
+    pub side: f32,
+    pub size: f32,
+    pub born: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Puff {
+    pub pos: [f32; 3],
+    pub vel: [f32; 3],
+    pub r0: f32,
+    pub r1: f32,
+    pub density: f32,
+    pub born: f32,
+    pub life: f32,
+    pub seed: f32,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Foot {
+    pos: [f32; 3],
+    planted: bool,
+    /// Fastest speed since it last came to rest (units per second).
+    swing: f32,
+    /// Direction of travel while swinging (x, z).
+    dir: [f32; 2],
+    last_print: Option<[f32; 3]>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct Track {
+    feet: Vec<Foot>,
+    root: [f32; 3],
+    root_vy: f32,
+    /// Ground height (along up) under the character.
+    ground: Option<f32>,
+    lying: bool,
+    /// Tallest the model has stood (height of its points above its
+    /// lowest), seen over time.
+    tall: f32,
+    cooldown: f32,
+    seen: f32,
+}
+
+/// Footprint and dust state between frames.
+#[derive(Default)]
+pub(crate) struct Tracker {
+    tracks: HashMap<u32, Track>,
+    pub prints: Vec<Print>,
+    pub puffs: Vec<Puff>,
+    /// Characters this frame: instance -> joint positions (world).
+    pub notes: Vec<(u32, Vec<[f32; 3]>)>,
+    pub now: f32,
+    seed: u32,
+    last_frame: Option<u64>,
+    last_eye: Option<[f32; 3]>,
+    test_done: bool,
+}
+
+/// Where a skinned set's vertices are this frame (world), at most about
+/// 800 of them, spread over the whole model. `None`: not a skinned
+/// character (no part with joints), or its meshes are not known.
+pub(crate) fn points_of(set: &ModelSet, meshes: &mut HashMap<MeshKey, (Arc<ModelMesh>, u64)>, frame: u64) -> Option<Vec<[f32; 3]>> {
+    let draws: Vec<(&ModelDraw, Arc<ModelMesh>)> = set
+        .draws
+        .iter()
+        .filter(|d| d.joints.len() >= 2 && !matches!(d.program, ModelProgram::Effect(_) | ModelProgram::LightMap | ModelProgram::LightMapClipped | ModelProgram::LightMapCull))
+        .filter_map(|d| {
+            let e = meshes.get_mut(&d.mesh)?;
+            e.1 = frame;
+            Some((d, e.0.clone()))
+        })
+        .collect();
+    let total: usize = draws.iter().map(|(_, m)| m.vertices.len()).sum();
+    if total < 24 {
+        return None;
+    }
+    let stride = total.div_ceil(800).max(1);
+    let mut out = Vec::with_capacity(total / stride + draws.len());
+    let mut k = 0usize;
+    for (d, m) in draws {
+        for v in &m.vertices {
+            k += 1;
+            if k % stride != 0 {
+                continue;
+            }
+            let t = sor_native::reference::skin(d, v);
+            let p = std::array::from_fn(|i| t[0][i] * v.pos[0] + t[1][i] * v.pos[1] + t[2][i] * v.pos[2] + t[3][i]);
+            if p.iter().all(|x: &f32| x.is_finite()) {
+                out.push(p);
+            }
+        }
+    }
+    (out.len() >= 12).then_some(out)
+}
+
+impl Tracker {
+    fn rand(&mut self) -> f32 {
+        self.seed = self.seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (self.seed >> 8) as f32 / (1u32 << 24) as f32
+    }
+
+    fn print(&mut self, p: Print) {
+        if self.prints.len() >= KEEP_PRINTS {
+            self.prints.remove(0);
+        }
+        self.prints.push(p);
+    }
+
+    fn puff(&mut self, pos: [f32; 3], up: f32, strength: f32, wide: f32) {
+        let n = (1.0 + strength * 3.0).round() as usize;
+        for _ in 0..n {
+            let a = self.rand() * std::f32::consts::TAU;
+            let sp = (20.0 + 60.0 * self.rand()) * wide;
+            let seed = self.rand();
+            let r0 = (8.0 + 10.0 * strength) * (0.7 + 0.6 * self.rand());
+            let life = 0.9 + 0.9 * strength + 0.4 * self.rand();
+            if self.puffs.len() >= MAX_PUFFS * 2 {
+                self.puffs.remove(0);
+            }
+            let now = self.now;
+            self.puffs.push(Puff {
+                pos: [pos[0] + a.cos() * 6.0 * wide, pos[1] + up * r0 * 0.5, pos[2] + a.sin() * 6.0 * wide],
+                vel: [a.cos() * sp, up * (25.0 + 30.0 * strength), a.sin() * sp],
+                r0,
+                r1: r0 * (2.4 + wide),
+                density: (0.35 + 0.5 * strength).min(1.0),
+                born: now,
+                life,
+                seed,
+            });
+        }
+    }
+
+    /// Follows every noted character one frame: plants footprints, spawns
+    /// dust, ages everything. `up`: +1 or -1 along world y.
+    pub(crate) fn update(&mut self, fx: &WorldFx, up: f32, eye: [f32; 3], frame: u64) {
+        // Game time: the game runs at 60 frames a second (headless runs and
+        // slow frames keep the same speeds).
+        let dt = self.last_frame.map(|f| frame.saturating_sub(f) as f32 / 60.0).unwrap_or(0.0);
+        self.last_frame = Some(frame);
+        let notes = merge_parts(std::mem::take(&mut self.notes));
+        // A cut to elsewhere (or a long pause): start over.
+        if let Some(e) = self.last_eye {
+            let d = sub(eye, e);
+            if dot(d, d).sqrt() > 2500.0 && dt < 0.5 {
+                // Camera cuts in a fight are common; only forget the feet.
+                self.tracks.clear();
+            }
+        }
+        self.last_eye = Some(eye);
+        if dt > 2.0 || notes.is_empty() && dt > 0.0 && self.tracks.values().all(|t| self.now - t.seen > 3.0) {
+            self.tracks.clear();
+        }
+        if !(0.0..=0.25).contains(&dt) {
+            // Paused or first frame: no velocities this frame.
+            self.now += dt.min(0.25);
+            for (inst, j) in &notes {
+                let t = self.tracks.entry(*inst).or_default();
+                t.root = centroid(j);
+                t.feet.clear();
+                t.seen = self.now;
+            }
+            return;
+        }
+        if dt <= 0.0 {
+            return;
+        }
+        self.now += dt;
+        let now = self.now;
+        let log = std::env::var("SOR_GROUND_LOG").is_ok_and(|v| v == "1");
+        let h = |p: &[f32; 3]| p[1] * up;
+        let mut new_prints = Vec::new();
+        let mut new_puffs: Vec<([f32; 3], f32, f32)> = Vec::new();
+        for (inst, joints) in &notes {
+            let t = self.tracks.entry(*inst).or_default();
+            t.seen = now;
+            let root = centroid(joints);
+            let root_v = sub(root, t.root);
+            let root_vy = h(&root_v) / dt;
+            let minh = joints.iter().map(h).fold(f32::MAX, f32::min);
+            let maxh = joints.iter().map(h).fold(f32::MIN, f32::max);
+            let extent = maxh - minh;
+            t.tall = t.tall.max(extent);
+            // Only people and animals: something that has stood at least
+            // 60 cm tall: legs or a whole body (armour, weapons and props
+            // are not).
+            if log && t.tall < 60.0 && t.seen == now {
+                eprintln!("ground: skip {inst:#x} tall {}", t.tall as i32);
+            }
+            if t.tall < 60.0 {
+                t.root = centroid(joints);
+                continue;
+            }
+            let ground = match t.ground {
+                None => minh,
+                Some(g) if minh < g => minh,
+                Some(g) => g + (minh - g) * (dt * 0.5).min(1.0),
+            };
+            t.ground = Some(ground);
+            // Feet: clusters of joints in the lowest band.
+            let mut clusters: Vec<([f32; 3], usize)> = Vec::new();
+            for p in joints.iter().filter(|p| h(p) < minh + 5.0) {
+                match clusters.iter_mut().find(|(c, _)| {
+                    let d = [c[0] - p[0], c[2] - p[2]];
+                    d[0] * d[0] + d[1] * d[1] < 18.0 * 18.0
+                }) {
+                    Some((c, n)) => {
+                        let k = 1.0 / (*n as f32 + 1.0);
+                        for i in 0..3 {
+                            c[i] += (p[i] - c[i]) * k;
+                        }
+                        *n += 1;
+                    }
+                    None => clusters.push((*p, 1)),
+                }
+            }
+            // The two lowest clusters.
+            clusters.sort_by(|a, b| h(&a.0).total_cmp(&h(&b.0)));
+            clusters.truncate(2);
+            let mut feet: Vec<Foot> = Vec::new();
+            for (c, _) in &clusters {
+                let prev = t
+                    .feet
+                    .iter()
+                    .min_by(|a, b| dist2h(&a.pos, c).total_cmp(&dist2h(&b.pos, c)))
+                    .filter(|f| dist2h(&f.pos, c) < 60.0 * 60.0)
+                    .copied();
+                let mut f = prev.unwrap_or(Foot { pos: *c, ..Default::default() });
+                let v = sub(*c, f.pos);
+                let speed = (v[0] * v[0] + v[2] * v[2]).sqrt() / dt;
+                if speed > 30.0 {
+                    let l = (v[0] * v[0] + v[2] * v[2]).sqrt().max(1e-6);
+                    f.dir = [v[0] / l, v[2] / l];
+                }
+                f.pos = *c;
+                let on_ground = h(c) - ground < 7.0;
+                let planted = on_ground && speed < 45.0;
+                if planted && prev.is_some() {
+                    let far = f.last_print.is_none_or(|q| dist2h(&q, c) > 16.0 * 16.0);
+                    if far && fx.footprints {
+                        // The way the character went: the swing, else the body.
+                        let mut dir = f.dir;
+                        let rl = (root_v[0] * root_v[0] + root_v[2] * root_v[2]).sqrt();
+                        if dir == [0.0, 0.0] && rl > 1e-3 {
+                            dir = [root_v[0] / rl, root_v[2] / rl];
+                        }
+                        if dir != [0.0, 0.0] {
+                            // Which foot: the side of the body it is on.
+                            let rel = [c[0] - root[0], c[2] - root[2]];
+                            let side = if dir[0] * rel[1] - dir[1] * rel[0] > 0.0 { 1.0 } else { -1.0 };
+                            let g = up * (ground - 2.0);
+                            new_prints.push(Print { pos: [c[0], g, c[2]], dir, kind: 0, side, size: 26.0, born: now });
+                            if log {
+                                eprintln!("ground: PRINT {inst:#x} at {:?} swing {} tall {}", [c[0] as i32, g as i32, c[2] as i32], f.swing as i32, t.tall as i32);
+                            }
+                            f.last_print = Some(*c);
+                        }
+                    }
+                    if !f.planted && f.swing > 450.0 && fx.dust {
+                        let s = ((f.swing - 450.0) / 900.0).clamp(0.0, 1.0);
+                        new_puffs.push(([c[0], up * ground, c[2]], 0.25 + 0.5 * s, 0.6));
+                    }
+                    if !f.planted {
+                        f.swing = 0.0;
+                    }
+                } else {
+                    f.swing = f.swing.max(speed);
+                }
+                f.planted = planted;
+                feet.push(f);
+            }
+            t.feet = feet;
+            // Landing: falling fast, then stopped.
+            if t.root_vy < -320.0 && root_vy > -60.0 && fx.dust && t.cooldown <= 0.0 {
+                let s = ((-t.root_vy - 320.0) / 600.0).clamp(0.0, 1.0);
+                new_puffs.push(([root[0], up * ground, root[2]], 0.6 + 0.4 * s, 1.2));
+                t.cooldown = 0.4;
+            }
+            // Lying on the ground: once tall, now flat and near the ground.
+            let low = joints.iter().filter(|p| h(p) - ground < 30.0).count();
+            let lying = extent < t.tall * 0.4 && low * 10 >= joints.len() * 7;
+            if lying && !t.lying && t.cooldown <= 0.0 {
+                if let Some(axis) = long_axis(joints) {
+                    // Head end: the highest joints are toward the head.
+                    let top = joints.iter().copied().max_by(|a, b| h(a).total_cmp(&h(b))).unwrap_or(root);
+                    let rel = [top[0] - root[0], top[2] - root[2]];
+                    let dir = if axis[0] * rel[0] + axis[1] * rel[1] < 0.0 { [-axis[0], -axis[1]] } else { axis };
+                    if fx.footprints {
+                        new_prints.push(Print { pos: [root[0], up * (ground - 2.0), root[2]], dir, kind: 1, side: 1.0, size: 170.0, born: now });
+                    }
+                    if fx.dust {
+                        new_puffs.push(([root[0], up * ground, root[2]], 1.0, 2.2));
+                    }
+                }
+                t.cooldown = 1.5;
+            }
+            t.lying = lying;
+            t.cooldown -= dt;
+            t.root = root;
+            t.root_vy = root_vy;
+            if log {
+                eprintln!(
+                    "ground: {inst:#x} joints {} ground {ground:.1} root_vy {root_vy:.0} feet {:?}",
+                    joints.len(),
+                    t.feet.iter().map(|f| (f.planted, f.swing as i32)).collect::<Vec<_>>()
+                );
+            }
+        }
+        self.tracks.retain(|_, t| now - t.seen < 5.0);
+        for p in new_prints {
+            self.print(p);
+        }
+        for (pos, s, wide) in new_puffs {
+            self.puff(pos, up, s, wide);
+        }
+        if std::env::var("SOR_GROUND_TEST").is_ok_and(|v| v == "1") && !self.test_done {
+            if let Some((_, j)) = notes.iter().max_by_key(|n| n.1.len()) {
+                let c = centroid(j);
+                let g = j.iter().map(|p| p[1] * up).fold(f32::MAX, f32::min);
+                for k in 0..12 {
+                    let a = k as f32 / 12.0 * std::f32::consts::TAU;
+                    let pos = [c[0] + a.cos() * 120.0, up * (g - 2.0), c[2] + a.sin() * 120.0];
+                    self.print(Print { pos, dir: [-a.sin(), a.cos()], kind: 0, side: if k % 2 == 0 { 1.0 } else { -1.0 }, size: 26.0, born: now });
+                }
+                self.print(Print { pos: [c[0] + 220.0, up * (g - 2.0), c[2]], dir: [1.0, 0.0], kind: 1, side: 1.0, size: 170.0, born: now });
+                self.puff([c[0] - 200.0, up * g, c[2]], up, 1.0, 2.0);
+                self.test_done = true;
+            }
+        }
+        // Age: prints fade, puffs drift up and spread.
+        self.prints.retain(|p| now - p.born < PRINT_LIFE);
+        for p in &mut self.puffs {
+            for i in 0..3 {
+                p.pos[i] += p.vel[i] * dt;
+            }
+            let drag = (-dt * 2.5).exp();
+            p.vel[0] *= drag;
+            p.vel[2] *= drag;
+            p.vel[1] *= (-dt * 1.2).exp();
+        }
+        self.puffs.retain(|p| now - p.born < p.life);
+    }
+}
+
+/// One character can be several model sets (legs, body, head drawn as
+/// their own models): sets whose middles are within ~70 units along the
+/// ground are joined, named by the biggest.
+fn merge_parts(mut notes: Vec<(u32, Vec<[f32; 3]>)>) -> Vec<(u32, Vec<[f32; 3]>)> {
+    notes.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then(a.0.cmp(&b.0)));
+    let mut out: Vec<(u32, Vec<[f32; 3]>, [f32; 3])> = Vec::new();
+    for (inst, pts) in notes {
+        let c = centroid(&pts);
+        match out.iter_mut().find(|g| dist2h(&g.2, &c) < 70.0 * 70.0) {
+            Some(g) => g.1.extend(pts),
+            None => out.push((inst, pts, c)),
+        }
+    }
+    out.into_iter().map(|g| (g.0, g.1)).collect()
+}
+
+fn centroid(j: &[[f32; 3]]) -> [f32; 3] {
+    let n = j.len().max(1) as f32;
+    let s = j.iter().fold([0.0f32; 3], |a, p| [a[0] + p[0], a[1] + p[1], a[2] + p[2]]);
+    [s[0] / n, s[1] / n, s[2] / n]
+}
+
+fn dist2h(a: &[f32; 3], b: &[f32; 3]) -> f32 {
+    let d = [a[0] - b[0], a[2] - b[2]];
+    d[0] * d[0] + d[1] * d[1]
+}
+
+/// The main horizontal axis of a set of points (x, z), unit.
+fn long_axis(j: &[[f32; 3]]) -> Option<[f32; 2]> {
+    let c = centroid(j);
+    let (mut xx, mut xz, mut zz) = (0.0f32, 0.0f32, 0.0f32);
+    for p in j {
+        let (x, z) = (p[0] - c[0], p[2] - c[2]);
+        xx += x * x;
+        xz += x * z;
+        zz += z * z;
+    }
+    let a = 0.5 * (2.0 * xz).atan2(xx - zz);
+    let v = [a.cos(), a.sin()];
+    (xx + zz > 1.0).then_some(v)
+}
+
+// ------------------------------------------------------------------- pass
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct GroundU {
+    world_from_pixel: [[f32; 4]; 4],
+    pixel_from_world: [[f32; 4]; 4],
+    eye: [f32; 4],
+    sun: [f32; 4],
+    sun_col: [f32; 4],
+    size: [f32; 4],
+    wet: [f32; 4],
+    counts: [f32; 4],
+    prints: [[f32; 4]; MAX_PRINTS * 2],
+    puffs: [[f32; 4]; MAX_PUFFS * 2],
+}
+
+/// Scratch images shared with `volume`: colour copy, depth copy, sky
+/// (1x1), a buffer for the depth copy; by 3D area size.
+pub(crate) struct Scratch {
+    pub w: u32,
+    pub h: u32,
+    pub colour: gpu::Texture,
+    pub depth: gpu::Texture,
+    pub sky: gpu::Texture,
+    buf: gpu::Buffer,
+}
+
+/// Ground effects state between frames.
+#[derive(Default)]
+pub(crate) struct Ground {
+    pub fx: WorldFx,
+    pub tracker: Tracker,
+    /// CPU copies of model meshes (for where feet are), with the frame
+    /// each was last used in.
+    pub meshes: HashMap<MeshKey, (Arc<ModelMesh>, u64)>,
+    pub up: Option<f32>,
+    pub scratch: Option<Scratch>,
+    pub layouts: Layouts,
+    pub warned: bool,
+    frame_no: u32,
+}
+
+/// The sky distance: beyond it a texel counts as sky.
+pub(crate) const SKY_DIST: f32 = 9000.0;
+
+impl Renderer {
+    /// Whether any world effect is on (`photo_note` then records the 3D).
+    pub(crate) fn world_fx_on(&self) -> bool {
+        self.ground.fx.effective().any()
+    }
+
+    /// Sets the world effects (F1 > Display > World).
+    pub fn set_world_fx(&mut self, fx: WorldFx) {
+        self.ground.fx = fx;
+        if !fx.footprints && !fx.dust {
+            self.ground.tracker = Tracker::default();
+        }
+    }
+
+    /// The world effects as set (not environment overrides).
+    pub fn world_fx(&self) -> WorldFx {
+        self.ground.fx
+    }
+
+    /// Keeps a CPU copy of each model mesh the native frames send (feet
+    /// are found from the skinned vertices); unused ones are dropped after
+    /// a while.
+    pub(crate) fn ground_meshes(&mut self, uploads: &[(MeshKey, ModelMesh)]) {
+        let frame = self.frame;
+        for (k, m) in uploads {
+            self.ground.meshes.insert(*k, (Arc::new(m.clone()), frame));
+        }
+        if self.ground.meshes.len() > 3000 {
+            let mut used: Vec<u64> = self.ground.meshes.values().map(|e| e.1).collect();
+            used.sort_unstable();
+            let cut = used[used.len() / 2];
+            self.ground.meshes.retain(|_, e| e.1 >= cut);
+        }
+    }
+
+    /// Notes a character model set (its joints) for footprints and dust.
+    pub(crate) fn ground_note_models(&mut self, set: &ModelSet) {
+        let fx = self.ground.fx.effective();
+        if !(fx.footprints || fx.dust) {
+            return;
+        }
+        if std::env::var("SOR_GROUND_LOG").is_ok_and(|v| v == "2") {
+            eprintln!("ground: set {:#x} draws {} joints {:?}", set.instance, set.draws.len(), set.draws.iter().map(|d| d.joints.len()).collect::<Vec<_>>());
+        }
+        let frame = self.frame;
+        if let Some(j) = points_of(set, &mut self.ground.meshes, frame) {
+            let n = &mut self.ground.tracker.notes;
+            match n.iter_mut().find(|(i, _)| *i == set.instance) {
+                Some(e) => e.1 = j,
+                None => n.push((set.instance, j)),
+            }
+        }
+    }
+
+    /// The frame's 3D view (from the atmosphere's notes), and copies of
+    /// the frame buffer and depth into the scratch images. `None`: no 3D
+    /// this frame, or a target this cannot use.
+    pub(crate) fn world_view(&mut self, enc: &mut gpu::CommandEncoder, b: &mut crate::Batch) -> Option<View> {
+        let f = &self.atmos.frame;
+        let &((key, zkey), _) = f.counts.iter().max_by_key(|c| c.1)?;
+        let (camera, _) = f.camera?;
+        let lights = f.lights;
+        let t = self.targets.get(&key)?;
+        let d = self.depths.get(&zkey)?;
+        let (tw, th) = (t.tex.width(), t.tex.height());
+        if d._tex.width() != tw || d._tex.height() != th || t.tex.format() != photo::FORMAT {
+            return None;
+        }
+        let v = View::new(key, zkey, (tw, th, t.width, t.height), d.psm, &camera, lights.as_ref(), self.ground.up.unwrap_or(-1.0))?;
+        self.ground.up = Some(v.up);
+        self.flush(enc, b);
+        self.rhi_flush(enc);
+        let device = self.device.clone();
+        let (w, h) = (v.w, v.h);
+        if self.ground.scratch.as_ref().is_none_or(|s| s.w != w || s.h != h) {
+            let row = (w * 4).div_ceil(256) * 256;
+            self.ground.scratch = Some(Scratch {
+                w,
+                h,
+                colour: photo::image(&device, "ground colour", w, h, photo::FORMAT),
+                depth: photo::image(&device, "ground depth", w, h, photo::DEPTH_COPY),
+                sky: photo::image(&device, "ground sky", 2, 1, photo::FORMAT),
+                buf: device.create_buffer(&gpu::BufferDescriptor {
+                    label: Some("ground depth"),
+                    size: row as u64 * h as u64,
+                    usage: gpu::BufferUsages::COPY_SRC | gpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }),
+            });
+        }
+        let t = &self.targets[&key];
+        let d = &self.depths[&zkey];
+        let s = self.ground.scratch.as_ref().expect("made above");
+        let ext = gpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
+        enc.copy_texture_to_texture(t.tex.as_image_copy(), s.colour.as_image_copy(), ext);
+        let row = (w * 4).div_ceil(256) * 256;
+        let layout = gpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(h) };
+        enc.copy_texture_to_buffer(
+            gpu::TexelCopyTextureInfo { texture: &d._tex, mip_level: 0, origin: gpu::Origin3d::ZERO, aspect: gpu::TextureAspect::DepthOnly },
+            gpu::TexelCopyBufferInfo { buffer: &s.buf, layout },
+            ext,
+        );
+        enc.copy_buffer_to_texture(gpu::TexelCopyBufferInfo { buffer: &s.buf, layout }, s.depth.as_image_copy(), ext);
+        Some(v)
+    }
+
+    /// Copies the frame buffer into the colour scratch again (after a pass
+    /// changed it).
+    pub(crate) fn world_recopy(&mut self, enc: &mut gpu::CommandEncoder, v: &View) {
+        let (Some(t), Some(s)) = (self.targets.get(&v.key), self.ground.scratch.as_ref()) else { return };
+        let ext = gpu::Extent3d { width: v.w, height: v.h, depth_or_array_layers: 1 };
+        enc.copy_texture_to_texture(t.tex.as_image_copy(), s.colour.as_image_copy(), ext);
+    }
+
+    /// Ground effects, volumetric light and cloud shadows into this
+    /// frame's main 3D buffer (after ray tracing, before the atmosphere).
+    pub(crate) fn world_fx_run(&mut self, enc: &mut gpu::CommandEncoder, b: &mut crate::Batch) {
+        let fx = self.ground.fx.effective();
+        if !fx.any() {
+            self.ground.tracker.notes.clear();
+            return;
+        }
+        if std::env::var("SOR_GROUND_LOG").is_ok_and(|v| v == "1") {
+            let f = &self.atmos.frame;
+            eprintln!("ground: frame {} notes {} counts {:?} camera {}", self.frame, self.ground.tracker.notes.len(), f.counts, f.camera.is_some());
+        }
+        let Some(v) = self.world_view(enc, b) else {
+            self.ground.tracker.notes.clear();
+            return;
+        };
+        let frame = self.frame;
+        self.ground.tracker.update(&fx, v.up, v.eye, frame);
+        if std::env::var("SOR_GROUND_LOG").is_ok_and(|x| x == "1") {
+            eprintln!("ground: view up {} eye {:?} sun {:?} prints {:?}", v.up, v.eye, v.sun, self.ground.tracker.prints.first());
+            for p in self.ground.tracker.prints.iter().take(3) {
+                let q = m4::transform(&v.pfw, [p.pos[0], p.pos[1], p.pos[2], 1.0]);
+                eprintln!("ground: print {:?} -> pixel {:.1} {:.1} depth {:e} w {}", p.pos, q[0] / q[3], q[1] / q[3], q[2] / q[3], q[3]);
+            }
+        }
+        self.ground.frame_no = self.ground.frame_no.wrapping_add(1);
+        // The sky colour and share: always (the volume pass reads it too).
+        if !self.ground_pass(enc, &v, &fx, true) {
+            return;
+        }
+        if fx.ground_on() {
+            self.ground_pass(enc, &v, &fx, false);
+            if fx.volume > 0 || fx.cloud_shadows {
+                self.world_recopy(enc, &v);
+            }
+        }
+        if fx.volume > 0 || fx.cloud_shadows {
+            self.volume_run(enc, &v, &fx);
+        }
+        self.fb_copy = None;
+        self.work[0] += 1;
+    }
+
+    /// The ground pass (`sky_only`: just the 1x1 sky colour/share).
+    fn ground_pass(&mut self, enc: &mut gpu::CommandEncoder, v: &View, fx: &WorldFx, sky_only: bool) -> bool {
+        let tr = &self.ground.tracker;
+        let now = tr.now;
+        let mut u: GroundU = bytemuck::Zeroable::zeroed();
+        u.world_from_pixel = v.wfp;
+        u.pixel_from_world = v.pfw;
+        u.eye = [v.eye[0], v.eye[1], v.eye[2], v.up];
+        if let Some((d, c)) = v.sun {
+            u.sun = [d[0], d[1], d[2], 1.0];
+            u.sun_col = [c[0], c[1], c[2], SKY_DIST];
+        } else {
+            u.sun_col[3] = SKY_DIST;
+        }
+        let view = match std::env::var("SOR_GROUND_VIEW").as_deref() {
+            Ok("marks") => 1.0,
+            Ok("wet") => 2.0,
+            Ok("sand") => 3.0,
+            Ok("pos") => 4.0,
+            Ok("alpha") => 5.0,
+            _ => 0.0,
+        };
+        u.size = [v.w as f32, v.h as f32, now % 3600.0, view];
+        let steps = if fx.wet >= 2 { 24.0 } else { 14.0 };
+        u.wet = [fx.wet as f32, 1.0, steps, fx.footprints as u32 as f32];
+        // The nearest prints (to the eye), faded with age.
+        let mut prints: Vec<&Print> = tr.prints.iter().collect();
+        prints.sort_by(|a, b| dist2h(&a.pos, &v.eye).total_cmp(&dist2h(&b.pos, &v.eye)));
+        let np = prints.len().min(MAX_PRINTS);
+        for (i, p) in prints.iter().take(np).enumerate() {
+            let age = now - p.born;
+            let alpha = 1.0 - smoothstep(PRINT_LIFE - PRINT_FADE, PRINT_LIFE, age);
+            u.prints[i * 2] = [p.pos[0], p.pos[1], p.pos[2], p.size];
+            u.prints[i * 2 + 1] = [p.dir[0], p.dir[1], p.kind as f32, alpha.max(0.01) * p.side];
+        }
+        let mut puffs: Vec<&Puff> = tr.puffs.iter().collect();
+        puffs.sort_by(|a, b| {
+            let da = sub(a.pos, v.eye);
+            let db = sub(b.pos, v.eye);
+            dot(da, da).total_cmp(&dot(db, db))
+        });
+        let nf = puffs.len().min(MAX_PUFFS);
+        for (i, p) in puffs.iter().take(nf).enumerate() {
+            let t = ((now - p.born) / p.life).clamp(0.0, 1.0);
+            let r = p.r0 + (p.r1 - p.r0) * (1.0 - (1.0 - t) * (1.0 - t));
+            u.puffs[i * 2] = [p.pos[0], p.pos[1], p.pos[2], r];
+            u.puffs[i * 2 + 1] = [p.density, t, p.seed, 0.0];
+        }
+        u.counts = [if fx.footprints { np as f32 } else { 0.0 }, if fx.dust { nf as f32 } else { 0.0 }, fx.dust as u32 as f32, self.ground.frame_no as f32];
+
+        let device = self.device.clone();
+        let Some(s) = self.ground.scratch.as_ref() else { return false };
+        let (cv, dv, skv) = (photo::view(&s.colour), photo::view(&s.depth), photo::view(&s.sky));
+        let Some(t) = self.targets.get(&v.key) else { return false };
+        let target_view = t.view.clone();
+        let Some(mut f) = crate::native_gs::fs_hook(&mut self.scene, &self.device, &self.queue) else {
+            if !self.ground.warned {
+                eprintln!("sor-render: footprints, dust, wet surfaces and volumetric light need the native full-screen passes (Vulkan or Direct3D 12); they stay off");
+                self.ground.warned = true;
+            }
+            return false;
+        };
+        let hook: Hook = &mut f;
+        let l = &mut self.ground.layouts;
+        let ub = bytemuck::bytes_of(&u);
+        let ok = if sky_only {
+            photo::pass(&device, l, enc, &mut *hook, FsShader::Ground, "fs_sky", (&skv, [2, 1], None), ub, &[(1, &cv), (3, &dv)], true)
+        } else {
+            let vp = Some([0.0, 0.0, v.w as f32, v.h as f32]);
+            photo::pass(&device, l, enc, &mut *hook, FsShader::Ground, "fs_ground", (&target_view, [v.tw, v.th], vp), ub, &[(1, &cv), (3, &dv), (4, &skv)], true)
+        };
+        if !ok && !self.ground.warned {
+            eprintln!("sor-render: ground effects: a pass could not be drawn natively; they stay off this frame");
+            self.ground.warned = true;
+        }
+        ok
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A walker along +x (y down, as the game: up = -1): a body and two
+    /// feet that alternate swinging and resting on the ground at y = 0.
+    fn walker(t: f32) -> Vec<[f32; 3]> {
+        let speed = 150.0;
+        let x = t * speed;
+        let phase = (t * 2.0).fract();
+        // Each foot rests half the cycle; the swinging one moves twice as
+        // fast and lifts.
+        let foot = |off: f32, z: f32| {
+            let p = (phase + off).fract();
+            let step = 75.0;
+            let base = ((t * 2.0 + off).floor()) * step;
+            if p < 0.5 {
+                [base, 0.0, z]
+            } else {
+                let s = (p - 0.5) * 2.0;
+                [base + s * step, -8.0 * (s * std::f32::consts::PI).sin(), z]
+            }
+        };
+        let _ = x;
+        let l = foot(0.0, -10.0);
+        let r = foot(0.5, 10.0);
+        let mid = (l[0] + r[0]) * 0.5;
+        vec![
+            l,
+            [l[0], -10.0, l[2]],
+            r,
+            [r[0], -10.0, r[2]],
+            [mid, -50.0, 0.0],
+            [mid, -95.0, 0.0],
+            [mid, -130.0, 0.0],
+            [mid, -160.0, 0.0],
+            [mid, -120.0, -20.0],
+            [mid, -120.0, 20.0],
+        ]
+    }
+
+    #[test]
+    fn walking_leaves_alternating_prints() {
+        let fx = WorldFx { footprints: true, dust: true, ..Default::default() };
+        let mut tr = Tracker::default();
+        // Drive time by hand: fake `last` so dt is 1/60 s.
+        let dt = 1.0 / 60.0;
+        for k in 0..240 {
+            let t = k as f32 * dt;
+            tr.notes.push((0x100, walker(t)));
+            tr.update(&fx, -1.0, [0.0, -200.0, -500.0], k as u64);
+        }
+        let feet: Vec<&Print> = tr.prints.iter().filter(|p| p.kind == 0).collect();
+        // ~2 steps per second per foot over 4 s.
+        assert!(feet.len() >= 10 && feet.len() <= 20, "{} prints: {:?}", feet.len(), feet);
+        assert!(feet.iter().all(|p| p.dir[0] > 0.9), "walking +x");
+        let left = feet.iter().filter(|p| p.side < 0.0).count();
+        let right = feet.len() - left;
+        assert!(left.abs_diff(right) <= 2, "left {left} right {right}");
+        // Prints sit on the ground (y = 0 with up = -1: pos.y = -(0 - 2) = 2).
+        assert!(feet.iter().all(|p| (p.pos[1] - 2.0).abs() < 3.0), "{feet:?}");
+    }
+
+    #[test]
+    fn standing_still_leaves_two_prints_at_most() {
+        let fx = WorldFx { footprints: true, dust: true, ..Default::default() };
+        let mut tr = Tracker::default();
+        let pose = walker(0.0);
+        for k in 0..120 {
+            tr.notes.push((1, pose.clone()));
+            tr.update(&fx, -1.0, [0.0, -200.0, -500.0], k as u64);
+        }
+        assert!(tr.prints.len() <= 2, "{:?}", tr.prints);
+        assert!(tr.puffs.is_empty());
+    }
+
+    #[test]
+    fn falling_body_leaves_outline_and_dust() {
+        let fx = WorldFx { footprints: true, dust: true, ..Default::default() };
+        let mut tr = Tracker::default();
+        let dt = 1.0 / 60.0;
+        let stand = walker(0.0);
+        for k in 0..90 {
+            // Topple over 0.5 s from 0.5 s on: heights shrink to the ground.
+            let s = ((k as f32 * dt - 0.5) / 0.5).clamp(0.0, 1.0);
+            let pose: Vec<[f32; 3]> = stand
+                .iter()
+                .map(|p| {
+                    let hgt = -p[1];
+                    [p[0] + hgt * s, -(hgt * (1.0 - s)).max(0.0) - 3.0 * s, p[2]]
+                })
+                .collect();
+            tr.notes.push((7, pose.clone()));
+            tr.update(&fx, -1.0, [0.0, -200.0, -500.0], k as u64);
+        }
+        let body: Vec<&Print> = tr.prints.iter().filter(|p| p.kind == 1).collect();
+        assert_eq!(body.len(), 1, "{:?}", tr.prints);
+        assert!(body[0].dir[0].abs() > 0.9, "lies along x: {:?}", body[0].dir);
+        assert!(!tr.puffs.is_empty());
+    }
+
+    #[test]
+    fn off_records_nothing() {
+        let fx = WorldFx::default();
+        let mut tr = Tracker::default();
+        let dt = 1.0 / 60.0;
+        for k in 0..120 {
+            tr.notes.push((1, walker(k as f32 * dt)));
+            tr.update(&fx, -1.0, [0.0; 3], k as u64);
+        }
+        assert!(tr.prints.is_empty() && tr.puffs.is_empty());
+    }
+
+    #[test]
+    fn puddles_match_the_shader_formula() {
+        // Deterministic and in range; a fair share of ground is puddle.
+        let mut wet = 0;
+        for i in 0..100 {
+            for j in 0..100 {
+                let p = puddle_at(i as f32 * 53.0, j as f32 * 47.0);
+                assert!((0.0..=1.0).contains(&p));
+                wet += (p > 0.5) as u32;
+            }
+        }
+        assert!(wet > 300 && wet < 6000, "{wet}");
+        assert_eq!(wetness_at([0.0; 3], 0), 0.0);
+        assert!(wetness_at([0.0; 3], 3) >= 0.8);
+    }
+
+    #[test]
+    fn shaders_parse() {
+        for (name, src) in [("ground", include_str!("ground.wgsl")), ("volume", sor_native_rhi::fs::VOLUME_WGSL)] {
+            let m = naga::front::wgsl::parse_str(src).unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(src)));
+            let mut v = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all());
+            v.validate(&m).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        }
+    }
+}

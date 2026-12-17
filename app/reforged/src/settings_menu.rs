@@ -164,6 +164,16 @@ enum Item {
     Textures,
     /// Blood pools kept on the ground (`Display::blood_pools`).
     BloodPools,
+    /// Sand footprints on / off (`Display::world.footprints`).
+    Footprints,
+    /// Dust puffs on / off (`Display::world.dust`).
+    Dust,
+    /// Wet surfaces off / damp / puddles / rain (`Display::world.wet`).
+    WetSurfaces,
+    /// Volumetric light off / light / medium / heavy (`Display::world.volume`).
+    VolumetricLight,
+    /// Cloud shadows on / off (`Display::world.cloud_shadows`).
+    CloudShadows,
     /// In-between frames on / off (`Display::inbetween`).
     Inbetween,
     Sensitivity,
@@ -251,7 +261,7 @@ fn items(tab: usize) -> Vec<Item> {
     use Item::*;
     match tab {
         0 => {
-            let mut v = vec![Header("Screen"), Mode, Resolution, Aspect, HudArea, Shape2d, Fov, Cutscenes, Menus, Text, HudRenderer, TextureSource, Fps, FpsGraph, FpsCap, VSync, Inbetween, Header("Ray tracing"), RayTracing, RayTracingStyle, PathTracing, RayReconstruction, Parallax, Materials, EyeGloss, Sweat, HdModels, Header("Anti-aliasing"), AntiAliasing, Upscaling, Header("Light and colour"), ToneMapping, AutoExposure, Fog, Hdr, HdrBrightness, Header("World"), DrawDistance, Shadows, Bodies, BloodPools];
+            let mut v = vec![Header("Screen"), Mode, Resolution, Aspect, HudArea, Shape2d, Fov, Cutscenes, Menus, Text, HudRenderer, TextureSource, Fps, FpsGraph, FpsCap, VSync, Inbetween, Header("Ray tracing"), RayTracing, RayTracingStyle, PathTracing, RayReconstruction, Parallax, Materials, EyeGloss, Sweat, HdModels, Header("Anti-aliasing"), AntiAliasing, Upscaling, Header("Light and colour"), ToneMapping, AutoExposure, Fog, VolumetricLight, CloudShadows, Hdr, HdrBrightness, Header("World"), DrawDistance, Shadows, Bodies, BloodPools, Footprints, Dust, WetSurfaces];
             // Upscaled texture set, first in World (its own line, so other rows' edits merge).
             if let Some(i) = v.iter().position(|x| matches!(x, DrawDistance)) {
                 v.insert(i, Textures);
@@ -852,6 +862,26 @@ impl SettingsMenu {
             }
             Item::Sweat => {
                 d.sweat = cycle(d.sweat.min(2) as usize, 3) as u8;
+                fx.rt = true;
+            }
+            Item::Footprints => {
+                d.world.footprints = !d.world.footprints;
+                fx.rt = true;
+            }
+            Item::Dust => {
+                d.world.dust = !d.world.dust;
+                fx.rt = true;
+            }
+            Item::WetSurfaces => {
+                d.world.wet = cycle(d.world.wet.min(3) as usize, sor_render::WET_LEVELS.len()) as u8;
+                fx.rt = true;
+            }
+            Item::VolumetricLight => {
+                d.world.volume = cycle(d.world.volume.min(3) as usize, sor_render::VOLUME_LEVELS.len()) as u8;
+                fx.rt = true;
+            }
+            Item::CloudShadows => {
+                d.world.cloud_shadows = !d.world.cloud_shadows;
                 fx.rt = true;
             }
             Item::ToneMapping => {
@@ -2265,6 +2295,11 @@ fn save(item: Item, ctx: &mut Ctx) {
         | Item::HdModels
         | Item::EyeGloss
         | Item::Sweat
+        | Item::Footprints
+        | Item::Dust
+        | Item::WetSurfaces
+        | Item::VolumetricLight
+        | Item::CloudShadows
         | Item::ToneMapping
         | Item::AutoExposure
         | Item::Fog
@@ -2345,6 +2380,11 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::HdModels => "Detailed models".into(),
         Item::EyeGloss => "Eye and teeth gloss".into(),
         Item::Sweat => "Skin sweat".into(),
+        Item::Footprints => "Footprints in sand".into(),
+        Item::Dust => "Dust".into(),
+        Item::WetSurfaces => "Wet surfaces".into(),
+        Item::VolumetricLight => "Volumetric light".into(),
+        Item::CloudShadows => "Cloud shadows".into(),
         Item::ToneMapping => "Tone mapping".into(),
         Item::AutoExposure => "Auto exposure".into(),
         Item::Fog => "Fog and light shafts".into(),
@@ -2494,6 +2534,11 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         Item::HdModels => if d.hd_models { "On" } else { "Off" }.into(),
         Item::EyeGloss => if d.eye_gloss { "On" } else { "Off" }.into(),
         Item::Sweat => ["Off", "Light", "Heavy"][d.sweat.min(2) as usize].into(),
+        Item::Footprints => if d.world.footprints { "On" } else { "Off" }.into(),
+        Item::Dust => if d.world.dust { "On" } else { "Off" }.into(),
+        Item::WetSurfaces => ["Off", "Damp", "Puddles", "Rain"][d.world.wet.min(3) as usize].into(),
+        Item::VolumetricLight => ["Off", "Light", "Medium", "Heavy"][d.world.volume.min(3) as usize].into(),
+        Item::CloudShadows => if d.world.cloud_shadows { "On" } else { "Off" }.into(),
         Item::ToneMapping => ["Off", "Filmic (AgX)", "ACES"][d.tone_mapping.min(2) as usize].into(),
         Item::AutoExposure => if d.tone_mapping == 0 { format!("{} (with tone mapping)", if d.auto_exposure { "On" } else { "Off" }) } else { on_off(d.auto_exposure) },
         Item::Fog => ["Off", "Light", "Medium", "Heavy"][d.fog.min(3) as usize].into(),
@@ -2611,6 +2656,11 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::EyeGloss => "Wet, sharp highlights on eyes and a soft sheen on teeth, where the material pack marks them (eye and teeth boxes in mods\\pbr-materials\\materials.txt). Part of Material shading: needs it on.".into(),
         Item::Sweat => "A damp sheen on skin that catches the light, stronger on Heavy. Part of Material shading: needs it on.".into(),
         Item::HdModels => "Draws the high-detail versions of characters and props that mods bring (remade models in a mod's hd-models folder, built with sor-extract --hd) in place of the game's own. Only the picture changes: the game loads, animates and plays with its original models. Native renderer only.".into(),
+        Item::Footprints => "Feet press prints into sand as people walk and run, and a body that falls leaves its outline. Prints fade after about a minute and a half. Only the picture changes; the game is the same. Needs the Vulkan or Direct3D 12 renderer.".into(),
+        Item::Dust => "Puffs of dust kicked up by running steps, hard landings and falls, in the colour of the ground and lit by the sun. Only the picture changes. Needs the Vulkan or Direct3D 12 renderer.".into(),
+        Item::WetSurfaces => "Wet ground: Damp makes stone, marble and sand darker and glossy, Puddles adds standing water that mirrors the scene and the sky, Rain adds ripples on top. Reflections come from the screen (and ray tracing, when on). Needs the Vulkan or Direct3D 12 renderer.".into(),
+        Item::VolumetricLight => "Sunlit fog that shadows fall through: light shafts from behind pillars, walls and people, haze that hangs near the ground. With ray tracing on the shadows in the fog are ray traced; otherwise they come from the screen. Light is subtle, Heavy a misty morning. Needs the Vulkan or Direct3D 12 renderer.".into(),
+        Item::CloudShadows => "Slow-moving shadows of clouds drifting over the ground and walls outdoors, and the same clouds dimming the light in the fog. Needs the Vulkan or Direct3D 12 renderer.".into(),
         Item::Materials => "Shades characters, weapons, floors and walls with full materials: bumps from normal maps, soft light through skin (subsurface scattering), shine on metal, leather and stone, and darker cracks. Needs the material pack from Make materials.bat and the Vulkan or DX12 renderer. Off draws them exactly as the game does; the Original effects preset turns it off.".into(),
         Item::Parallax => "Gives floors and walls real depth: sand, stone and brick show relief that shifts with the camera (parallax occlusion mapping). Uses a texture pack's height maps, or reads them from the textures. Native renderer only; the Original effects preset turns it off.".into(),
         Item::PathTracing => "Lights the 3D with path tracing: the sun, torches and other lights cast real shadows from everything, light bounces between surfaces and shiny parts get traced reflections. It replaces the game's own lighting, so it looks less like the original. Needs a GPU with ray tracing (Vulkan for now); heavy. Off keeps the original lighting.".into(),

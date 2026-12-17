@@ -417,6 +417,10 @@ pub struct Display {
     pub eye_gloss: bool,
     /// Skin sweat (`skin_sweat = off|light|heavy`): 0, 1, 2.
     pub sweat: u8,
+    /// Footprints, dust, wet surfaces, volumetric light, cloud shadows
+    /// (`footprints`, `dust`, `wet_surfaces`, `volumetric_light`,
+    /// `cloud_shadows`). All off by default and with the Original preset.
+    pub world: sor_render::WorldFx,
     /// Octavianus's stealth missions (`octavianus_missions`): played (the
     /// original game, `Mode::Play`) or skipped (`Mode::Skip`); how a skip
     /// goes is set by the three switches below. `SOR_OCTAVIAN` overrides.
@@ -655,6 +659,7 @@ impl Display {
             hd_models: false,
             eye_gloss: false,
             sweat: 0,
+            world: Default::default(),
             hd_movies: true,
             language: Language::English,
             sixty_hz: true,
@@ -852,6 +857,35 @@ impl Display {
                     "off" | "no" | "false" | "0" => self.hd_models = false,
                     v => eprintln!("display.ini: detailed_models {v} is not on or off"),
                 },
+                "footprints" | "dust" | "cloud_shadows" => {
+                    let on = match v.trim().to_ascii_lowercase().as_str() {
+                        "on" | "yes" | "true" | "1" => true,
+                        "off" | "no" | "false" | "0" => false,
+                        v => {
+                            eprintln!("display.ini: {k} {v} is not on or off");
+                            continue;
+                        }
+                    };
+                    match k.trim().to_ascii_lowercase().as_str() {
+                        "footprints" => self.world.footprints = on,
+                        "dust" => self.world.dust = on,
+                        _ => self.world.cloud_shadows = on,
+                    }
+                }
+                "wet_surfaces" => {
+                    let v = v.trim().to_ascii_lowercase();
+                    match sor_render::WET_LEVELS.iter().position(|&n| n == v) {
+                        Some(i) => self.world.wet = i as u8,
+                        None => eprintln!("display.ini: unknown wet_surfaces {v}"),
+                    }
+                }
+                "volumetric_light" => {
+                    let v = v.trim().to_ascii_lowercase();
+                    match sor_render::VOLUME_LEVELS.iter().position(|&n| n == v) {
+                        Some(i) => self.world.volume = i as u8,
+                        None => eprintln!("display.ini: unknown volumetric_light {v}"),
+                    }
+                }
                 "materials" => match v.trim().to_ascii_lowercase().as_str() {
                     "on" | "yes" | "true" | "1" => self.materials = true,
                     "off" | "no" | "false" | "0" => self.materials = false,
@@ -985,6 +1019,7 @@ impl Display {
             self.lens_glare = 0;
             self.chromatic = 0;
             self.vignette = 0;
+            self.world = Default::default();
         }
     }
 
@@ -1139,6 +1174,17 @@ impl Display {
              # eye and teeth gloss, skin sweat (parts of material shading): on/off, off/light/heavy\n\
              eye_gloss = {}\n\
              skin_sweat = {}\n\
+             # sand footprints and body marks (native renderer): on or off\n\
+             footprints = {}\n\
+             # dust kicked up by running steps, landings and falls (native renderer): on or off\n\
+             dust = {}\n\
+             # wet ground with reflections (native renderer): off, damp, puddles or rain\n\
+             wet_surfaces = {}\n\
+             # sunlit fog that shadows fall through, light shafts (native renderer; ray traced with\n\
+             # ray tracing on): off, light, medium or heavy\n\
+             volumetric_light = {}\n\
+             # moving cloud shadows on the ground outdoors (native renderer): on or off\n\
+             cloud_shadows = {}\n\
              # movies: hd (the upscaled ones made by Enhance.bat, when they exist) or original\n\
              movies = {}\n\
              # the game's language: english, french, german, spanish or italian (from the next start)\n\
@@ -1221,6 +1267,11 @@ impl Display {
             if self.hd_models { "on" } else { "off" },
             if self.eye_gloss { "on" } else { "off" },
             SWEAT_LEVELS[self.sweat.min(2) as usize],
+            if self.world.footprints { "on" } else { "off" },
+            if self.world.dust { "on" } else { "off" },
+            sor_render::WET_LEVELS[self.world.wet.min(3) as usize],
+            sor_render::VOLUME_LEVELS[self.world.volume.min(3) as usize],
+            if self.world.cloud_shadows { "on" } else { "off" },
             if self.hd_movies { "hd" } else { "original" },
             LANGUAGES[language_index(self.language)].1,
             if self.sixty_hz { 60 } else { 50 },
@@ -1524,6 +1575,7 @@ mod tests {
             hd_models: false,
             eye_gloss: false,
             sweat: 0,
+            world: Default::default(),
             hd_movies: true,
             language: Language::English,
             sixty_hz: true,

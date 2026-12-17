@@ -1,0 +1,166 @@
+//! Volumetric light and cloud shadows on the native 3D (F1 > Display >
+//! Light and colour), each opt-in:
+//!
+//! - **Volumetric light**: fog that thickens near the ground, lit by the
+//!   sun with shadows falling through it, so light shafts come from behind
+//!   pillars, walls and people. A half-size march along each view ray
+//!   (jittered steps, depth-aware upsample). The sun's visibility in the
+//!   air comes from ray tracing when it ran this frame
+//!   (`Renderer::rt_volume_shadow`: shadow rays against the whole scene),
+//!   else from a screen-space march through the depth buffer toward the
+//!   sun.
+//! - **Cloud shadows**: slow-moving patches of shade on the ground and
+//!   walls outdoors, and the same clouds dimming the sun in the fog.
+//!
+//! Runs inside `world_fx_run` (`ground.rs`) after the ground effects,
+//! reusing its view and scratch images. Off draws nothing.
+//!
+//! Environment: `SOR_VOLUME=off|light|medium|heavy`,
+//! `SOR_CLOUD_SHADOWS=0|1`, `SOR_VOLUME_VIEW=fog|clouds` (debug),
+//! `SOR_VOLUME_TUNE=k=v,..` (density, base, falloff, dist, sun, steps,
+//! coverage, scale, wind, strength), `SOR_VOLUME_RT=0` (screen-space
+//! shadows even with ray tracing).
+
+use sor_native_rhi::fs::FsShader;
+
+use crate::ground::{View, WorldFx, SKY_DIST};
+use crate::photo::{self, Hook, Layouts};
+use crate::Renderer;
+
+/// Volumetric light levels, in ini order.
+pub const VOLUME_LEVELS: [&str; 4] = ["off", "light", "medium", "heavy"];
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable, Default)]
+struct VolumeU {
+    world_from_pixel: [[f32; 4]; 4],
+    pixel_from_world: [[f32; 4]; 4],
+    eye: [f32; 4],
+    sun: [f32; 4],
+    sun_col: [f32; 4],
+    size: [f32; 4],
+    fog: [f32; 4],
+    march: [f32; 4],
+    cloud: [f32; 4],
+    cloud2: [f32; 4],
+}
+
+/// Volume state between frames.
+#[derive(Default)]
+pub(crate) struct Volume {
+    /// Half-size march result, ray-traced visibility (R32Float), 1x1 dummy.
+    sized: Option<(u32, u32, gpu::Texture, gpu::Texture)>,
+    dummy: Option<gpu::Texture>,
+    layouts: Layouts,
+    frame: u32,
+    start: Option<std::time::Instant>,
+    warned: bool,
+}
+
+fn tune(name: &str) -> Option<f32> {
+    let v = std::env::var("SOR_VOLUME_TUNE").ok()?;
+    v.split(',').find_map(|kv| {
+        let (k, x) = kv.split_once('=')?;
+        (k.trim() == name).then(|| x.trim().parse().ok()).flatten()
+    })
+}
+
+fn storage_image(device: &gpu::Device, label: &str, w: u32, h: u32) -> gpu::Texture {
+    device.create_texture(&gpu::TextureDescriptor {
+        label: Some(label),
+        size: gpu::Extent3d { width: w.max(1), height: h.max(1), depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: gpu::TextureDimension::D2,
+        format: gpu::TextureFormat::R32Float,
+        usage: gpu::TextureUsages::TEXTURE_BINDING | gpu::TextureUsages::STORAGE_BINDING | gpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    })
+}
+
+impl Renderer {
+    /// Volumetric light and cloud shadows into the frame buffer `v`.
+    pub(crate) fn volume_run(&mut self, enc: &mut gpu::CommandEncoder, v: &View, fx: &WorldFx) {
+        let device = self.device.clone();
+        let (hw, hh) = ((v.w / 2).max(1), (v.h / 2).max(1));
+        if self.volume.sized.as_ref().is_none_or(|s| s.0 != hw || s.1 != hh) {
+            self.volume.sized = Some((hw, hh, photo::image(&device, "volume march", hw, hh, photo::FORMAT), storage_image(&device, "volume rt shadow", hw, hh)));
+        }
+        if self.volume.dummy.is_none() {
+            self.volume.dummy = Some(photo::image(&device, "volume dummy", 1, 1, photo::FORMAT));
+        }
+        let start = *self.volume.start.get_or_insert_with(std::time::Instant::now);
+        let secs = start.elapsed().as_secs_f32() % 3600.0;
+        self.volume.frame = self.volume.frame.wrapping_add(1);
+        let level = fx.volume.min(3);
+        let strength = [0.0, 0.6, 1.0, 1.9][level as usize];
+        let steps = tune("steps").unwrap_or([0.0, 20.0, 28.0, 36.0][level as usize]).clamp(4.0, 96.0);
+
+        // Ray-traced sun visibility along each view ray, when ray tracing ran.
+        let mut rt = false;
+        if level > 0 && v.sun.is_some() && std::env::var("SOR_VOLUME_RT").map_or(true, |x| x != "0") {
+            let (_, _, _, vis) = self.volume.sized.as_ref().expect("made above");
+            let vis = vis.clone();
+            let vis_view = photo::view(&vis);
+            rt = self.rt_volume_shadow(enc, &vis, &vis_view, (steps as u32).min(32), self.volume.frame);
+        }
+
+        let mut u = VolumeU {
+            world_from_pixel: v.wfp,
+            pixel_from_world: v.pfw,
+            eye: [v.eye[0], v.eye[1], v.eye[2], v.up],
+            size: [v.w as f32, v.h as f32, secs, self.volume.frame as f32],
+            ..Default::default()
+        };
+        u.sun_col[3] = SKY_DIST;
+        if let Some((d, c)) = v.sun {
+            u.sun = [d[0], d[1], d[2], 1.0];
+            u.sun_col = [c[0], c[1], c[2], SKY_DIST];
+        }
+        let density = tune("density").unwrap_or(1.0 / 6000.0) * strength;
+        let base = tune("base").unwrap_or(v.eye[1] * v.up - 250.0);
+        let falloff = tune("falloff").unwrap_or(900.0);
+        let dist = tune("dist").unwrap_or(7000.0);
+        u.fog = [density, base, falloff, dist];
+        let view = match std::env::var("SOR_VOLUME_VIEW").as_deref() {
+            Ok("fog") => 1.0,
+            Ok("clouds") => 2.0,
+            _ => 0.0,
+        };
+        u.march = [steps, tune("sun").unwrap_or(4.0), rt as u32 as f32, view];
+        let wind = tune("wind").unwrap_or(120.0);
+        u.cloud = [
+            (fx.cloud_shadows) as u32 as f32,
+            tune("coverage").unwrap_or(0.45),
+            tune("altitude").unwrap_or(3000.0),
+            tune("strength").unwrap_or(0.35),
+        ];
+        u.cloud2 = [wind * 0.8, wind * 0.6, tune("scale").unwrap_or(1600.0), (level > 0) as u32 as f32];
+
+        let Some(s) = self.ground.scratch.as_ref() else { return };
+        let (cv, dv, skv) = (photo::view(&s.colour), photo::view(&s.depth), photo::view(&s.sky));
+        let (_, _, march, vis) = self.volume.sized.as_ref().expect("made above");
+        let mv = photo::view(march);
+        let visv = if rt { photo::view(vis) } else { photo::view(self.volume.dummy.as_ref().expect("made above")) };
+        let Some(t) = self.targets.get(&v.key) else { return };
+        let target_view = t.view.clone();
+        let Some(mut f) = crate::native_gs::fs_hook(&mut self.scene, &self.device, &self.queue) else { return };
+        let hook: Hook = &mut f;
+        let l = &mut self.volume.layouts;
+        let ub = bytemuck::bytes_of(&u);
+        let ok = (|| {
+            if level > 0
+                && !photo::pass(&device, l, enc, &mut *hook, FsShader::Volume, "fs_march", (&mv, [hw, hh], None), ub, &[(1, &cv), (3, &dv), (4, &skv), (5, &visv)], true)
+            {
+                return false;
+            }
+            let vp = Some([0.0, 0.0, v.w as f32, v.h as f32]);
+            photo::pass(&device, l, enc, &mut *hook, FsShader::Volume, "fs_apply", (&target_view, [v.tw, v.th], vp), ub, &[(1, &cv), (3, &dv), (4, &skv), (5, &mv)], true)
+        })();
+        if !ok && !self.volume.warned {
+            eprintln!("sor-render: volumetric light / cloud shadows: a pass could not be drawn natively; they stay off this frame");
+            self.volume.warned = true;
+        }
+    }
+}

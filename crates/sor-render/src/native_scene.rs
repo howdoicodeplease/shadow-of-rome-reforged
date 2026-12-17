@@ -223,6 +223,7 @@ fn widen(wc: &mut Mat4, ws: &mut Mat4, kx: f32, ky: f32) {
 impl Renderer {
     /// Meshes a native frame sends with it (each once).
     pub(crate) fn native_uploads(&mut self, uploads: &mut Vec<(MeshKey, ModelMesh)>) {
+        self.ground_meshes(uploads);
         self.hd_swap(uploads);
         self.upload_meshes(uploads);
     }
@@ -587,6 +588,7 @@ impl Renderer {
                 self.photo_note(p.key, p.zkey, cam.as_ref(), lit.map(|d| &d.lights));
                 self.photo_note_models(&out);
             }
+            self.ground_note_models(&out);
             self.scene_encode(enc, &p, Item::Models(out));
         }
     }

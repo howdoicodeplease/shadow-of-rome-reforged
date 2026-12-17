@@ -14,6 +14,10 @@ pub const ATMOS_WGSL: &str = include_str!("../../sor-render/src/atmos.wgsl");
 pub const BLUR_WGSL: &str = include_str!("../../sor-render/src/blur.wgsl");
 /// Lens glare, chromatic aberration, vignette (`sor-render` `photo.rs`).
 pub const LENS_WGSL: &str = include_str!("../../sor-render/src/lens.wgsl");
+/// Footprints, dust and wet surfaces (`sor-render` `ground.rs`).
+pub const GROUND_WGSL: &str = include_str!("../../sor-render/src/ground.wgsl");
+/// Volumetric light and cloud shadows (`sor-render` `volume.rs`).
+pub const VOLUME_WGSL: &str = include_str!("../../sor-render/src/volume.wgsl");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FsShader {
@@ -23,6 +27,8 @@ pub enum FsShader {
     Atmos,
     Blur,
     Lens,
+    Ground,
+    Volume,
 }
 
 impl FsShader {
@@ -34,6 +40,8 @@ impl FsShader {
             FsShader::Atmos => ATMOS_WGSL,
             FsShader::Blur => BLUR_WGSL,
             FsShader::Lens => LENS_WGSL,
+            FsShader::Ground => GROUND_WGSL,
+            FsShader::Volume => VOLUME_WGSL,
         }
     }
 }

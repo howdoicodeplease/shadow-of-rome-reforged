@@ -48,8 +48,8 @@ pub const MOTION_BLUR: [&str; 3] = ["off", "low", "high"];
 /// Lens glare / chromatic aberration / vignette levels, in ini order.
 pub const LENS_LEVELS: [&str; 3] = ["off", "low", "high"];
 
-const FORMAT: gpu::TextureFormat = gpu::TextureFormat::Rgba16Float;
-const DEPTH_COPY: gpu::TextureFormat = gpu::TextureFormat::R32Float;
+pub(crate) const FORMAT: gpu::TextureFormat = gpu::TextureFormat::Rgba16Float;
+pub(crate) const DEPTH_COPY: gpu::TextureFormat = gpu::TextureFormat::R32Float;
 
 /// The HDR signal the presented picture carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -95,7 +95,7 @@ impl Default for HdrDisplay {
 }
 
 /// A scratch image for these passes (the one place they are made).
-fn image(device: &gpu::Device, label: &str, w: u32, h: u32, format: gpu::TextureFormat) -> gpu::Texture {
+pub(crate) fn image(device: &gpu::Device, label: &str, w: u32, h: u32, format: gpu::TextureFormat) -> gpu::Texture {
     device.create_texture(&gpu::TextureDescriptor {
         label: Some(label),
         size: gpu::Extent3d { width: w.max(1), height: h.max(1), depth_or_array_layers: 1 },
@@ -112,15 +112,15 @@ fn image(device: &gpu::Device, label: &str, w: u32, h: u32, format: gpu::Texture
     })
 }
 
-fn view(t: &gpu::Texture) -> gpu::TextureView {
+pub(crate) fn view(t: &gpu::Texture) -> gpu::TextureView {
     t.create_view(&Default::default())
 }
 
-type Hook<'h> = &'h mut dyn FnMut(&mut gpu::CommandEncoder, &FsPass) -> bool;
+pub(crate) type Hook<'h> = &'h mut dyn FnMut(&mut gpu::CommandEncoder, &FsPass) -> bool;
 
 /// Hand-over bind group layouts (textures only), by binding list.
 #[derive(Default)]
-struct Layouts(HashMap<Vec<u32>, gpu::BindGroupLayout>);
+pub(crate) struct Layouts(HashMap<Vec<u32>, gpu::BindGroupLayout>);
 
 impl Layouts {
     fn get(&mut self, device: &gpu::Device, bindings: &[u32]) -> &gpu::BindGroupLayout {
@@ -146,7 +146,7 @@ impl Layouts {
 /// One full-screen pass: hand-over, then the native backend records it.
 /// False: not drawn (no backend for it, or the format is not supported).
 #[allow(clippy::too_many_arguments)]
-fn pass(
+pub(crate) fn pass(
     device: &gpu::Device,
     layouts: &mut Layouts,
     enc: &mut gpu::CommandEncoder,
@@ -464,9 +464,9 @@ struct AtmosU {
 pub(crate) struct AtmosFrame {
     /// Characters: (instance, joint origins in world space).
     objects: Vec<(u32, Vec<[f32; 3]>)>,
-    counts: Vec<((u32, u32), usize)>,
-    camera: Option<(Camera, bool)>,
-    lights: Option<ModelLights>,
+    pub(crate) counts: Vec<((u32, u32), usize)>,
+    pub(crate) camera: Option<(Camera, bool)>,
+    pub(crate) lights: Option<ModelLights>,
 }
 
 /// Height fog and light shafts (state between frames).
@@ -568,7 +568,7 @@ impl Atmos {
 }
 
 /// Column-major 4x4 helpers (`m[column][row]`), in f64 where it matters.
-mod m4 {
+pub(crate) mod m4 {
     pub type Mat4 = [[f32; 4]; 4];
 
     pub fn mul(a: &Mat4, b: &Mat4) -> Mat4 {
@@ -627,7 +627,7 @@ mod m4 {
 }
 
 /// Raw Z to the depth buffer's float value (as `sor-render` stores it).
-fn depth_scale(psm: u8) -> f32 {
+pub(crate) fn depth_scale(psm: u8) -> f32 {
     match psm {
         0x30 => 1.0 / 4_294_967_296.0,
         0x31 => 1.0 / 16_777_216.0,
@@ -637,7 +637,7 @@ fn depth_scale(psm: u8) -> f32 {
 
 /// The eye of a perspective screen matrix: the point it sends to
 /// x = y = w = 0 (rows x, y, w solved in f64).
-fn eye_of(ws: &m4::Mat4) -> Option<[f32; 3]> {
+pub(crate) fn eye_of(ws: &m4::Mat4) -> Option<[f32; 3]> {
     let row = |r: usize| [ws[0][r] as f64, ws[1][r] as f64, ws[2][r] as f64, ws[3][r] as f64];
     let (a, b, c) = (row(0), row(1), row(3));
     let det3 = |m: [[f64; 3]; 3]| {
@@ -662,7 +662,7 @@ fn eye_of(ws: &m4::Mat4) -> Option<[f32; 3]> {
 }
 
 /// The camera's screen matrix with `XYOFFSET` taken off.
-fn screen_matrix(c: &Camera) -> m4::Mat4 {
+pub(crate) fn screen_matrix(c: &Camera) -> m4::Mat4 {
     let mut m = c.ws;
     for col in &mut m {
         col[0] -= c.offset[0] * col[3];
@@ -677,7 +677,7 @@ impl Renderer {
     /// characters their lights.
     pub(crate) fn photo_note(&mut self, key: u32, zkey: u32, camera: Option<&Camera>, lights: Option<&ModelLights>) {
         self.tonemap.last_3d = Some(self.frame);
-        if !self.atmos_on() {
+        if !self.atmos_on() && !self.world_fx_on() {
             return;
         }
         let f = &mut self.atmos.frame;

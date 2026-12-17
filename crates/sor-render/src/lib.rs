@@ -49,6 +49,10 @@ mod taa;
 mod upscale;
 mod photo;
 pub use photo::{HdrDisplay, HdrOut, FOG_LEVELS, HDR_MODES, LENS_LEVELS, MOTION_BLUR, TONE_MAPPING};
+mod ground;
+pub use ground::{puddle_at, wetness_at, WorldFx, WET_LEVELS};
+mod volume;
+pub use volume::VOLUME_LEVELS;
 pub use taa::{dlss_built, AntiAliasing, UpscaleQuality};
 mod replay;
 pub mod post;
@@ -765,6 +769,10 @@ pub struct Renderer {
     tonemap: photo::Tonemap,
     /// Height fog and light shafts (`photo`).
     atmos: photo::Atmos,
+    /// Footprints, dust, wet surfaces (`ground`).
+    ground: ground::Ground,
+    /// Volumetric light and cloud shadows (`volume`).
+    volume: volume::Volume,
     /// Native renderer frames by capture frame number, waiting for their
     /// `Command::Native` marks (see `add_native`).
     native: std::collections::BTreeMap<u64, sor_native::NativeFrame>,
@@ -1073,6 +1081,8 @@ impl Renderer {
             ui_native_last: true,
             tonemap: Default::default(),
             atmos: Default::default(),
+            ground: Default::default(),
+            volume: Default::default(),
             post,
             post_native: Default::default(),
             frame_native: Default::default(),
@@ -1646,6 +1656,7 @@ impl Renderer {
                     self.draw_native(&mut enc, &mut b, *frame, *anchor, ctx, mem);
                     if rt_points.binary_search(&i).is_ok() {
                         self.rt_run(&mut enc, &mut b);
+                        self.world_fx_run(&mut enc, &mut b);
                         self.atmos_run(&mut enc, &mut b);
                     }
                 }
