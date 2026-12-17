@@ -162,6 +162,8 @@ enum Item {
     Bodies,
     /// Cloth physics on/off (`Display::cloth`).
     Cloth,
+    /// Detailed crowd on/off (`Display::crowd`).
+    DetailedCrowd,
     /// Draw distance / model detail (`Display::draw_distance`).
     DrawDistance,
     /// Shadow quality (`Display::shadows`).
@@ -291,6 +293,10 @@ fn items(tab: usize) -> Vec<Item> {
             // rows' edits merge).
             if let Some(i) = v.iter().position(|x| matches!(x, Bodies)) {
                 v.insert(i, Cloth);
+            }
+            // Detailed crowd, after Cloth physics (own lines).
+            if let Some(i) = v.iter().position(|x| matches!(x, Cloth)) {
+                v.insert(i + 1, DetailedCrowd);
             }
             if let Some(i) = v.iter().position(|x| matches!(x, HdrBrightness)) {
                 v.splice(i + 1..i + 1, [Header("Camera"), MotionBlur3d, LensGlare, Chromatic, Vignette]);
@@ -887,6 +893,10 @@ impl SettingsMenu {
                 d.cloth = !d.cloth;
                 sor_machine::native::cloth::set_enabled(d.cloth);
             }
+            Item::DetailedCrowd => {
+                d.crowd = !d.crowd;
+                sor_machine::native::crowd::set_enabled(d.crowd);
+            }
             Item::Parallax => {
                 d.parallax = cycle(d.parallax.min(3) as usize, sor_render::PARALLAX_LEVELS.len()) as u8;
                 fx.rt = true;
@@ -1101,6 +1111,7 @@ impl SettingsMenu {
                 };
                 d.apply_preset(P::CHOICES[j]);
                 sor_machine::native::cloth::set_enabled(d.cloth);
+                sor_machine::native::crowd::set_enabled(d.crowd);
                 if P::CHOICES[j] == P::Original {
                     // The Original effects preset is the game as it was,
                     // stereo included.
@@ -2388,6 +2399,7 @@ fn save(item: Item, ctx: &mut Ctx) {
         | Item::HdrBrightness
         | Item::Bodies
         | Item::Cloth
+        | Item::DetailedCrowd
         | Item::Octavianus
         | Item::OctCutscenes
         | Item::OctRecap
@@ -2478,6 +2490,7 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::HdrBrightness => "HDR brightness".into(),
         Item::Bodies => "Persistent bodies".into(),
         Item::Cloth => "Cloth physics".into(),
+        Item::DetailedCrowd => "Detailed crowd".into(),
         Item::DrawDistance => "Draw distance".into(),
         Item::Shadows => "Shadows".into(),
         Item::Textures => "Textures".into(),
@@ -2644,6 +2657,7 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         Item::SmoothSound => on_off(crate::audio::options().smooth),
         Item::BloodPools => if d.blood_pools <= 64 { "Original (64)".into() } else { format!("Keep {}", d.blood_pools) },
         Item::Cloth => if d.cloth { "On" } else { "Off" }.into(),
+        Item::DetailedCrowd => if d.crowd { "On" } else { "Off" }.into(),
         Item::Bodies => if d.bodies == 0 { "Off".into() } else { format!("Keep {}", d.bodies) },
         Item::DrawDistance => if d.draw_distance == 100 { "Original".into() } else { crate::display::draw_distance_name(d.draw_distance) },
         Item::Shadows => ["Original", "Sharp", "Detailed"][d.shadows.min(2) as usize].into(),
@@ -2736,6 +2750,7 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::Sky => "Physical redraws the sky as real air would light it: blue overhead, pale at the horizon, warm near a low sun, with a sun disk and slowly drifting clouds. Blend keeps the game's painted clouds over the new sky. Both are matched to each stage's own sky brightness, so dusk and night stay dark. Original is the game's sky; the Original effects preset sets it back. Needs the Vulkan or Direct3D 12 renderer.".into(),
         Item::Textures => "Remastered draws every texture 4x sharper, upscaled on your PC by a model trained on game textures (Enhance.bat, option 3). Enhanced is the first upscale (Real-ESRGAN). Textures the chosen set lacks fall back to the next one. Original is the game's own; the Original effects preset sets it back.".into(),
         Item::Shadows => "Sharp draws character shadows with clean edges at your screen resolution instead of the blurry PS2 edge. Detailed also casts them from the full character models instead of the simple shadow shapes. Native renderer only; Original is the game's look, and the Original effects preset sets it back.".into(),
+        Item::DetailedCrowd => "The arena stands fill with animated 3D spectators (the game's own townsfolk) in place of the flat crowd pictures on screen: they sway, look around and cheer, pump their fists or clap as the crowd meter fills. Only the picture changes: the game plays exactly as before. Native renderer only; heavier on the graphics card (about a million extra triangles in a full arena). Off draws the crowd exactly as the game does; the Original effects preset turns it off.".into(),
         Item::Cloth => "Kilts, tunic hems, skirts and robes swing and sway with the character's movement and a light breeze instead of moving stiffly with the hips. Only the picture changes: the game's animation, hits and saves are exactly as before. Native renderer only. Off draws them exactly as the game does; the Original effects preset turns it off.".into(),
         Item::Bodies => "Defeated enemies stay on the ground instead of fading away, up to this many (oldest go first; cleared when you leave the area). Only the picture changes: the game still removes them, so spawns, AI and saves are exactly as before. Native renderer only; held weapons stay with the body, blood and dropped weapons are not kept yet.".into(),
         Item::ToneMapping => "A film-like response to light on the 3D: bright skies, fire and sun roll off smoothly instead of clipping to flat white, and colours keep their hue in highlights. Filmic (AgX) is soft and natural; ACES has more contrast and punch. Midtones keep the game's brightness; the HUD and text are left alone. Off shows the picture exactly as before. Needs the Vulkan or Direct3D 12 renderer.".into(),

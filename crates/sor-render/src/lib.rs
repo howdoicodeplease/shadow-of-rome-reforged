@@ -4001,6 +4001,9 @@ impl Renderer {
     pub fn add_native(&mut self, mut f: sor_native::NativeFrame) {
         self.native_uploads(&mut f.uploads);
         self.native_stage_uploads(&mut f.stage_uploads);
+        for t in f.textures.drain(..) {
+            self.scene.held.insert(t.id, std::sync::Arc::new(t));
+        }
         self.native.insert(f.frame, f);
         while self.native.len() > 16 {
             self.native.pop_first();

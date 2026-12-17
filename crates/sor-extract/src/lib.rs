@@ -14,6 +14,7 @@ pub mod fullscreen;
 pub mod import;
 pub mod swap;
 pub mod hdmesh;
+pub mod crowd;
 
 use std::path::Path;
 

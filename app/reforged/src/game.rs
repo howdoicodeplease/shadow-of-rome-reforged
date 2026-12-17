@@ -266,6 +266,13 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
     let mut display = Display::load(&dir);
     sor_machine::native::bodies::set_cap(display.bodies);
     sor_machine::native::cloth::set_enabled(display.cloth);
+    sor_machine::native::crowd::set_enabled(display.crowd);
+    {
+        // The detailed crowd's spectators come from the installed game's
+        // IMAGE0 (read once, on a thread, the first time a crowd shows).
+        let game = crate::launcher::data_dir();
+        sor_machine::native::crowd::set_loader(move || sor_extract::crowd::load(&game));
+    }
     display.apply_world();
     // Language and refresh mode come from display.ini unless given on the
     // command line.

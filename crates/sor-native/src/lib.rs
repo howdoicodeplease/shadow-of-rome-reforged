@@ -33,6 +33,7 @@ pub mod interp;
 pub mod items;
 pub mod ownership;
 pub mod cloth;
+pub mod crowd;
 pub mod cluster;
 pub mod declared;
 pub mod parallax;

@@ -49,6 +49,11 @@ pub struct NativeFrame {
     /// Level-geometry meshes first seen this frame.
     #[serde(default)]
     pub stage_uploads: Vec<(MeshKey, StageMesh)>,
+    /// Textures that come from no game upload (the detailed crowd's), drawn
+    /// as `TexRef::Native(id)`; the renderer keeps them once sent. Sent
+    /// again now and then, so a replay starting mid-way has them.
+    #[serde(default)]
+    pub textures: Vec<crate::crowd::Texture>,
 }
 
 /// One view of the scene. The game's camera stays the logic camera; a view

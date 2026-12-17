@@ -189,6 +189,9 @@ pub(crate) struct NativeScene {
     /// Meshes a mod has a detailed version of: (the game's, the detailed),
     /// so the switch can swap them back and forth.
     hd: HashMap<MeshKey, (std::sync::Arc<ModelMesh>, std::sync::Arc<ModelMesh>)>,
+    /// Textures a native frame sent itself (`NativeFrame::textures`: the
+    /// detailed crowd's), by id: uploaded when a draw uses them.
+    pub(crate) held: HashMap<u64, std::sync::Arc<sor_native::crowd::Texture>>,
 }
 
 /// A level texture with its height in alpha (`sor_native::parallax`).
@@ -855,6 +858,27 @@ impl Renderer {
 }
 
 impl NativeScene {
+    /// Uploads a texture a frame sent itself (`held`) where the draw needs
+    /// it, and keeps it from being dropped while drawn.
+    fn held_texture(&mut self, id: u64, frame: u64, wgpu_too: bool) {
+        let Some(t) = self.held.get(&id).cloned() else { return };
+        let bytes: &[u8] = bytemuck::cast_slice(&t.texels);
+        Renderer::rt_texture(self, id, t.width, t.height, bytes);
+        if let Some(r) = self.rhi.as_mut() {
+            if !r.has_texture(id) {
+                r.upload_texture(id, t.width, t.height, bytes);
+            }
+        }
+        if wgpu_too {
+            if let Some(be) = self.backend.as_mut() {
+                if !be.has_texture(id) {
+                    be.upload_texture(id, t.width, t.height, bytes);
+                }
+            }
+        }
+        self.textures.insert(id, frame);
+    }
+
     /// Sets the wgpu backend's jitter and drops its motion history on a
     /// cut (`taa`).
     pub(crate) fn backend_begin_frame(&mut self, jitter: [f32; 2], cut: bool) {
@@ -869,7 +893,14 @@ impl NativeScene {
     /// the item). False when it was not among them (the draw is dropped
     /// and counted).
     fn native_texture_for(&mut self, m: &mut Material, ctx: &NativeCtx, mem: &LocalMemory, frame: u64, wgpu_too: bool) -> bool {
-        let Some(TexRef::Gs { tex0, .. }) = m.texture else { return true };
+        let tex0 = match m.texture {
+            Some(TexRef::Gs { tex0, .. }) => tex0,
+            Some(TexRef::Native(id)) => {
+                self.held_texture(id, frame, wgpu_too);
+                return true;
+            }
+            None => return true,
+        };
         let Some(nt) = ctx.texture(tex0) else {
             self.missing_textures += 1;
             return false;

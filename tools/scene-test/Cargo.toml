@@ -19,6 +19,7 @@ png = "0.18"
 flate2 = "1"
 sor-install.workspace = true
 sor-mod = { path = "../../crates/sor-mod" }
+sor-extract.workspace = true
 gpu = { package = "sor-gpu", path = "../../crates/sor-gpu" }
 
 [features]

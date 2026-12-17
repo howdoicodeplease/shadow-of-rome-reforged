@@ -1,0 +1,689 @@
+//! Detailed arena crowd (F1 > Display > "Detailed crowd", display.ini
+//! `detailed_crowd`). Render side only: the game's RAM is never written
+//! (reads go straight to RAM), so it plays exactly the same either way.
+//!
+//! The arena stands are covered by about 250 upright cards, each showing
+//! the whole of one 256x128 picture of 14 people (a 4-bit texture). This
+//! finds those cards in the level's meshes and, for the ones nearest the
+//! camera, draws 3D spectators standing on them in their place (the cards
+//! themselves are flattened in a copy of the level mesh). The spectators
+//! are the game's own townsfolk models (`sor_extract::crowd`, loaded once
+//! in the background by the loader the front end gives [`set_loader`]),
+//! posed by `sor_native::crowd::pose`: they sway and look around, and
+//! cheer, pump their fists or clap as the arena's crowd meter fills.
+//!
+//! The spectators are ordinary skinned model draws appended to a model set
+//! of the frame (the first lit character's, whose camera, lights and
+//! target they share), with their own meshes and textures sent with the
+//! frame (`NativeFrame::uploads`, `NativeFrame::textures`).
+
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+
+use sor_native::crowd::{self as cr, Assets, Card, Mood, Rig};
+use sor_native::items::{Mat4, MeshKey, ModelDraw, ModelProgram, PartKey, StageMesh, TexRef};
+use sor_native::{Item, NativeFrame};
+
+use crate::mem::{Ram, RAM_SIZE};
+
+static MODE: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// Turns the detailed crowd on or off.
+pub fn set_enabled(on: bool) {
+    MODE.store(on as u32, Ordering::Relaxed);
+}
+
+/// [`set_enabled`], else `SOR_CROWD` (1/on), else off.
+pub fn enabled() -> bool {
+    match MODE.load(Ordering::Relaxed) {
+        u32::MAX => {
+            let on = std::env::var("SOR_CROWD").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "yes" | "true"));
+            MODE.store(on as u32, Ordering::Relaxed);
+            on
+        }
+        n => n != 0,
+    }
+}
+
+type Loader = Box<dyn FnOnce() -> Assets + Send>;
+
+static LOADER: Mutex<Option<Loader>> = Mutex::new(None);
+
+/// How to load the spectator models (run once, on a thread of its own,
+/// the first time crowd cards are seen with the crowd on).
+pub fn set_loader(f: impl FnOnce() -> Assets + Send + 'static) {
+    if let Ok(mut l) = LOADER.lock() {
+        *l = Some(Box::new(f));
+    }
+}
+
+fn rd32(ram: &Ram, addr: u32) -> u32 {
+    let a = (addr & 0x1fff_ffff) as usize;
+    if a < 0x1000 || a + 4 > RAM_SIZE {
+        return 0;
+    }
+    u32::from_le_bytes(ram.main[a..a + 4].try_into().unwrap())
+}
+
+/// `classAUDIENCE` (the crowd meter; see docs in `crowd-meter`).
+const AUDIENCE: u32 = 0x4fe920;
+
+/// Spectator meshes' keys (no guest address is this high).
+const PERSON_ADDR: u32 = 0xc20d_0000;
+const PERSON_GEN: u32 = 0xc20d_c20d;
+/// Level meshes with their near cards flattened.
+const FLAT_ADDR: u32 = 0xc20e_0000;
+const FLAT_GEN: u32 = 0xc20e_c20e;
+
+/// Tuning.
+mod tune {
+    /// Cards drawn as 3D spectators (`SOR_CROWD_CARDS` overrides): about
+    /// all those on screen from the arena floor.
+    pub const CARDS: usize = 80;
+    /// Cards beyond this rank get only the lighter models.
+    pub const NEAR: usize = 20;
+    /// People in the back row stand this far behind the front row, in
+    /// spectator heights.
+    pub const ROW: f32 = 0.22;
+    /// A card already chosen stays while it ranks within this many times
+    /// `CARDS` (no flicker as the camera moves).
+    pub const KEEP: f32 = 1.3;
+    /// Spectator height: the card's height times this, within limits.
+    pub const HEIGHT_OF_CARD: f32 = 0.68;
+    pub const MIN_HEIGHT: f32 = 140.0;
+    pub const MAX_HEIGHT: f32 = 185.0;
+    /// Space per spectator along a card, in spectator heights.
+    pub const SPACING: f32 = 0.29;
+    /// Send meshes and textures again this often (frames), for replays.
+    pub const RESEND: u64 = 600;
+}
+
+/// The crowd picture's format: `TEX0` TW 8, TH 7 (256x128), PSM 0x14 (T4).
+fn is_crowd_texture(tex0: u64) -> bool {
+    let psm = (tex0 >> 20) & 0x3f;
+    let tw = (tex0 >> 26) & 0xf;
+    let th = (tex0 >> 30) & 0xf;
+    psm == 0x14 && tw == 8 && th == 7
+}
+
+/// Loaded spectators: each with its rig and mesh keys.
+struct Ready {
+    people: Vec<(cr::Person, Rig, Vec<MeshKey>)>,
+    textures: Vec<cr::Texture>,
+}
+
+enum Load {
+    Idle,
+    Loading(Arc<Mutex<Option<Assets>>>),
+    Ready(Arc<Ready>),
+    Failed,
+}
+
+/// One card seen this frame.
+#[derive(Clone, Copy)]
+struct Seen {
+    /// Level mesh, texture group and the card's first vertex: who the
+    /// card is.
+    mesh: MeshKey,
+    group: usize,
+    first: u32,
+    base: [f32; 3],
+    along: [f32; 3],
+    width: f32,
+    height: f32,
+}
+
+/// One spectator to pose this frame.
+struct Job {
+    pick: usize,
+    place: Mat4,
+    mood: Mood,
+    instance: u32,
+    j: u32,
+}
+
+/// A level mesh's flattened copy.
+struct Flat {
+    key: MeshKey,
+    cards: Vec<(usize, u32)>,
+}
+
+pub struct CrowdPass {
+    /// Level meshes as sent (cards are found in them), with the frame they
+    /// were last drawn in.
+    stage: HashMap<MeshKey, (Arc<StageMesh>, u64)>,
+    cards: HashMap<(MeshKey, usize), Arc<Vec<Card>>>,
+    load: Load,
+    /// Frame the meshes and textures were last sent in.
+    sent: Option<u64>,
+    chosen: Vec<(MeshKey, u32)>,
+    /// Each chosen card's group.
+    groups: HashMap<(MeshKey, u32), usize>,
+    flats: HashMap<MeshKey, Flat>,
+    next_flat: u32,
+    frame: u64,
+    trace: bool,
+    /// Seconds spent (trace), and of them posing and making draws.
+    cost: f64,
+    pose_cost: f64,
+}
+
+impl Default for CrowdPass {
+    fn default() -> Self {
+        CrowdPass {
+            stage: HashMap::new(),
+            cards: HashMap::new(),
+            load: Load::Idle,
+            sent: None,
+            chosen: Vec::new(),
+            groups: HashMap::new(),
+            flats: HashMap::new(),
+            next_flat: 0,
+            frame: 0,
+            trace: std::env::var_os("SOR_CROWD_TRACE").is_some(),
+            cost: 0.0,
+            pose_cost: 0.0,
+        }
+    }
+}
+
+/// General 4x4 inverse (column-major).
+fn invert(m: &Mat4) -> Option<Mat4> {
+    let mut a = [[0f64; 8]; 4];
+    for r in 0..4 {
+        for c in 0..4 {
+            a[r][c] = m[c][r] as f64;
+        }
+        a[r][4 + r] = 1.0;
+    }
+    for c in 0..4 {
+        let p = (c..4).max_by(|&x, &y| a[x][c].abs().total_cmp(&a[y][c].abs()))?;
+        if a[p][c].abs() < 1e-12 {
+            return None;
+        }
+        a.swap(c, p);
+        let d = a[c][c];
+        for k in 0..8 {
+            a[c][k] /= d;
+        }
+        for r in 0..4 {
+            if r != c {
+                let f = a[r][c];
+                for k in 0..8 {
+                    a[r][k] -= f * a[c][k];
+                }
+            }
+        }
+    }
+    let mut o = [[0f32; 4]; 4];
+    for r in 0..4 {
+        for c in 0..4 {
+            o[c][r] = a[r][4 + c] as f32;
+        }
+    }
+    Some(o)
+}
+
+fn dir(m: &Mat4, v: [f32; 3]) -> [f32; 3] {
+    let mut o = [0.0; 3];
+    for (r, x) in o.iter_mut().enumerate() {
+        *x = m[0][r] * v[0] + m[1][r] * v[1] + m[2][r] * v[2];
+    }
+    o
+}
+
+fn len(v: [f32; 3]) -> f32 {
+    (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
+}
+
+impl CrowdPass {
+    /// A level mesh the frame sends (kept: crowd cards are found in it).
+    pub fn note_stage(&mut self, key: MeshKey, mesh: &StageMesh) {
+        // Replacing a mesh under the same key forgets its cards.
+        self.cards.retain(|(k, _), _| *k != key);
+        self.stage.insert(key, (Arc::new(mesh.clone()), self.frame));
+    }
+
+    fn ready(&mut self) -> Option<Arc<Ready>> {
+        match &self.load {
+            Load::Ready(r) => return Some(r.clone()),
+            Load::Failed => return None,
+            Load::Idle => {
+                let f = LOADER.lock().ok().and_then(|mut l| l.take());
+                let Some(f) = f else {
+                    if self.trace {
+                        eprintln!("crowd: no loader (no game folder)");
+                    }
+                    self.load = Load::Failed;
+                    return None;
+                };
+                let slot = Arc::new(Mutex::new(None));
+                let out = slot.clone();
+                let r = std::thread::Builder::new().name("crowd models".into()).spawn(move || {
+                    let a = f();
+                    if let Ok(mut o) = out.lock() {
+                        *o = Some(a);
+                    }
+                });
+                self.load = if r.is_ok() { Load::Loading(slot) } else { Load::Failed };
+                return None;
+            }
+            Load::Loading(slot) => {
+                let a = slot.lock().ok().and_then(|mut s| s.take())?;
+                let people: Vec<_> = a
+                    .people
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, p)| {
+                        let rig = Rig::find(&p);
+                        let keys = (0..p.meshes.len()).map(|m| MeshKey { addr: PERSON_ADDR | ((i as u32) << 4) | m as u32, generation: PERSON_GEN }).collect();
+                        (p, rig, keys)
+                    })
+                    .collect();
+                eprintln!("crowd: {} spectator models, {} textures", people.len(), a.textures.len());
+                if people.is_empty() {
+                    self.load = Load::Failed;
+                    return None;
+                }
+                let r = Arc::new(Ready { people, textures: a.textures });
+                self.load = Load::Ready(r.clone());
+                Some(r)
+            }
+        }
+    }
+
+    pub fn apply(&mut self, frame: &mut NativeFrame, ram: &Ram) {
+        let t0 = std::time::Instant::now();
+        self.run(frame, ram);
+        if self.trace {
+            self.cost += t0.elapsed().as_secs_f64();
+            if self.frame % 120 == 0 {
+                eprintln!("crowd: {:.2} ms per frame ({:.2} posing)", self.cost * 1000.0 / 120.0, self.pose_cost * 1000.0 / 120.0);
+                self.cost = 0.0;
+                self.pose_cost = 0.0;
+            }
+        }
+    }
+
+    fn run(&mut self, frame: &mut NativeFrame, ram: &Ram) {
+        self.frame += 1;
+        let now = self.frame;
+        if now % 300 == 0 {
+            self.stage.retain(|_, (_, last)| *last + 1200 >= now);
+            let live: HashSet<MeshKey> = self.stage.keys().copied().collect();
+            self.cards.retain(|(k, _), _| live.contains(k));
+            self.flats.retain(|k, _| live.contains(k));
+            self.groups.retain(|(k, _), _| live.contains(k));
+        }
+        if !enabled() {
+            self.chosen.clear();
+            return;
+        }
+        // The reference character draw: camera (world to clip), lights,
+        // target.
+        let mut reference: Option<(usize, ModelDraw)> = None;
+        for (ei, e) in frame.entries.iter().enumerate() {
+            let Item::Models(set) = &e.item else { continue };
+            let d = set.draws.iter().find(|d| {
+                matches!(d.program, ModelProgram::Base | ModelProgram::BackFace | ModelProgram::Clipped { .. })
+                    && !d.joints.is_empty()
+                    && d.material.texture.is_some()
+            });
+            if let Some(d) = d {
+                reference = Some((ei, d.clone()));
+                break;
+            }
+        }
+        // The crowd cards drawn this frame, in world space.
+        let world_of = reference.as_ref().and_then(|(_, d)| invert(&d.camera.wc));
+        let mut seen: Vec<Seen> = Vec::new();
+        let mut alpha = None;
+        // The crowd group's fog (its colour, when the level part fogs).
+        let mut fog = None;
+        for e in &frame.entries {
+            let Item::Stage(set) = &e.item else { continue };
+            for d in &set.draws {
+                if let Some(s) = self.stage.get_mut(&d.mesh) {
+                    s.1 = now;
+                }
+                for (gi, m) in d.groups.iter().enumerate() {
+                    let Some(TexRef::Gs { tex0, .. }) = m.texture else { continue };
+                    if !is_crowd_texture(tex0) {
+                        continue;
+                    }
+                    let Some((mesh, _)) = self.stage.get(&d.mesh) else { continue };
+                    let trace = self.trace;
+                    let cards = self
+                        .cards
+                        .entry((d.mesh, gi))
+                        .or_insert_with(|| {
+                            let c = Arc::new(cr::cards(mesh, gi));
+                            if trace {
+                                let start: u32 = mesh.groups.iter().take(gi).sum();
+                                let n = mesh.groups[gi];
+                                let flags: String = (start..start + n.min(40)).map(|i| char::from(b'0' + (mesh.vertices[i as usize].rgbf[3] & 3))).collect();
+                                let uv: Vec<_> = (start..start + n.min(8)).map(|i| mesh.vertices[i as usize].uv).collect();
+                                eprintln!("crowd: mesh {:08x} group {gi}: {n} vertices, {} cards, flags {flags} uv {uv:?}", d.mesh.addr, c.len());
+                            }
+                            c
+                        })
+                        .clone();
+                    // A crowd is many cards (a banner or a sign with the
+                    // same texture size is not).
+                    if cards.len() < 16 {
+                        continue;
+                    }
+                    let Some(w) = world_of else { continue };
+                    let ms = cr::mul(&w, &d.camera.wc);
+                    alpha.get_or_insert(d.alpha);
+                    fog.get_or_insert(m.fog);
+                    if self.trace && now % 120 == 0 {
+                        if let Some(c) = cards.first() {
+                            let pr = |m: &Mat4, p: [f32; 3]| {
+                                let v: Vec<f32> = (0..4).map(|r| m[0][r] * p[0] + m[1][r] * p[1] + m[2][r] * p[2] + m[3][r]).collect();
+                                [v[0] / v[3], v[1] / v[3]]
+                            };
+                            let wb = cr::apply(&ms, c.base);
+                            let rws = reference.as_ref().map(|r| r.1.camera.ws).unwrap_or(cr::ident());
+                            eprintln!(
+                                "crowd: card {} screen via stage {:?} via world {:?}; stage ws==model ws {}",
+                                c.first,
+                                pr(&d.camera.ws, c.base),
+                                pr(&rws, wb),
+                                d.camera.wc == reference.as_ref().map(|r| r.1.camera.wc).unwrap_or(cr::ident())
+                            );
+                        }
+                    }
+                    for c in cards.iter() {
+                        // The same part can be drawn twice in a frame
+                        // (two passes): one set of people per card.
+                        if seen.iter().any(|x| x.mesh == d.mesh && x.first == c.first) {
+                            continue;
+                        }
+                        let along = dir(&ms, c.along);
+                        let k = len(along).max(1e-6);
+                        let up = len(dir(&ms, [0.0, 1.0, 0.0]));
+                        seen.push(Seen {
+                            mesh: d.mesh,
+                            group: gi,
+                            first: c.first,
+                            base: cr::apply(&ms, c.base),
+                            along: [along[0] / k, along[1] / k, along[2] / k],
+                            width: c.width * k,
+                            height: c.height * up,
+                        });
+                    }
+                }
+            }
+        }
+        if seen.is_empty() {
+            self.chosen.clear();
+            return;
+        }
+        let Some(ready) = self.ready() else { return };
+        let Some((ref_entry, rd)) = reference else { return };
+        let Some(eye) = cr::eye(&rd.camera.wc) else { return };
+
+        // Meshes and textures: once, then again now and then.
+        if self.sent.is_none_or(|f| f + tune::RESEND <= now) {
+            self.sent = Some(now);
+            for (p, _, keys) in &ready.people {
+                for ((m, _), k) in p.meshes.iter().zip(keys) {
+                    frame.uploads.push((*k, m.clone()));
+                }
+            }
+            frame.textures.extend(ready.textures.iter().cloned());
+            for f in self.flats.values_mut() {
+                f.cards.clear(); // re-sent below
+            }
+        }
+
+        // Arena centre: the middle of all the cards.
+        let n = seen.len() as f32;
+        let centre = seen.iter().fold([0.0f32; 3], |a, s| [a[0] + s.base[0] / n, a[1] + s.base[1] / n, a[2] + s.base[2] / n]);
+        // Look direction: towards the clip w axis (row 3 of Wc).
+        let fwd = {
+            let w = [rd.camera.wc[0][3], rd.camera.wc[1][3], rd.camera.wc[2][3]];
+            let l = len(w).max(1e-6);
+            [w[0] / l, w[1] / l, w[2] / l]
+        };
+        let ws = rd.camera.ws;
+        let score = |s: &Seen| {
+            let mid = [s.base[0], s.base[1] + s.height * 0.5, s.base[2]];
+            let d = [mid[0] - eye[0], mid[1] - eye[1], mid[2] - eye[2]];
+            let dist = len(d);
+            let ahead = (d[0] * fwd[0] + d[1] * fwd[1] + d[2] * fwd[2]) / dist.max(1e-6);
+            // On screen: the card's middle within the frame (Ws gives GS
+            // primitive pixels, the screen centred on 2048), widened by a
+            // margin (and for wide screens).
+            let c: Vec<f32> = (0..4).map(|r| ws[0][r] * mid[0] + ws[1][r] * mid[1] + ws[2][r] * mid[2] + ws[3][r]).collect();
+            let on_screen = c[3] > 0.0 && {
+                let (x, y) = (c[0] / c[3] - 2048.0, c[1] / c[3] - 2048.0);
+                x.abs() <= 460.0 && y.abs() <= 260.0
+            };
+            // Cards off screen count as further away (they still get
+            // people when there are few on screen, for when the camera
+            // turns).
+            dist * if on_screen { 1.0 } else if ahead > 0.0 { 4.0 } else { 6.0 }
+        };
+        let mut order: Vec<(f32, usize)> = seen.iter().enumerate().map(|(i, s)| (score(s), i)).collect();
+        order.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let want = std::env::var("SOR_CROWD_CARDS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(tune::CARDS);
+        let rank: HashMap<(MeshKey, u32), usize> = order.iter().enumerate().map(|(r, &(_, i))| ((seen[i].mesh, seen[i].first), r)).collect();
+        let keep_rank = (want as f32 * tune::KEEP) as usize;
+        let mut chosen: Vec<(MeshKey, u32)> = self.chosen.iter().copied().filter(|c| rank.get(c).is_some_and(|&r| r < keep_rank)).collect();
+        for &(_, i) in &order {
+            if chosen.len() >= want {
+                break;
+            }
+            let id = (seen[i].mesh, seen[i].first);
+            if !chosen.contains(&id) {
+                chosen.push(id);
+            }
+        }
+        chosen.sort();
+        self.chosen = chosen.clone();
+        let chosen_set: HashSet<(MeshKey, u32)> = chosen.iter().copied().collect();
+
+        // Flatten the chosen cards in copies of their level meshes.
+        for s in &seen {
+            self.groups.insert((s.mesh, s.first), s.group);
+        }
+        let mut by_mesh: HashMap<MeshKey, Vec<(usize, u32)>> = HashMap::new();
+        for &(m, first) in &chosen {
+            if let Some(&g) = self.groups.get(&(m, first)) {
+                by_mesh.entry(m).or_default().push((g, first));
+            }
+        }
+        let mut swap: HashMap<MeshKey, MeshKey> = HashMap::new();
+        for (m, firsts) in by_mesh {
+            let Some((mesh, _)) = self.stage.get(&m) else { continue };
+            let flat = self.flats.entry(m).or_insert_with(|| {
+                self.next_flat += 1;
+                Flat { key: MeshKey { addr: FLAT_ADDR | (self.next_flat & 0xffff), generation: FLAT_GEN ^ (self.next_flat >> 16) }, cards: Vec::new() }
+            });
+            let mut firsts = firsts;
+            firsts.sort();
+            if flat.cards != firsts {
+                // Later groups first: cutting a group moves only the
+                // vertices after it.
+                let mut copy = (**mesh).clone();
+                let mut gs: Vec<usize> = firsts.iter().map(|f| f.0).collect();
+                gs.dedup();
+                for &g in gs.iter().rev() {
+                    let drop: Vec<u32> = firsts.iter().filter(|f| f.0 == g).map(|f| f.1).collect();
+                    copy = cr::without(&copy, g, &drop);
+                }
+                frame.stage_uploads.push((flat.key, copy));
+                flat.cards = firsts;
+            }
+            swap.insert(m, flat.key);
+        }
+        for e in &mut frame.entries {
+            let Item::Stage(set) = &mut e.item else { continue };
+            for d in &mut set.draws {
+                if let Some(k) = swap.get(&d.mesh) {
+                    d.mesh = *k;
+                }
+            }
+        }
+
+        // The spectators.
+        let (meter, max, state) = (rd32(ram, AUDIENCE + 0xc98) as i32, rd32(ram, AUDIENCE + 0xc9c) as i32, rd32(ram, AUDIENCE + 0xc54) & 0xff);
+        let fill = if max > 0 { (meter as f32 / max as f32).clamp(0.0, 1.0) } else { 0.3 };
+        let roar = if max > 0 && (1..=3).contains(&state) { 1.0 } else { fill };
+        let t = now as f32 / 60.0;
+        // The stands sit in the arena's haze: softer, greyer light than
+        // the fighters' (the cards' picture is pale), so the spectators
+        // do not glow orange against them.
+        let mut lights = rd.lights;
+        for (i, c) in lights.lc.iter_mut().enumerate() {
+            let k = if i < 3 { 0.75 } else { 1.3 };
+            let grey = (c[0] + c[1] + c[2]) / 3.0;
+            for v in c.iter_mut().take(3) {
+                *v = (grey + (*v - grey) * 0.6) * k;
+            }
+        }
+        let mut draws: Vec<ModelDraw> = Vec::new();
+        let mut jobs: Vec<Job> = Vec::new();
+        // Far cards: only the lighter half of the models.
+        let mut light: Vec<usize> = (0..ready.people.len()).collect();
+        light.sort_by_key(|&i| ready.people[i].0.meshes.iter().map(|m| m.0.vertices.len()).sum::<usize>());
+        light.truncate(ready.people.len().div_ceil(2).max(1));
+        for s in seen.iter().filter(|s| chosen_set.contains(&(s.mesh, s.first))) {
+            let near = rank.get(&(s.mesh, s.first)).is_some_and(|&r| r < tune::NEAR);
+            let ph = (s.height * tune::HEIGHT_OF_CARD).clamp(tune::MIN_HEIGHT, tune::MAX_HEIGHT);
+            let count = ((s.width / (ph * tune::SPACING)).floor() as usize).clamp(1, 16);
+            let card_seed = cr::hash(s.mesh.addr ^ s.first.wrapping_mul(0x9e37_79b9));
+            for j in 0..count {
+                let seed = cr::hash(card_seed ^ (j as u32).wrapping_mul(0x85eb_ca6b));
+                // Far cards: mostly the lighter models, some robes.
+                let pick = if near || cr::unit(seed ^ 9) < 0.35 { seed as usize % ready.people.len() } else { light[seed as usize % light.len()] };
+                let p = &ready.people[pick].0;
+                let along = -0.5 * s.width + (j as f32 + 0.5 + (cr::unit(seed ^ 1) - 0.5) * 0.4) * s.width / count as f32;
+                // Two rows, as the picture has: every other person a step
+                // back from the arena.
+                let to = [centre[0] - s.base[0], centre[2] - s.base[2]];
+                let tl = (to[0] * to[0] + to[1] * to[1]).sqrt().max(1e-3);
+                let back = if j % 2 == 1 { tune::ROW * ph } else { 0.0 };
+                let pos = [s.base[0] + s.along[0] * along - to[0] / tl * back, s.base[1], s.base[2] + s.along[2] * along - to[1] / tl * back];
+                // Face the arena, give or take.
+                let to = [centre[0] - pos[0], centre[2] - pos[2]];
+                let yaw = to[0].atan2(to[1]) + (cr::unit(seed ^ 2) - 0.5) * 0.7;
+                let size = ph * (0.92 + 0.16 * cr::unit(seed ^ 3)) / (p.max_y - p.min_y).max(1.0);
+                let place = cr::mul(&cr::mul(&cr::translate(pos), &cr::rot(1, yaw)), &cr::mul(&cr::scale(size), &cr::translate([0.0, -p.min_y, 0.0])));
+                // Each person cheers or not (half-raised arms look like a
+                // T-pose), for spells of 3-6 s: the fuller the meter, the
+                // more of them; a short blend between spells.
+                let temper = 0.6 + 0.6 * cr::unit(seed ^ 4);
+                let want = (roar * temper).min(1.0);
+                let spell = 3.0 + 3.0 * cr::unit(seed ^ 7);
+                let tt = t + spell * cr::unit(seed ^ 8);
+                let k = (tt / spell).floor() as u32;
+                let on = |k: u32| if cr::unit(seed ^ k.wrapping_mul(0x2545_f491)) < want { 1.0f32 } else { 0.0 };
+                let blend = ((tt - k as f32 * spell) / 0.5).clamp(0.0, 1.0);
+                let blend = blend * blend * (3.0 - 2.0 * blend);
+                let cheer = on(k.wrapping_sub(1)) + (on(k) - on(k.wrapping_sub(1))) * blend;
+                let mood = Mood { t: t + 10.0 * cr::unit(seed ^ 5), cheer, style: cr::unit(seed ^ 6) };
+                jobs.push(Job { pick, place, mood, instance: PERSON_ADDR ^ (card_seed & 0xffff), j: j as u32 });
+            }
+        }
+        let tp = std::time::Instant::now();
+        // Posing is the cost (hundreds of people): spread over the cores.
+        let poses: Vec<Vec<Mat4>> = {
+            let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 4);
+            let pose = |j: &Job| {
+                let (p, rig, _) = &ready.people[j.pick];
+                cr::pose(p, rig, j.mood, &j.place)
+            };
+            if threads == 1 || jobs.len() < 64 {
+                jobs.iter().map(pose).collect()
+            } else {
+                let chunk = jobs.len().div_ceil(threads);
+                std::thread::scope(|sc| {
+                    let hs: Vec<_> = jobs.chunks(chunk).map(|c| sc.spawn(move || c.iter().map(pose).collect::<Vec<_>>())).collect();
+                    hs.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+                })
+            }
+        };
+        let mut material = rd.material;
+        if let Some(f) = fog {
+            material.fog = f;
+        }
+        for (job, joints) in jobs.iter().zip(poses) {
+            let (p, _, keys) = &ready.people[job.pick];
+            let n = p.meshes.len();
+            let mut joints = Some(joints);
+            for (mi, ((_, tex), key)) in p.meshes.iter().zip(keys).enumerate() {
+                let joints = if mi + 1 == n { joints.take().unwrap_or_default() } else { joints.clone().unwrap_or_default() };
+                draws.push(ModelDraw {
+                    part: PartKey { instance: job.instance, part: (job.j << 8) | mi as u32 },
+                    mesh: *key,
+                    program: ModelProgram::Base,
+                    joints,
+                    camera: rd.camera,
+                    lights,
+                    alpha: alpha.unwrap_or(rd.alpha),
+                    material: sor_native::items::Material { texture: Some(TexRef::Native(*tex)), ..material },
+                    target: rd.target,
+                });
+            }
+        }
+        let people = jobs.len();
+        if self.trace {
+            self.pose_cost += tp.elapsed().as_secs_f64();
+        }
+        if self.trace && now % 120 == 0 {
+            let s0 = &seen[order[0].1];
+            let on = order.iter().filter(|(sc, i)| {
+                let s = &seen[*i];
+                let d = [s.base[0] - eye[0], s.base[1] + s.height * 0.5 - eye[1], s.base[2] - eye[2]];
+                (*sc - len(d)).abs() < 1.0
+            });
+            eprintln!("crowd: {} cards on screen", on.count());
+            eprintln!(
+                "crowd: {} cards seen, {} chosen, {} people, eye {:?}, nearest card base {:?} w {:.0} h {:.0}, meter {}/{} state {}",
+                seen.len(),
+                self.chosen.len(),
+                people,
+                eye.map(|v| v.round()),
+                s0.base.map(|v| v.round()),
+                s0.width,
+                s0.height,
+                meter,
+                max,
+                state
+            );
+        }
+        if let Item::Models(set) = &mut frame.entries[ref_entry].item {
+            set.draws.extend(draws);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inverse_round_trips() {
+        let m = cr::mul(&cr::translate([3.0, -2.0, 7.0]), &cr::mul(&cr::rot(1, 0.7), &cr::scale(2.0)));
+        let mut p = m;
+        p[2][3] = 1.0; // a projective row too
+        let i = invert(&p).unwrap();
+        let id = cr::mul(&p, &i);
+        for (c, col) in id.iter().enumerate() {
+            for (r, &v) in col.iter().enumerate() {
+                assert!((v - if r == c { 1.0 } else { 0.0 }).abs() < 1e-4, "{id:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn crowd_texture_format() {
+        let tex0 = (0x14u64 << 20) | (8 << 26) | (7 << 30);
+        assert!(is_crowd_texture(tex0));
+        assert!(!is_crowd_texture((0x13u64 << 20) | (8 << 26) | (7 << 30)));
+    }
+}

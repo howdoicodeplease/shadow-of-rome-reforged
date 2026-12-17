@@ -19,6 +19,7 @@ use sor_sim::guest::Guest;
 
 pub mod bodies;
 pub mod cloth;
+pub mod crowd;
 mod frame;
 mod fx;
 mod hud;
@@ -231,6 +232,8 @@ pub struct Capture {
     bodies: bodies::Bodies,
     /// Cloth physics (`cloth`): simulated kilts and hems, render side only.
     cloth: cloth::ClothPass,
+    /// Detailed crowd (`crowd`): 3D spectators on the near crowd cards.
+    crowd: crowd::CrowdPass,
 }
 
 impl Capture {
@@ -254,6 +257,7 @@ impl Capture {
             trace: std::env::var_os("SOR_NATIVE_TRACE").is_some(),
             bodies: bodies::Bodies::default(),
             cloth: cloth::ClothPass::default(),
+            crowd: crowd::CrowdPass::default(),
         }
     }
 
@@ -406,7 +410,10 @@ impl Capture {
                     self.cloth.note_mesh(k, &m);
                     self.items.uploads.push((k, m))
                 }
-                Mesh::Stage(m) => self.items.stage_uploads.push((k, m)),
+                Mesh::Stage(m) => {
+                    self.crowd.note_stage(k, &m);
+                    self.items.stage_uploads.push((k, m))
+                }
             }
         }
         for b in built.into_iter().chain(fx::take_more()).chain(water::take_more()) {
@@ -444,6 +451,7 @@ impl Capture {
             // Cloth first, so kept bodies keep their simulated clothes.
             self.cloth.apply(&mut self.items, ram);
             self.bodies.apply(&mut self.items, ram);
+            self.crowd.apply(&mut self.items, ram);
         }
     }
 

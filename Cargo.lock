@@ -2435,6 +2435,7 @@ dependencies = [
  "flate2",
  "native-diff",
  "png",
+ "sor-extract",
  "sor-gfx",
  "sor-gpu",
  "sor-gs",

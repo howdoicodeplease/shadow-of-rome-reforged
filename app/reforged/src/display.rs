@@ -399,6 +399,10 @@ pub struct Display {
     /// Cloth physics (`cloth_physics = on|off`): kilts, tunic hems and
     /// skirts swing (`sor_machine::native::cloth`). Render side only.
     pub cloth: bool,
+    /// Detailed crowd (`detailed_crowd = on|off`): 3D spectators that cheer
+    /// with the crowd meter on the arena stands' near cards
+    /// (`sor_machine::native::crowd`). Render side only.
+    pub crowd: bool,
     /// Draw distance and model detail (`draw_distance`), percent of the
     /// game's distances: 100 = original. Scales where models switch to
     /// their simpler far versions and where they and level parts stop being
@@ -664,6 +668,7 @@ impl Display {
             hdr_peak: 0,
             bodies: 0,
             cloth: true,
+            crowd: true,
             octavian: sor_machine::octavian::Mode::Play,
             octavian_cutscenes: false,
             octavian_recap: true,
@@ -802,6 +807,11 @@ impl Display {
                 "octavianus_cutscenes" => self.octavian_cutscenes = matches!(v.trim().to_ascii_lowercase().as_str(), "on" | "true" | "1" | "yes"),
                 "octavianus_recap" => self.octavian_recap = matches!(v.trim().to_ascii_lowercase().as_str(), "on" | "true" | "1" | "yes"),
                 "octavianus_coins" => self.octavian_coins = matches!(v.trim().to_ascii_lowercase().as_str(), "on" | "true" | "1" | "yes"),
+                "detailed_crowd" => match v.trim().to_ascii_lowercase().as_str() {
+                    "on" | "yes" | "true" | "1" => self.crowd = true,
+                    "off" | "no" | "false" | "0" => self.crowd = false,
+                    v => eprintln!("display.ini: detailed_crowd {v} is not on or off"),
+                },
                 "cloth_physics" => match v.trim().to_ascii_lowercase().as_str() {
                     "on" | "yes" | "true" | "1" => self.cloth = true,
                     "off" | "no" | "false" | "0" => self.cloth = false,
@@ -1064,6 +1074,10 @@ impl Display {
         if p == FxPreset::Original {
             self.cloth = false;
         }
+        // Detailed crowd (its own lines, so other rows' edits merge).
+        if p == FxPreset::Original {
+            self.crowd = false;
+        }
     }
 
     /// Hands the game-effect switches to the game.
@@ -1197,6 +1211,8 @@ impl Display {
              persistent_bodies = {}\n\
              # cloth physics: kilts, tunic hems and skirts swing (on/off; native renderer only)\n\
              cloth_physics = {}\n\
+             # detailed crowd: animated 3D spectators on the arena stands (on/off; native renderer only)\n\
+             detailed_crowd = {}\n\
              # Octavianus's stealth missions: play (the original game) or skip\n\
              octavianus_missions = {}\n\
              # skipped missions: still play their cutscenes (on/off), show a recap card of what\n\
@@ -1311,6 +1327,7 @@ impl Display {
             if self.hdr_peak == 0 { "auto".to_string() } else { self.hdr_peak.to_string() },
             if self.bodies == 0 { "off".to_string() } else { self.bodies.to_string() },
             if self.cloth { "on" } else { "off" },
+            if self.crowd { "on" } else { "off" },
             if self.octavian == sor_machine::octavian::Mode::Play { "play" } else { "skip" },
             if self.octavian_cutscenes { "on" } else { "off" },
             if self.octavian_recap { "on" } else { "off" },
@@ -1624,6 +1641,7 @@ mod tests {
             hdr_peak: 0,
             bodies: 0,
             cloth: true,
+            crowd: true,
             octavian: sor_machine::octavian::Mode::Play,
             octavian_cutscenes: false,
             octavian_recap: true,
