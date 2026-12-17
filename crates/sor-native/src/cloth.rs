@@ -297,6 +297,18 @@ impl Cloth {
         n
     }
 
+    /// Join vertices the mesh splits but that belong together (a seam
+    /// whose two sides are skinned differently, so their animated
+    /// positions differ): `canon[i]` is the vertex `i` is joined to (itself
+    /// for none). Joined vertices are held together with zero-length links.
+    pub fn weld(&mut self, canon: &[u32]) {
+        for (i, &c) in canon.iter().enumerate() {
+            if c as usize != i && (c as usize) < self.pos.len() && i < self.pos.len() {
+                self.constraints.push(Distance { a: c, b: i as u32, rest: 0.0, bend: false });
+            }
+        }
+    }
+
     /// Put the cloth exactly on the animation and stop it.
     pub fn reset(&mut self, targets: &[V3]) {
         self.pos.copy_from_slice(targets);
@@ -474,6 +486,32 @@ pub fn skinned_positions(draw: &ModelDraw, mesh: &ModelMesh) -> Vec<V3> {
     mesh.vertices.iter().map(|v| apply(&crate::reference::skin(draw, v), v.pos)).collect()
 }
 
+/// The inverse of an affine matrix (columns first, as [`Mat4`]); `None`
+/// when it is singular.
+pub fn invert_affine(m: &Mat4) -> Option<Mat4> {
+    let (a, b, c) = ([m[0][0], m[0][1], m[0][2]], [m[1][0], m[1][1], m[1][2]], [m[2][0], m[2][1], m[2][2]]);
+    // Rows of the inverse 3x3 are the cross products of the columns.
+    let r0 = cross(b, c);
+    let r1 = cross(c, a);
+    let r2 = cross(a, b);
+    let det = dot(a, r0);
+    if !det.is_finite() || det.abs() < 1e-12 {
+        return None;
+    }
+    let k = 1.0 / det;
+    let (r0, r1, r2) = (scale(r0, k), scale(r1, k), scale(r2, k));
+    let t = [m[3][0], m[3][1], m[3][2]];
+    let it = [-dot(r0, t), -dot(r1, t), -dot(r2, t)];
+    Some([[r0[0], r1[0], r2[0], 0.0], [r0[1], r1[1], r2[1], 0.0], [r0[2], r1[2], r2[2], 0.0], [it[0], it[1], it[2], 1.0]])
+}
+
+/// Where a vertex must be in its mesh so that the draw's skinning puts it
+/// at `world`: how a simulated position goes back into a mesh the GPU
+/// skins as usual. `None` when the vertex's matrix is singular.
+pub fn unskin(draw: &ModelDraw, v: &crate::items::ModelVertex, world: V3) -> Option<V3> {
+    invert_affine(&crate::reference::skin(draw, v)).map(|inv| apply(&inv, world))
+}
+
 /// Capsules along bones, from the joint matrices of a draw: each entry is
 /// (joint, joint, radius).
 pub fn bone_capsules(joints: &[Mat4], bones: &[(usize, usize, f32)]) -> Vec<Collider> {
@@ -545,6 +583,49 @@ impl ClothSet {
         Some(&entry.0)
     }
 
+    /// Step a cloth whose vertices' freedom the caller worked out (0 =
+    /// follows the animation, up to 1 = fully free). Same lifetime rules as
+    /// [`ClothSet::step`]; `indices` is only asked for when the piece is new
+    /// (or the part's vertex count changed).
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_free(
+        &mut self,
+        part: PartKey,
+        freedom: &[f32],
+        indices: impl FnOnce() -> Vec<u32>,
+        weld: &[u32],
+        targets: &[V3],
+        params: ClothParams,
+        colliders: &[Collider],
+        wind: V3,
+        dt: f32,
+    ) -> Option<&Cloth> {
+        if targets.len() != freedom.len() || targets.is_empty() {
+            return None;
+        }
+        let frame = self.frame;
+        let fresh = self.pieces.get(&part).is_none_or(|(c, _)| c.positions().len() != targets.len());
+        if fresh {
+            let idx = indices();
+            if idx.is_empty() || idx.len() % 3 != 0 || idx.iter().any(|&i| i as usize >= targets.len()) {
+                return None;
+            }
+            let mut cloth = Cloth::new(targets, &idx, freedom, params);
+            cloth.weld(weld);
+            self.pieces.insert(part, (cloth, frame));
+        }
+        let entry = self.pieces.get_mut(&part)?;
+        entry.1 = frame;
+        entry.0.params = params;
+        entry.0.step(&ClothInput { targets, colliders, wind, dt });
+        Some(&entry.0)
+    }
+
+    /// Forget every piece (an area change, the option turned off).
+    pub fn clear(&mut self) {
+        self.pieces.clear();
+    }
+
     pub fn len(&self) -> usize {
         self.pieces.len()
     }
@@ -578,6 +659,18 @@ mod tests {
             .filter(|c| !c.bend && c.rest > 0.0)
             .map(|c| length(sub(cloth.pos[c.a as usize], cloth.pos[c.b as usize])) / c.rest)
             .fold(0.0, f32::max)
+    }
+
+    #[test]
+    fn invert_affine_round_trips() {
+        let m: Mat4 = [[0.0, 2.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.5, 0.0], [3.0, -4.0, 5.0, 1.0]];
+        let inv = invert_affine(&m).unwrap();
+        let p = [1.5, -2.0, 7.0];
+        let back = apply(&inv, apply(&m, p));
+        for k in 0..3 {
+            assert!((back[k] - p[k]).abs() < 1e-5, "{back:?}");
+        }
+        assert!(invert_affine(&[[0.0; 4]; 4]).is_none());
     }
 
     #[test]

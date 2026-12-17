@@ -390,6 +390,9 @@ pub struct Display {
     /// on the ground instead of fading out (0 = off, the game's own fade).
     /// Render side only (`sor_machine::native::bodies`).
     pub bodies: u32,
+    /// Cloth physics (`cloth_physics = on|off`): kilts, tunic hems and
+    /// skirts swing (`sor_machine::native::cloth`). Render side only.
+    pub cloth: bool,
     /// Draw distance and model detail (`draw_distance`), percent of the
     /// game's distances: 100 = original. Scales where models switch to
     /// their simpler far versions and where they and level parts stop being
@@ -646,6 +649,7 @@ impl Display {
             hdr_paper: 200,
             hdr_peak: 0,
             bodies: 0,
+            cloth: true,
             octavian: sor_machine::octavian::Mode::Play,
             octavian_cutscenes: false,
             octavian_recap: true,
@@ -776,6 +780,11 @@ impl Display {
                 "octavianus_cutscenes" => self.octavian_cutscenes = matches!(v.trim().to_ascii_lowercase().as_str(), "on" | "true" | "1" | "yes"),
                 "octavianus_recap" => self.octavian_recap = matches!(v.trim().to_ascii_lowercase().as_str(), "on" | "true" | "1" | "yes"),
                 "octavianus_coins" => self.octavian_coins = matches!(v.trim().to_ascii_lowercase().as_str(), "on" | "true" | "1" | "yes"),
+                "cloth_physics" => match v.trim().to_ascii_lowercase().as_str() {
+                    "on" | "yes" | "true" | "1" => self.cloth = true,
+                    "off" | "no" | "false" | "0" => self.cloth = false,
+                    v => eprintln!("display.ini: cloth_physics {v} is not on or off"),
+                },
                 "persistent_bodies" => {
                     let v = v.trim().to_ascii_lowercase();
                     match v.as_str() {
@@ -1021,6 +1030,10 @@ impl Display {
             self.vignette = 0;
             self.world = Default::default();
         }
+        // Cloth physics (its own lines, so other rows' edits merge).
+        if p == FxPreset::Original {
+            self.cloth = false;
+        }
     }
 
     /// Hands the game-effect switches to the game.
@@ -1147,6 +1160,8 @@ impl Display {
              # persistent bodies: how many dead enemies stay on the ground instead of fading\n\
              # out (off or a number; native renderer only, the game itself is unchanged)\n\
              persistent_bodies = {}\n\
+             # cloth physics: kilts, tunic hems and skirts swing (on/off; native renderer only)\n\
+             cloth_physics = {}\n\
              # Octavianus's stealth missions: play (the original game) or skip\n\
              octavianus_missions = {}\n\
              # skipped missions: still play their cutscenes (on/off), show a recap card of what\n\
@@ -1255,6 +1270,7 @@ impl Display {
             self.hdr_paper,
             if self.hdr_peak == 0 { "auto".to_string() } else { self.hdr_peak.to_string() },
             if self.bodies == 0 { "off".to_string() } else { self.bodies.to_string() },
+            if self.cloth { "on" } else { "off" },
             if self.octavian == sor_machine::octavian::Mode::Play { "play" } else { "skip" },
             if self.octavian_cutscenes { "on" } else { "off" },
             if self.octavian_recap { "on" } else { "off" },
@@ -1562,6 +1578,7 @@ mod tests {
             hdr_paper: 200,
             hdr_peak: 0,
             bodies: 0,
+            cloth: true,
             octavian: sor_machine::octavian::Mode::Play,
             octavian_cutscenes: false,
             octavian_recap: true,

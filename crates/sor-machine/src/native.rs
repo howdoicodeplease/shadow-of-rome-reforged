@@ -18,6 +18,7 @@ use sor_native::{Item, Mode, NativeFrame, Switches};
 use sor_sim::guest::Guest;
 
 pub mod bodies;
+pub mod cloth;
 mod frame;
 mod fx;
 mod hud;
@@ -228,6 +229,8 @@ pub struct Capture {
     trace: bool,
     /// Persistent bodies (`bodies`): kept dead enemies, render side only.
     bodies: bodies::Bodies,
+    /// Cloth physics (`cloth`): simulated kilts and hems, render side only.
+    cloth: cloth::ClothPass,
 }
 
 impl Capture {
@@ -250,6 +253,7 @@ impl Capture {
             post_history: std::collections::VecDeque::new(),
             trace: std::env::var_os("SOR_NATIVE_TRACE").is_some(),
             bodies: bodies::Bodies::default(),
+            cloth: cloth::ClothPass::default(),
         }
     }
 
@@ -398,7 +402,10 @@ impl Capture {
         let Some(a) = self.active.take() else { return };
         for (k, m) in uploads {
             match m {
-                Mesh::Model(m) => self.items.uploads.push((k, m)),
+                Mesh::Model(m) => {
+                    self.cloth.note_mesh(k, &m);
+                    self.items.uploads.push((k, m))
+                }
                 Mesh::Stage(m) => self.items.stage_uploads.push((k, m)),
             }
         }
@@ -434,6 +441,8 @@ impl Capture {
     /// [`Capture::take_frame`].
     pub fn keep_bodies(&mut self, ram: &crate::mem::Ram) {
         if self.switches.any() {
+            // Cloth first, so kept bodies keep their simulated clothes.
+            self.cloth.apply(&mut self.items, ram);
             self.bodies.apply(&mut self.items, ram);
         }
     }

@@ -251,6 +251,7 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
     let dir = std::env::current_dir().unwrap_or_default();
     let mut display = Display::load(&dir);
     sor_machine::native::bodies::set_cap(display.bodies);
+    sor_machine::native::cloth::set_enabled(display.cloth);
     display.apply_world();
     // Language and refresh mode come from display.ini unless given on the
     // command line.
