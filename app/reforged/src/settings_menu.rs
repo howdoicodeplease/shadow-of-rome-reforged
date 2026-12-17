@@ -143,7 +143,7 @@ enum Item {
     Skip,
     Language,
     Hz,
-    /// Experimental delta time (`Display::delta_time`).
+    /// Delta time (`Display::delta_time`).
     Delta,
     /// What draws the game, the graphics API and the debug tools, from the
     /// next start (`Display::startup`, see `crate::startup`).
@@ -739,8 +739,8 @@ impl SettingsMenu {
             }
             Item::Delta => {
                 d.delta_time = !d.delta_time;
-                if d.delta_time {
-                    self.say("Experimental: hit windows and other frame timers lag when it engages.");
+                if !d.delta_time {
+                    self.say("Below 60 fps the game now slows down instead of keeping its speed.");
                 }
             }
             Item::Sensitivity => {
@@ -2128,7 +2128,7 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::Skip => "Skip cutscenes".into(),
         Item::Language => "Language".into(),
         Item::Hz => "Game speed (PAL/NTSC)".into(),
-        Item::Delta => "Delta time (experimental)".into(),
+        Item::Delta => "Delta time".into(),
         Item::GfxRenderer => "Renderer".into(),
         Item::GfxApi => "Graphics API".into(),
         Item::DebugTools => "Debug tools".into(),
@@ -2304,7 +2304,7 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::Parallax => "Gives floors and walls real depth: sand, stone and brick show relief that shifts with the camera (parallax occlusion mapping). Uses a texture pack's height maps, or reads them from the textures. Native renderer only; the Original effects preset turns it off.".into(),
         Item::RayTracingStyle => "Faithful keeps the game's own lighting look: only characters cast shadows and nothing gets darker than the original. Full lets levels and props cast shadows too, removes that floor and doubles the bounce light: more real, less like the original, and it can get dark indoors. Only matters with Ray tracing on.".into(),
         Item::RayTracing => "Ray-traced lighting on characters and levels, drawn over the game's own light. Shadows: characters cast real shadows. Medium adds ambient occlusion. High adds bounce light, reflections and PBR highlights. Ultra traces at full resolution. Needs a GPU with ray tracing; the game itself is unchanged.".into(),
-        Item::Inbetween => "Draws frames between the game's 60 a second: characters, level and camera are moved to the moment shown, the HUD stays as the game drew it. The game itself always runs at 60, exactly as before.".into(),
+        Item::Inbetween => "Adds frames between the game's 60 a second, on top of the game's own: characters, level and camera are moved to the moment shown, the HUD stays as the game drew it. The frame rate goes above 60 as far as your GPU allows (Frame rate cap limits it). The game itself always runs at 60, exactly as before.".into(),
         Item::VSync => "Off shows each frame at once (lowest delay, may tear). On waits for the screen. Fast never tears and never waits: the newest frame is shown at each refresh.".into(),
         Item::FpsGraph => "A graph of the last 240 frame times, with lines at 60 and 30 fps. Spikes are stutters.".into(),
         Item::Sensitivity => "How fast the mouse turns the camera (click in the game to use the mouse).".into(),
@@ -2329,7 +2329,7 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::Skip => "Every scene: hold Start or Esc to skip any cutscene. Original: only where the game allows.".into(),
         Item::Language => "The game's text and speech language, from the next start.".into(),
         Item::Hz => "The game's own speed, not your screen's refresh rate: 60 Hz is the smooth mode, 50 Hz the original European speed. From the next start. Frames shown a second follow Frame rate cap, VSync and In-between frames.".into(),
-        Item::Delta => "Below about 48 fps the game keeps its speed by stretching animation and movement. Frame timers (hit windows, AI, fades) do not stretch, so timing drifts. Off plays exactly as the original.".into(),
+        Item::Delta => "Below 60 fps the game keeps its real speed: it runs every 60 Hz step it owes, so gravity, timers, AI and the camera all behave exactly as at 60. Off: the game slows down instead, as on the PS2. Above 60 fps, see In-between frames.".into(),
         Item::GfxRenderer => "Native: the new PC renderer draws characters, levels, effects, HUD and movies. PS2 path: everything through the PS2 graphics translation. From the next start.".into(),
         Item::GfxApi => "Automatic lets the system choose. Vulkan and DirectX 12 share one device with the native renderer's own backends. From the next start.".into(),
         Item::DebugTools => "F2 debug panel (level select, draw inspector, views, cheats), F3 pause, F4 step a frame, F10 views, F12 draw list. From the next start.".into(),

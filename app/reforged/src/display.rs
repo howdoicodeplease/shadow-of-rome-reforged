@@ -357,10 +357,11 @@ pub struct Display {
     /// The game's 60 Hz mode (false: 50 Hz), from the next start
     /// (`--50hz` overrides it).
     pub sixty_hz: bool,
-    /// Experimental delta time: when the PC draws fewer than ~48 frames a
-    /// second, one game tick stands for the time owed (animation and the
-    /// movement it carries keep real speed; frame timers do not). Off by
-    /// default: the game then runs exactly as the original.
+    /// Delta time: when a frame comes late, the game runs every whole
+    /// 60 Hz tick it owes (up to 4 a frame), so it keeps its real speed
+    /// with everything exactly as at 60 fps. Off: at most one tick a
+    /// frame (the game slows down below 60, as the PS2 did). On by default.
+    /// (Before Dec 17 2026 "on" stretched only animation steps.)
     pub delta_time: bool,
     /// How each of the game's full-screen effects is drawn, in
     /// `Effect::ALL` order (all off by default; was all on: the
@@ -533,7 +534,7 @@ impl Display {
             hd_movies: true,
             language: Language::English,
             sixty_hz: true,
-            delta_time: false,
+            delta_time: true,
             effects: Default::default(),
             effect_strength: [1.0; Effect::ALL.len()],
             game_fx: [false; GAME_FX.len()],
@@ -824,8 +825,8 @@ impl Display {
              language = {}\n\
              # the game's own speed (NTSC 60 or PAL 50), not the screen's refresh rate (from the next start)\n\
              refresh = {}\n\
-             # experimental delta time: on keeps the game's speed below ~48 fps by stretching\n\
-             # animation steps (frame timers such as hit windows then lag); off = original timing\n\
+             # delta time: on keeps the game's real speed below 60 fps by running every 60 Hz\n\
+             # game step owed (up to 4 a frame, all values exactly as at 60); off = slows down like the PS2\n\
              delta_time = {}\n\
              # what draws the game: native (the new PC renderer) or ps2 (the PS2 graphics translation)\n\
              renderer = {}\n\

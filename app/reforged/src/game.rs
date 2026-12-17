@@ -88,14 +88,14 @@ struct Gpu {
     rt: RenderThread,
     /// The renderer's settings as last read back (picture placement).
     settings: Settings,
-    /// Finished pictures from the render thread; `true` = held (drawn but
-    /// not presented: in-between frames will show it, see `inbetween`).
+    /// Finished pictures from the render thread; `true` = kept for
+    /// in-between frames (see `inbetween`).
     pictures: Receiver<(Option<wgpu::Texture>, bool)>,
     picture_tx: Sender<(Option<wgpu::Texture>, bool)>,
     /// In-between pictures from the render thread, tagged with the count
     /// of game pictures they were drawn after (stale ones are dropped).
-    replays: Receiver<(u64, Option<std::time::Duration>, Option<wgpu::Texture>)>,
-    replay_tx: Sender<(u64, Option<std::time::Duration>, Option<wgpu::Texture>)>,
+    replays: Receiver<(u64, std::time::Duration, Option<wgpu::Texture>)>,
+    replay_tx: Sender<(u64, std::time::Duration, Option<wgpu::Texture>)>,
     blit: Blit,
     /// The performance overlay and frame-time graph (F7).
     perf: crate::perf_overlay::PerfOverlay,
@@ -177,9 +177,6 @@ struct Game {
     screen_fx: sor_machine::screen_fx::Handle,
     /// Display mode and shape, from `display.ini`.
     display: Display,
-    /// Experimental delta time (`display.ini` `delta_time`): the scale the
-    /// next tick's animation step is multiplied by.
-    delta: sor_machine::delta::Scale,
     /// The PC settings menu (F1); the game waits while it is open.
     settings: SettingsMenu,
     /// The difficulty select with the PC levels.
@@ -275,7 +272,6 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
     let cull = sor_machine::wide_cull::Handle::new();
     let screen_fx = sor_machine::screen_fx::Handle::new();
     display.apply_game_fx(&screen_fx);
-    let delta = sor_machine::delta::Scale::default();
     let diff = crate::difficulty::DiffMenu::new(&display.difficulty);
     diff.handle.lock().unwrap_or_else(|e| e.into_inner()).overlay = true;
     let browser = crate::save_browser::SaveBrowser::new(args.save_dir.clone());
@@ -284,7 +280,6 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         sor_machine::difficulty::install(m, diff.handle.clone());
         sor_machine::wide_cull::install(m, cull.clone());
         sor_machine::screen_fx::install(m, screen_fx.clone());
-        sor_machine::delta::install(m, delta.clone());
         mods.install(m);
     }
     // Controller haptics: a read-only view of the game's vibration calls.
@@ -338,7 +333,6 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         cull,
         screen_fx,
         display,
-        delta,
         settings: SettingsMenu::new(),
         diff,
         diff_shown: false,
@@ -1098,7 +1092,7 @@ impl Game {
                 // memory copy is dropped there.
                 let tx = gpu.picture_tx.clone();
                 let timer = gpu.gpu_timer.clone();
-                let keep = self.display.inbetween && self.inbetween.hold(Instant::now());
+                let keep = self.display.inbetween;
                 let queue = gpu.rt.pending_counter();
                 self.timing.time(Part::Present, || {
                     gpu.rt.run(move |r| {
@@ -1111,19 +1105,16 @@ impl Game {
                         }
                         r.execute(&fr.commands, &fr.mem);
                         if keep {
-                            // Kept for the in-between frames, which also
-                            // show it (at alpha 1, see `inbetween`).
+                            // Shown at once as without in-between frames,
+                            // and kept: until the next game frame the
+                            // render thread draws it again between this
+                            // picture and the next (see `inbetween`).
                             r.keep_frame(fr.commands, *fr.mem, fr.priv_regs);
-                            // Held for the in-between frames only when the
-                            // render thread keeps up (nothing waits behind
-                            // this job): when it is behind, the frame is
-                            // shown at once as without them.
+                            // No in-between frames while the render thread
+                            // is behind (a job waits behind this one).
                             let behind = queue.load(std::sync::atomic::Ordering::Acquire) > 1;
-                            if r.can_replay() && !behind {
-                                let _ = tx.send((None, true));
-                            } else {
-                                let _ = tx.send((r.present_kept(), false));
-                            }
+                            let replayable = r.can_replay() && !behind;
+                            let _ = tx.send((r.present_kept(), replayable));
                         } else {
                             let _ = tx.send((r.present(&fr.priv_regs, &fr.mem), false));
                         }
@@ -1409,12 +1400,10 @@ impl Game {
     /// Takes the game's finished pictures from the render thread.
     fn take_pictures(&mut self) {
         let Some(gpu) = self.gpu.as_mut() else { return };
-        while let Ok((p, held)) = gpu.pictures.try_recv() {
-            if held {
-                self.inbetween.real(Instant::now(), true);
-            } else if p.is_some() {
+        while let Ok((p, replayable)) = gpu.pictures.try_recv() {
+            if p.is_some() {
                 self.picture = p;
-                self.inbetween.real(Instant::now(), false);
+                self.inbetween.real(Instant::now(), replayable);
                 self.timing.shown();
             }
         }
@@ -1424,8 +1413,8 @@ impl Game {
     /// the render thread is idle (see `crate::inbetween`).
     fn inbetween_frames(&mut self, now: Instant) {
         let Some(gpu) = self.gpu.as_mut() else { return };
-        while let Ok((gen, replay, p)) = gpu.replays.try_recv() {
-            if self.inbetween.done(gen, replay, now) {
+        while let Ok((gen, took, p)) = gpu.replays.try_recv() {
+            if self.inbetween.done(gen, took, now) {
                 if let Some(p) = p {
                     self.picture = Some(p);
                     self.timing.shown();
@@ -1434,16 +1423,13 @@ impl Game {
         }
         let on = self.display.inbetween && !self.settings.open && self.boot.state == RunState::Running;
         let tx = gpu.replay_tx.clone();
-        match self.inbetween.want(on, gpu.rt.pending() == 0, now) {
-            Some(crate::inbetween::Want::Replay(gen, alpha)) => gpu.rt.run(move |r| {
+        let gap = crate::inbetween::cap_gap(self.display.fps_cap);
+        if let Some(crate::inbetween::Want::Replay(gen, alpha)) = self.inbetween.want(on, gpu.rt.pending() == 0, gap, now) {
+            gpu.rt.run(move |r| {
                 let t = Instant::now();
                 let p = r.replay(alpha);
-                let _ = tx.send((gen, Some(t.elapsed()), p));
-            }),
-            Some(crate::inbetween::Want::Present(gen)) => gpu.rt.run(move |r| {
-                let _ = tx.send((gen, None, r.present_kept()));
-            }),
-            None => {}
+                let _ = tx.send((gen, t.elapsed(), p));
+            });
         }
     }
 
@@ -1455,15 +1441,16 @@ impl Game {
             self.last = now;
             self.settings_pad();
         } else {
-            let step = if self.display.delta_time {
-                self.clock.advance_delta(now - self.last, sor_machine::delta::MAX_SCALE)
-            } else {
-                self.clock.advance(now - self.last)
-            };
+            let mut step = self.clock.advance(now - self.last);
             self.last = now;
-            // 1.0 (the original step) unless delta time is on and this
-            // frame came late.
-            self.delta.set(step.scale);
+            // Delta time (`display.ini` `delta_time`, on by default): a
+            // frame that came late runs every whole 60 Hz tick it owes (up
+            // to 4), so everything in the game (gravity, timers, AI, the
+            // camera) keeps its real speed, exactly as at 60 fps. Off: at
+            // most one tick a frame, the game slows down as on the PS2.
+            if !self.display.delta_time {
+                step.ticks = step.ticks.min(1);
+            }
             for _ in 0..self.debug.ticks(step.ticks) {
                 self.tick();
             }

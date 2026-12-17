@@ -76,15 +76,29 @@ pub(crate) struct ReplayState {
     /// each replay starts from these (the game's own feedback passes read
     /// last frame's buffers, so drawing a frame twice is not the same as
     /// once).
-    before: HashMap<u32, wgpu::Texture>,
-    /// The same for every depth buffer (draws test against last run's).
-    before_depth: HashMap<u32, wgpu::Texture>,
-    /// The targets' bookkeeping before the frame: (wrote16, unclamped,
-    /// dirty) per target, the low-resolution marks, and fresh depths.
-    /// Targets and depth buffers the frame makes are dropped again.
-    before_flags: HashMap<u32, (bool, bool, [u32; 4])>,
-    before_lowres: HashMap<u32, (u8, [u32; 4])>,
-    before_fresh: Vec<u32>,
+    before: Saved,
+    /// The same targets as the real frame left them: put back after each
+    /// replay, so the next real frame reads what it would have without
+    /// in-between frames (flare occlusion, glow feedback, afterimages read
+    /// last frame's buffers; an in-between picture left there showed as
+    /// stray flare ghosts once real frames were shown, Dec 17 2026).
+    after: Saved,
+    /// The targets (keys) the kept frame draws into.
+    keys: Vec<u32>,
+}
+
+/// Copies of targets and depth buffers with their bookkeeping.
+#[derive(Default)]
+pub(crate) struct Saved {
+    targets: HashMap<u32, wgpu::Texture>,
+    /// Every depth buffer (draws test against last run's).
+    depths: HashMap<u32, wgpu::Texture>,
+    /// (wrote16, unclamped, dirty) per target, the low-resolution marks,
+    /// and fresh depths. Targets and depth buffers made since are dropped
+    /// when these are put back.
+    flags: HashMap<u32, (bool, bool, [u32; 4])>,
+    lowres: HashMap<u32, (u8, [u32; 4])>,
+    fresh: Vec<u32>,
 }
 
 impl Renderer {
@@ -114,55 +128,78 @@ impl Renderer {
             .collect();
         keys.sort_unstable();
         keys.dedup();
-        self.replay.before_flags = self.targets.iter().map(|(&k, t)| (k, (t.wrote16, t.unclamped, t.dirty))).collect();
-        self.replay.before_lowres = self.lowres.clone();
-        self.replay.before_fresh = self.fresh_depth.clone();
-        let mut old = std::mem::take(&mut self.replay.before);
+        let old = std::mem::take(&mut self.replay.before);
+        self.replay.before = self.save_state(&keys, old);
+        self.replay.keys = keys;
+    }
+
+    /// Copies the targets `keys` and every depth buffer aside, reusing the
+    /// textures of `old` where they fit.
+    fn save_state(&mut self, keys: &[u32], mut old: Saved) -> Saved {
+        let mut out = Saved {
+            flags: self.targets.iter().map(|(&k, t)| (k, (t.wrote16, t.unclamped, t.dirty))).collect(),
+            lowres: self.lowres.clone(),
+            fresh: self.fresh_depth.clone(),
+            ..Default::default()
+        };
         let mut enc = self.device.create_command_encoder(&Default::default());
         for k in keys {
-            let Some(t) = self.targets.get(&k) else { continue };
-            let saved = match old.remove(&k) {
+            let Some(t) = self.targets.get(k) else { continue };
+            let saved = match old.targets.remove(k) {
                 Some(s) if same(&s, &t.tex) => s,
                 _ => copy_like(&self.device, &t.tex),
             };
             enc.copy_texture_to_texture(t.tex.as_image_copy(), saved.as_image_copy(), t.tex.size());
-            self.replay.before.insert(k, saved);
+            out.targets.insert(*k, saved);
         }
-        let mut old = std::mem::take(&mut self.replay.before_depth);
         for (&k, d) in &self.depths {
-            let saved = match old.remove(&k) {
+            let saved = match old.depths.remove(&k) {
                 Some(s) if same(&s, &d._tex) => s,
                 _ => copy_like(&self.device, &d._tex),
             };
             enc.copy_texture_to_texture(d._tex.as_image_copy(), saved.as_image_copy(), d._tex.size());
-            self.replay.before_depth.insert(k, saved);
+            out.depths.insert(k, saved);
         }
         self.queue.submit([enc.finish()]);
+        out
     }
 
     /// Puts the targets back as `before_frame` found them.
     fn restore_before(&mut self) {
-        let flags = &self.replay.before_flags;
+        let saved = std::mem::take(&mut self.replay.before);
+        self.restore_state(&saved);
+        self.replay.before = saved;
+    }
+
+    /// Puts the targets back as the real frame left them.
+    fn restore_after(&mut self) {
+        let saved = std::mem::take(&mut self.replay.after);
+        self.restore_state(&saved);
+        self.replay.after = saved;
+    }
+
+    fn restore_state(&mut self, saved: &Saved) {
+        let flags = &saved.flags;
         self.targets.retain(|k, _| flags.contains_key(k));
         for (k, t) in self.targets.iter_mut() {
             (t.wrote16, t.unclamped, t.dirty) = flags[k];
         }
-        let depths = &self.replay.before_depth;
+        let depths = &saved.depths;
         self.depths.retain(|k, _| depths.contains_key(k));
-        self.lowres = self.replay.before_lowres.clone();
-        self.fresh_depth = self.replay.before_fresh.clone();
+        self.lowres = saved.lowres.clone();
+        self.fresh_depth = saved.fresh.clone();
         let mut enc = self.device.create_command_encoder(&Default::default());
-        for (k, saved) in &self.replay.before {
-            if let Some(t) = self.targets.get(k) {
-                if same(saved, &t.tex) {
-                    enc.copy_texture_to_texture(saved.as_image_copy(), t.tex.as_image_copy(), saved.size());
+        for (k, t) in &saved.targets {
+            if let Some(cur) = self.targets.get(k) {
+                if same(t, &cur.tex) {
+                    enc.copy_texture_to_texture(t.as_image_copy(), cur.tex.as_image_copy(), t.size());
                 }
             }
         }
-        for (k, saved) in &self.replay.before_depth {
+        for (k, t) in &saved.depths {
             if let Some(d) = self.depths.get(k) {
-                if same(saved, &d._tex) {
-                    enc.copy_texture_to_texture(saved.as_image_copy(), d._tex.as_image_copy(), saved.size());
+                if same(t, &d._tex) {
+                    enc.copy_texture_to_texture(t.as_image_copy(), d._tex.as_image_copy(), t.size());
                 }
             }
         }
@@ -204,6 +241,12 @@ impl Renderer {
                     eprintln!("  {i}: draw fbp {:#x} kind {:?} n{} tme {} copy_source {:?}", d.state.frame.fbp(), d.kind, d.vertices.len(), d.state.tme, crate::ui_layer::copy_source(d));
                 }
             }
+        }
+        if copy.is_some() {
+            // The real frame's result, put back after each replay.
+            let keys = self.replay.keys.clone();
+            let old = std::mem::take(&mut self.replay.after);
+            self.replay.after = self.save_state(&keys, old);
         }
         self.replay.kept = Some(Kept { cmds, mem, regs, expanded, copy });
     }
@@ -257,6 +300,8 @@ impl Renderer {
             self.restore_target(k, &t);
             self.replay.saved = Some(t);
         }
+        // Every target and depth buffer as the real frame left them.
+        self.restore_after();
         self.replay.alpha = None;
         self.replay.skip = None;
         self.ui.displayed = displayed;
