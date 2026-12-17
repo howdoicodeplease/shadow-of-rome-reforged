@@ -154,6 +154,8 @@ enum Item {
     DrawDistance,
     /// Shadow quality (`Display::shadows`).
     Shadows,
+    /// Upscaled texture set (`Display::textures`).
+    Textures,
     /// Blood pools kept on the ground (`Display::blood_pools`).
     BloodPools,
     /// In-between frames on / off (`Display::inbetween`).
@@ -244,6 +246,10 @@ fn items(tab: usize) -> Vec<Item> {
     match tab {
         0 => {
             let mut v = vec![Header("Screen"), Mode, Resolution, Aspect, HudArea, Shape2d, Fov, Cutscenes, Menus, Text, HudRenderer, TextureSource, Fps, FpsGraph, FpsCap, VSync, Inbetween, Header("Ray tracing"), RayTracing, RayTracingStyle, PathTracing, RayReconstruction, Parallax, Materials, EyeGloss, Sweat, HdModels, Header("Anti-aliasing"), AntiAliasing, Upscaling, Header("Light and colour"), ToneMapping, AutoExposure, Fog, Hdr, HdrBrightness, Header("World"), DrawDistance, Shadows, Bodies, BloodPools];
+            // Upscaled texture set, first in World (its own line, so other rows' edits merge).
+            if let Some(i) = v.iter().position(|x| matches!(x, DrawDistance)) {
+                v.insert(i, Textures);
+            }
             v.push(Header("Effects"));
             v.push(FxPreset);
             for i in 0..sor_render::effects::Effect::ALL.len() {
@@ -784,6 +790,10 @@ impl SettingsMenu {
                 use crate::display::DRAW_DISTANCES as C;
                 let i = C.iter().position(|&n| n == d.draw_distance).unwrap_or(0);
                 d.draw_distance = C[cycle(i, C.len())];
+                d.apply_world();
+            }
+            Item::Textures => {
+                d.textures = cycle(d.textures.min(2) as usize, sor_mod::texpack::SET_NAMES.len()) as u8;
                 d.apply_world();
             }
             Item::Shadows => {
@@ -2240,6 +2250,7 @@ fn save(item: Item, ctx: &mut Ctx) {
         | Item::OctCoins
         | Item::DrawDistance
         | Item::Shadows
+        | Item::Textures
         | Item::BloodPools
         | Item::Language
         | Item::Hz
@@ -2311,6 +2322,7 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::Bodies => "Persistent bodies".into(),
         Item::DrawDistance => "Draw distance".into(),
         Item::Shadows => "Shadows".into(),
+        Item::Textures => "Textures".into(),
         Item::BloodPools => "Blood on the ground".into(),
         Item::AudioDevice => "Output device".into(),
         Item::PadSpeaker => "Arena crowd".into(),
@@ -2463,6 +2475,7 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         Item::Bodies => if d.bodies == 0 { "Off".into() } else { format!("Keep {}", d.bodies) },
         Item::DrawDistance => if d.draw_distance == 100 { "Original".into() } else { crate::display::draw_distance_name(d.draw_distance) },
         Item::Shadows => ["Original", "Sharp", "Detailed"][d.shadows.min(2) as usize].into(),
+        Item::Textures => ["Original", "Enhanced", "Remastered"][d.textures.min(2) as usize].into(),
         Item::InvertY => on_off(c.invert_y),
         Item::LockMode => if c.lockon_toggle { "Toggle" } else { "Hold" }.into(),
         Item::CrouchMode => if c.crouch_toggle { "Toggle" } else { "Hold" }.into(),
@@ -2544,6 +2557,7 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::Upscaling => "With DLSS or FSR: the resolution the 3D is drawn at before it is upscaled to your screen. Lower is faster; Native draws at full resolution (DLSS: DLAA, the sharpest). Menus always use your screen's resolution.".into(),
         Item::BloodPools => "How many pools of blood stay on floors and walls before the oldest fades. The PS2 game keeps 64. Only the picture changes, but fades come later, so later random rolls differ from the original. Original keeps the game exactly as it was.".into(),
         Item::DrawDistance => "Keeps characters and objects in full detail further away, and draws models and level parts that the game would drop in the distance. 2x doubles every distance. Only the picture changes: the game, its AI and saves run exactly as before. Original uses the PS2's distances; the Original effects preset sets it back.".into(),
+        Item::Textures => "Remastered draws every texture 4x sharper, upscaled on your PC by a model trained on game textures (Enhance.bat, option 3). Enhanced is the first upscale (Real-ESRGAN). Textures the chosen set lacks fall back to the next one. Original is the game's own; the Original effects preset sets it back.".into(),
         Item::Shadows => "Sharp draws character shadows with clean edges at your screen resolution instead of the blurry PS2 edge. Detailed also casts them from the full character models instead of the simple shadow shapes. Native renderer only; Original is the game's look, and the Original effects preset sets it back.".into(),
         Item::Bodies => "Defeated enemies stay on the ground instead of fading away, up to this many (oldest go first; cleared when you leave the area). Only the picture changes: the game still removes them, so spawns, AI and saves are exactly as before. Native renderer only; held weapons stay with the body, blood and dropped weapons are not kept yet.".into(),
         Item::ToneMapping => "A film-like response to light on the 3D: bright skies, fire and sun roll off smoothly instead of clipping to flat white, and colours keep their hue in highlights. Filmic (AgX) is soft and natural; ACES has more contrast and punch. Midtones keep the game's brightness; the HUD and text are left alone. Off shows the picture exactly as before. Needs the Vulkan or Direct3D 12 renderer.".into(),
