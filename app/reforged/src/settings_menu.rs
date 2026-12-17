@@ -166,6 +166,8 @@ enum Item {
     Shadows,
     /// Upscaled texture set (`Display::textures`).
     Textures,
+    /// Physical sky (`Display::sky`).
+    Sky,
     /// Blood pools kept on the ground (`Display::blood_pools`).
     BloodPools,
     /// Sand footprints on / off (`Display::world.footprints`).
@@ -271,6 +273,10 @@ fn items(tab: usize) -> Vec<Item> {
             // Upscaled texture set, first in World (its own line, so other rows' edits merge).
             if let Some(i) = v.iter().position(|x| matches!(x, DrawDistance)) {
                 v.insert(i, Textures);
+            }
+            // Physical sky, after the fog row.
+            if let Some(i) = v.iter().position(|x| matches!(x, Fog)) {
+                v.insert(i + 1, Sky);
             }
             v.push(Header("Effects"));
             v.push(FxPreset);
@@ -914,6 +920,10 @@ impl SettingsMenu {
             }
             Item::AutoExposure => {
                 d.auto_exposure = !d.auto_exposure;
+                fx.rt = true;
+            }
+            Item::Sky => {
+                d.sky = cycle(d.sky.min(2) as usize, sor_render::SKY_MODES.len()) as u8;
                 fx.rt = true;
             }
             Item::Fog => {
@@ -2351,6 +2361,7 @@ fn save(item: Item, ctx: &mut Ctx) {
         | Item::DrawDistance
         | Item::Shadows
         | Item::Textures
+        | Item::Sky
         | Item::BloodPools
         | Item::Language
         | Item::Hz
@@ -2435,6 +2446,7 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::DrawDistance => "Draw distance".into(),
         Item::Shadows => "Shadows".into(),
         Item::Textures => "Textures".into(),
+        Item::Sky => "Sky".into(),
         Item::BloodPools => "Blood on the ground".into(),
         Item::AudioDevice => "Output device".into(),
         Item::PadSpeaker => "Arena crowd".into(),
@@ -2599,6 +2611,7 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         Item::DrawDistance => if d.draw_distance == 100 { "Original".into() } else { crate::display::draw_distance_name(d.draw_distance) },
         Item::Shadows => ["Original", "Sharp", "Detailed"][d.shadows.min(2) as usize].into(),
         Item::Textures => ["Original", "Enhanced", "Remastered"][d.textures.min(2) as usize].into(),
+        Item::Sky => ["Original", "Physical", "Blend"][d.sky.min(2) as usize].into(),
         Item::InvertY => on_off(c.invert_y),
         Item::LockMode => if c.lockon_toggle { "Toggle" } else { "Hold" }.into(),
         Item::CrouchMode => if c.crouch_toggle { "Toggle" } else { "Hold" }.into(),
@@ -2681,6 +2694,7 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::Upscaling => "With DLSS or FSR: the resolution the 3D is drawn at before it is upscaled to your screen. Lower is faster; Native draws at full resolution (DLSS: DLAA, the sharpest). Menus always use your screen's resolution.".into(),
         Item::BloodPools => "How many pools of blood stay on floors and walls before the oldest fades. The PS2 game keeps 64. Only the picture changes, but fades come later, so later random rolls differ from the original. Original keeps the game exactly as it was.".into(),
         Item::DrawDistance => "Keeps characters and objects in full detail further away, and draws models and level parts that the game would drop in the distance. 2x doubles every distance. Only the picture changes: the game, its AI and saves run exactly as before. Original uses the PS2's distances; the Original effects preset sets it back.".into(),
+        Item::Sky => "Physical redraws the sky as real air would light it: blue overhead, pale at the horizon, warm near a low sun, with a sun disk and slowly drifting clouds. Blend keeps the game's painted clouds over the new sky. Both are matched to each stage's own sky brightness, so dusk and night stay dark. Original is the game's sky; the Original effects preset sets it back. Needs the Vulkan or Direct3D 12 renderer.".into(),
         Item::Textures => "Remastered draws every texture 4x sharper, upscaled on your PC by a model trained on game textures (Enhance.bat, option 3). Enhanced is the first upscale (Real-ESRGAN). Textures the chosen set lacks fall back to the next one. Original is the game's own; the Original effects preset sets it back.".into(),
         Item::Shadows => "Sharp draws character shadows with clean edges at your screen resolution instead of the blurry PS2 edge. Detailed also casts them from the full character models instead of the simple shadow shapes. Native renderer only; Original is the game's look, and the Original effects preset sets it back.".into(),
         Item::Cloth => "Kilts, tunic hems, skirts and robes swing and sway with the character's movement and a light breeze instead of moving stiffly with the hips. Only the picture changes: the game's animation, hits and saves are exactly as before. Native renderer only. Off draws them exactly as the game does; the Original effects preset turns it off.".into(),

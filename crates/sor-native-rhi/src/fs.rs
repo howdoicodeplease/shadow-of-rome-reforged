@@ -18,6 +18,9 @@ pub const LENS_WGSL: &str = include_str!("../../sor-render/src/lens.wgsl");
 pub const GROUND_WGSL: &str = include_str!("../../sor-render/src/ground.wgsl");
 /// Volumetric light and cloud shadows (`sor-render` `volume.rs`).
 pub const VOLUME_WGSL: &str = include_str!("../../sor-render/src/volume.wgsl");
+/// Physical sky and clouds (`sor-render` `sky.rs`), after the shared
+/// cloud layer.
+pub const SKY_WGSL: &str = concat!(include_str!("../../sor-render/src/clouds_common.wgsl"), include_str!("../../sor-render/src/sky.wgsl"));
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FsShader {
@@ -29,6 +32,7 @@ pub enum FsShader {
     Lens,
     Ground,
     Volume,
+    Sky,
 }
 
 impl FsShader {
@@ -42,6 +46,7 @@ impl FsShader {
             FsShader::Lens => LENS_WGSL,
             FsShader::Ground => GROUND_WGSL,
             FsShader::Volume => VOLUME_WGSL,
+            FsShader::Sky => SKY_WGSL,
         }
     }
 }

@@ -102,6 +102,7 @@ fn sha256_file(p: &Path) -> Result<String, String> {
 fn download(url: &str, to: &Path) -> Result<(), String> {
     let status = if cfg!(windows) {
         Command::new("powershell")
+            .env_remove("PSModulePath")
             .args([
                 "-NoProfile",
                 "-Command",
@@ -124,6 +125,9 @@ fn unpack(archive: &Path, dir: &Path) -> Result<(), String> {
     let name = archive.to_string_lossy().to_string();
     let status = if cfg!(windows) {
         Command::new("powershell")
+            // Started from PowerShell 7, the inherited module path makes
+            // Windows PowerShell load 7's Archive module, which fails.
+            .env_remove("PSModulePath")
             .args([
                 "-NoProfile",
                 "-Command",

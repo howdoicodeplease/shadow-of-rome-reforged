@@ -48,6 +48,8 @@ mod ui_layer;
 mod taa;
 mod upscale;
 mod photo;
+mod sky;
+pub use sky::{CloudParams, SkyLight, SKY_MODES};
 pub use photo::{HdrDisplay, HdrOut, FOG_LEVELS, HDR_MODES, LENS_LEVELS, MOTION_BLUR, TONE_MAPPING};
 mod ground;
 pub use ground::{puddle_at, wetness_at, WorldFx, WET_LEVELS};
@@ -770,6 +772,8 @@ pub struct Renderer {
     tonemap: photo::Tonemap,
     /// Height fog and light shafts (`photo`).
     atmos: photo::Atmos,
+    /// Physical sky and clouds (`sky.rs`).
+    sky: sky::Sky,
     /// Footprints, dust, wet surfaces (`ground`).
     ground: ground::Ground,
     /// Volumetric light and cloud shadows (`volume`).
@@ -1087,6 +1091,7 @@ impl Renderer {
             ui_native_last: true,
             tonemap: Default::default(),
             atmos: Default::default(),
+            sky: Default::default(),
             ground: Default::default(),
             volume: Default::default(),
             post,
@@ -1722,6 +1727,7 @@ impl Renderer {
                     self.draw_native(&mut enc, &mut b, *frame, *anchor, ctx, mem);
                     if rt_points.binary_search(&i).is_ok() {
                         self.rt_run(&mut enc, &mut b);
+                        self.sky_run(&mut enc, &mut b);
                         self.world_fx_run(&mut enc, &mut b);
                         self.atmos_run(&mut enc, &mut b);
                     }

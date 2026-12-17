@@ -488,6 +488,7 @@ impl Game {
         renderer.set_skin_detail(self.display.eye_gloss, crate::display::sweat_amount(self.display.sweat));
         renderer.set_world_fx(self.display.world);
         renderer.set_fog(self.display.fog);
+        renderer.set_sky(self.display.sky);
         renderer.set_motion_blur(self.display.motion_blur);
         renderer.set_lens(self.display.lens_glare, self.display.chromatic, self.display.vignette);
         if let Some(vk) = vk {
@@ -1320,10 +1321,12 @@ impl Game {
                 let skin = (self.display.eye_gloss, crate::display::sweat_amount(self.display.sweat));
                 let world = self.display.world;
                 let (tone, auto_ev, fog) = (self.display.tone_mapping, self.display.auto_exposure, self.display.fog);
+                let sky = self.display.sky;
                 let (mblur, lens) = (self.display.motion_blur, (self.display.lens_glare, self.display.chromatic, self.display.vignette));
                 gpu.set(move |r| {
                     r.set_tone_mapping(tone, auto_ev);
                     r.set_fog(fog);
+                    r.set_sky(sky);
                     r.set_motion_blur(mblur);
                     r.set_lens(lens.0, lens.1, lens.2);
                     r.set_ray_tracing_style(rt_full);

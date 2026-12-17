@@ -677,7 +677,8 @@ impl Renderer {
     /// characters their lights.
     pub(crate) fn photo_note(&mut self, key: u32, zkey: u32, camera: Option<&Camera>, lights: Option<&ModelLights>) {
         self.tonemap.last_3d = Some(self.frame);
-        if !self.atmos_on() && !self.world_fx_on() {
+        // The physical sky (`sky.rs`) reads these notes too.
+        if !self.atmos_on() && !self.world_fx_on() && !self.sky_on() {
             return;
         }
         let f = &mut self.atmos.frame;

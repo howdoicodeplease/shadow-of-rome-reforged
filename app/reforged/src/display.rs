@@ -411,6 +411,9 @@ pub struct Display {
     /// (mods/enhanced-textures), 2 remastered (mods/remastered-textures;
     /// textures it lacks fall back to enhanced). `sor_mod::texpack::COLOUR_SET`.
     pub textures: u8,
+    /// Physical sky (`sky`): 0 off (the game's), 1 physical with clouds,
+    /// 2 physical keeping the game's clouds (`sor_render::SKY_MODES`).
+    pub sky: u8,
     /// Blood pools on the ground (`blood_pools`): how many stay before the
     /// oldest fades (64 = the game's own limit; `sor_machine::blood_limit`).
     pub blood_pools: u32,
@@ -666,6 +669,8 @@ impl Display {
             shadows: 1,
 
             textures: 2,
+
+            sky: 0,
             blood_pools: 256,
             materials: false,
             hd_models: false,
@@ -769,6 +774,10 @@ impl Display {
                         },
                     }
                 }
+                "sky" => match sor_render::SKY_MODES.iter().position(|&n| n.eq_ignore_ascii_case(v.trim())) {
+                    Some(i) => self.sky = i as u8,
+                    None => eprintln!("display.ini: sky {v} is not one of {:?}", sor_render::SKY_MODES),
+                },
                 "textures" => match sor_mod::texpack::SET_NAMES.iter().position(|&n| n.eq_ignore_ascii_case(v.trim())) {
                     Some(i) => self.textures = i as u8,
                     None => eprintln!("display.ini: textures {v} is not one of {:?}", sor_mod::texpack::SET_NAMES),
@@ -1031,6 +1040,7 @@ impl Display {
             self.draw_distance = 100;
             self.shadows = 0;
             self.textures = 0;
+            self.sky = 0;
             self.materials = false;
             self.hd_models = false;
             self.eye_gloss = false;
@@ -1198,6 +1208,9 @@ impl Display {
              # textures: original (the game's own), enhanced (mods\\enhanced-textures) or remastered\n\
              # (mods\\remastered-textures from Enhance.bat; missing ones fall back to enhanced)\n\
              textures = {}\n\
+             # sky (Vulkan or DX12): off (the game's), physical (sun, scattering and moving clouds)\n\
+             # or blend (physical sky keeping the game's painted clouds)\n\
+             sky = {}\n\
              # material shading on characters (native renderer, Vulkan or DX12, needs\n\
              # mods\\pbr-materials from Make materials.bat): on or off\n\
              materials = {}\n\
@@ -1299,6 +1312,7 @@ impl Display {
             SHADOW_LEVELS[self.shadows.min(2) as usize],
             self.blood_pools,
             sor_mod::texpack::SET_NAMES[self.textures.min(2) as usize],
+            sor_render::SKY_MODES[self.sky.min(2) as usize],
             if self.materials { "on" } else { "off" },
             if self.hd_models { "on" } else { "off" },
             if self.eye_gloss { "on" } else { "off" },
@@ -1481,8 +1495,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(e.textures, 1);
         let mut o = e;
+        o.parse("sky = blend\n");
+        assert_eq!(o.sky, 2);
         o.apply_preset(FxPreset::Original);
-        assert_eq!(o.textures, 0);
+        assert_eq!((o.textures, o.sky), (0, 0));
     }
 
     #[test]
@@ -1609,6 +1625,8 @@ mod tests {
             shadows: 0,
 
             textures: 2,
+
+            sky: 0,
             blood_pools: 256,
             materials: false,
             hd_models: false,
