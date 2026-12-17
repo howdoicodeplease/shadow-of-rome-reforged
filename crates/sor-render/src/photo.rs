@@ -849,10 +849,10 @@ impl Renderer {
             Ok("haze") => 2.0,
             _ => 0.0,
         };
-        if std::env::var("SOR_FOG_LOG").is_ok_and(|v| v == "1") && self.frame % 60 == 0 {
+        if std::env::var("SOR_FOG_LOG").is_ok_and(|v| v == "all" || (v == "1" && self.frame % 60 == 0)) {
             eprintln!(
-                "atmos: frame {} buffer {key:#x} {w}x{h} eye {eye:?} up {up} forward {forward:?} sun {:?} sun_uv {:?} density {density} base {base}",
-                self.frame, uni.sun, uni.sun_uv
+                "atmos: frame {} buffer {key:#x} {w}x{h} eye {eye:?} up {up} forward {forward:?} sun {:?} sun_col {:?} sun_uv {:?} density {density} base {base}",
+                self.frame, uni.sun, uni.sun_col, uni.sun_uv
             );
         }
         // Scratch: colour copy, depth copy, half-size mask and shafts.

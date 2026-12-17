@@ -91,12 +91,17 @@ fn ray_at(p: vec2<f32>, d: f32) -> Ray {
     r.sky = 1.0;
     if (d > 0.0) {
         let w = world_at(p, d);
+        r.sky = 0.0;
         if (w.w > 0.0) {
             let t = length(w.xyz - u.eye.xyz);
             r.dist = min(t, u.fog.w);
-            if (t < u.size.w) {
-                r.sky = 0.0;
+            if (t >= u.size.w) {
+                r.sky = 1.0;
             }
+        } else {
+            // Drawn, but no point for it with this camera (a part drawn
+            // with another camera): no fog, and not sky.
+            r.dist = 0.0;
         }
     }
     return r;
@@ -157,12 +162,27 @@ fn fs_down(i: VOut) -> @location(0) vec4<f32> {
 }
 
 fn sky_colour() -> vec3<f32> {
+    // No (or hardly any) sky in view: a soft grey-blue haze.
+    let none = vec3<f32>(0.32, 0.36, 0.42);
     let s = textureLoad(sky, vec2<i32>(0, 0), 0);
-    if (s.a < 1e-3) {
-        // No sky in view: a soft grey-blue haze.
-        return vec3<f32>(0.32, 0.36, 0.42);
+    // `a` is the share of the screen seen as sky. Below 1% the average is
+    // a handful of texels (cracks, the frame's clear colour), and dividing
+    // by a tiny share turns rounding into strong colours: not trusted.
+    // (Written so NaN fails the test too.)
+    if (!(s.a >= 0.01)) {
+        return none;
     }
-    return s.rgb / s.a;
+    var c = s.rgb / s.a;
+    if (any(c != c)) {
+        return none;
+    }
+    // Haze is never a strong colour: half the sky's saturation, and a
+    // brightness between dim and bright (no black or glowing fog).
+    c = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+    let l = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+    c = mix(vec3<f32>(l), c, 0.5);
+    c = c * (clamp(l, 0.08, 0.8) / max(l, 1e-4));
+    return clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
 // ---- Light shafts (half size) ----
@@ -220,10 +240,15 @@ fn fs_apply(i: VOut) -> @location(0) vec4<f32> {
     if (u.sun_uv.w > 0.5) {
         return vec4<f32>(vec3<f32>(r.dist / 20000.0), s.a);
     }
+    light = clamp(light, vec3<f32>(0.0), vec3<f32>(1.5));
     c = c * t + light * (1.0 - t);
     if (u.sun_uv.z > 0.0) {
         let sh = textureSampleLevel(shafts, lin, i.uv, 0.0).rgb;
         c = c + sh * u.sun_col.rgb * u.sun_col.w * u.sun_uv.z;
+    }
+    // Anything not a number (a bad depth or camera): the picture as it was.
+    if (any(c != c) || t != t) {
+        return s;
     }
     return vec4<f32>(to_display(c), s.a);
 }
