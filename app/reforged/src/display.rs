@@ -764,7 +764,7 @@ impl Display {
                     },
                 },
                 "inbetween_frames" => self.inbetween = matches!(v.trim().to_ascii_lowercase().as_str(), "on" | "true" | "1" | "yes"),
-                "renderer" => self.pc_frame = !v.trim().eq_ignore_ascii_case("original"),
+                "renderer_3d" => self.pc_frame = !v.trim().eq_ignore_ascii_case("original"),
                 "draw_distance" => {
                     let v = v.trim().to_ascii_lowercase();
                     let v = v.trim_end_matches('%').trim_end_matches('x');
@@ -976,6 +976,9 @@ impl Display {
                 "delta_time" => self.delta_time = matches!(v.to_ascii_lowercase().as_str(), "on" | "true" | "1"),
                 "fast_transitions" => self.fast_transitions = !matches!(v.to_ascii_lowercase().as_str(), "off" | "false" | "0"),
                 "fast_decompress" => self.fast_decompress = !matches!(v.to_ascii_lowercase().as_str(), "off" | "false" | "0"),
+                // `renderer = pc` was the 3D renderer row's key for a while
+                // (now `renderer_3d`); that file's own startup line follows.
+                "renderer" if v.trim().eq_ignore_ascii_case("pc") => self.pc_frame = true,
                 "renderer" => match crate::startup::Renderer::parse(v) {
                     Some(r) => self.startup.renderer = r,
                     None => eprintln!("display.ini: unknown renderer {v}"),
@@ -1146,7 +1149,7 @@ impl Display {
              inbetween_frames = {}\n\
              # how the 3D is drawn: pc (a screen picture of its own; in-between frames only redraw\n\
              # the 3D, much cheaper) or original (the PS2 path's buffers, as before)\n\
-             renderer = {}\n\
+             renderer_3d = {}\n\
              # ray tracing and PBR on the 3D (needs a GPU with ray tracing): off, shadows,\n\
              # medium (+ ambient occlusion), high (+ bounce light and reflections) or ultra (full resolution)\n\
              ray_tracing = {}\n\
