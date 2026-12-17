@@ -114,6 +114,7 @@ pub(super) fn planner(g: &mut dyn Guest, int: &[u64], _seen: &Seen) -> Option<Bu
     let mut claims: Vec<Range<u32>> = vec![top..end];
     let mut darkness = 64u8;
     let n = g.read_u32(this + MODEL_NUM).min(128);
+    let detailed = sor_native::items::shadow_quality() >= 2;
     for i in 0..n {
         let work = this + i * WORK_SIZE;
         if g.read_u32(work + W_TYPE) != 2 {
@@ -176,14 +177,26 @@ pub(super) fn planner(g: &mut dyn Guest, int: &[u64], _seen: &Seen) -> Option<Bu
         for k in 0..num.min(256) {
             let tbl = head + HEAD_TBL + k * TBL_SIZE;
             let part = parts + k * PART_STRIDE;
-            if g.read_u8(tbl + TBL_FLAG) & 2 == 0 || g.read_u32(part + 4) & 0x300_0000 == 0 {
+            let tflag = g.read_u8(tbl + TBL_FLAG);
+            let pattr = g.read_u32(part + 4);
+            let shadow_part = tflag & 2 != 0 && pattr & 0x300_0000 != 0;
+            // Detailed shadows (PC option): the casters are the parts the
+            // model shows this frame (`MOD_PARTS_TBL::flag` bit 0, not
+            // hidden by its level of detail, not semi-transparent) instead
+            // of the model file's simple shadow-only parts.
+            let caster = if detailed {
+                tflag & 1 != 0 && pattr & 0x800_0000 == 0 && pattr & 0x300_0000 != 0 && pattr & 1 == 0
+            } else {
+                shadow_part
+            };
+            if !shadow_part && !caster {
                 continue;
             }
             let nuki = g.read_u32(tbl + TBL_ATTR) & 2 != 0;
             // Shadow-only parts (not drawn this frame): the pass `call`s
             // their chains, which nothing else draws, so they are claimed
             // with it (and their textures reach the renderer).
-            if g.read_u32(part + 4) & 0x800_0000 != 0 {
+            if shadow_part && pattr & 0x800_0000 != 0 {
                 let start = g.read_u32(part + 0x40 + wb * 4) & 0x0fff_ffff;
                 let stop = if k + 1 < parts_num {
                     g.read_u32(part + PART_STRIDE + 0x40 + wb * 4) & 0x0fff_ffff
@@ -193,6 +206,9 @@ pub(super) fn planner(g: &mut dyn Guest, int: &[u64], _seen: &Seen) -> Option<Bu
                 if start != 0 && stop > start && stop - start < 0x10_0000 {
                     claims.push(start..stop);
                 }
+            }
+            if !caster {
+                continue;
             }
             let env = part_env(g, part);
             let groups = g.read_u8(part + 1) as u32;

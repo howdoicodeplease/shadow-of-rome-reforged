@@ -16,7 +16,8 @@ pub const SHADOW_WGSL: &str = include_str!("../../sor-native/src/backend/shadow.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable, Debug, PartialEq)]
 pub struct ShadowParams {
-    /// x: colour scale where shadowed; yz: one GS pixel in target pixels.
+    /// x: colour scale where shadowed; yz: one GS pixel in target pixels;
+    /// w: 1 = sharp edges.
     pub scale: [f32; 4],
 }
 
@@ -69,7 +70,7 @@ impl Prep {
                 scale,
                 px[0] as f32 / t.gs_size[0].max(1.0),
                 px[1] as f32 / t.gs_size[1].max(1.0),
-                0.0,
+                sor_native::items::shadow_edge_mode(),
             ],
         };
         Some(ShadowPrepared { params, casters })

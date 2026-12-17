@@ -169,7 +169,8 @@ impl ShadowState {
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct ShadowParams {
-    /// x: colour scale where shadowed; yz: one GS pixel in target pixels.
+    /// x: colour scale where shadowed; yz: one GS pixel in target pixels;
+    /// w: 1 = sharp edges (`items::shadow_edge_mode`).
     scale: [f32; 4],
 }
 
@@ -294,7 +295,7 @@ impl Backend {
         let params = self.device.create_buffer_init(&gpu::util::BufferInitDescriptor {
             label: Some("native shadow params"),
             contents: bytemuck::bytes_of(&ShadowParams {
-                scale: [scale, px[0] as f32 / t.gs_size[0].max(1.0), px[1] as f32 / t.gs_size[1].max(1.0), 0.0],
+                scale: [scale, px[0] as f32 / t.gs_size[0].max(1.0), px[1] as f32 / t.gs_size[1].max(1.0), crate::items::shadow_edge_mode()],
             }),
             usage: gpu::BufferUsages::UNIFORM,
         });

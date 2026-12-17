@@ -11,6 +11,7 @@
 use crate::gen::GenPort;
 
 pub mod areafix;
+pub mod draw_distance;
 pub mod enemyfix;
 pub mod bootpath;
 pub mod drawfix;
@@ -23,6 +24,7 @@ pub mod leaf4;
 pub mod system;
 
 const PARTS: &[&[GenPort]] = &[
+    draw_distance::PORTS,
     leaf1::PORTS,
     leaf2::PORTS,
     leaf3::PORTS,

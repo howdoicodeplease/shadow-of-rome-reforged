@@ -371,6 +371,14 @@ pub struct Display {
     /// on the ground instead of fading out (0 = off, the game's own fade).
     /// Render side only (`sor_machine::native::bodies`).
     pub bodies: u32,
+    /// Draw distance and model detail (`draw_distance`), percent of the
+    /// game's distances: 100 = original. Scales where models switch to
+    /// their simpler far versions and where they and level parts stop being
+    /// drawn (`sor_sim::ports::draw_distance`). Drawing only.
+    pub draw_distance: u32,
+    /// Planar shadows (`shadows`): 0 original (soft PS2 edge), 1 sharp,
+    /// 2 sharp + cast by the detailed models (`sor_native::items::SHADOW_QUALITY`).
+    pub shadows: u8,
     /// Blood pools on the ground (`blood_pools`): how many stay before the
     /// oldest fades (64 = the game's own limit; `sor_machine::blood_limit`).
     pub blood_pools: u32,
@@ -586,6 +594,8 @@ impl Display {
             hdr_paper: 200,
             hdr_peak: 0,
             bodies: 0,
+            draw_distance: 200,
+            shadows: 1,
             blood_pools: 256,
             materials: false,
             hd_movies: true,
@@ -669,6 +679,23 @@ impl Display {
                     },
                 },
                 "inbetween_frames" => self.inbetween = matches!(v.trim().to_ascii_lowercase().as_str(), "on" | "true" | "1" | "yes"),
+                "draw_distance" => {
+                    let v = v.trim().to_ascii_lowercase();
+                    let v = v.trim_end_matches('%').trim_end_matches('x');
+                    match v {
+                        "original" | "off" => self.draw_distance = 100,
+                        _ => match v.parse::<f32>() {
+                            // "2" / "2x" = times, "200" / "200%" = percent.
+                            Ok(n) if n > 0.0 && n <= 16.0 => self.draw_distance = (n * 100.0).round() as u32,
+                            Ok(n) if n > 16.0 => self.draw_distance = (n.round() as u32).clamp(100, 1600),
+                            _ => eprintln!("display.ini: draw_distance {v} is not original or a number like 2x"),
+                        },
+                    }
+                }
+                "shadows" => match SHADOW_LEVELS.iter().position(|&n| n.eq_ignore_ascii_case(v.trim())) {
+                    Some(i) => self.shadows = i as u8,
+                    None => eprintln!("display.ini: shadows {v} is not one of {SHADOW_LEVELS:?}"),
+                },
                 "persistent_bodies" => {
                     let v = v.trim().to_ascii_lowercase();
                     match v.as_str() {
@@ -843,6 +870,8 @@ impl Display {
         // The original look has flat surfaces.
         if p == FxPreset::Original {
             self.parallax = 0;
+            self.draw_distance = 100;
+            self.shadows = 0;
             self.materials = false;
             self.tone_mapping = 0;
             self.fog = 0;
@@ -960,6 +989,12 @@ impl Display {
              # persistent bodies: how many dead enemies stay on the ground instead of fading\n\
              # out (off or a number; native renderer only, the game itself is unchanged)\n\
              persistent_bodies = {}\n\
+             # draw distance: how far models stay detailed and models and level parts stay drawn,\n\
+             # original or a factor 1.5x, 2x, 3x, 4x (drawing only; the game itself is unchanged)\n\
+             draw_distance = {}\n\
+             # shadows (native renderer): original (soft PS2 edge), sharp, or detailed (sharp and\n\
+             # cast by the full character models)\n\
+             shadows = {}\n\
              # blood pools on the ground before the oldest fades: 64 = original, up to 512\n\
              blood_pools = {}\n\
              # material shading on characters (native renderer, Vulkan or DX12, needs\n\
@@ -1029,6 +1064,8 @@ impl Display {
             self.hdr_paper,
             if self.hdr_peak == 0 { "auto".to_string() } else { self.hdr_peak.to_string() },
             if self.bodies == 0 { "off".to_string() } else { self.bodies.to_string() },
+            draw_distance_name(self.draw_distance),
+            SHADOW_LEVELS[self.shadows.min(2) as usize],
             self.blood_pools,
             if self.materials { "on" } else { "off" },
             if self.hd_movies { "hd" } else { "original" },
@@ -1268,6 +1305,8 @@ mod tests {
             hdr_paper: 200,
             hdr_peak: 0,
             bodies: 0,
+            draw_distance: 100,
+            shadows: 0,
             blood_pools: 256,
             materials: false,
             hd_movies: true,
@@ -1332,5 +1371,31 @@ mod tests {
         assert!((Aspect::Ratio(21, 9).ratio(3440, 1440) - 3440.0 / 1440.0).abs() < 1e-4);
         assert!((Aspect::Ratio(32, 9).ratio(1920, 1080) - 32.0 / 9.0).abs() < 1e-4);
         assert!((Aspect::Auto.ratio(1280, 1024) - 4.0 / 3.0).abs() < 1e-4);
+    }
+}
+
+/// `shadows` in display.ini, by `Display::shadows`.
+pub const SHADOW_LEVELS: [&str; 3] = ["original", "sharp", "detailed"];
+
+/// Draw distance choices in the settings menu, percent.
+pub const DRAW_DISTANCES: [u32; 5] = [100, 150, 200, 300, 400];
+
+/// `draw_distance` as display.ini writes it: original or a factor.
+pub fn draw_distance_name(pct: u32) -> String {
+    if pct == 100 {
+        "original".into()
+    } else if pct % 100 == 0 {
+        format!("{}x", pct / 100)
+    } else {
+        format!("{}x", pct as f32 / 100.0)
+    }
+}
+
+impl Display {
+    /// Hands draw distance and shadow quality to the game and renderer.
+    pub fn apply_world(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        sor_sim::ports::draw_distance::DRAW_DISTANCE.store(self.draw_distance.clamp(100, 1600), Relaxed);
+        sor_native::items::SHADOW_QUALITY.store(self.shadows.min(2), Relaxed);
     }
 }

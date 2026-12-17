@@ -4,7 +4,7 @@
 
 struct Params {
     // x: colour scale where shadowed, (128 - darkness) / 128; yz: one GS
-    // pixel in target pixels; w unused.
+    // pixel in target pixels; w: 1 = sharp edges (PC option).
     scale: vec4<f32>,
 };
 
@@ -44,11 +44,16 @@ fn fs_factor(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
 // with four bilinear taps (exact at 1x). Output alpha is the factor (the
 // pipeline blends dst * src alpha, keeping dst alpha).
 @fragment
+//
+// Sharp edges (w = 1, a PC option): the same four taps half a target pixel
+// around the pixel itself, a tent one target pixel wide: the edge is as
+// crisp as the output resolution allows, still without stair steps.
 fn fs_multiply(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
     let size = vec2<f32>(textureDimensions(factor));
+    let sharp = P.scale.w > 0.5;
     let g = P.scale.yz;
-    let c = p.xy + 0.5 * g;
-    let q = 0.25 * g;
+    let c = select(p.xy + 0.5 * g, p.xy, sharp);
+    let q = select(0.25 * g, vec2(0.5), sharp);
     let f = textureSampleLevel(factor, smp, (c + vec2(-q.x, -q.y)) / size, 0.0).r
         + textureSampleLevel(factor, smp, (c + vec2(q.x, -q.y)) / size, 0.0).r
         + textureSampleLevel(factor, smp, (c + vec2(-q.x, q.y)) / size, 0.0).r

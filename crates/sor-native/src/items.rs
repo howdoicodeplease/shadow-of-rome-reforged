@@ -599,6 +599,26 @@ pub struct ShadowCaster {
     pub everywhere: bool,
 }
 
+/// PC option for planar shadows (F1 > Display): 0 = original (the PS2's
+/// soft edge, one GS pixel wide, half a GS pixel down and right), 1 = sharp
+/// (edges filtered at the output resolution), 2 = sharp and cast by the
+/// models' detailed parts. Read by every backend when it draws
+/// `Item::Shadows`, and by sor-machine when it picks the casters.
+pub static SHADOW_QUALITY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// [`SHADOW_QUALITY`], or `SOR_SHADOW_QUALITY` (0-2) when set (tests).
+pub fn shadow_quality() -> u8 {
+    use std::sync::OnceLock;
+    static ENV: OnceLock<Option<u8>> = OnceLock::new();
+    let env = *ENV.get_or_init(|| std::env::var("SOR_SHADOW_QUALITY").ok().and_then(|v| v.trim().parse().ok()));
+    env.unwrap_or_else(|| SHADOW_QUALITY.load(std::sync::atomic::Ordering::Relaxed)).min(2)
+}
+
+/// `shadow.wgsl`'s `Params.scale.w` for [`shadow_quality`].
+pub fn shadow_edge_mode() -> f32 {
+    if shadow_quality() >= 1 { 1.0 } else { 0.0 }
+}
+
 /// The planar shadows of one frame (`classSHADOW::shadowplanner_draw`).
 ///
 /// The PS2 draws the casters into one bit per group of a scratch buffer's

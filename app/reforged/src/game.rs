@@ -243,6 +243,7 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
     let dir = std::env::current_dir().unwrap_or_default();
     let mut display = Display::load(&dir);
     sor_machine::native::bodies::set_cap(display.bodies);
+    display.apply_world();
     // Language and refresh mode come from display.ini unless given on the
     // command line.
     if let Some(pb) = args.pc_boot.as_mut() {
@@ -1393,6 +1394,7 @@ impl Game {
                 step.ticks = step.ticks.min(1);
             }
             sor_sim::ports::finish::FAST_LZSS.store(self.display.fast_decompress, std::sync::atomic::Ordering::Relaxed);
+            self.display.apply_world();
             self.blood.set(self.display.blood_pools);
             let ran = self.debug.ticks(step.ticks);
             for _ in 0..ran {
