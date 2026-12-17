@@ -21,6 +21,13 @@ struct P {
 // scene * k + c. A 1x1 (0, 0, 0, 1) when there is none.
 @group(0) @binding(3) var u1: texture_2d<f32>;
 @group(0) @binding(4) var u2: texture_2d<f32>;
+// The layers' floors and ceilings (the HUD renderer's, `sor_ui`): the
+// picture is clamp(scene * k + c, m, M), which is where the game's blends
+// clamped at black and white under the HUD. 1x1 0 and 1 when there are none.
+@group(0) @binding(5) var uf1: texture_2d<f32>;
+@group(0) @binding(6) var uf2: texture_2d<f32>;
+@group(0) @binding(7) var uc1: texture_2d<f32>;
+@group(0) @binding(8) var uc2: texture_2d<f32>;
 
 struct VOut {
     @builtin(position) pos: vec4<f32>,
@@ -37,22 +44,30 @@ fn vs(@builtin(vertex_index) i: u32) -> VOut {
     return o;
 }
 
-fn texel(t: texture_2d<f32>, u: texture_2d<f32>, r: vec4<f32>, q: vec2<i32>, lin: f32) -> vec4<f32> {
+fn texel(t: texture_2d<f32>, u: texture_2d<f32>, m: texture_2d<f32>, mc: texture_2d<f32>, r: vec4<f32>, q: vec2<i32>, lin: f32) -> vec4<f32> {
     let lo = vec2<i32>(r.xy);
     let hi = max(lo, vec2<i32>(r.xy + r.zw) - 1);
     let d = vec2<i32>(textureDimensions(t)) - 1;
     let at = clamp(clamp(q, lo, hi), vec2<i32>(0), d);
     let s = textureLoad(t, at, 0);
     let l = textureLoad(u, min(at, vec2<i32>(textureDimensions(u)) - 1), 0);
+    let fl = textureLoad(m, min(at, vec2<i32>(textureDimensions(m)) - 1), 0);
+    let ce = textureLoad(mc, min(at, vec2<i32>(textureDimensions(mc)) - 1), 0);
     if (p.out.x > 0.5) {
         // HDR: linear light, paper white = 1 (the HUD layer at paper white).
         var sl = max(s.rgb, vec3<f32>(0.0));
         if (lin < 0.5) {
             sl = pow(clamp(sl, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2));
         }
-        return vec4<f32>(sl * l.a + pow(clamp(l.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2)), s.a);
+        let hl = sl * l.a + pow(clamp(l.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2));
+        // The ceiling only where a draw lowered it: an HDR scene goes past 1.
+        let hc = select(vec3<f32>(1e9), pow(clamp(ce.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2)), ce.rgb < vec3<f32>(1.0));
+        return vec4<f32>(min(max(pow(clamp(fl.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2)), hl), hc), s.a);
     }
-    let c = vec4<f32>(s.rgb * l.a + l.rgb, s.a);
+    // The HUD blends over the scene as the GS stores it: clamped to 0..1
+    // (blends can leave the float target outside that range).
+    let sc = clamp(s.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    let c = vec4<f32>(min(ce.rgb, max(fl.rgb, sc * l.a + l.rgb)), s.a);
     // Stored values keep blend fractions the GS truncates: drop them.
     let rgb = floor(clamp(c.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * 255.0 + 0.13) / 255.0;
     return vec4<f32>(rgb, c.a);
@@ -60,13 +75,13 @@ fn texel(t: texture_2d<f32>, u: texture_2d<f32>, r: vec4<f32>, q: vec2<i32>, lin
 
 // Bilinear read of the circuit's picture. When the output is the same size
 // as the picture every sample lands on a texel centre, so it is exact.
-fn fetch(t: texture_2d<f32>, u: texture_2d<f32>, r: vec4<f32>, uv: vec2<f32>, lin: f32) -> vec4<f32> {
+fn fetch(t: texture_2d<f32>, u: texture_2d<f32>, m: texture_2d<f32>, mc: texture_2d<f32>, r: vec4<f32>, uv: vec2<f32>, lin: f32) -> vec4<f32> {
     let p = r.xy + uv * r.zw - 0.5;
     let b = floor(p);
     let f = p - b;
     let q = vec2<i32>(b);
-    let a = mix(texel(t, u, r, q, lin), texel(t, u, r, q + vec2<i32>(1, 0), lin), f.x);
-    let c = mix(texel(t, u, r, q + vec2<i32>(0, 1), lin), texel(t, u, r, q + vec2<i32>(1, 1), lin), f.x);
+    let a = mix(texel(t, u, m, mc, r, q, lin), texel(t, u, m, mc, r, q + vec2<i32>(1, 0), lin), f.x);
+    let c = mix(texel(t, u, m, mc, r, q + vec2<i32>(0, 1), lin), texel(t, u, m, mc, r, q + vec2<i32>(1, 1), lin), f.x);
     return mix(a, c, f.y);
 }
 
@@ -76,8 +91,8 @@ fn picture(uv: vec2<f32>) -> vec3<f32> {
     if (p.out.x > 0.5) {
         out = pow(clamp(out, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2));
     }
-    let c2 = fetch(t2, u2, p.r2, uv, p.lin.y);
-    let c1 = fetch(t1, u1, p.r1, uv, p.lin.x);
+    let c2 = fetch(t2, u2, uf2, uc2, p.r2, uv, p.lin.y);
+    let c1 = fetch(t1, u1, uf1, uc1, p.r1, uv, p.lin.x);
     if (p.mode.y > 0.5) {
         out = c2.rgb;
     }

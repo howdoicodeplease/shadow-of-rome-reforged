@@ -422,6 +422,7 @@ impl Game {
         self.fe.set_aspect(settings.aspect);
         self.fe.set_fov(settings.fov);
         settings.crisp_text = self.display.crisp_text;
+        let hud_native = self.display.hud_native;
         settings.ray_tracing = self.display.ray_tracing;
         settings.parallax = self.display.parallax;
         for e in sor_render::effects::Effect::ALL {
@@ -455,6 +456,7 @@ impl Game {
         let marker_ui = crate::ui::UiPass::new(&device, config.format);
         let mut renderer = Renderer::with_device(device, queue, settings);
         renderer.set_anti_aliasing(self.display.anti_aliasing);
+        renderer.set_hud_native(hud_native);
         renderer.set_ray_tracing_style(self.display.rt_full);
         renderer.set_path_tracing(self.display.path_tracing, self.display.ray_reconstruction);
         renderer.set_tone_mapping(self.display.tone_mapping, self.display.auto_exposure);
@@ -1207,6 +1209,12 @@ impl Game {
             if let Some(gpu) = self.gpu.as_mut() {
                 let crisp = self.display.crisp_text;
                 gpu.set(move |r| r.set_crisp_text(crisp));
+            }
+        }
+        if fx.hud {
+            if let Some(gpu) = self.gpu.as_mut() {
+                let on = self.display.hud_native;
+                gpu.set(move |r| r.set_hud_native(on));
             }
         }
         if fx.pads {

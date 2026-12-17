@@ -105,6 +105,8 @@ enum Item {
     Cutscenes,
     Menus,
     Text,
+    /// HUD and menus on their own renderer or the PS2 path (`Display::hud_native`).
+    HudRenderer,
     Fps,
     /// The frame-time graph (`Display::frame_graph`).
     FpsGraph,
@@ -226,7 +228,7 @@ fn items(tab: usize) -> Vec<Item> {
     use Item::*;
     match tab {
         0 => {
-            let mut v = vec![Header("Screen"), Mode, Resolution, Aspect, HudArea, Shape2d, Fov, Cutscenes, Menus, Text, Fps, FpsGraph, FpsCap, VSync, Inbetween, Header("Ray tracing"), RayTracing, RayTracingStyle, PathTracing, RayReconstruction, Parallax, Materials, Header("Anti-aliasing"), AntiAliasing, Upscaling, Header("Light and colour"), ToneMapping, AutoExposure, Fog, Hdr, HdrBrightness, Header("World"), DrawDistance, Shadows, Bodies, BloodPools];
+            let mut v = vec![Header("Screen"), Mode, Resolution, Aspect, HudArea, Shape2d, Fov, Cutscenes, Menus, Text, HudRenderer, Fps, FpsGraph, FpsCap, VSync, Inbetween, Header("Ray tracing"), RayTracing, RayTracingStyle, PathTracing, RayReconstruction, Parallax, Materials, Header("Anti-aliasing"), AntiAliasing, Upscaling, Header("Light and colour"), ToneMapping, AutoExposure, Fog, Hdr, HdrBrightness, Header("World"), DrawDistance, Shadows, Bodies, BloodPools];
             v.push(Header("Effects"));
             v.push(FxPreset);
             for i in 0..sor_render::effects::Effect::ALL.len() {
@@ -313,6 +315,8 @@ pub struct Effects {
     pub window: bool,
     pub widescreen: bool,
     pub crisp: bool,
+    /// The HUD renderer was switched.
+    pub hud: bool,
     /// Controller map or dead zones changed: copy them to the controller.
     pub pads: bool,
     /// The menu closed.
@@ -333,6 +337,7 @@ impl Effects {
         self.window |= o.window;
         self.widescreen |= o.widescreen;
         self.crisp |= o.crisp;
+        self.hud |= o.hud;
         self.pads |= o.pads;
         self.closed |= o.closed;
         self.difficulty |= o.difficulty;
@@ -692,6 +697,10 @@ impl SettingsMenu {
             Item::Text => {
                 d.crisp_text = !d.crisp_text;
                 fx.crisp = true;
+            }
+            Item::HudRenderer => {
+                d.hud_native = !d.hud_native;
+                fx.hud = true;
             }
             Item::Fps => {
                 use crate::perf_overlay::Level;
@@ -2147,6 +2156,7 @@ fn save(item: Item, ctx: &mut Ctx) {
         | Item::Cutscenes
         | Item::Menus
         | Item::Text
+        | Item::HudRenderer
         | Item::Fps
         | Item::FpsGraph
         | Item::FpsCap
@@ -2213,6 +2223,7 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::Cutscenes => "Cutscenes".into(),
         Item::Menus => "Menu screens".into(),
         Item::Text => "Text".into(),
+        Item::HudRenderer => "HUD and menus".into(),
         Item::Fps => "Performance overlay".into(),
         Item::FpsGraph => "Frame-time graph".into(),
         Item::FpsCap => "Frame rate cap".into(),
@@ -2326,6 +2337,7 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         }
         .into(),
         Item::Text => if d.crisp_text { "Crisp" } else { "Original" }.into(),
+        Item::HudRenderer => if d.hud_native { "Native" } else { "Original" }.into(),
         Item::Fps => d.perf.label().into(),
         Item::FpsGraph => on_off(d.frame_graph),
         Item::FpsCap => if d.fps_cap == 0 { "No cap".into() } else { format!("{} fps", d.fps_cap) },
@@ -2446,6 +2458,7 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::Menus => "16:9 pictures draws the title, menus, briefings and other 2D screens from 16:9 versions of their pictures (wide-art folder, or a mod's), so they fill the screen like the game; screens without one use Fill screen. Fill screen keeps them their shape in the middle with the sides carrying on their edges softly. Original 4:3 shows black bars at the sides.".into(),
         Item::Cutscenes => "Wide shows in-game cutscenes as wide as the screen. Original 4:3 keeps the game's framing, with bars at the sides.".into(),
         Item::Text => "Crisp redraws the game's text with a sharp font at any size. F8 also switches.".into(),
+        Item::HudRenderer => "Native draws the HUD, menus and text with their own renderer, kept apart from the 3D picture so anti-aliasing and upscalers never blur them. Original draws them like the PS2 did, into the picture (the motion blur then smears them faintly, as on the console).".into(),
         Item::Fps => "Top left. FPS only: frames per second and frame time. Compact adds the 1% low (the slowest frames) and CPU and GPU time. Full adds where each frame's time goes, which renderer and graphics API are drawing, and how much of the picture the native renderer draws. F7 also cycles.".into(),
         Item::FpsCap => "Most frames shown a second (0 = no cap). The game itself always runs at 60; frames in between are drawn from the newest camera. With G-Sync/FreeSync, set it a few fps under the screen's refresh rate.".into(),
         Item::AntiAliasing => "Smooths jagged edges and shimmer on characters and levels by blending each frame with the last ones (the HUD and text stay sharp). TAA works on any GPU at your screen's resolution. DLSS (NVIDIA AI; needs an RTX GPU, the Vulkan API and a build with DLSS) and FSR 1 (AMD, any GPU) can also draw the 3D at a lower resolution and upscale it: see Upscaling.".into(),

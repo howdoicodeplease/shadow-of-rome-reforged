@@ -314,6 +314,9 @@ pub struct Display {
     /// Text drawn from the high-resolution font (true) or the PS2's
     /// bitmap font (false); F8 switches in game.
     pub crisp_text: bool,
+    /// The HUD, menus and text drawn by their own renderer (true, the
+    /// default) or through the PS2 graphics path (`hud_renderer`).
+    pub hud_native: bool,
     /// The performance overlay in the top-left corner (`performance`);
     /// F7 cycles its levels in game.
     pub perf: crate::perf_overlay::Level,
@@ -575,6 +578,7 @@ impl Display {
             fill_menus: true,
             wide_pictures: true,
             crisp_text: true,
+            hud_native: true,
             perf: crate::perf_overlay::Level::Off,
             frame_graph: false,
             fps_cap: 0,
@@ -665,6 +669,7 @@ impl Display {
                 "dust_layers" => {}
                 "haze" if matches!(v.trim(), "true" | "false") => {}
                 "text" => self.crisp_text = !v.eq_ignore_ascii_case("original"),
+                "hud_renderer" => self.hud_native = !v.trim().eq_ignore_ascii_case("original"),
                 // The old on/off frame counter: on is the Compact level.
                 "show_fps" | "performance" => match crate::perf_overlay::Level::parse(v) {
                     Some(l) => self.perf = l,
@@ -942,6 +947,8 @@ impl Display {
              pictures = {}\n\
              # text: crisp (sharp at any resolution) or original (the PS2's bitmap font); F8 switches in game\n\
              text = {}\n\
+             # HUD, menus and text: native (their own renderer) or original (drawn like the PS2 did)\n\
+             hud_renderer = {}\n\
              # performance overlay, top left: off, fps, compact or full; F7 cycles in game\n\
              performance = {}\n\
              # frame-time graph under it: on or off\n\
@@ -1044,6 +1051,7 @@ impl Display {
             if self.fill_menus { "fill" } else { "4:3" },
             if self.wide_pictures { "16:9" } else { "original" },
             if self.crisp_text { "crisp" } else { "original" },
+            if self.hud_native { "native" } else { "original" },
             self.perf.name(),
             if self.frame_graph { "on" } else { "off" },
             FPS_CAP_MAX,
@@ -1286,6 +1294,7 @@ mod tests {
             fill_menus: true,
             wide_pictures: true,
             crisp_text: true,
+            hud_native: true,
             perf: crate::perf_overlay::Level::Off,
             frame_graph: false,
             fps_cap: 0,

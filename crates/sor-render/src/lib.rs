@@ -741,6 +741,21 @@ pub struct Renderer {
     fb_copy: Option<FbCopy>,
     /// The HUD and menus' own layers (see `ui_layer`).
     ui: ui_layer::UiLayers,
+    /// The HUD's own 2D renderer (`sor-ui`): draws the layer's draws
+    /// instead of the GS path. Off with `SOR_UI_NATIVE=0`.
+    hud2d: Option<sor_ui::UiRenderer>,
+    /// The UI layer as asked for by `set_ui_layer` (anti-aliasing,
+    /// `SOR_UI_LAYER`); the native HUD turns it on as well.
+    ui_wanted: bool,
+    /// Floor for layers `hud2d` did not draw (see `sor_ui::no_floor`).
+    no_floor: (gpu::Texture, gpu::TextureView),
+    /// Ceiling for the same (`sor_ui::no_ceiling`).
+    no_ceiling: (gpu::Texture, gpu::TextureView),
+    /// HUD draws the GS path still drew, by reason: reads a frame buffer,
+    /// blend the layer cannot hold, after a fold, bit-level mask.
+    ui_gs: [u64; 4],
+    /// The last layer draw went to `hud2d` (not the GS path).
+    ui_native_last: bool,
     /// Filmic tone mapping, auto exposure, HDR signal (`photo`).
     tonemap: photo::Tonemap,
     /// Height fog and light shafts (`photo`).
@@ -952,6 +967,11 @@ impl Renderer {
                 // The circuits' UI layers.
                 tex_entry(3),
                 tex_entry(4),
+                // Their floors and ceilings (`sor_ui`).
+                tex_entry(5),
+                tex_entry(6),
+                tex_entry(7),
+                tex_entry(8),
             ],
         });
         let layout = device.create_pipeline_layout(&gpu::PipelineLayoutDescriptor {
@@ -1024,10 +1044,28 @@ impl Renderer {
             sampler(gpu::AddressMode::Repeat),
             sampler(gpu::AddressMode::ClampToEdge),
         ];
-        let ui = ui_layer::UiLayers::new(&device, &queue);
+        let mut ui = ui_layer::UiLayers::new(&device, &queue);
+        let ui_wanted = ui.on;
+        // The HUD, menus and text on their own 2D renderer (`sor_ui`), on
+        // by default; `SOR_UI_NATIVE=0` (or `set_hud_native(false)`, the
+        // Display menu's "HUD and menus: Original") draws them through the
+        // GS path as before.
+        let hud2d = match std::env::var("SOR_UI_NATIVE").as_deref() {
+            Ok("0") => None,
+            _ => {
+                ui.on = true;
+                Some(sor_ui::UiRenderer::new(&device, &queue))
+            }
+        };
         let post = post::Post::new(&device);
         let mut r = Renderer {
             ui,
+            hud2d,
+            ui_wanted,
+            no_floor: sor_ui::no_floor(&device, &queue),
+            no_ceiling: sor_ui::no_ceiling(&device, &queue),
+            ui_gs: [0; 4],
+            ui_native_last: true,
             tonemap: Default::default(),
             atmos: Default::default(),
             post,
@@ -1770,6 +1808,12 @@ impl Renderer {
             if self.ui.on {
                 eprintln!("ui layer: {} draws, {} folds", self.ui.drawn, self.ui.folds);
             }
+            if let Some(u) = &self.hud2d {
+                eprintln!(
+                    "ui native: {} draws, {} passes; GS path: {} fb reads, {} blends the layer cannot hold, {} after a fold, {} -",
+                    u.stats.draws, u.stats.passes, self.ui_gs[0], self.ui_gs[1], self.ui_gs[2], self.ui_gs[3]
+                );
+            }
         }
         self.device.create_command_encoder(&Default::default())
     }
@@ -2126,10 +2170,32 @@ impl Renderer {
             (t.width, t.height)
         };
         let top = self.clamping == 0 && !self.converting;
-        let ui = top && self.ui.route && self.ui.stopped != Some(self.frame) && ui_layer::holds(st);
+        // The HUD's own renderer holds more blends (text halos); see `sor_ui::blend`.
+        let holds = if self.hud2d.is_some() {
+            !st.test.date()
+                && (0..3).all(|c| (st.frame.fbmsk() >> (c * 8)) & 0xff == 0)
+                && sor_ui::blend(st.abe, st.alpha.a(), st.alpha.b(), st.alpha.c(), st.alpha.d()).is_some()
+        } else {
+            ui_layer::holds(st)
+        };
+        let ui = top && self.ui.route && self.ui.stopped != Some(self.frame) && holds;
         if ui {
             let size = self.targets[&fbp].tex.size();
+            // Starting (clearing or resizing) a layer: the HUD renderer's
+            // queued draws go first.
+            let starts = !self.ui.layers.get(&fbp).is_some_and(|l| l.frame == self.frame && l.tex.size() == size);
+            if starts {
+                if let Some(un) = self.hud2d.as_mut() {
+                    un.flush(&self.device, &self.queue, enc);
+                }
+            }
             self.ui.begin(&self.device, enc, fbp, size, self.frame);
+            if starts {
+                if let Some(un) = self.hud2d.as_mut() {
+                    let l = &self.ui.layers[&fbp];
+                    un.start_layer(&self.device, enc, &l.view, [l.tex.width(), l.tex.height()]);
+                }
+            }
         } else if top
             && self.ui.layers.contains_key(&fbp)
             // A draw that writes only alpha leaves the picture (and its HUD).
@@ -2139,7 +2205,11 @@ impl Renderer {
             if self.ui.route {
                 // A HUD draw the layer cannot hold: the HUD so far goes
                 // into the scene, and the rest of the frame's HUD with it.
-                self.ui.fold(&self.device, enc, fbp, &self.targets[&fbp].view);
+                let bounds = self.hud2d.as_ref().map(|h| {
+                    let lv = self.ui.view(fbp);
+                    (h.floor(lv).clone(), h.ceiling(lv).clone())
+                });
+                self.ui.fold(&self.device, enc, fbp, &self.targets[&fbp].view, bounds);
                 self.fb_copy = None;
                 self.ui.stopped = Some(self.frame);
                 if let Some(t) = self.targets.get_mut(&fbp) {
@@ -2555,6 +2625,91 @@ impl Renderer {
             u.f2[1] = 0;
             mask |= 0x8;
             self.ui.drawn += 1;
+        }
+        if top && self.ui.route && !ui && self.hud2d.is_some() {
+            // A HUD draw the layer cannot hold (or after one, this frame).
+            self.ui_gs[if self.ui.stopped == Some(self.frame) { 2 } else { 1 }] += 1;
+        }
+        if ui && self.hud2d.is_some() {
+            let al = st.alpha;
+            let why = if matches!(tex_bind, TexBind::TargetCopy(_)) {
+                Some(0)
+            } else if partial {
+                Some(3)
+            } else {
+                None
+            };
+            let bl = sor_ui::blend(st.abe, al.a(), al.b(), al.c(), al.d());
+            let scissor_gs = [sc.x0(), sc.y0(), sc.x1() + 1, sc.y1() + 1];
+            match (why, bl) {
+                (Some(w), _) => self.ui_gs[w] += 1,
+                (None, None) => self.ui_gs[1] += 1,
+                (None, Some(_)) if matches!(cmp, gpu::CompareFunction::Never) && zbp.is_some() => return,
+                (None, Some(bl)) => {
+                    // Keep the order with the GS path's own layer draws
+                    // (a fallback): record those first.
+                    if !self.ui_native_last {
+                        self.flush(enc, b);
+                        self.ui_native_last = true;
+                    }
+                    let texture = match &tex_bind {
+                        TexBind::Cached(id) => self.textures.get(id).map(|t| t.tex.clone()),
+                        _ => None,
+                    };
+                    let p = sor_ui::UiParams {
+                        rt: u.rt,
+                        tex: u.tex,
+                        f0: u.f0,
+                        f1: u.f1,
+                        f2: u.f2,
+                        clampv: u.clampv,
+                        f3: [u.f3[0], bl.src[0], bl.src[1], bl.src[2]],
+                        fog: u.fog,
+                        opt: u.opt,
+                        sc: u.sc,
+                    };
+                    let layer = &self.ui.layers[&fbp];
+                    let lsize = [layer.tex.width(), layer.tex.height()];
+                    let (lw, lh) = (lsize[0], lsize[1]);
+                    let fx = |v: u32| ((v as f32 * sx).round() as u32).min(lw);
+                    let fy = |v: u32| ((v as f32 * sy).round() as u32).min(lh);
+                    let (x0, y0, x1, y1) = (fx(scissor_gs[0]), fy(scissor_gs[1]), fx(scissor_gs[2]), fy(scissor_gs[3]));
+                    let mut ud = sor_ui::UiDraw {
+                        params: p,
+                        vertices: bytemuck::cast_slice(&verts),
+                        texture: texture.as_ref(),
+                        keep: bl.keep,
+                        neg: bl.neg,
+                        fix: st.alpha.fix() as f32 / 128.0,
+                        scissor: [x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0)],
+                        // The HUD orders its pieces with depth (z just
+                        // under the maximum, written, GEQUAL).
+                        depth: zbp.map(|_| (cmp, !zmsk)),
+                        color: true,
+                    };
+                    let un = self.hud2d.as_mut().expect("checked above");
+                    let afail = test.afail();
+                    un.push(&self.device, &layer.view, lsize, &ud);
+                    if atst_active && afail != 0 {
+                        // Pixels failing the alpha test: colour only
+                        // (FB_ONLY, RGB_ONLY; the layer's alpha is its k)
+                        // or depth only (ZB_ONLY).
+                        ud.params.f2[0] = 1;
+                        ud.color = afail != 2;
+                        ud.depth = zbp.map(|_| (cmp, afail == 2 && !zmsk));
+                        un.push(&self.device, &layer.view, lsize, &ud);
+                    }
+                    return;
+                }
+            }
+        }
+        if ui && self.ui_native_last {
+            // A layer draw the HUD renderer could not take: its queued
+            // draws come first.
+            if self.hud2d.as_ref().is_some_and(|h| h.pending()) {
+                self.flush(enc, b);
+            }
+            self.ui_native_last = false;
         }
         let scissor = [sc.x0(), sc.y0(), sc.x1() + 1, sc.y1() + 1];
         let blend_constant = st.alpha.fix() as f64 / 128.0;
@@ -3022,6 +3177,11 @@ impl Renderer {
     /// Encodes the recorded draws as render passes.
     fn flush(&mut self, enc: &mut gpu::CommandEncoder, b: &mut Batch) {
         let _prof = prof::time(prof::Part::Flush);
+        // The HUD renderer's queued draws: every caller of `flush` is about
+        // to read, copy, drop or present a layer, or submit.
+        if let Some(un) = self.hud2d.as_mut() {
+            un.flush(&self.device, &self.queue, enc);
+        }
         if b.draws.is_empty() {
             return;
         }
@@ -3356,6 +3516,18 @@ impl Renderer {
                 None => self.ui.view(key_of(i)),
             }
         };
+        let floor_of = |i: usize| -> &gpu::TextureView {
+            match (&up, &self.hud2d) {
+                (None, Some(h)) => h.floor(self.ui.view(key_of(i))),
+                _ => &self.no_floor.1,
+            }
+        };
+        let ceiling_of = |i: usize| -> &gpu::TextureView {
+            match (&up, &self.hud2d) {
+                (None, Some(h)) => h.ceiling(self.ui.view(key_of(i))),
+                _ => &self.no_ceiling.1,
+            }
+        };
         let bind = self.device.create_bind_group(&gpu::BindGroupDescriptor {
             label: Some("present"),
             layout: &self.present_layout,
@@ -3379,6 +3551,22 @@ impl Renderer {
                 gpu::BindGroupEntry {
                     binding: 4,
                     resource: gpu::BindingResource::TextureView(ui_of(1)),
+                },
+                gpu::BindGroupEntry {
+                    binding: 5,
+                    resource: gpu::BindingResource::TextureView(floor_of(0)),
+                },
+                gpu::BindGroupEntry {
+                    binding: 6,
+                    resource: gpu::BindingResource::TextureView(floor_of(1)),
+                },
+                gpu::BindGroupEntry {
+                    binding: 7,
+                    resource: gpu::BindingResource::TextureView(ceiling_of(0)),
+                },
+                gpu::BindGroupEntry {
+                    binding: 8,
+                    resource: gpu::BindingResource::TextureView(ceiling_of(1)),
                 },
             ],
         });
@@ -3428,6 +3616,10 @@ impl Renderer {
                             (2, sor_native_rhi::fs::FsBinding::Texture(view_of(1))),
                             (3, sor_native_rhi::fs::FsBinding::Texture(ui_of(0))),
                             (4, sor_native_rhi::fs::FsBinding::Texture(ui_of(1))),
+                            (5, sor_native_rhi::fs::FsBinding::Texture(floor_of(0))),
+                            (6, sor_native_rhi::fs::FsBinding::Texture(floor_of(1))),
+                            (7, sor_native_rhi::fs::FsBinding::Texture(ceiling_of(0))),
+                            (8, sor_native_rhi::fs::FsBinding::Texture(ceiling_of(1))),
                         ],
                     };
                     h(&mut enc, &fp)
@@ -3731,15 +3923,35 @@ impl Renderer {
     /// when presenting (see `ui_layer`), so an upscaler or frame generation
     /// sees the scene alone. Also on with `SOR_UI_LAYER=1`.
     pub fn set_ui_layer(&mut self, on: bool) {
-        self.ui.on = on;
-        if !on {
+        self.ui_wanted = on;
+        self.ui.on = on || self.hud2d.is_some();
+        if !self.ui.on {
             self.ui.clear();
         }
     }
 
+    /// Draws the HUD, menus and text with their own 2D renderer (`sor_ui`,
+    /// true) or through the GS path like the rest of the PS2 picture
+    /// (false). The native HUD lives in the UI layer, so it turns the layer
+    /// on.
+    pub fn set_hud_native(&mut self, on: bool) {
+        if on == self.hud2d.is_some() {
+            return;
+        }
+        self.hud2d = on.then(|| sor_ui::UiRenderer::new(&self.device, &self.queue));
+        // Layers drawn by the other path start again.
+        self.ui.clear();
+        self.ui.on = self.ui_wanted || on;
+    }
+
+    /// Whether the HUD is drawn by its own renderer.
+    pub fn hud_native(&self) -> bool {
+        self.hud2d.is_some()
+    }
+
     /// Whether the HUD is drawn into its own layer.
     pub fn ui_layer(&self) -> bool {
-        self.ui.on
+        self.ui_wanted
     }
 
     /// Switches the presented shape between 16:9 and 4:3 (see

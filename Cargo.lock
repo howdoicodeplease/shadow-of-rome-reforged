@@ -2754,6 +2754,7 @@ dependencies = [
  "sor-gs",
  "sor-native",
  "sor-native-rhi",
+ "sor-ui",
  "sor-upscale",
 ]
 
@@ -2774,6 +2775,16 @@ name = "sor-types"
 version = "0.1.0"
 dependencies = [
  "sor-ps2",
+]
+
+[[package]]
+name = "sor-ui"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "naga",
+ "pollster 0.4.0",
+ "sor-gpu",
 ]
 
 [[package]]

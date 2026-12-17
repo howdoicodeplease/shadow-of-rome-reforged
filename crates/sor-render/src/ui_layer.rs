@@ -60,6 +60,10 @@ pub(crate) struct UiLayers {
     _none_tex: gpu::Texture,
     fold_layout: gpu::BindGroupLayout,
     fold: gpu::RenderPipeline,
+    /// The scene raised to the HUD renderer's floor, then lowered to its
+    /// ceiling, after a fold (`sor_ui`: the game's clamping).
+    fold_max: gpu::RenderPipeline,
+    fold_min: gpu::RenderPipeline,
     /// Present the scene alone (`SOR_UI_LAYER=scene`, for checking the split).
     pub hide: bool,
     /// Draws drawn into layers, and folds (for SOR_RENDER_STATS).
@@ -164,7 +168,49 @@ impl UiLayers {
             multiview_mask: None,
             cache: None,
         });
+        let bound = |op: gpu::BlendOperation| {
+            device.create_render_pipeline(&gpu::RenderPipelineDescriptor {
+                label: Some("ui fold bound"),
+                layout: Some(&pl),
+                vertex: gpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive: gpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: gpu::MultisampleState::default(),
+                fragment: Some(gpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(gpu::ColorTargetState {
+                        format: TARGET_FORMAT,
+                        blend: Some(gpu::BlendState {
+                            color: gpu::BlendComponent {
+                                src_factor: gpu::BlendFactor::One,
+                                dst_factor: gpu::BlendFactor::One,
+                                operation: op,
+                            },
+                            alpha: gpu::BlendComponent {
+                                src_factor: gpu::BlendFactor::Zero,
+                                dst_factor: gpu::BlendFactor::One,
+                                operation: gpu::BlendOperation::Add,
+                            },
+                        }),
+                        write_mask: gpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let fold_max = bound(gpu::BlendOperation::Max);
+        let fold_min = bound(gpu::BlendOperation::Min);
         UiLayers {
+            fold_max,
+            fold_min,
             on: std::env::var("SOR_UI_LAYER").is_ok_and(|v| v == "1" || v == "scene"),
             hide: std::env::var("SOR_UI_LAYER").is_ok_and(|v| v == "scene"),
             route: false,
@@ -271,18 +317,28 @@ impl UiLayers {
     }
 
     /// Draws target `key`'s layer into the scene (`view`) and drops it.
-    pub fn fold(&mut self, device: &gpu::Device, enc: &mut gpu::CommandEncoder, key: u32, view: &gpu::TextureView) {
+    /// `bounds`: the HUD renderer's floor and ceiling for the layer
+    /// (`sor_ui`), applied after it.
+    pub fn fold(
+        &mut self,
+        device: &gpu::Device,
+        enc: &mut gpu::CommandEncoder,
+        key: u32,
+        view: &gpu::TextureView,
+        bounds: Option<(gpu::TextureView, gpu::TextureView)>,
+    ) {
         let Some(l) = self.layers.remove(&key) else {
             return;
         };
-        let bind = device.create_bind_group(&gpu::BindGroupDescriptor {
-            label: Some("ui fold"),
-            layout: &self.fold_layout,
-            entries: &[gpu::BindGroupEntry {
-                binding: 0,
-                resource: gpu::BindingResource::TextureView(&l.view),
-            }],
-        });
+        let bind_of = |v: &gpu::TextureView| {
+            device.create_bind_group(&gpu::BindGroupDescriptor {
+                label: Some("ui fold"),
+                layout: &self.fold_layout,
+                entries: &[gpu::BindGroupEntry { binding: 0, resource: gpu::BindingResource::TextureView(v) }],
+            })
+        };
+        let bind = bind_of(&l.view);
+        let bounds = bounds.map(|(m, c)| (bind_of(&m), bind_of(&c)));
         {
             let mut pass = enc.begin_render_pass(&gpu::RenderPassDescriptor {
                 label: Some("ui fold"),
@@ -300,6 +356,14 @@ impl UiLayers {
             pass.set_pipeline(&self.fold);
             pass.set_bind_group(0, &bind, &[]);
             pass.draw(0..3, 0..1);
+            if let Some((m, c)) = &bounds {
+                pass.set_pipeline(&self.fold_max);
+                pass.set_bind_group(0, m, &[]);
+                pass.draw(0..3, 0..1);
+                pass.set_pipeline(&self.fold_min);
+                pass.set_bind_group(0, c, &[]);
+                pass.draw(0..3, 0..1);
+            }
         }
         self.folds += 1;
         self.spare = Some(l);

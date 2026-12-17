@@ -1,0 +1,18 @@
+[package]
+name = "sor-ui"
+description = "The HUD, menus and text drawn by their own 2D renderer on sor-gpu (our Vulkan/D3D12), not through the GS draw path"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+gpu = { package = "sor-gpu", path = "../sor-gpu" }
+bytemuck = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+naga = { version = "31", features = ["wgsl-in"] }
+pollster = "0.4"
+
+[lints]
+workspace = true
