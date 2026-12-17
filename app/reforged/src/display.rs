@@ -387,6 +387,10 @@ pub struct Display {
     /// Planar shadows (`shadows`): 0 original (soft PS2 edge), 1 sharp,
     /// 2 sharp + cast by the detailed models (`sor_native::items::SHADOW_QUALITY`).
     pub shadows: u8,
+    /// Upscaled textures (`textures`): 0 the game's own, 1 enhanced
+    /// (mods/enhanced-textures), 2 remastered (mods/remastered-textures;
+    /// textures it lacks fall back to enhanced). `sor_mod::texpack::COLOUR_SET`.
+    pub textures: u8,
     /// Blood pools on the ground (`blood_pools`): how many stay before the
     /// oldest fades (64 = the game's own limit; `sor_machine::blood_limit`).
     pub blood_pools: u32,
@@ -629,6 +633,8 @@ impl Display {
             octavian_coins: true,
             draw_distance: 200,
             shadows: 1,
+
+            textures: 2,
             blood_pools: 256,
             materials: false,
             hd_models: false,
@@ -730,6 +736,10 @@ impl Display {
                         },
                     }
                 }
+                "textures" => match sor_mod::texpack::SET_NAMES.iter().position(|&n| n.eq_ignore_ascii_case(v.trim())) {
+                    Some(i) => self.textures = i as u8,
+                    None => eprintln!("display.ini: textures {v} is not one of {:?}", sor_mod::texpack::SET_NAMES),
+                },
                 "shadows" => match SHADOW_LEVELS.iter().position(|&n| n.eq_ignore_ascii_case(v.trim())) {
                     Some(i) => self.shadows = i as u8,
                     None => eprintln!("display.ini: shadows {v} is not one of {SHADOW_LEVELS:?}"),
@@ -936,6 +946,7 @@ impl Display {
             self.parallax = 0;
             self.draw_distance = 100;
             self.shadows = 0;
+            self.textures = 0;
             self.materials = false;
             self.hd_models = false;
             self.eye_gloss = false;
@@ -1076,6 +1087,9 @@ impl Display {
              shadows = {}\n\
              # blood pools on the ground before the oldest fades: 64 = original, up to 512\n\
              blood_pools = {}\n\
+             # textures: original (the game's own), enhanced (mods\\enhanced-textures) or remastered\n\
+             # (mods\\remastered-textures from Enhance.bat; missing ones fall back to enhanced)\n\
+             textures = {}\n\
              # material shading on characters (native renderer, Vulkan or DX12, needs\n\
              # mods\\pbr-materials from Make materials.bat): on or off\n\
              materials = {}\n\
@@ -1158,6 +1172,7 @@ impl Display {
             draw_distance_name(self.draw_distance),
             SHADOW_LEVELS[self.shadows.min(2) as usize],
             self.blood_pools,
+            sor_mod::texpack::SET_NAMES[self.textures.min(2) as usize],
             if self.materials { "on" } else { "off" },
             if self.hd_models { "on" } else { "off" },
             if self.eye_gloss { "on" } else { "off" },
@@ -1323,6 +1338,23 @@ mod tests {
     }
 
     #[test]
+    fn texture_set_round_trips() {
+        let dir = std::env::temp_dir().join(format!("sor-tex-ini-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut d = Display::load(&dir);
+        assert_eq!(d.textures, 2, "remastered (falling back to enhanced) by default");
+        d.parse("textures = enhanced\n");
+        assert_eq!(d.textures, 1);
+        d.save();
+        let e = Display::load(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(e.textures, 1);
+        let mut o = e;
+        o.apply_preset(FxPreset::Original);
+        assert_eq!(o.textures, 0);
+    }
+
+    #[test]
     fn game_fx_switches_round_trip() {
         let mut d = Display::load(Path::new("no-such-folder-game-fx"));
         assert!(d.game_fx.iter().all(|&on| !on));
@@ -1437,6 +1469,8 @@ mod tests {
             octavian_coins: true,
             draw_distance: 100,
             shadows: 0,
+
+            textures: 2,
             blood_pools: 256,
             materials: false,
             hd_models: false,
@@ -1530,6 +1564,7 @@ impl Display {
         use std::sync::atomic::Ordering::Relaxed;
         sor_sim::ports::draw_distance::DRAW_DISTANCE.store(self.draw_distance.clamp(100, 1600), Relaxed);
         sor_native::items::SHADOW_QUALITY.store(self.shadows.min(2), Relaxed);
+        sor_mod::texpack::COLOUR_SET.store(self.textures.min(2), Relaxed);
     }
     /// The Octavianus hook's mode from the missions row and the cutscenes
     /// switch.

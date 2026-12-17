@@ -78,6 +78,10 @@ pub struct Mods {
     pub errors: Vec<String>,
     files: Vec<(AssetId, PathBuf, String)>,
     textures: Vec<(u64, PathBuf)>,
+    /// Colour files of the upscaled texture sets (`enhanced-textures`,
+    /// `remastered-textures`), by set (see [`texpack::set_of_mod`]); which
+    /// one is drawn is picked at run time ([`texpack::COLOUR_SET`]).
+    set_textures: Vec<(u64, PathBuf, u8)>,
     /// Edited models (`models/` of each mod), later mods winning.
     models: Vec<(sor_extract::swap::Swap, String)>,
     table_writes: Vec<(u32, Vec<u8>)>,
@@ -154,6 +158,7 @@ impl Mods {
             errors: Vec::new(),
             files: Vec::new(),
             textures: Vec::new(),
+            set_textures: Vec::new(),
             models: Vec::new(),
             table_writes: Vec::new(),
         };
@@ -286,6 +291,7 @@ impl Mods {
     fn collect_assets(&mut self) {
         let mut files: BTreeMap<AssetId, (PathBuf, String)> = BTreeMap::new();
         let mut tex: HashMap<u64, (PathBuf, String)> = HashMap::new();
+        let mut sets: Vec<(u64, PathBuf, u8)> = Vec::new();
         for m in &self.mods {
             let mut mine = vfs::scan_files(&m.dir.join("files"));
             for (k, v) in &m.manifest.files {
@@ -307,6 +313,13 @@ impl Mods {
             }
             let mut t = Vec::new();
             texpack::scan(&m.dir.join("textures"), &mut t);
+            if let Some(set) = texpack::set_of_mod(&m.id) {
+                // An upscaled set: its colours are kept apart and chosen in
+                // the settings; its maps and meshes join the others.
+                let (colour, rest): (Vec<_>, Vec<_>) = t.into_iter().partition(|(_, p)| texpack::is_colour(p));
+                sets.extend(colour.into_iter().map(|(id, p)| (id, p, set)));
+                t = rest;
+            }
             for (id, p) in t {
                 if let Some((_, other)) = tex.insert(id, (p, m.id.clone())) {
                     if other != m.id {
@@ -333,6 +346,7 @@ impl Mods {
         let mut t: Vec<(u64, PathBuf)> = tex.into_iter().map(|(id, (p, _))| (id, p)).collect();
         t.sort();
         self.textures = t;
+        self.set_textures = sets;
     }
 
     /// Mods that change gameplay (for the log, replays and snapshots).
@@ -638,8 +652,28 @@ impl Mods {
     pub fn texture_replacer(&self) -> Option<Box<dyn sor_gs::tex::TextureReplacer>> {
         let dump = (self.enabled && self.settings.flag("", "dump_textures", false))
             .then(|| self.root.join("_dump").join("textures"));
-        let packs = texpack::TexturePacks::new(self.textures.clone(), dump);
+        let packs = texpack::TexturePacks::new(self.textures.clone(), dump).with_sets(self.set_textures.clone());
         (!packs.is_empty()).then(|| Box::new(packs) as Box<dyn sor_gs::tex::TextureReplacer>)
+    }
+
+    /// `wide_art` in `mods.ini` (default on): 16:9 versions of the game's
+    /// 4:3 full-screen pictures, from the mods' packs and the `wide-art`
+    /// folder. Off: those screens stay 4:3 with side bars.
+    pub fn wide_art_on(&self) -> bool {
+        self.settings.flag("", "wide_art", true)
+    }
+
+    /// Each loaded mod's `wide-art` folder, in load order (later wins), for
+    /// [`wideart::WideArtDir::with_packs`]. Empty when `wide_art = false`.
+    pub fn wide_art_dirs(&self) -> Vec<PathBuf> {
+        if !self.wide_art_on() {
+            return Vec::new();
+        }
+        self.mods
+            .iter()
+            .map(|m| m.dir.join("wide-art"))
+            .filter(|d| d.is_dir())
+            .collect()
     }
 
     /// A summary for the game log and `mods-log.txt`.
@@ -669,6 +703,13 @@ impl Mods {
         }
         if self.settings.flag("", "dump_textures", false) {
             s.push_str("mods: dumping textures to mods/_dump/textures\n");
+        }
+        if !self.wide_art_on() {
+            s.push_str("mods: 16:9 pictures off (wide_art = false)\n");
+        } else {
+            for d in self.wide_art_dirs() {
+                s.push_str(&format!("mods: 16:9 pictures from {}\n", d.display()));
+            }
         }
         for l in &self.log {
             s.push_str(l);

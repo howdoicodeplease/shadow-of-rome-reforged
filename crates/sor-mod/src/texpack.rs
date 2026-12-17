@@ -13,9 +13,43 @@ use std::collections::{HashMap, HashSet};
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Sender};
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 use std::sync::Arc;
 
 use sor_gs::tex::{MaterialMap, Replacement, Texture, TextureReplacer};
+
+/// Upscaled texture sets the settings choose between (F1 > Display >
+/// Textures, display.ini `textures`): the game's own colour, the first
+/// upscale (`mods/enhanced-textures`, Real-ESRGAN) or the remastered one
+/// (`mods/remastered-textures`, a model trained on game textures).
+pub const SET_ORIGINAL: u8 = 0;
+pub const SET_ENHANCED: u8 = 1;
+pub const SET_REMASTERED: u8 = 2;
+/// Names for display.ini, by set.
+pub const SET_NAMES: [&str; 3] = ["original", "enhanced", "remastered"];
+
+/// The set drawn now. A texture missing from the chosen set falls back to
+/// the next lower one (remastered -> enhanced -> the game's own).
+/// Other mods' colour files always win over the sets.
+pub static COLOUR_SET: AtomicU8 = AtomicU8::new(SET_REMASTERED);
+
+/// The set a mod's `textures/` folder belongs to, by mod id.
+pub fn set_of_mod(id: &str) -> Option<u8> {
+    match id {
+        "enhanced-textures" => Some(SET_ENHANCED),
+        "remastered-textures" => Some(SET_REMASTERED),
+        _ => None,
+    }
+}
+
+/// A colour file (not a material map or a detailed mesh), as [`scan`] lists.
+pub fn is_colour(p: &Path) -> bool {
+    !is_mesh(p) && map_kind(p).is_none()
+}
+
+/// Cache-id salt of a replacement by set (0 = another mod's colour), so
+/// switching sets never draws a stale GPU copy.
+const SET_SALT: [u64; 3] = [0x6d6f_645f_7465_7821, 0x656e_685f_7465_7821, 0x7265_6d5f_7465_7821];
 
 /// Material map suffixes a pack may add to a texture's file name.
 /// `albedo` is the colour with the painted-in light taken out and `sss`
@@ -184,6 +218,10 @@ pub struct TexturePacks {
     meshes: HashMap<u64, PathBuf>,
     loaded: HashMap<u64, Option<Arc<Replacement>>>,
     dump: Option<Dumper>,
+    /// Upscaled-set colour files by id: index 0 enhanced, 1 remastered.
+    sets: HashMap<u64, [Option<PathBuf>; 2]>,
+    /// [`COLOUR_SET`] when `loaded` was filled.
+    set_now: u8,
 }
 
 struct Dumper {
@@ -238,7 +276,29 @@ impl TexturePacks {
             meshes,
             loaded: HashMap::new(),
             dump,
+            sets: HashMap::new(),
+            set_now: COLOUR_SET.load(Relaxed),
         }
+    }
+
+    /// Adds the upscaled sets' colour files (`(id, path, set)`, see
+    /// [`set_of_mod`]).
+    pub fn with_sets(mut self, files: Vec<(u64, PathBuf, u8)>) -> TexturePacks {
+        for (id, p, set) in files {
+            if let Some(slot) = (set as usize).checked_sub(1).filter(|&i| i < 2) {
+                self.sets.entry(id).or_default()[slot] = Some(p);
+            }
+        }
+        self
+    }
+
+    /// The colour file for `id` and its set (0 = another mod's), if any.
+    fn colour_for(&self, id: u64) -> Option<(&PathBuf, usize)> {
+        if let Some(p) = self.files.get(&id) {
+            return Some((p, 0));
+        }
+        let s = self.sets.get(&id)?;
+        (1..=self.set_now.min(2) as usize).rev().find_map(|set| s[set - 1].as_ref().map(|p| (p, set)))
     }
 
     pub fn len(&self) -> usize {
@@ -246,7 +306,7 @@ impl TexturePacks {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.files.is_empty() && self.maps.is_empty() && self.meshes.is_empty() && self.dump.is_none()
+        self.files.is_empty() && self.maps.is_empty() && self.meshes.is_empty() && self.sets.is_empty() && self.dump.is_none()
     }
 }
 
@@ -313,17 +373,22 @@ impl TextureReplacer for TexturePacks {
                 let _ = d.tx.send((t.id, t.width, t.height, t.texels.clone()));
             }
         }
+        let set = COLOUR_SET.load(Relaxed);
+        if set != self.set_now {
+            self.set_now = set;
+            self.loaded.clear();
+        }
         if let Some(r) = self.loaded.get(&t.id) {
             return r.clone();
         }
         let extra = self.maps.get(&t.id);
-        let r = match self.files.get(&t.id) {
-            Some(path) => match decode_png(path) {
+        let r = match self.colour_for(t.id) {
+            Some((path, set)) => match decode_png(path) {
                 Ok((w, h, texels)) if w > 0 && h > 0 => {
                     let mut maps = material_maps(path);
                     overlay_maps(&mut maps, extra);
                     Some(Arc::new(Replacement {
-                        id: t.id ^ 0x6d6f_645f_7465_7821, // "mod_tex!"
+                        id: t.id ^ SET_SALT[set], // "mod_tex!", "enh_tex!", "rem_tex!"
                         width: w,
                         height: h,
                         texels,
