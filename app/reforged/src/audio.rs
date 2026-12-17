@@ -50,6 +50,9 @@ pub struct AudioOptions {
     pub speaker_volume: f32,
     /// How positional effects are heard (off, binaural HRTF, speakers).
     pub spatial: Mode,
+    /// Smooth sound: sound effects and speech resampled with a cubic
+    /// filter (on) or the straight-line blend used so far (off).
+    pub smooth: bool,
     /// Output devices seen last (names), for the menu. Not saved.
     pub devices: Vec<String>,
     /// The device playing now. Not saved.
@@ -65,6 +68,7 @@ impl Default for AudioOptions {
             speaker: Speaker::Off,
             speaker_volume: 0.8,
             spatial: Mode::Off,
+            smooth: true,
             devices: Vec::new(),
             playing: String::new(),
             path: None,
@@ -112,6 +116,10 @@ impl AudioOptions {
                 self.spatial = Mode::parse(v);
                 continue;
             }
+            if k == "smooth_sound" {
+                self.smooth = !matches!(v.to_ascii_lowercase().as_str(), "off" | "false" | "0");
+                continue;
+            }
             if k == "device" {
                 self.device = if v.is_empty() { "auto".into() } else { v.to_string() };
                 continue;
@@ -146,6 +154,8 @@ impl AudioOptions {
         s += &format!("pad_speaker_volume = {}\n", (self.speaker_volume * 100.0).round() as u32);
         s += "# Positional effects: off (original stereo), hrtf (headphones) or speakers.\n";
         s += &format!("audio_3d = {}\n", self.spatial.key());
+        s += "# Smooth sound: on resamples effects and speech with a cubic filter; off = the plain blend.\n";
+        s += &format!("smooth_sound = {}\n", if self.smooth { "on" } else { "off" });
         s
     }
 
@@ -164,6 +174,7 @@ impl AudioOptions {
         }
         mix::set_speaker(self.speaker, self.speaker_volume);
         spatial::set_mode(self.spatial);
+        sor_audio::spu::set_smooth(self.smooth);
         if self.spatial == Mode::Hrtf {
             // Build the HRIR sphere now (a menu change), not on the first
             // sound in the game.

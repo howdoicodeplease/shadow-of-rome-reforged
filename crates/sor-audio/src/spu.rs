@@ -19,6 +19,19 @@ enum Phase {
     Release,
 }
 
+/// Smooth sound (PC setting, audio.ini `smooth_sound`): voices are
+/// resampled to 48 kHz with a 4-point cubic instead of the straight-line
+/// blend. Host sound only; the game is unaffected.
+static SMOOTH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn set_smooth(on: bool) {
+    SMOOTH.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn smooth() -> bool {
+    SMOOTH.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// One voice's registers and playback state.
 #[derive(Debug, Clone, Default)]
 pub struct Voice {
@@ -40,6 +53,9 @@ pub struct Voice {
     /// Position in the current block, 12-bit fraction.
     pos: u32,
     prev: i16,
+    /// The two samples before `prev` (end of the block before last), for
+    /// the smooth filter. Not in snapshots: after a load they start at 0.
+    prev2: [i16; 2],
     phase: Phase,
     env: i32,
     env_wait: u32,
@@ -66,6 +82,7 @@ impl Voice {
         self.dec = Adpcm::new();
         self.pos = 0;
         self.prev = 0;
+        self.prev2 = [0; 2];
         self.phase = Phase::Attack;
         self.env = 0;
         self.env_wait = 0;
@@ -114,12 +131,37 @@ impl Voice {
         let frac = (self.pos & 0xfff) as i32;
         let cur = i32::from(self.block[idx.min(SAMPLES - 1)]);
         let before = if idx == 0 { i32::from(self.prev) } else { i32::from(self.block[idx - 1]) };
-        let s = before + (((cur - before) * frac) >> 12);
+        let s = if smooth() {
+            // 4-point Hermite (Catmull-Rom) between `before` and `cur`:
+            // a cleaner curve than the straight line, with far less of the
+            // grainy aliasing low-rate samples get at 48 kHz.
+            let at = |k: isize| -> i32 {
+                let j = idx as isize + k;
+                if j >= 0 {
+                    i32::from(self.block[(j as usize).min(SAMPLES - 1)])
+                } else if j == -1 {
+                    i32::from(self.prev)
+                } else {
+                    i32::from(self.prev2[((j + 3) as usize).min(1)])
+                }
+            };
+            let (p0, p1, p2, p3) = (at(-2), before, cur, at(1));
+            let t = frac as f32 / 4096.0;
+            let (a, b, c) = (
+                (-p0 + 3 * p1 - 3 * p2 + p3) as f32 * 0.5,
+                (2 * p0 - 5 * p1 + 4 * p2 - p3) as f32 * 0.5,
+                (p2 - p0) as f32 * 0.5,
+            );
+            (((a * t + b) * t + c) * t + p1 as f32).round().clamp(-32768.0, 32767.0) as i32
+        } else {
+            before + (((cur - before) * frac) >> 12)
+        };
         let env = self.envelope();
         let out = (s * env) >> 15;
         self.pos += u32::from(self.pitch.min(0x3fff));
         while (self.pos >> 12) as usize >= SAMPLES {
             self.pos -= (SAMPLES as u32) << 12;
+            self.prev2 = [self.block[SAMPLES - 3], self.block[SAMPLES - 2]];
             self.prev = self.block[SAMPLES - 1];
             if self.env_wait == u32::MAX {
                 self.phase = Phase::Off;
