@@ -141,9 +141,15 @@ impl Renderer {
 
     /// Path-traced lighting on or off (F1 > Display > Path tracing), and
     /// whether DLSS Ray Reconstruction may denoise it. `SOR_RT_PT=1|0`
-    /// overrides the first. Off (the default) keeps the hybrid ray tracing
-    /// or, with Ray tracing off, the original lighting.
+    /// overrides the first, `SOR_RT_RR=1|0` the second. Off (the default)
+    /// keeps the hybrid ray tracing or, with Ray tracing off, the original
+    /// lighting.
     pub fn set_path_tracing(&mut self, on: bool, ray_reconstruction: bool) {
+        let ray_reconstruction = match std::env::var("SOR_RT_RR").as_deref() {
+            Ok("1") | Ok("on") => true,
+            Ok("0") | Ok("off") => false,
+            _ => ray_reconstruction,
+        };
         self.scene.rt_frame.path_tracing = on;
         self.scene.rt_frame.ray_reconstruction = ray_reconstruction;
         self.rt_apply();

@@ -21,5 +21,10 @@ sor-install.workspace = true
 sor-mod = { path = "../../crates/sor-mod" }
 gpu = { package = "sor-gpu", path = "../../crates/sor-gpu" }
 
+[features]
+# DLSS (Ray Reconstruction for SOR_RT_PT=1 runs); needs DLSS_SDK at build
+# time, as the game's `dlss` feature.
+dlss = ["sor-render/dlss"]
+
 [lints]
 workspace = true

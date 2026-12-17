@@ -189,9 +189,24 @@ pub struct GameRtStats {
 /// Path tracing ([`GameRt::set_path_tracing`]) uses "build", "prepass" and
 /// "copy" too, then "pt_di" (direct light), "pt_gi" (bounce light),
 /// "pt_spec" (specular and the noisy colour), "pt_denoise" (the fallback
-/// denoiser, or taking the host's denoised image) and "pt_composite".
-pub const PHASES: [&str; 13] =
-    ["build", "prepass", "trace", "temporal", "atrous", "resolve", "copy", "composite", "pt_di", "pt_gi", "pt_spec", "pt_denoise", "pt_composite"];
+/// denoiser, or taking the host's denoised image) and "pt_composite". The
+/// host times DLSS Ray Reconstruction as "pt_rr" (`sor_native_rhi::rt_rr`).
+pub const PHASES: [&str; 14] = [
+    "build",
+    "prepass",
+    "trace",
+    "temporal",
+    "atrous",
+    "resolve",
+    "copy",
+    "composite",
+    "pt_di",
+    "pt_gi",
+    "pt_spec",
+    "pt_denoise",
+    "pt_composite",
+    "pt_rr",
+];
 const NPH: usize = PHASES.len();
 
 #[repr(C)]

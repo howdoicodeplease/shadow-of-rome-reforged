@@ -324,6 +324,12 @@ fn run_inner(scene: &Scene, d: Box<dyn Disc + Send>, disc: &DiscArgs, out: &Path
         }
     }
     let mut r = Renderer::new(settings).map_err(|e| e.to_string())?;
+    // Path tracing as the game's F1 setting gives it: SOR_RT_PT=1 turns it
+    // on, and DLSS Ray Reconstruction denoises it unless SOR_RT_RR=0 (needs
+    // a `--features dlss` build; otherwise the path tracer's own denoiser).
+    if matches!(std::env::var("SOR_RT_PT").as_deref(), Ok("1") | Ok("on")) {
+        r.set_path_tracing(true, true);
+    }
     // The mods' texture packs (and their material maps), as the game uses them.
     if let Some(md) = &mods {
         r.set_texture_replacer(md.texture_replacer());

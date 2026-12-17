@@ -28,6 +28,9 @@ fn main() {
         println!("cargo:rustc-link-lib=static=nvsdk_ngx_d");
         // NGX reads the driver's DLSS path from the registry.
         println!("cargo:rustc-link-lib=dylib=advapi32");
+        // NGX's log setup calls GetWindowThreadProcessId; the game gets
+        // user32 from its window code, headless tools (scene-test) do not.
+        println!("cargo:rustc-link-lib=dylib=user32");
     } else {
         println!("cargo:rustc-link-lib=static=nvsdk_ngx");
         println!("cargo:rustc-link-lib=dylib=stdc++");
