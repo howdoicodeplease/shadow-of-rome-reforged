@@ -273,6 +273,7 @@ impl VkNative {
         w.raw_imgs.push((multiply_set, 3, m.factor.view));
         w.samplers.push((multiply_set, 4, st.sampler));
         out.push(Draw {
+            mat: None,
             pipe: DrawPipe::Shadow,
             sets: [vk::DescriptorSet::null(); 2],
             first: 0,

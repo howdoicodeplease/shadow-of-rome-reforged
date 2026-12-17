@@ -1033,3 +1033,121 @@ fn d3d12_post_pass_like_wgpu() {
     }
     drop(r);
 }
+
+/// f16 bits to f32 (the targets are RGBA16F).
+fn half(b: u16) -> f32 {
+    let (s, e, m) = ((b >> 15) as u32, ((b >> 10) & 31) as i32, (b & 1023) as f32);
+    let v = if e == 0 { m / 1024.0 * 2f32.powi(-14) } else { (1.0 + m / 1024.0) * 2f32.powi(e - 15) };
+    if s == 1 { -v } else { v }
+}
+
+/// Largest colour difference between two RGBA16F pictures, in 0..1, and
+/// how many pixels differ by more than `tol`.
+fn diff(a: &[u8], b: &[u8], tol: f32) -> (f32, usize) {
+    let mut worst = 0.0f32;
+    let mut n = 0;
+    for (pa, pb) in a.chunks(8).zip(b.chunks(8)) {
+        let mut d = 0.0f32;
+        for c in 0..3 {
+            let x = half(u16::from_le_bytes([pa[c * 2], pa[c * 2 + 1]]));
+            let y = half(u16::from_le_bytes([pb[c * 2], pb[c * 2 + 1]]));
+            d = d.max((x - y).abs());
+        }
+        worst = worst.max(d);
+        n += (d > tol) as usize;
+    }
+    (worst, n)
+}
+
+/// The scene's textured model parts lit by a key light from the side and
+/// seen in perspective (so materials have an eye).
+fn material_scene() -> Vec<Item> {
+    let mut items = scene();
+    for item in &mut items {
+        if let Item::Models(set) = item {
+            for d in &mut set.draws {
+                d.camera.wc[2][3] = 0.01;
+                // Light 0 along +x (column-major: row 0 of lv is x).
+                d.lights.lv[0] = [0.7, 0.0, 0.0, 0.0];
+                d.lights.lv[2] = [0.7, 0.0, 0.0, 0.0];
+            }
+        }
+    }
+    items
+}
+
+fn vk_picture(
+    dev: &wgpu::Device,
+    q: &wgpu::Queue,
+    ctx: &std::sync::Arc<rhi_vk::Context>,
+    items: &[Item],
+    material: Option<(&[u8], &[u8], sor_native_rhi::Materials)>,
+) -> (Vec<u8>, u64) {
+    let mut r = sor_native_rhi::vk::VkNative::new(ctx.clone(), dev.clone()).expect("native vk");
+    r.upload_mesh(MeshKey { addr: 0x10_0000, generation: 0 }, &model_mesh());
+    r.upload_mesh(BIG, &big_mesh());
+    r.upload_stage_mesh(MeshKey { addr: 0x20_0000, generation: 0 }, &stage_mesh());
+    r.upload_texture(TEX, 8, 8, &checker());
+    if let Some((n, m, mt)) = material {
+        r.upload_material(TEX, 8, 8, n, m);
+        r.prep.materials = mt;
+    }
+    let t = target(dev, q);
+    for item in items {
+        let mut enc = dev.create_command_encoder(&Default::default());
+        pass(&mut enc, &t.cv, &t.dv, false);
+        let vt = sor_native_rhi::vk::VkTarget { color: &t.color, color_view: &t.cv, depth: Some((&t.depth, &t.dv)), t: rhi_target() };
+        let cb = r.encode(&vt, &[item]).expect("recorded");
+        if let Some(i) = q.submit([enc.finish(), cb]) {
+            r.submitted(&i);
+        }
+    }
+    let drawn = r.prep.stats.skipped.get("material shading (drawn)").copied().unwrap_or(0);
+    let pic = read(dev, q, &t.color);
+    drop(r);
+    (pic, drawn)
+}
+
+/// Material shading (`fs_material`): with flat maps and no specular or
+/// subsurface it lights like the game (per pixel instead of per vertex:
+/// within rounding); with a bumpy normal map, skin and specular it changes
+/// the lit parts; off, it changes nothing.
+#[test]
+fn vulkan_material_shading() {
+    let Some(a) = adapter(wgpu::Backends::VULKAN) else {
+        eprintln!("no Vulkan adapter: skipped");
+        return;
+    };
+    let sh = match rhi_vk::shared::open_shared(&a, &desc(&a), &[]) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("rhi-vk: {e}: skipped");
+            return;
+        }
+    };
+    let (dev, q) = (sh.device.clone(), sh.queue.clone());
+    let items = material_scene();
+    let (plain, n0) = vk_picture(&dev, &q, &sh.ctx, &items, None);
+    assert_eq!(n0, 0);
+    // Maps uploaded but materials off: identical.
+    let flat_n: Vec<u8> = (0..64).flat_map(|_| [128u8, 128, 255, 255]).collect();
+    let flat_m: Vec<u8> = (0..64).flat_map(|_| [255u8, 0, 255, 0]).collect();
+    let off = sor_native_rhi::Materials::default();
+    let (same, n1) = vk_picture(&dev, &q, &sh.ctx, &items, Some((&flat_n, &flat_m, off)));
+    assert_eq!(n1, 0);
+    assert_eq!(diff(&plain, &same, 0.0).1, 0, "materials off changed the picture");
+    // Flat maps, no specular/subsurface: the game's lighting per pixel.
+    let quiet = sor_native_rhi::Materials { on: true, specular: 0.0, subsurface: 0.0, normal: 1.0, ao: 1.0 };
+    let (flat, n2) = vk_picture(&dev, &q, &sh.ctx, &items, Some((&flat_n, &flat_m, quiet)));
+    assert!(n2 > 0, "no draw took the material path");
+    let (worst, _) = diff(&plain, &flat, 0.0);
+    assert!(worst <= 2.5 / 255.0, "flat material differs from the game's lighting by {worst}");
+    // Bumps, skin and specular: a visibly different picture.
+    let bumpy_n: Vec<u8> = (0..64u32).flat_map(|i| if (i / 2) % 2 == 0 { [200u8, 128, 220, 255] } else { [56u8, 128, 220, 255] }).collect();
+    let skin_m: Vec<u8> = (0..64).flat_map(|_| [100u8, 0, 255, 255]).collect();
+    let on = sor_native_rhi::Materials { on: true, ..Default::default() };
+    let (rich, _) = vk_picture(&dev, &q, &sh.ctx, &items, Some((&bumpy_n, &skin_m, on)));
+    let (worst, changed) = diff(&plain, &rich, 2.0 / 255.0);
+    assert!(changed > 50 && worst > 0.02, "materials changed too little ({changed} px, worst {worst})");
+    eprintln!("material shading: {changed} px changed, worst {worst}");
+}

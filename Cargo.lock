@@ -2711,6 +2711,7 @@ name = "sor-native-rhi"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "naga",
  "pollster 0.4.0",
  "rhi-dx12",
  "rhi-vk",

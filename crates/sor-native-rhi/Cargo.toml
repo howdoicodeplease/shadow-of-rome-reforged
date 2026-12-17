@@ -20,3 +20,4 @@ rhi-dx12 = { path = "../rhi-dx12", features = ["wgpu"] }
 
 [dev-dependencies]
 pollster = "0.4"
+naga = { version = "31", features = ["wgsl-in"] }

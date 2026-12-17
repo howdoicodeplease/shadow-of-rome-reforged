@@ -78,6 +78,24 @@ impl Rhi {
         }
     }
 
+    /// Material maps (`sor_native_rhi::material_layers`) under a texture
+    /// key, for material shading (`SOR_MATERIALS`).
+    fn has_material(&self, k: u64) -> bool {
+        match self {
+            Rhi::Vk(r) => r.has_material(k),
+            #[cfg(windows)]
+            Rhi::Dx12(r) => r.has_material(k),
+        }
+    }
+
+    fn upload_material(&mut self, k: u64, w: u32, h: u32, normal: &[u8], rmas: &[u8]) {
+        match self {
+            Rhi::Vk(r) => r.upload_material(k, w, h, normal, rmas),
+            #[cfg(windows)]
+            Rhi::Dx12(r) => r.upload_material(k, w, h, normal, rmas),
+        }
+    }
+
     fn drop_texture(&mut self, k: u64) {
         match self {
             Rhi::Vk(r) => r.drop_texture(k),
@@ -161,6 +179,8 @@ pub(crate) struct NativeScene {
     /// the original's content id: the variant's id, size and texels, or
     /// None when the texture can't have one (not opaque).
     parallax: HashMap<u64, Option<std::sync::Arc<ParallaxTex>>>,
+    /// Material shading settings (`SOR_MATERIALS`), read on first use.
+    materials: Option<sor_native_rhi::Materials>,
 }
 
 /// A level texture with its height in alpha (`sor_native::parallax`).
@@ -532,6 +552,9 @@ impl Renderer {
             }
             if let Some(tex0) = tex0 {
                 self.rt_pack_maps(tex0, ctx, mem);
+                if rhi {
+                    self.material_maps_for(tex0, ctx, mem);
+                }
             }
             out.draws.push(d);
         }
@@ -823,6 +846,32 @@ impl NativeScene {
         m.texture = Some(TexRef::Native(t.id));
         m.repeat = nt.clamp.wms() == 0 && nt.clamp.wmt() == 0;
         true
+    }
+}
+
+impl Renderer {
+    /// Material shading (`SOR_MATERIALS`): hands the native backend the
+    /// texture's pack maps (normal, roughness, metal, AO, subsurface) once,
+    /// so its models draw with `fs_material`. Off: nothing happens.
+    fn material_maps_for(&mut self, tex0: u64, ctx: &NativeCtx, mem: &LocalMemory) {
+        let m = *self.scene.materials.get_or_insert_with(sor_native_rhi::Materials::from_env);
+        let Some(r) = self.scene.rhi.as_mut() else { return };
+        r.prep().materials = m;
+        if !m.on {
+            return;
+        }
+        let Some(nt) = ctx.texture(tex0) else { return };
+        let t = nt.texture.get(mem);
+        if r.has_material(t.id) {
+            return;
+        }
+        let Some(rep) = self.texture_replacer.as_mut().and_then(|tr| tr.replace(t)) else { return };
+        let maps: Vec<(&str, u32, u32, &[u32])> = rep.maps.iter().map(|m| (m.kind, m.width, m.height, m.texels.as_slice())).collect();
+        if let Some((w, h, normal, rmas)) = sor_native_rhi::material_layers(&maps) {
+            if let Some(r) = self.scene.rhi.as_mut() {
+                r.upload_material(t.id, w, h, &normal, &rmas);
+            }
+        }
     }
 }
 

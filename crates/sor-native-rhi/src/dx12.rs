@@ -125,7 +125,8 @@ struct Wrapped {
 
 /// One recorded draw of a hand-over.
 enum Draw {
-    Scene { pipe: PipeKey, sets: [DescriptorSet; 2], count: u32 },
+    /// `mat`: a material draw's group 2 (`fs_material`).
+    Scene { pipe: PipeKey, sets: [DescriptorSet; 2], mat: Option<DescriptorSet>, count: u32 },
     Fx(fx::FxDraw),
     Shadow(Box<shadow::ShadowDraw>),
 }
@@ -134,6 +135,12 @@ enum Draw {
 pub struct Dx12Native {
     ctx: Arc<Context>,
     shaders: [Shader; 4],
+    /// `fs_material` (model.wgsl + shaders/model_material.wgsl).
+    material_fs: Shader,
+    /// Group 2 of material draws: constants, normal map, rmas map, sampler.
+    mat_set: SetLayout,
+    /// Material maps by native texture key: (normal, rmas).
+    materials: HashMap<u64, (Image, Image)>,
     model_set: SetLayout,
     stage_set: SetLayout,
     tex_set: SetLayout,
@@ -203,6 +210,16 @@ impl Dx12Native {
             Shader::from_wgsl(&ctx, crate::STAGE_WGSL, Stage::Vertex, "vs")?,
             Shader::from_wgsl(&ctx, crate::STAGE_WGSL, Stage::Fragment, "fs")?,
         ];
+        let material_fs = Shader::from_wgsl(&ctx, &crate::model_material_wgsl(), Stage::Fragment, "fs_material")?;
+        let mat_set = SetLayout::new(
+            &ctx,
+            &[
+                uniform(),
+                Binding { binding: 1, kind: BindKind::Texture, count: 1 },
+                Binding { binding: 2, kind: BindKind::Texture, count: 1 },
+                Binding { binding: 3, kind: BindKind::Sampler, count: 1 },
+            ],
+        )?;
         let model_set = SetLayout::new(&ctx, &[uniform(), storage(1), storage(2), storage(3), storage(4)])?;
         let stage_set = SetLayout::new(&ctx, &[uniform(), storage(1), storage(2)])?;
         let tex_set = SetLayout::new(
@@ -243,6 +260,9 @@ impl Dx12Native {
         Ok(Dx12Native {
             ctx,
             shaders,
+            material_fs,
+            mat_set,
+            materials: HashMap::new(),
             model_set,
             stage_set,
             tex_set,
@@ -334,6 +354,35 @@ impl Dx12Native {
         self.prep.textures.insert(key, [width, height]);
     }
 
+    /// Uploads a texture's material maps (`crate::material_layers`: RGBA8
+    /// normal and roughness/metal/AO/subsurface, mipmapped) under its key.
+    pub fn upload_material(&mut self, key: u64, width: u32, height: u32, normal: &[u8], rmas: &[u8]) {
+        let mut make = |data: &[u8], name: &str| {
+            let levels = texture_levels(width, height, data, true);
+            let img = Image::new(
+                &self.ctx,
+                width,
+                height,
+                DXGI_FORMAT_R8G8B8A8_UNORM,
+                ImageUsage::SAMPLED | ImageUsage::COPY_DST,
+                levels.len() as u32,
+                name,
+            )
+            .expect("native: material memory");
+            self.uploads.push(image_upload(&self.ctx, &img, &levels));
+            img
+        };
+        let pair = (make(normal, "material normal"), make(rmas, "material rmas"));
+        if let Some((a, b)) = self.materials.insert(key, pair) {
+            self.slots[self.cur].garbage.images.extend([a, b]);
+        }
+        self.prep.material_maps.insert(key);
+    }
+
+    pub fn has_material(&self, key: u64) -> bool {
+        self.materials.contains_key(&key)
+    }
+
     pub fn has_texture(&self, key: u64) -> bool {
         self.textures.contains_key(&key)
     }
@@ -342,7 +391,11 @@ impl Dx12Native {
         if let Some(old) = self.textures.remove(&key) {
             self.slots[self.cur].garbage.images.push(old);
         }
+        if let Some((a, b)) = self.materials.remove(&key) {
+            self.slots[self.cur].garbage.images.extend([a, b]);
+        }
         self.prep.textures.remove(&key);
+        self.prep.material_maps.remove(&key);
     }
 
     /// Each VSync: history moves on; the next slot is reused once the GPU
@@ -392,6 +445,7 @@ impl Dx12Native {
             5 => self.shadow.as_ref().expect("shadows made before their sets").set_multiply(),
             6 => &self.gs.as_ref().expect("gs made before its sets").uset,
             7 => &self.gs.as_ref().expect("gs made before its sets").tset,
+            8 => &self.mat_set,
             _ => &self.tex_set,
         };
         alloc_in(&ctx, &mut self.slots[self.cur], layout)
@@ -402,9 +456,12 @@ impl Dx12Native {
             return Ok(());
         }
         let (vs, fs, set) = match key.kind {
+            Kind::Model if key.material => (&self.shaders[0], &self.material_fs, &self.model_set),
             Kind::Model => (&self.shaders[0], &self.shaders[1], &self.model_set),
             Kind::Stage => (&self.shaders[2], &self.shaders[3], &self.stage_set),
         };
+        let sets3 = [set, &self.tex_set, &self.mat_set];
+        let sets: &[&SetLayout] = if key.material { &sets3 } else { &sets3[..2] };
         use rhi_dx12::pipeline as p;
         let blend = |src, dst, op| {
             Some(p::Blend { src, dst, op, src_alpha: D3D12_BLEND_ONE, dst_alpha: D3D12_BLEND_ZERO, op_alpha: D3D12_BLEND_OP_ADD })
@@ -441,7 +498,7 @@ impl Dx12Native {
                 front_ccw: true,
                 color: &color,
                 depth,
-                sets: &[set, &self.tex_set],
+                sets,
                 push: 0,
             },
         )?;
@@ -546,11 +603,14 @@ impl Dx12Native {
         );
         for d in &draws {
             match d {
-                Draw::Scene { pipe, sets, count } => {
+                Draw::Scene { pipe, sets, mat, count } => {
                     let Some(p) = self.pipes.get(pipe) else { continue };
                     p.bind(&cl);
                     p.bind_set(&cl, 0, &sets[0]);
                     p.bind_set(&cl, 1, &sets[1]);
+                    if let Some(ms) = mat {
+                        p.bind_set(&cl, 2, ms);
+                    }
                     // SAFETY: recording list with pipeline, root tables and targets set.
                     unsafe { cl.DrawInstanced(*count, 1, 0, 0) };
                 }
@@ -588,6 +648,12 @@ impl Dx12Native {
                 return None;
             }
         }
+        // Material draws: their maps must be here too.
+        if let Rec::Model { material: Some((k, _)), .. } = r {
+            if pipe.material && !self.materials.contains_key(k) {
+                return None;
+            }
+        }
         match r {
             Rec::Model { mesh, .. } if !self.meshes.contains_key(mesh) => return None,
             Rec::Stage { mesh, .. } if !self.stage_meshes.contains_key(mesh) => return None,
@@ -604,7 +670,22 @@ impl Dx12Native {
             pool.write_sampler(&set1, 1, &self.samplers[sampler]);
         }
         match r {
-            Rec::Model { params, mesh, joints, prev_joints, vertices, continuous, .. } => {
+            Rec::Model { params, mesh, joints, prev_joints, vertices, continuous, material, .. } => {
+                let mat = match material {
+                    Some((k, mp)) if pipe.material => {
+                        let ms = self.alloc_set(8);
+                        let slot = &mut self.slots[self.cur];
+                        let u = slot.arena.alloc(&ctx, bytemuck::bytes_of(mp));
+                        let pool = &slot.pools[slot.pool_at];
+                        let (nm, rm) = &self.materials[k];
+                        pool.write_buffer(&ms, 0, BindKind::Uniform, &slot.arena.chunks[u.0], u.1, std::mem::size_of_val(mp) as u64);
+                        pool.write_image(&ms, 1, 0, BindKind::Texture, nm);
+                        pool.write_image(&ms, 2, 0, BindKind::Texture, rm);
+                        pool.write_sampler(&ms, 3, &self.samplers[5]);
+                        Some(ms)
+                    }
+                    _ => None,
+                };
                 let set0 = self.alloc_set(0);
                 let mats = |j: &[sor_native::items::Mat4]| -> Vec<u8> {
                     if j.is_empty() {
@@ -630,7 +711,7 @@ impl Dx12Native {
                 }
                 pool.write_buffer(&set0, 3, BindKind::StorageRead, &ch[j.0], j.1, jb.len() as u64);
                 pool.write_buffer(&set0, 4, BindKind::StorageRead, &ch[pj.0], pj.1, pb.len() as u64);
-                Some(Draw::Scene { pipe, sets: [set0, set1], count: *vertices })
+                Some(Draw::Scene { pipe, sets: [set0, set1], mat, count: *vertices })
             }
             Rec::Stage { params, mesh, first, count, per, .. } => {
                 let set0 = self.alloc_set(1);
@@ -644,7 +725,7 @@ impl Dx12Native {
                 // The group's triangles from the view's start: D3D's
                 // SV_VertexID starts at 0 whatever the draw's start.
                 pool.write_buffer(&set0, 2, BindKind::StorageRead, &m.tris, *first as u64 * 4, *count as u64 * 4);
-                Some(Draw::Scene { pipe, sets: [set0, set1], count: count * per })
+                Some(Draw::Scene { pipe, sets: [set0, set1], mat: None, count: count * per })
             }
         }
     }

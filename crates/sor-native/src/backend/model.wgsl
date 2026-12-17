@@ -62,6 +62,10 @@ struct VOut {
     // DLSS, FSR and XeSS take it (scaled by the integration if an SDK wants
     // another unit).
     @location(2) @interpolate(linear) motion: vec2<f32>,
+    // World position and normal times Q (divide by stq.z, like S/T), for
+    // per-pixel material shading (sor-native-rhi shaders/model_material.wgsl).
+    @location(3) @interpolate(linear) wq: vec3<f32>,
+    @location(4) @interpolate(linear) nq: vec3<f32>,
 };
 
 fn joint(addr: u32) -> mat4x4<f32> {
@@ -125,6 +129,7 @@ struct Rec {
     p: vec3<f32>,
     col: vec3<f32>,
     uv: vec2<f32>,
+    n: vec3<f32>,
 };
 
 // Smallest clip w a clipped piece keeps (reference.rs CLIP_MIN_W).
@@ -151,6 +156,7 @@ fn cut(p: Rec, q: Rec, pl: u32) -> Rec {
     r.p = (q.p - p.p) * t + p.p;
     r.col = (q.col - p.col) * t + p.col;
     r.uv = (q.uv - p.uv) * t + p.uv;
+    r.n = (q.n - p.n) * t + p.n;
     return r;
 }
 
@@ -178,7 +184,7 @@ fn dropped() -> VOut {
 
 // The GS vertex of a world point. `motion_from`: last frame's world
 // position of the same point (only used when P.jitter.z != 0).
-fn gs_vertex(pw: vec3<f32>, uv: vec2<f32>, rgb: vec3<f32>, prev: vec3<f32>) -> VOut {
+fn gs_vertex(pw: vec3<f32>, uv: vec2<f32>, rgb: vec3<f32>, prev: vec3<f32>, nw: vec3<f32>) -> VOut {
     var o: VOut;
     let s = P.ws * vec4(pw, 1.0);
     let q = 1.0 / s.w;
@@ -194,6 +200,8 @@ fn gs_vertex(pw: vec3<f32>, uv: vec2<f32>, rgb: vec3<f32>, prev: vec3<f32>) -> V
     }
     o.color = vec4(rgb, P.misc.x);
     o.stq = vec3(uv * q, q);
+    o.wq = pw * q;
+    o.nq = nw * q;
     return o;
 }
 
@@ -275,6 +283,7 @@ fn vs(@builtin(vertex_index) vi: u32) -> VOut {
         // three for a clipped piece.
         if (c == corner || clip) {
             recs[c].col = colour(v, m);
+            recs[c].n = (m * vec4(v.normal, 0.0)).xyz;
             prev[c] = recs[c].p;
             if (P.jitter.z != 0.0) {
                 prev[c] = (skin_with(v, true) * vec4(v.pos, 1.0)).xyz;
@@ -291,7 +300,7 @@ fn vs(@builtin(vertex_index) vi: u32) -> VOut {
             return dropped();
         }
         let r = recs[corner];
-        return gs_vertex(r.p, r.uv, r.col, prev[corner]);
+        return gs_vertex(r.p, r.uv, r.col, prev[corner], r.n);
     }
     if ((flags[0] & flags[1] & flags[2]) != 0u) {
         return dropped();
@@ -340,7 +349,7 @@ fn vs(@builtin(vertex_index) vi: u32) -> VOut {
     let r = a[idx];
     // Motion for a clipped point: the piece moves with its triangle; use
     // this frame's point (no history for generated vertices).
-    return gs_vertex(r.p, r.uv, trunc(clamp(r.col, vec3(0.0), vec3(255.0))), r.p);
+    return gs_vertex(r.p, r.uv, trunc(clamp(r.col, vec3(0.0), vec3(255.0))), r.p, r.n);
 }
 
 // Output convention shared with sor-render: rgb / 255, alpha / 128.

@@ -23,6 +23,9 @@ use sor_native::items::{Blend, DepthTest, Item, MeshKey, ModelMesh, StageMesh};
 use crate::prep_more::FxKey;
 use crate::{sampler_descs, texture_levels, Kind, PipeKey, Prep, Rec, Target, Tex, SAMPLERS};
 
+/// Sampler slot the material maps are read with (smooth, repeating).
+const MATERIAL_SAMPLER: usize = 5;
+
 mod fs;
 mod fx;
 pub mod gs;
@@ -151,6 +154,12 @@ struct Mesh {
 pub struct VkNative {
     ctx: Arc<Context>,
     shaders: [Shader; 4],
+    /// `fs_material` (model.wgsl + shaders/model_material.wgsl).
+    material_fs: Shader,
+    /// Group 2 of material draws: constants, normal map, rmas map, sampler.
+    mat_set: SetLayout,
+    /// Material maps by native texture key: (normal, rmas).
+    materials: HashMap<u64, (Image, Image)>,
     model_set: SetLayout,
     stage_set: SetLayout,
     tex_set: SetLayout,
@@ -222,6 +231,17 @@ impl VkNative {
             Shader::from_wgsl(&ctx, crate::STAGE_WGSL, Stage::Vertex, "vs")?,
             Shader::from_wgsl(&ctx, crate::STAGE_WGSL, Stage::Fragment, "fs")?,
         ];
+        let material_fs = Shader::from_wgsl(&ctx, &crate::model_material_wgsl(), Stage::Fragment, "fs_material")?;
+        let frag = |binding, kind| Binding { binding, kind, count: 1, stages: vk::ShaderStageFlags::FRAGMENT };
+        let mat_set = SetLayout::new(
+            &ctx,
+            &[
+                frag(0, vk::DescriptorType::UNIFORM_BUFFER),
+                frag(1, vk::DescriptorType::SAMPLED_IMAGE),
+                frag(2, vk::DescriptorType::SAMPLED_IMAGE),
+                frag(3, vk::DescriptorType::SAMPLER),
+            ],
+        )?;
         let model_set = SetLayout::new(&ctx, &[uniform(), storage(1), storage(2), storage(3), storage(4)])?;
         let stage_set = SetLayout::new(&ctx, &[uniform(), storage(1), storage(2)])?;
         let tex_set = SetLayout::new(
@@ -275,6 +295,9 @@ impl VkNative {
             ctx,
             device,
             shaders,
+            material_fs,
+            mat_set,
+            materials: HashMap::new(),
             model_set,
             stage_set,
             tex_set,
@@ -393,6 +416,38 @@ impl VkNative {
         self.prep.textures.insert(key, [width, height]);
     }
 
+    /// Uploads a texture's material maps (`crate::material_layers`: RGBA8
+    /// normal and roughness/metal/AO/subsurface, mipmapped) under its key.
+    /// Models drawn with that texture get material shading while
+    /// `prep.materials` is on.
+    pub fn upload_material(&mut self, key: u64, width: u32, height: u32, normal: &[u8], rmas: &[u8]) {
+        let mut make = |data: &[u8], name: &str| {
+            let levels = texture_levels(width, height, data, true);
+            let img = Image::new(
+                &self.ctx,
+                width,
+                height,
+                vk::Format::R8G8B8A8_UNORM,
+                vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+                levels.len() as u32,
+                name,
+            )
+            .expect("native: material memory");
+            let src = levels.iter().map(|(_, _, d)| staging(&self.ctx, d)).collect();
+            self.uploads.push(Upload::Image { src, dst: img.raw, levels: levels.iter().map(|l| (l.0, l.1)).collect() });
+            img
+        };
+        let pair = (make(normal, "material normal"), make(rmas, "material rmas"));
+        if let Some((a, b)) = self.materials.insert(key, pair) {
+            self.slots[self.cur].garbage.images.extend([a, b]);
+        }
+        self.prep.material_maps.insert(key);
+    }
+
+    pub fn has_material(&self, key: u64) -> bool {
+        self.materials.contains_key(&key)
+    }
+
     pub fn has_texture(&self, key: u64) -> bool {
         self.textures.contains_key(&key)
     }
@@ -401,7 +456,11 @@ impl VkNative {
         if let Some(old) = self.textures.remove(&key) {
             self.slots[self.cur].garbage.images.push(old);
         }
+        if let Some((a, b)) = self.materials.remove(&key) {
+            self.slots[self.cur].garbage.images.extend([a, b]);
+        }
         self.prep.textures.remove(&key);
+        self.prep.material_maps.remove(&key);
     }
 
     /// Each VSync: motion history moves on, and the next slot of per-frame
@@ -441,6 +500,7 @@ impl VkNative {
             Kind3::Model => &self.model_set,
             Kind3::Stage => &self.stage_set,
             Kind3::Tex => &self.tex_set,
+            Kind3::Material => &self.mat_set,
             Kind3::Fx => &self.fx.as_ref().expect("fx made before its sets").set,
             Kind3::GsUniform => &self.gs.as_ref().expect("gs made before its sets").uset,
             Kind3::GsTex => &self.gs.as_ref().expect("gs made before its sets").tset,
@@ -467,9 +527,12 @@ impl VkNative {
             return Ok(());
         }
         let (vs, fs, set) = match key.kind {
+            Kind::Model if key.material => (&self.shaders[0], &self.material_fs, &self.model_set),
             Kind::Model => (&self.shaders[0], &self.shaders[1], &self.model_set),
             Kind::Stage => (&self.shaders[2], &self.shaders[3], &self.stage_set),
         };
+        let sets3 = [set, &self.tex_set, &self.mat_set];
+        let sets: &[&SetLayout] = if key.material { &sets3 } else { &sets3[..2] };
         use rhi_vk::pipeline as p;
         let blend = |src, dst, op| {
             Some(p::Blend { src, dst, op, src_alpha: vk::BlendFactor::ONE, dst_alpha: vk::BlendFactor::ZERO, op_alpha: vk::BlendOp::ADD })
@@ -507,7 +570,7 @@ impl VkNative {
                 front_ccw: true,
                 color: &color,
                 depth,
-                sets: &[set, &self.tex_set],
+                sets,
                 push: 0,
             },
         )?;
@@ -578,7 +641,22 @@ impl VkNative {
             let set1 = self.alloc_set(Kind3::Tex);
             img_infos.push((set1, view, self.samplers[sampler]));
             match r {
-                Rec::Model { params, mesh, joints, prev_joints, vertices, continuous, .. } => {
+                Rec::Model { params, mesh, joints, prev_joints, vertices, continuous, material, .. } => {
+                    // Material draws: group 2 (constants, maps, sampler).
+                    let mat = match material {
+                        Some((k, mp)) if pipe.material => {
+                            let Some((nm, rm)) = self.materials.get(k).map(|(a, b)| (a.view, b.view)) else { continue };
+                            let ms = self.alloc_set(Kind3::Material);
+                            let u = self.slots[self.cur].arena.alloc(ctx, bytemuck::bytes_of(mp));
+                            let info = vk::DescriptorBufferInfo { buffer: u.0, offset: u.1, range: std::mem::size_of_val(mp) as u64 };
+                            buf_infos.push((ms, 0, vk::DescriptorType::UNIFORM_BUFFER, info));
+                            w.raw_imgs.push((ms, 1, nm));
+                            w.raw_imgs.push((ms, 2, rm));
+                            w.samplers.push((ms, 3, self.samplers[MATERIAL_SAMPLER]));
+                            Some(ms)
+                        }
+                        _ => None,
+                    };
                     let Some(m) = self.meshes.get(mesh) else { continue };
                     let t = if *continuous { m.tris_cont.as_ref().unwrap_or(&m.tris) } else { &m.tris };
                     let (verts, tris) = (m.verts.raw, t.raw);
@@ -603,7 +681,7 @@ impl VkNative {
                     buf_infos.push((set0, 2, vk::DescriptorType::STORAGE_BUFFER, info((tris, 0), tsize)));
                     buf_infos.push((set0, 3, vk::DescriptorType::STORAGE_BUFFER, info(j, jb.len() as u64)));
                     buf_infos.push((set0, 4, vk::DescriptorType::STORAGE_BUFFER, info(pj, pb.len() as u64)));
-                    draws.push(Draw { pipe: DrawPipe::Scene(pipe), sets: [set0, set1], first: 0, count: *vertices, vb: None, fix: 1.0, shadow: None });
+                    draws.push(Draw { pipe: DrawPipe::Scene(pipe), sets: [set0, set1], mat, first: 0, count: *vertices, vb: None, fix: 1.0, shadow: None });
                 }
                 Rec::Stage { params, mesh, first, count, per, .. } => {
                     let Some(m) = self.stage_meshes.get(mesh) else { continue };
@@ -615,7 +693,7 @@ impl VkNative {
                     buf_infos.push((set0, 0, vk::DescriptorType::UNIFORM_BUFFER, info(u, std::mem::size_of_val(params) as u64)));
                     buf_infos.push((set0, 1, vk::DescriptorType::STORAGE_BUFFER, info((verts, 0), vsize)));
                     buf_infos.push((set0, 2, vk::DescriptorType::STORAGE_BUFFER, info((tris, 0), tsize)));
-                    draws.push(Draw { pipe: DrawPipe::Scene(pipe), sets: [set0, set1], first: first * per, count: count * per, vb: None, fix: 1.0, shadow: None });
+                    draws.push(Draw { pipe: DrawPipe::Scene(pipe), sets: [set0, set1], mat: None, first: first * per, count: count * per, vb: None, fix: 1.0, shadow: None });
                 }
             }
         }
@@ -732,6 +810,9 @@ impl VkNative {
                     let Some(p) = p else { continue };
                     p.bind(cb);
                     d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, p.layout, 0, &dr.sets, &[]);
+                    if let Some(ms) = dr.mat {
+                        d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, p.layout, 2, &[ms], &[]);
+                    }
                     if let Some((buf, off)) = dr.vb {
                         d.cmd_bind_vertex_buffers(cb, 0, &[buf], &[off]);
                         d.cmd_set_blend_constants(cb, &[dr.fix; 4]);
@@ -769,6 +850,7 @@ enum Kind3 {
     Model,
     Stage,
     Tex,
+    Material,
     Fx,
     GsUniform,
     GsTex,
@@ -790,6 +872,8 @@ enum DrawPipe {
 struct Draw {
     pipe: DrawPipe,
     sets: [vk::DescriptorSet; 2],
+    /// Material draws: their group 2.
+    mat: Option<vk::DescriptorSet>,
     first: u32,
     count: u32,
     /// Vertex buffer input (fx), and the blend constant.

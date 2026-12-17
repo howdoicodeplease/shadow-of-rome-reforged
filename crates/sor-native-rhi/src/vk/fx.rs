@@ -152,6 +152,7 @@ impl VkNative {
             ));
             w.imgs.push((set1, view, self.samplers[r.sampler]));
             out.push(Draw {
+                mat: None,
                 pipe: DrawPipe::Fx(r.key),
                 sets: [set0, set1],
                 first: 0,

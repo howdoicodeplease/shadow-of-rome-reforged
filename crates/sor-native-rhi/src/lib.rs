@@ -33,6 +33,111 @@ pub mod dx12;
 /// The shaders, shared with the wgpu backend.
 pub const MODEL_WGSL: &str = include_str!("../../sor-native/src/backend/model.wgsl");
 pub const STAGE_WGSL: &str = include_str!("../../sor-native/src/backend/stage.wgsl");
+/// Per-pixel material shading for models (`fs_material`): appended to
+/// [`MODEL_WGSL`], see [`model_material_wgsl`].
+pub const MATERIAL_WGSL: &str = include_str!("../shaders/model_material.wgsl");
+
+/// `model.wgsl` with the material fragment entry `fs_material` added.
+pub fn model_material_wgsl() -> String {
+    format!("{MODEL_WGSL}\n{MATERIAL_WGSL}")
+}
+
+/// `model_material.wgsl`'s `MatParams` (group 2, binding 0).
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable, Debug, PartialEq)]
+pub struct MaterialParams {
+    /// xyz: camera position in world space.
+    pub eye: [f32; 4],
+    /// Specular, subsurface, normal and AO strength.
+    pub tune: [f32; 4],
+}
+
+/// Material shading settings (`SOR_MATERIALS`, see [`Materials::from_env`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Materials {
+    pub on: bool,
+    pub specular: f32,
+    pub subsurface: f32,
+    pub normal: f32,
+    pub ao: f32,
+}
+
+impl Default for Materials {
+    fn default() -> Self {
+        Materials { on: false, specular: 1.0, subsurface: 1.0, normal: 1.0, ao: 1.0 }
+    }
+}
+
+impl Materials {
+    /// `SOR_MATERIALS=1` turns it on; `SOR_MATERIALS=spec,sss,normal,ao`
+    /// (numbers, e.g. `1,1.5,1,1`) turns it on with those strengths;
+    /// unset or `0` is off.
+    pub fn from_env() -> Materials {
+        Self::parse(std::env::var("SOR_MATERIALS").ok().as_deref())
+    }
+
+    pub fn parse(v: Option<&str>) -> Materials {
+        let mut m = Materials::default();
+        let Some(v) = v.map(str::trim).filter(|v| !v.is_empty() && *v != "0" && !v.eq_ignore_ascii_case("off")) else {
+            return m;
+        };
+        m.on = true;
+        let nums: Vec<f32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+        if nums.len() == 4 {
+            [m.specular, m.subsurface, m.normal, m.ao] = [nums[0], nums[1], nums[2], nums[3]];
+        }
+        m
+    }
+}
+
+/// A texture's material maps for `model_material.wgsl`: RGBA8 `normal`
+/// (rgb) and `rmas` (roughness, metal, AO, subsurface), both at the normal
+/// map's size. `maps` are (kind, width, height, RGBA8 texels as the pack
+/// loader stores them: r in the low byte). `None` without a normal map.
+pub fn material_layers(maps: &[(&str, u32, u32, &[u32])]) -> Option<(u32, u32, Vec<u8>, Vec<u8>)> {
+    let &(_, w, h, nt) = maps.iter().find(|m| m.0 == "normal" && m.1 > 0 && m.2 > 0 && m.3.len() >= (m.1 * m.2) as usize)?;
+    let n = (w * h) as usize;
+    let normal: Vec<u8> = nt[..n].iter().flat_map(|&t| [t as u8, (t >> 8) as u8, (t >> 16) as u8, 255]).collect();
+    // Each grey map resampled (nearest) to the normal map's size.
+    let grey = |kind: &str, default: u8| -> Vec<u8> {
+        match maps.iter().find(|m| m.0 == kind && m.1 > 0 && m.2 > 0 && m.3.len() >= (m.1 * m.2) as usize) {
+            Some(&(_, mw, mh, mt)) => (0..n)
+                .map(|i| {
+                    let (x, y) = ((i as u32 % w) * mw / w, (i as u32 / w) * mh / h);
+                    mt[(y * mw + x) as usize] as u8
+                })
+                .collect(),
+            None => vec![default; n],
+        }
+    };
+    let (r, m, a, s) = (grey("roughness", 160), grey("metal", 0), grey("ao", 255), grey("sss", 0));
+    let rmas: Vec<u8> = (0..n).flat_map(|i| [r[i], m[i], a[i], s[i]]).collect();
+    Some((w, h, normal, rmas))
+}
+
+/// The camera position in world space: the point `Wc` maps to x = y = w =
+/// 0 (rows 0, 1 and 3 of the world-to-clip matrix). `None` for an
+/// orthographic camera.
+pub fn eye_of(wc: &Mat4) -> Option<[f32; 3]> {
+    // k_r = sum_c wc[c][r] * p_c + wc[3][r], for r in {0, 1, 3}.
+    let row = |r: usize| [wc[0][r] as f64, wc[1][r] as f64, wc[2][r] as f64, wc[3][r] as f64];
+    let (a, b, c) = (row(0), row(1), row(3));
+    let det3 = |x: [f64; 3], y: [f64; 3], z: [f64; 3]| x[0] * (y[1] * z[2] - y[2] * z[1]) - x[1] * (y[0] * z[2] - y[2] * z[0]) + x[2] * (y[0] * z[1] - y[1] * z[0]);
+    let m = [[a[0], a[1], a[2]], [b[0], b[1], b[2]], [c[0], c[1], c[2]]];
+    let rhs = [-a[3], -b[3], -c[3]];
+    let d = det3(m[0], m[1], m[2]);
+    if d.abs() < 1e-12 {
+        return None;
+    }
+    let col = |k: usize| -> f64 {
+        let mut mm = m;
+        for (r, row) in mm.iter_mut().enumerate() {
+            row[k] = rhs[r];
+        }
+        det3(mm[0], mm[1], mm[2]) / d
+    };
+    Some([col(0) as f32, col(1) as f32, col(2) as f32])
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -114,6 +219,9 @@ pub struct PipeKey {
     pub depth: Option<(DepthTest, bool)>,
     /// Colour without alpha ([`Material::alpha_fail`]).
     pub rgb_only: bool,
+    /// Models only: per-pixel material shading (`fs_material`, a third
+    /// descriptor set with the texture's maps).
+    pub material: bool,
 }
 
 /// The target an item draws into, as the renderer has it.
@@ -173,6 +281,9 @@ pub enum Rec {
         /// The clipping programs read the continuous strip.
         continuous: bool,
         vertices: u32,
+        /// With `pipe.material`: the texture whose maps to bind, and the
+        /// material constants.
+        material: Option<(u64, MaterialParams)>,
     },
     Stage {
         pipe: PipeKey,
@@ -370,6 +481,10 @@ pub struct Prep {
     /// Parallax relief depth of native textures that carry a height in
     /// alpha (`sor_native::parallax`), by key; as the wgpu backend's.
     pub parallax: HashMap<u64, f32>,
+    /// Material shading (off: every draw exactly as before).
+    pub materials: Materials,
+    /// Textures (native keys) whose material maps the backend holds.
+    pub material_maps: std::collections::HashSet<u64>,
     pub stats: Stats,
 }
 
@@ -486,10 +601,35 @@ impl Prep {
             fx: d.program.fx(),
         };
         let prev_joints = prev.map(|p| p.0.clone());
+        // Material shading: lit programs, MODULATE with a texture that has
+        // maps, a perspective camera.
+        let material = match tex {
+            Tex::Native(k)
+                if self.materials.on
+                    && matches!(program, 0 | 1 | 2 | 5 | 6)
+                    && m.tfx == TexFunc::Modulate
+                    && self.material_maps.contains(&k) =>
+            {
+                eye_of(&d.camera.wc).map(|e| {
+                    let mt = &self.materials;
+                    (k, MaterialParams { eye: [e[0], e[1], e[2], 1.0], tune: [mt.specular, mt.subsurface, mt.normal, mt.ao] })
+                })
+            }
+            _ => None,
+        };
+        if material.is_some() {
+            *self.stats.skipped.entry("material shading (drawn)").or_default() += 1;
+        }
         self.stats.triangles += tri_count as u64;
         self.current.insert(d.part, (d.joints.clone(), d.camera.ws));
         out.push(Rec::Model {
-            pipe: PipeKey { kind: Kind::Model, blend: pipe_blend(m.blend), depth: Self::depth_key(m, t.has_depth), rgb_only: m.alpha_fail },
+            pipe: PipeKey {
+                kind: Kind::Model,
+                blend: pipe_blend(m.blend),
+                depth: Self::depth_key(m, t.has_depth),
+                rgb_only: m.alpha_fail,
+                material: material.is_some(),
+            },
             params,
             mesh: d.mesh,
             joints: d.joints.clone(),
@@ -498,6 +638,7 @@ impl Prep {
             sampler: self.sampler(m, true),
             continuous,
             vertices: tri_count * if continuous { 9 } else { 3 },
+            material,
         });
     }
 
@@ -551,7 +692,13 @@ impl Prep {
                 ],
             };
             recs.push(Rec::Stage {
-                pipe: PipeKey { kind: Kind::Stage, blend: pipe_blend(m.blend), depth: Self::depth_key(m, t.has_depth), rgb_only: m.alpha_fail },
+                pipe: PipeKey {
+                    kind: Kind::Stage,
+                    blend: pipe_blend(m.blend),
+                    depth: Self::depth_key(m, t.has_depth),
+                    rgb_only: m.alpha_fail,
+                    material: false,
+                },
                 params,
                 mesh: d.mesh,
                 first,
@@ -583,6 +730,56 @@ mod tests {
         assert_eq!(std::mem::size_of::<StageParams>(), 4 * 64 + 4 * 16 + 64 + 16);
         assert_eq!(std::mem::size_of::<GpuModelVertex>(), 48);
         assert_eq!(std::mem::size_of::<GpuStageVertex>(), 32);
+    }
+
+    #[test]
+    fn eye_is_the_projection_centre() {
+        // A camera at (10, 20, 30) looking down -z: clip = P * (p - eye).
+        let e = [10.0f32, 20.0, 30.0];
+        // Column-major: x' = x - ex, y' = y - ey, w' = -(z - ez).
+        let wc: Mat4 = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 0.5, -1.0], [-e[0], -e[1], 1.0, e[2]]];
+        let got = eye_of(&wc).unwrap();
+        for i in 0..3 {
+            assert!((got[i] - e[i]).abs() < 1e-4, "{got:?}");
+        }
+        // Orthographic: no eye.
+        let ortho: Mat4 = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        assert!(eye_of(&ortho).is_none());
+    }
+
+    #[test]
+    fn material_layers_pack_and_resample() {
+        let normal = [0x00ff_8080u32; 4]; // 2x2
+        let rough = [0x40u32]; // 1x1
+        let sss = [0x10u32, 0x20, 0x30, 0x40];
+        let maps: Vec<(&str, u32, u32, &[u32])> = vec![("normal", 2, 2, &normal), ("roughness", 1, 1, &rough), ("sss", 2, 2, &sss)];
+        let (w, h, n, rmas) = material_layers(&maps).unwrap();
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(&n[..4], &[0x80, 0x80, 0xff, 255]);
+        // roughness everywhere 0x40, metal 0, AO 255, sss per texel.
+        assert_eq!(&rmas[..8], &[0x40, 0, 255, 0x10, 0x40, 0, 255, 0x20]);
+        assert!(material_layers(&[("roughness", 1, 1, &rough)]).is_none());
+    }
+
+    #[test]
+    fn materials_env() {
+        assert!(!Materials::parse(None).on);
+        assert!(!Materials::parse(Some("0")).on);
+        assert!(Materials::parse(Some("1")).on);
+        let m = Materials::parse(Some("2,1.5,1,0.5"));
+        assert!(m.on && m.specular == 2.0 && m.subsurface == 1.5 && m.ao == 0.5);
+    }
+
+    #[test]
+    fn material_shader_parses() {
+        let src = model_material_wgsl();
+        let module = naga::front::wgsl::parse_str(&src).expect("model + material WGSL");
+        assert!(module.entry_points.iter().any(|e| e.name == "fs_material"));
+        assert!(module.entry_points.iter().any(|e| e.name == "fs"));
+        let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+            .validate(&module)
+            .expect("valid");
+        let _ = info;
     }
 
     #[test]
