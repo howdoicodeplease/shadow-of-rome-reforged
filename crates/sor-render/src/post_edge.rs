@@ -35,7 +35,7 @@
 
 use std::borrow::Cow;
 
-use wgpu::util::DeviceExt;
+use gpu::util::DeviceExt;
 
 use crate::native_post::PostCtx;
 use crate::TARGET_FORMAT;
@@ -435,25 +435,25 @@ enum Write {
     Blend,
 }
 
-fn layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
-    let tex = |binding| wgpu::BindGroupLayoutEntry {
+fn layout(device: &gpu::Device) -> gpu::BindGroupLayout {
+    let tex = |binding| gpu::BindGroupLayoutEntry {
         binding,
-        visibility: wgpu::ShaderStages::FRAGMENT,
-        ty: wgpu::BindingType::Texture {
-            sample_type: wgpu::TextureSampleType::Float { filterable: false },
-            view_dimension: wgpu::TextureViewDimension::D2,
+        visibility: gpu::ShaderStages::FRAGMENT,
+        ty: gpu::BindingType::Texture {
+            sample_type: gpu::TextureSampleType::Float { filterable: false },
+            view_dimension: gpu::TextureViewDimension::D2,
             multisampled: false,
         },
         count: None,
     };
-    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+    device.create_bind_group_layout(&gpu::BindGroupLayoutDescriptor {
         label: Some("post edge"),
         entries: &[
-            wgpu::BindGroupLayoutEntry {
+            gpu::BindGroupLayoutEntry {
                 binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
+                visibility: gpu::ShaderStages::FRAGMENT,
+                ty: gpu::BindingType::Buffer {
+                    ty: gpu::BufferBindingType::Uniform,
                     has_dynamic_offset: false,
                     min_binding_size: None,
                 },
@@ -461,12 +461,12 @@ fn layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
             },
             tex(1),
             tex(2),
-            wgpu::BindGroupLayoutEntry {
+            gpu::BindGroupLayoutEntry {
                 binding: 3,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Depth,
-                    view_dimension: wgpu::TextureViewDimension::D2,
+                visibility: gpu::ShaderStages::FRAGMENT,
+                ty: gpu::BindingType::Texture {
+                    sample_type: gpu::TextureSampleType::Depth,
+                    view_dimension: gpu::TextureViewDimension::D2,
                     multisampled: false,
                 },
                 count: None,
@@ -475,47 +475,47 @@ fn layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
     })
 }
 
-fn pipeline(c: &mut PostCtx, key: &'static str, entry: &'static str, write: Write) -> wgpu::RenderPipeline {
+fn pipeline(c: &mut PostCtx, key: &'static str, entry: &'static str, write: Write) -> gpu::RenderPipeline {
     c.pipeline(key, |device| {
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let module = device.create_shader_module(gpu::ShaderModuleDescriptor {
             label: Some("post edge"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(WGSL)),
+            source: gpu::ShaderSource::Wgsl(Cow::Borrowed(WGSL)),
         });
         let bgl = layout(device);
-        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        let pl = device.create_pipeline_layout(&gpu::PipelineLayoutDescriptor {
             label: Some("post edge"),
             bind_group_layouts: &[Some(&bgl)],
             immediate_size: 0,
         });
         let blend = match write {
             Write::Replace => None,
-            Write::Blend => Some(wgpu::BlendState {
-                color: wgpu::BlendComponent {
-                    src_factor: wgpu::BlendFactor::One,
-                    dst_factor: wgpu::BlendFactor::OneMinusConstant,
-                    operation: wgpu::BlendOperation::Add,
+            Write::Blend => Some(gpu::BlendState {
+                color: gpu::BlendComponent {
+                    src_factor: gpu::BlendFactor::One,
+                    dst_factor: gpu::BlendFactor::OneMinusConstant,
+                    operation: gpu::BlendOperation::Add,
                 },
-                alpha: wgpu::BlendComponent::REPLACE,
+                alpha: gpu::BlendComponent::REPLACE,
             }),
         };
-        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        device.create_render_pipeline(&gpu::RenderPipelineDescriptor {
             label: Some(key),
             layout: Some(&pl),
-            vertex: wgpu::VertexState {
+            vertex: gpu::VertexState {
                 module: &module,
                 entry_point: Some("fullscreen_vs"),
                 buffers: &[],
                 compilation_options: Default::default(),
             },
-            fragment: Some(wgpu::FragmentState {
+            fragment: Some(gpu::FragmentState {
                 module: &module,
                 entry_point: Some(entry),
-                targets: &[Some(wgpu::ColorTargetState { format: TARGET_FORMAT, blend, write_mask: wgpu::ColorWrites::COLOR })],
+                targets: &[Some(gpu::ColorTargetState { format: TARGET_FORMAT, blend, write_mask: gpu::ColorWrites::COLOR })],
                 compilation_options: Default::default(),
             }),
-            primitive: wgpu::PrimitiveState::default(),
+            primitive: gpu::PrimitiveState::default(),
             depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
+            multisample: gpu::MultisampleState::default(),
             multiview_mask: None,
             cache: None,
         })
@@ -524,19 +524,19 @@ fn pipeline(c: &mut PostCtx, key: &'static str, entry: &'static str, write: Writ
 
 /// The textures one pass reads: `a`, `b` and the depth copy.
 struct Inputs<'t> {
-    a: &'t wgpu::Texture,
-    b: &'t wgpu::Texture,
-    depth: Option<&'t wgpu::Texture>,
+    a: &'t gpu::Texture,
+    b: &'t gpu::Texture,
+    depth: Option<&'t gpu::Texture>,
 }
 
 /// One pass of `entry` into `target`, over the effect's region.
 #[allow(clippy::too_many_arguments)]
-fn pass(c: &mut PostCtx, key: &'static str, entry: &'static str, write: Write, p: &Params, i: Inputs, target: &wgpu::Texture, blend: f64) {
+fn pass(c: &mut PostCtx, key: &'static str, entry: &'static str, write: Write, p: &Params, i: Inputs, target: &gpu::Texture, blend: f64) {
     let pipe = pipeline(c, key, entry, write);
-    let buf = c.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    let buf = c.device.create_buffer_init(&gpu::util::BufferInitDescriptor {
         label: Some("post edge"),
         contents: bytemuck::bytes_of(p),
-        usage: wgpu::BufferUsages::UNIFORM,
+        usage: gpu::BufferUsages::UNIFORM,
     });
     let no_depth;
     let depth = match i.depth {
@@ -548,15 +548,15 @@ fn pass(c: &mut PostCtx, key: &'static str, entry: &'static str, write: Write, p
     };
     let va = i.a.create_view(&Default::default());
     let vb = i.b.create_view(&Default::default());
-    let vd = depth.create_view(&wgpu::TextureViewDescriptor { aspect: wgpu::TextureAspect::DepthOnly, ..Default::default() });
-    let bind = c.device.create_bind_group(&wgpu::BindGroupDescriptor {
+    let vd = depth.create_view(&gpu::TextureViewDescriptor { aspect: gpu::TextureAspect::DepthOnly, ..Default::default() });
+    let bind = c.device.create_bind_group(&gpu::BindGroupDescriptor {
         label: Some("post edge"),
         layout: &pipe.get_bind_group_layout(0),
         entries: &[
-            wgpu::BindGroupEntry { binding: 0, resource: buf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&va) },
-            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&vb) },
-            wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&vd) },
+            gpu::BindGroupEntry { binding: 0, resource: buf.as_entire_binding() },
+            gpu::BindGroupEntry { binding: 1, resource: gpu::BindingResource::TextureView(&va) },
+            gpu::BindGroupEntry { binding: 2, resource: gpu::BindingResource::TextureView(&vb) },
+            gpu::BindGroupEntry { binding: 3, resource: gpu::BindingResource::TextureView(&vd) },
         ],
     });
     let view = target.create_view(&Default::default());
@@ -569,13 +569,13 @@ fn pass(c: &mut PostCtx, key: &'static str, entry: &'static str, write: Write, p
     if x1 <= x0 || y1 <= y0 {
         return;
     }
-    let mut rp = c.enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+    let mut rp = c.enc.begin_render_pass(&gpu::RenderPassDescriptor {
         label: Some(key),
-        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+        color_attachments: &[Some(gpu::RenderPassColorAttachment {
             view: &view,
             depth_slice: None,
             resolve_target: None,
-            ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+            ops: gpu::Operations { load: gpu::LoadOp::Load, store: gpu::StoreOp::Store },
         })],
         depth_stencil_attachment: None,
         timestamp_writes: None,
@@ -585,7 +585,7 @@ fn pass(c: &mut PostCtx, key: &'static str, entry: &'static str, write: Write, p
     rp.set_pipeline(&pipe);
     rp.set_bind_group(0, &bind, &[]);
     rp.set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
-    rp.set_blend_constant(wgpu::Color { r: blend, g: blend, b: blend, a: blend });
+    rp.set_blend_constant(gpu::Color { r: blend, g: blend, b: blend, a: blend });
     rp.draw(0..3, 0..1);
 }
 
@@ -675,7 +675,7 @@ fn depth_of_field(c: &mut PostCtx) -> bool {
     c.enc.copy_texture_to_texture(
         color.as_image_copy(),
         w.as_image_copy(),
-        wgpu::Extent3d { width: c.px[0], height: c.px[1], depth_or_array_layers: 1 },
+        gpu::Extent3d { width: c.px[0], height: c.px[1], depth_or_array_layers: 1 },
     );
     for z in zs.chunks(2) {
         p.z[0] = z[0];

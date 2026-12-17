@@ -16,7 +16,7 @@
 //! `sor-machine` `native/post_glow.rs`), so they are the ones the game
 //! built; one pass here does both halves per pixel.
 
-use wgpu::util::DeviceExt;
+use gpu::util::DeviceExt;
 
 use crate::native_post::PostCtx;
 
@@ -50,38 +50,38 @@ struct Vertex {
     color: [f32; 4],
 }
 
-fn pipe(c: &mut PostCtx) -> wgpu::RenderPipeline {
+fn pipe(c: &mut PostCtx) -> gpu::RenderPipeline {
     c.pipeline("post scatter", |d| {
-        let m = d.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let m = d.create_shader_module(gpu::ShaderModuleDescriptor {
             label: Some("post scatter"),
-            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+            source: gpu::ShaderSource::Wgsl(SHADER.into()),
         });
-        d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        d.create_render_pipeline(&gpu::RenderPipelineDescriptor {
             label: Some("post scatter"),
             layout: None,
-            vertex: wgpu::VertexState {
+            vertex: gpu::VertexState {
                 module: &m,
                 entry_point: Some("vs_scatter"),
-                buffers: &[Some(wgpu::VertexBufferLayout {
+                buffers: &[Some(gpu::VertexBufferLayout {
                     array_stride: std::mem::size_of::<Vertex>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x4],
+                    step_mode: gpu::VertexStepMode::Vertex,
+                    attributes: &gpu::vertex_attr_array![0 => Float32x2, 1 => Float32x4],
                 })],
                 compilation_options: Default::default(),
             },
-            fragment: Some(wgpu::FragmentState {
+            fragment: Some(gpu::FragmentState {
                 module: &m,
                 entry_point: Some("fs_scatter"),
-                targets: &[Some(wgpu::ColorTargetState {
+                targets: &[Some(gpu::ColorTargetState {
                     format: crate::TARGET_FORMAT,
                     blend: None,
-                    write_mask: wgpu::ColorWrites::COLOR,
+                    write_mask: gpu::ColorWrites::COLOR,
                 })],
                 compilation_options: Default::default(),
             }),
-            primitive: wgpu::PrimitiveState::default(),
+            primitive: gpu::PrimitiveState::default(),
             depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
+            multisample: gpu::MultisampleState::default(),
             multiview_mask: None,
             cache: None,
         })
@@ -154,34 +154,34 @@ pub(crate) fn draw(c: &mut PostCtx) -> bool {
     }
     let frame = c.frame_copy();
     let p = pipe(c);
-    let ubuf = c.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    let ubuf = c.device.create_buffer_init(&gpu::util::BufferInitDescriptor {
         label: Some("post scatter"),
         contents: bytemuck::bytes_of(&u),
-        usage: wgpu::BufferUsages::UNIFORM,
+        usage: gpu::BufferUsages::UNIFORM,
     });
-    let vbuf = c.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    let vbuf = c.device.create_buffer_init(&gpu::util::BufferInitDescriptor {
         label: Some("post scatter"),
         contents: bytemuck::cast_slice(&tris),
-        usage: wgpu::BufferUsages::VERTEX,
+        usage: gpu::BufferUsages::VERTEX,
     });
     let fv = frame.create_view(&Default::default());
     let dv = depth.create_view(&Default::default());
-    let bind = c.device.create_bind_group(&wgpu::BindGroupDescriptor {
+    let bind = c.device.create_bind_group(&gpu::BindGroupDescriptor {
         label: Some("post scatter"),
         layout: &p.get_bind_group_layout(0),
         entries: &[
-            wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&fv) },
-            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&dv) },
+            gpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
+            gpu::BindGroupEntry { binding: 1, resource: gpu::BindingResource::TextureView(&fv) },
+            gpu::BindGroupEntry { binding: 2, resource: gpu::BindingResource::TextureView(&dv) },
         ],
     });
-    let mut pass = c.enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+    let mut pass = c.enc.begin_render_pass(&gpu::RenderPassDescriptor {
         label: Some("post scatter"),
-        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+        color_attachments: &[Some(gpu::RenderPassColorAttachment {
             view: c.color_view,
             depth_slice: None,
             resolve_target: None,
-            ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+            ops: gpu::Operations { load: gpu::LoadOp::Load, store: gpu::StoreOp::Store },
         })],
         depth_stencil_attachment: None,
         timestamp_writes: None,

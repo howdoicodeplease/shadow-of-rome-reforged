@@ -16,7 +16,7 @@ use crate::{Batch, Renderer};
 impl Renderer {
     /// Draws one particle header, decal or water surface in place of its
     /// packets.
-    pub(crate) fn draw_fx(&mut self, enc: &mut wgpu::CommandEncoder, b: &mut Batch, set: &FxSet, ctx: &NativeCtx, mem: &LocalMemory) {
+    pub(crate) fn draw_fx(&mut self, enc: &mut gpu::CommandEncoder, b: &mut Batch, set: &FxSet, ctx: &NativeCtx, mem: &LocalMemory) {
         // On a native backend (Vulkan, D3D12), it joins the waiting
         // model/level items like they do (`native_scene::rhi_flush`).
         let rhi = self.scene.rhi.as_ref().is_some_and(|r| r.supports(&sor_native::Item::Fx(FxSet { instance: 0, draws: Vec::new(), target: set.target })));

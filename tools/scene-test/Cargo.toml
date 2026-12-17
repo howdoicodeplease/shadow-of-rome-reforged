@@ -19,7 +19,7 @@ png = "0.18"
 flate2 = "1"
 sor-install.workspace = true
 sor-mod = { path = "../../crates/sor-mod" }
-wgpu = "31"
+gpu = { package = "sor-gpu", path = "../../crates/sor-gpu" }
 
 [lints]
 workspace = true

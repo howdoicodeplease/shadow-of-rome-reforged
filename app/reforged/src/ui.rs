@@ -347,38 +347,38 @@ fn measure_with<F: Font>(font: &F, size: f32, text: &str) -> f32 {
 /// Lays one canvas over the window: a dim over the whole window (0 for
 /// none) and the canvas at a pixel rectangle.
 pub struct UiPass {
-    pipeline: wgpu::RenderPipeline,
-    layout: wgpu::BindGroupLayout,
-    uniform: wgpu::Buffer,
-    tex: Option<(wgpu::Texture, wgpu::BindGroup)>,
+    pipeline: gpu::RenderPipeline,
+    layout: gpu::BindGroupLayout,
+    uniform: gpu::Buffer,
+    tex: Option<(gpu::Texture, gpu::BindGroup)>,
     /// Where the uploaded canvas goes, in window pixels.
     rect: [u32; 4],
 }
 
 impl UiPass {
-    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> UiPass {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+    pub fn new(device: &gpu::Device, format: gpu::TextureFormat) -> UiPass {
+        let shader = device.create_shader_module(gpu::ShaderModuleDescriptor {
             label: Some("ui"),
-            source: wgpu::ShaderSource::Wgsl(WGSL.into()),
+            source: gpu::ShaderSource::Wgsl(WGSL.into()),
         });
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        let layout = device.create_bind_group_layout(&gpu::BindGroupLayoutDescriptor {
             label: Some("ui"),
             entries: &[
-                wgpu::BindGroupLayoutEntry {
+                gpu::BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
+                    visibility: gpu::ShaderStages::FRAGMENT,
+                    ty: gpu::BindingType::Texture {
+                        sample_type: gpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: gpu::TextureViewDimension::D2,
                         multisampled: false,
                     },
                     count: None,
                 },
-                wgpu::BindGroupLayoutEntry {
+                gpu::BindGroupLayoutEntry {
                     binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
+                    visibility: gpu::ShaderStages::FRAGMENT,
+                    ty: gpu::BindingType::Buffer {
+                        ty: gpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
                         min_binding_size: None,
                     },
@@ -386,21 +386,21 @@ impl UiPass {
                 },
             ],
         });
-        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+        let uniform = device.create_buffer(&gpu::BufferDescriptor {
             label: Some("ui"),
             size: 32,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            usage: gpu::BufferUsages::UNIFORM | gpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        let pl = device.create_pipeline_layout(&gpu::PipelineLayoutDescriptor {
             label: Some("ui"),
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let pipeline = device.create_render_pipeline(&gpu::RenderPipelineDescriptor {
             label: Some("ui"),
             layout: Some(&pl),
-            vertex: wgpu::VertexState {
+            vertex: gpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs"),
                 compilation_options: Default::default(),
@@ -409,14 +409,14 @@ impl UiPass {
             primitive: Default::default(),
             depth_stencil: None,
             multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
+            fragment: Some(gpu::FragmentState {
                 module: &shader,
                 entry_point: Some("fs"),
                 compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
+                targets: &[Some(gpu::ColorTargetState {
                     format,
-                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
+                    blend: Some(gpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: gpu::ColorWrites::ALL,
                 })],
             }),
             multiview_mask: None,
@@ -426,42 +426,42 @@ impl UiPass {
     }
 
     /// Uploads a new canvas to show at window pixel (x, y).
-    pub fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, canvas: &Canvas, x: u32, y: u32) {
-        let size = wgpu::Extent3d { width: canvas.w, height: canvas.h, depth_or_array_layers: 1 };
+    pub fn upload(&mut self, device: &gpu::Device, queue: &gpu::Queue, canvas: &Canvas, x: u32, y: u32) {
+        let size = gpu::Extent3d { width: canvas.w, height: canvas.h, depth_or_array_layers: 1 };
         let fits = self.tex.as_ref().is_some_and(|(t, _)| t.width() == canvas.w && t.height() == canvas.h);
         if !fits {
-            let tex = device.create_texture(&wgpu::TextureDescriptor {
+            let tex = device.create_texture(&gpu::TextureDescriptor {
                 label: Some("ui"),
                 size,
                 mip_level_count: 1,
                 sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                dimension: gpu::TextureDimension::D2,
+                format: gpu::TextureFormat::Rgba8Unorm,
+                usage: gpu::TextureUsages::TEXTURE_BINDING | gpu::TextureUsages::COPY_DST,
                 view_formats: &[],
                 texture_binding_view_dimension: None,
             });
             let view = tex.create_view(&Default::default());
-            let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            let bind = device.create_bind_group(&gpu::BindGroupDescriptor {
                 label: Some("ui"),
                 layout: &self.layout,
                 entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
-                    wgpu::BindGroupEntry { binding: 1, resource: self.uniform.as_entire_binding() },
+                    gpu::BindGroupEntry { binding: 0, resource: gpu::BindingResource::TextureView(&view) },
+                    gpu::BindGroupEntry { binding: 1, resource: self.uniform.as_entire_binding() },
                 ],
             });
             self.tex = Some((tex, bind));
         }
         let (tex, _) = self.tex.as_ref().expect("ui texture");
         queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
+            gpu::TexelCopyTextureInfo {
                 texture: tex,
                 mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
+                origin: gpu::Origin3d::ZERO,
+                aspect: gpu::TextureAspect::All,
             },
             &canvas.bytes(),
-            wgpu::TexelCopyBufferLayout {
+            gpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(canvas.w * 4),
                 rows_per_image: Some(canvas.h),
@@ -475,9 +475,9 @@ impl UiPass {
     /// window dimmed by `dim` (0..1) around it.
     pub fn draw(
         &self,
-        queue: &wgpu::Queue,
-        enc: &mut wgpu::CommandEncoder,
-        dst: &wgpu::TextureView,
+        queue: &gpu::Queue,
+        enc: &mut gpu::CommandEncoder,
+        dst: &gpu::TextureView,
         size: (u32, u32),
         dim: f32,
     ) {
@@ -488,13 +488,13 @@ impl UiPass {
         }
         words[16..20].copy_from_slice(&dim.to_le_bytes());
         queue.write_buffer(&self.uniform, 0, &words);
-        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+        let mut pass = enc.begin_render_pass(&gpu::RenderPassDescriptor {
             label: Some("ui"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            color_attachments: &[Some(gpu::RenderPassColorAttachment {
                 view: dst,
                 depth_slice: None,
                 resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                ops: gpu::Operations { load: gpu::LoadOp::Load, store: gpu::StoreOp::Store },
             })],
             depth_stencil_attachment: None,
             timestamp_writes: None,

@@ -32,13 +32,13 @@ pub(super) struct GsState {
     samplers: [Sampler; 2],
     pipes: HashMap<(GsPipe, i32), Pipeline>,
     /// Shader views of wgpu textures, by resource.
-    views: HashMap<usize, (Image, wgpu::Texture, u64)>,
+    views: HashMap<usize, (Image, gpu::Texture, u64)>,
     /// The current flush's data: (batch id, slot, uniforms, vertices).
     data: Option<(u64, usize, Buffer, Buffer)>,
 }
 
-pub(super) fn factor(f: wgpu::BlendFactor) -> D3D12_BLEND {
-    use wgpu::BlendFactor as F;
+pub(super) fn factor(f: gpu::BlendFactor) -> D3D12_BLEND {
+    use gpu::BlendFactor as F;
     match f {
         F::Zero => D3D12_BLEND_ZERO,
         F::One => D3D12_BLEND_ONE,
@@ -60,18 +60,18 @@ pub(super) fn factor(f: wgpu::BlendFactor) -> D3D12_BLEND {
     }
 }
 
-pub(super) fn op(o: wgpu::BlendOperation) -> D3D12_BLEND_OP {
+pub(super) fn op(o: gpu::BlendOperation) -> D3D12_BLEND_OP {
     match o {
-        wgpu::BlendOperation::Add => D3D12_BLEND_OP_ADD,
-        wgpu::BlendOperation::Subtract => D3D12_BLEND_OP_SUBTRACT,
-        wgpu::BlendOperation::ReverseSubtract => D3D12_BLEND_OP_REV_SUBTRACT,
-        wgpu::BlendOperation::Min => D3D12_BLEND_OP_MIN,
-        wgpu::BlendOperation::Max => D3D12_BLEND_OP_MAX,
+        gpu::BlendOperation::Add => D3D12_BLEND_OP_ADD,
+        gpu::BlendOperation::Subtract => D3D12_BLEND_OP_SUBTRACT,
+        gpu::BlendOperation::ReverseSubtract => D3D12_BLEND_OP_REV_SUBTRACT,
+        gpu::BlendOperation::Min => D3D12_BLEND_OP_MIN,
+        gpu::BlendOperation::Max => D3D12_BLEND_OP_MAX,
     }
 }
 
-fn cmp(c: wgpu::CompareFunction) -> D3D12_COMPARISON_FUNC {
-    use wgpu::CompareFunction as C;
+fn cmp(c: gpu::CompareFunction) -> D3D12_COMPARISON_FUNC {
+    use gpu::CompareFunction as C;
     match c {
         C::Never => D3D12_COMPARISON_FUNC_NEVER,
         C::Less => D3D12_COMPARISON_FUNC_LESS,
@@ -86,8 +86,8 @@ fn cmp(c: wgpu::CompareFunction) -> D3D12_COMPARISON_FUNC {
 
 /// The DXGI format of a wgpu texture format this path meets (`None`:
 /// unknown, wgpu draws the batch).
-pub(super) fn dxgi(f: wgpu::TextureFormat) -> Option<DXGI_FORMAT> {
-    use wgpu::TextureFormat as T;
+pub(super) fn dxgi(f: gpu::TextureFormat) -> Option<DXGI_FORMAT> {
+    use gpu::TextureFormat as T;
     Some(match f {
         T::Rgba8Unorm => DXGI_FORMAT_R8G8B8A8_UNORM,
         T::Rgba8UnormSrgb => DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
@@ -183,9 +183,9 @@ impl GsState {
 
     /// A shader view of `view`'s texture (whole texture, as `sor-render`
     /// makes its views), made once.
-    pub(super) fn view(&mut self, ctx: &Arc<Context>, view: &wgpu::TextureView, frame: u64) -> Option<usize> {
+    pub(super) fn view(&mut self, ctx: &Arc<Context>, view: &gpu::TextureView, frame: u64) -> Option<usize> {
         let tex = view.texture();
-        let raw = rhi_dx12::shared::raw_texture(tex)?;
+        let raw = tex.raw_dx12()?;
         let key = raw.as_raw() as usize;
         if let Some(v) = self.views.get_mut(&key) {
             v.2 = frame;
@@ -309,8 +309,8 @@ impl Dx12Native {
         for b in batches {
             let mut passes = Vec::with_capacity(b.passes.len());
             let mut want: Vec<(usize, Use)> = Vec::new();
-            let mut note = |tex: &wgpu::Texture, u: Use, want: &mut Vec<(usize, Use)>| -> bool {
-                let Some(raw) = rhi_dx12::shared::raw_texture(tex) else { return false };
+            let mut note = |tex: &gpu::Texture, u: Use, want: &mut Vec<(usize, Use)>| -> bool {
+                let Some(raw) = tex.raw_dx12() else { return false };
                 let k = raw.as_raw() as usize;
                 if !want.iter().any(|w| w.0 == k) {
                     want.push((k, u));

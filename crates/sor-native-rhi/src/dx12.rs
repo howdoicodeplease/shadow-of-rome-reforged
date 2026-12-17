@@ -45,8 +45,8 @@ const TARGET_FRAMES: u64 = 3;
 
 /// The target of one hand-over: `sor-render`'s wgpu textures.
 pub struct DxTarget<'a> {
-    pub color: &'a wgpu::Texture,
-    pub depth: Option<&'a wgpu::Texture>,
+    pub color: &'a gpu::Texture,
+    pub depth: Option<&'a gpu::Texture>,
     pub t: Target,
 }
 
@@ -88,7 +88,7 @@ fn new_chunk(ctx: &Arc<Context>) -> Buffer {
 struct Garbage {
     buffers: Vec<Buffer>,
     images: Vec<Image>,
-    wgpu: Vec<wgpu::Texture>,
+    wgpu: Vec<gpu::Texture>,
 }
 
 struct Slot {
@@ -119,7 +119,7 @@ struct Mesh {
 /// A wgpu target wrapped for our views.
 struct Wrapped {
     color: Image,
-    _tex: wgpu::Texture,
+    _tex: gpu::Texture,
     last: u64,
 }
 
@@ -168,7 +168,7 @@ pub struct Dx12Native {
     /// Full-screen passes (`fs.rs`), made on first use.
     fs: Option<Box<fs::FsState>>,
     /// Last: everything above is freed while wgpu's device lives.
-    _device: wgpu::Device,
+    _device: gpu::Device,
 }
 
 fn uniform() -> Binding {
@@ -203,7 +203,7 @@ fn image_upload(ctx: &Arc<Context>, dst: &Image, levels: &[(u32, u32, Vec<u8>)])
 impl Dx12Native {
     /// `ctx` must be the context opened on `device`
     /// ([`rhi_dx12::shared::open_shared`]).
-    pub fn new(ctx: Arc<Context>, device: wgpu::Device) -> rhi_dx12::Result<Self> {
+    pub fn new(ctx: Arc<Context>, device: gpu::Device) -> rhi_dx12::Result<Self> {
         let shaders = [
             Shader::from_wgsl(&ctx, crate::MODEL_WGSL, Stage::Vertex, "vs")?,
             Shader::from_wgsl(&ctx, crate::MODEL_WGSL, Stage::Fragment, "fs")?,
@@ -508,11 +508,11 @@ impl Dx12Native {
 
     /// Wraps (once) a wgpu colour texture of `format` for a render target
     /// view (the GS path's targets: game frame buffers, UI layers).
-    fn wrap_as(&mut self, tex: &wgpu::Texture, format: DXGI_FORMAT) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+    fn wrap_as(&mut self, tex: &gpu::Texture, format: DXGI_FORMAT) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
         if format == COLOR_FORMAT {
             return self.wrap(tex, false);
         }
-        let raw = rhi_dx12::shared::raw_texture(tex)?;
+        let raw = tex.raw_dx12()?;
         let key = raw.as_raw() as usize;
         let frame = self.frame;
         if !self.colors.contains_key(&key) {
@@ -526,8 +526,8 @@ impl Dx12Native {
     }
 
     /// Wraps (once) a wgpu texture for a render target or depth view.
-    fn wrap(&mut self, tex: &wgpu::Texture, depth: bool) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
-        let raw = rhi_dx12::shared::raw_texture(tex)?;
+    fn wrap(&mut self, tex: &gpu::Texture, depth: bool) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+        let raw = tex.raw_dx12()?;
         let key = raw.as_raw() as usize;
         let frame = self.frame;
         let map = if depth { &mut self.depths } else { &mut self.colors };
@@ -554,7 +554,7 @@ impl Dx12Native {
             None => None,
         };
         let ctx = self.ctx.clone();
-        let color_key = rhi_dx12::shared::raw_texture(target.color).map_or(0, |r| r.as_raw() as usize);
+        let color_key = target.color.raw_dx12().map_or(0, |r| r.as_raw() as usize);
         // Models and level geometry, fx items (particles, decals, water)
         // and planar shadows, in item order, all on one list.
         let mut draws: Vec<Draw> = Vec::new();

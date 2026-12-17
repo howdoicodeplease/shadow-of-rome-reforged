@@ -142,6 +142,7 @@ pub fn open_shared(adapter: &wgpu::Adapter, desc: &wgpu::DeviceDescriptor, extra
         oneshot_pool: Mutex::new(oneshot_pool),
         owns_device: false,
         buffer_device_address: bda,
+        robust_image_access: false,
     };
     Ok(Shared {
         ctx: Arc::new(ctx),

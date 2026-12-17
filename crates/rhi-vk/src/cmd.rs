@@ -96,6 +96,11 @@ impl Use {
         stage: vk::PipelineStageFlags2::ALL_TRANSFER,
         access: vk::AccessFlags2::TRANSFER_WRITE,
     };
+    /// The same uses in the `GENERAL` layout, which every sor-gpu image
+    /// stays in (sor-native-rhi records into sor-gpu's images).
+    pub const G_COLOR: Use = Use { layout: vk::ImageLayout::GENERAL, ..Use::COLOR_TARGET };
+    pub const G_DEPTH: Use = Use { layout: vk::ImageLayout::GENERAL, ..Use::DEPTH_TARGET };
+    pub const G_SAMPLED: Use = Use { layout: vk::ImageLayout::GENERAL, ..Use::SAMPLED };
     pub const PRESENT: Use = Use {
         layout: vk::ImageLayout::PRESENT_SRC_KHR,
         stage: vk::PipelineStageFlags2::BOTTOM_OF_PIPE,

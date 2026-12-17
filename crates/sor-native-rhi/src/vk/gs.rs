@@ -35,9 +35,9 @@ impl Drop for GsState {
     }
 }
 
-pub(super) fn factor(f: wgpu::BlendFactor) -> vk::BlendFactor {
+pub(super) fn factor(f: gpu::BlendFactor) -> vk::BlendFactor {
     use vk::BlendFactor as V;
-    use wgpu::BlendFactor as F;
+    use gpu::BlendFactor as F;
     match f {
         F::Zero => V::ZERO,
         F::One => V::ONE,
@@ -59,18 +59,18 @@ pub(super) fn factor(f: wgpu::BlendFactor) -> vk::BlendFactor {
     }
 }
 
-pub(super) fn op(o: wgpu::BlendOperation) -> vk::BlendOp {
+pub(super) fn op(o: gpu::BlendOperation) -> vk::BlendOp {
     match o {
-        wgpu::BlendOperation::Add => vk::BlendOp::ADD,
-        wgpu::BlendOperation::Subtract => vk::BlendOp::SUBTRACT,
-        wgpu::BlendOperation::ReverseSubtract => vk::BlendOp::REVERSE_SUBTRACT,
-        wgpu::BlendOperation::Min => vk::BlendOp::MIN,
-        wgpu::BlendOperation::Max => vk::BlendOp::MAX,
+        gpu::BlendOperation::Add => vk::BlendOp::ADD,
+        gpu::BlendOperation::Subtract => vk::BlendOp::SUBTRACT,
+        gpu::BlendOperation::ReverseSubtract => vk::BlendOp::REVERSE_SUBTRACT,
+        gpu::BlendOperation::Min => vk::BlendOp::MIN,
+        gpu::BlendOperation::Max => vk::BlendOp::MAX,
     }
 }
 
-fn cmp(c: wgpu::CompareFunction) -> vk::CompareOp {
-    use wgpu::CompareFunction as C;
+fn cmp(c: gpu::CompareFunction) -> vk::CompareOp {
+    use gpu::CompareFunction as C;
     match c {
         C::Never => vk::CompareOp::NEVER,
         C::Less => vk::CompareOp::LESS,
@@ -240,7 +240,7 @@ impl VkNative {
 
     /// Records one `sor-render` flush. `None` when there is nothing to draw
     /// (or a handle could not be had: the caller then draws it with wgpu).
-    pub fn encode_gs(&mut self, batch: &GsBatch) -> Option<wgpu::CommandBuffer> {
+    pub fn encode_gs(&mut self, batch: &GsBatch) -> Option<gpu::CommandBuffer> {
         if batch.passes.iter().all(|p| p.draws.is_empty()) {
             return None;
         }
@@ -259,9 +259,9 @@ impl VkNative {
         let mut tex_sets: HashMap<[vk::ImageView; 4], vk::DescriptorSet> = HashMap::new();
         let mut new_sets: Vec<(vk::DescriptorSet, [vk::ImageView; 4])> = Vec::new();
         for gp in &batch.passes {
-            let color = rhi_vk::shared::raw_view(gp.color)?;
+            let color = gp.color.raw_vk();
             let depth = match gp.depth {
-                Some(v) => Some(rhi_vk::shared::raw_view(v)?),
+                Some(v) => Some(v.raw_vk()),
                 None => None,
             };
             let mut draws = Vec::with_capacity(gp.draws.len());
@@ -271,7 +271,7 @@ impl VkNative {
                 }
                 let mut views = [vk::ImageView::null(); 4];
                 for (o, v) in views.iter_mut().zip(d.views.iter()) {
-                    *o = rhi_vk::shared::raw_view(v)?;
+                    *o = v.raw_vk();
                 }
                 let tex = match tex_sets.get(&views) {
                     Some(&s) => s,
@@ -316,9 +316,9 @@ impl VkNative {
                     sampler: vk::Sampler::null(),
                     image_view: v,
                     image_layout: if depth {
-                        vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                        vk::ImageLayout::GENERAL
                     } else {
-                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                        vk::ImageLayout::GENERAL
                     },
                 }]
             };
@@ -350,7 +350,7 @@ impl VkNative {
         let uploads = std::mem::take(&mut self.uploads);
         let pipes = &self.gs.as_ref().expect("made above").pipes;
         let mut stats = (0u64, 0u64);
-        let cb = rhi_vk::shared::record(self.device.as_ref().expect("native vk: encode needs a wgpu device"), |cb| {
+        let cb = crate::vk::record(self.device.as_ref().expect("native vk: encode needs a wgpu device"), |cb| {
             let d = &ctx.device;
             // SAFETY (whole closure): `cb` is recording; every handle lives
             // until this submission completes (the slot keeps the views);
@@ -364,7 +364,7 @@ impl VkNative {
                     full_barrier(d, cb);
                     let color = [vk::RenderingAttachmentInfo::default()
                         .image_view(pass.color)
-                        .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                        .image_layout(vk::ImageLayout::GENERAL)
                         .load_op(vk::AttachmentLoadOp::LOAD)
                         .store_op(vk::AttachmentStoreOp::STORE)];
                     let depth = pass.depth.map(|v| {
@@ -496,9 +496,9 @@ impl VkNative {
                     sampler: vk::Sampler::null(),
                     image_view: v,
                     image_layout: if depth {
-                        vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                        vk::ImageLayout::GENERAL
                     } else {
-                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                        vk::ImageLayout::GENERAL
                     },
                 }]
             };
@@ -542,14 +542,14 @@ impl VkNative {
                 full_barrier(d, cb);
                 let color = [vk::RenderingAttachmentInfo::default()
                     .image_view(pass.color)
-                    .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .image_layout(vk::ImageLayout::GENERAL)
                     .load_op(if pass.clear_color { vk::AttachmentLoadOp::CLEAR } else { vk::AttachmentLoadOp::LOAD })
                     .clear_value(vk::ClearValue { color: vk::ClearColorValue { float32: [0.0; 4] } })
                     .store_op(vk::AttachmentStoreOp::STORE)];
                 let depth = pass.depth.map(|v| {
                     vk::RenderingAttachmentInfo::default()
                         .image_view(v)
-                        .image_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
+                        .image_layout(vk::ImageLayout::GENERAL)
                         .load_op(if pass.clear_depth { vk::AttachmentLoadOp::CLEAR } else { vk::AttachmentLoadOp::LOAD })
                         .clear_value(vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: 0.0, stencil: 0 } })
                         .store_op(vk::AttachmentStoreOp::STORE)

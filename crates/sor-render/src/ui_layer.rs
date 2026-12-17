@@ -36,8 +36,8 @@ use super::{tkey, TARGET_FORMAT};
 
 /// One frame buffer's UI layer.
 pub(crate) struct Layer {
-    pub tex: wgpu::Texture,
-    pub view: wgpu::TextureView,
+    pub tex: gpu::Texture,
+    pub view: gpu::TextureView,
     /// Frame it was started in.
     pub frame: u64,
 }
@@ -56,10 +56,10 @@ pub(crate) struct UiLayers {
     /// Target keys the last present showed.
     pub displayed: HashSet<u32>,
     /// 1x1 layer that changes nothing (`c = 0`, `k = 1`).
-    pub none: wgpu::TextureView,
-    _none_tex: wgpu::Texture,
-    fold_layout: wgpu::BindGroupLayout,
-    fold: wgpu::RenderPipeline,
+    pub none: gpu::TextureView,
+    _none_tex: gpu::Texture,
+    fold_layout: gpu::BindGroupLayout,
+    fold: gpu::RenderPipeline,
     /// Present the scene alone (`SOR_UI_LAYER=scene`, for checking the split).
     pub hide: bool,
     /// Draws drawn into layers, and folds (for SOR_RENDER_STATS).
@@ -83,15 +83,15 @@ fn fs(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
 "#;
 
 impl UiLayers {
-    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
-        let none_tex = device.create_texture(&wgpu::TextureDescriptor {
+    pub fn new(device: &gpu::Device, queue: &gpu::Queue) -> Self {
+        let none_tex = device.create_texture(&gpu::TextureDescriptor {
             label: Some("no ui layer"),
-            size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+            size: gpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
+            dimension: gpu::TextureDimension::D2,
             format: TARGET_FORMAT,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            usage: gpu::TextureUsages::TEXTURE_BINDING | gpu::TextureUsages::COPY_DST,
             view_formats: &[],
             texture_binding_view_dimension: None,
         });
@@ -101,64 +101,64 @@ impl UiLayers {
         queue.write_texture(
             none_tex.as_image_copy(),
             &bytes,
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(8), rows_per_image: None },
-            wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+            gpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(8), rows_per_image: None },
+            gpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
         );
         let none = none_tex.create_view(&Default::default());
-        let fold_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        let fold_layout = device.create_bind_group_layout(&gpu::BindGroupLayoutDescriptor {
             label: Some("ui fold"),
-            entries: &[wgpu::BindGroupLayoutEntry {
+            entries: &[gpu::BindGroupLayoutEntry {
                 binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    view_dimension: wgpu::TextureViewDimension::D2,
+                visibility: gpu::ShaderStages::FRAGMENT,
+                ty: gpu::BindingType::Texture {
+                    sample_type: gpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: gpu::TextureViewDimension::D2,
                     multisampled: false,
                 },
                 count: None,
             }],
         });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let shader = device.create_shader_module(gpu::ShaderModuleDescriptor {
             label: Some("ui fold"),
-            source: wgpu::ShaderSource::Wgsl(FOLD_WGSL.into()),
+            source: gpu::ShaderSource::Wgsl(FOLD_WGSL.into()),
         });
-        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        let pl = device.create_pipeline_layout(&gpu::PipelineLayoutDescriptor {
             label: Some("ui fold"),
             bind_group_layouts: &[Some(&fold_layout)],
             immediate_size: 0,
         });
-        let fold = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let fold = device.create_render_pipeline(&gpu::RenderPipelineDescriptor {
             label: Some("ui fold"),
             layout: Some(&pl),
-            vertex: wgpu::VertexState {
+            vertex: gpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs"),
                 compilation_options: Default::default(),
                 buffers: &[],
             },
-            primitive: wgpu::PrimitiveState::default(),
+            primitive: gpu::PrimitiveState::default(),
             depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
+            multisample: gpu::MultisampleState::default(),
+            fragment: Some(gpu::FragmentState {
                 module: &shader,
                 entry_point: Some("fs"),
                 compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
+                targets: &[Some(gpu::ColorTargetState {
                     format: TARGET_FORMAT,
                     // scene * k + c; the scene's alpha stays.
-                    blend: Some(wgpu::BlendState {
-                        color: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::One,
-                            dst_factor: wgpu::BlendFactor::SrcAlpha,
-                            operation: wgpu::BlendOperation::Add,
+                    blend: Some(gpu::BlendState {
+                        color: gpu::BlendComponent {
+                            src_factor: gpu::BlendFactor::One,
+                            dst_factor: gpu::BlendFactor::SrcAlpha,
+                            operation: gpu::BlendOperation::Add,
                         },
-                        alpha: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::Zero,
-                            dst_factor: wgpu::BlendFactor::One,
-                            operation: wgpu::BlendOperation::Add,
+                        alpha: gpu::BlendComponent {
+                            src_factor: gpu::BlendFactor::Zero,
+                            dst_factor: gpu::BlendFactor::One,
+                            operation: gpu::BlendOperation::Add,
                         },
                     }),
-                    write_mask: wgpu::ColorWrites::ALL,
+                    write_mask: gpu::ColorWrites::ALL,
                 })],
             }),
             multiview_mask: None,
@@ -193,10 +193,10 @@ impl UiLayers {
     /// contents, copied over if the target grew.
     pub fn begin(
         &mut self,
-        device: &wgpu::Device,
-        enc: &mut wgpu::CommandEncoder,
+        device: &gpu::Device,
+        enc: &mut gpu::CommandEncoder,
         key: u32,
-        size: wgpu::Extent3d,
+        size: gpu::Extent3d,
         frame: u64,
     ) {
         let old = self.layers.remove(&key);
@@ -212,17 +212,17 @@ impl UiLayers {
         let l = match reuse(old_spare).or_else(|| reuse(self.spare.take())) {
             Some(l) => l,
             None => {
-                let tex = device.create_texture(&wgpu::TextureDescriptor {
+                let tex = device.create_texture(&gpu::TextureDescriptor {
                     label: Some("ui layer"),
                     size,
                     mip_level_count: 1,
                     sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
+                    dimension: gpu::TextureDimension::D2,
                     format: TARGET_FORMAT,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                        | wgpu::TextureUsages::TEXTURE_BINDING
-                        | wgpu::TextureUsages::COPY_DST
-                        | wgpu::TextureUsages::COPY_SRC,
+                    usage: gpu::TextureUsages::RENDER_ATTACHMENT
+                        | gpu::TextureUsages::TEXTURE_BINDING
+                        | gpu::TextureUsages::COPY_DST
+                        | gpu::TextureUsages::COPY_SRC,
                     view_formats: &[],
                     texture_binding_view_dimension: None,
                 });
@@ -231,15 +231,15 @@ impl UiLayers {
             }
         };
         {
-            let _ = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let _ = enc.begin_render_pass(&gpu::RenderPassDescriptor {
                 label: Some("ui layer clear"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                color_attachments: &[Some(gpu::RenderPassColorAttachment {
                     view: &l.view,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }),
-                        store: wgpu::StoreOp::Store,
+                    ops: gpu::Operations {
+                        load: gpu::LoadOp::Clear(gpu::Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }),
+                        store: gpu::StoreOp::Store,
                     },
                 })],
                 depth_stencil_attachment: None,
@@ -253,7 +253,7 @@ impl UiLayers {
             enc.copy_texture_to_texture(
                 o.tex.as_image_copy(),
                 l.tex.as_image_copy(),
-                wgpu::Extent3d {
+                gpu::Extent3d {
                     width: s.width.min(size.width),
                     height: s.height.min(size.height),
                     depth_or_array_layers: 1,
@@ -271,26 +271,26 @@ impl UiLayers {
     }
 
     /// Draws target `key`'s layer into the scene (`view`) and drops it.
-    pub fn fold(&mut self, device: &wgpu::Device, enc: &mut wgpu::CommandEncoder, key: u32, view: &wgpu::TextureView) {
+    pub fn fold(&mut self, device: &gpu::Device, enc: &mut gpu::CommandEncoder, key: u32, view: &gpu::TextureView) {
         let Some(l) = self.layers.remove(&key) else {
             return;
         };
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let bind = device.create_bind_group(&gpu::BindGroupDescriptor {
             label: Some("ui fold"),
             layout: &self.fold_layout,
-            entries: &[wgpu::BindGroupEntry {
+            entries: &[gpu::BindGroupEntry {
                 binding: 0,
-                resource: wgpu::BindingResource::TextureView(&l.view),
+                resource: gpu::BindingResource::TextureView(&l.view),
             }],
         });
         {
-            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let mut pass = enc.begin_render_pass(&gpu::RenderPassDescriptor {
                 label: Some("ui fold"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                color_attachments: &[Some(gpu::RenderPassColorAttachment {
                     view,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                    ops: gpu::Operations { load: gpu::LoadOp::Load, store: gpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
@@ -306,7 +306,7 @@ impl UiLayers {
     }
 
     /// The layer's view for target `key`, or the one that changes nothing.
-    pub fn view(&self, key: u32) -> &wgpu::TextureView {
+    pub fn view(&self, key: u32) -> &gpu::TextureView {
         self.layers.get(&key).filter(|_| !self.hide).map(|l| &l.view).unwrap_or(&self.none)
     }
 }

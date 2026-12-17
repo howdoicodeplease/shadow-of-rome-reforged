@@ -152,12 +152,12 @@ pub fn dlss_built() -> bool {
     cfg!(feature = "dlss")
 }
 
-const MOTION_FORMAT: wgpu::TextureFormat = sor_native::backend::MOTION_FORMAT;
+const MOTION_FORMAT: gpu::TextureFormat = sor_native::backend::MOTION_FORMAT;
 
 /// A frame buffer's motion vectors (same size as its texture).
 struct Motion {
-    _tex: wgpu::Texture,
-    view: wgpu::TextureView,
+    _tex: gpu::Texture,
+    view: gpu::TextureView,
     size: (u32, u32),
     /// Renderer frame it was last cleared in.
     cleared: u64,
@@ -170,8 +170,8 @@ struct Motion {
 /// The resolved pictures: two in turn (read last, write next), and a
 /// scratch one for in-between frames (which must not replace history).
 struct History {
-    _texs: [wgpu::Texture; 3],
-    views: [wgpu::TextureView; 3],
+    _texs: [gpu::Texture; 3],
+    views: [gpu::TextureView; 3],
     size: (u32, u32),
     /// Index of the last committed picture (0 or 1).
     cur: usize,
@@ -183,10 +183,10 @@ pub(crate) struct Taa {
     pub mode: AntiAliasing,
     motion: HashMap<u32, Motion>,
     history: Option<History>,
-    pipe: Option<(wgpu::RenderPipeline, wgpu::BindGroupLayout, wgpu::Sampler)>,
-    sharpen_pipe: Option<wgpu::RenderPipeline>,
+    pipe: Option<(gpu::RenderPipeline, gpu::BindGroupLayout, gpu::Sampler)>,
+    sharpen_pipe: Option<gpu::RenderPipeline>,
     /// The sharpened picture the display copy reads.
-    shown: Option<(wgpu::Texture, wgpu::TextureView)>,
+    shown: Option<(gpu::Texture, gpu::TextureView)>,
     /// Real frames jittered so far (picks the Halton phase).
     index: u64,
     /// Renderer frame whose jitter/cut was decided, and its jitter (render
@@ -204,7 +204,7 @@ pub(crate) struct Taa {
     /// current size, its output, and why it can't run (then TAA is used).
     dlss_sdk: Option<std::sync::Arc<std::sync::Mutex<sor_upscale::Sdk>>>,
     pub(crate) dlss: Option<sor_upscale::Dlss>,
-    dlss_out: Option<(wgpu::Texture, wgpu::TextureView)>,
+    dlss_out: Option<(gpu::Texture, gpu::TextureView)>,
     pub dlss_error: Option<String>,
     pub dlss_frames: u64,
     /// Upscaler resolution and its result for the present
@@ -418,30 +418,30 @@ impl Taa {
         self.mode != AntiAliasing::Off
     }
 
-    fn pipeline(&mut self, device: &wgpu::Device) -> &(wgpu::RenderPipeline, wgpu::BindGroupLayout, wgpu::Sampler) {
+    fn pipeline(&mut self, device: &gpu::Device) -> &(gpu::RenderPipeline, gpu::BindGroupLayout, gpu::Sampler) {
         self.pipe.get_or_insert_with(|| {
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            let module = device.create_shader_module(gpu::ShaderModuleDescriptor {
                 label: Some("taa"),
-                source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+                source: gpu::ShaderSource::Wgsl(SHADER.into()),
             });
-            let tex = |binding: u32, filterable: bool| wgpu::BindGroupLayoutEntry {
+            let tex = |binding: u32, filterable: bool| gpu::BindGroupLayoutEntry {
                 binding,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable },
-                    view_dimension: wgpu::TextureViewDimension::D2,
+                visibility: gpu::ShaderStages::FRAGMENT,
+                ty: gpu::BindingType::Texture {
+                    sample_type: gpu::TextureSampleType::Float { filterable },
+                    view_dimension: gpu::TextureViewDimension::D2,
                     multisampled: false,
                 },
                 count: None,
             };
-            let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            let layout = device.create_bind_group_layout(&gpu::BindGroupLayoutDescriptor {
                 label: Some("taa"),
                 entries: &[
-                    wgpu::BindGroupLayoutEntry {
+                    gpu::BindGroupLayoutEntry {
                         binding: 0,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
+                        visibility: gpu::ShaderStages::FRAGMENT,
+                        ty: gpu::BindingType::Buffer {
+                            ty: gpu::BufferBindingType::Uniform,
                             has_dynamic_offset: false,
                             min_binding_size: None,
                         },
@@ -450,50 +450,50 @@ impl Taa {
                     tex(1, false),
                     tex(2, false),
                     tex(3, true),
-                    wgpu::BindGroupLayoutEntry {
+                    gpu::BindGroupLayoutEntry {
                         binding: 4,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        visibility: gpu::ShaderStages::FRAGMENT,
+                        ty: gpu::BindingType::Sampler(gpu::SamplerBindingType::Filtering),
                         count: None,
                     },
                 ],
             });
-            let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            let pl = device.create_pipeline_layout(&gpu::PipelineLayoutDescriptor {
                 label: Some("taa"),
                 bind_group_layouts: &[Some(&layout)],
                 immediate_size: 0,
             });
-            let pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            let pipe = device.create_render_pipeline(&gpu::RenderPipelineDescriptor {
                 label: Some("taa"),
                 layout: Some(&pl),
-                vertex: wgpu::VertexState {
+                vertex: gpu::VertexState {
                     module: &module,
                     entry_point: Some("vs"),
                     buffers: &[],
                     compilation_options: Default::default(),
                 },
-                fragment: Some(wgpu::FragmentState {
+                fragment: Some(gpu::FragmentState {
                     module: &module,
                     entry_point: Some("fs"),
-                    targets: &[Some(wgpu::ColorTargetState {
+                    targets: &[Some(gpu::ColorTargetState {
                         format: TARGET_FORMAT,
                         blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
+                        write_mask: gpu::ColorWrites::ALL,
                     })],
                     compilation_options: Default::default(),
                 }),
-                primitive: wgpu::PrimitiveState::default(),
+                primitive: gpu::PrimitiveState::default(),
                 depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
+                multisample: gpu::MultisampleState::default(),
                 multiview_mask: None,
                 cache: None,
             });
-            let smp = device.create_sampler(&wgpu::SamplerDescriptor {
+            let smp = device.create_sampler(&gpu::SamplerDescriptor {
                 label: Some("taa history"),
-                mag_filter: wgpu::FilterMode::Linear,
-                min_filter: wgpu::FilterMode::Linear,
-                address_mode_u: wgpu::AddressMode::ClampToEdge,
-                address_mode_v: wgpu::AddressMode::ClampToEdge,
+                mag_filter: gpu::FilterMode::Linear,
+                min_filter: gpu::FilterMode::Linear,
+                address_mode_u: gpu::AddressMode::ClampToEdge,
+                address_mode_v: gpu::AddressMode::ClampToEdge,
                 ..Default::default()
             });
             (pipe, layout, smp)
@@ -629,7 +629,7 @@ impl Renderer {
 
     /// The motion-vector attachment for frame buffer `key` (made, or
     /// cleared at its first use in a frame).
-    pub(crate) fn taa_motion(&mut self, enc: &mut wgpu::CommandEncoder, key: u32, zkey: u32) -> Option<&wgpu::TextureView> {
+    pub(crate) fn taa_motion(&mut self, enc: &mut gpu::CommandEncoder, key: u32, zkey: u32) -> Option<&gpu::TextureView> {
         if !self.taa.active() {
             return None;
         }
@@ -638,14 +638,14 @@ impl Renderer {
         let frame = self.frame;
         let fresh = self.taa.motion.get(&key).is_none_or(|m| m.size != size);
         if fresh {
-            let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            let tex = self.device.create_texture(&gpu::TextureDescriptor {
                 label: Some("motion vectors"),
-                size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+                size: gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
                 mip_level_count: 1,
                 sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
+                dimension: gpu::TextureDimension::D2,
                 format: MOTION_FORMAT,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                usage: gpu::TextureUsages::RENDER_ATTACHMENT | gpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
                 texture_binding_view_dimension: None,
             });
@@ -655,13 +655,13 @@ impl Renderer {
         let m = self.taa.motion.get_mut(&key).expect("just made");
         if m.cleared != frame {
             m.cleared = frame;
-            let _ = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let _ = enc.begin_render_pass(&gpu::RenderPassDescriptor {
                 label: Some("motion clear"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                color_attachments: &[Some(gpu::RenderPassColorAttachment {
                     view: &m.view,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                    ops: gpu::Operations { load: gpu::LoadOp::Clear(gpu::Color::TRANSPARENT), store: gpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
@@ -683,7 +683,7 @@ impl Renderer {
     /// With an upscaler (`crate::upscale`) and the display copy's `region`
     /// given, the output-size picture is kept for `present`; the copy then
     /// gets the TAA picture at the render scale (FSR) or `None` (DLSS).
-    pub(crate) fn taa_resolve(&mut self, enc: &mut wgpu::CommandEncoder, src: u32, region: Option<crate::upscale::CopyRegion>) -> Option<wgpu::TextureView> {
+    pub(crate) fn taa_resolve(&mut self, enc: &mut gpu::CommandEncoder, src: u32, region: Option<crate::upscale::CopyRegion>) -> Option<gpu::TextureView> {
         if !self.taa.active() {
             return None;
         }
@@ -726,14 +726,14 @@ impl Renderer {
         let device = self.device.clone();
         if self.taa.history.as_ref().is_none_or(|h| h.size != size) {
             let make = |i: usize| {
-                let tex = device.create_texture(&wgpu::TextureDescriptor {
+                let tex = device.create_texture(&gpu::TextureDescriptor {
                     label: Some(["taa history 0", "taa history 1", "taa in-between"][i]),
-                    size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+                    size: gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
                     mip_level_count: 1,
                     sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
+                    dimension: gpu::TextureDimension::D2,
                     format: TARGET_FORMAT,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                    usage: gpu::TextureUsages::RENDER_ATTACHMENT | gpu::TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
                     texture_binding_view_dimension: None,
                 });
@@ -765,9 +765,9 @@ impl Renderer {
             u[1] = 0.0;
         }
         u[5] = if reset { 1.0 } else { 0.0 };
-        let ubuf = wgpu::util::DeviceExt::create_buffer_init(
+        let ubuf = gpu::util::DeviceExt::create_buffer_init(
             &device,
-            &wgpu::util::BufferInitDescriptor { label: Some("taa"), contents: bytemuck::cast_slice(&u), usage: wgpu::BufferUsages::UNIFORM },
+            &gpu::util::BufferInitDescriptor { label: Some("taa"), contents: bytemuck::cast_slice(&u), usage: gpu::BufferUsages::UNIFORM },
         );
         let cur_view = self.targets[&src].tex.create_view(&Default::default());
         let (pipe, layout, smp) = {
@@ -776,25 +776,25 @@ impl Renderer {
         };
         let h = self.taa.history.as_ref().expect("made above");
         let mv = &self.taa.motion[&src].view;
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let bind = device.create_bind_group(&gpu::BindGroupDescriptor {
             label: Some("taa"),
             layout: &layout,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&cur_view) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(mv) },
-                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&h.views[read]) },
-                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&smp) },
+                gpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
+                gpu::BindGroupEntry { binding: 1, resource: gpu::BindingResource::TextureView(&cur_view) },
+                gpu::BindGroupEntry { binding: 2, resource: gpu::BindingResource::TextureView(mv) },
+                gpu::BindGroupEntry { binding: 3, resource: gpu::BindingResource::TextureView(&h.views[read]) },
+                gpu::BindGroupEntry { binding: 4, resource: gpu::BindingResource::Sampler(&smp) },
             ],
         });
         {
-            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let mut pass = enc.begin_render_pass(&gpu::RenderPassDescriptor {
                 label: Some("taa resolve"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                color_attachments: &[Some(gpu::RenderPassColorAttachment {
                     view: &h.views[write],
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                    ops: gpu::Operations { load: gpu::LoadOp::Clear(gpu::Color::TRANSPARENT), store: gpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
@@ -845,43 +845,43 @@ impl Renderer {
 impl Renderer {
     /// Contrast-adaptive sharpening of the resolved picture into the one
     /// the display copy reads (the history keeps the unsharpened one).
-    fn taa_sharpen(&mut self, enc: &mut wgpu::CommandEncoder, src: &wgpu::TextureView, size: (u32, u32), amount: f32) -> wgpu::TextureView {
+    fn taa_sharpen(&mut self, enc: &mut gpu::CommandEncoder, src: &gpu::TextureView, size: (u32, u32), amount: f32) -> gpu::TextureView {
         let device = self.device.clone();
         let pipe = self
             .taa
             .sharpen_pipe
             .get_or_insert_with(|| {
-                let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                let module = device.create_shader_module(gpu::ShaderModuleDescriptor {
                     label: Some("taa sharpen"),
-                    source: wgpu::ShaderSource::Wgsl(SHARPEN_SHADER.into()),
+                    source: gpu::ShaderSource::Wgsl(SHARPEN_SHADER.into()),
                 });
-                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                device.create_render_pipeline(&gpu::RenderPipelineDescriptor {
                     label: Some("taa sharpen"),
                     layout: None,
-                    vertex: wgpu::VertexState { module: &module, entry_point: Some("vs"), buffers: &[], compilation_options: Default::default() },
-                    fragment: Some(wgpu::FragmentState {
+                    vertex: gpu::VertexState { module: &module, entry_point: Some("vs"), buffers: &[], compilation_options: Default::default() },
+                    fragment: Some(gpu::FragmentState {
                         module: &module,
                         entry_point: Some("fs"),
-                        targets: &[Some(wgpu::ColorTargetState { format: TARGET_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+                        targets: &[Some(gpu::ColorTargetState { format: TARGET_FORMAT, blend: None, write_mask: gpu::ColorWrites::ALL })],
                         compilation_options: Default::default(),
                     }),
-                    primitive: wgpu::PrimitiveState::default(),
+                    primitive: gpu::PrimitiveState::default(),
                     depth_stencil: None,
-                    multisample: wgpu::MultisampleState::default(),
+                    multisample: gpu::MultisampleState::default(),
                     multiview_mask: None,
                     cache: None,
                 })
             })
             .clone();
         if self.taa.shown.as_ref().is_none_or(|(t, _)| t.width() != size.0 || t.height() != size.1) {
-            let tex = device.create_texture(&wgpu::TextureDescriptor {
+            let tex = device.create_texture(&gpu::TextureDescriptor {
                 label: Some("taa shown"),
-                size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+                size: gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
                 mip_level_count: 1,
                 sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
+                dimension: gpu::TextureDimension::D2,
                 format: TARGET_FORMAT,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                usage: gpu::TextureUsages::RENDER_ATTACHMENT | gpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
                 texture_binding_view_dimension: None,
             });
@@ -889,27 +889,27 @@ impl Renderer {
             self.taa.shown = Some((tex, view));
         }
         let u = [amount, 0.0, 0.0, 0.0];
-        let ubuf = wgpu::util::DeviceExt::create_buffer_init(
+        let ubuf = gpu::util::DeviceExt::create_buffer_init(
             &device,
-            &wgpu::util::BufferInitDescriptor { label: Some("taa sharpen"), contents: bytemuck::cast_slice(&u), usage: wgpu::BufferUsages::UNIFORM },
+            &gpu::util::BufferInitDescriptor { label: Some("taa sharpen"), contents: bytemuck::cast_slice(&u), usage: gpu::BufferUsages::UNIFORM },
         );
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let bind = device.create_bind_group(&gpu::BindGroupDescriptor {
             label: Some("taa sharpen"),
             layout: &pipe.get_bind_group_layout(0),
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(src) },
+                gpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
+                gpu::BindGroupEntry { binding: 1, resource: gpu::BindingResource::TextureView(src) },
             ],
         });
         let view = self.taa.shown.as_ref().expect("made above").1.clone();
         {
-            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let mut pass = enc.begin_render_pass(&gpu::RenderPassDescriptor {
                 label: Some("taa sharpen"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                color_attachments: &[Some(gpu::RenderPassColorAttachment {
                     view: &view,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                    ops: gpu::Operations { load: gpu::LoadOp::Clear(gpu::Color::TRANSPARENT), store: gpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
@@ -927,7 +927,7 @@ impl Renderer {
     /// DLSS (DLAA) in place of the TAA resolve: same inputs plus the depth
     /// buffer. Its command buffer goes after everything recorded so far
     /// (`scene.queued`), and `enc` starts afresh.
-    fn dlss_resolve(&mut self, enc: &mut wgpu::CommandEncoder, src: u32, size: (u32, u32), k: [f32; 2], plan: Option<&crate::upscale::Plan>) -> Result<wgpu::TextureView, String> {
+    fn dlss_resolve(&mut self, enc: &mut gpu::CommandEncoder, src: u32, size: (u32, u32), k: [f32; 2], plan: Option<&crate::upscale::Plan>) -> Result<gpu::TextureView, String> {
         if !sor_upscale::DLSS_BUILT {
             return Err("this build has no DLSS".into());
         }
@@ -949,14 +949,14 @@ impl Renderer {
         }
         let size = (out[0], out[1]);
         if self.taa.dlss_out.as_ref().is_none_or(|(t, _)| t.width() != size.0 || t.height() != size.1) {
-            let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            let tex = self.device.create_texture(&gpu::TextureDescriptor {
                 label: Some("dlss output"),
-                size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+                size: gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
                 mip_level_count: 1,
                 sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
+                dimension: gpu::TextureDimension::D2,
                 format: TARGET_FORMAT,
-                usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+                usage: gpu::TextureUsages::STORAGE_BINDING | gpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
                 texture_binding_view_dimension: None,
             });

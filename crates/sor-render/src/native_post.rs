@@ -39,9 +39,9 @@ pub(crate) fn native_passes() -> u32 {
 /// Textures and pipelines the native effects keep between frames.
 #[derive(Default)]
 pub(crate) struct PostPool {
-    textures: HashMap<(&'static str, u32), wgpu::Texture>,
-    pipelines: HashMap<&'static str, wgpu::RenderPipeline>,
-    samplers: HashMap<bool, wgpu::Sampler>,
+    textures: HashMap<(&'static str, u32), gpu::Texture>,
+    pipelines: HashMap<&'static str, gpu::RenderPipeline>,
+    samplers: HashMap<bool, gpu::Sampler>,
     /// Effects not drawn, by id (`SOR_NATIVE_TRACE` prints them once).
     pub skipped: [u64; 24],
     pub drawn: [u64; 24],
@@ -50,18 +50,18 @@ pub(crate) struct PostPool {
 /// What a native effect draws with (not every group uses every field).
 #[allow(dead_code)]
 pub(crate) struct PostCtx<'a> {
-    pub device: &'a wgpu::Device,
-    pub queue: &'a wgpu::Queue,
-    pub enc: &'a mut wgpu::CommandEncoder,
+    pub device: &'a gpu::Device,
+    pub queue: &'a gpu::Queue,
+    pub enc: &'a mut gpu::CommandEncoder,
     pub draw: &'a PostDraw,
     /// The frame the effect applies to (render attachment, sampled, copy
     /// source and destination).
-    pub color: &'a wgpu::Texture,
-    pub color_view: &'a wgpu::TextureView,
+    pub color: &'a gpu::Texture,
+    pub color_view: &'a gpu::TextureView,
     /// The frame's depth buffer (render attachment, copy source). Sample a
     /// copy: [`PostCtx::depth_copy`].
-    pub depth: Option<&'a wgpu::Texture>,
-    pub depth_view: Option<&'a wgpu::TextureView>,
+    pub depth: Option<&'a gpu::Texture>,
+    pub depth_view: Option<&'a gpu::TextureView>,
     /// Bits of the depth format (32, 24 or 16): depth `d` is GS z
     /// `d * 2^zbits`.
     pub zbits: f32,
@@ -85,7 +85,7 @@ impl PostCtx<'_> {
     /// size in GS pixels: what a GS texture at `TBP0 = fbp * 32` reads
     /// (the anti-flicker pass reads the display buffer this way).
     #[allow(dead_code)]
-    pub fn target_at(&self, fbp: u32) -> Option<(&wgpu::Texture, [u32; 2])> {
+    pub fn target_at(&self, fbp: u32) -> Option<(&gpu::Texture, [u32; 2])> {
         let mut keys: Vec<u32> = self.targets.keys().copied().filter(|k| k & 0xffff == fbp).collect();
         keys.sort_unstable();
         let t = &self.targets[keys.first()?];
@@ -95,7 +95,7 @@ impl PostCtx<'_> {
     /// A texture kept under `key` (and `slot`) between calls and frames,
     /// remade when the size or format changes. Usage: render attachment,
     /// sampled, copy source and destination.
-    pub fn scratch(&mut self, key: &'static str, slot: u32, size: [u32; 2], format: wgpu::TextureFormat) -> wgpu::Texture {
+    pub fn scratch(&mut self, key: &'static str, slot: u32, size: [u32; 2], format: gpu::TextureFormat) -> gpu::Texture {
         let size = [size[0].max(1), size[1].max(1)];
         if let Some(t) = self.pool.textures.get(&(key, slot)) {
             if t.width() == size[0] && t.height() == size[1] && t.format() == format {
@@ -103,19 +103,19 @@ impl PostCtx<'_> {
             }
         }
         let usage = if format == DEPTH_FORMAT {
-            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::RENDER_ATTACHMENT
+            gpu::TextureUsages::TEXTURE_BINDING | gpu::TextureUsages::COPY_SRC | gpu::TextureUsages::COPY_DST | gpu::TextureUsages::RENDER_ATTACHMENT
         } else {
-            wgpu::TextureUsages::RENDER_ATTACHMENT
-                | wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_SRC
-                | wgpu::TextureUsages::COPY_DST
+            gpu::TextureUsages::RENDER_ATTACHMENT
+                | gpu::TextureUsages::TEXTURE_BINDING
+                | gpu::TextureUsages::COPY_SRC
+                | gpu::TextureUsages::COPY_DST
         };
-        let t = self.device.create_texture(&wgpu::TextureDescriptor {
+        let t = self.device.create_texture(&gpu::TextureDescriptor {
             label: Some(key),
-            size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
+            size: gpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
+            dimension: gpu::TextureDimension::D2,
             format,
             usage,
             view_formats: &[],
@@ -127,39 +127,39 @@ impl PostCtx<'_> {
 
     /// A copy of the frame as it is now (same size and format), to sample
     /// while drawing into the frame.
-    pub fn frame_copy(&mut self) -> wgpu::Texture {
+    pub fn frame_copy(&mut self) -> gpu::Texture {
         let t = self.scratch("post frame copy", 0, self.px, TARGET_FORMAT);
         self.enc.copy_texture_to_texture(
             self.color.as_image_copy(),
             t.as_image_copy(),
-            wgpu::Extent3d { width: self.px[0], height: self.px[1], depth_or_array_layers: 1 },
+            gpu::Extent3d { width: self.px[0], height: self.px[1], depth_or_array_layers: 1 },
         );
         t
     }
 
     /// A sampleable copy of the depth buffer as it is now (`Depth32Float`,
     /// see [`PostCtx::zbits`]), or None without one.
-    pub fn depth_copy(&mut self) -> Option<wgpu::Texture> {
+    pub fn depth_copy(&mut self) -> Option<gpu::Texture> {
         let d = self.depth?;
         let size = [d.width(), d.height()];
         let t = self.scratch("post depth copy", 0, size, DEPTH_FORMAT);
         self.enc.copy_texture_to_texture(
             d.as_image_copy(),
             t.as_image_copy(),
-            wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
+            gpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
         );
         Some(t)
     }
 
     /// A sampler: linear filtering or nearest, clamped to the edge.
-    pub fn sampler(&mut self, linear: bool) -> wgpu::Sampler {
+    pub fn sampler(&mut self, linear: bool) -> gpu::Sampler {
         let device = self.device;
         self.pool
             .samplers
             .entry(linear)
             .or_insert_with(|| {
-                let f = if linear { wgpu::FilterMode::Linear } else { wgpu::FilterMode::Nearest };
-                device.create_sampler(&wgpu::SamplerDescriptor {
+                let f = if linear { gpu::FilterMode::Linear } else { gpu::FilterMode::Nearest };
+                device.create_sampler(&gpu::SamplerDescriptor {
                     label: Some("post sampler"),
                     mag_filter: f,
                     min_filter: f,
@@ -170,7 +170,7 @@ impl PostCtx<'_> {
     }
 
     /// A pipeline made once under `key` by `make`.
-    pub fn pipeline(&mut self, key: &'static str, make: impl FnOnce(&wgpu::Device) -> wgpu::RenderPipeline) -> wgpu::RenderPipeline {
+    pub fn pipeline(&mut self, key: &'static str, make: impl FnOnce(&gpu::Device) -> gpu::RenderPipeline) -> gpu::RenderPipeline {
         let device = self.device;
         self.pool.pipelines.entry(key).or_insert_with(|| make(device)).clone()
     }
@@ -179,31 +179,31 @@ impl PostCtx<'_> {
 /// A full-screen pass helper: the vertex stage of [`FULLSCREEN_VS`] with
 /// the fragment entry `fs` of `module`, auto layout, one colour target.
 pub(crate) fn fullscreen_pipeline(
-    device: &wgpu::Device,
+    device: &gpu::Device,
     label: &str,
-    module: &wgpu::ShaderModule,
+    module: &gpu::ShaderModule,
     fs: &str,
-    format: wgpu::TextureFormat,
-    blend: Option<wgpu::BlendState>,
-) -> wgpu::RenderPipeline {
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    format: gpu::TextureFormat,
+    blend: Option<gpu::BlendState>,
+) -> gpu::RenderPipeline {
+    device.create_render_pipeline(&gpu::RenderPipelineDescriptor {
         label: Some(label),
         layout: None,
-        vertex: wgpu::VertexState {
+        vertex: gpu::VertexState {
             module,
             entry_point: Some("fullscreen_vs"),
             buffers: &[],
             compilation_options: Default::default(),
         },
-        fragment: Some(wgpu::FragmentState {
+        fragment: Some(gpu::FragmentState {
             module,
             entry_point: Some(fs),
-            targets: &[Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL })],
+            targets: &[Some(gpu::ColorTargetState { format, blend, write_mask: gpu::ColorWrites::ALL })],
             compilation_options: Default::default(),
         }),
-        primitive: wgpu::PrimitiveState::default(),
+        primitive: gpu::PrimitiveState::default(),
         depth_stencil: None,
-        multisample: wgpu::MultisampleState::default(),
+        multisample: gpu::MultisampleState::default(),
         multiview_mask: None,
         cache: None,
     })
@@ -232,23 +232,23 @@ fn fullscreen_vs(@builtin(vertex_index) i: u32) -> FsOut {
 /// drawing `vertices` vertices (3 for [`FULLSCREEN_VS`]). `clear`: clear
 /// to transparent first, else load.
 pub(crate) fn run_pass(
-    enc: &mut wgpu::CommandEncoder,
+    enc: &mut gpu::CommandEncoder,
     label: &str,
-    view: &wgpu::TextureView,
+    view: &gpu::TextureView,
     clear: bool,
-    pipeline: &wgpu::RenderPipeline,
-    bind: &wgpu::BindGroup,
+    pipeline: &gpu::RenderPipeline,
+    bind: &gpu::BindGroup,
     vertices: u32,
 ) {
-    let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+    let mut pass = enc.begin_render_pass(&gpu::RenderPassDescriptor {
         label: Some(label),
-        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+        color_attachments: &[Some(gpu::RenderPassColorAttachment {
             view,
             depth_slice: None,
             resolve_target: None,
-            ops: wgpu::Operations {
-                load: if clear { wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT) } else { wgpu::LoadOp::Load },
-                store: wgpu::StoreOp::Store,
+            ops: gpu::Operations {
+                load: if clear { gpu::LoadOp::Clear(gpu::Color::TRANSPARENT) } else { gpu::LoadOp::Load },
+                store: gpu::StoreOp::Store,
             },
         })],
         depth_stencil_attachment: None,
@@ -266,7 +266,7 @@ impl Renderer {
     /// be left out).
     pub(crate) fn draw_post(
         &mut self,
-        enc: &mut wgpu::CommandEncoder,
+        enc: &mut gpu::CommandEncoder,
         b: &mut Batch,
         p: &PostDraw,
         ctx: &NativeCtx,

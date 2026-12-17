@@ -357,7 +357,7 @@ fn run() -> Result<(), String> {
             if args.bench {
                 let te = Instant::now();
                 r.present(&gs.priv_regs, &gs.mem);
-                let _ = r.device.poll(wgpu::PollType::wait_indefinitely());
+                let _ = r.device.poll(gpu::PollType::wait_indefinitely());
                 render_s += te.elapsed().as_secs_f64();
                 let now = Instant::now();
                 bench_ms.push((now - bench_last).as_secs_f64() * 1000.0);

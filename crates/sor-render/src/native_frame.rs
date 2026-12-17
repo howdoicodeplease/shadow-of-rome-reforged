@@ -68,9 +68,9 @@ fn fs_copy(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 /// The colour channels `FBMSK` leaves writable (a channel is written when
 /// none of its bits is masked; a partly masked channel is not drawn
 /// natively).
-fn write_mask(fbmsk: u32, fpsm: u8) -> Option<wgpu::ColorWrites> {
-    let mut m = wgpu::ColorWrites::empty();
-    for (i, w) in [wgpu::ColorWrites::RED, wgpu::ColorWrites::GREEN, wgpu::ColorWrites::BLUE, wgpu::ColorWrites::ALPHA]
+fn write_mask(fbmsk: u32, fpsm: u8) -> Option<gpu::ColorWrites> {
+    let mut m = gpu::ColorWrites::empty();
+    for (i, w) in [gpu::ColorWrites::RED, gpu::ColorWrites::GREEN, gpu::ColorWrites::BLUE, gpu::ColorWrites::ALPHA]
         .into_iter()
         .enumerate()
     {
@@ -89,20 +89,20 @@ fn write_mask(fbmsk: u32, fpsm: u8) -> Option<wgpu::ColorWrites> {
 
 #[derive(Default)]
 pub(crate) struct FramePool {
-    pipelines: std::collections::HashMap<(u8, u32, bool), wgpu::RenderPipeline>,
-    module: Option<wgpu::ShaderModule>,
+    pipelines: std::collections::HashMap<(u8, u32, bool), gpu::RenderPipeline>,
+    module: Option<gpu::ShaderModule>,
     pub drawn: u64,
     pub skipped: u64,
 }
 
 impl FramePool {
-    fn pipeline(&mut self, device: &wgpu::Device, kind: u8, mask: wgpu::ColorWrites, depth: bool) -> wgpu::RenderPipeline {
+    fn pipeline(&mut self, device: &gpu::Device, kind: u8, mask: gpu::ColorWrites, depth: bool) -> gpu::RenderPipeline {
         let module = self
             .module
             .get_or_insert_with(|| {
-                device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                device.create_shader_module(gpu::ShaderModuleDescriptor {
                     label: Some("native frame"),
-                    source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+                    source: gpu::ShaderSource::Wgsl(SHADER.into()),
                 })
             })
             .clone();
@@ -114,30 +114,30 @@ impl FramePool {
                     (0, false) => "fs_clear_colour",
                     _ => "fs_copy",
                 };
-                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                device.create_render_pipeline(&gpu::RenderPipelineDescriptor {
                     label: Some("native frame"),
                     layout: None,
-                    vertex: wgpu::VertexState {
+                    vertex: gpu::VertexState {
                         module: &module,
                         entry_point: Some("vs"),
                         buffers: &[],
                         compilation_options: Default::default(),
                     },
-                    fragment: Some(wgpu::FragmentState {
+                    fragment: Some(gpu::FragmentState {
                         module: &module,
                         entry_point: Some(fs),
-                        targets: &[Some(wgpu::ColorTargetState { format: TARGET_FORMAT, blend: None, write_mask: mask })],
+                        targets: &[Some(gpu::ColorTargetState { format: TARGET_FORMAT, blend: None, write_mask: mask })],
                         compilation_options: Default::default(),
                     }),
-                    primitive: wgpu::PrimitiveState::default(),
-                    depth_stencil: depth.then(|| wgpu::DepthStencilState {
+                    primitive: gpu::PrimitiveState::default(),
+                    depth_stencil: depth.then(|| gpu::DepthStencilState {
                         format: DEPTH_FORMAT,
                         depth_write_enabled: Some(true),
-                        depth_compare: Some(wgpu::CompareFunction::Always),
+                        depth_compare: Some(gpu::CompareFunction::Always),
                         stencil: Default::default(),
                         bias: Default::default(),
                     }),
-                    multisample: wgpu::MultisampleState::default(),
+                    multisample: gpu::MultisampleState::default(),
                     multiview_mask: None,
                     cache: None,
                 })
@@ -148,7 +148,7 @@ impl FramePool {
 
 impl Renderer {
     /// Draws a frame clear or display copy into the frame at the mark.
-    pub(crate) fn draw_frame_op(&mut self, enc: &mut wgpu::CommandEncoder, b: &mut Batch, op: &FrameOp, ctx: &NativeCtx, mem: &LocalMemory) {
+    pub(crate) fn draw_frame_op(&mut self, enc: &mut gpu::CommandEncoder, b: &mut Batch, op: &FrameOp, ctx: &NativeCtx, mem: &LocalMemory) {
         let (fbp, fbw, fpsm) = (ctx.frame.fbp(), ctx.frame.fbw(), ctx.frame.psm());
         let Some(mask) = write_mask(op.fbmsk, fpsm) else {
             self.frame_native.skipped += 1;
@@ -217,17 +217,17 @@ impl Renderer {
         for v in colour.iter().chain(misc.iter()) {
             bytes.extend_from_slice(&v.to_le_bytes());
         }
-        let ubuf = wgpu::util::DeviceExt::create_buffer_init(
+        let ubuf = gpu::util::DeviceExt::create_buffer_init(
             &self.device,
-            &wgpu::util::BufferInitDescriptor { label: Some("native frame"), contents: &bytes, usage: wgpu::BufferUsages::UNIFORM },
+            &gpu::util::BufferInitDescriptor { label: Some("native frame"), contents: &bytes, usage: gpu::BufferUsages::UNIFORM },
         );
         let pipe = self.frame_native.pipeline(&self.device, kind, mask, zwrite);
         let src_view = resolved.or_else(|| src_key.map(|k| self.targets[&k].tex.create_view(&Default::default())));
-        let mut entries = vec![wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() }];
+        let mut entries = vec![gpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() }];
         if let Some(v) = &src_view {
-            entries.push(wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(v) });
+            entries.push(gpu::BindGroupEntry { binding: 1, resource: gpu::BindingResource::TextureView(v) });
         }
-        let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let bind = self.device.create_bind_group(&gpu::BindGroupDescriptor {
             label: Some("native frame"),
             layout: &pipe.get_bind_group_layout(0),
             entries: &entries,
@@ -235,17 +235,17 @@ impl Renderer {
         let t = &self.targets[&key];
         let d = zkey.and_then(|k| self.depths.get(&k));
         {
-            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let mut pass = enc.begin_render_pass(&gpu::RenderPassDescriptor {
                 label: Some("native frame"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                color_attachments: &[Some(gpu::RenderPassColorAttachment {
                     view: &t.view,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                    ops: gpu::Operations { load: gpu::LoadOp::Load, store: gpu::StoreOp::Store },
                 })],
-                depth_stencil_attachment: d.map(|d| wgpu::RenderPassDepthStencilAttachment {
+                depth_stencil_attachment: d.map(|d| gpu::RenderPassDepthStencilAttachment {
                     view: &d.view,
-                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
+                    depth_ops: Some(gpu::Operations { load: gpu::LoadOp::Load, store: gpu::StoreOp::Store }),
                     stencil_ops: None,
                 }),
                 timestamp_writes: None,

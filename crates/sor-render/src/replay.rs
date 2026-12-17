@@ -71,7 +71,7 @@ pub(crate) struct ReplayState {
     pub replays: u64,
     pub still_camera: u64,
     /// Holds the displayed buffer while a replay's display copy is shown.
-    saved: Option<wgpu::Texture>,
+    saved: Option<gpu::Texture>,
     /// The targets the kept frame draws into, as they were before it ran:
     /// each replay starts from these (the game's own feedback passes read
     /// last frame's buffers, so drawing a frame twice is not the same as
@@ -90,9 +90,9 @@ pub(crate) struct ReplayState {
 /// Copies of targets and depth buffers with their bookkeeping.
 #[derive(Default)]
 pub(crate) struct Saved {
-    targets: HashMap<u32, wgpu::Texture>,
+    targets: HashMap<u32, gpu::Texture>,
     /// Every depth buffer (draws test against last run's).
-    depths: HashMap<u32, wgpu::Texture>,
+    depths: HashMap<u32, gpu::Texture>,
     /// (wrote16, unclamped, dirty) per target, the low-resolution marks,
     /// and fresh depths. Targets and depth buffers made since are dropped
     /// when these are put back.
@@ -258,7 +258,7 @@ impl Renderer {
 
     /// Presents the kept frame as it was drawn (for a frame that can't be
     /// replayed).
-    pub fn present_kept(&mut self) -> Option<wgpu::Texture> {
+    pub fn present_kept(&mut self) -> Option<gpu::Texture> {
         let kept = self.replay.kept.take()?;
         let pic = self.present(&kept.regs, &kept.mem);
         self.replay.kept = Some(kept);
@@ -268,7 +268,7 @@ impl Renderer {
     /// Draws the kept frame again at `alpha` (0 = the previous tick, 1 =
     /// the newest) and returns the picture, as `present` does. `None` when
     /// nothing is kept or the frame has no display copy to leave out.
-    pub fn replay(&mut self, alpha: f32) -> Option<wgpu::Texture> {
+    pub fn replay(&mut self, alpha: f32) -> Option<gpu::Texture> {
         let kept = self.replay.kept.take()?;
         let Some((copy_at, _)) = kept.copy else {
             self.replay.kept = Some(kept);
@@ -311,7 +311,7 @@ impl Renderer {
     }
 
     /// Copies target `key` aside (into a texture kept between replays).
-    fn save_target(&mut self, key: u32) -> Option<wgpu::Texture> {
+    fn save_target(&mut self, key: u32) -> Option<gpu::Texture> {
         let t = self.targets.get(&key)?;
         let size = t.tex.size();
         let saved = match self.replay.saved.take() {
@@ -325,7 +325,7 @@ impl Renderer {
     }
 
     /// Puts back what `save_target` copied (when the target kept its size).
-    fn restore_target(&mut self, key: u32, saved: &wgpu::Texture) {
+    fn restore_target(&mut self, key: u32, saved: &gpu::Texture) {
         let Some(t) = self.targets.get(&key) else { return };
         if !same(saved, &t.tex) {
             return;
@@ -415,20 +415,20 @@ impl Renderer {
 }
 
 /// Whether `a` can take a copy of `b`.
-fn same(a: &wgpu::Texture, b: &wgpu::Texture) -> bool {
+fn same(a: &gpu::Texture, b: &gpu::Texture) -> bool {
     a.size() == b.size() && a.format() == b.format() && a.sample_count() == b.sample_count() && a.mip_level_count() == b.mip_level_count()
 }
 
 /// A texture to copy `t` into.
-fn copy_like(device: &wgpu::Device, t: &wgpu::Texture) -> wgpu::Texture {
-    device.create_texture(&wgpu::TextureDescriptor {
+fn copy_like(device: &gpu::Device, t: &gpu::Texture) -> gpu::Texture {
+    device.create_texture(&gpu::TextureDescriptor {
         label: Some("replay saved target"),
         size: t.size(),
         mip_level_count: t.mip_level_count(),
         sample_count: t.sample_count(),
-        dimension: wgpu::TextureDimension::D2,
+        dimension: gpu::TextureDimension::D2,
         format: t.format(),
-        usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+        usage: gpu::TextureUsages::COPY_DST | gpu::TextureUsages::COPY_SRC,
         view_formats: &[],
         texture_binding_view_dimension: None,
     })

@@ -311,7 +311,7 @@ pub(super) unsafe fn record_shadow(d: &rhi_vk::ash::Device, ctx: &Context, cb: v
     let att = |view: vk::ImageView, clear: Option<[f32; 4]>| {
         let a = vk::RenderingAttachmentInfo::default()
             .image_view(view)
-            .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .image_layout(vk::ImageLayout::GENERAL)
             .store_op(vk::AttachmentStoreOp::STORE);
         match clear {
             Some(c) => a
@@ -343,16 +343,16 @@ pub(super) unsafe fn record_shadow(d: &rhi_vk::ash::Device, ctx: &Context, cb: v
         d.cmd_draw(cb, 3, 1, 0, 0);
     };
     d.cmd_end_rendering(cb);
-    let from = if fresh { Use::UNDEFINED } else { Use::SAMPLED };
+    let from = if fresh { Use::UNDEFINED } else { Use::G_SAMPLED };
     for img in [&m.cast, &m.recv, &m.factor] {
-        transition_raw(ctx, cb, img.raw, color_aspect, 1, from, Use::COLOR_TARGET);
+        transition_raw(ctx, cb, img.raw, color_aspect, 1, from, Use::G_COLOR);
     }
     // 1. Receivers from the target's alpha tags.
-    transition_raw(ctx, cb, r.color, color_aspect, 1, Use::COLOR_TARGET, Use::SAMPLED);
+    transition_raw(ctx, cb, r.color, color_aspect, 1, Use::G_COLOR, Use::G_SAMPLED);
     begin(&[att(m.recv.view, Some([0.0; 4]))], None);
     full(&st.recv, sd.recv_set);
     d.cmd_end_rendering(cb);
-    transition_raw(ctx, cb, r.color, color_aspect, 1, Use::SAMPLED, Use::COLOR_TARGET);
+    transition_raw(ctx, cb, r.color, color_aspect, 1, Use::G_SAMPLED, Use::G_COLOR);
     // 2. Casters into `cast` (cleared) and, for falls-on-everything ones,
     // `recv`; depth tested, never written.
     begin(&[att(m.cast.view, Some([0.0; 4])), att(m.recv.view, None)], r.depth_view.map(depth_att));
@@ -364,13 +364,13 @@ pub(super) unsafe fn record_shadow(d: &rhi_vk::ash::Device, ctx: &Context, cb: v
     }
     d.cmd_end_rendering(cb);
     // 3. The factor.
-    transition_raw(ctx, cb, m.cast.raw, color_aspect, 1, Use::COLOR_TARGET, Use::SAMPLED);
-    transition_raw(ctx, cb, m.recv.raw, color_aspect, 1, Use::COLOR_TARGET, Use::SAMPLED);
+    transition_raw(ctx, cb, m.cast.raw, color_aspect, 1, Use::G_COLOR, Use::G_SAMPLED);
+    transition_raw(ctx, cb, m.recv.raw, color_aspect, 1, Use::G_COLOR, Use::G_SAMPLED);
     begin(&[att(m.factor.view, Some([1.0; 4]))], None);
     full(&st.factor, sd.factor_set);
     d.cmd_end_rendering(cb);
     // 4. The multiply over the target, then rendering resumes.
-    transition_raw(ctx, cb, m.factor.raw, color_aspect, 1, Use::COLOR_TARGET, Use::SAMPLED);
+    transition_raw(ctx, cb, m.factor.raw, color_aspect, 1, Use::G_COLOR, Use::G_SAMPLED);
     begin(&[att(r.color_view, None)], None);
     full(&st.multiply, sd.multiply_set);
     d.cmd_end_rendering(cb);

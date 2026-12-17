@@ -26,8 +26,8 @@ pub struct ViewerArgs {
 
 struct Gpu {
     window: Arc<Window>,
-    surface: wgpu::Surface<'static>,
-    config: wgpu::SurfaceConfiguration,
+    surface: gpu::Surface,
+    config: gpu::SurfaceConfiguration,
     renderer: Renderer,
     blit: Blit,
 }
@@ -41,7 +41,7 @@ struct Viewer {
     clock: FixedStep,
     last: Instant,
     /// Last presented picture (kept so frames between ticks redraw it).
-    picture: Option<wgpu::Texture>,
+    picture: Option<gpu::Texture>,
     gpu: Option<Gpu>,
     frames: u64,
     ticks: u64,
@@ -84,40 +84,17 @@ impl Viewer {
             attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(None)));
         }
         let window = Arc::new(el.create_window(attrs).map_err(|e| e.to_string())?);
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let surface = instance
-            .create_surface(Arc::clone(&window))
-            .map_err(|e| e.to_string())?;
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            force_fallback_adapter: false,
-            compatible_surface: Some(&surface),
-            apply_limit_buckets: false,
-        }))
-        .map_err(|e| e.to_string())?;
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("reforged"),
-            required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
-            ..Default::default()
-        }))
-        .map_err(|e| e.to_string())?;
+        let (device, queue, surface, config) = crate::game::open_window_gpu(&window, gpu::PresentMode::AutoNoVsync)?;
         let size = window.inner_size();
-        let mut config = surface
-            .get_default_config(&adapter, size.width.max(1), size.height.max(1))
-            .ok_or("surface not supported by the adapter")?;
-        // The PS2 picture is already gamma encoded: write it as is.
-        config.format = config.format.remove_srgb_suffix();
-        config.present_mode = wgpu::PresentMode::AutoNoVsync;
-        surface.configure(&device, &config);
+        let info = device.adapter_info();
         // Internal resolution from the screen the window is on.
         let monitor = window.current_monitor().map(|m| m.size()).unwrap_or(size);
         let mut settings = Settings::for_display(monitor.width.max(1), monitor.height.max(1));
         settings.output = Some((config.width, config.height));
         println!(
             "viewer: {} on {:?}, screen {}x{}, internal {:.2}x{:.2}, output {}x{}",
-            adapter.get_info().name,
-            adapter.get_info().backend,
+            info.name,
+            info.backend,
             monitor.width,
             monitor.height,
             settings.scale[0],
@@ -186,15 +163,15 @@ impl Viewer {
         }
         let Some(gpu) = self.gpu.as_mut() else { return };
         let frame = match gpu.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(f)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+            gpu::CurrentSurfaceTexture::Success(f)
+            | gpu::CurrentSurfaceTexture::Suboptimal(f) => f,
+            gpu::CurrentSurfaceTexture::Outdated | gpu::CurrentSurfaceTexture::Lost => {
                 gpu.surface.configure(&gpu.renderer.device, &gpu.config);
                 return;
             }
             _ => return,
         };
-        let view = frame.texture.create_view(&wgpu::TextureViewDescriptor {
+        let view = frame.texture.create_view(&gpu::TextureViewDescriptor {
             format: Some(gpu.config.format),
             ..Default::default()
         });
@@ -208,7 +185,7 @@ impl Viewer {
             }
         }
         gpu.renderer.queue.submit([enc.finish()]);
-        gpu.renderer.queue.present(frame);
+        frame.present();
         self.frames += 1;
     }
 }

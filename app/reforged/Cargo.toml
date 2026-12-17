@@ -24,10 +24,10 @@ sor-enhance.workspace = true
 sor-extract.workspace = true
 sor-vu1 = { path = "../../crates/sor-vu1" }
 sor-native.workspace = true
-rhi-vk = { path = "../../crates/rhi-vk", features = ["wgpu"] }
+rhi-vk = { path = "../../crates/rhi-vk" }
 sor-audio.workspace = true
 cpal = "0.18"
-wgpu = "31"
+gpu = { package = "sor-gpu", path = "../../crates/sor-gpu" }
 winit = "0.30"
 # The launcher window: the menus' software canvas shown without a GPU.
 softbuffer = "0.4"
@@ -53,7 +53,7 @@ png = "0.18"
 
 # The folder picker on the settings menu's Saves rows.
 [target.'cfg(windows)'.dependencies]
-rhi-dx12 = { path = "../../crates/rhi-dx12", features = ["wgpu"] }
+rhi-dx12 = { path = "../../crates/rhi-dx12" }
 rfd = "0.18"
 # Xbox impulse triggers (Windows.Gaming.Input).
 windows = { version = "0.62", features = ["Gaming_Input", "Foundation_Collections"] }

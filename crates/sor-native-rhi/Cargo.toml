@@ -11,12 +11,12 @@ publish = false
 
 [dependencies]
 sor-native = { workspace = true, features = ["gpu"] }
-rhi-vk = { path = "../rhi-vk", features = ["wgpu"] }
+rhi-vk = { path = "../rhi-vk" }
 bytemuck = { version = "1", features = ["derive"] }
-wgpu = "31"
+gpu = { package = "sor-gpu", path = "../sor-gpu" }
 
 [target.'cfg(windows)'.dependencies]
-rhi-dx12 = { path = "../rhi-dx12", features = ["wgpu"] }
+rhi-dx12 = { path = "../rhi-dx12" }
 
 [dev-dependencies]
 pollster = "0.4"

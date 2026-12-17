@@ -17,6 +17,7 @@
 //! structs outlive the call that reads them.
 
 pub mod cmd;
+pub mod gpu;
 pub mod pipeline;
 pub mod resource;
 pub mod shader;
@@ -84,6 +85,12 @@ pub struct Options {
     /// Device extensions the caller needs beyond the core set (an SDK's
     /// list, `VK_KHR_swapchain` for a window).
     pub device_extensions: Vec<&'static CStr>,
+    /// Load Vulkan from this library instead of the system loader (e.g.
+    /// Streamline's `sl.interposer.dll` for frame generation).
+    pub loader: Option<std::path::PathBuf>,
+    /// Asked once the GPU is chosen, before the device is made: device
+    /// extensions an SDK needs on it (e.g. DLSS). Missing ones are skipped.
+    pub extra_device_extensions: Option<fn(&ash::Instance, vk::PhysicalDevice) -> Vec<&'static CStr>>,
 }
 
 /// What the chosen device is.
@@ -119,6 +126,8 @@ pub struct Context {
     pub(crate) owns_device: bool,
     /// The device was made with buffer device addresses on.
     pub buffer_device_address: bool,
+    /// `robustImageAccess` is on (out-of-range image loads read zero).
+    pub robust_image_access: bool,
 }
 
 const VALIDATION: &CStr = c"VK_LAYER_KHRONOS_validation";
@@ -133,8 +142,14 @@ impl Context {
     /// it must have Vulkan 1.3 (dynamic rendering, synchronization2,
     /// timeline semaphores) and a graphics+compute queue.
     pub fn new(opts: &Options) -> Result<Self> {
-        // SAFETY: loads the system Vulkan loader; nothing else runs during it.
-        let entry = unsafe { ash::Entry::load() }.map_err(|e| Error::Loader(e.to_string()))?;
+        let entry = match &opts.loader {
+            // SAFETY: loads a Vulkan loader library the caller names (the
+            // system one or an SDK's interposer); nothing else runs during it.
+            Some(path) => unsafe { ash::Entry::load_from(path) },
+            // SAFETY: as above, the system Vulkan loader.
+            None => unsafe { ash::Entry::load() },
+        }
+        .map_err(|e| Error::Loader(e.to_string()))?;
 
         // SAFETY: plain enumeration calls on a valid entry.
         let layers = unsafe { entry.enumerate_instance_layer_properties() }.ctx("enumerate layers")?;
@@ -230,6 +245,13 @@ impl Context {
         for missing in device_extensions.iter().filter(|e| !has(e)) {
             return Err(Error::NoDevice(format!("{} lacks {}", name_of(&props.device_name), missing.to_string_lossy())));
         }
+        if let Some(f) = opts.extra_device_extensions {
+            for e in f(instance, physical) {
+                if has(e) && !device_extensions.contains(&e) {
+                    device_extensions.push(e);
+                }
+            }
+        }
         let ray_query = has(ash::khr::acceleration_structure::NAME)
             && has(ash::khr::ray_query::NAME)
             && has(ash::khr::deferred_host_operations::NAME);
@@ -246,9 +268,20 @@ impl Context {
         }
         let ext_ptrs: Vec<*const c_char> = device_extensions.iter().map(|e| e.as_ptr()).collect();
 
+        // Robust image reads (out-of-range loads return zero), as wgpu turns
+        // on, so shared shaders read the same values on every path.
+        let mut have13 = vk::PhysicalDeviceVulkan13Features::default();
+        let mut have = vk::PhysicalDeviceFeatures2::default().push_next(&mut have13);
+        // SAFETY: query on a physical device from this instance; `have` and
+        // its chain live through the call.
+        unsafe { instance.get_physical_device_features2(physical, &mut have) };
+        let robust_buffer = have.features.robust_buffer_access == vk::TRUE;
+        let dual_src = have.features.dual_src_blend == vk::TRUE;
+        let robust_image = have13.robust_image_access == vk::TRUE;
         let mut v13 = vk::PhysicalDeviceVulkan13Features::default()
             .dynamic_rendering(true)
-            .synchronization2(true);
+            .synchronization2(true)
+            .robust_image_access(robust_image);
         let mut v12 = vk::PhysicalDeviceVulkan12Features::default()
             .timeline_semaphore(true)
             .buffer_device_address(true)
@@ -262,7 +295,9 @@ impl Context {
         let base = vk::PhysicalDeviceFeatures::default()
             .sampler_anisotropy(true)
             .independent_blend(true)
-            .fill_mode_non_solid(true);
+            .fill_mode_non_solid(true)
+            .robust_buffer_access(robust_buffer)
+            .dual_src_blend(dual_src);
         let mut f2 = vk::PhysicalDeviceFeatures2::default().features(base).push_next(&mut v12).push_next(&mut v13);
         if ray_query {
             f2 = f2.push_next(&mut as_feat).push_next(&mut rq_feat);
@@ -318,6 +353,7 @@ impl Context {
             oneshot_pool: Mutex::new(oneshot_pool),
             owns_device: true,
             buffer_device_address: true,
+            robust_image_access: robust_image,
         })
     }
 

@@ -60,7 +60,7 @@ impl Renderer {
     /// Draws one water surface path in place of its packets.
     pub(crate) fn draw_water(
         &mut self,
-        enc: &mut wgpu::CommandEncoder,
+        enc: &mut gpu::CommandEncoder,
         b: &mut Batch,
         set: &WaterSet,
         ctx: &NativeCtx,
@@ -187,12 +187,12 @@ impl Renderer {
     /// can read in place.
     fn water_target(
         &mut self,
-        enc: &mut wgpu::CommandEncoder,
+        enc: &mut gpu::CommandEncoder,
         b: &mut Batch,
         t0: Tex0,
         dst: u32,
         mem: &LocalMemory,
-    ) -> Option<(wgpu::TextureView, [u32; 2])> {
+    ) -> Option<(gpu::TextureView, [u32; 2])> {
         if t0.tbp0() % 32 != 0 || !matches!(t0.psm(), psm::CT32 | psm::CT24 | psm::CT16 | psm::CT16S) {
             return None;
         }

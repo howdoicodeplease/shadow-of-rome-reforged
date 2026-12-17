@@ -5,7 +5,7 @@
 //! by `FBP`/`FBW`. [`Targets`] keeps one `Rgba16Float` image per frame
 //! buffer and one `D32Float` image per depth buffer, plus the decoded GS
 //! textures keyed by their content hash. It owns uploads and the format
-//! conversion the old wgpu path did through `wgpu::Texture`.
+//! conversion the old wgpu path did through `gpu::Texture`.
 //!
 //! This module is the first half of the native frame: `sor-native-rhi`'s
 //! `GsBatchVk` consumes the views made here. It compiles with the wgpu path
@@ -404,10 +404,10 @@ impl GsFrame {
         let zmsk = st.zbuf.zmsk();
         let ztst = if st.test.zte() { st.test.ztst() } else { 1 };
         let cmp = match ztst {
-            0 => wgpu::CompareFunction::Never,
-            1 => wgpu::CompareFunction::Always,
-            2 => wgpu::CompareFunction::GreaterEqual,
-            _ => wgpu::CompareFunction::Greater,
+            0 => gpu::CompareFunction::Never,
+            1 => gpu::CompareFunction::Always,
+            2 => gpu::CompareFunction::GreaterEqual,
+            _ => gpu::CompareFunction::Greater,
         };
         let use_depth = !zmsk || ztst >= 2 || ztst == 0;
         let depth = use_depth.then(|| self.targets.ensure_depth(st.zbuf.zbp(), st.zbuf.psm(), tw, th));

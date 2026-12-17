@@ -519,7 +519,7 @@ impl DebugTools {
 
     /// The panel's canvas, painted when something changed, and drawn over
     /// the picture.
-    pub fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat, size: (u32, u32), frame: u64) {
+    pub fn prepare(&mut self, device: &gpu::Device, queue: &gpu::Queue, format: gpu::TextureFormat, size: (u32, u32), frame: u64) {
         if !self.enabled {
             return;
         }
@@ -570,7 +570,7 @@ impl DebugTools {
         }
     }
 
-    pub fn draw(&self, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, size: (u32, u32)) {
+    pub fn draw(&self, queue: &gpu::Queue, enc: &mut gpu::CommandEncoder, view: &gpu::TextureView, size: (u32, u32)) {
         if self.enabled && self.shown {
             if let Some(ui) = &self.ui {
                 ui.draw(queue, enc, view, size, 0.0);

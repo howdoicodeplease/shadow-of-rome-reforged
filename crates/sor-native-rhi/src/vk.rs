@@ -36,7 +36,15 @@ pub const DEPTH_FORMAT: vk::Format = vk::Format::D32_SFLOAT;
 /// The layout wgpu-hal leaves a `Depth32Float` attachment in after a pass
 /// that writes depth with no stencil ops (`DEPTH_WRITE | STENCIL_READ`,
 /// `wgpu_hal::vulkan::conv::derive_image_layout`).
-pub const DEPTH_LAYOUT: vk::ImageLayout = vk::ImageLayout::DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL;
+/// Records raw Vulkan commands into a sor-gpu command buffer (between
+/// full barriers), in order with the renderer's other work.
+pub(crate) fn record(device: &gpu::Device, f: impl FnOnce(vk::CommandBuffer)) -> Option<gpu::CommandBuffer> {
+    let mut enc = device.create_command_encoder(&gpu::CommandEncoderDescriptor { label: Some("native vk") });
+    enc.record_vk(|_, cb| f(cb));
+    Some(enc.finish())
+}
+
+pub const DEPTH_LAYOUT: vk::ImageLayout = vk::ImageLayout::GENERAL;
 
 /// Frames of per-draw data in flight.
 const SLOTS: usize = 3;
@@ -46,9 +54,9 @@ const SETS_PER_POOL: u32 = 4096;
 
 /// The target of one hand-over: `sor-render`'s wgpu textures.
 pub struct VkTarget<'a> {
-    pub color: &'a wgpu::Texture,
-    pub color_view: &'a wgpu::TextureView,
-    pub depth: Option<(&'a wgpu::Texture, &'a wgpu::TextureView)>,
+    pub color: &'a gpu::Texture,
+    pub color_view: &'a gpu::TextureView,
+    pub depth: Option<(&'a gpu::Texture, &'a gpu::TextureView)>,
     pub t: Target,
 }
 
@@ -116,8 +124,8 @@ impl Arena {
 struct Garbage {
     buffers: Vec<Buffer>,
     images: Vec<Image>,
-    wgpu: Vec<wgpu::Texture>,
-    views: Vec<wgpu::TextureView>,
+    wgpu: Vec<gpu::Texture>,
+    views: Vec<gpu::TextureView>,
 }
 
 struct Slot {
@@ -127,7 +135,7 @@ struct Slot {
     sets_in_pool: u32,
     garbage: Garbage,
     /// The wgpu submission that holds this slot's last commands.
-    wait: Option<wgpu::SubmissionIndex>,
+    wait: Option<gpu::SubmissionIndex>,
     /// Recorded since the last submission.
     dirty: bool,
 }
@@ -186,7 +194,7 @@ pub struct VkNative {
     pub prep: Prep,
     /// Last: everything above is freed while wgpu's device lives (when the
     /// renderer was opened on a shared wgpu device).
-    device: Option<wgpu::Device>,
+    device: Option<gpu::Device>,
 }
 
 fn compare(t: DepthTest) -> vk::CompareOp {
@@ -215,7 +223,7 @@ impl VkNative {
     /// `ctx` must be the context opened on `device`
     /// ([`rhi_vk::shared::open_shared`]). The wgpu device only orders
     /// destruction; the native-only [`VkNative::new_native`] has none.
-    pub fn new(ctx: Arc<Context>, device: wgpu::Device) -> rhi_vk::Result<Self> {
+    pub fn new(ctx: Arc<Context>, device: gpu::Device) -> rhi_vk::Result<Self> {
         Self::build(ctx, Some(device))
     }
 
@@ -224,7 +232,7 @@ impl VkNative {
         Self::build(ctx, None)
     }
 
-    fn build(ctx: Arc<Context>, device: Option<wgpu::Device>) -> rhi_vk::Result<Self> {
+    fn build(ctx: Arc<Context>, device: Option<gpu::Device>) -> rhi_vk::Result<Self> {
         let shaders = [
             Shader::from_wgsl(&ctx, crate::MODEL_WGSL, Stage::Vertex, "vs")?,
             Shader::from_wgsl(&ctx, crate::MODEL_WGSL, Stage::Fragment, "fs")?,
@@ -471,7 +479,7 @@ impl VkNative {
         let slot = &mut self.slots[self.cur];
         if let Some(i) = slot.wait.take() {
             if let Some(d) = &self.device {
-                let _ = d.poll(wgpu::PollType::Wait { submission_index: Some(i), timeout: None });
+                let _ = d.poll(gpu::PollType::Wait { submission_index: Some(i), timeout: None });
             }
         }
         slot.arena.reset();
@@ -485,7 +493,7 @@ impl VkNative {
 
     /// The renderer submitted wgpu's queue: everything recorded so far is
     /// in that submission (or an earlier one).
-    pub fn submitted(&mut self, index: &wgpu::SubmissionIndex) {
+    pub fn submitted(&mut self, index: &gpu::SubmissionIndex) {
         for s in &mut self.slots {
             if s.dirty {
                 s.wait = Some(index.clone());
@@ -580,10 +588,10 @@ impl VkNative {
 
     /// Records `items` into `target`, in order. `None` when nothing is to
     /// be drawn; otherwise a command buffer to submit in place.
-    pub fn encode(&mut self, target: &VkTarget, items: &[&Item]) -> Option<wgpu::CommandBuffer> {
-        let color_view = rhi_vk::shared::raw_view(target.color_view)?;
+    pub fn encode(&mut self, target: &VkTarget, items: &[&Item]) -> Option<gpu::CommandBuffer> {
+        let color_view = target.color_view.raw_vk();
         let depth_view = match target.depth {
-            Some((_, v)) => Some(rhi_vk::shared::raw_view(v)?),
+            Some((_, v)) => Some(v.raw_vk()),
             None => None,
         };
         // Pipelines and descriptor sets first (recording borrows nothing).
@@ -707,7 +715,7 @@ impl VkNative {
             .iter()
             .map(|&(_, view, s)| {
                 (
-                    [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL }],
+                    [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: vk::ImageLayout::GENERAL }],
                     [vk::DescriptorImageInfo { sampler: s, image_view: vk::ImageView::null(), image_layout: vk::ImageLayout::UNDEFINED }],
                 )
             })
@@ -723,7 +731,7 @@ impl VkNative {
         let rinfos: Vec<[vk::DescriptorImageInfo; 1]> = w
             .raw_imgs
             .iter()
-            .map(|&(_, _, view)| [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL }])
+            .map(|&(_, _, view)| [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: vk::ImageLayout::GENERAL }])
             .collect();
         let sinfos: Vec<[vk::DescriptorImageInfo; 1]> = w
             .samplers
@@ -748,7 +756,7 @@ impl VkNative {
         color_view: vk::ImageView,
         depth_view: Option<vk::ImageView>,
         draws: Vec<Draw>,
-    ) -> Option<wgpu::CommandBuffer> {
+    ) -> Option<gpu::CommandBuffer> {
         let ctx = self.ctx.clone();
 
         let uploads = std::mem::take(&mut self.uploads);
@@ -757,12 +765,12 @@ impl VkNative {
         let fx_pipes = self.fx.as_ref().map(|f| &f.pipes);
         let (w, h) = (target.t.size[0], target.t.size[1]);
         let has_shadows = draws.iter().any(|d| d.shadow.is_some());
-        let shadow_rec = match (has_shadows, self.shadow_state(), rhi_vk::shared::raw_image(target.color)) {
+        let shadow_rec = match (has_shadows, self.shadow_state(), Some(target.color.raw_vk())) {
             (true, Some(st), Some(color)) => Some(shadow::ShadowRec { st, color, color_view, depth_view, size: [w, h] }),
             _ => None,
         };
         let mut fresh = self.shadow_state().and_then(|s| s.masks_fresh()).unwrap_or(false);
-        let cb = rhi_vk::shared::record(self.device.as_ref().expect("native vk: encode needs a wgpu device"), |cb| {
+        let cb = crate::vk::record(self.device.as_ref().expect("native vk: encode needs a wgpu device"), |cb| {
             let d = &ctx.device;
             // SAFETY (whole closure): `cb` is recording; every handle is
             // alive until this submission completes (per-frame slots, the
@@ -773,7 +781,7 @@ impl VkNative {
                 full_barrier(d, cb);
                 let color = [vk::RenderingAttachmentInfo::default()
                     .image_view(color_view)
-                    .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .image_layout(vk::ImageLayout::GENERAL)
                     .load_op(vk::AttachmentLoadOp::LOAD)
                     .store_op(vk::AttachmentStoreOp::STORE)];
                 let depth = depth_view.map(|v| {
@@ -976,7 +984,7 @@ unsafe fn record_uploads(d: &rhi_vk::ash::Device, cb: vk::CommandBuffer, uploads
                 *dst,
                 levels.len() as u32,
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                vk::ImageLayout::GENERAL,
                 copy,
                 read,
             )),
@@ -990,7 +998,7 @@ impl Drop for VkNative {
     fn drop(&mut self) {
         match &self.device {
             Some(d) => {
-                let _ = d.poll(wgpu::PollType::wait_indefinitely());
+                let _ = d.poll(gpu::PollType::wait_indefinitely());
             }
             None => {
                 let _ = self.ctx.wait_idle();

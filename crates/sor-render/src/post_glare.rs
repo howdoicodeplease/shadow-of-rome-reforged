@@ -15,7 +15,7 @@
 //! from the game's update through `PostDraw::extra`, see `sor-machine`
 //! `native/post_glow.rs`.
 
-use wgpu::util::DeviceExt;
+use gpu::util::DeviceExt;
 
 use crate::native_post::{PostCtx, FULLSCREEN_VS};
 
@@ -25,7 +25,7 @@ pub(crate) const LENS_FLARE: u8 = 14;
 const SHADER: &str = include_str!("post_glare.wgsl");
 
 /// The cover value (GS units, 0..255) in a 1x1 texture.
-const COVER: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+const COVER: gpu::TextureFormat = gpu::TextureFormat::Rgba16Float;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -78,8 +78,8 @@ fn parse(e: &[u32]) -> Option<Extra> {
 
 /// Fixed-function blend for the GS ALPHA (A - B) * C / 128 + D used here,
 /// with the shader writing rgb / 255 and As / 128.
-fn blend(alpha: u8) -> wgpu::BlendState {
-    use wgpu::{BlendComponent as C, BlendFactor as F, BlendOperation as O};
+fn blend(alpha: u8) -> gpu::BlendState {
+    use gpu::{BlendComponent as C, BlendFactor as F, BlendOperation as O};
     let color = match alpha {
         // (0 - Cs) * As + Cd
         0x42 => C { src_factor: F::SrcAlpha, dst_factor: F::One, operation: O::ReverseSubtract },
@@ -90,25 +90,25 @@ fn blend(alpha: u8) -> wgpu::BlendState {
         // (Cs - 0) * As + Cd
         _ => C { src_factor: F::SrcAlpha, dst_factor: F::One, operation: O::Add },
     };
-    wgpu::BlendState { color, alpha: C { src_factor: F::Zero, dst_factor: F::One, operation: O::Add } }
+    gpu::BlendState { color, alpha: C { src_factor: F::Zero, dst_factor: F::One, operation: O::Add } }
 }
 
-fn module(d: &wgpu::Device, src: String) -> wgpu::ShaderModule {
-    d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("post glare"), source: wgpu::ShaderSource::Wgsl(src.into()) })
+fn module(d: &gpu::Device, src: String) -> gpu::ShaderModule {
+    d.create_shader_module(gpu::ShaderModuleDescriptor { label: Some("post glare"), source: gpu::ShaderSource::Wgsl(src.into()) })
 }
 
 fn halves() -> (&'static str, &'static str) {
     SHADER.split_once("// ---- shape").expect("post_glare.wgsl has two halves")
 }
 
-fn cover_pipe(c: &mut PostCtx) -> wgpu::RenderPipeline {
+fn cover_pipe(c: &mut PostCtx) -> gpu::RenderPipeline {
     c.pipeline("post glare cover", |d| {
         let m = module(d, format!("{FULLSCREEN_VS}\n{}", halves().0));
         crate::native_post::fullscreen_pipeline(d, "post glare cover", &m, "fs_cover", COVER, None)
     })
 }
 
-fn shape_pipe(c: &mut PostCtx, alpha: u8) -> wgpu::RenderPipeline {
+fn shape_pipe(c: &mut PostCtx, alpha: u8) -> gpu::RenderPipeline {
     let key: &'static str = match alpha {
         0x42 => "post glare shape 42",
         0x44 => "post glare shape 44",
@@ -117,33 +117,33 @@ fn shape_pipe(c: &mut PostCtx, alpha: u8) -> wgpu::RenderPipeline {
     };
     c.pipeline(key, |d| {
         let m = module(d, halves().1.to_string());
-        d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        d.create_render_pipeline(&gpu::RenderPipelineDescriptor {
             label: Some(key),
             layout: None,
-            vertex: wgpu::VertexState {
+            vertex: gpu::VertexState {
                 module: &m,
                 entry_point: Some("vs_shape"),
-                buffers: &[Some(wgpu::VertexBufferLayout {
+                buffers: &[Some(gpu::VertexBufferLayout {
                     array_stride: std::mem::size_of::<Vertex>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x4],
+                    step_mode: gpu::VertexStepMode::Vertex,
+                    attributes: &gpu::vertex_attr_array![0 => Float32x2, 1 => Float32x4],
                 })],
                 compilation_options: Default::default(),
             },
-            fragment: Some(wgpu::FragmentState {
+            fragment: Some(gpu::FragmentState {
                 module: &m,
                 entry_point: Some("fs_shape"),
                 // FRAME alpha masked: the frame's object tags stay.
-                targets: &[Some(wgpu::ColorTargetState {
+                targets: &[Some(gpu::ColorTargetState {
                     format: crate::TARGET_FORMAT,
                     blend: Some(blend(alpha)),
-                    write_mask: wgpu::ColorWrites::COLOR,
+                    write_mask: gpu::ColorWrites::COLOR,
                 })],
                 compilation_options: Default::default(),
             }),
-            primitive: wgpu::PrimitiveState::default(),
+            primitive: gpu::PrimitiveState::default(),
             depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
+            multisample: gpu::MultisampleState::default(),
             multiview_mask: None,
             cache: None,
         })
@@ -199,18 +199,18 @@ pub(crate) fn draw(c: &mut PostCtx) -> bool {
     }
     let cover = c.scratch("post glare cover", 0, [1, 1], COVER);
     let p = cover_pipe(c);
-    let buf = c.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    let buf = c.device.create_buffer_init(&gpu::util::BufferInitDescriptor {
         label: Some("post glare cover"),
         contents: bytemuck::bytes_of(&u),
-        usage: wgpu::BufferUsages::UNIFORM,
+        usage: gpu::BufferUsages::UNIFORM,
     });
     let dv = depth.create_view(&Default::default());
-    let bind = c.device.create_bind_group(&wgpu::BindGroupDescriptor {
+    let bind = c.device.create_bind_group(&gpu::BindGroupDescriptor {
         label: Some("post glare cover"),
         layout: &p.get_bind_group_layout(0),
         entries: &[
-            wgpu::BindGroupEntry { binding: 0, resource: buf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&dv) },
+            gpu::BindGroupEntry { binding: 0, resource: buf.as_entire_binding() },
+            gpu::BindGroupEntry { binding: 1, resource: gpu::BindingResource::TextureView(&dv) },
         ],
     });
     let cv = cover.create_view(&Default::default());
@@ -254,32 +254,32 @@ pub(crate) fn draw(c: &mut PostCtx) -> bool {
     }
     let p = shape_pipe(c, alpha);
     let su = [c.gs[0] as f32, c.gs[1] as f32, 0.0, 0.0];
-    let ubuf = c.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    let ubuf = c.device.create_buffer_init(&gpu::util::BufferInitDescriptor {
         label: Some("post glare shape"),
         contents: bytemuck::cast_slice(&su),
-        usage: wgpu::BufferUsages::UNIFORM,
+        usage: gpu::BufferUsages::UNIFORM,
     });
-    let vbuf = c.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    let vbuf = c.device.create_buffer_init(&gpu::util::BufferInitDescriptor {
         label: Some("post glare shape"),
         contents: bytemuck::cast_slice(&tris),
-        usage: wgpu::BufferUsages::VERTEX,
+        usage: gpu::BufferUsages::VERTEX,
     });
-    let bind = c.device.create_bind_group(&wgpu::BindGroupDescriptor {
+    let bind = c.device.create_bind_group(&gpu::BindGroupDescriptor {
         label: Some("post glare shape"),
         layout: &p.get_bind_group_layout(0),
         entries: &[
-            wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&cv) },
+            gpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
+            gpu::BindGroupEntry { binding: 1, resource: gpu::BindingResource::TextureView(&cv) },
         ],
     });
     {
-        let mut pass = c.enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+        let mut pass = c.enc.begin_render_pass(&gpu::RenderPassDescriptor {
             label: Some("post glare shape"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            color_attachments: &[Some(gpu::RenderPassColorAttachment {
                 view: c.color_view,
                 depth_slice: None,
                 resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                ops: gpu::Operations { load: gpu::LoadOp::Load, store: gpu::StoreOp::Store },
             })],
             depth_stencil_attachment: None,
             timestamp_writes: None,

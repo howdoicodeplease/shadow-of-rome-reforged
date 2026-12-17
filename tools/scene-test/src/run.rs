@@ -409,7 +409,7 @@ fn run_inner(scene: &Scene, d: Box<dyn Disc + Send>, disc: &DiscArgs, out: &Path
                 let rt = std::time::Instant::now();
                 let pic = r.replay(a);
                 if sync {
-                    let _ = r.device.poll(wgpu::PollType::wait_indefinitely());
+                    let _ = r.device.poll(gpu::PollType::wait_indefinitely());
                 }
                 rsum += rt.elapsed().as_secs_f64() * 1000.0;
                 rn += 1;
@@ -431,7 +431,7 @@ fn run_inner(scene: &Scene, d: Box<dyn Disc + Send>, disc: &DiscArgs, out: &Path
             }
         }
         if sync {
-            let _ = r.device.poll(wgpu::PollType::wait_indefinitely());
+            let _ = r.device.poll(gpu::PollType::wait_indefinitely());
         }
         if timing.is_some() {
             let t3 = std::time::Instant::now();

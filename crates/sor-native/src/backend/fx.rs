@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 
 use bytemuck::{Pod, Zeroable};
-use wgpu::util::DeviceExt;
+use gpu::util::DeviceExt;
 
 use super::{skip, Backend, TargetViews, COLOR_FORMAT, DEPTH_FORMAT, MOTION_FORMAT};
 use crate::fx::{FxSet, FxVertex};
@@ -16,15 +16,15 @@ use crate::reference::depth_scale;
 /// and operation, and whether the constant is `FIX`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct FxBlend {
-    src: wgpu::BlendFactor,
-    dst: wgpu::BlendFactor,
-    op: wgpu::BlendOperation,
+    src: gpu::BlendFactor,
+    dst: gpu::BlendFactor,
+    op: gpu::BlendOperation,
 }
 
 /// The wgpu form of a GS `ALPHA` value (`None` when it has none; the
 /// draw is then skipped and counted).
 pub(crate) fn gs_blend(alpha: u64) -> Option<FxBlend> {
-    use wgpu::{BlendFactor as F, BlendOperation as O};
+    use gpu::{BlendFactor as F, BlendOperation as O};
     let (a, b, c, d) = (alpha & 3, (alpha >> 2) & 3, (alpha >> 4) & 3, (alpha >> 6) & 3);
     // C: source alpha, destination alpha, FIX.
     let (cf, one_minus_cf) = match c {
@@ -76,8 +76,8 @@ struct FxParams {
 /// The fx pipelines, made on first use.
 #[derive(Default)]
 pub(crate) struct FxPipes {
-    made: Option<(wgpu::ShaderModule, wgpu::BindGroupLayout, wgpu::PipelineLayout)>,
-    pipes: HashMap<FxKey, wgpu::RenderPipeline>,
+    made: Option<(gpu::ShaderModule, gpu::BindGroupLayout, gpu::PipelineLayout)>,
+    pipes: HashMap<FxKey, gpu::RenderPipeline>,
     /// Draws skipped because their GS blend has no wgpu form, by `ALPHA`.
     pub(crate) odd_blends: HashMap<u64, u64>,
 }
@@ -85,24 +85,24 @@ pub(crate) struct FxPipes {
 impl Backend {
     fn fx_pipeline(&mut self, key: FxKey) {
         if self.fx.made.is_none() {
-            let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            let module = self.device.create_shader_module(gpu::ShaderModuleDescriptor {
                 label: Some("native fx"),
-                source: wgpu::ShaderSource::Wgsl(include_str!("fx.wgsl").into()),
+                source: gpu::ShaderSource::Wgsl(include_str!("fx.wgsl").into()),
             });
-            let bgl = self.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            let bgl = self.device.create_bind_group_layout(&gpu::BindGroupLayoutDescriptor {
                 label: Some("native fx"),
-                entries: &[wgpu::BindGroupLayoutEntry {
+                entries: &[gpu::BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
+                    visibility: gpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: gpu::BindingType::Buffer {
+                        ty: gpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
                         min_binding_size: None,
                     },
                     count: None,
                 }],
             });
-            let layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            let layout = self.device.create_pipeline_layout(&gpu::PipelineLayoutDescriptor {
                 label: Some("native fx"),
                 bind_group_layouts: &[Some(&bgl), Some(&self.tex_bgl)],
                 immediate_size: 0,
@@ -113,58 +113,58 @@ impl Backend {
             return;
         }
         let (module, _, layout) = self.fx.made.as_ref().expect("made above");
-        let attrs = wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32x2, 3 => Unorm8x4, 4 => Float32];
-        let buffers = [Some(wgpu::VertexBufferLayout {
+        let attrs = gpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32x2, 3 => Unorm8x4, 4 => Float32];
+        let buffers = [Some(gpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<FxVertex>() as u64,
-            step_mode: wgpu::VertexStepMode::Vertex,
+            step_mode: gpu::VertexStepMode::Vertex,
             attributes: &attrs,
         })];
-        let blend = key.blend.map(|b| wgpu::BlendState {
-            color: wgpu::BlendComponent { src_factor: b.src, dst_factor: b.dst, operation: b.op },
-            alpha: wgpu::BlendComponent::REPLACE,
+        let blend = key.blend.map(|b| gpu::BlendState {
+            color: gpu::BlendComponent { src_factor: b.src, dst_factor: b.dst, operation: b.op },
+            alpha: gpu::BlendComponent::REPLACE,
         });
-        let pipe = self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let pipe = self.device.create_render_pipeline(&gpu::RenderPipelineDescriptor {
             label: Some("native fx"),
             layout: Some(layout),
-            vertex: wgpu::VertexState {
+            vertex: gpu::VertexState {
                 module,
                 entry_point: Some("vs"),
                 compilation_options: Default::default(),
                 buffers: &buffers,
             },
-            primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
-            depth_stencil: key.depth.map(|(test, write)| wgpu::DepthStencilState {
+            primitive: gpu::PrimitiveState { cull_mode: None, ..Default::default() },
+            depth_stencil: key.depth.map(|(test, write)| gpu::DepthStencilState {
                 format: DEPTH_FORMAT,
                 depth_write_enabled: Some(write),
                 depth_compare: Some(match test {
-                    DepthTest::Always => wgpu::CompareFunction::Always,
-                    DepthTest::GreaterEqual => wgpu::CompareFunction::GreaterEqual,
-                    DepthTest::Greater => wgpu::CompareFunction::Greater,
-                    DepthTest::Never => wgpu::CompareFunction::Never,
+                    DepthTest::Always => gpu::CompareFunction::Always,
+                    DepthTest::GreaterEqual => gpu::CompareFunction::GreaterEqual,
+                    DepthTest::Greater => gpu::CompareFunction::Greater,
+                    DepthTest::Never => gpu::CompareFunction::Never,
                 }),
                 stencil: Default::default(),
                 bias: Default::default(),
             }),
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
+            multisample: gpu::MultisampleState::default(),
+            fragment: Some(gpu::FragmentState {
                 module,
                 compilation_options: Default::default(),
                 entry_point: if key.motion { Some("fs_mv") } else { Some("fs") },
                 targets: &[
-                    Some(wgpu::ColorTargetState {
+                    Some(gpu::ColorTargetState {
                         format: COLOR_FORMAT,
                         blend,
                         write_mask: match key.mask {
-                            1 => wgpu::ColorWrites::COLOR,
-                            2 => wgpu::ColorWrites::ALPHA,
-                            3 => wgpu::ColorWrites::empty(),
-                            _ => wgpu::ColorWrites::ALL,
+                            1 => gpu::ColorWrites::COLOR,
+                            2 => gpu::ColorWrites::ALPHA,
+                            3 => gpu::ColorWrites::empty(),
+                            _ => gpu::ColorWrites::ALL,
                         },
                     }),
-                    key.motion.then_some(wgpu::ColorTargetState {
+                    key.motion.then_some(gpu::ColorTargetState {
                         format: MOTION_FORMAT,
                         blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
+                        write_mask: gpu::ColorWrites::ALL,
                     }),
                 ][..1 + key.motion as usize],
             }),
@@ -177,12 +177,12 @@ impl Backend {
     /// Draws one fx item into `t`, in a pass of its own that loads and
     /// stores what is there. Textures must already be native
     /// ([`crate::items::TexRef::Native`]) or decodable.
-    pub fn encode_fx(&mut self, enc: &mut wgpu::CommandEncoder, t: &TargetViews, set: &FxSet) {
+    pub fn encode_fx(&mut self, enc: &mut gpu::CommandEncoder, t: &TargetViews, set: &FxSet) {
         struct Rec {
             key: FxKey,
-            b0: wgpu::BindGroup,
-            b1: wgpu::BindGroup,
-            verts: wgpu::Buffer,
+            b0: gpu::BindGroup,
+            b1: gpu::BindGroup,
+            verts: gpu::Buffer,
             n: u32,
             fix: f64,
         }
@@ -218,10 +218,10 @@ impl Backend {
                 }
             };
             let cam = d.camera();
-            let verts = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            let verts = self.device.create_buffer_init(&gpu::util::BufferInitDescriptor {
                 label: Some("native fx vertices"),
                 contents: bytemuck::cast_slice(&tris),
-                usage: wgpu::BufferUsages::VERTEX,
+                usage: gpu::BufferUsages::VERTEX,
             });
             self.stats.triangles += tris.len() as u64 / 3;
             // AFAIL = RGB_ONLY: colour from every pixel, then alpha from
@@ -261,15 +261,15 @@ impl Backend {
                 let key = FxKey { motion: t.motion.is_some(), mask, blend, depth };
                 self.fx_pipeline(key);
                 let (_, bgl, _) = self.fx.made.as_ref().expect("made by fx_pipeline");
-                let uniform = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                let uniform = self.device.create_buffer_init(&gpu::util::BufferInitDescriptor {
                     label: Some("native fx params"),
                     contents: bytemuck::bytes_of(&params),
-                    usage: wgpu::BufferUsages::UNIFORM,
+                    usage: gpu::BufferUsages::UNIFORM,
                 });
-                let b0 = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                let b0 = self.device.create_bind_group(&gpu::BindGroupDescriptor {
                     label: Some("native fx"),
                     layout: bgl,
-                    entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() }],
+                    entries: &[gpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() }],
                 });
                 recs.push(Rec { key, b0, b1: b1.clone(), verts: verts.clone(), n: tris.len() as u32, fix });
             }
@@ -278,25 +278,25 @@ impl Backend {
         if recs.is_empty() {
             return;
         }
-        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+        let mut pass = enc.begin_render_pass(&gpu::RenderPassDescriptor {
             label: Some("native fx"),
             color_attachments: &[
-                Some(wgpu::RenderPassColorAttachment {
+                Some(gpu::RenderPassColorAttachment {
                     view: t.color,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                    ops: gpu::Operations { load: gpu::LoadOp::Load, store: gpu::StoreOp::Store },
                 }),
-                t.motion.map(|v| wgpu::RenderPassColorAttachment {
+                t.motion.map(|v| gpu::RenderPassColorAttachment {
                     view: v,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                    ops: gpu::Operations { load: gpu::LoadOp::Load, store: gpu::StoreOp::Store },
                 }),
             ][..1 + t.motion.is_some() as usize],
-            depth_stencil_attachment: t.depth.map(|v| wgpu::RenderPassDepthStencilAttachment {
+            depth_stencil_attachment: t.depth.map(|v| gpu::RenderPassDepthStencilAttachment {
                 view: v,
-                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
+                depth_ops: Some(gpu::Operations { load: gpu::LoadOp::Load, store: gpu::StoreOp::Store }),
                 stencil_ops: None,
             }),
             timestamp_writes: None,
@@ -305,7 +305,7 @@ impl Backend {
         });
         for r in &recs {
             pass.set_pipeline(&self.fx.pipes[&r.key]);
-            pass.set_blend_constant(wgpu::Color { r: r.fix, g: r.fix, b: r.fix, a: r.fix });
+            pass.set_blend_constant(gpu::Color { r: r.fix, g: r.fix, b: r.fix, a: r.fix });
             pass.set_bind_group(0, &r.b0, &[]);
             pass.set_bind_group(1, &r.b1, &[]);
             pass.set_vertex_buffer(0, r.verts.slice(..));
@@ -320,12 +320,12 @@ mod tests {
 
     #[test]
     fn common_gs_blends_have_a_wgpu_form() {
-        use wgpu::BlendFactor as F;
+        use gpu::BlendFactor as F;
         // (Cs - Cd) * As + Cd
         assert_eq!(gs_blend(0x44).map(|b| (b.src, b.dst)), Some((F::SrcAlpha, F::OneMinusSrcAlpha)));
         // Cs * FIX + Cd
         assert_eq!(gs_blend(0x80_0000_0068).map(|b| (b.src, b.dst)), Some((F::Constant, F::One)));
         // Cd - Cs * As
-        assert_eq!(gs_blend(0x42).map(|b| b.op), Some(wgpu::BlendOperation::ReverseSubtract));
+        assert_eq!(gs_blend(0x42).map(|b| b.op), Some(gpu::BlendOperation::ReverseSubtract));
     }
 }

@@ -21,13 +21,13 @@
 //! vendor upscalers and frame generation, which take this chain's output.
 
 use sor_native_rhi::fs::{FsBinding, FsPass, FsShader};
-use wgpu::util::DeviceExt;
+use gpu::util::DeviceExt;
 
 /// Draws a full-screen pass on the native backend after its hand-over
 /// (`native_gs::fs_hook`); false: not drawn there (wgpu draws it).
-pub(crate) type Hook<'h> = Option<&'h mut dyn FnMut(&mut wgpu::CommandEncoder, &FsPass) -> bool>;
+pub(crate) type Hook<'h> = Option<&'h mut dyn FnMut(&mut gpu::CommandEncoder, &FsPass) -> bool>;
 
-const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+const FORMAT: gpu::TextureFormat = gpu::TextureFormat::Rgba16Float;
 /// Bloom levels below the half-size one.
 const LEVELS: usize = 5;
 
@@ -65,49 +65,49 @@ struct Sized {
     w: u32,
     h: u32,
     /// FXAA output.
-    aa: wgpu::Texture,
+    aa: gpu::Texture,
     /// Bloom levels, largest (half size) first.
-    levels: Vec<wgpu::Texture>,
+    levels: Vec<gpu::Texture>,
     /// The chain's output.
-    out: wgpu::Texture,
-    out_view: wgpu::TextureView,
+    out: gpu::Texture,
+    out_view: gpu::TextureView,
 }
 
 /// The post chain's pipelines and textures.
 pub struct Post {
-    layout: wgpu::BindGroupLayout,
-    sampler: wgpu::Sampler,
-    aa: wgpu::RenderPipeline,
-    bright: wgpu::RenderPipeline,
-    down: wgpu::RenderPipeline,
-    up: wgpu::RenderPipeline,
-    fin: wgpu::RenderPipeline,
-    lut: wgpu::Texture,
-    lut_view: wgpu::TextureView,
+    layout: gpu::BindGroupLayout,
+    sampler: gpu::Sampler,
+    aa: gpu::RenderPipeline,
+    bright: gpu::RenderPipeline,
+    down: gpu::RenderPipeline,
+    up: gpu::RenderPipeline,
+    fin: gpu::RenderPipeline,
+    lut: gpu::Texture,
+    lut_view: gpu::TextureView,
     last_lut: Option<[[u8; 3]; 256]>,
     /// A 1x1 black texture for unused bindings.
-    black: wgpu::TextureView,
+    black: gpu::TextureView,
     sized: Option<Sized>,
 }
 
-fn tex(device: &wgpu::Device, label: &str, w: u32, h: u32, format: wgpu::TextureFormat, target: bool) -> wgpu::Texture {
-    device.create_texture(&wgpu::TextureDescriptor {
+fn tex(device: &gpu::Device, label: &str, w: u32, h: u32, format: gpu::TextureFormat, target: bool) -> gpu::Texture {
+    device.create_texture(&gpu::TextureDescriptor {
         label: Some(label),
-        size: wgpu::Extent3d {
+        size: gpu::Extent3d {
             width: w.max(1),
             height: h.max(1),
             depth_or_array_layers: 1,
         },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: gpu::TextureDimension::D2,
         format,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING
-            | wgpu::TextureUsages::COPY_DST
+        usage: gpu::TextureUsages::TEXTURE_BINDING
+            | gpu::TextureUsages::COPY_DST
             | if target {
-                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC
+                gpu::TextureUsages::RENDER_ATTACHMENT | gpu::TextureUsages::COPY_SRC
             } else {
-                wgpu::TextureUsages::empty()
+                gpu::TextureUsages::empty()
             },
         view_formats: &[],
         texture_binding_view_dimension: None,
@@ -115,93 +115,93 @@ fn tex(device: &wgpu::Device, label: &str, w: u32, h: u32, format: wgpu::Texture
 }
 
 impl Post {
-    pub fn new(device: &wgpu::Device) -> Self {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+    pub fn new(device: &gpu::Device) -> Self {
+        let shader = device.create_shader_module(gpu::ShaderModuleDescriptor {
             label: Some("post"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("post.wgsl").into()),
+            source: gpu::ShaderSource::Wgsl(include_str!("post.wgsl").into()),
         });
-        let t = |binding, filterable| wgpu::BindGroupLayoutEntry {
+        let t = |binding, filterable| gpu::BindGroupLayoutEntry {
             binding,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Float { filterable },
-                view_dimension: wgpu::TextureViewDimension::D2,
+            visibility: gpu::ShaderStages::FRAGMENT,
+            ty: gpu::BindingType::Texture {
+                sample_type: gpu::TextureSampleType::Float { filterable },
+                view_dimension: gpu::TextureViewDimension::D2,
                 multisampled: false,
             },
             count: None,
         };
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        let layout = device.create_bind_group_layout(&gpu::BindGroupLayoutDescriptor {
             label: Some("post"),
             entries: &[
-                wgpu::BindGroupLayoutEntry {
+                gpu::BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
+                    visibility: gpu::ShaderStages::FRAGMENT,
+                    ty: gpu::BindingType::Buffer {
+                        ty: gpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
                         min_binding_size: None,
                     },
                     count: None,
                 },
                 t(1, true),
-                wgpu::BindGroupLayoutEntry {
+                gpu::BindGroupLayoutEntry {
                     binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    visibility: gpu::ShaderStages::FRAGMENT,
+                    ty: gpu::BindingType::Sampler(gpu::SamplerBindingType::Filtering),
                     count: None,
                 },
                 t(3, false),
                 t(4, false),
             ],
         });
-        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        let pl = device.create_pipeline_layout(&gpu::PipelineLayoutDescriptor {
             label: Some("post"),
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
         let pipe = |entry: &str, additive: bool| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            device.create_render_pipeline(&gpu::RenderPipelineDescriptor {
                 label: Some(entry),
                 layout: Some(&pl),
-                vertex: wgpu::VertexState {
+                vertex: gpu::VertexState {
                     module: &shader,
                     entry_point: Some("vs"),
                     compilation_options: Default::default(),
                     buffers: &[],
                 },
-                primitive: wgpu::PrimitiveState::default(),
+                primitive: gpu::PrimitiveState::default(),
                 depth_stencil: None,
                 multisample: Default::default(),
-                fragment: Some(wgpu::FragmentState {
+                fragment: Some(gpu::FragmentState {
                     module: &shader,
                     entry_point: Some(entry),
                     compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
+                    targets: &[Some(gpu::ColorTargetState {
                         format: FORMAT,
-                        blend: additive.then_some(wgpu::BlendState {
-                            color: wgpu::BlendComponent {
-                                src_factor: wgpu::BlendFactor::One,
-                                dst_factor: wgpu::BlendFactor::One,
-                                operation: wgpu::BlendOperation::Add,
+                        blend: additive.then_some(gpu::BlendState {
+                            color: gpu::BlendComponent {
+                                src_factor: gpu::BlendFactor::One,
+                                dst_factor: gpu::BlendFactor::One,
+                                operation: gpu::BlendOperation::Add,
                             },
-                            alpha: wgpu::BlendComponent::REPLACE,
+                            alpha: gpu::BlendComponent::REPLACE,
                         }),
-                        write_mask: wgpu::ColorWrites::ALL,
+                        write_mask: gpu::ColorWrites::ALL,
                     })],
                 }),
                 multiview_mask: None,
                 cache: None,
             })
         };
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        let sampler = device.create_sampler(&gpu::SamplerDescriptor {
             label: Some("post"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
+            address_mode_u: gpu::AddressMode::ClampToEdge,
+            address_mode_v: gpu::AddressMode::ClampToEdge,
+            mag_filter: gpu::FilterMode::Linear,
+            min_filter: gpu::FilterMode::Linear,
             ..Default::default()
         });
-        let lut = tex(device, "post grade", 256, 1, wgpu::TextureFormat::Rgba8Unorm, false);
+        let lut = tex(device, "post grade", 256, 1, gpu::TextureFormat::Rgba8Unorm, false);
         let lut_view = lut.create_view(&Default::default());
         let black = tex(device, "post black", 1, 1, FORMAT, false).create_view(&Default::default());
         Self {
@@ -220,7 +220,7 @@ impl Post {
         }
     }
 
-    fn size(&mut self, device: &wgpu::Device, w: u32, h: u32) {
+    fn size(&mut self, device: &gpu::Device, w: u32, h: u32) {
         if self.sized.as_ref().is_some_and(|s| s.w == w && s.h == h) {
             return;
         }
@@ -250,25 +250,25 @@ impl Post {
     /// on (present `src` itself).
     pub fn run(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        enc: &mut wgpu::CommandEncoder,
-        src: &wgpu::Texture,
+        device: &gpu::Device,
+        queue: &gpu::Queue,
+        enc: &mut gpu::CommandEncoder,
+        src: &gpu::Texture,
         p: &Params,
-    ) -> Option<&wgpu::TextureView> {
+    ) -> Option<&gpu::TextureView> {
         self.run_with(device, queue, enc, src, p, None)
     }
 
     /// [`Post::run`], each pass drawn through `hook` when given.
     pub(crate) fn run_with(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        enc: &mut wgpu::CommandEncoder,
-        src: &wgpu::Texture,
+        device: &gpu::Device,
+        queue: &gpu::Queue,
+        enc: &mut gpu::CommandEncoder,
+        src: &gpu::Texture,
         p: &Params,
         mut hook: Hook,
-    ) -> Option<&wgpu::TextureView> {
+    ) -> Option<&gpu::TextureView> {
         if !p.any() {
             return None;
         }
@@ -280,12 +280,12 @@ impl Post {
                 queue.write_texture(
                     self.lut.as_image_copy(),
                     &px,
-                    wgpu::TexelCopyBufferLayout {
+                    gpu::TexelCopyBufferLayout {
                         offset: 0,
                         bytes_per_row: Some(256 * 4),
                         rows_per_image: None,
                     },
-                    wgpu::Extent3d {
+                    gpu::Extent3d {
                         width: 256,
                         height: 1,
                         depth_or_array_layers: 1,
@@ -297,7 +297,7 @@ impl Post {
         let s = self.sized.as_ref().expect("sized");
         let src_view = src.create_view(&Default::default());
         let aa_view;
-        let scene: &wgpu::TextureView = if p.aa > 0.0 {
+        let scene: &gpu::TextureView = if p.aa > 0.0 {
             aa_view = s.aa.create_view(&Default::default());
             let u = Uniforms {
                 src_size: [w as f32, h as f32],
@@ -310,11 +310,11 @@ impl Post {
         } else {
             &src_view
         };
-        let views: Vec<wgpu::TextureView> = s.levels.iter().map(|t| t.create_view(&Default::default())).collect();
+        let views: Vec<gpu::TextureView> = s.levels.iter().map(|t| t.create_view(&Default::default())).collect();
         let bloom = p.bloom > 0.0 && !views.is_empty();
         if bloom {
             // Down: scene -> level 0 (bright parts) -> 1 -> ... -> last.
-            let mut from: (&wgpu::TextureView, u32, u32) = (scene, w, h);
+            let mut from: (&gpu::TextureView, u32, u32) = (scene, w, h);
             for (i, v) in views.iter().enumerate() {
                 let u = Uniforms {
                     src_size: [from.1 as f32, from.2 as f32],
@@ -358,15 +358,15 @@ impl Post {
             }
         }
         {
-            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let mut pass = enc.begin_render_pass(&gpu::RenderPassDescriptor {
                 label: Some("post final"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                color_attachments: &[Some(gpu::RenderPassColorAttachment {
                     view: &s.out_view,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
+                    ops: gpu::Operations {
+                        load: gpu::LoadOp::Clear(gpu::Color::BLACK),
+                        store: gpu::StoreOp::Store,
                     },
                 })],
                 depth_stencil_attachment: None,
@@ -382,39 +382,39 @@ impl Post {
     }
 
     /// The chain's output texture (for tests and captures).
-    pub fn output(&self) -> Option<&wgpu::Texture> {
+    pub fn output(&self) -> Option<&gpu::Texture> {
         self.sized.as_ref().map(|s| &s.out)
     }
 
-    fn bind(&self, device: &wgpu::Device, u: &Uniforms, src: &wgpu::TextureView, scene: &wgpu::TextureView) -> wgpu::BindGroup {
-        let ubuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    fn bind(&self, device: &gpu::Device, u: &Uniforms, src: &gpu::TextureView, scene: &gpu::TextureView) -> gpu::BindGroup {
+        let ubuf = device.create_buffer_init(&gpu::util::BufferInitDescriptor {
             label: Some("post uniforms"),
             contents: bytemuck::bytes_of(u),
-            usage: wgpu::BufferUsages::UNIFORM,
+            usage: gpu::BufferUsages::UNIFORM,
         });
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
+        device.create_bind_group(&gpu::BindGroupDescriptor {
             label: Some("post"),
             layout: &self.layout,
             entries: &[
-                wgpu::BindGroupEntry {
+                gpu::BindGroupEntry {
                     binding: 0,
                     resource: ubuf.as_entire_binding(),
                 },
-                wgpu::BindGroupEntry {
+                gpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::TextureView(src),
+                    resource: gpu::BindingResource::TextureView(src),
                 },
-                wgpu::BindGroupEntry {
+                gpu::BindGroupEntry {
                     binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    resource: gpu::BindingResource::Sampler(&self.sampler),
                 },
-                wgpu::BindGroupEntry {
+                gpu::BindGroupEntry {
                     binding: 3,
-                    resource: wgpu::BindingResource::TextureView(scene),
+                    resource: gpu::BindingResource::TextureView(scene),
                 },
-                wgpu::BindGroupEntry {
+                gpu::BindGroupEntry {
                     binding: 4,
-                    resource: wgpu::BindingResource::TextureView(&self.lut_view),
+                    resource: gpu::BindingResource::TextureView(&self.lut_view),
                 },
             ],
         })
@@ -425,15 +425,15 @@ impl Post {
         &'a self,
         entry: &'static str,
         additive: bool,
-        dst: (&'a wgpu::TextureView, [u32; 2]),
+        dst: (&'a gpu::TextureView, [u32; 2]),
         u: &'a Uniforms,
-        src: &'a wgpu::TextureView,
-        scene: &'a wgpu::TextureView,
+        src: &'a gpu::TextureView,
+        scene: &'a gpu::TextureView,
     ) -> FsPass<'a> {
         FsPass {
             shader: FsShader::Post,
             entry,
-            blend: additive.then_some((wgpu::BlendFactor::One, wgpu::BlendFactor::One, wgpu::BlendOperation::Add)),
+            blend: additive.then_some((gpu::BlendFactor::One, gpu::BlendFactor::One, gpu::BlendOperation::Add)),
             format: FORMAT,
             dst: dst.0,
             size: dst.1,
@@ -451,12 +451,12 @@ impl Post {
     #[allow(clippy::too_many_arguments)]
     fn pass(
         &self,
-        device: &wgpu::Device,
-        enc: &mut wgpu::CommandEncoder,
-        pipe: (&wgpu::RenderPipeline, &'static str, bool),
-        dst: (&wgpu::TextureView, [u32; 2]),
-        src: &wgpu::TextureView,
-        scene: &wgpu::TextureView,
+        device: &gpu::Device,
+        enc: &mut gpu::CommandEncoder,
+        pipe: (&gpu::RenderPipeline, &'static str, bool),
+        dst: (&gpu::TextureView, [u32; 2]),
+        src: &gpu::TextureView,
+        scene: &gpu::TextureView,
         u: &Uniforms,
         clear: bool,
         hook: &mut Hook,
@@ -471,19 +471,19 @@ impl Post {
         }
         let (pipe, dst) = (pipe.0, dst.0);
         let clear = clear && hook.is_none();
-        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+        let mut pass = enc.begin_render_pass(&gpu::RenderPassDescriptor {
             label: Some("post"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            color_attachments: &[Some(gpu::RenderPassColorAttachment {
                 view: dst,
                 depth_slice: None,
                 resolve_target: None,
-                ops: wgpu::Operations {
+                ops: gpu::Operations {
                     load: if clear {
-                        wgpu::LoadOp::Clear(wgpu::Color::BLACK)
+                        gpu::LoadOp::Clear(gpu::Color::BLACK)
                     } else {
-                        wgpu::LoadOp::Load
+                        gpu::LoadOp::Load
                     },
-                    store: wgpu::StoreOp::Store,
+                    store: gpu::StoreOp::Store,
                 },
             })],
             depth_stencil_attachment: None,
@@ -497,23 +497,23 @@ impl Post {
     }
 }
 
-fn h_of(t: &wgpu::Texture) -> u32 {
+fn h_of(t: &gpu::Texture) -> u32 {
     t.height()
 }
 
 /// Ends wgpu's use of `dst` (cleared to black or loaded) with `bind` set,
 /// so the textures it reads are in their shader-read layout (see
 /// `native_gs`).
-pub(crate) fn hand_over(enc: &mut wgpu::CommandEncoder, dst: &wgpu::TextureView, clear: bool, bind: &wgpu::BindGroup) {
-    let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+pub(crate) fn hand_over(enc: &mut gpu::CommandEncoder, dst: &gpu::TextureView, clear: bool, bind: &gpu::BindGroup) {
+    let mut pass = enc.begin_render_pass(&gpu::RenderPassDescriptor {
         label: Some("fs hand-over"),
-        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+        color_attachments: &[Some(gpu::RenderPassColorAttachment {
             view: dst,
             depth_slice: None,
             resolve_target: None,
-            ops: wgpu::Operations {
-                load: if clear { wgpu::LoadOp::Clear(wgpu::Color::BLACK) } else { wgpu::LoadOp::Load },
-                store: wgpu::StoreOp::Store,
+            ops: gpu::Operations {
+                load: if clear { gpu::LoadOp::Clear(gpu::Color::BLACK) } else { gpu::LoadOp::Load },
+                store: gpu::StoreOp::Store,
             },
         })],
         depth_stencil_attachment: None,
@@ -528,10 +528,8 @@ pub(crate) fn hand_over(enc: &mut wgpu::CommandEncoder, dst: &wgpu::TextureView,
 mod tests {
     use super::*;
 
-    fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
-        pollster::block_on(adapter.request_device(&Default::default())).ok()
+    fn gpu() -> Option<(gpu::Device, gpu::Queue)> {
+gpu::open(&Default::default()).ok()
     }
 
     fn f16(v: f32) -> u16 {
@@ -556,13 +554,13 @@ mod tests {
     }
 
     /// Uploads an RGB picture (alpha 1), runs the chain, reads it back.
-    fn run(dev: &wgpu::Device, q: &wgpu::Queue, w: u32, h: u32, px: &[[f32; 3]], p: &Params) -> Vec<[f32; 3]> {
+    fn run(dev: &gpu::Device, q: &gpu::Queue, w: u32, h: u32, px: &[[f32; 3]], p: &Params) -> Vec<[f32; 3]> {
         let src = tex(dev, "src", w, h, FORMAT, true);
         let data: Vec<u16> = px.iter().flat_map(|c| [f16(c[0]), f16(c[1]), f16(c[2]), f16(1.0)]).collect();
         q.write_texture(
             src.as_image_copy(),
             bytemuck::cast_slice(&data),
-            wgpu::TexelCopyBufferLayout {
+            gpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(w * 8),
                 rows_per_image: None,
@@ -574,17 +572,17 @@ mod tests {
         assert!(post.run(dev, q, &mut enc, &src, p).is_some());
         let out = post.output().unwrap();
         let row = (w * 8).div_ceil(256) * 256;
-        let buf = dev.create_buffer(&wgpu::BufferDescriptor {
+        let buf = dev.create_buffer(&gpu::BufferDescriptor {
             label: None,
             size: (row * h) as u64,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            usage: gpu::BufferUsages::COPY_DST | gpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
         enc.copy_texture_to_buffer(
             out.as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
+            gpu::TexelCopyBufferInfo {
                 buffer: &buf,
-                layout: wgpu::TexelCopyBufferLayout {
+                layout: gpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(row),
                     rows_per_image: None,
@@ -593,8 +591,8 @@ mod tests {
             out.size(),
         );
         q.submit([enc.finish()]);
-        buf.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-        dev.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        buf.slice(..).map_async(gpu::MapMode::Read, |_| {});
+        dev.poll(gpu::PollType::wait_indefinitely()).unwrap();
         let m = buf.slice(..).get_mapped_range().unwrap();
         let mut v = Vec::new();
         for y in 0..h {

@@ -1,0 +1,17 @@
+[package]
+name = "sor-gpu"
+description = "The engine's own GPU API (devices, textures, pipelines, passes) on our Vulkan and Direct3D 12 backends; wgpu-shaped so the renderer moved over unchanged. No wgpu."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+rhi-vk = { path = "../rhi-vk" }
+naga = { version = "31", features = ["wgsl-in", "spv-out"] }
+
+[target.'cfg(windows)'.dependencies]
+rhi-dx12 = { path = "../rhi-dx12" }
+
+[lints]
+workspace = true

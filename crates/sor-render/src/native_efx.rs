@@ -222,7 +222,7 @@ impl Renderer {
     /// drawn natively; queued with the draws before it that share its
     /// target. False: the caller draws it on the GS path (pending native
     /// draws already flushed).
-    pub(crate) fn efx_draw(&mut self, enc: &mut wgpu::CommandEncoder, b: &mut Batch, i: usize, d: &Draw, route_ui: bool, mem: &LocalMemory) -> bool {
+    pub(crate) fn efx_draw(&mut self, enc: &mut gpu::CommandEncoder, b: &mut Batch, i: usize, d: &Draw, route_ui: bool, mem: &LocalMemory) -> bool {
         let _prof = crate::prof::time(crate::prof::Part::Efx);
         if !self.efx.idx.contains(&i) {
             return false;
@@ -287,7 +287,7 @@ impl Renderer {
     }
 
     /// Draws the queued effect draws (before any other command).
-    pub(crate) fn efx_flush(&mut self, enc: &mut wgpu::CommandEncoder, b: &mut Batch, mem: &LocalMemory) {
+    pub(crate) fn efx_flush(&mut self, enc: &mut gpu::CommandEncoder, b: &mut Batch, mem: &LocalMemory) {
         let _prof = crate::prof::time(crate::prof::Part::Efx);
         let Some((ctx, _, set)) = self.efx.pending.take() else { return };
         if std::env::var_os("SOR_NATIVE_FX_TRACE").is_some() {

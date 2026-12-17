@@ -27,7 +27,7 @@
 //! The PS2's quirks are kept: the final pass reads buffer 120, so with an
 //! odd `feedback` it shows the step before last.
 
-use wgpu::util::DeviceExt;
+use gpu::util::DeviceExt;
 
 #[path = "post_glare.rs"]
 pub(crate) mod glare;
@@ -44,7 +44,7 @@ pub(crate) const IDS: u32 = 1 << DIRECTIONAL_GLOW
 const DIRECTIONAL_GLOW: u8 = 7;
 
 /// Work buffers: GS units in a float format.
-const WORK: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+const WORK: gpu::TextureFormat = gpu::TextureFormat::Rgba16Float;
 
 /// Draws the effect; false when it can't.
 pub(crate) fn draw(c: &mut PostCtx) -> bool {
@@ -153,68 +153,68 @@ impl Uniform {
 
 const SHADER: &str = include_str!("post_glow.wgsl");
 
-fn pipe(c: &mut PostCtx, key: &'static str, fs: &'static str, format: wgpu::TextureFormat) -> wgpu::RenderPipeline {
+fn pipe(c: &mut PostCtx, key: &'static str, fs: &'static str, format: gpu::TextureFormat) -> gpu::RenderPipeline {
     c.pipeline(key, |d| {
         let src = format!("{FULLSCREEN_VS}\n{SHADER}");
-        let module = d.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let module = d.create_shader_module(gpu::ShaderModuleDescriptor {
             label: Some("post glow"),
-            source: wgpu::ShaderSource::Wgsl(src.into()),
+            source: gpu::ShaderSource::Wgsl(src.into()),
         });
-        let tex = |binding| wgpu::BindGroupLayoutEntry {
+        let tex = |binding| gpu::BindGroupLayoutEntry {
             binding,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                view_dimension: wgpu::TextureViewDimension::D2,
+            visibility: gpu::ShaderStages::FRAGMENT,
+            ty: gpu::BindingType::Texture {
+                sample_type: gpu::TextureSampleType::Float { filterable: true },
+                view_dimension: gpu::TextureViewDimension::D2,
                 multisampled: false,
             },
             count: None,
         };
-        let bgl = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        let bgl = d.create_bind_group_layout(&gpu::BindGroupLayoutDescriptor {
             label: Some("post glow"),
             entries: &[
-                wgpu::BindGroupLayoutEntry {
+                gpu::BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    visibility: gpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: gpu::BindingType::Buffer { ty: gpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
                     count: None,
                 },
                 tex(1),
-                wgpu::BindGroupLayoutEntry {
+                gpu::BindGroupLayoutEntry {
                     binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    visibility: gpu::ShaderStages::FRAGMENT,
+                    ty: gpu::BindingType::Sampler(gpu::SamplerBindingType::Filtering),
                     count: None,
                 },
                 tex(3),
             ],
         });
-        let layout = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        let layout = d.create_pipeline_layout(&gpu::PipelineLayoutDescriptor {
             label: Some("post glow"),
             bind_group_layouts: &[Some(&bgl)],
             immediate_size: 0,
         });
         // Only colour into the frame: its alpha (object tags) stays.
-        let write_mask = if format == crate::TARGET_FORMAT && fs == "fs_glow_add" { wgpu::ColorWrites::COLOR } else { wgpu::ColorWrites::ALL };
+        let write_mask = if format == crate::TARGET_FORMAT && fs == "fs_glow_add" { gpu::ColorWrites::COLOR } else { gpu::ColorWrites::ALL };
         {
-            d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            d.create_render_pipeline(&gpu::RenderPipelineDescriptor {
                 label: Some(key),
                 layout: Some(&layout),
-                vertex: wgpu::VertexState {
+                vertex: gpu::VertexState {
                     module: &module,
                     entry_point: Some("fullscreen_vs"),
                     buffers: &[],
                     compilation_options: Default::default(),
                 },
-                fragment: Some(wgpu::FragmentState {
+                fragment: Some(gpu::FragmentState {
                     module: &module,
                     entry_point: Some(fs),
-                    targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask })],
+                    targets: &[Some(gpu::ColorTargetState { format, blend: None, write_mask })],
                     compilation_options: Default::default(),
                 }),
-                primitive: wgpu::PrimitiveState::default(),
+                primitive: gpu::PrimitiveState::default(),
                 depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
+                multisample: gpu::MultisampleState::default(),
                 multiview_mask: None,
                 cache: None,
             })
@@ -230,41 +230,41 @@ fn pass(
     c: &mut PostCtx,
     key: &'static str,
     fs: &'static str,
-    dst: &wgpu::Texture,
-    src: &wgpu::Texture,
+    dst: &gpu::Texture,
+    src: &gpu::Texture,
     linear: bool,
-    aux: &wgpu::Texture,
+    aux: &gpu::Texture,
     u: &Uniform,
     rect: Option<[u32; 4]>,
 ) {
     let p = pipe(c, key, fs, dst.format());
     let smp = c.sampler(linear);
-    let buf = c.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    let buf = c.device.create_buffer_init(&gpu::util::BufferInitDescriptor {
         label: Some("post glow uniform"),
         contents: bytemuck::bytes_of(u),
-        usage: wgpu::BufferUsages::UNIFORM,
+        usage: gpu::BufferUsages::UNIFORM,
     });
     let sv = src.create_view(&Default::default());
     let av = aux.create_view(&Default::default());
-    let bind = c.device.create_bind_group(&wgpu::BindGroupDescriptor {
+    let bind = c.device.create_bind_group(&gpu::BindGroupDescriptor {
         label: Some(key),
         layout: &p.get_bind_group_layout(0),
         entries: &[
-            wgpu::BindGroupEntry { binding: 0, resource: buf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&sv) },
-            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&smp) },
-            wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&av) },
+            gpu::BindGroupEntry { binding: 0, resource: buf.as_entire_binding() },
+            gpu::BindGroupEntry { binding: 1, resource: gpu::BindingResource::TextureView(&sv) },
+            gpu::BindGroupEntry { binding: 2, resource: gpu::BindingResource::Sampler(&smp) },
+            gpu::BindGroupEntry { binding: 3, resource: gpu::BindingResource::TextureView(&av) },
         ],
     });
     let dv = dst.create_view(&Default::default());
     let r = rect.unwrap_or([0, 0, dst.width(), dst.height()]);
-    let mut pass = c.enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+    let mut pass = c.enc.begin_render_pass(&gpu::RenderPassDescriptor {
         label: Some(key),
-        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+        color_attachments: &[Some(gpu::RenderPassColorAttachment {
             view: &dv,
             depth_slice: None,
             resolve_target: None,
-            ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+            ops: gpu::Operations { load: gpu::LoadOp::Load, store: gpu::StoreOp::Store },
         })],
         depth_stencil_attachment: None,
         timestamp_writes: None,
@@ -371,7 +371,7 @@ fn directional_glow(c: &mut PostCtx, trace: bool) -> bool {
     // was given (`mh` = 224 / 256 of it is the picture).
     let mh = 224.0 / (1u32 << calc_2n(224)) as f32;
     let ty = (1u32 << calc_2n(dh)) as f32 / dh as f32;
-    let mut last: [Option<wgpu::Texture>; 2] = [None, None];
+    let mut last: [Option<gpu::Texture>; 2] = [None, None];
     let mut prev = base.clone();
     for i in 0..feedback {
         let flip = (i & 1) as f32;

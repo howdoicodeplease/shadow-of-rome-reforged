@@ -51,7 +51,7 @@ impl Renderer {
     /// commands, so each texture must want one layout through the group).
     pub(crate) fn flush_rhi(
         &mut self,
-        enc: &mut wgpu::CommandEncoder,
+        enc: &mut gpu::CommandEncoder,
         b: &mut Batch,
         draws: Vec<Recorded>,
         runs: Vec<(usize, usize, Option<u32>)>,
@@ -63,8 +63,8 @@ impl Renderer {
         let mut groups: Vec<Vec<usize>> = Vec::new();
         {
             let mut cur: Vec<usize> = Vec::new();
-            let mut sampled: Vec<&wgpu::Texture> = Vec::new();
-            let mut attached: Vec<&wgpu::Texture> = Vec::new();
+            let mut sampled: Vec<&gpu::Texture> = Vec::new();
+            let mut attached: Vec<&gpu::Texture> = Vec::new();
             for (ri, &(i, j, zbp)) in runs.iter().enumerate() {
                 let fbp = draws[i].fbp;
                 let color = if draws[i].ui {
@@ -76,7 +76,7 @@ impl Renderer {
                     &self.targets[&fbp].tex
                 };
                 let depth = zbp.and_then(|z| self.depths.get(&z)).map(|d| &d._tex);
-                let reads: Vec<&wgpu::Texture> =
+                let reads: Vec<&gpu::Texture> =
                     draws[i..j].iter().flat_map(|r| bind_of(r, dummy, textures).texs.iter()).collect();
                 let conflict = sampled.contains(&color)
                     || depth.is_some_and(|z| sampled.contains(&z))
@@ -146,19 +146,19 @@ impl Renderer {
                 // The hand-over (also clears a fresh depth buffer, as the
                 // wgpu path's pass does).
                 {
-                    let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    let mut pass = enc.begin_render_pass(&gpu::RenderPassDescriptor {
                         label: Some("gs hand-over"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        color_attachments: &[Some(gpu::RenderPassColorAttachment {
                             view: color_view,
                             depth_slice: None,
                             resolve_target: None,
-                            ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                            ops: gpu::Operations { load: gpu::LoadOp::Load, store: gpu::StoreOp::Store },
                         })],
-                        depth_stencil_attachment: depth_view.map(|v| wgpu::RenderPassDepthStencilAttachment {
+                        depth_stencil_attachment: depth_view.map(|v| gpu::RenderPassDepthStencilAttachment {
                             view: v,
-                            depth_ops: Some(wgpu::Operations {
-                                load: if clear_depth { wgpu::LoadOp::Clear(0.0) } else { wgpu::LoadOp::Load },
-                                store: wgpu::StoreOp::Store,
+                            depth_ops: Some(gpu::Operations {
+                                load: if clear_depth { gpu::LoadOp::Clear(0.0) } else { gpu::LoadOp::Load },
+                                store: gpu::StoreOp::Store,
                             }),
                             stencil_ops: None,
                         }),
@@ -250,16 +250,16 @@ pub(crate) fn fs_hook_available(scene: &NativeScene) -> bool {
 /// is no backend for them (`SOR_NATIVE_RHI_POST=0` keeps them on wgpu).
 pub(crate) fn fs_hook<'a>(
     scene: &'a mut NativeScene,
-    device: &'a wgpu::Device,
-    queue: &'a wgpu::Queue,
-) -> Option<impl FnMut(&mut wgpu::CommandEncoder, &sor_native_rhi::fs::FsPass) -> bool + 'a> {
+    device: &'a gpu::Device,
+    queue: &'a gpu::Queue,
+) -> Option<impl FnMut(&mut gpu::CommandEncoder, &sor_native_rhi::fs::FsPass) -> bool + 'a> {
     if std::env::var("SOR_NATIVE_RHI_POST").is_ok_and(|v| v == "0") || scene.gs_rhi_off {
         return None;
     }
     scene.rhi.as_ref()?;
     #[cfg(not(windows))]
     let _ = queue;
-    Some(move |enc: &mut wgpu::CommandEncoder, fp: &sor_native_rhi::fs::FsPass| -> bool {
+    Some(move |enc: &mut gpu::CommandEncoder, fp: &sor_native_rhi::fs::FsPass| -> bool {
         match scene.rhi.as_mut() {
             Some(Rhi::Vk(r)) => {
                 if !r.fs_supported(fp.format) {
@@ -295,11 +295,11 @@ pub(crate) fn fs_hook<'a>(
 
 impl Renderer {
     /// Submits the native backend's queued command buffers, then `enc`.
-    pub(crate) fn submit_with_native(&mut self, enc: wgpu::CommandEncoder) {
+    pub(crate) fn submit_with_native(&mut self, enc: gpu::CommandEncoder) {
         let mut cbs = std::mem::take(&mut self.scene.queued);
         cbs.push(enc.finish());
         let index = self.queue.submit(cbs);
-        if let (Some(r), Some(i)) = (self.scene.rhi.as_mut(), index.as_ref()) {
+        if let (Some(r), Some(i)) = (self.scene.rhi.as_mut(), Some(&index)) {
             r.submitted(i);
         }
     }

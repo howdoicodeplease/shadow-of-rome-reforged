@@ -23,7 +23,7 @@ struct FsKey {
     shader: FsShader,
     entry: &'static str,
     format: vk::Format,
-    blend: Option<(wgpu::BlendFactor, wgpu::BlendFactor, wgpu::BlendOperation)>,
+    blend: Option<(gpu::BlendFactor, gpu::BlendFactor, gpu::BlendOperation)>,
     sig: Sig,
 }
 
@@ -42,13 +42,13 @@ impl Drop for FsState {
     }
 }
 
-fn format(f: wgpu::TextureFormat) -> Option<vk::Format> {
+fn format(f: gpu::TextureFormat) -> Option<vk::Format> {
     match f {
-        wgpu::TextureFormat::Rgba16Float => Some(vk::Format::R16G16B16A16_SFLOAT),
-        wgpu::TextureFormat::Rgba8Unorm => Some(vk::Format::R8G8B8A8_UNORM),
-        wgpu::TextureFormat::Bgra8Unorm => Some(vk::Format::B8G8R8A8_UNORM),
-        wgpu::TextureFormat::Rgba8UnormSrgb => Some(vk::Format::R8G8B8A8_SRGB),
-        wgpu::TextureFormat::Bgra8UnormSrgb => Some(vk::Format::B8G8R8A8_SRGB),
+        gpu::TextureFormat::Rgba16Float => Some(vk::Format::R16G16B16A16_SFLOAT),
+        gpu::TextureFormat::Rgba8Unorm => Some(vk::Format::R8G8B8A8_UNORM),
+        gpu::TextureFormat::Bgra8Unorm => Some(vk::Format::B8G8R8A8_UNORM),
+        gpu::TextureFormat::Rgba8UnormSrgb => Some(vk::Format::R8G8B8A8_SRGB),
+        gpu::TextureFormat::Bgra8UnormSrgb => Some(vk::Format::B8G8R8A8_SRGB),
         _ => None,
     }
 }
@@ -151,11 +151,11 @@ impl VkNative {
     /// Records one full-screen pass. `None`: it could not be (the caller
     /// draws it with wgpu: the hand-over has not been made yet, so check
     /// [`VkNative::fs_supported`] first).
-    pub fn fs_supported(&self, f: wgpu::TextureFormat) -> bool {
+    pub fn fs_supported(&self, f: gpu::TextureFormat) -> bool {
         format(f).is_some()
     }
 
-    pub fn encode_fs(&mut self, pass: &FsPass) -> Option<wgpu::CommandBuffer> {
+    pub fn encode_fs(&mut self, pass: &FsPass) -> Option<gpu::CommandBuffer> {
         let ctx = self.ctx.clone();
         let fmt = format(pass.format)?;
         if self.fs.is_none() {
@@ -166,11 +166,11 @@ impl VkNative {
         if !self.fs.as_mut().expect("made above").pipeline(&key) {
             return None;
         }
-        let dst = rhi_vk::shared::raw_view(pass.dst)?;
+        let dst = pass.dst.raw_vk();
         let mut views = Vec::with_capacity(pass.bindings.len());
         for &(b, k) in &pass.bindings {
             views.push((b, match k {
-                FsBinding::Texture(v) => Some(rhi_vk::shared::raw_view(v)?),
+                FsBinding::Texture(v) => Some(v.raw_vk()),
                 FsBinding::LinearClamp => None,
             }));
         }
@@ -182,7 +182,7 @@ impl VkNative {
             let infos: Vec<[vk::DescriptorImageInfo; 1]> = views
                 .iter()
                 .map(|&(_, v)| match v {
-                    Some(v) => [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: v, image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL }],
+                    Some(v) => [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: v, image_layout: vk::ImageLayout::GENERAL }],
                     None => [vk::DescriptorImageInfo { sampler: st.sampler, image_view: vk::ImageView::null(), image_layout: vk::ImageLayout::UNDEFINED }],
                 })
                 .collect();
@@ -199,7 +199,7 @@ impl VkNative {
         let pipe = &self.fs.as_ref().expect("made above").pipes[&key];
         let [w, h] = pass.size;
         let vp = pass.viewport.unwrap_or([0.0, 0.0, w as f32, h as f32]);
-        let cb = rhi_vk::shared::record(self.device.as_ref().expect("native vk: encode needs a wgpu device"), |cb| {
+        let cb = crate::vk::record(self.device.as_ref().expect("native vk: encode needs a wgpu device"), |cb| {
             let d = &ctx.device;
             // SAFETY: `cb` is recording; handles live until the slot's
             // submission completes; barriers order it with wgpu's work.
@@ -208,7 +208,7 @@ impl VkNative {
                 full_barrier(d, cb);
                 let color = [vk::RenderingAttachmentInfo::default()
                     .image_view(dst)
-                    .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .image_layout(vk::ImageLayout::GENERAL)
                     .load_op(vk::AttachmentLoadOp::LOAD)
                     .store_op(vk::AttachmentStoreOp::STORE)];
                 let area = vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: w, height: h } };

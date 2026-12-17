@@ -29,7 +29,7 @@
 //! The tables, the noise texture and the mesh come from the game side
 //! (`sor-machine` `native/post_color.rs`, `PostDraw::extra`).
 
-use wgpu::util::DeviceExt;
+use gpu::util::DeviceExt;
 
 use crate::native_post::{PostCtx, FULLSCREEN_VS};
 use crate::{DEPTH_FORMAT, TARGET_FORMAT};
@@ -267,14 +267,14 @@ fn haze_fs(v: HazeOut) -> @location(0) vec4<f32> {
 }
 "#;
 
-fn module(device: &wgpu::Device) -> wgpu::ShaderModule {
-    device.create_shader_module(wgpu::ShaderModuleDescriptor {
+fn module(device: &gpu::Device) -> gpu::ShaderModule {
+    device.create_shader_module(gpu::ShaderModuleDescriptor {
         label: Some("post color"),
-        source: wgpu::ShaderSource::Wgsl(format!("{FULLSCREEN_VS}\n{SHADER}").into()),
+        source: gpu::ShaderSource::Wgsl(format!("{FULLSCREEN_VS}\n{SHADER}").into()),
     })
 }
 
-fn fullscreen(device: &wgpu::Device, fs: &str) -> wgpu::RenderPipeline {
+fn fullscreen(device: &gpu::Device, fs: &str) -> gpu::RenderPipeline {
     crate::native_post::fullscreen_pipeline(device, fs, &module(device), fs, TARGET_FORMAT, None)
 }
 
@@ -290,11 +290,11 @@ fn params(c: &PostCtx, mode: u32, noise: [u32; 7]) -> [u32; 16] {
     ]
 }
 
-fn buffer(c: &PostCtx, label: &str, words: &[u32]) -> wgpu::Buffer {
-    c.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+fn buffer(c: &PostCtx, label: &str, words: &[u32]) -> gpu::Buffer {
+    c.device.create_buffer_init(&gpu::util::BufferInitDescriptor {
         label: Some(label),
         contents: bytemuck::cast_slice(words),
-        usage: wgpu::BufferUsages::UNIFORM,
+        usage: gpu::BufferUsages::UNIFORM,
     })
 }
 
@@ -304,28 +304,28 @@ fn buffer(c: &PostCtx, label: &str, words: &[u32]) -> wgpu::Buffer {
 fn pass(
     c: &mut PostCtx,
     label: &str,
-    pipeline: &wgpu::RenderPipeline,
-    bind: &wgpu::BindGroup,
+    pipeline: &gpu::RenderPipeline,
+    bind: &gpu::BindGroup,
     rect: [u32; 4],
     vertices: u32,
-    vbuf: Option<&wgpu::Buffer>,
+    vbuf: Option<&gpu::Buffer>,
     depth: bool,
 ) {
     if rect[2] <= rect[0] || rect[3] <= rect[1] {
         return;
     }
     let depth_view = if depth { c.depth_view } else { None };
-    let mut pass = c.enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+    let mut pass = c.enc.begin_render_pass(&gpu::RenderPassDescriptor {
         label: Some(label),
-        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+        color_attachments: &[Some(gpu::RenderPassColorAttachment {
             view: c.color_view,
             depth_slice: None,
             resolve_target: None,
-            ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+            ops: gpu::Operations { load: gpu::LoadOp::Load, store: gpu::StoreOp::Store },
         })],
-        depth_stencil_attachment: depth_view.map(|v| wgpu::RenderPassDepthStencilAttachment {
+        depth_stencil_attachment: depth_view.map(|v| gpu::RenderPassDepthStencilAttachment {
             view: v,
-            depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
+            depth_ops: Some(gpu::Operations { load: gpu::LoadOp::Load, store: gpu::StoreOp::Store }),
             stencil_ops: None,
         }),
         timestamp_writes: None,
@@ -354,9 +354,9 @@ fn lut_pass(c: &mut PostCtx, by_depth: bool, mode: u32) -> bool {
     let (key, fs) = if by_depth { ("post color fog", "fs_depth") } else { ("post color correction", "fs_green") };
     let pipeline = c.pipeline(key, |d| fullscreen(d, fs));
     let mut entries = vec![
-        wgpu::BindGroupEntry { binding: 0, resource: p.as_entire_binding() },
-        wgpu::BindGroupEntry { binding: 1, resource: lut.as_entire_binding() },
-        wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&copy_view) },
+        gpu::BindGroupEntry { binding: 0, resource: p.as_entire_binding() },
+        gpu::BindGroupEntry { binding: 1, resource: lut.as_entire_binding() },
+        gpu::BindGroupEntry { binding: 2, resource: gpu::BindingResource::TextureView(&copy_view) },
     ];
     let depth_view;
     if by_depth {
@@ -364,9 +364,9 @@ fn lut_pass(c: &mut PostCtx, by_depth: bool, mode: u32) -> bool {
             return false;
         };
         depth_view = d.create_view(&Default::default());
-        entries.push(wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&depth_view) });
+        entries.push(gpu::BindGroupEntry { binding: 3, resource: gpu::BindingResource::TextureView(&depth_view) });
     }
-    let bind = c.device.create_bind_group(&wgpu::BindGroupDescriptor {
+    let bind = c.device.create_bind_group(&gpu::BindGroupDescriptor {
         label: Some(key),
         layout: &pipeline.get_bind_group_layout(0),
         entries: &entries,
@@ -473,12 +473,12 @@ fn noise(c: &mut PostCtx) -> bool {
             rgba.extend_from_slice(&[w as u8, (w >> 8) as u8, (w >> 16) as u8, 255]);
         }
     }
-    let tex = c.scratch("post noise tiles", 0, [64, 32 * tiles as u32], wgpu::TextureFormat::Rgba8Unorm);
+    let tex = c.scratch("post noise tiles", 0, [64, 32 * tiles as u32], gpu::TextureFormat::Rgba8Unorm);
     c.queue.write_texture(
         tex.as_image_copy(),
         &rgba,
-        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(64 * 4), rows_per_image: None },
-        wgpu::Extent3d { width: 64, height: 32 * tiles as u32, depth_or_array_layers: 1 },
+        gpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(64 * 4), rows_per_image: None },
+        gpu::Extent3d { width: 64, height: 32 * tiles as u32, depth_or_array_layers: 1 },
     );
     let tex_view = tex.create_view(&Default::default());
     let p = buffer(
@@ -493,13 +493,13 @@ fn noise(c: &mut PostCtx) -> bool {
     let copy = c.frame_copy();
     let copy_view = copy.create_view(&Default::default());
     let pipeline = c.pipeline("post noise", |d| fullscreen(d, "fs_noise"));
-    let bind = c.device.create_bind_group(&wgpu::BindGroupDescriptor {
+    let bind = c.device.create_bind_group(&gpu::BindGroupDescriptor {
         label: Some("post noise"),
         layout: &pipeline.get_bind_group_layout(0),
         entries: &[
-            wgpu::BindGroupEntry { binding: 0, resource: p.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&copy_view) },
-            wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&tex_view) },
+            gpu::BindGroupEntry { binding: 0, resource: p.as_entire_binding() },
+            gpu::BindGroupEntry { binding: 2, resource: gpu::BindingResource::TextureView(&copy_view) },
+            gpu::BindGroupEntry { binding: 4, resource: gpu::BindingResource::TextureView(&tex_view) },
         ],
     });
     let rect = to_px(c, scissor(c));
@@ -543,15 +543,15 @@ fn heat_haze(c: &mut PostCtx) -> bool {
         let dc_view = dc.create_view(&Default::default());
         let samp = c.sampler(true);
         let pipeline = c.pipeline("post haze source", |d| fullscreen(d, "fs_haze_src"));
-        let bind = c.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let bind = c.device.create_bind_group(&gpu::BindGroupDescriptor {
             label: Some("post haze source"),
             layout: &pipeline.get_bind_group_layout(0),
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: p.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: lut.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&copy_view) },
-                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&dc_view) },
-                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(&samp) },
+                gpu::BindGroupEntry { binding: 0, resource: p.as_entire_binding() },
+                gpu::BindGroupEntry { binding: 1, resource: lut.as_entire_binding() },
+                gpu::BindGroupEntry { binding: 2, resource: gpu::BindingResource::TextureView(&copy_view) },
+                gpu::BindGroupEntry { binding: 3, resource: gpu::BindingResource::TextureView(&dc_view) },
+                gpu::BindGroupEntry { binding: 5, resource: gpu::BindingResource::Sampler(&samp) },
             ],
         });
         crate::native_post::run_pass(c.enc, "post haze source", &src_view, false, &pipeline, &bind, 3);
@@ -566,10 +566,10 @@ fn heat_haze(c: &mut PostCtx) -> bool {
         verts.push(f32::from_bits(v[0]));
         verts.push(f32::from_bits(v[1]));
     }
-    let vbuf = c.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    let vbuf = c.device.create_buffer_init(&gpu::util::BufferInitDescriptor {
         label: Some("post haze mesh"),
         contents: bytemuck::cast_slice(&verts),
-        usage: wgpu::BufferUsages::VERTEX,
+        usage: gpu::BufferUsages::VERTEX,
     });
     let color = d.u32(0x20);
     let h: [f32; 8] = [
@@ -582,67 +582,67 @@ fn heat_haze(c: &mut PostCtx) -> bool {
         ((color >> 16) & 255) as f32,
         (color >> 24) as f32,
     ];
-    let hb = c.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    let hb = c.device.create_buffer_init(&gpu::util::BufferInitDescriptor {
         label: Some("post haze params"),
         contents: bytemuck::cast_slice(&h),
-        usage: wgpu::BufferUsages::UNIFORM,
+        usage: gpu::BufferUsages::UNIFORM,
     });
     let samp = c.sampler(true);
     let pipeline = c.pipeline("post haze mesh", |device| {
-        let m = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let m = device.create_shader_module(gpu::ShaderModuleDescriptor {
             label: Some("post haze"),
-            source: wgpu::ShaderSource::Wgsl(HAZE_SHADER.into()),
+            source: gpu::ShaderSource::Wgsl(HAZE_SHADER.into()),
         });
-        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        device.create_render_pipeline(&gpu::RenderPipelineDescriptor {
             label: Some("post haze mesh"),
             layout: None,
-            vertex: wgpu::VertexState {
+            vertex: gpu::VertexState {
                 module: &m,
                 entry_point: Some("haze_vs"),
-                buffers: &[Some(wgpu::VertexBufferLayout {
+                buffers: &[Some(gpu::VertexBufferLayout {
                     array_stride: 20,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2],
+                    step_mode: gpu::VertexStepMode::Vertex,
+                    attributes: &gpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2],
                 })],
                 compilation_options: Default::default(),
             },
-            fragment: Some(wgpu::FragmentState {
+            fragment: Some(gpu::FragmentState {
                 module: &m,
                 entry_point: Some("haze_fs"),
-                targets: &[Some(wgpu::ColorTargetState {
+                targets: &[Some(gpu::ColorTargetState {
                     format: TARGET_FORMAT,
-                    blend: Some(wgpu::BlendState {
-                        color: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::SrcAlpha,
-                            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                            operation: wgpu::BlendOperation::Add,
+                    blend: Some(gpu::BlendState {
+                        color: gpu::BlendComponent {
+                            src_factor: gpu::BlendFactor::SrcAlpha,
+                            dst_factor: gpu::BlendFactor::OneMinusSrcAlpha,
+                            operation: gpu::BlendOperation::Add,
                         },
-                        alpha: wgpu::BlendComponent::OVER,
+                        alpha: gpu::BlendComponent::OVER,
                     }),
-                    write_mask: wgpu::ColorWrites::COLOR,
+                    write_mask: gpu::ColorWrites::COLOR,
                 })],
                 compilation_options: Default::default(),
             }),
-            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleStrip, ..Default::default() },
-            depth_stencil: Some(wgpu::DepthStencilState {
+            primitive: gpu::PrimitiveState { topology: gpu::PrimitiveTopology::TriangleStrip, ..Default::default() },
+            depth_stencil: Some(gpu::DepthStencilState {
                 format: DEPTH_FORMAT,
                 depth_write_enabled: Some(false),
-                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                depth_compare: Some(gpu::CompareFunction::GreaterEqual),
                 stencil: Default::default(),
                 bias: Default::default(),
             }),
-            multisample: wgpu::MultisampleState::default(),
+            multisample: gpu::MultisampleState::default(),
             multiview_mask: None,
             cache: None,
         })
     });
-    let bind = c.device.create_bind_group(&wgpu::BindGroupDescriptor {
+    let bind = c.device.create_bind_group(&gpu::BindGroupDescriptor {
         label: Some("post haze mesh"),
         layout: &pipeline.get_bind_group_layout(0),
         entries: &[
-            wgpu::BindGroupEntry { binding: 0, resource: hb.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&src_view) },
-            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&samp) },
+            gpu::BindGroupEntry { binding: 0, resource: hb.as_entire_binding() },
+            gpu::BindGroupEntry { binding: 1, resource: gpu::BindingResource::TextureView(&src_view) },
+            gpu::BindGroupEntry { binding: 2, resource: gpu::BindingResource::Sampler(&samp) },
         ],
     });
     let rect = to_px(c, scissor(c));

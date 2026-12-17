@@ -80,22 +80,22 @@ pub struct GameArgs {
 
 struct Gpu {
     window: Arc<Window>,
-    surface: wgpu::Surface<'static>,
-    config: wgpu::SurfaceConfiguration,
+    surface: gpu::Surface,
+    config: gpu::SurfaceConfiguration,
     /// Present modes the window's surface offers (for the VSync option).
-    present_modes: Vec<wgpu::PresentMode>,
+    present_modes: Vec<gpu::PresentMode>,
     /// The renderer, on its own thread so drawing overlaps the game.
     rt: RenderThread,
     /// The renderer's settings as last read back (picture placement).
     settings: Settings,
     /// Finished pictures from the render thread; `true` = kept for
     /// in-between frames (see `inbetween`).
-    pictures: Receiver<(Option<wgpu::Texture>, bool)>,
-    picture_tx: Sender<(Option<wgpu::Texture>, bool)>,
+    pictures: Receiver<(Option<gpu::Texture>, bool)>,
+    picture_tx: Sender<(Option<gpu::Texture>, bool)>,
     /// In-between pictures from the render thread, tagged with the count
     /// of game pictures they were drawn after (stale ones are dropped).
-    replays: Receiver<(u64, std::time::Duration, Option<wgpu::Texture>)>,
-    replay_tx: Sender<(u64, std::time::Duration, Option<wgpu::Texture>)>,
+    replays: Receiver<(u64, std::time::Duration, Option<gpu::Texture>)>,
+    replay_tx: Sender<(u64, std::time::Duration, Option<gpu::Texture>)>,
     blit: Blit,
     /// The performance overlay and frame-time graph (F7).
     perf: crate::perf_overlay::PerfOverlay,
@@ -144,7 +144,7 @@ struct Game {
     fe: sor_gfx::Pipeline,
     clock: FixedStep,
     last: Instant,
-    picture: Option<wgpu::Texture>,
+    picture: Option<gpu::Texture>,
     gpu: Option<Gpu>,
     controls: Controls,
     menus: MenuMouse,
@@ -397,118 +397,18 @@ impl Game {
             Ok(src) => window.set_cursor(el.create_custom_cursor(src)),
             Err(e) => eprintln!("reforged: pointer image: {e}"),
         }
-        // SOR_VK=1: Vulkan, with one device shared with the native Vulkan
-        // backend (rhi-vk), which the post chain, upscalers and frame
-        // generation build on.
-        let use_vk = std::env::var("SOR_VK").is_ok_and(|v| v == "1");
-        // SOR_DX12=1 (Windows): Direct3D 12, with one device shared with the
-        // native D3D12 backend (rhi-dx12). Wins over SOR_VK when both are set.
-        let use_dx12 = cfg!(windows) && std::env::var("SOR_DX12").is_ok_and(|v| v == "1");
-        if use_dx12 && use_vk {
-            println!("reforged: SOR_DX12 and SOR_VK both set; using DX12");
+        // The engine's own GPU layer (sor-gpu) on our Vulkan backend: no
+        // wgpu. (Its Direct3D 12 backend is being built; graphics_api = dx12
+        // uses Vulkan until then.)
+        if std::env::var("SOR_DX12").is_ok_and(|v| v == "1") {
+            println!("reforged: Direct3D 12 is not on the native GPU layer yet; using Vulkan");
         }
-        let use_vk = use_vk && !use_dx12;
-        let mut instance_desc = if use_dx12 {
-            wgpu::InstanceDescriptor {
-                backends: wgpu::Backends::DX12,
-                ..wgpu::InstanceDescriptor::new_without_display_handle()
-            }
-        } else if use_vk {
-            wgpu::InstanceDescriptor {
-                backends: wgpu::Backends::VULKAN,
-                ..wgpu::InstanceDescriptor::new_without_display_handle()
-            }
-        } else {
-            wgpu::InstanceDescriptor::new_without_display_handle()
-        };
-        // Direct3D 12 with DXC (shader model 6.5+) so ray tracing can run.
-        sor_render::instance_options(&mut instance_desc);
-        // DLSS builds on Vulkan: the instance gets the extensions NGX needs
-        // (F1 > Display > Anti-aliasing > DLSS works without a restart).
-        let instance = match (sor_upscale::DLSS_BUILT && use_vk).then(|| sor_upscale::create_instance(&instance_desc)).flatten() {
-            Some(i) => i,
-            None => wgpu::Instance::new(instance_desc),
-        };
-        let surface = instance
-            .create_surface(Arc::clone(&window))
-            .map_err(|e| e.to_string())?;
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            force_fallback_adapter: false,
-            compatible_surface: Some(&surface),
-            apply_limit_buckets: false,
-        }))
-        .map_err(|e| e.to_string())?;
-        let mut desc = wgpu::DeviceDescriptor {
-            label: Some("reforged"),
-            // Timestamps for the performance overlay's GPU time, when the
-            // GPU has them.
-            required_features: adapter.features() & wgpu::Features::TIMESTAMP_QUERY,
-            required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
-            ..Default::default()
-        };
-        // Ray tracing (F1 > Display > Ray tracing) when the GPU has it.
-        sor_render::request_features(&adapter, &mut desc);
-        let shared = if use_vk {
-            let dlss_ext = if sor_upscale::DLSS_BUILT { sor_upscale::device_extensions(&adapter) } else { Vec::new() };
-            if sor_upscale::DLSS_BUILT {
-                println!("reforged: DLSS device extensions: {}", if dlss_ext.is_empty() { "none (DLSS unavailable on this GPU)".to_string() } else { format!("{dlss_ext:?}") });
-            }
-            match rhi_vk::shared::open_shared(&adapter, &desc, &dlss_ext) {
-                Ok(s) => Some(s),
-                Err(e) => {
-                    eprintln!("reforged: SOR_VK: {e}; using wgpu alone");
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        #[cfg(windows)]
-        let mut dx12_ctx: Option<std::sync::Arc<rhi_dx12::Context>> = None;
-        #[cfg(windows)]
-        let dx12_dq: Option<(wgpu::Device, wgpu::Queue)> = if use_dx12 {
-            match rhi_dx12::shared::open_shared(&adapter, &desc) {
-                Ok(s) => {
-                    println!("reforged: Direct3D 12 backend on, device shared with rhi-dx12 ({})", s.ctx.info.name);
-                    dx12_ctx = Some(s.ctx);
-                    Some((s.device, s.queue))
-                }
-                Err(e) => {
-                    eprintln!("reforged: SOR_DX12: {e}; using wgpu alone");
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        #[cfg(not(windows))]
-        let dx12_dq: Option<(wgpu::Device, wgpu::Queue)> = None;
-        let (device, queue, vk) = match shared {
-            Some(s) => {
-                println!("reforged: Vulkan backend on, device shared with rhi-vk ({})", s.ctx.info.name);
-                (s.device, s.queue, Some(s.ctx))
-            }
-            None => {
-                let (d, q) = match dx12_dq {
-                    Some(dq) => dq,
-                    None => pollster::block_on(adapter.request_device(&desc)).map_err(|e| e.to_string())?,
-                };
-                (d, q, None)
-            }
-        };
-        let size = window.inner_size();
-        let mut config = surface
-            .get_default_config(&adapter, size.width.max(1), size.height.max(1))
-            .ok_or("surface not supported by the adapter")?;
-        config.format = config.format.remove_srgb_suffix();
-        let present_modes = surface.get_capabilities(&adapter).present_modes;
-        config.present_mode = present_mode(self.display.vsync, &present_modes);
-        // Two frames queued at most: less delay with VSync on.
-        config.desired_maximum_frame_latency = 2;
-        surface.configure(&device, &config);
-        println!("reforged: vsync {} -> {:?} (offered {:?}), fps cap {}", self.display.vsync.name(), config.present_mode, present_modes, self.display.fps_cap);
-        let monitor = window.current_monitor().map(|m| m.size()).unwrap_or(size);
+        let present_modes = vec![gpu::PresentMode::Fifo, gpu::PresentMode::Mailbox, gpu::PresentMode::Immediate];
+        let (device, queue, surface, config) = open_window_gpu(&window, present_mode(self.display.vsync, &present_modes))?;
+        let info = device.adapter_info();
+        let vk = device.raw_vk().cloned();
+        println!("reforged: vsync {} -> {:?}, fps cap {}", self.display.vsync.name(), config.present_mode, self.display.fps_cap);
+        let monitor = window.current_monitor().map(|m| m.size()).unwrap_or(window.inner_size());
         let mut settings = Settings::for_display(monitor.width.max(1), monitor.height.max(1));
         settings.output = Some((config.width, config.height));
         settings.widescreen = self.widescreen;
@@ -526,8 +426,8 @@ impl Game {
         }
         println!(
             "reforged: {} on {:?}, {}, internal {:.2}x{:.2} (follows the window), output {}x{}",
-            adapter.get_info().name,
-            adapter.get_info().backend,
+            info.name,
+            info.backend,
             self.display.mode.name(),
             settings.scale[0],
             settings.scale[1],
@@ -535,16 +435,12 @@ impl Game {
             config.height
         );
         let blit = Blit::new(&device, config.format);
-        #[cfg(windows)]
-        let dx12_shared = dx12_ctx.is_some();
-        #[cfg(not(windows))]
-        let dx12_shared = false;
         let mut perf = crate::perf_overlay::PerfOverlay::new(&device, config.format);
         perf.info = crate::perf_overlay::RenderInfo::new(
             &sor_native::Switches::from_env(),
-            adapter.get_info().backend,
-            vk.is_some() || cfg!(windows) && dx12_shared,
-            &adapter.get_info().name,
+            info.backend,
+            vk.is_some(),
+            &info.name,
         );
         let gpu_timer = crate::gpu_timer::GpuTimer::new(&device, &queue).map(|t| Arc::new(std::sync::Mutex::new(t)));
         let ui = crate::ui::UiPass::new(&device, config.format);
@@ -559,10 +455,6 @@ impl Game {
         renderer.set_fog(self.display.fog);
         if let Some(vk) = vk {
             renderer.set_vulkan(vk);
-        }
-        #[cfg(windows)]
-        if let Some(dx) = dx12_ctx {
-            renderer.set_dx12(dx);
         }
         renderer.set_texture_replacer(crate::mods::take_textures());
         // 16:9 versions of the game's 4:3 full-screen pictures: mods'
@@ -1526,15 +1418,15 @@ impl Game {
         self.debug.prepare(&gpu.rt.device, &gpu.rt.queue, gpu.config.format, (gpu.config.width, gpu.config.height), self.frames);
         let acquired = self.timing.time(Part::Acquire, || gpu.surface.get_current_texture());
         let frame = match acquired {
-            wgpu::CurrentSurfaceTexture::Success(f)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+            gpu::CurrentSurfaceTexture::Success(f)
+            | gpu::CurrentSurfaceTexture::Suboptimal(f) => f,
+            gpu::CurrentSurfaceTexture::Outdated | gpu::CurrentSurfaceTexture::Lost => {
                 gpu.surface.configure(&gpu.rt.device, &gpu.config);
                 return;
             }
             _ => return,
         };
-        let view = frame.texture.create_view(&wgpu::TextureViewDescriptor {
+        let view = frame.texture.create_view(&gpu::TextureViewDescriptor {
             format: Some(gpu.config.format),
             ..Default::default()
         });
@@ -1623,7 +1515,7 @@ impl Game {
             }
             dbg.draw(&gpu.rt.queue, &mut enc, &view, (gpu.config.width, gpu.config.height));
             gpu.rt.queue.submit([enc.finish()]);
-            gpu.rt.queue.present(frame);
+            frame.present();
         });
         self.frames += 1;
     }
@@ -1869,9 +1761,65 @@ impl ApplicationHandler for Game {
 
 /// The swap chain's present mode for a VSync choice, from what the surface
 /// offers (`Fifo` is always there).
-fn present_mode(v: crate::display::VSync, offered: &[wgpu::PresentMode]) -> wgpu::PresentMode {
+/// Opens the GPU (sor-gpu on Vulkan; DLSS extensions when built) and a
+/// swapchain for `window`.
+pub(crate) fn open_window_gpu(
+    window: &winit::window::Window,
+    mode: gpu::PresentMode,
+) -> Result<(gpu::Device, gpu::Queue, gpu::Surface, gpu::SurfaceConfiguration), String> {
+    let handle = window_handle(window)?;
+    let dlss = sor_upscale::DLSS_BUILT;
+    let opts = gpu::Options {
+        backend: Some(gpu::Backend::Vulkan),
+        prefer: std::env::var("SOR_GPU").ok().filter(|s| !s.is_empty()),
+        validation: std::env::var("RHI_VK_VALIDATION").is_ok_and(|v| v == "1"),
+        window: Some(handle),
+        instance_extensions: if dlss { sor_upscale::instance_extensions() } else { Vec::new() },
+        extra_device_extensions: if dlss { Some(sor_upscale::device_extensions) } else { None },
+        ..Default::default()
+    };
+    let (device, queue) = gpu::open(&opts).map_err(|e| e.to_string())?;
+    let surface = gpu::Surface::new(&device, handle).map_err(|e| e.to_string())?;
+    let size = window.inner_size();
+    let mut config = gpu::SurfaceConfiguration {
+        usage: gpu::TextureUsages::RENDER_ATTACHMENT | gpu::TextureUsages::COPY_DST,
+        format: gpu::TextureFormat::Bgra8Unorm,
+        width: size.width.max(1),
+        height: size.height.max(1),
+        present_mode: mode,
+        // Two frames queued at most: less delay with VSync on.
+        desired_maximum_frame_latency: 2,
+        alpha_mode: gpu::CompositeAlphaMode::Opaque,
+        view_formats: Vec::new(),
+    };
+    surface.configure(&device, &config);
+    // The PS2 picture is already gamma encoded: write it as is.
+    config.format = surface.format().unwrap_or(config.format).remove_srgb_suffix();
+    Ok((device, queue, surface, config))
+}
+
+/// The native handles of `window` (Win32 on Windows and under Proton; X11
+/// or Wayland on Linux, e.g. Steam Deck desktop builds).
+fn window_handle(window: &winit::window::Window) -> Result<gpu::WindowHandle, String> {
+    use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
+    let w = window.window_handle().map_err(|e| e.to_string())?.as_raw();
+    let d = window.display_handle().map_err(|e| e.to_string())?.as_raw();
+    match (w, d) {
+        (RawWindowHandle::Win32(w), _) => Ok(gpu::WindowHandle::Win32 { hinstance: w.hinstance.map_or(0, |i| i.get()), hwnd: w.hwnd.get() }),
+        (RawWindowHandle::Xlib(w), RawDisplayHandle::Xlib(d)) => {
+            let display = d.display.ok_or("X11 display handle missing")?.as_ptr() as usize;
+            Ok(gpu::WindowHandle::Xlib { display, window: w.window as u64 })
+        }
+        (RawWindowHandle::Wayland(w), RawDisplayHandle::Wayland(d)) => {
+            Ok(gpu::WindowHandle::Wayland { display: d.display.as_ptr() as usize, surface: w.surface.as_ptr() as usize })
+        }
+        (other, _) => Err(format!("unsupported window system {other:?}")),
+    }
+}
+
+fn present_mode(v: crate::display::VSync, offered: &[gpu::PresentMode]) -> gpu::PresentMode {
     use crate::display::VSync;
-    use wgpu::PresentMode as P;
+    use gpu::PresentMode as P;
     let first = |want: &[P]| want.iter().copied().find(|m| offered.contains(m)).unwrap_or(P::Fifo);
     match v {
         VSync::Off => first(&[P::Immediate, P::Mailbox]),

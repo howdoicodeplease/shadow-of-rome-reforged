@@ -26,8 +26,8 @@ pub struct RenderThread {
     pending: Arc<AtomicUsize>,
     /// Device and queue, for the caller's own GPU work (presenting to the
     /// window): wgpu lets both be used from any thread.
-    pub device: wgpu::Device,
-    pub queue: wgpu::Queue,
+    pub device: gpu::Device,
+    pub queue: gpu::Queue,
 }
 
 /// Jobs that may wait: one frame being recorded and one queued behind it.

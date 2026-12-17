@@ -33,7 +33,7 @@ impl FsShader {
 /// One binding of group 0 after the uniform block.
 #[derive(Clone, Copy)]
 pub enum FsBinding<'a> {
-    Texture(&'a wgpu::TextureView),
+    Texture(&'a gpu::TextureView),
     /// Linear filtering, clamped, no mips (wgpu's defaults otherwise).
     LinearClamp,
 }
@@ -43,9 +43,9 @@ pub struct FsPass<'a> {
     pub shader: FsShader,
     pub entry: &'static str,
     /// Colour blend (alpha replaced); `None` writes.
-    pub blend: Option<(wgpu::BlendFactor, wgpu::BlendFactor, wgpu::BlendOperation)>,
-    pub format: wgpu::TextureFormat,
-    pub dst: &'a wgpu::TextureView,
+    pub blend: Option<(gpu::BlendFactor, gpu::BlendFactor, gpu::BlendOperation)>,
+    pub format: gpu::TextureFormat,
+    pub dst: &'a gpu::TextureView,
     pub size: [u32; 2],
     /// x, y, width, height; `None` = the whole target.
     pub viewport: Option<[f32; 4]>,

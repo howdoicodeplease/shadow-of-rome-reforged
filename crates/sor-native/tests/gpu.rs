@@ -9,62 +9,49 @@ use sor_native::reference::{self, zpsm};
 const W: u32 = 64;
 const H: u32 = 64;
 
-fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::HighPerformance,
-        force_fallback_adapter: false,
-        compatible_surface: None,
-        apply_limit_buckets: false,
-    }))
-    .ok()?;
-    pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("sor-native test"),
-        required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
-        ..Default::default()
-    }))
-    .ok()
+fn device() -> Option<(gpu::Device, gpu::Queue)> {
+    gpu::open(&gpu::Options { validation: std::env::var("RHI_VK_VALIDATION").is_ok_and(|v| v == "1"), ..Default::default() }).ok()
 }
 
 struct Target {
-    color: wgpu::Texture,
-    depth: wgpu::Texture,
+    color: gpu::Texture,
+    depth: gpu::Texture,
 }
 
-fn target(dev: &wgpu::Device, q: &wgpu::Queue, clear: [f64; 4]) -> Target {
+fn target(dev: &gpu::Device, q: &gpu::Queue, clear: [f64; 4]) -> Target {
     let mk = |format, usage| {
-        dev.create_texture(&wgpu::TextureDescriptor {
+        dev.create_texture(&gpu::TextureDescriptor {
             label: None,
-            size: wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+            size: gpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
+            dimension: gpu::TextureDimension::D2,
             format,
             usage,
             view_formats: &[],
             texture_binding_view_dimension: None,
         })
     };
-    let color = mk(COLOR_FORMAT, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC);
-    let depth = mk(DEPTH_FORMAT, wgpu::TextureUsages::RENDER_ATTACHMENT);
+    let color = mk(COLOR_FORMAT, gpu::TextureUsages::RENDER_ATTACHMENT | gpu::TextureUsages::COPY_SRC);
+    let depth = mk(DEPTH_FORMAT, gpu::TextureUsages::RENDER_ATTACHMENT);
     let mut enc = dev.create_command_encoder(&Default::default());
     {
         let cv = color.create_view(&Default::default());
         let dv = depth.create_view(&Default::default());
-        let _ = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+        let _ = enc.begin_render_pass(&gpu::RenderPassDescriptor {
             label: None,
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            color_attachments: &[Some(gpu::RenderPassColorAttachment {
                 view: &cv,
                 depth_slice: None,
                 resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color { r: clear[0], g: clear[1], b: clear[2], a: clear[3] }),
-                    store: wgpu::StoreOp::Store,
+                ops: gpu::Operations {
+                    load: gpu::LoadOp::Clear(gpu::Color { r: clear[0], g: clear[1], b: clear[2], a: clear[3] }),
+                    store: gpu::StoreOp::Store,
                 },
             })],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+            depth_stencil_attachment: Some(gpu::RenderPassDepthStencilAttachment {
                 view: &dv,
-                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Store }),
+                depth_ops: Some(gpu::Operations { load: gpu::LoadOp::Clear(0.0), store: gpu::StoreOp::Store }),
                 stencil_ops: None,
             }),
             timestamp_writes: None,
@@ -88,26 +75,26 @@ fn f16(h: u16) -> f32 {
 }
 
 /// Target pixels as GS values: rgb 0..255, alpha 0..128 = 0..1.
-fn read(dev: &wgpu::Device, q: &wgpu::Queue, t: &wgpu::Texture) -> Vec<[f32; 4]> {
+fn read(dev: &gpu::Device, q: &gpu::Queue, t: &gpu::Texture) -> Vec<[f32; 4]> {
     let row = (W * 8).div_ceil(256) * 256;
-    let buf = dev.create_buffer(&wgpu::BufferDescriptor {
+    let buf = dev.create_buffer(&gpu::BufferDescriptor {
         label: None,
         size: (row * H) as u64,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        usage: gpu::BufferUsages::COPY_DST | gpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
     let mut enc = dev.create_command_encoder(&Default::default());
     enc.copy_texture_to_buffer(
         t.as_image_copy(),
-        wgpu::TexelCopyBufferInfo {
+        gpu::TexelCopyBufferInfo {
             buffer: &buf,
-            layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(H) },
+            layout: gpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(H) },
         },
-        wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+        gpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
     );
     q.submit([enc.finish()]);
-    buf.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-    let _ = dev.poll(wgpu::PollType::wait_indefinitely());
+    buf.slice(..).map_async(gpu::MapMode::Read, |_| {});
+    let _ = dev.poll(gpu::PollType::wait_indefinitely());
     let data = buf.get_mapped_range(..).expect("mapped");
     let mut out = Vec::new();
     for y in 0..H as usize {
@@ -152,7 +139,7 @@ fn quad(h: f32) -> ModelMesh {
     ModelMesh { vertices: vec![v(-h, -h), v(h, -h), v(-h, h), v(h, h)], batches: vec![4] }
 }
 
-fn draw(b: &mut Backend, dev: &wgpu::Device, q: &wgpu::Queue, t: &Target, items: &[&Item]) {
+fn draw(b: &mut Backend, dev: &gpu::Device, q: &gpu::Queue, t: &Target, items: &[&Item]) {
     let cv = t.color.create_view(&Default::default());
     let dv = t.depth.create_view(&Default::default());
     let views = TargetViews { color: &cv, depth: Some(&dv), gs_size: [W as f32, H as f32], zpsm: zpsm::Z24, motion: None };
@@ -312,40 +299,40 @@ fn textured_sprite_modulates() {
     assert!(near(px[10 * 64 + 60], [64.0, 64.0, 32.0, 128.0], 1.0), "{:?}", px[10 * 64 + 60]);
 }
 
-fn motion_target(dev: &wgpu::Device) -> wgpu::Texture {
-    dev.create_texture(&wgpu::TextureDescriptor {
+fn motion_target(dev: &gpu::Device) -> gpu::Texture {
+    dev.create_texture(&gpu::TextureDescriptor {
         label: None,
-        size: wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+        size: gpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: gpu::TextureDimension::D2,
         format: MOTION_FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        usage: gpu::TextureUsages::RENDER_ATTACHMENT | gpu::TextureUsages::COPY_SRC,
         view_formats: &[],
         texture_binding_view_dimension: None,
     })
 }
 
-fn read_motion(dev: &wgpu::Device, q: &wgpu::Queue, t: &wgpu::Texture) -> Vec<[f32; 2]> {
+fn read_motion(dev: &gpu::Device, q: &gpu::Queue, t: &gpu::Texture) -> Vec<[f32; 2]> {
     let row = (W * 4).div_ceil(256) * 256;
-    let buf = dev.create_buffer(&wgpu::BufferDescriptor {
+    let buf = dev.create_buffer(&gpu::BufferDescriptor {
         label: None,
         size: (row * H) as u64,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        usage: gpu::BufferUsages::COPY_DST | gpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
     let mut enc = dev.create_command_encoder(&Default::default());
     enc.copy_texture_to_buffer(
         t.as_image_copy(),
-        wgpu::TexelCopyBufferInfo {
+        gpu::TexelCopyBufferInfo {
             buffer: &buf,
-            layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(H) },
+            layout: gpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(H) },
         },
-        wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+        gpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
     );
     q.submit([enc.finish()]);
-    buf.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-    let _ = dev.poll(wgpu::PollType::wait_indefinitely());
+    buf.slice(..).map_async(gpu::MapMode::Read, |_| {});
+    let _ = dev.poll(gpu::PollType::wait_indefinitely());
     let data = buf.get_mapped_range(..).expect("mapped");
     let mut out = Vec::new();
     for y in 0..H as usize {
@@ -358,7 +345,7 @@ fn read_motion(dev: &wgpu::Device, q: &wgpu::Queue, t: &wgpu::Texture) -> Vec<[f
     out
 }
 
-fn draw_mv(b: &mut Backend, dev: &wgpu::Device, q: &wgpu::Queue, t: &Target, mv: &wgpu::Texture, items: &[&Item]) {
+fn draw_mv(b: &mut Backend, dev: &gpu::Device, q: &gpu::Queue, t: &Target, mv: &gpu::Texture, items: &[&Item]) {
     let cv = t.color.create_view(&Default::default());
     let dv = t.depth.create_view(&Default::default());
     let mvv = mv.create_view(&Default::default());

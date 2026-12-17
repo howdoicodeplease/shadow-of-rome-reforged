@@ -9,14 +9,16 @@ publish.workspace = true
 
 [features]
 default = ["gpu"]
-# The wgpu backend. The front end (sor-gfx) and the runtime (sor-machine)
-# use the item, hook and ownership types without it.
-gpu = ["dep:wgpu"]
-# Ray tracing (BLAS/TLAS and inline ray queries through wgpu). Needs a device
-# created with `sor_rt_token::FEATURES`; see docs/native/RT_PBR.md.
-rt = ["gpu"]
+# The GPU backend (on sor-gpu, our Vulkan/D3D12). The front end (sor-gfx)
+# and the runtime (sor-machine) use the item, hook and ownership types
+# without it.
+gpu = ["dep:gpu"]
+# Ray tracing (BLAS/TLAS and inline ray queries). Still on wgpu until it
+# moves to sor-gpu; off in the game meanwhile. See docs/native/RT_PBR.md.
+rt = ["gpu", "dep:wgpu"]
 
 [dependencies]
+gpu = { package = "sor-gpu", path = "../sor-gpu", optional = true }
 wgpu = { version = "31", optional = true }
 bytemuck = { version = "1", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }

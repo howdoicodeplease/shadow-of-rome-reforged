@@ -11,7 +11,7 @@ publish.workspace = true
 sor-gs = { path = "../../crates/sor-gs" }
 sor-render = { path = "../../crates/sor-render" }
 png = "0.18"
-wgpu = "31"
+gpu = { package = "sor-gpu", path = "../../crates/sor-gpu" }
 
 [lints]
 workspace = true

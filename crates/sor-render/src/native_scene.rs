@@ -113,7 +113,7 @@ impl Rhi {
     }
 
     /// After each `queue.submit` of the renderer's work.
-    pub(crate) fn submitted(&mut self, index: &wgpu::SubmissionIndex) {
+    pub(crate) fn submitted(&mut self, index: &gpu::SubmissionIndex) {
         match self {
             Rhi::Vk(r) => r.submitted(index),
             #[cfg(windows)]
@@ -151,7 +151,7 @@ pub(crate) struct NativeScene {
     pub(crate) rhi: Option<Rhi>,
     /// Command buffers recorded so far for the next `queue.submit`, in
     /// order (wgpu's, then a native hand-over, and so on).
-    pub(crate) queued: Vec<wgpu::CommandBuffer>,
+    pub(crate) queued: Vec<gpu::CommandBuffer>,
     /// Set once the GS path cannot go to the backend (`native_gs`).
     pub(crate) gs_rhi_off: bool,
     /// GS flushes drawn on the backend (each one's batch id).
@@ -171,7 +171,7 @@ pub(crate) struct NativeScene {
     pub missing_textures: u64,
     stats_next: u64,
     /// Ray tracing (`native_rt`), when the device can.
-    pub(crate) rt: Option<Box<sor_native::rt::game::GameRt>>,
+    pub(crate) rt: Option<Box<crate::native_rt::GameRt>>,
     pub(crate) rt_frame: crate::native_rt::RtFrame,
     /// Ray tracing style: false faithful (the game's look kept), true full.
     pub(crate) rt_full: bool,
@@ -349,7 +349,7 @@ impl Renderer {
 
     /// The target, depth buffer and view changes for a scene item at its
     /// mark; GS draws recorded so far are flushed first.
-    fn scene_prep(&mut self, enc: &mut wgpu::CommandEncoder, b: &mut Batch, ctx: &NativeCtx, mem: &LocalMemory) -> Prep {
+    fn scene_prep(&mut self, enc: &mut gpu::CommandEncoder, b: &mut Batch, ctx: &NativeCtx, mem: &LocalMemory) -> Prep {
         let (fbp, fbw, fpsm) = (ctx.frame.fbp(), ctx.frame.fbw(), ctx.frame.psm());
         let key = self.ensure_target(enc, b, fbp, fbw, fpsm, ctx.scissor.y1() + 1, mem);
         if self.ui.layers.contains_key(&key) {
@@ -368,12 +368,12 @@ impl Renderer {
         if self.fresh_depth.contains(&zkey) {
             self.fresh_depth.retain(|&d| d != zkey);
             let view = &self.depths[&zkey].view;
-            let _ = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let _ = enc.begin_render_pass(&gpu::RenderPassDescriptor {
                 label: Some("native depth clear"),
                 color_attachments: &[],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                depth_stencil_attachment: Some(gpu::RenderPassDepthStencilAttachment {
                     view,
-                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Store }),
+                    depth_ops: Some(gpu::Operations { load: gpu::LoadOp::Clear(0.0), store: gpu::StoreOp::Store }),
                     stencil_ops: None,
                 }),
                 timestamp_writes: None,
@@ -394,7 +394,7 @@ impl Renderer {
         Prep { key, zkey, tw, th, zmsk: ctx.zbuf.zmsk(), zpsm, kx: squeeze / fov, ky: 1.0 / fov, offset: ctx.offset }
     }
 
-    fn scene_encode(&mut self, enc: &mut wgpu::CommandEncoder, p: &Prep, item: Item) {
+    fn scene_encode(&mut self, enc: &mut gpu::CommandEncoder, p: &Prep, item: Item) {
         // Anti-aliasing: models and levels go through wgpu, which writes
         // motion vectors (`taa`).
         let mv_item = matches!(item, Item::Models(_) | Item::Model(_) | Item::Stage(_));
@@ -421,7 +421,7 @@ impl Renderer {
     /// colour and depth in the attachment layouts/states the backend
     /// records with), its encoder so far is closed, and the backend's
     /// commands follow it.
-    fn rhi_encode(&mut self, enc: &mut wgpu::CommandEncoder, p: &Prep, item: Item) {
+    fn rhi_encode(&mut self, enc: &mut gpu::CommandEncoder, p: &Prep, item: Item) {
         if self.scene.waiting.as_ref().is_some_and(|q| q.key != p.key || q.zkey != p.zkey) {
             self.rhi_flush(enc);
         }
@@ -441,7 +441,7 @@ impl Renderer {
     /// point of the command stream. Called before anything else records
     /// into `enc`: every command other than a native model/level item, a
     /// submit, and a model/level item on another target or after GS draws.
-    pub(crate) fn rhi_flush(&mut self, enc: &mut wgpu::CommandEncoder) {
+    pub(crate) fn rhi_flush(&mut self, enc: &mut gpu::CommandEncoder) {
         let _prof = crate::prof::time(crate::prof::Part::RhiFlush);
         let Some(q) = self.scene.waiting.take() else { return };
         if q.items.is_empty() || self.scene.rhi.is_none() {
@@ -450,17 +450,17 @@ impl Renderer {
         {
             let color = &self.targets[&q.key].view;
             let depth = &self.depths[&q.zkey].view;
-            let _ = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let _ = enc.begin_render_pass(&gpu::RenderPassDescriptor {
                 label: Some("native hand-over"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                color_attachments: &[Some(gpu::RenderPassColorAttachment {
                     view: color,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                    ops: gpu::Operations { load: gpu::LoadOp::Load, store: gpu::StoreOp::Store },
                 })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                depth_stencil_attachment: Some(gpu::RenderPassDepthStencilAttachment {
                     view: depth,
-                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
+                    depth_ops: Some(gpu::Operations { load: gpu::LoadOp::Load, store: gpu::StoreOp::Store }),
                     stencil_ops: None,
                 }),
                 timestamp_writes: None,
@@ -504,7 +504,7 @@ impl Renderer {
     /// Before a model/level item's own preparation: the waiting items are
     /// drawn first unless this item can join them (same GS buffers, no GS
     /// draws batched since, so its preparation records nothing).
-    pub(crate) fn rhi_flush_unless_joins(&mut self, enc: &mut wgpu::CommandEncoder, b: &Batch, ctx: &NativeCtx) {
+    pub(crate) fn rhi_flush_unless_joins(&mut self, enc: &mut gpu::CommandEncoder, b: &Batch, ctx: &NativeCtx) {
         let sig = (
             ctx.frame.fbp() as u32,
             ctx.frame.fbw() as u32,
@@ -525,7 +525,7 @@ impl Renderer {
     /// Draws a model instance in place of its packets.
     pub(crate) fn draw_models(
         &mut self,
-        enc: &mut wgpu::CommandEncoder,
+        enc: &mut gpu::CommandEncoder,
         b: &mut Batch,
         set: &ModelSet,
         ctx: &NativeCtx,
@@ -578,7 +578,7 @@ impl Renderer {
     /// Draws a level model's parts in place of their packets.
     pub(crate) fn draw_stage(
         &mut self,
-        enc: &mut wgpu::CommandEncoder,
+        enc: &mut gpu::CommandEncoder,
         b: &mut Batch,
         set: &StageSet,
         ctx: &NativeCtx,
@@ -647,7 +647,7 @@ impl Renderer {
     /// shadows multiply).
     pub(crate) fn draw_shadows(
         &mut self,
-        enc: &mut wgpu::CommandEncoder,
+        enc: &mut gpu::CommandEncoder,
         b: &mut Batch,
         set: &PlanarShadows,
         ctx: &NativeCtx,

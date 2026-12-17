@@ -19,18 +19,18 @@ use std::time::Duration;
 const SLOTS: u32 = 8;
 /// Each slot's place in the resolve buffer (resolves must start on
 /// `QUERY_RESOLVE_BUFFER_ALIGNMENT`).
-const STRIDE: u64 = wgpu::QUERY_RESOLVE_BUFFER_ALIGNMENT;
+const STRIDE: u64 = gpu::QUERY_RESOLVE_BUFFER_ALIGNMENT;
 
 struct Slot {
-    readback: wgpu::Buffer,
+    readback: gpu::Buffer,
     busy: Arc<AtomicBool>,
 }
 
 pub struct GpuTimer {
-    device: wgpu::Device,
-    queue: wgpu::Queue,
-    set: wgpu::QuerySet,
-    resolve: wgpu::Buffer,
+    device: gpu::Device,
+    queue: gpu::Queue,
+    set: gpu::QuerySet,
+    resolve: gpu::Buffer,
     slots: Vec<Slot>,
     next: u32,
     /// Nanoseconds per timestamp tick.
@@ -39,27 +39,27 @@ pub struct GpuTimer {
 }
 
 impl GpuTimer {
-    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Option<GpuTimer> {
-        if !device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+    pub fn new(device: &gpu::Device, queue: &gpu::Queue) -> Option<GpuTimer> {
+        if !device.features().contains(gpu::Features::TIMESTAMP_QUERY) {
             return None;
         }
-        let set = device.create_query_set(&wgpu::QuerySetDescriptor {
+        let set = device.create_query_set(&gpu::QuerySetDescriptor {
             label: Some("gpu timer"),
-            ty: wgpu::QueryType::Timestamp,
+            ty: gpu::QueryType::Timestamp,
             count: SLOTS * 2,
         });
-        let resolve = device.create_buffer(&wgpu::BufferDescriptor {
+        let resolve = device.create_buffer(&gpu::BufferDescriptor {
             label: Some("gpu timer resolve"),
             size: u64::from(SLOTS) * STRIDE,
-            usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+            usage: gpu::BufferUsages::QUERY_RESOLVE | gpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
         let slots = (0..SLOTS)
             .map(|_| Slot {
-                readback: device.create_buffer(&wgpu::BufferDescriptor {
+                readback: device.create_buffer(&gpu::BufferDescriptor {
                     label: Some("gpu timer readback"),
                     size: 16,
-                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    usage: gpu::BufferUsages::MAP_READ | gpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 }),
                 busy: Arc::new(AtomicBool::new(false)),
@@ -96,7 +96,7 @@ impl GpuTimer {
         let busy = Arc::clone(&s.busy);
         let done = Arc::clone(&self.done);
         let period = self.period;
-        s.readback.map_async(wgpu::MapMode::Read, .., move |r| {
+        s.readback.map_async(gpu::MapMode::Read, .., move |r| {
             if r.is_ok() {
                 let t = match buf.slice(..).get_mapped_range() {
                     Ok(data) => {
@@ -115,7 +115,7 @@ impl GpuTimer {
             }
             busy.store(false, Ordering::Release);
         });
-        let _ = self.device.poll(wgpu::PollType::Poll);
+        let _ = self.device.poll(gpu::PollType::Poll);
     }
 
     /// Timings that came back since the last call.
@@ -126,11 +126,11 @@ impl GpuTimer {
     /// An empty compute pass that writes timestamp `index`; with `resolve`,
     /// also copies the slot's pair to its readback buffer.
     fn stamp(&self, index: u32, resolve: Option<u32>) {
-        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("gpu timer") });
+        let mut enc = self.device.create_command_encoder(&gpu::CommandEncoderDescriptor { label: Some("gpu timer") });
         {
-            let _pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            let _pass = enc.begin_compute_pass(&gpu::ComputePassDescriptor {
                 label: Some("gpu timer"),
-                timestamp_writes: Some(wgpu::ComputePassTimestampWrites {
+                timestamp_writes: Some(gpu::ComputePassTimestampWrites {
                     query_set: &self.set,
                     beginning_of_pass_write_index: Some(index),
                     end_of_pass_write_index: None,
@@ -155,23 +155,17 @@ mod tests {
     /// timestamps.
     #[test]
     fn times_frames_without_waiting() {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else { return };
-        if !adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+        let Ok((device, queue)) = gpu::open(&Default::default()) else { return };
+        if !device.features().contains(gpu::Features::TIMESTAMP_QUERY) {
             return;
         }
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            required_features: wgpu::Features::TIMESTAMP_QUERY,
-            ..Default::default()
-        }))
-        .expect("device");
         let mut t = GpuTimer::new(&device, &queue).expect("timer");
         let mut got = Vec::new();
         for _ in 0..20 {
             if let Some(s) = t.begin() {
                 t.end(s);
             }
-            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            let _ = device.poll(gpu::PollType::wait_indefinitely());
             got.extend(t.take());
         }
         assert!(!got.is_empty(), "no GPU timings came back");

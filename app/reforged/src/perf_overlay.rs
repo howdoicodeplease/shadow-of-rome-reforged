@@ -88,20 +88,17 @@ pub struct RenderInfo {
 impl RenderInfo {
     /// `shared`: the device is shared with the native Vulkan or D3D12
     /// backend (`SOR_VK=1` / `SOR_DX12=1`).
-    pub fn new(switches: &sor_native::Switches, backend: wgpu::Backend, shared: bool, gpu: &str) -> RenderInfo {
+    pub fn new(switches: &sor_native::Switches, backend: gpu::Backend, shared: bool, gpu: &str) -> RenderInfo {
         let on: Vec<&str> = sor_native::System::ALL
             .iter()
             .filter(|&&s| switches.get(s) == sor_native::Mode::Native)
             .map(|s| s.name())
             .collect();
         let api = match backend {
-            wgpu::Backend::Vulkan if shared => "Vulkan (shared with rhi-vk)",
-            wgpu::Backend::Vulkan => "Vulkan",
-            wgpu::Backend::Dx12 if shared => "DirectX 12 (shared with rhi-dx12)",
-            wgpu::Backend::Dx12 => "DirectX 12",
-            wgpu::Backend::Metal => "Metal",
-            wgpu::Backend::Gl => "OpenGL",
-            _ => "other",
+            gpu::Backend::Vulkan if shared => "Vulkan (native)",
+            gpu::Backend::Vulkan => "Vulkan",
+            gpu::Backend::Dx12 if shared => "DirectX 12 (native)",
+            gpu::Backend::Dx12 => "DirectX 12",
         };
         RenderInfo {
             renderer: if on.is_empty() { "PS2 path".into() } else { "Native + PS2 path".into() },
@@ -208,7 +205,7 @@ pub struct PerfOverlay {
 }
 
 impl PerfOverlay {
-    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> PerfOverlay {
+    pub fn new(device: &gpu::Device, format: gpu::TextureFormat) -> PerfOverlay {
         PerfOverlay {
             text: UiPass::new(device, format),
             graph: GraphPass::new(device, format),
@@ -225,10 +222,10 @@ impl PerfOverlay {
     #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        enc: &mut wgpu::CommandEncoder,
-        dst: &wgpu::TextureView,
+        device: &gpu::Device,
+        queue: &gpu::Queue,
+        enc: &mut gpu::CommandEncoder,
+        dst: &gpu::TextureView,
         size: (u32, u32),
         level: Level,
         graph: bool,
@@ -405,9 +402,9 @@ fn paint(
 
 /// The graph's bars, drawn from a uniform holding the frame times.
 struct GraphPass {
-    pipeline: wgpu::RenderPipeline,
-    buffer: wgpu::Buffer,
-    bind: wgpu::BindGroup,
+    pipeline: gpu::RenderPipeline,
+    buffer: gpu::Buffer,
+    bind: gpu::BindGroup,
 }
 
 /// Header (plot rect, then max ms, sample count, two unused) and the
@@ -415,44 +412,44 @@ struct GraphPass {
 const GRAPH_WORDS: usize = 8 + GRAPH_SAMPLES;
 
 impl GraphPass {
-    fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> GraphPass {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+    fn new(device: &gpu::Device, format: gpu::TextureFormat) -> GraphPass {
+        let shader = device.create_shader_module(gpu::ShaderModuleDescriptor {
             label: Some("perf graph"),
-            source: wgpu::ShaderSource::Wgsl(GRAPH_WGSL.into()),
+            source: gpu::ShaderSource::Wgsl(GRAPH_WGSL.into()),
         });
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        let layout = device.create_bind_group_layout(&gpu::BindGroupLayoutDescriptor {
             label: Some("perf graph"),
-            entries: &[wgpu::BindGroupLayoutEntry {
+            entries: &[gpu::BindGroupLayoutEntry {
                 binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
+                visibility: gpu::ShaderStages::FRAGMENT,
+                ty: gpu::BindingType::Buffer {
+                    ty: gpu::BufferBindingType::Uniform,
                     has_dynamic_offset: false,
                     min_binding_size: None,
                 },
                 count: None,
             }],
         });
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        let buffer = device.create_buffer(&gpu::BufferDescriptor {
             label: Some("perf graph"),
             size: (GRAPH_WORDS * 4) as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            usage: gpu::BufferUsages::UNIFORM | gpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let bind = device.create_bind_group(&gpu::BindGroupDescriptor {
             label: Some("perf graph"),
             layout: &layout,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() }],
+            entries: &[gpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() }],
         });
-        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        let pl = device.create_pipeline_layout(&gpu::PipelineLayoutDescriptor {
             label: Some("perf graph"),
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let pipeline = device.create_render_pipeline(&gpu::RenderPipelineDescriptor {
             label: Some("perf graph"),
             layout: Some(&pl),
-            vertex: wgpu::VertexState {
+            vertex: gpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs"),
                 compilation_options: Default::default(),
@@ -461,14 +458,14 @@ impl GraphPass {
             primitive: Default::default(),
             depth_stencil: None,
             multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
+            fragment: Some(gpu::FragmentState {
                 module: &shader,
                 entry_point: Some("fs"),
                 compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
+                targets: &[Some(gpu::ColorTargetState {
                     format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
+                    blend: Some(gpu::BlendState::ALPHA_BLENDING),
+                    write_mask: gpu::ColorWrites::ALL,
                 })],
             }),
             multiview_mask: None,
@@ -479,9 +476,9 @@ impl GraphPass {
 
     fn draw(
         &self,
-        queue: &wgpu::Queue,
-        enc: &mut wgpu::CommandEncoder,
-        dst: &wgpu::TextureView,
+        queue: &gpu::Queue,
+        enc: &mut gpu::CommandEncoder,
+        dst: &gpu::TextureView,
         size: (u32, u32),
         plot: Plot,
         samples: &[f32],
@@ -497,13 +494,13 @@ impl GraphPass {
         if w == 0 || h == 0 {
             return;
         }
-        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+        let mut pass = enc.begin_render_pass(&gpu::RenderPassDescriptor {
             label: Some("perf graph"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            color_attachments: &[Some(gpu::RenderPassColorAttachment {
                 view: dst,
                 depth_slice: None,
                 resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                ops: gpu::Operations { load: gpu::LoadOp::Load, store: gpu::StoreOp::Store },
             })],
             depth_stencil_attachment: None,
             timestamp_writes: None,
@@ -641,7 +638,7 @@ mod tests {
         RenderInfo {
             renderer: "Native + PS2 path".into(),
             native_systems: "movie, model, stage, post".into(),
-            api: "Vulkan (shared with rhi-vk)".into(),
+            api: "Vulkan (native)".into(),
             gpu: "NVIDIA GeForce RTX 4070".into(),
         }
     }
@@ -697,10 +694,8 @@ mod tests {
             }
             Err(_) => (1920, 1080, vec![60; 1920 * 1080 * 4]),
         };
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).expect("adapter");
-        let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).expect("device");
-        let format = wgpu::TextureFormat::Rgba8Unorm;
+let (device, queue) = gpu::open(&Default::default()).expect("device");
+        let format = gpu::TextureFormat::Rgba8Unorm;
         let mut ov = PerfOverlay::new(&device, format);
         ov.info = sample_info();
         let frames = sample_frames();
@@ -712,21 +707,21 @@ mod tests {
             ("graph-only", Level::Off, true, None),
         ];
         for (name, level, graph, toast) in cases {
-            let tex = device.create_texture(&wgpu::TextureDescriptor {
+            let tex = device.create_texture(&gpu::TextureDescriptor {
                 label: None,
-                size: wgpu::Extent3d { width: bw, height: bh, depth_or_array_layers: 1 },
+                size: gpu::Extent3d { width: bw, height: bh, depth_or_array_layers: 1 },
                 mip_level_count: 1,
                 sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
+                dimension: gpu::TextureDimension::D2,
                 format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+                usage: gpu::TextureUsages::RENDER_ATTACHMENT | gpu::TextureUsages::COPY_SRC | gpu::TextureUsages::COPY_DST,
                 view_formats: &[],
                 texture_binding_view_dimension: None,
             });
             queue.write_texture(
                 tex.as_image_copy(),
                 &back,
-                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(bw * 4), rows_per_image: Some(bh) },
+                gpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(bw * 4), rows_per_image: Some(bh) },
                 tex.size(),
             );
             let view = tex.create_view(&Default::default());
@@ -734,23 +729,23 @@ mod tests {
             ov.painted = None;
             ov.draw(&device, &queue, &mut enc, &view, (bw, bh), level, graph, &sample_stats(), &frames, toast);
             let row = (bw * 4).div_ceil(256) * 256;
-            let out = device.create_buffer(&wgpu::BufferDescriptor {
+            let out = device.create_buffer(&gpu::BufferDescriptor {
                 label: None,
                 size: u64::from(row * bh),
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                usage: gpu::BufferUsages::COPY_DST | gpu::BufferUsages::MAP_READ,
                 mapped_at_creation: false,
             });
             enc.copy_texture_to_buffer(
                 tex.as_image_copy(),
-                wgpu::TexelCopyBufferInfo {
+                gpu::TexelCopyBufferInfo {
                     buffer: &out,
-                    layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(bh) },
+                    layout: gpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(bh) },
                 },
                 tex.size(),
             );
             queue.submit([enc.finish()]);
-            out.map_async(wgpu::MapMode::Read, .., |_| {});
-            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            out.map_async(gpu::MapMode::Read, .., |_| {});
+            let _ = device.poll(gpu::PollType::wait_indefinitely());
             let data = out.slice(..).get_mapped_range().unwrap();
             let mut px = Vec::with_capacity((bw * bh * 4) as usize);
             for y in 0..bh {

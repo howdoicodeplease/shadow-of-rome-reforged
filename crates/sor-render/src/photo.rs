@@ -44,8 +44,8 @@ pub const FOG_LEVELS: [&str; 4] = ["off", "light", "medium", "heavy"];
 /// HDR output modes, in ini order.
 pub const HDR_MODES: [&str; 3] = ["off", "hdr10", "scrgb"];
 
-const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
-const DEPTH_COPY: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
+const FORMAT: gpu::TextureFormat = gpu::TextureFormat::Rgba16Float;
+const DEPTH_COPY: gpu::TextureFormat = gpu::TextureFormat::R32Float;
 
 /// The HDR signal the presented picture carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -91,50 +91,50 @@ impl Default for HdrDisplay {
 }
 
 /// A scratch image for these passes (the one place they are made).
-fn image(device: &wgpu::Device, label: &str, w: u32, h: u32, format: wgpu::TextureFormat) -> wgpu::Texture {
-    device.create_texture(&wgpu::TextureDescriptor {
+fn image(device: &gpu::Device, label: &str, w: u32, h: u32, format: gpu::TextureFormat) -> gpu::Texture {
+    device.create_texture(&gpu::TextureDescriptor {
         label: Some(label),
-        size: wgpu::Extent3d { width: w.max(1), height: h.max(1), depth_or_array_layers: 1 },
+        size: gpu::Extent3d { width: w.max(1), height: h.max(1), depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: gpu::TextureDimension::D2,
         format,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING
-            | wgpu::TextureUsages::COPY_DST
-            | wgpu::TextureUsages::COPY_SRC
-            | if format == DEPTH_COPY { wgpu::TextureUsages::empty() } else { wgpu::TextureUsages::RENDER_ATTACHMENT },
+        usage: gpu::TextureUsages::TEXTURE_BINDING
+            | gpu::TextureUsages::COPY_DST
+            | gpu::TextureUsages::COPY_SRC
+            | if format == DEPTH_COPY { gpu::TextureUsages::empty() } else { gpu::TextureUsages::RENDER_ATTACHMENT },
         view_formats: &[],
         texture_binding_view_dimension: None,
     })
 }
 
-fn view(t: &wgpu::Texture) -> wgpu::TextureView {
+fn view(t: &gpu::Texture) -> gpu::TextureView {
     t.create_view(&Default::default())
 }
 
-type Hook<'h> = &'h mut dyn FnMut(&mut wgpu::CommandEncoder, &FsPass) -> bool;
+type Hook<'h> = &'h mut dyn FnMut(&mut gpu::CommandEncoder, &FsPass) -> bool;
 
 /// Hand-over bind group layouts (textures only), by binding list.
 #[derive(Default)]
-struct Layouts(HashMap<Vec<u32>, wgpu::BindGroupLayout>);
+struct Layouts(HashMap<Vec<u32>, gpu::BindGroupLayout>);
 
 impl Layouts {
-    fn get(&mut self, device: &wgpu::Device, bindings: &[u32]) -> &wgpu::BindGroupLayout {
+    fn get(&mut self, device: &gpu::Device, bindings: &[u32]) -> &gpu::BindGroupLayout {
         self.0.entry(bindings.to_vec()).or_insert_with(|| {
-            let entries: Vec<wgpu::BindGroupLayoutEntry> = bindings
+            let entries: Vec<gpu::BindGroupLayoutEntry> = bindings
                 .iter()
-                .map(|&b| wgpu::BindGroupLayoutEntry {
+                .map(|&b| gpu::BindGroupLayoutEntry {
                     binding: b,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
+                    visibility: gpu::ShaderStages::FRAGMENT,
+                    ty: gpu::BindingType::Texture {
+                        sample_type: gpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: gpu::TextureViewDimension::D2,
                         multisampled: false,
                     },
                     count: None,
                 })
                 .collect();
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("photo hand-over"), entries: &entries })
+            device.create_bind_group_layout(&gpu::BindGroupLayoutDescriptor { label: Some("photo hand-over"), entries: &entries })
         })
     }
 }
@@ -143,22 +143,22 @@ impl Layouts {
 /// False: not drawn (no backend for it, or the format is not supported).
 #[allow(clippy::too_many_arguments)]
 fn pass(
-    device: &wgpu::Device,
+    device: &gpu::Device,
     layouts: &mut Layouts,
-    enc: &mut wgpu::CommandEncoder,
+    enc: &mut gpu::CommandEncoder,
     hook: Hook,
     shader: FsShader,
     entry: &'static str,
-    dst: (&wgpu::TextureView, [u32; 2], Option<[f32; 4]>),
+    dst: (&gpu::TextureView, [u32; 2], Option<[f32; 4]>),
     uniforms: &[u8],
-    textures: &[(u32, &wgpu::TextureView)],
+    textures: &[(u32, &gpu::TextureView)],
     sampler: bool,
 ) -> bool {
     let ids: Vec<u32> = textures.iter().map(|t| t.0).collect();
     let layout = layouts.get(device, &ids);
-    let entries: Vec<wgpu::BindGroupEntry> =
-        textures.iter().map(|&(b, v)| wgpu::BindGroupEntry { binding: b, resource: wgpu::BindingResource::TextureView(v) }).collect();
-    let bind = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("photo hand-over"), layout, entries: &entries });
+    let entries: Vec<gpu::BindGroupEntry> =
+        textures.iter().map(|&(b, v)| gpu::BindGroupEntry { binding: b, resource: gpu::BindingResource::TextureView(v) }).collect();
+    let bind = device.create_bind_group(&gpu::BindGroupDescriptor { label: Some("photo hand-over"), layout, entries: &entries });
     let mut bindings: Vec<(u32, FsBinding)> = textures.iter().map(|&(b, v)| (b, FsBinding::Texture(v))).collect();
     if sampler {
         bindings.push((2, FsBinding::LinearClamp));
@@ -211,12 +211,12 @@ pub(crate) struct Tonemap {
     pub(crate) ui_before: Option<bool>,
     /// Frame of the last native 3D (tone map only while there is some).
     pub(crate) last_3d: Option<u64>,
-    chain: Vec<wgpu::Texture>,
-    expo: Vec<wgpu::Texture>,
+    chain: Vec<gpu::Texture>,
+    expo: Vec<gpu::Texture>,
     cur: usize,
     fresh: bool,
-    out: Option<wgpu::Texture>,
-    out_view: Option<wgpu::TextureView>,
+    out: Option<gpu::Texture>,
+    out_view: Option<gpu::TextureView>,
     last: Option<std::time::Instant>,
     layouts: Layouts,
     warned: bool,
@@ -269,7 +269,7 @@ impl Tonemap {
         h
     }
 
-    fn sized(&mut self, device: &wgpu::Device) {
+    fn sized(&mut self, device: &gpu::Device) {
         if self.chain.is_empty() {
             let (mut w, mut h) = (LUM[0], LUM[1]);
             loop {
@@ -289,12 +289,12 @@ impl Tonemap {
     /// copy and returns its view (`None`: drawn nothing).
     pub(crate) fn run(
         &mut self,
-        device: &wgpu::Device,
-        enc: &mut wgpu::CommandEncoder,
+        device: &gpu::Device,
+        enc: &mut gpu::CommandEncoder,
         hook: Hook,
-        src: &wgpu::Texture,
+        src: &gpu::Texture,
         rect: [f32; 4],
-    ) -> Option<&wgpu::TextureView> {
+    ) -> Option<&gpu::TextureView> {
         let curve = self.curve();
         let hdr = self.hdr();
         if curve == 0 && hdr.mode == HdrOut::Off {
@@ -331,9 +331,9 @@ impl Tonemap {
         };
         let ub = bytemuck::bytes_of(&u);
         let src_view = view(src);
-        let views: Vec<wgpu::TextureView> = self.chain.iter().map(view).collect();
-        let ev: Vec<wgpu::TextureView> = self.expo.iter().map(view).collect();
-        let size = |t: &wgpu::Texture| [t.width(), t.height()];
+        let views: Vec<gpu::TextureView> = self.chain.iter().map(view).collect();
+        let ev: Vec<gpu::TextureView> = self.expo.iter().map(view).collect();
+        let size = |t: &gpu::Texture| [t.width(), t.height()];
         let ok = (|| {
             let l = &mut self.layouts;
             if !pass(device, l, enc, &mut *hook, FsShader::Tonemap, "fs_lum", (&views[0], size(&self.chain[0]), None), ub, &[(1, &src_view)], true) {
@@ -398,8 +398,8 @@ pub(crate) struct Atmos {
     pub(crate) frame: AtmosFrame,
     /// Up along world y: +1 or -1, as last seen.
     up: f32,
-    sky: Vec<wgpu::Texture>,
-    sized: Option<(u32, u32, wgpu::Texture, wgpu::Texture, wgpu::Texture, wgpu::Texture, wgpu::Buffer)>,
+    sky: Vec<gpu::Texture>,
+    sized: Option<(u32, u32, gpu::Texture, gpu::Texture, gpu::Texture, gpu::Texture, gpu::Buffer)>,
     layouts: Layouts,
     warned: bool,
 }
@@ -557,7 +557,7 @@ impl Renderer {
     }
 
     /// Draws the atmosphere into this frame's main 3D buffer.
-    pub(crate) fn atmos_run(&mut self, enc: &mut wgpu::CommandEncoder, b: &mut crate::Batch) {
+    pub(crate) fn atmos_run(&mut self, enc: &mut gpu::CommandEncoder, b: &mut crate::Batch) {
         let frame = std::mem::take(&mut self.atmos.frame);
         let level = self.atmos.level();
         if level == 0 {
@@ -678,10 +678,10 @@ impl Renderer {
         let device = self.device.clone();
         if self.atmos.sized.as_ref().is_none_or(|s| s.0 != w || s.1 != h) {
             let row = (w * 4).div_ceil(256) * 256;
-            let buf = device.create_buffer(&wgpu::BufferDescriptor {
+            let buf = device.create_buffer(&gpu::BufferDescriptor {
                 label: Some("atmos depth"),
                 size: row as u64 * h as u64,
-                usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                usage: gpu::BufferUsages::COPY_SRC | gpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
             let (hw, hh) = ((w / 2).max(1), (h / 2).max(1));
@@ -707,20 +707,20 @@ impl Renderer {
             }
         }
         let (_, _, colour, depth, mask, shaft, buf) = self.atmos.sized.as_ref().expect("made above");
-        let ext = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
+        let ext = gpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
         enc.copy_texture_to_texture(t.tex.as_image_copy(), colour.as_image_copy(), ext);
         let row = (w * 4).div_ceil(256) * 256;
-        let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(h) };
+        let layout = gpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(h) };
         enc.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo { texture: &d._tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::DepthOnly },
-            wgpu::TexelCopyBufferInfo { buffer: buf, layout },
+            gpu::TexelCopyTextureInfo { texture: &d._tex, mip_level: 0, origin: gpu::Origin3d::ZERO, aspect: gpu::TextureAspect::DepthOnly },
+            gpu::TexelCopyBufferInfo { buffer: buf, layout },
             ext,
         );
-        enc.copy_buffer_to_texture(wgpu::TexelCopyBufferInfo { buffer: buf, layout }, depth.as_image_copy(), ext);
+        enc.copy_buffer_to_texture(gpu::TexelCopyBufferInfo { buffer: buf, layout }, depth.as_image_copy(), ext);
 
         let ub = bytemuck::bytes_of(&uni);
         let (cv, dv, mv, shv) = (view(colour), view(depth), view(mask), view(shaft));
-        let skyv: Vec<wgpu::TextureView> = self.atmos.sky.iter().map(view).collect();
+        let skyv: Vec<gpu::TextureView> = self.atmos.sky.iter().map(view).collect();
         let sky_sizes: Vec<[u32; 2]> = self.atmos.sky.iter().map(|t| [t.width(), t.height()]).collect();
         let half = [mask.width(), mask.height()];
         let target_view = t.view.clone();
@@ -793,9 +793,9 @@ impl Renderer {
 
     /// The format of the presented picture: `Rgba16Float` with an HDR
     /// signal (PQ code values for HDR10, linear for scRGB), else RGBA8.
-    pub fn present_format(&self) -> wgpu::TextureFormat {
+    pub fn present_format(&self) -> gpu::TextureFormat {
         if self.hdr_active() {
-            wgpu::TextureFormat::Rgba16Float
+            gpu::TextureFormat::Rgba16Float
         } else {
             crate::OUT_FORMAT
         }
@@ -831,7 +831,7 @@ impl Renderer {
 
     /// The tone-mapped picture standing in for `src` at present (`None`:
     /// present `src` as it is). `rect`: the picture in `src`'s texels.
-    pub(crate) fn tonemap_present(&mut self, enc: &mut wgpu::CommandEncoder, src: &wgpu::Texture, rect: [f32; 4]) -> Option<wgpu::TextureView> {
+    pub(crate) fn tonemap_present(&mut self, enc: &mut gpu::CommandEncoder, src: &gpu::Texture, rect: [f32; 4]) -> Option<gpu::TextureView> {
         // Settings or environment may have changed: keep the HUD layer in step.
         self.photo_ui();
         let recent = self.tonemap.last_3d.is_some_and(|f| self.frame.saturating_sub(f) < 30);

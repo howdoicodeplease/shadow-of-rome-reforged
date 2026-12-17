@@ -7,16 +7,17 @@ license.workspace = true
 publish = false
 
 # Not `[lints] workspace = true`: with the `dlss` feature this crate calls
-# NVIDIA's NGX library (C) and reads wgpu's Vulkan handles, which needs
+# NVIDIA's NGX library (C) and reads our Vulkan handles, which needs
 # `unsafe`. It is the one place outside the RHI crates that may; every
 # unsafe block says why it is sound. Without features it has none.
 
 [dependencies]
-wgpu = "31"
+gpu = { package = "sor-gpu", path = "../sor-gpu" }
+rhi-vk = { path = "../rhi-vk" }
 ash = { version = "0.38", optional = true }
 
 [features]
-# NVIDIA DLSS (Super Resolution / DLAA) on wgpu's Vulkan backend. Building
+# NVIDIA DLSS (Super Resolution / DLAA) on our Vulkan backend. Building
 # needs the DLSS SDK (github.com/NVIDIA/DLSS, tag v310.9.1): set DLSS_SDK to
 # its folder. The game needs nvngx_dlss.dll next to the exe at run time.
 dlss = ["dep:ash"]

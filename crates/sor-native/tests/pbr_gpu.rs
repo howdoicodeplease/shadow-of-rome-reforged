@@ -5,23 +5,10 @@
 //! Vulkan is enough).
 
 use sor_native::pbr;
-use wgpu::util::DeviceExt;
+use gpu::util::DeviceExt;
 
-fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::HighPerformance,
-        force_fallback_adapter: false,
-        compatible_surface: None,
-        apply_limit_buckets: false,
-    }))
-    .ok()?;
-    pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("pbr test"),
-        required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
-        ..Default::default()
-    }))
-    .ok()
+fn gpu() -> Option<(gpu::Device, gpu::Queue)> {
+    gpu::open(&gpu::Options { validation: std::env::var("RHI_VK_VALIDATION").is_ok_and(|v| v == "1"), ..Default::default() }).ok()
 }
 
 /// Small deterministic generator (tests must not depend on a crate).
@@ -110,52 +97,52 @@ fn wgsl_matches_the_cpu_reference() {
         let uv = [((rng.f() * 64.0).floor() + 0.5) / 64.0, ((rng.f() * 64.0).floor() + 0.5) / 64.0];
         cases.push([n[0], n[1], n[2], sign, v[0], v[1], v[2], 0.0, l[0], l[1], l[2], 0.0, albedo[0], albedo[1], albedo[2], rough, metal, hs, uv[0], uv[1]]);
     }
-    let case_buf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    let case_buf = dev.create_buffer_init(&gpu::util::BufferInitDescriptor {
         label: None,
         contents: bytemuck::cast_slice(&cases),
-        usage: wgpu::BufferUsages::STORAGE,
+        usage: gpu::BufferUsages::STORAGE,
     });
     let out_size = (N * 80) as u64;
-    let out_buf = dev.create_buffer(&wgpu::BufferDescriptor {
+    let out_buf = dev.create_buffer(&gpu::BufferDescriptor {
         label: None,
         size: out_size,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        usage: gpu::BufferUsages::STORAGE | gpu::BufferUsages::COPY_SRC,
         mapped_at_creation: false,
     });
-    let read_buf = dev.create_buffer(&wgpu::BufferDescriptor {
+    let read_buf = dev.create_buffer(&gpu::BufferDescriptor {
         label: None,
         size: out_size,
-        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        usage: gpu::BufferUsages::MAP_READ | gpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
     let texels: Vec<u8> = (0..HSIZE * HSIZE).flat_map(|i| [height_texel(i % HSIZE, i / HSIZE), 0, 0, 255]).collect();
     let tex = dev.create_texture_with_data(
         &queue,
-        &wgpu::TextureDescriptor {
+        &gpu::TextureDescriptor {
             label: None,
-            size: wgpu::Extent3d { width: HSIZE, height: HSIZE, depth_or_array_layers: 1 },
+            size: gpu::Extent3d { width: HSIZE, height: HSIZE, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            dimension: gpu::TextureDimension::D2,
+            format: gpu::TextureFormat::Rgba8Unorm,
+            usage: gpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
             texture_binding_view_dimension: None,
         },
-        wgpu::util::TextureDataOrder::LayerMajor,
+        gpu::util::TextureDataOrder::LayerMajor,
         &texels,
     );
     let view = tex.create_view(&Default::default());
-    let samp = dev.create_sampler(&wgpu::SamplerDescriptor {
-        address_mode_u: wgpu::AddressMode::Repeat,
-        address_mode_v: wgpu::AddressMode::Repeat,
+    let samp = dev.create_sampler(&gpu::SamplerDescriptor {
+        address_mode_u: gpu::AddressMode::Repeat,
+        address_mode_v: gpu::AddressMode::Repeat,
         ..Default::default()
     });
-    let module = dev.create_shader_module(wgpu::ShaderModuleDescriptor {
+    let module = dev.create_shader_module(gpu::ShaderModuleDescriptor {
         label: Some("pbr test"),
-        source: wgpu::ShaderSource::Wgsl(format!("{}\n{}", pbr::WGSL, SHADER).into()),
+        source: gpu::ShaderSource::Wgsl(format!("{}\n{}", pbr::WGSL, SHADER).into()),
     });
-    let pipeline = dev.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+    let pipeline = dev.create_compute_pipeline(&gpu::ComputePipelineDescriptor {
         label: None,
         layout: None,
         module: &module,
@@ -163,14 +150,14 @@ fn wgsl_matches_the_cpu_reference() {
         compilation_options: Default::default(),
         cache: None,
     });
-    let bind = dev.create_bind_group(&wgpu::BindGroupDescriptor {
+    let bind = dev.create_bind_group(&gpu::BindGroupDescriptor {
         label: None,
         layout: &pipeline.get_bind_group_layout(0),
         entries: &[
-            wgpu::BindGroupEntry { binding: 0, resource: case_buf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 1, resource: out_buf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&view) },
-            wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&samp) },
+            gpu::BindGroupEntry { binding: 0, resource: case_buf.as_entire_binding() },
+            gpu::BindGroupEntry { binding: 1, resource: out_buf.as_entire_binding() },
+            gpu::BindGroupEntry { binding: 2, resource: gpu::BindingResource::TextureView(&view) },
+            gpu::BindGroupEntry { binding: 3, resource: gpu::BindingResource::Sampler(&samp) },
         ],
     });
     let mut enc = dev.create_command_encoder(&Default::default());
@@ -182,8 +169,8 @@ fn wgsl_matches_the_cpu_reference() {
     }
     enc.copy_buffer_to_buffer(&out_buf, 0, &read_buf, 0, out_size);
     queue.submit([enc.finish()]);
-    read_buf.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
-    dev.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    read_buf.slice(..).map_async(gpu::MapMode::Read, |r| r.unwrap());
+    dev.poll(gpu::PollType::wait_indefinitely()).unwrap();
     let data = read_buf.get_mapped_range(..).expect("mapped");
     let outs: &[[f32; 20]] = bytemuck::cast_slice(&data);
 

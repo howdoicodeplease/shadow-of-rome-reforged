@@ -29,7 +29,7 @@ struct FsKey {
     shader: FsShader,
     entry: &'static str,
     format: i32,
-    blend: Option<(wgpu::BlendFactor, wgpu::BlendFactor, wgpu::BlendOperation)>,
+    blend: Option<(gpu::BlendFactor, gpu::BlendFactor, gpu::BlendOperation)>,
     sig: Sig,
 }
 
@@ -141,7 +141,7 @@ impl FsState {
 impl Dx12Native {
     /// Whether a pass into `f` can be recorded here (check before the
     /// hand-over).
-    pub fn fs_supported(&self, f: wgpu::TextureFormat) -> bool {
+    pub fn fs_supported(&self, f: gpu::TextureFormat) -> bool {
         dxgi(f).is_some_and(|d| d != super::DEPTH_FORMAT)
     }
 

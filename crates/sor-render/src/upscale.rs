@@ -18,8 +18,8 @@ use super::{Renderer, TARGET_FORMAT};
 pub(crate) struct Upscaled {
     /// Displayed buffer (target key) the copy wrote.
     pub dst: u32,
-    pub tex: wgpu::Texture,
-    pub view: wgpu::TextureView,
+    pub tex: gpu::Texture,
+    pub view: gpu::TextureView,
     /// Where the picture's top-left sits in `dst`, in render pixels.
     pub origin: [f32; 2],
     /// Output pixels per render pixel.
@@ -52,30 +52,30 @@ pub(crate) struct CopyRegion {
 #[derive(Default)]
 pub(crate) struct UpState {
     pub result: Option<Upscaled>,
-    easu: Option<wgpu::RenderPipeline>,
-    blit: Option<(wgpu::RenderPipeline, wgpu::Sampler)>,
-    hi: Option<(wgpu::Texture, wgpu::TextureView)>,
-    ui_hi: Option<(wgpu::Texture, wgpu::TextureView)>,
+    easu: Option<gpu::RenderPipeline>,
+    blit: Option<(gpu::RenderPipeline, gpu::Sampler)>,
+    hi: Option<(gpu::Texture, gpu::TextureView)>,
+    ui_hi: Option<(gpu::Texture, gpu::TextureView)>,
 }
 
 /// The upscaled picture and HUD layer for `present`.
 pub(crate) struct PresentUp {
-    pub tex: wgpu::Texture,
-    pub view: wgpu::TextureView,
-    pub ui: wgpu::TextureView,
+    pub tex: gpu::Texture,
+    pub view: gpu::TextureView,
+    pub ui: gpu::TextureView,
     pub origin: [f32; 2],
     pub k: [f32; 2],
 }
 
-fn target(device: &wgpu::Device, label: &str, size: [u32; 2], storage: bool) -> (wgpu::Texture, wgpu::TextureView) {
-    let mut usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC;
-    usage |= if storage { wgpu::TextureUsages::STORAGE_BINDING } else { wgpu::TextureUsages::RENDER_ATTACHMENT };
-    let tex = device.create_texture(&wgpu::TextureDescriptor {
+fn target(device: &gpu::Device, label: &str, size: [u32; 2], storage: bool) -> (gpu::Texture, gpu::TextureView) {
+    let mut usage = gpu::TextureUsages::TEXTURE_BINDING | gpu::TextureUsages::COPY_SRC;
+    usage |= if storage { gpu::TextureUsages::STORAGE_BINDING } else { gpu::TextureUsages::RENDER_ATTACHMENT };
+    let tex = device.create_texture(&gpu::TextureDescriptor {
         label: Some(label),
-        size: wgpu::Extent3d { width: size[0].max(1), height: size[1].max(1), depth_or_array_layers: 1 },
+        size: gpu::Extent3d { width: size[0].max(1), height: size[1].max(1), depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: gpu::TextureDimension::D2,
         format: TARGET_FORMAT,
         usage,
         view_formats: &[],
@@ -86,41 +86,41 @@ fn target(device: &wgpu::Device, label: &str, size: [u32; 2], storage: bool) -> 
 }
 
 /// A texture of `size`, kept in `slot` while the size holds.
-pub(crate) fn keep(device: &wgpu::Device, slot: &mut Option<(wgpu::Texture, wgpu::TextureView)>, label: &str, size: [u32; 2], storage: bool) -> (wgpu::Texture, wgpu::TextureView) {
+pub(crate) fn keep(device: &gpu::Device, slot: &mut Option<(gpu::Texture, gpu::TextureView)>, label: &str, size: [u32; 2], storage: bool) -> (gpu::Texture, gpu::TextureView) {
     if slot.as_ref().is_none_or(|(t, _)| t.width() != size[0] || t.height() != size[1]) {
         *slot = Some(target(device, label, size, storage));
     }
     slot.clone().expect("made above")
 }
 
-fn pipeline(device: &wgpu::Device, label: &str, src: &str) -> wgpu::RenderPipeline {
-    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(src.into()) });
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+fn pipeline(device: &gpu::Device, label: &str, src: &str) -> gpu::RenderPipeline {
+    let module = device.create_shader_module(gpu::ShaderModuleDescriptor { label: Some(label), source: gpu::ShaderSource::Wgsl(src.into()) });
+    device.create_render_pipeline(&gpu::RenderPipelineDescriptor {
         label: Some(label),
         layout: None,
-        vertex: wgpu::VertexState { module: &module, entry_point: Some("vs"), buffers: &[], compilation_options: Default::default() },
-        fragment: Some(wgpu::FragmentState {
+        vertex: gpu::VertexState { module: &module, entry_point: Some("vs"), buffers: &[], compilation_options: Default::default() },
+        fragment: Some(gpu::FragmentState {
             module: &module,
             entry_point: Some("fs"),
-            targets: &[Some(wgpu::ColorTargetState { format: TARGET_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+            targets: &[Some(gpu::ColorTargetState { format: TARGET_FORMAT, blend: None, write_mask: gpu::ColorWrites::ALL })],
             compilation_options: Default::default(),
         }),
-        primitive: wgpu::PrimitiveState::default(),
+        primitive: gpu::PrimitiveState::default(),
         depth_stencil: None,
-        multisample: wgpu::MultisampleState::default(),
+        multisample: gpu::MultisampleState::default(),
         multiview_mask: None,
         cache: None,
     })
 }
 
-fn draw(enc: &mut wgpu::CommandEncoder, label: &str, pipe: &wgpu::RenderPipeline, bind: &wgpu::BindGroup, dst: &wgpu::TextureView) {
-    let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+fn draw(enc: &mut gpu::CommandEncoder, label: &str, pipe: &gpu::RenderPipeline, bind: &gpu::BindGroup, dst: &gpu::TextureView) {
+    let mut pass = enc.begin_render_pass(&gpu::RenderPassDescriptor {
         label: Some(label),
-        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+        color_attachments: &[Some(gpu::RenderPassColorAttachment {
             view: dst,
             depth_slice: None,
             resolve_target: None,
-            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+            ops: gpu::Operations { load: gpu::LoadOp::Clear(gpu::Color::TRANSPARENT), store: gpu::StoreOp::Store },
         })],
         depth_stencil_attachment: None,
         timestamp_writes: None,
@@ -132,10 +132,10 @@ fn draw(enc: &mut wgpu::CommandEncoder, label: &str, pipe: &wgpu::RenderPipeline
     pass.draw(0..3, 0..1);
 }
 
-fn uniforms(device: &wgpu::Device, v: &[f32; 8]) -> wgpu::Buffer {
-    wgpu::util::DeviceExt::create_buffer_init(
+fn uniforms(device: &gpu::Device, v: &[f32; 8]) -> gpu::Buffer {
+    gpu::util::DeviceExt::create_buffer_init(
         device,
-        &wgpu::util::BufferInitDescriptor { label: Some("upscale"), contents: bytemuck::cast_slice(v), usage: wgpu::BufferUsages::UNIFORM },
+        &gpu::util::BufferInitDescriptor { label: Some("upscale"), contents: bytemuck::cast_slice(v), usage: gpu::BufferUsages::UNIFORM },
     )
 }
 
@@ -365,7 +365,7 @@ impl Renderer {
 
     /// FSR 1 EASU of `plan`'s rectangle of `src` into the output-size
     /// picture.
-    pub(crate) fn fsr_easu(&mut self, enc: &mut wgpu::CommandEncoder, src: &wgpu::TextureView, plan: &Plan) -> wgpu::TextureView {
+    pub(crate) fn fsr_easu(&mut self, enc: &mut gpu::CommandEncoder, src: &gpu::TextureView, plan: &Plan) -> gpu::TextureView {
         let device = self.device.clone();
         let pipe = self.taa.up.easu.get_or_insert_with(|| pipeline(&device, "fsr easu", EASU)).clone();
         let (_, view) = keep(&device, &mut self.taa.up.hi, "fsr easu", plan.out, false);
@@ -373,12 +373,12 @@ impl Renderer {
             &device,
             &[plan.base[0] as f32, plan.base[1] as f32, plan.render[0] as f32, plan.render[1] as f32, 1.0 / plan.k[0], 1.0 / plan.k[1], 0.0, 0.0],
         );
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let bind = device.create_bind_group(&gpu::BindGroupDescriptor {
             label: Some("fsr easu"),
             layout: &pipe.get_bind_group_layout(0),
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: ub.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(src) },
+                gpu::BindGroupEntry { binding: 0, resource: ub.as_entire_binding() },
+                gpu::BindGroupEntry { binding: 1, resource: gpu::BindingResource::TextureView(src) },
             ],
         });
         draw(enc, "fsr easu", &pipe, &bind, &view);
@@ -387,13 +387,13 @@ impl Renderer {
     }
 
     /// Keeps a frame's upscaled picture for `present`.
-    pub(crate) fn upscale_store(&mut self, plan: &Plan, tex: wgpu::Texture, view: wgpu::TextureView) {
+    pub(crate) fn upscale_store(&mut self, plan: &Plan, tex: gpu::Texture, view: gpu::TextureView) {
         self.taa.up.result = Some(Upscaled { dst: plan.dst, tex, view, origin: plan.origin, k: plan.k, frame: self.frame });
     }
 
     /// The upscaled picture for a present showing buffers `keys`, with the
     /// HUD layer brought up to its size. `None`: present as usual.
-    pub(crate) fn upscale_for_present(&mut self, enc: &mut wgpu::CommandEncoder, keys: &[u32]) -> Option<PresentUp> {
+    pub(crate) fn upscale_for_present(&mut self, enc: &mut gpu::CommandEncoder, keys: &[u32]) -> Option<PresentUp> {
         let r = self.taa.up.result.as_ref()?;
         if !self.taa.upscaling() || r.frame + 2 < self.frame || keys.is_empty() || keys.iter().any(|&k| k != r.dst) {
             return None;
@@ -405,10 +405,10 @@ impl Renderer {
             .up
             .blit
             .get_or_insert_with(|| {
-                let smp = device.create_sampler(&wgpu::SamplerDescriptor {
+                let smp = device.create_sampler(&gpu::SamplerDescriptor {
                     label: Some("hud upscale"),
-                    mag_filter: wgpu::FilterMode::Linear,
-                    min_filter: wgpu::FilterMode::Linear,
+                    mag_filter: gpu::FilterMode::Linear,
+                    min_filter: gpu::FilterMode::Linear,
                     ..Default::default()
                 });
                 (pipeline(&device, "hud upscale", BLIT), smp)
@@ -418,13 +418,13 @@ impl Renderer {
         let (uw, uh) = (src.texture().width().max(1), src.texture().height().max(1));
         let (_, ui) = keep(&device, &mut self.taa.up.ui_hi, "hud upscale", [tex.width(), tex.height()], false);
         let ub = uniforms(&device, &[1.0 / k[0], 1.0 / k[1], origin[0], origin[1], 1.0 / uw as f32, 1.0 / uh as f32, 0.0, 0.0]);
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let bind = device.create_bind_group(&gpu::BindGroupDescriptor {
             label: Some("hud upscale"),
             layout: &pipe.get_bind_group_layout(0),
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: ub.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&src) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&smp) },
+                gpu::BindGroupEntry { binding: 0, resource: ub.as_entire_binding() },
+                gpu::BindGroupEntry { binding: 1, resource: gpu::BindingResource::TextureView(&src) },
+                gpu::BindGroupEntry { binding: 2, resource: gpu::BindingResource::Sampler(&smp) },
             ],
         });
         draw(enc, "hud upscale", &pipe, &bind, &ui);

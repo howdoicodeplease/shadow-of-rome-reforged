@@ -18,9 +18,9 @@ pub const GS_STRIDE: u32 = 32;
 pub struct GsPipe {
     /// Colour blend (alpha is replaced, or for UI layers kept as the
     /// product of the destination factors).
-    pub blend: Option<(wgpu::BlendFactor, wgpu::BlendFactor, wgpu::BlendOperation)>,
+    pub blend: Option<(gpu::BlendFactor, gpu::BlendFactor, gpu::BlendOperation)>,
     pub write_mask: u32,
-    pub depth: Option<(wgpu::CompareFunction, bool)>,
+    pub depth: Option<(gpu::CompareFunction, bool)>,
     pub ui: bool,
 }
 
@@ -30,7 +30,7 @@ pub struct GsDraw<'a> {
     /// Byte offset of its block in [`GsBatch::uniforms`].
     pub uniform_offset: u32,
     /// `gs.wgsl` group 1: colour, palette, depth source, destination copy.
-    pub views: &'a [wgpu::TextureView; 4],
+    pub views: &'a [gpu::TextureView; 4],
     pub first: u32,
     pub count: u32,
     /// x, y, width, height in target pixels (non-empty).
@@ -40,9 +40,9 @@ pub struct GsDraw<'a> {
 
 /// A run of draws into one colour target (and depth buffer).
 pub struct GsPass<'a> {
-    pub color: &'a wgpu::TextureView,
+    pub color: &'a gpu::TextureView,
     pub size: [u32; 2],
-    pub depth: Option<&'a wgpu::TextureView>,
+    pub depth: Option<&'a gpu::TextureView>,
     pub draws: Vec<GsDraw<'a>>,
 }
 

@@ -1,6 +1,6 @@
 [package]
 name = "sor-render"
-description = "GPU renderer: draws sor-gs command lists with wgpu (D3D12/Vulkan/Metal), at any internal resolution"
+description = "GPU renderer: draws sor-gs command lists with sor-gpu (our Vulkan/D3D12), at any internal resolution"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,11 +8,10 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
-sor-native = { workspace = true, features = ["gpu", "rt"] }
-sor-rt-token = { path = "../sor-rt-token" }
+sor-native = { workspace = true, features = ["gpu"] }
 sor-gs = { path = "../sor-gs", default-features = false }
-wgpu = "31"
-rhi-vk = { path = "../rhi-vk", features = ["wgpu"] }
+gpu = { package = "sor-gpu", path = "../sor-gpu" }
+rhi-vk = { path = "../rhi-vk" }
 sor-native-rhi = { path = "../sor-native-rhi" }
 sor-upscale = { path = "../sor-upscale" }
 bytemuck = { version = "1", features = ["derive"] }
@@ -23,6 +22,8 @@ ab_glyph = "0.2"
 # NVIDIA DLSS (F1 > Display > Anti-aliasing > DLSS); needs the DLSS SDK to
 # build (see sor-upscale).
 dlss = ["sor-upscale/dlss"]
+# Ray tracing (being moved onto sor-gpu by the RT work; off until then).
+rt = ["sor-native/rt"]
 
 [lints]
 workspace = true
@@ -31,4 +32,4 @@ workspace = true
 naga = { version = "31", features = ["wgsl-in"] }
 
 [target.'cfg(windows)'.dependencies]
-rhi-dx12 = { path = "../rhi-dx12", features = ["wgpu"] }
+rhi-dx12 = { path = "../rhi-dx12" }
