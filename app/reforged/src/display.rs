@@ -394,6 +394,10 @@ pub struct Display {
     /// normal maps, skin subsurface and specular from a material pack
     /// (Make materials.bat). Vulkan or DX12 renderer only.
     pub materials: bool,
+    /// Detailed models (`detailed_models = on|off`): mods' high-detail
+    /// meshes (`hd-meshes`, made by `sor-extract --hd`) drawn in place of
+    /// the game's. Native renderer only; the game itself is unchanged.
+    pub hd_models: bool,
     /// Octavianus's stealth missions (`octavianus_missions`): played (the
     /// original game, `Mode::Play`) or skipped (`Mode::Skip`); how a skip
     /// goes is set by the three switches below. `SOR_OCTAVIAN` overrides.
@@ -623,6 +627,7 @@ impl Display {
             shadows: 1,
             blood_pools: 256,
             materials: false,
+            hd_models: false,
             hd_movies: true,
             language: Language::English,
             sixty_hz: true,
@@ -789,6 +794,11 @@ impl Display {
                         Err(_) => eprintln!("display.ini: hdr_peak {v} is not auto or a number"),
                     },
                 },
+                "detailed_models" => match v.trim().to_ascii_lowercase().as_str() {
+                    "on" | "yes" | "true" | "1" => self.hd_models = true,
+                    "off" | "no" | "false" | "0" => self.hd_models = false,
+                    v => eprintln!("display.ini: detailed_models {v} is not on or off"),
+                },
                 "materials" => match v.trim().to_ascii_lowercase().as_str() {
                     "on" | "yes" | "true" | "1" => self.materials = true,
                     "off" | "no" | "false" | "0" => self.materials = false,
@@ -912,6 +922,7 @@ impl Display {
             self.draw_distance = 100;
             self.shadows = 0;
             self.materials = false;
+            self.hd_models = false;
             self.tone_mapping = 0;
             self.fog = 0;
         }
@@ -1051,6 +1062,9 @@ impl Display {
              # material shading on characters (native renderer, Vulkan or DX12, needs\n\
              # mods\\pbr-materials from Make materials.bat): on or off\n\
              materials = {}\n\
+             # detailed models (native renderer): mods' high-detail meshes (hd-meshes) drawn\n\
+             # in place of the game's; on or off\n\
+             detailed_models = {}\n\
              # movies: hd (the upscaled ones made by Enhance.bat, when they exist) or original\n\
              movies = {}\n\
              # the game's language: english, french, german, spanish or italian (from the next start)\n\
@@ -1125,6 +1139,7 @@ impl Display {
             SHADOW_LEVELS[self.shadows.min(2) as usize],
             self.blood_pools,
             if self.materials { "on" } else { "off" },
+            if self.hd_models { "on" } else { "off" },
             if self.hd_movies { "hd" } else { "original" },
             LANGUAGES[language_index(self.language)].1,
             if self.sixty_hz { 60 } else { 50 },
@@ -1394,6 +1409,7 @@ mod tests {
             shadows: 0,
             blood_pools: 256,
             materials: false,
+            hd_models: false,
             hd_movies: true,
             language: Language::English,
             sixty_hz: true,

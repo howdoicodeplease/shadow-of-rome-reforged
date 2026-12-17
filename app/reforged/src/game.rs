@@ -480,6 +480,7 @@ impl Game {
         renderer.set_path_tracing(self.display.path_tracing, self.display.ray_reconstruction);
         renderer.set_tone_mapping(self.display.tone_mapping, self.display.auto_exposure);
         renderer.set_materials(self.display.materials);
+        renderer.set_hd_models(self.display.hd_models);
         renderer.set_fog(self.display.fog);
         if let Some(vk) = vk {
             renderer.set_vulkan(vk);
@@ -1298,6 +1299,7 @@ impl Game {
                 let aa = self.display.anti_aliasing;
                 let parallax = self.display.parallax;
                 let materials = self.display.materials;
+                let hd_models = self.display.hd_models;
                 let (tone, auto_ev, fog) = (self.display.tone_mapping, self.display.auto_exposure, self.display.fog);
                 gpu.set(move |r| {
                     r.set_tone_mapping(tone, auto_ev);
@@ -1308,6 +1310,7 @@ impl Game {
                     r.set_anti_aliasing(aa);
                     r.set_parallax(parallax);
                     r.set_materials(materials);
+                    r.set_hd_models(hd_models);
                 });
             }
         }

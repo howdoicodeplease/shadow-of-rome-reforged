@@ -181,6 +181,12 @@ pub(crate) struct NativeScene {
     parallax: HashMap<u64, Option<std::sync::Arc<ParallaxTex>>>,
     /// Material shading settings (`SOR_MATERIALS`), read on first use.
     materials: Option<sor_native_rhi::Materials>,
+    /// Detailed models (`sor_native::hdmesh`) drawn in place of the game's
+    /// meshes (F1 > Display > Detailed models).
+    hd_on: bool,
+    /// Meshes a mod has a detailed version of: (the game's, the detailed),
+    /// so the switch can swap them back and forth.
+    hd: HashMap<MeshKey, (std::sync::Arc<ModelMesh>, std::sync::Arc<ModelMesh>)>,
 }
 
 /// A level texture with its height in alpha (`sor_native::parallax`).
@@ -215,6 +221,13 @@ fn widen(wc: &mut Mat4, ws: &mut Mat4, kx: f32, ky: f32) {
 impl Renderer {
     /// Meshes a native frame sends with it (each once).
     pub(crate) fn native_uploads(&mut self, uploads: &mut Vec<(MeshKey, ModelMesh)>) {
+        self.hd_swap(uploads);
+        self.upload_meshes(uploads);
+    }
+
+    /// Hands meshes to every native path (the native backend, ray tracing,
+    /// the fallback backend); a mesh under a key already sent replaces it.
+    fn upload_meshes(&mut self, uploads: &mut Vec<(MeshKey, ModelMesh)>) {
         // With a native backend, wgpu keeps a copy too: items it cannot
         // draw yet fall back to wgpu (`sor_native_rhi::supports`).
         if let Some(r) = self.scene.rhi.as_mut() {
@@ -864,6 +877,52 @@ impl NativeScene {
 }
 
 impl Renderer {
+    /// Detailed models on or off (F1 > Display > Detailed models,
+    /// display.ini `detailed_models`; env `SOR_HD_MODELS=0|1` wins). Meshes
+    /// already sent are swapped in place.
+    pub fn set_hd_models(&mut self, on: bool) {
+        let on = match std::env::var("SOR_HD_MODELS").ok().as_deref().map(str::trim) {
+            Some("0") | Some("off") => false,
+            Some("1") | Some("on") => true,
+            _ => on,
+        };
+        if on == self.scene.hd_on {
+            return;
+        }
+        self.scene.hd_on = on;
+        let mut again: Vec<(MeshKey, ModelMesh)> =
+            self.scene.hd.iter().map(|(k, (game, hd))| (*k, if on { (**hd).clone() } else { (**game).clone() })).collect();
+        again.sort_by_key(|(k, _)| *k);
+        if !again.is_empty() {
+            eprintln!("detailed models: {} ({} mesh(es))", if on { "on" } else { "off" }, again.len());
+        }
+        self.upload_meshes(&mut again);
+    }
+
+    /// Notes the meshes a mod has a detailed version of and, with detailed
+    /// models on, swaps them in.
+    fn hd_swap(&mut self, uploads: &mut [(MeshKey, ModelMesh)]) {
+        let Some(tr) = self.texture_replacer.as_mut() else { return };
+        if !tr.has_hd_meshes() {
+            return;
+        }
+        for (k, m) in uploads.iter_mut() {
+            let h = sor_native::hdmesh::hash(m);
+            let Some(bytes) = tr.hd_mesh(h) else { continue };
+            let Some(hd) = sor_native::hdmesh::decode(&bytes).filter(|m| m.vertices.len() >= 3) else {
+                eprintln!("detailed models: {} is damaged", sor_native::hdmesh::file_name(h));
+                continue;
+            };
+            if std::env::var_os("SOR_RENDER_STATS").is_some() {
+                eprintln!("detailed models: mesh {h:016x} ({} vertices) -> {} vertices", m.vertices.len(), hd.vertices.len());
+            }
+            let hd = std::sync::Arc::new(hd);
+            let game = std::sync::Arc::new(std::mem::take(m));
+            *m = if self.scene.hd_on { (*hd).clone() } else { (*game).clone() };
+            self.scene.hd.insert(*k, (game, hd));
+        }
+    }
+
     /// Material shading on or off (F1 > Display > Material shading,
     /// display.ini `materials`). An `SOR_MATERIALS` environment value wins
     /// (it can also set the four strengths).

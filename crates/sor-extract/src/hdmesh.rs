@@ -8,8 +8,8 @@
 //! ([`import::rebuild`]); then the groups of every replaced part are paired
 //! with the original's by texture (picture and palette): the first
 //! original group of a texture gets the new part's geometry for it, any
-//! other original group of the same texture gets an empty mesh (drawn as
-//! nothing). Geometry with a texture the original part did not use has no
+//! other original group of the same texture gets a mesh that draws
+//! nothing. Geometry with a texture the original part did not use has no
 //! draw to ride on and is left out (reported).
 
 use std::collections::HashMap;
@@ -83,6 +83,14 @@ pub fn groups(b: &[u8]) -> Vec<Group> {
     read(b).unwrap_or_default()
 }
 
+/// A mesh that draws nothing (one triangle with no area): GPU buffers
+/// cannot be empty.
+fn nothing(like: &ModelMesh) -> ModelMesh {
+    let v = like.vertices.first().copied().unwrap_or_default();
+    let vs = [ModelVertex { h: 0x800, ..v }, ModelVertex { h: 0x800, ..v }, ModelVertex { h: 0, ..v }];
+    ModelMesh { vertices: vs.to_vec(), batches: vec![3] }
+}
+
 /// Original group mesh (by hash) -> detailed mesh, for one edited model.
 /// `notes`: what could not be carried over.
 pub fn pair(original: &[u8], rebuilt: &[u8], notes: &mut Vec<String>) -> Vec<(u64, ModelMesh)> {
@@ -106,7 +114,7 @@ pub fn pair(original: &[u8], rebuilt: &[u8], notes: &mut Vec<String>) -> Vec<(u6
             m.batches.extend_from_slice(&g.mesh.batches);
         }
         for g in &o {
-            let m = by_tex.remove(&g.texture).unwrap_or_default();
+            let m = by_tex.remove(&g.texture).filter(|m| m.vertices.len() >= 3).unwrap_or_else(|| nothing(&g.mesh));
             out.push((hdmesh::hash(&g.mesh), m));
         }
         for t in by_tex.keys() {
