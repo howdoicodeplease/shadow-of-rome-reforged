@@ -56,3 +56,37 @@ thread hooks it into the native present.
 Off vs the code before: 4/4 shots md5-identical, RAM hashes identical.
 Tone + fog on: RAM hashes identical. Windows type-check (gnu target) of
 sor-render, reforged and rhi-dx12 clean.
+
+## Camera look (v2): motion blur, lens glare, chromatic aberration, vignette
+F1 > Display > "Camera" rows, each Off/Low/High, off by default, the
+Original preset turns them off. display.ini: `camera_motion_blur`,
+`lens_glare`, `chromatic_aberration`, `vignette` (the game's own effect
+switches already use the names motion_blur and lens_flare). Env:
+SOR_MOTION_BLUR=off|low|high, SOR_LENS=glare,ca,vignette (each 0-2),
+SOR_LENS_TUNE=threshold=0.55. Film grain already exists as the Modern
+film grain effect (Effects rows), so no new row.
+
+Motion blur (blur.wgsl) runs in place on the frame buffer at the fog
+point: each texel's screen motion = depth reprojected with last frame's
+world->texel matrix (camera), or, inside a character's screen box and
+distance range, that character's mean joint motion (joint origins noted
+from each ModelSet by instance). 12 taps along the motion, shutter 0.35
+(low) / 0.7 (high), at most 4% of the width. No blur across camera cuts
+(eye moved > 600 units, more than 2 frames apart, size change).
+
+Lens look (lens.wgsl) runs at present on the shown picture, after tone
+mapping: glare = half-size bright-pass (linear luminance above 0.55) +
+13-tap soft blur, 4 tinted ghosts mirrored through the middle + a halo
+ring, added in linear light; chromatic aberration = red out / blue in,
+growing with the cube of the distance from the middle; vignette =
+r^2 / r^4 fall-off. It must NOT be written into the game's frame buffer:
+the game reads its buffer back, so an added glare built up to white in a
+few frames (tried, seen in the arena test).
+
+Known limit (not this code): with the native post/frame items the UI
+layer split (ui_layer.rs) marks no HUD draws (boundary needs a GS
+full-screen draw), so the HUD is part of the picture that tone mapping,
+TAA and the lens look see.
+
+Checks (cloud, arena-swing, Vulkan lavapipe): all off = 5/5 shots and RAM
+hashes identical to the tree before; blur/lens on = RAM hashes identical.

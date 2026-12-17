@@ -10,6 +10,10 @@ pub const PRESENT_WGSL: &str = include_str!("../../sor-render/src/present.wgsl")
 pub const TONEMAP_WGSL: &str = include_str!("../../sor-render/src/tonemap.wgsl");
 /// Height fog, scattering and light shafts (`sor-render` `photo.rs`).
 pub const ATMOS_WGSL: &str = include_str!("../../sor-render/src/atmos.wgsl");
+/// Motion blur (`sor-render` `photo.rs`).
+pub const BLUR_WGSL: &str = include_str!("../../sor-render/src/blur.wgsl");
+/// Lens glare, chromatic aberration, vignette (`sor-render` `photo.rs`).
+pub const LENS_WGSL: &str = include_str!("../../sor-render/src/lens.wgsl");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FsShader {
@@ -17,6 +21,8 @@ pub enum FsShader {
     Present,
     Tonemap,
     Atmos,
+    Blur,
+    Lens,
 }
 
 impl FsShader {
@@ -26,6 +32,8 @@ impl FsShader {
             FsShader::Present => PRESENT_WGSL,
             FsShader::Tonemap => TONEMAP_WGSL,
             FsShader::Atmos => ATMOS_WGSL,
+            FsShader::Blur => BLUR_WGSL,
+            FsShader::Lens => LENS_WGSL,
         }
     }
 }

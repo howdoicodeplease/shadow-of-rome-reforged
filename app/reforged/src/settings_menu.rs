@@ -144,6 +144,12 @@ enum Item {
     AutoExposure,
     /// Fog and light shafts off / light / medium / heavy (`Display::fog`).
     Fog,
+    /// Motion blur off / low / high (`Display::motion_blur`).
+    MotionBlur3d,
+    /// Lens glare, chromatic aberration, vignette: off / low / high.
+    LensGlare,
+    Chromatic,
+    Vignette,
     /// HDR output off / HDR10 / scRGB (`Display::hdr`).
     Hdr,
     /// HDR paper white, nits (`Display::hdr_paper`).
@@ -252,6 +258,11 @@ fn items(tab: usize) -> Vec<Item> {
             }
             v.push(Header("Effects"));
             v.push(FxPreset);
+            // Camera look rows (photo), after HDR brightness (own lines, so
+            // other rows' edits merge).
+            if let Some(i) = v.iter().position(|x| matches!(x, HdrBrightness)) {
+                v.splice(i + 1..i + 1, [Header("Camera"), MotionBlur3d, LensGlare, Chromatic, Vignette]);
+            }
             for i in 0..sor_render::effects::Effect::ALL.len() {
                 v.extend([Item::Effect(i), Item::Strength(i)]);
             }
@@ -853,6 +864,22 @@ impl SettingsMenu {
             }
             Item::Fog => {
                 d.fog = cycle(d.fog.min(3) as usize, sor_render::FOG_LEVELS.len()) as u8;
+                fx.rt = true;
+            }
+            Item::MotionBlur3d => {
+                d.motion_blur = cycle(d.motion_blur.min(2) as usize, 3) as u8;
+                fx.rt = true;
+            }
+            Item::LensGlare => {
+                d.lens_glare = cycle(d.lens_glare.min(2) as usize, 3) as u8;
+                fx.rt = true;
+            }
+            Item::Chromatic => {
+                d.chromatic = cycle(d.chromatic.min(2) as usize, 3) as u8;
+                fx.rt = true;
+            }
+            Item::Vignette => {
+                d.vignette = cycle(d.vignette.min(2) as usize, 3) as u8;
                 fx.rt = true;
             }
             Item::Hdr => {
@@ -2241,6 +2268,10 @@ fn save(item: Item, ctx: &mut Ctx) {
         | Item::ToneMapping
         | Item::AutoExposure
         | Item::Fog
+        | Item::MotionBlur3d
+        | Item::LensGlare
+        | Item::Chromatic
+        | Item::Vignette
         | Item::Hdr
         | Item::HdrBrightness
         | Item::Bodies
@@ -2317,6 +2348,10 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::ToneMapping => "Tone mapping".into(),
         Item::AutoExposure => "Auto exposure".into(),
         Item::Fog => "Fog and light shafts".into(),
+        Item::MotionBlur3d => "Motion blur".into(),
+        Item::LensGlare => "Lens glare".into(),
+        Item::Chromatic => "Chromatic aberration".into(),
+        Item::Vignette => "Vignette".into(),
         Item::Hdr => "HDR".into(),
         Item::HdrBrightness => "HDR brightness".into(),
         Item::Bodies => "Persistent bodies".into(),
@@ -2462,6 +2497,10 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         Item::ToneMapping => ["Off", "Filmic (AgX)", "ACES"][d.tone_mapping.min(2) as usize].into(),
         Item::AutoExposure => if d.tone_mapping == 0 { format!("{} (with tone mapping)", if d.auto_exposure { "On" } else { "Off" }) } else { on_off(d.auto_exposure) },
         Item::Fog => ["Off", "Light", "Medium", "Heavy"][d.fog.min(3) as usize].into(),
+        Item::MotionBlur3d => ["Off", "Low", "High"][d.motion_blur.min(2) as usize].into(),
+        Item::LensGlare => ["Off", "Low", "High"][d.lens_glare.min(2) as usize].into(),
+        Item::Chromatic => ["Off", "Low", "High"][d.chromatic.min(2) as usize].into(),
+        Item::Vignette => ["Off", "Low", "High"][d.vignette.min(2) as usize].into(),
         Item::Hdr => match d.hdr {
             sor_render::HdrOut::Off => "Off".into(),
             h => format!("{} (with the native window)", if h == sor_render::HdrOut::Hdr10 { "HDR10" } else { "scRGB" }),
@@ -2563,6 +2602,10 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::ToneMapping => "A film-like response to light on the 3D: bright skies, fire and sun roll off smoothly instead of clipping to flat white, and colours keep their hue in highlights. Filmic (AgX) is soft and natural; ACES has more contrast and punch. Midtones keep the game's brightness; the HUD and text are left alone. Off shows the picture exactly as before. Needs the Vulkan or Direct3D 12 renderer.".into(),
         Item::AutoExposure => "With tone mapping: the picture's brightness eases towards what the scene needs, like an eye or camera adjusting when you walk from a dark cell into the sun (about a second). Kept within limits, so the game's own lighting still sets the mood.".into(),
         Item::Fog => "Atmosphere on the 3D: haze that thickens with distance and hangs low near the ground, lit by the sky's colour and glowing around the sun, plus light shafts from bright sky around the sun. Light is a faint haze, Heavy a misty day. The game's own fog is kept. Needs the Vulkan or Direct3D 12 renderer.".into(),
+        Item::MotionBlur3d => "Blur along motion on the 3D, like a film camera's shutter: turning the camera smears the world, and fighters blur along their own movement. Low is a short shutter, High a longer one. Camera cuts are never blurred. The HUD stays sharp. Separate from the game's own blur effect. Needs the Vulkan or Direct3D 12 renderer.".into(),
+        Item::LensGlare => "Glare from a real lens: faint coloured ghosts mirrored across the screen and a soft halo from the brightest spots (sun, fire, bright sky). Separate from the game's own lens flare effect. Needs the Vulkan or Direct3D 12 renderer.".into(),
+        Item::Chromatic => "Colour fringes that grow towards the edges of the screen, as a real lens splits red and blue slightly. The middle of the screen stays sharp. Needs the Vulkan or Direct3D 12 renderer.".into(),
+        Item::Vignette => "Corners slightly darker than the middle, as a real lens shades them, drawing the eye to the centre. Needs the Vulkan or Direct3D 12 renderer.".into(),
         Item::Hdr => "HDR output for an HDR display (turn HDR on in Windows display settings): highlights go brighter than white, up to your display's peak. HDR10 suits most displays and works with frame generation; scRGB is the same picture in 16-bit. Takes effect once the game presents through its own Vulkan / Direct3D 12 window, which is being finished now; until then the picture stays SDR.".into(),
         Item::HdrBrightness => "With HDR: how bright white menus, text and the game's normal brightness are, in nits. Raise it in a bright room, lower it in the dark. Highlights above that use the rest of your display's range.".into(),
         Item::EyeGloss => "Wet, sharp highlights on eyes and a soft sheen on teeth, where the material pack marks them (eye and teeth boxes in mods\\pbr-materials\\materials.txt). Part of Material shading: needs it on.".into(),

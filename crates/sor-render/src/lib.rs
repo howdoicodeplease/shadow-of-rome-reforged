@@ -48,7 +48,7 @@ mod ui_layer;
 mod taa;
 mod upscale;
 mod photo;
-pub use photo::{HdrDisplay, HdrOut, FOG_LEVELS, HDR_MODES, TONE_MAPPING};
+pub use photo::{HdrDisplay, HdrOut, FOG_LEVELS, HDR_MODES, LENS_LEVELS, MOTION_BLUR, TONE_MAPPING};
 pub use taa::{dlss_built, AntiAliasing, UpscaleQuality};
 mod replay;
 pub mod post;

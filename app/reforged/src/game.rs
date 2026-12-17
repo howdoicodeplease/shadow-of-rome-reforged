@@ -483,6 +483,8 @@ impl Game {
         renderer.set_hd_models(self.display.hd_models);
         renderer.set_skin_detail(self.display.eye_gloss, crate::display::sweat_amount(self.display.sweat));
         renderer.set_fog(self.display.fog);
+        renderer.set_motion_blur(self.display.motion_blur);
+        renderer.set_lens(self.display.lens_glare, self.display.chromatic, self.display.vignette);
         if let Some(vk) = vk {
             renderer.set_vulkan(vk);
         }
@@ -1307,9 +1309,12 @@ impl Game {
                 let hd_models = self.display.hd_models;
                 let skin = (self.display.eye_gloss, crate::display::sweat_amount(self.display.sweat));
                 let (tone, auto_ev, fog) = (self.display.tone_mapping, self.display.auto_exposure, self.display.fog);
+                let (mblur, lens) = (self.display.motion_blur, (self.display.lens_glare, self.display.chromatic, self.display.vignette));
                 gpu.set(move |r| {
                     r.set_tone_mapping(tone, auto_ev);
                     r.set_fog(fog);
+                    r.set_motion_blur(mblur);
+                    r.set_lens(lens.0, lens.1, lens.2);
                     r.set_ray_tracing_style(rt_full);
                     r.set_path_tracing(pt, rr);
                     r.set_ray_tracing(level);

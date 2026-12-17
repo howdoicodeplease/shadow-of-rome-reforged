@@ -368,6 +368,17 @@ pub struct Display {
     /// Fog and light shafts (`volumetric_fog`): 0 off, 1 light, 2 medium,
     /// 3 heavy (`sor_render::FOG_LEVELS`).
     pub fog: u8,
+    /// Motion blur on the 3D (`camera_motion_blur`): 0 off, 1 low, 2 high
+    /// (`sor_render::MOTION_BLUR`); camera turns plus each character's own
+    /// motion. Not the game's own blur effect.
+    pub motion_blur: u8,
+    /// Camera-lens look on the 3D, each 0 off, 1 low, 2 high
+    /// (`sor_render::LENS_LEVELS`): lens glare from bright spots
+    /// (`lens_glare`), colour fringes at the edges (`chromatic_aberration`),
+    /// darker corners (`vignette`).
+    pub lens_glare: u8,
+    pub chromatic: u8,
+    pub vignette: u8,
     /// HDR output (`hdr`): off, hdr10, scrgb. Used once the window
     /// presents through the native swap chain.
     pub hdr: sor_render::HdrOut,
@@ -623,6 +634,10 @@ impl Display {
             tone_mapping: 0,
             auto_exposure: true,
             fog: 0,
+            motion_blur: 0,
+            lens_glare: 0,
+            chromatic: 0,
+            vignette: 0,
             hdr: sor_render::HdrOut::Off,
             hdr_paper: 200,
             hdr_peak: 0,
@@ -795,6 +810,19 @@ impl Display {
                         None => eprintln!("display.ini: unknown volumetric_fog {v}"),
                     }
                 }
+                key @ ("camera_motion_blur" | "lens_glare" | "chromatic_aberration" | "vignette") => {
+                    let names: &[&str] = if key == "camera_motion_blur" { &sor_render::MOTION_BLUR } else { &sor_render::LENS_LEVELS };
+                    let v = v.trim().to_ascii_lowercase();
+                    match names.iter().position(|&n| n == v) {
+                        Some(i) => match key {
+                            "camera_motion_blur" => self.motion_blur = i as u8,
+                            "lens_glare" => self.lens_glare = i as u8,
+                            "chromatic_aberration" => self.chromatic = i as u8,
+                            _ => self.vignette = i as u8,
+                        },
+                        None => eprintln!("display.ini: unknown {key} {v}"),
+                    }
+                }
                 "hdr" => match sor_render::HdrOut::parse(v) {
                     Some(h) => self.hdr = h,
                     None => eprintln!("display.ini: unknown hdr {v}"),
@@ -953,6 +981,10 @@ impl Display {
             self.sweat = 0;
             self.tone_mapping = 0;
             self.fog = 0;
+            self.motion_blur = 0;
+            self.lens_glare = 0;
+            self.chromatic = 0;
+            self.vignette = 0;
         }
     }
 
@@ -1063,6 +1095,14 @@ impl Display {
              auto_exposure = {}\n\
              # fog and light shafts on the 3D (native renderer): off, light, medium or heavy\n\
              volumetric_fog = {}\n\
+             # motion blur on the 3D (native renderer): off, low or high (camera turns and\n\
+             # each character's own motion; the game's own blur effect is separate)\n\
+             camera_motion_blur = {}\n\
+             # camera-lens look on the 3D (native renderer), each off, low or high:\n\
+             # glare from bright spots, colour fringes towards the edges, darker corners\n\
+             lens_glare = {}\n\
+             chromatic_aberration = {}\n\
+             vignette = {}\n\
              # HDR output: off, hdr10 or scrgb (needs Windows HDR on and the native window)\n\
              hdr = {}\n\
              # HDR brightness of white (menus, text, 18% grey at 18%), in nits\n\
@@ -1161,6 +1201,10 @@ impl Display {
             sor_render::TONE_MAPPING[self.tone_mapping.min(2) as usize],
             if self.auto_exposure { "on" } else { "off" },
             sor_render::FOG_LEVELS[self.fog.min(3) as usize],
+            sor_render::MOTION_BLUR[self.motion_blur.min(2) as usize],
+            sor_render::LENS_LEVELS[self.lens_glare.min(2) as usize],
+            sor_render::LENS_LEVELS[self.chromatic.min(2) as usize],
+            sor_render::LENS_LEVELS[self.vignette.min(2) as usize],
             self.hdr.name(),
             self.hdr_paper,
             if self.hdr_peak == 0 { "auto".to_string() } else { self.hdr_peak.to_string() },
@@ -1459,6 +1503,10 @@ mod tests {
             tone_mapping: 0,
             auto_exposure: true,
             fog: 0,
+            motion_blur: 0,
+            lens_glare: 0,
+            chromatic: 0,
+            vignette: 0,
             hdr: sor_render::HdrOut::Off,
             hdr_paper: 200,
             hdr_peak: 0,

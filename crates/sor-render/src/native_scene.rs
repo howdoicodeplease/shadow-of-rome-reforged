@@ -585,6 +585,7 @@ impl Renderer {
                 });
                 let cam = out.draws.iter().find(|d| !matches!(d.program, sor_native::items::ModelProgram::Effect(_))).map(|d| d.camera);
                 self.photo_note(p.key, p.zkey, cam.as_ref(), lit.map(|d| &d.lights));
+                self.photo_note_models(&out);
             }
             self.scene_encode(enc, &p, Item::Models(out));
         }

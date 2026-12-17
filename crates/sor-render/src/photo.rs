@@ -43,6 +43,10 @@ pub const TONE_MAPPING: [&str; 3] = ["off", "filmic", "aces"];
 pub const FOG_LEVELS: [&str; 4] = ["off", "light", "medium", "heavy"];
 /// HDR output modes, in ini order.
 pub const HDR_MODES: [&str; 3] = ["off", "hdr10", "scrgb"];
+/// Motion blur levels, in ini order.
+pub const MOTION_BLUR: [&str; 3] = ["off", "low", "high"];
+/// Lens glare / chromatic aberration / vignette levels, in ini order.
+pub const LENS_LEVELS: [&str; 3] = ["off", "low", "high"];
 
 const FORMAT: gpu::TextureFormat = gpu::TextureFormat::Rgba16Float;
 const DEPTH_COPY: gpu::TextureFormat = gpu::TextureFormat::R32Float;
@@ -179,6 +183,15 @@ fn pass(
     hook(enc, &fp)
 }
 
+/// `SOR_LENS_TUNE=threshold=0.5`: lens debug values.
+fn tune_lens(name: &str) -> Option<f32> {
+    let v = std::env::var("SOR_LENS_TUNE").ok()?;
+    v.split(',').find_map(|kv| {
+        let (k, x) = kv.split_once('=')?;
+        (k.trim() == name).then(|| x.trim().parse().ok()).flatten()
+    })
+}
+
 fn tune(name: &str) -> Option<f32> {
     let v = std::env::var("SOR_FOG_TUNE").ok()?;
     v.split(',').find_map(|kv| {
@@ -220,6 +233,10 @@ pub(crate) struct Tonemap {
     last: Option<std::time::Instant>,
     layouts: Layouts,
     warned: bool,
+    /// Lens look: output (size of the source) and half-size bright and
+    /// soft images (size of the shown rectangle).
+    lens_out: Option<(gpu::Texture, gpu::TextureView)>,
+    lens_half: Option<(gpu::Texture, gpu::Texture)>,
 }
 
 impl Default for Tonemap {
@@ -239,6 +256,8 @@ impl Default for Tonemap {
             last: None,
             layouts: Layouts::default(),
             warned: false,
+            lens_out: None,
+            lens_half: None,
         }
     }
 }
@@ -287,6 +306,63 @@ impl Tonemap {
 
     /// Tone maps `rect` (texels: x, y, w, h) of `src` into a same-size
     /// copy and returns its view (`None`: drawn nothing).
+    /// Lens glare, chromatic aberration and vignette on `src`'s shown
+    /// rectangle, into a picture of its own (None: not drawn).
+    #[allow(clippy::too_many_arguments)]
+    fn lens(
+        &mut self,
+        device: &gpu::Device,
+        enc: &mut gpu::CommandEncoder,
+        hook: Hook,
+        src: &gpu::Texture,
+        rect: [f32; 4],
+        lens: [u8; 3],
+        linear: bool,
+    ) -> Option<gpu::TextureView> {
+        if src.format() != FORMAT || rect[2] < 2.0 || rect[3] < 2.0 {
+            return None;
+        }
+        let (w, h) = (src.width(), src.height());
+        if self.lens_out.as_ref().is_none_or(|t| t.0.width() != w || t.0.height() != h) {
+            let t = image(device, "lens out", w, h, FORMAT);
+            let v = view(&t);
+            self.lens_out = Some((t, v));
+        }
+        let (hw, hh) = (((rect[2] / 2.0) as u32).max(1), ((rect[3] / 2.0) as u32).max(1));
+        if self.lens_half.as_ref().is_none_or(|t| t.0.width() != hw || t.0.height() != hh) {
+            self.lens_half = Some((image(device, "lens bright", hw, hh, FORMAT), image(device, "lens soft", hw, hh, FORMAT)));
+        }
+        let u = LensU {
+            rect,
+            lens: [
+                [0.0, 1.0, 2.2][lens[0] as usize],
+                [0.0, 0.004, 0.009][lens[1] as usize],
+                [0.0, 0.35, 0.65][lens[2] as usize],
+                tune_lens("threshold").unwrap_or(0.55),
+            ],
+            misc: [linear as u32 as f32, 0.0, 0.0, 0.0],
+        };
+        let ub = bytemuck::bytes_of(&u);
+        let (bt, st) = self.lens_half.as_ref().expect("made above");
+        let (bv, sv, srcv) = (view(bt), view(st), view(src));
+        let half = [hw, hh];
+        let out = self.lens_out.as_ref().expect("made above").1.clone();
+        let l = &mut self.layouts;
+        let vp = Some([rect[0], rect[1], rect[2], rect[3]]);
+        let ok = (lens[0] == 0
+            || (pass(device, l, enc, &mut *hook, FsShader::Lens, "fs_bright", (&bv, half, None), ub, &[(1, &srcv)], true)
+                && pass(device, l, enc, &mut *hook, FsShader::Lens, "fs_soft", (&sv, half, None), ub, &[(1, &bv)], true)))
+            && pass(device, l, enc, &mut *hook, FsShader::Lens, "fs_lens", (&out, [w, h], vp), ub, &[(1, &srcv), (4, &sv)], true);
+        if !ok {
+            if !self.warned {
+                eprintln!("sor-render: the lens look needs the native full-screen passes (Vulkan or Direct3D 12); it stays off");
+                self.warned = true;
+            }
+            return None;
+        }
+        Some(out)
+    }
+
     pub(crate) fn run(
         &mut self,
         device: &gpu::Device,
@@ -386,6 +462,8 @@ struct AtmosU {
 /// counts, the camera and the characters' lights.
 #[derive(Default)]
 pub(crate) struct AtmosFrame {
+    /// Characters: (instance, joint origins in world space).
+    objects: Vec<(u32, Vec<[f32; 3]>)>,
     counts: Vec<((u32, u32), usize)>,
     camera: Option<(Camera, bool)>,
     lights: Option<ModelLights>,
@@ -402,15 +480,85 @@ pub(crate) struct Atmos {
     sized: Option<(u32, u32, gpu::Texture, gpu::Texture, gpu::Texture, gpu::Texture, gpu::Buffer)>,
     layouts: Layouts,
     warned: bool,
+    /// Motion blur: 0 off, 1 low, 2 high ([`MOTION_BLUR`]).
+    pub(crate) blur: u8,
+    /// Last game frame's camera (world -> texel), eye, frame number, size
+    /// and characters, for motion blur.
+    prev: Option<PrevFrame>,
+    /// Lens glare, chromatic aberration, vignette: each 0 off, 1 low,
+    /// 2 high ([`LENS_LEVELS`]).
+    pub(crate) lens: [u8; 3],
+}
+
+struct PrevFrame {
+    pfw: m4::Mat4,
+    eye: [f32; 3],
+    frame: u64,
+    size: (u32, u32),
+    objects: Vec<(u32, Vec<[f32; 3]>)>,
 }
 
 impl Default for Atmos {
     fn default() -> Self {
-        Atmos { level: 0, frame: AtmosFrame::default(), up: -1.0, sky: Vec::new(), sized: None, layouts: Layouts::default(), warned: false }
+        Atmos {
+            level: 0,
+            frame: AtmosFrame::default(),
+            up: -1.0,
+            sky: Vec::new(),
+            sized: None,
+            layouts: Layouts::default(),
+            warned: false,
+            blur: 0,
+            prev: None,
+            lens: [0; 3],
+        }
     }
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct BlurU {
+    world_from_pixel: [[f32; 4]; 4],
+    prev_pixel_from_world: [[f32; 4]; 4],
+    eye: [f32; 4],
+    size: [f32; 4],
+    misc: [f32; 4],
+    objs: [[f32; 8]; 16],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct LensU {
+    rect: [f32; 4],
+    lens: [f32; 4],
+    misc: [f32; 4],
+}
+
 impl Atmos {
+    /// Lens levels (`SOR_LENS=glare,ca,vignette` over the settings, each 0-2).
+    pub(crate) fn lens(&self) -> [u8; 3] {
+        match std::env::var("SOR_LENS") {
+            Ok(v) => {
+                let mut out = self.lens;
+                for (i, p) in v.split(',').take(3).enumerate() {
+                    if let Ok(n) = p.trim().parse::<u8>() {
+                        out[i] = n.min(2);
+                    }
+                }
+                out
+            }
+            Err(_) => self.lens,
+        }
+    }
+
+    /// Motion blur level (`SOR_MOTION_BLUR` over the setting).
+    pub(crate) fn blur(&self) -> u8 {
+        match std::env::var("SOR_MOTION_BLUR").ok().as_deref().map(str::trim) {
+            Some(v) => MOTION_BLUR.iter().position(|&n| n == v).map(|i| i as u8).unwrap_or(self.blur),
+            None => self.blur,
+        }
+    }
+
     pub(crate) fn level(&self) -> u8 {
         match std::env::var("SOR_FOG").ok().as_deref().map(str::trim) {
             Some(v) => FOG_LEVELS.iter().position(|&n| n == v).map(|i| i as u8).unwrap_or(self.level),
@@ -529,7 +677,7 @@ impl Renderer {
     /// characters their lights.
     pub(crate) fn photo_note(&mut self, key: u32, zkey: u32, camera: Option<&Camera>, lights: Option<&ModelLights>) {
         self.tonemap.last_3d = Some(self.frame);
-        if self.atmos.level() == 0 {
+        if !self.atmos_on() {
             return;
         }
         let f = &mut self.atmos.frame;
@@ -551,16 +699,48 @@ impl Renderer {
         }
     }
 
-    /// Whether the atmosphere runs after the frame's 3D (see `rt_points`).
+    /// A character drawn this frame (for motion blur): its joints' world
+    /// positions, matched with last frame's by instance.
+    pub(crate) fn photo_note_models(&mut self, set: &sor_native::items::ModelSet) {
+        if self.atmos.blur() == 0 || self.atmos.frame.objects.len() >= 16 {
+            return;
+        }
+        let mut pts: Vec<[f32; 3]> = Vec::new();
+        for d in &set.draws {
+            if matches!(d.program, sor_native::items::ModelProgram::Effect(_)) {
+                continue;
+            }
+            for j in &d.joints {
+                if pts.len() < 64 {
+                    pts.push([j[3][0], j[3][1], j[3][2]]);
+                }
+            }
+        }
+        if pts.is_empty() {
+            return;
+        }
+        match self.atmos.frame.objects.iter_mut().find(|o| o.0 == set.instance) {
+            Some(o) => {
+                let room = 64usize.saturating_sub(o.1.len());
+                o.1.extend(pts.into_iter().take(room));
+            }
+            None => self.atmos.frame.objects.push((set.instance, pts)),
+        }
+    }
+
+    /// Whether the atmosphere or motion blur runs after the frame's 3D
+    /// (see `rt_points`).
     pub(crate) fn atmos_on(&self) -> bool {
-        self.atmos.level() > 0
+        self.atmos.level() > 0 || self.atmos.blur() > 0
     }
 
     /// Draws the atmosphere into this frame's main 3D buffer.
     pub(crate) fn atmos_run(&mut self, enc: &mut gpu::CommandEncoder, b: &mut crate::Batch) {
         let frame = std::mem::take(&mut self.atmos.frame);
         let level = self.atmos.level();
-        if level == 0 {
+        let blur = self.atmos.blur();
+        if level == 0 && blur == 0 {
+            self.atmos.prev = None;
             return;
         }
         let Some(&((key, zkey), _)) = frame.counts.iter().max_by_key(|c| c.1) else { return };
@@ -734,7 +914,7 @@ impl Renderer {
         let hook: Hook = &mut f;
         let l = &mut self.atmos.layouts;
         let shafts_on = uni.sun_uv[2] > 0.0;
-        let ok = (|| {
+        let ok = level == 0 || (|| {
             if !pass(&device, l, enc, &mut *hook, FsShader::Atmos, "fs_sky", (&skyv[0], sky_sizes[0], None), ub, &[(1, &cv), (3, &dv)], true) {
                 return false;
             }
@@ -758,14 +938,101 @@ impl Renderer {
             let sh = if shafts_on { &shv } else { &mv };
             pass(&device, l, enc, &mut *hook, FsShader::Atmos, "fs_apply", (&target_view, [tw, th], vp), ub, &[(1, &cv), (3, &dv), (4, sky1), (5, sh)], true)
         })();
+        // Motion blur: on the picture as it is now (fog included).
+        let mut blurred = false;
+        if ok && blur > 0 {
+            // Each character's screen motion since last frame, and where it
+            // stands (box and distance range).
+            let proj = |m: &m4::Mat4, p: [f32; 3]| {
+                let s = m4::transform(m, [p[0], p[1], p[2], 1.0]);
+                (s[3] > 1e-6).then(|| [s[0] / s[3], s[1] / s[3]])
+            };
+            let prev = self.atmos.prev.as_ref().filter(|q| {
+                let moved = sub(q.eye, eye);
+                q.size == (w, h) && self.frame.saturating_sub(q.frame) <= 2 && dot(moved, moved) < 600.0 * 600.0
+            });
+            if let Some(q) = prev {
+                let mut bu = BlurU {
+                    world_from_pixel: wfp,
+                    prev_pixel_from_world: q.pfw,
+                    eye: [eye[0], eye[1], eye[2], 0.0],
+                    size: [w as f32, h as f32, [0.0, 0.35, 0.7][blur.min(2) as usize], w as f32 * 0.04],
+                    misc: [0.0; 4],
+                    objs: [[0.0; 8]; 16],
+                };
+                let mut n = 0usize;
+                for (inst, now) in &frame.objects {
+                    let Some((_, before)) = q.objects.iter().find(|o| o.0 == *inst) else { continue };
+                    if before.len() != now.len() || n >= 16 {
+                        continue;
+                    }
+                    let (mut v, mut cnt) = ([0.0f32; 2], 0.0f32);
+                    let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
+                    let (mut tmin, mut tmax) = (f32::MAX, 0.0f32);
+                    for (a, b2) in now.iter().zip(before) {
+                        let (Some(s1), Some(s0)) = (proj(&pfw, *a), proj(&q.pfw, *b2)) else { continue };
+                        v[0] += s1[0] - s0[0];
+                        v[1] += s1[1] - s0[1];
+                        cnt += 1.0;
+                        lo = [lo[0].min(s1[0]), lo[1].min(s1[1])];
+                        hi = [hi[0].max(s1[0]), hi[1].max(s1[1])];
+                        let t = dot(sub(*a, eye), sub(*a, eye)).sqrt();
+                        tmin = tmin.min(t);
+                        tmax = tmax.max(t);
+                    }
+                    if cnt < 1.0 {
+                        continue;
+                    }
+                    // The skin reaches past the joints.
+                    let pad = [(hi[0] - lo[0]) * 0.25 + 6.0 * k[0], (hi[1] - lo[1]) * 0.15 + 6.0 * k[1]];
+                    bu.objs[n] = [lo[0] - pad[0], lo[1] - pad[1], hi[0] + pad[0], hi[1] + pad[1], v[0] / cnt, v[1] / cnt, (tmin - 70.0).max(0.0), tmax + 70.0];
+                    n += 1;
+                }
+                bu.misc[0] = n as f32;
+                let (colour, depth) = {
+                    let s = self.atmos.sized.as_ref().expect("made above");
+                    (view(&s.2), view(&s.3))
+                };
+                let src_tex = &self.atmos.sized.as_ref().expect("made above").2;
+                enc.copy_texture_to_texture(t.tex.as_image_copy(), src_tex.as_image_copy(), ext);
+                let vp = Some([0.0, 0.0, w as f32, h as f32]);
+                blurred = pass(
+                    &device,
+                    &mut self.atmos.layouts,
+                    enc,
+                    &mut *hook,
+                    FsShader::Blur,
+                    "fs_blur",
+                    (&target_view, [tw, th], vp),
+                    bytemuck::bytes_of(&bu),
+                    &[(1, &colour), (3, &depth)],
+                    true,
+                );
+            }
+        }
+        self.atmos.prev = (blur > 0).then(|| PrevFrame { pfw, eye, frame: self.frame, size: (w, h), objects: frame.objects.clone() });
         if !ok && !self.atmos.warned {
             eprintln!("sor-render: fog and light shafts: a pass could not be drawn natively; they stay off this frame");
             self.atmos.warned = true;
         }
-        if ok {
+        if (ok && level > 0) || blurred {
             self.fb_copy = None;
             self.work[0] += 1;
         }
+    }
+
+    /// Motion blur: 0 off, 1 low, 2 high.
+    pub fn set_motion_blur(&mut self, level: u8) {
+        if self.atmos.blur != level.min(2) {
+            self.atmos.blur = level.min(2);
+            self.atmos.prev = None;
+        }
+    }
+
+    /// Camera-lens look: lens glare, chromatic aberration, vignette, each
+    /// 0 off, 1 low, 2 high.
+    pub fn set_lens(&mut self, glare: u8, chromatic: u8, vignette: u8) {
+        self.atmos.lens = [glare.min(2), chromatic.min(2), vignette.min(2)];
     }
 
     /// Fog and light shafts: 0 off, 1 light, 2 medium, 3 heavy.
@@ -807,7 +1074,7 @@ impl Renderer {
 
     /// The HUD layer follows tone mapping / HDR (they must not touch it).
     pub(crate) fn photo_ui(&mut self) {
-        let want = self.tonemap.curve() > 0 || self.tonemap.hdr().mode != HdrOut::Off;
+        let want = self.tonemap.curve() > 0 || self.tonemap.hdr().mode != HdrOut::Off || self.atmos.lens() != [0; 3];
         match (want, self.tonemap.ui_before) {
             (true, None) => {
                 self.tonemap.ui_before = Some(self.ui_layer());
@@ -836,7 +1103,8 @@ impl Renderer {
         self.photo_ui();
         let recent = self.tonemap.last_3d.is_some_and(|f| self.frame.saturating_sub(f) < 30);
         let hdr = self.hdr_active();
-        if !recent || (self.tonemap.curve() == 0 && !hdr) {
+        let lens = self.atmos.lens();
+        if !recent || (self.tonemap.curve() == 0 && !hdr && lens == [0; 3]) {
             // No 3D (menus, movies): SDR stays as it is; HDR shows it at
             // paper white in the present pass.
             self.tonemap.last = None;
@@ -845,12 +1113,19 @@ impl Renderer {
         let device = self.device.clone();
         let mut f = crate::native_gs::fs_hook(&mut self.scene, &self.device, &self.queue)?;
         let hook: Hook = &mut f;
-        if self.tonemap.curve() == 0 {
-            // HDR without a curve: the present pass maps display values to
-            // paper white; nothing to draw here.
-            return None;
+        // HDR without a curve: the present pass maps display values to
+        // paper white; nothing to draw here for the curve.
+        let toned = if self.tonemap.curve() == 0 { None } else { self.tonemap.run(&device, enc, &mut *hook, src, rect).cloned() };
+        if lens == [0; 3] {
+            return toned;
         }
-        self.tonemap.run(&device, enc, hook, src, rect).cloned()
+        // Tone mapping with HDR out leaves linear light.
+        let linear = toned.is_some() && hdr;
+        let input = match &toned {
+            Some(v) => v.texture().clone(),
+            None => src.clone(),
+        };
+        self.tonemap.lens(&device, enc, hook, &input, rect, lens, linear).or(toned)
     }
 
     /// The present pass's HDR fields (`present.wgsl` P.out): mode, paper
