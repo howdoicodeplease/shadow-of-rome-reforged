@@ -568,7 +568,7 @@ impl Atmos {
 }
 
 /// Column-major 4x4 helpers (`m[column][row]`), in f64 where it matters.
-pub(crate) mod m4 {
+pub mod m4 {
     pub type Mat4 = [[f32; 4]; 4];
 
     pub fn mul(a: &Mat4, b: &Mat4) -> Mat4 {

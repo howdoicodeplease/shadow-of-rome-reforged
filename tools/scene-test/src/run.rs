@@ -306,6 +306,12 @@ fn run_inner(scene: &Scene, d: Box<dyn Disc + Send>, disc: &DiscArgs, out: &Path
     let replay_hold = std::env::var_os("SOR_SCENE_REPLAY_HOLD").is_some() && !replay_alphas.is_empty();
     let mut rsum = 0f64;
     let mut rn = 0u32;
+    if let Some(n) = std::env::var("SOR_SCENE_FILTER")
+        .ok()
+        .and_then(|v| v.trim().parse::<u8>().ok())
+    {
+        sor_render::access::set_colour_filter(n, 1.0);
+    }
     for n in &scene.effects {
         // `all` (the default): every game effect drawn, so the native run
         // never drops one the GS run has to keep; `off`: none.
@@ -457,6 +463,43 @@ fn run_inner(scene: &Scene, d: Box<dyn Disc + Send>, disc: &DiscArgs, out: &Path
                         }
                         None => eprintln!("replay f{f} alpha {a}: no picture (can replay: {})", r.can_replay()),
                     }
+                }
+            }
+            // SOR_PHOTO_CAM=yaw,pitch,fwd,right,up: photo mode's free camera
+            // on each shot frame, as fNNNNN-photo.png (and SOR_SCENE_FILTER=N
+            // the colour filter on every picture).
+            if shot {
+                if let Some([yaw, pitch, fw, rg, up]) = sor_render::access::photo_env() {
+                    sor_render::access::clear_camera();
+                    sor_render::access::set_photo_camera(Some([
+                        [1.0, 0.0, 0.0, 0.0],
+                        [0.0, 1.0, 0.0, 0.0],
+                        [0.0, 0.0, 1.0, 0.0],
+                        [0.0, 0.0, 0.0, 1.0],
+                    ]));
+                    sor_render::access::set_hide_hud(true);
+                    let _ = r.replay(1.0);
+                    let base = sor_render::access::frozen_camera()
+                        .and_then(|w| sor_render::access::FreeCamera::from_screen(&w));
+                    eprintln!("photo f{f}: game camera {base:?}");
+                    if let Some(b) = base {
+                        let (yaw, pitch) = (yaw.to_radians(), pitch.to_radians());
+                        let (fv, rv) = b.axes(yaw, pitch);
+                        let pos: [f32; 3] =
+                            std::array::from_fn(|i| fv[i] * fw + rv[i] * rg + b.up[i] * up);
+                        sor_render::access::set_photo_camera(Some(b.inverse_move(pos, yaw, pitch)));
+                        match r.replay(1.0) {
+                            Some(t) => {
+                                let (w, h, px) = r.read_rgba(&t);
+                                write_png(&out.join(format!("f{f:05}-photo.png")), w, h, &px)?;
+                            }
+                            None => {
+                                eprintln!("photo f{f}: no picture (can replay: {})", r.can_replay())
+                            }
+                        }
+                    }
+                    sor_render::access::set_photo_camera(None);
+                    sor_render::access::set_hide_hud(false);
                 }
             }
             if timing.is_some() && rn >= 60 {

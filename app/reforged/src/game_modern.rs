@@ -1,0 +1,492 @@
+//! The game side of the extras (`crate::modern`, F1 > Extras): photo
+//! mode, screenshots, what happens in the background, and the settings
+//! that act by themselves (screen shake, colour filter). A child module of
+//! `game` so it can reach the game's fields; `game.rs` only calls in at a
+//! few points (redraw, keys, mouse, focus).
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::time::Instant;
+
+use winit::keyboard::KeyCode;
+
+use super::Game;
+use crate::input::{btn, Input};
+use crate::modern::{Action, LOOKS, LOOK_VALUES};
+use sor_render::access::{self, Mat4};
+
+/// Game units a second the free camera moves at (Shift: 4x).
+const MOVE_SPEED: f32 = 260.0;
+/// Radians per mouse count.
+const LOOK_PER_COUNT: f32 = 0.0022;
+/// Radians a second at full stick.
+const STICK_TURN: f32 = 1.8;
+/// How far the free camera may go from where the game put it.
+const MAX_DIST: f32 = 4000.0;
+
+pub(super) struct State {
+    pub shake: sor_machine::comfort::Handle,
+    /// The window has the keyboard.
+    pub focused: bool,
+    pub photo: Option<Photo>,
+    /// Keys held (photo mode's movement).
+    held: HashSet<KeyCode>,
+    /// Folder screenshots and photos go to.
+    shots: PathBuf,
+    /// Background mute last pushed to the mixer.
+    muted: bool,
+    pics_tx: Sender<Option<gpu::Texture>>,
+    pics: Receiver<Option<gpu::Texture>>,
+    /// A photo-mode picture is being drawn.
+    drawing: bool,
+    last: Option<Instant>,
+}
+
+pub(super) struct Photo {
+    /// The game's camera (eye, forward, right, world up) once known.
+    base: Option<access::FreeCamera>,
+    /// Offset of the eye from the game's, in the world.
+    pos: [f32; 3],
+    yaw: f32,
+    pitch: f32,
+    look: usize,
+    hud_hidden: bool,
+    /// Mouse counts since the last frame.
+    mouse: (f64, f64),
+    speed: f32,
+    /// The free camera works (the frame could be redrawn).
+    free: Option<bool>,
+    /// Pad buttons last frame (for presses).
+    pad_prev: u16,
+    /// Frames since the photo mode opened.
+    frames: u32,
+    /// Take the picture once this frame is shown.
+    shoot: bool,
+}
+
+impl State {
+    pub fn new(
+        machine: Option<&mut sor_machine::Machine>,
+        display: &crate::display::Display,
+    ) -> State {
+        let shake = sor_machine::comfort::Handle::default();
+        display.modern.apply(&shake);
+        if let Some(m) = machine {
+            sor_machine::comfort::install(m, shake.clone());
+        }
+        let (pics_tx, pics) = channel();
+        State {
+            shake,
+            focused: true,
+            photo: None,
+            held: HashSet::new(),
+            shots: crate::display::game_folder().join("screenshots"),
+            muted: false,
+            pics_tx,
+            pics,
+            drawing: false,
+            last: None,
+        }
+    }
+}
+
+fn add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+fn scale(a: [f32; 3], k: f32) -> [f32; 3] {
+    [a[0] * k, a[1] * k, a[2] * k]
+}
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+impl Photo {
+    fn new(look: usize, hud_hidden: bool) -> Photo {
+        Photo {
+            base: None,
+            pos: [0.0; 3],
+            yaw: 0.0,
+            pitch: 0.0,
+            look,
+            hud_hidden,
+            mouse: (0.0, 0.0),
+            speed: 1.0,
+            free: None,
+            pad_prev: 0,
+            frames: 0,
+            shoot: false,
+        }
+    }
+
+    fn inverse_move(&self) -> Mat4 {
+        match &self.base {
+            Some(b) => b.inverse_move(self.pos, self.yaw, self.pitch),
+            None => identity(),
+        }
+    }
+}
+
+pub(crate) fn identity() -> Mat4 {
+    [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+}
+
+impl Game {
+    /// Called first in every redraw: pushes the extras' settings, runs a
+    /// pressed menu button and photo mode. True: the game holds still
+    /// this frame (photo mode, or paused in the background).
+    pub(super) fn modern_frame(&mut self, now: Instant) -> bool {
+        let dt = self
+            .modern
+            .last
+            .map_or(0.0, |t| (now - t).as_secs_f32())
+            .min(0.1);
+        self.modern.last = Some(now);
+        self.display.modern.apply(&self.modern.shake);
+        if let Some(a) = self.display.modern.take_action() {
+            self.modern_action(a);
+        }
+        let bg = !self.modern.focused;
+        let mute = (bg && self.display.modern.background >= 1) || self.modern.photo.is_some();
+        if mute != self.modern.muted {
+            self.modern.muted = mute;
+            sor_audio::mix::set_background_mute(mute);
+        }
+        if self.modern.photo.is_some() {
+            self.photo_frame(dt);
+            return true;
+        }
+        bg && self.display.modern.background == 2
+            && self.boot.state == sor_machine::RunState::Running
+    }
+
+    fn modern_action(&mut self, a: Action) {
+        match a {
+            Action::Photo => {
+                if self.settings.open {
+                    let fx = self.settings.close_now();
+                    self.apply_settings(fx);
+                }
+                self.photo_open();
+            }
+            Action::OpenShots => {
+                let _ = std::fs::create_dir_all(&self.modern.shots);
+                let _ = crate::settings_menu::open_folder(&self.modern.shots);
+            }
+            Action::Stats | Action::Chapter(_) | Action::Benchmark => {
+                self.say("Coming in the next update")
+            }
+        }
+    }
+
+    /// Focus gained or lost.
+    pub(super) fn modern_focus(&mut self, focused: bool) {
+        self.modern.focused = focused;
+        if !focused {
+            self.modern.held.clear();
+        }
+    }
+
+    /// Mouse motion; true when photo mode took it.
+    pub(super) fn modern_mouse(&mut self, dx: f64, dy: f64) -> bool {
+        match self.modern.photo.as_mut() {
+            Some(p) => {
+                p.mouse.0 += dx;
+                p.mouse.1 += dy;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// A key; true when the extras took it.
+    pub(super) fn modern_key(&mut self, code: KeyCode, pressed: bool, repeat: bool) -> bool {
+        if self.modern.photo.is_some() {
+            if pressed {
+                self.modern.held.insert(code);
+            } else {
+                self.modern.held.remove(&code);
+            }
+            if !pressed || repeat {
+                return true;
+            }
+            let p = self.modern.photo.as_mut().expect("photo");
+            match code {
+                KeyCode::Escape | KeyCode::KeyP => self.photo_close(),
+                KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::PrintScreen | KeyCode::Space => {
+                    p.shoot = true
+                }
+                KeyCode::KeyH => {
+                    p.hud_hidden = !p.hud_hidden;
+                    access::set_hide_hud(p.hud_hidden);
+                }
+                KeyCode::KeyR => {
+                    p.pos = [0.0; 3];
+                    p.yaw = 0.0;
+                    p.pitch = 0.0;
+                }
+                KeyCode::Digit1
+                | KeyCode::Digit2
+                | KeyCode::Digit3
+                | KeyCode::Digit4
+                | KeyCode::Digit5 => {
+                    let i = match code {
+                        KeyCode::Digit1 => 0,
+                        KeyCode::Digit2 => 1,
+                        KeyCode::Digit3 => 2,
+                        KeyCode::Digit4 => 3,
+                        _ => 4,
+                    };
+                    p.look = i;
+                    access::set_photo_look(LOOK_VALUES[i]);
+                    let name = LOOKS[i];
+                    self.say(format!("Look: {name}"));
+                }
+                _ => {}
+            }
+            return true;
+        }
+        if !pressed || repeat {
+            return false;
+        }
+        match code {
+            KeyCode::PrintScreen if self.display.modern.screenshot_key => {
+                self.screenshot("screenshot");
+                true
+            }
+            KeyCode::KeyP
+                if !self.controls.is_bound(Input::Key(KeyCode::KeyP))
+                    && !self.menus.active(self.ticks) =>
+            {
+                self.photo_open();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn photo_open(&mut self) {
+        if self.boot.state != sor_machine::RunState::Running || self.gpu.is_none() {
+            return;
+        }
+        let m = &self.display.modern;
+        let p = Photo::new(m.photo_look as usize, m.photo_hud_hidden);
+        access::clear_camera();
+        access::set_photo_camera(Some(identity()));
+        access::set_photo_look(LOOK_VALUES[p.look.min(4)]);
+        access::set_hide_hud(p.hud_hidden);
+        self.modern.photo = Some(p);
+        self.modern.held.clear();
+        self.set_capture(true);
+        self.say("Photo mode: mouse / right stick look, WASD / left stick move, Q E up down, Shift fast, 1-5 looks, H HUD, Enter photo, Esc back");
+    }
+
+    fn photo_close(&mut self) {
+        self.modern.photo = None;
+        access::set_photo_camera(None);
+        access::clear_camera();
+        access::set_hide_hud(false);
+        access::set_photo_look(LOOK_VALUES[0]);
+        self.modern.held.clear();
+        self.hold_pad = true;
+        // Draw the game's own camera again.
+        self.photo_redraw();
+    }
+
+    /// Asks the render thread for the frozen frame again, drawn from the
+    /// photo camera.
+    fn photo_redraw(&mut self) {
+        let Some(gpu) = self.gpu.as_mut() else { return };
+        if self.modern.drawing || gpu.rt.pending() > 0 {
+            return;
+        }
+        let tx = self.modern.pics_tx.clone();
+        self.modern.drawing = true;
+        gpu.rt.run(move |r| {
+            let _ = tx.send(r.replay(1.0));
+        });
+    }
+
+    fn photo_frame(&mut self, dt: f32) {
+        // Pictures drawn.
+        while let Ok(p) = self.modern.pics.try_recv() {
+            self.modern.drawing = false;
+            let ok = p.is_some();
+            if let Some(t) = p {
+                self.picture = Some(t);
+            }
+            let mut warn = false;
+            let shoot = match self.modern.photo.as_mut() {
+                Some(ph) => {
+                    if ph.free.is_none() {
+                        ph.free = Some(ok);
+                        warn = !ok;
+                    }
+                    std::mem::take(&mut ph.shoot)
+                }
+                None => false,
+            };
+            if warn {
+                self.say("This scene cannot be redrawn: the picture stays as the game drew it (a free camera needs F1 > Display > 3D renderer: PC)");
+            }
+            if shoot {
+                self.screenshot("photo");
+            }
+        }
+        let Some(p) = self.modern.photo.as_mut() else {
+            return;
+        };
+        p.frames += 1;
+        if p.base.is_none() {
+            p.base = access::frozen_camera().and_then(|w| access::FreeCamera::from_screen(&w));
+        }
+        // Controller.
+        self.gamepads.poll();
+        let pad = self.gamepads.state().unwrap_or_default();
+        let pressed = pad.buttons & !p.pad_prev;
+        p.pad_prev = pad.buttons;
+        let held = &self.modern.held;
+        let k = |c: KeyCode| held.contains(&c) as i32 as f32;
+        let fast = if held.contains(&KeyCode::ShiftLeft)
+            || held.contains(&KeyCode::ShiftRight)
+            || pad.buttons & btn::R1 != 0
+        {
+            4.0
+        } else {
+            1.0
+        };
+        let slow = if held.contains(&KeyCode::ControlLeft) || pad.buttons & btn::L1 != 0 {
+            0.25
+        } else {
+            1.0
+        };
+        // Look.
+        let (mx, my) = std::mem::take(&mut p.mouse);
+        p.yaw -= mx as f32 * LOOK_PER_COUNT + pad.right.0 * STICK_TURN * dt;
+        p.pitch -= my as f32 * LOOK_PER_COUNT + pad.right.1 * STICK_TURN * dt;
+        p.pitch = p.pitch.clamp(-1.45, 1.45);
+        // Move, in the camera's frame.
+        if let Some(b) = p.base {
+            let (fwd, rgt) = b.axes(p.yaw, p.pitch);
+            let up = b.up;
+            let along = k(KeyCode::KeyW) - k(KeyCode::KeyS) - pad.left.1;
+            let side = k(KeyCode::KeyD) - k(KeyCode::KeyA) + pad.left.0;
+            let rise = k(KeyCode::KeyE) - k(KeyCode::KeyQ)
+                + (pad.buttons & btn::R2 != 0) as i32 as f32
+                - (pad.buttons & btn::L2 != 0) as i32 as f32;
+            let v = MOVE_SPEED * fast * slow * p.speed * dt;
+            let d = add(
+                add(scale(fwd, along * v), scale(rgt, side * v)),
+                scale(up, rise * v),
+            );
+            let n = add(p.pos, d);
+            if dot(n, n).sqrt() <= MAX_DIST {
+                p.pos = n;
+            }
+        }
+        if pressed & btn::CROSS != 0 {
+            p.shoot = true;
+        }
+        if pressed & btn::TRIANGLE != 0 {
+            p.hud_hidden = !p.hud_hidden;
+            access::set_hide_hud(p.hud_hidden);
+        }
+        if pressed & btn::SQUARE != 0 {
+            p.look = (p.look + 1) % LOOKS.len();
+            access::set_photo_look(LOOK_VALUES[p.look]);
+        }
+        let close = pressed & (btn::CIRCLE | btn::START) != 0;
+        access::set_photo_camera(Some(p.inverse_move()));
+        if close {
+            self.photo_close();
+            return;
+        }
+        self.photo_redraw();
+    }
+
+    /// Saves the shown picture as `<kind>-<time>.png` in the screenshots
+    /// folder (on the render thread's answer; quick).
+    pub(super) fn screenshot(&mut self, kind: &str) {
+        let (Some(gpu), Some(tex)) = (self.gpu.as_mut(), self.picture.clone()) else {
+            return;
+        };
+        let Some((w, h, px)) = gpu.rt.call(move |r| r.read_rgba(&tex)) else {
+            self.say("No picture to save yet");
+            return;
+        };
+        let dir = self.modern.shots.clone();
+        let _ = std::fs::create_dir_all(&dir);
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let mut name = format!("{kind}-{secs}.png");
+        let mut n = 2;
+        while dir.join(&name).exists() {
+            name = format!("{kind}-{secs}-{n}.png");
+            n += 1;
+        }
+        let path = dir.join(&name);
+        match crate::bugreport::write_png(&path, w, h, &px) {
+            Ok(()) => self.say(format!("Saved screenshots\\{name}")),
+            Err(e) => self.say(format!("Could not save the picture: {e}")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tx(m: &Mat4, v: [f32; 3]) -> [f32; 3] {
+        let r: [f32; 4] =
+            std::array::from_fn(|i| m[0][i] * v[0] + m[1][i] * v[1] + m[2][i] * v[2] + m[3][i]);
+        [r[0] / r[3], r[1] / r[3], r[2] / r[3]]
+    }
+
+    fn cam() -> access::FreeCamera {
+        access::FreeCamera {
+            eye: [1.0, 2.0, 3.0],
+            forward: [0.0, 0.0, 1.0],
+            right: [1.0, 0.0, 0.0],
+            up: [0.0, -1.0, 0.0],
+        }
+    }
+
+    #[test]
+    fn no_move_is_identity() {
+        let m = cam().inverse_move([0.0; 3], 0.0, 0.0);
+        let v = tx(&m, [5.0, 6.0, 7.0]);
+        assert!(
+            (v[0] - 5.0).abs() < 1e-4 && (v[1] - 6.0).abs() < 1e-4 && (v[2] - 7.0).abs() < 1e-4
+        );
+    }
+
+    #[test]
+    fn moved_eye_lands_on_the_old_eye() {
+        let c = cam();
+        let m = c.inverse_move([10.0, 0.0, 5.0], 0.7, 0.2);
+        let e = tx(&m, [11.0, 2.0, 8.0]);
+        assert!(
+            (e[0] - 1.0).abs() < 1e-4 && (e[1] - 2.0).abs() < 1e-4 && (e[2] - 3.0).abs() < 1e-4,
+            "{e:?}"
+        );
+    }
+
+    #[test]
+    fn axes_pick_the_up_side() {
+        let ws: Mat4 = [
+            [100.0, 0.0, 0.0, 0.0],
+            [0.0, 100.0, 0.0, 0.0],
+            [320.0, 240.0, 1.0, 1.0],
+            [3200.0, 2400.0, 10.0, 10.0],
+        ];
+        let c = access::FreeCamera::from_screen(&ws).unwrap();
+        assert_eq!(c.up, [0.0, -1.0, 0.0]);
+        assert!((c.forward[2] - 1.0).abs() < 1e-5 && (c.right[0] - 1.0).abs() < 1e-5);
+    }
+}

@@ -525,6 +525,8 @@ impl Renderer {
             }
             other => other,
         };
+        // Photo mode's free camera (`access`): every 3D item moved the same.
+        let item = crate::access::photo_move(item);
         self.replay.cam_move = first_move;
         if let Some(be) = self.scene.backend.as_mut() {
             for (part, joints, ws) in motion {

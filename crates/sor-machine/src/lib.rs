@@ -20,6 +20,7 @@
 #![forbid(unsafe_code)]
 
 pub mod blood_limit;
+pub mod comfort;
 pub mod ctors;
 pub mod delta;
 pub mod debug;

@@ -43,6 +43,7 @@ mod post_glow;
 mod native_scene;
 mod native_rt;
 pub use native_rt::{RT_LEVELS, RT_STYLES};
+pub mod access;
 mod native_ui;
 mod ui_layer;
 mod taa;
@@ -467,6 +468,9 @@ struct PresentUniforms {
     /// Per circuit: 1 when its picture is already linear (tone mapped
     /// for HDR).
     lin: [f32; 4],
+    /// Colour filter / hide HUD and photo look (`access`).
+    filt: [f32; 4],
+    look: [f32; 4],
 }
 
 /// Fixed-function half of a GS blend.
@@ -3662,6 +3666,7 @@ impl Renderer {
             }
         };
         pu.out = self.present_hdr_uniforms();
+        (pu.filt, pu.look) = access::present_fields();
         if tone_view.is_some() && pu.out[0] > 0.0 {
             for i in 0..2 {
                 let c = circ[if en[i] { i } else { main }];

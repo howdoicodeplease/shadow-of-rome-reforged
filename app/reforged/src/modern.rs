@@ -1,0 +1,451 @@
+//! Modern PC extras (F1 > Extras), kept in `extras.ini` beside
+//! `display.ini`: comfort and accessibility (screen shake, colour
+//! filters, what happens when the window is in the background), photo
+//! mode, screenshots, achievements, benchmark, chapter select and HUD
+//! size.
+//!
+//! Every row defaults to the original game: shake 100%, no filter, the
+//! game keeps running in the background (as before), HUD 100%.
+//! The settings menu shows [`ROWS`] in order; actions (open photo mode,
+//! run the benchmark...) are handed to the game through
+//! [`Modern::take_action`].
+
+use std::path::{Path, PathBuf};
+
+/// What a row holds.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Kind {
+    Header,
+    Choice(&'static [&'static str]),
+    Toggle,
+    /// Percent slider, `min`..`max` (0..1 = 0-100%), in `step`s.
+    Percent {
+        min: f32,
+        max: f32,
+        step: f32,
+    },
+    /// A button: Enter / click runs it.
+    Action(&'static str),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Id {
+    HComfort,
+    Shake,
+    Filter,
+    FilterStrength,
+    Background,
+    HudScale,
+    HPhoto,
+    PhotoOpen,
+    PhotoHud,
+    PhotoLook,
+    Screenshots,
+    OpenShots,
+    HAchievements,
+    Popups,
+    ShowStats,
+    HChapters,
+    Chapter,
+    ChapterGo,
+    HBenchmark,
+    BenchRun,
+    BenchLast,
+}
+
+/// Something the game does for a row's button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    Photo,
+    OpenShots,
+    Stats,
+    Chapter(usize),
+    Benchmark,
+}
+
+pub struct Row {
+    pub id: Id,
+    pub label: &'static str,
+    pub help: &'static str,
+    pub kind: Kind,
+}
+
+pub const FILTERS: &[&str] = &[
+    "Off",
+    "Red-weak (protanopia)",
+    "Green-weak (deuteranopia)",
+    "Blue-weak (tritanopia)",
+    "Greyscale",
+];
+pub const BACKGROUND: &[&str] = &["Keep playing", "Mute", "Pause and mute"];
+pub const LOOKS: &[&str] = &["Natural", "Vivid", "Noir", "Faded", "Warm"];
+const POPUPS: &[&str] = &["Off", "On"];
+
+/// Photo looks: saturation, contrast, brightness, vignette.
+pub const LOOK_VALUES: [[f32; 4]; 5] = [
+    [1.0, 1.0, 0.0, 0.0],
+    [1.35, 1.12, 0.0, 0.25],
+    [0.0, 1.3, 0.0, 0.5],
+    [0.6, 0.85, 0.04, 0.2],
+    [1.1, 1.05, 0.02, 0.3],
+];
+
+pub const ROWS: &[Row] = &[
+    Row { id: Id::HComfort, label: "Comfort and accessibility", help: "", kind: Kind::Header },
+    Row { id: Id::Shake, label: "Screen shake", help: "How much the picture shakes on big hits, falls and gates. 100% is the original game; 0% turns the shake off. Only the picture moves less: the game plays the same.", kind: Kind::Percent { min: 0.0, max: 1.0, step: 0.05 } },
+    Row { id: Id::Filter, label: "Colour filter", help: "Shifts colours so they are easier to tell apart with colour blindness (red-weak, green-weak or blue-weak), HUD included. Off is the original picture.", kind: Kind::Choice(FILTERS) },
+    Row { id: Id::FilterStrength, label: "Colour filter strength", help: "How strongly the colour filter shifts colours.", kind: Kind::Percent { min: 0.1, max: 1.0, step: 0.05 } },
+    Row { id: Id::Background, label: "When the game is in the background", help: "What happens when you switch to another window: keep playing (the original behaviour), mute the sound, or pause the game and mute it until you come back.", kind: Kind::Choice(BACKGROUND) },
+    Row { id: Id::HudScale, label: "HUD size", help: "Makes the health bars, crowd meter and other HUD pieces smaller or bigger around their corners. 100% is the original size. Needs the native HUD (F1 > Display > HUD renderer).", kind: Kind::Percent { min: 0.6, max: 1.5, step: 0.05 } },
+    Row { id: Id::HPhoto, label: "Photo mode", help: "", kind: Kind::Header },
+    Row { id: Id::PhotoOpen, label: "Open photo mode (P)", help: "Freezes the game and lets you fly the camera around to take pictures. Mouse or right stick: look; WASD / left stick: move; Q / E or triggers: down / up; Shift: faster; 1-5: looks; H: HUD; Enter, Print Screen or Cross / A: take the picture; Esc, P or Circle / B: back to the game. A free camera needs the PC 3D renderer; otherwise the picture is frozen as the game drew it.", kind: Kind::Action("Open") },
+    Row { id: Id::PhotoHud, label: "Hide the HUD in photo mode", help: "Leaves the health bars and other HUD out of photos (when the HUD has its own layer: native HUD on).", kind: Kind::Toggle },
+    Row { id: Id::PhotoLook, label: "Photo look", help: "The colour look photo mode starts with (1-5 in photo mode change it).", kind: Kind::Choice(LOOKS) },
+    Row { id: Id::Screenshots, label: "Print Screen saves a screenshot", help: "Print Screen saves the picture as a PNG in the screenshots folder beside the game, at any time.", kind: Kind::Toggle },
+    Row { id: Id::OpenShots, label: "Screenshots folder", help: "Opens the folder screenshots and photos go to.", kind: Kind::Action("Open") },
+    Row { id: Id::HAchievements, label: "Achievements and stats", help: "", kind: Kind::Header },
+    Row { id: Id::Popups, label: "Achievement pop-ups", help: "A short note in the corner when you earn an achievement. Achievements and stats are kept on this PC (achievements.ini beside the game) and never change the game.", kind: Kind::Choice(POPUPS) },
+    Row { id: Id::ShowStats, label: "Achievements and lifetime stats", help: "Shows what you have earned and your totals.", kind: Kind::Action("Show") },
+    Row { id: Id::HChapters, label: "Chapter select", help: "", kind: Kind::Header },
+    Row { id: Id::Chapter, label: "Chapter", help: "Any chapter you have reached in one of your saves. Starting one begins a new run at that chapter's start with your current difficulty; your saves are not touched until you save.", kind: Kind::Choice(&[]) },
+    Row { id: Id::ChapterGo, label: "Play this chapter", help: "Starts the chosen chapter from the title screen.", kind: Kind::Action("Start") },
+    Row { id: Id::HBenchmark, label: "Benchmark", help: "", kind: Kind::Header },
+    Row { id: Id::BenchRun, label: "Run the benchmark", help: "Plays the same fight for 30 seconds from your quick save (F5) with recorded input and reports the average frame rate and the 1% lows, to compare settings. The game goes back to where it was afterwards.", kind: Kind::Action("Run") },
+    Row { id: Id::BenchLast, label: "Last result", help: "The latest benchmark result (all results are in benchmarks.txt beside the game).", kind: Kind::Choice(&[]) },
+];
+
+/// Rows still being built (left out of the menu until they work).
+const PENDING: &[Id] = &[Id::HudScale, Id::HAchievements, Id::Popups, Id::ShowStats, Id::HChapters, Id::Chapter, Id::ChapterGo, Id::HBenchmark, Id::BenchRun, Id::BenchLast];
+
+/// Whether the menu shows the row.
+pub fn shown(id: Id) -> bool {
+    !PENDING.contains(&id)
+}
+
+pub fn row(id: Id) -> &'static Row {
+    ROWS.iter().find(|r| r.id == id).expect("row")
+}
+
+/// The extras settings.
+#[derive(Debug, Clone)]
+pub struct Modern {
+    /// Screen shake, percent (100 = original).
+    pub shake: u32,
+    /// Colour filter (index into [`FILTERS`]) and strength 0..1.
+    pub filter: u8,
+    pub filter_strength: f32,
+    /// Background: 0 keep playing, 1 mute, 2 pause and mute.
+    pub background: u8,
+    /// HUD size, 1.0 = original.
+    pub hud_scale: f32,
+    pub photo_hud_hidden: bool,
+    pub photo_look: u8,
+    pub screenshot_key: bool,
+    pub popups: bool,
+    /// Chapter picked in the menu (index into `chapters`).
+    pub chapter: usize,
+    /// Chapters reached in the saves (filled by the game), with names.
+    pub chapters: Vec<(u8, String)>,
+    /// Latest benchmark line.
+    pub bench_last: String,
+    action: Option<Action>,
+    path: PathBuf,
+}
+
+impl Default for Modern {
+    fn default() -> Self {
+        Modern {
+            shake: 100,
+            filter: 0,
+            filter_strength: 1.0,
+            background: 0,
+            hud_scale: 1.0,
+            photo_hud_hidden: true,
+            photo_look: 0,
+            screenshot_key: true,
+            popups: true,
+            chapter: 0,
+            chapters: Vec::new(),
+            bench_last: String::new(),
+            action: None,
+            path: PathBuf::new(),
+        }
+    }
+}
+
+impl Modern {
+    /// Reads `extras.ini` in `dir` (defaults when there is none).
+    pub fn load(dir: &Path) -> Modern {
+        let path = dir.join("extras.ini");
+        let mut m = std::fs::read_to_string(&path)
+            .map(|t| Modern::parse(&t))
+            .unwrap_or_default();
+        m.path = path;
+        m
+    }
+
+    pub fn parse(text: &str) -> Modern {
+        let mut m = Modern::default();
+        let on = |v: &str| {
+            !matches!(
+                v.to_ascii_lowercase().as_str(),
+                "off" | "false" | "0" | "no"
+            )
+        };
+        let pct = |v: &str| {
+            v.trim_end_matches('%')
+                .trim()
+                .parse::<f32>()
+                .ok()
+                .map(|p| p / 100.0)
+        };
+        for line in text.lines() {
+            let line = line.split('#').next().unwrap_or("").trim();
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            let (k, v) = (k.trim(), v.trim());
+            match k {
+                "screen_shake" => {
+                    m.shake = pct(v).map_or(100, |p| (p * 100.0).round().clamp(0.0, 100.0) as u32)
+                }
+                "colour_filter" => {
+                    m.filter = sor_render::access::COLOUR_FILTERS
+                        .iter()
+                        .position(|&n| n == v.to_ascii_lowercase())
+                        .unwrap_or(0) as u8;
+                }
+                "colour_filter_strength" => {
+                    m.filter_strength = pct(v).unwrap_or(1.0).clamp(0.1, 1.0)
+                }
+                "background" => {
+                    m.background = match v.to_ascii_lowercase().as_str() {
+                        "mute" => 1,
+                        "pause" => 2,
+                        _ => 0,
+                    }
+                }
+                "hud_size" => m.hud_scale = pct(v).unwrap_or(1.0).clamp(0.6, 1.5),
+                "photo_hide_hud" => m.photo_hud_hidden = on(v),
+                "photo_look" => {
+                    m.photo_look = LOOKS
+                        .iter()
+                        .position(|l| l.eq_ignore_ascii_case(v))
+                        .unwrap_or(0) as u8
+                }
+                "print_screen" => m.screenshot_key = on(v),
+                "achievement_popups" => m.popups = on(v),
+                _ => {}
+            }
+        }
+        m
+    }
+
+    pub fn to_ini(&self) -> String {
+        let oo = |b: bool| if b { "on" } else { "off" };
+        format!(
+            "# Shadow of Rome Reforged extras (F1 > Extras). Delete this file for the original game.\n\
+             # screen shake in percent: 100 = original, 0 = none\n\
+             screen_shake = {}\n\
+             # colour filter: off, protanopia, deuteranopia, tritanopia, greyscale\n\
+             colour_filter = {}\n\
+             colour_filter_strength = {:.0}\n\
+             # in the background: keep (original), mute, pause\n\
+             background = {}\n\
+             # HUD size in percent (100 = original)\n\
+             hud_size = {:.0}\n\
+             photo_hide_hud = {}\n\
+             photo_look = {}\n\
+             # Print Screen saves a PNG in screenshots\\\n\
+             print_screen = {}\n\
+             achievement_popups = {}\n",
+            self.shake,
+            sor_render::access::COLOUR_FILTERS[self.filter as usize % sor_render::access::COLOUR_FILTERS.len()],
+            self.filter_strength * 100.0,
+            ["keep", "mute", "pause"][self.background.min(2) as usize],
+            self.hud_scale * 100.0,
+            oo(self.photo_hud_hidden),
+            LOOKS[self.photo_look.min(4) as usize].to_ascii_lowercase(),
+            oo(self.screenshot_key),
+            oo(self.popups),
+        )
+    }
+
+    pub fn save(&self) {
+        if self.path.as_os_str().is_empty() {
+            return;
+        }
+        if let Err(e) = std::fs::write(&self.path, self.to_ini()) {
+            eprintln!("reforged: {}: {e}", self.path.display());
+        }
+    }
+
+    /// The button pressed in the menu, once.
+    pub fn take_action(&mut self) -> Option<Action> {
+        self.action.take()
+    }
+
+    /// The row's value: a choice's index, 0 / 1 for a toggle, the number
+    /// for a slider.
+    pub fn get(&self, id: Id) -> f32 {
+        let b = |x: bool| x as u8 as f32;
+        match id {
+            Id::Shake => self.shake as f32 / 100.0,
+            Id::Filter => self.filter as f32,
+            Id::FilterStrength => self.filter_strength,
+            Id::Background => self.background as f32,
+            Id::HudScale => self.hud_scale,
+            Id::PhotoHud => b(self.photo_hud_hidden),
+            Id::PhotoLook => self.photo_look as f32,
+            Id::Screenshots => b(self.screenshot_key),
+            Id::Popups => b(self.popups),
+            Id::Chapter => self.chapter as f32,
+            _ => 0.0,
+        }
+    }
+
+    /// Steps a row: `dir` -1 / 1 for choices and sliders, 0 for Enter.
+    pub fn step(&mut self, id: Id, dir: i32) {
+        let cyc = |i: usize, n: usize| -> usize {
+            if n == 0 {
+                return 0;
+            }
+            let d = if dir == 0 { 1 } else { dir };
+            (i as i32 + d).rem_euclid(n as i32) as usize
+        };
+        match row(id).kind {
+            Kind::Header => {}
+            Kind::Action(_) => {
+                if dir == 0 {
+                    self.action = match id {
+                        Id::PhotoOpen => Some(Action::Photo),
+                        Id::OpenShots => Some(Action::OpenShots),
+                        Id::ShowStats => Some(Action::Stats),
+                        Id::ChapterGo if !self.chapters.is_empty() => {
+                            Some(Action::Chapter(self.chapter))
+                        }
+                        Id::BenchRun => Some(Action::Benchmark),
+                        _ => None,
+                    };
+                }
+            }
+            Kind::Toggle => self.set(id, 1.0 - self.get(id)),
+            Kind::Choice(c) => {
+                let n = if id == Id::Chapter {
+                    self.chapters.len()
+                } else {
+                    c.len()
+                };
+                self.set(id, cyc(self.get(id) as usize, n) as f32);
+            }
+            Kind::Percent { min, max, step } => {
+                if dir != 0 {
+                    let v = ((self.get(id) + step * dir as f32) / step).round() * step;
+                    self.set(id, v.clamp(min, max));
+                }
+            }
+        }
+    }
+
+    pub fn set(&mut self, id: Id, v: f32) {
+        let on = v >= 0.5;
+        let i = v.round().max(0.0) as usize;
+        match id {
+            Id::Shake => self.shake = (v * 100.0).round().clamp(0.0, 100.0) as u32,
+            Id::Filter => self.filter = i.min(FILTERS.len() - 1) as u8,
+            Id::FilterStrength => self.filter_strength = v.clamp(0.1, 1.0),
+            Id::Background => self.background = i.min(2) as u8,
+            Id::HudScale => self.hud_scale = v.clamp(0.6, 1.5),
+            Id::PhotoHud => self.photo_hud_hidden = on,
+            Id::PhotoLook => self.photo_look = i.min(LOOKS.len() - 1) as u8,
+            Id::Screenshots => self.screenshot_key = on,
+            Id::Popups => self.popups = on,
+            Id::Chapter => self.chapter = i.min(self.chapters.len().saturating_sub(1)),
+            _ => {}
+        }
+    }
+
+    /// The row's value as shown.
+    pub fn text(&self, id: Id) -> String {
+        match (id, row(id).kind) {
+            (Id::Chapter, _) => match self.chapters.get(self.chapter) {
+                Some((_, n)) => n.clone(),
+                None => "No chapters reached yet".into(),
+            },
+            (Id::BenchLast, _) => {
+                if self.bench_last.is_empty() {
+                    "Not run yet".into()
+                } else {
+                    self.bench_last.clone()
+                }
+            }
+            (Id::Shake, _) if self.shake == 100 => "100% (original)".into(),
+            (Id::Shake, _) if self.shake == 0 => "Off".into(),
+            (_, Kind::Header) => String::new(),
+            (_, Kind::Action(a)) => a.into(),
+            (_, Kind::Toggle) => if self.get(id) >= 0.5 { "On" } else { "Off" }.into(),
+            (_, Kind::Choice(c)) => c.get(self.get(id) as usize).copied().unwrap_or("").into(),
+            (_, Kind::Percent { .. }) => format!("{:.0}%", self.get(id) * 100.0),
+        }
+    }
+
+    /// Rows that do nothing with the current settings (shown dimmed).
+    pub fn greyed(&self, id: Id) -> bool {
+        match id {
+            Id::FilterStrength => self.filter == 0,
+            Id::Chapter | Id::ChapterGo => self.chapters.is_empty(),
+            _ => false,
+        }
+    }
+
+    /// Pushes the settings that act on their own (renderer, shake).
+    pub fn apply(&self, shake: &sor_machine::comfort::Handle) {
+        shake.set(self.shake);
+        sor_render::access::set_colour_filter(self.filter, self.filter_strength);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_are_the_original_game() {
+        let m = Modern::default();
+        assert_eq!(m.shake, 100);
+        assert_eq!(m.filter, 0);
+        assert_eq!(m.background, 0);
+        assert_eq!(m.hud_scale, 1.0);
+    }
+
+    #[test]
+    fn ini_round_trips() {
+        let mut m = Modern::default();
+        m.shake = 35;
+        m.filter = 2;
+        m.filter_strength = 0.6;
+        m.background = 2;
+        m.hud_scale = 0.8;
+        m.photo_look = 3;
+        m.popups = false;
+        let n = Modern::parse(&m.to_ini());
+        assert_eq!(
+            (n.shake, n.filter, n.background, n.photo_look, n.popups),
+            (35, 2, 2, 3, false)
+        );
+        assert!((n.filter_strength - 0.6).abs() < 1e-4 && (n.hud_scale - 0.8).abs() < 1e-4);
+    }
+
+    #[test]
+    fn every_row_has_a_value() {
+        let mut m = Modern::default();
+        for r in ROWS {
+            let _ = m.text(r.id);
+            m.step(r.id, 1);
+            m.step(r.id, -1);
+        }
+        assert!(m.take_action().is_none());
+        m.step(Id::PhotoOpen, 0);
+        assert_eq!(m.take_action(), Some(Action::Photo));
+    }
+}

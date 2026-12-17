@@ -36,6 +36,10 @@ use crate::gamepad::{Gamepads, PadKind};
 use crate::menus::MenuMouse;
 use crate::settings_menu::{Ctx, Effects, SettingsMenu, OPEN_KEY};
 
+/// Photo mode, screenshots, comfort settings (F1 > Extras).
+#[path = "game_modern.rs"]
+mod modern_game;
+
 /// Native mouse look: camera turn per mouse count at sensitivity 1
 /// (0.15 degrees, in the game's 4096-a-turn angle units).
 const YAW_PER_COUNT: f32 = 0.15 * 4096.0 / 360.0;
@@ -147,6 +151,8 @@ struct Game {
     clock: FixedStep,
     last: Instant,
     picture: Option<gpu::Texture>,
+    /// Extras: photo mode, background pause, screen shake (`modern_game`).
+    modern: modern_game::State,
     gpu: Option<Gpu>,
     controls: Controls,
     menus: MenuMouse,
@@ -298,6 +304,7 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         sor_machine::screen_fx::install(m, screen_fx.clone());
         mods.install(m);
     }
+    let modern = modern_game::State::new(boot.machine(), &display);
     // Octavianus missions: the hook does nothing while they are played
     // (the default), so the original game runs unchanged.
     display.apply_octavian();
@@ -336,6 +343,7 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         clock: FixedStep::original(),
         last: Instant::now(),
         picture: None,
+        modern,
         gpu: None,
         prompts_sent: None,
         controls,
@@ -1440,7 +1448,7 @@ impl Game {
                 }
             }
         }
-        let on = self.display.inbetween && !self.settings.open && self.boot.state == RunState::Running;
+        let on = self.display.inbetween && !self.settings.open && self.modern.photo.is_none() && self.boot.state == RunState::Running;
         let tx = gpu.replay_tx.clone();
         if let Some(crate::inbetween::Want::Replay(gen, alpha)) = self.inbetween.want(on, gpu.rt.pending() == 0, now) {
             gpu.rt.run(move |r| {
@@ -1479,7 +1487,11 @@ impl Game {
     fn redraw(&mut self) {
         let now = Instant::now();
         self.pacer.drawn(self.display.fps_cap, now);
-        if self.settings.open {
+        // Extras: photo mode or paused in the background hold the game.
+        let hold = self.modern_frame(now);
+        if hold {
+            self.last = now;
+        } else if self.settings.open {
             // The game waits while the settings menu is open.
             self.last = now;
             self.settings_pad();
@@ -1755,6 +1767,9 @@ impl ApplicationHandler for Game {
                     }
                     return;
                 }
+                if code != OPEN_KEY && !pc_key && self.modern_key(code, pressed, repeat) {
+                    return;
+                }
                 match code {
                     OPEN_KEY if pressed && !repeat => {
                         let embedded = self.menus.options_active(self.ticks) || self.menus.pause_active(self.ticks);
@@ -1896,7 +1911,9 @@ impl ApplicationHandler for Game {
             WindowEvent::Focused(false) => {
                 self.set_capture(false);
                 self.controls.clear();
+                self.modern_focus(false);
             }
+            WindowEvent::Focused(true) => self.modern_focus(true),
             WindowEvent::RedrawRequested => self.redraw(),
             _ => {}
         }
@@ -1904,6 +1921,9 @@ impl ApplicationHandler for Game {
 
     fn device_event(&mut self, _el: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
         if let DeviceEvent::MouseMotion { delta } = event {
+            if self.modern_mouse(delta.0, delta.1) {
+                return;
+            }
             self.controls.mouse_motion(delta.0, delta.1);
         }
     }

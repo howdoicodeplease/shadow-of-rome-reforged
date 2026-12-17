@@ -13,6 +13,12 @@ struct P {
     out: vec4<f32>,
     // Per circuit (x, y): 1 when its picture is already linear light.
     lin: vec4<f32>,
+    // Comfort (`access.rs`): x colour filter (0 off, 1 protanopia,
+    // 2 deuteranopia, 3 tritanopia, 4 greyscale), y its strength, z 1 =
+    // leave the HUD layer out.
+    filt: vec4<f32>,
+    // Photo look: saturation, contrast, brightness, vignette (1 1 0 0 = as is).
+    look: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> p: P;
 @group(0) @binding(1) var t1: texture_2d<f32>;
@@ -50,9 +56,15 @@ fn texel(t: texture_2d<f32>, u: texture_2d<f32>, m: texture_2d<f32>, mc: texture
     let d = vec2<i32>(textureDimensions(t)) - 1;
     let at = clamp(clamp(q, lo, hi), vec2<i32>(0), d);
     let s = textureLoad(t, at, 0);
-    let l = textureLoad(u, min(at, vec2<i32>(textureDimensions(u)) - 1), 0);
-    let fl = textureLoad(m, min(at, vec2<i32>(textureDimensions(m)) - 1), 0);
-    let ce = textureLoad(mc, min(at, vec2<i32>(textureDimensions(mc)) - 1), 0);
+    var l = textureLoad(u, min(at, vec2<i32>(textureDimensions(u)) - 1), 0);
+    var fl = textureLoad(m, min(at, vec2<i32>(textureDimensions(m)) - 1), 0);
+    var ce = textureLoad(mc, min(at, vec2<i32>(textureDimensions(mc)) - 1), 0);
+    if (p.filt.z > 0.5) {
+        // Photo mode: no HUD.
+        l = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+        fl = vec4<f32>(0.0);
+        ce = vec4<f32>(1.0);
+    }
     if (p.out.x > 0.5) {
         // HDR: linear light, paper white = 1 (the HUD layer at paper white).
         var sl = max(s.rgb, vec3<f32>(0.0));
@@ -131,9 +143,53 @@ fn hdr_signal(c: vec3<f32>) -> vec3<f32> {
 
 @fragment
 fn fs(i: VOut) -> @location(0) vec4<f32> {
-    let c = shade(i);
-    if (p.out.x > 0.5) {
+    var c = shade(i);
+    let lin = p.out.x > 0.5;
+    if (p.filt.x > 0.5 || any(p.look != vec4<f32>(1.0, 1.0, 0.0, 0.0))) {
+        c = vec4<f32>(comfort(c.rgb, lin, i.uv), c.a);
+    }
+    if (lin) {
         return vec4<f32>(hdr_signal(c.rgb), 1.0);
+    }
+    return c;
+}
+
+// Colour filter and photo look (`access.rs`), in linear light.
+fn comfort(c0: vec3<f32>, lin: bool, uv: vec2<f32>) -> vec3<f32> {
+    var c = max(c0, vec3<f32>(0.0));
+    if (!lin) {
+        c = pow(min(c, vec3<f32>(1.0)), vec3<f32>(2.2));
+    }
+    // Photo look.
+    let y = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+    c = max(mix(vec3<f32>(y), c, p.look.x), vec3<f32>(0.0));
+    c = max((c - 0.18) * p.look.y + 0.18 + p.look.z, vec3<f32>(0.0));
+    let d = length((uv - 0.5) * vec2<f32>(1.0, 0.75));
+    c = c * (1.0 - p.look.w * smoothstep(0.25, 0.75, d));
+    let mode = i32(p.filt.x + 0.5);
+    if (mode >= 1 && mode <= 3) {
+        // Machado et al. 2009, severity 1 (rows), then the error the
+        // viewer misses moved into channels they still see.
+        var m = mat3x3<f32>(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, 0.0, 1.0));
+        if (mode == 1) {
+            m = mat3x3<f32>(vec3<f32>(0.152286, 0.114503, -0.003882), vec3<f32>(1.052583, 0.786281, -0.048116), vec3<f32>(-0.204868, 0.099216, 1.051998));
+        } else if (mode == 2) {
+            m = mat3x3<f32>(vec3<f32>(0.367322, 0.280085, -0.011820), vec3<f32>(0.860646, 0.672501, 0.042940), vec3<f32>(-0.227968, 0.047413, 0.968881));
+        } else {
+            m = mat3x3<f32>(vec3<f32>(1.255528, -0.078411, 0.004733), vec3<f32>(-0.076749, 0.930809, 0.691367), vec3<f32>(-0.178779, 0.147602, 0.303900));
+        }
+        let e = c - m * c;
+        var shift = vec3<f32>(0.0, 0.7 * e.x + e.y, 0.7 * e.x + e.z);
+        if (mode == 3) {
+            shift = vec3<f32>(e.x + 0.7 * e.z, e.y + 0.7 * e.z, 0.0);
+        }
+        c = max(c + shift * p.filt.y, vec3<f32>(0.0));
+    } else if (mode == 4) {
+        let g = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+        c = mix(c, vec3<f32>(g), p.filt.y);
+    }
+    if (!lin) {
+        c = pow(min(c, vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2));
     }
     return c;
 }

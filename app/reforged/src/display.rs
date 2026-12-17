@@ -480,6 +480,9 @@ pub struct Display {
     pub game_fx: [bool; GAME_FX.len()],
     /// `saves.ini` beside this file: where the saves go, read at start.
     pub saves: SaveChoice,
+    /// `extras.ini` beside this file: comfort, photo mode, achievements
+    /// (`crate::modern`).
+    pub modern: crate::modern::Modern,
     /// `difficulty.ini` beside this file: the PC levels' switch and the
     /// Custom level (see `crate::difficulty`).
     pub difficulty: crate::difficulty::DiffSettings,
@@ -687,6 +690,7 @@ impl Display {
             effect_strength: [1.0; Effect::ALL.len()],
             game_fx: [false; GAME_FX.len()],
             saves: std::fs::read_to_string(dir.join("saves.ini")).map(|t| SaveChoice::parse(&t)).unwrap_or_default(),
+            modern: crate::modern::Modern::load(dir),
             difficulty: crate::difficulty::DiffSettings::load(dir),
             startup: Default::default(),
             path: dir.join("display.ini"),
@@ -1643,6 +1647,7 @@ mod tests {
             effect_strength: [1.0; Effect::ALL.len()],
             game_fx: [false; GAME_FX.len()],
             saves: SaveChoice::default(),
+            modern: crate::modern::Modern::default(),
             difficulty: crate::difficulty::DiffSettings::load(Path::new("no-such-folder")),
             startup: Default::default(),
             path: PathBuf::new(),

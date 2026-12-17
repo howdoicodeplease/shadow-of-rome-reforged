@@ -83,7 +83,9 @@ const INK: Rgba = rgb(0x2a1a0d, 1.0);
 /// A row's bar.
 const BAR: Rgba = rgb(0x7a6652, 0.55);
 
-const TABS: [&str; 5] = ["Display", "Keyboard & Mouse", "Controller", "General", "Audio"];
+const TABS: [&str; 6] = ["Display", "Keyboard & Mouse", "Controller", "General", "Audio", "Extras"];
+/// The Extras tab (`crate::modern`).
+const EXTRAS_TAB: usize = 5;
 /// The Audio tab (`crate::audio`).
 const AUDIO_TAB: usize = 4;
 
@@ -249,6 +251,8 @@ enum Item {
     Healing,
     /// Custom: enemies per fight (`sor_machine::enemies`).
     Enemies,
+    /// A row of the extras (`crate::modern`, `extras.ini`).
+    ExRow(crate::modern::Id),
     /// Audio: the output device (`crate::audio`, `audio.ini`).
     AudioDevice,
     /// Audio: a volume slider (index into `crate::audio::BUSES`).
@@ -314,6 +318,7 @@ fn items(tab: usize) -> Vec<Item> {
             v.push(ResetPad);
             v
         }
+        EXTRAS_TAB => crate::modern::ROWS.iter().filter(|r| crate::modern::shown(r.id)).map(|r| if r.kind == crate::modern::Kind::Header { Header(r.label) } else { ExRow(r.id) }).collect(),
         AUDIO_TAB => {
             let mut v = vec![Header("Output"), AudioDevice, Header("Volume")];
             v.extend((0..crate::audio::BUSES.len()).map(Volume));
@@ -567,6 +572,11 @@ impl SettingsMenu {
         self.first_selectable();
     }
 
+    /// Closes the menu from the game (an Extras button).
+    pub fn close_now(&mut self) -> Effects {
+        self.close()
+    }
+
     fn close(&mut self) -> Effects {
         self.open = false;
         self.listen = None;
@@ -688,6 +698,7 @@ impl SettingsMenu {
         (item == Item::Resolution && ctx.display.mode != Mode::Fullscreen)
             || matches!(item, Item::Strength(i) if ctx.display.effects[i] == EffectMode::Off)
             || matches!(item, Item::PadRow(id) if ctx.pad.greyed(id))
+            || matches!(item, Item::ExRow(id) if ctx.display.modern.greyed(id))
             || (matches!(item, Item::OctCutscenes | Item::OctRecap | Item::OctCoins)
                 && ctx.display.octavian == sor_machine::octavian::Mode::Play)
     }
@@ -1018,6 +1029,12 @@ impl SettingsMenu {
                 let (lo, hi, st) = slider_range(item);
                 set_slider(item, (v + st * step as f32).clamp(lo, hi), c, d);
             }
+            Item::ExRow(id) => {
+                if dir == 0 && !matches!(crate::modern::row(id).kind, crate::modern::Kind::Action(_) | crate::modern::Kind::Toggle | crate::modern::Kind::Choice(_)) {
+                    return fx;
+                }
+                d.modern.step(id, dir);
+            }
             Item::PadRow(id) => {
                 let p = &mut *ctx.pad;
                 let v = p.get(id, c);
@@ -1344,6 +1361,14 @@ impl SettingsMenu {
         let x = (p.0 - self.origin.0) / self.scale;
         let (b0, b1) = slider_bar(self.tab);
         let t = ((x - b0) / (b1 - b0)).clamp(0.0, 1.0);
+        if let Item::ExRow(id) = item {
+            let crate::modern::Kind::Percent { min, max, step } = crate::modern::row(id).kind else { return Effects::default() };
+            let v = (((min + t * (max - min)) / step).round() * step).clamp(min, max);
+            ctx.display.modern.set(id, v);
+            ctx.display.modern.save();
+            self.dirty = true;
+            return Effects::default();
+        }
         if let Item::PadRow(id) = item {
             let PadKind2::Slider { min, max, step, .. } = pad::row(id).kind else { return Effects::default() };
             let v = (((min + t * (max - min)) / step).round() * step).clamp(min, max);
@@ -1762,6 +1787,12 @@ impl SettingsMenu {
                     _ => format!("{:.0}%", v * 100.0),
                 };
                 self.draw_slider(c, hits, li, y, sel, ((v - lo) / (hi - lo)).clamp(0.0, 1.0), &txt, vc);
+            }
+            Item::ExRow(id) if matches!(crate::modern::row(id).kind, crate::modern::Kind::Percent { .. }) => {
+                let crate::modern::Kind::Percent { min, max, .. } = crate::modern::row(id).kind else { return };
+                let v = ctx.display.modern.get(id);
+                let txt = ctx.display.modern.text(id);
+                self.draw_slider(c, hits, li, y, sel, ((v - min) / (max - min)).clamp(0.0, 1.0), &txt, vc);
             }
             Item::PadRow(id) if matches!(pad::row(id).kind, PadKind2::Slider { .. }) => {
                 let PadKind2::Slider { min, max, .. } = pad::row(id).kind else { return };
@@ -2380,6 +2411,7 @@ fn save(item: Item, ctx: &mut Ctx) {
         Item::Header(_) | Item::OpenSaves | Item::ExportAssets | Item::OpenExport => {}
         Item::AudioDevice | Item::Volume(_) | Item::PadSpeaker | Item::SpeakerVolume | Item::Audio3d | Item::SmoothSound => crate::audio::options().save(),
         Item::PadRow(_) => ctx.pad.save(),
+        Item::ExRow(_) => ctx.display.modern.save(),
         Item::SaveFolder | Item::Browse | Item::Backups | Item::MoreSaves => ctx.display.save_saves(),
         Item::ExtraLevels | Item::CustomBase | Item::CustomAi | Item::Enemies => ctx.display.difficulty.save(),
         i if PERCENTS.contains(&i) => ctx.display.difficulty.save(),
@@ -2484,6 +2516,7 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::FxPreset => "Preset".into(),
         Item::Strength(_) => "Strength".into(),
         Item::PadRow(id) => pad::row(id).label.into(),
+        Item::ExRow(id) => crate::modern::row(id).label.into(),
         Item::SaveFolder => "Save location".into(),
         Item::Browse => "Choose a folder".into(),
         Item::Backups => "Backups kept".into(),
@@ -2636,6 +2669,7 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
             n => n.to_string(),
         },
         Item::PadRow(id) => ctx.pad.text(id, c),
+        Item::ExRow(id) => ctx.display.modern.text(id),
         Item::Effect(i) => match d.effect(Effect::ALL[i]) {
             EffectMode::Off => "Off",
             EffectMode::Modern => "Modern (coming)",
@@ -2762,6 +2796,7 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::GameFx(i) => crate::display::GAME_FX[i].help.into(),
         Item::FxPreset => "Sets every effect at once. Clean: all off. Original: as the game drew them. Modern: sharp new versions where there are some.".into(),
         Item::PadRow(id) => pad::row(id).help.into(),
+        Item::ExRow(id) => crate::modern::row(id).help.into(),
         Item::Strength(i) => format!("How strong {} is: 100% is the game's own, 0% none, 200% double.", effect_text(Effect::ALL[i]).0.to_lowercase()),
         Item::SaveFolder => format!("Saves go to {}. From the next start.", ctx.display.saves.resolve().display()),
         Item::Browse => "Pick any folder for your saves, such as a cloud-synced one.".into(),
@@ -2867,7 +2902,7 @@ fn pick_folder(_start: &std::path::Path, _parent: Option<&winit::window::Window>
 }
 
 /// Shows a folder in the system's file manager.
-fn open_folder(dir: &std::path::Path) -> std::io::Result<()> {
+pub(crate) fn open_folder(dir: &std::path::Path) -> std::io::Result<()> {
     let tool = if cfg!(windows) { "explorer" } else { "xdg-open" };
     std::process::Command::new(tool).arg(dir).spawn().map(|_| ())
 }

@@ -166,7 +166,7 @@ impl IopServices for SoundIop {
             mix::speaker_out().push(&pf);
         }
         // Player volumes (host only: the game never sees the mix).
-        let master = mix::gain(mix::Bus::Master);
+        let master = mix::master();
         let frames: Vec<[i16; 2]> = mix
             .iter()
             .map(|f| {

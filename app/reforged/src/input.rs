@@ -469,7 +469,6 @@ impl Controls {
         s
     }
 
-    #[cfg(test)]
     pub fn is_bound(&self, i: Input) -> bool {
         self.binds.contains_key(&i)
     }

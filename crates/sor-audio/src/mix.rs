@@ -46,6 +46,23 @@ pub fn gain(bus: Bus) -> f32 {
     f32::from_bits(GAINS[bus as usize].load(Ordering::Relaxed))
 }
 
+static BACKGROUND_MUTE: AtomicBool = AtomicBool::new(false);
+
+/// Silences everything while the window is in the background or photo
+/// mode is open (`reforged` extras); the game never sees it.
+pub fn set_background_mute(on: bool) {
+    BACKGROUND_MUTE.store(on, Ordering::Relaxed);
+}
+
+/// Master volume with the background mute.
+pub fn master() -> f32 {
+    if BACKGROUND_MUTE.load(Ordering::Relaxed) {
+        0.0
+    } else {
+        gain(Bus::Master)
+    }
+}
+
 /// Scales a sample; exact at 1.0.
 #[inline]
 pub fn scale(x: i32, g: f32) -> i32 {
