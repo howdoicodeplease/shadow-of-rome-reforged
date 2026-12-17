@@ -741,15 +741,26 @@ impl Renderer {
             }
         }
         let mut efx = kept.efx_at.iter();
+        self.gmark(&mut enc, "pc clear");
         for (c, rt) in &kept.items {
+            if self.gprof.is_some() {
+                let l = self.gprof_label(c);
+                self.gmark(&mut enc, l);
+            }
             match c {
                 Command::Native { frame, anchor, ctx } => {
                     self.efx_flush(&mut enc, &mut b, mem);
                     self.draw_native(&mut enc, &mut b, *frame, *anchor, ctx, mem);
                     if *rt {
+                        self.gmark(&mut enc, "3d before rt");
                         self.rt_run(&mut enc, &mut b);
+                        self.gmark(&mut enc, "ray tracing");
+                        self.sky_run(&mut enc, &mut b);
+                        self.gmark(&mut enc, "sky");
                         self.world_fx_run(&mut enc, &mut b);
+                        self.gmark(&mut enc, "world fx");
                         self.atmos_run(&mut enc, &mut b);
+                        self.gmark(&mut enc, "atmosphere");
                     }
                 }
                 // Effect-list draws (flag set): screen-space already,
@@ -770,6 +781,7 @@ impl Renderer {
         self.efx_flush(&mut enc, &mut b, mem);
         self.flush(&mut enc, &mut b);
         self.rhi_flush(&mut enc);
+        self.gmark(&mut enc, "pc items end");
         // A stretching display copy runs again from this picture (the
         // displayed buffer and HUD layers are put back after presenting).
         let mut undo = None;

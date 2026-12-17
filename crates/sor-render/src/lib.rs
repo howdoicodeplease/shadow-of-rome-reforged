@@ -58,6 +58,7 @@ pub use volume::VOLUME_LEVELS;
 pub use taa::{dlss_built, AntiAliasing, UpscaleQuality};
 mod replay;
 mod pc_frame;
+mod gpu_prof;
 pub mod post;
 
 pub use thread::RenderThread;
@@ -820,6 +821,8 @@ pub struct Renderer {
     /// While presenting the PC picture: the shown buffer's key and the
     /// display copy's source/destination scale.
     pc_present_k: Option<(u32, [f32; 2])>,
+    /// GPU time per step (`gpu_prof`, SOR_GPU_PROF=1).
+    gprof: Option<gpu_prof::GpuProf>,
     /// Anti-aliasing (TAA / DLSS; see `taa`).
     taa: taa::Taa,
 }
@@ -1100,6 +1103,7 @@ impl Renderer {
             replay: Default::default(),
             pc: Default::default(),
             pc_present_k: None,
+            gprof: gpu_prof::GpuProf::new(&device, &queue),
             taa: taa::Taa::new(),
             native: std::collections::BTreeMap::new(),
             movie_acc: HashMap::new(),
@@ -1573,7 +1577,12 @@ impl Renderer {
         let census = std::env::var_os("SOR_FRAME_CENSUS").is_some();
         let mut cen: std::collections::BTreeMap<String, u32> = Default::default();
         let mut cen_work = self.work;
+        self.gmark(&mut enc, "execute start");
         for (i, c) in cmds.iter().enumerate() {
+            if i > 0 && self.gprof.is_some() {
+                let l = self.gprof_label(&cmds[i - 1]);
+                self.gmark(&mut enc, l);
+            }
             if census {
                 let k = match c {
                     Command::Draw(d) => {
@@ -1726,10 +1735,16 @@ impl Renderer {
                 Command::Native { frame, anchor, ctx } => {
                     self.draw_native(&mut enc, &mut b, *frame, *anchor, ctx, mem);
                     if rt_points.binary_search(&i).is_ok() {
+                        let l = self.gprof_label(c);
+                        self.gmark(&mut enc, l);
                         self.rt_run(&mut enc, &mut b);
+                        self.gmark(&mut enc, "ray tracing");
                         self.sky_run(&mut enc, &mut b);
+                        self.gmark(&mut enc, "sky");
                         self.world_fx_run(&mut enc, &mut b);
+                        self.gmark(&mut enc, "world fx");
                         self.atmos_run(&mut enc, &mut b);
+                        self.gmark(&mut enc, "atmosphere");
                     }
                 }
                 Command::VSync { .. } => {
@@ -3497,9 +3512,13 @@ impl Renderer {
 
     pub fn present(&mut self, regs: &PrivRegs, mem: &LocalMemory) -> Option<gpu::Texture> {
         let t = std::time::Instant::now();
+        self.gmark_now("before present");
         let swap = self.pc_present_begin(regs);
         let out = self.present_inner(regs, mem);
         self.pc_present_end(swap);
+        self.gmark_now("present");
+        let between = self.replay.alpha.is_some();
+        self.gprof_end(between);
         self.prof[7] += t.elapsed();
         out
     }

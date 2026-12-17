@@ -529,6 +529,7 @@ impl Renderer {
                 r.encode(&dt, &items);
             }
         }
+        self.gmark(enc, "native 3d (rhi)");
     }
 
     /// Before a model/level item's own preparation: the waiting items are
