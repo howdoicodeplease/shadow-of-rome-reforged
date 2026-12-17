@@ -100,7 +100,7 @@ fn leak_names(props: *mut vk::ExtensionProperties, count: u32) -> Vec<&'static C
 }
 
 /// The Vulkan instance extensions DLSS needs (empty if NGX can't say).
-pub fn instance_extensions() -> Vec<&'static CStr> {
+fn sr_instance_extensions() -> Vec<&'static CStr> {
     let d = Discovery::new();
     let info = d.info(ngx::FEATURE_SUPER_SAMPLING);
     let mut count = 0u32;
@@ -116,7 +116,7 @@ pub fn instance_extensions() -> Vec<&'static CStr> {
 /// The Vulkan device extensions DLSS needs on `pd` that it has (rhi-vk
 /// asks while it makes the device: `Options::extra_device_extensions`).
 /// Empty when not supported or not an NVIDIA GPU.
-pub fn device_extensions(instance: &ash::Instance, pd: vk::PhysicalDevice) -> Vec<&'static CStr> {
+fn sr_device_extensions(instance: &ash::Instance, pd: vk::PhysicalDevice) -> Vec<&'static CStr> {
     let d = Discovery::new();
     let info = d.info(ngx::FEATURE_SUPER_SAMPLING);
     let mut count = 0u32;
@@ -374,4 +374,33 @@ impl Drop for Dlss {
             }
         }
     }
+}
+
+/// Adds `more` to `out`, skipping names already there (the strings are
+/// leaked: a handful, once per device creation).
+fn merge(out: &mut Vec<&'static CStr>, more: Vec<std::ffi::CString>) {
+    for e in more {
+        if !out.iter().any(|o| *o == e.as_c_str()) {
+            out.push(Box::leak(e.into_boxed_c_str()));
+        }
+    }
+}
+
+/// Instance extensions NGX needs: DLSS Super Resolution's and Ray
+/// Reconstruction's together (RR errors are ignored: SR still works).
+pub fn instance_extensions() -> Vec<&'static CStr> {
+    let mut out = sr_instance_extensions();
+    merge(&mut out, crate::rr::rr_instance_extensions().unwrap_or_default());
+    out
+}
+
+/// Device extensions NGX needs on `pd`: Super Resolution's and Ray
+/// Reconstruction's, deduplicated. RR's list is left out when the device
+/// lacks any of it (RR then reports itself unavailable).
+pub fn device_extensions(instance: &ash::Instance, pd: vk::PhysicalDevice) -> Vec<&'static CStr> {
+    let mut out = sr_device_extensions(instance, pd);
+    // SAFETY: `pd` is a physical device of `instance` (the caller's
+    // contract, as for the SR query above).
+    merge(&mut out, unsafe { crate::rr::rr_device_extensions(instance, pd) }.unwrap_or_default());
+    out
 }
