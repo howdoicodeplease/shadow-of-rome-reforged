@@ -369,6 +369,28 @@ impl UiLayers {
         self.spare = Some(l);
     }
 
+    /// Which layer each target holds (for [`UiLayers::reassign`]).
+    pub fn assignment(&self) -> Vec<(u32, gpu::Texture, u64)> {
+        self.layers.iter().map(|(&k, l)| (k, l.tex.clone(), l.frame)).collect()
+    }
+
+    /// Gives each target back the layer `saved` says it held (a replayed
+    /// frame moves layers between targets with its display copy; the
+    /// next real frame must find them where the real frame left them).
+    /// A saved layer no longer around is left out.
+    pub fn reassign(&mut self, saved: &[(u32, gpu::Texture, u64)]) {
+        let mut pool: Vec<Layer> = self.layers.drain().map(|(_, l)| l).collect();
+        pool.extend(self.spare.take());
+        for (k, tex, frame) in saved {
+            if let Some(i) = pool.iter().position(|l| &l.tex == tex) {
+                let mut l = pool.swap_remove(i);
+                l.frame = *frame;
+                self.layers.insert(*k, l);
+            }
+        }
+        self.spare = pool.pop();
+    }
+
     /// The layer's view for target `key`, or the one that changes nothing.
     pub fn view(&self, key: u32) -> &gpu::TextureView {
         self.layers.get(&key).filter(|_| !self.hide).map(|l| &l.view).unwrap_or(&self.none)

@@ -283,6 +283,11 @@ impl Renderer {
             return None;
         };
         let displayed = self.ui.displayed.clone();
+        // The HUD layers as the real frame left them: the replay's display
+        // copy moves them between targets (without this the next real
+        // frame's copy found no layer to carry and the HUD vanished).
+        let layers = self.ui.assignment();
+        let stopped = self.ui.stopped;
         self.replay.alpha = Some(alpha.clamp(0.0, 1.0));
         // From the targets as they were before the frame: the frame runs
         // as it did, display copy included (it carries the previous
@@ -320,6 +325,8 @@ impl Renderer {
         self.replay.alpha = None;
         self.replay.skip = None;
         self.ui.displayed = displayed;
+        self.ui.reassign(&layers);
+        self.ui.stopped = stopped;
         self.replay.replays += 1;
         self.replay.kept = Some(kept);
         pic
