@@ -41,6 +41,40 @@ pub(super) struct State {
     /// A photo-mode picture is being drawn.
     drawing: bool,
     last: Option<Instant>,
+    /// Lifetime stats: the hooks' counts and the kept totals.
+    stats: sor_machine::stats::Handle,
+    book: crate::achievements::Book,
+    book_saved: Option<Instant>,
+    pub bench: Option<Bench>,
+}
+
+/// A benchmark run: 30 s of the quick save with no input.
+pub(super) struct Bench {
+    start: Instant,
+    /// Milliseconds between shown frames.
+    frames: Vec<f32>,
+    last: Option<Instant>,
+    /// The game as it was before, put back afterwards.
+    restore: Vec<u8>,
+    ticks0: u64,
+}
+
+/// How long the benchmark runs.
+const BENCH_SECS: f32 = 30.0;
+
+/// Average fps and the 1% low (fps of the slowest 1% of frames) from
+/// frame times in ms.
+pub(crate) fn bench_result(frames: &[f32]) -> Option<(f32, f32)> {
+    if frames.len() < 10 {
+        return None;
+    }
+    let total: f32 = frames.iter().sum();
+    let avg = frames.len() as f32 * 1000.0 / total.max(1e-3);
+    let mut v = frames.to_vec();
+    v.sort_by(|a, b| b.total_cmp(a));
+    let n = (v.len() / 100).max(1);
+    let worst: f32 = v[..n].iter().sum::<f32>() / n as f32;
+    Some((avg, 1000.0 / worst.max(1e-3)))
 }
 
 pub(super) struct Photo {
@@ -71,9 +105,11 @@ impl State {
         display: &crate::display::Display,
     ) -> State {
         let shake = sor_machine::comfort::Handle::default();
+        let stats = sor_machine::stats::Handle::default();
         display.modern.apply(&shake);
         if let Some(m) = machine {
             sor_machine::comfort::install(m, shake.clone());
+            sor_machine::stats::install(m, stats.clone());
         }
         let (pics_tx, pics) = channel();
         State {
@@ -87,6 +123,10 @@ impl State {
             pics,
             drawing: false,
             last: None,
+            stats,
+            book: crate::achievements::Book::load(&std::env::current_dir().unwrap_or_default()),
+            book_saved: None,
+            bench: None,
         }
     }
 }
@@ -151,6 +191,16 @@ impl Game {
         if let Some(a) = self.display.modern.take_action() {
             self.modern_action(a);
         }
+        // First start: once a game menu (the title) is up, the settings
+        // open on the graphics presets.
+        if self.display.modern.first_run && self.ticks > 300 && !self.settings.open && self.menus.active(self.ticks) {
+            self.display.modern.first_run = false;
+            self.display.modern.save();
+            self.open_settings(false, 0);
+            self.settings.first_run();
+        }
+        self.stats_frame(now, dt);
+        self.bench_frame(now);
         let bg = !self.modern.focused;
         let mute = (bg && self.display.modern.background >= 1) || self.modern.photo.is_some();
         if mute != self.modern.muted {
@@ -163,6 +213,110 @@ impl Game {
         }
         bg && self.display.modern.background == 2
             && self.boot.state == sor_machine::RunState::Running
+    }
+
+    /// Takes the hooks' counts into the lifetime totals, adds play time,
+    /// and announces achievements.
+    fn stats_frame(&mut self, now: Instant, dt: f32) {
+        let c = self.modern.stats.take();
+        let running = self.boot.state == sor_machine::RunState::Running && !self.settings.open && self.modern.photo.is_none() && self.modern.focused;
+        let hard = c.missions > 0
+            && self.boot.machine().and_then(|m| sor_machine::difficulty::current(m)).is_some_and(|l| {
+                use sor_machine::difficulty::Level as L;
+                matches!(l, L::Nightmare | L::Insane | L::ShadowOfRome)
+            });
+        let mut got = self.modern.book.add(|t| {
+            t.kills += c.kills;
+            t.birds += c.birds;
+            t.salvos += c.salvos;
+            t.damage_taken += c.damage_taken;
+            t.damage_dealt += c.damage_dealt;
+            t.food += c.food;
+            t.missions += c.missions;
+            t.game_overs += c.game_overs;
+            if hard {
+                t.hard_missions += c.missions;
+            }
+        });
+        if running {
+            got.extend(self.modern.book.play(dt as f64));
+        }
+        for a in got {
+            println!("reforged: achievement earned: {}", a.name);
+            if self.display.modern.popups {
+                self.say(format!("Achievement: {} ({})", a.name, a.what));
+            }
+        }
+        if self.modern.book_saved.is_none_or(|t| (now - t).as_secs() >= 20) {
+            self.modern.book_saved = Some(now);
+            self.modern.book.save();
+        }
+    }
+
+    fn bench_start(&mut self) {
+        let quick = crate::snapshots::quick(&self.snap_dir);
+        if !quick.exists() {
+            self.say("The benchmark plays your quick save: press F5 in a fight first");
+            return;
+        }
+        let restore = match self.snapshot_bytes() {
+            Ok(b) => b,
+            Err(e) => {
+                self.say(format!("Can't start the benchmark right now: {e}"));
+                return;
+            }
+        };
+        if let Err(e) = self.load_snapshot(&quick) {
+            self.say(format!("Could not load the quick save: {e}"));
+            return;
+        }
+        self.modern.bench = Some(Bench { start: Instant::now(), frames: Vec::new(), last: None, restore, ticks0: self.ticks });
+        self.say("Benchmark: 30 seconds, hands off...");
+    }
+
+    fn bench_frame(&mut self, now: Instant) {
+        let Some(b) = self.modern.bench.as_mut() else { return };
+        // No input reaches the game while it runs (the same run each time).
+        self.hold_pad = true;
+        if let Some(l) = b.last {
+            b.frames.push((now - l).as_secs_f32() * 1000.0);
+        }
+        b.last = Some(now);
+        if (now - b.start).as_secs_f32() < BENCH_SECS {
+            return;
+        }
+        let b = self.modern.bench.take().expect("bench");
+        let ticks = self.ticks - b.ticks0;
+        let line = match bench_result(&b.frames) {
+            Some((avg, low)) => format!("{avg:.0} fps average, {low:.0} fps 1% low ({} frames, {ticks} game ticks)", b.frames.len()),
+            None => "too few frames".into(),
+        };
+        let d = &self.display;
+        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |x| x.as_secs());
+        let entry = format!(
+            "{secs}: {line}; preset {}, renderer {}, ray tracing {}, AA {:?}, fps cap {}, vsync {}\n",
+            crate::gfx_preset::label(d),
+            if d.pc_frame { "pc" } else { "original" },
+            d.ray_tracing,
+            d.anti_aliasing,
+            d.fps_cap,
+            d.vsync.name(),
+        );
+        let path = crate::display::game_folder().join("benchmarks.txt");
+        use std::io::Write as _;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            let _ = f.write_all(entry.as_bytes());
+        }
+        println!("reforged: benchmark: {line}");
+        self.display.modern.bench_last = line.clone();
+        // Back to where the game was.
+        let tmp = self.snap_dir.join("benchmark-restore.sorsnap");
+        let back = std::fs::write(&tmp, &b.restore).map_err(|e| e.to_string()).and_then(|_| self.load_snapshot(&tmp));
+        let _ = std::fs::remove_file(&tmp);
+        match back {
+            Ok(()) => self.say(format!("Benchmark: {line}")),
+            Err(e) => self.say(format!("Benchmark: {line} (could not go back: {e})")),
+        }
     }
 
     fn modern_action(&mut self, a: Action) {
@@ -178,9 +332,14 @@ impl Game {
                 let _ = std::fs::create_dir_all(&self.modern.shots);
                 let _ = crate::settings_menu::open_folder(&self.modern.shots);
             }
-            Action::Stats | Action::Chapter(_) | Action::Benchmark => {
-                self.say("Coming in the next update")
+            Action::Benchmark => {
+                if self.settings.open {
+                    let fx = self.settings.close_now();
+                    self.apply_settings(fx);
+                }
+                self.bench_start();
             }
+            Action::Stats | Action::Chapter(_) => self.say("Coming in a later update"),
         }
     }
 
@@ -336,6 +495,11 @@ impl Game {
             }
             if shoot {
                 self.screenshot("photo");
+                for a in self.modern.book.add(|t| t.photos += 1) {
+                    if self.display.modern.popups {
+                        self.say(format!("Achievement: {} ({})", a.name, a.what));
+                    }
+                }
             }
         }
         let Some(p) = self.modern.photo.as_mut() else {
@@ -488,5 +652,17 @@ mod tests {
         let c = access::FreeCamera::from_screen(&ws).unwrap();
         assert_eq!(c.up, [0.0, -1.0, 0.0]);
         assert!((c.forward[2] - 1.0).abs() < 1e-5 && (c.right[0] - 1.0).abs() < 1e-5);
+    }
+}
+
+#[cfg(test)]
+mod bench_tests {
+    #[test]
+    fn average_and_low() {
+        let mut f = vec![10.0f32; 99];
+        f.push(50.0);
+        let (avg, low) = super::bench_result(&f).unwrap();
+        assert!((avg - 100.0 / 1.04).abs() < 0.5, "{avg}");
+        assert!((low - 20.0).abs() < 0.01, "{low}");
     }
 }

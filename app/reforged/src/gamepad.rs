@@ -775,6 +775,10 @@ fn kind_of(vendor: Option<u16>, name: &str) -> PadKind {
         Some(0x054c) => PadKind::PlayStation,
         Some(0x045e) => PadKind::Xbox,
         Some(0x057e) => PadKind::Nintendo,
+        // Valve: the Steam Deck's own controls and Steam Input's virtual
+        // pad both use the A / B / X / Y layout.
+        Some(0x28de) => PadKind::Xbox,
+        _ if n.contains("steam deck") || n.contains("steam virtual") || n.contains("steam controller") => PadKind::Xbox,
         _ if n.contains("dualsense") || n.contains("dualshock") || n.contains("ps4") || n.contains("ps5") => {
             PadKind::PlayStation
         }
@@ -787,6 +791,12 @@ fn kind_of(vendor: Option<u16>, name: &str) -> PadKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn steam_pads_use_abxy() {
+        assert_eq!(kind_of(Some(0x28de), "Steam Deck"), PadKind::Xbox);
+        assert_eq!(kind_of(None, "Steam Virtual Gamepad"), PadKind::Xbox);
+    }
 
     #[test]
     fn dead_zone_rescales() {

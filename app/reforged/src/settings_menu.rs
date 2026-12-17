@@ -118,6 +118,8 @@ enum Item {
     FpsCap,
     /// VSync off / on / fast (`Display::vsync`).
     VSync,
+    /// Every picture setting at once (`crate::gfx_preset`).
+    GfxPreset,
     /// Ray tracing preset (`Display::ray_tracing`).
     RayTracing,
     /// Ray tracing style (`Display::rt_full`).
@@ -256,6 +258,9 @@ enum Item {
     Enemies,
     /// A row of the extras (`crate::modern`, `extras.ini`).
     ExRow(crate::modern::Id),
+    /// A lifetime stat (below `crate::achievements::stat_rows().len()`)
+    /// or an achievement (after them); read only.
+    StatRow(usize),
     /// Audio: the output device (`crate::audio`, `audio.ini`).
     AudioDevice,
     /// Audio: a volume slider (index into `crate::audio::BUSES`).
@@ -280,6 +285,10 @@ fn items(tab: usize) -> Vec<Item> {
             // Upscaled texture set, first in World (its own line, so other rows' edits merge).
             if let Some(i) = v.iter().position(|x| matches!(x, DrawDistance)) {
                 v.insert(i, Textures);
+            }
+            // Graphics preset: its own section before ray tracing.
+            if let Some(i) = v.iter().position(|x| matches!(x, Header("Ray tracing"))) {
+                v.splice(i..i, [Header("Graphics preset"), GfxPreset]);
             }
             // Physical sky, after the fog row.
             if let Some(i) = v.iter().position(|x| matches!(x, Fog)) {
@@ -326,7 +335,16 @@ fn items(tab: usize) -> Vec<Item> {
             v.push(ResetPad);
             v
         }
-        EXTRAS_TAB => crate::modern::ROWS.iter().filter(|r| crate::modern::shown(r.id)).map(|r| if r.kind == crate::modern::Kind::Header { Header(r.label) } else { ExRow(r.id) }).collect(),
+        EXTRAS_TAB => {
+            let mut v: Vec<Item> = crate::modern::ROWS.iter().filter(|r| crate::modern::shown(r.id)).map(|r| if r.kind == crate::modern::Kind::Header { Header(r.label) } else { ExRow(r.id) }).collect();
+            // Stats and achievements after the pop-ups row.
+            if let Some(i) = v.iter().position(|x| matches!(x, ExRow(crate::modern::Id::Popups))) {
+                let n = crate::achievements::stat_rows(&Default::default()).len();
+                let rows = (0..n).map(StatRow).chain(std::iter::once(Header("Achievements"))).chain((0..crate::achievements::ACHIEVEMENTS.len()).map(|k| StatRow(n + k)));
+                v.splice(i + 1..i + 1, rows);
+            }
+            v
+        }
         AUDIO_TAB => {
             let mut v = vec![Header("Output"), AudioDevice, Header("Volume")];
             v.extend((0..crate::audio::BUSES.len()).map(Volume));
@@ -578,6 +596,17 @@ impl SettingsMenu {
         self.note = None;
         self.dirty = true;
         self.first_selectable();
+    }
+
+    /// First run: the Display tab with the graphics preset row picked and
+    /// a note on it.
+    pub fn first_run(&mut self) {
+        self.set_tab(0);
+        if let Some(i) = items(0).iter().position(|&x| x == Item::GfxPreset) {
+            self.sel = i;
+            self.keep_visible();
+        }
+        self.say("Welcome! Pick a graphics preset (left / right), then close with Esc. Everything can be changed here any time with F1.");
     }
 
     /// Closes the menu from the game (an Extras button).
@@ -1041,6 +1070,7 @@ impl SettingsMenu {
                 let (lo, hi, st) = slider_range(item);
                 set_slider(item, (v + st * step as f32).clamp(lo, hi), c, d);
             }
+            Item::StatRow(_) => return fx,
             Item::ExRow(id) => {
                 if dir == 0 && !matches!(crate::modern::row(id).kind, crate::modern::Kind::Action(_) | crate::modern::Kind::Toggle | crate::modern::Kind::Choice(_)) {
                     return fx;
@@ -1102,6 +1132,12 @@ impl SettingsMenu {
             Item::MouseCamera => c.native_camera = !c.native_camera,
             Item::Confirm => c.circle_back = !c.circle_back,
             Item::Skip => c.skip_cutscenes = !c.skip_cutscenes,
+            Item::GfxPreset => {
+                crate::gfx_preset::step(d, dir);
+                fx.rt = true;
+                fx.effects = true;
+                self.say(format!("Graphics: {}", crate::gfx_preset::label(d)));
+            }
             Item::FxPreset => {
                 use crate::display::FxPreset as P;
                 let j = match P::CHOICES.iter().position(|&p| p == d.preset()) {
@@ -1814,6 +1850,11 @@ impl SettingsMenu {
                 let txt = ctx.pad.text(id, ctx.controls);
                 self.draw_slider(c, hits, li, y, sel, ((v - min) / (max - min)).clamp(0.0, 1.0), &txt, vc);
             }
+            Item::StatRow(_) => {
+                // Read only: the value alone.
+                let t = value(item, ctx, &self.resolutions, self.desktop);
+                c.text_centred(f, Face::Belleza, r(25.0), r((vx0 + vx1) / 2.0), r(y + 34.0), &t, vc);
+            }
             _ => {
                 // A choice: arrows either side of the value.
                 let t = value(item, ctx, &self.resolutions, self.desktop);
@@ -2420,6 +2461,7 @@ fn save(item: Item, ctx: &mut Ctx) {
         | Item::Effect(_)
         | Item::GameFx(_)
         | Item::FxPreset
+        | Item::GfxPreset
         | Item::Strength(_) => {
             ctx.display.save()
         }
@@ -2427,6 +2469,7 @@ fn save(item: Item, ctx: &mut Ctx) {
         Item::AudioDevice | Item::Volume(_) | Item::PadSpeaker | Item::SpeakerVolume | Item::Audio3d | Item::SmoothSound => crate::audio::options().save(),
         Item::PadRow(_) => ctx.pad.save(),
         Item::ExRow(_) => ctx.display.modern.save(),
+        Item::StatRow(_) => {}
         Item::SaveFolder | Item::Browse | Item::Backups | Item::MoreSaves => ctx.display.save_saves(),
         Item::ExtraLevels | Item::CustomBase | Item::CustomAi | Item::Enemies => ctx.display.difficulty.save(),
         i if PERCENTS.contains(&i) => ctx.display.difficulty.save(),
@@ -2531,9 +2574,11 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::Effect(i) => effect_text(Effect::ALL[i]).0.into(),
         Item::GameFx(i) => crate::display::GAME_FX[i].label.into(),
         Item::FxPreset => "Preset".into(),
+        Item::GfxPreset => "Graphics preset".into(),
         Item::Strength(_) => "Strength".into(),
         Item::PadRow(id) => pad::row(id).label.into(),
         Item::ExRow(id) => crate::modern::row(id).label.into(),
+        Item::StatRow(i) => stat_row(i).0,
         Item::SaveFolder => "Save location".into(),
         Item::Browse => "Choose a folder".into(),
         Item::Backups => "Backups kept".into(),
@@ -2689,6 +2734,7 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         },
         Item::PadRow(id) => ctx.pad.text(id, c),
         Item::ExRow(id) => ctx.display.modern.text(id),
+        Item::StatRow(i) => stat_row(i).1,
         Item::Effect(i) => match d.effect(Effect::ALL[i]) {
             EffectMode::Off => "Off",
             EffectMode::Modern => "Modern (coming)",
@@ -2698,6 +2744,7 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         Item::Hz => if d.sixty_hz { "60 Hz (NTSC)" } else { "50 Hz (PAL)" }.into(),
         Item::GameFx(i) => on_off(d.game_fx[i]),
         Item::FxPreset => d.preset().label().into(),
+        Item::GfxPreset => crate::gfx_preset::label(d).into(),
         Item::Delta => on_off(d.delta_time),
         Item::FastTransitions => on_off(d.fast_transitions),
         Item::FastDecompress => on_off(d.fast_decompress),
@@ -2815,9 +2862,11 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::DebugTools => "F2 debug panel (level select, draw inspector, views, cheats), F3 pause, F4 step a frame, F10 views, F12 draw list. From the next start.".into(),
         Item::Effect(i) => effect_text(Effect::ALL[i]).1.into(),
         Item::GameFx(i) => crate::display::GAME_FX[i].help.into(),
+        Item::GfxPreset => "Sets every picture setting at once. Original: the PS2 picture. Low: sharper textures and anti-aliasing. Medium: modern lighting, materials and details. High: ray-traced shadows, fog, physical sky, detailed models. Ultra: full ray tracing and the longest draw distance. Changing any row makes it Custom.".into(),
         Item::FxPreset => "Sets every effect at once. Clean: all off. Original: as the game drew them. Modern: sharp new versions where there are some.".into(),
         Item::PadRow(id) => pad::row(id).help.into(),
         Item::ExRow(id) => crate::modern::row(id).help.into(),
+        Item::StatRow(i) => stat_row(i).2,
         Item::Strength(i) => format!("How strong {} is: 100% is the game's own, 0% none, 200% double.", effect_text(Effect::ALL[i]).0.to_lowercase()),
         Item::SaveFolder => format!("Saves go to {}. From the next start.", ctx.display.saves.resolve().display()),
         Item::Browse => "Pick any folder for your saves, such as a cloud-synced one.".into(),
@@ -2923,6 +2972,19 @@ fn pick_folder(_start: &std::path::Path, _parent: Option<&winit::window::Window>
 }
 
 /// Shows a folder in the system's file manager.
+/// A stats or achievement row: label, value, help.
+fn stat_row(i: usize) -> (String, String, String) {
+    let t = crate::achievements::shown();
+    let stats = crate::achievements::stat_rows(&t);
+    match stats.get(i) {
+        Some((l, v)) => (l.to_string(), v.clone(), "Lifetime total on this PC (achievements.ini beside the game).".into()),
+        None => match crate::achievements::ACHIEVEMENTS.get(i - stats.len()) {
+            Some(a) => (a.name.into(), crate::achievements::progress(a, &t), a.what.into()),
+            None => (String::new(), String::new(), String::new()),
+        },
+    }
+}
+
 pub(crate) fn open_folder(dir: &std::path::Path) -> std::io::Result<()> {
     let tool = if cfg!(windows) { "explorer" } else { "xdg-open" };
     std::process::Command::new(tool).arg(dir).spawn().map(|_| ())

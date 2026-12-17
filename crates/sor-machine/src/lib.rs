@@ -21,6 +21,7 @@
 
 pub mod blood_limit;
 pub mod comfort;
+pub mod stats;
 pub mod ctors;
 pub mod delta;
 pub mod debug;

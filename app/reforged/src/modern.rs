@@ -110,12 +110,12 @@ pub const ROWS: &[Row] = &[
     Row { id: Id::Chapter, label: "Chapter", help: "Any chapter you have reached in one of your saves. Starting one begins a new run at that chapter's start with your current difficulty; your saves are not touched until you save.", kind: Kind::Choice(&[]) },
     Row { id: Id::ChapterGo, label: "Play this chapter", help: "Starts the chosen chapter from the title screen.", kind: Kind::Action("Start") },
     Row { id: Id::HBenchmark, label: "Benchmark", help: "", kind: Kind::Header },
-    Row { id: Id::BenchRun, label: "Run the benchmark", help: "Plays the same fight for 30 seconds from your quick save (F5) with recorded input and reports the average frame rate and the 1% lows, to compare settings. The game goes back to where it was afterwards.", kind: Kind::Action("Run") },
+    Row { id: Id::BenchRun, label: "Run the benchmark", help: "Plays 30 seconds from your quick save (F5) with no input, the same every time, and reports the average frame rate and the 1% lows, to compare settings. The game goes back to where it was afterwards.", kind: Kind::Action("Run") },
     Row { id: Id::BenchLast, label: "Last result", help: "The latest benchmark result (all results are in benchmarks.txt beside the game).", kind: Kind::Choice(&[]) },
 ];
 
 /// Rows still being built (left out of the menu until they work).
-const PENDING: &[Id] = &[Id::HudScale, Id::HAchievements, Id::Popups, Id::ShowStats, Id::HChapters, Id::Chapter, Id::ChapterGo, Id::HBenchmark, Id::BenchRun, Id::BenchLast];
+const PENDING: &[Id] = &[Id::HudScale, Id::ShowStats, Id::HChapters, Id::Chapter, Id::ChapterGo];
 
 /// Whether the menu shows the row.
 pub fn shown(id: Id) -> bool {
@@ -149,6 +149,9 @@ pub struct Modern {
     /// Latest benchmark line.
     pub bench_last: String,
     action: Option<Action>,
+    /// No extras.ini yet: the first start (the game shows the graphics
+    /// presets once the title is up).
+    pub first_run: bool,
     path: PathBuf,
 }
 
@@ -168,6 +171,7 @@ impl Default for Modern {
             chapters: Vec::new(),
             bench_last: String::new(),
             action: None,
+            first_run: false,
             path: PathBuf::new(),
         }
     }
@@ -180,6 +184,7 @@ impl Modern {
         let mut m = std::fs::read_to_string(&path)
             .map(|t| Modern::parse(&t))
             .unwrap_or_default();
+        m.first_run = !path.exists();
         m.path = path;
         m
     }

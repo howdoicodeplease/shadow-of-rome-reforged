@@ -40,6 +40,8 @@ mod launcher;
 mod launcher_ui;
 mod menus;
 mod modern;
+mod achievements;
+mod gfx_preset;
 mod mods;
 mod octavian_recap;
 mod inbetween;

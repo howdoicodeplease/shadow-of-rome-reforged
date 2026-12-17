@@ -251,6 +251,15 @@ fn run_inner(scene: &Scene, d: Box<dyn Disc + Send>, disc: &DiscArgs, out: &Path
     } else {
         None
     };
+    // SOR_SCENE_STATS=1: the achievements' read-only stats hooks, counts
+    // printed at the end (the RAM hashes must not change).
+    let stat_hook = std::env::var_os("SOR_SCENE_STATS").is_some().then(|| {
+        let h = sor_machine::stats::Handle::default();
+        if let Some(m) = boot.machine() {
+            sor_machine::stats::install(m, h.clone());
+        }
+        h
+    });
     let mut fe_state = None;
     if let Start::Snapshot(p) = &scene.start {
         let (game, fe) = read_snapshot(p)?;
@@ -579,6 +588,14 @@ fn run_inner(scene: &Scene, d: Box<dyn Disc + Send>, disc: &DiscArgs, out: &Path
         let _ = writeln!(log, "end: area {:03x} door {} scene {} chapter {} {:?}", i.area, i.door, i.scene, i.chapter, i.chapter_name);
     }
     std::fs::write(out.join("hashes.txt"), &hashes).map_err(|e| e.to_string())?;
+    if let Some(h) = &stat_hook {
+        eprintln!("SCENE-STATS {:?}", h.take());
+        if let Some(hk) = boot.machine().and_then(|m| m.hooks.as_ref()) {
+            let mut c: Vec<_> = hk.counts.iter().map(|(a, n)| (*a, *n)).collect();
+            c.sort();
+            eprintln!("SCENE-HOOKS {:x?} names {:?}", c, hk.names());
+        }
+    }
     std::fs::write(out.join("stats.txt"), &stats).map_err(|e| e.to_string())?;
     std::fs::write(out.join("log.txt"), &log).map_err(|e| e.to_string())?;
     Ok(())
