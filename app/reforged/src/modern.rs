@@ -36,6 +36,11 @@ pub enum Id {
     FilterStrength,
     Background,
     HudScale,
+    HHud,
+    Hudless,
+    Crosshair,
+    CrosshairColour,
+    CrosshairSize,
     HPhoto,
     PhotoOpen,
     PhotoHud,
@@ -80,6 +85,13 @@ pub const FILTERS: &[&str] = &[
 pub const BACKGROUND: &[&str] = &["Keep playing", "Mute", "Pause and mute"];
 pub const LOOKS: &[&str] = &["Natural", "Vivid", "Noir", "Faded", "Warm"];
 const POPUPS: &[&str] = &["Off", "On"];
+pub const CROSSHAIRS: &[&str] = &["Off", "Dot", "Cross", "Circle"];
+pub const CROSSHAIR_COLOURS: &[&str] = &["White", "Green", "Red", "Yellow", "Cyan"];
+pub const CROSSHAIR_SIZES: &[&str] = &["Small", "Medium", "Large"];
+
+fn pick(list: &[&str], v: &str) -> u8 {
+    list.iter().position(|l| l.eq_ignore_ascii_case(v)).unwrap_or(0) as u8
+}
 
 /// Photo looks: saturation, contrast, brightness, vignette.
 pub const LOOK_VALUES: [[f32; 4]; 5] = [
@@ -97,6 +109,11 @@ pub const ROWS: &[Row] = &[
     Row { id: Id::FilterStrength, label: "Colour filter strength", help: "How strongly the colour filter shifts colours.", kind: Kind::Percent { min: 0.1, max: 1.0, step: 0.05 } },
     Row { id: Id::Background, label: "When the game is in the background", help: "What happens when you switch to another window: keep playing (the original behaviour), mute the sound, or pause the game and mute it until you come back.", kind: Kind::Choice(BACKGROUND) },
     Row { id: Id::HudScale, label: "HUD size", help: "Makes the health bars, crowd meter and other HUD pieces smaller or bigger around their corners. 100% is the original size. Needs the native HUD (F1 > Display > HUD renderer).", kind: Kind::Percent { min: 0.6, max: 1.5, step: 0.05 } },
+    Row { id: Id::HHud, label: "HUD and crosshair", help: "", kind: Kind::Header },
+    Row { id: Id::Hudless, label: "Hudless mode", help: "Hides the health bars, crowd meter, weapon and other HUD while you play, for a clean, cinematic picture. Menus and the pause screen still show. Needs F1 > Display > HUD and menus: Native (the HUD on its own layer). Off is the original game.", kind: Kind::Toggle },
+    Row { id: Id::Crosshair, label: "Crosshair", help: "Draws a small crosshair in the middle of the screen while you play (not in menus or photo mode), handy for aiming the bow and spears. Off is the original game.", kind: Kind::Choice(CROSSHAIRS) },
+    Row { id: Id::CrosshairColour, label: "Crosshair colour", help: "The crosshair's colour (it always has a thin dark edge so it shows on bright sand).", kind: Kind::Choice(CROSSHAIR_COLOURS) },
+    Row { id: Id::CrosshairSize, label: "Crosshair size", help: "How big the crosshair is (it scales with the window).", kind: Kind::Choice(CROSSHAIR_SIZES) },
     Row { id: Id::HPhoto, label: "Photo mode", help: "", kind: Kind::Header },
     Row { id: Id::PhotoOpen, label: "Open photo mode (P)", help: "Freezes the game and lets you fly the camera around to take pictures. Mouse or right stick: look; WASD / left stick: move; Q / E or triggers: down / up; Shift: faster; 1-5: looks; H: HUD; Enter, Print Screen or Cross / A: take the picture; Esc, P or Circle / B: back to the game. A free camera needs the PC 3D renderer; otherwise the picture is frozen as the game drew it.", kind: Kind::Action("Open") },
     Row { id: Id::PhotoHud, label: "Hide the HUD in photo mode", help: "Leaves the health bars and other HUD out of photos (when the HUD has its own layer: native HUD on).", kind: Kind::Toggle },
@@ -139,6 +156,12 @@ pub struct Modern {
     /// HUD size, 1.0 = original.
     pub hud_scale: f32,
     pub photo_hud_hidden: bool,
+    /// No HUD while playing.
+    pub hudless: bool,
+    /// Crosshair style (index into [`CROSSHAIRS`], 0 off), colour, size.
+    pub crosshair: u8,
+    pub crosshair_colour: u8,
+    pub crosshair_size: u8,
     pub photo_look: u8,
     pub screenshot_key: bool,
     pub popups: bool,
@@ -164,6 +187,10 @@ impl Default for Modern {
             background: 0,
             hud_scale: 1.0,
             photo_hud_hidden: true,
+            hudless: false,
+            crosshair: 0,
+            crosshair_colour: 0,
+            crosshair_size: 1,
             photo_look: 0,
             screenshot_key: true,
             popups: true,
@@ -232,6 +259,10 @@ impl Modern {
                 }
                 "hud_size" => m.hud_scale = pct(v).unwrap_or(1.0).clamp(0.6, 1.5),
                 "photo_hide_hud" => m.photo_hud_hidden = on(v),
+                "hudless" => m.hudless = on(v),
+                "crosshair" => m.crosshair = pick(CROSSHAIRS, v),
+                "crosshair_colour" => m.crosshair_colour = pick(CROSSHAIR_COLOURS, v),
+                "crosshair_size" => m.crosshair_size = pick(CROSSHAIR_SIZES, v),
                 "photo_look" => {
                     m.photo_look = LOOKS
                         .iter()
@@ -259,6 +290,12 @@ impl Modern {
              background = {}\n\
              # HUD size in percent (100 = original)\n\
              hud_size = {:.0}\n\
+             # no HUD while playing (needs the native HUD)\n\
+             hudless = {}\n\
+             # crosshair: off, dot, cross, circle\n\
+             crosshair = {}\n\
+             crosshair_colour = {}\n\
+             crosshair_size = {}\n\
              photo_hide_hud = {}\n\
              photo_look = {}\n\
              # Print Screen saves a PNG in screenshots\\\n\
@@ -269,6 +306,10 @@ impl Modern {
             self.filter_strength * 100.0,
             ["keep", "mute", "pause"][self.background.min(2) as usize],
             self.hud_scale * 100.0,
+            oo(self.hudless),
+            CROSSHAIRS[self.crosshair.min(3) as usize].to_ascii_lowercase(),
+            CROSSHAIR_COLOURS[self.crosshair_colour.min(4) as usize].to_ascii_lowercase(),
+            CROSSHAIR_SIZES[self.crosshair_size.min(2) as usize].to_ascii_lowercase(),
             oo(self.photo_hud_hidden),
             LOOKS[self.photo_look.min(4) as usize].to_ascii_lowercase(),
             oo(self.screenshot_key),
@@ -301,6 +342,10 @@ impl Modern {
             Id::Background => self.background as f32,
             Id::HudScale => self.hud_scale,
             Id::PhotoHud => b(self.photo_hud_hidden),
+            Id::Hudless => b(self.hudless),
+            Id::Crosshair => self.crosshair as f32,
+            Id::CrosshairColour => self.crosshair_colour as f32,
+            Id::CrosshairSize => self.crosshair_size as f32,
             Id::PhotoLook => self.photo_look as f32,
             Id::Screenshots => b(self.screenshot_key),
             Id::Popups => b(self.popups),
@@ -362,6 +407,10 @@ impl Modern {
             Id::Background => self.background = i.min(2) as u8,
             Id::HudScale => self.hud_scale = v.clamp(0.6, 1.5),
             Id::PhotoHud => self.photo_hud_hidden = on,
+            Id::Hudless => self.hudless = on,
+            Id::Crosshair => self.crosshair = i.min(CROSSHAIRS.len() - 1) as u8,
+            Id::CrosshairColour => self.crosshair_colour = i.min(CROSSHAIR_COLOURS.len() - 1) as u8,
+            Id::CrosshairSize => self.crosshair_size = i.min(CROSSHAIR_SIZES.len() - 1) as u8,
             Id::PhotoLook => self.photo_look = i.min(LOOKS.len() - 1) as u8,
             Id::Screenshots => self.screenshot_key = on,
             Id::Popups => self.popups = on,
@@ -398,6 +447,7 @@ impl Modern {
     pub fn greyed(&self, id: Id) -> bool {
         match id {
             Id::FilterStrength => self.filter == 0,
+            Id::CrosshairColour | Id::CrosshairSize => self.crosshair == 0,
             Id::Chapter | Id::ChapterGo => self.chapters.is_empty(),
             _ => false,
         }
@@ -433,7 +483,11 @@ mod tests {
         m.hud_scale = 0.8;
         m.photo_look = 3;
         m.popups = false;
+        m.hudless = true;
+        (m.crosshair, m.crosshair_colour, m.crosshair_size) = (2, 3, 0);
         let n = Modern::parse(&m.to_ini());
+        assert!(n.hudless);
+        assert_eq!((n.crosshair, n.crosshair_colour, n.crosshair_size), (2, 3, 0));
         assert_eq!(
             (n.shake, n.filter, n.background, n.photo_look, n.popups),
             (35, 2, 2, 3, false)

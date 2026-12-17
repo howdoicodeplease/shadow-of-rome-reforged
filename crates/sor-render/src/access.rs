@@ -8,6 +8,7 @@
 //!   picture, HUD included.
 //! - Hide HUD: the HUD layer is left out at present (photo mode). Works
 //!   when the HUD has its own layer (native HUD, tone mapping, upscaling).
+//! - Crosshair: a small mark drawn over the middle of the picture.
 //! - Photo camera: a world-space camera move applied to every native 3D
 //!   item when a frame is redrawn (`Renderer::photo_frame`).
 
@@ -26,6 +27,8 @@ pub const COLOUR_FILTERS: [&str; 5] = [
 static FILTER: AtomicU8 = AtomicU8::new(0);
 static STRENGTH: AtomicU32 = AtomicU32::new(0x3f80_0000);
 static HIDE_HUD: AtomicBool = AtomicBool::new(false);
+/// Crosshair: style + 8 * colour + 64 * size (0 = none), see `present.wgsl`.
+static CROSSHAIR: AtomicU32 = AtomicU32::new(0);
 /// Photo look: saturation, contrast, brightness, vignette (1, 1, 0, 0 = as is).
 static LOOK: Mutex<[f32; 4]> = Mutex::new([1.0, 1.0, 0.0, 0.0]);
 static PHOTO_CAM: Mutex<Option<Mat4>> = Mutex::new(None);
@@ -63,6 +66,14 @@ pub fn set_hide_hud(on: bool) {
     HIDE_HUD.store(on, Ordering::Relaxed);
 }
 
+/// Draws a crosshair in the middle of the presented picture: `style`
+/// 0 none, 1 dot, 2 cross, 3 circle; `colour` 0 white, 1 green, 2 red,
+/// 3 yellow, 4 cyan; `size` 0 small, 1 medium, 2 large.
+pub fn set_crosshair(style: u8, colour: u8, size: u8) {
+    let v = if style == 0 { 0 } else { u32::from(style.min(3)) + 8 * u32::from(colour.min(4)) + 64 * u32::from(size.min(2)) };
+    CROSSHAIR.store(v, Ordering::Relaxed);
+}
+
 /// Photo mode's look: saturation (0..2), contrast (0.5..1.5), brightness
 /// (-0.5..0.5), vignette (0..1).
 pub fn set_photo_look(look: [f32; 4]) {
@@ -80,14 +91,15 @@ pub(crate) fn photo_camera() -> Option<Mat4> {
     *PHOTO_CAM.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The present pass's `filt` and `look` fields: (mode, strength, hide HUD, 0)
+/// The present pass's `filt` and `look` fields: (mode, strength, hide HUD, crosshair)
 /// and the photo look.
 pub(crate) fn present_fields() -> ([f32; 4], [f32; 4]) {
     let m = FILTER.load(Ordering::Relaxed) as f32;
     let s = f32::from_bits(STRENGTH.load(Ordering::Relaxed));
     let h = HIDE_HUD.load(Ordering::Relaxed) as u32 as f32;
+    let x = CROSSHAIR.load(Ordering::Relaxed) as f32;
     let look = *LOOK.lock().unwrap_or_else(|e| e.into_inner());
-    ([m, s, h, 0.0], look)
+    ([m, s, h, x], look)
 }
 
 /// `a * b`, column-major (`m[column][row]`).

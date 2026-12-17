@@ -283,6 +283,18 @@ impl Game {
             self.modern.muted = mute;
             sor_audio::mix::set_background_mute(mute);
         }
+        // Hudless mode and the crosshair: only while playing (menus,
+        // the settings and photo mode keep their own picture).
+        let playing = self.boot.state == sor_machine::RunState::Running
+            && !self.settings.open
+            && self.modern.photo.is_none()
+            && !self.menus.active(self.ticks);
+        let x = &self.display.modern;
+        if self.modern.photo.is_none() {
+            access::set_hide_hud(playing && x.hudless);
+        }
+        let style = if playing { x.crosshair } else { 0 };
+        access::set_crosshair(style, x.crosshair_colour, x.crosshair_size);
         if self.modern.photo.is_some() {
             self.photo_frame(dt);
             return true;

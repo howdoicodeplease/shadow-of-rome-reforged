@@ -315,6 +315,11 @@ fn run_inner(scene: &Scene, d: Box<dyn Disc + Send>, disc: &DiscArgs, out: &Path
     let replay_hold = std::env::var_os("SOR_SCENE_REPLAY_HOLD").is_some() && !replay_alphas.is_empty();
     let mut rsum = 0f64;
     let mut rn = 0u32;
+    // SOR_SCENE_CROSSHAIR=style,colour,size: the crosshair on every picture.
+    if let Ok(v) = std::env::var("SOR_SCENE_CROSSHAIR") {
+        let n: Vec<u8> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+        sor_render::access::set_crosshair(n.first().copied().unwrap_or(2), n.get(1).copied().unwrap_or(0), n.get(2).copied().unwrap_or(1));
+    }
     if let Some(n) = std::env::var("SOR_SCENE_FILTER")
         .ok()
         .and_then(|v| v.trim().parse::<u8>().ok())

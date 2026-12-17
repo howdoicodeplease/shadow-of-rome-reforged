@@ -15,7 +15,8 @@ struct P {
     lin: vec4<f32>,
     // Comfort (`access.rs`): x colour filter (0 off, 1 protanopia,
     // 2 deuteranopia, 3 tritanopia, 4 greyscale), y its strength, z 1 =
-    // leave the HUD layer out.
+    // leave the HUD layer out, w crosshair (style + 8 colour + 64 size,
+    // 0 none).
     filt: vec4<f32>,
     // Photo look: saturation, contrast, brightness, vignette (1 1 0 0 = as is).
     look: vec4<f32>,
@@ -143,10 +144,15 @@ fn hdr_signal(c: vec3<f32>) -> vec3<f32> {
 
 @fragment
 fn fs(i: VOut) -> @location(0) vec4<f32> {
+    // Output size in pixels (derivatives taken in uniform control flow).
+    let res = 1.0 / max(abs(vec2<f32>(dpdx(i.uv.x), dpdy(i.uv.y))), vec2<f32>(1e-6));
     var c = shade(i);
     let lin = p.out.x > 0.5;
     if (p.filt.x > 0.5 || any(p.look != vec4<f32>(1.0, 1.0, 0.0, 0.0))) {
         c = vec4<f32>(comfort(c.rgb, lin, i.uv), c.a);
+    }
+    if (p.filt.w > 0.5) {
+        c = vec4<f32>(crosshair(c.rgb, i.pos.xy - res * 0.5, res.y, lin), c.a);
     }
     if (lin) {
         return vec4<f32>(hdr_signal(c.rgb), 1.0);
@@ -222,4 +228,51 @@ fn shade(i: VOut) -> vec4<f32> {
     }
     let shade = mix(1.0, 0.25, t);
     return vec4<f32>(acc / 28.0 * shade, 1.0);
+}
+
+// How much of a crosshair shape of line width `t` covers offset `d` (pixels
+// from the middle): 1 inside, 0 outside, antialiased over a pixel.
+fn aim_shape(style: i32, d: vec2<f32>, s: f32, t: f32) -> f32 {
+    let a = abs(d);
+    if (style == 1) {
+        return clamp(s * 0.22 + t * 0.5 - length(d) + 0.5, 0.0, 1.0);
+    }
+    if (style == 2) {
+        let gap = s * 0.3;
+        let h = clamp(t * 0.5 - a.y + 0.5, 0.0, 1.0) * clamp(a.x - gap + 0.5, 0.0, 1.0) * clamp(s + 0.5 - a.x, 0.0, 1.0);
+        let v = clamp(t * 0.5 - a.x + 0.5, 0.0, 1.0) * clamp(a.y - gap + 0.5, 0.0, 1.0) * clamp(s + 0.5 - a.y, 0.0, 1.0);
+        return max(h, v);
+    }
+    let ring = clamp(t * 0.5 - abs(length(d) - s * 0.75) + 0.5, 0.0, 1.0);
+    let mid = clamp(t * 0.6 - length(d) + 0.5, 0.0, 1.0);
+    return max(ring, mid);
+}
+
+// The crosshair (`access::set_crosshair`) over `c`, with a dark edge.
+fn crosshair(c: vec3<f32>, d: vec2<f32>, height: f32, lin: bool) -> vec3<f32> {
+    let code = i32(p.filt.w + 0.5);
+    let style = code % 8;
+    let colour = (code / 8) % 8;
+    let size = code / 64;
+    let k = max(height / 1080.0, 0.5);
+    var sizes = array<f32, 3>(7.0, 11.0, 16.0);
+    let s = sizes[clamp(size, 0, 2)] * k;
+    let t = max(2.0 * k, 1.0);
+    var col = vec3<f32>(1.0, 1.0, 1.0);
+    if (colour == 1) {
+        col = vec3<f32>(0.3, 1.0, 0.3);
+    } else if (colour == 2) {
+        col = vec3<f32>(1.0, 0.2, 0.15);
+    } else if (colour == 3) {
+        col = vec3<f32>(1.0, 0.9, 0.2);
+    } else if (colour == 4) {
+        col = vec3<f32>(0.2, 0.95, 1.0);
+    }
+    if (lin) {
+        col = pow(col, vec3<f32>(2.2));
+    }
+    let edge = aim_shape(style, d, s, t + 2.0 * k);
+    let fill = aim_shape(style, d, s, t);
+    var o = mix(c, c * 0.25, edge * 0.7);
+    return mix(o, col, fill * 0.9);
 }
