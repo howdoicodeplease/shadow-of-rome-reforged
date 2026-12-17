@@ -1560,10 +1560,34 @@ impl Game {
         self.timing.time(Part::Show, || {
             let mut enc = gpu.rt.device
                 .create_command_encoder(&Default::default());
-            if let Some(pic) = picture {
-                if pic.width() == gpu.config.width && pic.height() == gpu.config.height {
+            let blitted = match picture {
+                Some(pic) if pic.width() == gpu.config.width && pic.height() == gpu.config.height => {
                     gpu.blit.draw(&gpu.rt.device, &mut enc, pic, &view);
+                    true
                 }
+                _ => false,
+            };
+            if !blitted {
+                // No game picture of the window's size yet (boot, resize):
+                // clear the swapchain image, because the passes below load
+                // it and would otherwise present undefined memory (a white
+                // box at the top left at boot).
+                let _ = enc.begin_render_pass(&gpu::RenderPassDescriptor {
+                    label: Some("clear swapchain"),
+                    color_attachments: &[Some(gpu::RenderPassColorAttachment {
+                        view: &view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: gpu::Operations {
+                            load: gpu::LoadOp::Clear(gpu::Color::BLACK),
+                            store: gpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
             }
             if marker.is_some() {
                 let size = (gpu.config.width, gpu.config.height);

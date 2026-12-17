@@ -11,6 +11,10 @@ rem   Build.bat game     only the game
 rem   Build.bat debug    only the debug build
 rem Log: build-log.txt. See docs\BUILDING.md (Visual Studio, VS Code).
 cd /d "%~dp0"
+set "HERE=%~dp0"
+set "RC=0"
+set "UPDATED="
+set "NOTUPDATED="
 set "LOG=%~dp0build-log.txt"
 set "CARGO=cargo"
 where cargo >nul 2>&1 || set "CARGO=%USERPROFILE%\.cargo\bin\cargo.exe"
@@ -32,23 +36,22 @@ if /i "%WHAT%"=="debug" goto debug
 echo Building the game (first build can take several minutes)...
 "%CARGO%" build --release -p reforged %FEAT% >> "%LOG%" 2>&1
 if errorlevel 1 goto buildfail
-copy /y "%~dp0target\release\reforged.exe" "%~dp0Shadow of Rome.exe" >nul
-if errorlevel 1 goto copyfail
-echo   Shadow of Rome.exe is ready.
+call :copyexe "target\release\reforged.exe" "Shadow of Rome.exe" game
 if /i "%WHAT%"=="game" goto done
 
 :debug
 echo Building the debug build (first build can take several minutes)...
 "%CARGO%" build --profile debugging -p reforged %FEAT% >> "%LOG%" 2>&1
 if errorlevel 1 goto buildfail
-copy /y "%~dp0target\debugging\reforged.exe" "%~dp0Shadow of Rome (debug).exe" >nul
-if errorlevel 1 goto copyfail
-echo   Shadow of Rome (debug).exe is ready.
+call :copyexe "target\debugging\reforged.exe" "Shadow of Rome (debug).exe" debug
 
 :done
 echo.
+if defined UPDATED echo Updated:%UPDATED%
+if defined NOTUPDATED echo NOT updated:%NOTUPDATED%
+if "%RC%"=="1" goto end
 echo Done. Double-click "Shadow of Rome.exe" to play. Renderer, Vulkan/DX12
-echo and debug tools are in the game: F1 > Game Options > Renderer.
+echo and debug tools are in the game: F1 ^> Game Options ^> Renderer.
 echo A crash writes what happened into crash-log.txt here.
 goto end
 
@@ -56,13 +59,43 @@ goto end
 echo.
 echo BUILD FAILED. Last lines of build-log.txt:
 powershell -NoProfile -Command "Get-Content -LiteralPath '%LOG%' -Tail 40"
+set "RC=1"
 goto end
 
-:copyfail
+rem Copies a built exe over the one in this folder: %1 built exe, %2 name
+rem here, %3 the Build.bat argument that rebuilds only it. A running game
+rem locks its exe, so try 5 times, 2 s apart, before giving up.
+:copyexe
+rem No ( ) blocks here: "(debug)" in a name would close them.
+if exist "%HERE%%~1" goto copyexe_start
+echo   %~2 was not updated: %~1 is missing.
+set "NOTUPDATED=%NOTUPDATED% [%~2]"
+set "RC=1"
+exit /b 1
+:copyexe_start
+set "TRY=0"
+:copyexe_try
+set /a TRY+=1
+copy /y "%HERE%%~1" "%HERE%%~2" >nul 2>&1
+if not errorlevel 1 goto copyexe_ok
+if %TRY% geq 5 goto copyexe_fail
+if %TRY%==1 echo   %~2 is in use; trying again for a few seconds...
+ping -n 3 127.0.0.1 >nul
+goto copyexe_try
+:copyexe_ok
+echo   %~2 is ready.
+set "UPDATED=%UPDATED% [%~2]"
+exit /b 0
+:copyexe_fail
 echo.
-echo Built, but could not replace the exe in this folder: close the game and run Build.bat again.
-goto end
+echo   Could not update %~2 because the game is still running.
+echo   Close it and run: Build.bat %~3
+echo.
+set "NOTUPDATED=%NOTUPDATED% [%~2]"
+set "RC=1"
+exit /b 1
 
 :end
 echo.
 if not "%SOR_NO_PAUSE%"=="1" pause
+exit /b %RC%
