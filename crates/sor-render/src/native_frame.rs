@@ -171,6 +171,27 @@ impl Renderer {
         // Everything drawn so far must be in the frames first.
         self.flush(enc, b);
         self.rhi_flush(enc);
+        // HUD layers, as for the GS path's copies and clears (`draw`): a
+        // whole-buffer copy carries the source's layer along, a whole
+        // clear leaves the buffer without one.
+        if !self.ui.layers.is_empty() {
+            let w = fbw.max(1) * 64;
+            let whole = r[0] <= w / 20 && r[2] * 20 >= w * 19 && r[1] <= 8;
+            match (&op.kind, src_key) {
+                (FrameOpKind::Copy { .. }, Some(src)) if whole => {
+                    if let Some(l) = self.ui.layers.remove(&src) {
+                        if l.tex.size() == self.targets[&key].tex.size() {
+                            self.ui.drop_layer(key);
+                            self.ui.layers.insert(key, l);
+                        } else {
+                            self.ui.spare = Some(l);
+                        }
+                    }
+                }
+                (FrameOpKind::Clear { .. }, _) if whole => self.ui.drop_layer(key),
+                _ => {}
+            }
+        }
         // Anti-aliasing resolves the finished frame here (`taa`).
         let mut resolved = None;
         if let Some(k) = src_key {

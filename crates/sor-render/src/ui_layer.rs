@@ -460,19 +460,46 @@ fn flat(d: &Draw) -> bool {
     d.state.fst || !d.state.tme
 }
 
+/// What a native item (`Command::Native`) means for finding the HUD: the
+/// frame clear, display copy and post passes are drawn natively, so there
+/// is no GS draw left to mark where the scene ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NativeMark {
+    /// A full-screen pass over the picture (clear, post effect, movie).
+    Boundary,
+    /// A whole-buffer copy of page `.0` (the display copy).
+    Copy(u32),
+    /// 3D drawn into the target (models, stage, effects).
+    Scene,
+}
+
 /// Marks the HUD's draws in `cmds`, frame by frame (see the module doc).
-/// `displayed` holds the target keys the last present showed.
-pub(crate) fn split(cmds: &[Command], displayed: &HashSet<u32>) -> Vec<bool> {
+/// `displayed` holds the target keys the last present showed; `native`
+/// says what each native item is.
+pub(crate) fn split(
+    cmds: &[Command],
+    displayed: &HashSet<u32>,
+    native: &dyn Fn(&Command) -> Option<NativeMark>,
+) -> Vec<bool> {
     let mut out = vec![false; cmds.len()];
     let mut start = 0;
     for end in (0..=cmds.len()).filter(|&i| i == cmds.len() || matches!(cmds[i], Command::VSync { .. })) {
-        mark(&cmds[start..end], displayed, &mut out[start..end]);
+        mark(&cmds[start..end], displayed, native, &mut out[start..end]);
         start = end + 1;
     }
     out
 }
 
-fn mark(cmds: &[Command], displayed: &HashSet<u32>, out: &mut [bool]) {
+fn mark(cmds: &[Command], displayed: &HashSet<u32>, native: &dyn Fn(&Command) -> Option<NativeMark>, out: &mut [bool]) {
+    // Native items: (index, target key, what).
+    let natives: Vec<(usize, u32, NativeMark)> = cmds
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| match c {
+            Command::Native { ctx, .. } => native(c).map(|m| (i, tkey(ctx.frame.fbp(), ctx.frame.fbw()), m)),
+            _ => None,
+        })
+        .collect();
     let draws: Vec<(usize, &Draw)> = cmds
         .iter()
         .enumerate()
@@ -491,7 +518,8 @@ fn mark(cmds: &[Command], displayed: &HashSet<u32>, out: &mut [bool]) {
     let shown = displayed.contains(&t)
         || draws
             .iter()
-            .any(|(_, d)| copy_source(d) == Some(page) && displayed.contains(&key(d)));
+            .any(|(_, d)| copy_source(d) == Some(page) && displayed.contains(&key(d)))
+        || natives.iter().any(|&(_, k, m)| m == NativeMark::Copy(page) && displayed.contains(&k));
     if !shown {
         return;
     }
@@ -519,15 +547,24 @@ fn mark(cmds: &[Command], displayed: &HashSet<u32>, out: &mut [bool]) {
         matches!(c, Command::MemWrite { rect, pixels: Some(_) } if rect.bp == fbp * 32)
     });
     let drawn_at = draws.iter().rposition(|(_, d)| key(d) == t && boundary(d)).map(|l| draws[l].0);
-    let Some(at) = drawn_at.max(upload) else {
+    let native_at = natives
+        .iter()
+        .rposition(|&(_, k, m)| k == t && m != NativeMark::Scene)
+        .map(|l| natives[l].0);
+    let Some(at) = drawn_at.max(upload).max(native_at) else {
         return;
     };
     let tail: Vec<(usize, &Draw)> = draws.iter().copied().filter(|(i, _)| *i > at).collect();
     // Everything after the last draw elsewhere or in 3D.
-    let first = tail
+    let mut first = tail
         .iter()
         .rposition(|(_, d)| key(d) != t || !flat(d))
         .map_or(0, |p| p + 1);
+    // Native 3D (or any native item into another buffer) after the
+    // boundary ends what came before it, as a 3D draw does.
+    if let Some(&(n, _, _)) = natives.iter().rev().find(|&&(i, k, m)| i > at && (k != t || m == NativeMark::Scene)) {
+        first = first.max(tail.iter().position(|(i, _)| *i > n).unwrap_or(tail.len()));
+    }
     for (i, _) in &tail[first..] {
         out[*i] = true;
     }
@@ -569,9 +606,45 @@ mod tests {
             Command::VSync { field: 0 },
         ];
         let shown: HashSet<u32> = [tkey(0x38, 8)].into();
-        assert_eq!(split(&cmds, &shown), [false, false, false, false, true, true, false]);
+        assert_eq!(split(&cmds, &shown, &|_| None), [false, false, false, false, true, true, false]);
         // Not shown and not copied into a shown buffer: no layer.
-        assert!(split(&cmds, &HashSet::new()).iter().all(|&m| !m));
+        assert!(split(&cmds, &HashSet::new(), &|_| None).iter().all(|&m| !m));
+    }
+
+    /// Native frame clear, post and display copy (no GS full-screen draw
+    /// left): the flat tail after the last of them is still the HUD.
+    #[test]
+    fn native_frame_and_post_items_are_boundaries() {
+        let native = |fbp: u32, anchor: u32| {
+            let mut ctx = sor_gs::draw::NativeCtx::default();
+            ctx.frame = Frame((fbp as u64) | (8 << 16));
+            Command::Native { frame: 1, anchor, ctx: Box::new(ctx) }
+        };
+        let cmds = vec![
+            native(0x38, 0),                                        // copy fb0 -> 0x38
+            native(0, 1),                                           // clear
+            native(0, 2),                                           // models
+            native(0, 3),                                           // post
+            draw(0, [5.0, 5.0, 50.0, 20.0], true, true, 0x1600),    // HUD
+            draw(0, [5.0, 30.0, 50.0, 40.0], false, false, 0),      // HUD, untextured
+            Command::VSync { field: 0 },
+        ];
+        let kind = |c: &Command| match c {
+            Command::Native { anchor, .. } => Some(match anchor {
+                0 => NativeMark::Copy(0),
+                2 => NativeMark::Scene,
+                _ => NativeMark::Boundary,
+            }),
+            _ => None,
+        };
+        let shown: HashSet<u32> = [tkey(0x38, 8)].into();
+        assert_eq!(split(&cmds, &shown, &kind), [false, false, false, false, true, true, false]);
+        // Models after the post pass: the HUD starts after them.
+        let mut late = cmds.clone();
+        late.swap(2, 3);
+        assert_eq!(split(&late, &shown, &kind), [false, false, false, false, true, true, false]);
+        // Without the native items' meaning nothing is found.
+        assert!(split(&cmds, &shown, &|_| None).iter().all(|&m| !m));
     }
 
     #[test]
@@ -588,7 +661,7 @@ mod tests {
             fade,                                                // fade
         ];
         let shown: HashSet<u32> = [tkey(0, 8)].into();
-        assert_eq!(split(&cmds, &shown), [false, false, true, true]);
+        assert_eq!(split(&cmds, &shown, &|_| None), [false, false, true, true]);
     }
 
     #[test]
@@ -601,7 +674,7 @@ mod tests {
             draw(0, [5.0, 5.0, 50.0, 20.0], true, true, 0x1600),
         ];
         let shown: HashSet<u32> = [tkey(0, 8)].into();
-        assert_eq!(split(&cmds, &shown), [false, false, false, true]);
+        assert_eq!(split(&cmds, &shown, &|_| None), [false, false, false, true]);
     }
 
     #[test]

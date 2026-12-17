@@ -1533,10 +1533,10 @@ impl Renderer {
         self.wide.art_draws = art.keys().copied().collect();
         let plan = self.plan_wide(cmds);
         // The HUD's draws, for its own layer.
-        let hud = if self.ui.on { ui_layer::split(cmds, &self.ui.displayed) } else { Vec::new() };
+        let hud = if self.ui.on { ui_layer::split(cmds, &self.ui.displayed, &|c| self.native_mark(c)) } else { Vec::new() };
         // The debug tools name HUD draws even with the UI layer off.
         let hud_dbg = if self.draw_debug.is_some() && !self.ui.on {
-            ui_layer::split(cmds, &self.ui.displayed)
+            ui_layer::split(cmds, &self.ui.displayed, &|c| self.native_mark(c))
         } else {
             Vec::new()
         };
@@ -3876,6 +3876,28 @@ impl Renderer {
 
     /// The frame's commands with each native 2D list's draws after its
     /// mark (see `native_ui`); `None` when the frame has none.
+    /// What a native item means for finding the HUD (`ui_layer::split`).
+    fn native_mark(&self, c: &Command) -> Option<ui_layer::NativeMark> {
+        use sor_native::items::FrameOpKind;
+        use ui_layer::NativeMark;
+        let Command::Native { frame, anchor, ctx } = c else { return None };
+        let item = &self.native.get(frame)?.entries.get(*anchor as usize)?.item;
+        // Covers the buffer as `ui_layer::full_screen` asks of a draw.
+        let full = |r: &[u32; 4]| {
+            let w = ctx.frame.fbw().max(1) as f32 * 64.0;
+            r[0] as f32 <= w * 0.05 && r[2] as f32 >= w * 0.95 && r[1] <= 8 && (r[3] - r[1].min(r[3])) as f32 >= w * 0.4
+        };
+        match item {
+            sor_native::Item::Frame(op) if full(&op.rect) => Some(match op.kind {
+                FrameOpKind::Copy { fbp, .. } => NativeMark::Copy(fbp),
+                FrameOpKind::Clear { .. } => NativeMark::Boundary,
+            }),
+            sor_native::Item::Frame(_) | sor_native::Item::Ui(_) => None,
+            sor_native::Item::Post(_) | sor_native::Item::Movie(_) => Some(NativeMark::Boundary),
+            _ => Some(NativeMark::Scene),
+        }
+    }
+
     fn expand_native_ui(&mut self, cmds: &[Command]) -> Option<Vec<Command>> {
         let _prof = prof::time(prof::Part::NativeUi);
         self.efx.idx.clear();
