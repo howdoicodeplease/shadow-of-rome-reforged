@@ -31,6 +31,7 @@ mod audio;
 mod difficulty;
 mod display;
 mod game;
+mod game_options;
 mod gpu_timer;
 mod perf_overlay;
 mod timing;

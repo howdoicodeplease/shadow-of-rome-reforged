@@ -149,6 +149,22 @@ impl Canvas {
     /// Draws straight-alpha RGBA `img` (`iw` x `ih`) into a `size` square
     /// at (x, y), rotated by `angle` radians about its centre.
     pub fn image_rotated(&mut self, img: &[u8], iw: u32, ih: u32, x: f32, y: f32, size: f32, angle: f32) {
+        // Unrotated at its own size on whole pixels: a plain copy (nine
+        // samples a pixel would all land on the same image pixel).
+        if angle == 0.0 && size == iw as f32 && x.fract() == 0.0 && (y + (size - ih as f32) / 2.0).fract() == 0.0 {
+            let (ox, oy) = (x as i32, (y + (size - ih as f32) / 2.0) as i32);
+            for v in 0..ih as i32 {
+                for u in 0..iw as i32 {
+                    let o = ((v as u32 * iw + u as u32) * 4) as usize;
+                    let a = img[o + 3];
+                    if a > 0 {
+                        let col = [img[o] as f32 / 255.0, img[o + 1] as f32 / 255.0, img[o + 2] as f32 / 255.0, 1.0];
+                        self.blend(ox + u, oy + v, col, a as f32 / 255.0);
+                    }
+                }
+            }
+            return;
+        }
         let (s, c) = angle.sin_cos();
         let half = size / 2.0;
         let (cx, cy) = (x + half, y + half);

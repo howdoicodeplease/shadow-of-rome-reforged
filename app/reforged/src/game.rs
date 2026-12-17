@@ -216,6 +216,9 @@ struct Game {
     /// L1 / R1 held last tick, for stepping onto the PC pages from the
     /// game's Options screen.
     tab_bits: u16,
+    /// The game's Options screen was replaced by the PC settings: 1 while
+    /// they are open, 2 while the game's screen is being left.
+    options_redirect: u8,
     /// Snapshot saves (F5 save, F6 load): where they go.
     snap_dir: PathBuf,
     /// F5 was pressed: take a snapshot at the first frame one can be
@@ -397,6 +400,7 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         ui_shown: UiShown::Nothing,
         hold_pad: false,
         tab_bits: 0,
+        options_redirect: 0,
         snap_dir,
         snap_pending: None,
         snap_writing: None,
@@ -758,6 +762,7 @@ impl Game {
         let menu = self.menus.active(tick);
         self.send_prompts(menu);
         let mut open_tab = None;
+        let mut open_game_page = false;
         let mut want_thumb = false;
         let mut thumb_for = None;
         if let Some(m) = self.boot.machine() {
@@ -771,6 +776,13 @@ impl Game {
             } else {
                 self.gamepads.state()
             };
+            // The game's own Options settings (shown on the PC pages), its
+            // menu buttons (New / Old) and who is being played.
+            crate::game_options::before_frame(m);
+            let rumble = self.gamepads.opts.haptics.rumble > 0.0;
+            crate::game_options::set(|g| g.vibration = rumble);
+            crate::game_options::sync(m);
+            crate::game_options::menu_buttons(m, self.controls.circle_back);
             let mut pad = self.controls.pad_with(state);
             // Just after the PC settings menu closed: nothing reaches the
             // game until everything is let go.
@@ -789,6 +801,15 @@ impl Game {
             }
             // On the game's Options screen L1 / R1 step to the PC pages
             // (the tabs drawn over it), so they do not reach the game.
+            // The game's Options screen: the PC settings open on their Game
+            // page in its place (unless the original screen is chosen), and
+            // the game's screen is left when they close.
+            if !self.menus.options_active(tick) {
+                self.options_redirect = 0;
+            } else if !self.controls.original_options && self.options_redirect == 0 && self.menus.options_list_up(tick) {
+                self.options_redirect = 1;
+                open_game_page = true;
+            }
             if self.menus.options_active(tick) || self.menus.pause_active(tick) {
                 let bits = pad.buttons & (btn::L1 | btn::R1);
                 let new = bits & !self.tab_bits;
@@ -1007,6 +1028,10 @@ impl Game {
             // menu under it).
             self.load_picked_snapshot(&p);
         }
+        if open_game_page {
+            self.open_settings(false, 3);
+            return;
+        }
         if let Some(t) = open_tab {
             self.open_settings(true, t);
             return;
@@ -1034,6 +1059,13 @@ impl Game {
             let paused = self.menus.active(tick);
             self.gamepads.haptics(&mut self.mixer, paused);
             self.menus.after_frame(m, tick);
+            // Each character's own controls, switched as the game switches.
+            if let Some(ch) = crate::game_options::after_frame(m) {
+                if !self.settings.open && self.controls.set_character(ch) {
+                    self.gamepads.map = self.controls.pad_map;
+                    println!("reforged: controls for {}", crate::game_options::CHARACTERS[ch]);
+                }
+            }
             // The lock-on marker, on the target's hips (it follows them
             // down when they fall).
             self.p2_bar = if self.coop.is_some() && !self.menus.active(tick) { crate::coop_hud::read(m) } else { None };
@@ -1420,6 +1452,14 @@ impl Game {
             }
         }
         if fx.closed {
+            // The menu may have shown another character's controls.
+            if self.controls.set_character(crate::game_options::character()) {
+                self.gamepads.map = self.controls.pad_map;
+            }
+            if self.options_redirect == 1 {
+                self.options_redirect = 2;
+                self.menus.leave_options();
+            }
             self.hold_pad = true;
             self.controls.clear();
             self.last = Instant::now();
@@ -1445,7 +1485,7 @@ impl Game {
             UiShown::Panel(w, h)
         } else if self.recap.active() {
             UiShown::Recap(w, h)
-        } else if self.menus.options_active(self.ticks) || self.menus.pause_active(self.ticks) {
+        } else if (self.menus.options_active(self.ticks) && self.controls.original_options) || self.menus.pause_active(self.ticks) {
             UiShown::Strip(w, h)
         } else {
             UiShown::Nothing

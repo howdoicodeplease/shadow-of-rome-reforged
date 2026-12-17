@@ -120,6 +120,70 @@ pub const ACTION_LABELS: &[&str] = &[
     "Switch lock-on target",
 ];
 
+/// Which character's controls are live (and shown in the menu): 0
+/// Agrippa, 1 Octavianus, 2 the chariot (`crate::game_options::CHARACTERS`).
+static LIVE_CHARACTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The character whose controls are live.
+pub fn live_character() -> usize {
+    LIVE_CHARACTER.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// What action `a` does for character `ch` (from the game's own Control
+/// Explanation screens).
+pub fn action_label(ch: usize, a: usize) -> &'static str {
+    match (ch, a) {
+        // Octavianus: Triangle sneaks along walls, L1 walks.
+        (1, 12) => "Sneak along walls",
+        (1, 13) => "Walk",
+        (1, 4) => "Walk (hold, stick)",
+        // The chariot.
+        (2, 0) => "Unused",
+        (2, 1) => "Unused",
+        (2, 2) => "Steer left",
+        (2, 3) => "Steer right",
+        (2, 4) => "Unused",
+        (2, 9) => "Accelerate",
+        (2, 10) => "Attack with weapons",
+        (2, 11) => "Slow down",
+        (2, 12) => "Guard",
+        (2, 13) => "Left slide attack",
+        (2, 14) => "Right slide attack",
+        (2, 19) => "Pause",
+        (2, 5..=8) => ACTION_LABELS[a],
+        (2, _) => "Unused",
+        _ => ACTION_LABELS[a],
+    }
+}
+
+/// Short name for action `a` on the keyboard picture, per character.
+pub fn action_tag(ch: usize, a: usize) -> &'static str {
+    match (ch, a) {
+        (1, 12) => "Sneak",
+        (1, 13) => "Walk",
+        (2, 2) => "Steer L",
+        (2, 3) => "Steer R",
+        (2, 9) => "Accel",
+        (2, 10) => "Attack",
+        (2, 11) => "Slow",
+        (2, 12) => "Guard",
+        (2, 13) => "Slide L",
+        (2, 14) => "Slide R",
+        (2, 19) => "Pause",
+        (2, 5..=8) => ACTION_TAGS[a],
+        (2, _) => "Unused",
+        _ => ACTION_TAGS[a],
+    }
+}
+
+/// Button combinations the game reads for each character (shown with the
+/// character row).
+pub const COMBOS: [&str; 3] = [
+    "Square + Cross: get attention.",
+    "L1 + R1: hide item. Square + Cross: whistle.",
+    "Left stick steers, right stick moves the camera.",
+];
+
 /// The PS2 button behind each action, `None` for sticks and walk.
 pub const ACTION_PS2: &[Option<&str>] = &[
     None, None, None, None, None, None, None, None, None,
@@ -191,6 +255,15 @@ pub struct Controls {
     switch_edge: bool,
     /// Set when a key or mouse input arrived since `take_used`.
     used: bool,
+    /// The character whose bindings are live (`lists`, `pad_map`).
+    character: usize,
+    /// Bindings of the characters that are not live: Agrippa's always,
+    /// Octavianus's and the chariot's only when they differ from
+    /// Agrippa's (otherwise they follow his).
+    saved: [Option<(Vec<Vec<Input>>, crate::gamepad::PadMap)>; 3],
+    /// The game's Options screen (title and pause menus): `false` opens the
+    /// PC settings in its place, `true` keeps the original screen.
+    pub original_options: bool,
 }
 
 impl Controls {
@@ -232,6 +305,9 @@ impl Controls {
             switch_prev: false,
             switch_edge: false,
             used: false,
+            character: 0,
+            saved: [None, None, None],
+            original_options: false,
             invert_y: false,
             held: HashMap::new(),
             wheel: [0; 2],
@@ -243,9 +319,38 @@ impl Controls {
             captured: false,
         };
         let mut seen: Vec<&str> = Vec::new();
+        // [octavianus] and [chariot] sections hold those characters' own
+        // bindings; they start from Agrippa's (the lines above them).
+        let mut sec = 0usize;
+        let mut store: [Option<(Vec<Vec<Input>>, crate::gamepad::PadMap)>; 3] = [None, None, None];
         for (n, line) in text.lines().enumerate() {
             let line = line.split(['#', ';']).next().unwrap_or("").trim();
-            if line.is_empty() || line.starts_with('[') {
+            if line.is_empty() {
+                continue;
+            }
+            if line.starts_with('[') {
+                let new = match line.trim_matches(['[', ']', ' ']).to_ascii_lowercase().as_str() {
+                    "octavianus" => 1,
+                    "chariot" => 2,
+                    _ => 0,
+                };
+                if new != sec {
+                    store[sec] = Some((std::mem::take(&mut c.lists), c.pad_map));
+                    if sec == 0 {
+                        // Agrippa's are complete now: fill what the file left out.
+                        c.lists = store[0].take().map(|x| x.0).unwrap_or_default();
+                        for (i, &(name, _, def)) in ACTIONS.iter().enumerate() {
+                            if !seen.contains(&name) {
+                                c.bind_list(i, def, "default");
+                                seen.push(name);
+                            }
+                        }
+                        store[0] = Some((std::mem::take(&mut c.lists), c.pad_map));
+                    }
+                    let base = store[0].clone().unwrap_or_else(|| (vec![Vec::new(); ACTIONS.len()], Default::default()));
+                    (c.lists, c.pad_map) = store[new].take().unwrap_or(base);
+                    sec = new;
+                }
                 continue;
             }
             let Some((k, v)) = line.split_once('=') else {
@@ -272,6 +377,7 @@ impl Controls {
                 "crouch_mode" => c.crouch_toggle = v.eq_ignore_ascii_case("toggle"),
                 "lockon_marker" => c.lockon_marker = !matches!(v, "0" | "false" | "no" | "off"),
                 "local_coop" => c.local_coop = matches!(v, "1" | "true" | "yes" | "on"),
+                "options_menu" => c.original_options = v.eq_ignore_ascii_case("original"),
                 "skip_cutscenes" => c.skip_cutscenes = !matches!(v, "0" | "false" | "no" | "off"),
                 "menu_circle_goes_back" => {
                     c.circle_back = !matches!(v, "0" | "false" | "no" | "off")
@@ -300,11 +406,20 @@ impl Controls {
                         );
                         continue;
                     };
-                    seen.push(name);
                     let i = ACTIONS.iter().position(|a| a.0 == name).unwrap_or(0);
+                    if sec > 0 {
+                        // A section's line replaces the binding it started with.
+                        c.lists[i].clear();
+                    } else {
+                        seen.push(name);
+                    }
                     c.bind_list(i, v, &format!("{}:{}", path.display(), n + 1));
                 }
             }
+        }
+        if sec != 0 {
+            store[sec] = Some((std::mem::take(&mut c.lists), c.pad_map));
+            (c.lists, c.pad_map) = store[0].take().unwrap_or_default();
         }
         // Actions missing from an older file keep their defaults.
         for (i, &(name, _, def)) in ACTIONS.iter().enumerate() {
@@ -312,8 +427,74 @@ impl Controls {
                 c.bind_list(i, def, "default");
             }
         }
+        // A section the same as Agrippa's just follows his.
+        for k in 1..3 {
+            c.saved[k] = store[k].take().filter(|x| x.0 != c.lists || x.1 != c.pad_map);
+        }
+        LIVE_CHARACTER.store(0, std::sync::atomic::Ordering::Relaxed);
         c.rebuild();
         c
+    }
+
+    /// The character whose bindings are live.
+    pub fn character(&self) -> usize {
+        self.character
+    }
+
+    /// Makes character `ch`'s bindings live (0 Agrippa, 1 Octavianus, 2
+    /// the chariot). Returns true when they changed; then the controller
+    /// map (`pad_map`) must be handed to the controller again.
+    pub fn set_character(&mut self, ch: usize) -> bool {
+        let ch = ch.min(2);
+        if ch == self.character {
+            return false;
+        }
+        let live = (std::mem::take(&mut self.lists), self.pad_map);
+        let old = self.character;
+        if old == 0 {
+            self.saved[0] = Some(live);
+        } else {
+            // Kept only when it differs from Agrippa's.
+            let same = self.saved[0].as_ref().is_some_and(|a| *a == live);
+            self.saved[old] = (!same).then_some(live);
+        }
+        let set = if ch == 0 {
+            self.saved[0].take()
+        } else {
+            self.saved[ch].take().or_else(|| self.saved[0].clone())
+        };
+        let (lists, map) = set.unwrap_or_else(|| (vec![Vec::new(); ACTIONS.len()], Default::default()));
+        let before = self.pad_map;
+        self.lists = lists;
+        self.pad_map = map;
+        self.character = ch;
+        LIVE_CHARACTER.store(ch, std::sync::atomic::Ordering::Relaxed);
+        self.rebuild();
+        self.held.clear();
+        let _ = before;
+        true
+    }
+
+    /// True when character `ch` (1 or 2) has bindings of its own.
+    pub fn has_own(&self, ch: usize) -> bool {
+        match ch {
+            0 => true,
+            c if c == self.character => self.saved[0].as_ref().is_some_and(|a| a.0 != self.lists || a.1 != self.pad_map),
+            c => self.saved.get(c).is_some_and(Option::is_some),
+        }
+    }
+
+    /// Makes the live character follow Agrippa's bindings again.
+    pub fn copy_agrippa(&mut self) {
+        if self.character == 0 {
+            return;
+        }
+        if let Some((l, p)) = self.saved[0].clone() {
+            self.lists = l;
+            self.pad_map = p;
+            self.rebuild();
+            self.held.clear();
+        }
     }
 
     fn bind_list(&mut self, action: usize, list: &str, at: &str) {
@@ -450,7 +631,10 @@ impl Controls {
              # A marker over the target you are locked on to.\n\
              lockon_marker = {}\n\
              # Local co-op: Start on a second controller joins as player 2.\n\
-             local_coop = {}\n\n",
+             local_coop = {}\n\
+             # The game's Options screen: pc (opens these settings in its place)\n\
+             # or original (the original screen).\n\
+             options_menu = {}\n\n",
             round2(self.sensitivity),
             self.invert_y,
             self.native_camera,
@@ -464,15 +648,21 @@ impl Controls {
             if self.crouch_toggle { "toggle" } else { "hold" },
             self.lockon_marker,
             self.local_coop,
+            if self.original_options { "original" } else { "pc" },
         );
-        for (i, &(name, _, _)) in ACTIONS.iter().enumerate() {
-            let list: Vec<String> = self.lists[i].iter().filter_map(|&x| input_name(x)).collect();
-            s.push_str(&format!("{name} = {}\n", list.join(", ")));
-        }
-        s.push_str(PAD_HEADER);
-        for (i, &(_, name, _)) in crate::gamepad::PS2_BUTTONS.iter().enumerate() {
-            let b = crate::gamepad::button_name(self.pad_map.0[i]).unwrap_or("South");
-            s.push_str(&format!("{name} = {b}\n"));
+        // Agrippa's bindings first, then the other characters' own ones.
+        let live = (self.lists.clone(), self.pad_map);
+        let agrippa = if self.character == 0 { live.clone() } else { self.saved[0].clone().unwrap_or_else(|| live.clone()) };
+        write_set(&mut s, &agrippa.0, &agrippa.1);
+        for (k, sec) in [(1, "octavianus"), (2, "chariot")] {
+            let own = if k == self.character { (live != agrippa).then(|| live.clone()) } else { self.saved[k].clone() };
+            if let Some((l, p)) = own {
+                s.push_str(&format!(
+                    "\n# {} has bindings of its own (the same names as above).\n[{sec}]\n",
+                    crate::game_options::CHARACTERS[k]
+                ));
+                write_set(&mut s, &l, &p);
+            }
         }
         s
     }
@@ -653,6 +843,19 @@ fn axis(v: f32) -> u8 {
     let v = v.clamp(-1.0, 1.0);
     let s = if v < 0.0 { 128.0 } else { 127.0 };
     (128.0 + v * s).round().clamp(0.0, 255.0) as u8
+}
+
+/// Writes one set of key and controller bindings.
+fn write_set(s: &mut String, lists: &[Vec<Input>], pad: &crate::gamepad::PadMap) {
+    for (i, &(name, _, _)) in ACTIONS.iter().enumerate() {
+        let list: Vec<String> = lists[i].iter().filter_map(|&x| input_name(x)).collect();
+        s.push_str(&format!("{name} = {}\n", list.join(", ")));
+    }
+    s.push_str(PAD_HEADER);
+    for (i, &(_, name, _)) in crate::gamepad::PS2_BUTTONS.iter().enumerate() {
+        let b = crate::gamepad::button_name(pad.0[i]).unwrap_or("South");
+        s.push_str(&format!("{name} = {b}\n"));
+    }
 }
 
 const HEADER: &str = "# Shadow of Rome: Reforged keyboard and mouse controls (pad 1).\n\
@@ -857,6 +1060,39 @@ fn key_code(n: &str) -> Option<KeyCode> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn characters_have_their_own_bindings() {
+        let mut c = Controls::parse(&default_file(), &PathBuf::from("controls.ini"));
+        let agrippa = c.bindings(9).to_vec();
+        // Octavianus follows Agrippa until changed.
+        assert!(c.set_character(1));
+        assert_eq!(c.bindings(9), &agrippa[..]);
+        assert!(!c.has_own(1));
+        c.set_binding(9, 0, Some(Input::Key(KeyCode::KeyJ))).unwrap();
+        c.pad_map.assign(0, gilrs::Button::North);
+        assert!(c.has_own(1));
+        // Back to Agrippa: his are untouched.
+        c.set_character(0);
+        assert_eq!(c.bindings(9), &agrippa[..]);
+        assert_eq!(c.pad_map, crate::gamepad::PadMap::default());
+        // The chariot still follows Agrippa.
+        c.set_character(2);
+        assert_eq!(c.bindings(9), &agrippa[..]);
+        assert!(!c.has_own(2));
+        // The file keeps Octavianus's section and reads back the same.
+        let text = c.to_file();
+        assert!(text.contains("[octavianus]") && !text.contains("[chariot]"), "{text}");
+        let mut d = Controls::parse(&text, &PathBuf::from("controls.ini"));
+        assert_eq!(d.bindings(9), &agrippa[..]);
+        d.set_character(1);
+        assert_eq!(d.bindings(9)[0], Input::Key(KeyCode::KeyJ));
+        assert_eq!(d.pad_map.0[0], gilrs::Button::North);
+        d.copy_agrippa();
+        assert!(!d.has_own(1));
+        assert_eq!(action_label(2, 9), "Accelerate");
+        assert_eq!(action_label(1, 12), "Sneak along walls");
+    }
 
     #[test]
     fn defaults_parse_and_drive_the_pad() {

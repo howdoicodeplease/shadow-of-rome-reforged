@@ -24,7 +24,7 @@ use winit::keyboard::KeyCode;
 
 use crate::display::{language_index, Aspect, Display, Hud, Mode, SaveFolder, ASPECTS, FOV_MAX, FOV_MIN, LANGUAGES};
 use crate::gamepad::{button_label, MenuPad, PadKind, PS2_BUTTONS};
-use crate::input::{display_name, Controls, Input, ACTION_LABELS, ACTION_PS2, ACTION_TAGS};
+use crate::input::{display_name, Controls, Input, ACTION_LABELS, ACTION_PS2};
 use crate::pad::{self, Id as PadId, Kind as PadKind2, PadOptions};
 use crate::ui::{rgb, Canvas, Face, Fonts, Rgba};
 use sor_render::effects::{Effect, Mode as EffectMode};
@@ -83,7 +83,15 @@ const INK: Rgba = rgb(0x2a1a0d, 1.0);
 /// A row's bar.
 const BAR: Rgba = rgb(0x7a6652, 0.55);
 
-const TABS: [&str; 6] = ["Display", "Keyboard & Mouse", "Controller", "General", "Audio", "Extras"];
+const TABS: [&str; 6] = ["Display", "Keyboard", "Controller", "Game", "Audio", "Extras"];
+/// The order the tabs are shown in (indices into `TABS`): the game's own
+/// options first, then picture, sound and controls.
+const ORDER: [usize; 6] = [3, 0, 4, 1, 2, 5];
+
+/// Where tab `t` (index into `TABS`) is shown.
+fn tab_pos(t: usize) -> usize {
+    ORDER.iter().position(|&x| x == t).unwrap_or(0)
+}
 /// The Extras tab (`crate::modern`).
 const EXTRAS_TAB: usize = 5;
 /// The Audio tab (`crate::audio`).
@@ -276,6 +284,24 @@ enum Item {
     Audio3d,
     /// Smooth sound (`AudioOptions::smooth`).
     SmoothSound,
+    /// The game's own options (`crate::game_options`): subtitles,
+    /// tutorial messages, violence, blood.
+    GameSubtitles,
+    GameTutorial,
+    GameViolence,
+    GameBlood,
+    /// The game's camera options: up/down and left/right reverse, auto
+    /// camera; and Auto Lock.
+    CamUd,
+    CamLr,
+    AutoCamera,
+    AutoLock,
+    /// Whose controls the keyboard and controller pages show and change:
+    /// Agrippa, Octavianus or the chariot.
+    Character,
+    /// The game's Options screen: the PC settings in its place, or the
+    /// original screen (`Controls::original_options`).
+    OptionsScreen,
 }
 
 /// The Custom level's percentage sliders.
@@ -330,7 +356,7 @@ fn items(tab: usize) -> Vec<Item> {
             v
         }
         1 => {
-            let mut v = vec![Header("Mouse"), OrbitCamera, MouseCamera, Sensitivity, InvertY, Header("Movement and camera")];
+            let mut v = vec![Header("Character"), Character, Header("Mouse"), OrbitCamera, MouseCamera, Sensitivity, InvertY, Header("Movement and camera")];
             v.extend((0..9).map(Key));
             v.push(Header("Buttons"));
             v.extend((9..ACTION_LABELS.len()).map(Key));
@@ -340,7 +366,7 @@ fn items(tab: usize) -> Vec<Item> {
             v
         }
         2 => {
-            let mut v = vec![Header("Menus"), Confirm, Header("Lock-on and crouch"), LockMode, CrouchMode];
+            let mut v = vec![Header("Character"), Character, Header("Camera"), CamUd, CamLr, AutoCamera, Header("Lock-on and crouch"), LockMode, AutoLock, LockMarker, CrouchMode];
             v.extend([Header("Local co-op"), Coop]);
             v.extend(pad::ROWS.iter().map(|r| if r.kind == PadKind2::Header { Header(r.label) } else { PadRow(r.id) }));
             v.push(Header("Buttons"));
@@ -365,7 +391,15 @@ fn items(tab: usize) -> Vec<Item> {
             v
         }
         _ => vec![
-            Header("Game"),
+            Header("Game options"),
+            GameSubtitles,
+            GameTutorial,
+            GameViolence,
+            GameBlood,
+            Header("Menus"),
+            Confirm,
+            OptionsScreen,
+            Header("Story and speed"),
             Skip,
             Octavianus,
             OctCutscenes,
@@ -660,21 +694,21 @@ impl SettingsMenu {
         if self.embedded {
             v.push(self.game_tab);
         }
-        v.extend(TABS);
+        v.extend(ORDER.iter().map(|&t| TABS[t]));
         v
     }
 
     /// Steps to the previous (-1) or next (+1) tab. From the PC pages'
     /// first tab, back steps onto the game's own Options page.
     fn step_tab(&mut self, dir: i32) -> Effects {
+        let p = tab_pos(self.tab) as i32 + dir;
         if self.embedded {
-            let t = self.tab as i32 + dir;
-            if t < 0 {
+            if p < 0 {
                 return self.close();
             }
-            self.set_tab(t.min(TABS.len() as i32 - 1) as usize);
+            self.set_tab(ORDER[p.min(TABS.len() as i32 - 1) as usize]);
         } else {
-            self.set_tab(((self.tab as i32 + dir).rem_euclid(TABS.len() as i32)) as usize);
+            self.set_tab(ORDER[p.rem_euclid(TABS.len() as i32) as usize]);
         }
         Effects::default()
     }
@@ -685,9 +719,9 @@ impl SettingsMenu {
             if i == 0 {
                 return self.close();
             }
-            self.set_tab(i - 1);
+            self.set_tab(ORDER[(i - 1).min(TABS.len() - 1)]);
         } else {
-            self.set_tab(i);
+            self.set_tab(ORDER[i.min(TABS.len() - 1)]);
         }
         Effects::default()
     }
@@ -751,6 +785,7 @@ impl SettingsMenu {
             || matches!(item, Item::ExRow(id) if ctx.display.modern.greyed(id))
             || (matches!(item, Item::OctCutscenes | Item::OctRecap | Item::OctCoins)
                 && ctx.display.octavian == sor_machine::octavian::Mode::Play)
+            || (is_game_item(item) && crate::game_options::get().is_none())
     }
 
     /// Changes `item` one step in `dir` (-1, +1), or (0) activates it.
@@ -1149,7 +1184,43 @@ impl SettingsMenu {
             Item::OrbitCamera => c.orbit_camera = !c.orbit_camera,
             Item::LockMode => c.lockon_toggle = !c.lockon_toggle,
             Item::CrouchMode => c.crouch_toggle = !c.crouch_toggle,
-            Item::LockMarker => c.lockon_marker = !c.lockon_marker,
+            Item::LockMarker => {
+                // Off -> PC marker -> the game's icon -> both.
+                let g = crate::game_options::get().map_or(false, |g| g.lock_icon);
+                let i = usize::from(c.lockon_marker) + 2 * usize::from(g);
+                let j = cycle(i, 4);
+                c.lockon_marker = j & 1 != 0;
+                crate::game_options::set(|g| g.lock_icon = j & 2 != 0);
+            }
+            Item::GameSubtitles => {
+                crate::game_options::set(|g| g.subtitles = !g.subtitles);
+            }
+            Item::GameTutorial => {
+                crate::game_options::set(|g| g.tutorial = !g.tutorial);
+            }
+            Item::GameViolence => {
+                crate::game_options::set(|g| g.violence = !g.violence);
+            }
+            Item::GameBlood => {
+                crate::game_options::set(|g| g.blood = cycle(g.blood.min(2) as usize, 3) as u8);
+            }
+            Item::CamUd => {
+                crate::game_options::set(|g| g.cam_ud_reverse = !g.cam_ud_reverse);
+            }
+            Item::CamLr => {
+                crate::game_options::set(|g| g.cam_lr_reverse = !g.cam_lr_reverse);
+            }
+            Item::AutoCamera => {
+                crate::game_options::set(|g| g.auto_camera = !g.auto_camera);
+            }
+            Item::AutoLock => {
+                crate::game_options::set(|g| g.auto_lock = !g.auto_lock);
+            }
+            Item::Character => {
+                c.set_character(cycle(c.character(), 3));
+                fx.pads = true;
+            }
+            Item::OptionsScreen => c.original_options = !c.original_options,
             Item::Coop => c.local_coop = !c.local_coop,
             Item::MouseCamera => c.native_camera = !c.native_camera,
             Item::Confirm => c.circle_back = !c.circle_back,
@@ -1281,11 +1352,25 @@ impl SettingsMenu {
                 if dir != 0 {
                     return fx;
                 }
-                c.reset_keys();
-                self.say("Keyboard and mouse set back to the defaults.");
+                if c.character() > 0 {
+                    c.copy_agrippa();
+                    fx.pads = true;
+                    self.say(format!("{} uses Agrippa's controls again.", crate::game_options::CHARACTERS[c.character()]));
+                } else {
+                    c.reset_keys();
+                    self.say("Keyboard and mouse set back to the defaults.");
+                }
             }
             Item::ResetPad => {
                 if dir != 0 {
+                    return fx;
+                }
+                if c.character() > 0 {
+                    c.copy_agrippa();
+                    fx.pads = true;
+                    self.say(format!("{} uses Agrippa's controls again.", crate::game_options::CHARACTERS[c.character()]));
+                    self.dirty = true;
+                    save(item, ctx);
                     return fx;
                 }
                 c.pad_map = Default::default();
@@ -1659,26 +1744,30 @@ impl SettingsMenu {
 
         // Tabs, with the bumper / key names either side.
         let names = self.tab_names();
-        let shown = self.tab + usize::from(self.embedded);
-        let tabs_x0 = 190.0;
-        let tw = (PW - 2.0 * tabs_x0) / names.len() as f32;
+        let shown = tab_pos(self.tab) + usize::from(self.embedded);
+        let (lk, rk) = tab_keys(ctx);
+        let rw = key_cap_width(f, s, &rk);
+        // Between the key hints; each name gets its own width plus an
+        // even gap, and the type shrinks a little if they would not fit.
+        let (tabs_x0, tabs_x1) = (104.0 + key_cap_width(f, s, &lk) + 28.0, PW - 104.0 - rw - 28.0);
+        let (size, slots) = tab_layout(f, s, &names, tabs_x1 - tabs_x0, 23.0, 17.0, 40.0);
         for (i, name) in names.iter().enumerate() {
-            let tx = tabs_x0 + tw * i as f32;
+            let (tx, tw) = (tabs_x0 + slots[i].0, slots[i].1);
             let on = i == shown;
             let hover = self.mouse_hit_is(Hit::Tab(i));
             let col = if on { GOLD } else if hover { PARCH } else { MUTED };
             let up = name.to_uppercase();
-            c.text_centred(f, Face::Cinzel, r(23.0), r(tx + tw / 2.0), r(160.0), &up, col);
-            if on {
-                let lw = Canvas::measure(f, Face::Cinzel, r(23.0), &up) / s;
-                c.rect(r(tx + tw / 2.0 - lw / 2.0), r(170.0), r(lw), r(2.5), GOLD);
-                c.diamond(r(tx + tw / 2.0), r(171.0), r(5.0), GOLD);
+            c.text_centred(f, Face::Cinzel, r(size), r(tx + tw / 2.0), r(160.0), &up, col);
+            if on || hover {
+                let lw = Canvas::measure(f, Face::Cinzel, r(size), &up) / s;
+                c.rect(r(tx + tw / 2.0 - lw / 2.0), r(170.0), r(lw), r(if on { 2.5 } else { 1.0 }), if on { GOLD } else { GOLD_DIM });
+                if on {
+                    c.diamond(r(tx + tw / 2.0), r(171.0), r(5.0), GOLD);
+                }
             }
             hits.push((Rect { x: tx, y: 128.0, w: tw, h: 52.0 }, Hit::Tab(i)));
         }
-        let (lk, rk) = tab_keys(ctx);
         key_cap(&mut c, f, s, 104.0, 134.0, &lk, GOLD_DIM, GOLD);
-        let rw = key_cap_width(f, s, &rk);
         key_cap(&mut c, f, s, PW - 104.0 - rw, 134.0, &rk, GOLD_DIM, GOLD);
         c.rect(r(96.0), r(184.0), r(PW - 192.0), r(1.0), [GOLD_DIM[0], GOLD_DIM[1], GOLD_DIM[2], 0.7]);
 
@@ -1726,7 +1815,7 @@ impl SettingsMenu {
             if let Some(a) = ps2 {
                 if let Some(p) = ACTION_PS2[a] {
                     let pw = Canvas::measure(f, Face::Belleza, r(17.0), p) / s;
-                    if ACTION_LABELS[a] != p && co.label + lw + 10.0 + pw < co.vx0 - 8.0 {
+                    if crate::input::action_label(crate::input::live_character(), a) != p && co.label + lw + 10.0 + pw < co.vx0 - 8.0 {
                         let pc = if sel { [INK[0], INK[1], INK[2], 0.6] } else { GREY };
                         c.text(f, Face::Belleza, r(17.0), r(co.label + lw + 10.0), r(y + 33.0), p, pc);
                     }
@@ -1750,11 +1839,11 @@ impl SettingsMenu {
         let help = match (&self.note, self.listen) {
             (_, Some(Listen::Key { action, .. })) => format!(
                 "Press a key or mouse button for {}. Esc cancels.",
-                ACTION_LABELS[action]
+                crate::input::action_label(crate::input::live_character(), action)
             ),
             (_, Some(Listen::Pad { index, .. })) => format!(
                 "Press a controller button for {}. Esc or a click cancels.",
-                ACTION_LABELS[9 + index]
+                crate::input::action_label(crate::input::live_character(), 9 + index)
             ),
             (Some((n, _)), None) => n.clone(),
             (None, None) => cur.map_or(String::new(), |i| help(i, ctx)),
@@ -1954,7 +2043,7 @@ impl SettingsMenu {
                 c.text_centred(f, Face::Belleza, r(11.5), r(x + w / 2.0), r(y + h - 6.0), t, MUTED);
             }
             if let Some(a) = act {
-                let tag = ACTION_TAGS[a];
+                let tag = crate::input::action_tag(crate::input::live_character(), a);
                 c.text_centred(f, Face::Belleza, r(12.5), r(x + w / 2.0), r(y + h - 6.0), tag, if on { PARCH } else { GOLD });
             }
         }
@@ -1989,7 +2078,7 @@ impl SettingsMenu {
             let col = if on { GOLD } else { GOLD_DIM };
             c.line((r(px), r(py)), (r(lx - 12.0), r(ly - 6.0)), r(if on { 2.0 } else { 1.0 }), [col[0], col[1], col[2], 0.8]);
             c.diamond(r(px), r(py), r(4.0), col);
-            let what = action_of(inp).map_or("—", |a| ACTION_LABELS[a]);
+            let what = action_of(inp).map_or("—", |a| crate::input::action_label(crate::input::live_character(), a));
             let w = c.text(f, Face::Belleza, r(17.0), r(lx), r(ly), names[k], if on { GOLD } else { MUTED }) / s;
             c.text(f, Face::Belleza, r(19.0), r(lx + w.max(118.0) + 12.0), r(ly), what, if on { GOLD } else { PARCH });
         }
@@ -2010,7 +2099,7 @@ impl SettingsMenu {
             _ => None,
         };
         // What a physical button does: the PS2 button mapped to it.
-        let does = |b: Button| map.0.iter().position(|&x| x == b).map(|i| ACTION_LABELS[9 + i]);
+        let does = |b: Button| map.0.iter().position(|&x| x == b).map(|i| crate::input::action_label(crate::input::live_character(), 9 + i));
         let (cx, cy) = (500.0, 470.0);
         let body = rgb(0x2e2218, 1.0);
         let edge = GOLD_DIM;
@@ -2024,7 +2113,7 @@ impl SettingsMenu {
             let (pw, ph) = (p.w as f32, p.h as f32);
             let (ix, iy) = (cx - PIC_W / 2.0, cy + 10.0 - ph / s / 2.0);
             // image_rotated draws into a pw-wide square, centred.
-            c.image_rotated(&p.rgba, p.w, p.h, r(ix), r(iy) - (pw - ph) / 2.0, pw, 0.0);
+            c.image_rotated(&p.rgba, p.w, p.h, r(ix).round(), r(iy).round() - (pw - ph) / 2.0, pw, 0.0);
             for (k, pt) in pts.iter_mut().enumerate() {
                 if let Some((ax, ay, ar)) = p.anchor(pt.0) {
                     pt.1 = (ix + ax / s, iy + ay / s);
@@ -2173,7 +2262,14 @@ impl SettingsMenu {
         let s = (ph / 1080.0).max(0.4);
         let f = &self.fonts;
         let r = |v: f32| v * s;
-        let sw = 830.0;
+        let names: Vec<&str> = std::iter::once(self.game_tab).chain(ORDER.iter().map(|&t| TABS[t])).collect();
+        let (lk, rk) = tab_keys(ctx);
+        let (lw, rw) = (key_cap_width(f, s, &lk), key_cap_width(f, s, &rk));
+        // Wide enough for every name at a comfortable size with even gaps,
+        // and never past the picture's right edge.
+        let natural: f32 = names.iter().map(|n| Canvas::measure(f, Face::Cinzel, r(20.0), &n.to_uppercase()) / s + 34.0).sum();
+        let room = if self.game_tab == PAUSE_TAB { pw / s - 40.0 } else { pw * 0.53 / s };
+        let sw = (natural + lw + rw + 44.0).clamp(830.0, room.max(830.0));
         let cw = r(sw).ceil() as u32;
         let ch = r(70.0).ceil() as u32;
         // The pause menu is a small scroll over the live scene, so there
@@ -2187,42 +2283,66 @@ impl SettingsMenu {
             c.rect(0.0, 0.0, cw as f32, ch as f32, rgb(0x3b2d21, 0.35));
             c.rect(0.0, r(68.0), cw as f32, r(1.5), [INK[0], INK[1], INK[2], 0.6]);
         }
-        let (lk, rk) = tab_keys(ctx);
         let ink_dim = [INK[0], INK[1], INK[2], 0.7];
         key_cap(&mut c, f, s, 10.0, 20.0, &lk, ink_dim, PARCH);
-        let rw = key_cap_width(f, s, &rk);
         key_cap(&mut c, f, s, sw - 10.0 - rw, 20.0, &rk, ink_dim, PARCH);
         let (x0, y0) = if pause {
             ((px + (pw - cw as f32) / 2.0).max(0.0) as u32, (py + ph * 0.035).max(0.0) as u32)
         } else {
-            ((px + pw * 0.455).max(0.0) as u32, (py + ph * 0.115).max(0.0) as u32)
+            // Right of the "OPTIONS" title, kept inside the picture.
+            let x = (px + pw * 0.455).min(px + pw - cw as f32 - pw * 0.012);
+            (x.max(0.0) as u32, (py + ph * 0.115).max(0.0) as u32)
         };
-        let names: Vec<&str> = std::iter::once(self.game_tab).chain(TABS).collect();
-        let lw = key_cap_width(f, s, &lk);
-        let inner0 = 10.0 + lw + 12.0;
-        let inner1 = sw - 10.0 - rw - 12.0;
-        let widths: Vec<f32> = names.iter().map(|n| Canvas::measure(f, Face::Cinzel, r(21.0), &n.to_uppercase()) / s).collect();
-        let gap = ((inner1 - inner0) - widths.iter().sum::<f32>()) / names.len() as f32;
-        let mut tx = inner0 + gap / 2.0;
+        let inner0 = 10.0 + lw + 14.0;
+        let inner1 = sw - 10.0 - rw - 14.0;
+        let (size, slots) = tab_layout(f, s, &names, inner1 - inner0, 20.0, 15.0, 26.0);
         self.strip_hits.clear();
         for (i, name) in names.iter().enumerate() {
-            let tw = widths[i];
-            let hover = i > 0 && self.strip_hover == Some(i - 1);
-            let col = if i == 0 || hover { INK } else { [INK[0], INK[1], INK[2], 0.8] };
+            let (sx, slot) = (inner0 + slots[i].0, slots[i].1);
             let up = name.to_uppercase();
-            c.text(f, Face::Cinzel, r(21.0), r(tx), r(43.0), &up, col);
+            let tw = Canvas::measure(f, Face::Cinzel, r(size), &up) / s;
+            let tx = sx + (slot - tw) / 2.0;
+            let hover = i > 0 && self.strip_hover == Some(ORDER[i - 1]);
+            let col = if i == 0 || hover { INK } else { [INK[0], INK[1], INK[2], 0.8] };
+            c.text(f, Face::Cinzel, r(size), r(tx), r(43.0), &up, col);
             if i == 0 || hover {
                 c.rect(r(tx), r(51.0), r(tw), r(2.0), INK);
             }
             if i == 0 {
                 c.diamond(r(tx + tw / 2.0), r(52.0), r(4.5), INK);
+                // A thin divider between the game's page and the PC pages.
+                c.rect(r(sx + slot + 1.0), r(18.0), r(1.2), r(34.0), [INK[0], INK[1], INK[2], 0.45]);
             } else {
-                self.strip_hits.push(([x0 as f32 + r(tx - gap / 2.0), y0 as f32, r(tw + gap), ch as f32], i - 1));
+                self.strip_hits.push(([x0 as f32 + r(sx), y0 as f32, r(slot), ch as f32], ORDER[i - 1]));
             }
-            tx += tw + gap;
         }
         Some((c, x0, y0))
     }
+}
+
+/// Lays out a row of tab names across `width` design units: the largest
+/// type size from `size` down to `min` at which every name fits with at
+/// least `gap` between names, the room left shared out evenly. Returns the
+/// size and each name's slot (start, width), the name centred in it.
+fn tab_layout(f: &Fonts, s: f32, names: &[&str], width: f32, size: f32, min: f32, gap: f32) -> (f32, Vec<(f32, f32)>) {
+    let widths = |sz: f32| -> Vec<f32> { names.iter().map(|n| Canvas::measure(f, Face::Cinzel, sz * s, &n.to_uppercase()) / s).collect() };
+    let mut sz = size;
+    let mut w = widths(sz);
+    while sz > min && w.iter().sum::<f32>() + gap * names.len() as f32 > width {
+        sz -= 0.5;
+        w = widths(sz);
+    }
+    let spare = ((width - w.iter().sum::<f32>()) / names.len().max(1) as f32).max(0.0);
+    let mut x = 0.0;
+    let slots = w
+        .iter()
+        .map(|&tw| {
+            let slot = (tw + spare, x);
+            x += tw + spare;
+            (slot.1, slot.0)
+        })
+        .collect();
+    (sz, slots)
 }
 
 fn slider_bar(tab: usize) -> (f32, f32) {
@@ -2492,6 +2612,9 @@ fn save(item: Item, ctx: &mut Ctx) {
             ctx.display.save()
         }
         Item::Header(_) | Item::OpenSaves | Item::ExportAssets | Item::OpenExport => {}
+        // The game's own settings live in its memory and are saved with
+        // its system data.
+        i if is_game_item(i) => {}
         Item::AudioDevice | Item::Volume(_) | Item::PadSpeaker | Item::SpeakerVolume | Item::Audio3d | Item::SmoothSound => crate::audio::options().save(),
         Item::PadRow(_) => ctx.pad.save(),
         Item::ExRow(_) => ctx.display.modern.save(),
@@ -2501,6 +2624,14 @@ fn save(item: Item, ctx: &mut Ctx) {
         i if PERCENTS.contains(&i) => ctx.display.difficulty.save(),
         _ => ctx.controls.save(),
     }
+}
+
+/// Rows that show the game's own settings (`crate::game_options`).
+fn is_game_item(item: Item) -> bool {
+    matches!(
+        item,
+        Item::GameSubtitles | Item::GameTutorial | Item::GameViolence | Item::GameBlood | Item::CamUd | Item::CamLr | Item::AutoCamera | Item::AutoLock
+    )
 }
 
 fn pad_ps2_name(i: usize) -> &'static str {
@@ -2579,12 +2710,24 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::LockMode => "Lock-on".into(),
         Item::CrouchMode => "Crouch".into(),
         Item::LockMarker => "Lock-on marker".into(),
+        Item::GameSubtitles => "Subtitles".into(),
+        Item::GameTutorial => "Tutorial messages".into(),
+        Item::GameViolence => "Violence".into(),
+        Item::GameBlood => "Blood".into(),
+        Item::CamUd => "Camera up / down".into(),
+        Item::CamLr => "Camera left / right".into(),
+        Item::AutoCamera => "Auto camera".into(),
+        Item::AutoLock => "Auto lock".into(),
+        Item::Character => "Controls for".into(),
+        Item::OptionsScreen => "Game's Options screen".into(),
         Item::Coop => "Second player".into(),
         Item::MouseCamera => "Mouse camera".into(),
-        Item::Key(a) => ACTION_LABELS[a].into(),
+        Item::Key(a) => crate::input::action_label(crate::input::live_character(), a).into(),
+        Item::ResetKeys if crate::input::live_character() > 0 => "Same as Agrippa".into(),
+        Item::ResetPad if crate::input::live_character() > 0 => "Same as Agrippa".into(),
         Item::ResetKeys => "Default keys".into(),
         Item::Confirm => "Menu buttons".into(),
-        Item::Pad(i) => ACTION_LABELS[9 + i].into(),
+        Item::Pad(i) => crate::input::action_label(crate::input::live_character(), 9 + i).into(),
         Item::ResetPad => "Default controller".into(),
         Item::Skip => "Skip cutscenes".into(),
         Item::Octavianus => "Octavianus missions".into(),
@@ -2741,11 +2884,39 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         Item::InvertY => on_off(c.invert_y),
         Item::LockMode => if c.lockon_toggle { "Toggle" } else { "Hold" }.into(),
         Item::CrouchMode => if c.crouch_toggle { "Toggle" } else { "Hold" }.into(),
-        Item::LockMarker => on_off(c.lockon_marker),
+        Item::LockMarker => {
+            let g = crate::game_options::get().map_or(false, |g| g.lock_icon);
+            match (c.lockon_marker, g) {
+                (false, false) => "Off",
+                (true, false) => "PC marker",
+                (false, true) => "Original icon",
+                (true, true) => "Both",
+            }
+            .into()
+        }
+        i if is_game_item(i) => match crate::game_options::get() {
+            None => "(once the game has started)".into(),
+            Some(g) => match i {
+                Item::GameSubtitles => on_off(g.subtitles),
+                Item::GameTutorial => on_off(g.tutorial),
+                Item::GameViolence => on_off(g.violence),
+                Item::GameBlood => crate::game_options::BLOOD_NAMES[g.blood.min(2) as usize].into(),
+                Item::CamUd => if g.cam_ud_reverse { "Reverse" } else { "Normal" }.into(),
+                Item::CamLr => if g.cam_lr_reverse { "Reverse" } else { "Normal" }.into(),
+                Item::AutoCamera => on_off(g.auto_camera),
+                _ => on_off(g.auto_lock),
+            },
+        },
+        Item::Character => {
+            let ch = c.character();
+            let n = crate::game_options::CHARACTERS[ch];
+            if ch > 0 && !c.has_own(ch) { format!("{n} (as Agrippa)") } else { n.into() }
+        }
+        Item::OptionsScreen => if c.original_options { "Original" } else { "These settings" }.into(),
         Item::Coop => if c.local_coop { "Press Start to join" } else { "Off" }.into(),
         Item::OrbitCamera => if c.orbit_camera { "Orbit" } else { "Original" }.into(),
         Item::MouseCamera => if c.native_camera { "Direct" } else { "Like a stick" }.into(),
-        Item::Confirm => if c.circle_back { "Modern" } else { "Original PS2" }.into(),
+        Item::Confirm => if c.circle_back { "New" } else { "Old (original)" }.into(),
         Item::Skip => if c.skip_cutscenes { "Every scene" } else { "Original rules" }.into(),
         Item::Octavianus => if d.octavian == sor_machine::octavian::Mode::Play { "Play" } else { "Skip" }.into(),
         Item::OctCutscenes => if d.octavian_cutscenes { "Watch" } else { "Skip" }.into(),
@@ -2863,14 +3034,27 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::InvertY => "Moving the mouse up looks down.".into(),
         Item::LockMode => "Hold: lock on while the lock-on button is held. Toggle: press once to lock on, again to let go.".into(),
         Item::CrouchMode => "Hold: crouch while the crouch button is held. Toggle: press once to crouch, again to stand up.".into(),
-        Item::LockMarker => "A marker over the enemy you are locked on to.".into(),
+        Item::LockMarker => "A marker over the enemy you are locked on to: the PC one, the game's own icon, or both.".into(),
+        Item::GameSubtitles => "Subtitles in cutscenes and conversations (the game's own setting, saved with your game).".into(),
+        Item::GameTutorial => "The tutorial messages that explain the controls as you play (the game's own setting).".into(),
+        Item::GameViolence => "On: enemies can be cut into pieces and the pieces used as weapons (the game's own setting).".into(),
+        Item::GameBlood => "Blood on, off, or green (the game's own setting).".into(),
+        Item::CamUd => "Reverse flips the camera's up / down on the right stick and the mouse (the game's own setting).".into(),
+        Item::CamLr => "Reverse flips the camera's left / right on the right stick and the mouse (the game's own setting).".into(),
+        Item::AutoCamera => "On: the camera swings behind you by itself as you move (the game's own setting). The orbit camera on the Keyboard page never does.".into(),
+        Item::AutoLock => "On: the game locks on to the nearest enemy by itself (the game's own setting).".into(),
+        Item::Character => format!(
+            "Each character has their own buttons; in the game they switch by themselves. Left / right to see and change another's. {}",
+            crate::input::COMBOS[ctx.controls.character()]
+        ),
+        Item::OptionsScreen => "Options in the title and pause menus: open these settings (their Game page) or the original Options screen.".into(),
         Item::Coop => "A second controller joins as player 2 when you press its Start (Options), right in the fight. Made for arena fights; story levels are experimental. Off plays exactly as the original.".into(),
         Item::OrbitCamera => "Orbit lets the mouse swing the camera freely around your fighter. Original keeps the game's own follow camera.".into(),
         Item::MouseCamera => "Direct turns the camera by how far the mouse moves, as in PC games. Like a stick drives the right stick.".into(),
         Item::Key(_) => "Enter or click to change; Delete clears. A key used elsewhere moves here.".into(),
         Item::ResetKeys => "Put every key, mouse button and mouse setting back to the default.".into(),
         Item::Confirm => format!(
-            "Game menus: Modern {s} confirms, {e} back; Original {s} or {e} confirms, {n} back. Options menus: {s} select, {e} back, {l} / {r} tabs.",
+            "Every game menu and prompt: New = {s} confirms, {e} goes back. Old = the original ({s} or {e} confirms, {n} goes back). These pages: {s} select, {e} back, {l} / {r} tabs.",
             s = pad(Button::South),
             e = pad(Button::East),
             n = pad(Button::North),
@@ -3112,7 +3296,9 @@ mod tests {
         let fx = m.key(KeyCode::ArrowRight, true, false, &mut ctx);
         assert!(fx.window);
         assert_eq!(ctx.display.mode, Mode::Windowed);
-        // Tab to Keyboard, rebind Cross's first slot to G.
+        // Tab to Keyboard (past Audio), rebind Cross's first slot to G.
+        m.key(KeyCode::KeyE, true, false, &mut ctx);
+        assert_eq!(m.tab, 4);
         m.key(KeyCode::KeyE, true, false, &mut ctx);
         assert_eq!(m.tab, 1);
         while items(1)[m.sel] != Item::Key(9) {
@@ -3182,6 +3368,8 @@ mod tests {
             m.pad(Some(p), vec![], ctx);
             m.pad(Some(MenuPad::default()), vec![], ctx);
         };
+        // Display -> Audio -> Keyboard -> Controller.
+        press(&mut m, &mut ctx, |p| p.next_tab = true);
         press(&mut m, &mut ctx, |p| p.next_tab = true);
         press(&mut m, &mut ctx, |p| p.next_tab = true);
         assert_eq!(m.tab, 2);
@@ -3212,25 +3400,31 @@ mod tests {
         let mut m = SettingsMenu::new();
         m.show(vec![(3840, 2160), (2560, 1440), (1920, 1080)], (3840, 2160), true, 0);
         use crate::pad::art::Model;
-        for (tab, device, want, name, model) in [
-            (0usize, None, Item::Mode, "display", Model::None),
-            (1, None, Item::Key(9), "keyboard", Model::None),
-            (0, None, Item::Strength(1), "display-effects", Model::None),
-            (2, Some(PadKind::PlayStation), Item::PadRow(PadId::LInner), "controller-sticks", Model::DualSense),
-            (2, Some(PadKind::PlayStation), Item::PadRow(PadId::GyroSens), "controller-gyro", Model::DualSense),
-            (1, None, Item::LockMode, "keyboard-lockon", Model::None),
-            (2, Some(PadKind::Xbox), Item::Pad(0), "controller", Model::Xbox),
-            (2, Some(PadKind::PlayStation), Item::Pad(4), "controller-ps", Model::DualSense),
-            (2, Some(PadKind::PlayStation), Item::Pad(2), "controller-ds4", Model::DualShock4),
-            (2, Some(PadKind::PlayStation), Item::Pad(6), "controller-edge", Model::DualSenseEdge),
-            (2, Some(PadKind::Nintendo), Item::Pad(8), "controller-switch", Model::SwitchPro),
-            (2, None, Item::Pad(0), "controller-none", Model::None),
-            (3, None, Item::Language, "general", Model::None),
-            (3, None, Item::Health, "general-difficulty", Model::None),
-            (AUDIO_TAB, None, Item::Volume(1), "audio", Model::None),
-            (AUDIO_TAB, None, Item::PadSpeaker, "audio-speaker", Model::None),
+        for (tab, device, want, name, model, ch) in [
+            (0usize, None, Item::Mode, "display", Model::None, 0),
+            (1, None, Item::Key(9), "keyboard", Model::None, 0),
+            (0, None, Item::Strength(1), "display-effects", Model::None, 0),
+            (2, Some(PadKind::PlayStation), Item::PadRow(PadId::LInner), "controller-sticks", Model::DualSense, 0),
+            (2, Some(PadKind::PlayStation), Item::PadRow(PadId::GyroSens), "controller-gyro", Model::DualSense, 0),
+            (1, None, Item::LockMode, "keyboard-lockon", Model::None, 0),
+            (2, Some(PadKind::Xbox), Item::Pad(0), "controller", Model::Xbox, 0),
+            (2, Some(PadKind::PlayStation), Item::Pad(4), "controller-ps", Model::DualSense, 0),
+            (2, Some(PadKind::PlayStation), Item::Pad(2), "controller-ds4", Model::DualShock4, 0),
+            (2, Some(PadKind::PlayStation), Item::Pad(6), "controller-edge", Model::DualSenseEdge, 0),
+            (2, Some(PadKind::Nintendo), Item::Pad(8), "controller-switch", Model::SwitchPro, 0),
+            (2, None, Item::Pad(0), "controller-none", Model::None, 0),
+            (3, None, Item::Language, "general", Model::None, 0),
+            (3, None, Item::Health, "general-difficulty", Model::None, 0),
+            (AUDIO_TAB, None, Item::Volume(1), "audio", Model::None, 0),
+            (AUDIO_TAB, None, Item::PadSpeaker, "audio-speaker", Model::None, 0),
+            (3, None, Item::GameSubtitles, "game", Model::None, 0),
+            (2, Some(PadKind::PlayStation), Item::CamUd, "controller-camera", Model::DualSense, 0),
+            (2, Some(PadKind::PlayStation), Item::Pad(0), "controller-chariot", Model::DualSense, 2),
+            (1, None, Item::Key(12), "keyboard-octavianus", Model::None, 1),
         ] {
             po.model = model;
+            c.set_character(ch);
+            crate::game_options::test_known();
             let mut ctx = Ctx { display: &mut d, controls: &mut c, pad: &mut po, device };
             m.set_tab(tab);
             m.sel = items(tab).iter().position(|&i| i == want).unwrap();

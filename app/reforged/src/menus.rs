@@ -284,6 +284,9 @@ pub struct MenuMouse {
     /// The PC save list (`crate::save_browser`) is up over the title: the
     /// pointer goes to it.
     pub browser_overlay: bool,
+    /// Leave the game's Options screen (its list's OK) as soon as its
+    /// list is up: the PC settings were shown in its place.
+    leave_options: bool,
 }
 
 impl MenuMouse {
@@ -302,6 +305,18 @@ impl MenuMouse {
     /// its Options page is not.
     pub fn pause_active(&self, tick: u64) -> bool {
         !self.options_active(tick) && self.pause_seen.is_some_and(|t| tick.saturating_sub(t) <= LINGER)
+    }
+
+    /// True while the game's Options list (not one of its pages) is up and
+    /// taking input.
+    pub fn options_list_up(&self, tick: u64) -> bool {
+        self.active(tick) && matches!(self.menu, Some((Menu::Task { kind: Kind::OptionsMain, .. }, _)))
+    }
+
+    /// Closes the game's Options screen: picks its OK as soon as its list
+    /// is up.
+    pub fn leave_options(&mut self) {
+        self.leave_options = true;
     }
 
     pub fn moved_to(&mut self, p: Option<(f32, f32)>) {
@@ -346,6 +361,19 @@ impl MenuMouse {
             return buttons;
         }
         let Some((menu, _)) = self.menu else { return buttons };
+        if let (true, Menu::Task { kind: Kind::OptionsMain, this }) = (self.leave_options, menu) {
+            // OK is the list's last row.
+            let n = Kind::OptionsMain.count(m, this);
+            if n > 0 {
+                m.ram.wr(Kind::OptionsMain.cursor(this), (n - 1) as i8 as u8);
+                self.confirm_delay = 0;
+                self.confirm = 2;
+                self.confirm_button = crate::input::btn::CROSS;
+                println!("reforged: leaving the game's Options screen (PC settings shown instead)");
+            }
+            self.leave_options = false;
+            return buttons;
+        }
         if self.difficulty_overlay && matches!(menu, Menu::Task { kind: Kind::Difficulty, .. }) {
             self.overlay_input = (moved, clicked);
             return buttons;
