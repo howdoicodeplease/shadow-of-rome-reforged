@@ -371,6 +371,9 @@ pub struct Display {
     /// on the ground instead of fading out (0 = off, the game's own fade).
     /// Render side only (`sor_machine::native::bodies`).
     pub bodies: u32,
+    /// Blood pools on the ground (`blood_pools`): how many stay before the
+    /// oldest fades (64 = the game's own limit; `sor_machine::blood_limit`).
+    pub blood_pools: u32,
     /// Material shading on native characters (`materials = on|off`):
     /// normal maps, skin subsurface and specular from a material pack
     /// (Make materials.bat). Vulkan or DX12 renderer only.
@@ -583,6 +586,7 @@ impl Display {
             hdr_paper: 200,
             hdr_peak: 0,
             bodies: 0,
+            blood_pools: 256,
             materials: false,
             hd_movies: true,
             language: Language::English,
@@ -672,6 +676,16 @@ impl Display {
                         _ => match v.parse::<u32>() {
                             Ok(n) => self.bodies = n.min(1024),
                             Err(_) => eprintln!("display.ini: persistent_bodies {v} is not off or a number"),
+                        },
+                    }
+                }
+                "blood_pools" => {
+                    let v = v.trim().to_ascii_lowercase();
+                    match v.as_str() {
+                        "original" | "off" => self.blood_pools = sor_machine::blood_limit::ORIGINAL,
+                        _ => match v.parse::<u32>() {
+                            Ok(n) => self.blood_pools = n.clamp(sor_machine::blood_limit::ORIGINAL, sor_machine::blood_limit::MAX),
+                            Err(_) => eprintln!("display.ini: blood_pools {v} is not original or a number"),
                         },
                     }
                 }
@@ -946,6 +960,8 @@ impl Display {
              # persistent bodies: how many dead enemies stay on the ground instead of fading\n\
              # out (off or a number; native renderer only, the game itself is unchanged)\n\
              persistent_bodies = {}\n\
+             # blood pools on the ground before the oldest fades: 64 = original, up to 512\n\
+             blood_pools = {}\n\
              # material shading on characters (native renderer, Vulkan or DX12, needs\n\
              # mods\\pbr-materials from Make materials.bat): on or off\n\
              materials = {}\n\
@@ -1013,6 +1029,7 @@ impl Display {
             self.hdr_paper,
             if self.hdr_peak == 0 { "auto".to_string() } else { self.hdr_peak.to_string() },
             if self.bodies == 0 { "off".to_string() } else { self.bodies.to_string() },
+            self.blood_pools,
             if self.materials { "on" } else { "off" },
             if self.hd_movies { "hd" } else { "original" },
             LANGUAGES[language_index(self.language)].1,
@@ -1251,6 +1268,7 @@ mod tests {
             hdr_paper: 200,
             hdr_peak: 0,
             bodies: 0,
+            blood_pools: 256,
             materials: false,
             hd_movies: true,
             language: Language::English,

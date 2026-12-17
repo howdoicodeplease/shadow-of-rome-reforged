@@ -174,6 +174,8 @@ struct Game {
     /// The shown view over the game's, for what the game culls before
     /// drawing (see `sor_machine::wide_cull`).
     cull: sor_machine::wide_cull::Handle,
+    /// Blood pools kept (`Display::blood_pools`), set every frame.
+    blood: sor_machine::blood_limit::Handle,
     /// The game's screen effects switched off at their source (see
     /// `sor_machine::screen_fx`).
     screen_fx: sor_machine::screen_fx::Handle,
@@ -272,6 +274,7 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
     // PC difficulty levels first, so mods hooking the same calls have the
     // last word.
     let cull = sor_machine::wide_cull::Handle::new();
+    let blood = sor_machine::blood_limit::Handle::new(display.blood_pools);
     let screen_fx = sor_machine::screen_fx::Handle::new();
     display.apply_game_fx(&screen_fx);
     let diff = crate::difficulty::DiffMenu::new(&display.difficulty);
@@ -281,6 +284,7 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         browser.install(m);
         sor_machine::difficulty::install(m, diff.handle.clone());
         sor_machine::wide_cull::install(m, cull.clone());
+        sor_machine::blood_limit::install(m, blood.clone());
         sor_machine::screen_fx::install(m, screen_fx.clone());
         mods.install(m);
     }
@@ -333,6 +337,7 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         reported: false,
         widescreen: display.widescreen,
         cull,
+        blood,
         screen_fx,
         display,
         settings: SettingsMenu::new(),
@@ -1388,6 +1393,7 @@ impl Game {
                 step.ticks = step.ticks.min(1);
             }
             sor_sim::ports::finish::FAST_LZSS.store(self.display.fast_decompress, std::sync::atomic::Ordering::Relaxed);
+            self.blood.set(self.display.blood_pools);
             let ran = self.debug.ticks(step.ticks);
             for _ in 0..ran {
                 self.tick();

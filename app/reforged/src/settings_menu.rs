@@ -140,6 +140,8 @@ enum Item {
     HdrBrightness,
     /// Persistent bodies off / cap (`Display::bodies`).
     Bodies,
+    /// Blood pools kept on the ground (`Display::blood_pools`).
+    BloodPools,
     /// In-between frames on / off (`Display::inbetween`).
     Inbetween,
     Sensitivity,
@@ -220,7 +222,7 @@ fn items(tab: usize) -> Vec<Item> {
     use Item::*;
     match tab {
         0 => {
-            let mut v = vec![Header("Screen"), Mode, Resolution, Aspect, HudArea, Shape2d, Fov, Cutscenes, Menus, Text, Fps, FpsGraph, FpsCap, VSync, Inbetween, Header("Ray tracing"), RayTracing, RayTracingStyle, PathTracing, RayReconstruction, Parallax, Materials, Header("Anti-aliasing"), AntiAliasing, Upscaling, Header("Light and colour"), ToneMapping, AutoExposure, Fog, Hdr, HdrBrightness, Header("World"), Bodies];
+            let mut v = vec![Header("Screen"), Mode, Resolution, Aspect, HudArea, Shape2d, Fov, Cutscenes, Menus, Text, Fps, FpsGraph, FpsCap, VSync, Inbetween, Header("Ray tracing"), RayTracing, RayTracingStyle, PathTracing, RayReconstruction, Parallax, Materials, Header("Anti-aliasing"), AntiAliasing, Upscaling, Header("Light and colour"), ToneMapping, AutoExposure, Fog, Hdr, HdrBrightness, Header("World"), Bodies, BloodPools];
             v.push(Header("Effects"));
             v.push(FxPreset);
             for i in 0..sor_render::effects::Effect::ALL.len() {
@@ -734,6 +736,11 @@ impl SettingsMenu {
                 let i = Q::ALL.iter().position(|&x| x == d.upscaling).unwrap_or(0);
                 d.upscaling = Q::ALL[cycle(i, Q::ALL.len())];
                 fx.rt = true;
+            }
+            Item::BloodPools => {
+                const STEPS: [u32; 4] = [64, 128, 256, 512];
+                let i = STEPS.iter().position(|&n| n == d.blood_pools).unwrap_or(2);
+                d.blood_pools = STEPS[cycle(i, STEPS.len())];
             }
             Item::Bodies => {
                 use sor_machine::native::bodies::CAPS;
@@ -2145,6 +2152,7 @@ fn save(item: Item, ctx: &mut Ctx) {
         | Item::Hdr
         | Item::HdrBrightness
         | Item::Bodies
+        | Item::BloodPools
         | Item::Language
         | Item::Hz
         | Item::Delta
@@ -2208,6 +2216,7 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::Hdr => "HDR".into(),
         Item::HdrBrightness => "HDR brightness".into(),
         Item::Bodies => "Persistent bodies".into(),
+        Item::BloodPools => "Blood on the ground".into(),
         Item::AudioDevice => "Output device".into(),
         Item::PadSpeaker => "Arena crowd".into(),
         Item::SpeakerVolume => "Controller speaker volume".into(),
@@ -2346,6 +2355,7 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         Item::PadSpeaker => crate::audio::speaker_label(crate::audio::options().speaker).into(),
         Item::Audio3d => crate::audio::spatial_label(crate::audio::options().spatial).into(),
         Item::SmoothSound => on_off(crate::audio::options().smooth),
+        Item::BloodPools => if d.blood_pools <= 64 { "Original (64)".into() } else { format!("Keep {}", d.blood_pools) },
         Item::Bodies => if d.bodies == 0 { "Off".into() } else { format!("Keep {}", d.bodies) },
         Item::InvertY => on_off(c.invert_y),
         Item::LockMode => if c.lockon_toggle { "Toggle" } else { "Hold" }.into(),
@@ -2420,6 +2430,7 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::FpsCap => "Most frames shown a second (0 = no cap). The game itself always runs at 60; frames in between are drawn from the newest camera. With G-Sync/FreeSync, set it a few fps under the screen's refresh rate.".into(),
         Item::AntiAliasing => "Smooths jagged edges and shimmer on characters and levels by blending each frame with the last ones (the HUD and text stay sharp). TAA works on any GPU at your screen's resolution. DLSS (NVIDIA AI; needs an RTX GPU, the Vulkan API and a build with DLSS) and FSR 1 (AMD, any GPU) can also draw the 3D at a lower resolution and upscale it: see Upscaling.".into(),
         Item::Upscaling => "With DLSS or FSR: the resolution the 3D is drawn at before it is upscaled to your screen. Lower is faster; Native draws at full resolution (DLSS: DLAA, the sharpest). Menus always use your screen's resolution.".into(),
+        Item::BloodPools => "How many pools of blood stay on floors and walls before the oldest fades. The PS2 game keeps 64. Only the picture changes, but fades come later, so later random rolls differ from the original. Original keeps the game exactly as it was.".into(),
         Item::Bodies => "Defeated enemies stay on the ground instead of fading away, up to this many (oldest go first; cleared when you leave the area). Only the picture changes: the game still removes them, so spawns, AI and saves are exactly as before. Native renderer only; held weapons stay with the body, blood and dropped weapons are not kept yet.".into(),
         Item::ToneMapping => "A film-like response to light on the 3D: bright skies, fire and sun roll off smoothly instead of clipping to flat white, and colours keep their hue in highlights. Filmic (AgX) is soft and natural; ACES has more contrast and punch. Midtones keep the game's brightness; the HUD and text are left alone. Off shows the picture exactly as before. Needs the Vulkan or Direct3D 12 renderer.".into(),
         Item::AutoExposure => "With tone mapping: the picture's brightness eases towards what the scene needs, like an eye or camera adjusting when you walk from a dark cell into the sun (about a second). Kept within limits, so the game's own lighting still sets the mood.".into(),
