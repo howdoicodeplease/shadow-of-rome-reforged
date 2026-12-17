@@ -260,14 +260,55 @@ fn remaster(folder: &Path, only: &[String]) -> Result<(), String> {
         export(&game, &out, sor_extract::What { textures: true, models: false })?;
     }
     let mods = folder.join("mods");
-    let mut p = progress_printer();
-    let n = sor_enhance::remaster::remaster(&src, &mods, &tools, only, &mut |m| println!("{m}"), &mut p)?;
+    // A worker: one share of the textures, then exit (see below).
+    if let Some(limit) = std::env::var(REMASTER_WORKER).ok().and_then(|v| v.parse::<usize>().ok()) {
+        let mut p = progress_printer();
+        sor_enhance::remaster::remaster(&src, &mods, &tools, only, limit, &mut |m| println!("{m}"), &mut p)?;
+        return Ok(());
+    }
+    // The GPU runtime's memory grows with every texture until Windows ends
+    // the process without a word (a few hundred textures in), so the work
+    // runs in a row of short worker processes, each starting fresh.
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let first = sor_enhance::remaster::left(&src, &mods, only);
+    let started = Instant::now();
+    let mut stuck = 0;
+    loop {
+        let before = sor_enhance::remaster::left(&src, &mods, only);
+        if before == 0 {
+            break;
+        }
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.arg("--enhance").arg("remaster");
+        for o in only {
+            cmd.arg("--only").arg(o);
+        }
+        let status = cmd.env(REMASTER_WORKER, REMASTER_SHARE.to_string()).status().map_err(|e| format!("{}: {e}", exe.display()))?;
+        let after = sor_enhance::remaster::left(&src, &mods, only);
+        println!();
+        if after < before {
+            stuck = 0;
+            if !status.success() {
+                println!("  (the worker stopped early, {status}; carrying on with a fresh one)");
+            }
+        } else {
+            stuck += 1;
+            if stuck >= 2 {
+                return Err(format!("Remastering made no progress twice in a row ({status}); {after} textures are left. Run it again to retry."));
+            }
+        }
+    }
     println!(
-        "\n{n} textures remastered into {}. Choose them in F1 > Display > World > Textures.",
+        "\n{first} textures remastered in {} s into {}. Choose them in F1 > Display > World > Textures.",
+        started.elapsed().as_secs(),
         mods.join(sor_enhance::remaster::REMASTER_MOD).display()
     );
     Ok(())
 }
+
+/// Set on a remaster worker process: how many textures it does.
+const REMASTER_WORKER: &str = "SOR_REMASTER_WORKER";
+const REMASTER_SHARE: usize = 100;
 
 /// Where `--extract` and the menu's export put the game's assets.
 pub fn extract_dir() -> PathBuf {

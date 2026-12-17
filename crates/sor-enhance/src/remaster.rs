@@ -379,26 +379,15 @@ fn collect(src: &Path, dir: &Path, out: &mut Vec<(PathBuf, PathBuf)>) {
     }
 }
 
-/// Upscales every exported texture under `src` (`extracted/textures`) not
-/// done yet into `mods/remastered-textures/textures/<id>.png`.
-pub fn remaster(src: &Path, mods: &Path, tools: &RemasterTools, only: &[String], log: &mut dyn FnMut(&str), progress: Progress) -> Result<u32, String> {
-    let pack = mods.join(REMASTER_MOD);
-    let out = pack.join("textures");
-    fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
-    if !pack.join("mod.toml").is_file() {
-        fs::write(pack.join("mod.toml"), MOD_TOML).map_err(|e| e.to_string())?;
-    }
+/// The exported textures under `src` (one per id; a level copy wins, so
+/// repeating textures wrap) and those of them not done yet in `out`.
+fn pending(src: &Path, out: &Path, only: &[String]) -> (u64, Vec<(PathBuf, PathBuf)>) {
     let mut all = Vec::new();
     collect(src, src, &mut all);
-    if all.is_empty() {
-        return Err(format!("No exported textures in {}.", src.display()));
-    }
-    // One per id (the same texture can be in several folders); a level
-    // copy wins, so repeating textures wrap.
     all.sort_by_key(|(rel, _)| (rel.file_name().map(|n| n.to_os_string()), edge_for(rel) != Edge::Wrap));
     all.dedup_by_key(|(rel, _)| rel.file_name().map(|n| n.to_os_string()));
     let total = all.len() as u64;
-    let todo: Vec<_> = all
+    let todo = all
         .into_iter()
         .filter(|(rel, _)| only.is_empty() || only.iter().any(|o| rel.to_string_lossy().replace('\\', "/").contains(o.as_str())))
         .filter(|(rel, _)| {
@@ -406,13 +395,41 @@ pub fn remaster(src: &Path, mods: &Path, tools: &RemasterTools, only: &[String],
             !out.join(format!("{stem}.png")).is_file() && !out.join(format!("{stem}.skip")).is_file()
         })
         .collect();
-    log(&format!("{total} textures found, {} to remaster", todo.len()));
+    (total, todo)
+}
+
+/// How many textures are still to remaster.
+pub fn left(src: &Path, mods: &Path, only: &[String]) -> usize {
+    pending(src, &mods.join(REMASTER_MOD).join("textures"), only).1.len()
+}
+
+/// Upscales every exported texture under `src` (`extracted/textures`) not
+/// done yet into `mods/remastered-textures/textures/<id>.png`; at most
+/// `limit` of them when it is not 0 (the launcher runs the work in a row of
+/// short-lived processes, because the GPU runtime's memory grows per
+/// texture until Windows ends the process).
+pub fn remaster(src: &Path, mods: &Path, tools: &RemasterTools, only: &[String], limit: usize, log: &mut dyn FnMut(&str), progress: Progress) -> Result<u32, String> {
+    let pack = mods.join(REMASTER_MOD);
+    let out = pack.join("textures");
+    fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
+    if !pack.join("mod.toml").is_file() {
+        fs::write(pack.join("mod.toml"), MOD_TOML).map_err(|e| e.to_string())?;
+    }
+    let (total, mut todo) = pending(src, &out, only);
+    if total == 0 {
+        return Err(format!("No exported textures in {}.", src.display()));
+    }
+    let all_left = todo.len();
+    if limit > 0 {
+        todo.truncate(limit);
+    }
+    log(&format!("{total} textures found, {all_left} to remaster"));
     if todo.is_empty() {
         return Ok(0);
     }
     let mut up = Upscaler::load(tools, log)?;
     log(&format!("Running the model on the {}", up.device));
-    let mut done = total - todo.len() as u64;
+    let mut done = total - all_left as u64;
     let mut made = 0;
     let started = std::time::Instant::now();
     for (rel, p) in todo {
