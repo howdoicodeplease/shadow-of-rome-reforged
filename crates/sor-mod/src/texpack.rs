@@ -276,13 +276,15 @@ impl TextureReplacer for TexturePacks {
                     None
                 }
             },
-            // Maps only: the game's own colour, with the pack's maps.
+            // Maps only: the game's own colour, with the pack's maps. Same
+            // id as the original (same texels), so renderers share its GPU
+            // copy and draw it exactly as before; only the maps are new.
             None => {
                 let mut maps = Vec::new();
                 overlay_maps(&mut maps, Some(extra?));
                 (!maps.is_empty()).then(|| {
                     Arc::new(Replacement {
-                        id: t.id ^ 0x6d61_7073_6f6e_6c79, // "mapsonly"
+                        id: t.id,
                         width: t.width,
                         height: t.height,
                         texels: t.texels.clone(),
@@ -337,7 +339,7 @@ mod tests {
         assert_eq!(kinds, vec![("normal", 0x11), ("roughness", 0x22), ("sss", 0x23)]);
         // Maps only: the game's own texels, with the maps.
         let r = packs.replace(&tex(0xdef)).unwrap();
-        assert_eq!((r.width, r.texels.clone()), (1, vec![0x8012_3456]));
+        assert_eq!((r.id, r.width, r.texels.clone()), (0xdef, 1, vec![0x8012_3456]));
         assert_eq!(r.maps[0].kind, "metal");
         assert!(packs.replace(&tex(0x123)).is_none());
         let _ = std::fs::remove_dir_all(&dir);

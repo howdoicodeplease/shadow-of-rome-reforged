@@ -277,7 +277,8 @@ pub fn decode(
 /// coordinates, so a copy `k` times larger in each direction adds detail.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Replacement {
-    /// Cache id for the GPU copy (distinct from the original's id).
+    /// Cache id for the GPU copy: distinct from the original's id, except
+    /// for a maps-only replacement (the original's own texels).
     pub id: u64,
     pub width: u32,
     pub height: u32,
