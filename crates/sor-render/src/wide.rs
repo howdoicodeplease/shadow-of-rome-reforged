@@ -31,7 +31,10 @@ use sor_gs::Command;
 
 /// Frames in a row without any 3D before the picture is shown at 4:3: a
 /// fade or a loading frame between two 3D scenes must not make the picture
-/// jump.
+/// jump. Only frames that draw a picture of their own count (a textured
+/// draw that does not read a frame buffer): fades, clears, wipes, copies of
+/// the last frame and frames that draw nothing keep the picture as it was,
+/// so the last 3D frame fading out never shrinks to 4:3.
 const FLAT_AFTER: u32 = 12;
 
 /// Pieces at least this share of the display wide are full-screen (fades,
@@ -404,7 +407,7 @@ impl WideState {
                 eprintln!("wide: flat off at plan frame {}", self.planned);
             }
             self.flat = false;
-        } else {
+        } else if draws().any(|(_, d)| d.state.tme && !is_target(d)) {
             self.flat_run = self.flat_run.saturating_add(1);
             if self.flat_run >= FLAT_AFTER && lay.fix_2d {
                 if !self.flat && trace() {
@@ -771,10 +774,95 @@ mod tests {
             w.plan(&[mark(f), vs.clone()], l, &|_| false);
         }
         assert!(!w.flat);
-        // The same marks when they are not models or levels: a menu.
+        // The same marks when they are not models or levels, with the
+        // menu's own pictures: a menu.
         for f in 30..60 {
             w.native_3d.clear();
+            w.plan(
+                &[mark(f), Command::Draw(sprite(true, 100.0)), vs.clone()],
+                l,
+                &|_| false,
+            );
+        }
+        assert!(w.flat);
+    }
+
+    fn sprite(tme: bool, w: f32) -> Draw {
+        let v = |x: f32, y: f32| sor_gs::draw::Vertex {
+            x,
+            y,
+            ..Default::default()
+        };
+        let mut st = sor_gs::draw::DrawState::default();
+        st.frame.0 = 8 << 16;
+        st.tme = tme;
+        Draw {
+            state: st,
+            vertices: vec![
+                v(0.0, 0.0),
+                v(w, 0.0),
+                v(0.0, 224.0),
+                v(w, 0.0),
+                v(w, 224.0),
+                v(0.0, 224.0),
+            ],
+            kind: DrawKind::Sprites,
+            texture: None,
+            palette: None,
+            path: 2,
+        }
+    }
+
+    #[test]
+    fn fades_after_3d_stay_wide() {
+        // The last 3D frame fading out (black sprites, a wipe), then frames
+        // that draw nothing or only copy the last frame: never 4:3.
+        let l = Layout::new(512, 16.0 / 9.0, f32::INFINITY);
+        let mark = |f: u64| Command::Native {
+            frame: f,
+            anchor: 0,
+            ctx: Box::new(sor_gs::draw::NativeCtx {
+                frame: sor_gs::regs::Frame(8 << 16),
+                ..Default::default()
+            }),
+        };
+        let vs = Command::VSync { field: 0 };
+        let mut w = WideState::default();
+        for f in 0..10 {
+            w.native_3d.clear();
+            w.native_3d.insert((f, 0));
             w.plan(&[mark(f), vs.clone()], l, &|_| false);
+        }
+        let copy = sprite(true, 512.0);
+        for _ in 0..60 {
+            w.plan(
+                &[Command::Draw(sprite(false, 512.0)), vs.clone()],
+                l,
+                &|_| false,
+            );
+            w.plan(&[vs.clone()], l, &|_| false);
+            w.plan(&[Command::Draw(copy.clone()), vs.clone()], l, &|d| {
+                d.state.tme
+            });
+        }
+        assert!(!w.flat);
+        // A screen with pictures of its own (title, menu, briefing): 4:3
+        // (or its wide art) as before.
+        for _ in 0..FLAT_AFTER {
+            w.plan(
+                &[Command::Draw(sprite(true, 200.0)), vs.clone()],
+                l,
+                &|_| false,
+            );
+        }
+        assert!(w.flat);
+        // Fades on it keep it so.
+        for _ in 0..30 {
+            w.plan(
+                &[Command::Draw(sprite(false, 512.0)), vs.clone()],
+                l,
+                &|_| false,
+            );
         }
         assert!(w.flat);
     }

@@ -1607,6 +1607,14 @@ impl Renderer {
                         }
                         None => d,
                     };
+                    let lifted;
+                    let d = match self.movie_lift(d) {
+                        Some(x) => {
+                            lifted = x;
+                            &lifted
+                        }
+                        None => d,
+                    };
                     let dbg = match self.draw_debug.is_some() {
                         true => {
                             let reads_fb = self.samples_target(d);
@@ -3701,6 +3709,46 @@ impl Renderer {
         self.refit();
     }
 
+    /// Whether subtitles under a movie are moved onto its picture (see
+    /// `subtitle_lift`): on a wide screen, unless cutscenes are kept 4:3.
+    fn lifts_subtitles(&self) -> bool {
+        self.settings.widescreen
+            && !self.settings.cutscenes_43
+            && self.settings.output.is_some()
+            && self.settings.keep_aspect
+            && !std::env::var("SOR_MOVIE_FILL").is_ok_and(|v| v == "0")
+    }
+
+    /// `d` moved up onto the picture when it is a subtitle in the bottom
+    /// bar of a playing movie (the same draws `movie_overlay` would frame).
+    fn movie_lift(&self, d: &Draw) -> Option<Draw> {
+        let m = self.movie.as_ref().filter(|m| m.active(self.presents))?;
+        let st = &d.state;
+        if !self.lifts_subtitles()
+            || d.path == 1
+            || !st.tme
+            || st.frame.fbw() != m.fbw
+            || ui_layer::full_screen(d)
+        {
+            return None;
+        }
+        let [x0, y0, x1, y1] = ui_layer::bbox(d);
+        let w = m.fbw as f32 * 64.0;
+        if !(x0 >= 0.0 && y0 >= 0.0 && x1 <= w && x1 > x0 && y1 > y0) || x1 - x0 > w * 0.9 {
+            return None;
+        }
+        let below = y1.ceil() as u32 > m.rect[3] && y0 as u32 >= (m.rect[1] + m.rect[3]) / 2;
+        let dy = subtitle_lift(m.rect[3], m.bottom);
+        if !below || dy == 0.0 {
+            return None;
+        }
+        let mut out = d.clone();
+        for v in &mut out.vertices {
+            v.y += dy;
+        }
+        Some(out)
+    }
+
     /// Notes a small textured draw over a playing movie but below its
     /// picture (a subtitle in the bottom bar), so the framing keeps it.
     /// Prompts in the top bar (SKIP) are left out: keeping them framed the
@@ -3711,10 +3759,17 @@ impl Renderer {
             self.movie_3d += 1;
         }
         let presents = self.presents;
-        let Some(m) = self.movie.as_mut().filter(|m| presents <= m.seen + 3) else {
+        // Another picture over the whole buffer (not a clear or a fade to
+        // black: the subtitles fading out over it keep the movie's framing).
+        let covers =
+            ui_layer::full_screen(d) && !d.state.abe && d.state.tme && !self.samples_target(d);
+        let Some(m) = self.movie.as_mut().filter(|m| m.active(presents)) else {
             return;
         };
         let st = &d.state;
+        if covers && st.frame.fbw() == m.fbw {
+            m.covered = true;
+        }
         if !st.tme || st.frame.fbw() != m.fbw || ui_layer::full_screen(d) {
             return;
         }
@@ -3760,13 +3815,15 @@ impl Renderer {
             })
             .map(|(_, r)| r)
             .reduce(|a, r| [a[0].min(r[0]), a[1].min(r[1]), a[2].max(r[2]), a[3].max(r[3])]);
-        let active = |m: &Movie, now: u64| now <= m.seen + 3;
+        let active = |m: &Movie, now: u64| m.active(now);
         if let Some(r) = wrote {
             let now = self.presents;
             self.movie = Some(match self.movie {
-                Some(m) if active(&m, now) && m.fbw == c.fbw as u32 => Movie {
+                Some(m) if now <= m.seen + 3 && m.fbw == c.fbw as u32 => Movie {
                     rect: [m.rect[0].min(r[0]), m.rect[1].min(r[1]), m.rect[2].max(r[2]), m.rect[3].max(r[3])],
                     seen: now,
+                    bottom: cy0 + ch,
+                    covered: false,
                     ..m
                 },
                 _ => Movie {
@@ -3774,6 +3831,8 @@ impl Renderer {
                     fbw: c.fbw as u32,
                     over: None,
                     seen: now,
+                    bottom: cy0 + ch,
+                    covered: false,
                 },
             });
         }
@@ -4390,6 +4449,35 @@ struct Movie {
     over: Option<[u32; 4]>,
     /// The present it was last written before.
     seen: u64,
+    /// Bottom of the read-out area, in GS pixels (where the bottom bar,
+    /// and the subtitles in it, end).
+    bottom: u32,
+    /// Another opaque picture was drawn over the whole buffer since the
+    /// last movie frame. Until then a stopped movie keeps its framing, so
+    /// the fade out of its last frame (and of its subtitles) does not drop
+    /// to 4:3.
+    covered: bool,
+}
+
+/// Presents a stopped movie keeps its framing while its last frame is
+/// still on screen (see `Movie::covered`).
+const MOVIE_HOLD: u64 = 240;
+
+impl Movie {
+    fn active(&self, now: u64) -> bool {
+        now <= self.seen + 3 || (!self.covered && now <= self.seen + MOVIE_HOLD)
+    }
+}
+
+/// How far up subtitles in a movie's bottom bar move so they sit on the
+/// bottom of the picture (`bottom`: the bar's end, `picture`: the picture's
+/// last line): the movie can then fill a wide screen instead of shrinking
+/// to keep the bar in view. 0 when there is no bar below the picture.
+fn subtitle_lift(picture: u32, bottom: u32) -> f32 {
+    if bottom < picture + 8 {
+        return 0.0;
+    }
+    picture as f32 - 6.0 - bottom as f32
 }
 
 /// Movies fill the screen: the picture without the black bars baked in
@@ -4743,5 +4831,39 @@ mod display_tests {
         let mut st = Settings::for_display(1920, 1080);
         st.keep_aspect = false;
         assert_eq!(st.picture_rect(1920, 1080), [0.0, 0.0, 1920.0, 1080.0]);
+    }
+}
+
+#[cfg(test)]
+mod movie_tests {
+    use super::*;
+
+    #[test]
+    fn subtitles_move_onto_the_picture() {
+        // The First Battle cutscene: picture on lines 32..192 of 224, its
+        // subtitle lines 185..221 in the bottom bar.
+        let dy = subtitle_lift(192, 224);
+        assert!(221.0 + dy <= 192.0 - 4.0);
+        assert!(185.0 + dy >= 32.0);
+        // No bar below the picture: nothing moves.
+        assert_eq!(subtitle_lift(220, 224), 0.0);
+    }
+
+    #[test]
+    fn a_stopped_movie_keeps_its_framing_until_covered() {
+        let mut m = Movie {
+            rect: [0, 32, 512, 192],
+            fbw: 8,
+            over: None,
+            seen: 100,
+            bottom: 224,
+            covered: false,
+        };
+        assert!(m.active(103));
+        assert!(m.active(150));
+        assert!(!m.active(100 + MOVIE_HOLD + 1));
+        m.covered = true;
+        assert!(m.active(103));
+        assert!(!m.active(104));
     }
 }
