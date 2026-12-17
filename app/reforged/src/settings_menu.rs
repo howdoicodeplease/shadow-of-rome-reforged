@@ -122,6 +122,16 @@ enum Item {
     Upscaling,
     /// Parallax surfaces off / low / medium / high (`Display::parallax`).
     Parallax,
+    /// Tone mapping off / filmic / ACES (`Display::tone_mapping`).
+    ToneMapping,
+    /// Auto exposure on / off (`Display::auto_exposure`).
+    AutoExposure,
+    /// Fog and light shafts off / light / medium / heavy (`Display::fog`).
+    Fog,
+    /// HDR output off / HDR10 / scRGB (`Display::hdr`).
+    Hdr,
+    /// HDR paper white, nits (`Display::hdr_paper`).
+    HdrBrightness,
     /// Persistent bodies off / cap (`Display::bodies`).
     Bodies,
     /// In-between frames on / off (`Display::inbetween`).
@@ -194,7 +204,7 @@ fn items(tab: usize) -> Vec<Item> {
     use Item::*;
     match tab {
         0 => {
-            let mut v = vec![Header("Screen"), Mode, Resolution, Aspect, HudArea, Shape2d, Fov, Cutscenes, Menus, Text, Fps, FpsGraph, FpsCap, VSync, Inbetween, Header("Ray tracing"), RayTracing, RayTracingStyle, Parallax, Header("Anti-aliasing"), AntiAliasing, Upscaling, Header("World"), Bodies];
+            let mut v = vec![Header("Screen"), Mode, Resolution, Aspect, HudArea, Shape2d, Fov, Cutscenes, Menus, Text, Fps, FpsGraph, FpsCap, VSync, Inbetween, Header("Ray tracing"), RayTracing, RayTracingStyle, Parallax, Header("Anti-aliasing"), AntiAliasing, Upscaling, Header("Light and colour"), ToneMapping, AutoExposure, Fog, Hdr, HdrBrightness, Header("World"), Bodies];
             v.push(Header("Effects"));
             v.push(FxPreset);
             for i in 0..sor_render::effects::Effect::ALL.len() {
@@ -705,6 +715,32 @@ impl SettingsMenu {
             }
             Item::Parallax => {
                 d.parallax = cycle(d.parallax.min(3) as usize, sor_render::PARALLAX_LEVELS.len()) as u8;
+                fx.rt = true;
+            }
+            Item::ToneMapping => {
+                d.tone_mapping = cycle(d.tone_mapping.min(2) as usize, sor_render::TONE_MAPPING.len()) as u8;
+                fx.rt = true;
+            }
+            Item::AutoExposure => {
+                d.auto_exposure = !d.auto_exposure;
+                fx.rt = true;
+            }
+            Item::Fog => {
+                d.fog = cycle(d.fog.min(3) as usize, sor_render::FOG_LEVELS.len()) as u8;
+                fx.rt = true;
+            }
+            Item::Hdr => {
+                use sor_render::HdrOut as H;
+                let all = [H::Off, H::Hdr10, H::ScRgb];
+                let i = all.iter().position(|&x| x == d.hdr).unwrap_or(0);
+                d.hdr = all[cycle(i, all.len())];
+                fx.rt = true;
+            }
+            Item::HdrBrightness => {
+                // 80..=400 nits in steps of 20, wrapping.
+                let steps: Vec<u32> = (80..=400).step_by(20).collect();
+                let i = steps.iter().position(|&x| x >= d.hdr_paper).unwrap_or(0);
+                d.hdr_paper = steps[cycle(i, steps.len())];
                 fx.rt = true;
             }
             Item::VSync => {
@@ -2054,6 +2090,11 @@ fn save(item: Item, ctx: &mut Ctx) {
         | Item::AntiAliasing
         | Item::Upscaling
         | Item::Parallax
+        | Item::ToneMapping
+        | Item::AutoExposure
+        | Item::Fog
+        | Item::Hdr
+        | Item::HdrBrightness
         | Item::Bodies
         | Item::Language
         | Item::Hz
@@ -2107,6 +2148,11 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::AntiAliasing => "Anti-aliasing".into(),
         Item::Upscaling => "Upscaling".into(),
         Item::Parallax => "Parallax surfaces".into(),
+        Item::ToneMapping => "Tone mapping".into(),
+        Item::AutoExposure => "Auto exposure".into(),
+        Item::Fog => "Fog and light shafts".into(),
+        Item::Hdr => "HDR".into(),
+        Item::HdrBrightness => "HDR brightness".into(),
         Item::Bodies => "Persistent bodies".into(),
         Item::AudioDevice => "Output device".into(),
         Item::PadSpeaker => "Arena crowd".into(),
@@ -2226,6 +2272,14 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
             if matches!(d.anti_aliasing, Aa::Dlss | Aa::Fsr) { q.to_string() } else { format!("{q} (with DLSS or FSR)") }
         }
         Item::Parallax => ["Off", "Low", "Medium", "High"][d.parallax.min(3) as usize].into(),
+        Item::ToneMapping => ["Off", "Filmic (AgX)", "ACES"][d.tone_mapping.min(2) as usize].into(),
+        Item::AutoExposure => if d.tone_mapping == 0 { format!("{} (with tone mapping)", if d.auto_exposure { "On" } else { "Off" }) } else { on_off(d.auto_exposure) },
+        Item::Fog => ["Off", "Light", "Medium", "Heavy"][d.fog.min(3) as usize].into(),
+        Item::Hdr => match d.hdr {
+            sor_render::HdrOut::Off => "Off".into(),
+            h => format!("{} (with the native window)", if h == sor_render::HdrOut::Hdr10 { "HDR10" } else { "scRGB" }),
+        },
+        Item::HdrBrightness => format!("{} nits", d.hdr_paper),
         Item::AudioDevice => crate::audio::device_label(&crate::audio::options().device),
         Item::PadSpeaker => crate::audio::speaker_label(crate::audio::options().speaker).into(),
         Item::Audio3d => crate::audio::spatial_label(crate::audio::options().spatial).into(),
@@ -2301,6 +2355,11 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::AntiAliasing => "Smooths jagged edges and shimmer on characters and levels by blending each frame with the last ones (the HUD and text stay sharp). TAA works on any GPU at your screen's resolution. DLSS (NVIDIA AI; needs an RTX GPU, the Vulkan API and a build with DLSS) and FSR 1 (AMD, any GPU) can also draw the 3D at a lower resolution and upscale it: see Upscaling.".into(),
         Item::Upscaling => "With DLSS or FSR: the resolution the 3D is drawn at before it is upscaled to your screen. Lower is faster; Native draws at full resolution (DLSS: DLAA, the sharpest). Menus always use your screen's resolution.".into(),
         Item::Bodies => "Defeated enemies stay on the ground instead of fading away, up to this many (oldest go first; cleared when you leave the area). Only the picture changes: the game still removes them, so spawns, AI and saves are exactly as before. Native renderer only; held weapons stay with the body, blood and dropped weapons are not kept yet.".into(),
+        Item::ToneMapping => "A film-like response to light on the 3D: bright skies, fire and sun roll off smoothly instead of clipping to flat white, and colours keep their hue in highlights. Filmic (AgX) is soft and natural; ACES has more contrast and punch. Midtones keep the game's brightness; the HUD and text are left alone. Off shows the picture exactly as before. Needs the Vulkan or Direct3D 12 renderer.".into(),
+        Item::AutoExposure => "With tone mapping: the picture's brightness eases towards what the scene needs, like an eye or camera adjusting when you walk from a dark cell into the sun (about a second). Kept within limits, so the game's own lighting still sets the mood.".into(),
+        Item::Fog => "Atmosphere on the 3D: haze that thickens with distance and hangs low near the ground, lit by the sky's colour and glowing around the sun, plus light shafts from bright sky around the sun. Light is a faint haze, Heavy a misty day. The game's own fog is kept. Needs the Vulkan or Direct3D 12 renderer.".into(),
+        Item::Hdr => "HDR output for an HDR display (turn HDR on in Windows display settings): highlights go brighter than white, up to your display's peak. HDR10 suits most displays and works with frame generation; scRGB is the same picture in 16-bit. Takes effect once the game presents through its own Vulkan / Direct3D 12 window, which is being finished now; until then the picture stays SDR.".into(),
+        Item::HdrBrightness => "With HDR: how bright white menus, text and the game's normal brightness are, in nits. Raise it in a bright room, lower it in the dark. Highlights above that use the rest of your display's range.".into(),
         Item::Parallax => "Gives floors and walls real depth: sand, stone and brick show relief that shifts with the camera (parallax occlusion mapping). Uses a texture pack's height maps, or reads them from the textures. Native renderer only; the Original effects preset turns it off.".into(),
         Item::RayTracingStyle => "Faithful keeps the game's own lighting look: only characters cast shadows and nothing gets darker than the original. Full lets levels and props cast shadows too, removes that floor and doubles the bounce light: more real, less like the original, and it can get dark indoors. Only matters with Ray tracing on.".into(),
         Item::RayTracing => "Ray-traced lighting on characters and levels, drawn over the game's own light. Shadows: characters cast real shadows. Medium adds ambient occlusion. High adds bounce light, reflections and PBR highlights. Ultra traces at full resolution. Needs a GPU with ray tracing; the game itself is unchanged.".into(),

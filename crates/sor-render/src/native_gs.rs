@@ -239,6 +239,12 @@ impl Renderer {
     }
 }
 
+/// Whether [`fs_hook`] would give a hook (a native backend records
+/// full-screen passes).
+pub(crate) fn fs_hook_available(scene: &NativeScene) -> bool {
+    !(std::env::var("SOR_NATIVE_RHI_POST").is_ok_and(|v| v == "0") || scene.gs_rhi_off) && scene.rhi.is_some()
+}
+
 /// The post chain's and present pass's hook (`post::Hook`): each pass
 /// recorded on the native backend after its hand-over. `None` when there
 /// is no backend for them (`SOR_NATIVE_RHI_POST=0` keeps them on wgpu).

@@ -47,6 +47,8 @@ mod native_ui;
 mod ui_layer;
 mod taa;
 mod upscale;
+mod photo;
+pub use photo::{HdrDisplay, HdrOut, FOG_LEVELS, HDR_MODES, TONE_MAPPING};
 pub use taa::{dlss_built, AntiAliasing, UpscaleQuality};
 mod replay;
 pub mod post;
@@ -451,6 +453,12 @@ struct PresentUniforms {
     r2: [f32; 4],
     mode: [f32; 4],
     bg: [f32; 4],
+    /// HDR signal (`photo`): mode (0 SDR, 1 HDR10, 2 scRGB), paper white
+    /// nits, peak nits.
+    out: [f32; 4],
+    /// Per circuit: 1 when its picture is already linear (tone mapped
+    /// for HDR).
+    lin: [f32; 4],
 }
 
 /// Fixed-function half of a GS blend.
@@ -733,6 +741,10 @@ pub struct Renderer {
     fb_copy: Option<FbCopy>,
     /// The HUD and menus' own layers (see `ui_layer`).
     ui: ui_layer::UiLayers,
+    /// Filmic tone mapping, auto exposure, HDR signal (`photo`).
+    tonemap: photo::Tonemap,
+    /// Height fog and light shafts (`photo`).
+    atmos: photo::Atmos,
     /// Native renderer frames by capture frame number, waiting for their
     /// `Command::Native` marks (see `add_native`).
     native: std::collections::BTreeMap<u64, sor_native::NativeFrame>,
@@ -1049,6 +1061,8 @@ impl Renderer {
         let post = post::Post::new(&device);
         let mut r = Renderer {
             ui,
+            tonemap: Default::default(),
+            atmos: Default::default(),
             post,
             post_native: Default::default(),
             frame_native: Default::default(),
@@ -1613,10 +1627,12 @@ impl Renderer {
                     self.draw_native(&mut enc, &mut b, *frame, *anchor, ctx, mem);
                     if rt_points.binary_search(&i).is_ok() {
                         self.rt_run(&mut enc, &mut b);
+                        self.atmos_run(&mut enc, &mut b);
                     }
                 }
                 Command::VSync { .. } => {
                     self.grade_lut = self.grade.finish();
+                    self.atmos.frame = Default::default();
                     if let Some(x) = self.draw_debug.as_mut() {
                         x.end_frame(self.frame, self.display);
                     }
@@ -3310,7 +3326,7 @@ impl Renderer {
             Some(u) => [(r[0] - u.origin[0]) * u.k[0], (r[1] - u.origin[1]) * u.k[1], r[2] * u.k[0], r[3] * u.k[1]],
             None => r,
         };
-        let pu = PresentUniforms {
+        let mut pu = PresentUniforms {
             r1: tr(rect(&circ[0])),
             r2: tr(rect(&circ[1])),
             mode: [en[0] as u32 as f32, en[1] as u32 as f32, alp, fill_share],
@@ -3320,7 +3336,32 @@ impl Renderer {
                 bg[2] as f32 / 255.0,
                 1.0,
             ],
+            ..Default::default()
         };
+        // Tone mapping (`photo`): the scene picture through a filmic curve,
+        // before the HUD layer is laid over.
+        let tone_view = {
+            let src = match (&post_view, &up) {
+                (Some(v), _) => Some(v.texture().clone()),
+                (_, Some(u)) => Some(u.tex.clone()),
+                _ => self.targets.get(&main_key).map(|t| t.tex.clone()),
+            };
+            let r = if main == 0 { pu.r1 } else { pu.r2 };
+            match (src, movie.is_some()) {
+                (Some(src), false) => self.tonemap_present(&mut enc, &src, r),
+                _ => None,
+            }
+        };
+        pu.out = self.present_hdr_uniforms();
+        if tone_view.is_some() && pu.out[0] > 0.0 {
+            for i in 0..2 {
+                let c = circ[if en[i] { i } else { main }];
+                if tkey(c.fbp, c.fbw) == main_key {
+                    pu.lin[i] = 1.0;
+                }
+            }
+        }
+        let out_format = self.present_format();
         let ubuf = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("present uniforms"),
             size: std::mem::size_of::<PresentUniforms>() as u64,
@@ -3333,6 +3374,9 @@ impl Renderer {
             tkey(c.fbp, c.fbw)
         };
         let view_of = |i: usize| -> &wgpu::TextureView {
+            if let Some(v) = tone_view.as_ref().filter(|_| key_of(i) == main_key) {
+                return v;
+            }
             match (&post_view, &up) {
                 (Some(v), _) if key_of(i) == main_key => v,
                 (_, Some(u)) => &u.view,
@@ -3376,7 +3420,7 @@ impl Renderer {
         let reuse = self
             .out
             .as_ref()
-            .filter(|t| t.width() == ow && t.height() == oh)
+            .filter(|t| t.width() == ow && t.height() == oh && t.format() == out_format)
             .cloned();
         let out = reuse.unwrap_or_else(|| {
             self.device.create_texture(&wgpu::TextureDescriptor {
@@ -3389,7 +3433,7 @@ impl Renderer {
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: OUT_FORMAT,
+                format: out_format,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                     | wgpu::TextureUsages::COPY_SRC
                     | wgpu::TextureUsages::TEXTURE_BINDING,
@@ -3407,7 +3451,7 @@ impl Renderer {
                         shader: sor_native_rhi::fs::FsShader::Present,
                         entry: "fs",
                         blend: None,
-                        format: OUT_FORMAT,
+                        format: out_format,
                         dst: &view,
                         size: [ow, oh],
                         viewport: Some(vp),
@@ -3424,7 +3468,9 @@ impl Renderer {
                 None => false,
             }
         };
-        if !native {
+        if !native && out_format != OUT_FORMAT {
+            eprintln!("sor-render: HDR present needs the native present pass; frame left black");
+        } else if !native {
             let view = out.create_view(&Default::default());
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("present"),
@@ -3973,9 +4019,13 @@ impl Renderer {
     }
 
     /// Reads an RGBA8 texture back to the CPU (for screenshots and tests).
+    /// An `Rgba16Float` picture (the HDR signal, see `photo`) is clamped to
+    /// 0..1 and scaled to 8 bits.
     pub fn read_rgba(&self, tex: &wgpu::Texture) -> (u32, u32, Vec<u8>) {
         let (w, h) = (tex.width(), tex.height());
-        let row = (w * 4).div_ceil(256) * 256;
+        let half = tex.format() == wgpu::TextureFormat::Rgba16Float;
+        let bpp = if half { 8 } else { 4 };
+        let row = (w * bpp).div_ceil(256) * 256;
         let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("readback"),
             size: (row * h) as u64,
@@ -4008,7 +4058,15 @@ impl Renderer {
         };
         let mut out = Vec::with_capacity((w * h * 4) as usize);
         for y in 0..h as usize {
-            out.extend_from_slice(&data[y * row as usize..y * row as usize + w as usize * 4]);
+            let line = &data[y * row as usize..y * row as usize + (w * bpp) as usize];
+            if half {
+                out.extend(line.chunks_exact(2).map(|c| {
+                    let v = f16_to_f32(u16::from_le_bytes([c[0], c[1]]));
+                    (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+                }));
+            } else {
+                out.extend_from_slice(line);
+            }
         }
         drop(data);
         buf.unmap();

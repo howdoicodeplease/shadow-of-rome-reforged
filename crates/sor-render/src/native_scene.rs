@@ -564,6 +564,13 @@ impl Renderer {
                 self.scene.backend_begin_frame(j, cut);
             }
             self.rt_collect_models(p.key, p.zkey, &out);
+            {
+                let lit = out.draws.iter().find(|d| {
+                    !matches!(d.program, sor_native::items::ModelProgram::Effect(_) | sor_native::items::ModelProgram::Unlit | sor_native::items::ModelProgram::LightMap | sor_native::items::ModelProgram::LightMapClipped)
+                });
+                let cam = out.draws.iter().find(|d| !matches!(d.program, sor_native::items::ModelProgram::Effect(_))).map(|d| d.camera);
+                self.photo_note(p.key, p.zkey, cam.as_ref(), lit.map(|d| &d.lights));
+            }
             self.scene_encode(enc, &p, Item::Models(out));
         }
     }
@@ -626,6 +633,8 @@ impl Renderer {
                 self.scene.backend_begin_frame(j, cut);
             }
             self.rt_collect_stage(p.key, p.zkey, &out);
+            let cam = out.draws.first().map(|d| d.camera);
+            self.photo_note(p.key, p.zkey, cam.as_ref(), None);
             self.scene_encode(enc, &p, Item::Stage(out));
         }
     }

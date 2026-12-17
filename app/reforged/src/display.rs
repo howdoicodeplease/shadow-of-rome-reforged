@@ -344,6 +344,22 @@ pub struct Display {
     /// (`sor_render::PARALLAX_LEVELS`). Off by default and with the
     /// Original effects preset.
     pub parallax: u8,
+    /// Tone mapping (`tone_mapping`): 0 off, 1 filmic (AgX), 2 ACES
+    /// (`sor_render::TONE_MAPPING`). Off by default and with the Original
+    /// preset; off leaves the picture as it was.
+    pub tone_mapping: u8,
+    /// Auto exposure while tone mapping (`auto_exposure`).
+    pub auto_exposure: bool,
+    /// Fog and light shafts (`volumetric_fog`): 0 off, 1 light, 2 medium,
+    /// 3 heavy (`sor_render::FOG_LEVELS`).
+    pub fog: u8,
+    /// HDR output (`hdr`): off, hdr10, scrgb. Used once the window
+    /// presents through the native swap chain.
+    pub hdr: sor_render::HdrOut,
+    /// HDR brightness of white text and menus, nits (`hdr_paper_white`).
+    pub hdr_paper: u32,
+    /// HDR peak brightness, nits (`hdr_peak`); 0 = what the display reports.
+    pub hdr_peak: u32,
     /// Persistent bodies (`persistent_bodies`): how many dead enemies stay
     /// on the ground instead of fading out (0 = off, the game's own fade).
     /// Render side only (`sor_machine::native::bodies`).
@@ -530,6 +546,12 @@ impl Display {
             anti_aliasing: sor_render::AntiAliasing::Off,
             upscaling: sor_render::UpscaleQuality::Quality,
             parallax: 0,
+            tone_mapping: 0,
+            auto_exposure: true,
+            fog: 0,
+            hdr: sor_render::HdrOut::Off,
+            hdr_paper: 200,
+            hdr_peak: 0,
             bodies: 0,
             hd_movies: true,
             language: Language::English,
@@ -620,6 +642,40 @@ impl Display {
                         },
                     }
                 }
+                "tone_mapping" => {
+                    let v = v.trim().to_ascii_lowercase();
+                    match sor_render::TONE_MAPPING.iter().position(|&n| n == v) {
+                        Some(i) => self.tone_mapping = i as u8,
+                        None => eprintln!("display.ini: unknown tone_mapping {v}"),
+                    }
+                }
+                "auto_exposure" => match v.trim().to_ascii_lowercase().as_str() {
+                    "on" | "1" | "true" => self.auto_exposure = true,
+                    "off" | "0" | "false" => self.auto_exposure = false,
+                    v => eprintln!("display.ini: auto_exposure {v} is not on or off"),
+                },
+                "volumetric_fog" => {
+                    let v = v.trim().to_ascii_lowercase();
+                    match sor_render::FOG_LEVELS.iter().position(|&n| n == v) {
+                        Some(i) => self.fog = i as u8,
+                        None => eprintln!("display.ini: unknown volumetric_fog {v}"),
+                    }
+                }
+                "hdr" => match sor_render::HdrOut::parse(v) {
+                    Some(h) => self.hdr = h,
+                    None => eprintln!("display.ini: unknown hdr {v}"),
+                },
+                "hdr_paper_white" => match v.trim().parse::<u32>() {
+                    Ok(n) => self.hdr_paper = n.clamp(80, 500),
+                    Err(_) => eprintln!("display.ini: hdr_paper_white {v} is not a number"),
+                },
+                "hdr_peak" => match v.trim().to_ascii_lowercase().as_str() {
+                    "auto" | "0" => self.hdr_peak = 0,
+                    n => match n.parse::<u32>() {
+                        Ok(n) => self.hdr_peak = n.clamp(300, 10_000),
+                        Err(_) => eprintln!("display.ini: hdr_peak {v} is not auto or a number"),
+                    },
+                },
                 "parallax" => {
                     let v = v.trim().to_ascii_lowercase();
                     match sor_render::PARALLAX_LEVELS.iter().position(|&n| n == v) {
@@ -723,6 +779,8 @@ impl Display {
         // The original look has flat surfaces.
         if p == FxPreset::Original {
             self.parallax = 0;
+            self.tone_mapping = 0;
+            self.fog = 0;
         }
     }
 
@@ -816,6 +874,19 @@ impl Display {
              upscaling = {}\n\
              # parallax surfaces (native renderer): off, low, medium or high relief on floors and walls\n\
              parallax = {}\n\
+             # tone mapping (native renderer): off (the picture as it was), filmic (AgX) or aces;\n\
+             # a film-like curve for highlights, the HUD and text are left alone\n\
+             tone_mapping = {}\n\
+             # auto exposure with tone mapping: on (brightness eases with the scene) or off\n\
+             auto_exposure = {}\n\
+             # fog and light shafts on the 3D (native renderer): off, light, medium or heavy\n\
+             volumetric_fog = {}\n\
+             # HDR output: off, hdr10 or scrgb (needs Windows HDR on and the native window)\n\
+             hdr = {}\n\
+             # HDR brightness of white (menus, text, 18% grey at 18%), in nits\n\
+             hdr_paper_white = {}\n\
+             # HDR peak brightness in nits, or auto (what the display reports)\n\
+             hdr_peak = {}\n\
              # persistent bodies: how many dead enemies stay on the ground instead of fading\n\
              # out (off or a number; native renderer only, the game itself is unchanged)\n\
              persistent_bodies = {}\n\
@@ -870,6 +941,12 @@ impl Display {
             self.anti_aliasing.name(),
             self.upscaling.name(),
             sor_render::PARALLAX_LEVELS[self.parallax.min(3) as usize],
+            sor_render::TONE_MAPPING[self.tone_mapping.min(2) as usize],
+            if self.auto_exposure { "on" } else { "off" },
+            sor_render::FOG_LEVELS[self.fog.min(3) as usize],
+            self.hdr.name(),
+            self.hdr_paper,
+            if self.hdr_peak == 0 { "auto".to_string() } else { self.hdr_peak.to_string() },
             if self.bodies == 0 { "off".to_string() } else { self.bodies.to_string() },
             if self.hd_movies { "hd" } else { "original" },
             LANGUAGES[language_index(self.language)].1,
@@ -1097,6 +1174,12 @@ mod tests {
             anti_aliasing: sor_render::AntiAliasing::Off,
             upscaling: sor_render::UpscaleQuality::Quality,
             parallax: 0,
+            tone_mapping: 0,
+            auto_exposure: true,
+            fog: 0,
+            hdr: sor_render::HdrOut::Off,
+            hdr_paper: 200,
+            hdr_peak: 0,
             bodies: 0,
             hd_movies: true,
             language: Language::English,

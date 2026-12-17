@@ -536,7 +536,7 @@ impl Renderer {
             }
             self.set_ui_layer(true);
         } else if self.taa.active() {
-            let back = self.taa.ui_before || std::env::var("SOR_UI_LAYER").is_ok_and(|v| v != "0");
+            let back = self.taa.ui_before || std::env::var("SOR_UI_LAYER").is_ok_and(|v| v != "0") || self.photo_wants_ui();
             self.set_ui_layer(back);
         }
         self.taa.mode = mode;

@@ -1,0 +1,58 @@
+# Photoreal lighting and colour (tone mapping, HDR, fog)
+
+Opt-in, F1 > Display > "Light and colour". Off (default) draws nothing and
+leaves pictures pixel-identical. Code: `crates/sor-render/src/photo.rs`,
+shaders `tonemap.wgsl`, `atmos.wgsl`; HDR encode in `present.wgsl`.
+Every pass is a `sor_native_rhi::fs::FsPass` (FsShader::Tonemap / Atmos),
+recorded by `vk/fs.rs` and `dx12/fs.rs`; no wgpu pipeline. Without native
+full-screen passes (`SOR_NATIVE_RHI_POST=0`) they stay off and say so once.
+Scratch images are made in `photo::image` only (wgpu textures as hand-over
+currency until the wgpu removal moves them).
+
+| display.ini | values | env override |
+| --- | --- | --- |
+| tone_mapping | off, filmic (AgX), aces | SOR_TONEMAP |
+| auto_exposure | on, off | SOR_AUTO_EXPOSURE=0/1 |
+| volumetric_fog | off, light, medium, heavy | SOR_FOG, SOR_FOG_TUNE=density=,base=,falloff=,sky=,scatter=,shafts= |
+| hdr | off, hdr10, scrgb | SOR_HDR (headless) |
+| hdr_paper_white | 80..500 nits (200) | |
+| hdr_peak | auto or nits | |
+
+## Tone mapping
+At present, on the scene picture before the HUD layer is laid over (tone
+mapping turns the HUD layer on, like anti-aliasing). Display values ->
+linear (gamma 2.2) -> highlight expansion y/(1-0.5y^2) -> exposure ->
+AgX (+1.25 saturation, 1.12 contrast) or ACES (Hill fit), both pre-scaled
+so 18% grey stays 18%. Auto exposure: 64x32 centre-weighted log-luminance
+map -> 1x1 -> eased (about 1 s) towards log2(0.08) (the game's own average,
+measured on arena shots), half strength, within +-1 EV. Only while native
+3D was drawn in the last 30 frames (menus and movies untouched).
+
+## Fog and light shafts
+At the ray-tracing point (after each frame's last native Models/Stage
+item, before the game's screen effects and HUD): world position from the
+depth buffer (copied to R32Float) and the camera of the characters (else
+level); eye solved from Ws (x = y = w = 0); up = sign of world y on screen.
+Analytic exponential height fog (base 300 below the eye, falloff 2500,
+extinction 1/35000 per unit at medium), lit by the mean sky colour (32x16
+map of far texels -> 1x1) plus the sun (characters' brightest light) with
+a Henyey-Greenstein phase. Shafts: half-size bright-sky mask, 48-tap radial
+blur towards the sun on screen, faded as it leaves the screen. Debug:
+SOR_FOG_VIEW=dist|haze, SOR_FOG_LOG=1.
+
+## HDR
+`Renderer::set_hdr_output(HdrDisplay)` is for the presenter: call it with
+the mode its swap chain really runs. The presented picture is then
+Rgba16Float holding PQ code values in BT.2020 (HDR10) or linear scRGB
+(1.0 = 80 nits); copy it into the swap chain's back buffer. HUD and menus
+sit at paper white. Swap chains: `rhi_vk::swapchain::Swapchain::set_hdr`
+(needs VK_EXT_swapchain_colorspace, metadata VK_EXT_hdr_metadata) and
+`rhi_dx12::swapchain::Swapchain::set_hdr` / `set_hdr_metadata` /
+`display()` (IDXGIOutput6 peak). DLSS frame generation takes HDR10 only.
+Not wired yet: the app still presents through wgpu; the wgpu-removal
+thread hooks it into the native present.
+
+## Checks (cloud, arena-fight, Vulkan, Dec 17)
+Off vs the code before: 4/4 shots md5-identical, RAM hashes identical.
+Tone + fog on: RAM hashes identical. Windows type-check (gnu target) of
+sor-render, reforged and rhi-dx12 clean.

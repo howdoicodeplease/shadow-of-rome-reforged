@@ -6,11 +6,17 @@
 /// The shaders, shared with `sor-render`'s wgpu path.
 pub const POST_WGSL: &str = include_str!("../../sor-render/src/post.wgsl");
 pub const PRESENT_WGSL: &str = include_str!("../../sor-render/src/present.wgsl");
+/// Filmic tone mapping + auto exposure (`sor-render` `photo.rs`).
+pub const TONEMAP_WGSL: &str = include_str!("../../sor-render/src/tonemap.wgsl");
+/// Height fog, scattering and light shafts (`sor-render` `photo.rs`).
+pub const ATMOS_WGSL: &str = include_str!("../../sor-render/src/atmos.wgsl");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FsShader {
     Post,
     Present,
+    Tonemap,
+    Atmos,
 }
 
 impl FsShader {
@@ -18,6 +24,8 @@ impl FsShader {
         match self {
             FsShader::Post => POST_WGSL,
             FsShader::Present => PRESENT_WGSL,
+            FsShader::Tonemap => TONEMAP_WGSL,
+            FsShader::Atmos => ATMOS_WGSL,
         }
     }
 }
