@@ -17,7 +17,8 @@
 struct PreFrame {
     // World -> (texel x, texel y, depth value, w) before the divide.
     pixel_from_world: mat4x4<f32>,
-    // Target size in texels (xy).
+    // Target size in texels (xy); z: wet ground level (0..3), w: +1 / -1,
+    // the sign of world y that points up.
     size: vec4<f32>,
     // Eye position (xyz).
     eye: vec4<f32>,
@@ -81,6 +82,8 @@ fn fs_pre(i: PreOut) -> PreTargets {
     let dp2 = dpdy(i.world);
     let du1 = dpdx(i.uv);
     let du2 = dpdy(i.uv);
+    // Wet ground (levels only), from the geometric normal.
+    let wet = select(0.0, rt_wetness(i.world, n, pf.size.z, pf.size.w), pd.params.z > 0.75);
     var rough = pd.params.x;
     var metal = pd.params.y;
     var ao = 1.0;
@@ -120,6 +123,7 @@ fn fs_pre(i: PreOut) -> PreTargets {
         }
     }
     var o: PreTargets;
+    rough = mix(rough, 0.05, wet);
     o.normal_rough = vec4<f32>(pbr_oct_encode(n), rough, metal);
     // z: the pack's ambient occlusion, w: bump shading / 2.
     o.info = vec4<f32>(pd.params.z, pd.params.w, ao, bump * 0.5);

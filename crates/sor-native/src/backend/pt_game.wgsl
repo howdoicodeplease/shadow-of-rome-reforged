@@ -11,7 +11,8 @@ struct PtPreFrame {
     // frame and last frame.
     pixel_from_world: mat4x4<f32>,
     prev_pixel_from_world: mat4x4<f32>,
-    // Target size in texels (xy).
+    // Target size in texels (xy); z: wet ground level (0..3), w: +1 / -1,
+    // the sign of world y that points up.
     size: vec4<f32>,
     // Eye position (xyz).
     eye: vec4<f32>,
@@ -90,6 +91,8 @@ fn fs_pt(i: PtPreOut) -> PtPreTargets {
     let dp2 = dpdy(i.world);
     let du1 = dpdx(i.uv);
     let du2 = dpdy(i.uv);
+    // Wet ground (levels only), from the geometric normal.
+    let wet = select(0.0, rt_wetness(i.world, n, pf.size.z, pf.size.w), pd.params.z > 0.75);
     var rough = pd.params.x;
     var metal = pd.params.y;
     var ao = 1.0;
@@ -125,6 +128,7 @@ fn fs_pt(i: PtPreOut) -> PtPreTargets {
         let t = textureSampleGrad(albedo_layers, pack_samp, i.uv, i32(pd.pt.x), du1, du2).rgb;
         albedo = pow(max(t, vec3<f32>(0.0)), vec3<f32>(2.2));
     }
+    albedo = albedo * mix(1.0, 0.55, wet);
     var mv = vec2<f32>(0.0);
     let c = pf.pixel_from_world * vec4<f32>(i.world, 1.0);
     let pr = pf.prev_pixel_from_world * vec4<f32>(i.prev_world, 1.0);
@@ -132,6 +136,7 @@ fn fs_pt(i: PtPreOut) -> PtPreTargets {
         mv = c.xy / c.w - pr.xy / pr.w;
     }
     var o: PtPreTargets;
+    rough = mix(rough, 0.05, wet);
     o.normal_rough = vec4<f32>(pbr_oct_encode(n), rough, metal);
     o.info = vec4<f32>(pd.params.z, pd.params.w, ao, bump * 0.5);
     o.albedo = vec4<f32>(clamp(albedo, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);

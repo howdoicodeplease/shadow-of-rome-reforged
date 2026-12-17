@@ -370,7 +370,10 @@ impl Renderer {
         // Everything drawn so far reaches the buffer first.
         self.flush(enc, b);
         self.rhi_flush(enc);
+        // Wet ground (F1 world effects, SOR_WET) reaches the prepass too.
+        let wet = self.world_fx().effective().wet;
         let rt = self.scene.rt.as_mut().expect("enabled");
+        rt.set_wetness(wet);
         for (k, z, c) in frame.items {
             if (k, z) != (key, zkey) {
                 continue;

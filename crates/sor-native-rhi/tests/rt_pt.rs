@@ -412,6 +412,51 @@ fn path_tracing_conserves_energy() {
     assert_eq!(gpu.validation_errors(), 0, "Vulkan validation errors");
 }
 
+/// Wet ground (`set_wetness`): the floor (up-facing level) gets smoother
+/// and darker in the prepass, the wall model stays as it was.
+#[test]
+fn wet_ground_is_smoother_and_darker() {
+    let Some(mut gpu) = gpu() else { return };
+    let a = arena();
+    let f = Frame::new(&mut gpu);
+    let mut rt = new_rt(&mut gpu, &a);
+    rt.set_path_tracing(true);
+    let shot = |rt: &mut GameRt, gpu: &mut RtVk, wet: u8| {
+        rt.set_wetness(wet);
+        run(gpu, rt, &a, &f, 1);
+        let o = rt.pt_view_outputs().unwrap();
+        (rgba16(gpu, o.normal_roughness), rgba8(gpu, o.diffuse_albedo))
+    };
+    let (dry_n, dry_a) = shot(&mut rt, &mut gpu, 0);
+    let (wet_n, wet_a) = shot(&mut rt, &mut gpu, 1);
+    let (mut floor, mut wall) = (0, 0);
+    for i in 0..(W * H) as usize {
+        if dry_a[i][3] == 0.0 {
+            continue;
+        }
+        let up = dry_n[i][1];
+        if up > 0.95 {
+            // Damp: wetness 0.8 everywhere on flat ground.
+            floor += 1;
+            let want = dry_n[i][3] + (0.05 - dry_n[i][3]) * 0.8;
+            assert!((wet_n[i][3] - want).abs() < 0.02, "floor roughness {} -> {}, want {want}", dry_n[i][3], wet_n[i][3]);
+            let k = wet_a[i][0] / dry_a[i][0].max(1e-3);
+            assert!((k - 0.64).abs() < 0.05, "floor albedo x{k}, want x0.64");
+        } else if up.abs() < 0.1 {
+            wall += 1;
+            assert_eq!(wet_n[i][3], dry_n[i][3], "wall roughness changed");
+            assert_eq!(wet_a[i], dry_a[i], "wall albedo changed");
+        }
+    }
+    eprintln!("wet ground: {floor} floor pixels changed, {wall} wall pixels kept");
+    assert!(floor > 200 && wall > 50, "floor {floor}, wall {wall}");
+
+    rt.destroy(&mut gpu);
+    f.destroy(&mut gpu);
+    gpu.flush();
+    assert_eq!(gpu.validation_errors(), 0, "Vulkan validation errors");
+}
+
 /// A floor of `n` x `n` tiles, each its own lit stage part with four point
 /// lights over it.
 fn tiled_floor(n: u32, cam: Camera) -> (Vec<(MeshKey, StageMesh)>, StageSet) {

@@ -526,6 +526,11 @@ pub struct GameRt {
     vol: Option<VolFrame>,
     vol_pipeline: Option<Pipeline>,
     vol_buf: Option<Buffer>,
+    /// Wet ground level (0 dry, 1 damp, 2 puddles, 3 rain; see
+    /// [`Self::set_wetness`]) and which way world y is up (+1 / -1, kept
+    /// from the last camera that showed it).
+    wet: u8,
+    up: f32,
     view: Option<RtView>,
     quality: RtQuality,
     pub tuning: Tuning,
@@ -842,6 +847,8 @@ impl GameRt {
         };
         GameRt {
             vol: None,
+            wet: 0,
+            up: 1.0,
             vol_pipeline: None,
             vol_buf: None,
             scene: RtScene::new(),
@@ -996,6 +1003,15 @@ impl GameRt {
 
     pub fn quality(&self) -> RtQuality {
         self.quality
+    }
+
+    /// Wet ground for the prepass (the host's world effects setting): 0
+    /// dry, 1 damp, 2 puddles, 3 rain. Up-facing level surfaces get
+    /// smoother (roughness toward 0.05) and, for the path tracer, darker
+    /// albedo (x0.55), by the same puddle noise as the host's ground pass
+    /// (`rt_wetness` in pbr.wgsl, twin of sor-render `wetness_at`).
+    pub fn set_wetness(&mut self, level: u8) {
+        self.wet = level.min(3);
     }
 
     /// Sets the preset. Off drops the per-view targets and history (their
@@ -1315,6 +1331,21 @@ impl GameRt {
         let wfp = world_from_pixel(&screen, texels, dscale)?;
         let screen_inv = invert(&screen)?;
         let eye = eye_of(&screen).unwrap_or([0.0; 3]);
+        // Up: a point ahead of the eye and one 100 units higher along +y;
+        // if the higher one is higher on screen (GS y grows down), +y is up.
+        let wrow = [screen[0][3], screen[1][3], screen[2][3]];
+        let wl = (wrow[0] * wrow[0] + wrow[1] * wrow[1] + wrow[2] * wrow[2]).sqrt();
+        if wl > 1e-12 {
+            let p: [f32; 3] = std::array::from_fn(|k| eye[k] + wrow[k] / wl * 1000.0);
+            let a = xform(&screen, [p[0], p[1], p[2], 1.0]);
+            let b = xform(&screen, [p[0], p[1] + 100.0, p[2], 1.0]);
+            if a[3] > 1e-6 && b[3] > 1e-6 {
+                let dy = b[1] / b[3] - a[1] / a[3];
+                if dy.abs() > 1e-3 {
+                    self.up = if dy < 0.0 { 1.0 } else { -1.0 };
+                }
+            }
+        }
 
         // Lights: the characters' three directional lights and ambient.
         let mut lights: Vec<RtLight> = Vec::new();
@@ -1640,7 +1671,7 @@ impl GameRt {
             0,
             bytemuck::bytes_of(&PreFrame {
                 pixel_from_world: pfw,
-                size: [size[0] as f32, size[1] as f32, 0.0, 0.0],
+                size: [size[0] as f32, size[1] as f32, self.wet as f32, self.up],
                 eye: [eye[0], eye[1], eye[2], 1.0],
                 key_light: match lights.first().map(|l| l.kind) {
                     Some(RtLightKind::Directional { to_light, .. }) => [to_light[0], to_light[1], to_light[2], 1.0],
@@ -2053,7 +2084,7 @@ impl GameRt {
                 bytemuck::bytes_of(&PtPreFrame {
                     pixel_from_world: pfw,
                     prev_pixel_from_world: prev,
-                    size: [size[0] as f32, size[1] as f32, 0.0, 0.0],
+                    size: [size[0] as f32, size[1] as f32, self.wet as f32, self.up],
                     eye: [eye[0], eye[1], eye[2], 1.0],
                     key_light,
                 }),

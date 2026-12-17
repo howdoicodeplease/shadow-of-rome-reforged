@@ -214,3 +214,40 @@ fn pbr_combine(direct: vec3<f32>, irradiance: vec3<f32>, reflection: vec3<f32>, 
     let so = clamp(pow(n_dot_v + ao, exp2(-16.0 * r - 1.0)) - 1.0 + ao, 0.0, 1.0);
     return direct + diffuse + reflection * spec_w * so;
 }
+
+// Wet ground (ray/path tracing prepass): how wet a surface at `world` with
+// geometric normal `n` is, 0..1, for wet level 0 dry, 1 damp, 2 puddles,
+// 3 rain; `up` is +1 / -1, the sign of world y that points up. Same puddle
+// noise as sor-render ground.wgsl `puddle_at` (and ground.rs
+// `wetness_at`): keep them in step.
+fn rt_wet_hash(p: vec2<f32>) -> f32 {
+    let q = fract(p * vec2<f32>(0.1031, 0.1030));
+    let r = q + dot(q, q.yx + 33.33);
+    return fract((r.x + r.y) * r.x);
+}
+
+fn rt_wet_noise(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = p - i;
+    let s = f * f * (3.0 - 2.0 * f);
+    let a = rt_wet_hash(i);
+    let b = rt_wet_hash(i + vec2<f32>(1.0, 0.0));
+    let c = rt_wet_hash(i + vec2<f32>(0.0, 1.0));
+    let d = rt_wet_hash(i + vec2<f32>(1.0, 1.0));
+    return mix(mix(a, b, s.x), mix(c, d, s.x), s.y);
+}
+
+fn rt_wetness(world: vec3<f32>, n: vec3<f32>, level: f32, up: f32) -> f32 {
+    if level < 0.5 {
+        return 0.0;
+    }
+    let xz = world.xz;
+    let nz = rt_wet_noise(xz / 900.0) * 0.6 + rt_wet_noise(xz / 260.0 + vec2<f32>(17.0, 5.0)) * 0.3 + rt_wet_noise(xz / 70.0) * 0.1;
+    let puddle = smoothstep(0.5, 0.58, nz);
+    var w = 0.8;
+    if level > 1.5 {
+        w = max(puddle, 0.8);
+    }
+    // Flat, up-facing ground only.
+    return min(w, 1.0) * smoothstep(0.6, 0.9, n.y * up);
+}
