@@ -48,6 +48,8 @@ fn main() {
     let mut presses: Vec<(u64, u16)> = Vec::new();
     let mut hold: u16 = 0;
     let mut crowd_latch = 0u32;
+    // `--orbit`: the PC orbit camera on (no mouse or stick turning).
+    let mut orbit = false;
     // (from, frames, left x, left y) and (addr, len, from, to, every).
     let mut sticks: Vec<(u64, u64, u8, u8)> = Vec::new();
     let mut peeks: Vec<(u32, usize, u64, u64, u64)> = Vec::new();
@@ -105,6 +107,7 @@ fn main() {
             "--reads" => reads_out = it.next().map(Into::into),
             "--dump-ram" => dump_ram = it.next().map(Into::into),
             "--hold" => hold = u16::from_str_radix(&it.next().unwrap_or_default(), 16).unwrap_or_else(|_| die("--hold HEXBUTTONS")),
+            "--orbit" => orbit = true,
             "--crowd-latch" => crowd_latch |= sor_machine::PAD_R1,
             "--crowd-latch-mask" => crowd_latch |= u32::from_str_radix(&it.next().unwrap_or_default(), 16).unwrap_or_else(|_| die("--crowd-latch-mask HEX")),
             "--press" => {
@@ -363,6 +366,9 @@ fn main() {
         if let Some(m) = boot.machine() {
             let buttons = presses.iter().filter(|p| p.0 <= f && f < p.0 + 6).fold(hold, |a, p| a | p.1);
             m.crowd_latched = crowd_latch;
+            if orbit {
+                m.orbit = Some(sor_machine::OrbitIn::default());
+            }
             let mut input = sor_platform::pad::PadInput { buttons, ..Default::default() };
             for &(from, len, lx, ly) in &sticks {
                 if from <= f && f < from + len {

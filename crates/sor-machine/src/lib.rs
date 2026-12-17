@@ -354,6 +354,15 @@ pub struct LockOut {
 /// it).
 const PL_LOCKON: u32 = 0x6d8;
 const PL_PAD_ON: u32 = 0x7ec;
+/// `classWORK_CORE::mCondition` (u64) of the player.
+const PL_CONDITION: u32 = 0x20;
+/// The conditions `Pl_parts_disp_control` hides the player's model for
+/// (first person, throw aim, peeping).
+const PL_HIDDEN_VIEW: u64 = 0x0010_0000_0800_1000;
+/// The player's camera request flags (bit 4: first-person eye view).
+const PL_CAM_FLAG: u32 = 0x0052_33a4;
+/// The orbit is standing aside for a first-person view (log only).
+static ORBIT_ASIDE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 const PAD_LOCKON: u32 = 0x1_0000;
 /// The game's perspective matrix (`DAT_004d3930`, rows of 4 floats) that
 /// `Vu0_rot_trans_pers_NClip` (0x132d50) projects with.
@@ -1242,6 +1251,22 @@ impl Ctx {
         if pl == 0 {
             return hand_back(self, "no player");
         }
+        // The game's own first-person views: R2 for Agrippa
+        // (`classPLAYER::fps_ctrl` 0x14a530), Octavianus aiming a throw
+        // (`Pl_move_throw` 0x161cb0) and peeping through a hole (pl10
+        // `move_peep`). They set camera flag 4 (0x5233a4; the eye point
+        // goes to 0x5232a0) and/or the conditions with which
+        // `Pl_parts_disp_control` 0x158f90 hides the player's model. The
+        // game's camera shows them; the orbit keeps its angle for after.
+        let cond = self.read_u64(pl.wrapping_add(PL_CONDITION));
+        let aside = self.read_u32(PL_CAM_FLAG) & 4 != 0 || cond & PL_HIDDEN_VIEW != 0;
+        if ORBIT_ASIDE.swap(aside, std::sync::atomic::Ordering::Relaxed) != aside {
+            println!("reforged: orbit camera {}", if aside { "steps aside (first-person view)" } else { "back" });
+        }
+        if aside {
+            self.m().cam_ticks = [None; 2];
+            return false;
+        }
         let vec3 = |c: &mut Ctx, a: u32| {
             [0u32, 4, 8].map(|o| f32::from_bits(c.read_u32(a.wrapping_add(o))))
         };
@@ -1453,7 +1478,7 @@ impl Ctx {
         let Some(cm) = self.m().cam_mouse else { return };
         // While the orbit has the camera the mouse turns it there; this
         // is for the frames it hands back to the game's camera.
-        if self.m().orbit_state.is_some() {
+        if self.m().orbit_state.is_some() && !ORBIT_ASIDE.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
         if caller != CAM_CTRL_MOVE || int.get(3).map(|&a| a as u32) != Some(this.wrapping_add(0xec)) {
