@@ -295,7 +295,8 @@ pub struct Replacement {
 /// (no alpha conversion).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MaterialMap {
-    /// `normal`, `roughness`, `metal`, `ao` or `height`.
+    /// `normal`, `roughness`, `metal`, `ao`, `height`, `albedo` (delit
+    /// colour) or `sss` (subsurface amount).
     pub kind: &'static str,
     pub width: u32,
     pub height: u32,

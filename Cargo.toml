@@ -39,6 +39,7 @@ members = [
     "tools/scene-test",
     "tools/native-vk-scene",
     "tools/ps2-census",
+    "tools/sor-matgen",
 ]
 
 [workspace.package]

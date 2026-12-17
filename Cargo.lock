@@ -2660,6 +2660,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "sor-matgen"
+version = "0.1.0"
+dependencies = [
+ "png",
+ "sor-native",
+]
+
+[[package]]
 name = "sor-mod"
 version = "0.1.0"
 dependencies = [

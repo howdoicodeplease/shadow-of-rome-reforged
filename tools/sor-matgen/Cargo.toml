@@ -1,0 +1,15 @@
+[package]
+name = "sor-matgen"
+description = "Builds full PBR material sets (albedo, normal, roughness, metal, AO, height, subsurface) for every game texture into a texture-pack mod. Offline tool, no GPU."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+sor-native.workspace = true
+png = "0.18"
+
+[lints]
+workspace = true

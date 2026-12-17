@@ -18,7 +18,12 @@ use std::sync::Arc;
 use sor_gs::tex::{MaterialMap, Replacement, Texture, TextureReplacer};
 
 /// Material map suffixes a pack may add to a texture's file name.
-pub const MAP_KINDS: [&str; 5] = ["normal", "roughness", "metal", "ao", "height"];
+/// `albedo` is the colour with the painted-in light taken out and `sss`
+/// the subsurface amount (both written by `sor-matgen`); renderers that
+/// don't use a kind ignore it, but every kind must be listed here so its
+/// file is never mistaken for the colour (`<id>_albedo.png` starts with
+/// the id too).
+pub const MAP_KINDS: [&str; 7] = ["normal", "roughness", "metal", "ao", "height", "albedo", "sss"];
 
 /// The material map a file is, from the end of its name (`..._normal.png`).
 pub fn map_kind(path: &Path) -> Option<&'static str> {
@@ -259,9 +264,12 @@ mod tests {
             &[0x80ff_8080],
         )
         .unwrap();
+        for k in ["albedo", "sss"] {
+            encode_png(&dir.join("sub").join(format!("0000000000000abc_x_{k}.png")), 1, 1, &[0x8080_8080]).unwrap();
+        }
         let mut files = Vec::new();
         scan(&dir, &mut files);
-        assert_eq!(files.len(), 1, "the normal map is not a colour file");
+        assert_eq!(files.len(), 1, "the normal, albedo and sss maps are not colour files");
         let mut packs = TexturePacks::new(files, Some(dir.join("dump")));
         let t = Texture {
             id: 0xabc,
@@ -272,11 +280,12 @@ mod tests {
         };
         let r = packs.replace(&t).unwrap();
         assert_eq!((r.width, r.texels[2]), (2, 0x4000_ff00));
-        assert_eq!(r.maps.len(), 1);
+        assert_eq!(r.maps.len(), 3);
         assert_eq!(
             (r.maps[0].kind, r.maps[0].texels[0]),
             ("normal", 0xffff_8080)
         );
+        assert_eq!((r.maps[1].kind, r.maps[2].kind), ("albedo", "sss"));
         let other = Texture { id: 5, ..t };
         assert!(packs.replace(&other).is_none());
         drop(packs);
