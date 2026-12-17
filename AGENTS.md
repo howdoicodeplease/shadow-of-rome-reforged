@@ -214,10 +214,12 @@ full detail are in `docs/tasks/`.
     HDR10/scRGB), co-op, VR via OpenXR (`sor-xr`, UI layer as quad layer),
     finishing the function-by-function port (`PORT_STATUS.md`).
 17. **Extras still to build** (F1 > Extras, rows hidden in `modern.rs` `PENDING`):
-    chapter select (start a reached chapter: debug start-anywhere, `debug.rs`),
     HUD size (scale native HUD pieces around their corners). Photo mode moves
     only native items (GS-path draws stay put); scene-test checks it with
-    `SOR_SCENE_REPLAY=1 SOR_PHOTO_CAM=yaw,pitch,fwd,right,up`.
+    `SOR_SCENE_REPLAY=1 SOR_PHOTO_CAM=yaw,pitch,fwd,right,up`. Chapter select
+    is built from checkpoints (`game_modern.rs` `ChapterWatch`: a snapshot in
+    `snapshots/chapters/` when `Global.Save_name_id` changes in one run or a
+    new game starts; a replay clears `pc_save.file` so it saves to a new file).
 18. **Publishing:** owner's steps in
     [docs/tasks/publishing.md](docs/tasks/publishing.md).
 
