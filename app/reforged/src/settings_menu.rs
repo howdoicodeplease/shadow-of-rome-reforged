@@ -107,6 +107,8 @@ enum Item {
     Text,
     /// HUD and menus on their own renderer or the PS2 path (`Display::hud_native`).
     HudRenderer,
+    /// Textures from the PC texture store or PS2 memory (`Display::tex_store`).
+    TextureSource,
     Fps,
     /// The frame-time graph (`Display::frame_graph`).
     FpsGraph,
@@ -231,7 +233,7 @@ fn items(tab: usize) -> Vec<Item> {
     use Item::*;
     match tab {
         0 => {
-            let mut v = vec![Header("Screen"), Mode, Resolution, Aspect, HudArea, Shape2d, Fov, Cutscenes, Menus, Text, HudRenderer, Fps, FpsGraph, FpsCap, VSync, Inbetween, Header("Ray tracing"), RayTracing, RayTracingStyle, PathTracing, RayReconstruction, Parallax, Materials, Header("Anti-aliasing"), AntiAliasing, Upscaling, Header("Light and colour"), ToneMapping, AutoExposure, Fog, Hdr, HdrBrightness, Header("World"), DrawDistance, Shadows, Bodies, BloodPools];
+            let mut v = vec![Header("Screen"), Mode, Resolution, Aspect, HudArea, Shape2d, Fov, Cutscenes, Menus, Text, HudRenderer, TextureSource, Fps, FpsGraph, FpsCap, VSync, Inbetween, Header("Ray tracing"), RayTracing, RayTracingStyle, PathTracing, RayReconstruction, Parallax, Materials, Header("Anti-aliasing"), AntiAliasing, Upscaling, Header("Light and colour"), ToneMapping, AutoExposure, Fog, Hdr, HdrBrightness, Header("World"), DrawDistance, Shadows, Bodies, BloodPools];
             v.push(Header("Effects"));
             v.push(FxPreset);
             for i in 0..sor_render::effects::Effect::ALL.len() {
@@ -705,6 +707,10 @@ impl SettingsMenu {
             Item::HudRenderer => {
                 d.hud_native = !d.hud_native;
                 fx.hud = true;
+            }
+            Item::TextureSource => {
+                d.tex_store = !d.tex_store;
+                sor_gs::store::set_enabled(d.tex_store);
             }
             Item::Fps => {
                 use crate::perf_overlay::Level;
@@ -2167,6 +2173,7 @@ fn save(item: Item, ctx: &mut Ctx) {
         | Item::Menus
         | Item::Text
         | Item::HudRenderer
+        | Item::TextureSource
         | Item::Fps
         | Item::FpsGraph
         | Item::FpsCap
@@ -2235,6 +2242,7 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::Menus => "Menu screens".into(),
         Item::Text => "Text".into(),
         Item::HudRenderer => "HUD and menus".into(),
+        Item::TextureSource => "Texture source".into(),
         Item::Fps => "Performance overlay".into(),
         Item::FpsGraph => "Frame-time graph".into(),
         Item::FpsCap => "Frame rate cap".into(),
@@ -2350,6 +2358,7 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         .into(),
         Item::Text => if d.crisp_text { "Crisp" } else { "Original" }.into(),
         Item::HudRenderer => if d.hud_native { "Native" } else { "Original" }.into(),
+        Item::TextureSource => if d.tex_store { "PC store" } else { "PS2 memory" }.into(),
         Item::Fps => d.perf.label().into(),
         Item::FpsGraph => on_off(d.frame_graph),
         Item::FpsCap => if d.fps_cap == 0 { "No cap".into() } else { format!("{} fps", d.fps_cap) },
@@ -2476,6 +2485,7 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::Menus => "16:9 pictures draws the title, menus, briefings and other 2D screens from 16:9 versions of their pictures (wide-art folder, or a mod's), so they fill the screen like the game; screens without one use Fill screen. Fill screen keeps them their shape in the middle with the sides carrying on their edges softly. Original 4:3 shows black bars at the sides.".into(),
         Item::Cutscenes => "Wide shows in-game cutscenes as wide as the screen. Original 4:3 keeps the game's framing, with bars at the sides.".into(),
         Item::Text => "Crisp redraws the game's text with a sharp font at any size. F8 also switches.".into(),
+        Item::TextureSource => "PC store reads textures from the game's own uploads, kept as PC images. PS2 memory decodes them from the emulated PS2 graphics memory, as before. The picture is the same either way.".into(),
         Item::HudRenderer => "Native draws the HUD, menus and text with their own renderer, kept apart from the 3D picture so anti-aliasing and upscalers never blur them. Original draws them like the PS2 did, into the picture (the motion blur then smears them faintly, as on the console).".into(),
         Item::Fps => "Top left. FPS only: frames per second and frame time. Compact adds the 1% low (the slowest frames) and CPU and GPU time. Full adds where each frame's time goes, which renderer and graphics API are drawing, and how much of the picture the native renderer draws. F7 also cycles.".into(),
         Item::FpsCap => "Most frames shown a second (0 = no cap). The game itself always runs at 60; frames in between are drawn from the newest camera. With G-Sync/FreeSync, set it a few fps under the screen's refresh rate.".into(),

@@ -104,6 +104,9 @@ pub struct Gs {
     pub(crate) cbp0: u32,
     pub(crate) cbp1: u32,
     transfer: Transfer,
+    /// Uploads kept as PC-side copies, which textures and palettes are
+    /// read from (see [`crate::store`]).
+    pub(crate) store: crate::store::Store,
     /// Whole uploads done before (see `image_data`): by destination and
     /// data, the pages they cover with their write generations right after,
     /// and the transfer's end state.
@@ -158,6 +161,8 @@ pub struct Gs {
     native_at: Option<usize>,
     /// The mark at `native_at` has not seen its first replaced draw yet.
     native_fresh: bool,
+    /// VSyncs fed (texture store log).
+    vsyncs_seen: u64,
     /// The state the last `virtual_kick` took its texture with.
     last_virtual: Option<(usize, u64, u64, u64, u64, u64, u64)>,
 }
@@ -190,6 +195,7 @@ impl Gs {
             cbp0: u32::MAX,
             cbp1: u32::MAX,
             transfer: Transfer::default(),
+            store: crate::store::Store::default(),
             upload_memo: HashMap::new(),
             pending_settle: None,
             commands: Vec::new(),
@@ -211,7 +217,8 @@ impl Gs {
             cur_path: 0,
             native_at: None,
             native_fresh: false,
-            last_virtual: None,
+vsyncs_seen: 0,
+                        last_virtual: None,
         }
     }
 
@@ -276,6 +283,10 @@ impl Gs {
         }
         self.commands.push(Command::VSync { field });
         self.record_vsync(field);
+        self.vsyncs_seen = self.vsyncs_seen.wrapping_add(1);
+        if crate::store::logging() && self.vsyncs_seen % 100 == 0 {
+            eprintln!("tex-store: {:?} ({} uploads held)", crate::store::stats(), self.store.len());
+        }
     }
 
     /// Starts, continues or ends a dump (see `record`).
@@ -501,8 +512,10 @@ impl Gs {
                 self.settle_pages(&pages);
             }
         }
+        self.store.cancel();
         match self.env.trxdir {
             0 => {
+                self.store.begin(b.dbp(), b.dbw(), b.dpsm(), p.dsax(), p.dsay(), r.rrw(), r.rrh(), &self.mem);
                 self.transfer = Transfer::start(
                     b.dbp(),
                     b.dbw(),
@@ -563,11 +576,13 @@ impl Gs {
         }
         self.upload_bytes += data.len() as u64;
         let t0 = self.prof.is_some().then(std::time::Instant::now);
+        self.store.data(data);
         self.feed_transfer(data);
         if let (Some(t0), Some(p)) = (t0, self.prof.as_mut()) {
             p[1] += t0.elapsed().as_nanos() as u64;
         }
         if !self.transfer.active {
+            self.store.end(&self.mem);
             let t = self.transfer;
             let rect = MemRect {
                 bp: t.dbp,
@@ -649,6 +664,7 @@ impl Gs {
             return;
         }
         self.start_transfer();
+        self.store.cancel();
         self.transfer.x = x;
         self.transfer.y = y;
         if y >= self.transfer.h {
@@ -734,6 +750,25 @@ impl Gs {
             t.cpsm()
         };
         self.clut_gen += 1;
+        // The palette's rectangle, read from the texture store's copy when
+        // it holds it.
+        let rpsm = if t.csm() == 1 { psm::CT16 } else { cpsm };
+        let (sx, sy, sw, sh, sbw) = if t.csm() == 0 {
+            if eight {
+                (0, 0, 16, 16, 1)
+            } else {
+                (0, 0, 8, 2, 1)
+            }
+        } else {
+            let c = self.env.texclut;
+            (c.cou() * 16, c.cov(), n, 1, c.cbw().max(1))
+        };
+        let src = self.store.find(rpsm, t.cbp(), sbw, sx, sy, sw, sh, &self.mem);
+        crate::store::count_clut(src.is_some());
+        if src.is_none() && crate::store::logging() && crate::store::stats().clut_fallback <= 100 {
+            eprintln!("tex-store: palette from GS memory: cbp {:#x} cpsm {:#x} csm {} psm {:#x} frame page {}", t.cbp(), t.cpsm(), t.csm(), t.psm(),
+                LocalMemory::pages_covered(rpsm, t.cbp(), sbw, sx, sy, sw, sh).iter().any(|&p| self.frame_pages[p % crate::mem::PAGES]));
+        }
         for i in 0..n {
             let (x, y, bw) = if t.csm() == 0 {
                 if eight {
@@ -747,13 +782,10 @@ impl Gs {
                 let c = self.env.texclut;
                 (c.cou() * 16 + i, c.cov(), c.cbw().max(1))
             };
-            let v = self.mem.read_pixel(
-                if t.csm() == 1 { psm::CT16 } else { cpsm },
-                t.cbp(),
-                bw,
-                x,
-                y,
-            );
+            let v = match &src {
+                Some(s) => s.read(x, y),
+                None => self.mem.read_pixel(rpsm, t.cbp(), bw, x, y),
+            };
             if cpsm == psm::CT32 && t.csm() == 0 {
                 let off = if eight { 0 } else { (t.csa() & 15) * 16 };
                 let k = (off + i) as usize & 255;
@@ -862,8 +894,15 @@ impl Gs {
             self.tex_cache_bytes = 0;
         }
         self.decodes += 1;
+        let src = self.store.find(t.psm(), t.tbp0(), t.tbw(), 0, 0, t.width(), t.height(), &self.mem);
         // Decoded when a backend first asks (see `TexRef`).
-        let tx = Arc::new(TexRef::new(t, texa, pal, pages));
+        let target = src.is_none() && pages.iter().any(|&p| self.frame_pages[p % crate::mem::PAGES]);
+        let mut tx = TexRef::new(t, texa, pal, pages, src);
+        tx.target = target;
+        let tx = Arc::new(tx);
+        if crate::store::checking() {
+            tx.check_against(&self.mem);
+        }
         self.tex_cache_bytes += (t.width() * t.height()) as usize * 4;
         self.tex_cache.insert(key, tx.clone());
         self.list_lazy(&tx);

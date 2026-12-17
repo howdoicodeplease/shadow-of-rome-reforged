@@ -29,22 +29,30 @@ pub struct TexRef {
     pub height: u32,
     texa: Texa,
     palette: Option<Box<[u32; 256]>>,
-    /// Pages the texture reads.
+    /// Pages the texture reads (empty when it comes from the store: the
+    /// store's copy never changes, so nothing needs settling).
     pub(crate) pages: Vec<usize>,
+    /// The texture store's uploads holding every texel (see
+    /// [`crate::store`]); `None`: decoded from local memory.
+    src: Option<crate::store::Source>,
+    /// Reads pages the game has drawn into (a render target).
+    pub target: bool,
     /// The GS's `lazy` list epoch this is on (see `Gs::detach_textures`).
     pub(crate) listed: std::sync::atomic::AtomicU64,
     cell: std::sync::OnceLock<std::sync::Arc<Texture>>,
 }
 
 impl TexRef {
-    pub(crate) fn new(tex0: Tex0, texa: Texa, palette: Option<[u32; 256]>, pages: Vec<usize>) -> Self {
+    pub(crate) fn new(tex0: Tex0, texa: Texa, palette: Option<[u32; 256]>, pages: Vec<usize>, src: Option<crate::store::Source>) -> Self {
         Self {
             tex0,
             width: tex0.width(),
             height: tex0.height(),
             texa,
             palette: palette.map(Box::new),
-            pages,
+            pages: if src.is_some() { Vec::new() } else { pages },
+            src,
+            target: false,
             listed: std::sync::atomic::AtomicU64::new(u64::MAX),
             cell: std::sync::OnceLock::new(),
         }
@@ -61,6 +69,8 @@ impl TexRef {
             texa: Texa(0),
             palette: None,
             pages: Vec::new(),
+            src: None,
+            target: false,
             listed: std::sync::atomic::AtomicU64::new(u64::MAX),
             cell,
         }
@@ -70,6 +80,16 @@ impl TexRef {
     /// the first time.
     pub fn get(&self, mem: &LocalMemory) -> &Texture {
         self.cell.get_or_init(|| {
+            if let Some(src) = &self.src {
+                return self.get_stored(src);
+            }
+            crate::store::count_decode(false, false);
+            if self.target {
+                crate::store::count_target();
+            }
+            if crate::store::logging() && !self.target && crate::store::stats().fallback - crate::store::stats().targets <= 200 {
+                eprintln!("tex-store: from GS memory: tbp0 {:#x} tbw {} psm {:#x} {}x{} cbp {:#x}", self.tex0.tbp0(), self.tex0.tbw(), self.tex0.psm(), self.width, self.height, self.tex0.cbp());
+            }
             // The game uploads the same texels again every frame (GS memory
             // is small): a texture whose memory bytes were decoded before
             // is taken from the cache instead of decoded again.
@@ -85,6 +105,64 @@ impl TexRef {
             }
             t
         })
+    }
+
+    /// The texels from the texture store's copy (never local memory).
+    fn get_stored(&self, src: &crate::store::Source) -> std::sync::Arc<Texture> {
+        crate::store::count_decode(true, src.uploads.iter().any(|u| u.imported));
+        let key = (self.width * self.height >= DECODE_CACHE_MIN_TEXELS).then(|| self.store_key(src));
+        if let Some(t) = key.and_then(decode_cache_get) {
+            return t;
+        }
+        let mut t = decode_with(|x, y| src.read(x, y), self.tex0, self.texa, self.palette.as_deref());
+        t.id = content_hash(&t);
+        let t = std::sync::Arc::new(t);
+        if let Some(k) = key {
+            decode_cache_put(k, &t);
+        }
+        t
+    }
+
+    /// Decoded from the store: decodes the texture from `mem` too and
+    /// counts it if they differ (`SOR_TEX_STORE_CHECK=1`; `mem` must be
+    /// the memory as the draw sees it).
+    pub(crate) fn check_against(&self, mem: &LocalMemory) {
+        let Some(src) = &self.src else { return };
+        let a = decode_with(|x, y| src.read(x, y), self.tex0, self.texa, self.palette.as_deref());
+        let b = decode(mem, self.tex0, self.texa, self.palette.as_deref(), 0);
+        if a.texels != b.texels {
+            crate::store::count_check_diff();
+            if crate::store::check_diffs_logged() {
+                let n = a.texels.iter().zip(&b.texels).filter(|(x, y)| x != y).count();
+                eprintln!("tex-store: differs from GS memory: {:?} {}x{} ({n} texels) from {:?}", self.tex0, self.width, self.height,
+                    src.uploads.iter().map(|u| (u.dbp, u.dbw, u.psm, u.x0, u.y0, u.w, u.h, u.imported)).collect::<Vec<_>>());
+            }
+        }
+    }
+
+    /// Cache key of a stored texture: its uploads (by serial), TEX0, TEXA
+    /// and the palette. Distinct from [`TexRef::raw_key`]'s by its seed.
+    fn store_key(&self, src: &crate::store::Source) -> (u64, u64) {
+        let mut a: u64 = 0x2545_f491_4f6c_dd1d ^ self.tex0.0;
+        let mut b: u64 = 0x5851_f42d_4c95_7f2d ^ self.texa.0;
+        let mut mix = |w: u64| {
+            a = (a ^ w).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(31);
+            b = (b.rotate_left(17) ^ w).wrapping_mul(0xff51_afd7_ed55_8ccd);
+        };
+        if let Some(p) = &self.palette {
+            for c in p.chunks(2) {
+                mix(u64::from(c[0]) | u64::from(c[1]) << 32);
+            }
+        }
+        for u in &src.uploads {
+            mix(u.serial);
+        }
+        (a, b)
+    }
+
+    /// Comes from the texture store.
+    pub fn stored(&self) -> bool {
+        self.src.is_some()
     }
 
     /// Everything the decode reads: TEX0, TEXA, the palette and the bytes
@@ -229,9 +307,19 @@ pub fn decode(
     clut: Option<&[u32; 256]>,
     id: u64,
 ) -> Texture {
+    let (bp, bw, p) = (tex0.tbp0(), tex0.tbw().max(1), tex0.psm());
+    let mut t = decode_with(|x, y| mem.read_pixel(p, bp, bw, x % 2048, y % 2048), tex0, texa, clut);
+    t.id = id;
+    t
+}
+
+/// [`decode`] with each texel's raw stored value from `read(x, y)` (as
+/// `LocalMemory::read_pixel` gives it in the texture's format).
+pub fn decode_with(read: impl Fn(u32, u32) -> u32, tex0: Tex0, texa: Texa, clut: Option<&[u32; 256]>) -> Texture {
     let w = tex0.width();
     let h = tex0.height();
-    let (bp, bw, p) = (tex0.tbp0(), tex0.tbw().max(1), tex0.psm());
+    let p = tex0.psm();
+    let id = 0;
     let mut texels = vec![0u32; (w * h) as usize];
     let pal: [u32; 256] = if let Some(c) = clut {
         let mut out = [0u32; 256];
@@ -248,7 +336,7 @@ pub fn decode(
     };
     for y in 0..h {
         for x in 0..w {
-            let raw = mem.read_pixel(p, bp, bw, x % 2048, y % 2048);
+            let raw = read(x, y);
             let c = match p {
                 psm::CT32 => raw,
                 psm::CT24 => expand24(raw, texa),

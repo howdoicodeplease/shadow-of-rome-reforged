@@ -161,9 +161,12 @@ full detail are in `docs/tasks/`.
 1. **Fully native renderer: remove wgpu.** Guide:
    [docs/tasks/remove-wgpu.md](docs/tasks/remove-wgpu.md).
 2. **Remove all PS2 graphics emulation (GS/VU1).** Gameplay is ~99% native.
-   Left: textures still go through the GS memory model and are re-uploaded
-   every frame (hook `classMD_SYS::tex_trans_entry 0x1499e0`,
-   `Injection_clut 0x12e3a0` for a native texture store); owned VU1 calls
+   Textures and palettes now come from the PC texture store
+   (`sor-gs/src/store.rs`: the game's image uploads kept as linear PC copies;
+   F1 Display > Texture source, display.ini `texture_source = pc|ps2`,
+   `SOR_TEX_STORE=0`, check every decode against GS memory with
+   `SOR_TEX_STORE_CHECK=1`, counters with `SOR_TEX_STORE_LOG=1`). Only GPU
+   render targets still read the GS memory model. Left: owned VU1 calls
    still run setup code (replay env regs TEX0/CLAMP/TEXA/ALPHA/TEST/PRIM from
    the part env instead); then VU1/GS off with a fallback switch. Use
    `ps2-census` to see what is left. Project notes: `ps2-path.md`.
@@ -221,5 +224,6 @@ full detail are in `docs/tasks/`.
   turns 4:3).
 - A stuck `.git/index.lock` blocks the owner's git: remove it only if no git
   is running.
-- Texture ids are 64-bit content hashes of decoded texels.
+- Texture ids are 64-bit content hashes of decoded texels. The texture store decodes the same texels,
+  so ids (texture packs, extractor names) are unchanged.
 - World units ~cm (arena ~4000 wide).

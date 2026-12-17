@@ -74,6 +74,7 @@ impl Gs {
         gs.settle_all_textures();
         gs.mem.bytes.copy_from_slice(r.take(SIZE)?);
         gs.mem.touch_all();
+        gs.store.memory_loaded(&gs.mem);
         let q = |i: usize| u64::from_le_bytes(regs_bytes[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]));
         gs.env.prim = regs::Prim(q(0) & 0x7ff);
         let general = [

@@ -13,7 +13,9 @@
 //! * [`gs`] holds the drawing environment, assembles vertices into
 //!   primitives and emits [`draw::Command`]s (batched draws, memory
 //!   writes) with every piece of state a draw depends on.
-//! * [`tex`] decodes a texture (with its CLUT) from local memory to RGBA8.
+//! * [`tex`] decodes a texture (with its CLUT) to RGBA8.
+//! * [`store`] keeps the game's texture uploads as PC-side copies, which
+//!   textures and palettes are read from instead of local memory.
 //! * [`vif`] extracts PATH2 GIF data from VIF1 packets.
 //! * [`dump`] reads PCSX2 GS dumps, so real captured frames can be
 //!   replayed before the port boots.
@@ -32,6 +34,7 @@ pub mod mem;
 pub mod record;
 pub mod regs;
 mod snap;
+pub mod store;
 pub mod tex;
 pub mod vif;
 

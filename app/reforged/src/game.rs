@@ -439,6 +439,7 @@ impl Game {
         self.fe.set_fov(settings.fov);
         settings.crisp_text = self.display.crisp_text;
         let hud_native = self.display.hud_native;
+        sor_gs::store::set_enabled(self.display.tex_store);
         settings.ray_tracing = self.display.ray_tracing;
         settings.parallax = self.display.parallax;
         for e in sor_render::effects::Effect::ALL {

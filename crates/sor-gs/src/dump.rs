@@ -239,6 +239,7 @@ impl GsDump {
             .bytes
             .copy_from_slice(&s[vram_off..vram_off + VRAM_SIZE]);
         gs.mem.touch_all();
+        gs.store.memory_loaded(&gs.mem);
 
         gs.env.prim = regs::Prim(prim & 0x7ff);
         gs.write_reg(regs::PRMODECONT, prmodecont);
