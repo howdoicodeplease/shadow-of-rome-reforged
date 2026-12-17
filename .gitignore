@@ -125,3 +125,6 @@ nvngx_dlssd.dll
 /dist/
 /wide-art-tools/
 /launcher.ini
+# ONNX Runtime + DirectML, copied here by the remaster enhance step
+/onnxruntime.dll
+/DirectML.dll
