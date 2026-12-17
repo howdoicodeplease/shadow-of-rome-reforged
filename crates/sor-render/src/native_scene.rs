@@ -859,6 +859,17 @@ impl NativeScene {
 }
 
 impl Renderer {
+    /// Material shading on or off (F1 > Display > Material shading,
+    /// display.ini `materials`). An `SOR_MATERIALS` environment value wins
+    /// (it can also set the four strengths).
+    pub fn set_materials(&mut self, on: bool) {
+        let env = std::env::var("SOR_MATERIALS").ok().filter(|v| !v.trim().is_empty());
+        self.scene.materials = Some(match env {
+            Some(v) => sor_native_rhi::Materials::parse(Some(&v)),
+            None => sor_native_rhi::Materials { on, ..Default::default() },
+        });
+    }
+
     /// Material shading (`SOR_MATERIALS`): hands the native backend the
     /// texture's pack maps (normal, roughness, metal, AO, subsurface) once,
     /// so its models draw with `fs_material`. Off: nothing happens.

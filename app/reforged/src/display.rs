@@ -364,6 +364,10 @@ pub struct Display {
     /// on the ground instead of fading out (0 = off, the game's own fade).
     /// Render side only (`sor_machine::native::bodies`).
     pub bodies: u32,
+    /// Material shading on native characters (`materials = on|off`):
+    /// normal maps, skin subsurface and specular from a material pack
+    /// (Make materials.bat). Vulkan or DX12 renderer only.
+    pub materials: bool,
     /// Play the enhanced (upscaled) movies from `game/movies-hd` when they
     /// exist (`movies = hd`), or always the originals (`movies = original`).
     pub hd_movies: bool,
@@ -553,6 +557,7 @@ impl Display {
             hdr_paper: 200,
             hdr_peak: 0,
             bodies: 0,
+            materials: false,
             hd_movies: true,
             language: Language::English,
             sixty_hz: true,
@@ -676,6 +681,11 @@ impl Display {
                         Err(_) => eprintln!("display.ini: hdr_peak {v} is not auto or a number"),
                     },
                 },
+                "materials" => match v.trim().to_ascii_lowercase().as_str() {
+                    "on" | "yes" | "true" | "1" => self.materials = true,
+                    "off" | "no" | "false" | "0" => self.materials = false,
+                    v => eprintln!("display.ini: materials {v} is not on or off"),
+                },
                 "parallax" => {
                     let v = v.trim().to_ascii_lowercase();
                     match sor_render::PARALLAX_LEVELS.iter().position(|&n| n == v) {
@@ -779,6 +789,7 @@ impl Display {
         // The original look has flat surfaces.
         if p == FxPreset::Original {
             self.parallax = 0;
+            self.materials = false;
             self.tone_mapping = 0;
             self.fog = 0;
         }
@@ -890,6 +901,9 @@ impl Display {
              # persistent bodies: how many dead enemies stay on the ground instead of fading\n\
              # out (off or a number; native renderer only, the game itself is unchanged)\n\
              persistent_bodies = {}\n\
+             # material shading on characters (native renderer, Vulkan or DX12, needs\n\
+             # mods\\pbr-materials from Make materials.bat): on or off\n\
+             materials = {}\n\
              # movies: hd (the upscaled ones made by Enhance.bat, when they exist) or original\n\
              movies = {}\n\
              # the game's language: english, french, german, spanish or italian (from the next start)\n\
@@ -948,6 +962,7 @@ impl Display {
             self.hdr_paper,
             if self.hdr_peak == 0 { "auto".to_string() } else { self.hdr_peak.to_string() },
             if self.bodies == 0 { "off".to_string() } else { self.bodies.to_string() },
+            if self.materials { "on" } else { "off" },
             if self.hd_movies { "hd" } else { "original" },
             LANGUAGES[language_index(self.language)].1,
             if self.sixty_hz { 60 } else { 50 },
@@ -1181,6 +1196,7 @@ mod tests {
             hdr_paper: 200,
             hdr_peak: 0,
             bodies: 0,
+            materials: false,
             hd_movies: true,
             language: Language::English,
             sixty_hz: true,

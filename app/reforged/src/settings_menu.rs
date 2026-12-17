@@ -122,6 +122,8 @@ enum Item {
     Upscaling,
     /// Parallax surfaces off / low / medium / high (`Display::parallax`).
     Parallax,
+    /// Material shading on characters on / off (`Display::materials`).
+    Materials,
     /// Tone mapping off / filmic / ACES (`Display::tone_mapping`).
     ToneMapping,
     /// Auto exposure on / off (`Display::auto_exposure`).
@@ -204,7 +206,7 @@ fn items(tab: usize) -> Vec<Item> {
     use Item::*;
     match tab {
         0 => {
-            let mut v = vec![Header("Screen"), Mode, Resolution, Aspect, HudArea, Shape2d, Fov, Cutscenes, Menus, Text, Fps, FpsGraph, FpsCap, VSync, Inbetween, Header("Ray tracing"), RayTracing, RayTracingStyle, Parallax, Header("Anti-aliasing"), AntiAliasing, Upscaling, Header("Light and colour"), ToneMapping, AutoExposure, Fog, Hdr, HdrBrightness, Header("World"), Bodies];
+            let mut v = vec![Header("Screen"), Mode, Resolution, Aspect, HudArea, Shape2d, Fov, Cutscenes, Menus, Text, Fps, FpsGraph, FpsCap, VSync, Inbetween, Header("Ray tracing"), RayTracing, RayTracingStyle, Parallax, Materials, Header("Anti-aliasing"), AntiAliasing, Upscaling, Header("Light and colour"), ToneMapping, AutoExposure, Fog, Hdr, HdrBrightness, Header("World"), Bodies];
             v.push(Header("Effects"));
             v.push(FxPreset);
             for i in 0..sor_render::effects::Effect::ALL.len() {
@@ -715,6 +717,10 @@ impl SettingsMenu {
             }
             Item::Parallax => {
                 d.parallax = cycle(d.parallax.min(3) as usize, sor_render::PARALLAX_LEVELS.len()) as u8;
+                fx.rt = true;
+            }
+            Item::Materials => {
+                d.materials = !d.materials;
                 fx.rt = true;
             }
             Item::ToneMapping => {
@@ -2090,6 +2096,7 @@ fn save(item: Item, ctx: &mut Ctx) {
         | Item::AntiAliasing
         | Item::Upscaling
         | Item::Parallax
+        | Item::Materials
         | Item::ToneMapping
         | Item::AutoExposure
         | Item::Fog
@@ -2148,6 +2155,7 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::AntiAliasing => "Anti-aliasing".into(),
         Item::Upscaling => "Upscaling".into(),
         Item::Parallax => "Parallax surfaces".into(),
+        Item::Materials => "Material shading".into(),
         Item::ToneMapping => "Tone mapping".into(),
         Item::AutoExposure => "Auto exposure".into(),
         Item::Fog => "Fog and light shafts".into(),
@@ -2272,6 +2280,7 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
             if matches!(d.anti_aliasing, Aa::Dlss | Aa::Fsr) { q.to_string() } else { format!("{q} (with DLSS or FSR)") }
         }
         Item::Parallax => ["Off", "Low", "Medium", "High"][d.parallax.min(3) as usize].into(),
+        Item::Materials => if d.materials { "On" } else { "Off" }.into(),
         Item::ToneMapping => ["Off", "Filmic (AgX)", "ACES"][d.tone_mapping.min(2) as usize].into(),
         Item::AutoExposure => if d.tone_mapping == 0 { format!("{} (with tone mapping)", if d.auto_exposure { "On" } else { "Off" }) } else { on_off(d.auto_exposure) },
         Item::Fog => ["Off", "Light", "Medium", "Heavy"][d.fog.min(3) as usize].into(),
@@ -2360,6 +2369,7 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::Fog => "Atmosphere on the 3D: haze that thickens with distance and hangs low near the ground, lit by the sky's colour and glowing around the sun, plus light shafts from bright sky around the sun. Light is a faint haze, Heavy a misty day. The game's own fog is kept. Needs the Vulkan or Direct3D 12 renderer.".into(),
         Item::Hdr => "HDR output for an HDR display (turn HDR on in Windows display settings): highlights go brighter than white, up to your display's peak. HDR10 suits most displays and works with frame generation; scRGB is the same picture in 16-bit. Takes effect once the game presents through its own Vulkan / Direct3D 12 window, which is being finished now; until then the picture stays SDR.".into(),
         Item::HdrBrightness => "With HDR: how bright white menus, text and the game's normal brightness are, in nits. Raise it in a bright room, lower it in the dark. Highlights above that use the rest of your display's range.".into(),
+        Item::Materials => "Shades characters and weapons with full materials: bumps from normal maps, soft light through skin (subsurface scattering) and shine on metal and leather. Needs the material pack from Make materials.bat and the Vulkan or DX12 renderer. Off draws them exactly as the game does; the Original effects preset turns it off.".into(),
         Item::Parallax => "Gives floors and walls real depth: sand, stone and brick show relief that shifts with the camera (parallax occlusion mapping). Uses a texture pack's height maps, or reads them from the textures. Native renderer only; the Original effects preset turns it off.".into(),
         Item::RayTracingStyle => "Faithful keeps the game's own lighting look: only characters cast shadows and nothing gets darker than the original. Full lets levels and props cast shadows too, removes that floor and doubles the bounce light: more real, less like the original, and it can get dark indoors. Only matters with Ray tracing on.".into(),
         Item::RayTracing => "Ray-traced lighting on characters and levels, drawn over the game's own light. Shadows: characters cast real shadows. Medium adds ambient occlusion. High adds bounce light, reflections and PBR highlights. Ultra traces at full resolution. Needs a GPU with ray tracing; the game itself is unchanged.".into(),
