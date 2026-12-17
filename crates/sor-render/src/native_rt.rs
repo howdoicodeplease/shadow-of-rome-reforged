@@ -75,6 +75,9 @@ pub(crate) struct GameRt {
     /// the first path-traced frame that wants it; once it fails it stays
     /// off, with the reason logged once) or the path tracer's own.
     pt: PtDenoiser,
+    /// The renderer frame the tracer last ran on (`rt_volume_shadow` only
+    /// traces against a scene built this frame).
+    ran_frame: Option<u64>,
 }
 
 impl std::ops::Deref for GameRt {
@@ -187,7 +190,7 @@ impl Renderer {
             };
             gpu.set_timers(std::env::var("SOR_RT_GPU_TIMES").is_ok_and(|v| v == "1"));
             let rt = sor_native::rt::game::GameRt::new(&mut gpu, TARGET_FORMAT_RT);
-            self.scene.rt = Some(Box::new(GameRt { gpu, rt, pt: PtDenoiser::new() }));
+            self.scene.rt = Some(Box::new(GameRt { gpu, rt, pt: PtDenoiser::new(), ran_frame: None }));
         }
         let full = match std::env::var("SOR_RT_STYLE").as_deref() {
             Ok("full") => true,
@@ -298,6 +301,47 @@ impl Renderer {
         }
     }
 
+    /// Sun visibility along each view ray, for volumetric fog and light
+    /// shafts: writes into `out` (`R32Float`, storage binding, any size;
+    /// texels map onto the traced frame buffer by scaling) the fraction of
+    /// `steps` (1..64) jittered points between the eye and the frame's depth
+    /// (or the max ray distance where nothing was drawn) that see the key
+    /// light, tested against every level and character. `jitter` changes
+    /// the step offsets (pass the frame number). Record it after `rt_run`
+    /// in the same frame. Returns false and writes nothing when ray or path
+    /// tracing didn't run this frame or the key light isn't directional.
+    #[allow(dead_code)]
+    pub(crate) fn rt_volume_shadow(
+        &mut self,
+        enc: &mut gpu::CommandEncoder,
+        out: &gpu::Texture,
+        out_view: &gpu::TextureView,
+        steps: u32,
+        jitter: u32,
+    ) -> bool {
+        let frame = self.frame;
+        let Some(host) = self.scene.rt.as_deref_mut() else { return false };
+        if host.ran_frame != Some(frame) {
+            return false;
+        }
+        let (image, view) = (out.raw_vk(), out_view.raw_vk());
+        let size = [out.width(), out.height()];
+        let mut ran = false;
+        let mut signal = None;
+        enc.record_vk(|_, cb| {
+            let gpu = &mut host.gpu;
+            gpu.begin(cb);
+            let o = gpu.import_image(image, view, Format::R32Float, size, rhi_vk::ash::vk::ImageLayout::GENERAL);
+            ran = host.rt.volume_shadow(gpu, o, steps, jitter);
+            gpu.release_image(o);
+            signal = Some(gpu.end());
+        });
+        if let Some((sem, value)) = signal {
+            enc.signal_vk(sem, value);
+        }
+        ran
+    }
+
     /// Traces this frame's collected items and composites the result into
     /// the frame buffer most of them were drawn to.
     pub(crate) fn rt_run(&mut self, enc: &mut gpu::CommandEncoder, b: &mut Batch) {
@@ -368,6 +412,7 @@ impl Renderer {
             self.work[0] += 1;
         }
         let rt = self.scene.rt.as_mut().expect("enabled");
+        rt.ran_frame = ran.then_some(self.frame);
         if std::env::var_os("SOR_RENDER_STATS").is_some() && self.frame % 60 == 0 {
             let s = rt.stats;
             eprintln!(

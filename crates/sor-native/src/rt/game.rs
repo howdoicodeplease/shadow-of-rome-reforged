@@ -191,7 +191,7 @@ pub struct GameRtStats {
 /// "pt_spec" (specular and the noisy colour), "pt_denoise" (the fallback
 /// denoiser, or taking the host's denoised image) and "pt_composite". The
 /// host times DLSS Ray Reconstruction as "pt_rr" (`sor_native_rhi::rt_rr`).
-pub const PHASES: [&str; 14] = [
+pub const PHASES: [&str; 15] = [
     "build",
     "prepass",
     "trace",
@@ -206,6 +206,7 @@ pub const PHASES: [&str; 14] = [
     "pt_denoise",
     "pt_composite",
     "pt_rr",
+    "volume",
 ];
 const NPH: usize = PHASES.len();
 
@@ -520,6 +521,11 @@ impl Trash {
 
 pub struct GameRt {
     scene: RtScene,
+    /// The last traced frame's camera and key light, for
+    /// [`Self::volume_shadow`].
+    vol: Option<VolFrame>,
+    vol_pipeline: Option<Pipeline>,
+    vol_buf: Option<Buffer>,
     view: Option<RtView>,
     quality: RtQuality,
     pub tuning: Tuning,
@@ -835,6 +841,9 @@ impl GameRt {
             _ => 0,
         };
         GameRt {
+            vol: None,
+            vol_pipeline: None,
+            vol_buf: None,
             scene: RtScene::new(),
             view: None,
             quality: RtQuality::Off,
@@ -888,6 +897,9 @@ impl GameRt {
     pub fn destroy(&mut self, gpu: &mut dyn RtGpu) {
         self.trash.empty(gpu);
         self.scene.destroy(gpu);
+        if let Some(b) = self.vol_buf.take() {
+            gpu.destroy_buffer(b);
+        }
         if let Some(v) = self.view.take() {
             v.destroy(gpu);
         }
@@ -1620,6 +1632,7 @@ impl GameRt {
         let Some(Frame { t0, size, pfw, wfp, eye, lights, ambient, draws, stage_calls, model_calls, model_verts, model_idx, mut st, .. }) = self.collect(gpu, target, &items, false) else {
             return false;
         };
+        self.vol = VolFrame::new(wfp, eye, &lights, size);
 
         // Uploads.
         gpu.write_buffer(
@@ -2003,6 +2016,7 @@ impl GameRt {
         }
         let Some(f) = self.collect(gpu, target, &items, true) else { return false };
         let Frame { t0, size, pfw, wfp, eye, lights, ambient, draws, stage_calls, model_calls, model_idx, mut st, pt_model_verts, point_lights, .. } = f;
+        self.vol = VolFrame::new(wfp, eye, &lights, size);
         self.ensure_pt(gpu, size);
         let prev = self.prev_pixel_from_world.unwrap_or(pfw);
 
@@ -2166,6 +2180,56 @@ impl GameRt {
     /// The camera of the last [`Self::render_pt`] frame, for DLSS Ray
     /// Reconstruction (see [`PtCamera`]). `None` before the first frame or
     /// when the game's screen matrix has no perspective decomposition.
+    /// Sun visibility along view rays for volumetric fog and light shafts:
+    /// writes into `out` (an `R32Float` storage image of any size, usually
+    /// half the frame's) the fraction of each view ray, from the eye to the
+    /// frame's depth (or the max ray distance where nothing was drawn),
+    /// that the key light reaches: `steps` points jittered by `frame`, one
+    /// shadow ray each against every instance (levels and characters).
+    /// Call after [`Self::render`] / [`Self::composite_pt`] in the same
+    /// frame; returns false (records nothing) when nothing was traced this
+    /// frame or the key light isn't directional. Timer phase "volume".
+    pub fn volume_shadow(&mut self, gpu: &mut dyn RtGpu, out: Image, steps: u32, frame: u32) -> bool {
+        let Some(v) = self.vol.take() else { return false };
+        let Some(sun) = v.sun else { return false };
+        let Some(tg) = self.targets.as_ref() else { return false };
+        if tg.size != v.size {
+            return false;
+        }
+        let pipeline = *self.vol_pipeline.get_or_insert_with(|| {
+            let src = format!(
+                "enable wgpu_ray_query;\n{}\n{}\n{}\n{}",
+                include_str!("../backend/pbr.wgsl"),
+                include_str!("../backend/rt_common.wgsl"),
+                include_str!("../backend/rt_trace.wgsl"),
+                include_str!("../backend/rt_volume.wgsl")
+            );
+            gpu.compute_pipeline("rt volume", &src, "volume")
+        });
+        let size = std::mem::size_of::<GpuVolFrame>() as u64;
+        let buf = *self.vol_buf.get_or_insert_with(|| gpu.create_buffer("rt volume frame", size, BufferUsage::UNIFORM));
+        let mut f = GpuVolFrame::zeroed();
+        f.world_from_pixel = v.wfp;
+        f.camera = [v.eye[0], v.eye[1], v.eye[2], 0.0];
+        f.size = [v.size[0] as f32, v.size[1] as f32, v.size[0] as f32, v.size[1] as f32];
+        f.p0 = [0.0, self.settings().max_distance, 0.0, self.tuning.bias];
+        f.counts = [frame, 1, 0, steps.clamp(1, 64)];
+        f.lights[0] = [sun[0], sun[1], sun[2], 0.0, 1.0, 1.0, 1.0, 0.0];
+        gpu.write_buffer(buf, 0, bytemuck::bytes_of(&f));
+        let [w, h] = gpu.image_size(out);
+        let mut binds = vec![
+            Bind::new(0, 0, uniform(buf, size)),
+            Bind::new(0, 20, Res::Texture(tg.depth)),
+            Bind::new(0, 21, Res::StorageImage(out)),
+        ];
+        binds.extend(self.scene.binds(1));
+        gpu.timer("volume");
+        gpu.dispatch(pipeline, &binds, [w.div_ceil(8), h.div_ceil(8), 1]);
+        gpu.end_timer();
+        self.vol = Some(v);
+        true
+    }
+
     pub fn pt_camera(&self) -> Option<PtCamera> {
         let p = self.pt.as_ref()?;
         let (world_to_view, view_to_clip) = view_and_projection(&p.pixel_from_world, p.size)?;
@@ -2515,4 +2579,40 @@ mod tests {
         assert_eq!(s[3][0], 320.0);
         assert_eq!(s[3][1], 224.0);
     }
+}
+
+/// What [`GameRt::volume_shadow`] needs from the last traced frame.
+#[derive(Clone, Copy)]
+struct VolFrame {
+    wfp: Mat4,
+    eye: [f32; 3],
+    /// Direction to the key light, when it is directional.
+    sun: Option<[f32; 3]>,
+    size: [u32; 2],
+}
+
+impl VolFrame {
+    fn new(wfp: Mat4, eye: [f32; 3], lights: &[RtLight], size: [u32; 2]) -> Option<Self> {
+        let sun = match lights.first().map(|l| l.kind) {
+            Some(RtLightKind::Directional { to_light, .. }) => Some(to_light),
+            _ => None,
+        };
+        Some(VolFrame { wfp, eye, sun, size })
+    }
+}
+
+/// `RtFrame` in `rt_common.wgsl`, as the volume pass fills it.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GpuVolFrame {
+    world_from_pixel: Mat4,
+    prev_pixel_from_world: Mat4,
+    camera: [f32; 4],
+    size: [f32; 4],
+    p0: [f32; 4],
+    p1: [f32; 4],
+    ambient: [f32; 4],
+    counts: [u32; 4],
+    extra: [u32; 4],
+    lights: [[f32; 8]; 4],
 }

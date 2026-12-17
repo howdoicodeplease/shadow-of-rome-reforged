@@ -843,6 +843,11 @@ mod tests {
             (traced("pt_gi.wgsl"), vec![(Stage::Compute, "gi_initial"), (Stage::Compute, "gi_spatial")], true),
             (traced("pt_spec.wgsl"), vec![(Stage::Compute, "spec_main")], true),
             (
+                format!("enable wgpu_ray_query;\n{PBR}\n{COMMON}\n{}\n{}", b("rt_trace.wgsl"), b("rt_volume.wgsl")),
+                vec![(Stage::Compute, "volume")],
+                true,
+            ),
+            (
                 format!("{PBR}\n{COMMON}\n{}\n{}", b("pt_common.wgsl"), b("pt_denoise.wgsl")),
                 vec![(Stage::Compute, "dn_temporal"), (Stage::Compute, "dn_atrous"), (Stage::Compute, "dn_remod")],
                 false,

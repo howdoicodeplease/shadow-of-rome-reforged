@@ -658,6 +658,39 @@ fn game_rt_composites_a_stage_frame() {
     assert!(shadow == shadow_n && shadow_k < 0.95, "the wall's shadow: {shadow} of {shadow_n} pixels darker, brightness x{shadow_k}");
     assert!(under * 10 >= under_n * 9 && under_k < 0.95, "under the overhang: {under} of {under_n} pixels darker, brightness x{under_k}");
 
+    // Sun visibility along the view rays (volumetric fog), at half size:
+    // rays ending on the wall's shaded face (lit from behind) cross the air
+    // the wall shades, so see the light less than rays into the empty sky.
+    let (vw, vh) = (w / 2, h / 2);
+    let vol = gpu.create_image(&ImageDesc { label: "volume", width: vw, height: vh, layers: 1, format: Format::R32Float, usage: ImageUsage { sampled: true, storage: true, target: false } });
+    assert!(rt.volume_shadow(&mut gpu, vol, 16, 0), "volume pass did not run");
+    gpu.flush();
+    let data = gpu.read_image(vol).expect("read-back");
+    let lit: Vec<f32> = data.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    assert!(lit.iter().all(|v| (0.0..=1.0).contains(v)), "lit fractions out of range");
+    let mean = |xs: std::ops::Range<u32>, ys: std::ops::Range<u32>| {
+        let (mut a, mut n) = (0.0, 0.0);
+        for y in ys {
+            for x in xs.clone() {
+                a += lit[(y * vw + x) as usize];
+                n += 1.0;
+            }
+        }
+        a / n
+    };
+    let sky = mean(0..vw, 0..10);
+    let shade = mean(13..18, 14..19);
+    eprintln!("volume: sky {sky:.2}, wall face {shade:.2}");
+    if std::env::var_os("SOR_TEST_DUMP").is_some() {
+        for y in 0..vh {
+            let row: String = (0..vw).map(|x| char::from(b'0' + (lit[(y * vw + x) as usize] * 9.0).round() as u8)).collect();
+            eprintln!("{y:2} {row}");
+        }
+    }
+    assert!(sky > 0.9, "rays into the sky should be lit ({sky})");
+    assert!(shade < sky - 0.04, "rays onto the wall's shaded face should see less light ({shade} vs {sky})");
+    gpu.destroy_image(vol);
+
     rt.destroy(&mut gpu);
     gpu.destroy_image(color);
     gpu.destroy_image(depth);
