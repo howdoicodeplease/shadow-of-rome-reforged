@@ -286,7 +286,16 @@ mod win {
                 let minor = if rq { ctx.info.shader_model_minor.max(5) } else { ctx.info.shader_model_minor };
                 let model = Model::Sm6(minor.min(7));
                 let h = entry_hlsl(module, stage, entry, model).map_err(Error::Shader)?;
-                d.compile(&h.source, &h.entry, &model.target(stage))
+                if rq {
+                    // naga's ray-query helpers check the ray with vector `&&`
+                    // (`!any((isnan) && (..))`), which HLSL 2021 rejects
+                    // ("operands for short-circuiting logical binary operator
+                    // must be scalar"). naga writes HLSL 2018 for these, as
+                    // wgpu compiles it: use wgpu's arguments.
+                    d.compile_like_wgpu(&h.source, &h.entry, &model.target(stage))
+                } else {
+                    d.compile(&h.source, &h.entry, &model.target(stage))
+                }
             }
             None if rq => Err(Error::Shader(format!(
                 "{entry}: ray queries need DXC (dxcompiler.dll + dxil.dll from the Windows SDK, or RHI_DX12_DXC), shader model 6.5"
