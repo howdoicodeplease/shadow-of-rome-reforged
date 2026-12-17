@@ -65,6 +65,11 @@ audio, PC features) is built around it without changing it. Not a remake.
 - New settings go in `display.ini` (or `controller.ini`, `saves.ini`) AND the
   F1 menu (`app/reforged/src/settings_menu.rs`), with an env override for
   tests. New features that change the look get an off switch.
+- **Everything added needs an in-game toggle** (owner, Dec 17 2026): every
+  visual or gameplay addition must be switchable off from the in-game settings
+  (F1 menu), so someone can play with the original look and behaviour. With
+  all toggles off the game must look and play like the original. An env
+  switch or ini line alone is not enough.
 
 ## 4. Workspace map
 
