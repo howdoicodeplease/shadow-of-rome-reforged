@@ -149,73 +149,62 @@ show the game's RAM is untouched:
 ## 7. TODO, in priority order
 
 Each item: where it stands and where to start. Owner's hardware: RTX 5080,
-9800X3D, 4K. Targets: 240 fps without RT, 120+ with RT.
+9800X3D, 4K. Targets: 240 fps without RT, 120+ with RT. Task guides with
+full detail are in `docs/tasks/`.
 
-1. **Remove the remaining PS2 graphics emulation (GS/VU1).** Gameplay is
-   ~99% native already. Left: (a) the frame clear and display copy are native
-   (`Item::Frame`); (b) textures still go through the GS memory model and are
-   re-uploaded every frame (`classVRAM::make_frame_reload_packet` <
-   `classMD_SYS::tex_trans_entry 0x1499e0`, `Injection_clut 0x12e3a0`): build
-   a native texture store by hooking those; (c) owned VU1 calls still run
-   setup code because the env regs (TEX0/CLAMP/TEXA/ALPHA/TEST/PRIM) come via
-   XGKICK: replay them from the part env instead, then turn VU1/GS off with a
-   fallback switch; (d) ~1700 owned feeds/frame still emulated. Use
-   `ps2-census` to see what is left. Saved plan notes: project memory
-   `ps2-path.md`; plan doc https://claude.ai/artifact/BvvaTUgaTy4GZLN5yzc1Qz.
-2. **HUD full rewrite** (paused, est. 1-2 days). Today the HUD is captured
-   from the game's 4 `classPRIM_OT` tables (`0x4f07f0..0x4f0820`, drawn by
-   `classPRIM_OT::draw 0x137850` -> `draw_tag_make 0x133960`) in
-   `sor-machine/src/native/hud.rs` and assembled with GS rules in
-   `sor-render/src/native_ui.rs`. Goal: draw the HUD directly (no GS rules),
-   and on the Vulkan/DX12 backends. Outlined text (subtitles) still folds into
-   the scene layer; plan for that in `hud-native` notes: keep a per-channel
-   `max(m, Cd*k + c)` layer.
-3. **In-between frames toward 240 fps.** `sor-render/src/replay.rs` +
-   `app/reforged/src/inbetween.rs` re-execute the whole frame per replay
-   (5-8 ms at 4K). Make replays cheaper: redraw only native items with
-   interpolated camera + joints (`sor-native/src/interp.rs`, not wired yet),
-   restore copies of targets instead of re-executing. No reprojection or
-   warped frames (owner said no). Gotcha: the game shows the PREVIOUS frame,
-   so replay alpha 1 of frame N equals frame N+1.
-4. **Multithreading step 2.** The sim must stay serial. Render thread is the
-   limit: split encode of native items across threads, move texture work off
-   the render thread. Profile with `SOR_RENDER_STATS=1` (`prof.rs`).
-5. **Full per-texture PBR.** Today PBR only exists inside the ray-tracing
-   composite, and materials are coarse: roughness per texture (derived), shiny
-   = parts with a LightMap pass (rough 0.3, metal 0.85), level = prelit
-   (`sor-native/src/rt/game.rs` `material()`). Texture packs can already hold
-   `_normal/_roughness/_metal/_ao/_height` maps (`sor-mod/src/texpack.rs`)
-   but only `_height` is read (parallax). Next: feed pack maps into
-   `PbrMaterial`, add a PBR forward pass usable with RT off, normal maps.
-6. **DLSS upscaling + FSR.** DLSS is DLAA only (render = output size,
-   Vulkan only, `crates/sor-upscale`, untested in game). Add real upscaling
-   (render below output, mip bias), FSR (and XeSS) behind features, motion
-   vectors from the RHI backends.
-7. **TAA on particles:** reactive mask for particles/effects so they don't
-   ghost (`sor-render/src/taa.rs`).
-8. **Parallax on characters and normal maps.** Parallax is level geometry only
-   (height in the alpha of a variant texture, `stage.wgsl`). Add normal maps,
-   then characters; no pixel depth offset (RT needs triangle depth).
-9. **Persistent bodies follow-ups** (`sor-machine/src/native/bodies.rs`):
-   keep blood decals, dropped weapons, native shadows under kept bodies, guard
-   against VRAM slot reuse for kept textures.
-10. **Install the 16:9 art.** 204 outpainted pictures wait for the owner's
-    review in `wide-art\_candidates_v2` (review sheets `review\01-20`). Only
-    install what the owner approves, into `wide-art\`. Loader:
-    `sor-mod/src/wideart.rs`.
-11. **Rest of the plan** (see the engineering plan doc and PLAN.md): HDR
-    output (RGBA16F scene, tonemap after upscaler, HDR10/scRGB), 3D audio
-    (milestones 1-3 done: `audio.ini` `audio_3d = off|hrtf|speakers`, F1 >
-    Audio, `SOR_AUDIO3D`, `crates/sor-audio/src/spatial.rs` +
-    `crates/sor-machine/src/sound3d.rs`; reverb/occlusion remain: full task
-    guide [docs/tasks/3d-audio.md](docs/tasks/3d-audio.md)), co-op, VR via OpenXR (`sor-xr` crate, UI layer as quad layer),
-    cloth/hair rules per character (code built in `sor-native`, not wired),
-    Mega Geometry (needs own TLAS in rhi-vk), RT on DX12 checks, finishing the
-    function-by-function port.
-
-Releases: never put game data or anything made from it (16:9 pictures,
-texture packs, extracted assets) in the release zip; the release script
-checks an allowlist. The 16:9 pictures are generated on the player's PC.
+1. **Fully native renderer: remove wgpu.** Guide:
+   [docs/tasks/remove-wgpu.md](docs/tasks/remove-wgpu.md).
+2. **Remove all PS2 graphics emulation (GS/VU1).** Gameplay is ~99% native.
+   Left: textures still go through the GS memory model and are re-uploaded
+   every frame (hook `classMD_SYS::tex_trans_entry 0x1499e0`,
+   `Injection_clut 0x12e3a0` for a native texture store); owned VU1 calls
+   still run setup code (replay env regs TEX0/CLAMP/TEXA/ALPHA/TEST/PRIM from
+   the part env instead); then VU1/GS off with a fallback switch. Use
+   `ps2-census` to see what is left. Project notes: `ps2-path.md`.
+3. **HUD full rewrite** (est. 1-2 days), last piece of PS2 code: the HUD is
+   captured from `classPRIM_OT` tables (`0x4f07f0..0x4f0820`,
+   `classPRIM_OT::draw 0x137850`) in `sor-machine/src/native/hud.rs` and
+   assembled with GS rules in `sor-render/src/native_ui.rs`. Draw it directly
+   and on the RHI. Outlined subtitle text still folds into the scene layer.
+4. **Frame generation + Reflex.** Guide:
+   [docs/tasks/frame-generation.md](docs/tasks/frame-generation.md).
+5. **Above 60 fps (own in-between frames toward 240).** `sor-render/src/replay.rs`
+   + `app/reforged/src/inbetween.rs` re-execute the whole frame per replay
+   (5-8 ms at 4K). Redraw only native items with interpolated camera and
+   joints (`sor-native/src/interp.rs`, not wired). No reprojection (owner
+   said no). Gotcha: the game shows the PREVIOUS frame.
+6. **Multithreading step 2.** Sim stays serial. Split native item encode
+   across threads, move texture work off the render thread
+   (`SOR_RENDER_STATS=1`, `prof.rs`).
+7. **Full per-texture PBR + normal maps.** PBR only exists in the RT
+   composite (`sor-native/src/rt/game.rs` `material()`). Texture packs can
+   hold `_normal/_roughness/_metal/_ao/_height` (`sor-mod/src/texpack.rs`);
+   only `_height` is read. Feed them into `PbrMaterial`; PBR forward pass with
+   RT off.
+8. **DLSS upscaling, FSR, XeSS.** DLSS is DLAA only (Vulkan, `sor-upscale`).
+   Add render-below-output + mip bias, FSR/XeSS behind features. TAA needs a
+   reactive mask for particles (`sor-render/src/taa.rs`).
+9. **Parallax on characters, normal maps** (`stage.wgsl` has level-only POM).
+10. **Cloth and hair wiring.** `sor-native/src/cloth.rs` (XPBD) and `hair.rs`
+    are built and tested but not in the frame; rules per character part
+    (which parts are cloth/hair) still to be authored, ideally via mods.
+11. **Mega Geometry and meshlets.** `sor-native/src/cluster.rs` (cluster LOD
+    DAG) + `rt/lod.rs` exist; the NVIDIA cluster BLAS build needs our own
+    TLAS in `rhi-vk` (comes with item 1).
+12. **3D audio.** Guide: [docs/tasks/3d-audio.md](docs/tasks/3d-audio.md).
+13. **Persistent bodies follow-ups** (`sor-machine/src/native/bodies.rs`):
+    keep blood decals, dropped weapons, shadows under kept bodies.
+14. **16:9 art:** outpainted pictures wait for the owner's review in
+    `wide-art\_candidates_v2`; install only what the owner approves.
+15. **Testing on Windows and a real pad.** Many recent changes only had a
+    cloud/headless check: launcher window, DLSS in game, persistent bodies,
+    parallax on DX12, haptics/gyro/DualSense speaker on a real controller.
+    Ask the owner to try them; never open the game window yourself.
+16. **Rest of the plan:** HDR output (RGBA16F, tonemap after upscaler,
+    HDR10/scRGB), co-op, VR via OpenXR (`sor-xr`, UI layer as quad layer),
+    finishing the function-by-function port (`PORT_STATUS.md`).
+17. **Publishing:** owner's steps in
+    [docs/tasks/publishing.md](docs/tasks/publishing.md).
 
 ## 8. Gotchas
 
