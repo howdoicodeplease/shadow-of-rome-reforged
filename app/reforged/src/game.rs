@@ -481,6 +481,7 @@ impl Game {
         renderer.set_tone_mapping(self.display.tone_mapping, self.display.auto_exposure);
         renderer.set_materials(self.display.materials);
         renderer.set_hd_models(self.display.hd_models);
+        renderer.set_skin_detail(self.display.eye_gloss, crate::display::sweat_amount(self.display.sweat));
         renderer.set_fog(self.display.fog);
         if let Some(vk) = vk {
             renderer.set_vulkan(vk);
@@ -1300,6 +1301,7 @@ impl Game {
                 let parallax = self.display.parallax;
                 let materials = self.display.materials;
                 let hd_models = self.display.hd_models;
+                let skin = (self.display.eye_gloss, crate::display::sweat_amount(self.display.sweat));
                 let (tone, auto_ev, fog) = (self.display.tone_mapping, self.display.auto_exposure, self.display.fog);
                 gpu.set(move |r| {
                     r.set_tone_mapping(tone, auto_ev);
@@ -1311,6 +1313,7 @@ impl Game {
                     r.set_parallax(parallax);
                     r.set_materials(materials);
                     r.set_hd_models(hd_models);
+                    r.set_skin_detail(skin.0, skin.1);
                 });
             }
         }

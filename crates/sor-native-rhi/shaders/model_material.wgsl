@@ -23,6 +23,8 @@ struct MatParams {
     // x: specular strength, y: subsurface strength, z: normal strength,
     // w: AO strength.
     tune: vec4<f32>,
+    // x: eye and teeth gloss on (1) or off (0), y: skin sweat (0..1).
+    extra: vec4<f32>,
 };
 
 @group(2) @binding(0) var<uniform> M: MatParams;
@@ -75,10 +77,38 @@ fn fs_material(i: VOut) -> @location(0) vec4<f32> {
     }
 
     let m = textureSample(rmas, msamp, uv);
-    let rough = clamp(m.r, 0.04, 1.0);
-    let metal = m.g;
+    var rough = clamp(m.r, 0.04, 1.0);
+    var metal = m.g;
     let ao = mix(1.0, m.b, M.tune.w);
-    let sss = m.a * M.tune.y;
+    var sss = m.a * M.tune.y;
+    var spec_k = 1.0;
+    // Eye / teeth marks (sor-matgen: metal byte 1 / 2 with subsurface
+    // 255). With the gloss on, a wet cornea (sharp highlight, no
+    // scattering) and enamel; off, plain diffuse as the game has them.
+    let mark = m.g * 255.0;
+    let special = m.a > 0.97 && mark > 0.4 && mark < 2.6;
+    if (special) {
+        metal = 0.0;
+        if (M.extra.x > 0.5) {
+            if (mark < 1.5) {
+                rough = 0.07;
+                sss = 0.0;
+                spec_k = 2.0;
+            } else {
+                rough = 0.22;
+                sss = 0.25 * M.tune.y;
+                spec_k = 1.2;
+            }
+        } else {
+            rough = 0.5;
+            sss = 0.3 * M.tune.y;
+            spec_k = 0.0;
+        }
+    }
+    // Sweat: skin (the subsurface map) gets a damp, sharper sheen.
+    let skin = select(clamp(m.a, 0.0, 1.0), 0.0, special);
+    rough = mix(rough, 0.15, M.extra.y * skin * 0.85);
+    spec_k *= 1.0 + M.extra.y * skin * 2.5;
 
     let tc = textureSample(tex, samp, uv).rgb; // 0..1, the game's colour
     let v = normalize(M.eye.xyz - wp);
@@ -114,7 +144,7 @@ fn fs_material(i: VOut) -> @location(0) vec4<f32> {
             let h = normalize(l + v);
             let v_dot_h = max(dot(v, h), 0.0);
             let f = f0 + (vec3(1.0) - f0) * pow(1.0 - v_dot_h, 5.0);
-            spec += col * f * (ggx(max(dot(n, h), 0.0), a) * smith(n_dot_l, n_dot_v, a) * n_dot_l);
+            spec += col * f * (ggx(max(dot(n, h), 0.0), a) * smith(n_dot_l, n_dot_v, a) * n_dot_l * spec_k);
         }
     }
     // Metals get their colour from reflection: a little of the ambient,

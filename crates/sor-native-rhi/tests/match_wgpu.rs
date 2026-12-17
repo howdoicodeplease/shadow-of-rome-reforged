@@ -1087,7 +1087,7 @@ fn vulkan_material_shading() {
     assert_eq!(n1, 0);
     assert_eq!(diff(&plain, &same, 0.0).1, 0, "materials off changed the picture");
     // Flat maps, no specular/subsurface: the game's lighting per pixel.
-    let quiet = sor_native_rhi::Materials { on: true, specular: 0.0, subsurface: 0.0, normal: 1.0, ao: 1.0 };
+    let quiet = sor_native_rhi::Materials { on: true, specular: 0.0, subsurface: 0.0, normal: 1.0, ao: 1.0, ..Default::default() };
     let (flat, n2) = vk_picture(&dev, &q, &sh.ctx, &items, Some((&flat_n, &flat_m, quiet)));
     assert!(n2 > 0, "no draw took the material path");
     let (worst, _) = diff(&plain, &flat, 0.0);
@@ -1100,6 +1100,19 @@ fn vulkan_material_shading() {
     let (worst, changed) = diff(&plain, &rich, 2.0 / 255.0);
     assert!(changed > 50 && worst > 0.02, "materials changed too little ({changed} px, worst {worst})");
     eprintln!("material shading: {changed} px changed, worst {worst}");
+    // Eye marks (metal byte 1, subsurface 255): the gloss switch changes
+    // them; sweat changes skin.
+    let eye_m: Vec<u8> = (0..64).flat_map(|_| [140u8, 1, 255, 255]).collect();
+    let dull = sor_native_rhi::Materials { on: true, ..Default::default() };
+    let wet = sor_native_rhi::Materials { on: true, eyes: true, ..Default::default() };
+    let (a, _) = vk_picture(&dev, &q, &sh.ctx, &items, Some((&flat_n, &eye_m, dull)));
+    let (b, _) = vk_picture(&dev, &q, &sh.ctx, &items, Some((&flat_n, &eye_m, wet)));
+    assert!(diff(&a, &b, 1.0 / 255.0).1 > 0, "eye gloss changed nothing");
+    let sweaty = sor_native_rhi::Materials { on: true, sweat: 1.0, ..Default::default() };
+    let (c, _) = vk_picture(&dev, &q, &sh.ctx, &items, Some((&bumpy_n, &skin_m, on)));
+    let (d, _) = vk_picture(&dev, &q, &sh.ctx, &items, Some((&bumpy_n, &skin_m, sweaty)));
+    eprintln!("sweat diff {:?} eye diff {:?}", diff(&c, &d, 0.0), diff(&a, &b, 0.0));
+    assert!(diff(&c, &d, 0.0).1 > 0, "sweat changed nothing");
 }
 
 /// Material shading on a level group (`stage_material.wgsl`): off and
@@ -1118,7 +1131,7 @@ fn vulkan_stage_material_shading() {
     let off = sor_native_rhi::Materials::default();
     let (same, _) = vk_picture(&dev, &q, &sh.ctx, &items, Some((&flat_n, &flat_m, off)));
     assert_eq!(diff(&plain, &same, 0.0).1, 0, "materials off changed the level");
-    let quiet = sor_native_rhi::Materials { on: true, specular: 0.0, subsurface: 0.0, normal: 1.0, ao: 1.0 };
+    let quiet = sor_native_rhi::Materials { on: true, specular: 0.0, subsurface: 0.0, normal: 1.0, ao: 1.0, ..Default::default() };
     let (flat, n2) = vk_picture(&dev, &q, &sh.ctx, &items, Some((&flat_n, &flat_m, quiet)));
     assert!(n2 > 0, "no level group took the material path");
     let (worst, _) = diff(&plain, &flat, 0.0);

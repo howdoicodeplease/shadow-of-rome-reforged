@@ -134,6 +134,10 @@ enum Item {
     Materials,
     /// Detailed models on / off (`Display::hd_models`).
     HdModels,
+    /// Eye and teeth gloss on / off (`Display::eye_gloss`).
+    EyeGloss,
+    /// Skin sweat off / light / heavy (`Display::sweat`).
+    Sweat,
     /// Tone mapping off / filmic / ACES (`Display::tone_mapping`).
     ToneMapping,
     /// Auto exposure on / off (`Display::auto_exposure`).
@@ -239,7 +243,7 @@ fn items(tab: usize) -> Vec<Item> {
     use Item::*;
     match tab {
         0 => {
-            let mut v = vec![Header("Screen"), Mode, Resolution, Aspect, HudArea, Shape2d, Fov, Cutscenes, Menus, Text, HudRenderer, TextureSource, Fps, FpsGraph, FpsCap, VSync, Inbetween, Header("Ray tracing"), RayTracing, RayTracingStyle, PathTracing, RayReconstruction, Parallax, Materials, HdModels, Header("Anti-aliasing"), AntiAliasing, Upscaling, Header("Light and colour"), ToneMapping, AutoExposure, Fog, Hdr, HdrBrightness, Header("World"), DrawDistance, Shadows, Bodies, BloodPools];
+            let mut v = vec![Header("Screen"), Mode, Resolution, Aspect, HudArea, Shape2d, Fov, Cutscenes, Menus, Text, HudRenderer, TextureSource, Fps, FpsGraph, FpsCap, VSync, Inbetween, Header("Ray tracing"), RayTracing, RayTracingStyle, PathTracing, RayReconstruction, Parallax, Materials, EyeGloss, Sweat, HdModels, Header("Anti-aliasing"), AntiAliasing, Upscaling, Header("Light and colour"), ToneMapping, AutoExposure, Fog, Hdr, HdrBrightness, Header("World"), DrawDistance, Shadows, Bodies, BloodPools];
             v.push(Header("Effects"));
             v.push(FxPreset);
             for i in 0..sor_render::effects::Effect::ALL.len() {
@@ -819,6 +823,14 @@ impl SettingsMenu {
             }
             Item::HdModels => {
                 d.hd_models = !d.hd_models;
+                fx.rt = true;
+            }
+            Item::EyeGloss => {
+                d.eye_gloss = !d.eye_gloss;
+                fx.rt = true;
+            }
+            Item::Sweat => {
+                d.sweat = cycle(d.sweat.min(2) as usize, 3) as u8;
                 fx.rt = true;
             }
             Item::ToneMapping => {
@@ -2214,6 +2226,8 @@ fn save(item: Item, ctx: &mut Ctx) {
         | Item::Parallax
         | Item::Materials
         | Item::HdModels
+        | Item::EyeGloss
+        | Item::Sweat
         | Item::ToneMapping
         | Item::AutoExposure
         | Item::Fog
@@ -2287,6 +2301,8 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::Parallax => "Parallax surfaces".into(),
         Item::Materials => "Material shading".into(),
         Item::HdModels => "Detailed models".into(),
+        Item::EyeGloss => "Eye and teeth gloss".into(),
+        Item::Sweat => "Skin sweat".into(),
         Item::ToneMapping => "Tone mapping".into(),
         Item::AutoExposure => "Auto exposure".into(),
         Item::Fog => "Fog and light shafts".into(),
@@ -2429,6 +2445,8 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         Item::Parallax => ["Off", "Low", "Medium", "High"][d.parallax.min(3) as usize].into(),
         Item::Materials => if d.materials { "On" } else { "Off" }.into(),
         Item::HdModels => if d.hd_models { "On" } else { "Off" }.into(),
+        Item::EyeGloss => if d.eye_gloss { "On" } else { "Off" }.into(),
+        Item::Sweat => ["Off", "Light", "Heavy"][d.sweat.min(2) as usize].into(),
         Item::ToneMapping => ["Off", "Filmic (AgX)", "ACES"][d.tone_mapping.min(2) as usize].into(),
         Item::AutoExposure => if d.tone_mapping == 0 { format!("{} (with tone mapping)", if d.auto_exposure { "On" } else { "Off" }) } else { on_off(d.auto_exposure) },
         Item::Fog => ["Off", "Light", "Medium", "Heavy"][d.fog.min(3) as usize].into(),
@@ -2533,6 +2551,8 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::Fog => "Atmosphere on the 3D: haze that thickens with distance and hangs low near the ground, lit by the sky's colour and glowing around the sun, plus light shafts from bright sky around the sun. Light is a faint haze, Heavy a misty day. The game's own fog is kept. Needs the Vulkan or Direct3D 12 renderer.".into(),
         Item::Hdr => "HDR output for an HDR display (turn HDR on in Windows display settings): highlights go brighter than white, up to your display's peak. HDR10 suits most displays and works with frame generation; scRGB is the same picture in 16-bit. Takes effect once the game presents through its own Vulkan / Direct3D 12 window, which is being finished now; until then the picture stays SDR.".into(),
         Item::HdrBrightness => "With HDR: how bright white menus, text and the game's normal brightness are, in nits. Raise it in a bright room, lower it in the dark. Highlights above that use the rest of your display's range.".into(),
+        Item::EyeGloss => "Wet, sharp highlights on eyes and a soft sheen on teeth, where the material pack marks them (eye and teeth boxes in mods\\pbr-materials\\materials.txt). Part of Material shading: needs it on.".into(),
+        Item::Sweat => "A damp sheen on skin that catches the light, stronger on Heavy. Part of Material shading: needs it on.".into(),
         Item::HdModels => "Draws the high-detail versions of characters and props that mods bring (remade models in a mod's hd-models folder, built with sor-extract --hd) in place of the game's own. Only the picture changes: the game loads, animates and plays with its original models. Native renderer only.".into(),
         Item::Materials => "Shades characters, weapons, floors and walls with full materials: bumps from normal maps, soft light through skin (subsurface scattering), shine on metal, leather and stone, and darker cracks. Needs the material pack from Make materials.bat and the Vulkan or DX12 renderer. Off draws them exactly as the game does; the Original effects preset turns it off.".into(),
         Item::Parallax => "Gives floors and walls real depth: sand, stone and brick show relief that shifts with the camera (parallax occlusion mapping). Uses a texture pack's height maps, or reads them from the textures. Native renderer only; the Original effects preset turns it off.".into(),

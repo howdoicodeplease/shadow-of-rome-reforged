@@ -63,6 +63,8 @@ pub struct MaterialParams {
     pub eye: [f32; 4],
     /// Specular, subsurface, normal and AO strength.
     pub tune: [f32; 4],
+    /// x: eye and teeth gloss (1 on), y: skin sweat (0..1), zw unused.
+    pub extra: [f32; 4],
 }
 
 /// Material shading settings (`SOR_MATERIALS`, see [`Materials::from_env`]).
@@ -73,15 +75,24 @@ pub struct Materials {
     pub subsurface: f32,
     pub normal: f32,
     pub ao: f32,
+    /// Eye and teeth gloss (F1 > Display > Eye and teeth gloss).
+    pub eyes: bool,
+    /// Skin sweat, 0..1 (F1 > Display > Skin sweat).
+    pub sweat: f32,
 }
 
 impl Default for Materials {
     fn default() -> Self {
-        Materials { on: false, specular: 1.0, subsurface: 1.0, normal: 1.0, ao: 1.0 }
+        Materials { on: false, specular: 1.0, subsurface: 1.0, normal: 1.0, ao: 1.0, eyes: false, sweat: 0.0 }
     }
 }
 
 impl Materials {
+    /// `MaterialParams::extra` for these settings.
+    pub fn extra(&self) -> [f32; 4] {
+        [self.eyes as u32 as f32, self.sweat.clamp(0.0, 1.0), 0.0, 0.0]
+    }
+
     /// `SOR_MATERIALS=1` turns it on; `SOR_MATERIALS=spec,sss,normal,ao`
     /// (numbers, e.g. `1,1.5,1,1`) turns it on with those strengths;
     /// unset or `0` is off.
@@ -628,7 +639,7 @@ impl Prep {
             {
                 eye_of(&d.camera.wc).map(|e| {
                     let mt = &self.materials;
-                    (k, MaterialParams { eye: [e[0], e[1], e[2], 1.0], tune: [mt.specular, mt.subsurface, mt.normal, mt.ao] })
+                    (k, MaterialParams { eye: [e[0], e[1], e[2], 1.0], tune: [mt.specular, mt.subsurface, mt.normal, mt.ao], extra: mt.extra() })
                 })
             }
             _ => None,
@@ -712,7 +723,7 @@ impl Prep {
             let material = match tex {
                 Tex::Native(k) if self.materials.on && textured && m.tfx == TexFunc::Modulate && self.material_maps.contains(&k) => {
                     let mt = &self.materials;
-                    Some((k, MaterialParams { eye: [0.0; 4], tune: [mt.specular, mt.subsurface, mt.normal, mt.ao] }))
+                    Some((k, MaterialParams { eye: [0.0; 4], tune: [mt.specular, mt.subsurface, mt.normal, mt.ao], extra: mt.extra() }))
                 }
                 _ => None,
             };

@@ -184,6 +184,8 @@ pub(crate) struct NativeScene {
     /// Detailed models (`sor_native::hdmesh`) drawn in place of the game's
     /// meshes (F1 > Display > Detailed models).
     hd_on: bool,
+    /// Eye and teeth gloss, skin sweat (`set_skin_detail`).
+    skin: (bool, f32),
     /// Meshes a mod has a detailed version of: (the game's, the detailed),
     /// so the switch can swap them back and forth.
     hd: HashMap<MeshKey, (std::sync::Arc<ModelMesh>, std::sync::Arc<ModelMesh>)>,
@@ -928,10 +930,21 @@ impl Renderer {
     /// (it can also set the four strengths).
     pub fn set_materials(&mut self, on: bool) {
         let env = std::env::var("SOR_MATERIALS").ok().filter(|v| !v.trim().is_empty());
-        self.scene.materials = Some(match env {
+        let mut m = match env {
             Some(v) => sor_native_rhi::Materials::parse(Some(&v)),
             None => sor_native_rhi::Materials { on, ..Default::default() },
-        });
+        };
+        (m.eyes, m.sweat) = self.scene.skin;
+        self.scene.materials = Some(m);
+    }
+
+    /// Eye and teeth gloss and skin sweat (F1 > Display; parts of material
+    /// shading, so they show only with it on). `sweat` 0..1.
+    pub fn set_skin_detail(&mut self, eyes: bool, sweat: f32) {
+        self.scene.skin = (eyes, sweat.clamp(0.0, 1.0));
+        if let Some(m) = self.scene.materials.as_mut() {
+            (m.eyes, m.sweat) = self.scene.skin;
+        }
     }
 
     /// Material shading (`SOR_MATERIALS`): hands the native backend the
@@ -939,7 +952,12 @@ impl Renderer {
     /// so its models and level groups draw with `fs_material`, under `key`
     /// (default: the texture's own id). Off: nothing happens.
     fn material_maps_for(&mut self, tex0: u64, key: Option<u64>, ctx: &NativeCtx, mem: &LocalMemory) {
-        let m = *self.scene.materials.get_or_insert_with(sor_native_rhi::Materials::from_env);
+        let skin = self.scene.skin;
+        let m = *self.scene.materials.get_or_insert_with(|| {
+            let mut m = sor_native_rhi::Materials::from_env();
+            (m.eyes, m.sweat) = skin;
+            m
+        });
         let Some(r) = self.scene.rhi.as_mut() else { return };
         r.prep().materials = m;
         if !m.on {

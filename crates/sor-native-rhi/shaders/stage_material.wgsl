@@ -22,6 +22,8 @@ struct MatParams {
     // x: specular strength, y: subsurface (unused here), z: normal
     // strength, w: AO strength.
     tune: vec4<f32>,
+    // Model-only switches (eye gloss, sweat); unused for levels.
+    extra: vec4<f32>,
 };
 
 @group(2) @binding(0) var<uniform> M: MatParams;

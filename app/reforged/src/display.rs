@@ -398,6 +398,10 @@ pub struct Display {
     /// meshes (`hd-meshes`, made by `sor-extract --hd`) drawn in place of
     /// the game's. Native renderer only; the game itself is unchanged.
     pub hd_models: bool,
+    /// Eye and teeth gloss (`eye_gloss = on|off`), part of material shading.
+    pub eye_gloss: bool,
+    /// Skin sweat (`skin_sweat = off|light|heavy`): 0, 1, 2.
+    pub sweat: u8,
     /// Octavianus's stealth missions (`octavianus_missions`): played (the
     /// original game, `Mode::Play`) or skipped (`Mode::Skip`); how a skip
     /// goes is set by the three switches below. `SOR_OCTAVIAN` overrides.
@@ -628,6 +632,8 @@ impl Display {
             blood_pools: 256,
             materials: false,
             hd_models: false,
+            eye_gloss: false,
+            sweat: 0,
             hd_movies: true,
             language: Language::English,
             sixty_hz: true,
@@ -794,6 +800,15 @@ impl Display {
                         Err(_) => eprintln!("display.ini: hdr_peak {v} is not auto or a number"),
                     },
                 },
+                "eye_gloss" => match v.trim().to_ascii_lowercase().as_str() {
+                    "on" | "yes" | "true" | "1" => self.eye_gloss = true,
+                    "off" | "no" | "false" | "0" => self.eye_gloss = false,
+                    v => eprintln!("display.ini: eye_gloss {v} is not on or off"),
+                },
+                "skin_sweat" => match SWEAT_LEVELS.iter().position(|&n| n.eq_ignore_ascii_case(v.trim())) {
+                    Some(i) => self.sweat = i as u8,
+                    None => eprintln!("display.ini: skin_sweat {v} is not off, light or heavy"),
+                },
                 "detailed_models" => match v.trim().to_ascii_lowercase().as_str() {
                     "on" | "yes" | "true" | "1" => self.hd_models = true,
                     "off" | "no" | "false" | "0" => self.hd_models = false,
@@ -923,6 +938,8 @@ impl Display {
             self.shadows = 0;
             self.materials = false;
             self.hd_models = false;
+            self.eye_gloss = false;
+            self.sweat = 0;
             self.tone_mapping = 0;
             self.fog = 0;
         }
@@ -1065,6 +1082,9 @@ impl Display {
              # detailed models (native renderer): mods' high-detail meshes (hd-meshes) drawn\n\
              # in place of the game's; on or off\n\
              detailed_models = {}\n\
+             # eye and teeth gloss, skin sweat (parts of material shading): on/off, off/light/heavy\n\
+             eye_gloss = {}\n\
+             skin_sweat = {}\n\
              # movies: hd (the upscaled ones made by Enhance.bat, when they exist) or original\n\
              movies = {}\n\
              # the game's language: english, french, german, spanish or italian (from the next start)\n\
@@ -1140,6 +1160,8 @@ impl Display {
             self.blood_pools,
             if self.materials { "on" } else { "off" },
             if self.hd_models { "on" } else { "off" },
+            if self.eye_gloss { "on" } else { "off" },
+            SWEAT_LEVELS[self.sweat.min(2) as usize],
             if self.hd_movies { "hd" } else { "original" },
             LANGUAGES[language_index(self.language)].1,
             if self.sixty_hz { 60 } else { 50 },
@@ -1264,6 +1286,14 @@ impl Display {
 /// monitor.
 fn window_size(monitor: PhysicalSize<u32>) -> PhysicalSize<u32> {
     PhysicalSize::new(monitor.width * 3 / 4, monitor.height * 3 / 4)
+}
+
+/// `skin_sweat` values (display.ini, F1 > Display > Skin sweat).
+pub const SWEAT_LEVELS: [&str; 3] = ["off", "light", "heavy"];
+
+/// Skin sweat level to the renderer's 0..1.
+pub fn sweat_amount(level: u8) -> f32 {
+    [0.0, 0.5, 1.0][level.min(2) as usize]
 }
 
 #[cfg(test)]
@@ -1410,6 +1440,8 @@ mod tests {
             blood_pools: 256,
             materials: false,
             hd_models: false,
+            eye_gloss: false,
+            sweat: 0,
             hd_movies: true,
             language: Language::English,
             sixty_hz: true,

@@ -54,6 +54,11 @@ pub enum Class {
     Sand,
     Foliage,
     Plaster,
+    /// Eye (sclera, iris): only from `materials.txt` boxes. Marked in the
+    /// maps (metal byte 1, subsurface 255) for the renderer's eye gloss.
+    Eye,
+    /// Teeth: as [`Class::Eye`], metal byte 2.
+    Teeth,
 }
 
 impl Class {
@@ -86,12 +91,18 @@ impl Class {
             Class::Sand => "sand",
             Class::Foliage => "foliage",
             Class::Plaster => "plaster",
+            Class::Eye => "eye",
+            Class::Teeth => "teeth",
         }
     }
+
+    /// Classes only hand boxes give (never picked from colour).
+    pub const SPECIAL: [Class; 2] = [Class::Eye, Class::Teeth];
 
     pub fn parse(s: &str) -> Option<Class> {
         Class::ALL
             .into_iter()
+            .chain(Class::SPECIAL)
             .find(|c| c.name().eq_ignore_ascii_case(s.trim()))
     }
 
@@ -116,6 +127,8 @@ impl Class {
             Class::Sand => p(0.93, 0.0, 0.0, 1.4),
             Class::Foliage => p(0.62, 0.0, 0.45, 0.9),
             Class::Plaster => p(0.86, 0.0, 0.0, 0.9),
+            Class::Eye => p(0.08, 0.0, 0.3, 0.05),
+            Class::Teeth => p(0.25, 0.0, 0.4, 0.1),
         }
     }
 
@@ -134,6 +147,8 @@ impl Class {
             Class::Sand => [220, 200, 130],
             Class::Foliage => [60, 170, 60],
             Class::Plaster => [200, 180, 160],
+            Class::Eye => [255, 255, 255],
+            Class::Teeth => [255, 255, 200],
         }
     }
 }
@@ -191,6 +206,7 @@ impl Kind {
                 Stone | Sand | Plaster => 0.02,
                 Marble => 0.05,
                 Foliage => 0.1,
+                Eye | Teeth => 0.0,
             },
             Kind::Weapon => match c {
                 Skin => 0.03,
@@ -203,6 +219,7 @@ impl Kind {
                 Stone | Sand | Plaster => 0.05,
                 Marble => 0.05,
                 Foliage => 0.1,
+                Eye | Teeth => 0.0,
             },
             Kind::Level | Kind::Other => match c {
                 Skin => 0.05,
@@ -217,6 +234,7 @@ impl Kind {
                 Sand => 1.0,
                 Foliage => 1.0,
                 Plaster => 1.0,
+                Eye | Teeth => 0.0,
             },
         }
     }
@@ -600,6 +618,17 @@ pub fn build(
             *d = unit(v);
         }
     }
+    // Eye and teeth marks, exact (after the blur): the renderer reads
+    // metal byte 1 / 2 with subsurface 255 as "eye" / "teeth".
+    for i in 0..n {
+        let mark = match set.class[i] {
+            Class::Eye => 1,
+            Class::Teeth => 2,
+            _ => continue,
+        };
+        set.metal[i] = mark;
+        set.sss[i] = 255;
+    }
     set
 }
 
@@ -711,6 +740,8 @@ pub fn classify(
             Plaster => {
                 band(sat, 0.0, 0.05, 0.3, 0.45) * band(val, 0.4, 0.55, 0.95, 1.01) * smooth * 0.8
             }
+            // Hand boxes only.
+            Eye | Teeth => 0.0,
         };
         raw * kind.prior(c)
     };
