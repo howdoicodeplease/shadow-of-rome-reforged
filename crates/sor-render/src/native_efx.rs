@@ -218,6 +218,14 @@ fn vertices(d: &Draw, size: [f32; 2]) -> Vec<FxVertex> {
 }
 
 impl Renderer {
+    /// Whether `efx_draw` takes this effect-list draw natively (the PC
+    /// frame then draws it into its picture, `pc_frame`).
+    pub(crate) fn efx_native(&self, d: &Draw, route_ui: bool) -> bool {
+        let w = self.display.0 as f32;
+        let world = crate::wide::is_world(d) || (crate::wide::scene_layer(d) && !crate::wide::is_haze(d, w));
+        world && !route_ui && self.draw_debug.is_none() && !self.samples_target(d) && material(d).is_ok()
+    }
+
     /// Whether command `i` (a draw of the effect table's native list) is
     /// drawn natively; queued with the draws before it that share its
     /// target. False: the caller draws it on the GS path (pending native

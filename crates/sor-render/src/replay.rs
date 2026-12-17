@@ -75,12 +75,12 @@ pub(crate) struct ReplayState {
     /// During a replay: the scene camera's move from the newest frame to
     /// the moment drawn (Ws, Wc), from the first model drawn; shadow
     /// casters get the same move.
-    cam_move: Option<(Mat4, Mat4, Mat4)>,
+    pub(crate) cam_move: Option<(Mat4, Mat4, Mat4)>,
     /// Replays drawn and those that could not move the camera.
     pub replays: u64,
     pub still_camera: u64,
     /// Holds the displayed buffer while a replay's display copy is shown.
-    saved: Option<gpu::Texture>,
+    pub(crate) saved: Option<gpu::Texture>,
     /// The targets the kept frame draws into, as they were before it ran:
     /// each replay starts from these (the game's own feedback passes read
     /// last frame's buffers, so drawing a frame twice is not the same as
@@ -127,6 +127,17 @@ impl Renderer {
     /// targets it draws into (see `ReplayState::before`).
     pub fn before_frame(&mut self, cmds: &[Command]) {
         let expanded = self.expand_native_ui(cmds);
+        // A tick drawn the PC way is drawn again without touching any
+        // buffer (`pc_frame`): nothing to copy aside.
+        if self.pc_frame() {
+            let list = expanded.as_deref().unwrap_or(cmds);
+            let hud = if self.ui.on { crate::ui_layer::split(list, &self.ui.displayed, &|c| self.native_mark(c)) } else { Vec::new() };
+            let rt = self.rt_points(list);
+            if self.pc_check(list, &hud, &rt, None).is_ok() {
+                self.replay.keys.clear();
+                return;
+            }
+        }
         let mut keys: Vec<u32> = expanded
             .as_deref()
             .unwrap_or(cmds)
@@ -253,7 +264,7 @@ impl Renderer {
                 }
             }
         }
-        if copy.is_some() {
+        if copy.is_some() && !self.pc_can_replay() {
             // The real frame's result, put back after each replay.
             let keys = self.replay.keys.clone();
             let old = std::mem::take(&mut self.replay.after);
@@ -264,6 +275,9 @@ impl Renderer {
 
     /// Whether a kept frame can be replayed (one with a display copy).
     pub fn can_replay(&self) -> bool {
+        if self.pc_can_replay() {
+            return self.replay.kept.is_some();
+        }
         self.replay.kept.as_ref().is_some_and(|k| k.copy.is_some())
     }
 
@@ -280,6 +294,13 @@ impl Renderer {
     /// the newest) and returns the picture, as `present` does. `None` when
     /// nothing is kept or the frame has no display copy to leave out.
     pub fn replay(&mut self, alpha: f32) -> Option<gpu::Texture> {
+        // The PC frame draws only the tick's 3D again (`pc_frame`).
+        if self.pc_can_replay() {
+            let kept = self.replay.kept.take()?;
+            let pic = self.pc_replay(alpha, &kept.mem, &kept.regs);
+            self.replay.kept = Some(kept);
+            return pic;
+        }
         let kept = self.replay.kept.take()?;
         let Some((copy_at, _)) = kept.copy else {
             self.replay.kept = Some(kept);
@@ -341,7 +362,7 @@ impl Renderer {
     }
 
     /// Copies target `key` aside (into a texture kept between replays).
-    fn save_target(&mut self, key: u32) -> Option<gpu::Texture> {
+    pub(crate) fn save_target(&mut self, key: u32) -> Option<gpu::Texture> {
         let t = self.targets.get(&key)?;
         let size = t.tex.size();
         let saved = match self.replay.saved.take() {
@@ -355,7 +376,7 @@ impl Renderer {
     }
 
     /// Puts back what `save_target` copied (when the target kept its size).
-    fn restore_target(&mut self, key: u32, saved: &gpu::Texture) {
+    pub(crate) fn restore_target(&mut self, key: u32, saved: &gpu::Texture) {
         let Some(t) = self.targets.get(&key) else { return };
         if !same(saved, &t.tex) {
             return;

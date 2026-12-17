@@ -334,6 +334,10 @@ pub struct Display {
     /// Draw frames between the game's 60 a second, the native characters
     /// and level moved to the time shown (`inbetween_frames`).
     pub inbetween: bool,
+    /// How each game tick's 3D is drawn (`renderer`): true `pc` (into a
+    /// screen picture of its own; frames between ticks redraw only the 3D),
+    /// false `original` (the PS2 path's buffers, as before).
+    pub pc_frame: bool,
     /// Ray tracing and PBR on the native 3D (`ray_tracing`): 0 off,
     /// 1 shadows, 2 medium, 3 high, 4 ultra (`sor_render::RT_LEVELS`).
     pub ray_tracing: u8,
@@ -633,6 +637,7 @@ impl Display {
             fps_cap: 0,
             vsync: VSync::Off,
             inbetween: true,
+            pc_frame: true,
             ray_tracing: 0,
             rt_full: false,
             path_tracing: false,
@@ -750,6 +755,7 @@ impl Display {
                     },
                 },
                 "inbetween_frames" => self.inbetween = matches!(v.trim().to_ascii_lowercase().as_str(), "on" | "true" | "1" | "yes"),
+                "renderer" => self.pc_frame = !v.trim().eq_ignore_ascii_case("original"),
                 "draw_distance" => {
                     let v = v.trim().to_ascii_lowercase();
                     let v = v.trim_end_matches('%').trim_end_matches('x');
@@ -1124,6 +1130,9 @@ impl Display {
              # in-between frames: on draws frames between the game's 60 a second (characters,\n\
              # level and camera moved to the moment shown; the game itself stays at 60), or off\n\
              inbetween_frames = {}\n\
+             # how the 3D is drawn: pc (a screen picture of its own; in-between frames only redraw\n\
+             # the 3D, much cheaper) or original (the PS2 path's buffers, as before)\n\
+             renderer = {}\n\
              # ray tracing and PBR on the 3D (needs a GPU with ray tracing): off, shadows,\n\
              # medium (+ ambient occlusion), high (+ bounce light and reflections) or ultra (full resolution)\n\
              ray_tracing = {}\n\
@@ -1261,6 +1270,7 @@ impl Display {
             self.fps_cap,
             self.vsync.name(),
             if self.inbetween { "on" } else { "off" },
+            if self.pc_frame { "pc" } else { "original" },
             sor_render::RT_LEVELS[self.ray_tracing.min(4) as usize],
             sor_render::RT_STYLES[self.rt_full as usize],
             if self.path_tracing { "on" } else { "off" },
@@ -1570,6 +1580,7 @@ mod tests {
             fps_cap: 0,
             vsync: VSync::Off,
             inbetween: true,
+            pc_frame: true,
             ray_tracing: 0,
             rt_full: false,
             path_tracing: false,

@@ -1,0 +1,822 @@
+//! The PC frame (display.ini `renderer = pc`, `SOR_PC_FRAME=1`): the 3D of
+//! each game tick drawn into a picture of its own instead of into the PS2
+//! frame buffer it was meant for. (For now the picture keeps the GS
+//! buffer's 512-line height, see `pc_ensure`; the screen-height version
+//! needs x/y clipping in the stage shader.)
+//!
+//! The game draws its 3D into a back buffer, copies that buffer into the
+//! displayed one at the start of the next tick (so the screen shows the
+//! previous tick) and lays the HUD over it. On the PS2 path every target is
+//! a GS-memory-shaped buffer (512 lines or more at the output scale), and a
+//! frame between two ticks re-runs the whole tick after copying every
+//! buffer aside and back.
+//!
+//! Here, in a tick whose 3D is all native items (models, levels, planar
+//! shadows, particles, see [`Renderer::pc_check`]):
+//!
+//! - the items aimed at the back buffer go to a PC picture (two slots: the
+//!   one being drawn and the one shown), cleared with the game's frame
+//!   clear, with its own depth buffer; ray tracing, lighting and the rest
+//!   find it by its target key like any buffer;
+//! - the display copy swaps the slots, and `present` shows the slot in
+//!   place of the displayed buffer, with the HUD layer as before;
+//! - a frame between ticks ([`Renderer::pc_replay`]) draws only those
+//!   items again, moved to the moment shown (camera and joints, as
+//!   `replay_item` does), into a third slot, and presents it with the
+//!   tick's HUD layer: no buffer is copied aside or put back, nothing else
+//!   runs again, and nothing the next tick reads is touched.
+//!
+//! Any tick that draws something else into the back buffer (a PS2-path
+//! draw, a drawn post effect, water that reads the frame, anti-aliasing,
+//! a movie) is drawn the original way; `fallbacks` counts those, by
+//! reason, for the stats line. The game itself is never touched.
+
+use sor_gs::draw::{Command, NativeCtx};
+use sor_native::items::{FrameOpKind, Item};
+
+use crate::{tkey, Batch, Depth, Renderer, Target, DEPTH_FORMAT};
+
+/// Target keys of the PC picture's slots (`tkey` keys have FBW <= 63 in
+/// bits 16-21, so these never collide; the low 16 bits are no GS page, so
+/// lookups by page never find them): 0 and 1 for ticks, 2 for frames
+/// between ticks.
+pub(crate) const PC_KEY: u32 = 0xfff0_f000;
+/// Depth key of the PC picture (`ensure_depth` keys have the width in bits
+/// 16+, never 0).
+pub(crate) const PC_ZKEY: u32 = 0x0000_f00d;
+
+/// Where the picture sits: the back buffer the 3D is drawn into, the
+/// displayed buffer it is copied to, and the copy's rectangle.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Layout {
+    /// `tkey` of the back buffer and of the displayed buffer.
+    pub scene: u32,
+    pub shown: u32,
+    /// Back-buffer pixel minus picture pixel (copy source minus
+    /// destination), in GS pixels.
+    pub shift: [f32; 2],
+    /// Picture size in GS pixels: the copy's destination right and bottom
+    /// edges (the picture keeps the displayed buffer's coordinates).
+    pub size: [u32; 2],
+    /// Source size over destination size of the copy (the cell stretches
+    /// 224 lines to 256; 1 when 1:1).
+    pub stretch: [f32; 2],
+}
+
+/// Scene items of the last PC tick, for frames between ticks.
+pub(crate) struct KeptScene {
+    /// The tick's native 3D items and draws into the picture, with a flag:
+    /// for items, whether ray tracing and lighting run after it; for
+    /// draws, whether it is an effect-list draw (index in `efx_at`).
+    pub items: Vec<(Command, bool)>,
+    pub efx_at: Vec<usize>,
+    pub clear: Clear,
+    /// A stretching display copy (the cell): run again from the frame
+    /// between ticks, so the picture is stretched exactly as the game's
+    /// copy does (the HUD layer is not stretched).
+    pub copy: Option<sor_gs::draw::Draw>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub(crate) struct Clear {
+    /// Target units (`native_frame`): RGB / 255, A / 128.
+    pub colour: [f32; 4],
+    /// Depth32Float value, when the clear writes depth.
+    pub depth: Option<f32>,
+}
+
+#[derive(Default)]
+pub(crate) struct PcFrame {
+    /// Asked for (setting or `SOR_PC_FRAME`).
+    pub on: bool,
+    pub layout: Option<Layout>,
+    /// This tick's 3D goes into the picture.
+    pub active: bool,
+    /// The tick before this one did (what the display copy shows).
+    pub prev_active: bool,
+    /// Slot being drawn (0/1).
+    pub slot: u32,
+    /// Slot `present` shows in place of the displayed buffer.
+    pub shown: Option<u32>,
+    /// During a frame between ticks: the slot drawn into (2).
+    pub replay_slot: Option<u32>,
+    /// This tick's clear and items (kept for frames between ticks).
+    pub clear: Option<Clear>,
+    pub items: Vec<(Command, bool)>,
+    pub kept: Option<KeptScene>,
+    /// Command indices of the effect-list draws in `items` (same order).
+    pub efx_at: Vec<usize>,
+    /// The tick's stretching display copy (see `KeptScene::copy`).
+    pub copy: Option<sor_gs::draw::Draw>,
+    /// This tick's stretching display copy read the PC picture: the
+    /// displayed buffer holds it, as the game's copy left it.
+    pub copied: bool,
+    /// Stats: ticks drawn the PC way, ticks drawn the original way (by
+    /// reason), frames between ticks.
+    pub ticks: u64,
+    pub fallbacks: std::collections::BTreeMap<&'static str, u64>,
+    pub replays: u64,
+}
+
+/// `SOR_PC_FRAME=1|0` overrides the setting.
+pub(crate) fn env_override() -> Option<bool> {
+    use std::sync::OnceLock;
+    static V: OnceLock<Option<bool>> = OnceLock::new();
+    *V.get_or_init(|| match std::env::var("SOR_PC_FRAME").ok()?.trim() {
+        "1" | "on" | "pc" => Some(true),
+        "0" | "off" | "original" => Some(false),
+        _ => None,
+    })
+}
+
+fn is_3d(item: &Item) -> bool {
+    matches!(item, Item::Models(_) | Item::Model(_) | Item::Stage(_) | Item::Shadows(_) | Item::Fx(_))
+}
+
+impl Renderer {
+    /// Display.ini `renderer = pc`: the 3D drawn into a picture of its own
+    /// (see `pc_frame`). Off draws every tick the original way.
+    pub fn set_pc_frame(&mut self, on: bool) {
+        self.pc.on = on;
+    }
+
+    pub fn pc_frame(&self) -> bool {
+        env_override().unwrap_or(self.pc.on)
+    }
+
+    fn pc_item(&self, c: &Command) -> Option<&Item> {
+        let Command::Native { frame, anchor, .. } = c else { return None };
+        self.native.get(frame).and_then(|f| f.entries.get(*anchor as usize)).map(|e| &e.item)
+    }
+
+    /// The target key an item at `ctx` draws into (planar shadows: context
+    /// 1's frame, as `draw_shadows` takes it).
+    fn pc_item_key(item: &Item, ctx: &NativeCtx) -> u32 {
+        match item {
+            Item::Shadows(_) | Item::Post(_) => {
+                let f = ctx.env.ctx[0].frame;
+                tkey(f.fbp(), f.fbw())
+            }
+            _ => tkey(ctx.frame.fbp(), ctx.frame.fbw()),
+        }
+    }
+
+    /// Whether the tick in `cmds` (native 2D lists already expanded) can be
+    /// drawn the PC way, with `hud` marking the HUD's draws: learns the
+    /// layout from its display copy, and on success returns the clear and
+    /// the 3D items (each with whether ray tracing runs after it, from
+    /// `rt_points`). `Err` names why not.
+    pub(crate) fn pc_check(&mut self, cmds: &[Command], hud: &[bool], rt_points: &[usize], plan: Option<&crate::wide::Plan>) -> Result<(Clear, Vec<(Command, bool)>), &'static str> {
+        if !self.pc_frame() {
+            return Err("off");
+        }
+        if self.movie.is_some() {
+            return Err("movie");
+        }
+        if self.taa_wgpu() || self.taa.mode != crate::taa::AntiAliasing::Off {
+            return Err("anti-aliasing");
+        }
+        if !self.ui.on {
+            return Err("hud not on its layer");
+        }
+        // The display copy names the back buffer and the shown one.
+        for c in cmds {
+            if let (Some(Item::Frame(op)), Command::Native { ctx, .. }) = (self.pc_item(c), c) {
+                if let FrameOpKind::Copy { fbp, fbw, src, .. } = op.kind {
+                    let r = op.rect;
+                    if std::env::var_os("SOR_PC_DEBUG").is_some() {
+                        eprintln!("pc: copy {fbp:#x}/{fbw} src {src:?} -> {:#x} rect {r:?}", ctx.frame.fbp());
+                    }
+                    if r[2] - r[0] >= 256 && r[3] - r[1] >= 128 && r[0] == 0 && r[1] == 0 {
+                        self.pc.layout = Some(Layout {
+                            scene: tkey(fbp, fbw),
+                            shown: tkey(ctx.frame.fbp(), ctx.frame.fbw()),
+                            shift: [src[0] as f32 - r[0] as f32, src[1] as f32 - r[1] as f32],
+                            size: [r[2], r[3]],
+                            stretch: [1.0, 1.0],
+                        });
+                    }
+                }
+            }
+        }
+        for c in cmds {
+            if let Command::Draw(d) = c {
+                if let Some(l) = Self::pc_gs_copy_layout(d) {
+                    // Only a copy into the buffer on screen (others are the
+                    // game's own passes, e.g. a post effect's copy back).
+                    if self.ui.displayed.is_empty() || self.ui.displayed.contains(&l.shown) {
+                        self.pc.layout = Some(l);
+                    }
+                }
+            }
+        }
+        let Some(l) = self.pc.layout else {
+            if std::env::var_os("SOR_PC_DEBUG").is_some() && self.frame % 60 == 0 {
+                for c in cmds.iter().take(6) {
+                    match c {
+                        Command::Draw(d) => eprintln!("pc: no layout; draw fbp {:#x} tme {} tbp {:#x} n {} copy_source {:?}", d.state.frame.fbp(), d.state.tme, d.state.tex0.tbp0(), d.vertices.len(), crate::ui_layer::copy_source(d)),
+                        Command::Native { ctx, .. } => eprintln!("pc: no layout; native fbp {:#x} {:?}", ctx.frame.fbp(), self.pc_item(c).map(|it| format!("{it:?}").chars().take(80).collect::<String>())),
+                        _ => {}
+                    }
+                }
+            }
+            return Err("no display copy yet");
+        };
+        self.pc.efx_at.clear();
+        let mut clear = None;
+        let mut items = Vec::new();
+        for (i, c) in cmds.iter().enumerate() {
+            match c {
+                Command::Draw(d) => {
+                    let k = tkey(d.state.frame.fbp(), d.state.frame.fbw());
+                    // What `execute` leaves out or changes (effects off or
+                    // weaker, the wide picture's maps) is kept that way for
+                    // frames between ticks.
+                    use crate::effects;
+                    if (self.settings.effects != effects::Effects::ALL_ON && effects::classify(d).is_some_and(|e| !self.settings.effects.on(e)))
+                        || (!self.settings.effects.on(effects::Effect::Haze) && crate::wide::is_haze(d, self.display.0 as f32))
+                    {
+                        continue;
+                    }
+                    let mut d = std::borrow::Cow::Borrowed(d);
+                    if let Some(e) = effects::classify(&d).filter(|&e| self.settings.effect_strength[e as usize] != 1.0) {
+                        d = std::borrow::Cow::Owned(effects::with_strength(&d, e, self.settings.effect_strength[e as usize]));
+                    }
+                    if let Some(maps) = plan.and_then(|p| p.get(&i)) {
+                        d = std::borrow::Cow::Owned(crate::wide::apply(&d, maps));
+                    }
+                    let c = &Command::Draw(d.clone().into_owned());
+                    let d: &sor_gs::draw::Draw = &d;
+                    let route = hud.get(i).copied().unwrap_or(false);
+                    // Native combat effects go to the picture too (as the
+                    // fx item they become, `native_efx`).
+                    if k == l.scene && !route && self.efx.idx.contains(&i) && self.efx_native(d, route) {
+                        if clear.is_none() {
+                            return Err("3d before the clear");
+                        }
+                        items.push((c.clone(), true));
+                        self.pc.efx_at.push(i);
+                        continue;
+                    }
+                    // Other 3D-layer draws (screen-space sprites tested
+                    // against the scene's depth): drawn the GS way into the
+                    // picture, which keeps the back buffer's coordinates
+                    // when the copy does not move it.
+                    if k == l.scene && !route && l.shift == [0.0, 0.0] && !self.samples_target(d) {
+                        if clear.is_none() {
+                            return Err("3d before the clear");
+                        }
+                        items.push((c.clone(), false));
+                        continue;
+                    }
+                    // The display copy drawn the GS way.
+                    if Self::pc_gs_copy_layout(d) == Some(l) {
+                        if l.stretch != [1.0, 1.0] {
+                            self.pc.copy = Some(d.clone());
+                        }
+                        continue;
+                    }
+                    // A draw anywhere that reads the back buffer as a
+                    // texture (an effect chain's copy) would read it
+                    // without the 3D.
+                    if d.state.tme && d.state.tex0.tbp0() / 32 == (l.scene & 0xffff) && d.state.tex0.tbp0() % 32 == 0 {
+                        if std::env::var_os("SOR_PC_DEBUG").is_some() {
+                            eprintln!("pc: draw {i} into {k:#x} reads the picture");
+                        }
+                        return Err("ps2-path draw reads the picture");
+                    }
+                    if (k == l.scene || k == l.shown) && !route {
+                        if std::env::var_os("SOR_PC_DEBUG").is_some() {
+                            eprintln!("pc: draw {i}/{} into {k:#x} not hud (hud len {}, ui on {}): tme {} abe {} n {} kind {:?} efx {}", cmds.len(), hud.len(), self.ui.on, d.state.tme, d.state.abe, d.vertices.len(), d.kind, self.efx.idx.contains(&i));
+                            let v0 = d.vertices.first();
+                            eprintln!("pc:   fst {} tex0 {:#x} zbuf {:#x} test {:#x} alpha {:#x} v0 {:?} world {} scene_layer {} prev {:?}", d.state.fst, d.state.tex0.0, d.state.zbuf.0, d.state.test.0, d.state.alpha.0, v0.map(|v| (v.x, v.y, v.z)), crate::wide::is_world(d), crate::wide::scene_layer(d), cmds.get(i.wrapping_sub(1)).map(|c| match c { Command::Native{..} => self.pc_item(c).map(|it| format!("{:?}", std::mem::discriminant(it))).unwrap_or_default(), Command::Draw(_) => "draw".into(), _ => "other".into() }));
+                        }
+                        return Err("ps2-path draw into the picture");
+                    }
+                }
+                Command::MemWrite { rect, .. } => {
+                    if rect.bp == (l.scene & 0xffff) * 32 {
+                        return Err("picture written by the cpu");
+                    }
+                }
+                Command::Native { ctx, .. } => {
+                    let Some(item) = self.pc_item(c) else { continue };
+                    let k = Self::pc_item_key(item, ctx);
+                    if k != l.scene {
+                        continue;
+                    }
+                    match item {
+                        Item::Frame(op) => match op.kind {
+                            FrameOpKind::Clear { rgba, z } => {
+                                if op.rect[0] > 0 || op.rect[1] > 0 || op.rect[2] < l.size[0] || op.rect[3] < l.size[1] {
+                                    return Err("partial clear");
+                                }
+                                let zbits = match ctx.zbuf.psm() {
+                                    sor_gs::regs::psm::Z32 => 32.0f32,
+                                    sor_gs::regs::psm::Z24 => 24.0,
+                                    _ => 16.0,
+                                };
+                                let max = (2f64.powf(zbits as f64) - 1.0) as f32;
+                                clear = Some(Clear {
+                                    colour: [rgba[0] as f32 / 255.0, rgba[1] as f32 / 255.0, rgba[2] as f32 / 255.0, rgba[3] as f32 / 128.0],
+                                    depth: (!ctx.zbuf.zmsk()).then(|| (z as f32).min(max) / 2f32.powf(zbits)),
+                                });
+                            }
+                            FrameOpKind::Copy { .. } => return Err("copy into the picture"),
+                        },
+                        // Screen effects run on the picture (again in
+                        // frames between ticks). The anti-flicker pass
+                        // reads the displayed buffer: not yet.
+                        Item::Post(p) if p.draw && p.u32(4) & 0x800 == 0 => {
+                            // Anti-flicker reads the picture shown (see
+                            // `pc_display_swap`): only when it is 1:1.
+                            if p.id() == 6 && l.stretch != [1.0, 1.0] {
+                                return Err("post effect anti-flicker");
+                            }
+                            // Edge detect: the picture went black in the
+                            // arena with every effect on (not found yet).
+                            if p.id() == 2 {
+                                return Err("post effect edge detect");
+                            }
+                            // SOR_PC_NOT_POST=2,6: those effects keep the tick
+                            // on the original path (bisecting).
+                            if std::env::var("SOR_PC_NOT_POST").is_ok_and(|v| v.split(',').any(|x| x.trim().parse() == Ok(p.id()))) {
+                                return Err("post effect (SOR_PC_NOT_POST)");
+                            }
+                            if l.shift != [0.0, 0.0] {
+                                return Err("post effect on a moved picture");
+                            }
+                            if clear.is_none() {
+                                return Err("3d before the clear");
+                            }
+                            items.push((c.clone(), false));
+                        }
+                        Item::Post(_) | Item::Ui(_) => {}
+                        Item::Water(_) => return Err("water"),
+                        Item::Movie(_) | Item::Sprites(_) => return Err("2d item"),
+                        it if is_3d(it) => {
+                            if clear.is_none() {
+                                return Err("3d before the clear");
+                            }
+                            items.push((c.clone(), rt_points.binary_search(&i).is_ok()));
+                        }
+                        _ => return Err("other item"),
+                    }
+                }
+                _ => {}
+            }
+        }
+        if std::env::var_os("SOR_PC_LIST").is_some() && self.frame % 60 == 0 {
+            for (i, c) in cmds.iter().enumerate() {
+                let what = match c {
+                    Command::Draw(d) => format!("draw fbp {:#x} hud {} efx {} tme {} abe {} alpha {:#x} test {:#x} n {} kind {:?} fx {:?}", d.state.frame.fbp(), hud.get(i).copied().unwrap_or(false), self.efx.idx.contains(&i), d.state.tme, d.state.abe, d.state.alpha.0, d.state.test.0, d.vertices.len(), d.kind, crate::effects::classify(d)),
+                    Command::Native { ctx, .. } => format!("native fbp {:#x} {:?}", ctx.frame.fbp(), self.pc_item(c).map(|it| format!("{:?}", it).chars().take(60).collect::<String>())),
+                    Command::MemWrite { rect, .. } => format!("memwrite {:#x}", rect.bp),
+                    _ => "other".into(),
+                };
+                eprintln!("pclist {} {i}: {what}", self.frame);
+            }
+        }
+        match clear {
+            Some(c) => Ok((c, items)),
+            None => Err("no clear"),
+        }
+    }
+
+    /// The layout a whole-screen copy drawn on the GS path makes (a 1:1
+    /// sprite from one frame buffer into another at the same place).
+    pub(crate) fn pc_gs_copy_layout(d: &sor_gs::draw::Draw) -> Option<Layout> {
+        let src = crate::ui_layer::copy_source(d)?;
+        let st = &d.state;
+        if !st.fst || d.vertices.len() < 2 {
+            return None;
+        }
+        // From the top-left corner on both sides (texels may sit at
+        // pixel centres: half a texel), possibly stretched.
+        let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, 0f32, 0f32);
+        let (mut s0, mut t0, mut s1, mut t1) = (f32::MAX, f32::MAX, 0f32, 0f32);
+        for v in &d.vertices {
+            (x0, y0, x1, y1) = (x0.min(v.x), y0.min(v.y), x1.max(v.x), y1.max(v.y));
+            (s0, t0, s1, t1) = (s0.min(v.s), t0.min(v.t), s1.max(v.s), t1.max(v.t));
+        }
+        if x0.abs() > 0.01 || y0.abs() > 0.01 || s0.abs() > 0.75 || t0.abs() > 0.75 {
+            return None;
+        }
+        let (w, h) = (x1.round() as u32, y1.round() as u32);
+        let (sw, sh) = ((s1 - s0).round() as u32, (t1 - t0).round() as u32);
+        if w < 256 || h < 128 || sw < 256 || sh < 128 {
+            return None;
+        }
+        Some(Layout {
+            scene: tkey(src, st.tex0.tbw().max(1)),
+            shown: tkey(st.frame.fbp(), st.frame.fbw()),
+            shift: [0.0, 0.0],
+            size: [sw, sh],
+            stretch: [sw as f32 / w as f32, sh as f32 / h as f32],
+        })
+    }
+
+    /// The display copy: the slot drawn becomes the one shown (if the tick
+    /// that drew it was drawn the PC way) and the other is drawn next.
+    pub(crate) fn pc_on_copy(&mut self) {
+        if self.replay.alpha.is_some() {
+            return;
+        }
+        self.pc.shown = self.pc.prev_active.then_some(self.pc.slot);
+        self.pc.slot ^= 1;
+        if std::env::var_os("SOR_PC_DEBUG").is_some() && (100..110).contains(&self.frame) {
+            eprintln!("pc: copy at frame {} shown {:?} prev {} active {}", self.frame, self.pc.shown, self.pc.prev_active, self.pc.active);
+        }
+    }
+
+    /// Around a stretching display copy (`KeptScene::copy`): puts PC
+    /// picture `slot` where the copy reads the back buffer (and back).
+    /// False when the picture and the back buffer differ in size (the
+    /// picture is then shown by `pc_present_begin`, scaled).
+    pub(crate) fn pc_copy_swap(&mut self, slot: u32) -> bool {
+        let Some(l) = self.pc.layout else { return false };
+        let key = PC_KEY + slot;
+        let same = match (self.targets.get(&key), self.targets.get(&l.scene)) {
+            (Some(a), Some(b)) => a.width == b.width && a.height == b.height && a.tex.size() == b.tex.size(),
+            _ => false,
+        };
+        if !same {
+            return false;
+        }
+        let a = self.targets.remove(&key).expect("checked");
+        let b = self.targets.remove(&l.scene).expect("checked");
+        self.targets.insert(l.scene, a);
+        self.targets.insert(key, b);
+        true
+    }
+
+    /// At the start of a real tick: decides whether it is drawn the PC way.
+    pub(crate) fn pc_begin(&mut self, cmds: &[Command], hud: &[bool], rt_points: &[usize], plan: &crate::wide::Plan) {
+        if std::env::var_os("SOR_PC_DEBUG").is_some() && (100..110).contains(&self.frame) {
+            eprintln!("pc: begin frame {} ({} cmds, {} vsyncs)", self.frame, cmds.len(), cmds.iter().filter(|c| matches!(c, Command::VSync { .. })).count());
+            for (i, c) in cmds.iter().enumerate() {
+                if let Command::Draw(d) = c {
+                    if crate::ui_layer::copy_source(d).is_some() {
+                        let v: Vec<_> = d.vertices.iter().map(|v| (v.x, v.y, v.s, v.t)).collect();
+                        eprintln!("pc:   {i} copy draw fbp {:#x} from {:?} tbw {} fst {} verts {v:?} layout {:?} displayed {:?}", d.state.frame.fbp(), crate::ui_layer::copy_source(d), d.state.tex0.tbw(), d.state.fst, Self::pc_gs_copy_layout(d), self.ui.displayed);
+                    }
+                }
+            }
+        }
+        self.pc.prev_active = self.pc.active;
+        self.pc.active = false;
+        self.pc.items.clear();
+        self.pc.clear = None;
+        self.pc.copy = None;
+        self.pc.copied = false;
+        match self.pc_check(cmds, hud, rt_points, Some(plan)) {
+            Ok((clear, items)) => {
+                self.pc.active = true;
+                self.pc.clear = Some(clear);
+                self.pc.kept = Some(KeptScene { items: items.clone(), clear, efx_at: self.pc.efx_at.clone(), copy: self.pc.copy.clone() });
+                self.pc.items = items;
+                self.pc.ticks += 1;
+            }
+            Err(why) => {
+                self.pc.kept = None;
+                if why != "off" {
+                    *self.pc.fallbacks.entry(why).or_default() += 1;
+                }
+            }
+        }
+    }
+
+    /// Makes sure picture slot `slot` and the depth buffer exist at the
+    /// layout's size.
+    pub(crate) fn pc_ensure(&mut self, slot: u32) -> (u32, u32) {
+        let l = self.pc.layout.expect("layout");
+        let (w, h) = (l.size[0], l.size[1]);
+        // As tall as the GS path's buffer (512 lines, powers of two): the
+        // stage shader hands the rasterizer GS screen positions far past
+        // the picture (Wc's guard band) with w = 1, and on a picture only
+        // the screen's height those land outside the rasterizer's guard
+        // band near the camera (lavapipe: floor pieces textured wrong at
+        // some in-between moments). `SOR_PC_SCREEN_HEIGHT=1`: screen
+        // height (needs x/y clipping in the shaders first).
+        let h = if std::env::var_os("SOR_PC_SCREEN_HEIGHT").is_some() { h } else { h.next_power_of_two().max(512) };
+        let key = PC_KEY + slot;
+        let frame = self.frame;
+        if !self.targets.get(&key).is_some_and(|t| t.width == w && t.height == h) {
+            let tex = self.new_color(w, h, "pc picture");
+            let view = tex.create_view(&Default::default());
+            self.targets.insert(
+                key,
+                Target { tex, view, _fbw: w.div_ceil(64), width: w, height: h, wrote16: false, unclamped: false, dirty: [0, 0, 0, 0], last_used: frame },
+            );
+        }
+        if let Some(t) = self.targets.get_mut(&key) {
+            t.last_used = frame;
+        }
+        if !self.depths.get(&PC_ZKEY).is_some_and(|d| d.width == w && d.height == h) {
+            let (pw, ph) = self.px(w, h);
+            let tex = self.device.create_texture(&gpu::TextureDescriptor {
+                label: Some("pc depth"),
+                size: gpu::Extent3d { width: pw, height: ph, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: gpu::TextureDimension::D2,
+                format: DEPTH_FORMAT,
+                usage: gpu::TextureUsages::RENDER_ATTACHMENT
+                    | gpu::TextureUsages::COPY_SRC
+                    | gpu::TextureUsages::COPY_DST
+                    | gpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            let view = tex.create_view(&Default::default());
+            self.depths.insert(PC_ZKEY, Depth { _tex: tex, psm: sor_gs::regs::psm::Z32, view, width: w, height: h, last_used: frame });
+        }
+        if let Some(d) = self.depths.get_mut(&PC_ZKEY) {
+            d.last_used = frame;
+        }
+        (key, PC_ZKEY)
+    }
+
+    /// The slot items draw into now, if an item into `key` goes to the
+    /// picture.
+    pub(crate) fn pc_target_for(&self, key: u32) -> Option<u32> {
+        let l = self.pc.layout?;
+        if key != l.scene {
+            return None;
+        }
+        match (self.replay.alpha, self.pc.replay_slot) {
+            (Some(_), Some(s)) => Some(s),
+            (None, _) if self.pc.active => Some(self.pc.slot),
+            _ => None,
+        }
+    }
+
+    /// For `scene_prep`: the picture's (target key, depth key, GS size,
+    /// back-buffer shift) when an item drawn at `ctx` into `key` goes to
+    /// the picture.
+    pub(crate) fn pc_prep(&mut self, enc: &mut gpu::CommandEncoder, b: &mut Batch, key: u32) -> Option<(u32, u32, u32, u32, [f32; 2])> {
+        let slot = self.pc_target_for(key)?;
+        self.flush(enc, b);
+        let (k, z) = self.pc_ensure(slot);
+        let l = self.pc.layout?;
+        let (w, h) = { let t = &self.targets[&k]; (t.width, t.height) };
+        Some((k, z, w, h, l.shift))
+    }
+
+    /// Clears picture slot `slot` (colour and depth).
+    fn pc_clear(&mut self, enc: &mut gpu::CommandEncoder, slot: u32, c: Clear) {
+        let (k, z) = self.pc_ensure(slot);
+        self.fresh_depth.retain(|&d| d != z);
+        let t = &self.targets[&k];
+        let d = &self.depths[&z];
+        let _ = enc.begin_render_pass(&gpu::RenderPassDescriptor {
+            label: Some("pc clear"),
+            color_attachments: &[Some(gpu::RenderPassColorAttachment {
+                view: &t.view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: gpu::Operations {
+                    load: gpu::LoadOp::Clear(gpu::Color { r: c.colour[0] as f64, g: c.colour[1] as f64, b: c.colour[2] as f64, a: c.colour[3] as f64 }),
+                    store: gpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(gpu::RenderPassDepthStencilAttachment {
+                view: &d.view,
+                depth_ops: Some(gpu::Operations { load: gpu::LoadOp::Clear(c.depth.unwrap_or(0.0)), store: gpu::StoreOp::Store }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        self.work[0] += 1;
+    }
+
+    /// For `draw_frame_op` in a real tick: the display copy swaps the
+    /// slots; the frame clear of the back buffer clears the slot drawn.
+    pub(crate) fn pc_frame_op(&mut self, enc: &mut gpu::CommandEncoder, b: &mut Batch, op: &sor_native::items::FrameOp, ctx: &NativeCtx) {
+        if self.replay.alpha.is_some() {
+            return;
+        }
+        let Some(l) = self.pc.layout else { return };
+        let key = tkey(ctx.frame.fbp(), ctx.frame.fbw());
+        match op.kind {
+            FrameOpKind::Copy { fbp, fbw, .. } if tkey(fbp, fbw) == l.scene && key == l.shown => self.pc_on_copy(),
+            FrameOpKind::Clear { .. } if key == l.scene && self.pc.active => {
+                self.flush(enc, b);
+                self.rhi_flush(enc);
+                let c = self.pc.clear.unwrap_or_default();
+                let slot = self.pc.slot;
+                self.pc_clear(enc, slot, c);
+            }
+            _ => {}
+        }
+    }
+
+    /// Shows the picture in place of the displayed buffer for `present`
+    /// (and, in a frame between ticks, the tick's own HUD layer in place
+    /// of the displayed one). Returns what to put back.
+    pub(crate) fn pc_present_begin(&mut self, regs: &sor_gs::regs::PrivRegs) -> Option<PcSwap> {
+        let l = self.pc.layout?;
+        if std::env::var_os("SOR_PC_DEBUG").is_some() && (100..110).contains(&self.frame) {
+            let main = if regs.en(0) { 0 } else { 1 };
+            let c = regs.circuit(main);
+            eprintln!("pc: present frame {} layout {l:?} shown {:?} replay {:?} circuit fbp {:#x} fbw {} dbx {} dby {} {}x{} active {} prev {}", self.frame, self.pc.shown, self.pc.replay_slot, c.fbp, c.fbw, c.dbx, c.dby, c.width, c.height, self.pc.active, self.pc.prev_active);
+        }
+        // The game's stretching copy already put the picture on screen.
+        if self.pc.copied {
+            return None;
+        }
+        let slot = match self.pc.replay_slot {
+            Some(s) => s,
+            None => self.pc.shown?,
+        };
+        let main = if regs.en(0) { 0 } else if regs.en(1) { 1 } else { return None };
+        let c = regs.circuit(main);
+        let key = PC_KEY + slot;
+        let fits = self.targets.get(&key).is_some_and(|t| {
+            (c.dbx + c.width) as f32 * l.stretch[0] <= t.width as f32 + 0.5 && (c.dby + c.height) as f32 * l.stretch[1] <= t.height as f32 + 0.5
+        });
+        if tkey(c.fbp, c.fbw) != l.shown || !fits {
+            *self.pc.fallbacks.entry("picture does not cover the display").or_default() += 1;
+            return None;
+        }
+        let pic = self.targets.remove(&key)?;
+        let Some(old) = self.targets.insert(l.shown, pic) else {
+            let pic = self.targets.remove(&l.shown).expect("just put");
+            self.targets.insert(key, pic);
+            return None;
+        };
+        self.targets.insert(key, old);
+        if l.stretch != [1.0, 1.0] {
+            self.pc_present_k = Some((l.shown, l.stretch));
+        }
+        let layer = self.pc.replay_slot.is_some();
+        if layer {
+            let tick = self.ui.layers.remove(&l.scene);
+            let shown = self.ui.layers.remove(&l.shown);
+            if let Some(t) = tick {
+                self.ui.layers.insert(l.shown, t);
+            }
+            if let Some(s) = shown {
+                self.ui.layers.insert(l.scene, s);
+            }
+        }
+        Some(PcSwap { key, shown: l.shown, scene: l.scene, layer })
+    }
+
+    pub(crate) fn pc_present_end(&mut self, s: Option<PcSwap>) {
+        self.pc_present_k = None;
+        let Some(s) = s else { return };
+        if let (Some(a), Some(b)) = (self.targets.remove(&s.shown), self.targets.remove(&s.key)) {
+            self.targets.insert(s.key, a);
+            self.targets.insert(s.shown, b);
+        }
+        if s.layer {
+            let tick = self.ui.layers.remove(&s.shown);
+            let shown = self.ui.layers.remove(&s.scene);
+            if let Some(t) = tick {
+                self.ui.layers.insert(s.scene, t);
+            }
+            if let Some(x) = shown {
+                self.ui.layers.insert(s.shown, x);
+            }
+        }
+    }
+
+    /// For a screen effect that reads the displayed buffer (anti-flicker):
+    /// puts the picture shown in its place (when the tick before was drawn
+    /// the PC way); call again with the result to put it back.
+    pub(crate) fn pc_display_swap(&mut self, back: Option<(u32, u32)>) -> Option<(u32, u32)> {
+        if let Some((a, b)) = back {
+            if let (Some(x), Some(y)) = (self.targets.remove(&a), self.targets.remove(&b)) {
+                self.targets.insert(a, y);
+                self.targets.insert(b, x);
+            }
+            return None;
+        }
+        let l = self.pc.layout?;
+        let slot = self.pc.shown?;
+        let key = PC_KEY + slot;
+        let (x, y) = (self.targets.remove(&l.shown)?, self.targets.remove(&key));
+        let Some(y) = y else {
+            self.targets.insert(l.shown, x);
+            return None;
+        };
+        self.targets.insert(l.shown, y);
+        self.targets.insert(key, x);
+        Some((l.shown, key))
+    }
+
+    /// Whether the kept tick can be drawn again the PC way.
+    pub(crate) fn pc_can_replay(&self) -> bool {
+        self.pc.kept.is_some() && self.pc.layout.is_some() && self.pc_frame()
+    }
+
+    /// A frame between ticks the PC way (see the module doc): the kept
+    /// tick's 3D items at `alpha` into slot 2, presented with the tick's
+    /// HUD layer.
+    pub(crate) fn pc_replay(&mut self, alpha: f32, mem: &sor_gs::LocalMemory, regs: &sor_gs::regs::PrivRegs) -> Option<gpu::Texture> {
+        let kept = self.pc.kept.take()?;
+        self.replay.alpha = Some(alpha.clamp(0.0, 1.0));
+        self.replay.cam_move = None;
+        self.pc.replay_slot = Some(2);
+        // The real frame's jitter and motion stay for its own display
+        // copy; this frame gets its own DLSS sample (`taa`).
+        let taa_saved = self.taa_replay_begin();
+        if let Some(be) = self.scene.backend.as_mut() {
+            be.replay_begin();
+        }
+        let mut b = Batch::default();
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        self.pc_clear(&mut enc, 2, kept.clear);
+        if std::env::var_os("SOR_PC_LIST").is_some() && self.pc.replays % 50 == 0 {
+            for (c, f) in &kept.items {
+                let what = match c {
+                    Command::Native { .. } => self.pc_item(c).map(|it| format!("{:?}", it).chars().take(40).collect::<String>()).unwrap_or("missing".into()),
+                    Command::Draw(d) => format!("draw n{}", d.vertices.len()),
+                    _ => "other".into(),
+                };
+                eprintln!("pcreplay {} {f} {what}", self.frame);
+            }
+        }
+        let mut efx = kept.efx_at.iter();
+        for (c, rt) in &kept.items {
+            match c {
+                Command::Native { frame, anchor, ctx } => {
+                    self.efx_flush(&mut enc, &mut b, mem);
+                    self.draw_native(&mut enc, &mut b, *frame, *anchor, ctx, mem);
+                    if *rt {
+                        self.rt_run(&mut enc, &mut b);
+                        self.world_fx_run(&mut enc, &mut b);
+                        self.atmos_run(&mut enc, &mut b);
+                    }
+                }
+                // Effect-list draws (flag set): screen-space already,
+                // drawn as they were (`efx.idx` still holds this tick's
+                // list); other draws the GS way.
+                Command::Draw(d) if *rt => {
+                    if let Some(&i) = efx.next() {
+                        self.efx_draw(&mut enc, &mut b, i, d, false, mem);
+                    }
+                }
+                Command::Draw(d) => {
+                    self.efx_flush(&mut enc, &mut b, mem);
+                    self.draw(&mut enc, &mut b, d, mem);
+                }
+                _ => {}
+            }
+        }
+        self.efx_flush(&mut enc, &mut b, mem);
+        self.flush(&mut enc, &mut b);
+        self.rhi_flush(&mut enc);
+        // A stretching display copy runs again from this picture (the
+        // displayed buffer and HUD layers are put back after presenting).
+        let mut undo = None;
+        if let (Some(cd), Some(l)) = (&kept.copy, self.pc.layout) {
+            if self.pc_copy_swap(2) {
+                let saved = self.save_target(l.shown);
+                let layers = self.ui.assignment();
+                self.draw(&mut enc, &mut b, cd, mem);
+                self.flush(&mut enc, &mut b);
+                self.pc_copy_swap(2);
+                undo = Some((l.shown, saved, layers));
+            }
+        }
+        self.submit(enc, &mut b);
+        let copied = std::mem::replace(&mut self.pc.copied, undo.is_some());
+        let pic = self.present(regs, mem);
+        self.pc.copied = copied;
+        if let Some((key, saved, layers)) = undo {
+            if let Some(t) = saved {
+                self.restore_target(key, &t);
+                self.replay.saved = Some(t);
+            }
+            self.ui.reassign(&layers);
+        }
+        if let Some(be) = self.scene.backend.as_mut() {
+            be.replay_end();
+        }
+        self.taa_replay_end(taa_saved);
+        self.pc.replay_slot = None;
+        self.replay.alpha = None;
+        self.pc.replays += 1;
+        self.replay.replays += 1;
+        self.pc.kept = Some(kept);
+        pic
+    }
+
+    /// The stats line's part.
+    pub(crate) fn pc_stats(&self) -> String {
+        let fb: Vec<String> = self.pc.fallbacks.iter().map(|(k, n)| format!("{k} {n}")).collect();
+        format!("pc frame: {} ticks, {} between, original: {}", self.pc.ticks, self.pc.replays, if fb.is_empty() { "-".into() } else { fb.join(", ") })
+    }
+}
+
+/// What `pc_present_begin` swapped.
+pub(crate) struct PcSwap {
+    key: u32,
+    shown: u32,
+    scene: u32,
+    layer: bool,
+}

@@ -286,13 +286,30 @@ impl Renderer {
         // effects draw through context 2 into the same frame).
         let c1 = ctx.env.ctx[0];
         let (fbp, fbw, fpsm) = (c1.frame.fbp(), c1.frame.fbw(), c1.frame.psm());
-        let key = self.ensure_target(enc, b, fbp, fbw, fpsm, c1.scissor.y1() + 1, mem);
-        let (tw, th) = {
-            let t = &self.targets[&key];
-            (t.width, t.height)
-        };
         let zpsm = c1.zbuf.psm();
-        let zkey = self.ensure_depth(enc, b, c1.zbuf.zbp(), zpsm, tw, th);
+        // The PC frame: on the picture (`pc_frame`); the displayed buffer
+        // an effect reads is the picture shown.
+        let mut swapped = None;
+        let (key, zkey, tw, th) = match self.pc_prep(enc, b, crate::tkey(fbp, fbw)) {
+            Some((k, z, w, h, _)) => {
+                if std::env::var("SOR_PC_SKIP_POST").is_ok_and(|v| v.split(',').any(|x| x.trim().parse() == Ok(id))) {
+                    return;
+                }
+                if id == 6 {
+                    swapped = self.pc_display_swap(None);
+                }
+                (k, z, w, h)
+            }
+            None => {
+                let key = self.ensure_target(enc, b, fbp, fbw, fpsm, c1.scissor.y1() + 1, mem);
+                let (tw, th) = {
+                    let t = &self.targets[&key];
+                    (t.width, t.height)
+                };
+                let zkey = self.ensure_depth(enc, b, c1.zbuf.zbp(), zpsm, tw, th);
+                (key, zkey, tw, th)
+            }
+        };
         // Everything drawn so far must be in the frame first.
         self.flush(enc, b);
         self.rhi_flush(enc);
@@ -339,6 +356,7 @@ impl Renderer {
                 t.unclamped = true;
             }
         }
+        self.pc_display_swap(swapped);
         let i = (id as usize).min(23);
         if drawn {
             self.post_native.drawn[i] += 1;

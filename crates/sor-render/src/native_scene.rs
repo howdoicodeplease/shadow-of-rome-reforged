@@ -367,6 +367,20 @@ impl Renderer {
     /// mark; GS draws recorded so far are flushed first.
     fn scene_prep(&mut self, enc: &mut gpu::CommandEncoder, b: &mut Batch, ctx: &NativeCtx, mem: &LocalMemory) -> Prep {
         let (fbp, fbw, fpsm) = (ctx.frame.fbp(), ctx.frame.fbw(), ctx.frame.psm());
+        let st = self.settings;
+        let squeeze = if st.widescreen {
+            let a = st.aspect;
+            if a.is_finite() && a > 0.0 { ((4.0 / 3.0) / a).clamp(0.375, 1.0) } else { 0.75 }
+        } else {
+            1.0
+        };
+        let fov = st.fov.max(0.1);
+        // The PC frame: into the picture of its own (`pc_frame`).
+        if let Some((key, zkey, tw, th, shift)) = self.pc_prep(enc, b, crate::tkey(fbp, fbw)) {
+            self.scene_backend();
+            let offset = [ctx.offset[0] + shift[0], ctx.offset[1] + shift[1]];
+            return Prep { key, zkey, tw, th, zmsk: ctx.zbuf.zmsk(), zpsm: ctx.zbuf.psm(), kx: squeeze / fov, ky: 1.0 / fov, offset };
+        }
         let key = self.ensure_target(enc, b, fbp, fbw, fpsm, ctx.scissor.y1() + 1, mem);
         if self.ui.layers.contains_key(&key) {
             // The buffer is being redrawn: its old HUD layer is gone (as for

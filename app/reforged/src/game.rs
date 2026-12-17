@@ -479,6 +479,7 @@ impl Game {
         renderer.set_upscale_quality(self.display.upscaling);
         renderer.set_sharpening(self.display.sharpening as f32 / 100.0);
         renderer.set_hud_native(hud_native);
+        renderer.set_pc_frame(self.display.pc_frame);
         renderer.set_ray_tracing_style(self.display.rt_full);
         renderer.set_path_tracing(self.display.path_tracing, self.display.ray_reconstruction);
         renderer.set_tone_mapping(self.display.tone_mapping, self.display.auto_exposure);
@@ -1282,7 +1283,11 @@ impl Game {
         if fx.hud {
             if let Some(gpu) = self.gpu.as_mut() {
                 let on = self.display.hud_native;
-                gpu.set(move |r| r.set_hud_native(on));
+                let pc = self.display.pc_frame;
+                gpu.set(move |r| {
+                    r.set_hud_native(on);
+                    r.set_pc_frame(pc);
+                });
             }
         }
         if fx.pads {

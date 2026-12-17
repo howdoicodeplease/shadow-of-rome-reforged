@@ -149,6 +149,7 @@ impl FramePool {
 impl Renderer {
     /// Draws a frame clear or display copy into the frame at the mark.
     pub(crate) fn draw_frame_op(&mut self, enc: &mut gpu::CommandEncoder, b: &mut Batch, op: &FrameOp, ctx: &NativeCtx, mem: &LocalMemory) {
+        self.pc_frame_op(enc, b, op, ctx);
         let (fbp, fbw, fpsm) = (ctx.frame.fbp(), ctx.frame.fbw(), ctx.frame.psm());
         let Some(mask) = write_mask(op.fbmsk, fpsm) else {
             self.frame_native.skipped += 1;

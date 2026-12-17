@@ -55,6 +55,7 @@ mod volume;
 pub use volume::VOLUME_LEVELS;
 pub use taa::{dlss_built, AntiAliasing, UpscaleQuality};
 mod replay;
+mod pc_frame;
 pub mod post;
 
 pub use thread::RenderThread;
@@ -810,6 +811,11 @@ pub struct Renderer {
     frame_native: native_frame::FramePool,
     /// Frames between ticks (see `replay`).
     replay: replay::ReplayState,
+    /// The PC frame (`pc_frame`).
+    pc: pc_frame::PcFrame,
+    /// While presenting the PC picture: the shown buffer's key and the
+    /// display copy's source/destination scale.
+    pc_present_k: Option<(u32, [f32; 2])>,
     /// Anti-aliasing (TAA / DLSS; see `taa`).
     taa: taa::Taa,
 }
@@ -1087,6 +1093,8 @@ impl Renderer {
             post_native: Default::default(),
             frame_native: Default::default(),
             replay: Default::default(),
+            pc: Default::default(),
+            pc_present_k: None,
             taa: taa::Taa::new(),
             native: std::collections::BTreeMap::new(),
             movie_acc: HashMap::new(),
@@ -1278,13 +1286,13 @@ impl Renderer {
             let t = self
                 .targets
                 .iter()
-                .filter(|(k, t)| Some(**k) != keep_target && t.last_used + 2 <= frame)
+                .filter(|(k, t)| Some(**k) != keep_target && **k < pc_frame::PC_KEY && t.last_used + 2 <= frame)
                 .min_by_key(|(_, t)| t.last_used)
                 .map(|(k, t)| (*k, t.last_used));
             let d = self
                 .depths
                 .iter()
-                .filter(|(k, d)| Some(**k) != keep_depth && d.last_used + 2 <= frame)
+                .filter(|(k, d)| Some(**k) != keep_depth && **k != pc_frame::PC_ZKEY && d.last_used + 2 <= frame)
                 .min_by_key(|(_, d)| d.last_used)
                 .map(|(k, d)| (*k, d.last_used));
             let freed = match (t, d) {
@@ -1554,7 +1562,49 @@ impl Renderer {
         let mut last: Option<(usize, std::time::Instant)> = None;
         // Ray tracing runs after each frame's last native 3D item.
         let rt_points = self.rt_points(cmds);
+        if self.replay.alpha.is_none() {
+            self.pc_begin(cmds, &hud, &rt_points, &plan);
+        }
+        let census = std::env::var_os("SOR_FRAME_CENSUS").is_some();
+        let mut cen: std::collections::BTreeMap<String, u32> = Default::default();
+        let mut cen_work = self.work;
         for (i, c) in cmds.iter().enumerate() {
+            if census {
+                let k = match c {
+                    Command::Draw(d) => {
+                        let st = &d.state;
+                        format!("draw fbp={:#x} fbw={} psm={} tex={} ui={} fx={:?}", st.frame.fbp(), st.frame.fbw(), st.frame.psm(), st.tme as u8, hud.get(i).copied().unwrap_or(false) as u8, effects::classify(d))
+                    }
+                    Command::Native { frame, anchor, ctx } => {
+                        let it = self.native.get(frame).and_then(|f| f.entries.get(*anchor as usize)).map(|e| &e.item);
+                        let n = match it {
+                            Some(sor_native::Item::Models(_)) => "models",
+                            Some(sor_native::Item::Model(_)) => "model",
+                            Some(sor_native::Item::Stage(_)) => "stage",
+                            Some(sor_native::Item::Sprites(_)) => "sprites",
+                            Some(sor_native::Item::Movie(_)) => "movie",
+                            Some(sor_native::Item::Post(_)) => "post",
+                            Some(sor_native::Item::Water(_)) => "water",
+                            Some(sor_native::Item::Ui(_)) => "ui",
+                            Some(sor_native::Item::Fx(_)) => "fx",
+                            Some(sor_native::Item::Shadows(_)) => "shadows",
+                            Some(sor_native::Item::Frame(_)) => "frame",
+                            None => "missing",
+                        };
+                        format!("native {n} fbp={:#x} fbw={}", ctx.frame.fbp(), ctx.frame.fbw())
+                    }
+                    Command::MemWrite { rect, pixels } => format!("memwrite bp={:#x} px={}", rect.bp, pixels.is_some() as u8),
+                    Command::MemRead(_) => "memread".into(),
+                    Command::VSync { .. } => {
+                        let w = self.work;
+                        eprintln!("census frame {}: passes {} copies {} cmds {}", self.frame, w[0] - cen_work[0], w[1] - cen_work[1], cen.values().sum::<u32>());
+                        cen_work = w;
+                        for (k, n) in std::mem::take(&mut cen) { eprintln!("census   {n:5} {k}"); }
+                        String::new()
+                    }
+                };
+                if !k.is_empty() { *cen.entry(k).or_default() += 1; }
+            }
             if profiling {
                 if let Some((k, t)) = last {
                     self.prof[k] += t.elapsed();
@@ -1587,6 +1637,17 @@ impl Renderer {
             match c {
                 Command::Draw(d) if self.replay.skip.is_some() && self.replay_skips(d) => continue,
                 Command::Draw(d) => {
+                    // The display copy (`pc_frame`): a stretching one reads
+                    // the PC picture in place of the back buffer.
+                    let pc_copy = if self.pc.layout.is_some() && self.pc.layout == Self::pc_gs_copy_layout(d) {
+                        self.pc_on_copy();
+                        match (self.pc.layout, self.pc.shown) {
+                            (Some(l), Some(s)) if l.stretch != [1.0, 1.0] && self.replay.alpha.is_none() && self.pc_copy_swap(s) => Some(s),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
                     if !self.lowres.is_empty() {
                         self.fb_copy = None;
                         self.refilter_lowres(&mut b, mem);
@@ -1638,6 +1699,11 @@ impl Renderer {
                         self.draw(&mut enc, &mut b, dbg.replace.as_ref().unwrap_or(d), mem);
                     }
                     self.art_now = None;
+                    if let Some(slot) = pc_copy {
+                        self.flush(&mut enc, &mut b);
+                        self.pc_copy_swap(slot);
+                        self.pc.copied = true;
+                    }
                     self.ui.route = false;
                     self.vertex_shift = None;
                     for x in &dbg.after {
@@ -1830,6 +1896,9 @@ impl Renderer {
                 c[1]
             );
             eprintln!("{}", prof::take(60.0));
+            if self.pc_frame() {
+                eprintln!("{}", self.pc_stats());
+            }
             if self.ui.on {
                 eprintln!("ui layer: {} draws, {} folds", self.ui.drawn, self.ui.folds);
             }
@@ -2172,6 +2241,16 @@ impl Renderer {
             lines,
             mem,
         );
+        // The PC frame: draws into the back buffer go to the picture
+        // (`pc_frame`; only ticks where that is exact get here).
+        let pc_depth = match self.pc_target_for(fbp) {
+            Some(slot) if self.clamping == 0 && !self.converting && !self.ui.route => {
+                self.flush(enc, b);
+                Some(self.pc_ensure(slot))
+            }
+            _ => None,
+        };
+        let fbp = pc_depth.map_or(fbp, |p| p.0);
         // The GS keeps one memory; we keep each buffer as pixels of the
         // width it was last drawn with. When the game switches a buffer
         // between 16- and 32-bit formats, convert it first so the stored bits
@@ -2611,7 +2690,10 @@ impl Renderer {
         };
         let use_depth = !zmsk || ztst >= 2 || ztst == 0;
         let zbp = if use_depth {
-            Some(self.ensure_depth(enc, b, st.zbuf.zbp(), st.zbuf.psm(), tw, th))
+            Some(match pc_depth {
+                Some((_, z)) => z,
+                None => self.ensure_depth(enc, b, st.zbuf.zbp(), st.zbuf.psm(), tw, th),
+            })
         } else {
             None
         };
@@ -3409,7 +3491,9 @@ impl Renderer {
 
     pub fn present(&mut self, regs: &PrivRegs, mem: &LocalMemory) -> Option<gpu::Texture> {
         let t = std::time::Instant::now();
+        let swap = self.pc_present_begin(regs);
         let out = self.present_inner(regs, mem);
+        self.pc_present_end(swap);
         self.prof[7] += t.elapsed();
         out
     }
@@ -3478,14 +3562,22 @@ impl Renderer {
         } else {
             1.0
         };
+        // The PC frame's picture stands in for a buffer the game filled
+        // with a stretching copy: read it at the copy's scale.
+        let pc_k = self.pc_present_k;
         let rect = |c: &sor_gs::regs::DisplayCircuit| {
             let w = c.width as f32 * sx;
-            let r = [
+            let mut r = [
                 c.dbx as f32 * sx + w * (1.0 - crop) / 2.0,
                 c.dby as f32 * sy,
                 w * crop,
                 c.height as f32 * sy,
             ];
+            if let Some((key, k)) = pc_k {
+                if tkey(c.fbp, c.fbw) == key {
+                    r = [r[0] * k[0], r[1] * k[1], r[2] * k[0], r[3] * k[1]];
+                }
+            }
             match &movie {
                 Some((f, _)) => [r[0] + f[0] * r[2], r[1] + f[1] * r[3], f[2] * r[2], f[3] * r[3]],
                 None => r,
