@@ -142,6 +142,8 @@ mod fx;
 pub(crate) mod efx;
 #[path = "native_water.rs"]
 mod water;
+#[path = "native_foliage.rs"]
+pub(crate) mod foliage;
 
 /// The native host's state inside the renderer.
 #[derive(Default)]
@@ -192,6 +194,8 @@ pub(crate) struct NativeScene {
     /// Textures a native frame sent itself (`NativeFrame::textures`: the
     /// detailed crowd's), by id: uploaded when a draw uses them.
     pub(crate) held: HashMap<u64, std::sync::Arc<sor_native::crowd::Texture>>,
+    /// Foliage wind and grass (`foliage`).
+    foliage: foliage::Foliage,
 }
 
 /// A level texture with its height in alpha (`sor_native::parallax`).
@@ -258,6 +262,9 @@ impl Renderer {
 
     /// Level meshes a native frame sends with it (each once).
     pub(crate) fn native_stage_uploads(&mut self, uploads: &mut Vec<(MeshKey, StageMesh)>) {
+        for (k, m) in uploads.iter() {
+            self.scene.foliage.note(*k, m);
+        }
         if let Some(r) = self.scene.rhi.as_mut() {
             for (k, m) in uploads.iter() {
                 r.upload_stage_mesh(*k, m);
@@ -630,6 +637,7 @@ impl Renderer {
         let depth = sor_native::parallax::strength(self.settings.parallax);
         let mut out = StageSet { instance: set.instance, draws: Vec::with_capacity(set.draws.len()) };
         let wgpu_too = !rhi;
+        let foliage_on = foliage::enabled();
         for d in &set.draws {
             let mut d = d.clone();
             p.view(&mut d.camera);
@@ -651,6 +659,13 @@ impl Renderer {
                 let drawn = self.scene.native_texture_for(m, ctx, mem, frame, wgpu_too);
                 if let (true, Some(tex0)) = (drawn, tex0) {
                     self.rt_pack_maps(tex0, ctx, mem);
+                }
+                // Foliage: what the texture shows (worked out once).
+                if let (true, true, Some(tex0), Some(TexRef::Native(id))) = (drawn, foliage_on, tex0, m.texture) {
+                    self.scene.foliage.kind(id, || {
+                        let t = ctx.texture(tex0)?.texture.get(mem);
+                        Some((t.width, t.height, t.texels.to_vec()))
+                    });
                 }
                 if drawn && depth > 0.0 {
                     if let Some(tex0) = tex0 {
@@ -674,6 +689,10 @@ impl Renderer {
                 self.scene.backend_begin_frame(j, cut);
             }
             self.rt_collect_stage(p.key, p.zkey, &out);
+            // Foliage copies after ray tracing took the game's meshes.
+            if foliage_on {
+                self.scene.foliage_apply(&mut out, frame, wgpu_too);
+            }
             let cam = out.draws.first().map(|d| d.camera);
             self.photo_note(p.key, p.zkey, cam.as_ref(), None);
             self.scene_encode(enc, &p, Item::Stage(out));

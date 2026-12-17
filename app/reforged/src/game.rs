@@ -268,6 +268,7 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
     sor_machine::native::cloth::set_enabled(display.cloth);
     sor_machine::native::lights::set_enabled(display.dyn_lights > 0);
     sor_machine::native::crowd::set_enabled(display.crowd);
+    sor_render::set_foliage(display.foliage);
     {
         // The detailed crowd's spectators come from the installed game's
         // IMAGE0 (read once, on a thread, the first time a crowd shows).

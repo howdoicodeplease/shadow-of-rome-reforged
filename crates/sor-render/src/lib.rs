@@ -41,6 +41,12 @@ mod post_color;
 mod post_edge;
 mod post_glow;
 mod native_scene;
+
+/// Foliage wind and denser grass on or off (F1 > Display > "Foliage wind
+/// and grass"; any thread; env `SOR_FOLIAGE` wins).
+pub fn set_foliage(on: bool) {
+    native_scene::foliage::set_enabled(on);
+}
 mod native_rt;
 pub use native_rt::{RT_LEVELS, RT_STYLES};
 pub use native_rt::{dynamic_lights_mode, DYN_LIGHTS};
