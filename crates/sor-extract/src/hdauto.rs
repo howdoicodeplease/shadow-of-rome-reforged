@@ -82,21 +82,13 @@ fn normalize(a: [f32; 3]) -> [f32; 3] {
     }
 }
 
-/// Triangles of a group mesh as the native backends draw it: per batch,
-/// vertex i closes (i-2, i-1, i) unless it is flagged no-kick.
+/// Triangles of a group mesh as the native backends draw it
+/// (`sor_native::reference::strip_indices`): vertex i closes (i-2, i-1, i)
+/// unless it is flagged no-kick. The strip runs on across batches (VU1
+/// keeps the last two vertices), so a batch's first vertices can close
+/// triangles with the previous batch's last ones.
 pub fn triangles(m: &ModelMesh) -> Vec<[usize; 3]> {
-    let mut out = Vec::new();
-    let mut start = 0usize;
-    for &n in &m.batches {
-        let n = n as usize;
-        for i in start + 2..start + n {
-            if m.vertices[i].h & NO_KICK == 0 {
-                out.push([i - 2, i - 1, i]);
-            }
-        }
-        start += n;
-    }
-    out
+    (2..m.vertices.len()).filter(|&i| m.vertices[i].h & NO_KICK == 0).map(|i| [i - 2, i - 1, i]).collect()
 }
 
 /// A corner's skin as the game encodes it, for comparing corners.
@@ -333,6 +325,10 @@ mod tests {
     #[test]
     fn strips_decode_like_the_backends() {
         assert_eq!(triangles(&mesh()), vec![[0, 1, 2], [1, 2, 3]]);
+        // The strip carries on into the next batch.
+        let mut m = mesh();
+        m.batches = vec![2, 2];
+        assert_eq!(triangles(&m), vec![[0, 1, 2], [1, 2, 3]]);
     }
 
     #[test]
