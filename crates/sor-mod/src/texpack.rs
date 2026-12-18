@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Sender};
-use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU8, Ordering::Relaxed};
 use std::sync::Arc;
 
 use sor_gs::tex::{MaterialMap, Replacement, Texture, TextureReplacer};
@@ -41,6 +41,23 @@ pub fn set_of_mod(id: &str) -> Option<u8> {
         _ => None,
     }
 }
+
+/// Character looks turned on now (bits): a look mod's textures and
+/// detailed meshes are drawn only while its bit is set (F1 > Display).
+pub static LOOKS: AtomicU32 = AtomicU32::new(0);
+/// Female Octavianus (mod `octavianus-female`).
+pub const LOOK_OCTAVIANUS_FEMALE: u32 = 1;
+
+/// The look a mod belongs to, by mod id (see [`LOOKS`]).
+pub fn look_of_mod(id: &str) -> Option<u32> {
+    match id {
+        "octavianus-female" => Some(LOOK_OCTAVIANUS_FEMALE),
+        _ => None,
+    }
+}
+
+/// Cache-id salt of a look's colours, by look bit index.
+const LOOK_SALT: u64 = 0x6c6f_6f6b_5f74_6578; // "look_tex"
 
 /// A colour file (not a material map or a detailed mesh), as [`scan`] lists.
 pub fn is_colour(p: &Path) -> bool {
@@ -222,6 +239,12 @@ pub struct TexturePacks {
     sets: HashMap<u64, [Option<PathBuf>; 2]>,
     /// [`COLOUR_SET`] when `loaded` was filled.
     set_now: u8,
+    /// Look mods' colour files by id, with their look bit ([`LOOKS`]).
+    look_colours: HashMap<u64, Vec<(PathBuf, u32)>>,
+    /// Look mods' detailed meshes by the original mesh's hash.
+    look_meshes: HashMap<u64, Vec<(PathBuf, u32)>>,
+    /// [`LOOKS`] when `loaded` was filled.
+    looks_now: u32,
 }
 
 struct Dumper {
@@ -278,7 +301,32 @@ impl TexturePacks {
             dump,
             sets: HashMap::new(),
             set_now: COLOUR_SET.load(Relaxed),
+            look_colours: HashMap::new(),
+            look_meshes: HashMap::new(),
+            looks_now: LOOKS.load(Relaxed),
         }
+    }
+
+    /// Adds the look mods' colours and meshes (`(key, path, look bit)`, as
+    /// [`scan`] lists them; see [`look_of_mod`]). Maps-only files of a look
+    /// mod are not supported (left out).
+    pub fn with_looks(mut self, files: Vec<(u64, PathBuf, u32)>) -> TexturePacks {
+        for (key, p, look) in files {
+            let named = p.file_name().and_then(|n| id_of(&n.to_string_lossy()));
+            if is_mesh(&p) {
+                if let Some(id) = named {
+                    self.look_meshes.entry(id).or_default().push((p, look));
+                }
+            } else if map_kind(&p).is_none() {
+                self.look_colours.entry(key).or_default().push((p, look));
+            }
+        }
+        self
+    }
+
+    /// The look file turned on now among `v` (the last one listed wins).
+    fn look_pick(v: Option<&Vec<(PathBuf, u32)>>, looks: u32) -> Option<&PathBuf> {
+        v?.iter().rev().find(|(_, l)| looks & l != 0).map(|(p, _)| p)
     }
 
     /// Adds the upscaled sets' colour files (`(id, path, set)`, see
@@ -292,8 +340,12 @@ impl TexturePacks {
         self
     }
 
-    /// The colour file for `id` and its set (0 = another mod's), if any.
+    /// The colour file for `id` and its set (0 = another mod's, 3 = a
+    /// look's), if any.
     fn colour_for(&self, id: u64) -> Option<(&PathBuf, usize)> {
+        if let Some(p) = Self::look_pick(self.look_colours.get(&id), self.looks_now) {
+            return Some((p, 3));
+        }
         if let Some(p) = self.files.get(&id) {
             return Some((p, 0));
         }
@@ -306,7 +358,13 @@ impl TexturePacks {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.files.is_empty() && self.maps.is_empty() && self.meshes.is_empty() && self.sets.is_empty() && self.dump.is_none()
+        self.files.is_empty()
+            && self.maps.is_empty()
+            && self.meshes.is_empty()
+            && self.sets.is_empty()
+            && self.look_colours.is_empty()
+            && self.look_meshes.is_empty()
+            && self.dump.is_none()
     }
 }
 
@@ -364,7 +422,22 @@ impl TextureReplacer for TexturePacks {
     }
 
     fn has_hd_meshes(&self) -> bool {
-        !self.meshes.is_empty()
+        !self.meshes.is_empty() || !self.look_meshes.is_empty()
+    }
+
+    fn look_mesh(&mut self, hash: u64, looks: u32) -> Option<Vec<u8>> {
+        let p = Self::look_pick(self.look_meshes.get(&hash), looks)?;
+        match std::fs::read(p) {
+            Ok(b) => Some(b),
+            Err(e) => {
+                eprintln!("mods: {}: {e}", p.display());
+                None
+            }
+        }
+    }
+
+    fn has_look_mesh(&self, hash: u64) -> bool {
+        self.look_meshes.contains_key(&hash)
     }
 
     fn replace(&mut self, t: &Texture) -> Option<Arc<Replacement>> {
@@ -374,8 +447,10 @@ impl TextureReplacer for TexturePacks {
             }
         }
         let set = COLOUR_SET.load(Relaxed);
-        if set != self.set_now {
+        let looks = LOOKS.load(Relaxed);
+        if set != self.set_now || looks != self.looks_now {
             self.set_now = set;
+            self.looks_now = looks;
             self.loaded.clear();
         }
         if let Some(r) = self.loaded.get(&t.id) {
@@ -388,7 +463,7 @@ impl TextureReplacer for TexturePacks {
                     let mut maps = material_maps(path);
                     overlay_maps(&mut maps, extra);
                     Some(Arc::new(Replacement {
-                        id: t.id ^ SET_SALT[set], // "mod_tex!", "enh_tex!", "rem_tex!"
+                        id: t.id ^ if set == 3 { LOOK_SALT } else { SET_SALT[set] }, // "mod_tex!", "enh_tex!", "rem_tex!", "look_tex"
                         width: w,
                         height: h,
                         texels,
@@ -474,6 +549,44 @@ mod tests {
     /// the later mod's): an upscale pack's colour and a later maps-only
     /// pack's maps of the same texture all reach the renderer, and so do a
     /// mod's detailed meshes.
+    /// A look mod's colour and mesh are drawn only while its look is on;
+    /// switching gives a fresh cache id (no stale GPU copy).
+    #[test]
+    fn look_mods_follow_the_switch() {
+        let dir = std::env::temp_dir().join(format!("sor-mod-look-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (base, look) = (dir.join("base").join("textures"), dir.join("octavianus-female").join("textures"));
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::create_dir_all(&look).unwrap();
+        std::fs::create_dir_all(dir.join("base").join("hd-meshes")).unwrap();
+        std::fs::create_dir_all(dir.join("octavianus-female").join("hd-meshes")).unwrap();
+        encode_png(&base.join("0000000000000abc.png"), 1, 1, &[0x8000_0001]).unwrap();
+        encode_png(&look.join("0000000000000abc.png"), 1, 1, &[0x8000_0002]).unwrap();
+        std::fs::write(dir.join("base").join("hd-meshes").join("00000000deadbeef.mesh"), b"remade").unwrap();
+        std::fs::write(dir.join("octavianus-female").join("hd-meshes").join("00000000deadbeef.mesh"), b"female").unwrap();
+        let (mut b, mut l) = (Vec::new(), Vec::new());
+        scan(&base, &mut b);
+        scan(&look, &mut l);
+        assert_eq!(look_of_mod("octavianus-female"), Some(LOOK_OCTAVIANUS_FEMALE));
+        let looks: Vec<(u64, PathBuf, u32)> = l.into_iter().map(|(k, p)| (k, p, LOOK_OCTAVIANUS_FEMALE)).collect();
+        let mut packs = TexturePacks::new(b, None).with_looks(looks);
+        let tex = Texture { id: 0xabc, width: 1, height: 1, texels: vec![0x8012_3456], tex0: Tex0(0) };
+        LOOKS.store(0, Relaxed);
+        let off = packs.replace(&tex).unwrap();
+        assert_eq!(off.texels, vec![0x8000_0001]);
+        assert_eq!(packs.hd_mesh(0xdead_beef).as_deref(), Some(&b"remade"[..]));
+        assert!(packs.has_look_mesh(0xdead_beef));
+        assert!(packs.look_mesh(0xdead_beef, 0).is_none());
+        assert_eq!(packs.look_mesh(0xdead_beef, LOOK_OCTAVIANUS_FEMALE).as_deref(), Some(&b"female"[..]));
+        LOOKS.store(LOOK_OCTAVIANUS_FEMALE, Relaxed);
+        let on = packs.replace(&tex).unwrap();
+        assert_eq!(on.texels, vec![0x8000_0002]);
+        assert_ne!(on.id, off.id);
+        LOOKS.store(0, Relaxed);
+        assert_eq!(packs.replace(&tex).unwrap().texels, vec![0x8000_0001]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn colours_maps_and_meshes_from_different_mods() {
         let dir = std::env::temp_dir().join(format!("sor-mod-join-{}", std::process::id()));

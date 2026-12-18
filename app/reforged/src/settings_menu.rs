@@ -163,6 +163,8 @@ enum Item {
     Materials,
     /// Detailed models on / off (`Display::hd_models`).
     HdModels,
+    /// Octavianus look: male (the game's) / female (`Display::octavianus_female`).
+    OctavianusLook,
     /// Eye and teeth gloss on / off (`Display::eye_gloss`).
     EyeGloss,
     /// Skin sweat off / light / heavy (`Display::sweat`).
@@ -349,7 +351,7 @@ fn items(tab: usize) -> Vec<Item> {
     use Item::*;
     match tab {
         0 => {
-            let mut v = vec![Header("Screen"), Mode, Resolution, Aspect, HudArea, Shape2d, Fov, Cutscenes, Menus, TitleScreen, Text, HudRenderer, TextureSource, Fps, FpsGraph, FpsCap, VSync, Inbetween, Renderer3d, Meshlets, Header("Ray tracing"), RayTracing, RayTracingStyle, PathTracing, RayReconstruction, Parallax, Materials, EyeGloss, Sweat, SkinBlood, StrandHair, HdModels, Header("Anti-aliasing"), AntiAliasing, Upscaling, Sharpening, Header("Light and colour"), ToneMapping, AutoExposure, Fog, VolumetricLight, CloudShadows, Hdr, HdrBrightness, Header("World"), DrawDistance, Shadows, ShadowOverlap, Bodies, BloodPools, Footprints, Dust, WetSurfaces];
+            let mut v = vec![Header("Screen"), Mode, Resolution, Aspect, HudArea, Shape2d, Fov, Cutscenes, Menus, TitleScreen, Text, HudRenderer, TextureSource, Fps, FpsGraph, FpsCap, VSync, Inbetween, Renderer3d, Meshlets, Header("Ray tracing"), RayTracing, RayTracingStyle, PathTracing, RayReconstruction, Parallax, Materials, EyeGloss, Sweat, SkinBlood, StrandHair, HdModels, OctavianusLook, Header("Anti-aliasing"), AntiAliasing, Upscaling, Sharpening, Header("Light and colour"), ToneMapping, AutoExposure, Fog, VolumetricLight, CloudShadows, Hdr, HdrBrightness, Header("World"), DrawDistance, Shadows, ShadowOverlap, Bodies, BloodPools, Footprints, Dust, WetSurfaces];
             // Upscaled texture set, first in World (its own line, so other rows' edits merge).
             if let Some(i) = v.iter().position(|x| matches!(x, DrawDistance)) {
                 v.insert(i, Textures);
@@ -1104,6 +1106,11 @@ impl SettingsMenu {
             }
             Item::HdModels => {
                 d.hd_models = !d.hd_models;
+                fx.rt = true;
+            }
+            Item::OctavianusLook => {
+                d.octavianus_female = !d.octavianus_female;
+                d.apply_world();
                 fx.rt = true;
             }
             Item::EyeGloss => {
@@ -2735,6 +2742,7 @@ fn save(item: Item, ctx: &mut Ctx) {
         | Item::Parallax
         | Item::Materials
         | Item::HdModels
+        | Item::OctavianusLook
         | Item::EyeGloss
         | Item::Sweat
         | Item::SkinBlood
@@ -2860,6 +2868,7 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::Parallax => "Parallax surfaces".into(),
         Item::Materials => "Material shading".into(),
         Item::HdModels => "Detailed models".into(),
+        Item::OctavianusLook => "Octavianus".into(),
         Item::EyeGloss => "Eye and teeth gloss".into(),
         Item::Sweat => "Skin sweat".into(),
         Item::SkinBlood => "Blood on skin".into(),
@@ -3082,6 +3091,7 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         Item::Parallax => ["Off", "Low", "Medium", "High"][d.parallax.min(3) as usize].into(),
         Item::Materials => if d.materials { "On" } else { "Off" }.into(),
         Item::HdModels => if d.hd_models { "On" } else { "Off" }.into(),
+        Item::OctavianusLook => if d.octavianus_female { "Female" } else { "Male" }.into(),
         Item::EyeGloss => if d.eye_gloss { "On" } else { "Off" }.into(),
         Item::Sweat => ["Off", "Light", "Heavy"][d.sweat.min(2) as usize].into(),
         Item::SkinBlood => ["Off", "Light", "Heavy"][d.skin_blood.min(2) as usize].into(),
@@ -3271,6 +3281,7 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::StrandHair => "Hair gets fine strands and the two shiny highlights real hair has, running the way the hair is painted. Only the picture changes. Part of Material shading: needs it on.".into(),
         Item::SkinBlood => "Wet, dark red blood spreads over a fighter's skin as they lose life, the player and enemies alike, stronger on Heavy. Only the picture changes. Part of Material shading: needs it on.".into(),
         Item::Sweat => "A damp sheen on skin that catches the light, stronger on Heavy. Part of Material shading: needs it on.".into(),
+        Item::OctavianusLook => "Female draws Octavianus as a woman in every outfit: a remade figure and face on the same skeleton and animations, with a Roman hairstyle (mods\\octavianus-female). Male is the game's Octavianus. Only the picture changes; the story, voice and gameplay stay as they are. Native renderer only.".into(),
         Item::HdModels => "Draws the high-detail versions of characters and props that mods bring (remade models in a mod's hd-models folder, built with sor-extract --hd) in place of the game's own. Only the picture changes: the game loads, animates and plays with its original models. Native renderer only.".into(),
         Item::Footprints => "Feet press prints into sand as people walk and run, and a body that falls leaves its outline. Prints fade after about a minute and a half. Only the picture changes; the game is the same. Needs the Vulkan or Direct3D 12 renderer.".into(),
         Item::Dust => "Puffs of dust kicked up by running steps, hard landings and falls, in the colour of the ground and lit by the sun. Only the picture changes. Needs the Vulkan or Direct3D 12 renderer.".into(),

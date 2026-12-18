@@ -412,6 +412,20 @@ pub trait TextureReplacer: Send {
     fn has_hd_meshes(&self) -> bool {
         false
     }
+
+    /// A character look's mesh (a mod made for a look, such as the female
+    /// Octavianus) for this group mesh, from the looks turned on in
+    /// `looks` (bits, see `sor_mod::texpack::LOOKS`). Drawn in place of
+    /// both the game's and the detailed mesh.
+    fn look_mesh(&mut self, _hash: u64, _looks: u32) -> Option<Vec<u8>> {
+        None
+    }
+
+    /// Whether some look has a mesh for this group mesh (the renderer keeps
+    /// such meshes so a look can be switched on later).
+    fn has_look_mesh(&self, _hash: u64) -> bool {
+        false
+    }
 }
 
 /// One piece of a full-screen picture (see [`WideArt`]): a draw's texture,

@@ -82,6 +82,10 @@ pub struct Mods {
     /// `remastered-textures`), by set (see [`texpack::set_of_mod`]); which
     /// one is drawn is picked at run time ([`texpack::COLOUR_SET`]).
     set_textures: Vec<(u64, PathBuf, u8)>,
+    /// Look mods' textures and detailed meshes (see
+    /// [`texpack::look_of_mod`]), with their look bit: drawn only while
+    /// that look is on ([`texpack::LOOKS`]).
+    look_textures: Vec<(u64, PathBuf, u32)>,
     /// Edited models (`models/` of each mod), later mods winning.
     models: Vec<(sor_extract::swap::Swap, String)>,
     table_writes: Vec<(u32, Vec<u8>)>,
@@ -159,6 +163,7 @@ impl Mods {
             files: Vec::new(),
             textures: Vec::new(),
             set_textures: Vec::new(),
+            look_textures: Vec::new(),
             models: Vec::new(),
             table_writes: Vec::new(),
         };
@@ -292,6 +297,7 @@ impl Mods {
         let mut files: BTreeMap<AssetId, (PathBuf, String)> = BTreeMap::new();
         let mut tex: HashMap<u64, (PathBuf, String)> = HashMap::new();
         let mut sets: Vec<(u64, PathBuf, u8)> = Vec::new();
+        let mut looks: Vec<(u64, PathBuf, u32)> = Vec::new();
         for m in &self.mods {
             let mut mine = vfs::scan_files(&m.dir.join("files"));
             for (k, v) in &m.manifest.files {
@@ -320,6 +326,11 @@ impl Mods {
                 sets.extend(colour.into_iter().map(|(id, p)| (id, p, set)));
                 t = rest;
             }
+            if let Some(look) = texpack::look_of_mod(&m.id) {
+                // A character look: everything it brings is kept apart and
+                // drawn only while the look is on in the settings.
+                looks.extend(t.drain(..).map(|(id, p)| (id, p, look)));
+            }
             for (id, p) in t {
                 if let Some((_, other)) = tex.insert(id, (p, m.id.clone())) {
                     if other != m.id {
@@ -347,6 +358,7 @@ impl Mods {
         t.sort();
         self.textures = t;
         self.set_textures = sets;
+        self.look_textures = looks;
     }
 
     /// Mods that change gameplay (for the log, replays and snapshots).
@@ -652,7 +664,9 @@ impl Mods {
     pub fn texture_replacer(&self) -> Option<Box<dyn sor_gs::tex::TextureReplacer>> {
         let dump = (self.enabled && self.settings.flag("", "dump_textures", false))
             .then(|| self.root.join("_dump").join("textures"));
-        let packs = texpack::TexturePacks::new(self.textures.clone(), dump).with_sets(self.set_textures.clone());
+        let packs = texpack::TexturePacks::new(self.textures.clone(), dump)
+            .with_sets(self.set_textures.clone())
+            .with_looks(self.look_textures.clone());
         (!packs.is_empty()).then(|| Box::new(packs) as Box<dyn sor_gs::tex::TextureReplacer>)
     }
 

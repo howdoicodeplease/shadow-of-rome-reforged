@@ -192,9 +192,11 @@ pub(crate) struct NativeScene {
     blood: f32,
     /// Strand hair shading (`set_strand_hair`).
     hair: bool,
-    /// Meshes a mod has a detailed version of: (the game's, the detailed),
-    /// so the switch can swap them back and forth.
-    hd: HashMap<MeshKey, (std::sync::Arc<ModelMesh>, std::sync::Arc<ModelMesh>)>,
+    /// Meshes a mod has a detailed version or a look of, so the switches
+    /// can swap them back and forth.
+    hd: HashMap<MeshKey, HdEntry>,
+    /// Character looks turned on (bits, `set_looks`).
+    looks: u32,
     /// Textures a native frame sent itself (`NativeFrame::textures`: the
     /// detailed crowd's), by id: uploaded when a draw uses them.
     pub(crate) held: HashMap<u64, std::sync::Arc<sor_native::crowd::Texture>>,
@@ -976,7 +978,67 @@ impl NativeScene {
     }
 }
 
+/// A mesh with a detailed version and/or a character look's version.
+struct HdEntry {
+    game: std::sync::Arc<ModelMesh>,
+    hd: Option<std::sync::Arc<ModelMesh>>,
+    /// The look's mesh for the looks on now (None: no look applies).
+    look: Option<std::sync::Arc<ModelMesh>>,
+    /// The game mesh's content hash (`sor_native::hdmesh::hash`).
+    hash: u64,
+}
+
+impl HdEntry {
+    /// What to draw: a look first, then the detailed mesh when on.
+    fn pick(&self, hd_on: bool) -> &ModelMesh {
+        if let Some(l) = &self.look {
+            return l;
+        }
+        match &self.hd {
+            Some(h) if hd_on => h,
+            _ => &self.game,
+        }
+    }
+}
+
+fn decode_hd(bytes: Option<Vec<u8>>, h: u64) -> Option<std::sync::Arc<ModelMesh>> {
+    let bytes = bytes?;
+    match sor_native::hdmesh::decode(&bytes).filter(|m| m.vertices.len() >= 3) {
+        Some(m) => Some(std::sync::Arc::new(m)),
+        None => {
+            eprintln!("detailed models: {} is damaged", sor_native::hdmesh::file_name(h));
+            None
+        }
+    }
+}
+
 impl Renderer {
+    /// Character looks (bits of `sor_mod::texpack::LOOKS`; F1 > Display >
+    /// Octavianus): a look mod's meshes are drawn in place of the game's
+    /// and the detailed ones while its bit is on. Meshes already sent are
+    /// swapped in place.
+    pub fn set_looks(&mut self, looks: u32) {
+        if looks == self.scene.looks {
+            return;
+        }
+        self.scene.looks = looks;
+        let Some(tr) = self.texture_replacer.as_mut() else { return };
+        let hd_on = self.scene.hd_on;
+        let mut again: Vec<(MeshKey, ModelMesh)> = Vec::new();
+        for (k, e) in self.scene.hd.iter_mut() {
+            if !tr.has_look_mesh(e.hash) {
+                continue;
+            }
+            e.look = decode_hd(tr.look_mesh(e.hash, looks), e.hash);
+            again.push((*k, e.pick(hd_on).clone()));
+        }
+        again.sort_by_key(|(k, _)| *k);
+        if !again.is_empty() {
+            eprintln!("character looks: {looks:#x} ({} mesh(es))", again.len());
+        }
+        self.upload_meshes(&mut again);
+    }
+
     /// Detailed models on or off (F1 > Display > Detailed models,
     /// display.ini `detailed_models`; env `SOR_HD_MODELS=0|1` wins). Meshes
     /// already sent are swapped in place.
@@ -991,7 +1053,7 @@ impl Renderer {
         }
         self.scene.hd_on = on;
         let mut again: Vec<(MeshKey, ModelMesh)> =
-            self.scene.hd.iter().map(|(k, (game, hd))| (*k, if on { (**hd).clone() } else { (**game).clone() })).collect();
+            self.scene.hd.iter().filter(|(_, e)| e.hd.is_some() && e.look.is_none()).map(|(k, e)| (*k, e.pick(on).clone())).collect();
         again.sort_by_key(|(k, _)| *k);
         if !again.is_empty() {
             eprintln!("detailed models: {} ({} mesh(es))", if on { "on" } else { "off" }, again.len());
@@ -1013,18 +1075,20 @@ impl Renderer {
                 continue;
             }
             let h = sor_native::hdmesh::hash(m);
-            let Some(bytes) = tr.hd_mesh(h) else { continue };
-            let Some(hd) = sor_native::hdmesh::decode(&bytes).filter(|m| m.vertices.len() >= 3) else {
-                eprintln!("detailed models: {} is damaged", sor_native::hdmesh::file_name(h));
+            let has_look = tr.has_look_mesh(h);
+            let hd = decode_hd(tr.hd_mesh(h), h);
+            if hd.is_none() && !has_look {
                 continue;
-            };
-            if std::env::var_os("SOR_RENDER_STATS").is_some() {
-                eprintln!("detailed models: mesh {h:016x} ({} vertices) -> {} vertices", m.vertices.len(), hd.vertices.len());
             }
-            let hd = std::sync::Arc::new(hd);
+            let look = if has_look { decode_hd(tr.look_mesh(h, self.scene.looks), h) } else { None };
+            if std::env::var_os("SOR_RENDER_STATS").is_some() {
+                let n = |x: &Option<std::sync::Arc<ModelMesh>>| x.as_ref().map_or(0, |m| m.vertices.len());
+                eprintln!("detailed models: mesh {h:016x} ({} vertices) -> {} vertices, look {}", m.vertices.len(), n(&hd), n(&look));
+            }
             let game = std::sync::Arc::new(std::mem::take(m));
-            *m = if self.scene.hd_on { (*hd).clone() } else { (*game).clone() };
-            self.scene.hd.insert(*k, (game, hd));
+            let e = HdEntry { game, hd, look, hash: h };
+            *m = e.pick(self.scene.hd_on).clone();
+            self.scene.hd.insert(*k, e);
         }
     }
 

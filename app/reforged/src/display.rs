@@ -467,6 +467,9 @@ pub struct Display {
     /// meshes (`hd-meshes`, made by `sor-extract --hd`) drawn in place of
     /// the game's. Native renderer only; the game itself is unchanged.
     pub hd_models: bool,
+    /// Octavianus drawn as a woman (`octavianus = male|female`): the
+    /// `octavianus-female` look mod (`sor_mod::texpack::LOOKS`).
+    pub octavianus_female: bool,
     /// Eye and teeth gloss (`eye_gloss = on|off`), part of material shading.
     pub eye_gloss: bool,
     /// Skin sweat (`skin_sweat = off|light|heavy`): 0, 1, 2.
@@ -786,6 +789,7 @@ impl Display {
             blood_pools: 256,
             materials: false,
             hd_models: false,
+            octavianus_female: false,
             eye_gloss: false,
             sweat: 0,
             skin_blood: 0,
@@ -1044,6 +1048,11 @@ impl Display {
                     "off" | "no" | "false" | "0" => self.strand_hair = false,
                     v => eprintln!("display.ini: strand_hair {v} is not on or off"),
                 },
+                "octavianus" => match v.trim().to_ascii_lowercase().as_str() {
+                    "female" => self.octavianus_female = true,
+                    "male" => self.octavianus_female = false,
+                    v => eprintln!("display.ini: octavianus {v} is not male or female"),
+                },
                 "detailed_models" => match v.trim().to_ascii_lowercase().as_str() {
                     "on" | "yes" | "true" | "1" => self.hd_models = true,
                     "off" | "no" | "false" | "0" => self.hd_models = false,
@@ -1241,6 +1250,7 @@ impl Display {
             self.sky = 0;
             self.materials = false;
             self.hd_models = false;
+            self.octavianus_female = false;
             self.eye_gloss = false;
             self.sweat = 0;
             self.skin_blood = 0;
@@ -1476,6 +1486,8 @@ impl Display {
              # detailed models (native renderer): mods' high-detail meshes (hd-meshes) drawn\n\
              # in place of the game's; on or off\n\
              detailed_models = {}\n\
+             # Octavianus (native renderer): male (the game's) or female (mods\\octavianus-female)\n\
+             octavianus = {}\n\
              # eye and teeth gloss, skin sweat (parts of material shading): on/off, off/light/heavy\n\
              eye_gloss = {}\n\
              skin_sweat = {}\n\
@@ -1597,6 +1609,7 @@ impl Display {
             sor_render::SKY_MODES[self.sky.min(2) as usize],
             if self.materials { "on" } else { "off" },
             if self.hd_models { "on" } else { "off" },
+            if self.octavianus_female { "female" } else { "male" },
             if self.eye_gloss { "on" } else { "off" },
             SWEAT_LEVELS[self.sweat.min(2) as usize],
             SWEAT_LEVELS[self.skin_blood.min(2) as usize],
@@ -1979,6 +1992,7 @@ ambient_occlusion = ray-traced
             blood_pools: 256,
             materials: false,
             hd_models: false,
+            octavianus_female: false,
             eye_gloss: false,
             sweat: 0,
             skin_blood: 0,
@@ -2079,6 +2093,16 @@ impl Display {
         sor_native::items::SHADOW_MERGE.store(self.shadow_merge, Relaxed);
         sor_native::items::MESHLETS.store(self.meshlets, Relaxed);
         sor_mod::texpack::COLOUR_SET.store(self.textures.min(2), Relaxed);
+        sor_mod::texpack::LOOKS.store(self.looks(), Relaxed);
+    }
+
+    /// Character looks turned on (`sor_mod::texpack::LOOKS` bits).
+    pub fn looks(&self) -> u32 {
+        if self.octavianus_female {
+            sor_mod::texpack::LOOK_OCTAVIANUS_FEMALE
+        } else {
+            0
+        }
     }
     /// The Octavianus hook's mode from the missions row and the cutscenes
     /// switch.
