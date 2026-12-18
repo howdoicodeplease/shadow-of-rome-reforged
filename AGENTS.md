@@ -95,6 +95,7 @@ audio, PC features) is built around it without changing it. Not a remake.
 | `crates/sor-enhance` | Offline enhance steps (`Enhance.bat`) |
 | `app/reforged` | The exe: launcher window (`launcher_ui.rs`, softbuffer; jobs in `launcher.rs`), window, settings (`display.rs`, `settings_menu.rs`), pacing (`pacer.rs`, `inbetween.rs`), overlay |
 | `app/reforged` extras | F1 > Extras (`modern.rs`, `extras.ini`; game side `game_modern.rs`, a child module of `game.rs`): screen shake (`sor-machine/src/comfort.rs`), colour filters + photo mode camera/look/HUD hiding (`sor-render/src/access.rs`, `present.wgsl`), background pause/mute, Print Screen, benchmark (`benchmarks.txt`), achievements + lifetime stats (`achievements.rs`, `achievements.ini`; read-only hooks `sor-machine/src/stats.rs`); graphics presets (`gfx_preset.rs`, F1 > Display) |
+| `app/reforged` VR | OpenXR (Steam Frame / any SteamVR headset), Vulkan only: `crates/sor-vr` (session, swapchains, layers; loader `vr/openxr_loader.dll`), `sor-render/src/vr.rs` (each eye = a PC-frame replay with moved cameras; HUD -> quad panel; menus/movies/fallback ticks on a big screen), `app/reforged/src/vr.rs` (VR thread), F1 > Extras > VR headset (`extras.ini` `vr`, `vr_world_scale`, `vr_follow_tilt`), Home recentres. Test: scene-test `SOR_SCENE_REPLAY=1 SOR_PC_FRAME=1 SOR_VR_EYES=yaw,pitch,ipd,upm[,fov|game[,follow]]` (fNNNNN-vr-L/R.png); `cargo run -p sor-vr --example xr_check` on Monado (`sleep 120 \| XRT_COMPOSITOR_NULL=1 monado-service &`) |
 
 Tools (`tools/`): `scene-test` (regression suite), `ps2-census` (what still
 uses VU1/GS and which game routine sent it), `gfx-replay` (replays a
@@ -211,7 +212,7 @@ full detail are in `docs/tasks/`.
     parallax on DX12, haptics/gyro/DualSense speaker on a real controller.
     Ask the owner to try them; never open the game window yourself.
 16. **Rest of the plan:** HDR output (RGBA16F, tonemap after upscaler,
-    HDR10/scRGB), co-op, VR via OpenXR (`sor-xr`, UI layer as quad layer),
+    HDR10/scRGB), co-op, VR follow-ups (motion controllers + parry, real first-person body view, DX12 OpenXR, screen-space effects in the eyes),
     finishing the function-by-function port (`PORT_STATUS.md`).
 17. **Extras still to build** (F1 > Extras, rows hidden in `modern.rs` `PENDING`):
     HUD size (scale native HUD pieces around their corners). Photo mode moves
