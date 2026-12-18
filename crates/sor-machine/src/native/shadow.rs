@@ -534,7 +534,6 @@ fn work_casters(
         if !shadow_part && !caster {
             continue;
         }
-        let nuki = g.read_u32(tbl + TBL_ATTR) & 2 != 0;
         // Shadow-only parts (not drawn this frame): the pass `call`s
         // their chains, which nothing else draws, so they are claimed
         // with it (and their textures reach the renderer).
@@ -552,9 +551,10 @@ fn work_casters(
         if !caster {
             continue;
         }
+        let nuki = g.read_u32(tbl + TBL_ATTR) & 2 != 0;
         let env = part_env(g, part);
-        let groups = g.read_u8(part + 1) as u32;
         let env_tbl = g.read_u32(part + 0xc);
+        let groups = g.read_u8(part + 1) as u32;
         let group_tbl = g.read_u32(part + 0x14);
         let me0 = g.read_u32(part + 0xe0);
         for gi in 0..groups {
@@ -565,8 +565,13 @@ fn work_casters(
             let genv = if env_tbl != 0 { g.read_u32(env_tbl + gi * 4) } else { 0 };
             let tex0 = if genv != 0 { g.read_u64(genv + 0x10) } else { 0 };
             let tme = (env.prim >> 4) & 1 != 0;
+            // Detailed casts solid: the shown parts' cut-out test (on the
+            // texture, unlit here) threw whole parts away (the player's
+            // tunic and limbs), leaving the shadow in pieces. The game's
+            // own shadow-only parts keep its cut-out.
+            let cut = nuki && !detailed;
             let material = Material {
-                texture: (nuki && tme && genv != 0).then_some(TexRef::Gs { tex0, texa: 0 }),
+                texture: (cut && tme && genv != 0).then_some(TexRef::Gs { tex0, texa: 0 }),
                 filter: Filter::Nearest,
                 tfx: match (tex0 >> 35) & 3 {
                     0 => TexFunc::Modulate,
@@ -578,7 +583,7 @@ fn work_casters(
                 blend: Blend::Opaque,
                 depth_test: if attr & 1 != 0 { DepthTest::GreaterEqual } else { DepthTest::Always },
                 depth_write: false,
-                alpha_ref: nuki.then_some(0x20),
+                alpha_ref: cut.then_some(0x20),
                 fog: None,
                 repeat: true,
                 alpha_fail: false,
@@ -641,12 +646,12 @@ fn panel_as_planar(g: &mut dyn Guest, seen: &Seen, this: u32, packet: Range<u32>
         let before = casters.len();
         // attr bit 0: depth test; bit 1 clear: falls on everything.
         let m = g_model(g, work);
-        // The model's shadow-only parts when it has them (they stand for
-        // the whole figure); else its shown parts and its attached models'.
-        work_casters(g, work, wb, &scene_wc, &scene_ws, false, Some((1, PANEL_LIFT)), None, &[], &mut Out { casters: &mut casters, meshes: &mut meshes, claims: &mut unused });
+        // The shown parts of the model and its attached models; the
+        // shadow-only parts when that gives nothing.
+        let extra = attached(g, seen, m, true);
+        work_casters(g, work, wb, &scene_wc, &scene_ws, true, Some((1, PANEL_LIFT)), None, &extra, &mut Out { casters: &mut casters, meshes: &mut meshes, claims: &mut unused });
         if casters.len() == before {
-            let extra = attached(g, seen, m, true);
-            work_casters(g, work, wb, &scene_wc, &scene_ws, true, Some((1, PANEL_LIFT)), None, &extra, &mut Out { casters: &mut casters, meshes: &mut meshes, claims: &mut unused });
+            work_casters(g, work, wb, &scene_wc, &scene_ws, false, Some((1, PANEL_LIFT)), None, &[], &mut Out { casters: &mut casters, meshes: &mut meshes, claims: &mut unused });
         }
         if casters.len() > before {
             darkness = darkness.max(g.read_u8(work + W_PANEL_ALPHA).min(128));
@@ -736,11 +741,9 @@ pub(super) fn shadowmap(g: &mut dyn Guest, int: &[u64], seen: &Seen) -> Option<B
     let mut casters = Vec::new();
     let mut meshes = Vec::new();
     let mut unused = Vec::new();
-    // The shadow-only parts, as the game's own type 3 casts: they stand
-    // for the whole figure. The model's shown parts do not (the player's
-    // shows only head and feet; the body is drawn elsewhere), so Detailed
-    // casts the same here. Type 4 maps cast the shown parts.
-    let detailed = ty == 4;
+    // Sharp: the shadow-only parts, as the game's own type 3 casts.
+    // Detailed (and type 4): the parts the model shows.
+    let detailed = quality >= 2 || ty == 4;
     let extra = attached(g, seen, model, detailed);
     work_casters(
         g,
