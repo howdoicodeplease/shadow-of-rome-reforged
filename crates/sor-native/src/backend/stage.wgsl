@@ -241,7 +241,8 @@ fn vs(@builtin(vertex_index) vi: u32) -> VOut {
         recs[c].uv = vec2(f32(v.uv & 0xffffu), f32(v.uv >> 16u)) / 4096.0;
         flags[c] = clip_flags(recs[c].k);
     }
-    let parity = (verts[last].rgbf & 0x1000000u) != 0u;
+    // flags.x bit 5: the mirrored sense (stage[11]/[12], water reflection).
+    let parity = ((verts[last].rgbf & 0x1000000u) != 0u) != ((P.flags.x & 32u) != 0u);
     let cull = (P.flags.x & 1u) != 0u;
     let any_out = (flags[0] | flags[1] | flags[2]) != 0u;
     let wide = band_on && (band_out(recs[0].s) || band_out(recs[1].s) || band_out(recs[2].s));

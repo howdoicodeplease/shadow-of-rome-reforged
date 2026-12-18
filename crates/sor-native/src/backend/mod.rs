@@ -1020,7 +1020,7 @@ impl Backend {
                     d.camera.fog_scale,
                 ],
                 flags: [
-                    stage_back_face(d.program) as u32 | (stage_lit(d.program) as u32) << 1 | (d.clip as u32) << 2 | crate::items::stage_light_tag_bit() | (band_clip(t.gs_size) as u32) << 4,
+                    stage_back_face(d.program) as u32 | (stage_lit(d.program) as u32) << 1 | (d.clip as u32) << 2 | crate::items::stage_light_tag_bit() | (band_clip(t.gs_size) as u32) << 4 | (crate::reference::stage_mirror(d.program) as u32) << 5,
                     textured as u32,
                     m.tfx as u32,
                     m.tcc as u32,

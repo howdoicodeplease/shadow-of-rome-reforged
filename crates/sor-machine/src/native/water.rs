@@ -18,10 +18,11 @@
 //!
 //! Each path's item claims that path's mesh chain (`mpTag_draw[wb][path]`,
 //! built once by `make_draw_tag`, walked to its `ret` tag): only the
-//! water's own triangles leave the GS path. The frame copy and the
-//! mirrored stage that types 1, 2 and 4 draw first stay on the GS path,
-//! and the native item samples what they drew. Type 7 (wireframe) is not
-//! taken.
+//! water's own triangles leave the GS path. The frame copy types 1 and 2
+//! draw first (`frame_copy`, an inner `Item::Frame` copy) and the mirrored
+//! stage of type 4 (`stage::take_mirrors`: its buffer clear and the
+//! reflected level) are native items too, made by the same call; the
+//! water item samples what they drew. Type 7 (wireframe) is not taken.
 
 use std::cell::RefCell;
 use std::ops::Range;
@@ -37,6 +38,94 @@ thread_local! {
     /// Items one call made beyond the first (one per path), collected by
     /// `Capture::end_built`.
     static MORE: RefCell<Vec<Built>> = const { RefCell::new(Vec::new()) };
+}
+
+thread_local! {
+    /// Where each `frame_to_stencil_tag` call of the running surface draw
+    /// started writing (the packet's `pCurrent`).
+    static FRAME_COPIES: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+}
+
+/// `frame_to_stencil_tag(this, p)` is about to run: notes `p->pCurrent`.
+pub(super) fn note_frame_copy(g: &mut dyn Guest, int: &[u64]) {
+    let Some(&p) = int.get(1) else { return };
+    let cur = g.read_u32(p as u32);
+    FRAME_COPIES.with(|f| {
+        let mut f = f.borrow_mut();
+        if f.len() < 16 {
+            f.push(cur);
+        }
+    });
+}
+
+/// `SOR_NATIVE_WATER_COPY=0`: `frame_to_stencil_tag`'s copy stays on the
+/// GS path.
+fn frame_copy_native() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOR_NATIVE_WATER_COPY").map_or(true, |v| v != "0"))
+}
+
+/// `classWATER_SURFACE::frame_to_stencil_tag` (0x3062d0), which types 1
+/// and 2 run before their surface: in the `cnt` chunk that holds its
+/// packet (from `cur`, the packet's `pCurrent` when it started), A+D lists
+/// that set TEST_1 (alpha test NEVER, fail = RGB only: colour written,
+/// alpha and Z kept), TEXA, CLAMP_1, XYOFFSET_1, FRAME_1 (the 512-wide
+/// buffer at page 0x78), TEX0_1 (frame 0), then 16 scissor strips of one
+/// 512x224 sprite whose UV are its pixels + 0.5 (a 1:1 copy), then put
+/// SCISSOR_1, TEST_1 and FRAME_1 back. One native copy of the strips'
+/// union that keeps the alpha bits, with every register write kept.
+fn frame_copy(g: &mut dyn Guest, cur: u32) -> Option<Built> {
+    let base = cur & !15;
+    let at = (0..8u32).map(|k| base.wrapping_sub(k * 16)).find(|&a| {
+        let lo = g.read_u64(a);
+        (lo >> 28) & 7 == 1 && a.wrapping_add(16 + (lo & 0xffff) as u32 * 16) > cur
+    })?;
+    let c = super::frame::ad_chunk(g, at)?;
+    let s0 = *c.sprites.first()?;
+    for s in &c.sprites {
+        let same = s.prim == s0.prim && s.rgbaq == s0.rgbaq && s.tex0 == s0.tex0 && s.test == s0.test && s.frame == s0.frame && s.xyoffset == s0.xyoffset && s.xyz == s0.xyz && s.uv == s0.uv;
+        if !same {
+            return None;
+        }
+    }
+    // A textured sprite with UV (context 1), no fog / blend / AA, colour
+    // 0x80 modulate.
+    if s0.prim & 0x110 != 0x110 || s0.prim & 0x2e0 != 0 || s0.rgbaq & 0xff_ffff != 0x80_8080 || s0.tex0 >> 35 & 3 != 0 {
+        return None;
+    }
+    // Alpha test NEVER with fail RGB only: alpha and depth stay.
+    if s0.test & 0xf != 1 || s0.test >> 12 & 3 != 3 {
+        return None;
+    }
+    let (ox, oy) = ((s0.xyoffset & 0xffff) as i64, (s0.xyoffset >> 32 & 0xffff) as i64);
+    let up = |d: i64| -> i64 { (d + 15).div_euclid(16) };
+    let (fx0, fy0) = (up((s0.xyz[0] & 0xffff) as i64 - ox), up((s0.xyz[0] >> 16 & 0xffff) as i64 - oy));
+    let (fx1, fy1) = (up((s0.xyz[1] & 0xffff) as i64 - ox), up((s0.xyz[1] >> 16 & 0xffff) as i64 - oy));
+    let (u0, v0) = ((s0.uv[0] & 0x3fff) as i64, (s0.uv[0] >> 16 & 0x3fff) as i64);
+    let (u1, v1) = ((s0.uv[1] & 0x3fff) as i64, (s0.uv[1] >> 16 & 0x3fff) as i64);
+    let near = |d: i64, n: i64| d == n || d == n + 1;
+    if !(near(u1 - u0, (fx1 - fx0) * 16) && near(v1 - v0, (fy1 - fy0) * 16) && u0 & 15 == 8 && v0 & 15 == 8) || fx0 < 0 || fy0 < 0 {
+        return None;
+    }
+    let rect = super::frame::strips_union(c.sprites.iter().filter_map(|s| s.rect()))?;
+    let tbp0 = (s0.tex0 & 0x3fff) as u32;
+    let tpsm = (s0.tex0 >> 20 & 0x3f) as u8;
+    if tbp0 % 32 != 0 || !matches!(tpsm, 0x00 | 0x01) {
+        return None;
+    }
+    let src = [((u0 >> 4) + (rect[0] as i64 - fx0)) as u32, ((v0 >> 4) + (rect[1] as i64 - fy0)) as u32];
+    let item = Item::Frame(FrameOp {
+        kind: FrameOpKind::Copy { fbp: tbp0 / 32, fbw: (s0.tex0 >> 14 & 0x3f) as u32, psm: tpsm, src, stretch: None },
+        rect,
+        fbmsk: (s0.frame >> 32) as u32 | 0xff00_0000,
+        regs_before: c.regs_before as u32,
+        regs: c.regs,
+        inner: true,
+    });
+    if std::env::var_os("SOR_FRAME_COPY_DUMP").is_some() {
+        eprintln!("water frame copy {:#x}..{:#x}: rect {rect:?} src {src:?}", c.range.start, c.range.end);
+    }
+    Some(Built { item, claims: vec![c.range], meshes: Vec::new() })
 }
 
 /// Items a surface draw made beyond the one it returned.
@@ -104,7 +193,24 @@ pub(super) fn chain_extent(g: &mut dyn Guest, at: u32, limit: u32) -> Option<Ran
 }
 
 /// `classWATER_SURFACE::draw(this)` (0x304740), after it ran.
-pub(super) fn surface_draw(g: &mut dyn Guest, int: &[u64], _seen: &Seen) -> Option<Built> {
+pub(super) fn surface_draw(g: &mut dyn Guest, int: &[u64], seen: &Seen) -> Option<Built> {
+    // The reflection's stage (types 4) drawn by this call.
+    let mirrors = super::stage::take_mirrors(g, seen);
+    let copies = FRAME_COPIES.with(|f| std::mem::take(&mut *f.borrow_mut()));
+    let mut out = surface_items(g, int).unwrap_or_default();
+    // The picture copy goes native with the surface (its item samples it).
+    if !out.is_empty() && frame_copy_native() {
+        let copies: Vec<Built> = copies.iter().filter_map(|&c| frame_copy(g, c)).collect();
+        out.splice(0..0, copies);
+    }
+    out.extend(mirrors);
+    let mut it = out.into_iter();
+    let first = it.next();
+    MORE.with(|m| m.borrow_mut().extend(it));
+    first
+}
+
+fn surface_items(g: &mut dyn Guest, int: &[u64]) -> Option<Vec<Built>> {
     let this = *int.first()? as u32;
     if g.read_u8(this + ACTIVE) == 0 || g.read_u32(this + TAG_CHECK) == 0 || g.read_u32(this + HEIGHT_BUF) == 0 {
         return None;
@@ -213,8 +319,5 @@ pub(super) fn surface_draw(g: &mut dyn Guest, int: &[u64], _seen: &Seen) -> Opti
             meshes: Vec::new(),
         });
     }
-    let mut it = built.into_iter();
-    let first = it.next();
-    MORE.with(|m| m.borrow_mut().extend(it));
-    first
+    Some(built)
 }

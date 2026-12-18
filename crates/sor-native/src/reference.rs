@@ -296,7 +296,12 @@ pub fn stage_lit(p: StageProgram) -> bool {
 }
 
 pub fn stage_back_face(p: StageProgram) -> bool {
-    matches!(p, StageProgram::PrelitBackFace | StageProgram::LitBackFace)
+    matches!(p, StageProgram::PrelitBackFace | StageProgram::LitBackFace | StageProgram::PrelitMirror)
+}
+
+/// The back-face test in the mirrored sense (stage[11]/[12]).
+pub fn stage_mirror(p: StageProgram) -> bool {
+    p == StageProgram::PrelitMirror
 }
 
 /// A stage vertex's colour as the program outputs it (stage[0..7]): the
@@ -499,7 +504,7 @@ pub fn stage_back_facing(d: &StageDraw, mesh: &StageMesh, i: u32) -> bool {
         let s = mul(&d.camera.ws, [v.pos[0], v.pos[1], v.pos[2], 1.0]);
         [s[0] / s[3], s[1] / s[3]]
     };
-    back_facing_xy(xy(i - 2), xy(i - 1), xy(i), mesh.vertices[i as usize].rgbf[3] & 1 != 0)
+    back_facing_xy(xy(i - 2), xy(i - 1), xy(i), (mesh.vertices[i as usize].rgbf[3] & 1 != 0) != stage_mirror(d.program))
 }
 
 /// Fan triangles of a polygon, `(0, j, j + 1)`.

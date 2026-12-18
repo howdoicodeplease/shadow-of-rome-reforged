@@ -21,9 +21,11 @@
 //! Parts on the normal programs (stage[0..3]) and their full-clipping
 //! versions (stage[4..7], parts whose sphere straddles the view, attr
 //! 0x40) are taken. Semi parts (attr 1), moving parts (attr 0x8000, their
-//! own matrices), whole-model constant colour (stage[21]) and models also
-//! drawn by the water reflection stay on the GS path; only the chains of
-//! the parts taken are claimed. A clipped part's per-frame scissor packet
+//! own matrices) and whole-model constant colour (stage[21]) stay on the
+//! GS path; only the chains of the parts taken are claimed. Models also
+//! drawn by the water reflection go native with it when water is native
+//! (`mirror_entry`, the mirrored camera and program stage[11]/[12]);
+//! `SOR_NATIVE_MIRROR=0` leaves both passes of those on the GS path. A clipped part's per-frame scissor packet
 //! (`make_scis_parts_trans`, VU constants only, no draws) is left to run.
 
 use std::ops::Range;
@@ -146,13 +148,16 @@ fn native_stage_semi() -> bool {
 }
 
 thread_local! {
+    /// The parts `entry` took per model (frame, part numbers): their chains
+    /// are claimed, so the water reflection must draw them too.
+    static TAKEN: std::cell::RefCell<std::collections::HashMap<u32, (u64, Vec<u32>)>> = Default::default();
     static DUMPED: std::cell::RefCell<std::collections::HashSet<u32>> = Default::default();
 }
 
 /// `classSCR::entry(this, no)` at 0x223e30, after it ran.
 pub(super) fn entry(g: &mut dyn Guest, int: &[u64], seen: &Seen) -> Option<Built> {
     let this = *int.first()? as u32;
-    if seen.mirrored.contains(&this) || g.read_u32(SYSTEM_FLAG) & 0x8000_0000 != 0 {
+    if (seen.mirrored.contains(&this) && !(mirror_native() && seen.water_native)) || g.read_u32(SYSTEM_FLAG) & 0x8000_0000 != 0 {
         return None;
     }
     let model = g.read_u32(this);
@@ -198,6 +203,7 @@ pub(super) fn entry(g: &mut dyn Guest, int: &[u64], seen: &Seen) -> Option<Built
     let mut claims: Vec<Range<u32>> = Vec::new();
     let mut meshes = Vec::new();
     let mut semis: Vec<Built> = Vec::new();
+    let mut taken: Vec<u32> = Vec::new();
     // The parts' chains are linked at the head of the model's list, so the
     // GS sees the last linked part first.
     for p in (0..parts_num).rev() {
@@ -228,39 +234,16 @@ pub(super) fn entry(g: &mut dyn Guest, int: &[u64], seen: &Seen) -> Option<Built
         if !native_stage_clip() && clip {
             continue;
         }
-        let env = part_env(g, part);
-        let fogged = (env.prim >> 5) & 1 != 0;
         let groups = g.read_u8(part + 1) as u32;
-        let env_tbl = g.read_u32(part + 0xc);
         let ct = g.read_u32(part + 0x14);
-        if groups == 0 || env_tbl == 0 || ct == 0 {
-            continue;
-        }
-        let mut mats = Vec::with_capacity(groups as usize);
-        // AFAIL = RGB_ONLY (the part env is the same for every group): a
-        // second draw of the part takes the pixels that fail.
-        let mut fails = Vec::new();
-        for gi in 0..groups {
-            let genv = g.read_u32(env_tbl + gi * 4);
-            if genv == 0 {
-                break;
+        let (mats, mut fails) = match materials(g, part, wb, fog) {
+            Ok(m) => m,
+            Err(Some(r)) => {
+                stage_why(g, part, wb, &r);
+                continue;
             }
-            let Some((mut m, fail)) = material_passes(&env, g.read_u64(genv + 0x10), g.read_u64(genv + 0x20)) else { break };
-            m.fog = fogged.then_some([fog[0], fog[1], fog[2]]);
-            if let Some(mut f) = fail {
-                f.fog = m.fog;
-                fails.push(f);
-            }
-            mats.push(m);
-        }
-        if !fails.is_empty() && fails.len() != mats.len() {
-            continue;
-        }
-        if mats.len() != groups as usize {
-            let r = format!("stage state test {:#x} alpha {:#x} prim {:#x}", env.test, env.alpha, env.prim);
-            stage_why(g, part, wb, &r);
-            continue;
-        }
+            Err(None) => continue,
+        };
         let Some(key) = mesh_key(g, ct, groups, wb) else { continue };
         let Some(range) = chain(g, part, ct, groups, wb) else {
             stage_why(g, part, wb, "stage chain");
@@ -285,6 +268,7 @@ pub(super) fn entry(g: &mut dyn Guest, int: &[u64], seen: &Seen) -> Option<Built
             groups: std::mem::take(&mut fails),
             ..draw.clone()
         });
+        taken.push(p);
         if semi {
             let draws = std::iter::once(draw).chain(fail).collect();
             semis.push(Built { item: Item::Stage(StageSet { instance: model, draws }), claims: vec![range], meshes: Vec::new() });
@@ -295,6 +279,11 @@ pub(super) fn entry(g: &mut dyn Guest, int: &[u64], seen: &Seen) -> Option<Built
         draws.extend(fail);
     }
     claims.sort_by_key(|r| r.start);
+    TAKEN.with(|t| {
+        let mut t = t.borrow_mut();
+        t.retain(|_, (f, _)| *f + 2 >= seen.frame);
+        t.insert(model, (seen.frame, taken));
+    });
     let mut items = semis;
     if !draws.is_empty() {
         items.insert(0, Built { item: Item::Stage(StageSet { instance: model, draws }), claims, meshes: Vec::new() });
@@ -307,6 +296,44 @@ pub(super) fn entry(g: &mut dyn Guest, int: &[u64], seen: &Seen) -> Option<Built
     first.meshes = meshes;
     super::fx::push_more(items);
     Some(first)
+}
+
+/// A part's materials, one per group, and the AFAIL second pass's (empty
+/// or one per group). `Err(Some(why))` / `Err(None)`: not taken.
+fn materials(g: &mut dyn Guest, part: u32, wb: u32, fog: [u8; 4]) -> Result<(Vec<Material>, Vec<Material>), Option<String>> {
+    let _ = wb;
+    let env = part_env(g, part);
+    let fogged = (env.prim >> 5) & 1 != 0;
+    let groups = g.read_u8(part + 1) as u32;
+    let env_tbl = g.read_u32(part + 0xc);
+    let ct = g.read_u32(part + 0x14);
+    if groups == 0 || env_tbl == 0 || ct == 0 {
+        return Err(None);
+    }
+    let mut mats = Vec::with_capacity(groups as usize);
+    // AFAIL = RGB_ONLY (the part env is the same for every group): a
+    // second draw of the part takes the pixels that fail.
+    let mut fails = Vec::new();
+    for gi in 0..groups {
+        let genv = g.read_u32(env_tbl + gi * 4);
+        if genv == 0 {
+            break;
+        }
+        let Some((mut m, fail)) = material_passes(&env, g.read_u64(genv + 0x10), g.read_u64(genv + 0x20)) else { break };
+        m.fog = fogged.then_some([fog[0], fog[1], fog[2]]);
+        if let Some(mut f) = fail {
+            f.fog = m.fog;
+            fails.push(f);
+        }
+        mats.push(m);
+    }
+    if !fails.is_empty() && fails.len() != mats.len() {
+        return Err(None);
+    }
+    if mats.len() != groups as usize {
+        return Err(Some(format!("stage state test {:#x} alpha {:#x} prim {:#x}", env.test, env.alpha, env.prim)));
+    }
+    Ok((mats, fails))
 }
 
 /// `SOR_NATIVE_WHY` for stage parts (see `model::why_add`).
@@ -323,4 +350,247 @@ fn stage_why(g: &mut dyn Guest, part: u32, wb: u32, reason: &str) {
         })
         .sum();
     super::model::why_add(reason, verts);
+}
+
+thread_local! {
+    /// `classSCR::entry(this, pOt)` calls seen (`Capture::observe`) since
+    /// the last [`take_mirrors`]: they run inside the water surface's draw,
+    /// whose builder is the one capturing then.
+    static MIRRORS: std::cell::RefCell<Vec<(u32, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Notes a water reflection stage call (`this`, `pOt`).
+pub(super) fn note_mirror(int: &[u64]) {
+    if let (Some(&this), Some(&ot)) = (int.first(), int.get(1)) {
+        MIRRORS.with(|m| {
+            let mut m = m.borrow_mut();
+            if m.len() >= 16 {
+                m.clear();
+            }
+            m.push((this as u32, ot as u32));
+        });
+    }
+}
+
+/// The reflection stages drawn since the last call, as items (built after
+/// the water surface's draw, see [`mirror_entry`]).
+pub(super) fn take_mirrors(g: &mut dyn Guest, seen: &Seen) -> Vec<Built> {
+    let calls = MIRRORS.with(|m| std::mem::take(&mut *m.borrow_mut()));
+    let mut out = Vec::new();
+    for (this, ot) in calls {
+        let Some(b) = mirror_entry(g, &[this as u64, ot as u64], seen) else { continue };
+        // The buffer's clear goes with it (both or neither on the GS).
+        if mirror_clear_native() {
+            out.extend(mirror_clear(g, ot));
+        }
+        out.push(b);
+    }
+    out
+}
+
+/// `SOR_NATIVE_MIRROR_CLEAR=0`: the reflection buffer's clear sprites stay
+/// on the GS path.
+fn mirror_clear_native() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOR_NATIVE_MIRROR_CLEAR").map_or(true, |v| v != "0"))
+}
+
+/// The reflection buffer's clear in `classWATER_SURFACE::scr0_stencil_tag`
+/// (0x305940), a little before `pOt`: one `cnt` DMA chunk whose VIF code
+/// sends A+D lists (`DIRECT`) that set FRAME_1 to the CT16S buffer,
+/// ZBUF_1, TEST_1 (Z always), XYOFFSET_1, then per strip SCISSOR_1 and a
+/// flat black sprite at depth 0 over the whole window (eight 32-pixel
+/// strips, 112 lines), and leave SCISSOR_1 / TEST_1 for the reflection.
+/// Made one native clear of the strips' union, with every register write
+/// kept for what is drawn after it.
+fn mirror_clear(g: &mut dyn Guest, ot: u32) -> Option<Built> {
+    // The chunk: the nearest `cnt` tag before pOt that is all clears.
+    for k in 2..160u32 {
+        let at = ot.wrapping_sub(k * 16);
+        let lo = g.read_u64(at);
+        if (lo >> 28) & 7 != 1 || lo >> 32 != 0 || at + 16 + (lo & 0xffff) as u32 * 16 > ot {
+            continue;
+        }
+        if let Some(b) = clear_chunk(g, at) {
+            return Some(b);
+        }
+    }
+    None
+}
+
+fn clear_chunk(g: &mut dyn Guest, at: u32) -> Option<Built> {
+    let c = super::frame::ad_chunk(g, at)?;
+    let s0 = *c.sprites.first()?;
+    let z = (s0.xyz[1] >> 32) as u32;
+    for s in &c.sprites {
+        // Flat, untextured, no blend / fog / AA, one colour and depth, Z
+        // test ALWAYS (or off), alpha test off, into the same buffers.
+        let flat = s.prim & 0x2f0 == 0 && s.rgbaq as u32 == s0.rgbaq as u32;
+        let same = s.frame == s0.frame && s.zbuf == s0.zbuf && (s.xyz[0] >> 32) as u32 == z && (s.xyz[1] >> 32) as u32 == z;
+        let test = s.test & 1 == 0 && (s.test >> 16 & 1 == 0 || s.test >> 17 & 3 == 1);
+        if !(flat && same && test) {
+            return None;
+        }
+    }
+    let rect = super::frame::strips_union(c.sprites.iter().filter_map(|s| s.rect()))?;
+    let item = Item::Frame(FrameOp {
+        kind: FrameOpKind::Clear { rgba: (s0.rgbaq as u32).to_le_bytes(), z },
+        rect,
+        fbmsk: (s0.frame >> 32) as u32,
+        regs_before: c.regs_before as u32,
+        regs: c.regs,
+        inner: true,
+    });
+    if std::env::var_os("SOR_MIRROR_TRACE").is_some() {
+        eprintln!("mirror clear {:#x}..{:#x}: {item:?}", c.range.start, c.range.end);
+    }
+    Some(Built { item, claims: vec![c.range], meshes: Vec::new() })
+}
+
+/// The water reflection's stage goes native with the stage (unless
+/// `SOR_NATIVE_MIRROR=0`: then models drawn by the reflection stay on the
+/// GS path, both passes).
+pub(super) fn mirror_native() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOR_NATIVE_MIRROR").map_or(true, |v| v != "0"))
+}
+
+/// VU1 unpack addresses of the clip and screen matrices (`UNPACK V4-32`
+/// codes with the address in the low bits).
+const UNPACK_WC: u32 = 0x6c04_03f0;
+const UNPACK_WS: u32 = 0x6c04_03f4;
+
+/// The water reflection's stage: `classSCR::entry(this, pOt)` (0x223ac0),
+/// called by `classWATER_SURFACE::scr0_stencil_tag` (0x305940) with the
+/// GS set to the 256-wide CT16S reflection buffer (page 0x78, Z16S at
+/// 0x80) and its own clip / screen matrices (the scene mirrored about the
+/// water plane, half size) sent to VU 0x3f0 / 0x3f4 just before `pOt`.
+///
+/// Each part gets a 64-byte block (`MD_SCR_PARTS_TRANS`: env `ref`, micro
+/// tag for program 11 / 12, `call` into the part's own chain, `end`) and
+/// the model a first-trans block (fog env, lights), all linked into `pOt`.
+/// The parts' chains are the ones `entry(no)` claimed: the item draws the
+/// parts that one took (see [`TAKEN`]) and claims those blocks, so its mark
+/// lands in the reflection pass.
+fn mirror_entry(g: &mut dyn Guest, int: &[u64], seen: &Seen) -> Option<Built> {
+    if !mirror_native() || !seen.water_native {
+        return None;
+    }
+    let (this, ot) = (*int.first()? as u32, *int.get(1)? as u32 & 0x0fff_ffff);
+    if g.read_u32(SYSTEM_FLAG) & 0x8000_0000 != 0 || ot == 0 {
+        return None;
+    }
+    let model = g.read_u32(this);
+    if model == 0 {
+        return None;
+    }
+    let taken = TAKEN.with(|t| t.borrow().get(&model).filter(|(f, _)| *f + 1 >= seen.frame).map(|(_, p)| p.clone()));
+    if std::env::var_os("SOR_MIRROR_TRACE").is_some() {
+        eprintln!("mirror f{}: this {this:#x} model {model:#x} ot {ot:#x} taken {:?}", seen.frame, taken.as_ref().map(|t| t.len()));
+    }
+    let taken = taken?;
+    if taken.is_empty() {
+        return None;
+    }
+    // The matrices: the nearest `ref` + UNPACK to 0x3f0 / 0x3f4 before pOt.
+    let (mut wc, mut ws) = (None, None);
+    for k in 1..32u32 {
+        let q = ot.wrapping_sub(k * 16);
+        let (lo, hi) = (g.read_u64(q), g.read_u64(q + 8));
+        let addr = (lo >> 32) as u32 & 0x0fff_ffff;
+        if (lo >> 28) & 7 != 3 || lo & 0xffff != 4 {
+            continue;
+        }
+        match (hi >> 32) as u32 {
+            UNPACK_WC if wc.is_none() => wc = Some(addr),
+            UNPACK_WS if ws.is_none() => ws = Some(addr),
+            _ => {}
+        }
+        if wc.is_some() && ws.is_some() {
+            break;
+        }
+    }
+    let (wc, ws) = (wc?, ws?);
+    let fog_scale = f32::from_bits(g.read_u32(FOG_SCALE));
+    let camera = Camera { wc: mat4(g, wc), ws: mat4(g, ws), offset: [0.0; 2], fog_scale };
+    let wb = g.read_u8(WB_ID) as u32 & 1;
+    let parts = g.read_u32(model + 0x7c);
+    let fenv = g.read_u32(model + 0x180 + wb * 4);
+    let fog = (g.read_u64(fenv + 0x10) as u32).to_le_bytes();
+
+    // The blocks linked into pOt: first-trans first (linked last), then
+    // the parts' blocks, back to pOt's own next entry.
+    let mut claims: Vec<Range<u32>> = Vec::new();
+    let mut by_call: std::collections::HashMap<u32, u32> = Default::default();
+    let mut at = ot;
+    let mut first = true;
+    for _ in 0..4096 {
+        let tag = g.read_u64(at);
+        if (tag >> 28) & 7 != 2 {
+            return None;
+        }
+        let next = (tag >> 32) as u32 & 0x0fff_ffff;
+        if next == ot + 0x10 {
+            break;
+        }
+        let size = if first { 0xb0 } else { 0x40 };
+        if first {
+            claims.push(next..next + size);
+        } else {
+            let call = g.read_u64(next + 0x20);
+            by_call.insert((call >> 32) as u32 & 0x0fff_ffff, next);
+        }
+        first = false;
+        at = next + size - 0x10;
+    }
+    let mut draws = Vec::new();
+    // Linked at the head: the GS sees the last part first.
+    for &p in taken.iter() {
+        let part = parts + p * PART_STRIDE;
+        // The block's `call` is a copy of the part's own call tag.
+        let call_at = g.read_u32(part + 0x68 + wb * 4) & 0x0fff_ffff;
+        let call = (g.read_u64(call_at) >> 32) as u32 & 0x0fff_ffff;
+        let Some(&block) = by_call.get(&call) else { continue };
+        let vu = g.read_u8(part + 2);
+        // stage[11] and [12] are one program (VU1 0x40c3f0).
+        let program = match vu {
+            11 | 12 => StageProgram::PrelitMirror,
+            _ => {
+                stage_why(g, part, wb, &format!("mirror vu {vu}"));
+                return None;
+            }
+        };
+        let groups = g.read_u8(part + 1) as u32;
+        let ct = g.read_u32(part + 0x14);
+        let Ok((mats, mut fails)) = materials(g, part, wb, fog) else { return None };
+        let Some(key) = mesh_key(g, ct, groups, wb) else { return None };
+        claims.push(block..block + 0x40);
+        let draw = StageDraw {
+            part: PartKey { instance: model, part: p | 0x2_0000 },
+            mesh: key,
+            program,
+            camera,
+            lights: StageLights::default(),
+            alpha: g.read_u32(part + 0xe0) as u8,
+            groups: mats,
+            target: TargetKey { fbp: 0x78, fbw: 4, psm: 0x0a, zbuf: Some((0x80, 0x3a)) },
+            clip: true,
+        };
+        let fail = (!fails.is_empty()).then(|| StageDraw {
+            part: PartKey { instance: model, part: p | 0x3_0000 },
+            groups: std::mem::take(&mut fails),
+            ..draw.clone()
+        });
+        draws.push(draw);
+        draws.extend(fail);
+    }
+    if std::env::var_os("SOR_MIRROR_TRACE").is_some() {
+        eprintln!("mirror f{}: model {model:#x} taken {} blocks {} draws {} claims {:x?} wc {wc:#x} ws {ws:#x}", seen.frame, taken.len(), by_call.len(), draws.len(), claims);
+    }
+    if draws.is_empty() {
+        return None;
+    }
+    // `taken` runs from the last part to the first, as the chains link.
+    claims.sort_by_key(|r| r.start);
+    Some(Built { item: Item::Stage(StageSet { instance: model | 0x8000_0000, draws }), claims, meshes: Vec::new() })
 }

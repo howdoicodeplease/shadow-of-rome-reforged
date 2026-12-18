@@ -15,6 +15,8 @@
 //! they set are what the game expects. A packet that does not look exactly
 //! as expected stays on the GS path.
 
+use std::ops::Range;
+
 use sor_native::items::{FrameOp, FrameOpKind};
 use sor_native::Item;
 use sor_sim::guest::Guest;
@@ -198,6 +200,7 @@ fn copy(g: &mut dyn Guest, top: u32) -> Option<Built> {
         fbmsk: (frame >> 32) as u32,
         regs_before: s.regs_before as u32,
         regs: s.regs,
+        inner: false,
     });
     Some(Built { item, claims: vec![top..top + 0x280], meshes: Vec::new() })
 }
@@ -230,6 +233,182 @@ fn clear(g: &mut dyn Guest, at: u32) -> Option<Built> {
         fbmsk: (frame >> 32) as u32,
         regs_before: s.regs_before as u32,
         regs: s.regs,
+        inner: false,
     });
     Some(Built { item, claims: vec![at..at + 16], meshes: Vec::new() })
+}
+
+/// One sprite of an A+D chunk ([`ad_chunk`]) with the context-1 state it
+/// was kicked with.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct AdSprite {
+    pub prim: u64,
+    pub rgbaq: u64,
+    pub tex0: u64,
+    pub test: u64,
+    pub frame: u64,
+    pub zbuf: u64,
+    pub xyoffset: u64,
+    pub scissor: u64,
+    /// UV with each corner (the last UV written before it).
+    pub uv: [u64; 2],
+    pub xyz: [u64; 2],
+}
+
+impl AdSprite {
+    /// The pixels it covers (x0, y0, x1, y1, end exclusive): the corners
+    /// less XYOFFSET, rounded up as the GS does, inside SCISSOR.
+    pub fn rect(&self) -> Option<[u32; 4]> {
+        let o = self.xyoffset;
+        let (ox, oy) = ((o & 0xffff) as i64, (o >> 32 & 0xffff) as i64);
+        let up = |d: i64| -> i64 { (d + 15).div_euclid(16).max(0) };
+        let sc = self.scissor;
+        let (a, b) = (self.xyz[0], self.xyz[1]);
+        let x0 = up((a & 0xffff) as i64 - ox).max((sc & 0x7ff) as i64);
+        let y0 = up((a >> 16 & 0xffff) as i64 - oy).max((sc >> 32 & 0x7ff) as i64);
+        let x1 = up((b & 0xffff) as i64 - ox).min((sc >> 16 & 0x7ff) as i64 + 1);
+        let y1 = up((b >> 16 & 0xffff) as i64 - oy).min((sc >> 48 & 0x7ff) as i64 + 1);
+        (x0 < x1 && y0 < y1).then_some([x0 as u32, y0 as u32, x1 as u32, y1 as u32])
+    }
+}
+
+/// A `cnt` DMA chunk that only sends A+D lists to the GS (`DIRECT`), each
+/// primitive a sprite: every register write other than vertices in order,
+/// the sprites, and how many writes came before the first one.
+pub(super) struct AdChunk {
+    pub regs: Vec<(u8, u64)>,
+    pub sprites: Vec<AdSprite>,
+    pub regs_before: usize,
+    /// The chunk's bytes, tag included.
+    pub range: Range<u32>,
+}
+
+/// Reads the `cnt` chunk whose tag is at `at` ([`AdChunk`]). `None` for
+/// any other VIF code than NOP / FLUSH* / DIRECT, packed GIF data other
+/// than A+D, or a primitive other than a sprite.
+pub(super) fn ad_chunk(g: &mut dyn Guest, at: u32) -> Option<AdChunk> {
+    const TEST_1: u8 = 0x47;
+    const ZBUF_1: u8 = 0x4e;
+    const SCISSOR_1: u8 = 0x40;
+    let lo = g.read_u64(at);
+    if (lo >> 28) & 7 != 1 {
+        return None;
+    }
+    let qwc = (lo & 0xffff) as u32;
+    let end = at.wrapping_add(16 + qwc * 16);
+    // VIF words: the tag's upper two, then the chunk's.
+    let mut words: Vec<u32> = vec![g.read_u32(at + 12), g.read_u32(at + 8)];
+    let mut st = AdSprite::default();
+    let mut out = AdChunk { regs: Vec::new(), sprites: Vec::new(), regs_before: 0, range: at..end };
+    let mut first: Option<u64> = None;
+    let mut uv0 = 0u64;
+    let mut q = at + 16;
+    loop {
+        let Some(w) = words.pop() else {
+            if q >= end {
+                break;
+            }
+            words = (0..4).rev().map(|i| g.read_u32(q + i * 4)).collect();
+            q += 16;
+            continue;
+        };
+        match w >> 24 & 0x7f {
+            0x00 | 0x10 | 0x11 | 0x13 => {}
+            0x50 => {
+                // DIRECT: qword-aligned data right after this word.
+                if !words.is_empty() {
+                    return None;
+                }
+                let stop = q + (w & 0xffff) * 16;
+                if stop > end {
+                    return None;
+                }
+                while q < stop {
+                    let tag = g.read_u64(q);
+                    let desc = g.read_u64(q + 8);
+                    let (nloop, flg, nreg) = ((tag & 0x7fff) as u32, tag >> 58 & 3, tag >> 60);
+                    if flg != 0 || nreg != 1 || desc & 0xf != 0xe || q + 16 + nloop * 16 > stop {
+                        return None;
+                    }
+                    if tag >> 46 & 1 != 0 {
+                        st.prim = tag >> 47 & 0x7ff;
+                        out.regs.push((PRIM, st.prim));
+                    }
+                    for i in 0..nloop {
+                        let a = q + 16 + i * 16;
+                        let data = g.read_u64(a);
+                        let reg = g.read_u8(a + 8);
+                        match reg {
+                            XYZ3 => {
+                                if st.prim & 7 != 6 || first.is_some() {
+                                    return None;
+                                }
+                                first = Some(data);
+                                uv0 = st.uv[1];
+                            }
+                            XYZ2 => {
+                                if st.prim & 7 != 6 {
+                                    return None;
+                                }
+                                match first.take() {
+                                    // XYZ2 twice: the first sets the corner.
+                                    None => {
+                                        first = Some(data);
+                                        uv0 = st.uv[1];
+                                    }
+                                    Some(c0) => {
+                                        let mut s = st;
+                                        s.xyz = [c0, data];
+                                        s.uv = [uv0, st.uv[1]];
+                                        if out.sprites.is_empty() {
+                                            out.regs_before = out.regs.len();
+                                        }
+                                        out.sprites.push(s);
+                                    }
+                                }
+                            }
+                            0x02 | 0x04 | 0x0c => return None,
+                            _ => {
+                                match reg {
+                                    PRIM => {
+                                        st.prim = data;
+                                        if first.is_some() {
+                                            return None;
+                                        }
+                                    }
+                                    RGBAQ => st.rgbaq = data,
+                                    UV => st.uv[1] = data,
+                                    TEX0_1 => st.tex0 = data,
+                                    TEST_1 => st.test = data,
+                                    FRAME_1 => st.frame = data,
+                                    ZBUF_1 => st.zbuf = data,
+                                    XYOFFSET_1 => st.xyoffset = data,
+                                    SCISSOR_1 => st.scissor = data,
+                                    _ => {}
+                                }
+                                out.regs.push((reg, data));
+                            }
+                        }
+                    }
+                    q += 16 + nloop * 16;
+                }
+            }
+            _ => return None,
+        }
+    }
+    (first.is_none() && !out.sprites.is_empty()).then_some(out)
+}
+
+/// The union of side-by-side strips with the same lines (or one sprite).
+pub(super) fn strips_union(rects: impl Iterator<Item = [u32; 4]>) -> Option<[u32; 4]> {
+    let mut v: Vec<[u32; 4]> = rects.collect();
+    v.sort_unstable_by_key(|r| r[0]);
+    let mut u = *v.first()?;
+    for r in &v[1..] {
+        if r[1] != u[1] || r[3] != u[3] || r[0] != u[2] {
+            return None;
+        }
+        u[2] = r[2];
+    }
+    Some(u)
 }

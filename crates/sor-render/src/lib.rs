@@ -4242,6 +4242,8 @@ impl Renderer {
             r[0] as f32 <= w * 0.05 && r[2] as f32 >= w * 0.95 && r[1] <= 8 && (r[3] - r[1].min(r[3])) as f32 >= w * 0.4
         };
         match item {
+            // Inside the frame (the water's buffers): drawn like 3D.
+            sor_native::Item::Frame(op) if op.inner => Some(NativeMark::Scene),
             sor_native::Item::Frame(op) if full(&op.rect) => Some(match op.kind {
                 FrameOpKind::Copy { fbp, .. } => NativeMark::Copy(fbp),
                 FrameOpKind::Clear { .. } => NativeMark::Boundary,

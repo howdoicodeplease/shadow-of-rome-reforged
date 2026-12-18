@@ -337,6 +337,9 @@ pub enum StageProgram {
     Lit,
     /// stage[3]: as Lit plus the back-face test.
     LitBackFace,
+    /// stage[11]/[12]: prelit, the back-face test in the mirrored sense
+    /// (the water's planar reflection, VU1 0x40c3f0).
+    PrelitMirror,
 }
 
 /// Point lights as stage[2]/[3] read them (VU1 0x3f8 / 0x3fc): `lc` rows
@@ -575,6 +578,11 @@ pub struct FrameOp {
     /// sets the draw buffer back).
     #[serde(default)]
     pub regs_before: u32,
+    /// An operation inside the frame (the water's reflection buffer clear
+    /// and picture copy), not the display copy or the frame clear: no
+    /// anti-aliasing resolve, no HUD-layer move, no PC-picture swap.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inner: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

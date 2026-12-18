@@ -101,6 +101,9 @@ pub fn textures(item: &Item) -> Option<Vec<u64>> {
             }
         }
         Item::Frame(f) if own_state(item) && !f.regs.is_empty() => {}
+        // Water: its texture is the one the draw packet's own A+D writes
+        // leave in the context at the mark (`Declared::env_tex`).
+        Item::Water(_) if own_state(item) => {}
         Item::Post(_) if own_state(item) => {}
         // Planar shadows: the casters again through model[0] with the
         // shadow matrices (cut-out parts keep their texture).
@@ -129,7 +132,7 @@ pub fn put(frame: u64, anchor: u32, item: &Item, tex0s: Vec<u64>) {
         Item::Frame(f) => Some(f.regs_before as usize),
         _ => None,
     };
-    let d = Declared { tex0s, own_state: own_state(item), own_sampler: own_sampler(item), env_tex: matches!(item, Item::Ui(_)), regs, regs_before };
+    let d = Declared { tex0s, own_state: own_state(item), own_sampler: own_sampler(item), env_tex: matches!(item, Item::Ui(_) | Item::Water(_)), regs, regs_before };
     map().lock().unwrap().insert((frame, anchor), Arc::new(d));
 }
 
@@ -142,7 +145,7 @@ fn ui_own() -> bool {
 
 /// Whether an item's materials carry their own wrap mode and filter.
 pub fn own_sampler(item: &Item) -> bool {
-    !matches!(item, Item::Fx(_))
+    !matches!(item, Item::Fx(_) | Item::Water(_))
 }
 
 /// Whether an item carries all its own draw state (see [`Declared`]).
@@ -165,6 +168,14 @@ pub fn own_state(item: &Item) -> bool {
         }
         // Screen effects: the native passes work from the effect's own
         // work slot and the frame at the mark (`sor-render` native_post).
+        // Water surfaces: the mesh from the game's structures, the
+        // texture and its sampler from the context at the mark (the draw
+        // packet's own A+D writes come before the mesh chain);
+        // `SOR_PS2_WATER_OWN=0` keeps their VU1/GS run.
+        Item::Water(_) => {
+            static W: OnceLock<bool> = OnceLock::new();
+            *W.get_or_init(|| std::env::var("SOR_PS2_WATER_OWN").map_or(true, |v| v != "0"))
+        }
         Item::Post(p) if p.draw => {
             static P: OnceLock<bool> = OnceLock::new();
             *P.get_or_init(|| std::env::var("SOR_PS2_POST_OWN").map_or(true, |v| v != "0"))

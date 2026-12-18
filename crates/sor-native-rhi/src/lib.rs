@@ -762,7 +762,7 @@ impl Prep {
                 offset_size: [d.camera.offset[0], d.camera.offset[1], t.gs_size[0], t.gs_size[1]],
                 misc: [d.alpha as f32, depth_scale(t.zpsm), m.alpha_param(), d.camera.fog_scale],
                 flags: [
-                    stage_back_face(d.program) as u32 | (stage_lit(d.program) as u32) << 1 | (d.clip as u32) << 2 | sor_native::items::stage_light_tag_bit() | (band_clip(t.gs_size) as u32) << 4,
+                    stage_back_face(d.program) as u32 | (stage_lit(d.program) as u32) << 1 | (d.clip as u32) << 2 | sor_native::items::stage_light_tag_bit() | (band_clip(t.gs_size) as u32) << 4 | (sor_native::reference::stage_mirror(d.program) as u32) << 5,
                     textured as u32,
                     m.tfx as u32,
                     m.tcc as u32,

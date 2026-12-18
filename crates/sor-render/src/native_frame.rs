@@ -162,6 +162,10 @@ impl FramePool {
 impl Renderer {
     /// Draws a frame clear or display copy into the frame at the mark.
     pub(crate) fn draw_frame_op(&mut self, enc: &mut gpu::CommandEncoder, b: &mut Batch, op: &FrameOp, ctx: &NativeCtx, mem: &LocalMemory) {
+        if op.inner {
+            self.draw_frame_op_inner(enc, b, op, ctx, mem);
+            return;
+        }
         self.pc_frame_op(enc, b, op, ctx);
         // With anti-aliasing, the PC picture's display copy resolves the
         // picture itself (`pc_aa_copy_begin`).
@@ -198,7 +202,7 @@ impl Renderer {
         // HUD layers, as for the GS path's copies and clears (`draw`): a
         // whole-buffer copy carries the source's layer along, a whole
         // clear leaves the buffer without one.
-        if !self.ui.layers.is_empty() {
+        if !self.ui.layers.is_empty() && !op.inner {
             let w = fbw.max(1) * 64;
             let whole = r[0] <= w / 20 && r[2] * 20 >= w * 19 && r[1] <= 8;
             match (&op.kind, src_key) {
@@ -225,7 +229,9 @@ impl Renderer {
                 FrameOpKind::Copy { src, stretch: None, .. } => Some(crate::upscale::CopyRegion { dst: key, rect: [r[0], r[1], r[2], r[3]], src: [src[0], src[1]] }),
                 _ => None,
             };
-            resolved = self.taa_resolve(enc, k, region);
+            if !op.inner {
+                resolved = self.taa_resolve(enc, k, region);
+            }
         }
         let (tw, th) = {
             let t = &self.targets[&key];

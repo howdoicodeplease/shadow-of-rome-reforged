@@ -22,7 +22,7 @@ pub mod lights;
 pub mod blood;
 pub mod cloth;
 pub mod crowd;
-mod frame;
+pub(crate) mod frame;
 mod fx;
 mod hud;
 mod model;
@@ -55,7 +55,8 @@ pub struct Seen {
     /// `classSCR`s drawn through the water reflection path
     /// (`classSCR::entry(QWORD*)`, 0x223ac0). That pass calls the same
     /// group chains as the normal one, so claiming them would hide the
-    /// reflection: these stay on the GS path.
+    /// reflection: these stay on the GS path unless the reflection is
+    /// native too (`stage::mirror_entry`).
     pub mirrored: HashSet<u32>,
     /// Model parts (`classMODEL_BASE`, part number) drawn into a shadow
     /// map as well (`classSHADOW::packet_obj_draw` / `packet_scr_draw`).
@@ -69,6 +70,9 @@ pub struct Seen {
     pub models: std::collections::HashMap<u32, u64>,
     /// The frame now (for `models`).
     pub frame: u64,
+    /// Water surfaces are native: their builder also builds the water
+    /// reflection's stage (`stage::take_mirrors`).
+    pub water_native: bool,
 }
 
 /// The water reflection's `classSCR::entry` (see [`Seen::mirrored`]).
@@ -161,6 +165,15 @@ const POST_BUILDERS: &[(u32, PostBuilder)] =
 
 /// A value a post-call builder needs from before the call (appended to its
 /// arguments), by retail address.
+/// `classWATER_SURFACE::frame_to_stencil_tag(this, p)` (0x3062d0).
+pub const FRAME_TO_STENCIL: u32 = 0x3062d0;
+
+/// Before `frame_to_stencil_tag` runs: where its packet starts
+/// (`water::note_frame_copy`).
+pub fn note_frame_copy(g: &mut dyn Guest, int: &[u64]) {
+    water::note_frame_copy(g, int);
+}
+
 pub fn pre_peek(g: &mut dyn Guest, addr: u32) -> Option<u64> {
     match addr {
         hud::DRAW => Some(hud::packet_start(g)),
@@ -328,6 +341,7 @@ impl Capture {
     /// nothing from the guest.
     pub fn observe(&mut self, addr: u32, int: &[u64]) {
         self.seen.frame = self.frame;
+        self.seen.water_native = self.switches.get(sor_native::System::Water) != Mode::Gs;
         match addr {
             MODEL_DRAW_ENTRY => {
                 if let Some(&this) = int.first() {
@@ -342,6 +356,7 @@ impl Capture {
                 if let Some(&this) = int.first() {
                     self.seen.mirrored.insert(this as u32);
                 }
+                stage::note_mirror(int);
             }
             OT_SEMI_ENTRY | OT_SEMI_ENTRY_PRIM => {
                 if self.active.as_ref().is_some_and(|a| a.hook.addr == MODEL_DRAW_ENTRY) {
@@ -732,6 +747,9 @@ pub fn late_camera(frame: &mut NativeFrame, ram: &mut crate::mem::Ram) {
                     d.camera.ws = ws;
                 }
             }
+            // The water's planar reflection (`stage::mirror_entry`) has its
+            // own mirrored camera, sent in its packet.
+            Item::Stage(set) if set.instance & 0x8000_0000 != 0 => {}
             Item::Stage(set) => {
                 for d in set.draws.iter_mut() {
                     d.camera.wc = wc;

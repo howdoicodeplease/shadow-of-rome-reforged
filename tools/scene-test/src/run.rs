@@ -472,6 +472,12 @@ fn run_inner(scene: &Scene, d: Box<dyn Disc + Send>, disc: &DiscArgs, out: &Path
             r.before_frame(&cmds);
         }
         r.execute(&cmds, &fe.gs.mem);
+        // SOR_SCENE_TARGETS=1: every render target at each shot (debug).
+        if std::env::var_os("SOR_SCENE_TARGETS").is_some() && scene.shots.binary_search(&f).is_ok() {
+            for ((fbp, fbw), w, h, px) in r.read_targets() {
+                write_png(&out.join(format!("t{f:05}-{fbp:x}-{fbw}.png")), w, h, &px)?;
+            }
+        }
         let t1 = std::time::Instant::now();
         let tex = if replay_hold { None } else { r.present(&fe.gs.priv_regs, &fe.gs.mem) };
         // SOR_SCENE_RESCALE=F:WxH: at frame F the output changes (a settings
@@ -733,7 +739,10 @@ fn cmd_log(path: &std::path::Path, frame: u64, cmds: &[sor_gs::Command], mem: &s
                 if let Some(t) = &d.texture {
                     t.get(mem).texels.hash(&mut h);
                 }
-                format!("draw {:?} n{} {:016x}", d.state.frame, d.vertices.len(), h.finish())
+                let (mut x0, mut x1, mut y0, mut y1) = (f32::MAX, f32::MIN, f32::MAX, f32::MIN);
+                for v in &d.vertices { x0 = x0.min(v.x); x1 = x1.max(v.x); y0 = y0.min(v.y); y1 = y1.max(v.y); }
+                let extra = if std::env::var_os("SOR_CMD_LOG_FULL").is_some() && d.vertices.len() <= 6 { format!(" {:?} v0 {:?}", d.state, d.vertices.first()) } else { String::new() };
+                format!("draw {:?} n{} {:016x} x {x0}..{x1} y {y0}..{y1} sc {:?}{extra}", d.state.frame, d.vertices.len(), h.finish(), d.state.scissor)
             }
             sor_gs::Command::Native { frame, anchor, ctx } => {
                 let mut c2 = (**ctx).clone();

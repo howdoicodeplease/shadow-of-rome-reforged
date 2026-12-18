@@ -1193,6 +1193,11 @@ impl Ctx {
     /// Native renderer: before a call. True when a capture is running, so
     /// [`Ctx::native_end`] must see the return.
     fn native_begin(&mut self, addr: u32, int: &[u64]) -> bool {
+        if addr == native::FRAME_TO_STENCIL && self.m().native.is_some() {
+            let quiet = self.quiet_reads;
+            native::note_frame_copy(self, int);
+            self.quiet_reads = quiet;
+        }
         let Some(c) = self.m().native.as_mut() else { return false };
         let was = c.recording();
         c.observe(addr, int);

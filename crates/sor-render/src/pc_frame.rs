@@ -210,6 +210,9 @@ impl Renderer {
         // The display copy names the back buffer and the shown one.
         for c in cmds {
             if let (Some(Item::Frame(op)), Command::Native { ctx, .. }) = (self.pc_item(c), c) {
+                if op.inner {
+                    continue;
+                }
                 if let FrameOpKind::Copy { fbp, fbw, src, stretch, .. } = op.kind {
                     let r = op.rect;
                     if std::env::var_os("SOR_PC_DEBUG").is_some() {
