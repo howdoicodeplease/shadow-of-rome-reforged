@@ -759,6 +759,7 @@ impl Renderer {
                         self.gmark(&mut enc, "sky");
                         self.world_fx_run(&mut enc, &mut b);
                         self.gmark(&mut enc, "world fx");
+                        self.embers_run(&mut enc, &mut b, ctx, mem);
                         self.atmos_run(&mut enc, &mut b);
                         self.gmark(&mut enc, "atmosphere");
                     }

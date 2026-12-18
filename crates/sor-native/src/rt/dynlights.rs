@@ -152,6 +152,11 @@ pub struct DynLights {
     image: Option<(Image, [u32; 2])>,
     dummy: Option<Image>,
     frame: u32,
+    /// Fire flicker turned off (steady fires, in the traced lights and in
+    /// path tracing).
+    no_flicker: bool,
+    /// Path-traced fires last frame (stats).
+    pub pt_fires: u32,
     /// Lights traced in the last frame (stats).
     pub traced: u32,
 }
@@ -160,6 +165,65 @@ impl GameRt {
     /// Dynamic lights: 0 off, 1 on, 2 strong ([`DYN_MODES`]).
     pub fn set_dynamic_lights(&mut self, mode: u8) {
         self.dynl.mode = mode.min(2);
+    }
+
+    /// Fire flicker on or off (F1 "Fire flicker"): with it off fires stay
+    /// steady in the traced lights and in path tracing.
+    pub fn set_fire_flicker(&mut self, on: bool) {
+        self.dynl.no_flicker = !on;
+    }
+
+    pub fn fire_flicker(&self) -> bool {
+        !self.dynl.no_flicker
+    }
+
+    /// Flicker of a light now, or none when fire flicker is off.
+    fn flicker_now(&self, kind: LightKind, id: u32) -> (f32, [f32; 3]) {
+        if self.dynl.no_flicker {
+            (1.0, [0.0; 3])
+        } else {
+            flicker(kind, id, self.dynl.time)
+        }
+    }
+
+    /// Path tracing: makes the game's fires flicker. A stage point light
+    /// near a fire (within 200 units) takes its flicker (brightness and
+    /// wobble); a fire with no stage light of its own is added as a
+    /// point light when dynamic lights are on, so it lights and shadows the
+    /// scene in the path tracer too (steady when fire flicker is off).
+    pub(super) fn pt_fire_lights(&mut self, point_lights: &mut Vec<RtLight>) {
+        self.dynl.pt_fires = 0;
+        if self.dynl.no_flicker && self.dynl.mode == 0 {
+            return;
+        }
+        let tu = *self.dynl.tuning.get_or_insert_with(DynTuning::from_env);
+        let fires: Vec<_> = self.dynl.lights.points.iter().filter(|l| l.kind == LightKind::Fire).cloned().collect();
+        for l in fires {
+            let (k, wob) = self.flicker_now(l.kind, l.id);
+            let ember = (1.0 - k).max(0.0) * 0.6;
+            let tint = [k, k * (1.0 - ember * 0.5), k * (1.0 - ember)];
+            let mut matched = false;
+            for p in point_lights.iter_mut() {
+                if let RtLightKind::Point { position, .. } = &mut p.kind {
+                    let d2 = (0..3).map(|i| (position[i] - l.pos[i]).powi(2)).sum::<f32>();
+                    if d2 < 200.0 * 200.0 {
+                        for i in 0..3 {
+                            position[i] += wob[i];
+                            p.color[i] *= tint[i];
+                        }
+                        matched = true;
+                    }
+                }
+            }
+            if !matched && self.dynl.mode > 0 {
+                // Only with dynamic lights on: otherwise path tracing keeps
+                // the stage's own lights, as before.
+                let position = [l.pos[0] + wob[0], l.pos[1] + (tu.lift + wob[1].abs()) * self.up, l.pos[2] + wob[2]];
+                let color = [l.color[0] * tint[0], l.color[1] * tint[1], l.color[2] * tint[2]];
+                point_lights.push(RtLight { kind: RtLightKind::Point { position, range: l.end * tu.range }, color });
+            }
+            self.dynl.pt_fires += 1;
+        }
     }
 
     pub fn dynamic_lights(&self) -> u8 {
@@ -225,7 +289,7 @@ impl GameRt {
             if d > end + 6000.0 {
                 continue;
             }
-            let (k, wob) = flicker(l.kind, l.id, self.dynl.time);
+            let (k, wob) = self.flicker_now(l.kind, l.id);
             // Fires: the game's colour is the flame's; a touch more red in
             // the dips, as embers glow when the flame drops.
             let ember = if l.kind == LightKind::Fire { (1.0 - k).max(0.0) * 0.6 } else { 0.0 };

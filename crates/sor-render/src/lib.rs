@@ -50,6 +50,7 @@ pub fn set_foliage(on: bool) {
 mod native_rt;
 pub use native_rt::{RT_LEVELS, RT_STYLES};
 pub use native_rt::{dynamic_lights_mode, DYN_LIGHTS};
+pub use embers::{embers_on, fire_flicker_on};
 pub mod access;
 mod native_ui;
 mod ui_layer;
@@ -66,6 +67,7 @@ pub use volume::VOLUME_LEVELS;
 pub use taa::{dlss_built, AntiAliasing, UpscaleQuality};
 mod replay;
 mod pc_frame;
+mod embers;
 mod gpu_prof;
 pub use gpu_prof::gpu_profile_text;
 pub mod post;
@@ -789,6 +791,7 @@ pub struct Renderer {
     sky: sky::Sky,
     /// Footprints, dust, wet surfaces (`ground`).
     ground: ground::Ground,
+    embers: embers::Embers,
     /// Volumetric light and cloud shadows (`volume`).
     volume: volume::Volume,
     /// Native renderer frames by capture frame number, waiting for their
@@ -1108,6 +1111,7 @@ impl Renderer {
             atmos: Default::default(),
             sky: Default::default(),
             ground: Default::default(),
+            embers: Default::default(),
             volume: Default::default(),
             post,
             post_native: Default::default(),
@@ -1755,6 +1759,7 @@ impl Renderer {
                         self.gmark(&mut enc, "sky");
                         self.world_fx_run(&mut enc, &mut b);
                         self.gmark(&mut enc, "world fx");
+                        self.embers_run(&mut enc, &mut b, ctx, mem);
                         self.atmos_run(&mut enc, &mut b);
                         self.gmark(&mut enc, "atmosphere");
                     }

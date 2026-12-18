@@ -31,7 +31,10 @@ pub fn set_enabled(on: bool) {
 pub fn enabled() -> bool {
     match ON.load(Ordering::Relaxed) {
         0 => {
-            let on = std::env::var("SOR_DYNAMIC_LIGHTS").is_ok_and(|v| !matches!(v.trim(), "" | "0" | "off"));
+            let set = |k: &str| std::env::var(k).is_ok_and(|v| !matches!(v.trim(), "" | "0" | "off"));
+            // Without the app's setting: any of the renderer's fire
+            // switches turned on by env.
+            let on = set("SOR_DYNAMIC_LIGHTS") || set("SOR_EMBERS") || set("SOR_FIRE_FLICKER");
             ON.store(if on { 2 } else { 1 }, Ordering::Relaxed);
             on
         }

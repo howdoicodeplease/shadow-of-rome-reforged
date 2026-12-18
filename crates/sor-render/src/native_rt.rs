@@ -251,7 +251,9 @@ impl Renderer {
     /// The indices of `cmds` after which a frame's ray tracing runs: each
     /// frame's last native model or level item.
     pub(crate) fn rt_points(&self, cmds: &[Command]) -> Vec<usize> {
-        if !self.rt_enabled() && !self.atmos_on() && !self.world_fx_on() && !self.sky_on() {
+        if !self.rt_enabled() && !self.atmos_on() && !self.world_fx_on() && !self.sky_on()
+            && !crate::embers::embers_on()
+        {
             return Vec::new();
         }
         let mut out = Vec::new();
@@ -412,10 +414,12 @@ impl Renderer {
         let wet = self.world_fx().effective().wet;
         // Dynamic lights: the newest native frame's game lights.
         let dyn_mode = dynamic_lights_mode();
-        let dyn_lights = if dyn_mode > 0 { self.native.values().next_back().map(|f| f.lights.clone()) } else { None };
+        let flicker = crate::embers::fire_flicker_on();
+        let dyn_lights = if dyn_mode > 0 || flicker { self.native.values().next_back().map(|f| f.lights.clone()) } else { None };
         let rt = self.scene.rt.as_mut().expect("enabled");
         rt.set_wetness(wet);
         rt.set_dynamic_lights(dyn_mode);
+        rt.set_fire_flicker(flicker);
         if let Some(l) = dyn_lights {
             rt.set_scene_lights(&l, dyn_time());
         }

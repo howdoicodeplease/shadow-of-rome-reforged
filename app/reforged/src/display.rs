@@ -353,6 +353,12 @@ pub struct Display {
     /// torches and moon traced with soft shadows, fires flicker (needs ray
     /// tracing; `sor_render::DYN_LIGHTS`). 0 off, 1 on, 2 strong.
     pub dyn_lights: u8,
+    /// Fire flicker (`fire_flicker = on|off`): fires flicker in the traced
+    /// dynamic lights and in path tracing; off keeps them steady.
+    pub fire_flicker: bool,
+    /// Fire embers (`fire_embers = on|off`): glowing sparks rise from
+    /// campfires, torches and braziers (renderer only).
+    pub fire_embers: bool,
     /// DLSS Ray Reconstruction as the path tracer's denoiser
     /// (`ray_reconstruction`), when the GPU and build have it; else our own.
     pub ray_reconstruction: bool,
@@ -635,6 +641,12 @@ pub fn language_index(l: Language) -> usize {
 }
 
 impl Display {
+    /// The game's light list is read (`sor_machine::native::lights`) when
+    /// dynamic lights, fire flicker or embers need it.
+    pub fn fire_lights_read(&self) -> bool {
+        self.dyn_lights > 0 || self.fire_flicker || self.fire_embers
+    }
+
     /// Reads `display.ini` in `dir`, writing it with the defaults if it is
     /// missing. Unknown or broken lines keep their defaults.
     pub fn load(dir: &Path) -> Display {
@@ -663,6 +675,8 @@ impl Display {
             rt_full: false,
             path_tracing: false,
             dyn_lights: 1,
+            fire_flicker: true,
+            fire_embers: true,
             ray_reconstruction: true,
             anti_aliasing: sor_render::AntiAliasing::Off,
             upscaling: sor_render::UpscaleQuality::Native,
@@ -982,6 +996,16 @@ impl Display {
                         None => eprintln!("display.ini: unknown dynamic_lights {v}"),
                     }
                 }
+                "fire_flicker" => match v.trim().to_ascii_lowercase().as_str() {
+                    "on" => self.fire_flicker = true,
+                    "off" => self.fire_flicker = false,
+                    v => eprintln!("display.ini: unknown fire_flicker {v}"),
+                },
+                "fire_embers" => match v.trim().to_ascii_lowercase().as_str() {
+                    "on" => self.fire_embers = true,
+                    "off" => self.fire_embers = false,
+                    v => eprintln!("display.ini: unknown fire_embers {v}"),
+                },
                 "path_tracing" => match v.trim().to_ascii_lowercase().as_str() {
                     "on" => self.path_tracing = true,
                     "off" => self.path_tracing = false,
@@ -1110,6 +1134,12 @@ impl Display {
         if p == FxPreset::Original {
             self.dyn_lights = 0;
         }
+        // Fire flicker and embers (their own lines, so other rows' edits
+        // merge).
+        if p == FxPreset::Original {
+            self.fire_flicker = false;
+            self.fire_embers = false;
+        }
         // Detailed crowd (its own lines, so other rows' edits merge).
         if p == FxPreset::Original {
             self.crowd = false;
@@ -1218,6 +1248,10 @@ impl Display {
              # dynamic lights (with ray tracing on): fires, torches and the moon cast soft traced\n\
              # shadows and fires flicker: off, on or strong (more firelight)\n\
              dynamic_lights = {}\n\
+             # fires flicker (dynamic lights and path tracing): on or off\n\
+             fire_flicker = {}\n\
+             # glowing embers rise from fires: on or off\n\
+             fire_embers = {}\n\
              # anti-aliasing on the 3D (the HUD and text stay sharp): off, taa, dlss or fsr\n\
              # (dlss: NVIDIA, needs a build with DLSS, an RTX GPU and Vulkan, otherwise fsr)\n\
              anti_aliasing = {}\n\
@@ -1360,6 +1394,8 @@ impl Display {
             if self.path_tracing { "on" } else { "off" },
             if self.ray_reconstruction { "on" } else { "off" },
             sor_render::DYN_LIGHTS[self.dyn_lights.min(2) as usize],
+            if self.fire_flicker { "on" } else { "off" },
+            if self.fire_embers { "on" } else { "off" },
             self.anti_aliasing.name(),
             self.upscaling.name(),
             self.sharpening,
@@ -1676,6 +1712,8 @@ mod tests {
             rt_full: false,
             path_tracing: false,
             dyn_lights: 1,
+            fire_flicker: true,
+            fire_embers: true,
             ray_reconstruction: true,
             anti_aliasing: sor_render::AntiAliasing::Off,
             upscaling: sor_render::UpscaleQuality::Native,

@@ -2063,6 +2063,9 @@ impl GameRt {
         }
         let Some(f) = self.collect(gpu, target, &items, true) else { return false };
         let Frame { t0, size, pfw, wfp, eye, lights, ambient, draws, stage_calls, model_calls, model_idx, mut st, pt_model_verts, point_lights, .. } = f;
+        // Fires flicker in the path tracer too (F1 "Fire flicker").
+        let mut point_lights = point_lights;
+        self.pt_fire_lights(&mut point_lights);
         self.vol = VolFrame::new(wfp, eye, &lights, size);
         self.ensure_pt(gpu, size);
         let prev = self.prev_pixel_from_world.unwrap_or(pfw);

@@ -136,6 +136,10 @@ enum Item {
     PathTracing,
     /// Dynamic lights off / on / strong (`Display::dyn_lights`).
     DynamicLights,
+    /// Fire flicker on/off (`Display::fire_flicker`).
+    FireFlicker,
+    /// Fire embers on/off (`Display::fire_embers`).
+    FireEmbers,
     /// DLSS Ray Reconstruction (`Display::ray_reconstruction`).
     RayReconstruction,
     /// Anti-aliasing off / TAA / DLSS (`Display::anti_aliasing`).
@@ -334,6 +338,11 @@ fn items(tab: usize) -> Vec<Item> {
             // rows' edits merge).
             if let Some(i) = v.iter().position(|x| matches!(x, RayTracingStyle)) {
                 v.insert(i + 1, DynamicLights);
+            }
+            // Fire flicker and embers, after Dynamic lights (own lines).
+            if let Some(i) = v.iter().position(|x| matches!(x, DynamicLights)) {
+                v.insert(i + 1, FireEmbers);
+                v.insert(i + 1, FireFlicker);
             }
             // Cloth physics, before Persistent bodies (own lines, so other
             // rows' edits merge).
@@ -911,7 +920,17 @@ impl SettingsMenu {
             }
             Item::DynamicLights => {
                 d.dyn_lights = cycle(d.dyn_lights.min(2) as usize, sor_render::DYN_LIGHTS.len()) as u8;
-                sor_machine::native::lights::set_enabled(d.dyn_lights > 0);
+                sor_machine::native::lights::set_enabled(d.fire_lights_read());
+                fx.rt = true;
+            }
+            Item::FireFlicker => {
+                d.fire_flicker = !d.fire_flicker;
+                sor_machine::native::lights::set_enabled(d.fire_lights_read());
+                fx.rt = true;
+            }
+            Item::FireEmbers => {
+                d.fire_embers = !d.fire_embers;
+                sor_machine::native::lights::set_enabled(d.fire_lights_read());
                 fx.rt = true;
             }
             Item::AntiAliasing => {
@@ -1247,7 +1266,7 @@ impl SettingsMenu {
                 d.apply_preset(P::CHOICES[j]);
                 sor_machine::native::cloth::set_enabled(d.cloth);
                 sor_machine::native::crowd::set_enabled(d.crowd);
-                sor_machine::native::lights::set_enabled(d.dyn_lights > 0);
+                sor_machine::native::lights::set_enabled(d.fire_lights_read());
                 sor_render::set_foliage(d.foliage);
                 if P::CHOICES[j] == P::Original {
                     // The Original effects preset is the game as it was,
@@ -2565,6 +2584,8 @@ fn save(item: Item, ctx: &mut Ctx) {
         | Item::RayTracing
         | Item::RayTracingStyle
         | Item::DynamicLights
+        | Item::FireFlicker
+        | Item::FireEmbers
         | Item::PathTracing
         | Item::RayReconstruction
         | Item::AntiAliasing
@@ -2672,6 +2693,8 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::RayTracing => "Ray tracing".into(),
         Item::RayTracingStyle => "Ray tracing style".into(),
         Item::DynamicLights => "Dynamic lights".into(),
+        Item::FireFlicker => "Fire flicker".into(),
+        Item::FireEmbers => "Fire embers".into(),
         Item::PathTracing => "Path tracing".into(),
         Item::RayReconstruction => "Ray Reconstruction".into(),
         Item::AntiAliasing => "Anti-aliasing".into(),
@@ -2828,6 +2851,8 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         Item::RayTracing => ["Off", "Shadows", "Medium", "High", "Ultra"][d.ray_tracing.min(4) as usize].into(),
         Item::RayTracingStyle => if d.rt_full { "Full" } else { "Faithful" }.into(),
         Item::DynamicLights => ["Off", "On", "Strong"][d.dyn_lights.min(2) as usize].into(),
+        Item::FireFlicker => if d.fire_flicker { "On" } else { "Off" }.into(),
+        Item::FireEmbers => if d.fire_embers { "On" } else { "Off" }.into(),
         Item::PathTracing => if d.path_tracing { "On" } else { "Off" }.into(),
         Item::RayReconstruction => if d.ray_reconstruction { "On" } else { "Off" }.into(),
         Item::AntiAliasing => match d.anti_aliasing {
@@ -3034,6 +3059,8 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::PathTracing => "Lights the 3D with path tracing: the sun, torches and other lights cast real shadows from everything, light bounces between surfaces and shiny parts get traced reflections. It replaces the game's own lighting, so it looks less like the original. Needs a GPU with ray tracing (Vulkan for now); heavy. Off keeps the original lighting.".into(),
         Item::RayReconstruction => "Uses NVIDIA DLSS Ray Reconstruction to clean up the path tracer's noise: sharper, steadier light than the built-in denoiser. Needs an RTX GPU, a recent driver and a build with DLSS; otherwise the built-in denoiser is used. Only matters with Path tracing on.".into(),
         Item::DynamicLights => "Turns the game's own light sources into real lights: campfires, torches and braziers flicker and throw soft shadows of characters (and, with the Full style, of levels and props) that move with the flames, and at night the moon lights the ground and casts shadows. Strong adds more firelight. Needs Ray tracing on (any level). Off keeps the game's lighting; the Original effects preset turns it off.".into(),
+        Item::FireFlicker => "Campfires, torches and braziers flicker: their light pulses and sways with the flames, in Dynamic lights and in Path tracing (needs one of them on to be seen). Off keeps fires steady; the Original effects preset turns it off.".into(),
+        Item::FireEmbers => "Glowing embers rise from campfires, torches and braziers, drift and cool from orange to red. Works with or without ray tracing. Off shows the game's fires as they were; the Original effects preset turns it off.".into(),
         Item::RayTracingStyle => "Faithful keeps the game's own lighting look: only characters cast shadows and nothing gets darker than the original. Full lets levels and props cast shadows too, removes that floor and doubles the bounce light: more real, less like the original, and it can get dark indoors. Only matters with Ray tracing on.".into(),
         Item::RayTracing => "Ray-traced lighting on characters and levels, drawn over the game's own light. Shadows: characters cast real shadows. Medium adds ambient occlusion. High adds bounce light, reflections and PBR highlights. Ultra traces at full resolution. Needs a GPU with ray tracing; the game itself is unchanged.".into(),
         Item::Renderer3d => "PC draws each game frame's 3D into a picture of its own, the size of your screen, so in-between frames only redraw the 3D (much cheaper, so more of them fit). Original draws into the PS2's frame buffers as before. Both look the same; scenes the PC way cannot draw yet fall back to Original by themselves.".into(),

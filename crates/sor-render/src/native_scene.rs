@@ -215,7 +215,7 @@ const TEXTURE_FRAMES: u64 = 120;
 /// (`sor_vu1::vif::widen`): the widescreen squeeze about the screen centre
 /// and the field of view, so native 3D lands exactly where the GS path's
 /// does.
-fn widen(wc: &mut Mat4, ws: &mut Mat4, kx: f32, ky: f32) {
+pub(crate) fn widen(wc: &mut Mat4, ws: &mut Mat4, kx: f32, ky: f32) {
     const C: f32 = 2048.0;
     for c in 0..4 {
         wc[c][0] *= kx;
