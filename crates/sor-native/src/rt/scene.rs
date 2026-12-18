@@ -71,13 +71,16 @@ pub struct RtInstance {
     pub transform: [f32; 12],
     pub material: PbrId,
     pub mask: u8,
+    /// Cut-out: hits are tested against the texture's alpha even though
+    /// the mesh was built opaque (level groups drawn with an alpha test).
+    pub cutout: bool,
 }
 
 impl RtInstance {
     pub const IDENTITY: [f32; 12] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
 
     pub fn new(mesh: u64, material: PbrId) -> Self {
-        RtInstance { mesh, transform: Self::IDENTITY, material, mask: MASK_ALL }
+        RtInstance { mesh, transform: Self::IDENTITY, material, mask: MASK_ALL, cutout: false }
     }
 }
 
@@ -477,7 +480,7 @@ impl RtScene {
             let material = (inst.material.0 as usize).min(self.materials.len() - 1) as u32;
             table.push(GpuInstance { first_index: m.first_index, base_vertex: m.first_vertex, material, flags: m.dynamic as u32 });
             triangles += m.desc.index_count as u64 / 3;
-            tlas_instances.push(TlasInstance { blas: m.blas.expect("made"), transform: inst.transform, custom_index: slot as u32, mask: inst.mask });
+            tlas_instances.push(TlasInstance { blas: m.blas.expect("made"), transform: inst.transform, custom_index: slot as u32, mask: inst.mask, cutout: inst.cutout });
         }
         if table.is_empty() {
             table.push(GpuInstance::zeroed());

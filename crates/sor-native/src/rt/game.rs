@@ -476,6 +476,8 @@ struct TexInfo {
     /// Lowest texel alpha (PS2 scale, 0x80 = 1.0): a part whose alpha test
     /// every texel passes is traced as opaque (no any-hit work).
     min_alpha: u8,
+    /// `full` holds the PS2's alpha doubled (every texel was <= 0x80).
+    ps2_alpha: bool,
 }
 
 enum Collected {
@@ -671,6 +673,13 @@ struct Frame {
     st: GameRtStats,
     pt_model_verts: Vec<PtVertex>,
     point_lights: Vec<RtLight>,
+}
+
+/// Alpha-tested draws cut in the prepass and level groups traced as
+/// cut-out (`SOR_RT_CUTOUT=0`: off, everything solid as before).
+fn cutout_prepass_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("SOR_RT_CUTOUT").map_or(true, |v| v != "0"))
 }
 
 /// Side of the path tracer's albedo layers.
@@ -1451,6 +1460,7 @@ impl GameRt {
                 mean,
                 roughness,
                 min_alpha,
+                ps2_alpha: rgba[..(w * h * 4) as usize].chunks_exact(4).all(|c| c[3] <= 0x80),
             },
         );
     }
@@ -1974,6 +1984,7 @@ impl GameRt {
                                     pad = self.pt_pad(tex, false);
                                     pad[1] = if fill_on { 0.5 } else { 0.0 };
                                 }
+                                self.cut_pad(&d.material, tex, &mut pad);
                                 draws.push(PreDraw {
                                     model: place,
                                     params: [rough, metal, KIND_MODEL, is_shiny as u32 as f32],
@@ -2062,6 +2073,7 @@ impl GameRt {
                             }
                             model_idx.extend(indices.iter().map(|i| i + base));
                             model_calls.push((draws.len() as u32, first, indices.len() as u32));
+                            self.cut_pad(&d.material, tex, &mut pad);
                             draws.push(PreDraw {
                                 model: identity,
                                 params: [rough, metal, KIND_MODEL, is_shiny as u32 as f32],
@@ -2173,13 +2185,17 @@ impl GameRt {
                             }
                             let (pid, rough, metal) = self.material(tex, true, false);
                             let mask = if self.tuning.level_shadows || pt { MASK_ALL } else { MASK_ALL & !MASK_SHADOW };
+                            let mut pad = if pt { self.pt_pad(tex, true) } else { [0.0; 40] };
+                            // Alpha-tested groups (foliage): see-through
+                            // texels neither block rays nor fill the prepass.
+                            let cutout = self.cut_pad(&m, tex, &mut pad) && !self.tuning.force_opaque;
                             self.scene.add_instance(RtInstance {
                                 transform,
                                 mask,
+                                cutout,
                                 ..RtInstance::new(skey, pid)
                             });
                             stage_calls.push((draws.len() as u32, d.mesh, g));
-                            let pad = if pt { self.pt_pad(tex, true) } else { [0.0; 40] };
                             draws.push(PreDraw {
                                 model,
                                 params: [rough, metal, KIND_LEVEL, 0.0],
@@ -2283,6 +2299,8 @@ impl GameRt {
             gpu.write_buffer(self.model_ibuf, 0, bytemuck::cast_slice(&model_idx));
         }
         let map_image = self.maps.sync(gpu);
+        // Cut-out draws' alpha (`cut_pad`).
+        let albedo_image = self.sync_albedo(gpu);
         let bank_bufs = if bank_calls.is_empty() { None } else { self.bank_pool.sync(gpu, false) };
 
         // 1. Acceleration structures (the screen-space tracer needs none).
@@ -2306,13 +2324,14 @@ impl GameRt {
             let frame = Bind::new(0, 0, uniform(self.pre_frame_buf, PRE_FRAME_SIZE));
             let maps = Bind::new(2, 0, Res::Texture(map_image));
             let sampler = Bind::new(2, 1, Res::Sampler(self.map_sampler));
+            let albedo = Bind::new(2, 2, Res::Texture(albedo_image));
             let per_draw = |slot: u32| Bind::new(1, 0, Res::Uniform { buffer: self.pre_draw_buf, offset: slot as u64 * PRE_DRAW_STRIDE, size: PRE_DRAW_STRIDE });
-            let binds: Vec<[Bind; 4]> = stage_calls
+            let binds: Vec<[Bind; 5]> = stage_calls
                 .iter()
                 .map(|c| c.0)
                 .chain(model_calls.iter().map(|c| c.0))
                 .chain(bank_calls.iter().map(|c| c.0))
-                .map(|slot| [frame, per_draw(slot), maps, sampler])
+                .map(|slot| [frame, per_draw(slot), maps, sampler, albedo])
                 .collect();
             let mut calls: Vec<Draw> = Vec::with_capacity(binds.len());
             for (k, &(_, key, g)) in stage_calls.iter().enumerate() {
@@ -2464,6 +2483,30 @@ impl GameRt {
         let mean = tex.and_then(|id| self.textures.get(&id)).map_or([0.5f32.powf(2.2); 3], |t| t.mean);
         pad[4..8].copy_from_slice(&[mean[0], mean[1], mean[2], 1.0]);
         pad
+    }
+
+    /// A draw's alpha test as the prepass applies it (pad[8..10]): its
+    /// albedo layer and the cut-off in that layer's alpha, so see-through
+    /// texels of foliage, tassels and grates leave the prepass empty (the
+    /// composite then leaves the picture behind them alone). None when the
+    /// draw has no alpha test or every texel passes it.
+    fn cut_pad(&mut self, m: &crate::items::Material, tex: Option<u64>, pad: &mut [f32; 40]) -> bool {
+        if !cutout_prepass_on() {
+            return false;
+        }
+        let Some(r) = m.alpha_ref else { return false };
+        let Some(t) = tex.and_then(|id| self.textures.get(&id)) else { return false };
+        if !m.tcc || t.min_alpha >= r {
+            return false;
+        }
+        let cut = if t.ps2_alpha { (2.0 * r as f32 - 1.0).max(0.5) / 255.0 } else { (r as f32 - 0.5).max(0.5) / 255.0 };
+        let slot = self.albedo_slot(tex);
+        if slot < 0.0 {
+            return false;
+        }
+        pad[8] = slot;
+        pad[9] = cut;
+        true
     }
 
     /// The albedo layer of texture `tex` (-1: none, the draw uses its mean

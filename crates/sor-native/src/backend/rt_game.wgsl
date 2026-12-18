@@ -34,6 +34,11 @@ struct PreDraw {
     // Texture-pack maps: slot (-1 none), bits (1 normal, 2 roughness,
     // 4 metal, 8 ao).
     maps: vec4<f32>,
+    // The path tracer's two vectors (`pt_game.wgsl`).
+    pt0: vec4<f32>,
+    pt1: vec4<f32>,
+    // Alpha test: x albedo layer, y cut-off in its alpha (0: none).
+    cut: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> pf: PreFrame;
@@ -42,6 +47,9 @@ struct PreDraw {
 // step writes it), then roughness / metal / ao.
 @group(2) @binding(0) var pack_maps: texture_2d_array<f32>;
 @group(2) @binding(1) var pack_samp: sampler;
+// The game's textures, 256 x 256 per layer (`game::AlbedoStore`): alpha for
+// cut-out draws.
+@group(2) @binding(2) var albedo_layers: texture_2d_array<f32>;
 
 struct PreOut {
     @builtin(position) pos: vec4<f32>,
@@ -82,6 +90,12 @@ fn fs_pre(i: PreOut) -> PreTargets {
     let dp2 = dpdy(i.world);
     let du1 = dpdx(i.uv);
     let du2 = dpdy(i.uv);
+    // See-through texels of alpha-tested draws (foliage, tassels): no
+    // surface here, as the game drew none.
+    let cut_a = textureSampleGrad(albedo_layers, pack_samp, i.uv, i32(max(pd.cut.x, 0.0)), du1, du2).a;
+    if pd.cut.y > 0.0 && cut_a < pd.cut.y {
+        discard;
+    }
     // Wet ground (levels only), from the geometric normal.
     let wet = select(0.0, rt_wetness(i.world, n, pf.size.z, pf.size.w), pd.params.z > 0.75);
     var rough = pd.params.x;

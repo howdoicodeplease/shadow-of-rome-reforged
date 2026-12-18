@@ -118,8 +118,8 @@ fn tlas_two_instances_masks() {
     assert!(g.ray_tracing(), "device has no ray query");
     let s = scene(&mut g, 0.0);
     let inst = [
-        TlasInstance { blas: s.blas, transform: A, custom_index: 7, mask: 1 },
-        TlasInstance { blas: s.blas, transform: B, custom_index: 42, mask: 2 },
+        TlasInstance { blas: s.blas, transform: A, custom_index: 7, mask: 1, cutout: false },
+        TlasInstance { blas: s.blas, transform: B, custom_index: 42, mask: 2, cutout: false },
     ];
     let px = trace(&mut g, &s, &inst);
     for y in 0..SIZE {
@@ -140,7 +140,7 @@ fn tlas_two_instances_masks() {
 fn blas_rebuilt_with_moved_vertices() {
     let Some(mut g) = gpu() else { return };
     let s = scene(&mut g, 0.0);
-    let inst = [TlasInstance { blas: s.blas, transform: A, custom_index: 5, mask: 0xff }];
+    let inst = [TlasInstance { blas: s.blas, transform: A, custom_index: 5, mask: 0xff, cutout: false }];
     let first = trace(&mut g, &s, &inst);
     assert_eq!(first[0], 5.0);
     assert!((first[1] - 8.0).abs() < 1e-4, "{:?}", &first[..4]);
@@ -156,7 +156,7 @@ fn blas_rebuilt_with_moved_vertices() {
     g.destroy_blas(s.blas);
     let blas2 = g.create_blas(&BlasDesc { vertex_count: 3, index_count: 3, opaque: true, fast_build: false, micromap: None });
     let s2 = Scene { blas: blas2, ..s };
-    let third = trace(&mut g, &s2, &[TlasInstance { blas: blas2, transform: A, custom_index: 9, mask: 0xff }]);
+    let third = trace(&mut g, &s2, &[TlasInstance { blas: blas2, transform: A, custom_index: 9, mask: 0xff, cutout: false }]);
     assert_eq!(third[0], 9.0);
     assert!((third[1] - 11.0).abs() < 1e-4);
     assert_eq!(g.validation_errors(), 0);

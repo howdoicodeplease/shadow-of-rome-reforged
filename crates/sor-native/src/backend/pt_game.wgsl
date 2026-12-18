@@ -35,6 +35,8 @@ struct PtPreDraw {
     pt: vec4<f32>,
     // Linear colour when there is no albedo layer.
     base: vec4<f32>,
+    // Alpha test: x albedo layer, y cut-off in its alpha (0: none).
+    cut: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> pf: PtPreFrame;
@@ -91,6 +93,11 @@ fn fs_pt(i: PtPreOut) -> PtPreTargets {
     let dp2 = dpdy(i.world);
     let du1 = dpdx(i.uv);
     let du2 = dpdy(i.uv);
+    // See-through texels of alpha-tested draws: no surface here.
+    let cut_a = textureSampleGrad(albedo_layers, pack_samp, i.uv, i32(max(pd.cut.x, 0.0)), du1, du2).a;
+    if pd.cut.y > 0.0 && cut_a < pd.cut.y {
+        discard;
+    }
     // Wet ground (levels only), from the geometric normal.
     let wet = select(0.0, rt_wetness(i.world, n, pf.size.z, pf.size.w), pd.params.z > 0.75);
     var rough = pd.params.x;

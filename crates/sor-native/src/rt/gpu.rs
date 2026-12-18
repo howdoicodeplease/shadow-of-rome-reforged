@@ -251,6 +251,9 @@ pub struct TlasInstance {
     /// `rq.committed_instance_custom_data` (24 bits).
     pub custom_index: u32,
     pub mask: u8,
+    /// Trace the mesh as non-opaque (cut-out texels tested per hit) even
+    /// when it was built opaque: level groups drawn with an alpha test.
+    pub cutout: bool,
 }
 
 /// Colour attachment of a render pass.

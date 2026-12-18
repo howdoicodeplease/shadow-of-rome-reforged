@@ -1335,7 +1335,13 @@ impl RtGpu for RtVk {
             .iter()
             .map(|i| {
                 let b = self.blases.get(i.blas.0 as usize).and_then(|b| b.as_ref()).expect("rt_vk: instance of a destroyed BLAS");
-                vrt::instance(i.transform, i.custom_index, i.mask, vk::GeometryInstanceFlagsKHR::empty(), b.accel.address)
+                vrt::instance(
+                    i.transform,
+                    i.custom_index,
+                    i.mask,
+                    if i.cutout { vk::GeometryInstanceFlagsKHR::FORCE_NO_OPAQUE } else { vk::GeometryInstanceFlagsKHR::empty() },
+                    b.accel.address,
+                )
             })
             .collect();
         // BLAS builds with scratch ranges one after another.

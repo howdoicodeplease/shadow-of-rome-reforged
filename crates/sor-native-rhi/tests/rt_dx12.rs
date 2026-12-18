@@ -133,9 +133,9 @@ fn blas_tlas_two_instances() {
     let tlas = g.create_tlas(4);
     let instances = [
         // A: left half (x < 8 fully), t = 10.
-        TlasInstance { blas, transform: translate(0.0, 0.0), custom_index: 7, mask: 0x01 },
+        TlasInstance { blas, transform: translate(0.0, 0.0), custom_index: 7, mask: 0x01, cutout: false },
         // B: moved right by 8 and up to z = 2 (t = 8): every pixel x >= 8.
-        TlasInstance { blas, transform: translate(8.0, 2.0), custom_index: 0x00ab_cdef, mask: 0x02 },
+        TlasInstance { blas, transform: translate(8.0, 2.0), custom_index: 0x00ab_cdef, mask: 0x02, cutout: false },
     ];
     let build = [BlasBuild { blas, vertices: verts, first_vertex: 0, vertex_stride: 12, indices: idx, first_index: 0 }];
     g.build_acceleration_structures(&build, tlas, &instances);
@@ -183,7 +183,7 @@ fn blas_rebuilt_with_moved_vertices() {
     g.write_buffer(idx, 0, &bytes_u32(&[0, 1, 2]));
     let blas = g.create_blas(&BlasDesc { vertex_count: 3, index_count: 3, opaque: true, fast_build: true, micromap: None });
     let tlas = g.create_tlas(1);
-    let instances = [TlasInstance { blas, transform: translate(0.0, 0.0), custom_index: 3, mask: 0xff }];
+    let instances = [TlasInstance { blas, transform: translate(0.0, 0.0), custom_index: 3, mask: 0xff, cutout: false }];
     let build = [BlasBuild { blas, vertices: verts, first_vertex: 0, vertex_stride: 12, indices: idx, first_index: 0 }];
     // Frame 1: z = 0 (t = 10). Frame 2: the same BLAS rebuilt at z = 3.
     for (z, want_t) in [(0.0, 10.0), (3.0, 7.0)] {

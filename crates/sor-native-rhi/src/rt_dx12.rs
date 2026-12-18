@@ -1440,7 +1440,14 @@ impl RtGpu for RtDx12 {
         }
         let descs: Vec<InstanceDesc> = instances
             .iter()
-            .map(|i| InstanceDesc::new(i.transform, i.custom_index, i.mask, self.blases.get(i.blas.0).buf.address()))
+            .map(|i| {
+                let mut d = InstanceDesc::new(i.transform, i.custom_index, i.mask, self.blases.get(i.blas.0).buf.address());
+                if i.cutout {
+                    // D3D12_RAYTRACING_INSTANCE_FLAG_FORCE_NON_OPAQUE.
+                    d.hit_group_flags |= 0x8 << 24;
+                }
+                d
+            })
             .collect();
         let bytes = InstanceDesc::bytes(&descs);
         let (_, _, va) = self.stage(bytes.len() as u64, D3D12_RAYTRACING_INSTANCE_DESCS_BYTE_ALIGNMENT as u64, |m| m[..bytes.len()].copy_from_slice(bytes));

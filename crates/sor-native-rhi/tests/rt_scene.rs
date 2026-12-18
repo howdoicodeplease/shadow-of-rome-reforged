@@ -344,8 +344,16 @@ fn opacity_micromaps_keep_cut_out_shadows() {
     cut_out_shadows(Omm::AllOpaque);
 }
 
+/// A level group built opaque but drawn with an alpha test: the instance
+/// forces it non-opaque, so its clear texels let light through.
+#[test]
+fn opaque_built_cut_out_instances_cast_cut_out_shadows() {
+    cut_out_shadows(Omm::ForcedByInstance);
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Omm {
+    ForcedByInstance,
     None,
     Baked,
     AllOpaque,
@@ -363,7 +371,7 @@ fn cut_out_shadows(omm: Omm) {
     let key = w.next_key;
     w.next_key += 1;
     let micromap = match omm {
-        Omm::None => None,
+        Omm::None | Omm::ForcedByInstance => None,
         Omm::Baked => {
             let b = sor_native::rt::omm::bake_texture(&AlbedoImage { width: 16, height: 16, rgba: &rgba }, &sheet_mesh.0, &sheet_mesh.1, false).expect("stripes are known");
             assert!(b.index.iter().any(|&i| i != -4));
@@ -374,15 +382,16 @@ fn cut_out_shadows(omm: Omm) {
             w.gpu.create_micromap(&sor_native::rt::gpu::MicromapData { level: 3, data: &[], triangles: &[], index: &index })
         }
     };
-    assert_eq!(micromap.is_some(), omm != Omm::None);
-    w.scene.add_static(key, &RtMesh { vertices: &sheet_mesh.0, indices: &sheet_mesh.1, opaque: false, micromap });
+    assert_eq!(micromap.is_some(), !matches!(omm, Omm::None | Omm::ForcedByInstance));
+    let forced = omm == Omm::ForcedByInstance;
+    w.scene.add_static(key, &RtMesh { vertices: &sheet_mesh.0, indices: &sheet_mesh.1, opaque: forced, micromap });
     let cam = PinholeCamera::look_at([0.0, 1.6, 9.0], [0.0, 0.0, 0.0], 50.0, [W, H]);
     // The prepass sees only the floor (the sheet is not in the CPU scene).
     let (pre, depth, normal) = w.prepass(&cam);
     let mut view = w.view(raw(RtSettings::preset(RtQuality::Shadows)));
     let shot = render(&mut w, &mut view, &cam, depth, normal, &[sun([0.0, 1.0, 0.0])], [0.0; 3], 1, &mut |s| {
         s.add_instance(RtInstance::new(ground, grey));
-        s.add_instance(RtInstance::new(key, grate));
+        s.add_instance(RtInstance { cutout: forced, ..RtInstance::new(key, grate) });
     });
     // Under the opaque half (u < 0.5, x from -3 to 0) the floor is dark;
     // under the clear half it is lit.
