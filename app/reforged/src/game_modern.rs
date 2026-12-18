@@ -179,6 +179,7 @@ impl State {
         display.modern.apply(&shake);
         if let Some(m) = machine {
             sor_machine::comfort::install(m, shake.clone());
+            sor_machine::subtitles::install(m, sor_machine::subtitles::global().clone());
             sor_machine::stats::install(m, stats.clone());
         }
         let (pics_tx, pics) = channel();

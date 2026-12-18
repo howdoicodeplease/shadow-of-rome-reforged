@@ -504,7 +504,7 @@ mod tests {
     #[ignore]
     fn shot() {
         let Ok(out) = std::env::var("SOR_TRAVEL_SHOT") else { return };
-        let (w, h) = (1920u32, 1080u32);
+        let (w, h) = crate::ui::shot_size();
         let mut back = vec![40u8; (w * h * 4) as usize];
         if let Some(Ok(f)) = std::env::var("SOR_TRAVEL_BACKDROP").ok().map(std::fs::File::open) {
             let mut r = png::Decoder::new(std::io::BufReader::new(f)).read_info().unwrap();

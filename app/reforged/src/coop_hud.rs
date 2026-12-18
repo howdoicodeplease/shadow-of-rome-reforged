@@ -60,6 +60,14 @@ pub fn read(m: &mut sor_machine::Machine, revives: bool) -> Option<P2Bar> {
 /// Where the bars go for a picture rectangle `r` (x, y, w, h): canvas size
 /// and top-left corner. One row per bar, then one for the revive line
 /// (drawn only while someone is down).
+/// The part of the picture `r` the HUD spreads over (`hud_aspect`, width
+/// over height; infinite = the whole picture, as the renderer's
+/// `Settings::hud_aspect`), centred.
+pub fn hud_area(r: [f32; 4], hud_aspect: f32) -> [f32; 4] {
+    let w = if hud_aspect.is_finite() && hud_aspect > 0.0 { r[2].min(r[3] * hud_aspect.max(4.0 / 3.0)) } else { r[2] };
+    [r[0] + (r[2] - w) / 2.0, r[1], w, r[3]]
+}
+
 pub fn layout(r: [f32; 4], rows: u32) -> (u32, u32, u32, u32) {
     let w = (r[3] * 0.42).round().max(120.0) as u32;
     let h = (rows.max(1) + 1) * (r[3] * 0.05).round().max(18.0) as u32;
@@ -124,6 +132,17 @@ mod tests {
         assert!(y < 100 && h > 0);
         let c = paint(&Fonts::new(), w, h, bar);
         assert_eq!((c.w, c.h), (w, h));
+    }
+
+    #[test]
+    fn bar_follows_the_hud_area_on_ultrawide() {
+        let r = [0.0, 0.0, 5120.0, 1440.0];
+        assert_eq!(hud_area(r, f32::INFINITY), r);
+        let a = hud_area(r, 16.0 / 9.0);
+        assert_eq!(a, [1280.0, 0.0, 2560.0, 1440.0]);
+        let (w, _, x, _) = layout(a, 1);
+        assert!(x + w <= 3840 && x > 2560);
+        assert_eq!(hud_area([0.0, 0.0, 1920.0, 1080.0], 21.0 / 9.0), [0.0, 0.0, 1920.0, 1080.0]);
     }
 
     /// `SOR_MENU_SHOTS=dir cargo test -p reforged coop_hud_shot -- --ignored`

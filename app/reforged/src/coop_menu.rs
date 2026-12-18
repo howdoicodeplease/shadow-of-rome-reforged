@@ -641,6 +641,7 @@ mod tests {
     fn coop_menu_shots() {
         let Some(dir) = std::env::var_os("SOR_MENU_SHOTS") else { return };
         let f = Fonts::new();
+        let (sw, sh) = crate::ui::shot_size();
         let save = |c: &Canvas, name: &str| {
             let file = std::fs::File::create(std::path::Path::new(&dir).join(name)).unwrap();
             let mut e = png::Encoder::new(std::io::BufWriter::new(file), c.w, c.h);
@@ -648,16 +649,16 @@ mod tests {
             e.set_depth(png::BitDepth::Eight);
             e.write_header().unwrap().write_image_data(&c.bytes()).unwrap();
         };
-        save(&paint_screen(&f, 1920, 1080, 1, false), "coop-screen.png");
-        save(&paint_screen(&f, 1920, 1080, 0, true), "coop-screen-p2.png");
-        save(&paint_word(&f, [240.0, 0.0, 1440.0, 1080.0], Line { index: 4, count: 5, lit: true }).0, "coop-word.png");
-        save(&paint_banner(&f, 1920, 1080, 3).0, "coop-banner.png");
+        save(&paint_screen(&f, sw, sh, 1, false), "coop-screen.png");
+        save(&paint_screen(&f, sw, sh, 0, true), "coop-screen-p2.png");
+        save(&paint_word(&f, [(sw as f32 - sh as f32 * 4.0 / 3.0) / 2.0, 0.0, sh as f32 * 4.0 / 3.0, sh as f32], Line { index: 4, count: 5, lit: true }).0, "coop-word.png");
+        save(&paint_banner(&f, sw, sh, 3).0, "coop-banner.png");
         let v = Score { score: [2, 1, 0, 0], fighters: 2, round: 4, result: Some(Some(0)), match_winner: None, ready: true };
-        save(&paint_versus(&f, 1920, 1080, v).0, "versus-round.png");
-        save(&paint_versus(&f, 1920, 1080, Score { score: [3, 1, 0, 0], match_winner: Some(0), ..v }).0, "versus-match.png");
-        save(&paint_versus(&f, 1920, 1080, Score { result: None, ..v }).0, "versus-score.png");
-        save(&paint_versus(&f, 1920, 1080, Score { score: [1, 2, 0, 1], fighters: 4, result: Some(Some(1)), ..v }).0, "versus-4.png");
+        save(&paint_versus(&f, sw, sh, v).0, "versus-round.png");
+        save(&paint_versus(&f, sw, sh, Score { score: [3, 1, 0, 0], match_winner: Some(0), ..v }).0, "versus-match.png");
+        save(&paint_versus(&f, sw, sh, Score { result: None, ..v }).0, "versus-score.png");
+        save(&paint_versus(&f, sw, sh, Score { score: [1, 2, 0, 1], fighters: 4, result: Some(Some(1)), ..v }).0, "versus-4.png");
         let names = [Some("Keyboard".to_string()), Some("DualSense".to_string()), Some("Xbox Wireless Controller".to_string()), None];
-        save(&paint_assign(&f, 1920, 1080, &AssignView { item: Item::Versus, names, ready: true }), "coop-assign.png");
+        save(&paint_assign(&f, sw, sh, &AssignView { item: Item::Versus, names, ready: true }), "coop-assign.png");
     }
 }

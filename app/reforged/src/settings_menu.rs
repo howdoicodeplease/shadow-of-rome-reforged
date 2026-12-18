@@ -424,7 +424,7 @@ fn items(tab: usize) -> Vec<Item> {
             v
         }
         EXTRAS_TAB => {
-            let mut v: Vec<Item> = crate::modern::ROWS.iter().filter(|r| crate::modern::shown(r.id)).map(|r| if r.kind == crate::modern::Kind::Header { Header(r.label) } else { ExRow(r.id) }).collect();
+            let mut v: Vec<Item> = crate::modern::ROWS.iter().filter(|r| crate::modern::shown(r.id) && !crate::modern::IN_GAME_TAB.contains(&r.id)).map(|r| if r.kind == crate::modern::Kind::Header { Header(r.label) } else { ExRow(r.id) }).collect();
             // Stats and achievements after the pop-ups row.
             if let Some(i) = v.iter().position(|x| matches!(x, ExRow(crate::modern::Id::Popups))) {
                 let n = crate::achievements::stat_rows(&Default::default()).len();
@@ -442,6 +442,8 @@ fn items(tab: usize) -> Vec<Item> {
         _ => vec![
             Header("Game options"),
             GameSubtitles,
+            ExRow(crate::modern::Id::SubSize),
+            ExRow(crate::modern::Id::SubBack),
             GameTutorial,
             GameViolence,
             GameBlood,
@@ -3645,7 +3647,7 @@ mod tests {
         let Ok(out) = std::env::var("SOR_MENU_SHOTS") else { return };
         let (mut d, mut c) = fixture("shots");
         let mut po = PadOptions::default();
-        let (w, h) = (1920u32, 1080u32);
+        let (w, h) = crate::ui::shot_size();
         let back = std::env::var("SOR_MENU_BACKDROP").ok().and_then(|p| std::fs::read(p).ok());
         let mut m = SettingsMenu::new();
         m.show(vec![(3840, 2160), (2560, 1440), (1920, 1080)], (3840, 2160), true, 0);

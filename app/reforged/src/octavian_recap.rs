@@ -157,6 +157,34 @@ mod tests {
         }
     }
 
+    /// `SOR_MENU_SHOTS=dir [SOR_SHOT_SIZE=WxH] cargo test -p reforged recap_shot -- --ignored`
+    #[test]
+    #[ignore]
+    fn recap_shot() {
+        let Some(dir) = std::env::var_os("SOR_MENU_SHOTS") else { return };
+        let (w, h) = crate::ui::shot_size();
+        let mut r = Recap::new();
+        r.show(&sor_machine::octavian::MISSIONS[1]);
+        let (c, x0, y0) = r.paint(w, h, "Press Enter to continue").expect("painted");
+        let mut img = vec![30u8; (w * h * 4) as usize];
+        let px = c.straight();
+        for y in 0..c.h {
+            for x in 0..c.w {
+                let s = ((y * c.w + x) * 4) as usize;
+                let a = px[s + 3] as f32 / 255.0;
+                let o = (((y + y0) * w + x + x0) * 4) as usize;
+                for i in 0..3 {
+                    img[o + i] = (px[s + i] as f32 * a + img[o + i] as f32 * (1.0 - a)) as u8;
+                }
+                img[o + 3] = 255;
+            }
+        }
+        for p in img.chunks_mut(4) {
+            p[3] = 255;
+        }
+        crate::bugreport::write_png(&std::path::Path::new(&dir).join(format!("recap-{w}x{h}.png")), w, h, &img).unwrap();
+    }
+
     #[test]
     fn closes_only_after_a_moment() {
         let mut r = Recap::new();

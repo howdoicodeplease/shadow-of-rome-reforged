@@ -66,6 +66,8 @@ pub enum Id {
     VrTurn,
     VrFovea,
     VrRecenter,
+    SubSize,
+    SubBack,
 }
 
 /// Something the game does for a row's button.
@@ -113,6 +115,15 @@ const VR_SNAP_DEG: [f32; 3] = [0.0, 30.0, 45.0];
 pub const VR_UNITS: [f32; 3] = [100.0, 150.0, 70.0];
 /// Parry timing (index = sor_machine::parry::Timing).
 pub const PARRY: &[&str] = &["Off", "Generous", "Normal", "Strict"];
+/// Subtitle size choices and their percent (`sor_machine::subtitles`).
+pub const SUB_SIZES: &[&str] = &["Original", "Large (125%)", "Larger (150%)", "Largest (175%)"];
+pub const SUB_PERCENT: [u32; 4] = [100, 125, 150, 175];
+/// Subtitle background choices (`sor_machine::subtitles::BACKGROUND_ALPHA`).
+pub const SUB_BACKS: &[&str] = &["Off (original)", "Light", "Dark", "Solid"];
+const SUB_BACK_KEYS: [&str; 4] = ["off", "light", "dark", "solid"];
+/// Rows shown in the Game tab beside the game's own Subtitles row, not in
+/// Extras (still kept in `extras.ini`).
+pub const IN_GAME_TAB: &[Id] = &[Id::SubSize, Id::SubBack];
 
 fn pick(list: &[&str], v: &str) -> u8 {
     list.iter().position(|l| l.eq_ignore_ascii_case(v)).unwrap_or(0) as u8
@@ -163,6 +174,8 @@ pub const ROWS: &[Row] = &[
     Row { id: Id::VrFovea, label: "VR foveated rendering", help: "Draws the whole view at a lower resolution and a sharp inset where you look, so the GPU does less work. Eye-tracked follows your eyes when the headset tracks them (Steam Frame) and stays in the middle otherwise; Fixed always keeps the sharp part in the middle. Off draws everything at full resolution.", kind: Kind::Choice(VR_FOVEAS) },
     Row { id: Id::VrTurn, label: "VR turning", help: "How the right stick turns you in VR: smoothly, or in quick 30 or 45 degree steps (more comfortable if smooth turning makes you queasy). Needs the Orbit or First person camera.", kind: Kind::Choice(VR_TURNS) },
     Row { id: Id::VrGestures, label: "VR motion gestures", help: "On: raise your left hand in front of you to guard (shield up), swing your right hand to attack, swing either hand while guarding to parry (Parry row sets the timing; Off = no parry). Off: buttons only. Buttons: right trigger attack, right grip pick up, A sub-weapon, B throw, left grip guard, left trigger lock-on, left stick move, right stick turn.", kind: Kind::Toggle },
+    Row { id: Id::SubSize, label: "Subtitle size", help: "Makes subtitles in movies and cutscenes bigger. They grow from where the game puts them and stay on screen. Conversations in a message box keep their size (the box is a fixed picture). Original is the game's size.", kind: Kind::Choice(SUB_SIZES) },
+    Row { id: Id::SubBack, label: "Subtitle background", help: "A see-through dark band behind subtitles in movies and cutscenes, so they are easy to read on bright pictures. It fades in and out with the text. Off is the original game (no band).", kind: Kind::Choice(SUB_BACKS) },
     Row { id: Id::VrRecenter, label: "Recentre the view (Home)", help: "Makes the way you face now the game camera's forward, at the height your head is now. The Home key does the same while you play.", kind: Kind::Action("Recentre") },
 ];
 
@@ -220,6 +233,10 @@ pub struct Modern {
     pub vr_gestures: bool,
     /// [`VR_TURNS`] index.
     pub vr_turn: u8,
+    /// Subtitle size and background (indices into [`SUB_SIZES`],
+    /// [`SUB_BACKS`]; 0 = original).
+    pub sub_size: u8,
+    pub sub_back: u8,
     action: Option<Action>,
     /// No extras.ini yet: the first start (the game shows the graphics
     /// presets once the title is up).
@@ -254,6 +271,8 @@ impl Default for Modern {
             vr_pitch: false,
             vr_gestures: true,
             vr_turn: 0,
+            sub_size: 0,
+            sub_back: 0,
             action: None,
             first_run: false,
             path: PathBuf::new(),
@@ -342,6 +361,11 @@ impl Modern {
                 "vr_gestures" => m.vr_gestures = on(v),
                 "vr_turn" => m.vr_turn = VR_TURN_KEYS.iter().position(|x| x.eq_ignore_ascii_case(v)).unwrap_or(0) as u8,
                 "parry" => m.parry = pick(PARRY, v),
+                "subtitle_size" => {
+                    let p = v.trim_end_matches('%').trim().parse::<u32>().unwrap_or(100);
+                    m.sub_size = SUB_PERCENT.iter().position(|&x| x == p).unwrap_or(0) as u8;
+                }
+                "subtitle_background" => m.sub_back = SUB_BACK_KEYS.iter().position(|x| x.eq_ignore_ascii_case(v)).unwrap_or(0) as u8,
                 _ => {}
             }
         }
@@ -386,7 +410,10 @@ impl Modern {
              # VR foveated rendering: off, eye (eye-tracked, centre without eye tracking), fixed\n\
              vr_foveated = {}\n\
              # parry: off (original), generous, normal, strict\n\
-             parry = {}\n",
+             parry = {}\n\
+             # subtitles in movies and cutscenes: size 100 (original), 125, 150, 175; background off, light, dark, solid\n\
+             subtitle_size = {}\n\
+             subtitle_background = {}\n",
             self.shake,
             sor_render::access::COLOUR_FILTERS[self.filter as usize % sor_render::access::COLOUR_FILTERS.len()],
             self.filter_strength * 100.0,
@@ -408,6 +435,8 @@ impl Modern {
             VR_TURN_KEYS[self.vr_turn.min(2) as usize],
             VR_FOVEA_KEYS[self.vr_fovea.min(2) as usize],
             PARRY[self.parry.min(3) as usize].to_ascii_lowercase(),
+            SUB_PERCENT[self.sub_size.min(3) as usize],
+            SUB_BACK_KEYS[self.sub_back.min(3) as usize],
         )
     }
 
@@ -451,6 +480,8 @@ impl Modern {
             Id::VrTurn => self.vr_turn as f32,
             Id::VrPitch => b(self.vr_pitch),
             Id::VrGestures => b(self.vr_gestures),
+            Id::SubSize => self.sub_size as f32,
+            Id::SubBack => self.sub_back as f32,
             _ => 0.0,
         }
     }
@@ -527,6 +558,8 @@ impl Modern {
             }
             Id::VrPitch => self.vr_pitch = on,
             Id::VrGestures => self.vr_gestures = on,
+            Id::SubSize => self.sub_size = i.min(SUB_SIZES.len() - 1) as u8,
+            Id::SubBack => self.sub_back = i.min(SUB_BACKS.len() - 1) as u8,
             _ => {}
         }
     }
@@ -583,6 +616,7 @@ impl Modern {
         sor_machine::parry::global().set(sor_machine::parry::Timing::from_u32(self.parry as u32));
         sor_render::access::set_colour_filter(self.filter, self.filter_strength);
         sor_render::access::set_hud_scale(self.hud_scale);
+        sor_machine::subtitles::global().set(SUB_PERCENT[self.sub_size.min(3) as usize], self.sub_back);
     }
 }
 
@@ -598,6 +632,18 @@ mod tests {
         assert_eq!(m.background, 0);
         assert_eq!(m.hud_scale, 1.0);
         assert_eq!(m.parry, 0);
+        assert_eq!((m.sub_size, m.sub_back), (0, 0));
+    }
+
+    #[test]
+    fn subtitles_round_trip() {
+        let mut m = Modern::default();
+        (m.sub_size, m.sub_back) = (2, 3);
+        let n = Modern::parse(&m.to_ini());
+        assert_eq!((n.sub_size, n.sub_back), (2, 3));
+        let o = Modern::parse("subtitle_size = 175%\nsubtitle_background = light");
+        assert_eq!((o.sub_size, o.sub_back), (3, 1));
+        assert_eq!(Modern::parse("subtitle_size = 130").sub_size, 0);
     }
 
     #[test]

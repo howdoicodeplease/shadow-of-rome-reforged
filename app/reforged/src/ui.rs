@@ -640,3 +640,16 @@ mod tests {
         assert!(c.px[(30 * 200 + 160) as usize][0] > 0.9);
     }
 }
+
+/// Window size for the picture tests (`SOR_SHOT_SIZE=WxH`, default
+/// 1920x1080), to check screens at ultrawide sizes.
+#[cfg(test)]
+pub fn shot_size() -> (u32, u32) {
+    std::env::var("SOR_SHOT_SIZE")
+        .ok()
+        .and_then(|s| {
+            let (a, b) = s.split_once('x')?;
+            Some((a.parse().ok()?, b.parse().ok()?))
+        })
+        .unwrap_or((1920, 1080))
+}

@@ -2289,7 +2289,10 @@ impl Game {
         // Player 2's life bar (local co-op), top right of the picture.
         let p2_shown = self.p2_bar.map(|bar| {
             let (w, h) = (gpu.config.width, gpu.config.height);
-            let r = gpu.settings.picture_rect(w, h);
+            // Inside the HUD area (F1 > Display > HUD area), so on an
+            // ultrawide screen it sits where player 1's HUD sits.
+            let spread = if gpu.settings.fix_2d { gpu.settings.hud_aspect } else { f32::INFINITY };
+            let r = crate::coop_hud::hud_area(gpu.settings.picture_rect(w, h), spread);
             let (bw, bh, x, y) = crate::coop_hud::layout(r, bar.rows());
             let at = (bw, bh, x, y, bar);
             if gpu.coop_at != Some(at) {

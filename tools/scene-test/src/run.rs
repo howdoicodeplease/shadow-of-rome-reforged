@@ -260,6 +260,16 @@ fn run_inner(scene: &Scene, d: Box<dyn Disc + Send>, disc: &DiscArgs, out: &Path
         }
         h
     });
+    // SOR_SCENE_SUBS=percent,background: subtitle size and background
+    // (sor_machine::subtitles), e.g. 150,2.
+    if let Ok(v) = std::env::var("SOR_SCENE_SUBS") {
+        let n: Vec<u32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+        let h = sor_machine::subtitles::Handle::default();
+        h.set(n.first().copied().unwrap_or(150), n.get(1).copied().unwrap_or(2) as u8);
+        if let Some(m) = boot.machine() {
+            sor_machine::subtitles::install(m, h);
+        }
+    }
     let mut fe_state = None;
     if let Start::Snapshot(p) = &scene.start {
         let (game, fe) = read_snapshot(p)?;
