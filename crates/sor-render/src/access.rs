@@ -27,6 +27,8 @@ pub const COLOUR_FILTERS: [&str; 5] = [
 static FILTER: AtomicU8 = AtomicU8::new(0);
 static STRENGTH: AtomicU32 = AtomicU32::new(0x3f80_0000);
 static HIDE_HUD: AtomicBool = AtomicBool::new(false);
+/// HUD size (f32 bits), 1 = as drawn; see `wide::Layout::hud_scale`.
+static HUD_SCALE: AtomicU32 = AtomicU32::new(0x3f80_0000);
 /// Crosshair: style + 8 * colour + 64 * size (0 = none), see `present.wgsl`.
 static CROSSHAIR: AtomicU32 = AtomicU32::new(0);
 /// Photo look: saturation, contrast, brightness, vignette (1, 1, 0, 0 = as is).
@@ -68,6 +70,17 @@ pub fn set_colour_filter(mode: u8, strength: f32) {
 /// Leaves the HUD layer out of the presented picture.
 pub fn set_hide_hud(on: bool) {
     HIDE_HUD.store(on, Ordering::Relaxed);
+}
+
+/// HUD size: the pieces at the screen's corners (health, crowd meter,
+/// weapon) drawn this much bigger or smaller about their corner, 1 = as the
+/// game drew them. Works on a widescreen picture (the HUD's 2D reshaping).
+pub fn set_hud_scale(s: f32) {
+    HUD_SCALE.store(s.clamp(0.5, 2.0).to_bits(), Ordering::Relaxed);
+}
+
+pub(crate) fn hud_scale() -> f32 {
+    f32::from_bits(HUD_SCALE.load(Ordering::Relaxed))
 }
 
 /// Draws a crosshair in the middle of the presented picture: `style`

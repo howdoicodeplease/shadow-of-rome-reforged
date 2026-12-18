@@ -1872,6 +1872,7 @@ impl Renderer {
         lay.fov = st.fov;
         lay.cutscenes_43 = st.cutscenes_43 && st.widescreen;
         lay.fix_2d = st.fix_2d;
+        lay.hud_scale = access::hud_scale();
         let targets = &self.targets;
         let is_target = |d: &Draw| {
             let tbp = d.state.tex0.tbp0();

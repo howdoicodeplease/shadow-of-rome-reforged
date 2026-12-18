@@ -285,6 +285,10 @@ fn run_inner(scene: &Scene, d: Box<dyn Disc + Send>, disc: &DiscArgs, out: &Path
         let (a, b) = v.split_once(':')?;
         Some(a.trim().parse::<f32>().ok()? / b.trim().parse::<f32>().ok()?)
     });
+    // SOR_SCENE_HUD_SCALE=1.4: the extras' HUD size (wide screen only).
+    if let Some(k) = std::env::var("SOR_SCENE_HUD_SCALE").ok().and_then(|v| v.trim().parse::<f32>().ok()) {
+        sor_render::access::set_hud_scale(k);
+    }
     if let Some(a) = wide {
         settings.widescreen = true;
         settings.aspect = a;

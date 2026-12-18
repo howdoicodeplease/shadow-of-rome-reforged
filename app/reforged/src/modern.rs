@@ -133,7 +133,7 @@ pub const ROWS: &[Row] = &[
     Row { id: Id::Filter, label: "Colour filter", help: "Shifts colours so they are easier to tell apart with colour blindness (red-weak, green-weak or blue-weak), HUD included. Off is the original picture.", kind: Kind::Choice(FILTERS) },
     Row { id: Id::FilterStrength, label: "Colour filter strength", help: "How strongly the colour filter shifts colours.", kind: Kind::Percent { min: 0.1, max: 1.0, step: 0.05 } },
     Row { id: Id::Background, label: "When the game is in the background", help: "What happens when you switch to another window: keep playing (the original behaviour), mute the sound, or pause the game and mute it until you come back.", kind: Kind::Choice(BACKGROUND) },
-    Row { id: Id::HudScale, label: "HUD size", help: "Makes the health bars, crowd meter and other HUD pieces smaller or bigger around their corners. 100% is the original size. Needs the native HUD (F1 > Display > HUD renderer).", kind: Kind::Percent { min: 0.6, max: 1.5, step: 0.05 } },
+    Row { id: Id::HudScale, label: "HUD size", help: "Makes the health bars, crowd meter and other HUD pieces smaller or bigger around their corners. 100% is the original size. Pieces in the middle (text boxes, menus) keep their size. Works with widescreen on (F1 > Display).", kind: Kind::Percent { min: 0.6, max: 1.5, step: 0.05 } },
     Row { id: Id::HHud, label: "HUD and crosshair", help: "", kind: Kind::Header },
     Row { id: Id::Hudless, label: "Hudless mode", help: "Hides the health bars, crowd meter, weapon and other HUD while you play, for a clean, cinematic picture. Menus and the pause screen still show. Needs F1 > Display > HUD and menus: Native (the HUD on its own layer). Off is the original game.", kind: Kind::Toggle },
     Row { id: Id::Crosshair, label: "Crosshair", help: "Draws a small crosshair in the middle of the screen while you play (not in menus or photo mode), handy for aiming the bow and spears. Off is the original game.", kind: Kind::Choice(CROSSHAIRS) },
@@ -167,7 +167,7 @@ pub const ROWS: &[Row] = &[
 ];
 
 /// Rows still being built (left out of the menu until they work).
-const PENDING: &[Id] = &[Id::HudScale, Id::ShowStats];
+const PENDING: &[Id] = &[Id::ShowStats];
 
 /// Whether the menu shows the row.
 pub fn shown(id: Id) -> bool {
@@ -582,6 +582,7 @@ impl Modern {
         shake.set(self.shake);
         sor_machine::parry::global().set(sor_machine::parry::Timing::from_u32(self.parry as u32));
         sor_render::access::set_colour_filter(self.filter, self.filter_strength);
+        sor_render::access::set_hud_scale(self.hud_scale);
     }
 }
 

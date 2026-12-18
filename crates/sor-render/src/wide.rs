@@ -84,6 +84,11 @@ impl Map {
     fn is_ident(&self) -> bool {
         self.k == 1.0 && self.ky == 1.0
     }
+
+    /// A real reshaping (not the identity).
+    fn is_some_map(&self) -> bool {
+        !self.is_ident()
+    }
 }
 
 /// What a frame's draws are, carried from frame to frame.
@@ -146,6 +151,9 @@ pub struct Layout {
     /// Half-width of the HUD area over half the display width (from `k`
     /// for a 4:3 HUD to 1 for one at the screen's edges).
     pub hud: f32,
+    /// HUD size (`access::set_hud_scale`): the HUD pieces at the screen's
+    /// corners grow or shrink about their corner (1 = as drawn).
+    pub hud_scale: f32,
 }
 
 impl Layout {
@@ -161,7 +169,34 @@ impl Layout {
             fix_2d: true,
             k,
             hud,
+            hud_scale: 1.0,
         }
+    }
+
+    /// `m` (the map of a group spanning `x0..x1`, `y0..y1`) with the HUD
+    /// size applied: pieces anchored to the left or right edge, and small
+    /// ones near a corner (the crowd meter's "Total"), are scaled about the
+    /// HUD's corner nearest them (`h` the screen's height). Pieces in the
+    /// middle (text boxes, subtitles, banners) keep their size.
+    pub fn corner(&self, m: Map, x: [f32; 2], y: [f32; 2], h: f32) -> Map {
+        let s = self.hud_scale;
+        let w = self.width;
+        if (s - 1.0).abs() < 1e-3 || m.world || !m.is_some_map() {
+            return m;
+        }
+        let mid = (x[0] + x[1]) * 0.5;
+        let edge = m.from == 0.0 || m.from == w;
+        let cornerish = x[1] - x[0] < 0.3 * w
+            && (mid < w / 3.0 || mid > 2.0 * w / 3.0)
+            && (y[1] < 0.2 * h || y[0] > 0.8 * h);
+        if !edge && !cornerish {
+            return m;
+        }
+        let c = w / 2.0;
+        let half = c * self.hud;
+        let p = if mid < c { c - half } else { c + half };
+        let top = (y[0] + y[1]) * 0.5 < h * 0.5;
+        Map { to: p + (m.to - p) * s, k: m.k * s, cy: if top { 0.0 } else { h }, ky: s, ..m }
     }
 
     fn centre(&self) -> Map {
@@ -684,13 +719,15 @@ impl WideState {
                 }
             }
         }
-        let mut span: HashMap<usize, [f32; 2]> = HashMap::new();
+        let mut span: HashMap<usize, [f32; 4]> = HashMap::new();
         for x in 0..n {
             let g = dsu.find(x);
             let r = pieces[x].2;
-            let e = span.entry(g).or_insert([f32::MAX, f32::MIN]);
+            let e = span.entry(g).or_insert([f32::MAX, f32::MIN, f32::MAX, f32::MIN]);
             e[0] = e[0].min(r[0]);
             e[1] = e[1].max(r[2]);
+            e[2] = e[2].min(r[1]);
+            e[3] = e[3].max(r[3]);
         }
         let ident = IDENT;
         if lay.k >= 0.999 {
@@ -720,6 +757,10 @@ impl WideState {
             let Command::Draw(d) = &cmds[i] else {
                 continue;
             };
+            let m = lay.corner(m, [s[0], s[1]], [s[2], s[3]], d.state.scissor.y1() as f32 + 1.0);
+            if trace() && lay.hud_scale != 1.0 {
+                eprintln!("wide: hud piece {i}/{p} group y {:.0}..{:.0} h {} -> {m:?}", s[2], s[3], d.state.scissor.y1() + 1);
+            }
             let prims = d.vertices.len().div_ceil(prim_len(d));
             let e = plan.entry(i).or_insert_with(|| vec![ident; prims]);
             if p == usize::MAX {
@@ -767,6 +808,30 @@ pub fn apply(d: &Draw, maps: &[Map]) -> Draw {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hud_size_scales_about_the_corner() {
+        let mut l = Layout::new(512, 16.0 / 9.0, f32::INFINITY);
+        l.hud_scale = 1.5;
+        // Health bar, top left: its top-left corner (the screen's) stays.
+        let m = l.corner(l.group(10.0, 200.0).unwrap(), [10.0, 200.0], [10.0, 40.0], 448.0);
+        assert!(m.apply(0.0).abs() < 1e-4 && m.apply_y(0.0).abs() < 1e-4);
+        assert!((m.apply_y(40.0) - 60.0).abs() < 1e-4);
+        // Bottom right: grows up and left from the corner.
+        let m = l.corner(l.group(400.0, 502.0).unwrap(), [400.0, 502.0], [400.0, 440.0], 448.0);
+        assert!((m.apply(512.0) - 512.0).abs() < 1e-4 && (m.apply_y(448.0) - 448.0).abs() < 1e-4);
+        assert!(m.apply_y(400.0) < 400.0);
+        // Centred boxes keep their size.
+        let c = l.group(200.0, 300.0).unwrap();
+        assert_eq!(l.corner(c, [200.0, 300.0], [300.0, 400.0], 448.0), c);
+        // A small piece near the bottom-right corner but mapped as centred
+        // still scales about that corner, so it keeps its place beside the
+        // meter.
+        let t = l.group(350.0, 384.0).unwrap();
+        let ts = l.corner(t, [350.0, 384.0], [420.0, 440.0], 448.0);
+        let p = 256.0 + 256.0 * l.hud;
+        assert!(((ts.apply(384.0) - p) - (t.apply(384.0) - p) * 1.5).abs() < 1e-3);
+    }
 
     #[test]
     fn groups_go_to_their_edge() {
