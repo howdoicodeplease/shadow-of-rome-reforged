@@ -348,6 +348,16 @@ pub struct Display {
     /// game's lighting look), true full (levels and props cast shadows, no
     /// brightness floor, stronger bounce light).
     pub rt_full: bool,
+    /// Reflections (`reflections = auto|off|screen|ray-traced`): on water,
+    /// wet ground and shiny armour. Auto follows the Ray tracing preset
+    /// (on from High); screen-space runs on any GPU; ray-traced falls back
+    /// to screen-space without ray tracing (`sor_render::RT_EFFECT_MODES`
+    /// index: 0 auto, 1 off, 2 screen, 3 ray-traced).
+    pub reflections: u8,
+    /// Ambient occlusion (`ambient_occlusion = auto|off|screen|ray-traced`):
+    /// soft contact shadows in corners and under characters; same values,
+    /// auto = on from the Medium preset.
+    pub ambient_occlusion: u8,
     /// Path-traced lighting (`path_tracing`): replaces the game's lighting
     /// with ReSTIR direct + bounce light. Off = the hybrid ray tracing above
     /// (or the original look with Ray tracing off).
@@ -667,6 +677,22 @@ pub const LANGUAGES: [(Language, &str, &str); 5] = [
     (Language::Italian, "italian", "Italiano"),
 ];
 
+/// `reflections` / `ambient_occlusion` values in display.ini, in
+/// `sor_render::RT_EFFECT_MODES` order.
+pub const RT_EFFECT_NAMES: [&str; 4] = ["auto", "off", "screen", "ray-traced"];
+
+/// A `reflections` / `ambient_occlusion` value (also `rays`, `ssr`,
+/// `screen-space`, `on`).
+fn rt_effect_mode(v: &str) -> Option<u8> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "auto" => Some(0),
+        "off" => Some(1),
+        "screen" | "screen-space" | "ssr" | "ssao" => Some(2),
+        "ray-traced" | "rays" | "rt" | "on" => Some(3),
+        _ => None,
+    }
+}
+
 pub fn language_index(l: Language) -> usize {
     LANGUAGES.iter().position(|x| x.0 == l).unwrap_or(0)
 }
@@ -707,6 +733,8 @@ impl Display {
             rt_full: false,
             path_tracing: false,
             dyn_lights: 1,
+            reflections: 0,
+            ambient_occlusion: 0,
             fire_flicker: true,
             fire_embers: true,
             ray_reconstruction: true,
@@ -1048,6 +1076,11 @@ impl Display {
                         None => eprintln!("display.ini: unknown ray_tracing {v}"),
                     }
                 }
+                "reflections" | "ambient_occlusion" => match rt_effect_mode(v) {
+                    Some(m) if k.trim().eq_ignore_ascii_case("reflections") => self.reflections = m,
+                    Some(m) => self.ambient_occlusion = m,
+                    None => eprintln!("display.ini: unknown {k} {v}"),
+                },
                 "ray_tracing_style" => match v.trim().to_ascii_lowercase().as_str() {
                     "faithful" => self.rt_full = false,
                     "full" => self.rt_full = true,
@@ -1256,6 +1289,8 @@ impl Display {
             Some((w, h)) => format!("{w}x{h}"),
             None => "desktop".into(),
         };
+        let refl_name = RT_EFFECT_NAMES[self.reflections.min(3) as usize];
+        let ao_name = RT_EFFECT_NAMES[self.ambient_occlusion.min(3) as usize];
         let text = format!(
             "# Shadow of Rome: Reforged display settings\n\
              # mode: fullscreen | borderless | windowed (F11 switches in game)\n\
@@ -1309,6 +1344,12 @@ impl Display {
              # ray tracing style: faithful (keeps the game's look) or full (levels and props cast\n\
              # shadows, a lower brightness floor, stronger bounce light; darker indoors)\n\
              ray_tracing_style = {}\n\
+             # reflections on water, wet ground and shiny armour: auto (with ray tracing high or ultra),\n\
+             # off, screen (screen-space, any GPU) or ray-traced (screen-space without ray tracing)\n\
+             reflections = {refl_name}\n\
+             # ambient occlusion (soft contact shadows in corners and under characters): auto (with\n\
+             # ray tracing medium and up), off, screen or ray-traced\n\
+             ambient_occlusion = {ao_name}\n\
              # path-traced lighting (needs a GPU with ray tracing): on replaces the game's lighting\n\
              # with traced sun, torch and bounce light; off keeps the original lighting\n\
              path_tracing = {}\n\
@@ -1714,6 +1755,25 @@ mod tests {
     }
 
     #[test]
+    fn reflections_and_occlusion_round_trip() {
+        let dir = std::env::temp_dir().join(format!("sor-rtfx-ini-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut d = Display::load(&dir);
+        assert_eq!((d.reflections, d.ambient_occlusion), (0, 0), "auto by default");
+        d.parse("reflections = screen
+ambient_occlusion = ray-traced
+");
+        assert_eq!((d.reflections, d.ambient_occlusion), (2, 3));
+        d.parse("reflections = bogus
+");
+        assert_eq!(d.reflections, 2, "unknown values keep the old one");
+        d.save();
+        let e = Display::load(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!((e.reflections, e.ambient_occlusion), (2, 3));
+    }
+
+    #[test]
     fn texture_set_round_trips() {
         let dir = std::env::temp_dir().join(format!("sor-tex-ini-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1833,6 +1893,8 @@ mod tests {
             rt_full: false,
             path_tracing: false,
             dyn_lights: 1,
+            reflections: 0,
+            ambient_occlusion: 0,
             fire_flicker: true,
             fire_embers: true,
             ray_reconstruction: true,

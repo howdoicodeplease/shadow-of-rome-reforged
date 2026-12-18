@@ -143,7 +143,7 @@ impl DynTuning {
 #[derive(Default)]
 pub struct DynLights {
     /// 0 off, 1 on, 2 strong.
-    mode: u8,
+    pub(super) mode: u8,
     lights: SceneLights,
     /// Seconds, for the flicker.
     time: f32,

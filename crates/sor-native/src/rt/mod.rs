@@ -46,7 +46,7 @@ mod view;
 pub use lod::ClusterLod;
 pub use pt::{PtFrameInput, PtSettings, PtView, PtViewOutputs};
 pub use scene::{AlbedoImage, RtInstance, RtMesh, RtScene, RtVertex, SceneStats, ALBEDO_SIZE, MASK_ALL, MASK_SHADOW};
-pub use view::{RtFrameInput, RtOutputs, RtView, PREPASS_NORMAL_FORMAT};
+pub use view::{RtFrameInput, RtOutputs, RtView, ScreenTrace, PREPASS_NORMAL_FORMAT};
 
 use crate::items::Mat4;
 

@@ -69,6 +69,9 @@ struct Sig {
     rt_full: bool,
     pt: bool,
     rr: bool,
+    /// Reflections, ambient occlusion (`Display::reflections`,
+    /// `ambient_occlusion`: 0 auto, 1 off, 2 screen-space, 3 ray-traced).
+    refl_ao: (u8, u8),
     dyn_lights: u8,
     flicker: bool,
     embers: bool,
@@ -128,6 +131,7 @@ fn sig(d: &Display) -> Sig {
         rt_full: d.rt_full,
         pt: d.path_tracing,
         rr: d.ray_reconstruction,
+        refl_ao: (d.reflections, d.ambient_occlusion),
         dyn_lights: d.dyn_lights,
         flicker: d.fire_flicker,
         embers: d.fire_embers,
@@ -177,6 +181,8 @@ fn values(l: Level) -> Sig {
         rt_full: false,
         pt: false,
         rr: true,
+        // Auto with Ray tracing off: none.
+        refl_ao: (0, 0),
         dyn_lights: 0,
         flicker: false,
         embers: false,
@@ -234,10 +240,16 @@ fn values(l: Level) -> Sig {
         dist: 150,
         ..orig
     };
+    // Reflections / ambient occlusion per tier (own lines): Low
+    // screen-space both (no ray tracing), Medium screen-space reflections
+    // and traced occlusion, High and up both traced.
+    let remake = Sig { refl_ao: (2, 2), ..remake };
     let medium = Sig { rt: 1, dyn_lights: 1, parallax: 2, fog: 1, dist: 200, shadows: 2, world: (true, true, 0, 1, true), ..remake };
+    let medium = Sig { refl_ao: (2, 3), ..medium };
     let high = Sig { rt: 3, rt_full: true, parallax: 3, dist: 300, bodies: 16, blood: 512, world: (true, true, 0, 2, true), ..medium };
     // Under path tracing fires and fixtures become path-traced lights
     // through the same dynamic-lights setting.
+    let high = Sig { refl_ao: (3, 3), ..high };
     let very_high = Sig { rt: 4, pt: true, fog: 2, dist: 400, ..high };
     match l {
         Level::Original => orig,
@@ -271,6 +283,7 @@ pub fn apply(d: &mut Display, l: Level) {
     d.rt_full = s.rt_full;
     d.path_tracing = s.pt;
     d.ray_reconstruction = s.rr;
+    (d.reflections, d.ambient_occlusion) = s.refl_ao;
     d.dyn_lights = s.dyn_lights;
     d.fire_flicker = s.flicker;
     d.fire_embers = s.embers;

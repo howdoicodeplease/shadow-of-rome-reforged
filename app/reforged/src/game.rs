@@ -648,6 +648,7 @@ impl Game {
         renderer.set_hud_native(hud_native);
         renderer.set_pc_frame(self.display.pc_frame);
         renderer.set_ray_tracing_style(self.display.rt_full);
+        renderer.set_rt_effects(self.display.reflections, self.display.ambient_occlusion);
         renderer.set_dynamic_lights(self.display.dyn_lights);
         renderer.set_fire_flicker(self.display.fire_flicker);
         renderer.set_embers(self.display.fire_embers);
@@ -1866,6 +1867,7 @@ impl Game {
             if let Some(gpu) = self.gpu.as_mut() {
                 let level = self.display.ray_tracing;
                 let rt_full = self.display.rt_full;
+                let rt_effects = (self.display.reflections, self.display.ambient_occlusion);
                 let dyn_lights = self.display.dyn_lights;
                 let fire = (self.display.fire_flicker, self.display.fire_embers);
                 let (pt, rr) = (self.display.path_tracing, self.display.ray_reconstruction);
@@ -1886,6 +1888,7 @@ impl Game {
                     r.set_motion_blur(mblur);
                     r.set_lens(lens.0, lens.1, lens.2);
                     r.set_ray_tracing_style(rt_full);
+                    r.set_rt_effects(rt_effects.0, rt_effects.1);
                     r.set_dynamic_lights(dyn_lights);
                     r.set_fire_flicker(fire.0);
                     r.set_embers(fire.1);

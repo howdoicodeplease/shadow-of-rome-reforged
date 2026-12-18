@@ -503,6 +503,27 @@ impl RtScene {
         self.frame += 1;
     }
 
+    /// Ends a frame without building anything (the screen-space tracer,
+    /// which never reads the acceleration structures): this frame's
+    /// instances and dynamic meshes are dropped as [`build`](Self::build)
+    /// would drop them. Old BLASes are freed at the next build or
+    /// [`destroy`](Self::destroy).
+    pub fn skip(&mut self) {
+        let frame = self.frame;
+        let mut dead = std::mem::take(&mut self.dead);
+        self.meshes.retain(|_, m| {
+            let keep = !m.dynamic || m.frame == frame;
+            if !keep {
+                dead.extend(m.blas.take());
+            }
+            keep
+        });
+        self.dead = dead;
+        self.instances.clear();
+        self.dynamics.reset();
+        self.frame += 1;
+    }
+
     pub fn stats(&self) -> SceneStats {
         self.stats
     }

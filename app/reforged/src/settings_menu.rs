@@ -135,6 +135,12 @@ enum Item {
     RayTracing,
     /// Ray tracing style (`Display::rt_full`).
     RayTracingStyle,
+    /// Reflections auto / off / screen-space / ray-traced
+    /// (`Display::reflections`).
+    Reflections,
+    /// Ambient occlusion auto / off / screen-space / ray-traced
+    /// (`Display::ambient_occlusion`).
+    AmbientOcclusion,
     /// Path-traced lighting (`Display::path_tracing`).
     PathTracing,
     /// Dynamic lights off / on / strong (`Display::dyn_lights`).
@@ -354,6 +360,12 @@ fn items(tab: usize) -> Vec<Item> {
             v.push(FxPreset);
             // Camera look rows (photo), after HDR brightness (own lines, so
             // other rows' edits merge).
+            // Reflections and ambient occlusion, after Ray tracing (own
+            // lines, so other rows' edits merge).
+            if let Some(i) = v.iter().position(|x| matches!(x, RayTracing)) {
+                v.insert(i + 1, AmbientOcclusion);
+                v.insert(i + 1, Reflections);
+            }
             // Dynamic lights, after Ray tracing style (own lines, so other
             // rows' edits merge).
             if let Some(i) = v.iter().position(|x| matches!(x, RayTracingStyle)) {
@@ -946,6 +958,14 @@ impl SettingsMenu {
             }
             Item::RayTracingStyle => {
                 d.rt_full = !d.rt_full;
+                fx.rt = true;
+            }
+            Item::Reflections => {
+                d.reflections = cycle(d.reflections.min(3) as usize, 4) as u8;
+                fx.rt = true;
+            }
+            Item::AmbientOcclusion => {
+                d.ambient_occlusion = cycle(d.ambient_occlusion.min(3) as usize, 4) as u8;
                 fx.rt = true;
             }
             Item::DynamicLights => {
@@ -2638,6 +2658,17 @@ fn set_slider(item: Item, v: f32, c: &mut Controls, d: &mut Display) {
     }
 }
 
+/// "Auto (On)" / "Auto (Off)", "Off", "Screen-space", "Ray-traced".
+fn rt_effect_label(mode: u8, preset_on: bool) -> &'static str {
+    match mode {
+        0 if preset_on => "Auto (On)",
+        0 => "Auto (Off)",
+        1 => "Off",
+        2 => "Screen-space",
+        _ => "Ray-traced",
+    }
+}
+
 /// Writes the file the item lives in.
 fn save(item: Item, ctx: &mut Ctx) {
     match item {
@@ -2662,6 +2693,8 @@ fn save(item: Item, ctx: &mut Ctx) {
         | Item::Meshlets
         | Item::RayTracing
         | Item::RayTracingStyle
+        | Item::Reflections
+        | Item::AmbientOcclusion
         | Item::DynamicLights
         | Item::FireFlicker
         | Item::FireEmbers
@@ -2782,6 +2815,8 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::Meshlets => "Meshlets".into(),
         Item::RayTracing => "Ray tracing".into(),
         Item::RayTracingStyle => "Ray tracing style".into(),
+        Item::Reflections => "Reflections".into(),
+        Item::AmbientOcclusion => "Ambient occlusion".into(),
         Item::DynamicLights => "Dynamic lights".into(),
         Item::FireFlicker => "Fire flicker".into(),
         Item::FireEmbers => "Fire embers".into(),
@@ -2952,6 +2987,8 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         Item::Meshlets => if d.meshlets { "On" } else { "Off" }.into(),
         Item::RayTracing => ["Off", "Shadows", "Medium", "High", "Ultra"][d.ray_tracing.min(4) as usize].into(),
         Item::RayTracingStyle => if d.rt_full { "Full" } else { "Faithful" }.into(),
+        Item::Reflections => rt_effect_label(d.reflections, d.ray_tracing >= 3).into(),
+        Item::AmbientOcclusion => rt_effect_label(d.ambient_occlusion, d.ray_tracing >= 2).into(),
         Item::DynamicLights => ["Off", "On", "Strong"][d.dyn_lights.min(2) as usize].into(),
         Item::FireFlicker => if d.fire_flicker { "On" } else { "Off" }.into(),
         Item::FireEmbers => if d.fire_embers { "On" } else { "Off" }.into(),
@@ -3200,6 +3237,8 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::DynamicLights => "Turns the game's own light sources, and every fire, torch and brazier the game drew without a light, into real lights: they flicker and throw soft shadows of characters (and, with the Full style, of levels and props) that move with the flames, and at night the moon lights the ground and casts shadows. Strong adds more firelight. Needs Ray tracing on (any level). Off keeps the game's lighting; the Original effects preset turns it off.".into(),
         Item::FireFlicker => "Campfires, torches and braziers flicker: their light pulses and sways with the flames, in Dynamic lights and in Path tracing (needs one of them on to be seen). Off keeps fires steady; the Original effects preset turns it off.".into(),
         Item::FireEmbers => "Glowing embers rise from campfires, torches and braziers, drift and cool from orange to red. Works with or without ray tracing. Off shows the game's fires as they were; the Original effects preset turns it off.".into(),
+        Item::Reflections => "Reflections on water, wet ground and shiny armour and weapons. Ray-traced shows what is really there, also things off screen; Screen-space reuses what is on screen (cheaper, and works on any GPU, but reflections fade at the edges of the picture). Ray-traced uses screen-space on a GPU without ray tracing. Auto follows Ray tracing (on from High). Off keeps the original look; the Original style turns it off.".into(),
+        Item::AmbientOcclusion => "Soft contact shadows where things meet: in corners, under ledges, around feet and under characters. Ray-traced is the most accurate; Screen-space works on any GPU. Ray-traced uses screen-space on a GPU without ray tracing. Auto follows Ray tracing (on from Medium). Off keeps the original look; the Original style turns it off.".into(),
         Item::RayTracingStyle => "Faithful keeps the game's own lighting look: only characters cast shadows and nothing gets darker than the original. Full lets levels and props cast shadows too, removes that floor and doubles the bounce light: more real, less like the original, and it can get dark indoors. Only matters with Ray tracing on.".into(),
         Item::RayTracing => "Ray-traced lighting on characters and levels, drawn over the game's own light. Shadows: characters cast real shadows. Medium adds ambient occlusion. High adds bounce light, reflections and PBR highlights. Ultra traces at full resolution. Needs a GPU with ray tracing; the game itself is unchanged.".into(),
         Item::Meshlets => "On splits big level pieces into small clusters of 64 triangles and lets the GPU skip the ones that are off screen, so less is drawn. Off draws every piece whole. The picture is the same either way. Vulkan only; Direct3D 12 always draws whole pieces.".into(),

@@ -136,6 +136,29 @@ impl WaterDraw {
         })
     }
 
+    /// The same triangles as [`Self::triangles`] (the same ones dropped),
+    /// as positions in the space `vertex_mat` takes the grid to (the space
+    /// `camera.ws` projects), three per triangle: the surface for the ray
+    /// tracer's prepass (reflections on water).
+    pub fn surface_triangles(&self, out: &mut Vec<[f32; 3]>) {
+        let d = compose(&self.camera.wc, &self.vertex_mat);
+        let (scale, offset) = (self.tex_scale, self.tex_offset);
+        let mut win = [[0.0f32; 3]; 3];
+        let mut out_of = [false; 3];
+        for (k, v) in self.strip_order().enumerate() {
+            let h = v.h.max(scale[2]).min(offset[2]);
+            let g = [v.grid[0] as f32, h, v.grid[1] as f32, 1.0];
+            let w = chain(&self.vertex_mat, g, W_FIRST);
+            let q = if w[3].abs() > 1e-12 { 1.0 / w[3] } else { 1.0 };
+            win = [win[1], win[2], [w[0] * q, w[1] * q, w[2] * q]];
+            out_of = [out_of[1], out_of[2], outside(chain(&d, g, W_FIRST))];
+            if k < 2 || v.edge != 0 || out_of.iter().any(|&o| o) {
+                continue;
+            }
+            out.extend_from_slice(&win);
+        }
+    }
+
     /// Screen-space triangles, three vertices each. `tex_size` is the
     /// sampled texture's size in texels (`TW`, `TH`): S and T come out in
     /// texels, as the fx pipeline takes them.
@@ -245,6 +268,19 @@ mod tests {
             rows,
             verts,
         }
+    }
+
+    #[test]
+    fn surface_triangles_match_the_drawn_ones() {
+        let mut d = grid(1, 8, 3);
+        d.verts[9].h = 3.0;
+        let (mut v, mut w) = (Vec::new(), Vec::new());
+        d.triangles([512.0, 512.0], &mut v);
+        d.surface_triangles(&mut w);
+        assert_eq!(v.len(), w.len());
+        // Identity vertex_mat: grid x, clamped height, grid z.
+        assert!(w.iter().any(|p| *p == [1.0, 3.0, 1.0]));
+        assert!(w.iter().all(|p| p[1] == 0.0 || p[1] == 3.0));
     }
 
     #[test]

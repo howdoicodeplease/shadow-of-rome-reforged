@@ -38,7 +38,7 @@ use super::gpu::{
 };
 use super::{
     invert, mul, pixel_from_world, world_from_pixel, AlbedoImage, RtFrameInput, RtInstance, RtLight, RtLightKind, RtMesh, RtQuality, RtScene, RtSettings,
-    RtVertex, RtView, MASK_ALL, MASK_SHADOW, PREPASS_NORMAL_FORMAT,
+    RtVertex, RtView, ScreenTrace, MASK_ALL, MASK_SHADOW, PREPASS_NORMAL_FORMAT,
 };
 use super::pt::{self as ptm, PtFrameInput, PtSettings, PtView};
 use crate::items::{Blend, Mat4, MeshKey, ModelDraw, ModelMesh, ModelProgram, ModelSet, StageLights, StageMesh, StageProgram, StageSet, TexRef};
@@ -481,7 +481,14 @@ struct TexInfo {
 enum Collected {
     Models(ModelSet),
     Stage(StageSet),
+    /// A water surface path: prepass only (smooth, so it takes
+    /// reflections), never an occluder.
+    Water(crate::water::WaterSet),
 }
+
+/// Water's roughness in the prepass: smooth enough for a sharp reflection
+/// (the denoiser and the GGX lobe soften it a little).
+const WATER_ROUGHNESS: f32 = 0.04;
 
 struct Targets {
     size: [u32; 2],
@@ -591,7 +598,25 @@ pub struct GameRt {
     pt_debug: u32,
     /// Dynamic lights (fires, moon; [`dynlights`]).
     dynl: dynlights::DynLights,
+    /// Reflections and ambient occlusion on their own
+    /// ([`Self::set_effects`]): [`EFFECT_AUTO`] .. [`EFFECT_RAYS`].
+    refl_mode: u8,
+    ao_mode: u8,
+    /// The backend traces rays ([`RtGpu::ray_tracing`]).
+    can_trace: bool,
 }
+
+/// [`GameRt::set_effects`] values. Auto follows the preset (reflections on
+/// High and Ultra, ambient occlusion from Medium up).
+pub const EFFECT_AUTO: u8 = 0;
+/// Off, whatever the preset.
+pub const EFFECT_OFF: u8 = 1;
+/// Screen-space: stepped through the depth buffer, no rays (any GPU).
+/// Traced instead when the tracer runs rays anyway (a preset or the other
+/// effect asks for rays).
+pub const EFFECT_SCREEN: u8 = 2;
+/// Ray-traced; screen-space on a GPU that can't trace.
+pub const EFFECT_RAYS: u8 = 3;
 
 /// The path tracer's GPU objects (made at its first frame).
 struct PtState {
@@ -909,6 +934,9 @@ impl GameRt {
                 _ => 0,
             },
             dynl: dynlights::DynLights::default(),
+            refl_mode: EFFECT_AUTO,
+            ao_mode: EFFECT_AUTO,
+            can_trace: gpu.ray_tracing(),
         }
     }
 
@@ -957,7 +985,24 @@ impl GameRt {
 
     fn settings(&self) -> RtSettings {
         let t = &self.tuning;
-        let base = RtSettings::preset(self.quality);
+        let mut base = RtSettings::preset(self.quality);
+        let pick = |mode: u8, preset: bool| match mode {
+            EFFECT_AUTO => preset,
+            EFFECT_OFF => false,
+            _ => true,
+        };
+        base.reflections = pick(self.refl_mode, base.reflections);
+        base.ao = pick(self.ao_mode, base.ao);
+        if !self.uses_rays() {
+            // Screen-space: no shadow or bounce rays, half resolution
+            // (the denoiser fills in; full-resolution marching at 4K costs
+            // more than it shows).
+            base.shadows = false;
+            base.gi = false;
+            base.half_res = true;
+        } else if self.quality == RtQuality::Off {
+            base.half_res = true;
+        }
         RtSettings {
             bias: t.bias,
             ao_radius: t.ao_radius,
@@ -1039,7 +1084,45 @@ impl GameRt {
             return;
         }
         self.quality = q;
-        if q == RtQuality::Off {
+        self.effects_changed();
+    }
+
+    /// Reflections and ambient occlusion on their own, over the preset
+    /// (F1 "Reflections", "Ambient occlusion"): [`EFFECT_AUTO`] follows the
+    /// preset, [`EFFECT_OFF`], [`EFFECT_SCREEN`] (no rays) or
+    /// [`EFFECT_RAYS`]. Either one asked for runs the tracer even with the
+    /// preset Off: the prepass, then rays when this backend traces and a
+    /// preset or an effect set to ray-traced wants them, else the
+    /// screen-space tracer (`rt_screen.wgsl`).
+    pub fn set_effects(&mut self, reflections: u8, ao: u8) {
+        let (r, a) = (reflections.min(EFFECT_RAYS), ao.min(EFFECT_RAYS));
+        if (r, a) == (self.refl_mode, self.ao_mode) {
+            return;
+        }
+        self.refl_mode = r;
+        self.ao_mode = a;
+        self.effects_changed();
+    }
+
+    /// The effects as set: (reflections, ambient occlusion).
+    pub fn effects(&self) -> (u8, u8) {
+        (self.refl_mode, self.ao_mode)
+    }
+
+    /// Whether this backend traces rays at all.
+    pub fn can_trace(&self) -> bool {
+        self.can_trace
+    }
+
+    /// Whether the hybrid tracer casts rays (else it steps through the
+    /// depth buffer, `rt_screen.wgsl`).
+    pub fn uses_rays(&self) -> bool {
+        self.can_trace
+            && (self.quality != RtQuality::Off || self.refl_mode == EFFECT_RAYS || self.ao_mode == EFFECT_RAYS)
+    }
+
+    fn effects_changed(&mut self) {
+        if !self.enabled() {
             self.trash.views.extend(self.view.take());
             if let Some(t) = self.targets.take() {
                 self.trash.images.extend(t.images());
@@ -1052,9 +1135,13 @@ impl GameRt {
         self.reset_history = true;
     }
 
-    /// Ray tracing runs: a preset other than Off, or path tracing.
+    /// Ray tracing runs: a preset other than Off, path tracing (when this
+    /// backend traces), or reflections / ambient occlusion asked for on
+    /// their own.
     pub fn enabled(&self) -> bool {
-        self.quality != RtQuality::Off || self.path_tracing
+        (self.can_trace && (self.quality != RtQuality::Off || self.path_tracing))
+            || self.refl_mode >= EFFECT_SCREEN
+            || self.ao_mode >= EFFECT_SCREEN
     }
 
     pub fn path_tracing(&self) -> bool {
@@ -1170,6 +1257,16 @@ impl GameRt {
     pub fn add_models(&mut self, set: &ModelSet) {
         if self.enabled() {
             self.items.push(Collected::Models(set.clone()));
+        }
+    }
+
+    /// A water surface drawn this frame (after the view changes the
+    /// renderer gave its camera): it joins the prepass so it shows traced
+    /// or screen-space reflections, but casts nothing. Type 4 surfaces
+    /// (the game's own planar reflection) and the path tracer skip it.
+    pub fn add_water(&mut self, set: &crate::water::WaterSet) {
+        if self.enabled() && set.draw.kind != 4 && !set.draw.verts.is_empty() {
+            self.items.push(Collected::Water(set.clone()));
         }
     }
 
@@ -1401,6 +1498,7 @@ impl GameRt {
         let gen = items.iter().find_map(|c| match c {
             Collected::Stage(s) => s.draws.first().map(|d| d.mesh.generation),
             Collected::Models(s) => s.draws.first().map(|d| d.mesh.generation),
+            Collected::Water(_) => None,
         });
         if gen.is_some() && gen != self.generation {
             if self.generation.is_some() {
@@ -1560,6 +1658,45 @@ impl GameRt {
                         st.triangles += ntris;
                     }
                 }
+                Collected::Water(set) => {
+                    // Prepass only (hybrid): world-space triangles, flat
+                    // normals, no acceleration structure.
+                    if pt {
+                        continue;
+                    }
+                    let d = &set.draw;
+                    let model = mul(&screen_inv, &screen_matrix(&d.camera.ws, d.camera.offset));
+                    let mut local = Vec::new();
+                    d.surface_triangles(&mut local);
+                    if local.is_empty() {
+                        continue;
+                    }
+                    let base = model_verts.len() as u32;
+                    let first = model_idx.len() as u32;
+                    for t in local.chunks_exact(3) {
+                        let w: [[f32; 3]; 3] = std::array::from_fn(|i| {
+                            let h = xform(&model, [t[i][0], t[i][1], t[i][2], 1.0]);
+                            let q = if h[3].abs() > 1e-12 { 1.0 / h[3] } else { 1.0 };
+                            [h[0] * q, h[1] * q, h[2] * q]
+                        });
+                        let e1 = [w[1][0] - w[0][0], w[1][1] - w[0][1], w[1][2] - w[0][2]];
+                        let e2 = [w[2][0] - w[0][0], w[2][1] - w[0][1], w[2][2] - w[0][2]];
+                        let n = crate::pbr::normalize([e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]]);
+                        for p in w {
+                            model_verts.push(PreVertex { pos: p, normal: n, uv: [0.0; 2] });
+                        }
+                    }
+                    let n = model_verts.len() as u32 - base;
+                    model_idx.extend(base..base + n);
+                    model_calls.push((draws.len() as u32, first, n));
+                    draws.push(PreDraw {
+                        model: identity,
+                        params: [WATER_ROUGHNESS, 0.0, KIND_LEVEL, 0.0],
+                        maps: [-1.0, 0.0, 0.0, 0.0],
+                        _pad: [0.0; 40],
+                    });
+                    st.triangles += n as u64 / 3;
+                }
                 Collected::Stage(set) => {
                     for d in &set.draws {
                         if !self.stage_geo(gpu, d.mesh) {
@@ -1676,7 +1813,7 @@ impl GameRt {
     /// [`Self::render_pt`] then [`Self::composite_pt`] with the fallback
     /// denoiser.
     pub fn render(&mut self, gpu: &mut dyn RtGpu, target: &RtTarget) -> bool {
-        if self.path_tracing {
+        if self.path_tracing && self.can_trace {
             return self.render_pt(gpu, target) && self.composite_pt(gpu, target, None);
         }
         self.trash.empty(gpu);
@@ -1687,7 +1824,9 @@ impl GameRt {
         let Some(Frame { t0, size, pfw, wfp, eye, lights, ambient, draws, stage_calls, model_calls, model_verts, model_idx, mut st, .. }) = self.collect(gpu, target, &items, false) else {
             return false;
         };
-        self.vol = VolFrame::new(wfp, eye, &lights, size);
+        let rays = self.uses_rays();
+        // Sun shafts trace the scene: only when it is built.
+        self.vol = if rays { VolFrame::new(wfp, eye, &lights, size) } else { None };
 
         // Uploads.
         gpu.write_buffer(
@@ -1725,9 +1864,13 @@ impl GameRt {
         }
         let map_image = self.maps.sync(gpu);
 
-        // 1. Acceleration structures.
+        // 1. Acceleration structures (the screen-space tracer needs none).
         gpu.timer("build");
-        self.scene.build(gpu);
+        if rays {
+            self.scene.build(gpu);
+        } else {
+            self.scene.skip();
+        }
         let sst = self.scene.stats();
         st.instances = sst.instances;
         st.blas_builds = sst.blas_builds;
@@ -1772,11 +1915,12 @@ impl GameRt {
         // 3. Trace and denoise ("trace", "temporal", "atrous", "resolve").
         let reset = std::mem::take(&mut self.reset_history);
         let prev = self.prev_pixel_from_world.unwrap_or(pfw);
+        if !rays {
+            // The screen-space tracer reads the picture as drawn so far.
+            gpu.copy_image(target.color, tg.color_copy);
+        }
         let view = self.view.as_mut().expect("made with the targets");
-        view.render(
-            gpu,
-            &self.scene,
-            &RtFrameInput {
+        let input = RtFrameInput {
                 depth: tg.depth,
                 normal_rough: tg.normal,
                 motion: None,
@@ -1788,12 +1932,24 @@ impl GameRt {
                 lights: &lights,
                 ambient,
                 reset_history: reset,
-            },
-        );
+        };
+        if rays {
+            view.render(gpu, &self.scene, &input);
+        } else {
+            view.render_screen(gpu, &input, &ScreenTrace { color: tg.color_copy, pixel_from_world: pfw });
+        }
         self.prev_pixel_from_world = Some(pfw);
 
-        // 3b. Dynamic lights (fires, moon): their own shadow rays.
-        let (dyn_image, dyn_buf) = self.dyn_trace(gpu, wfp, eye, size, &lights);
+        // 3b. Dynamic lights (fires, moon): their own shadow rays (none
+        // without rays: mode 0 hands the composite nothing).
+        let (dyn_image, dyn_buf) = if rays {
+            self.dyn_trace(gpu, wfp, eye, size, &lights)
+        } else {
+            let mode = std::mem::take(&mut self.dynl.mode);
+            let r = self.dyn_trace(gpu, wfp, eye, size, &lights);
+            self.dynl.mode = mode;
+            r
+        };
         let tg = self.targets.as_ref().expect("made above");
         let view = self.view.as_mut().expect("made with the targets");
 

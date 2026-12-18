@@ -126,6 +126,9 @@ impl Renderer {
                 return;
             }
         }
+        // Ray tracing / screen-space reflections take the surface (own
+        // line, so other edits here merge).
+        self.rt_collect_water(p.key, p.zkey, &WaterSet { draw: d.clone(), ..set.clone() });
         let mut verts = Vec::new();
         d.triangles(tex_size, &mut verts);
         if std::env::var_os("SOR_WATER_DEBUG").is_some() {

@@ -59,6 +59,30 @@ pub struct RtFrameInput<'a> {
     pub reset_history: bool,
 }
 
+/// What the screen-space tracer ([`RtView::render_screen`]) reads in place
+/// of the acceleration structures: the picture as drawn so far (hit colour
+/// for reflections) and the camera's forward matrix (to step rays across
+/// the depth buffer).
+pub struct ScreenTrace {
+    /// The scene colour, full resolution, sampled.
+    pub color: Image,
+    /// World to full-resolution texel and depth before the divide
+    /// ([`super::pixel_from_world`]).
+    pub pixel_from_world: Mat4,
+}
+
+/// `ScreenFrame` in `rt_screen.wgsl`.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GpuScreen {
+    pixel_from_world: Mat4,
+    /// Reflection march steps, refine steps, surface thickness (world
+    /// units), edge fade (share of the picture).
+    march: [f32; 4],
+}
+
+const SCREEN_SIZE: u64 = std::mem::size_of::<GpuScreen>() as u64;
+
 /// The textures the forward pass samples, full resolution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RtOutputs {
@@ -192,7 +216,12 @@ pub struct RtView {
     targets: Targets,
     frame_buf: Buffer,
     iter_bufs: [Buffer; 4],
-    trace: Pipeline,
+    /// The ray-query trace pass (made at the first traced frame: it needs
+    /// a backend with ray queries).
+    trace: Option<Pipeline>,
+    /// The screen-space trace pass and its uniform (made at the first
+    /// screen-space frame; any backend).
+    screen: Option<(Pipeline, Buffer)>,
     temporal: Pipeline,
     atrous: Pipeline,
     resolve: Pipeline,
@@ -213,7 +242,8 @@ fn w(binding: u32, image: Image) -> Bind {
 
 impl RtView {
     /// `size` is the scene's render resolution in texels (the prepass's
-    /// size). The backend must trace rays ([`RtGpu::ray_tracing`]).
+    /// size). [`Self::render`] needs a backend that traces rays
+    /// ([`RtGpu::ray_tracing`]); [`Self::render_screen`] runs on any.
     pub fn new(gpu: &mut dyn RtGpu, size: [u32; 2], settings: RtSettings) -> Self {
         let trace_size = Self::trace_size_for(size, &settings);
         let iter_bufs = std::array::from_fn(|i| {
@@ -228,7 +258,8 @@ impl RtView {
             targets: Targets::new(gpu, size, trace_size),
             frame_buf: gpu.create_buffer("rt frame", FRAME_SIZE, BufferUsage::UNIFORM),
             iter_bufs,
-            trace: gpu.compute_pipeline("rt trace", &format!("enable wgpu_ray_query;\n{COMMON}{}", include_str!("../backend/rt_trace.wgsl")), "main"),
+            trace: None,
+            screen: None,
             temporal: gpu.compute_pipeline("rt temporal", &format!("{COMMON}{}", include_str!("../backend/rt_temporal.wgsl")), "main"),
             atrous: gpu.compute_pipeline("rt atrous", &format!("{COMMON}{}", include_str!("../backend/rt_atrous.wgsl")), "main"),
             resolve: gpu.compute_pipeline("rt resolve", &format!("{COMMON}{}", include_str!("../backend/rt_resolve.wgsl")), "main"),
@@ -241,6 +272,9 @@ impl RtView {
     pub fn destroy(&self, gpu: &mut dyn RtGpu) {
         self.targets.destroy(gpu);
         gpu.destroy_buffer(self.frame_buf);
+        if let Some((_, b)) = self.screen {
+            gpu.destroy_buffer(b);
+        }
         for b in self.iter_bufs {
             gpu.destroy_buffer(b);
         }
@@ -294,7 +328,25 @@ impl RtView {
     /// recorded first. With GPU timers on, phases are "trace", "temporal",
     /// "atrous" and "resolve".
     pub fn render(&mut self, gpu: &mut dyn RtGpu, scene: &RtScene, input: &RtFrameInput) {
-        let s = self.settings;
+        self.run(gpu, Tracer::Rays(scene), input);
+    }
+
+    /// The same passes with the screen-space tracer instead of rays (no
+    /// acceleration structures, any GPU): ambient occlusion and reflections
+    /// are found by stepping through the depth buffer, reflections take
+    /// their colour from `screen.color`. Shadows and bounce light need
+    /// rays, so they stay off here whatever the settings say. Same phases
+    /// and outputs as [`Self::render`].
+    pub fn render_screen(&mut self, gpu: &mut dyn RtGpu, input: &RtFrameInput, screen: &ScreenTrace) {
+        self.run(gpu, Tracer::Screen(screen), input);
+    }
+
+    fn run(&mut self, gpu: &mut dyn RtGpu, tracer: Tracer, input: &RtFrameInput) {
+        let mut s = self.settings;
+        if matches!(tracer, Tracer::Screen(_)) {
+            s.shadows = false;
+            s.gi = false;
+        }
         let div = if s.half_res { 2u32 } else { 1 };
         // Half-resolution tracing visits a different pixel of each 2x2
         // block every frame, so four frames cover every pixel.
@@ -363,8 +415,27 @@ impl RtView {
             t(7, t_.hist_gi[prev]),
             t(8, t_.geo[prev]),
         ];
-        binds.extend(scene.binds(1));
-        gpu.dispatch(self.trace, &binds, groups);
+        match tracer {
+            Tracer::Rays(scene) => {
+                let trace = *self.trace.get_or_insert_with(|| {
+                    gpu.compute_pipeline("rt trace", &format!("enable wgpu_ray_query;\n{COMMON}{}", include_str!("../backend/rt_trace.wgsl")), "main")
+                });
+                binds.extend(scene.binds(1));
+                gpu.dispatch(trace, &binds, groups);
+            }
+            Tracer::Screen(sc) => {
+                let (pipeline, buf) = *self.screen.get_or_insert_with(|| {
+                    let p = gpu.compute_pipeline("rt screen trace", &format!("{COMMON}{}", include_str!("../backend/rt_screen.wgsl")), "main");
+                    (p, gpu.create_buffer("rt screen frame", SCREEN_SIZE, BufferUsage::UNIFORM))
+                });
+                let tune = ScreenTune::get();
+                let g = GpuScreen { pixel_from_world: sc.pixel_from_world, march: [tune.steps, tune.refine, tune.thickness, tune.edge] };
+                gpu.write_buffer(buf, 0, bytemuck::bytes_of(&g));
+                binds.push(t(9, sc.color));
+                binds.push(Bind::new(0, 10, uniform(buf, SCREEN_SIZE)));
+                gpu.dispatch(pipeline, &binds, groups);
+            }
+        }
 
         // 2 and 3. Denoise: temporal accumulation, then the a-trous runs.
         let (mut vis, mut gi, mut refl) = (t_.raw_vis, t_.raw_gi, t_.raw_refl);
@@ -445,5 +516,42 @@ impl RtView {
 
         self.frame_index = self.frame_index.wrapping_add(1);
         self.fresh = false;
+    }
+}
+
+enum Tracer<'a> {
+    Rays(&'a RtScene),
+    Screen(&'a ScreenTrace),
+}
+
+/// Screen-space tracer knobs: `SOR_SSR_TUNE=steps=32,refine=5,thick=40,edge=0.08`.
+#[derive(Clone, Copy)]
+struct ScreenTune {
+    steps: f32,
+    refine: f32,
+    thickness: f32,
+    edge: f32,
+}
+
+impl ScreenTune {
+    fn get() -> Self {
+        static T: std::sync::OnceLock<ScreenTune> = std::sync::OnceLock::new();
+        *T.get_or_init(|| {
+            let mut t = ScreenTune { steps: 32.0, refine: 5.0, thickness: 40.0, edge: 0.08 };
+            if let Ok(v) = std::env::var("SOR_SSR_TUNE") {
+                for kv in v.split(',') {
+                    let mut it = kv.splitn(2, '=');
+                    let (Some(k), Some(x)) = (it.next(), it.next().and_then(|x| x.trim().parse::<f32>().ok())) else { continue };
+                    match k.trim() {
+                        "steps" => t.steps = x.clamp(4.0, 128.0),
+                        "refine" => t.refine = x.clamp(0.0, 10.0),
+                        "thick" => t.thickness = x.max(1.0),
+                        "edge" => t.edge = x.clamp(0.0, 0.5),
+                        _ => {}
+                    }
+                }
+            }
+            t
+        })
     }
 }

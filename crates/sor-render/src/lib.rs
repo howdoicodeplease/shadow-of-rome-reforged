@@ -50,6 +50,7 @@ pub fn set_foliage(on: bool) {
 mod native_rt;
 pub use native_rt::{RT_LEVELS, RT_STYLES};
 pub use native_rt::{dynamic_lights_mode, DYN_LIGHTS};
+pub use native_rt::RT_EFFECT_MODES;
 pub use embers::{embers_on, fire_flicker_on};
 pub mod access;
 mod native_ui;
@@ -61,7 +62,7 @@ mod sky;
 pub use sky::{CloudParams, SkyLight, SKY_MODES};
 pub use photo::{HdrDisplay, HdrOut, FOG_LEVELS, HDR_MODES, LENS_LEVELS, MOTION_BLUR, TONE_MAPPING};
 mod ground;
-pub use ground::{puddle_at, wetness_at, WorldFx, WET_LEVELS};
+pub use ground::{puddle_at, wetness_at, GroundStep, GroundSteps, WorldFx, WET_LEVELS};
 mod volume;
 pub use volume::VOLUME_LEVELS;
 pub use taa::{dlss_built, AntiAliasing, UpscaleQuality};

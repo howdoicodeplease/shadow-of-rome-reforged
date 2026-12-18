@@ -71,6 +71,26 @@ fn dyn_time() -> f32 {
     START.get_or_init(std::time::Instant::now).elapsed().as_secs_f32() % 3600.0
 }
 
+/// Reflections and ambient occlusion on their own
+/// (`Renderer::set_rt_effects`), in `sor_native::rt::game::EFFECT_*` order:
+/// auto follows the Ray tracing preset (reflections on High and Ultra,
+/// ambient occlusion from Medium), off, screen (stepped through the depth
+/// buffer, any GPU), rays (traced; screen-space where the GPU can't trace).
+/// `SOR_REFLECTIONS` and `SOR_AO` override.
+pub const RT_EFFECT_MODES: [&str; 4] = ["auto", "off", "screen", "rays"];
+
+/// `SOR_REFLECTIONS` / `SOR_AO` (a name of [`RT_EFFECT_MODES`] or 0-3).
+fn env_effect(name: &str) -> Option<u8> {
+    let v = std::env::var(name).ok()?;
+    let v = v.trim().to_ascii_lowercase();
+    let v = match v.as_str() {
+        "on" | "ray-traced" | "rt" => "rays",
+        "ssr" | "ssao" | "screen-space" => "screen",
+        v => v,
+    };
+    RT_EFFECT_MODES.iter().position(|&n| n == v).map(|i| i as u8).or_else(|| v.parse::<u8>().ok().map(|n| n.min(3)))
+}
+
 /// Preset names, in `Settings::ray_tracing` order.
 pub const RT_LEVELS: [&str; 5] = ["off", "shadows", "medium", "high", "ultra"];
 
@@ -133,10 +153,18 @@ impl Drop for GameRt {
 
 /// The Vulkan context ray tracing runs on, when the device can trace.
 fn rt_context(device: &gpu::Device) -> Option<std::sync::Arc<rhi_vk::Context>> {
-    if std::env::var("SOR_RT_DEVICE").is_ok_and(|v| v == "0") {
+    any_context(device).filter(|c| c.info.ray_query)
+}
+
+/// The Vulkan context, traced or not: the screen-space reflections and
+/// ambient occlusion run on any (`SOR_RT_DEVICE=0` turns rays off, so
+/// they go screen-space).
+fn any_context(device: &gpu::Device) -> Option<std::sync::Arc<rhi_vk::Context>> {
+    let ctx = device.raw_vk()?.clone();
+    if std::env::var("SOR_RT_DEVICE").is_ok_and(|v| v == "0") && ctx.info.ray_query {
         return None;
     }
-    device.raw_vk().filter(|c| c.info.ray_query).cloned()
+    Some(ctx)
 }
 
 /// This frame's collected items and where they were drawn.
@@ -148,11 +176,14 @@ pub(crate) struct RtFrame {
     path_tracing: bool,
     /// DLSS Ray Reconstruction is wanted as the path tracer's denoiser.
     ray_reconstruction: bool,
+    /// Reflections and ambient occlusion modes (`set_rt_effects`).
+    effects: (u8, u8),
 }
 
 enum Collected {
     Models(ModelSet),
     Stage(StageSet),
+    Water(sor_native::water::WaterSet),
 }
 
 impl Renderer {
@@ -172,6 +203,15 @@ impl Renderer {
     /// lights to trace.
     pub fn set_dynamic_lights(&mut self, mode: u8) {
         DYN_MODE.store(mode.min(2), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Reflections and ambient occlusion on their own ([`RT_EFFECT_MODES`]
+    /// indices: 0 auto, 1 off, 2 screen-space, 3 ray-traced), over the Ray
+    /// tracing preset. Screen-space runs on any Vulkan GPU; ray-traced
+    /// falls back to it on one that can't trace.
+    pub fn set_rt_effects(&mut self, reflections: u8, ao: u8) {
+        self.scene.rt_frame.effects = (reflections.min(3), ao.min(3));
+        self.rt_apply();
     }
 
     /// Ray tracing style: false faithful, true full ([`RT_STYLES`]).
@@ -204,13 +244,22 @@ impl Renderer {
             Ok("0") | Ok("off") => false,
             _ => self.scene.rt_frame.path_tracing,
         };
-        if self.scene.rt.is_none() && level == 0 && !pt {
+        let (refl, ao) = self.scene.rt_frame.effects;
+        let effects = (env_effect("SOR_REFLECTIONS").unwrap_or(refl), env_effect("SOR_AO").unwrap_or(ao));
+        let effects_on = effects.0 >= 2 || effects.1 >= 2;
+        if self.scene.rt.is_none() && level == 0 && !pt && !effects_on {
             // Nothing asked for: no device work at all (original look).
             return;
         }
         if self.scene.rt.is_none() {
-            let Some(ctx) = rt_context(&self.device) else {
-                if level > 0 || pt {
+            let ctx = match rt_context(&self.device) {
+                Some(c) => Some(c),
+                // No rays: screen-space reflections / occlusion still run.
+                None if effects_on => any_context(&self.device),
+                None => None,
+            };
+            let Some(ctx) = ctx else {
+                if level > 0 || pt || effects_on {
                     eprintln!(
                         "sor-render: ray tracing is set to {} (path tracing {}) but this device can't trace (needs Vulkan with ray queries; Direct3D 12 tracing comes with its sor-gpu backend); it stays off",
                         RT_LEVELS[level.min(4) as usize],
@@ -239,6 +288,11 @@ impl Renderer {
         rt.set_full(full);
         rt.set_quality(quality(level));
         rt.set_path_tracing(pt);
+        rt.set_effects(effects.0, effects.1);
+        if !rt.can_trace() && (level > 0 || pt) {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| eprintln!("sor-render: this device can't trace rays: shadows, bounce light and path tracing stay off; reflections and ambient occlusion run screen-space"));
+        }
         if !rt.enabled() {
             self.scene.rt_frame.items.clear();
         }
@@ -270,9 +324,11 @@ impl Renderer {
                         .get(frame)
                         .and_then(|f| f.entries.get(*anchor as usize))
                         .map(|e| &e.item);
+                    // Water too: it is drawn after the level, and its
+                    // surface takes reflections.
                     if matches!(
                         item,
-                        Some(sor_native::Item::Models(_) | sor_native::Item::Stage(_))
+                        Some(sor_native::Item::Models(_) | sor_native::Item::Stage(_) | sor_native::Item::Water(_))
                     ) {
                         last = Some(i);
                     }
@@ -299,6 +355,14 @@ impl Renderer {
                 .rt_frame
                 .items
                 .push((key, zkey, Collected::Stage(set.clone())));
+        }
+    }
+
+    /// A water surface path as drawn (its camera after the view changes):
+    /// the tracer's prepass takes it, for reflections on water.
+    pub(crate) fn rt_collect_water(&mut self, key: u32, zkey: u32, set: &sor_native::water::WaterSet) {
+        if self.rt_enabled() {
+            self.scene.rt_frame.items.push((key, zkey, Collected::Water(set.clone())));
         }
     }
 
@@ -390,6 +454,7 @@ impl Renderer {
         // The settings stay; only the items are per frame.
         self.scene.rt_frame.path_tracing = frame.path_tracing;
         self.scene.rt_frame.ray_reconstruction = frame.ray_reconstruction;
+        self.scene.rt_frame.effects = frame.effects;
         let want_rr = frame.ray_reconstruction;
         if frame.items.is_empty() || !self.rt_enabled() {
             return;
@@ -436,6 +501,7 @@ impl Renderer {
             match c {
                 Collected::Models(s) => rt.add_models(&s),
                 Collected::Stage(s) => rt.add_stage(&s),
+                Collected::Water(s) => rt.add_water(&s),
             }
         }
         let t = &self.targets[&key];
