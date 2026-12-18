@@ -22,7 +22,7 @@ use sor_native::items::{PostDraw, PostEffect, PostEnv, TargetKey};
 use sor_native::Item;
 use sor_sim::guest::Guest;
 
-use super::{post_color, post_edge, post_glow, Built, Seen};
+use super::{post_color, post_edge, post_focus, post_glow, Built, Seen};
 
 /// `classSCREFC::mFrame`: which of the two packet buffers this frame uses.
 const SCREFC_BUFFER: u32 = 0x7848;
@@ -80,6 +80,8 @@ pub fn apply_effect(g: &mut dyn Guest, int: &[u64], _seen: &Seen) -> Option<Buil
             post_color::extra(g, this, wk, id)
         } else if post_edge::IDS & (1 << id) != 0 {
             post_edge::extra(g, this, wk, id)
+        } else if post_focus::IDS & (1 << id) != 0 {
+            post_focus::extra(g, this, wk, id)
         } else {
             Vec::new()
         };

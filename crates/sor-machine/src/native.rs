@@ -30,6 +30,7 @@ pub mod post;
 mod post_color;
 mod post_edge;
 pub use post_edge::install_test_patch as install_post_test_patch;
+mod post_focus;
 mod post_glow;
 mod spec;
 mod shadow;

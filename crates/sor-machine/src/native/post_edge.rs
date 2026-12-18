@@ -168,8 +168,11 @@ mod tests {
 /// parameters just before the game applies them, so variants no test scene
 /// has (edge detect type 1, a sliding anti-flicker, edge antialias type 0)
 /// can be checked GS against native. `ID:OFF=VALUE[,OFF=VALUE..][;ID:..]`,
-/// offsets into the effect's work, 32-bit values (hex with 0x). Both runs
-/// of a scene get the same edit, so their RAM stays equal.
+/// offsets into the effect's work, 32-bit values (hex with 0x). `ID:on`
+/// switches on an effect the stage has loaded but off (`mOn`, set before
+/// each `classSCREFC::move`): star glare and after image are never on in
+/// the retail stages. Both runs of a scene get the same edit, so their RAM
+/// stays equal.
 pub fn install_test_patch(m: &mut crate::Machine) -> Result<bool, String> {
     let Ok(spec) = std::env::var("SOR_TEST_SCREFC") else {
         return Ok(false);
@@ -184,6 +187,10 @@ pub fn install_test_patch(m: &mut crate::Machine) -> Result<bool, String> {
         let (id, rest) = part.split_once(':').ok_or("SOR_TEST_SCREFC: ID:OFF=VALUE")?;
         let id = num(id)? as u8;
         for kv in rest.split(',') {
+            if kv.trim() == "on" {
+                edits.push((id, SWITCH_ON, 1));
+                continue;
+            }
             let (k, v) = kv.split_once('=').ok_or("SOR_TEST_SCREFC: OFF=VALUE")?;
             edits.push((id, num(k)?, num(v)?));
         }
@@ -197,16 +204,38 @@ struct TestPatch {
     edits: Vec<(u8, u32, u32)>,
 }
 
+/// An edit that is `ID:on`, not an offset.
+const SWITCH_ON: u32 = u32::MAX;
+/// `classSCREFC::move`; `SCREFC_EFFECT` size and `mOn`.
+const SCREFC_MOVE: u32 = 0x2e5460;
+const EFFECT_SIZE: u32 = 0x200;
+const EFFECT_ON: u32 = 3;
+
 impl crate::hooks::CallHook for TestPatch {
     fn name(&self) -> &str {
         "SOR_TEST_SCREFC"
     }
 
     fn addrs(&self) -> Vec<u32> {
-        vec![0x2e4960]
+        vec![0x2e4960, SCREFC_MOVE]
     }
 
     fn before(&mut self, cx: &mut crate::hooks::HookCx<'_>, call: &mut crate::hooks::Call) {
+        if call.addr == SCREFC_MOVE {
+            let this = call.int.first().copied().unwrap_or(0) as u32;
+            if this == 0 {
+                return;
+            }
+            let g = cx.guest();
+            for i in 0..16 {
+                let work = this + i * EFFECT_SIZE;
+                let id = g.read_u8(work);
+                if id != 0 && self.edits.iter().any(|&(eid, off, _)| eid == id && off == SWITCH_ON) {
+                    g.write_u8(work + EFFECT_ON, 1);
+                }
+            }
+            return;
+        }
         let wk = call.int.get(1).copied().unwrap_or(0) as u32;
         if wk == 0 {
             return;
@@ -214,7 +243,7 @@ impl crate::hooks::CallHook for TestPatch {
         let g = cx.guest();
         let id = g.read_u8(wk);
         for &(eid, off, v) in &self.edits {
-            if eid == id {
+            if eid == id && off != SWITCH_ON {
                 g.write_u32(wk + off, v);
             }
         }

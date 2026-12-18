@@ -17,6 +17,7 @@
 //!   16, heat haze 17.
 //! - `post_edge.rs`: edge detect 2, depth of field 3, anti-flicker 6, edge
 //!   antialias 10.
+//! - `post_focus.rs`: focus 4, bloom glow 15.
 //!
 //! Frame values are stored the way the GS path keeps them (see `gs.wgsl`):
 //! the target is `Rgba16Float` with red, green, blue as `value / 255` and
@@ -33,7 +34,7 @@ use crate::{Batch, Renderer, DEPTH_FORMAT, TARGET_FORMAT};
 
 /// Effects with a native pass, a bit per `SCREFC_ID_*`.
 pub(crate) fn native_passes() -> u32 {
-    crate::post_glow::IDS | crate::post_color::IDS | crate::post_edge::IDS
+    crate::post_glow::IDS | crate::post_color::IDS | crate::post_edge::IDS | crate::post_focus::IDS
 }
 
 #[cfg(test)]
@@ -351,6 +352,8 @@ impl Renderer {
             crate::post_color::draw(&mut pc)
         } else if crate::post_edge::IDS & (1 << id) != 0 {
             crate::post_edge::draw(&mut pc)
+        } else if crate::post_focus::IDS & (1 << id) != 0 {
+            crate::post_focus::draw(&mut pc)
         } else {
             false
         };
