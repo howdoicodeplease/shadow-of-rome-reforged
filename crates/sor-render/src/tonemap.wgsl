@@ -74,7 +74,9 @@ fn fs_lum(i: VOut) -> @location(0) vec4<f32> {
             let f = base + (vec2<f32>(f32(a), f32(b)) + 0.5) * 0.25 * cell;
             let px = u.rect.xy + f * u.rect.zw;
             let c = textureSampleLevel(src, lin, px / dims, 0.0).rgb;
-            acc = acc + log2(luminance(to_scene(c)) + 1e-4);
+            // Clamped: a bright window or sky (or a pitch-black corner)
+            // must not swing the whole picture's exposure.
+            acc = acc + clamp(log2(luminance(to_scene(c)) + 1e-4), -10.0, -1.5);
         }
     }
     let m = acc / 16.0;
@@ -102,7 +104,9 @@ fn fs_adapt(i: VOut) -> @location(0) vec4<f32> {
     // Bring the mean towards the game's usual exposure (its frames average
     // about 8% linear), part of the way and within a stop either side: the
     // game's own lighting stays the artistic intent.
-    let want = clamp(log2(0.08) - mean, -1.0, 1.0) * u.mode.y;
+    // Darkening is held to half a stop (the game's bright scenes are meant
+    // bright; a dark room never goes darker than the game drew it).
+    let want = clamp(log2(0.08) - mean, -0.5, 1.0) * u.mode.y;
     let prev = textureLoad(expo, vec2<i32>(0, 0), 0).r;
     var ev = mix(prev, want, u.look.z);
     if (u.misc.x > 0.5 || !(abs(prev) < 16.0)) {
@@ -194,6 +198,11 @@ fn tone(c: vec3<f32>) -> vec3<f32> {
     } else {
         o = agx(v * AGX_GAIN);
     }
+    // Shadows and dark mid-tones as the game drew them (the curves' toes
+    // crush dim interiors to black); the curve takes over towards the
+    // highlights, where it rolls them off.
+    let plain = pow(min(v, vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2));
+    o = mix(plain, o, smoothstep(0.08, 0.45, y));
     // 18% grey is 0.4587 in display values.
     return clamp(0.4587 + (o - 0.4587) * u.misc.y, vec3<f32>(0.0), vec3<f32>(1.0));
 }

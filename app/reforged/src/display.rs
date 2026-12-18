@@ -1285,7 +1285,7 @@ impl Display {
              # medium (+ ambient occlusion), high (+ bounce light and reflections) or ultra (full resolution)\n\
              ray_tracing = {}\n\
              # ray tracing style: faithful (keeps the game's look) or full (levels and props cast\n\
-             # shadows, no brightness floor, stronger bounce light; can get dark indoors)\n\
+             # shadows, a lower brightness floor, stronger bounce light; darker indoors)\n\
              ray_tracing_style = {}\n\
              # path-traced lighting (needs a GPU with ray tracing): on replaces the game's lighting\n\
              # with traced sun, torch and bounce light; off keeps the original lighting\n\

@@ -990,7 +990,7 @@ impl GameRt {
         any.then_some(out)
     }
 
-    /// Full style: levels and props cast shadows, no brightness floor,
+    /// Full style: levels and props cast shadows, a lower brightness floor,
     /// stronger bounce light and character shadows. Off: the faithful
     /// defaults (with `SOR_RT_TUNE`).
     pub fn set_full(&mut self, full: bool) {
@@ -1003,7 +1003,9 @@ impl GameRt {
             Tuning {
                 level_shadows: true,
                 prop_shadows: true,
-                floor: 0.0,
+                // A small floor: a room the sun can't reach still has its
+                // bounce light (never pitch black).
+                floor: 0.75,
                 gi: (b.gi * 2.0).min(1.0),
                 character_shadows: 1.0,
                 sun_share: b.sun_share.max(0.75),

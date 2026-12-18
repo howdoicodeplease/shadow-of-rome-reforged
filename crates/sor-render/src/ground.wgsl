@@ -145,6 +145,8 @@ fn fs_sky(i: VOut) -> @location(0) vec4<f32> {
     // fifth of the sky distance.
     var acc = vec4<f32>(0.0);
     var open = 0.0;
+    var roof = 0.0;
+    let up = up_vec();
     for (var a = 0; a < 32; a = a + 1) {
         for (var b = 0; b < 16; b = b + 1) {
             let p = (vec2<f32>(f32(a), f32(b)) + 0.5) / vec2<f32>(32.0, 16.0) * u.size.xy;
@@ -158,6 +160,25 @@ fn fs_sky(i: VOut) -> @location(0) vec4<f32> {
                     s = smoothstep(u.sun_col.w * 0.8, u.sun_col.w, t);
                     if (t < 2500.0) {
                         o = 0.0;
+                        // A ceiling: a nearby surface above the eye that
+                        // faces down (a room, even one with windows).
+                        if (dot(w.xyz - u.eye.xyz, up) > 40.0) {
+                            let wx = world_at(p + vec2<f32>(2.0, 0.0), depth_load(vec2<i32>(p) + vec2<i32>(2, 0)));
+                            let wy = world_at(p + vec2<f32>(0.0, 2.0), depth_load(vec2<i32>(p) + vec2<i32>(0, 2)));
+                            if (wx.w > 0.0 && wy.w > 0.0) {
+                                var n = cross(wx.xyz - w.xyz, wy.xyz - w.xyz);
+                                let l = length(n);
+                                if (l > 1e-6) {
+                                    n = n / l;
+                                    if (dot(n, u.eye.xyz - w.xyz) < 0.0) {
+                                        n = -n;
+                                    }
+                                    if (dot(n, up) < -0.7) {
+                                        roof = roof + 1.0;
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -167,11 +188,16 @@ fn fs_sky(i: VOut) -> @location(0) vec4<f32> {
     }
     acc = acc / 512.0;
     open = open / 512.0;
+    roof = roof / 512.0;
     if (i.pos.x > 2.0) {
-        let now = max(smoothstep(0.0002, 0.006, acc.a), smoothstep(0.05, 0.25, open));
+        // Under a ceiling: indoors now, whatever the windows show.
+        let covered = smoothstep(0.004, 0.02, roof);
+        let now = max(smoothstep(0.0002, 0.006, acc.a), smoothstep(0.05, 0.25, open)) * (1.0 - covered);
         var mem = now;
         if (u.sky_mem.x > 0.5) {
             mem = max(now, textureLoad(sky, vec2<i32>(2, 0), 0).r - u.sky_mem.y);
+            // A ceiling in view drops the memory at once.
+            mem = mix(mem, now, covered);
         }
         return vec4<f32>(clamp(mem, 0.0, 1.0), now, 0.0, 1.0);
     }
