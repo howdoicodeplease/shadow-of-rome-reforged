@@ -50,6 +50,23 @@ pub const HIT_CHECK: u32 = 0x0017_2af0;
 /// `classHIT_MAN::rel_weapon_enable_check` 0x1723c0).
 const TEAM: u32 = 0x450;
 const HIT_MASK: u32 = 0x451;
+/// `classLOCKON_MAN::lockon_check_auto` / `lockon_check_manual`: the
+/// player's lock-on search (seeker = int[1]). A candidate counts only when
+/// seeker `mLock_mask` +0x452 has bit `mLock_group` +0x450 of the target.
+pub const LOCK_AUTO: u32 = 0x0017_5a90;
+pub const LOCK_MANUAL: u32 = 0x0017_5dc0;
+const LOCK_MASK: u32 = 0x452;
+/// `classLOCKON_MAN` (queue counts +0, read queue +2, queues of 64
+/// `LOCKON_WORK_QUE` {class, work} at +8, 0x200 apart).
+const LOCKON_MAN: u32 = 0x004e_7080;
+/// `LOCKON_WORK::mRange` (f32; enemies 3000, players 0).
+const LOCK_RANGE: u32 = 0x30;
+/// 3000.0, the arena gladiators' lock range.
+const PLAYER_LOCK_RANGE: u32 = 0x453b_8000;
+/// `LOCKON_WORK::mPos` y.
+const LOCK_POS_Y: u32 = 0x14;
+/// `classOBJ_MODEL::mHeight` (f32).
+const OBJ_HEIGHT: u32 = 0x300;
 
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -129,10 +146,20 @@ fn read_vec(g: &mut dyn Guest, a: u32) -> [Ps2F32; 3] {
     [g.read_f32(a), g.read_f32(a + 4), g.read_f32(a + 8)]
 }
 
+struct LockSave {
+    seeker: u32,
+    mask: u8,
+    /// (LOCKON_WORK, mRange bits, mPos y bits) of the other players.
+    ranges: Vec<(u32, u32, u32)>,
+}
+
 struct ModeHooks {
     st: ModeHandle,
     /// Players' hit masks changed for the running hit_check.
     saved_mask: Vec<(u32, u8)>,
+    /// Seeker's lock mask and the other players' lock ranges changed for
+    /// the running lock-on search (None: nothing changed).
+    saved_lock: Vec<Option<LockSave>>,
 }
 
 impl ModeHooks {
@@ -258,7 +285,7 @@ impl CallHook for ModeHooks {
     }
 
     fn addrs(&self) -> Vec<u32> {
-        vec![CHARACTER_SET, ALL_DIE_CHECK, ALL_KILL_CHECK, SCENE_DIE_CNT_GET, PLAYER_MOVE, AREA_INIT, HIT_CHECK]
+        vec![CHARACTER_SET, ALL_DIE_CHECK, ALL_KILL_CHECK, SCENE_DIE_CNT_GET, PLAYER_MOVE, AREA_INIT, HIT_CHECK, LOCK_AUTO, LOCK_MANUAL]
     }
 
     fn before(&mut self, cx: &mut HookCx<'_>, call: &mut Call) {
@@ -281,6 +308,47 @@ impl CallHook for ModeHooks {
             if matches!(call.caller, enemies::ENEMY_SET_BY_FILE | enemies::APPEND_CHARACTER_SET) {
                 call.ret = Some((0, Ps2F32::ZERO));
             }
+            return;
+        }
+        if call.addr == LOCK_AUTO || call.addr == LOCK_MANUAL {
+            // Fight Each Other: a player's lock-on may pick the other
+            // players (their team bit added for this search only; the game
+            // already skips the seeker itself). Put back in after().
+            if mode != Mode::Versus {
+                return;
+            }
+            let g = cx.guest();
+            let seeker = call.int[1] as u32;
+            let players: Vec<u32> = crate::coop::real_players(g).into_iter().filter(|&w| w != 0).collect();
+            if seeker == 0 || !players.contains(&seeker) {
+                self.saved_lock.push(None);
+                return;
+            }
+            let mask = g.read_u8(seeker + LOCK_MASK);
+            let team = g.read_u8(seeker + TEAM) & 7;
+            g.write_u8(seeker + LOCK_MASK, mask | 1 << team);
+            // Players enter the queue with lock range 0 (nobody targets
+            // them in the original game): give them an enemy's range.
+            let mut ranges = Vec::new();
+            let q = (g.read_u8(LOCKON_MAN + 2) & 1) as u32;
+            let n = (g.read_u8(LOCKON_MAN + q) as u32).min(64);
+            for i in 0..n {
+                let lk = g.read_u32(LOCKON_MAN + 8 + q * 0x200 + i * 8 + 4);
+                if lk == 0 || ranges.iter().any(|&(w, _, _)| w == lk) {
+                    continue;
+                }
+                let model = g.read_u32(lk + 4);
+                if model != seeker && players.contains(&model) {
+                    ranges.push((lk, g.read_u32(lk + LOCK_RANGE), g.read_u32(lk + LOCK_POS_Y)));
+                    g.write_u32(lk + LOCK_RANGE, PLAYER_LOCK_RANGE);
+                    // Their lock point sits at the feet, so the game's
+                    // line-of-sight test hits the floor: aim at the chest
+                    // (the height the seeker looks from).
+                    let y = g.read_f32(model + 0x94) + Ps2F32::from_bits(0x3f73_3333) * g.read_f32(model + OBJ_HEIGHT);
+                    g.write_f32(lk + LOCK_POS_Y, y);
+                }
+            }
+            self.saved_lock.push(Some(LockSave { seeker, mask, ranges }));
             return;
         }
         if mode == Mode::Versus && call.addr == HIT_CHECK {
@@ -349,6 +417,17 @@ impl CallHook for ModeHooks {
     }
 
     fn after(&mut self, cx: &mut HookCx<'_>, call: &mut Call) {
+        if call.addr == LOCK_AUTO || call.addr == LOCK_MANUAL {
+            if let Some(Some(sv)) = self.saved_lock.pop() {
+                let g = cx.guest();
+                g.write_u8(sv.seeker + LOCK_MASK, sv.mask);
+                for (lk, r, y) in sv.ranges.into_iter().rev() {
+                    g.write_u32(lk + LOCK_RANGE, r);
+                    g.write_u32(lk + LOCK_POS_Y, y);
+                }
+            }
+            return;
+        }
         if call.addr == HIT_CHECK {
             let g = cx.guest();
             for (w, mask) in self.saved_mask.drain(..) {
@@ -395,6 +474,6 @@ pub fn install(m: &mut crate::Machine) -> ModeHandle {
     let st: ModeHandle = Arc::new(Mutex::new(ModeState { max_alive: 12, ..Default::default() }));
     m.hooks
         .get_or_insert_with(|| Box::new(crate::hooks::Hooks::new()))
-        .add(Box::new(ModeHooks { st: st.clone(), saved_mask: Vec::new() }));
+        .add(Box::new(ModeHooks { st: st.clone(), saved_mask: Vec::new(), saved_lock: Vec::new() }));
     st
 }

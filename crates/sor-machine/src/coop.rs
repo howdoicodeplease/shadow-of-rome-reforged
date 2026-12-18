@@ -230,6 +230,24 @@ pub fn revive_progress(g: &mut dyn Guest, w: u32) -> Option<i16> {
 
 /// Set (each frame) while Fight Each Other runs: a downed player stays
 /// down with no partner revive and no game over.
+/// The real player 1 while a swapped call runs (slot 0 then holds the
+/// swapped-in character); 0 when nothing is swapped.
+pub static OUTER_P1: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The 4 player slots as they really are (slot 0 = player 1 even inside a
+/// swapped call).
+pub fn real_players(g: &mut dyn Guest) -> [u32; 4] {
+    let mut ps = [0u32; 4];
+    for (s, p) in ps.iter_mut().enumerate() {
+        *p = g.read_u32(PLAYER_SLOTS + 4 * s as u32);
+    }
+    let p1 = OUTER_P1.load(std::sync::atomic::Ordering::Relaxed);
+    if p1 != 0 {
+        ps[0] = p1;
+    }
+    ps
+}
+
 pub static VERSUS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// A downed player back on their feet at once with `life` (no get-up
@@ -288,6 +306,12 @@ impl CoopHooks {
             }
             _ => self.swapped.push(0),
         }
+        self.note_outer();
+    }
+
+    fn note_outer(&self) {
+        let p1 = self.swapped.iter().copied().find(|&w| w != 0).unwrap_or(0);
+        OUTER_P1.store(p1, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn swap_out(&mut self, g: &mut dyn Guest) {
@@ -296,6 +320,7 @@ impl CoopHooks {
                 g.write_u32(PLAYER_SLOTS, p1);
             }
         }
+        self.note_outer();
     }
 
     /// Shared camera: while the camera works, player 1 "stands" in the
