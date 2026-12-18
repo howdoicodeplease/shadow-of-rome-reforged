@@ -78,11 +78,17 @@ const FLAT_GEN: u32 = 0xc20e_c20e;
 
 /// Tuning.
 mod tune {
-    /// Cards drawn as 3D spectators (`SOR_CROWD_CARDS` overrides): about
-    /// all those on screen from the arena floor.
-    pub const CARDS: usize = 80;
-    /// Cards beyond this rank get only the lighter models.
-    pub const NEAR: usize = 20;
+    /// Cards drawn as 3D spectators (`SOR_CROWD_CARDS` overrides; 0 =
+    /// every card, the default: a mix of flat and 3D people looks worse
+    /// than either).
+    pub const CARDS: usize = 0;
+    /// Cards up to this rank get the full-detail models (robes and togas
+    /// too); the rest the game's low-detail townsfolk.
+    pub const NEAR: usize = 24;
+    /// People are made only for cards within this many GS pixels of the
+    /// screen centre (the cards further out are cut but nobody sees them).
+    pub const VIEW_X: f32 = 760.0;
+    pub const VIEW_Y: f32 = 420.0;
     /// People in the back row stand this far behind the front row, in
     /// spectator heights.
     pub const ROW: f32 = 0.22;
@@ -94,7 +100,7 @@ mod tune {
     pub const MIN_HEIGHT: f32 = 140.0;
     pub const MAX_HEIGHT: f32 = 185.0;
     /// Space per spectator along a card, in spectator heights.
-    pub const SPACING: f32 = 0.29;
+    pub const SPACING: f32 = 0.25;
     /// Send meshes and textures again this often (frames), for replays.
     pub const RESEND: u64 = 600;
 }
@@ -470,8 +476,9 @@ impl CrowdPass {
         let mut order: Vec<(f32, usize)> = seen.iter().enumerate().map(|(i, s)| (score(s), i)).collect();
         order.sort_by(|a, b| a.0.total_cmp(&b.0));
         let want = std::env::var("SOR_CROWD_CARDS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(tune::CARDS);
+        let want = if want == 0 { usize::MAX } else { want };
         let rank: HashMap<(MeshKey, u32), usize> = order.iter().enumerate().map(|(r, &(_, i))| ((seen[i].mesh, seen[i].first), r)).collect();
-        let keep_rank = (want as f32 * tune::KEEP) as usize;
+        let keep_rank = if want == usize::MAX { usize::MAX } else { (want as f32 * tune::KEEP) as usize };
         let mut chosen: Vec<(MeshKey, u32)> = self.chosen.iter().copied().filter(|c| rank.get(c).is_some_and(|&r| r < keep_rank)).collect();
         for &(_, i) in &order {
             if chosen.len() >= want {
@@ -547,19 +554,38 @@ impl CrowdPass {
         }
         let mut draws: Vec<ModelDraw> = Vec::new();
         let mut jobs: Vec<Job> = Vec::new();
-        // Far cards: only the lighter half of the models.
-        let mut light: Vec<usize> = (0..ready.people.len()).collect();
-        light.sort_by_key(|&i| ready.people[i].0.meshes.iter().map(|m| m.0.vertices.len()).sum::<usize>());
-        light.truncate(ready.people.len().div_ceil(2).max(1));
-        for s in seen.iter().filter(|s| chosen_set.contains(&(s.mesh, s.first))) {
+        // Near cards: any full-detail person; far ones: the low-detail
+        // versions of the townsfolk (the game's own LOD models).
+        let full: Vec<usize> = (0..ready.people.len()).filter(|&i| !ready.people[i].0.low).collect();
+        let far: Vec<usize> = (0..ready.people.len()).filter_map(|i| ready.people[i].0.lod).collect();
+        let far = if far.is_empty() { full.clone() } else { far };
+        let robes: Vec<usize> = full.iter().copied().filter(|&i| ready.people[i].0.lod.is_none()).collect();
+        // Who could be on screen (a wide margin: the camera turns).
+        let in_view = |s: &Seen| {
+            let half = [s.along[0] * s.width * 0.5, s.along[1] * s.width * 0.5, s.along[2] * s.width * 0.5];
+            let pts = [
+                [s.base[0], s.base[1] + s.height * 0.5, s.base[2]],
+                [s.base[0] + half[0], s.base[1] + half[1], s.base[2] + half[2]],
+                [s.base[0] - half[0], s.base[1] - half[1], s.base[2] - half[2]],
+                [s.base[0], s.base[1] + s.height, s.base[2]],
+            ];
+            pts.iter().any(|m| {
+                let c: Vec<f32> = (0..4).map(|r| ws[0][r] * m[0] + ws[1][r] * m[1] + ws[2][r] * m[2] + ws[3][r]).collect();
+                c[3] > 0.0 && (c[0] / c[3] - 2048.0).abs() <= tune::VIEW_X && (c[1] / c[3] - 2048.0).abs() <= tune::VIEW_Y
+            })
+        };
+        for s in seen.iter().filter(|s| chosen_set.contains(&(s.mesh, s.first)) && in_view(s)) {
             let near = rank.get(&(s.mesh, s.first)).is_some_and(|&r| r < tune::NEAR);
             let ph = (s.height * tune::HEIGHT_OF_CARD).clamp(tune::MIN_HEIGHT, tune::MAX_HEIGHT);
             let count = ((s.width / (ph * tune::SPACING)).floor() as usize).clamp(1, 16);
             let card_seed = cr::hash(s.mesh.addr ^ s.first.wrapping_mul(0x9e37_79b9));
             for j in 0..count {
                 let seed = cr::hash(card_seed ^ (j as u32).wrapping_mul(0x85eb_ca6b));
-                // Far cards: mostly the lighter models, some robes.
-                let pick = if near || cr::unit(seed ^ 9) < 0.35 { seed as usize % ready.people.len() } else { light[seed as usize % light.len()] };
+                // The same person near or far (no swap of clothes when a
+                // card changes rank), robes far as townsfolk.
+                // A quarter in the robes and togas (the picture has many).
+                let hi = if !robes.is_empty() && cr::unit(seed ^ 9) < 0.25 { robes[seed as usize % robes.len()] } else { full[seed as usize % full.len()] };
+                let pick = if near { hi } else { ready.people[hi].0.lod.unwrap_or(far[seed as usize % far.len()]) };
                 let p = &ready.people[pick].0;
                 let along = -0.5 * s.width + (j as f32 + 0.5 + (cr::unit(seed ^ 1) - 0.5) * 0.4) * s.width / count as f32;
                 // Two rows, as the picture has: every other person a step

@@ -38,6 +38,11 @@ pub struct Person {
     /// Lowest and highest vertex Y.
     pub min_y: f32,
     pub max_y: f32,
+    /// The same person in the game's low-detail version (index into
+    /// `Assets::people`), for spectators far away.
+    pub lod: Option<usize>,
+    /// This is some person's low-detail version (not picked on its own).
+    pub low: bool,
 }
 
 /// Everything the crowd needs from the disc.
@@ -470,7 +475,7 @@ mod tests {
             [-76.0, 35.0, -3.0],
             [76.0, 35.0, -3.0],
         ];
-        Person { name: "g01_01".into(), parents, bind, meshes: Vec::new(), min_y: -110.0, max_y: 70.0 }
+        Person { name: "g01_01".into(), parents, bind, meshes: Vec::new(), min_y: -110.0, max_y: 70.0, lod: None, low: false }
     }
 
     #[test]
