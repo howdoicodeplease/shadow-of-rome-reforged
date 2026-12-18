@@ -523,7 +523,10 @@ fn vu1_stage(
         let msg = ToGs {
             items,
             field,
-            stats: stats.clone(),
+            stats: {
+                stats.vu1_runs = vif1.runs;
+                stats.clone()
+            },
             vu1_time: t0.elapsed(),
         };
         if tx.send(GsMsg::Frame(msg)).is_err() {
@@ -601,7 +604,7 @@ fn gs_stage(rx: Receiver<GsMsg>, tx: SyncSender<Frame>, spare: Receiver<Box<Loca
             commands,
             mem,
             priv_regs: gs.priv_regs,
-            stats: msg.stats,
+            stats: Stats { gs_draws: gs.draws_made, ..msg.stats },
             vu1_time: msg.vu1_time,
             gs_time: t0.elapsed(),
         };

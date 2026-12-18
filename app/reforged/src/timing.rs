@@ -61,6 +61,11 @@ pub struct PerfStats {
     /// programs) and draw setup (the GS).
     pub vu1_ms: f32,
     pub gs_ms: f32,
+    /// PS2 graphics emulation actually done, per game frame: VU1 program
+    /// runs and draws made by the GS model (0 when every item is native:
+    /// the worker times above are then only reading the game's packets).
+    pub vu1_runs: f32,
+    pub gs_draws: f32,
     /// The render thread: turning draws into GPU work and the display read-out.
     pub render_ms: f32,
     /// GPU time per drawn frame (timestamp queries), when the GPU has them.
@@ -88,8 +93,8 @@ impl PerfStats {
                 self.present_ms
             ),
             format!(
-                "PS2 graphics: hand-off {:.1} ms, geometry (VU1 emu) {:.1} ms, draw setup (GS emu) {:.1} ms (worker threads)",
-                self.handoff_ms, self.vu1_ms, self.gs_ms
+                "PS2 graphics: hand-off {:.1} ms, VIF1 reading {:.1} ms, GIF reading {:.1} ms (worker threads); VU1 programs run {:.1}/frame, GS model draws {:.1}/frame",
+                self.handoff_ms, self.vu1_ms, self.gs_ms, self.vu1_runs, self.gs_draws
             ),
             match self.native_share {
                 Some(n) => format!("native share {:.0}% of triangles", n * 100.0),
@@ -109,6 +114,8 @@ pub struct Timing {
     /// Game-frame intervals in ms, oldest first.
     intervals: std::collections::VecDeque<f32>,
     last_tick: Option<Instant>,
+    /// Last totals given to `add_ps2_work`.
+    ps2_totals: Option<(u64, u64)>,
     /// The overlay's numbers.
     pub stats: PerfStats,
 }
@@ -125,6 +132,8 @@ struct Live {
     native_tris: u64,
     ps2_tris: u64,
     native_on: bool,
+    vu1_runs: u64,
+    gs_draws: u64,
 }
 
 impl Live {
@@ -139,6 +148,8 @@ impl Live {
             gpu_frames: 0,
             native_tris: 0,
             ps2_tris: 0,
+            vu1_runs: 0,
+            gs_draws: 0,
             native_on: false,
         }
     }
@@ -154,6 +165,7 @@ impl Timing {
             live: Live::new(),
             intervals: std::collections::VecDeque::with_capacity(HISTORY),
             last_tick: None,
+            ps2_totals: None,
             stats: PerfStats::default(),
         }
     }
@@ -183,6 +195,15 @@ impl Timing {
     }
 
     /// Triangles one frame drew natively and through the PS2 path.
+    /// The front end's running totals of VU1 program runs and GS model
+    /// draws (`sor_gfx::Stats`); counts what changed since the last call.
+    pub fn add_ps2_work(&mut self, vu1_runs: u64, gs_draws: u64) {
+        let (v, g) = self.ps2_totals.replace((vu1_runs, gs_draws)).unwrap_or((vu1_runs, gs_draws));
+        // (Totals restart after a snapshot load.)
+        self.live.vu1_runs += vu1_runs.saturating_sub(v);
+        self.live.gs_draws += gs_draws.saturating_sub(g);
+    }
+
     pub fn add_triangles(&mut self, native: u64, ps2: u64, native_on: bool) {
         self.live.native_tris += native;
         self.live.ps2_tris += ps2;
@@ -270,6 +291,8 @@ impl Timing {
             handoff_ms: ms(s[Part::Frontend as usize], l.ticks),
             vu1_ms: ms(s[Part::Vu1 as usize], l.ticks),
             gs_ms: ms(s[Part::Gs as usize], l.ticks),
+            vu1_runs: (l.vu1_runs as f64 / f64::from(l.ticks.max(1))) as f32,
+            gs_draws: (l.gs_draws as f64 / f64::from(l.ticks.max(1))) as f32,
             render_ms: ms(s[Part::Execute as usize] + s[Part::Present as usize], l.ticks),
             gpu_ms: (l.gpu_frames > 0).then(|| ms(l.gpu, l.gpu_frames)),
             present_ms: ms(s[Part::Acquire as usize] + s[Part::Show as usize], l.redraws),

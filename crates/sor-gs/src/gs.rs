@@ -131,6 +131,8 @@ pub struct Gs {
     /// Lazy mode counts: uploads kept off memory, their bytes, flushes,
     /// uploads written by flushes.
     pub lazy_stats: [u64; 4],
+    /// Draws the GS model made so far (each `Command::Draw` issued).
+    pub draws_made: u64,
     commands: Vec<Command>,
     tex_cache: HashMap<u64, Arc<TexRef>>,
     tex_cache_bytes: usize,
@@ -222,6 +224,7 @@ impl Gs {
             lazy_pending_bytes: 0,
             mem_wanted: false,
             lazy_stats: [0; 4],
+            draws_made: 0,
             commands: Vec::new(),
             tex_cache: HashMap::new(),
             tex_cache_bytes: 0,
@@ -701,6 +704,12 @@ vsyncs_seen: 0,
         }
         self.lazy_pending_bytes += buf.len();
         self.lazy_pending.push((start, buf));
+        // Backends read frame-buffer memory at the frame's end (a native
+        // movie picture is refiltered from it, new targets are seeded from
+        // it), whoever owns the upload: memory catches up then.
+        if pages.iter().any(|&p| self.frame_pages[p % crate::mem::PAGES]) {
+            self.mem_wanted = true;
+        }
         if whole {
             if self.upload_memo.len() >= 4096 {
                 self.upload_memo.clear();
@@ -1513,6 +1522,7 @@ vsyncs_seen: 0,
                 return;
             }
         }
+        self.draws_made += 1;
         self.commands.push(Command::Draw(Draw {
             state,
             vertices: out,

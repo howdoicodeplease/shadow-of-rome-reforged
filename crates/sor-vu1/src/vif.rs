@@ -43,6 +43,8 @@ pub struct Traced {
 
 /// VIF1 registers plus the VU1 memory and the native program state.
 pub struct Vif1 {
+    /// VU1 program runs so far (each call that executed a program).
+    pub runs: u64,
     pub mem: VuMem,
     pub table: ProgramTable,
     cl: u32,
@@ -272,6 +274,7 @@ impl Vif1 {
             skim_check: std::env::var_os("SOR_PS2_SKIM_CHECK").is_some(),
             free_unpacks_none: false,
             programs_off: false,
+            runs: 0,
             keep_last: std::env::var("SOR_PS2_SKIM_KEEP").ok().and_then(|v| v.parse().ok()).unwrap_or(SKIM_KEEP),
             scanned: 0,
             expect_batch: None,
@@ -701,6 +704,7 @@ impl Vif1 {
                     }
                 }
                 let restore = if skim { cut_batch(&mut self.mem, top, keep) } else { None };
+                self.runs += 1;
                 p.call(
                     &mut self.mem,
                     &mut self.state,

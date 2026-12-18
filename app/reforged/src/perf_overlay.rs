@@ -310,8 +310,12 @@ fn paint(
         rows.push(None);
         rows.push(Some(("Render thread".into(), ms(s.render_ms), TEXT)));
         rows.push(Some(("PS2 graphics hand-off".into(), ms(s.handoff_ms), TEXT)));
-        rows.push(Some(("PS2 geometry (VU1 emu)".into(), ms(s.vu1_ms), TEXT)));
-        rows.push(Some(("PS2 draw setup (GS emu)".into(), ms(s.gs_ms), TEXT)));
+        // The worker threads read the game's PS2 packets (textures, state);
+        // emulation proper is the VU1 runs and GS draws counted below.
+        rows.push(Some(("PS2 packets: VIF1 read".into(), ms(s.vu1_ms), TEXT)));
+        rows.push(Some(("PS2 packets: GIF read".into(), ms(s.gs_ms), TEXT)));
+        rows.push(Some(("VU1 programs run".into(), format!("{:.1}/frame", s.vu1_runs), TEXT)));
+        rows.push(Some(("GS model draws".into(), format!("{:.1}/frame", s.gs_draws), TEXT)));
         rows.push(Some(("Present + wait".into(), ms(s.present_ms), TEXT)));
         rows.push(None);
         rows.push(Some(("Renderer".into(), info.renderer.clone(), TEXT)));
@@ -626,6 +630,8 @@ mod tests {
             handoff_ms: 0.3,
             vu1_ms: 1.4,
             gs_ms: 0.9,
+            vu1_runs: 0.0,
+            gs_draws: 0.0,
             render_ms: 2.6,
             gpu_ms: Some(3.1),
             present_ms: 0.4,

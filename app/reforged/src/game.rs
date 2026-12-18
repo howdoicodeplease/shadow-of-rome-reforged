@@ -1488,6 +1488,7 @@ impl Game {
         for fr in frames {
             self.timing.add(Part::Vu1, fr.vu1_time);
             self.timing.add(Part::Gs, fr.gs_time);
+            self.timing.add_ps2_work(fr.stats.vu1_runs, fr.stats.gs_draws);
             self.timing.add_triangles(0, crate::perf_overlay::ps2_triangles(&fr.commands), false);
             if let Some(gpu) = self.gpu.as_mut() {
                 // Drawn on the render thread; the picture comes back over

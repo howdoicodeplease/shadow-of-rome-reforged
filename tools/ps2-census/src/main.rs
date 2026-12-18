@@ -309,6 +309,9 @@ fn run(a: &Args) -> Result<(), String> {
     let empty = Writers::new();
     let t0 = std::time::Instant::now();
     eprintln!("ps2-census: {} ({} frames, SOR_NATIVE={})", p.name, p.frames, p.native);
+    // Which screen effects the game applies (read-only hook).
+    let fx_seen = sor_machine::screen_fx::Handle::new();
+    sor_machine::screen_fx::install(boot.machine().ok_or("no machine")?, fx_seen.clone());
     let mut mem_shadow = Box::new(sor_gs::LocalMemory::new());
     let mut lazy_last = [0u64; 4];
     for f in 0..p.frames {
@@ -376,6 +379,11 @@ fn run(a: &Args) -> Result<(), String> {
             }
         }
         lazy_last = ls;
+        for k in fx_seen.take_seen() {
+            if counting {
+                *fc.census.effects.entry(k as u8).or_default() += 1;
+            }
+        }
         if let Some(ev) = fc.events.take() {
             write_frame(&out, f, &ev, &names, a.blame, Some(m.writers.as_deref().unwrap_or(&empty)))?;
         }
@@ -468,6 +476,23 @@ fn vu1_report(c: &Census) -> String {
         c.mem[3],
         c.mem[4]
     );
+    let native = sor_native::post::NATIVE_PASS_IDS;
+    let _ = writeln!(
+        s,
+        "Screen effects applied (SCREFC id name: frames, native pass): {}",
+        if c.effects.is_empty() {
+            "none".to_string()
+        } else {
+            c.effects
+                .iter()
+                .map(|(id, n)| {
+                    let name = sor_machine::screen_fx::Kind::from_id(*id).map_or("?", |k| k.name());
+                    format!("{id} {name}: {n}, {}", if *id == 1 { "draws nothing" } else if native >> id & 1 != 0 { "native" } else { "NO native pass" })
+                })
+                .collect::<Vec<_>>()
+                .join("; ")
+        }
+    );
     let _ = writeln!(s, "Front-end time here (writer map on, so slower than the game): VIF1/VU1 {:.3} ms/frame, GS {:.3} ms/frame", c.ns[0] as f64 / fr / 1e6, c.ns[1] as f64 / fr / 1e6);
     s
 }
@@ -548,6 +573,8 @@ struct Site {
 #[derive(Default)]
 struct Census {
     frames: u64,
+    /// Counted frames each screen effect (SCREFC id) was applied on.
+    effects: BTreeMap<u8, u64>,
     /// GS memory, counted frames: 4 MB copies the renderer would get
     /// (bytes changed), uploads kept off memory and their bytes, flushes,
     /// uploads written by flushes.

@@ -54,6 +54,10 @@ pub struct Stats {
     pub unsupported_vu1: BTreeMap<u64, u64>,
     /// Packets on channels the renderer does not consume (counted by name).
     pub ignored: BTreeMap<&'static str, u64>,
+    /// VU1 program runs so far (`Vif1::runs`).
+    pub vu1_runs: u64,
+    /// Draws the GS model made so far (`Gs::draws_made`).
+    pub gs_draws: u64,
 }
 
 /// The GS plus the VIF1/VU1 stage in front of it.
@@ -284,6 +288,8 @@ impl Frontend {
         }
         self.gs.vsync(field);
         self.vu1_gate.vsync();
+        self.stats.vu1_runs = self.vif1.runs;
+        self.stats.gs_draws = self.gs.draws_made;
         // The renderer reads this frame's memory where the store cannot
         // stand in (see `Gs::take_mem_wanted`).
         if self.gs.take_mem_wanted() {
