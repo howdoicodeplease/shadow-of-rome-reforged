@@ -29,6 +29,16 @@ pub fn gpu_profile_text() -> String {
     TEXT.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+/// GPU time of one frame, ms, smoothed: [game frames, in-between frames]
+/// (None until one was timed). For pacing in-between frames.
+static FRAME_MS: Mutex<[Option<f32>; 2]> = Mutex::new([None, None]);
+
+/// See [`FRAME_MS`].
+pub fn gpu_frame_ms() -> [Option<f32>; 2] {
+    *FRAME_MS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+
 struct Slot {
     set: gpu::QuerySet,
     resolve: gpu::Buffer,
@@ -129,8 +139,12 @@ impl GpuProf {
                     e.0 += ms(ts[j - 1], ts[j]);
                     e.1 += 1;
                 }
-                self.totals[k] += ms(ts[0], ts[n - 1]);
+                let total = ms(ts[0], ts[n - 1]);
+                self.totals[k] += total;
                 self.frames[k] += 1;
+                let mut f = FRAME_MS.lock().unwrap_or_else(|e| e.into_inner());
+                let t = total as f32;
+                f[k] = Some(f[k].map_or(t, |o| (o * 3.0 + t) / 4.0));
             }
         }
         if self.frames[0] + self.frames[1] >= 60 {

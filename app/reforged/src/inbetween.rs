@@ -21,8 +21,9 @@ pub const TICK: Duration = Duration::from_nanos(16_666_667);
 /// What to ask the render thread for.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Want {
-    /// The newest game frame drawn again at this alpha.
-    Replay(u64, f32),
+    /// The newest game frame drawn again at this alpha, to be shown at
+    /// the instant given (drawn ahead, held until then).
+    Replay(u64, f32, Instant),
 }
 
 #[derive(Default)]
@@ -50,6 +51,9 @@ pub struct Inbetween {
     latency: Option<Duration>,
     /// This game frame: a picture was due while the render thread was busy.
     busy_seen: bool,
+    /// GPU time of a game frame and of an in-between frame (ms, smoothed;
+    /// `sor_render::gpu_frame_ms`).
+    gpu: [Option<f32>; 2],
     /// Counts since start, for bug reports (`line`).
     pub stats: Stats,
 }
@@ -75,8 +79,12 @@ pub struct Stats {
 /// be idle again before the next game frame is handed over, or that frame
 /// (and every picture after it) comes late.
 const MARGIN: Duration = Duration::from_millis(1);
-/// Most in-between pictures per game frame (480 fps).
-const MAX_PLAN: u32 = 7;
+/// The same for the GPU: a game frame plus its in-between frames must take
+/// less GPU time than a game frame lasts, by this much.
+const GPU_MARGIN_MS: f32 = 0.4;
+/// Most in-between pictures per game frame (300 fps): drawn ahead and held,
+/// so up to this many finished pictures wait at once (sor-render keeps 8).
+const MAX_PLAN: u32 = 4;
 /// Game frames in a row with room for more before more are drawn (fewer
 /// are drawn at once): the number shown per game frame stays steady, as an
 /// uneven one (60 then 120 then 60) looks like shaking.
@@ -133,27 +141,29 @@ impl Inbetween {
         }
     }
 
-    /// How many in-between pictures fit in a game frame now: each one
-    /// shown at an even step between two game pictures, all finished
-    /// before the next game frame is handed over, and no more than the
-    /// cap allows.
+    /// The GPU time of a game frame and of an in-between frame (ms), when
+    /// measured: the number per game frame is also limited by the GPU.
+    pub fn set_gpu(&mut self, ms: [Option<f32>; 2]) {
+        self.gpu = ms;
+    }
+
+    /// How many in-between pictures fit in a game frame now. They are drawn
+    /// one after another as soon as the game picture is in (each held until
+    /// its moment), so the render thread needs `n * cost` before the next
+    /// game frame is handed over, and the GPU `game + n * in-between` per
+    /// game frame; no more than the cap allows.
     fn fit(&self, fps_cap: u32) -> u32 {
-        let cost = self.cost.unwrap_or(Duration::from_millis(4)).as_secs_f64();
+        let cost = self.cost.unwrap_or(Duration::from_millis(4)).as_secs_f64().max(1e-4);
         let lat = self.latency.unwrap_or(TICK).as_secs_f64();
         let t = TICK.as_secs_f64();
         let budget = t - lat - MARGIN.as_secs_f64();
-        let by_cap = if fps_cap == 0 { MAX_PLAN } else { (fps_cap / 60).saturating_sub(1).min(MAX_PLAN) };
-        (0..=by_cap.min(MAX_PLAN))
-            .rev()
-            .find(|&n| {
-                let n = f64::from(n);
-                // The n-th starts no sooner than its slot minus its cost and
-                // after the one before it.
-                let last_end = (1..=n as u32)
-                    .fold(0.0f64, |end, i| (f64::from(i) * t / (n + 1.0)).max(end + cost));
-                n == 0.0 || last_end <= budget
-            })
-            .unwrap_or(0)
+        let by_cpu = if budget <= 0.0 { 0 } else { (budget / cost).floor() as u32 };
+        let by_gpu = match self.gpu {
+            [Some(g), Some(b)] if b > 0.0 => ((t as f32 * 1000.0 - GPU_MARGIN_MS - g) / b).floor().max(0.0) as u32,
+            _ => MAX_PLAN,
+        };
+        let by_cap = if fps_cap == 0 { MAX_PLAN } else { (fps_cap / 60).saturating_sub(1) };
+        by_cpu.min(by_gpu).min(by_cap).min(MAX_PLAN)
     }
 
     /// A request made with `gen` came back: whether to show its picture.
@@ -196,31 +206,20 @@ impl Inbetween {
     /// thread has nothing queued.
     ///
     /// The planned number of in-between pictures per game frame are spaced
-    /// evenly between two game pictures (alpha 1/(n+1), 2/(n+1), ...):
-    /// each is asked for its cost ahead of its moment, one at a time, only
-    /// when the render thread is idle and only when it is finished before
-    /// the next game frame is handed over.
+    /// evenly between two game pictures (alpha 1/(n+1), 2/(n+1), ...) in
+    /// time. They are asked for one at a time as soon as the render thread
+    /// is idle (drawn ahead, shown at their moment), and only while they
+    /// finish before the next game frame is handed over.
     pub fn want(&mut self, show: bool, idle: bool, now: Instant) -> Option<Want> {
         if !show || !self.replayable || self.asked_at.is_some() || self.done >= self.plan {
             return None;
         }
-        if !idle {
-            // Note when a picture was due (its ask time passed) while busy.
-            if let (Some(real_at), Some(cost)) = (self.real_at, Some(self.cost.unwrap_or(Duration::from_millis(4)))) {
-                let alpha = (self.done + 1) as f32 / (self.plan + 1) as f32;
-                if now + cost >= real_at + TICK.mul_f32(alpha) {
-                    self.busy_seen = true;
-                }
-            }
-            return None;
-        }
         let (real_at, submitted) = (self.real_at?, self.submitted?);
         let cost = self.cost.unwrap_or(Duration::from_millis(4));
-        let slot = self.done + 1;
-        let alpha = slot as f32 / (self.plan + 1) as f32;
-        let at = real_at + TICK.mul_f32(alpha);
-        if now + cost < at {
-            // Too early: it would show before its moment.
+        if !idle {
+            if now + cost + MARGIN > submitted + TICK {
+                self.busy_seen = true;
+            }
             return None;
         }
         if now + cost + MARGIN > submitted + TICK {
@@ -230,9 +229,11 @@ impl Inbetween {
             self.done = self.plan;
             return None;
         }
+        let slot = self.done + 1;
+        let alpha = slot as f32 / (self.plan + 1) as f32;
         self.asked_at = Some(now);
         self.stats.asked += 1;
-        Some(Want::Replay(self.gen, alpha))
+        Some(Want::Replay(self.gen, alpha, real_at + TICK.mul_f32(alpha)))
     }
 }
 
@@ -260,7 +261,7 @@ mod tests {
             let end = sub + TICK;
             while now < end {
                 match b.want(true, true, now) {
-                    Some(Want::Replay(g, a)) => {
+                    Some(Want::Replay(g, a, _)) => {
                         now += cost;
                         assert!(now <= end, "replay ran into the next game frame");
                         assert!(b.done(g, cost, now));
@@ -307,6 +308,38 @@ mod tests {
         // 5 ms frame, 6 ms replay: one at alpha 0.5 (120 fps).
         let (alphas, _) = run(200, ms(5), ms(6), 0);
         assert_eq!(alphas, vec![0.5]);
+    }
+
+    #[test]
+    fn the_gpu_limits_the_number() {
+        let mut b = Inbetween::default();
+        let t = Instant::now();
+        b.cost = Some(ms(1));
+        b.latency = Some(ms(2));
+        // 8.5 ms game frame + 8 ms in-betweens on the GPU: none fit.
+        b.set_gpu([Some(8.5), Some(8.0)]);
+        assert_eq!(b.fit(0), 0);
+        // 4 + 3 ms: four (16 ms).
+        b.set_gpu([Some(4.0), Some(3.0)]);
+        assert_eq!(b.fit(0), 4);
+        let _ = t;
+    }
+
+    #[test]
+    fn drawn_ahead_and_shown_at_their_moment() {
+        let mut b = Inbetween::default();
+        let t = Instant::now();
+        b.plan = 3;
+        b.cost = Some(ms(1));
+        b.latency = Some(ms(2));
+        b.real(t + ms(2), true, t, 0);
+        b.plan = 3;
+        let Some(Want::Replay(g, a, at)) = b.want(true, true, t + ms(2)) else { panic!() };
+        assert_eq!(a, 0.25);
+        assert_eq!(at, t + ms(2) + TICK.mul_f32(0.25));
+        assert!(b.done(g, ms(1), t + ms(3)));
+        // The next one is asked at once, not at its moment.
+        assert!(matches!(b.want(true, true, t + ms(3)), Some(Want::Replay(_, a2, _)) if a2 == 0.5));
     }
 
     #[test]

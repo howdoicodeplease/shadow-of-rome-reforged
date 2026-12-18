@@ -71,7 +71,7 @@ mod embers;
 mod vr;
 pub use vr::{VrEye, VrShown, VrTargets, VrView};
 mod gpu_prof;
-pub use gpu_prof::gpu_profile_text;
+pub use gpu_prof::{gpu_frame_ms, gpu_profile_text};
 pub mod post;
 
 pub use thread::RenderThread;
@@ -3535,7 +3535,7 @@ impl Renderer {
     /// (Fields passed apart: `present_inner` holds other fields borrowed.)
     fn out_texture(device: &gpu::Device, ring: &mut Vec<gpu::Texture>, full_logged: &mut bool, w: u32, h: u32, format: gpu::TextureFormat) -> gpu::Texture {
         /// At most this many; past it the least recently drawn is reused.
-        const MAX: usize = 6;
+        const MAX: usize = 8;
         ring.retain(|t| t.width() == w && t.height() == h && t.format() == format);
         let at = match ring.iter().position(|t| t.is_unique()) {
             Some(i) => i,

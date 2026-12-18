@@ -98,8 +98,10 @@ struct Gpu {
     picture_tx: Sender<(Option<gpu::Texture>, bool, Instant)>,
     /// In-between pictures from the render thread, tagged with the count
     /// of game pictures they were drawn after (stale ones are dropped).
-    replays: Receiver<(u64, std::time::Duration, Option<gpu::Texture>)>,
-    replay_tx: Sender<(u64, std::time::Duration, Option<gpu::Texture>)>,
+    replays: Receiver<(u64, std::time::Duration, Option<gpu::Texture>, Instant)>,
+    replay_tx: Sender<(u64, std::time::Duration, Option<gpu::Texture>, Instant)>,
+    /// In-between pictures drawn ahead, each held until its moment.
+    held: Vec<(Instant, gpu::Texture)>,
     blit: Blit,
     /// The performance overlay and frame-time graph (F7).
     perf: crate::perf_overlay::PerfOverlay,
@@ -689,6 +691,7 @@ impl Game {
             picture_tx,
             replays,
             replay_tx,
+            held: Vec::new(),
             blit,
             perf,
             gpu_timer,
@@ -1935,6 +1938,8 @@ impl Game {
                     continue;
                 }
                 self.picture = p;
+                // In-betweens of the frame before that are still held: too late.
+                gpu.held.clear();
                 self.inbetween.real(Instant::now(), replayable, submitted, self.display.fps_cap);
                 self.timing.shown();
             }
@@ -1945,24 +1950,37 @@ impl Game {
     /// the render thread is idle (see `crate::inbetween`).
     fn inbetween_frames(&mut self, now: Instant) {
         let Some(gpu) = self.gpu.as_mut() else { return };
-        while let Ok((gen, took, p)) = gpu.replays.try_recv() {
+        while let Ok((gen, took, p, at)) = gpu.replays.try_recv() {
             if self.inbetween.done(gen, took, now) && !self.travel_hold {
                 if let Some(p) = p {
-                    self.picture = Some(p);
-                    self.timing.shown();
+                    gpu.held.push((at, p));
                 }
             }
         }
+        // The newest held picture whose moment has come (a slightly early
+        // one too: the present itself takes a little while).
+        let due = now + std::time::Duration::from_micros(500);
+        if let Some(i) = gpu.held.iter().rposition(|(at, _)| *at <= due) {
+            let (_, p) = gpu.held.drain(..=i).last().expect("found");
+            if !self.travel_hold {
+                self.picture = Some(p);
+                self.timing.shown();
+            }
+        }
+        self.inbetween.set_gpu(sor_render::gpu_frame_ms());
         // While the headset shows the game, the render thread's spare time
         // goes to the eyes.
         let vr = self.vr.as_ref().is_some_and(|v| v.running());
         let on = self.display.inbetween && !vr && !self.settings.open && self.modern.photo.is_none() && self.boot.state == RunState::Running;
+        if !on {
+            gpu.held.clear();
+        }
         let tx = gpu.replay_tx.clone();
-        if let Some(crate::inbetween::Want::Replay(gen, alpha)) = self.inbetween.want(on, gpu.rt.pending() == 0, now) {
+        if let Some(crate::inbetween::Want::Replay(gen, alpha, at)) = self.inbetween.want(on, gpu.rt.pending() == 0, now) {
             gpu.rt.run(move |r| {
                 let t = Instant::now();
                 let p = r.replay(alpha);
-                let _ = tx.send((gen, t.elapsed(), p));
+                let _ = tx.send((gen, t.elapsed(), p, at));
             });
         }
     }

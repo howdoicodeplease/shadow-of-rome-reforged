@@ -445,8 +445,12 @@ impl Renderer {
         let same = match (self.targets.get(&key), self.targets.get(&l.scene)) {
             // Same width and scale; the picture may be shorter (screen
             // height, `pc_ensure`): the copy reads only the lines on screen.
+            // Pixel sizes are rounded per target (4K: 224 lines x 9.64 =
+            // 2159, 512 x 9.64 = 4936), so the scales agree to within that
+            // rounding, not exactly.
             (Some(a), Some(b)) => {
-                a.width == b.width && a.tex.width() == b.tex.width() && u64::from(a.tex.height()) * u64::from(b.height) == u64::from(b.tex.height()) * u64::from(a.height)
+                let cross = |x: &crate::Target, y: &crate::Target| i64::from(x.tex.height()) * i64::from(y.height);
+                a.width == b.width && a.tex.width() == b.tex.width() && (cross(a, b) - cross(b, a)).abs() <= i64::from(a.height + b.height) / 2 + 1
             }
             _ => false,
         };
