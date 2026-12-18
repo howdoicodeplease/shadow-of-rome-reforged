@@ -1925,6 +1925,21 @@ impl Ctx {
                     return r;
                 }
             }
+            // The boot screens' first step (data load): when it hands over
+            // to the language screen, that screen is replaced in the same
+            // call, before anything draws it (else it showed for a frame).
+            if addr == pcboot::PALSELECT_TASK_MOVE {
+                let this = int.first().copied().unwrap_or(0) as u32;
+                if self.read_u8(this.wrapping_add(1)) != pcboot::STEP_LANGUAGE {
+                    if let Some(f) = registry().get(&addr).copied() {
+                        let r = f(self, int, float);
+                        if self.read_u8(this.wrapping_add(1)) == pcboot::STEP_LANGUAGE {
+                            pcboot::hook(self, pc, has_saves, addr, int);
+                        }
+                        return r;
+                    }
+                }
+            }
             if let Some(v) = pcboot::hook(self, pc, has_saves, addr, int) {
                 return (v, Ps2F32::ZERO);
             }

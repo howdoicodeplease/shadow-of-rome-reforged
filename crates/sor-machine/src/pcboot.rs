@@ -68,7 +68,7 @@ impl Language {
 }
 
 /// `classPALSELECT_TASK::task_move`, the boot screens' step function.
-const PALSELECT_TASK_MOVE: u32 = 0x0032_ba00;
+pub const PALSELECT_TASK_MOVE: u32 = 0x0032_ba00;
 /// `classSAVELOAD::boot`, the memory-card check; returns nonzero when done.
 pub const SAVELOAD_BOOT: u32 = 0x0034_5a80;
 /// `classSYSTEM::change_display_mode(mode)` and the system object.
@@ -94,7 +94,7 @@ pub const TITLE_STEP_MOVIE: u8 = 2;
 pub const TITLE_STEP_MAIN: u8 = 1;
 
 /// `classPALSELECT_TASK` step numbers (`mRno1` at +1).
-const STEP_LANGUAGE: u8 = 1;
+pub const STEP_LANGUAGE: u8 = 1;
 const STEP_MEMCARD: u8 = 4;
 
 /// Handles a call the PC boot replaces; `None` lets the game run it.
