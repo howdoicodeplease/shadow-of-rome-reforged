@@ -590,7 +590,7 @@ impl ApplicationHandler for App {
         if self.window.is_some() {
             return;
         }
-        let attrs = Window::default_attributes()
+        let attrs = crate::icon::with_icon(Window::default_attributes())
             .with_title("Shadow of Rome: Reforged")
             .with_inner_size(LogicalSize::new(W as f64, H as f64))
             .with_resizable(false);

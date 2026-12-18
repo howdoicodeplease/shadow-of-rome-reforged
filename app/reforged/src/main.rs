@@ -34,6 +34,7 @@ mod display;
 mod game;
 mod game_options;
 mod gpu_timer;
+mod icon;
 mod perf_overlay;
 mod timing;
 mod gamepad;

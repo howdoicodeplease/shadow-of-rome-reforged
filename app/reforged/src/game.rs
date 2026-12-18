@@ -547,7 +547,7 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
 impl Game {
     fn init_gpu(&mut self, el: &ActiveEventLoop) -> Result<(), String> {
         let attrs = self.display.attributes(
-            Window::default_attributes().with_title("Shadow of Rome: Reforged"),
+            crate::icon::with_icon(Window::default_attributes().with_title("Shadow of Rome: Reforged")),
             el.primary_monitor(),
         );
         let window = Arc::new(el.create_window(attrs).map_err(|e| e.to_string())?);

@@ -79,7 +79,7 @@ pub fn run(args: ViewerArgs) -> Result<(), String> {
 
 impl Viewer {
     fn init_gpu(&mut self, el: &ActiveEventLoop) -> Result<(), String> {
-        let mut attrs = Window::default_attributes().with_title("Shadow of Rome: Reforged");
+        let mut attrs = crate::icon::with_icon(Window::default_attributes().with_title("Shadow of Rome: Reforged"));
         if !self.args.windowed {
             attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(None)));
         }
