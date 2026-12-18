@@ -66,6 +66,10 @@ enabled = true
 dump_textures = false
 # Prints each mod hook call to the log (for mod authors).
 trace_hooks = false
+# 16:9 versions of the game's 4:3 full-screen pictures (menus, briefings,
+# chapter cards), from mods' wide-art folders and the game's wide-art
+# folder. false: those screens stay 4:3 with side bars.
+wide_art = true
 #
 # Each mod's own settings follow under [mod-id]; delete a line to get the
 # mod's default back.

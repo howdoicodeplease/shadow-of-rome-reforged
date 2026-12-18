@@ -16,6 +16,11 @@
 //!   Its middle 4:3 should match the dump, since the game's other 2D (text,
 //!   cursor, boxes) is placed over that part.
 //!
+//! Mods can ship wide pictures too: a `wide-art` folder inside the mod,
+//! same layout (see [`WideArtDir::with_packs`]); turning the mod off in
+//! `mods/load-order.txt` turns its pictures off, and `wide_art = false` in
+//! `mods/mods.ini` turns all wide pictures off (4:3 with side bars).
+//!
 //! A wide picture is cut into one texture replacement per piece, so the
 //! game draws it with its own draws, stretched across the whole screen.
 
@@ -51,14 +56,27 @@ impl WideArtDir {
     /// Reads `dir` (missing is fine: nothing replaced). `dump`: write each
     /// picture seen to `dir/_dump`.
     pub fn new(dir: &Path, dump: bool) -> WideArtDir {
+        WideArtDir::with_packs(dir, &[], dump)
+    }
+
+    /// As [`WideArtDir::new`], with wide pictures also from `packs` (each
+    /// mod's `wide-art` folder, in load order, same layout). For a picture
+    /// found in several places the last wins, and `dir` comes last: a later
+    /// mod replaces an earlier one's picture, and the player's own
+    /// `wide-art` folder replaces any mod's.
+    pub fn with_packs(dir: &Path, packs: &[PathBuf], dump: bool) -> WideArtDir {
         let mut files: HashMap<u64, Vec<(f32, PathBuf)>> = HashMap::new();
-        let mut found = Vec::new();
-        scan(dir, &mut found);
-        for (key, p) in found {
-            match png_size(&p) {
-                Some((w, h)) if w > 0 && h > 0 => files.entry(key).or_default().push((w as f32 / h as f32, p)),
-                _ => eprintln!("wide art: can't read {}", p.display()),
+        for src in packs.iter().map(PathBuf::as_path).chain(std::iter::once(dir)) {
+            let mut found = Vec::new();
+            scan(src, &mut found);
+            let mut mine: HashMap<u64, Vec<(f32, PathBuf)>> = HashMap::new();
+            for (key, p) in found {
+                match png_size(&p) {
+                    Some((w, h)) if w > 0 && h > 0 => mine.entry(key).or_default().push((w as f32 / h as f32, p)),
+                    _ => eprintln!("wide art: can't read {}", p.display()),
+                }
             }
+            files.extend(mine);
         }
         let dump = dump.then(|| {
             let out = dir.join("_dump");
@@ -85,7 +103,12 @@ impl WideArtDir {
             (seen, tx)
         });
         if !files.is_empty() {
-            eprintln!("wide art: {} wide pictures in {}", files.values().map(Vec::len).sum::<usize>(), dir.display());
+            eprintln!(
+                "wide art: {} wide pictures from {} and {} mod pack(s)",
+                files.values().map(Vec::len).sum::<usize>(),
+                dir.display(),
+                packs.len()
+            );
         }
         WideArtDir { files, cut: HashMap::new(), images: HashMap::new(), dump, last: (0, 0) }
     }
