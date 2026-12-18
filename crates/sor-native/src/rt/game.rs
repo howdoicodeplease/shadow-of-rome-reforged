@@ -1602,7 +1602,11 @@ impl GameRt {
         };
         self.maps.frame = st.frames;
         self.albedo.frame = st.frames;
+        // Environment reads are slow on Windows (a lock and a system
+        // call each): once per frame, not per draw.
+        let debug = std::env::var_os("SOR_RT_DEBUG").is_some();
         let debug2 = std::env::var("SOR_RT_DEBUG").as_deref() == Ok("2");
+        let fill_on = game_fill_on();
         // Path tracing: prepass vertices with last frame's positions, the
         // stage point lights, and this frame's skinned positions for the
         // next frame's motion vectors (by draw key and occurrence).
@@ -1613,7 +1617,7 @@ impl GameRt {
         // Skinning (and the game's vertex light for the path tracer) is
         // most of the CPU cost with hundreds of model parts (the detailed
         // crowd): done up front on several threads, used in order below.
-        let fill = pt && game_fill_on();
+        let fill = pt && fill_on;
         let mut lap = t0;
         cpu_part(0, &mut lap);
         // Crowd people traced as shared bank poses (not skinned here).
@@ -1766,7 +1770,7 @@ impl GameRt {
                                 let mut pad = [0.0; 40];
                                 if pt {
                                     pad = self.pt_pad(tex, false);
-                                    pad[1] = if game_fill_on() { 0.5 } else { 0.0 };
+                                    pad[1] = if fill_on { 0.5 } else { 0.0 };
                                 }
                                 draws.push(PreDraw {
                                     model: place,
@@ -1779,7 +1783,7 @@ impl GameRt {
                             st.triangles += ntris;
                             continue;
                         }
-                        if std::env::var_os("SOR_RT_DEBUG").is_some() && st.model_draws == 0 {
+                        if debug && st.model_draws == 0 {
                             let mut lo = [f32::MAX; 3];
                             let mut hi = [f32::MIN; 3];
                             for v in &rv {
@@ -1847,7 +1851,7 @@ impl GameRt {
                                 }));
                                 skinned_now.insert((key, occ), pv.iter().map(|v| v.pos).collect());
                                 pad = self.pt_pad(tex, false);
-                                pad[1] = if game_fill_on() { 0.5 } else { 0.0 };
+                                pad[1] = if fill_on { 0.5 } else { 0.0 };
                             } else {
                                 model_verts.extend_from_slice(&pv);
                             }
@@ -1945,7 +1949,7 @@ impl GameRt {
                             // three directions (a floor or wall is not).
                             let inside = eye_local.is_some_and(|e| (0..3).all(|k| e[k] > grp.lo[k] && e[k] < grp.hi[k]));
                             let span = (0..3).map(|k| grp.hi[k] - grp.lo[k]).fold(f32::MAX, f32::min);
-                            if std::env::var_os("SOR_RT_DEBUG").is_some() && st.frames % 60 == 1 {
+                            if debug && st.frames % 60 == 1 {
                                 eprintln!(
                                     "rt debug: level {:#x} group {g}: {:?}..{:?} eye {:?} inside {inside}",
                                     d.mesh.addr, grp.lo, grp.hi, eye_local
