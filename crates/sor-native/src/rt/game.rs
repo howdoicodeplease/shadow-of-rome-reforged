@@ -733,7 +733,9 @@ struct BankGeo {
 /// light on them; the crowd's lights barely move).
 const BANK_RELIGHT: u64 = 16;
 /// The pool starts again past this many vertices (a long session can pass
-/// through many poses).
+/// through many poses). It only starts again between frames (never while a
+/// frame's draws point into it), and a frame that alone needs more raises
+/// the cap ([`BankPool::begin_frame`]).
 const BANK_POOL_MAX: usize = 3_000_000;
 
 /// Where a bank pose sits in [`BankPool`].
@@ -761,9 +763,34 @@ struct BankPool {
     pre_dirty: Vec<(usize, usize)>,
     pt_dirty: Vec<(usize, usize)>,
     idx_dirty: Vec<(usize, usize)>,
+    /// Vertices added since the frame began.
+    added: usize,
+    /// Current cap (0 means [`BANK_POOL_MAX`]).
+    cap: usize,
 }
 
 impl BankPool {
+    /// Starts a frame: raises the cap if the last frame alone needed more,
+    /// and starts the pool again if it is past the cap. Only here, so no
+    /// draw of a frame ever points at a pose the same frame cleared.
+    fn begin_frame(&mut self) {
+        let mut cap = self.cap.max(BANK_POOL_MAX);
+        if self.added * 2 > cap {
+            cap = self.added * 2;
+        }
+        self.cap = cap;
+        self.added = 0;
+        if self.pre.len() + self.pt.len() > cap {
+            self.slots.clear();
+            self.pre.clear();
+            self.pt.clear();
+            self.idx.clear();
+            self.pre_dirty.clear();
+            self.pt_dirty.clear();
+            self.idx_dirty.clear();
+        }
+    }
+
     /// Whether `bk` needs vertices (new, or due a relight) this frame.
     fn wants(&self, bk: (u64, u64), pt: bool, frame: u64) -> bool {
         match self.slots.get(&bk) {
@@ -775,15 +802,6 @@ impl BankPool {
 
     /// Places (or relights) `bk`: (first vertex, first index, index count).
     fn place(&mut self, bk: (u64, u64), geo: &BankGeo, pt: bool, frame: u64, lit: &[[u8; 4]]) -> (u32, u32, u32) {
-        if self.pre.len() + self.pt.len() > BANK_POOL_MAX {
-            self.slots.clear();
-            self.pre.clear();
-            self.pt.clear();
-            self.idx.clear();
-            self.pre_dirty.clear();
-            self.pt_dirty.clear();
-            self.idx_dirty.clear();
-        }
         let s = match self.slots.get(&bk) {
             Some(&s) => s,
             None => {
@@ -810,6 +828,7 @@ impl BankPool {
                 None => {
                     let at = self.pt.len() as u32;
                     self.pt.extend(pt_verts);
+                    self.added += geo.pv.len();
                     s.pt = Some(at);
                     at
                 }
@@ -825,6 +844,7 @@ impl BankPool {
                 None => {
                     let at = self.pre.len() as u32;
                     self.pre.extend_from_slice(&geo.pv);
+                    self.added += geo.pv.len();
                     self.pre_dirty.push((at as usize, self.pre.len()));
                     s.pre = Some(at);
                     at
@@ -1696,6 +1716,9 @@ impl GameRt {
     /// the collected items (shared by both lighting modes; `pt` adds what
     /// the path tracer needs).
     fn collect(&mut self, gpu: &mut dyn RtGpu, target: &RtTarget, items: &[Collected], pt: bool) -> Option<Frame> {
+        // The crowd pose pool may start again only here, before any of this
+        // frame's draws point into it.
+        self.bank_pool.begin_frame();
         let t0 = std::time::Instant::now();
         let size = gpu.image_size(target.color);
         if gpu.image_size(target.depth) != size {
@@ -3311,6 +3334,27 @@ fn skin_model(d: &ModelDraw, geo: &ModelGeo) -> (Vec<RtVertex>, Vec<PreVertex>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crowd_pool_starts_again_only_between_frames() {
+        let geo = BankGeo { rv: Vec::new(), pv: vec![PreVertex { pos: [0.0; 3], normal: [0.0, 1.0, 0.0], uv: [0.0; 2] }; 400_000], indices: vec![0; 1200] };
+        let mut pool = BankPool::default();
+        for frame in 0..3u64 {
+            pool.begin_frame();
+            let placed: Vec<((u64, u64), (u32, u32, u32))> = (0..12u64)
+                .map(|k| {
+                    let key = (frame * 100 + k, 1);
+                    (key, pool.place(key, &geo, false, frame, &[]))
+                })
+                .collect();
+            for (key, at) in placed {
+                assert_eq!(pool.at(key, false), Some(at), "frame {frame} key {key:?}");
+                assert!(at.0 as usize + 400_000 <= pool.pre.len(), "frame {frame} vertices {at:?}");
+                assert!((at.1 + at.2) as usize <= pool.idx.len(), "frame {frame} indices {at:?}");
+            }
+        }
+        assert!(pool.cap >= 9_600_000, "cap {}", pool.cap);
+    }
 
     #[test]
     fn pt_camera_splits_the_pixel_matrix() {
