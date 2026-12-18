@@ -38,9 +38,16 @@ pub const OPEN_KEY: KeyCode = KeyCode::F1;
 // Panel size in design units (pixels at 1080p).
 const PW: f32 = 1700.0;
 const PH: f32 = 960.0;
-const LIST_Y: f32 = 196.0;
 const ROW_H: f32 = 50.0;
-const VISIBLE: usize = 12;
+/// Top of the sub-tab row (the groups of the open tab), under the tabs.
+const SUB_Y: f32 = 190.0;
+/// Height of one line of sub-tabs.
+const SUB_LINE: f32 = 34.0;
+/// Sub-tab type size: largest, and smallest before splitting into two lines.
+const SUB_SIZE: f32 = 19.0;
+const SUB_MIN: f32 = 15.0;
+/// Gap between sub-tab names.
+const SUB_GAP: f32 = 26.0;
 
 /// Where a tab's list sits: the highlight band, labels, values.
 #[derive(Clone, Copy)]
@@ -369,7 +376,210 @@ enum Item {
 /// The Custom level's percentage sliders.
 const PERCENTS: [Item; 6] = [Item::Taken, Item::Dealt, Item::Health, Item::Crowd, Item::Weapons, Item::Healing];
 
+/// The rows of tab `tab`, sorted into their groups (`regroup`).
 fn items(tab: usize) -> Vec<Item> {
+    regroup(tab, base_items(tab))
+}
+
+/// Display tab groups, in the order shown.
+const DISPLAY_GROUPS: &[&str] = &[
+    "Graphics preset",
+    "Screen",
+    "Frame rate",
+    "Renderer",
+    "Anti-aliasing",
+    "Ray tracing",
+    "Fire and lights",
+    "Path tracing",
+    "Materials",
+    "Characters",
+    "Light and colour",
+    "Atmosphere",
+    "Camera",
+    "World",
+    "Effects",
+    "Game effects",
+];
+
+/// Game tab groups, in the order shown.
+const GAME_GROUPS: &[&str] = &[
+    "Game options",
+    "Menus",
+    "Story",
+    "Maps",
+    "Loading",
+    "Region and speed",
+    "Difficulty",
+    "Custom difficulty",
+    "Renderer",
+    "Saves",
+    "Modding",
+];
+
+/// The group a row belongs in on its tab; None keeps it under the header
+/// it was listed under (so rows added later land somewhere sensible).
+fn group_of(tab: usize, item: Item) -> Option<&'static str> {
+    use Item::*;
+    match tab {
+        0 => Some(match item {
+            Mode | Resolution | Aspect | HudArea | Shape2d | Fov | Cutscenes | Menus | TitleScreen | Text => "Screen",
+            Fps | FpsGraph | FpsCap | VSync | Inbetween | FrameGen => "Frame rate",
+            HudRenderer | TextureSource | Renderer3d | Meshlets => "Renderer",
+            GfxPreset | GfxQuality => "Graphics preset",
+            AntiAliasing | Upscaling | Sharpening => "Anti-aliasing",
+            RayTracing | Reflections | AmbientOcclusion | RayTracingStyle | OpacityMicromaps => "Ray tracing",
+            DynamicLights | FireFlicker | FireEmbers | FireArea => "Fire and lights",
+            PathTracing | RayReconstruction | RadianceCache | BlueNoise | ReflectionReuse | SkinScattering => "Path tracing",
+            Parallax | Materials | EyeGloss | Sweat | SkinBlood | StrandHair => "Materials",
+            HdModels | OctavianusLook | Cloth | DetailedCrowd | CrowdRt | Bodies => "Characters",
+            ToneMapping | AutoExposure | Hdr | HdrBrightness => "Light and colour",
+            Fog | Sky | VolumetricLight | CloudShadows => "Atmosphere",
+            MotionBlur3d | LensGlare | Chromatic | Vignette => "Camera",
+            Textures | DrawDistance | Shadows | ShadowOverlap | BloodPools | Footprints | Dust | WetSurfaces | Foliage => "World",
+            FxPreset | Effect(_) | Strength(_) => "Effects",
+            GameFx(_) => "Game effects",
+            _ => return None,
+        }),
+        3 => Some(match item {
+            Skip | Octavianus | OctCutscenes | OctRecap | OctCoins => "Story",
+            TravelMap | TravelHub | MiniMap | MiniMapSize | MiniMapRange => "Maps",
+            SeamlessTravel | InstantFades | FastTransitions | FastDecompress | SkipLogos | SkipIntro => "Loading",
+            Language | Hz | Delta => "Region and speed",
+            _ => return None,
+        }),
+        _ => None,
+    }
+}
+
+/// Sorts a tab's rows into groups: each row goes to `group_of`'s group
+/// (or stays under its header), groups in the tab's order, then any
+/// other headers in the order they came. Rows keep their order inside a
+/// group; empty groups are left out.
+fn regroup(tab: usize, raw: Vec<Item>) -> Vec<Item> {
+    let order: &[&str] = match tab {
+        0 => DISPLAY_GROUPS,
+        3 => GAME_GROUPS,
+        _ => &[],
+    };
+    let mut groups: Vec<(&'static str, Vec<Item>)> = order.iter().map(|&g| (g, Vec::new())).collect();
+    let mut cur: &'static str = "";
+    for it in raw {
+        if let Item::Header(h) = it {
+            cur = h;
+            if !groups.iter().any(|g| g.0 == h) {
+                groups.push((h, Vec::new()));
+            }
+            continue;
+        }
+        let g = group_of(tab, it).unwrap_or(cur);
+        match groups.iter_mut().find(|x| x.0 == g) {
+            Some(x) => x.1.push(it),
+            None => groups.push((g, vec![it])),
+        }
+    }
+    let mut v = Vec::new();
+    for (g, rows) in groups {
+        if rows.is_empty() {
+            continue;
+        }
+        if !g.is_empty() {
+            v.push(Item::Header(g));
+        }
+        v.extend(rows);
+    }
+    v
+}
+
+/// The groups of a list: (header's index, name).
+fn groups(list: &[Item]) -> Vec<(usize, &'static str)> {
+    list.iter().enumerate().filter_map(|(i, x)| if let Item::Header(h) = x { Some((i, *h)) } else { None }).collect()
+}
+
+/// The short name a group goes by on the sub-tab row.
+fn group_short(name: &str) -> &str {
+    match name {
+        "Graphics preset" => "Preset",
+        "Light and colour" => "Colour",
+        "Fire and lights" => "Fire",
+        "Movement and camera" => "Movement",
+        "Lock-on and crouch" => "Lock-on",
+        "Triggers and buttons" => "Triggers",
+        "Vibration and haptics" => "Haptics",
+        "Gyro aim" => "Gyro",
+        "Comfort and accessibility" => "Comfort",
+        "HUD and crosshair" => "HUD",
+        "Achievements and stats" => "Stats",
+        "Chapter select" => "Chapters",
+        "VR headset" => "VR",
+        "Custom difficulty" => "Custom",
+        "Region and speed" => "Region",
+        "Game options" => "Options",
+        "Controller speaker" => "Speaker",
+        "Local co-op" => "Co-op",
+        "Game effects" => "Game FX",
+        n => n,
+    }
+}
+
+/// Rows that show Off while the setting they need is off.
+const SHOWS_OFF: &[Item] = &[
+    Item::DynamicLights,
+    Item::OpacityMicromaps,
+    Item::RayReconstruction,
+    Item::RadianceCache,
+    Item::BlueNoise,
+    Item::ReflectionReuse,
+    Item::SkinScattering,
+    Item::FireArea,
+    Item::FireFlicker,
+    Item::EyeGloss,
+    Item::Sweat,
+    Item::SkinBlood,
+    Item::StrandHair,
+    Item::AutoExposure,
+    Item::CrowdRt,
+    Item::TravelHub,
+    Item::CoopKills,
+    Item::CoopTags,
+];
+
+/// The setting a row needs on, when that is off: the row is greyed out,
+/// cannot be changed and (`SHOWS_OFF`) reads Off until it is on. Its own
+/// saved choice is kept and comes back when the setting it needs is on.
+fn needs(item: Item, ctx: &Ctx) -> Option<&'static str> {
+    use Item::*;
+    let d = &*ctx.display;
+    let c = &*ctx.controls;
+    let rt = d.ray_tracing > 0;
+    let pt = d.path_tracing;
+    match item {
+        RayTracingStyle | DynamicLights if !rt => Some("Ray tracing"),
+        OpacityMicromaps if !rt && !pt => Some("Ray tracing or Path tracing"),
+        RayReconstruction | RadianceCache | BlueNoise | ReflectionReuse | SkinScattering | FireArea if !pt => Some("Path tracing"),
+        FireFlicker if (d.dyn_lights == 0 || !rt) && !pt => Some("Dynamic lights or Path tracing"),
+        EyeGloss | Sweat | SkinBlood | StrandHair if !d.materials => Some("Material shading"),
+        AutoExposure if d.tone_mapping == 0 => Some("Tone mapping"),
+        HdrBrightness if d.hdr == sor_render::HdrOut::Off => Some("HDR"),
+        Sharpening if d.anti_aliasing == sor_render::AntiAliasing::Off => Some("Anti-aliasing"),
+        Upscaling
+            if !matches!(
+                d.anti_aliasing,
+                sor_render::AntiAliasing::Dlss | sor_render::AntiAliasing::Fsr | sor_render::AntiAliasing::Xess | sor_render::AntiAliasing::Fsr1
+            ) =>
+        {
+            Some("DLSS, FSR or XeSS (Anti-aliasing)")
+        }
+        CrowdRt if !d.crowd => Some("Detailed crowd"),
+        CrowdRt if !rt && !pt => Some("Ray tracing or Path tracing"),
+        TravelHub if d.travel_map != sor_machine::travel::Mode::Menu => Some("Travel map (In game)"),
+        CustomBase | CustomAi | Taken | Dealt | Health | Crowd | Weapons | Healing | Enemies if !d.difficulty.extra => Some("Extra difficulty levels"),
+        SpeakerVolume if crate::audio::options().speaker == sor_audio::mix::Speaker::Off => Some("Controller speaker"),
+        CoopKills | CoopColours | CoopTags if !c.local_coop && !c.coop_title => Some("Local co-op or the Co-op title entry"),
+        _ => None,
+    }
+}
+
+fn base_items(tab: usize) -> Vec<Item> {
     use Item::*;
     match tab {
         0 => {
@@ -603,6 +813,10 @@ enum Hit {
     /// 10 + n slot n, 20 the slider bar, 30 the row's label.
     Row(usize, i32),
     Close,
+    /// A sub-tab: a group of the open tab (index into `groups`).
+    Group(usize),
+    /// The scroll bar.
+    Bar,
 }
 
 struct Rect {
@@ -669,6 +883,11 @@ pub struct SettingsMenu {
     mouse: Option<(f32, f32)>,
     /// Slider being dragged (list index).
     drag: Option<usize>,
+    /// The scroll bar's thumb being dragged: where on the thumb it was
+    /// grabbed (design units from its top).
+    bar_drag: Option<f32>,
+    /// The scroll bar as last drawn: top, height, thumb height.
+    bar: (f32, f32, f32),
     note: Option<(String, Instant)>,
     dirty: bool,
     /// `asset_export::status()` generation last painted.
@@ -712,6 +931,8 @@ impl SettingsMenu {
             listen: None,
             mouse: None,
             drag: None,
+            bar_drag: None,
+            bar: (0.0, 1.0, 1.0),
             note: None,
             dirty: true,
             export_seen: std::cell::Cell::new(0),
@@ -865,15 +1086,113 @@ impl SettingsMenu {
         if top < self.scroll {
             self.scroll = top;
         }
-        if self.sel >= self.scroll + VISIBLE {
-            self.scroll = self.sel + 1 - VISIBLE;
+        let vis = self.layout().1;
+        if self.sel >= self.scroll + vis {
+            self.scroll = self.sel + 1 - vis;
         }
-        self.scroll = self.scroll.min(list.len().saturating_sub(VISIBLE));
+        self.scroll = self.scroll.min(list.len().saturating_sub(vis));
     }
 
     fn say(&mut self, s: impl Into<String>) {
         self.note = Some((s.into(), Instant::now()));
         self.dirty = true;
+    }
+
+    // ------------------------------------------------------------------
+    // Groups (sub-tabs) and the scroll bar
+
+    /// Where the sub-tab row sits (design units, left and right).
+    fn sub_span(&self) -> (f32, f32) {
+        if has_picture(self.tab) {
+            let co = cols(self.tab);
+            (co.band0, co.band1)
+        } else {
+            (120.0, PW - 120.0)
+        }
+    }
+
+    /// The sub-tab names of the open tab, split into lines that fit.
+    fn sub_lines(&self) -> Vec<Vec<usize>> {
+        let list = items(self.tab);
+        let names: Vec<&str> = groups(&list).iter().map(|g| group_short(g.1)).collect();
+        if names.is_empty() {
+            return Vec::new();
+        }
+        let (x0, x1) = self.sub_span();
+        let (lk, rk) = self.group_keys_plain();
+        let s = self.scale.max(0.01);
+        let width = x1 - x0 - key_cap_width(&self.fonts, s, &lk) - key_cap_width(&self.fonts, s, &rk) - 48.0;
+        let need = |ns: &[&str]| ns.iter().map(|n| Canvas::measure(&self.fonts, Face::Cinzel, SUB_MIN * s, &n.to_uppercase()) / s + SUB_GAP).sum::<f32>();
+        if need(&names) <= width {
+            return vec![(0..names.len()).collect()];
+        }
+        let half = names.len().div_ceil(2);
+        vec![(0..half).collect(), (half..names.len()).collect()]
+    }
+
+    /// Top of the list and how many rows show, for the open tab.
+    fn layout(&self) -> (f32, usize) {
+        match self.sub_lines().len() {
+            0 => (196.0, 12),
+            1 => (SUB_Y + SUB_LINE + 12.0, 11),
+            _ => (SUB_Y + 2.0 * SUB_LINE + 12.0, 10),
+        }
+    }
+
+    /// The group the chosen row is in (index into `groups`).
+    fn current_group(&self) -> usize {
+        let list = items(self.tab);
+        groups(&list).iter().rposition(|g| g.0 <= self.sel).unwrap_or(0)
+    }
+
+    /// Jumps to group `g`: its header at the top, its first row chosen.
+    fn jump_group(&mut self, g: usize) {
+        let list = items(self.tab);
+        let gs = groups(&list);
+        let Some(&(h, _)) = gs.get(g) else { return };
+        if let Some(i) = (h..list.len()).find(|&i| !matches!(list[i], Item::Header(_))) {
+            self.sel = i;
+        }
+        self.slot = 0;
+        self.scroll = h.min(list.len().saturating_sub(self.layout().1));
+        self.dirty = true;
+    }
+
+    /// The previous (-1) or next (+1) group.
+    fn step_group(&mut self, dir: i32) {
+        let n = groups(&items(self.tab)).len() as i32;
+        if n == 0 {
+            return;
+        }
+        let g = (self.current_group() as i32 + dir).clamp(0, n - 1);
+        self.jump_group(g as usize);
+    }
+
+    /// The keys that step groups, as shown (keyboard).
+    fn group_keys_plain(&self) -> (String, String) {
+        ("[".into(), "]".into())
+    }
+
+    /// Scrolls so the thumb's grab point is at `y` (design units).
+    fn bar_to(&mut self, y: f32) {
+        let Some(grab) = self.bar_drag else { return };
+        let n = items(self.tab).len();
+        let vis = self.layout().1;
+        if n <= vis {
+            return;
+        }
+        let (top, hgt, th) = self.bar;
+        let t = ((y - grab - top) / (hgt - th).max(1.0)).clamp(0.0, 1.0);
+        let sc = (t * (n - vis) as f32).round() as usize;
+        if sc != self.scroll {
+            self.scroll = sc;
+            self.dirty = true;
+        }
+    }
+
+    /// The pointer in design units.
+    fn mouse_design(&self) -> Option<(f32, f32)> {
+        self.mouse.map(|p| ((p.0 - self.origin.0) / self.scale, (p.1 - self.origin.1) / self.scale))
     }
 
     // ------------------------------------------------------------------
@@ -888,11 +1207,16 @@ impl SettingsMenu {
                 && ctx.display.octavian == sor_machine::octavian::Mode::Play)
             || (matches!(item, Item::MiniMapSize | Item::MiniMapRange) && ctx.display.minimap == crate::minimap::Mode::Off)
             || (is_game_item(item) && crate::game_options::get().is_none())
+            || needs(item, ctx).is_some()
     }
 
     /// Changes `item` one step in `dir` (-1, +1), or (0) activates it.
     fn adjust(&mut self, item: Item, dir: i32, ctx: &mut Ctx) -> Effects {
         let mut fx = Effects::default();
+        if let Some(p) = needs(item, ctx) {
+            self.say(format!("Needs {p} on first. Your choice here is kept for when it is."));
+            return fx;
+        }
         let step = if dir == 0 { 1 } else { dir };
         let cycle = |v: usize, n: usize| ((v as i32 + step).rem_euclid(n as i32)) as usize;
         let d = &mut *ctx.display;
@@ -1682,6 +2006,8 @@ impl SettingsMenu {
             KeyCode::KeyE | KeyCode::PageDown | KeyCode::Tab if !repeat => return self.step_tab(1),
             _ if !repeat && ctx.controls.bindings(13).contains(&Input::Key(code)) => return self.step_tab(-1),
             _ if !repeat && ctx.controls.bindings(14).contains(&Input::Key(code)) => return self.step_tab(1),
+            KeyCode::BracketLeft if !repeat => self.step_group(-1),
+            KeyCode::BracketRight if !repeat => self.step_group(1),
             KeyCode::Home => {
                 self.first_selectable();
                 self.dirty = true;
@@ -1703,6 +2029,12 @@ impl SettingsMenu {
             self.dirty = true;
         }
         if !self.open {
+            return Effects::default();
+        }
+        if self.bar_drag.is_some() {
+            if let Some(q) = self.mouse_design() {
+                self.bar_to(q.1);
+            }
             return Effects::default();
         }
         if let Some(row) = self.drag {
@@ -1737,6 +2069,9 @@ impl SettingsMenu {
     fn drag_to(&mut self, row: usize, ctx: &mut Ctx) -> Effects {
         let Some(p) = self.mouse else { return Effects::default() };
         let item = items(self.tab)[row];
+        if needs(item, ctx).is_some() {
+            return Effects::default();
+        }
         let x = (p.0 - self.origin.0) / self.scale;
         let (b0, b1) = slider_bar(self.tab);
         let t = ((x - b0) / (b1 - b0)).clamp(0.0, 1.0);
@@ -1780,6 +2115,9 @@ impl SettingsMenu {
     pub fn mouse_button(&mut self, b: MouseButton, pressed: bool, ctx: &mut Ctx) -> Effects {
         if !pressed {
             if b == MouseButton::Left {
+                if self.bar_drag.take().is_some() {
+                    self.dirty = true;
+                }
                 if let Some(row) = self.drag.take() {
                     let item = items(self.tab)[row];
                     save(item, ctx);
@@ -1806,6 +2144,23 @@ impl SettingsMenu {
         match self.hit() {
             Some(Hit::Close) => self.close(),
             Some(Hit::Tab(t)) => self.click_tab(t),
+            Some(Hit::Group(g)) => {
+                self.jump_group(g);
+                Effects::default()
+            }
+            Some(Hit::Bar) => {
+                if let Some(q) = self.mouse_design() {
+                    let n = items(self.tab).len();
+                    let vis = self.layout().1;
+                    let (top, hgt, th) = self.bar;
+                    let ty = top + (hgt - th) * self.scroll as f32 / n.saturating_sub(vis).max(1) as f32;
+                    // On the thumb: hold it where grabbed; on the track: centre it there.
+                    self.bar_drag = Some(if q.1 >= ty && q.1 < ty + th { q.1 - ty } else { th / 2.0 });
+                    self.bar_to(q.1);
+                    self.dirty = true;
+                }
+                Effects::default()
+            }
             Some(Hit::Row(r, part)) => {
                 self.sel = r;
                 let item = items(self.tab)[r];
@@ -1838,7 +2193,7 @@ impl SettingsMenu {
         if y > 0.0 {
             self.scroll = self.scroll.saturating_sub(1);
         } else if y < 0.0 {
-            self.scroll = (self.scroll + 1).min(n.saturating_sub(VISIBLE));
+            self.scroll = (self.scroll + 1).min(n.saturating_sub(self.layout().1));
         }
         self.dirty = true;
     }
@@ -1900,6 +2255,12 @@ impl SettingsMenu {
         }
         if edge(mp.next_tab, prev.next_tab) {
             fx.merge(self.step_tab(1));
+        }
+        if edge(mp.prev_group, prev.prev_group) {
+            self.step_group(-1);
+        }
+        if edge(mp.next_group, prev.next_group) {
+            self.step_group(1);
         }
         if edge(mp.back, prev.back) || edge(mp.close, prev.close) || edge(mp.open, prev.open) {
             fx.merge(self.close());
@@ -1991,6 +2352,48 @@ impl SettingsMenu {
         key_cap(&mut c, f, s, PW - 104.0 - rw, 134.0, &rk, GOLD_DIM, GOLD);
         c.rect(r(96.0), r(184.0), r(PW - 192.0), r(1.0), [GOLD_DIM[0], GOLD_DIM[1], GOLD_DIM[2], 0.7]);
 
+        // Sub-tabs: the open tab's groups; a click jumps to one, and the
+        // group of the chosen row is lit.
+        let (list_y, visible) = self.layout();
+        {
+            let list = items(self.tab);
+            let gs = groups(&list);
+            let lines = self.sub_lines();
+            if !lines.is_empty() {
+                let cur_g = self.current_group();
+                let (sx0, sx1) = self.sub_span();
+                let (lk, rk) = match ctx.device {
+                    Some(k) => (button_label(Button::LeftTrigger2, Some(k)), button_label(Button::RightTrigger2, Some(k))),
+                    None => self.group_keys_plain(),
+                };
+                let (lkw, rkw) = (key_cap_width(f, s, &lk), key_cap_width(f, s, &rk));
+                let (gx0, gx1) = (sx0 + lkw + 24.0, sx1 - rkw - 24.0);
+                for (ln, idx) in lines.iter().enumerate() {
+                    let names: Vec<&str> = idx.iter().map(|&g| group_short(gs[g].1)).collect();
+                    let (size, slots) = tab_layout(f, s, &names, gx1 - gx0, SUB_SIZE, SUB_MIN - 2.0, SUB_GAP);
+                    let base = SUB_Y + ln as f32 * SUB_LINE + 25.0;
+                    for (k, &g) in idx.iter().enumerate() {
+                        let (tx, tw) = (gx0 + slots[k].0, slots[k].1);
+                        let on = g == cur_g;
+                        let hover = self.mouse_hit_is(Hit::Group(g));
+                        let up = names[k].to_uppercase();
+                        let col = if on { GOLD } else if hover { PARCH } else { GREY };
+                        c.text_centred(f, Face::Cinzel, r(size), r(tx + tw / 2.0), r(base), &up, col);
+                        if on || hover {
+                            let lw = Canvas::measure(f, Face::Cinzel, r(size), &up) / s;
+                            c.rect(r(tx + tw / 2.0 - lw / 2.0), r(base + 6.0), r(lw), r(if on { 2.0 } else { 1.0 }), if on { GOLD } else { GOLD_DIM });
+                        }
+                        hits.push((Rect { x: tx, y: base - 24.0, w: tw, h: SUB_LINE }, Hit::Group(g)));
+                    }
+                }
+                let ky = SUB_Y + (lines.len() as f32 * SUB_LINE - 30.0) / 2.0;
+                key_cap(&mut c, f, s, sx0, ky, &lk, GOLD_DIM, GOLD_DIM);
+                key_cap(&mut c, f, s, sx1 - rkw, ky, &rk, GOLD_DIM, GOLD_DIM);
+                let rule = SUB_Y + lines.len() as f32 * SUB_LINE + 4.0;
+                c.rect(r(sx0), r(rule), r(sx1 - sx0), r(1.0), [GOLD_DIM[0], GOLD_DIM[1], GOLD_DIM[2], 0.4]);
+            }
+        }
+
         // The picture on the keyboard and controller tabs.
         let list = items(self.tab);
         let cur = list.get(self.sel).copied();
@@ -2001,10 +2404,10 @@ impl SettingsMenu {
         }
 
         // Rows.
-        let end = (self.scroll + VISIBLE).min(list.len());
+        let end = (self.scroll + visible).min(list.len());
         for (row, li) in (self.scroll..end).enumerate() {
             let item = list[li];
-            let y = LIST_Y + row as f32 * ROW_H;
+            let y = list_y + row as f32 * ROW_H;
             if let Item::Header(name) = item {
                 let up = name.to_uppercase();
                 c.text(f, Face::Cinzel, r(19.0), r(co.band0 + 12.0), r(y + 34.0), &up, MUTED);
@@ -2043,18 +2446,26 @@ impl SettingsMenu {
             }
             self.paint_value(&mut c, &mut hits, li, item, y, sel, dis, ctx);
         }
-        // Scrollbar.
-        if list.len() > VISIBLE {
-            let (top, hgt) = (LIST_Y + 4.0, VISIBLE as f32 * ROW_H - 8.0);
+        // Scroll bar: drag the thumb, or click the track to jump there.
+        let mut new_bar = None;
+        if list.len() > visible {
+            let (top, hgt) = (list_y + 4.0, visible as f32 * ROW_H - 8.0);
             let sx = co.band1 + 14.0;
             c.rect(r(sx), r(top), r(3.0), r(hgt), [GOLD_DIM[0], GOLD_DIM[1], GOLD_DIM[2], 0.35]);
-            let th = hgt * VISIBLE as f32 / list.len() as f32;
-            let ty = top + (hgt - th) * self.scroll as f32 / (list.len() - VISIBLE) as f32;
-            c.rect(r(sx - 2.0), r(ty), r(7.0), r(th), GOLD_DIM);
+            let th = (hgt * visible as f32 / list.len() as f32).max(24.0);
+            let ty = top + (hgt - th) * self.scroll as f32 / (list.len() - visible) as f32;
+            let lit = self.bar_drag.is_some() || self.mouse_hit_is(Hit::Bar);
+            if lit {
+                c.rect(r(sx - 4.0), r(ty), r(11.0), r(th), GOLD);
+            } else {
+                c.rect(r(sx - 2.0), r(ty), r(7.0), r(th), GOLD_DIM);
+            }
+            new_bar = Some((top, hgt, th));
+            hits.push((Rect { x: sx - 12.0, y: top, w: 28.0, h: hgt }, Hit::Bar));
         }
 
         // Help line (or a note), footer rule and key hints.
-        let line = LIST_Y + VISIBLE as f32 * ROW_H + 8.0;
+        let line = list_y + visible as f32 * ROW_H + 8.0;
         c.rect(r(96.0), r(line), r(PW - 192.0), r(1.0), [GOLD_DIM[0], GOLD_DIM[1], GOLD_DIM[2], 0.7]);
         let help = match (&self.note, self.listen) {
             (_, Some(Listen::Key { action, .. })) => format!(
@@ -2066,10 +2477,21 @@ impl SettingsMenu {
                 crate::input::action_label(crate::input::live_character(), 9 + index)
             ),
             (Some((n, _)), None) => n.clone(),
-            (None, None) => cur.map_or(String::new(), |i| help(i, ctx)),
+            (None, None) => cur.map_or(String::new(), |i| match needs(i, ctx) {
+                Some(p) => format!("Needs {p} on. {}", help(i, ctx)),
+                None => help(i, ctx),
+            }),
         };
         let help_col = if self.note.is_some() || self.listen.is_some() { GOLD } else { MUTED };
-        c.text(f, Face::Belleza, r(23.0), r(120.0), r(line + 36.0), &help, help_col);
+        // Wrapped to the panel; as many lines as fit above the footer.
+        let mut hy = line + 34.0;
+        let lines = wrap(f, s, Face::Belleza, 22.0, &help, PW - 240.0);
+        let room = (((PH - 96.0) - hy) / 29.0) as usize + 1;
+        for (k, l) in lines.iter().enumerate().take(room) {
+            let l = if k + 1 == room && lines.len() > room { format!("{l}…") } else { l.clone() };
+            c.text(f, Face::Belleza, r(22.0), r(120.0), r(hy), &l, help_col);
+            hy += 29.0;
+        }
         c.rect(r(96.0), r(PH - 86.0), r(PW - 192.0), r(1.0), [GOLD_DIM[0], GOLD_DIM[1], GOLD_DIM[2], 0.4]);
         let is_key = matches!(cur, Some(Item::Key(_)));
         let back = if self.embedded { "Back" } else { "Close" };
@@ -2103,6 +2525,9 @@ impl SettingsMenu {
             x -= 28.0;
         }
         c.text(f, Face::Belleza, r(19.0), r(120.0), r(PH - 50.0), "Changes are saved as you go", MUTED);
+        if let Some(b) = new_bar {
+            self.bar = b;
+        }
         self.hits = hits;
         (c, x0, y0)
     }
@@ -2550,6 +2975,24 @@ impl SettingsMenu {
 /// type size from `size` down to `min` at which every name fits with at
 /// least `gap` between names, the room left shared out evenly. Returns the
 /// size and each name's slot (start, width), the name centred in it.
+/// Splits `text` into lines no wider than `width` design units.
+fn wrap(f: &Fonts, s: f32, face: Face, size: f32, text: &str, width: f32) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for w in text.split_whitespace() {
+        let t = if cur.is_empty() { w.to_string() } else { format!("{cur} {w}") };
+        if !cur.is_empty() && Canvas::measure(f, face, size * s, &t) / s > width {
+            out.push(std::mem::replace(&mut cur, w.to_string()));
+        } else {
+            cur = t;
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
 fn tab_layout(f: &Fonts, s: f32, names: &[&str], width: f32, size: f32, min: f32, gap: f32) -> (f32, Vec<(f32, f32)>) {
     let widths = |sz: f32| -> Vec<f32> { names.iter().map(|n| Canvas::measure(f, Face::Cinzel, sz * s, &n.to_uppercase()) / s).collect() };
     let mut sz = size;
@@ -3074,6 +3517,9 @@ fn on_off(v: bool) -> String {
 }
 
 fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> String {
+    if SHOWS_OFF.contains(&item) && needs(item, ctx).is_some() {
+        return "Off".into();
+    }
     let d = &*ctx.display;
     let c = &*ctx.controls;
     match item {
@@ -3684,12 +4130,66 @@ mod tests {
     }
 
     #[test]
+    fn groups_keep_every_row() {
+        for tab in 0..TABS.len() {
+            let raw = base_items(tab);
+            let got = items(tab);
+            let rows = |v: &[Item]| v.iter().filter(|x| !matches!(x, Item::Header(_))).count();
+            assert_eq!(rows(&raw), rows(&got), "tab {tab}");
+            for x in raw.iter().filter(|x| !matches!(x, Item::Header(_))) {
+                assert!(got.contains(x), "tab {tab} lost {x:?}");
+            }
+            // No empty group, no group twice.
+            let gs = groups(&got);
+            for (k, g) in gs.iter().enumerate() {
+                assert!(got.get(g.0 + 1).is_some_and(|x| !matches!(x, Item::Header(_))), "tab {tab} empty {}", g.1);
+                assert!(!gs[..k].iter().any(|h| h.1 == g.1), "tab {tab} twice {}", g.1);
+            }
+        }
+    }
+
+    #[test]
+    fn rows_needing_another_are_locked() {
+        let (mut d, mut c) = fixture("needs");
+        let mut po = PadOptions::default();
+        let mut m = SettingsMenu::new();
+        m.show(vec![(1920, 1080)], (1920, 1080), false, 0);
+        let mut ctx = Ctx { display: &mut d, controls: &mut c, pad: &mut po, device: None };
+        ctx.display.path_tracing = false;
+        ctx.display.radiance_cache = true;
+        assert_eq!(needs(Item::RadianceCache, &ctx), Some("Path tracing"));
+        assert_eq!(value(Item::RadianceCache, &ctx, &[], (1920, 1080)), "Off");
+        m.adjust(Item::RadianceCache, 1, &mut ctx);
+        assert!(ctx.display.radiance_cache, "kept while locked");
+        ctx.display.path_tracing = true;
+        assert_eq!(needs(Item::RadianceCache, &ctx), None);
+        assert_eq!(value(Item::RadianceCache, &ctx, &[], (1920, 1080)), "On");
+        m.adjust(Item::RadianceCache, 1, &mut ctx);
+        assert!(!ctx.display.radiance_cache);
+        // Scroll bar drag: bottom of the track shows the end of the list.
+        m.set_tab(0);
+        let (top, hgt) = (300.0, 500.0);
+        m.bar = (top, hgt, 50.0);
+        m.bar_drag = Some(0.0);
+        m.bar_to(top + hgt);
+        assert_eq!(m.scroll, items(0).len() - m.layout().1);
+        m.bar_to(top - 100.0);
+        assert_eq!(m.scroll, 0);
+        let dir = std::env::temp_dir().join(format!("sor-settings-needs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn keyboard_navigation_changes_and_saves() {
         let (mut d, mut c) = fixture("keys");
         let mut po = PadOptions::default();
         let mut m = SettingsMenu::new();
         m.show(vec![(2560, 1440), (1920, 1080), (1920, 1080)], (2560, 1440), false, 0);
         let mut ctx = Ctx { display: &mut d, controls: &mut c, pad: &mut po, device: None };
+        // The preset group comes first; ] jumps to the Screen group.
+        assert_eq!(items(0)[m.sel], Item::GfxPreset);
+        m.key(KeyCode::BracketRight, true, false, &mut ctx);
+        assert_eq!(items(0)[m.sel], Item::Mode);
         // Display mode: Borderless -> Windowed.
         let fx = m.key(KeyCode::ArrowRight, true, false, &mut ctx);
         assert!(fx.window);
@@ -3819,6 +4319,8 @@ mod tests {
             (2, Some(PadKind::PlayStation), Item::CamUd, "controller-camera", Model::DualSense, 0),
             (2, Some(PadKind::PlayStation), Item::Pad(0), "controller-chariot", Model::DualSense, 2),
             (1, None, Item::Key(12), "keyboard-octavianus", Model::None, 1),
+            (0, None, Item::RadianceCache, "display-path-tracing", Model::None, 0),
+            (0, None, Item::GameFx(0), "display-game-fx", Model::None, 0),
         ] {
             po.model = model;
             c.set_character(ch);

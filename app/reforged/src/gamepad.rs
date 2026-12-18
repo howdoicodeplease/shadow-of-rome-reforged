@@ -251,6 +251,9 @@ pub struct MenuPad {
     pub north: bool,
     pub prev_tab: bool,
     pub next_tab: bool,
+    /// L2 / R2: the previous / next group (sub-tab) in the settings.
+    pub prev_group: bool,
+    pub next_group: bool,
     pub close: bool,
     pub clear: bool,
     pub open: bool,
@@ -527,6 +530,8 @@ impl Gamepads {
             clear: p(Button::West),
             prev_tab: p(Button::LeftTrigger),
             next_tab: p(Button::RightTrigger),
+            prev_group: p(Button::LeftTrigger2),
+            next_group: p(Button::RightTrigger2),
             close: p(Button::Start),
             open: p(Button::Select),
         })
