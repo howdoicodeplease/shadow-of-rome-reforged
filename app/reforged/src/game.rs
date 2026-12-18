@@ -1156,6 +1156,8 @@ impl Game {
             if m.pc_save.shelf_root.as_deref() != shelf {
                 m.pc_save.shelf_root = shelf.map(std::path::Path::to_path_buf);
             }
+            // F1 > Saves "Loading and saving messages".
+            m.pc_save.show_card_messages = self.display.saves.card_messages;
             if self.browser.before_frame(m, &pad, self.menus.pos, moved, clicked) {
                 pad.buttons = 0;
                 pad.sticks = [0x80; 4];

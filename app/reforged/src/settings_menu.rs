@@ -320,6 +320,8 @@ enum Item {
     Backups,
     /// More than ten saves (`SaveChoice::more_saves`).
     MoreSaves,
+    /// The game's "do not switch off" boxes (`SaveChoice::card_messages`).
+    CardMessages,
     OpenSaves,
     /// Modding: export every texture and model (`crate::asset_export`),
     /// and open the folder they go to.
@@ -742,6 +744,7 @@ fn base_items(tab: usize) -> Vec<Item> {
             Browse,
             Backups,
             MoreSaves,
+            CardMessages,
             OpenSaves,
             Header("Modding"),
             ExportAssets,
@@ -1833,6 +1836,7 @@ impl SettingsMenu {
                 }
             }
             Item::MoreSaves => d.saves.more_saves = !d.saves.more_saves,
+            Item::CardMessages => d.saves.card_messages = !d.saves.card_messages,
             Item::Backups => {
                 let i = BACKUPS.iter().position(|&b| b == d.saves.backups).unwrap_or(2);
                 d.saves.backups = BACKUPS[cycle(i, BACKUPS.len())];
@@ -3328,7 +3332,7 @@ fn save(item: Item, ctx: &mut Ctx) {
         Item::PadRow(_) => ctx.pad.save(),
         Item::ExRow(_) => ctx.display.modern.save(),
         Item::StatRow(_) => {}
-        Item::SaveFolder | Item::Browse | Item::Backups | Item::MoreSaves => ctx.display.save_saves(),
+        Item::SaveFolder | Item::Browse | Item::Backups | Item::MoreSaves | Item::CardMessages => ctx.display.save_saves(),
         Item::ExtraLevels | Item::CustomBase | Item::CustomAi | Item::Enemies => ctx.display.difficulty.save(),
         i if PERCENTS.contains(&i) => ctx.display.difficulty.save(),
         _ => ctx.controls.save(),
@@ -3496,6 +3500,7 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::Browse => "Choose a folder".into(),
         Item::Backups => "Backups kept".into(),
         Item::MoreSaves => "More than 10 saves".into(),
+        Item::CardMessages => "Loading and saving messages".into(),
         Item::OpenSaves => "Save folder".into(),
         Item::ExportAssets => "Export textures and models".into(),
         Item::OpenExport => "Exported files".into(),
@@ -3735,6 +3740,7 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
             SaveFolder::Path(p) => short_path(p),
         },
         Item::MoreSaves => on_off(d.saves.more_saves),
+        Item::CardMessages => if d.saves.card_messages { "Shown" } else { "Hidden" }.into(),
         Item::Backups => match d.saves.backups {
             0 => "None".into(),
             n => n.to_string(),
@@ -3931,6 +3937,7 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::SaveFolder => format!("Saves go to {}. From the next start.", ctx.display.saves.resolve().display()),
         Item::Browse => "Pick any folder for your saves, such as a cloud-synced one.".into(),
         Item::MoreSaves => "The PS2 game keeps ten saves. On: when a new game finds all ten used, the save played longest ago moves to the shelf folder and Load Game lists the shelf too (loading one swaps it back in). Off: the game asks which save to overwrite, as on the PS2.".into(),
+        Item::CardMessages => "Hidden: loading a save, the start-up save check and saving go by with no \"Do not close the game or switch off your PC\" boxes. Shown: those boxes appear, as on the PS2. Errors and questions always show.".into(),
         Item::Backups => "Earlier copies of your saves kept in the save folder's backups.".into(),
         Item::OpenSaves => format!("Opens {} in Explorer.", ctx.display.saves.resolve().display()),
         Item::ExportAssets => {

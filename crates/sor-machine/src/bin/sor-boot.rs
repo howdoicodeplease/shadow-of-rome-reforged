@@ -96,6 +96,7 @@ fn main() {
     // Haptics: install the read-only hook and print its events.
     let mut haptics = false;
     let mut shelf = false;
+    let mut card_messages = false;
     let mut blood: Option<u32> = None;
     let mut instant_fades = false;
     let mut bring_back: Option<String> = None;
@@ -241,6 +242,8 @@ fn main() {
             "--haptics" => haptics = true,
             // More than ten saves: the save folder's shelf is on.
             "--shelf" => shelf = true,
+            // The game's "do not switch off" boxes while loading/saving.
+            "--card-messages" => card_messages = true,
             // Blood pools kept on the ground (64 = the game's own limit).
             "--blood" => blood = it.next().and_then(|v| v.parse().ok()),
             "--instant-fades" => instant_fades = true,
@@ -289,6 +292,9 @@ fn main() {
     }
     if let (Some(n), Some(m)) = (blood, boot.machine()) {
         sor_machine::blood_limit::install(m, sor_machine::blood_limit::Handle::new(n));
+    }
+    if let (true, Some(m)) = (card_messages, boot.machine()) {
+        m.pc_save.show_card_messages = true;
     }
     if let (Some(r), Some(m)) = (shelf_root, boot.machine()) {
         if let Some(id) = &bring_back {

@@ -126,6 +126,12 @@ pub struct PcSave {
     pub saved_info: Option<SaveInfo>,
     /// The host draws its own save list for Load Game.
     pub browser: bool,
+    /// Show the game's "Loading/Saving/Checking ... Do not close the game
+    /// or switch off your PC." boxes while the save folder is read or
+    /// written (F1 > Saves "Save and load messages"). Off (the default):
+    /// those boxes stay closed and their waits are cut. Errors and
+    /// questions always show.
+    pub show_card_messages: bool,
     /// The title asked for a load and waits for [`Self::pick`].
     pub browser_open: bool,
     /// The host's answer to an open browser.
@@ -459,8 +465,11 @@ pub(crate) fn hook(cx: &mut crate::Ctx, addr: u32, int: &[u64], float: &[Ps2F32]
         LOAD if cx.m().pc_save.loading.is_some() => load_step(cx, addr, int, float),
         SAVE_SUB02 => {
             let ok = no_error(cx, this);
-            if ok {
+            let quiet = ok && !cx.m().pc_save.show_card_messages;
+            if quiet {
                 cx.write_u16(this + MSG_TIMER, 0);
+            }
+            if ok {
                 if cx.read_u8(this + RNO2) == DONE_STEP {
                     let file = cx.read_u8(this + FILE_NO);
                     let info = save_info(cx, this, file);
@@ -475,14 +484,23 @@ pub(crate) fn hook(cx: &mut crate::Ctx, addr: u32, int: &[u64], float: &[Ps2F32]
                     m.pc_save.saved_info = Some(info);
                 }
             }
-            run(cx, addr, int, float, ok)
+            run(cx, addr, int, float, quiet)
         }
         LOAD_SUB02 => {
-            if no_error(cx, this) && cx.read_u8(this + RNO2) == DONE_STEP {
+            let ok = no_error(cx, this);
+            if ok && cx.read_u8(this + RNO2) == DONE_STEP {
                 let file = cx.read_u8(this + FILE_NO);
                 let m = cx.m();
                 m.pc_save.file = Some(file);
                 m.log.push(format!("[saves] playing from file {}", file + 1));
+            }
+            // Reading the save: no "Loading SHADOW OF ROME data. Do not
+            // close the game or switch off your PC." and no "data loaded"
+            // box (user asked Dec 18), unless F1 asks for them. An error
+            // still shows, since it asks the player what to do.
+            if ok && !cx.m().pc_save.show_card_messages {
+                cx.write_u16(this + MSG_TIMER, 0);
+                return run(cx, addr, int, float, true);
             }
             None
         }

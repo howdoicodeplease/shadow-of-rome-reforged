@@ -624,11 +624,15 @@ pub struct SaveChoice {
     /// game's files are used, the oldest moves to the save folder's shelf
     /// instead of the game asking which to overwrite. Live. On by default.
     pub more_saves: bool,
+    /// Show the game's "Loading/Saving data. Do not close the game or
+    /// switch off your PC." boxes (`PcSave::show_card_messages`). Live.
+    /// Off by default (user asked Dec 18): errors still show.
+    pub card_messages: bool,
 }
 
 impl Default for SaveChoice {
     fn default() -> Self {
-        SaveChoice { folder: SaveFolder::Portable, backups: 10, picked: None, more_saves: true }
+        SaveChoice { folder: SaveFolder::Portable, backups: 10, picked: None, more_saves: true, card_messages: false }
     }
 }
 
@@ -649,6 +653,7 @@ impl SaveChoice {
                 }
                 "backups" => s.backups = v.parse().unwrap_or(s.backups),
                 "more_saves" => s.more_saves = !matches!(v.to_ascii_lowercase().as_str(), "off" | "false" | "0"),
+                "card_messages" => s.card_messages = matches!(v.to_ascii_lowercase().as_str(), "show" | "on" | "true" | "1"),
                 _ => {}
             }
         }
@@ -671,9 +676,12 @@ impl SaveChoice {
              # earlier copies of your saves kept in the backups folder (0 = none)\n\
              backups = {}\n\
              # more than 10 saves: on moves the oldest save to the shelf folder when all 10 are used; off = the game asks which to overwrite\n\
-             more_saves = {}\n",
+             more_saves = {}\n\
+             # \"Do not close the game or switch off your PC\" boxes while loading/saving: hide or show (errors always show)\n\
+             card_messages = {}\n",
             self.backups,
-            if self.more_saves { "on" } else { "off" }
+            if self.more_saves { "on" } else { "off" },
+            if self.card_messages { "show" } else { "hide" }
         )
     }
 

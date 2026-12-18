@@ -1949,6 +1949,12 @@ impl Ctx {
             self.park = snap::Park::Other;
             return (v, Ps2F32::ZERO);
         }
+        if addr == MESSAGE_SET && std::env::var_os("SOR_MSG_TRACE").is_some() {
+            // Test aid: every message box the game opens, and whether it
+            // was kept closed.
+            let no = int.get(1).copied().unwrap_or(0) as i64;
+            eprintln!("[msg] set no={no} quiet={}", self.m().quiet_messages);
+        }
         if addr == MESSAGE_SET && self.m().quiet_messages {
             // The box stays closed, but the answer is cleared as `set`
             // does: an answer left from before (3 = "save" at a save
@@ -1973,7 +1979,8 @@ impl Ctx {
             // messages, since those ask the player what to do.
             if addr == pcboot::SAVELOAD_BOOT && has_saves {
                 let this = int.first().copied().unwrap_or(0) as u32;
-                let quiet = self.read_u8(this.wrapping_add(SAVELOAD_ERR_PROC_FLAG)) == 0;
+                let quiet = self.read_u8(this.wrapping_add(SAVELOAD_ERR_PROC_FLAG)) == 0
+                    && !self.m().pc_save.show_card_messages;
                 if quiet {
                     self.write_u16(this.wrapping_add(SAVELOAD_MSG_TIMER), 0);
                 }
