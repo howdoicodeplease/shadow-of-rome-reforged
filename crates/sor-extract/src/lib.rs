@@ -15,6 +15,7 @@ pub mod import;
 pub mod swap;
 pub mod hdmesh;
 pub mod crowd;
+pub mod hdauto;
 
 use std::path::Path;
 

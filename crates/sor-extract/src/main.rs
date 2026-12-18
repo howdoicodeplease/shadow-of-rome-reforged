@@ -10,10 +10,99 @@
 //! models in HD_MODELS_DIR (a mod's `hd-models` folder, laid out like the
 //! export) into OUT (that mod's `hd-meshes` folder): drawn by the renderer
 //! in place of the originals when "Detailed models" is on.
+//!
+//! `sor-extract --hd-auto GAME_FOLDER OUT [--levels N] [--all]`: automatic
+//! detailed models (subdivided, rounded) of the player and every enemy and
+//! NPC (`--all`: every character/prop model) into OUT (a mod's
+//! `hd-meshes` folder).
 
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let pos: Vec<&String> = a.iter().filter(|x| !x.starts_with("--")).collect();
+    if a.iter().any(|x| x == "--hd-auto") {
+        let pos: Vec<&String> = {
+            let mut v = Vec::new();
+            let mut skip = false;
+            for x in &a {
+                if skip {
+                    skip = false;
+                } else if x == "--levels" {
+                    skip = true;
+                } else if !x.starts_with("--") {
+                    v.push(x);
+                }
+            }
+            v
+        };
+        if pos.len() < 2 {
+            eprintln!("usage: sor-extract --hd-auto GAME_FOLDER OUT [--levels 1-3] [--all]");
+            std::process::exit(2);
+        }
+        let levels = a.iter().position(|x| x == "--levels").and_then(|i| a.get(i + 1)).and_then(|v| v.parse().ok()).unwrap_or(2);
+        let all = a.iter().any(|x| x == "--all");
+        let game = std::path::Path::new(pos[0]);
+        let out = std::path::Path::new(pos[1]);
+        let names = std::fs::read(game.join("disc").join("SLES_529.50")).map(|e| sor_extract::pack::file_names(&e)).unwrap_or_default();
+        let files: Vec<usize> = (0..622).filter(|n| game.join("IMAGE0").join(format!("{n:04}.bin")).exists()).collect();
+        if let Err(e) = std::fs::create_dir_all(out) {
+            eprintln!("{}: {e}", out.display());
+            std::process::exit(1);
+        }
+        // A mod of its own when OUT is `mods/<mod>/hd-meshes`.
+        if let Some(m) = out.parent().filter(|_| out.file_name().is_some_and(|n| n == "hd-meshes")) {
+            let toml = m.join("mod.toml");
+            if !toml.is_file() {
+                let id = m.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "hd-auto".into());
+                let text = format!(
+                    "# Made by sor-extract --hd-auto: smoother, subdivided versions of the game's\n\
+                     # character models, drawn instead of the originals when F1 > Display >\n\
+                     # Detailed models is on. Hand-made remakes in a mod lower in\n\
+                     # mods/load-order.txt win over these.\n\
+                     [mod]\nid = \"{id}\"\nname = \"Detailed models (automatic)\"\nversion = \"1.0.0\"\nauthor = \"Shadow of Rome: Reforged sor-extract\"\n\
+                     description = \"Rounder, subdivided player and enemy models (renderer only).\"\ngameplay = false\napi = 1\n"
+                );
+                if let Err(e) = std::fs::write(&toml, text) {
+                    eprintln!("{}: {e}", toml.display());
+                }
+            }
+        }
+        let opt = sor_extract::hdauto::Options { levels, ..Default::default() };
+        let mut done = std::collections::HashSet::new();
+        let (mut models, mut meshes, mut tris_in, mut tris_out) = (0usize, 0usize, 0usize, 0usize);
+        let r = sor_extract::models::scan(
+            &names,
+            &files,
+            &mut |n| std::fs::read(game.join("IMAGE0").join(format!("{n:04}.bin"))).ok(),
+            &mut |d, t| eprint!("\rmodels: {}%  ", d * 100 / t.max(1)),
+            &mut |f| {
+                let m = f.entry.model.to_ascii_lowercase();
+                if !f.entry.first || !(all || m.starts_with("player/") || m.starts_with("enemies-and-npcs/")) {
+                    return Ok(());
+                }
+                models += 1;
+                for g in sor_extract::hdmesh::groups(&f.link.data) {
+                    tris_in += sor_extract::hdauto::triangles(&g.mesh).len();
+                }
+                for (h, mesh) in sor_extract::hdauto::refine_model(&f.link.data, opt) {
+                    if !done.insert(h) {
+                        continue;
+                    }
+                    tris_out += mesh.vertices.len() / 3;
+                    let p = out.join(sor_native::hdmesh::file_name(h));
+                    std::fs::write(&p, sor_native::hdmesh::encode(&mesh)).map_err(|e| format!("{}: {e}", p.display()))?;
+                    meshes += 1;
+                }
+                Ok(())
+            },
+        );
+        eprintln!();
+        if let Err(e) = r {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
+        eprintln!("{models} model(s), {meshes} detailed mesh file(s): {tris_in} triangles -> {tris_out}");
+        std::process::exit(0);
+    }
     if a.iter().any(|x| x == "--hd") {
         if pos.len() < 3 {
             eprintln!("usage: sor-extract --hd GAME_FOLDER HD_MODELS_DIR OUT");
