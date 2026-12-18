@@ -205,6 +205,13 @@ fn main() {
         print!("{}", md.report());
         md.write_report();
     }
+    // SOR_COOP_TITLE=1: the title's "Co-op" line (its sprite skipped; the
+    // word is the host's, not drawn here).
+    let _coop_title = std::env::var_os("SOR_COOP_TITLE").map(|_| {
+        let h = sor_machine::coop_title::install(boot.machine().expect("machine"));
+        h.lock().expect("title").enabled = true;
+        h
+    });
     let coop_h = coop.map(|n| {
         let h = sor_machine::coop::install(boot.machine().expect("machine"));
         let mut st = h.lock().expect("coop");
@@ -213,8 +220,11 @@ fn main() {
         drop(st);
         h
     });
-    if !warps.is_empty() {
-        sor_machine::debug::install(boot.machine().expect("machine"));
+    // SOR_DEBUG_START=AREA (hex): the next new game starts there.
+    let start_area = std::env::var("SOR_DEBUG_START").ok().and_then(|v| u16::from_str_radix(&v, 16).ok());
+    if !warps.is_empty() || start_area.is_some() {
+        let h = sor_machine::debug::install(boot.machine().expect("machine"));
+        h.lock().expect("debug").start = start_area.map(|area| sor_machine::debug::Place { area, ..Default::default() });
     }
     let mut fe_state = None;
     if let Some(p) = &snap_in {

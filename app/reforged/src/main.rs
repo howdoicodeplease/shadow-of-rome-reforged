@@ -25,6 +25,7 @@ use sor_sim::{TickInput, World};
 mod asset_export;
 mod bugreport;
 mod coop_hud;
+mod coop_menu;
 mod cursor;
 mod debug;
 mod audio;

@@ -250,6 +250,9 @@ pub struct Controls {
     /// Local co-op: Start on a second controller joins as player 2
     /// (`false` = the original single player; nothing changes).
     pub local_coop: bool,
+    /// Co-op on the title: a "Co-op" line under the game's menu, opening
+    /// the co-op modes (`false` = the original title).
+    pub coop_title: bool,
     /// The switch-target input: held last tick, and pressed this tick.
     switch_prev: bool,
     switch_edge: bool,
@@ -302,6 +305,7 @@ impl Controls {
             crouch_toggle: false,
             lockon_marker: true,
             local_coop: false,
+            coop_title: true,
             switch_prev: false,
             switch_edge: false,
             used: false,
@@ -377,6 +381,7 @@ impl Controls {
                 "crouch_mode" => c.crouch_toggle = v.eq_ignore_ascii_case("toggle"),
                 "lockon_marker" => c.lockon_marker = !matches!(v, "0" | "false" | "no" | "off"),
                 "local_coop" => c.local_coop = matches!(v, "1" | "true" | "yes" | "on"),
+                "coop_title" => c.coop_title = matches!(v, "1" | "true" | "yes" | "on"),
                 "options_menu" => c.original_options = v.eq_ignore_ascii_case("original"),
                 "skip_cutscenes" => c.skip_cutscenes = !matches!(v, "0" | "false" | "no" | "off"),
                 "menu_circle_goes_back" => {
@@ -632,6 +637,8 @@ impl Controls {
              lockon_marker = {}\n\
              # Local co-op: Start on a second controller joins as player 2.\n\
              local_coop = {}\n\
+             # Co-op modes from the title menu (a \"Co-op\" line under New Game...).\n\
+             coop_title = {}\n\
              # The game's Options screen: pc (opens these settings in its place)\n\
              # or original (the original screen).\n\
              options_menu = {}\n\n",
@@ -648,6 +655,7 @@ impl Controls {
             if self.crouch_toggle { "toggle" } else { "hold" },
             self.lockon_marker,
             self.local_coop,
+            self.coop_title,
             if self.original_options { "original" } else { "pc" },
         );
         // Agrippa's bindings first, then the other characters' own ones.

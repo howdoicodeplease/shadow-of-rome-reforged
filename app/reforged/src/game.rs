@@ -118,6 +118,9 @@ struct Gpu {
     coop_ui: crate::ui::UiPass,
     coop_at: Option<(u32, u32, u32, u32, crate::coop_hud::P2Bar)>,
     coop_fonts: crate::ui::Fonts,
+    /// Co-op from the title: the "Co-op" word, the co-op screen, the wave
+    /// banner (see `coop_menu`).
+    coop_menu_ui: crate::ui::UiPass,
 }
 
 impl Gpu {
@@ -200,6 +203,9 @@ struct Game {
     /// The difficulty select with the PC levels.
     diff: crate::difficulty::DiffMenu,
     diff_shown: bool,
+    /// Co-op modes from the title (`coop_menu`).
+    coop_menu: Option<crate::coop_menu::CoopMenu>,
+    coop_menu_shown: bool,
     /// Load Game's save list (see `save_browser`).
     browser: crate::save_browser::SaveBrowser,
     browser_shown: bool,
@@ -351,6 +357,7 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         display.mode = Mode::Windowed;
     }
     let controls = Controls::load(&dir);
+    let coop_menu = boot.machine().map(|m| crate::coop_menu::CoopMenu::new(m, controls.coop_title));
     let gamepads = Gamepads::new(controls.pad_settings, controls.pad_map)
         .with_options(crate::pad::PadOptions::load(&dir, controls.pad_settings));
     let snap_dir = crate::snapshots::dir(args.save_dir.as_deref());
@@ -394,6 +401,8 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         settings: SettingsMenu::new(),
         diff,
         diff_shown: false,
+        coop_menu,
+        coop_menu_shown: false,
         browser,
         browser_shown: false,
         octavian,
@@ -512,6 +521,7 @@ impl Game {
         let browser_ui = crate::ui::UiPass::new(&device, config.format);
         let marker_ui = crate::ui::UiPass::new(&device, config.format);
         let coop_ui = crate::ui::UiPass::new(&device, config.format);
+        let coop_menu_ui = crate::ui::UiPass::new(&device, config.format);
         let mut renderer = Renderer::with_device(device, queue, settings);
         renderer.set_anti_aliasing(self.display.anti_aliasing);
         renderer.set_upscale_quality(self.display.upscaling);
@@ -571,6 +581,7 @@ impl Game {
             marker_ui,
             marker_at: None,
             coop_ui,
+            coop_menu_ui,
             coop_at: None,
             coop_fonts: crate::ui::Fonts::new(),
         });
@@ -832,6 +843,14 @@ impl Game {
             pad.buttons |= self.menus.before_frame(m, tick);
             let (moved, clicked) = self.menus.overlay_input;
             pad.buttons |= self.diff.before_frame(&pad, self.menus.pos, moved, clicked);
+            // Co-op from the title: its screen takes the input while open.
+            if let Some(cm) = &mut self.coop_menu {
+                cm.set_enabled(self.controls.coop_title);
+                if cm.before_frame(&pad, self.menus.pos, moved, clicked, self.gamepads.seat2.is_some()) {
+                    pad.buttons = 0;
+                    pad.sticks = [0x80; 4];
+                }
+            }
             // Load Game's save list: while it is up the title waits and
             // gets no buttons.
             self.menus.browser_overlay = self.browser.active;
@@ -997,8 +1016,10 @@ impl Game {
             // where the game reads player 2. Joins (drop-in) when it
             // presses Start with the option on.
             if let Some(h) = &self.coop {
-                self.gamepads.coop_armed = self.controls.local_coop;
-                if !self.controls.local_coop {
+                // A co-op mode from the title arms the seat too.
+                let armed = self.controls.local_coop || self.coop_menu.as_ref().is_some_and(|c| c.session);
+                self.gamepads.coop_armed = armed;
+                if !armed {
                     self.gamepads.seat2 = None;
                 }
                 let seated = self.gamepads.seat2.is_some();
@@ -1485,6 +1506,12 @@ impl Game {
             gpu.diff_ui.upload(&gpu.rt.device, &gpu.rt.queue, &canvas, x, y);
         }
         self.diff_shown = self.diff.active;
+        if let Some(cm) = &mut self.coop_menu {
+            if let Some((canvas, x, y)) = cm.paint(w, h, gpu.settings.menu_rect(w, h)) {
+                gpu.coop_menu_ui.upload(&gpu.rt.device, &gpu.rt.queue, &canvas, x, y);
+            }
+            self.coop_menu_shown = cm.shown;
+        }
         if let Some((canvas, x, y)) = self.browser.paint(w, h, gpu.settings.menu_rect(w, h)) {
             gpu.browser_ui.upload(&gpu.rt.device, &gpu.rt.queue, &canvas, x, y);
         }
@@ -1719,6 +1746,7 @@ impl Game {
         };
         let ui_shown = self.ui_shown;
         let diff_shown = self.diff_shown;
+        let coop_menu_shown = self.coop_menu_shown;
         let browser_shown = self.browser_shown;
         let dbg = &self.debug;
         self.timing.time(Part::Show, || {
@@ -1783,6 +1811,10 @@ impl Game {
             if browser_shown {
                 let size = (gpu.config.width, gpu.config.height);
                 gpu.browser_ui.draw(&gpu.rt.queue, &mut enc, &view, size, 0.45);
+            }
+            if coop_menu_shown {
+                let size = (gpu.config.width, gpu.config.height);
+                gpu.coop_menu_ui.draw(&gpu.rt.queue, &mut enc, &view, size, 0.0);
             }
             match ui_shown {
                 UiShown::Panel(..) => {

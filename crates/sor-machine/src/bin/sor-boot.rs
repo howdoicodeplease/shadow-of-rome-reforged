@@ -272,6 +272,16 @@ fn main() {
         *over.lock().expect("enemies") = Some(sor_machine::enemies::Scale::percent(p));
         stats
     });
+    let coop_title = (std::env::var_os("SOR_COOP_TITLE_PROBE").is_some() || std::env::var_os("SOR_COOP_TITLE").is_some()).then(|| boot.machine().map(sor_machine::coop_title::install)).flatten();
+    if let Some(h) = &coop_title {
+        h.lock().expect("title").enabled = std::env::var_os("SOR_COOP_TITLE").is_some();
+    }
+    // SOR_COOP_MODE=waves: Survive Together.
+    let coop_mode = std::env::var("SOR_COOP_MODE").ok().and_then(|v| {
+        let h = sor_machine::coop_modes::install(boot.machine()?);
+        h.lock().expect("mode").mode = match v.as_str() { "versus" => sor_machine::coop_modes::Mode::Versus, "off" => sor_machine::coop_modes::Mode::Off, _ => sor_machine::coop_modes::Mode::Waves };
+        Some(h)
+    });
     // --coop N: N players (the extra ones made by the co-op hook).
     let coop = coop_players.map(|n| {
         let m = boot.machine().expect("machine");
@@ -524,6 +534,58 @@ fn main() {
                     println!("f{f} STATE area {:03x} door {} scene {} jump {:?} type/kind/mission/story/memo/fight {:?} chapter {} game_id {} pl {:?} {:?}", i.area, i.door, i.scene, &st[5..7], &st[7..14], i.chapter, st[15], &st[16..18], i.chapter_name);
                     story_state = st;
                 }
+            }
+        }
+        if let Some(h) = &coop_mode {
+            for l in h.lock().expect("mode").log.drain(..) {
+                println!("f{f} {l}");
+            }
+            // SOR_COOP_CLEAR=F (test): at frame F the enemy manager's die
+            // counts are set to its placed counts (as if all fell), to
+            // check what the arena does next.
+            if std::env::var("SOR_COOP_CLEAR").ok().and_then(|v| v.parse::<u64>().ok()) == Some(f) {
+                if let Some(m) = boot.machine() {
+                    for t in 0..6u32 {
+                        for i in 0..4u32 { let b = m.ram.rd(0x4e7ce0 + 0x274 + 4 * t + i); m.ram.wr(0x4e7ce0 + 0x28c + 4 * t + i, b); }
+                    }
+                    println!("f{f} COOP-CLEAR");
+                }
+            }
+            // SOR_COOP_HUNT=N (test): every N frames player 1 is put next
+            // to a standing gladiator, so mashed attacks clear the waves.
+            if let Some(n) = std::env::var("SOR_COOP_HUNT").ok().and_then(|v| v.parse::<u64>().ok()) {
+                if n > 0 && f % n == 0 {
+                    if let Some(m) = boot.machine() {
+                        let rd = |m: &mut sor_machine::Machine, a: u32| (0..4).fold(0u32, |v, i| v | (m.ram.rd(a + i) as u32) << (8 * i));
+                        let p1 = rd(m, sor_machine::coop::PLAYER_SLOTS);
+                        let target = sor_machine::enemies::works_in(m, sor_machine::enemies::NPC_LIST)
+                            .into_iter()
+                            .chain(sor_machine::enemies::works_in(m, sor_machine::enemies::EM_LIST))
+                            .find(|w| w.4 > 0 && w.2 & 8 == 0);
+                        if let (true, Some(t)) = (p1 != 0, target) {
+                            for base in [0x90u32, 0xa0, 0x390] {
+                                for i in 0..12u32 { let b = m.ram.rd(t.0 + 0x90 + i); m.ram.wr(p1 + base + i, b); }
+                                let x = f32::from_bits(rd(m, p1 + base)) + 50.0;
+                                for (i, b) in x.to_bits().to_le_bytes().into_iter().enumerate() { m.ram.wr(p1 + base + i as u32, b); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(h) = &coop_title {
+            let mut t = h.lock().expect("title");
+            for l in t.log.drain(..) {
+                println!("f{f} {l}");
+            }
+            if std::mem::take(&mut t.chosen) {
+                println!("f{f} COOP-TITLE chosen");
+            }
+            // SOR_COOP_PICK=F (test): at frame F the host picks a mode
+            // (New Game, as the co-op screen does).
+            if std::env::var("SOR_COOP_PICK").ok().and_then(|v| v.parse::<u64>().ok()) == Some(f) {
+                t.pick_new_game = true;
+                println!("f{f} COOP-TITLE pick new game");
             }
         }
         if let Some(h) = &coop {

@@ -214,6 +214,7 @@ enum Item {
     LockMode,
     LockMarker,
     Coop,
+    CoopTitle,
     CrouchMode,
     MouseCamera,
     Key(usize),
@@ -378,7 +379,7 @@ fn items(tab: usize) -> Vec<Item> {
         }
         2 => {
             let mut v = vec![Header("Character"), Character, Header("Camera"), CamUd, CamLr, AutoCamera, Header("Lock-on and crouch"), LockMode, AutoLock, LockMarker, CrouchMode];
-            v.extend([Header("Local co-op"), Coop]);
+            v.extend([Header("Local co-op"), Coop, CoopTitle]);
             v.extend(pad::ROWS.iter().map(|r| if r.kind == PadKind2::Header { Header(r.label) } else { PadRow(r.id) }));
             v.push(Header("Buttons"));
             v.extend((0..PS2_BUTTONS.len()).map(Pad));
@@ -1247,6 +1248,7 @@ impl SettingsMenu {
             }
             Item::OptionsScreen => c.original_options = !c.original_options,
             Item::Coop => c.local_coop = !c.local_coop,
+            Item::CoopTitle => c.coop_title = !c.coop_title,
             Item::MouseCamera => c.native_camera = !c.native_camera,
             Item::Confirm => c.circle_back = !c.circle_back,
             Item::Skip => c.skip_cutscenes = !c.skip_cutscenes,
@@ -2752,6 +2754,7 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::Character => "Controls for".into(),
         Item::OptionsScreen => "Game's Options screen".into(),
         Item::Coop => "Second player".into(),
+        Item::CoopTitle => "Co-op on the title menu".into(),
         Item::MouseCamera => "Mouse camera".into(),
         Item::Key(a) => crate::input::action_label(crate::input::live_character(), a).into(),
         Item::ResetKeys if crate::input::live_character() > 0 => "Same as Agrippa".into(),
@@ -2948,6 +2951,7 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         }
         Item::OptionsScreen => if c.original_options { "Original" } else { "These settings" }.into(),
         Item::Coop => if c.local_coop { "Press Start to join" } else { "Off" }.into(),
+        Item::CoopTitle => if c.coop_title { "On" } else { "Off" }.into(),
         Item::OrbitCamera => if c.orbit_camera { "Orbit" } else { "Original" }.into(),
         Item::MouseCamera => if c.native_camera { "Direct" } else { "Like a stick" }.into(),
         Item::Confirm => if c.circle_back { "New" } else { "Old (original)" }.into(),
@@ -3085,6 +3089,7 @@ fn help(item: Item, ctx: &Ctx) -> String {
             crate::input::COMBOS[ctx.controls.character()]
         ),
         Item::OptionsScreen => "Options in the title and pause menus: open these settings (their Game page) or the original Options screen.".into(),
+        Item::CoopTitle => "Adds a Co-op line under the title's own menu: Story Together, Survive Together (endless arena waves) and Fight Each Other. Off shows the original title.".into(),
         Item::Coop => "A second controller joins as player 2 when you press its Start (Options), right in the fight. Made for arena fights; story levels are experimental. Off plays exactly as the original.".into(),
         Item::OrbitCamera => "Orbit lets the mouse swing the camera freely around your fighter. Original keeps the game's own follow camera.".into(),
         Item::MouseCamera => "Direct turns the camera by how far the mouse moves, as in PC games. Like a stick drives the right stick.".into(),
