@@ -738,6 +738,10 @@ pub struct Renderer {
     out: Vec<gpu::Texture>,
     /// The ring grew to its limit with every texture still held (logged once).
     out_full_logged: bool,
+    /// Seamless area travel: while set, frames are still drawn (the GPU
+    /// state carries over) but no picture is handed out, so the last one
+    /// shown stays on screen.
+    pub hold_picture: bool,
     /// Wide screens: which frames have 3D, for the 2D shape fix.
     wide: wide::WideState,
     /// Reused copy textures (see `scratch`).
@@ -1190,6 +1194,7 @@ impl Renderer {
             fb_copy: None,
             out: Vec::new(),
             out_full_logged: false,
+            hold_picture: false,
             wide: wide::WideState::default(),
             stats_next: 0,
             display_next: ((0, 0), 0),
@@ -3563,6 +3568,10 @@ impl Renderer {
     }
 
     pub fn present(&mut self, regs: &PrivRegs, mem: &LocalMemory) -> Option<gpu::Texture> {
+        if self.hold_picture {
+            self.fb_copy = None;
+            return None;
+        }
         let t = std::time::Instant::now();
         self.gmark_now("before present");
         let swap = self.pc_present_begin(regs);

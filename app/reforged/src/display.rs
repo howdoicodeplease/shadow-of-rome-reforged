@@ -485,10 +485,20 @@ pub struct Display {
     /// the music to fade, plus the load), sound for them dropped. The game
     /// itself runs exactly as before. On by default.
     pub fast_transitions: bool,
+    /// Seamless area travel: when leaving an area the picture stays as it
+    /// is until the next area is ready (no wipe, no "Now Loading" screen,
+    /// no fade), the ticks in between run back to back with their sound
+    /// dropped. The game itself runs exactly as before. On by default; off
+    /// shows the original wipe (full width in widescreen).
+    pub seamless_travel: bool,
     /// Fast decompression: the game's resource decompressor runs at host
     /// speed (same result byte for byte); off runs the original routine
     /// instruction by instruction, as slow as before. On by default.
     pub fast_decompress: bool,
+    /// Skip the content warning and the Capcom logo at start (`skip_logos`).
+    pub skip_logos: bool,
+    /// Skip the opening movie before the title menu (`skip_intro`).
+    pub skip_intro: bool,
     /// How each of the game's full-screen effects is drawn, in
     /// `Effect::ALL` order (all off by default; was all on: the
     /// original look); switched live from the settings menu.
@@ -718,7 +728,10 @@ impl Display {
             sixty_hz: true,
             delta_time: true,
             fast_transitions: true,
+            seamless_travel: true,
             fast_decompress: true,
+            skip_logos: true,
+            skip_intro: false,
             effects: Default::default(),
             effect_strength: [1.0; Effect::ALL.len()],
             game_fx: [false; GAME_FX.len()],
@@ -1040,10 +1053,13 @@ impl Display {
                 "refresh" => self.sixty_hz = !v.trim_end_matches("hz").trim().eq("50"),
                 "delta_time" => self.delta_time = matches!(v.to_ascii_lowercase().as_str(), "on" | "true" | "1"),
                 "fast_transitions" => self.fast_transitions = !matches!(v.to_ascii_lowercase().as_str(), "off" | "false" | "0"),
+                "seamless_travel" => self.seamless_travel = !matches!(v.to_ascii_lowercase().as_str(), "off" | "false" | "0"),
                 "fast_decompress" => self.fast_decompress = !matches!(v.to_ascii_lowercase().as_str(), "off" | "false" | "0"),
                 // `renderer = pc` was the 3D renderer row's key for a while
                 // (now `renderer_3d`); that file's own startup line follows.
                 "renderer" if v.trim().eq_ignore_ascii_case("pc") => self.pc_frame = true,
+                "skip_logos" => self.skip_logos = !matches!(v.to_ascii_lowercase().as_str(), "off" | "false" | "0"),
+                "skip_intro" => self.skip_intro = matches!(v.to_ascii_lowercase().as_str(), "on" | "true" | "1"),
                 "renderer" => match crate::startup::Renderer::parse(v) {
                     Some(r) => self.startup.renderer = r,
                     None => eprintln!("display.ini: unknown renderer {v}"),
@@ -1347,8 +1363,13 @@ impl Display {
              delta_time = {}\n\
              # fast area transitions: on skips the black screen between areas (the PS2 waited ~2 s for the music to fade); off = original\n\
              fast_transitions = {}\n\
+             # seamless travel: on keeps the picture between areas (no wipe, no Now Loading, no fade); off = original wipe\n\
+             seamless_travel = {}\n\
              # fast decompression: on unpacks game data at PC speed (same data, ~10x quicker loads); off = original speed\n\
              fast_decompress = {}\n\
+             # at start: skip the content warning and Capcom logo (on/off), skip the opening movie (on/off)\n\
+             skip_logos = {}\n\
+             skip_intro = {}\n\
              # what draws the game: native (the new PC renderer) or ps2 (the PS2 graphics translation)\n\
              renderer = {}\n\
              # the native renderer's systems: all, or a list such as model:native,stage:native\n\
@@ -1438,7 +1459,10 @@ impl Display {
             if self.sixty_hz { 60 } else { 50 },
             if self.delta_time { "on" } else { "off" },
             if self.fast_transitions { "on" } else { "off" },
+            if self.seamless_travel { "on" } else { "off" },
             if self.fast_decompress { "on" } else { "off" },
+            if self.skip_logos { "on" } else { "off" },
+            if self.skip_intro { "on" } else { "off" },
             self.startup.renderer.name(),
             if self.startup.native_systems.trim().is_empty() { "all" } else { self.startup.native_systems.trim() },
             self.startup.api.name(),
@@ -1755,7 +1779,10 @@ mod tests {
             sixty_hz: true,
             delta_time: false,
             fast_transitions: true,
+            seamless_travel: true,
             fast_decompress: true,
+            skip_logos: true,
+            skip_intro: false,
             effects: Default::default(),
             effect_strength: [1.0; Effect::ALL.len()],
             game_fx: [false; GAME_FX.len()],

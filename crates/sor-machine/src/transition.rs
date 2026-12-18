@@ -44,3 +44,36 @@ pub fn covered(m: &Machine) -> bool {
     // fade covers the screen (movies play above a full fade).
     ram[GAME_RNO] == 1 && matches!(ram[GAME_RNO + 1], 0 | 2 | 3)
 }
+
+/// Where an area change stands, for seamless travel (see [`travel`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Travel {
+    /// The game task is leaving an area (`task_move_clear`, step 1,2):
+    /// the wipe and the "Now Loading" screen follow.
+    pub leaving: bool,
+    /// Playing an area (step 1,1).
+    pub in_area: bool,
+    /// The fade fully covers the screen.
+    pub covered: bool,
+    /// The fade is fading out or covers the screen.
+    pub darkening: bool,
+    /// A fade is running (fading in or out).
+    pub fading: bool,
+    /// A movie has shown a frame lately.
+    pub movie: bool,
+}
+
+/// The game's area-change state, read only.
+pub fn travel(m: &Machine) -> Travel {
+    let ram = &m.ram.main;
+    let attr = u32::from_le_bytes([ram[FADE_ATTR], ram[FADE_ATTR + 1], ram[FADE_ATTR + 2], ram[FADE_ATTR + 3]]);
+    let (r0, r1) = (ram[GAME_RNO], ram[GAME_RNO + 1]);
+    Travel {
+        leaving: r0 == 1 && r1 == 2,
+        in_area: r0 == 1 && r1 == 1,
+        covered: attr & 7 == 7,
+        darkening: attr & 4 != 0,
+        fading: attr & 1 != 0,
+        movie: m.movie_quiet < MOVIE_QUIET,
+    }
+}

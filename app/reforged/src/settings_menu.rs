@@ -238,8 +238,13 @@ enum Item {
     Delta,
     /// Fast area transitions (`Display::fast_transitions`).
     FastTransitions,
+    /// Seamless area travel (`Display::seamless_travel`).
+    SeamlessTravel,
     /// Fast decompression (`Display::fast_decompress`).
     FastDecompress,
+    /// Skip the warning and logo / the opening movie at start.
+    SkipLogos,
+    SkipIntro,
     /// What draws the game, the graphics API and the debug tools, from the
     /// next start (`Display::startup`, see `crate::startup`).
     GfxRenderer,
@@ -420,8 +425,11 @@ fn items(tab: usize) -> Vec<Item> {
             Language,
             Hz,
             Delta,
+            SeamlessTravel,
             FastTransitions,
             FastDecompress,
+            SkipLogos,
+            SkipIntro,
             Header("Renderer"),
             GfxRenderer,
             GfxApi,
@@ -1126,7 +1134,16 @@ impl SettingsMenu {
                 self.say("Debug tools change from the next start (F2 opens them).");
             }
             Item::FastTransitions => d.fast_transitions = !d.fast_transitions,
+            Item::SeamlessTravel => d.seamless_travel = !d.seamless_travel,
             Item::FastDecompress => d.fast_decompress = !d.fast_decompress,
+            Item::SkipLogos => {
+                d.skip_logos = !d.skip_logos;
+                self.say("Used from the next start.");
+            }
+            Item::SkipIntro => {
+                d.skip_intro = !d.skip_intro;
+                self.say("Used from the next start.");
+            }
             Item::Delta => {
                 d.delta_time = !d.delta_time;
                 if !d.delta_time {
@@ -2643,7 +2660,10 @@ fn save(item: Item, ctx: &mut Ctx) {
         | Item::Hz
         | Item::Delta
         | Item::FastTransitions
+        | Item::SeamlessTravel
         | Item::FastDecompress
+        | Item::SkipLogos
+        | Item::SkipIntro
         | Item::GfxRenderer
         | Item::GfxApi
         | Item::DebugTools
@@ -2785,7 +2805,10 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::Hz => "Game speed (PAL/NTSC)".into(),
         Item::Delta => "Delta time".into(),
         Item::FastTransitions => "Fast area transitions".into(),
+        Item::SeamlessTravel => "Seamless area travel".into(),
         Item::FastDecompress => "Fast loading (decompression)".into(),
+        Item::SkipLogos => "Skip warning and logo".into(),
+        Item::SkipIntro => "Skip opening movie".into(),
         Item::GfxRenderer => "Renderer".into(),
         Item::GfxApi => "Graphics API".into(),
         Item::DebugTools => "Debug tools".into(),
@@ -3006,7 +3029,10 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         Item::GfxPreset => crate::gfx_preset::label(d).into(),
         Item::Delta => on_off(d.delta_time),
         Item::FastTransitions => on_off(d.fast_transitions),
+        Item::SeamlessTravel => on_off(d.seamless_travel),
         Item::FastDecompress => on_off(d.fast_decompress),
+        Item::SkipLogos => on_off(d.skip_logos),
+        Item::SkipIntro => on_off(d.skip_intro),
         Item::GfxRenderer => d.startup.renderer.label().into(),
         Item::GfxApi => d.startup.api.label().into(),
         Item::DebugTools => on_off(d.startup.debug_tools),
@@ -3133,7 +3159,10 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::Language => "The game's text and speech language, from the next start.".into(),
         Item::Hz => "The game's own speed, not your screen's refresh rate: 60 Hz is the smooth mode, 50 Hz the original European speed. From the next start. Frames shown a second follow Frame rate cap, VSync and In-between frames.".into(),
         Item::Delta => "Below 60 fps the game keeps its real speed: it runs every 60 Hz step it owes, so gravity, timers, AI and the camera all behave exactly as at 60. Off: the game slows down instead, as on the PS2. Above 60 fps, see In-between frames.".into(),
+        Item::SkipLogos => "At start, goes past the content warning and the Capcom logo. Off shows them as the PS2 did. From the next start.".into(),
+        Item::SkipIntro => "At start, goes straight to the title menu without the opening movie (it still plays on the title screen when you leave it alone). From the next start.".into(),
         Item::FastDecompress => "Unpacks the game's data at PC speed instead of running the PS2 routine step by step: the same data, loads about ten times quicker. Off loads at the original speed.".into(),
+        Item::SeamlessTravel => "Going from one area to the next keeps the picture on screen until the new area is ready: no wipe, no black Now Loading screen, no fade. The game runs exactly the same steps, just without showing or waiting for them. Off shows the original wipe and loading screen (Fast area transitions still shortens the wait).".into(),
         Item::FastTransitions => "Skips the black screen between areas: the PS2 kept it up about two seconds while the music faded out. The game runs exactly the same ticks, just without waiting. Off keeps the original pause.".into(),
         Item::GfxRenderer => "Native: the new PC renderer draws characters, levels, effects, HUD and movies. PS2 path: everything through the PS2 graphics translation. From the next start.".into(),
         Item::GfxApi => "Automatic lets the system choose. Vulkan and DirectX 12 share one device with the native renderer's own backends. From the next start.".into(),

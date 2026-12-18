@@ -270,6 +270,8 @@ struct Game {
     pacer: crate::pacer::Pacer,
     /// When to ask for in-between frames (`display.ini` `inbetween_frames`).
     inbetween: crate::inbetween::Inbetween,
+    /// Seamless area travel in progress (see `seamless_travel`).
+    travel: Travel,
     /// One-key bug reports (the ` key; see `bugreport`).
     bugs: crate::bugreport::BugReports,
 }
@@ -302,6 +304,8 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         if !args.hz_set {
             pb.sixty_hz = display.sixty_hz;
         }
+        pb.skip_logos = display.skip_logos;
+        pb.skip_intro = display.skip_intro;
     }
     let disc = crate::launcher::open_disc(&args.iso)?;
     // Mods: the mods folder next to the game (created on first run).
@@ -444,6 +448,7 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         look_delta: LookDelta::default(),
         pacer: Default::default(),
         inbetween: Default::default(),
+        travel: Default::default(),
         sound_out: sound.clone(),
         _audio: crate::audio::start(sound),
     };
@@ -1215,6 +1220,7 @@ impl Game {
                 // VR redraws the kept tick for each eye, so ticks are kept
                 // with VR on even without in-between frames.
                 let keep = self.display.inbetween || self.vr.is_some();
+                let hold = self.travel.active;
                 let queue = gpu.rt.pending_counter();
                 // When this game frame was handed over: the next one comes
                 // about a game frame later (in-between frames must be done
@@ -1226,6 +1232,7 @@ impl Game {
                             t.lock().unwrap_or_else(|e| e.into_inner()).begin()
                         };
                         let slot = timer.as_ref().and_then(lock);
+                        r.hold_picture = hold;
                         if keep {
                             r.before_frame(&fr.commands);
                         }
@@ -1682,6 +1689,38 @@ impl Game {
         }
     }
 
+    /// Seamless area travel (`display.ini` `seamless_travel`, on by
+    /// default): from the moment the game leaves an area until the next
+    /// one has faded in, the last picture stays on screen while the ticks
+    /// in between (the wipe, "Now Loading", the fade in) run back to back
+    /// with their sound dropped. The game itself is unchanged: every tick
+    /// runs in order with the same input; only what is shown and the wait
+    /// differ. A movie, or any other screen fading in (a briefing, the
+    /// results), ends it, and so does a long stay (`TRAVEL_MAX` ticks).
+    fn seamless_travel(&mut self, start: Instant) {
+        const BUDGET: std::time::Duration = std::time::Duration::from_millis(8);
+        let mut n = 0;
+        while n < 600 && start.elapsed() < BUDGET {
+            let Some(t) = self.boot.machine().map(|m| sor_machine::transition::travel(m)) else { break };
+            if !self.travel.step(self.display.seamless_travel, t) {
+                break;
+            }
+            let behind = self.gpu.as_ref().is_some_and(|g| g.rt.pending() > 2);
+            if behind || self.boot.state != RunState::Running {
+                break;
+            }
+            self.sound_out.set_discard(true);
+            self.tick();
+            self.travel.ticks += 1;
+            n += 1;
+        }
+        self.sound_out.set_discard(false);
+        if n > 0 {
+            // The clock owes nothing for ticks run early.
+            self.last = Instant::now();
+        }
+    }
+
     fn redraw(&mut self) {
         let now = Instant::now();
         self.pacer.drawn(self.display.fps_cap, now);
@@ -1718,7 +1757,10 @@ impl Game {
                     break;
                 }
             }
-            if ran > 0 && self.display.fast_transitions {
+            if ran > 0 && (self.display.seamless_travel || self.travel.active) {
+                self.seamless_travel(now);
+            }
+            if ran > 0 && !self.travel.active && self.display.fast_transitions {
                 self.fast_transition(now);
             }
             self.settings.idle_pad(self.gamepads.menu_pad());
@@ -2308,5 +2350,111 @@ impl Game {
             2 if waited >= 10.0 => el.exit(),
             _ => {}
         }
+    }
+}
+
+/// Seamless area travel state (see `Game::seamless_travel`).
+#[derive(Default, Clone, Copy)]
+struct Travel {
+    /// Holding the last picture while the area change runs.
+    active: bool,
+    /// The fade has fully covered the screen since it began.
+    seen_cover: bool,
+    /// Ticks run since it began.
+    ticks: u32,
+}
+
+/// Longest seamless travel, in ticks, before the picture is shown anyway.
+const TRAVEL_MAX: u32 = 900;
+
+impl Travel {
+    /// Whether to run the next tick hidden, given the game's area-change
+    /// state now; starts and ends `active`.
+    fn step(&mut self, on: bool, t: sor_machine::transition::Travel) -> bool {
+        if !self.active {
+            if !(on && t.leaving && !t.movie) {
+                return false;
+            }
+            *self = Travel { active: true, ..Default::default() };
+        }
+        self.seen_cover |= t.covered;
+        // Revealing again: the next area's own fade in runs on (hidden),
+        // anything else is shown (or back in an area with no fade at all:
+        // a snapshot was loaded).
+        let revealed = (self.seen_cover || t.in_area) && !t.darkening && !(t.in_area && t.fading);
+        if t.movie || revealed || self.ticks >= TRAVEL_MAX {
+            self.active = false;
+            return false;
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod travel_tests {
+    use super::*;
+    use sor_machine::transition::Travel as T;
+
+    fn t(r0: u8, r1: u8, attr: u32) -> T {
+        T {
+            leaving: r0 == 1 && r1 == 2,
+            in_area: r0 == 1 && r1 == 1,
+            covered: attr & 7 == 7,
+            darkening: attr & 4 != 0,
+            fading: attr & 1 != 0,
+            movie: false,
+        }
+    }
+
+    /// The tutorial cell's warp to the arena, tick by tick (game step,
+    /// fade attr) as read with sor-boot --peek.
+    #[test]
+    fn hides_the_whole_area_change() {
+        let mut timeline = vec![(1, 1, 0); 2];
+        timeline.extend([(1, 2, 0)]);
+        timeline.extend([(1, 2, 13); 10]);
+        timeline.extend([(1, 2, 15); 117]);
+        timeline.extend([(1, 3, 15), (2, 0, 15), (0, 0, 15)]);
+        timeline.extend([(1, 0, 15); 5]);
+        timeline.extend([(1, 1, 9); 30]);
+        timeline.extend([(1, 1, 11), (1, 1, 0), (1, 1, 0)]);
+        let mut tr = Travel::default();
+        let hidden: Vec<bool> = timeline
+            .iter()
+            .map(|&(a, b, c)| {
+                let h = tr.step(true, t(a, b, c));
+                if h {
+                    tr.ticks += 1;
+                }
+                h
+            })
+            .collect();
+        // Shown up to the step that leaves, hidden from it through the fade
+        // in, shown again once the new area is fully in.
+        let first = hidden.iter().position(|&h| h).unwrap();
+        let last = hidden.iter().rposition(|&h| h).unwrap();
+        assert_eq!(first, 2);
+        assert_eq!(timeline[last], (1, 1, 11));
+        assert!(hidden[first..=last].iter().all(|&h| h));
+        assert!(!tr.active);
+        // Off: never hidden.
+        let mut tr = Travel::default();
+        assert!(timeline.iter().all(|&(a, b, c)| !tr.step(false, t(a, b, c))));
+    }
+
+    #[test]
+    fn a_loaded_snapshot_ends_it() {
+        let mut tr = Travel::default();
+        assert!(tr.step(true, t(1, 2, 0)));
+        assert!(!tr.step(true, t(1, 1, 0)));
+    }
+
+    #[test]
+    fn another_screen_fading_in_is_shown() {
+        let mut tr = Travel::default();
+        assert!(tr.step(true, t(1, 2, 13)));
+        assert!(tr.step(true, t(1, 2, 15)));
+        // A briefing or result screen (not an area) fading in.
+        assert!(!tr.step(true, t(3, 0, 9)));
     }
 }

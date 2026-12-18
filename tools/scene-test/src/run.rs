@@ -280,6 +280,17 @@ fn run_inner(scene: &Scene, d: Box<dyn Disc + Send>, disc: &DiscArgs, out: &Path
         None => Settings::default(),
     };
     settings.smooth_textures = scene.smooth;
+    // SOR_SCENE_WIDE=16:9 (or any W:H): wide screen, as the game sets it.
+    let wide = std::env::var("SOR_SCENE_WIDE").ok().and_then(|v| {
+        let (a, b) = v.split_once(':')?;
+        Some(a.trim().parse::<f32>().ok()? / b.trim().parse::<f32>().ok()?)
+    });
+    if let Some(a) = wide {
+        settings.widescreen = true;
+        settings.aspect = a;
+        fe.vif1.widescreen = true;
+        fe.vif1.squeeze = sor_vu1::squeeze_for(a);
+    }
     // SOR_SCENE_TIMING=1: per-frame render timing (60-frame averages) on
     // stderr; =sync also waits for the GPU after each frame.
     let timing = std::env::var("SOR_SCENE_TIMING").ok();

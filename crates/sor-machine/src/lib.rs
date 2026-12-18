@@ -1909,6 +1909,20 @@ impl Ctx {
                     return r;
                 }
             }
+            // The opening movie skipped (logo shown): where the logo ends
+            // and moves on to the movie, it goes to the title menu.
+            if addr == pcboot::CAP_LOGO && pc.skip_intro && !pc.skip_logos {
+                let this = int.first().copied().unwrap_or(0) as u32;
+                if let Some(f) = registry().get(&addr).copied() {
+                    let r = f(self, int, float);
+                    if self.read_u8(this.wrapping_add(1)) == pcboot::TITLE_STEP_MOVIE {
+                        self.write_u8(this.wrapping_add(1), pcboot::TITLE_STEP_MAIN);
+                        self.write_u8(this.wrapping_add(2), 0);
+                        self.write_u8(this.wrapping_add(3), 0);
+                    }
+                    return r;
+                }
+            }
             if let Some(v) = pcboot::hook(self, pc, has_saves, addr, int) {
                 return (v, Ps2F32::ZERO);
             }

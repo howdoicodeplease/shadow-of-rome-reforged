@@ -611,10 +611,52 @@ impl WideState {
             (r[0] < -2.0 || r[2] > w + 2.0)
                 && (rw > 0.6 * w || r[2].min(w) - r[0].max(0.0) < 0.5 * rw)
         };
+        // Screen wipes: a draw of plain (untextured) shapes that together
+        // reach from the top of the screen to the bottom and hang past one
+        // of its sides, such as the game's area change wipe (a ragged black
+        // edge sweeping across, made of many thin bands, and the solid part
+        // behind it). Like fades they are meant to cover the screen, so they
+        // stay as drawn and stretch with the picture to its full width, and
+        // they join nothing.
+        let mut by_draw: HashMap<usize, (f32, f32, bool)> = HashMap::new();
+        for (i, _, r) in &pieces {
+            let e = by_draw.entry(*i).or_insert((f32::MAX, f32::MIN, false));
+            e.0 = e.0.min(r[1]);
+            e.1 = e.1.max(r[3]);
+            e.2 |= r[0] < -2.0 || r[2] > w + 2.0;
+        }
+        // Top to bottom of the draw's own scissor (the 2D is often drawn to
+        // a half-height field buffer, 0..224).
+        let wipes: HashSet<usize> = by_draw
+            .into_iter()
+            .filter(|(i, t)| {
+                let Command::Draw(d) = &cmds[*i] else {
+                    return false;
+                };
+                let sc = d.state.scissor;
+                let (y0, y1) = (sc.y0() as f32, sc.y1() as f32 + 1.0);
+                let h = y1 - y0;
+                tex(*i) == u64::MAX
+                    && t.2
+                    && h >= 100.0
+                    && t.0 <= y0 + 0.05 * h
+                    && t.1 >= y1 - 0.05 * h
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if trace() && !wipes.is_empty() {
+            eprintln!("wide: wipe draws {wipes:?}");
+        }
         for x in 0..n {
             let (dx, r) = (pieces[x].0, pieces[x].2);
+            if wipes.contains(&dx) {
+                continue;
+            }
             for y in x + 1..n {
                 let (dy, s) = (pieces[y].0, pieces[y].2);
+                if wipes.contains(&dy) {
+                    continue;
+                }
                 if off(r) != off(s) {
                     continue;
                 }
@@ -667,8 +709,10 @@ impl WideState {
             }
         }
         for x in 0..n {
-            let s = span[&dsu.find(x)];
+            let g0 = dsu.find(x);
+            let s = span[&g0];
             let m = match lay.group(s[0], s[1]) {
+                _ if wipes.contains(&pieces[x].0) => ident,
                 Some(_) if centred => lay.centre(),
                 g => g.unwrap_or(ident),
             };
@@ -865,6 +909,52 @@ mod tests {
             );
         }
         assert!(w.flat);
+    }
+
+    /// An untextured quad (two triangles) as a GIF-path draw.
+    fn quad(x0: f32, y0: f32, x1: f32, y1: f32, path: u8) -> Command {
+        let v = |x: f32, y: f32| sor_gs::draw::Vertex { x, y, rgba: [0, 0, 0, 0x80], q: 1.0, ..Default::default() };
+        Command::Draw(Draw {
+            state: sor_gs::draw::DrawState { frame: sor_gs::regs::Frame(8 << 16), scissor: sor_gs::regs::Scissor(511 << 16 | 447 << 48), ..Default::default() },
+            vertices: vec![v(x0, y0), v(x1, y0), v(x0, y1), v(x1, y0), v(x1, y1), v(x0, y1)],
+            kind: DrawKind::Triangles,
+            texture: None,
+            palette: None,
+            path,
+        })
+    }
+
+    #[test]
+    fn screen_wipe_stays_full_screen() {
+        let l = Layout::new(512, 16.0 / 9.0, f32::INFINITY);
+        let mut cmds = vec![quad(100.0, 100.0, 300.0, 300.0, 1)];
+        // The area-change wipe (fade_trans01): one draw of thin black bands
+        // from a ragged edge to past the right of the screen, top to
+        // bottom, and a solid quad from past the left up to the edge.
+        let mut strips = quad(0.0, 0.0, 0.0, 0.0, 3);
+        if let Command::Draw(d) = &mut strips {
+            d.vertices.clear();
+            for i in 0..128 {
+                let y = i as f32 * 3.5;
+                let x = 300.0 + 20.0 * (i as f32 * 0.2).sin();
+                if let Command::Draw(q) = quad(x, y, 572.0, y + 3.5, 3) {
+                    d.vertices.extend(q.vertices);
+                }
+            }
+        }
+        cmds.push(strips);
+        cmds.push(quad(-60.0, 0.0, 300.0, 448.0, 3));
+        // A HUD box at the left edge.
+        cmds.push(quad(10.0, 20.0, 100.0, 40.0, 3));
+        let boxed = cmds.len() - 1;
+        cmds.push(Command::VSync { field: 0 });
+        let mut w = WideState::default();
+        let plan = w.plan(&cmds, l, &|_| false);
+        // The wipe is left as drawn (stretched with the picture)...
+        let kept = |i: usize| plan.get(&i).is_none_or(|v| v.iter().all(|m| m.is_ident()));
+        assert!((1..boxed).all(kept), "wipe was reshaped");
+        // ...while the HUD still keeps its shape.
+        assert!(plan.contains_key(&boxed));
     }
 
     #[test]

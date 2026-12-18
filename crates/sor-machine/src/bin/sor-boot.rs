@@ -168,6 +168,8 @@ fn main() {
             "--hash-log" => hash_log = it.next().map(Into::into),
             "--lenient" => opts.lenient = true,
             "--pc-boot" => opts.pc_boot = Some(Default::default()),
+            "--skip-logos" => opts.pc_boot.get_or_insert_with(Default::default).skip_logos = true,
+            "--skip-intro" => opts.pc_boot.get_or_insert_with(Default::default).skip_intro = true,
             "--save-dir" => opts.save_dir = it.next().map(Into::into),
             "--trace" => opts.trace_first_calls = true,
             "--difficulty" => {

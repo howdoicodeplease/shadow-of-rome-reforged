@@ -101,6 +101,8 @@ fn main() {
             "--every" => every = it.next().and_then(|v| v.parse().ok()).expect("every"),
             "--lenient" => opts.lenient = true,
             "--pc-boot" => opts.pc_boot = Some(Default::default()),
+            "--skip-logos" => opts.pc_boot.get_or_insert_with(Default::default).skip_logos = true,
+            "--skip-intro" => opts.pc_boot.get_or_insert_with(Default::default).skip_intro = true,
             "--save-dir" => opts.save_dir = it.next().map(Into::into),
             "--press" => {
                 let v = it.next().expect("FRAME:HEX");
