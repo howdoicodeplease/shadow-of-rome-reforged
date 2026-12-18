@@ -100,10 +100,15 @@ struct Gpu {
     picture_tx: Sender<(Option<gpu::Texture>, bool, Instant)>,
     /// In-between pictures from the render thread, tagged with the count
     /// of game pictures they were drawn after (stale ones are dropped).
-    replays: Receiver<(u64, std::time::Duration, Option<gpu::Texture>, Instant)>,
-    replay_tx: Sender<(u64, std::time::Duration, Option<gpu::Texture>, Instant)>,
-    /// In-between pictures drawn ahead, each held until its moment.
-    held: Vec<(Instant, gpu::Texture)>,
+    replays: Receiver<(u64, std::time::Duration, Option<gpu::Texture>, Instant, f32)>,
+    replay_tx: Sender<(u64, std::time::Duration, Option<gpu::Texture>, Instant, f32)>,
+    /// In-between pictures drawn ahead, each held until its moment, with
+    /// the moment of the game it shows (game pictures so far + alpha).
+    held: Vec<(Instant, f64, gpu::Texture)>,
+    /// The game frame shown (as in `held`): nothing older is shown after it.
+    shown_key: f64,
+    /// Free frame timing in effect (`inbetween::Inbetween::want_free`).
+    free_now: bool,
     blit: Blit,
     /// The performance overlay and frame-time graph (F7).
     perf: crate::perf_overlay::PerfOverlay,
@@ -779,6 +784,8 @@ impl Game {
             replays,
             replay_tx,
             held: Vec::new(),
+            shown_key: 0.0,
+            free_now: false,
             blit,
             perf,
             gpu_timer,
@@ -2163,10 +2170,13 @@ impl Game {
                     // The travel menu keeps the area's picture up.
                     continue;
                 }
+                self.inbetween.real(Instant::now(), replayable, submitted, self.display.fps_cap);
+                // The game shows the frame before: this picture is alpha 0
+                // of the newest frame's in-betweens.
                 self.picture = p;
                 // In-betweens of the frame before that are still held: too late.
                 gpu.held.clear();
-                self.inbetween.real(Instant::now(), replayable, submitted, self.display.fps_cap);
+                gpu.shown_key = self.inbetween.gen() as f64;
                 self.timing.shown();
             }
         }
@@ -2176,20 +2186,25 @@ impl Game {
     /// the render thread is idle (see `crate::inbetween`).
     fn inbetween_frames(&mut self, now: Instant) {
         let Some(gpu) = self.gpu.as_mut() else { return };
-        while let Ok((gen, took, p, at)) = gpu.replays.try_recv() {
+        while let Ok((gen, took, p, at, alpha)) = gpu.replays.try_recv() {
             if self.inbetween.done(gen, took, now) && !self.travel_hold {
                 if let Some(p) = p {
-                    gpu.held.push((at, p));
+                    gpu.held.push((at, gen as f64 + f64::from(alpha), p));
                 }
             }
         }
         // The newest held picture whose moment has come (a slightly early
-        // one too: the present itself takes a little while).
+        // one too: the present itself takes a little while), never one
+        // older than the one shown.
         let due = now + std::time::Duration::from_micros(500);
-        if let Some(i) = gpu.held.iter().rposition(|(at, _)| *at <= due) {
-            let (_, p) = gpu.held.drain(..=i).last().expect("found");
+        let shown_key = gpu.shown_key;
+        gpu.held.retain(|(_, k, _)| *k > shown_key);
+        gpu.held.sort_by(|a, b| a.1.total_cmp(&b.1));
+        if let Some(i) = gpu.held.iter().rposition(|(at, _, _)| *at <= due) {
+            let (_, k, p) = gpu.held.drain(..=i).last().expect("found");
             if !self.travel_hold {
                 self.picture = Some(p);
+                gpu.shown_key = k;
                 self.timing.shown();
             }
         }
@@ -2203,12 +2218,20 @@ impl Game {
         if !on {
             gpu.held.clear();
         }
+        gpu.free_now = on && self.display.free_frames;
+        self.inbetween.set_free(gpu.free_now);
         let tx = gpu.replay_tx.clone();
-        if let Some(crate::inbetween::Want::Replay(gen, alpha, at)) = self.inbetween.want(on, gpu.rt.pending() == 0, now) {
+        let idle = gpu.rt.pending() == 0;
+        let want = if gpu.free_now {
+            self.inbetween.want_free(on, idle, now, self.display.fps_cap)
+        } else {
+            self.inbetween.want(on, idle, now)
+        };
+        if let Some(crate::inbetween::Want::Replay(gen, alpha, at)) = want {
             gpu.rt.run(move |r| {
                 let t = Instant::now();
                 let p = r.replay(alpha);
-                let _ = tx.send((gen, t.elapsed(), p, at));
+                let _ = tx.send((gen, t.elapsed(), p, at, alpha));
             });
         }
     }

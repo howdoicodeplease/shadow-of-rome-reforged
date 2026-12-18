@@ -337,6 +337,12 @@ pub struct Display {
     /// Draw frames between the game's 60 a second, the native characters
     /// and level moved to the time shown (`inbetween_frames`).
     pub inbetween: bool,
+    /// When in-between frames are drawn (`frame_timing`): true `free`
+    /// (every frame shown is drawn for its own moment, one after another as
+    /// fast as the PC allows, about one game frame behind the game), false
+    /// `fit` (the game's frame shown at once, in-betweens only where they
+    /// fit before the next one, as before Dec 18 2026).
+    pub free_frames: bool,
     /// How each game tick's 3D is drawn (`renderer`): true `pc` (into a
     /// screen picture of its own; frames between ticks redraw only the 3D),
     /// false `original` (the PS2 path's buffers, as before).
@@ -768,6 +774,7 @@ impl Display {
             fps_cap: 0,
             vsync: VSync::Off,
             inbetween: true,
+            free_frames: true,
             pc_frame: true,
             ray_tracing: 0,
             rt_full: false,
@@ -919,6 +926,7 @@ impl Display {
                     },
                 },
                 "inbetween_frames" => self.inbetween = matches!(v.trim().to_ascii_lowercase().as_str(), "on" | "true" | "1" | "yes"),
+                "frame_timing" => self.free_frames = !v.trim().eq_ignore_ascii_case("fit"),
                 "renderer_3d" => self.pc_frame = !v.trim().eq_ignore_ascii_case("original"),
                 "draw_distance" => {
                     let v = v.trim().to_ascii_lowercase();
@@ -1444,6 +1452,9 @@ impl Display {
              # in-between frames: on draws frames between the game's 60 a second (characters,\n\
              # level and camera moved to the moment shown; the game itself stays at 60), or off\n\
              inbetween_frames = {}\n\
+             # when in-between frames are drawn: free (every frame drawn for its own moment, as fast\n\
+             # as the PC allows, about one game frame behind) or fit (only where they fit, as before)\n\
+             frame_timing = {}\n\
              # how the 3D is drawn: pc (a screen picture of its own; in-between frames only redraw\n\
              # the 3D, much cheaper) or original (the PS2 path's buffers, as before)\n\
              renderer_3d = {}\n\
@@ -1655,6 +1666,7 @@ impl Display {
             self.fps_cap,
             self.vsync.name(),
             if self.inbetween { "on" } else { "off" },
+            if self.free_frames { "free" } else { "fit" },
             if self.pc_frame { "pc" } else { "original" },
             sor_render::RT_LEVELS[self.ray_tracing.min(4) as usize],
             sor_render::RT_STYLES[self.rt_full as usize],
@@ -2042,6 +2054,7 @@ ambient_occlusion = ray-traced
             fps_cap: 0,
             vsync: VSync::Off,
             inbetween: true,
+            free_frames: true,
             pc_frame: true,
             ray_tracing: 0,
             rt_full: false,
@@ -2144,6 +2157,9 @@ ambient_occlusion = ray-traced
         assert_eq!(d.fps_cap, 0);
         d.parse("inbetween_frames = off\n");
         assert!(!d.inbetween);
+        assert!(d.free_frames);
+        d.parse("frame_timing = fit\n");
+        assert!(!d.free_frames);
         d.parse("language = german\nrefresh = 50\n");
         assert_eq!(d.language, Language::German);
         assert!(!d.sixty_hz);

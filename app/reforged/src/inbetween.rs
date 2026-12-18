@@ -9,6 +9,16 @@
 //! no delay, and every in-between picture is one more frame on screen:
 //! 60 game frames plus however many in-betweens fit.
 //!
+//! Free timing (`Display::free_frames`, the default since Dec 18 2026):
+//! like a PC game, frames are not fitted between the game's. The game
+//! frame is still shown at once; after it, every frame is drawn for its
+//! own moment (`now` + what a frame takes), one after another as fast as
+//! the render thread and the GPU allow, and shown as it comes back.
+//! Nothing waits for "room" and nothing is dropped because it would not
+//! fit before the next game frame: a slow frame only makes the next game
+//! frame a little later (it waits for at most one in-between). See
+//! `want_free`.
+//!
 //! (Before Dec 17 2026 the game frame was held back and replaced by an
 //! in-between picture, so the frame rate could never pass 60 when only one
 //! fitted, which it never did with ray tracing at 4K.)
@@ -54,6 +64,10 @@ pub struct Inbetween {
     /// GPU time of a game frame and of an in-between frame (ms, smoothed;
     /// `sor_render::gpu_frame_ms`).
     gpu: [Option<f32>; 2],
+    /// Free timing (`want_free`) on.
+    free: bool,
+    /// Free timing: when the newest request was made.
+    last_ask: Option<Instant>,
     /// Counts since start, for bug reports (`line`).
     pub stats: Stats,
 }
@@ -141,6 +155,72 @@ impl Inbetween {
         }
     }
 
+    /// Free timing on or off (`want_free`; off: `want`).
+    pub fn set_free(&mut self, on: bool) {
+        self.free = on;
+    }
+
+    /// The game pictures come in so far: a request's `gen`.
+    pub fn gen(&self) -> u64 {
+        self.gen
+    }
+
+    /// Free timing: the moment the newest game picture (alpha 0) is shown:
+    /// when it was handed over plus how long game pictures take.
+    fn anchor(&self) -> Option<Instant> {
+        Some(self.submitted? + self.latency.unwrap_or(TICK))
+    }
+
+    /// Free timing: what to ask for next. As soon as the render thread is
+    /// idle, the next frame, drawn for the moment it will be done
+    /// (`now` + a replay's cost) and shown as it comes back; only the GPU
+    /// (game frames and in-betweens must not take more GPU time than the
+    /// game's 60 a second leave, or the GPU falls further behind every
+    /// frame) and the frame rate cap space them out.
+    pub fn want_free(&mut self, show: bool, idle: bool, now: Instant, fps_cap: u32) -> Option<Want> {
+        if !show || !self.replayable || self.asked_at.is_some() || !idle {
+            return None;
+        }
+        let anchor = self.anchor()?;
+        let cost = self.cost.unwrap_or(Duration::from_millis(4));
+        if let Some(last) = self.last_ask {
+            if now < last + self.free_interval(fps_cap) {
+                return None;
+            }
+        }
+        let at = now + cost;
+        let alpha = at.saturating_duration_since(anchor).as_secs_f32() / TICK.as_secs_f32();
+        // Within half a replay of the next game frame's moment its own
+        // picture comes instead.
+        if at < anchor || alpha >= 1.0 - 0.5 * cost.as_secs_f32() / TICK.as_secs_f32() {
+            return None;
+        }
+        self.asked_at = Some(now);
+        self.last_ask = Some(now);
+        self.stats.asked += 1;
+        Some(Want::Replay(self.gen, alpha.clamp(0.0, 1.0), at))
+    }
+
+    /// Free timing: least time between two requests. The GPU has a game
+    /// frame (`gpu[0]` ms) every TICK; in-betweens (`gpu[1]` ms each) get
+    /// what is left of it.
+    fn free_interval(&self, fps_cap: u32) -> Duration {
+        let t = TICK.as_secs_f32() * 1000.0;
+        let by_gpu = match self.gpu {
+            [Some(g), Some(b)] if b > 0.0 => {
+                let left = t - GPU_MARGIN_MS - g;
+                if left <= 0.0 {
+                    TICK
+                } else {
+                    Duration::from_secs_f32((b * t / left).min(t) / 1000.0)
+                }
+            }
+            _ => Duration::ZERO,
+        };
+        let by_cap = if fps_cap == 0 { Duration::ZERO } else { Duration::from_secs_f64(1.0 / f64::from(fps_cap)) };
+        by_gpu.max(by_cap)
+    }
+
     /// The GPU time of a game frame and of an in-between frame (ms), when
     /// measured: the number per game frame is also limited by the GPU.
     pub fn set_gpu(&mut self, ms: [Option<f32>; 2]) {
@@ -170,6 +250,15 @@ impl Inbetween {
     /// `took`: how long the replay ran on the render thread.
     pub fn done(&mut self, gen: u64, took: Duration, _now: Instant) -> bool {
         self.cost = Some(ema(self.cost, took.min(TICK * 2)));
+        if self.free {
+            // Shown in order of the moment drawn, whichever game frame it
+            // belongs to (the caller drops one older than what is shown).
+            if gen == self.gen {
+                self.asked_at = None;
+            }
+            self.stats.shown += 1;
+            return true;
+        }
         if gen != self.gen {
             self.stats.stale += 1;
             return false;
@@ -185,7 +274,8 @@ impl Inbetween {
         let s = self.stats;
         let ms = |d: Option<Duration>| d.map_or("n/a".into(), |c| format!("{:.1} ms", c.as_secs_f32() * 1000.0));
         format!(
-            "in-between frames: game frames {} (replayable {}), {} per game frame now, asked {}, shown {}, late {}, skipped {} (render thread busy {}, still drawing {}, too late {}), cost {}, game frame drawn in {}",
+            "in-between frames ({}): game frames {} (replayable {}), {} per game frame now, asked {}, shown {}, late {}, skipped {} (render thread busy {}, still drawing {}, too late {}), cost {}, game frame drawn in {}",
+            if self.free { "free timing" } else { "fit timing" },
             s.real,
             s.replayable,
             self.plan,
@@ -272,6 +362,80 @@ mod tests {
             }
         }
         (last, b)
+    }
+
+    /// Free timing: game frames handed over every TICK (or once a running
+    /// replay is done), the render thread busy `lat` with each, replays
+    /// taking `cost`. Returns (moment shown, game frame + alpha) of every
+    /// picture.
+    fn run_free(frames: u32, lat: Duration, cost: Duration, gpu: [Option<f32>; 2]) -> Vec<(Instant, f64)> {
+        let mut b = Inbetween::default();
+        b.set_free(true);
+        b.set_gpu(gpu);
+        let t0 = Instant::now();
+        let mut shown = Vec::new();
+        let mut now = t0;
+        let mut busy_until = t0;
+        let mut next_tick = 0u32;
+        let end = t0 + TICK * frames;
+        while now < end {
+            if now >= t0 + TICK * next_tick && now >= busy_until {
+                // The game frame waits for a running replay.
+                let sub = now;
+                busy_until = now + lat;
+                now = busy_until;
+                b.real(now, true, sub, 0);
+                shown.push((now, b.gen() as f64));
+                next_tick += 1;
+                continue;
+            }
+            match b.want_free(true, now >= busy_until, now, 0) {
+                Some(Want::Replay(g, a, _)) => {
+                    now += cost;
+                    busy_until = now;
+                    assert!(b.done(g, cost, now));
+                    shown.push((now, g as f64 + f64::from(a)));
+                }
+                None => now += Duration::from_micros(100),
+            }
+        }
+        shown
+    }
+
+    #[test]
+    fn free_timing_draws_as_many_as_the_render_thread_allows() {
+        // 3 ms game frame, 2 ms replay: about (16.7 - 3) / 2 = 6 more a
+        // game frame, in order, each nearer its moment than a game frame.
+        let shown = run_free(120, ms(3), ms(2), [None, None]);
+        let last: Vec<_> = shown.iter().filter(|(_, k)| *k >= 60.0 && *k < 110.0).collect();
+        let per = last.len() as f64 / 50.0;
+        assert!(per >= 5.0, "{per} frames per game frame");
+        for w in shown.windows(2) {
+            assert!(w[1].1 >= w[0].1, "went back: {w:?}");
+        }
+    }
+
+    #[test]
+    fn free_timing_never_waits_for_a_fit() {
+        // 12 ms game frame, 7 ms replay: the fit way draws none; free
+        // timing still draws some (the game frame waits for them).
+        let shown = run_free(120, ms(12), ms(7), [None, None]);
+        let replays = shown.iter().filter(|(_, k)| k.fract() != 0.0).count();
+        assert!(replays > 30, "{replays}");
+    }
+
+    #[test]
+    fn free_timing_leaves_the_gpu_its_game_frames() {
+        let mut b = Inbetween::default();
+        b.set_gpu([Some(8.0), Some(4.0)]);
+        // 16.67 - 0.4 - 8 = 8.27 ms left a game frame: one 4 ms replay
+        // every ~8 ms.
+        let i = b.free_interval(0).as_secs_f32() * 1000.0;
+        assert!((7.5..8.5).contains(&i), "{i}");
+        b.set_gpu([Some(17.0), Some(4.0)]);
+        assert_eq!(b.free_interval(0), TICK);
+        b.set_gpu([None, None]);
+        assert_eq!(b.free_interval(240), Duration::from_secs_f64(1.0 / 240.0));
     }
 
     #[test]

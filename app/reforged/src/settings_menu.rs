@@ -236,6 +236,8 @@ enum Item {
     CloudShadows,
     /// In-between frames on / off (`Display::inbetween`).
     Inbetween,
+    /// In-between frames drawn free or fitted (`Display::free_frames`).
+    FrameTiming,
     /// DLSS frame generation off / 2x / 3x / 4x (`Display::frame_gen`).
     FrameGen,
     /// 3D drawn the PC way or the original way (`Display::pc_frame`).
@@ -371,7 +373,7 @@ fn items(tab: usize) -> Vec<Item> {
     use Item::*;
     match tab {
         0 => {
-            let mut v = vec![Header("Screen"), Mode, Resolution, Aspect, HudArea, Shape2d, Fov, Cutscenes, Menus, TitleScreen, Text, HudRenderer, TextureSource, Fps, FpsGraph, FpsCap, VSync, Inbetween, Renderer3d, Meshlets, Header("Ray tracing"), RayTracing, RayTracingStyle, PathTracing, RayReconstruction, Parallax, Materials, EyeGloss, Sweat, SkinBlood, StrandHair, HdModels, OctavianusLook, Header("Anti-aliasing"), AntiAliasing, Upscaling, Sharpening, Header("Light and colour"), ToneMapping, AutoExposure, Fog, VolumetricLight, CloudShadows, Hdr, HdrBrightness, Header("World"), DrawDistance, Shadows, ShadowOverlap, Bodies, BloodPools, Footprints, Dust, WetSurfaces];
+            let mut v = vec![Header("Screen"), Mode, Resolution, Aspect, HudArea, Shape2d, Fov, Cutscenes, Menus, TitleScreen, Text, HudRenderer, TextureSource, Fps, FpsGraph, FpsCap, VSync, Inbetween, FrameTiming, Renderer3d, Meshlets, Header("Ray tracing"), RayTracing, RayTracingStyle, PathTracing, RayReconstruction, Parallax, Materials, EyeGloss, Sweat, SkinBlood, StrandHair, HdModels, OctavianusLook, Header("Anti-aliasing"), AntiAliasing, Upscaling, Sharpening, Header("Light and colour"), ToneMapping, AutoExposure, Fog, VolumetricLight, CloudShadows, Hdr, HdrBrightness, Header("World"), DrawDistance, Shadows, ShadowOverlap, Bodies, BloodPools, Footprints, Dust, WetSurfaces];
             // Upscaled texture set, first in World (its own line, so other rows' edits merge).
             if let Some(i) = v.iter().position(|x| matches!(x, DrawDistance)) {
                 v.insert(i, Textures);
@@ -988,6 +990,7 @@ impl SettingsMenu {
                 };
             }
             Item::Inbetween => d.inbetween = !d.inbetween,
+            Item::FrameTiming => d.free_frames = !d.free_frames,
             Item::Renderer3d => {
                 d.pc_frame = !d.pc_frame;
                 fx.hud = true;
@@ -2790,6 +2793,7 @@ fn save(item: Item, ctx: &mut Ctx) {
         | Item::FpsCap
         | Item::VSync
         | Item::Inbetween
+        | Item::FrameTiming
         | Item::Renderer3d
         | Item::Meshlets
         | Item::RayTracing
@@ -2924,6 +2928,7 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::FpsCap => "Frame rate cap".into(),
         Item::VSync => "VSync".into(),
         Item::Inbetween => "In-between frames".into(),
+        Item::FrameTiming => "Frame timing".into(),
         Item::Renderer3d => "3D renderer".into(),
         Item::Meshlets => "Meshlets".into(),
         Item::RayTracing => "Ray tracing".into(),
@@ -3111,6 +3116,7 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         Item::FpsCap => if d.fps_cap == 0 { "No cap".into() } else { format!("{} fps", d.fps_cap) },
         Item::VSync => d.vsync.label().into(),
         Item::Inbetween => on_off(d.inbetween),
+        Item::FrameTiming => if d.free_frames { "Free" } else { "Fit" }.into(),
         Item::Renderer3d => if d.pc_frame { "PC" } else { "Original" }.into(),
         Item::Meshlets => if d.meshlets { "On" } else { "Off" }.into(),
         Item::RayTracing => ["Off", "Shadows", "Medium", "High", "Ultra"][d.ray_tracing.min(4) as usize].into(),
@@ -3403,6 +3409,7 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::RayTracingStyle => "Faithful keeps the game's own lighting look: only characters cast shadows and nothing gets darker than the original. Full lets levels and props cast shadows too, removes that floor and doubles the bounce light: more real, less like the original, and it can get dark indoors. Only matters with Ray tracing on.".into(),
         Item::RayTracing => "Ray-traced lighting on characters and levels, drawn over the game's own light. Shadows: characters cast real shadows. Medium adds ambient occlusion. High adds bounce light, reflections and PBR highlights. Ultra traces at full resolution. Needs a GPU with ray tracing; the game itself is unchanged.".into(),
         Item::Meshlets => "On splits big level pieces into small clusters of 64 triangles and lets the GPU skip the ones that are off screen, so less is drawn. Off draws every piece whole. The picture is the same either way. Vulkan only; Direct3D 12 always draws whole pieces.".into(),
+        Item::FrameTiming => "Free: like other PC games, every frame shown is drawn for its own moment, one after another as fast as your PC allows, and none waits for room between the game's frames. The picture is about one game frame (17 ms) behind the game. Fit: the game's frame is shown at once and in-between frames are only added where they fit before the next one (the old way).".into(),
         Item::Renderer3d => "PC draws each game frame's 3D into a picture of its own, the size of your screen, so in-between frames only redraw the 3D (much cheaper, so more of them fit). Original draws into the PS2's frame buffers as before. Both look the same; scenes the PC way cannot draw yet fall back to Original by themselves.".into(),
         Item::Inbetween => "Adds frames between the game's 60 a second, on top of the game's own: characters, level and camera are moved to the moment shown, the HUD stays as the game drew it. The frame rate goes above 60 as far as your GPU allows (Frame rate cap limits it). The game itself always runs at 60, exactly as before.".into(),
         Item::VSync => "Off shows each frame at once (lowest delay, may tear). On waits for the screen. Fast never tears and never waits: the newest frame is shown at each refresh.".into(),
