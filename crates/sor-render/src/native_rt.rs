@@ -153,18 +153,21 @@ impl Drop for GameRt {
 
 /// The Vulkan context ray tracing runs on, when the device can trace.
 fn rt_context(device: &gpu::Device) -> Option<std::sync::Arc<rhi_vk::Context>> {
+    if no_rays() {
+        return None;
+    }
     any_context(device).filter(|c| c.info.ray_query)
 }
 
+/// `SOR_RT_DEVICE=0`: act as a GPU without ray tracing.
+fn no_rays() -> bool {
+    std::env::var("SOR_RT_DEVICE").is_ok_and(|v| v == "0")
+}
+
 /// The Vulkan context, traced or not: the screen-space reflections and
-/// ambient occlusion run on any (`SOR_RT_DEVICE=0` turns rays off, so
-/// they go screen-space).
+/// ambient occlusion run on any.
 fn any_context(device: &gpu::Device) -> Option<std::sync::Arc<rhi_vk::Context>> {
-    let ctx = device.raw_vk()?.clone();
-    if std::env::var("SOR_RT_DEVICE").is_ok_and(|v| v == "0") && ctx.info.ray_query {
-        return None;
-    }
-    Some(ctx)
+    device.raw_vk().cloned()
 }
 
 /// This frame's collected items and where they were drawn.
@@ -288,6 +291,9 @@ impl Renderer {
         rt.set_full(full);
         rt.set_quality(quality(level));
         rt.set_path_tracing(pt);
+        if no_rays() {
+            rt.disable_rays();
+        }
         rt.set_effects(effects.0, effects.1);
         if !rt.can_trace() && (level > 0 || pt) {
             static ONCE: std::sync::Once = std::sync::Once::new();

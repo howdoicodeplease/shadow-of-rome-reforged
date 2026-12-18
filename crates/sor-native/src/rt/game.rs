@@ -1114,6 +1114,16 @@ impl GameRt {
         self.can_trace
     }
 
+    /// Never cast rays, as on a GPU without ray tracing (`SOR_RT_DEVICE=0`):
+    /// shadows, bounce light and path tracing stay off, reflections and
+    /// ambient occlusion go screen-space.
+    pub fn disable_rays(&mut self) {
+        if self.can_trace {
+            self.can_trace = false;
+            self.effects_changed();
+        }
+    }
+
     /// Whether the hybrid tracer casts rays (else it steps through the
     /// depth buffer, `rt_screen.wgsl`).
     pub fn uses_rays(&self) -> bool {
