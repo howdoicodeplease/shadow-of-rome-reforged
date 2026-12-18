@@ -39,7 +39,7 @@ rem copied next to the exes. Nothing is linked: they load at run time.
 set "SLBIN=%~dp0streamline-sdk\bin\x64"
 if exist "%SLBIN%\sl.interposer.dll" set "FEAT=%FEAT% --features dlssg"
 if exist "%SLBIN%\sl.interposer.dll" echo Streamline SDK found: building with DLSS frame generation.
-if exist "%SLBIN%\sl.interposer.dll" for %%D in (sl.interposer.dll sl.common.dll sl.dlss_g.dll sl.reflex.dll sl.pcl.dll nvngx_dlssg.dll) do if exist "%SLBIN%\%%D" copy /y "%SLBIN%\%%D" "%~dp0%%D" >nul
+if exist "%SLBIN%\sl.interposer.dll" for %%D in (sl.interposer.dll sl.common.dll sl.dlss_g.dll sl.reflex.dll sl.pcl.dll nvngx_dlssg.dll NvLowLatencyVk.dll) do if exist "%SLBIN%\%%D" copy /y "%SLBIN%\%%D" "%~dp0%%D" >nul
 
 if /i "%WHAT%"=="debug" goto debug
 echo Building the game (first build can take several minutes)...
