@@ -437,7 +437,11 @@ impl Renderer {
         let Some(l) = self.pc.layout else { return false };
         let key = PC_KEY + slot;
         let same = match (self.targets.get(&key), self.targets.get(&l.scene)) {
-            (Some(a), Some(b)) => a.width == b.width && a.height == b.height && a.tex.size() == b.tex.size(),
+            // Same width and scale; the picture may be shorter (screen
+            // height, `pc_ensure`): the copy reads only the lines on screen.
+            (Some(a), Some(b)) => {
+                a.width == b.width && a.tex.width() == b.tex.width() && u64::from(a.tex.height()) * u64::from(b.height) == u64::from(b.tex.height()) * u64::from(a.height)
+            }
             _ => false,
         };
         if !same {
