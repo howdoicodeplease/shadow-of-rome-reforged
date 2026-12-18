@@ -1,43 +1,77 @@
-//! Graphics presets (F1 > Display > Graphics preset): one row that sets
-//! every picture setting at once, from Original (the PS2 picture) to
-//! Ultra. Changing any of the rows it sets makes it Custom. The preset is
-//! not stored: it is worked out from the settings each time.
+//! Graphics presets (F1 > Display > Graphics preset). Two rows:
 //!
-//! Only picture settings are touched: window, resolution, aspect, frame
-//! cap, HDR, the HUD and game rules stay as they are.
+//! - **Style**: Original (the PS2 picture: every enhancement off) or Full
+//!   Remake (every enhancement on: remastered textures, the PC renderer and
+//!   HUD, ray tracing, materials, detailed models, crowd, cloth, foliage,
+//!   the PC title screen, HD movies...).
+//! - **Quality** (Full Remake only): Low, Medium, High, Very High: how much
+//!   of the costly work (ray tracing, path tracing, fog, draw distance,
+//!   parallax) the remake does.
+//!
+//! Changing any row the presets set makes them Custom. The preset is not
+//! stored: it is worked out from the settings each time. Window,
+//! resolution, aspect, frame cap, vsync, HDR, game rules and the
+//! accessibility extras stay as they are. Original leaves the switches
+//! that do not change the picture (PC renderer, HUD renderer, texture
+//! store) and the 16:9 screens as they are.
 
 use crate::display::{Display, FxPreset};
 use sor_render::{AntiAliasing, UpscaleQuality};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Level {
+pub enum Style {
     Original,
+    Remake,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Quality {
     Low,
     Medium,
     High,
-    Ultra,
+    VeryHigh,
 }
 
-impl Level {
-    pub const ALL: [Level; 5] = [Level::Original, Level::Low, Level::Medium, Level::High, Level::Ultra];
+impl Quality {
+    pub const ALL: [Quality; 4] = [Quality::Low, Quality::Medium, Quality::High, Quality::VeryHigh];
 
     pub fn name(self) -> &'static str {
         match self {
-            Level::Original => "Original",
-            Level::Low => "Low",
-            Level::Medium => "Medium",
-            Level::High => "High",
-            Level::Ultra => "Ultra",
+            Quality::Low => "Low",
+            Quality::Medium => "Medium",
+            Quality::High => "High",
+            Quality::VeryHigh => "Very High",
         }
     }
 }
 
-/// The settings a preset owns, as one comparable value.
+/// A whole preset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Level {
+    Original,
+    Remake(Quality),
+}
+
+impl Level {
+    pub const ALL: [Level; 5] = [
+        Level::Original,
+        Level::Remake(Quality::Low),
+        Level::Remake(Quality::Medium),
+        Level::Remake(Quality::High),
+        Level::Remake(Quality::VeryHigh),
+    ];
+}
+
+/// The picture settings a preset owns, as one comparable value.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Sig {
     rt: u8,
     rt_full: bool,
     pt: bool,
+    rr: bool,
+    dyn_lights: u8,
+    flicker: bool,
+    embers: bool,
     aa: AntiAliasing,
     up: UpscaleQuality,
     parallax: u8,
@@ -48,8 +82,11 @@ struct Sig {
     lens: (u8, u8, u8),
     bodies: u32,
     cloth: bool,
+    crowd: bool,
+    foliage: bool,
     dist: u32,
     shadows: u8,
+    shadow_merge: bool,
     textures: u8,
     sky: u8,
     blood: u32,
@@ -62,11 +99,38 @@ struct Sig {
     fx: FxPreset,
 }
 
+/// Switches only Full Remake sets (on); Original leaves them alone, as they
+/// do not change the original picture or keep the screens 16:9.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct RemakeOnly {
+    pc_frame: bool,
+    hud_native: bool,
+    tex_store: bool,
+    title_modern: bool,
+    crisp_text: bool,
+    wide_pictures: bool,
+    hd_movies: bool,
+}
+
+const REMAKE_ONLY: RemakeOnly = RemakeOnly {
+    pc_frame: true,
+    hud_native: true,
+    tex_store: true,
+    title_modern: true,
+    crisp_text: true,
+    wide_pictures: true,
+    hd_movies: true,
+};
+
 fn sig(d: &Display) -> Sig {
     Sig {
         rt: d.ray_tracing,
         rt_full: d.rt_full,
         pt: d.path_tracing,
+        rr: d.ray_reconstruction,
+        dyn_lights: d.dyn_lights,
+        flicker: d.fire_flicker,
+        embers: d.fire_embers,
         aa: d.anti_aliasing,
         up: d.upscaling,
         parallax: d.parallax,
@@ -77,8 +141,11 @@ fn sig(d: &Display) -> Sig {
         lens: (d.lens_glare, d.chromatic, d.vignette),
         bodies: d.bodies,
         cloth: d.cloth,
+        crowd: d.crowd,
+        foliage: d.foliage,
         dist: d.draw_distance,
         shadows: d.shadows,
+        shadow_merge: d.shadow_merge,
         textures: d.textures,
         sky: d.sky,
         blood: d.blood_pools,
@@ -92,11 +159,27 @@ fn sig(d: &Display) -> Sig {
     }
 }
 
+fn remake_only(d: &Display) -> RemakeOnly {
+    RemakeOnly {
+        pc_frame: d.pc_frame,
+        hud_native: d.hud_native,
+        tex_store: d.tex_store,
+        title_modern: d.title_modern,
+        crisp_text: d.crisp_text,
+        wide_pictures: d.wide_pictures,
+        hd_movies: d.hd_movies,
+    }
+}
+
 fn values(l: Level) -> Sig {
     let orig = Sig {
         rt: 0,
         rt_full: false,
         pt: false,
+        rr: true,
+        dyn_lights: 0,
+        flicker: false,
+        embers: false,
         aa: AntiAliasing::Off,
         up: UpscaleQuality::Native,
         parallax: 0,
@@ -107,8 +190,11 @@ fn values(l: Level) -> Sig {
         lens: (0, 0, 0),
         bodies: 0,
         cloth: false,
+        crowd: false,
+        foliage: false,
         dist: 100,
         shadows: 0,
+        shadow_merge: false,
         textures: 0,
         sky: 0,
         blood: sor_machine::blood_limit::ORIGINAL,
@@ -120,48 +206,62 @@ fn values(l: Level) -> Sig {
         inbetween: false,
         fx: FxPreset::Original,
     };
-    let low = Sig { aa: AntiAliasing::Taa, up: UpscaleQuality::Native, textures: 1, dist: 150, shadows: 1, inbetween: true, ..orig };
-    let medium = Sig {
-        parallax: 1,
+    // Everything the remake always has, whatever the quality.
+    let remake = Sig {
+        flicker: true,
+        embers: true,
+        aa: AntiAliasing::Taa,
         tone: 1,
         auto_ev: true,
+        lens: (1, 0, 1),
         bodies: 8,
         cloth: true,
-        dist: 200,
+        crowd: true,
+        foliage: true,
+        shadows: 1,
+        shadow_merge: true,
         textures: 2,
+        sky: 1,
         blood: 256,
         materials: true,
-        world: (true, true, 0, 0, false),
-        ..low
-    };
-    let high = Sig {
-        rt: 1,
-        parallax: 2,
-        fog: 1,
-        sky: 1,
-        shadows: 2,
         hd_models: true,
         eyes: true,
-        dist: 300,
-        lens: (1, 0, 1),
-        world: (true, true, 0, 1, true),
+        sweat: 1,
+        world: (true, true, 0, 0, true),
+        inbetween: true,
         fx: FxPreset::Modern,
-        ..medium
+        parallax: 1,
+        dist: 150,
+        ..orig
     };
-    let ultra = Sig { rt: 3, rt_full: true, parallax: 3, dist: 400, blood: 512, bodies: 16, world: (true, true, 0, 2, true), ..high };
+    let medium = Sig { rt: 1, dyn_lights: 1, parallax: 2, fog: 1, dist: 200, shadows: 2, world: (true, true, 0, 1, true), ..remake };
+    let high = Sig { rt: 3, rt_full: true, parallax: 3, dist: 300, bodies: 16, blood: 512, world: (true, true, 0, 2, true), ..medium };
+    // Under path tracing fires and fixtures become path-traced lights
+    // through the same dynamic-lights setting.
+    let very_high = Sig { rt: 4, pt: true, fog: 2, dist: 400, ..high };
     match l {
         Level::Original => orig,
-        Level::Low => low,
-        Level::Medium => medium,
-        Level::High => high,
-        Level::Ultra => ultra,
+        Level::Remake(Quality::Low) => remake,
+        Level::Remake(Quality::Medium) => medium,
+        Level::Remake(Quality::High) => high,
+        Level::Remake(Quality::VeryHigh) => very_high,
     }
 }
 
 /// The preset the settings match (None: Custom).
 pub fn current(d: &Display) -> Option<Level> {
     let s = sig(d);
-    Level::ALL.into_iter().find(|&l| values(l) == s)
+    Level::ALL.into_iter().find(|&l| {
+        values(l) == s && (l == Level::Original || remake_only(d) == REMAKE_ONLY)
+    })
+}
+
+/// The style the settings match (None: Custom).
+pub fn style(d: &Display) -> Option<Style> {
+    current(d).map(|l| match l {
+        Level::Original => Style::Original,
+        Level::Remake(_) => Style::Remake,
+    })
 }
 
 /// Sets every setting the preset owns.
@@ -170,6 +270,10 @@ pub fn apply(d: &mut Display, l: Level) {
     d.ray_tracing = s.rt;
     d.rt_full = s.rt_full;
     d.path_tracing = s.pt;
+    d.ray_reconstruction = s.rr;
+    d.dyn_lights = s.dyn_lights;
+    d.fire_flicker = s.flicker;
+    d.fire_embers = s.embers;
     d.anti_aliasing = s.aa;
     d.upscaling = s.up;
     d.parallax = s.parallax;
@@ -180,8 +284,11 @@ pub fn apply(d: &mut Display, l: Level) {
     (d.lens_glare, d.chromatic, d.vignette) = s.lens;
     d.bodies = s.bodies;
     d.cloth = s.cloth;
+    d.crowd = s.crowd;
+    d.foliage = s.foliage;
     d.draw_distance = s.dist;
     d.shadows = s.shadows;
+    d.shadow_merge = s.shadow_merge;
     d.textures = s.textures;
     d.sky = s.sky;
     d.blood_pools = s.blood;
@@ -192,25 +299,73 @@ pub fn apply(d: &mut Display, l: Level) {
     (d.world.footprints, d.world.dust, d.world.wet, d.world.volume, d.world.cloud_shadows) = s.world;
     d.inbetween = s.inbetween;
     (d.effects, d.game_fx) = s.fx.values();
+    if matches!(l, Level::Remake(_)) {
+        let r = REMAKE_ONLY;
+        d.pc_frame = r.pc_frame;
+        d.hud_native = r.hud_native;
+        d.tex_store = r.tex_store;
+        d.title_modern = r.title_modern;
+        d.crisp_text = r.crisp_text;
+        d.wide_pictures = r.wide_pictures;
+        d.hd_movies = r.hd_movies;
+    }
     sor_machine::native::bodies::set_cap(d.bodies);
     sor_machine::native::cloth::set_enabled(d.cloth);
+    sor_machine::native::crowd::set_enabled(d.crowd);
+    sor_machine::native::lights::set_enabled(d.fire_lights_read());
+    sor_gs::store::set_enabled(d.tex_store);
+    sor_render::set_foliage(d.foliage);
     d.apply_world();
 }
 
-/// What the row shows.
-pub fn label(d: &Display) -> &'static str {
-    current(d).map_or("Custom", Level::name)
+/// What the Style row shows.
+pub fn style_label(d: &Display) -> &'static str {
+    match style(d) {
+        Some(Style::Original) => "Original",
+        Some(Style::Remake) => "Full Remake",
+        None => "Custom",
+    }
 }
 
-/// The next preset in `dir` from the current one (Custom: from the ends).
-pub fn step(d: &mut Display, dir: i32) {
-    let all = Level::ALL;
-    let i = match current(d) {
-        Some(l) => (all.iter().position(|&x| x == l).unwrap_or(0) as i32 + if dir == 0 { 1 } else { dir }).rem_euclid(all.len() as i32) as usize,
-        None if dir < 0 => all.len() - 1,
-        None => 0,
+/// What the Quality row shows.
+pub fn quality_label(d: &Display) -> &'static str {
+    match current(d) {
+        Some(Level::Remake(q)) => q.name(),
+        Some(Level::Original) => "-",
+        None => "Custom",
+    }
+}
+
+/// The whole preset in words (benchmark lines, notes).
+pub fn label(d: &Display) -> String {
+    match current(d) {
+        Some(Level::Original) => "Original".into(),
+        Some(Level::Remake(q)) => format!("Full Remake, {}", q.name()),
+        None => "Custom".into(),
+    }
+}
+
+/// Steps the Style row: Original <-> Full Remake (High the first time).
+pub fn step_style(d: &mut Display, _dir: i32) {
+    let to = match current(d) {
+        Some(Level::Original) => Level::Remake(Quality::High),
+        Some(Level::Remake(_)) => Level::Original,
+        None => Level::Remake(Quality::High),
     };
-    apply(d, all[i]);
+    apply(d, to);
+}
+
+/// Steps the Quality row (from Original or Custom: Full Remake at High).
+pub fn step_quality(d: &mut Display, dir: i32) {
+    let all = Quality::ALL;
+    let q = match current(d) {
+        Some(Level::Remake(q)) => {
+            let i = all.iter().position(|&x| x == q).unwrap_or(0) as i32 + if dir == 0 { 1 } else { dir };
+            all[i.rem_euclid(all.len() as i32) as usize]
+        }
+        _ => Quality::High,
+    };
+    apply(d, Level::Remake(q));
 }
 
 #[cfg(test)]
@@ -225,9 +380,28 @@ mod tests {
         for l in Level::ALL {
             apply(&mut d, l);
             assert_eq!(sig(&d), values(l), "{l:?}");
+            assert_eq!(current(&d), Some(l), "{l:?}");
         }
         d.parallax = 1;
-        d.ray_tracing = 4;
+        d.ray_tracing = 2;
         assert_eq!(current(&d), None);
+    }
+
+    #[test]
+    fn original_keeps_screen_switches_and_remake_needs_them() {
+        let dir = std::env::temp_dir().join(format!("sor-gfx-preset-b-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut d = Display::load(&dir);
+        apply(&mut d, Level::Remake(Quality::Low));
+        apply(&mut d, Level::Original);
+        assert!(d.wide_pictures && d.pc_frame, "Original leaves 16:9 pictures and the PC renderer on");
+        assert_eq!(current(&d), Some(Level::Original));
+        apply(&mut d, Level::Remake(Quality::Medium));
+        d.title_modern = false;
+        assert_eq!(current(&d), None);
+        step_quality(&mut d, 1);
+        assert_eq!(current(&d), Some(Level::Remake(Quality::High)));
+        step_style(&mut d, 1);
+        assert_eq!(current(&d), Some(Level::Original));
     }
 }

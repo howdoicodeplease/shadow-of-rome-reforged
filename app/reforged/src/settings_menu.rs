@@ -127,8 +127,10 @@ enum Item {
     FpsCap,
     /// VSync off / on / fast (`Display::vsync`).
     VSync,
-    /// Every picture setting at once (`crate::gfx_preset`).
+    /// Graphics style, Original / Full Remake (`crate::gfx_preset`).
     GfxPreset,
+    /// Full Remake quality, Low..Very High (`crate::gfx_preset`).
+    GfxQuality,
     /// Ray tracing preset (`Display::ray_tracing`).
     RayTracing,
     /// Ray tracing style (`Display::rt_full`).
@@ -335,7 +337,7 @@ fn items(tab: usize) -> Vec<Item> {
             }
             // Graphics preset: its own section before ray tracing.
             if let Some(i) = v.iter().position(|x| matches!(x, Header("Ray tracing"))) {
-                v.splice(i..i, [Header("Graphics preset"), GfxPreset]);
+                v.splice(i..i, [Header("Graphics preset"), GfxPreset, GfxQuality]);
             }
             // Physical sky, after the fog row.
             if let Some(i) = v.iter().position(|x| matches!(x, Fog)) {
@@ -1290,10 +1292,17 @@ impl SettingsMenu {
             Item::MouseCamera => c.native_camera = !c.native_camera,
             Item::Confirm => c.circle_back = !c.circle_back,
             Item::Skip => c.skip_cutscenes = !c.skip_cutscenes,
-            Item::GfxPreset => {
-                crate::gfx_preset::step(d, dir);
+            Item::GfxPreset | Item::GfxQuality => {
+                if item == Item::GfxPreset {
+                    crate::gfx_preset::step_style(d, dir);
+                } else {
+                    crate::gfx_preset::step_quality(d, dir);
+                }
                 fx.rt = true;
                 fx.effects = true;
+                fx.hud = true;
+                fx.crisp = true;
+                fx.widescreen = true;
                 self.say(format!("Graphics: {}", crate::gfx_preset::label(d)));
             }
             Item::FxPreset => {
@@ -2688,6 +2697,7 @@ fn save(item: Item, ctx: &mut Ctx) {
         | Item::GameFx(_)
         | Item::FxPreset
         | Item::GfxPreset
+        | Item::GfxQuality
         | Item::Strength(_) => {
             ctx.display.save()
         }
@@ -2835,7 +2845,8 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::Effect(i) => effect_text(Effect::ALL[i]).0.into(),
         Item::GameFx(i) => crate::display::GAME_FX[i].label.into(),
         Item::FxPreset => "Preset".into(),
-        Item::GfxPreset => "Graphics preset".into(),
+        Item::GfxPreset => "Graphics style".into(),
+        Item::GfxQuality => "Remake quality".into(),
         Item::Strength(_) => "Strength".into(),
         Item::PadRow(id) => pad::row(id).label.into(),
         Item::ExRow(id) => crate::modern::row(id).label.into(),
@@ -3049,7 +3060,8 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         Item::Hz => if d.sixty_hz { "60 Hz (NTSC)" } else { "50 Hz (PAL)" }.into(),
         Item::GameFx(i) => on_off(d.game_fx[i]),
         Item::FxPreset => d.preset().label().into(),
-        Item::GfxPreset => crate::gfx_preset::label(d).into(),
+        Item::GfxPreset => crate::gfx_preset::style_label(d).into(),
+        Item::GfxQuality => crate::gfx_preset::quality_label(d).into(),
         Item::Delta => on_off(d.delta_time),
         Item::FastTransitions => on_off(d.fast_transitions),
         Item::SeamlessTravel => on_off(d.seamless_travel),
@@ -3195,7 +3207,8 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::DebugTools => "F2 debug panel (level select, draw inspector, views, cheats), F3 pause, F4 step a frame, F10 views, F12 draw list. From the next start.".into(),
         Item::Effect(i) => effect_text(Effect::ALL[i]).1.into(),
         Item::GameFx(i) => crate::display::GAME_FX[i].help.into(),
-        Item::GfxPreset => "Sets every picture setting at once. Original: the PS2 picture. Low: sharper textures and anti-aliasing. Medium: modern lighting, materials and details. High: ray-traced shadows, fog, physical sky, detailed models. Ultra: full ray tracing and the longest draw distance. Changing any row makes it Custom.".into(),
+        Item::GfxPreset => "Original: the PS2 picture, every enhancement off. Full Remake: every enhancement on: remastered textures, the PC renderer and HUD, ray tracing and fire lights, materials and detailed models, the 3D crowd, cloth, foliage, embers, the PC title screen and HD movies. Changing any row they set makes it Custom.".into(),
+        Item::GfxQuality => "How much of the costly work the Full Remake does. Low: no ray tracing. Medium: ray-traced shadows, fog, fire lights. High: full ray tracing, longer draw distance, more bodies and blood. Very High: path tracing and the longest draw distance. Picking one turns the Full Remake on.".into(),
         Item::FxPreset => "Sets every effect at once. Clean: all off. Original: as the game drew them. Modern: sharp new versions where there are some.".into(),
         Item::PadRow(id) => pad::row(id).help.into(),
         Item::ExRow(id) => crate::modern::row(id).help.into(),
