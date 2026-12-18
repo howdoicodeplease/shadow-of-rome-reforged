@@ -452,8 +452,9 @@ pub struct MaterialSet {
     pub height: u32,
     /// sRGB RGBA8, alpha copied from the colour.
     pub albedo: Vec<u8>,
-    /// RGBA8, 128 = 0. Alpha: 255, or on hair texels the direction the
-    /// strands run in texture space (`hair_flow`), for strand hair shading.
+    /// RGBA8, 128 = 0. Alpha: 255, or on hair texels inside a `hair` box
+    /// of materials.txt the direction the strands run in texture space
+    /// (`hair_flow`), for strand hair shading.
     pub normal: Vec<u8>,
     pub roughness: Vec<u8>,
     pub metal: Vec<u8>,
@@ -550,7 +551,15 @@ pub fn build(
         let (x, y) = (i % w, i / w);
         let (u, v) = ((x as f32 + 0.5) / w as f32, (y as f32 + 0.5) / h as f32);
         let rule = overrides.at(id, u, v);
+        let auto = || classify(kind, hue, sat, val, std[i], coherence[i], lum[i] - mean[i]);
+        // A hair box marks where the hair is painted: what in it is smooth
+        // (forehead, temples, cheeks: no streaks, little detail) keeps its
+        // own class, the streaky rest is hair, with the strand direction
+        // for strand hair shading.
+        let hair_box = rule.is_some_and(|r| r.class == Class::Hair);
+        let skin_in_box = hair_box && coherence[i] < 0.3 && std[i] < 0.045;
         let (class, params) = match rule {
+            Some(_) if skin_in_box => auto(),
             Some(rule) => {
                 let mut p = rule.class.params();
                 p.roughness = rule.roughness.unwrap_or(p.roughness);
@@ -559,7 +568,7 @@ pub fn build(
                 p.relief = rule.relief.unwrap_or(p.relief);
                 (rule.class, p)
             }
-            None => classify(kind, hue, sat, val, std[i], coherence[i], lum[i] - mean[i]),
+            None => auto(),
         };
 
         // Albedo: delit, kept inside the physically plausible range
@@ -594,7 +603,7 @@ pub fn build(
             set.normal
                 .push(((c * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
         }
-        set.normal.push(if class == Class::Hair { hair_flow(flow[i], w, h) } else { 255 });
+        set.normal.push(if hair_box && !skin_in_box && class == Class::Hair { hair_flow(flow[i], w, h) } else { 255 });
         let hgt = 0.5 + (derived.height_map[i] - 0.5) * s.min(1.5);
         set.height_map.push(unit(hgt));
 
