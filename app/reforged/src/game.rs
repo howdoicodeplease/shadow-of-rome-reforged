@@ -2708,6 +2708,9 @@ mod travel_tests {
         assert!(tr.step(true, t(1, 2, 15)));
         // A briefing or result screen (not an area) fading in.
         assert!(!tr.step(true, t(3, 0, 9)));
+    }
+}
+
 /// `SOR_OPTIONS_TEST=1`: from the title, opens the game's Options (down
 /// three times, Cross), expects the PC settings in its place, closes them
 /// and expects the title back. Prints `options test:` lines and quits.

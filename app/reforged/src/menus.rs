@@ -316,8 +316,6 @@ impl MenuMouse {
         !self.options_active(tick) && self.pause_seen.is_some_and(|t| tick.saturating_sub(t) <= LINGER)
     }
 
-    /// True while the game's Options list (not one of its pages) is up and
-    /// taking input.
     /// True while the cursor of the title menu or the pause menu is on
     /// its Options row, waiting for a choice: confirming there would start
     /// the game's Options screen.
@@ -367,6 +365,8 @@ impl MenuMouse {
         format!("{:?}", self.menu.map(|m| m.0))
     }
 
+    /// True while the game's Options list (not one of its pages) is up and
+    /// taking input.
     pub fn options_list_up(&self, tick: u64) -> bool {
         self.active(tick) && matches!(self.menu, Some((Menu::Task { kind: Kind::OptionsMain, .. }, _)))
     }
