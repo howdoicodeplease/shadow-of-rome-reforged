@@ -42,6 +42,7 @@ fn main() {
     let mut mods_dir: Option<PathBuf> = None;
     let mut difficulty: Option<sor_machine::difficulty::Level> = None;
     let mut difficulty_hooks = false;
+    let mut instant_fades = false;
     // --parry LEVEL (sor_machine::parry: 0 off .. 3 strict).
     let mut parry: Option<u32> = None;
     // `--wide-cull W:T`: the shown view W times wider, T times taller.
@@ -129,6 +130,7 @@ fn main() {
             // The PC difficulty hooks, with LEVEL lit and the game's own
             // list not drawn (as reforged runs them).
             "--difficulty-hooks" => difficulty_hooks = true,
+            "--instant-fades" => instant_fades = true,
             "--wide-cull" => {
                 let v = it.next().expect("W:T");
                 let (w, t) = v.split_once(':').expect("W:T");
@@ -177,6 +179,9 @@ fn main() {
         None => disc,
     };
     let mut boot = Boot::new(disc, elf, opts).expect("boot");
+    if let (true, Some(m)) = (instant_fades, boot.machine()) {
+        sor_machine::fades::install(m, sor_machine::fades::Handle::new(true));
+    }
     if let (true, Some(m)) = (difficulty.is_some() || difficulty_hooks, boot.machine()) {
         let h: sor_machine::difficulty::Handle = Default::default();
         {

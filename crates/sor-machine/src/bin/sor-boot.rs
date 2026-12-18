@@ -97,6 +97,7 @@ fn main() {
     let mut haptics = false;
     let mut shelf = false;
     let mut blood: Option<u32> = None;
+    let mut instant_fades = false;
     let mut bring_back: Option<String> = None;
     let mut catalog = false;
     let mut dbg_start: Option<sor_machine::debug::Place> = None;
@@ -242,6 +243,7 @@ fn main() {
             "--shelf" => shelf = true,
             // Blood pools kept on the ground (64 = the game's own limit).
             "--blood" => blood = it.next().and_then(|v| v.parse().ok()),
+            "--instant-fades" => instant_fades = true,
             // Moves a shelved save back into the card first (as Load Game
             // does), printing the file it went to.
             "--bring-back" => bring_back = it.next(),
@@ -282,6 +284,9 @@ fn main() {
     let elf = elf.map(|p| std::fs::read(&p).unwrap_or_else(|e| die(&format!("{}: {e}", p.display()))));
     let shelf_root = shelf.then(|| opts.save_dir.clone()).flatten();
     let mut boot = Boot::new(Box::new(disc), elf, opts).unwrap_or_else(|e| die(&e));
+    if let (true, Some(m)) = (instant_fades, boot.machine()) {
+        sor_machine::fades::install(m, sor_machine::fades::Handle::new(true));
+    }
     if let (Some(n), Some(m)) = (blood, boot.machine()) {
         sor_machine::blood_limit::install(m, sor_machine::blood_limit::Handle::new(n));
     }

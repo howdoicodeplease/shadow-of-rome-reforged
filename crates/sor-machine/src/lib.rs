@@ -20,6 +20,7 @@
 #![forbid(unsafe_code)]
 
 pub mod blood_limit;
+pub mod fades;
 pub mod comfort;
 pub mod subtitles;
 pub mod stats;

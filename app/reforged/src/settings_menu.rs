@@ -268,6 +268,8 @@ enum Item {
     FastTransitions,
     /// Seamless area travel (`Display::seamless_travel`).
     SeamlessTravel,
+    /// Instant screen fades (`Display::instant_fades`).
+    InstantFades,
     /// Fast decompression (`Display::fast_decompress`).
     FastDecompress,
     /// Skip the warning and logo / the opening movie at start.
@@ -471,6 +473,7 @@ fn items(tab: usize) -> Vec<Item> {
             Hz,
             Delta,
             SeamlessTravel,
+            InstantFades,
             FastTransitions,
             FastDecompress,
             SkipLogos,
@@ -1228,6 +1231,7 @@ impl SettingsMenu {
             }
             Item::FastTransitions => d.fast_transitions = !d.fast_transitions,
             Item::SeamlessTravel => d.seamless_travel = !d.seamless_travel,
+            Item::InstantFades => d.instant_fades = !d.instant_fades,
             Item::FastDecompress => d.fast_decompress = !d.fast_decompress,
             Item::SkipLogos => {
                 d.skip_logos = !d.skip_logos;
@@ -2785,6 +2789,7 @@ fn save(item: Item, ctx: &mut Ctx) {
         | Item::Delta
         | Item::FastTransitions
         | Item::SeamlessTravel
+        | Item::InstantFades
         | Item::FastDecompress
         | Item::SkipLogos
         | Item::SkipIntro
@@ -2944,6 +2949,7 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::Delta => "Delta time".into(),
         Item::FastTransitions => "Fast area transitions".into(),
         Item::SeamlessTravel => "Seamless area travel".into(),
+        Item::InstantFades => "Screen fades".into(),
         Item::FastDecompress => "Fast loading (decompression)".into(),
         Item::SkipLogos => "Skip warning and logo".into(),
         Item::SkipIntro => "Skip opening movie".into(),
@@ -3209,6 +3215,7 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         Item::Delta => on_off(d.delta_time),
         Item::FastTransitions => on_off(d.fast_transitions),
         Item::SeamlessTravel => on_off(d.seamless_travel),
+        Item::InstantFades => (if d.instant_fades { "Instant" } else { "Original" }).into(),
         Item::FastDecompress => on_off(d.fast_decompress),
         Item::SkipLogos => on_off(d.skip_logos),
         Item::SkipIntro => on_off(d.skip_intro),
@@ -3354,6 +3361,7 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::SkipLogos => "At start, goes past the content warning and the Capcom logo. Off shows them as the PS2 did. From the next start.".into(),
         Item::SkipIntro => "At start, goes straight to the title menu without the opening movie (it still plays on the title screen when you leave it alone). From the next start.".into(),
         Item::FastDecompress => "Unpacks the game's data at PC speed instead of running the PS2 routine step by step: the same data, loads about ten times quicker. Off loads at the original speed.".into(),
+        Item::InstantFades => "Instant: the black fades and wipes between screens (title, menus, options, areas) finish at once, and where the screen would sit black the last picture stays instead. Screens move on sooner. Original: the PS2's fades and wipes.".into(),
         Item::SeamlessTravel => "Going from one area to the next keeps the picture on screen until the new area is ready: no wipe, no black Now Loading screen, no fade. The game runs exactly the same steps, just without showing or waiting for them. Off shows the original wipe and loading screen (Fast area transitions still shortens the wait).".into(),
         Item::FastTransitions => "Skips the black screen between areas: the PS2 kept it up about two seconds while the music faded out. The game runs exactly the same ticks, just without waiting. Off keeps the original pause.".into(),
         Item::GfxRenderer => "Native: the new PC renderer draws characters, levels, effects, HUD and movies. PS2 path: everything through the PS2 graphics translation. From the next start.".into(),

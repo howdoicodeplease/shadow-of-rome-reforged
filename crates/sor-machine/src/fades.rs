@@ -1,0 +1,78 @@
+//! Instant screen fades: the game's black fades and wipes (between
+//! screens, menus, areas) finish at once instead of over 10-60 ticks.
+//!
+//! Every such fade runs through the one full-screen fade object,
+//! `classFADE_TASK` at 0x503b40: `fade_out`/`fade_in` set its timer, and
+//! each tick `task_move` (0x21e390) counts it down, draws the fade at the
+//! matching strength and marks it finished at 0. With [`Handle`] on, a
+//! black fade's timer is set to 0 before `task_move` runs, so the fade
+//! finishes on its first tick (fully covered, or fully gone) and whatever
+//! waited on it goes on at once. Coloured fades (flashes) are left alone.
+//!
+//! This changes the game's timing (screens move on sooner), so it is a
+//! PC option; off (the default here) the game runs as on the PS2.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use crate::hooks::{Call, CallHook, HookCx};
+
+/// `classFADE_TASK::task_move`.
+const TASK_MOVE: u32 = 0x21e390;
+/// `classFADE_TASK::mFade_rgba`, `mFade_timer`.
+const RGBA: u32 = 0xc;
+const TIMER: u32 = 0x14;
+
+/// Whether fades are instant; the host flips it.
+#[derive(Clone, Default)]
+pub struct Handle(Arc<AtomicBool>);
+
+impl Handle {
+    pub fn new(on: bool) -> Self {
+        let h = Handle::default();
+        h.set(on);
+        h
+    }
+    pub fn set(&self, on: bool) {
+        self.0.store(on, Ordering::Relaxed);
+    }
+    pub fn get(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+/// Hooks the fade; the host turns it on and off through `shared`.
+pub fn install(m: &mut crate::Machine, shared: Handle) {
+    let set = m.hooks.get_or_insert_with(|| Box::new(crate::hooks::Hooks::new()));
+    set.add(Box::new(Fades { shared }));
+}
+
+struct Fades {
+    shared: Handle,
+}
+
+impl CallHook for Fades {
+    fn name(&self) -> &str {
+        "instant fades"
+    }
+
+    fn addrs(&self) -> Vec<u32> {
+        vec![TASK_MOVE]
+    }
+
+    fn before(&mut self, cx: &mut HookCx<'_>, call: &mut Call) {
+        if !self.shared.get() {
+            return;
+        }
+        let Some(&this) = call.int.first() else { return };
+        let this = this as u32;
+        let g = cx.guest();
+        // Black only: the colour's low 24 bits (r, g, b).
+        if g.read_u32(this + RGBA) & 0x00ff_ffff != 0 {
+            return;
+        }
+        if g.read_u16(this + TIMER) != 0 {
+            g.write_u16(this + TIMER, 0);
+        }
+    }
+}

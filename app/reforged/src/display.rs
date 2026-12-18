@@ -534,6 +534,10 @@ pub struct Display {
     /// dropped. The game itself runs exactly as before. On by default; off
     /// shows the original wipe (full width in widescreen).
     pub seamless_travel: bool,
+    /// Instant screen fades: the game's black fades and wipes between
+    /// screens finish at once, and while the screen would be black the
+    /// last picture stays. On by default; off = the original fades.
+    pub instant_fades: bool,
     /// Fast decompression: the game's resource decompressor runs at host
     /// speed (same result byte for byte); off runs the original routine
     /// instruction by instruction, as slow as before. On by default.
@@ -801,6 +805,7 @@ impl Display {
             delta_time: true,
             fast_transitions: true,
             seamless_travel: true,
+            instant_fades: true,
             fast_decompress: true,
             skip_logos: true,
             skip_intro: false,
@@ -1172,6 +1177,7 @@ impl Display {
                 "delta_time" => self.delta_time = matches!(v.to_ascii_lowercase().as_str(), "on" | "true" | "1"),
                 "fast_transitions" => self.fast_transitions = !matches!(v.to_ascii_lowercase().as_str(), "off" | "false" | "0"),
                 "seamless_travel" => self.seamless_travel = !matches!(v.to_ascii_lowercase().as_str(), "off" | "false" | "0"),
+                "screen_fades" => self.instant_fades = !matches!(v.to_ascii_lowercase().as_str(), "original" | "off" | "false" | "0"),
                 "fast_decompress" => self.fast_decompress = !matches!(v.to_ascii_lowercase().as_str(), "off" | "false" | "0"),
                 // `renderer = pc` was the 3D renderer row's key for a while
                 // (now `renderer_3d`); that file's own startup line follows.
@@ -1519,6 +1525,8 @@ impl Display {
              fast_transitions = {}\n\
              # seamless travel: on keeps the picture between areas (no wipe, no Now Loading, no fade); off = original wipe\n\
              seamless_travel = {}\n\
+             # screen fades: instant = black fades and wipes between screens finish at once (no black in between); original = the PS2's fades\n\
+             screen_fades = {}\n\
              # fast decompression: on unpacks game data at PC speed (same data, ~10x quicker loads); off = original speed\n\
              fast_decompress = {}\n\
              # at start: skip the content warning and Capcom logo (on/off), skip the opening movie (on/off)\n\
@@ -1625,6 +1633,7 @@ impl Display {
             if self.delta_time { "on" } else { "off" },
             if self.fast_transitions { "on" } else { "off" },
             if self.seamless_travel { "on" } else { "off" },
+            if self.instant_fades { "instant" } else { "original" },
             if self.fast_decompress { "on" } else { "off" },
             if self.skip_logos { "on" } else { "off" },
             if self.skip_intro { "on" } else { "off" },
@@ -2004,6 +2013,7 @@ ambient_occlusion = ray-traced
             delta_time: false,
             fast_transitions: true,
             seamless_travel: true,
+            instant_fades: true,
             fast_decompress: true,
             skip_logos: true,
             skip_intro: false,
