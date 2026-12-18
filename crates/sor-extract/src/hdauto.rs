@@ -6,11 +6,19 @@
 //! made by hand in Blender go through [`crate::hdmesh`] instead.
 //!
 //! Positions are in the model's bind space (both joint matrices act on
-//! the same position), so new vertices are interpolated there. Each new
-//! vertex takes the two strongest joints of its triangle's corners. The
-//! rounding pushes points toward the tangent planes of the corners
-//! (Phong tessellation) using one smoothed normal per position over the
-//! whole model, so edges shared by triangles, groups or parts stay closed.
+//! the same position). Only triangles whose three corners have the same
+//! skin (joints and weights) are subdivided: there every new point moves
+//! exactly like the corners, in every pose. A triangle across a joint
+//! (corners on different joints or weights) is kept as the game made it,
+//! because a point between two differently skinned corners cannot follow
+//! the straight line between them once the joint bends (it would shrink
+//! away: cracks at elbows, skirts torn open).
+//!
+//! The rounding (Phong tessellation) is written per edge. An edge bulges
+//! only when every triangle using it (in any group of the model) is
+//! subdivided and sees the same smoothed normals at its ends; open borders,
+//! creases and edges next to kept triangles stay straight, so the pieces on
+//! either side still meet.
 
 use std::collections::HashMap;
 
@@ -74,40 +82,6 @@ fn normalize(a: [f32; 3]) -> [f32; 3] {
     }
 }
 
-/// A vertex's joints and weights as (VU matrix address, weight).
-fn skin_of(v: &ModelVertex) -> [(u32, f32); 2] {
-    if v.mat_b == 0 {
-        return [(v.mat_a, 1.0), (0, 0.0)];
-    }
-    let wa = (v.h & 31) as f32;
-    let wb = ((v.h >> 5) & 31) as f32;
-    let s = wa + wb;
-    if s <= 0.0 {
-        return [(v.mat_a, 1.0), (0, 0.0)];
-    }
-    [(v.mat_a, wa / s), (v.mat_b, wb / s)]
-}
-
-/// The two strongest joints of a blend, in the game's encoding:
-/// (mat_a, mat_b, weight bits). One joint: mat_b 0 (rigid on A).
-fn encode_skin(mut js: Vec<(u32, f32)>) -> (u32, u32, u32) {
-    js.retain(|j| j.1 > 1e-4);
-    js.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-    let Some(&(a, wa)) = js.first() else { return (0, 0, 31) };
-    let Some(&(b, wb)) = js.get(1) else { return (a, 0, 31) };
-    let wa5 = ((wa / (wa + wb)) * 31.0).round().clamp(0.0, 31.0) as u32;
-    if wa5 >= 31 {
-        return (a, 0, 31);
-    }
-    let wb5 = 31 - wa5;
-    // Address 0 as B would read as "rigid": put joint 0 first.
-    if b == 0 {
-        (b, a, wb5 | (wa5 << 5))
-    } else {
-        (a, b, wa5 | (wb5 << 5))
-    }
-}
-
 /// Triangles of a group mesh as the native backends draw it: per batch,
 /// vertex i closes (i-2, i-1, i) unless it is flagged no-kick.
 pub fn triangles(m: &ModelMesh) -> Vec<[usize; 3]> {
@@ -125,71 +99,173 @@ pub fn triangles(m: &ModelMesh) -> Vec<[usize; 3]> {
     out
 }
 
-/// Smoothed normal per position over all of a model's groups.
-fn smooth_normals(meshes: &[&ModelMesh]) -> HashMap<[u32; 3], [f32; 3]> {
-    let mut acc: HashMap<[u32; 3], [f32; 3]> = HashMap::new();
-    for m in meshes {
-        for t in triangles(m) {
-            for &i in &t {
-                let v = &m.vertices[i];
-                let e = acc.entry(key(v.pos)).or_insert([0.0; 3]);
-                *e = add(*e, normalize(v.normal));
-            }
-        }
+/// A corner's skin as the game encodes it, for comparing corners.
+fn skin_key(v: &ModelVertex) -> (u32, u32, u32) {
+    if v.mat_b == 0 {
+        (v.mat_a, 0, 0)
+    } else {
+        (v.mat_a, v.mat_b, v.h & 0x3ff)
     }
-    for n in acc.values_mut() {
-        *n = normalize(*n);
-    }
-    acc
 }
 
-/// One group mesh, subdivided and rounded.
-fn refine(m: &ModelMesh, smooth: &HashMap<[u32; 3], [f32; 3]>, opt: Options) -> Option<ModelMesh> {
-    let n = 1usize << opt.levels.clamp(1, 3);
-    let mut out = ModelMesh::default();
-    let mut tris = 0usize;
-    for t in triangles(m) {
-        let c = t.map(|i| m.vertices[i]);
-        let area = cross(sub(c[1].pos, c[0].pos), sub(c[2].pos, c[0].pos));
-        if dot(area, area) < 1e-12 {
-            continue;
-        }
-        let sn = c.map(|v| smooth.get(&key(v.pos)).copied().unwrap_or_else(|| normalize(v.normal)));
-        let wind = c[2].h & WINDING;
-        let skins = c.map(|v| skin_of(&v));
-        let point = |i: usize, j: usize| -> ModelVertex {
-            let w = [(n - i - j) as f32 / n as f32, i as f32 / n as f32, j as f32 / n as f32];
-            let flat = (0..3).fold([0.0; 3], |p, k| add(p, scale(c[k].pos, w[k])));
-            let phong = (0..3).fold([0.0; 3], |p, k| {
-                let q = sub(flat, scale(sn[k], dot(sub(flat, c[k].pos), sn[k])));
-                add(p, scale(q, w[k]))
-            });
-            let pos = add(scale(flat, 1.0 - opt.roundness), scale(phong, opt.roundness));
-            let normal = normalize((0..3).fold([0.0; 3], |p, k| add(p, scale(normalize(c[k].normal), w[k]))));
-            let uv = [0, 1].map(|a| {
-                let f: f32 = (0..3).map(|k| f32::from(c[k].uv[a]) * w[k]).sum();
-                f.round().clamp(0.0, 65535.0) as u16
-            });
-            let mut js: Vec<(u32, f32)> = Vec::new();
-            for k in 0..3 {
-                for &(addr, wt) in &skins[k] {
-                    if wt <= 0.0 {
-                        continue;
-                    }
-                    match js.iter_mut().find(|e| e.0 == addr) {
-                        Some(e) => e.1 += wt * w[k],
-                        None => js.push((addr, wt * w[k])),
+/// Whether a triangle is subdivided: all corners skinned alike.
+fn uniform(c: &[ModelVertex; 3]) -> bool {
+    let k = skin_key(&c[0]);
+    skin_key(&c[1]) == k && skin_key(&c[2]) == k
+}
+
+fn degenerate(c: &[ModelVertex; 3]) -> bool {
+    let e1 = sub(c[1].pos, c[0].pos);
+    let e2 = sub(c[2].pos, c[0].pos);
+    let a = cross(e1, e2);
+    let d = dot(a, a);
+    d <= 1e-12 * dot(e1, e1) * dot(e2, e2) || d == 0.0
+}
+
+/// Smoothed normals of a whole model: per position, the corner normals
+/// are grouped by direction (front and back of a thin sheet, or the two
+/// sides of a crease, stay apart) and each group is averaged.
+struct Smooth {
+    clusters: HashMap<[u32; 3], Vec<[f32; 3]>>,
+}
+
+impl Smooth {
+    const SAME: f32 = 0.5;
+
+    fn new(meshes: &[&ModelMesh]) -> Smooth {
+        let mut sums: HashMap<[u32; 3], Vec<([f32; 3], [f32; 3])>> = HashMap::new();
+        for m in meshes {
+            for t in triangles(m) {
+                for &i in &t {
+                    let v = &m.vertices[i];
+                    let n = normalize(v.normal);
+                    let list = sums.entry(key(v.pos)).or_default();
+                    match list.iter_mut().find(|(first, _)| dot(*first, n) > Self::SAME) {
+                        Some(e) => e.1 = add(e.1, n),
+                        None => list.push((n, n)),
                     }
                 }
             }
-            let (mat_a, mat_b, wbits) = encode_skin(js);
-            ModelVertex { pos, mat_a, normal, mat_b, uv, h: wbits | wind }
-        };
+        }
+        let clusters = sums.into_iter().map(|(k, l)| (k, l.into_iter().map(|(_, s)| normalize(s)).collect())).collect();
+        Smooth { clusters }
+    }
+
+    /// (cluster index, smoothed normal) of a corner.
+    fn of(&self, v: &ModelVertex) -> (usize, [f32; 3]) {
+        let n = normalize(v.normal);
+        if let Some(l) = self.clusters.get(&key(v.pos)) {
+            // The cluster this normal was put in (its seed is within SAME;
+            // the closest mean is the same one in practice).
+            let mut best = (0usize, f32::MIN);
+            for (i, c) in l.iter().enumerate() {
+                let d = dot(*c, n);
+                if d > best.1 {
+                    best = (i, d);
+                }
+            }
+            if best.1 > f32::MIN {
+                return (best.0, l[best.0]);
+            }
+        }
+        (usize::MAX, n)
+    }
+}
+
+/// An edge: its two ends as (position, normal cluster), in key order, so
+/// the front and back of a thin sheet are different edges.
+type EdgeKey = (([u32; 3], usize), ([u32; 3], usize));
+
+fn edge_key(smooth: &Smooth, a: &ModelVertex, b: &ModelVertex) -> (EdgeKey, bool) {
+    let ea = (key(a.pos), smooth.of(a).0);
+    let eb = (key(b.pos), smooth.of(b).0);
+    if ea <= eb {
+        ((ea, eb), false)
+    } else {
+        ((eb, ea), true)
+    }
+}
+
+/// Edges that may bulge: used by at least two triangles (in any group),
+/// all of them subdivided. Open borders, creases (the sides' normals fall
+/// in different clusters) and edges next to kept triangles stay straight.
+fn round_edges(meshes: &[&ModelMesh], smooth: &Smooth) -> HashMap<EdgeKey, bool> {
+    let mut acc: HashMap<EdgeKey, (u32, bool)> = HashMap::new();
+    for m in meshes {
+        for t in triangles(m) {
+            let c = t.map(|i| m.vertices[i]);
+            if degenerate(&c) {
+                continue;
+            }
+            let ok = uniform(&c);
+            for e in 0..3 {
+                let (k, _) = edge_key(smooth, &c[e], &c[(e + 1) % 3]);
+                let entry = acc.entry(k).or_insert((0, true));
+                entry.0 += 1;
+                entry.1 &= ok;
+            }
+        }
+    }
+    acc.into_iter().map(|(k, (users, ok))| (k, ok && users >= 2)).collect()
+}
+
+/// One group mesh, subdivided and rounded where that is safe.
+fn refine(m: &ModelMesh, smooth: &Smooth, round: &HashMap<EdgeKey, bool>, opt: Options) -> Option<ModelMesh> {
+    let n = 1usize << opt.levels.clamp(1, 3);
+    let mut out = ModelMesh::default();
+    let mut tris = 0usize;
+    let mut subdivided = 0usize;
+    for t in triangles(m) {
+        let c = t.map(|i| m.vertices[i]);
+        if degenerate(&c) {
+            continue;
+        }
         let mut emit = |tri: [ModelVertex; 3]| {
             out.vertices.push(ModelVertex { h: tri[0].h | NO_KICK, ..tri[0] });
             out.vertices.push(ModelVertex { h: tri[1].h | NO_KICK, ..tri[1] });
             out.vertices.push(ModelVertex { h: tri[2].h & !NO_KICK, ..tri[2] });
             tris += 1;
+        };
+        if !uniform(&c) {
+            // Across a joint: as the game made it.
+            emit(c);
+            continue;
+        }
+        subdivided += 1;
+        let sn = c.map(|v| smooth.of(&v).1);
+        let wind = c[2].h & WINDING;
+        // Skin bits shared by all corners (weights without flags).
+        let skin = c[0].h & 0x3ff;
+        // Per edge (k, k+1): the bulge direction term, computed with the
+        // ends in key order so both triangles of an edge get the same
+        // numbers, or None when the edge stays straight.
+        let bulge: [Option<[f32; 3]>; 3] = std::array::from_fn(|e| {
+            let (i, j) = (e, (e + 1) % 3);
+            let (k, flip) = edge_key(smooth, &c[i], &c[j]);
+            if !round.get(&k).copied().unwrap_or(false) {
+                return None;
+            }
+            let (a, b) = if flip { (j, i) } else { (i, j) };
+            let (pa, pb, na, nb) = (c[a].pos, c[b].pos, sn[a], sn[b]);
+            // pi_a(pb) + pi_b(pa) - pa - pb.
+            let d = sub(pb, pa);
+            Some(add(scale(na, -dot(d, na)), scale(nb, dot(d, nb))))
+        });
+        let point = |i: usize, j: usize| -> ModelVertex {
+            let w = [(n - i - j) as f32 / n as f32, i as f32 / n as f32, j as f32 / n as f32];
+            let mut pos = (0..3).fold([0.0; 3], |p, k| add(p, scale(c[k].pos, w[k])));
+            for e in 0..3 {
+                if let Some(b) = bulge[e] {
+                    let uv = w[e] * w[(e + 1) % 3];
+                    pos = add(pos, scale(b, uv * opt.roundness));
+                }
+            }
+            let normal = normalize((0..3).fold([0.0; 3], |p, k| add(p, scale(normalize(c[k].normal), w[k]))));
+            let uv = [0, 1].map(|a| {
+                let f: f32 = (0..3).map(|k| f32::from(c[k].uv[a]) * w[k]).sum();
+                f.round().clamp(0.0, 65535.0) as u16
+            });
+            ModelVertex { pos, mat_a: c[0].mat_a, normal, mat_b: c[0].mat_b, uv, h: skin | wind }
         };
         // The grid keeps the corner order, so every small triangle winds
         // like its parent.
@@ -202,7 +278,7 @@ fn refine(m: &ModelMesh, smooth: &HashMap<[u32; 3], [f32; 3]>, opt: Options) -> 
             }
         }
     }
-    if tris == 0 {
+    if tris == 0 || subdivided == 0 {
         return None;
     }
     let mut left = out.vertices.len() as u32;
@@ -219,8 +295,9 @@ fn refine(m: &ModelMesh, smooth: &HashMap<[u32; 3], [f32; 3]>, opt: Options) -> 
 pub fn refine_model(model: &[u8], opt: Options) -> Vec<(u64, ModelMesh)> {
     let gs = groups(model);
     let meshes: Vec<&ModelMesh> = gs.iter().map(|g| &g.mesh).collect();
-    let smooth = smooth_normals(&meshes);
-    gs.iter().filter_map(|g| refine(&g.mesh, &smooth, opt).map(|m| (hdmesh::hash(&g.mesh), m))).collect()
+    let smooth = Smooth::new(&meshes);
+    let round = round_edges(&meshes, &smooth);
+    gs.iter().filter_map(|g| refine(&g.mesh, &smooth, &round, opt).map(|m| (hdmesh::hash(&g.mesh), m))).collect()
 }
 
 #[cfg(test)]
@@ -231,18 +308,26 @@ mod tests {
         ModelVertex { pos: p, mat_a: a, normal: n, mat_b: b, uv: [(p[0] * 1000.0) as u16, (p[1] * 1000.0) as u16], h }
     }
 
-    /// Two triangles of a strip on a bent pair of quads.
+    /// Two triangles of a strip on a bent pair of quads, all on one
+    /// blend of joints 1 and 2 (weights 20 + 13, not summing to 31).
     fn mesh() -> ModelMesh {
         let up = normalize([0.0, 1.0, 1.0]);
+        let s = 20 | (13 << 5);
         ModelMesh {
             vertices: vec![
-                v([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0, 0, NO_KICK | 31),
-                v([1.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0, 0, NO_KICK | 31),
-                v([0.0, 1.0, 0.0], up, 4, 0, 31 | WINDING),
-                v([1.0, 1.0, 0.0], up, 4, 8, 15 | (16 << 5)),
+                v([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 4, 8, NO_KICK | s),
+                v([1.0, 0.0, 0.0], [0.0, 0.0, 1.0], 4, 8, NO_KICK | s),
+                v([0.0, 1.0, 0.0], up, 4, 8, s | WINDING),
+                v([1.0, 1.0, 0.0], up, 4, 8, s),
             ],
             batches: vec![4],
         }
+    }
+
+    fn run(m: &ModelMesh, opt: Options) -> Option<ModelMesh> {
+        let smooth = Smooth::new(&[m]);
+        let round = round_edges(&[m], &smooth);
+        refine(m, &smooth, &round, opt)
     }
 
     #[test]
@@ -252,38 +337,31 @@ mod tests {
 
     #[test]
     fn refined_mesh_keeps_corners_skin_and_batches() {
-        let m = mesh();
-        let smooth = smooth_normals(&[&m]);
-        let r = refine(&m, &smooth, Options { levels: 2, roundness: 0.6 }).unwrap();
+        let r = run(&mesh(), Options { levels: 2, roundness: 0.6 }).unwrap();
         // 2 triangles x 16, 3 vertices each, in batches of 24.
         assert_eq!(r.vertices.len(), 2 * 16 * 3);
         assert!(r.batches.iter().all(|&b| b == 24));
         assert_eq!(triangles(&r).len(), 32);
-        // Corners stay where they were.
         assert_eq!(r.vertices[0].pos, [0.0, 0.0, 0.0]);
-        // The first small triangle closes with the parent's winding bit.
         assert_eq!(r.vertices[2].h & WINDING, WINDING);
-        // Every vertex has valid weights: rigid (B = 0) or A + B = 31.
+        // Every new vertex has the corners' skin, bit for bit.
         for x in &r.vertices {
-            if x.mat_b != 0 {
-                assert_eq!((x.h & 31) + ((x.h >> 5) & 31), 31);
-            }
+            assert_eq!((x.mat_a, x.mat_b, x.h & 0x3ff), (4, 8, 20 | (13 << 5)));
         }
-        // Midway between joint 0 and joint 4 (addr 0, 16): a blend with
-        // joint 0 as A.
-        assert!(r.vertices.iter().any(|x| x.mat_a == 0 && x.mat_b == 4));
-        // Rounding moves inner points off the flat plane z = 0 toward the
-        // tilted normals.
+        // The shared edge (1,0,0)-(0,1,0) bulges toward the tilted normals.
         assert!(r.vertices.iter().any(|x| x.pos[2].abs() > 1e-3));
     }
 
     #[test]
-    fn shared_edges_stay_closed() {
-        // Both triangles' points on the shared edge (1,0,0)-(0,1,0) land
-        // in the same places.
-        let m = mesh();
-        let smooth = smooth_normals(&[&m]);
-        let r = refine(&m, &smooth, Options::default()).unwrap();
+    fn open_borders_stay_straight_and_shared_edges_closed() {
+        let r = run(&mesh(), Options::default()).unwrap();
+        // Border y = 0 (first triangle only): every point still on it.
+        for x in &r.vertices[..48] {
+            if x.pos[1].abs() < 1e-6 {
+                assert!(x.pos[2].abs() < 1e-6, "border point lifted: {:?}", x.pos);
+            }
+        }
+        // Points on the shared edge land in the same places from both sides.
         let on_edge = |p: [f32; 3]| (p[0] + p[1] - 1.0).abs() < 0.3 && p[0] > 0.01 && p[1] > 0.01;
         let first: Vec<[u32; 3]> = r.vertices[..48].iter().filter(|x| on_edge(x.pos)).map(|x| key(x.pos)).collect();
         let second: Vec<[u32; 3]> = r.vertices[48..].iter().map(|x| key(x.pos)).collect();
@@ -292,11 +370,43 @@ mod tests {
     }
 
     #[test]
-    fn skin_encoding() {
-        assert_eq!(encode_skin(vec![(8, 1.0)]), (8, 0, 31));
-        assert_eq!(encode_skin(vec![(8, 0.5), (0, 0.5)]).0, 0);
-        let (a, b, w) = encode_skin(vec![(8, 0.25), (12, 0.75), (16, 0.01)]);
-        assert_eq!((a, b), (12, 8));
-        assert_eq!(w & 31, 23);
+    fn triangles_across_joints_are_kept() {
+        let mut m = mesh();
+        // Last corner rigid on another joint: the second triangle crosses
+        // a joint and stays as it was; the shared edge stays straight.
+        m.vertices[3] = v([1.0, 1.0, 0.0], [0.0, 0.0, 1.0], 12, 0, 31);
+        let r = run(&m, Options::default()).unwrap();
+        assert_eq!(r.vertices.len(), 16 * 3 + 3);
+        let kept = &r.vertices[48..];
+        assert_eq!(kept[2].pos, [1.0, 1.0, 0.0]);
+        assert_eq!((kept[2].mat_a, kept[2].mat_b, kept[2].h & NO_KICK), (12, 0, 0));
+        assert_eq!(kept[0].h & NO_KICK, NO_KICK);
+        for x in &r.vertices[..48] {
+            if (x.pos[0] + x.pos[1] - 1.0).abs() < 1e-5 {
+                assert!(x.pos[2].abs() < 1e-6);
+            }
+        }
+        // All triangles across joints: nothing to write.
+        m.vertices[0] = v([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 16, 0, NO_KICK | 31);
+        assert!(run(&m, Options::default()).is_none());
+    }
+
+    #[test]
+    fn opposite_normals_are_not_averaged() {
+        let mut m = mesh();
+        let mut back = m.vertices.clone();
+        for x in &mut back {
+            x.normal = scale(x.normal, -1.0);
+        }
+        m.vertices.extend(back);
+        m.batches = vec![4, 4];
+        let s = Smooth::new(&[&m]);
+        let (_, a) = s.of(&m.vertices[0]);
+        let (_, b) = s.of(&m.vertices[4]);
+        assert!(dot(a, [0.0, 0.0, 1.0]) > 0.99 && dot(b, [0.0, 0.0, -1.0]) > 0.99);
+        // Both sheets still round their own shared edge.
+        let r = run(&m, Options::default()).unwrap();
+        assert!(r.vertices[..96].iter().any(|x| x.pos[2] > 1e-3));
+        assert!(r.vertices[96..].iter().any(|x| x.pos[2].abs() > 1e-3));
     }
 }
