@@ -63,6 +63,7 @@ pub enum Id {
     VrScale,
     VrPitch,
     VrGestures,
+    VrTurn,
     VrRecenter,
 }
 
@@ -100,6 +101,10 @@ pub const CROSSHAIR_SIZES: &[&str] = &["Small", "Medium", "Large"];
 pub const VR_MODES: &[&str] = &["Off", "On (SteamVR / OpenXR)"];
 /// World scale: game units per metre of head movement for each choice.
 pub const VR_SCALES: &[&str] = &["Life size", "You are bigger", "You are smaller"];
+/// VR turning on the right stick, and the snap step in degrees (0 smooth).
+pub const VR_TURNS: &[&str] = &["Smooth", "Snap 30\u{b0}", "Snap 45\u{b0}"];
+const VR_TURN_KEYS: [&str; 3] = ["smooth", "snap30", "snap45"];
+const VR_SNAP_DEG: [f32; 3] = [0.0, 30.0, 45.0];
 pub const VR_UNITS: [f32; 3] = [100.0, 150.0, 70.0];
 /// Parry timing (index = sor_machine::parry::Timing).
 pub const PARRY: &[&str] = &["Off", "Generous", "Normal", "Strict"];
@@ -150,6 +155,7 @@ pub const ROWS: &[Row] = &[
     Row { id: Id::Vr, label: "VR (restart the game)", help: "Plays in a VR headset through SteamVR (or any OpenXR runtime): the game in 3D with your head moving the camera, the HUD on a panel in front of you, and menus and movies on a big screen. Start SteamVR and turn the headset on first; the window keeps showing the game. Needs the PC 3D renderer (F1 > Display > 3D renderer: PC); scenes it cannot draw again yet show on the big screen. Off is the original game. Takes effect when the game starts again.", kind: Kind::Choice(VR_MODES) },
     Row { id: Id::VrScale, label: "VR world scale", help: "How big the world feels: life size, or as if you were bigger or smaller (how far the view moves when you move your head).", kind: Kind::Choice(VR_SCALES) },
     Row { id: Id::VrPitch, label: "VR follows the camera's tilt", help: "Off (comfortable): the view stays level and only your head tilts it. On: the game camera's own up and down tilt is kept as well.", kind: Kind::Toggle },
+    Row { id: Id::VrTurn, label: "VR turning", help: "How the right stick turns you in VR: smoothly, or in quick 30 or 45 degree steps (more comfortable if smooth turning makes you queasy). Needs the Orbit or First person camera.", kind: Kind::Choice(VR_TURNS) },
     Row { id: Id::VrGestures, label: "VR motion gestures", help: "On: raise your left hand in front of you to guard (shield up), swing your right hand to attack, swing either hand while guarding to parry (Parry row sets the timing; Off = no parry). Off: buttons only. Buttons: right trigger attack, right grip pick up, A sub-weapon, B throw, left grip guard, left trigger lock-on, left stick move, right stick turn.", kind: Kind::Toggle },
     Row { id: Id::VrRecenter, label: "Recentre the view (Home)", help: "Makes the way you face now the game camera's forward, at the height your head is now. The Home key does the same while you play.", kind: Kind::Action("Recentre") },
 ];
@@ -203,6 +209,8 @@ pub struct Modern {
     pub vr_units: Option<f32>,
     pub vr_pitch: bool,
     pub vr_gestures: bool,
+    /// [`VR_TURNS`] index.
+    pub vr_turn: u8,
     action: Option<Action>,
     /// No extras.ini yet: the first start (the game shows the graphics
     /// presets once the title is up).
@@ -235,6 +243,7 @@ impl Default for Modern {
             vr_units: None,
             vr_pitch: false,
             vr_gestures: true,
+            vr_turn: 0,
             action: None,
             first_run: false,
             path: PathBuf::new(),
@@ -314,6 +323,7 @@ impl Modern {
                 "vr_units_per_metre" => m.vr_units = v.parse::<f32>().ok().filter(|u| u.is_finite() && *u > 0.0),
                 "vr_follow_tilt" => m.vr_pitch = on(v),
                 "vr_gestures" => m.vr_gestures = on(v),
+                "vr_turn" => m.vr_turn = VR_TURN_KEYS.iter().position(|x| x.eq_ignore_ascii_case(v)).unwrap_or(0) as u8,
                 "parry" => m.parry = pick(PARRY, v),
                 _ => {}
             }
@@ -354,6 +364,8 @@ impl Modern {
              vr_follow_tilt = {}\n\
              # VR motion gestures: shield up guards, swings attack / parry (off: buttons only)\n\
              vr_gestures = {}\n\
+             # VR turning on the right stick: smooth, snap30, snap45\n\
+             vr_turn = {}\n\
              # parry: off (original), generous, normal, strict\n\
              parry = {}\n",
             self.shake,
@@ -374,6 +386,7 @@ impl Modern {
             self.vr_units.map_or(String::new(), |u| format!("vr_units_per_metre = {u}\n")),
             oo(self.vr_pitch),
             oo(self.vr_gestures),
+            VR_TURN_KEYS[self.vr_turn.min(2) as usize],
             PARRY[self.parry.min(3) as usize].to_ascii_lowercase(),
         )
     }
@@ -414,6 +427,7 @@ impl Modern {
             Id::Chapter => self.chapter as f32,
             Id::Vr => b(self.vr),
             Id::VrScale => self.vr_scale as f32,
+            Id::VrTurn => self.vr_turn as f32,
             Id::VrPitch => b(self.vr_pitch),
             Id::VrGestures => b(self.vr_gestures),
             _ => 0.0,
@@ -484,6 +498,7 @@ impl Modern {
             Id::Parry => self.parry = i.min(PARRY.len() - 1) as u8,
             Id::Chapter => self.chapter = i.min(self.chapters.len().saturating_sub(1)),
             Id::Vr => self.vr = on,
+            Id::VrTurn => self.vr_turn = i.min(VR_TURNS.len() - 1) as u8,
             Id::VrScale => {
                 self.vr_scale = i.min(VR_SCALES.len() - 1) as u8;
                 self.vr_units = None;
@@ -525,9 +540,14 @@ impl Modern {
             Id::FilterStrength => self.filter == 0,
             Id::CrosshairColour | Id::CrosshairSize => self.crosshair == 0,
             Id::Chapter | Id::ChapterGo => self.chapters.is_empty(),
-            Id::VrScale | Id::VrPitch | Id::VrGestures | Id::VrRecenter => !self.vr,
+            Id::VrScale | Id::VrPitch | Id::VrGestures | Id::VrTurn | Id::VrRecenter => !self.vr,
             _ => false,
         }
+    }
+
+    /// VR snap-turn step in degrees (0: smooth turning).
+    pub fn vr_snap_degrees(&self) -> f32 {
+        VR_SNAP_DEG[self.vr_turn.min(2) as usize]
     }
 
     /// Game units per metre of head movement in VR.
@@ -587,9 +607,9 @@ mod tests {
         assert!((n.filter_strength - 0.6).abs() < 1e-4 && (n.hud_scale - 0.8).abs() < 1e-4);
         assert!(!n.vr && n.vr_scale == 0 && n.vr_units.is_none());
         let mut v = Modern::default();
-        (v.vr, v.vr_scale, v.vr_pitch, v.vr_units, v.vr_gestures) = (true, 2, true, Some(120.0), false);
+        (v.vr, v.vr_scale, v.vr_pitch, v.vr_units, v.vr_gestures, v.vr_turn) = (true, 2, true, Some(120.0), false, 2);
         let w = Modern::parse(&v.to_ini());
-        assert!(w.vr && w.vr_pitch && w.vr_scale == 2 && w.vr_units == Some(120.0) && !w.vr_gestures);
+        assert!(w.vr && w.vr_pitch && w.vr_scale == 2 && w.vr_units == Some(120.0) && !w.vr_gestures && w.vr_turn == 2);
         assert_eq!(w.vr_units_per_metre(), 120.0);
     }
 

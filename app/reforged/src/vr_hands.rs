@@ -30,6 +30,9 @@ const SHIELD_LOW: (f32, f32) = (-0.55, -0.65);
 /// Trigger / grip pressed.
 const PULL: f32 = 0.55;
 const STICK_DEAD: f32 = 0.15;
+/// Snap turn: stick past this fires one step; back under the other re-arms.
+const SNAP_FIRE: f32 = 0.7;
+const SNAP_REARM: f32 = 0.3;
 
 /// What the controllers did since the game last read them.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -46,6 +49,8 @@ pub struct VrPad {
     /// Left stick (move) and right stick x (turn), -1..1, y up.
     pub left: [f32; 2],
     pub turn: f32,
+    /// Snap turns since the last read, in radians (right positive).
+    pub snap: f32,
 }
 
 /// A vibration to play: hand (0 left, 1 right), amplitude, seconds.
@@ -59,6 +64,8 @@ pub struct Gestures {
     shield: bool,
     guard_was: bool,
     parried_seen: u32,
+    /// The stick went back to the middle since the last snap turn.
+    snap_ready: bool,
 }
 
 fn len(v: [f32; 3]) -> f32 {
@@ -77,7 +84,8 @@ fn head_forward(q: [f32; 4]) -> [f32; 2] {
 impl Gestures {
     /// One headset frame: adds to `pad` and returns vibrations to play.
     /// `parried` is the parry hook's running count (for a buzz on each).
-    pub fn step(&mut self, h: &Hands, dt: f32, gestures: bool, parried: u32, pad: &mut VrPad) -> Vec<Buzz> {
+    /// `snap_deg`: snap-turn step (0: smooth turning on the stick).
+    pub fn step(&mut self, h: &Hands, dt: f32, gestures: bool, snap_deg: f32, parried: u32, pad: &mut VrPad) -> Vec<Buzz> {
         let mut buzz = Vec::new();
         let (l, r) = (&h.left, &h.right);
         pad.active = l.active || r.active;
@@ -106,7 +114,17 @@ impl Gestures {
         on(l.secondary || l.menu, btn::START);
         let dead = |v: f32| if v.abs() < STICK_DEAD { 0.0 } else { v };
         pad.left = [dead(l.stick[0]), dead(l.stick[1])];
-        pad.turn = dead(r.stick[0]);
+        pad.turn = 0.0;
+        let x = r.stick[0];
+        if snap_deg <= 0.0 {
+            pad.turn = dead(x);
+        } else if x.abs() < SNAP_REARM {
+            self.snap_ready = true;
+        } else if self.snap_ready && x.abs() > SNAP_FIRE {
+            self.snap_ready = false;
+            pad.snap += snap_deg.to_radians() * x.signum();
+            buzz.push((1, 0.15, 0.02));
+        }
 
         // Shield up (left hand in front of the head).
         if gestures {
@@ -206,7 +224,7 @@ mod tests {
         h.right.trigger = 1.0;
         h.left.grip = 1.0;
         let (mut g, mut p) = (Gestures::default(), VrPad::default());
-        g.step(&h, 0.011, false, 0, &mut p);
+        g.step(&h, 0.011, false, 0.0, 0, &mut p);
         assert_eq!(p.held, btn::CROSS | btn::L1);
     }
 
@@ -216,13 +234,13 @@ mod tests {
         // Left hand 30 cm in front of the eyes, 20 cm lower: shield up.
         h.left.position = Some([0.0, 1.4, -0.3]);
         let (mut g, mut p) = (Gestures::default(), VrPad::default());
-        let buzz = g.step(&h, 0.011, true, 0, &mut p);
+        let buzz = g.step(&h, 0.011, true, 0.0, 0, &mut p);
         assert!(p.held & btn::L1 != 0 && !buzz.is_empty());
         h.right.velocity = Some([3.0, 0.0, 0.0]);
-        g.step(&h, 0.011, true, 0, &mut p);
+        g.step(&h, 0.011, true, 0.0, 0, &mut p);
         assert_eq!((p.parries, p.pulses), (1, 0));
         // Held fast: no second swing until the hand slows down.
-        g.step(&h, 0.5, true, 0, &mut p);
+        g.step(&h, 0.5, true, 0.0, 0, &mut p);
         assert_eq!(p.parries, 1);
     }
 
@@ -232,12 +250,34 @@ mod tests {
         h.left.position = Some([0.2, 0.9, 0.0]);
         h.right.velocity = Some([0.0, -3.0, 0.0]);
         let (mut g, mut p) = (Gestures::default(), VrPad::default());
-        g.step(&h, 0.011, true, 0, &mut p);
+        g.step(&h, 0.011, true, 0.0, 0, &mut p);
         assert_eq!((p.held & btn::L1, p.pulses, p.parries), (0, btn::CROSS, 0));
         // Gestures off: nothing.
         let (mut g, mut p) = (Gestures::default(), VrPad::default());
-        g.step(&h, 0.011, false, 0, &mut p);
+        g.step(&h, 0.011, false, 0.0, 0, &mut p);
         assert_eq!(p.pulses, 0);
+    }
+
+    #[test]
+    fn snap_turn_steps_once_per_push() {
+        let mut h = hands();
+        let (mut g, mut p) = (Gestures::default(), VrPad::default());
+        h.right.stick = [0.0, 0.0];
+        g.step(&h, 0.011, false, 30.0, 0, &mut p);
+        h.right.stick = [0.9, 0.0];
+        for _ in 0..10 {
+            g.step(&h, 0.011, false, 30.0, 0, &mut p);
+        }
+        assert!((p.snap - 30f32.to_radians()).abs() < 1e-5 && p.turn == 0.0);
+        h.right.stick = [0.1, 0.0];
+        g.step(&h, 0.011, false, 30.0, 0, &mut p);
+        h.right.stick = [-0.9, 0.0];
+        g.step(&h, 0.011, false, 30.0, 0, &mut p);
+        assert!(p.snap.abs() < 1e-5);
+        // Smooth: the stick turns, no steps.
+        let (mut g, mut p) = (Gestures::default(), VrPad::default());
+        g.step(&h, 0.011, false, 0.0, 0, &mut p);
+        assert!(p.turn < -0.8 && p.snap == 0.0);
     }
 
     #[test]

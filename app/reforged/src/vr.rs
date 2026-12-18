@@ -44,6 +44,8 @@ struct Live {
     running: AtomicBool,
     /// Motion gestures on (shield up, swings, parry).
     gestures: AtomicBool,
+    /// Snap-turn step in degrees (f32 bits; 0 smooth).
+    snap_bits: AtomicU32,
     /// The controllers, for the game's next tick.
     pad: Mutex<crate::vr_hands::VrPad>,
 }
@@ -64,6 +66,7 @@ impl VrRunner {
         units_per_metre: f32,
         follow_pitch: bool,
         gestures: bool,
+        snap_deg: f32,
     ) -> Result<VrRunner, String> {
         let ctx = device.raw_vk().ok_or("VR needs the Vulkan device")?.clone();
         let name = setup.system_name.clone();
@@ -73,6 +76,7 @@ impl VrRunner {
         live.units_bits.store(units_per_metre.to_bits(), Ordering::Relaxed);
         live.follow_pitch.store(follow_pitch, Ordering::Relaxed);
         live.gestures.store(gestures, Ordering::Relaxed);
+        live.snap_bits.store(snap_deg.to_bits(), Ordering::Relaxed);
         let status = Arc::new(Mutex::new("starting".to_string()));
         let (l, st) = (live.clone(), status.clone());
         let thread = std::thread::Builder::new()
@@ -91,7 +95,8 @@ impl VrRunner {
         self.live.recenter.store(true, Ordering::Relaxed);
     }
 
-    pub fn set_view(&self, units_per_metre: f32, follow_pitch: bool, gestures: bool) {
+    pub fn set_view(&self, units_per_metre: f32, follow_pitch: bool, gestures: bool, snap_deg: f32) {
+        self.live.snap_bits.store(snap_deg.to_bits(), Ordering::Relaxed);
         self.live.units_bits.store(units_per_metre.to_bits(), Ordering::Relaxed);
         self.live.follow_pitch.store(follow_pitch, Ordering::Relaxed);
         self.live.gestures.store(gestures, Ordering::Relaxed);
@@ -104,6 +109,7 @@ impl VrRunner {
         let out = *p;
         p.pulses = 0;
         p.parries = 0;
+        p.snap = 0.0;
         out
     }
 
@@ -183,7 +189,7 @@ fn run(mut s: sor_vr::Session, device: gpu::Device, remote: sor_render::thread::
         let dt = (frame.period_ns as f32 * 1e-9).clamp(0.001, 0.05);
         let parried = sor_machine::parry::global().parried();
         let buzz = match live.pad.lock() {
-            Ok(mut p) => gestures.step(&hands, dt, live.gestures.load(Ordering::Relaxed), parried, &mut p),
+            Ok(mut p) => gestures.step(&hands, dt, live.gestures.load(Ordering::Relaxed), f32::from_bits(live.snap_bits.load(Ordering::Relaxed)), parried, &mut p),
             Err(_) => Vec::new(),
         };
         for (hand, amp, secs) in buzz {

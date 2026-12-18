@@ -175,6 +175,8 @@ struct Game {
     vr: Option<crate::vr::VrRunner>,
     /// Ticks left on each VR gesture press (`vr_hands::merge`).
     vr_pulse: [u8; 16],
+    /// VR snap turns not yet given to the orbit camera (radians).
+    vr_snap: f32,
     gpu: Option<Gpu>,
     controls: Controls,
     menus: MenuMouse,
@@ -445,6 +447,7 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         modern,
         vr: None,
         vr_pulse: [0; 16],
+        vr_snap: 0.0,
         gpu: None,
         prompts_sent: None,
         controls,
@@ -667,7 +670,7 @@ impl Game {
         let rt = RenderThread::new(renderer);
         if let (Some(x), Some(remote)) = (xr, rt.remote()) {
             let m = &self.display.modern;
-            match crate::vr::VrRunner::start(x, rt.device.clone(), remote, m.vr_units_per_metre(), m.vr_pitch, m.vr_gestures) {
+            match crate::vr::VrRunner::start(x, rt.device.clone(), remote, m.vr_units_per_metre(), m.vr_pitch, m.vr_gestures, m.vr_snap_degrees()) {
                 Ok(v) => {
                     self.vr = Some(v);
                     self.say("VR on: put the headset on (Home recentres the view)");
@@ -949,6 +952,7 @@ impl Game {
             if let Some(v) = self.vr.as_ref().filter(|v| v.running()) {
                 let vp = v.take_pad();
                 crate::vr_hands::merge(&vp, &mut self.vr_pulse, &mut pad);
+                self.vr_snap += vp.snap;
                 for _ in 0..vp.parries {
                     sor_machine::parry::global().press(0);
                 }
@@ -1199,7 +1203,7 @@ impl Game {
                 }
                 let (sx, sy) = self.stick_s;
                 Some(sor_machine::OrbitIn {
-                    yaw: mx * ORBIT_PER_COUNT,
+                    yaw: mx * ORBIT_PER_COUNT + std::mem::take(&mut self.vr_snap),
                     pitch: -my * ORBIT_PER_COUNT,
                     stick_yaw: sx * ORBIT_STICK_YAW,
                     stick_pitch: -sy * ORBIT_STICK_PITCH,
@@ -1772,7 +1776,7 @@ impl Game {
     /// Carries out what a settings change needs beyond the ini files.
     fn apply_settings(&mut self, fx: Effects) {
         if let Some(v) = &self.vr {
-            v.set_view(self.display.modern.vr_units_per_metre(), self.display.modern.vr_pitch, self.display.modern.vr_gestures);
+            v.set_view(self.display.modern.vr_units_per_metre(), self.display.modern.vr_pitch, self.display.modern.vr_gestures, self.display.modern.vr_snap_degrees());
         }
         if fx.window {
             self.display.saved_mode = None;
