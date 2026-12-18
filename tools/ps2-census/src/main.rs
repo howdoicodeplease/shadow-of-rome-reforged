@@ -63,6 +63,8 @@ struct Args {
     /// Debug-tools start place (AREA[:DOOR[:SCENE]], hex area): boot from
     /// the disc straight into that area, no snapshot needed.
     start: Option<String>,
+    /// Door jumps during the run: (frame, place).
+    warps: Vec<(u64, String)>,
     /// Translated game source, to name code that uses an unknown packet's
     /// static address.
     src: PathBuf,
@@ -72,6 +74,7 @@ const USAGE: &str = "usage: ps2-census [SCENES.ini --scene NAME | --snap FILE | 
        [--native SPEC] [--frames N] [--from F] [--list F,F..] [--blame X,Y,W,H] [--out DIR] [--top N]
   --native SPEC   SOR_NATIVE for the run (default: the suite's native, else all:native; `none` = pure GS path)
   --frames N      frames to run (default: the scene's)
+  --warp F:PLACE  at frame F, the game's own door jump to PLACE (hex area[:door[:scene]]), from a snapshot
   --start PLACE   boot from the disc into a debug-tools place (hex area, door, scene; e.g. 71:0, 20:4:1)
   --from F        census counts frames F.. only (default 2: native claims start a frame after a load)
   --list F,..     write frame-NNNNN.txt: that frame's GS events in order (draws, uploads, native marks)
@@ -100,6 +103,7 @@ fn parse_args() -> Result<Args, String> {
         top: 25,
         src: PathBuf::from("crates/sor-sim/src"),
         start: None,
+        warps: Vec::new(),
     };
     let mut it = std::env::args().skip(1);
     let need = |it: &mut dyn Iterator<Item = String>, k: &str| it.next().ok_or(format!("{k} needs a value"));
@@ -132,6 +136,11 @@ fn parse_args() -> Result<Args, String> {
             }
             "--out" => a.out = Some(need(&mut it, &k)?.into()),
             "--start" => a.start = Some(need(&mut it, &k)?),
+            "--warp" => {
+                let v = need(&mut it, &k)?;
+                let (f, p) = v.split_once(':').ok_or("--warp F:AREA[:DOOR[:SCENE]]")?;
+                a.warps.push((f.parse().map_err(|_| "--warp: frame number")?, p.to_string()));
+            }
             "--src" => a.src = need(&mut it, &k)?.into(),
             "--top" => a.top = need(&mut it, &k)?.parse().map_err(|_| "--top: number")?,
             "-h" | "--help" => return Err(USAGE.into()),
@@ -174,6 +183,8 @@ struct Plan {
     native: String,
     /// Debug-tools start place.
     debug: Option<String>,
+    /// Door jumps: (frame, place).
+    warps: Vec<(u64, String)>,
 }
 
 fn plan(a: &Args) -> Result<Plan, String> {
@@ -187,6 +198,7 @@ fn plan(a: &Args) -> Result<Plan, String> {
             pc_boot: true,
             native: a.native.clone().unwrap_or_else(|| "all:native".into()),
             debug: None,
+            warps: a.warps.clone(),
         });
     }
     if let Some(p) = &a.start {
@@ -199,6 +211,7 @@ fn plan(a: &Args) -> Result<Plan, String> {
             pc_boot: true,
             native: a.native.clone().unwrap_or_else(|| "all:native".into()),
             debug: Some(p.clone()),
+            warps: a.warps.clone(),
         });
     }
     let file = a.suite.as_ref().ok_or(USAGE)?;
@@ -223,6 +236,7 @@ fn plan(a: &Args) -> Result<Plan, String> {
         pc_boot: s.pc_boot,
         native: a.native.clone().unwrap_or_else(|| s.native.clone()),
         debug,
+        warps: s.warps.iter().cloned().chain(a.warps.iter().cloned()).collect(),
     })
 }
 
@@ -253,15 +267,17 @@ fn run(a: &Args) -> Result<(), String> {
     }
     let mut boot = Boot::new(disc, elf, opts)?;
     // Kept alive for the run: the debug tools' start hook.
-    let _debug = match &p.debug {
-        Some(place) => {
-            let place = parse_place(place)?;
-            let m = boot.machine().ok_or("no machine")?;
-            let h = sor_machine::debug::install(m);
-            h.lock().map_err(|_| "debug lock")?.start = Some(place);
-            Some(h)
+    let warps: Vec<(u64, sor_machine::debug::Place)> =
+        p.warps.iter().map(|(f, w)| parse_place(w).map(|w| (*f, w))).collect::<Result<_, _>>()?;
+    let _debug = if p.debug.is_some() || !warps.is_empty() {
+        let m = boot.machine().ok_or("no machine")?;
+        let h = sor_machine::debug::install(m);
+        if let Some(place) = &p.debug {
+            h.lock().map_err(|_| "debug lock")?.start = Some(parse_place(place)?);
         }
-        None => None,
+        Some(h)
+    } else {
+        None
     };
     let mut fe_state = None;
     if let Some(s) = &p.start {
@@ -293,6 +309,8 @@ fn run(a: &Args) -> Result<(), String> {
     let empty = Writers::new();
     let t0 = std::time::Instant::now();
     eprintln!("ps2-census: {} ({} frames, SOR_NATIVE={})", p.name, p.frames, p.native);
+    let mut mem_shadow = Box::new(sor_gs::LocalMemory::new());
+    let mut lazy_last = [0u64; 4];
     for f in 0..p.frames {
         if let Some(m) = boot.machine() {
             let buttons = p.presses.iter().filter(|q| q.0 <= f && f < q.0 + 6).fold(0u16, |acc, q| acc | q.1);
@@ -304,6 +322,10 @@ fn run(a: &Args) -> Result<(), String> {
                 }
             }
             m.plat.pads.set_input(0, input);
+            for &(_, w) in warps.iter().filter(|w| w.0 == f) {
+                let ok = sor_machine::debug::warp(m, w);
+                eprintln!("ps2-census: f{f}: warp to {:03x} {}", w.area, if ok { "requested" } else { "refused" });
+            }
         }
         let o = boot.frame();
         fe.apply_writes(&o.writes);
@@ -344,6 +366,16 @@ fn run(a: &Args) -> Result<(), String> {
         fe.vsync(field);
         let rest = fe.gs.take_commands();
         fc.commands(Src::default(), &rest, 0);
+        // As the pipeline hands memory to the renderer each frame.
+        let copied = mem_shadow.sync_from(&mut fe.gs.mem);
+        let ls = fe.gs.lazy_stats;
+        if counting {
+            fc.census.mem[0] += u64::from(copied);
+            for i in 0..4 {
+                fc.census.mem[1 + i] += ls[i] - lazy_last[i];
+            }
+        }
+        lazy_last = ls;
         if let Some(ev) = fc.events.take() {
             write_frame(&out, f, &ev, &names, a.blame, Some(m.writers.as_deref().unwrap_or(&empty)))?;
         }
@@ -427,6 +459,16 @@ fn vu1_report(c: &Census) -> String {
         kept_out as f64 / fr / 1024.0,
         c.owned_not_free_calls as f64 / fr
     );
+    let _ = writeln!(
+        s,
+        "GS memory: {} of {} frames changed its bytes (a 4 MB copy for the renderer); uploads kept off GS memory {:.1}/frame ({:.1} KB/frame), written later by {} flushes ({} uploads)",
+        c.mem[0],
+        c.frames,
+        c.mem[1] as f64 / fr,
+        c.mem[2] as f64 / fr / 1024.0,
+        c.mem[3],
+        c.mem[4]
+    );
     let _ = writeln!(s, "Front-end time here (writer map on, so slower than the game): VIF1/VU1 {:.3} ms/frame, GS {:.3} ms/frame", c.ns[0] as f64 / fr / 1e6, c.ns[1] as f64 / fr / 1e6);
     s
 }
@@ -507,6 +549,10 @@ struct Site {
 #[derive(Default)]
 struct Census {
     frames: u64,
+    /// GS memory, counted frames: 4 MB copies the renderer would get
+    /// (bytes changed), uploads kept off memory and their bytes, flushes,
+    /// uploads written by flushes.
+    mem: [u64; 5],
     /// Per frame: draws, uploads, upload bytes, owned feeds, marks.
     per_frame: Vec<(u64, [u64; 5])>,
     cur: [u64; 5],

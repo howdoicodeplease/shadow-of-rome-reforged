@@ -114,6 +114,23 @@ pub struct Gs {
     /// Pages of the upload just started, whose textures still need
     /// settling before its data changes them.
     pending_settle: Option<Vec<usize>>,
+    /// Uploads go to the texture store only: local memory gets their
+    /// bytes when something reads it ([`Gs::flush_mem`]). Page write
+    /// generations still move at upload time, so caches see the change.
+    pub lazy_mem: bool,
+    /// The data of the upload under way (lazy mode).
+    lazy_buf: Option<Vec<u8>>,
+    /// The data of the lazy upload that just ended, for its `MemWrite`.
+    lazy_last: Option<Arc<Vec<u8>>>,
+    /// Uploads not yet written to local memory, oldest first.
+    lazy_pending: Vec<(Transfer, Arc<Vec<u8>>)>,
+    lazy_pending_bytes: usize,
+    /// Something since the last [`Gs::take_mem_wanted`] may read local
+    /// memory (a texture or palette the store does not hold).
+    mem_wanted: bool,
+    /// Lazy mode counts: uploads kept off memory, their bytes, flushes,
+    /// uploads written by flushes.
+    pub lazy_stats: [u64; 4],
     commands: Vec<Command>,
     tex_cache: HashMap<u64, Arc<TexRef>>,
     tex_cache_bytes: usize,
@@ -198,6 +215,13 @@ impl Gs {
             store: crate::store::Store::default(),
             upload_memo: HashMap::new(),
             pending_settle: None,
+            lazy_mem: false,
+            lazy_buf: None,
+            lazy_last: None,
+            lazy_pending: Vec::new(),
+            lazy_pending_bytes: 0,
+            mem_wanted: false,
+            lazy_stats: [0; 4],
             commands: Vec::new(),
             tex_cache: HashMap::new(),
             tex_cache_bytes: 0,
@@ -497,6 +521,12 @@ vsyncs_seen: 0,
         let p = self.env.trxpos;
         let r = self.env.trxreg;
         self.pending_settle = None;
+        self.lazy_buf = None;
+        self.lazy_last = None;
+        // Reads and local copies see memory as the GS would.
+        if matches!(self.env.trxdir, 1 | 2) {
+            self.flush_mem_why("read-back or local copy");
+        }
         if matches!(self.env.trxdir, 0 | 2) {
             let pages = LocalMemory::pages_covered(
                 b.dpsm(),
@@ -529,6 +559,13 @@ vsyncs_seen: 0,
                     r.rrw(),
                     r.rrh(),
                 );
+                // (Not depth formats: their swapped block order can reach
+                // the page before an unaligned base, which `pages_covered`
+                // does not list.)
+                let colour = !matches!(b.dpsm(), psm::Z32 | psm::Z24 | psm::Z16 | psm::Z16S);
+                if self.lazy_mem && colour && self.transfer.active {
+                    self.lazy_buf = Some(Vec::with_capacity(self.transfer_need()));
+                }
             }
             1 => {
                 self.commands.push(Command::MemRead(MemRect {
@@ -581,7 +618,11 @@ vsyncs_seen: 0,
         self.upload_bytes += data.len() as u64;
         let t0 = self.prof.is_some().then(std::time::Instant::now);
         self.store.data(data);
-        self.feed_transfer(data);
+        if self.lazy_buf.is_some() {
+            self.feed_lazy(data);
+        } else {
+            self.feed_transfer(data);
+        }
         if let (Some(t0), Some(p)) = (t0, self.prof.as_mut()) {
             p[1] += t0.elapsed().as_nanos() as u64;
         }
@@ -599,6 +640,161 @@ vsyncs_seen: 0,
             };
             self.emit_mem_write(rect);
         }
+    }
+
+    /// Bytes of data the current transfer takes.
+    fn transfer_need(&self) -> usize {
+        let t = self.transfer;
+        (u64::from(t.w) * u64::from(t.h) * u64::from(psm::transfer_bpp(t.dpsm))).div_ceil(8) as usize
+    }
+
+    /// Lazy mode: collects the upload's data; once it is all there, the
+    /// pages it covers are marked written (unless it repeats an upload
+    /// memory already holds) and the data waits for [`Gs::flush_mem`].
+    fn feed_lazy(&mut self, data: &[u8]) {
+        let need = self.transfer_need();
+        let Some(buf) = self.lazy_buf.as_mut() else { return };
+        let take = data.len().min(need - buf.len());
+        buf.extend_from_slice(&data[..take]);
+        if buf.len() < need {
+            return;
+        }
+        let buf = Arc::new(self.lazy_buf.take().unwrap_or_default());
+        self.lazy_last = Some(buf.clone());
+        let start = self.transfer;
+        self.transfer.active = false;
+        let t = start;
+        let key = {
+            let mut a: u64 = 0x9e37_79b9_7f4a_7c15 ^ (u64::from(t.dbp) | u64::from(t.dbw) << 16 | u64::from(t.dpsm) << 32);
+            let mut b: u64 = 0xc2b2_ae3d_27d4_eb4f ^ (u64::from(t.x0) | u64::from(t.y0) << 16 | u64::from(t.w) << 32 | u64::from(t.h) << 48);
+            for c in buf.chunks(8) {
+                let mut w = [0u8; 8];
+                w[..c.len()].copy_from_slice(c);
+                let w = u64::from_le_bytes(w);
+                a = (a ^ w).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(31);
+                b = (b.rotate_left(17) ^ w).wrapping_mul(0xff51_afd7_ed55_8ccd);
+            }
+            (a, b)
+        };
+        let whole = t.x0 + t.w <= 2048 && t.y0 + t.h <= 2048;
+        if whole {
+            if let Some((pages, _)) = self.upload_memo.get(&key) {
+                if pages.iter().all(|&(p, g)| self.mem.page_gen(p) == g) {
+                    self.pending_settle = None;
+                    return;
+                }
+            }
+        }
+        if let Some(p) = self.pending_settle.take() {
+            self.settle_pages(&p);
+        }
+        let pages = LocalMemory::pages_covered(t.dpsm, t.dbp, t.dbw.max(1), t.x0, t.y0, t.w, t.h);
+        self.mem.touch_pages(&pages);
+        self.lazy_stats[0] += 1;
+        self.lazy_stats[1] += buf.len() as u64;
+        // An older held upload to exactly the same rectangle is all
+        // written over by this one.
+        let same = |t: &Transfer| (t.dbp, t.dbw, t.dpsm, t.x0, t.y0, t.w, t.h) == (start.dbp, start.dbw, start.dpsm, start.x0, start.y0, start.w, start.h);
+        if let Some(i) = self.lazy_pending.iter().position(|(t, _)| same(t)) {
+            let (_, old) = self.lazy_pending.remove(i);
+            self.lazy_pending_bytes -= old.len().min(self.lazy_pending_bytes);
+        }
+        self.lazy_pending_bytes += buf.len();
+        self.lazy_pending.push((start, buf));
+        if whole {
+            if self.upload_memo.len() >= 4096 {
+                self.upload_memo.clear();
+            }
+            let gens = pages.iter().map(|&p| (p, self.mem.page_gen(p))).collect();
+            self.upload_memo.insert(key, (gens, self.transfer));
+        }
+        // Bounded: memory catches up now and then.
+        if self.lazy_pending_bytes > 16 << 20 {
+            self.flush_mem();
+        }
+    }
+
+    /// Writes the uploads lazy mode held back into local memory, keeping
+    /// the page generations they were given at upload time.
+    pub fn flush_mem(&mut self) {
+        self.flush_mem_why("");
+    }
+
+    /// Writes the held-back uploads up to the last one over `pages` (the
+    /// rest stay held: none of them is over those pages, and they come
+    /// after everything written, so order is kept).
+    fn flush_mem_rect(&mut self, p: u8, bp: u32, bw: u32, x: u32, y: u32, w: u32, h: u32, why: &str) {
+        if self.lazy_pending.is_empty() {
+            return;
+        }
+        let want = crate::mem::blocks_covered(p, bp, bw, x, y, w, h);
+        let over = |t: &Transfer| {
+            crate::mem::blocks_covered(t.dpsm, t.dbp, t.dbw, t.x0, t.y0, t.w, t.h)
+                .iter()
+                .any(|b| want.binary_search(b).is_ok())
+        };
+        let Some(last) = self.lazy_pending.iter().rposition(|(t, _)| over(t)) else { return };
+        if last + 1 == self.lazy_pending.len() {
+            self.flush_mem_why(why);
+            return;
+        }
+        let rest = self.lazy_pending.split_off(last + 1);
+        self.flush_mem_why(why);
+        self.lazy_pending_bytes = rest.iter().map(|(_, d)| d.len()).sum();
+        self.lazy_pending = rest;
+    }
+
+
+    fn flush_mem_why(&mut self, why: &str) {
+        if self.lazy_pending.is_empty() {
+            return;
+        }
+        if lazy_why() {
+            let (t, _) = &self.lazy_pending[self.lazy_pending.len() - 1];
+            eprintln!("gs lazy flush ({why}): {} uploads, last dbp {:#x} psm {:#x} {}x{} frame page {}", self.lazy_pending.len(), t.dbp, t.dpsm, t.w, t.h,
+                LocalMemory::pages_covered(t.dpsm, t.dbp, t.dbw.max(1), t.x0, t.y0, t.w, t.h).iter().any(|&p| self.frame_pages[p % crate::mem::PAGES]));
+        }
+        let gens = self.mem.gens().to_vec();
+        for (start, data) in std::mem::take(&mut self.lazy_pending) {
+            let mut t = start;
+            t.feed(&mut self.mem, &data);
+            self.lazy_stats[3] += 1;
+        }
+        self.mem.set_gens(&gens);
+        self.lazy_pending_bytes = 0;
+        self.lazy_stats[2] += 1;
+    }
+
+    /// Turns lazy uploads on or off (off writes what is held back).
+    pub fn set_lazy_mem(&mut self, on: bool) {
+        if !on {
+            self.flush_mem();
+        }
+        self.lazy_mem = on;
+    }
+
+    /// Local memory's bytes with every held-back upload written in.
+    pub fn mem_bytes_now(&self) -> std::borrow::Cow<'_, [u8]> {
+        if self.lazy_pending.is_empty() {
+            return std::borrow::Cow::Borrowed(&self.mem.bytes);
+        }
+        let mut m = self.mem.clone();
+        for (start, data) in &self.lazy_pending {
+            let mut t = *start;
+            t.feed(&mut m, data);
+        }
+        std::borrow::Cow::Owned(m.bytes)
+    }
+
+    /// Whether anything since the last call may read local memory
+    /// (then [`Gs::flush_mem`] before handing memory on).
+    pub fn take_mem_wanted(&mut self) -> bool {
+        std::mem::take(&mut self.mem_wanted)
+    }
+
+    /// Uploads waiting for [`Gs::flush_mem`].
+    pub fn mem_pending(&self) -> usize {
+        self.lazy_pending.len()
     }
 
     fn settle_pages(&mut self, pages: &[usize]) {
@@ -685,13 +881,34 @@ vsyncs_seen: 0,
     }
 
     fn emit_mem_write_inner(&mut self, rect: MemRect) {
-        let pixels = if matches!(rect.psm, psm::CT32 | psm::CT24 | psm::CT16 | psm::CT16S)
+        let lazy_data = self.lazy_last.take();
+        let pixels = if !self.draws_enabled {
+            // Data a native renderer item owns (draws off): the item draws
+            // the picture, not this transfer.
+            None
+        } else if let Some(data) = lazy_data.filter(|_| matches!(rect.psm, psm::CT32 | psm::CT24 | psm::CT16 | psm::CT16S) && rect.w > 0 && rect.h > 0)
+            .filter(|_| LocalMemory::pages_covered(rect.psm, rect.bp, rect.bw.max(1), rect.x, rect.y, rect.w, rect.h).iter().any(|&p| self.frame_pages[p % crate::mem::PAGES]))
+        {
+            // A lazy upload: its pixels from its own data, in transfer
+            // order (what memory will hold there).
+            let bpp = psm::transfer_bpp(rect.psm) as usize / 8;
+            let n = (rect.w * rect.h) as usize;
+            let mut px = Vec::with_capacity(n);
+            for i in 0..n {
+                let b = &data[(i * bpp).min(data.len())..((i + 1) * bpp).min(data.len())];
+                let mut w = [0u8; 4];
+                w[..b.len()].copy_from_slice(b);
+                px.push(tex::fb_to_rgba(rect.psm, u32::from_le_bytes(w)));
+            }
+            Some(Arc::new(px))
+        } else if matches!(rect.psm, psm::CT32 | psm::CT24 | psm::CT16 | psm::CT16S)
             && rect.w > 0
             && rect.h > 0
             && LocalMemory::pages_covered(rect.psm, rect.bp, rect.bw.max(1), rect.x, rect.y, rect.w, rect.h)
                 .iter()
                 .any(|&p| self.frame_pages[p % crate::mem::PAGES])
         {
+            self.flush_mem_why("upload to frame pages");
             let mut px = Vec::with_capacity((rect.w * rect.h) as usize);
             for y in 0..rect.h {
                 for x in 0..rect.w {
@@ -709,9 +926,6 @@ vsyncs_seen: 0,
         } else {
             None
         };
-        // Data a native renderer item owns (draws off): memory is still
-        // written, but the item draws the picture, not this transfer.
-        let pixels = pixels.filter(|_| self.draws_enabled);
         self.commands.push(Command::MemWrite { rect, pixels });
     }
 
@@ -768,6 +982,10 @@ vsyncs_seen: 0,
             (c.cou() * 16, c.cov(), n, 1, c.cbw().max(1))
         };
         let src = self.store.find(rpsm, t.cbp(), sbw, sx, sy, sw, sh, &self.mem);
+        if src.is_none() {
+            self.flush_mem_rect(rpsm, t.cbp(), sbw, sx, sy, sw, sh, "palette not in store");
+            self.mem_wanted = true;
+        }
         crate::store::count_clut(src.is_some());
         if src.is_none() && crate::store::logging() && crate::store::stats().clut_fallback <= 100 {
             eprintln!("tex-store: palette from GS memory: cbp {:#x} cpsm {:#x} csm {} psm {:#x} frame page {}", t.cbp(), t.cpsm(), t.csm(), t.psm(),
@@ -901,6 +1119,12 @@ vsyncs_seen: 0,
         let src = self.store.find(t.psm(), t.tbp0(), t.tbw(), 0, 0, t.width(), t.height(), &self.mem);
         // Decoded when a backend first asks (see `TexRef`).
         let target = src.is_none() && pages.iter().any(|&p| self.frame_pages[p % crate::mem::PAGES]);
+        // Decoded from memory: it must hold every upload over it (not a
+        // render target: backends sample their own picture of it).
+        if src.is_none() && !target {
+            self.flush_mem_rect(t.psm(), t.tbp0(), t.tbw(), 0, 0, t.width(), t.height(), "texture not in store");
+            self.mem_wanted = true;
+        }
         let mut tx = TexRef::new(t, texa, pal, pages, src);
         tx.target = target;
         let tx = Arc::new(tx);
@@ -1517,6 +1741,65 @@ mod tests {
         ));
     }
 
+    /// Uploads of several formats and sizes, split over chunks, some
+    /// repeated: lazy mode must end with the same memory bytes, and its
+    /// textures must read the same texels.
+    #[test]
+    fn lazy_uploads_match_memory_writes() {
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut ups = Vec::new();
+        for i in 0..60u64 {
+            let p = [psm::CT32, psm::CT16, psm::T8, psm::T4, psm::CT24][(rnd() % 5) as usize];
+            let (w, h) = (8 << (rnd() % 4), 4 << (rnd() % 4));
+            let bp = (rnd() % 64) as u32 * 32;
+            let bytes = (w * h * u64::from(psm::transfer_bpp(p))).div_ceil(8);
+            let qws = bytes.div_ceil(16);
+            let data: Vec<u8> = (0..qws * 16).map(|_| rnd() as u8).collect();
+            let repeat = i > 0 && rnd() % 4 == 0;
+            if repeat {
+                let last: &(u8, u64, u64, u32, Vec<u8>) = &ups[ups.len() - 1];
+                ups.push(last.clone());
+            } else {
+                ups.push((p, w, h, bp, data));
+            }
+        }
+        let run = |lazy: bool| {
+            let mut gs = Gs::new();
+            gs.set_lazy_mem(lazy);
+            for (p, w, h, bp, data) in &ups {
+                gs.write_reg(BITBLTBUF, (u64::from(*bp) << 32) | (4u64 << 48) | (u64::from(*p) << 56));
+                gs.write_reg(TRXPOS, 0);
+                gs.write_reg(TRXREG, w | (h << 32));
+                gs.write_reg(TRXDIR, 0);
+                // In two IMAGE packets when it is long enough.
+                let qws = data.len() / 16;
+                let cut = if qws > 1 { qws / 2 } else { qws };
+                for (a, b) in [(0, cut), (cut, qws)] {
+                    if b > a {
+                        let mut pkt = qw((b - a) as u64 | (1 << 15) | (2u64 << 58), 0);
+                        pkt.extend_from_slice(&data[a * 16..b * 16]);
+                        gs.feed_path(3, &pkt);
+                    }
+                }
+            }
+            let bytes = gs.mem_bytes_now().into_owned();
+            gs.flush_mem();
+            assert_eq!(bytes, gs.mem.bytes, "flush writes what mem_bytes_now showed");
+            (bytes, gs.lazy_stats)
+        };
+        let (eager, s0) = run(false);
+        let (lazy, s1) = run(true);
+        assert_eq!(s0[0], 0);
+        assert!(s1[0] > 0, "lazy uploads held back");
+        assert!(eager == lazy, "same memory bytes");
+    }
+
     #[test]
     fn strip_shares_vertices() {
         let mut gs = Gs::new();
@@ -1538,3 +1821,8 @@ fn regcount_on() -> bool {
 
 /// Debug: register writes by [owned?][register] (SOR_GS_REGCOUNT).
 pub static REGCOUNT: [[std::sync::atomic::AtomicU64; 256]; 2] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 256] }; 2];
+
+fn lazy_why() -> bool {
+    static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *E.get_or_init(|| std::env::var_os("SOR_LAZY_WHY").is_some())
+}

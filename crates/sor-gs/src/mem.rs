@@ -113,6 +113,15 @@ pub struct LocalMemory {
     /// Content hash of each page, kept until the page is written
     /// (see [`LocalMemory::page_hash`]).
     hashes: Vec<PageHash>,
+    /// Names the bytes as they are (see [`LocalMemory::sync_from`]); a
+    /// write makes it stale (`bytes_dirty`), a new one is taken when asked.
+    bytes_id: u64,
+    bytes_dirty: bool,
+}
+
+fn next_bytes_id() -> u64 {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// A page's remembered content hash: `ok` is cleared by every write to the
@@ -145,6 +154,8 @@ impl Clone for LocalMemory {
             gen: self.gen.clone(),
             counter: self.counter,
             hashes,
+            bytes_id: if self.bytes_dirty { next_bytes_id() } else { self.bytes_id },
+            bytes_dirty: false,
         }
     }
 }
@@ -153,11 +164,36 @@ impl LocalMemory {
     /// Becomes a copy of `o` without allocating.
     pub fn copy_from(&mut self, o: &LocalMemory) {
         self.bytes.copy_from_slice(&o.bytes);
+        self.bytes_id = next_bytes_id();
+        self.bytes_dirty = false;
         self.gen.copy_from_slice(&o.gen);
         self.counter = o.counter;
         for (h, o) in self.hashes.iter().zip(&o.hashes) {
             h.copy(o);
         }
+    }
+
+    /// Becomes a copy of `o`, copying the 4 MB of bytes only when they
+    /// changed since this one last took them from `o` (the per-frame copy
+    /// for the renderer: with uploads kept in the texture store, memory
+    /// bytes rarely change).
+    pub fn sync_from(&mut self, o: &mut LocalMemory) -> bool {
+        if o.bytes_dirty {
+            o.bytes_id = next_bytes_id();
+            o.bytes_dirty = false;
+        }
+        let copy = self.bytes_dirty || self.bytes_id != o.bytes_id;
+        if copy {
+            self.bytes.copy_from_slice(&o.bytes);
+        }
+        self.bytes_id = o.bytes_id;
+        self.bytes_dirty = false;
+        self.gen.copy_from_slice(&o.gen);
+        self.counter = o.counter;
+        for (h, o) in self.hashes.iter().zip(&o.hashes) {
+            h.copy(o);
+        }
+        copy
     }
 
     /// A 128-bit hash of the bytes of `page`, computed once after each
@@ -205,6 +241,8 @@ impl LocalMemory {
             gen: vec![0; PAGES],
             counter: 0,
             hashes: (0..PAGES).map(|_| PageHash::default()).collect(),
+            bytes_id: next_bytes_id(),
+            bytes_dirty: false,
         }
     }
 
@@ -228,13 +266,37 @@ impl LocalMemory {
     fn touch(&mut self, byte_addr: usize) {
         self.counter = self.counter.wrapping_add(1);
         let page = (byte_addr >> 13) % PAGES;
+        self.bytes_dirty = true;
         self.gen[page] = self.counter;
         *self.hashes[page].ok.get_mut() = false;
+    }
+
+    /// Marks `pages` as written (one new generation), without changing
+    /// their bytes: lazy uploads, whose bytes come later.
+    pub fn touch_pages(&mut self, pages: &[usize]) {
+        self.counter = self.counter.wrapping_add(1);
+        for &p in pages {
+            let p = p % PAGES;
+            self.gen[p] = self.counter;
+            *self.hashes[p].ok.get_mut() = false;
+        }
+    }
+
+    /// Every page's write generation.
+    pub fn gens(&self) -> &[u32] {
+        &self.gen
+    }
+
+    /// Puts back generations from [`LocalMemory::gens`] (after writing
+    /// bytes whose change the generations already carry).
+    pub fn set_gens(&mut self, gens: &[u32]) {
+        self.gen.copy_from_slice(&gens[..PAGES]);
     }
 
     /// Marks every page as written (after loading a whole memory image).
     pub fn touch_all(&mut self) {
         self.counter = self.counter.wrapping_add(1);
+        self.bytes_dirty = true;
         self.gen.fill(self.counter);
         for h in &mut self.hashes {
             *h.ok.get_mut() = false;
@@ -447,6 +509,38 @@ pub fn byte_addr(p: u8, bp: u32, bw: u32, x: u32, y: u32) -> usize {
         psm::Z32 | psm::Z24 => LocalMemory::addr32z(bp, bw, x, y),
         _ => LocalMemory::addr32(bp, bw, x, y),
     }
+}
+
+/// Width and height of a 256-byte block in format `p`.
+pub const fn block_size(p: u8) -> (u32, u32) {
+    match p {
+        psm::CT16 | psm::CT16S | psm::Z16 | psm::Z16S => (16, 8),
+        psm::T8 => (16, 16),
+        psm::T4 => (32, 16),
+        _ => (8, 8),
+    }
+}
+
+/// The 256-byte blocks (byte address / 256) a rectangle of buffer
+/// (`bp`, `bw`, `p`) touches, sorted.
+pub fn blocks_covered(p: u8, bp: u32, bw: u32, x: u32, y: u32, w: u32, h: u32) -> Vec<u32> {
+    let (bx, by) = block_size(p);
+    let mut out = Vec::new();
+    if w == 0 || h == 0 {
+        return out;
+    }
+    let mut yy = y - y % by;
+    while yy < y + h {
+        let mut xx = x - x % bx;
+        while xx < x + w {
+            out.push((byte_addr(p, bp, bw.max(1), xx % 2048, yy % 2048) >> 8) as u32);
+            xx += bx;
+        }
+        yy += by;
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 /// A host→local transfer in progress (`TRXDIR = 0`).

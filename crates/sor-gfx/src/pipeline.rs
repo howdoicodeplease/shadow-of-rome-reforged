@@ -532,6 +532,10 @@ fn vu1_stage(
     }
 }
 
+/// Whole 4 MB copies of GS memory made for the renderer so far (one per
+/// frame whose memory bytes changed).
+pub static MEM_COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn gs_stage(rx: Receiver<GsMsg>, tx: SyncSender<Frame>, spare: Receiver<Box<LocalMemory>>) {
     let mut gs = Gs::new();
     while let Ok(msg) = rx.recv() {
@@ -548,6 +552,7 @@ fn gs_stage(rx: Receiver<GsMsg>, tx: SyncSender<Frame>, spare: Receiver<Box<Loca
             }
         };
         let t0 = Instant::now();
+        gs.set_lazy_mem(crate::native::lazy_mem());
         for item in msg.items {
             match item {
                 Item::Path(p, data, true) => gs.feed_path(p, &data),
@@ -585,7 +590,11 @@ fn gs_stage(rx: Receiver<GsMsg>, tx: SyncSender<Frame>, spare: Receiver<Box<Loca
         // Textures these draws hold now decode from the copy below.
         gs.detach_textures();
         let mut mem = spare.try_recv().unwrap_or_default();
-        mem.copy_from(&gs.mem);
+        // Only the page generations when the bytes are unchanged (uploads
+        // go to the texture store; see `Gs::lazy_mem`).
+        if mem.sync_from(&mut gs.mem) {
+            MEM_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let frame = Frame {
             commands,
             mem,

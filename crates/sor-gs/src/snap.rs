@@ -41,7 +41,7 @@ impl Gs {
         let mut b = Vec::with_capacity(SIZE + 4096);
         b.extend_from_slice(MAGIC);
         b.extend_from_slice(&crate::record::general_regs(self));
-        b.extend_from_slice(&self.mem.bytes);
+        b.extend_from_slice(&self.mem_bytes_now());
         let p = &self.priv_regs;
         for v in [p.pmode, p.smode1, p.smode2, p.dispfb[0], p.dispfb[1], p.display[0], p.display[1], p.bgcolor, p.csr] {
             put(&mut b, v);

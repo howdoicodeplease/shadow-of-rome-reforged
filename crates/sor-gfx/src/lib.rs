@@ -284,6 +284,7 @@ impl Frontend {
         }
         self.gs.vsync(field);
         self.vu1_gate.vsync();
+        self.gs.set_lazy_mem(native::lazy_mem());
         if let Some(t) = self.times.as_mut() {
             t.2 += 1;
             if t.2 % 60 == 0 {

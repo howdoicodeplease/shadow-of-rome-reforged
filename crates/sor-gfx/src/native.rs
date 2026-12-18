@@ -252,3 +252,11 @@ mod gate_tests {
         assert!(!g.off());
     }
 }
+
+/// Uploads kept off GS memory (texture store only, memory written when
+/// something reads it): with native items resolved at their marks and the
+/// PC texture store on. `SOR_GS_MEM_LAZY=0` writes every upload as before.
+pub fn lazy_mem() -> bool {
+    static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *E.get_or_init(|| std::env::var("SOR_GS_MEM_LAZY").map_or(true, |v| v != "0")) && sor_native::declared::at_mark() && sor_gs::store::enabled()
+}

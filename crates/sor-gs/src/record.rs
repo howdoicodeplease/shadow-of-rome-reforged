@@ -110,7 +110,7 @@ impl Recorder {
         out.write_all(&header)?;
         out.write_all(&9u32.to_le_bytes())?;
         out.write_all(&general_regs(gs))?;
-        out.write_all(&gs.mem.bytes)?;
+        out.write_all(&gs.mem_bytes_now())?;
         out.write_all(&[0u8; 4 * 20])?;
         out.write_all(&1.0f32.to_le_bytes())?;
         out.write_all(&priv_block(&gs.priv_regs))?;
