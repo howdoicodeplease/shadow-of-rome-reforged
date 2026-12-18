@@ -1,20 +1,58 @@
-//! GPU time per part of a frame (`SOR_GPU_PROF=1`), from timestamp queries
-//! written between the renderer's steps. Each mark's time is the GPU time
-//! since the mark before it in the same frame, so it names the work that
-//! just ran ("after X"). Frames between ticks are summed apart. Every 60
-//! presented frames a table goes to stderr. Reads the timestamps back by
-//! waiting for the GPU after each frame: a diagnostic, not for play.
+//! GPU time per part of a frame, from timestamp queries written between
+//! the renderer's steps. Each mark's time is the GPU time since the mark
+//! before it in the same frame, so it names the work that just ran ("after
+//! X"). Frames between ticks are summed apart.
+//!
+//! Always on, cheaply: one presented frame in [`EVERY`] is timed and read
+//! back later through buffer mapping (never by waiting), and the last
+//! table is kept for bug reports ([`gpu_profile_text`]). `SOR_GPU_PROF=1`:
+//! every frame, and the table goes to stderr every 60 timed frames.
 
 use crate::Renderer;
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
-const N: u32 = 1024;
+/// Marks per timed frame.
+const N: u32 = 512;
+/// Timed frames that can wait for their read-back at once.
+const RING: usize = 3;
+/// One presented frame in this many is timed (without `SOR_GPU_PROF`).
+const EVERY: u64 = 8;
 
-pub(crate) struct GpuProf {
+/// The last table (see [`gpu_profile_text`]).
+static TEXT: Mutex<String> = Mutex::new(String::new());
+
+/// GPU time by step, ms per frame, for bug reports: one line for game
+/// frames, one for in-between frames. Empty until enough frames were timed.
+pub fn gpu_profile_text() -> String {
+    TEXT.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+struct Slot {
     set: gpu::QuerySet,
     resolve: gpu::Buffer,
     read: gpu::Buffer,
+    busy: Arc<AtomicBool>,
+}
+
+/// One timed frame waiting for its read-back.
+struct Waiting {
+    slot: usize,
     labels: Vec<&'static str>,
+    between: bool,
+    ready: Arc<AtomicBool>,
+}
+
+pub(crate) struct GpuProf {
+    slots: Vec<Slot>,
+    /// The slot this frame's marks go to (none: frame not timed).
+    cur: Option<usize>,
+    labels: Vec<&'static str>,
+    waiting: Vec<Waiting>,
+    every: u64,
+    shown: u64,
+    verbose: bool,
     period: f32,
     frames: [u32; 2],
     sums: [BTreeMap<&'static str, (f64, u32)>; 2],
@@ -23,21 +61,105 @@ pub(crate) struct GpuProf {
 
 impl GpuProf {
     pub(crate) fn new(device: &gpu::Device, queue: &gpu::Queue) -> Option<GpuProf> {
-        if std::env::var_os("SOR_GPU_PROF").is_none() || !device.features().contains(gpu::Features::TIMESTAMP_QUERY) {
+        if std::env::var("SOR_GPU_PROF").is_ok_and(|v| v == "0") || !device.features().contains(gpu::Features::TIMESTAMP_QUERY) {
             return None;
         }
-        let set = device.create_query_set(&gpu::QuerySetDescriptor { label: Some("gpu prof"), ty: gpu::QueryType::Timestamp, count: N });
+        let verbose = std::env::var_os("SOR_GPU_PROF").is_some();
         let buf = |usage, label| device.create_buffer(&gpu::BufferDescriptor { label: Some(label), size: u64::from(N) * 8, usage, mapped_at_creation: false });
+        let slots = (0..RING)
+            .map(|_| Slot {
+                set: device.create_query_set(&gpu::QuerySetDescriptor { label: Some("gpu prof"), ty: gpu::QueryType::Timestamp, count: N }),
+                resolve: buf(gpu::BufferUsages::QUERY_RESOLVE | gpu::BufferUsages::COPY_SRC, "gpu prof resolve"),
+                read: buf(gpu::BufferUsages::MAP_READ | gpu::BufferUsages::COPY_DST, "gpu prof read"),
+                busy: Arc::new(AtomicBool::new(false)),
+            })
+            .collect();
         Some(GpuProf {
-            set,
-            resolve: buf(gpu::BufferUsages::QUERY_RESOLVE | gpu::BufferUsages::COPY_SRC, "gpu prof resolve"),
-            read: buf(gpu::BufferUsages::MAP_READ | gpu::BufferUsages::COPY_DST, "gpu prof read"),
+            slots,
+            cur: None,
             labels: Vec::new(),
+            waiting: Vec::new(),
+            every: if verbose { 1 } else { EVERY },
+            shown: 0,
+            verbose,
             period: queue.get_timestamp_period(),
             frames: [0; 2],
             sums: Default::default(),
             totals: [0.0; 2],
         })
+    }
+
+    /// Picks a free slot for the next frame when it is one to time.
+    fn next_frame(&mut self) {
+        self.labels.clear();
+        self.cur = None;
+        self.shown += 1;
+        if self.shown % self.every != 0 {
+            return;
+        }
+        self.cur = self.slots.iter().position(|s| !s.busy.load(Ordering::Acquire));
+        if let Some(i) = self.cur {
+            self.slots[i].busy.store(true, Ordering::Release);
+        }
+    }
+
+    /// Adds up the frames whose read-back arrived.
+    fn collect(&mut self) {
+        let mut i = 0;
+        while i < self.waiting.len() {
+            if !self.waiting[i].ready.load(Ordering::Acquire) {
+                i += 1;
+                continue;
+            }
+            let w = self.waiting.swap_remove(i);
+            let s = &self.slots[w.slot];
+            let n = w.labels.len();
+            let ts: Vec<u64> = match s.read.slice(..).get_mapped_range() {
+                Ok(d) => d[..n * 8].chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap_or_default())).collect(),
+                Err(_) => Vec::new(),
+            };
+            s.read.unmap();
+            s.busy.store(false, Ordering::Release);
+            let k = w.between as usize;
+            let period = f64::from(self.period);
+            let ms = |a: u64, b: u64| b.saturating_sub(a) as f64 * period / 1e6;
+            if ts.len() == n && n >= 2 && ms(ts[0], ts[n - 1]) < 1000.0 {
+                for j in 1..n {
+                    let e = self.sums[k].entry(w.labels[j]).or_default();
+                    e.0 += ms(ts[j - 1], ts[j]);
+                    e.1 += 1;
+                }
+                self.totals[k] += ms(ts[0], ts[n - 1]);
+                self.frames[k] += 1;
+            }
+        }
+        if self.frames[0] + self.frames[1] >= 60 {
+            let mut lines = Vec::new();
+            for k in 0..2 {
+                if self.frames[k] == 0 {
+                    continue;
+                }
+                let f = f64::from(self.frames[k]);
+                let mut rows: Vec<_> = std::mem::take(&mut self.sums[k]).into_iter().collect();
+                rows.sort_by(|a, b| b.1 .0.total_cmp(&a.1 .0));
+                let list: Vec<String> = rows.iter().filter(|r| r.1 .0 / f >= 0.01).map(|(l, (t, c))| format!("{l} {:.2} ({:.1}x)", t / f, f64::from(*c) / f)).collect();
+                lines.push(format!(
+                    "GPU by step, {} frames ({} timed): {:.2} ms/frame; {}",
+                    if k == 0 { "game" } else { "in-between" },
+                    self.frames[k],
+                    self.totals[k] / f,
+                    list.join(", ")
+                ));
+                self.totals[k] = 0.0;
+                self.frames[k] = 0;
+            }
+            if self.verbose {
+                for l in &lines {
+                    eprintln!("{l}");
+                }
+            }
+            *TEXT.lock().unwrap_or_else(|e| e.into_inner()) = lines.join("\n");
+        }
     }
 }
 
@@ -45,16 +167,17 @@ impl Renderer {
     /// A timestamp in `enc` closing the work recorded since the last mark.
     pub(crate) fn gmark(&mut self, enc: &mut gpu::CommandEncoder, label: &'static str) {
         let Some(p) = self.gprof.as_mut() else { return };
+        let Some(slot) = p.cur else { return };
         let i = p.labels.len() as u32;
         if i < N {
-            enc.write_timestamp(&p.set, i);
+            enc.write_timestamp(&p.slots[slot].set, i);
             p.labels.push(label);
         }
     }
 
     /// [`gmark`] in an encoder of its own (no encoder at hand).
     pub(crate) fn gmark_now(&mut self, label: &'static str) {
-        if self.gprof.is_none() {
+        if self.gprof.as_ref().is_none_or(|p| p.cur.is_none()) {
             return;
         }
         let mut enc = self.device.create_command_encoder(&Default::default());
@@ -87,56 +210,31 @@ impl Renderer {
         }
     }
 
-    /// After a presented frame: reads its marks back and adds them up.
+    /// After a presented frame: asks for its marks back (when it was
+    /// timed), adds up the frames whose marks arrived, and picks whether
+    /// the next frame is timed.
     pub(crate) fn gprof_end(&mut self, between: bool) {
         let Some(p) = self.gprof.as_mut() else { return };
-        let n = p.labels.len() as u32;
-        if n < 2 {
-            p.labels.clear();
-            return;
-        }
-        let mut enc = self.device.create_command_encoder(&Default::default());
-        enc.resolve_query_set(&p.set, 0..n, &p.resolve, 0);
-        enc.copy_buffer_to_buffer(&p.resolve, 0, &p.read, 0, u64::from(n) * 8);
-        self.queue.submit([enc.finish()]);
-        p.read.map_async(gpu::MapMode::Read, .., |_| {});
-        let _ = self.device.poll(gpu::PollType::wait_indefinitely());
-        let ts: Vec<u64> = match p.read.slice(..).get_mapped_range() {
-            Ok(d) => d[..n as usize * 8].chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap_or_default())).collect(),
-            Err(_) => Vec::new(),
-        };
-        p.read.unmap();
-        let k = between as usize;
-        let labels = std::mem::take(&mut p.labels);
-        let ms = |a: u64, b: u64| b.saturating_sub(a) as f64 * f64::from(p.period) / 1e6;
-        if ts.len() == n as usize {
-            for i in 1..ts.len() {
-                let e = p.sums[k].entry(labels[i]).or_default();
-                e.0 += ms(ts[i - 1], ts[i]);
-                e.1 += 1;
-            }
-            p.totals[k] += ms(ts[0], ts[ts.len() - 1]);
-            p.frames[k] += 1;
-        }
-        if p.frames[0] + p.frames[1] >= 60 {
-            for k in 0..2 {
-                if p.frames[k] == 0 {
-                    continue;
-                }
-                let f = f64::from(p.frames[k]);
-                let mut rows: Vec<_> = std::mem::take(&mut p.sums[k]).into_iter().collect();
-                rows.sort_by(|a, b| b.1 .0.total_cmp(&a.1 .0));
-                let list: Vec<String> = rows.iter().filter(|r| r.1 .0 / f >= 0.01).map(|(l, (t, c))| format!("{l} {:.2} ({:.1}x)", t / f, f64::from(*c) / f)).collect();
-                eprintln!(
-                    "gpu prof {} over {} frames: {:.2} ms/frame marked; {}",
-                    if k == 0 { "tick" } else { "between" },
-                    p.frames[k],
-                    p.totals[k] / f,
-                    list.join(", ")
-                );
-                p.totals[k] = 0.0;
-                p.frames[k] = 0;
+        if let Some(slot) = p.cur.take() {
+            let labels = std::mem::take(&mut p.labels);
+            let n = labels.len() as u32;
+            if n >= 2 {
+                let s = &p.slots[slot];
+                let mut enc = self.device.create_command_encoder(&Default::default());
+                enc.resolve_query_set(&s.set, 0..n, &s.resolve, 0);
+                enc.copy_buffer_to_buffer(&s.resolve, 0, &s.read, 0, u64::from(n) * 8);
+                self.queue.submit([enc.finish()]);
+                let ready = Arc::new(AtomicBool::new(false));
+                let r = Arc::clone(&ready);
+                s.read.map_async(gpu::MapMode::Read, .., move |_| r.store(true, Ordering::Release));
+                p.waiting.push(Waiting { slot, labels, between, ready });
+            } else {
+                p.slots[slot].busy.store(false, Ordering::Release);
             }
         }
+        let _ = self.device.poll(gpu::PollType::Poll);
+        let p = self.gprof.as_mut().expect("checked");
+        p.collect();
+        p.next_frame();
     }
 }

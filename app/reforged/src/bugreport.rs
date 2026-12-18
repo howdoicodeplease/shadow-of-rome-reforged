@@ -240,6 +240,11 @@ fn write_report(root: &Path, game_dir: &Path, folder: &Path, name: &str, when: u
     for l in c.fps.iter().filter(|l| !l.is_empty()) {
         let _ = writeln!(t, "{l}");
     }
+    // Where the GPU's time goes, by renderer step (`sor_render::gpu_prof`).
+    let gpu = sor_render::gpu_profile_text();
+    if !gpu.is_empty() {
+        let _ = writeln!(t, "{gpu}");
+    }
     let _ = writeln!(t, "\n[environment]");
     let mut env: Vec<(String, String)> = std::env::vars().filter(|(k, _)| k.starts_with("SOR_")).collect();
     env.sort();

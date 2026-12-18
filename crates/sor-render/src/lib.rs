@@ -67,6 +67,7 @@ pub use taa::{dlss_built, AntiAliasing, UpscaleQuality};
 mod replay;
 mod pc_frame;
 mod gpu_prof;
+pub use gpu_prof::gpu_profile_text;
 pub mod post;
 
 pub use thread::RenderThread;
