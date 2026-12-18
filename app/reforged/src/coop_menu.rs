@@ -18,8 +18,80 @@ use sor_machine::coop_title::{self, Line, TitleHandle};
 use sor_machine::Machine;
 use sor_platform::pad::PadInput;
 
+use crate::gamepad::{Assign, Device};
 use crate::input::btn;
 use crate::ui::{rgb, Canvas, Face, Fonts, Rgba};
+
+/// One device as the assign screen sees it this frame.
+#[derive(Debug, Clone)]
+pub struct DevIn {
+    pub dev: Device,
+    pub name: String,
+    /// PS2 buttons by position (Cross = bottom face button / Space).
+    pub buttons: u16,
+}
+
+/// The assign screen: who plays with what.
+struct AssignScreen {
+    item: Item,
+    /// Seats in order, no gaps: (device, name).
+    seats: Vec<(Device, String)>,
+    prev: Vec<(Device, u16)>,
+}
+
+impl AssignScreen {
+    fn need(&self) -> usize {
+        if self.item == Item::Versus {
+            2
+        } else {
+            1
+        }
+    }
+
+    fn view(&self) -> AssignView {
+        let mut names: [Option<String>; 4] = Default::default();
+        for (k, (_, n)) in self.seats.iter().enumerate().take(4) {
+            names[k] = Some(n.clone());
+        }
+        AssignView { item: self.item, names, ready: self.seats.len() >= self.need() }
+    }
+}
+
+/// What the assign screen shows.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct AssignView {
+    pub item: Item,
+    pub names: [Option<String>; 4],
+    pub ready: bool,
+}
+
+/// What the screen does with one frame of a device's buttons. Pure, for
+/// tests: (seats after, begin, back).
+fn assign_step(seats: &mut Vec<(Device, String)>, d: &DevIn, new: u16, need: usize) -> (bool, bool) {
+    let at = seats.iter().position(|(x, _)| *x == d.dev);
+    match at {
+        None => {
+            if new & (btn::CROSS | btn::START) != 0 && seats.len() < 4 {
+                seats.push((d.dev, d.name.clone()));
+            } else if new & (btn::CIRCLE | btn::TRIANGLE) != 0 && seats.is_empty() {
+                return (false, true);
+            }
+        }
+        Some(k) => {
+            if new & btn::START != 0 && seats.len() >= need {
+                return (true, false);
+            }
+            if new & (btn::CIRCLE | btn::TRIANGLE) != 0 {
+                seats.remove(k);
+            } else if new & btn::LEFT != 0 && k > 0 {
+                seats.swap(k, k - 1);
+            } else if new & btn::RIGHT != 0 && k + 1 < seats.len() {
+                seats.swap(k, k + 1);
+            }
+        }
+    }
+    (false, false)
+}
 
 /// The first arena (Story: "First Battle"), where Survive Together runs.
 pub const WAVES_AREA: u16 = 0x071;
@@ -31,7 +103,7 @@ const NOTE: Rgba = rgb(0xe9dcc2, 0.92);
 const GOLD: Rgba = rgb(0xe8c873, 1.0);
 const SHADOW: Rgba = [0.0, 0.0, 0.0, 0.6];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Item {
     Story,
     Survive,
@@ -55,7 +127,7 @@ impl Item {
         match self {
             Item::Story => "The whole story with a friend. Player 2 can drop in at any time.",
             Item::Survive => "Endless arena waves, one more gladiator each time. Stand by a fallen friend to revive them.",
-            Item::Versus => "One on one in an empty arena. First to win 3 rounds takes the match.",
+            Item::Versus => "2 to 4 players in an empty arena, last one standing takes the round. First to 3 rounds wins.",
             Item::Back => "Back to the title menu.",
         }
     }
@@ -66,7 +138,7 @@ impl Item {
 }
 
 /// What the screen shows this frame.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 enum View {
     None,
     /// The "Co-op" word over the game's list.
@@ -77,12 +149,16 @@ enum View {
     Banner(u32),
     /// Fight Each Other's scoreboard.
     Versus(Score),
+    /// Who plays with what.
+    Assign(AssignView),
 }
 
 /// Fight Each Other as the screen shows it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Score {
-    pub score: [u8; 2],
+    pub score: [u8; 4],
+    /// Players in the fight.
+    pub fighters: u8,
     pub round: u32,
     /// Last round: Some(Some(p)) player p won, Some(None) both fell.
     pub result: Option<Option<u8>>,
@@ -107,6 +183,10 @@ pub struct CoopMenu {
     view: View,
     painted: Option<(u32, u32, [i32; 4], u32)>,
     pub shown: bool,
+    assign: Option<AssignScreen>,
+    /// The assign screen's choice for the mode just started (the host
+    /// takes it: player n's device).
+    pub chosen: Option<Assign>,
 }
 
 impl CoopMenu {
@@ -129,6 +209,8 @@ impl CoopMenu {
             view: View::None,
             painted: None,
             shown: false,
+            assign: None,
+            chosen: None,
         }
     }
 
@@ -146,7 +228,9 @@ impl CoopMenu {
     /// Before a tick. `pad`: the merged player-1 input (keyboard and pad);
     /// `pointer`: the mouse in the window, 0..1 of the window. Returns true
     /// while the screen takes the input (the game gets none).
-    pub fn before_frame(&mut self, pad: &PadInput, pointer: Option<(f32, f32)>, moved: bool, clicked: bool, p2_seated: bool) -> bool {
+    /// `devices`: every controller and the keyboard with their buttons this
+    /// frame (for the assign screen).
+    pub fn before_frame(&mut self, pad: &PadInput, pointer: Option<(f32, f32)>, moved: bool, clicked: bool, p2_seated: bool, devices: &[DevIn]) -> bool {
         let (chosen, line, at_main) = {
             let mut t = self.title.lock().unwrap_or_else(|e| e.into_inner());
             (std::mem::take(&mut t.chosen), t.line, std::mem::take(&mut t.at_main))
@@ -155,6 +239,7 @@ impl CoopMenu {
         if at_main && self.in_run {
             self.in_run = false;
             self.session = false;
+            self.chosen = None;
             self.modes.lock().unwrap_or_else(|e| e.into_inner()).reset();
             self.debug.lock().unwrap_or_else(|e| e.into_inner()).start = None;
             println!("reforged: co-op mode over (back on the title)");
@@ -172,7 +257,36 @@ impl CoopMenu {
             self.open = false;
         }
         let mut take = false;
-        if self.open {
+        if self.open && self.assign.is_some() {
+            take = true;
+            self.prev = pad.buttons;
+            let a = self.assign.as_mut().expect("assign");
+            let need = a.need();
+            let (mut begin, mut back) = (false, false);
+            for d in devices {
+                let old = a.prev.iter().find(|(x, _)| *x == d.dev).map_or(d.buttons, |p| p.1);
+                let new = d.buttons & !old;
+                let (b, k) = assign_step(&mut a.seats, d, new, need);
+                begin |= b;
+                back |= k;
+            }
+            a.prev = devices.iter().map(|d| (d.dev, d.buttons)).collect();
+            // A controller unplugged leaves its seat.
+            a.seats.retain(|(x, _)| devices.iter().any(|d| d.dev == *x));
+            if back {
+                self.assign = None;
+                println!("reforged: co-op assign screen closed");
+            } else if begin {
+                let a = self.assign.take().expect("assign");
+                let mut chosen: Assign = [None; 4];
+                for (k, (d, n)) in a.seats.iter().enumerate().take(4) {
+                    chosen[k] = Some(*d);
+                    println!("reforged: co-op player {} = {n}", k + 1);
+                }
+                self.chosen = Some(chosen);
+                self.start(a.item);
+            }
+        } else if self.open {
             take = true;
             let new = pad.buttons & !self.prev;
             self.prev = pad.buttons;
@@ -193,11 +307,13 @@ impl CoopMenu {
             if new & (btn::CIRCLE | btn::TRIANGLE) != 0 {
                 self.close();
             } else if confirm {
-                self.pick(Item::ALL[self.cursor]);
+                self.pick(Item::ALL[self.cursor], devices);
             }
         }
         self.title.lock().unwrap_or_else(|e| e.into_inner()).hold = self.open;
-        self.view = if self.open {
+        self.view = if let Some(a) = self.assign.as_ref().filter(|_| self.open) {
+            View::Assign(a.view())
+        } else if self.open {
             View::Screen(self.cursor, p2_seated)
         } else if let Some(l) = line.filter(|_| at_main) {
             View::Word(l)
@@ -205,7 +321,7 @@ impl CoopMenu {
             View::Banner(self.modes.lock().unwrap_or_else(|e| e.into_inner()).wave + 1)
         } else if self.in_run && self.mode() == Mode::Versus {
             let m = self.modes.lock().unwrap_or_else(|e| e.into_inner());
-            View::Versus(Score { score: m.score, round: m.round, result: m.round_result, match_winner: m.match_winner, ready: p2_seated && m.round > 0 })
+            View::Versus(Score { score: m.score, fighters: m.fighters, round: m.round, result: m.round_result, match_winner: m.match_winner, ready: m.fighters >= 2 && m.round > 0 })
         } else {
             View::None
         };
@@ -214,13 +330,29 @@ impl CoopMenu {
 
     fn close(&mut self) {
         self.open = false;
+        self.assign = None;
         println!("reforged: co-op menu closed");
     }
 
-    fn pick(&mut self, item: Item) {
+    fn pick(&mut self, item: Item, devices: &[DevIn]) {
         if !item.ready() {
             return;
         }
+        if item == Item::Back {
+            return self.close();
+        }
+        // Who plays with what. The device that picked (its confirm still
+        // held) sits down as player 1.
+        let mut seats = Vec::new();
+        if let Some(d) = devices.iter().find(|d| d.buttons & (btn::CROSS | btn::START) != 0) {
+            seats.push((d.dev, d.name.clone()));
+        }
+        let prev = devices.iter().map(|d| (d.dev, d.buttons)).collect();
+        self.assign = Some(AssignScreen { item, seats, prev });
+        println!("reforged: co-op assign screen for {}", item.name());
+    }
+
+    fn start(&mut self, item: Item) {
         match item {
             Item::Back => return self.close(),
             Item::Story => {
@@ -243,8 +375,6 @@ impl CoopMenu {
         println!("reforged: co-op {} starts", item.name());
     }
 
-    /// Only the "Co-op" word on the title is up (the PC title draws its
-    /// own co-op line, so this one is left out there).
     pub fn word_shown(&self) -> bool {
         matches!(self.view, View::Word(_))
     }
@@ -252,16 +382,22 @@ impl CoopMenu {
     /// A new canvas when the view changed: (canvas, x, y). `menu`: the
     /// game's 4:3 menu area in window pixels.
     pub fn paint(&mut self, w: u32, h: u32, menu: [f32; 4]) -> Option<(Canvas, u32, u32)> {
-        let tag = match self.view {
+        let tag = match &self.view {
             View::None => 0,
             View::Word(l) => 1 + l.index as u32 * 2 + l.lit as u32,
-            View::Screen(c, s) => 100 + c as u32 * 2 + s as u32,
+            View::Screen(c, s) => 100 + *c as u32 * 2 + *s as u32,
             View::Banner(n) => 1000 + n,
             View::Versus(v) => {
                 use std::hash::{Hash, Hasher};
                 let mut h = std::collections::hash_map::DefaultHasher::new();
                 v.hash(&mut h);
-                0x8000_0000 | h.finish() as u32
+                0x8000_0000 | (h.finish() as u32 & 0x3fff_ffff)
+            }
+            View::Assign(a) => {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                a.hash(&mut h);
+                0x4000_0000 | (h.finish() as u32 & 0x3fff_ffff)
             }
         };
         let key = (w, h, menu.map(|v| v as i32), tag);
@@ -270,12 +406,13 @@ impl CoopMenu {
             return None;
         }
         self.painted = Some(key);
-        Some(match self.view {
+        Some(match &self.view {
             View::None => (Canvas::new(1, 1), 0, 0),
-            View::Word(l) => paint_word(&self.fonts, menu, l),
-            View::Screen(c, s) => (paint_screen(&self.fonts, w, h, c, s), 0, 0),
-            View::Banner(n) => paint_banner(&self.fonts, w, h, n),
-            View::Versus(v) => paint_versus(&self.fonts, w, h, v),
+            View::Word(l) => paint_word(&self.fonts, menu, *l),
+            View::Screen(c, s) => (paint_screen(&self.fonts, w, h, *c, *s), 0, 0),
+            View::Banner(n) => paint_banner(&self.fonts, w, h, *n),
+            View::Versus(v) => paint_versus(&self.fonts, w, h, *v),
+            View::Assign(a) => (paint_assign(&self.fonts, w, h, a), 0, 0),
         })
     }
 }
@@ -331,7 +468,7 @@ fn paint_screen(f: &Fonts, w: u32, h: u32, cursor: usize, p2: bool) -> Canvas {
     }
     let note_y = hf * (LIST_Y + STEP * Item::ALL.len() as f32) + hf * 0.02;
     shadowed(&mut c, f, Face::Belleza, hf * 0.03, cx, note_y, Item::ALL[cursor].blurb(), NOTE);
-    let p2_text = if p2 { "Player 2 is ready" } else { "Player 2: press Start on a second controller" };
+    let p2_text = if p2 { "Player 2 is ready" } else { "Next: choose who plays with which controller or the keyboard" };
     shadowed(&mut c, f, Face::Belleza, hf * 0.028, cx, hf * 0.9, p2_text, if p2 { GOLD } else { DIM });
     c
 }
@@ -363,29 +500,98 @@ fn paint_banner(f: &Fonts, w: u32, h: u32, wave: u32) -> (Canvas, u32, u32) {
     (c, x.max(0.0) as u32, (hf * 0.03) as u32)
 }
 
+/// The assign screen: four seats; each controller (or the keyboard) sits
+/// down with Cross / A (Space), moves with Left / Right, leaves with
+/// Circle / B (Esc); Start (Enter) begins.
+fn paint_assign(f: &Fonts, w: u32, h: u32, a: &AssignView) -> Canvas {
+    let mut c = Canvas::new(w, h);
+    let (wf, hf) = (w as f32, h as f32);
+    c.rect_with(0.0, 0.0, wf, hf, |x, _| {
+        let t = ((x - wf * 0.5) / (wf * 0.5)).abs().min(1.0);
+        [0.035, 0.025, 0.015, 0.94 - 0.06 * t * t]
+    });
+    let cx = wf / 2.0;
+    shadowed(&mut c, f, Face::Cinzel, hf * 0.06, cx, hf * 0.2, a.item.name(), GOLD);
+    shadowed(&mut c, f, Face::Belleza, hf * 0.032, cx, hf * 0.26, "Choose who plays with what", NOTE);
+    // Four cards side by side (16:9: they fit the width at any aspect).
+    let cw = (wf * 0.8 / 4.0).min(hf * 0.42);
+    let gap = cw * 0.08;
+    let total = 4.0 * cw + 3.0 * gap;
+    let ch = hf * 0.36;
+    let top = hf * 0.34;
+    for k in 0..4 {
+        let x = cx - total / 2.0 + k as f32 * (cw + gap);
+        let name = a.names[k].as_deref();
+        let edge = if name.is_some() { [GOLD[0], GOLD[1], GOLD[2], 0.9] } else { [OFF[0], OFF[1], OFF[2], 0.5] };
+        c.rect(x, top, cw, ch, if name.is_some() { [0.16, 0.12, 0.07, 0.85] } else { [0.06, 0.05, 0.04, 0.7] });
+        let t = (hf * 0.003).max(1.0);
+        c.line((x, top), (x + cw, top), t, edge);
+        c.line((x, top + ch), (x + cw, top + ch), t, edge);
+        c.line((x, top), (x, top + ch), t, edge);
+        c.line((x + cw, top), (x + cw, top + ch), t, edge);
+        let mid = x + cw / 2.0;
+        shadowed(&mut c, f, Face::Cinzel, hf * 0.042, mid, top + ch * 0.2, &format!("Player {}", k + 1), if name.is_some() { LIT } else { DIM });
+        match name {
+            Some(n) => {
+                let mut size = hf * 0.032;
+                while size > hf * 0.016 && Canvas::measure(f, Face::Belleza, size, n) > cw * 0.9 {
+                    size *= 0.9;
+                }
+                shadowed(&mut c, f, Face::Belleza, size, mid, top + ch * 0.55, n, GOLD);
+                shadowed(&mut c, f, Face::Belleza, hf * 0.022, mid, top + ch * 0.85, "Left / Right: move   Circle / Esc: leave", DIM);
+            }
+            None => {
+                shadowed(&mut c, f, Face::Belleza, hf * 0.026, mid, top + ch * 0.52, "Press Cross / A", NOTE);
+                shadowed(&mut c, f, Face::Belleza, hf * 0.026, mid, top + ch * 0.62, "or Space to join", NOTE);
+            }
+        }
+    }
+    let need = if a.item == Item::Versus { 2 } else { 1 };
+    let (text, col) = if a.ready {
+        ("Press Start / Enter to begin".to_string(), GOLD)
+    } else {
+        (format!("Needs {need} players"), DIM)
+    };
+    shadowed(&mut c, f, Face::Cinzel, hf * 0.038, cx, hf * 0.8, &text, col);
+    shadowed(&mut c, f, Face::Belleza, hf * 0.026, cx, hf * 0.87, "Circle / B or Esc with nobody seated: back", DIM);
+    c
+}
+
 /// Fight Each Other: the score top middle; a round's or the match's result
 /// across the middle while the next round waits.
 fn paint_versus(f: &Fonts, w: u32, h: u32, v: Score) -> (Canvas, u32, u32) {
     let (wf, hf) = (w as f32, h as f32);
-    let cw = (hf * 1.1).min(wf).max(1.0);
+    let cw = (hf * 1.3).min(wf).max(1.0);
     let ch = (hf * 0.62).max(1.0);
     let mut c = Canvas::new(cw.ceil() as u32, ch.ceil() as u32);
     let cx = cw / 2.0;
     let top = hf * 0.07;
     if v.ready {
         let size = hf * 0.05;
-        shadowed(&mut c, f, Face::Cinzel, size, cx, top, &format!("{}  \u{2013}  {}", v.score[0], v.score[1]), GOLD);
-        let gap = hf * 0.16;
-        shadowed(&mut c, f, Face::Cinzel, size * 0.6, cx - gap, top - size * 0.1, "Player 1", LIT);
-        shadowed(&mut c, f, Face::Cinzel, size * 0.6, cx + gap, top - size * 0.1, "Player 2", LIT);
-        shadowed(&mut c, f, Face::Belleza, size * 0.5, cx, top + size * 0.8, &format!("Round {}", v.round.max(1)), NOTE);
+        let n = v.fighters.clamp(2, 4) as usize;
+        if n == 2 {
+            shadowed(&mut c, f, Face::Cinzel, size, cx, top, &format!("{}  \u{2013}  {}", v.score[0], v.score[1]), GOLD);
+            let gap = hf * 0.16;
+            shadowed(&mut c, f, Face::Cinzel, size * 0.6, cx - gap, top - size * 0.1, "Player 1", LIT);
+            shadowed(&mut c, f, Face::Cinzel, size * 0.6, cx + gap, top - size * 0.1, "Player 2", LIT);
+        } else {
+            // Free-for-all: each player's rounds side by side.
+            let step = hf * 0.2;
+            for k in 0..n {
+                let x = cx + (k as f32 - (n as f32 - 1.0) / 2.0) * step;
+                shadowed(&mut c, f, Face::Cinzel, size * 0.5, x, top - size * 0.2, &format!("P{}", k + 1), LIT);
+                shadowed(&mut c, f, Face::Cinzel, size, x, top + size * 0.75, &v.score[k].to_string(), GOLD);
+            }
+        }
+        let ry = if n == 2 { top + size * 0.8 } else { top + size * 1.55 };
+        shadowed(&mut c, f, Face::Belleza, size * 0.5, cx, ry, &format!("Round {}", v.round.max(1)), NOTE);
     } else {
-        shadowed(&mut c, f, Face::Belleza, hf * 0.03, cx, top, "Player 2: press Start on a second controller", NOTE);
+        shadowed(&mut c, f, Face::Belleza, hf * 0.03, cx, top, "Waiting for a second player", NOTE);
     }
     let big = match (v.match_winner, v.result) {
         (Some(p), _) => Some(format!("Player {} wins the match!", p + 1)),
         (None, Some(Some(p))) => Some(format!("Player {} wins the round", p + 1)),
-        (None, Some(None)) => Some("Both fall: no point".to_string()),
+        (None, Some(None)) => Some("Nobody left standing: no point".to_string()),
         _ => None,
     };
     if let Some(t) = big {
@@ -399,6 +605,26 @@ fn paint_versus(f: &Fonts, w: u32, h: u32, v: Score) -> (Canvas, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn assign_seats_join_move_leave_begin() {
+        let kb = DevIn { dev: Device::Keyboard, name: "Keyboard".into(), buttons: 0 };
+        let mut seats = Vec::new();
+        assert_eq!(assign_step(&mut seats, &kb, btn::CROSS, 2), (false, false));
+        assert_eq!(seats.len(), 1);
+        // One player is not enough for Fight Each Other.
+        assert_eq!(assign_step(&mut seats, &kb, btn::START, 2), (false, false));
+        let pad = DevIn { dev: Device::Pad(crate::gamepad::Active::Sony(7)), name: "DualSense".into(), buttons: 0 };
+        assign_step(&mut seats, &pad, btn::CROSS, 2);
+        assert_eq!(seats[1].0, pad.dev);
+        assign_step(&mut seats, &pad, btn::LEFT, 2);
+        assert_eq!(seats[0].0, pad.dev);
+        assert_eq!(assign_step(&mut seats, &kb, btn::START, 2), (true, false));
+        assign_step(&mut seats, &pad, btn::CIRCLE, 2);
+        assign_step(&mut seats, &kb, btn::CIRCLE, 2);
+        assert!(seats.is_empty());
+        assert_eq!(assign_step(&mut seats, &kb, btn::CIRCLE, 2), (false, true));
+    }
 
     #[test]
     fn pointer_hits_each_line() {
@@ -426,9 +652,12 @@ mod tests {
         save(&paint_screen(&f, 1920, 1080, 0, true), "coop-screen-p2.png");
         save(&paint_word(&f, [240.0, 0.0, 1440.0, 1080.0], Line { index: 4, count: 5, lit: true }).0, "coop-word.png");
         save(&paint_banner(&f, 1920, 1080, 3).0, "coop-banner.png");
-        let v = Score { score: [2, 1], round: 4, result: Some(Some(0)), match_winner: None, ready: true };
+        let v = Score { score: [2, 1, 0, 0], fighters: 2, round: 4, result: Some(Some(0)), match_winner: None, ready: true };
         save(&paint_versus(&f, 1920, 1080, v).0, "versus-round.png");
-        save(&paint_versus(&f, 1920, 1080, Score { score: [3, 1], match_winner: Some(0), ..v }).0, "versus-match.png");
+        save(&paint_versus(&f, 1920, 1080, Score { score: [3, 1, 0, 0], match_winner: Some(0), ..v }).0, "versus-match.png");
         save(&paint_versus(&f, 1920, 1080, Score { result: None, ..v }).0, "versus-score.png");
+        save(&paint_versus(&f, 1920, 1080, Score { score: [1, 2, 0, 1], fighters: 4, result: Some(Some(1)), ..v }).0, "versus-4.png");
+        let names = [Some("Keyboard".to_string()), Some("DualSense".to_string()), Some("Xbox Wireless Controller".to_string()), None];
+        save(&paint_assign(&f, 1920, 1080, &AssignView { item: Item::Versus, names, ready: true }), "coop-assign.png");
     }
 }

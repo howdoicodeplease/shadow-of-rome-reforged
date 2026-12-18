@@ -63,6 +63,16 @@ pub enum Active {
     Sony(u64),
 }
 
+/// What a co-op player plays with (the assign screen).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Device {
+    Keyboard,
+    Pad(Active),
+}
+
+/// Players 1..4's devices, set on the co-op assign screen.
+pub type Assign = [Option<Device>; 4];
+
 pub struct Gamepads {
     gilrs: Option<Gilrs>,
     /// The controller used last; it drives pad 1.
@@ -97,6 +107,10 @@ pub struct Gamepads {
     pub seat2: Option<Active>,
     /// Set once when a controller took seat 2.
     pub seat2_joined: bool,
+    /// Co-op with the assign screen's choices: each player has their own
+    /// device (player 1's pad stays player 1's; other pads never take
+    /// over). None: the usual "last used drives player 1".
+    pub assign: Option<Assign>,
 }
 
 /// PS2 buttons a controller drives, with their `controls.ini` names and
@@ -279,6 +293,7 @@ impl Gamepads {
             coop_armed: false,
             seat2: None,
             seat2_joined: false,
+            assign: None,
         };
         if let Some(g) = &pads.gilrs {
             for (id, gp) in g.gamepads() {
@@ -312,7 +327,67 @@ impl Gamepads {
     /// moved becomes the active one.
     pub fn poll(&mut self) {
         self.poll_events();
+        if let Some(a) = self.assign {
+            // Player 1's pad drives pad 1 whatever else was pressed.
+            if let Some(Device::Pad(p)) = a[0] {
+                if self.active != Some(p) {
+                    self.sony_prev = 0;
+                }
+                self.active = Some(p);
+            }
+            self.seat2 = None;
+        }
         self.opts.model = self.model();
+    }
+
+    /// The connected controllers, with a name to show.
+    pub fn pads(&self) -> Vec<(Active, String)> {
+        let mut v = Vec::new();
+        let sony = self.sony.as_ref().map(|sp| sp.pads()).unwrap_or_default();
+        for p in &sony {
+            let name = match format!("{:?}", p.model).as_str() {
+                "DualSense" => "DualSense".to_string(),
+                "DualSenseEdge" => "DualSense Edge".to_string(),
+                "DualShock4" => "DualShock 4".to_string(),
+                m => m.to_string(),
+            };
+            v.push((Active::Sony(p.id), name));
+        }
+        if let Some(g) = self.gilrs.as_ref() {
+            for (id, gp) in g.gamepads() {
+                if !sony.is_empty() && gp.vendor_id() == Some(sony::VENDOR) {
+                    continue;
+                }
+                v.push((Active::Gilrs(id), gp.name().to_string()));
+            }
+        }
+        v
+    }
+
+    /// PS2 buttons a controller holds now, by position (Cross = the bottom
+    /// face button whatever the layout preset); the left stick counts as
+    /// the d-pad. For menus.
+    pub fn menu_buttons_of(&self, a: Active) -> u16 {
+        let Some((raw, left, _, _, _)) = self.raw_of(a) else { return 0 };
+        let mut out = 0;
+        for &(bit, _, b) in PS2_BUTTONS {
+            if raw(b) {
+                out |= bit;
+            }
+        }
+        if left.0 < -0.6 {
+            out |= btn::LEFT;
+        }
+        if left.0 > 0.6 {
+            out |= btn::RIGHT;
+        }
+        if left.1 < -0.6 {
+            out |= btn::UP;
+        }
+        if left.1 > 0.6 {
+            out |= btn::DOWN;
+        }
+        out
     }
 
     fn poll_events(&mut self) {
@@ -484,7 +559,13 @@ impl Gamepads {
     /// Player 2's controller this tick (button map and stick shaping as
     /// player 1's; no mash assist, gyro or haptics yet).
     pub fn state2(&self) -> Option<PadState> {
-        let (raw, left, right, l2, r2) = self.raw_of(self.seat2?)?;
+        self.state_of(self.seat2?)
+    }
+
+    /// A controller's state this tick with player 1's button map and stick
+    /// shaping (other co-op players; no mash assist, gyro or haptics).
+    pub fn state_of(&self, a: Active) -> Option<PadState> {
+        let (raw, left, right, l2, r2) = self.raw_of(a)?;
         let mut s = PadState::default();
         for (i, &(bit, _, _)) in PS2_BUTTONS.iter().enumerate() {
             let down = match self.map.0[i] {

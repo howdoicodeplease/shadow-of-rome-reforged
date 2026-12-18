@@ -34,8 +34,9 @@ pub const ROUNDS_TO_WIN: u8 = 3;
 pub const ROUND_GAP: u32 = 180;
 /// ...and after a match is won (the banner stays up).
 pub const MATCH_GAP: u32 = 300;
-/// Players start a round this far apart.
-const VERSUS_SPACING: f32 = 220.0;
+/// Players start a round this far from the middle of the ring (P1 at the
+/// game's own start spot, the others around it).
+const VERSUS_RING: f32 = 130.0;
 /// Breather between waves (frames).
 pub const WAVE_GAP: u32 = 180;
 const EM_SET_POS: u32 = 0x390;
@@ -49,6 +50,7 @@ pub const HIT_CHECK: u32 = 0x0017_2af0;
 /// `classHIT_MAN::rel_weapon_enable_check` 0x1723c0).
 const TEAM: u32 = 0x450;
 const HIT_MASK: u32 = 0x451;
+
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Mode {
@@ -83,22 +85,24 @@ pub struct ModeState {
     /// Frames since the field was found empty.
     quiet: u32,
     /// Fight Each Other: rounds won this match, per player.
-    pub score: [u8; 2],
+    pub score: [u8; 4],
+    /// Players in the fight (2..4) once it began.
+    pub fighters: u8,
     /// Round being fought (1 = first).
     pub round: u32,
-    /// Last round's result: Some(Some(p)) player p (0/1) won, Some(None)
-    /// both fell together. Shown until the next round starts.
+    /// Last round's result: Some(Some(p)) player p (0..3) won, Some(None)
+    /// the last ones fell together. Shown until the next round starts.
     pub round_result: Option<Option<u8>>,
-    /// Player (0/1) who just took the match (first to `ROUNDS_TO_WIN`).
+    /// Player (0..3) who just took the match (first to `ROUNDS_TO_WIN`).
     pub match_winner: Option<u8>,
     /// Matches won, per player (since the mode started).
-    pub matches: [u32; 2],
+    pub matches: [u32; 4],
     /// Frames left before the next round (0 = fighting).
     pub pause: u32,
     /// Headless tests: P1's swings always reach P2.
     pub test_reach: bool,
-    /// Where the players stood when the fight began (P1, P2).
-    start: Option<[[Ps2F32; 3]; 2]>,
+    /// Where the players stand at the start of a round (P1..P4).
+    start: Option<[[Ps2F32; 3]; 4]>,
 }
 
 impl ModeState {
@@ -177,19 +181,33 @@ impl ModeHooks {
     /// Fight Each Other, once a frame: a player down ends the round; after
     /// a pause both stand up again at full life, back at their marks.
     fn versus_frame(&mut self, g: &mut dyn Guest) {
-        let p = [g.read_u32(PLAYER), g.read_u32(PLAYER + 4)];
-        if p[0] == 0 || p[1] == 0 {
+        let p: Vec<u32> = (0..4).map(|k| g.read_u32(PLAYER + 4 * k)).collect();
+        let n = p.iter().take_while(|&&w| w != 0).count();
+        if n < 2 {
             return;
         }
         let mut s = lock(&self.st);
-        if s.start.is_none() {
+        if s.start.is_none() || (s.fighters as usize) < n {
+            // The fight begins (or a player dropped in): marks around a
+            // ring, player 1's spot first; everyone to their mark.
             let a = read_vec(g, p[0] + 0x90);
-            let mut b = a;
-            b[0] = Ps2F32::from_f32_bits(a[0].to_f64() as f32 + VERSUS_SPACING);
-            s.start = Some([a, b]);
-            s.round = 1;
+            let (cx, cz) = (a[0].to_f64() as f32 - VERSUS_RING, a[2].to_f64() as f32);
+            let mut marks = [a; 4];
+            for (k, m) in marks.iter_mut().enumerate().take(n) {
+                let t = std::f32::consts::TAU * k as f32 / n as f32;
+                m[0] = Ps2F32::from_f32_bits(cx + VERSUS_RING * t.cos());
+                m[2] = Ps2F32::from_f32_bits(cz + VERSUS_RING * t.sin());
+            }
+            let fresh = s.start.is_none();
+            s.start = Some(marks);
+            s.fighters = n as u8;
+            if fresh {
+                s.round = 1;
+            }
             drop(s);
-            crate::coop::put(g, p[1], b);
+            for k in 1..n {
+                crate::coop::put(g, p[k], marks[k]);
+            }
             return;
         }
         if s.pause > 0 {
@@ -200,7 +218,7 @@ impl ModeHooks {
             // Next round.
             let start = s.start.expect("start");
             if s.match_winner.take().is_some() {
-                s.score = [0, 0];
+                s.score = [0; 4];
                 s.round = 0;
             }
             s.round += 1;
@@ -208,22 +226,18 @@ impl ModeHooks {
             let round = s.round;
             s.log.push(format!("VERSUS round {round}"));
             drop(s);
-            for (k, &w) in p.iter().enumerate() {
+            for (k, &w) in p.iter().enumerate().take(n) {
                 let max = g.read_i16(w + 0x380);
                 crate::coop::stand_up(g, w, max.max(1));
                 crate::coop::put(g, w, start[k]);
             }
             return;
         }
-        let down = [crate::coop::is_down(g, p[0]), crate::coop::is_down(g, p[1])];
-        if !down[0] && !down[1] {
+        let standing: Vec<usize> = (0..n).filter(|&k| !crate::coop::is_down(g, p[k])).collect();
+        if standing.len() > 1 {
             return;
         }
-        let winner = match down {
-            [true, false] => Some(1u8),
-            [false, true] => Some(0u8),
-            _ => None,
-        };
+        let winner = standing.first().map(|&k| k as u8);
         if let Some(w) = winner {
             s.score[w as usize] += 1;
             if s.score[w as usize] >= ROUNDS_TO_WIN {
@@ -293,7 +307,7 @@ impl CallHook for ModeHooks {
                 for i in 0..48u32 {
                     let w = g.read_u32(0x4e6e80 + i * 8 + 4);
                     if w == 0 { continue; }
-                    if g.read_u8(w + 2) == 7 && g.read_u32(w + 0x60) == p1 && g.read_u64(w + 0x70) & 1 << 40 != 0 { wep = w; }
+                    if matches!(g.read_u8(w + 2), 2 | 7) && g.read_u32(w + 0x60) == p1 && g.read_u64(w + 0x70) & 1 << 40 != 0 { wep = w; }
                     if g.read_u8(w + 2) == 0 && g.read_u32(w + 0x60) == p2 { body = w; }
                 }
                 if wep != 0 && body != 0 {

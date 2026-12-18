@@ -782,6 +782,36 @@ impl Controls {
 
     /// The pad state for the coming tick: keyboard and mouse merged with a
     /// controller (buttons combined, the larger tilt wins on each stick).
+    /// The keyboard as a menu pad, for the co-op assign screen: Space or
+    /// Enter = Cross, Enter also = Start, Escape or Backspace = Circle,
+    /// arrows / A D W S = the d-pad. Fixed keys (not the bindings).
+    pub fn keyboard_menu_bits(&self) -> u16 {
+        let k = |c: KeyCode| self.held.contains_key(&Input::Key(c));
+        let mut b = 0;
+        if k(KeyCode::Space) || k(KeyCode::Enter) || k(KeyCode::NumpadEnter) {
+            b |= btn::CROSS;
+        }
+        if k(KeyCode::Enter) || k(KeyCode::NumpadEnter) {
+            b |= btn::START;
+        }
+        if k(KeyCode::Escape) || k(KeyCode::Backspace) {
+            b |= btn::CIRCLE;
+        }
+        if k(KeyCode::ArrowLeft) || k(KeyCode::KeyA) {
+            b |= btn::LEFT;
+        }
+        if k(KeyCode::ArrowRight) || k(KeyCode::KeyD) {
+            b |= btn::RIGHT;
+        }
+        if k(KeyCode::ArrowUp) || k(KeyCode::KeyW) {
+            b |= btn::UP;
+        }
+        if k(KeyCode::ArrowDown) || k(KeyCode::KeyS) {
+            b |= btn::DOWN;
+        }
+        b
+    }
+
     pub fn pad_with(&mut self, gp: Option<crate::gamepad::PadState>) -> PadInput {
         let mut buttons = 0u16;
         let mut l = [false; 4];

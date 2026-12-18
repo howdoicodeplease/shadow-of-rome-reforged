@@ -922,7 +922,19 @@ impl Game {
             crate::game_options::set(|g| g.vibration = rumble);
             crate::game_options::sync(m);
             crate::game_options::menu_buttons(m, self.controls.circle_back);
-            let mut pad = self.controls.pad_with(state);
+            // Co-op seats from the assign screen: player 1 plays only with
+            // their own device; the keyboard may belong to another player.
+            let assign = self.gamepads.assign;
+            let kb_seat = assign.and_then(|a| a.iter().position(|d| *d == Some(crate::gamepad::Device::Keyboard)));
+            let mut kb_pad = None;
+            let mut pad = match (assign, kb_seat) {
+                (Some(_), Some(0)) => self.controls.pad_with(None),
+                (Some(_), Some(_)) => {
+                    kb_pad = Some(self.controls.pad_with(None));
+                    crate::input::pad_from_state(state.unwrap_or_default())
+                }
+                _ => self.controls.pad_with(state),
+            };
             // Just after the PC settings menu closed: nothing reaches the
             // game until everything is let go.
             if self.hold_pad {
@@ -999,10 +1011,25 @@ impl Game {
             // Co-op from the title: its screen takes the input while open.
             if let Some(cm) = &mut self.coop_menu {
                 cm.set_enabled(self.controls.coop_title);
-                if cm.before_frame(&pad, self.menus.pos, moved, clicked, self.gamepads.seat2.is_some()) {
+                // Every device, for the assign screen.
+                let devs: Vec<crate::coop_menu::DevIn> = if cm.open {
+                    let mut v = vec![crate::coop_menu::DevIn {
+                        dev: crate::gamepad::Device::Keyboard,
+                        name: "Keyboard".into(),
+                        buttons: self.controls.keyboard_menu_bits(),
+                    }];
+                    for (a, name) in self.gamepads.pads() {
+                        v.push(crate::coop_menu::DevIn { dev: crate::gamepad::Device::Pad(a), name, buttons: self.gamepads.menu_buttons_of(a) });
+                    }
+                    v
+                } else {
+                    Vec::new()
+                };
+                if cm.before_frame(&pad, self.menus.pos, moved, clicked, self.gamepads.seat2.is_some(), &devs) {
                     pad.buttons = 0;
                     pad.sticks = [0x80; 4];
                 }
+                self.gamepads.assign = if cm.session { cm.chosen } else { None };
             }
             // Load Game's save list: while it is up the title waits and
             // gets no buttons.
@@ -1217,23 +1244,42 @@ impl Game {
             if let Some(h) = &self.coop {
                 // A co-op mode from the title arms the seat too.
                 let armed = self.controls.local_coop || self.coop_menu.as_ref().is_some_and(|c| c.session);
-                self.gamepads.coop_armed = armed;
+                // With the assign screen's seats, nobody drops in by Start.
+                self.gamepads.coop_armed = armed && assign.is_none();
                 if !armed {
                     self.gamepads.seat2 = None;
                 }
                 let seated = self.gamepads.seat2.is_some();
+                let players = match assign {
+                    Some(a) => a.iter().filter(|d| d.is_some()).count().max(1) as u8,
+                    None if seated => 2,
+                    None => 1,
+                };
                 {
                     let mut st = h.lock().unwrap_or_else(|e| e.into_inner());
-                    st.want = if seated { 2 } else { 1 };
-                    if std::mem::take(&mut self.gamepads.seat2_joined) {
+                    let more = players > st.want.max(1);
+                    st.want = players;
+                    if std::mem::take(&mut self.gamepads.seat2_joined) || (more && assign.is_some()) {
                         st.join_now = true;
-                        println!("reforged: player 2 joined");
+                        println!("reforged: {players} players");
                     }
                     for l in st.log.drain(..) {
                         println!("reforged: {l}");
                     }
                 }
-                if seated {
+                if let Some(a) = assign {
+                    for (k, d) in a.iter().enumerate().skip(1) {
+                        let input = match d {
+                            Some(crate::gamepad::Device::Pad(p)) => crate::input::pad_from_state(self.gamepads.state_of(*p).unwrap_or_default()),
+                            Some(crate::gamepad::Device::Keyboard) => kb_pad.unwrap_or_else(|| crate::input::pad_from_state(Default::default())),
+                            None => continue,
+                        };
+                        m.plat.pads.set_player_input(k, input);
+                    }
+                    if players <= 1 && m.plat.pads.tap.iter().any(|p| p.input.0.connected) {
+                        m.plat.pads.unplug_tap();
+                    }
+                } else if seated {
                     let s2 = self.gamepads.state2().unwrap_or_default();
                     m.plat.pads.set_player_input(1, crate::input::pad_from_state(s2));
                 } else if m.plat.pads.tap.iter().any(|p| p.input.0.connected) {
@@ -1311,7 +1357,8 @@ impl Game {
             }
             // The lock-on marker, on the target's hips (it follows them
             // down when they fall).
-            self.p2_bar = if self.coop.is_some() && !self.menus.active(tick) { crate::coop_hud::read(m) } else { None };
+            let revives = self.coop_menu.as_ref().map_or(true, |c| c.mode() != sor_machine::coop_modes::Mode::Versus);
+            self.p2_bar = if self.coop.is_some() && !self.menus.active(tick) { crate::coop_hud::read(m, revives) } else { None };
             self.marker = if self.controls.lockon_marker && !self.menus.active(tick) {
                 m.lock_out
                     .filter(|l| l.held)
@@ -2155,7 +2202,7 @@ impl Game {
         let p2_shown = self.p2_bar.map(|bar| {
             let (w, h) = (gpu.config.width, gpu.config.height);
             let r = gpu.settings.picture_rect(w, h);
-            let (bw, bh, x, y) = crate::coop_hud::layout(r);
+            let (bw, bh, x, y) = crate::coop_hud::layout(r, bar.rows());
             let at = (bw, bh, x, y, bar);
             if gpu.coop_at != Some(at) {
                 let canvas = crate::coop_hud::paint(&gpu.coop_fonts, bw, bh, bar);
