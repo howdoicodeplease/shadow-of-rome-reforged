@@ -72,6 +72,11 @@ pub fn set_hide_hud(on: bool) {
     HIDE_HUD.store(on, Ordering::Relaxed);
 }
 
+/// Whether the HUD is hidden (hudless option, photo mode).
+pub fn hud_hidden() -> bool {
+    HIDE_HUD.load(Ordering::Relaxed)
+}
+
 /// HUD size: the pieces at the screen's corners (health, crowd meter,
 /// weapon) drawn this much bigger or smaller about their corner, 1 = as the
 /// game drew them. Works on a widescreen picture (the HUD's 2D reshaping).

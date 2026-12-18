@@ -42,6 +42,7 @@ mod input;
 mod launcher;
 mod launcher_ui;
 mod menus;
+mod minimap;
 mod modern;
 mod achievements;
 mod gfx_preset;

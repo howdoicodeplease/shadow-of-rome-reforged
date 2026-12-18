@@ -241,6 +241,11 @@ enum Item {
     TravelMap,
     /// The travel map anywhere outdoors in the hub (`Display::travel_anywhere`).
     TravelHub,
+    /// The mini map with the guards' fields of view (`Display::minimap`),
+    /// its size and zoom.
+    MiniMap,
+    MiniMapSize,
+    MiniMapRange,
     Language,
     Hz,
     /// Delta time (`Display::delta_time`).
@@ -433,6 +438,9 @@ fn items(tab: usize) -> Vec<Item> {
             OctCoins,
             TravelMap,
             TravelHub,
+            MiniMap,
+            MiniMapSize,
+            MiniMapRange,
             Language,
             Hz,
             Delta,
@@ -816,6 +824,7 @@ impl SettingsMenu {
             || matches!(item, Item::ExRow(id) if ctx.display.modern.greyed(id))
             || (matches!(item, Item::OctCutscenes | Item::OctRecap | Item::OctCoins)
                 && ctx.display.octavian == sor_machine::octavian::Mode::Play)
+            || (matches!(item, Item::MiniMapSize | Item::MiniMapRange) && ctx.display.minimap == crate::minimap::Mode::Off)
             || (is_game_item(item) && crate::game_options::get().is_none())
     }
 
@@ -1013,6 +1022,13 @@ impl SettingsMenu {
                 d.apply_travel();
             }
             Item::TravelHub => d.travel_anywhere = !d.travel_anywhere,
+            Item::MiniMap => {
+                use crate::minimap::Mode as M;
+                let i = M::ALL.iter().position(|&m| m == d.minimap).unwrap_or(0);
+                d.minimap = M::ALL[cycle(i, M::ALL.len())];
+            }
+            Item::MiniMapSize => d.minimap_size = cycle((d.minimap_size as usize).min(2), crate::minimap::SIZES.len()) as u8,
+            Item::MiniMapRange => d.minimap_range = cycle((d.minimap_range as usize).min(2), crate::minimap::RANGES.len()) as u8,
             Item::ShadowOverlap => {
                 d.shadow_merge = !d.shadow_merge;
                 d.apply_world();
@@ -2683,6 +2699,9 @@ fn save(item: Item, ctx: &mut Ctx) {
         | Item::OctCoins
         | Item::TravelMap
         | Item::TravelHub
+        | Item::MiniMap
+        | Item::MiniMapSize
+        | Item::MiniMapRange
         | Item::DrawDistance
         | Item::Shadows
         | Item::ShadowOverlap
@@ -2836,6 +2855,9 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::Octavianus => "Octavianus missions".into(),
         Item::TravelMap => "Travel map".into(),
         Item::TravelHub => "Travel map in the hub".into(),
+        Item::MiniMap => "Mini map".into(),
+        Item::MiniMapSize => "  Mini map size".into(),
+        Item::MiniMapRange => "  Mini map zoom".into(),
         Item::OctCutscenes => "  Skipped: cutscenes".into(),
         Item::OctRecap => "  Skipped: recap card".into(),
         Item::OctCoins => "  Skipped: Fortune Coins".into(),
@@ -3065,6 +3087,9 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         Item::OctCoins => if d.octavian_coins { "Add" } else { "Lose" }.into(),
         Item::TravelMap => if d.travel_map == sor_machine::travel::Mode::Menu { "In game" } else { "Original" }.into(),
         Item::TravelHub => if d.travel_anywhere { "On" } else { "Off" }.into(),
+        Item::MiniMap => d.minimap.label().into(),
+        Item::MiniMapSize => ["Small", "Medium", "Large"][(d.minimap_size as usize).min(2)].into(),
+        Item::MiniMapRange => ["Near", "Normal", "Far"][(d.minimap_range as usize).min(2)].into(),
         Item::Language => LANGUAGES[language_index(d.language)].2.into(),
         Item::SaveFolder => match &d.saves.folder {
             SaveFolder::Portable => "Beside the game".into(),
@@ -3222,6 +3247,9 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::OctRecap => "After a skipped mission, a 16:9 card sums up what Octavianus saw and learned. Press Enter, Space or Cross to go on.".into(),
         Item::OctCoins => "Add: the Fortune Coins a skipped mission holds (on the ground, in breakable objects and on guards) go into Octavianus's purse, as if he had picked them all up. Lose: no coins, like an unplayed mission.".into(),
         Item::TravelMap => "In game: the game's own map of Rome is drawn over the scene, with no map screen or fade; pick a place, or press Back, Start or Esc to stay where you are. Original: the game's own map screen.".into(),
+        Item::MiniMap => "A round map in the top right corner with you in the middle, the guards around you and what each guard can see, worked out from the game's own guard AI: its view cone, the half circle right in front of it where it notices you even from the side, and (faint ring) how far it hears. Pale = calm, orange = getting suspicious, red = alert; up is where the camera looks. Walls also block a guard's view, which the map does not show. Stealth missions: only where guards follow the stealth rules (Octavianus's missions). Always: whenever you play. Off: the original game.".into(),
+        Item::MiniMapSize => "How big the mini map is on screen.".into(),
+        Item::MiniMapRange => "How far the mini map reaches: Near about 15 m, Normal about 25 m, Far about 40 m from you to the edge.".into(),
         Item::TravelHub => "On: hold Select (or press the travel map key, M) anywhere outdoors in the hub to open the travel map; a quick tap of Select still does what it did. Not indoors, in missions or during scenes. Needs Travel map: In game.".into(),
         Item::Language => "The game's text and speech language, from the next start.".into(),
         Item::Hz => "The game's own speed, not your screen's refresh rate: 60 Hz is the smooth mode, 50 Hz the original European speed. From the next start. Frames shown a second follow Frame rate cap, VSync and In-between frames.".into(),

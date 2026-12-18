@@ -479,6 +479,13 @@ pub struct Display {
     /// Select, or the travel map key), not only at the city's exits
     /// (`travel_anywhere`, needs `travel_map = menu`).
     pub travel_anywhere: bool,
+    /// The mini map with the guards' fields of view (`minimap`): off
+    /// (original), in stealth missions, or always; its size
+    /// (`minimap_size`, index into `crate::minimap::SIZES`) and zoom
+    /// (`minimap_range`, index into `crate::minimap::RANGES`).
+    pub minimap: crate::minimap::Mode,
+    pub minimap_size: u8,
+    pub minimap_range: u8,
     /// Play the enhanced (upscaled) movies from `game/movies-hd` when they
     /// exist (`movies = hd`), or always the originals (`movies = original`).
     pub hd_movies: bool,
@@ -727,6 +734,9 @@ impl Display {
             octavian_coins: true,
             travel_map: sor_machine::travel::Mode::Menu,
             travel_anywhere: true,
+            minimap: crate::minimap::Mode::Off,
+            minimap_size: 1,
+            minimap_range: 1,
             draw_distance: 200,
             shadows: 2,
             shadow_merge: true,
@@ -867,6 +877,18 @@ impl Display {
                 "octavianus_cutscenes" => self.octavian_cutscenes = matches!(v.trim().to_ascii_lowercase().as_str(), "on" | "true" | "1" | "yes"),
                 "octavianus_recap" => self.octavian_recap = matches!(v.trim().to_ascii_lowercase().as_str(), "on" | "true" | "1" | "yes"),
                 "octavianus_coins" => self.octavian_coins = matches!(v.trim().to_ascii_lowercase().as_str(), "on" | "true" | "1" | "yes"),
+                "minimap" => match crate::minimap::Mode::parse(v) {
+                    Some(m) => self.minimap = m,
+                    None => eprintln!("display.ini: minimap {v} is not off, stealth or always"),
+                },
+                "minimap_size" => match crate::minimap::SIZES.iter().position(|s| s.0.eq_ignore_ascii_case(v.trim())) {
+                    Some(i) => self.minimap_size = i as u8,
+                    None => eprintln!("display.ini: minimap_size {v} is not small, medium or large"),
+                },
+                "minimap_range" => match crate::minimap::RANGES.iter().position(|s| s.0.eq_ignore_ascii_case(v.trim())) {
+                    Some(i) => self.minimap_range = i as u8,
+                    None => eprintln!("display.ini: minimap_range {v} is not near, normal or far"),
+                },
                 "travel_anywhere" => self.travel_anywhere = matches!(v.trim().to_ascii_lowercase().as_str(), "on" | "true" | "1" | "yes"),
                 "travel_map" => match sor_machine::travel::Mode::parse(v) {
                     Some(m) => self.travel_map = m,
@@ -1351,6 +1373,12 @@ impl Display {
              travel_map = {}\n\
              # travel map anywhere outdoors in the hub (hold Select, or the travel_map key in controls.ini): on/off\n\
              travel_anywhere = {}\n\
+             # mini map with the guards' fields of view: off (original), stealth (Octavianus's\n\
+             # missions, where guards follow the stealth rules) or always; size small/medium/large;\n\
+             # zoom (map radius) near/normal/far\n\
+             minimap = {}\n\
+             minimap_size = {}\n\
+             minimap_range = {}\n\
              # draw distance: how far models stay detailed and models and level parts stay drawn,\n\
              # original or a factor 1.5x, 2x, 3x, 4x (drawing only; the game itself is unchanged)\n\
              draw_distance = {}\n\
@@ -1481,6 +1509,9 @@ impl Display {
             if self.octavian_coins { "on" } else { "off" },
             self.travel_map.as_str(),
             if self.travel_anywhere { "on" } else { "off" },
+            self.minimap.as_str(),
+            crate::minimap::SIZES[(self.minimap_size as usize).min(2)].0,
+            crate::minimap::RANGES[(self.minimap_range as usize).min(2)].0,
             draw_distance_name(self.draw_distance),
             SHADOW_LEVELS[self.shadows.min(2) as usize],
             if self.shadow_merge { "merge" } else { "original" },
@@ -1677,6 +1708,9 @@ mod tests {
         let mut f = Display::load(&std::env::temp_dir());
         f.parse("travel_anywhere = off\n");
         assert!(!f.travel_anywhere);
+        assert_eq!(f.minimap, crate::minimap::Mode::Off);
+        f.parse("minimap = stealth\nminimap_size = large\nminimap_range = near\n");
+        assert_eq!((f.minimap, f.minimap_size, f.minimap_range), (crate::minimap::Mode::Stealth, 2, 0));
     }
 
     #[test]
@@ -1826,6 +1860,9 @@ mod tests {
             octavian_coins: true,
             travel_map: sor_machine::travel::Mode::Menu,
             travel_anywhere: true,
+            minimap: crate::minimap::Mode::Off,
+            minimap_size: 1,
+            minimap_range: 1,
             draw_distance: 100,
             shadows: 0,
             shadow_merge: false,

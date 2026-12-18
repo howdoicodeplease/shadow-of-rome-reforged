@@ -1,0 +1,360 @@
+//! Mini map data: the player, the guards near them and each guard's field
+//! of view, read from the game's own enemy AI (read only: nothing here
+//! writes guest memory, so the game runs exactly as without it).
+//!
+//! Every enemy and NPC on `classWORK_MAN`'s two character lists
+//! (0x4e69e4 / 0x4e69e8) that is a `classEMNPC_EX` has its AI controller
+//! at +0xa00 (`mpController_adr`, a `classEM_CONTROLLER` whose
+//! `mpCtrl_env_class` +0x640 points back at the enemy). The controller
+//! holds what the guard's eyes and ears reach:
+//!
+//! * `mSight_rad` +0x64c: how far it sees (game units, ~1 cm);
+//! * `mSight_ang_y` +0x656: half the width of its view, 4096 = a turn;
+//! * `mHearing_rad` +0x650: how far it hears.
+//!
+//! The game's own test (`classLOCKON_MAN::target_check_sight` 0x173c50,
+//! `target_search_sight` 0x175590) sees a target closer than `mSight_rad`
+//! within `mSight_ang_y` either side of where the guard's head points
+//! (`classEMNPC_CORE::neck_dir_calc` 0x248ce0: the neck joint's forward
+//! axis), and closer than 250 units within a quarter turn either side
+//! (0x400): a guard notices someone right next to it even off to the side.
+//! Walls block the view as well (`Obstruct_check_near`); the map does not
+//! clip the cones by walls.
+//!
+//! Guards that take part in the stealth rules have `mCtrl_attr` (+0x714)
+//! bit 0x80 (`classENEMY_MAN::suspicion_check` 0x1d37d0 only counts those):
+//! their `mSuspicion_level` (+0x75f) / `mSuspicion_timer` (+0x7c2) fill the
+//! game's suspicion gauge and `mAlert_check_flag` (+0x7d0) is set while
+//! they are on alert.
+
+use crate::Machine;
+
+/// `classWORK_MAN` character lists (enemies, NPCs).
+const LISTS: [u32; 2] = [0x004e_69e4, 0x004e_69e8];
+/// Pointer to the player work.
+const PLAYER: u32 = 0x004e_6e60;
+/// `classOBJ_MODEL::mPos` / `mDir_y` / `mpMtx`.
+const POS: u32 = 0x90;
+const DIR_Y: u32 = 0xb2;
+const MTX: u32 = 0xe0;
+/// `classOBJ_MODEL::mFlag` bit of a work going away.
+const GONE: u8 = 8;
+/// `classCHARACTER::mLife`.
+const LIFE: u32 = 0x382;
+/// `classEMNPC_CORE` fields.
+const CTRL_ATTR: u32 = 0x714;
+const DIE_FLAG: u32 = 0x71e;
+const SUSPICION: u32 = 0x75f;
+const SUSPICION_TIMER: u32 = 0x7c2;
+const ALERT: u32 = 0x7d0;
+/// `classEMNPC_EX::mpController_adr`.
+const CONTROLLER: u32 = 0xa00;
+/// `classEM_CONTROLLER` fields.
+const ENV_TYPE: u32 = 0x63c;
+const ENV_CLASS: u32 = 0x640;
+const SIGHT_RAD: u32 = 0x64c;
+const HEARING_RAD: u32 = 0x650;
+const SIGHT_ANG_Y: u32 = 0x656;
+const SIGHT_TARGET: u32 = 0x6a0;
+/// Resource tables: `0x432c40[mRes_group][mRes_id]` -> `EM_RES_INFO`,
+/// whose +0xe is the main neck joint.
+const RES_TBL: u32 = 0x0043_2c40;
+const RES_NECK: u32 = 0xe;
+/// The game's perspective matrix (`Vu0_rot_trans_pers_NClip`), rows of 4.
+const PERS: u32 = 0x004d_3930;
+/// Screen centre x in GS units the matrix adds (the picture starts at
+/// 0x700 and is 512 wide; checked: with 2048 the right column comes out
+/// square to the depth column on the ground).
+const PERS_CX: f32 = 2048.0;
+/// The "right next to it" rule of the game's sight test.
+pub const NEAR_RAD: f32 = 250.0;
+pub const NEAR_HALF: f32 = std::f32::consts::FRAC_PI_2;
+const RAM_END: u32 = 0x0200_0000;
+/// Guards further than this from the player are left out.
+pub const RANGE: f32 = 6000.0;
+
+/// How aware a guard is of the player.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Awareness {
+    Calm,
+    /// Suspicion rising (the game's gauge moves).
+    Suspicious,
+    /// On alert or has the player as its target.
+    Alert,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Guard {
+    /// Position (x, z) on the ground, game units.
+    pub pos: [f32; 2],
+    /// Where the head points: radians, `(sin, cos)` = (x, z) direction.
+    pub look: f32,
+    /// Sight reach and half the view width (radians).
+    pub sight: f32,
+    pub half: f32,
+    pub hearing: f32,
+    pub awareness: Awareness,
+    /// Takes part in the stealth rules (suspicion gauge).
+    pub stealth: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct View {
+    /// Player position (x, y, z) and facing (radians, like [`Guard::look`]).
+    pub player: [f32; 3],
+    pub facing: f32,
+    /// The camera's forward and right directions on the ground (x, z),
+    /// unit length, so the map turns with the view.
+    pub fwd: [f32; 2],
+    pub right: [f32; 2],
+    pub guards: Vec<Guard>,
+}
+
+impl View {
+    /// Whether any guard follows the stealth rules (Octavianus's missions).
+    pub fn stealth(&self) -> bool {
+        self.guards.iter().any(|g| g.stealth && g.sight > 0.0)
+    }
+
+    /// A ground point (x, z) relative to the player as map offsets: right
+    /// and up (up = where the camera looks), game units.
+    pub fn to_map(&self, p: [f32; 2]) -> (f32, f32) {
+        let d = [p[0] - self.player[0], p[1] - self.player[2]];
+        (d[0] * self.right[0] + d[1] * self.right[1], d[0] * self.fwd[0] + d[1] * self.fwd[1])
+    }
+
+    /// A direction (radians, game convention) as a map angle: 0 = up,
+    /// growing clockwise (towards the right).
+    pub fn map_angle(&self, a: f32) -> f32 {
+        let (x, z) = (a.sin(), a.cos());
+        let r = x * self.right[0] + z * self.right[1];
+        let u = x * self.fwd[0] + z * self.fwd[1];
+        r.atan2(u)
+    }
+}
+
+/// 4096-a-turn angle to radians.
+pub fn rad(a: i32) -> f32 {
+    (a & 0xfff) as f32 * std::f32::consts::TAU / 4096.0
+}
+
+struct Rd<'a>(&'a mut Machine);
+
+impl Rd<'_> {
+    fn u8(&mut self, a: u32) -> u8 {
+        self.0.ram.rd(a)
+    }
+    fn i16(&mut self, a: u32) -> i16 {
+        i16::from_le_bytes(self.0.ram.read_n::<2>(a))
+    }
+    fn u32(&mut self, a: u32) -> u32 {
+        u32::from_le_bytes(self.0.ram.read_n::<4>(a))
+    }
+    fn f32(&mut self, a: u32) -> f32 {
+        f32::from_bits(self.u32(a))
+    }
+    fn ptr(&mut self, a: u32) -> Option<u32> {
+        let p = self.u32(a);
+        (p != 0 && p < RAM_END && p % 4 == 0).then_some(p)
+    }
+}
+
+/// The game is playing an area: no fade, no event or scene change.
+pub fn playing(m: &Machine) -> bool {
+    let ram = &m.ram.main;
+    let fl = u32::from_le_bytes([ram[0x4ea16c], ram[0x4ea16d], ram[0x4ea16e], ram[0x4ea16f]]);
+    crate::travel::clean_picture(m) && ram[0x004e_a0d0 + 0x35] == 0 && fl & (0x4000_0000 | 0x0100_0000 | 0x800) == 0
+}
+
+/// Camera ground directions from the perspective matrix: forward is the
+/// depth (w) column, right the screen-x column less its centre part.
+fn camera(r: &mut Rd<'_>) -> Option<([f32; 2], [f32; 2])> {
+    let at = |r: &mut Rd<'_>, row: u32, col: u32| r.f32(PERS + 16 * row + 4 * col);
+    let f = [at(r, 0, 3), at(r, 2, 3)];
+    let rt = [at(r, 0, 0) - PERS_CX * f[0], at(r, 2, 0) - PERS_CX * f[1]];
+    let n = |v: [f32; 2]| {
+        let l = v[0].hypot(v[1]);
+        (l.is_finite() && l > 1e-6).then(|| [v[0] / l, v[1] / l])
+    };
+    Some((n(f)?, n(rt)?))
+}
+
+/// The neck's forward direction (radians), as `neck_dir_calc` works it
+/// out; `None` if the tables or the joint look wrong.
+fn neck_look(r: &mut Rd<'_>, em: u32) -> Option<f32> {
+    let (grp, id) = (r.u8(em + 8) as u32, r.u8(em + 9) as u32);
+    let t = r.ptr(RES_TBL + 4 * grp)?;
+    let info = r.ptr(t + 4 * id)?;
+    let neck = r.u8(info + RES_NECK) as u32;
+    if neck >= 128 {
+        return None;
+    }
+    let mtx = r.ptr(em + MTX)?;
+    let (x, z) = (r.f32(mtx + neck * 0x40 + 0x20), r.f32(mtx + neck * 0x40 + 0x28));
+    (x.is_finite() && z.is_finite() && x.hypot(z) > 1e-6).then(|| x.atan2(z))
+}
+
+/// Reads the mini map, or `None` when no area is being played (menus,
+/// fades, scenes) or there is no player or camera.
+pub fn read(m: &mut Machine) -> Option<View> {
+    if !playing(m) {
+        return None;
+    }
+    let mut r = Rd(m);
+    let pl = r.ptr(PLAYER)?;
+    let player = [r.f32(pl + POS), r.f32(pl + POS + 4), r.f32(pl + POS + 8)];
+    if !player.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let facing = rad(r.i16(pl + DIR_Y) as i32);
+    let (fwd, right) = camera(&mut r)?;
+    let mut guards = Vec::new();
+    for head in LISTS {
+        let mut p = r.u32(head);
+        let mut n = 0;
+        while p != 0 && p < RAM_END && n < 512 {
+            n += 1;
+            let next = r.u32(p);
+            let em = r.u32(p + 4);
+            p = next;
+            if em == 0 || em >= RAM_END || em == pl {
+                continue;
+            }
+            if r.u8(em) == 0 || r.u8(em) & GONE != 0 || r.i16(em + LIFE) <= 0 || r.u8(em + DIE_FLAG) != 0 {
+                continue;
+            }
+            let Some(ctl) = r.ptr(em + CONTROLLER) else { continue };
+            if r.u32(ctl + ENV_CLASS) != em || r.u8(ctl + ENV_TYPE) != 1 {
+                continue;
+            }
+            let sight = r.f32(ctl + SIGHT_RAD);
+            let ang = r.i16(ctl + SIGHT_ANG_Y) as i32;
+            // Scripts blind a guard with a reach of 1 (or 0): a dot, no cone.
+            let (sight, ang) = if sight.is_finite() && sight > 1.0 && sight < 1e5 && ang > 0 { (sight, ang) } else { (0.0, 0) };
+            let pos = [r.f32(em + POS), r.f32(em + POS + 8)];
+            if !pos.iter().all(|v| v.is_finite()) || (pos[0] - player[0]).hypot(pos[1] - player[2]) > RANGE {
+                continue;
+            }
+            let look = neck_look(&mut r, em).unwrap_or_else(|| rad(r.i16(em + DIR_Y) as i32));
+            let hearing = r.f32(ctl + HEARING_RAD);
+            let stealth = r.u32(em + CTRL_ATTR) & 0x80 != 0;
+            // (+0x69c is not a sign: scripts park the player there as the
+            // one to protect; seen on calm Senate House guards.)
+            let targets_pl = r.u32(ctl + SIGHT_TARGET) == pl;
+            let awareness = if r.u8(em + ALERT) != 0 || targets_pl {
+                Awareness::Alert
+            } else if r.u8(em + SUSPICION) as i8 > 0 || r.i16(em + SUSPICION_TIMER) > 0 {
+                Awareness::Suspicious
+            } else {
+                Awareness::Calm
+            };
+            guards.push(Guard {
+                pos,
+                look,
+                sight,
+                half: rad(ang.min(0x800)),
+                hearing: if hearing.is_finite() && hearing > 0.0 && hearing < 1e5 { hearing } else { 0.0 },
+                awareness,
+                stealth,
+            });
+        }
+    }
+    Some(View { player, facing, fwd, right, guards })
+}
+
+/// One line per guard for headless logs.
+pub fn describe(v: &View) -> String {
+    let mut s = format!(
+        "player ({:.0}, {:.0}, {:.0}) facing {:.0} deg, camera fwd ({:.2}, {:.2}) right ({:.2}, {:.2}), {} guards{}\n",
+        v.player[0],
+        v.player[1],
+        v.player[2],
+        v.facing.to_degrees(),
+        v.fwd[0],
+        v.fwd[1],
+        v.right[0],
+        v.right[1],
+        v.guards.len(),
+        if v.stealth() { " (stealth)" } else { "" }
+    );
+    for g in &v.guards {
+        let (x, y) = v.to_map(g.pos);
+        s += &format!(
+            "  guard at ({:.0}, {:.0}) map ({:.0}, {:.0}) look {:.0} deg sight {:.0} half {:.0} deg hearing {:.0} {:?}{}\n",
+            g.pos[0],
+            g.pos[1],
+            x,
+            y,
+            g.look.to_degrees(),
+            g.sight,
+            g.half.to_degrees(),
+            g.hearing,
+            g.awareness,
+            if g.stealth { " stealth" } else { "" }
+        );
+    }
+    s
+}
+
+/// Whether the guard's sight (as the game tests it, without walls)
+/// reaches the ground point `p` (x, z).
+pub fn sees(g: &Guard, p: [f32; 2]) -> bool {
+    let (dx, dz) = (p[0] - g.pos[0], p[1] - g.pos[1]);
+    let d = dx.hypot(dz);
+    if d >= g.sight || g.sight <= 0.0 {
+        return false;
+    }
+    let half = if d < NEAR_RAD { NEAR_HALF } else { g.half };
+    let mut a = dx.atan2(dz) - g.look;
+    while a > std::f32::consts::PI {
+        a -= std::f32::consts::TAU;
+    }
+    while a < -std::f32::consts::PI {
+        a += std::f32::consts::TAU;
+    }
+    a.abs() < half
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn guard() -> Guard {
+        Guard { pos: [0.0, 0.0], look: 0.0, sight: 1000.0, half: rad(0x200), hearing: 300.0, awareness: Awareness::Calm, stealth: true }
+    }
+
+    #[test]
+    fn angles_are_quarter_turns() {
+        assert!((rad(0x400) - std::f32::consts::FRAC_PI_2).abs() < 1e-6);
+        assert!((rad(0x1000)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn sight_follows_the_games_test() {
+        let g = guard();
+        // Ahead within reach; behind never; beyond reach never.
+        assert!(sees(&g, [0.0, 900.0]));
+        assert!(!sees(&g, [0.0, -100.0]));
+        assert!(!sees(&g, [0.0, 1100.0]));
+        // 60 degrees off to the side: only when close (< 250).
+        let side = |d: f32| [d * 60f32.to_radians().sin(), d * 60f32.to_radians().cos()];
+        assert!(sees(&g, side(200.0)));
+        assert!(!sees(&g, side(400.0)));
+    }
+
+    #[test]
+    fn map_turns_with_the_camera() {
+        let v = View {
+            player: [100.0, 0.0, 100.0],
+            facing: 0.0,
+            fwd: [1.0, 0.0],
+            right: [0.0, -1.0],
+            guards: vec![],
+        };
+        // A point 50 along +x (where the camera looks) is straight up.
+        let (x, y) = v.to_map([150.0, 100.0]);
+        assert!(x.abs() < 1e-4 && (y - 50.0).abs() < 1e-4);
+        // Direction +x (game angle 90 deg) is map angle 0 (up).
+        assert!(v.map_angle(std::f32::consts::FRAC_PI_2).abs() < 1e-4);
+    }
+}

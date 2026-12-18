@@ -119,6 +119,9 @@ struct Gpu {
     /// Local co-op: player 2's life bar, and what it last showed where.
     coop_ui: crate::ui::UiPass,
     coop_at: Option<(u32, u32, u32, u32, crate::coop_hud::P2Bar)>,
+    /// The mini map (`minimap`), what it last showed and where.
+    minimap_ui: crate::ui::UiPass,
+    minimap_key: Option<(Vec<i32>, u32, u32)>,
     coop_fonts: crate::ui::Fonts,
     /// Co-op from the title: the "Co-op" word, the co-op screen, the wave
     /// banner (see `coop_menu`).
@@ -188,6 +191,8 @@ struct Game {
     haptic_events: Option<sor_machine::haptics::Queue>,
     /// Local co-op (sor_machine::coop): player 2 on a second controller.
     coop: Option<sor_machine::coop::Handle>,
+    /// The game's footsteps for the renderer's dust and prints.
+    ground_steps: sor_render::GroundSteps,
     mixer: crate::pad::haptics::Mixer,
     /// Native mouse look: yaw not yet turned (angle units), held pitch.
     yaw_acc: f32,
@@ -306,6 +311,8 @@ struct Game {
     marker: Option<(f32, f32)>,
     /// Player 2's life bar (local co-op), when player 2 is in the game.
     p2_bar: Option<crate::coop_hud::P2Bar>,
+    /// The mini map's view (F1 > Game > Mini map), when shown.
+    minimap: Option<sor_machine::minimap::View>,
     /// Locked on last tick (the camera faces the target, not the mouse).
     look_locked: bool,
     /// Mouse look not yet in a game frame, sampled before each redraw (see
@@ -411,6 +418,12 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
     if let Some(m) = boot.machine() {
         sor_machine::parry::install(m, sor_machine::parry::global().clone());
     }
+    // Footsteps and the ground under them (read only), for the renderer's
+    // dust and footprints.
+    let ground_steps = sor_render::GroundSteps::default();
+    if let Some(m) = boot.machine() {
+        sor_machine::footsteps::install(m, footstep_sink(ground_steps.clone()));
+    }
     print!("{}", mods.report());
     mods.write_report();
     crate::mods::set_textures(mods.texture_replacer());
@@ -458,6 +471,7 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         gamepads,
         haptic_events,
         coop,
+        ground_steps,
         mixer: crate::pad::haptics::Mixer::new(),
         yaw_acc: 0.0,
         pitch: 0.0,
@@ -517,6 +531,7 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         stick_s: (0.0, 0.0),
         marker: None,
         p2_bar: None,
+        minimap: None,
         look_locked: false,
         look_delta: LookDelta::default(),
         pacer: Default::default(),
@@ -621,6 +636,7 @@ impl Game {
         let browser_ui = crate::ui::UiPass::new(&device, config.format);
         let marker_ui = crate::ui::UiPass::new(&device, config.format);
         let coop_ui = crate::ui::UiPass::new(&device, config.format);
+        let minimap_ui = crate::ui::UiPass::new(&device, config.format);
         let coop_menu_ui = crate::ui::UiPass::new(&device, config.format);
         let title_back_ui = crate::ui::UiPass::new(&device, config.format);
         let title_low_ui = crate::ui::UiPass::new(&device, config.format);
@@ -641,6 +657,7 @@ impl Game {
         renderer.set_hd_models(self.display.hd_models);
         renderer.set_skin_detail(self.display.eye_gloss, crate::display::sweat_amount(self.display.sweat));
         renderer.set_world_fx(self.display.world);
+        renderer.set_ground_steps(self.ground_steps.clone());
         renderer.set_fog(self.display.fog);
         renderer.set_sky(self.display.sky);
         renderer.set_motion_blur(self.display.motion_blur);
@@ -711,6 +728,8 @@ impl Game {
             marker_ui,
             marker_at: None,
             coop_ui,
+            minimap_ui,
+            minimap_key: None,
             coop_menu_ui,
             title_back_ui,
             title_low_ui,
@@ -1374,6 +1393,16 @@ impl Game {
             // down when they fall).
             let revives = self.coop_menu.as_ref().map_or(true, |c| c.mode() != sor_machine::coop_modes::Mode::Versus);
             self.p2_bar = if self.coop.is_some() && !self.menus.active(tick) { crate::coop_hud::read(m, revives) } else { None };
+            // The mini map: guards and what they see, while playing.
+            self.minimap = if self.display.minimap != crate::minimap::Mode::Off
+                && !self.menus.active(tick)
+                && !self.settings.open
+                && !sor_render::access::hud_hidden()
+            {
+                sor_machine::minimap::read(m).filter(|v| self.display.minimap.shows(v))
+            } else {
+                None
+            };
             self.marker = if self.controls.lockon_marker && !self.menus.active(tick) {
                 m.lock_out
                     .filter(|l| l.held)
@@ -2225,6 +2254,20 @@ impl Game {
                 gpu.coop_at = Some(at);
             }
         });
+        // The mini map, top right of the picture, repainted when what it
+        // shows moves by a pixel or a degree.
+        let minimap_shown = self.minimap.as_ref().map(|v| {
+            let (w, h) = (gpu.config.width, gpu.config.height);
+            let r = gpu.settings.picture_rect(w, h);
+            let (side, x, y) = crate::minimap::layout(r, self.display.minimap_size);
+            let range = crate::minimap::RANGES[(self.display.minimap_range as usize).min(2)].1;
+            let key = (crate::minimap::key(v, side, range), x, y);
+            if gpu.minimap_key.as_ref() != Some(&key) {
+                let canvas = crate::minimap::paint(side, v, range, self.display.minimap == crate::minimap::Mode::Stealth);
+                gpu.minimap_ui.upload(&gpu.rt.device, &gpu.rt.queue, &canvas, x, y);
+                gpu.minimap_key = Some(key);
+            }
+        });
         let picture = &self.picture;
         let perf_level = self.display.perf;
         let frame_graph = self.display.frame_graph;
@@ -2297,6 +2340,10 @@ impl Game {
             if p2_shown.is_some() {
                 let size = (gpu.config.width, gpu.config.height);
                 gpu.coop_ui.draw(&gpu.rt.queue, &mut enc, &view, size, 0.0);
+            }
+            if minimap_shown.is_some() {
+                let size = (gpu.config.width, gpu.config.height);
+                gpu.minimap_ui.draw(&gpu.rt.queue, &mut enc, &view, size, 0.0);
             }
             {
                 let size = (gpu.config.width, gpu.config.height);
@@ -3009,4 +3056,16 @@ impl Game {
             _ => {}
         }
     }
+}
+
+/// Hands the game's footsteps to the renderer's queue (kept short when
+/// nothing takes them, e.g. with the world effects off).
+pub(crate) fn footstep_sink(q: sor_render::GroundSteps) -> sor_machine::footsteps::Sink {
+    Box::new(move |s| {
+        let mut v = q.lock().unwrap_or_else(|e| e.into_inner());
+        if v.len() >= 128 {
+            v.remove(0);
+        }
+        v.push(sor_render::GroundStep { pos: s.pos, ground: s.ground, kind: s.kind });
+    })
 }

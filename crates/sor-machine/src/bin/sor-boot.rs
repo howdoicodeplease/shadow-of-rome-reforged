@@ -498,6 +498,13 @@ fn main() {
                 let area = r32(m, 0x4be2e8) & 0xffff;
                 println!("TRAVEL PEEK f{f}: area {area:03x} flags {fl:08x} exit {ex:08x} game rno {rno:08x} map rno {jm:08x}");
             }
+            // SOR_MINIMAP_LOG=N: the mini map's view every N frames.
+            if std::env::var("SOR_MINIMAP_LOG").ok().and_then(|v| v.parse::<u64>().ok()).is_some_and(|n| n > 0 && f % n == 0) {
+                match sor_machine::minimap::read(m) {
+                    Some(v) => print!("MINIMAP f{f}: {}", sor_machine::minimap::describe(&v)),
+                    None => println!("MINIMAP f{f}: not playing"),
+                }
+            }
             for &(_, p) in dbg_warps.iter().filter(|w| w.0 == f) {
                 let ok = sor_machine::debug::warp(m, p);
                 println!("DEBUG f{f}: warp to area {:03x} door {} {}", p.area, p.door, if ok { "requested" } else { "refused" });
