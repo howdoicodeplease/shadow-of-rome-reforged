@@ -1654,6 +1654,21 @@ impl Renderer {
         let art = self.scan_wide_art(cmds, mem);
         self.wide.art_draws = art.keys().copied().collect();
         let plan = self.plan_wide(cmds);
+        // Native models and levels are 3D too: a frame with any is not a
+        // movie, so a stopped movie's framing ends here (it was held for up
+        // to MOVIE_HOLD presents over gameplay, which then showed in the
+        // movie's box: 4:3-ish bars for the first seconds after the opening
+        // movie, as only VU1 draws counted).
+        let native_3d = cmds
+            .iter()
+            .filter(|c| match c {
+                Command::Native { frame, anchor, .. } => self.native.get(frame).and_then(|f| f.entries.get(*anchor as usize)).is_some_and(|e| {
+                    matches!(e.item, sor_native::Item::Model(_) | sor_native::Item::Models(_) | sor_native::Item::Stage(_))
+                }),
+                _ => false,
+            })
+            .count() as u32;
+        self.movie_3d = self.movie_3d.saturating_add(native_3d);
         // The HUD's draws, for its own layer.
         let hud = if self.ui.on { ui_layer::split(cmds, &self.ui.displayed, &|c| self.native_mark(c)) } else { Vec::new() };
         // The debug tools name HUD draws even with the UI layer off.
