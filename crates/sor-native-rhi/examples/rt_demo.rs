@@ -1173,7 +1173,7 @@ mod pt_demo {
         }
         rt.set_path_tracing(true);
         rt.pt_settings = settings;
-        let target = RtTarget { color, depth, gs_size: [size[0] as f32, size[1] as f32], zpsm: 0x31 };
+        let target = RtTarget { color, depth, gs_size: [size[0] as f32, size[1] as f32], zpsm: 0x31, rows: 0 };
         gpu.set_timers(true);
         let _ = gpu.take_times();
         let t0 = std::time::Instant::now();

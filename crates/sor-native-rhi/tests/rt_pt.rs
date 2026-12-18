@@ -132,7 +132,7 @@ impl Frame {
     }
 
     fn target(&self) -> RtTarget {
-        RtTarget { color: self.color, depth: self.depth, gs_size: [W as f32, H as f32], zpsm: 0x31 }
+        RtTarget { color: self.color, depth: self.depth, gs_size: [W as f32, H as f32], zpsm: 0x31, rows: 0 }
     }
 
     fn reset(&self, gpu: &mut RtVk) {
@@ -690,6 +690,64 @@ fn ray_reconstruction_unavailable_falls_back() {
     plain.destroy(&mut gpu);
     host.destroy(&mut gpu);
     f.destroy(&mut gpu);
+    gpu.flush();
+    assert_eq!(gpu.validation_errors(), 0, "Vulkan validation errors");
+}
+
+/// (h) `RtTarget::rows`: the path tracer traces only the top rows (the
+/// ones on screen), its images are that small, the rows below stay as the
+/// game drew them, and the rows traced match a full-height trace away
+/// from the cut.
+#[test]
+fn path_tracing_only_the_rows_on_screen() {
+    let Some(mut gpu) = gpu() else { return };
+    let a = arena();
+    let rows = 44;
+    let full_f = Frame::new(&mut gpu);
+    let mut full = new_rt(&mut gpu, &a);
+    full.set_path_tracing(true);
+    run(&mut gpu, &mut full, &a, &full_f, 24);
+    let full_out = gpu.read_image(full_f.color).expect("read-back");
+
+    let f = Frame::new(&mut gpu);
+    let mut rt = new_rt(&mut gpu, &a);
+    rt.set_path_tracing(true);
+    for frame in 0..24 {
+        f.reset(&mut gpu);
+        rt.add_stage(&a.stage);
+        rt.add_models(&a.models);
+        assert!(rt.render(&mut gpu, &RtTarget { rows, ..f.target() }), "frame {frame} traced nothing");
+        gpu.flush();
+    }
+    assert_eq!(rt.pt_outputs().expect("outputs").size, [W, rows]);
+    let out = gpu.read_image(f.color).expect("read-back");
+    let at = |b: &[u8], x: u32, y: u32| b[((y * W + x) * 4) as usize..((y * W + x) * 4 + 4) as usize].to_vec();
+    for y in rows..H {
+        for x in 0..W {
+            assert_eq!(at(&out, x, y), at(&f.input, x, y), "pixel {x},{y} below the traced rows changed");
+        }
+    }
+    let (mut same, mut changed, mut n) = (0, 0, 0);
+    for y in 0..rows - 4 {
+        for x in 0..W {
+            let (c, g, i) = (at(&out, x, y), at(&full_out, x, y), at(&f.input, x, y));
+            n += 1;
+            if c != i {
+                changed += 1;
+            }
+            if c.iter().zip(&g).all(|(a, b)| a.abs_diff(*b) <= 6) {
+                same += 1;
+            }
+        }
+    }
+    eprintln!("rows {rows}: {changed}/{n} pixels traced, {same}/{n} within 6 of the full-height trace");
+    assert!(changed > 0, "nothing traced in the rows on screen");
+    assert!(same * 100 >= n * 95, "only {same} of {n} pixels match the full-height trace");
+
+    rt.destroy(&mut gpu);
+    full.destroy(&mut gpu);
+    f.destroy(&mut gpu);
+    full_f.destroy(&mut gpu);
     gpu.flush();
     assert_eq!(gpu.validation_errors(), 0, "Vulkan validation errors");
 }

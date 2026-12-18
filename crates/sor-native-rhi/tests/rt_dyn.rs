@@ -120,7 +120,7 @@ fn frame(gpu: &mut RtVk, mode: u8) -> (Vec<u8>, Vec<u8>) {
     rt.add_texture(tex, 4, 4, &texels);
     rt.add_stage_mesh(key, &mesh);
     rt.add_model_mesh(wall_key, &wall);
-    let target = RtTarget { color, depth, gs_size: [w as f32, h as f32], zpsm: 0x31 };
+    let target = RtTarget { color, depth, gs_size: [w as f32, h as f32], zpsm: 0x31, rows: 0 };
     for _ in 0..2 {
         gpu.write_image(color, 0, &input);
         rt.add_stage(&set);

@@ -178,6 +178,10 @@ fn pt_tonemap(x: vec3<f32>) -> vec3<f32> {
 @fragment
 fn fs_pt_comp(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let p = vec2<i32>(pos.xy);
+    // The path tracer may cover only the top rows (the ones on screen).
+    if any(vec2<u32>(p) >= textureDimensions(pre_depth)) {
+        discard;
+    }
     let pdp = textureLoad(pre_depth, p, 0);
     let gd = textureLoad(game_depth, p, 0);
     let matched = pdp > 0.0 && gd - pdp <= max(pc.misc.y, pdp * pc.misc.x);

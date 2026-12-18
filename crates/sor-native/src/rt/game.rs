@@ -168,6 +168,11 @@ pub struct RtTarget {
     pub gs_size: [f32; 2],
     /// `ZBUF.PSM` of the depth buffer.
     pub zpsm: u8,
+    /// Texel rows of `color` that are on screen, from the top; 0 = all.
+    /// The path tracer traces only these: the PC picture is taller than
+    /// the screen (a 512-line guard band), and at 4K the full height made
+    /// its images several GB (out of GPU memory, device lost).
+    pub rows: u32,
 }
 
 /// Counters for the stats line and the tests.
@@ -1335,6 +1340,9 @@ impl GameRt {
         };
         let screen = screen_matrix(&camera.ws, camera.offset);
         let texels = [size[0] as f32 / target.gs_size[0].max(1.0), size[1] as f32 / target.gs_size[1].max(1.0)];
+        // Path tracing: only the rows on screen (same pixel mapping, the
+        // composite leaves the rest alone).
+        let size = if pt && target.rows > 0 { [size[0], size[1].min(target.rows)] } else { size };
         let dscale = reference::depth_scale(target.zpsm);
         let pfw = pixel_from_world(&screen, texels, dscale);
         let wfp = world_from_pixel(&screen, texels, dscale)?;

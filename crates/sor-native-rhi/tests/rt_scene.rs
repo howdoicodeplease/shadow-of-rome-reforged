@@ -594,7 +594,7 @@ fn game_rt_composites_a_stage_frame() {
     let rough = vec![200u32; 8 * 8];
     rt.add_texture_maps(tex, &[sor_native::rt::game::PackMap { kind: "roughness", width: 8, height: 8, texels: &rough }]);
     assert!(!rt.wants_maps(tex));
-    let target = RtTarget { color, depth, gs_size: [w as f32, h as f32], zpsm: 0x31 };
+    let target = RtTarget { color, depth, gs_size: [w as f32, h as f32], zpsm: 0x31, rows: 0 };
     // A few frames (the colour target is put back each frame, as the game
     // redraws it).
     for frame in 0..4 {

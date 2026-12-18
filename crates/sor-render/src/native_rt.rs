@@ -439,6 +439,18 @@ impl Renderer {
         let (color, color_view, size) = (t.tex.raw_vk(), t.view.raw_vk(), [t.tex.width(), t.tex.height()]);
         let (depth, depth_view, dsize) = (d._tex.raw_vk(), d.view.raw_vk(), [d._tex.width(), d._tex.height()]);
         let gs_size = [t.width as f32, t.height as f32];
+        // Texel rows on screen (the path tracer traces only those): the
+        // pictures are taller than the screen (512 GS lines at least).
+        let gs_rows = match self.pc.layout {
+            Some(l) if (crate::pc_frame::PC_KEY..crate::pc_frame::PC_KEY + 3).contains(&key) => l.size[1] as f32,
+            Some(l) if key == l.scene => l.shift[1].max(0.0) + l.size[1] as f32 * l.stretch[1],
+            _ => 0.0,
+        };
+        let rows = if gs_rows > 0.0 && gs_rows + 1.0 < t.height as f32 {
+            (((gs_rows + 1.0) * size[1] as f32 / t.height as f32).ceil() as u32).min(size[1])
+        } else {
+            0
+        };
         let zpsm = d.psm;
         let host = &mut **self.scene.rt.as_mut().expect("enabled");
         let mut ran = false;
@@ -449,7 +461,7 @@ impl Renderer {
             // sor-gpu keeps every image in GENERAL.
             let c = gpu.import_image(color, color_view, TARGET_FORMAT_RT, size, rhi_vk::ash::vk::ImageLayout::GENERAL);
             let z = gpu.import_image(depth, depth_view, Format::Depth32Float, dsize, rhi_vk::ash::vk::ImageLayout::GENERAL);
-            let target = RtTarget { color: c, depth: z, gs_size, zpsm };
+            let target = RtTarget { color: c, depth: z, gs_size, zpsm, rows };
             ran = if host.rt.path_tracing() {
                 host.pt.render(gpu, &mut host.rt, &target, want_rr)
             } else {
