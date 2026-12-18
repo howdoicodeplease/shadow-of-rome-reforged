@@ -89,7 +89,14 @@ impl CallHook for Sound3dHook {
         };
         let up = vec3(g, cp.wrapping_add(CAMERA_UP)).unwrap_or([0.0, 1.0, 0.0]);
         let Some(pos) = vec3(g, snd_pos) else { return };
-        let Some(fwd) = normalize(sub(target, cam)) else { return };
+        let Some(mut fwd) = normalize(sub(target, cam)) else { return };
+        // In VR the head supplies pitch: the eyes keep only the camera's
+        // heading (unless they follow its pitch), so the ears do too.
+        if spatial::head().is_some_and(|(_, follow_pitch)| !follow_pitch) {
+            if let Some(level) = normalize(sub(fwd, scale(up, dot(fwd, up)))) {
+                fwd = level;
+            }
+        }
         // Screen-right in the game's right-handed world (camera looks along
         // +Z, so +X is the character's left).
         let Some(right) = normalize(cross(fwd, up)) else { return };
@@ -127,6 +134,10 @@ fn vec3(g: &mut dyn sor_sim::guest::Guest, addr: u32) -> Option<[f32; 3]> {
 
 fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn scale(a: [f32; 3], k: f32) -> [f32; 3] {
+    [a[0] * k, a[1] * k, a[2] * k]
 }
 
 fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {

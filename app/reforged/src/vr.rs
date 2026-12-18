@@ -161,6 +161,7 @@ fn run(mut s: sor_vr::Session, device: gpu::Device, remote: sor_render::thread::
                 break;
             }
             sor_vr::Status::Idle => {
+                sor_audio::spatial::set_head(None, false);
                 live.running.store(false, Ordering::Relaxed);
                 set(format!("waiting for the headset ({})", s.state));
                 if exiting.is_some() {
@@ -231,6 +232,11 @@ fn run(mut s: sor_vr::Session, device: gpu::Device, remote: sor_render::thread::
                 Err(e) => set(format!("error: {e}")),
             }
         }
+        // 3D audio hears from the head while the eyes show the game.
+        sor_audio::spatial::set_head(
+            matches!(show, sor_vr::Show::Stereo { .. }).then_some(frame.eyes[0].orientation),
+            live.follow_pitch.load(Ordering::Relaxed),
+        );
         if let Err(e) = s.end_frame(&frame, show) {
             set(format!("error: {e}"));
         }
@@ -243,6 +249,7 @@ fn run(mut s: sor_vr::Session, device: gpu::Device, remote: sor_render::thread::
         }
     }
     live.running.store(false, Ordering::Relaxed);
+    sor_audio::spatial::set_head(None, false);
     if let Ok(mut p) = live.pad.lock() {
         *p = Default::default();
     }

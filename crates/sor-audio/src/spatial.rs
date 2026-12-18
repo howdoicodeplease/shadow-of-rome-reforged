@@ -159,6 +159,39 @@ pub(crate) fn discard_records() {
     RECORDS.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
+// ---- VR head ----
+
+/// The headset's head rotation while VR shows the game in both eyes:
+/// OpenXR orientation (x, y, z, w; x right, y up, z back) relative to the
+/// recentred heading, and whether the eyes follow the game camera's pitch.
+static HEAD: Mutex<Option<([f32; 4], bool)>> = Mutex::new(None);
+
+/// Sets (or clears, with `None`) the VR head rotation. Host-only, like the
+/// records: the game never sees it.
+pub fn set_head(q: Option<[f32; 4]>, follow_pitch: bool) {
+    let q = q.filter(|q| q.iter().all(|v| v.is_finite()) && q.iter().map(|v| v * v).sum::<f32>() > 1e-6);
+    *HEAD.lock().unwrap_or_else(|e| e.into_inner()) = q.map(|q| (q, follow_pitch));
+}
+
+/// The VR head rotation, when the headset shows the game in stereo.
+pub fn head() -> Option<([f32; 4], bool)> {
+    *HEAD.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A direction in the base camera's space (x right, y up, z forward) as
+/// heard by a head turned by `q` (OpenXR orientation).
+pub fn in_head(dir: [f32; 3], q: [f32; 4]) -> [f32; 3] {
+    let n = q.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-12);
+    // The conjugate rotates base -> head.
+    let (u, w) = ([-q[0] / n, -q[1] / n, -q[2] / n], q[3] / n);
+    let v = [dir[0], dir[1], -dir[2]];
+    let cr = |a: [f32; 3], b: [f32; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    let t = cr(u, v).map(|c| 2.0 * c);
+    let ut = cr(u, t);
+    let o = [v[0] + w * t[0] + ut[0], v[1] + w * t[1] + ut[1], v[2] + w * t[2] + ut[2]];
+    normalize3([o[0], o[1], -o[2]])
+}
+
 // ---- mixing ----
 
 /// A voice's placement for the block being mixed.
@@ -268,8 +301,9 @@ impl Spatialiser {
         } else {
             self.bus.fill((0.0, 0.0));
         }
+        let head = head().map(|(q, _)| q);
         for v in 0..VOICES {
-            self.placed[v] = sources[v].map(|(dir, _)| Placed { dir });
+            self.placed[v] = sources[v].map(|(dir, _)| Placed { dir: head.map_or(dir, |q| in_head(dir, q)) });
             if let Some(Placed { dir }) = self.placed[v] {
                 self.aim(v, dir);
             } else {
@@ -608,6 +642,23 @@ mod tests {
 
     fn energy(h: &[f32]) -> f32 {
         h.iter().map(|s| s * s).sum()
+    }
+
+    #[test]
+    fn head_turn_moves_sources() {
+        let id = in_head([1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]);
+        assert!((id[0] - 1.0).abs() < 1e-5);
+        // Head turned 90 degrees left (OpenXR: +y rotation): what was ahead
+        // is now on the right, and what was on the left is ahead.
+        let h = std::f32::consts::FRAC_1_SQRT_2;
+        let q = [0.0, h, 0.0, h];
+        let a = in_head([0.0, 0.0, 1.0], q);
+        assert!((a[0] - 1.0).abs() < 1e-5 && a[2].abs() < 1e-5, "{a:?}");
+        let b = in_head([-1.0, 0.0, 0.0], q);
+        assert!((b[2] - 1.0).abs() < 1e-5 && b[0].abs() < 1e-5, "{b:?}");
+        // Looking up (+x rotation): ahead goes down.
+        let c = in_head([0.0, 0.0, 1.0], [h, 0.0, 0.0, h]);
+        assert!((c[1] + 1.0).abs() < 1e-5, "{c:?}");
     }
 
     #[test]
