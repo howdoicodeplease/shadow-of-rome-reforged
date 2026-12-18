@@ -224,6 +224,8 @@ struct Game {
     /// F5 was pressed: take a snapshot at the first frame one can be
     /// taken, giving up at this tick.
     snap_pending: Option<u64>,
+    /// `SOR_PERF_TEST=SNAPSHOT,SECONDS` (see `perf_test_step`).
+    perf_test: Option<PerfTest>,
     /// A snapshot being written on a worker thread.
     snap_writing: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
     /// A short message in the corner ("Saved", "Loaded", why not).
@@ -403,6 +405,7 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         options_redirect: 0,
         snap_dir,
         snap_pending: None,
+        perf_test: PerfTest::from_env(),
         snap_writing: None,
         toast: None,
         lock_latch: false,
@@ -2048,6 +2051,7 @@ impl ApplicationHandler for Game {
     }
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        self.perf_test_step(el);
         let Some(gpu) = &self.gpu else { return };
         // The frame cap: sleep (still taking input) until close to the
         // next frame's time; the pacer spins the last stretch.
@@ -2127,5 +2131,60 @@ fn present_mode(v: crate::display::VSync, offered: &[gpu::PresentMode]) -> gpu::
         VSync::Off => first(&[P::Immediate, P::Mailbox]),
         VSync::On => P::Fifo,
         VSync::Fast => first(&[P::Mailbox]),
+    }
+}
+
+/// A timed run for performance checks without a player
+/// (`SOR_PERF_TEST=SNAPSHOT,SECONDS`): once the game has run 10 s it
+/// loads the snapshot, plays it SECONDS with no input, saves a bug report
+/// (frame counter + GPU time by step) and quits. Uses the player's own
+/// settings; changes no save or setting.
+struct PerfTest {
+    snapshot: std::path::PathBuf,
+    seconds: f64,
+    phase: u8,
+    since: std::time::Instant,
+}
+
+impl PerfTest {
+    fn from_env() -> Option<PerfTest> {
+        let v = std::env::var("SOR_PERF_TEST").ok()?;
+        let (path, secs) = v.rsplit_once(',').unwrap_or((&v, "30"));
+        Some(PerfTest { snapshot: path.into(), seconds: secs.trim().parse().unwrap_or(30.0), phase: 0, since: std::time::Instant::now() })
+    }
+}
+
+impl Game {
+    fn perf_test_step(&mut self, el: &ActiveEventLoop) {
+        let Some(t) = self.perf_test.as_ref() else { return };
+        let waited = t.since.elapsed().as_secs_f64();
+        match t.phase {
+            0 if waited >= 10.0 && self.gpu.is_some() && self.boot.state == RunState::Running => {
+                let path = t.snapshot.clone();
+                match self.load_snapshot(&path) {
+                    Ok(()) => println!("perf test: loaded {}", path.display()),
+                    Err(e) => {
+                        eprintln!("perf test: {e}");
+                        el.exit();
+                    }
+                }
+                let t = self.perf_test.as_mut().expect("checked");
+                t.phase = 1;
+                t.since = std::time::Instant::now();
+            }
+            1 if waited >= t.seconds => {
+                for l in self.timing.stats.lines() {
+                    println!("perf test: {l}");
+                }
+                println!("perf test: {}", self.inbetween.line());
+                println!("perf test: {}", sor_render::gpu_profile_text());
+                self.bug_report();
+                let t = self.perf_test.as_mut().expect("checked");
+                t.phase = 2;
+                t.since = std::time::Instant::now();
+            }
+            2 if waited >= 10.0 => el.exit(),
+            _ => {}
+        }
     }
 }
