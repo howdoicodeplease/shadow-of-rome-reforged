@@ -432,6 +432,17 @@ impl Tracker {
         ground_of(&self.steps, self.now, p)
     }
 
+    /// The ground height (along up) from the game's latest steps: the
+    /// median of the last few. `None` when none in the last minute.
+    pub(crate) fn floor(&self, up: f32) -> Option<f32> {
+        let mut h: Vec<f32> = self.steps.iter().rev().filter(|s| self.now - s.0 < STEP_AREA).take(9).map(|s| s.1[1] * up).collect();
+        if h.is_empty() {
+            return None;
+        }
+        h.sort_by(f32::total_cmp);
+        Some(h[h.len() / 2])
+    }
+
     /// Dust strength for ground under `p`: 0 when not loose or not known.
     fn dust_near(&self, p: &[f32; 3]) -> f32 {
         self.ground_near(p).map_or(0.0, dust_of)
@@ -994,7 +1005,8 @@ impl Renderer {
                     eprintln!("ground: game step {:?} ground {} kind {}", st.pos, st.ground, st.kind);
                 }
             }
-            if fx.footprints || fx.dust {
+            // Always noted (the fog's floor uses them too); dust only when on.
+            {
                 self.ground.tracker.steps(&fx, v.up, &steps);
             }
         }

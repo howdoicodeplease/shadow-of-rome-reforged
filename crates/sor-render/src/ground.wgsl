@@ -204,6 +204,21 @@ fn fs_sky(i: VOut) -> @location(0) vec4<f32> {
     if (i.pos.x > 1.0) {
         return vec4<f32>(open, 0.0, 0.0, 1.0);
     }
+    // The sky colour eases over time and is kept while no sky is in view,
+    // so what the fog and reflections take from it does not jump as the
+    // camera turns.
+    if (u.sky_mem.x > 0.5) {
+        let prev = textureLoad(sky, vec2<i32>(0, 0), 0);
+        if (prev.a > 1e-3) {
+            let pc = prev.rgb / prev.a;
+            var col = pc;
+            if (acc.a > 1e-3) {
+                col = mix(pc, acc.rgb / acc.a, 0.08);
+            }
+            let share = max(acc.a, 2e-3);
+            return vec4<f32>(col * share, share);
+        }
+    }
     return acc;
 }
 

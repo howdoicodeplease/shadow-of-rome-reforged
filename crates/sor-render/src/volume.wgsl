@@ -110,7 +110,9 @@ fn noise2(p: vec2<f32>) -> f32 {
 
 // Interleaved gradient noise: a per-pixel step offset.
 fn ign(p: vec2<f32>) -> f32 {
-    let q = p + 5.588238 * (u.size.w % 64.0);
+    // The same pattern every frame (a pattern that changes each frame
+    // shimmers when nothing averages it over time).
+    let q = p;
     return fract(52.9829189 * fract(dot(q, vec2<f32>(0.06711056, 0.00583715))));
 }
 
@@ -178,7 +180,8 @@ fn ss_sun(w: vec3<f32>, jit: f32) -> f32 {
 
 // Fog density (extinction per world unit) at a point.
 fn density(w: vec3<f32>) -> f32 {
-    let h = w.y * u.eye.w - u.fog.y;
+    // Thickest at the floor, thinning above it (never thicker below).
+    let h = max(w.y * u.eye.w - u.fog.y, 0.0);
     let base = u.fog.x * exp(clamp(-h / max(u.fog.z, 1.0), -20.0, 20.0));
     // Slow drifting wisps so the shafts are not flat.
     let n = noise2(vec2<f32>(w.x, w.z) / 700.0 + u.size.z * 0.02) * 0.6 + 0.7;
@@ -217,7 +220,7 @@ fn fs_march(i: VOut) -> @location(0) vec4<f32> {
     let sun_on = u.sun.w > 0.5;
     let cosv = select(0.0, dot(dir, normalize(u.sun.xyz)), sun_on);
     let ph = 0.75 * phase(cosv, 0.55) + 0.25 * phase(cosv, -0.15);
-    let amb = mix(vec3<f32>(0.16, 0.17, 0.2), sky_colour(), 0.6) * 0.12;
+    let amb = mix(vec3<f32>(0.16, 0.17, 0.2), sky_colour(), 0.6) * 0.08;
     // Ray-traced lit share of the whole ray, when ray tracing ran.
     var rt_vis = -1.0;
     if (u.march.z > 0.5) {

@@ -59,6 +59,11 @@ pub(crate) struct Volume {
     frame: u32,
     start: Option<std::time::Instant>,
     warned: bool,
+    /// The fog's floor height (along up), held in the world: from the
+    /// game's footsteps, else set once below the eye and kept until the
+    /// camera cuts elsewhere, so moving the camera never moves the fog.
+    floor: Option<f32>,
+    floor_eye: [f32; 3],
 }
 
 fn tune(name: &str) -> Option<f32> {
@@ -98,7 +103,7 @@ impl Renderer {
         let secs = start.elapsed().as_secs_f32() % 3600.0;
         self.volume.frame = self.volume.frame.wrapping_add(1);
         let level = fx.volume.min(3);
-        let strength = [0.0, 0.6, 1.0, 1.9][level as usize];
+        let strength = [0.0, 0.5, 1.0, 1.6][level as usize];
         let steps = tune("steps").unwrap_or([0.0, 20.0, 28.0, 36.0][level as usize]).clamp(4.0, 96.0);
 
         // Ray-traced sun visibility along each view ray, when ray tracing ran.
@@ -122,8 +127,26 @@ impl Renderer {
             u.sun = [d[0], d[1], d[2], 1.0];
             u.sun_col = [c[0], c[1], c[2], SKY_DIST];
         }
-        let density = tune("density").unwrap_or(1.0 / 6000.0) * strength;
-        let base = tune("base").unwrap_or(v.eye[1] * v.up - 250.0);
+        let density = tune("density").unwrap_or(1.0 / 14000.0) * strength;
+        // Floor of the fog layer, fixed in the world (not the eye's height).
+        let eye_h = v.eye[1] * v.up;
+        let moved = {
+            let d = [v.eye[0] - self.volume.floor_eye[0], v.eye[2] - self.volume.floor_eye[2]];
+            (d[0] * d[0] + d[1] * d[1]).sqrt()
+        };
+        let floor = match (self.ground.tracker.floor(v.up), self.volume.floor) {
+            // The game's steps: ease toward them (uneven ground).
+            (Some(g), Some(f)) if moved < 2500.0 => f + (g - f) * 0.05,
+            (Some(g), _) => g,
+            // No steps: keep the floor unless the camera cut elsewhere.
+            (None, Some(f)) if moved < 2500.0 => f,
+            (None, _) => eye_h - 250.0,
+        };
+        if self.volume.floor.is_none() || moved >= 2500.0 {
+            self.volume.floor_eye = v.eye;
+        }
+        self.volume.floor = Some(floor);
+        let base = tune("base").unwrap_or(floor);
         let falloff = tune("falloff").unwrap_or(900.0);
         let dist = tune("dist").unwrap_or(7000.0);
         u.fog = [density, base, falloff, dist];
@@ -133,7 +156,7 @@ impl Renderer {
             Ok("outdoor") => 3.0,
             _ => 0.0,
         };
-        u.march = [steps, tune("sun").unwrap_or(4.0), rt as u32 as f32, view];
+        u.march = [steps, tune("sun").unwrap_or(3.0), rt as u32 as f32, view];
         let wind = tune("wind").unwrap_or(120.0);
         u.cloud = [
             (fx.cloud_shadows) as u32 as f32,
