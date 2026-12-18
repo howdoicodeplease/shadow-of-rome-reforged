@@ -367,10 +367,10 @@ fn run(a: &Args) -> Result<(), String> {
         let rest = fe.gs.take_commands();
         fc.commands(Src::default(), &rest, 0);
         // As the pipeline hands memory to the renderer each frame.
-        let copied = mem_shadow.sync_from(&mut fe.gs.mem);
+        let copied = mem_shadow.sync_from(&fe.gs.mem) as u64;
         let ls = fe.gs.lazy_stats;
         if counting {
-            fc.census.mem[0] += u64::from(copied);
+            fc.census.mem[0] += copied;
             for i in 0..4 {
                 fc.census.mem[1 + i] += ls[i] - lazy_last[i];
             }
@@ -461,9 +461,8 @@ fn vu1_report(c: &Census) -> String {
     );
     let _ = writeln!(
         s,
-        "GS memory: {} of {} frames changed its bytes (a 4 MB copy for the renderer); uploads kept off GS memory {:.1}/frame ({:.1} KB/frame), written later by {} flushes ({} uploads)",
-        c.mem[0],
-        c.frames,
+        "GS memory: {:.1} KB/frame copied for the renderer (pages whose bytes changed); uploads kept off GS memory {:.1}/frame ({:.1} KB/frame), written later by {} flushes ({} uploads)",
+        c.mem[0] as f64 * 8.0 / fr,
         c.mem[1] as f64 / fr,
         c.mem[2] as f64 / fr / 1024.0,
         c.mem[3],

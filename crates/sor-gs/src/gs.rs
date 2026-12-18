@@ -786,6 +786,56 @@ vsyncs_seen: 0,
         std::borrow::Cow::Owned(m.bytes)
     }
 
+    /// Writes the held-back uploads into frame-buffer pages (and any
+    /// earlier held upload under them), for backends that read the frame
+    /// buffer's memory: new render targets are seeded from it, movie
+    /// pictures refiltered. Texture uploads stay held.
+    pub fn flush_frame_pages(&mut self) {
+        let fp = &self.frame_pages;
+        let on_frame = |t: &Transfer| {
+            LocalMemory::pages_covered(t.dpsm, t.dbp, t.dbw.max(1), t.x0, t.y0, t.w, t.h).iter().any(|&p| fp[p % crate::mem::PAGES])
+        };
+        let mut pick: Vec<bool> = self.lazy_pending.iter().map(|(t, _)| on_frame(t)).collect();
+        if !pick.iter().any(|&b| b) {
+            return;
+        }
+        if pick.iter().all(|&b| b) {
+            self.flush_mem_why("frame pages");
+            return;
+        }
+        // Earlier held uploads under a picked one go first (order kept).
+        let blocks: Vec<Vec<u32>> = self
+            .lazy_pending
+            .iter()
+            .map(|(t, _)| crate::mem::blocks_covered(t.dpsm, t.dbp, t.dbw, t.x0, t.y0, t.w, t.h))
+            .collect();
+        for i in (0..pick.len()).rev() {
+            if !pick[i] {
+                continue;
+            }
+            for j in 0..i {
+                if !pick[j] && blocks[j].iter().any(|b| blocks[i].binary_search(b).is_ok()) {
+                    pick[j] = true;
+                }
+            }
+        }
+        let gens = self.mem.gens().to_vec();
+        let mut keep = Vec::new();
+        for ((start, data), p) in std::mem::take(&mut self.lazy_pending).into_iter().zip(pick) {
+            if p {
+                let mut t = start;
+                t.feed(&mut self.mem, &data);
+                self.lazy_stats[3] += 1;
+            } else {
+                keep.push((start, data));
+            }
+        }
+        self.mem.set_gens(&gens);
+        self.lazy_pending_bytes = keep.iter().map(|(_, d)| d.len()).sum();
+        self.lazy_pending = keep;
+        self.lazy_stats[2] += 1;
+    }
+
     /// Whether anything since the last call may read local memory
     /// (then [`Gs::flush_mem`] before handing memory on).
     pub fn take_mem_wanted(&mut self) -> bool {
@@ -890,7 +940,10 @@ vsyncs_seen: 0,
             .filter(|_| LocalMemory::pages_covered(rect.psm, rect.bp, rect.bw.max(1), rect.x, rect.y, rect.w, rect.h).iter().any(|&p| self.frame_pages[p % crate::mem::PAGES]))
         {
             // A lazy upload: its pixels from its own data, in transfer
-            // order (what memory will hold there).
+            // order (what memory will hold there). Backends may read the
+            // frame buffer's memory at the frame's end (new targets, movie
+            // refiltering): memory catches up then.
+            self.mem_wanted = true;
             let bpp = psm::transfer_bpp(rect.psm) as usize / 8;
             let n = (rect.w * rect.h) as usize;
             let mut px = Vec::with_capacity(n);

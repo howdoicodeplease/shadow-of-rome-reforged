@@ -284,6 +284,11 @@ impl Frontend {
         }
         self.gs.vsync(field);
         self.vu1_gate.vsync();
+        // The renderer reads this frame's memory where the store cannot
+        // stand in (see `Gs::take_mem_wanted`).
+        if self.gs.take_mem_wanted() {
+            self.gs.flush_frame_pages();
+        }
         self.gs.set_lazy_mem(native::lazy_mem());
         if let Some(t) = self.times.as_mut() {
             t.2 += 1;

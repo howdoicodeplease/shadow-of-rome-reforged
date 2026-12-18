@@ -113,15 +113,17 @@ pub struct LocalMemory {
     /// Content hash of each page, kept until the page is written
     /// (see [`LocalMemory::page_hash`]).
     hashes: Vec<PageHash>,
-    /// Names the bytes as they are (see [`LocalMemory::sync_from`]); a
-    /// write makes it stale (`bytes_dirty`), a new one is taken when asked.
-    bytes_id: u64,
-    bytes_dirty: bool,
+    /// Per page, a version of its bytes (see [`LocalMemory::sync_from`]):
+    /// a new value from `bver_next` on every byte change. Values are
+    /// unique to this memory's line of copies (high bits from a global
+    /// counter), so two memories with equal versions hold equal bytes.
+    bver: Vec<u64>,
+    bver_next: u64,
 }
 
-fn next_bytes_id() -> u64 {
+fn next_line() -> u64 {
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) << 32
 }
 
 /// A page's remembered content hash: `ok` is cleared by every write to the
@@ -154,8 +156,8 @@ impl Clone for LocalMemory {
             gen: self.gen.clone(),
             counter: self.counter,
             hashes,
-            bytes_id: if self.bytes_dirty { next_bytes_id() } else { self.bytes_id },
-            bytes_dirty: false,
+            bver: self.bver.clone(),
+            bver_next: self.bver_next,
         }
     }
 }
@@ -164,8 +166,8 @@ impl LocalMemory {
     /// Becomes a copy of `o` without allocating.
     pub fn copy_from(&mut self, o: &LocalMemory) {
         self.bytes.copy_from_slice(&o.bytes);
-        self.bytes_id = next_bytes_id();
-        self.bytes_dirty = false;
+        self.bver.copy_from_slice(&o.bver);
+        self.bver_next = o.bver_next;
         self.gen.copy_from_slice(&o.gen);
         self.counter = o.counter;
         for (h, o) in self.hashes.iter().zip(&o.hashes) {
@@ -177,23 +179,23 @@ impl LocalMemory {
     /// changed since this one last took them from `o` (the per-frame copy
     /// for the renderer: with uploads kept in the texture store, memory
     /// bytes rarely change).
-    pub fn sync_from(&mut self, o: &mut LocalMemory) -> bool {
-        if o.bytes_dirty {
-            o.bytes_id = next_bytes_id();
-            o.bytes_dirty = false;
+    pub fn sync_from(&mut self, o: &LocalMemory) -> usize {
+        const PAGE: usize = SIZE / PAGES;
+        let mut copied = 0;
+        for p in 0..PAGES {
+            if self.bver[p] != o.bver[p] {
+                self.bytes[p * PAGE..(p + 1) * PAGE].copy_from_slice(&o.bytes[p * PAGE..(p + 1) * PAGE]);
+                self.bver[p] = o.bver[p];
+                copied += 1;
+            }
         }
-        let copy = self.bytes_dirty || self.bytes_id != o.bytes_id;
-        if copy {
-            self.bytes.copy_from_slice(&o.bytes);
-        }
-        self.bytes_id = o.bytes_id;
-        self.bytes_dirty = false;
+        self.bver_next = o.bver_next;
         self.gen.copy_from_slice(&o.gen);
         self.counter = o.counter;
         for (h, o) in self.hashes.iter().zip(&o.hashes) {
             h.copy(o);
         }
-        copy
+        copied
     }
 
     /// A 128-bit hash of the bytes of `page`, computed once after each
@@ -241,8 +243,8 @@ impl LocalMemory {
             gen: vec![0; PAGES],
             counter: 0,
             hashes: (0..PAGES).map(|_| PageHash::default()).collect(),
-            bytes_id: next_bytes_id(),
-            bytes_dirty: false,
+            bver: vec![0; PAGES],
+            bver_next: next_line(),
         }
     }
 
@@ -250,6 +252,8 @@ impl LocalMemory {
         let mut m = Self::new();
         let n = b.len().min(SIZE);
         m.bytes[..n].copy_from_slice(&b[..n]);
+        m.bver_next = next_line();
+        m.bver.fill(m.bver_next);
         m
     }
 
@@ -266,7 +270,8 @@ impl LocalMemory {
     fn touch(&mut self, byte_addr: usize) {
         self.counter = self.counter.wrapping_add(1);
         let page = (byte_addr >> 13) % PAGES;
-        self.bytes_dirty = true;
+        self.bver_next += 1;
+        self.bver[page] = self.bver_next;
         self.gen[page] = self.counter;
         *self.hashes[page].ok.get_mut() = false;
     }
@@ -296,7 +301,8 @@ impl LocalMemory {
     /// Marks every page as written (after loading a whole memory image).
     pub fn touch_all(&mut self) {
         self.counter = self.counter.wrapping_add(1);
-        self.bytes_dirty = true;
+        self.bver_next = next_line();
+        self.bver.fill(self.bver_next);
         self.gen.fill(self.counter);
         for h in &mut self.hashes {
             *h.ok.get_mut() = false;
