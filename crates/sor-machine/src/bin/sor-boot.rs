@@ -90,6 +90,9 @@ fn main() {
     let mut travel: Option<sor_machine::travel::Mode> = None;
     let mut travel_answer = String::from("stay");
     let mut travel_test: Option<(u64, Option<u16>)> = None;
+    // --travel-here FRAME:SCENARIO:N: open the map in the hub (travel::here)
+    // and go to its place N.
+    let mut travel_here: Option<(u64, u16, usize)> = None;
     // Haptics: install the read-only hook and print its events.
     let mut haptics = false;
     let mut shelf = false;
@@ -214,6 +217,19 @@ fn main() {
             "--debug-hook" => dbg_hook = true,
             "--octavian" => octavian = Some(sor_machine::octavian::Mode::parse(&it.next().unwrap_or_default()).unwrap_or_else(|| die("--octavian play|skip|cutscenes"))),
             "--travel" => travel = Some(sor_machine::travel::Mode::parse(&it.next().unwrap_or_default()).unwrap_or_else(|| die("--travel menu|original"))),
+            "--travel-here" => {
+                let v = it.next().unwrap_or_default();
+                let p: Vec<&str> = v.split(':').collect();
+                const BAD: &str = "--travel-here FRAME:SCENARIO(hex):N";
+                if p.len() != 3 {
+                    die(BAD);
+                }
+                travel_here = Some((
+                    p[0].parse().unwrap_or_else(|_| die(BAD)),
+                    u16::from_str_radix(p[1].trim_start_matches("0x"), 16).unwrap_or_else(|_| die(BAD)),
+                    p[2].parse().unwrap_or_else(|_| die(BAD)),
+                ));
+            }
             "--travel-answer" => travel_answer = it.next().unwrap_or_default(),
             "--travel-test" => {
                 let v = it.next().unwrap_or_default();
@@ -458,13 +474,29 @@ fn main() {
                 w8(m, 0x4ea16d, b | 0x08);
                 println!("TRAVEL f{f}: exit to the map requested (scenario {:?})", sc);
             }
-            if travel_test.is_some_and(|t| f >= t.0 && f < t.0 + 12) || std::env::var("SOR_TRAVEL_PEEK").ok().and_then(|v| v.parse::<u64>().ok()).is_some_and(|n| n > 0 && f % n == 0) {
+            if let Some((_, sc, n)) = travel_here.filter(|t| t.0 == f) {
+                m.ram.wr(0x552b30, sc as u8);
+                m.ram.wr(0x552b31, (sc >> 8) as u8);
+                match sor_machine::travel::here(m) {
+                    None => println!("TRAVEL HERE f{f}: not here"),
+                    Some(r) => {
+                        for (i, p) in r.places.iter().enumerate() {
+                            println!("TRAVEL HERE f{f} {i}: {:03x} \"{}\"{}", p.area, p.name, if p.here { " (here)" } else { "" });
+                        }
+                        if let (Some(h), Some(p)) = (&travel_h, r.places.get(n)) {
+                            sor_machine::travel::go(m, h, p.area);
+                        }
+                    }
+                }
+            }
+            if travel_test.is_some_and(|t| f >= t.0 && f < t.0 + 12) || travel_here.is_some_and(|t| f >= t.0 && f < t.0 + 12) || std::env::var("SOR_TRAVEL_PEEK").ok().and_then(|v| v.parse::<u64>().ok()).is_some_and(|n| n > 0 && f % n == 0) {
                 let r32 = |m: &mut sor_machine::Machine, a: u32| u32::from_le_bytes([0, 1, 2, 3].map(|i| m.ram.rd(a + i)));
                 let fl = r32(m, 0x4ea16c);
                 let ex = r32(m, 0x4be2f8);
                 let rno = r32(m, 0x4c45b0);
                 let jm = r32(m, 0x555980);
-                println!("TRAVEL PEEK f{f}: flags {fl:08x} exit {ex:08x} game rno {rno:08x} map rno {jm:08x}");
+                let area = r32(m, 0x4be2e8) & 0xffff;
+                println!("TRAVEL PEEK f{f}: area {area:03x} flags {fl:08x} exit {ex:08x} game rno {rno:08x} map rno {jm:08x}");
             }
             for &(_, p) in dbg_warps.iter().filter(|w| w.0 == f) {
                 let ok = sor_machine::debug::warp(m, p);

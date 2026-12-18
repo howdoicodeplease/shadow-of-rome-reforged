@@ -243,6 +243,18 @@ struct Game {
     clean_picture: Option<gpu::Texture>,
     /// This tick's picture is such a one (`sor_machine::travel::clean_picture`).
     clean_now: bool,
+    /// The travel map in the hub (F1 > Game > Travel map in the hub):
+    /// ticks the game's Select has been held where the map can open (it
+    /// does not reach the game meanwhile; a short tap is passed on when
+    /// let go), `None` while Select is held somewhere else.
+    hub_select: Option<u32>,
+    /// Ticks left of a passed-on Select tap.
+    hub_tap: u8,
+    /// Open the travel map after this tick (held Select or the key).
+    hub_open: bool,
+    /// The tick a trip picked in the hub was asked for (the picture is
+    /// held until the game's map step takes it, at most `HUB_WAIT`).
+    hub_since: Option<u64>,
     ui_shown: UiShown,
     /// After the settings menu closes, the pad stays neutral until every
     /// button is let go, so the key that closed it does not reach the game.
@@ -470,6 +482,10 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         travel_hold: false,
         clean_picture: None,
         clean_now: false,
+        hub_select: Some(0),
+        hub_tap: 0,
+        hub_open: false,
+        hub_since: None,
         ui_shown: UiShown::Nothing,
         hold_pad: false,
         tab_bits: 0,
@@ -1063,6 +1079,39 @@ impl Game {
                 self.crouch_latch = false;
             }
             self.crouch_l2 = l2;
+            // The travel map in the hub: hold Select (the game's map
+            // button) or press the travel map key. Select is held back
+            // while it might become a hold; a tap reaches the game when it
+            // is let go.
+            let travel_key = self.controls.take_travel_key();
+            let hub_on = self.display.travel_anywhere
+                && sor_machine::travel::mode() == sor_machine::travel::Mode::Menu
+                && self.travel_hook.is_some()
+                && !menu;
+            let sel = pad.buttons & btn::SELECT != 0;
+            if !sel {
+                if self.hub_select.is_some_and(|n| n > 0 && n < HUB_HOLD) {
+                    self.hub_tap = 3;
+                }
+                self.hub_select = Some(0);
+            } else if let Some(n) = self.hub_select {
+                if n == 0 && !(hub_on && sor_machine::travel::here(m).is_some()) {
+                    self.hub_select = None;
+                } else {
+                    pad.buttons &= !btn::SELECT;
+                    self.hub_select = Some(n + 1);
+                    if n + 1 == HUB_HOLD {
+                        self.hub_open = true;
+                    }
+                }
+            }
+            if self.hub_tap > 0 {
+                self.hub_tap -= 1;
+                pad.buttons |= btn::SELECT;
+            }
+            if travel_key && hub_on {
+                self.hub_open = true;
+            }
             // Held by a latch, not by the player: the crowd meter still
             // drains (sor-machine AUDIENCE_MOVE).
             m.crowd_latched = if self.lock_latch && !r1 { sor_machine::PAD_R1 } else { 0 }
@@ -1527,17 +1576,63 @@ impl Game {
         if let Some(m) = self.boot.machine() {
             self.clean_now = sor_machine::travel::clean_picture(m);
         }
-        let Some(h) = &self.travel_hook else { return false };
+        let Some(h) = self.travel_hook.clone() else { return false };
+        // Opened in the hub: only where the game allows it, now.
+        let mut hub = None;
+        if std::mem::take(&mut self.hub_open) && !self.travel_menu.active() && !self.settings.open && !self.recap.active() {
+            match self.boot.machine().and_then(sor_machine::travel::here) {
+                Some(r) => hub = Some(r),
+                None => println!("reforged: travel map: not here (outdoors in the hub only)"),
+            }
+        }
+        let mut go = None;
         let Ok(mut c) = h.lock() else { return false };
         for n in c.notes.drain(..) {
             print!("reforged: {n}");
         }
         if let Some(a) = self.travel_menu.take_answer() {
-            c.answer = Some(a);
+            if a.hub {
+                go = a.area;
+            } else {
+                c.answer = Some(a.answer);
+            }
         }
-        let hold = c.hold || self.travel_menu.active();
+        if hub.is_some() {
+            c.pending = None;
+        }
+        if go.is_some() {
+            self.hub_since = Some(self.ticks);
+        }
+        if c.pending.is_none() {
+            self.hub_since = None;
+        } else if self.hub_since.is_some_and(|t| self.ticks > t + HUB_WAIT) {
+            // The game never took the trip: show the game again.
+            println!("reforged: travel map: the trip was not taken; picture released");
+            c.pending = None;
+            self.hub_since = None;
+        }
+        // From a trip picked in the hub until the game's own map step
+        // takes it, the picture stays (no fade-out).
+        let hold = c.hold || self.travel_menu.active() || hub.is_some() || go.is_some() || c.pending.is_some();
         let open = if c.answer.is_none() && !self.travel_menu.active() { c.open.clone() } else { None };
         drop(c);
+        if let (Some(area), Some(m)) = (go, self.boot.machine()) {
+            sor_machine::travel::go(m, &h, area);
+        }
+        let open = match hub {
+            Some(r) => {
+                self.travel_menu.language = self.display.language;
+                self.travel_menu.open_hub(r);
+                self.set_capture(false);
+                self.ui_shown = UiShown::Nothing;
+                self.travel_hold = true;
+                if let Some(p) = self.clean_picture.clone() {
+                    self.picture = Some(p);
+                }
+                return true;
+            }
+            None => open,
+        };
         if hold && !self.travel_hold {
             // From the map's first frame: the area's last clean picture.
             if let Some(p) = self.clean_picture.clone() {
@@ -1547,6 +1642,7 @@ impl Game {
         self.travel_hold = hold;
         match open {
             Some(r) => {
+                self.travel_menu.language = self.display.language;
                 self.travel_menu.open(r);
                 self.set_capture(false);
                 self.ui_shown = UiShown::Nothing;
@@ -2265,16 +2361,16 @@ impl ApplicationHandler for Game {
                         self.ui_shown = UiShown::Nothing;
                     }
                     let closed = match code {
-                        KeyCode::ArrowUp | KeyCode::KeyW => {
+                        KeyCode::ArrowUp | KeyCode::KeyW | KeyCode::ArrowLeft | KeyCode::KeyA => {
                             self.travel_menu.step(-1);
                             false
                         }
-                        KeyCode::ArrowDown | KeyCode::KeyS => {
+                        KeyCode::ArrowDown | KeyCode::KeyS | KeyCode::ArrowRight | KeyCode::KeyD => {
                             self.travel_menu.step(1);
                             false
                         }
                         KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space if !repeat => self.travel_menu.confirm(),
-                        KeyCode::Escape | KeyCode::Backspace if !repeat => self.travel_menu.back(),
+                        KeyCode::Escape | KeyCode::Backspace | KeyCode::KeyM if !repeat => self.travel_menu.back(),
                         _ => false,
                     };
                     if closed {
@@ -2608,6 +2704,12 @@ impl Game {
         }
     }
 }
+
+/// Ticks Select is held to open the travel map in the hub (0.5 s).
+const HUB_HOLD: u32 = 30;
+/// Ticks a trip picked in the hub may take to reach the game's map step
+/// before the held picture is let go (it takes about 140).
+const HUB_WAIT: u64 = 600;
 
 /// Seamless area travel state (see `Game::seamless_travel`).
 #[derive(Default, Clone, Copy)]

@@ -49,6 +49,9 @@ pub enum Action {
     /// PC: while locked on, switch to the next target (a short right-stick
     /// flick, the game's own way of picking another target).
     LockSwitch,
+    /// PC: the travel map, where the game allows it (outdoors in the hub,
+    /// `sor_machine::travel::here`).
+    TravelMap,
 }
 
 /// A physical input that can be bound.
@@ -88,6 +91,7 @@ const ACTIONS: &[(&str, Action, &str)] = &[
     ("dpad_left", Action::Button(btn::LEFT), "Left"),
     ("dpad_right", Action::Button(btn::RIGHT), "Right"),
     ("lock_switch", Action::LockSwitch, "F"),
+    ("travel_map", Action::TravelMap, "M"),
 ];
 
 /// Names for the PC settings menu, in `ACTIONS` order.
@@ -118,6 +122,7 @@ pub const ACTION_LABELS: &[&str] = &[
     "Drop sub-weapon",
     "Drop main weapon",
     "Switch lock-on target",
+    "Travel map (in the hub)",
 ];
 
 /// Which character's controls are live (and shown in the menu): 0
@@ -190,14 +195,14 @@ pub const ACTION_PS2: &[Option<&str>] = &[
     Some("Cross"), Some("Circle"), Some("Square"), Some("Triangle"), Some("L1"), Some("R1"),
     Some("L2"), Some("R2"), Some("L3"), Some("R3"), Some("Start"), Some("Select"),
     Some("D-pad up"), Some("D-pad down"), Some("D-pad left"), Some("D-pad right"),
-    None,
+    None, None,
 ];
 
 /// Short names printed on the keyboard picture.
 pub const ACTION_TAGS: &[&str] = &[
     "Fwd", "Back", "Left", "Right", "Walk", "Cam U", "Cam D", "Cam L", "Cam R",
     "Attack", "Grab", "Sub", "Throw", "Guard", "Lock", "Crouch", "1st P", "Unused", "Centre", "Pause", "Map",
-    "Helmet", "Look Dn", "Drop S", "Drop W", "Switch",
+    "Helmet", "Look Dn", "Drop S", "Drop W", "Switch", "Travel",
 ];
 
 pub struct Controls {
@@ -262,6 +267,8 @@ pub struct Controls {
     /// The switch-target input: held last tick, and pressed this tick.
     switch_prev: bool,
     switch_edge: bool,
+    travel_prev: bool,
+    travel_edge: bool,
     /// Set when a key or mouse input arrived since `take_used`.
     used: bool,
     /// The character whose bindings are live (`lists`, `pad_map`).
@@ -315,6 +322,8 @@ impl Controls {
             coop_title: true,
             switch_prev: false,
             switch_edge: false,
+            travel_prev: false,
+            travel_edge: false,
             used: false,
             character: 0,
             saved: [None, None, None],
@@ -755,6 +764,11 @@ impl Controls {
         std::mem::take(&mut self.switch_edge)
     }
 
+    /// True on the tick the travel map key went down.
+    pub fn take_travel_key(&mut self) -> bool {
+        std::mem::take(&mut self.travel_edge)
+    }
+
     /// True once after keyboard or mouse input.
     pub fn take_used(&mut self) -> bool {
         std::mem::take(&mut self.used)
@@ -774,12 +788,14 @@ impl Controls {
         let mut r = [false; 4];
         let mut walk = false;
         let mut sw = false;
+        let mut tm = false;
         let mut apply = |a: Action| match a {
             Action::Button(b) => buttons |= b,
             Action::LStick(d) => l[d as usize] = true,
             Action::RStick(d) => r[d as usize] = true,
             Action::Walk => walk = true,
             Action::LockSwitch => sw = true,
+            Action::TravelMap => tm = true,
         };
         let mut active: Vec<Input> = self.held.keys().copied().collect();
         if self.wheel[0] > 0 {
@@ -800,6 +816,8 @@ impl Controls {
 
         self.switch_edge = sw && !self.switch_prev;
         self.switch_prev = sw;
+        self.travel_edge |= tm && !self.travel_prev;
+        self.travel_prev = tm;
         let dir = |d: &[bool; 4]| {
             let x = d[3] as i32 as f32 - d[2] as i32 as f32;
             let y = d[1] as i32 as f32 - d[0] as i32 as f32;

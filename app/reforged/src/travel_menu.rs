@@ -1,16 +1,28 @@
-//! The travel menu: the game's area travel map as a 16:9 pop-up list
-//! (F1 > Game > Travel map, `sor_machine::travel`).
+//! The travel map in the game (F1 > Game > Travel map: In game,
+//! `sor_machine::travel`).
 //!
-//! When the game would show its 4:3 map of Rome for a free choice, the
-//! area's last picture stays on screen, dimmed, with this card over it:
-//! the places the map offers, the one the player just left marked "You
-//! are here". Confirm travels; Back, Start (pause) or Esc stays where the
-//! player is. The game waits while the card is up, as under the settings
-//! menu. Painted on the same software canvas as the PC menus.
+//! The game's own map of Rome (its art, lit buildings and place labels,
+//! read from the game data by `travel_art`) drawn over the area's last
+//! picture, dimmed: no map screen, no fade. The places the map offers are
+//! lit; the one under the cursor glows and shows its label, the one the
+//! player is in is "You are here". Confirm travels; Back, Start (pause) or
+//! Esc stays where the player is. The game waits while it is up, as under
+//! the settings menu. It opens where the game would show its map (the
+//! city's exits) and, with F1 > Game > Travel map in the hub, anywhere
+//! outdoors in the hub (hold Select, or the travel map key).
+//!
+//! Without the game data (no `IMAGE0/0098.bin`) it falls back to a 16:9
+//! card listing the places. Painted on the same software canvas as the PC
+//! menus.
 
 use std::time::{Duration, Instant};
 
+use std::sync::Arc;
+
+use sor_machine::pcboot::Language;
 use sor_machine::travel::{Answer, Request};
+
+use crate::travel_art::Art;
 
 use crate::gamepad::MenuPad;
 use crate::ui::{rgb, Canvas, Face, Fonts, Rgba};
@@ -21,6 +33,12 @@ const NOTE: Rgba = rgb(0xb49d7e, 1.0);
 const GOLD: Rgba = rgb(0xe0b25c, 1.0);
 const RULE: Rgba = rgb(0xb49d7e, 0.7);
 const SHADOW: Rgba = [0.0, 0.0, 0.0, 0.75];
+/// The map's lit buildings: offered places dimmed (the map's own
+/// 0x60/0x80), the one under the cursor glowing.
+const DIM: f32 = 0.75;
+/// The glow's beat and how often the map is repainted for it.
+const GLOW_PERIOD: f32 = 1.2;
+const GLOW_FRAME: Duration = Duration::from_millis(50);
 
 /// How long the card ignores confirm and back once shown, so a button
 /// still down from play does not answer it.
@@ -29,9 +47,31 @@ const ARM: Duration = Duration::from_millis(350);
 const REPEAT_FIRST: Duration = Duration::from_millis(380);
 const REPEAT: Duration = Duration::from_millis(120);
 
+/// What the player picked, for the host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Closed {
+    pub answer: Answer,
+    /// The area picked (`Answer::Go`).
+    pub area: Option<u16>,
+    /// The map was opened in the hub (not by the game): staying just
+    /// closes it, going leaves through `sor_machine::travel::go`.
+    pub hub: bool,
+}
+
 pub struct TravelMenu {
     fonts: Fonts,
     req: Option<Request>,
+    hub: bool,
+    /// The game's map art: read on first use (`None` = not tried yet).
+    art: Option<Result<Arc<Art>, String>>,
+    /// The labels' language.
+    pub language: Language,
+    /// The map with the offered places dimly lit, for the size and the
+    /// places it was painted for.
+    base: Option<(u32, u32, Vec<u16>, Canvas)>,
+    /// Test pictures: read the art from here instead of the game folder.
+    #[cfg(test)]
+    art_dir: Option<std::path::PathBuf>,
     cursor: usize,
     opened: Instant,
     dirty: bool,
@@ -42,7 +82,8 @@ pub struct TravelMenu {
     pad_dir: i32,
     pad_next: Option<Instant>,
     /// The answer for the game, taken by the host.
-    answer: Option<Answer>,
+    answer: Option<Closed>,
+    last_paint: Instant,
 }
 
 /// The pad buttons as the menu reads them: `modern` = Cross / A confirms
@@ -62,6 +103,12 @@ impl TravelMenu {
         TravelMenu {
             fonts: Fonts::new(),
             req: None,
+            hub: false,
+            art: None,
+            language: Language::English,
+            base: None,
+            #[cfg(test)]
+            art_dir: None,
             cursor: 0,
             opened: Instant::now(),
             dirty: false,
@@ -70,6 +117,7 @@ impl TravelMenu {
             pad_dir: 0,
             pad_next: None,
             answer: None,
+            last_paint: Instant::now(),
         }
     }
 
@@ -77,9 +125,31 @@ impl TravelMenu {
         self.req.is_some()
     }
 
+    /// Opens for the game's own map (at one of the city's exits).
     pub fn open(&mut self, req: Request) {
+        self.open_as(req, false);
+    }
+
+    /// Opens in the hub (`sor_machine::travel::here`).
+    pub fn open_hub(&mut self, req: Request) {
+        self.open_as(req, true);
+    }
+
+    fn open_as(&mut self, req: Request, hub: bool) {
         let names: Vec<&str> = req.places.iter().map(|p| p.name.as_str()).collect();
-        println!("reforged: travel menu: {}", names.join(", "));
+        println!("reforged: travel map{}: {}", if hub { " (hub)" } else { "" }, names.join(", "));
+        self.hub = hub;
+        if self.art.is_none() {
+            #[cfg(test)]
+            let dir = self.art_dir.clone().unwrap_or_else(crate::launcher::data_dir);
+            #[cfg(not(test))]
+            let dir = crate::launcher::data_dir();
+            let art = crate::travel_art::load(&dir, self.language).map(Arc::new);
+            if let Err(e) = &art {
+                println!("reforged: travel map: no map art ({e}): showing the list");
+            }
+            self.art = Some(art);
+        }
         self.cursor = req.cursor.min(req.places.len().saturating_sub(1));
         self.req = Some(req);
         self.opened = Instant::now();
@@ -90,8 +160,8 @@ impl TravelMenu {
         self.answer = None;
     }
 
-    /// The player's answer, once given (the card is closed by then).
-    pub fn take_answer(&mut self) -> Option<Answer> {
+    /// The player's answer, once given (the map is closed by then).
+    pub fn take_answer(&mut self) -> Option<Closed> {
         self.answer.take()
     }
 
@@ -115,8 +185,12 @@ impl TravelMenu {
             (Answer::Go(i), Some(r)) => r.places.get(i).map_or("?".into(), |p| p.name.clone()),
             _ => "stay".into(),
         };
-        println!("reforged: travel menu: {what}");
-        self.answer = Some(a);
+        println!("reforged: travel map: {what}");
+        let area = match (a, &self.req) {
+            (Answer::Go(i), Some(r)) => r.places.get(i).map(|p| p.area),
+            _ => None,
+        };
+        self.answer = Some(Closed { answer: a, area, hub: self.hub });
         self.req = None;
         self.dirty = true;
     }
@@ -146,7 +220,7 @@ impl TravelMenu {
         let (ok, back) = pad_buttons(mp, modern);
         let fresh = !self.pad_held;
         self.pad_held = ok || back;
-        let dir = if mp.up { -1 } else if mp.down { 1 } else { 0 };
+        let dir = if mp.up || mp.left { -1 } else if mp.down || mp.right { 1 } else { 0 };
         let now = Instant::now();
         if dir == 0 {
             self.pad_next = None;
@@ -171,7 +245,11 @@ impl TravelMenu {
     }
 
     pub fn needs_paint(&self, w: u32, h: u32) -> bool {
-        self.dirty || self.painted != Some((w, h))
+        self.dirty || self.painted != Some((w, h)) || (self.req.is_some() && self.has_art() && self.last_paint.elapsed() >= GLOW_FRAME)
+    }
+
+    fn has_art(&self) -> bool {
+        matches!(self.art, Some(Ok(_)))
     }
 
     /// Paints the card for a `w` x `h` window: the canvas and its top-left
@@ -180,6 +258,11 @@ impl TravelMenu {
     pub fn paint(&mut self, w: u32, h: u32, hints: (&str, &str)) -> Option<(Canvas, u32, u32)> {
         self.dirty = false;
         self.painted = Some((w, h));
+        self.last_paint = Instant::now();
+        if let Some(Ok(art)) = &self.art {
+            let art = Arc::clone(art);
+            return self.paint_map(&art, w, h, hints);
+        }
         let r = self.req.as_ref()?;
         let (ww, wh) = (w as f32, h as f32);
         let ch = (wh * 0.62).min(ww * 0.9 * 9.0 / 16.0).max(180.0);
@@ -233,6 +316,87 @@ impl TravelMenu {
     }
 }
 
+impl TravelMenu {
+    /// The game's map, 4:3 as the game draws it, as large as fits above a
+    /// footer line, centred in the window (the scene shows dimmed at the
+    /// sides, so the screen stays 16:9).
+    fn paint_map(&mut self, art: &Art, w: u32, h: u32, hints: (&str, &str)) -> Option<(Canvas, u32, u32)> {
+        use crate::travel_art::{H, LIT, W};
+        let r = self.req.as_ref()?;
+        let (ww, wh) = (w as f32, h as f32);
+        let foot = (wh * 0.065).max(22.0);
+        let ph = (wh * 0.9 - foot).min(ww * 0.94 * 3.0 / 4.0).max(120.0);
+        let pw = ph * 4.0 / 3.0;
+        let (sx, sy) = (pw / W, ph / H);
+        let (cw, ch) = (pw.ceil() as u32, (ph + foot).ceil() as u32);
+        let at = |s: &crate::travel_art::Spr| [s.x * sx, s.y * sy, s.w * sx, s.h * sy];
+        let src = |s: &crate::travel_art::Spr| [s.u, s.v, s.w, s.h];
+        let nos: Vec<u16> = r.places.iter().map(|p| p.name_no).collect();
+        let fresh = !matches!(&self.base, Some((bw, bh, bn, _)) if (*bw, *bh) == (cw, ch) && *bn == nos);
+        if fresh {
+            let mut b = Canvas::new(cw, ch);
+            b.image_part(&art.map.px, art.map.w, art.map.h, src(&art.bare), at(&art.bare), [1.0; 4]);
+            for &no in &nos {
+                if let Some(s) = art.lits.get(usize::from(no)).filter(|_| usize::from(no) < LIT) {
+                    b.image_part(&art.lit.px, art.lit.w, art.lit.h, src(s), at(s), [DIM, DIM, DIM, 1.0]);
+                }
+            }
+            self.base = Some((cw, ch, nos.clone(), b));
+        }
+        let mut c = self.base.as_ref()?.3.clone();
+        let f = &self.fonts;
+        let place = r.places.get(self.cursor)?;
+        let no = usize::from(place.name_no);
+        // The place under the cursor glows (the map's blink, smoothed).
+        let t = self.opened.elapsed().as_secs_f32();
+        let k = 0.55 + 0.45 * (0.5 + 0.5 * (t * std::f32::consts::TAU / GLOW_PERIOD).sin());
+        if let Some(s) = art.lits.get(no).filter(|_| no < LIT) {
+            c.image_part(&art.lit.px, art.lit.w, art.lit.h, src(s), at(s), [k * 1.3, k * 1.2, k * 1.05, k]);
+        }
+        let labels = art.names.get(no).filter(|l| !l.is_empty());
+        match labels {
+            Some(l) => {
+                for s in l {
+                    c.image_part(&art.labels.px, art.labels.w, art.labels.h, src(s), at(s), [1.0; 4]);
+                }
+            }
+            None => {
+                // No label of its own: its name on a plate near the bottom.
+                let size = ph * 0.045;
+                let tw = Canvas::measure(f, Face::Cinzel, size, &place.name);
+                let (bx, by, bw, bh) = ((pw - tw) / 2.0 - size, ph * 0.84, tw + size * 2.0, size * 1.6);
+                c.rrect(bx, by, bw, bh, bh * 0.2, [0.06, 0.045, 0.03, 0.85]);
+                c.rrect_line(bx, by, bw, bh, bh * 0.2, (ph * 0.003).max(1.0), RULE);
+                c.text_centred(f, Face::Cinzel, size, pw / 2.0, by + bh * 0.5 + size * 0.36, &place.name, INK);
+            }
+        }
+        // Footer: the buttons, and "You are here" under the cursor.
+        let fs = (foot * 0.42).max(12.0);
+        let base = ph + foot * 0.62;
+        let shadowed = |c: &mut Canvas, x: f32, t: &str, col: Rgba, side: i32| {
+            let o = (fs * 0.07).max(1.0);
+            for (dx, cc) in [(o, SHADOW), (0.0, col)] {
+                match side {
+                    -1 => {
+                        c.text(f, Face::Belleza, fs, x + dx, base + dx, t, cc);
+                    }
+                    0 => c.text_centred(f, Face::Belleza, fs, x + dx, base + dx, t, cc),
+                    _ => c.text_right(f, Face::Belleza, fs, x + dx, base + dx, t, cc),
+                }
+            }
+        };
+        let (travel, stay) = hints;
+        shadowed(&mut c, pw * 0.03, stay, SOFT, -1);
+        shadowed(&mut c, pw * 0.97, travel, SOFT, 1);
+        if place.here {
+            shadowed(&mut c, pw / 2.0, "You are here", GOLD, 0);
+        }
+        let x0 = ((ww - cw as f32) / 2.0).max(0.0) as u32;
+        let y0 = ((wh - ch as f32) / 2.0).max(0.0) as u32;
+        Some((c, x0, y0))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -255,18 +419,18 @@ mod tests {
         armed(&mut m);
         m.step(1);
         assert!(m.confirm());
-        assert_eq!(m.take_answer(), Some(Answer::Go(1)));
+        assert_eq!(m.take_answer().map(|c| (c.answer, c.area, c.hub)), Some((Answer::Go(1), Some(0x20), false)));
         assert!(!m.active());
         m.open(req());
         armed(&mut m);
         m.step(2);
         assert!(m.back());
-        assert_eq!(m.take_answer(), Some(Answer::Stay));
+        assert_eq!(m.take_answer().map(|c| c.answer), Some(Answer::Stay));
         // Confirming the place being left is staying too.
         m.open(req());
         armed(&mut m);
         assert!(m.confirm());
-        assert_eq!(m.take_answer(), Some(Answer::Stay));
+        assert_eq!(m.take_answer().map(|c| c.answer), Some(Answer::Stay));
     }
 
     #[test]
@@ -296,18 +460,42 @@ mod tests {
         assert!(!m.pad(&mp(true, false, false, false), true));
         assert!(!m.pad(&MenuPad::default(), true));
         assert!(m.pad(&mp(false, false, false, true), true));
-        assert_eq!(m.take_answer(), Some(Answer::Stay));
+        assert_eq!(m.take_answer().map(|c| c.answer), Some(Answer::Stay));
     }
 
     #[test]
     fn card_is_16_9_and_fits() {
         let mut m = TravelMenu::new();
+        m.art = Some(Err("no game data".into()));
         m.open(req());
         for (w, h) in [(1280, 720), (3440, 1440), (1280, 1024), (800, 450)] {
             let (c, x, y) = m.paint(w, h, ("Enter: travel", "Esc: stay here")).expect("painted");
             assert!((c.w as f32 / c.h as f32 - 16.0 / 9.0).abs() < 0.02);
             assert!(x + c.w <= w && y + c.h <= h, "{w}x{h}");
         }
+    }
+
+    /// `SOR_GAME_DIR=<game folder>`: the game's map fits every window
+    /// and reaches the edges of none.
+    #[test]
+    fn map_fits() {
+        let Some(dir) = std::env::var_os("SOR_GAME_DIR") else { return };
+        let mut m = TravelMenu::new();
+        m.art_dir = Some(dir.into());
+        m.open(req());
+        assert!(m.has_art());
+        for (w, h) in [(1280, 720), (3440, 1440), (1280, 1024), (800, 450), (1920, 1080)] {
+            let (c, x, y) = m.paint(w, h, ("Enter: travel", "Esc: stay here")).expect("painted");
+            assert!(x + c.w <= w && y + c.h <= h, "{w}x{h}");
+            assert!(c.w < w, "the scene shows at the sides: {w}x{h}");
+        }
+        // The glow repaints; a closed map does not.
+        m.last_paint = Instant::now() - GLOW_FRAME;
+        assert!(m.needs_paint(1920, 1080));
+        armed(&mut m);
+        m.back();
+        m.dirty = false;
+        assert!(!m.needs_paint(1920, 1080));
     }
 
     /// `SOR_TRAVEL_SHOT=out.png [SOR_TRAVEL_BACKDROP=frame.png]`: the
@@ -341,9 +529,19 @@ mod tests {
             p[3] = 255;
         }
         let mut m = TravelMenu::new();
+        m.art_dir = std::env::var_os("SOR_GAME_DIR").map(Into::into);
         m.open(req());
-        m.step(1);
+        if let Ok(n) = std::env::var("SOR_TRAVEL_CURSOR") {
+            m.cursor = n.parse().unwrap();
+        } else {
+            m.step(1);
+        }
+        let t = std::time::Instant::now();
         let (c, x0, y0) = m.paint(w, h, ("Cross: travel", "Circle / Start: stay here")).unwrap();
+        let first = t.elapsed();
+        let t = std::time::Instant::now();
+        let _ = m.paint(w, h, ("Cross: travel", "Circle / Start: stay here")).unwrap();
+        println!("paint: first {first:?}, again {:?}", t.elapsed());
         let px = c.bytes();
         for y in 0..c.h {
             for x in 0..c.w {

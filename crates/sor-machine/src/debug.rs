@@ -397,7 +397,7 @@ pub fn catalog(m: &mut Machine) -> (Vec<AreaEntry>, Vec<Fight>) {
 
 /// Guest view of RAM alone, for code that only reads and writes memory
 /// (message text). Game calls are not possible through it.
-struct RamGuest<'a>(&'a mut Ram);
+pub(crate) struct RamGuest<'a>(pub(crate) &'a mut Ram);
 
 impl Guest for RamGuest<'_> {
     fn read_u8(&mut self, a: u32) -> u8 {

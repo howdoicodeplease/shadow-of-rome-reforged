@@ -9,13 +9,18 @@
 //! 0x552b30): either a free choice (`mSel0` < 0, the cursor starts on the
 //! area just left) or a story trip with one place picked for the player.
 //!
-//! With [`Mode::Menu`] the map is never drawn. For a free choice the host
-//! shows a 16:9 menu over the last picture of the area (see
-//! `app/reforged/src/travel_menu.rs`); its answer goes back into the task
+//! With [`Mode::Menu`] the map task never draws. For a free choice the
+//! host draws the game's own map art over the last picture of the area
+//! (see `app/reforged/src/travel_menu.rs`); its answer goes back into the task
 //! exactly where the map's own pick would (`mCur`, then the step that hands
 //! over to `chain_to_game`), so the game's own jump code does the rest.
 //! "Stay" is the area just left: the map's cursor starts there and picking
 //! it takes the player back. A story trip goes on at once (no map).
+//!
+//! In the hub ([`here`]: an area the map offers as a free choice at this
+//! point of the story, while playing with nothing else going on) the host
+//! can open the map itself; [`go`] then leaves the way the game leaves for
+//! its map (exit mode 5/0) and the task picks the place at once.
 //!
 //! [`Mode::Original`] installs a hook that does nothing: the original map.
 
@@ -146,21 +151,25 @@ pub struct Ctl {
     pub answer: Option<Answer>,
     /// Log lines for the host to print.
     pub notes: Vec<String>,
+    /// A trip picked on the map opened in the hub ([`here`] / [`go`]):
+    /// the area the jump map task picks at once when it starts.
+    pub pending: Option<u16>,
 }
 
 pub type Handle = Arc<Mutex<Ctl>>;
 
 /// The places' names by the map's name number: the English labels of the
-/// map's own name sprites (texture sheet `jumpmap00`, read down each
-/// column; the game draws label `no` for name number `no`). "Aquedust" on
-/// the sheet is spelled right here.
-pub const NAMES: [&str; 18] = [
+/// map's own name sprites (texture sheet `jumpmap00`, placed by the map's
+/// label layout: label `no` is layout pattern `no` + 29). Number 6 has no
+/// label (an empty sprite). "Aquedust" on the sheet is spelled right here.
+pub const NAMES: [&str; 19] = [
     "The Forum",
     "Senate House",
     "Insulae",
     "Antonius' Estate",
     "Temple",
     "Great Arena",
+    "",
     "Circus Maximus",
     "Mountain Path",
     "City Gates",
@@ -197,7 +206,10 @@ pub fn set_for(g: &mut dyn Guest, scenario: u16) -> Option<(u32, i8, i8)> {
 
 /// The name the menu shows for name number `no`.
 pub fn place_name(no: u16) -> String {
-    NAMES.get(usize::from(no)).map_or_else(|| format!("Place {no}"), |s| (*s).to_string())
+    match NAMES.get(usize::from(no)) {
+        Some(s) if !s.is_empty() => (*s).to_string(),
+        _ => format!("Place {no}"),
+    }
 }
 
 /// The places of the task's area list (`this` + 0x10), as the menu shows
@@ -249,6 +261,19 @@ impl CallHook for Hook {
                     let sel0 = g.read_u8(this + SEL0) as i8;
                     let list = g.read_u32(this + P_AREA);
                     let num = g.read_u16(this + NUM) as usize;
+                    if let Some(to) = c.pending.take() {
+                        // Picked on the map opened in the hub: no map now.
+                        let at = (0..num as u32).find(|&i| g.read_u16(list + i * AREA_ROW) == to);
+                        if let Some(i) = at {
+                            g.write_u16(this + CUR, i as u16);
+                            c.notes.push(format!("[travel] from the hub to {to:03x}\n"));
+                            c.hold = false;
+                            g.write_u8(this + RNO1, 2);
+                            g.write_u8(this + RNO2, 0);
+                            return;
+                        }
+                        c.notes.push(format!("[travel] {to:03x} is not on this map: showing it\n"));
+                    }
                     if sel0 >= 0 || num == 0 {
                         // A story trip: the place picked for the player.
                         let def = g.read_u8(this + SEL1) as i8;
@@ -322,6 +347,64 @@ pub fn clean_picture(m: &crate::Machine) -> bool {
     ram[0x4c45b0] == 1 && ram[0x4c45b1] == 1 && attr & 5 == 0
 }
 
+/// `classAREA` flags word 1 (0x4ea16c): 0x40000000 an event is running,
+/// 0x1000000 a door jump is asked for, 0x800 the area is being left.
+const AREA_FLAGS: u32 = 0x004e_a16c;
+const BUSY: u32 = 0x4000_0000 | 0x0100_0000 | 0x800;
+/// `classAREA` own step (0 = playing) and the exit mode pair / next area.
+const AREA_STEP: u32 = 0x004e_a0d0 + 0x35;
+const EXIT_MODE: u32 = 0x004b_e2f8;
+const NEXT_AREA: u32 = 0x004b_e2ea;
+
+/// The travel map the player can open where they stand: in a hub area
+/// (one the map itself offers at this point of the story, as a free
+/// choice), outdoors, while playing with nothing else going on (no
+/// event, scene change, pause or fade). `None` anywhere else: indoors
+/// (rooms are other areas), in missions and fights, in story trips.
+pub fn here(m: &mut crate::Machine) -> Option<Request> {
+    if !clean_picture(m) {
+        return None;
+    }
+    let mut g = crate::debug::RamGuest(&mut m.ram);
+    let g: &mut dyn Guest = &mut g;
+    let area = g.read_u16(AREA_NO);
+    if area >= 0x200
+        || g.read_u8(AREA_STEP) != 0
+        || g.read_u32(AREA_FLAGS) & BUSY != 0
+        || g.read_u32(AREA_FLAGS2) & 0x80_0000 != 0
+    {
+        return None;
+    }
+    let scen = g.read_u16(SCENARIO);
+    let (list, sel0, _) = set_for(g, scen)?;
+    if sel0 >= 0 {
+        return None;
+    }
+    let mut num = 0;
+    while num < 32 && g.read_u16(list + num * AREA_ROW) != 4095 {
+        num += 1;
+    }
+    let places = places(g, list, num as usize);
+    let cursor = places.iter().position(|p| p.here)?;
+    Some(Request { places, cursor })
+}
+
+/// Leaves for `area` (one of [`here`]'s places) the way the game leaves
+/// for its map (`classEVENT::event_exit`, exit mode 5/0); the jump map
+/// task then picks `area` at once and never shows.
+pub fn go(m: &mut crate::Machine, ctl: &Handle, area: u16) {
+    if let Ok(mut c) = ctl.lock() {
+        c.pending = Some(area);
+        c.notes.push(format!("[travel] leaving for {area:03x}\n"));
+    }
+    m.ram.wr(EXIT_MODE, 5);
+    m.ram.wr(EXIT_MODE + 1, 0);
+    m.ram.wr(NEXT_AREA, 0xff);
+    m.ram.wr(NEXT_AREA + 1, 0xff);
+    let b = m.ram.rd(AREA_FLAGS + 1);
+    m.ram.wr(AREA_FLAGS + 1, b | 0x08);
+}
+
 /// Adds the hook. It does nothing while [`mode`] is [`Mode::Original`].
 pub fn install(m: &mut crate::Machine) -> Handle {
     let ctl: Handle = Arc::new(Mutex::new(Ctl::default()));
@@ -344,6 +427,9 @@ mod tests {
     fn names_by_number() {
         assert_eq!(place_name(0), "The Forum");
         assert_eq!(place_name(4), "Temple");
+        assert_eq!(place_name(12), "Pansa's House");
+        assert_eq!(place_name(7), "Circus Maximus");
+        assert_eq!(place_name(6), "Place 6");
         assert_eq!(place_name(99), "Place 99");
     }
 }

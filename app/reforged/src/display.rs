@@ -471,6 +471,10 @@ pub struct Display {
     /// The area travel map (`travel_map`): a 16:9 pop-up menu (default) or
     /// the game's own map screen. `SOR_TRAVEL` overrides.
     pub travel_map: sor_machine::travel::Mode,
+    /// The travel map can be opened anywhere outdoors in the hub (hold
+    /// Select, or the travel map key), not only at the city's exits
+    /// (`travel_anywhere`, needs `travel_map = menu`).
+    pub travel_anywhere: bool,
     /// Play the enhanced (upscaled) movies from `game/movies-hd` when they
     /// exist (`movies = hd`), or always the originals (`movies = original`).
     pub hd_movies: bool,
@@ -718,6 +722,7 @@ impl Display {
             octavian_recap: true,
             octavian_coins: true,
             travel_map: sor_machine::travel::Mode::Menu,
+            travel_anywhere: true,
             draw_distance: 200,
             shadows: 2,
             shadow_merge: true,
@@ -857,6 +862,7 @@ impl Display {
                 "octavianus_cutscenes" => self.octavian_cutscenes = matches!(v.trim().to_ascii_lowercase().as_str(), "on" | "true" | "1" | "yes"),
                 "octavianus_recap" => self.octavian_recap = matches!(v.trim().to_ascii_lowercase().as_str(), "on" | "true" | "1" | "yes"),
                 "octavianus_coins" => self.octavian_coins = matches!(v.trim().to_ascii_lowercase().as_str(), "on" | "true" | "1" | "yes"),
+                "travel_anywhere" => self.travel_anywhere = matches!(v.trim().to_ascii_lowercase().as_str(), "on" | "true" | "1" | "yes"),
                 "travel_map" => match sor_machine::travel::Mode::parse(v) {
                     Some(m) => self.travel_map = m,
                     None => eprintln!("display.ini: travel_map {v} is not menu or original"),
@@ -1330,9 +1336,11 @@ impl Display {
              octavianus_cutscenes = {}\n\
              octavianus_recap = {}\n\
              octavianus_coins = {}\n\
-             # the travel map between places in Rome: menu (a 16:9 list that pops up; Back/Start/Esc stays)\n\
-             # or original (the game's own map screen)\n\
+             # the travel map between places in Rome: menu (the game's map drawn over the scene, no map\n\
+             # screen; Back/Start/Esc stays) or original (the game's own map screen)\n\
              travel_map = {}\n\
+             # travel map anywhere outdoors in the hub (hold Select, or the travel_map key in controls.ini): on/off\n\
+             travel_anywhere = {}\n\
              # draw distance: how far models stay detailed and models and level parts stay drawn,\n\
              # original or a factor 1.5x, 2x, 3x, 4x (drawing only; the game itself is unchanged)\n\
              draw_distance = {}\n\
@@ -1459,6 +1467,7 @@ impl Display {
             if self.octavian_recap { "on" } else { "off" },
             if self.octavian_coins { "on" } else { "off" },
             self.travel_map.as_str(),
+            if self.travel_anywhere { "on" } else { "off" },
             draw_distance_name(self.draw_distance),
             SHADOW_LEVELS[self.shadows.min(2) as usize],
             if self.shadow_merge { "merge" } else { "original" },
@@ -1650,6 +1659,10 @@ mod tests {
         let e = Display::load(&dir);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(e.travel_map, Mode::Original);
+        assert!(e.travel_anywhere);
+        let mut f = Display::load(&std::env::temp_dir());
+        f.parse("travel_anywhere = off\n");
+        assert!(!f.travel_anywhere);
     }
 
     #[test]
@@ -1798,6 +1811,7 @@ mod tests {
             octavian_recap: true,
             octavian_coins: true,
             travel_map: sor_machine::travel::Mode::Menu,
+            travel_anywhere: true,
             draw_distance: 100,
             shadows: 0,
             shadow_merge: false,

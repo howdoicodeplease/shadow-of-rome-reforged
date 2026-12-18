@@ -163,6 +163,7 @@ impl Preset {
                 ("dpad_left", "F"),
                 ("dpad_right", "H"),
                 ("lock_switch", "Tab"),
+                ("travel_map", "M"),
             ],
             Preset::Remastered | Preset::Claw | Preset::Action => &[
                 ("left_stick_up", "W"),
@@ -191,6 +192,7 @@ impl Preset {
                 ("dpad_left", "Left"),
                 ("dpad_right", "Right"),
                 ("lock_switch", "F"),
+                ("travel_map", "M"),
             ],
             Preset::Fps => &[
                 ("left_stick_up", "W"),
@@ -219,6 +221,7 @@ impl Preset {
                 ("dpad_left", "3"),
                 ("dpad_right", "4"),
                 ("lock_switch", "F, Mouse5"),
+                ("travel_map", "N"),
             ],
             Preset::Custom => return None,
         })
@@ -227,11 +230,12 @@ impl Preset {
 
 /// `controls.ini` action names, in the file's order (the same order as
 /// `input::ACTION_LABELS`).
-pub const ACTION_NAMES: [&str; 26] = [
+pub const ACTION_NAMES: [&str; 27] = [
     "left_stick_up", "left_stick_down", "left_stick_left", "left_stick_right", "walk",
     "right_stick_up", "right_stick_down", "right_stick_left", "right_stick_right",
     "cross", "circle", "square", "triangle", "l1", "r1", "l2", "r2", "l3", "r3",
     "start", "select", "dpad_up", "dpad_down", "dpad_left", "dpad_right", "lock_switch",
+    "travel_map",
 ];
 
 /// The keys the layouts use, by their `controls.ini` names.
@@ -343,7 +347,7 @@ mod tests {
     fn key_layouts_have_no_clashes() {
         for p in Preset::ALL {
             let Some(keys) = p.keys() else { continue };
-            assert_eq!(keys.len(), 26, "{p:?}");
+            assert_eq!(keys.len(), 27, "{p:?}");
             let mut seen = Vec::new();
             for &(_, list) in keys {
                 for k in list.split(',').map(str::trim) {

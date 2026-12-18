@@ -46,6 +46,7 @@ pub enum Face {
 }
 
 /// An RGBA canvas, premultiplied alpha, ready to upload.
+#[derive(Clone)]
 pub struct Canvas {
     pub w: u32,
     pub h: u32,
@@ -195,6 +196,47 @@ impl Canvas {
                     let col = [acc[0] / acc[3], acc[1] / acc[3], acc[2] / acc[3], 1.0];
                     self.blend(px, py, col, acc[3] / 9.0);
                 }
+            }
+        }
+    }
+
+    /// Draws part of a premultiplied RGBA picture (`tex`, `tw` x `th`):
+    /// the source rectangle `src` (u, v, w, h in texels) stretched over
+    /// `dst` (x, y, w, h), bilinear, sampled only inside `src`; each texel
+    /// times `tint` (premultiplied colour scale, alpha in [3]).
+    pub fn image_part(&mut self, tex: &[[f32; 4]], tw: u32, th: u32, src: [f32; 4], dst: [f32; 4], tint: [f32; 4]) {
+        let [u0, v0, sw, sh] = src;
+        let [x0, y0, dw, dh] = dst;
+        if dw <= 0.0 || dh <= 0.0 || sw <= 0.0 || sh <= 0.0 || tex.len() < (tw * th) as usize {
+            return;
+        }
+        let at = |x: i32, y: i32| tex[(y.clamp(0, th as i32 - 1) as u32 * tw + x.clamp(0, tw as i32 - 1) as u32) as usize];
+        let (ku, kv) = (sw / dw, sh / dh);
+        for py in (y0.floor() as i32).max(0)..((y0 + dh).ceil() as i32).min(self.h as i32) {
+            let cy = ((y0 + dh).min(py as f32 + 1.0) - y0.max(py as f32)).clamp(0.0, 1.0);
+            let v = (v0 + (py as f32 + 0.5 - y0) * kv).clamp(v0 + 0.5, v0 + sh - 0.5) - 0.5;
+            let (vy, fy) = (v.floor() as i32, v.fract());
+            for px in (x0.floor() as i32).max(0)..((x0 + dw).ceil() as i32).min(self.w as i32) {
+                let cx = ((x0 + dw).min(px as f32 + 1.0) - x0.max(px as f32)).clamp(0.0, 1.0);
+                let u = (u0 + (px as f32 + 0.5 - x0) * ku).clamp(u0 + 0.5, u0 + sw - 0.5) - 0.5;
+                let (ux, fx) = (u.floor() as i32, u.fract());
+                let (a, b, c, d) = (at(ux, vy), at(ux + 1, vy), at(ux, vy + 1), at(ux + 1, vy + 1));
+                let mut t = [0.0f32; 4];
+                for i in 0..4 {
+                    let top = a[i] + (b[i] - a[i]) * fx;
+                    let bot = c[i] + (d[i] - c[i]) * fx;
+                    t[i] = (top + (bot - top) * fy) * tint[i];
+                }
+                let alpha = (t[3] * cx * cy).clamp(0.0, 1.0);
+                if alpha <= 0.0 {
+                    continue;
+                }
+                let p = &mut self.px[(py as u32 * self.w + px as u32) as usize];
+                let k = cx * cy;
+                for i in 0..3 {
+                    p[i] = t[i] * k + p[i] * (1.0 - alpha);
+                }
+                p[3] = alpha + p[3] * (1.0 - alpha);
             }
         }
     }
