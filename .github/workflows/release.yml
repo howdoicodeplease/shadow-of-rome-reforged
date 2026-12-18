@@ -1,0 +1,32 @@
+# Pushing a tag like v0.1.0 builds the Windows zip with the same script as
+# "Make release.bat" (without DLSS: the DLSS SDK is not in the repository)
+# and attaches it to a DRAFT GitHub release. Nothing is published until you
+# press Publish on the draft.
+name: Release
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust (from rust-toolchain.toml)
+        run: rustup show
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the release zip
+        shell: pwsh
+        run: ./tools/release/make-release.ps1 -NoDlss
+      - name: Draft release
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          body_path: docs/release/RELEASE-NOTES.md
+          files: |
+            dist/*.zip
+            dist/*.sha256

@@ -327,7 +327,7 @@ fn vulkan_draws_what_wgpu_draws() {
         // As sor-render: wgpu's pass ends its use, then ours follows.
         let mut enc = dev.create_command_encoder(&Default::default());
         pass(&mut enc, &t.cv, &t.dv, false);
-        let vt = sor_native_rhi::vk::VkTarget { color: &t.color, color_view: &t.cv, depth: Some((&t.depth, &t.dv)), t: rhi_target() };
+        let vt = sor_native_rhi::vk::VkTarget { color: &t.color, color_view: &t.cv, depth: Some((&t.depth, &t.dv)), motion: None, t: rhi_target() };
         let cb = r.encode(&vt, &[item]).expect("recorded");
         let i = q.submit([enc.finish(), cb]);
         r.submitted(&i);
@@ -375,7 +375,7 @@ fn vulkan_draws_parallax_like_wgpu() {
     for item in &parallax_scene() {
         let mut enc = dev.create_command_encoder(&Default::default());
         pass(&mut enc, &t.cv, &t.dv, false);
-        let vt = sor_native_rhi::vk::VkTarget { color: &t.color, color_view: &t.cv, depth: Some((&t.depth, &t.dv)), t: rhi_target() };
+        let vt = sor_native_rhi::vk::VkTarget { color: &t.color, color_view: &t.cv, depth: Some((&t.depth, &t.dv)), motion: None, t: rhi_target() };
         let cb = r.encode(&vt, &[item]).expect("recorded");
         let i = q.submit([enc.finish(), cb]);
             r.submitted(&i);
@@ -745,7 +745,7 @@ fn vulkan_draws_fx_like_wgpu_in_one_batch() {
     let t = target(&dev, &q);
     let mut enc = dev.create_command_encoder(&Default::default());
     pass(&mut enc, &t.cv, &t.dv, false);
-    let vt = sor_native_rhi::vk::VkTarget { color: &t.color, color_view: &t.cv, depth: Some((&t.depth, &t.dv)), t: rhi_target() };
+    let vt = sor_native_rhi::vk::VkTarget { color: &t.color, color_view: &t.cv, depth: Some((&t.depth, &t.dv)), motion: None, t: rhi_target() };
     let refs: Vec<&Item> = items.iter().collect();
     let cb = r.encode(&vt, &refs).expect("recorded");
     let i = q.submit([enc.finish(), cb]);
@@ -795,7 +795,7 @@ fn vulkan_draws_shadows_like_wgpu() {
         let t = target(&dev, &q);
         let mut enc = dev.create_command_encoder(&Default::default());
         pass(&mut enc, &t.cv, &t.dv, false);
-        let vt = sor_native_rhi::vk::VkTarget { color: &t.color, color_view: &t.cv, depth: Some((&t.depth, &t.dv)), t: rhi_target() };
+        let vt = sor_native_rhi::vk::VkTarget { color: &t.color, color_view: &t.cv, depth: Some((&t.depth, &t.dv)), motion: None, t: rhi_target() };
         let refs: Vec<&Item> = items.iter().collect();
         let cb = r.encode(&vt, &refs).expect("recorded");
         let i = q.submit([enc.finish(), cb]);
@@ -1069,7 +1069,7 @@ fn vk_picture(
     for item in items {
         let mut enc = dev.create_command_encoder(&Default::default());
         pass(&mut enc, &t.cv, &t.dv, false);
-        let vt = sor_native_rhi::vk::VkTarget { color: &t.color, color_view: &t.cv, depth: Some((&t.depth, &t.dv)), t: rhi_target() };
+        let vt = sor_native_rhi::vk::VkTarget { color: &t.color, color_view: &t.cv, depth: Some((&t.depth, &t.dv)), motion: None, t: rhi_target() };
         let cb = r.encode(&vt, &[item]).expect("recorded");
         let i = q.submit([enc.finish(), cb]);
             r.submitted(&i);

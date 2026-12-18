@@ -63,6 +63,9 @@ pub struct Info {
     pub gameplay: bool,
     /// Lowest engine API version the mod needs (see [`crate::API_VERSION`]).
     pub api: Option<u32>,
+    /// Texture id scheme the mod's file names use (see
+    /// `sor_gs::tex::TEXTURE_ID_VERSION`); missing = 1.
+    pub texture_ids: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

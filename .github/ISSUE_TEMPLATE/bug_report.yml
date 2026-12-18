@@ -1,0 +1,41 @@
+name: Bug report
+description: Something broke, crashed or looks wrong in game
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks! Please never attach the game's disc image, game files or anything from the `game` folder.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, what you saw instead.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: The release you are running (zip name, e.g. v0.1.0), or the git commit if you built it.
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: PC
+      description: Windows / Linux / Steam Deck, GPU and driver version, Vulkan or DirectX 12.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: crash-log.txt and bug report
+      description: |
+        If it crashed, paste or attach `crash-log.txt` from the game folder.
+        Press the ` key in game when the problem is on screen: it saves a bug report in `bugreports\` (zip the newest folder and attach it).
+  - type: textarea
+    id: settings
+    attributes:
+      label: Settings that matter
+      description: Anything you changed in F1 (renderer, ray tracing, fps cap, mods in mods\load-order.txt).

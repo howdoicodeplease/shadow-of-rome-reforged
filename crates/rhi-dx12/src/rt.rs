@@ -878,12 +878,13 @@ mod tests {
         let r = check(
             &src,
             &[(Stage::Vertex, "vs_pre"), (Stage::Fragment, "fs_pre")],
-            &[(0, 0, U), (1, 0, U), (2, 0, TA), (2, 1, BindKind::Sampler { comparison: false })],
+            &[(0, 0, U), (1, 0, U), (2, 0, TA), (2, 1, BindKind::Sampler { comparison: false }), (2, 2, TA)],
         );
         let g = group_layouts(&r);
-        assert_eq!(g.iter().map(|g| (g.group, g.table_len, g.sampler_slots)).collect::<Vec<_>>(), vec![(0, 1, 0), (1, 1, 0), (2, 2, 2)]);
+        assert_eq!(g.iter().map(|g| (g.group, g.table_len, g.sampler_slots)).collect::<Vec<_>>(), vec![(0, 1, 0), (1, 1, 0), (2, 3, 2)]);
         let mut e = vec![(0, 0, U), (0, 1, T), (0, 2, TD), (0, 3, TD)];
-        e.extend((4..=8).map(|b| (0, b, T)));
+        e.extend((4..=9).map(|b| (0, b, T)));
+        e.push((0, 10, U));
         check(&src, &[(Stage::Vertex, "vs_full"), (Stage::Fragment, "fs_comp")], &e);
         // Pruned: the prepass's HLSL does not declare the composite's
         // uniform at the same register (and the other way round).

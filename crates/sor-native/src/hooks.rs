@@ -214,7 +214,9 @@ mod tests {
     #[test]
     fn lookup_finds_every_hook_and_nothing_else() {
         for h in HOOKS {
-            assert!(std::ptr::eq(lookup(h.addr).unwrap(), h));
+            // HOOKS is a const: compare by value (each use may be its own copy).
+            let got = lookup(h.addr).unwrap();
+            assert!(got.addr == h.addr && got.symbol == h.symbol, "{:#x}", h.addr);
             assert!(lookup(h.addr + 4).map_or(true, |x| x.addr == h.addr + 4));
         }
         assert!(lookup(0).is_none());

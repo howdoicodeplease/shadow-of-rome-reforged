@@ -394,8 +394,10 @@ mod tests {
         assert!(od.read_sector(base + 1, &mut s));
         assert_eq!((s[0], s[9], s[10]), (9, 7, 0));
         assert!(od.read_sector(base + 15, &mut s)); // padding
-        assert!(!od.read_sector(base + 16, &mut s));
-        assert_eq!(od.sectors(), base + 16);
+        // Past the last file: zeros for the game's chunked over-reads.
+        assert!(od.read_sector(base + 16, &mut s));
+        assert!(s.iter().all(|&b| b == 0));
+        assert_eq!(od.sectors(), base + 16 + OVERRUN);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

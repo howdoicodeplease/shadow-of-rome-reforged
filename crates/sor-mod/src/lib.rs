@@ -262,6 +262,13 @@ impl Mods {
                 ));
             }
         }
+        let ids = manifest.info.texture_ids.unwrap_or(1);
+        if ids != sor_gs::tex::TEXTURE_ID_VERSION {
+            return Err(format!(
+                "made for texture ids v{ids}; this build uses v{} (get the mod's version for this game build)",
+                sor_gs::tex::TEXTURE_ID_VERSION
+            ));
+        }
         let id = manifest
             .info
             .id

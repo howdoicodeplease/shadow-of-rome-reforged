@@ -99,6 +99,18 @@ Turn the dump off to play; writing PNGs costs time while it runs.
 `Enhance.bat` (`--enhance textures`) upscales the dump if there is one, else
 the exported textures (exporting them first when needed).
 
+#### Texture ids are frozen
+
+Every texture pack, model swap and look mod is named by texture id, so the
+ids are a fixed contract: scheme **1** (`sor_gs::tex::content_hash`, a hash
+of the texture's size and RGBA8 texels as drawn, palette applied). Game
+updates keep it, and the test `texture_ids_are_frozen` fails if anyone
+changes it. Should a new scheme ever be needed, it gets a new number
+(`sor_gs::tex::TEXTURE_ID_VERSION`), and a mod says which one its names use
+with `texture_ids = N` under `[mod]` in `mod.toml` (missing means 1). A mod
+made for another scheme is skipped with a message in `mods-log.txt` instead
+of silently showing nothing.
+
 ### 2b. Model swaps
 
 Edit an exported model (`extracted/models/...`, see above) in Blender and
@@ -180,6 +192,7 @@ author = "me"
 description = "..."
 gameplay = false          # true if it changes gameplay
 api = 1                   # mod API version it needs
+texture_ids = 1           # texture id scheme the file names use (default 1)
 
 [script]                  # optional
 wasm = "my_mod.wasm"

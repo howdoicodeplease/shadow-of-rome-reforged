@@ -250,8 +250,20 @@ fn decode_cache_put(k: (u64, u64), t: &std::sync::Arc<Texture>) {
     c.new.insert(k, t.clone());
 }
 
-/// Texture ids: a hash of size and texels, so identical re-uploads share
-/// one GPU copy.
+/// Version of the texture id scheme below. Texture packs, model swaps,
+/// look mods and the extractor name files by these ids, and published mods
+/// (Nexus etc.) depend on them; a mod's `mod.toml` may say
+/// `texture_ids = 1`. See docs/MODDING.md, "Texture ids are frozen".
+pub const TEXTURE_ID_VERSION: u32 = 1;
+
+/// Texture ids: a hash of size and texels (RGBA8 as drawn, palette
+/// applied), so identical re-uploads share one GPU copy.
+///
+/// FROZEN (scheme [`TEXTURE_ID_VERSION`] = 1): every texture pack is named
+/// by these ids, so changing this function, even for speed, breaks every
+/// published mod. `tests::texture_ids_are_frozen` pins it. A new scheme
+/// needs a new function, `TEXTURE_ID_VERSION + 1` and a way for old packs to
+/// keep loading.
 pub fn content_hash(t: &Texture) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (u64::from(t.width) << 32 | u64::from(t.height));
     for pair in t.texels.chunks(2) {
@@ -473,4 +485,32 @@ pub trait WideArt: Send {
     /// one. Called every frame such a picture shows, so it must be cheap
     /// after the first call for a screen.
     fn pieces(&mut self, screen: &ArtScreen, textures: &[&Texture], aspect: f32) -> Option<Vec<std::sync::Arc<Replacement>>>;
+}
+
+#[cfg(test)]
+mod texture_id_tests {
+    use super::*;
+
+    fn tex(width: u32, height: u32, texels: Vec<u32>) -> Texture {
+        Texture { id: 0, width, height, texels, tex0: Tex0(0) }
+    }
+
+    /// Published texture packs are named by `content_hash`: these values
+    /// must never change (see [`TEXTURE_ID_VERSION`]).
+    #[test]
+    fn texture_ids_are_frozen() {
+        let grad: Vec<u32> = (0..64u32).map(|i| i.wrapping_mul(0x0101_0101) ^ 0xff00_0000).collect();
+        let cases = [
+            (tex(1, 1, vec![0xff00_00ff]), GOLD[0]),
+            (tex(8, 8, grad.clone()), GOLD[1]),
+            (tex(16, 4, grad), GOLD[2]),
+            (tex(3, 1, vec![1, 2, 3]), GOLD[3]),
+        ];
+        for (i, (t, want)) in cases.iter().enumerate() {
+            assert_eq!(content_hash(t), *want, "case {i}: texture id scheme changed");
+        }
+        assert_eq!(TEXTURE_ID_VERSION, 1);
+    }
+
+    const GOLD: [u64; 4] = [0x54af_209e_edbf_9f4c, 0x4c84_5ff4_9f33_3e8d, 0x4589_f8df_bbcc_b9ca, 0xed2c_90d7_060e_4a62];
 }
