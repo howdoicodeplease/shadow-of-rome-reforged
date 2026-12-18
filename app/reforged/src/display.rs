@@ -375,6 +375,9 @@ pub struct Display {
     /// DLSS Ray Reconstruction as the path tracer's denoiser
     /// (`ray_reconstruction`), when the GPU and build have it; else our own.
     pub ray_reconstruction: bool,
+    /// Radiance cache for path tracing (`radiance_cache = on|off`): a
+    /// world-space cache of bounce light (`sor_native::rt::pt::set_sharc`).
+    pub radiance_cache: bool,
     /// Anti-aliasing on the 3D (`anti_aliasing`): off, TAA, or DLSS
     /// (DLAA, at the screen's resolution) where the build and GPU have it.
     pub anti_aliasing: sor_render::AntiAliasing,
@@ -759,6 +762,7 @@ impl Display {
             fire_flicker: true,
             fire_embers: true,
             ray_reconstruction: true,
+            radiance_cache: true,
             anti_aliasing: sor_render::AntiAliasing::Off,
             frame_gen: sor_framegen::Mode::Off,
             upscaling: sor_render::UpscaleQuality::Native,
@@ -1153,6 +1157,11 @@ impl Display {
                     "off" => self.path_tracing = false,
                     v => eprintln!("display.ini: unknown path_tracing {v}"),
                 },
+                "radiance_cache" => match v.trim().to_ascii_lowercase().as_str() {
+                    "on" | "yes" | "true" | "1" => self.radiance_cache = true,
+                    "off" | "no" | "false" | "0" => self.radiance_cache = false,
+                    v => eprintln!("display.ini: radiance_cache {v} is not on or off"),
+                },
                 "ray_reconstruction" => match v.trim().to_ascii_lowercase().as_str() {
                     "on" => self.ray_reconstruction = true,
                     "off" => self.ray_reconstruction = false,
@@ -1408,6 +1417,9 @@ impl Display {
              path_tracing = {}\n\
              # DLSS Ray Reconstruction cleans up path tracing (NVIDIA RTX, build with DLSS): on or off\n\
              ray_reconstruction = {}\n\
+             # radiance cache for path tracing: on (bounce light from every further bounce, and\n\
+             # cheaper) or off (one or two bounces, as before)\n\
+             radiance_cache = {}\n\
              # dynamic lights (with ray tracing on): fires, torches and the moon cast soft traced\n\
              # shadows and fires flicker: off, on or strong (more firelight)\n\
              dynamic_lights = {}\n\
@@ -1590,6 +1602,7 @@ impl Display {
             sor_render::RT_STYLES[self.rt_full as usize],
             if self.path_tracing { "on" } else { "off" },
             if self.ray_reconstruction { "on" } else { "off" },
+            if self.radiance_cache { "on" } else { "off" },
             sor_render::DYN_LIGHTS[self.dyn_lights.min(2) as usize],
             if self.fire_flicker { "on" } else { "off" },
             if self.fire_embers { "on" } else { "off" },
@@ -1976,6 +1989,7 @@ ambient_occlusion = ray-traced
             fire_flicker: true,
             fire_embers: true,
             ray_reconstruction: true,
+            radiance_cache: true,
             anti_aliasing: sor_render::AntiAliasing::Off,
             frame_gen: sor_framegen::Mode::Off,
             upscaling: sor_render::UpscaleQuality::Native,
@@ -2121,6 +2135,7 @@ impl Display {
         sor_native::items::SHADOW_MERGE.store(self.shadow_merge, Relaxed);
         sor_native::items::MESHLETS.store(self.meshlets, Relaxed);
         sor_native::rt::game::set_crowd_rt(self.crowd_rt);
+        sor_native::rt::pt::set_sharc(self.radiance_cache);
         sor_mod::texpack::COLOUR_SET.store(self.textures.min(2), Relaxed);
         sor_mod::texpack::LOOKS.store(self.looks(), Relaxed);
     }

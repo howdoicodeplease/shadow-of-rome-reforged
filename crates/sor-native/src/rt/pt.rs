@@ -93,6 +93,8 @@ pub struct PtSettings {
     /// Constant ray-origin offset, world units (`ptbias`; a distance-
     /// proportional part is added).
     pub bias: f32,
+    /// Radiance cache (`ptsharc`; also needs [`sharc_on`], the F1 row).
+    pub sharc: bool,
 }
 
 impl Default for PtSettings {
@@ -113,6 +115,7 @@ impl Default for PtSettings {
             spec_max_roughness: 0.6,
             multi_bounce: true,
             denoise: true,
+            sharc: true,
             history: 32.0,
             firefly_clamp: 16.0,
             max_distance: 20_000.0,
@@ -159,6 +162,7 @@ impl PtSettings {
                 "ptspec" => self.spec_max_roughness = v.clamp(0.0, 1.0),
                 "ptmb" => self.multi_bounce = v != 0.0,
                 "ptdenoise" => self.denoise = v != 0.0,
+                "ptsharc" => self.sharc = v != 0.0,
                 "pthist" => self.history = v.max(1.0),
                 "ptclamp" => self.firefly_clamp = v.max(0.01),
                 "ptbias" => self.bias = v.max(0.0),
@@ -293,6 +297,32 @@ const LIGHT_SIZE: u64 = std::mem::size_of::<GpuLight>() as u64;
 const FLAG_RESTIR: u32 = 1;
 const FLAG_FEEDBACK: u32 = 2;
 const FLAG_DENOISE: u32 = 4;
+const FLAG_SHARC: u32 = 8;
+
+/// Radiance cache slots (a power of two; 20 MB of buffers).
+const SHARC_SLOTS: u32 = 1 << 19;
+/// Most samples a cache slot keeps (its history) and frames it lives
+/// without a sample.
+const SHARC_HISTORY: u32 = 64;
+const SHARC_MAX_AGE: u32 = 120;
+
+/// F1 > Display > "Radiance cache" (path tracing): a world-space cache of
+/// bounce light (SHaRC-style hash grid). On: light from every further
+/// bounce, and trained cells stand in for most bounce paths (cheaper).
+/// Off: the original one/two bounces. `SOR_PT_SHARC` = 0/1 overrides.
+static SHARC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn set_sharc(on: bool) {
+    SHARC.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn sharc_on() -> bool {
+    match std::env::var("SOR_PT_SHARC").as_deref() {
+        Ok("0") | Ok("off") => false,
+        Ok("1") | Ok("on") => true,
+        _ => SHARC.load(std::sync::atomic::Ordering::Relaxed),
+    }
+}
 
 /// The shader sources (for the backends' translation tests too).
 pub mod sources {
@@ -318,6 +348,11 @@ pub mod sources {
     /// Specular and the noisy colour: entry `spec_main`.
     pub fn spec() -> String {
         traced(include_str!("../backend/pt_spec.wgsl"))
+    }
+
+    /// Radiance cache resolve: entry `sharc_resolve`.
+    pub fn sharc() -> String {
+        include_str!("../backend/pt_sharc.wgsl").to_string()
     }
 
     /// Fallback denoiser: entries `dn_temporal`, `dn_atrous`, `dn_remod`.
@@ -440,6 +475,14 @@ pub struct PtView {
     dn_temporal: Pipeline,
     dn_atrous: Pipeline,
     dn_remod: Pipeline,
+    /// Radiance cache: slot keys, per-frame sums, radiance, the resolve's
+    /// parameters and pipeline; cleared before first use.
+    sharc_keys: Buffer,
+    sharc_acc: Buffer,
+    sharc_rad: Buffer,
+    sharc_params: Buffer,
+    sharc_resolve: Pipeline,
+    sharc_clear: bool,
     frame_index: u32,
     fresh: bool,
     /// Parity of the frame the last [`PtView::render`] recorded.
@@ -486,6 +529,12 @@ impl PtView {
             dn_temporal: gpu.compute_pipeline("pt denoise temporal", &dn, "dn_temporal"),
             dn_atrous: gpu.compute_pipeline("pt denoise atrous", &dn, "dn_atrous"),
             dn_remod: gpu.compute_pipeline("pt denoise remodulate", &dn, "dn_remod"),
+            sharc_keys: gpu.create_buffer("pt sharc keys", SHARC_SLOTS as u64 * 4, BufferUsage::STORAGE),
+            sharc_acc: gpu.create_buffer("pt sharc sums", SHARC_SLOTS as u64 * 20, BufferUsage::STORAGE),
+            sharc_rad: gpu.create_buffer("pt sharc radiance", SHARC_SLOTS as u64 * 16, BufferUsage::STORAGE),
+            sharc_params: gpu.create_buffer("pt sharc params", 16, BufferUsage::UNIFORM),
+            sharc_resolve: gpu.compute_pipeline("pt sharc resolve", &sources::sharc(), "sharc_resolve"),
+            sharc_clear: true,
             frame_index: 0,
             fresh: true,
             cur: 0,
@@ -497,7 +546,7 @@ impl PtView {
     /// Frees the view's GPU objects (pipelines live as long as the backend).
     pub fn destroy(&self, gpu: &mut dyn RtGpu) {
         self.targets.destroy(gpu);
-        for b in [self.frame_buf, self.params_buf, self.light_buf] {
+        for b in [self.frame_buf, self.params_buf, self.light_buf, self.sharc_keys, self.sharc_acc, self.sharc_rad, self.sharc_params] {
             gpu.destroy_buffer(b);
         }
         for b in self.step_bufs {
@@ -596,7 +645,8 @@ impl PtView {
         };
         gpu.write_buffer(self.frame_buf, 0, bytemuck::bytes_of(&frame));
         let mut flags = 0;
-        for (on, bit) in [(s.restir, FLAG_RESTIR), (s.multi_bounce, FLAG_FEEDBACK), (s.denoise, FLAG_DENOISE)] {
+        let sharc = s.sharc && sharc_on();
+        for (on, bit) in [(s.restir, FLAG_RESTIR), (s.multi_bounce, FLAG_FEEDBACK), (s.denoise, FLAG_DENOISE), (sharc, FLAG_SHARC)] {
             if on {
                 flags |= bit;
             }
@@ -621,9 +671,29 @@ impl PtView {
             Bind::new(0, 10, Res::Storage(self.light_buf)),
             t(11, tg.geo[prev]),
             t(12, tg.final_color),
+            Bind::new(0, 27, Res::Storage(self.sharc_keys)),
+            Bind::new(0, 28, Res::Storage(self.sharc_acc)),
+            Bind::new(0, 29, Res::Storage(self.sharc_rad)),
         ];
         binds.extend(scene.binds(1));
         let groups = self.groups();
+
+        // Radiance cache: last frame's samples into the radiance (or a
+        // clear: first use, history dropped, cache just turned on).
+        if sharc {
+            gpu.timer("pt_sharc");
+            let clear = self.sharc_clear || reset;
+            gpu.write_buffer(self.sharc_params, 0, bytemuck::cast_slice(&[SHARC_SLOTS, SHARC_HISTORY, SHARC_MAX_AGE, clear as u32]));
+            let b = [
+                Bind::new(0, 0, uniform(self.sharc_params, 16)),
+                Bind::new(0, 1, Res::Storage(self.sharc_keys)),
+                Bind::new(0, 2, Res::Storage(self.sharc_acc)),
+                Bind::new(0, 3, Res::Storage(self.sharc_rad)),
+            ];
+            gpu.dispatch(self.sharc_resolve, &b, [SHARC_SLOTS / 64, 1, 1]);
+        }
+        // Turned off: cleared when it comes back on.
+        self.sharc_clear = !sharc;
 
         gpu.timer("pt_di");
         let mut b = binds.clone();

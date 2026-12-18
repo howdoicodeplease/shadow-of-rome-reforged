@@ -151,6 +151,8 @@ enum Item {
     FireEmbers,
     /// DLSS Ray Reconstruction (`Display::ray_reconstruction`).
     RayReconstruction,
+    /// Path tracing radiance cache on/off (`Display::radiance_cache`).
+    RadianceCache,
     /// Anti-aliasing off / TAA / DLSS / FSR / XeSS / FSR 1 (`Display::anti_aliasing`).
     AntiAliasing,
     /// Upscaler render resolution (`Display::upscaling`).
@@ -399,6 +401,10 @@ fn items(tab: usize) -> Vec<Item> {
             // Detailed crowd, after Cloth physics (own lines).
             if let Some(i) = v.iter().position(|x| matches!(x, Cloth)) {
                 v.insert(i + 1, DetailedCrowd);
+            }
+            // Radiance cache, after Ray Reconstruction (own lines).
+            if let Some(i) = v.iter().position(|x| matches!(x, RayReconstruction)) {
+                v.insert(i + 1, RadianceCache);
             }
             // Crowd in ray tracing, after Detailed crowd (own lines).
             if let Some(i) = v.iter().position(|x| matches!(x, DetailedCrowd)) {
@@ -981,6 +987,10 @@ impl SettingsMenu {
             Item::RayReconstruction => {
                 d.ray_reconstruction = !d.ray_reconstruction;
                 fx.rt = true;
+            }
+            Item::RadianceCache => {
+                d.radiance_cache = !d.radiance_cache;
+                d.apply_world();
             }
             Item::RayTracingStyle => {
                 d.rt_full = !d.rt_full;
@@ -2755,6 +2765,7 @@ fn save(item: Item, ctx: &mut Ctx) {
         | Item::FireEmbers
         | Item::PathTracing
         | Item::RayReconstruction
+        | Item::RadianceCache
         | Item::AntiAliasing
         | Item::Upscaling
         | Item::FrameGen
@@ -2883,6 +2894,7 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::FireEmbers => "Fire embers".into(),
         Item::PathTracing => "Path tracing".into(),
         Item::RayReconstruction => "Ray Reconstruction".into(),
+        Item::RadianceCache => "Radiance cache".into(),
         Item::AntiAliasing => "Anti-aliasing".into(),
         Item::Upscaling => "Upscaling".into(),
         Item::FrameGen => "Frame generation".into(),
@@ -3064,6 +3076,7 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         Item::FireEmbers => if d.fire_embers { "On" } else { "Off" }.into(),
         Item::PathTracing => if d.path_tracing { "On" } else { "Off" }.into(),
         Item::RayReconstruction => if d.ray_reconstruction { "On" } else { "Off" }.into(),
+        Item::RadianceCache => if d.radiance_cache { "On" } else { "Off" }.into(),
         Item::AntiAliasing => match d.anti_aliasing {
             sor_render::AntiAliasing::Off => "Off",
             sor_render::AntiAliasing::Taa => "TAA",
@@ -3324,6 +3337,7 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::Materials => "Shades characters, weapons, floors and walls with full materials: bumps from normal maps, soft light through skin (subsurface scattering), shine on metal, leather and stone, and darker cracks. Needs the material pack from Make materials.bat and the Vulkan or DX12 renderer. Off draws them exactly as the game does; the Original effects preset turns it off.".into(),
         Item::Parallax => "Gives floors and walls real depth: sand, stone and brick show relief that shifts with the camera (parallax occlusion mapping). Uses a texture pack's height maps, or reads them from the textures. Native renderer only; the Original effects preset turns it off.".into(),
         Item::PathTracing => "Lights the 3D with path tracing: the sun, torches and other lights cast real shadows from everything, light bounces between surfaces and shiny parts get traced reflections. It replaces the game's own lighting, so it looks less like the original. Needs a GPU with ray tracing (Vulkan for now); heavy. Off keeps the original lighting.".into(),
+        Item::RadianceCache => "Path tracing keeps a cache of the light bouncing around the world (a SHaRC-style hash grid). On: bounce light also carries light from every further bounce, so rooms and shaded corners fill with light more like the real thing, and most bounce rays take the cached light instead of tracing on, which is faster. Off: one or two bounces as before. Only matters with Path tracing on.".into(),
         Item::RayReconstruction => "Uses NVIDIA DLSS Ray Reconstruction to clean up the path tracer's noise: sharper, steadier light than the built-in denoiser. Needs an RTX GPU, a recent driver and a build with DLSS; otherwise the built-in denoiser is used. Only matters with Path tracing on.".into(),
         Item::DynamicLights => "Turns the game's own light sources, and every fire, torch and brazier the game drew without a light, into real lights: they flicker and throw soft shadows of characters (and, with the Full style, of levels and props) that move with the flames, and at night the moon lights the ground and casts shadows. Strong adds more firelight. Needs Ray tracing on (any level). Off keeps the game's lighting; the Original effects preset turns it off.".into(),
         Item::FireFlicker => "Campfires, torches and braziers flicker: their light pulses and sways with the flames, in Dynamic lights and in Path tracing (needs one of them on to be seen). Off keeps fires steady; the Original effects preset turns it off.".into(),

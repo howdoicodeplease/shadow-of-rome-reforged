@@ -10,6 +10,126 @@
 @group(0) @binding(11) var pt_prev_geo: texture_2d<f32>;
 @group(0) @binding(12) var pt_prev_radiance: texture_2d<f32>;
 
+// Radiance cache (SHaRC-style spatial hash, `pt_sharc.wgsl` resolves it):
+// world-space cells, bigger further from the camera, and the face they
+// point at (one of six). `sharc_keys`: each slot's checksum (0 free);
+// `sharc_acc`: this frame's sums per slot (r, g, b fixed point, count, age);
+// `sharc_rad`: the resolved radiance (rgb) and its sample count (w).
+@group(0) @binding(27) var<storage, read_write> sharc_keys: array<atomic<u32>>;
+@group(0) @binding(28) var<storage, read_write> sharc_acc: array<atomic<u32>>;
+@group(0) @binding(29) var<storage, read> sharc_rad: array<vec4<f32>>;
+
+const PT_SHARC: u32 = 8u;
+const SHARC_PROBE: u32 = 8u;
+const SHARC_FIXED: f32 = 1024.0;
+// Samples a slot must have before it stands in for a path.
+const SHARC_MIN_SAMPLES: f32 = 16.0;
+// Share of cache-eligible hits still shaded in full (keeps it learning).
+const SHARC_TRAIN: f32 = 0.25;
+
+fn sharc_hash(x: u32) -> u32 {
+    var h = x * 747796405u + 2891336453u;
+    h = ((h >> ((h >> 28u) + 4u)) ^ h) * 277803737u;
+    return (h >> 22u) ^ h;
+}
+
+// Cell side at `pos`: about 1/128 of its distance from the camera, a power
+// of two, at least 4 units.
+fn sharc_cell_size(pos: vec3<f32>) -> f32 {
+    let d = length(pos - frame.camera.xyz);
+    return exp2(ceil(log2(max(d * (1.0 / 128.0), 4.0))));
+}
+
+// (slot hash, checksum) of the cell at `pos` facing `n`.
+fn sharc_key(pos: vec3<f32>, n: vec3<f32>) -> vec2<u32> {
+    let size = sharc_cell_size(pos);
+    let q = vec3<i32>(floor(pos / size));
+    let a = abs(n);
+    var face = 0u;
+    if a.y >= a.x && a.y >= a.z {
+        face = 2u;
+    } else if a.z >= a.x {
+        face = 4u;
+    }
+    if (face == 0u && n.x < 0.0) || (face == 2u && n.y < 0.0) || (face == 4u && n.z < 0.0) {
+        face += 1u;
+    }
+    let level = u32(log2(size));
+    var h = sharc_hash(bitcast<u32>(q.x));
+    h = sharc_hash(h ^ bitcast<u32>(q.y));
+    h = sharc_hash(h ^ bitcast<u32>(q.z));
+    h = sharc_hash(h ^ (level << 3u) ^ face);
+    let check = sharc_hash(h ^ 0x9e3779b9u) | 1u;
+    return vec2<u32>(h, check);
+}
+
+fn sharc_slots() -> u32 {
+    return arrayLength(&sharc_rad);
+}
+
+// The slot of a cell, made if missing (or none: table full there).
+fn sharc_insert(k: vec2<u32>) -> i32 {
+    let mask = sharc_slots() - 1u;
+    for (var i = 0u; i < SHARC_PROBE; i += 1u) {
+        let slot = (k.x + i) & mask;
+        let r = atomicCompareExchangeWeak(&sharc_keys[slot], 0u, k.y);
+        if r.exchanged || r.old_value == k.y {
+            return i32(slot);
+        }
+    }
+    return -1;
+}
+
+fn sharc_find(k: vec2<u32>) -> i32 {
+    let mask = sharc_slots() - 1u;
+    for (var i = 0u; i < SHARC_PROBE; i += 1u) {
+        let slot = (k.x + i) & mask;
+        let v = atomicLoad(&sharc_keys[slot]);
+        if v == k.y {
+            return i32(slot);
+        }
+        if v == 0u {
+            return -1;
+        }
+    }
+    return -1;
+}
+
+// Adds a radiance sample leaving `pos` (facing `n`) to its cell.
+fn sharc_update(pos: vec3<f32>, n: vec3<f32>, lo: vec3<f32>) {
+    let slot = sharc_insert(sharc_key(pos, n));
+    if slot < 0 {
+        return;
+    }
+    let b = u32(slot) * 5u;
+    // Enough samples this frame: the sums stay far from overflowing.
+    if atomicAdd(&sharc_acc[b + 3u], 1u) >= 256u {
+        return;
+    }
+    let f = vec3<u32>(clamp(lo, vec3<f32>(0.0), vec3<f32>(4000.0)) * SHARC_FIXED);
+    atomicAdd(&sharc_acc[b], f.x);
+    atomicAdd(&sharc_acc[b + 1u], f.y);
+    atomicAdd(&sharc_acc[b + 2u], f.z);
+}
+
+// The cached radiance leaving `pos` toward a ray that travelled `dist`
+// to it, when the cell is trained and small next to the ray's spread.
+fn sharc_query(pos: vec3<f32>, n: vec3<f32>, dist: f32, result: ptr<function, vec3<f32>>) -> bool {
+    if dist < sharc_cell_size(pos) * 2.0 {
+        return false;
+    }
+    let slot = sharc_find(sharc_key(pos, n));
+    if slot < 0 {
+        return false;
+    }
+    let r = sharc_rad[u32(slot)];
+    if r.w < SHARC_MIN_SAMPLES {
+        return false;
+    }
+    *result = r.rgb;
+    return true;
+}
+
 struct PtLightSample {
     // Unit direction to the light, distance (the longest ray for
     // directional lights), radiance arriving (falloff applied), disc
@@ -157,13 +277,43 @@ fn pt_shade_hit_local(h: Surface) -> vec3<f32> {
 // sample, the baked fill, and the light arriving from further away: last
 // frame's radiance where the hit was on screen, otherwise a second bounce
 // (bounces = 2) or the sky with a fixed openness guess.
-fn pt_shade_hit(h: Surface) -> vec3<f32> {
+fn pt_shade_hit(h: Surface, dist: f32) -> vec3<f32> {
     var prev = vec3<f32>(0.0);
     if pt_prev_lookup(h.position, h.normal, &prev) {
         return h.emissive + pt_clamp_luma(prev, pt.misc.x);
     }
+    let sharc = pt_flag(PT_SHARC);
+    // Radiance cache: a trained cell stands in for the whole path (no
+    // light sample, no further bounce), except a share kept for training.
+    if sharc && pt_rand() >= SHARC_TRAIN {
+        var c = vec3<f32>(0.0);
+        if sharc_query(h.position, h.normal, dist, &c) {
+            return c;
+        }
+    }
     let albedo = pt_hit_albedo(h);
     var lo = h.emissive + pt_nee(h.position, h.normal, albedo) + pt_hit_fill(h);
+    if sharc {
+        // One more bounce, whose hit takes the cache's radiance (light from
+        // every further bounce) where trained, else its own light sample.
+        let bias = ray_bias(h.position);
+        let o = h.position + h.normal * bias;
+        let dir = rt_cosine_dir(h.normal, pt_rand2());
+        let hit = trace(o, dir, pt.misc.w, MASK_ALL, false);
+        if hit.kind != RAY_QUERY_INTERSECTION_NONE {
+            let h2 = surface_at(hit, o, dir);
+            var c = vec3<f32>(0.0);
+            if sharc_query(h2.position, h2.normal, length(h2.position - o), &c) {
+                lo += albedo * c;
+            } else {
+                lo += albedo * pt_shade_hit_local(h2);
+            }
+        } else {
+            lo += albedo * pt.sky.rgb;
+        }
+        sharc_update(h.position, h.normal, pt_clamp_luma(lo, pt.misc.x));
+        return lo;
+    }
     if pt.counts2.y >= 2u {
         let bias = ray_bias(h.position);
         let o = h.position + h.normal * bias;
@@ -194,7 +344,7 @@ fn pt_trace_path(origin: vec3<f32>, dir: vec3<f32>) -> PtPath {
     let hit = trace(origin, dir, pt.misc.w, MASK_ALL, false);
     if hit.kind != RAY_QUERY_INTERSECTION_NONE {
         let h = surface_at(hit, origin, dir);
-        p.lo = pt_clamp_luma(pt_shade_hit(h), pt.misc.x);
+        p.lo = pt_clamp_luma(pt_shade_hit(h, length(h.position - origin)), pt.misc.x);
         p.pos = h.position;
         p.n = h.normal;
         p.hit = true;

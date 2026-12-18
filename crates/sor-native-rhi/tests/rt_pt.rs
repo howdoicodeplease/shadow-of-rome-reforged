@@ -751,3 +751,37 @@ fn path_tracing_only_the_rows_on_screen() {
     gpu.flush();
     assert_eq!(gpu.validation_errors(), 0, "Vulkan validation errors");
 }
+
+/// The radiance cache brings in light from further bounces: the floor
+/// under the overhang (lit only by bounce light) is at least as bright as
+/// with the cache off, and stays finite and bounded.
+#[test]
+fn radiance_cache_adds_further_bounces() {
+    let Some(mut gpu) = gpu() else { return };
+    let a = arena();
+    let f = Frame::new(&mut gpu);
+    let mut shade = |sharc: bool| -> f32 {
+        let mut rt = new_rt(&mut gpu, &a);
+        rt.set_path_tracing(true);
+        rt.pt_settings = PtSettings { sharc, ..PtSettings::default() };
+        run(&mut gpu, &mut rt, &a, &f, 48);
+        let o = rt.pt_view_outputs().unwrap();
+        let illum = rgba16(&mut gpu, o.diffuse_illumination);
+        let alb = rgba8(&mut gpu, o.diffuse_albedo);
+        let (mut s, mut n) = (0.0f32, 0u32);
+        for (i, p) in illum.iter().enumerate() {
+            if alb[i][3] > 0.0 {
+                assert!(p[0].is_finite() && p[1].is_finite() && p[2].is_finite(), "pixel {i}: {p:?}");
+                s += p[0] + p[1] + p[2];
+                n += 1;
+            }
+        }
+        s / n.max(1) as f32
+    };
+    let off = shade(false);
+    let on = shade(true);
+    eprintln!("radiance cache: mean diffuse illumination off {off:.4}, on {on:.4}");
+    assert!(on > 0.0 && off > 0.0);
+    assert!(on >= off * 0.97, "cache darkened the scene: {off} -> {on}");
+    assert!(on <= off * 2.0, "cache blew up: {off} -> {on}");
+}
