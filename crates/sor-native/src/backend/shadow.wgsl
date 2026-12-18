@@ -4,7 +4,8 @@
 
 struct Params {
     // x: colour scale where shadowed, (128 - darkness) / 128; yz: one GS
-    // pixel in target pixels; w: 1 = sharp edges (PC option).
+    // pixel in target pixels; w: +1 sharp edges, +2 merge with baked shade
+    // (PC options).
     scale: vec4<f32>,
 };
 
@@ -20,18 +21,55 @@ fn vs_full(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
 
 // `a`: the target. Its alpha is the tag / 128 (sor-render's convention);
 // tags 0xf8..0xfb mark the ground that receives groups 0..3.
+// Merge (w >= 2): the vertex light the stage put in the alpha's fraction
+// (stage.wgsl), 0..1 with 0.5 neutral; 0.5 where there is none.
+fn tag_light(t: f32) -> f32 {
+    let tag = round(t);
+    if (tag >= 248.0 && tag <= 251.0) {
+        return (round((t - tag + 0.375) * 8.0) + 0.5) / 7.0;
+    }
+    let f = t - 128.0;
+    if (f > 0.06 && f < 0.45) {
+        return (round(f * 8.0) - 0.5) / 3.0;
+    }
+    return 0.5;
+}
+
 @fragment
 fn fs_recv(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
-    let tag = round(textureLoad(a, vec2<i32>(p.xy), 0).a * 128.0);
-    return vec4<f32>(vec4(tag) == vec4(248.0, 249.0, 250.0, 251.0));
+    let t = textureLoad(a, vec2<i32>(p.xy), 0).a * 128.0;
+    let tag = round(t);
+    let hit = vec4(tag) == vec4(248.0, 249.0, 250.0, 251.0);
+    if (P.scale.w < 1.5) {
+        return vec4<f32>(hit);
+    }
+    // Merge: receiving groups 0.3..1.0, the others 0..0.24, both carrying
+    // the light (an everywhere caster overwrites its group with 1).
+    let light = tag_light(t);
+    return select(vec4(0.24 * light), vec4(0.3 + 0.7 * light), hit);
 }
 
 // `a`: casters, `b`: receivers. The colour factor per pixel.
 @fragment
 fn fs_factor(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
     let c = textureLoad(a, vec2<i32>(p.xy), 0) > vec4(0.5);
-    let r = textureLoad(b, vec2<i32>(p.xy), 0) > vec4(0.5);
-    return vec4(select(1.0, P.scale.x, any(c & r)));
+    let rv = textureLoad(b, vec2<i32>(p.xy), 0);
+    let r = rv > vec4(0.25);
+    if (P.scale.w < 1.5 || !any(c & r)) {
+        return vec4(select(1.0, P.scale.x, any(c & r)));
+    }
+    // Merge: darken only down to scale x the neutral light (0.5), so ground
+    // the level already shades is not darkened twice. Half of the shadow
+    // always stays (soft contact shade), so a character standing in shade
+    // still has one.
+    var light = 0.5;
+    for (var k = 3; k >= 0; k--) {
+        let v = rv[k];
+        if (v < 0.99) {
+            light = select(v / 0.24, (v - 0.3) / 0.7, v >= 0.27);
+        }
+    }
+    return vec4(clamp(0.5 * P.scale.x / max(light, 1e-3), P.scale.x, mix(1.0, P.scale.x, 0.5)));
 }
 
 @group(0) @binding(3) var factor: texture_2d<f32>;
@@ -50,7 +88,7 @@ fn fs_factor(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
 // crisp as the output resolution allows, still without stair steps.
 fn fs_multiply(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
     let size = vec2<f32>(textureDimensions(factor));
-    let sharp = P.scale.w > 0.5;
+    let sharp = fract(P.scale.w * 0.5) > 0.25;
     let g = P.scale.yz;
     let c = select(p.xy + 0.5 * g, p.xy, sharp);
     let q = select(0.25 * g, vec2(0.5), sharp);

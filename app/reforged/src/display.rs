@@ -418,6 +418,10 @@ pub struct Display {
     /// Planar shadows (`shadows`): 0 original (soft PS2 edge), 1 sharp,
     /// 2 sharp + cast by the detailed models (`sor_native::items::SHADOW_QUALITY`).
     pub shadows: u8,
+    /// Shadow overlap (`shadow_overlap = merge|original`): a character's
+    /// shadow does not darken ground already in the level's own shade
+    /// (`sor_native::items::SHADOW_MERGE`).
+    pub shadow_merge: bool,
     /// Upscaled textures (`textures`): 0 the game's own, 1 enhanced
     /// (mods/enhanced-textures), 2 remastered (mods/remastered-textures;
     /// textures it lacks fall back to enhanced). `sor_mod::texpack::COLOUR_SET`.
@@ -683,7 +687,8 @@ impl Display {
             octavian_recap: true,
             octavian_coins: true,
             draw_distance: 200,
-            shadows: 1,
+            shadows: 2,
+            shadow_merge: true,
 
             textures: 2,
 
@@ -830,6 +835,11 @@ impl Display {
                     "on" | "yes" | "true" | "1" => self.cloth = true,
                     "off" | "no" | "false" | "0" => self.cloth = false,
                     v => eprintln!("display.ini: cloth_physics {v} is not on or off"),
+                },
+                "shadow_overlap" => match v.trim().to_ascii_lowercase().as_str() {
+                    "merge" | "on" => self.shadow_merge = true,
+                    "original" | "stack" | "off" => self.shadow_merge = false,
+                    v => eprintln!("display.ini: shadow_overlap {v} is not merge or original"),
                 },
                 "persistent_bodies" => {
                     let v = v.trim().to_ascii_lowercase();
@@ -1077,6 +1087,7 @@ impl Display {
             self.parallax = 0;
             self.draw_distance = 100;
             self.shadows = 0;
+            self.shadow_merge = false;
             self.textures = 0;
             self.sky = 0;
             self.materials = false;
@@ -1260,6 +1271,9 @@ impl Display {
              # shadows (native renderer): original (soft PS2 edge), sharp, or detailed (sharp and\n\
              # cast by the full character models)\n\
              shadows = {}\n\
+             # shadow overlap: merge (a character's shadow does not darken ground already in a\n\
+             # building's shade) or original (darkens it twice, as on the PS2)\n\
+             shadow_overlap = {}\n\
              # blood pools on the ground before the oldest fades: 64 = original, up to 512\n\
              blood_pools = {}\n\
              # textures: original (the game's own), enhanced (mods\\enhanced-textures) or remastered\n\
@@ -1370,6 +1384,7 @@ impl Display {
             if self.octavian_coins { "on" } else { "off" },
             draw_distance_name(self.draw_distance),
             SHADOW_LEVELS[self.shadows.min(2) as usize],
+            if self.shadow_merge { "merge" } else { "original" },
             self.blood_pools,
             sor_mod::texpack::SET_NAMES[self.textures.min(2) as usize],
             sor_render::SKY_MODES[self.sky.min(2) as usize],
@@ -1686,6 +1701,7 @@ mod tests {
             octavian_coins: true,
             draw_distance: 100,
             shadows: 0,
+            shadow_merge: false,
 
             textures: 2,
 
@@ -1785,6 +1801,7 @@ impl Display {
         use std::sync::atomic::Ordering::Relaxed;
         sor_sim::ports::draw_distance::DRAW_DISTANCE.store(self.draw_distance.clamp(100, 1600), Relaxed);
         sor_native::items::SHADOW_QUALITY.store(self.shadows.min(2), Relaxed);
+        sor_native::items::SHADOW_MERGE.store(self.shadow_merge, Relaxed);
         sor_mod::texpack::COLOUR_SET.store(self.textures.min(2), Relaxed);
     }
     /// The Octavianus hook's mode from the missions row and the cutscenes

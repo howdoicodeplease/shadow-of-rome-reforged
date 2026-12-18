@@ -614,9 +614,30 @@ pub fn shadow_quality() -> u8 {
     env.unwrap_or_else(|| SHADOW_QUALITY.load(std::sync::atomic::Ordering::Relaxed)).min(2)
 }
 
-/// `shadow.wgsl`'s `Params.scale.w` for [`shadow_quality`].
+/// PC option: a character's planar shadow does not darken ground the
+/// level's own (baked) shading already has in shade. The stage pass hands
+/// each shadow-receiving pixel's vertex light to the shadow pass in the
+/// spare fraction of its alpha tag; the shadow then only darkens down to
+/// `scale` times the neutral light (128). Off = the PS2's plain multiply.
+pub static SHADOW_MERGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// [`SHADOW_MERGE`], or `SOR_SHADOW_MERGE` (0/1) when set (tests).
+pub fn shadow_merge() -> bool {
+    use std::sync::OnceLock;
+    static ENV: OnceLock<Option<bool>> = OnceLock::new();
+    let env = *ENV.get_or_init(|| std::env::var("SOR_SHADOW_MERGE").ok().map(|v| v.trim() != "0"));
+    env.unwrap_or_else(|| SHADOW_MERGE.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// `shadow.wgsl`'s `Params.scale.w`: 1 = sharp edges ([`shadow_quality`]),
+/// + 2 = merge with baked shade ([`shadow_merge`]).
 pub fn shadow_edge_mode() -> f32 {
-    if shadow_quality() >= 1 { 1.0 } else { 0.0 }
+    (if shadow_quality() >= 1 { 1.0 } else { 0.0 }) + if shadow_merge() { 2.0 } else { 0.0 }
+}
+
+/// Stage `Params.flags.x` bit 3: put the vertex light into receiver tags.
+pub fn stage_light_tag_bit() -> u32 {
+    (shadow_merge() as u32) << 3
 }
 
 /// The planar shadows of one frame (`classSHADOW::shadowplanner_draw`).

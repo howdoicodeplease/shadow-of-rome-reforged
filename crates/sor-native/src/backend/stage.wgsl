@@ -22,7 +22,8 @@ struct Params {
     // x: alpha (0..255 raw), y: depth scale, z: alpha-test reference (-1 =
     // off), w: fog scale fs.
     misc: vec4<f32>,
-    // x: bit 0 back-face test, bit 1 lit, bit 2 clipping; y: textured, z:
+    // x: bit 0 back-face test, bit 1 lit, bit 2 clipping, bit 3 light in
+    // shadow-receiver tags (sor_native::items::SHADOW_MERGE); y: textured, z:
     // tfx, w: tcc.
     flags: vec4<u32>,
     // rgb: FOGCOL (0..255); w: 1 when the part is fogged (PRIM.FGE).
@@ -411,7 +412,23 @@ fn shade(i: VOut) -> vec4<f32> {
     if (P.misc.z <= -2.0 && c.a >= -2.0 - P.misc.z) {
         discard;
     }
-    return vec4(c.rgb / 255.0, c.a / 128.0);
+    var a = c.a;
+    // Shadow overlap merge (PC option): the vertex light (the level's
+    // baked shade) rides in the spare fraction of the alpha, for
+    // shadow.wgsl. Receiver tags 0xf8..0xfb get +-0.375 (7 steps; the
+    // shadow pass rounds the tag), plain 128 gets +0.125..0.375 (3 steps,
+    // never below 128; exactly 128 = no light known). Steps are 1/8: one f16 step at this size. Dithered.
+    if ((P.flags.x & 8u) != 0u) {
+        let l = clamp(dot(i.color.rgb, vec3(0.299, 0.587, 0.114)) / 255.0, 0.0, 1.0);
+        let n = fract(52.9829189 * fract(dot(i.pos.xy, vec2(0.06711056, 0.00583715)))) - 0.5;
+        let tag = round(a);
+        if (tag >= 248.0 && tag <= 251.0) {
+            a = tag - 0.375 + 0.125 * clamp(floor(l * 7.0 + n + 0.5), 0.0, 6.0);
+        } else if (a == 128.0) {
+            a = 128.0 + 0.125 * (1.0 + clamp(floor(l * 3.0 + n + 0.5), 0.0, 2.0));
+        }
+    }
+    return vec4(c.rgb / 255.0, a / 128.0);
 }
 
 @fragment

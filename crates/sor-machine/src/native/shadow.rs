@@ -99,7 +99,7 @@ fn vec4(g: &mut dyn Guest, at: u32) -> [f32; 4] {
 
 /// `classSHADOW::shadowplanner_draw(this)` at 0x3bfd60, after it ran.
 /// `int` ends with [`packet_start`].
-pub(super) fn planner(g: &mut dyn Guest, int: &[u64], _seen: &Seen) -> Option<Built> {
+pub(super) fn planner(g: &mut dyn Guest, int: &[u64], seen: &Seen) -> Option<Built> {
     let this = *int.first()? as u32;
     let top = (*int.last()? as u32) & 0x0fff_ffff;
     let end = g.read_u32(PACKET_BUFFER_PTR) & 0x0fff_ffff;
@@ -115,153 +115,19 @@ pub(super) fn planner(g: &mut dyn Guest, int: &[u64], _seen: &Seen) -> Option<Bu
     let mut darkness = 64u8;
     let n = g.read_u32(this + MODEL_NUM).min(128);
     let detailed = sor_native::items::shadow_quality() >= 2;
+    if std::env::var_os("SOR_SHADOW_DEBUG").is_some() {
+        let types: Vec<u32> = (0..n).map(|i| g.read_u32(this + i * WORK_SIZE + W_TYPE)).collect();
+        eprintln!("shadow planner: {n} works, types {types:?}");
+    }
     for i in 0..n {
         let work = this + i * WORK_SIZE;
         if g.read_u32(work + W_TYPE) != 2 {
             continue;
         }
-        let model = g.read_u32(work + W_MOD);
-        let model2 = g.read_u32(work + W_MOD2);
         darkness = g.read_u8(work + W_ALPHA);
-        if model == 0 {
-            continue;
-        }
-        let attr = g.read_u16(work + W_ATTR);
-        let group = g.read_u8(work + W_ID);
-        if group > 3 {
-            continue;
-        }
-        let plane = vec4(g, work + W_POS);
-        let dir = vec4(g, work + W_DIR);
-        let flatten = flatten_matrix(plane, [-dir[0], -dir[1], -dir[2]]);
-        let camera = Camera {
-            wc: mul(&scene_wc, &flatten),
-            ws: mul(&scene_ws, &flatten),
-            offset: [0.0; 2],
-            fog_scale: 0.0,
-        };
-        // The joints the packet sends: the second model's when there is one.
-        let jm = if model2 != 0 { model2 } else { model };
-        let jhead = g.read_u32(jm + MODEL_PARTS_HEAD);
-        let wnmat = g.read_u32(jm + MODEL_WNMAT);
-        if jhead == 0 || wnmat == 0 {
-            continue;
-        }
-        let jnt = g.read_u16(jhead + 2) as u32;
-        let joints: Vec<Mat4> = (0..jnt.min(64)).map(|j| mat4(g, wnmat + j * 64)).collect();
-        let head = g.read_u32(model + MODEL_PARTS_HEAD);
-        let parts = g.read_u32(model + MODEL_PARTS_WORK);
-        if head == 0 || parts == 0 {
-            continue;
-        }
-        let num = g.read_u16(head) as u32;
-        let parts_num = g.read_u16(model + 0x68) as u32;
-        let tag_end = g.read_u32(model + 0x14c) & 0x0fff_ffff;
-        if std::env::var_os("SOR_SHADOW_DEBUG").is_some() {
-            eprintln!(
-                "shadow work {i}: model {model:#x} model2 {model2:#x} attr {attr:#x} id {group} alpha {darkness} parts {num} jnt {jnt} plane {plane:?} dir {dir:?}"
-            );
-            for k in 0..num.min(64) {
-                let tbl = head + HEAD_TBL + k * TBL_SIZE;
-                let part = parts + k * PART_STRIDE;
-                eprintln!(
-                    "  part {k}: tflag {:#x} tattr {:#x} pattr {:#x} vu {} groups {}",
-                    g.read_u8(tbl + TBL_FLAG),
-                    g.read_u32(tbl + TBL_ATTR),
-                    g.read_u32(part + 4),
-                    g.read_u8(part + 2),
-                    g.read_u8(part + 1)
-                );
-            }
-        }
-        for k in 0..num.min(256) {
-            let tbl = head + HEAD_TBL + k * TBL_SIZE;
-            let part = parts + k * PART_STRIDE;
-            let tflag = g.read_u8(tbl + TBL_FLAG);
-            let pattr = g.read_u32(part + 4);
-            let shadow_part = tflag & 2 != 0 && pattr & 0x300_0000 != 0;
-            // Detailed shadows (PC option): the casters are the parts the
-            // model shows this frame (`MOD_PARTS_TBL::flag` bit 0, not
-            // hidden by its level of detail, not semi-transparent) instead
-            // of the model file's simple shadow-only parts.
-            let caster = if detailed {
-                tflag & 1 != 0 && pattr & 0x800_0000 == 0 && pattr & 0x300_0000 != 0 && pattr & 1 == 0
-            } else {
-                shadow_part
-            };
-            if !shadow_part && !caster {
-                continue;
-            }
-            let nuki = g.read_u32(tbl + TBL_ATTR) & 2 != 0;
-            // Shadow-only parts (not drawn this frame): the pass `call`s
-            // their chains, which nothing else draws, so they are claimed
-            // with it (and their textures reach the renderer).
-            if shadow_part && pattr & 0x800_0000 != 0 {
-                let start = g.read_u32(part + 0x40 + wb * 4) & 0x0fff_ffff;
-                let stop = if k + 1 < parts_num {
-                    g.read_u32(part + PART_STRIDE + 0x40 + wb * 4) & 0x0fff_ffff
-                } else {
-                    tag_end
-                };
-                if start != 0 && stop > start && stop - start < 0x10_0000 {
-                    claims.push(start..stop);
-                }
-            }
-            if !caster {
-                continue;
-            }
-            let env = part_env(g, part);
-            let groups = g.read_u8(part + 1) as u32;
-            let env_tbl = g.read_u32(part + 0xc);
-            let group_tbl = g.read_u32(part + 0x14);
-            let me0 = g.read_u32(part + 0xe0);
-            for gi in 0..groups {
-                let gtbl = g.read_u32(group_tbl + gi * 8 + wb * 4);
-                if gtbl == 0 || g.read_u16(gtbl) == 0 {
-                    continue;
-                }
-                let genv = if env_tbl != 0 { g.read_u32(env_tbl + gi * 4) } else { 0 };
-                let tex0 = if genv != 0 { g.read_u64(genv + 0x10) } else { 0 };
-                let tme = (env.prim >> 4) & 1 != 0;
-                let material = Material {
-                    texture: (nuki && tme && genv != 0).then_some(TexRef::Gs { tex0, texa: 0 }),
-                    filter: Filter::Nearest,
-                    tfx: match (tex0 >> 35) & 3 {
-                        0 => TexFunc::Modulate,
-                        1 => TexFunc::Decal,
-                        2 => TexFunc::Highlight,
-                        _ => TexFunc::Highlight2,
-                    },
-                    tcc: (tex0 >> 34) & 1 != 0,
-                    blend: Blend::Opaque,
-                    depth_test: if attr & 1 != 0 { DepthTest::GreaterEqual } else { DepthTest::Always },
-                    depth_write: false,
-                    alpha_ref: nuki.then_some(0x20),
-                    fog: None,
-                    repeat: true,
-                    alpha_fail: false,
-                };
-                let mesh = mesh_key(g, gtbl);
-                meshes.push(MeshSource { key: mesh, group: gtbl, kind: MeshKind::Model });
-                casters.push(ShadowCaster {
-                    draw: ModelDraw {
-                        // Its own history slot: not the part's normal draw.
-                        part: PartKey { instance: model ^ 0x8000_0000, part: k << 8 | gi },
-                        mesh,
-                        program: ModelProgram::Base,
-                        joints: joints.clone(),
-                        camera,
-                        lights: ModelLights::default(),
-                        alpha: me0 as u8,
-                        material,
-                        target: TargetKey { fbp: 0, fbw: 8, psm: 0, zbuf: None },
-                    },
-                    flatten,
-                    group,
-                    everywhere: attr & 2 == 0,
-                });
-            }
-        }
+        let m = g_model(g, work);
+        let extra = attached(g, seen, m, detailed);
+        work_casters(g, work, wb, &scene_wc, &scene_ws, detailed, None, None, &extra, &mut Out { casters: &mut casters, meshes: &mut meshes, claims: &mut claims });
     }
     claims.sort_by_key(|r| r.start);
     Some(Built {
@@ -318,11 +184,16 @@ pub(super) const PANEL_DRAW: u32 = 0x3c5dd0;
 /// and projected by the scene camera) and queues it with `DRAW_ENTRY`. The
 /// item is that packet's triangles as they are, so they land where the GS
 /// would put them; the packet is claimed whole (first tag to the end tag).
-pub(super) fn panel(g: &mut dyn Guest, int: &[u64], _seen: &Seen) -> Option<Built> {
+pub(super) fn panel(g: &mut dyn Guest, int: &[u64], seen: &Seen) -> Option<Built> {
     let top = (*int.last()? as u32) & 0x0fff_ffff;
     let end = g.read_u32(PACKET_BUFFER_PTR) & 0x0fff_ffff;
     if top == 0 || end <= top + 0x20 || end - top > 0x10_0000 {
         return None;
+    }
+    if sor_native::items::shadow_quality() >= 2 {
+        if let Some(b) = panel_as_planar(g, seen, *int.first()? as u32, top..end) {
+            return Some(b);
+        }
     }
     // The DMA tag (cnt) with the VIF DIRECT in its upper half; the end tag
     // is the last quadword.
@@ -555,4 +426,374 @@ fn decode_gif(g: &mut dyn Guest, mut at: u32, end: u32) -> Option<Gif> {
     }
     let [tex0, alpha, test, frame] = drawn.unwrap_or([None; 4]);
     Some(Gif { tex0, alpha, test, frame, ..out })
+}
+
+/// Where [`work_casters`] puts what it finds.
+struct Out<'a> {
+    casters: &'a mut Vec<ShadowCaster>,
+    meshes: &'a mut Vec<MeshSource>,
+    claims: &'a mut Vec<Range<u32>>,
+}
+
+/// The casters of one shadow work (`SHADOW_MODEL_WORK` at `work`): its
+/// model's shadow parts (or, `detailed`, the parts it shows), flattened
+/// onto the work's plane along its light. `force`: (attr, plane lift) for
+/// a panel work drawn as a planar one (Detailed shadows).
+fn work_casters(
+    g: &mut dyn Guest,
+    work: u32,
+    wb: u32,
+    scene_wc: &Mat4,
+    scene_ws: &Mat4,
+    detailed: bool,
+    force: Option<(u16, f32)>,
+    geo: Option<([f32; 4], [f32; 4])>,
+    extra: &[u32],
+    out: &mut Out<'_>,
+) {
+    let (casters, meshes, claims) = (&mut *out.casters, &mut *out.meshes, &mut *out.claims);
+
+    let model = g.read_u32(work + W_MOD);
+    let model2 = g.read_u32(work + W_MOD2);
+    let darkness = g.read_u8(work + W_ALPHA);
+    if model == 0 {
+        return;
+    }
+    let attr = force.map_or_else(|| g.read_u16(work + W_ATTR), |f| f.0);
+    let group = if force.is_some() { 0 } else { g.read_u8(work + W_ID) };
+    if group > 3 {
+        return;
+    }
+    let mut plane = geo.map_or_else(|| vec4(g, work + W_POS), |x| x.0);
+    if let Some((_, lift)) = force {
+        // Lift the plane a little toward its normal so the flattened model
+        // lies just in front of the ground it falls on (the depth test).
+        plane[3] -= lift;
+    }
+    let dir = geo.map_or_else(|| vec4(g, work + W_DIR), |x| x.1);
+    let flatten = flatten_matrix(plane, [-dir[0], -dir[1], -dir[2]]);
+    let camera = Camera {
+        wc: mul(scene_wc, &flatten),
+        ws: mul(scene_ws, &flatten),
+        offset: [0.0; 2],
+        fog_scale: 0.0,
+    };
+    // The joints the packet sends: the second model's when there is one.
+    let jm = if model2 != 0 { model2 } else { model };
+    let jhead = g.read_u32(jm + MODEL_PARTS_HEAD);
+    let wnmat = g.read_u32(jm + MODEL_WNMAT);
+    if jhead == 0 || wnmat == 0 {
+        return;
+    }
+    let jnt = g.read_u16(jhead + 2) as u32;
+    let joints: Vec<Mat4> = (0..jnt.min(64)).map(|j| mat4(g, wnmat + j * 64)).collect();
+    // The model, then (detailed) the models attached to it this frame.
+    for (mi, &model) in std::iter::once(&model).chain(extra.iter()).enumerate() {
+    let head = g.read_u32(model + MODEL_PARTS_HEAD);
+    let parts = g.read_u32(model + MODEL_PARTS_WORK);
+    if head == 0 || parts == 0 {
+        continue;
+    }
+    let num = g.read_u16(head) as u32;
+    let parts_num = g.read_u16(model + 0x68) as u32;
+    let tag_end = g.read_u32(model + 0x14c) & 0x0fff_ffff;
+    if mi == 0 {
+    if std::env::var_os("SOR_SHADOW_DEBUG").is_some() {
+        eprintln!(
+            "shadow work {work:#x}: model {model:#x} model2 {model2:#x} attr {attr:#x} id {group} alpha {darkness} parts {num} jnt {jnt} plane {plane:?} dir {dir:?}"
+        );
+        for k in 0..num.min(64) {
+            let tbl = head + HEAD_TBL + k * TBL_SIZE;
+            let part = parts + k * PART_STRIDE;
+            eprintln!(
+                "  part {k}: tflag {:#x} tattr {:#x} pattr {:#x} vu {} groups {}",
+                g.read_u8(tbl + TBL_FLAG),
+                g.read_u32(tbl + TBL_ATTR),
+                g.read_u32(part + 4),
+                g.read_u8(part + 2),
+                g.read_u8(part + 1)
+            );
+        }
+    }
+    }
+    for k in 0..num.min(256) {
+        let tbl = head + HEAD_TBL + k * TBL_SIZE;
+        let part = parts + k * PART_STRIDE;
+        let tflag = g.read_u8(tbl + TBL_FLAG);
+        let pattr = g.read_u32(part + 4);
+        let shadow_part = tflag & 2 != 0 && pattr & 0x300_0000 != 0;
+        // Detailed shadows (PC option): the casters are the parts the
+        // model shows this frame (`MOD_PARTS_TBL::flag` bit 0, not
+        // hidden by its level of detail, not semi-transparent) instead
+        // of the model file's simple shadow-only parts.
+        let caster = if detailed {
+            tflag & 1 != 0 && pattr & 0x800_0000 == 0 && pattr & 0x300_0000 != 0 && pattr & 1 == 0
+        } else {
+            shadow_part
+        };
+        if !shadow_part && !caster {
+            continue;
+        }
+        let nuki = g.read_u32(tbl + TBL_ATTR) & 2 != 0;
+        // Shadow-only parts (not drawn this frame): the pass `call`s
+        // their chains, which nothing else draws, so they are claimed
+        // with it (and their textures reach the renderer).
+        if shadow_part && pattr & 0x800_0000 != 0 {
+            let start = g.read_u32(part + 0x40 + wb * 4) & 0x0fff_ffff;
+            let stop = if k + 1 < parts_num {
+                g.read_u32(part + PART_STRIDE + 0x40 + wb * 4) & 0x0fff_ffff
+            } else {
+                tag_end
+            };
+            if start != 0 && stop > start && stop - start < 0x10_0000 {
+                claims.push(start..stop);
+            }
+        }
+        if !caster {
+            continue;
+        }
+        let env = part_env(g, part);
+        let groups = g.read_u8(part + 1) as u32;
+        let env_tbl = g.read_u32(part + 0xc);
+        let group_tbl = g.read_u32(part + 0x14);
+        let me0 = g.read_u32(part + 0xe0);
+        for gi in 0..groups {
+            let gtbl = g.read_u32(group_tbl + gi * 8 + wb * 4);
+            if gtbl == 0 || g.read_u16(gtbl) == 0 {
+                continue;
+            }
+            let genv = if env_tbl != 0 { g.read_u32(env_tbl + gi * 4) } else { 0 };
+            let tex0 = if genv != 0 { g.read_u64(genv + 0x10) } else { 0 };
+            let tme = (env.prim >> 4) & 1 != 0;
+            let material = Material {
+                texture: (nuki && tme && genv != 0).then_some(TexRef::Gs { tex0, texa: 0 }),
+                filter: Filter::Nearest,
+                tfx: match (tex0 >> 35) & 3 {
+                    0 => TexFunc::Modulate,
+                    1 => TexFunc::Decal,
+                    2 => TexFunc::Highlight,
+                    _ => TexFunc::Highlight2,
+                },
+                tcc: (tex0 >> 34) & 1 != 0,
+                blend: Blend::Opaque,
+                depth_test: if attr & 1 != 0 { DepthTest::GreaterEqual } else { DepthTest::Always },
+                depth_write: false,
+                alpha_ref: nuki.then_some(0x20),
+                fog: None,
+                repeat: true,
+                alpha_fail: false,
+            };
+            let mesh = mesh_key(g, gtbl);
+            meshes.push(MeshSource { key: mesh, group: gtbl, kind: MeshKind::Model });
+            casters.push(ShadowCaster {
+                draw: ModelDraw {
+                    // Its own history slot: not the part's normal draw.
+                    part: PartKey { instance: model ^ 0x8000_0000, part: k << 8 | gi },
+                    mesh,
+                    program: ModelProgram::Base,
+                    joints: joints.clone(),
+                    camera,
+                    lights: ModelLights::default(),
+                    alpha: me0 as u8,
+                    material,
+                    target: TargetKey { fbp: 0, fbw: 8, psm: 0, zbuf: None },
+                },
+                flatten,
+                group,
+                everywhere: attr & 2 == 0,
+            });
+        }
+    }
+    }
+}
+
+/// `SHADOW_MODEL_WORK::alpha` as `shadowpanel_draw` reads it (the quads'
+/// darkness, 0..128).
+const W_PANEL_ALPHA: u32 = 0x34;
+/// How far the flattened model is lifted off the ground plane (world
+/// units), so the depth test keeps it in front of the ground.
+const PANEL_LIFT: f32 = 1.0;
+
+/// Detailed shadows: the panel works (`SHADOW_MODEL_WORK::type` 1, a soft
+/// quad along every bone, which reads as a blocky outline) drawn instead
+/// as a planar shadow of the model's shown parts on the same plane along
+/// the same light, falling on everything in front of the ground (depth
+/// test). The panel packet is claimed and not drawn. `None` when no work
+/// gives a caster (the quads are drawn as before).
+fn panel_as_planar(g: &mut dyn Guest, seen: &Seen, this: u32, packet: Range<u32>) -> Option<Built> {
+    let wb = g.read_u8(WB_ID) as u32 & 1;
+    let scene_wc = mat4(g, SCENE_WC);
+    let scene_ws = mat4(g, SCENE_WS);
+    let mut casters = Vec::new();
+    let mut meshes = Vec::new();
+    let mut unused = Vec::new();
+    let mut darkness = 0u8;
+    let n = g.read_u32(this + MODEL_NUM).min(128);
+    if std::env::var_os("SOR_SHADOW_DEBUG").is_some() {
+        let types: Vec<u32> = (0..n).map(|i| g.read_u32(this + i * WORK_SIZE + W_TYPE)).collect();
+        eprintln!("shadow panel: {n} works, types {types:?}");
+    }
+    for i in 0..n {
+        let work = this + i * WORK_SIZE;
+        if g.read_u32(work + W_TYPE) != 1 || g.read_u32(work + W_MOD) == 0 {
+            continue;
+        }
+        let before = casters.len();
+        // attr bit 0: depth test; bit 1 clear: falls on everything.
+        let m = g_model(g, work);
+        // The model's shadow-only parts when it has them (they stand for
+        // the whole figure); else its shown parts and its attached models'.
+        work_casters(g, work, wb, &scene_wc, &scene_ws, false, Some((1, PANEL_LIFT)), None, &[], &mut Out { casters: &mut casters, meshes: &mut meshes, claims: &mut unused });
+        if casters.len() == before {
+            let extra = attached(g, seen, m, true);
+            work_casters(g, work, wb, &scene_wc, &scene_ws, true, Some((1, PANEL_LIFT)), None, &extra, &mut Out { casters: &mut casters, meshes: &mut meshes, claims: &mut unused });
+        }
+        if casters.len() > before {
+            darkness = darkness.max(g.read_u8(work + W_PANEL_ALPHA).min(128));
+        }
+    }
+    if casters.is_empty() {
+        return None;
+    }
+    Some(Built {
+        item: Item::Shadows(PlanarShadows {
+            casters,
+            darkness: if darkness == 0 { 64 } else { darkness },
+            target: TargetKey { fbp: 0, fbw: 8, psm: 0, zbuf: None },
+        }),
+        claims: vec![packet],
+        meshes,
+    })
+}
+
+/// `classSHADOW::shadowmap_draw(this, work)` (0x3c1be0, a hand port in
+/// sor-sim): the player's shadow in towns and fortresses
+/// (`SHADOW_MODEL_WORK::type` 3, 4 for whole-model maps). The game draws
+/// the model into a 128-texel map, blurs it with 16-bit buffer tricks and
+/// projects it onto the level parts around. Those tricks only hold at PS2
+/// resolution: upscaled, the map comes out in streaks and blocks.
+pub(super) const SHADOWMAP_DRAW: u32 = 0x3c1be0;
+
+/// `SHADOW_MODEL_WORK` for types 3/4: darkness (0..128) and light
+/// direction.
+const W_MAP_ALPHA: u32 = 0x12;
+const W_MAP_DIR: u32 = 0x20;
+/// The ground under a shadow-map work, below its lowest joint (the work
+/// has no plane: the map falls on the level parts themselves). The ankle
+/// joints sit ~10 units over the floor; the plane stays a little above it
+/// so the depth test never hides the shadow under the floor.
+const MAP_GROUND_BELOW_JOINT: f32 = 3.0;
+
+/// Sharp/Detailed shadows (PC option): a shadow-map work drawn instead as
+/// a full-resolution planar shadow of the model on the ground under it, along the
+/// work's light, falling on everything in front of the ground (depth
+/// test). The map packet (map, blur and receivers) is claimed and not
+/// drawn. `None` with Original shadows, or when nothing casts.
+pub(super) fn shadowmap(g: &mut dyn Guest, int: &[u64], seen: &Seen) -> Option<Built> {
+    let quality = sor_native::items::shadow_quality();
+    if quality == 0 {
+        return None;
+    }
+    let work = *int.get(1)? as u32;
+    let top = (*int.last()? as u32) & 0x0fff_ffff;
+    let end = g.read_u32(PACKET_BUFFER_PTR) & 0x0fff_ffff;
+    if top == 0 || end <= top || end - top > 0x10_0000 {
+        return None;
+    }
+    let ty = g.read_u32(work + W_TYPE);
+    let model = g.read_u32(work + W_MOD);
+    if !(ty == 3 || ty == 4) || model == 0 {
+        return None;
+    }
+    let d = vec4(g, work + W_MAP_DIR);
+    let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    if !len.is_finite() || len < 1e-6 || d[1] / len > -0.1 {
+        // Not from above: nothing sensible to flatten onto the ground.
+        return None;
+    }
+    let dir = [d[0] / len, d[1] / len, d[2] / len, 0.0];
+    // Lowest joint (classMODEL::mpWmat, world matrices).
+    let head = g.read_u32(model + MODEL_PARTS_HEAD);
+    let wmat = g.read_u32(model + 0x90);
+    if head == 0 || wmat == 0 {
+        return None;
+    }
+    let jnt = (g.read_u16(head + 2) as u32).clamp(1, 64);
+    let mut low = f32::MAX;
+    for j in 0..jnt {
+        let y = f32::from_bits(g.read_u32(wmat + j * 64 + 0x34));
+        if y.is_finite() {
+            low = low.min(y);
+        }
+    }
+    if !low.is_finite() || low == f32::MAX {
+        return None;
+    }
+    let plane = [0.0, 1.0, 0.0, -(low - MAP_GROUND_BELOW_JOINT)];
+    let wb = g.read_u8(WB_ID) as u32 & 1;
+    let scene_wc = mat4(g, SCENE_WC);
+    let scene_ws = mat4(g, SCENE_WS);
+    let mut casters = Vec::new();
+    let mut meshes = Vec::new();
+    let mut unused = Vec::new();
+    // The shadow-only parts, as the game's own type 3 casts: they stand
+    // for the whole figure. The model's shown parts do not (the player's
+    // shows only head and feet; the body is drawn elsewhere), so Detailed
+    // casts the same here. Type 4 maps cast the shown parts.
+    let detailed = ty == 4;
+    let extra = attached(g, seen, model, detailed);
+    work_casters(
+        g,
+        work,
+        wb,
+        &scene_wc,
+        &scene_ws,
+        detailed,
+        Some((1, PANEL_LIFT)),
+        Some((plane, dir)),
+        &extra,
+        &mut Out { casters: &mut casters, meshes: &mut meshes, claims: &mut unused },
+    );
+    if std::env::var_os("SOR_SHADOW_DEBUG").is_some() {
+        eprintln!("shadow map: work {work:#x} type {ty} ground {} dir {dir:?} casters {}", low - MAP_GROUND_BELOW_JOINT, casters.len());
+    }
+    if casters.is_empty() {
+        return None;
+    }
+    let a = g.read_u8(work + W_MAP_ALPHA).min(128);
+    Some(Built {
+        item: Item::Shadows(PlanarShadows {
+            casters,
+            darkness: if a == 0 { 64 } else { a },
+            target: TargetKey { fbp: 0, fbw: 8, psm: 0, zbuf: None },
+        }),
+        claims: vec![top..end],
+        meshes,
+    })
+}
+
+fn g_model(g: &mut dyn Guest, work: u32) -> u32 {
+    g.read_u32(work + W_MOD)
+}
+
+/// Detailed shadows: the models attached to `model` (`classMODEL::attr`
+/// 0x2000, `mpOya_model` +0x120 == model) drawn this frame or the last,
+/// not hidden. Empty when not detailed.
+fn attached(g: &mut dyn Guest, seen: &Seen, model: u32, detailed: bool) -> Vec<u32> {
+    if !detailed || model == 0 {
+        return Vec::new();
+    }
+    let mut out: Vec<u32> = seen
+        .models
+        .iter()
+        .filter(|&(&m, &f)| m != model && f + 1 >= seen.frame)
+        .map(|(&m, _)| m)
+        .filter(|&m| {
+            let attr = g.read_u32(m);
+            attr & 0x2000 != 0 && attr & (1 | 0x40_0000 | 0x100_0000) == 0 && g.read_u32(m + 0x120) == model
+        })
+        .collect();
+    out.sort_unstable();
+    out.truncate(16);
+    out
 }

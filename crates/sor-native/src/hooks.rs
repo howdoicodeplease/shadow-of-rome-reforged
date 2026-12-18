@@ -136,7 +136,7 @@ pub const HOOKS: &[Hook] = &[
     h(Water, 0x361340, "classWATER_CTRL::update_mesh", State),
     // Shadows (VU1 model[16], model[20], stage[22]).
     h(Shadows, 0x3c1a80, "classSHADOW::draw (hand)", Item),
-    h(Shadows, 0x3c1be0, "classSHADOW::shadowmap_draw (hand)", Packet),
+    h(Shadows, 0x3c1be0, "classSHADOW::shadowmap_draw (hand)", Item),
     h(Shadows, 0x3bfd60, "classSHADOW::shadowplanner_draw", Item),
     h(Shadows, 0x3c5dd0, "classSHADOW::shadowpanel_draw (hand)", Item),
     h(Shadows, 0x3bf470, "classSHADOW::shadowreflect_draw", Packet),

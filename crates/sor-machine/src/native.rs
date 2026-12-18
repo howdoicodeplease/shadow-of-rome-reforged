@@ -60,6 +60,12 @@ pub struct Seen {
     /// put the native item in the shadow pass and drop the part from the
     /// picture: these parts stay on the GS path until shadows are native.
     pub shadowed: HashSet<(u32, u32)>,
+    /// Models that went through `classMODEL::draw_entry`, with the frame
+    /// they last did (detailed shadows look for a character's attached
+    /// models among them).
+    pub models: std::collections::HashMap<u32, u64>,
+    /// The frame now (for `models`).
+    pub frame: u64,
 }
 
 /// The water reflection's `classSCR::entry` (see [`Seen::mirrored`]).
@@ -145,6 +151,7 @@ const POST_BUILDERS: &[(u32, PostBuilder)] =
     (0x384880, fx::blood),
     (shadow::PLANNER_DRAW, shadow::planner),
     (shadow::PANEL_DRAW, shadow::panel),
+    (shadow::SHADOWMAP_DRAW, shadow::shadowmap),
     (0x304740, water::surface_draw),
     (frame::DRAW_TO_DISP, frame::draw_to_disp),
 ];
@@ -154,7 +161,7 @@ const POST_BUILDERS: &[(u32, PostBuilder)] =
 pub fn pre_peek(g: &mut dyn Guest, addr: u32) -> Option<u64> {
     match addr {
         hud::DRAW => Some(hud::packet_start(g)),
-        shadow::PLANNER_DRAW | shadow::PANEL_DRAW => Some(shadow::packet_start(g)),
+        shadow::PLANNER_DRAW | shadow::PANEL_DRAW | shadow::SHADOWMAP_DRAW => Some(shadow::packet_start(g)),
         _ => None,
     }
 }
@@ -315,7 +322,17 @@ impl Capture {
     /// Notes calls builders need to know about (see [`Seen`]). Reads
     /// nothing from the guest.
     pub fn observe(&mut self, addr: u32, int: &[u64]) {
+        self.seen.frame = self.frame;
         match addr {
+            MODEL_DRAW_ENTRY => {
+                if let Some(&this) = int.first() {
+                    let frame = self.frame;
+                    self.seen.models.insert(this as u32, frame);
+                    if self.seen.models.len() > 4096 {
+                        self.seen.models.retain(|_, f| *f + 2 >= frame);
+                    }
+                }
+            }
             SCR_MIRROR_ENTRY => {
                 if let Some(&this) = int.first() {
                     self.seen.mirrored.insert(this as u32);
@@ -333,7 +350,9 @@ impl Capture {
                 // Inside a native planar shadow pass the pass is claimed
                 // whole, its calls into the parts' chains with it: the parts
                 // can be native.
-                if self.active.as_ref().is_some_and(|a| a.hook.addr == shadow::PLANNER_DRAW) {
+                if self.active.as_ref().is_some_and(|a| a.hook.addr == shadow::PLANNER_DRAW
+                    || (a.hook.addr == shadow::SHADOWMAP_DRAW && sor_native::items::shadow_quality() > 0))
+                {
                     return;
                 }
                 if let (Some(&model), Some(&part)) = (int.get(2), int.get(3)) {
