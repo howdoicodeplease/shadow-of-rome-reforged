@@ -31,6 +31,7 @@ mod debug;
 mod audio;
 mod difficulty;
 mod display;
+mod framegen;
 mod game;
 mod game_options;
 mod gpu_timer;

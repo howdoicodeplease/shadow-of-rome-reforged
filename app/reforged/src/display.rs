@@ -378,6 +378,10 @@ pub struct Display {
     /// Anti-aliasing on the 3D (`anti_aliasing`): off, TAA, or DLSS
     /// (DLAA, at the screen's resolution) where the build and GPU have it.
     pub anti_aliasing: sor_render::AntiAliasing,
+    /// DLSS frame generation (`frame_generation`): off or 2x..4x (Vulkan;
+    /// needs the Streamline SDK's DLLs next to the exe). From the next
+    /// start: Vulkan is loaded through Streamline.
+    pub frame_gen: sor_framegen::Mode,
     /// Render resolution for DLSS / FSR (`upscaling`): native, quality,
     /// balanced, performance or ultra.
     pub upscaling: sor_render::UpscaleQuality,
@@ -739,6 +743,7 @@ impl Display {
             fire_embers: true,
             ray_reconstruction: true,
             anti_aliasing: sor_render::AntiAliasing::Off,
+            frame_gen: sor_framegen::Mode::Off,
             upscaling: sor_render::UpscaleQuality::Native,
             sharpening: 50,
             parallax: 0,
@@ -1117,6 +1122,10 @@ impl Display {
                     Some(m) => self.anti_aliasing = m,
                     None => eprintln!("display.ini: unknown anti_aliasing {v}"),
                 },
+                "frame_generation" => match sor_framegen::Mode::parse(v) {
+                    Some(m) => self.frame_gen = m,
+                    None => eprintln!("display.ini: unknown frame_generation {v}"),
+                },
                 "upscaling" => match sor_render::UpscaleQuality::parse(v) {
                     Some(q) => self.upscaling = q,
                     None => eprintln!("display.ini: unknown upscaling {v}"),
@@ -1370,6 +1379,9 @@ impl Display {
              upscaling = {}\n\
              # sharpening after anti-aliasing, 0 (none) to 100\n\
              sharpening = {}\n\
+             # DLSS frame generation (NVIDIA RTX 40/50, Vulkan, Streamline DLLs next to the exe;\n\
+             # turns TAA on; from the next start): off, 2x, 3x or 4x\n\
+             frame_generation = {}\n\
              # parallax surfaces (native renderer): off, low, medium or high relief on floors and walls\n\
              parallax = {}\n\
              # tone mapping (native renderer): off (the picture as it was), filmic (AgX) or aces;\n\
@@ -1529,6 +1541,7 @@ impl Display {
             self.anti_aliasing.name(),
             self.upscaling.name(),
             self.sharpening,
+            self.frame_gen.name(),
             sor_render::PARALLAX_LEVELS[self.parallax.min(3) as usize],
             sor_render::TONE_MAPPING[self.tone_mapping.min(2) as usize],
             if self.auto_exposure { "on" } else { "off" },
@@ -1899,6 +1912,7 @@ ambient_occlusion = ray-traced
             fire_embers: true,
             ray_reconstruction: true,
             anti_aliasing: sor_render::AntiAliasing::Off,
+            frame_gen: sor_framegen::Mode::Off,
             upscaling: sor_render::UpscaleQuality::Native,
             sharpening: 50,
             parallax: 0,

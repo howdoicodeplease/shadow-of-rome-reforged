@@ -2120,6 +2120,7 @@ dependencies = [
  "sor-audio",
  "sor-enhance",
  "sor-extract",
+ "sor-framegen",
  "sor-gfx",
  "sor-gpu",
  "sor-gs",
@@ -2521,6 +2522,13 @@ dependencies = [
  "png",
  "sor-gs",
  "sor-native",
+]
+
+[[package]]
+name = "sor-framegen"
+version = "0.1.0"
+dependencies = [
+ "libloading 0.8.9",
 ]
 
 [[package]]

@@ -676,6 +676,11 @@ impl Renderer {
     /// (`native_scene`): where it was drawn, its camera, and for
     /// characters their lights.
     pub(crate) fn photo_note(&mut self, key: u32, zkey: u32, camera: Option<&Camera>, lights: Option<&ModelLights>) {
+        if self.fg.on {
+            if let Some(c) = camera {
+                self.fg.camera = Some(*c);
+            }
+        }
         self.tonemap.last_3d = Some(self.frame);
         // The physical sky (`sky.rs`) reads these notes too.
         if !self.atmos_on() && !self.world_fx_on() && !self.sky_on()

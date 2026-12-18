@@ -946,6 +946,27 @@ impl Texture {
         vk_format(self.inner.format)
     }
 
+    /// The VkImageUsageFlags it was made with (as `create_texture` maps
+    /// them; Streamline wants them with each tagged image).
+    pub fn raw_vk_usage(&self) -> vk::ImageUsageFlags {
+        let u = self.inner.usage;
+        let mut f = vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
+        if u.contains(TextureUsages::TEXTURE_BINDING) {
+            f |= vk::ImageUsageFlags::SAMPLED;
+        }
+        if u.contains(TextureUsages::STORAGE_BINDING) {
+            f |= vk::ImageUsageFlags::STORAGE;
+        }
+        if u.contains(TextureUsages::RENDER_ATTACHMENT) {
+            f |= if self.inner.format.is_depth_stencil_format() {
+                vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+            } else {
+                vk::ImageUsageFlags::COLOR_ATTACHMENT
+            };
+        }
+        f
+    }
+
     /// Keeps this texture alive while something outside sor-gpu uses it.
     pub fn keep_alive(&self) -> Arc<dyn Any + Send + Sync> {
         self.inner.clone()

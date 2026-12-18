@@ -454,6 +454,17 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 "#;
 
 impl Taa {
+    /// A motion target and the key of the depth buffer drawn with it
+    /// (frame generation, `framegen`).
+    pub(crate) fn motion_target(&self, mkey: (u32, bool)) -> Option<(gpu::TextureView, u32)> {
+        self.motion.get(&mkey).map(|m| (m.view.clone(), m.zkey))
+    }
+
+    /// This real frame's sub-pixel jitter (render pixels).
+    pub(crate) fn jitter(&self) -> [f32; 2] {
+        self.jitter_px
+    }
+
     pub(crate) fn new() -> Self {
         Taa { sharpen: SHARPEN, ..Default::default() }
     }
@@ -810,6 +821,25 @@ impl Renderer {
         }
         self.taa.last_3d = frame;
         let plan = region.and_then(|g| self.upscale_plan(size, k, g));
+        // Frame generation reads this frame's motion and depth over the
+        // shown rectangle (texels).
+        if self.fg.on {
+            let rect = match (&plan, region) {
+                (Some(p), _) => [p.base[0], p.base[1], p.render[0], p.render[1]],
+                (None, Some(g)) => {
+                    let w = g.rect[2].saturating_sub(g.rect[0]) as f32;
+                    let h = g.rect[3].saturating_sub(g.rect[1]) as f32;
+                    [
+                        (g.src[0] as f32 * k[0]) as u32,
+                        (g.src[1] as f32 * k[1]) as u32,
+                        (w * k[0]) as u32,
+                        (h * k[1]) as u32,
+                    ]
+                }
+                (None, None) => [0, 0, size.0, size.1],
+            };
+            self.fg_note_motion(mkey, rect, k);
+        }
         if plan.is_none() {
             self.taa.up.result = None;
         }

@@ -16,6 +16,7 @@ sor-runtime.workspace = true
 sor-gs = { path = "../../crates/sor-gs" }
 sor-render = { path = "../../crates/sor-render" }
 sor-upscale = { path = "../../crates/sor-upscale" }
+sor-framegen = { path = "../../crates/sor-framegen" }
 sor-machine = { path = "../../crates/sor-machine" }
 sor-gfx = { path = "../../crates/sor-gfx" }
 sor-mod = { path = "../../crates/sor-mod" }
@@ -45,6 +46,10 @@ ruzstd = "0.9"
 [features]
 # NVIDIA DLSS: build with `--features dlss` and DLSS_SDK set (docs/BUILDING.md).
 dlss = ["sor-render/dlss", "sor-upscale/dlss"]
+# NVIDIA DLSS frame generation through Streamline (loaded at run time from
+# sl.interposer.dll next to the exe; nothing to link). Build.bat turns it on
+# when streamline-sdk\ is there.
+dlssg = ["sor-framegen/dlssg"]
 
 [lints]
 workspace = true

@@ -21,6 +21,7 @@ members = [
     "crates/sor-native-rhi",
     "crates/sor-vr",
     "crates/sor-upscale",
+    "crates/sor-framegen",
     "crates/sor-install",
     "crates/sor-enhance",
     "crates/sor-extract",

@@ -90,6 +90,8 @@ struct Gpu {
     present_modes: Vec<gpu::PresentMode>,
     /// The renderer, on its own thread so drawing overlaps the game.
     rt: RenderThread,
+    /// DLSS frame generation, when on and running (`crate::framegen`).
+    fg: Option<crate::framegen::FrameGen>,
     /// The renderer's settings as last read back (picture placement).
     settings: Settings,
     /// Finished pictures from the render thread; `true` = kept for
@@ -590,7 +592,20 @@ impl Game {
             }
             None => None,
         };
-        let (device, queue, surface, config) = open_window_gpu_xr(&window, present_mode(self.display.vsync, &present_modes), xr.as_ref())?;
+        // DLSS frame generation (F1 > Display): Streamline is loaded before
+        // the device, which then comes from its Vulkan loader. Not with VR.
+        let fg_mode = if xr.is_some() { sor_framegen::Mode::Off } else { self.display.frame_gen };
+        let mut fg = match crate::framegen::FrameGen::load(fg_mode) {
+            Ok(f) => f,
+            Err(e) => {
+                println!("reforged: frame generation off: {e}");
+                self.say(format!("Frame generation is off: {e}"));
+                None
+            }
+        };
+        let loader = fg.as_ref().and_then(|f| f.loader());
+        let mode = if fg.is_some() { gpu::PresentMode::Immediate } else { present_mode(self.display.vsync, &present_modes) };
+        let (device, queue, surface, config) = open_window_gpu_xr(&window, mode, xr.as_ref(), loader)?;
         let info = device.adapter_info();
         let vk = device.raw_vk().cloned();
         println!("reforged: vsync {} -> {:?}, fps cap {}", self.display.vsync.name(), config.present_mode, self.display.fps_cap);
@@ -642,7 +657,18 @@ impl Game {
         let title_low_ui = crate::ui::UiPass::new(&device, config.format);
         let title_press_ui = crate::ui::UiPass::new(&device, config.format);
         let mut renderer = Renderer::with_device(device, queue, settings);
-        renderer.set_anti_aliasing(self.display.anti_aliasing);
+        if let Some(f) = fg.as_mut() {
+            match f.device_ready(renderer.frame_gen_slot(), (config.width, config.height)) {
+                Ok(()) => renderer.set_frame_gen(true),
+                Err(e) => {
+                    println!("reforged: frame generation off: {e}");
+                    self.say(format!("Frame generation is off: {e}"));
+                    fg = None;
+                }
+            }
+        }
+        let fg_on = fg.is_some();
+        renderer.set_anti_aliasing(fg_anti_aliasing(self.display.anti_aliasing, fg_on));
         renderer.set_upscale_quality(self.display.upscaling);
         renderer.set_sharpening(self.display.sharpening as f32 / 100.0);
         renderer.set_hud_native(hud_native);
@@ -714,6 +740,7 @@ impl Game {
             config,
             present_modes,
             rt,
+            fg,
             settings,
             pictures,
             picture_tx,
@@ -1466,7 +1493,8 @@ impl Game {
                 let timer = gpu.gpu_timer.clone();
                 // VR redraws the kept tick for each eye, so ticks are kept
                 // with VR on even without in-between frames.
-                let keep = self.display.inbetween || self.vr.is_some();
+                let fg_on = gpu.fg.as_ref().is_some_and(|f| f.active);
+                let keep = (self.display.inbetween && !fg_on) || self.vr.is_some();
                 let hold = self.travel.active;
                 let queue = gpu.rt.pending_counter();
                 // When this game frame was handed over: the next one comes
@@ -1871,7 +1899,7 @@ impl Game {
                 let dyn_lights = self.display.dyn_lights;
                 let fire = (self.display.fire_flicker, self.display.fire_embers);
                 let (pt, rr) = (self.display.path_tracing, self.display.ray_reconstruction);
-                let aa = self.display.anti_aliasing;
+                let aa = fg_anti_aliasing(self.display.anti_aliasing, gpu.fg.is_some());
                 let (upscaling, sharpening) = (self.display.upscaling, self.display.sharpening as f32 / 100.0);
                 let parallax = self.display.parallax;
                 let materials = self.display.materials;
@@ -1910,8 +1938,19 @@ impl Game {
         }
         if fx.present {
             if let Some(gpu) = self.gpu.as_mut() {
-                gpu.config.present_mode = present_mode(self.display.vsync, &gpu.present_modes);
+                gpu.config.present_mode = if gpu.fg.is_some() {
+                    // Frame generation paces its own frames: no VSync.
+                    gpu::PresentMode::Immediate
+                } else {
+                    present_mode(self.display.vsync, &gpu.present_modes)
+                };
+                if let Some(f) = gpu.fg.as_mut() {
+                    f.pause();
+                }
                 gpu.surface.configure(&gpu.rt.device, &gpu.config);
+                if let Some(f) = gpu.fg.as_mut() {
+                    f.resume((gpu.config.width, gpu.config.height));
+                }
                 println!("reforged: vsync {} -> {:?}", self.display.vsync.name(), gpu.config.present_mode);
             }
         }
@@ -2065,7 +2104,9 @@ impl Game {
         // While the headset shows the game, the render thread's spare time
         // goes to the eyes.
         let vr = self.vr.as_ref().is_some_and(|v| v.running());
-        let on = self.display.inbetween && !vr && !self.settings.open && self.modern.photo.is_none() && self.boot.state == RunState::Running;
+        // DLSS frame generation makes the in-between frames itself.
+        let fg_on = gpu.fg.as_ref().is_some_and(|f| f.active);
+        let on = self.display.inbetween && !fg_on && !vr && !self.settings.open && self.modern.photo.is_none() && self.boot.state == RunState::Running;
         if !on {
             gpu.held.clear();
         }
@@ -2274,6 +2315,23 @@ impl Game {
         let picture = &self.picture;
         let perf_level = self.display.perf;
         let frame_graph = self.display.frame_graph;
+        // DLSS frame generation: one present per real game picture (each
+        // present shows the generated frames too); menus, the title and
+        // photo mode go out as drawn, without generated frames.
+        let fg_picture = self.picture.as_ref().map(|p| rhi_vk::ash::vk::Handle::as_raw(p.raw_vk()));
+        let fg_plain = self.settings.open
+            || !matches!(self.ui_shown, UiShown::Nothing)
+            || self.diff_shown
+            || self.browser_shown
+            || self.title_shown.0
+            || self.coop_menu_shown
+            || self.modern.photo.is_some();
+        if gpu.fg.as_ref().is_some_and(|f| !f.wants_present(fg_picture, fg_plain)) {
+            return;
+        }
+        if let Some(f) = gpu.fg.as_mut() {
+            f.begin(fg_picture, fg_plain);
+        }
         if self.toast.as_ref().is_some_and(|(_, at)| at.elapsed() >= std::time::Duration::from_secs(3)) {
             self.toast = None;
         }
@@ -2395,8 +2453,19 @@ impl Game {
                 UiShown::Nothing => {}
             }
             dbg.draw(&gpu.rt.queue, &mut enc, &view, (gpu.config.width, gpu.config.height));
+            let fg = gpu.fg.as_ref();
+            let mark = |m| {
+                if let Some(f) = fg {
+                    f.mark(m);
+                }
+            };
+            use crate::framegen::Mark;
+            mark(Mark::SubmitStart);
             gpu.rt.queue.submit([enc.finish()]);
+            mark(Mark::SubmitEnd);
+            mark(Mark::PresentStart);
             frame.present();
+            mark(Mark::PresentEnd);
         });
         self.frames += 1;
     }
@@ -2430,7 +2499,14 @@ impl ApplicationHandler for Game {
                 if let Some(gpu) = self.gpu.as_mut() {
                     gpu.config.width = size.width.max(1);
                     gpu.config.height = size.height.max(1);
+                    // Frame generation must be off while the swapchain changes.
+                    if let Some(f) = gpu.fg.as_mut() {
+                        f.pause();
+                    }
                     gpu.surface.configure(&gpu.rt.device, &gpu.config);
+                    if let Some(f) = gpu.fg.as_mut() {
+                        f.resume((gpu.config.width, gpu.config.height));
+                    }
                     let out = Some((gpu.config.width, gpu.config.height));
                     gpu.set(move |r| r.set_output(out));
                     self.picture = None;
@@ -2700,15 +2776,17 @@ pub(crate) fn open_window_gpu(
     window: &winit::window::Window,
     mode: gpu::PresentMode,
 ) -> Result<(gpu::Device, gpu::Queue, gpu::Surface, gpu::SurfaceConfiguration), String> {
-    open_window_gpu_xr(window, mode, None)
+    open_window_gpu_xr(window, mode, None, None)
 }
 
 /// As `open_window_gpu`, on the GPU and with the Vulkan extensions an
-/// OpenXR runtime asks for (`crate::vr`).
+/// OpenXR runtime asks for (`crate::vr`), and Vulkan loaded from `loader`
+/// when given (Streamline, `crate::framegen`).
 pub(crate) fn open_window_gpu_xr(
     window: &winit::window::Window,
     mode: gpu::PresentMode,
     xr: Option<&sor_vr::XrSetup>,
+    loader: Option<std::path::PathBuf>,
 ) -> Result<(gpu::Device, gpu::Queue, gpu::Surface, gpu::SurfaceConfiguration), String> {
     let handle = window_handle(window)?;
     let mut opts = gpu::Options {
@@ -2722,6 +2800,8 @@ pub(crate) fn open_window_gpu_xr(
         extra_device_extensions: Some(sor_upscale::upscaler_device_extensions),
         extra_device_features: Some(sor_upscale::upscaler_device_features),
         upscaler_features: true,
+        // Streamline's sl.interposer.dll for frame generation.
+        loader,
         ..Default::default()
     };
     if let Some(x) = xr {
@@ -2769,6 +2849,16 @@ fn window_handle(window: &winit::window::Window) -> Result<gpu::WindowHandle, St
             Ok(gpu::WindowHandle::Wayland { display: d.display.as_ptr() as usize, surface: w.surface.as_ptr() as usize })
         }
         (other, _) => Err(format!("unsupported window system {other:?}")),
+    }
+}
+
+/// The anti-aliasing to run: frame generation needs the TAA pass's motion
+/// vectors, so it turns TAA on when anti-aliasing is off.
+fn fg_anti_aliasing(aa: sor_render::AntiAliasing, fg: bool) -> sor_render::AntiAliasing {
+    if fg && aa == sor_render::AntiAliasing::Off {
+        sor_render::AntiAliasing::Taa
+    } else {
+        aa
     }
 }
 

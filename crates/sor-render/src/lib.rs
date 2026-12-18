@@ -81,7 +81,9 @@ mod replay;
 mod pc_frame;
 mod embers;
 mod fixtures;
+mod framegen;
 mod vr;
+pub use framegen::{FgFrame, FgImage, FgSlot};
 pub use vr::{VrEye, VrFovea, VrShown, VrTargets, VrView};
 mod gpu_prof;
 pub use gpu_prof::{gpu_frame_ms, gpu_profile_text};
@@ -480,6 +482,14 @@ struct Uniforms {
     sc: [f32; 4],
 }
 
+/// A texture binding (frame generation's second present).
+fn tex_entry(binding: u32, v: &gpu::TextureView) -> gpu::BindGroupEntry<'_> {
+    gpu::BindGroupEntry {
+        binding,
+        resource: gpu::BindingResource::TextureView(v),
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable, Default)]
 struct PresentUniforms {
@@ -866,6 +876,8 @@ pub struct Renderer {
     taa: taa::Taa,
     /// VR eyes (`vr`).
     vr: vr::VrState,
+    /// Frame generation inputs (`framegen`).
+    fg: framegen::FrameGen,
 }
 
 impl Renderer {
@@ -1153,6 +1165,7 @@ impl Renderer {
             gprof: gpu_prof::GpuProf::new(&device, &queue),
             taa: taa::Taa::new(),
             vr: Default::default(),
+            fg: Default::default(),
             native: std::collections::BTreeMap::new(),
             movie_acc: HashMap::new(),
             movie: None,
@@ -3766,6 +3779,9 @@ impl Renderer {
             }
         }
         let out_format = self.present_format();
+        // Frame generation: picture-sized targets for the HUD-less picture
+        // and the HUD layer (`framegen`).
+        let fg_targets = self.fg_targets(vp, out_format);
         let ubuf = self.device.create_buffer(&gpu::BufferDescriptor {
             label: Some("present uniforms"),
             size: std::mem::size_of::<PresentUniforms>() as u64,
@@ -3909,6 +3925,103 @@ impl Renderer {
             let layers = [ui_of(main), floor_of(main), ceiling_of(main)];
             vr::hud_pass(&self.device, &self.queue, &mut self.vr.pipes, &mut enc, layers, r, &dst);
             self.vr.hud_written = true;
+        }
+        // Frame generation: the same present with the HUD hidden into a
+        // picture-sized texture, and the HUD layer on its own.
+        if let Some((hudless, ui)) = &fg_targets {
+            let mut pu2 = pu;
+            pu2.filt[2] = 1.0;
+            let (hw, hh) = (hudless.width(), hudless.height());
+            let hv = hudless.create_view(&Default::default());
+            let ubuf2 = self.device.create_buffer(&gpu::BufferDescriptor {
+                label: Some("frame gen hudless uniforms"),
+                size: std::mem::size_of::<PresentUniforms>() as u64,
+                usage: gpu::BufferUsages::UNIFORM | gpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.queue.write_buffer(&ubuf2, 0, bytemuck::bytes_of(&pu2));
+            let bind2 = self.device.create_bind_group(&gpu::BindGroupDescriptor {
+                label: Some("frame gen hudless"),
+                layout: &self.present_layout,
+                entries: &[
+                    gpu::BindGroupEntry {
+                        binding: 0,
+                        resource: ubuf2.as_entire_binding(),
+                    },
+                    tex_entry(1, view_of(0)),
+                    tex_entry(2, view_of(1)),
+                    tex_entry(3, ui_of(0)),
+                    tex_entry(4, ui_of(1)),
+                    tex_entry(5, floor_of(0)),
+                    tex_entry(6, floor_of(1)),
+                    tex_entry(7, ceiling_of(0)),
+                    tex_entry(8, ceiling_of(1)),
+                ],
+            });
+            let vp2 = [0.0, 0.0, hw as f32, hh as f32];
+            let drawn = native
+                && match native_gs::fs_hook(&mut self.scene, &self.device, &self.queue) {
+                    Some(mut h) => {
+                        post::hand_over(&mut enc, &hv, true, &bind2);
+                        let fp = sor_native_rhi::fs::FsPass {
+                            shader: sor_native_rhi::fs::FsShader::Present,
+                            entry: "fs",
+                            blend: None,
+                            format: out_format,
+                            dst: &hv,
+                            size: [hw, hh],
+                            viewport: Some(vp2),
+                            uniforms: bytemuck::bytes_of(&pu2),
+                            bindings: vec![
+                                (1, sor_native_rhi::fs::FsBinding::Texture(view_of(0))),
+                                (2, sor_native_rhi::fs::FsBinding::Texture(view_of(1))),
+                                (3, sor_native_rhi::fs::FsBinding::Texture(ui_of(0))),
+                                (4, sor_native_rhi::fs::FsBinding::Texture(ui_of(1))),
+                                (5, sor_native_rhi::fs::FsBinding::Texture(floor_of(0))),
+                                (6, sor_native_rhi::fs::FsBinding::Texture(floor_of(1))),
+                                (7, sor_native_rhi::fs::FsBinding::Texture(ceiling_of(0))),
+                                (8, sor_native_rhi::fs::FsBinding::Texture(ceiling_of(1))),
+                            ],
+                        };
+                        h(&mut enc, &fp)
+                    }
+                    None => false,
+                };
+            if !drawn && out_format == OUT_FORMAT {
+                let mut pass = enc.begin_render_pass(&gpu::RenderPassDescriptor {
+                    label: Some("frame gen hudless"),
+                    color_attachments: &[Some(gpu::RenderPassColorAttachment {
+                        view: &hv,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: gpu::Operations {
+                            load: gpu::LoadOp::Clear(gpu::Color::BLACK),
+                            store: gpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(&self.present_pipeline);
+                pass.set_viewport(vp2[0], vp2[1], vp2[2], vp2[3], 0.0, 1.0);
+                pass.set_bind_group(0, &bind2, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            let r = if main == 0 { pu.r1 } else { pu.r2 };
+            vr::hud_pass(
+                &self.device,
+                &self.queue,
+                &mut self.fg.pipes,
+                &mut enc,
+                [ui_of(main), floor_of(main), ceiling_of(main)],
+                r,
+                ui,
+            );
+        }
+        if let Some((hudless, ui)) = fg_targets {
+            self.fg_finish(&out, vp, &hudless, &ui);
         }
         self.submit_with_native(enc);
         self.ui.displayed = (0..2).filter(|&i| en[i]).map(key_of).collect();

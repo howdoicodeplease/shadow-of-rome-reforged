@@ -215,6 +215,8 @@ enum Item {
     CloudShadows,
     /// In-between frames on / off (`Display::inbetween`).
     Inbetween,
+    /// DLSS frame generation off / 2x / 3x / 4x (`Display::frame_gen`).
+    FrameGen,
     /// 3D drawn the PC way or the original way (`Display::pc_frame`).
     Renderer3d,
     /// Meshlet culling on/off (`Display::meshlets`).
@@ -388,6 +390,10 @@ fn items(tab: usize) -> Vec<Item> {
             // Foliage wind and grass, after Detailed crowd (own lines).
             if let Some(i) = v.iter().position(|x| matches!(x, DetailedCrowd)) {
                 v.insert(i + 1, Foliage);
+            }
+            // DLSS frame generation, after Sharpening (own lines).
+            if let Some(i) = v.iter().position(|x| matches!(x, Sharpening)) {
+                v.insert(i + 1, FrameGen);
             }
             if let Some(i) = v.iter().position(|x| matches!(x, HdrBrightness)) {
                 v.splice(i + 1..i + 1, [Header("Camera"), MotionBlur3d, LensGlare, Chromatic, Vignette]);
@@ -993,6 +999,13 @@ impl SettingsMenu {
                 let v = d.sharpening as i32 + 5 * step;
                 d.sharpening = v.clamp(0, 100) as u8;
                 fx.rt = true;
+            }
+            Item::FrameGen => {
+                use sor_framegen::Mode as M;
+                // Vulkan offers up to 4x (5x, 6x and dynamic need D3D12).
+                const STEPS: [M; 4] = [M::Off, M::Times(2), M::Times(3), M::Times(4)];
+                let i = STEPS.iter().position(|&m| m == d.frame_gen).unwrap_or(0);
+                d.frame_gen = STEPS[cycle(i, STEPS.len())];
             }
             Item::Upscaling => {
                 use sor_render::UpscaleQuality as Q;
@@ -2702,6 +2715,7 @@ fn save(item: Item, ctx: &mut Ctx) {
         | Item::RayReconstruction
         | Item::AntiAliasing
         | Item::Upscaling
+        | Item::FrameGen
         | Item::Sharpening
         | Item::Parallax
         | Item::Materials
@@ -2824,6 +2838,7 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::RayReconstruction => "Ray Reconstruction".into(),
         Item::AntiAliasing => "Anti-aliasing".into(),
         Item::Upscaling => "Upscaling".into(),
+        Item::FrameGen => "Frame generation".into(),
         Item::Sharpening => "Sharpening".into(),
         Item::Parallax => "Parallax surfaces".into(),
         Item::Materials => "Material shading".into(),
@@ -3021,6 +3036,14 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
             sor_render::AntiAliasing::Fsr1 => "FSR 1 (built-in)",
         }
         .into(),
+        Item::FrameGen => {
+            let m = d.frame_gen;
+            match m {
+                sor_framegen::Mode::Off => "Off".into(),
+                _ if !sor_framegen::BUILT => format!("{} (not in this build)", m.name()),
+                _ => format!("DLSS {} (next start)", m.name()),
+            }
+        }
         Item::Upscaling => {
             use sor_render::{AntiAliasing as Aa, UpscaleQuality as Q};
             let q = match d.upscaling {
@@ -3202,6 +3225,7 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::FpsCap => "Most frames shown a second (0 = no cap). The game itself always runs at 60; frames in between are drawn from the newest camera. With G-Sync/FreeSync, set it a few fps under the screen's refresh rate.".into(),
         Item::AntiAliasing => "Smooths jagged edges and shimmer on characters and levels by blending each frame with the last ones (the HUD and text stay sharp). TAA works on any GPU at your screen's resolution. DLSS (NVIDIA AI; needs an RTX GPU and a build with DLSS), AMD FSR (FSR 4 on Radeon GPUs that have it, FSR 3.1 on any other GPU including Steam Deck), Intel XeSS (best on Intel Arc, also runs on other GPUs) and the built-in FSR 1 (any GPU) can also draw the 3D at a lower resolution and upscale it: see Upscaling. Off shows the original picture.".into(),
         Item::Sharpening => "Gives back fine detail after anti-aliasing (TAA, DLSS or FSR), which blends frames and softens the picture a little. 0% is off; around 50% suits most screens; higher looks crisper but can add halos on edges. The HUD and text are never sharpened.".into(),
+        Item::FrameGen => "NVIDIA DLSS frame generation: the GPU adds 1 to 3 made-up frames after each real one, for a much higher frame rate on RTX 40 and 50 cards. Turns TAA on (it needs motion vectors) and VSync off, and replaces In-between frames while on. Needs the Streamline SDK files (Build.bat copies them) and takes effect at the next start.".into(),
         Item::Upscaling => "With DLSS or FSR: the resolution the 3D is drawn at before it is upscaled to your screen. Lower is faster; Native draws at full resolution (DLSS: DLAA, the sharpest). Menus always use your screen's resolution.".into(),
         Item::BloodPools => "How many pools of blood stay on floors and walls before the oldest fades. The PS2 game keeps 64. Only the picture changes, but fades come later, so later random rolls differ from the original. Original keeps the game exactly as it was.".into(),
         Item::DrawDistance => "Keeps characters and objects in full detail further away, and draws models and level parts that the game would drop in the distance. 2x doubles every distance. Only the picture changes: the game, its AI and saves run exactly as before. Original uses the PS2's distances; the Original effects preset sets it back.".into(),

@@ -1,0 +1,21 @@
+[package]
+name = "sor-framegen"
+description = "NVIDIA DLSS frame generation (Streamline DLSS-G) for the native renderer, through FFI behind the `dlssg` feature. The default build has none and uses no unsafe code."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# Not `[lints] workspace = true`: with the `dlssg` feature this crate calls
+# NVIDIA's Streamline (C ABI, loaded at run time from sl.interposer.dll), which
+# needs `unsafe`. Every unsafe block says why it is sound. Without features
+# it has none.
+
+[target.'cfg(windows)'.dependencies]
+libloading = { version = "0.8", optional = true }
+
+[features]
+# Streamline DLSS-G. Nothing is linked at build time: sl.interposer.dll and
+# the sl.*.dll plugins (Streamline SDK 2.14.x, bin\x64) are loaded at run
+# time from the exe's folder, so building needs no SDK.
+dlssg = ["dep:libloading"]

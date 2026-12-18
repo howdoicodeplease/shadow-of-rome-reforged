@@ -31,6 +31,15 @@ if defined FEAT set "DLSS_SDK=%~dp0dlss-sdk"
 if defined FEAT echo DLSS SDK found: building with DLSS.
 if defined FEAT copy /y "%~dp0dlss-sdk\lib\Windows_x86_64\rel\nvngx_dlss.dll" "%~dp0nvngx_dlss.dll" >nul
 if defined FEAT if exist "%~dp0dlss-sdk\lib\Windows_x86_64\rel\nvngx_dlssd.dll" copy /y "%~dp0dlss-sdk\lib\Windows_x86_64\rel\nvngx_dlssd.dll" "%~dp0nvngx_dlssd.dll" >nul
+rem DLSS frame generation: with NVIDIA's Streamline SDK unzipped into
+rem streamline-sdk\ (bin\x64\sl.interposer.dll, from
+rem github.com/NVIDIA-RTX/Streamline/releases) the game is built with frame
+rem generation (F1 > Display > Frame generation) and Streamline's DLLs are
+rem copied next to the exes. Nothing is linked: they load at run time.
+set "SLBIN=%~dp0streamline-sdk\bin\x64"
+if exist "%SLBIN%\sl.interposer.dll" set "FEAT=%FEAT% --features dlssg"
+if exist "%SLBIN%\sl.interposer.dll" echo Streamline SDK found: building with DLSS frame generation.
+if exist "%SLBIN%\sl.interposer.dll" for %%D in (sl.interposer.dll sl.common.dll sl.dlss_g.dll sl.reflex.dll sl.pcl.dll nvngx_dlssg.dll) do if exist "%SLBIN%\%%D" copy /y "%SLBIN%\%%D" "%~dp0%%D" >nul
 
 if /i "%WHAT%"=="debug" goto debug
 echo Building the game (first build can take several minutes)...
