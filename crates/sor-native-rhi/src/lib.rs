@@ -371,6 +371,9 @@ pub struct StageMeshData {
     pub tris: Vec<u8>,
     /// Per group: first triangle and triangle count.
     pub ranges: Vec<(u32, u32)>,
+    /// Meshlet bounds: per [`MESHLET_TRIS`] triangle slots, a bounding
+    /// sphere (centre, radius; radius -1 for a cluster of padding only).
+    pub clusters: Vec<u8>,
 }
 
 pub fn model_mesh_data(mesh: &ModelMesh) -> ModelMeshData {
@@ -425,7 +428,48 @@ pub fn stage_mesh_data(mesh: &StageMesh) -> StageMeshData {
         ranges.push((tris.len() as u32, g.len() as u32));
         tris.extend_from_slice(g);
     }
-    StageMeshData { verts: nonempty(bytemuck::cast_slice(&verts), 32), tris: nonempty(bytemuck::cast_slice(&tris), 32), ranges }
+    let clusters = meshlet_spheres(&mesh.vertices.iter().map(|v| v.pos).collect::<Vec<_>>(), &tris);
+    StageMeshData {
+        verts: nonempty(bytemuck::cast_slice(&verts), 32),
+        tris: nonempty(bytemuck::cast_slice(&tris), 32),
+        ranges,
+        clusters: nonempty(bytemuck::cast_slice(&clusters), 16),
+    }
+}
+
+/// Triangles per meshlet cluster (`shaders/meshlet_cull.wgsl`).
+pub const MESHLET_TRIS: u32 = sor_native::items::MESHLET_TRIS;
+
+/// The meshlet culling compute shader.
+pub const MESHLET_CULL_WGSL: &str = include_str!("../shaders/meshlet_cull.wgsl");
+
+/// A bounding sphere per [`MESHLET_TRIS`] entries of a strip triangle list
+/// (each entry: the index of the triangle's last vertex; padding entries
+/// below 2 are skipped). Centre: the middle of the box; radius: the
+/// farthest vertex from it.
+pub fn meshlet_spheres(pos: &[[f32; 3]], tris: &[u32]) -> Vec<[f32; 4]> {
+    tris.chunks(MESHLET_TRIS as usize)
+        .map(|c| {
+            let corners = || c.iter().filter(|&&i| i >= 2 && (i as usize) < pos.len()).flat_map(|&i| (i - 2..=i).map(|j| pos[j as usize]));
+            let mut lo = [f32::MAX; 3];
+            let mut hi = [f32::MIN; 3];
+            let mut any = false;
+            for p in corners() {
+                any = true;
+                for k in 0..3 {
+                    lo[k] = lo[k].min(p[k]);
+                    hi[k] = hi[k].max(p[k]);
+                }
+            }
+            if !any {
+                return [0.0, 0.0, 0.0, -1.0];
+            }
+            let m = [0, 1, 2].map(|k| (lo[k] + hi[k]) * 0.5);
+            let r = corners().map(|p| ((p[0] - m[0]).powi(2) + (p[1] - m[1]).powi(2) + (p[2] - m[2]).powi(2)).sqrt()).fold(0.0f32, f32::max);
+            // A little more, for rounding in the shader's test.
+            [m[0], m[1], m[2], r * 1.001 + 1e-3]
+        })
+        .collect()
 }
 
 /// Storage bindings may not be empty.
@@ -840,5 +884,31 @@ mod tests {
         let tris: &[u32] = bytemuck::cast_slice(&d.tris);
         assert_eq!(&tris[..3], &[2, 3, 4]);
         assert_eq!(&tris[4..11], &[5, 6, 7, 8, 9, 10, 11]);
+    }
+}
+
+#[cfg(test)]
+mod meshlet_tests {
+    use super::*;
+
+    #[test]
+    fn spheres_hold_every_corner_and_skip_padding() {
+        let pos: Vec<[f32; 3]> = (0..200).map(|i| [i as f32, (i * 7 % 13) as f32, -(i as f32) * 0.5]).collect();
+        let mut tris: Vec<u32> = (2..150).collect();
+        tris.extend([0, 0, 0, 0]);
+        let sp = meshlet_spheres(&pos, &tris);
+        assert_eq!(sp.len(), tris.len().div_ceil(MESHLET_TRIS as usize));
+        for (ci, c) in tris.chunks(MESHLET_TRIS as usize).enumerate() {
+            let s = sp[ci];
+            for &i in c.iter().filter(|&&i| i >= 2) {
+                for j in i - 2..=i {
+                    let p = pos[j as usize];
+                    let d = ((p[0] - s[0]).powi(2) + (p[1] - s[1]).powi(2) + (p[2] - s[2]).powi(2)).sqrt();
+                    assert!(d <= s[3], "cluster {ci} vertex {j}");
+                }
+            }
+        }
+        // A cluster of padding only draws nothing.
+        assert_eq!(meshlet_spheres(&pos, &[0, 0, 1])[0][3], -1.0);
     }
 }

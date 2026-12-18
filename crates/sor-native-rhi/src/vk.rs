@@ -129,6 +129,8 @@ struct Garbage {
 }
 
 struct Slot {
+    /// Meshlet culling's indirect draws (`cull`), grown as needed.
+    cull_buf: Option<Buffer>,
     arena: Arena,
     pools: Vec<DescriptorPool>,
     pool_at: usize,
@@ -156,7 +158,37 @@ struct Mesh {
     tris: Buffer,
     /// Model meshes: the continuous strip (clipping programs).
     tris_cont: Option<Buffer>,
+    /// Level meshes: meshlet bounding spheres (`meshlet_cull.wgsl`).
+    clusters: Option<Buffer>,
 }
+
+/// One stage draw's meshlet culling: its parameters, the mesh's spheres,
+/// and where its indirect draws go.
+struct CullJob {
+    params: (vk::Buffer, u64),
+    spheres: (vk::Buffer, u64),
+    clusters: u32,
+    set: vk::DescriptorSet,
+}
+
+/// `meshlet_cull.wgsl`'s `Cull`.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct CullParams {
+    ws: [[f32; 4]; 4],
+    rect: [f32; 4],
+    range: [u32; 4],
+}
+
+/// `SOR_MESHLET_CULL_ALL=1` (tests): every culled cluster is dropped, to
+/// see which level draws go through meshlet culling.
+fn cull_test_all() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("SOR_MESHLET_CULL_ALL").is_ok_and(|v| v == "1"))
+}
+
+/// Stage draws with fewer triangles than this are drawn whole.
+const CULL_MIN_TRIS: u32 = 2 * crate::MESHLET_TRIS;
 
 /// The Vulkan native scene renderer.
 pub struct VkNative {
@@ -194,6 +226,10 @@ pub struct VkNative {
     /// vertices).
     gs_data: Option<(u64, usize, vk::DescriptorSet, (vk::Buffer, u64), (vk::Buffer, u64))>,
     pub prep: Prep,
+    /// Meshlet culling: set layout and compute pipeline (made on first use),
+    /// and this encode's jobs.
+    cull: Option<(SetLayout, Pipeline)>,
+    cull_jobs: Vec<CullJob>,
     /// Last: everything above is freed while wgpu's device lives (when the
     /// renderer was opened on a shared wgpu device).
     device: Option<gpu::Device>,
@@ -293,6 +329,7 @@ impl VkNative {
         )?;
         let slots = (0..SLOTS)
             .map(|_| Slot {
+                cull_buf: None,
                 arena: Arena { chunks: Vec::new(), at: (0, 0), big: Vec::new() },
                 pools: Vec::new(),
                 pool_at: 0,
@@ -328,6 +365,8 @@ impl VkNative {
             fs: None,
             gs_data: None,
             prep: Prep::default(),
+            cull: None,
+            cull_jobs: Vec::new(),
         };
         let src = vec![staging(&me.ctx, &[0x80, 0x80, 0x80, 0x80])];
         me.uploads.push(Upload::Image { src, dst: me.dummy.raw, levels: vec![(1, 1)] });
@@ -354,6 +393,7 @@ impl VkNative {
             verts: self.device_buffer(&d.verts, "native mesh vertices"),
             tris: self.device_buffer(&d.tris, "native mesh triangles"),
             tris_cont: Some(self.device_buffer(&d.tris_cont, "native mesh triangles (continuous)")),
+            clusters: None,
         };
         if let Some(old) = self.meshes.insert(key, m) {
             self.retire(old);
@@ -367,6 +407,7 @@ impl VkNative {
             verts: self.device_buffer(&d.verts, "native stage vertices"),
             tris: self.device_buffer(&d.tris, "native stage triangles"),
             tris_cont: None,
+            clusters: Some(self.device_buffer(&d.clusters, "native stage meshlets")),
         };
         if let Some(old) = self.stage_meshes.insert(key, m) {
             self.retire(old);
@@ -519,6 +560,7 @@ impl VkNative {
             Kind3::Shadow => &self.shadow.as_ref().expect("shadows made before their sets").set,
             Kind3::ShadowMultiply => &self.shadow.as_ref().expect("shadows made before their sets").set_multiply,
             Kind3::Fs(sh, ref sig) => &self.fs.as_ref().expect("fs made before its sets").layouts[&(sh, sig.clone())],
+            Kind3::Cull => &self.cull.as_ref().expect("cull made before its sets").0,
         };
         let slot = &mut self.slots[self.cur];
         if slot.pools.is_empty() || slot.sets_in_pool >= SETS_PER_POOL {
@@ -623,8 +665,10 @@ impl VkNative {
             }
         }
         if draws.is_empty() && self.uploads.is_empty() {
+            self.cull_jobs.clear();
             return None;
         }
+        self.cull_sets(&mut w);
         self.write_sets(&ctx, &w);
         self.record(target, color_view, depth_view, draws)
     }
@@ -697,21 +741,108 @@ impl VkNative {
                     buf_infos.push((set0, 2, vk::DescriptorType::STORAGE_BUFFER, info((tris, 0), tsize)));
                     buf_infos.push((set0, 3, vk::DescriptorType::STORAGE_BUFFER, info(j, jb.len() as u64)));
                     buf_infos.push((set0, 4, vk::DescriptorType::STORAGE_BUFFER, info(pj, pb.len() as u64)));
-                    draws.push(Draw { pipe: DrawPipe::Scene(pipe), sets: [set0, set1], mat, first: 0, count: *vertices, vb: None, fix: 1.0, shadow: None });
+                    draws.push(Draw { pipe: DrawPipe::Scene(pipe), sets: [set0, set1], mat, first: 0, count: *vertices, vb: None, fix: 1.0, shadow: None, indirect: None });
                 }
                 Rec::Stage { params, mesh, first, count, per, .. } => {
                     let Some(m) = self.stage_meshes.get(mesh) else { continue };
                     let (verts, tris) = (m.verts.raw, m.tris.raw);
                     let (vsize, tsize) = (m.verts.size, m.tris.size);
+                    let spheres = m.clusters.as_ref().map(|c| (c.raw, c.size));
                     let set0 = self.alloc_set(Kind3::Stage);
                     let u = self.slots[self.cur].arena.alloc(ctx, bytemuck::bytes_of(params));
                     let info = |b: (vk::Buffer, u64), size: u64| vk::DescriptorBufferInfo { buffer: b.0, offset: b.1, range: size };
                     buf_infos.push((set0, 0, vk::DescriptorType::UNIFORM_BUFFER, info(u, std::mem::size_of_val(params) as u64)));
                     buf_infos.push((set0, 1, vk::DescriptorType::STORAGE_BUFFER, info((verts, 0), vsize)));
                     buf_infos.push((set0, 2, vk::DescriptorType::STORAGE_BUFFER, info((tris, 0), tsize)));
-                    draws.push(Draw { pipe: DrawPipe::Scene(pipe), sets: [set0, set1], mat, first: first * per, count: count * per, vb: None, fix: 1.0, shadow: None });
+                    let mut indirect = None;
+                    if let Some(sp) = spheres.filter(|_| *count >= CULL_MIN_TRIS && sor_native::items::meshlets() && self.ctx.multi_draw_indirect) {
+                        if self.cull_ready() {
+                            let mt = crate::MESHLET_TRIS;
+                            let clusters = (first + count).div_ceil(mt) - first / mt;
+                            let first_cmd = self.cull_jobs.iter().map(|j| j.clusters).sum::<u32>();
+                            let o = params.offset_size;
+                            // A pixel of margin for TAA jitter and rounding.
+                            let cp = CullParams {
+                                ws: params.ws,
+                                rect: if cull_test_all() { [1.0, 1.0, 0.0, 0.0] } else { [o[0] - 2.0, o[1] - 2.0, o[0] + o[2] + 2.0, o[1] + o[3] + 2.0] },
+                                range: [*first, *count, *per, first_cmd],
+                            };
+                            let pu = self.slots[self.cur].arena.alloc(ctx, bytemuck::bytes_of(&cp));
+                            let set = self.alloc_set(Kind3::Cull);
+                            self.cull_jobs.push(CullJob { params: pu, spheres: (sp.0, sp.1), clusters, set });
+                            indirect = Some((first_cmd, clusters));
+                        }
+                    }
+                    draws.push(Draw { pipe: DrawPipe::Scene(pipe), sets: [set0, set1], mat, first: first * per, count: count * per, vb: None, fix: 1.0, shadow: None, indirect });
                 }
             }
+        }
+    }
+
+    /// Makes the meshlet culling pipeline on first use; false when it
+    /// cannot be made (levels are then drawn whole).
+    fn cull_ready(&mut self) -> bool {
+        if self.cull.is_none() {
+            let comp = |binding, kind| Binding { binding, kind, count: 1, stages: vk::ShaderStageFlags::COMPUTE };
+            let made = (|| -> rhi_vk::Result<(SetLayout, Pipeline)> {
+                let set = SetLayout::new(
+                    &self.ctx,
+                    &[
+                        comp(0, vk::DescriptorType::UNIFORM_BUFFER),
+                        comp(1, vk::DescriptorType::STORAGE_BUFFER),
+                        comp(2, vk::DescriptorType::STORAGE_BUFFER),
+                    ],
+                )?;
+                let sh = Shader::from_wgsl(&self.ctx, crate::MESHLET_CULL_WGSL, Stage::Compute, "cull")?;
+                let pipe = Pipeline::compute(&self.ctx, &sh, &[&set], 0)?;
+                Ok((set, pipe))
+            })();
+            match made {
+                Ok(c) => self.cull = Some(c),
+                Err(e) => {
+                    eprintln!("native vk: meshlet culling off: {e}");
+                    self.ctx_cull_failed();
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn ctx_cull_failed(&mut self) {
+        sor_native::items::MESHLETS.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The slot's cull buffer, big enough for this encode's jobs, and their
+    /// descriptor writes.
+    fn cull_sets(&mut self, w: &mut Writes) {
+        let n: u32 = self.cull_jobs.iter().map(|j| j.clusters).sum();
+        if n == 0 {
+            return;
+        }
+        let need = u64::from(n) * 16;
+        let ctx = self.ctx.clone();
+        let slot = &mut self.slots[self.cur];
+        if slot.cull_buf.as_ref().is_none_or(|b| b.size < need) {
+            let b = Buffer::new(
+                &ctx,
+                need.next_power_of_two().max(64 * 1024),
+                vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER,
+                MemoryLocation::GpuOnly,
+                "native meshlet draws",
+            )
+            .expect("native: device memory");
+            if let Some(old) = slot.cull_buf.replace(b) {
+                slot.garbage.buffers.push(old);
+            }
+        }
+        let cb = slot.cull_buf.as_ref().expect("made above");
+        let (cbuf, csize) = (cb.raw, cb.size);
+        for j in &self.cull_jobs {
+            let info = |b: vk::Buffer, off: u64, range: u64| vk::DescriptorBufferInfo { buffer: b, offset: off, range };
+            w.bufs.push((j.set, 0, vk::DescriptorType::UNIFORM_BUFFER, info(j.params.0, j.params.1, std::mem::size_of::<CullParams>() as u64)));
+            w.bufs.push((j.set, 1, vk::DescriptorType::STORAGE_BUFFER, info(j.spheres.0, 0, j.spheres.1)));
+            w.bufs.push((j.set, 2, vk::DescriptorType::STORAGE_BUFFER, info(cbuf, 0, csize)));
         }
     }
 
@@ -769,6 +900,9 @@ impl VkNative {
 
         let uploads = std::mem::take(&mut self.uploads);
         let uploads_ref = &uploads;
+        let jobs = std::mem::take(&mut self.cull_jobs);
+        let cull_pipe = self.cull.as_ref().map(|c| &c.1);
+        let cull_buf = self.slots[self.cur].cull_buf.as_ref().map(|b| b.raw);
         let pipes = &self.pipes;
         let fx_pipes = self.fx.as_ref().map(|f| &f.pipes);
         let (w, h) = (target.t.size[0], target.t.size[1]);
@@ -787,6 +921,15 @@ impl VkNative {
             unsafe {
                 record_uploads(d, cb, uploads_ref);
                 full_barrier(d, cb);
+                // Meshlet culling: every culled draw's indirect commands.
+                if let (Some(p), false) = (cull_pipe, jobs.is_empty()) {
+                    p.bind(cb);
+                    for j in &jobs {
+                        d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, p.layout, 0, &[j.set], &[]);
+                        d.cmd_dispatch(cb, j.clusters.div_ceil(64), 1, 1);
+                    }
+                    full_barrier(d, cb);
+                }
                 let color = [vk::RenderingAttachmentInfo::default()
                     .image_view(color_view)
                     .image_layout(vk::ImageLayout::GENERAL)
@@ -833,7 +976,10 @@ impl VkNative {
                         d.cmd_bind_vertex_buffers(cb, 0, &[buf], &[off]);
                         d.cmd_set_blend_constants(cb, &[dr.fix; 4]);
                     }
-                    d.cmd_draw(cb, dr.count, 1, dr.first, 0);
+                    match (dr.indirect, cull_buf) {
+                        (Some((first, n)), Some(buf)) if cull_pipe.is_some() => d.cmd_draw_indirect(cb, buf, u64::from(first) * 16, n, 16),
+                        _ => d.cmd_draw(cb, dr.count, 1, dr.first, 0),
+                    }
                 }
                 d.cmd_end_rendering(cb);
                 full_barrier(d, cb);
@@ -873,6 +1019,7 @@ enum Kind3 {
     Shadow,
     ShadowMultiply,
     Fs(crate::fs::FsShader, Vec<(u32, bool)>),
+    Cull,
 }
 
 /// Which pipeline a draw uses.
@@ -896,6 +1043,9 @@ struct Draw {
     vb: Option<(vk::Buffer, u64)>,
     fix: f32,
     shadow: Option<Box<shadow::ShadowDraw>>,
+    /// Meshlet culled: (first indirect command, commands) in the slot's
+    /// cull buffer, in place of `first`/`count`.
+    indirect: Option<(u32, u32)>,
 }
 
 /// Descriptor writes collected while making draws.

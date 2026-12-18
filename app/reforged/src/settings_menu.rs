@@ -211,6 +211,8 @@ enum Item {
     Inbetween,
     /// 3D drawn the PC way or the original way (`Display::pc_frame`).
     Renderer3d,
+    /// Meshlet culling on/off (`Display::meshlets`).
+    Meshlets,
     Sensitivity,
     InvertY,
     OrbitCamera,
@@ -330,7 +332,7 @@ fn items(tab: usize) -> Vec<Item> {
     use Item::*;
     match tab {
         0 => {
-            let mut v = vec![Header("Screen"), Mode, Resolution, Aspect, HudArea, Shape2d, Fov, Cutscenes, Menus, TitleScreen, Text, HudRenderer, TextureSource, Fps, FpsGraph, FpsCap, VSync, Inbetween, Renderer3d, Header("Ray tracing"), RayTracing, RayTracingStyle, PathTracing, RayReconstruction, Parallax, Materials, EyeGloss, Sweat, HdModels, Header("Anti-aliasing"), AntiAliasing, Upscaling, Sharpening, Header("Light and colour"), ToneMapping, AutoExposure, Fog, VolumetricLight, CloudShadows, Hdr, HdrBrightness, Header("World"), DrawDistance, Shadows, ShadowOverlap, Bodies, BloodPools, Footprints, Dust, WetSurfaces];
+            let mut v = vec![Header("Screen"), Mode, Resolution, Aspect, HudArea, Shape2d, Fov, Cutscenes, Menus, TitleScreen, Text, HudRenderer, TextureSource, Fps, FpsGraph, FpsCap, VSync, Inbetween, Renderer3d, Meshlets, Header("Ray tracing"), RayTracing, RayTracingStyle, PathTracing, RayReconstruction, Parallax, Materials, EyeGloss, Sweat, HdModels, Header("Anti-aliasing"), AntiAliasing, Upscaling, Sharpening, Header("Light and colour"), ToneMapping, AutoExposure, Fog, VolumetricLight, CloudShadows, Hdr, HdrBrightness, Header("World"), DrawDistance, Shadows, ShadowOverlap, Bodies, BloodPools, Footprints, Dust, WetSurfaces];
             // Upscaled texture set, first in World (its own line, so other rows' edits merge).
             if let Some(i) = v.iter().position(|x| matches!(x, DrawDistance)) {
                 v.insert(i, Textures);
@@ -1013,6 +1015,10 @@ impl SettingsMenu {
             Item::TravelHub => d.travel_anywhere = !d.travel_anywhere,
             Item::ShadowOverlap => {
                 d.shadow_merge = !d.shadow_merge;
+                d.apply_world();
+            }
+            Item::Meshlets => {
+                d.meshlets = !d.meshlets;
                 d.apply_world();
             }
             Item::Bodies => {
@@ -2637,6 +2643,7 @@ fn save(item: Item, ctx: &mut Ctx) {
         | Item::VSync
         | Item::Inbetween
         | Item::Renderer3d
+        | Item::Meshlets
         | Item::RayTracing
         | Item::RayTracingStyle
         | Item::DynamicLights
@@ -2753,6 +2760,7 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::VSync => "VSync".into(),
         Item::Inbetween => "In-between frames".into(),
         Item::Renderer3d => "3D renderer".into(),
+        Item::Meshlets => "Meshlets".into(),
         Item::RayTracing => "Ray tracing".into(),
         Item::RayTracingStyle => "Ray tracing style".into(),
         Item::DynamicLights => "Dynamic lights".into(),
@@ -2919,6 +2927,7 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         Item::VSync => d.vsync.label().into(),
         Item::Inbetween => on_off(d.inbetween),
         Item::Renderer3d => if d.pc_frame { "PC" } else { "Original" }.into(),
+        Item::Meshlets => if d.meshlets { "On" } else { "Off" }.into(),
         Item::RayTracing => ["Off", "Shadows", "Medium", "High", "Ultra"][d.ray_tracing.min(4) as usize].into(),
         Item::RayTracingStyle => if d.rt_full { "Full" } else { "Faithful" }.into(),
         Item::DynamicLights => ["Off", "On", "Strong"][d.dyn_lights.min(2) as usize].into(),
@@ -3149,6 +3158,7 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::FireEmbers => "Glowing embers rise from campfires, torches and braziers, drift and cool from orange to red. Works with or without ray tracing. Off shows the game's fires as they were; the Original effects preset turns it off.".into(),
         Item::RayTracingStyle => "Faithful keeps the game's own lighting look: only characters cast shadows and nothing gets darker than the original. Full lets levels and props cast shadows too, removes that floor and doubles the bounce light: more real, less like the original, and it can get dark indoors. Only matters with Ray tracing on.".into(),
         Item::RayTracing => "Ray-traced lighting on characters and levels, drawn over the game's own light. Shadows: characters cast real shadows. Medium adds ambient occlusion. High adds bounce light, reflections and PBR highlights. Ultra traces at full resolution. Needs a GPU with ray tracing; the game itself is unchanged.".into(),
+        Item::Meshlets => "On splits big level pieces into small clusters of 64 triangles and lets the GPU skip the ones that are off screen, so less is drawn. Off draws every piece whole. The picture is the same either way. Vulkan only; Direct3D 12 always draws whole pieces.".into(),
         Item::Renderer3d => "PC draws each game frame's 3D into a picture of its own, the size of your screen, so in-between frames only redraw the 3D (much cheaper, so more of them fit). Original draws into the PS2's frame buffers as before. Both look the same; scenes the PC way cannot draw yet fall back to Original by themselves.".into(),
         Item::Inbetween => "Adds frames between the game's 60 a second, on top of the game's own: characters, level and camera are moved to the moment shown, the HUD stays as the game drew it. The frame rate goes above 60 as far as your GPU allows (Frame rate cap limits it). The game itself always runs at 60, exactly as before.".into(),
         Item::VSync => "Off shows each frame at once (lowest delay, may tear). On waits for the screen. Fast never tears and never waits: the newest frame is shown at each refresh.".into(),

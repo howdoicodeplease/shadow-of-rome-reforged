@@ -160,6 +160,7 @@ impl VkNative {
                 vb: Some(vbs[r.verts]),
                 fix: r.fix,
                 shadow: None,
+                indirect: None,
             });
         }
     }

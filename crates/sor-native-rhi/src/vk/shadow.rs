@@ -281,6 +281,7 @@ impl VkNative {
             vb: None,
             fix: 1.0,
             shadow: Some(Box::new(ShadowDraw { recv_set, factor_set, multiply_set, casters })),
+            indirect: None,
         });
     }
 

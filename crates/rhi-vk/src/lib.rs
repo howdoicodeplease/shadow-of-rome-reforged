@@ -151,6 +151,9 @@ pub struct Context {
     pub buffer_device_address: bool,
     /// `robustImageAccess` is on (out-of-range image loads read zero).
     pub robust_image_access: bool,
+    /// `multiDrawIndirect` is on (many draws from one indirect buffer;
+    /// meshlet culling needs it).
+    pub multi_draw_indirect: bool,
 }
 
 const VALIDATION: &CStr = c"VK_LAYER_KHRONOS_validation";
@@ -315,6 +318,7 @@ impl Context {
         unsafe { instance.get_physical_device_features2(physical, &mut have) };
         let robust_buffer = have.features.robust_buffer_access == vk::TRUE;
         let dual_src = have.features.dual_src_blend == vk::TRUE;
+        let multi_draw = have.features.multi_draw_indirect == vk::TRUE;
         let robust_image = have13.robust_image_access == vk::TRUE;
         let mut v13 = vk::PhysicalDeviceVulkan13Features::default()
             .dynamic_rendering(true)
@@ -335,7 +339,8 @@ impl Context {
             .independent_blend(true)
             .fill_mode_non_solid(true)
             .robust_buffer_access(robust_buffer)
-            .dual_src_blend(dual_src);
+            .dual_src_blend(dual_src)
+            .multi_draw_indirect(multi_draw);
         let mut f2 = vk::PhysicalDeviceFeatures2::default().features(base).push_next(&mut v12).push_next(&mut v13);
         if ray_query {
             f2 = f2.push_next(&mut as_feat).push_next(&mut rq_feat);
@@ -393,6 +398,7 @@ impl Context {
             owns_device: true,
             buffer_device_address: true,
             robust_image_access: robust_image,
+            multi_draw_indirect: multi_draw,
         })
     }
 

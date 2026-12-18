@@ -714,3 +714,22 @@ impl Item {
         }
     }
 }
+
+/// Meshlet culling of level geometry (display.ini `meshlets`, F1 >
+/// Display > "Meshlets"): level meshes are cut into clusters of
+/// [`MESHLET_TRIS`] triangles, and a compute pass drops the clusters
+/// wholly off the picture before drawing (one indirect draw per cluster,
+/// in order, so the picture is the same). Vulkan with `multiDrawIndirect`
+/// only; elsewhere, or off, levels draw as before.
+pub static MESHLETS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Triangles per meshlet cluster.
+pub const MESHLET_TRIS: u32 = 64;
+
+/// [`MESHLETS`], or `SOR_MESHLETS` (0/1) when set (tests).
+pub fn meshlets() -> bool {
+    use std::sync::OnceLock;
+    static ENV: OnceLock<Option<bool>> = OnceLock::new();
+    let env = *ENV.get_or_init(|| std::env::var("SOR_MESHLETS").ok().map(|v| v.trim() != "0"));
+    env.unwrap_or_else(|| MESHLETS.load(std::sync::atomic::Ordering::Relaxed))
+}

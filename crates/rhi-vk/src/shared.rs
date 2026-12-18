@@ -144,6 +144,7 @@ pub fn open_shared(adapter: &wgpu::Adapter, desc: &wgpu::DeviceDescriptor, extra
         owns_device: false,
         buffer_device_address: bda,
         robust_image_access: false,
+        multi_draw_indirect: false,
     };
     Ok(Shared {
         ctx: Arc::new(ctx),
