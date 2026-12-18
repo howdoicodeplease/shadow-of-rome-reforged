@@ -520,6 +520,16 @@ fn run_inner(scene: &Scene, d: Box<dyn Disc + Send>, disc: &DiscArgs, out: &Path
                     sor_render::access::set_hide_hud(false);
                 }
             }
+            // SOR_VR_EYES=yaw,pitch,ipd_m,units_per_metre[,fov_deg|game[,follow]]:
+            // a VR frame's two eyes on each shot frame (fNNNNN-vr-L/R.png)
+            // and the same frame flat without HUD (fNNNNN-vr-flat.png).
+            // fov "game": the game's own field of view (with yaw, pitch and
+            // ipd 0 the eyes must equal the flat picture).
+            if shot {
+                if let Ok(v) = std::env::var("SOR_VR_EYES") {
+                    vr_shot(&mut r, &v, f, out)?;
+                }
+            }
             if timing.is_some() && rn >= 60 {
                 eprintln!("SCENE-REPLAY frame {f}: {:.2} ms per replay over {rn}", rsum / f64::from(rn));
                 rsum = 0.0;
@@ -683,4 +693,56 @@ fn cmd_log(path: &std::path::Path, frame: u64, cmds: &[sor_gs::Command], mem: &s
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         let _ = f.write_all(out.as_bytes());
     }
+}
+
+/// One VR shot (see `SOR_VR_EYES` above).
+fn vr_shot(r: &mut sor_render::Renderer, spec: &str, f: u64, out: &Path) -> Result<(), String> {
+    use sor_render::{VrEye, VrView};
+    let parts: Vec<&str> = spec.split(',').map(|x| x.trim()).collect();
+    let num = |i: usize, d: f32| parts.get(i).and_then(|x| x.parse::<f32>().ok()).unwrap_or(d);
+    let (yaw, pitch, ipd, upm) = (num(0, 0.0).to_radians(), num(1, 0.0).to_radians(), num(2, 0.064), num(3, 100.0));
+    let fov_arg = parts.get(4).copied().unwrap_or("50");
+    // 6th field "follow": keep the game camera's pitch (VrView::follow_pitch).
+    let follow = parts.get(5).is_some_and(|x| *x == "follow");
+    // First pass with the game's field of view, to learn it.
+    let probe = VrView { eyes: [VrEye::default(); 2], units_per_metre: upm, follow_pitch: false };
+    let _ = r.vr_eyes_for_test(&probe, 1.0);
+    let game = r.vr_game_fov();
+    eprintln!("vr f{f}: game field of view {:?} (deg: {:?})", game, game.map(|g| g.map(|a| a.to_degrees())));
+    let fov = |left: bool| -> [f32; 4] {
+        if fov_arg == "game" {
+            return game.unwrap_or([-0.8, 0.8, 0.8, -0.8]);
+        }
+        let h = fov_arg.parse::<f32>().unwrap_or(50.0).to_radians();
+        // A headset-like asymmetric field: wider outwards.
+        if left { [-h, h * 0.9, h, -h * 1.05] } else { [-h * 0.9, h, h, -h * 1.05] }
+    };
+    // Head turned by yaw (around up) then pitch (around right): OpenXR
+    // quaternion (x, y, z, w).
+    let (cy, sy) = ((yaw / 2.0).cos(), (yaw / 2.0).sin());
+    let (cp, sp) = ((pitch / 2.0).cos(), (pitch / 2.0).sin());
+    let q = [cy * sp, sy * cp, -sy * sp, cy * cp];
+    let right = [yaw.cos(), 0.0, -yaw.sin()];
+    let eye = |s: f32, left: bool| VrEye {
+        orientation: q,
+        position: [right[0] * s * ipd / 2.0, 0.0, right[2] * s * ipd / 2.0],
+        fov: fov(left),
+    };
+    let view = VrView { eyes: [eye(-1.0, true), eye(1.0, false)], units_per_metre: upm, follow_pitch: follow };
+    match r.vr_eyes_for_test(&view, 1.0) {
+        Some([a, b]) => {
+            for (t, n) in [(a, "L"), (b, "R")] {
+                let (w, h, px) = r.read_rgba(&t);
+                write_png(&out.join(format!("f{f:05}-vr-{n}.png")), w, h, &px)?;
+            }
+        }
+        None => eprintln!("vr f{f}: no eye pictures (can replay: {})", r.can_replay()),
+    }
+    sor_render::access::set_hide_hud(true);
+    if let Some(t) = r.replay(1.0) {
+        let (w, h, px) = r.read_rgba(&t);
+        write_png(&out.join(format!("f{f:05}-vr-flat.png")), w, h, &px)?;
+    }
+    sor_render::access::set_hide_hud(false);
+    Ok(())
 }

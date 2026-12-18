@@ -92,6 +92,23 @@ pub struct Options {
     /// Asked once the GPU is chosen, before the device is made: device
     /// extensions an SDK needs on it (e.g. DLSS). Missing ones are skipped.
     pub extra_device_extensions: Option<fn(&ash::Instance, vk::PhysicalDevice) -> Vec<&'static CStr>>,
+    /// Picks the GPU once the instance exists (an OpenXR runtime names the
+    /// one its headset is driven by). `None` from it, or no picker: the
+    /// usual choice.
+    pub pick_device: Option<PickDevice>,
+    /// Device extensions turned on when the GPU has them (missing ones are
+    /// logged and skipped; e.g. what an OpenXR runtime lists).
+    pub optional_device_extensions: Vec<&'static CStr>,
+}
+
+/// A GPU picker for [`Options::pick_device`].
+#[derive(Clone)]
+pub struct PickDevice(pub std::sync::Arc<dyn Fn(&ash::Instance) -> Option<vk::PhysicalDevice> + Send + Sync>);
+
+impl std::fmt::Debug for PickDevice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PickDevice")
+    }
 }
 
 /// What the chosen device is.
@@ -206,12 +223,20 @@ impl Context {
     ) -> Result<Self> {
         // SAFETY: enumeration on a valid instance.
         let physicals = unsafe { instance.enumerate_physical_devices() }.ctx("enumerate devices")?;
+        let picked = opts.pick_device.as_ref().and_then(|p| (p.0)(instance));
+        if let Some(p) = picked {
+            log::info!("rhi-vk: GPU picked by the caller ({:?})", p);
+        }
         let mut best: Option<(i32, vk::PhysicalDevice, u32, vk::PhysicalDeviceProperties)> = None;
         let mut why = Vec::new();
         for pd in physicals {
             // SAFETY: queries on a physical device from this instance.
             let props = unsafe { instance.get_physical_device_properties(pd) };
             let name = name_of(&props.device_name);
+            if picked.is_some_and(|p| p != pd) {
+                why.push(format!("{name}: not the GPU asked for"));
+                continue;
+            }
             if vk::api_version_major(props.api_version) < 1
                 || (vk::api_version_major(props.api_version) == 1 && vk::api_version_minor(props.api_version) < 3)
             {
@@ -250,6 +275,13 @@ impl Context {
         let mut device_extensions: Vec<&'static CStr> = opts.device_extensions.clone();
         for missing in device_extensions.iter().filter(|e| !has(e)) {
             return Err(Error::NoDevice(format!("{} lacks {}", name_of(&props.device_name), missing.to_string_lossy())));
+        }
+        for e in &opts.optional_device_extensions {
+            if !has(e) {
+                log::warn!("rhi-vk: {} lacks optional {}", name_of(&props.device_name), e.to_string_lossy());
+            } else if !device_extensions.contains(e) {
+                device_extensions.push(e);
+            }
         }
         if let Some(f) = opts.extra_device_extensions {
             for e in f(instance, physical) {

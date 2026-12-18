@@ -18,7 +18,7 @@ type Job = Box<dyn FnOnce(&mut Renderer) + Send>;
 
 /// Owns a [`Renderer`] on a thread. Dropping it stops the thread.
 pub struct RenderThread {
-    jobs: Option<SyncSender<Job>>,
+    jobs: Option<Arc<SyncSender<Job>>>,
     done: Receiver<Duration>,
     thread: Option<JoinHandle<Renderer>>,
     queued: usize,
@@ -54,7 +54,7 @@ impl RenderThread {
             })
             .expect("spawn render thread");
         RenderThread {
-            jobs: Some(jobs),
+            jobs: Some(Arc::new(jobs)),
             done,
             thread: Some(thread),
             queued: 0,
@@ -85,6 +85,13 @@ impl RenderThread {
             let _ = tx.send(f(r));
         });
         rx.recv().ok()
+    }
+
+    /// A handle another thread (VR) sends jobs with, in order with the
+    /// owner's. It does not keep the thread alive: once the owner drops
+    /// the `RenderThread`, its calls return `None`.
+    pub fn remote(&self) -> Option<Remote> {
+        Some(Remote { jobs: Arc::downgrade(self.jobs.as_ref()?), pending: Arc::clone(&self.pending) })
     }
 
     /// Jobs sent that have not finished (0: the render thread is idle).
@@ -121,5 +128,31 @@ impl Drop for RenderThread {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+    }
+}
+
+/// See [`RenderThread::remote`].
+#[derive(Clone)]
+pub struct Remote {
+    jobs: std::sync::Weak<SyncSender<Job>>,
+    pending: Arc<AtomicUsize>,
+}
+
+impl Remote {
+    /// Runs `f` on the render thread and waits for its result; `None` when
+    /// the render thread is gone.
+    pub fn call<T: Send + 'static>(&self, f: impl FnOnce(&mut Renderer) -> T + Send + 'static) -> Option<T> {
+        let (tx, rx) = sync_channel(1);
+        {
+            let jobs = self.jobs.upgrade()?;
+            self.pending.fetch_add(1, Ordering::AcqRel);
+            if jobs.send(Box::new(move |r: &mut Renderer| {
+                let _ = tx.send(f(r));
+            })).is_err() {
+                self.pending.fetch_sub(1, Ordering::AcqRel);
+                return None;
+            }
+        }
+        rx.recv().ok()
     }
 }

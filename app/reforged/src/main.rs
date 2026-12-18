@@ -57,6 +57,7 @@ mod snapshots;
 mod startup;
 mod ui;
 mod viewer;
+mod vr;
 
 struct Args {
     seconds: f64,

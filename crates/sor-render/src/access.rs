@@ -43,6 +43,10 @@ const IDENTITY: Mat4 = [
 ];
 
 /// Screen effects that need the game's own camera or last picture.
+pub(crate) fn ghosting_effect(e: &sor_native::items::PostEffect) -> bool {
+    ghosting(e)
+}
+
 fn ghosting(e: &sor_native::items::PostEffect) -> bool {
     use sor_native::items::PostEffect as P;
     let id = std::env::var("SOR_PHOTO_SKIP").ok();

@@ -56,6 +56,11 @@ pub enum Id {
     HBenchmark,
     BenchRun,
     BenchLast,
+    HVr,
+    Vr,
+    VrScale,
+    VrPitch,
+    VrRecenter,
 }
 
 /// Something the game does for a row's button.
@@ -66,6 +71,7 @@ pub enum Action {
     Stats,
     Chapter(usize),
     Benchmark,
+    VrRecenter,
 }
 
 pub struct Row {
@@ -88,6 +94,10 @@ const POPUPS: &[&str] = &["Off", "On"];
 pub const CROSSHAIRS: &[&str] = &["Off", "Dot", "Cross", "Circle"];
 pub const CROSSHAIR_COLOURS: &[&str] = &["White", "Green", "Red", "Yellow", "Cyan"];
 pub const CROSSHAIR_SIZES: &[&str] = &["Small", "Medium", "Large"];
+pub const VR_MODES: &[&str] = &["Off", "On (SteamVR / OpenXR)"];
+/// World scale: game units per metre of head movement for each choice.
+pub const VR_SCALES: &[&str] = &["Life size", "You are bigger", "You are smaller"];
+pub const VR_UNITS: [f32; 3] = [100.0, 150.0, 70.0];
 
 fn pick(list: &[&str], v: &str) -> u8 {
     list.iter().position(|l| l.eq_ignore_ascii_case(v)).unwrap_or(0) as u8
@@ -129,6 +139,11 @@ pub const ROWS: &[Row] = &[
     Row { id: Id::HBenchmark, label: "Benchmark", help: "", kind: Kind::Header },
     Row { id: Id::BenchRun, label: "Run the benchmark", help: "Plays 30 seconds from your quick save (F5) with no input, the same every time, and reports the average frame rate and the 1% lows, to compare settings. The game goes back to where it was afterwards.", kind: Kind::Action("Run") },
     Row { id: Id::BenchLast, label: "Last result", help: "The latest benchmark result (all results are in benchmarks.txt beside the game).", kind: Kind::Choice(&[]) },
+    Row { id: Id::HVr, label: "VR headset", help: "", kind: Kind::Header },
+    Row { id: Id::Vr, label: "VR (restart the game)", help: "Plays in a VR headset through SteamVR (or any OpenXR runtime): the game in 3D with your head moving the camera, the HUD on a panel in front of you, and menus and movies on a big screen. Start SteamVR and turn the headset on first; the window keeps showing the game. Needs the PC 3D renderer (F1 > Display > 3D renderer: PC); scenes it cannot draw again yet show on the big screen. Off is the original game. Takes effect when the game starts again.", kind: Kind::Choice(VR_MODES) },
+    Row { id: Id::VrScale, label: "VR world scale", help: "How big the world feels: life size, or as if you were bigger or smaller (how far the view moves when you move your head).", kind: Kind::Choice(VR_SCALES) },
+    Row { id: Id::VrPitch, label: "VR follows the camera's tilt", help: "Off (comfortable): the view stays level and only your head tilts it. On: the game camera's own up and down tilt is kept as well.", kind: Kind::Toggle },
+    Row { id: Id::VrRecenter, label: "Recentre the view (Home)", help: "Makes the way you face now the game camera's forward, at the height your head is now. The Home key does the same while you play.", kind: Kind::Action("Recentre") },
 ];
 
 /// Rows still being built (left out of the menu until they work).
@@ -171,6 +186,12 @@ pub struct Modern {
     pub chapters: Vec<(u8, String)>,
     /// Latest benchmark line.
     pub bench_last: String,
+    /// VR headset (OpenXR) at start, world scale (index into
+    /// [`VR_SCALES`]; `vr_units` overrides it), keep the camera's tilt.
+    pub vr: bool,
+    pub vr_scale: u8,
+    pub vr_units: Option<f32>,
+    pub vr_pitch: bool,
     action: Option<Action>,
     /// No extras.ini yet: the first start (the game shows the graphics
     /// presets once the title is up).
@@ -197,6 +218,10 @@ impl Default for Modern {
             chapter: 0,
             chapters: Vec::new(),
             bench_last: String::new(),
+            vr: false,
+            vr_scale: 0,
+            vr_units: None,
+            vr_pitch: false,
             action: None,
             first_run: false,
             path: PathBuf::new(),
@@ -271,6 +296,10 @@ impl Modern {
                 }
                 "print_screen" => m.screenshot_key = on(v),
                 "achievement_popups" => m.popups = on(v),
+                "vr" => m.vr = on(v),
+                "vr_world_scale" => m.vr_scale = ["life", "bigger", "smaller"].iter().position(|x| x.eq_ignore_ascii_case(v)).unwrap_or(0) as u8,
+                "vr_units_per_metre" => m.vr_units = v.parse::<f32>().ok().filter(|u| u.is_finite() && *u > 0.0),
+                "vr_follow_tilt" => m.vr_pitch = on(v),
                 _ => {}
             }
         }
@@ -300,7 +329,14 @@ impl Modern {
              photo_look = {}\n\
              # Print Screen saves a PNG in screenshots\\\n\
              print_screen = {}\n\
-             achievement_popups = {}\n",
+             achievement_popups = {}\n\
+             # VR headset through SteamVR / OpenXR (on takes effect at the next start)\n\
+             vr = {}\n\
+             # VR world scale: life, bigger (you), smaller (you); vr_units_per_metre = N overrides\n\
+             vr_world_scale = {}\n\
+             {}\
+             # keep the game camera's up and down tilt in VR (off: level)\n\
+             vr_follow_tilt = {}\n",
             self.shake,
             sor_render::access::COLOUR_FILTERS[self.filter as usize % sor_render::access::COLOUR_FILTERS.len()],
             self.filter_strength * 100.0,
@@ -314,6 +350,10 @@ impl Modern {
             LOOKS[self.photo_look.min(4) as usize].to_ascii_lowercase(),
             oo(self.screenshot_key),
             oo(self.popups),
+            oo(self.vr),
+            ["life", "bigger", "smaller"][self.vr_scale.min(2) as usize],
+            self.vr_units.map_or(String::new(), |u| format!("vr_units_per_metre = {u}\n")),
+            oo(self.vr_pitch),
         )
     }
 
@@ -350,6 +390,9 @@ impl Modern {
             Id::Screenshots => b(self.screenshot_key),
             Id::Popups => b(self.popups),
             Id::Chapter => self.chapter as f32,
+            Id::Vr => b(self.vr),
+            Id::VrScale => self.vr_scale as f32,
+            Id::VrPitch => b(self.vr_pitch),
             _ => 0.0,
         }
     }
@@ -375,6 +418,7 @@ impl Modern {
                             Some(Action::Chapter(self.chapter))
                         }
                         Id::BenchRun => Some(Action::Benchmark),
+                        Id::VrRecenter => Some(Action::VrRecenter),
                         _ => None,
                     };
                 }
@@ -415,6 +459,12 @@ impl Modern {
             Id::Screenshots => self.screenshot_key = on,
             Id::Popups => self.popups = on,
             Id::Chapter => self.chapter = i.min(self.chapters.len().saturating_sub(1)),
+            Id::Vr => self.vr = on,
+            Id::VrScale => {
+                self.vr_scale = i.min(VR_SCALES.len() - 1) as u8;
+                self.vr_units = None;
+            }
+            Id::VrPitch => self.vr_pitch = on,
             _ => {}
         }
     }
@@ -435,6 +485,7 @@ impl Modern {
             }
             (Id::Shake, _) if self.shake == 100 => "100% (original)".into(),
             (Id::Shake, _) if self.shake == 0 => "Off".into(),
+            (Id::VrScale, _) if self.vr_units.is_some() => format!("{} units per metre (extras.ini)", self.vr_units.unwrap_or(100.0)),
             (_, Kind::Header) => String::new(),
             (_, Kind::Action(a)) => a.into(),
             (_, Kind::Toggle) => if self.get(id) >= 0.5 { "On" } else { "Off" }.into(),
@@ -449,8 +500,14 @@ impl Modern {
             Id::FilterStrength => self.filter == 0,
             Id::CrosshairColour | Id::CrosshairSize => self.crosshair == 0,
             Id::Chapter | Id::ChapterGo => self.chapters.is_empty(),
+            Id::VrScale | Id::VrPitch | Id::VrRecenter => !self.vr,
             _ => false,
         }
+    }
+
+    /// Game units per metre of head movement in VR.
+    pub fn vr_units_per_metre(&self) -> f32 {
+        self.vr_units.unwrap_or(VR_UNITS[self.vr_scale.min(2) as usize])
     }
 
     /// Pushes the settings that act on their own (renderer, shake).
@@ -493,6 +550,12 @@ mod tests {
             (35, 2, 2, 3, false)
         );
         assert!((n.filter_strength - 0.6).abs() < 1e-4 && (n.hud_scale - 0.8).abs() < 1e-4);
+        assert!(!n.vr && n.vr_scale == 0 && n.vr_units.is_none());
+        let mut v = Modern::default();
+        (v.vr, v.vr_scale, v.vr_pitch, v.vr_units) = (true, 2, true, Some(120.0));
+        let w = Modern::parse(&v.to_ini());
+        assert!(w.vr && w.vr_pitch && w.vr_scale == 2 && w.vr_units == Some(120.0));
+        assert_eq!(w.vr_units_per_metre(), 120.0);
     }
 
     #[test]

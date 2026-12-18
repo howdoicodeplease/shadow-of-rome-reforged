@@ -44,7 +44,7 @@ use crate::Renderer;
 pub(crate) struct Kept {
     cmds: Vec<Command>,
     mem: LocalMemory,
-    regs: PrivRegs,
+    pub(crate) regs: PrivRegs,
     /// `cmds` with native 2D lists turned into their draws (as `execute`
     /// does), when there are any: the display copy may be one of them.
     expanded: Option<Vec<Command>>,
@@ -229,6 +229,7 @@ impl Renderer {
     }
 
     pub fn keep_frame(&mut self, cmds: Vec<Command>, mem: LocalMemory, regs: PrivRegs) {
+        self.vr_kept();
         let main = if regs.en(0) { 0 } else { 1 };
         let shown = regs.circuit(main).fbp;
         let expanded = self.expand_native_ui(&cmds);

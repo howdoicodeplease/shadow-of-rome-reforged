@@ -211,6 +211,22 @@ pub(crate) struct ParallaxTex {
 /// Frames a native texture may go undrawn before it is dropped.
 const TEXTURE_FRAMES: u64 = 120;
 
+impl Renderer {
+    /// The view change `scene_prep` applies to every native camera
+    /// (`widen`): x and y scales for the aspect and the FOV setting.
+    pub(crate) fn view_scale(&self) -> (f32, f32) {
+        let st = self.settings;
+        let squeeze = if st.widescreen {
+            let a = st.aspect;
+            if a.is_finite() && a > 0.0 { ((4.0 / 3.0) / a).clamp(0.375, 1.0) } else { 0.75 }
+        } else {
+            1.0
+        };
+        let fov = st.fov.max(0.1);
+        (squeeze / fov, 1.0 / fov)
+    }
+}
+
 /// The view changes the GS path's VU1 stage makes to the game's matrices
 /// (`sor_vu1::vif::widen`): the widescreen squeeze about the screen centre
 /// and the field of view, so native 3D lands exactly where the GS path's

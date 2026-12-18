@@ -1,0 +1,22 @@
+[package]
+name = "sor-vr"
+description = "OpenXR for the PC renderer: headset session, eye images and frame timing on our own Vulkan device (no wgpu)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# Not `[lints] workspace = true`: OpenXR's Vulkan binding and session
+# creation are unsafe calls. Every unsafe block says why it is sound.
+
+[dependencies]
+# Loads the OpenXR loader at run time (openxr_loader.dll next to the exe on
+# Windows, libopenxr_loader.so.1 on Linux): no VR runtime is needed to run
+# the game flat.
+openxr = { version = "0.23", default-features = false, features = ["loaded"] }
+rhi-vk = { path = "../rhi-vk" }
+log = "0.4"
+
+[dev-dependencies]
+gpu = { package = "sor-gpu", path = "../sor-gpu" }
+rhi-vk = { path = "../rhi-vk" }

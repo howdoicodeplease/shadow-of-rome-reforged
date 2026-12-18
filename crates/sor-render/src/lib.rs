@@ -68,6 +68,8 @@ pub use taa::{dlss_built, AntiAliasing, UpscaleQuality};
 mod replay;
 mod pc_frame;
 mod embers;
+mod vr;
+pub use vr::{VrEye, VrShown, VrTargets, VrView};
 mod gpu_prof;
 pub use gpu_prof::gpu_profile_text;
 pub mod post;
@@ -840,6 +842,8 @@ pub struct Renderer {
     gprof: Option<gpu_prof::GpuProf>,
     /// Anti-aliasing (TAA / DLSS; see `taa`).
     taa: taa::Taa,
+    /// VR eyes (`vr`).
+    vr: vr::VrState,
 }
 
 impl Renderer {
@@ -1121,6 +1125,7 @@ impl Renderer {
             pc_present_k: None,
             gprof: gpu_prof::GpuProf::new(&device, &queue),
             taa: taa::Taa::new(),
+            vr: Default::default(),
             native: std::collections::BTreeMap::new(),
             movie_acc: HashMap::new(),
             movie: None,
@@ -3532,6 +3537,7 @@ impl Renderer {
         self.gmark_now("before present");
         let swap = self.pc_present_begin(regs);
         let out = self.present_inner(regs, mem);
+        self.vr_presented(&out);
         self.pc_present_end(swap);
         self.gmark_now("present");
         let between = self.replay.alpha.is_some();
@@ -3680,6 +3686,10 @@ impl Renderer {
         };
         pu.out = self.present_hdr_uniforms();
         (pu.filt, pu.look) = access::present_fields();
+        if self.vr.hide_hud {
+            pu.filt[2] = 1.0;
+        }
+        self.vr.last_vp = Some(vp);
         if tone_view.is_some() && pu.out[0] > 0.0 {
             for i in 0..2 {
                 let c = circ[if en[i] { i } else { main }];
@@ -3825,6 +3835,13 @@ impl Renderer {
             pass.set_viewport(vp[0], vp[1], vp[2], vp[3], 0.0, 1.0);
             pass.set_bind_group(0, &bind, &[]);
             pass.draw(0..3, 0..1);
+        }
+        // VR: the HUD layer on its own, for the headset's HUD panel.
+        if let Some(dst) = self.vr.hud_to.take() {
+            let r = if main == 0 { pu.r1 } else { pu.r2 };
+            let layers = [ui_of(main), floor_of(main), ceiling_of(main)];
+            vr::hud_pass(&self.device, &self.queue, &mut self.vr.pipes, &mut enc, layers, r, &dst);
+            self.vr.hud_written = true;
         }
         self.submit_with_native(enc);
         self.ui.displayed = (0..2).filter(|&i| en[i]).map(key_of).collect();
@@ -4127,6 +4144,8 @@ impl Renderer {
             return;
         };
         let item = self.replay_item(item);
+        // A VR eye (`vr`): the eye's camera on top.
+        let item = self.vr_move(item, ctx);
         // SOR_NATIVE_HIDE=1 skips drawing native items (to check that they,
         // not the GS path, draw what they own: those areas go black).
         if std::env::var_os("SOR_NATIVE_HIDE").is_some() {

@@ -160,6 +160,10 @@ struct Game {
     picture: Option<gpu::Texture>,
     /// Extras: photo mode, background pause, screen shake (`modern_game`).
     modern: modern_game::State,
+    /// The VR headset's thread (`crate::vr`), when VR is on and found.
+    /// Before `gpu`: dropped first, so the headset session ends before the
+    /// renderer and device go.
+    vr: Option<crate::vr::VrRunner>,
     gpu: Option<Gpu>,
     controls: Controls,
     menus: MenuMouse,
@@ -376,6 +380,7 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         last: Instant::now(),
         picture: None,
         modern,
+        vr: None,
         gpu: None,
         prompts_sent: None,
         controls,
@@ -475,7 +480,17 @@ impl Game {
             println!("reforged: Direct3D 12 is not on the native GPU layer yet; using Vulkan");
         }
         let present_modes = vec![gpu::PresentMode::Fifo, gpu::PresentMode::Mailbox, gpu::PresentMode::Immediate];
-        let (device, queue, surface, config) = open_window_gpu(&window, present_mode(self.display.vsync, &present_modes))?;
+        // VR (F1 > Extras): the headset's runtime picks the GPU and the
+        // Vulkan extensions before the device is opened.
+        let xr = match crate::vr::prepare(self.display.modern.vr) {
+            Some(Ok(x)) => Some(x),
+            Some(Err(e)) => {
+                self.say(format!("VR is off this time: {e}"));
+                None
+            }
+            None => None,
+        };
+        let (device, queue, surface, config) = open_window_gpu_xr(&window, present_mode(self.display.vsync, &present_modes), xr.as_ref())?;
         let info = device.adapter_info();
         let vk = device.raw_vk().cloned();
         println!("reforged: vsync {} -> {:?}, fps cap {}", self.display.vsync.name(), config.present_mode, self.display.fps_cap);
@@ -557,8 +572,30 @@ impl Game {
             let dir = crate::display::game_folder().join("wide-art");
             renderer.set_wide_art(Some(Box::new(sor_mod::wideart::WideArtDir::with_packs(&dir, &wide_packs, dump))));
         }
+        if xr.is_some() {
+            // VR draws each eye as an in-between frame of the kept tick;
+            // temporal anti-aliasing would blend the two eyes' pictures.
+            renderer.set_vr(true);
+            if renderer.anti_aliasing() != sor_render::AntiAliasing::Off {
+                println!("reforged: VR: anti-aliasing off while VR runs (it would mix the eyes)");
+                renderer.set_anti_aliasing(sor_render::AntiAliasing::Off);
+            }
+        }
         let settings = renderer.settings();
         let rt = RenderThread::new(renderer);
+        if let (Some(x), Some(remote)) = (xr, rt.remote()) {
+            let m = &self.display.modern;
+            match crate::vr::VrRunner::start(x, rt.device.clone(), remote, m.vr_units_per_metre(), m.vr_pitch) {
+                Ok(v) => {
+                    self.vr = Some(v);
+                    self.say("VR on: put the headset on (Home recentres the view)");
+                }
+                Err(e) => {
+                    println!("reforged: VR could not start: {e}");
+                    self.say(format!("VR could not start: {e}"));
+                }
+            }
+        }
         let (picture_tx, pictures) = channel();
         let (replay_tx, replays) = channel();
         self.gpu = Some(Gpu {
@@ -1155,7 +1192,9 @@ impl Game {
                 // memory copy is dropped there.
                 let tx = gpu.picture_tx.clone();
                 let timer = gpu.gpu_timer.clone();
-                let keep = self.display.inbetween;
+                // VR redraws the kept tick for each eye, so ticks are kept
+                // with VR on even without in-between frames.
+                let keep = self.display.inbetween || self.vr.is_some();
                 let queue = gpu.rt.pending_counter();
                 // When this game frame was handed over: the next one comes
                 // about a game frame later (in-between frames must be done
@@ -1386,6 +1425,9 @@ impl Game {
 
     /// Carries out what a settings change needs beyond the ini files.
     fn apply_settings(&mut self, fx: Effects) {
+        if let Some(v) = &self.vr {
+            v.set_view(self.display.modern.vr_units_per_metre(), self.display.modern.vr_pitch);
+        }
         if fx.window {
             self.display.saved_mode = None;
             if let Some(gpu) = &self.gpu {
@@ -1581,7 +1623,10 @@ impl Game {
                 }
             }
         }
-        let on = self.display.inbetween && !self.settings.open && self.modern.photo.is_none() && self.boot.state == RunState::Running;
+        // While the headset shows the game, the render thread's spare time
+        // goes to the eyes.
+        let vr = self.vr.as_ref().is_some_and(|v| v.running());
+        let on = self.display.inbetween && !vr && !self.settings.open && self.modern.photo.is_none() && self.boot.state == RunState::Running;
         let tx = gpu.replay_tx.clone();
         if let Some(crate::inbetween::Want::Replay(gen, alpha)) = self.inbetween.want(on, gpu.rt.pending() == 0, now) {
             gpu.rt.run(move |r| {
@@ -1933,6 +1978,12 @@ impl ApplicationHandler for Game {
                     // Esc is Start: it pauses and skips cutscenes. The
                     // pause menu frees the mouse; Alt+F4 quits.
                     KeyCode::Escape if repeat => {}
+                    KeyCode::Home if pressed && !repeat && self.vr.is_some() => {
+                        if let Some(v) = &self.vr {
+                            v.recenter();
+                        }
+                        self.say("VR: view recentred");
+                    }
                     KeyCode::F9 if pressed && !repeat => {
                         self.widescreen = !self.widescreen;
                         self.display.widescreen = self.widescreen;
@@ -2105,9 +2156,19 @@ pub(crate) fn open_window_gpu(
     window: &winit::window::Window,
     mode: gpu::PresentMode,
 ) -> Result<(gpu::Device, gpu::Queue, gpu::Surface, gpu::SurfaceConfiguration), String> {
+    open_window_gpu_xr(window, mode, None)
+}
+
+/// As `open_window_gpu`, on the GPU and with the Vulkan extensions an
+/// OpenXR runtime asks for (`crate::vr`).
+pub(crate) fn open_window_gpu_xr(
+    window: &winit::window::Window,
+    mode: gpu::PresentMode,
+    xr: Option<&sor_vr::XrSetup>,
+) -> Result<(gpu::Device, gpu::Queue, gpu::Surface, gpu::SurfaceConfiguration), String> {
     let handle = window_handle(window)?;
     let dlss = sor_upscale::DLSS_BUILT;
-    let opts = gpu::Options {
+    let mut opts = gpu::Options {
         backend: Some(gpu::Backend::Vulkan),
         prefer: std::env::var("SOR_GPU").ok().filter(|s| !s.is_empty()),
         validation: std::env::var("RHI_VK_VALIDATION").is_ok_and(|v| v == "1"),
@@ -2116,6 +2177,15 @@ pub(crate) fn open_window_gpu(
         extra_device_extensions: if dlss { Some(sor_upscale::device_extensions) } else { None },
         ..Default::default()
     };
+    if let Some(x) = xr {
+        for e in &x.instance_extensions {
+            if !opts.instance_extensions.contains(e) {
+                opts.instance_extensions.push(e);
+            }
+        }
+        opts.optional_device_extensions = x.device_extensions.clone();
+        opts.pick_device = Some(x.pick_device());
+    }
     let (device, queue) = gpu::open(&opts).map_err(|e| e.to_string())?;
     let surface = gpu::Surface::new(&device, handle).map_err(|e| e.to_string())?;
     let size = window.inner_size();

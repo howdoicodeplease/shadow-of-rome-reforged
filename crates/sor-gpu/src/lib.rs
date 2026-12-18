@@ -86,6 +86,10 @@ pub struct Options {
     pub window: Option<WindowHandle>,
     /// Device extensions an SDK needs once the GPU is known (DLSS).
     pub extra_device_extensions: Option<fn(&rhi_vk::ash::Instance, vk::PhysicalDevice) -> Vec<&'static std::ffi::CStr>>,
+    /// Picks the GPU once the instance exists (OpenXR: the headset's).
+    pub pick_device: Option<rhi_vk::PickDevice>,
+    /// Device extensions used when the GPU has them.
+    pub optional_device_extensions: Vec<&'static std::ffi::CStr>,
 }
 
 struct Pending {
@@ -222,6 +226,8 @@ pub fn open(opts: &Options) -> Result<(Device, Queue), Error> {
         device_extensions: opts.device_extensions.clone(),
         loader: opts.loader.clone(),
         extra_device_extensions: opts.extra_device_extensions,
+        pick_device: opts.pick_device.clone(),
+        optional_device_extensions: opts.optional_device_extensions.clone(),
     };
     if let Some(w) = opts.window {
         for e in w.instance_extensions() {
@@ -345,6 +351,24 @@ impl Device {
     }
 
     /// The Vulkan context under this device (for `sor-native-rhi`, DLSS).
+    /// A texture over an image someone else owns and keeps alive (an
+    /// OpenXR swapchain image): never destroyed here. The caller moves it
+    /// to and from `GENERAL` (see `CommandEncoder::vk_layout`).
+    pub fn wrap_vk_image(&self, raw: vk::Image, format: vk::Format, width: u32, height: u32, usage: TextureUsages) -> Texture {
+        Texture {
+            inner: Arc::new(TextureInner {
+                image: None,
+                swap: Some(raw),
+                size: Extent3d { width, height, depth_or_array_layers: 1 },
+                format: from_vk_format(format),
+                usage,
+                mips: 1,
+                dimension: TextureDimension::D2,
+                shared: self.shared.clone(),
+            }),
+        }
+    }
+
     pub fn raw_vk(&self) -> Option<&Arc<rhi_vk::Context>> {
         Some(&self.shared.ctx)
     }
@@ -1496,6 +1520,15 @@ impl CommandEncoder {
 
     /// The submit that carries these commands also signals `semaphore`
     /// (a timeline semaphore to `value`; a binary one with `value` 0).
+    /// Moves a texture's image between layouts (for images that are not
+    /// sor-gpu's own: OpenXR swapchain images come and go in
+    /// `COLOR_ATTACHMENT_OPTIMAL`, everything here uses `GENERAL`).
+    pub fn vk_layout(&mut self, texture: &Texture, from: vk::ImageLayout, to: vk::ImageLayout) {
+        let raw = texture.inner.raw();
+        self.keep_alive(texture.inner.clone());
+        self.record_vk(|ctx, cb| vkg::Rec { ctx, cb }.layout(raw, vk::ImageAspectFlags::COLOR, from, to));
+    }
+
     pub fn signal_vk(&mut self, semaphore: vk::Semaphore, value: u64) {
         self.signals.push((semaphore, value));
     }

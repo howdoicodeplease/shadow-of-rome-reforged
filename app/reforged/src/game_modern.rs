@@ -515,6 +515,14 @@ impl Game {
                 let _ = std::fs::create_dir_all(&self.modern.shots);
                 let _ = crate::settings_menu::open_folder(&self.modern.shots);
             }
+            Action::VrRecenter => {
+                if let Some(v) = self.vr.as_ref() {
+                    v.recenter();
+                    self.say("VR: view recentred");
+                } else {
+                    self.say("VR is not running (turn it on in F1 > Extras and restart)");
+                }
+            }
             Action::Benchmark => {
                 if self.settings.open {
                     let fx = self.settings.close_now();

@@ -771,6 +771,15 @@ impl Renderer {
                 // Effect-list draws (flag set): screen-space already,
                 // drawn as they were (`efx.idx` still holds this tick's
                 // list); other draws the GS way.
+                // A VR eye (`vr`): draws the game projected itself (the
+                // effect list's screen-space sparks and slashes, plain GS
+                // draws) cannot move to the eye: left out rather than shown
+                // where the flat view had them.
+                Command::Draw(_) if self.vr_drops_gs_draws() => {
+                    if *rt {
+                        efx.next();
+                    }
+                }
                 Command::Draw(d) if *rt => {
                     if let Some(&i) = efx.next() {
                         self.efx_draw(&mut enc, &mut b, i, d, false, mem);
