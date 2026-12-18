@@ -478,7 +478,7 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         snap_dir,
         snap_pending: None,
         perf_test: PerfTest::from_env(),
-        options_test: std::env::var("SOR_OPTIONS_TEST").ok().map(|_| OptionsTest { phase: 0, at: 0, buttons: 0, since: Instant::now(), saw_game: false }),
+        options_test: std::env::var("SOR_OPTIONS_TEST").ok().map(|_| OptionsTest { phase: 0, at: 0, buttons: 0, since: Instant::now(), saw_game: false, on_row: false, downs: 0, last: 0 }),
         snap_writing: None,
         toast: None,
         lock_latch: false,
@@ -953,9 +953,13 @@ impl Game {
             }
             self.menus.difficulty_overlay = self.diff.active;
             pad.buttons |= self.menus.before_frame(m, tick);
-            if let Some(t) = self.options_test.as_mut() {
-                pad.buttons |= t.buttons;
-                t.buttons = 0;
+            if self.options_test.is_some() {
+                let on_row = self.menus.on_options_row(m, tick);
+                if let Some(t) = self.options_test.as_mut() {
+                    pad.buttons |= t.buttons;
+                    t.buttons = 0;
+                    t.on_row = on_row;
+                }
             }
             // Options on the title or pause menu: the PC settings open on
             // their Game page and the confirm never reaches the game, so
@@ -2721,6 +2725,12 @@ struct OptionsTest {
     since: Instant,
     /// The game's own Options screen came up at some point.
     saw_game: bool,
+    /// The title cursor is on the Options row (set each game tick).
+    on_row: bool,
+    /// Down presses given looking for the Options row.
+    downs: u8,
+    /// The tick the last step ran on (the step runs many times a tick).
+    last: u64,
 }
 
 impl Game {
@@ -2754,20 +2764,26 @@ impl Game {
                     fail(el, &format!("no title menu after 120 s ({menu})"));
                 }
             }
-            1 => {
+            // Down every 20 ticks until the cursor is on Options (the
+            // co-op row may sit in between), then Cross.
+            1 if tick != t.last => {
+                t.last = tick;
                 let d = tick - t.at;
-                t.buttons = match d {
-                    0..=3 | 20..=23 | 40..=43 => crate::input::btn::DOWN,
-                    60..=63 => crate::input::btn::CROSS,
-                    _ => 0,
-                };
-                if d == 30 || d == 50 {
-                    println!("options test: cursor moved ({menu})");
-                }
-                if d > 64 {
+                if t.on_row && d >= 10 {
+                    println!("options test: cursor on Options after {} down presses, pressing Cross", t.downs);
+                    t.buttons = crate::input::btn::CROSS;
                     t.phase = 2;
                     t.at = tick;
                     t.since = Instant::now();
+                } else if d >= 20 {
+                    if t.downs >= 12 {
+                        fail(el, &format!("cursor never reached Options ({menu})"));
+                        t.phase = 6;
+                    } else {
+                        t.buttons = crate::input::btn::DOWN;
+                        t.downs += 1;
+                        t.at = tick;
+                    }
                 }
             }
             2 => {
@@ -2777,6 +2793,7 @@ impl Game {
                     t.since = Instant::now();
                 } else if t.since.elapsed().as_secs() > 20 {
                     fail(el, &format!("PC settings did not open (game Options up: {options}, {menu})"));
+                    t.phase = 6;
                 }
             }
             3 if t.since.elapsed().as_secs() >= 3 => {
@@ -2790,14 +2807,17 @@ impl Game {
             4 => {
                 if t.saw_game {
                     fail(el, "the game's own Options screen showed");
+                    t.phase = 6;
                 } else if !options && title && tick - t.at > 30 {
                     println!("options test: PASS (back on the title, {menu})");
                     t.phase = 5;
                     t.since = Instant::now();
                 } else if open && tick - t.at > 5 {
                     fail(el, "PC settings opened again after closing");
+                    t.phase = 6;
                 } else if t.since.elapsed().as_secs() > 20 {
                     fail(el, &format!("still on the game's Options after closing (game Options up: {options}, {menu})"));
+                    t.phase = 6;
                 }
             }
             5 if t.since.elapsed().as_secs() >= 2 => el.exit(),
