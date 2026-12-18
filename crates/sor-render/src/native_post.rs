@@ -17,7 +17,7 @@
 //!   16, heat haze 17.
 //! - `post_edge.rs`: edge detect 2, depth of field 3, anti-flicker 6, edge
 //!   antialias 10.
-//! - `post_focus.rs`: focus 4, bloom glow 15.
+//! - `post_focus.rs`: focus 4, star glare 8, bloom glow 15, after image 22.
 //!
 //! Frame values are stored the way the GS path keeps them (see `gs.wgsl`):
 //! the target is `Rgba16Float` with red, green, blue as `value / 255` and

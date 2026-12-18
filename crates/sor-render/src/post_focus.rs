@@ -1,4 +1,5 @@
-//! Native focus 4 and bloom glow 15 (see `native_post`), from the game's
+//! Native focus 4, star glare 8, bloom glow 15 and after image 22 (see
+//! `native_post`), from the game's
 //! own effect code (`sor-sim` `gen/c_screfc.rs`). The values come from
 //! `sor-machine` `native/post_focus.rs` (`PostDraw::extra`).
 //!
@@ -40,11 +41,12 @@ use gpu::util::DeviceExt;
 use crate::native_post::{PostCtx, FULLSCREEN_VS};
 
 /// The effects drawn here, a bit per `SCREFC_ID_*`.
-pub(crate) const IDS: u32 = 1 << FOCUS | 1 << STAR_GLARE | 1 << BLOOM_GLOW;
+pub(crate) const IDS: u32 = 1 << FOCUS | 1 << STAR_GLARE | 1 << BLOOM_GLOW | 1 << AFTER_IMAGE;
 
 const FOCUS: u8 = 4;
 const STAR_GLARE: u8 = 8;
 const BLOOM_GLOW: u8 = 15;
+const AFTER_IMAGE: u8 = 22;
 
 /// Work buffers: GS units in a float format.
 const WORK: gpu::TextureFormat = gpu::TextureFormat::Rgba16Float;
@@ -64,6 +66,7 @@ pub(crate) fn draw(c: &mut PostCtx) -> bool {
         FOCUS => focus(c),
         BLOOM_GLOW => bloom_glow(c),
         STAR_GLARE => star_glare(c),
+        AFTER_IMAGE => after_image(c),
         _ => false,
     }
 }
@@ -485,5 +488,74 @@ fn star_glare(c: &mut PostCtx) -> bool {
     let target = c.color.clone();
     let total = sums[sum].clone();
     pass(c, "post bloom add", "fs_bloom_add", &target, Inputs { src: &total, aux: &frame, depth: None }, &u, Some(rect));
+    true
+}
+
+/// After image (`screfc_after_image` 0x2d8b40, `update_after_image`
+/// 0x2d8a10): a motion trail.
+///
+/// 1. `reduction` filter 3: the half-size reduction, then one texel blur
+///    (as a focus blur step).
+/// 2. Scaled (`rgb * a / 128`) by the alpha CLUT at its own green (the
+///    PS2 moves green into alpha with a 16-bit copy shifted 8 pixels), then
+///    by the object-id CLUT at the frame's alpha (top-left pixel of each
+///    block, rows clamped to the scissor), then by `c_rate` (modulate).
+/// 3. From the second frame of the module on (`count`, read after
+///    `update_after_image` counted this frame, is not 1), each channel adds last
+///    frame's result times its `p_rate` byte (red 0, green 1, blue 2) / 128
+///    (`attr` bit 4: replaced by it instead).
+/// 4. The result is kept as next frame's trail (the PS2 keeps green, red
+///    and blue as the alpha of three work pages, `rgb_to_alpha`). The GS
+///    path's emulation of that PSMT8 channel move leaves green in the red
+///    and blue pages, so with a red or blue `p_rate` it trails green there
+///    (checked: native with that mistake copied matches it within 11
+///    steps after 10 frames of trail); this pass keeps each channel's own.
+/// 5. Added over the frame (UV 1 + x / 2) times `power` / 128.
+fn after_image(c: &mut PostCtx) -> bool {
+    let x = c.draw.extra.clone();
+    if x.len() < 6 + 512 || x[0] != 1 {
+        return false;
+    }
+    let (count, c_rate, p_rate, power, attr) = (x[1], x[2], x[3], x[4], x[5]);
+    let frame = c.frame_copy();
+    let ext = gpu::Extent3d { width: 256, height: 112, depth_or_array_layers: 1 };
+
+    // 1. Reduction, filter 3.
+    let a = reduce(c, "after a", &frame);
+    let b = c.scratch("after b", 0, [256, 112], WORK);
+    let mut u = Uniform::new();
+    u.size = [256.0, 112.0, 256.0, 112.0];
+    u.k = [1.0, 1.0, 0.0, 0.0];
+    pass(c, "post after blur", "fs_copy", &b, Inputs { src: &a, aux: &a, depth: None }, &u, None);
+    let r = c.scratch("after a", 1, [256, 112], WORK);
+    u.k = [1.0, 1.0, 1.0, 1.0];
+    pass(c, "post after blur", "fs_copy", &r, Inputs { src: &b, aux: &b, depth: None }, &u, None);
+
+    // 2. The two tables and c_rate.
+    let s = env_scissor(c);
+    let m = c.scratch("after b", 1, [256, 112], WORK);
+    let mut u = Uniform::new().table(0, &x[6..262]).table(1, &x[262..518]).color(c_rate & 0xff_ffff | 0x80 << 24);
+    u.size = [256.0, 112.0, c.gs[0] as f32, c.gs[1] as f32];
+    u.sc = [0.0, s[1] as f32, 511.0, s[3].saturating_sub(1) as f32];
+    pass(c, "post after mask", "fs_after_mask", &m, Inputs { src: &frame, aux: &r, depth: None }, &u, None);
+
+    // 3, 4. The trail.
+    let trail = c.scratch("after trail", 0, [256, 112], WORK);
+    let out = c.scratch("after a", 0, [256, 112], WORK);
+    let mut u = Uniform::new().color(p_rate);
+    u.k = [if count != 1 { 1.0 } else { 0.0 }, if attr & 16 != 0 { 1.0 } else { 0.0 }, 0.0, 0.0];
+    u.size = [256.0, 112.0, 256.0, 112.0];
+    pass(c, "post after trail", "fs_after_trail", &out, Inputs { src: &trail, aux: &m, depth: None }, &u, None);
+    c.enc.copy_texture_to_texture(out.as_image_copy(), trail.as_image_copy(), ext);
+
+    // 5. Added over the frame.
+    let rect = final_rect(c);
+    let g = gs_per_px(c);
+    let mut u = Uniform::new().color(power << 24);
+    u.size = [c.px[0] as f32, c.px[1] as f32, 256.0, 112.0];
+    u.k = [g[0], g[1], 1.0, 0.0];
+    u.m = [0.0, 0.0, 256.0, 112.0];
+    let target = c.color.clone();
+    pass(c, "post bloom add", "fs_bloom_add", &target, Inputs { src: &out, aux: &frame, depth: None }, &u, Some(rect));
     true
 }

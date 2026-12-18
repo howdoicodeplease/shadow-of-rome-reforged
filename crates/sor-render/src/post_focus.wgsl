@@ -1,4 +1,5 @@
-// Native focus (SCREFC 4) and bloom glow (15): see post_focus.rs. Work
+// Native focus (SCREFC 4), star glare (8), bloom glow (15) and after
+// image (22): see post_focus.rs. Work
 // buffers hold GS units (0..255 per channel and alpha); the frame holds
 // rgb/255 and alpha/128 (see gs.wgsl).
 
@@ -247,3 +248,38 @@ fn fs_star_sum(i: FsOut) -> @location(0) vec4<f32> {
     return vec4<f32>(min(a.rgb + s.rgb, vec3<f32>(255.0)), s.a);
 }
 
+
+// After image 2: `aux` (the reduction) scaled by the alpha table (0) at
+// its green, the object-id table (1) at the frame's alpha (`src`, the
+// block's top-left pixel, rows clamped to sc.y..sc.w), then by the colour
+// (c_rate, modulate). Alpha: the object-id table's.
+@fragment
+fn fs_after_mask(i: FsOut) -> @location(0) vec4<f32> {
+    let p = floor(i.pos.xy);
+    let c = textureLoad(aux, vec2<i32>(p), 0);
+    var rgb = min(floor(c.rgb * table(u32(c.g)) / 128.0), vec3<f32>(255.0));
+    let fs = vec2<f32>(textureDimensions(src));
+    let gy = clamp(p.y * 2.0, u.sc.y, u.sc.w);
+    let q = vec2<i32>(floor(vec2<f32>(p.x * 2.0, gy) * fs / u.size.zw));
+    let fa = u32(clamp(round(textureLoad(src, q, 0).a * 128.0), 0.0, 255.0));
+    let oa = table(256u + fa);
+    rgb = min(floor(rgb * oa / 128.0), vec3<f32>(255.0));
+    rgb = min(floor(rgb * u.color.rgb / 128.0), vec3<f32>(255.0));
+    return vec4<f32>(rgb, oa);
+}
+
+// After image 3: last frame's result (`src`) added into `aux` per channel
+// times the colour (p_rate bytes) / 128 when k.x = 1; k.y = 1 replaces.
+@fragment
+fn fs_after_trail(i: FsOut) -> @location(0) vec4<f32> {
+    let p = vec2<i32>(floor(i.pos.xy));
+    let c = textureLoad(aux, p, 0);
+    if u.k.x == 0.0 {
+        return c;
+    }
+    let h = textureLoad(src, p, 0).rgb;
+    if u.k.y != 0.0 {
+        return vec4<f32>(h, c.a);
+    }
+    return vec4<f32>(min(c.rgb + floor(h * u.color.rgb / 128.0), vec3<f32>(255.0)), c.a);
+}

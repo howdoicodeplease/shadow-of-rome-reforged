@@ -14,11 +14,12 @@ use sor_sim::guest::Guest;
 use sor_sim::rt;
 
 /// The effects that take values from [`extra`], a bit per `SCREFC_ID_*`.
-pub const IDS: u32 = 1 << FOCUS | 1 << STAR_GLARE | 1 << BLOOM_GLOW;
+pub const IDS: u32 = 1 << FOCUS | 1 << STAR_GLARE | 1 << BLOOM_GLOW | 1 << AFTER_IMAGE;
 
 const FOCUS: u8 = 4;
 const STAR_GLARE: u8 = 8;
 const BLOOM_GLOW: u8 = 15;
+const AFTER_IMAGE: u8 = 22;
 
 /// `SCREFC_HDR::pModule`; `SCREFC_MODULE::pBase`, `size`.
 const HDR_MODULE: u32 = 0xc;
@@ -35,6 +36,7 @@ pub fn extra(g: &mut dyn Guest, this: u32, wk: u32, id: u8) -> Vec<u32> {
         FOCUS => focus(g, this, wk),
         BLOOM_GLOW => bloom_glow(g, wk),
         STAR_GLARE => star_glare(g, wk),
+        AFTER_IMAGE => after_image(g, wk),
         _ => None,
     }
     .unwrap_or_default()
@@ -148,6 +150,29 @@ fn bloom_glow(g: &mut dyn Guest, wk: u32) -> Option<Vec<u32>> {
         return None;
     }
     let mut out = vec![1, feedback, detail, color];
+    out.extend(&cluts[0]);
+    out.extend(&cluts[1]);
+    Some(out)
+}
+
+/// After image (`screfc_after_image` 0x2d8b40):
+/// `[1, count, c_rate, p_rate, power, attr, alpha CLUT alpha * 256,
+/// object-id CLUT alpha * 256]`. `count` is the frames drawn since the
+/// module was built (`update_after_image` 0x2d8a10: none accumulate the
+/// trail on the first); `attr` bit 4 replaces instead of adding the trail.
+fn after_image(g: &mut dyn Guest, wk: u32) -> Option<Vec<u32>> {
+    let cluts = module_cluts(g, wk);
+    if cluts.len() < 2 {
+        return None;
+    }
+    let mut out = vec![
+        1,
+        g.read_u32(wk + 0x54),
+        g.read_u32(wk + 0x48),
+        g.read_u32(wk + 0x44),
+        g.read_u8(wk + 0x4d) as u32,
+        g.read_u16(wk + 4) as u32,
+    ];
     out.extend(&cluts[0]);
     out.extend(&cluts[1]);
     Some(out)
