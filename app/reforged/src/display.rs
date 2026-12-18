@@ -473,6 +473,9 @@ pub struct Display {
     pub sweat: u8,
     /// Blood on skin (`skin_blood = off|light|heavy`): 0, 1, 2.
     pub skin_blood: u8,
+    /// Strand hair shading (`strand_hair = on|off`), part of material
+    /// shading.
+    pub strand_hair: bool,
     /// Footprints, dust, wet surfaces, volumetric light, cloud shadows
     /// (`footprints`, `dust`, `wet_surfaces`, `volumetric_light`,
     /// `cloud_shadows`). All off by default and with the Original preset.
@@ -786,6 +789,7 @@ impl Display {
             eye_gloss: false,
             sweat: 0,
             skin_blood: 0,
+            strand_hair: false,
             world: Default::default(),
             hd_movies: true,
             language: Language::English,
@@ -1035,6 +1039,11 @@ impl Display {
                     Some(i) => self.skin_blood = i as u8,
                     None => eprintln!("display.ini: skin_blood {v} is not off, light or heavy"),
                 },
+                "strand_hair" => match v.trim().to_ascii_lowercase().as_str() {
+                    "on" | "yes" | "true" | "1" => self.strand_hair = true,
+                    "off" | "no" | "false" | "0" => self.strand_hair = false,
+                    v => eprintln!("display.ini: strand_hair {v} is not on or off"),
+                },
                 "detailed_models" => match v.trim().to_ascii_lowercase().as_str() {
                     "on" | "yes" | "true" | "1" => self.hd_models = true,
                     "off" | "no" | "false" | "0" => self.hd_models = false,
@@ -1235,6 +1244,7 @@ impl Display {
             self.eye_gloss = false;
             self.sweat = 0;
             self.skin_blood = 0;
+            self.strand_hair = false;
             self.tone_mapping = 0;
             self.fog = 0;
             self.motion_blur = 0;
@@ -1471,6 +1481,8 @@ impl Display {
              skin_sweat = {}\n\
              # blood on skin as characters are hurt (part of material shading): off, light or heavy\n\
              skin_blood = {}\n\
+             # strand hair: fine strands and hair highlights (part of material shading): on or off\n\
+             strand_hair = {}\n\
              # sand footprints and body marks (native renderer): on or off\n\
              footprints = {}\n\
              # dust kicked up by running steps, landings and falls (native renderer): on or off\n\
@@ -1588,6 +1600,7 @@ impl Display {
             if self.eye_gloss { "on" } else { "off" },
             SWEAT_LEVELS[self.sweat.min(2) as usize],
             SWEAT_LEVELS[self.skin_blood.min(2) as usize],
+            if self.strand_hair { "on" } else { "off" },
             if self.world.footprints { "on" } else { "off" },
             if self.world.dust { "on" } else { "off" },
             sor_render::WET_LEVELS[self.world.wet.min(3) as usize],
@@ -1969,6 +1982,7 @@ ambient_occlusion = ray-traced
             eye_gloss: false,
             sweat: 0,
             skin_blood: 0,
+            strand_hair: false,
             world: Default::default(),
             hd_movies: true,
             language: Language::English,

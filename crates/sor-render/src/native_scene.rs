@@ -190,6 +190,8 @@ pub(crate) struct NativeScene {
     skin: (bool, f32),
     /// Blood on skin, 0..1 (`set_skin_blood`).
     blood: f32,
+    /// Strand hair shading (`set_strand_hair`).
+    hair: bool,
     /// Meshes a mod has a detailed version of: (the game's, the detailed),
     /// so the switch can swap them back and forth.
     hd: HashMap<MeshKey, (std::sync::Arc<ModelMesh>, std::sync::Arc<ModelMesh>)>,
@@ -1037,7 +1039,19 @@ impl Renderer {
         };
         (m.eyes, m.sweat) = self.scene.skin;
         m.blood = self.scene.blood;
+        m.hair = self.scene.hair;
         self.scene.materials = Some(m);
+    }
+
+    /// Strand hair (F1 > Display > Strand hair; part of material shading):
+    /// fine strands and the two highlights of real hair on hair texels.
+    /// `SOR_STRAND_HAIR=0|1` wins.
+    pub fn set_strand_hair(&mut self, on: bool) {
+        let env = std::env::var("SOR_STRAND_HAIR").ok().map(|v| v.trim() == "1");
+        self.scene.hair = env.unwrap_or(on);
+        if let Some(m) = self.scene.materials.as_mut() {
+            m.hair = self.scene.hair;
+        }
     }
 
     /// Blood on skin (F1 > Display > Blood on skin; part of material
@@ -1068,9 +1082,11 @@ impl Renderer {
     fn material_maps_for(&mut self, tex0: u64, key: Option<u64>, ctx: &NativeCtx, mem: &LocalMemory) {
         let skin = self.scene.skin;
         let blood = self.scene.blood;
+        let hair = self.scene.hair || std::env::var("SOR_STRAND_HAIR").is_ok_and(|v| v.trim() == "1");
         let m = *self.scene.materials.get_or_insert_with(|| {
             let mut m = sor_native_rhi::Materials::from_env();
             (m.eyes, m.sweat) = skin;
+            m.hair = hair;
             // Without the app's setting (tools): SOR_SKIN_BLOOD=0..1.
             m.blood = if blood > 0.0 {
                 blood

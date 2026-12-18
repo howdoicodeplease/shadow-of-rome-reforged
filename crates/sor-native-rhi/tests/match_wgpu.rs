@@ -1135,6 +1135,18 @@ fn vulkan_material_shading() {
     let eye_blood = sor_native_rhi::Materials { on: true, blood: 1.0, ..Default::default() };
     let (f, _) = vk_picture(&dev, &q, &sh.ctx, &items, Some((&flat_n, &eye_m, eye_blood)));
     assert_eq!(diff(&a, &f, 0.0).1, 0, "blood on eye marks");
+    // Strand hair: hair texels (strand direction in the normal map's
+    // alpha) change with the switch; maps without hair don't.
+    let hair_n: Vec<u8> = (0..64).flat_map(|_| [128u8, 128, 255, 127]).collect();
+    let hair_m: Vec<u8> = (0..64).flat_map(|_| [140u8, 0, 255, 20]).collect();
+    let hair_on = sor_native_rhi::Materials { on: true, hair: true, ..Default::default() };
+    let (g, _) = vk_picture(&dev, &q, &sh.ctx, &items, Some((&hair_n, &hair_m, on)));
+    let (h, _) = vk_picture(&dev, &q, &sh.ctx, &items, Some((&hair_n, &hair_m, hair_on)));
+    let (worst, changed) = diff(&g, &h, 1.0 / 255.0);
+    eprintln!("strand hair: {changed} px changed, worst {worst}");
+    assert!(changed > 20, "strand hair changed nothing");
+    let (k, _) = vk_picture(&dev, &q, &sh.ctx, &items, Some((&bumpy_n, &skin_m, hair_on)));
+    assert_eq!(diff(&c, &k, 0.0).1, 0, "strand hair on texels without hair");
 }
 
 /// Material shading on a level group (`stage_material.wgsl`): off and

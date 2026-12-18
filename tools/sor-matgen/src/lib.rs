@@ -452,7 +452,8 @@ pub struct MaterialSet {
     pub height: u32,
     /// sRGB RGBA8, alpha copied from the colour.
     pub albedo: Vec<u8>,
-    /// RGB8, 128 = 0.
+    /// RGBA8, 128 = 0. Alpha: 255, or on hair texels the direction the
+    /// strands run in texture space (`hair_flow`), for strand hair shading.
     pub normal: Vec<u8>,
     pub roughness: Vec<u8>,
     pub metal: Vec<u8>,
@@ -514,7 +515,7 @@ pub fn build(
         .map(|i| (mean_sq[i] - mean[i] * mean[i]).max(0.0).sqrt())
         .collect();
     // Streakiness (wood grain, hair): coherence of the structure tensor.
-    let coherence = coherence(&lum, w, h, r_local);
+    let (coherence, flow) = tensor(&lum, w, h, r_local);
 
     // Relief and cavities from the existing heuristic (tiles, like the game).
     let derived = derive_maps(width, height, rgba, DeriveOptions::default());
@@ -523,7 +524,7 @@ pub fn build(
         width,
         height,
         albedo: Vec::with_capacity(n * 4),
-        normal: Vec::with_capacity(n * 3),
+        normal: Vec::with_capacity(n * 4),
         roughness: Vec::with_capacity(n),
         metal: Vec::with_capacity(n),
         ao: Vec::with_capacity(n),
@@ -593,6 +594,7 @@ pub fn build(
             set.normal
                 .push(((c * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
         }
+        set.normal.push(if class == Class::Hair { hair_flow(flow[i], w, h) } else { 255 });
         let hgt = 0.5 + (derived.height_map[i] - 0.5) * s.min(1.5);
         set.height_map.push(unit(hgt));
 
@@ -636,9 +638,27 @@ fn unit(v: f32) -> u8 {
     (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
 }
 
+/// The strand direction of a hair texel as the normal map's alpha: the
+/// angle of the strands in uv space (u right, v down), 0..pi, as 0..254
+/// (255 = not hair). `angle` is the gradient direction in texels.
+pub fn hair_flow(angle: f32, w: usize, h: usize) -> u8 {
+    // Strands run across the gradient; texels to uv (non-square textures).
+    let a = angle + std::f32::consts::FRAC_PI_2;
+    let (du, dv) = (a.cos() / w as f32, a.sin() / h as f32);
+    let mut phi = dv.atan2(du);
+    if phi < 0.0 {
+        phi += std::f32::consts::PI;
+    }
+    if phi >= std::f32::consts::PI {
+        phi -= std::f32::consts::PI;
+    }
+    ((phi / std::f32::consts::PI * 254.0).round() as u32).min(254) as u8
+}
+
 /// Coherence (0 = isotropic, 1 = all gradients one way) of the luminance
-/// gradients around each texel.
-fn coherence(lum: &[f32], w: usize, h: usize, radius: usize) -> Vec<f32> {
+/// gradients around each texel, and their main direction (radians, in
+/// texels, x right, y down).
+fn tensor(lum: &[f32], w: usize, h: usize, radius: usize) -> (Vec<f32>, Vec<f32>) {
     let at = |x: isize, y: isize| {
         lum[(y.rem_euclid(h as isize) as usize) * w + x.rem_euclid(w as isize) as usize]
     };
@@ -659,7 +679,7 @@ fn coherence(lum: &[f32], w: usize, h: usize, radius: usize) -> Vec<f32> {
         blur(&yy, w, h, radius),
         blur(&xy, w, h, radius),
     );
-    (0..n)
+    let coh = (0..n)
         .map(|i| {
             let tr = xx[i] + yy[i];
             if tr < 1e-6 {
@@ -667,7 +687,9 @@ fn coherence(lum: &[f32], w: usize, h: usize, radius: usize) -> Vec<f32> {
             }
             (((xx[i] - yy[i]).powi(2) + 4.0 * xy[i] * xy[i]).sqrt() / tr).clamp(0.0, 1.0)
         })
-        .collect()
+        .collect();
+    let dir = (0..n).map(|i| 0.5 * (2.0 * xy[i]).atan2(xx[i] - yy[i])).collect();
+    (coh, dir)
 }
 
 /// Fuzzy class weights for one texel; returns the dominant class and the
@@ -840,11 +862,11 @@ pub const SUFFIXES: [&str; 7] = [
 
 /// Writes every map as `<dir>/<stem><suffix>.png` (`_albedo` last).
 pub fn write_set(dir: &Path, stem: &str, set: &MaterialSet) -> Result<(), String> {
-    use png::ColorType::{Grayscale, Rgb, Rgba};
+    use png::ColorType::{Grayscale, Rgba};
     fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let (w, h) = (set.width, set.height);
     let p = |s: &str| dir.join(format!("{stem}{s}.png"));
-    write_png(&p("_normal"), w, h, Rgb, &set.normal)?;
+    write_png(&p("_normal"), w, h, Rgba, &set.normal)?;
     write_png(&p("_roughness"), w, h, Grayscale, &set.roughness)?;
     write_png(&p("_metal"), w, h, Grayscale, &set.metal)?;
     write_png(&p("_ao"), w, h, Grayscale, &set.ao)?;
@@ -937,7 +959,7 @@ pub fn preview_lit(set: &MaterialSet, light_dir: [f32; 3]) -> Vec<u8> {
     let mut out = Vec::with_capacity(n * 3);
     for i in 0..n {
         let alb = [0, 1, 2].map(|c| srgb_to_linear(set.albedo[i * 4 + c] as f32 / 255.0));
-        let nt = [0, 1, 2].map(|c| set.normal[i * 3 + c] as f32 / 255.0 * 2.0 - 1.0);
+        let nt = [0, 1, 2].map(|c| set.normal[i * 4 + c] as f32 / 255.0 * 2.0 - 1.0);
         let nn = normalize(nt);
         let rough = set.roughness[i] as f32 / 255.0;
         let metal = set.metal[i] as f32 / 255.0;
@@ -970,6 +992,23 @@ pub fn preview_classes(set: &MaterialSet) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hair_flow_runs_across_the_stripes() {
+        // Vertical stripes: luminance changes along x, strands run along v.
+        let (w, h) = (64, 64);
+        let lum: Vec<f32> = (0..w * h).map(|i| if (i % w) / 2 % 2 == 0 { 0.2 } else { 0.8 }).collect();
+        let (coh, dir) = tensor(&lum, w, h, 2);
+        let i = 32 * w + 32;
+        assert!(coh[i] > 0.9, "{}", coh[i]);
+        let f = hair_flow(dir[i], w, h);
+        assert!((f as i32 - 127).abs() <= 2, "{f}");
+        // Horizontal stripes: strands along u (0 or pi).
+        let lum: Vec<f32> = (0..w * h).map(|i| if (i / w) / 2 % 2 == 0 { 0.2 } else { 0.8 }).collect();
+        let (_, dir) = tensor(&lum, w, h, 2);
+        let f = hair_flow(dir[i], w, h);
+        assert!(f <= 2 || f >= 252, "{f}");
+    }
+
     use super::*;
 
     #[test]
@@ -1050,7 +1089,7 @@ mod tests {
         assert_eq!(a, b);
         let n = (w * h) as usize;
         assert_eq!(a.albedo.len(), n * 4);
-        assert_eq!(a.normal.len(), n * 3);
+        assert_eq!(a.normal.len(), n * 4);
         for m in [&a.roughness, &a.metal, &a.ao, &a.height_map, &a.sss] {
             assert_eq!(m.len(), n);
         }

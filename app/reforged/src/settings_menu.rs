@@ -169,6 +169,8 @@ enum Item {
     Sweat,
     /// Blood on skin off / light / heavy (`Display::skin_blood`).
     SkinBlood,
+    /// Strand hair on / off (`Display::strand_hair`).
+    StrandHair,
     /// Tone mapping off / filmic / ACES (`Display::tone_mapping`).
     ToneMapping,
     /// Auto exposure on / off (`Display::auto_exposure`).
@@ -347,7 +349,7 @@ fn items(tab: usize) -> Vec<Item> {
     use Item::*;
     match tab {
         0 => {
-            let mut v = vec![Header("Screen"), Mode, Resolution, Aspect, HudArea, Shape2d, Fov, Cutscenes, Menus, TitleScreen, Text, HudRenderer, TextureSource, Fps, FpsGraph, FpsCap, VSync, Inbetween, Renderer3d, Meshlets, Header("Ray tracing"), RayTracing, RayTracingStyle, PathTracing, RayReconstruction, Parallax, Materials, EyeGloss, Sweat, SkinBlood, HdModels, Header("Anti-aliasing"), AntiAliasing, Upscaling, Sharpening, Header("Light and colour"), ToneMapping, AutoExposure, Fog, VolumetricLight, CloudShadows, Hdr, HdrBrightness, Header("World"), DrawDistance, Shadows, ShadowOverlap, Bodies, BloodPools, Footprints, Dust, WetSurfaces];
+            let mut v = vec![Header("Screen"), Mode, Resolution, Aspect, HudArea, Shape2d, Fov, Cutscenes, Menus, TitleScreen, Text, HudRenderer, TextureSource, Fps, FpsGraph, FpsCap, VSync, Inbetween, Renderer3d, Meshlets, Header("Ray tracing"), RayTracing, RayTracingStyle, PathTracing, RayReconstruction, Parallax, Materials, EyeGloss, Sweat, SkinBlood, StrandHair, HdModels, Header("Anti-aliasing"), AntiAliasing, Upscaling, Sharpening, Header("Light and colour"), ToneMapping, AutoExposure, Fog, VolumetricLight, CloudShadows, Hdr, HdrBrightness, Header("World"), DrawDistance, Shadows, ShadowOverlap, Bodies, BloodPools, Footprints, Dust, WetSurfaces];
             // Upscaled texture set, first in World (its own line, so other rows' edits merge).
             if let Some(i) = v.iter().position(|x| matches!(x, DrawDistance)) {
                 v.insert(i, Textures);
@@ -1115,6 +1117,10 @@ impl SettingsMenu {
             Item::SkinBlood => {
                 d.skin_blood = cycle(d.skin_blood.min(2) as usize, 3) as u8;
                 sor_machine::native::blood::set_enabled(d.skin_blood > 0);
+                fx.rt = true;
+            }
+            Item::StrandHair => {
+                d.strand_hair = !d.strand_hair;
                 fx.rt = true;
             }
             Item::Footprints => {
@@ -2732,6 +2738,7 @@ fn save(item: Item, ctx: &mut Ctx) {
         | Item::EyeGloss
         | Item::Sweat
         | Item::SkinBlood
+        | Item::StrandHair
         | Item::Footprints
         | Item::Dust
         | Item::WetSurfaces
@@ -2856,6 +2863,7 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::EyeGloss => "Eye and teeth gloss".into(),
         Item::Sweat => "Skin sweat".into(),
         Item::SkinBlood => "Blood on skin".into(),
+        Item::StrandHair => "Strand hair".into(),
         Item::Footprints => "Footprints in sand".into(),
         Item::Dust => "Dust".into(),
         Item::WetSurfaces => "Wet surfaces".into(),
@@ -3077,6 +3085,7 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         Item::EyeGloss => if d.eye_gloss { "On" } else { "Off" }.into(),
         Item::Sweat => ["Off", "Light", "Heavy"][d.sweat.min(2) as usize].into(),
         Item::SkinBlood => ["Off", "Light", "Heavy"][d.skin_blood.min(2) as usize].into(),
+        Item::StrandHair => if d.strand_hair { "On" } else { "Off" }.into(),
         Item::Footprints => if d.world.footprints { "On" } else { "Off" }.into(),
         Item::Dust => if d.world.dust { "On" } else { "Off" }.into(),
         Item::WetSurfaces => ["Off", "Damp", "Puddles", "Rain"][d.world.wet.min(3) as usize].into(),
@@ -3259,6 +3268,7 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::Hdr => "HDR output for an HDR display (turn HDR on in Windows display settings): highlights go brighter than white, up to your display's peak. HDR10 suits most displays and works with frame generation; scRGB is the same picture in 16-bit. Takes effect once the game presents through its own Vulkan / Direct3D 12 window, which is being finished now; until then the picture stays SDR.".into(),
         Item::HdrBrightness => "With HDR: how bright white menus, text and the game's normal brightness are, in nits. Raise it in a bright room, lower it in the dark. Highlights above that use the rest of your display's range.".into(),
         Item::EyeGloss => "Wet, sharp highlights on eyes and a soft sheen on teeth, where the material pack marks them (eye and teeth boxes in mods\\pbr-materials\\materials.txt). Part of Material shading: needs it on.".into(),
+        Item::StrandHair => "Hair gets fine strands and the two shiny highlights real hair has, running the way the hair is painted. Only the picture changes. Part of Material shading: needs it on.".into(),
         Item::SkinBlood => "Wet, dark red blood spreads over a fighter's skin as they lose life, the player and enemies alike, stronger on Heavy. Only the picture changes. Part of Material shading: needs it on.".into(),
         Item::Sweat => "A damp sheen on skin that catches the light, stronger on Heavy. Part of Material shading: needs it on.".into(),
         Item::HdModels => "Draws the high-detail versions of characters and props that mods bring (remade models in a mod's hd-models folder, built with sor-extract --hd) in place of the game's own. Only the picture changes: the game loads, animates and plays with its original models. Native renderer only.".into(),

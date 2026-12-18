@@ -65,7 +65,8 @@ pub struct MaterialParams {
     /// Specular, subsurface, normal and AO strength.
     pub tune: [f32; 4],
     /// x: eye and teeth gloss (1 on), y: skin sweat (0..1), z: blood on
-    /// skin (0..1, the setting times how hurt this character is), w unused.
+    /// skin (0..1, the setting times how hurt this character is), w: strand
+    /// hair shading (1 on).
     pub extra: [f32; 4],
 }
 
@@ -84,18 +85,22 @@ pub struct Materials {
     /// Blood on skin, 0..1 (F1 > Display > Blood on skin); per draw it is
     /// scaled by how hurt the character is (`Prep::blood`).
     pub blood: f32,
+    /// Strand hair shading (F1 > Display > Strand hair): fine strands and
+    /// two hair highlights along the strand direction sor-matgen stores in
+    /// the normal map's alpha on hair texels.
+    pub hair: bool,
 }
 
 impl Default for Materials {
     fn default() -> Self {
-        Materials { on: false, specular: 1.0, subsurface: 1.0, normal: 1.0, ao: 1.0, eyes: false, sweat: 0.0, blood: 0.0 }
+        Materials { on: false, specular: 1.0, subsurface: 1.0, normal: 1.0, ao: 1.0, eyes: false, sweat: 0.0, blood: 0.0, hair: false }
     }
 }
 
 impl Materials {
     /// `MaterialParams::extra` for these settings.
     pub fn extra(&self) -> [f32; 4] {
-        [self.eyes as u32 as f32, self.sweat.clamp(0.0, 1.0), 0.0, 0.0]
+        [self.eyes as u32 as f32, self.sweat.clamp(0.0, 1.0), 0.0, self.hair as u32 as f32]
     }
 
     /// `SOR_MATERIALS=1` turns it on; `SOR_MATERIALS=spec,sss,normal,ao`
@@ -120,13 +125,13 @@ impl Materials {
 }
 
 /// A texture's material maps for `model_material.wgsl`: RGBA8 `normal`
-/// (rgb) and `rmas` (roughness, metal, AO, subsurface), both at the normal
+/// (rgb; alpha: hair strand direction, 255 elsewhere) and `rmas` (roughness, metal, AO, subsurface), both at the normal
 /// map's size. `maps` are (kind, width, height, RGBA8 texels as the pack
 /// loader stores them: r in the low byte). `None` without a normal map.
 pub fn material_layers(maps: &[(&str, u32, u32, &[u32])]) -> Option<(u32, u32, Vec<u8>, Vec<u8>)> {
     let &(_, w, h, nt) = maps.iter().find(|m| m.0 == "normal" && m.1 > 0 && m.2 > 0 && m.3.len() >= (m.1 * m.2) as usize)?;
     let n = (w * h) as usize;
-    let normal: Vec<u8> = nt[..n].iter().flat_map(|&t| [t as u8, (t >> 8) as u8, (t >> 16) as u8, 255]).collect();
+    let normal: Vec<u8> = nt[..n].iter().flat_map(|&t| [t as u8, (t >> 8) as u8, (t >> 16) as u8, (t >> 24) as u8]).collect();
     // Each grey map resampled (nearest) to the normal map's size.
     let grey = |kind: &str, default: u8| -> Vec<u8> {
         match maps.iter().find(|m| m.0 == kind && m.1 > 0 && m.2 > 0 && m.3.len() >= (m.1 * m.2) as usize) {
@@ -845,13 +850,15 @@ mod tests {
 
     #[test]
     fn material_layers_pack_and_resample() {
-        let normal = [0x00ff_8080u32; 4]; // 2x2
+        // 2x2; the last texel is hair (strand direction in alpha).
+        let normal = [0xffff_8080u32, 0xffff_8080, 0xffff_8080, 0x40ff_8080];
         let rough = [0x40u32]; // 1x1
         let sss = [0x10u32, 0x20, 0x30, 0x40];
         let maps: Vec<(&str, u32, u32, &[u32])> = vec![("normal", 2, 2, &normal), ("roughness", 1, 1, &rough), ("sss", 2, 2, &sss)];
         let (w, h, n, rmas) = material_layers(&maps).unwrap();
         assert_eq!((w, h), (2, 2));
         assert_eq!(&n[..4], &[0x80, 0x80, 0xff, 255]);
+        assert_eq!(&n[12..], &[0x80, 0x80, 0xff, 0x40]);
         // roughness everywhere 0x40, metal 0, AO 255, sss per texel.
         assert_eq!(&rmas[..8], &[0x40, 0, 255, 0x10, 0x40, 0, 255, 0x20]);
         assert!(material_layers(&[("roughness", 1, 1, &rough)]).is_none());

@@ -24,12 +24,14 @@ struct MatParams {
     // w: AO strength.
     tune: vec4<f32>,
     // x: eye and teeth gloss on (1) or off (0), y: skin sweat (0..1),
-    // z: blood on skin (0..1: the setting times how hurt this one is).
+    // z: blood on skin (0..1: the setting times how hurt this one is),
+    // w: strand hair on (1) or off (0).
     extra: vec4<f32>,
 };
 
 @group(2) @binding(0) var<uniform> M: MatParams;
-// rgb: tangent-space normal (+y along +v), a unused.
+// rgb: tangent-space normal (+y along +v), a: on hair texels the strand
+// direction in uv space (0..254/255 = 0..pi), 255 elsewhere.
 @group(2) @binding(1) var nmap: texture_2d<f32>;
 // r: roughness, g: metal, b: AO, a: subsurface.
 @group(2) @binding(2) var rmas: texture_2d<f32>;
@@ -88,7 +90,8 @@ fn fs_material(i: VOut) -> @location(0) vec4<f32> {
     let t = dp2perp * du1.x + dp1perp * du2.x;
     let b = dp2perp * du1.y + dp1perp * du2.y;
     let inv = inverseSqrt(max(max(dot(t, t), dot(b, b)), 1e-20));
-    let tn = textureSample(nmap, msamp, uv).xyz * 2.0 - 1.0;
+    let ns = textureSample(nmap, msamp, uv);
+    let tn = ns.xyz * 2.0 - 1.0;
     let s = M.tune.z;
     let mapped = t * inv * tn.x * s + b * inv * tn.y * s + n * max(tn.z, 0.05);
     if (dot(mapped, mapped) > 1e-8) {
@@ -145,6 +148,35 @@ fn fs_material(i: VOut) -> @location(0) vec4<f32> {
         sss = sss * (1.0 - 0.7 * blood);
         spec_k *= 1.0 + blood * 0.6;
     }
+    // Strand hair: the painted hair gets fine strands running the way
+    // sor-matgen found the texture's streaks run, and the two highlights
+    // of real hair (Kajiya-Kay along the strand tangent, Scheuermann's
+    // shifted pair: a white one and a coloured one further along).
+    var hair = 0.0;
+    var ht = vec3(0.0);
+    var strand = 0.5;
+    if (M.extra.w > 0.5 && !special && ns.a < 0.998) {
+        hair = 1.0 - smoothstep(0.97, 0.998, ns.a);
+        let phi = ns.a * (255.0 / 254.0) * 3.14159265;
+        let du = vec2(cos(phi), sin(phi));
+        let tt = t * du.x + b * du.y;
+        let tp = tt - n * dot(tt, n);
+        if (dot(tp, tp) > 1e-12) {
+            ht = normalize(tp);
+        } else {
+            hair = 0.0;
+        }
+        // Strand pattern in texels of the map: thin across, long along.
+        let dims = vec2<f32>(textureDimensions(nmap));
+        let along_t = normalize(du * dims);
+        let across_t = vec2(-along_t.y, along_t.x);
+        let p = uv * dims;
+        let q2 = vec2(dot(p, across_t) * 2.5, dot(p, along_t) * 0.12);
+        // Fade the strands out where they would shimmer (far away).
+        let fade = 1.0 - smoothstep(0.6, 1.6, length(fwidth(q2.x)));
+        strand = mix(0.5, blood_noise(q2) * 0.7 + blood_noise(q2 * vec2(2.3, 1.7) + vec2(3.1, 7.7)) * 0.3, fade);
+        tc = tc * (1.0 + (strand - 0.5) * 0.55 * hair);
+    }
     let v = normalize(M.eye.xyz - wp);
     let n_dot_v = max(dot(n, v), 1e-4);
     let a = rough * rough;
@@ -178,7 +210,18 @@ fn fs_material(i: VOut) -> @location(0) vec4<f32> {
             let h = normalize(l + v);
             let v_dot_h = max(dot(v, h), 0.0);
             let f = f0 + (vec3(1.0) - f0) * pow(1.0 - v_dot_h, 5.0);
-            spec += col * f * (ggx(max(dot(n, h), 0.0), a) * smith(n_dot_l, n_dot_v, a) * n_dot_l * spec_k);
+            var sp = f * (ggx(max(dot(n, h), 0.0), a) * smith(n_dot_l, n_dot_v, a) * n_dot_l * spec_k);
+            if (hair > 0.0) {
+                let t1 = normalize(ht - n * 0.08);
+                let t2 = normalize(ht + n * 0.12);
+                let c1 = dot(t1, h);
+                let c2 = dot(t2, h);
+                let s1 = pow(sqrt(max(1.0 - c1 * c1, 0.0)), 90.0);
+                let s2 = pow(sqrt(max(1.0 - c2 * c2, 0.0)), 22.0);
+                let kk = (vec3(s1 * 0.22) + tc * (s2 * 0.3 * (0.4 + strand))) * smoothstep(0.0, 0.3, n_dot_l);
+                sp = mix(sp, kk, hair);
+            }
+            spec += col * sp;
         }
     }
     // Metals get their colour from reflection: a little of the ambient,
