@@ -140,6 +140,12 @@ pub struct PcSave {
     /// More than ten saves ([`crate::shelf`]): the save folder, set by the
     /// host while the option is on. `None`: the game's ten files only.
     pub shelf_root: Option<std::path::PathBuf>,
+    /// Frames the title has drawn (`classTITLE_TASK::title_trans` calls,
+    /// wrapping): the host's Load Game shows "Loading" until these stop.
+    pub title_frames: u64,
+    /// The load of a pick hit an error the game shows (a damaged save):
+    /// the host steps aside for the game's message.
+    pub load_error: bool,
 }
 
 impl PcSave {
@@ -158,6 +164,12 @@ impl PcSave {
         self.loading = None;
         self.browser_open = false;
         self.pick = None;
+        self.load_error = false;
+    }
+
+    /// A picked card file is still being read by the game's load.
+    pub fn load_running(&self) -> bool {
+        self.loading.is_some()
     }
 }
 
@@ -437,6 +449,7 @@ pub(crate) fn hook(cx: &mut crate::Ctx, addr: u32, int: &[u64], float: &[Ps2F32]
                 Some(Pick::File(f)) => {
                     let ps = &mut cx.m().pc_save;
                     ps.browser_open = false;
+                    ps.load_error = false;
                     ps.loading = Some(f);
                     ps.auto = true;
                     load_step(cx, addr, int, float)
@@ -479,6 +492,11 @@ pub(crate) fn hook(cx: &mut crate::Ctx, addr: u32, int: &[u64], float: &[Ps2F32]
         }
         TITLE_TASK_INIT => {
             cx.m().pc_save.file = None;
+            None
+        }
+        crate::title_screen::TITLE_TRANS => {
+            let ps = &mut cx.m().pc_save;
+            ps.title_frames = ps.title_frames.wrapping_add(1);
             None
         }
         TITLE_TO_CONTINUE => {
@@ -542,6 +560,8 @@ fn load_step(cx: &mut crate::Ctx, addr: u32, int: &[u64], float: &[Ps2F32]) -> O
         ps.auto = false;
         if done {
             ps.loading = None;
+        } else {
+            ps.load_error = true;
         }
     }
     r

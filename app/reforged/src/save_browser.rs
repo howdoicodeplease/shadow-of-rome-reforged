@@ -9,7 +9,9 @@
 //! and play time.
 //!
 //! Up / Down (d-pad, stick, arrows) or the pointer pick a line; Cross,
-//! Enter or a click loads it; Triangle / Circle / Esc go back. A card file
+//! Enter or a click loads it (the list then stays up, that line lit, with
+//! "Loading", taking no buttons, until the game is in); Triangle / Circle
+//! / Esc go back. A card file
 //! is read by the game's own load, with no screen ([`Pick::File`]); a
 //! snapshot is handed to the host ([`SaveBrowser::take_snapshot`]) and the
 //! title goes back to its menu under it.
@@ -319,7 +321,33 @@ pub struct SaveBrowser {
     painted: Option<(u32, u32, [i32; 4])>,
     /// The frame kept when the last mission ended, for the next save.
     pub pending_thumb: Option<Thumb>,
+    /// A save was picked and the game is loading it: the list stays up
+    /// with that line lit and "Loading", and takes every button, until
+    /// the game has left the title.
+    loading: Option<Loading>,
 }
+
+/// The wait after a pick (see [`SaveBrowser::loading`]).
+struct Loading {
+    since: Instant,
+    /// The title's frame count last seen, and ticks it has not moved.
+    title_frames: u64,
+    title_still: u32,
+    /// Ticks the title kept drawing after the game's load finished.
+    title_after_load: u32,
+    /// The dots' step, to repaint as they move.
+    dots: u32,
+}
+
+/// Ticks with no title frame before the title counts as gone.
+const TITLE_GONE_TICKS: u32 = 6;
+/// Ticks the title may keep drawing once the save is read (its own
+/// fade-out on the way into the game) before it counts as back at its
+/// menu (a load that ended without going in).
+const TITLE_AFTER_LOAD_TICKS: u32 = 240;
+/// Never wait longer than this behind "Loading" (the game's own screens
+/// then show as before).
+const LOADING_MAX: Duration = Duration::from_secs(45);
 
 impl SaveBrowser {
     pub fn new(save_root: Option<PathBuf>) -> SaveBrowser {
@@ -340,6 +368,7 @@ impl SaveBrowser {
             dirty: true,
             painted: None,
             pending_thumb: None,
+            loading: None,
         }
     }
 
@@ -378,6 +407,9 @@ impl SaveBrowser {
     /// answers the game on a choice. Returns true while the list is up
     /// (the game's buttons are then held back).
     pub fn before_frame(&mut self, m: &mut Machine, pad: &sor_platform::pad::PadInput, pointer: Option<(f32, f32)>, moved: bool, clicked: bool) -> bool {
+        if self.loading.is_some() {
+            return self.loading_step(m);
+        }
         let want = m.pc_save.browser_open && m.pc_save.pick.is_none();
         if want && !self.active {
             self.open(m.pc_save.shelf_root.is_some());
@@ -443,6 +475,7 @@ impl SaveBrowser {
         } else if choose {
             if let Some(e) = self.entries.get(self.cursor) {
                 println!("reforged: loading {}", e.title);
+                let mut wait = true;
                 match &e.source {
                     Source::Card(f) => m.pc_save.pick = Some(Pick::File(*f)),
                     Source::Shelf(id) => {
@@ -453,19 +486,71 @@ impl SaveBrowser {
                             Some(Ok(f)) => Pick::File(f),
                             Some(Err(e)) => {
                                 eprintln!("reforged: could not load the shelved save: {e}");
+                                wait = false;
                                 Pick::Cancel
                             }
-                            None => Pick::Cancel,
+                            None => {
+                                wait = false;
+                                Pick::Cancel
+                            }
                         });
                     }
                     Source::Snapshot(p) => {
+                        // Loaded by the host at once, after this tick.
                         self.snapshot = Some(p.clone());
                         m.pc_save.pick = Some(Pick::Cancel);
+                        wait = false;
                     }
                 }
-                self.active = false;
+                if wait {
+                    // Stay up, lit, until the game is in.
+                    self.loading = Some(Loading { since: Instant::now(), title_frames: m.pc_save.title_frames, title_still: 0, title_after_load: 0, dots: 0 });
+                    m.pc_save.load_error = false;
+                } else {
+                    self.active = false;
+                }
                 self.dirty = true;
             }
+        }
+        true
+    }
+
+    /// While a picked save loads: every button is held back, the list
+    /// stays up with "Loading"; it goes once the title is gone and the
+    /// game shows something new (an area, a scene, a movie), or the game
+    /// has an error to show.
+    fn loading_step(&mut self, m: &mut Machine) -> bool {
+        let Some(l) = &mut self.loading else { return false };
+        let tf = m.pc_save.title_frames;
+        if tf == l.title_frames {
+            l.title_still = l.title_still.saturating_add(1);
+        } else {
+            l.title_frames = tf;
+            l.title_still = 0;
+        }
+        let dots = (l.since.elapsed().as_millis() / 300) as u32 % 4;
+        if dots != l.dots {
+            l.dots = dots;
+            self.dirty = true;
+        }
+        if !m.pc_save.load_running() && l.title_still == 0 {
+            l.title_after_load = l.title_after_load.saturating_add(1);
+        }
+        let t = sor_machine::transition::travel(m);
+        let w = Wait {
+            load_error: m.pc_save.load_error,
+            list_again: m.pc_save.browser_open,
+            title_gone: l.title_still >= TITLE_GONE_TICKS,
+            shown: !t.covered && !t.darkening || t.movie,
+            title_after_load: l.title_after_load,
+            elapsed: l.since.elapsed(),
+        };
+        if let Some(why) = w.done() {
+            println!("reforged: Load Game: loading done ({why}, {} ms)", l.since.elapsed().as_millis());
+            self.loading = None;
+            self.active = false;
+            self.dirty = true;
+            return false;
         }
         true
     }
@@ -559,13 +644,18 @@ impl SaveBrowser {
             text(&mut c, Face::Belleza, sy(0.032), sx(bx + 0.03), sy(LIST_Y + 0.08), "No saves yet.", SOFT);
             text(&mut c, Face::Belleza, sy(0.026), sx(bx + 0.03), sy(LIST_Y + 0.13), "The game saves by itself after each mission; F5 makes a quick save.", FAINT);
         }
+        let loading = self.loading.as_ref().map(|l| l.dots);
         for r in 0..ROWS {
             let i = self.top + r;
             let Some(e) = self.entries.get(i) else { break };
             let lit = i == self.cursor;
             let ry = LIST_Y + ROW_H * r as f32;
             let (rx, rw, rh) = (bx + 0.02, bw - 0.08, ROW_H - 0.012);
-            if lit {
+            if lit && loading.is_some() {
+                // Chosen: a stronger fill and a thicker gold frame.
+                c.rrect(sx(rx), sy(ry), sx(rw), sy(rh), sy(0.008), [0.62, 0.45, 0.18, 0.55]);
+                c.rrect_line(sx(rx), sy(ry), sx(rw), sy(rh), sy(0.008), (ph * 0.004).max(2.0), GOLD);
+            } else if lit {
                 c.rrect(sx(rx), sy(ry), sx(rw), sy(rh), sy(0.008), [0.55, 0.40, 0.18, 0.35]);
                 c.rrect_line(sx(rx), sy(ry), sx(rw), sy(rh), sy(0.008), (ph * 0.002).max(1.0), [GOLD[0], GOLD[1], GOLD[2], 0.9]);
             } else {
@@ -614,6 +704,13 @@ impl SaveBrowser {
                 line.push("On the shelf".into());
             }
             text(&mut c, Face::Belleza, sy(0.026), wx, ty + sy(0.11), &line.join("  ·  "), FAINT);
+            if lit && loading.is_some() {
+                c.text_right(f, Face::Cinzel, sy(0.034), sx(rx + rw - 0.015), ty + sy(0.105), "Loading", GOLD);
+            }
+            if loading.is_some() && !lit {
+                // Dim the others.
+                c.rrect(sx(rx), sy(ry), sx(rw), sy(rh), sy(0.008), [0.02, 0.015, 0.01, 0.6]);
+            }
         }
         // Scroll arrows.
         let ax = bx + bw - 0.035;
@@ -624,9 +721,43 @@ impl SaveBrowser {
             let dy = LIST_Y + ROW_H * ROWS as f32;
             c.triangle((sx(ax - 0.015), sy(dy + 0.002)), (sx(ax + 0.015), sy(dy + 0.002)), (sx(ax), sy(dy + 0.025)), GOLD);
         }
-        text(&mut c, Face::Belleza, sy(0.028), sx(bx + 0.03), sy(FOOT_Y), "Back", SOFT);
-        c.text_right(f, Face::Belleza, sy(0.028), sx(bx + bw - 0.03), sy(FOOT_Y), "Load", SOFT);
+        if let Some(d) = loading {
+            let t = format!("Loading save{}", ".".repeat(d as usize));
+            text(&mut c, Face::Belleza, sy(0.028), sx(bx + 0.03), sy(FOOT_Y), &t, GOLD);
+        } else {
+            text(&mut c, Face::Belleza, sy(0.028), sx(bx + 0.03), sy(FOOT_Y), "Back", SOFT);
+            c.text_right(f, Face::Belleza, sy(0.028), sx(bx + bw - 0.03), sy(FOOT_Y), "Load", SOFT);
+        }
         Some((c, x0 as u32, y0 as u32))
+    }
+}
+
+/// What the wait after a pick looks at, each tick.
+struct Wait {
+    load_error: bool,
+    list_again: bool,
+    title_gone: bool,
+    shown: bool,
+    title_after_load: u32,
+    elapsed: Duration,
+}
+
+impl Wait {
+    /// Why the wait is over, if it is.
+    fn done(&self) -> Option<&'static str> {
+        if self.load_error {
+            Some("the game has a message about the save")
+        } else if self.list_again {
+            Some("back at the list")
+        } else if self.title_gone && self.shown {
+            Some("in the game")
+        } else if self.title_after_load >= TITLE_AFTER_LOAD_TICKS {
+            Some("the title stayed after the load")
+        } else if self.elapsed > LOADING_MAX {
+            Some("waited too long")
+        } else {
+            None
+        }
     }
 }
 
@@ -640,6 +771,66 @@ enum Hit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loading_wait_ends_only_when_the_game_is_in() {
+        let w = |title_gone, shown| Wait { load_error: false, list_again: false, title_gone, shown, title_after_load: 0, elapsed: Duration::from_secs(1) };
+        // Title still up, or gone behind a black screen: keep waiting.
+        assert_eq!(w(false, true).done(), None);
+        assert_eq!(w(true, false).done(), None);
+        assert_eq!(w(true, true).done(), Some("in the game"));
+        let err = Wait { load_error: true, ..w(false, false) };
+        assert!(err.done().is_some());
+        let stuck = Wait { title_after_load: TITLE_AFTER_LOAD_TICKS, ..w(false, true) };
+        assert!(stuck.done().is_some());
+        let long = Wait { elapsed: LOADING_MAX + Duration::from_secs(1), ..w(false, false) };
+        assert!(long.done().is_some());
+    }
+
+    /// `SOR_LOAD_SHOTS=DIR`: the list as shown, and once a save is picked
+    /// (lit, "Loading"), as PNGs over a grey backdrop.
+    #[test]
+    fn loading_shots() {
+        let Some(dir) = std::env::var_os("SOR_LOAD_SHOTS").map(PathBuf::from) else { return };
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut b = SaveBrowser::new(None);
+        let thumb = Thumb((0..THUMB_W * THUMB_H).flat_map(|i| [(i % THUMB_W) as u8 / 2 + 60, 90, 70, 255]).collect());
+        b.entries = (0..5)
+            .map(|i| Entry {
+                source: Source::Card(i),
+                title: format!("Save {}", i + 1),
+                place: "Colosseum".into(),
+                level: "Normal".into(),
+                play_secs: Some(3600 + u32::from(i) * 600),
+                time: Some(1_797_600_000 - u64::from(i) * 86_400),
+                thumb: Some(thumb.clone()),
+            })
+            .collect();
+        b.active = true;
+        b.cursor = 1;
+        let (w, h) = (1280u32, 960u32);
+        let shot = |b: &mut SaveBrowser, name: &str| {
+            b.dirty = true;
+            let (c, _, _) = b.paint(w, h, [0.0, 0.0, w as f32, h as f32]).unwrap();
+            let px = c.straight();
+            let mut out = vec![0u8; px.len()];
+            for (o, p) in out.chunks_mut(4).zip(px.chunks(4)) {
+                let a = f32::from(p[3]) / 255.0;
+                for i in 0..3 {
+                    o[i] = (f32::from(p[i]) * a + 70.0 * (1.0 - a)) as u8;
+                }
+                o[3] = 255;
+            }
+            let f = std::fs::File::create(dir.join(name)).unwrap();
+            let mut enc = png::Encoder::new(std::io::BufWriter::new(f), c.w, c.h);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.write_header().unwrap().write_image_data(&out).unwrap();
+        };
+        shot(&mut b, "list.png");
+        b.loading = Some(Loading { since: Instant::now(), title_frames: 0, title_still: 0, title_after_load: 0, dots: 3 });
+        shot(&mut b, "loading.png");
+    }
 
     #[test]
     fn dates() {
