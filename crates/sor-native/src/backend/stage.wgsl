@@ -91,6 +91,8 @@ fn lit(p: vec3<f32>, c: vec3<f32>) -> vec3<f32> {
 // position, output colour, UV.
 struct Rec {
     k: vec4<f32>,
+    // Screen-space homogeneous position (Ws), for the screen band planes.
+    s: vec4<f32>,
     p: vec3<f32>,
     col: vec3<f32>,
     uv: vec2<f32>,
@@ -99,24 +101,59 @@ struct Rec {
 // Smallest clip w a clipped piece keeps (reference.rs CLIP_MIN_W).
 const CLIP_MIN_W: f32 = 1e-3;
 
-fn plane_out(k: vec4<f32>, pl: u32) -> bool {
-    if (pl == 0u) { return k.z < -abs(k.w); }
-    if (pl == 1u) { return k.z > abs(k.w); }
-    return k.w < CLIP_MIN_W;
+// The screen band: the target plus a quarter of its size on every side (GS
+// pixels). Pieces are clipped to it (planes 3..6) so the rasterizer only
+// gets points within 1.5x the viewport, whatever its guard band (lavapipe
+// garbled floor textures at 2x): the
+// picture can be exactly the screen's height (no 512-line margin).
+fn band() -> vec4<f32> {
+    let m = P.offset_size.zw * 0.25;
+    let lo = P.offset_size.xy - m;
+    return vec4(lo, lo + P.offset_size.zw + 2.0 * m);
 }
 
-fn plane_dist(k: vec4<f32>, pl: u32) -> f32 {
-    if (pl == 0u) { return k.z + k.w; }
-    if (pl == 1u) { return k.z - k.w; }
-    return k.w - CLIP_MIN_W;
+// Distance to plane `pl` (the cut only uses its ratio; band planes: >= 0
+// inside).
+fn plane_dist(r: Rec, pl: u32) -> f32 {
+    switch pl {
+        case 0u: { return r.k.z + r.k.w; }
+        case 1u: { return r.k.z - r.k.w; }
+        case 2u: { return r.k.w - CLIP_MIN_W; }
+        default: {
+            let b = band();
+            switch pl {
+                case 3u: { return r.s.x - b.x * r.s.w; }
+                case 4u: { return b.z * r.s.w - r.s.x; }
+                case 5u: { return r.s.y - b.y * r.s.w; }
+                default: { return b.w * r.s.w - r.s.y; }
+            }
+        }
+    }
+}
+
+fn plane_out(r: Rec, pl: u32) -> bool {
+    switch pl {
+        case 0u: { return r.k.z < -abs(r.k.w); }
+        case 1u: { return r.k.z > abs(r.k.w); }
+        case 2u: { return r.k.w < CLIP_MIN_W; }
+        default: { return plane_dist(r, pl) < 0.0; }
+    }
+}
+
+// Outside the screen band (needs s.w > 0).
+fn band_out(s: vec4<f32>) -> bool {
+    let b = band();
+    let xy = s.xy / s.w;
+    return s.w <= 0.0 || xy.x < b.x || xy.x > b.z || xy.y < b.y || xy.y > b.w;
 }
 
 fn cut(p: Rec, q: Rec, pl: u32) -> Rec {
-    let dp = plane_dist(p.k, pl);
-    let dq = plane_dist(q.k, pl);
+    let dp = plane_dist(p, pl);
+    let dq = plane_dist(q, pl);
     let t = abs(dp / (dq - dp));
     var r: Rec;
     r.k = (q.k - p.k) * t + p.k;
+    r.s = (q.s - p.s) * t + p.s;
     r.p = (q.p - p.p) * t + p.p;
     r.col = (q.col - p.col) * t + p.col;
     r.uv = (q.uv - p.uv) * t + p.uv;
@@ -172,13 +209,20 @@ fn dropped() -> VOut {
 
 // Without clipping (flags.x bit 2 clear) three invocations per triangle:
 // the strip triangle, dropped if any vertex is outside Wc. With clipping
-// (stage[4..7]) nine: up to three fan triangles of the triangle's visible
-// piece (docs/vu1/clipping.md; reference.rs `stage_clip_polygon`).
+// (stage[4..7]) or the screen band (flags.x bit 4, `band_clip`) CLIP_PER:
+// up to CLIP_PER / 3 fan triangles of the triangle's visible piece
+// (docs/vu1/clipping.md; reference.rs `stage_clip_polygon`), clipped
+// against -z, +z, the w floor (clipping programs, a point outside Wc) and
+// then the screen band (`band`) when a point is outside it.
+const CLIP_PER: u32 = 18u;
+const MAX_POLY: u32 = 10u;
+
 @vertex
 fn vs(@builtin(vertex_index) vi: u32) -> VOut {
     let clip = (P.flags.x & 4u) != 0u;
+    let band_on = (P.flags.x & 16u) != 0u;
     var per = 3u;
-    if (clip) { per = 9u; }
+    if (clip || band_on) { per = CLIP_PER; }
     let last = tris[vi / per];
     let sub = (vi % per) / 3u;
     let corner = vi % 3u;
@@ -191,6 +235,7 @@ fn vs(@builtin(vertex_index) vi: u32) -> VOut {
             rgb = lit(v.pos, rgb);
         }
         recs[c].k = P.wc * vec4(v.pos, 1.0);
+        recs[c].s = P.ws * vec4(v.pos, 1.0);
         recs[c].p = v.pos;
         recs[c].col = rgb;
         recs[c].uv = vec2(f32(v.uv & 0xffffu), f32(v.uv >> 16u)) / 4096.0;
@@ -199,7 +244,8 @@ fn vs(@builtin(vertex_index) vi: u32) -> VOut {
     let parity = (verts[last].rgbf & 0x1000000u) != 0u;
     let cull = (P.flags.x & 1u) != 0u;
     let any_out = (flags[0] | flags[1] | flags[2]) != 0u;
-    if (!any_out || !clip) {
+    let wide = band_on && (band_out(recs[0].s) || band_out(recs[1].s) || band_out(recs[2].s));
+    if ((!clip && any_out) || (!any_out && !wide)) {
         if (any_out || sub != 0u) {
             return dropped();
         }
@@ -212,25 +258,30 @@ fn vs(@builtin(vertex_index) vi: u32) -> VOut {
     if ((flags[0] & flags[1] & flags[2]) != 0u) {
         return dropped();
     }
-    // Sutherland-Hodgman against -z, +z and the w floor: at most 6 points.
-    var a: array<Rec, 6>;
-    var b: array<Rec, 6>;
+    // Sutherland-Hodgman against -z, +z and the w floor (only when a point
+    // is outside Wc, as the VU does), then the screen band.
+    var a: array<Rec, MAX_POLY>;
+    var b: array<Rec, MAX_POLY>;
     a[0] = recs[0];
     a[1] = recs[1];
     a[2] = recs[2];
     var n = 3u;
-    for (var pl = 0u; pl < 3u; pl++) {
+    var first = 3u;
+    if (any_out && clip) { first = 0u; }
+    var end = 3u;
+    if (wide) { end = 7u; }
+    for (var pl = first; pl < end; pl++) {
         var m = 0u;
         for (var e = 0u; e < n; e++) {
             let p = a[e];
             let q = a[(e + 1u) % n];
-            let po = plane_out(p.k, pl);
-            let qo = plane_out(q.k, pl);
-            if (!po) {
+            let po = plane_out(p, pl);
+            let qo = plane_out(q, pl);
+            if (!po && m < MAX_POLY) {
                 b[m] = p;
                 m++;
             }
-            if (po != qo) {
+            if (po != qo && m < MAX_POLY) {
                 b[m] = cut(p, q, pl);
                 m++;
             }
@@ -246,14 +297,29 @@ fn vs(@builtin(vertex_index) vi: u32) -> VOut {
     if (sub + 2u >= n) {
         return dropped();
     }
-    if (cull && back_facing(screen_xy(a[0].p), screen_xy(a[1].p), screen_xy(a[2].p), parity)) {
-        return dropped();
+    // The back-face test on the first fan triangle (the VU's emit); with
+    // only the screen band cut, on the strip triangle itself.
+    if (cull) {
+        var bf: bool;
+        if (any_out) {
+            bf = back_facing(screen_xy(a[0].p), screen_xy(a[1].p), screen_xy(a[2].p), parity);
+        } else {
+            bf = back_facing(screen_xy(recs[0].p), screen_xy(recs[1].p), screen_xy(recs[2].p), parity);
+        }
+        if (bf) {
+            return dropped();
+        }
     }
     var idx = 0u;
     if (corner != 0u) {
         idx = sub + corner;
     }
     let r = a[idx];
+    // A piece cut only by the band keeps the strip's colour and fog
+    // handling; one the VU clipped is drawn as its clipper emits it.
+    if (!any_out) {
+        return gs_vertex(r.p, r.uv, r.col, false);
+    }
     return gs_vertex(r.p, r.uv, trunc(clamp(r.col, vec3(0.0), vec3(255.0))), true);
 }
 

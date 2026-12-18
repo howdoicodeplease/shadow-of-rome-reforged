@@ -517,14 +517,17 @@ impl Renderer {
     pub(crate) fn pc_ensure(&mut self, slot: u32) -> (u32, u32) {
         let l = self.pc.layout.expect("layout");
         let (w, h) = (l.size[0], l.size[1]);
-        // As tall as the GS path's buffer (512 lines, powers of two): the
-        // stage shader hands the rasterizer GS screen positions far past
-        // the picture (Wc's guard band) with w = 1, and on a picture only
-        // the screen's height those land outside the rasterizer's guard
-        // band near the camera (lavapipe: floor pieces textured wrong at
-        // some in-between moments). `SOR_PC_SCREEN_HEIGHT=1`: screen
-        // height (needs x/y clipping in the shaders first).
-        let h = if std::env::var_os("SOR_PC_SCREEN_HEIGHT").is_some() { h } else { h.next_power_of_two().max(512) };
+        // The screen's height: level geometry is clipped to a band around
+        // the picture in the shader (stage.wgsl `band`, on for targets
+        // under 512 lines), so the rasterizer never clips points far past
+        // it (that garbled near-camera floor textures on lavapipe).
+        // `SOR_PC_SCREEN_HEIGHT=0`: the GS path's 512-line power of two
+        // (the old guard band); `=N`: at least N lines (tests).
+        let h = match std::env::var("SOR_PC_SCREEN_HEIGHT").ok().and_then(|v| v.parse::<u32>().ok()) {
+            Some(0) => h.next_power_of_two().max(512),
+            Some(n) if n > 1 => h.max(n),
+            _ => h,
+        };
         let key = PC_KEY + slot;
         let frame = self.frame;
         let scale = self.settings.scale;

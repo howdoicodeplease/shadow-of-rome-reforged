@@ -29,6 +29,18 @@ use crate::items::*;
 mod shadow;
 use crate::reference::{depth_scale, stage_back_face, stage_lit, stage_strip, strip_indices, strip_indices_continuous};
 
+/// Vertex invocations per triangle of a clipping stage draw (stage.wgsl
+/// `CLIP_PER`): up to six fan triangles of its clipped piece.
+pub const CLIP_PER: u32 = 18;
+
+/// Whether stage draws into a target of `gs_size` are clipped to the screen
+/// band (stage.wgsl `band`, flags.x bit 4): targets shorter than the GS
+/// path's 512 lines (the PC frame's screen-height picture). GS-shaped
+/// targets keep the VU's clipping exactly.
+pub fn band_clip(gs_size: [f32; 2]) -> bool {
+    gs_size[1] < 512.0
+}
+
 pub const COLOR_FORMAT: gpu::TextureFormat = gpu::TextureFormat::Rgba16Float;
 pub const DEPTH_FORMAT: gpu::TextureFormat = gpu::TextureFormat::Depth32Float;
 /// Motion vectors, previous minus current position, in GS pixels.
@@ -1008,7 +1020,7 @@ impl Backend {
                     d.camera.fog_scale,
                 ],
                 flags: [
-                    stage_back_face(d.program) as u32 | (stage_lit(d.program) as u32) << 1 | (d.clip as u32) << 2 | crate::items::stage_light_tag_bit(),
+                    stage_back_face(d.program) as u32 | (stage_lit(d.program) as u32) << 1 | (d.clip as u32) << 2 | crate::items::stage_light_tag_bit() | (band_clip(t.gs_size) as u32) << 4,
                     textured as u32,
                     m.tfx as u32,
                     m.tcc as u32,
@@ -1049,7 +1061,7 @@ impl Backend {
             };
             // Clipping programs: nine invocations per triangle, up to three
             // fan triangles of its clipped piece (stage.wgsl).
-            let per = if d.clip { 9 } else { 3 };
+            let per = if d.clip || band_clip(t.gs_size) { CLIP_PER } else { 3 };
             out.push((pipe, b0, b1, first * per..(first + count) * per));
         }
         self.current.insert(d.part, (Vec::new(), d.camera.ws));
