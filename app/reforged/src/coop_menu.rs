@@ -55,13 +55,13 @@ impl Item {
         match self {
             Item::Story => "The whole story with a friend. Player 2 can drop in at any time.",
             Item::Survive => "Endless arena waves, one more gladiator each time. Stand by a fallen friend to revive them.",
-            Item::Versus => "Fight each other in the arena. Coming soon.",
+            Item::Versus => "One on one in an empty arena. First to win 3 rounds takes the match.",
             Item::Back => "Back to the title menu.",
         }
     }
 
     fn ready(self) -> bool {
-        !matches!(self, Item::Versus)
+        true
     }
 }
 
@@ -75,6 +75,20 @@ enum View {
     Screen(usize, bool),
     /// Survive Together's banner: the wave being fought.
     Banner(u32),
+    /// Fight Each Other's scoreboard.
+    Versus(Score),
+}
+
+/// Fight Each Other as the screen shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Score {
+    pub score: [u8; 2],
+    pub round: u32,
+    /// Last round: Some(Some(p)) player p won, Some(None) both fell.
+    pub result: Option<Option<u8>>,
+    pub match_winner: Option<u8>,
+    /// Both players are in.
+    pub ready: bool,
 }
 
 pub struct CoopMenu {
@@ -189,6 +203,9 @@ impl CoopMenu {
             View::Word(l)
         } else if self.in_run && self.mode() == Mode::Waves {
             View::Banner(self.modes.lock().unwrap_or_else(|e| e.into_inner()).wave + 1)
+        } else if self.in_run && self.mode() == Mode::Versus {
+            let m = self.modes.lock().unwrap_or_else(|e| e.into_inner());
+            View::Versus(Score { score: m.score, round: m.round, result: m.round_result, match_winner: m.match_winner, ready: p2_seated && m.round > 0 })
         } else {
             View::None
         };
@@ -214,7 +231,11 @@ impl CoopMenu {
                 self.debug.lock().unwrap_or_else(|e| e.into_inner()).start =
                     Some(sor_machine::debug::Place { area: WAVES_AREA, ..Default::default() });
             }
-            Item::Versus => {}
+            Item::Versus => {
+                self.modes.lock().unwrap_or_else(|e| e.into_inner()).mode = Mode::Versus;
+                self.debug.lock().unwrap_or_else(|e| e.into_inner()).start =
+                    Some(sor_machine::debug::Place { area: WAVES_AREA, ..Default::default() });
+            }
         }
         self.session = true;
         self.open = false;
@@ -236,6 +257,12 @@ impl CoopMenu {
             View::Word(l) => 1 + l.index as u32 * 2 + l.lit as u32,
             View::Screen(c, s) => 100 + c as u32 * 2 + s as u32,
             View::Banner(n) => 1000 + n,
+            View::Versus(v) => {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                v.hash(&mut h);
+                0x8000_0000 | h.finish() as u32
+            }
         };
         let key = (w, h, menu.map(|v| v as i32), tag);
         self.shown = self.view != View::None;
@@ -248,6 +275,7 @@ impl CoopMenu {
             View::Word(l) => paint_word(&self.fonts, menu, l),
             View::Screen(c, s) => (paint_screen(&self.fonts, w, h, c, s), 0, 0),
             View::Banner(n) => paint_banner(&self.fonts, w, h, n),
+            View::Versus(v) => paint_versus(&self.fonts, w, h, v),
         })
     }
 }
@@ -335,6 +363,39 @@ fn paint_banner(f: &Fonts, w: u32, h: u32, wave: u32) -> (Canvas, u32, u32) {
     (c, x.max(0.0) as u32, (hf * 0.03) as u32)
 }
 
+/// Fight Each Other: the score top middle; a round's or the match's result
+/// across the middle while the next round waits.
+fn paint_versus(f: &Fonts, w: u32, h: u32, v: Score) -> (Canvas, u32, u32) {
+    let (wf, hf) = (w as f32, h as f32);
+    let cw = (hf * 1.1).min(wf).max(1.0);
+    let ch = (hf * 0.62).max(1.0);
+    let mut c = Canvas::new(cw.ceil() as u32, ch.ceil() as u32);
+    let cx = cw / 2.0;
+    let top = hf * 0.07;
+    if v.ready {
+        let size = hf * 0.05;
+        shadowed(&mut c, f, Face::Cinzel, size, cx, top, &format!("{}  \u{2013}  {}", v.score[0], v.score[1]), GOLD);
+        let gap = hf * 0.16;
+        shadowed(&mut c, f, Face::Cinzel, size * 0.6, cx - gap, top - size * 0.1, "Player 1", LIT);
+        shadowed(&mut c, f, Face::Cinzel, size * 0.6, cx + gap, top - size * 0.1, "Player 2", LIT);
+        shadowed(&mut c, f, Face::Belleza, size * 0.5, cx, top + size * 0.8, &format!("Round {}", v.round.max(1)), NOTE);
+    } else {
+        shadowed(&mut c, f, Face::Belleza, hf * 0.03, cx, top, "Player 2: press Start on a second controller", NOTE);
+    }
+    let big = match (v.match_winner, v.result) {
+        (Some(p), _) => Some(format!("Player {} wins the match!", p + 1)),
+        (None, Some(Some(p))) => Some(format!("Player {} wins the round", p + 1)),
+        (None, Some(None)) => Some("Both fall: no point".to_string()),
+        _ => None,
+    };
+    if let Some(t) = big {
+        let size = hf * if v.match_winner.is_some() { 0.085 } else { 0.065 };
+        shadowed(&mut c, f, Face::Cinzel, size, cx, ch * 0.62, &t, GOLD);
+    }
+    let x = (wf - cw) / 2.0;
+    (c, x.max(0.0) as u32, (hf * 0.02) as u32)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -365,5 +426,9 @@ mod tests {
         save(&paint_screen(&f, 1920, 1080, 0, true), "coop-screen-p2.png");
         save(&paint_word(&f, [240.0, 0.0, 1440.0, 1080.0], Line { index: 4, count: 5, lit: true }).0, "coop-word.png");
         save(&paint_banner(&f, 1920, 1080, 3).0, "coop-banner.png");
+        let v = Score { score: [2, 1], round: 4, result: Some(Some(0)), match_winner: None, ready: true };
+        save(&paint_versus(&f, 1920, 1080, v).0, "versus-round.png");
+        save(&paint_versus(&f, 1920, 1080, Score { score: [3, 1], match_winner: Some(0), ..v }).0, "versus-match.png");
+        save(&paint_versus(&f, 1920, 1080, Score { result: None, ..v }).0, "versus-score.png");
     }
 }

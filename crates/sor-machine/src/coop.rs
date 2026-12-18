@@ -72,6 +72,12 @@ const RNO_DIE: u8 = 0x44;
 const TIMER0: u32 = 0x270;
 /// classPLAYER::m30 (u64 flags); Pl_move_die sets bit 34 each tick.
 const FLAGS30: u32 = 0x30;
+/// classPLAYER::mMuteki_flag (invincible while nonzero).
+const MUTEKI: u32 = 0x4cd;
+/// classPLAYER::mCondition (u64).
+const CONDITION: u32 = 0x20;
+/// mCondition bits a finished death leaves set.
+const DIE_CONDITION: u64 = 0x0008_0000_0000_0041;
 /// A downed player's mTimer0 while held: HELD + revive progress.
 const HELD: i16 = 0x4000;
 /// Revive: a standing partner within this distance...
@@ -222,6 +228,39 @@ pub fn revive_progress(g: &mut dyn Guest, w: u32) -> Option<i16> {
     down_state(g.read_i16(w + l), g.read_u8(w + r1), g.read_u8(w + r2), g.read_i16(w + t)).flatten()
 }
 
+/// Set (each frame) while Fight Each Other runs: a downed player stays
+/// down with no partner revive and no game over.
+pub static VERSUS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A downed player back on their feet at once with `life` (no get-up
+/// animation): routine 01 00 00 00, death flag cleared.
+pub fn stand_up(g: &mut dyn Guest, pl: u32, life: i16) {
+    g.write_u16(pl + LIFE, life as u16);
+    for (i, v) in [1u8, 0, 0, 0].into_iter().enumerate() {
+        g.write_u8(pl + RNO + i as u32, v);
+    }
+    g.write_u16(pl + TIMER0, 0);
+    let f = g.read_u64(pl + FLAGS30);
+    g.write_u64(pl + FLAGS30, f & !0x4_0000_0000);
+    // The death routine made them untouchable (mMuteki_flag) and left
+    // its marks in mCondition (+0x20, last frame's copy +0x28): without
+    // this a revived player could never be hit again.
+    g.write_u8(pl + MUTEKI, 0);
+    for c in [CONDITION, CONDITION + 8] {
+        let v = g.read_u64(pl + c);
+        g.write_u64(pl + c, v & !DIE_CONDITION);
+    }
+}
+
+/// Moves a player (position, last position, base position).
+pub fn put(g: &mut dyn Guest, pl: u32, at: [sor_ps2::Ps2F32; 3]) {
+    for base in [POS, POS_OLD, POS_B] {
+        for (i, v) in at.iter().enumerate() {
+            g.write_f32(pl + base + 4 * i as u32, *v);
+        }
+    }
+}
+
 impl CoopHooks {
     /// Before a call that acts for one character: make "the player" the
     /// one it should see. Enemies: their target. Players 2..4: themselves
@@ -356,6 +395,12 @@ impl CoopHooks {
         if t < HELD && t > 1 {
             return false; // still falling: the game's own count
         }
+        if VERSUS.load(std::sync::atomic::Ordering::Relaxed) {
+            // Fight Each Other: no partner revives and no game over; the
+            // round logic (coop_modes) brings everyone back.
+            g.write_u16(pl + TIMER0, (HELD + 1) as u16);
+            return false;
+        }
         let mut ps = players(g);
         // Inside a swapped call (player 2's own routine), slot 0 holds the
         // swapped-in player: the real player 1 is the outermost saved one.
@@ -382,13 +427,7 @@ impl CoopHooks {
         progress = if near { progress + 1 } else { (progress - 2).max(0) };
         if progress >= REVIVE_TICKS {
             let max = g.read_i16(pl + LIFE - 2);
-            g.write_u16(pl + LIFE, ((max / REVIVE_LIFE_DIV).max(1)) as u16);
-            for (i, v) in [1u8, 0, 0, 0].into_iter().enumerate() {
-                g.write_u8(pl + RNO + i as u32, v);
-            }
-            g.write_u16(pl + TIMER0, (0) as u16);
-            let f = g.read_u64(pl + FLAGS30);
-            g.write_u64(pl + FLAGS30, f & !0x4_0000_0000);
+            stand_up(g, pl, (max / REVIVE_LIFE_DIV).max(1));
             let mut st = lock(&self.st);
             st.revives += 1;
             st.log.push(format!("COOP revived {pl:x}"));

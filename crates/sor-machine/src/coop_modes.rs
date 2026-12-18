@@ -28,11 +28,27 @@ const PLAYER_MOVE: u32 = 0x0016_e870;
 /// `classAREA::area_init`: a new area (or the same one again after a
 /// Continue): the fight's placements and the wave count start over.
 const AREA_INIT: u32 = 0x001e_7250;
+/// Rounds to take a Fight Each Other match.
+pub const ROUNDS_TO_WIN: u8 = 3;
+/// Frames between a knock-out and the next round (the loser lies down).
+pub const ROUND_GAP: u32 = 180;
+/// ...and after a match is won (the banner stays up).
+pub const MATCH_GAP: u32 = 300;
+/// Players start a round this far apart.
+const VERSUS_SPACING: f32 = 220.0;
 /// Breather between waves (frames).
 pub const WAVE_GAP: u32 = 180;
 const EM_SET_POS: u32 = 0x390;
 const EM_FILE_ID: u32 = 0x12;
 const PLAYER: u32 = 0x004e_6e60;
+/// `classHIT_MAN::hit_check`: once a frame, tests every pair in the hit
+/// queue whose groups the relation table says can touch.
+pub const HIT_CHECK: u32 = 0x0017_2af0;
+/// `classCHARACTER::mChar_group` (team) and `mHit_enable_char_group`
+/// (bit per team this character's weapon may hit; checked by
+/// `classHIT_MAN::rel_weapon_enable_check` 0x1723c0).
+const TEAM: u32 = 0x450;
+const HIT_MASK: u32 = 0x451;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Mode {
@@ -66,6 +82,23 @@ pub struct ModeState {
     placed: Vec<Placed>,
     /// Frames since the field was found empty.
     quiet: u32,
+    /// Fight Each Other: rounds won this match, per player.
+    pub score: [u8; 2],
+    /// Round being fought (1 = first).
+    pub round: u32,
+    /// Last round's result: Some(Some(p)) player p (0/1) won, Some(None)
+    /// both fell together. Shown until the next round starts.
+    pub round_result: Option<Option<u8>>,
+    /// Player (0/1) who just took the match (first to `ROUNDS_TO_WIN`).
+    pub match_winner: Option<u8>,
+    /// Matches won, per player (since the mode started).
+    pub matches: [u32; 2],
+    /// Frames left before the next round (0 = fighting).
+    pub pause: u32,
+    /// Headless tests: P1's swings always reach P2.
+    pub test_reach: bool,
+    /// Where the players stood when the fight began (P1, P2).
+    start: Option<[[Ps2F32; 3]; 2]>,
 }
 
 impl ModeState {
@@ -94,6 +127,8 @@ fn read_vec(g: &mut dyn Guest, a: u32) -> [Ps2F32; 3] {
 
 struct ModeHooks {
     st: ModeHandle,
+    /// Players' hit masks changed for the running hit_check.
+    saved_mask: Vec<(u32, u8)>,
 }
 
 impl ModeHooks {
@@ -138,17 +173,136 @@ impl ModeHooks {
     }
 }
 
+impl ModeHooks {
+    /// Fight Each Other, once a frame: a player down ends the round; after
+    /// a pause both stand up again at full life, back at their marks.
+    fn versus_frame(&mut self, g: &mut dyn Guest) {
+        let p = [g.read_u32(PLAYER), g.read_u32(PLAYER + 4)];
+        if p[0] == 0 || p[1] == 0 {
+            return;
+        }
+        let mut s = lock(&self.st);
+        if s.start.is_none() {
+            let a = read_vec(g, p[0] + 0x90);
+            let mut b = a;
+            b[0] = Ps2F32::from_f32_bits(a[0].to_f64() as f32 + VERSUS_SPACING);
+            s.start = Some([a, b]);
+            s.round = 1;
+            drop(s);
+            crate::coop::put(g, p[1], b);
+            return;
+        }
+        if s.pause > 0 {
+            s.pause -= 1;
+            if s.pause > 0 {
+                return;
+            }
+            // Next round.
+            let start = s.start.expect("start");
+            if s.match_winner.take().is_some() {
+                s.score = [0, 0];
+                s.round = 0;
+            }
+            s.round += 1;
+            s.round_result = None;
+            let round = s.round;
+            s.log.push(format!("VERSUS round {round}"));
+            drop(s);
+            for (k, &w) in p.iter().enumerate() {
+                let max = g.read_i16(w + 0x380);
+                crate::coop::stand_up(g, w, max.max(1));
+                crate::coop::put(g, w, start[k]);
+            }
+            return;
+        }
+        let down = [crate::coop::is_down(g, p[0]), crate::coop::is_down(g, p[1])];
+        if !down[0] && !down[1] {
+            return;
+        }
+        let winner = match down {
+            [true, false] => Some(1u8),
+            [false, true] => Some(0u8),
+            _ => None,
+        };
+        if let Some(w) = winner {
+            s.score[w as usize] += 1;
+            if s.score[w as usize] >= ROUNDS_TO_WIN {
+                s.match_winner = Some(w);
+                s.matches[w as usize] += 1;
+            }
+        }
+        s.round_result = Some(winner);
+        s.pause = if s.match_winner.is_some() { MATCH_GAP } else { ROUND_GAP };
+        let (r, sc, mw) = (s.round, s.score, s.match_winner);
+        s.log.push(format!("VERSUS round {r} winner {winner:?} score {sc:?} match {mw:?}"));
+    }
+}
+
 impl CallHook for ModeHooks {
     fn name(&self) -> &str {
         "coop modes"
     }
 
     fn addrs(&self) -> Vec<u32> {
-        vec![CHARACTER_SET, ALL_DIE_CHECK, ALL_KILL_CHECK, SCENE_DIE_CNT_GET, PLAYER_MOVE, AREA_INIT]
+        vec![CHARACTER_SET, ALL_DIE_CHECK, ALL_KILL_CHECK, SCENE_DIE_CNT_GET, PLAYER_MOVE, AREA_INIT, HIT_CHECK]
     }
 
     fn before(&mut self, cx: &mut HookCx<'_>, call: &mut Call) {
-        if lock(&self.st).mode != Mode::Waves {
+        let mode = lock(&self.st).mode;
+        crate::coop::VERSUS.store(mode == Mode::Versus, std::sync::atomic::Ordering::Relaxed);
+        if mode == Mode::Versus && call.addr == PLAYER_MOVE {
+            self.versus_frame(cx.guest());
+            return;
+        }
+        if mode == Mode::Versus && call.addr == AREA_INIT {
+            let mut s = lock(&self.st);
+            s.start = None;
+            s.pause = 0;
+            s.round_result = None;
+            return;
+        }
+        if mode == Mode::Versus && call.addr == CHARACTER_SET {
+            // Fight Each Other: the arena stays empty (the fight's own
+            // gladiators are never made; the game checks for none).
+            if matches!(call.caller, enemies::ENEMY_SET_BY_FILE | enemies::APPEND_CHARACTER_SET) {
+                call.ret = Some((0, Ps2F32::ZERO));
+            }
+            return;
+        }
+        if mode == Mode::Versus && call.addr == HIT_CHECK {
+            // For this one call each player may hit its own team, so the
+            // players' weapons can touch each other. The game's own check
+            // still skips a weapon's own owner. Put back in after().
+            let g = cx.guest();
+            self.saved_mask.clear();
+            for s in 0..4 {
+                let w = g.read_u32(PLAYER + 4 * s);
+                if w == 0 {
+                    continue;
+                }
+                let mask = g.read_u8(w + HIT_MASK);
+                self.saved_mask.push((w, mask));
+                let team = g.read_u8(w + TEAM) & 7;
+                g.write_u8(w + HIT_MASK, mask | 1 << team);
+            }
+            if lock(&self.st).test_reach {
+                // Headless tests only: P2's body is wherever P1's swinging
+                // weapon is (no aiming with scripted buttons).
+                let (p1, p2) = (g.read_u32(PLAYER), g.read_u32(PLAYER + 4));
+                let (mut wep, mut body) = (0, 0);
+                for i in 0..48u32 {
+                    let w = g.read_u32(0x4e6e80 + i * 8 + 4);
+                    if w == 0 { continue; }
+                    if g.read_u8(w + 2) == 7 && g.read_u32(w + 0x60) == p1 && g.read_u64(w + 0x70) & 1 << 40 != 0 { wep = w; }
+                    if g.read_u8(w + 2) == 0 && g.read_u32(w + 0x60) == p2 { body = w; }
+                }
+                if wep != 0 && body != 0 {
+                    for k in 0..32u32 { let b = g.read_u8(wep + 0x20 + k); g.write_u8(body + 0x20 + k, b); }
+                }
+            }
+            return;
+        }
+        if mode != Mode::Waves {
             return;
         }
         if call.addr == AREA_INIT {
@@ -181,6 +335,13 @@ impl CallHook for ModeHooks {
     }
 
     fn after(&mut self, cx: &mut HookCx<'_>, call: &mut Call) {
+        if call.addr == HIT_CHECK {
+            let g = cx.guest();
+            for (w, mask) in self.saved_mask.drain(..) {
+                g.write_u8(w + HIT_MASK, mask);
+            }
+            return;
+        }
         if lock(&self.st).mode != Mode::Waves {
             return;
         }
@@ -220,6 +381,6 @@ pub fn install(m: &mut crate::Machine) -> ModeHandle {
     let st: ModeHandle = Arc::new(Mutex::new(ModeState { max_alive: 12, ..Default::default() }));
     m.hooks
         .get_or_insert_with(|| Box::new(crate::hooks::Hooks::new()))
-        .add(Box::new(ModeHooks { st: st.clone() }));
+        .add(Box::new(ModeHooks { st: st.clone(), saved_mask: Vec::new() }));
     st
 }

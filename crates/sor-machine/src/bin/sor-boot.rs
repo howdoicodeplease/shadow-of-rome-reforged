@@ -312,6 +312,8 @@ fn main() {
     let coop_mode = std::env::var("SOR_COOP_MODE").ok().and_then(|v| {
         let h = sor_machine::coop_modes::install(boot.machine()?);
         h.lock().expect("mode").mode = match v.as_str() { "versus" => sor_machine::coop_modes::Mode::Versus, "off" => sor_machine::coop_modes::Mode::Off, _ => sor_machine::coop_modes::Mode::Waves };
+        // SOR_PVP_REACH=1: player 1's swings always reach player 2.
+        h.lock().expect("mode").test_reach = std::env::var_os("SOR_PVP_REACH").is_some();
         Some(h)
     });
     // --coop N: N players (the extra ones made by the co-op hook).
@@ -716,7 +718,7 @@ fn main() {
                         if w != 0 && q != 0 {
                             for base in [0x90u32, 0xa0, 0x390] {
                                 for i in 0..12u32 { let b = m.ram.rd(q + 0x90 + i); m.ram.wr(w + base + i, b); }
-                                let x = f32::from_bits((0..4).fold(0u32, |v, i| v | (m.ram.rd(w + base + i) as u32) << (8 * i))) + 60.0;
+                                let x = f32::from_bits((0..4).fold(0u32, |v, i| v | (m.ram.rd(w + base + i) as u32) << (8 * i))) + std::env::var("SOR_COOP_TP_DX").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(60.0);
                                 for (i, b) in x.to_bits().to_le_bytes().into_iter().enumerate() { m.ram.wr(w + base + i as u32, b); }
                             }
                             println!("f{f} COOP-TP P{tp} beside P{tq}");
