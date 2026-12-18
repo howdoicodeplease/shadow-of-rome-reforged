@@ -121,6 +121,11 @@ struct Gpu {
     /// Co-op from the title: the "Co-op" word, the co-op screen, the wave
     /// banner (see `coop_menu`).
     coop_menu_ui: crate::ui::UiPass,
+    /// The PC title screen (`title_screen`): backdrop and logo, the lower
+    /// lines (menu, difficulty, copyright), Press Start.
+    title_back_ui: crate::ui::UiPass,
+    title_low_ui: crate::ui::UiPass,
+    title_press_ui: crate::ui::UiPass,
 }
 
 impl Gpu {
@@ -214,6 +219,10 @@ struct Game {
     /// Co-op modes from the title (`coop_menu`).
     coop_menu: Option<crate::coop_menu::CoopMenu>,
     coop_menu_shown: bool,
+    /// The PC title screen (F1 > Display > Title screen).
+    title: Option<crate::title_screen::TitleScreen>,
+    /// What the title showed at the last paint: (shown, Press Start).
+    title_shown: (bool, bool),
     /// Load Game's save list (see `save_browser`).
     browser: crate::save_browser::SaveBrowser,
     browser_shown: bool,
@@ -225,7 +234,7 @@ struct Game {
     recap_pad_held: bool,
     /// The area travel map as a pop-up menu (`sor_machine::travel`,
     /// `travel_menu`); the game waits while it is up.
-    travel: Option<sor_machine::travel::Handle>,
+    travel_hook: Option<sor_machine::travel::Handle>,
     travel_menu: crate::travel_menu::TravelMenu,
     /// The game is on its travel map (menu mode): the area's last clean
     /// picture stays on screen instead of the map's.
@@ -369,7 +378,7 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
     if let Some(m) = std::env::var("SOR_TRAVEL").ok().and_then(|v| sor_machine::travel::Mode::parse(&v)) {
         sor_machine::travel::set_mode(m);
     }
-    let travel = boot.machine().map(sor_machine::travel::install);
+    let travel_hook = boot.machine().map(sor_machine::travel::install);
     // Controller haptics: a read-only view of the game's vibration calls.
     let haptic_events = boot.machine().map(sor_machine::haptics::install);
     // Local co-op: wants one player (does nothing) until a second
@@ -392,6 +401,11 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
     }
     let controls = Controls::load(&dir);
     let coop_menu = boot.machine().map(|m| crate::coop_menu::CoopMenu::new(m, controls.coop_title));
+    // After the co-op line's hook: the title's lines (its own included)
+    // are drawn by the PC title when it is on.
+    let title = boot
+        .machine()
+        .map(|m| crate::title_screen::TitleScreen::new(m, display.title_modern, &crate::display::game_folder()));
     let gamepads = Gamepads::new(controls.pad_settings, controls.pad_map)
         .with_options(crate::pad::PadOptions::load(&dir, controls.pad_settings));
     let snap_dir = crate::snapshots::dir(args.save_dir.as_deref());
@@ -439,12 +453,14 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         diff_shown: false,
         coop_menu,
         coop_menu_shown: false,
+        title,
+        title_shown: (false, false),
         browser,
         browser_shown: false,
         octavian,
         recap: crate::octavian_recap::Recap::new(),
         recap_pad_held: true,
-        travel,
+        travel_hook,
         travel_menu: crate::travel_menu::TravelMenu::new(),
         travel_hold: false,
         clean_picture: None,
@@ -575,6 +591,9 @@ impl Game {
         let marker_ui = crate::ui::UiPass::new(&device, config.format);
         let coop_ui = crate::ui::UiPass::new(&device, config.format);
         let coop_menu_ui = crate::ui::UiPass::new(&device, config.format);
+        let title_back_ui = crate::ui::UiPass::new(&device, config.format);
+        let title_low_ui = crate::ui::UiPass::new(&device, config.format);
+        let title_press_ui = crate::ui::UiPass::new(&device, config.format);
         let mut renderer = Renderer::with_device(device, queue, settings);
         renderer.set_anti_aliasing(self.display.anti_aliasing);
         renderer.set_upscale_quality(self.display.upscaling);
@@ -657,6 +676,9 @@ impl Game {
             marker_at: None,
             coop_ui,
             coop_menu_ui,
+            title_back_ui,
+            title_low_ui,
+            title_press_ui,
             coop_at: None,
             coop_fonts: crate::ui::Fonts::new(),
         });
@@ -1181,6 +1203,24 @@ impl Game {
             let paused = self.menus.active(tick);
             self.gamepads.haptics(&mut self.mixer, paused);
             self.menus.after_frame(m, tick);
+            if let Some(t) = &mut self.title {
+                t.update(tick, self.diff.active);
+                // Window shares -> shares of the menu rectangle the pointer
+                // is measured in.
+                self.menus.title_rows = t.rows().map(|(y0, step)| match &self.gpu {
+                    Some(g) => {
+                        let (w, h) = (g.config.width, g.config.height);
+                        let [_, ry, _, rh] = g.settings.menu_rect(w, h);
+                        let hf = h as f32;
+                        ((y0 * hf - ry) / rh.max(1.0), step * hf / rh.max(1.0))
+                    }
+                    None => (y0, step),
+                });
+                // A message window over the title (a choice): the game's
+                // own title next frame, so the message shows.
+                t.set_enabled(self.display.title_modern);
+                t.before_frame(self.menus.choice_up(tick));
+            }
             // Each character's own controls, switched as the game switches.
             if let Some(ch) = crate::game_options::after_frame(m) {
                 if !self.settings.open && self.controls.set_character(ch) {
@@ -1317,6 +1357,11 @@ impl Game {
             m.set_pc_terms(terms);
         }
         let set = crate::prompts::prompt_set(&self.controls, self.device, menu);
+        if let Some(t) = &mut self.title {
+            if t.press_words != set.title {
+                t.press_words = set.title.clone();
+            }
+        }
         if self.prompts_sent.as_ref() == Some(&set) {
             return;
         }
@@ -1453,7 +1498,7 @@ impl Game {
         if let Some(m) = self.boot.machine() {
             self.clean_now = sor_machine::travel::clean_picture(m);
         }
-        let Some(h) = &self.travel else { return false };
+        let Some(h) = &self.travel_hook else { return false };
         let Ok(mut c) = h.lock() else { return false };
         for n in c.notes.drain(..) {
             print!("reforged: {n}");
@@ -1674,6 +1719,23 @@ impl Game {
             gpu.diff_ui.upload(&gpu.rt.device, &gpu.rt.queue, &canvas, x, y);
         }
         self.diff_shown = self.diff.active;
+        if let Some(t) = self.title.as_mut().filter(|t| t.shown()) {
+            if let Some(canvas) = t.paint_back(w, h) {
+                gpu.title_back_ui.upload(&gpu.rt.device, &gpu.rt.queue, &canvas, 0, 0);
+            }
+            if let Some((canvas, x, y)) = t.paint_low(w, h) {
+                gpu.title_low_ui.upload(&gpu.rt.device, &gpu.rt.queue, &canvas, x, y);
+            }
+            let press = t.show == crate::title_screen::Show::Press;
+            if press {
+                if let Some((canvas, x, y)) = t.paint_press(w, h) {
+                    gpu.title_press_ui.upload(&gpu.rt.device, &gpu.rt.queue, &canvas, x, y);
+                }
+            }
+            self.title_shown = (true, press);
+        } else {
+            self.title_shown = (false, false);
+        }
         if let Some(cm) = &mut self.coop_menu {
             if let Some((canvas, x, y)) = cm.paint(w, h, gpu.settings.menu_rect(w, h)) {
                 gpu.coop_menu_ui.upload(&gpu.rt.device, &gpu.rt.queue, &canvas, x, y);
@@ -1973,7 +2035,12 @@ impl Game {
         };
         let ui_shown = self.ui_shown;
         let diff_shown = self.diff_shown;
-        let coop_menu_shown = self.coop_menu_shown;
+        // The PC title draws the co-op line itself.
+        let coop_menu_shown = self.coop_menu_shown
+            && !(self.title_shown.0 && self.coop_menu.as_ref().is_some_and(|c| c.word_shown()));
+        let title_shown = self.title_shown;
+        let title_alpha = self.title.as_ref().map_or(1.0, |t| t.alpha());
+        let title_pulse = self.title.as_ref().map_or(1.0, |t| t.pulse);
         let browser_shown = self.browser_shown;
         let dbg = &self.debug;
         self.timing.time(Part::Show, || {
@@ -2007,6 +2074,16 @@ impl Game {
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
+            }
+            if title_shown.0 {
+                // The game's picture is black under the PC title; the
+                // game's fade to black is the title's opacity.
+                let size = (gpu.config.width, gpu.config.height);
+                gpu.title_back_ui.draw_alpha(&gpu.rt.queue, &mut enc, &view, size, 0.0, title_alpha);
+                gpu.title_low_ui.draw_alpha(&gpu.rt.queue, &mut enc, &view, size, 0.0, title_alpha);
+                if title_shown.1 {
+                    gpu.title_press_ui.draw_alpha(&gpu.rt.queue, &mut enc, &view, size, 0.0, title_alpha * title_pulse);
+                }
             }
             if marker.is_some() {
                 let size = (gpu.config.width, gpu.config.height);

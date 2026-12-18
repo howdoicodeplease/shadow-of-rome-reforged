@@ -226,6 +226,14 @@ fn main() {
         h.lock().expect("title").enabled = true;
         h
     });
+    // SOR_TITLE_SCREEN=1: the PC title (the game's title sprites hidden;
+    // what it would draw is printed when it changes).
+    let title_screen = std::env::var_os("SOR_TITLE_SCREEN").map(|_| {
+        let h = sor_machine::title_screen::install(boot.machine().expect("machine"));
+        sor_machine::title_screen::lock(&h).enabled = true;
+        h
+    });
+    let mut title_last = String::new();
     let coop_h = coop.map(|n| {
         let h = sor_machine::coop::install(boot.machine().expect("machine"));
         let mut st = h.lock().expect("coop");
@@ -476,6 +484,14 @@ fn main() {
             if line != fx_last {
                 println!("FX f{f}: {line}");
                 fx_last = line;
+            }
+        }
+        if let Some(h) = &title_screen {
+            let s = sor_machine::title_screen::lock(h);
+            let line = format!("{:?} fade {:.2} {:08x?}", s.view, s.fade, s.fade_raw);
+            if line != title_last {
+                println!("TITLE f{f}: {line}");
+                title_last = line;
             }
         }
         if std::env::var_os("BOOT_SHOT_LOG").is_some() {

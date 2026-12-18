@@ -311,6 +311,9 @@ pub struct Display {
     /// (wide-art\ and mods' wide-art\) are drawn with it, so those screens
     /// stay wide (`pictures = 16:9`, the default).
     pub wide_pictures: bool,
+    /// The title screen drawn by the PC, 16:9 with a sharp drawn logo and
+    /// menu (true, `title = modern`), or the game's own (`original`).
+    pub title_modern: bool,
     /// Text drawn from the high-resolution font (true) or the PS2's
     /// bitmap font (false); F8 switches in game.
     pub crisp_text: bool,
@@ -675,6 +678,7 @@ impl Display {
             cutscenes_43: false,
             fill_menus: true,
             wide_pictures: true,
+            title_modern: true,
             crisp_text: true,
             hud_native: true,
             tex_store: true,
@@ -793,6 +797,7 @@ impl Display {
                 "cutscenes" => self.cutscenes_43 = v.trim() == "4:3",
                 "menus" => self.fill_menus = v.trim() != "4:3",
                 "pictures" => self.wide_pictures = v.trim() != "original",
+                "title" => self.title_modern = v.trim() != "original",
                 // The old dust-layer switch, now part of the Haze effect. Every
                 // file had it on (the default), so it is not read as a choice.
                 "dust_layers" => {}
@@ -1236,6 +1241,8 @@ impl Display {
              # with menus = fill: draw full-screen pictures from their 16:9 versions (wide-art folder\n\
              # and mods' wide-art folders) where there are any: 16:9, or original\n\
              pictures = {}\n\
+             # title screen: modern (16:9, sharp drawn logo and menu) or original (the game's own)\n\
+             title = {}\n\
              # text: crisp (sharp at any resolution) or original (the PS2's bitmap font); F8 switches in game\n\
              text = {}\n\
              # HUD, menus and text: native (their own renderer) or original (drawn like the PS2 did)\n\
@@ -1411,6 +1418,7 @@ impl Display {
             if self.cutscenes_43 { "4:3" } else { "wide" },
             if self.fill_menus { "fill" } else { "4:3" },
             if self.wide_pictures { "16:9" } else { "original" },
+            if self.title_modern { "modern" } else { "original" },
             if self.crisp_text { "crisp" } else { "original" },
             if self.hud_native { "native" } else { "original" },
             if self.tex_store { "pc" } else { "ps2" },
@@ -1750,6 +1758,7 @@ mod tests {
             cutscenes_43: false,
             fill_menus: true,
             wide_pictures: true,
+            title_modern: true,
             crisp_text: true,
             hud_native: true,
             tex_store: true,

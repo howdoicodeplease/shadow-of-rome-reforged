@@ -284,12 +284,21 @@ pub struct MenuMouse {
     /// The PC save list (`crate::save_browser`) is up over the title: the
     /// pointer goes to it.
     pub browser_overlay: bool,
+    /// The PC title screen's rows (first row's middle, step; shares of
+    /// the window height), in place of the game's title and difficulty
+    /// layouts.
+    pub title_rows: Option<(f32, f32)>,
     /// Leave the game's Options screen (its list's OK) as soon as its
     /// list is up: the PC settings were shown in its place.
     leave_options: bool,
 }
 
 impl MenuMouse {
+    /// A choice in a message window is up (Yes / No and the like).
+    pub fn choice_up(&self, tick: u64) -> bool {
+        self.menu.is_some_and(|(m, t)| matches!(m, Menu::Task { kind: Kind::Choice, .. }) && tick.saturating_sub(t) <= LINGER)
+    }
+
     /// True while a menu is up: clicks go to it, not to the pad bindings.
     pub fn active(&self, tick: u64) -> bool {
         self.menu.is_some_and(|(_, t)| tick.saturating_sub(t) <= LINGER)
@@ -380,7 +389,12 @@ impl MenuMouse {
         }
         let (cursor, min, max) = menu.range(m);
         let n = max - min + 1;
-        let layout = menu.layout(m, n);
+        let layout = match (menu, self.title_rows) {
+            (Menu::Title { .. } | Menu::Task { kind: Kind::Difficulty, .. }, Some((y0, step))) => {
+                Some(Layout::Column { y0, step, x0: 0.25, x1: 0.75 })
+            }
+            _ => menu.layout(m, n),
+        };
         let item = match (layout, self.pos) {
             (Some(l), Some(p)) => l.hit(p, max - min + 1).map(|i| min + i),
             _ => None,

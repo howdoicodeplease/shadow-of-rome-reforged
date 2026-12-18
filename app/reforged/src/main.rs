@@ -56,6 +56,7 @@ mod saves;
 mod settings_menu;
 mod snapshots;
 mod startup;
+mod title_screen;
 mod ui;
 mod viewer;
 mod vr;

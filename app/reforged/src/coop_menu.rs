@@ -222,6 +222,12 @@ impl CoopMenu {
         println!("reforged: co-op {} starts", item.name());
     }
 
+    /// Only the "Co-op" word on the title is up (the PC title draws its
+    /// own co-op line, so this one is left out there).
+    pub fn word_shown(&self) -> bool {
+        matches!(self.view, View::Word(_))
+    }
+
     /// A new canvas when the view changed: (canvas, x, y). `menu`: the
     /// game's 4:3 menu area in window pixels.
     pub fn paint(&mut self, w: u32, h: u32, menu: [f32; 4]) -> Option<(Canvas, u32, u32)> {

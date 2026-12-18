@@ -497,12 +497,29 @@ impl UiPass {
         size: (u32, u32),
         dim: f32,
     ) {
+        self.draw_alpha(queue, enc, dst, size, dim, 1.0);
+    }
+
+    /// `draw` with the canvas at `alpha` opacity (0..1).
+    pub fn draw_alpha(
+        &self,
+        queue: &gpu::Queue,
+        enc: &mut gpu::CommandEncoder,
+        dst: &gpu::TextureView,
+        size: (u32, u32),
+        dim: f32,
+        alpha: f32,
+    ) {
+        if alpha <= 0.0 && dim <= 0.0 {
+            return;
+        }
         let Some((_, bind)) = &self.tex else { return };
         let mut words = [0u8; 32];
         for (i, v) in self.rect.iter().enumerate() {
             words[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
         }
         words[16..20].copy_from_slice(&dim.to_le_bytes());
+        words[20..24].copy_from_slice(&alpha.clamp(0.0, 1.0).to_le_bytes());
         queue.write_buffer(&self.uniform, 0, &words);
         let mut pass = enc.begin_render_pass(&gpu::RenderPassDescriptor {
             label: Some("ui"),
@@ -555,7 +572,7 @@ fn fs(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
     if (q.x < 0 || q.y < 0 || q.x >= i32(ui.rect.z) || q.y >= i32(ui.rect.w)) {
         return back;
     }
-    let c = textureLoad(src, q, 0);
+    let c = textureLoad(src, q, 0) * ui.dim.y;
     // Premultiplied canvas over the dim.
     return c + back * (1.0 - c.a);
 }
