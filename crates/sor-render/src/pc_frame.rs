@@ -26,9 +26,15 @@
 //!   tick's HUD layer: no buffer is copied aside or put back, nothing else
 //!   runs again, and nothing the next tick reads is touched.
 //!
+//! With anti-aliasing on, or a stretching display copy (the cell), the
+//! game's display copy runs with the picture in the back buffer's place
+//! (`pc_aa_copy_begin`), so TAA/DLSS/the upscalers resolve the picture
+//! itself (screen-sized, not the GS-shaped buffers); frames between ticks
+//! run that copy again (`SOR_PC_AA=0`: anti-aliased ticks the original way).
+//!
 //! Any tick that draws something else into the back buffer (a PS2-path
-//! draw, a drawn post effect, water that reads the frame, anti-aliasing,
-//! a movie) is drawn the original way; `fallbacks` counts those, by
+//! draw, a drawn post effect, water that reads the frame, a movie) is drawn
+//! the original way; `fallbacks` counts those, by
 //! reason, for the stats line. The game itself is never touched.
 
 use std::collections::BTreeMap;
@@ -76,6 +82,8 @@ pub(crate) struct KeptScene {
     /// between ticks, so the picture is stretched exactly as the game's
     /// copy does (the HUD layer is not stretched).
     pub copy: Option<sor_gs::draw::Draw>,
+    /// The tick's native display copy (see `PcFrame::frame_copy`).
+    pub frame_copy: Option<Command>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
@@ -112,6 +120,11 @@ pub(crate) struct PcFrame {
     /// This tick's stretching display copy read the PC picture: the
     /// displayed buffer holds it, as the game's copy left it.
     pub copied: bool,
+    /// The tick's native display copy (`Item::Frame` copy), run again by a
+    /// frame between ticks when anti-aliasing resolves the picture there.
+    pub frame_copy: Option<Command>,
+    /// The picture stands in the back buffer's place for the display copy.
+    pub aa_swapped: bool,
     /// Stats: ticks drawn the PC way, ticks drawn the original way (by
     /// reason), frames between ticks.
     pub ticks: u64,
@@ -133,6 +146,15 @@ pub(crate) fn env_override() -> Option<bool> {
         "0" | "off" | "original" => Some(false),
         _ => None,
     })
+}
+
+/// Anti-aliasing (TAA, DLSS, FSR...) on the PC picture: its display copy
+/// resolves the picture (`pc_aa_copy_begin`). `SOR_PC_AA=0`: ticks with
+/// anti-aliasing on are drawn the original way, as before.
+pub(crate) fn pc_aa() -> bool {
+    use std::sync::OnceLock;
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var("SOR_PC_AA").map_or(true, |v| v.trim() != "0"))
 }
 
 fn is_3d(item: &Item) -> bool {
@@ -179,7 +201,7 @@ impl Renderer {
         if self.movie.is_some() {
             return Err("movie");
         }
-        if self.taa.mode != crate::taa::AntiAliasing::Off {
+        if self.taa.mode != crate::taa::AntiAliasing::Off && !pc_aa() {
             return Err("anti-aliasing");
         }
         if !self.ui.on {
@@ -188,18 +210,30 @@ impl Renderer {
         // The display copy names the back buffer and the shown one.
         for c in cmds {
             if let (Some(Item::Frame(op)), Command::Native { ctx, .. }) = (self.pc_item(c), c) {
-                if let FrameOpKind::Copy { fbp, fbw, src, .. } = op.kind {
+                if let FrameOpKind::Copy { fbp, fbw, src, stretch, .. } = op.kind {
                     let r = op.rect;
                     if std::env::var_os("SOR_PC_DEBUG").is_some() {
                         eprintln!("pc: copy {fbp:#x}/{fbw} src {src:?} -> {:#x} rect {r:?}", ctx.frame.fbp());
                     }
                     if r[2] - r[0] >= 256 && r[3] - r[1] >= 128 && r[0] == 0 && r[1] == 0 {
+                        self.pc.frame_copy = Some(c.clone());
                         self.pc.layout = Some(Layout {
                             scene: tkey(fbp, fbw),
                             shown: tkey(ctx.frame.fbp(), ctx.frame.fbw()),
                             shift: [src[0] as f32 - r[0] as f32, src[1] as f32 - r[1] as f32],
-                            size: [r[2], r[3]],
-                            stretch: [1.0, 1.0],
+                            // A stretching copy (the cell: 224 lines onto
+                            // 256): the picture is the source's size.
+                            size: match stretch {
+                                Some(st) => {
+                                    let [[_, kx], [_, ky]] = st.affine();
+                                    [(f64::from(r[2]) * kx).round() as u32, (f64::from(r[3]) * ky).round() as u32]
+                                }
+                                None => [r[2], r[3]],
+                            },
+                            stretch: stretch.map_or([1.0, 1.0], |st| {
+                                let [[_, kx], [_, ky]] = st.affine();
+                                [kx as f32, ky as f32]
+                            }),
                         });
                     }
                 }
@@ -315,6 +349,9 @@ impl Renderer {
                         Item::Frame(op) => match op.kind {
                             FrameOpKind::Clear { rgba, z } => {
                                 if op.rect[0] > 0 || op.rect[1] > 0 || op.rect[2] < l.size[0] || op.rect[3] < l.size[1] {
+                                    if std::env::var_os("SOR_PC_DEBUG").is_some() {
+                                        eprintln!("pc: partial clear {:?} layout {l:?}", op.rect);
+                                    }
                                     return Err("partial clear");
                                 }
                                 let zbits = match ctx.zbuf.psm() {
@@ -498,12 +535,13 @@ impl Renderer {
         self.pc.items.clear();
         self.pc.clear = None;
         self.pc.copy = None;
+        self.pc.frame_copy = None;
         self.pc.copied = false;
         match self.pc_check(cmds, hud, rt_points, Some(plan)) {
             Ok((clear, items)) => {
                 self.pc.active = true;
                 self.pc.clear = Some(clear);
-                self.pc.kept = Some(KeptScene { items: items.clone(), clear, efx_at: self.pc.efx_at.clone(), copy: self.pc.copy.clone() });
+                self.pc.kept = Some(KeptScene { items: items.clone(), clear, efx_at: self.pc.efx_at.clone(), copy: self.pc.copy.clone(), frame_copy: self.pc.frame_copy.clone() });
                 self.pc.items = items;
                 self.pc.ticks += 1;
             }
@@ -648,6 +686,60 @@ impl Renderer {
         }
     }
 
+    /// Before the native display copy `op`: with anti-aliasing on, puts the
+    /// PC picture shown next (a tick's, or slot 2 in a frame between ticks)
+    /// and its motion vectors in the back buffer's place, so the copy
+    /// resolves it (TAA/DLSS/upscalers, `taa_resolve`) into the displayed
+    /// buffer, which `present` then shows as it is. Returns the slot to
+    /// put back with [`pc_aa_copy_end`].
+    pub(crate) fn pc_aa_copy_begin(&mut self, enc: &mut gpu::CommandEncoder, b: &mut Batch, op: &sor_native::items::FrameOp, ctx: &NativeCtx) -> Option<u32> {
+        let FrameOpKind::Copy { fbp, fbw, stretch, .. } = op.kind else { return None };
+        // A stretching copy (the cell) also stretches the picture itself,
+        // point sampled as the game's copy does.
+        if !(self.taa.active() && pc_aa()) && stretch.is_none() {
+            return None;
+        }
+        let l = self.pc.layout?;
+        if tkey(fbp, fbw) != l.scene || tkey(ctx.frame.fbp(), ctx.frame.fbw()) != l.shown {
+            return None;
+        }
+        let replay = self.replay.alpha.is_some();
+        let slot = if replay {
+            self.pc.replay_slot?
+        } else {
+            // `pc_on_copy` (just now) made the slot drawn last tick the one
+            // shown, when that tick was drawn the PC way; a stretching copy
+            // (the cell) is the GS path's.
+            if self.pc.copy.is_some() {
+                return None;
+            }
+            self.pc.shown?
+        };
+        self.flush(enc, b);
+        self.rhi_flush(enc);
+        if !self.pc_copy_swap(slot) {
+            return None;
+        }
+        self.taa_motion_swap(PC_KEY + slot, l.scene, replay);
+        self.pc.aa_swapped = true;
+        if std::env::var_os("SOR_PC_DEBUG").is_some() && self.frame % 30 == 0 {
+            eprintln!("pc aa: frame {} slot {slot} replay {replay} motion keys {:?}", self.frame, self.taa_motion_keys());
+        }
+        Some(slot)
+    }
+
+    /// After the display copy (see [`pc_aa_copy_begin`]).
+    pub(crate) fn pc_aa_copy_end(&mut self, enc: &mut gpu::CommandEncoder, b: &mut Batch, slot: Option<u32>) {
+        let (Some(slot), Some(l)) = (slot, self.pc.layout) else { return };
+        self.flush(enc, b);
+        self.rhi_flush(enc);
+        self.pc.aa_swapped = false;
+        self.pc_copy_swap(slot);
+        self.taa_motion_swap(PC_KEY + slot, l.scene, self.replay.alpha.is_some());
+        // The displayed buffer holds the resolved picture.
+        self.pc.copied = true;
+    }
+
     /// Shows the picture in place of the displayed buffer for `present`
     /// (and, in a frame between ticks, the tick's own HUD layer in place
     /// of the displayed one). Returns what to put back.
@@ -768,6 +860,9 @@ impl Renderer {
         // The real frame's jitter and motion stay for its own display
         // copy; this frame gets its own DLSS sample (`taa`).
         let taa_saved = self.taa_replay_begin();
+        // The next real tick may carry this frame number: its first 3D item
+        // must still start a new anti-aliasing frame (`taa_frame_parts`).
+        let taa_started = self.taa.started;
         if let Some(be) = self.scene.backend.as_mut() {
             be.replay_begin();
         }
@@ -838,7 +933,26 @@ impl Renderer {
         self.gmark(&mut enc, "pc items end");
         // A stretching display copy runs again from this picture (the
         // displayed buffer and HUD layers are put back after presenting).
+        let tick_copied = self.pc.copied;
         let mut undo = None;
+        // With anti-aliasing, the tick's native display copy runs again and
+        // resolves this picture (`pc_aa_copy_begin`); the displayed buffer
+        // and HUD layers are put back after presenting.
+        let stretching = self.pc.layout.is_some_and(|l| l.stretch != [1.0, 1.0]);
+        if let (None, Some(Command::Native { frame, anchor, ctx }), Some(l), true) = (&kept.copy, &kept.frame_copy, self.pc.layout, (self.taa.active() && pc_aa()) || stretching) {
+            let saved = self.save_target(l.shown);
+            let layers = self.ui.assignment();
+            self.pc.copied = false;
+            self.draw_native(&mut enc, &mut b, *frame, *anchor, ctx, mem);
+            self.flush(&mut enc, &mut b);
+            self.rhi_flush(&mut enc);
+            if self.pc.copied {
+                undo = Some((l.shown, saved, layers));
+            } else if let Some(t) = saved {
+                self.restore_target(l.shown, &t);
+                self.ui.reassign(&layers);
+            }
+        }
         if let (Some(cd), Some(l)) = (&kept.copy, self.pc.layout) {
             if self.pc_copy_swap(2) {
                 let saved = self.save_target(l.shown);
@@ -850,7 +964,8 @@ impl Renderer {
             }
         }
         self.submit(enc, &mut b);
-        let copied = std::mem::replace(&mut self.pc.copied, undo.is_some());
+        self.pc.copied = undo.is_some();
+        let copied = tick_copied;
         let pic = self.present(regs, mem);
         self.pc.copied = copied;
         if let Some((key, saved, layers)) = undo {
@@ -864,6 +979,7 @@ impl Renderer {
             be.replay_end();
         }
         self.taa_replay_end(taa_saved);
+        self.taa.started = taa_started;
         self.pc.replay_slot = None;
         self.replay.alpha = None;
         self.pc.replays += 1;

@@ -214,7 +214,7 @@ pub(crate) struct Taa {
     index: u64,
     /// Renderer frame whose jitter/cut was decided, and its jitter (render
     /// pixels).
-    started: Option<u64>,
+    pub(crate) started: Option<u64>,
     jitter_px: [f32; 2],
     /// Level and model parts' screen matrices last real frame (cut check).
     prev_ws: HashMap<PartKey, Mat4>,
@@ -636,6 +636,24 @@ impl Renderer {
         self.taa.replay_drawn = false;
     }
 
+    /// Swaps the motion vectors of frame buffers `a` and `b` (real or
+    /// in-between frame), with `pc_copy_swap` (the PC picture's display copy
+    /// resolves the picture in the back buffer's place).
+    pub(crate) fn taa_motion_keys(&self) -> Vec<((u32, bool), u64, u64)> {
+        self.taa.motion.iter().map(|(k, m)| (*k, m.drawn, self.taa.ticks)).collect()
+    }
+
+    pub(crate) fn taa_motion_swap(&mut self, a: u32, b: u32, replay: bool) {
+        let x = self.taa.motion.remove(&(a, replay));
+        let y = self.taa.motion.remove(&(b, replay));
+        if let Some(x) = x {
+            self.taa.motion.insert((b, replay), x);
+        }
+        if let Some(y) = y {
+            self.taa.motion.insert((a, replay), y);
+        }
+    }
+
     pub(crate) fn replay_alpha(&self) -> Option<f32> {
         self.replay.alpha
     }
@@ -844,6 +862,9 @@ impl Renderer {
         let mkey = (src, replay);
         let recent = self.taa.motion.get(&mkey).is_some_and(|m| m.size == size && m.drawn + 2 >= self.taa.ticks);
         if !recent {
+            if std::env::var_os("SOR_PC_DEBUG").is_some() {
+                eprintln!("taa: frame {frame} src {src:#x} replay {replay} not recent: size {size:?} motion {:?}", self.taa.motion.get(&mkey).map(|m| (m.size, m.drawn, self.taa.ticks)));
+            }
             self.taa.reset = true;
             self.taa.up.result = None;
             return None;

@@ -1555,6 +1555,37 @@ impl GameRt {
         let mut point_lights: Vec<RtLight> = Vec::new();
         let mut skinned_seen: HashMap<u64, u32> = HashMap::new();
         let mut skinned_now: HashMap<(u64, u32), Vec<[f32; 3]>> = HashMap::new();
+        // Skinning (and the game's vertex light for the path tracer) is
+        // most of the CPU cost with hundreds of model parts (the detailed
+        // crowd): done up front on several threads, used in order below.
+        let fill = pt && game_fill_on();
+        let mut skinned = {
+            let jobs: Vec<(&ModelDraw, &ModelGeo)> = items
+                .iter()
+                .filter_map(|c| match c {
+                    Collected::Models(set) => Some(set.draws.iter()),
+                    _ => None,
+                })
+                .flatten()
+                .filter(|d| !(matches!(d.program, ModelProgram::LightMap | ModelProgram::LightMapClipped | ModelProgram::Effect(_)) || d.material.alpha_fail))
+                .filter_map(|d| self.models.get(&d.mesh).filter(|g| !g.tris.is_empty()).map(|g| (d, g)))
+                .collect();
+            let work = |(d, g): &(&ModelDraw, &ModelGeo)| {
+                let (rv, pv) = skin_model(d, g);
+                (rv, pv, if fill { game_light(d, g) } else { Vec::new() })
+            };
+            let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 8);
+            let out: Vec<(Vec<RtVertex>, Vec<PreVertex>, Vec<[u8; 4]>)> = if threads == 1 || jobs.len() < 32 {
+                jobs.iter().map(work).collect()
+            } else {
+                let chunk = jobs.len().div_ceil(threads);
+                std::thread::scope(|sc| {
+                    let hs: Vec<_> = jobs.chunks(chunk).map(|c| sc.spawn(move || c.iter().map(work).collect::<Vec<_>>())).collect();
+                    hs.into_iter().flat_map(|h| h.join().expect("rt skinning thread")).collect()
+                })
+            };
+            out.into_iter()
+        };
         for c in items {
             match c {
                 Collected::Models(set) => {
@@ -1581,8 +1612,7 @@ impl GameRt {
                         if geo.tris.is_empty() {
                             continue;
                         }
-                        let (rv, pv) = skin_model(d, geo);
-                        let lit = if pt && game_fill_on() { game_light(d, geo) } else { Vec::new() };
+                        let (rv, pv, lit) = skinned.next().expect("skinned above, same order");
                         if std::env::var_os("SOR_RT_DEBUG").is_some() && st.model_draws == 0 {
                             let mut lo = [f32::MAX; 3];
                             let mut hi = [f32::MIN; 3];

@@ -163,6 +163,14 @@ impl Renderer {
     /// Draws a frame clear or display copy into the frame at the mark.
     pub(crate) fn draw_frame_op(&mut self, enc: &mut gpu::CommandEncoder, b: &mut Batch, op: &FrameOp, ctx: &NativeCtx, mem: &LocalMemory) {
         self.pc_frame_op(enc, b, op, ctx);
+        // With anti-aliasing, the PC picture's display copy resolves the
+        // picture itself (`pc_aa_copy_begin`).
+        let pc_aa = self.pc_aa_copy_begin(enc, b, op, ctx);
+        self.draw_frame_op_inner(enc, b, op, ctx, mem);
+        self.pc_aa_copy_end(enc, b, pc_aa);
+    }
+
+    fn draw_frame_op_inner(&mut self, enc: &mut gpu::CommandEncoder, b: &mut Batch, op: &FrameOp, ctx: &NativeCtx, mem: &LocalMemory) {
         let (fbp, fbw, fpsm) = (ctx.frame.fbp(), ctx.frame.fbw(), ctx.frame.psm());
         let Some(mask) = write_mask(op.fbmsk, fpsm) else {
             self.frame_native.skipped += 1;
@@ -172,7 +180,9 @@ impl Renderer {
         let key = self.ensure_target(enc, b, fbp, fbw, fpsm, r[3], mem);
         let src_key = match &op.kind {
             FrameOpKind::Copy { fbp, fbw, psm, .. } => {
-                let k = self.ensure_target(enc, b, *fbp, *fbw, *psm, r[3], mem);
+                // The PC picture in the back buffer's place (`pc_aa_copy_begin`)
+                // is kept at its own size (screen height).
+                let k = if self.pc.aa_swapped { crate::tkey(*fbp, *fbw) } else { self.ensure_target(enc, b, *fbp, *fbw, *psm, r[3], mem) };
                 if k == key {
                     // Copying a frame onto itself: nothing native for that.
                     self.frame_native.skipped += 1;

@@ -86,12 +86,20 @@ pub fn rr_frame(size: [u32; 2], info: &RrFrameInfo) -> RrFrame {
     }
 }
 
+/// RR features kept at once (one per render size in use).
+const RR_SIZES: usize = 2;
+
 /// NGX on the renderer's device and one RR feature at the path tracer's
 /// size.
 pub struct PtRrVk {
     /// Keeps the device alive until NGX is shut down (field order: the
     /// feature and the SDK drop first, each waiting for the device).
-    feature: Option<RayReconstructionVk>,
+    /// Features by render size, newest last (at most [`RR_SIZES`]): the
+    /// game can alternate between targets of two sizes, and making a
+    /// feature costs hundreds of ms, so one is kept per size.
+    features: Vec<RayReconstructionVk>,
+    /// Features made so far (logged).
+    made: u32,
     sdk: RrSdkVk,
     _ctx: Arc<Context>,
 }
@@ -126,7 +134,7 @@ impl PtRrVk {
         // the extensions were checked above; `_ctx` keeps the device alive
         // until the SDK (dropped first) is gone.
         let sdk = unsafe { RrSdkVk::new(&handles, sor_upscale::DEFAULT_PROJECT_ID, &app_data) }?;
-        Ok(PtRrVk { feature: None, sdk, _ctx: ctx.clone() })
+        Ok(PtRrVk { features: Vec::new(), made: 0, sdk, _ctx: ctx.clone() })
     }
 
     /// Records RR over `outputs` (after [`GameRt::render_pt`]) into
@@ -151,14 +159,23 @@ impl PtRrVk {
         // every image in GENERAL.
         let cb = rt.external_commands(&inputs);
         let mut reset = frame.reset;
-        if self.feature.as_ref().is_none_or(|f| f.render_size() != size) {
-            // Drop first: it waits for the device, then frees the old one.
-            self.feature = None;
+        if let Some(i) = self.features.iter().position(|f| f.render_size() == size) {
+            let f = self.features.remove(i);
+            self.features.push(f);
+        } else {
+            if self.features.len() >= RR_SIZES {
+                // Drop first: it waits for the device, then frees the old one.
+                self.features.remove(0);
+            }
             // SAFETY: `cb` is RtVk's command buffer of this device, recording
             // outside a render pass, on the context's graphics + compute
             // queue.
             let f = unsafe { RayReconstructionVk::new(&self.sdk, cb, size, size, RrQuality::Dlaa, RrPreset::Default, PT_RR_FLAGS) }?;
-            self.feature = Some(f);
+            self.made += 1;
+            if self.made <= 8 {
+                eprintln!("ray reconstruction: feature {} made at {}x{}", self.made, size[0], size[1]);
+            }
+            self.features.push(f);
             reset = true;
         }
         let image = |i: g::Image| {
@@ -178,7 +195,7 @@ impl PtRrVk {
             output: image(denoised),
             frame: rr_frame(size, &RrFrameInfo { reset, ..*frame }),
         };
-        let f = self.feature.as_mut().expect("made above");
+        let f = self.features.last_mut().expect("made above");
         // SAFETY: `cb` is recording (RtVk's open batch, after the barrier
         // above); the images are RtVk's, of this device, made sampled +
         // storage, in GENERAL, of the feature's size; RtVk frees images only
