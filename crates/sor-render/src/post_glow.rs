@@ -26,6 +26,16 @@
 //!
 //! The PS2's quirks are kept: the final pass reads buffer 120, so with an
 //! odd `feedback` it shows the step before last.
+//!
+//! # Bloom glare (`screfc_bloom_glare` 0x2df810)
+//!
+//! Steps 1 and 2 as above (same tables, same code). Then:
+//! 3. `detail` 0: one halving to 128x56; otherwise it stays 256x112.
+//! 4. `feedback` star steps, ping-ponging two buffers: four sprites of the
+//!    last step moved diagonally by (8, 4) sixteenths of a pixel more each
+//!    step, modulated by `color`, the first replacing and the rest added.
+//! 5. The last step added over the frame from texel (1, 1), times
+//!    `color` alpha / 128, in the effect scissor.
 
 use gpu::util::DeviceExt;
 
@@ -38,10 +48,12 @@ use crate::native_post::{PostCtx, FULLSCREEN_VS};
 
 /// The effects drawn here, a bit per `SCREFC_ID_*`.
 pub(crate) const IDS: u32 = 1 << DIRECTIONAL_GLOW
+    | 1 << BLOOM_GLARE
     | 1 << scatter::LIGHT_SCATTERING
     | 1 << glare::LIGHT_GLARE | 1 << glare::LENS_FLARE;
 
 const DIRECTIONAL_GLOW: u8 = 7;
+const BLOOM_GLARE: u8 = 9;
 
 /// Work buffers: GS units in a float format.
 const WORK: gpu::TextureFormat = gpu::TextureFormat::Rgba16Float;
@@ -51,6 +63,7 @@ pub(crate) fn draw(c: &mut PostCtx) -> bool {
     let trace = std::env::var_os("SOR_POST_GLOW_TRACE").is_some();
     let ok = match c.draw.id() {
         DIRECTIONAL_GLOW => directional_glow(c, trace),
+        BLOOM_GLARE => bloom_glare(c, trace),
         scatter::LIGHT_SCATTERING => scatter::draw(c),
         glare::LIGHT_GLARE | glare::LENS_FLARE => glare::draw(c),
         _ => false,
@@ -417,6 +430,114 @@ fn directional_glow(c: &mut PostCtx, trace: bool) -> bool {
     // The glow covers the 512x224 corner.
     u.k = [lv as f32, gs[0] as f32 / 512.0, gs[1] as f32 / 224.0, 0.0];
     u.size = [c.px[0] as f32, c.px[1] as f32, dw as f32, dh as f32];
+    let color_tex = c.color.clone();
+    pass(c, "post glow add", "fs_glow_add", &color_tex, &glow, true, &frame_copy, &u, Some(rect));
+    true
+}
+
+/// `SCREFC_BLOOM_GLARE` offsets.
+mod bg {
+    pub const COLOR: usize = 0x10;
+    pub const ALPHA: usize = 0x14;
+    pub const ALPHA_T: usize = 0x24;
+    pub const ALPHA_NUM: usize = 0x34;
+    pub const FEEDBACK: usize = 0x3c;
+    pub const DETAIL: usize = 0x40;
+    pub const OBJECT_ID: usize = 0x44;
+}
+
+fn bloom_glare(c: &mut PostCtx, trace: bool) -> bool {
+    let d = c.draw;
+    if d.wk.len() < bg::OBJECT_ID + 10 {
+        return false;
+    }
+    let feedback = d.u32(bg::FEEDBACK).min(64);
+    let detail = d.u32(bg::DETAIL) != 0;
+    let wk = &d.wk;
+    let num = d.u32(bg::ALPHA_NUM) as usize;
+    let Some(level) = make_level_clut(&wk[bg::ALPHA..bg::ALPHA + 16], &wk[bg::ALPHA_T..bg::ALPHA_T + 16], num) else {
+        return true;
+    };
+    let objects = make_object_clut(&wk[bg::OBJECT_ID..bg::OBJECT_ID + 10]);
+    let color = d.u32(bg::COLOR).to_le_bytes();
+    if trace {
+        eprintln!(
+            "glare9 f{}: feedback {feedback} detail {detail} color {color:?} num {num} level[0,64,128,192,255] {:?} obj {:?}",
+            c.frame,
+            [level[0], level[64], level[128], level[192], level[255]],
+            &wk[bg::OBJECT_ID..bg::OBJECT_ID + 10]
+        );
+    }
+
+    // 1. Reduction + tables, 256x112, from the frame's 512x224 corner.
+    let gs = c.gs;
+    let frame_copy = c.frame_copy();
+    let a = c.scratch("bloom a", 0, [256, 112], WORK);
+    let mut u = Uniform::new().tables(&level, &objects);
+    u.k = [0.0, 512.0 / gs[0] as f32, 224.0 / gs[1] as f32, 0.0];
+    u.size = [256.0, 112.0, gs[0] as f32, gs[1] as f32];
+    pass(c, "post glow reduce", "fs_glow_reduce", &a, &frame_copy, true, &frame_copy, &u, None);
+
+    // 2. Without `detail`, one halving.
+    let (dw, dh) = if detail { (256u32, 112u32) } else { (128, 56) };
+    let base = if detail {
+        a
+    } else {
+        let t = c.scratch("bloom half", 0, [dw, dh], WORK);
+        let mut u = Uniform::new();
+        u.size = [dw as f32, dh as f32, 256.0, 112.0];
+        pass(c, "post bloom half", "fs_bloom_half", &t, &a, true, &a, &u, None);
+        t
+    };
+
+    // 3. Star steps. Step i writes the buffer step i - 2 wrote (step 1:
+    // the base's), which keeps where its sprites don't reach.
+    let kx = (dw as f32 * 16.0 + 1.0) / (dw as f32 * 16.0);
+    let ky = (dh as f32 * 16.0 + 1.0) / (dh as f32 * 16.0);
+    let mut outs: Vec<gpu::Texture> = Vec::new();
+    for i in 0..feedback {
+        let src = outs.last().cloned().unwrap_or(base.clone());
+        let old = match i {
+            0 => src.clone(),
+            1 => base.clone(),
+            _ => outs[i as usize - 2].clone(),
+        };
+        let out = c.scratch("bloom step", i % 3, [dw, dh], WORK);
+        let mut u = Uniform::new();
+        u.size = [dw as f32, dh as f32, dw as f32, dh as f32];
+        let (dx, dy) = ((8 + 8 * i) as f32 / 16.0, (4 + 4 * i) as f32 / 16.0);
+        u.st = [dx, dy, kx, ky];
+        u.color = [color[0] as f32, color[1] as f32, color[2] as f32, color[3] as f32];
+        pass(c, "post bloom star", "fs_bloom_star", &out, &src, true, &old, &u, None);
+        outs.push(out);
+    }
+    let glow = outs.last().cloned().unwrap_or(base);
+
+    // 4. Add over the frame within the effect's scissor, from texel (1, 1).
+    let top = d.env.screfc_u32(dg::SCISSOR_T).min(gs[1]);
+    let bottom = d.env.screfc_u32(dg::SCISSOR_B).min(gs[1]);
+    let right = (d.env.screfc_u32(dg::SCISSOR_R).min(gs[0]) >> 5) << 5;
+    if bottom <= top || right == 0 {
+        return true;
+    }
+    let sx = c.px[0] as f32 / gs[0] as f32;
+    let sy = c.px[1] as f32 / gs[1] as f32;
+    let rect = [
+        0,
+        ((top as f32 * sy) as u32).min(c.px[1]),
+        ((right as f32 * sx) as u32).min(c.px[0]),
+        ((bottom as f32 * sy) as u32).min(c.px[1]),
+    ];
+    if trace {
+        eprintln!("glare9: scissor t {top} b {bottom} r {right}, gs {gs:?} px {:?} rect {rect:?} {dw}x{dh}", c.px);
+    }
+    if rect[3] <= rect[1] || rect[2] == 0 {
+        return true;
+    }
+    let mut u = Uniform::new();
+    u.k = [color[3] as f32, gs[0] as f32 / 512.0, gs[1] as f32 / 224.0, 0.0];
+    u.size = [c.px[0] as f32, c.px[1] as f32, dw as f32, dh as f32];
+    u.st = [1.0 / dw as f32, 1.0 / dh as f32, 0.0, 0.0];
     let color_tex = c.color.clone();
     pass(c, "post glow add", "fs_glow_add", &color_tex, &glow, true, &frame_copy, &u, Some(rect));
     true

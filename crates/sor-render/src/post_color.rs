@@ -35,7 +35,7 @@ use crate::native_post::{PostCtx, FULLSCREEN_VS};
 use crate::{DEPTH_FORMAT, TARGET_FORMAT};
 
 /// The effects drawn here, a bit per `SCREFC_ID_*`.
-pub(crate) const IDS: u32 = 1 << 5 | 1 << 11 | 1 << 16 | 1 << 17;
+pub(crate) const IDS: u32 = 1 << 5 | 1 << 11 | 1 << 16 | 1 << 17 | 1 << 21;
 
 /// Draws the effect; false when it can't.
 pub(crate) fn draw(c: &mut PostCtx) -> bool {
@@ -44,6 +44,7 @@ pub(crate) fn draw(c: &mut PostCtx) -> bool {
         16 => color_correction(c),
         11 => noise(c),
         17 => heat_haze(c),
+        21 => gamma(c),
         _ => false,
     }
 }
@@ -154,6 +155,30 @@ fn fs_green(i: FsOut) -> @location(0) vec4<f32> {
     let cd = to8(src.rgb);
     let rgb = blend_lut(cd, u32(cd.y));
     return vec4<f32>(vec3<f32>(rgb) / 255.0, src.a);
+}
+
+// Gamma correct: each open channel (p.a.y bits: red, green, blue) through
+// its byte of the table, indexed by its own value. (The GS path gets the
+// red and blue passes wrong: its emulation of the PSMT8 channel-shuffle
+// read in `rgb_to_alpha` modes 0/2 leaves green's index in the work buffer
+// and writes a stray block into its first page.)
+@fragment
+fn fs_gamma(i: FsOut) -> @location(0) vec4<f32> {
+    let px = vec2<i32>(i.pos.xy);
+    let src = textureLoad(frame, px, 0);
+    var c = to8(src.rgb);
+    let open = p.a.y;
+    let ix = vec3<u32>(c);
+    if (open & 1u) != 0u {
+        c.x = i32(lut_at(ix.x) & 255u);
+    }
+    if (open & 2u) != 0u {
+        c.y = i32((lut_at(ix.y) >> 8u) & 255u);
+    }
+    if (open & 4u) != 0u {
+        c.z = i32((lut_at(ix.z) >> 16u) & 255u);
+    }
+    return vec4<f32>(vec3<f32>(c) / 255.0, src.a);
 }
 
 @fragment
@@ -373,6 +398,34 @@ fn lut_pass(c: &mut PostCtx, by_depth: bool, mode: u32) -> bool {
     });
     let rect = to_px(c, scissor(c));
     pass(c, key, &pipeline, &bind, rect, 3, None, false);
+    true
+}
+
+/// Gamma correct 21: the game's table per channel over the frame's
+/// 512x224 corner (`trans_alpha` draws all of it, not the scissor).
+fn gamma(c: &mut PostCtx) -> bool {
+    let e = &c.draw.extra;
+    if e.len() != 257 {
+        return false;
+    }
+    let lut = buffer(c, "post gamma lut", &e[..256]);
+    let mut pw = params(c, 0, [0; 7]);
+    pw[1] = e[256];
+    let p = buffer(c, "post gamma params", &pw);
+    let copy = c.frame_copy();
+    let copy_view = copy.create_view(&Default::default());
+    let pipeline = c.pipeline("post gamma", |d| fullscreen(d, "fs_gamma"));
+    let bind = c.device.create_bind_group(&gpu::BindGroupDescriptor {
+        label: Some("post gamma"),
+        layout: &pipeline.get_bind_group_layout(0),
+        entries: &[
+            gpu::BindGroupEntry { binding: 0, resource: p.as_entire_binding() },
+            gpu::BindGroupEntry { binding: 1, resource: lut.as_entire_binding() },
+            gpu::BindGroupEntry { binding: 2, resource: gpu::BindingResource::TextureView(&copy_view) },
+        ],
+    });
+    let rect = to_px(c, [0, 0, 512.min(c.gs[0]), 224.min(c.gs[1])]);
+    pass(c, "post gamma", &pipeline, &bind, rect, 3, None, false);
     true
 }
 

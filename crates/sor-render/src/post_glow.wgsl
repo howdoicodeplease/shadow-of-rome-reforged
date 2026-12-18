@@ -83,8 +83,47 @@ fn fs_glow_feedback(i: FsOut) -> @location(0) vec4<f32> {
 fn fs_glow_add(i: FsOut) -> @location(0) vec4<f32> {
     let f = textureLoad(aux, vec2<i32>(floor(i.pos.xy)), 0);
     let corner = floor(i.pos.xy) / g.size.xy;
-    let c = floor(textureSampleLevel(src, smp, corner * g.k.yz, 0.0) + 0.5);
+    // st.xy: a texel offset (bloom glare reads from (1, 1)); work buffers
+    // may hold sums past 255 (see fs_bloom_star), the GS would have clamped.
+    let c = min(floor(textureSampleLevel(src, smp, corner * g.k.yz + g.st.xy, 0.0) + 0.5), vec4<f32>(255.0));
     let fr = round(clamp(f.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * 255.0);
     let rgb = min(fr + floor(c.rgb * g.k.x / 128.0), vec3<f32>(255.0));
     return vec4<f32>(rgb / 255.0, f.a);
+}
+
+// Bloom glare (SCREFC 9, `screfc_bloom_glare` 0x2df810): the halving
+// `reduction` (0x2d76b0) does when `detail` is 0, sampled at each pixel's
+// corner like the frame reduction (the 2x2 block at (2x-1, 2y-1)).
+@fragment
+fn fs_bloom_half(i: FsOut) -> @location(0) vec4<f32> {
+    let corner = floor(i.pos.xy) / g.size.xy;
+    return floor(textureSampleLevel(src, smp, corner, 0.0) + 0.5);
+}
+
+// Bloom glare: one `feedback` step, the GS's four sprites in one pass. Each
+// sprite is the source moved by (-+st.x, -+st.y) pixels (UV 0.5 .. size +
+// 9/16 texels, st.zw = its scale), modulated by the colour; the first one
+// replaces, the other three add (ALPHA Cs * 128 / 128 + Cd), clamped to 255
+// after each. Pixels a sprite doesn't cover keep what was there: `aux` is
+// what the GS buffer held (the step two before).
+@fragment
+fn fs_bloom_star(i: FsOut) -> @location(0) vec4<f32> {
+    let p = floor(i.pos.xy);
+    var acc = textureLoad(aux, vec2<i32>(p), 0);
+    acc = vec4<f32>(min(acc.rgb, vec3<f32>(255.0)), acc.a);
+    for (var k = 0u; k < 4u; k = k + 1u) {
+        let o = vec2<f32>(select(-g.st.x, g.st.x, (k & 1u) == 1u), select(-g.st.y, g.st.y, k >= 2u));
+        if (any(p < o) || any(p >= g.size.xy + o)) {
+            continue;
+        }
+        let uv = (vec2<f32>(0.5) + (p - o) * g.st.zw) / g.size.zw;
+        let t = min(floor(textureSampleLevel(src, smp, uv, 0.0) + 0.5), vec4<f32>(255.0));
+        let cs = min(floor(t * g.color / 128.0), vec4<f32>(255.0));
+        if (k == 0u) {
+            acc = cs;
+        } else {
+            acc = vec4<f32>(min(acc.rgb + cs.rgb, vec3<f32>(255.0)), cs.a);
+        }
+    }
+    return acc;
 }

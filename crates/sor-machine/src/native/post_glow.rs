@@ -101,7 +101,7 @@ fn head(g: &mut dyn Guest, m: &Marks, uv: usize, ta1: u32) -> Option<Vec<u32>> {
 }
 
 /// A module's quadwords (`pBase`, `size`), as (low, high) u64 pairs.
-fn module_qwords(g: &mut dyn Guest, wk: u32) -> Vec<(u64, u64)> {
+pub(super) fn module_qwords(g: &mut dyn Guest, wk: u32) -> Vec<(u64, u64)> {
     let module = g.read_u32(wk.wrapping_add(HDR_MODULE)) & 0x0fff_ffff;
     if module == 0 {
         return Vec::new();
@@ -115,7 +115,7 @@ fn module_qwords(g: &mut dyn Guest, wk: u32) -> Vec<(u64, u64)> {
 }
 
 /// The CLUT of a `trans_clut` IMAGE transfer whose GIF tag is quadword `q`.
-fn clut_at(qw: &[(u64, u64)], q: usize) -> Option<Vec<u32>> {
+pub(super) fn clut_at(qw: &[(u64, u64)], q: usize) -> Option<Vec<u32>> {
     let data = qw.get(q + 1..q + 65)?;
     let mut out = vec![0u32; 256];
     for (i, &(lo, hi)) in data.iter().enumerate() {
@@ -127,7 +127,7 @@ fn clut_at(qw: &[(u64, u64)], q: usize) -> Option<Vec<u32>> {
     Some(out)
 }
 
-fn is_clut_tag(lo: u64) -> bool {
+pub(super) fn is_clut_tag(lo: u64) -> bool {
     lo & 0x7fff == 64 && (lo >> 58) & 3 == 2
 }
 

@@ -16,12 +16,15 @@
 //! - random noise 11: the 64x32 noise texture the module uploads (2048
 //!   words), then a tile count and per tile the texture offset `u`, `v`
 //!   `update_random_noise` (0x2c5350) wrote this frame.
+//! - gamma 21: the table the module uploads (256 words, read back from the
+//!   module so the game's own `powf` made it), then the channels its
+//!   passes write (bit 0 red, 1 green, 2 blue).
 
 use sor_ps2::Ps2F32;
 use sor_sim::guest::Guest;
 
 /// The effects that take values from [`extra`], a bit per `SCREFC_ID_*`.
-pub const IDS: u32 = 1 << 5 | 1 << 11 | 1 << 16 | 1 << 17;
+pub const IDS: u32 = 1 << 5 | 1 << 11 | 1 << 16 | 1 << 17 | 1 << 21;
 
 /// `classSCREFC::mEnv` (`za_level` first) and `mFrame`.
 const MENV: u32 = 0x78b4;
@@ -51,6 +54,7 @@ pub fn extra(g: &mut dyn Guest, this: u32, wk: u32, id: u8) -> Vec<u32> {
             out
         }
         11 => noise(g, this, wk),
+        21 => gamma(g, wk).unwrap_or_default(),
         _ => Vec::new(),
     }
 }
@@ -247,4 +251,44 @@ fn noise(g: &mut dyn Guest, this: u32, wk: u32) -> Vec<u32> {
         out.push((uv >> 16).wrapping_sub(8) >> 4);
     }
     out
+}
+
+/// Gamma correct (`screfc_gamma_correct` 0x2bdb70): per channel, the
+/// channel is moved into the alpha byte (`rgb_to_alpha` 0x2bd0e0) and drawn
+/// back as an 8-bit index through the table (`trans_alpha` 0x2bba90) with
+/// only that channel open in FRAME_2's mask. All three passes use the
+/// same table (entry `i` = r | g << 8 | b << 16 | i << 24).
+fn gamma(g: &mut dyn Guest, wk: u32) -> Option<Vec<u32>> {
+    use super::post_glow::{clut_at, is_clut_tag, module_qwords};
+    let qw = module_qwords(g, wk);
+    let mut table: Option<Vec<u32>> = None;
+    let mut clut: Option<Vec<u32>> = None;
+    let mut open = 0u32;
+    let mut q = 0;
+    while q < qw.len() {
+        let (lo, hi) = qw[q];
+        if is_clut_tag(lo) {
+            clut = clut_at(&qw, q);
+            q += 65;
+            continue;
+        }
+        // FRAME_2 (A+D register 0x4d) of the 512-wide frame at page 0.
+        if hi == 0x4d && lo as u32 == 0x8_0000 {
+            let c = clut.clone()?;
+            if table.as_ref().is_some_and(|t| *t != c) {
+                return None;
+            }
+            table = Some(c);
+            let mask = (lo >> 32) as u32;
+            for k in 0..3 {
+                if (mask >> (8 * k)) & 0xff == 0 {
+                    open |= 1 << k;
+                }
+            }
+        }
+        q += 1;
+    }
+    let mut out = table?;
+    out.push(open);
+    Some(out)
 }
