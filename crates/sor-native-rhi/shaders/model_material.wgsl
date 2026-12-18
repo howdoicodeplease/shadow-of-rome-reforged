@@ -23,7 +23,8 @@ struct MatParams {
     // x: specular strength, y: subsurface strength, z: normal strength,
     // w: AO strength.
     tune: vec4<f32>,
-    // x: eye and teeth gloss on (1) or off (0), y: skin sweat (0..1).
+    // x: eye and teeth gloss on (1) or off (0), y: skin sweat (0..1),
+    // z: blood on skin (0..1: the setting times how hurt this one is).
     extra: vec4<f32>,
 };
 
@@ -33,6 +34,24 @@ struct MatParams {
 // r: roughness, g: metal, b: AO, a: subsurface.
 @group(2) @binding(2) var rmas: texture_2d<f32>;
 @group(2) @binding(3) var msamp: sampler;
+
+fn blood_hash(p: vec2<f32>) -> f32 {
+    let h = dot(p, vec2(127.1, 311.7));
+    return fract(sin(h) * 43758.5453);
+}
+
+// Smooth value noise, 0..1, in texture space (so patches stay on the skin
+// as it moves).
+fn blood_noise(p: vec2<f32>) -> f32 {
+    let c = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    let a = blood_hash(c);
+    let b = blood_hash(c + vec2(1.0, 0.0));
+    let d = blood_hash(c + vec2(0.0, 1.0));
+    let e = blood_hash(c + vec2(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(d, e, u.x), u.y);
+}
 
 fn mat_light_dir(k: u32) -> vec3<f32> {
     // P.lv * vec4(n, 1): component k is dot(row k, n) + lv[3][k].
@@ -110,7 +129,22 @@ fn fs_material(i: VOut) -> @location(0) vec4<f32> {
     rough = mix(rough, 0.15, M.extra.y * skin * 0.85);
     spec_k *= 1.0 + M.extra.y * skin * 2.5;
 
-    let tc = textureSample(tex, samp, uv).rgb; // 0..1, the game's colour
+    var tc = textureSample(tex, samp, uv).rgb; // 0..1, the game's colour
+    // Blood: wet, dark red patches that spread as the character is hurt;
+    // fully on skin, thinner on cloth and gear, never on eyes or teeth.
+    let hurt = select(M.extra.z, 0.0, special);
+    if (hurt > 0.0) {
+        let nz = blood_noise(uv * 23.0) * 0.6 + blood_noise(uv * 67.0 + vec2(5.3, 1.7)) * 0.4;
+        let edge = 1.0 - 0.75 * hurt;
+        let blood = smoothstep(edge, edge + 0.08, nz) * mix(0.5, 1.0, skin) * min(hurt * 3.0, 1.0);
+        // Darker in the middle of a patch, brighter wet red at its edges.
+        let red = mix(vec3(0.42, 0.03, 0.02), vec3(0.22, 0.01, 0.01), smoothstep(edge + 0.05, edge + 0.3, nz));
+        tc = mix(tc, red, blood * 0.9);
+        rough = mix(rough, 0.12, blood);
+        metal = metal * (1.0 - blood);
+        sss = sss * (1.0 - 0.7 * blood);
+        spec_k *= 1.0 + blood * 1.5;
+    }
     let v = normalize(M.eye.xyz - wp);
     let n_dot_v = max(dot(n, v), 1e-4);
     let a = rough * rough;

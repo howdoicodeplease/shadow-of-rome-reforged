@@ -64,7 +64,8 @@ pub struct MaterialParams {
     pub eye: [f32; 4],
     /// Specular, subsurface, normal and AO strength.
     pub tune: [f32; 4],
-    /// x: eye and teeth gloss (1 on), y: skin sweat (0..1), zw unused.
+    /// x: eye and teeth gloss (1 on), y: skin sweat (0..1), z: blood on
+    /// skin (0..1, the setting times how hurt this character is), w unused.
     pub extra: [f32; 4],
 }
 
@@ -80,11 +81,14 @@ pub struct Materials {
     pub eyes: bool,
     /// Skin sweat, 0..1 (F1 > Display > Skin sweat).
     pub sweat: f32,
+    /// Blood on skin, 0..1 (F1 > Display > Blood on skin); per draw it is
+    /// scaled by how hurt the character is (`Prep::blood`).
+    pub blood: f32,
 }
 
 impl Default for Materials {
     fn default() -> Self {
-        Materials { on: false, specular: 1.0, subsurface: 1.0, normal: 1.0, ao: 1.0, eyes: false, sweat: 0.0 }
+        Materials { on: false, specular: 1.0, subsurface: 1.0, normal: 1.0, ao: 1.0, eyes: false, sweat: 0.0, blood: 0.0 }
     }
 }
 
@@ -557,6 +561,9 @@ pub struct Prep {
     pub materials: Materials,
     /// Textures (native keys) whose material maps the backend holds.
     pub material_maps: std::collections::HashSet<u64>,
+    /// How hurt each character is, by model instance (`NativeFrame::blood`),
+    /// for blood on skin.
+    pub blood: HashMap<u32, f32>,
     pub stats: Stats,
 }
 
@@ -684,7 +691,11 @@ impl Prep {
             {
                 eye_of(&d.camera.wc).map(|e| {
                     let mt = &self.materials;
-                    (k, MaterialParams { eye: [e[0], e[1], e[2], 1.0], tune: [mt.specular, mt.subsurface, mt.normal, mt.ao], extra: mt.extra() })
+                    let mut extra = mt.extra();
+                    if mt.blood > 0.0 {
+                        extra[2] = mt.blood.min(1.0) * self.blood.get(&d.part.instance).copied().unwrap_or(0.0);
+                    }
+                    (k, MaterialParams { eye: [e[0], e[1], e[2], 1.0], tune: [mt.specular, mt.subsurface, mt.normal, mt.ao], extra })
                 })
             }
             _ => None,

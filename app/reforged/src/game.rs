@@ -683,6 +683,8 @@ impl Game {
         renderer.set_materials(self.display.materials);
         renderer.set_hd_models(self.display.hd_models);
         renderer.set_skin_detail(self.display.eye_gloss, crate::display::sweat_amount(self.display.sweat));
+        renderer.set_skin_blood(crate::display::blood_amount(self.display.skin_blood));
+        sor_machine::native::blood::set_enabled(self.display.skin_blood > 0);
         renderer.set_world_fx(self.display.world);
         renderer.set_ground_steps(self.ground_steps.clone());
         renderer.set_fog(self.display.fog);
@@ -1905,6 +1907,7 @@ impl Game {
                 let materials = self.display.materials;
                 let hd_models = self.display.hd_models;
                 let skin = (self.display.eye_gloss, crate::display::sweat_amount(self.display.sweat));
+                let skin_blood = crate::display::blood_amount(self.display.skin_blood);
                 let world = self.display.world;
                 let (tone, auto_ev, fog) = (self.display.tone_mapping, self.display.auto_exposure, self.display.fog);
                 let sky = self.display.sky;
@@ -1929,6 +1932,7 @@ impl Game {
                     r.set_materials(materials);
                     r.set_hd_models(hd_models);
                     r.set_skin_detail(skin.0, skin.1);
+                    r.set_skin_blood(skin_blood);
                     r.set_world_fx(world);
                 });
             }

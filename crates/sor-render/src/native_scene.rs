@@ -188,6 +188,8 @@ pub(crate) struct NativeScene {
     hd_on: bool,
     /// Eye and teeth gloss, skin sweat (`set_skin_detail`).
     skin: (bool, f32),
+    /// Blood on skin, 0..1 (`set_skin_blood`).
+    blood: f32,
     /// Meshes a mod has a detailed version of: (the game's, the detailed),
     /// so the switch can swap them back and forth.
     hd: HashMap<MeshKey, (std::sync::Arc<ModelMesh>, std::sync::Arc<ModelMesh>)>,
@@ -335,6 +337,13 @@ impl Renderer {
         }
         if let Some(r) = self.scene.rhi.as_mut() {
             r.prep().stats.frames += 1;
+            // Blood on skin: how hurt each character is, from the newest
+            // frame (changes slowly; one frame late is fine).
+            let blood = &mut r.prep().blood;
+            blood.clear();
+            if let Some(f) = self.native.values().next_back() {
+                blood.extend(f.blood.iter().copied());
+            }
             r.end_frame();
             let old: Vec<u64> =
                 self.scene.textures.iter().filter(|(_, &f)| f + TEXTURE_FRAMES < frame).map(|(&k, _)| k).collect();
@@ -1027,7 +1036,20 @@ impl Renderer {
             None => sor_native_rhi::Materials { on, ..Default::default() },
         };
         (m.eyes, m.sweat) = self.scene.skin;
+        m.blood = self.scene.blood;
         self.scene.materials = Some(m);
+    }
+
+    /// Blood on skin (F1 > Display > Blood on skin; part of material
+    /// shading): wet, dark red patches that spread on characters as they
+    /// lose life. `amount` 0..1 (0 = off). The app also turns the machine's
+    /// reader of characters' life on (`sor_machine::native::blood`).
+    pub fn set_skin_blood(&mut self, amount: f32) {
+        let env = std::env::var("SOR_SKIN_BLOOD").ok().and_then(|v| v.trim().parse::<f32>().ok());
+        self.scene.blood = env.unwrap_or(amount).clamp(0.0, 1.0);
+        if let Some(m) = self.scene.materials.as_mut() {
+            m.blood = self.scene.blood;
+        }
     }
 
     /// Eye and teeth gloss and skin sweat (F1 > Display; parts of material
@@ -1045,9 +1067,16 @@ impl Renderer {
     /// (default: the texture's own id). Off: nothing happens.
     fn material_maps_for(&mut self, tex0: u64, key: Option<u64>, ctx: &NativeCtx, mem: &LocalMemory) {
         let skin = self.scene.skin;
+        let blood = self.scene.blood;
         let m = *self.scene.materials.get_or_insert_with(|| {
             let mut m = sor_native_rhi::Materials::from_env();
             (m.eyes, m.sweat) = skin;
+            // Without the app's setting (tools): SOR_SKIN_BLOOD=0..1.
+            m.blood = if blood > 0.0 {
+                blood
+            } else {
+                std::env::var("SOR_SKIN_BLOOD").ok().and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(0.0).clamp(0.0, 1.0)
+            };
             m
         });
         let Some(r) = self.scene.rhi.as_mut() else { return };

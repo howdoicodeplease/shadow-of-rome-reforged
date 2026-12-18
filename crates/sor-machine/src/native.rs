@@ -19,6 +19,7 @@ use sor_sim::guest::Guest;
 
 pub mod bodies;
 pub mod lights;
+pub mod blood;
 pub mod cloth;
 pub mod crowd;
 mod frame;
@@ -475,6 +476,9 @@ impl Capture {
             if lights::enabled() {
                 let log = std::env::var_os("SOR_LIGHTS_LOG").is_some() && self.frame % 120 == 0;
                 self.items.lights = lights::read(ram, log);
+            }
+            if blood::enabled() {
+                self.items.blood = blood::read(ram);
             }
         }
     }

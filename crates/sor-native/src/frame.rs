@@ -58,6 +58,11 @@ pub struct NativeFrame {
     /// for the renderer's dynamic lights; empty when that is off.
     #[serde(default)]
     pub lights: crate::lights::SceneLights,
+    /// Blood on characters' skin (F1 > Display > Blood on skin): per model
+    /// instance (`ModelSet::instance`), 0..1 by damage taken; empty when
+    /// that is off.
+    #[serde(default)]
+    pub blood: Vec<(u32, f32)>,
 }
 
 /// One view of the scene. The game's camera stays the logic camera; a view

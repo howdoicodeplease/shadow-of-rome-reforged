@@ -1051,6 +1051,19 @@ fn vk_picture(
     if let Some((n, m, mt)) = material {
         r.upload_material(TEX, 8, 8, n, m);
         r.prep.materials = mt;
+        if mt.blood > 0.0 {
+            // Blood on skin: every model instance fully hurt.
+            for it in items {
+                if let Item::Models(set) = it {
+                    for d in &set.draws {
+                        r.prep.blood.insert(d.part.instance, 1.0);
+                    }
+                }
+                if let Item::Model(d) = it {
+                    r.prep.blood.insert(d.part.instance, 1.0);
+                }
+            }
+        }
     }
     let t = target(dev, q);
     for item in items {
@@ -1113,6 +1126,15 @@ fn vulkan_material_shading() {
     let (d, _) = vk_picture(&dev, &q, &sh.ctx, &items, Some((&bumpy_n, &skin_m, sweaty)));
     eprintln!("sweat diff {:?} eye diff {:?}", diff(&c, &d, 0.0), diff(&a, &b, 0.0));
     assert!(diff(&c, &d, 0.0).1 > 0, "sweat changed nothing");
+    // Blood on skin: hurt characters get red patches; none on eye marks.
+    let bloody = sor_native_rhi::Materials { on: true, blood: 1.0, ..Default::default() };
+    let (e, _) = vk_picture(&dev, &q, &sh.ctx, &items, Some((&bumpy_n, &skin_m, bloody)));
+    let (worst, changed) = diff(&c, &e, 1.0 / 255.0);
+    eprintln!("blood: {changed} px changed, worst {worst}");
+    assert!(changed > 20, "blood changed nothing");
+    let eye_blood = sor_native_rhi::Materials { on: true, blood: 1.0, ..Default::default() };
+    let (f, _) = vk_picture(&dev, &q, &sh.ctx, &items, Some((&flat_n, &eye_m, eye_blood)));
+    assert_eq!(diff(&a, &f, 0.0).1, 0, "blood on eye marks");
 }
 
 /// Material shading on a level group (`stage_material.wgsl`): off and
