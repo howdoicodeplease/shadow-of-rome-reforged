@@ -95,6 +95,8 @@ pub struct PtSettings {
     pub bias: f32,
     /// Radiance cache (`ptsharc`; also needs [`sharc_on`], the F1 row).
     pub sharc: bool,
+    /// Blue-noise sampling (`ptblue`; also needs [`blue_noise_on`]).
+    pub blue_noise: bool,
 }
 
 impl Default for PtSettings {
@@ -116,6 +118,7 @@ impl Default for PtSettings {
             multi_bounce: true,
             denoise: true,
             sharc: true,
+            blue_noise: true,
             history: 32.0,
             firefly_clamp: 16.0,
             max_distance: 20_000.0,
@@ -163,6 +166,7 @@ impl PtSettings {
                 "ptmb" => self.multi_bounce = v != 0.0,
                 "ptdenoise" => self.denoise = v != 0.0,
                 "ptsharc" => self.sharc = v != 0.0,
+                "ptblue" => self.blue_noise = v != 0.0,
                 "pthist" => self.history = v.max(1.0),
                 "ptclamp" => self.firefly_clamp = v.max(0.01),
                 "ptbias" => self.bias = v.max(0.0),
@@ -253,8 +257,8 @@ impl GpuLight {
                 pos_dir: [to_light[0], to_light[1], to_light[2], 0.0],
                 color: [l.color[0], l.color[1], l.color[2], angular_radius],
             },
-            RtLightKind::Point { position, range } => GpuLight {
-                pos_dir: [position[0], position[1], position[2], 1.0],
+            RtLightKind::Point { position, range, radius } => GpuLight {
+                pos_dir: [position[0], position[1], position[2], 1.0 + radius.max(0.0)],
                 color: [l.color[0], l.color[1], l.color[2], 1.0 / range.max(1e-6)],
             },
         }
@@ -298,6 +302,26 @@ const FLAG_RESTIR: u32 = 1;
 const FLAG_FEEDBACK: u32 = 2;
 const FLAG_DENOISE: u32 = 4;
 const FLAG_SHARC: u32 = 8;
+const FLAG_BLUE: u32 = 16;
+
+/// F1 > Display > "Blue-noise sampling" (path tracing): the first, most
+/// visible random choices per pixel (bounce and specular directions, light
+/// picks, soft-shadow jitter) spread as blue noise across the screen and
+/// frames: the same light on average, noise that is finer and easier for
+/// the denoisers. Off: white noise as before. `SOR_PT_BLUE` = 0/1 overrides.
+static BLUE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn set_blue_noise(on: bool) {
+    BLUE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn blue_noise_on() -> bool {
+    match std::env::var("SOR_PT_BLUE").as_deref() {
+        Ok("0") | Ok("off") => false,
+        Ok("1") | Ok("on") => true,
+        _ => BLUE.load(std::sync::atomic::Ordering::Relaxed),
+    }
+}
 
 /// Radiance cache slots (a power of two; 20 MB of buffers).
 const SHARC_SLOTS: u32 = 1 << 19;
@@ -646,7 +670,7 @@ impl PtView {
         gpu.write_buffer(self.frame_buf, 0, bytemuck::bytes_of(&frame));
         let mut flags = 0;
         let sharc = s.sharc && sharc_on();
-        for (on, bit) in [(s.restir, FLAG_RESTIR), (s.multi_bounce, FLAG_FEEDBACK), (s.denoise, FLAG_DENOISE), (sharc, FLAG_SHARC)] {
+        for (on, bit) in [(s.restir, FLAG_RESTIR), (s.multi_bounce, FLAG_FEEDBACK), (s.denoise, FLAG_DENOISE), (sharc, FLAG_SHARC), (s.blue_noise && blue_noise_on(), FLAG_BLUE)] {
             if on {
                 flags |= bit;
             }

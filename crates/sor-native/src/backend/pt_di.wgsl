@@ -109,7 +109,7 @@ fn di_initial(@builtin(global_invocation_id) id: vec3<u32>) {
     } else {
         let k = f32(points) / f32(cand);
         for (var j = 0u; j < cand; j += 1u) {
-            let i = dirs + min(u32(pt_rand() * f32(points)), points - 1u);
+            let i = dirs + min(u32(pt_blue() * f32(points)), points - 1u);
             let t = pt_di_target(s, i);
             di_add(&r, i32(i), t * k, 0.0, t);
         }

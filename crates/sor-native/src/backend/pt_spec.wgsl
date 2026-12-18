@@ -51,7 +51,7 @@ fn spec_main(@builtin(global_invocation_id) id: vec3<u32>) {
         let paths = max(pt.counts2.x, 1u);
         var sum = vec3<f32>(0.0);
         for (var k = 0u; k < paths; k += 1u) {
-            let dir = rt_ggx_reflect(s.n, s.v, a, pt_rand2());
+            let dir = rt_ggx_reflect(s.n, s.v, a, pt_blue2());
             let n_dot_l = dot(s.n, dir);
             if n_dot_l <= 1e-4 {
                 continue;

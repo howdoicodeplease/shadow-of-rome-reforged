@@ -99,7 +99,7 @@ fn gi_initial(@builtin(global_invocation_id) id: vec3<u32>) {
     var r = gi_empty();
     let paths = max(pt.counts2.x, 1u);
     for (var k = 0u; k < paths; k += 1u) {
-        let dir = rt_cosine_dir(s.n, pt_rand2());
+        let dir = rt_cosine_dir(s.n, pt_blue2());
         let c = dot(s.n, dir);
         if c <= 1e-4 {
             r.m += 1.0;

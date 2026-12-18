@@ -155,7 +155,10 @@ fn pt_light_at(i: u32, x: vec3<f32>) -> PtLightSample {
         // The game's falloff: max(0, 1 - d^2 / range^2), w = 1 / range.
         let k = light.color.w;
         s.li = light.color.rgb * max(0.0, 1.0 - dist * dist * k * k);
-        s.radius = 0.0;
+        // A glowing ball (pos_dir.w = 1 + radius): its disc as seen from
+        // here, for soft shadows.
+        let r = light.pos_dir.w - 1.0;
+        s.radius = select(0.0, asin(clamp(r / max(dist, 1e-4), 0.0, 1.0)), r > 0.0);
     } else {
         s.l = light.pos_dir.xyz;
         s.dist = pt.misc.w;
@@ -184,11 +187,12 @@ fn pt_di_target(s: PtSurf, i: u32) -> f32 {
 // A shadow ray toward a light sample, jittered over its disc.
 fn pt_visible(pos: vec3<f32>, n: vec3<f32>, ls: PtLightSample) -> bool {
     let bias = ray_bias(pos);
-    let dir = rt_cone_dir(ls.l, ls.radius, pt_rand2());
+    let dir = rt_cone_dir(ls.l, ls.radius, pt_blue2());
     if dot(dir, n) <= 0.0 {
         return false;
     }
-    return !occluded(pos + n * bias, dir, max(ls.dist - 2.0 * bias, bias));
+    // Up to the light's surface (a ball light's near side).
+    return !occluded(pos + n * bias, dir, max(ls.dist * (1.0 - sin(ls.radius)) - 2.0 * bias, bias));
 }
 
 // Linear diffuse albedo of a hit (texture times vertex colour for models;

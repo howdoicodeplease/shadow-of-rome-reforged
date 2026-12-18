@@ -67,7 +67,9 @@ pub enum RtLightKind {
     /// hard shadows, the sun is about 0.0047, a larger value softens them.
     Directional { to_light: [f32; 3], angular_radius: f32 },
     /// The game's point-light falloff, `max(0, 1 - d^2 / range^2)`.
-    Point { position: [f32; 3], range: f32 },
+    /// `radius` (world units): a glowing ball of that size, for soft
+    /// shadows (the path tracer; 0 = a point, hard shadows).
+    Point { position: [f32; 3], range: f32, radius: f32 },
 }
 
 /// Named presets, in the order a settings menu would list them.

@@ -376,7 +376,7 @@ impl RtView {
                     g.pos_dir = [to_light[0], to_light[1], to_light[2], 0.0];
                     g.color = [l.color[0], l.color[1], l.color[2], angular_radius];
                 }
-                RtLightKind::Point { position, range } => {
+                RtLightKind::Point { position, range, .. } => {
                     g.pos_dir = [position[0], position[1], position[2], 1.0];
                     g.color = [l.color[0], l.color[1], l.color[2], 1.0 / range.max(1e-6)];
                 }

@@ -77,9 +77,40 @@ fn pt_clamp_luma(c: vec3<f32>, cap: f32) -> vec3<f32> {
 
 // Per-invocation random numbers (PCG), seeded from pixel, frame and pass.
 var<private> pt_seed: u32;
+// Blue-noise sampling: this pixel and the next sample dimension.
+var<private> pt_pixel: vec2<f32>;
+var<private> pt_dim: u32;
+
+const PT_BLUE: u32 = 16u;
 
 fn pt_seed_init(pixel: vec2<i32>, salt: u32) {
     pt_seed = rt_pcg(u32(pixel.x) * 1973u + rt_pcg(u32(pixel.y) * 9277u + rt_pcg(pt.counts2.z * 26699u + salt)));
+    pt_pixel = vec2<f32>(pixel);
+    pt_dim = salt * 8u;
+}
+
+// Interleaved gradient noise: neighbouring pixels get well-spread values
+// (blue-noise-like error), moved on each frame along the golden sequence.
+fn pt_ign(p: vec2<f32>) -> f32 {
+    return fract(52.9829189 * fract(dot(p, vec2<f32>(0.06711056, 0.00583715))));
+}
+
+// Random numbers for the first, most visible sample dimensions: blue noise
+// across the screen and frames (F1 "Blue-noise sampling"), else white.
+fn pt_blue() -> f32 {
+    if !pt_flag(PT_BLUE) {
+        return pt_rand();
+    }
+    let d = f32(pt_dim);
+    pt_dim += 1u;
+    let f = f32(pt.counts2.z % 1024u);
+    let shift = vec2<f32>(d * 19.0, d * 47.0);
+    return fract(pt_ign(pt_pixel + shift) + f * 0.61803398875);
+}
+
+fn pt_blue2() -> vec2<f32> {
+    let a = pt_blue();
+    return vec2<f32>(a, pt_blue());
 }
 
 fn pt_rand() -> f32 {

@@ -2940,7 +2940,7 @@ fn stage_point_lights(sl: &StageLights, model: &Mat4, out: &mut Vec<RtLight>) {
             _ => false,
         });
         if !dup {
-            out.push(RtLight { kind: RtLightKind::Point { position, range }, color });
+            out.push(RtLight { kind: RtLightKind::Point { position, range, radius: 0.0 }, color });
         }
     }
 }

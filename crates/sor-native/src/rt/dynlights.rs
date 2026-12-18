@@ -75,6 +75,24 @@ pub(super) struct GpuDynComp {
 
 pub(super) const DYN_COMP_SIZE: u64 = std::mem::size_of::<GpuDynComp>() as u64;
 
+/// F1 > Display > "Fire area lights" (path tracing): fires light the
+/// scene as glowing balls the size of their flames, so their shadows are
+/// soft like real firelight; off: points with hard shadows.
+/// `SOR_FIRE_AREA` = 0/1 overrides.
+static FIRE_AREA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn set_fire_area(on: bool) {
+    FIRE_AREA.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn fire_area_on() -> bool {
+    match std::env::var("SOR_FIRE_AREA").as_deref() {
+        Ok("0") | Ok("off") => false,
+        Ok("1") | Ok("on") => true,
+        _ => FIRE_AREA.load(std::sync::atomic::Ordering::Relaxed),
+    }
+}
+
 /// Knobs, `SOR_DYN_TUNE=key=value,...` (range, radius, rays, boost, share,
 /// shadow, moon, moonshadow, wrap).
 #[derive(Debug, Clone, Copy)]
@@ -201,19 +219,23 @@ impl GameRt {
         }
         let tu = *self.dynl.tuning.get_or_insert_with(DynTuning::from_env);
         let fires: Vec<_> = self.dynl.lights.points.iter().filter(|l| l.kind == LightKind::Fire).cloned().collect();
+        // F1 "Fire area lights": flames are glowing balls (soft shadows),
+        // else points (hard shadows).
+        let fire_radius = if fire_area_on() { tu.radius } else { 0.0 };
         for l in fires {
             let (k, wob) = self.flicker_now(l.kind, l.id);
             let ember = (1.0 - k).max(0.0) * 0.6;
             let tint = [k, k * (1.0 - ember * 0.5), k * (1.0 - ember)];
             let mut matched = false;
             for p in point_lights.iter_mut() {
-                if let RtLightKind::Point { position, .. } = &mut p.kind {
+                if let RtLightKind::Point { position, radius, .. } = &mut p.kind {
                     let d2 = (0..3).map(|i| (position[i] - l.pos[i]).powi(2)).sum::<f32>();
                     if d2 < 200.0 * 200.0 {
                         for i in 0..3 {
                             position[i] += wob[i];
                             p.color[i] *= tint[i];
                         }
+                        *radius = fire_radius;
                         matched = true;
                     }
                 }
@@ -223,7 +245,7 @@ impl GameRt {
                 // the stage's own lights, as before.
                 let position = [l.pos[0] + wob[0], l.pos[1] + (tu.lift + wob[1].abs()) * self.up, l.pos[2] + wob[2]];
                 let color = [l.color[0] * tint[0], l.color[1] * tint[1], l.color[2] * tint[2]];
-                point_lights.push(RtLight { kind: RtLightKind::Point { position, range: l.end * tu.range }, color });
+                point_lights.push(RtLight { kind: RtLightKind::Point { position, range: l.end * tu.range, radius: fire_radius }, color });
             }
             self.dynl.pt_fires += 1;
         }
