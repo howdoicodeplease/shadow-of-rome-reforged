@@ -351,6 +351,10 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
     // Local co-op: wants one player (does nothing) until a second
     // controller joins with the F1 option on.
     let coop = boot.machine().map(sor_machine::coop::install);
+    // Parrying (F1 > Extras > Combat): does nothing while Off.
+    if let Some(m) = boot.machine() {
+        sor_machine::parry::install(m, sor_machine::parry::global().clone());
+    }
     print!("{}", mods.report());
     mods.write_report();
     crate::mods::set_textures(mods.texture_replacer());

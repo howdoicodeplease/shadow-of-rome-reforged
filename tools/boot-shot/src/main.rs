@@ -42,6 +42,8 @@ fn main() {
     let mut mods_dir: Option<PathBuf> = None;
     let mut difficulty: Option<sor_machine::difficulty::Level> = None;
     let mut difficulty_hooks = false;
+    // --parry LEVEL (sor_machine::parry: 0 off .. 3 strict).
+    let mut parry: Option<u32> = None;
     // `--wide-cull W:T`: the shown view W times wider, T times taller.
     let mut wide_cull: Option<(f32, f32)> = None;
     // `--ram-dump F`: main RAM written to OUT/ram-F.bin after frame F.
@@ -79,6 +81,7 @@ fn main() {
             "--frames" => frames = it.next().and_then(|v| v.parse().ok()).expect("frames"),
             "--snap-in" => snap_in = it.next().map(PathBuf::from),
             "--coop-join" => coop_join = true,
+            "--parry" => parry = it.next().and_then(|v| v.parse().ok()),
             "--press2" => {
                 let v = it.next().expect("--press2 F:HEX");
                 let (a, b) = v.split_once(':').expect("--press2 F:HEX");
@@ -208,6 +211,11 @@ fn main() {
         md.install(m);
         print!("{}", md.report());
         md.write_report();
+    }
+    if let Some(lv) = parry {
+        let h = sor_machine::parry::Handle::default();
+        h.set(sor_machine::parry::Timing::from_u32(lv));
+        sor_machine::parry::install(boot.machine().expect("machine"), h);
     }
     // SOR_COOP_TITLE=1: the title's "Co-op" line (its sprite skipped; the
     // word is the host's, not drawn here).

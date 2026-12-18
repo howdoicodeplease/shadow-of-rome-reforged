@@ -41,6 +41,8 @@ pub enum Id {
     Crosshair,
     CrosshairColour,
     CrosshairSize,
+    HCombat,
+    Parry,
     HPhoto,
     PhotoOpen,
     PhotoHud,
@@ -98,6 +100,8 @@ pub const VR_MODES: &[&str] = &["Off", "On (SteamVR / OpenXR)"];
 /// World scale: game units per metre of head movement for each choice.
 pub const VR_SCALES: &[&str] = &["Life size", "You are bigger", "You are smaller"];
 pub const VR_UNITS: [f32; 3] = [100.0, 150.0, 70.0];
+/// Parry timing (index = sor_machine::parry::Timing).
+pub const PARRY: &[&str] = &["Off", "Generous", "Normal", "Strict"];
 
 fn pick(list: &[&str], v: &str) -> u8 {
     list.iter().position(|l| l.eq_ignore_ascii_case(v)).unwrap_or(0) as u8
@@ -124,6 +128,8 @@ pub const ROWS: &[Row] = &[
     Row { id: Id::Crosshair, label: "Crosshair", help: "Draws a small crosshair in the middle of the screen while you play (not in menus or photo mode), handy for aiming the bow and spears. Off is the original game.", kind: Kind::Choice(CROSSHAIRS) },
     Row { id: Id::CrosshairColour, label: "Crosshair colour", help: "The crosshair's colour (it always has a thin dark edge so it shows on bright sand).", kind: Kind::Choice(CROSSHAIR_COLOURS) },
     Row { id: Id::CrosshairSize, label: "Crosshair size", help: "How big the crosshair is (it scales with the window).", kind: Kind::Choice(CROSSHAIR_SIZES) },
+    Row { id: Id::HCombat, label: "Combat", help: "", kind: Kind::Header },
+    Row { id: Id::Parry, label: "Parry", help: "Press guard just as a blow lands to parry it: the blow is knocked back and the attacker staggers, open to your counter, and your weapon or shield takes no wear. Heavy blows that would break your guard are knocked back too; unblockable attacks still get through. Holding guard is the normal block. Generous gives 0.2 s, Normal 0.13 s, Strict 0.08 s; pressing again too soon after a miss does nothing (no mashing). Off is the original game.", kind: Kind::Choice(PARRY) },
     Row { id: Id::HPhoto, label: "Photo mode", help: "", kind: Kind::Header },
     Row { id: Id::PhotoOpen, label: "Open photo mode (P)", help: "Freezes the game and lets you fly the camera around to take pictures. Mouse or right stick: look; WASD / left stick: move; Q / E or triggers: down / up; Shift: faster; 1-5: looks; H: HUD; Enter, Print Screen or Cross / A: take the picture; Esc, P or Circle / B: back to the game. A free camera needs the PC 3D renderer; otherwise the picture is frozen as the game drew it.", kind: Kind::Action("Open") },
     Row { id: Id::PhotoHud, label: "Hide the HUD in photo mode", help: "Leaves the health bars and other HUD out of photos (when the HUD has its own layer: native HUD on).", kind: Kind::Toggle },
@@ -180,6 +186,8 @@ pub struct Modern {
     pub photo_look: u8,
     pub screenshot_key: bool,
     pub popups: bool,
+    /// Parry timing (index into [`PARRY`], 0 = off).
+    pub parry: u8,
     /// Chapter picked in the menu (index into `chapters`).
     pub chapter: usize,
     /// Chapters reached in the saves (filled by the game), with names.
@@ -215,6 +223,7 @@ impl Default for Modern {
             photo_look: 0,
             screenshot_key: true,
             popups: true,
+            parry: 0,
             chapter: 0,
             chapters: Vec::new(),
             bench_last: String::new(),
@@ -300,6 +309,7 @@ impl Modern {
                 "vr_world_scale" => m.vr_scale = ["life", "bigger", "smaller"].iter().position(|x| x.eq_ignore_ascii_case(v)).unwrap_or(0) as u8,
                 "vr_units_per_metre" => m.vr_units = v.parse::<f32>().ok().filter(|u| u.is_finite() && *u > 0.0),
                 "vr_follow_tilt" => m.vr_pitch = on(v),
+                "parry" => m.parry = pick(PARRY, v),
                 _ => {}
             }
         }
@@ -336,7 +346,9 @@ impl Modern {
              vr_world_scale = {}\n\
              {}\
              # keep the game camera's up and down tilt in VR (off: level)\n\
-             vr_follow_tilt = {}\n",
+             vr_follow_tilt = {}\n\
+             # parry: off (original), generous, normal, strict\n\
+             parry = {}\n",
             self.shake,
             sor_render::access::COLOUR_FILTERS[self.filter as usize % sor_render::access::COLOUR_FILTERS.len()],
             self.filter_strength * 100.0,
@@ -354,6 +366,7 @@ impl Modern {
             ["life", "bigger", "smaller"][self.vr_scale.min(2) as usize],
             self.vr_units.map_or(String::new(), |u| format!("vr_units_per_metre = {u}\n")),
             oo(self.vr_pitch),
+            PARRY[self.parry.min(3) as usize].to_ascii_lowercase(),
         )
     }
 
@@ -389,6 +402,7 @@ impl Modern {
             Id::PhotoLook => self.photo_look as f32,
             Id::Screenshots => b(self.screenshot_key),
             Id::Popups => b(self.popups),
+            Id::Parry => self.parry as f32,
             Id::Chapter => self.chapter as f32,
             Id::Vr => b(self.vr),
             Id::VrScale => self.vr_scale as f32,
@@ -458,6 +472,7 @@ impl Modern {
             Id::PhotoLook => self.photo_look = i.min(LOOKS.len() - 1) as u8,
             Id::Screenshots => self.screenshot_key = on,
             Id::Popups => self.popups = on,
+            Id::Parry => self.parry = i.min(PARRY.len() - 1) as u8,
             Id::Chapter => self.chapter = i.min(self.chapters.len().saturating_sub(1)),
             Id::Vr => self.vr = on,
             Id::VrScale => {
@@ -513,6 +528,7 @@ impl Modern {
     /// Pushes the settings that act on their own (renderer, shake).
     pub fn apply(&self, shake: &sor_machine::comfort::Handle) {
         shake.set(self.shake);
+        sor_machine::parry::global().set(sor_machine::parry::Timing::from_u32(self.parry as u32));
         sor_render::access::set_colour_filter(self.filter, self.filter_strength);
     }
 }
@@ -528,6 +544,15 @@ mod tests {
         assert_eq!(m.filter, 0);
         assert_eq!(m.background, 0);
         assert_eq!(m.hud_scale, 1.0);
+        assert_eq!(m.parry, 0);
+    }
+
+    #[test]
+    fn parry_round_trips() {
+        let mut m = Modern::default();
+        m.parry = 3;
+        assert_eq!(Modern::parse(&m.to_ini()).parry, 3);
+        assert_eq!(Modern::parse("parry = normal").parry, 2);
     }
 
     #[test]

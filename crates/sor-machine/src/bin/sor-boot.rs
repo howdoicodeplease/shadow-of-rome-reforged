@@ -65,6 +65,11 @@ fn main() {
     let mut snap_in: Option<PathBuf> = None;
     let mut enemies_pct: Option<u16> = None;
     let mut coop_players: Option<u8> = None;
+    // --parry LEVEL (0 off, 1 generous, 2 normal, 3 strict), --parry-ext
+    // FRAME (a VR-style press), --parry-log EVERY (player state lines).
+    let mut parry_level: Option<u32> = None;
+    let mut parry_ext: Vec<u64> = Vec::new();
+    let mut parry_log: u64 = 0;
     // Player 2's pad: (from, frames, buttons, lx, ly).
     let mut pad2: Vec<(u64, u64, u16, u8, u8)> = Vec::new();
     let mut coop_log: u64 = 0;
@@ -172,6 +177,9 @@ fn main() {
             "--difficulty-hooks" => difficulty = Some(None),
             "--coop" => coop_players = Some(it.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| die("--coop PLAYERS"))),
             "--coop-join" => coop_join = true,
+            "--parry" => parry_level = Some(it.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| die("--parry 0-3"))),
+            "--parry-ext" => parry_ext.push(it.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| die("--parry-ext FRAME"))),
+            "--parry-log" => parry_log = it.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| die("--parry-log EVERY")),
             "--coop-tp" => {
                 let v = it.next().unwrap_or_default();
                 let p: Vec<u64> = v.split(':').map(|x| x.parse().unwrap_or_else(|_| die("--coop-tp FRAME:PLAYER:BESIDE"))).collect();
@@ -271,6 +279,15 @@ fn main() {
         let (over, stats) = sor_machine::enemies::install(m, Box::new(none));
         *over.lock().expect("enemies") = Some(sor_machine::enemies::Scale::percent(p));
         stats
+    });
+    // --parry LEVEL: the parry hook (sor_machine::parry).
+    let parry = parry_level.map(|lv| {
+        let m = boot.machine().expect("machine");
+        let h = sor_machine::parry::Handle::default();
+        h.set(sor_machine::parry::Timing::from_u32(lv));
+        h.set_log(true);
+        sor_machine::parry::install(m, h.clone());
+        h
     });
     let coop_title = (std::env::var_os("SOR_COOP_TITLE_PROBE").is_some() || std::env::var_os("SOR_COOP_TITLE").is_some()).then(|| boot.machine().map(sor_machine::coop_title::install)).flatten();
     if let Some(h) = &coop_title {
@@ -533,6 +550,26 @@ fn main() {
                     let i = sor_machine::debug::info(m);
                     println!("f{f} STATE area {:03x} door {} scene {} jump {:?} type/kind/mission/story/memo/fight {:?} chapter {} game_id {} pl {:?} {:?}", i.area, i.door, i.scene, &st[5..7], &st[7..14], i.chapter, st[15], &st[16..18], i.chapter_name);
                     story_state = st;
+                }
+            }
+        }
+        if let Some(h) = &parry {
+            if parry_ext.contains(&f) {
+                h.press(0);
+            }
+            for l in h.take_log() {
+                println!("f{f} PARRY {l}");
+            }
+            if parry_log > 0 && f % parry_log == 0 {
+                if let Some(m) = boot.machine() {
+                    let rd = |m: &sor_machine::Machine, a: u32, n: u32| (0..n).fold(0u64, |v, i| v | (m.ram.main[((a + i) & 0x1ff_ffff) as usize] as u64) << (8 * i));
+                    let w = rd(m, sor_machine::coop::PLAYER_SLOTS, 4) as u32;
+                    if w != 0 {
+                        let hw = rd(m, w + 0x434, 4) as u32;
+                        let (aa, da) = if hw != 0 { (rd(m, hw + 0x70, 8), rd(m, hw + 0x78, 8)) } else { (0, 0) };
+                        let wl = |o: u32| { let p = rd(m, w + o, 4) as u32; if p != 0 { rd(m, p + 0x382, 2) as i16 } else { -9 } };
+                        println!("f{f} PL hp{} rno{:08x} pad{:08x} guard{} atk{aa:016x} dmg{da:016x} wep{}/{} parried {} windows {}", rd(m, w + 0x382, 2) as i16, (rd(m, w + 0x14, 4) as u32).swap_bytes(), rd(m, w + 0x7ec, 4), rd(m, w + 0x4c9, 1) as i8, wl(0x51c), wl(0x520), h.parried(), h.windows());
+                    }
                 }
             }
         }

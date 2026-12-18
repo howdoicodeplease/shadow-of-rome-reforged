@@ -33,6 +33,7 @@ pub mod enemies;
 pub mod coop;
 pub mod coop_title;
 pub mod coop_modes;
+pub mod parry;
 pub mod disc;
 pub mod haptics;
 pub mod hooks;
