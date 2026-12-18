@@ -63,6 +63,11 @@ fn main() -> Result<(), String> {
             Status::Running => {}
         }
         let Some(f) = s.begin_frame()? else { continue };
+        if drawn % 30 == 0 {
+            let h = s.hands(&f);
+            println!("hands: left {:?} right {:?} head {:?}", h.left, h.right, h.head);
+            s.buzz(1, 0.5, 0.05);
+        }
         if drawn == 0 {
             println!("first frame: should render {}, period {} ns, eyes {:?}", f.should_render, f.period_ns, f.eyes);
         }

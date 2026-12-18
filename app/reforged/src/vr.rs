@@ -42,6 +42,10 @@ struct Live {
     stop: AtomicBool,
     /// The headset shows the game (session running).
     running: AtomicBool,
+    /// Motion gestures on (shield up, swings, parry).
+    gestures: AtomicBool,
+    /// The controllers, for the game's next tick.
+    pad: Mutex<crate::vr_hands::VrPad>,
 }
 
 pub struct VrRunner {
@@ -59,6 +63,7 @@ impl VrRunner {
         remote: sor_render::thread::Remote,
         units_per_metre: f32,
         follow_pitch: bool,
+        gestures: bool,
     ) -> Result<VrRunner, String> {
         let ctx = device.raw_vk().ok_or("VR needs the Vulkan device")?.clone();
         let name = setup.system_name.clone();
@@ -67,6 +72,7 @@ impl VrRunner {
         let live = Arc::new(Live::default());
         live.units_bits.store(units_per_metre.to_bits(), Ordering::Relaxed);
         live.follow_pitch.store(follow_pitch, Ordering::Relaxed);
+        live.gestures.store(gestures, Ordering::Relaxed);
         let status = Arc::new(Mutex::new("starting".to_string()));
         let (l, st) = (live.clone(), status.clone());
         let thread = std::thread::Builder::new()
@@ -85,9 +91,20 @@ impl VrRunner {
         self.live.recenter.store(true, Ordering::Relaxed);
     }
 
-    pub fn set_view(&self, units_per_metre: f32, follow_pitch: bool) {
+    pub fn set_view(&self, units_per_metre: f32, follow_pitch: bool, gestures: bool) {
         self.live.units_bits.store(units_per_metre.to_bits(), Ordering::Relaxed);
         self.live.follow_pitch.store(follow_pitch, Ordering::Relaxed);
+        self.live.gestures.store(gestures, Ordering::Relaxed);
+    }
+
+    /// The controllers since the last call: held buttons and sticks, and
+    /// the gesture presses and parries (taken, so each counts once).
+    pub fn take_pad(&self) -> crate::vr_hands::VrPad {
+        let Ok(mut p) = self.live.pad.lock() else { return Default::default() };
+        let out = *p;
+        p.pulses = 0;
+        p.parries = 0;
+        out
     }
 
     pub fn line(&self) -> String {
@@ -123,6 +140,7 @@ fn run(mut s: sor_vr::Session, device: gpu::Device, remote: sor_render::thread::
     let (mut stereo, mut screen) = (0u64, 0u64);
     let mut last_report = std::time::Instant::now();
     let mut exiting: Option<std::time::Instant> = None;
+    let mut gestures = crate::vr_hands::Gestures::default();
     loop {
         if live.stop.load(Ordering::Relaxed) && exiting.is_none() {
             exiting = Some(std::time::Instant::now());
@@ -159,6 +177,18 @@ fn run(mut s: sor_vr::Session, device: gpu::Device, remote: sor_render::thread::
                 continue;
             }
         };
+        // Controllers: buttons, sticks and gestures for the game's next
+        // tick, vibration back.
+        let hands = s.hands(&frame);
+        let dt = (frame.period_ns as f32 * 1e-9).clamp(0.001, 0.05);
+        let parried = sor_machine::parry::global().parried();
+        let buzz = match live.pad.lock() {
+            Ok(mut p) => gestures.step(&hands, dt, live.gestures.load(Ordering::Relaxed), parried, &mut p),
+            Err(_) => Vec::new(),
+        };
+        for (hand, amp, secs) in buzz {
+            s.buzz(hand, amp, secs);
+        }
         let mut show = sor_vr::Show::Nothing;
         if frame.should_render {
             match s.acquire() {
@@ -207,4 +237,7 @@ fn run(mut s: sor_vr::Session, device: gpu::Device, remote: sor_render::thread::
         }
     }
     live.running.store(false, Ordering::Relaxed);
+    if let Ok(mut p) = live.pad.lock() {
+        *p = Default::default();
+    }
 }

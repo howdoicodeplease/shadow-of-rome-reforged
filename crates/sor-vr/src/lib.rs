@@ -17,6 +17,8 @@
 //! acquire/release: those calls hold the context's `queue_lock`, as every
 //! submit of ours does.
 
+mod hands;
+pub use hands::{Hand, Hands};
 use std::ffi::CStr;
 use std::sync::Arc;
 
@@ -225,6 +227,8 @@ pub struct Session {
     running: bool,
     recenter: bool,
     acquired: bool,
+    /// Motion controllers (`None` when the runtime refused the actions).
+    actions: Option<hands::Actions>,
     /// Panel distance and width in metres, in HUD and screen use.
     pub hud_place: (f32, f32),
     pub screen_place: (f32, f32),
@@ -301,6 +305,13 @@ impl Session {
             .first()
             .copied()
             .unwrap_or(xr::EnvironmentBlendMode::OPAQUE);
+        let actions = match hands::Actions::new(&instance, &session) {
+            Ok(a) => Some(a),
+            Err(e) => {
+                log::warn!("sor-vr: no motion controllers: {e}");
+                None
+            }
+        };
         log::info!("sor-vr: session on {:?}, eyes {lw}x{lh} / {rw}x{rh}, format {format:?}", ctx.info.name);
         Ok(Session {
             ctx,
@@ -319,6 +330,7 @@ impl Session {
             running: false,
             recenter: true,
             acquired: false,
+            actions,
             hud_place: (1.3, 1.6),
             screen_place: (2.6, 3.6),
             state: "idle".into(),
@@ -406,6 +418,24 @@ impl Session {
         };
         let eyes = [eye(&views[0]), eye(&views[1])];
         Ok(Some(Frame { time: fs.predicted_display_time, views, should_render: fs.should_render, eyes, period_ns: fs.predicted_display_period.as_nanos() }))
+    }
+
+    /// The controllers and head at this frame's display time.
+    pub fn hands(&self, frame: &Frame) -> Hands {
+        match &self.actions {
+            Some(a) => a.read(&self.session, &self.space, &self.head, frame.time).unwrap_or_else(|e| {
+                log::debug!("sor-vr: {e}");
+                Hands::default()
+            }),
+            None => Hands::default(),
+        }
+    }
+
+    /// Vibrates a controller (0 left, 1 right).
+    pub fn buzz(&self, hand: usize, amplitude: f32, seconds: f32) {
+        if let Some(a) = &self.actions {
+            a.buzz(&self.session, hand, amplitude, seconds);
+        }
     }
 
     fn do_recenter(&mut self, t: xr::Time) {
