@@ -48,6 +48,8 @@ pub struct Inbetween {
     /// over to picture, smoothed.
     cost: Option<Duration>,
     latency: Option<Duration>,
+    /// This game frame: a picture was due while the render thread was busy.
+    busy_seen: bool,
     /// Counts since start, for bug reports (`line`).
     pub stats: Stats,
 }
@@ -61,6 +63,12 @@ pub struct Stats {
     pub shown: u64,
     pub stale: u64,
     pub skipped: u64,
+    /// Why pictures were skipped: the render thread was busy when one was
+    /// due, a request was still running when the next game frame came,
+    /// or it could no longer finish before the next game frame.
+    pub skip_busy: u64,
+    pub skip_running: u64,
+    pub skip_late: u64,
 }
 
 /// Leave at least this much of a game frame free: the render thread must
@@ -91,8 +99,15 @@ impl Inbetween {
             self.stats.replayable += 1;
         }
         if self.replayable && self.done < self.plan {
-            self.stats.skipped += u64::from(self.plan - self.done);
+            let n = u64::from(self.plan - self.done);
+            self.stats.skipped += n;
+            if self.asked_at.is_some() {
+                self.stats.skip_running += n;
+            } else if self.busy_seen {
+                self.stats.skip_busy += n;
+            }
         }
+        self.busy_seen = false;
         // At most two game frames: one hitch (a load) must not stop
         // in-between frames for long.
         self.latency = Some(ema(self.latency, now.saturating_duration_since(submitted).min(TICK * 2)));
@@ -160,7 +175,7 @@ impl Inbetween {
         let s = self.stats;
         let ms = |d: Option<Duration>| d.map_or("n/a".into(), |c| format!("{:.1} ms", c.as_secs_f32() * 1000.0));
         format!(
-            "in-between frames: game frames {} (replayable {}), {} per game frame now, asked {}, shown {}, late {}, skipped {}, cost {}, game frame drawn in {}",
+            "in-between frames: game frames {} (replayable {}), {} per game frame now, asked {}, shown {}, late {}, skipped {} (render thread busy {}, still drawing {}, too late {}), cost {}, game frame drawn in {}",
             s.real,
             s.replayable,
             self.plan,
@@ -168,6 +183,9 @@ impl Inbetween {
             s.shown,
             s.stale,
             s.skipped,
+            s.skip_busy,
+            s.skip_running,
+            s.skip_late,
             ms(self.cost),
             ms(self.latency),
         )
@@ -183,7 +201,17 @@ impl Inbetween {
     /// when the render thread is idle and only when it is finished before
     /// the next game frame is handed over.
     pub fn want(&mut self, show: bool, idle: bool, now: Instant) -> Option<Want> {
-        if !show || !self.replayable || self.asked_at.is_some() || !idle || self.done >= self.plan {
+        if !show || !self.replayable || self.asked_at.is_some() || self.done >= self.plan {
+            return None;
+        }
+        if !idle {
+            // Note when a picture was due (its ask time passed) while busy.
+            if let (Some(real_at), Some(cost)) = (self.real_at, Some(self.cost.unwrap_or(Duration::from_millis(4)))) {
+                let alpha = (self.done + 1) as f32 / (self.plan + 1) as f32;
+                if now + cost >= real_at + TICK.mul_f32(alpha) {
+                    self.busy_seen = true;
+                }
+            }
             return None;
         }
         let (real_at, submitted) = (self.real_at?, self.submitted?);
@@ -198,6 +226,7 @@ impl Inbetween {
         if now + cost + MARGIN > submitted + TICK {
             // It would hold up the next game frame.
             self.stats.skipped += u64::from(self.plan - self.done);
+            self.stats.skip_late += u64::from(self.plan - self.done);
             self.done = self.plan;
             return None;
         }

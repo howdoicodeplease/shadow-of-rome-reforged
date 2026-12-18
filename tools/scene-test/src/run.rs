@@ -431,6 +431,22 @@ fn run_inner(scene: &Scene, d: Box<dyn Disc + Send>, disc: &DiscArgs, out: &Path
         r.execute(&cmds, &fe.gs.mem);
         let t1 = std::time::Instant::now();
         let tex = if replay_hold { None } else { r.present(&fe.gs.priv_regs, &fe.gs.mem) };
+        // SOR_SCENE_RESCALE=F:WxH: at frame F the output changes (a settings
+        // change) and the picture is shown again without a new frame (the
+        // game is stopped under the settings menu): saved as fF-rescaled.png.
+        if let Some((rf, w, h)) = std::env::var("SOR_SCENE_RESCALE").ok().and_then(|v| {
+            let (a, b) = v.split_once(':')?;
+            let (w, h) = b.split_once('x')?;
+            Some((a.trim().parse::<u64>().ok()?, w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?))
+        }) {
+            if f == rf {
+                r.set_output(Some((w, h)));
+                if let Some(t) = r.present(&fe.gs.priv_regs, &fe.gs.mem) {
+                    let (w, h, px) = r.read_rgba(&t);
+                    write_png(&out.join(format!("f{f:05}-rescaled.png")), w, h, &px)?;
+                }
+            }
+        }
         let t2 = std::time::Instant::now();
         let in_seq = seq.is_some_and(|(a, b)| f >= a && f <= b);
         if in_seq {

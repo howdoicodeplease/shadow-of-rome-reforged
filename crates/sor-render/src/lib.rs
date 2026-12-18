@@ -76,7 +76,7 @@ pub mod post;
 
 pub use thread::RenderThread;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use sor_gs::draw::{Command, Draw, DrawKind, DrawState, MemRect};
@@ -838,6 +838,10 @@ pub struct Renderer {
     /// While presenting the PC picture: the shown buffer's key and the
     /// display copy's source/destination scale.
     pc_present_k: Option<(u32, [f32; 2])>,
+    /// Displayed buffers kept through a change of the internal scale
+    /// (`rescale`), with the scale they were drawn at: shown (scaled) until
+    /// the next frame is drawn, so the screen never goes black.
+    held: BTreeMap<u32, [f32; 2]>,
     /// GPU time per step (`gpu_prof`, SOR_GPU_PROF=1).
     gprof: Option<gpu_prof::GpuProf>,
     /// Anti-aliasing (TAA / DLSS; see `taa`).
@@ -1123,6 +1127,7 @@ impl Renderer {
             replay: Default::default(),
             pc: Default::default(),
             pc_present_k: None,
+            held: BTreeMap::new(),
             gprof: gpu_prof::GpuProf::new(&device, &queue),
             taa: taa::Taa::new(),
             vr: Default::default(),
@@ -1284,8 +1289,27 @@ impl Renderer {
             eprintln!("render scale {old:?} -> {want:?}");
         }
         self.settings.scale = want;
+        let pc = self.pc_take_slots();
+        // The buffers on screen are kept, at their old scale, until the next
+        // frame is drawn (a paused game, e.g. in the settings menu, would
+        // otherwise show black: nothing redraws them).
+        let mut keep = Vec::new();
+        for &k in &self.ui.displayed {
+            if let Some(t) = self.targets.remove(&k) {
+                keep.push((k, t));
+            }
+        }
         self.targets.clear();
+        for (k, t) in keep {
+            self.held.entry(k).or_insert(old);
+            self.targets.insert(k, t);
+        }
+        self.held.retain(|k, _| self.targets.contains_key(k));
+        self.pc_rescaled(pc);
+        // Their HUD layers stay with them.
+        let layers: Vec<_> = self.held.keys().filter_map(|k| self.ui.layers.remove(k).map(|l| (*k, l))).collect();
         self.ui.clear();
+        self.ui.layers.extend(layers);
         self.depths.clear();
         self.fresh_depth.clear();
         self.pending_dst = None;
@@ -1550,6 +1574,12 @@ impl Renderer {
     /// Runs a list of GS commands. `mem` is the GS local memory as it is
     /// now (used to seed new render targets).
     pub fn execute(&mut self, cmds: &[Command], mem: &LocalMemory) {
+        // Buffers kept through a rescale are at the old scale: drawing goes
+        // into fresh ones.
+        for k in std::mem::take(&mut self.held).into_keys() {
+            self.targets.remove(&k);
+            self.ui.drop_layer(k);
+        }
         self.replay_new_frame();
         // Native 2D lists become the draws they make, in place, before
         // anything else looks at the frame (see `native_ui`).
@@ -3613,6 +3643,8 @@ impl Renderer {
         // The PC frame's picture stands in for a buffer the game filled
         // with a stretching copy: read it at the copy's scale.
         let pc_k = self.pc_present_k;
+        let held = &self.held;
+        let scale = self.settings.scale;
         let rect = |c: &sor_gs::regs::DisplayCircuit| {
             let w = c.width as f32 * sx;
             let mut r = [
@@ -3621,10 +3653,13 @@ impl Renderer {
                 w * crop,
                 c.height as f32 * sy,
             ];
-            if let Some((key, k)) = pc_k {
-                if tkey(c.fbp, c.fbw) == key {
-                    r = [r[0] * k[0], r[1] * k[1], r[2] * k[0], r[3] * k[1]];
-                }
+            let key = tkey(c.fbp, c.fbw);
+            let k = match pc_k {
+                Some((pk, k)) if pk == key => Some(k),
+                _ => held.get(&key).map(|h| [h[0] / scale[0], h[1] / scale[1]]),
+            };
+            if let Some(k) = k {
+                r = [r[0] * k[0], r[1] * k[1], r[2] * k[0], r[3] * k[1]];
             }
             match &movie {
                 Some((f, _)) => [r[0] + f[0] * r[2], r[1] + f[1] * r[3], f[2] * r[2], f[3] * r[3]],

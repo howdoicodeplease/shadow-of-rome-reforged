@@ -31,6 +31,7 @@
 //! a movie) is drawn the original way; `fallbacks` counts those, by
 //! reason, for the stats line. The game itself is never touched.
 
+use std::collections::BTreeMap;
 use sor_gs::draw::{Command, NativeCtx};
 use sor_native::items::{FrameOpKind, Item};
 
@@ -116,6 +117,11 @@ pub(crate) struct PcFrame {
     pub ticks: u64,
     pub fallbacks: std::collections::BTreeMap<&'static str, u64>,
     pub replays: u64,
+    /// The internal scale each picture slot was made at: a change of
+    /// scale (a settings change) keeps the pictures, shown scaled, until
+    /// the next tick draws them again (else the screen went black under
+    /// the settings menu, where the game does not draw).
+    pub scales: BTreeMap<u32, [f32; 2]>,
 }
 
 /// `SOR_PC_FRAME=1|0` overrides the setting.
@@ -454,6 +460,22 @@ impl Renderer {
         true
     }
 
+    /// The internal scale changes (`rescale`): the picture slots are kept
+    /// (taken out here, put back by [`pc_rescaled`]).
+    pub(crate) fn pc_take_slots(&mut self) -> Vec<(u32, crate::Target)> {
+        let keys: Vec<u32> = self.targets.keys().copied().filter(|&k| k >= PC_KEY).collect();
+        keys.into_iter().filter_map(|k| self.targets.remove(&k).map(|t| (k, t))).collect()
+    }
+
+    pub(crate) fn pc_rescaled(&mut self, slots: Vec<(u32, crate::Target)>) {
+        for (k, t) in slots {
+            self.targets.insert(k, t);
+        }
+        // The displayed buffer the game's stretching copy filled is gone:
+        // show the picture itself until the next tick.
+        self.pc.copied = false;
+    }
+
     /// At the start of a real tick: decides whether it is drawn the PC way.
     pub(crate) fn pc_begin(&mut self, cmds: &[Command], hud: &[bool], rt_points: &[usize], plan: &crate::wide::Plan) {
         if std::env::var_os("SOR_PC_DEBUG").is_some() && (100..110).contains(&self.frame) {
@@ -505,7 +527,9 @@ impl Renderer {
         let h = if std::env::var_os("SOR_PC_SCREEN_HEIGHT").is_some() { h } else { h.next_power_of_two().max(512) };
         let key = PC_KEY + slot;
         let frame = self.frame;
-        if !self.targets.get(&key).is_some_and(|t| t.width == w && t.height == h) {
+        let scale = self.settings.scale;
+        if !self.targets.get(&key).is_some_and(|t| t.width == w && t.height == h) || self.pc.scales.get(&key) != Some(&scale) {
+            self.pc.scales.insert(key, scale);
             let tex = self.new_color(w, h, "pc picture");
             let view = tex.create_view(&Default::default());
             self.targets.insert(
@@ -646,14 +670,19 @@ impl Renderer {
             return None;
         }
         let pic = self.targets.remove(&key)?;
-        let Some(old) = self.targets.insert(l.shown, pic) else {
-            let pic = self.targets.remove(&l.shown).expect("just put");
-            self.targets.insert(key, pic);
-            return None;
+        // The shown buffer may be missing (all targets dropped by a rescale):
+        // the picture stands in alone and goes back after.
+        let had_old = match self.targets.insert(l.shown, pic) {
+            Some(old) => {
+                self.targets.insert(key, old);
+                true
+            }
+            None => false,
         };
-        self.targets.insert(key, old);
-        if l.stretch != [1.0, 1.0] {
-            self.pc_present_k = Some((l.shown, l.stretch));
+        let made = self.pc.scales.get(&key).copied().unwrap_or(self.settings.scale);
+        let k = [0, 1].map(|i| l.stretch[i] * made[i] / self.settings.scale[i]);
+        if k != [1.0, 1.0] {
+            self.pc_present_k = Some((l.shown, k));
         }
         let layer = self.pc.replay_slot.is_some();
         if layer {
@@ -666,13 +695,17 @@ impl Renderer {
                 self.ui.layers.insert(l.scene, s);
             }
         }
-        Some(PcSwap { key, shown: l.shown, scene: l.scene, layer })
+        Some(PcSwap { key, shown: l.shown, scene: l.scene, layer, had_old })
     }
 
     pub(crate) fn pc_present_end(&mut self, s: Option<PcSwap>) {
         self.pc_present_k = None;
         let Some(s) = s else { return };
-        if let (Some(a), Some(b)) = (self.targets.remove(&s.shown), self.targets.remove(&s.key)) {
+        if !s.had_old {
+            if let Some(pic) = self.targets.remove(&s.shown) {
+                self.targets.insert(s.key, pic);
+            }
+        } else if let (Some(a), Some(b)) = (self.targets.remove(&s.shown), self.targets.remove(&s.key)) {
             self.targets.insert(s.key, a);
             self.targets.insert(s.shown, b);
         }
@@ -845,4 +878,5 @@ pub(crate) struct PcSwap {
     shown: u32,
     scene: u32,
     layer: bool,
+    had_old: bool,
 }
