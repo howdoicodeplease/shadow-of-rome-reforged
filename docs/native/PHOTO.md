@@ -66,13 +66,28 @@ SOR_MOTION_BLUR=off|low|high, SOR_LENS=glare,ca,vignette (each 0-2),
 SOR_LENS_TUNE=threshold=0.55. Film grain already exists as the Modern
 film grain effect (Effects rows), so no new row.
 
-Motion blur (blur.wgsl) runs in place on the frame buffer at the fog
-point: each texel's screen motion = depth reprojected with last frame's
-world->texel matrix (camera), or, inside a character's screen box and
-distance range, that character's mean joint motion (joint origins noted
-from each ModelSet by instance). 12 taps along the motion, shutter 0.35
-(low) / 0.7 (high), at most 4% of the width. No blur across camera cuts
-(eye moved > 600 units, more than 2 frames apart, size change).
+Motion blur (blur.wgsl, v3 "per-pixel", Dec 18) runs in place on the
+frame buffer at the fog point (photo.rs `Atmos::motion_blur`):
+- Velocity: with blur on, native models/levels go through the backend
+  that writes motion vectors (`taa_wgpu()` = TAA or blur; no jitter with
+  blur alone). Skinned joints included, so swinging arms/swords blur.
+  Texels no native 3D drew hold MOTION_NONE (60000) when TAA is off (zero
+  when TAA is on: exact zero then counts as none) and use the camera:
+  depth reprojected with one tick back (last real frame's camera; for an
+  in-between frame `replay.cam_move` mback * mws^-1).
+- Motion is always one game tick long (also in in-betweens), so blur
+  length does not change with frame rate. Shutter 0.4 (low) / 0.75
+  (high) of a tick; radius at most 1.5% / 2.5% of the width.
+- McGuire 2012 reconstruction: fs_vel (radius + distance) -> fs_tile_x /
+  fs_tile_y (tile max, tile = max radius, 8..96 texels) -> fs_neighbor
+  (3x3) -> fs_blur (11/15 jittered taps, soft depth compare: moving
+  things smear over the background, not the other way round).
+- Camera cuts (`taa_frame_parts` cut -> `Atmos::cut_at`) skip the blur.
+- Motion texture is cleared per (frame, replay count): each in-between
+  of a tick gets a fresh one (was per frame: stale between in-betweens).
+- Env: SOR_MOTION_BLUR=off|low|high, SOR_BLUR_TUNE=shutter=..,radius=..
+- PC frame path (renderer_3d = pc) stays on with blur (only TAA/DLSS make
+  it fall back).
 
 Lens look (lens.wgsl) runs at present on the shown picture, after tone
 mapping: glare = half-size bright-pass (linear luminance above 0.55) +

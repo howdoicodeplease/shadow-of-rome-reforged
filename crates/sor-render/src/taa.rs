@@ -168,13 +168,18 @@ pub fn dlss_built() -> bool {
 
 const MOTION_FORMAT: gpu::TextureFormat = sor_native::backend::MOTION_FORMAT;
 
+/// Motion-vector value of texels no native 3D drew (motion blur without
+/// anti-aliasing; `blur.wgsl` reads anything past half of it as none).
+pub(crate) const MOTION_NONE: f32 = 60000.0;
+
 /// A frame buffer's motion vectors (same size as its texture).
 struct Motion {
     _tex: gpu::Texture,
     view: gpu::TextureView,
     size: (u32, u32),
-    /// Renderer frame it was last cleared in.
-    cleared: u64,
+    /// Renderer frame and replay count it was last cleared at (each
+    /// in-between frame of a tick clears it again).
+    cleared: (u64, u64),
     /// Real frame (`Taa::ticks`) native 3D last wrote it.
     drawn: u64,
     /// The depth buffer drawn with it (DLSS reads it).
@@ -653,10 +658,20 @@ impl Renderer {
         self.taa.mode
     }
 
-    /// Whether native models and levels must be drawn through wgpu (the
-    /// one that writes motion vectors).
+    /// Whether native models and levels must be drawn through the
+    /// backend that writes motion vectors: anti-aliasing, or motion blur
+    /// (`photo`), which blurs each texel along its own motion.
     pub(crate) fn taa_wgpu(&self) -> bool {
-        self.taa.active()
+        self.taa.active() || self.atmos.blur() > 0
+    }
+
+    /// Motion vectors frame buffer `key` got from native 3D in the frame
+    /// being drawn (real or in-between), for motion blur. Texels no native
+    /// model or level covered hold [`MOTION_NONE`] when anti-aliasing is
+    /// off (zero when it is on: the upscalers read the same texture).
+    pub(crate) fn motion_now(&self, key: u32) -> Option<gpu::TextureView> {
+        let m = self.taa.motion.get(&(key, self.replay_alpha().is_some()))?;
+        (m.cleared == (self.frame, self.replay.replays)).then(|| m.view.clone())
     }
 
     /// Called with each native model/level item's parts before it is
@@ -664,9 +679,11 @@ impl Renderer {
     /// the camera cut; returns (jitter in GS pixels, cut) when it is the
     /// first.
     pub(crate) fn taa_frame_parts(&mut self, parts: &[(PartKey, Mat4)]) -> Option<([f32; 2], bool)> {
-        if !self.taa.active() {
+        if !self.taa_wgpu() {
             return None;
         }
+        // Motion blur alone: motion history and camera cuts, no jitter.
+        let jitter_on = self.taa.active();
         let replay = self.replay_alpha().is_some();
         if replay {
             self.taa.replay_drawn = true;
@@ -717,6 +734,11 @@ impl Renderer {
         if cut {
             self.taa.cuts += 1;
             self.taa.reset = true;
+            self.atmos.cut_at = Some(self.frame);
+        }
+        if !jitter_on {
+            self.taa.jitter_px = [0.0; 2];
+            return Some(([0.0; 2], cut));
         }
         self.taa.index += 1;
         let j = sor_native::upscale::jitter(self.taa.index, self.taa_phases());
@@ -728,12 +750,19 @@ impl Renderer {
     /// The motion-vector attachment for frame buffer `key` (made, or
     /// cleared at its first use in a frame).
     pub(crate) fn taa_motion(&mut self, enc: &mut gpu::CommandEncoder, key: u32, zkey: u32) -> Option<&gpu::TextureView> {
-        if !self.taa.active() {
+        if !self.taa_wgpu() {
             return None;
         }
+        let stamp = (self.frame, self.replay.replays);
+        // Motion blur alone marks texels no native 3D covers, so they move
+        // with the camera instead of standing still.
+        let clear = if self.taa.active() {
+            gpu::Color::TRANSPARENT
+        } else {
+            gpu::Color { r: MOTION_NONE as f64, g: MOTION_NONE as f64, b: 0.0, a: 0.0 }
+        };
         let t = self.targets.get(&key)?;
         let size = (t.tex.width(), t.tex.height());
-        let frame = self.frame;
         let tick = self.taa.ticks;
         let mkey = (key, self.replay_alpha().is_some());
         let fresh = self.taa.motion.get(&mkey).is_none_or(|m| m.size != size);
@@ -754,18 +783,18 @@ impl Renderer {
                 texture_binding_view_dimension: None,
             });
             let view = tex.create_view(&Default::default());
-            self.taa.motion.insert(mkey, Motion { _tex: tex, view, size, cleared: u64::MAX, drawn: 0, zkey });
+            self.taa.motion.insert(mkey, Motion { _tex: tex, view, size, cleared: (u64::MAX, u64::MAX), drawn: 0, zkey });
         }
         let m = self.taa.motion.get_mut(&mkey).expect("just made");
-        if m.cleared != frame {
-            m.cleared = frame;
+        if m.cleared != stamp {
+            m.cleared = stamp;
             let _ = enc.begin_render_pass(&gpu::RenderPassDescriptor {
                 label: Some("motion clear"),
                 color_attachments: &[Some(gpu::RenderPassColorAttachment {
                     view: &m.view,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: gpu::Operations { load: gpu::LoadOp::Clear(gpu::Color::TRANSPARENT), store: gpu::StoreOp::Store },
+                    ops: gpu::Operations { load: gpu::LoadOp::Clear(clear), store: gpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,

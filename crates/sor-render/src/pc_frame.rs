@@ -179,7 +179,7 @@ impl Renderer {
         if self.movie.is_some() {
             return Err("movie");
         }
-        if self.taa_wgpu() || self.taa.mode != crate::taa::AntiAliasing::Off {
+        if self.taa.mode != crate::taa::AntiAliasing::Off {
             return Err("anti-aliasing");
         }
         if !self.ui.on {

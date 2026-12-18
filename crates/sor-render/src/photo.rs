@@ -462,8 +462,6 @@ struct AtmosU {
 /// counts, the camera and the characters' lights.
 #[derive(Default)]
 pub(crate) struct AtmosFrame {
-    /// Characters: (instance, joint origins in world space).
-    objects: Vec<(u32, Vec<[f32; 3]>)>,
     pub(crate) counts: Vec<((u32, u32), usize)>,
     pub(crate) camera: Option<(Camera, bool)>,
     pub(crate) lights: Option<ModelLights>,
@@ -482,9 +480,14 @@ pub(crate) struct Atmos {
     warned: bool,
     /// Motion blur: 0 off, 1 low, 2 high ([`MOTION_BLUR`]).
     pub(crate) blur: u8,
-    /// Last game frame's camera (world -> texel), eye, frame number, size
-    /// and characters, for motion blur.
+    /// Last real frame's camera (world -> texel), eye, frame number and
+    /// size, for motion blur of texels no native 3D drew (sky, GS draws).
     prev: Option<PrevFrame>,
+    /// Renderer frame of the last camera cut (`taa_frame_parts`): no blur.
+    pub(crate) cut_at: Option<u64>,
+    /// Motion blur scratch: (width, height, tile size, velocity, tile max
+    /// across, tile max, neighbourhood max).
+    blur_tex: Option<(u32, u32, u32, [gpu::Texture; 4])>,
     /// Lens glare, chromatic aberration, vignette: each 0 off, 1 low,
     /// 2 high ([`LENS_LEVELS`]).
     pub(crate) lens: [u8; 3],
@@ -495,7 +498,129 @@ struct PrevFrame {
     eye: [f32; 3],
     frame: u64,
     size: (u32, u32),
-    objects: Vec<(u32, Vec<[f32; 3]>)>,
+}
+
+/// One frame's motion blur (`Atmos::motion_blur`).
+struct BlurJob<'a> {
+    /// The frame buffer (texture, view).
+    target: (&'a gpu::Texture, &'a gpu::TextureView),
+    /// The 3D area at its top, in texels.
+    area: (u32, u32),
+    /// Texels per GS pixel.
+    k: [f32; 2],
+    /// GS pixel -> texel scale (with the depth scale).
+    sc: m4::Mat4,
+    camera: &'a Camera,
+    pfw: m4::Mat4,
+    wfp: m4::Mat4,
+    eye: [f32; 3],
+    level: u8,
+    frame: u64,
+    real: bool,
+    motion: Option<&'a gpu::TextureView>,
+    cam_move: Option<(m4::Mat4, m4::Mat4, m4::Mat4)>,
+    taa_on: bool,
+}
+
+/// Shutter (share of a game tick) and longest blur radius (share of the
+/// picture width) per level.
+const BLUR_SHUTTER: [f32; 3] = [0.0, 0.4, 0.75];
+const BLUR_RADIUS: [f32; 3] = [0.0, 0.015, 0.025];
+
+impl Atmos {
+    /// Motion blur of `job.target`'s 3D area (see `blur.wgsl`). The
+    /// colour copy (`sized`) must exist; false: nothing drawn.
+    fn motion_blur(&mut self, device: &gpu::Device, enc: &mut gpu::CommandEncoder, hook: Hook, job: BlurJob) -> bool {
+        let (w, h) = job.area;
+        let lv = job.level.min(2) as usize;
+        let shutter = tune_blur("shutter").unwrap_or(BLUR_SHUTTER[lv]);
+        let radius = (tune_blur("radius").unwrap_or(BLUR_RADIUS[lv]) * w as f32).max(4.0);
+        let tile = (radius.ceil() as u32).clamp(8, 96);
+        // One tick back for the camera: last real frame's camera, or for
+        // an in-between frame the camera's move one tick back from the
+        // moment drawn.
+        let sub = |a: [f32; 3], b: [f32; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+        let (prev, cam_ok) = if job.real {
+            match self.prev.as_ref().filter(|q| {
+                let m = sub(q.eye, job.eye);
+                q.size == (w, h) && (1..=2).contains(&job.frame.saturating_sub(q.frame)) && m[0] * m[0] + m[1] * m[1] + m[2] * m[2] < 600.0 * 600.0
+            }) {
+                Some(q) => (q.pfw, true),
+                None => (job.pfw, false),
+            }
+        } else {
+            match job.cam_move.and_then(|(mws, _, mback)| sor_native::interp::inverse(&mws).map(|i| sor_native::interp::mul(&mback, &i))) {
+                Some(d) => {
+                    let mut c = *job.camera;
+                    c.ws = sor_native::interp::mul(&d, &c.ws);
+                    (m4::mul(&job.sc, &screen_matrix(&c)), true)
+                }
+                None => (job.pfw, true),
+            }
+        };
+        if job.motion.is_none() && !cam_ok {
+            return false;
+        }
+        let (cw, ch) = (w.div_ceil(tile), h.div_ceil(tile));
+        if self.blur_tex.as_ref().is_none_or(|b| (b.0, b.1, b.2) != (w, h, tile)) {
+            self.blur_tex = Some((
+                w,
+                h,
+                tile,
+                [
+                    image(device, "blur velocity", w, h, FORMAT),
+                    image(device, "blur tiles across", cw, h, FORMAT),
+                    image(device, "blur tiles", cw, ch, FORMAT),
+                    image(device, "blur neighbourhood", cw, ch, FORMAT),
+                ],
+            ));
+        }
+        let Some((_, _, _, _, _, _, _)) = self.sized.as_ref() else { return false };
+        let s = self.sized.as_ref().expect("checked");
+        let (colour, depth) = (view(&s.2), view(&s.3));
+        let ext = gpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
+        enc.copy_texture_to_texture(job.target.0.as_image_copy(), s.2.as_image_copy(), ext);
+        let bt = &self.blur_tex.as_ref().expect("made above").3;
+        let [vel, tx, tl, nb] = [view(&bt[0]), view(&bt[1]), view(&bt[2]), view(&bt[3])];
+        let uni = BlurU {
+            world_from_pixel: job.wfp,
+            prev_pixel_from_world: prev,
+            eye: [job.eye[0], job.eye[1], job.eye[2], 0.0],
+            size: [w as f32, h as f32, shutter, radius],
+            motion: [job.motion.is_some() as u32 as f32, job.k[0], job.k[1], tile as f32],
+            misc: [cam_ok as u32 as f32, job.taa_on as u32 as f32, (job.frame % 64) as f32, if lv >= 2 { 15.0 } else { 11.0 }],
+        };
+        let ub = bytemuck::bytes_of(&uni);
+        // Without motion vectors the depth copy stands in (not read).
+        let mv = job.motion.unwrap_or(&depth);
+        let l = &mut self.layouts;
+        let (tw, th) = (job.target.0.width(), job.target.0.height());
+        pass(device, l, enc, &mut *hook, FsShader::Blur, "fs_vel", (&vel, [w, h], None), ub, &[(3, &depth), (4, mv)], true)
+            && pass(device, l, enc, &mut *hook, FsShader::Blur, "fs_tile_x", (&tx, [cw, h], None), ub, &[(5, &vel)], true)
+            && pass(device, l, enc, &mut *hook, FsShader::Blur, "fs_tile_y", (&tl, [cw, ch], None), ub, &[(5, &tx)], true)
+            && pass(device, l, enc, &mut *hook, FsShader::Blur, "fs_neighbor", (&nb, [cw, ch], None), ub, &[(5, &tl)], true)
+            && pass(
+                device,
+                l,
+                enc,
+                &mut *hook,
+                FsShader::Blur,
+                "fs_blur",
+                (job.target.1, [tw, th], Some([0.0, 0.0, w as f32, h as f32])),
+                ub,
+                &[(1, &colour), (5, &vel), (6, &nb)],
+                true,
+            )
+    }
+}
+
+/// `SOR_BLUR_TUNE=shutter=0.5,radius=0.03`: motion blur debug values.
+fn tune_blur(name: &str) -> Option<f32> {
+    let v = std::env::var("SOR_BLUR_TUNE").ok()?;
+    v.split(',').find_map(|kv| {
+        let (k, x) = kv.split_once('=')?;
+        (k.trim() == name).then(|| x.trim().parse().ok()).flatten()
+    })
 }
 
 impl Default for Atmos {
@@ -510,6 +635,8 @@ impl Default for Atmos {
             warned: false,
             blur: 0,
             prev: None,
+            cut_at: None,
+            blur_tex: None,
             lens: [0; 3],
         }
     }
@@ -521,9 +648,14 @@ struct BlurU {
     world_from_pixel: [[f32; 4]; 4],
     prev_pixel_from_world: [[f32; 4]; 4],
     eye: [f32; 4],
+    /// Picture size in texels, shutter (share of a game tick), longest
+    /// blur radius in texels.
     size: [f32; 4],
+    /// Motion vectors given (1/0), texels per GS pixel x and y, tile size.
+    motion: [f32; 4],
+    /// Camera motion usable (1/0), motion vectors exact-zero = none (TAA
+    /// on: no marker), frame (noise), samples.
     misc: [f32; 4],
-    objs: [[f32; 8]; 16],
 }
 
 #[repr(C)]
@@ -708,35 +840,6 @@ impl Renderer {
         }
     }
 
-    /// A character drawn this frame (for motion blur): its joints' world
-    /// positions, matched with last frame's by instance.
-    pub(crate) fn photo_note_models(&mut self, set: &sor_native::items::ModelSet) {
-        if self.atmos.blur() == 0 || self.atmos.frame.objects.len() >= 16 {
-            return;
-        }
-        let mut pts: Vec<[f32; 3]> = Vec::new();
-        for d in &set.draws {
-            if matches!(d.program, sor_native::items::ModelProgram::Effect(_)) {
-                continue;
-            }
-            for j in &d.joints {
-                if pts.len() < 64 {
-                    pts.push([j[3][0], j[3][1], j[3][2]]);
-                }
-            }
-        }
-        if pts.is_empty() {
-            return;
-        }
-        match self.atmos.frame.objects.iter_mut().find(|o| o.0 == set.instance) {
-            Some(o) => {
-                let room = 64usize.saturating_sub(o.1.len());
-                o.1.extend(pts.into_iter().take(room));
-            }
-            None => self.atmos.frame.objects.push((set.instance, pts)),
-        }
-    }
-
     /// Whether the atmosphere or motion blur runs after the frame's 3D
     /// (see `rt_points`).
     pub(crate) fn atmos_on(&self) -> bool {
@@ -913,6 +1016,14 @@ impl Renderer {
         let sky_sizes: Vec<[u32; 2]> = self.atmos.sky.iter().map(|t| [t.width(), t.height()]).collect();
         let half = [mask.width(), mask.height()];
         let target_view = t.view.clone();
+        // Motion blur inputs: this frame's motion vectors, and for an
+        // in-between frame the camera's move (`replay`).
+        let motion = if blur > 0 { self.motion_now(key) } else { None };
+        let cam_move = self.replay.cam_move;
+        let taa_on = self.taa.active();
+        let real = self.replay.alpha.is_none();
+        let frame_no = self.frame;
+        let t = &self.targets[&key];
         let Some(mut f) = crate::native_gs::fs_hook(&mut self.scene, &self.device, &self.queue) else {
             if !self.atmos.warned {
                 eprintln!("sor-render: fog and light shafts need the native full-screen passes (Vulkan or Direct3D 12); they stay off");
@@ -949,77 +1060,13 @@ impl Renderer {
         })();
         // Motion blur: on the picture as it is now (fog included).
         let mut blurred = false;
-        if ok && blur > 0 {
-            // Each character's screen motion since last frame, and where it
-            // stands (box and distance range).
-            let proj = |m: &m4::Mat4, p: [f32; 3]| {
-                let s = m4::transform(m, [p[0], p[1], p[2], 1.0]);
-                (s[3] > 1e-6).then(|| [s[0] / s[3], s[1] / s[3]])
-            };
-            let prev = self.atmos.prev.as_ref().filter(|q| {
-                let moved = sub(q.eye, eye);
-                q.size == (w, h) && self.frame.saturating_sub(q.frame) <= 2 && dot(moved, moved) < 600.0 * 600.0
-            });
-            if let Some(q) = prev {
-                let mut bu = BlurU {
-                    world_from_pixel: wfp,
-                    prev_pixel_from_world: q.pfw,
-                    eye: [eye[0], eye[1], eye[2], 0.0],
-                    size: [w as f32, h as f32, [0.0, 0.35, 0.7][blur.min(2) as usize], w as f32 * 0.04],
-                    misc: [0.0; 4],
-                    objs: [[0.0; 8]; 16],
-                };
-                let mut n = 0usize;
-                for (inst, now) in &frame.objects {
-                    let Some((_, before)) = q.objects.iter().find(|o| o.0 == *inst) else { continue };
-                    if before.len() != now.len() || n >= 16 {
-                        continue;
-                    }
-                    let (mut v, mut cnt) = ([0.0f32; 2], 0.0f32);
-                    let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
-                    let (mut tmin, mut tmax) = (f32::MAX, 0.0f32);
-                    for (a, b2) in now.iter().zip(before) {
-                        let (Some(s1), Some(s0)) = (proj(&pfw, *a), proj(&q.pfw, *b2)) else { continue };
-                        v[0] += s1[0] - s0[0];
-                        v[1] += s1[1] - s0[1];
-                        cnt += 1.0;
-                        lo = [lo[0].min(s1[0]), lo[1].min(s1[1])];
-                        hi = [hi[0].max(s1[0]), hi[1].max(s1[1])];
-                        let t = dot(sub(*a, eye), sub(*a, eye)).sqrt();
-                        tmin = tmin.min(t);
-                        tmax = tmax.max(t);
-                    }
-                    if cnt < 1.0 {
-                        continue;
-                    }
-                    // The skin reaches past the joints.
-                    let pad = [(hi[0] - lo[0]) * 0.25 + 6.0 * k[0], (hi[1] - lo[1]) * 0.15 + 6.0 * k[1]];
-                    bu.objs[n] = [lo[0] - pad[0], lo[1] - pad[1], hi[0] + pad[0], hi[1] + pad[1], v[0] / cnt, v[1] / cnt, (tmin - 70.0).max(0.0), tmax + 70.0];
-                    n += 1;
-                }
-                bu.misc[0] = n as f32;
-                let (colour, depth) = {
-                    let s = self.atmos.sized.as_ref().expect("made above");
-                    (view(&s.2), view(&s.3))
-                };
-                let src_tex = &self.atmos.sized.as_ref().expect("made above").2;
-                enc.copy_texture_to_texture(t.tex.as_image_copy(), src_tex.as_image_copy(), ext);
-                let vp = Some([0.0, 0.0, w as f32, h as f32]);
-                blurred = pass(
-                    &device,
-                    &mut self.atmos.layouts,
-                    enc,
-                    &mut *hook,
-                    FsShader::Blur,
-                    "fs_blur",
-                    (&target_view, [tw, th], vp),
-                    bytemuck::bytes_of(&bu),
-                    &[(1, &colour), (3, &depth)],
-                    true,
-                );
-            }
+        if ok && blur > 0 && self.atmos.cut_at != Some(frame_no) {
+            let job = BlurJob { target: (&t.tex, &target_view), area: (w, h), k, sc, camera: &camera, pfw, wfp, eye, level: blur, frame: frame_no, real, motion: motion.as_ref(), cam_move, taa_on };
+            blurred = self.atmos.motion_blur(&device, enc, &mut *hook, job);
         }
-        self.atmos.prev = (blur > 0).then(|| PrevFrame { pfw, eye, frame: self.frame, size: (w, h), objects: frame.objects.clone() });
+        if real {
+            self.atmos.prev = (blur > 0).then(|| PrevFrame { pfw, eye, frame: frame_no, size: (w, h) });
+        }
         if !ok && !self.atmos.warned {
             eprintln!("sor-render: fog and light shafts: a pass could not be drawn natively; they stay off this frame");
             self.atmos.warned = true;
