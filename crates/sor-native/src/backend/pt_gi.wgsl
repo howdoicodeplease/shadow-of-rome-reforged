@@ -14,8 +14,9 @@
 // indirect, demodulated (multiply by the diffuse albedo for radiance), and
 // the indirect part alone (the rough-surface specular fallback).
 //
-// Reservoir texels (rgba32float): a = sample position xyz, W;
-// b = arriving radiance rgb, M; c = sample normal xyz, target.
+// Reservoir texels: a (rgba32float) = sample position xyz, W;
+// b (rgba16float) = arriving radiance rgb, M; c (rgba16float) = sample
+// normal xyz, target.
 //
 // Prepended: `enable wgpu_ray_query;`, pbr.wgsl, rt_common.wgsl,
 // rt_trace.wgsl, pt_common.wgsl, pt_light.wgsl.
@@ -25,8 +26,8 @@
 @group(0) @binding(15) var gi_prev_b: texture_2d<f32>;
 @group(0) @binding(16) var gi_prev_c: texture_2d<f32>;
 @group(0) @binding(17) var out_a: texture_storage_2d<rgba32float, write>;
-@group(0) @binding(18) var out_b: texture_storage_2d<rgba32float, write>;
-@group(0) @binding(19) var out_c: texture_storage_2d<rgba32float, write>;
+@group(0) @binding(18) var out_b: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(19) var out_c: texture_storage_2d<rgba16float, write>;
 
 @group(0) @binding(20) var gi_a: texture_2d<f32>;
 @group(0) @binding(21) var gi_b: texture_2d<f32>;

@@ -35,8 +35,8 @@
 @group(0) @binding(21) var sp_prev_b: texture_2d<f32>;
 @group(0) @binding(22) var sp_prev_c: texture_2d<f32>;
 @group(0) @binding(23) var sp_out_a: texture_storage_2d<rgba32float, write>;
-@group(0) @binding(24) var sp_out_b: texture_storage_2d<rgba32float, write>;
-@group(0) @binding(25) var sp_out_c: texture_storage_2d<rgba32float, write>;
+@group(0) @binding(24) var sp_out_b: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(25) var sp_out_c: texture_storage_2d<rgba16float, write>;
 
 const PT_SPEC_REUSE: u32 = 32u;
 
