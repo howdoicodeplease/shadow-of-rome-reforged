@@ -39,6 +39,22 @@ pub struct Sampler(pub u32);
 /// A bottom-level acceleration structure (one triangle geometry).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Blas(pub u32);
+/// An opacity micromap (per-triangle opaque/transparent/unknown states
+/// over micro-triangles), for cut-out BLAS geometry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Micromap(pub u32);
+
+/// The data of an opacity micromap: 4-state format (2 bits per
+/// micro-triangle, bird-curve order), see `rt::omm`.
+pub struct MicromapData<'a> {
+    pub level: u32,
+    pub data: &'a [u8],
+    /// Byte offset into `data` of each micromap triangle.
+    pub triangles: &'a [u32],
+    /// One per BLAS triangle: micromap triangle or special index (-1
+    /// transparent, -2 opaque, -3/-4 unknown).
+    pub index: &'a [i32],
+}
 /// A top-level acceleration structure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Tlas(pub u32);
@@ -209,6 +225,9 @@ pub struct BlasDesc {
     pub opaque: bool,
     /// Prefer fast build (rebuilt every frame) over fast trace.
     pub fast_build: bool,
+    /// Opacity micromap of a cut-out (non-opaque) mesh, same triangle
+    /// count; `None` traces every candidate through the shader.
+    pub micromap: Option<Micromap>,
 }
 
 /// One BLAS (re)build from a vertex and index pool. Vertex positions are
@@ -288,6 +307,16 @@ pub trait RtGpu {
     fn raster_pipeline(&mut self, desc: &RasterDesc) -> Pipeline;
 
     fn create_blas(&mut self, desc: &BlasDesc) -> Blas;
+    /// True when [`RtGpu::create_micromap`] can make micromaps.
+    fn micromaps(&self) -> bool {
+        false
+    }
+    /// Makes and records the build of an opacity micromap (before any
+    /// BLAS build that uses it). `None` where micromaps are not supported.
+    fn create_micromap(&mut self, _data: &MicromapData) -> Option<Micromap> {
+        None
+    }
+    fn destroy_micromap(&mut self, _micromap: Micromap) {}
     /// A TLAS for up to `max_instances` instances.
     fn create_tlas(&mut self, max_instances: u32) -> Tlas;
 

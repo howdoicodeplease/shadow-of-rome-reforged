@@ -370,3 +370,163 @@ impl Drop for LayeredImage {
         }
     }
 }
+
+// ---- opacity micromaps (VK_EXT_opacity_micromap) ----
+
+/// Special per-triangle micromap indices (whole-triangle states, no
+/// micromap data).
+pub const OMM_FULLY_TRANSPARENT: i32 = -1;
+pub const OMM_FULLY_OPAQUE: i32 = -2;
+pub const OMM_UNKNOWN_TRANSPARENT: i32 = -3;
+pub const OMM_UNKNOWN_OPAQUE: i32 = -4;
+
+/// The data of one opacity micromap (4-state format: two bits per
+/// micro-triangle, in the spec's bird-curve order).
+pub struct MicromapInput<'a> {
+    /// Subdivision level of every micromap triangle (4^level micro-triangles).
+    pub level: u32,
+    /// Packed states of all micromap triangles.
+    pub data: &'a [u8],
+    /// Byte offset into `data` of each micromap triangle.
+    pub triangles: &'a [u32],
+    /// One entry per BLAS triangle: a micromap triangle, or a special
+    /// (negative) index.
+    pub index: &'a [i32],
+}
+
+/// A built opacity micromap with the buffers a BLAS build reads.
+pub struct Micromap {
+    fp: ash::ext::opacity_micromap::DeviceFn,
+    device: vk::Device,
+    pub raw: vk::MicromapEXT,
+    pub storage: Buffer,
+    /// Per-triangle indices (i32), read by the BLAS builds that use it.
+    pub index: Buffer,
+    /// How the BLAS triangles use the micromap (for the BLAS build).
+    pub usage: Vec<vk::MicromapUsageEXT>,
+    pub triangles: u32,
+}
+
+impl Drop for Micromap {
+    fn drop(&mut self) {
+        // SAFETY: the owner keeps it alive until the GPU is done with every
+        // BLAS build that read it; the storage buffer is dropped after.
+        unsafe { (self.fp.destroy_micromap_ext)(self.device, self.raw, std::ptr::null()) };
+    }
+}
+
+impl Micromap {
+    /// The structure to chain to a BLAS's triangle data (`p_next`). It
+    /// points into `self.usage`: keep `self` alive and unmoved meanwhile.
+    pub fn attach(&self) -> vk::AccelerationStructureTrianglesOpacityMicromapEXT<'static> {
+        let mut a = vk::AccelerationStructureTrianglesOpacityMicromapEXT {
+            index_type: vk::IndexType::UINT32,
+            index_buffer: vk::DeviceOrHostAddressConstKHR { device_address: self.index.address() },
+            index_stride: 4,
+            base_triangle: 0,
+            usage_counts_count: self.usage.len() as u32,
+            p_usage_counts: self.usage.as_ptr(),
+            micromap: self.raw,
+            ..Default::default()
+        };
+        a.pp_usage_counts = std::ptr::null();
+        a
+    }
+}
+
+impl Rt {
+    /// The micromap functions, when the device has them.
+    pub fn micromap_fn(&self) -> Option<ash::ext::opacity_micromap::DeviceFn> {
+        self.ctx.opacity_micromap.then(|| ash::ext::opacity_micromap::Device::new(&self.ctx.instance, &self.ctx.device).fp().clone())
+    }
+
+    /// Makes a micromap and records its build into `cb`. Returns it with
+    /// the buffers the build reads (input, scratch): keep those until the
+    /// GPU is done. A BLAS build that uses it must come after a barrier.
+    pub fn create_micromap(&self, fp: &ash::ext::opacity_micromap::DeviceFn, cb: vk::CommandBuffer, input: &MicromapInput) -> Result<(Micromap, Vec<Buffer>)> {
+        const FORMAT: u16 = vk::OpacityMicromapFormatEXT::TYPE_4_STATE.as_raw() as u16;
+        // A micromap needs at least one triangle, even when every BLAS
+        // triangle uses a special index: one of all "unknown".
+        let dummy_data = vec![0xffu8; (1usize << (2 * input.level)).div_ceil(4).max(1)];
+        let dummy_tris = [0u32];
+        let (data, triangles) = if input.triangles.is_empty() { (&dummy_data[..], &dummy_tris[..]) } else { (input.data, input.triangles) };
+        let input = &MicromapInput { level: input.level, data, triangles, index: input.index };
+        let level = input.level as u16;
+        let tri_bytes: Vec<u8> = input
+            .triangles
+            .iter()
+            .flat_map(|&off| {
+                let mut b = [0u8; 8];
+                b[..4].copy_from_slice(&off.to_le_bytes());
+                b[4..6].copy_from_slice(&level.to_le_bytes());
+                b[6..8].copy_from_slice(&FORMAT.to_le_bytes());
+                b
+            })
+            .collect();
+        let tri_at = align_up(input.data.len().max(1) as u64, 256);
+        let mut src = Buffer::new(
+            &self.ctx,
+            tri_at + tri_bytes.len().max(8) as u64,
+            vk::BufferUsageFlags::MICROMAP_BUILD_INPUT_READ_ONLY_EXT,
+            MemoryLocation::CpuToGpu,
+            "rt omm input",
+        )?;
+        src.write(0, input.data);
+        src.write(tri_at as usize, &tri_bytes);
+        let base = src.address();
+        let build_usage = [vk::MicromapUsageEXT { count: input.triangles.len() as u32, subdivision_level: input.level, format: FORMAT as u32 }];
+        let mut info = vk::MicromapBuildInfoEXT {
+            ty: vk::MicromapTypeEXT::OPACITY_MICROMAP,
+            flags: vk::BuildMicromapFlagsEXT::PREFER_FAST_TRACE,
+            mode: vk::BuildMicromapModeEXT::BUILD,
+            usage_counts_count: 1,
+            p_usage_counts: build_usage.as_ptr(),
+            ..Default::default()
+        };
+        let mut sizes = vk::MicromapBuildSizesInfoEXT::default();
+        // SAFETY: the info and its usage array live through the call.
+        unsafe { (fp.get_micromap_build_sizes_ext)(self.ctx.device.handle(), vk::AccelerationStructureBuildTypeKHR::DEVICE, &info, &mut sizes) };
+        let storage = Buffer::new(
+            &self.ctx,
+            sizes.micromap_size.max(256),
+            vk::BufferUsageFlags::MICROMAP_STORAGE_EXT,
+            MemoryLocation::GpuOnly,
+            "rt omm",
+        )?;
+        let ci = vk::MicromapCreateInfoEXT {
+            buffer: storage.raw,
+            offset: 0,
+            size: sizes.micromap_size,
+            ty: vk::MicromapTypeEXT::OPACITY_MICROMAP,
+            ..Default::default()
+        };
+        let mut raw = vk::MicromapEXT::null();
+        // SAFETY: the buffer is live, made for micromap storage and big enough.
+        unsafe { (fp.create_micromap_ext)(self.ctx.device.handle(), &ci, std::ptr::null(), &mut raw) }.result().ctx("vkCreateMicromapEXT")?;
+        let scratch = self.scratch(sizes.build_scratch_size.max(256), "rt omm scratch")?;
+        info.dst_micromap = raw;
+        info.data = vk::DeviceOrHostAddressConstKHR { device_address: base };
+        info.triangle_array = vk::DeviceOrHostAddressConstKHR { device_address: base + tri_at };
+        info.triangle_array_stride = 8;
+        info.scratch_data = vk::DeviceOrHostAddressKHR { device_address: scratch.address };
+        // SAFETY: `cb` is recording outside a render pass; every buffer
+        // named is live and the caller keeps them until the GPU is done.
+        unsafe { (fp.cmd_build_micromaps_ext)(cb, 1, &info) };
+
+        let index_bytes: Vec<u8> = input.index.iter().flat_map(|i| i.to_le_bytes()).collect();
+        let mut index = Buffer::new(&self.ctx, index_bytes.len().max(4) as u64, BUILD_INPUT, MemoryLocation::CpuToGpu, "rt omm index")?;
+        index.write(0, &index_bytes);
+        let used = input.index.iter().filter(|&&i| i >= 0).count() as u32;
+        let usage = if used > 0 { vec![vk::MicromapUsageEXT { count: used, subdivision_level: input.level, format: FORMAT as u32 }] } else { Vec::new() };
+        let mm = Micromap {
+            fp: fp.clone(),
+            device: self.ctx.device.handle(),
+            raw,
+            storage,
+            index,
+            usage,
+            triangles: input.index.len() as u32,
+        };
+        Ok((mm, vec![src, scratch.buffer]))
+    }
+}

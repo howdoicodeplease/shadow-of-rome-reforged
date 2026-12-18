@@ -157,6 +157,9 @@ enum Item {
     RadianceCache,
     /// Path tracing blue-noise sampling on/off (`Display::blue_noise`).
     BlueNoise,
+    /// Opacity micromaps for cut-out models in ray tracing
+    /// (`Display::opacity_micromaps`).
+    OpacityMicromaps,
     /// Anti-aliasing off / TAA / DLSS / FSR / XeSS / FSR 1 (`Display::anti_aliasing`).
     AntiAliasing,
     /// Upscaler render resolution (`Display::upscaling`).
@@ -411,6 +414,7 @@ fn items(tab: usize) -> Vec<Item> {
             if let Some(i) = v.iter().position(|x| matches!(x, RayReconstruction)) {
                 v.insert(i + 1, RadianceCache);
                 v.insert(i + 2, BlueNoise);
+                v.insert(i + 3, OpacityMicromaps);
             }
             // Crowd in ray tracing, after Detailed crowd (own lines).
             if let Some(i) = v.iter().position(|x| matches!(x, DetailedCrowd)) {
@@ -1000,6 +1004,10 @@ impl SettingsMenu {
             }
             Item::BlueNoise => {
                 d.blue_noise = !d.blue_noise;
+                d.apply_world();
+            }
+            Item::OpacityMicromaps => {
+                d.opacity_micromaps = !d.opacity_micromaps;
                 d.apply_world();
             }
             Item::RayTracingStyle => {
@@ -2782,6 +2790,7 @@ fn save(item: Item, ctx: &mut Ctx) {
         | Item::RayReconstruction
         | Item::RadianceCache
         | Item::BlueNoise
+        | Item::OpacityMicromaps
         | Item::AntiAliasing
         | Item::Upscaling
         | Item::FrameGen
@@ -2913,6 +2922,7 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::RayReconstruction => "Ray Reconstruction".into(),
         Item::RadianceCache => "Radiance cache".into(),
         Item::BlueNoise => "Blue-noise sampling".into(),
+        Item::OpacityMicromaps => "Opacity micromaps".into(),
         Item::AntiAliasing => "Anti-aliasing".into(),
         Item::Upscaling => "Upscaling".into(),
         Item::FrameGen => "Frame generation".into(),
@@ -3097,6 +3107,7 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         Item::RayReconstruction => if d.ray_reconstruction { "On" } else { "Off" }.into(),
         Item::RadianceCache => if d.radiance_cache { "On" } else { "Off" }.into(),
         Item::BlueNoise => if d.blue_noise { "On" } else { "Off" }.into(),
+        Item::OpacityMicromaps => if d.opacity_micromaps { "On" } else { "Off" }.into(),
         Item::AntiAliasing => match d.anti_aliasing {
             sor_render::AntiAliasing::Off => "Off",
             sor_render::AntiAliasing::Taa => "TAA",
@@ -3357,6 +3368,7 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::Materials => "Shades characters, weapons, floors and walls with full materials: bumps from normal maps, soft light through skin (subsurface scattering), shine on metal, leather and stone, and darker cracks. Needs the material pack from Make materials.bat and the Vulkan or DX12 renderer. Off draws them exactly as the game does; the Original effects preset turns it off.".into(),
         Item::Parallax => "Gives floors and walls real depth: sand, stone and brick show relief that shifts with the camera (parallax occlusion mapping). Uses a texture pack's height maps, or reads them from the textures. Native renderer only; the Original effects preset turns it off.".into(),
         Item::PathTracing => "Lights the 3D with path tracing: the sun, torches and other lights cast real shadows from everything, light bounces between surfaces and shiny parts get traced reflections. It replaces the game's own lighting, so it looks less like the original. Needs a GPU with ray tracing (Vulkan for now); heavy. Off keeps the original lighting.".into(),
+        Item::OpacityMicromaps => "Ray tracing marks which parts of see-through models (hair, banners, crowd cards, grates) are solid or empty, once per model, so the graphics card skips them itself instead of asking the shader for the texture at every hit. Same picture, faster rays. Needs Vulkan and a card that supports it (for example NVIDIA RTX 40 and 50 series); elsewhere it does nothing. Off: every hit on those models is checked in the shader, as before.".into(),
         Item::BlueNoise => "Path tracing spreads its first random choices per pixel (bounce and reflection directions, which light to sample, soft-shadow jitter) as blue noise across the screen and over frames, instead of plain random. The light is the same on average; the leftover noise is finer and evenly spread, so the denoiser (or Ray Reconstruction) gets a cleaner, steadier picture. Off: plain random, as before. Only matters with Path tracing on.".into(),
         Item::RadianceCache => "Path tracing keeps a cache of the light bouncing around the world (a SHaRC-style hash grid). On: bounce light also carries light from every further bounce, so rooms and shaded corners fill with light more like the real thing, and most bounce rays take the cached light instead of tracing on, which is faster. Off: one or two bounces as before. Only matters with Path tracing on.".into(),
         Item::RayReconstruction => "Uses NVIDIA DLSS Ray Reconstruction to clean up the path tracer's noise: sharper, steadier light than the built-in denoiser. Needs an RTX GPU, a recent driver and a build with DLSS; otherwise the built-in denoiser is used. Only matters with Path tracing on.".into(),

@@ -39,6 +39,7 @@ pub mod game;
 pub mod gpu;
 pub mod lod;
 pub mod pt;
+pub mod omm;
 pub mod reference;
 mod scene;
 mod view;

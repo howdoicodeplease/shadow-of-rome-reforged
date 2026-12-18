@@ -174,6 +174,9 @@ pub struct Context {
     /// `multiDrawIndirect` is on (many draws from one indirect buffer;
     /// meshlet culling needs it).
     pub multi_draw_indirect: bool,
+    /// `VK_EXT_opacity_micromap` is on (micromaps for cut-out BLAS
+    /// geometry: the traversal skips any-hit work on known texels).
+    pub opacity_micromap: bool,
 }
 
 const VALIDATION: &CStr = c"VK_LAYER_KHRONOS_validation";
@@ -327,6 +330,19 @@ impl Context {
                 }
             }
         }
+        // Opacity micromaps (NVIDIA Ada+, some AMD/Intel): only with ray
+        // query; never needed, so a device without them just traces as before.
+        let omm_ext = ray_query && has(ash::ext::opacity_micromap::NAME) && std::env::var("SOR_VK_OMM").as_deref() != Ok("0");
+        let mut omm_have = vk::PhysicalDeviceOpacityMicromapFeaturesEXT::default();
+        if omm_ext {
+            let mut f = vk::PhysicalDeviceFeatures2::default().push_next(&mut omm_have);
+            // SAFETY: query with a one-struct chain living through the call.
+            unsafe { instance.get_physical_device_features2(physical, &mut f) };
+        }
+        let omm = omm_ext && omm_have.micromap == vk::TRUE;
+        if omm && !device_extensions.contains(&ash::ext::opacity_micromap::NAME) {
+            device_extensions.push(ash::ext::opacity_micromap::NAME);
+        }
         // Upscaler extras (FSR 4 on RDNA 3/4: cooperative matrices and 8-bit
         // floats; XeSS: mutable descriptors), when present.
         let coop = opts.upscaler_features && has(ash::khr::cooperative_matrix::NAME);
@@ -405,6 +421,10 @@ impl Context {
         if ray_query {
             f2 = f2.push_next(&mut as_feat).push_next(&mut rq_feat);
         }
+        let mut omm_feat = vk::PhysicalDeviceOpacityMicromapFeaturesEXT::default().micromap(true);
+        if omm {
+            f2 = f2.push_next(&mut omm_feat);
+        }
         if coop {
             f2 = f2.push_next(&mut coop_feat);
         }
@@ -457,7 +477,7 @@ impl Context {
             max_texture_2d: props.limits.max_image_dimension2_d,
             ray_query,
         };
-        log::info!("rhi-vk: {} (Vulkan {}.{}), ray query {}", info.name, vk::api_version_major(info.api_version), vk::api_version_minor(info.api_version), ray_query);
+        log::info!("rhi-vk: {} (Vulkan {}.{}), ray query {}, opacity micromaps {}", info.name, vk::api_version_major(info.api_version), vk::api_version_minor(info.api_version), ray_query, omm);
         Ok(Context {
             entry: entry.clone(),
             instance: instance.clone(),
@@ -475,6 +495,7 @@ impl Context {
             buffer_device_address: true,
             robust_image_access: robust_image,
             multi_draw_indirect: multi_draw,
+            opacity_micromap: omm,
         })
     }
 

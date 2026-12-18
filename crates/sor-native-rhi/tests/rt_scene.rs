@@ -55,7 +55,7 @@ impl World {
     fn add(&mut self, mesh: (Vec<RtVertex>, Vec<u32>), material: PbrId, opaque: bool) -> u64 {
         let key = self.next_key;
         self.next_key += 1;
-        self.scene.add_static(key, &RtMesh { vertices: &mesh.0, indices: &mesh.1, opaque });
+        self.scene.add_static(key, &RtMesh { vertices: &mesh.0, indices: &mesh.1, opaque, micromap: None });
         self.cpu.add(&mesh.0, &mesh.1, &RtInstance::IDENTITY, material.0, true);
         key
     }
@@ -309,7 +309,7 @@ fn skinned_meshes_move_their_shadows() {
     for (x, lit_left, lit_right) in [(-3.0f32, false, true), (3.0, true, false)] {
         let (v, i) = shapes::cuboid([x - 1.0, 2.0, -1.0], [x + 1.0, 3.0, 1.0], [255; 4]);
         let shot = render(&mut w, &mut view, &cam, depth, normal, &lights, [0.0; 3], 1, &mut |s| {
-            s.set_dynamic(77, &RtMesh { vertices: &v, indices: &i, opaque: true });
+            s.set_dynamic(77, &RtMesh { vertices: &v, indices: &i, opaque: true, micromap: None });
             s.add_instance(RtInstance::new(ground, grey));
             s.add_instance(RtInstance::new(77, grey));
         });
@@ -329,6 +329,29 @@ fn skinned_meshes_move_their_shadows() {
 
 #[test]
 fn cut_out_textures_cast_cut_out_shadows() {
+    cut_out_shadows(Omm::None);
+}
+
+/// Opacity micromaps (devices that have them): the same shadows, and a
+/// micromap that says "all opaque" really is used.
+#[test]
+fn opacity_micromaps_keep_cut_out_shadows() {
+    if !World::new().is_some_and(|w| w.gpu.micromaps()) {
+        eprintln!("skipped: no opacity micromaps on this device");
+        return;
+    }
+    cut_out_shadows(Omm::Baked);
+    cut_out_shadows(Omm::AllOpaque);
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Omm {
+    None,
+    Baked,
+    AllOpaque,
+}
+
+fn cut_out_shadows(omm: Omm) {
     let Some(mut w) = World::new() else { return };
     let grey = w.material(PbrMaterial::default(), None);
     // A grate: opaque and clear stripes, 8 texels each on a 16-texel image.
@@ -339,7 +362,20 @@ fn cut_out_textures_cast_cut_out_shadows() {
     let sheet_mesh = shapes::quad([[-3.0, 2.0, 3.0], [3.0, 2.0, 3.0], [3.0, 2.0, -3.0], [-3.0, 2.0, -3.0]], [0.0, 1.0, 0.0], 1.0, [255; 4]);
     let key = w.next_key;
     w.next_key += 1;
-    w.scene.add_static(key, &RtMesh { vertices: &sheet_mesh.0, indices: &sheet_mesh.1, opaque: false });
+    let micromap = match omm {
+        Omm::None => None,
+        Omm::Baked => {
+            let b = sor_native::rt::omm::bake_texture(&AlbedoImage { width: 16, height: 16, rgba: &rgba }, &sheet_mesh.0, &sheet_mesh.1, false).expect("stripes are known");
+            assert!(b.index.iter().any(|&i| i != -4));
+            w.gpu.create_micromap(&b.as_data())
+        }
+        Omm::AllOpaque => {
+            let index = vec![-2i32; sheet_mesh.1.len() / 3];
+            w.gpu.create_micromap(&sor_native::rt::gpu::MicromapData { level: 3, data: &[], triangles: &[], index: &index })
+        }
+    };
+    assert_eq!(micromap.is_some(), omm != Omm::None);
+    w.scene.add_static(key, &RtMesh { vertices: &sheet_mesh.0, indices: &sheet_mesh.1, opaque: false, micromap });
     let cam = PinholeCamera::look_at([0.0, 1.6, 9.0], [0.0, 0.0, 0.0], 50.0, [W, H]);
     // The prepass sees only the floor (the sheet is not in the CPU scene).
     let (pre, depth, normal) = w.prepass(&cam);
@@ -366,6 +402,10 @@ fn cut_out_textures_cast_cut_out_shadows() {
     }
     assert!(n_dark > 20 && n_lit > 20);
     assert!(dark as f32 > 0.97 * n_dark as f32, "opaque half shadows: {dark}/{n_dark}");
+    if omm == Omm::AllOpaque {
+        assert!(lit as f32 <= 0.03 * n_lit as f32, "an all-opaque micromap blocks the clear half too: {lit}/{n_lit}");
+        return;
+    }
     assert!(lit as f32 > 0.97 * n_lit as f32, "clear half lets light through: {lit}/{n_lit}");
 }
 

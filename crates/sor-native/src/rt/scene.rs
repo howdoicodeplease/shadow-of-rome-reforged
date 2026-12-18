@@ -57,6 +57,8 @@ pub struct RtMesh<'a> {
     /// texture's alpha at each hit, which costs more, so keep it true
     /// wherever the texture has no holes.
     pub opaque: bool,
+    /// Opacity micromap for a cut-out mesh (see [`super::omm`]).
+    pub micromap: Option<super::gpu::Micromap>,
 }
 
 /// One placed mesh.
@@ -218,7 +220,7 @@ pub struct RtScene {
 }
 
 /// Resamples an image to one albedo layer (box filter down, nearest up).
-fn to_layer(img: &AlbedoImage) -> Vec<u8> {
+pub(crate) fn to_layer(img: &AlbedoImage) -> Vec<u8> {
     let (w, h) = (img.width.max(1) as usize, img.height.max(1) as usize);
     let s = ALBEDO_SIZE as usize;
     let mut out = vec![0u8; s * s * 4];
@@ -293,7 +295,7 @@ impl RtScene {
     }
 
     fn desc(mesh: &RtMesh, dynamic: bool) -> BlasDesc {
-        BlasDesc { vertex_count: mesh.vertices.len() as u32, index_count: mesh.indices.len() as u32, opaque: mesh.opaque, fast_build: dynamic }
+        BlasDesc { vertex_count: mesh.vertices.len() as u32, index_count: mesh.indices.len() as u32, opaque: mesh.opaque, fast_build: dynamic, micromap: if mesh.opaque { None } else { mesh.micromap } }
     }
 
     /// Adds level geometry under `key`. A key that already exists is kept

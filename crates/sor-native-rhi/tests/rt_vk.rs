@@ -86,7 +86,7 @@ fn scene(g: &mut RtVk, z: f32) -> Scene {
     let idx = g.create_buffer("idx", 12, BufferUsage::GEOMETRY);
     g.write_buffer(verts, 0, &triangle(z));
     g.write_buffer(idx, 0, &bytes_u32(&[0, 1, 2]));
-    let blas = g.create_blas(&BlasDesc { vertex_count: 3, index_count: 3, opaque: true, fast_build: true });
+    let blas = g.create_blas(&BlasDesc { vertex_count: 3, index_count: 3, opaque: true, fast_build: true, micromap: None });
     let tlas = g.create_tlas(4);
     let out = g.create_image(&ImageDesc {
         label: "out",
@@ -154,7 +154,7 @@ fn blas_rebuilt_with_moved_vertices() {
     assert_eq!(second[last], -1.0);
     // Destroy and rebuild a new one in the same backend (deferred frees).
     g.destroy_blas(s.blas);
-    let blas2 = g.create_blas(&BlasDesc { vertex_count: 3, index_count: 3, opaque: true, fast_build: false });
+    let blas2 = g.create_blas(&BlasDesc { vertex_count: 3, index_count: 3, opaque: true, fast_build: false, micromap: None });
     let s2 = Scene { blas: blas2, ..s };
     let third = trace(&mut g, &s2, &[TlasInstance { blas: blas2, transform: A, custom_index: 9, mask: 0xff }]);
     assert_eq!(third[0], 9.0);

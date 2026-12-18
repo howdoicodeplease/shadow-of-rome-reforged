@@ -600,6 +600,9 @@ pub struct GameRt {
     crowd_poses: HashMap<u64, Vec<Mat4>>,
     crowd_people: HashMap<(u32, u32), (u64, Mat4)>,
     crowd_bank: HashMap<(u64, u64), std::sync::Arc<BankGeo>>,
+    /// Opacity micromaps of cut-out meshes, by (mesh, texture, triangles);
+    /// `None` = baked, nothing to gain. Dropped at area loads.
+    omm: HashMap<(u64, u64, u64), Option<super::gpu::Micromap>>,
     bank_pool: BankPool,
     /// `SOR_RT_VIEW` for the path tracer's composite.
     pt_debug: u32,
@@ -1134,6 +1137,7 @@ impl GameRt {
             crowd_poses: HashMap::new(),
             crowd_people: HashMap::new(),
             crowd_bank: HashMap::new(),
+            omm: HashMap::new(),
             bank_pool: BankPool::default(),
             pt_debug: match std::env::var("SOR_RT_VIEW").as_deref() {
                 Ok("pt_noisy") => 1,
@@ -1523,6 +1527,26 @@ impl GameRt {
     }
 
     /// The scene material for a texture on a kind of surface.
+    /// The opacity micromap of a cut-out mesh (baked once per mesh and
+    /// texture from the tracer's albedo layer), when the setting is on and
+    /// the device has them.
+    fn micromap_for(&mut self, gpu: &mut dyn RtGpu, mesh: u64, tex: Option<u64>, verts: &[RtVertex], indices: &[u32]) -> Option<super::gpu::Micromap> {
+        if !super::omm::opacity_micromaps_on() || !gpu.micromaps() {
+            return None;
+        }
+        let tex = tex?;
+        let key = (mesh, tex, indices.len() as u64);
+        if let Some(m) = self.omm.get(&key) {
+            return *m;
+        }
+        let t = self.textures.get(&tex)?;
+        static SWAP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let swap = *SWAP.get_or_init(|| std::env::var("SOR_RT_OMM_SWAP").as_deref() == Ok("1"));
+        let m = super::omm::bake_texture(&AlbedoImage { width: t.w, height: t.h, rgba: &t.rgba }, verts, indices, swap).and_then(|b| gpu.create_micromap(&b.as_data()));
+        self.omm.insert(key, m);
+        m
+    }
+
     fn material(&mut self, tex: Option<u64>, level: bool, shiny: bool) -> (PbrId, f32, f32) {
         let Some(id) = tex else { return (PbrId(0), 0.8, 0.0) };
         let key = id ^ if level { KEY_LEVEL } else { 0 } ^ if shiny { KEY_SHINY } else { 0 };
@@ -1629,6 +1653,7 @@ impl GameRt {
                         vertices: &verts,
                         indices: &indices,
                         opaque: true,
+                        micromap: None,
                     },
                 );
             }
@@ -1738,6 +1763,11 @@ impl GameRt {
         if gen.is_some() && gen != self.generation {
             if self.generation.is_some() {
                 self.scene.clear();
+                for (_, m) in self.omm.drain() {
+                    if let Some(m) = m {
+                        gpu.destroy_micromap(m);
+                    }
+                }
                 for (_, g) in self.stages.drain() {
                     gpu.destroy_buffer(g.vbuf);
                     if let Some(b) = g.pt_vbuf {
@@ -1899,13 +1929,18 @@ impl GameRt {
                             };
                             let transform: [f32; 12] = std::array::from_fn(|i| place[i % 4][i / 4]);
                             if crowd_mode == CROWD_RT_INSTANCED {
-                                let key = hash64(&[bk.0, bk.1, 0xba4c]);
+                                let opaque = self.tuning.force_opaque || cutout_free;
+                                let micromap = if opaque { None } else { self.micromap_for(gpu, bk.0, tex, &bank.rv, &bank.indices) };
+                                // Static: a new key when the micromap
+                                // setting changes.
+                                let key = hash64(&[bk.0, bk.1, 0xba4c, micromap.is_some() as u64]);
                                 self.scene.add_static(
                                     key,
                                     &RtMesh {
                                         vertices: &bank.rv,
                                         indices: &bank.indices,
-                                        opaque: self.tuning.force_opaque || cutout_free,
+                                        opaque,
+                                        micromap,
                                     },
                                 );
                                 self.scene.add_instance(RtInstance {
@@ -1971,12 +2006,15 @@ impl GameRt {
                         };
                         if opaque_blend {
                             let key = hash64(&[d.part.instance as u64, d.part.part as u64, mesh_word(d.mesh), 0x4d4f]);
+                            let opaque = self.tuning.force_opaque || cutout_free;
+                            let micromap = if opaque { None } else { self.micromap_for(gpu, hash64(&[mesh_word(d.mesh), d.part.part as u64]), tex, &rv, &indices) };
                             self.scene.set_dynamic(
                                 key,
                                 &RtMesh {
                                     vertices: &rv,
                                     indices: &indices,
-                                    opaque: self.tuning.force_opaque || cutout_free,
+                                    opaque,
+                                    micromap,
                                 },
                             );
                             self.scene.add_instance(RtInstance {

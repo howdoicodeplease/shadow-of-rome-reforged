@@ -628,7 +628,7 @@ fn stage(gpu: &mut Gpu, built: &Built, mats: &[PbrMaterial], maps: &Maps, light:
 /// Adds this frame's meshes and instances.
 fn submit(scene: &mut RtScene, built: &Built, stress: &[(Vec<RtVertex>, Vec<u32>)]) {
     for (key, v, i, material, dynamic) in &built.meshes {
-        let mesh = RtMesh { vertices: v, indices: i, opaque: true };
+        let mesh = RtMesh { vertices: v, indices: i, opaque: true, micromap: None };
         if *dynamic {
             scene.set_dynamic(*key, &mesh);
         } else if !scene.has_mesh(*key) {
@@ -638,7 +638,7 @@ fn submit(scene: &mut RtScene, built: &Built, stress: &[(Vec<RtVertex>, Vec<u32>
     }
     for (n, (v, i)) in stress.iter().enumerate() {
         let key = 10_000 + n as u64;
-        let mesh = RtMesh { vertices: v, indices: i, opaque: true };
+        let mesh = RtMesh { vertices: v, indices: i, opaque: true, micromap: None };
         if n == 0 {
             if !scene.has_mesh(key) {
                 scene.add_static(key, &mesh);

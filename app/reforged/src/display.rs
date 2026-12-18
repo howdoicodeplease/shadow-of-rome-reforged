@@ -385,6 +385,9 @@ pub struct Display {
     /// Blue-noise sampling for path tracing (`blue_noise = on|off`;
     /// `sor_native::rt::pt::set_blue_noise`).
     pub blue_noise: bool,
+    /// Opacity micromaps for cut-out models in ray tracing
+    /// (`opacity_micromaps = on|off`; `sor_native::rt::omm`). Speed only.
+    pub opacity_micromaps: bool,
     /// Anti-aliasing on the 3D (`anti_aliasing`): off, TAA, or DLSS
     /// (DLAA, at the screen's resolution) where the build and GPU have it.
     pub anti_aliasing: sor_render::AntiAliasing,
@@ -772,6 +775,7 @@ impl Display {
             ray_reconstruction: true,
             radiance_cache: true,
             blue_noise: true,
+            opacity_micromaps: true,
             anti_aliasing: sor_render::AntiAliasing::Off,
             frame_gen: sor_framegen::Mode::Off,
             upscaling: sor_render::UpscaleQuality::Native,
@@ -1176,6 +1180,11 @@ impl Display {
                     "off" | "no" | "false" | "0" => self.blue_noise = false,
                     v => eprintln!("display.ini: blue_noise {v} is not on or off"),
                 },
+                "opacity_micromaps" => match v.trim().to_ascii_lowercase().as_str() {
+                    "on" | "yes" | "true" | "1" => self.opacity_micromaps = true,
+                    "off" | "no" | "false" | "0" => self.opacity_micromaps = false,
+                    v => eprintln!("display.ini: opacity_micromaps {v} is not on or off"),
+                },
                 "radiance_cache" => match v.trim().to_ascii_lowercase().as_str() {
                     "on" | "yes" | "true" | "1" => self.radiance_cache = true,
                     "off" | "no" | "false" | "0" => self.radiance_cache = false,
@@ -1441,6 +1450,8 @@ impl Display {
              radiance_cache = {}\n\
              # blue-noise sampling for path tracing: on (finer, steadier noise) or off (white noise)\n\
              blue_noise = {}\n\
+             # opacity micromaps for cut-out models in ray tracing (Vulkan, faster, same picture): on or off\n\
+             opacity_micromaps = {}\n\
              # dynamic lights (with ray tracing on): fires, torches and the moon cast soft traced\n\
              # shadows and fires flicker: off, on or strong (more firelight)\n\
              dynamic_lights = {}\n\
@@ -1628,6 +1639,7 @@ impl Display {
             if self.ray_reconstruction { "on" } else { "off" },
             if self.radiance_cache { "on" } else { "off" },
             if self.blue_noise { "on" } else { "off" },
+            if self.opacity_micromaps { "on" } else { "off" },
             sor_render::DYN_LIGHTS[self.dyn_lights.min(2) as usize],
             if self.fire_flicker { "on" } else { "off" },
             if self.fire_embers { "on" } else { "off" },
@@ -2018,6 +2030,7 @@ ambient_occlusion = ray-traced
             ray_reconstruction: true,
             radiance_cache: true,
             blue_noise: true,
+            opacity_micromaps: true,
             anti_aliasing: sor_render::AntiAliasing::Off,
             frame_gen: sor_framegen::Mode::Off,
             upscaling: sor_render::UpscaleQuality::Native,
@@ -2165,6 +2178,7 @@ impl Display {
         sor_native::rt::game::set_crowd_rt(self.crowd_rt);
         sor_native::rt::pt::set_sharc(self.radiance_cache);
         sor_native::rt::pt::set_blue_noise(self.blue_noise);
+        sor_native::rt::omm::set_opacity_micromaps(self.opacity_micromaps);
         sor_native::rt::game::dynlights::set_fire_area(self.fire_area);
         sor_mod::texpack::COLOUR_SET.store(self.textures.min(2), Relaxed);
         sor_mod::texpack::LOOKS.store(self.looks(), Relaxed);

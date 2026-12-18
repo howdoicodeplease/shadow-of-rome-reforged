@@ -45,7 +45,7 @@ impl ClusterLod {
             self.indices = self.mesh.indices(&cut);
             self.cut = cut;
         }
-        scene.set_dynamic(key, &RtMesh { vertices: &self.vertices, indices: &self.indices, opaque: self.opaque });
+        scene.set_dynamic(key, &RtMesh { vertices: &self.vertices, indices: &self.indices, opaque: self.opaque, micromap: None });
         self.indices.len() / 3
     }
 

@@ -129,7 +129,7 @@ fn blas_tlas_two_instances() {
     let idx = g.create_buffer("idx", 12, BufferUsage::GEOMETRY);
     g.write_buffer(verts, 0, &triangle(0.0));
     g.write_buffer(idx, 0, &bytes_u32(&[0, 1, 2]));
-    let blas = g.create_blas(&BlasDesc { vertex_count: 3, index_count: 3, opaque: true, fast_build: false });
+    let blas = g.create_blas(&BlasDesc { vertex_count: 3, index_count: 3, opaque: true, fast_build: false, micromap: None });
     let tlas = g.create_tlas(4);
     let instances = [
         // A: left half (x < 8 fully), t = 10.
@@ -181,7 +181,7 @@ fn blas_rebuilt_with_moved_vertices() {
     let verts = g.create_buffer("verts", 36, BufferUsage::GEOMETRY);
     let idx = g.create_buffer("idx", 12, BufferUsage::GEOMETRY);
     g.write_buffer(idx, 0, &bytes_u32(&[0, 1, 2]));
-    let blas = g.create_blas(&BlasDesc { vertex_count: 3, index_count: 3, opaque: true, fast_build: true });
+    let blas = g.create_blas(&BlasDesc { vertex_count: 3, index_count: 3, opaque: true, fast_build: true, micromap: None });
     let tlas = g.create_tlas(1);
     let instances = [TlasInstance { blas, transform: translate(0.0, 0.0), custom_index: 3, mask: 0xff }];
     let build = [BlasBuild { blas, vertices: verts, first_vertex: 0, vertex_stride: 12, indices: idx, first_index: 0 }];

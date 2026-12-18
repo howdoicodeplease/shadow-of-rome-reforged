@@ -284,6 +284,7 @@ enum Garbage {
     Image(LayeredImage),
     Accel(AccelStruct),
     Scratch(Scratch),
+    Micromap(vrt::Micromap),
 }
 
 /// The open batch.
@@ -360,6 +361,10 @@ pub struct RtVk {
     tlases: Vec<Option<TlasRes>>,
     pipelines: Vec<PipeRes>,
     scratch: Option<Scratch>,
+    /// Opacity micromaps (cut-out BLASes), and their functions when the
+    /// device has them.
+    micromaps: Vec<Option<vrt::Micromap>>,
+    omm_fn: Option<ash::ext::opacity_micromap::DeviceFn>,
 
     rec: Option<Rec>,
     timeline: vk::Semaphore,
@@ -421,6 +426,8 @@ impl RtVk {
             tlases: Vec::new(),
             pipelines: Vec::new(),
             scratch: None,
+            micromaps: Vec::new(),
+            omm_fn: None,
             rec: None,
             timeline,
             next_serial: 1,
@@ -1212,7 +1219,7 @@ impl RtGpu for RtVk {
         } else {
             vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE
         };
-        let geom = vrt::Triangles {
+        let mut geom = vrt::Triangles {
             vertex_address: 0,
             vertex_stride: 12,
             max_vertex: desc.vertex_count.saturating_sub(1),
@@ -1221,6 +1228,11 @@ impl RtGpu for RtVk {
             opaque: desc.opaque,
         }
         .geometry();
+        let attach = desc.micromap.and_then(|m| self.micromaps.get(m.0 as usize).and_then(|m| m.as_ref())).map(|m| m.attach());
+        if let Some(a) = attach.as_ref() {
+            // Triangle geometry; `attach` lives through the size query.
+            geom.geometry.triangles.p_next = (a as *const vk::AccelerationStructureTrianglesOpacityMicromapEXT).cast::<c_void>();
+        }
         let sizes = rt.sizes(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL, flags, &geom, desc.index_count / 3);
         let accel = rt
             .create(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL, sizes.acceleration_structure_size, "rt blas")
@@ -1277,6 +1289,40 @@ impl RtGpu for RtVk {
         }
     }
 
+    fn micromaps(&self) -> bool {
+        self.ctx.opacity_micromap && self.rt.is_some()
+    }
+
+    fn create_micromap(&mut self, data: &g::MicromapData) -> Option<g::Micromap> {
+        if !self.micromaps() {
+            return None;
+        }
+        if self.omm_fn.is_none() {
+            self.omm_fn = self.rt().micromap_fn();
+        }
+        let fp = self.omm_fn.clone()?;
+        let cb = self.cb();
+        let input = vrt::MicromapInput { level: data.level, data: data.data, triangles: data.triangles, index: data.index };
+        let (mm, temps) = match self.rt().create_micromap(&fp, cb, &input) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("rt_vk: opacity micromap: {e}");
+                return None;
+            }
+        };
+        for t in temps {
+            self.discard(Garbage::Buffer(t));
+        }
+        self.micromaps.push(Some(mm));
+        Some(g::Micromap(self.micromaps.len() as u32 - 1))
+    }
+
+    fn destroy_micromap(&mut self, micromap: g::Micromap) {
+        if let Some(m) = self.micromaps.get_mut(micromap.0 as usize).and_then(|m| m.take()) {
+            self.discard(Garbage::Micromap(m));
+        }
+    }
+
     fn build_acceleration_structures(&mut self, blas: &[g::BlasBuild], tlas: g::Tlas, instances: &[g::TlasInstance]) {
         let align = self.rt().scratch_align;
         // Instances, by BLAS address.
@@ -1295,11 +1341,14 @@ impl RtGpu for RtVk {
         // BLAS builds with scratch ranges one after another.
         let mut scratch_total = 0u64;
         let mut pending = Vec::with_capacity(blas.len());
+        // Micromap links of cut-out BLASes (boxed: the geometries point at
+        // them until the builds are recorded).
+        let mut attaches: Vec<Box<vk::AccelerationStructureTrianglesOpacityMicromapEXT<'static>>> = Vec::new();
         for b in blas {
             let res = self.blases.get(b.blas.0 as usize).and_then(|r| r.as_ref()).expect("rt_vk: build of a destroyed BLAS");
             let vaddr = vrt::buffer_address(&self.ctx, self.buffer(b.vertices).buf.raw) + b.first_vertex as u64 * b.vertex_stride as u64;
             let iaddr = vrt::buffer_address(&self.ctx, self.buffer(b.indices).buf.raw) + b.first_index as u64 * 4;
-            let geometry = vrt::Triangles {
+            let mut geometry = vrt::Triangles {
                 vertex_address: vaddr,
                 vertex_stride: b.vertex_stride as u64,
                 max_vertex: res.desc.vertex_count.saturating_sub(1),
@@ -1308,6 +1357,13 @@ impl RtGpu for RtVk {
                 opaque: res.desc.opaque,
             }
             .geometry();
+            if let Some(m) = res.desc.micromap.and_then(|m| self.micromaps.get(m.0 as usize).and_then(|m| m.as_ref())) {
+                let a = Box::new(m.attach());
+                // Triangle geometry; the box lives until the builds below
+                // are recorded.
+                geometry.geometry.triangles.p_next = (&*a as *const vk::AccelerationStructureTrianglesOpacityMicromapEXT).cast::<c_void>();
+                attaches.push(a);
+            }
             pending.push((res.accel.raw, res.flags, geometry, res.desc.index_count / 3, scratch_total));
             scratch_total = vrt::align_up(scratch_total + res.scratch, align);
         }
@@ -1342,6 +1398,7 @@ impl RtGpu for RtVk {
             })
             .collect();
         self.rt().cmd_build(cb, &builds);
+        drop(attaches);
         self.barrier(&[]);
         let inst_addr = vrt::buffer_address(&self.ctx, inst_buf);
         let tlas_build = [vrt::Build {
