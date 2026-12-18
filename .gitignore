@@ -117,6 +117,8 @@ census-out/
 
 # NVIDIA DLSS SDK (not ours to commit; see docs/BUILDING.md)
 /dlss-sdk/
+/fsr-sdk/
+/xess-sdk/
 nvngx_dlss.dll
 nvngx_dlssd.dll
 
