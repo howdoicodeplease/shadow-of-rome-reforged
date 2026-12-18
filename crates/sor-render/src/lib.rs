@@ -40,6 +40,7 @@ mod native_post;
 mod post_color;
 mod post_edge;
 mod post_focus;
+mod post_misc;
 mod post_glow;
 mod native_scene;
 

@@ -22,7 +22,46 @@ use sor_native::items::{PostDraw, PostEffect, PostEnv, TargetKey};
 use sor_native::Item;
 use sor_sim::guest::Guest;
 
-use super::{post_color, post_edge, post_focus, post_glow, Built, Seen};
+use super::{post_color, post_edge, post_focus, post_glow, post_misc, Built, Seen};
+
+/// `classSCREFC::apply_effect`, and the game's one `classSCREFC`.
+pub const APPLY_EFFECT: u32 = 0x2e4960;
+const SCREFC: u32 = 0x0054_7280;
+/// `classSCREFC::pkt.pCur`: where the effects write into the frame's
+/// packet.
+const PKT_CUR: u32 = 0x783c;
+
+/// Before `apply_effect`: where the frame's packet stands (an effect with
+/// attr 0x1000 keeps no module and writes its draws there directly).
+pub fn packet_start(g: &mut dyn Guest) -> u64 {
+    let tag = (g.read_u32(SCREFC + PKT_TAG) & 0x0fff_ffff) as u64;
+    tag << 32 | (g.read_u32(SCREFC + PKT_CUR) & 0x0fff_ffff) as u64
+}
+
+/// True when `tag` is an A+D GIF tag a little before `start` and the
+/// qwords between set only registers that draw nothing.
+fn open_state_only(g: &mut dyn Guest, tag: u32, start: u32) -> bool {
+    if tag == 0 || tag >= start || start - tag > 0x400 {
+        return false;
+    }
+    // NREG 1, REGS 0xe (A+D).
+    if (g.read_u32(tag + 4) >> 28) != 1 || g.read_u32(tag + 8) & 0xf != 0xe {
+        return false;
+    }
+    let mut a = tag + 16;
+    while a < start {
+        if matches!(g.read_u8(a + 8), 0x00 | 0x04 | 0x05 | 0x0c | 0x0d) {
+            return false;
+        }
+        a += 16;
+    }
+    true
+}
+
+/// `classSCREFC::pkt.pTag`: the open GIF tag in the frame's packet.
+const PKT_TAG: u32 = 0x7830;
+/// `classSCREFC::pkt.pTop`: the frame packet's DMA tag (`begin_packet`).
+const PKT_TOP: u32 = 0x7834;
 
 /// `classSCREFC::mFrame`: which of the two packet buffers this frame uses.
 const SCREFC_BUFFER: u32 = 0x7848;
@@ -61,6 +100,32 @@ pub fn apply_effect(g: &mut dyn Guest, int: &[u64], _seen: &Seen) -> Option<Buil
     }
     let mut called = called;
     called.extend(module_calls(g, this, module));
+    // attr 0x1000: no module; the draws went straight into the frame's
+    // packet (from before the call to where it stands now). They start
+    // inside the A+D GIF tag that was open before the call: the claim
+    // takes that tag too when only state (no draw) lies between it and
+    // the effect's first qword (XYOFFSET from begin_packet), so the GS
+    // path leaves the whole packet (its state still reaches the GS).
+    let attr = g.read_u16(wk.wrapping_add(4));
+    let mut direct = None;
+    if module == 0 && attr & 0x1000 != 0 && this == SCREFC {
+        if let Some(&start) = int.get(2) {
+            let tag0 = (start >> 32) as u32;
+            let (start, end) = (start as u32, g.read_u32(this + PKT_CUR) & 0x0fff_ffff);
+            if start < end && end - start < 0x10_0000 {
+                // The packet's DMA tag right before that GIF tag: the GS
+                // path routes a whole DMA chunk by its tag.
+                let top = g.read_u32(this + PKT_TOP) & 0x0fff_ffff;
+                let from = if open_state_only(g, tag0, start) {
+                    if top + 16 == tag0 { top } else { tag0 }
+                } else {
+                    start
+                };
+                claims.push(from..end);
+                direct = Some((start, end));
+            }
+        }
+    }
     claims.extend(helper_claims(g, &called, module));
     claims.sort_by_key(|r| r.start);
     // The parameters a native pass draws from (see `PostDraw`).
@@ -82,6 +147,8 @@ pub fn apply_effect(g: &mut dyn Guest, int: &[u64], _seen: &Seen) -> Option<Buil
             post_edge::extra(g, this, wk, id)
         } else if post_focus::IDS & (1 << id) != 0 {
             post_focus::extra(g, this, wk, id)
+        } else if post_misc::IDS & (1 << id) != 0 {
+            post_misc::extra(g, this, wk, id, direct)
         } else {
             Vec::new()
         };

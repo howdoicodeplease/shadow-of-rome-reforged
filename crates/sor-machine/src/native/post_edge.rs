@@ -171,8 +171,11 @@ mod tests {
 /// offsets into the effect's work, 32-bit values (hex with 0x). `ID:on`
 /// switches on an effect the stage has loaded but off (`mOn`, set before
 /// each `classSCREFC::move`): star glare and after image are never on in
-/// the retail stages. Both runs of a scene get the same edit, so their RAM
-/// stays equal.
+/// the retail stages. `ID@N:..` edits only the Nth time effect ID is
+/// applied (from 1), once, so an effect can be started (`1@60:0=20,..`
+/// turns the base effect into a cross fade); offset 0 then sets the id
+/// byte alone. Both runs of a scene get the same edit, so their RAM stays
+/// equal.
 pub fn install_test_patch(m: &mut crate::Machine) -> Result<bool, String> {
     let Ok(spec) = std::env::var("SOR_TEST_SCREFC") else {
         return Ok(false);
@@ -185,23 +188,28 @@ pub fn install_test_patch(m: &mut crate::Machine) -> Result<bool, String> {
     let mut edits = Vec::new();
     for part in spec.split(';').filter(|p| !p.trim().is_empty()) {
         let (id, rest) = part.split_once(':').ok_or("SOR_TEST_SCREFC: ID:OFF=VALUE")?;
-        let id = num(id)? as u8;
+        let (id, at) = match id.split_once('@') {
+            Some((i, n)) => (num(i)? as u8, num(n)?),
+            None => (num(id)? as u8, 0),
+        };
         for kv in rest.split(',') {
             if kv.trim() == "on" {
-                edits.push((id, SWITCH_ON, 1));
+                edits.push((id, 0, SWITCH_ON, 1));
                 continue;
             }
             let (k, v) = kv.split_once('=').ok_or("SOR_TEST_SCREFC: OFF=VALUE")?;
-            edits.push((id, num(k)?, num(v)?));
+            edits.push((id, at, num(k)?, num(v)?));
         }
     }
     let set = m.hooks.get_or_insert_with(|| Box::new(crate::hooks::Hooks::new()));
-    set.add(Box::new(TestPatch { edits }));
+    set.add(Box::new(TestPatch { edits, calls: [0; 256] }));
     Ok(true)
 }
 
 struct TestPatch {
-    edits: Vec<(u8, u32, u32)>,
+    /// (id, nth call or 0 = every call, offset, value)
+    edits: Vec<(u8, u32, u32, u32)>,
+    calls: [u32; 256],
 }
 
 /// An edit that is `ID:on`, not an offset.
@@ -230,7 +238,7 @@ impl crate::hooks::CallHook for TestPatch {
             for i in 0..16 {
                 let work = this + i * EFFECT_SIZE;
                 let id = g.read_u8(work);
-                if id != 0 && self.edits.iter().any(|&(eid, off, _)| eid == id && off == SWITCH_ON) {
+                if id != 0 && self.edits.iter().any(|&(eid, _, off, _)| eid == id && off == SWITCH_ON) {
                     g.write_u8(work + EFFECT_ON, 1);
                 }
             }
@@ -242,9 +250,20 @@ impl crate::hooks::CallHook for TestPatch {
         }
         let g = cx.guest();
         let id = g.read_u8(wk);
-        for &(eid, off, v) in &self.edits {
-            if eid == id && off != SWITCH_ON {
+        self.calls[id as usize] += 1;
+        let n = self.calls[id as usize];
+        for &(eid, at, off, v) in &self.edits {
+            if eid != id || off == SWITCH_ON {
+                continue;
+            }
+            if at == 0 {
                 g.write_u32(wk + off, v);
+            } else if at == n {
+                if off == 0 {
+                    g.write_u8(wk, v as u8);
+                } else {
+                    g.write_u32(wk + off, v);
+                }
             }
         }
     }

@@ -18,6 +18,8 @@
 //! - `post_edge.rs`: edge detect 2, depth of field 3, anti-flicker 6, edge
 //!   antialias 10.
 //! - `post_focus.rs`: focus 4, star glare 8, bloom glow 15, after image 22.
+//! - `post_misc.rs`: water 18, procedural mist 19, cross fade 20,
+//!   thermography 23.
 //!
 //! Frame values are stored the way the GS path keeps them (see `gs.wgsl`):
 //! the target is `Rgba16Float` with red, green, blue as `value / 255` and
@@ -34,7 +36,7 @@ use crate::{Batch, Renderer, DEPTH_FORMAT, TARGET_FORMAT};
 
 /// Effects with a native pass, a bit per `SCREFC_ID_*`.
 pub(crate) fn native_passes() -> u32 {
-    crate::post_glow::IDS | crate::post_color::IDS | crate::post_edge::IDS | crate::post_focus::IDS
+    crate::post_glow::IDS | crate::post_color::IDS | crate::post_edge::IDS | crate::post_focus::IDS | crate::post_misc::IDS
 }
 
 #[cfg(test)]
@@ -287,10 +289,12 @@ impl Renderer {
         }
         // attr 0x800: the effect's update found nothing to draw (a light
         // off screen or hidden) and the game skips the module this frame.
-        if p.u32(4) & 0x800 != 0 {
+        // Cross fade 20 captures the frame on its first frame (attr 0x4000)
+        // while drawing nothing (0x800).
+        let id = p.id();
+        if p.u32(4) & 0x800 != 0 && !(id == 20 && p.u32(4) & 0x4000 != 0) {
             return;
         }
-        let id = p.id();
         // Context 1 at the mark: the scene's frame and depth buffer (the
         // effects draw through context 2 into the same frame).
         let c1 = ctx.env.ctx[0];
@@ -354,6 +358,8 @@ impl Renderer {
             crate::post_edge::draw(&mut pc)
         } else if crate::post_focus::IDS & (1 << id) != 0 {
             crate::post_focus::draw(&mut pc)
+        } else if crate::post_misc::IDS & (1 << id) != 0 {
+            crate::post_misc::draw(&mut pc)
         } else {
             false
         };

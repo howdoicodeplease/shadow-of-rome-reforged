@@ -150,9 +150,10 @@ static NATIVE_PASSES: AtomicU32 = AtomicU32::new(0);
 /// The effects `sor-render` has a native pass for (edge detect, depth of
 /// field, focus, fog, anti-flicker, glow, bloom glare, edge smoothing,
 /// noise, scattering, glare, lens flare, star glare, bloom glow, colour
-/// correction, heat haze, gamma, after image), for tools that run without a renderer
+/// correction, heat haze, gamma, after image, water, mist, cross fade,
+/// thermography), for tools that run without a renderer
 /// (`ps2-census`). The renderer checks it matches.
-pub const NATIVE_PASS_IDS: u32 = 1 << 2 | 1 << 3 | 1 << 4 | 1 << 5 | 1 << 6 | 1 << 7 | 1 << 8 | 1 << 9 | 1 << 10 | 1 << 11 | 1 << 12 | 1 << 13 | 1 << 14 | 1 << 15 | 1 << 16 | 1 << 17 | 1 << 21 | 1 << 22;
+pub const NATIVE_PASS_IDS: u32 = 1 << 2 | 1 << 3 | 1 << 4 | 1 << 5 | 1 << 6 | 1 << 7 | 1 << 8 | 1 << 9 | 1 << 10 | 1 << 11 | 1 << 12 | 1 << 13 | 1 << 14 | 1 << 15 | 1 << 16 | 1 << 17 | 1 << 18 | 1 << 19 | 1 << 20 | 1 << 21 | 1 << 22 | 1 << 23;
 
 /// Sets which effects have a native pass (the renderer knows).
 pub fn set_native_passes(mask: u32) {

@@ -29,6 +29,7 @@ mod model;
 pub mod post;
 mod post_color;
 mod post_edge;
+mod post_misc;
 pub use post_edge::install_test_patch as install_post_test_patch;
 mod post_focus;
 mod post_glow;
@@ -164,6 +165,7 @@ pub fn pre_peek(g: &mut dyn Guest, addr: u32) -> Option<u64> {
     match addr {
         hud::DRAW => Some(hud::packet_start(g)),
         shadow::PLANNER_DRAW | shadow::PANEL_DRAW | shadow::SHADOWMAP_DRAW => Some(shadow::packet_start(g)),
+        post::APPLY_EFFECT => Some(post::packet_start(g)),
         _ => None,
     }
 }
