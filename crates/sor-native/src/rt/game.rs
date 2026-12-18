@@ -594,6 +594,12 @@ pub struct GameRt {
     albedo: AlbedoStore,
     /// Last frame's skinned world positions per (draw key, occurrence).
     prev_skinned: HashMap<(u64, u32), Vec<[f32; 3]>>,
+    /// Detailed crowd stand-ins (F1 "Crowd in ray tracing"): bank poses by
+    /// id, this frame's people by (instance, j), and each (mesh, pose)'s
+    /// geometry in person space, made once.
+    crowd_poses: HashMap<u64, Vec<Mat4>>,
+    crowd_people: HashMap<(u32, u32), (u64, Mat4)>,
+    crowd_bank: HashMap<(u64, u64), std::sync::Arc<BankGeo>>,
     /// `SOR_RT_VIEW` for the path tracer's composite.
     pt_debug: u32,
     /// Dynamic lights (fires, moon; [`dynlights`]).
@@ -697,6 +703,37 @@ fn texture(gpu: &mut dyn RtGpu, label: &str, size: [u32; 2], format: Format, tar
 
 fn buffer(gpu: &mut dyn RtGpu, label: &str, size: u64, usage: BufferUsage) -> Buffer {
     gpu.create_buffer(label, size.max(16), usage)
+}
+
+/// One crowd mesh in one bank pose, person space (shared by everyone in
+/// that pose: one BLAS, one set of prepass vertices per frame).
+struct BankGeo {
+    rv: Vec<RtVertex>,
+    pv: Vec<PreVertex>,
+    indices: Vec<u32>,
+}
+
+/// F1 > Display > "Crowd in ray tracing": the detailed crowd's people in
+/// the rays as their exact pose, rebuilt every frame (full), as shared
+/// canned poses placed by a transform (instanced), or not at all (off;
+/// the picture's crowd is unchanged, only its shadows and bounce light
+/// go). `SOR_CROWD_RT` = full|instanced|off overrides.
+pub const CROWD_RT_FULL: u8 = 0;
+pub const CROWD_RT_INSTANCED: u8 = 1;
+pub const CROWD_RT_OFF: u8 = 2;
+static CROWD_RT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(CROWD_RT_INSTANCED);
+
+pub fn set_crowd_rt(mode: u8) {
+    CROWD_RT.store(mode.min(CROWD_RT_OFF), std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn crowd_rt() -> u8 {
+    match std::env::var("SOR_CROWD_RT").as_deref() {
+        Ok("full") | Ok("0") => CROWD_RT_FULL,
+        Ok("instanced") | Ok("1") => CROWD_RT_INSTANCED,
+        Ok("off") | Ok("2") => CROWD_RT_OFF,
+        _ => CROWD_RT.load(std::sync::atomic::Ordering::Relaxed),
+    }
 }
 
 fn hash64(parts: &[u64]) -> u64 {
@@ -926,6 +963,9 @@ impl GameRt {
             pt: None,
             albedo: AlbedoStore::default(),
             prev_skinned: HashMap::new(),
+            crowd_poses: HashMap::new(),
+            crowd_people: HashMap::new(),
+            crowd_bank: HashMap::new(),
             pt_debug: match std::env::var("SOR_RT_VIEW").as_deref() {
                 Ok("pt_noisy") => 1,
                 Ok("pt_albedo") => 2,
@@ -1183,6 +1223,20 @@ impl GameRt {
         }
         self.settings_changed = false;
         self.reset_history = true;
+    }
+
+    /// The detailed crowd's bank poses from a native frame (call for every
+    /// frame received: each pose is sent once).
+    pub fn note_crowd_poses(&mut self, c: &crate::crowd::RtCrowd) {
+        for (id, joints) in &c.poses {
+            self.crowd_poses.entry(*id).or_insert_with(|| joints.clone());
+        }
+    }
+
+    /// This frame's crowd people (the newest native frame's).
+    pub fn set_crowd_people(&mut self, c: &crate::crowd::RtCrowd) {
+        self.crowd_people.clear();
+        self.crowd_people.extend(c.people.iter().map(|p| ((p.instance, p.j), (p.pose, p.place))));
     }
 
     /// A model mesh the renderer received (each once).
@@ -1562,6 +1616,19 @@ impl GameRt {
         let fill = pt && game_fill_on();
         let mut lap = t0;
         cpu_part(0, &mut lap);
+        // Crowd people traced as shared bank poses (not skinned here).
+        let crowd_mode = crowd_rt();
+        let people = std::mem::take(&mut self.crowd_people);
+        let poses = std::mem::take(&mut self.crowd_poses);
+        let crowd_hint = |d: &ModelDraw| -> Option<(u64, Mat4)> {
+            if crowd_mode == CROWD_RT_FULL {
+                return None;
+            }
+            let &(pose, place) = people.get(&(d.part.instance, d.part.part >> 8))?;
+            poses.get(&pose).filter(|j| j.len() == d.joints.len())?;
+            Some((pose, place))
+        };
+        let mut bank_slots: HashMap<(u64, u64), (u32, u32)> = HashMap::new();
         let mut skinned = {
             let jobs: Vec<(&ModelDraw, &ModelGeo)> = items
                 .iter()
@@ -1574,6 +1641,9 @@ impl GameRt {
                 .filter_map(|d| self.models.get(&d.mesh).filter(|g| !g.tris.is_empty()).map(|g| (d, g)))
                 .collect();
             let work = |(d, g): &(&ModelDraw, &ModelGeo)| {
+                if crowd_hint(d).is_some() {
+                    return (Vec::new(), Vec::new(), Vec::new());
+                }
                 let (rv, pv) = skin_model(d, g);
                 (rv, pv, if fill { game_light(d, g) } else { Vec::new() })
             };
@@ -1617,6 +1687,98 @@ impl GameRt {
                             continue;
                         }
                         let (rv, pv, lit) = skinned.next().expect("skinned above, same order");
+                        if let Some((pose, place)) = crowd_hint(d) {
+                            if !opaque_blend {
+                                continue;
+                            }
+                            let bk = (mesh_word(d.mesh), pose);
+                            if !self.crowd_bank.contains_key(&bk) {
+                                let mut bd = d.clone();
+                                bd.joints = poses[&pose].clone();
+                                let (brv, bpv) = skin_model(&bd, geo);
+                                let indices = geo.tris.iter().flatten().copied().collect();
+                                self.crowd_bank.insert(bk, std::sync::Arc::new(BankGeo { rv: brv, pv: bpv, indices }));
+                            }
+                            let bank = self.crowd_bank[&bk].clone();
+                            let ntris = geo.tris.len() as u64;
+                            // The game's light on the first person in this
+                            // pose (all face the arena under the same lights).
+                            let lit = if fill && !bank_slots.contains_key(&bk) {
+                                let mut ld = d.clone();
+                                ld.joints = poses[&pose].iter().map(|j| crate::crowd::mul(&place, j)).collect();
+                                game_light(&ld, geo)
+                            } else {
+                                Vec::new()
+                            };
+                            let tex = match d.material.texture {
+                                Some(TexRef::Native(id)) => Some(id),
+                                _ => None,
+                            };
+                            let is_shiny = shiny.contains(&d.mesh);
+                            let (pid, rough, metal) = self.material(tex, false, is_shiny);
+                            let cutout_free = match d.material.alpha_ref {
+                                None => true,
+                                Some(r) => !d.material.tcc || tex.and_then(|id| self.textures.get(&id)).is_some_and(|t| t.min_alpha >= r),
+                            };
+                            let transform: [f32; 12] = std::array::from_fn(|i| place[i % 4][i / 4]);
+                            if crowd_mode == CROWD_RT_INSTANCED {
+                                let key = hash64(&[bk.0, bk.1, 0xba4c]);
+                                self.scene.add_static(
+                                    key,
+                                    &RtMesh {
+                                        vertices: &bank.rv,
+                                        indices: &bank.indices,
+                                        opaque: self.tuning.force_opaque || cutout_free,
+                                    },
+                                );
+                                self.scene.add_instance(RtInstance {
+                                    transform,
+                                    mask: model_mask,
+                                    ..RtInstance::new(key, pid)
+                                });
+                            }
+                            if d.program != ModelProgram::Unlit {
+                                // Prepass: the pose's vertices once per frame,
+                                // each person a draw with its own place.
+                                let (first, count) = match bank_slots.get(&bk) {
+                                    Some(&s) => s,
+                                    None => {
+                                        let base = if pt { pt_model_verts.len() } else { model_verts.len() } as u32;
+                                        if pt {
+                                            pt_model_verts.extend(bank.pv.iter().enumerate().map(|(i, v)| PtVertex {
+                                                pos: v.pos,
+                                                normal: v.normal,
+                                                uv: v.uv,
+                                                prev: v.pos,
+                                                color: lit.get(i).copied().unwrap_or([255; 4]),
+                                            }));
+                                        } else {
+                                            model_verts.extend_from_slice(&bank.pv);
+                                        }
+                                        let first = model_idx.len() as u32;
+                                        model_idx.extend(bank.indices.iter().map(|i| i + base));
+                                        let s = (first, bank.indices.len() as u32);
+                                        bank_slots.insert(bk, s);
+                                        s
+                                    }
+                                };
+                                model_calls.push((draws.len() as u32, first, count));
+                                let mut pad = [0.0; 40];
+                                if pt {
+                                    pad = self.pt_pad(tex, false);
+                                    pad[1] = if game_fill_on() { 0.5 } else { 0.0 };
+                                }
+                                draws.push(PreDraw {
+                                    model: place,
+                                    params: [rough, metal, KIND_MODEL, is_shiny as u32 as f32],
+                                    maps: self.maps.params(tex),
+                                    _pad: pad,
+                                });
+                            }
+                            st.model_draws += 1;
+                            st.triangles += ntris;
+                            continue;
+                        }
                         if std::env::var_os("SOR_RT_DEBUG").is_some() && st.model_draws == 0 {
                             let mut lo = [f32::MAX; 3];
                             let mut hi = [f32::MIN; 3];
@@ -1825,6 +1987,8 @@ impl GameRt {
         if pt {
             self.prev_skinned = skinned_now;
         }
+        self.crowd_people = people;
+        self.crowd_poses = poses;
         if draws.is_empty() {
             return None;
         }

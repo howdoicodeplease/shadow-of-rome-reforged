@@ -500,6 +500,14 @@ impl Renderer {
         if let Some(l) = dyn_lights {
             rt.set_scene_lights(&l, dyn_time());
         }
+        // The detailed crowd's ray-tracing stand-ins (bank poses come once,
+        // in whichever frame first used them).
+        for f in self.native.values() {
+            rt.note_crowd_poses(&f.crowd_rt);
+        }
+        if let Some(f) = self.native.values().next_back() {
+            rt.set_crowd_people(&f.crowd_rt);
+        }
         for (k, z, c) in frame.items {
             if (k, z) != (key, zkey) {
                 continue;

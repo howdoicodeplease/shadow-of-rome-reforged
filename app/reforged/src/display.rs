@@ -449,6 +449,11 @@ pub struct Display {
     /// 64-triangle clusters and the GPU skips the ones off screen
     /// (`sor_native::items::MESHLETS`; Vulkan only, same picture).
     pub meshlets: bool,
+    /// Crowd in ray tracing (`crowd_ray_tracing = full|instanced|off`):
+    /// the detailed crowd's people in the rays as their exact pose rebuilt
+    /// every frame, as shared canned poses (much cheaper), or left out
+    /// (`sor_native::rt::game::CROWD_RT_*`). The picture's crowd is the same.
+    pub crowd_rt: u8,
     /// Upscaled textures (`textures`): 0 the game's own, 1 enhanced
     /// (mods/enhanced-textures), 2 remastered (mods/remastered-textures;
     /// textures it lacks fall back to enhanced). `sor_mod::texpack::COLOUR_SET`.
@@ -786,6 +791,7 @@ impl Display {
             shadows: 2,
             shadow_merge: true,
             meshlets: true,
+            crowd_rt: sor_native::rt::game::CROWD_RT_INSTANCED,
 
             textures: 2,
 
@@ -962,6 +968,10 @@ impl Display {
                     "on" | "yes" | "true" | "1" => self.meshlets = true,
                     "off" | "no" | "false" | "0" => self.meshlets = false,
                     v => eprintln!("display.ini: meshlets {v} is not on or off"),
+                },
+                "crowd_ray_tracing" => match CROWD_RT_NAMES.iter().position(|n| n.eq_ignore_ascii_case(v.trim())) {
+                    Some(i) => self.crowd_rt = i as u8,
+                    None => eprintln!("display.ini: crowd_ray_tracing {} is not full, instanced or off", v.trim()),
                 },
                 "shadow_overlap" => match v.trim().to_ascii_lowercase().as_str() {
                     "merge" | "on" => self.shadow_merge = true,
@@ -1478,6 +1488,9 @@ impl Display {
              # meshlets: on (level pieces split into small clusters; the GPU skips those off\n\
              # screen, Vulkan only, same picture) or off (each piece drawn whole)\n\
              meshlets = {}\n\
+             # crowd in ray tracing: full (each spectator's exact pose, rebuilt every frame: slow),\n\
+             # instanced (shared canned poses, much faster) or off (the crowd casts no traced shadows)\n\
+             crowd_ray_tracing = {}\n\
              # blood pools on the ground before the oldest fades: 64 = original, up to 512\n\
              blood_pools = {}\n\
              # textures: original (the game's own), enhanced (mods\\enhanced-textures) or remastered\n\
@@ -1612,6 +1625,7 @@ impl Display {
             SHADOW_LEVELS[self.shadows.min(2) as usize],
             if self.shadow_merge { "merge" } else { "original" },
             if self.meshlets { "on" } else { "off" },
+            CROWD_RT_NAMES[self.crowd_rt.min(2) as usize],
             self.blood_pools,
             sor_mod::texpack::SET_NAMES[self.textures.min(2) as usize],
             sor_render::SKY_MODES[self.sky.min(2) as usize],
@@ -1994,6 +2008,7 @@ ambient_occlusion = ray-traced
             shadows: 0,
             shadow_merge: false,
             meshlets: true,
+            crowd_rt: sor_native::rt::game::CROWD_RT_FULL,
 
             textures: 2,
 
@@ -2094,6 +2109,9 @@ pub fn draw_distance_name(pct: u32) -> String {
     }
 }
 
+/// `crowd_ray_tracing` values, by `Display::crowd_rt`.
+pub const CROWD_RT_NAMES: [&str; 3] = ["full", "instanced", "off"];
+
 impl Display {
     /// Hands draw distance and shadow quality to the game and renderer.
     pub fn apply_world(&self) {
@@ -2102,6 +2120,7 @@ impl Display {
         sor_native::items::SHADOW_QUALITY.store(self.shadows.min(2), Relaxed);
         sor_native::items::SHADOW_MERGE.store(self.shadow_merge, Relaxed);
         sor_native::items::MESHLETS.store(self.meshlets, Relaxed);
+        sor_native::rt::game::set_crowd_rt(self.crowd_rt);
         sor_mod::texpack::COLOUR_SET.store(self.textures.min(2), Relaxed);
         sor_mod::texpack::LOOKS.store(self.looks(), Relaxed);
     }

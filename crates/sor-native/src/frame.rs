@@ -63,6 +63,10 @@ pub struct NativeFrame {
     /// that is off.
     #[serde(default)]
     pub blood: Vec<(u32, f32)>,
+    /// The detailed crowd's ray-tracing stand-ins (shared canned poses);
+    /// empty when the crowd is off.
+    #[serde(default)]
+    pub crowd_rt: crate::crowd::RtCrowd,
 }
 
 /// One view of the scene. The game's camera stays the logic camera; a view

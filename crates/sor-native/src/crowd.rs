@@ -175,6 +175,55 @@ pub struct Mood {
 /// The joint matrices of `p` posed for `mood`, placed by `place` (world
 /// from model space): what a model draw's `joints` hold (bind space to
 /// world).
+/// Ray-tracing stand-ins for the spectators (F1 > Display > "Crowd in ray
+/// tracing"): each person in the rays takes the nearest of a small bank of
+/// canned poses, built once and shared by everyone in that pose, placed by
+/// one transform (an instance), instead of being skinned and rebuilt every
+/// frame. The picture's spectators keep their own exact pose.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RtCrowd {
+    /// Bank poses (person space, `pose` with an identity place): id and
+    /// joint matrices. Each is sent when first used and now and then again
+    /// (for replays); the renderer keeps them.
+    pub poses: Vec<(u64, Vec<Mat4>)>,
+    /// This frame's spectators.
+    pub people: Vec<RtPerson>,
+}
+
+/// One spectator in [`RtCrowd`]: its draws are the model draws whose
+/// `PartKey` has `instance` and `part >> 8 == j`.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RtPerson {
+    pub instance: u32,
+    pub j: u32,
+    /// Bank pose id (see [`RtCrowd::poses`]).
+    pub pose: u64,
+    /// Person space to world: the draw's joints are `place` times the
+    /// person-space ones.
+    pub place: Mat4,
+}
+
+/// Cheering phases in the pose bank (per style, plus one calm pose).
+pub const BANK_PHASES: u32 = 8;
+
+/// The bank pose nearest to `mood`: its index (0 calm, 1..=BANK_PHASES
+/// cheering, +BANK_PHASES+1 for pumpers) and the mood that makes it.
+pub fn bank_pose(mood: Mood) -> (u32, Mood) {
+    let clapper = mood.style < 0.35;
+    let style = if clapper { 0.17 } else { 0.67 };
+    let base = if clapper { 0 } else { BANK_PHASES + 1 };
+    if mood.cheer < 0.5 {
+        return (base, Mood { t: 0.0, cheer: 0.0, style });
+    }
+    // The main beat: claps repeat every 1/tempo s, fist pumps every 2/tempo.
+    let beats = if clapper { 1.0 } else { 2.0 };
+    let tempo = 1.6 + mood.style * 1.4;
+    let phase = (mood.t * tempo / beats).rem_euclid(1.0);
+    let k = ((phase * BANK_PHASES as f32).round() as u32) % BANK_PHASES;
+    let tempo_b = 1.6 + style * 1.4;
+    (base + 1 + k, Mood { t: k as f32 / BANK_PHASES as f32 * beats / tempo_b, cheer: 1.0, style })
+}
+
 pub fn pose(p: &Person, rig: &Rig, mood: Mood, place: &Mat4) -> Vec<Mat4> {
     use std::f32::consts::PI;
     let n = p.bind.len();
@@ -476,6 +525,29 @@ mod tests {
             [76.0, 35.0, -3.0],
         ];
         Person { name: "g01_01".into(), parents, bind, meshes: Vec::new(), min_y: -110.0, max_y: 70.0, lod: None, low: false }
+    }
+
+    #[test]
+    fn bank_pose_is_placed_by_one_transform() {
+        let p = person();
+        let r = Rig::find(&p);
+        let place = mul(&translate([300.0, 20.0, -50.0]), &mul(&rot(1, 0.8), &scale(1.3)));
+        for (t, cheer, style) in [(0.0, 0.0, 0.1), (1.3, 1.0, 0.2), (2.7, 1.0, 0.8), (5.1, 0.7, 0.5)] {
+            let (idx, m) = bank_pose(Mood { t, cheer, style });
+            assert!(idx < 2 * (BANK_PHASES + 1));
+            let local = pose(&p, &r, m, &ident());
+            let placed = pose(&p, &r, m, &place);
+            for (a, b) in local.iter().zip(&placed) {
+                let a = mul(&place, a);
+                for c in 0..4 {
+                    for k in 0..4 {
+                        assert!((a[c][k] - b[c][k]).abs() < 1e-3, "{a:?} vs {b:?}");
+                    }
+                }
+            }
+        }
+        // Same beat, same bank pose; calm people share one.
+        assert_eq!(bank_pose(Mood { t: 0.1, cheer: 0.0, style: 0.9 }).0, bank_pose(Mood { t: 7.0, cheer: 0.2, style: 0.5 }).0);
     }
 
     #[test]

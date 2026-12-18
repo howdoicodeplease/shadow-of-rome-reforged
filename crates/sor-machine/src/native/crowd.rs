@@ -173,6 +173,8 @@ pub struct CrowdPass {
     /// Seconds spent (trace), and of them posing and making draws.
     cost: f64,
     pose_cost: f64,
+    /// Ray-tracing bank poses sent since the last resend.
+    bank_sent: HashSet<u64>,
 }
 
 impl Default for CrowdPass {
@@ -190,6 +192,7 @@ impl Default for CrowdPass {
             trace: std::env::var_os("SOR_CROWD_TRACE").is_some(),
             cost: 0.0,
             pose_cost: 0.0,
+            bank_sent: HashSet::new(),
         }
     }
 }
@@ -434,6 +437,7 @@ impl CrowdPass {
         // Meshes and textures: once, then again now and then.
         if self.sent.is_none_or(|f| f + tune::RESEND <= now) {
             self.sent = Some(now);
+            self.bank_sent.clear();
             for (p, _, keys) in &ready.people {
                 for ((m, _), k) in p.meshes.iter().zip(keys) {
                     frame.uploads.push((*k, m.clone()));
@@ -633,6 +637,17 @@ impl CrowdPass {
                 })
             }
         };
+        // Ray-tracing stand-ins: each person's nearest bank pose (shared
+        // geometry in the rays; see `sor_native::crowd::RtCrowd`).
+        for job in &jobs {
+            let (idx, bank_mood) = cr::bank_pose(job.mood);
+            let id = ((job.pick as u64) << 32) | idx as u64 | 0xc20d_0000_0000_0000;
+            if self.bank_sent.insert(id) {
+                let (p, rig, _) = &ready.people[job.pick];
+                frame.crowd_rt.poses.push((id, cr::pose(p, rig, bank_mood, &cr::ident())));
+            }
+            frame.crowd_rt.people.push(cr::RtPerson { instance: job.instance, j: job.j, pose: id, place: job.place });
+        }
         let mut material = rd.material;
         if let Some(f) = fog {
             material.fog = f;

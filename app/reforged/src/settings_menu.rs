@@ -195,6 +195,8 @@ enum Item {
     Cloth,
     /// Detailed crowd on/off (`Display::crowd`).
     DetailedCrowd,
+    /// Crowd in ray tracing: full / instanced / off (`Display::crowd_rt`).
+    CrowdRt,
     /// Foliage wind and grass on/off (`Display::foliage`).
     Foliage,
     /// Draw distance / model detail (`Display::draw_distance`).
@@ -397,6 +399,10 @@ fn items(tab: usize) -> Vec<Item> {
             // Detailed crowd, after Cloth physics (own lines).
             if let Some(i) = v.iter().position(|x| matches!(x, Cloth)) {
                 v.insert(i + 1, DetailedCrowd);
+            }
+            // Crowd in ray tracing, after Detailed crowd (own lines).
+            if let Some(i) = v.iter().position(|x| matches!(x, DetailedCrowd)) {
+                v.insert(i + 1, CrowdRt);
             }
             // Foliage wind and grass, after Detailed crowd (own lines).
             if let Some(i) = v.iter().position(|x| matches!(x, DetailedCrowd)) {
@@ -1097,6 +1103,10 @@ impl SettingsMenu {
             Item::DetailedCrowd => {
                 d.crowd = !d.crowd;
                 sor_machine::native::crowd::set_enabled(d.crowd);
+            }
+            Item::CrowdRt => {
+                d.crowd_rt = cycle(d.crowd_rt.min(2) as usize, crate::display::CROWD_RT_NAMES.len()) as u8;
+                d.apply_world();
             }
             Item::Foliage => {
                 d.foliage = !d.foliage;
@@ -2774,6 +2784,7 @@ fn save(item: Item, ctx: &mut Ctx) {
         | Item::Bodies
         | Item::Cloth
         | Item::DetailedCrowd
+        | Item::CrowdRt
         | Item::Foliage
         | Item::Octavianus
         | Item::OctCutscenes
@@ -2901,6 +2912,7 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::Bodies => "Persistent bodies".into(),
         Item::Cloth => "Cloth physics".into(),
         Item::DetailedCrowd => "Detailed crowd".into(),
+        Item::CrowdRt => "Crowd in ray tracing".into(),
         Item::Foliage => "Foliage wind and grass".into(),
         Item::DrawDistance => "Draw distance".into(),
         Item::Shadows => "Shadows".into(),
@@ -3135,6 +3147,7 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         Item::BloodPools => if d.blood_pools <= 64 { "Original (64)".into() } else { format!("Keep {}", d.blood_pools) },
         Item::Cloth => if d.cloth { "On" } else { "Off" }.into(),
         Item::DetailedCrowd => if d.crowd { "On" } else { "Off" }.into(),
+        Item::CrowdRt => ["Full", "Instanced", "Off"][d.crowd_rt.min(2) as usize].into(),
         Item::Foliage => if d.foliage { "On" } else { "Off" }.into(),
         Item::Bodies => if d.bodies == 0 { "Off".into() } else { format!("Keep {}", d.bodies) },
         Item::DrawDistance => if d.draw_distance == 100 { "Original".into() } else { crate::display::draw_distance_name(d.draw_distance) },
@@ -3284,6 +3297,7 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::ShadowOverlap => "Merge stops a character's shadow from darkening ground that is already in a building's shade, so shadows don't double up. Original darkens it twice, as the PS2 did. Native renderer only; the Original effects preset sets it back.".into(),
         Item::Shadows => "Sharp draws character shadows with clean edges at your screen resolution instead of the blurry PS2 edge. Detailed also casts them from the full character models instead of the simple shadow shapes. Native renderer only; Original is the game's look, and the Original effects preset sets it back.".into(),
         Item::Foliage => "Trees, bushes and vines sway in a gusting breeze, and grass tufts grow out of the grass patches on the ground and sway with it. Only the picture changes: the game plays exactly as before. Native renderer only. Off draws the plants exactly as the game does; the Original effects preset turns it off.".into(),
+        Item::CrowdRt => "How the detailed crowd's spectators take part in ray tracing and path tracing (their shadows, bounce light and reflections). Full traces every spectator in their exact pose, rebuilt every frame: the most exact, and very heavy on the processor with a full arena. Instanced traces each spectator as the nearest of a few shared canned poses, placed like a copy: far faster, and only their shadows can be a beat behind their movement. Off leaves the crowd out of the rays. The crowd you see on screen is the same in all three.".into(),
         Item::DetailedCrowd => "The arena stands fill with animated 3D spectators (the game's own townsfolk) in place of the flat crowd pictures on screen: they sway, look around and cheer, pump their fists or clap as the crowd meter fills. Only the picture changes: the game plays exactly as before. Native renderer only; heavier on the graphics card (about a million extra triangles in a full arena). Off draws the crowd exactly as the game does; the Original effects preset turns it off.".into(),
         Item::Cloth => "Kilts, tunic hems, skirts and robes swing and sway with the character's movement and a light breeze instead of moving stiffly with the hips. Only the picture changes: the game's animation, hits and saves are exactly as before. Native renderer only. Off draws them exactly as the game does; the Original effects preset turns it off.".into(),
         Item::Bodies => "Defeated enemies stay on the ground instead of fading away, up to this many (oldest go first; cleared when you leave the area). Only the picture changes: the game still removes them, so spawns, AI and saves are exactly as before. Native renderer only; held weapons stay with the body, blood and dropped weapons are not kept yet.".into(),
