@@ -60,6 +60,7 @@ mod save_browser;
 mod saves;
 mod settings_menu;
 mod snapshots;
+mod starting;
 mod startup;
 mod title_screen;
 mod ui;

@@ -119,6 +119,8 @@ struct Gpu {
     /// The PC difficulty list over the game's difficulty select.
     /// Load Game's save list.
     browser_ui: crate::ui::UiPass,
+    /// The "Starting new game" card (`starting`).
+    start_ui: crate::ui::UiPass,
     diff_ui: crate::ui::UiPass,
     /// The lock-on marker, and where and how big it was last drawn.
     marker_ui: crate::ui::UiPass,
@@ -253,6 +255,9 @@ struct Game {
     /// Load Game's save list (see `save_browser`).
     browser: crate::save_browser::SaveBrowser,
     browser_shown: bool,
+    /// Leaving the title: a card until the game is in (`starting`).
+    start_card: crate::starting::StartCard,
+    start_shown: bool,
     /// Octavianus missions skip (`sor_machine::octavian`) and its recap
     /// card; the game waits while the card is up.
     octavian: Option<sor_machine::octavian::Handle>,
@@ -526,6 +531,8 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         title_shown: (false, false),
         browser,
         browser_shown: false,
+        start_card: crate::starting::StartCard::new(),
+        start_shown: false,
         octavian,
         recap: crate::octavian_recap::Recap::new(),
         recap_pad_held: true,
@@ -681,6 +688,7 @@ impl Game {
         let ui = crate::ui::UiPass::new(&device, config.format);
         let diff_ui = crate::ui::UiPass::new(&device, config.format);
         let browser_ui = crate::ui::UiPass::new(&device, config.format);
+        let start_ui = crate::ui::UiPass::new(&device, config.format);
         let marker_ui = crate::ui::UiPass::new(&device, config.format);
         let coop_ui = crate::ui::UiPass::new(&device, config.format);
         let tag_ui: Vec<crate::ui::UiPass> = (0..4).map(|_| crate::ui::UiPass::new(&device, config.format)).collect();
@@ -792,6 +800,7 @@ impl Game {
             ui,
             diff_ui,
             browser_ui,
+            start_ui,
             marker_ui,
             marker_at: None,
             tag_ui,
@@ -1146,7 +1155,7 @@ impl Game {
             }
             // Load Game's save list: while it is up the title waits and
             // gets no buttons.
-            self.menus.browser_overlay = self.browser.active;
+            self.menus.browser_overlay = self.browser.active || self.start_card.active();
             if self.browser.active && self.controls.captured {
                 // The list is used with a free pointer.
                 release_capture = true;
@@ -1159,6 +1168,12 @@ impl Game {
             // F1 > Saves "Loading and saving messages".
             m.pc_save.show_card_messages = self.display.saves.card_messages;
             if self.browser.before_frame(m, &pad, self.menus.pos, moved, clicked) {
+                pad.buttons = 0;
+                pad.sticks = [0x80; 4];
+            }
+            // Leaving the title (New Game, Continue, a picked save): a
+            // card says so and the game gets no buttons until it is in.
+            if self.start_card.before_frame(m, self.display.title_modern) {
                 pad.buttons = 0;
                 pad.sticks = [0x80; 4];
             }
@@ -2109,6 +2124,10 @@ impl Game {
             gpu.browser_ui.upload(&gpu.rt.device, &gpu.rt.queue, &canvas, x, y);
         }
         self.browser_shown = self.browser.active;
+        if let Some((canvas, x, y)) = self.start_card.paint(w, h) {
+            gpu.start_ui.upload(&gpu.rt.device, &gpu.rt.queue, &canvas, x, y);
+        }
+        self.start_shown = self.start_card.active();
         let want = if self.settings.open || self.resume_hold > 0 {
             UiShown::Panel(w, h)
         } else if self.recap.active() {
@@ -2468,6 +2487,7 @@ impl Game {
             || !matches!(self.ui_shown, UiShown::Nothing)
             || self.diff_shown
             || self.browser_shown
+            || self.start_shown
             || self.title_shown.0
             || self.coop_menu_shown
             || self.modern.photo.is_some();
@@ -2496,6 +2516,7 @@ impl Game {
         let title_alpha = self.title.as_ref().map_or(1.0, |t| t.alpha());
         let title_pulse = self.title.as_ref().map_or(1.0, |t| t.pulse);
         let browser_shown = self.browser_shown;
+        let start_shown = self.start_shown;
         let dbg = &self.debug;
         self.timing.time(Part::Show, || {
             let mut enc = gpu.rt.device
@@ -2583,6 +2604,12 @@ impl Game {
             if coop_menu_shown {
                 let size = (gpu.config.width, gpu.config.height);
                 gpu.coop_menu_ui.draw(&gpu.rt.queue, &mut enc, &view, size, 0.0);
+            }
+            if start_shown {
+                // Over everything the game and the menus drew: the window
+                // goes dark around the card.
+                let size = (gpu.config.width, gpu.config.height);
+                gpu.start_ui.draw(&gpu.rt.queue, &mut enc, &view, size, 1.0);
             }
             match ui_shown {
                 UiShown::Panel(..) => {
@@ -2840,6 +2867,10 @@ impl ApplicationHandler for Game {
                 }
                 // Load Game's list: a left click goes to it, a right click
                 // goes back; the mouse is never captured under it.
+                if self.start_card.active() {
+                    // Starting: clicks wait until the game is in.
+                    return;
+                }
                 if self.browser.active {
                     if pressed && button == MouseButton::Left {
                         self.menus.click();

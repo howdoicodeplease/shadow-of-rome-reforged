@@ -149,6 +149,10 @@ pub struct PcSave {
     /// Frames the title has drawn (`classTITLE_TASK::title_trans` calls,
     /// wrapping): the host's Load Game shows "Loading" until these stop.
     pub title_frames: u64,
+    /// The title task's step (`mRno1`) in its last frame: 6 starts a new
+    /// game, 4 continues from a loaded save (both leave the title). 0 once
+    /// a title starts.
+    pub title_step: u8,
     /// The load of a pick hit an error the game shows (a damaged save):
     /// the host steps aside for the game's message.
     pub load_error: bool,
@@ -510,11 +514,14 @@ pub(crate) fn hook(cx: &mut crate::Ctx, addr: u32, int: &[u64], float: &[Ps2F32]
         }
         TITLE_TASK_INIT => {
             cx.m().pc_save.file = None;
+            cx.m().pc_save.title_step = 0;
             None
         }
         crate::title_screen::TITLE_TRANS => {
+            let step = cx.read_u8(this + 1);
             let ps = &mut cx.m().pc_save;
             ps.title_frames = ps.title_frames.wrapping_add(1);
+            ps.title_step = step;
             None
         }
         TITLE_TO_CONTINUE => {
