@@ -373,6 +373,21 @@ fn run_inner(scene: &Scene, d: Box<dyn Disc + Send>, disc: &DiscArgs, out: &Path
         }
     }
     let mut r = Renderer::new(settings).map_err(|e| e.to_string())?;
+    // The game's footsteps (read-only hook), as the game hands them over.
+    let steps = sor_render::GroundSteps::default();
+    if let Some(m) = boot.machine() {
+        let q = steps.clone();
+        sor_machine::footsteps::install(
+            m,
+            Box::new(move |s| {
+                let mut v = q.lock().unwrap_or_else(|e| e.into_inner());
+                if v.len() < 128 {
+                    v.push(sor_render::GroundStep { pos: s.pos, ground: s.ground, kind: s.kind });
+                }
+            }),
+        );
+    }
+    r.set_ground_steps(steps);
     // Path tracing as the game's F1 setting gives it: SOR_RT_PT=1 turns it
     // on, and DLSS Ray Reconstruction denoises it unless SOR_RT_RR=0 (needs
     // a `--features dlss` build; otherwise the path tracer's own denoiser).
@@ -383,6 +398,9 @@ fn run_inner(scene: &Scene, d: Box<dyn Disc + Send>, disc: &DiscArgs, out: &Path
     if let Some(md) = &mods {
         r.set_texture_replacer(md.texture_replacer());
     }
+    // Detailed models (the mods' hd-meshes) as F1 > Display > Detailed
+    // models gives them: off unless SOR_HD_MODELS=1 (read by set_hd_models).
+    r.set_hd_models(false);
     if scene.display.is_some() {
         r.set_output(scene.display);
     }

@@ -6,8 +6,13 @@
 //!   the sand, and a body that hits the ground leaves its outline. Marks
 //!   are drawn only on texels that look like sand (warm, unsaturated) and
 //!   face up, and fade after a while.
-//! - **Dust** kicked up by running steps, landings and falls: soft puffs in
-//!   the colour of the ground under them, lit by the sun.
+//! - **Dust** kicked up by steps, landings and falls on loose ground: small
+//!   soft puffs in the colour of the ground under them, lit by the sun.
+//!   Where a step lands and what the ground is comes from the game itself
+//!   (its own step dust call, `sor_machine::footsteps`, handed in through
+//!   [`GroundSteps`]): sand, dirt and gravel raise dust, stone, wood,
+//!   grass and water do not. Footprints follow the same ground (sand and
+//!   dirt only) once the game has reported steps.
 //! - **Wet surfaces**: damp, darker ground with glossy screen-space
 //!   reflections, puddles that mirror the scene and the sky, and rain
 //!   ripples ([`WET_LEVELS`]). [`wetness_at`] gives the same puddles to ray
@@ -26,7 +31,7 @@
 //! prints and puffs around the first character).
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use sor_native::items::{Camera, MeshKey, ModelDraw, ModelLights, ModelMesh, ModelProgram, ModelSet};
 use sor_native_rhi::fs::FsShader;
@@ -36,6 +41,56 @@ use crate::Renderer;
 
 /// Wet surface levels, in `Settings`/ini order.
 pub const WET_LEVELS: [&str; 4] = ["off", "damp", "puddles", "rain"];
+
+/// A foot landing as the game reports it (see `sor_machine::footsteps`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GroundStep {
+    /// World position (the game's units).
+    pub pos: [f32; 3],
+    /// The game's ground sound attribute id: 0 stone, 1 sand, 2 dirt,
+    /// 13 gravel, 5/6 water, 255 none (others: grass, wood, ...).
+    pub ground: u8,
+    /// The game's foot effect type: 0 walk, 1-3 faster / heavier.
+    pub kind: u8,
+}
+
+/// Steps the host pushes (from the game thread) and the renderer takes
+/// each frame. [`Renderer::set_ground_steps`].
+pub type GroundSteps = Arc<Mutex<Vec<GroundStep>>>;
+
+/// How much dust ground `id` raises (0 none): sand most, dirt a bit
+/// less, gravel little.
+pub fn dust_of(id: u8) -> f32 {
+    match id {
+        1 => 1.0,
+        2 => 0.8,
+        13 => 0.45,
+        _ => 0.0,
+    }
+}
+
+/// Ground `id` takes footprints (sand, dirt).
+pub fn prints_in(id: u8) -> bool {
+    matches!(id, 1 | 2)
+}
+
+/// Known steps are used for the ground under a point within this
+/// distance (world units, along the ground) and this long (seconds).
+const STEP_NEAR: f32 = 450.0;
+const STEP_KEEP: f32 = 20.0;
+/// Farther than that, the latest step this long ago stands for the area.
+const STEP_AREA: f32 = 60.0;
+
+/// The ground under `p` from recent steps `(time, pos, id)`: the nearest
+/// one close by, else the latest one in the area; `None` when none.
+fn ground_of(steps: &[(f32, [f32; 3], u8)], now: f32, p: &[f32; 3]) -> Option<u8> {
+    steps
+        .iter()
+        .filter(|s| now - s.0 < STEP_KEEP && dist2h(&s.1, p) < STEP_NEAR * STEP_NEAR)
+        .min_by(|a, b| dist2h(&a.1, p).total_cmp(&dist2h(&b.1, p)))
+        .or_else(|| steps.iter().filter(|s| now - s.0 < STEP_AREA).max_by(|a, b| a.0.total_cmp(&b.0)))
+        .map(|s| s.2)
+}
 
 const MAX_PRINTS: usize = 96;
 const MAX_PUFFS: usize = 32;
@@ -314,6 +369,11 @@ pub(crate) struct Tracker {
     last_frame: Option<u64>,
     last_eye: Option<[f32; 3]>,
     test_done: bool,
+    /// Recent game steps: (time, position, ground id).
+    steps: Vec<(f32, [f32; 3], u8)>,
+    /// The game has reported steps (else the ground is not known and
+    /// footprints go by the picture alone).
+    steps_known: bool,
 }
 
 /// Where a skinned set's vertices are this frame (world), at most about
@@ -366,24 +426,63 @@ impl Tracker {
         self.prints.push(p);
     }
 
+    /// The ground under `p` from the game's recent steps nearby: `None`
+    /// when no step is known there.
+    fn ground_near(&self, p: &[f32; 3]) -> Option<u8> {
+        ground_of(&self.steps, self.now, p)
+    }
+
+    /// Dust strength for ground under `p`: 0 when not loose or not known.
+    fn dust_near(&self, p: &[f32; 3]) -> f32 {
+        self.ground_near(p).map_or(0.0, dust_of)
+    }
+
+    /// The game's steps since last frame: remembered (for the ground
+    /// under prints and falls) and a small puff on loose ground.
+    pub(crate) fn steps(&mut self, fx: &WorldFx, up: f32, steps: &[GroundStep]) {
+        if steps.is_empty() {
+            return;
+        }
+        self.steps_known = true;
+        let now = self.now;
+        self.steps.retain(|s| now - s.0 < STEP_AREA);
+        for (i, s) in steps.iter().enumerate() {
+            // The game sometimes reports one step twice.
+            if steps[..i].iter().any(|o| dist2h(&o.pos, &s.pos) < 25.0) {
+                continue;
+            }
+            if self.steps.len() >= 256 {
+                self.steps.remove(0);
+            }
+            self.steps.push((now, s.pos, s.ground));
+            let k = dust_of(s.ground);
+            if fx.dust && k > 0.0 {
+                let strength = if s.kind == 0 { 0.12 } else { 0.25 } * k;
+                self.puff(s.pos, up, strength, 0.5);
+            }
+        }
+    }
+
     fn puff(&mut self, pos: [f32; 3], up: f32, strength: f32, wide: f32) {
-        let n = (1.0 + strength * 3.0).round() as usize;
+        // Small: a step is a hand-sized puff, a falling body about a
+        // stride across.
+        let n = (1.0 + strength * 2.0).round() as usize;
         for _ in 0..n {
             let a = self.rand() * std::f32::consts::TAU;
-            let sp = (20.0 + 60.0 * self.rand()) * wide;
+            let sp = (10.0 + 25.0 * self.rand()) * wide;
             let seed = self.rand();
-            let r0 = (8.0 + 10.0 * strength) * (0.7 + 0.6 * self.rand());
-            let life = 0.9 + 0.9 * strength + 0.4 * self.rand();
+            let r0 = (4.0 + 6.0 * strength) * (0.7 + 0.6 * self.rand());
+            let life = 0.6 + 0.6 * strength + 0.3 * self.rand();
             if self.puffs.len() >= MAX_PUFFS * 2 {
                 self.puffs.remove(0);
             }
             let now = self.now;
             self.puffs.push(Puff {
-                pos: [pos[0] + a.cos() * 6.0 * wide, pos[1] + up * r0 * 0.5, pos[2] + a.sin() * 6.0 * wide],
-                vel: [a.cos() * sp, up * (25.0 + 30.0 * strength), a.sin() * sp],
+                pos: [pos[0] + a.cos() * 3.0 * wide, pos[1] + up * r0 * 0.5, pos[2] + a.sin() * 3.0 * wide],
+                vel: [a.cos() * sp, up * (12.0 + 18.0 * strength), a.sin() * sp],
                 r0,
-                r1: r0 * (2.4 + wide),
-                density: (0.35 + 0.5 * strength).min(1.0),
+                r1: r0 * (1.6 + 0.5 * wide),
+                density: (0.3 + 0.4 * strength).min(1.0),
                 born: now,
                 life,
                 seed,
@@ -431,6 +530,10 @@ impl Tracker {
         let h = |p: &[f32; 3]| p[1] * up;
         let mut new_prints = Vec::new();
         let mut new_puffs: Vec<([f32; 3], f32, f32)> = Vec::new();
+        // The ground the game reported recently (the loop below borrows
+        // the tracks mutably).
+        let self_steps_known = self.steps_known;
+        let self_steps = self.steps.clone();
         for (inst, joints) in &notes {
             let t = self.tracks.entry(*inst).or_default();
             t.seen = now;
@@ -497,7 +600,9 @@ impl Tracker {
                 let planted = on_ground && speed < 45.0;
                 if planted && prev.is_some() {
                     let far = f.last_print.is_none_or(|q| dist2h(&q, c) > 16.0 * 16.0);
-                    if far && fx.footprints {
+                    // Once the game reports steps: only in sand and dirt.
+                    let soft = !self_steps_known || ground_of(&self_steps, now, c).is_some_and(prints_in);
+                    if far && fx.footprints && soft {
                         // The way the character went: the swing, else the body.
                         let mut dir = f.dir;
                         let rl = (root_v[0] * root_v[0] + root_v[2] * root_v[2]).sqrt();
@@ -516,10 +621,6 @@ impl Tracker {
                             f.last_print = Some(*c);
                         }
                     }
-                    if !f.planted && f.swing > 450.0 && fx.dust {
-                        let s = ((f.swing - 450.0) / 900.0).clamp(0.0, 1.0);
-                        new_puffs.push(([c[0], up * ground, c[2]], 0.25 + 0.5 * s, 0.6));
-                    }
                     if !f.planted {
                         f.swing = 0.0;
                     }
@@ -533,7 +634,7 @@ impl Tracker {
             // Landing: falling fast, then stopped.
             if t.root_vy < -320.0 && root_vy > -60.0 && fx.dust && t.cooldown <= 0.0 {
                 let s = ((-t.root_vy - 320.0) / 600.0).clamp(0.0, 1.0);
-                new_puffs.push(([root[0], up * ground, root[2]], 0.6 + 0.4 * s, 1.2));
+                new_puffs.push(([root[0], up * ground, root[2]], 0.35 + 0.3 * s, 1.0));
                 t.cooldown = 0.4;
             }
             // Lying on the ground: once tall, now flat and near the ground.
@@ -545,11 +646,12 @@ impl Tracker {
                     let top = joints.iter().copied().max_by(|a, b| h(a).total_cmp(&h(b))).unwrap_or(root);
                     let rel = [top[0] - root[0], top[2] - root[2]];
                     let dir = if axis[0] * rel[0] + axis[1] * rel[1] < 0.0 { [-axis[0], -axis[1]] } else { axis };
-                    if fx.footprints {
+                    let soft = !self_steps_known || ground_of(&self_steps, now, &root).is_some_and(prints_in);
+                    if fx.footprints && soft {
                         new_prints.push(Print { pos: [root[0], up * (ground - 2.0), root[2]], dir, kind: 1, side: 1.0, size: 170.0, born: now });
                     }
                     if fx.dust {
-                        new_puffs.push(([root[0], up * ground, root[2]], 1.0, 2.2));
+                        new_puffs.push(([root[0], up * ground, root[2]], 0.7, 1.6));
                     }
                 }
                 t.cooldown = 1.5;
@@ -570,8 +672,12 @@ impl Tracker {
         for p in new_prints {
             self.print(p);
         }
+        // Landings and falls: only on loose ground the game has reported.
         for (pos, s, wide) in new_puffs {
-            self.puff(pos, up, s, wide);
+            let k = self.dust_near(&pos);
+            if k > 0.0 {
+                self.puff(pos, up, s * k, wide);
+            }
         }
         if std::env::var("SOR_GROUND_TEST").is_ok_and(|v| v == "1") && !self.test_done {
             if let Some((_, j)) = notes.iter().max_by_key(|n| n.1.len()) {
@@ -701,6 +807,8 @@ pub(crate) struct Scratch {
 pub(crate) struct Ground {
     pub fx: WorldFx,
     pub tracker: Tracker,
+    /// The game's footsteps, pushed by the host ([`Renderer::set_ground_steps`]).
+    steps_in: Option<GroundSteps>,
     /// CPU copies of model meshes (for where feet are), with the frame
     /// each was last used in.
     pub meshes: HashMap<MeshKey, (Arc<ModelMesh>, u64)>,
@@ -732,6 +840,13 @@ impl Renderer {
         if !fx.footprints && !fx.dust {
             self.ground.tracker = Tracker::default();
         }
+    }
+
+    /// Where the host pushes the game's footsteps (from
+    /// `sor_machine::footsteps`): dust and prints then follow the game's
+    /// own ground (sand, dirt, gravel). Without it, no step dust.
+    pub fn set_ground_steps(&mut self, q: GroundSteps) {
+        self.ground.steps_in = Some(q);
     }
 
     /// The world effects as set (not environment overrides).
@@ -872,6 +987,17 @@ impl Renderer {
         let frame = self.frame;
         self.ground.chars = std::mem::take(&mut self.ground.char_boxes);
         self.ground.tracker.update(&fx, v.up, v.eye, frame);
+        if let Some(q) = &self.ground.steps_in {
+            let steps = std::mem::take(&mut *q.lock().unwrap_or_else(|e| e.into_inner()));
+            if std::env::var("SOR_GROUND_LOG").is_ok_and(|x| x == "1") {
+                for st in &steps {
+                    eprintln!("ground: game step {:?} ground {} kind {}", st.pos, st.ground, st.kind);
+                }
+            }
+            if fx.footprints || fx.dust {
+                self.ground.tracker.steps(&fx, v.up, &steps);
+            }
+        }
         if std::env::var("SOR_GROUND_LOG").is_ok_and(|x| x == "1") {
             eprintln!("ground: view up {} eye {:?} sun {:?} prints {:?}", v.up, v.eye, v.sun, self.ground.tracker.prints.first());
             for p in self.ground.tracker.prints.iter().take(3) {
@@ -1142,8 +1268,9 @@ mod tests {
         assert!(tr.puffs.is_empty());
     }
 
-    #[test]
-    fn falling_body_leaves_outline_and_dust() {
+    /// A body toppling over on ground `id` (the game reported one step
+    /// there first).
+    fn fall_on(id: u8) -> Tracker {
         let fx = WorldFx { footprints: true, dust: true, ..Default::default() };
         let mut tr = Tracker::default();
         let dt = 1.0 / 60.0;
@@ -1160,11 +1287,36 @@ mod tests {
                 .collect();
             tr.notes.push((7, pose.clone()));
             tr.update(&fx, -1.0, [0.0, -200.0, -500.0], k as u64);
+            if k == 2 {
+                tr.steps(&fx, -1.0, &[GroundStep { pos: [0.0, 0.0, 0.0], ground: id, kind: 1 }]);
+            }
         }
+        tr
+    }
+
+    #[test]
+    fn falling_body_leaves_outline_and_dust() {
+        let tr = fall_on(1);
         let body: Vec<&Print> = tr.prints.iter().filter(|p| p.kind == 1).collect();
         assert_eq!(body.len(), 1, "{:?}", tr.prints);
         assert!(body[0].dir[0].abs() > 0.9, "lies along x: {:?}", body[0].dir);
         assert!(!tr.puffs.is_empty());
+        // Small: a fallen body's dust stays within about a stride.
+        assert!(tr.puffs.iter().all(|p| p.r1 < 40.0), "{:?}", tr.puffs.iter().map(|p| p.r1).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn stone_raises_no_dust_and_takes_no_prints() {
+        let tr = fall_on(0);
+        assert!(tr.prints.is_empty(), "{:?}", tr.prints);
+        assert!(tr.puffs.is_empty());
+        // A step on sand puffs a little; on stone, not at all.
+        let fx = WorldFx { footprints: true, dust: true, ..Default::default() };
+        let mut tr = Tracker::default();
+        tr.steps(&fx, -1.0, &[GroundStep { pos: [0.0; 3], ground: 0, kind: 1 }]);
+        assert!(tr.puffs.is_empty());
+        tr.steps(&fx, -1.0, &[GroundStep { pos: [0.0; 3], ground: 1, kind: 1 }]);
+        assert!(!tr.puffs.is_empty() && tr.puffs.iter().all(|p| p.r1 < 20.0));
     }
 
     #[test]
