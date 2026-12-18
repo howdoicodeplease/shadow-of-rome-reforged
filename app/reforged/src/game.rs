@@ -1062,7 +1062,10 @@ impl Game {
             // their Game page and the confirm never reaches the game, so
             // its own Options screen never starts (unless the original
             // screen is chosen in the settings).
-            let confirm = btn::CROSS | btn::START | if self.controls.circle_back { 0 } else { btn::CIRCLE };
+            // Start confirms only on the title: on the pause menu it
+            // resumes the game, wherever the cursor is.
+            let start = if self.menus.title_up(tick) { btn::START } else { 0 };
+            let confirm = btn::CROSS | start | if self.controls.circle_back { 0 } else { btn::CIRCLE };
             let pressed = pad.buttons & !self.menu_prev & confirm;
             self.menu_prev = pad.buttons;
             if pressed != 0 && !self.controls.original_options && self.menus.on_options_row(m, tick) {
