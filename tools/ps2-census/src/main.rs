@@ -60,15 +60,19 @@ struct Args {
     blame: Option<[f32; 4]>,
     out: Option<PathBuf>,
     top: usize,
+    /// Debug-tools start place (AREA[:DOOR[:SCENE]], hex area): boot from
+    /// the disc straight into that area, no snapshot needed.
+    start: Option<String>,
     /// Translated game source, to name code that uses an unknown packet's
     /// static address.
     src: PathBuf,
 }
 
-const USAGE: &str = "usage: ps2-census [SCENES.ini --scene NAME | --snap FILE] (--game DIR | --iso ISO | --partial IMG RANGES) [--elf ELF]
+const USAGE: &str = "usage: ps2-census [SCENES.ini --scene NAME | --snap FILE | --start AREA[:DOOR[:SCENE]]] (--game DIR | --iso ISO | --partial IMG RANGES) [--elf ELF]
        [--native SPEC] [--frames N] [--from F] [--list F,F..] [--blame X,Y,W,H] [--out DIR] [--top N]
   --native SPEC   SOR_NATIVE for the run (default: the suite's native, else all:native; `none` = pure GS path)
   --frames N      frames to run (default: the scene's)
+  --start PLACE   boot from the disc into a debug-tools place (hex area, door, scene; e.g. 71:0, 20:4:1)
   --from F        census counts frames F.. only (default 2: native claims start a frame after a load)
   --list F,..     write frame-NNNNN.txt: that frame's GS events in order (draws, uploads, native marks)
   --blame X,Y,W,H in the --list frames, mark the draws whose box covers that rectangle (GS pixels)
@@ -95,6 +99,7 @@ fn parse_args() -> Result<Args, String> {
         out: None,
         top: 25,
         src: PathBuf::from("crates/sor-sim/src"),
+        start: None,
     };
     let mut it = std::env::args().skip(1);
     let need = |it: &mut dyn Iterator<Item = String>, k: &str| it.next().ok_or(format!("{k} needs a value"));
@@ -126,6 +131,7 @@ fn parse_args() -> Result<Args, String> {
                 a.blame = Some([v[0], v[1], v[2], v[3]]);
             }
             "--out" => a.out = Some(need(&mut it, &k)?.into()),
+            "--start" => a.start = Some(need(&mut it, &k)?),
             "--src" => a.src = need(&mut it, &k)?.into(),
             "--top" => a.top = need(&mut it, &k)?.parse().map_err(|_| "--top: number")?,
             "-h" | "--help" => return Err(USAGE.into()),
@@ -166,6 +172,8 @@ struct Plan {
     sticks: Vec<(u64, u64, u8, u8)>,
     pc_boot: bool,
     native: String,
+    /// Debug-tools start place.
+    debug: Option<String>,
 }
 
 fn plan(a: &Args) -> Result<Plan, String> {
@@ -178,6 +186,19 @@ fn plan(a: &Args) -> Result<Plan, String> {
             sticks: Vec::new(),
             pc_boot: true,
             native: a.native.clone().unwrap_or_else(|| "all:native".into()),
+            debug: None,
+        });
+    }
+    if let Some(p) = &a.start {
+        return Ok(Plan {
+            name: format!("start-{}", p.replace(':', "-")),
+            start: None,
+            frames: a.frames.unwrap_or(900),
+            presses: Vec::new(),
+            sticks: Vec::new(),
+            pc_boot: true,
+            native: a.native.clone().unwrap_or_else(|| "all:native".into()),
+            debug: Some(p.clone()),
         });
     }
     let file = a.suite.as_ref().ok_or(USAGE)?;
@@ -188,10 +209,10 @@ fn plan(a: &Args) -> Result<Plan, String> {
         .iter()
         .find(|s| &s.name == want)
         .ok_or_else(|| format!("no scene `{want}` in {}", file.display()))?;
-    let start = match &s.start {
-        suite::Start::Snapshot(p) => Some(p.clone()),
-        suite::Start::Boot => None,
-        suite::Start::Debug(_) => return Err("debug-start scenes are not supported yet; use a snapshot scene".into()),
+    let (start, debug) = match &s.start {
+        suite::Start::Snapshot(p) => (Some(p.clone()), None),
+        suite::Start::Boot => (None, None),
+        suite::Start::Debug(p) => (None, Some(p.clone())),
     };
     Ok(Plan {
         name: s.name.clone(),
@@ -201,7 +222,17 @@ fn plan(a: &Args) -> Result<Plan, String> {
         sticks: s.sticks.clone(),
         pc_boot: s.pc_boot,
         native: a.native.clone().unwrap_or_else(|| s.native.clone()),
+        debug,
     })
+}
+
+/// AREA[:DOOR[:SCENE]] as the debug tools take it (area in hex).
+fn parse_place(v: &str) -> Result<sor_machine::debug::Place, String> {
+    let mut it = v.split(':');
+    let area = u16::from_str_radix(it.next().unwrap_or(""), 16).map_err(|_| format!("place `{v}`: hex area"))?;
+    let door = it.next().map_or(Ok(0), |d| d.parse().map_err(|_| format!("place `{v}`: door")))?;
+    let scene = it.next().map(|d| d.parse().map_err(|_| format!("place `{v}`: scene"))).transpose()?;
+    Ok(sor_machine::debug::Place { area, door, scene, ..Default::default() })
 }
 
 fn run(a: &Args) -> Result<(), String> {
@@ -221,6 +252,17 @@ fn run(a: &Args) -> Result<(), String> {
         opts.pc_boot = Some(Default::default());
     }
     let mut boot = Boot::new(disc, elf, opts)?;
+    // Kept alive for the run: the debug tools' start hook.
+    let _debug = match &p.debug {
+        Some(place) => {
+            let place = parse_place(place)?;
+            let m = boot.machine().ok_or("no machine")?;
+            let h = sor_machine::debug::install(m);
+            h.lock().map_err(|_| "debug lock")?.start = Some(place);
+            Some(h)
+        }
+        None => None,
+    };
     let mut fe_state = None;
     if let Some(s) = &p.start {
         let (game, fe) = read_snapshot(s)?;
