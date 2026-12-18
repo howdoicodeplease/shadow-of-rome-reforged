@@ -65,6 +65,7 @@ pub mod writers;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::time::{Duration, Instant};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use sor_platform::cdvd::Disc;
@@ -732,7 +733,7 @@ impl Ctx {
             self.sched.parked.lock().expect("parked").insert(self.tid, p);
         }
         let rx = self.rx.as_ref().expect("guest thread has a receiver");
-        match rx.recv() {
+        match recv_soon(rx) {
             Ok(Msg::Run(m)) => self.m = Some(m),
             Ok(Msg::Die) | Err(_) => {
                 let mut p = self.sched.parked.lock().expect("parked");
@@ -797,6 +798,28 @@ impl Ctx {
             let m = self.m.take().expect("machine held");
             let _ = self.sched.host.send(HostMsg::Exited(m, code));
             panic::panic_any(Killed);
+        }
+    }
+}
+
+/// Waits for the next message, spinning briefly first: the machine passes
+/// between guest threads ~10 times a frame and usually comes back within
+/// microseconds, so a short spin saves the sleep/wake round trip through the
+/// OS (slow to wake a parked core, notably on Windows). Same messages in
+/// the same order as `recv`; only the waiting differs.
+fn recv_soon<T>(rx: &Receiver<T>) -> Result<T, std::sync::mpsc::RecvError> {
+    const SPIN: Duration = Duration::from_micros(30);
+    let start = Instant::now();
+    loop {
+        for _ in 0..64 {
+            match rx.try_recv() {
+                Ok(v) => return Ok(v),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => return Err(std::sync::mpsc::RecvError),
+                Err(std::sync::mpsc::TryRecvError::Empty) => std::hint::spin_loop(),
+            }
+        }
+        if start.elapsed() >= SPIN {
+            return rx.recv();
         }
     }
 }
@@ -1734,22 +1757,32 @@ impl Ctx {
 
     /// Counts a load; a thread that only loads for long enough is waiting
     /// for an interrupt, so the frame ends here (see [`HostMsg::Spin`]).
-    #[inline]
+    #[inline(always)]
     fn note_read(&mut self) {
         self.last_read = 0;
         self.quiet_reads += 1;
         if self.quiet_reads >= SPIN_READS && self.in_handler == 0 {
-            self.quiet_reads = 0;
-            let m = self.m.take().expect("machine held");
-            let _ = self.sched.host.send(HostMsg::Spin(m));
-            self.park = snap::Park::Spin;
-            self.wait_turn();
-            // Another thread may have been picked after the VBlank.
-            self.settle();
-            self.park = snap::Park::Other;
+            self.spin_park();
         }
     }
 
+    /// The thread has only loaded for long enough: ends the frame here.
+    #[cold]
+    #[inline(never)]
+    fn spin_park(&mut self) {
+        self.quiet_reads = 0;
+        let m = self.m.take().expect("machine held");
+        let _ = self.sched.host.send(HostMsg::Spin(m));
+        self.park = snap::Park::Spin;
+        self.wait_turn();
+        // Another thread may have been picked after the VBlank.
+        self.settle();
+        self.park = snap::Park::Other;
+    }
+
+    // Inlined into each `Guest` read/write with its constant size; the rare
+    // cases (hardware, scratchpad, frame regions) stay out of line.
+    #[inline(always)]
     fn read_u64_any(&mut self, addr: u32, n: usize) -> u64 {
         if addr == SYS_VSYNC_FLAG && self.last_read == SYS_VSYNC_FLAG && self.quiet_reads > 0 {
             self.quiet_reads = self.quiet_reads.max(SPIN_READS - 1);
@@ -1767,6 +1800,22 @@ impl Ctx {
                 _ => u64::from_le_bytes(main[a..a + 8].try_into().unwrap()),
             };
         }
+        // Next most common: a local in this thread's frame region.
+        let ram = &self.m().ram;
+        let f = match n {
+            1 => ram.frame_read::<1>(addr).map(|b| b[0] as u64),
+            2 => ram.frame_read::<2>(addr).map(|b| u16::from_le_bytes(b) as u64),
+            4 => ram.frame_read::<4>(addr).map(|b| u32::from_le_bytes(b) as u64),
+            _ => ram.frame_read::<8>(addr).map(u64::from_le_bytes),
+        };
+        if let Some(v) = f {
+            return v;
+        }
+        self.read_other(addr, n)
+    }
+
+    #[inline(never)]
+    fn read_other(&mut self, addr: u32, n: usize) -> u64 {
         if let Region::Hw(a) = classify(addr) {
             // The game polls a timer to wait a few HBLANK ticks (sound
             // upload pacing). The machine has no cycle clock, so each poll
@@ -1791,6 +1840,7 @@ impl Ctx {
         }
     }
 
+    #[inline(always)]
     fn write_any(&mut self, addr: u32, n: usize, v: u64) {
         self.quiet_reads = 0;
         if let Some(c) = self.m().native.as_mut() {
@@ -1811,6 +1861,21 @@ impl Ctx {
             }
             return;
         }
+        let ram = &mut self.m().ram;
+        let done = match n {
+            1 => ram.frame_write::<1>(addr, [v as u8]),
+            2 => ram.frame_write::<2>(addr, (v as u16).to_le_bytes()),
+            4 => ram.frame_write::<4>(addr, (v as u32).to_le_bytes()),
+            _ => ram.frame_write::<8>(addr, v.to_le_bytes()),
+        };
+        if done {
+            return;
+        }
+        self.write_other(addr, n, v)
+    }
+
+    #[inline(never)]
+    fn write_other(&mut self, addr: u32, n: usize, v: u64) {
         if let Region::Hw(a) = classify(addr) {
             let m = self.m();
             if let Some(t) = timer_of(a) {
@@ -2156,7 +2221,7 @@ impl Boot {
             }
             let cur = m.plat.kernel.running();
             hand_to(&self.sched, m, cur);
-            match self.rx.recv() {
+            match recv_soon(&self.rx) {
                 Ok(HostMsg::Idle(m)) => {
                     self.m = Some(m);
                     // New handlers may be queued (an alarm set this frame

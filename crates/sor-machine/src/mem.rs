@@ -148,6 +148,40 @@ impl Ram {
         }
     }
 
+    /// Frame-region read that stays inside one page: the translated code's
+    /// address-taken locals (`None`: not a frame address, or it crosses a
+    /// page). Same bytes as [`Ram::read_n`].
+    #[inline(always)]
+    pub fn frame_read<const N: usize>(&self, addr: u32) -> Option<[u8; N]> {
+        if addr.wrapping_sub(FRAMES_BASE) >= FRAMES_END - FRAMES_BASE {
+            return None;
+        }
+        let o = (addr & 0xfff) as usize;
+        if o + N > 4096 {
+            return None;
+        }
+        let mut b = [0u8; N];
+        if let Some(p) = self.frames.get(addr) {
+            b.copy_from_slice(&p[o..o + N]);
+        }
+        Some(b)
+    }
+
+    /// Frame-region write inside one page (see [`Ram::frame_read`]); false
+    /// when it is not one.
+    #[inline(always)]
+    pub fn frame_write<const N: usize>(&mut self, addr: u32, b: [u8; N]) -> bool {
+        if addr.wrapping_sub(FRAMES_BASE) >= FRAMES_END - FRAMES_BASE {
+            return false;
+        }
+        let o = (addr & 0xfff) as usize;
+        if o + N > 4096 {
+            return false;
+        }
+        self.frames.get_mut(addr)[o..o + N].copy_from_slice(&b);
+        true
+    }
+
     /// Fast path for aligned accesses inside main RAM.
     #[inline]
     pub fn read_n<const N: usize>(&mut self, addr: u32) -> [u8; N] {
@@ -165,6 +199,15 @@ impl Ram {
                 if let Some(p) = self.frames.get(a) {
                     b.copy_from_slice(&p[o..o + N]);
                 }
+                return b;
+            }
+        } else if let Region::Spr(a) = classify(addr) {
+            // Scratchpad: the game builds its packets here (one byte at a
+            // time through `rd` cost ~6% of a gameplay tick).
+            let a = a as usize;
+            if a + N <= SPR_SIZE {
+                let mut b = [0u8; N];
+                b.copy_from_slice(&self.spr[a..a + N]);
                 return b;
             }
         }
@@ -189,6 +232,12 @@ impl Ram {
                 self.frames.get_mut(a)[o..o + N].copy_from_slice(&b);
                 return;
             }
+        } else if let Region::Spr(a) = classify(addr) {
+            let a = a as usize;
+            if a + N <= SPR_SIZE {
+                self.spr[a..a + N].copy_from_slice(&b);
+                return;
+            }
         }
         for (i, x) in b.iter().enumerate() {
             self.wr(addr.wrapping_add(i as u32), *x);
@@ -204,24 +253,37 @@ impl GuestMem for Ram {
         self.wr(addr, v)
     }
     fn read_bytes(&mut self, addr: u32, out: &mut [u8]) {
-        if let Region::Ram(a) = classify(addr) {
-            let a = a as usize;
-            if a + out.len() <= RAM_SIZE {
+        match classify(addr) {
+            Region::Ram(a) if a as usize + out.len() <= RAM_SIZE => {
+                let a = a as usize;
                 out.copy_from_slice(&self.main[a..a + out.len()]);
                 return;
             }
+            // Scratchpad DMA (packets copied out to main RAM).
+            Region::Spr(a) if a as usize + out.len() <= SPR_SIZE => {
+                let a = a as usize;
+                out.copy_from_slice(&self.spr[a..a + out.len()]);
+                return;
+            }
+            _ => {}
         }
         for (i, b) in out.iter_mut().enumerate() {
             *b = self.rd(addr.wrapping_add(i as u32));
         }
     }
     fn write_bytes(&mut self, addr: u32, data: &[u8]) {
-        if let Region::Ram(a) = classify(addr) {
-            let a = a as usize;
-            if a + data.len() <= RAM_SIZE {
+        match classify(addr) {
+            Region::Ram(a) if a as usize + data.len() <= RAM_SIZE => {
+                let a = a as usize;
                 self.main[a..a + data.len()].copy_from_slice(data);
                 return;
             }
+            Region::Spr(a) if a as usize + data.len() <= SPR_SIZE => {
+                let a = a as usize;
+                self.spr[a..a + data.len()].copy_from_slice(data);
+                return;
+            }
+            _ => {}
         }
         for (i, b) in data.iter().enumerate() {
             self.wr(addr.wrapping_add(i as u32), *b);

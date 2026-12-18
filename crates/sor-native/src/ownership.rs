@@ -36,6 +36,7 @@ impl WriteRanges {
     /// skips padding words).
     const SLACK: u32 = 16;
 
+    #[inline]
     pub fn record(&mut self, addr: u32, len: u32) {
         let r = addr..addr.saturating_add(len);
         if let Some(last) = self.ranges.last_mut() {

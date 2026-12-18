@@ -276,6 +276,7 @@ impl Capture {
         self.active.is_some()
     }
 
+    #[inline]
     pub fn record(&mut self, addr: u32, len: u32) {
         if let Some(a) = self.active.as_mut() {
             a.writes.record(addr, len);
@@ -516,31 +517,53 @@ impl Capture {
     }
 }
 
-/// Parts of `from` that no range of `minus` covers.
+/// Parts of `from` that no range of `minus` covers: each range of `from`
+/// in turn, its uncovered parts in address order.
+///
+/// Sorts and merges `minus` once and walks it, instead of splitting every
+/// piece against every range (that cost ~7% of a gameplay tick with
+/// thousands of post-effect claims). Covers the same addresses as the
+/// split-by-split version (`subtract_slow` in the tests); an empty range of
+/// `from` is kept unless a non-empty range of `minus` strictly contains it,
+/// as before.
 fn subtract(from: &[Range<u32>], minus: &[Range<u32>]) -> Vec<Range<u32>> {
+    let mut sorted: Vec<Range<u32>> = minus.iter().filter(|m| m.start < m.end).cloned().collect();
+    sorted.sort_unstable_by_key(|m| m.start);
+    let mut merged: Vec<Range<u32>> = Vec::with_capacity(sorted.len());
+    for m in &sorted {
+        match merged.last_mut() {
+            Some(l) if m.start <= l.end => l.end = l.end.max(m.end),
+            _ => merged.push(m.clone()),
+        }
+    }
     let mut out = Vec::new();
     for r in from {
-        let mut pieces = vec![r.clone()];
-        for m in minus {
-            pieces = pieces
-                .into_iter()
-                .flat_map(|p| {
-                    if m.end <= p.start || p.end <= m.start {
-                        vec![p]
-                    } else {
-                        let mut v = Vec::new();
-                        if p.start < m.start {
-                            v.push(p.start..m.start);
-                        }
-                        if m.end < p.end {
-                            v.push(m.end..p.end);
-                        }
-                        v
-                    }
-                })
-                .collect();
+        if r.start >= r.end {
+            if !sorted.iter().any(|m| m.start < r.start && r.start < m.end) {
+                out.push(r.clone());
+            }
+            continue;
         }
-        out.extend(pieces);
+        let mut at = r.start;
+        let mut i = merged.partition_point(|m| m.end <= at);
+        loop {
+            match merged.get(i) {
+                Some(m) if m.start < r.end => {
+                    if at < m.start {
+                        out.push(at..m.start);
+                    }
+                    at = at.max(m.end);
+                    i += 1;
+                    if at >= r.end {
+                        break;
+                    }
+                }
+                _ => {
+                    out.push(at..r.end);
+                    break;
+                }
+            }
+        }
     }
     out
 }
@@ -549,9 +572,82 @@ fn subtract(from: &[Range<u32>], minus: &[Range<u32>]) -> Vec<Range<u32>> {
 mod release_tests {
     use super::subtract;
 
+    use std::ops::Range;
+
     #[test]
     fn subtract_keeps_uncovered_pieces() {
         assert_eq!(subtract(&[0x100..0x200, 0x300..0x310], &[0x140..0x150, 0x300..0x400]), vec![0x100..0x140, 0x150..0x200]);
+    }
+
+    /// The original split-every-piece version.
+    fn subtract_slow(from: &[Range<u32>], minus: &[Range<u32>]) -> Vec<Range<u32>> {
+        let mut out = Vec::new();
+        for r in from {
+            let mut pieces = vec![r.clone()];
+            for m in minus {
+                pieces = pieces
+                    .into_iter()
+                    .flat_map(|p| {
+                        if m.end <= p.start || p.end <= m.start {
+                            vec![p]
+                        } else {
+                            let mut v = Vec::new();
+                            if p.start < m.start {
+                                v.push(p.start..m.start);
+                            }
+                            if m.end < p.end {
+                                v.push(m.end..p.end);
+                            }
+                            v
+                        }
+                    })
+                    .collect();
+            }
+            out.extend(pieces);
+        }
+        out
+    }
+
+    /// Joins touching pieces (the slow version can split a range at an
+    /// empty `minus` range without a gap).
+    fn joined(v: Vec<Range<u32>>) -> Vec<Range<u32>> {
+        let mut out: Vec<Range<u32>> = Vec::new();
+        for r in v {
+            match out.last_mut() {
+                Some(l) if l.end == r.start && r.start < r.end && l.start < l.end => l.end = r.end,
+                _ => out.push(r),
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn subtract_matches_the_slow_version() {
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut rnd = |n: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as u32
+        };
+        for _ in 0..20_000 {
+            let mut ranges = |count: u32| -> Vec<Range<u32>> {
+                (0..rnd(count))
+                    .map(|_| {
+                        let a = rnd(200);
+                        a..a + rnd(40)
+                    })
+                    .collect()
+            };
+            let from = ranges(6);
+            let minus = ranges(10);
+            // Per range of `from`, compare (pieces of different ranges of
+            // `from` may touch and must not be joined).
+            for r in &from {
+                let one = std::slice::from_ref(r);
+                assert_eq!(subtract(one, &minus), joined(subtract_slow(one, &minus)), "{r:?} - {minus:?}");
+            }
+        }
     }
 }
 

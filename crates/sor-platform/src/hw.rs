@@ -153,6 +153,10 @@ pub enum DmaEnd {
     Fault,
 }
 
+/// Bytes the last transfer of each channel carried: the starting capacity
+/// of the next one's buffer. Host-side only (not machine state).
+static DMA_SIZE_HINT: [std::sync::atomic::AtomicUsize; 16] = [const { std::sync::atomic::AtomicUsize::new(0) }; 16];
+
 /// Hardware register state plus captured output.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Hardware {
@@ -307,7 +311,11 @@ impl Hardware {
     pub fn run_channel(&mut self, mem: &mut dyn GuestMem, ch: Channel) {
         let chcr = self.chan_reg(ch, CHCR);
         let mode = (chcr >> 2) & 3;
-        let mut out = Vec::new();
+        // Sized like this channel's last transfer: a model's VIF1 chain is
+        // hundreds of KB, and growing it by doubling copied it again and
+        // again (pure host cost; the bytes are the same).
+        let hint = &DMA_SIZE_HINT[ch.index() as usize % DMA_SIZE_HINT.len()];
+        let mut out = Vec::with_capacity(hint.load(std::sync::atomic::Ordering::Relaxed));
         let mut chunks = Vec::new();
         let end = if matches!(ch, Channel::FromSpr | Channel::ToSpr) {
             self.run_spr(mem, ch, chcr, mode, &mut out)
@@ -324,6 +332,7 @@ impl Hardware {
             self.set_chan_reg(ch, QWC, 0);
             DmaEnd::Done
         };
+        hint.store(out.len().min(1 << 20), std::sync::atomic::Ordering::Relaxed);
         self.set_chan_reg(ch, CHCR, chcr & !CHCR_STR);
         let stat = self.reg(D_STAT) | (1 << ch.index());
         self.regs.insert(D_STAT, stat);

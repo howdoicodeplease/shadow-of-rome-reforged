@@ -175,7 +175,29 @@ pub const HOOKS: &[Hook] = &[
 ];
 
 /// The hook for a retail address, if any.
+///
+/// Asked for every guest call while the native renderer is on, so a bit
+/// filter turns away calls to unhooked functions before the table search.
 pub fn lookup(addr: u32) -> Option<&'static Hook> {
+    // A bit per (addr / 4) mod 4096: almost every call misses here at once.
+    const fn bit(addr: u32) -> (usize, u64) {
+        let k = (addr >> 2) & 4095;
+        ((k >> 6) as usize, 1u64 << (k & 63))
+    }
+    const FILTER: [u64; 64] = {
+        let mut f = [0u64; 64];
+        let mut i = 0;
+        while i < HOOKS.len() {
+            let (w, b) = bit(HOOKS[i].addr);
+            f[w] |= b;
+            i += 1;
+        }
+        f
+    };
+    let (w, b) = bit(addr);
+    if FILTER[w] & b == 0 {
+        return None;
+    }
     HOOKS.iter().find(|h| h.addr == addr)
 }
 
@@ -187,6 +209,15 @@ pub fn of(system: System) -> impl Iterator<Item = &'static Hook> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lookup_finds_every_hook_and_nothing_else() {
+        for h in HOOKS {
+            assert!(std::ptr::eq(lookup(h.addr).unwrap(), h));
+            assert!(lookup(h.addr + 4).map_or(true, |x| x.addr == h.addr + 4));
+        }
+        assert!(lookup(0).is_none());
+    }
 
     #[test]
     fn addresses_unique_and_in_text() {
