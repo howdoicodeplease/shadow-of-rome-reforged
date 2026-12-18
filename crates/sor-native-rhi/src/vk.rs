@@ -601,6 +601,8 @@ impl VkNative {
             // FIX is applied in the shader (misc.w).
             Blend::AddFix(_) => blend(F::ONE, F::ONE, vk::BlendOp::ADD),
             Blend::AddDst => blend(F::DST_ALPHA, F::ONE, vk::BlendOp::ADD),
+            // Cs * FIX in the shader, Cd * (1 - FIX) by the blend constant.
+            Blend::AlphaFix(_) => blend(F::ONE, F::ONE_MINUS_CONSTANT_COLOR, vk::BlendOp::ADD),
         };
         let write = if key.rgb_only {
             vk::ColorComponentFlags::R | vk::ColorComponentFlags::G | vk::ColorComponentFlags::B
@@ -741,7 +743,8 @@ impl VkNative {
                     buf_infos.push((set0, 2, vk::DescriptorType::STORAGE_BUFFER, info((tris, 0), tsize)));
                     buf_infos.push((set0, 3, vk::DescriptorType::STORAGE_BUFFER, info(j, jb.len() as u64)));
                     buf_infos.push((set0, 4, vk::DescriptorType::STORAGE_BUFFER, info(pj, pb.len() as u64)));
-                    draws.push(Draw { pipe: DrawPipe::Scene(pipe), sets: [set0, set1], mat, first: 0, count: *vertices, vb: None, fix: 1.0, shadow: None, indirect: None });
+                    let fix = if matches!(pipe.blend, Blend::AlphaFix(_)) { params.misc[3] } else { 1.0 };
+                    draws.push(Draw { pipe: DrawPipe::Scene(pipe), sets: [set0, set1], mat, first: 0, count: *vertices, vb: None, fix, shadow: None, indirect: None });
                 }
                 Rec::Stage { params, mesh, first, count, per, .. } => {
                     let Some(m) = self.stage_meshes.get(mesh) else { continue };
@@ -974,8 +977,8 @@ impl VkNative {
                     }
                     if let Some((buf, off)) = dr.vb {
                         d.cmd_bind_vertex_buffers(cb, 0, &[buf], &[off]);
-                        d.cmd_set_blend_constants(cb, &[dr.fix; 4]);
                     }
+                    d.cmd_set_blend_constants(cb, &[dr.fix; 4]);
                     match (dr.indirect, cull_buf) {
                         (Some((first, n)), Some(buf)) if cull_pipe.is_some() => d.cmd_draw_indirect(cb, buf, u64::from(first) * 16, n, 16),
                         _ => d.cmd_draw(cb, dr.count, 1, dr.first, 0),

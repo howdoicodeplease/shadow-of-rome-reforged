@@ -118,11 +118,20 @@ fn block(g: &mut dyn Guest, at: u32) -> Block {
 /// Pass 1 (block A) and pass 2 (block B) materials of a group, or `None`
 /// when either uses a state the native pipeline does not draw exactly.
 /// `tex1` is the group's (the program sends no TEX1).
-pub(super) fn materials(g: &mut dyn Guest, env_plus: u32, tex1: u64) -> Option<(Material, Material)> {
+/// Pass 1 (lit), its `TEST.AFAIL = RGB_ONLY` failing-pixel pass if any,
+/// and pass 2 (the light map).
+pub(super) fn materials(g: &mut dyn Guest, env_plus: u32, tex1: u64) -> Option<(Material, Option<Material>, Material)> {
     let a = block(g, env_plus);
     let b = block(g, env_plus + 0x70);
-    let mut ma = material(&a.env, a.tex0, tex1)?;
+    let (mut ma, mut fail) = super::model::material_passes(&a.env, a.tex0, tex1)?;
+    // `SOR_NATIVE_SPEC_CUTOUT=0`: cut-out shiny parts stay on the GS path.
+    if fail.is_some() && !super::model::env_on("SOR_NATIVE_SPEC_CUTOUT") {
+        return None;
+    }
     ma.repeat = a.clamp & 0xf == 0;
+    if let Some(f) = fail.as_mut() {
+        f.repeat = ma.repeat;
+    }
     // Pass 2's blend is one the plain-part table does not take: map it
     // here and let `material` check the rest with an ordinary blend.
     let al = b.env.alpha;
@@ -138,7 +147,7 @@ pub(super) fn materials(g: &mut dyn Guest, env_plus: u32, tex1: u64) -> Option<(
     }
     mb.blend = blend;
     mb.repeat = b.clamp & 0xf == 0;
-    Some((ma, mb))
+    Some((ma, fail, mb))
 }
 
 /// model[11]'s inputs from its packet (`make_specular_parts_trans2`

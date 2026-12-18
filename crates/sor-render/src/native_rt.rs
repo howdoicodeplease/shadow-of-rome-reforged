@@ -347,7 +347,10 @@ impl Renderer {
     }
 
     pub(crate) fn rt_collect_models(&mut self, key: u32, zkey: u32, set: &ModelSet) {
-        if self.rt_enabled() {
+        // A floor reflection's mirrored models (instance bit 31, see
+        // sor-machine `shadow::reflect`) are no geometry: the tracer has
+        // the real ones.
+        if self.rt_enabled() && set.instance & 0x8000_0000 == 0 {
             self.scene
                 .rt_frame
                 .items

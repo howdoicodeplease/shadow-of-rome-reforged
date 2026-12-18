@@ -126,7 +126,8 @@ struct Wrapped {
 /// One recorded draw of a hand-over.
 enum Draw {
     /// `mat`: a material draw's group 2 (`fs_material`).
-    Scene { pipe: PipeKey, sets: [DescriptorSet; 2], mat: Option<DescriptorSet>, count: u32 },
+    /// `fix`: the blend factor ([`Blend::AlphaFix`]).
+    Scene { pipe: PipeKey, sets: [DescriptorSet; 2], mat: Option<DescriptorSet>, count: u32, fix: f32 },
     Fx(fx::FxDraw),
     Shadow(Box<shadow::ShadowDraw>),
 }
@@ -479,6 +480,8 @@ impl Dx12Native {
             // FIX is applied in the shader (misc.w).
             Blend::AddFix(_) => blend(D3D12_BLEND_ONE, D3D12_BLEND_ONE, D3D12_BLEND_OP_ADD),
             Blend::AddDst => blend(D3D12_BLEND_DEST_ALPHA, D3D12_BLEND_ONE, D3D12_BLEND_OP_ADD),
+            // Cs * FIX in the shader, Cd * (1 - FIX) by the blend factor.
+            Blend::AlphaFix(_) => blend(D3D12_BLEND_ONE, D3D12_BLEND_INV_BLEND_FACTOR, D3D12_BLEND_OP_ADD),
         };
         let color = [p::ColorTarget { format: COLOR_FORMAT, blend, write: if key.rgb_only { p::WRITE_ALL & 7 } else { p::WRITE_ALL } }];
         let depth = key.depth.map(|(test, write)| p::Depth {
@@ -608,9 +611,11 @@ impl Dx12Native {
         );
         for d in &draws {
             match d {
-                Draw::Scene { pipe, sets, mat, count } => {
+                Draw::Scene { pipe, sets, mat, count, fix } => {
                     let Some(p) = self.pipes.get(pipe) else { continue };
                     p.bind(&cl);
+                    // SAFETY: recording list.
+                    unsafe { cl.OMSetBlendFactor(Some(&[*fix; 4])) };
                     p.bind_set(&cl, 0, &sets[0]);
                     p.bind_set(&cl, 1, &sets[1]);
                     if let Some(ms) = mat {
@@ -719,7 +724,8 @@ impl Dx12Native {
                 }
                 pool.write_buffer(&set0, 3, BindKind::StorageRead, &ch[j.0], j.1, jb.len() as u64);
                 pool.write_buffer(&set0, 4, BindKind::StorageRead, &ch[pj.0], pj.1, pb.len() as u64);
-                Some(Draw::Scene { pipe, sets: [set0, set1], mat, count: *vertices })
+                let fix = if matches!(pipe.blend, Blend::AlphaFix(_)) { params.misc[3] } else { 1.0 };
+                Some(Draw::Scene { pipe, sets: [set0, set1], mat, count: *vertices, fix })
             }
             Rec::Stage { params, mesh, first, count, per, .. } => {
                 let set0 = self.alloc_set(1);
@@ -733,7 +739,7 @@ impl Dx12Native {
                 // The group's triangles from the view's start: D3D's
                 // SV_VertexID starts at 0 whatever the draw's start.
                 pool.write_buffer(&set0, 2, BindKind::StorageRead, &m.tris, *first as u64 * 4, *count as u64 * 4);
-                Some(Draw::Scene { pipe, sets: [set0, set1], mat, count: count * per })
+                Some(Draw::Scene { pipe, sets: [set0, set1], mat, count: count * per, fix: 1.0 })
             }
         }
     }

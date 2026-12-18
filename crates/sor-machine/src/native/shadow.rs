@@ -31,7 +31,7 @@ use std::ops::Range;
 use sor_native::items::*;
 use sor_sim::guest::Guest;
 
-use super::model::{mat4, mesh_key, part_env, PART_STRIDE, SCENE_WC, SCENE_WS, WB_ID};
+use super::model::{self, mat4, mesh_key, part_env, PART_STRIDE, SCENE_WC, SCENE_WS, WB_ID};
 use super::{Built, MeshKind, MeshSource, Seen};
 
 pub(super) const PLANNER_DRAW: u32 = 0x3bfd60;
@@ -439,6 +439,13 @@ struct Out<'a> {
 /// model's shadow parts (or, `detailed`, the parts it shows), flattened
 /// onto the work's plane along its light. `force`: (attr, plane lift) for
 /// a panel work drawn as a planar one (Detailed shadows).
+/// `SOR_SHADOW_UNSEEN=0`: unseen models' shadow chains stay on the GS
+/// path (as before).
+fn unseen_off() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var_os("SOR_SHADOW_UNSEEN").is_some_and(|v| v == "0"))
+}
+
 fn work_casters(
     g: &mut dyn Guest,
     work: u32,
@@ -506,7 +513,9 @@ fn work_casters(
             let tbl = head + HEAD_TBL + k * TBL_SIZE;
             let part = parts + k * PART_STRIDE;
             eprintln!(
-                "  part {k}: tflag {:#x} tattr {:#x} pattr {:#x} vu {} groups {}",
+                "  part {k}: chain {:#x}/{:#x} tflag {:#x} tattr {:#x} pattr {:#x} vu {} groups {}",
+                g.read_u32(part + 0x40),
+                g.read_u32(part + 0x44),
                 g.read_u8(tbl + TBL_FLAG),
                 g.read_u32(tbl + TBL_ATTR),
                 g.read_u32(part + 4),
@@ -516,6 +525,10 @@ fn work_casters(
         }
     }
     }
+    // A model the picture doesn't show (hidden, culled: `draw_entry`
+    // builds no item for it) still casts: the pass calls its shadow
+    // parts' chains too, which no model item claims.
+    let unseen = g.read_u32(model) & (1 | 0x40_0000 | 0x100_0000) != 0 && !unseen_off();
     for k in 0..num.min(256) {
         let tbl = head + HEAD_TBL + k * TBL_SIZE;
         let part = parts + k * PART_STRIDE;
@@ -537,7 +550,7 @@ fn work_casters(
         // Shadow-only parts (not drawn this frame): the pass `call`s
         // their chains, which nothing else draws, so they are claimed
         // with it (and their textures reach the renderer).
-        if shadow_part && pattr & 0x800_0000 != 0 {
+        if shadow_part && (pattr & 0x800_0000 != 0 || unseen) {
             let start = g.read_u32(part + 0x40 + wb * 4) & 0x0fff_ffff;
             let stop = if k + 1 < parts_num {
                 g.read_u32(part + PART_STRIDE + 0x40 + wb * 4) & 0x0fff_ffff
@@ -669,6 +682,72 @@ fn panel_as_planar(g: &mut dyn Guest, seen: &Seen, this: u32, packet: Range<u32>
         claims: vec![packet],
         meshes,
     })
+}
+
+/// `classSHADOW::shadowreflect_draw(this)` (0x3bf470): characters
+/// mirrored in shiny floors (`SHADOW_MODEL_WORK::type` 6). Each work's
+/// model is drawn again with the camera times a mirror across the floor
+/// height (`work + 0x10`), through `packet_obj_draw`'s calls into the
+/// parts' chains. Native: the same models as model items with the mirrored
+/// camera ([`model::reflected`]). The pass's packet is claimed; the chains
+/// it calls stay with the model items (`Seen::shadowed` is not filled
+/// while this runs), or with this item when the picture doesn't show the
+/// model. `SOR_NATIVE_REFLECT=0` leaves the pass and those parts on the GS
+/// path.
+pub(super) const REFLECT_DRAW: u32 = 0x3bf470;
+
+pub(crate) fn reflect_native() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("SOR_NATIVE_REFLECT").is_none_or(|v| v != "0"))
+}
+
+pub(super) fn reflect(g: &mut dyn Guest, int: &[u64], seen: &Seen) -> Option<Built> {
+    if !reflect_native() {
+        return None;
+    }
+    let this = *int.first()? as u32;
+    let top = (*int.last()? as u32) & 0x0fff_ffff;
+    let end = g.read_u32(PACKET_BUFFER_PTR) & 0x0fff_ffff;
+    if top == 0 || end <= top || end - top > 0x10_0000 {
+        return None;
+    }
+    let scene_wc = mat4(g, SCENE_WC);
+    let scene_ws = mat4(g, SCENE_WS);
+    let mut draws = Vec::new();
+    let mut meshes = Vec::new();
+    let mut claims: Vec<Range<u32>> = vec![top..end];
+    let n = g.read_u32(this + MODEL_NUM).min(128);
+    for i in 0..n {
+        let work = this + i * WORK_SIZE;
+        if g.read_u32(work + W_TYPE) != 6 {
+            continue;
+        }
+        let model = g.read_u32(work + W_MOD);
+        if model == 0 {
+            continue;
+        }
+        // y' = 2h - y.
+        let h = f32::from_bits(g.read_u32(work + 0x10));
+        let mut mirror: Mat4 = [[0.0; 4]; 4];
+        for (k, col) in mirror.iter_mut().enumerate() {
+            col[k] = 1.0;
+        }
+        mirror[1][1] = -1.0;
+        mirror[3][1] = 2.0 * h;
+        let camera = Camera { wc: mul(&scene_wc, &mirror), ws: mul(&scene_ws, &mirror), offset: [0.0; 2], fog_scale: 0.0 };
+        let Some(b) = model::reflected(g, model, camera, seen) else { continue };
+        if let Item::Models(set) = b.item {
+            draws.extend(set.draws);
+        }
+        meshes.extend(b.meshes);
+        // A model the picture doesn't show: no model item claims the
+        // chains the pass calls.
+        if g.read_u32(model) & (1 | 0x40_0000 | 0x100_0000) != 0 {
+            claims.extend(b.claims);
+        }
+    }
+    claims.sort_by_key(|r| r.start);
+    Some(Built { item: Item::Models(ModelSet { instance: this | 0x8000_0000, draws }), claims, meshes })
 }
 
 /// `classSHADOW::shadowmap_draw(this, work)` (0x3c1be0, a hand port in

@@ -705,6 +705,8 @@ impl Backend {
                 // serves every FIX.
                 Blend::AddFix(_) => blend(F::One, F::One, O::Add),
                 Blend::AddDst => blend(F::DstAlpha, F::One, O::Add),
+                // Cs * FIX in the shader, Cd * (1 - FIX) by the constant.
+                Blend::AlphaFix(_) => blend(F::One, F::OneMinusConstant, O::Add),
             };
             device.create_render_pipeline(&gpu::RenderPipelineDescriptor {
                 label: Some(match key.kind {
@@ -767,7 +769,8 @@ impl Backend {
     pub fn encode(&mut self, enc: &mut gpu::CommandEncoder, t: &TargetViews, items: &[&Item]) {
         // Build everything first: the pass borrows the encoder.
         enum Rec {
-            Model { pipe: PipeKey, b0: gpu::BindGroup, b1: gpu::BindGroup, verts: std::ops::Range<u32> },
+            /// `fix`: the blend constant ([`Blend::AlphaFix`]).
+            Model { pipe: PipeKey, b0: gpu::BindGroup, b1: gpu::BindGroup, verts: std::ops::Range<u32>, fix: f64 },
             Sprite { pipe: PipeKey, b0: gpu::BindGroup, b1: gpu::BindGroup, inst: gpu::Buffer, n: u32 },
         }
         let mut recs = Vec::new();
@@ -775,13 +778,13 @@ impl Backend {
             self.stats.items += 1;
             match item {
                 Item::Model(d) => match self.model(d, t) {
-                    Ok((pipe, b0, b1, verts)) => recs.push(Rec::Model { pipe, b0, b1, verts: 0..verts }),
+                    Ok((pipe, b0, b1, verts)) => recs.push(Rec::Model { pipe, b0, b1, verts: 0..verts, fix: match d.material.blend { Blend::AlphaFix(f) => f as f64 / 128.0, _ => 1.0 } }),
                     Err(why) => skip(&mut self.stats, why),
                 },
                 Item::Models(set) => {
                     for d in &set.draws {
                         match self.model(d, t) {
-                            Ok((pipe, b0, b1, verts)) => recs.push(Rec::Model { pipe, b0, b1, verts: 0..verts }),
+                            Ok((pipe, b0, b1, verts)) => recs.push(Rec::Model { pipe, b0, b1, verts: 0..verts, fix: match d.material.blend { Blend::AlphaFix(f) => f as f64 / 128.0, _ => 1.0 } }),
                             Err(why) => skip(&mut self.stats, why),
                         }
                     }
@@ -791,7 +794,7 @@ impl Backend {
                         match self.stage(d, t) {
                             Ok(groups) => {
                                 for (pipe, b0, b1, verts) in groups {
-                                    recs.push(Rec::Model { pipe, b0, b1, verts });
+                                    recs.push(Rec::Model { pipe, b0, b1, verts, fix: 1.0 });
                                 }
                             }
                             Err(why) => skip(&mut self.stats, why),
@@ -862,8 +865,9 @@ impl Backend {
         });
         for r in &recs {
             match r {
-                Rec::Model { pipe, b0, b1, verts } => {
+                Rec::Model { pipe, b0, b1, verts, fix } => {
                     pass.set_pipeline(&self.pipes[pipe]);
+                    pass.set_blend_constant(gpu::Color { r: *fix, g: *fix, b: *fix, a: *fix });
                     pass.set_bind_group(0, b0, &[]);
                     pass.set_bind_group(1, b1, &[]);
                     pass.draw(verts.clone(), 0..1);
@@ -927,7 +931,7 @@ impl Backend {
                 m.alpha_param(),
                 // Colour scale of the FIX blend (the GS's Cs * FIX >> 7).
                 match m.blend {
-                    Blend::AddFix(fix) => fix as f32 / 128.0,
+                    Blend::AddFix(fix) | Blend::AlphaFix(fix) => fix as f32 / 128.0,
                     _ => 1.0,
                 },
             ],
@@ -1143,6 +1147,7 @@ fn downsample(w: u32, h: u32, src: &[u8]) -> (u32, u32, Vec<u8>) {
 fn pipe_blend(b: Blend) -> Blend {
     match b {
         Blend::AddFix(_) => Blend::AddFix(0),
+        Blend::AlphaFix(_) => Blend::AlphaFix(0),
         b => b,
     }
 }

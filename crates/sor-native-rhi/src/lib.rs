@@ -241,6 +241,7 @@ pub enum Kind {
 pub fn pipe_blend(b: Blend) -> Blend {
     match b {
         Blend::AddFix(_) => Blend::AddFix(0),
+        Blend::AlphaFix(_) => Blend::AlphaFix(0),
         b => b,
     }
 }
@@ -670,7 +671,7 @@ impl Prep {
                 m.alpha_param(),
                 // Colour scale of the FIX blend (the GS's Cs * FIX >> 7).
                 match m.blend {
-                    Blend::AddFix(fix) => fix as f32 / 128.0,
+                    Blend::AddFix(fix) | Blend::AlphaFix(fix) => fix as f32 / 128.0,
                     _ => 1.0,
                 },
             ],

@@ -235,6 +235,8 @@ impl Bodies {
             .position(|e| match &e.item {
                 Item::Models(m) => {
                     !m.draws.is_empty()
+                        // Not a floor reflection (`shadow::reflect`).
+                        && m.instance & 0x8000_0000 == 0
                         && !hidden.contains(&m.instance)
                         // Not the near-camera fade (drawn into a side buffer).
                         && rd32(ram, m.instance) & 0x8000_0000 == 0

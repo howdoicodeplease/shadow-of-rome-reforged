@@ -83,6 +83,11 @@ pub(super) fn part_env(g: &mut dyn Guest, part: u32) -> PartEnv {
 /// The native material for a part env and a group's `TEX0`/`TEX1`, or
 /// `None` when the state is one the native model pipeline does not draw
 /// exactly (that part then stays on the GS path).
+/// An env switch that is on unless set to 0.
+pub(super) fn env_on(name: &str) -> bool {
+    std::env::var_os(name).is_none_or(|v| v != "0")
+}
+
 pub(super) fn material(env: &PartEnv, tex0: u64, tex1: u64) -> Option<Material> {
     material_passes(env, tex0, tex1).filter(|m| m.1.is_none()).map(|m| m.0)
 }
@@ -124,6 +129,8 @@ pub(super) fn material_passes(env: &PartEnv, tex0: u64, tex1: u64) -> Option<(Ma
             (0, 1, 0, 1) => Blend::Alpha,
             (0, 2, 0, 1) => Blend::Add,
             (1, 0, 0, 1) => Blend::Subtract,
+            // `SOR_NATIVE_ALPHA_FIX=0`: fading parts stay on the GS path.
+            (0, 1, 2, 1) if env_on("SOR_NATIVE_ALPHA_FIX") => Blend::AlphaFix((a >> 32) as u8),
             _ => return None,
         }
     };
@@ -212,7 +219,8 @@ pub(super) fn draw_entry(g: &mut dyn Guest, int: &[u64], seen: &Seen) -> Option<
     // near-camera fade (0x80000000) draws the model into a side buffer that
     // the GS path's sprites blend back; the model itself is native (its
     // packets go to that buffer as on the GS path) unless switched off.
-    if attr & (1 | 0x40_0000 | 0x100_0000) != 0 || (attr & 0x8000_0000 != 0 && skip("fade")) {
+    let refl = REFLECT.with(|r| r.get());
+    if refl.is_none() && (attr & (1 | 0x40_0000 | 0x100_0000) != 0 || (attr & 0x8000_0000 != 0 && skip("fade"))) {
         if attr & (1 | 0x40_0000 | 0x100_0000) == 0 {
             why_model(g, this, &format!("model attr {:#x}", attr & 0x8000_0000));
         }
@@ -250,16 +258,19 @@ pub(super) fn draw_entry(g: &mut dyn Guest, int: &[u64], seen: &Seen) -> Option<
     let (lc_at, lv_at) = (g.read_u32(this + 0x15c), g.read_u32(this + 0x160));
     let lc = mat4(g, lc_at);
     let lv = mat4(g, lv_at);
-    let camera = Camera { wc: mat4(g, SCENE_WC), ws: mat4(g, SCENE_WS), offset: [0.0; 2], fog_scale: 0.0 };
+    let camera = match refl {
+        Some(c) => c,
+        None => Camera { wc: mat4(g, SCENE_WC), ws: mat4(g, SCENE_WS), offset: [0.0; 2], fog_scale: 0.0 },
+    };
 
     dump_parts(g, this, parts, parts_num, jnt_num, wb);
-    let mut spec = super::spec::packets(g, attr, parts, parts_num, wb);
+    let mut spec = if refl.is_some() { (0..parts_num).map(|_| None).collect() } else { super::spec::packets(g, attr, parts, parts_num, wb) };
     let mut draws = Vec::new();
     let mut claims: Vec<Range<u32>> = Vec::new();
     let mut meshes = Vec::new();
     let mut semis: Vec<Built> = Vec::new();
     // This call's `ot_semi_entry` packets (see `note_entry`).
-    let entries = ENTRIES.with(|e| std::mem::take(&mut *e.borrow_mut()));
+    let entries = if refl.is_some() { Vec::new() } else { ENTRIES.with(|e| std::mem::take(&mut *e.borrow_mut())) };
     // Last part first: tag_make links each part in front of the last (the
     // OT link prepends), so the GS draws them in reverse, and layered
     // parts (armbands over arms) tie in depth the same way only in that
@@ -272,7 +283,13 @@ pub(super) fn draw_entry(g: &mut dyn Guest, int: &[u64], seen: &Seen) -> Option<
         let p = if fade { i } else { parts_num - 1 - i };
         let part = parts + p * PART_STRIDE;
         let mut pattr = g.read_u32(part + 4);
-        if g.read_u8(part) == 0 || pattr & 0x800_0000 != 0 || seen.shadowed.contains(&(this, p)) {
+        if refl.is_some() {
+            // `shadowreflect_draw`'s own choice of parts.
+            let tbl = module + 0x10 + p * 0x50;
+            if g.read_u8(tbl + 0x18) & 1 == 0 || g.read_u32(tbl + 0x40) & 2 == 0 || pattr & 0x300_0000 == 0 {
+                continue;
+            }
+        } else if g.read_u8(part) == 0 || pattr & 0x800_0000 != 0 || seen.shadowed.contains(&(this, p)) {
             continue;
         }
         if attr & 0x20_0000 != 0 {
@@ -291,7 +308,9 @@ pub(super) fn draw_entry(g: &mut dyn Guest, int: &[u64], seen: &Seen) -> Option<
         // Effect passes `parts_tag_link` picks before the specular one
         // (its order: 0x400, 0x200, 0x100, then 0x20000, 0x80). Each has
         // its own per-frame packet linked into the ordering table alone.
-        let effect = if pattr & 0x400 != 0 {
+        let effect = if refl.is_some() {
+            None
+        } else if pattr & 0x400 != 0 {
             (!skip("semi15")).then(|| (ModelProgram::ScreenUv { lit: true, c: [237f32.to_bits(), 127f32.to_bits()], k: 1f32.to_bits() }, None))
         } else if pattr & 0x200 != 0 {
             if skip("mask") {
@@ -325,7 +344,7 @@ pub(super) fn draw_entry(g: &mut dyn Guest, int: &[u64], seen: &Seen) -> Option<
         } else {
             None
         };
-        if effect.is_none() && sp.is_none() && pattr & (0x400 | 0x200 | 0x100 | 0x2_0000 | 0x80) != 0 {
+        if refl.is_none() && effect.is_none() && sp.is_none() && pattr & (0x400 | 0x200 | 0x100 | 0x2_0000 | 0x80) != 0 {
             why(g, part, wb, &format!("part attr {:#x} vu {vu}", pattr & (0x400 | 0x200 | 0x100 | 0x2_0000 | 0x80)));
             continue;
         }
@@ -333,7 +352,7 @@ pub(super) fn draw_entry(g: &mut dyn Guest, int: &[u64], seen: &Seen) -> Option<
         // links each into the ordering table on its own (`ot_semi_entry`),
         // so each becomes its own item, placed where the GS draws it.
         // Effect parts are linked the same way.
-        let semi = sp.is_none() && (pattr & 1 != 0 || effect.is_some());
+        let semi = refl.is_none() && sp.is_none() && (pattr & 1 != 0 || effect.is_some());
         if semi && effect.is_none() && skip("semi") {
             continue;
         }
@@ -359,6 +378,15 @@ pub(super) fn draw_entry(g: &mut dyn Guest, int: &[u64], seen: &Seen) -> Option<
                 }
             },
         };
+        // The reflection is seen from below the floor: winding flips, so
+        // nothing is culled (the depth test sorts the model's faces).
+        let program = match (refl.is_some(), program) {
+            (true, ModelProgram::BackFace) => ModelProgram::Base,
+            (true, ModelProgram::Clipped { .. }) => ModelProgram::Clipped { back_face: false },
+            (_, p) => p,
+        };
+        // The pass's TEST: depth GEQUAL, cut-out parts alpha GEQUAL 0x20.
+        let refl_nuki = refl.is_some() && g.read_u32(module + 0x10 + p * 0x50 + 0x1c) & 2 != 0;
         let env = part_env(g, part);
         let groups = g.read_u8(part + 1) as u32;
         let env_tbl = g.read_u32(part + 0xc);
@@ -390,28 +418,37 @@ pub(super) fn draw_entry(g: &mut dyn Guest, int: &[u64], seen: &Seen) -> Option<
                 continue;
             }
             let tex1 = g.read_u64(genv + 0x20);
-            let (material, light_map) = match &sp {
+            let (material, fail_pass, light_map) = match &sp {
                 None if spec2.is_some() => match spec2.as_ref().and_then(|s| s.material(tex1)) {
-                    Some(m) => (m, None),
+                    Some(m) => (m, None, None),
                     None => {
                         ok = false;
                         break;
                     }
                 },
                 None => match material_passes(&env, g.read_u64(genv + 0x10), tex1) {
-                    Some((m, fail)) => (m, fail.map(Err)),
+                    Some((m, fail)) => (m, fail, None),
                     None => {
                         ok = false;
                         break;
                     }
                 },
                 Some(_) => match super::spec::materials(g, env_plus + gi * 0xe0, tex1) {
-                    Some((a, b)) => (a, Some(Ok(b))),
+                    Some((a, fail, b)) => (a, fail, Some(b)),
                     None => {
                         ok = false;
                         break;
                     }
                 },
+            };
+            let (material, fail_pass, light_map) = if refl.is_some() {
+                let mut m = material;
+                m.depth_test = DepthTest::GreaterEqual;
+                m.alpha_ref = refl_nuki.then_some(0x20);
+                m.alpha_fail = false;
+                (m, None, None)
+            } else {
+                (material, fail_pass, light_map)
             };
             let mesh = mesh_key(g, gtbl);
             meshes.push(MeshSource { key: mesh, group: gtbl, kind: MeshKind::Model });
@@ -426,20 +463,21 @@ pub(super) fn draw_entry(g: &mut dyn Guest, int: &[u64], seen: &Seen) -> Option<
                 None => ModelLights { lv, lc: lcp },
             };
             part_draws.push(ModelDraw {
-                part: PartKey { instance: this, part: p << 8 | gi },
+                part: PartKey { instance: if refl.is_some() { this | 0x8000_0000 } else { this }, part: p << 8 | gi },
                 mesh,
                 program,
                 joints: if program == ModelProgram::World { Vec::new() } else { joints.clone() },
                 camera,
                 lights: lights.clone(),
-                alpha: spec2.as_ref().map_or(me0 as u8, |s| s.rgba[3]),
+                // The reflection's `fix_alpha` 0 replaces the part's alpha.
+                alpha: if refl.is_some() { 0 } else { spec2.as_ref().map_or(me0 as u8, |s| s.rgba[3]) },
                 material,
                 target: TargetKey { fbp: 0, fbw: 8, psm: 0, zbuf: None },
             });
             // model[12]'s light-map pass right after the lit pass, as the
             // kick has it (same positions, Z GEQUAL, additive).
             // AFAIL = RGB_ONLY: the failing pixels after the passing ones.
-            if let Some(Err(fail)) = &light_map {
+            if let Some(fail) = &fail_pass {
                 part_draws.push(ModelDraw {
                     part: PartKey { instance: this, part: p << 8 | gi | 0x40 },
                     mesh,
@@ -452,7 +490,7 @@ pub(super) fn draw_entry(g: &mut dyn Guest, int: &[u64], seen: &Seen) -> Option<
                     target: TargetKey { fbp: 0, fbw: 8, psm: 0, zbuf: None },
                 });
             }
-            if let (Some(sp), Some(Ok(lm))) = (&sp, light_map) {
+            if let (Some(sp), Some(lm)) = (&sp, light_map) {
                 let mut lc = [[0.0f32; 4]; 4];
                 lc[0][0] = sp.rate;
                 lc[3] = [sp.rgba[0] as f32, sp.rgba[1] as f32, sp.rgba[2] as f32, 0.0];
@@ -521,9 +559,19 @@ pub(super) fn draw_entry(g: &mut dyn Guest, int: &[u64], seen: &Seen) -> Option<
         draws.extend(part_draws);
     }
     claims.sort_by_key(|r| r.start);
+    // `SOR_MODEL_TRACE=all|ADDR`: a model's claims and parts, per frame.
+    if std::env::var("SOR_MODEL_TRACE").ok().is_some_and(|v| v == "all" || u32::from_str_radix(v.trim_start_matches("0x"), 16).ok() == Some(this)) {
+        let sc: Vec<_> = semis.iter().map(|b| b.claims.clone()).collect();
+        eprintln!("model trace f{} {this:#x} wb {wb}: claims {claims:x?} semis {sc:x?}", seen.frame);
+        for p in 0..parts_num {
+            let part = parts + p * PART_STRIDE;
+            eprintln!("  part {p}: on {} pattr {:#x} vu {} chain {:#x}/{:#x}", g.read_u8(part), g.read_u32(part + 4), g.read_u8(part + 2), g.read_u32(part + 0x40), g.read_u32(part + 0x44));
+        }
+    }
     let mut items = semis;
     if !draws.is_empty() {
-        items.insert(0, Built { item: Item::Models(ModelSet { instance: this, draws }), claims, meshes: Vec::new() });
+        let instance = if refl.is_some() { this | 0x8000_0000 } else { this };
+        items.insert(0, Built { item: Item::Models(ModelSet { instance, draws }), claims, meshes: Vec::new() });
     }
     if items.is_empty() {
         return None;
@@ -565,6 +613,22 @@ fn spec2_packet(g: &mut dyn Guest, entries: &[(u32, u32)], part: u32, wb: u32) -
 fn effect_packet(g: &mut dyn Guest, entries: &[(u32, u32)], part: u32, at: u32) -> Option<u32> {
     let want = (((part + 0x90) & 0x0fff_ffff) as u64) << 32 | 0x3000_0007;
     entries.iter().map(|e| e.0).find(|&s| s != 0 && g.read_u64(s + at) == want)
+}
+
+thread_local! {
+    /// Set while [`reflected`] builds a model's floor reflection.
+    static REFLECT: std::cell::Cell<Option<Camera>> = const { std::cell::Cell::new(None) };
+}
+
+/// A model as `classSHADOW::shadowreflect_draw` draws it on a shiny floor
+/// (`packet_obj_draw` of its parts with the mirrored camera): the parts
+/// that pass chooses, drawn with no culling, depth GEQUAL, alpha 0. The
+/// claims are the parts' chains.
+pub(super) fn reflected(g: &mut dyn Guest, this: u32, camera: Camera, seen: &Seen) -> Option<Built> {
+    REFLECT.with(|r| r.set(Some(camera)));
+    let built = draw_entry(g, &[this as u64], seen);
+    REFLECT.with(|r| r.set(None));
+    built
 }
 
 /// `SOR_NATIVE_SKIP=semi,child`: leaves those part kinds on the GS path

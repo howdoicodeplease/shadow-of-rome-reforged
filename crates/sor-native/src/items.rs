@@ -84,6 +84,10 @@ pub enum Blend {
     /// `Cs * Ad + Cd` (`ALPHA` 0x58): the same pass, weighted by the alpha
     /// already in the target.
     AddDst,
+    /// `(Cs - Cd) * FIX + Cd` (`ALPHA` 0x64): model parts fading in or out
+    /// (FIX 0x80 = 1.0). The shader scales Cs by FIX (as for `AddFix`);
+    /// the blend adds `Cd * (1 - FIX)` through the blend constant.
+    AlphaFix(u8),
 }
 
 /// `TEST.ZTST`: the GS keeps the larger Z.

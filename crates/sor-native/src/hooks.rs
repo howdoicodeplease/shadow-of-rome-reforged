@@ -139,7 +139,7 @@ pub const HOOKS: &[Hook] = &[
     h(Shadows, 0x3c1be0, "classSHADOW::shadowmap_draw (hand)", Item),
     h(Shadows, 0x3bfd60, "classSHADOW::shadowplanner_draw", Item),
     h(Shadows, 0x3c5dd0, "classSHADOW::shadowpanel_draw (hand)", Item),
-    h(Shadows, 0x3bf470, "classSHADOW::shadowreflect_draw", Packet),
+    h(Shadows, 0x3bf470, "classSHADOW::shadowreflect_draw", Item),
     h(Shadows, 0x3befa0, "classSHADOW::packet_obj_draw", Packet),
     h(Shadows, 0x3bedd0, "classSHADOW::packet_scr_draw", Packet),
     h(Shadows, 0x3bf1c0, "classSHADOW::packet_set_light", Packet),

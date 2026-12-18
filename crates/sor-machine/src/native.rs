@@ -159,6 +159,7 @@ const POST_BUILDERS: &[(u32, PostBuilder)] =
     (shadow::PLANNER_DRAW, shadow::planner),
     (shadow::PANEL_DRAW, shadow::panel),
     (shadow::SHADOWMAP_DRAW, shadow::shadowmap),
+    (shadow::REFLECT_DRAW, shadow::reflect),
     (0x304740, water::surface_draw),
     (frame::DRAW_TO_DISP, frame::draw_to_disp),
 ];
@@ -177,7 +178,7 @@ pub fn note_frame_copy(g: &mut dyn Guest, int: &[u64]) {
 pub fn pre_peek(g: &mut dyn Guest, addr: u32) -> Option<u64> {
     match addr {
         hud::DRAW => Some(hud::packet_start(g)),
-        shadow::PLANNER_DRAW | shadow::PANEL_DRAW | shadow::SHADOWMAP_DRAW => Some(shadow::packet_start(g)),
+        shadow::PLANNER_DRAW | shadow::PANEL_DRAW | shadow::SHADOWMAP_DRAW | shadow::REFLECT_DRAW => Some(shadow::packet_start(g)),
         post::APPLY_EFFECT => Some(post::packet_start(g)),
         _ => None,
     }
@@ -371,6 +372,7 @@ impl Capture {
                 // whole, its calls into the parts' chains with it: the parts
                 // can be native.
                 if self.active.as_ref().is_some_and(|a| a.hook.addr == shadow::PLANNER_DRAW
+                    || (a.hook.addr == shadow::REFLECT_DRAW && shadow::reflect_native())
                     || (a.hook.addr == shadow::SHADOWMAP_DRAW && sor_native::items::shadow_quality() > 0))
                 {
                     return;
@@ -741,6 +743,9 @@ pub fn late_camera(frame: &mut NativeFrame, ram: &mut crate::mem::Ram) {
     let (wc, ws) = (mat(model::SCENE_WC), mat(model::SCENE_WS));
     for e in frame.entries.iter_mut() {
         match &mut e.item {
+            // A floor reflection (`shadow::reflect`) keeps its mirrored
+            // camera.
+            Item::Models(set) if set.instance & 0x8000_0000 != 0 => {}
             Item::Models(set) => {
                 for d in set.draws.iter_mut() {
                     d.camera.wc = wc;
