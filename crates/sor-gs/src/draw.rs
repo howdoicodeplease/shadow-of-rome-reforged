@@ -154,6 +154,11 @@ pub struct NativeCtx {
     pub path: u8,
     /// Offsets keep whole lines only (the stable-fields fix, interlaced).
     pub whole_lines: bool,
+    /// The item carries its own draw state and its textures were resolved
+    /// at the mark (`Gs::resolve_declared`): their `TEX1`/`CLAMP` are the
+    /// context's at the mark, not the item's, so the item's own sampler
+    /// settings win.
+    pub own_state: bool,
 }
 
 /// A texture a native item's replaced packets used.

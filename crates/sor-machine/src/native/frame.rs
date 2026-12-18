@@ -34,6 +34,7 @@ const RGBAQ: u8 = 0x01;
 const UV: u8 = 0x03;
 const XYZ2: u8 = 0x05;
 const TEX0_1: u8 = 0x06;
+const TEX1_1: u8 = 0x14;
 const XYZ3: u8 = 0x0d;
 const XYOFFSET_1: u8 = 0x18;
 const FRAME_1: u8 = 0x4c;
@@ -45,11 +46,16 @@ struct Sprite {
     prim: u64,
     rgbaq: u64,
     tex0: u64,
+    tex1: Option<u64>,
     frame: Option<u64>,
     xyoffset: Option<u64>,
     uv: [u64; 2],
     xyz: [u64; 2],
     kicked: bool,
+    /// Every register written other than vertices, in order.
+    regs: Vec<(u8, u64)>,
+    /// How many of `regs` precede the sprite.
+    regs_before: usize,
 }
 
 /// Reads an A+D list (`nloop` qwords at `at`) up to its first sprite.
@@ -57,11 +63,17 @@ struct Sprite {
 /// A+D writes, or a second primitive.
 fn read_ad(g: &mut dyn Guest, at: u32, nloop: u32, prim: Option<u64>) -> Option<Sprite> {
     let mut s = Sprite { prim: prim.unwrap_or(0), ..Sprite::default() };
+    if let Some(p) = prim {
+        s.regs.push((PRIM, p));
+    }
     let mut corners = 0usize;
     for i in 0..nloop {
         let q = at + i * 16;
         let data = g.read_u32(q) as u64 | (g.read_u32(q + 4) as u64) << 32;
         let reg = g.read_u8(q + 8);
+        if !matches!(reg, XYZ2 | XYZ3 | 0x04 | 0x0c) {
+            s.regs.push((reg, data));
+        }
         if s.kicked {
             // Registers after the sprite: anything drawing is not ours.
             if matches!(reg, XYZ2 | XYZ3 | 0x04 | 0x0c) {
@@ -78,6 +90,7 @@ fn read_ad(g: &mut dyn Guest, at: u32, nloop: u32, prim: Option<u64>) -> Option<
                 }
             }
             TEX0_1 => s.tex0 = data,
+            TEX1_1 => s.tex1 = Some(data),
             FRAME_1 => s.frame = Some(data),
             XYOFFSET_1 => s.xyoffset = Some(data),
             XYZ3 if corners == 0 => {
@@ -87,6 +100,7 @@ fn read_ad(g: &mut dyn Guest, at: u32, nloop: u32, prim: Option<u64>) -> Option<
             XYZ2 if corners == 1 => {
                 s.xyz[1] = data;
                 s.kicked = true;
+                s.regs_before = s.regs.len();
             }
             0x04 | 0x0c | XYZ2 | XYZ3 => return None,
             _ => {}
@@ -154,9 +168,20 @@ fn copy(g: &mut dyn Guest, top: u32) -> Option<Built> {
     // The game ends at +9/16 (0x2009 for 512 pixels): one 1/16 texel of
     // drift over the whole span never reaches the next texel.
     let near = |d: i64, n: i64| d == n || d == n + 1;
-    if !near(u1 - u0, w) || !near(v1 - v0, h) || u0 & 15 != 8 || v0 & 15 != 8 {
-        return None;
-    }
+    let one_to_one = near(u1 - u0, w) && near(v1 - v0, h) && u0 & 15 == 8 && v0 & 15 == 8;
+    // Otherwise a scaled copy (menus and movies: 224 lines onto 256),
+    // point sampled (TEX1 is left at 0 by the packet: nearest).
+    let stretch = if one_to_one {
+        None
+    } else {
+        if s.tex1.is_some_and(|t| t & 0x1e0 != 0 || t & 1 != 0) || u1 <= u0 || v1 <= v0 {
+            return None;
+        }
+        let (ox, oy) = ((xyoffset & 0xffff) as i32, (xyoffset >> 32 & 0xffff) as i32);
+        let p = |v: u64| ((v & 0xffff) as i32 - ox, (v >> 16 & 0xffff) as i32 - oy);
+        let (a, b) = (p(s.xyz[0]), p(s.xyz[1]));
+        Some(sor_native::items::CopyStretch { x: [a.0, b.0], y: [a.1, b.1], u: [u0 as i32, u1 as i32], v: [v0 as i32, v1 as i32] })
+    };
     let tbp0 = (s.tex0 & 0x3fff) as u32;
     if tbp0 % 32 != 0 {
         return None;
@@ -167,9 +192,12 @@ fn copy(g: &mut dyn Guest, top: u32) -> Option<Built> {
             fbw: (s.tex0 >> 14 & 0x3f) as u32,
             psm: (s.tex0 >> 20 & 0x3f) as u8,
             src: [(u0 >> 4) as u32, (v0 >> 4) as u32],
+            stretch,
         },
         rect: r,
         fbmsk: (frame >> 32) as u32,
+        regs_before: s.regs_before as u32,
+        regs: s.regs,
     });
     Some(Built { item, claims: vec![top..top + 0x280], meshes: Vec::new() })
 }
@@ -200,6 +228,8 @@ fn clear(g: &mut dyn Guest, at: u32) -> Option<Built> {
         kind: FrameOpKind::Clear { rgba: [c[0], c[1], c[2], c[3]], z: (s.xyz[1] >> 32) as u32 },
         rect: r,
         fbmsk: (frame >> 32) as u32,
+        regs_before: s.regs_before as u32,
+        regs: s.regs,
     });
     Some(Built { item, claims: vec![at..at + 16], meshes: Vec::new() })
 }

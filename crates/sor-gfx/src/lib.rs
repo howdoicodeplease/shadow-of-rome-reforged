@@ -60,6 +60,8 @@ pub struct Stats {
 pub struct Frontend {
     pub gs: Gs,
     pub vif1: Vif1,
+    /// When VU1 may stay off (see [`native::Vu1Gate`]).
+    pub vu1_gate: native::Vu1Gate,
     pub stats: Stats,
     /// Input being recorded (see `record`).
     recorder: Option<record::Recorder>,
@@ -80,9 +82,12 @@ impl Frontend {
     /// from the user's own ELF at start-up; see [`ProgramTable::register`]).
     pub fn new(programs: ProgramTable) -> Self {
         let recorder = record::Recorder::from_env(&programs);
+        let mut vif1 = Vif1::new(programs);
+        vif1.free_unpacks_none = sor_native::declared::at_mark();
         Frontend {
             gs: Gs::new(),
-            vif1: Vif1::new(programs),
+            vif1,
+            vu1_gate: native::Vu1Gate::default(),
             stats: Stats::default(),
             recorder,
             native: native::NativeRouting::default(),
@@ -123,15 +128,54 @@ impl Frontend {
                 self.stats.vif1_packets += 1;
                 let native = &self.native;
                 let t_vu = self.times.is_some().then(std::time::Instant::now);
+                let active = native.active(p);
+                self.vif1.programs_off = self.vu1_gate.off() && active;
                 let outs = self.vif1.feed_owned_free(&p.data, &mut |at| native.vif_owned(p, at), &mut |at| native.vif_free(p, at));
+                let kept: usize = outs.iter().map(|(at, o)| match o {
+                    Output::Path1(g) if !native.vif_owned(p, *at) => g.len(),
+                    _ => 0,
+                }).sum();
+                self.vu1_gate.note(active, kept);
                 if let (Some(t), Some(x)) = (t_vu, self.times.as_mut()) {
                     x.0 += t.elapsed().as_nanos() as u64;
                 }
+                let mut own: Option<((u64, u32), bool)> = None;
                 for (at, out) in outs {
                     let owned = self.native.vif_owner(p, at);
                     let t0 = self.gs_prof.is_some().then(std::time::Instant::now);
                     if let Some((o, true)) = owned {
                         self.gs.mark_native(o.frame, o.anchor.0);
+                        if let Some(t) = sor_native::declared::at_mark_textures(o.frame, o.anchor.0) {
+                            self.gs.resolve_declared(&t.tex0s, t.own_sampler, t.env_tex, &t.regs, t.regs_before);
+                        }
+                    }
+                    // A declared item that carries its own state: its
+                    // packets are nothing for the GS.
+                    if let Some((o, _)) = owned {
+                        let key = (o.frame, o.anchor.0);
+                        let skip = match own {
+                            Some((k, v)) if k == key => v,
+                            _ => {
+                                let v = sor_native::declared::at_mark_textures(key.0, key.1).is_some();
+                                own = Some((key, v));
+                                v
+                            }
+                        };
+                        if skip && self.native.vif_free(p, at) {
+                            // Its image transfers still reach GS memory.
+                            if let Output::Path1(g) | Output::Skim(g) | Output::Path2(g) = &out {
+                                let path = if matches!(out, Output::Path2(_)) { 2 } else { 1 };
+                                if !g.is_empty() {
+                                    let u = sor_gs::gif::transfers_only(g).unwrap_or_else(|| g.clone());
+                                    if !u.is_empty() {
+                                        self.gs.draws_enabled = false;
+                                        self.gs.feed_path(path, &u);
+                                        self.gs.draws_enabled = true;
+                                    }
+                                }
+                            }
+                            continue;
+                        }
                     }
                     self.gs.draws_enabled = owned.is_none();
                     match out {
@@ -163,7 +207,12 @@ impl Frontend {
                 self.stats.gif_packets += 1;
                 for route in self.native.route_gif(p) {
                     match route {
-                        native::Route::Mark(o) => self.gs.mark_native(o.frame, o.anchor.0),
+                        native::Route::Mark(o) => {
+                            self.gs.mark_native(o.frame, o.anchor.0);
+                            if let Some(t) = sor_native::declared::at_mark_textures(o.frame, o.anchor.0) {
+                                self.gs.resolve_declared(&t.tex0s, t.own_sampler, t.env_tex, &t.regs, t.regs_before);
+                            }
+                        }
                         native::Route::Feed { range, draws } => {
                             let t0 = self.gs_prof.is_some().then(std::time::Instant::now);
                             self.gs.draws_enabled = draws;
@@ -234,6 +283,7 @@ impl Frontend {
             }
         }
         self.gs.vsync(field);
+        self.vu1_gate.vsync();
         if let Some(t) = self.times.as_mut() {
             t.2 += 1;
             if t.2 % 60 == 0 {

@@ -243,6 +243,7 @@ vsyncs_seen: 0,
             vregs: self.vregs,
             path: self.cur_path,
             whole_lines: self.stable_fields && self.priv_regs.interlaced(),
+            own_state: false,
         };
         self.native_at = Some(self.commands.len());
         self.native_fresh = true;
@@ -401,6 +402,9 @@ vsyncs_seen: 0,
     /// A register write (A+D, REGLIST, or a packed descriptor that takes
     /// the register format).
     pub fn write_reg(&mut self, r: u8, v: u64) {
+        if regcount_on() {
+            REGCOUNT[(!self.draws_enabled) as usize][r as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         match r {
             PRIM => {
                 self.env.prim = Prim(v & 0x7ff);
@@ -1246,6 +1250,105 @@ vsyncs_seen: 0,
     /// skipped VU1 (`sor_native::declared`): the item takes the target, depth
     /// buffer and texture the register-only packets before it set, as it
     /// would from the primitives the program would have sent.
+    /// A native item that named its textures (`sor_native::declared`):
+    /// resolves them here, at its mark, from the registers as they stand
+    /// and the palettes in memory, so none of the item's own packets need
+    /// to reach the GS model. Call right after [`Gs::mark_native`]. The
+    /// CLUT buffer is left as it was (palettes are loaded aside).
+    pub fn resolve_declared(&mut self, tex0s: &[u64], own_sampler: bool, env_tex: bool, regs: &[(bool, u8, u64, u64)], regs_before: Option<usize>) {
+        let Some(i) = self.native_at else { return };
+        let c0 = self.env.ctx[0];
+        let (texa, fogcol, path) = (self.env.texa, self.env.fogcol, self.cur_path);
+        if let Some(Command::Native { ctx, .. }) = self.commands.get_mut(i) {
+            ctx.frame = c0.frame;
+            ctx.zbuf = c0.zbuf;
+            ctx.scissor = c0.scissor;
+            ctx.texa = texa;
+            ctx.fogcol = fogcol;
+            ctx.path = path;
+            ctx.own_state = own_sampler;
+        }
+        self.native_fresh = false;
+        // The textures the context names at the mark, with the palette
+        // buffer as it is (2D lists draw with them until they write TEX0).
+        if env_tex {
+            for k in 0..2 {
+                let c = self.env.ctx[k];
+                if c.tex0.0 == 0 || !valid_setup(&c, true) {
+                    continue;
+                }
+                let (texture, clut_hash, palette) = self.texture_and_palette(&c, true);
+                if let (Some(Command::Native { ctx, .. }), Some(tx)) = (self.commands.get_mut(i), texture) {
+                    if !ctx.textures.iter().any(|n| n.tex0 == c.tex0 && n.clut_hash == clut_hash) {
+                        ctx.textures.push(crate::draw::NativeTex { tex0: c.tex0, tex1: c.tex1, clamp: c.clamp, clut_hash, texture: tx, palette });
+                    }
+                }
+            }
+        }
+        // A 2D list's register writes, in order: the context leaves the
+        // list as the GS would, each TEX0 write resolving its texture.
+        let mut target = None;
+        for (n, &(packed, reg, lo, hi)) in regs.iter().enumerate() {
+            if regs_before == Some(n) {
+                target = Some(self.env.ctx[0]);
+            }
+            let mut q = [0u8; 16];
+            q[..8].copy_from_slice(&lo.to_le_bytes());
+            q[8..].copy_from_slice(&hi.to_le_bytes());
+            if packed {
+                self.write_packed(reg, &q);
+            } else {
+                self.write_reg(reg, lo);
+            }
+            let r = if packed && reg == 0xe { (hi & 0xff) as u8 } else { reg };
+            if r == 0x06 || r == 0x07 {
+                let c = self.env.ctx[(r - 0x06) as usize];
+                if !valid_setup(&c, true) {
+                    continue;
+                }
+                let (texture, clut_hash, palette) = self.texture_and_palette(&c, true);
+                if let (Some(Command::Native { ctx, .. }), Some(tx)) = (self.commands.get_mut(i), texture) {
+                    if !ctx.textures.iter().any(|n| n.tex0 == c.tex0 && n.clut_hash == clut_hash) {
+                        ctx.textures.push(crate::draw::NativeTex { tex0: c.tex0, tex1: c.tex1, clamp: c.clamp, clut_hash, texture: tx, palette });
+                    }
+                }
+            }
+        }
+        // Frame clear/copy packets set their own target: the item draws
+        // into the context as it is at their sprite.
+        if regs_before.is_some() {
+            let c = target.unwrap_or(self.env.ctx[0]);
+            if let Some(Command::Native { ctx, .. }) = self.commands.get_mut(i) {
+                ctx.frame = c.frame;
+                ctx.zbuf = c.zbuf;
+                ctx.scissor = c.scissor;
+            }
+        }
+        let saved = (self.clut, self.cbp0, self.cbp1, self.clut_gen);
+        for &t in tex0s {
+            let mut c = c0;
+            // Levels and characters: CLD 1, load the palette this texture
+            // names (as each part's TEX0 write loads its own). 2D lists:
+            // their TEX0 writes in order with their own CLD, as the GS
+            // takes them (the buffer then stays as the list leaves it).
+            let tex0 = if env_tex { Tex0(t) } else { Tex0((t & !(7u64 << 61)) | (1u64 << 61)) };
+            c.tex0 = tex0;
+            if !valid_setup(&c, true) {
+                continue;
+            }
+            self.clut_load(tex0);
+            let (texture, clut_hash, palette) = self.texture_and_palette(&c, true);
+            if let (Some(Command::Native { ctx, .. }), Some(tx)) = (self.commands.get_mut(i), texture) {
+                if !ctx.textures.iter().any(|n| n.tex0 == Tex0(t) && n.clut_hash == clut_hash) {
+                    ctx.textures.push(crate::draw::NativeTex { tex0: Tex0(t), tex1: c.tex1, clamp: c.clamp, clut_hash, texture: tx, palette });
+                }
+            }
+        }
+        if !env_tex {
+            (self.clut, self.cbp0, self.cbp1, self.clut_gen) = saved;
+        }
+    }
+
     pub fn virtual_kick(&mut self) {
         let Some(i) = self.native_at else { return };
         let a = if self.env.prmodecont { self.env.prim } else { Prim((self.env.prim.0 & 7) | (self.env.prmode.0 & !7)) };
@@ -1427,3 +1530,11 @@ mod tests {
     }
 }
 
+
+fn regcount_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("SOR_GS_REGCOUNT").is_some())
+}
+
+/// Debug: register writes by [owned?][register] (SOR_GS_REGCOUNT).
+pub static REGCOUNT: [[std::sync::atomic::AtomicU64; 256]; 2] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 256] }; 2];

@@ -95,6 +95,18 @@ pub struct Vif1 {
     /// replaced geometry is not computed, and VU memory past the batch
     /// input keeps stale output.
     pub skim: bool,
+    /// Free data (see [`Vif1::feed_owned_free`]) unpacks nothing at all,
+    /// not even its absolute blocks: set when free items carry their own
+    /// state and their GS output is dropped (`sor_native::declared::
+    /// at_mark`), so nothing reads those blocks.
+    pub free_unpacks_none: bool,
+    /// No VU1 at all (native renderer with every item carrying its own
+    /// state, `sor_native::declared::vu1_off`): no UNPACK is done and no
+    /// program runs; an owned call leaves an empty `Path2` output (its
+    /// owner's place in the stream), a kept call nothing. Microcode
+    /// uploads (MPG) are still taken, so turning this off again later
+    /// finds the programs in place.
+    pub programs_off: bool,
     /// Testing (`SOR_PS2_SKIM_CHECK`): check each batch size the packet
     /// scan predicted for a skimmed call's successor.
     skim_check: bool,
@@ -166,6 +178,44 @@ fn unpack_bytes(cmd: u32, num: u32, cl: u32, wl: u32) -> usize {
     (elems as usize * vbits as usize).div_ceil(32) * 4
 }
 
+/// VU1 work in a VIF1 packet, without doing it: the byte offset of each
+/// program start (`MSCAL`/`MSCALF`/`MSCNT`, `true`) and each `UNPACK`
+/// (`false`), for tools that put VU1 work down to who sent it.
+pub fn vu1_work(data: &[u8], cl: u32, wl: u32) -> Vec<(usize, bool)> {
+    let w = |i: usize| -> u32 { data.get(i..i + 4).map_or(0, |s| u32::from_le_bytes([s[0], s[1], s[2], s[3]])) };
+    let (mut cl, mut wl) = (cl, wl);
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i + 4 <= data.len() {
+        let at = i;
+        let code = w(i);
+        i += 4;
+        let cmd = (code >> 24) & 0x7f;
+        let num = (code >> 16) & 0xff;
+        let imm = code & 0xffff;
+        match cmd {
+            0x01 => {
+                cl = imm & 0xff;
+                wl = (imm >> 8) & 0xff;
+            }
+            0x14 | 0x15 | 0x17 => out.push((at, true)),
+            0x20 => i += 4,
+            0x30 | 0x31 => i += 16,
+            0x4a => i += if num == 0 { 256 } else { num } as usize * 8,
+            0x50 | 0x51 => {
+                i = (i + 15) & !15;
+                i += if imm == 0 { 65536 } else { imm } as usize * 16;
+            }
+            c if c & 0x60 == 0x60 => {
+                out.push((at, false));
+                i += unpack_bytes(c, num, cl, wl);
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// A program found in micro memory (see `Vif1::progs`).
 struct Resident {
     end: usize,
@@ -188,6 +238,11 @@ impl std::fmt::Debug for Vif1 {
 }
 
 impl Vif1 {
+    /// `STCYCL` as it stands (CL, WL).
+    pub fn cycle(&self) -> (u32, u32) {
+        (self.cl, self.wl)
+    }
+
     pub fn new(table: ProgramTable) -> Self {
         Vif1 {
             mem: VuMem::new(),
@@ -215,6 +270,8 @@ impl Vif1 {
             skim: std::env::var("SOR_PS2_SKIM").map_or(true, |v| v != "0"),
             slow_unpack: false,
             skim_check: std::env::var_os("SOR_PS2_SKIM_CHECK").is_some(),
+            free_unpacks_none: false,
+            programs_off: false,
             keep_last: std::env::var("SOR_PS2_SKIM_KEEP").ok().and_then(|v| v.parse().ok()).unwrap_or(SKIM_KEEP),
             scanned: 0,
             expect_batch: None,
@@ -310,7 +367,11 @@ impl Vif1 {
                         _ => self.keep_last,
                     };
                     let entry = (cmd != 0x17).then_some(imm);
-                    if o && free(code_at) {
+                    if self.programs_off {
+                        if o {
+                            out.push(Output::Path2(Vec::new()));
+                        }
+                    } else if o && free(code_at) {
                         self.skip_call(entry, &mut out);
                     } else {
                         self.call(entry, &mut out, o, keep);
@@ -355,7 +416,7 @@ impl Vif1 {
                     // Batches (TOPS-relative) of a free call are never
                     // read; the absolute blocks (headers, A+D blocks of
                     // model[12]/[13]) are small and kept.
-                    if imm & 0x8000 != 0 && free(code_at) {
+                    if self.programs_off || ((imm & 0x8000 != 0 || self.free_unpacks_none) && free(code_at)) {
                         i += unpack_bytes(c, num, self.cl, self.wl);
                         continue;
                     }

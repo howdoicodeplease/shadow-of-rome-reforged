@@ -1,6 +1,6 @@
 [package]
 name = "sor-native-rhi"
-description = "Draws the native renderer's scene items (models, level geometry) through the native backends: rhi-vk (Vulkan) and rhi-dx12 (Direct3D 12), on the device shared with sor-render's wgpu."
+description = "Draws the native renderer's scene items (models, level geometry) through the native backends: rhi-vk (Vulkan) and rhi-dx12 (Direct3D 12)."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

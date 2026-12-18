@@ -25,6 +25,11 @@ struct U {
     // destination origin in target pixels (xy).
     colour: vec4<f32>,
     misc: vec4<f32>,
+    // Scaled copy: texel = floor(a + p * b) per axis at GS pixel p (xy = a,
+    // zw = b); stretch.x < -1e8 = 1:1 copy.
+    stretch: vec4<f32>,
+    // Target pixels per GS pixel: destination xy, source zw.
+    scale: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> u: U;
 
@@ -56,7 +61,15 @@ fn fs_clear_colour() -> @location(0) vec4<f32> {
 
 @fragment
 fn fs_copy(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-    let p = vec2<i32>(floor(pos.xy)) + vec2<i32>(u.misc.xy);
+    var p = vec2<i32>(floor(pos.xy)) + vec2<i32>(u.misc.xy);
+    if (u.stretch.x > -1e8) {
+        // The GS pixel this target pixel lies in, the texel the GS takes
+        // for it, and the same place inside that texel at source scale.
+        let q = pos.xy / u.scale.xy;
+        let g = floor(q);
+        let t = floor(u.stretch.xy + g * u.stretch.zw);
+        p = vec2<i32>(floor((t + (q - g)) * u.scale.zw));
+    }
     let c = textureLoad(src, p, 0);
     // A texture read gives 8-bit values (as the GS path's texel fetch:
     // clamp, then floor with its +0.13 rounding guard).
@@ -199,7 +212,7 @@ impl Renderer {
             self.clamp_target(enc, b, k, mem);
             self.flush(enc, b);
             let region = match &op.kind {
-                FrameOpKind::Copy { src, .. } => Some(crate::upscale::CopyRegion { dst: key, rect: [r[0], r[1], r[2], r[3]], src: [src[0], src[1]] }),
+                FrameOpKind::Copy { src, stretch: None, .. } => Some(crate::upscale::CopyRegion { dst: key, rect: [r[0], r[1], r[2], r[3]], src: [src[0], src[1]] }),
                 _ => None,
             };
             resolved = self.taa_resolve(enc, k, region);
@@ -223,6 +236,8 @@ impl Renderer {
         if x0 >= x1 || y0 >= y1 {
             return;
         }
+        let mut stretch = [-1e9f32, 0.0, 0.0, 0.0];
+        let mut scale = [sx, sy, sx, sy];
         let (kind, colour, misc) = match &op.kind {
             FrameOpKind::Clear { rgba, z } => {
                 let c = [rgba[0] as f32 / 255.0, rgba[1] as f32 / 255.0, rgba[2] as f32 / 255.0, rgba[3] as f32 / 128.0];
@@ -230,13 +245,26 @@ impl Renderer {
                 let z = (*z as f32).min(max) / 2f32.powf(zbits);
                 (0u8, c, [z, 0.0, 0.0, 0.0])
             }
-            FrameOpKind::Copy { src, .. } => {
+            FrameOpKind::Copy { src, stretch: st, .. } => {
+                // Point sampled as the GS registers describe (224 lines onto
+                // 256 in the PAL menus and movies), 2D included, as a PS2
+                // shows it. The GS path stretches the picture but lays the
+                // HUD/menu layer over 1:1, so menus differ from Original
+                // there. SOR_FRAME_STRETCH=0: 1:1 like the GS path's layer.
+                let hw = std::env::var("SOR_FRAME_STRETCH").map_or(true, |v| v != "0");
+                if let (Some(st), Some(k), true) = (st, src_key, hw) {
+                    let [[ax, bx], [ay, by]] = st.affine();
+                    stretch = [ax as f32, ay as f32, bx as f32, by as f32];
+                    let s = &self.targets[&k];
+                    scale[2] = s.tex.width() as f32 / s.width as f32;
+                    scale[3] = s.tex.height() as f32 / s.height as f32;
+                }
                 let (dx, dy) = (px(src[0], sx) as f32 - x0 as f32, px(src[1], sy) as f32 - y0 as f32);
                 (1u8, [0.0; 4], [dx, dy, 0.0, 0.0])
             }
         };
-        let mut bytes = Vec::with_capacity(32);
-        for v in colour.iter().chain(misc.iter()) {
+        let mut bytes = Vec::with_capacity(64);
+        for v in colour.iter().chain(misc.iter()).chain(stretch.iter()).chain(scale.iter()) {
             bytes.extend_from_slice(&v.to_le_bytes());
         }
         let ubuf = gpu::util::DeviceExt::create_buffer_init(

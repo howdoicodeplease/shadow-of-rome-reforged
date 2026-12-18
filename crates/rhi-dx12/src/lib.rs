@@ -36,8 +36,6 @@ pub mod pipeline;
 pub mod resource;
 #[cfg(windows)]
 pub mod swapchain;
-#[cfg(all(windows, feature = "wgpu"))]
-pub mod shared;
 
 #[cfg(windows)]
 mod context;

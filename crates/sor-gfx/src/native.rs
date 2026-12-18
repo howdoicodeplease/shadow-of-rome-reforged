@@ -75,7 +75,8 @@ impl NativeRouting {
         offset < c.end && self.owners.owner(c.tag_addr).is_some_and(|o| self.free.contains(&o))
     }
 
-    fn active(&self, p: &DmaPacket) -> bool {
+    /// Whether native items are routed in this transfer.
+    pub fn active(&self, p: &DmaPacket) -> bool {
         !self.owners.is_empty() && !p.chunks.is_empty()
     }
 
@@ -95,6 +96,11 @@ impl NativeRouting {
                 Piece::Owned { owner, data, first } => {
                     if first {
                         out.push(Route::Mark(owner));
+                    }
+                    // An item that carries its own state: its data is
+                    // nothing for the GS (resolved at the mark).
+                    if self.free.contains(&owner) && sor_native::declared::at_mark_textures(owner.frame, owner.anchor.0).is_some() {
+                        continue;
                     }
                     out.push(Route::Feed { range: data, draws: false });
                 }
@@ -174,5 +180,75 @@ mod tests {
         );
         assert_eq!(r.vif_owner(&p, 40), Some((o, false)));
         assert_eq!(r.vif_owner(&p, 70), None);
+    }
+}
+
+/// When VU1 may stay off (`sor_native::declared::vu1_off`): only after a
+/// frame that ran it with native items routed and found that the data no
+/// item owns drew nothing through VU1 (the first frame after a load still
+/// draws most of the scene the PS2 way). One frame in [`Vu1Gate::CHECK`]
+/// runs it again to check; a frame with VU1 output from kept data turns
+/// it back on until a frame without.
+#[derive(Debug, Default)]
+pub struct Vu1Gate {
+    ok: bool,
+    kept: u64,
+    active: bool,
+    frames: u64,
+}
+
+impl Vu1Gate {
+    pub const CHECK: u64 = 60;
+
+    /// Whether VU1 is off for this frame's transfers with native items.
+    pub fn off(&self) -> bool {
+        sor_native::declared::vu1_off() && self.ok && self.frames % Self::CHECK != 0
+    }
+
+    /// A transfer of this frame: whether native items were routed in it
+    /// and how many bytes of VU1 output its kept data made.
+    pub fn note(&mut self, active: bool, kept_vu1_bytes: usize) {
+        self.active |= active;
+        self.kept += kept_vu1_bytes as u64;
+    }
+
+    /// End of a frame.
+    pub fn vsync(&mut self) {
+        let ran = !self.off();
+        if !self.active {
+            self.ok = false;
+        } else if ran {
+            self.ok = self.kept == 0;
+        }
+        self.kept = 0;
+        self.active = false;
+        self.frames += 1;
+    }
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::Vu1Gate;
+
+    #[test]
+    fn off_only_after_a_clean_frame() {
+        if !sor_native::declared::vu1_off() {
+            return;
+        }
+        let mut g = Vu1Gate::default();
+        g.vsync(); // frame 0 (a check frame): nothing routed
+        assert!(!g.off());
+        g.note(true, 100); // routed, but kept data drew through VU1
+        g.vsync();
+        assert!(!g.off());
+        g.note(true, 0);
+        g.vsync();
+        assert!(g.off());
+        g.note(true, 0);
+        g.vsync();
+        assert!(g.off());
+        g.note(false, 0); // a frame with nothing routed: back on
+        g.vsync();
+        assert!(!g.off());
     }
 }

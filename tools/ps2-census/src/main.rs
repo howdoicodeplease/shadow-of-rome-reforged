@@ -75,7 +75,8 @@ const USAGE: &str = "usage: ps2-census [SCENES.ini --scene NAME | --snap FILE] (
   --top N         routines shown per section (default 25)
   --src DIR       translated game source (default crates/sor-sim/src): names the code that uses
                   the static address of a packet nobody wrote during the run
-Set SOR_NATIVE_POST (e.g. all) as for a game run: without a renderer nothing else picks the owned effects.";
+Screen effects: as the renderer with default settings (every effect with a native pass drawn natively);
+SOR_NATIVE_POST (names, ids, all, none) overrides that as in a game run.";
 
 fn parse_args() -> Result<Args, String> {
     let mut a = Args {
@@ -136,6 +137,11 @@ fn parse_args() -> Result<Args, String> {
 }
 
 fn main() {
+    // As the renderer does with default settings: every effect with a
+    // native pass is taken over and drawn natively (SOR_NATIVE_POST still
+    // overrides it).
+    sor_native::post::set_native_passes(sor_native::post::NATIVE_PASS_IDS);
+    sor_native::post::set_drawn(sor_native::post::NATIVE_PASS_IDS);
     let a = match parse_args() {
         Ok(a) => a,
         Err(e) => {
@@ -231,6 +237,10 @@ fn run(a: &Args) -> Result<(), String> {
         m.plat.hw.set_tracking(true);
     }
     let table = sor_vu1::ProgramTable::from_ram(&boot.machine().ok_or("no machine")?.ram.main);
+    // VU1 work counters (program runs, unpacks), reported at the end.
+    if std::env::var_os("SOR_VU1_PROF").is_none() {
+        std::env::set_var("SOR_VU1_PROF", "1");
+    }
     let mut fe = sor_gfx::Frontend::new(table);
     if let Some(s) = &fe_state {
         fe.load_state(s).map_err(|e| format!("graphics state: {e}"))?;
@@ -273,6 +283,22 @@ fn run(a: &Args) -> Result<(), String> {
             submit(&mut fe, pk, &mut fc);
         }
         let field = m.plat.hw.field() as u8;
+        // The front end prints and clears its VU1 counters every 60
+        // frames: move them into the census first.
+        if let Some(pr) = fe.vif1.prof.as_mut() {
+            if counting {
+                for (k, v) in pr.calls.drain() {
+                    let e = fc.census.vu1_calls.entry(k).or_default();
+                    e.0 += v.0;
+                    e.1 += v.1;
+                    e.2 += v.2;
+                }
+                for i in 0..2 {
+                    fc.census.vu1_unpacks[i] += pr.unpack[i].0;
+                }
+            }
+            **pr = Default::default();
+        }
         fe.vsync(field);
         let rest = fe.gs.take_commands();
         fc.commands(Src::default(), &rest, 0);
@@ -291,7 +317,22 @@ fn run(a: &Args) -> Result<(), String> {
     std::fs::write(out.join("hashes.txt"), &hashes).map_err(|e| e.to_string())?;
     let w = boot.machine().and_then(|m| m.writers.as_deref()).unwrap_or(&empty);
     let refs = refs::Refs::load(&a.src);
-    let report = census.report(&names, w, &refs, &p, a.top);
+    if std::env::var_os("SOR_GS_REGCOUNT").is_some() {
+        for (o, row) in sor_gs::gs::REGCOUNT.iter().enumerate() {
+            let mut v: Vec<(usize, u64)> = row.iter().enumerate().map(|(i, c)| (i, c.load(std::sync::atomic::Ordering::Relaxed))).filter(|x| x.1 > 0).collect();
+            v.sort_by_key(|x| std::cmp::Reverse(x.1));
+            eprintln!("regcount {}: {}", if o == 1 { "owned" } else { "kept" }, v.iter().map(|(r, c)| format!("{r:02x}:{:.1}", *c as f64 / p.frames as f64)).collect::<Vec<_>>().join(" "));
+        }
+    }
+    if std::env::var_os("SOR_GS_REGCOUNT").is_some() {
+        let mut v: Vec<_> = census.reg_writers.iter().collect();
+        v.sort_by_key(|x| (x.0 .0, std::cmp::Reverse(*x.1)));
+        for ((r, wr), n) in v {
+            eprintln!("regwriter {r:02x} {:.1}/frame {}", *n as f64 / census.frames.max(1) as f64, names.path(&w.path(*wr)));
+        }
+    }
+    let mut report = census.report(&names, w, &refs, &p, a.top);
+    report += &vu1_report(&census);
     std::fs::write(out.join("census.txt"), &report).map_err(|e| e.to_string())?;
     std::fs::write(out.join("census.tsv"), census.tsv(&names, w, &refs)).map_err(|e| e.to_string())?;
     let mut ft = String::from("frame\tgs_draws\tuploads\tupload_kb\towned_feeds\tnative_marks\n");
@@ -302,6 +343,50 @@ fn run(a: &Args) -> Result<(), String> {
     print!("{report}");
     eprintln!("ps2-census: wrote {}", out.display());
     Ok(())
+}
+
+/// Owned register write counts (SOR_GS_REGCOUNT), per register.
+fn regsnap() -> [u64; 0x60] {
+    let mut o = [0u64; 0x60];
+    for (i, v) in o.iter_mut().enumerate() {
+        *v = sor_gs::gs::REGCOUNT[1][i].load(std::sync::atomic::Ordering::Relaxed);
+    }
+    o
+}
+
+/// VU1 work over the whole run (program runs by kind, owned or kept, and
+/// VIF unpacks), per frame.
+fn vu1_report(c: &Census) -> String {
+    let mut s = String::from("\n== VU1 emulation (per counted frame) ==\n");
+    let fr = c.frames.max(1) as f64;
+    let _ = writeln!(s, "owned calls skipped (no VU1 run, GS takes texture only): {:.1}/frame", c.virtual_kicks as f64 / fr);
+    let _ = writeln!(s, "declared items' outputs kept from the GS entirely (textures resolved at the mark): {:.1}/frame", c.dropped_free as f64 / fr);
+    let _ = writeln!(s, "unpacks run: kept {:.1}/frame, owned {:.1}/frame", c.vu1_unpacks[0] as f64 / fr, c.vu1_unpacks[1] as f64 / fr);
+    let mut v: Vec<_> = c.vu1_calls.iter().collect();
+    v.sort_by_key(|(_, x)| std::cmp::Reverse(x.0));
+    let (mut runs, mut ns) = (0u64, 0u64);
+    for ((k, owned, mscal), (n, t, b)) in &v {
+        runs += *n;
+        ns += *t;
+        let _ = writeln!(
+            s,
+            "  program {k:?} owned={owned} {}: {:.1} runs/frame, {:.3} ms/frame, {:.1} KB GIF out/frame",
+            if *mscal { "MSCAL" } else { "MSCNT" },
+            *n as f64 / fr,
+            *t as f64 / fr / 1e6,
+            *b as f64 / fr / 1024.0
+        );
+    }
+    let _ = writeln!(s, "VU1 program runs: {:.1}/frame ({:.3} ms/frame here)", runs as f64 / fr, ns as f64 / fr / 1e6);
+    let kept_out: u64 = v.iter().filter(|((_, owned, _), _)| !*owned).map(|(_, (_, _, b))| *b).sum();
+    let _ = writeln!(
+        s,
+        "VU1 off (the game's default with native items; this census runs it to measure): would lose {:.2} KB/frame of kept program output and {:.1} owned calls/frame of items that are not free (both must be 0)",
+        kept_out as f64 / fr / 1024.0,
+        c.owned_not_free_calls as f64 / fr
+    );
+    let _ = writeln!(s, "Front-end time here (writer map on, so slower than the game): VIF1/VU1 {:.3} ms/frame, GS {:.3} ms/frame", c.ns[0] as f64 / fr / 1e6, c.ns[1] as f64 / fr / 1e6);
+    s
 }
 
 // ---------------------------------------------------------- attribution
@@ -358,6 +443,9 @@ struct Site {
     reads: u64,
     owned_feeds: u64,
     owned_bytes: u64,
+    /// VU1 work its VIF1 data still starts: [kept calls, kept unpacks,
+    /// owned calls, owned unpacks] (owned = of an item that is not free).
+    vu1: [u64; 4],
     owned_prims: u64,
     skims: u64,
     paths: u8,
@@ -384,6 +472,21 @@ struct Census {
     marks: BTreeMap<String, u64>,
     total_draws: u64,
     unknown_draws: u64,
+    /// Owned program calls skipped (no VU1 run), the GS only taking the
+    /// texture (`Gs::virtual_kick`).
+    virtual_kicks: u64,
+    /// VU1 program runs: (kind, owned, MSCAL) -> (runs, ns, GIF bytes out).
+    vu1_calls: HashMap<(Option<sor_vu1::programs::Kind>, bool, bool), (u64, u64, u64)>,
+    /// VIF unpacks run: [kept, owned].
+    vu1_unpacks: [u64; 2],
+    /// Time: [VIF1/VU1, GS feeds].
+    ns: [u64; 2],
+    /// SOR_GS_REGCOUNT: owned register writes by (register, writer).
+    reg_writers: HashMap<(u8, u32), u64>,
+    /// Outputs of declared items' packets kept from the GS entirely.
+    dropped_free: u64,
+    /// Owned program calls of items that are not free (they need VU1).
+    owned_not_free_calls: u64,
 }
 
 /// One GS event of a listed frame.
@@ -594,15 +697,80 @@ fn submit(fe: &mut sor_gfx::Frontend, p: &DmaPacket, fc: &mut FrameCtx) {
     match p.channel {
         Channel::Vif1 => {
             fe.stats.vif1_packets += 1;
+            // Who still starts VU1 work (counted, not done here).
+            if fc.counting {
+                let (cl, wl) = fe.vif1.cycle();
+                for (at, call) in sor_vu1::vif::vu1_work(&p.data, cl, wl) {
+                    let owned = fe.native.vif_owned(p, at);
+                    if owned && fe.native.vif_free(p, at) {
+                        continue;
+                    }
+                    let src = fc.src_of(p, at);
+                    if owned && call {
+                        fc.census.owned_not_free_calls += 1;
+                    }
+                    if let Some(s) = fc.site(src) {
+                        s.vu1[(owned as usize) * 2 + !call as usize] += 1;
+                    }
+                }
+            }
             let native = &fe.native;
-            let outs = fe.vif1.feed_owned(&p.data, &mut |at| native.vif_owned(p, at));
+            // Exactly as the game's front end (`Frontend::submit_routed`):
+            // items that name their textures skip VU1 (`feed_owned_free`).
+            let t_vif = std::time::Instant::now();
+            let outs = fe.vif1.feed_owned_free(&p.data, &mut |at| native.vif_owned(p, at), &mut |at| native.vif_free(p, at));
+            fc.census.ns[0] += t_vif.elapsed().as_nanos() as u64 * fc.counting as u64;
+            let mut own: Option<((u64, u32), bool)> = None;
             for (at, out) in outs {
                 let src = fc.src_of(p, at);
                 let owned = fe.native.vif_owner(p, at);
                 if let Some((o, true)) = owned {
                     fe.gs.mark_native(o.frame, o.anchor.0);
+                    if let Some(t) = sor_native::declared::at_mark_textures(o.frame, o.anchor.0) {
+                        fe.gs.resolve_declared(&t.tex0s, t.own_sampler, t.env_tex, &t.regs, t.regs_before);
+                    }
                     let c = fe.gs.take_commands();
                     fc.commands(src, &c, 0);
+                }
+                if let Some((o, _)) = owned {
+                    let key = (o.frame, o.anchor.0);
+                    let skip = match own {
+                        Some((k, v)) if k == key => v,
+                        _ => {
+                            let v = sor_native::declared::at_mark_textures(key.0, key.1).is_some();
+                            own = Some((key, v));
+                            v
+                        }
+                    };
+                    if skip && fe.native.vif_free(p, at) {
+                        fc.census.dropped_free += fc.counting as u64;
+                        // Its image transfers still reach GS memory.
+                        let (path, g) = match &out {
+                            Output::Path1(g) | Output::Skim(g) => (1usize, g),
+                            Output::Path2(g) => (2, g),
+                            Output::Unsupported { .. } => continue,
+                        };
+                        if g.is_empty() {
+                            continue;
+                        }
+                        let (u, whole) = match sor_gs::gif::transfers_only(g) {
+                            Some(u) => (u, false),
+                            None => (g.clone(), true),
+                        };
+                        if u.is_empty() {
+                            continue;
+                        }
+                        let sup0 = fe.gs.suppressed;
+                        fe.gs.draws_enabled = false;
+                        fe.gs.feed_path(path, &u);
+                        fe.gs.draws_enabled = true;
+                        let c = fe.gs.take_commands();
+                        if whole {
+                            fc.owned(src, path as u8, u.len(), fe.gs.suppressed - sup0, false);
+                        }
+                        fc.commands(src, &c, path as u8);
+                        continue;
+                    }
                 }
                 fe.gs.draws_enabled = owned.is_none();
                 let sup0 = fe.gs.suppressed;
@@ -612,6 +780,9 @@ fn submit(fe: &mut sor_gfx::Frontend, p: &DmaPacket, fc: &mut FrameCtx) {
                     Output::Path2(g) => (2, g.len(), false),
                     Output::Unsupported { .. } => (0, 0, false),
                 };
+                let t_gs = std::time::Instant::now();
+                let rc0 = regsnap();
+                let out_len = match &out { Output::Path1(g) | Output::Skim(g) | Output::Path2(g) => g.len(), _ => 0 };
                 match out {
                     Output::Path1(g) => fe.gs.feed_path(1, &g),
                     Output::Skim(g) => {
@@ -619,12 +790,27 @@ fn submit(fe: &mut sor_gfx::Frontend, p: &DmaPacket, fc: &mut FrameCtx) {
                         fe.gs.feed_path(1, &g);
                         fe.gs.skim = false;
                     }
+                    // A skipped owned call: the GS only takes the texture.
+                    Output::Path2(g) if g.is_empty() && owned.is_some() => {
+                        fe.gs.virtual_kick();
+                        fc.census.virtual_kicks += fc.counting as u64;
+                    }
                     Output::Path2(g) => fe.gs.feed_path(2, &g),
                     Output::Unsupported { hash, .. } => {
                         *fe.stats.unsupported_vu1.entry(hash).or_default() += 1;
                     }
                 }
                 fe.gs.draws_enabled = true;
+                fc.census.ns[1] += t_gs.elapsed().as_nanos() as u64 * fc.counting as u64;
+                if owned.is_some() && fc.counting {
+                    let rc1 = regsnap();
+                    for (r, (a, b)) in rc0.iter().zip(rc1.iter()).enumerate() {
+                        if b > a {
+                            *fc.census.reg_writers.entry((r as u8, src.data.max(src.via))).or_default() += b - a;
+                        }
+                    }
+                    let _ = out_len;
+                }
                 let c = fe.gs.take_commands();
                 if owned.is_some() && path != 0 {
                     fc.owned(src, path, len, fe.gs.suppressed - sup0, skim);
@@ -638,6 +824,9 @@ fn submit(fe: &mut sor_gfx::Frontend, p: &DmaPacket, fc: &mut FrameCtx) {
                 match route {
                     sor_gfx::native::Route::Mark(o) => {
                         fe.gs.mark_native(o.frame, o.anchor.0);
+                        if let Some(t) = sor_native::declared::at_mark_textures(o.frame, o.anchor.0) {
+                            fe.gs.resolve_declared(&t.tex0s, t.own_sampler, t.env_tex, &t.regs, t.regs_before);
+                        }
                         let c = fe.gs.take_commands();
                         let src = fc.src_of(p, 0);
                         fc.commands(src, &c, 3);
@@ -651,7 +840,9 @@ fn submit(fe: &mut sor_gfx::Frontend, p: &DmaPacket, fc: &mut FrameCtx) {
                             let src = fc.src_of(p, from);
                             let sup0 = fe.gs.suppressed;
                             fe.gs.draws_enabled = draws;
+                            let t_gs = std::time::Instant::now();
                             fe.gs.feed_path(3, &p.data[from..to]);
+                            fc.census.ns[1] += t_gs.elapsed().as_nanos() as u64 * fc.counting as u64;
                             fe.gs.draws_enabled = true;
                             let c = fe.gs.take_commands();
                             if !draws {
@@ -805,6 +996,23 @@ impl Census {
                 x.owned_prims as f64 / fr,
                 x.skims as f64 / fr,
                 paths(x.paths)
+            );
+            site_line(&mut s, **id, x);
+        }
+        let mut v: Vec<(&Key, &Site)> = self.sites.iter().filter(|(_, x)| x.vu1.iter().any(|&n| n > 0)).collect();
+        v.sort_by(|a, b| (b.1.vu1[0] + b.1.vu1[2]).cmp(&(a.1.vu1[0] + a.1.vu1[2])).then(b.1.vu1[1].cmp(&a.1.vu1[1])).then(a.0.cmp(b.0)));
+        let _ = writeln!(s, "\n== VU1 work still started (program calls, unpacks), by writer ==");
+        if v.is_empty() {
+            let _ = writeln!(s, "  none");
+        }
+        for (id, x) in v.iter().take(n) {
+            let _ = writeln!(
+                s,
+                "{:8.1} calls/frame {:8.1} unpacks/frame kept, {:6.1} calls {:6.1} unpacks owned (not free)",
+                x.vu1[0] as f64 / fr,
+                x.vu1[1] as f64 / fr,
+                x.vu1[2] as f64 / fr,
+                x.vu1[3] as f64 / fr
             );
             site_line(&mut s, **id, x);
         }

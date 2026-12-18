@@ -1,6 +1,6 @@
 [package]
 name = "rhi-dx12"
-description = "Direct3D 12 backend for the native renderer (windows crate): device, resources, pipelines, frames in flight, and a device shared with wgpu during the move off the GS path."
+description = "Direct3D 12 backend for the native renderer (windows crate): device, resources, pipelines, frames in flight. No wgpu."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -19,7 +19,6 @@ log = "0.4"
 [target.'cfg(windows)'.dependencies]
 gpu-allocator = { version = "0.28", default-features = false, features = ["std", "d3d12"] }
 libloading = "0.8"
-wgpu = { version = "31", optional = true }
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",
@@ -34,11 +33,6 @@ windows = { version = "0.62", features = [
     "Win32_System_Threading",
 ] }
 windows-core = "0.62"
-
-[features]
-# Wrap the D3D12 device wgpu opened (the GS-path renderer), so both draw
-# into the same textures while systems move over.
-wgpu = ["dep:wgpu"]
 
 [dev-dependencies]
 pollster = "0.4"

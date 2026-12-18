@@ -46,67 +46,234 @@ pub fn entry(g: &mut dyn Guest, int: &[u64], _seen: &Seen) -> Option<Built> {
     let this = *int.first()? as u32;
     let start = *int.last()? as u32;
     let end = g.read_u32(BUFFER_PTR);
+    let why = std::env::var_os("SOR_HUD_WHY").is_some();
     if end <= start || end - start > 0x10_0000 {
+        if why {
+            eprintln!("hud-why ot {this:x}: buffer {start:x}..{end:x} rejected");
+        }
         return None;
     }
-    let data = chain_data(g, start, end)?;
-    let ops = gif_ops(&data)?;
-    if ops.is_empty() {
+    let Some((data, spans)) = chain_data(g, start, end) else {
+        if why {
+            eprintln!("hud-why ot {this:x}: chain {start:x}..{end:x} rejected");
+            let mut p = start;
+            for _ in 0..64 {
+                let tag = g.read_u64(p);
+                eprintln!("  tag @{p:x} {tag:016x} vif {:08x} {:08x}", g.read_u32(p + 8), g.read_u32(p + 12));
+                let qwc = (tag & 0xffff) as u32;
+                match (tag >> 28) & 7 { 1 => p = p + 16 + qwc * 16, 3 | 4 => p += 16, 2 | 5 => p = ((tag >> 32) as u32) & 0x7fff_fff0, _ => break }
+            }
+        }
         return None;
+    };
+    let Some(ops) = gif_ops(&data) else {
+        if why {
+            eprintln!("hud-why ot {this:x}: gif ops rejected ({} bytes)", data.len());
+        }
+        return None;
+    };
+    // A list with no primitives (only the VU1 microcode switch the
+    // builder puts in front: MPG uploads and an init MSCAL) is still
+    // claimed: an empty item, so its program run is skipped too.
+    let mut claims: Vec<Range<u32>> = vec![start..end];
+    // Called packets outside the builder's buffer (merged when adjacent).
+    let mut extra: Vec<Range<u32>> = spans.into_iter().filter(|r| r.start < start || r.end > end).collect();
+    extra.sort_by_key(|r| r.start);
+    for r in extra {
+        match claims.last_mut() {
+            Some(l) if l.end == r.start && l.start != start => l.end = r.end,
+            _ => claims.push(r),
+        }
     }
-    let claims: Vec<Range<u32>> = vec![start..end];
+    if why {
+        eprintln!("hud-why ot {this:x}: claims {:x?} ops {}", claims, ops.len());
+    }
     Some(Built { item: Item::Ui(UiList { ot: this, ops }), claims, meshes: Vec::new() })
 }
 
-/// The GIF data of the DMA chain the builder wrote at `start`, in order:
-/// `NEXT`/`CNT` tags whose VIF words are `DIRECT`/`DIRECTHL` (or nothing),
-/// ending at the closing tag in the buffer's last quadword. `None` when the chain leaves the buffer or
-/// carries anything else.
-fn chain_data(g: &mut dyn Guest, start: u32, end: u32) -> Option<Vec<u8>> {
+/// The GIF data of the DMA chain the builder wrote at `start`, in order,
+/// and the guest ranges it read outside the builder's buffer (for the
+/// claims). The chain ends at the closing tag in the buffer's last
+/// quadword. GIF data comes from `DIRECT`/`DIRECTHL`; other VIF codes are
+/// VU1 state the list carries along (the forest's HUD sets up a VU1
+/// header between its 2D parts) and are skipped here: the item stays owned
+/// data, which the front end still runs through VIF1 with drawing off. A
+/// list that starts a VU1 program (`MSCAL`/`MSCNT`), or anything else the
+/// walk does not know, is `None` (left to the GS path).
+fn chain_data(g: &mut dyn Guest, start: u32, end: u32) -> Option<(Vec<u8>, Vec<Range<u32>>)> {
+    let why = std::env::var_os("SOR_HUD_WHY").is_some();
+    let stop = |p: u32, what: &str| {
+        if why {
+            eprintln!("  chain stop @{p:x}: {what}");
+        }
+    };
     let mut out = Vec::new();
+    let mut spans: Vec<Range<u32>> = Vec::new();
+    let mut stack: Vec<u32> = Vec::new();
+    let mut vif = VifWalk::default();
     let mut p = start;
+    // Main RAM, where DMA can reach.
+    const RAM: u32 = 0x0200_0000;
     for _ in 0..MAX_TAGS {
-        if p < start || p + 16 > end || p % 16 != 0 {
+        let inside = p >= start && p + 16 <= end;
+        if p % 16 != 0 || p < 0x10_0000 || p + 16 > RAM {
+            stop(p, "tag address");
             return None;
         }
         let tag = g.read_u64(p);
         let qwc = (tag & 0xffff) as u32;
         let id = (tag >> 28) & 7;
         let addr = ((tag >> 32) as u32) & 0x7fff_fff0;
-        let vif0 = g.read_u32(p + 8);
-        let vif1 = g.read_u32(p + 12);
-        // A VIF NOP, then DIRECT / DIRECTHL with the same size (or 0).
-        if vif0 != 0 {
-            return None;
-        }
-        match vif1 >> 24 {
-            0 if qwc == 0 => {}
-            0x50 | 0x51 if vif1 & 0xffff == qwc => {}
-            _ => return None,
-        }
         // The builder's closing tag (END, no data), which `draw` then
         // rewrites into a link to the rest of the display list.
-        if p + 16 == end && qwc == 0 {
-            return Some(out);
+        if stack.is_empty() && p + 16 == end && qwc == 0 {
+            spans.push(p..p + 16);
+            return vif.done().then_some((out, spans));
         }
-        let data = p + 16;
-        if data + qwc * 16 > end {
+        // Where this tag's data is (REF/REFS: at ADDR).
+        let data = if matches!(id, 3 | 4) { addr } else { p + 16 };
+        if data + qwc * 16 > RAM || (inside && !matches!(id, 3 | 4) && data + qwc * 16 > end) {
+            stop(p, "data range");
             return None;
         }
-        for i in 0..qwc * 4 {
-            out.extend_from_slice(&g.read_u32(data + i * 4).to_le_bytes());
+        if let Err(e) = vif.walk(g, p + 8, data, qwc, &mut out) {
+            stop(p, e);
+            return None;
+        }
+        if !inside {
+            spans.push(p..p + 16);
+        }
+        if !inside || matches!(id, 3 | 4) {
+            if qwc > 0 {
+                spans.push(data..data + qwc * 16);
+            }
         }
         match id {
             // CNT: the next tag follows the data.
             1 => p = data + qwc * 16,
             // NEXT: the next tag is at ADDR.
             2 => p = addr,
+            // REF/REFS: data at ADDR, the next tag follows this one.
+            3 | 4 => p += 16,
+            // CALL: ADDR, then back after the data.
+            5 if stack.len() < 2 => {
+                stack.push(data + qwc * 16);
+                p = addr;
+            }
+            // RET.
+            6 => match stack.pop() {
+                Some(r) => p = r,
+                None => {
+                    stop(p, "RET without CALL");
+                    return None;
+                }
+            },
             // END.
-            7 => return Some(out),
-            _ => return None,
+            7 if stack.is_empty() => {
+                spans.push(p..p + 16);
+                return vif.done().then_some((out, spans));
+            }
+            _ => {
+                stop(p, "tag id");
+                return None;
+            }
         }
     }
     None
+}
+
+/// A VIF1 code stream walked across DMA transfers: `DIRECT` payloads are
+/// collected; VU1 state codes are stepped over.
+#[derive(Default)]
+struct VifWalk {
+    /// Bytes of the current code's payload still to come, and whether it
+    /// is GIF data (`DIRECT`).
+    left: usize,
+    direct: bool,
+    cl: u32,
+    wl: u32,
+}
+
+impl VifWalk {
+    /// Whether the stream ended between codes.
+    fn done(&self) -> bool {
+        self.left == 0
+    }
+
+    /// The two VIF words of the tag at `tag_hi` (its upper half), then
+    /// `qwc` quadwords at `data`.
+    fn walk(&mut self, g: &mut dyn Guest, tag_hi: u32, data: u32, qwc: u32, out: &mut Vec<u8>) -> Result<(), &'static str> {
+        // (address, bytes) pieces of this transfer, in stream order.
+        let pieces = [(tag_hi, 8u32), (data, qwc * 16)];
+        for (base, len) in pieces {
+            let mut a = base;
+            let end = base + len;
+            while a < end {
+                if self.left > 0 {
+                    let n = (self.left as u32).min(end - a);
+                    if self.direct {
+                        for k in 0..n / 4 {
+                            out.extend_from_slice(&g.read_u32(a + k * 4).to_le_bytes());
+                        }
+                    }
+                    a += n;
+                    self.left -= n as usize;
+                    continue;
+                }
+                let code = g.read_u32(a);
+                a += 4;
+                let cmd = (code >> 24) & 0x7f;
+                let imm = code & 0xffff;
+                let num = (code >> 16) & 0xff;
+                match cmd {
+                    // NOP, STCYCL, OFFSET, BASE, ITOP, STMOD, MSKPATH3, MARK,
+                    // FLUSHE, FLUSH, FLUSHA.
+                    0x00 | 0x02..=0x07 | 0x10 | 0x11 | 0x13 => {}
+                    0x01 => {
+                        self.cl = imm & 0xff;
+                        self.wl = (imm >> 8) & 0xff;
+                    }
+                    // VU1 program runs: the forest's HUD loads the VU1
+                    // header between its 2D parts (no GIF output). The
+                    // front end still runs them (the item is not VU1-free).
+                    0x14 | 0x15 | 0x17 => {}
+                    0x20 => self.left = 4,
+                    0x30 | 0x31 => self.left = 16,
+                    // MPG: num * 8 bytes (0 = 256).
+                    0x4a => {
+                        self.left = if num == 0 { 256 * 8 } else { num as usize * 8 };
+                        self.direct = false;
+                        continue;
+                    }
+                    0x50 | 0x51 => {
+                        // The payload starts at the next quadword.
+                        if a % 16 != 0 {
+                            return Err("DIRECT not quadword aligned");
+                        }
+                        self.left = if imm == 0 { 65536 * 16 } else { imm as usize * 16 };
+                        self.direct = true;
+                        continue;
+                    }
+                    0x60..=0x7f => self.left = unpack_bytes(cmd, num, self.cl, self.wl),
+                    _ => return Err("unknown VIF code"),
+                }
+                self.direct = false;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Payload bytes of an UNPACK (`cmd`, NUM `num`) under CL/WL `cl`/`wl`
+/// (as `sor_vu1`'s VIF does).
+fn unpack_bytes(cmd: u32, num: u32, cl: u32, wl: u32) -> usize {
+    let vn = (cmd >> 2) & 3;
+    let vl = cmd & 3;
+    let n = if num == 0 { 256 } else { num };
+    let (cl1, wl1) = (cl.max(1), wl.max(1));
+    let elems = if cl1 >= wl1 { n } else { (0..n).filter(|k| k % wl1 < cl1).count() as u32 };
+    let vbits = if vl == 3 { 16 } else { (32 >> vl) * (vn + 1) };
+    (elems as usize * vbits as usize).div_ceil(32) * 4
 }
 
 /// The register writes of a GIF stream (PACKED and REGLIST packets).

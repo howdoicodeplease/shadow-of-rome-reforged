@@ -333,6 +333,8 @@ fn vu1_stage(
 ) {
     let mut ring: Option<record::Ring> = None;
     let mut ring_cfg: Option<(u32, usize)> = None;
+    vif1.free_unpacks_none = sor_native::declared::at_mark();
+    let mut gate = crate::native::Vu1Gate::default();
     let mut stats = Stats::default();
     let mut routing = crate::native::NativeRouting::default();
     while let Ok(msg) = rx.recv() {
@@ -430,11 +432,46 @@ fn vu1_stage(
                     }
                     stats.vif1_packets += 1;
                     let r = &routing;
+                    let active = r.active(&p);
+                    vif1.programs_off = gate.off() && active;
                     let outs = vif1.feed_owned_free(&p.data, &mut |at| r.vif_owned(&p, at), &mut |at| r.vif_free(&p, at));
+                    let kept: usize = outs.iter().map(|(at, o)| match o {
+                        Output::Path1(g) if !r.vif_owned(&p, *at) => g.len(),
+                        _ => 0,
+                    }).sum();
+                    gate.note(active, kept);
+                    let mut own: Option<((u64, u32), bool)> = None;
                     for (at, out) in outs {
                         let owned = routing.vif_owner(&p, at);
                         if let Some((o, true)) = owned {
                             items.push(Item::Mark(o.frame, o.anchor.0));
+                        }
+                        // A declared item that carries its own state: its
+                        // packets are nothing for the GS (its textures are
+                        // resolved at the mark).
+                        if let Some((o, _)) = owned {
+                            let key = (o.frame, o.anchor.0);
+                            let skip = match own {
+                                Some((k, v)) if k == key => v,
+                                _ => {
+                                    let v = sor_native::declared::at_mark_textures(key.0, key.1).is_some();
+                                    own = Some((key, v));
+                                    v
+                                }
+                            };
+                            if skip && routing.vif_free(&p, at) {
+                                // Its image transfers still reach GS memory.
+                                if let Output::Path1(g) | Output::Skim(g) | Output::Path2(g) = &out {
+                                    let path = if matches!(out, Output::Path2(_)) { 2 } else { 1 };
+                                    if !g.is_empty() {
+                                        let u = sor_gs::gif::transfers_only(g).unwrap_or_else(|| g.clone());
+                                        if !u.is_empty() {
+                                            items.push(Item::Path(path, u, false));
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
                         }
                         let draws = owned.is_none();
                         match out {
@@ -482,6 +519,7 @@ fn vu1_stage(
         if let Some(r) = ring.as_mut() {
             r.vsync(field);
         }
+        gate.vsync();
         let msg = ToGs {
             items,
             field,
@@ -527,7 +565,12 @@ fn gs_stage(rx: Receiver<GsMsg>, tx: SyncSender<Frame>, spare: Receiver<Box<Loca
                     gs.skim = false;
                     gs.draws_enabled = true;
                 }
-                Item::Mark(frame, anchor) => gs.mark_native(frame, anchor),
+                Item::Mark(frame, anchor) => {
+                    gs.mark_native(frame, anchor);
+                    if let Some(t) = sor_native::declared::at_mark_textures(frame, anchor) {
+                        gs.resolve_declared(&t.tex0s, t.own_sampler, t.env_tex, &t.regs, t.regs_before);
+                    }
+                }
                 Item::Writes(w) => {
                     for (addr, v) in w {
                         if let Some(off) = addr.checked_sub(sor_platform::hw::GS_PRIV_BASE) {

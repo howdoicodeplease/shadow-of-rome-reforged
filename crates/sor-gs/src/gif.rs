@@ -132,3 +132,111 @@ impl GifPath {
         }
     }
 }
+
+/// The register writes and image transfers in a whole GIF stream (A+D
+/// writes other than vertices, and IMAGE data), as a new stream without
+/// primitives: what an item that carries its own draw state still leaves
+/// behind (GS memory, and registers later packets take as they find them,
+/// such as `TEXA` from the screen effects for the HUD's 16-bit palettes).
+/// `None` when the stream does not end on a tag boundary (the caller
+/// feeds it whole). An empty result: nothing left.
+pub fn transfers_only(data: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut ad: Vec<[u8; 16]> = Vec::new();
+    let flush = |ad: &mut Vec<[u8; 16]>, out: &mut Vec<u8>| {
+        if ad.is_empty() {
+            return;
+        }
+        // PACKED, one A+D descriptor, NLOOP = writes.
+        let lo: u64 = ad.len() as u64 | (1u64 << 60);
+        let hi: u64 = 0xe;
+        out.extend_from_slice(&lo.to_le_bytes());
+        out.extend_from_slice(&hi.to_le_bytes());
+        for q in ad.drain(..) {
+            out.extend_from_slice(&q);
+        }
+    };
+    let mut at = 0usize;
+    while at + 16 <= data.len() {
+        let tag = GifTag::parse(&data[at..at + 16]);
+        at += 16;
+        match tag.flg {
+            Flg::Packed => {
+                let n = (tag.nloop * tag.nreg.max(1)) as usize;
+                if at + n * 16 > data.len() {
+                    return None;
+                }
+                for k in 0..n {
+                    let q = &data[at + k * 16..at + k * 16 + 16];
+                    if tag.reg(k as u32 % tag.nreg.max(1)) == 0xe && !matches!(q[8], 0x04 | 0x05 | 0x0c | 0x0d) {
+                        ad.push(q.try_into().unwrap_or([0; 16]));
+                    }
+                }
+                at += n * 16;
+            }
+            Flg::Reglist => {
+                let words = (tag.nloop * tag.nreg.max(1)) as usize;
+                let n = words.div_ceil(2);
+                if at + n * 16 > data.len() {
+                    return None;
+                }
+                at += n * 16;
+            }
+            Flg::Image => {
+                let n = tag.nloop as usize;
+                if at + n * 16 > data.len() {
+                    return None;
+                }
+                flush(&mut ad, &mut out);
+                // The tag again without PRE/EOP, then the data.
+                let lo: u64 = (n as u64) | (2u64 << 58);
+                out.extend_from_slice(&lo.to_le_bytes());
+                out.extend_from_slice(&0u64.to_le_bytes());
+                out.extend_from_slice(&data[at..at + n * 16]);
+                at += n * 16;
+            }
+        }
+    }
+    if at != data.len() {
+        return None;
+    }
+    flush(&mut ad, &mut out);
+    Some(out)
+}
+
+#[cfg(test)]
+mod transfers_tests {
+    use super::transfers_only;
+
+    fn q(lo: u64, hi: u64) -> Vec<u8> {
+        let mut v = lo.to_le_bytes().to_vec();
+        v.extend_from_slice(&hi.to_le_bytes());
+        v
+    }
+
+    #[test]
+    fn keeps_only_transfers() {
+        let mut d = Vec::new();
+        // A+D: XYZ2, BITBLTBUF, TRXDIR, then IMAGE 2 qwords.
+        d.extend(q(3 | 1 << 60, 0xe));
+        d.extend(q(6, 0x05));
+        d.extend(q(0x1234, 0x50));
+        d.extend(q(0, 0x53));
+        d.extend(q(2 | 2 << 58, 0));
+        d.extend(q(1, 2));
+        d.extend(q(3, 4));
+        let o = transfers_only(&d).unwrap();
+        let mut want = Vec::new();
+        want.extend(q(2 | 1 << 60, 0xe));
+        want.extend(q(0x1234, 0x50));
+        want.extend(q(0, 0x53));
+        want.extend(q(2 | 2 << 58, 0));
+        want.extend(q(1, 2));
+        want.extend(q(3, 4));
+        assert_eq!(o, want);
+        assert_eq!(transfers_only(&d[..d.len() - 16]), None);
+        assert_eq!(transfers_only(&q(1 | 1 << 60, 0xe).into_iter().chain(q(6, 0x0d)).collect::<Vec<_>>()), Some(Vec::new()));
+        // Packed vertex data (RGBAQ, XYZ2) is dropped.
+        assert_eq!(transfers_only(&q(1 | 2 << 60, 0x51).into_iter().chain(q(1, 1)).chain(q(2, 2)).collect::<Vec<_>>()), Some(Vec::new()));
+    }
+}

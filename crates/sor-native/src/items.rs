@@ -565,6 +565,16 @@ pub struct FrameOp {
     pub rect: [u32; 4],
     /// `FRAME.FBMSK`: bits of the target pixel kept.
     pub fbmsk: u32,
+    /// The packet's register writes other than vertices (register, value),
+    /// in order: the GS context keeps what the packet leaves for what is
+    /// drawn after it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub regs: Vec<(u8, u64)>,
+    /// How many of `regs` come before the sprite: the target is the
+    /// context then (the copy packet sets the display buffer, draws, and
+    /// sets the draw buffer back).
+    #[serde(default)]
+    pub regs_before: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -573,8 +583,41 @@ pub enum FrameOpKind {
     /// (GS units), when the depth buffer at the mark is written.
     Clear { rgba: [u8; 4], z: u32 },
     /// Copies the frame buffer at page `fbp` (pixel `src` at the rectangle's
-    /// top-left) 1:1 into the rectangle.
-    Copy { fbp: u32, fbw: u32, psm: u8, src: [u32; 2] },
+    /// top-left) 1:1 into the rectangle, or scaled by `stretch`.
+    Copy {
+        fbp: u32,
+        fbw: u32,
+        psm: u8,
+        src: [u32; 2],
+        /// A scaled copy (menus and movies stretch 224 lines to 256):
+        /// point sampled as the GS does it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stretch: Option<CopyStretch>,
+    },
+}
+
+/// A scaled display copy: the sprite's corners and texture coordinates as
+/// the GS takes them, all in 1/16 units (positions with `XYOFFSET` taken
+/// off). The GS samples pixel `p` (1/16 position `16 p`) at
+/// `u0 + (16 p - x0) (u1 - u0) / (x1 - x0)`, texel `floor(u / 16)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CopyStretch {
+    pub x: [i32; 2],
+    pub y: [i32; 2],
+    pub u: [i32; 2],
+    pub v: [i32; 2],
+}
+
+impl CopyStretch {
+    /// Texel offset at GS pixel 0 and texels per pixel, per axis:
+    /// texel(p) = floor(a + p * b).
+    pub fn affine(&self) -> [[f64; 2]; 2] {
+        let ax = |p: [i32; 2], t: [i32; 2]| {
+            let k = f64::from(t[1] - t[0]) / f64::from((p[1] - p[0]).max(1));
+            [(f64::from(t[0]) - f64::from(p[0]) * k) / 16.0, k]
+        };
+        [ax(self.x, self.u), ax(self.y, self.v)]
+    }
 }
 
 /// One model part drawn into the planar shadow mask

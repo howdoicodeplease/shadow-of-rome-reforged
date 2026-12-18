@@ -501,7 +501,7 @@ impl Capture {
             // the GS model (`sor_native::declared`).
             for (i, e) in f.entries.iter().enumerate() {
                 if let Some(t) = sor_native::declared::textures(&e.item) {
-                    sor_native::declared::put(f.frame, i as u32, t);
+                    sor_native::declared::put(f.frame, i as u32, &e.item, t);
                 }
             }
             sor_native::declared::retire_before(f.frame.saturating_sub(16));

@@ -1,6 +1,6 @@
 [package]
 name = "sor-native"
-description = "Native renderer for the game's own rendering systems: draw items recorded at the game's draw functions, drawn with wgpu (D3D12/Vulkan) into the same targets sor-render uses. No game data."
+description = "Native renderer for the game's own rendering systems: draw items recorded at the game's draw functions, drawn with the engine's own GPU layer (sor-gpu: Vulkan/D3D12) into the same targets sor-render uses. No game data."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

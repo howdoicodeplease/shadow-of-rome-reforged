@@ -36,6 +36,14 @@ pub(crate) fn native_passes() -> u32 {
     crate::post_glow::IDS | crate::post_color::IDS | crate::post_edge::IDS
 }
 
+#[cfg(test)]
+mod pass_ids_tests {
+    #[test]
+    fn sor_native_knows_the_passes() {
+        assert_eq!(super::native_passes(), sor_native::post::NATIVE_PASS_IDS);
+    }
+}
+
 /// Textures and pipelines the native effects keep between frames.
 #[derive(Default)]
 pub(crate) struct PostPool {

@@ -23,8 +23,6 @@ pub mod resource;
 pub mod rt;
 pub mod shader;
 pub mod swapchain;
-#[cfg(feature = "wgpu")]
-pub mod shared;
 
 use ash::vk;
 use std::ffi::{c_char, CStr};

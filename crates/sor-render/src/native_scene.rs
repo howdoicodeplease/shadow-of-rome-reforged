@@ -957,7 +957,11 @@ impl NativeScene {
         }
         self.textures.insert(t.id, frame);
         m.texture = Some(TexRef::Native(t.id));
-        m.repeat = nt.clamp.wms() == 0 && nt.clamp.wmt() == 0;
+        // Items with their own state keep their own wrap mode (the
+        // context's CLAMP at the mark is not theirs).
+        if !ctx.own_state {
+            m.repeat = nt.clamp.wms() == 0 && nt.clamp.wmt() == 0;
+        }
         true
     }
 }
