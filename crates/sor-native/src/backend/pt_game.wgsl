@@ -97,6 +97,7 @@ fn fs_pt(i: PtPreOut) -> PtPreTargets {
     var metal = pd.params.y;
     var ao = 1.0;
     var bump = 1.0;
+    var sss = 0.0;
     if pd.maps.x >= 0.0 {
         let layer = i32(pd.maps.x) * 2;
         let bits = u32(pd.maps.y);
@@ -122,6 +123,10 @@ fn fs_pt(i: PtPreOut) -> PtPreTargets {
         if (bits & 8u) != 0u {
             ao = orm.b;
         }
+        // Skin (subsurface scattering), models only.
+        if (bits & 16u) != 0u && pd.params.z <= 0.75 {
+            sss = orm.a;
+        }
     }
     var albedo = pd.base.rgb;
     if pd.pt.x >= 0.0 {
@@ -139,7 +144,8 @@ fn fs_pt(i: PtPreOut) -> PtPreTargets {
     rough = mix(rough, 0.05, wet);
     o.normal_rough = vec4<f32>(pbr_oct_encode(n), rough, metal);
     o.info = vec4<f32>(pd.params.z, pd.params.w, ao, bump * 0.5);
-    o.albedo = vec4<f32>(clamp(albedo, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+    // a: 1 - skin amount (1 = no subsurface scattering).
+    o.albedo = vec4<f32>(clamp(albedo, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0 - sss);
     // Baked light: levels' vertex colour (a = 1); characters' game vertex
     // light (a = 0.5, `pt.y` 0.5), so they keep the PS2's lighting share.
     o.bake = select(vec4<f32>(0.0), vec4<f32>(i.color.rgb, select(0.5, 1.0, pd.pt.y > 0.75)), pd.pt.y > 0.25);

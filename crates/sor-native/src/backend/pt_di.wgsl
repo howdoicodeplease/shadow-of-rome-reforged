@@ -136,6 +136,45 @@ fn di_initial(@builtin(global_invocation_id) id: vec3<u32>) {
     textureStore(out_di, p, vec4<f32>(f32(r.y), di_weight(r), r.m, r.p));
 }
 
+// Ray-traced subsurface scattering for skin (disk projection): per colour
+// channel, a point at a distance drawn from that channel's scattering
+// profile (exponential, mean = the skin's mean free path: red reaches
+// furthest) is found on the surface around this one by a short probe ray
+// along -n; the light arriving there (same light sample, shadowed) stands
+// in for this point's. Lit skin bleeds red into shadow edges and thin
+// parts (ears, nose) glow. Units: the game's (~cm). `pt.counts3.z` =
+// radius scale x 1000.
+fn pt_skin_light(s: PtSurf, light: u32, w: f32, here: vec3<f32>) -> vec3<f32> {
+    let mfp = vec3<f32>(0.367, 0.137, 0.068) * (f32(pt.counts3.z) / 1000.0);
+    let basis = rt_basis(s.n);
+    var out = here;
+    for (var k = 0u; k < 3u; k += 1u) {
+        let u = pt_rand2();
+        let d = mfp[k];
+        let rad = min(-d * log(max(1.0 - u.x, 1e-4)), 4.0 * d);
+        let a = 6.2831853 * u.y;
+        let t = basis[0] * cos(a) + basis[1] * sin(a);
+        let o = s.pos + s.n * rad + t * rad;
+        let hit = trace(o, -s.n, 2.0 * rad + ray_bias(s.pos), MASK_ALL, false);
+        if hit.kind == RAY_QUERY_INTERSECTION_NONE {
+            continue;
+        }
+        let y = surface_at(hit, o, -s.n);
+        var ny = y.normal;
+        if dot(ny, s.n) < 0.0 {
+            ny = -ny;
+        }
+        let ls = pt_light_at(light, y.position);
+        let c = dot(ny, ls.l);
+        var e = 0.0;
+        if c > 0.0 && pt_visible(y.position, ny, ls) {
+            e = ls.li[k] * c * w;
+        }
+        out[k] = e;
+    }
+    return out;
+}
+
 @compute @workgroup_size(8, 8)
 fn di_spatial(@builtin(global_invocation_id) id: vec3<u32>) {
     let p = vec2<i32>(id.xy);
@@ -192,6 +231,11 @@ fn di_spatial(@builtin(global_invocation_id) id: vec3<u32>) {
         if c > 0.0 && pt_visible(s.pos, s.n, ls) {
             diff = ls.li * (c * w);
             spec = ls.li * pt_spec_brdf(s.n, s.v, ls.l, s.f0, s.rough) * w;
+        }
+        // Skin: light that entered nearby and scattered under the skin.
+        let skin = 1.0 - textureLoad(g_albedo, p, 0).a;
+        if pt.counts3.y > 0u && skin > 0.02 {
+            diff = mix(diff, pt_skin_light(s, u32(r.y), w, diff), skin);
         }
     }
     let sa = pt_spec_albedo(s);

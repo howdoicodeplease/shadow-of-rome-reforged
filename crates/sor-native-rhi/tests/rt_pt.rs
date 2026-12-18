@@ -829,3 +829,37 @@ fn reflection_reuse_keeps_reflections() {
     assert!(m_on > m_off * 0.75 && m_on < m_off * 1.3, "reuse changed the mean: {m_off} -> {m_on}");
     assert!(d_on < d_off, "reuse is steadier: {d_off} -> {d_on}");
 }
+
+/// Skin subsurface scattering: only on models with a skin map, finite,
+/// keeps the light's total about the same, and really runs.
+#[test]
+fn skin_scattering_spreads_light_on_skin() {
+    let Some(mut gpu) = gpu() else { return };
+    let mut a = arena();
+    // The light in front of the wall (the arena's sits in its plane).
+    let l = &mut a.stage.draws[0].lights;
+    (l.lv[0][0], l.lv[1][0], l.lv[2][0]) = (-6.0, 12.0, 18.0);
+    let f = Frame::new(&mut gpu);
+    let skin = vec![0xffff_ffffu32; 16];
+    let mut shade = |sss: f32| -> Vec<[f32; 4]> {
+        let mut rt = new_rt(&mut gpu, &a);
+        rt.add_texture_maps(TEX, &[sor_native::rt::game::PackMap { kind: "sss", width: 4, height: 4, texels: &skin }]);
+        rt.set_path_tracing(true);
+        rt.pt_settings = PtSettings { skin_sss: sss, ..PtSettings::default() };
+        run(&mut gpu, &mut rt, &a, &f, 24);
+        let o = rt.pt_view_outputs().unwrap();
+        rgba16(&mut gpu, o.diffuse_illumination)
+    };
+    let off = shade(0.0);
+    let on = shade(20.0);
+    let (mut s_off, mut s_on, mut changed) = (0.0f32, 0.0f32, 0u32);
+    for (x, y) in off.iter().zip(&on) {
+        assert!(y[0].is_finite() && y[1].is_finite() && y[2].is_finite(), "{y:?}");
+        s_off += x[0] + x[1] + x[2];
+        s_on += y[0] + y[1] + y[2];
+        changed += ((x[0] - y[0]).abs() > 0.05) as u32;
+    }
+    eprintln!("skin scattering: total off {s_off:.1} on {s_on:.1}, {changed} pixels changed");
+    assert!(changed > 5, "scattering ran on the skinned wall");
+    assert!(s_on > s_off * 0.75 && s_on < s_off * 1.25, "{s_off} -> {s_on}");
+}

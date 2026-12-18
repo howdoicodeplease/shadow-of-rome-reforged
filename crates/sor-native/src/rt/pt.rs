@@ -99,6 +99,9 @@ pub struct PtSettings {
     pub blue_noise: bool,
     /// Reflection path reuse (`ptspecreuse`; also needs [`spec_reuse_on`]).
     pub spec_reuse: bool,
+    /// Skin subsurface scattering radius scale (`ptsss`; 0 off); the
+    /// F1 row ([`skin_sss`]) scales it again.
+    pub skin_sss: f32,
 }
 
 impl Default for PtSettings {
@@ -122,6 +125,7 @@ impl Default for PtSettings {
             sharc: true,
             blue_noise: true,
             spec_reuse: true,
+            skin_sss: 1.0,
             history: 32.0,
             firefly_clamp: 16.0,
             max_distance: 20_000.0,
@@ -171,6 +175,7 @@ impl PtSettings {
                 "ptsharc" => self.sharc = v != 0.0,
                 "ptblue" => self.blue_noise = v != 0.0,
                 "ptspecreuse" => self.spec_reuse = v != 0.0,
+                "ptsss" => self.skin_sss = v.max(0.0),
                 "pthist" => self.history = v.max(1.0),
                 "ptclamp" => self.firefly_clamp = v.max(0.01),
                 "ptbias" => self.bias = v.max(0.0),
@@ -308,6 +313,22 @@ const FLAG_DENOISE: u32 = 4;
 const FLAG_SHARC: u32 = 8;
 const FLAG_BLUE: u32 = 16;
 const FLAG_SPEC_REUSE: u32 = 32;
+
+/// F1 > Display > "Skin subsurface scattering" (path tracing): 0 off, 1
+/// real skin's scattering distances, 2 strong (x3, reads at game camera
+/// distances). Needs the skin maps of a material pack (`_sss`).
+/// `SOR_PT_SSS` = 0/1/2 overrides.
+static SKIN_SSS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
+
+pub fn set_skin_sss(mode: u8) {
+    SKIN_SSS.store(mode.min(2), std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn skin_sss() -> u8 {
+    static ENV: std::sync::OnceLock<Option<u8>> = std::sync::OnceLock::new();
+    ENV.get_or_init(|| std::env::var("SOR_PT_SSS").ok().and_then(|v| v.trim().parse::<u8>().ok()).map(|v| v.min(2)))
+        .unwrap_or_else(|| SKIN_SSS.load(std::sync::atomic::Ordering::Relaxed))
+}
 
 /// F1 > Display > "Reflection path reuse" (path tracing): glossy
 /// reflections reuse last frame's reflected paths (ReSTIR, reconnection
@@ -714,7 +735,10 @@ impl PtView {
             reuse: [s.di_history.max(1.0), s.gi_history.max(1.0), s.spatial_radius.max(1.0), s.spec_max_roughness],
             sky: [input.sky[0], input.sky[1], input.sky[2], s.fill.clamp(0.0, 1.0)],
             misc: [s.firefly_clamp.max(0.01), s.history.max(1.0), s.exposure, s.max_distance],
-            counts3: [dirs, 0, 0, 0],
+            counts3: {
+                let scale = s.skin_sss * [0.0, 1.0, 3.0][skin_sss() as usize];
+                [dirs, (scale > 0.0) as u32, (scale * 1000.0).round() as u32, 0]
+            },
         };
         gpu.write_buffer(self.params_buf, 0, bytemuck::bytes_of(&params));
 

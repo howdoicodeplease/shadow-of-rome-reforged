@@ -3067,8 +3067,8 @@ impl MapStore {
     /// Err(()) when every slot is in use this frame (try again later).
     fn add(&mut self, maps: &[PackMap]) -> Result<Option<MapInfo>, ()> {
         let find = |k: &str| maps.iter().find(|m| m.kind == k && m.width > 0 && m.height > 0 && m.texels.len() >= (m.width * m.height) as usize);
-        let (normal, rough, metal, ao) = (find("normal"), find("roughness"), find("metal"), find("ao"));
-        let bits = normal.is_some() as u32 | (rough.is_some() as u32) << 1 | (metal.is_some() as u32) << 2 | (ao.is_some() as u32) << 3;
+        let (normal, rough, metal, ao, sss) = (find("normal"), find("roughness"), find("metal"), find("ao"), find("sss"));
+        let bits = normal.is_some() as u32 | (rough.is_some() as u32) << 1 | (metal.is_some() as u32) << 2 | (ao.is_some() as u32) << 3 | (sss.is_some() as u32) << 4;
         if bits == 0 {
             return Ok(None);
         }
@@ -3107,9 +3107,11 @@ impl MapStore {
             let r = rough.map_or(204, |m| at(m, i) as u8);
             let me = metal.map_or(0, |m| at(m, i) as u8);
             let o = ao.map_or(255, |m| at(m, i) as u8);
+            // Skin (subsurface scattering amount) in alpha.
+            let sc = sss.map_or(0, |m| at(m, i) as u8);
             rs += r as u64;
             ms += me as u64;
-            b[i * 4..i * 4 + 4].copy_from_slice(&[r, me, o, 255]);
+            b[i * 4..i * 4 + 4].copy_from_slice(&[r, me, o, sc]);
         }
         if !reuse && slot >= self.cap {
             // The GPU array is remade with every layer at the next sync.

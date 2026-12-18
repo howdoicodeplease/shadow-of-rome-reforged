@@ -162,6 +162,8 @@ enum Item {
     OpacityMicromaps,
     /// Path tracing reflection path reuse (`Display::reflection_reuse`).
     ReflectionReuse,
+    /// Path tracing skin subsurface scattering (`Display::skin_sss`).
+    SkinScattering,
     /// Anti-aliasing off / TAA / DLSS / FSR / XeSS / FSR 1 (`Display::anti_aliasing`).
     AntiAliasing,
     /// Upscaler render resolution (`Display::upscaling`).
@@ -417,7 +419,8 @@ fn items(tab: usize) -> Vec<Item> {
                 v.insert(i + 1, RadianceCache);
                 v.insert(i + 2, BlueNoise);
                 v.insert(i + 3, ReflectionReuse);
-                v.insert(i + 4, OpacityMicromaps);
+                v.insert(i + 4, SkinScattering);
+                v.insert(i + 5, OpacityMicromaps);
             }
             // Crowd in ray tracing, after Detailed crowd (own lines).
             if let Some(i) = v.iter().position(|x| matches!(x, DetailedCrowd)) {
@@ -1015,6 +1018,10 @@ impl SettingsMenu {
             }
             Item::ReflectionReuse => {
                 d.reflection_reuse = !d.reflection_reuse;
+                d.apply_world();
+            }
+            Item::SkinScattering => {
+                d.skin_sss = (d.skin_sss + 1) % 3;
                 d.apply_world();
             }
             Item::RayTracingStyle => {
@@ -2799,6 +2806,7 @@ fn save(item: Item, ctx: &mut Ctx) {
         | Item::BlueNoise
         | Item::OpacityMicromaps
         | Item::ReflectionReuse
+        | Item::SkinScattering
         | Item::AntiAliasing
         | Item::Upscaling
         | Item::FrameGen
@@ -2932,6 +2940,7 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::BlueNoise => "Blue-noise sampling".into(),
         Item::OpacityMicromaps => "Opacity micromaps".into(),
         Item::ReflectionReuse => "Reflection path reuse".into(),
+        Item::SkinScattering => "Skin subsurface scattering".into(),
         Item::AntiAliasing => "Anti-aliasing".into(),
         Item::Upscaling => "Upscaling".into(),
         Item::FrameGen => "Frame generation".into(),
@@ -3118,6 +3127,7 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         Item::BlueNoise => if d.blue_noise { "On" } else { "Off" }.into(),
         Item::OpacityMicromaps => if d.opacity_micromaps { "On" } else { "Off" }.into(),
         Item::ReflectionReuse => if d.reflection_reuse { "On" } else { "Off" }.into(),
+        Item::SkinScattering => ["Off", "On", "Strong"][d.skin_sss.min(2) as usize].into(),
         Item::AntiAliasing => match d.anti_aliasing {
             sor_render::AntiAliasing::Off => "Off",
             sor_render::AntiAliasing::Taa => "TAA",
@@ -3378,6 +3388,7 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::Materials => "Shades characters, weapons, floors and walls with full materials: bumps from normal maps, soft light through skin (subsurface scattering), shine on metal, leather and stone, and darker cracks. Needs the material pack from Make materials.bat and the Vulkan or DX12 renderer. Off draws them exactly as the game does; the Original effects preset turns it off.".into(),
         Item::Parallax => "Gives floors and walls real depth: sand, stone and brick show relief that shifts with the camera (parallax occlusion mapping). Uses a texture pack's height maps, or reads them from the textures. Native renderer only; the Original effects preset turns it off.".into(),
         Item::PathTracing => "Lights the 3D with path tracing: the sun, torches and other lights cast real shadows from everything, light bounces between surfaces and shiny parts get traced reflections. It replaces the game's own lighting, so it looks less like the original. Needs a GPU with ray tracing (Vulkan for now); heavy. Off keeps the original lighting.".into(),
+        Item::SkinScattering => "Path tracing lets light soak into skin and come out a little further on: for each skin pixel it traces short rays to nearby points on the surface, with red travelling furthest, as in real skin. Shadow edges on faces and arms turn soft and warm (light shining through thin parts like ears is not done yet). On: real skin's distances. Strong: three times further, which shows more at the game's camera distances. Needs the skin maps of the material pack (mods\\pbr-materials). Off: skin lit like any other surface. Only matters with Path tracing on.".into(),
         Item::ReflectionReuse => "Path tracing lets each glossy reflection (polished metal, wet stone, armour) reuse the reflected paths it found last frame, re-weighted for this frame's view (ReSTIR path reuse). Same reflections on average with less flicker and noise, for a small cost (a few more textures read and written). Mirror-like surfaces are left as they are. Off: each frame's reflection rays alone. Only matters with Path tracing on.".into(),
         Item::OpacityMicromaps => "Ray tracing marks which parts of see-through models (hair, banners, crowd cards, grates) are solid or empty, once per model, so the graphics card skips them itself instead of asking the shader for the texture at every hit. Same picture, faster rays. Needs Vulkan and a card that supports it (for example NVIDIA RTX 40 and 50 series); elsewhere it does nothing. Off: every hit on those models is checked in the shader, as before.".into(),
         Item::BlueNoise => "Path tracing spreads its first random choices per pixel (bounce and reflection directions, which light to sample, soft-shadow jitter) as blue noise across the screen and over frames, instead of plain random. The light is the same on average; the leftover noise is finer and evenly spread, so the denoiser (or Ray Reconstruction) gets a cleaner, steadier picture. Off: plain random, as before. Only matters with Path tracing on.".into(),
