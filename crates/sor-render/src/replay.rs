@@ -323,9 +323,7 @@ impl Renderer {
         // as it did, display copy included (it carries the previous
         // picture, which the frame may read).
         self.restore_before();
-        if let Some(be) = self.scene.backend.as_mut() {
-            be.replay_begin();
-        }
+        self.scene.motion_replay_begin();
         self.execute(&kept.cmds, &kept.mem);
         // The display copy last, so the shown buffer holds this frame
         // (made the way the game makes it: its copy may filter). The game
@@ -348,9 +346,7 @@ impl Renderer {
         }
         // Every target and depth buffer as the real frame left them.
         self.restore_after();
-        if let Some(be) = self.scene.backend.as_mut() {
-            be.replay_end();
-        }
+        self.scene.motion_replay_end();
         self.taa_replay_end(taa_saved);
         self.replay.alpha = None;
         self.replay.skip = None;
@@ -529,8 +525,11 @@ impl Renderer {
         // Photo mode's free camera (`access`): every 3D item moved the same.
         let item = crate::access::photo_move(item);
         self.replay.cam_move = first_move;
-        if let Some(be) = self.scene.backend.as_mut() {
-            for (part, joints, ws) in motion {
+        for (part, joints, ws) in motion {
+            if let Some(r) = self.scene.rhi.as_mut() {
+                r.prep().set_motion_prev(part, joints.clone(), ws);
+            }
+            if let Some(be) = self.scene.backend.as_mut() {
                 be.set_motion_prev(part, joints, ws);
             }
         }

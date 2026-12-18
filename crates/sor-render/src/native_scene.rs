@@ -38,7 +38,7 @@ impl Rhi {
         sor_native_rhi::supports(item)
     }
 
-    fn prep(&mut self) -> &mut sor_native_rhi::Prep {
+    pub(crate) fn prep(&mut self) -> &mut sor_native_rhi::Prep {
         match self {
             Rhi::Vk(r) => &mut r.prep,
             #[cfg(windows)]
@@ -464,10 +464,11 @@ impl Renderer {
     }
 
     fn scene_encode(&mut self, enc: &mut gpu::CommandEncoder, p: &Prep, item: Item) {
-        // Anti-aliasing: models and levels go through wgpu, which writes
-        // motion vectors (`taa`).
+        // Anti-aliasing / motion blur: models and levels write motion
+        // vectors (`taa`), on the native backend too unless
+        // SOR_RHI_MOTION=0 (then through the fallback backend).
         let mv_item = matches!(item, Item::Models(_) | Item::Model(_) | Item::Stage(_));
-        if self.scene.rhi.as_ref().is_some_and(|r| r.supports(&item)) && !(mv_item && self.taa_wgpu()) {
+        if self.scene.rhi.as_ref().is_some_and(|r| r.supports(&item)) && !(mv_item && self.taa_wgpu() && !rhi_motion()) {
             self.rhi_encode(enc, p, item);
             return;
         }
@@ -494,6 +495,22 @@ impl Renderer {
         if self.scene.waiting.as_ref().is_some_and(|q| q.key != p.key || q.zkey != p.zkey) {
             self.rhi_flush(enc);
         }
+        // Motion vectors: made or cleared (first use in a frame) before the
+        // waiting items, which never write them.
+        let mv_item = matches!(item, Item::Models(_) | Item::Model(_) | Item::Stage(_));
+        let motion = if mv_item && self.taa_wgpu() {
+            self.taa_motion(enc, p.key, p.zkey);
+            self.taa_motion_texture(p.key)
+        } else {
+            None
+        };
+        if let (Some(m), Some(q)) = (motion.as_ref(), self.scene.waiting.as_mut()) {
+            if q.motion.as_ref().is_some_and(|o| o.0 != m.0) {
+                self.rhi_flush(enc);
+            } else if q.motion.is_none() {
+                q.motion = motion.clone();
+            }
+        }
         let q = self.scene.waiting.get_or_insert_with(|| Pending {
             key: p.key,
             zkey: p.zkey,
@@ -501,7 +518,11 @@ impl Renderer {
             gs_size: [p.tw as f32, p.th as f32],
             zpsm: p.zpsm,
             items: Vec::new(),
+            motion: None,
         });
+        if q.motion.is_none() {
+            q.motion = motion;
+        }
         q.items.push(item);
         self.work[0] += 1;
     }
@@ -550,6 +571,7 @@ impl Renderer {
                     color: &t.tex,
                     color_view: &t.view,
                     depth: Some((&d._tex, &d.view)),
+                    motion: q.motion.as_ref().map(|(t, v)| (t, v)),
                     t: target,
                 };
                 if let Some(cb) = r.encode(&vt, &items) {
@@ -564,7 +586,7 @@ impl Renderer {
                 let mut cbs = std::mem::take(&mut self.scene.queued);
                 cbs.push(done.finish());
                 self.queue.submit(cbs);
-                let dt = sor_native_rhi::dx12::DxTarget { color: &t.tex, depth: Some(&d._tex), t: target };
+                let dt = sor_native_rhi::dx12::DxTarget { color: &t.tex, depth: Some(&d._tex), motion: q.motion.as_ref().map(|m| &m.0), t: target };
                 r.encode(&dt, &items);
             }
         }
@@ -601,7 +623,7 @@ impl Renderer {
         ctx: &NativeCtx,
         mem: &LocalMemory,
     ) {
-        let rhi = self.scene.rhi.is_some() && !self.taa_wgpu();
+        let rhi = self.scene.rhi.is_some() && !(self.taa_wgpu() && !rhi_motion());
         if rhi {
             self.rhi_flush_unless_joins(enc, b, ctx);
         }
@@ -663,7 +685,7 @@ impl Renderer {
         ctx: &NativeCtx,
         mem: &LocalMemory,
     ) {
-        let rhi = self.scene.rhi.is_some() && !self.taa_wgpu();
+        let rhi = self.scene.rhi.is_some() && !(self.taa_wgpu() && !rhi_motion());
         if rhi {
             self.rhi_flush_unless_joins(enc, b, ctx);
         }
@@ -809,6 +831,16 @@ struct Pending {
     gs_size: [f32; 2],
     zpsm: u8,
     items: Vec<Item>,
+    /// The motion-vector target models/levels among `items` write.
+    motion: Option<(gpu::Texture, gpu::TextureView)>,
+}
+
+/// Models and levels with motion vectors (anti-aliasing, upscalers,
+/// motion blur) on the native backend; SOR_RHI_MOTION=0 sends them through
+/// the fallback backend as before.
+pub(crate) fn rhi_motion() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("SOR_RHI_MOTION").map_or(true, |v| v != "0"))
 }
 
 struct Prep {
@@ -939,6 +971,29 @@ impl NativeScene {
     pub(crate) fn backend_begin_frame(&mut self, jitter: [f32; 2], cut: bool) {
         if let Some(be) = self.backend.as_mut() {
             be.begin_frame(jitter, cut);
+        }
+        if let Some(r) = self.rhi.as_mut() {
+            r.prep().begin_frame(jitter, cut);
+        }
+    }
+
+    /// An in-between frame starts / ends (motion history, see
+    /// `sor_native::backend::Backend::replay_begin`).
+    pub(crate) fn motion_replay_begin(&mut self) {
+        if let Some(be) = self.backend.as_mut() {
+            be.replay_begin();
+        }
+        if let Some(r) = self.rhi.as_mut() {
+            r.prep().replay_begin();
+        }
+    }
+
+    pub(crate) fn motion_replay_end(&mut self) {
+        if let Some(be) = self.backend.as_mut() {
+            be.replay_end();
+        }
+        if let Some(r) = self.rhi.as_mut() {
+            r.prep().replay_end();
         }
     }
 

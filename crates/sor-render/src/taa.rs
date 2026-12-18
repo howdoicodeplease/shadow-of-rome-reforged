@@ -825,6 +825,13 @@ impl Renderer {
         Some(&m.view)
     }
 
+    /// Frame buffer `key`'s motion-vector texture of the frame being drawn
+    /// (after [`Self::taa_motion`]), for the native backend's targets.
+    pub(crate) fn taa_motion_texture(&self, key: u32) -> Option<(gpu::Texture, gpu::TextureView)> {
+        let m = self.taa.motion.get(&(key, self.replay_alpha().is_some()))?;
+        Some((m._tex.clone(), m.view.clone()))
+    }
+
     /// The display copy's source, anti-aliased: resolves frame buffer
     /// `src` with its motion and the history, and returns the resolved
     /// picture (same size as `src`'s texture). `None` (copy as it is) when

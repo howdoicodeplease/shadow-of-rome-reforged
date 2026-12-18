@@ -71,8 +71,7 @@ fn smith(n_dot_l: f32, n_dot_v: f32, a: f32) -> f32 {
     return 0.25 / max((n_dot_l * (1.0 - k) + k) * (n_dot_v * (1.0 - k) + k), 1e-4);
 }
 
-@fragment
-fn fs_material(i: VOut) -> @location(0) vec4<f32> {
+fn material_shade(i: VOut) -> vec4<f32> {
     // Alpha, alpha test and the AFAIL pass exactly as the game draws.
     let base = shade(i);
     let q = i.stq.z;
@@ -237,4 +236,18 @@ fn fs_material(i: VOut) -> @location(0) vec4<f32> {
         return base;
     }
     return vec4(rgb * P.misc.w / 255.0, base.a);
+}
+
+@fragment
+fn fs_material(i: VOut) -> @location(0) vec4<f32> {
+    return material_shade(i);
+}
+
+// With a motion-vector target (anti-aliasing, upscalers, motion blur).
+@fragment
+fn fs_material_mv(i: VOut) -> MvOut {
+    var o: MvOut;
+    o.color = material_shade(i);
+    o.motion = i.motion;
+    return o;
 }

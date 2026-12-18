@@ -57,8 +57,14 @@ pub struct VkTarget<'a> {
     pub color: &'a gpu::Texture,
     pub color_view: &'a gpu::TextureView,
     pub depth: Option<(&'a gpu::Texture, &'a gpu::TextureView)>,
+    /// Motion vectors (`Rg16Float`, the target's size): models and levels
+    /// write them as the wgpu backend's `fs_mv` does.
+    pub motion: Option<(&'a gpu::Texture, &'a gpu::TextureView)>,
     pub t: Target,
 }
+
+/// Format of the motion-vector target (`sor_native::backend::MOTION_FORMAT`).
+pub const MOTION_FORMAT: vk::Format = vk::Format::R16G16_SFLOAT;
 
 /// Host-visible memory for one frame's parameters and uploads.
 struct Arena {
@@ -198,6 +204,10 @@ pub struct VkNative {
     material_fs: Shader,
     /// `fs_material` for levels (stage.wgsl + shaders/stage_material.wgsl).
     stage_material_fs: Shader,
+    /// The same four fragment shaders writing motion vectors too (model
+    /// `fs_mv`, stage `fs_mv`, model and stage `fs_material_mv`), made on
+    /// first use.
+    mv_fs: Option<[Shader; 4]>,
     /// Group 2 of material draws: constants, normal map, rmas map, sampler.
     mat_set: SetLayout,
     /// Material maps by native texture key: (normal, rmas).
@@ -345,6 +355,7 @@ impl VkNative {
             shaders,
             material_fs,
             stage_material_fs,
+            mv_fs: None,
             mat_set,
             materials: HashMap::new(),
             model_set,
@@ -580,11 +591,23 @@ impl VkNative {
         if self.pipes.contains_key(&key) {
             return Ok(());
         }
-        let (vs, fs, set) = match key.kind {
-            Kind::Model if key.material => (&self.shaders[0], &self.material_fs, &self.model_set),
-            Kind::Model => (&self.shaders[0], &self.shaders[1], &self.model_set),
-            Kind::Stage if key.material => (&self.shaders[2], &self.stage_material_fs, &self.stage_set),
-            Kind::Stage => (&self.shaders[2], &self.shaders[3], &self.stage_set),
+        if key.motion && self.mv_fs.is_none() {
+            let ctx = &self.ctx;
+            self.mv_fs = Some([
+                Shader::from_wgsl(ctx, crate::MODEL_WGSL, Stage::Fragment, "fs_mv")?,
+                Shader::from_wgsl(ctx, crate::STAGE_WGSL, Stage::Fragment, "fs_mv")?,
+                Shader::from_wgsl(ctx, &crate::model_material_wgsl(), Stage::Fragment, "fs_material_mv")?,
+                Shader::from_wgsl(ctx, &crate::stage_material_wgsl(), Stage::Fragment, "fs_material_mv")?,
+            ]);
+        }
+        let mv = self.mv_fs.as_ref().filter(|_| key.motion);
+        let (vs, fs, set) = match (key.kind, mv) {
+            (Kind::Model, Some(m)) => (&self.shaders[0], if key.material { &m[2] } else { &m[0] }, &self.model_set),
+            (Kind::Stage, Some(m)) => (&self.shaders[2], if key.material { &m[3] } else { &m[1] }, &self.stage_set),
+            (Kind::Model, None) if key.material => (&self.shaders[0], &self.material_fs, &self.model_set),
+            (Kind::Model, None) => (&self.shaders[0], &self.shaders[1], &self.model_set),
+            (Kind::Stage, None) if key.material => (&self.shaders[2], &self.stage_material_fs, &self.stage_set),
+            (Kind::Stage, None) => (&self.shaders[2], &self.shaders[3], &self.stage_set),
         };
         let sets3 = [set, &self.tex_set, &self.mat_set];
         let sets: &[&SetLayout] = if key.material { &sets3 } else { &sets3[..2] };
@@ -609,7 +632,11 @@ impl VkNative {
         } else {
             vk::ColorComponentFlags::RGBA
         };
-        let color = [p::ColorTarget { format: COLOR_FORMAT, blend, write }];
+        let color = [
+            p::ColorTarget { format: COLOR_FORMAT, blend, write },
+            p::ColorTarget { format: MOTION_FORMAT, blend: None, write: vk::ColorComponentFlags::RGBA },
+        ];
+        let color = &color[..1 + key.motion as usize];
         let depth = key.depth.map(|(test, write)| p::Depth {
             format: DEPTH_FORMAT,
             test: true,
@@ -625,7 +652,7 @@ impl VkNative {
                 topology: vk::PrimitiveTopology::TRIANGLE_LIST,
                 cull: vk::CullModeFlags::NONE,
                 front_ccw: true,
-                color: &color,
+                color,
                 depth,
                 sets,
                 push: 0,
@@ -649,6 +676,7 @@ impl VkNative {
         let mut draws = Vec::new();
         let mut w = Writes::default();
         let mut run: Vec<&Item> = Vec::new();
+        self.prep.motion = target.motion.is_some();
         for (i, item) in items.iter().enumerate() {
             let fx = matches!(item, Item::Fx(_) | Item::Shadows(_));
             if !fx {
@@ -900,6 +928,7 @@ impl VkNative {
         draws: Vec<Draw>,
     ) -> Option<gpu::CommandBuffer> {
         let ctx = self.ctx.clone();
+        let motion_view = target.motion.map(|(_, v)| v.raw_vk());
 
         let uploads = std::mem::take(&mut self.uploads);
         let uploads_ref = &uploads;
@@ -933,11 +962,17 @@ impl VkNative {
                     }
                     full_barrier(d, cb);
                 }
-                let color = [vk::RenderingAttachmentInfo::default()
-                    .image_view(color_view)
-                    .image_layout(vk::ImageLayout::GENERAL)
-                    .load_op(vk::AttachmentLoadOp::LOAD)
-                    .store_op(vk::AttachmentStoreOp::STORE)];
+                let attach = |v: vk::ImageView| {
+                    vk::RenderingAttachmentInfo::default()
+                        .image_view(v)
+                        .image_layout(vk::ImageLayout::GENERAL)
+                        .load_op(vk::AttachmentLoadOp::LOAD)
+                        .store_op(vk::AttachmentStoreOp::STORE)
+                };
+                // Colour, and the motion vectors for models/levels when the
+                // target has them (fx and shadow pipelines have one target:
+                // the pass is begun again when that changes).
+                let color = [attach(color_view), attach(motion_view.unwrap_or(color_view))];
                 let depth = depth_view.map(|v| {
                     vk::RenderingAttachmentInfo::default()
                         .image_view(v)
@@ -946,19 +981,31 @@ impl VkNative {
                         .store_op(vk::AttachmentStoreOp::STORE)
                 });
                 let area = vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: w, height: h } };
-                let mut ri = vk::RenderingInfo::default().render_area(area).layer_count(1).color_attachments(&color);
-                if let Some(z) = depth.as_ref() {
-                    ri = ri.depth_attachment(z);
-                }
-                d.cmd_begin_rendering(cb, &ri);
-                // wgpu's convention: y flipped with a negative height.
-                d.cmd_set_viewport(
-                    cb,
-                    0,
-                    &[vk::Viewport { x: 0.0, y: h as f32, width: w as f32, height: -(h as f32), min_depth: 0.0, max_depth: 1.0 }],
-                );
-                d.cmd_set_scissor(cb, 0, &[area]);
+                let begin = |mv: bool| {
+                    let n = 1 + (mv && motion_view.is_some()) as usize;
+                    let mut ri = vk::RenderingInfo::default().render_area(area).layer_count(1).color_attachments(&color[..n]);
+                    if let Some(z) = depth.as_ref() {
+                        ri = ri.depth_attachment(z);
+                    }
+                    d.cmd_begin_rendering(cb, &ri);
+                    // wgpu's convention: y flipped with a negative height.
+                    d.cmd_set_viewport(
+                        cb,
+                        0,
+                        &[vk::Viewport { x: 0.0, y: h as f32, width: w as f32, height: -(h as f32), min_depth: 0.0, max_depth: 1.0 }],
+                    );
+                    d.cmd_set_scissor(cb, 0, &[area]);
+                };
+                let wants_mv = |dr: &Draw| matches!(dr.pipe, DrawPipe::Scene(k) if k.motion) && dr.shadow.is_none();
+                let mut cur_mv = draws.first().is_some_and(|dr| wants_mv(dr));
+                begin(cur_mv);
                 for dr in &draws {
+                    let mv = wants_mv(dr);
+                    if mv != cur_mv {
+                        d.cmd_end_rendering(cb);
+                        begin(mv);
+                        cur_mv = mv;
+                    }
                     if let (Some(sd), Some(r)) = (dr.shadow.as_deref(), shadow_rec.as_ref()) {
                         shadow::record_shadow(d, &ctx, cb, r, sd, fresh);
                         fresh = false;
@@ -1003,6 +1050,9 @@ impl VkNative {
         slot.dirty = true;
         slot.garbage.wgpu.push(target.color.clone());
         if let Some((t, _)) = target.depth {
+            slot.garbage.wgpu.push(t.clone());
+        }
+        if let Some((t, _)) = target.motion {
             slot.garbage.wgpu.push(t.clone());
         }
         self.prep.stats.segments += 1;

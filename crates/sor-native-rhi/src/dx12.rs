@@ -32,6 +32,8 @@ use crate::{sampler_descs, texture_levels, Kind, PipeKey, Prep, Rec, Target, Tex
 
 pub const COLOR_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
 pub const DEPTH_FORMAT: DXGI_FORMAT = DXGI_FORMAT_D32_FLOAT;
+/// The motion-vector target (`sor_native::backend::MOTION_FORMAT`).
+pub const MOTION_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16G16_FLOAT;
 
 const SLOTS: usize = 3;
 /// Command lists in flight (a frame has one per hand-over).
@@ -47,6 +49,9 @@ const TARGET_FRAMES: u64 = 3;
 pub struct DxTarget<'a> {
     pub color: &'a gpu::Texture,
     pub depth: Option<&'a gpu::Texture>,
+    /// Motion vectors (`Rg16Float`): models and levels write them as the
+    /// wgpu backend's `fs_mv` does.
+    pub motion: Option<&'a gpu::Texture>,
     pub t: Target,
 }
 
@@ -140,6 +145,9 @@ pub struct Dx12Native {
     material_fs: Shader,
     /// `fs_material` for levels (stage.wgsl + shaders/stage_material.wgsl).
     stage_material_fs: Shader,
+    /// Model `fs_mv`, stage `fs_mv`, model and stage `fs_material_mv`
+    /// (motion-vector targets), made on first use.
+    mv_fs: Option<[Shader; 4]>,
     /// Group 2 of material draws: constants, normal map, rmas map, sampler.
     mat_set: SetLayout,
     /// Material maps by native texture key: (normal, rmas).
@@ -266,6 +274,7 @@ impl Dx12Native {
             shaders,
             material_fs,
             stage_material_fs,
+            mv_fs: None,
             mat_set,
             materials: HashMap::new(),
             model_set,
@@ -460,11 +469,23 @@ impl Dx12Native {
         if self.pipes.contains_key(&key) {
             return Ok(());
         }
-        let (vs, fs, set) = match key.kind {
-            Kind::Model if key.material => (&self.shaders[0], &self.material_fs, &self.model_set),
-            Kind::Model => (&self.shaders[0], &self.shaders[1], &self.model_set),
-            Kind::Stage if key.material => (&self.shaders[2], &self.stage_material_fs, &self.stage_set),
-            Kind::Stage => (&self.shaders[2], &self.shaders[3], &self.stage_set),
+        if key.motion && self.mv_fs.is_none() {
+            let ctx = &self.ctx;
+            self.mv_fs = Some([
+                Shader::from_wgsl(ctx, crate::MODEL_WGSL, Stage::Fragment, "fs_mv")?,
+                Shader::from_wgsl(ctx, crate::STAGE_WGSL, Stage::Fragment, "fs_mv")?,
+                Shader::from_wgsl(ctx, &crate::model_material_wgsl(), Stage::Fragment, "fs_material_mv")?,
+                Shader::from_wgsl(ctx, &crate::stage_material_wgsl(), Stage::Fragment, "fs_material_mv")?,
+            ]);
+        }
+        let mv = self.mv_fs.as_ref().filter(|_| key.motion);
+        let (vs, fs, set) = match (key.kind, mv) {
+            (Kind::Model, Some(m)) => (&self.shaders[0], if key.material { &m[2] } else { &m[0] }, &self.model_set),
+            (Kind::Stage, Some(m)) => (&self.shaders[2], if key.material { &m[3] } else { &m[1] }, &self.stage_set),
+            (Kind::Model, None) if key.material => (&self.shaders[0], &self.material_fs, &self.model_set),
+            (Kind::Model, None) => (&self.shaders[0], &self.shaders[1], &self.model_set),
+            (Kind::Stage, None) if key.material => (&self.shaders[2], &self.stage_material_fs, &self.stage_set),
+            (Kind::Stage, None) => (&self.shaders[2], &self.shaders[3], &self.stage_set),
         };
         let sets3 = [set, &self.tex_set, &self.mat_set];
         let sets: &[&SetLayout] = if key.material { &sets3 } else { &sets3[..2] };
@@ -483,7 +504,11 @@ impl Dx12Native {
             // Cs * FIX in the shader, Cd * (1 - FIX) by the blend factor.
             Blend::AlphaFix(_) => blend(D3D12_BLEND_ONE, D3D12_BLEND_INV_BLEND_FACTOR, D3D12_BLEND_OP_ADD),
         };
-        let color = [p::ColorTarget { format: COLOR_FORMAT, blend, write: if key.rgb_only { p::WRITE_ALL & 7 } else { p::WRITE_ALL } }];
+        let color = [
+            p::ColorTarget { format: COLOR_FORMAT, blend, write: if key.rgb_only { p::WRITE_ALL & 7 } else { p::WRITE_ALL } },
+            p::ColorTarget { format: MOTION_FORMAT, blend: None, write: p::WRITE_ALL },
+        ];
+        let color = &color[..1 + key.motion as usize];
         let depth = key.depth.map(|(test, write)| p::Depth {
             format: DEPTH_FORMAT,
             test: true,
@@ -504,7 +529,7 @@ impl Dx12Native {
                 topology: p::Topology::TriangleList,
                 cull: p::Cull::None,
                 front_ccw: true,
-                color: &color,
+                color,
                 depth,
                 sets,
                 push: 0,
@@ -561,8 +586,16 @@ impl Dx12Native {
             },
             None => None,
         };
+        let mrtv = match target.motion {
+            Some(m) => match self.wrap_as(m, MOTION_FORMAT) {
+                Some(h) => Some(h),
+                None => return,
+            },
+            None => None,
+        };
         let ctx = self.ctx.clone();
         let color_key = target.color.raw_dx12().map_or(0, |r| r.as_raw() as usize);
+        self.prep.motion = mrtv.is_some();
         // Models and level geometry, fx items (particles, decals, water)
         // and planar shadows, in item order, all on one list.
         let mut draws: Vec<Draw> = Vec::new();
@@ -599,17 +632,29 @@ impl Dx12Native {
                 return;
             }
         };
-        let colors = [(rtv, None)];
-        rhi_dx12::cmd::begin_rendering(
-            &ctx,
-            &cl,
-            &Targets {
-                color: &colors,
-                depth: dsv.map(|h| (h, None)),
-                extent: Extent { width: target.t.size[0], height: target.t.size[1] },
-            },
-        );
+        // Colour, and the motion vectors for models/levels when the target
+        // has them (fx and shadow pipelines have one target).
+        let colors = [(rtv, None), (mrtv.unwrap_or(rtv), None)];
+        let bind = |mv: bool| {
+            rhi_dx12::cmd::begin_rendering(
+                &ctx,
+                &cl,
+                &Targets {
+                    color: &colors[..1 + (mv && mrtv.is_some()) as usize],
+                    depth: dsv.map(|h| (h, None)),
+                    extent: Extent { width: target.t.size[0], height: target.t.size[1] },
+                },
+            );
+        };
+        let wants_mv = |d: &Draw| matches!(d, Draw::Scene { pipe, .. } if pipe.motion);
+        let mut cur_mv = draws.first().is_some_and(wants_mv);
+        bind(cur_mv);
         for d in &draws {
+            let mv = wants_mv(d);
+            if mv != cur_mv {
+                bind(mv);
+                cur_mv = mv;
+            }
             match d {
                 Draw::Scene { pipe, sets, mat, count, fix } => {
                     let Some(p) = self.pipes.get(pipe) else { continue };

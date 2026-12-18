@@ -866,9 +866,7 @@ impl Renderer {
         // The next real tick may carry this frame number: its first 3D item
         // must still start a new anti-aliasing frame (`taa_frame_parts`).
         let taa_started = self.taa.started;
-        if let Some(be) = self.scene.backend.as_mut() {
-            be.replay_begin();
-        }
+        self.scene.motion_replay_begin();
         let mut b = Batch::default();
         let mut enc = self.device.create_command_encoder(&Default::default());
         self.pc_clear(&mut enc, 2, kept.clear);
@@ -978,9 +976,7 @@ impl Renderer {
             }
             self.ui.reassign(&layers);
         }
-        if let Some(be) = self.scene.backend.as_mut() {
-            be.replay_end();
-        }
+        self.scene.motion_replay_end();
         self.taa_replay_end(taa_saved);
         self.taa.started = taa_started;
         self.pc.replay_slot = None;

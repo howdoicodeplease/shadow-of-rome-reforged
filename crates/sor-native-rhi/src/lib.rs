@@ -257,6 +257,9 @@ pub struct PipeKey {
     /// Models only: per-pixel material shading (`fs_material`, a third
     /// descriptor set with the texture's maps).
     pub material: bool,
+    /// Models and levels: a second colour target gets the motion vectors
+    /// (`fs_mv`), for TAA, DLSS/FSR/XeSS and motion blur.
+    pub motion: bool,
 }
 
 /// The target an item draws into, as the renderer has it.
@@ -555,6 +558,16 @@ pub struct Prep {
     pub jitter: [f32; 2],
     history: HashMap<PartKey, (Vec<Mat4>, Mat4)>,
     current: HashMap<PartKey, (Vec<Mat4>, Mat4)>,
+    /// Motion history as `sor_native::backend::Backend` keeps it: the
+    /// history the last real frame drew against, the real frame's own
+    /// matrices while an in-between frame is drawn, and the poses one tick
+    /// back from the in-between frame's (`set_motion_prev`).
+    before: HashMap<PartKey, (Vec<Mat4>, Mat4)>,
+    replay_kept: Option<HashMap<PartKey, (Vec<Mat4>, Mat4)>>,
+    replay_prev: Option<HashMap<PartKey, (Vec<Mat4>, Mat4)>>,
+    /// The encode being prepared writes motion vectors (its target has a
+    /// motion attachment).
+    pub motion: bool,
     /// Stage meshes' group ranges (for checking draws against them).
     pub stage_ranges: HashMap<MeshKey, Vec<(u32, u32)>>,
     /// Model meshes' triangle counts: separate batches, continuous strip.
@@ -580,8 +593,53 @@ impl Prep {
         self.pixel_shift = scale.map(|s| if s > 0.0 { 0.5 / s } else { 0.0 });
     }
 
+    /// Starts a frame: the scene jitter (GS pixels) and whether the camera
+    /// cut, which drops motion history (as the wgpu backend's).
+    pub fn begin_frame(&mut self, jitter: [f32; 2], camera_cut: bool) {
+        self.jitter = jitter;
+        if camera_cut {
+            self.history.clear();
+        }
+    }
+
+    /// The pose `part` had one tick before the in-between frame being
+    /// drawn (see [`Self::replay_begin`]).
+    pub fn set_motion_prev(&mut self, part: PartKey, joints: Vec<Mat4>, ws: Mat4) {
+        if let Some(m) = self.replay_prev.as_mut() {
+            m.insert(part, (joints, ws));
+        }
+    }
+
     pub fn end_frame(&mut self) {
-        self.history = std::mem::take(&mut self.current);
+        if self.replay_kept.is_some() {
+            // An in-between frame: the history stays the real frame's.
+            self.current.clear();
+        } else {
+            self.before = std::mem::replace(&mut self.history, std::mem::take(&mut self.current));
+        }
+    }
+
+    /// An in-between frame starts: its motion vectors point one tick back
+    /// from the pose drawn (`set_motion_prev`), as the wgpu backend's.
+    pub fn replay_begin(&mut self) {
+        self.replay_prev = Some(HashMap::new());
+        if self.replay_kept.is_none() {
+            self.replay_kept = Some(std::mem::replace(&mut self.history, self.before.clone()));
+        }
+    }
+
+    /// The in-between frame ended: the real frame's matrices are the
+    /// history again.
+    pub fn replay_end(&mut self) {
+        self.replay_prev = None;
+        if let Some(h) = self.replay_kept.take() {
+            self.history = h;
+            self.current.clear();
+        }
+    }
+
+    fn prev_of(&self, part: &PartKey) -> Option<&(Vec<Mat4>, Mat4)> {
+        self.replay_prev.as_ref().unwrap_or(&self.history).get(part)
     }
 
     fn sampler(&self, m: &Material, scene: bool) -> usize {
@@ -658,7 +716,7 @@ impl Prep {
             Ok(x) => x,
             Err(why) => return skip(&mut self.stats, why),
         };
-        let prev = self.history.get(&d.part);
+        let prev = self.prev_of(&d.part);
         let params = ModelParams {
             wc: d.camera.wc,
             ws: d.camera.ws,
@@ -718,6 +776,7 @@ impl Prep {
                 depth: Self::depth_key(m, t.has_depth),
                 rgb_only: m.alpha_fail,
                 material: material.is_some(),
+                motion: self.motion,
             },
             params,
             mesh: d.mesh,
@@ -738,7 +797,7 @@ impl Prep {
         if ranges.len() != d.groups.len() {
             return skip(&mut self.stats, "stage mesh groups differ from the draw's");
         }
-        let prev = self.history.get(&d.part).map(|p| p.1);
+        let prev = self.prev_of(&d.part).map(|p| p.1);
         // All groups or none, as the wgpu backend does.
         let mut recs = Vec::new();
         for (m, &(first, count)) in d.groups.iter().zip(ranges) {
@@ -799,6 +858,7 @@ impl Prep {
                     depth: Self::depth_key(m, t.has_depth),
                     rgb_only: m.alpha_fail,
                     material: material.is_some(),
+                    motion: self.motion,
                 },
                 params,
                 mesh: d.mesh,
