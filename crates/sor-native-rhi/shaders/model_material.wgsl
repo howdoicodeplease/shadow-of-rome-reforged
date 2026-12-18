@@ -135,15 +135,15 @@ fn fs_material(i: VOut) -> @location(0) vec4<f32> {
     let hurt = select(M.extra.z, 0.0, special);
     if (hurt > 0.0) {
         let nz = blood_noise(uv * 23.0) * 0.6 + blood_noise(uv * 67.0 + vec2(5.3, 1.7)) * 0.4;
-        let edge = 1.0 - 0.75 * hurt;
-        let blood = smoothstep(edge, edge + 0.08, nz) * mix(0.5, 1.0, skin) * min(hurt * 3.0, 1.0);
+        let edge = 1.0 - 0.55 * hurt;
+        // Not on blades and other metal.
+        let blood = smoothstep(edge, edge + 0.08, nz) * mix(0.5, 1.0, skin) * min(hurt * 3.0, 1.0) * (1.0 - smoothstep(0.2, 0.5, metal));
         // Darker in the middle of a patch, brighter wet red at its edges.
         let red = mix(vec3(0.42, 0.03, 0.02), vec3(0.22, 0.01, 0.01), smoothstep(edge + 0.05, edge + 0.3, nz));
         tc = mix(tc, red, blood * 0.9);
-        rough = mix(rough, 0.12, blood);
-        metal = metal * (1.0 - blood);
+        rough = mix(rough, 0.22, blood);
         sss = sss * (1.0 - 0.7 * blood);
-        spec_k *= 1.0 + blood * 1.5;
+        spec_k *= 1.0 + blood * 0.6;
     }
     let v = normalize(M.eye.xyz - wp);
     let n_dot_v = max(dot(n, v), 1e-4);
