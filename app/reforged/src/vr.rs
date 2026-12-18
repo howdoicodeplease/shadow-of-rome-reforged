@@ -48,7 +48,7 @@ pub struct VrRunner {
     live: Arc<Live>,
     thread: Option<JoinHandle<()>>,
     /// Last state, for the log and bug reports.
-    pub status: Arc<Mutex<String>>,
+    status: Arc<Mutex<String>>,
 }
 
 impl VrRunner {

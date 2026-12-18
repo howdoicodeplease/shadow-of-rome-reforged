@@ -518,7 +518,8 @@ impl Game {
             Action::VrRecenter => {
                 if let Some(v) = self.vr.as_ref() {
                     v.recenter();
-                    self.say("VR: view recentred");
+                    let line = v.line();
+                    self.say(&format!("VR: view recentred ({line})"));
                 } else {
                     self.say("VR is not running (turn it on in F1 > Extras and restart)");
                 }

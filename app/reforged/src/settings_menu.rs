@@ -1207,7 +1207,14 @@ impl SettingsMenu {
                 fx.difficulty = true;
             }
             Item::InvertY => c.invert_y = !c.invert_y,
-            Item::OrbitCamera => c.orbit_camera = !c.orbit_camera,
+            // Original -> Orbit -> First person -> Original.
+            Item::OrbitCamera => {
+                (c.orbit_camera, c.first_person) = match (c.orbit_camera, c.first_person) {
+                    (false, _) => (true, false),
+                    (true, false) => (true, true),
+                    (true, true) => (false, false),
+                }
+            }
             Item::LockMode => c.lockon_toggle = !c.lockon_toggle,
             Item::CrouchMode => c.crouch_toggle = !c.crouch_toggle,
             Item::LockMarker => {
@@ -2958,7 +2965,14 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         Item::OptionsScreen => if c.original_options { "Original" } else { "These settings" }.into(),
         Item::Coop => if c.local_coop { "Press Start to join" } else { "Off" }.into(),
         Item::CoopTitle => if c.coop_title { "On" } else { "Off" }.into(),
-        Item::OrbitCamera => if c.orbit_camera { "Orbit" } else { "Original" }.into(),
+        Item::OrbitCamera => if !c.orbit_camera {
+            "Original"
+        } else if c.first_person {
+            "First person"
+        } else {
+            "Orbit"
+        }
+        .into(),
         Item::MouseCamera => if c.native_camera { "Direct" } else { "Like a stick" }.into(),
         Item::Confirm => if c.circle_back { "New" } else { "Old (original)" }.into(),
         Item::Skip => if c.skip_cutscenes { "Every scene" } else { "Original rules" }.into(),
@@ -3097,7 +3111,7 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::OptionsScreen => "Options in the title and pause menus: open these settings (their Game page) or the original Options screen.".into(),
         Item::CoopTitle => "Adds a Co-op line under the title's own menu: Story Together, Survive Together (endless arena waves) and Fight Each Other. Off shows the original title.".into(),
         Item::Coop => "A second controller joins as player 2 when you press its Start (Options), right in the fight. Made for arena fights; story levels are experimental. Off plays exactly as the original.".into(),
-        Item::OrbitCamera => "Orbit lets the mouse swing the camera freely around your fighter. Original keeps the game's own follow camera.".into(),
+        Item::OrbitCamera => "Orbit lets the mouse swing the camera freely around your fighter. First person puts the camera at your fighter's eyes with the body, arms, weapon and shield still there (works in VR too). Original keeps the game's own follow camera.".into(),
         Item::MouseCamera => "Direct turns the camera by how far the mouse moves, as in PC games. Like a stick drives the right stick.".into(),
         Item::Key(_) => "Enter or click to change; Delete clears. A key used elsewhere moves here.".into(),
         Item::ResetKeys => "Put every key, mouse button and mouse setting back to the default.".into(),

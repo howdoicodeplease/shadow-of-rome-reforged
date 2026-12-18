@@ -33,6 +33,8 @@ fn main() {
     let mut sticks: Vec<(u64, u64, u8, u8)> = Vec::new();
     let mut opts = BootOptions::default();
     let mut skip_events = false;
+    let mut orbit = false;
+    let mut first_person = false;
     let mut snap_at: Option<u64> = None;
     let mut snap_test: Option<u64> = None;
     // Functions to watch (the menu probe): each frame they run is logged.
@@ -114,6 +116,8 @@ fn main() {
                 ));
             }
             "--skip-events" => skip_events = true,
+            "--orbit" => orbit = true,
+            "--first-person" => first_person = true,
             "--snap-at" => snap_at = it.next().and_then(|v| v.parse().ok()),
             "--snap-test" => snap_test = it.next().and_then(|v| v.parse().ok()),
             "--mods" => mods_dir = it.next().map(PathBuf::from),
@@ -347,6 +351,10 @@ fn main() {
             }
             // As reforged does while Start is held: skip in-engine scenes.
             m.skip_event = skip_events && buttons & 0x800 != 0;
+            if orbit || first_person {
+                m.orbit = Some(sor_machine::OrbitIn::default());
+            }
+            m.first_person = first_person;
             m.plat.pads.set_input(0, input);
             if !pad2.is_empty() {
                 let mut in2 = sor_platform::pad::PadInput::default();

@@ -1004,6 +1004,7 @@ impl Game {
             // in menus or while locked on (the lock-on camera frames the
             // target itself).
             let gyro = self.gamepads.gyro_look(menu || locked);
+            m.first_person = self.controls.orbit_camera && self.controls.first_person;
             m.orbit = if self.controls.orbit_camera {
                 let mouse = self.controls.captured && !menu;
                 let (mx, my) = if mouse { look } else { (0.0, 0.0) };

@@ -228,6 +228,9 @@ pub struct Controls {
     /// right stick turn (no auto-recentring), held at a steady distance.
     /// `false` keeps the original follow camera.
     pub orbit_camera: bool,
+    /// PC first-person view (with the orbit camera): the camera at the
+    /// fighter's eyes, body, arms, weapon and shield still drawn.
+    pub first_person: bool,
     look: (f32, f32),
     pub captured: bool,
     /// Controller dead zones and trigger threshold.
@@ -323,6 +326,7 @@ impl Controls {
             mouse_stick: (0.0, 0.0),
             native_camera: true,
             orbit_camera: true,
+            first_person: false,
             look: (0.0, 0.0),
             captured: false,
         };
@@ -381,6 +385,7 @@ impl Controls {
                     c.native_camera = !matches!(v, "0" | "false" | "no" | "off")
                 }
                 "orbit_camera" => c.orbit_camera = !matches!(v, "0" | "false" | "no" | "off"),
+                "first_person" => c.first_person = matches!(v, "1" | "true" | "yes" | "on"),
                 "lockon_mode" => c.lockon_toggle = v.eq_ignore_ascii_case("toggle"),
                 "crouch_mode" => c.crouch_toggle = v.eq_ignore_ascii_case("toggle"),
                 "pad_lock_toggle" => c.pad_lock_toggle = crate::gamepad::parse_button(v),
@@ -619,7 +624,10 @@ impl Controls {
              native_mouse_camera = {}\n\
              # Free orbit camera around the player, turned only by the mouse and\n\
              # right stick (false = the original follow camera).\n\
-             orbit_camera = {}\n\n\
+             orbit_camera = {}\n\
+             # First-person view at the fighter's eyes (body, arms, weapon and\n\
+             # shield drawn); needs orbit_camera.\n\
+             first_person = {}\n\n\
              # Controllers: Xbox, PlayStation and others, by button position.\n\
              # Dead zones are stick tilt from 0 to 1.\n\
              stick_deadzone = {}\n\
@@ -654,6 +662,7 @@ impl Controls {
             self.invert_y,
             self.native_camera,
             self.orbit_camera,
+            self.first_person,
             round2(p.inner),
             round2(p.outer),
             round2(p.trigger),

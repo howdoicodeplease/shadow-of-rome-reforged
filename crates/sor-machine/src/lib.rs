@@ -150,6 +150,10 @@ pub struct Machine {
     pub orbit: Option<OrbitIn>,
     /// The orbit's own state while it has the camera.
     pub orbit_state: Option<OrbitState>,
+    /// PC first-person mode (needs `orbit`): the camera sits at the
+    /// player's eyes, looking where the orbit looks, and the body stays
+    /// drawn (arms, weapon, shield). See [`Ctx::fp_eye`].
+    pub first_person: bool,
     /// Host request: record the player's lock-on target each frame into
     /// [`Machine::lock_out`] (marker, lock-on toggle). Reads only.
     pub lock_watch: bool,
@@ -317,6 +321,9 @@ pub struct OrbitState {
     /// place's view (or its wall distance) into a different room.
     pub pl: u32,
     pub area: u16,
+    /// First person: the look's own up/down angle (radians, up positive),
+    /// level by default; the orbit's pitch looks down onto the player.
+    pub fp_pitch: f32,
 }
 
 /// The camera at one game frame, as the orbit placed it. `fov_y` is
@@ -366,6 +373,12 @@ const PL_CAM_FLAG: u32 = 0x0052_33a4;
 /// The orbit is standing aside for a first-person view (log only).
 static ORBIT_ASIDE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 const PAD_LOCKON: u32 = 0x1_0000;
+/// First person: the player's head joint (`mModel.mpWmat` index), and the
+/// eye point from it (game units, ~1 cm).
+const FP_HEAD_JOINT: u32 = 10;
+const FP_EYE_FORWARD: f32 = 6.0;
+const FP_EYE_UP: f32 = 4.0;
+const FP_PITCH_LIMIT: f32 = 1.25;
 /// The game's perspective matrix (`DAT_004d3930`, rows of 4 floats) that
 /// `Vu0_rot_trans_pers_NClip` (0x132d50) projects with.
 const PERS: u32 = 0x004d_3930;
@@ -492,6 +505,7 @@ impl Machine {
             cam_mouse: None,
             orbit: None,
             orbit_state: None,
+            first_person: false,
             lock_watch: false,
             lock_out: None,
             crowd_latched: 0,
@@ -1318,6 +1332,7 @@ impl Ctx {
             extra: 0.0,
             pl,
             area,
+            fp_pitch: 0.0,
         });
         let wrap = |a: f32| {
             let a = (a + PI).rem_euclid(TAU) - PI;
@@ -1406,7 +1421,18 @@ impl Ctx {
         };
         let st = self.m().orbit_state.as_mut().expect("orbit state");
         st.reach = reach;
-        let p = at(reach, 0.0);
+        let mut p = at(reach, 0.0);
+        let mut t = t;
+        if self.m().first_person {
+            let st = self.m().orbit_state.as_mut().expect("orbit state");
+            st.fp_pitch = (st.fp_pitch + pitch_in).clamp(-FP_PITCH_LIMIT, FP_PITCH_LIMIT);
+            let (fs, fc) = st.fp_pitch.sin_cos();
+            let look = [sy * fc, fs, cy * fc];
+            if let Some((e, d)) = self.fp_eye(pl, look) {
+                p = e;
+                t = [e[0] + d[0] * 100.0, e[1] + d[1] * 100.0, e[2] + d[2] * 100.0];
+            }
+        }
         let fov_y = f32::from_bits(self.read_u32(cam.wrapping_add(0x3c)));
         let m = self.m();
         m.cam_tick_no += 1;
@@ -1417,6 +1443,44 @@ impl Ctx {
             self.write_u32(cam.wrapping_add(0x10 + 4 * i), t[i as usize].to_bits());
         }
         true
+    }
+
+    /// First-person eye: the head joint's world position, a little in
+    /// front of the face, and the look direction `look` (the orbit's).
+    fn fp_eye(&mut self, pl: u32, look: [f32; 3]) -> Option<([f32; 3], [f32; 3])> {
+        let wm = self.read_u32(pl.wrapping_add(0xe0));
+        if wm == 0 {
+            return None;
+        }
+        let joint = |c: &mut Ctx, j: u32| {
+            [0x30u32, 0x34, 0x38].map(|o| f32::from_bits(c.read_u32(wm.wrapping_add(j * 0x40 + o))))
+        };
+        if std::env::var_os("SOR_FP_DUMP").is_some() {
+            let plp = [0u32, 4, 8].map(|o| f32::from_bits(self.read_u32(pl.wrapping_add(PL_POS + o))));
+            let mut line = String::new();
+            for j in 0..40 {
+                let h = joint(self, j);
+                line += &format!(" {j}:({:.0},{:.0},{:.0})", h[0] - plp[0], h[1] - plp[1], h[2] - plp[2]);
+            }
+            println!("FP joints{line}");
+        }
+        let head = joint(self, FP_HEAD_JOINT);
+        if !head.iter().all(|x| x.is_finite()) {
+            return None;
+        }
+        // Agrippa's skeleton has two joints at the eyes (21, 22): their
+        // middle is the eye point; other skeletons use the head joint.
+        let (a, b) = (joint(self, 21), joint(self, 22));
+        let near = |p: [f32; 3]| p.iter().all(|x| x.is_finite()) && (0..3).map(|i| (p[i] - head[i]).powi(2)).sum::<f32>() < 30.0 * 30.0;
+        let h = if near(a) && near(b) {
+            [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0 - FP_EYE_UP, (a[2] + b[2]) / 2.0]
+        } else {
+            head
+        };
+        let fwd = [look[0], 0.0, look[2]];
+        let n = fwd[0].hypot(fwd[2]).max(1e-6);
+        let e = [h[0] + fwd[0] / n * FP_EYE_FORWARD, h[1] + FP_EYE_UP, h[2] + fwd[2] / n * FP_EYE_FORWARD];
+        Some((e, look))
     }
 
     /// The player's lock-on target for the host (marker, toggle), read
