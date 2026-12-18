@@ -318,6 +318,55 @@ impl MenuMouse {
 
     /// True while the game's Options list (not one of its pages) is up and
     /// taking input.
+    /// True while the cursor of the title menu or the pause menu is on
+    /// its Options row, waiting for a choice: confirming there would start
+    /// the game's Options screen.
+    pub fn on_options_row(&self, m: &mut Machine, tick: u64) -> bool {
+        if !self.active(tick) {
+            return false;
+        }
+        match self.menu {
+            // classTITLE_TASK: mRno0..2 = 1, 1, 2 on the main list;
+            // mMenu_tbl (+0x28) by mCursor (+0x22); 3 = Options.
+            Some((Menu::Title { this }, _)) => {
+                let mut r = |o: u32| m.ram.rd(this.wrapping_add(o));
+                (r(0), r(1), r(2)) == (1, 1, 2) && {
+                    let cur = r(0x22) as i8;
+                    (0..8).contains(&cur) && r(0x28 + cur as u32) == 3
+                }
+            }
+            // classPAUSE_MENU: mSub_rno0/1 = 1, 0 on the list; the row's
+            // _PAUSE_MENU_TBL (mpMenu_tbl +0x10, 4 bytes each) menu_id 2 =
+            // Options.
+            Some((Menu::Task { kind: Kind::Pause, this }, _)) => {
+                let r = |m: &mut Machine, o: u32| m.ram.rd(this.wrapping_add(o));
+                if (r(m, 0), r(m, 1)) != (1, 0) {
+                    return false;
+                }
+                let sel = r(m, 5) as u32;
+                let tbl = (0..4).fold(0u32, |a, i| a | (r(m, 0x10 + i) as u32) << (8 * i));
+                tbl != 0 && m.ram.rd(tbl.wrapping_add(4 * sel)) == 2
+            }
+            _ => false,
+        }
+    }
+
+    /// Drops a pending click-confirm (it was taken by the PC settings).
+    pub fn cancel_confirm(&mut self) {
+        self.confirm = 0;
+        self.confirm_delay = 0;
+    }
+
+    /// True while the title menu is up (`SOR_OPTIONS_TEST`).
+    pub fn title_up(&self, tick: u64) -> bool {
+        self.active(tick) && matches!(self.menu, Some((Menu::Title { .. }, _)))
+    }
+
+    /// The menu taking input, for test logs.
+    pub fn describe(&self) -> String {
+        format!("{:?}", self.menu.map(|m| m.0))
+    }
+
     pub fn options_list_up(&self, tick: u64) -> bool {
         self.active(tick) && matches!(self.menu, Some((Menu::Task { kind: Kind::OptionsMain, .. }, _)))
     }

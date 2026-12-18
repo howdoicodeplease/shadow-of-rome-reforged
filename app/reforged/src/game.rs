@@ -250,6 +250,8 @@ struct Game {
     /// L1 / R1 held last tick, for stepping onto the PC pages from the
     /// game's Options screen.
     tab_bits: u16,
+    /// Pad buttons given to the game last tick (menu confirm edges).
+    menu_prev: u16,
     /// The game's Options screen was replaced by the PC settings: 1 while
     /// they are open, 2 while the game's screen is being left.
     options_redirect: u8,
@@ -260,6 +262,9 @@ struct Game {
     snap_pending: Option<u64>,
     /// `SOR_PERF_TEST=SNAPSHOT,SECONDS` (see `perf_test_step`).
     perf_test: Option<PerfTest>,
+    /// `SOR_OPTIONS_TEST=1`: walks title > Options and checks the PC
+    /// settings open in its place and the game's screen is left after.
+    options_test: Option<OptionsTest>,
     /// A snapshot being written on a worker thread.
     snap_writing: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
     /// A short message in the corner ("Saved", "Loaded", why not).
@@ -468,10 +473,12 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         ui_shown: UiShown::Nothing,
         hold_pad: false,
         tab_bits: 0,
+        menu_prev: 0,
         options_redirect: 0,
         snap_dir,
         snap_pending: None,
         perf_test: PerfTest::from_env(),
+        options_test: std::env::var("SOR_OPTIONS_TEST").ok().map(|_| OptionsTest { phase: 0, at: 0, buttons: 0, since: Instant::now(), saw_game: false }),
         snap_writing: None,
         toast: None,
         lock_latch: false,
@@ -946,6 +953,24 @@ impl Game {
             }
             self.menus.difficulty_overlay = self.diff.active;
             pad.buttons |= self.menus.before_frame(m, tick);
+            if let Some(t) = self.options_test.as_mut() {
+                pad.buttons |= t.buttons;
+                t.buttons = 0;
+            }
+            // Options on the title or pause menu: the PC settings open on
+            // their Game page and the confirm never reaches the game, so
+            // its own Options screen never starts (unless the original
+            // screen is chosen in the settings).
+            let confirm = btn::CROSS | btn::START | if self.controls.circle_back { 0 } else { btn::CIRCLE };
+            let pressed = pad.buttons & !self.menu_prev & confirm;
+            self.menu_prev = pad.buttons;
+            if pressed != 0 && !self.controls.original_options && self.menus.on_options_row(m, tick) {
+                pad.buttons &= !confirm;
+                self.menu_prev = 0;
+                self.menus.cancel_confirm();
+                open_game_page = true;
+                println!("reforged: Options chosen: PC settings open in place of the game's screen");
+            }
             let (moved, clicked) = self.menus.overlay_input;
             pad.buttons |= self.diff.before_frame(&pad, self.menus.pos, moved, clicked);
             // Co-op from the title: its screen takes the input while open.
@@ -2423,6 +2448,7 @@ impl ApplicationHandler for Game {
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         self.perf_test_step(el);
+        self.options_test_step(el);
         let Some(gpu) = &self.gpu else { return };
         // The frame cap: sleep (still taking input) until close to the
         // next frame's time; the pacer spins the last stretch.
@@ -2682,5 +2708,97 @@ mod travel_tests {
         assert!(tr.step(true, t(1, 2, 15)));
         // A briefing or result screen (not an area) fading in.
         assert!(!tr.step(true, t(3, 0, 9)));
+/// `SOR_OPTIONS_TEST=1`: from the title, opens the game's Options (down
+/// three times, Cross), expects the PC settings in its place, closes them
+/// and expects the title back. Prints `options test:` lines and quits.
+struct OptionsTest {
+    phase: u8,
+    at: u64,
+    buttons: u16,
+    since: Instant,
+    /// The game's own Options screen came up at some point.
+    saw_game: bool,
+}
+
+impl Game {
+    fn options_test_step(&mut self, el: &ActiveEventLoop) {
+        let tick = self.ticks;
+        let title = self.menus.title_up(tick);
+        let options = self.menus.options_active(tick);
+        let open = self.settings.open;
+        let menu = self.menus.describe();
+        let Some(t) = self.options_test.as_mut() else { return };
+        if t.phase >= 2 && options && !t.saw_game {
+            t.saw_game = true;
+            println!("options test: the game's own Options screen came up ({menu})");
+        }
+        let fail = |el: &ActiveEventLoop, why: &str| {
+            println!("options test: FAIL {why}");
+            el.exit();
+        };
+        match t.phase {
+            0 => {
+                if !title {
+                    t.at = tick;
+                    // Past the logos and "Press Start".
+                    t.buttons = if tick > 300 && tick % 180 < 4 { crate::input::btn::START } else { 0 };
+                } else if tick - t.at > 120 {
+                    println!("options test: title up at tick {tick} ({menu})");
+                    t.phase = 1;
+                    t.at = tick;
+                }
+                if t.since.elapsed().as_secs() > 120 {
+                    fail(el, &format!("no title menu after 120 s ({menu})"));
+                }
+            }
+            1 => {
+                let d = tick - t.at;
+                t.buttons = match d {
+                    0..=3 | 20..=23 | 40..=43 => crate::input::btn::DOWN,
+                    60..=63 => crate::input::btn::CROSS,
+                    _ => 0,
+                };
+                if d == 30 || d == 50 {
+                    println!("options test: cursor moved ({menu})");
+                }
+                if d > 64 {
+                    t.phase = 2;
+                    t.at = tick;
+                    t.since = Instant::now();
+                }
+            }
+            2 => {
+                if open {
+                    println!("options test: PC settings opened in place of the game's Options (game Options up: {options}, {menu})");
+                    t.phase = 3;
+                    t.since = Instant::now();
+                } else if t.since.elapsed().as_secs() > 20 {
+                    fail(el, &format!("PC settings did not open (game Options up: {options}, {menu})"));
+                }
+            }
+            3 if t.since.elapsed().as_secs() >= 3 => {
+                t.phase = 4;
+                t.at = tick;
+                t.since = Instant::now();
+                let fx = self.settings.close_now();
+                self.apply_settings(fx);
+                println!("options test: closed the PC settings");
+            }
+            4 => {
+                if t.saw_game {
+                    fail(el, "the game's own Options screen showed");
+                } else if !options && title && tick - t.at > 30 {
+                    println!("options test: PASS (back on the title, {menu})");
+                    t.phase = 5;
+                    t.since = Instant::now();
+                } else if open && tick - t.at > 5 {
+                    fail(el, "PC settings opened again after closing");
+                } else if t.since.elapsed().as_secs() > 20 {
+                    fail(el, &format!("still on the game's Options after closing (game Options up: {options}, {menu})"));
+                }
+            }
+            5 if t.since.elapsed().as_secs() >= 2 => el.exit(),
+            _ => {}
+        }
     }
 }
