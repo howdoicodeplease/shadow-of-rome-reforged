@@ -216,7 +216,8 @@ full detail are in `docs/tasks/`.
     HDR10/scRGB), co-op, VR follow-ups (motion controllers + parry, real first-person body view, DX12 OpenXR, screen-space effects in the eyes),
     finishing the function-by-function port (`PORT_STATUS.md`).
 17. **Extras still to build** (F1 > Extras, rows hidden in `modern.rs` `PENDING`):
-    HUD size (scale native HUD pieces around their corners). Photo mode moves
+    none left (HUD size: `wide.rs` `Layout::corner`, widescreen only;
+    test `SOR_SCENE_WIDE=16:9 SOR_SCENE_HUD_SCALE=1.5`). Photo mode moves
     only native items (GS-path draws stay put); scene-test checks it with
     `SOR_SCENE_REPLAY=1 SOR_PHOTO_CAM=yaw,pitch,fwd,right,up`. Chapter select
     is built from checkpoints (`game_modern.rs` `ChapterWatch`: a snapshot in
