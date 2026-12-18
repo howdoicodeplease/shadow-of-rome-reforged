@@ -360,6 +360,11 @@ fn run() -> Result<(), String> {
             settings.scale = settings.fit(sor_render::GAME_DISPLAY);
         }
         let mut rr = Renderer::new(settings).map_err(|e| e.to_string())?;
+        // Ray tracing as `SOR_RT` asks (the renderer only reads it once
+        // a setting is applied).
+        if std::env::var_os("SOR_RT").is_some() {
+            rr.set_ray_tracing(0);
+        }
         if let Some((d, dump)) = &wide_art {
             rr.set_wide_art(Some(Box::new(sor_mod::wideart::WideArtDir::new(std::path::Path::new(d), *dump))));
         }

@@ -1789,11 +1789,24 @@ impl GameRt {
             let k = lv[3][3].max(0.0);
             ambient = [lc[3][0] / 128.0 * k, lc[3][1] / 128.0 * k, lc[3][2] / 128.0 * k];
         }
+        // Character lights hold still while the character walks (F1
+        // "Stable lighting").
+        self.stable_lights(&mut lights);
         // Brightest light first: it gets the level's shadow.
         lights.sort_by(|a, b| {
             let s = |l: &RtLight| l.color[0] + l.color[1] + l.color[2];
             s(b).total_cmp(&s(a))
         });
+        if std::env::var("SOR_RT_LIGHT_LOG").is_ok_and(|v| v == "1") {
+            let l: Vec<String> = lights
+                .iter()
+                .map(|l| match l.kind {
+                    RtLightKind::Directional { to_light, .. } => format!("dir [{:.2} {:.2} {:.2}] col [{:.2} {:.2} {:.2}]", to_light[0], to_light[1], to_light[2], l.color[0], l.color[1], l.color[2]),
+                    RtLightKind::Point { position, range, .. } => format!("point [{:.0} {:.0} {:.0}] range {:.0} col [{:.2} {:.2} {:.2}]", position[0], position[1], position[2], range, l.color[0], l.color[1], l.color[2]),
+                })
+                .collect();
+            eprintln!("rt lights: model {:?} ambient [{:.2} {:.2} {:.2}] {}", lit.map(|d| d.part), ambient[0], ambient[1], ambient[2], l.join(" | "));
+        }
 
         // Area loads give meshes a new generation: the static scene starts
         // again.

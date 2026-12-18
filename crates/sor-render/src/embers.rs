@@ -30,6 +30,7 @@ use crate::{Batch, Renderer};
 /// 0 off, 1 on, 255 unset (then the default).
 static EMBERS: AtomicU8 = AtomicU8::new(255);
 static FLICKER: AtomicU8 = AtomicU8::new(255);
+static STABLE: AtomicU8 = AtomicU8::new(255);
 
 fn env_switch(name: &str) -> Option<bool> {
     match std::env::var(name).ok().as_deref().map(str::trim) {
@@ -44,6 +45,13 @@ pub fn embers_on() -> bool {
     env_switch("SOR_EMBERS").unwrap_or(EMBERS.load(Ordering::Relaxed) == 1)
 }
 
+/// Stable lighting on (`SOR_STABLE_LIGHTS`, else the setting; on until
+/// set): the ray-traced character lights hold still while the character
+/// walks (`sor_native::rt::game::dynlights`).
+pub fn stable_lights_on() -> bool {
+    env_switch("SOR_STABLE_LIGHTS").unwrap_or(STABLE.load(Ordering::Relaxed) != 0)
+}
+
 /// Fire flicker on (`SOR_FIRE_FLICKER`, else the setting; on until set).
 pub fn fire_flicker_on() -> bool {
     env_switch("SOR_FIRE_FLICKER").unwrap_or(FLICKER.load(Ordering::Relaxed) != 0)
@@ -54,6 +62,12 @@ impl Renderer {
     /// (`sor_machine::native::lights`) must be on too, or there are no fires.
     pub fn set_embers(&mut self, on: bool) {
         EMBERS.store(on as u8, Ordering::Relaxed);
+    }
+
+    /// Stable lighting (F1 "Stable lighting"): off lets the ray-traced
+    /// light swing with the character as the game aims it.
+    pub fn set_stable_lighting(&mut self, on: bool) {
+        STABLE.store(on as u8, Ordering::Relaxed);
     }
 
     /// Fire flicker (F1 "Fire flicker"): the traced fires and the path

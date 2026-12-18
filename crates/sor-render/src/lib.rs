@@ -53,7 +53,7 @@ mod native_rt;
 pub use native_rt::{RT_LEVELS, RT_STYLES};
 pub use native_rt::{dynamic_lights_mode, DYN_LIGHTS};
 pub use native_rt::RT_EFFECT_MODES;
-pub use embers::{embers_on, fire_flicker_on};
+pub use embers::{embers_on, fire_flicker_on, stable_lights_on};
 pub mod access;
 mod native_ui;
 mod ui_layer;

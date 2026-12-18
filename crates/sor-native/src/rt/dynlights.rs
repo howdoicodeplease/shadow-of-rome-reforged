@@ -180,6 +180,11 @@ pub struct DynLights {
     pub pt_fires: u32,
     /// Lights traced in the last frame (stats).
     pub traced: u32,
+    /// Stable lighting turned off (the level is lit by the character's
+    /// own lights as they swing, as before).
+    no_stable: bool,
+    /// Last frame's eased directional lights (stable lighting).
+    eased: Vec<RtLight>,
 }
 
 impl GameRt {
@@ -462,4 +467,86 @@ impl GameRt {
             gpu.destroy_image(i);
         }
     }
+}
+
+/// Stable lighting: a character light's direction stays put while it is
+/// within this angle (radians, 15 degrees) of where the game aims it ...
+const HOLD: f32 = 0.26;
+/// ... and past that turns at most this much per frame (0.5 degrees, 30
+/// degrees a second at 60 frames).
+const TURN: f32 = 0.0087;
+/// Colour eases this share of the way each frame.
+const EASE: f32 = 0.08;
+
+impl GameRt {
+    /// Stable lighting (F1 "Stable lighting"): on by default.
+    pub fn set_stable_lights(&mut self, on: bool) {
+        self.dynl.no_stable = !on;
+    }
+
+    /// Stable lighting. The game gives each character three directional
+    /// lights aimed from the character at the nearest lamps
+    /// (`get_obj_light`), and the tracer lights the whole level with them,
+    /// so walking a couple of metres swung the room's light with the
+    /// character and walls flipped between lit and shadowed. Here each
+    /// light keeps its direction while the game's stays within [`HOLD`] of
+    /// it and past that turns slowly ([`TURN`]); colours ease, new lights
+    /// fade in and gone ones fade out.
+    pub(super) fn stable_lights(&mut self, lights: &mut Vec<RtLight>) {
+        if self.dynl.no_stable {
+            self.dynl.eased.clear();
+            return;
+        }
+        let prev = std::mem::take(&mut self.dynl.eased);
+        let mut used = vec![false; prev.len()];
+        let mut out: Vec<RtLight> = Vec::with_capacity(lights.len());
+        for l in lights.iter() {
+            let RtLightKind::Directional { to_light: t, angular_radius } = l.kind else {
+                out.push(*l);
+                continue;
+            };
+            let best = prev
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !used[*i])
+                .filter_map(|(i, p)| match p.kind {
+                    RtLightKind::Directional { to_light: q, .. } => Some((i, q, p.color, dot3(t, q))),
+                    _ => None,
+                })
+                .filter(|x| x.3 > 0.5)
+                .max_by(|a, b| a.3.total_cmp(&b.3));
+            let (dir, col) = match best {
+                Some((i, q, pc, c)) => {
+                    used[i] = true;
+                    let ang = c.clamp(-1.0, 1.0).acos();
+                    let dir = if ang <= HOLD {
+                        q
+                    } else {
+                        // Turn toward the game's direction, at most TURN.
+                        let step = (ang - HOLD).min(TURN) / ang;
+                        let m: [f32; 3] = std::array::from_fn(|k| q[k] + (t[k] - q[k]) * step);
+                        let n = dot3(m, m).sqrt().max(1e-6);
+                        m.map(|x| x / n)
+                    };
+                    (dir, std::array::from_fn(|k| pc[k] + (l.color[k] - pc[k]) * EASE))
+                }
+                // The first frame (a new area, a cut) takes the lights as
+                // they are; later new lights fade in.
+                None if prev.is_empty() => (t, l.color),
+                None => (t, l.color.map(|c| c * EASE)),
+            };
+            out.push(RtLight { kind: RtLightKind::Directional { to_light: dir, angular_radius }, color: col });
+        }
+        for (i, p) in prev.iter().enumerate() {
+            if !used[i] && p.color.iter().any(|&c| c > 0.01) {
+                out.push(RtLight { kind: p.kind, color: p.color.map(|c| c * (1.0 - EASE)) });
+            }
+        }
+        self.dynl.eased = out.iter().filter(|l| matches!(l.kind, RtLightKind::Directional { .. })).copied().collect();
+        *lights = out;
+    }
+}
+
+fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }

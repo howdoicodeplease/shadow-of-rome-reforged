@@ -719,6 +719,7 @@ impl Game {
         renderer.set_dynamic_lights(self.display.dyn_lights);
         renderer.set_fire_flicker(self.display.fire_flicker);
         renderer.set_embers(self.display.fire_embers);
+        renderer.set_stable_lighting(self.display.stable_lighting);
         renderer.set_path_tracing(self.display.path_tracing, self.display.ray_reconstruction);
         renderer.set_tone_mapping(self.display.tone_mapping, self.display.auto_exposure);
         renderer.set_materials(self.display.materials);
@@ -2003,6 +2004,7 @@ impl Game {
                 let rt_effects = (self.display.reflections, self.display.ambient_occlusion);
                 let dyn_lights = self.display.dyn_lights;
                 let fire = (self.display.fire_flicker, self.display.fire_embers);
+                let stable = self.display.stable_lighting;
                 let (pt, rr) = (self.display.path_tracing, self.display.ray_reconstruction);
                 let aa = fg_anti_aliasing(self.display.anti_aliasing, gpu.fg.is_some());
                 let (upscaling, sharpening) = (self.display.upscaling, self.display.sharpening as f32 / 100.0);
@@ -2028,6 +2030,7 @@ impl Game {
                     r.set_dynamic_lights(dyn_lights);
                     r.set_fire_flicker(fire.0);
                     r.set_embers(fire.1);
+                    r.set_stable_lighting(stable);
                     r.set_path_tracing(pt, rr);
                     r.set_ray_tracing(level);
                     r.set_anti_aliasing(aa);
