@@ -82,7 +82,7 @@ impl ShadowState {
         let fs_recv = Shader::from_wgsl(ctx, SHADOW_WGSL, Stage::Fragment, "fs_recv")?;
         let fs_factor = Shader::from_wgsl(ctx, SHADOW_WGSL, Stage::Fragment, "fs_factor")?;
         let fs_multiply = Shader::from_wgsl(ctx, SHADOW_WGSL, Stage::Fragment, "fs_multiply")?;
-        let fs_mask = Shader::from_wgsl(ctx, crate::MODEL_WGSL, Stage::Fragment, "fs_mask")?;
+        let fs_mask = Shader::from_wgsl(ctx, &super::model_src(super::persist_on(), false), Stage::Fragment, "fs_mask")?;
         let frag = vk::ShaderStageFlags::FRAGMENT;
         let img = |binding| Binding { binding, kind: vk::DescriptorType::SAMPLED_IMAGE, count: 1, stages: frag };
         let uniform = Binding { binding: 2, kind: vk::DescriptorType::UNIFORM_BUFFER, count: 1, stages: frag };
@@ -134,7 +134,7 @@ pub(super) struct ShadowDraw {
     factor_set: vk::DescriptorSet,
     multiply_set: vk::DescriptorSet,
     /// Caster pipeline, model sets, vertex count.
-    casters: Vec<(CasterKey, [vk::DescriptorSet; 2], u32)>,
+    casters: Vec<(CasterKey, [vk::DescriptorSet; 2], u32, ([u32; 3], u8))>,
 }
 
 /// What recording a shadow item needs from outside.
@@ -252,7 +252,7 @@ impl VkNative {
             let mut one = Vec::with_capacity(1);
             self.scene_draws(ctx, std::slice::from_ref(rec), &mut one, w);
             if let Some(d) = one.pop() {
-                casters.push((*key, d.sets, d.count));
+                casters.push((*key, d.sets, d.count, d.dyn0));
             }
         }
         let u = self.slots[self.cur].arena.alloc(ctx, bytemuck::bytes_of(&prepared.params));
@@ -282,6 +282,8 @@ impl VkNative {
             fix: 1.0,
             shadow: Some(Box::new(ShadowDraw { recv_set, factor_set, multiply_set, casters })),
             indirect: None,
+            dyn0: ([0; 3], 0),
+            dyn_mat: None,
         });
     }
 
@@ -357,10 +359,10 @@ pub(super) unsafe fn record_shadow(d: &rhi_vk::ash::Device, ctx: &Context, cb: v
     // 2. Casters into `cast` (cleared) and, for falls-on-everything ones,
     // `recv`; depth tested, never written.
     begin(&[att(m.cast.view, Some([0.0; 4])), att(m.recv.view, None)], r.depth_view.map(depth_att));
-    for (key, sets, count) in &sd.casters {
+    for (key, sets, count, dyn0) in &sd.casters {
         let Some(pp) = st.casters.get(key) else { continue };
         pp.bind(cb);
-        d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, pp.layout, 0, sets, &[]);
+        d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, pp.layout, 0, sets, &dyn0.0[..dyn0.1 as usize]);
         d.cmd_draw(cb, *count, 1, 0, 0);
     }
     d.cmd_end_rendering(cb);

@@ -86,7 +86,7 @@ impl ShadowState {
         let fs_recv = Shader::from_wgsl(ctx, SHADOW_WGSL, Stage::Fragment, "fs_recv")?;
         let fs_factor = Shader::from_wgsl(ctx, SHADOW_WGSL, Stage::Fragment, "fs_factor")?;
         let fs_multiply = Shader::from_wgsl(ctx, SHADOW_WGSL, Stage::Fragment, "fs_multiply")?;
-        let fs_mask = Shader::from_wgsl(ctx, crate::MODEL_WGSL, Stage::Fragment, "fs_mask")?;
+        let fs_mask = Shader::from_wgsl(ctx, &super::model_src(crate::vk::persist_on()), Stage::Fragment, "fs_mask")?;
         let tex = |binding| Binding {
             binding,
             kind: BindKind::Texture,
@@ -160,7 +160,7 @@ pub(super) struct ShadowDraw {
     factor_set: DescriptorSet,
     multiply_set: DescriptorSet,
     /// Caster pipeline, model sets, vertex count.
-    casters: Vec<(CasterKey, [DescriptorSet; 2], u32)>,
+    casters: Vec<(CasterKey, [DescriptorSet; 2], u32, super::Roots)>,
 }
 
 impl Dx12Native {
@@ -306,8 +306,8 @@ impl Dx12Native {
             if !self.caster_pipe(*key) {
                 continue;
             }
-            if let Some(Draw::Scene { sets, count, .. }) = self.scene_draw(&ctx, rec) {
-                casters.push((*key, sets, count));
+            if let Some(Draw::Scene { sets, count, roots, .. }) = self.scene_draw(&ctx, rec) {
+                casters.push((*key, sets, count, roots));
             }
         }
         let u = {
@@ -405,13 +405,14 @@ impl Dx12Native {
                 extent,
             },
         );
-        for (key, sets, count) in &d.casters {
+        for (key, sets, count, roots) in &d.casters {
             let Some(pp) = st.casters.get(key) else {
                 continue;
             };
             pp.bind(cl);
             pp.bind_set(cl, 0, &sets[0]);
             pp.bind_set(cl, 1, &sets[1]);
+            super::bind_roots(pp, cl, roots);
             // SAFETY: as above.
             unsafe { cl.DrawInstanced(*count, 1, 0, 0) };
         }

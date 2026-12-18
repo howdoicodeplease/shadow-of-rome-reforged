@@ -34,11 +34,25 @@ pub enum Kind {
     Sampler,
     /// `sampler_comparison`.
     ComparisonSampler,
+    /// `var<uniform>` bound as a root constant buffer view: no table
+    /// entry, its GPU address set per draw (`Pipeline::bind_root`), as
+    /// Vulkan's dynamic uniform buffers. The address must be a multiple of
+    /// 256.
+    UniformRoot,
+    /// `var<storage, read>` bound as a root shader resource view (raw
+    /// buffer, address set per draw). The shader must not take its
+    /// `arrayLength`: a root view has no size.
+    StorageReadRoot,
 }
 
 impl Kind {
     fn is_sampler(self) -> bool {
         matches!(self, Kind::Sampler | Kind::ComparisonSampler)
+    }
+
+    /// Bound in the root signature itself, not in the set's table.
+    pub fn is_root(self) -> bool {
+        matches!(self, Kind::UniformRoot | Kind::StorageReadRoot)
     }
 
     fn range(self) -> D3D12_DESCRIPTOR_RANGE_TYPE {
@@ -47,6 +61,7 @@ impl Kind {
             Kind::StorageRead | Kind::Texture => D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
             Kind::Storage | Kind::StorageTexture => D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
             Kind::Sampler | Kind::ComparisonSampler => D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER,
+            Kind::UniformRoot | Kind::StorageReadRoot => unreachable!("root views have no table range"),
         }
     }
 }
@@ -77,6 +92,9 @@ impl SetLayout {
         let mut n = 0;
         let mut sampler_slots = 0;
         for b in bindings {
+            if b.kind.is_root() {
+                continue;
+            }
             if b.kind.is_sampler() {
                 sampler_slots = sampler_slots.max(b.binding + b.count.max(1));
             } else {
@@ -103,7 +121,7 @@ impl SetLayout {
         let mut r: Vec<D3D12_DESCRIPTOR_RANGE> = self
             .bindings
             .iter()
-            .filter(|b| !b.kind.is_sampler())
+            .filter(|b| !b.kind.is_sampler() && !b.kind.is_root())
             .map(|b| D3D12_DESCRIPTOR_RANGE {
                 RangeType: b.kind.range(),
                 NumDescriptors: b.count.max(1),
@@ -233,6 +251,8 @@ pub struct Pipeline {
     sampler_param: Option<u32>,
     /// Root parameter of each set (None for a set with no table).
     set_params: Vec<Option<u32>>,
+    /// Root views: (set, binding, root parameter, constant buffer).
+    root_params: Vec<(u32, u32, u32, bool)>,
 }
 
 // SAFETY: pipeline states and root signatures are immutable, free-threaded.
@@ -248,6 +268,7 @@ struct RootLayout {
     push_param: Option<u32>,
     sampler_param: Option<u32>,
     set_params: Vec<Option<u32>>,
+    root_params: Vec<(u32, u32, u32, bool)>,
 }
 
 fn make_root(ctx: &Context, sets: &[&SetLayout], push: u32, graphics: bool) -> Result<RootLayout> {
@@ -297,6 +318,18 @@ fn make_root(ctx: &Context, sets: &[&SetLayout], push: u32, graphics: bool) -> R
             ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
         });
     }
+    let mut root_params = Vec::new();
+    for (i, s) in sets.iter().enumerate() {
+        for b in s.bindings.iter().filter(|b| b.kind.is_root()) {
+            let cbv = b.kind == Kind::UniformRoot;
+            root_params.push((i as u32, b.binding, params.len() as u32, cbv));
+            params.push(D3D12_ROOT_PARAMETER {
+                ParameterType: if cbv { D3D12_ROOT_PARAMETER_TYPE_CBV } else { D3D12_ROOT_PARAMETER_TYPE_SRV },
+                Anonymous: D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: b.binding, RegisterSpace: i as u32 } },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            });
+        }
+    }
     let desc = D3D12_ROOT_SIGNATURE_DESC {
         NumParameters: params.len() as u32,
         pParameters: if params.is_empty() { std::ptr::null() } else { params.as_ptr() },
@@ -322,7 +355,7 @@ fn make_root(ctx: &Context, sets: &[&SetLayout], push: u32, graphics: bool) -> R
             .CreateRootSignature(0, std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize()))
     }
     .ctx("CreateRootSignature")?;
-    Ok(RootLayout { root, push_param, sampler_param, set_params })
+    Ok(RootLayout { root, push_param, sampler_param, set_params, root_params })
 }
 
 impl Pipeline {
@@ -440,6 +473,7 @@ impl Pipeline {
             push_param: rl.push_param,
             sampler_param: rl.sampler_param,
             set_params: rl.set_params,
+            root_params: rl.root_params,
         })
     }
 
@@ -462,6 +496,7 @@ impl Pipeline {
             push_param: rl.push_param,
             sampler_param: rl.sampler_param,
             set_params: rl.set_params,
+            root_params: rl.root_params,
         })
     }
 
@@ -501,6 +536,21 @@ impl Pipeline {
         }
     }
 
+    /// Sets root view `binding` of set `set` (`Kind::UniformRoot` /
+    /// `Kind::StorageReadRoot`) to a GPU address.
+    pub fn bind_root(&self, cl: &ID3D12GraphicsCommandList, set: u32, binding: u32, address: u64) {
+        let Some(&(_, _, p, cbv)) = self.root_params.iter().find(|r| r.0 == set && r.1 == binding) else { return };
+        // SAFETY: recording, after `bind`; the address is a live buffer's.
+        unsafe {
+            match (self.compute, cbv) {
+                (false, true) => cl.SetGraphicsRootConstantBufferView(p, address),
+                (false, false) => cl.SetGraphicsRootShaderResourceView(p, address),
+                (true, true) => cl.SetComputeRootConstantBufferView(p, address),
+                (true, false) => cl.SetComputeRootShaderResourceView(p, address),
+            }
+        }
+    }
+
     /// Pushes constants (all stages).
     pub fn push(&self, cl: &ID3D12GraphicsCommandList, bytes: &[u8]) {
         let Some(p) = self.push_param else { return };
@@ -522,6 +572,7 @@ impl Pipeline {
 
 /// A descriptor set: a table in the shader-visible heap, and (if the
 /// layout has samplers) a slice of the pool's sampler index buffer.
+#[derive(Clone)]
 pub struct DescriptorSet {
     pub(crate) first: u32,
     sampler_first: u32,

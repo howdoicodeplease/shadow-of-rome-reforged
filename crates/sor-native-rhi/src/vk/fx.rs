@@ -161,6 +161,8 @@ impl VkNative {
                 fix: r.fix,
                 shadow: None,
                 indirect: None,
+                dyn0: ([0; 3], 0),
+                dyn_mat: None,
             });
         }
     }

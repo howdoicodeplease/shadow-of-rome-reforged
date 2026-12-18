@@ -51,6 +51,45 @@ const SLOTS: usize = 3;
 const CHUNK: u64 = 4 << 20;
 const ALIGN: u64 = 256;
 const SETS_PER_POOL: u32 = 4096;
+/// Persistent path: room bound for one draw's joint matrices (dynamic
+/// storage range); a draw with more gets a set of its own.
+const JOINT_RANGE: u64 = 256 * 64;
+/// Persistent path: first size of a slot's draw buffer.
+const DRAW_BUF: u64 = 8 << 20;
+/// Persistent path: sets left behind (their mesh, texture or draw buffer
+/// gone) before every cached set is dropped and made again.
+const LEAK_MAX: u32 = 16384;
+
+/// `SOR_RHI_PERSIST=0`: every model/level draw writes descriptor sets of
+/// its own each frame (the path before Dec 18 2026). Default on: the sets
+/// of a mesh, texture and material are made once and kept; per draw only
+/// its parameters and joints are written into the frame's draw buffer and
+/// bound by dynamic offset.
+pub fn persist_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("SOR_RHI_PERSIST").map_or(true, |v| v != "0"))
+}
+
+/// Kept descriptor sets of the persistent path (see `persist_on`), from
+/// pools that are never reset per frame.
+#[derive(Default)]
+struct Persist {
+    pools: Vec<DescriptorPool>,
+    in_pool: u32,
+    /// (mesh, continuous strip, draw buffer) -> model group 0.
+    model: HashMap<(MeshKey, bool, vk::Buffer), vk::DescriptorSet>,
+    /// (mesh, draw buffer) -> level group 0.
+    stage: HashMap<(MeshKey, vk::Buffer), vk::DescriptorSet>,
+    /// (image view, sampler) -> group 1.
+    tex: HashMap<(vk::ImageView, usize), vk::DescriptorSet>,
+    /// (material key, draw buffer) -> group 2.
+    mat: HashMap<(u64, vk::Buffer), vk::DescriptorSet>,
+    /// Sets no cache entry points at any more.
+    leaked: u32,
+    /// Counts for tests and stats: sets made, draws bound from kept sets.
+    pub made: u64,
+    pub reused: u64,
+}
 
 /// The target of one hand-over: `sor-render`'s wgpu textures.
 pub struct VkTarget<'a> {
@@ -129,6 +168,7 @@ impl Arena {
 #[derive(Default)]
 struct Garbage {
     buffers: Vec<Buffer>,
+    pools: Vec<DescriptorPool>,
     images: Vec<Image>,
     wgpu: Vec<gpu::Texture>,
     views: Vec<gpu::TextureView>,
@@ -142,6 +182,10 @@ struct Slot {
     pool_at: usize,
     sets_in_pool: u32,
     garbage: Garbage,
+    /// Persistent path: the frame's draw parameters and joints (bound by
+    /// dynamic offset), and the bytes used in it.
+    draw_buf: Option<Buffer>,
+    draw_at: u64,
     /// The wgpu submission that holds this slot's last commands.
     wait: Option<gpu::SubmissionIndex>,
     /// Recorded since the last submission.
@@ -240,9 +284,21 @@ pub struct VkNative {
     /// and this encode's jobs.
     cull: Option<(SetLayout, Pipeline)>,
     cull_jobs: Vec<CullJob>,
+    /// Kept sets (`persist_on`); None on the old path.
+    persist: Option<Persist>,
     /// Last: everything above is freed while wgpu's device lives (when the
     /// renderer was opened on a shared wgpu device).
     device: Option<gpu::Device>,
+}
+
+/// The model shader source for the path in use (`persist_on`).
+pub(super) fn model_src(persist: bool, _material: bool) -> String {
+    if persist { crate::model_wgsl_rhi(crate::MODEL_WGSL) } else { crate::MODEL_WGSL.to_string() }
+}
+
+fn model_src_material(persist: bool) -> String {
+    let s = crate::model_material_wgsl();
+    if persist { crate::model_wgsl_rhi(&s) } else { s }
 }
 
 fn compare(t: DepthTest) -> vk::CompareOp {
@@ -281,26 +337,36 @@ impl VkNative {
     }
 
     fn build(ctx: Arc<Context>, device: Option<gpu::Device>) -> rhi_vk::Result<Self> {
+        let persist = persist_on();
+        let model_src = model_src(persist, false);
         let shaders = [
-            Shader::from_wgsl(&ctx, crate::MODEL_WGSL, Stage::Vertex, "vs")?,
-            Shader::from_wgsl(&ctx, crate::MODEL_WGSL, Stage::Fragment, "fs")?,
+            Shader::from_wgsl(&ctx, &model_src, Stage::Vertex, "vs")?,
+            Shader::from_wgsl(&ctx, &model_src, Stage::Fragment, "fs")?,
             Shader::from_wgsl(&ctx, crate::STAGE_WGSL, Stage::Vertex, "vs")?,
             Shader::from_wgsl(&ctx, crate::STAGE_WGSL, Stage::Fragment, "fs")?,
         ];
-        let material_fs = Shader::from_wgsl(&ctx, &crate::model_material_wgsl(), Stage::Fragment, "fs_material")?;
+        let material_fs = Shader::from_wgsl(&ctx, &model_src_material(persist), Stage::Fragment, "fs_material")?;
+        // Persistent path: what changes per draw is bound by dynamic offset.
+        let (ub, sb) = if persist {
+            (vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC, vk::DescriptorType::STORAGE_BUFFER_DYNAMIC)
+        } else {
+            (vk::DescriptorType::UNIFORM_BUFFER, vk::DescriptorType::STORAGE_BUFFER)
+        };
+        let dyn_uniform = Binding { kind: ub, ..uniform() };
+        let dyn_storage = |b: u32| Binding { kind: sb, ..storage(b) };
         let stage_material_fs = Shader::from_wgsl(&ctx, &crate::stage_material_wgsl(), Stage::Fragment, "fs_material")?;
         let frag = |binding, kind| Binding { binding, kind, count: 1, stages: vk::ShaderStageFlags::FRAGMENT };
         let mat_set = SetLayout::new(
             &ctx,
             &[
-                frag(0, vk::DescriptorType::UNIFORM_BUFFER),
+                frag(0, ub),
                 frag(1, vk::DescriptorType::SAMPLED_IMAGE),
                 frag(2, vk::DescriptorType::SAMPLED_IMAGE),
                 frag(3, vk::DescriptorType::SAMPLER),
             ],
         )?;
-        let model_set = SetLayout::new(&ctx, &[uniform(), storage(1), storage(2), storage(3), storage(4)])?;
-        let stage_set = SetLayout::new(&ctx, &[uniform(), storage(1), storage(2)])?;
+        let model_set = SetLayout::new(&ctx, &[dyn_uniform, storage(1), storage(2), dyn_storage(3), dyn_storage(4)])?;
+        let stage_set = SetLayout::new(&ctx, &[dyn_uniform, storage(1), storage(2)])?;
         let tex_set = SetLayout::new(
             &ctx,
             &[
@@ -345,6 +411,8 @@ impl VkNative {
                 pool_at: 0,
                 sets_in_pool: 0,
                 garbage: Garbage::default(),
+                draw_buf: None,
+                draw_at: 0,
                 wait: None,
                 dirty: false,
             })
@@ -378,6 +446,7 @@ impl VkNative {
             prep: Prep::default(),
             cull: None,
             cull_jobs: Vec::new(),
+            persist: persist.then(Persist::default),
         };
         let src = vec![staging(&me.ctx, &[0x80, 0x80, 0x80, 0x80])];
         me.uploads.push(Upload::Image { src, dst: me.dummy.raw, levels: vec![(1, 1)] });
@@ -408,6 +477,7 @@ impl VkNative {
         };
         if let Some(old) = self.meshes.insert(key, m) {
             self.retire(old);
+            self.forget_mesh(key);
         }
         self.prep.model_tris.insert(key, (d.tri_count, d.tri_count_cont));
     }
@@ -422,6 +492,7 @@ impl VkNative {
         };
         if let Some(old) = self.stage_meshes.insert(key, m) {
             self.retire(old);
+            self.forget_mesh(key);
         }
         self.prep.stage_ranges.insert(key, d.ranges);
     }
@@ -446,6 +517,7 @@ impl VkNative {
         for k in drop_m {
             if let Some(m) = self.meshes.remove(&k) {
                 self.retire(m);
+                self.forget_mesh(k);
             }
             self.prep.model_tris.remove(&k);
         }
@@ -453,6 +525,7 @@ impl VkNative {
         for k in drop_s {
             if let Some(m) = self.stage_meshes.remove(&k) {
                 self.retire(m);
+                self.forget_mesh(k);
             }
             self.prep.stage_ranges.remove(&k);
         }
@@ -475,6 +548,7 @@ impl VkNative {
         let src = levels.iter().map(|(_, _, d)| staging(&self.ctx, d)).collect();
         self.uploads.push(Upload::Image { src, dst: img.raw, levels: levels.iter().map(|l| (l.0, l.1)).collect() });
         if let Some(old) = self.textures.insert(key, img) {
+            self.forget_view(old.view);
             self.slots[self.cur].garbage.images.push(old);
         }
         self.prep.textures.insert(key, [width, height]);
@@ -503,6 +577,7 @@ impl VkNative {
         };
         let pair = (make(normal, "material normal"), make(rmas, "material rmas"));
         if let Some((a, b)) = self.materials.insert(key, pair) {
+            self.forget_material(key);
             self.slots[self.cur].garbage.images.extend([a, b]);
         }
         self.prep.material_maps.insert(key);
@@ -518,9 +593,11 @@ impl VkNative {
 
     pub fn drop_texture(&mut self, key: u64) {
         if let Some(old) = self.textures.remove(&key) {
+            self.forget_view(old.view);
             self.slots[self.cur].garbage.images.push(old);
         }
         if let Some((a, b)) = self.materials.remove(&key) {
+            self.forget_material(key);
             self.slots[self.cur].garbage.images.extend([a, b]);
         }
         self.prep.textures.remove(&key);
@@ -539,6 +616,7 @@ impl VkNative {
             }
         }
         slot.arena.reset();
+        slot.draw_at = 0;
         for p in &slot.pools {
             let _ = p.reset();
         }
@@ -556,6 +634,127 @@ impl VkNative {
                 s.dirty = false;
             }
         }
+    }
+
+    /// Persistent path counts: (sets made, model/level draws bound from a
+    /// kept set); None on the old path (`SOR_RHI_PERSIST=0`).
+    pub fn persist_stats(&self) -> Option<(u64, u64)> {
+        self.persist.as_ref().map(|p| (p.made, p.reused))
+    }
+
+    /// Persistent path: a set that is kept (from the never-reset pools).
+    fn keep_set(&mut self, layout: Kind3) -> vk::DescriptorSet {
+        let ctx = self.ctx.clone();
+        let l = match layout {
+            Kind3::Model => &self.model_set,
+            Kind3::Stage => &self.stage_set,
+            Kind3::Tex => &self.tex_set,
+            Kind3::Material => &self.mat_set,
+            _ => unreachable!("only scene sets are kept"),
+        };
+        let p = self.persist.as_mut().expect("persistent path");
+        if p.pools.is_empty() || p.in_pool >= SETS_PER_POOL {
+            p.pools.push(DescriptorPool::new(&ctx, SETS_PER_POOL).expect("native: descriptor pool"));
+            p.in_pool = 0;
+        }
+        p.in_pool += 1;
+        p.made += 1;
+        p.pools.last().expect("pushed").alloc(l).expect("native: descriptor set")
+    }
+
+    /// Persistent path: a mesh's kept sets go (its buffers are retired).
+    fn forget_mesh(&mut self, key: MeshKey) {
+        if let Some(p) = self.persist.as_mut() {
+            let n = p.model.len() + p.stage.len();
+            p.model.retain(|k, _| k.0 != key);
+            p.stage.retain(|k, _| k.0 != key);
+            p.leaked += (n - p.model.len() - p.stage.len()) as u32;
+        }
+    }
+
+    fn forget_view(&mut self, view: vk::ImageView) {
+        if let Some(p) = self.persist.as_mut() {
+            let n = p.tex.len();
+            p.tex.retain(|k, _| k.0 != view);
+            p.leaked += (n - p.tex.len()) as u32;
+        }
+    }
+
+    fn forget_material(&mut self, key: u64) {
+        if let Some(p) = self.persist.as_mut() {
+            let n = p.mat.len();
+            p.mat.retain(|k, _| k.0 != key);
+            p.leaked += (n - p.mat.len()) as u32;
+        }
+    }
+
+    fn forget_buffer(&mut self, buf: vk::Buffer) {
+        if let Some(p) = self.persist.as_mut() {
+            let n = p.model.len() + p.stage.len() + p.mat.len();
+            p.model.retain(|k, _| k.2 != buf);
+            p.stage.retain(|k, _| k.1 != buf);
+            p.mat.retain(|k, _| k.1 != buf);
+            p.leaked += (n - p.model.len() - p.stage.len() - p.mat.len()) as u32;
+        }
+    }
+
+    /// Persistent path: once many kept sets point at nothing, all are
+    /// dropped (their pools freed once the GPU is past this frame) and made
+    /// again as draws need them. Called between encodes.
+    fn sweep_kept(&mut self) {
+        let Some(p) = self.persist.as_mut() else { return };
+        if p.leaked < LEAK_MAX {
+            return;
+        }
+        let pools = std::mem::take(&mut p.pools);
+        p.in_pool = 0;
+        p.model.clear();
+        p.stage.clear();
+        p.tex.clear();
+        p.mat.clear();
+        p.leaked = 0;
+        self.slots[self.cur].garbage.pools.extend(pools);
+    }
+
+    /// Persistent path: room for `n` more bytes (plus a joint range of
+    /// slack, as dynamic storage ranges are fixed) in the slot's draw
+    /// buffer, so the next allocations share one buffer.
+    fn draw_reserve(&mut self, n: u64) -> vk::Buffer {
+        let need = |at: u64| at.next_multiple_of(ALIGN) + n + JOINT_RANGE + ALIGN * 4;
+        let slot = &self.slots[self.cur];
+        let fits = slot.draw_buf.as_ref().is_some_and(|b| need(slot.draw_at) <= b.size);
+        if !fits {
+            let old_size = slot.draw_buf.as_ref().map_or(0, |b| b.size);
+            let size = (old_size * 2).max(DRAW_BUF).max(need(0).next_power_of_two());
+            let b = Buffer::new(
+                &self.ctx,
+                size,
+                vk::BufferUsageFlags::UNIFORM_BUFFER | vk::BufferUsageFlags::STORAGE_BUFFER,
+                MemoryLocation::CpuToGpu,
+                "native draw data",
+            )
+            .expect("native: host memory");
+            let slot = &mut self.slots[self.cur];
+            slot.draw_at = 0;
+            if let Some(old) = slot.draw_buf.replace(b) {
+                let raw = old.raw;
+                slot.garbage.buffers.push(old);
+                self.forget_buffer(raw);
+            }
+        }
+        self.slots[self.cur].draw_buf.as_ref().expect("made above").raw
+    }
+
+    /// Persistent path: writes `data` into the slot's draw buffer (room
+    /// reserved with `draw_reserve`) and returns its offset.
+    fn draw_put(&mut self, data: &[u8]) -> u32 {
+        let slot = &mut self.slots[self.cur];
+        let off = slot.draw_at.next_multiple_of(ALIGN);
+        let b = slot.draw_buf.as_mut().expect("reserved");
+        debug_assert!(off + data.len() as u64 + JOINT_RANGE <= b.size);
+        b.write(off as usize, data);
+        slot.draw_at = off + data.len() as u64;
+        off as u32
     }
 
     fn alloc_set(&mut self, layout: Kind3) -> vk::DescriptorSet {
@@ -594,9 +793,9 @@ impl VkNative {
         if key.motion && self.mv_fs.is_none() {
             let ctx = &self.ctx;
             self.mv_fs = Some([
-                Shader::from_wgsl(ctx, crate::MODEL_WGSL, Stage::Fragment, "fs_mv")?,
+                Shader::from_wgsl(ctx, &model_src(persist_on(), false), Stage::Fragment, "fs_mv")?,
                 Shader::from_wgsl(ctx, crate::STAGE_WGSL, Stage::Fragment, "fs_mv")?,
-                Shader::from_wgsl(ctx, &crate::model_material_wgsl(), Stage::Fragment, "fs_material_mv")?,
+                Shader::from_wgsl(ctx, &model_src_material(persist_on()), Stage::Fragment, "fs_material_mv")?,
                 Shader::from_wgsl(ctx, &crate::stage_material_wgsl(), Stage::Fragment, "fs_material_mv")?,
             ]);
         }
@@ -673,6 +872,7 @@ impl VkNative {
         // Pipelines and descriptor sets first (recording borrows nothing).
         // Models and level geometry, and fx items, in item order.
         let ctx = self.ctx.clone();
+        self.sweep_kept();
         let mut draws = Vec::new();
         let mut w = Writes::default();
         let mut run: Vec<&Item> = Vec::new();
@@ -725,13 +925,47 @@ impl VkNative {
                     None => continue,
                 },
             };
-            let set1 = self.alloc_set(Kind3::Tex);
-            img_infos.push((set1, view, self.samplers[sampler]));
+            let set1 = if self.persist.is_some() {
+                let key = (view, sampler);
+                match self.persist.as_ref().and_then(|p| p.tex.get(&key).copied()) {
+                    Some(s) => s,
+                    None => {
+                        let s = self.keep_set(Kind3::Tex);
+                        img_infos.push((s, view, self.samplers[sampler]));
+                        self.persist.as_mut().expect("persistent").tex.insert(key, s);
+                        s
+                    }
+                }
+            } else {
+                let s = self.alloc_set(Kind3::Tex);
+                img_infos.push((s, view, self.samplers[sampler]));
+                s
+            };
+            let mut dyn_mat = None;
             // Material draws: group 2 (constants, maps, sampler).
             let material = match r {
                 Rec::Model { material, .. } | Rec::Stage { material, .. } => material,
             };
             let mat = match material {
+                Some((k, mp)) if pipe.material && self.persist.is_some() => {
+                    let Some((nm, rm)) = self.materials.get(k).map(|(a, b)| (a.view, b.view)) else { continue };
+                    let buf = self.draw_reserve(std::mem::size_of_val(mp) as u64);
+                    dyn_mat = Some(self.draw_put(bytemuck::bytes_of(mp)));
+                    let key = (*k, buf);
+                    match self.persist.as_ref().and_then(|p| p.mat.get(&key).copied()) {
+                        Some(ms) => Some(ms),
+                        None => {
+                            let ms = self.keep_set(Kind3::Material);
+                            let info = vk::DescriptorBufferInfo { buffer: buf, offset: 0, range: std::mem::size_of_val(mp) as u64 };
+                            buf_infos.push((ms, 0, vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC, info));
+                            w.raw_imgs.push((ms, 1, nm));
+                            w.raw_imgs.push((ms, 2, rm));
+                            w.samplers.push((ms, 3, self.samplers[MATERIAL_SAMPLER]));
+                            self.persist.as_mut().expect("persistent").mat.insert(key, ms);
+                            Some(ms)
+                        }
+                    }
+                }
                 Some((k, mp)) if pipe.material => {
                     let Some((nm, rm)) = self.materials.get(k).map(|(a, b)| (a.view, b.view)) else { continue };
                     let ms = self.alloc_set(Kind3::Material);
@@ -746,6 +980,59 @@ impl VkNative {
                 _ => None,
             };
             match r {
+                Rec::Model { params, mesh, joints, prev_joints, vertices, continuous, .. } if self.persist.is_some() => {
+                    let Some(m) = self.meshes.get(mesh) else { continue };
+                    let t = if *continuous { m.tris_cont.as_ref().unwrap_or(&m.tris) } else { &m.tris };
+                    let (verts, tris) = (m.verts.raw, t.raw);
+                    let (vsize, tsize) = (m.verts.size, t.size);
+                    // As the old path binds them: no joints = one zero matrix.
+                    let mats = |j: &[sor_native::items::Mat4]| -> Vec<u8> {
+                        if j.is_empty() {
+                            vec![0u8; 64]
+                        } else {
+                            bytemuck::cast_slice(j).to_vec()
+                        }
+                    };
+                    let jb = mats(joints);
+                    let pb = mats(prev_joints.as_deref().unwrap_or(joints));
+                    let rp = crate::RhiModelParams { p: *params, jcount: [(jb.len() / 64) as u32, (pb.len() / 64) as u32, 0, 0] };
+                    let psize = std::mem::size_of_val(&rp) as u64;
+                    let buf = self.draw_reserve(psize + jb.len() as u64 + pb.len() as u64 + 3 * ALIGN);
+                    let op = self.draw_put(bytemuck::bytes_of(&rp));
+                    let oj = self.draw_put(&jb);
+                    let opj = self.draw_put(&pb);
+                    let info = |b: vk::Buffer, off: u64, size: u64| vk::DescriptorBufferInfo { buffer: b, offset: off, range: size };
+                    let (set0, dyn0) = if jb.len() as u64 > JOINT_RANGE || pb.len() as u64 > JOINT_RANGE {
+                        // Too many joints for the kept range: a set of its own.
+                        let s = self.alloc_set(Kind3::Model);
+                        buf_infos.push((s, 0, vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC, info(buf, u64::from(op), psize)));
+                        buf_infos.push((s, 1, vk::DescriptorType::STORAGE_BUFFER, info(verts, 0, vsize)));
+                        buf_infos.push((s, 2, vk::DescriptorType::STORAGE_BUFFER, info(tris, 0, tsize)));
+                        buf_infos.push((s, 3, vk::DescriptorType::STORAGE_BUFFER_DYNAMIC, info(buf, u64::from(oj), jb.len() as u64)));
+                        buf_infos.push((s, 4, vk::DescriptorType::STORAGE_BUFFER_DYNAMIC, info(buf, u64::from(opj), pb.len() as u64)));
+                        (s, [0, 0, 0])
+                    } else {
+                        let key = (*mesh, *continuous, buf);
+                        let s = match self.persist.as_ref().and_then(|p| p.model.get(&key).copied()) {
+                            Some(s) => {
+                                self.persist.as_mut().expect("persistent").reused += 1;
+                                s
+                            }
+                            None => {
+                                let s = self.keep_set(Kind3::Model);
+                                buf_infos.push((s, 0, vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC, info(buf, 0, psize)));
+                                buf_infos.push((s, 1, vk::DescriptorType::STORAGE_BUFFER, info(verts, 0, vsize)));
+                                buf_infos.push((s, 2, vk::DescriptorType::STORAGE_BUFFER, info(tris, 0, tsize)));
+                                buf_infos.push((s, 3, vk::DescriptorType::STORAGE_BUFFER_DYNAMIC, info(buf, 0, JOINT_RANGE)));
+                                buf_infos.push((s, 4, vk::DescriptorType::STORAGE_BUFFER_DYNAMIC, info(buf, 0, JOINT_RANGE)));
+                                self.persist.as_mut().expect("persistent").model.insert(key, s);
+                                s
+                            }
+                        };
+                        (s, [op, oj, opj])
+                    };
+                    draws.push(Draw { pipe: DrawPipe::Scene(pipe), sets: [set0, set1], mat, first: 0, count: *vertices, vb: None, fix: if matches!(pipe.blend, Blend::AlphaFix(_)) { params.misc[3] } else { 1.0 }, shadow: None, indirect: None, dyn0: (dyn0, 3), dyn_mat });
+                }
                 Rec::Model { params, mesh, joints, prev_joints, vertices, continuous, .. } => {
                     let Some(m) = self.meshes.get(mesh) else { continue };
                     let t = if *continuous { m.tris_cont.as_ref().unwrap_or(&m.tris) } else { &m.tris };
@@ -772,19 +1059,42 @@ impl VkNative {
                     buf_infos.push((set0, 3, vk::DescriptorType::STORAGE_BUFFER, info(j, jb.len() as u64)));
                     buf_infos.push((set0, 4, vk::DescriptorType::STORAGE_BUFFER, info(pj, pb.len() as u64)));
                     let fix = if matches!(pipe.blend, Blend::AlphaFix(_)) { params.misc[3] } else { 1.0 };
-                    draws.push(Draw { pipe: DrawPipe::Scene(pipe), sets: [set0, set1], mat, first: 0, count: *vertices, vb: None, fix, shadow: None, indirect: None });
+                    draws.push(Draw { pipe: DrawPipe::Scene(pipe), sets: [set0, set1], mat, first: 0, count: *vertices, vb: None, fix, shadow: None, indirect: None, dyn0: ([0; 3], 0), dyn_mat });
                 }
                 Rec::Stage { params, mesh, first, count, per, .. } => {
                     let Some(m) = self.stage_meshes.get(mesh) else { continue };
                     let (verts, tris) = (m.verts.raw, m.tris.raw);
                     let (vsize, tsize) = (m.verts.size, m.tris.size);
                     let spheres = m.clusters.as_ref().map(|c| (c.raw, c.size));
-                    let set0 = self.alloc_set(Kind3::Stage);
-                    let u = self.slots[self.cur].arena.alloc(ctx, bytemuck::bytes_of(params));
                     let info = |b: (vk::Buffer, u64), size: u64| vk::DescriptorBufferInfo { buffer: b.0, offset: b.1, range: size };
-                    buf_infos.push((set0, 0, vk::DescriptorType::UNIFORM_BUFFER, info(u, std::mem::size_of_val(params) as u64)));
-                    buf_infos.push((set0, 1, vk::DescriptorType::STORAGE_BUFFER, info((verts, 0), vsize)));
-                    buf_infos.push((set0, 2, vk::DescriptorType::STORAGE_BUFFER, info((tris, 0), tsize)));
+                    let psize = std::mem::size_of_val(params) as u64;
+                    let (set0, dyn0) = if self.persist.is_some() {
+                        let buf = self.draw_reserve(psize);
+                        let op = self.draw_put(bytemuck::bytes_of(params));
+                        let key = (*mesh, buf);
+                        let s = match self.persist.as_ref().and_then(|p| p.stage.get(&key).copied()) {
+                            Some(s) => {
+                                self.persist.as_mut().expect("persistent").reused += 1;
+                                s
+                            }
+                            None => {
+                                let s = self.keep_set(Kind3::Stage);
+                                buf_infos.push((s, 0, vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC, info((buf, 0), psize)));
+                                buf_infos.push((s, 1, vk::DescriptorType::STORAGE_BUFFER, info((verts, 0), vsize)));
+                                buf_infos.push((s, 2, vk::DescriptorType::STORAGE_BUFFER, info((tris, 0), tsize)));
+                                self.persist.as_mut().expect("persistent").stage.insert(key, s);
+                                s
+                            }
+                        };
+                        (s, ([op, 0, 0], 1u8))
+                    } else {
+                        let s = self.alloc_set(Kind3::Stage);
+                        let u = self.slots[self.cur].arena.alloc(ctx, bytemuck::bytes_of(params));
+                        buf_infos.push((s, 0, vk::DescriptorType::UNIFORM_BUFFER, info(u, psize)));
+                        buf_infos.push((s, 1, vk::DescriptorType::STORAGE_BUFFER, info((verts, 0), vsize)));
+                        buf_infos.push((s, 2, vk::DescriptorType::STORAGE_BUFFER, info((tris, 0), tsize)));
+                        (s, ([0; 3], 0u8))
+                    };
                     let mut indirect = None;
                     if let Some(sp) = spheres.filter(|_| *count >= CULL_MIN_TRIS && sor_native::items::meshlets() && self.ctx.multi_draw_indirect) {
                         if self.cull_ready() {
@@ -804,7 +1114,7 @@ impl VkNative {
                             indirect = Some((first_cmd, clusters));
                         }
                     }
-                    draws.push(Draw { pipe: DrawPipe::Scene(pipe), sets: [set0, set1], mat, first: first * per, count: count * per, vb: None, fix: 1.0, shadow: None, indirect });
+                    draws.push(Draw { pipe: DrawPipe::Scene(pipe), sets: [set0, set1], mat, first: first * per, count: count * per, vb: None, fix: 1.0, shadow: None, indirect, dyn0, dyn_mat });
                 }
             }
         }
@@ -1018,9 +1328,10 @@ impl VkNative {
                     };
                     let Some(p) = p else { continue };
                     p.bind(cb);
-                    d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, p.layout, 0, &dr.sets, &[]);
+                    d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, p.layout, 0, &dr.sets, &dr.dyn0.0[..dr.dyn0.1 as usize]);
                     if let Some(ms) = dr.mat {
-                        d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, p.layout, 2, &[ms], &[]);
+                        let off = dr.dyn_mat.map(|o| [o]);
+                        d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, p.layout, 2, &[ms], off.as_ref().map_or(&[][..], |o| &o[..]));
                     }
                     if let Some((buf, off)) = dr.vb {
                         d.cmd_bind_vertex_buffers(cb, 0, &[buf], &[off]);
@@ -1099,6 +1410,10 @@ struct Draw {
     /// Meshlet culled: (first indirect command, commands) in the slot's
     /// cull buffer, in place of `first`/`count`.
     indirect: Option<(u32, u32)>,
+    /// Persistent path: group 0's dynamic offsets (and how many), group
+    /// 2's.
+    dyn0: ([u32; 3], u8),
+    dyn_mat: Option<u32>,
 }
 
 /// Descriptor writes collected while making draws.

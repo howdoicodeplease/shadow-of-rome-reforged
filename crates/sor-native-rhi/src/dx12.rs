@@ -91,6 +91,7 @@ fn new_chunk(ctx: &Arc<Context>) -> Buffer {
 
 #[derive(Default)]
 struct Garbage {
+    pools: Vec<DescriptorPool>,
     buffers: Vec<Buffer>,
     images: Vec<Image>,
     wgpu: Vec<gpu::Texture>,
@@ -129,10 +130,52 @@ struct Wrapped {
 }
 
 /// One recorded draw of a hand-over.
+/// Persistent path: a draw's root views, (set, binding, GPU address), the
+/// first `.1` of them used.
+type Roots = ([(u32, u32, u64); 4], u8);
+
+fn bind_roots(p: &Pipeline, cl: &ID3D12GraphicsCommandList, r: &Roots) {
+    for &(set, binding, addr) in &r.0[..r.1 as usize] {
+        p.bind_root(cl, set, binding, addr);
+    }
+}
+
+/// The model shader source for the path in use (`crate::vk::persist_on`:
+/// the same switch, `SOR_RHI_PERSIST`).
+fn model_src(persist: bool) -> String {
+    if persist { crate::model_wgsl_rhi(crate::MODEL_WGSL) } else { crate::MODEL_WGSL.to_string() }
+}
+
+fn model_src_material(persist: bool) -> String {
+    let s = crate::model_material_wgsl();
+    if persist { crate::model_wgsl_rhi(&s) } else { s }
+}
+
+/// Persistent path (`SOR_RHI_PERSIST`, default on): each mesh's and each
+/// texture's (and material's) descriptor tables are made once and kept;
+/// a draw's parameters and joints are root views (GPU addresses into the
+/// frame's data), so a draw writes no descriptors.
+#[derive(Default)]
+struct Persist {
+    pools: Vec<DescriptorPool>,
+    /// (mesh, continuous strip) -> model table.
+    model: HashMap<(MeshKey, bool), DescriptorSet>,
+    /// mesh -> level table (vertices).
+    stage: HashMap<MeshKey, DescriptorSet>,
+    /// (image, sampler) -> texture table.
+    tex: HashMap<(usize, usize), DescriptorSet>,
+    /// material key -> its maps' table.
+    mat: HashMap<u64, DescriptorSet>,
+    leaked: u32,
+}
+
+/// Persistent path: kept tables left behind before all are made again.
+const LEAK_MAX: u32 = 16384;
+
 enum Draw {
-    /// `mat`: a material draw's group 2 (`fs_material`).
-    /// `fix`: the blend factor ([`Blend::AlphaFix`]).
-    Scene { pipe: PipeKey, sets: [DescriptorSet; 2], mat: Option<DescriptorSet>, count: u32, fix: f32 },
+    /// `mat`: a material draw's group 2 (`fs_material`); `roots`: the
+    /// persistent path's root views; `fix`: the blend factor ([`Blend::AlphaFix`]).
+    Scene { pipe: PipeKey, sets: [DescriptorSet; 2], mat: Option<DescriptorSet>, count: u32, roots: Roots, fix: f32 },
     Fx(fx::FxDraw),
     Shadow(Box<shadow::ShadowDraw>),
 }
@@ -178,12 +221,10 @@ pub struct Dx12Native {
     gs: Option<Box<gs::GsState>>,
     /// Full-screen passes (`fs.rs`), made on first use.
     fs: Option<Box<fs::FsState>>,
+    /// Kept tables (`crate::vk::persist_on`); None on the old path.
+    persist: Option<Persist>,
     /// Last: everything above is freed while wgpu's device lives.
     _device: gpu::Device,
-}
-
-fn uniform() -> Binding {
-    Binding { binding: 0, kind: BindKind::Uniform, count: 1 }
 }
 
 fn storage(binding: u32) -> Binding {
@@ -215,25 +256,31 @@ impl Dx12Native {
     /// `ctx` must be the context opened on `device`
     /// ([`rhi_dx12::shared::open_shared`]).
     pub fn new(ctx: Arc<Context>, device: gpu::Device) -> rhi_dx12::Result<Self> {
+        let persist = crate::vk::persist_on();
+        let model = model_src(persist);
         let shaders = [
-            Shader::from_wgsl(&ctx, crate::MODEL_WGSL, Stage::Vertex, "vs")?,
-            Shader::from_wgsl(&ctx, crate::MODEL_WGSL, Stage::Fragment, "fs")?,
+            Shader::from_wgsl(&ctx, &model, Stage::Vertex, "vs")?,
+            Shader::from_wgsl(&ctx, &model, Stage::Fragment, "fs")?,
             Shader::from_wgsl(&ctx, crate::STAGE_WGSL, Stage::Vertex, "vs")?,
             Shader::from_wgsl(&ctx, crate::STAGE_WGSL, Stage::Fragment, "fs")?,
         ];
-        let material_fs = Shader::from_wgsl(&ctx, &crate::model_material_wgsl(), Stage::Fragment, "fs_material")?;
+        let material_fs = Shader::from_wgsl(&ctx, &model_src_material(persist), Stage::Fragment, "fs_material")?;
+        // Persistent path: what changes per draw is a root view.
+        let (u_root, s_root) = if persist { (BindKind::UniformRoot, BindKind::StorageReadRoot) } else { (BindKind::Uniform, BindKind::StorageRead) };
+        let root_u = Binding { binding: 0, kind: u_root, count: 1 };
+        let root_s = |binding| Binding { binding, kind: s_root, count: 1 };
         let stage_material_fs = Shader::from_wgsl(&ctx, &crate::stage_material_wgsl(), Stage::Fragment, "fs_material")?;
         let mat_set = SetLayout::new(
             &ctx,
             &[
-                uniform(),
+                root_u,
                 Binding { binding: 1, kind: BindKind::Texture, count: 1 },
                 Binding { binding: 2, kind: BindKind::Texture, count: 1 },
                 Binding { binding: 3, kind: BindKind::Sampler, count: 1 },
             ],
         )?;
-        let model_set = SetLayout::new(&ctx, &[uniform(), storage(1), storage(2), storage(3), storage(4)])?;
-        let stage_set = SetLayout::new(&ctx, &[uniform(), storage(1), storage(2)])?;
+        let model_set = SetLayout::new(&ctx, &[root_u, storage(1), storage(2), root_s(3), root_s(4)])?;
+        let stage_set = SetLayout::new(&ctx, &[root_u, storage(1), root_s(2)])?;
         let tex_set = SetLayout::new(
             &ctx,
             &[Binding { binding: 0, kind: BindKind::Texture, count: 1 }, Binding { binding: 1, kind: BindKind::Sampler, count: 1 }],
@@ -298,6 +345,7 @@ impl Dx12Native {
             shadow: None,
             gs: None,
             fs: None,
+            persist: persist.then(Persist::default),
             _device: device,
         })
     }
@@ -328,6 +376,7 @@ impl Dx12Native {
         let m = self.mesh(&d.verts, &d.tris, Some(&d.tris_cont), "native mesh");
         if let Some(old) = self.meshes.insert(key, m) {
             self.retire(old);
+            self.forget_mesh(key);
         }
         self.prep.model_tris.insert(key, (d.tri_count, d.tri_count_cont));
     }
@@ -337,6 +386,7 @@ impl Dx12Native {
         let m = self.mesh(&d.verts, &d.tris, None, "native stage mesh");
         if let Some(old) = self.stage_meshes.insert(key, m) {
             self.retire(old);
+            self.forget_mesh(key);
         }
         self.prep.stage_ranges.insert(key, d.ranges);
     }
@@ -363,6 +413,7 @@ impl Dx12Native {
         .expect("native: texture memory");
         self.uploads.push(image_upload(&self.ctx, &img, &levels));
         if let Some(old) = self.textures.insert(key, img) {
+            self.forget_image(old.raw.as_raw() as usize);
             self.slots[self.cur].garbage.images.push(old);
         }
         self.prep.textures.insert(key, [width, height]);
@@ -388,6 +439,7 @@ impl Dx12Native {
         };
         let pair = (make(normal, "material normal"), make(rmas, "material rmas"));
         if let Some((a, b)) = self.materials.insert(key, pair) {
+            self.forget_material(key);
             self.slots[self.cur].garbage.images.extend([a, b]);
         }
         self.prep.material_maps.insert(key);
@@ -403,9 +455,11 @@ impl Dx12Native {
 
     pub fn drop_texture(&mut self, key: u64) {
         if let Some(old) = self.textures.remove(&key) {
+            self.forget_image(old.raw.as_raw() as usize);
             self.slots[self.cur].garbage.images.push(old);
         }
         if let Some((a, b)) = self.materials.remove(&key) {
+            self.forget_material(key);
             self.slots[self.cur].garbage.images.extend([a, b]);
         }
         self.prep.textures.remove(&key);
@@ -449,6 +503,65 @@ impl Dx12Native {
         slot.garbage = Garbage::default();
     }
 
+    /// Persistent path: a kept table from the never-reset pools.
+    fn keep_set(&mut self, which: u8) -> DescriptorSet {
+        let ctx = self.ctx.clone();
+        let layout = match which {
+            0 => &self.model_set,
+            1 => &self.stage_set,
+            8 => &self.mat_set,
+            _ => &self.tex_set,
+        };
+        let p = self.persist.as_mut().expect("persistent path");
+        if let Some(s) = p.pools.last().and_then(|pool| pool.alloc(layout).ok()) {
+            return s;
+        }
+        p.pools.push(DescriptorPool::with_capacity(&ctx, POOL_VIEWS, POOL_SAMPLERS).expect("native: descriptor pool"));
+        p.pools.last().expect("pushed").alloc(layout).expect("native: descriptor set")
+    }
+
+    /// The pool the newest kept table was made in (for writing it).
+    fn keep_pool(&self) -> &DescriptorPool {
+        self.persist.as_ref().and_then(|p| p.pools.last()).expect("a kept table was just made")
+    }
+
+    fn forget_mesh(&mut self, key: MeshKey) {
+        if let Some(p) = self.persist.as_mut() {
+            let n = p.model.len() + p.stage.len();
+            p.model.retain(|k, _| k.0 != key);
+            p.stage.remove(&key);
+            p.leaked += (n - p.model.len() - p.stage.len()) as u32;
+        }
+    }
+
+    fn forget_image(&mut self, img: usize) {
+        if let Some(p) = self.persist.as_mut() {
+            let n = p.tex.len();
+            p.tex.retain(|k, _| k.0 != img);
+            p.leaked += (n - p.tex.len()) as u32;
+        }
+    }
+
+    fn forget_material(&mut self, key: u64) {
+        if let Some(p) = self.persist.as_mut() {
+            if p.mat.remove(&key).is_some() {
+                p.leaked += 1;
+            }
+        }
+    }
+
+    /// Persistent path: once many kept tables point at nothing, all go
+    /// (their pools freed once the GPU is past this frame).
+    fn sweep_kept(&mut self) {
+        let Some(p) = self.persist.as_mut() else { return };
+        if p.leaked < LEAK_MAX {
+            return;
+        }
+        let pools = std::mem::take(&mut p.pools);
+        *p = Persist::default();
+        self.slots[self.cur].garbage.pools.extend(pools);
+    }
+
     fn alloc_set(&mut self, which: u8) -> DescriptorSet {
         let ctx = self.ctx.clone();
         let layout = match which {
@@ -472,9 +585,9 @@ impl Dx12Native {
         if key.motion && self.mv_fs.is_none() {
             let ctx = &self.ctx;
             self.mv_fs = Some([
-                Shader::from_wgsl(ctx, crate::MODEL_WGSL, Stage::Fragment, "fs_mv")?,
+                Shader::from_wgsl(ctx, &model_src(crate::vk::persist_on()), Stage::Fragment, "fs_mv")?,
                 Shader::from_wgsl(ctx, crate::STAGE_WGSL, Stage::Fragment, "fs_mv")?,
-                Shader::from_wgsl(ctx, &crate::model_material_wgsl(), Stage::Fragment, "fs_material_mv")?,
+                Shader::from_wgsl(ctx, &model_src_material(crate::vk::persist_on()), Stage::Fragment, "fs_material_mv")?,
                 Shader::from_wgsl(ctx, &crate::stage_material_wgsl(), Stage::Fragment, "fs_material_mv")?,
             ]);
         }
@@ -594,6 +707,7 @@ impl Dx12Native {
             None => None,
         };
         let ctx = self.ctx.clone();
+        self.sweep_kept();
         let color_key = target.color.raw_dx12().map_or(0, |r| r.as_raw() as usize);
         self.prep.motion = mrtv.is_some();
         // Models and level geometry, fx items (particles, decals, water)
@@ -656,7 +770,7 @@ impl Dx12Native {
                 cur_mv = mv;
             }
             match d {
-                Draw::Scene { pipe, sets, mat, count, fix } => {
+                Draw::Scene { pipe, sets, mat, count, roots, fix } => {
                     let Some(p) = self.pipes.get(pipe) else { continue };
                     p.bind(&cl);
                     // SAFETY: recording list.
@@ -666,6 +780,7 @@ impl Dx12Native {
                     if let Some(ms) = mat {
                         p.bind_set(&cl, 2, ms);
                     }
+                    bind_roots(p, &cl, roots);
                     // SAFETY: recording list with pipeline, root tables and targets set.
                     unsafe { cl.DrawInstanced(*count, 1, 0, 0) };
                 }
@@ -716,6 +831,9 @@ impl Dx12Native {
             Rec::Model { mesh, .. } if !self.meshes.contains_key(mesh) => return None,
             Rec::Stage { mesh, .. } if !self.stage_meshes.contains_key(mesh) => return None,
             _ => {}
+        }
+        if self.persist.is_some() {
+            return self.scene_draw_kept(&ctx, r, pipe, tex, sampler);
         }
         let set1 = self.alloc_set(2);
         {
@@ -770,7 +888,7 @@ impl Dx12Native {
                 pool.write_buffer(&set0, 3, BindKind::StorageRead, &ch[j.0], j.1, jb.len() as u64);
                 pool.write_buffer(&set0, 4, BindKind::StorageRead, &ch[pj.0], pj.1, pb.len() as u64);
                 let fix = if matches!(pipe.blend, Blend::AlphaFix(_)) { params.misc[3] } else { 1.0 };
-                Some(Draw::Scene { pipe, sets: [set0, set1], mat, count: *vertices, fix })
+                Some(Draw::Scene { pipe, sets: [set0, set1], mat, count: *vertices, roots: ([(0, 0, 0); 4], 0), fix })
             }
             Rec::Stage { params, mesh, first, count, per, .. } => {
                 let set0 = self.alloc_set(1);
@@ -784,7 +902,119 @@ impl Dx12Native {
                 // The group's triangles from the view's start: D3D's
                 // SV_VertexID starts at 0 whatever the draw's start.
                 pool.write_buffer(&set0, 2, BindKind::StorageRead, &m.tris, *first as u64 * 4, *count as u64 * 4);
-                Some(Draw::Scene { pipe, sets: [set0, set1], mat, count: count * per, fix: 1.0 })
+                Some(Draw::Scene { pipe, sets: [set0, set1], mat, count: count * per, roots: ([(0, 0, 0); 4], 0), fix: 1.0 })
+            }
+        }
+    }
+
+    /// `scene_draw` on the persistent path: kept tables, and the draw's
+    /// parameters and joints as root views into this frame's data.
+    fn scene_draw_kept(&mut self, ctx: &Arc<Context>, r: &Rec, pipe: PipeKey, tex: Tex, sampler: usize) -> Option<Draw> {
+        // The texture's table.
+        let img_key = match tex {
+            Tex::Dummy => self.dummy.raw.as_raw() as usize,
+            Tex::Native(k) => self.textures[&k].raw.as_raw() as usize,
+        };
+        let set1 = match self.persist.as_ref().and_then(|p| p.tex.get(&(img_key, sampler)).cloned()) {
+            Some(s) => s,
+            None => {
+                let s = self.keep_set(2);
+                let img = match tex {
+                    Tex::Dummy => &self.dummy,
+                    Tex::Native(k) => &self.textures[&k],
+                };
+                let pool = self.keep_pool();
+                pool.write_image(&s, 0, 0, BindKind::Texture, img);
+                pool.write_sampler(&s, 1, &self.samplers[sampler]);
+                self.persist.as_mut().expect("persistent").tex.insert((img_key, sampler), s.clone());
+                s
+            }
+        };
+        let mut roots: Roots = ([(0, 0, 0); 4], 0);
+        let addr = |slot: &Slot, u: (usize, u64)| slot.arena.chunks[u.0].address() + u.1;
+        let material = match r {
+            Rec::Model { material, .. } | Rec::Stage { material, .. } => material,
+        };
+        let mat = match material {
+            Some((k, mp)) if pipe.material => {
+                let ms = match self.persist.as_ref().and_then(|p| p.mat.get(k).cloned()) {
+                    Some(s) => s,
+                    None => {
+                        let s = self.keep_set(8);
+                        let (nm, rm) = &self.materials[k];
+                        let pool = self.keep_pool();
+                        pool.write_image(&s, 1, 0, BindKind::Texture, nm);
+                        pool.write_image(&s, 2, 0, BindKind::Texture, rm);
+                        pool.write_sampler(&s, 3, &self.samplers[5]);
+                        self.persist.as_mut().expect("persistent").mat.insert(*k, s.clone());
+                        s
+                    }
+                };
+                let slot = &mut self.slots[self.cur];
+                let u = slot.arena.alloc(ctx, bytemuck::bytes_of(mp));
+                roots.0[roots.1 as usize] = (2, 0, addr(slot, u));
+                roots.1 += 1;
+                Some(ms)
+            }
+            _ => None,
+        };
+        match r {
+            Rec::Model { params, mesh, joints, prev_joints, vertices, continuous, .. } => {
+                let set0 = match self.persist.as_ref().and_then(|p| p.model.get(&(*mesh, *continuous)).cloned()) {
+                    Some(s) => s,
+                    None => {
+                        let s = self.keep_set(0);
+                        let m = &self.meshes[mesh];
+                        let pool = self.keep_pool();
+                        pool.write_buffer(&s, 1, BindKind::StorageRead, &m.verts, 0, m.vsize);
+                        match (&m.tris_cont, *continuous) {
+                            (Some((t, size)), true) => pool.write_buffer(&s, 2, BindKind::StorageRead, t, 0, *size),
+                            _ => pool.write_buffer(&s, 2, BindKind::StorageRead, &m.tris, 0, m.tsize),
+                        }
+                        self.persist.as_mut().expect("persistent").model.insert((*mesh, *continuous), s.clone());
+                        s
+                    }
+                };
+                // As the old path binds them: no joints = one zero matrix.
+                let mats = |j: &[sor_native::items::Mat4]| -> Vec<u8> {
+                    if j.is_empty() {
+                        vec![0u8; 64]
+                    } else {
+                        bytemuck::cast_slice(j).to_vec()
+                    }
+                };
+                let jb = mats(joints);
+                let pb = mats(prev_joints.as_deref().unwrap_or(joints));
+                let rp = crate::RhiModelParams { p: *params, jcount: [(jb.len() / 64) as u32, (pb.len() / 64) as u32, 0, 0] };
+                let slot = &mut self.slots[self.cur];
+                let u = slot.arena.alloc(ctx, bytemuck::bytes_of(&rp));
+                let j = slot.arena.alloc(ctx, &jb);
+                let pj = slot.arena.alloc(ctx, &pb);
+                for (b, a) in [(0u32, u), (3, j), (4, pj)] {
+                    roots.0[roots.1 as usize] = (0, b, addr(slot, a));
+                    roots.1 += 1;
+                }
+                let fix = if matches!(pipe.blend, Blend::AlphaFix(_)) { params.misc[3] } else { 1.0 };
+                Some(Draw::Scene { pipe, sets: [set0, set1], mat, count: *vertices, roots, fix })
+            }
+            Rec::Stage { params, mesh, first, count, per, .. } => {
+                let set0 = match self.persist.as_ref().and_then(|p| p.stage.get(mesh).cloned()) {
+                    Some(s) => s,
+                    None => {
+                        let s = self.keep_set(1);
+                        let m = &self.stage_meshes[mesh];
+                        self.keep_pool().write_buffer(&s, 1, BindKind::StorageRead, &m.verts, 0, m.vsize);
+                        self.persist.as_mut().expect("persistent").stage.insert(*mesh, s.clone());
+                        s
+                    }
+                };
+                let tris = self.stage_meshes[mesh].tris.address() + u64::from(*first) * 4;
+                let slot = &mut self.slots[self.cur];
+                let u = slot.arena.alloc(ctx, bytemuck::bytes_of(params));
+                roots.0[roots.1 as usize] = (0, 0, addr(slot, u));
+                roots.0[roots.1 as usize + 1] = (0, 2, tris);
+                roots.1 += 2;
+                Some(Draw::Scene { pipe, sets: [set0, set1], mat, count: count * per, roots, fix: 1.0 })
             }
         }
     }

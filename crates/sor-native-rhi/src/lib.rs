@@ -47,6 +47,27 @@ pub fn model_material_wgsl() -> String {
     format!("{MODEL_WGSL}\n{MATERIAL_WGSL}")
 }
 
+/// `model.wgsl` as the persistent Vulkan path draws it (`vk.rs`,
+/// `SOR_RHI_PERSIST`): the joint matrices sit at a dynamic offset in one
+/// frame buffer, bound with a fixed range, so their counts come in the
+/// parameters (`RhiModelParams::jcount`) in place of `arrayLength`. Same
+/// results otherwise.
+pub fn model_wgsl_rhi(src: &str) -> String {
+    let s = src.replacen("    fx: vec4<f32>,\n};", "    fx: vec4<f32>,\n    // Joint matrices bound (x) and last frame's (y): the persistent path.\n    jcount: vec4<u32>,\n};", 1);
+    let s = s.replace("arrayLength(&joints)", "P.jcount.x").replace("arrayLength(&prev_joints)", "P.jcount.y");
+    debug_assert!(s.contains("jcount: vec4<u32>") && !s.contains("arrayLength(&joints)") && !s.contains("arrayLength(&prev_joints)"));
+    s
+}
+
+/// [`ModelParams`] with the joint counts the persistent path's shader reads
+/// (see [`model_wgsl_rhi`]).
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct RhiModelParams {
+    pub p: ModelParams,
+    pub jcount: [u32; 4],
+}
+
 /// Per-pixel material shading for level geometry (`fs_material`):
 /// appended to [`STAGE_WGSL`], see [`stage_material_wgsl`].
 pub const STAGE_MATERIAL_WGSL: &str = include_str!("../shaders/stage_material.wgsl");

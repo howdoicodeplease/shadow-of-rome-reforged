@@ -99,7 +99,12 @@ fn pass(enc: &mut gpu::CommandEncoder, cv: &gpu::TextureView, dv: &gpu::TextureV
 }
 
 fn read(dev: &gpu::Device, q: &gpu::Queue, t: &gpu::Texture) -> Vec<u8> {
-    let row = (W * 8).div_ceil(256) * 256;
+    read_px(dev, q, t, 8)
+}
+
+/// `read` for a texture of `bpp` bytes per texel.
+fn read_px(dev: &gpu::Device, q: &gpu::Queue, t: &gpu::Texture, bpp: u32) -> Vec<u8> {
+    let row = (W * bpp).div_ceil(256) * 256;
     let buf = dev.create_buffer(&gpu::BufferDescriptor {
         label: None,
         size: (row * H) as u64,
@@ -119,7 +124,7 @@ fn read(dev: &gpu::Device, q: &gpu::Queue, t: &gpu::Texture) -> Vec<u8> {
     buf.slice(..).map_async(gpu::MapMode::Read, |_| {});
     let _ = dev.poll(gpu::PollType::wait_indefinitely());
     let data = buf.get_mapped_range(..).expect("mapped");
-    (0..H as usize).flat_map(|y| data[y * row as usize..y * row as usize + W as usize * 8].to_vec()).collect()
+    (0..H as usize).flat_map(|y| data[y * row as usize..y * row as usize + (W * bpp) as usize].to_vec()).collect()
 }
 
 const TEX: u64 = 0xabc;
@@ -342,6 +347,51 @@ fn vulkan_draws_what_wgpu_draws() {
     drop(r);
 }
 
+/// The persistent path (`SOR_RHI_PERSIST`, default on): the same scene
+/// drawn over several frames, round every slot, keeps making the same
+/// picture, and from the second round on no draw makes a set of its own.
+/// A mesh uploaded again (area change) gets fresh sets.
+#[test]
+fn vulkan_keeps_sets_across_frames() {
+    let Some(sh) = open_vk() else { return };
+    let (dev, q) = (sh.device.clone(), sh.queue.clone());
+    let want = wgpu_picture(&dev, &q);
+    let mut r = sor_native_rhi::vk::VkNative::new(sh.ctx.clone(), dev.clone()).expect("native vk");
+    let Some(_) = r.persist_stats() else { return };
+    r.upload_mesh(MeshKey { addr: 0x10_0000, generation: 0 }, &model_mesh());
+    r.upload_mesh(BIG, &big_mesh());
+    r.upload_stage_mesh(MeshKey { addr: 0x20_0000, generation: 0 }, &stage_mesh());
+    r.upload_texture(TEX, 8, 8, &checker());
+    let items = scene();
+    let mut made = Vec::new();
+    for frame in 0..8 {
+        if frame == 6 {
+            // An area change: the model mesh comes again.
+            r.upload_mesh(MeshKey { addr: 0x10_0000, generation: 0 }, &model_mesh());
+        }
+        let t = target(&dev, &q);
+        for item in &items {
+            let mut enc = dev.create_command_encoder(&Default::default());
+            pass(&mut enc, &t.cv, &t.dv, false);
+            let vt = sor_native_rhi::vk::VkTarget { color: &t.color, color_view: &t.cv, depth: Some((&t.depth, &t.dv)), motion: None, t: rhi_target() };
+            let cb = r.encode(&vt, &[item]).expect("recorded");
+            let i = q.submit([enc.finish(), cb]);
+            r.submitted(&i);
+        }
+        let got = read(&dev, &q, &t.color);
+        compare(&want, &got, &format!("Vulkan frame {frame}"));
+        made.push(r.persist_stats().expect("on").0);
+        r.end_frame();
+    }
+    // One draw buffer per slot (3): its sets are made in the first round.
+    assert!(made[2] > made[0], "{made:?}");
+    assert_eq!(made[3], made[2], "second round made sets: {made:?}");
+    assert_eq!(made[5], made[2], "{made:?}");
+    assert!(made[6] > made[5], "a mesh uploaded again kept its old sets: {made:?}");
+    assert!(r.persist_stats().expect("on").1 > 0);
+    drop(r);
+}
+
 /// `scene` with the level draws seen in perspective (the eye at z =
 /// -20000; the other cameras are orthographic, where parallax has no eye).
 fn parallax_scene() -> Vec<Item> {
@@ -414,7 +464,7 @@ fn d3d12_draws_what_wgpu_draws() {
         let mut enc = dev.create_command_encoder(&Default::default());
         pass(&mut enc, &t.cv, &t.dv, false);
         q.submit([enc.finish()]);
-        let dt = sor_native_rhi::dx12::DxTarget { color: &t.color, depth: Some(&t.depth), t: rhi_target() };
+        let dt = sor_native_rhi::dx12::DxTarget { color: &t.color, depth: Some(&t.depth), motion: None, t: rhi_target() };
         r.encode(&dt, &[item]);
     }
     assert!(r.prep.stats.skipped.is_empty(), "{:?}", r.prep.stats.skipped);
@@ -521,7 +571,7 @@ fn d3d12_draws_fx_like_wgpu_in_one_batch() {
     let mut enc = dev.create_command_encoder(&Default::default());
     pass(&mut enc, &t.cv, &t.dv, false);
     q.submit([enc.finish()]);
-    let dt = sor_native_rhi::dx12::DxTarget { color: &t.color, depth: Some(&t.depth), t: rhi_target() };
+    let dt = sor_native_rhi::dx12::DxTarget { color: &t.color, depth: Some(&t.depth), motion: None, t: rhi_target() };
     let refs: Vec<&Item> = items.iter().collect();
     r.encode(&dt, &refs);
     assert!(r.prep.stats.skipped.is_empty(), "{:?}", r.prep.stats.skipped);
@@ -619,7 +669,7 @@ fn d3d12_draws_shadows_like_wgpu() {
         let mut enc = dev.create_command_encoder(&Default::default());
         pass(&mut enc, &tt.cv, &tt.dv, false);
         q.submit([enc.finish()]);
-        let dt = sor_native_rhi::dx12::DxTarget { color: &tt.color, depth: Some(&tt.depth), t: rhi_target() };
+        let dt = sor_native_rhi::dx12::DxTarget { color: &tt.color, depth: Some(&tt.depth), motion: None, t: rhi_target() };
         let refs: Vec<&Item> = items.iter().collect();
         r.encode(&dt, &refs);
         assert!(r.prep.stats.skipped.is_empty(), "{:?}", r.prep.stats.skipped);
@@ -696,7 +746,7 @@ fn d3d12_smooth_textures_like_wgpu() {
     let mut enc = dev.create_command_encoder(&Default::default());
     pass(&mut enc, &t.cv, &t.dv, false);
     q.submit([enc.finish()]);
-    let dt = sor_native_rhi::dx12::DxTarget { color: &t.color, depth: Some(&t.depth), t: rhi_target() };
+    let dt = sor_native_rhi::dx12::DxTarget { color: &t.color, depth: Some(&t.depth), motion: None, t: rhi_target() };
     let refs: Vec<&Item> = items.iter().collect();
     r.encode(&dt, &refs);
     assert!(r.prep.stats.skipped.is_empty(), "{:?}", r.prep.stats.skipped);
@@ -1178,3 +1228,160 @@ fn vulkan_stage_material_shading() {
     assert!(changed > 20 && worst > 0.02, "level materials changed too little ({changed} px, worst {worst})");
     eprintln!("level material shading: {changed} px changed, worst {worst}");
 }
+
+/// `scene` one frame on: every part moved and the skinned joint bent, so
+/// the motion vectors are not zero.
+fn moved_scene() -> Vec<Item> {
+    let mut items = scene();
+    for item in &mut items {
+        match item {
+            Item::Models(set) => {
+                for d in &mut set.draws {
+                    d.camera.ws[3][0] += 3.0;
+                    d.camera.ws[3][1] -= 1.5;
+                    d.joints[1][3][0] += 2.0;
+                }
+            }
+            Item::Stage(set) => {
+                for d in &mut set.draws {
+                    d.camera.ws[3][0] -= 2.5;
+                }
+            }
+            _ => {}
+        }
+    }
+    items
+}
+
+fn motion_target(dev: &gpu::Device, q: &gpu::Queue) -> (gpu::Texture, gpu::TextureView) {
+    let t = dev.create_texture(&gpu::TextureDescriptor {
+        label: None,
+        size: gpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: gpu::TextureDimension::D2,
+        format: sor_native::backend::MOTION_FORMAT,
+        usage: gpu::TextureUsages::RENDER_ATTACHMENT | gpu::TextureUsages::COPY_SRC | gpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let v = t.create_view(&Default::default());
+    let mut enc = dev.create_command_encoder(&Default::default());
+    let _ = enc.begin_render_pass(&gpu::RenderPassDescriptor {
+        label: None,
+        color_attachments: &[Some(gpu::RenderPassColorAttachment {
+            view: &v,
+            depth_slice: None,
+            resolve_target: None,
+            ops: gpu::Operations { load: gpu::LoadOp::Clear(gpu::Color::TRANSPARENT), store: gpu::StoreOp::Store },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+    q.submit([enc.finish()]);
+    (t, v)
+}
+
+const JITTER: [f32; 2] = [0.25, -0.375];
+
+/// Anti-aliasing frames (jitter, a motion-vector target, last frame's
+/// matrices) on Vulkan: picture and motion vectors as the wgpu backend's,
+/// an fx item between the models keeps working (one colour target), and
+/// an in-between frame's motion points one tick back as wgpu's does.
+#[test]
+fn vulkan_motion_vectors_like_wgpu() {
+    let Some(sh) = open_vk() else { return };
+    let (dev, q) = (sh.device.clone(), sh.queue.clone());
+    // Frame 2 is an in-between frame (a pose between frames 0 and 1); its
+    // model parts are given the pose one tick back (`set_motion_prev`).
+    let frames = [scene(), moved_scene(), moved_scene()];
+    let fx = fx_item();
+    let back = |items: &[Item]| -> Vec<(PartKey, Vec<Mat4>, Mat4)> {
+        let Item::Models(set) = &items[3] else { unreachable!() };
+        set.draws
+            .iter()
+            .map(|d| {
+                let mut ws = d.camera.ws;
+                ws[3][0] -= 5.0;
+                (d.part, d.joints.clone(), ws)
+            })
+            .collect()
+    };
+    // wgpu.
+    let mut b = Backend::new(dev.clone(), q.clone());
+    b.upload_mesh(MeshKey { addr: 0x10_0000, generation: 0 }, &model_mesh());
+    b.upload_mesh(BIG, &big_mesh());
+    b.upload_stage_mesh(MeshKey { addr: 0x20_0000, generation: 0 }, &stage_mesh());
+    b.upload_texture(TEX, 8, 8, &checker());
+    let mut want = Vec::new();
+    for (f, items) in frames.iter().enumerate() {
+        let t = target(&dev, &q);
+        let (mt, mv) = motion_target(&dev, &q);
+        b.begin_frame(JITTER, f == 0);
+        if f == 2 {
+            b.replay_begin();
+            for (p, j, ws) in back(items) {
+                b.set_motion_prev(p, j, ws);
+            }
+        }
+        let views = TargetViews { color: &t.cv, depth: Some(&t.dv), gs_size: [W as f32, H as f32], zpsm: zpsm::Z24, motion: Some(&mv) };
+        let plain = TargetViews { motion: None, ..views };
+        for (i, item) in items.iter().enumerate() {
+            let mut enc = dev.create_command_encoder(&Default::default());
+            b.encode(&mut enc, &views, &[item]);
+            if let (1, Item::Fx(set)) = (i, &fx) {
+                b.encode_fx(&mut enc, &plain, set);
+            }
+            q.submit([enc.finish()]);
+        }
+        want.push((read(&dev, &q, &t.color), read_px(&dev, &q, &mt, 4)));
+        b.end_frame();
+        if f == 2 {
+            b.replay_end();
+        }
+    }
+    assert!(b.stats.skipped.is_empty(), "{:?}", b.stats.skipped);
+    // Vulkan: the fx item in the same hand-over as the models.
+    let mut r = sor_native_rhi::vk::VkNative::new(sh.ctx.clone(), dev.clone()).expect("native vk");
+    r.upload_mesh(MeshKey { addr: 0x10_0000, generation: 0 }, &model_mesh());
+    r.upload_mesh(BIG, &big_mesh());
+    r.upload_stage_mesh(MeshKey { addr: 0x20_0000, generation: 0 }, &stage_mesh());
+    r.upload_texture(TEX, 8, 8, &checker());
+    for (f, items) in frames.iter().enumerate() {
+        let t = target(&dev, &q);
+        let (mt, mv) = motion_target(&dev, &q);
+        r.prep.begin_frame(JITTER, f == 0);
+        if f == 2 {
+            r.prep.replay_begin();
+            for (p, j, ws) in back(items) {
+                r.prep.set_motion_prev(p, j, ws);
+            }
+        }
+        let mut all: Vec<&Item> = items.iter().collect();
+        all.insert(2, &fx);
+        let mut enc = dev.create_command_encoder(&Default::default());
+        pass(&mut enc, &t.cv, &t.dv, false);
+        let vt = sor_native_rhi::vk::VkTarget { color: &t.color, color_view: &t.cv, depth: Some((&t.depth, &t.dv)), motion: Some((&mt, &mv)), t: rhi_target() };
+        let cb = r.encode(&vt, &all).expect("recorded");
+        let i = q.submit([enc.finish(), cb]);
+        r.submitted(&i);
+        let got = (read(&dev, &q, &t.color), read_px(&dev, &q, &mt, 4));
+        compare(&want[f].0, &got.0, &format!("Vulkan with motion, frame {f}"));
+        let moving = want[f].1.chunks(4).filter(|p| *p != [0u8; 4]).count();
+        if f >= 1 {
+            assert!(moving > 100, "frame {f}: too little motion to compare ({moving} texels)");
+        }
+        let differ = want[f].1.chunks(4).zip(got.1.chunks(4)).filter(|(a, b)| a != b).count();
+        assert_eq!(differ, 0, "frame {f}: {differ} motion texels differ from wgpu ({moving} moving)");
+        r.end_frame();
+        if f == 2 {
+            r.prep.replay_end();
+        }
+    }
+    assert_ne!(want[1].1, want[2].1, "the in-between frame's motion should differ");
+    assert!(r.prep.stats.skipped.is_empty(), "{:?}", r.prep.stats.skipped);
+    drop(r);
+}
+
