@@ -103,11 +103,6 @@ low-resolution picture (4K).
 
 ![21:9 gameplay](docs/images/ultrawide-21x9.png)
 
-**Remade characters** (work in progress): Blender remakes of the original
-models, used through the mods folder.
-
-![Remade characters](docs/images/remade-characters.png)
-
 ## Mods
 
 Mods live in the `mods\` folder next to the game, one folder per mod.
