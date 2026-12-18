@@ -219,6 +219,11 @@ struct Game {
     cull: sor_machine::wide_cull::Handle,
     /// Blood pools kept (`Display::blood_pools`), set every frame.
     blood: sor_machine::blood_limit::Handle,
+    /// Instant screen fades (`display.ini` `screen_fades`).
+    fades: sor_machine::fades::Handle,
+    /// Ticks in a row the fade has covered the screen (instant fades
+    /// keep the last picture then, for up to `COVER_HOLD_MAX`).
+    cover_ticks: u32,
     /// The game's screen effects switched off at their source (see
     /// `sor_machine::screen_fx`).
     screen_fx: sor_machine::screen_fx::Handle,
@@ -272,6 +277,14 @@ struct Game {
     /// After the settings menu closes, the pad stays neutral until every
     /// button is let go, so the key that closed it does not reach the game.
     hold_pad: bool,
+    /// Our settings were opened from the pause menu's Options.
+    options_from_pause: bool,
+    /// Resuming from the pause menu after those settings closed: ticks
+    /// left at most, and ticks since the pause menu was last up. The panel
+    /// stays on screen and the picture is held meanwhile, so the game's
+    /// pause menu never shows again.
+    resume_hold: u16,
+    resume_clear: u8,
     /// L1 / R1 held last tick, for stepping onto the PC pages from the
     /// game's Options screen.
     tab_bits: u16,
@@ -385,6 +398,7 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
     // last word.
     let cull = sor_machine::wide_cull::Handle::new();
     let blood = sor_machine::blood_limit::Handle::new(display.blood_pools);
+    let fades = sor_machine::fades::Handle::new(display.instant_fades);
     let screen_fx = sor_machine::screen_fx::Handle::new();
     display.apply_game_fx(&screen_fx);
     let diff = crate::difficulty::DiffMenu::new(&display.difficulty);
@@ -395,6 +409,7 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         sor_machine::difficulty::install(m, diff.handle.clone());
         sor_machine::wide_cull::install(m, cull.clone());
         sor_machine::blood_limit::install(m, blood.clone());
+        sor_machine::fades::install(m, fades.clone());
         sor_machine::screen_fx::install(m, screen_fx.clone());
         mods.install(m);
     }
@@ -487,6 +502,8 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         widescreen: display.widescreen,
         cull,
         blood,
+        fades,
+        cover_ticks: 0,
         screen_fx,
         display,
         settings: SettingsMenu::new(),
@@ -512,6 +529,9 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         hub_since: None,
         ui_shown: UiShown::Nothing,
         hold_pad: false,
+        options_from_pause: false,
+        resume_hold: 0,
+        resume_clear: 0,
         tab_bits: 0,
         menu_prev: 0,
         options_redirect: 0,
@@ -1072,6 +1092,7 @@ impl Game {
                 pad.buttons &= !confirm;
                 self.menu_prev = 0;
                 self.menus.cancel_confirm();
+                self.options_from_pause = self.menus.pause_active(tick);
                 open_game_page = true;
                 println!("reforged: Options chosen: PC settings open in place of the game's screen");
             }
@@ -1399,6 +1420,16 @@ impl Game {
             let paused = self.menus.active(tick);
             self.gamepads.haptics(&mut self.mixer, paused);
             self.menus.after_frame(m, tick);
+            if self.resume_hold > 0 {
+                self.resume_hold -= 1;
+                self.resume_clear = if self.menus.pause_active(tick) { 0 } else { self.resume_clear.saturating_add(1) };
+                if self.resume_clear >= 20 {
+                    self.resume_hold = 0;
+                }
+                if self.resume_hold == 0 {
+                    self.ui_shown = UiShown::Nothing;
+                }
+            }
             if let Some(t) = &mut self.title {
                 t.update(tick, self.diff.active);
                 // Window shares -> shares of the menu rectangle the pointer
@@ -1488,6 +1519,18 @@ impl Game {
         self.timing.tick();
         // Every finished frame is drawn, oldest first: the renderer's GPU
         // buffers carry over between frames, so none may be skipped.
+        // Instant fades: while the fade covers the screen (between screens)
+        // the last picture stays instead of black, for up to
+        // COVER_HOLD_MAX ticks (anything shown above a black screen, such
+        // as a prompt, then appears as in the original). Never above a
+        // movie, which plays over a full fade.
+        let covered = self.display.instant_fades
+            && self.boot.machine().is_some_and(|m| {
+                let t = sor_machine::transition::travel(m);
+                t.covered && !t.movie
+            });
+        self.cover_ticks = if covered { self.cover_ticks.saturating_add(1) } else { 0 };
+        let cover_hold = (1..=COVER_HOLD_MAX).contains(&self.cover_ticks);
         for fr in frames {
             self.timing.add(Part::Vu1, fr.vu1_time);
             self.timing.add(Part::Gs, fr.gs_time);
@@ -1503,7 +1546,7 @@ impl Game {
                 // with VR on even without in-between frames.
                 let fg_on = gpu.fg.as_ref().is_some_and(|f| f.active);
                 let keep = (self.display.inbetween && !fg_on) || self.vr.is_some();
-                let hold = self.travel.active;
+                let hold = self.travel.active || cover_hold || self.resume_hold > 0;
                 let queue = gpu.rt.pending_counter();
                 // When this game frame was handed over: the next one comes
                 // about a game frame later (in-between frames must be done
@@ -1977,6 +2020,12 @@ impl Game {
                 self.options_redirect = 2;
                 self.menus.leave_options();
             }
+            // Opened from the pause menu: straight back into the game.
+            if std::mem::take(&mut self.options_from_pause) {
+                self.menus.resume_pause();
+                self.resume_hold = 300;
+                self.resume_clear = 0;
+            }
             self.hold_pad = true;
             self.controls.clear();
             self.last = Instant::now();
@@ -2021,7 +2070,7 @@ impl Game {
             gpu.browser_ui.upload(&gpu.rt.device, &gpu.rt.queue, &canvas, x, y);
         }
         self.browser_shown = self.browser.active;
-        let want = if self.settings.open {
+        let want = if self.settings.open || self.resume_hold > 0 {
             UiShown::Panel(w, h)
         } else if self.recap.active() {
             UiShown::Recap(w, h)
@@ -2224,6 +2273,7 @@ impl Game {
             sor_sim::ports::finish::FAST_LZSS.store(self.display.fast_decompress, std::sync::atomic::Ordering::Relaxed);
             self.display.apply_world();
             self.blood.set(self.display.blood_pools);
+            self.fades.set(self.display.instant_fades);
             let ran = self.debug.ticks(step.ticks);
             for _ in 0..ran {
                 self.tick();
@@ -2962,6 +3012,9 @@ struct Travel {
     ticks: u32,
 }
 
+/// Longest a covered screen keeps the last picture with instant fades.
+const COVER_HOLD_MAX: u32 = 240;
+
 /// Longest seamless travel, in ticks, before the picture is shown anyway.
 const TRAVEL_MAX: u32 = 900;
 
@@ -3038,6 +3091,21 @@ mod travel_tests {
         // Off: never hidden.
         let mut tr = Travel::default();
         assert!(timeline.iter().all(|&(a, b, c)| !tr.step(false, t(a, b, c))));
+    }
+
+    /// The same warp with instant fades (sor-boot --instant-fades).
+    #[test]
+    fn hides_the_area_change_with_instant_fades() {
+        let mut timeline = vec![(1, 1, 0), (1, 2, 0)];
+        timeline.extend([(1, 2, 15); 127]);
+        timeline.extend([(1, 3, 15), (2, 0, 15), (0, 0, 15)]);
+        timeline.extend([(1, 0, 15); 5]);
+        timeline.extend([(1, 1, 11), (1, 1, 0)]);
+        let mut tr = Travel::default();
+        let hidden: Vec<bool> = timeline.iter().map(|&(a, b, c)| tr.step(true, t(a, b, c))).collect();
+        assert_eq!(hidden.iter().position(|&h| h), Some(1));
+        assert_eq!(hidden.iter().rposition(|&h| h), Some(timeline.len() - 2));
+        assert!(!tr.active);
     }
 
     #[test]

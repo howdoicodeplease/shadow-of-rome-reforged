@@ -291,6 +291,9 @@ pub struct MenuMouse {
     /// Leave the game's Options screen (its list's OK) as soon as its
     /// list is up: the PC settings were shown in its place.
     leave_options: bool,
+    /// Resume the game from the pause menu (its Continue row) as soon as
+    /// the list is up.
+    resume_pause: bool,
 }
 
 impl MenuMouse {
@@ -371,6 +374,12 @@ impl MenuMouse {
         self.active(tick) && matches!(self.menu, Some((Menu::Task { kind: Kind::OptionsMain, .. }, _)))
     }
 
+    /// Resumes the game from its pause menu: picks Continue as soon as
+    /// the list is up.
+    pub fn resume_pause(&mut self) {
+        self.resume_pause = true;
+    }
+
     /// Closes the game's Options screen: picks its OK as soon as its list
     /// is up.
     pub fn leave_options(&mut self) {
@@ -430,6 +439,23 @@ impl MenuMouse {
                 println!("reforged: leaving the game's Options screen (PC settings shown instead)");
             }
             self.leave_options = false;
+            return buttons;
+        }
+        if let (true, Menu::Task { kind: Kind::Pause, this }) = (self.resume_pause, menu) {
+            // classPAUSE_MENU on its list (mSub_rno0/1 = 1, 0): the row whose
+            // _PAUSE_MENU_TBL menu_id is 0 (Continue).
+            if (m.ram.rd(this), m.ram.rd(this.wrapping_add(1))) == (1, 0) {
+                let tbl = (0..4).fold(0u32, |a, i| a | (m.ram.rd(this.wrapping_add(0x10 + i)) as u32) << (8 * i));
+                let n = m.ram.rd(this.wrapping_add(6)) as u32;
+                if let Some(row) = (0..n.min(16)).find(|&r| m.ram.rd(tbl.wrapping_add(4 * r)) == 0) {
+                    m.ram.wr(this.wrapping_add(5), row as u8);
+                    self.confirm_delay = 0;
+                    self.confirm = 2;
+                    self.confirm_button = crate::input::btn::CROSS;
+                    println!("reforged: resuming the game (pause menu Continue)");
+                }
+                self.resume_pause = false;
+            }
             return buttons;
         }
         if self.difficulty_overlay && matches!(menu, Menu::Task { kind: Kind::Difficulty, .. }) {
