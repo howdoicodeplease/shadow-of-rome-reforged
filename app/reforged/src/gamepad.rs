@@ -499,6 +499,15 @@ impl Gamepads {
         Some(s)
     }
 
+    /// Whether controller button `b` is held right now (no mapping).
+    pub fn held(&self, b: Button) -> bool {
+        self.raw().is_some_and(|(raw, _, _, l2, r2)| match b {
+            Button::LeftTrigger2 => shape::trigger_pressed(l2, self.opts.l2_point),
+            Button::RightTrigger2 => shape::trigger_pressed(r2, self.opts.r2_point),
+            b => raw(b),
+        })
+    }
+
     pub fn state(&mut self) -> Option<PadState> {
         let mut s = PadState::default();
         let (left, right, l2, r2) = {

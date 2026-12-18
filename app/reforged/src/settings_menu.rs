@@ -2126,7 +2126,13 @@ impl SettingsMenu {
             _ => None,
         };
         // What a physical button does: the PS2 button mapped to it.
-        let does = |b: Button| map.0.iter().position(|&x| x == b).map(|i| crate::input::action_label(crate::input::live_character(), 9 + i));
+        let toggle = ctx.controls.pad_lock_toggle;
+        let does = |b: Button| {
+            if toggle == Some(b) {
+                return Some("Lock-on (toggle)");
+            }
+            map.0.iter().position(|&x| x == b).map(|i| crate::input::action_label(crate::input::live_character(), 9 + i))
+        };
         let (cx, cy) = (500.0, 470.0);
         let body = rgb(0x2e2218, 1.0);
         let edge = GOLD_DIM;

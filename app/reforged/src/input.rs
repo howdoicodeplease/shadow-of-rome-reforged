@@ -236,6 +236,9 @@ pub struct Controls {
     /// Cross confirms, as in most modern games. `false` keeps the
     /// original PAL layout (Cross or Circle confirm, Triangle back).
     pub circle_back: bool,
+    /// A controller button that toggles lock-on while the lock-on button
+    /// itself is held as usual (`pad_lock_toggle`), or none.
+    pub pad_lock_toggle: Option<gilrs::Button>,
     /// PC option: Start (Esc) skips any in-engine cutscene, not only the
     /// ones the game lets you skip.
     pub skip_cutscenes: bool,
@@ -300,6 +303,7 @@ impl Controls {
             mouse_full: 40.0,
             pad_settings: Default::default(),
             circle_back: true,
+            pad_lock_toggle: None,
             skip_cutscenes: true,
             lockon_toggle: false,
             crouch_toggle: false,
@@ -379,6 +383,7 @@ impl Controls {
                 "orbit_camera" => c.orbit_camera = !matches!(v, "0" | "false" | "no" | "off"),
                 "lockon_mode" => c.lockon_toggle = v.eq_ignore_ascii_case("toggle"),
                 "crouch_mode" => c.crouch_toggle = v.eq_ignore_ascii_case("toggle"),
+                "pad_lock_toggle" => c.pad_lock_toggle = crate::gamepad::parse_button(v),
                 "lockon_marker" => c.lockon_marker = !matches!(v, "0" | "false" | "no" | "off"),
                 "local_coop" => c.local_coop = matches!(v, "1" | "true" | "yes" | "on"),
                 "coop_title" => c.coop_title = matches!(v, "1" | "true" | "yes" | "on"),
@@ -633,6 +638,9 @@ impl Controls {
              # Crouch (L2 on the PS2): hold (as the original) or toggle (press\n\
              # to crouch, again to stand up).\n\
              crouch_mode = {}\n\
+             # A controller button that toggles lock-on while the lock-on button\n\
+             # still works held (none = no such button).\n\
+             pad_lock_toggle = {}\n\
              # A marker over the target you are locked on to.\n\
              lockon_marker = {}\n\
              # Local co-op: Start on a second controller joins as player 2.\n\
@@ -653,6 +661,7 @@ impl Controls {
             self.skip_cutscenes,
             if self.lockon_toggle { "toggle" } else { "hold" },
             if self.crouch_toggle { "toggle" } else { "hold" },
+            self.pad_lock_toggle.and_then(crate::gamepad::button_name).unwrap_or("none"),
             self.lockon_marker,
             self.local_coop,
             self.coop_title,

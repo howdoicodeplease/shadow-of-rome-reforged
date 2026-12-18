@@ -244,6 +244,8 @@ struct Game {
     /// target; switch-target flick: ticks left, direction, rest.
     lock_latch: bool,
     lock_r1: bool,
+    /// The lock-on toggle button (`pad_lock_toggle`) held last tick.
+    lock_tap: bool,
     lock_lost: u16,
     /// Crouch toggle: latched on, L2 held last tick.
     crouch_latch: bool,
@@ -424,6 +426,7 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         toast: None,
         lock_latch: false,
         lock_r1: false,
+        lock_tap: false,
         lock_lost: 0,
         crouch_latch: false,
         crouch_l2: false,
@@ -917,10 +920,20 @@ impl Game {
             m.lock_watch = self.controls.lockon_marker || self.controls.lockon_toggle || self.controls.orbit_camera;
             let lock = m.lock_out;
             let r1 = pad.buttons & btn::R1 != 0;
-            if self.controls.lockon_toggle && !menu {
-                if r1 && !self.lock_r1 {
+            // A separate toggle button (Action preset: R3) beside a held
+            // lock-on button.
+            let tap_held = !menu && self.controls.pad_lock_toggle.is_some_and(|b| self.gamepads.held(b));
+            let tap = tap_held && !self.lock_tap;
+            self.lock_tap = tap_held;
+            let hybrid = !self.controls.lockon_toggle && self.controls.pad_lock_toggle.is_some();
+            if (self.controls.lockon_toggle || hybrid) && !menu {
+                let press = r1 && !self.lock_r1;
+                if tap || press && !hybrid {
                     self.lock_latch = !self.lock_latch;
                     self.lock_lost = 0;
+                } else if press {
+                    // Holding the lock-on button takes over from the latch.
+                    self.lock_latch = false;
                 }
                 // Let go by itself once there is nothing left to lock on to.
                 if self.lock_latch && lock.is_none() {
@@ -931,7 +944,9 @@ impl Game {
                 } else {
                     self.lock_lost = 0;
                 }
-                pad.buttons &= !btn::R1;
+                if !hybrid {
+                    pad.buttons &= !btn::R1;
+                }
                 if self.lock_latch {
                     pad.buttons |= btn::R1;
                 }

@@ -397,7 +397,7 @@ pub struct Row {
 }
 
 #[allow(dead_code)]
-const PRESETS: &[&str] = &["Original", "Modern", "Claw grip", "FPS-style", "Custom"];
+const PRESETS: &[&str] = &["Original", "Modern", "Claw grip", "Action", "FPS-style", "Custom"];
 #[allow(dead_code)]
 const KEY_PRESETS: &[&str] = &["Original", "Modern", "FPS-style", "Custom"];
 #[allow(dead_code)]
@@ -466,7 +466,7 @@ pub fn row(id: Id) -> &'static Row {
 fn key_preset_index(p: Preset) -> usize {
     match p {
         Preset::Original => 0,
-        Preset::Remastered | Preset::Claw => 1,
+        Preset::Remastered | Preset::Claw | Preset::Action => 1,
         Preset::Fps => 2,
         Preset::Custom => 3,
     }
@@ -479,7 +479,7 @@ impl PadOptions {
     pub fn get(&self, id: Id, controls: &Controls) -> f32 {
         let b = |x: bool| x as u8 as f32;
         match id {
-            Id::PadPreset => Preset::ALL.iter().position(|&p| p == Preset::of_pad(&controls.pad_map)).unwrap_or(4) as f32,
+            Id::PadPreset => Preset::ALL.iter().position(|&p| p == Preset::of_pad(&controls.pad_map)).unwrap_or(Preset::ALL.len() - 1) as f32,
             Id::KeyPreset => key_preset_index(presets::of_keys(controls)) as f32,
             Id::LInner => self.left.inner,
             Id::LOuter => self.left.outer,
@@ -534,6 +534,13 @@ impl PadOptions {
                     // Lock-on sits on a stick click there: press, not hold.
                     if matches!(Preset::ALL[i], Preset::Remastered | Preset::Claw) {
                         controls.lockon_toggle = true;
+                    }
+                    // Action: lock-on held on L1, R3 toggles it.
+                    if Preset::ALL[i] == Preset::Action {
+                        controls.lockon_toggle = false;
+                        controls.pad_lock_toggle = Some(gilrs::Button::RightThumb);
+                    } else {
+                        controls.pad_lock_toggle = None;
                     }
                     controls.save();
                     return true;

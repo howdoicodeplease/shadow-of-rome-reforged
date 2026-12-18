@@ -25,6 +25,9 @@ pub enum Preset {
     /// As Modern, with crouch on the left stick click so the thumbs stay
     /// on the sticks.
     Claw,
+    /// Attacks on the shoulders: heavy (main weapon) R2, light (sub-weapon)
+    /// R1, throw L2, lock-on held on L1 or toggled with R3.
+    Action,
     /// For first-person play: attack on the right trigger, lock-on (aim)
     /// on the left trigger.
     Fps,
@@ -33,13 +36,14 @@ pub enum Preset {
 }
 
 impl Preset {
-    pub const ALL: [Preset; 5] = [Preset::Original, Preset::Remastered, Preset::Claw, Preset::Fps, Preset::Custom];
+    pub const ALL: [Preset; 6] = [Preset::Original, Preset::Remastered, Preset::Claw, Preset::Action, Preset::Fps, Preset::Custom];
 
     pub fn label(self) -> &'static str {
         match self {
             Preset::Original => "Original",
             Preset::Remastered => "Modern",
             Preset::Claw => "Claw grip",
+            Preset::Action => "Action",
             Preset::Fps => "FPS-style",
             Preset::Custom => "Custom",
         }
@@ -55,6 +59,8 @@ impl Preset {
             (Preset::Fps, false) => "For first-person play: attack on the right trigger, lock-on on the left trigger.",
             (Preset::Original, true) => "The PS2 buttons on the keys: face buttons on I J K L, camera on the arrow keys.",
             (Preset::Remastered, true) => "WASD and the mouse: left click main attack, right click sub-weapon, Space throws.",
+            (Preset::Action, false) => "Heavy attack R2, light attack R1, throw L2, hold L1 to lock on or press R3 to toggle it, guard on Circle / B, crouch on the left stick click.",
+            (Preset::Action, true) => "Not used for keyboard and mouse: same as Modern.",
             (Preset::Claw, true) => "Not used for keyboard and mouse: same as Remastered.",
             (Preset::Fps, true) => "WASD and mouse look in the usual shooter layout.",
             (Preset::Custom, _) => "Your own bindings.",
@@ -89,6 +95,20 @@ impl Preset {
                     set(&mut m, "pad_l2", East); // crouch
                     set(&mut m, "pad_l3", LeftThumb); // unused
                 }
+            }
+            Preset::Action => {
+                set(&mut m, "pad_cross", RightTrigger2); // main (heavy) attack
+                set(&mut m, "pad_square", RightTrigger); // sub (light) attack
+                set(&mut m, "pad_triangle", LeftTrigger2); // throw weapon
+                set(&mut m, "pad_r1", LeftTrigger); // lock-on (hold; R3 toggles)
+                set(&mut m, "pad_circle", South); // search / pick up
+                set(&mut m, "pad_l1", East); // guard
+                set(&mut m, "pad_l2", LeftThumb); // crouch
+                set(&mut m, "pad_r2", West); // first-person view
+                set(&mut m, "pad_r3", North); // centre camera
+                set(&mut m, "pad_l3", RightThumb); // unused by the game: R3 is the lock-on toggle
+                set(&mut m, "pad_select", Start); // map
+                set(&mut m, "pad_start", Select); // pause
             }
             Preset::Fps => {
                 set(&mut m, "pad_cross", RightTrigger2); // attack
@@ -144,7 +164,7 @@ impl Preset {
                 ("dpad_right", "H"),
                 ("lock_switch", "Tab"),
             ],
-            Preset::Remastered | Preset::Claw => &[
+            Preset::Remastered | Preset::Claw | Preset::Action => &[
                 ("left_stick_up", "W"),
                 ("left_stick_down", "S"),
                 ("left_stick_left", "A"),
@@ -362,6 +382,35 @@ mod tests {
         assert_eq!(of_keys(&c), Preset::Original);
         apply_keys(&mut c, Preset::Fps);
         assert_eq!(of_keys(&c), Preset::Fps);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn layouts_use_each_button_once() {
+        for p in Preset::ALL {
+            let Some(m) = p.pad_map() else { continue };
+            for (i, a) in m.0.iter().enumerate() {
+                assert!(!m.0[i + 1..].contains(a), "{p:?}: {a:?} twice");
+            }
+            assert_eq!(Preset::of_pad(&m), p);
+        }
+    }
+
+    #[test]
+    fn action_layout_and_lock_toggle_round_trip() {
+        let dir = std::env::temp_dir().join(format!("pad-action-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut c = Controls::load(&dir);
+        let mut o = super::super::PadOptions::default();
+        let i = Preset::ALL.iter().position(|&p| p == Preset::Action).unwrap();
+        o.set(super::super::Id::PadPreset, i as f32, &mut c);
+        assert_eq!(c.pad_lock_toggle, Some(Button::RightThumb));
+        assert!(!c.lockon_toggle);
+        let d = Controls::load(&dir);
+        assert_eq!(d.pad_lock_toggle, Some(Button::RightThumb));
+        assert_eq!(Preset::of_pad(&d.pad_map), Preset::Action);
+        o.set(super::super::Id::PadPreset, 1.0, &mut c);
+        assert_eq!(c.pad_lock_toggle, None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
