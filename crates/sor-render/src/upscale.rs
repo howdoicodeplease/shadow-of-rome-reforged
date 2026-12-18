@@ -1,5 +1,6 @@
 //! Upscaling: the 3D drawn below the output resolution and brought up to
-//! it by DLSS Super Resolution or FSR 1 (EASU + sharpening).
+//! it by DLSS Super Resolution, AMD FSR 4/3.1, Intel XeSS (all in `taa`'s
+//! vendor resolve) or the built-in FSR 1 (EASU + sharpening).
 //!
 //! The render scale (`Settings::render_ratio`) drops only while an
 //! upscaler is on and 3D is shown; menus and movies stay native. Every
@@ -458,6 +459,8 @@ impl Renderer {
         if self.taa.quality != q {
             self.taa.quality = q;
             self.taa.dlss = None;
+            self.taa.fsr = None;
+            self.taa.xess = None;
             self.taa.reset = true;
             self.taa.up.result = None;
         }

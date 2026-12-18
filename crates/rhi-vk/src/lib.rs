@@ -28,6 +28,19 @@ use ash::vk;
 use std::ffi::{c_char, CStr};
 use std::sync::Mutex;
 
+/// `VK_EXT_shader_float8` (newer than ash 0.38), from vulkan_core.h.
+const EXT_SHADER_FLOAT8: &CStr = c"VK_EXT_shader_float8";
+const STRUCTURE_TYPE_SHADER_FLOAT8_FEATURES: vk::StructureType = vk::StructureType::from_raw(1_000_567_000);
+
+/// `VkPhysicalDeviceShaderFloat8FeaturesEXT`.
+#[repr(C)]
+struct ShaderFloat8Features {
+    s_type: vk::StructureType,
+    p_next: *mut std::ffi::c_void,
+    shader_float8: vk::Bool32,
+    shader_float8_cooperative_matrix: vk::Bool32,
+}
+
 pub use ash;
 
 /// Errors from this crate.
@@ -97,6 +110,15 @@ pub struct Options {
     /// Device extensions turned on when the GPU has them (missing ones are
     /// logged and skipped; e.g. what an OpenXR runtime lists).
     pub optional_device_extensions: Vec<&'static CStr>,
+    /// Turn on, where the GPU has them, the features and extensions the
+    /// vendor upscalers use (FSR 4/3.1, XeSS: 16-bit and 8-bit shader
+    /// maths, subgroup size control, integer dot products, cooperative
+    /// matrices, 8-bit floats, mutable descriptors, format-less storage
+    /// image writes). Nothing else uses them.
+    pub upscaler_features: bool,
+    /// Called with the device's `VkPhysicalDeviceFeatures2` chain just
+    /// before the device is made, to add what an SDK needs (XeSS).
+    pub extra_device_features: Option<unsafe fn(&ash::Instance, vk::PhysicalDevice, *mut std::ffi::c_void)>,
 }
 
 /// A GPU picker for [`Options::pick_device`].
@@ -305,24 +327,50 @@ impl Context {
                 }
             }
         }
+        // Upscaler extras (FSR 4 on RDNA 3/4: cooperative matrices and 8-bit
+        // floats; XeSS: mutable descriptors), when present.
+        let coop = opts.upscaler_features && has(ash::khr::cooperative_matrix::NAME);
+        let float8 = opts.upscaler_features && has(EXT_SHADER_FLOAT8);
+        let mutable = opts.upscaler_features && has(ash::ext::mutable_descriptor_type::NAME);
+        for (on, e) in [(coop, ash::khr::cooperative_matrix::NAME), (float8, EXT_SHADER_FLOAT8), (mutable, ash::ext::mutable_descriptor_type::NAME)] {
+            if on && !device_extensions.contains(&e) {
+                device_extensions.push(e);
+            }
+        }
         let ext_ptrs: Vec<*const c_char> = device_extensions.iter().map(|e| e.as_ptr()).collect();
 
         // Robust image reads (out-of-range loads return zero), as wgpu turns
         // on, so shared shaders read the same values on every path.
+        let mut have11 = vk::PhysicalDeviceVulkan11Features::default();
+        let mut have12 = vk::PhysicalDeviceVulkan12Features::default();
         let mut have13 = vk::PhysicalDeviceVulkan13Features::default();
-        let mut have = vk::PhysicalDeviceFeatures2::default().push_next(&mut have13);
+        let mut have = vk::PhysicalDeviceFeatures2::default().push_next(&mut have11).push_next(&mut have12).push_next(&mut have13);
         // SAFETY: query on a physical device from this instance; `have` and
         // its chain live through the call.
         unsafe { instance.get_physical_device_features2(physical, &mut have) };
-        let robust_buffer = have.features.robust_buffer_access == vk::TRUE;
-        let dual_src = have.features.dual_src_blend == vk::TRUE;
-        let multi_draw = have.features.multi_draw_indirect == vk::TRUE;
+        let have_base = have.features;
+        let up = opts.upscaler_features;
+        let on = |b: vk::Bool32| up && b == vk::TRUE;
+        let robust_buffer = have_base.robust_buffer_access == vk::TRUE;
+        let dual_src = have_base.dual_src_blend == vk::TRUE;
+        let multi_draw = have_base.multi_draw_indirect == vk::TRUE;
         let robust_image = have13.robust_image_access == vk::TRUE;
         let mut v13 = vk::PhysicalDeviceVulkan13Features::default()
             .dynamic_rendering(true)
             .synchronization2(true)
-            .robust_image_access(robust_image);
+            .robust_image_access(robust_image)
+            .subgroup_size_control(on(have13.subgroup_size_control))
+            .compute_full_subgroups(on(have13.compute_full_subgroups))
+            .shader_integer_dot_product(on(have13.shader_integer_dot_product));
+        let mut v11 = vk::PhysicalDeviceVulkan11Features::default()
+            .storage_buffer16_bit_access(on(have11.storage_buffer16_bit_access))
+            .uniform_and_storage_buffer16_bit_access(on(have11.uniform_and_storage_buffer16_bit_access));
         let mut v12 = vk::PhysicalDeviceVulkan12Features::default()
+            .shader_float16(on(have12.shader_float16))
+            .shader_int8(on(have12.shader_int8))
+            .shader_subgroup_extended_types(on(have12.shader_subgroup_extended_types))
+            .storage_buffer8_bit_access(on(have12.storage_buffer8_bit_access))
+            .vulkan_memory_model(on(have12.vulkan_memory_model))
             .timeline_semaphore(true)
             .buffer_device_address(true)
             .descriptor_indexing(true)
@@ -338,10 +386,40 @@ impl Context {
             .fill_mode_non_solid(true)
             .robust_buffer_access(robust_buffer)
             .dual_src_blend(dual_src)
-            .multi_draw_indirect(multi_draw);
-        let mut f2 = vk::PhysicalDeviceFeatures2::default().features(base).push_next(&mut v12).push_next(&mut v13);
+            .multi_draw_indirect(multi_draw)
+            .shader_int16(on(have_base.shader_int16))
+            .shader_storage_image_write_without_format(on(have_base.shader_storage_image_write_without_format))
+            .shader_storage_image_read_without_format(on(have_base.shader_storage_image_read_without_format));
+        let mut coop_feat = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default().cooperative_matrix(true);
+        let mut float8_feat = ShaderFloat8Features { s_type: STRUCTURE_TYPE_SHADER_FLOAT8_FEATURES, p_next: std::ptr::null_mut(), shader_float8: 0, shader_float8_cooperative_matrix: 0 };
+        let mut mutable_feat = vk::PhysicalDeviceMutableDescriptorTypeFeaturesEXT::default().mutable_descriptor_type(true);
+        if float8 {
+            let mut q = ShaderFloat8Features { s_type: STRUCTURE_TYPE_SHADER_FLOAT8_FEATURES, p_next: std::ptr::null_mut(), shader_float8: 0, shader_float8_cooperative_matrix: 0 };
+            let mut f = vk::PhysicalDeviceFeatures2 { p_next: (&mut q as *mut ShaderFloat8Features).cast(), ..Default::default() };
+            // SAFETY: query with a one-struct chain living through the call.
+            unsafe { instance.get_physical_device_features2(physical, &mut f) };
+            float8_feat.shader_float8 = q.shader_float8;
+            float8_feat.shader_float8_cooperative_matrix = q.shader_float8_cooperative_matrix & (coop as u32);
+        }
+        let mut f2 = vk::PhysicalDeviceFeatures2::default().features(base).push_next(&mut v11).push_next(&mut v12).push_next(&mut v13);
         if ray_query {
             f2 = f2.push_next(&mut as_feat).push_next(&mut rq_feat);
+        }
+        if coop {
+            f2 = f2.push_next(&mut coop_feat);
+        }
+        if mutable {
+            f2 = f2.push_next(&mut mutable_feat);
+        }
+        if float8 {
+            // Not in ash 0.38: linked by hand at the head of the chain.
+            float8_feat.p_next = f2.p_next;
+            f2.p_next = (&mut float8_feat as *mut ShaderFloat8Features).cast();
+        }
+        if let Some(edit) = opts.extra_device_features {
+            // SAFETY: `f2` and its chain live until vkCreateDevice below;
+            // the hook only sets fields and appends structures it owns.
+            unsafe { edit(instance, physical, (&mut f2 as *mut vk::PhysicalDeviceFeatures2).cast()) };
         }
         let prio = [1.0f32];
         let qci = [vk::DeviceQueueCreateInfo::default().queue_family_index(queue_family).queue_priorities(&prio)];

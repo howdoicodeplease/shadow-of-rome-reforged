@@ -85,7 +85,7 @@ fn setting(key: &'static str, label: &'static str, values: &[(&str, &str)]) -> S
 }
 
 fn settings() -> Vec<Setting> {
-    let mut aa = vec![("off", "Off"), ("taa", "TAA"), ("fsr", "FSR")];
+    let mut aa = vec![("off", "Off"), ("taa", "TAA"), ("fsr", "AMD FSR 4 / 3.1"), ("xess", "Intel XeSS"), ("fsr1", "FSR 1 (built-in)")];
     if cfg!(feature = "dlss") {
         aa.push(("dlss", "DLSS (NVIDIA RTX)"));
     }
@@ -95,7 +95,7 @@ fn settings() -> Vec<Setting> {
         setting("graphics_api", "Graphics API", &[("auto", "Automatic"), ("vulkan", "Vulkan"), ("dx12", "DirectX 12")]),
         setting("renderer", "Renderer", &[("native", "Native PC renderer"), ("ps2", "PS2 graphics translation")]),
         setting("anti_aliasing", "Anti-aliasing", &aa),
-        setting("upscaling", "Upscaling (DLSS/FSR)", &[("native", "Native"), ("quality", "Quality"), ("balanced", "Balanced"), ("performance", "Performance"), ("ultra", "Ultra performance")]),
+        setting("upscaling", "Upscaling (DLSS/FSR/XeSS)", &[("native", "Native"), ("quality", "Quality"), ("balanced", "Balanced"), ("performance", "Performance"), ("ultra", "Ultra performance")]),
         setting("ray_tracing", "Ray tracing", &[("off", "Off"), ("shadows", "Shadows"), ("medium", "Medium"), ("high", "High"), ("ultra", "Ultra")]),
         setting("fps_cap", "Frame rate cap", &[("60", "60"), ("120", "120"), ("144", "144"), ("165", "165"), ("240", "240"), ("1000", "1000"), ("0", "No cap")]),
         setting("vsync", "VSync", &[("off", "Off"), ("on", "On"), ("fast", "Fast")]),

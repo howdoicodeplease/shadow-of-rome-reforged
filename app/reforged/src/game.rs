@@ -2661,14 +2661,17 @@ pub(crate) fn open_window_gpu_xr(
     xr: Option<&sor_vr::XrSetup>,
 ) -> Result<(gpu::Device, gpu::Queue, gpu::Surface, gpu::SurfaceConfiguration), String> {
     let handle = window_handle(window)?;
-    let dlss = sor_upscale::DLSS_BUILT;
     let mut opts = gpu::Options {
         backend: Some(gpu::Backend::Vulkan),
         prefer: std::env::var("SOR_GPU").ok().filter(|s| !s.is_empty()),
         validation: std::env::var("RHI_VK_VALIDATION").is_ok_and(|v| v == "1"),
         window: Some(handle),
-        instance_extensions: if dlss { sor_upscale::instance_extensions() } else { Vec::new() },
-        extra_device_extensions: if dlss { Some(sor_upscale::device_extensions) } else { None },
+        // DLSS (when built) and XeSS (when its library is there) need
+        // extensions and features; FSR 4 uses more where the GPU has them.
+        instance_extensions: sor_upscale::upscaler_instance_extensions(),
+        extra_device_extensions: Some(sor_upscale::upscaler_device_extensions),
+        extra_device_features: Some(sor_upscale::upscaler_device_features),
+        upscaler_features: true,
         ..Default::default()
     };
     if let Some(x) = xr {

@@ -8,9 +8,13 @@
 //!   frames) on raw Vulkan / D3D12 handles (`rr.rs`, declarations in
 //!   `ngx_rr.rs`), re-exported at the crate root.
 //!
-//! Without features every entry point reports "not built", so the
-//! renderer falls back to its own TAA, and this crate runs no unsafe code
-//! (the Ray Reconstruction stubs keep the real `unsafe fn` signatures).
+//! - Always: AMD FSR 4 / 3.1 (`ffx.rs`) and Intel XeSS (`xess.rs`) on our
+//!   Vulkan device, through their prebuilt libraries loaded at run time
+//!   (no SDK needed to build; `vendor.rs` holds what they share).
+//!
+//! Without the `dlss` feature DLSS reports "not built", so the renderer
+//! falls back to its own TAA (the Ray Reconstruction stubs keep the real
+//! `unsafe fn` signatures).
 
 #[cfg(feature = "dlss")]
 mod ngx;
@@ -25,6 +29,44 @@ mod dlss;
 pub use dlss::{device_extensions, instance_extensions, Dlss, Inputs, Sdk};
 
 pub use rr::*;
+
+mod vendor;
+pub mod ffx;
+pub mod xess;
+pub use vendor::Frame;
+
+/// Instance extensions every built-in upscaler needs (DLSS when built,
+/// XeSS when its library is there), for making the Vulkan instance.
+pub fn upscaler_instance_extensions() -> Vec<&'static std::ffi::CStr> {
+    let mut out = if DLSS_BUILT { instance_extensions() } else { Vec::new() };
+    for e in xess::instance_extensions() {
+        if !out.contains(&e) {
+            out.push(e);
+        }
+    }
+    out
+}
+
+/// Device extensions every built-in upscaler needs on `pd` (for
+/// `rhi_vk::Options::extra_device_extensions`; missing ones are skipped).
+pub fn upscaler_device_extensions(instance: &rhi_vk::ash::Instance, pd: rhi_vk::ash::vk::PhysicalDevice) -> Vec<&'static std::ffi::CStr> {
+    let mut out = if DLSS_BUILT { device_extensions(instance, pd) } else { Vec::new() };
+    for e in xess::device_extensions(instance, pd) {
+        if !out.contains(&e) {
+            out.push(e);
+        }
+    }
+    out
+}
+
+/// Device features the upscalers need (`rhi_vk::Options::extra_device_features`).
+///
+/// # Safety
+/// As [`xess::device_features`].
+pub unsafe fn upscaler_device_features(instance: &rhi_vk::ash::Instance, pd: rhi_vk::ash::vk::PhysicalDevice, features: *mut std::ffi::c_void) {
+    // SAFETY: the caller's contract.
+    unsafe { xess::device_features(instance, pd, features) }
+}
 
 /// Whether this build has DLSS.
 pub const DLSS_BUILT: bool = cfg!(feature = "dlss");

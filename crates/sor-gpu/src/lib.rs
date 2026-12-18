@@ -90,6 +90,11 @@ pub struct Options {
     pub pick_device: Option<rhi_vk::PickDevice>,
     /// Device extensions used when the GPU has them.
     pub optional_device_extensions: Vec<&'static std::ffi::CStr>,
+    /// Features and extensions the vendor upscalers use, where the GPU has
+    /// them (`rhi_vk::Options::upscaler_features`).
+    pub upscaler_features: bool,
+    /// Edits the device's feature chain before it is made (XeSS).
+    pub extra_device_features: Option<unsafe fn(&rhi_vk::ash::Instance, vk::PhysicalDevice, *mut std::ffi::c_void)>,
 }
 
 struct Pending {
@@ -228,6 +233,8 @@ pub fn open(opts: &Options) -> Result<(Device, Queue), Error> {
         extra_device_extensions: opts.extra_device_extensions,
         pick_device: opts.pick_device.clone(),
         optional_device_extensions: opts.optional_device_extensions.clone(),
+        upscaler_features: opts.upscaler_features,
+        extra_device_features: opts.extra_device_features,
     };
     if let Some(w) = opts.window {
         for e in w.instance_extensions() {

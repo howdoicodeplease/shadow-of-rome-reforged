@@ -2694,6 +2694,7 @@ name = "sor-upscale"
 version = "0.1.0"
 dependencies = [
  "ash",
+ "libloading 0.8.9",
  "rhi-vk",
  "sor-gpu",
  "windows",

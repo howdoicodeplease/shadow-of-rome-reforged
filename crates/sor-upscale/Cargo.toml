@@ -1,6 +1,6 @@
 [package]
 name = "sor-upscale"
-description = "Vendor upscalers (NVIDIA DLSS) for the native renderer, through FFI behind Cargo features. The default build has none and uses no unsafe code."
+description = "Vendor upscalers for the native renderer: NVIDIA DLSS (Cargo feature dlss), AMD FSR 4/3.1 and Intel XeSS (libraries loaded at run time)."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,7 +9,8 @@ publish = false
 # Not `[lints] workspace = true`: with the `dlss` feature this crate calls
 # NVIDIA's NGX library (C) and reads our Vulkan handles, which needs
 # `unsafe`. It is the one place outside the RHI crates that may; every
-# unsafe block says why it is sound. Without features it has none.
+# unsafe block says why it is sound. FSR and XeSS are always built: their
+# libraries are loaded at run time (libloading), so no SDK is needed here.
 
 [dependencies]
 gpu = { package = "sor-gpu", path = "../sor-gpu" }
@@ -17,6 +18,7 @@ rhi-vk = { path = "../rhi-vk" }
 # Always on: the Ray Reconstruction API (`rr.rs`) takes raw Vulkan handles
 # in both builds, so callers compile with or without `dlss`.
 ash = "0.38"
+libloading = "0.8"
 
 # The D3D12 side of Ray Reconstruction takes windows-crate interfaces (same
 # version as rhi-dx12, which already pulls it in on Windows); on, like ash,

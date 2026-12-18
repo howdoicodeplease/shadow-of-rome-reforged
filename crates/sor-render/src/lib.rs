@@ -65,6 +65,17 @@ pub use ground::{puddle_at, wetness_at, WorldFx, WET_LEVELS};
 mod volume;
 pub use volume::VOLUME_LEVELS;
 pub use taa::{dlss_built, AntiAliasing, UpscaleQuality};
+
+/// Whether AMD's FSR libraries are next to the game (F1 shows FSR 1 is
+/// used otherwise).
+pub fn fsr_available() -> bool {
+    sor_upscale::ffx::available()
+}
+
+/// Whether Intel's `libxess.dll` is next to the game.
+pub fn xess_available() -> bool {
+    sor_upscale::xess::available()
+}
 mod replay;
 mod pc_frame;
 mod embers;
@@ -858,13 +869,16 @@ impl Renderer {
     /// Creates a renderer on the best available GPU (headless), on the
     /// engine's own Vulkan layer (`sor-gpu`).
     pub fn new(settings: Settings) -> Result<Self, RenderError> {
-        let dlss = sor_upscale::DLSS_BUILT;
         let opts = gpu::Options {
             backend: Some(gpu::Backend::Vulkan),
             prefer: std::env::var("SOR_GPU").ok().filter(|s| !s.is_empty()),
             validation: std::env::var("RHI_VK_VALIDATION").is_ok_and(|v| v == "1"),
-            instance_extensions: if dlss { sor_upscale::instance_extensions() } else { Vec::new() },
-            extra_device_extensions: if dlss { Some(sor_upscale::device_extensions) } else { None },
+            // DLSS (when built) and XeSS (when its library is there) need
+            // extensions and features; FSR 4 uses more where the GPU has them.
+            instance_extensions: sor_upscale::upscaler_instance_extensions(),
+            extra_device_extensions: Some(sor_upscale::upscaler_device_extensions),
+            extra_device_features: Some(sor_upscale::upscaler_device_features),
+            upscaler_features: true,
             ..Default::default()
         };
         let (device, queue) = gpu::open(&opts).map_err(|e| RenderError::Device(e.to_string()))?;
@@ -1200,7 +1214,7 @@ impl Renderer {
             display_next: ((0, 0), 0),
         };
         r.rt_apply();
-        // SOR_AA=off|taa|dlss|fsr: anti-aliasing for headless runs and tests.
+        // SOR_AA=off|taa|dlss|fsr|xess|fsr1: anti-aliasing for headless runs and tests.
         if let Some(m) = std::env::var("SOR_AA").ok().and_then(|v| AntiAliasing::parse(&v)) {
             r.set_anti_aliasing(m);
         }

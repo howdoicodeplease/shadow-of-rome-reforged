@@ -48,11 +48,20 @@ pub enum AntiAliasing {
     Taa,
     /// NVIDIA DLSS (DLAA at Native quality, Super Resolution below it),
     /// when built with the `dlss` feature on an NVIDIA GPU under Vulkan;
-    /// otherwise FSR.
+    /// otherwise FSR 1.
     Dlss,
-    /// AMD FSR 1 (EASU upscale + sharpening, WGSL, any GPU) after TAA at
-    /// the render resolution; at Native quality the same as TAA.
+    /// AMD FSR through AMD's SDK (`sor_upscale::ffx`): FSR 4 where the GPU
+    /// and driver have it, FSR 3.1 on any other GPU (Steam Deck, NVIDIA,
+    /// Intel). Native AA at Native quality. Without the SDK's libraries:
+    /// FSR 1.
     Fsr,
+    /// Intel XeSS (`sor_upscale::xess`; Arc, and other GPUs through its
+    /// DP4a path). Without `libxess.dll`: FSR 1.
+    Xess,
+    /// The built-in AMD FSR 1 (EASU upscale + sharpening, WGSL, any GPU and
+    /// any OS) after TAA at the render resolution; at Native quality the
+    /// same as TAA.
+    Fsr1,
 }
 
 /// Render resolution for the upscalers (F1 > Display > Upscaling).
@@ -125,7 +134,8 @@ impl UpscaleQuality {
 }
 
 impl AntiAliasing {
-    pub const ALL: [AntiAliasing; 4] = [AntiAliasing::Off, AntiAliasing::Taa, AntiAliasing::Dlss, AntiAliasing::Fsr];
+    pub const ALL: [AntiAliasing; 6] =
+        [AntiAliasing::Off, AntiAliasing::Taa, AntiAliasing::Dlss, AntiAliasing::Fsr, AntiAliasing::Xess, AntiAliasing::Fsr1];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -133,6 +143,8 @@ impl AntiAliasing {
             AntiAliasing::Taa => "taa",
             AntiAliasing::Dlss => "dlss",
             AntiAliasing::Fsr => "fsr",
+            AntiAliasing::Xess => "xess",
+            AntiAliasing::Fsr1 => "fsr1",
         }
     }
 
@@ -141,7 +153,9 @@ impl AntiAliasing {
             "off" | "0" | "none" => Some(AntiAliasing::Off),
             "taa" | "on" | "1" => Some(AntiAliasing::Taa),
             "dlss" | "dlaa" => Some(AntiAliasing::Dlss),
-            "fsr" | "fsr1" => Some(AntiAliasing::Fsr),
+            "fsr" | "fsr4" | "fsr3" => Some(AntiAliasing::Fsr),
+            "xess" => Some(AntiAliasing::Xess),
+            "fsr1" => Some(AntiAliasing::Fsr1),
             _ => None,
         }
     }
@@ -204,10 +218,13 @@ pub(crate) struct Taa {
     pub(crate) reset: bool,
     /// Whether the UI layer was on before anti-aliasing turned it on.
     ui_before: bool,
-    /// DLSS (`sor-upscale`): NGX for this device, the feature for the
-    /// current size, its output, and why it can't run (then TAA is used).
+    /// Vendor upscalers (`sor-upscale`): NGX for this device, the DLSS
+    /// feature / FSR / XeSS context for the current size, their output, and
+    /// why the chosen one can't run (then TAA / FSR 1 is used).
     dlss_sdk: Option<std::sync::Arc<std::sync::Mutex<sor_upscale::Sdk>>>,
     pub(crate) dlss: Option<sor_upscale::Dlss>,
+    pub(crate) fsr: Option<sor_upscale::ffx::Fsr>,
+    pub(crate) xess: Option<sor_upscale::xess::Xess>,
     dlss_out: Option<(gpu::Texture, gpu::TextureView)>,
     pub dlss_error: Option<String>,
     pub dlss_frames: u64,
@@ -537,6 +554,8 @@ impl Taa {
         self.started = None;
         self.reset = true;
         self.dlss = None;
+        self.fsr = None;
+        self.xess = None;
         self.dlss_out = None;
         self.dlss_error = None;
         self.shown = None;
@@ -547,7 +566,14 @@ impl Taa {
 
     /// Whether the 3D is drawn below the output resolution and upscaled.
     pub fn upscaling(&self) -> bool {
-        matches!(self.mode, AntiAliasing::Dlss | AntiAliasing::Fsr) && self.quality != UpscaleQuality::Native
+        matches!(self.mode, AntiAliasing::Dlss | AntiAliasing::Fsr | AntiAliasing::Xess | AntiAliasing::Fsr1) && self.quality != UpscaleQuality::Native
+    }
+
+    /// Whether a vendor upscaler (DLSS, FSR 4/3.1, XeSS) resolves the
+    /// frames: it keeps its own history, so every drawn frame (in-between
+    /// ones too) is a new sample.
+    pub fn vendor(&self) -> bool {
+        matches!(self.mode, AntiAliasing::Dlss | AntiAliasing::Fsr | AntiAliasing::Xess) && self.dlss_error.is_none()
     }
 }
 
@@ -640,7 +666,7 @@ impl Renderer {
         }
         let [sx, sy] = self.settings.scale;
         let gs = |j: [f32; 2]| [j[0] / sx.max(1e-3), j[1] / sy.max(1e-3)];
-        let dlss = self.taa.mode == AntiAliasing::Dlss && self.taa.dlss_error.is_none();
+        let dlss = self.taa.vendor();
         if replay && !dlss {
             // Same jitter as the real frame; history is not touched.
             return first.then(|| (gs(self.taa.jitter_px), false));
@@ -766,7 +792,7 @@ impl Renderer {
             // holds the real picture again (restored), which was resolved
             // already; resolving it again would feed the history a picture
             // from the past. Its copy is drawn over before it is shown.
-            if self.taa.mode == AntiAliasing::Dlss && self.taa.dlss_error.is_none() {
+            if self.taa.vendor() {
                 return if region.and_then(|g| self.upscale_plan(size, k, g)).is_some() {
                     None
                 } else {
@@ -795,12 +821,12 @@ impl Renderer {
                 self.taa.real_copies as f64
             }
         };
-        if self.taa.mode == AntiAliasing::Dlss && self.taa.dlss_error.is_none() {
+        if self.taa.vendor() {
             match self.dlss_resolve(enc, mkey, size, k, plan.as_ref(), now) {
                 Ok(v) => {
                     // DLSS keeps its own history: the sharpened picture is
-                    // only shown.
-                    let sharpen = self.taa_sharpness();
+                    // only shown. FSR sharpens inside (RCAS).
+                    let sharpen = if self.taa.mode == AntiAliasing::Fsr { 0.0 } else { self.taa_sharpness() };
                     let out_size = plan.as_ref().map_or(size, |p| (p.out[0], p.out[1]));
                     let v = if sharpen > 0.0 { self.taa_sharpen(enc, &v, out_size, sharpen) } else { v };
                     if let Some(p) = &plan {
@@ -810,9 +836,16 @@ impl Renderer {
                     return Some(v);
                 }
                 Err(e) => {
-                    eprintln!("anti-aliasing: DLSS off ({e}); using {}", if self.taa.upscaling() { "FSR" } else { "TAA" });
+                    let name = match self.taa.mode {
+                        AntiAliasing::Fsr => "FSR",
+                        AntiAliasing::Xess => "XeSS",
+                        _ => "DLSS",
+                    };
+                    eprintln!("anti-aliasing: {name} off ({e}); using {}", if self.taa.upscaling() { "FSR 1" } else { "TAA" });
                     self.taa.dlss_error = Some(e);
                     self.taa.dlss = None;
+                    self.taa.fsr = None;
+                    self.taa.xess = None;
                     self.taa.reset = true;
                 }
             }
@@ -1037,10 +1070,11 @@ impl Renderer {
         now: f64,
     ) -> Result<gpu::TextureView, String> {
         let src = mkey.0;
-        if !sor_upscale::DLSS_BUILT {
+        let mode = self.taa.mode;
+        if mode == AntiAliasing::Dlss && !sor_upscale::DLSS_BUILT {
             return Err("this build has no DLSS".into());
         }
-        if self.taa.dlss_sdk.is_none() {
+        if mode == AntiAliasing::Dlss && self.taa.dlss_sdk.is_none() {
             self.taa.dlss_sdk = Some(sor_upscale::Sdk::new(&self.device)?);
         }
         // DLAA: the whole buffer at its own size; upscaling: the copied
@@ -1050,11 +1084,40 @@ impl Renderer {
             None => ([0, 0], [size.0, size.1], [size.0, size.1], crate::UpscaleQuality::Native),
         };
         let want = (render, out, quality.ngx());
-        if self.taa.dlss.as_ref().is_none_or(|d| d.size() != want) {
-            self.taa.dlss = None;
-            let sdk = self.taa.dlss_sdk.as_ref().expect("made above");
-            self.taa.dlss = Some(sor_upscale::Dlss::new(sdk, &self.queue, render, out, quality.ngx())?);
-            self.taa.reset = true;
+        match mode {
+            AntiAliasing::Fsr => {
+                if self.taa.fsr.as_ref().is_none_or(|d| d.size() != (render, out)) {
+                    self.taa.fsr = None;
+                    let f = sor_upscale::ffx::Fsr::new(&self.device, render, out)?;
+                    eprintln!("anti-aliasing: AMD FSR {} on ({}x{} -> {}x{})", f.version(), render[0], render[1], out[0], out[1]);
+                    self.taa.fsr = Some(f);
+                    self.taa.reset = true;
+                }
+            }
+            AntiAliasing::Xess => {
+                if self.taa.xess.as_ref().is_none_or(|d| d.size() != (render, out)) {
+                    self.taa.xess = None;
+                    let x = sor_upscale::xess::Xess::new(&self.device, render, out)?;
+                    eprintln!(
+                        "anti-aliasing: Intel XeSS {} on ({}x{} -> {}x{})",
+                        sor_upscale::xess::version().unwrap_or("?"),
+                        render[0],
+                        render[1],
+                        out[0],
+                        out[1]
+                    );
+                    self.taa.xess = Some(x);
+                    self.taa.reset = true;
+                }
+            }
+            _ => {
+                if self.taa.dlss.as_ref().is_none_or(|d| d.size() != want) {
+                    self.taa.dlss = None;
+                    let sdk = self.taa.dlss_sdk.as_ref().expect("made above");
+                    self.taa.dlss = Some(sor_upscale::Dlss::new(sdk, &self.queue, render, out, quality.ngx())?);
+                    self.taa.reset = true;
+                }
+            }
         }
         let size = (out[0], out[1]);
         if self.taa.dlss_out.as_ref().is_none_or(|(t, _)| t.width() != size.0 || t.height() != size.1) {
@@ -1091,8 +1154,41 @@ impl Renderer {
         // measured on an RTX 5080 (Dec 17 2026), the other sign left DLAA
         // a quarter to half a pixel off and much softer.
         // SOR_DLSS_JITTER=- flips it, for checking.
-        let sign = if std::env::var("SOR_DLSS_JITTER").is_ok_and(|v| v == "-") { -1.0 } else { 1.0 };
+        // FSR and XeSS take the same convention (offset of the picture in
+        // pixels, y down); SOR_FSR_JITTER / SOR_XESS_JITTER flip theirs.
+        let flip_env = match mode {
+            AntiAliasing::Fsr => "SOR_FSR_JITTER",
+            AntiAliasing::Xess => "SOR_XESS_JITTER",
+            _ => "SOR_DLSS_JITTER",
+        };
+        let sign = if std::env::var(flip_env).is_ok_and(|v| v == "-") { -1.0 } else { 1.0 };
         let j = self.taa.jitter_px;
+        if mode != AntiAliasing::Dlss {
+            let frame = sor_upscale::Frame {
+                color: &color,
+                depth: &depth.view,
+                motion: &m.view,
+                output: &self.taa.dlss_out.as_ref().expect("made above").1,
+                jitter: [j[0] * sign, j[1] * sign],
+                mv_scale: [k[0] * f, k[1] * f],
+                base,
+                render,
+                reset: self.taa.reset,
+                // Motion is `f` game ticks (60 a second) long.
+                frame_ms: f * 1000.0 / 60.0,
+                fov_y: std::env::var("SOR_UPSCALE_FOV").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(60.0).to_radians(),
+            };
+            let sharp = self.taa_sharpness();
+            if mode == AntiAliasing::Fsr {
+                self.taa.fsr.as_mut().expect("made above").evaluate(enc, &frame, sharp)?;
+            } else {
+                self.taa.xess.as_mut().expect("made above").evaluate(enc, &frame)?;
+            }
+            self.taa.reset = false;
+            self.taa.dlss_frames += 1;
+            self.work[0] += 1;
+            return Ok(self.taa.dlss_out.as_ref().expect("made above").1.clone());
+        }
         let inputs = sor_upscale::Inputs {
             color: &color,
             depth: &depth.view,
@@ -1156,6 +1252,8 @@ mod tests {
         for m in AntiAliasing::ALL {
             assert_eq!(AntiAliasing::parse(m.name()), Some(m));
         }
+        assert_eq!(AntiAliasing::parse("XeSS"), Some(AntiAliasing::Xess));
+        assert_eq!(AntiAliasing::parse("fsr4"), Some(AntiAliasing::Fsr));
         assert_eq!(AntiAliasing::parse("DLAA"), Some(AntiAliasing::Dlss));
         assert_eq!(AntiAliasing::parse("x"), None);
     }
