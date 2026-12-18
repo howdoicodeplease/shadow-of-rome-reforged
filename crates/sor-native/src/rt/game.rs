@@ -600,6 +600,7 @@ pub struct GameRt {
     crowd_poses: HashMap<u64, Vec<Mat4>>,
     crowd_people: HashMap<(u32, u32), (u64, Mat4)>,
     crowd_bank: HashMap<(u64, u64), std::sync::Arc<BankGeo>>,
+    bank_pool: BankPool,
     /// `SOR_RT_VIEW` for the path tracer's composite.
     pt_debug: u32,
     /// Dynamic lights (fires, moon; [`dynlights`]).
@@ -659,6 +660,9 @@ struct Frame {
     draws: Vec<PreDraw>,
     stage_calls: Vec<(u32, MeshKey, usize)>,
     model_calls: Vec<(u32, u32, u32)>,
+    /// Crowd people: (draw slot, first vertex, first index, count) in the
+    /// bank pool.
+    bank_calls: Vec<(u32, u32, u32, u32)>,
     model_verts: Vec<PreVertex>,
     model_idx: Vec<u32>,
     st: GameRtStats,
@@ -711,6 +715,170 @@ struct BankGeo {
     rv: Vec<RtVertex>,
     pv: Vec<PreVertex>,
     indices: Vec<u32>,
+}
+
+/// Frames between relights of a bank pose's prepass vertices (the game's
+/// light on them; the crowd's lights barely move).
+const BANK_RELIGHT: u64 = 16;
+/// The pool starts again past this many vertices (a long session can pass
+/// through many poses).
+const BANK_POOL_MAX: usize = 3_000_000;
+
+/// Where a bank pose sits in [`BankPool`].
+#[derive(Clone, Copy)]
+struct BankSlot {
+    pre: Option<u32>,
+    pt: Option<u32>,
+    first_index: u32,
+    count: u32,
+    lit: u64,
+}
+
+/// The crowd's bank poses on the GPU for the prepass, kept across frames:
+/// each pose's vertices are uploaded once (the path tracer's relit now and
+/// then), so a frame adds only one draw per person, no vertex copies.
+#[derive(Default)]
+struct BankPool {
+    slots: HashMap<(u64, u64), BankSlot>,
+    pre: Vec<PreVertex>,
+    pt: Vec<PtVertex>,
+    idx: Vec<u32>,
+    pre_buf: Option<Buffer>,
+    pt_buf: Option<Buffer>,
+    idx_buf: Option<Buffer>,
+    pre_dirty: Vec<(usize, usize)>,
+    pt_dirty: Vec<(usize, usize)>,
+    idx_dirty: Vec<(usize, usize)>,
+}
+
+impl BankPool {
+    /// Whether `bk` needs vertices (new, or due a relight) this frame.
+    fn wants(&self, bk: (u64, u64), pt: bool, frame: u64) -> bool {
+        match self.slots.get(&bk) {
+            None => true,
+            Some(s) if pt => s.pt.is_none() || frame >= s.lit + BANK_RELIGHT || frame < s.lit,
+            Some(s) => s.pre.is_none(),
+        }
+    }
+
+    /// Places (or relights) `bk`: (first vertex, first index, index count).
+    fn place(&mut self, bk: (u64, u64), geo: &BankGeo, pt: bool, frame: u64, lit: &[[u8; 4]]) -> (u32, u32, u32) {
+        if self.pre.len() + self.pt.len() > BANK_POOL_MAX {
+            self.slots.clear();
+            self.pre.clear();
+            self.pt.clear();
+            self.idx.clear();
+            self.pre_dirty.clear();
+            self.pt_dirty.clear();
+            self.idx_dirty.clear();
+        }
+        let s = match self.slots.get(&bk) {
+            Some(&s) => s,
+            None => {
+                let first_index = self.idx.len();
+                self.idx.extend_from_slice(&geo.indices);
+                self.idx_dirty.push((first_index, self.idx.len()));
+                // Stagger the relights.
+                let s = BankSlot { pre: None, pt: None, first_index: first_index as u32, count: geo.indices.len() as u32, lit: frame.saturating_sub((bk.0 ^ bk.1) % BANK_RELIGHT) };
+                self.slots.insert(bk, s);
+                s
+            }
+        };
+        let mut s = s;
+        let at = if pt {
+            let pt_verts = geo.pv.iter().enumerate().map(|(i, v)| PtVertex { pos: v.pos, normal: v.normal, uv: v.uv, prev: v.pos, color: lit.get(i).copied().unwrap_or([255; 4]) });
+            let at = match s.pt {
+                Some(at) => {
+                    let a = at as usize;
+                    for (d, v) in self.pt[a..a + geo.pv.len()].iter_mut().zip(pt_verts) {
+                        *d = v;
+                    }
+                    at
+                }
+                None => {
+                    let at = self.pt.len() as u32;
+                    self.pt.extend(pt_verts);
+                    s.pt = Some(at);
+                    at
+                }
+            };
+            self.pt_dirty.push((at as usize, at as usize + geo.pv.len()));
+            if s.lit + BANK_RELIGHT <= frame || frame < s.lit {
+                s.lit = frame;
+            }
+            at
+        } else {
+            match s.pre {
+                Some(at) => at,
+                None => {
+                    let at = self.pre.len() as u32;
+                    self.pre.extend_from_slice(&geo.pv);
+                    self.pre_dirty.push((at as usize, self.pre.len()));
+                    s.pre = Some(at);
+                    at
+                }
+            }
+        };
+        self.slots.insert(bk, s);
+        (at, s.first_index, s.count)
+    }
+
+    /// Where `bk` already is (no change).
+    fn at(&self, bk: (u64, u64), pt: bool) -> Option<(u32, u32, u32)> {
+        let s = self.slots.get(&bk)?;
+        Some((if pt { s.pt? } else { s.pre? }, s.first_index, s.count))
+    }
+
+    /// Uploads what changed: (vertex buffer, index buffer) for the prepass.
+    fn sync(&mut self, gpu: &mut dyn RtGpu, pt: bool) -> Option<(Buffer, Buffer)> {
+        fn up<T: Pod>(gpu: &mut dyn RtGpu, data: &[T], buf: &mut Option<Buffer>, dirty: &mut Vec<(usize, usize)>, label: &'static str, usage: BufferUsage) {
+            let stride = std::mem::size_of::<T>() as u64;
+            let need = (data.len().max(1) as u64) * stride;
+            if buf.is_none_or(|b| gpu.buffer_size(b) < need) {
+                if let Some(old) = buf.take() {
+                    gpu.destroy_buffer(old);
+                }
+                let b = gpu.create_buffer(label, need.next_power_of_two().max(1 << 16), usage);
+                if !data.is_empty() {
+                    gpu.write_buffer(b, 0, bytemuck::cast_slice(data));
+                }
+                *buf = Some(b);
+                dirty.clear();
+                return;
+            }
+            let b = buf.expect("made");
+            dirty.sort_unstable();
+            let mut merged: Vec<(usize, usize)> = Vec::new();
+            for &(a, e) in dirty.iter() {
+                match merged.last_mut() {
+                    Some(m) if a <= m.1 => m.1 = m.1.max(e),
+                    _ => merged.push((a, e)),
+                }
+            }
+            for (a, e) in merged {
+                gpu.write_buffer(b, a as u64 * stride, bytemuck::cast_slice(&data[a..e]));
+            }
+            dirty.clear();
+        }
+        if self.slots.is_empty() {
+            return None;
+        }
+        up(gpu, &self.idx, &mut self.idx_buf, &mut self.idx_dirty, "rt crowd indices", BufferUsage::INDEX);
+        if pt {
+            up(gpu, &self.pt, &mut self.pt_buf, &mut self.pt_dirty, "pt crowd verts", BufferUsage::VERTEX);
+            Some((self.pt_buf?, self.idx_buf?))
+        } else {
+            up(gpu, &self.pre, &mut self.pre_buf, &mut self.pre_dirty, "rt crowd verts", BufferUsage::VERTEX);
+            Some((self.pre_buf?, self.idx_buf?))
+        }
+    }
+
+    fn destroy(&mut self, gpu: &mut dyn RtGpu) {
+        for b in [self.pre_buf.take(), self.pt_buf.take(), self.idx_buf.take()].into_iter().flatten() {
+            gpu.destroy_buffer(b);
+        }
+        *self = BankPool::default();
+    }
 }
 
 /// F1 > Display > "Crowd in ray tracing": the detailed crowd's people in
@@ -966,6 +1134,7 @@ impl GameRt {
             crowd_poses: HashMap::new(),
             crowd_people: HashMap::new(),
             crowd_bank: HashMap::new(),
+            bank_pool: BankPool::default(),
             pt_debug: match std::env::var("SOR_RT_VIEW").as_deref() {
                 Ok("pt_noisy") => 1,
                 Ok("pt_albedo") => 2,
@@ -987,6 +1156,7 @@ impl GameRt {
         self.trash.empty(gpu);
         self.dyn_destroy(gpu);
         self.scene.destroy(gpu);
+        self.bank_pool.destroy(gpu);
         if let Some(b) = self.vol_buf.take() {
             gpu.destroy_buffer(b);
         }
@@ -1632,7 +1802,7 @@ impl GameRt {
             poses.get(&pose).filter(|j| j.len() == d.joints.len())?;
             Some((pose, place))
         };
-        let mut bank_slots: HashMap<(u64, u64), (u32, u32)> = HashMap::new();
+        let mut bank_calls: Vec<(u32, u32, u32, u32)> = Vec::new();
         let mut skinned = {
             let jobs: Vec<(&ModelDraw, &ModelGeo)> = items
                 .iter()
@@ -1706,14 +1876,17 @@ impl GameRt {
                             let bank = self.crowd_bank[&bk].clone();
                             let ntris = geo.tris.len() as u64;
                             // The game's light on the first person in this
-                            // pose (all face the arena under the same lights).
-                            let lit = if fill && !bank_slots.contains_key(&bk) {
-                                let mut ld = d.clone();
-                                ld.joints = poses[&pose].iter().map(|j| crate::crowd::mul(&place, j)).collect();
-                                game_light(&ld, geo)
-                            } else {
-                                Vec::new()
-                            };
+                            // pose (all face the arena under the same lights)
+                            // when the pool wants its vertices this frame.
+                            let lit = (d.program != ModelProgram::Unlit && self.bank_pool.wants(bk, pt, st.frames)).then(|| {
+                                if pt && fill {
+                                    let mut ld = d.clone();
+                                    ld.joints = poses[&pose].iter().map(|j| crate::crowd::mul(&place, j)).collect();
+                                    game_light(&ld, geo)
+                                } else {
+                                    Vec::new()
+                                }
+                            });
                             let tex = match d.material.texture {
                                 Some(TexRef::Native(id)) => Some(id),
                                 _ => None,
@@ -1742,31 +1915,16 @@ impl GameRt {
                                 });
                             }
                             if d.program != ModelProgram::Unlit {
-                                // Prepass: the pose's vertices once per frame,
-                                // each person a draw with its own place.
-                                let (first, count) = match bank_slots.get(&bk) {
-                                    Some(&s) => s,
-                                    None => {
-                                        let base = if pt { pt_model_verts.len() } else { model_verts.len() } as u32;
-                                        if pt {
-                                            pt_model_verts.extend(bank.pv.iter().enumerate().map(|(i, v)| PtVertex {
-                                                pos: v.pos,
-                                                normal: v.normal,
-                                                uv: v.uv,
-                                                prev: v.pos,
-                                                color: lit.get(i).copied().unwrap_or([255; 4]),
-                                            }));
-                                        } else {
-                                            model_verts.extend_from_slice(&bank.pv);
-                                        }
-                                        let first = model_idx.len() as u32;
-                                        model_idx.extend(bank.indices.iter().map(|i| i + base));
-                                        let s = (first, bank.indices.len() as u32);
-                                        bank_slots.insert(bk, s);
-                                        s
-                                    }
+                                // Prepass: the pose's vertices kept on the GPU
+                                // (relit now and then), each person a draw
+                                // with its own place.
+                                let frame = st.frames;
+                                let at = if let Some(lit) = &lit {
+                                    self.bank_pool.place(bk, &bank, pt, frame, lit)
+                                } else {
+                                    self.bank_pool.at(bk, pt).expect("placed")
                                 };
-                                model_calls.push((draws.len() as u32, first, count));
+                                bank_calls.push((draws.len() as u32, at.0, at.1, at.2));
                                 let mut pad = [0.0; 40];
                                 if pt {
                                     pad = self.pt_pad(tex, false);
@@ -2009,6 +2167,7 @@ impl GameRt {
             draws,
             stage_calls,
             model_calls,
+            bank_calls,
             model_verts,
             model_idx,
             st,
@@ -2035,7 +2194,7 @@ impl GameRt {
         if !self.enabled() || items.is_empty() {
             return false;
         }
-        let Some(Frame { mut lap, t0, size, pfw, wfp, eye, lights, ambient, draws, stage_calls, model_calls, model_verts, model_idx, mut st, .. }) = self.collect(gpu, target, &items, false) else {
+        let Some(Frame { mut lap, t0, size, pfw, wfp, eye, lights, ambient, draws, stage_calls, model_calls, bank_calls, model_verts, model_idx, mut st, .. }) = self.collect(gpu, target, &items, false) else {
             return false;
         };
         let rays = self.uses_rays();
@@ -2077,6 +2236,7 @@ impl GameRt {
             gpu.write_buffer(self.model_ibuf, 0, bytemuck::cast_slice(&model_idx));
         }
         let map_image = self.maps.sync(gpu);
+        let bank_bufs = if bank_calls.is_empty() { None } else { self.bank_pool.sync(gpu, false) };
 
         // 1. Acceleration structures (the screen-space tracer needs none).
         gpu.timer("build");
@@ -2104,6 +2264,7 @@ impl GameRt {
                 .iter()
                 .map(|c| c.0)
                 .chain(model_calls.iter().map(|c| c.0))
+                .chain(bank_calls.iter().map(|c| c.0))
                 .map(|slot| [frame, per_draw(slot), maps, sampler])
                 .collect();
             let mut calls: Vec<Draw> = Vec::with_capacity(binds.len());
@@ -2119,6 +2280,16 @@ impl GameRt {
                     indices: Some((self.model_ibuf, first as u64 * 4)),
                     count,
                 });
+            }
+            if let Some((vb, ib)) = bank_bufs {
+                for (k, &(_, fv, fi, count)) in bank_calls.iter().enumerate() {
+                    calls.push(Draw {
+                        binds: &binds[stage_calls.len() + model_calls.len() + k],
+                        vertices: Some((vb, fv as u64 * PRE_VERTEX_SIZE)),
+                        indices: Some((ib, fi as u64 * 4)),
+                        count,
+                    });
+                }
             }
             gpu.render(
                 self.pre_pipeline,
@@ -2451,7 +2622,7 @@ impl GameRt {
             return false;
         }
         let Some(f) = self.collect(gpu, target, &items, true) else { return false };
-        let Frame { mut lap, t0, size, pfw, wfp, eye, lights, ambient, draws, stage_calls, model_calls, model_idx, mut st, pt_model_verts, point_lights, .. } = f;
+        let Frame { mut lap, t0, size, pfw, wfp, eye, lights, ambient, draws, stage_calls, model_calls, bank_calls, model_idx, mut st, pt_model_verts, point_lights, .. } = f;
         // Fires flicker in the path tracer too (F1 "Fire flicker").
         let mut point_lights = point_lights;
         self.pt_fire_lights(&mut point_lights);
@@ -2484,6 +2655,7 @@ impl GameRt {
         }
         let map_image = self.maps.sync(gpu);
         let albedo_image = self.sync_albedo(gpu);
+        let bank_bufs = if bank_calls.is_empty() { None } else { self.bank_pool.sync(gpu, true) };
         {
             let p = self.pt.as_mut().expect("made above");
             gpu.write_buffer(
@@ -2532,6 +2704,7 @@ impl GameRt {
                 .iter()
                 .map(|c| c.0)
                 .chain(model_calls.iter().map(|c| c.0))
+                .chain(bank_calls.iter().map(|c| c.0))
                 .map(|slot| [frame, per_draw(slot), maps, sampler, albedo])
                 .collect();
             let mut calls: Vec<Draw> = Vec::with_capacity(binds.len());
@@ -2547,6 +2720,16 @@ impl GameRt {
                     indices: Some((self.model_ibuf, first as u64 * 4)),
                     count,
                 });
+            }
+            if let Some((vb, ib)) = bank_bufs {
+                for (k, &(_, fv, fi, count)) in bank_calls.iter().enumerate() {
+                    calls.push(Draw {
+                        binds: &binds[stage_calls.len() + model_calls.len() + k],
+                        vertices: Some((vb, fv as u64 * PT_VERTEX_SIZE)),
+                        indices: Some((ib, fi as u64 * 4)),
+                        count,
+                    });
+                }
             }
             gpu.render(
                 p.pre_pipeline,
