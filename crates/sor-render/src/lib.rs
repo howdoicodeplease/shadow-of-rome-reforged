@@ -79,6 +79,7 @@ pub fn xess_available() -> bool {
 mod replay;
 mod pc_frame;
 mod embers;
+mod fixtures;
 mod vr;
 pub use vr::{VrEye, VrFovea, VrShown, VrTargets, VrView};
 mod gpu_prof;
@@ -809,6 +810,7 @@ pub struct Renderer {
     /// Footprints, dust, wet surfaces (`ground`).
     ground: ground::Ground,
     embers: embers::Embers,
+    fixtures: fixtures::Fixtures,
     /// Volumetric light and cloud shadows (`volume`).
     volume: volume::Volume,
     /// Native renderer frames by capture frame number, waiting for their
@@ -1138,6 +1140,7 @@ impl Renderer {
             sky: Default::default(),
             ground: Default::default(),
             embers: Default::default(),
+            fixtures: Default::default(),
             volume: Default::default(),
             post,
             post_native: Default::default(),
@@ -1738,6 +1741,9 @@ impl Renderer {
                     }
                     self.vertex_shift = shifts.next_if(|s| s.0 == i).map(|s| s.1);
                     self.grade.note(d);
+                    if !hud.get(i).copied().unwrap_or(false) {
+                        self.fixture_note(d);
+                    }
                     if (self.settings.effects != effects::Effects::ALL_ON
                         && effects::classify(d).is_some_and(|e| !self.settings.effects.on(e)))
                         || (!self.settings.effects.on(effects::Effect::Haze) && wide::is_haze(d, self.display.0 as f32))
@@ -1820,6 +1826,7 @@ impl Renderer {
                 }
                 Command::VSync { .. } => {
                     self.grade_lut = self.grade.finish();
+                    self.fixtures_end_frame();
                     self.atmos.frame = Default::default();
                     if let Some(x) = self.draw_debug.as_mut() {
                         x.end_frame(self.frame, self.display);

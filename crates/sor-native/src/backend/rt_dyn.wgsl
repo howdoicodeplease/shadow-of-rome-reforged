@@ -29,7 +29,7 @@ struct DynFrame {
     // x: wrap (characters' soft terminator), y: min n.l for levels,
     // z, w: unused.
     misc: vec4<f32>,
-    lights: array<DynLight, 8>,
+    lights: array<DynLight, 16>,
 }
 
 @group(0) @binding(20) var d_depth: texture_depth_2d;
@@ -71,7 +71,7 @@ fn dyn_lights(@builtin(global_invocation_id) id: vec3<u32>) {
     let level = textureLoad(d_info, pix, 0).x > 0.75;
     let bias = ray_bias(p);
     let origin = p + n * bias;
-    let count = min(dyn.counts.x, 8u);
+    let count = min(dyn.counts.x, 16u);
     let rays = clamp(dyn.counts.y, 1u, 8u);
     var lit = vec3<f32>(0.0);
     var nominal = 0.0;

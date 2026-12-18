@@ -253,6 +253,7 @@ impl Renderer {
     pub(crate) fn rt_points(&self, cmds: &[Command]) -> Vec<usize> {
         if !self.rt_enabled() && !self.atmos_on() && !self.world_fx_on() && !self.sky_on()
             && !crate::embers::embers_on()
+            && !crate::fixtures::fixtures_on()
         {
             return Vec::new();
         }
@@ -416,7 +417,11 @@ impl Renderer {
         // Dynamic lights: the newest native frame's game lights.
         let dyn_mode = dynamic_lights_mode();
         let flicker = crate::embers::fire_flicker_on();
-        let dyn_lights = if dyn_mode > 0 || flicker { self.native.values().next_back().map(|f| f.lights.clone()) } else { None };
+        let mut dyn_lights = if dyn_mode > 0 || flicker { self.native.values().next_back().map(|f| f.lights.clone()) } else { None };
+        // Glowing fixtures with no game light (torches, braziers).
+        if let Some(l) = dyn_lights.as_mut() {
+            self.with_fixtures(l);
+        }
         let rt = self.scene.rt.as_mut().expect("enabled");
         rt.set_wetness(wet);
         rt.set_dynamic_lights(dyn_mode);

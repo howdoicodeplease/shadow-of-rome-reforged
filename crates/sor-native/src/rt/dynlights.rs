@@ -31,7 +31,7 @@ use super::{GameRt, GpuVolFrame, Mat4, RtLight, RtLightKind, MASK_ALL, MASK_SHAD
 use crate::lights::{flicker, LightKind, SceneLights};
 
 /// Most lights traced per frame (nearest to the camera first).
-pub const MAX_LIGHTS: usize = 8;
+pub const MAX_LIGHTS: usize = 16;
 
 /// The setting's choices, in menu order.
 pub const DYN_MODES: [&str; 3] = ["off", "on", "strong"];
@@ -100,11 +100,13 @@ pub struct DynTuning {
     /// Heat glow strength around flames (On; Strong x1.5) and its size.
     pub glow: f32,
     pub glow_size: f32,
+    /// How much overlapping lights cut each other's share (0 = none).
+    pub overlap: f32,
 }
 
 impl Default for DynTuning {
     fn default() -> Self {
-        DynTuning { range: 2.5, radius: 18.0, rays: 4, boost: 2.0, share: 0.25, shadow: 0.9, moon: 0.35, moon_shadow: 0.85, wrap: 0.3, lift: 60.0, glow: 0.18, glow_size: 70.0 }
+        DynTuning { range: 2.5, radius: 18.0, rays: 4, boost: 2.0, share: 0.25, shadow: 0.9, moon: 0.35, moon_shadow: 0.85, wrap: 0.3, lift: 60.0, glow: 0.08, glow_size: 70.0, overlap: 0.6 }
     }
 }
 
@@ -128,6 +130,7 @@ impl DynTuning {
                     "lift" => t.lift = x,
                     "glow" => t.glow = x,
                     "glowsize" => t.glow_size = x,
+                    "overlap" => t.overlap = x,
                     _ => {}
                 }
             }
@@ -307,13 +310,33 @@ impl GameRt {
         }
         pts.sort_by(|a, b| a.0.total_cmp(&b.0));
         pts.truncate(MAX_LIGHTS);
+        // Rows of lights (braziers along a street) overlap: each one's
+        // share is cut by its neighbours within reach, so a row is not
+        // blown out while a lone fire keeps its full strength.
+        let reach: Vec<([f32; 3], f32)> = pts.iter().map(|(_, l)| ([l.pos[0], l.pos[1], l.pos[2]], l.col[3])).collect();
+        for (i, (_, l)) in pts.iter_mut().enumerate() {
+            let n: f32 = reach
+                .iter()
+                .enumerate()
+                .filter(|&(j, _)| j != i)
+                .map(|(_, (p, e))| {
+                    let d = ((p[0] - l.pos[0]).powi(2) + (p[1] - l.pos[1]).powi(2) + (p[2] - l.pos[2]).powi(2)).sqrt();
+                    (1.0 - d / (0.5 * (e + l.col[3])).max(1.0)).clamp(0.0, 1.0)
+                })
+                .sum();
+            let k = 1.0 / (1.0 + tu.overlap * n);
+            for c in 0..3 {
+                l.col[c] *= k;
+                l.nominal[c] *= k;
+            }
+        }
         // Heat glow: fires only, a soft halo around the flames that pulses
         // with them.
         let gk = tu.glow * if strong { 1.5 } else { 1.0 };
         let mut ng = 0;
         for (_, l) in &pts {
             let warm = l.nominal[0] > l.nominal[2] * 1.6 && l.nominal[0] >= l.nominal[1] * 1.15;
-            if warm && gk > 0.0 && ng < MAX_LIGHTS {
+            if warm && gk > 0.0 && ng < 4 {
                 comp.glow_pos[ng] = [l.pos[0], l.pos[1], l.pos[2], tu.glow_size];
                 comp.glow_col[ng] = [l.col[0] * gk, l.col[1] * gk, l.col[2] * gk, 0.0];
                 ng += 1;

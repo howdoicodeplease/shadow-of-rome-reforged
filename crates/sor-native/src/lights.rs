@@ -75,7 +75,8 @@ impl SceneLights {
 /// fire.
 pub fn classify(color: [f32; 3]) -> LightKind {
     let [r, g, b] = color;
-    if r > 0.0 && r >= g * 1.15 && g >= b && r >= b * 1.6 {
+    // Orange to yellow flames (braziers are often yellow, 0x30add1).
+    if r > 0.0 && r >= g && g >= b && r >= b * 1.6 {
         LightKind::Fire
     } else {
         LightKind::Steady

@@ -177,8 +177,8 @@ struct DynComp {
     // x: heat glow count.
     glow_n: vec4<f32>,
     // Per flame: centre (xyz), size (w); colour times strength.
-    glow_pos: array<vec4<f32>, 8>,
-    glow_col: array<vec4<f32>, 8>,
+    glow_pos: array<vec4<f32>, 16>,
+    glow_col: array<vec4<f32>, 16>,
 }
 // rgb: fire light arriving (flicker, shadows); a: luma of the same light
 // unshadowed and steady.
@@ -313,14 +313,18 @@ fn fs_comp(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             let v = luma(dl.rgb) / u;
             col = col * (1.0 - s * dc.on.w + s * dc.on.w * v);
             let tint = dl.rgb / max(luma(dl.rgb), 1e-4);
-            col = col * (vec3<f32>(1.0) + dc.on.y * s * v * tint);
+            // The extra light goes mostly where the game left it dark: a
+            // surface its own baking already lit (next to a brazier) gets
+            // less, so it is not blown out.
+            let kb = 1.0 - 0.75 * smoothstep(0.1, 0.45, luma(col));
+            col = col * (vec3<f32>(1.0) + dc.on.y * kb * s * v * tint);
         }
     }
 
     // Heat glow: light scattered in the warm air around each flame, along
     // the view ray up to this surface.
     let ng = u32(dc.glow_n.x);
-    for (var gi = 0u; gi < min(ng, 8u); gi = gi + 1u) {
+    for (var gi = 0u; gi < min(ng, 16u); gi = gi + 1u) {
         let gp = dc.glow_pos[gi];
         let seg = world - c.eye.xyz;
         let len = length(seg);

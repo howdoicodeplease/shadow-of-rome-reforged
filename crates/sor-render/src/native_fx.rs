@@ -23,6 +23,7 @@ impl Renderer {
         if rhi {
             self.rhi_flush_unless_joins(enc, b, ctx);
         }
+        self.fixture_note_fx(set);
         let p = self.scene_prep(enc, b, ctx, mem);
         let frame = self.frame;
         let fog = ctx.fogcol.to_le_bytes();

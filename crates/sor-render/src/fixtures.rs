@@ -1,0 +1,302 @@
+//! Light from glowing fixtures (part of F1 "Dynamic lights").
+//!
+//! The game's own light list (`NativeFrame::lights`) holds few real light
+//! sources: in most areas torches, braziers and many fires have no light at
+//! all, only their flames, drawn as additive warm sprites by the game's
+//! effect code. This finds those flames in what each frame draws (additive,
+//! warm-coloured draws on the 3D picture, and native particles), places
+//! them in the world (the screen-space ones through the frame's camera,
+//! with their depth), groups them into fixtures, and keeps each fixture as
+//! a light ([`LightKind::Fire`]) that the dynamic lights trace (shadows,
+//! flicker), path tracing lights with and fire embers rise from.
+//!
+//! A fixture keeps shining a while after its flames leave the screen (the
+//! game stops drawing them, but the light still reaches what is in view),
+//! and goes when the camera moves far away or the flames are gone for good.
+//! Fixtures near one of the game's own fire lights are left to that light.
+//!
+//! Env: `SOR_FIXTURE_LIGHTS=0|1` overrides (default: with dynamic lights);
+//! `SOR_FIXTURE_LOG=1` prints them; `SOR_FIXTURE_ONLY=1` drops the game's
+//! point lights (to test the fixtures alone).
+
+use sor_gs::draw::Draw;
+use sor_native::lights::{LightKind, PointLight, SceneLights};
+
+use crate::photo::m4;
+use crate::Renderer;
+
+/// Flames closer than this join one fixture (world units).
+const JOIN: f32 = 140.0;
+/// A fixture this close to a game fire light is that light.
+const GAME_LIGHT_NEAR: f32 = 300.0;
+/// Seconds a fixture keeps shining with no flames drawn (off screen).
+const KEEP_UNSEEN: f32 = 20.0;
+/// Fixtures further than this from the camera are dropped.
+const KEEP_DIST: f32 = 9000.0;
+const MAX_FIXTURES: usize = 32;
+/// Frames a fixture's flames must be seen before it lights.
+const MIN_SEEN: u32 = 8;
+
+/// One flame sample: world position and its weight.
+#[derive(Clone, Copy, Debug)]
+struct Sample {
+    pos: [f32; 3],
+    color: [f32; 3],
+    weight: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Fixture {
+    pub(crate) pos: [f32; 3],
+    color: [f32; 3],
+    /// How big the flame is (0..1), from the summed sample weight.
+    strength: f32,
+    /// Frames since last seen.
+    unseen: u32,
+    /// Frames it was seen in: a fixture lights up only once its flames
+    /// have burned a while (a hit spark or a flash is not a fire).
+    seen: u32,
+    /// 0..1 fade in/out.
+    fade: f32,
+    id: u32,
+}
+
+#[derive(Default)]
+pub(crate) struct Fixtures {
+    /// The 3D camera (game form), kept at the RT point: the picture's
+    /// per-frame notes are cleared after it, before the flames draw.
+    camera: Option<sor_native::items::Camera>,
+    samples: Vec<Sample>,
+    pub(crate) list: Vec<Fixture>,
+    next_id: u32,
+}
+
+pub(crate) fn fixtures_on() -> bool {
+    match std::env::var("SOR_FIXTURE_LIGHTS").ok().as_deref().map(str::trim) {
+        Some("0" | "off") => false,
+        Some("1" | "on") => true,
+        _ => crate::native_rt::dynamic_lights_mode() > 0 || crate::embers::embers_on(),
+    }
+}
+
+/// A warm flame colour (0..255 per channel): clearly red over blue, not grey.
+fn warm(c: [f32; 3]) -> bool {
+    c[0] > 40.0 && c[0] >= c[1] * 1.08 && c[0] >= c[2] * 1.6 && c[1] >= c[2]
+}
+
+/// Unprojects a GS-space point (pixels, offset included, raw depth).
+fn unproject(inv: &m4::Mat4, sx: f32, sy: f32, sz: f32) -> Option<[f32; 3]> {
+    let p = m4::transform(inv, [sx, sy, sz, 1.0]);
+    if p[3].abs() < 1e-12 {
+        return None;
+    }
+    let w = [p[0] / p[3], p[1] / p[3], p[2] / p[3]];
+    w.iter().all(|c| c.is_finite()).then_some(w)
+}
+
+impl Renderer {
+    /// At the RT point (after the 3D scene): keeps the camera the flames
+    /// drawn after it are placed with.
+    pub(crate) fn fixtures_note_camera(&mut self) {
+        if fixtures_on() && self.replay.alpha.is_none() {
+            self.fixtures.camera = self.ember_camera();
+        }
+    }
+
+    /// A GS draw on the 3D picture: its warm additive triangles are flames.
+    pub(crate) fn fixture_note(&mut self, d: &Draw) {
+        if self.replay.alpha.is_some() || !fixtures_on() {
+            return;
+        }
+        let st = &d.state;
+        // Additive: Cs * (As or FIX) + Cd.
+        let a = st.alpha;
+        if !st.abe || a.a() != 0 || a.b() != 2 || a.d() != 1 || d.vertices.len() < 3 {
+            return;
+        }
+        // World sprites are depth tested; screen overlays (lens flares,
+        // glows) are not.
+        if !st.test.zte() || st.test.ztst() < 2 {
+            return;
+        }
+        let Some(cam) = self.fixtures.camera.or_else(|| self.ember_camera()) else { return };
+        let Some(inv) = m4::invert(&cam.ws) else { return };
+        let fix = (a.0 >> 32) as u8 as f32;
+        for t in d.vertices.chunks_exact(3) {
+            let c: [f32; 3] = std::array::from_fn(|k| t.iter().map(|v| v.rgba[k] as f32).sum::<f32>() / 3.0);
+            let alpha = match a.c() {
+                0 => t.iter().map(|v| v.rgba[3] as f32).sum::<f32>() / 3.0 / 128.0,
+                2 => fix / 128.0,
+                _ => 1.0,
+            };
+            if !warm(c) || alpha < 0.05 {
+                continue;
+            }
+            let cx = t.iter().map(|v| v.x).sum::<f32>() / 3.0 + cam.offset[0];
+            let cy = t.iter().map(|v| v.y).sum::<f32>() / 3.0 + cam.offset[1];
+            let cz = t.iter().map(|v| v.z as f64).sum::<f64>() as f32 / 3.0;
+            let Some(pos) = unproject(&inv, cx, cy, cz) else { continue };
+            let weight = (c[0] + c[1]) / 255.0 * alpha.min(1.5);
+            if self.fixtures.samples.len() < 4096 {
+                self.fixtures.samples.push(Sample { pos, color: c, weight });
+            }
+        }
+    }
+
+    /// Native particles: additive warm ones are flames (world positions).
+    pub(crate) fn fixture_note_fx(&mut self, set: &sor_native::fx::FxSet) {
+        if self.replay.alpha.is_some() || !fixtures_on() {
+            return;
+        }
+        for d in &set.draws {
+            let sor_native::fx::FxDraw::Particles(p) = d else { continue };
+            let Some(ga) = p.gs_alpha else { continue };
+            let a = sor_gs::regs::Alpha(ga);
+            if a.a() != 0 || a.b() != 2 || a.d() != 1 {
+                continue;
+            }
+            for q in &p.particles {
+                let c = [q.rgba[0] as f32, q.rgba[1] as f32, q.rgba[2] as f32];
+                if warm(c) && self.fixtures.samples.len() < 4096 {
+                    let weight = (c[0] + c[1]) / 255.0 * (q.rgba[3] as f32 / 128.0).min(1.5);
+                    self.fixtures.samples.push(Sample { pos: [q.pos[0], q.pos[1], q.pos[2]], color: c, weight });
+                }
+            }
+        }
+    }
+
+    /// End of a game frame: this frame's flames update the fixtures.
+    pub(crate) fn fixtures_end_frame(&mut self) {
+        let samples = std::mem::take(&mut self.fixtures.samples);
+        let camera = self.fixtures.camera.take().or_else(|| self.ember_camera());
+        if std::env::var("SOR_FIXTURE_LOG").is_ok_and(|v| v == "1") {
+            eprintln!("fixtures: frame {} samples {} camera {}", self.frame, samples.len(), camera.is_some());
+        }
+        if !fixtures_on() {
+            self.fixtures.list.clear();
+            return;
+        }
+        let eye = camera.and_then(|c| crate::photo::eye_of(&c.ws));
+        // Group the samples.
+        let mut groups: Vec<(Sample, u32)> = Vec::new();
+        for s in samples {
+            match groups.iter_mut().find(|(g, _)| near(g.pos, s.pos) < JOIN) {
+                Some((g, n)) => {
+                    let w = g.weight + s.weight;
+                    for k in 0..3 {
+                        g.pos[k] = (g.pos[k] * g.weight + s.pos[k] * s.weight) / w.max(1e-6);
+                        g.color[k] = g.color[k].max(s.color[k]);
+                    }
+                    g.weight = w;
+                    *n += 1;
+                }
+                None => groups.push((s, 1)),
+            }
+        }
+        // Lone specks (a spark, a reflection) are not fixtures, nor is
+        // anything at the camera itself.
+        groups.retain(|(g, n)| *n >= 2 && g.weight > 0.6 && eye.is_none_or(|e| dist(e, g.pos) > 120.0));
+        let f = &mut self.fixtures;
+        for fx in &mut f.list {
+            fx.unseen += 1;
+        }
+        for (g, _) in groups {
+            let strength = (g.weight / 12.0).clamp(0.25, 1.0);
+            let room = f.list.len() < MAX_FIXTURES;
+            match f.list.iter_mut().find(|x| near(x.pos, g.pos) < JOIN * 1.5) {
+                Some(x) => {
+                    // Smooth, so the light does not jump with the flames.
+                    for k in 0..3 {
+                        x.pos[k] += (g.pos[k] - x.pos[k]) * 0.1;
+                        x.color[k] += (g.color[k] - x.color[k]) * 0.1;
+                    }
+                    x.strength += (strength - x.strength) * 0.1;
+                    x.unseen = 0;
+                    x.seen = x.seen.saturating_add(1);
+                }
+                None if room => {
+                    f.next_id = f.next_id.wrapping_add(1);
+                    f.list.push(Fixture { pos: g.pos, color: g.color, strength, unseen: 0, seen: 1, fade: 0.0, id: 0xf1c0_0000 | f.next_id });
+                }
+                None => {}
+            }
+        }
+        let keep = (KEEP_UNSEEN * 60.0) as u32;
+        for x in &mut f.list {
+            let target = if x.unseen < keep && x.seen >= MIN_SEEN { 1.0 } else { 0.0 };
+            x.fade += (target - x.fade).clamp(-1.0 / 30.0, 1.0 / 20.0);
+        }
+        // A one-off never reaches MIN_SEEN: it goes after a second.
+        f.list.retain(|x| (x.unseen < keep || x.fade > 0.0) && (x.seen >= MIN_SEEN || x.unseen < 60) && eye.is_none_or(|e| dist(e, x.pos) < KEEP_DIST));
+        if std::env::var("SOR_FIXTURE_LOG").is_ok_and(|v| v == "1") {
+            for x in &f.list {
+                eprintln!("fixture {:#x} pos {:?} colour {:?} strength {:.2} unseen {} fade {:.2}", x.id, x.pos, x.color, x.strength, x.unseen, x.fade);
+            }
+        }
+    }
+
+    /// The game's lights plus the fixtures' (skipping fixtures at a game
+    /// fire light).
+    pub(crate) fn with_fixtures(&self, lights: &mut SceneLights) {
+        if !fixtures_on() {
+            return;
+        }
+        // Test switch: only the fixtures (drops the game's point lights).
+        if std::env::var("SOR_FIXTURE_ONLY").is_ok_and(|v| v == "1") {
+            lights.points.clear();
+        }
+        for x in &self.fixtures.list {
+            if x.fade <= 0.01 {
+                continue;
+            }
+            let near_game = lights.points.iter().any(|l| l.kind == LightKind::Fire && dist(l.pos, x.pos) < GAME_LIGHT_NEAR);
+            if near_game {
+                continue;
+            }
+            // Flame colour to light colour: the game's fire is about
+            // [2.0, 0.95, 0.2] (0x80 = 1).
+            let mx = x.color[0].max(1.0);
+            let k = x.fade * (0.55 + 0.45 * x.strength) * 1.6;
+            let color = [k, k * (x.color[1] / mx * 0.7).clamp(0.3, 0.55), k * (x.color[2] / mx * 0.6).clamp(0.05, 0.15)];
+            let end = 280.0 + 220.0 * x.strength;
+            lights.points.push(PointLight { pos: x.pos, start: end * 0.6, end, color, kind: LightKind::Fire, id: x.id });
+        }
+    }
+}
+
+/// Distance with the height counted at 0.4: one fire's flames stack up
+/// (y is up or down in every area).
+fn near(a: [f32; 3], b: [f32; 3]) -> f32 {
+    ((a[0] - b[0]).powi(2) + (0.4 * (a[1] - b[1])).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+}
+
+fn dist(a: [f32; 3], b: [f32; 3]) -> f32 {
+    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unproject_inverts_a_projection() {
+        // A simple perspective: x' = 2048 + 300 x / z, y' = 2048 - 300 y / z,
+        // depth = 1e6 / z, as Ws columns (c, r).
+        let ws: m4::Mat4 = [[300.0, 0.0, 0.0, 0.0], [0.0, -300.0, 0.0, 0.0], [2048.0, 2048.0, 0.0, 1.0], [0.0, 0.0, 1e6, 0.0]];
+        let p = [120.0, 45.0, 900.0, 1.0];
+        let s = m4::transform(&ws, p);
+        let inv = m4::invert(&ws).unwrap();
+        let w = unproject(&inv, s[0] / s[3], s[1] / s[3], s[2] / s[3]).unwrap();
+        for k in 0..3 {
+            assert!((w[k] - p[k]).abs() < 0.05, "{w:?}");
+        }
+    }
+
+    #[test]
+    fn flame_colours_are_warm_and_grey_is_not() {
+        assert!(warm([141.0, 96.0, 22.0]));
+        assert!(warm([136.0, 64.0, 6.0]));
+        assert!(!warm([80.0, 80.0, 80.0]));
+        assert!(!warm([35.0, 44.0, 49.0]));
+    }
+}

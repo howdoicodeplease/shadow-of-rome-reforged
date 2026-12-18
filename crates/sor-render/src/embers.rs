@@ -262,7 +262,7 @@ impl Renderer {
     /// The game's camera as it was before the renderer's view changes
     /// (`native_scene::widen` with the same squeeze and field of view,
     /// undone), so `draw_fx` can apply them once.
-    fn ember_camera(&self) -> Option<Camera> {
+    pub(crate) fn ember_camera(&self) -> Option<Camera> {
         let (mut c, _) = self.atmos.frame.camera?;
         let st = self.settings;
         let squeeze = if st.widescreen {
@@ -282,6 +282,7 @@ impl Renderer {
     /// Moves the embers on and draws them into the 3D picture. Called at
     /// each RT point (after the 3D scene), with that point's GS context.
     pub(crate) fn embers_run(&mut self, enc: &mut gpu::CommandEncoder, b: &mut Batch, ctx: &NativeCtx, mem: &LocalMemory) {
+        self.fixtures_note_camera();
         if !embers_on() {
             if !self.embers.sparks.is_empty() {
                 self.embers = Embers::default();
@@ -299,12 +300,10 @@ impl Renderer {
         if self.embers.up == 0.0 || camera.ws[1][1].abs() > 1e-6 {
             self.embers.up = if camera.ws[1][1] < 0.0 { 1.0 } else { -1.0 };
         }
-        let fires: Vec<([f32; 3], u32)> = self
-            .native
-            .values()
-            .next_back()
-            .map(|f| f.lights.points.iter().filter(|l| l.kind == LightKind::Fire).map(|l| (l.pos, l.id)).collect())
-            .unwrap_or_default();
+        let mut lights = self.native.values().next_back().map(|f| f.lights.clone()).unwrap_or_default();
+        // Torches and braziers the game gave no light (`fixtures`).
+        self.with_fixtures(&mut lights);
+        let fires: Vec<([f32; 3], u32)> = lights.points.iter().filter(|l| l.kind == LightKind::Fire).map(|l| (l.pos, l.id)).collect();
         self.embers.step(dt, &fires, eye);
         let verts = self.embers.strip(eye);
         self.embers.drawn = (verts.len() / 4) as u32;
