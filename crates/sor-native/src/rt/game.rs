@@ -642,6 +642,7 @@ struct PtState {
 
 /// This frame's camera, lights and prepass draws ([`GameRt::collect`]).
 struct Frame {
+    lap: std::time::Instant,
     t0: std::time::Instant,
     size: [u32; 2],
     pfw: Mat4,
@@ -1559,6 +1560,8 @@ impl GameRt {
         // most of the CPU cost with hundreds of model parts (the detailed
         // crowd): done up front on several threads, used in order below.
         let fill = pt && game_fill_on();
+        let mut lap = t0;
+        cpu_part(0, &mut lap);
         let mut skinned = {
             let jobs: Vec<(&ModelDraw, &ModelGeo)> = items
                 .iter()
@@ -1586,6 +1589,7 @@ impl GameRt {
             };
             out.into_iter()
         };
+        cpu_part(1, &mut lap);
         for c in items {
             match c {
                 Collected::Models(set) => {
@@ -1824,7 +1828,9 @@ impl GameRt {
         if draws.is_empty() {
             return None;
         }
+        cpu_part(2, &mut lap);
         Some(Frame {
+            lap,
             t0,
             size,
             pfw,
@@ -1861,7 +1867,7 @@ impl GameRt {
         if !self.enabled() || items.is_empty() {
             return false;
         }
-        let Some(Frame { t0, size, pfw, wfp, eye, lights, ambient, draws, stage_calls, model_calls, model_verts, model_idx, mut st, .. }) = self.collect(gpu, target, &items, false) else {
+        let Some(Frame { mut lap, t0, size, pfw, wfp, eye, lights, ambient, draws, stage_calls, model_calls, model_verts, model_idx, mut st, .. }) = self.collect(gpu, target, &items, false) else {
             return false;
         };
         let rays = self.uses_rays();
@@ -1907,7 +1913,9 @@ impl GameRt {
         // 1. Acceleration structures (the screen-space tracer needs none).
         gpu.timer("build");
         if rays {
+            cpu_part(4, &mut lap);
             self.scene.build(gpu);
+            cpu_part(3, &mut lap);
         } else {
             self.scene.skip();
         }
@@ -2049,6 +2057,8 @@ impl GameRt {
             &[Draw { binds: &binds, vertices: None, indices: None, count: 3 }],
         );
         gpu.end_timer();
+        cpu_part(4, &mut lap);
+        cpu_parts_frame();
         st.cpu_ms = t0.elapsed().as_secs_f32() * 1000.0;
         self.stats = st;
         true
@@ -2273,7 +2283,7 @@ impl GameRt {
             return false;
         }
         let Some(f) = self.collect(gpu, target, &items, true) else { return false };
-        let Frame { t0, size, pfw, wfp, eye, lights, ambient, draws, stage_calls, model_calls, model_idx, mut st, pt_model_verts, point_lights, .. } = f;
+        let Frame { mut lap, t0, size, pfw, wfp, eye, lights, ambient, draws, stage_calls, model_calls, model_idx, mut st, pt_model_verts, point_lights, .. } = f;
         // Fires flicker in the path tracer too (F1 "Fire flicker").
         let mut point_lights = point_lights;
         self.pt_fire_lights(&mut point_lights);
@@ -2331,7 +2341,9 @@ impl GameRt {
 
         // 1. Acceleration structures.
         gpu.timer("build");
+        cpu_part(4, &mut lap);
         self.scene.build(gpu);
+        cpu_part(3, &mut lap);
         let sst = self.scene.stats();
         st.instances = sst.instances;
         st.blas_builds = sst.blas_builds;
@@ -2416,6 +2428,8 @@ impl GameRt {
         p.pixel_from_world = pfw;
         p.reset = reset;
         self.prev_pixel_from_world = Some(pfw);
+        cpu_part(4, &mut lap);
+        cpu_parts_frame();
         st.cpu_ms = t0.elapsed().as_secs_f32() * 1000.0;
         self.stats = st;
         true
@@ -2776,6 +2790,37 @@ fn game_light(d: &ModelDraw, geo: &ModelGeo) -> Vec<[u8; 4]> {
             [b(rgb[0]), b(rgb[1]), b(rgb[2]), 255]
         })
         .collect()
+}
+
+/// CPU time by part of a ray-traced frame (SOR_RENDER_STATS: printed every
+/// 60 frames): setup, skinning, per-draw loop, scene build, the rest.
+static CPU_PARTS: std::sync::Mutex<([f64; 5], u32)> = std::sync::Mutex::new(([0.0; 5], 0));
+
+fn cpu_part(i: usize, since: &mut std::time::Instant) {
+    let now = std::time::Instant::now();
+    if let Ok(mut p) = CPU_PARTS.lock() {
+        p.0[i] += now.duration_since(*since).as_secs_f64() * 1000.0;
+    }
+    *since = now;
+}
+
+fn cpu_parts_frame() {
+    let Ok(mut p) = CPU_PARTS.lock() else { return };
+    p.1 += 1;
+    if p.1 >= 60 {
+        if std::env::var_os("SOR_RENDER_STATS").is_some() {
+            let n = p.1 as f64;
+            eprintln!(
+                "ray tracing cpu ms/frame: setup {:.2} skinning {:.2} draws {:.2} build {:.2} rest {:.2}",
+                p.0[0] / n,
+                p.0[1] / n,
+                p.0[2] / n,
+                p.0[3] / n,
+                p.0[4] / n
+            );
+        }
+        *p = ([0.0; 5], 0);
+    }
 }
 
 fn skin_model(d: &ModelDraw, geo: &ModelGeo) -> (Vec<RtVertex>, Vec<PreVertex>) {

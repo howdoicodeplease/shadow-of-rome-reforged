@@ -1316,6 +1316,12 @@ impl Renderer {
     /// dropped; the game redraws its frame buffers every frame, and anything
     /// not redrawn is seeded again from GS memory.
     fn rescale(&mut self, want: [f32; 2]) {
+        if std::env::var_os("SOR_RENDER_STATS").is_some() {
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
+                eprintln!("render scale: {:?} -> {want:?} at frame {}", self.settings.scale, self.frame);
+            }
+        }
         let want = want.map(|x| x.clamp(1.0, 16.0));
         let old = self.settings.scale;
         let close = (0..2).all(|i| (want[i] - old[i]).abs() <= old[i] * 0.005);

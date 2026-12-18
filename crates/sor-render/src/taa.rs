@@ -1192,6 +1192,13 @@ impl Renderer {
             }
             _ => {
                 if self.taa.dlss.as_ref().is_none_or(|d| d.size() != want) {
+                    // Making a feature costs tens of ms: logged (the first
+                    // few), so a size that keeps changing shows.
+                    static MADE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                    let n = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    if n <= 12 {
+                        eprintln!("anti-aliasing: DLSS feature {n} made: render {}x{} -> {}x{} (frame {}, buffer {}x{})", render[0], render[1], out[0], out[1], self.frame, size.0, size.1);
+                    }
                     self.taa.dlss = None;
                     let sdk = self.taa.dlss_sdk.as_ref().expect("made above");
                     self.taa.dlss = Some(sor_upscale::Dlss::new(sdk, &self.queue, render, out, quality.ngx())?);
