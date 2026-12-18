@@ -39,6 +39,8 @@ pub const WET_LEVELS: [&str; 4] = ["off", "damp", "puddles", "rain"];
 
 const MAX_PRINTS: usize = 96;
 const MAX_PUFFS: usize = 32;
+/// Characters' boxes the wet pass leaves dry (the nearest ones).
+const MAX_CHARS: usize = 32;
 /// Prints kept (the nearest `MAX_PRINTS` are drawn).
 const KEEP_PRINTS: usize = 400;
 /// Seconds a print lasts, and how long it fades out at the end.
@@ -660,6 +662,22 @@ struct GroundU {
     sky: [f32; 4],
     prints: [[f32; 4]; MAX_PRINTS * 2],
     puffs: [[f32; 4]; MAX_PUFFS * 2],
+    /// Two entries per character: box low corner, high corner (world).
+    chars: [[f32; 4]; MAX_CHARS * 2],
+}
+
+/// The outdoor memory read back to the CPU (for the ray/path tracers'
+/// wet ground), a frame or two late: one 1x1 copy every few frames.
+#[derive(Default)]
+pub(crate) struct OutdoorReadback {
+    buf: Option<gpu::Buffer>,
+    /// 0 idle, 1 copied (not yet asked for), 2 asked for (`ready` tells).
+    state: u8,
+    ready: Arc<std::sync::atomic::AtomicBool>,
+    /// The last value read, 0 (indoors) ..1 (outdoors).
+    pub value: f32,
+    /// Whether a value was read at all.
+    pub known: bool,
 }
 
 /// Scratch images shared with `volume`: colour copy, depth copy, sky
@@ -691,6 +709,12 @@ pub(crate) struct Ground {
     pub layouts: Layouts,
     pub warned: bool,
     frame_no: u32,
+    /// Characters this frame (box low, high corners), kept dry.
+    chars: Vec<([f32; 3], [f32; 3])>,
+    /// Boxes of the model sets noted since the last world fx run (one
+    /// instance can come as several sets: every part counts).
+    char_boxes: Vec<([f32; 3], [f32; 3])>,
+    pub outdoor: OutdoorReadback,
 }
 
 /// The sky distance: beyond it a texel counts as sky.
@@ -734,7 +758,8 @@ impl Renderer {
     /// Notes a character model set (its joints) for footprints and dust.
     pub(crate) fn ground_note_models(&mut self, set: &ModelSet) {
         let fx = self.ground.fx.effective();
-        if !(fx.footprints || fx.dust) {
+        // Wet ground needs them too: characters stay dry.
+        if !(fx.footprints || fx.dust || fx.wet > 0) {
             return;
         }
         if std::env::var("SOR_GROUND_LOG").is_ok_and(|v| v == "2") {
@@ -742,6 +767,20 @@ impl Renderer {
         }
         let frame = self.frame;
         if let Some(j) = points_of(set, &mut self.ground.meshes, frame) {
+            if fx.wet > 0 && self.ground.char_boxes.len() < 256 {
+                let mut lo = [f32::MAX; 3];
+                let mut hi = [f32::MIN; 3];
+                for p in &j {
+                    for k in 0..3 {
+                        lo[k] = lo[k].min(p[k]);
+                        hi[k] = hi[k].max(p[k]);
+                    }
+                }
+                self.ground.char_boxes.push((lo, hi));
+            }
+            if !(fx.footprints || fx.dust) {
+                return;
+            }
             let n = &mut self.ground.tracker.notes;
             match n.iter_mut().find(|(i, _)| *i == set.instance) {
                 Some(e) => e.1 = j,
@@ -818,6 +857,7 @@ impl Renderer {
         let fx = self.ground.fx.effective();
         if !fx.any() {
             self.ground.tracker.notes.clear();
+            self.ground.char_boxes.clear();
             return;
         }
         if std::env::var("SOR_GROUND_LOG").is_ok_and(|v| v == "1") {
@@ -826,9 +866,11 @@ impl Renderer {
         }
         let Some(v) = self.world_view(enc, b) else {
             self.ground.tracker.notes.clear();
+            self.ground.char_boxes.clear();
             return;
         };
         let frame = self.frame;
+        self.ground.chars = std::mem::take(&mut self.ground.char_boxes);
         self.ground.tracker.update(&fx, v.up, v.eye, frame);
         if std::env::var("SOR_GROUND_LOG").is_ok_and(|x| x == "1") {
             eprintln!("ground: view up {} eye {:?} sun {:?} prints {:?}", v.up, v.eye, v.sun, self.ground.tracker.prints.first());
@@ -842,6 +884,7 @@ impl Renderer {
         if !self.ground_pass(enc, &v, &fx, true) {
             return;
         }
+        self.outdoor_readback(enc);
         if fx.ground_on() {
             self.ground_pass(enc, &v, &fx, false);
             if fx.volume > 0 || fx.cloud_shadows {
@@ -853,6 +896,71 @@ impl Renderer {
         }
         self.fb_copy = None;
         self.work[0] += 1;
+    }
+
+    /// How outdoors the view has been lately (the ground pass's outdoor
+    /// memory), for the ray/path tracers' wet ground: 1 until a value has
+    /// been read.
+    pub(crate) fn outdoor_now(&self) -> f32 {
+        let o = &self.ground.outdoor;
+        if o.known { o.value } else { 1.0 }
+    }
+
+    /// Copies the outdoor memory texel to the CPU now and then (a frame or
+    /// two late; never waits for the GPU).
+    fn outdoor_readback(&mut self, enc: &mut gpu::CommandEncoder) {
+        use std::sync::atomic::Ordering;
+        let device = self.device.clone();
+        let frame_no = self.ground.frame_no;
+        let Some(s) = self.ground.scratch.as_ref() else { return };
+        let o = &mut self.ground.outdoor;
+        match o.state {
+            1 => {
+                // Copied in an earlier frame's commands, now submitted.
+                if let Some(b) = o.buf.as_ref() {
+                    o.ready.store(false, Ordering::Release);
+                    let r = Arc::clone(&o.ready);
+                    b.map_async(gpu::MapMode::Read, .., move |_| r.store(true, Ordering::Release));
+                    o.state = 2;
+                }
+                let _ = device.poll(gpu::PollType::Poll);
+            }
+            2 => {
+                let _ = device.poll(gpu::PollType::Poll);
+                if o.ready.load(Ordering::Acquire) {
+                    if let Some(b) = o.buf.as_ref() {
+                        if let Ok(d) = b.get_mapped_range(..) {
+                            let v = crate::f16_to_f32(u16::from_le_bytes([d[0], d[1]]));
+                            if v.is_finite() {
+                                o.value = v.clamp(0.0, 1.0);
+                                o.known = true;
+                            }
+                        }
+                        b.unmap();
+                    }
+                    o.state = 0;
+                }
+            }
+            _ => {
+                if frame_no % 8 != 0 {
+                    return;
+                }
+                let b = o.buf.get_or_insert_with(|| {
+                    device.create_buffer(&gpu::BufferDescriptor {
+                        label: Some("outdoor readback"),
+                        size: 256,
+                        usage: gpu::BufferUsages::COPY_DST | gpu::BufferUsages::MAP_READ,
+                        mapped_at_creation: false,
+                    })
+                });
+                enc.copy_texture_to_buffer(
+                    gpu::TexelCopyTextureInfo { texture: &s.sky, mip_level: 0, origin: gpu::Origin3d { x: 2, y: 0, z: 0 }, aspect: gpu::TextureAspect::All },
+                    gpu::TexelCopyBufferInfo { buffer: b, layout: gpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(256), rows_per_image: Some(1) } },
+                    gpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                );
+                o.state = 1;
+            }
+        }
     }
 
     /// The ground pass (`sky_only`: just the 1x1 sky colour/share).
@@ -875,6 +983,7 @@ impl Renderer {
             Ok("sand") => 3.0,
             Ok("pos") => 4.0,
             Ok("alpha") => 5.0,
+            Ok("chars") => 6.0,
             _ => 0.0,
         };
         u.size = [v.w as f32, v.h as f32, now % 3600.0, view];
@@ -912,6 +1021,19 @@ impl Renderer {
         let valid = self.ground.scratch.as_ref().is_some_and(|s| s.sky_frames > 1);
         // The outdoor memory falls from 1 to 0 over ~8 s without sky in view.
         u.sky = [valid as u32 as f32, 1.0 / 480.0, 0.0, 0.0];
+        // The nearest characters' boxes (wet ground leaves them dry).
+        let mut chars: Vec<&([f32; 3], [f32; 3])> = self.ground.chars.iter().collect();
+        let mid = |c: &([f32; 3], [f32; 3])| -> [f32; 3] { std::array::from_fn(|k| (c.0[k] + c.1[k]) * 0.5) };
+        chars.sort_by(|a, b| dist2h(&mid(a), &v.eye).total_cmp(&dist2h(&mid(b), &v.eye)));
+        let nc = chars.len().min(MAX_CHARS);
+        for (i, c) in chars.iter().take(nc).enumerate() {
+            u.chars[i * 2] = [c.0[0], c.0[1], c.0[2], 0.0];
+            u.chars[i * 2 + 1] = [c.1[0], c.1[1], c.1[2], 0.0];
+        }
+        u.sky[2] = nc as f32;
+        if std::env::var("SOR_GROUND_LOG").is_ok_and(|x| x == "1") && !sky_only {
+            eprintln!("ground: chars {nc}");
+        }
         u.counts = [if fx.footprints { np as f32 } else { 0.0 }, if fx.dust { nf as f32 } else { 0.0 }, fx.dust as u32 as f32, self.ground.frame_no as f32];
 
         let device = self.device.clone();

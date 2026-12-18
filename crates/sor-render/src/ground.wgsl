@@ -28,12 +28,15 @@ struct U {
     wet: vec4<f32>,
     // x: prints, y: puffs, z: dust on, w: frame number (noise).
     counts: vec4<f32>,
-    // x: last frame's sky texture valid (1), y: outdoor memory decay per frame.
+    // x: last frame's sky texture valid (1), y: outdoor memory decay per frame,
+    // z: characters in `chars`.
     sky_mem: vec4<f32>,
     // Two entries per print: (pos.xyz, size), (dir.xz, kind, alpha * side).
     prints: array<vec4<f32>, 192>,
     // Two entries per puff: (pos.xyz, radius), (density, age 0..1, seed, 0).
     puffs: array<vec4<f32>, 64>,
+    // Two entries per character: box low corner (xyz), high corner (xyz).
+    chars: array<vec4<f32>, 64>,
 };
 
 @group(0) @binding(0) var<uniform> u: U;
@@ -185,6 +188,27 @@ fn sky_colour() -> vec3<f32> {
         return vec3<f32>(0.18, 0.2, 0.24);
     }
     return s.rgb / s.a;
+}
+
+// 1 where world point `p` is on a character (inside its box, above its
+// feet), 0 on the ground: wet ground leaves characters dry.
+fn on_character(p: vec3<f32>) -> f32 {
+    let n = u32(u.sky_mem.z);
+    for (var i = 0u; i < n; i = i + 1u) {
+        let lo = u.chars[i * 2u].xyz - vec3<f32>(6.0);
+        let hi = u.chars[i * 2u + 1u].xyz + vec3<f32>(6.0);
+        if (all(p >= lo) && all(p <= hi)) {
+            // Height above the feet along world up.
+            var h = p.y - (lo.y + 6.0);
+            if (u.eye.w < 0.0) {
+                h = (hi.y - 6.0) - p.y;
+            }
+            if (h > 4.0) {
+                return 1.0;
+            }
+        }
+    }
+    return 0.0;
 }
 
 // ---- Footprints ----
@@ -422,6 +446,9 @@ fn fs_ground(i: VOut) -> @location(0) vec4<f32> {
         let near_k = 1.0 - smoothstep(u.sun_col.w * 0.5, u.sun_col.w, dist);
 
         // Footprints and body marks in sand.
+        if (u.size.w > 5.5) {
+            return vec4<f32>(on_character(w.xyz), u.sky_mem.z / 32.0, 0.0, 1.0);
+        }
         if (u.size.w > 4.5) {
             return vec4<f32>(vec3<f32>(s.a), 1.0);
         }
@@ -453,7 +480,9 @@ fn fs_ground(i: VOut) -> @location(0) vec4<f32> {
         }
 
         // Wet surfaces.
-        if (u.wet.x > 0.5) {
+        // Wet ground: outdoors only (the outdoor memory), never on characters.
+        let wet_k = u.wet.y * textureLoad(sky, vec2<i32>(2, 0), 0).r * (1.0 - on_character(w.xyz));
+        if (u.wet.x > 0.5 && wet_k > 0.001) {
             let level = u.wet.x;
             let pud = puddle_at(vec2<f32>(w.x, w.z));
             // How wet: damp everywhere flat-ish; puddles on flat ground.
@@ -466,8 +495,8 @@ fn fs_ground(i: VOut) -> @location(0) vec4<f32> {
             if (level > 2.5) {
                 wet = max(wet, 0.8);
             }
-            wet = wet * u.wet.y * near_k;
-            water = water * u.wet.y * near_k;
+            wet = wet * wet_k * near_k;
+            water = water * wet_k * near_k;
             // Wet things are darker (water fills the pores).
             c = c * mix(1.0, 0.6, wet) * mix(1.0, 0.7, water);
             // Reflection: puddles are mirrors, damp ground is glossy.

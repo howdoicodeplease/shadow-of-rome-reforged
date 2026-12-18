@@ -198,8 +198,16 @@ fn di_spatial(@builtin(global_invocation_id) id: vec3<u32>) {
     var spec_illum = spec / max(sa, vec3<f32>(1e-3));
     // The baked fill (level geometry: the PS2's own light, scaled).
     let bake = textureLoad(g_bake, p, 0);
-    if bake.a > 0.5 {
+    if bake.a > 0.75 {
         diff += pt_lin(bake.rgb) * pt.sky.w;
+    } else if bake.a > 0.25 {
+        // Characters: the game's own character light (stored halved: the
+        // PS2 lights up to twice the texture), a bigger share than levels
+        // get (the tracer has no light for them but the stage's point
+        // lights). Metal reflects it too (no environment to reflect).
+        let game = pt_lin(bake.rgb * 2.0) * min(pt.sky.w * 2.5, 1.0);
+        diff += game;
+        spec_illum += game * smoothstep(0.08, 0.6, max(s.f0.x, max(s.f0.y, s.f0.z)));
     }
     let cap = pt.misc.x * 16.0;
     textureStore(out_sig_d, p, vec4<f32>(pt_clamp_luma(diff, cap), 1.0));

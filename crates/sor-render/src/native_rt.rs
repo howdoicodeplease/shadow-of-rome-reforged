@@ -411,7 +411,8 @@ impl Renderer {
         self.flush(enc, b);
         self.rhi_flush(enc);
         // Wet ground (F1 world effects, SOR_WET) reaches the prepass too.
-        let wet = self.world_fx().effective().wet;
+        // Indoors (the ground pass's outdoor memory) the ground stays dry.
+        let wet = if self.outdoor_now() < 0.5 { 0 } else { self.world_fx().effective().wet };
         // Dynamic lights: the newest native frame's game lights.
         let dyn_mode = dynamic_lights_mode();
         let flicker = crate::embers::fire_flicker_on();

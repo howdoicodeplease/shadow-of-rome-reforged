@@ -31,7 +31,7 @@ struct PtPreDraw {
     // 4 metal, 8 ao).
     maps: vec4<f32>,
     // x: albedo layer (-1: none, use `base`), y: 1 = level (vertex colour
-    // is baked light).
+    // is baked light), 0.5 = character (vertex colour is the game's light).
     pt: vec4<f32>,
     // Linear colour when there is no albedo layer.
     base: vec4<f32>,
@@ -140,7 +140,9 @@ fn fs_pt(i: PtPreOut) -> PtPreTargets {
     o.normal_rough = vec4<f32>(pbr_oct_encode(n), rough, metal);
     o.info = vec4<f32>(pd.params.z, pd.params.w, ao, bump * 0.5);
     o.albedo = vec4<f32>(clamp(albedo, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
-    o.bake = select(vec4<f32>(0.0), vec4<f32>(i.color.rgb, 1.0), pd.pt.y > 0.5);
+    // Baked light: levels' vertex colour (a = 1); characters' game vertex
+    // light (a = 0.5, `pt.y` 0.5), so they keep the PS2's lighting share.
+    o.bake = select(vec4<f32>(0.0), vec4<f32>(i.color.rgb, select(0.5, 1.0, pd.pt.y > 0.75)), pd.pt.y > 0.25);
     o.motion = vec4<f32>(mv, 0.0, 0.0);
     return o;
 }

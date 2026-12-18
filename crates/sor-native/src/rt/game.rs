@@ -1472,6 +1472,7 @@ impl GameRt {
                             continue;
                         }
                         let (rv, pv) = skin_model(d, geo);
+                        let lit = if pt && game_fill_on() { game_light(d, geo) } else { Vec::new() };
                         if std::env::var_os("SOR_RT_DEBUG").is_some() && st.model_draws == 0 {
                             let mut lo = [f32::MAX; 3];
                             let mut hi = [f32::MIN; 3];
@@ -1528,15 +1529,19 @@ impl GameRt {
                                 // same draw had the same vertex count, else
                                 // the current ones (camera motion only).
                                 let prev = self.prev_skinned.get(&(key, occ)).filter(|p| p.len() == pv.len());
+                                // The game's own light on each vertex (its
+                                // character lights), the fill that keeps
+                                // characters lit like the PS2 indoors.
                                 pt_model_verts.extend(pv.iter().enumerate().map(|(i, v)| PtVertex {
                                     pos: v.pos,
                                     normal: v.normal,
                                     uv: v.uv,
                                     prev: prev.map_or(v.pos, |p| p[i]),
-                                    color: [255; 4],
+                                    color: lit.get(i).copied().unwrap_or([255; 4]),
                                 }));
                                 skinned_now.insert((key, occ), pv.iter().map(|v| v.pos).collect());
                                 pad = self.pt_pad(tex, false);
+                                pad[1] = if game_fill_on() { 0.5 } else { 0.0 };
                             } else {
                                 model_verts.extend_from_slice(&pv);
                             }
@@ -2541,6 +2546,38 @@ impl MapStore {
             None => [-1.0, 0.0, 0.0, 0.0],
         }
     }
+}
+
+/// Whether path tracing lights characters with a share of the game's own
+/// character light (`SOR_PT_CHAR_FILL=0` turns it off, for comparisons).
+fn game_fill_on() -> bool {
+    !std::env::var("SOR_PT_CHAR_FILL").is_ok_and(|v| v.trim() == "0")
+}
+
+/// The game's vertex light per vertex of a model draw, as the PS2 lights
+/// it (three directional lights and ambient, `reference::vertex`), in the
+/// game's bytes (128 = the texture as it is, up to 255 = twice as bright;
+/// the shader doubles it).
+fn game_light(d: &ModelDraw, geo: &ModelGeo) -> Vec<[u8; 4]> {
+    let mul = |m: &Mat4, v: [f32; 4]| -> [f32; 4] { std::array::from_fn(|r| (0..4).map(|c| m[c][r] * v[c]).sum()) };
+    let (lv, lc) = (&d.lights.lv, &d.lights.lc);
+    let unlit = matches!(d.program, ModelProgram::Unlit);
+    geo.mesh
+        .vertices
+        .iter()
+        .map(|v| {
+            let rgb: [f32; 3] = if unlit {
+                [lc[3][0], lc[3][1], lc[3][2]]
+            } else {
+                let m = reference::skin(d, v);
+                let nw = mul(&m, [v.normal[0], v.normal[1], v.normal[2], 0.0]);
+                let dl = mul(lv, [nw[0], nw[1], nw[2], 1.0]).map(|x| x.max(0.0));
+                std::array::from_fn(|c| lc[3][c] * dl[3] + lc[0][c] * dl[0] + lc[1][c] * dl[1] + lc[2][c] * dl[2])
+            };
+            let b = |x: f32| if x.is_finite() { x.clamp(0.0, 255.0) as u8 } else { 0 };
+            [b(rgb[0]), b(rgb[1]), b(rgb[2]), 255]
+        })
+        .collect()
 }
 
 fn skin_model(d: &ModelDraw, geo: &ModelGeo) -> (Vec<RtVertex>, Vec<PreVertex>) {
