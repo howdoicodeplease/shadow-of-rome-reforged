@@ -59,6 +59,8 @@ pub fn apply_effect(g: &mut dyn Guest, int: &[u64], _seen: &Seen) -> Option<Buil
             claims.push(data..data + size * 16);
         }
     }
+    let mut called = called;
+    called.extend(module_calls(g, this, module));
     claims.extend(helper_claims(g, &called, module));
     claims.sort_by_key(|r| r.start);
     // The parameters a native pass draws from (see `PostDraw`).
@@ -117,6 +119,52 @@ pub fn note_module(int: &[u64]) {
             c.push((this as u32, module as u32));
         });
     }
+}
+
+/// `classSCREFC::mpModule[]`: the shared helper modules by id.
+const MP_MODULE: u32 = 0x7808;
+const HELPER_MODULES: u32 = 6;
+
+/// The helper modules effect module `module` calls from its packet: an
+/// effect that builds its module with `call_module(this, id)` (0x2e29b0,
+/// e.g. gamma's `rgb_to_alpha` channel moves) leaves a DMA `call` tag to
+/// the helper's data in it, and runs no `call_module` itself on frames the
+/// module is reused, so [`note_module`] never sees those.
+fn module_calls(g: &mut dyn Guest, this: u32, module: u32) -> Vec<(u32, u32)> {
+    if module == 0 {
+        return Vec::new();
+    }
+    let buffer = g.read_u32(this.wrapping_add(SCREFC_BUFFER)) & 1;
+    let helpers: Vec<(u32, u32)> = (0..HELPER_MODULES)
+        .filter_map(|k| {
+            let m = g.read_u32(this.wrapping_add(MP_MODULE + 4 * k)) & 0x0fff_ffff;
+            if m == 0 || m == module {
+                return None;
+            }
+            let data = g.read_u32(m.wrapping_add(buffer * 4)) & 0x0fff_ffff;
+            (data != 0).then_some((m, data))
+        })
+        .collect();
+    if helpers.is_empty() {
+        return Vec::new();
+    }
+    let data = g.read_u32(module.wrapping_add(buffer * 4)) & 0x0fff_ffff;
+    let size = (g.read_u16(module.wrapping_add(MODULE_SIZE)) as u32).min(0x4000);
+    let mut out = Vec::new();
+    for q in 0..size {
+        let lo = g.read_u64(data + q * 16);
+        // DMAtag id 5 = call.
+        if (lo >> 28) & 7 != 5 {
+            continue;
+        }
+        let addr = (lo >> 32) as u32 & 0x0fff_ffff;
+        if let Some(&(m, _)) = helpers.iter().find(|&&(_, d)| d == addr) {
+            if !out.iter().any(|&(_, x)| x == m) {
+                out.push((this, m));
+            }
+        }
+    }
+    out
 }
 
 thread_local! {
