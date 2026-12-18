@@ -1531,12 +1531,17 @@ impl GameRt {
     /// texture from the tracer's albedo layer), when the setting is on and
     /// the device has them.
     fn micromap_for(&mut self, gpu: &mut dyn RtGpu, mesh: u64, tex: Option<u64>, verts: &[RtVertex], indices: &[u32]) -> Option<super::gpu::Micromap> {
+        omm_count(0);
+        OMM_STATS[3].store(if gpu.micromaps() { 1 } else { 2 }, std::sync::atomic::Ordering::Relaxed);
         if !super::omm::opacity_micromaps_on() || !gpu.micromaps() {
             return None;
         }
         let tex = tex?;
         let key = (mesh, tex, indices.len() as u64);
         if let Some(m) = self.omm.get(&key) {
+            if m.is_some() {
+                omm_count(1);
+            }
             return *m;
         }
         let t = self.textures.get(&tex)?;
@@ -1544,6 +1549,10 @@ impl GameRt {
         let swap = *SWAP.get_or_init(|| std::env::var("SOR_RT_OMM_SWAP").as_deref() == Ok("1"));
         let m = super::omm::bake_texture(&AlbedoImage { width: t.w, height: t.h, rgba: &t.rgba }, verts, indices, swap).and_then(|b| gpu.create_micromap(&b.as_data()));
         self.omm.insert(key, m);
+        if m.is_some() {
+            omm_count(1);
+            omm_count(2);
+        }
         m
     }
 
@@ -3195,6 +3204,14 @@ fn cpu_part(i: usize, since: &mut std::time::Instant) {
     *since = now;
 }
 
+/// Opacity micromap counters for SOR_RENDER_STATS: cut-out draws, those
+/// with a micromap, micromaps built, device support (1 yes, 2 no).
+static OMM_STATS: [std::sync::atomic::AtomicU32; 4] = [const { std::sync::atomic::AtomicU32::new(0) }; 4];
+
+fn omm_count(i: usize) {
+    OMM_STATS[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
 fn cpu_parts_frame() {
     let Ok(mut p) = CPU_PARTS.lock() else { return };
     p.1 += 1;
@@ -3208,6 +3225,19 @@ fn cpu_parts_frame() {
                 p.0[2] / n,
                 p.0[3] / n,
                 p.0[4] / n
+            );
+            use std::sync::atomic::Ordering::Relaxed;
+            let dev = match OMM_STATS[3].load(Relaxed) {
+                1 => "yes",
+                2 => "no",
+                _ => "not asked",
+            };
+            eprintln!(
+                "ray tracing opacity micromaps: setting {}, device {dev}, cut-out draws {:.1}/frame, with micromap {:.1}/frame, built {}",
+                if super::omm::opacity_micromaps_on() { "on" } else { "off" },
+                OMM_STATS[0].swap(0, Relaxed) as f64 / n,
+                OMM_STATS[1].swap(0, Relaxed) as f64 / n,
+                OMM_STATS[2].load(Relaxed)
             );
         }
         *p = ([0.0; 5], 0);
