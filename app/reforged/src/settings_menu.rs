@@ -423,7 +423,7 @@ fn group_of(tab: usize, item: Item) -> Option<&'static str> {
     match tab {
         0 => Some(match item {
             Mode | Resolution | Aspect | HudArea | Shape2d | Fov | Cutscenes | Menus | TitleScreen | Text => "Screen",
-            Fps | FpsGraph | FpsCap | VSync | Inbetween | FrameGen => "Frame rate",
+            Fps | FpsGraph | FpsCap | VSync | Inbetween | FrameTiming | FrameGen => "Frame rate",
             HudRenderer | TextureSource | Renderer3d | Meshlets => "Renderer",
             GfxPreset | GfxQuality => "Graphics preset",
             AntiAliasing | Upscaling | Sharpening => "Anti-aliasing",
