@@ -451,3 +451,9 @@ pub fn loaded_messages(m: &mut Machine) -> Vec<(u32, u32, String)> {
     }
     out
 }
+
+/// One loaded message's text (list, number), if loaded.
+pub fn message(m: &mut Machine, list: u32, no: u32) -> Option<String> {
+    let mut g = RamGuest(&mut m.ram);
+    crate::pctext::message_text(&mut g, MESSAGE, list, no)
+}

@@ -465,6 +465,9 @@ pub struct Display {
     pub octavian_recap: bool,
     /// A skipped mission's Fortune Coins are added (`octavianus_coins`).
     pub octavian_coins: bool,
+    /// The area travel map (`travel_map`): a 16:9 pop-up menu (default) or
+    /// the game's own map screen. `SOR_TRAVEL` overrides.
+    pub travel_map: sor_machine::travel::Mode,
     /// Play the enhanced (upscaled) movies from `game/movies-hd` when they
     /// exist (`movies = hd`), or always the originals (`movies = original`).
     pub hd_movies: bool,
@@ -710,6 +713,7 @@ impl Display {
             octavian_cutscenes: false,
             octavian_recap: true,
             octavian_coins: true,
+            travel_map: sor_machine::travel::Mode::Menu,
             draw_distance: 200,
             shadows: 2,
             shadow_merge: true,
@@ -848,6 +852,10 @@ impl Display {
                 "octavianus_cutscenes" => self.octavian_cutscenes = matches!(v.trim().to_ascii_lowercase().as_str(), "on" | "true" | "1" | "yes"),
                 "octavianus_recap" => self.octavian_recap = matches!(v.trim().to_ascii_lowercase().as_str(), "on" | "true" | "1" | "yes"),
                 "octavianus_coins" => self.octavian_coins = matches!(v.trim().to_ascii_lowercase().as_str(), "on" | "true" | "1" | "yes"),
+                "travel_map" => match sor_machine::travel::Mode::parse(v) {
+                    Some(m) => self.travel_map = m,
+                    None => eprintln!("display.ini: travel_map {v} is not menu or original"),
+                },
                 "foliage" => match v.trim().to_ascii_lowercase().as_str() {
                     "on" | "yes" | "true" | "1" => self.foliage = true,
                     "off" | "no" | "false" | "0" => self.foliage = false,
@@ -1315,6 +1323,9 @@ impl Display {
              octavianus_cutscenes = {}\n\
              octavianus_recap = {}\n\
              octavianus_coins = {}\n\
+             # the travel map between places in Rome: menu (a 16:9 list that pops up; Back/Start/Esc stays)\n\
+             # or original (the game's own map screen)\n\
+             travel_map = {}\n\
              # draw distance: how far models stay detailed and models and level parts stay drawn,\n\
              # original or a factor 1.5x, 2x, 3x, 4x (drawing only; the game itself is unchanged)\n\
              draw_distance = {}\n\
@@ -1439,6 +1450,7 @@ impl Display {
             if self.octavian_cutscenes { "on" } else { "off" },
             if self.octavian_recap { "on" } else { "off" },
             if self.octavian_coins { "on" } else { "off" },
+            self.travel_map.as_str(),
             draw_distance_name(self.draw_distance),
             SHADOW_LEVELS[self.shadows.min(2) as usize],
             if self.shadow_merge { "merge" } else { "original" },
@@ -1618,6 +1630,21 @@ mod tests {
     }
 
     #[test]
+    fn travel_map_round_trips() {
+        use sor_machine::travel::Mode;
+        let dir = std::env::temp_dir().join(format!("sor-travel-ini-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut d = Display::load(&dir);
+        assert_eq!(d.travel_map, Mode::Menu);
+        d.parse("travel_map = original\n");
+        assert_eq!(d.travel_map, Mode::Original);
+        d.save();
+        let e = Display::load(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(e.travel_map, Mode::Original);
+    }
+
+    #[test]
     fn texture_set_round_trips() {
         let dir = std::env::temp_dir().join(format!("sor-tex-ini-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1761,6 +1788,7 @@ mod tests {
             octavian_cutscenes: false,
             octavian_recap: true,
             octavian_coins: true,
+            travel_map: sor_machine::travel::Mode::Menu,
             draw_distance: 100,
             shadows: 0,
             shadow_merge: false,
@@ -1886,5 +1914,10 @@ impl Display {
         sor_machine::octavian::set_mode(self.octavian_mode());
         sor_machine::octavian::set_recap(self.octavian_recap);
         sor_machine::octavian::set_coins(self.octavian_coins);
+    }
+
+    /// The travel map's mode, to the hook (read at every call).
+    pub fn apply_travel(&self) {
+        sor_machine::travel::set_mode(self.travel_map);
     }
 }

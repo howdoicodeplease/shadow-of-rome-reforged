@@ -144,6 +144,8 @@ enum UiShown {
     Strip(u32, u32),
     /// The recap card of a skipped Octavianus mission.
     Recap(u32, u32),
+    /// The travel menu in place of the area map (`travel_menu`).
+    Travel(u32, u32),
 }
 
 struct Game {
@@ -164,6 +166,8 @@ struct Game {
     /// Before `gpu`: dropped first, so the headset session ends before the
     /// renderer and device go.
     vr: Option<crate::vr::VrRunner>,
+    /// Ticks left on each VR gesture press (`vr_hands::merge`).
+    vr_pulse: [u8; 16],
     gpu: Option<Gpu>,
     controls: Controls,
     menus: MenuMouse,
@@ -219,6 +223,17 @@ struct Game {
     recap: crate::octavian_recap::Recap,
     /// A pad button was down on the card's last frame.
     recap_pad_held: bool,
+    /// The area travel map as a pop-up menu (`sor_machine::travel`,
+    /// `travel_menu`); the game waits while it is up.
+    travel: Option<sor_machine::travel::Handle>,
+    travel_menu: crate::travel_menu::TravelMenu,
+    /// The game is on its travel map (menu mode): the area's last clean
+    /// picture stays on screen instead of the map's.
+    travel_hold: bool,
+    /// The latest picture of an area in play with no fade over it.
+    clean_picture: Option<gpu::Texture>,
+    /// This tick's picture is such a one (`sor_machine::travel::clean_picture`).
+    clean_now: bool,
     ui_shown: UiShown,
     /// After the settings menu closes, the pad stays neutral until every
     /// button is let go, so the key that closed it does not reach the game.
@@ -350,6 +365,11 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         sor_machine::octavian::set_mode(m);
     }
     let octavian = boot.machine().map(sor_machine::octavian::install);
+    display.apply_travel();
+    if let Some(m) = std::env::var("SOR_TRAVEL").ok().and_then(|v| sor_machine::travel::Mode::parse(&v)) {
+        sor_machine::travel::set_mode(m);
+    }
+    let travel = boot.machine().map(sor_machine::travel::install);
     // Controller haptics: a read-only view of the game's vibration calls.
     let haptic_events = boot.machine().map(sor_machine::haptics::install);
     // Local co-op: wants one player (does nothing) until a second
@@ -391,6 +411,7 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         picture: None,
         modern,
         vr: None,
+        vr_pulse: [0; 16],
         gpu: None,
         prompts_sent: None,
         controls,
@@ -423,6 +444,11 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         octavian,
         recap: crate::octavian_recap::Recap::new(),
         recap_pad_held: true,
+        travel,
+        travel_menu: crate::travel_menu::TravelMenu::new(),
+        travel_hold: false,
+        clean_picture: None,
+        clean_now: false,
         ui_shown: UiShown::Nothing,
         hold_pad: false,
         tab_bits: 0,
@@ -597,7 +623,7 @@ impl Game {
         let rt = RenderThread::new(renderer);
         if let (Some(x), Some(remote)) = (xr, rt.remote()) {
             let m = &self.display.modern;
-            match crate::vr::VrRunner::start(x, rt.device.clone(), remote, m.vr_units_per_metre(), m.vr_pitch) {
+            match crate::vr::VrRunner::start(x, rt.device.clone(), remote, m.vr_units_per_metre(), m.vr_pitch, m.vr_gestures) {
                 Ok(v) => {
                     self.vr = Some(v);
                     self.say("VR on: put the headset on (Home recentres the view)");
@@ -857,6 +883,14 @@ impl Game {
                 } else {
                     pad = Default::default();
                     pad.sticks = [0x80; 4];
+                }
+            }
+            // VR motion controllers (buttons, sticks, gestures, parry).
+            if let Some(v) = self.vr.as_ref().filter(|v| v.running()) {
+                let vp = v.take_pad();
+                crate::vr_hands::merge(&vp, &mut self.vr_pulse, &mut pad);
+                for _ in 0..vp.parries {
+                    sor_machine::parry::global().press(0);
                 }
             }
             // Modern menu buttons: Circle backs out (the game's Triangle)
@@ -1412,6 +1446,71 @@ impl Game {
         }
     }
 
+    /// The travel map: hold the area's picture while the game is on it,
+    /// open the menu when it asks, hand back the answer. Returns true when
+    /// the menu just opened (the game waits from then on).
+    fn take_travel(&mut self) -> bool {
+        if let Some(m) = self.boot.machine() {
+            self.clean_now = sor_machine::travel::clean_picture(m);
+        }
+        let Some(h) = &self.travel else { return false };
+        let Ok(mut c) = h.lock() else { return false };
+        for n in c.notes.drain(..) {
+            print!("reforged: {n}");
+        }
+        if let Some(a) = self.travel_menu.take_answer() {
+            c.answer = Some(a);
+        }
+        let hold = c.hold || self.travel_menu.active();
+        let open = if c.answer.is_none() && !self.travel_menu.active() { c.open.clone() } else { None };
+        drop(c);
+        if hold && !self.travel_hold {
+            // From the map's first frame: the area's last clean picture.
+            if let Some(p) = self.clean_picture.clone() {
+                self.picture = Some(p);
+            }
+        }
+        self.travel_hold = hold;
+        match open {
+            Some(r) => {
+                self.travel_menu.open(r);
+                self.set_capture(false);
+                self.ui_shown = UiShown::Nothing;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The pad while the travel menu is up.
+    fn travel_pad(&mut self) {
+        self.gamepads.poll();
+        self.mixer.set_motors([0; 6]);
+        self.gamepads.haptics(&mut self.mixer, true);
+        if self.gamepads.take_used() && self.device.is_none() {
+            self.device = Some(self.gamepads.kind().unwrap_or(PadKind::Other));
+            self.ui_shown = UiShown::Nothing;
+        }
+        let mp = self.gamepads.menu_pad().unwrap_or_default();
+        if self.travel_menu.pad(&mp, self.controls.circle_back) {
+            self.hold_pad = true;
+        }
+        // The answer reaches the game on its next frame.
+        self.take_travel();
+    }
+
+    /// The travel menu's footer: what travels and what stays, named for the
+    /// device last used.
+    fn travel_hints(device: Option<PadKind>, modern: bool) -> (&'static str, &'static str) {
+        match (device, modern) {
+            (None, _) => ("Enter: travel", "Esc: stay here"),
+            (Some(PadKind::PlayStation), true) => ("Cross: travel", "Circle / Start: stay here"),
+            (Some(PadKind::PlayStation), false) => ("Cross / Circle: travel", "Triangle / Start: stay here"),
+            (Some(_), true) => ("A: travel", "B / Start: stay here"),
+            (Some(_), false) => ("A / B: travel", "Y / Start: stay here"),
+        }
+    }
+
     fn settings_pad(&mut self) {
         self.gamepads.poll();
         // The game is stopped under the menu: no rumble, triggers free.
@@ -1453,7 +1552,7 @@ impl Game {
     /// Carries out what a settings change needs beyond the ini files.
     fn apply_settings(&mut self, fx: Effects) {
         if let Some(v) = &self.vr {
-            v.set_view(self.display.modern.vr_units_per_metre(), self.display.modern.vr_pitch);
+            v.set_view(self.display.modern.vr_units_per_metre(), self.display.modern.vr_pitch, self.display.modern.vr_gestures);
         }
         if fx.window {
             self.display.saved_mode = None;
@@ -1589,6 +1688,8 @@ impl Game {
             UiShown::Panel(w, h)
         } else if self.recap.active() {
             UiShown::Recap(w, h)
+        } else if self.travel_menu.active() {
+            UiShown::Travel(w, h)
         } else if (self.menus.options_active(self.ticks) && self.controls.original_options) || self.menus.pause_active(self.ticks) {
             UiShown::Strip(w, h)
         } else {
@@ -1603,7 +1704,11 @@ impl Game {
                 self.ui_shown = UiShown::Nothing;
             }
         }
-        if want == self.ui_shown && !self.settings.needs_paint() && !(matches!(want, UiShown::Recap(..)) && self.recap.needs_paint(w, h)) {
+        if want == self.ui_shown
+            && !self.settings.needs_paint()
+            && !(matches!(want, UiShown::Recap(..)) && self.recap.needs_paint(w, h))
+            && !(matches!(want, UiShown::Travel(..)) && self.travel_menu.needs_paint(w, h))
+        {
             return;
         }
         let pic = gpu.settings.menu_rect(w, h);
@@ -1614,6 +1719,10 @@ impl Game {
             UiShown::Recap(..) => {
                 let prompt = if self.device.is_some() { "Press the confirm button to continue" } else { "Press Enter to continue" };
                 self.recap.paint(w, h, prompt)
+            }
+            UiShown::Travel(..) => {
+                let hints = Self::travel_hints(self.device, self.controls.circle_back);
+                self.travel_menu.paint(w, h, hints)
             }
             UiShown::Nothing => {
                 self.settings.paint_strip(false, pic, &ctx);
@@ -1631,6 +1740,13 @@ impl Game {
         let Some(gpu) = self.gpu.as_mut() else { return };
         while let Ok((p, replayable, submitted)) = gpu.pictures.try_recv() {
             if p.is_some() {
+                if self.clean_now {
+                    self.clean_picture = p.clone();
+                }
+                if self.travel_hold {
+                    // The travel menu keeps the area's picture up.
+                    continue;
+                }
                 self.picture = p;
                 self.inbetween.real(Instant::now(), replayable, submitted, self.display.fps_cap);
                 self.timing.shown();
@@ -1643,7 +1759,7 @@ impl Game {
     fn inbetween_frames(&mut self, now: Instant) {
         let Some(gpu) = self.gpu.as_mut() else { return };
         while let Ok((gen, took, p)) = gpu.replays.try_recv() {
-            if self.inbetween.done(gen, took, now) {
+            if self.inbetween.done(gen, took, now) && !self.travel_hold {
                 if let Some(p) = p {
                     self.picture = Some(p);
                     self.timing.shown();
@@ -1736,6 +1852,10 @@ impl Game {
             // ... and while a skipped mission's recap card is up.
             self.last = now;
             self.recap_pad();
+        } else if self.travel_menu.active() {
+            // ... and while the travel menu is up.
+            self.last = now;
+            self.travel_pad();
         } else {
             let mut step = self.clock.advance(now - self.last);
             self.last = now;
@@ -1753,7 +1873,7 @@ impl Game {
             let ran = self.debug.ticks(step.ticks);
             for _ in 0..ran {
                 self.tick();
-                if self.take_recap() {
+                if self.take_recap() || self.take_travel() {
                     break;
                 }
             }
@@ -1936,6 +2056,10 @@ impl Game {
                     let size = (gpu.config.width, gpu.config.height);
                     gpu.ui.draw(&gpu.rt.queue, &mut enc, &view, size, 0.6);
                 }
+                UiShown::Travel(..) => {
+                    let size = (gpu.config.width, gpu.config.height);
+                    gpu.ui.draw(&gpu.rt.queue, &mut enc, &view, size, 0.5);
+                }
                 UiShown::Nothing => {}
             }
             dbg.draw(&gpu.rt.queue, &mut enc, &view, (gpu.config.width, gpu.config.height));
@@ -2025,6 +2149,31 @@ impl ApplicationHandler for Game {
                     }
                     if !repeat && matches!(code, KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space | KeyCode::Escape) {
                         self.recap.confirm();
+                    }
+                    return;
+                }
+                if self.travel_menu.active() && pressed && code != OPEN_KEY && !pc_key {
+                    // The travel menu takes the keyboard until it closes.
+                    if self.device.is_some() {
+                        self.device = None;
+                        self.ui_shown = UiShown::Nothing;
+                    }
+                    let closed = match code {
+                        KeyCode::ArrowUp | KeyCode::KeyW => {
+                            self.travel_menu.step(-1);
+                            false
+                        }
+                        KeyCode::ArrowDown | KeyCode::KeyS => {
+                            self.travel_menu.step(1);
+                            false
+                        }
+                        KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space if !repeat => self.travel_menu.confirm(),
+                        KeyCode::Escape | KeyCode::Backspace if !repeat => self.travel_menu.back(),
+                        _ => false,
+                    };
+                    if closed {
+                        self.hold_pad = true;
+                        self.take_travel();
                     }
                     return;
                 }

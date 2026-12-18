@@ -233,6 +233,8 @@ pub struct MenuPad {
     pub right: bool,
     pub confirm: bool,
     pub back: bool,
+    /// North face button (Triangle / Y): back in the original PAL menus.
+    pub north: bool,
     pub prev_tab: bool,
     pub next_tab: bool,
     pub close: bool,
@@ -446,6 +448,7 @@ impl Gamepads {
             right: p(Button::DPadRight) || x > 0.6,
             confirm: p(Button::South),
             back: p(Button::East),
+            north: p(Button::North),
             clear: p(Button::West),
             prev_tab: p(Button::LeftTrigger),
             next_tab: p(Button::RightTrigger),

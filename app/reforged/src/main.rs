@@ -46,6 +46,7 @@ mod achievements;
 mod gfx_preset;
 mod mods;
 mod octavian_recap;
+mod travel_menu;
 mod inbetween;
 mod pacer;
 mod pad;
@@ -58,6 +59,7 @@ mod startup;
 mod ui;
 mod viewer;
 mod vr;
+mod vr_hands;
 
 struct Args {
     seconds: f64,

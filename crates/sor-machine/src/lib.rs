@@ -27,6 +27,7 @@ pub mod delta;
 pub mod debug;
 pub mod story_trace;
 pub mod octavian;
+pub mod travel;
 pub mod fxforce;
 pub mod difficulty;
 pub mod enemies;

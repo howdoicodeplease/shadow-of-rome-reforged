@@ -232,6 +232,8 @@ enum Item {
     OctCutscenes,
     OctRecap,
     OctCoins,
+    /// The area travel map: pop-up menu or original (`Display::travel_map`).
+    TravelMap,
     Language,
     Hz,
     /// Delta time (`Display::delta_time`).
@@ -422,6 +424,7 @@ fn items(tab: usize) -> Vec<Item> {
             OctCutscenes,
             OctRecap,
             OctCoins,
+            TravelMap,
             Language,
             Hz,
             Delta,
@@ -994,6 +997,11 @@ impl SettingsMenu {
             Item::OctCoins => {
                 d.octavian_coins = !d.octavian_coins;
                 d.apply_octavian();
+            }
+            Item::TravelMap => {
+                use sor_machine::travel::Mode;
+                d.travel_map = if d.travel_map == Mode::Menu { Mode::Original } else { Mode::Menu };
+                d.apply_travel();
             }
             Item::ShadowOverlap => {
                 d.shadow_merge = !d.shadow_merge;
@@ -2650,6 +2658,7 @@ fn save(item: Item, ctx: &mut Ctx) {
         | Item::OctCutscenes
         | Item::OctRecap
         | Item::OctCoins
+        | Item::TravelMap
         | Item::DrawDistance
         | Item::Shadows
         | Item::ShadowOverlap
@@ -2798,6 +2807,7 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::ResetPad => "Default controller".into(),
         Item::Skip => "Skip cutscenes".into(),
         Item::Octavianus => "Octavianus missions".into(),
+        Item::TravelMap => "Travel map".into(),
         Item::OctCutscenes => "  Skipped: cutscenes".into(),
         Item::OctRecap => "  Skipped: recap card".into(),
         Item::OctCoins => "  Skipped: Fortune Coins".into(),
@@ -3003,6 +3013,7 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         Item::OctCutscenes => if d.octavian_cutscenes { "Watch" } else { "Skip" }.into(),
         Item::OctRecap => on_off(d.octavian_recap),
         Item::OctCoins => if d.octavian_coins { "Add" } else { "Lose" }.into(),
+        Item::TravelMap => if d.travel_map == sor_machine::travel::Mode::Menu { "Menu" } else { "Original" }.into(),
         Item::Language => LANGUAGES[language_index(d.language)].2.into(),
         Item::SaveFolder => match &d.saves.folder {
             SaveFolder::Portable => "Beside the game".into(),
@@ -3156,6 +3167,7 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::OctCutscenes => "Watch: a skipped mission's opening, middle and closing cutscenes still play, only the sneaking is skipped. Skip: straight to the end of the mission.".into(),
         Item::OctRecap => "After a skipped mission, a 16:9 card sums up what Octavianus saw and learned. Press Enter, Space or Cross to go on.".into(),
         Item::OctCoins => "Add: the Fortune Coins a skipped mission holds (on the ground, in breakable objects and on guards) go into Octavianus's purse, as if he had picked them all up. Lose: no coins, like an unplayed mission.".into(),
+        Item::TravelMap => "Menu: travelling between places in Rome is a 16:9 list that pops up over the scene; pick a place, or press Back, Start or Esc to stay where you are. Original: the game's own map screen.".into(),
         Item::Language => "The game's text and speech language, from the next start.".into(),
         Item::Hz => "The game's own speed, not your screen's refresh rate: 60 Hz is the smooth mode, 50 Hz the original European speed. From the next start. Frames shown a second follow Frame rate cap, VSync and In-between frames.".into(),
         Item::Delta => "Below 60 fps the game keeps its real speed: it runs every 60 Hz step it owes, so gravity, timers, AI and the camera all behave exactly as at 60. Off: the game slows down instead, as on the PS2. Above 60 fps, see In-between frames.".into(),

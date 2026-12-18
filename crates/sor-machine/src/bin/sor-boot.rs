@@ -85,6 +85,11 @@ fn main() {
     // and how often to print where the game is.
     let mut dbg_hook = false;
     let mut octavian: Option<sor_machine::octavian::Mode> = None;
+    // Travel map (sor_machine::travel): mode, the answer the menu gets
+    // (place index or "stay") and a test exit to the map at FRAME[:SCENARIO].
+    let mut travel: Option<sor_machine::travel::Mode> = None;
+    let mut travel_answer = String::from("stay");
+    let mut travel_test: Option<(u64, Option<u16>)> = None;
     // Haptics: install the read-only hook and print its events.
     let mut haptics = false;
     let mut shelf = false;
@@ -208,6 +213,14 @@ fn main() {
             }
             "--debug-hook" => dbg_hook = true,
             "--octavian" => octavian = Some(sor_machine::octavian::Mode::parse(&it.next().unwrap_or_default()).unwrap_or_else(|| die("--octavian play|skip|cutscenes"))),
+            "--travel" => travel = Some(sor_machine::travel::Mode::parse(&it.next().unwrap_or_default()).unwrap_or_else(|| die("--travel menu|original"))),
+            "--travel-answer" => travel_answer = it.next().unwrap_or_default(),
+            "--travel-test" => {
+                let v = it.next().unwrap_or_default();
+                let (fr, sc) = v.split_once(':').map_or((v.as_str(), None), |(a, b)| (a, Some(b)));
+                let sc = sc.map(|x| u16::from_str_radix(x.trim_start_matches("0x"), 16).unwrap_or_else(|_| die("--travel-test FRAME[:SCENARIO hex]")));
+                travel_test = Some((fr.parse().unwrap_or_else(|_| die("--travel-test frame")), sc));
+            }
             "--haptics" => haptics = true,
             // More than ten saves: the save folder's shelf is on.
             "--shelf" => shelf = true,
@@ -334,6 +347,10 @@ fn main() {
         sor_machine::octavian::set_coins(std::env::var("SOR_OCT_COINS").map_or(true, |v| v != "0"));
         boot.machine().map(sor_machine::octavian::install)
     });
+    let travel_h = travel.and_then(|mo| {
+        sor_machine::travel::set_mode(mo);
+        boot.machine().map(sor_machine::travel::install)
+    });
     // Census/test aid: an event that calls a sub-script its area did not
     // load (warped in) is passed over instead of jumping to 0.
     if std::env::var_os("SOR_SCRIPT_GUARD").is_some() {
@@ -423,6 +440,30 @@ fn main() {
             }
         }
         if let Some(m) = boot.machine() {
+            if let Some((_, sc)) = travel_test.filter(|t| t.0 == f) {
+                // What an event with flag 0x200 does on its way out
+                // (classEVENT::event_exit): exit mode 5/0, to the map.
+                let w8 = |m: &mut sor_machine::Machine, a: u32, v: u8| m.ram.wr(a, v);
+                if let Some(sc) = sc {
+                    w8(m, 0x552b30, sc as u8);
+                    w8(m, 0x552b31, (sc >> 8) as u8);
+                }
+                w8(m, 0x4be2f8, 5);
+                w8(m, 0x4be2f9, 0);
+                w8(m, 0x4be2ea, 0xff);
+                w8(m, 0x4be2eb, 0xff);
+                let b = m.ram.rd(0x4ea16d);
+                w8(m, 0x4ea16d, b | 0x08);
+                println!("TRAVEL f{f}: exit to the map requested (scenario {:?})", sc);
+            }
+            if travel_test.is_some_and(|t| f >= t.0 && f < t.0 + 12) || std::env::var("SOR_TRAVEL_PEEK").ok().and_then(|v| v.parse::<u64>().ok()).is_some_and(|n| n > 0 && f % n == 0) {
+                let r32 = |m: &mut sor_machine::Machine, a: u32| u32::from_le_bytes([0, 1, 2, 3].map(|i| m.ram.rd(a + i)));
+                let fl = r32(m, 0x4ea16c);
+                let ex = r32(m, 0x4be2f8);
+                let rno = r32(m, 0x4c45b0);
+                let jm = r32(m, 0x555980);
+                println!("TRAVEL PEEK f{f}: flags {fl:08x} exit {ex:08x} game rno {rno:08x} map rno {jm:08x}");
+            }
             for &(_, p) in dbg_warps.iter().filter(|w| w.0 == f) {
                 let ok = sor_machine::debug::warp(m, p);
                 println!("DEBUG f{f}: warp to area {:03x} door {} {}", p.area, p.door, if ok { "requested" } else { "refused" });
@@ -526,6 +567,36 @@ fn main() {
                             println!("f{f} WROTE {a:x} by {:x?}", w.path(site));
                         }
                     }
+                }
+            }
+        }
+        if let Some(h) = &travel_h {
+            let mut c = h.lock().expect("travel");
+            for n in c.notes.drain(..) {
+                print!("f{f} {n}");
+            }
+            if c.answer.is_none() {
+                if let Some(r) = &c.open {
+                    for (i, p) in r.places.iter().enumerate() {
+                        println!("f{f} TRAVEL PLACE {i}: {:03x} name {} \"{}\"{}", p.area, p.name_no, p.name, if p.here { " (here)" } else { "" });
+                    }
+                    let a = match travel_answer.parse::<usize>() {
+                        Ok(i) => sor_machine::travel::Answer::Go(i),
+                        Err(_) => sor_machine::travel::Answer::Stay,
+                    };
+                    println!("f{f} TRAVEL ANSWER {a:?} (stay = {:?})", r.stay());
+                    if std::env::var_os("SOR_TRAVEL_NAMES").is_some() {
+                        if let Some(m) = boot.machine() {
+                            for l in 0u32..16 {
+                                for no in 0..16u32 {
+                                    if let Some(t) = sor_machine::debug::message(m, l, no) {
+                                        println!("TRAVEL NAME list {l} no {no}: {t}");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    c.answer = Some(a);
                 }
             }
         }
