@@ -34,12 +34,20 @@ pub(crate) enum Part {
     NativeUi,
     /// Native items queued (`draw_native`, without RhiFlush).
     DrawNative,
+    /// `draw_models`: per-draw prep (clone, view, textures, pack maps).
+    ModelsPrep,
+    /// `draw_models`: ray tracing collect (`rt_collect_models`).
+    ModelsRt,
+    /// `draw_models`: photo + ground notes (footprints skin feet).
+    ModelsNote,
+    /// `draw_models`: encode into the scene (`scene_encode`).
+    ModelsEncode,
 }
 
-pub(crate) const PARTS: usize = 12;
+pub(crate) const PARTS: usize = 16;
 const NAMES: [&str; PARTS] = [
     "rhi-flush", "efx", "draw", "tex-get", "upload", "target-tex", "flush", "ensure-target",
-    "clamp", "bind", "native-ui", "draw-native",
+    "clamp", "bind", "native-ui", "draw-native", "models-prep", "models-rt", "models-note", "models-encode",
 ];
 
 thread_local! {

@@ -609,6 +609,7 @@ impl Renderer {
         let frame = self.frame;
         let mut out = ModelSet { instance: set.instance, draws: Vec::with_capacity(set.draws.len()) };
         let wgpu_too = !rhi || !set.draws.iter().all(sor_native_rhi::supports_model);
+        let prep_prof = crate::prof::time(crate::prof::Part::ModelsPrep);
         for d in &set.draws {
             let mut d = d.clone();
             p.view(&mut d.camera);
@@ -628,12 +629,17 @@ impl Renderer {
             }
             out.draws.push(d);
         }
+        drop(prep_prof);
         if !out.draws.is_empty() {
             let parts: Vec<_> = out.draws.iter().map(|d| (d.part, d.camera.ws)).collect();
             if let Some((j, cut)) = self.taa_frame_parts(&parts) {
                 self.scene.backend_begin_frame(j, cut);
             }
-            self.rt_collect_models(p.key, p.zkey, &out);
+            {
+                let _prof = crate::prof::time(crate::prof::Part::ModelsRt);
+                self.rt_collect_models(p.key, p.zkey, &out);
+            }
+            let note_prof = crate::prof::time(crate::prof::Part::ModelsNote);
             {
                 let lit = out.draws.iter().find(|d| {
                     !matches!(d.program, sor_native::items::ModelProgram::Effect(_) | sor_native::items::ModelProgram::Unlit | sor_native::items::ModelProgram::LightMap | sor_native::items::ModelProgram::LightMapClipped)
@@ -642,6 +648,8 @@ impl Renderer {
                 self.photo_note(p.key, p.zkey, cam.as_ref(), lit.map(|d| &d.lights));
             }
             self.ground_note_models(&out);
+            drop(note_prof);
+            let _prof = crate::prof::time(crate::prof::Part::ModelsEncode);
             self.scene_encode(enc, &p, Item::Models(out));
         }
     }
