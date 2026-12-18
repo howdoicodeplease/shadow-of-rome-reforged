@@ -125,6 +125,7 @@ pub const HOOKS: &[Hook] = &[
     h(Effects, 0x1ed2e0, "classEFC_PCKT_SYS::move", Packet),
     h(Effects, 0x1f9240, "classEFFECT::entry00_normal .. entry17 (0x1ed3a0-0x1f9240)", Packet),
     h(Effects, 0x384880, "classSCR_BLOOD::draw", Item),
+    h(Effects, 0x384f10, "classSCR_BLOOD::entry (a decal made after draw)", Item),
     h(Effects, 0x3841c0, "classSCR_BLOOD::make_chank_tag", Packet),
     h(Effects, 0x384310, "classSCR_BLOOD::make_parts_tag", Packet),
     // Water (VU1 0x40c4d0, 7 types).

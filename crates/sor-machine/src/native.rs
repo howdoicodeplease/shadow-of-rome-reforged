@@ -156,6 +156,7 @@ const POST_BUILDERS: &[(u32, PostBuilder)] =
     (0x1526f0, model::draw_entry), (0x223e30, stage::entry), (0x2e4960, post::apply_effect), (hud::DRAW, hud::entry),
     (0x3ba060, fx::particles),
     (0x384880, fx::blood),
+    (fx::BLOOD_ENTRY, fx::blood_entry),
     (shadow::PLANNER_DRAW, shadow::planner),
     (shadow::PANEL_DRAW, shadow::panel),
     (shadow::SHADOWMAP_DRAW, shadow::shadowmap),

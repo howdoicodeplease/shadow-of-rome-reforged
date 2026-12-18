@@ -214,8 +214,37 @@ const FOG_SCALE: u32 = 0x4e4818;
 /// visible parts become one item, anchored at the decal header (`buf`), which
 /// sets the GS state they share (`TEST` 0x5320b, `ALPHA` 0x44, fogged
 /// textured strips, `ZBUF` with writes masked).
-pub(super) fn blood(g: &mut dyn Guest, int: &[u64], _seen: &Seen) -> Option<Built> {
+pub(super) fn blood(g: &mut dyn Guest, int: &[u64], seen: &Seen) -> Option<Built> {
+    blood_parts(g, int, seen, false)
+}
+
+thread_local! {
+    /// The decal parts' packets an item of this frame holds (frame, pkts).
+    static BLOOD_DONE: std::cell::RefCell<(u64, std::collections::HashSet<u32>)> = Default::default();
+}
+
+/// `classSCR_BLOOD::entry(this, pEntry, type)` at 0x384f10, after it ran:
+/// a decal made after `draw` (a splash, `efc2301_splash`) is linked into
+/// the packet `draw` already built, so the GS would draw it this frame.
+/// The parts no item of this frame holds become one more item.
+/// `SOR_NATIVE_BLOOD_ENTRY=0` leaves them on the GS path.
+pub(super) const BLOOD_ENTRY: u32 = 0x384f10;
+
+pub(super) fn blood_entry(g: &mut dyn Guest, int: &[u64], seen: &Seen) -> Option<Built> {
+    if std::env::var_os("SOR_NATIVE_BLOOD_ENTRY").is_some_and(|v| v == "0") {
+        return None;
+    }
+    blood_parts(g, int, seen, true)
+}
+
+fn blood_parts(g: &mut dyn Guest, int: &[u64], seen: &Seen, entry: bool) -> Option<Built> {
     let this = *int.first()? as u32;
+    let drawn = BLOOD_DONE.with(|d| d.borrow().0 == seen.frame);
+    // Before `draw` this frame: `draw` takes the new decal itself.
+    if entry && !drawn {
+        return None;
+    }
+    let mut done = BLOOD_DONE.with(|d| if drawn { d.borrow().1.clone() } else { Default::default() });
     if g.read_u32(this + 0x38) == 0 {
         return None;
     }
@@ -249,9 +278,14 @@ pub(super) fn blood(g: &mut dyn Guest, int: &[u64], _seen: &Seen) -> Option<Buil
         }
         let flag = g.read_u16(part + 0x16);
         let pkt = part + 0x30 + wb * 0x70;
+        if entry && done.contains(&pkt) {
+            part = g.read_u32(part);
+            continue;
+        }
         if flag & 1 != 0 {
             hidden += 1;
         } else if let Some((d, mut c)) = blood_part(g, pkt, wb, camera, fogged, alpha.0, flag & 2 != 0) {
+            done.insert(pkt);
             claims.push(pkt..pkt + 0x70);
             claims.append(&mut c);
             draws.push(FxDraw::Strip(d));
@@ -263,13 +297,18 @@ pub(super) fn blood(g: &mut dyn Guest, int: &[u64], _seen: &Seen) -> Option<Buil
     if trace {
         eprintln!("fx blood {this:#x}: {} native parts, {gs_parts} on GS, {hidden} hidden", draws.len());
     }
+    BLOOD_DONE.with(|d| *d.borrow_mut() = (seen.frame, done));
     if draws.is_empty() {
         return None;
     }
-    claims.push(buf..buf + 0xf0);
+    // The header is `draw`'s.
+    if !entry {
+        claims.push(buf..buf + 0xf0);
+    }
     claims.sort_by_key(|r| r.start);
+    let instance = if entry { this | 0x4000_0000 } else { this };
     Some(Built {
-        item: Item::Fx(FxSet { instance: this, draws, target: TargetKey { fbp: 0, fbw: 8, psm: 0, zbuf: None } }),
+        item: Item::Fx(FxSet { instance, draws, target: TargetKey { fbp: 0, fbw: 8, psm: 0, zbuf: None } }),
         claims,
         meshes: Vec::new(),
     })
