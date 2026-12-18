@@ -97,6 +97,8 @@ pub struct PtSettings {
     pub sharc: bool,
     /// Blue-noise sampling (`ptblue`; also needs [`blue_noise_on`]).
     pub blue_noise: bool,
+    /// Reflection path reuse (`ptspecreuse`; also needs [`spec_reuse_on`]).
+    pub spec_reuse: bool,
 }
 
 impl Default for PtSettings {
@@ -119,6 +121,7 @@ impl Default for PtSettings {
             denoise: true,
             sharc: true,
             blue_noise: true,
+            spec_reuse: true,
             history: 32.0,
             firefly_clamp: 16.0,
             max_distance: 20_000.0,
@@ -167,6 +170,7 @@ impl PtSettings {
                 "ptdenoise" => self.denoise = v != 0.0,
                 "ptsharc" => self.sharc = v != 0.0,
                 "ptblue" => self.blue_noise = v != 0.0,
+                "ptspecreuse" => self.spec_reuse = v != 0.0,
                 "pthist" => self.history = v.max(1.0),
                 "ptclamp" => self.firefly_clamp = v.max(0.01),
                 "ptbias" => self.bias = v.max(0.0),
@@ -303,6 +307,27 @@ const FLAG_FEEDBACK: u32 = 2;
 const FLAG_DENOISE: u32 = 4;
 const FLAG_SHARC: u32 = 8;
 const FLAG_BLUE: u32 = 16;
+const FLAG_SPEC_REUSE: u32 = 32;
+
+/// F1 > Display > "Reflection path reuse" (path tracing): glossy
+/// reflections reuse last frame's reflected paths (ReSTIR, reconnection
+/// shift; `pt_spec.wgsl`), for cleaner reflections from the same rays.
+/// Off: each frame's reflection rays alone. `SOR_PT_SPEC_REUSE` overrides.
+static SPEC_REUSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn set_spec_reuse(on: bool) {
+    SPEC_REUSE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn spec_reuse_on() -> bool {
+    static ENV: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    ENV.get_or_init(|| match std::env::var("SOR_PT_SPEC_REUSE").as_deref() {
+        Ok("0") | Ok("off") => Some(false),
+        Ok("1") | Ok("on") => Some(true),
+        _ => None,
+    })
+    .unwrap_or_else(|| SPEC_REUSE.load(std::sync::atomic::Ordering::Relaxed))
+}
 
 /// F1 > Display > "Blue-noise sampling" (path tracing): the first, most
 /// visible random choices per pixel (bounce and specular directions, light
@@ -412,6 +437,10 @@ struct Targets {
     gi_a: [Image; 2],
     gi_b: [Image; 2],
     gi_c: [Image; 2],
+    /// Reflection reservoirs (as the GI ones).
+    sp_a: [Image; 2],
+    sp_b: [Image; 2],
+    sp_c: [Image; 2],
     sig_d: Image,
     sig_s: Image,
     diff_illum: Image,
@@ -440,6 +469,9 @@ impl Targets {
             gi_a: [t("pt gi reservoirs a", Rgba32Float), t("pt gi reservoirs a", Rgba32Float)],
             gi_b: [t("pt gi reservoirs b", Rgba32Float), t("pt gi reservoirs b", Rgba32Float)],
             gi_c: [t("pt gi reservoirs c", Rgba32Float), t("pt gi reservoirs c", Rgba32Float)],
+            sp_a: [t("pt spec reservoirs a", Rgba32Float), t("pt spec reservoirs a", Rgba32Float)],
+            sp_b: [t("pt spec reservoirs b", Rgba32Float), t("pt spec reservoirs b", Rgba32Float)],
+            sp_c: [t("pt spec reservoirs c", Rgba32Float), t("pt spec reservoirs c", Rgba32Float)],
             sig_d: t("pt direct diffuse", Rgba16Float),
             sig_s: t("pt direct specular", Rgba16Float),
             diff_illum: t("pt diffuse illumination", Rgba16Float),
@@ -469,7 +501,7 @@ impl Targets {
             self.color,
             self.final_color,
         ];
-        for p in [&self.geo, &self.di, &self.gi_a, &self.gi_b, &self.gi_c, &self.hist_diff, &self.hist_spec, &self.mom, &self.filt_diff, &self.filt_spec] {
+        for p in [&self.geo, &self.di, &self.gi_a, &self.gi_b, &self.gi_c, &self.sp_a, &self.sp_b, &self.sp_c, &self.hist_diff, &self.hist_spec, &self.mom, &self.filt_diff, &self.filt_spec] {
             v.extend_from_slice(p);
         }
         v
@@ -670,7 +702,7 @@ impl PtView {
         gpu.write_buffer(self.frame_buf, 0, bytemuck::bytes_of(&frame));
         let mut flags = 0;
         let sharc = s.sharc && sharc_on();
-        for (on, bit) in [(s.restir, FLAG_RESTIR), (s.multi_bounce, FLAG_FEEDBACK), (s.denoise, FLAG_DENOISE), (sharc, FLAG_SHARC), (s.blue_noise && blue_noise_on(), FLAG_BLUE)] {
+        for (on, bit) in [(s.restir, FLAG_RESTIR), (s.multi_bounce, FLAG_FEEDBACK), (s.denoise, FLAG_DENOISE), (sharc, FLAG_SHARC), (s.blue_noise && blue_noise_on(), FLAG_BLUE), (s.restir && s.spec_reuse && spec_reuse_on(), FLAG_SPEC_REUSE)] {
             if on {
                 flags |= bit;
             }
@@ -763,7 +795,21 @@ impl PtView {
 
         gpu.timer("pt_spec");
         let mut b = binds;
-        b.extend([t(13, input.albedo), t(14, tg.sig_s), t(15, tg.gi_irr), t(16, tg.diff_illum), w(17, tg.spec_illum), w(18, tg.color)]);
+        b.extend([
+            t(13, input.albedo),
+            t(14, tg.sig_s),
+            t(15, tg.gi_irr),
+            t(16, tg.diff_illum),
+            w(17, tg.spec_illum),
+            w(18, tg.color),
+            t(19, input.motion),
+            t(20, tg.sp_a[prev]),
+            t(21, tg.sp_b[prev]),
+            t(22, tg.sp_c[prev]),
+            w(23, tg.sp_a[cur]),
+            w(24, tg.sp_b[cur]),
+            w(25, tg.sp_c[cur]),
+        ]);
         gpu.dispatch(self.spec, &b, groups);
         gpu.end_timer();
 

@@ -785,3 +785,47 @@ fn radiance_cache_adds_further_bounces() {
     assert!(on >= off * 0.97, "cache darkened the scene: {off} -> {on}");
     assert!(on <= off * 2.0, "cache blew up: {off} -> {on}");
 }
+
+/// Reflection path reuse: same reflections on average, finite, and steadier
+/// from frame to frame on glossy pixels.
+#[test]
+fn reflection_reuse_keeps_reflections() {
+    let Some(mut gpu) = gpu() else { return };
+    let a = arena();
+    let f = Frame::new(&mut gpu);
+    let mut shade = |reuse: bool| -> (f32, f32, u32) {
+        let mut rt = new_rt(&mut gpu, &a);
+        rt.set_path_tracing(true);
+        rt.pt_settings = PtSettings { spec_reuse: reuse, spec_max_roughness: 1.0, ..PtSettings::default() };
+        run(&mut gpu, &mut rt, &a, &f, 40);
+        let o = rt.pt_view_outputs().unwrap();
+        let nr = rgba16(&mut gpu, o.normal_roughness);
+        let s1 = rgba16(&mut gpu, o.specular_illumination);
+        run(&mut gpu, &mut rt, &a, &f, 1);
+        let o = rt.pt_view_outputs().unwrap();
+        let s2 = rgba16(&mut gpu, o.specular_illumination);
+        let (mut sum, mut diff, mut n) = (0.0f32, 0.0f32, 0u32);
+        for i in 0..s1.len() {
+            let r = nr[i][3];
+            if !(0.1..=1.0).contains(&r) || nr[i][0..3].iter().all(|&x| x == 0.0) {
+                continue;
+            }
+            for c in 0..3 {
+                assert!(s1[i][c].is_finite() && s2[i][c].is_finite(), "pixel {i}: {:?} {:?}", s1[i], s2[i]);
+            }
+            let l1 = s1[i][0] + s1[i][1] + s1[i][2];
+            let l2 = s2[i][0] + s2[i][1] + s2[i][2];
+            sum += l1 + l2;
+            diff += (l1 - l2).abs();
+            n += 1;
+        }
+        (sum / (2 * n.max(1)) as f32, diff / n.max(1) as f32, n)
+    };
+    let (m_off, d_off, n) = shade(false);
+    let (m_on, d_on, _) = shade(true);
+    eprintln!("reflection reuse: {n} glossy pixels; mean off {m_off:.4} on {m_on:.4}; frame-to-frame change off {d_off:.4} on {d_on:.4}");
+    assert!(n > 100, "the arena has glossy pixels");
+    assert!(m_on > 0.0 && m_off > 0.0);
+    assert!(m_on > m_off * 0.75 && m_on < m_off * 1.3, "reuse changed the mean: {m_off} -> {m_on}");
+    assert!(d_on < d_off, "reuse is steadier: {d_off} -> {d_on}");
+}
