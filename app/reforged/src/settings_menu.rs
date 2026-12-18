@@ -234,6 +234,9 @@ enum Item {
     LockMarker,
     Coop,
     CoopTitle,
+    CoopKills,
+    CoopColours,
+    CoopTags,
     CrouchMode,
     MouseCamera,
     Key(usize),
@@ -424,7 +427,7 @@ fn items(tab: usize) -> Vec<Item> {
         }
         2 => {
             let mut v = vec![Header("Character"), Character, Header("Camera"), CamUd, CamLr, AutoCamera, Header("Lock-on and crouch"), LockMode, AutoLock, LockMarker, CrouchMode];
-            v.extend([Header("Local co-op"), Coop, CoopTitle]);
+            v.extend([Header("Local co-op"), Coop, CoopTitle, CoopKills, CoopColours, CoopTags]);
             v.extend(pad::ROWS.iter().map(|r| if r.kind == PadKind2::Header { Header(r.label) } else { PadRow(r.id) }));
             v.push(Header("Buttons"));
             v.extend((0..PS2_BUTTONS.len()).map(Pad));
@@ -1370,6 +1373,9 @@ impl SettingsMenu {
             Item::OptionsScreen => c.original_options = !c.original_options,
             Item::Coop => c.local_coop = !c.local_coop,
             Item::CoopTitle => c.coop_title = !c.coop_title,
+            Item::CoopKills => c.coop_kills = !c.coop_kills,
+            Item::CoopColours => c.coop_colours = !c.coop_colours,
+            Item::CoopTags => c.coop_tags = !c.coop_tags,
             Item::MouseCamera => c.native_camera = !c.native_camera,
             Item::Confirm => c.circle_back = !c.circle_back,
             Item::Skip => c.skip_cutscenes = !c.skip_cutscenes,
@@ -2926,6 +2932,9 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::OptionsScreen => "Game's Options screen".into(),
         Item::Coop => "Second player".into(),
         Item::CoopTitle => "Co-op on the title menu".into(),
+        Item::CoopKills => "Co-op kills after each level".into(),
+        Item::CoopColours => "Co-op armour colours".into(),
+        Item::CoopTags => "Co-op name tags".into(),
         Item::MouseCamera => "Mouse camera".into(),
         Item::Key(a) => crate::input::action_label(crate::input::live_character(), a).into(),
         Item::ResetKeys if crate::input::live_character() > 0 => "Same as Agrippa".into(),
@@ -3167,6 +3176,9 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         Item::OptionsScreen => if c.original_options { "Original" } else { "These settings" }.into(),
         Item::Coop => if c.local_coop { "Press Start to join" } else { "Off" }.into(),
         Item::CoopTitle => if c.coop_title { "On" } else { "Off" }.into(),
+        Item::CoopKills => if c.coop_kills { "On" } else { "Off" }.into(),
+        Item::CoopColours => if c.coop_colours { "On" } else { "Original" }.into(),
+        Item::CoopTags => if c.coop_tags { "On" } else { "Off" }.into(),
         Item::OrbitCamera => if !c.orbit_camera {
             "Original"
         } else if c.first_person {
@@ -3329,6 +3341,9 @@ fn help(item: Item, ctx: &Ctx) -> String {
             crate::input::COMBOS[ctx.controls.character()]
         ),
         Item::OptionsScreen => "Options in the title and pause menus: open these settings (their Game page) or the original Options screen.".into(),
+        Item::CoopKills => "In a co-op run, a card at the end of every level shows each player's kills (and the run's total).".into(),
+        Item::CoopColours => "Each co-op player's armour in the colour they pick on the co-op seat screen (Up / Down there). Original keeps everyone in the game's own colours.".into(),
+        Item::CoopTags => "P1..P4 floating over each co-op player, in their colour, so you can tell who is who.".into(),
         Item::CoopTitle => "Adds a Co-op line under the title's own menu: Story Together, Survive Together (endless arena waves) and Fight Each Other. Off shows the original title.".into(),
         Item::Coop => "A second controller joins as player 2 when you press its Start (Options), right in the fight. Made for arena fights; story levels are experimental. Off plays exactly as the original.".into(),
         Item::OrbitCamera => "Orbit lets the mouse swing the camera freely around your fighter. First person puts the camera at your fighter's eyes with the body, arms, weapon and shield still there (works in VR too). Original keeps the game's own follow camera.".into(),

@@ -337,6 +337,15 @@ fn main() {
         h.lock().expect("mode").test_reach = std::env::var_os("SOR_PVP_REACH").is_some();
         Some(h)
     });
+    // SOR_COOP_STATS=1 (2 = also log every hit): kills per player.
+    let coop_stats = std::env::var("SOR_COOP_STATS").ok().and_then(|v| {
+        let h = sor_machine::coop_stats::install(boot.machine()?);
+        let mut s = h.lock().expect("stats");
+        s.enabled = true;
+        s.probe = v == "2";
+        drop(s);
+        Some(h)
+    });
     // --coop N: N players (the extra ones made by the co-op hook).
     let coop = coop_players.map(|n| {
         let m = boot.machine().expect("machine");
@@ -690,6 +699,11 @@ fn main() {
                         println!("f{f} PL hp{} rno{:08x} pad{:08x} guard{} atk{aa:016x} dmg{da:016x} wep{}/{} parried {} windows {}", rd(m, w + 0x382, 2) as i16, (rd(m, w + 0x14, 4) as u32).swap_bytes(), rd(m, w + 0x7ec, 4), rd(m, w + 0x4c9, 1) as i8, wl(0x51c), wl(0x520), h.parried(), h.windows());
                     }
                 }
+            }
+        }
+        if let Some(h) = &coop_stats {
+            for l in h.lock().expect("stats").log.drain(..) {
+                println!("f{f} {l}");
             }
         }
         if let Some(h) = &coop_mode {

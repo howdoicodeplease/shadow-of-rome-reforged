@@ -529,6 +529,12 @@ impl UiPass {
         self.rect = [x, y, canvas.w, canvas.h];
     }
 
+    /// Moves the uploaded canvas to window pixel (x, y) (no new upload).
+    pub fn place(&mut self, x: u32, y: u32) {
+        self.rect[0] = x;
+        self.rect[1] = y;
+    }
+
     /// Draws the last uploaded canvas over `dst` (`size` pixels), with the
     /// window dimmed by `dim` (0..1) around it.
     pub fn draw(

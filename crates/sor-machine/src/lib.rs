@@ -34,6 +34,8 @@ pub mod minimap;
 pub mod fxforce;
 pub mod difficulty;
 pub mod enemies;
+pub mod coop_stats;
+pub mod coop_look;
 pub mod coop;
 pub mod coop_title;
 pub mod coop_modes;

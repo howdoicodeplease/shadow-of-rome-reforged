@@ -118,6 +118,10 @@ struct Gpu {
     /// The lock-on marker, and where and how big it was last drawn.
     marker_ui: crate::ui::UiPass,
     marker_at: Option<(u32, u32, u32)>,
+    /// Co-op name tags: one layer each, and what each last showed (text,
+    /// colour bits, size).
+    tag_ui: Vec<crate::ui::UiPass>,
+    tag_key: Vec<Option<(String, [u32; 4], u32, u32)>>,
     /// Local co-op: player 2's life bar, and what it last showed where.
     coop_ui: crate::ui::UiPass,
     coop_at: Option<(u32, u32, u32, u32, crate::coop_hud::P2Bar)>,
@@ -324,6 +328,8 @@ struct Game {
     stick_s: (f32, f32),
     /// Where the lock-on marker goes on the picture (0..1), if shown.
     marker: Option<(f32, f32)>,
+    /// Co-op name tags this frame.
+    tags: Vec<crate::coop_tags::Tag>,
     /// Player 2's life bar (local co-op), when player 2 is in the game.
     p2_bar: Option<crate::coop_hud::P2Bar>,
     /// The mini map's view (F1 > Game > Mini map), when shown.
@@ -552,6 +558,7 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         flick_rest: 0,
         stick_s: (0.0, 0.0),
         marker: None,
+        tags: Vec::new(),
         p2_bar: None,
         minimap: None,
         look_locked: false,
@@ -671,6 +678,7 @@ impl Game {
         let browser_ui = crate::ui::UiPass::new(&device, config.format);
         let marker_ui = crate::ui::UiPass::new(&device, config.format);
         let coop_ui = crate::ui::UiPass::new(&device, config.format);
+        let tag_ui: Vec<crate::ui::UiPass> = (0..4).map(|_| crate::ui::UiPass::new(&device, config.format)).collect();
         let minimap_ui = crate::ui::UiPass::new(&device, config.format);
         let coop_menu_ui = crate::ui::UiPass::new(&device, config.format);
         let title_back_ui = crate::ui::UiPass::new(&device, config.format);
@@ -779,6 +787,8 @@ impl Game {
             browser_ui,
             marker_ui,
             marker_at: None,
+            tag_ui,
+            tag_key: vec![None; 4],
             coop_ui,
             minimap_ui,
             minimap_key: None,
@@ -1101,6 +1111,11 @@ impl Game {
             // Co-op from the title: its screen takes the input while open.
             if let Some(cm) = &mut self.coop_menu {
                 cm.set_enabled(self.controls.coop_title);
+                cm.extras = crate::coop_menu::Extras {
+                    kills: self.controls.coop_kills,
+                    colours: self.controls.coop_colours,
+                    tags: self.controls.coop_tags,
+                };
                 // Every device, for the assign screen.
                 let devs: Vec<crate::coop_menu::DevIn> = if cm.open {
                     let mut v = vec![crate::coop_menu::DevIn {
@@ -1459,6 +1474,13 @@ impl Game {
             // down when they fall).
             let revives = self.coop_menu.as_ref().map_or(true, |c| c.mode() != sor_machine::coop_modes::Mode::Versus);
             self.p2_bar = if self.coop.is_some() && !self.menus.active(tick) { crate::coop_hud::read(m, revives) } else { None };
+            // Co-op name tags over the players.
+            let want = self.coop_menu.as_ref().map(|c| c.tags()).unwrap_or_default();
+            self.tags = if !want.is_empty() && !self.menus.active(tick) && !self.settings.open && !sor_render::access::hud_hidden() {
+                crate::coop_tags::read(m, &want)
+            } else {
+                Vec::new()
+            };
             // The mini map: guards and what they see, while playing.
             self.minimap = if self.display.minimap != crate::minimap::Mode::Off
                 && !self.menus.active(tick)
@@ -2350,6 +2372,29 @@ impl Game {
                 gpu.marker_at = Some(at);
             }
         });
+        // Co-op name tags, mapped like the marker; each tag's canvas is
+        // painted again only when its text, colour or size changes.
+        let mut tags_shown = [false; 4];
+        for t in &self.tags {
+            let (w, h) = (gpu.config.width, gpu.config.height);
+            let st = &gpu.settings;
+            let r = st.picture_rect(w, h);
+            let fov = st.fov.max(0.1);
+            let kx = if st.widescreen { (4.0 / 3.0) / st.picture_aspect() } else { 1.0 } / fov;
+            let ky = 1.0 / fov;
+            let x = r[0] + r[2] * (0.5 + (t.at.0 - 0.5) * kx);
+            let y = r[1] + r[3] * (0.5 + (t.at.1 - 0.5) * ky);
+            let (tw, th) = crate::coop_tags::size(r[3]);
+            let k = t.player.min(3);
+            let key = (t.text.clone(), t.colour.map(f32::to_bits), tw, th);
+            if gpu.tag_key[k].as_ref() != Some(&key) {
+                let canvas = crate::coop_tags::paint(&gpu.coop_fonts, tw, th, &t.text, t.colour);
+                gpu.tag_ui[k].upload(&gpu.rt.device, &gpu.rt.queue, &canvas, 0, 0);
+                gpu.tag_key[k] = Some(key);
+            }
+            gpu.tag_ui[k].place((x - tw as f32 / 2.0).max(0.0) as u32, (y - th as f32).max(0.0) as u32);
+            tags_shown[k] = true;
+        }
         // Player 2's life bar (local co-op), top right of the picture.
         let p2_shown = self.p2_bar.map(|bar| {
             let (w, h) = (gpu.config.width, gpu.config.height);
@@ -2468,6 +2513,12 @@ impl Game {
             if p2_shown.is_some() {
                 let size = (gpu.config.width, gpu.config.height);
                 gpu.coop_ui.draw(&gpu.rt.queue, &mut enc, &view, size, 0.0);
+            }
+            for (k, shown) in tags_shown.iter().enumerate() {
+                if *shown {
+                    let size = (gpu.config.width, gpu.config.height);
+                    gpu.tag_ui[k].draw(&gpu.rt.queue, &mut enc, &view, size, 0.0);
+                }
             }
             if minimap_shown.is_some() {
                 let size = (gpu.config.width, gpu.config.height);

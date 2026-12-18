@@ -264,6 +264,13 @@ pub struct Controls {
     /// Co-op on the title: a "Co-op" line under the game's menu, opening
     /// the co-op modes (`false` = the original title).
     pub coop_title: bool,
+    /// Co-op: each player's kills on a card after every level.
+    pub coop_kills: bool,
+    /// Co-op: each player's armour in the colour picked on the assign
+    /// screen (`false` = everyone in the original colours).
+    pub coop_colours: bool,
+    /// Co-op: P1..P4 tags floating over the players.
+    pub coop_tags: bool,
     /// The switch-target input: held last tick, and pressed this tick.
     switch_prev: bool,
     switch_edge: bool,
@@ -320,6 +327,9 @@ impl Controls {
             lockon_marker: true,
             local_coop: false,
             coop_title: true,
+            coop_kills: true,
+            coop_colours: true,
+            coop_tags: true,
             switch_prev: false,
             switch_edge: false,
             travel_prev: false,
@@ -401,6 +411,9 @@ impl Controls {
                 "lockon_marker" => c.lockon_marker = !matches!(v, "0" | "false" | "no" | "off"),
                 "local_coop" => c.local_coop = matches!(v, "1" | "true" | "yes" | "on"),
                 "coop_title" => c.coop_title = matches!(v, "1" | "true" | "yes" | "on"),
+                "coop_kills" => c.coop_kills = !matches!(v, "0" | "false" | "no" | "off"),
+                "coop_colours" => c.coop_colours = !matches!(v, "0" | "false" | "no" | "off"),
+                "coop_tags" => c.coop_tags = !matches!(v, "0" | "false" | "no" | "off"),
                 "options_menu" => c.original_options = v.eq_ignore_ascii_case("original"),
                 "skip_cutscenes" => c.skip_cutscenes = !matches!(v, "0" | "false" | "no" | "off"),
                 "menu_circle_goes_back" => {
@@ -664,6 +677,11 @@ impl Controls {
              local_coop = {}\n\
              # Co-op modes from the title menu (a \"Co-op\" line under New Game...).\n\
              coop_title = {}\n\
+             # Co-op: kills per player after every level, armour colours, P1..P4\n\
+             # name tags over the players.\n\
+             coop_kills = {}\n\
+             coop_colours = {}\n\
+             coop_tags = {}\n\
              # The game's Options screen: pc (opens these settings in its place)\n\
              # or original (the original screen).\n\
              options_menu = {}\n\n",
@@ -683,6 +701,9 @@ impl Controls {
             self.lockon_marker,
             self.local_coop,
             self.coop_title,
+            self.coop_kills,
+            self.coop_colours,
+            self.coop_tags,
             if self.original_options { "original" } else { "pc" },
         );
         // Agrippa's bindings first, then the other characters' own ones.

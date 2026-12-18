@@ -247,6 +247,20 @@ fn main() {
         drop(st);
         h
     });
+    // SOR_COOP_TINT=RRGGBB[,RRGGBB..] (players 1..4), SOR_COOP_TINT_PARTS=HEX
+    // (part mask): armour colours.
+    let _look = std::env::var("SOR_COOP_TINT").ok().map(|v| {
+        let h = sor_machine::coop_look::install(boot.machine().expect("machine"));
+        let mut s = sor_machine::coop_look::lock(&h);
+        for (k, c) in v.split(',').take(4).enumerate() {
+            if let Ok(x) = u32::from_str_radix(c, 16) {
+                s.colour[k] = Some([(x >> 16 & 255) as f32 / 255.0, (x >> 8 & 255) as f32 / 255.0, (x & 255) as f32 / 255.0]);
+            }
+        }
+        s.parts = std::env::var("SOR_COOP_TINT_PARTS").ok().and_then(|m| u64::from_str_radix(&m, 16).ok()).unwrap_or(u64::MAX);
+        drop(s);
+        h
+    });
     // SOR_DEBUG_START=AREA (hex): the next new game starts there.
     let start_area = std::env::var("SOR_DEBUG_START").ok().and_then(|v| u16::from_str_radix(&v, 16).ok());
     if !warps.is_empty() || start_area.is_some() {
