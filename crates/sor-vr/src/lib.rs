@@ -47,6 +47,60 @@ pub struct XrSetup {
     pub device_extensions: Vec<&'static CStr>,
     /// Vulkan versions the runtime takes (major.minor packed as OpenXR's).
     pub vulkan_min: (u16, u16),
+    /// The runtime gives the eyes' gaze (XR_EXT_eye_gaze_interaction).
+    pub eye_gaze: bool,
+}
+
+/// The headset tracks the eyes (`XrSystemEyeGazeInteractionPropertiesEXT`).
+fn supports_eye_gaze(instance: &xr::Instance, system: xr::SystemId) -> bool {
+    // SAFETY: plain property query with the eye-gaze struct chained, both
+    // zero-initialised with their types set; the instance is live.
+    unsafe {
+        let mut eye = xr::sys::SystemEyeGazeInteractionPropertiesEXT {
+            ty: xr::sys::SystemEyeGazeInteractionPropertiesEXT::TYPE,
+            ..std::mem::zeroed()
+        };
+        let mut p = xr::sys::SystemProperties { ty: xr::sys::SystemProperties::TYPE, ..std::mem::zeroed() };
+        p.next = &mut eye as *mut _ as *mut _;
+        let r = (instance.fp().get_system_properties)(instance.as_raw(), system, &mut p);
+        r == xr::sys::Result::SUCCESS && eye.supports_eye_gaze_interaction.into()
+    }
+}
+
+/// A VR runtime is running now (SteamVR, Oculus, Virtual Desktop, WMR
+/// portal, Monado, ALVR): its name. Looked up by process, so nothing is
+/// started (making an OpenXR instance would launch SteamVR).
+pub fn runtime_running() -> Option<&'static str> {
+    const NAMES: [(&str, &str); 7] = [
+        ("vrserver", "SteamVR"),
+        ("vrcompositor", "SteamVR"),
+        ("ovrserver_x64", "Oculus"),
+        ("virtualdesktop.streamer", "Virtual Desktop"),
+        ("mixedrealityportal", "Windows Mixed Reality"),
+        ("monado-service", "Monado"),
+        ("alvr_dashboard", "ALVR"),
+    ];
+    let found = |list: &str| {
+        let l = list.to_ascii_lowercase();
+        NAMES.iter().find(|(p, _)| l.contains(p)).map(|(_, n)| *n)
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let out = std::process::Command::new("tasklist").args(["/fo", "csv", "/nh"]).creation_flags(CREATE_NO_WINDOW).output().ok()?;
+        found(&String::from_utf8_lossy(&out.stdout))
+    }
+    #[cfg(not(windows))]
+    {
+        let mut all = String::new();
+        for d in std::fs::read_dir("/proc").ok()?.flatten() {
+            if let Ok(c) = std::fs::read_to_string(d.path().join("comm")) {
+                all.push_str(&c);
+            }
+        }
+        found(&all)
+    }
 }
 
 fn load_entry() -> Result<xr::Entry, String> {
@@ -97,6 +151,9 @@ impl XrSetup {
         }
         let mut exts = xr::ExtensionSet::default();
         exts.khr_vulkan_enable = true;
+        // Eye tracking (where the headset has it and the runtime offers
+        // it): the gaze for foveated rendering.
+        exts.ext_eye_gaze_interaction = available.ext_eye_gaze_interaction;
         let instance = entry
             .create_instance(
                 &xr::ApplicationInfo {
@@ -116,6 +173,7 @@ impl XrSetup {
             .system(xr::FormFactor::HEAD_MOUNTED_DISPLAY)
             .map_err(|e| format!("no headset found ({e}): is it on and is SteamVR running?"))?;
         let sp = instance.system_properties(system).map_err(err("system properties"))?;
+        let eye_gaze = available.ext_eye_gaze_interaction && supports_eye_gaze(&instance, system);
         // Must be asked before a session is made.
         let req = instance.graphics_requirements::<xr::Vulkan>(system).map_err(err("Vulkan requirements"))?;
         let ie = instance.vulkan_legacy_instance_extensions(system).map_err(err("Vulkan instance extensions"))?;
@@ -129,6 +187,7 @@ impl XrSetup {
             instance_extensions: leak_names(&ie),
             device_extensions: leak_names(&de),
             vulkan_min: (req.min_api_version_supported.major(), req.min_api_version_supported.minor()),
+            eye_gaze,
         })
     }
 
@@ -251,7 +310,7 @@ impl Session {
     /// Starts a session on `ctx` (opened with `setup`'s extensions and
     /// GPU, on its one queue).
     pub fn new(setup: XrSetup, ctx: Arc<rhi_vk::Context>) -> Result<Session, String> {
-        let XrSetup { instance, system, .. } = setup;
+        let XrSetup { instance, system, eye_gaze, .. } = setup;
         // SAFETY: the handles are the live instance, GPU and device of
         // `ctx`, made with the runtime's extensions on the GPU it named;
         // `ctx` outlives the session (held here, dropped after it).
@@ -305,7 +364,7 @@ impl Session {
             .first()
             .copied()
             .unwrap_or(xr::EnvironmentBlendMode::OPAQUE);
-        let actions = match hands::Actions::new(&instance, &session) {
+        let actions = match hands::Actions::new(&instance, &session, eye_gaze) {
             Ok(a) => Some(a),
             Err(e) => {
                 log::warn!("sor-vr: no motion controllers: {e}");

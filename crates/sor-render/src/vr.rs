@@ -57,6 +57,21 @@ pub struct VrView {
     pub units_per_metre: f32,
     /// Keep the game camera's pitch and roll (off: level, the head turns).
     pub follow_pitch: bool,
+    /// Foveated rendering: the eyes drawn twice, the whole field at a lower
+    /// resolution and a sharp inset where you look. `None`: once, whole.
+    pub fovea: Option<VrFovea>,
+}
+
+/// Where the sharp inset of foveated rendering goes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VrFovea {
+    /// Its centre, as tangents from the head's forward (x right, y up):
+    /// the eye gaze, or 0, 0 (fixed foveation).
+    pub centre: [f32; 2],
+    /// Its size as a share of the eye's field, per axis.
+    pub size: f32,
+    /// The whole field's resolution as a share of the eye image's.
+    pub outer: f32,
 }
 
 /// Where a VR frame goes: the eyes' images and the HUD panel's, all in
@@ -106,6 +121,9 @@ pub(crate) struct VrState {
     /// Frames drawn in stereo / on the screen panel.
     pub stereo: u64,
     pub screen: u64,
+    /// The 3D resolution share VR wants (`Settings::render_ratio`; set
+    /// from the eye images' size and foveation).
+    pub(crate) ratio: Option<f32>,
 }
 
 impl Renderer {
@@ -114,7 +132,13 @@ impl Renderer {
         self.vr.on = on;
         if !on {
             self.vr.last_flat = None;
+            self.vr.ratio = None;
         }
+    }
+
+    /// The 3D resolution share VR asks for, while it is on.
+    pub(crate) fn vr_ratio(&self) -> Option<f32> {
+        self.vr.ratio.filter(|_| self.vr.on)
     }
 
     /// Notes a presented picture: outside an eye, the newest flat one.
@@ -183,23 +207,14 @@ impl Renderer {
         clear(&mut enc, &targets.panel);
         self.queue.submit([enc.finish()]);
         self.vr.hud_written = false;
+        self.vr_want_ratio(view, targets.eyes[0].height());
         for (i, eye) in view.eyes.iter().enumerate() {
-            self.vr.eye = Some((*eye, view.units_per_metre, view.follow_pitch));
-            self.vr.region = region;
-            self.vr.moves = None;
-            self.vr.hide_hud = true;
-            self.vr.hud_to = (i == 0).then(|| targets.panel.clone());
-            let pic = self.replay(alpha);
-            let mut enc = self.device.create_command_encoder(&Default::default());
             let t = &targets.eyes[i];
+            let mut enc = self.device.create_command_encoder(&Default::default());
             enc.vk_layout(t, L::COLOR_ATTACHMENT_OPTIMAL, L::GENERAL);
-            match pic {
-                Some(p) => {
-                    let vp = self.vr.last_vp.unwrap_or([0.0, 0.0, p.width() as f32, p.height() as f32]);
-                    self.vr_blit(&mut enc, &p, vp, t);
-                }
-                None => clear(&mut enc, t),
-            }
+            self.queue.submit([enc.finish()]);
+            self.vr_draw_eye(eye, view, region, alpha, t, (i == 0).then(|| targets.panel.clone()));
+            let mut enc = self.device.create_command_encoder(&Default::default());
             enc.vk_layout(t, L::GENERAL, L::COLOR_ATTACHMENT_OPTIMAL);
             self.queue.submit([enc.finish()]);
         }
@@ -213,6 +228,79 @@ impl Renderer {
         self.vr.hud_to = None;
         self.vr.stereo += 1;
         VrShown::Stereo { hud }
+    }
+
+    /// The 3D resolution share for the eyes: one picture pixel per eye
+    /// pixel down the shown rectangle, times the foveation's outer share.
+    fn vr_want_ratio(&mut self, view: &VrView, eye_h: u32) {
+        let Some((ow, oh)) = self.settings.output else { return };
+        let rect = self.settings.picture_rect(ow, oh);
+        let k = view.fovea.map_or(1.0, |f| f.outer);
+        self.vr.ratio = Some((eye_h as f32 * k / rect[3].max(1.0)).clamp(0.2, 1.0));
+    }
+
+    /// Draws one eye into `t` (GENERAL layout): the whole field, then with
+    /// foveation the sharp inset over it, feathered at its edges.
+    fn vr_draw_eye(&mut self, eye: &VrEye, view: &VrView, region: [f32; 4], alpha: f32, t: &gpu::Texture, hud_to: Option<gpu::Texture>) {
+        let pass = |r: &mut Renderer, e: VrEye, hud_to: Option<gpu::Texture>| {
+            r.vr.eye = Some((e, view.units_per_metre, view.follow_pitch));
+            r.vr.region = region;
+            r.vr.moves = None;
+            r.vr.hide_hud = true;
+            r.vr.hud_to = hud_to;
+            let pic = r.replay(alpha);
+            r.vr.hud_to = None;
+            pic.map(|p| {
+                let vp = r.vr.last_vp.unwrap_or([0.0, 0.0, p.width() as f32, p.height() as f32]);
+                (p, vp)
+            })
+        };
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        match pass(self, *eye, hud_to) {
+            Some((p, vp)) => self.vr_blit(&mut enc, &p, vp, t),
+            None => clear(&mut enc, t),
+        }
+        self.queue.submit([enc.finish()]);
+        let Some(f) = view.fovea else { return };
+        let (inset, rect) = fovea_inset(eye, &f, t.width() as f32, t.height() as f32);
+        if let Some((p, vp)) = pass(self, inset, None) {
+            let mut enc = self.device.create_command_encoder(&Default::default());
+            self.vr_inset(&mut enc, &p, vp, t, rect);
+            self.queue.submit([enc.finish()]);
+        }
+    }
+
+    /// The composited eye images for tests (`vr_frame` without OpenXR):
+    /// `size` per eye.
+    pub fn vr_frame_for_test(&mut self, view: &VrView, alpha: f32, size: (u32, u32)) -> Option<[gpu::Texture; 2]> {
+        if self.vr.pipes.is_none() {
+            self.vr.pipes = Some(Pipes::new(&self.device));
+        }
+        if !self.pc_can_replay() {
+            return None;
+        }
+        let region = self.vr_region()?;
+        let make = |d: &gpu::Device| {
+            d.create_texture(&gpu::TextureDescriptor {
+                label: Some("vr test eye"),
+                size: gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: gpu::TextureDimension::D2,
+                format: gpu::TextureFormat::Rgba8Unorm,
+                usage: gpu::TextureUsages::RENDER_ATTACHMENT | gpu::TextureUsages::TEXTURE_BINDING | gpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            })
+        };
+        let out = [make(&self.device), make(&self.device)];
+        for (i, eye) in view.eyes.iter().enumerate() {
+            self.vr_draw_eye(eye, view, region, alpha, &out[i], None);
+        }
+        self.vr.eye = None;
+        self.vr.moves = None;
+        self.vr.hide_hud = false;
+        Some(out)
     }
 
     /// The same as `vr_frame` for tests: both eyes drawn into textures of
@@ -323,6 +411,15 @@ impl Renderer {
         }
     }
 
+    /// Draws `vp` of `src` into `rect` (pixels) of `dst` over what is
+    /// there, fading out towards its edges.
+    fn vr_inset(&mut self, enc: &mut gpu::CommandEncoder, src: &gpu::Texture, vp: [f32; 4], dst: &gpu::Texture, rect: [f32; 4]) {
+        let Some(p) = self.vr.pipes.as_mut() else { return };
+        let (w, h) = (src.width() as f32, src.height() as f32);
+        let u = [vp[0] / w, vp[1] / h, vp[2] / w, vp[3] / h, if dst.format().is_srgb() { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0];
+        p.draw_in(&self.device, &self.queue, enc, Shader::Inset, &[src.create_view(&Default::default())], &u, dst, Some(rect));
+    }
+
     /// Copies `vp` of `src` (a presented picture) over the whole of `dst`.
     fn vr_blit(&mut self, enc: &mut gpu::CommandEncoder, src: &gpu::Texture, vp: [f32; 4], dst: &gpu::Texture) {
         let Some(p) = self.vr.pipes.as_mut() else { return };
@@ -347,6 +444,20 @@ pub(crate) fn hud_pass(
     let Some(p) = pipes.as_mut() else { return };
     let u = [rect[0], rect[1], rect[2], rect[3], if dst.format().is_srgb() { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0];
     p.draw(device, queue, enc, Shader::Hud, &[layers[0].clone(), layers[1].clone(), layers[2].clone()], &u, dst);
+}
+
+/// The inset eye of foveated rendering (its field the `size` share of the
+/// eye's, centred on the gaze and kept inside the field) and where it lands
+/// in a `w` x `h` eye image (x, y, w, h in pixels).
+fn fovea_inset(eye: &VrEye, f: &VrFovea, w: f32, h: f32) -> (VrEye, [f32; 4]) {
+    let [l, r, u, d] = eye.fov.map(f32::tan);
+    let s = f.size.clamp(0.1, 1.0);
+    let (hw, hh) = ((r - l) * s / 2.0, (u - d) * s / 2.0);
+    let cx = f.centre[0].clamp(l + hw, r - hw);
+    let cy = f.centre[1].clamp(d + hh, u - hh);
+    let fov = [(cx - hw).atan(), (cx + hw).atan(), (cy + hh).atan(), (cy - hh).atan()];
+    let rect = [(cx - hw - l) / (r - l) * w, (u - (cy + hh)) / (u - d) * h, 2.0 * hw / (r - l) * w, 2.0 * hh / (u - d) * h];
+    (VrEye { fov, ..*eye }, rect)
 }
 
 fn clear(enc: &mut gpu::CommandEncoder, t: &gpu::Texture) {
@@ -535,6 +646,8 @@ pub fn game_fov(ws: &Mat4, region: [f32; 4]) -> Option<[f32; 4]> {
 pub(crate) enum Shader {
     Blit,
     Hud,
+    /// The foveation inset: as Blit, alpha fading out at its edges.
+    Inset,
 }
 
 const WGSL: &str = r#"
@@ -569,14 +682,25 @@ fn lin(c: vec3<f32>) -> vec3<f32> {
     return select(pow((x + 0.055) / 1.055, vec3<f32>(2.4)), x / 12.92, x <= vec3<f32>(0.04045));
 }
 
-@fragment
-fn fs(i: VOut) -> @location(0) vec4<f32> {
-    let c = textureSampleLevel(t0, s0, u.r.xy + i.uv * u.r.zw, 0.0);
+fn sample(uv: vec2<f32>) -> vec3<f32> {
+    let c = textureSampleLevel(t0, s0, u.r.xy + uv * u.r.zw, 0.0);
     var rgb = c.rgb;
     if (u.m.x > 0.5) {
         rgb = lin(rgb);
     }
-    return vec4<f32>(rgb, 1.0);
+    return rgb;
+}
+
+@fragment
+fn fs(i: VOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(sample(i.uv), 1.0);
+}
+
+@fragment
+fn fs_inset(i: VOut) -> @location(0) vec4<f32> {
+    let c = vec4<f32>(sample(i.uv), 1.0);
+    let e = min(min(i.uv.x, 1.0 - i.uv.x), min(i.uv.y, 1.0 - i.uv.y));
+    return vec4<f32>(c.rgb, smoothstep(0.0, 0.15, e));
 }
 "#;
 
@@ -657,8 +781,12 @@ impl Pipes {
 
     fn pipeline(&mut self, device: &gpu::Device, shader: Shader, format: gpu::TextureFormat) -> &gpu::RenderPipeline {
         let module = match shader {
-            Shader::Blit => &self.blit,
+            Shader::Blit | Shader::Inset => &self.blit,
             Shader::Hud => &self.hud,
+        };
+        let (fs, blend) = match shader {
+            Shader::Inset => ("fs_inset", Some(gpu::BlendState::ALPHA_BLENDING)),
+            _ => ("fs", None),
         };
         self.made.entry((shader, format)).or_insert_with(|| {
             device.create_render_pipeline(&gpu::RenderPipelineDescriptor {
@@ -670,9 +798,9 @@ impl Pipes {
                 multisample: gpu::MultisampleState::default(),
                 fragment: Some(gpu::FragmentState {
                     module,
-                    entry_point: Some("fs"),
+                    entry_point: Some(fs),
                     compilation_options: Default::default(),
-                    targets: &[Some(gpu::ColorTargetState { format, blend: None, write_mask: gpu::ColorWrites::ALL })],
+                    targets: &[Some(gpu::ColorTargetState { format, blend, write_mask: gpu::ColorWrites::ALL })],
                 }),
                 multiview_mask: None,
                 cache: None,
@@ -691,6 +819,22 @@ impl Pipes {
         u: &[f32; 8],
         dst: &gpu::Texture,
     ) {
+        self.draw_in(device, queue, enc, shader, views, u, dst, None)
+    }
+
+    /// As `draw`; with `rect` (pixels) only there, over what `dst` holds.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_in(
+        &mut self,
+        device: &gpu::Device,
+        queue: &gpu::Queue,
+        enc: &mut gpu::CommandEncoder,
+        shader: Shader,
+        views: &[gpu::TextureView],
+        u: &[f32; 8],
+        dst: &gpu::Texture,
+        rect: Option<[f32; 4]>,
+    ) {
         let ubuf = device.create_buffer(&gpu::BufferDescriptor {
             label: Some("vr uniforms"),
             size: 32,
@@ -705,7 +849,7 @@ impl Pipes {
         for (i, v) in views.iter().enumerate() {
             entries.push(gpu::BindGroupEntry { binding: 1 + i as u32, resource: gpu::BindingResource::TextureView(v) });
         }
-        if shader == Shader::Blit {
+        if matches!(shader, Shader::Blit | Shader::Inset) {
             entries.push(gpu::BindGroupEntry { binding: 2, resource: gpu::BindingResource::Sampler(&sampler) });
         }
         let bind = device.create_bind_group(&gpu::BindGroupDescriptor { label: Some("vr"), layout: &layout, entries: &entries });
@@ -716,13 +860,25 @@ impl Pipes {
                 view: &view,
                 depth_slice: None,
                 resolve_target: None,
-                ops: gpu::Operations { load: gpu::LoadOp::Clear(gpu::Color::TRANSPARENT), store: gpu::StoreOp::Store },
+                ops: gpu::Operations {
+                    load: if rect.is_some() { gpu::LoadOp::Load } else { gpu::LoadOp::Clear(gpu::Color::TRANSPARENT) },
+                    store: gpu::StoreOp::Store,
+                },
             })],
             depth_stencil_attachment: None,
             timestamp_writes: None,
             occlusion_query_set: None,
             multiview_mask: None,
         });
+        if let Some(r) = rect {
+            let (w, h) = (dst.width() as f32, dst.height() as f32);
+            let x0 = r[0].clamp(0.0, w);
+            let y0 = r[1].clamp(0.0, h);
+            pass.set_viewport(r[0], r[1], r[2].max(1.0), r[3].max(1.0), 0.0, 1.0);
+            let x1 = (r[0] + r[2]).clamp(0.0, w);
+            let y1 = (r[1] + r[3]).clamp(0.0, h);
+            pass.set_scissor_rect(x0 as u32, y0 as u32, (x1 - x0).max(1.0) as u32, (y1 - y0).max(1.0) as u32);
+        }
         pass.set_pipeline(pipe);
         pass.set_bind_group(0, &bind, &[]);
         pass.draw(0..3, 0..1);
@@ -813,5 +969,18 @@ mod tests {
         // With follow_pitch the game's own view.
         let wf = eye_screen(&ws, region, &eye, 100.0, true).unwrap();
         assert!(close(apply(&wf, [0.0, 100.0, 400.0]), apply(&ws, [0.0, 100.0, 400.0]), 1e-4));
+    }
+
+    #[test]
+    fn fovea_inset_sits_on_the_gaze_inside_the_field() {
+        let a = 45f32.to_radians();
+        let eye = VrEye { fov: [-a, a, a, -a], ..Default::default() };
+        // Centred: the middle 40% of a 1000 px image.
+        let (_, r) = fovea_inset(&eye, &VrFovea { centre: [0.0, 0.0], size: 0.4, outer: 0.5 }, 1000.0, 1000.0);
+        assert!((r[0] - 300.0).abs() < 0.01 && (r[1] - 300.0).abs() < 0.01 && (r[2] - 400.0).abs() < 0.01);
+        // Gaze far right and up: pushed back inside, at the right/top edge.
+        let (e, r) = fovea_inset(&eye, &VrFovea { centre: [5.0, 5.0], size: 0.4, outer: 0.5 }, 1000.0, 1000.0);
+        assert!((r[0] + r[2] - 1000.0).abs() < 0.01 && r[1].abs() < 0.01);
+        assert!((e.fov[1] - a).abs() < 1e-5 && (e.fov[2] - a).abs() < 1e-5);
     }
 }

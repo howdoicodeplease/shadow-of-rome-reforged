@@ -177,6 +177,8 @@ struct Game {
     vr_pulse: [u8; 16],
     /// VR snap turns not yet given to the orbit camera (radians).
     vr_snap: f32,
+    /// VR on Auto while flat: notices SteamVR starting.
+    vr_watch: Option<crate::vr::VrWatch>,
     gpu: Option<Gpu>,
     controls: Controls,
     menus: MenuMouse,
@@ -448,6 +450,7 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         vr: None,
         vr_pulse: [0; 16],
         vr_snap: 0.0,
+        vr_watch: None,
         gpu: None,
         prompts_sent: None,
         controls,
@@ -670,7 +673,7 @@ impl Game {
         let rt = RenderThread::new(renderer);
         if let (Some(x), Some(remote)) = (xr, rt.remote()) {
             let m = &self.display.modern;
-            match crate::vr::VrRunner::start(x, rt.device.clone(), remote, m.vr_units_per_metre(), m.vr_pitch, m.vr_gestures, m.vr_snap_degrees()) {
+            match crate::vr::VrRunner::start(x, rt.device.clone(), remote, m) {
                 Ok(v) => {
                     self.vr = Some(v);
                     self.say("VR on: put the headset on (Home recentres the view)");
@@ -680,6 +683,10 @@ impl Game {
                     self.say(format!("VR could not start: {e}"));
                 }
             }
+        }
+        // Auto: flat now, but say so if SteamVR is started later.
+        if self.vr.is_none() && self.display.modern.vr == 2 && std::env::var_os("SOR_HEADLESS").is_none() {
+            self.vr_watch = Some(crate::vr::VrWatch::start());
         }
         let (picture_tx, pictures) = channel();
         let (replay_tx, replays) = channel();
@@ -907,6 +914,10 @@ impl Game {
         let mut open_game_page = false;
         let mut want_thumb = false;
         let mut thumb_for = None;
+        if let Some(rt) = self.vr_watch.as_ref().and_then(|w| w.take()) {
+            self.vr_watch = None;
+            self.say(format!("{rt} is running: restart the game to play in VR"));
+        }
         if let Some(m) = self.boot.machine() {
             // The game's own menus read the controller in the PS2 layout
             // (Cross / A confirms wherever a preset put the main attack).
@@ -1776,7 +1787,7 @@ impl Game {
     /// Carries out what a settings change needs beyond the ini files.
     fn apply_settings(&mut self, fx: Effects) {
         if let Some(v) = &self.vr {
-            v.set_view(self.display.modern.vr_units_per_metre(), self.display.modern.vr_pitch, self.display.modern.vr_gestures, self.display.modern.vr_snap_degrees());
+            v.set_view(&self.display.modern);
         }
         if fx.window {
             self.display.saved_mode = None;

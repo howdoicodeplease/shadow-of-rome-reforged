@@ -69,7 +69,7 @@ mod replay;
 mod pc_frame;
 mod embers;
 mod vr;
-pub use vr::{VrEye, VrShown, VrTargets, VrView};
+pub use vr::{VrEye, VrFovea, VrShown, VrTargets, VrView};
 mod gpu_prof;
 pub use gpu_prof::{gpu_frame_ms, gpu_profile_text};
 pub mod post;

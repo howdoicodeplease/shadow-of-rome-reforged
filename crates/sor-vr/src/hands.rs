@@ -33,6 +33,9 @@ pub struct Hands {
     pub right: Hand,
     /// Head position and orientation in the play space.
     pub head: Option<([f32; 3], [f32; 4])>,
+    /// Where the eyes look, as tangents from the head's forward (x right,
+    /// y up); `None` without eye tracking.
+    pub gaze: Option<[f32; 2]>,
 }
 
 pub(crate) struct Actions {
@@ -48,6 +51,8 @@ pub(crate) struct Actions {
     menu: xr::Action<bool>,
     haptic: xr::Action<xr::Haptic>,
     spaces: [xr::Space; 2],
+    /// Eye gaze (XR_EXT_eye_gaze_interaction), when the headset has it.
+    gaze: Option<(xr::Action<xr::Posef>, xr::Space)>,
 }
 
 fn e(what: &'static str) -> impl Fn(xr::sys::Result) -> String {
@@ -55,7 +60,7 @@ fn e(what: &'static str) -> impl Fn(xr::sys::Result) -> String {
 }
 
 impl Actions {
-    pub(crate) fn new(instance: &xr::Instance, session: &xr::Session<xr::Vulkan>) -> Result<Actions, String> {
+    pub(crate) fn new(instance: &xr::Instance, session: &xr::Session<xr::Vulkan>, eye_gaze: bool) -> Result<Actions, String> {
         let set = instance.create_action_set("gameplay", "Gameplay", 0).map_err(e("action set"))?;
         let path = |p: &str| instance.string_to_path(p).map_err(e("path"));
         let paths = [path("/user/hand/left")?, path("/user/hand/right")?];
@@ -158,12 +163,40 @@ impl Actions {
             "/interaction_profiles/khr/simple_controller",
             &[("pose", "input/grip/pose"), ("trigger", "input/select/click"), ("menu", "input/menu/click"), ("haptic", "output/haptic")],
         );
+        let gaze_action = if eye_gaze {
+            let a = set.create_action::<xr::Posef>("eye_gaze", "Eye gaze", &[]).map_err(e("action"))?;
+            let ok = instance
+                .string_to_path("/user/eyes_ext/input/gaze_ext/pose")
+                .and_then(|p| {
+                    let prof = instance.string_to_path("/interaction_profiles/ext/eye_gaze_interaction")?;
+                    instance.suggest_interaction_profile_bindings(prof, &[xr::Binding::new(&a, p)])
+                });
+            match ok {
+                Ok(()) => Some(a),
+                Err(r) => {
+                    log::warn!("sor-vr: eye gaze bindings: {r}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         session.attach_action_sets(&[&set]).map_err(e("attach actions"))?;
+        let gaze = match gaze_action {
+            Some(a) => match a.create_space(session, xr::Path::NULL, xr::Posef::IDENTITY) {
+                Ok(sp) => Some((a, sp)),
+                Err(r) => {
+                    log::warn!("sor-vr: eye gaze space: {r}");
+                    None
+                }
+            },
+            None => None,
+        };
         let spaces = [
             pose.create_space(session, paths[0], xr::Posef::IDENTITY).map_err(e("hand space"))?,
             pose.create_space(session, paths[1], xr::Posef::IDENTITY).map_err(e("hand space"))?,
         ];
-        Ok(Actions { set, paths, pose, stick, trigger, grip, primary, secondary, stick_click, menu, haptic, spaces })
+        Ok(Actions { set, paths, pose, stick, trigger, grip, primary, secondary, stick_click, menu, haptic, spaces, gaze })
     }
 
     pub(crate) fn read(
@@ -203,6 +236,21 @@ impl Actions {
                 if vel.velocity_flags.contains(xr::SpaceVelocityFlags::LINEAR_VALID) {
                     let v = vel.linear_velocity;
                     hand.velocity = Some([v.x, v.y, v.z]);
+                }
+            }
+        }
+        if let Some((a, sp)) = &self.gaze {
+            if a.is_active(session, xr::Path::NULL).unwrap_or(false) {
+                if let Ok(loc) = sp.locate(head, t) {
+                    if loc.location_flags.contains(xr::SpaceLocationFlags::ORIENTATION_VALID) {
+                        // The gaze ray is the pose's -z, here in head space.
+                        let q = loc.pose.orientation;
+                        let (x, y, z, w) = (q.x, q.y, q.z, q.w);
+                        let d = [-(2.0 * (x * z + w * y)), -(2.0 * (y * z - w * x)), -(1.0 - 2.0 * (x * x + y * y))];
+                        if d[2] < -0.2 {
+                            out.gaze = Some([d[0] / -d[2], d[1] / -d[2]]);
+                        }
+                    }
                 }
             }
         }

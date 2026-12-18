@@ -732,7 +732,7 @@ fn vr_shot(r: &mut sor_render::Renderer, spec: &str, f: u64, out: &Path) -> Resu
     // 6th field "follow": keep the game camera's pitch (VrView::follow_pitch).
     let follow = parts.get(5).is_some_and(|x| *x == "follow");
     // First pass with the game's field of view, to learn it.
-    let probe = VrView { eyes: [VrEye::default(); 2], units_per_metre: upm, follow_pitch: false };
+    let probe = VrView { eyes: [VrEye::default(); 2], units_per_metre: upm, follow_pitch: false, fovea: None };
     let _ = r.vr_eyes_for_test(&probe, 1.0);
     let game = r.vr_game_fov();
     eprintln!("vr f{f}: game field of view {:?} (deg: {:?})", game, game.map(|g| g.map(|a| a.to_degrees())));
@@ -755,7 +755,31 @@ fn vr_shot(r: &mut sor_render::Renderer, spec: &str, f: u64, out: &Path) -> Resu
         position: [right[0] * s * ipd / 2.0, 0.0, right[2] * s * ipd / 2.0],
         fov: fov(left),
     };
-    let view = VrView { eyes: [eye(-1.0, true), eye(1.0, false)], units_per_metre: upm, follow_pitch: follow };
+    let view = VrView { eyes: [eye(-1.0, true), eye(1.0, false)], units_per_metre: upm, follow_pitch: follow, fovea: None };
+    // SOR_VR_FOVEA=x,y[,size,outer]: also the composited eyes with
+    // foveated rendering (inset centre as tangents), and without, at
+    // SOR_VR_EYE_SIZE (default 1024x1024): fNNNNN-vr-fov-L/R.png, -vr-full-L.png.
+    if let Ok(fv) = std::env::var("SOR_VR_FOVEA") {
+        let p: Vec<f32> = fv.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+        let g = |i: usize, d: f32| p.get(i).copied().unwrap_or(d);
+        let fovea = sor_render::VrFovea { centre: [g(0, 0.0), g(1, 0.0)], size: g(2, 0.4), outer: g(3, 0.55) };
+        let size = std::env::var("SOR_VR_EYE_SIZE")
+            .ok()
+            .and_then(|v| v.split_once('x').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))))
+            .unwrap_or((1024u32, 1024u32));
+        for (fo, tag) in [(Some(fovea), "fov"), (None, "full")] {
+            let v = VrView { fovea: fo, ..view };
+            match r.vr_frame_for_test(&v, 1.0, size) {
+                Some([a, b]) => {
+                    for (t, n) in [(a, "L"), (b, "R")] {
+                        let (w, h, px) = r.read_rgba(&t);
+                        write_png(&out.join(format!("f{f:05}-vr-{tag}-{n}.png")), w, h, &px)?;
+                    }
+                }
+                None => eprintln!("vr f{f}: no composited eyes"),
+            }
+        }
+    }
     match r.vr_eyes_for_test(&view, 1.0) {
         Some([a, b]) => {
             for (t, n) in [(a, "L"), (b, "R")] {

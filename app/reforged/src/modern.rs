@@ -64,6 +64,7 @@ pub enum Id {
     VrPitch,
     VrGestures,
     VrTurn,
+    VrFovea,
     VrRecenter,
 }
 
@@ -98,7 +99,11 @@ const POPUPS: &[&str] = &["Off", "On"];
 pub const CROSSHAIRS: &[&str] = &["Off", "Dot", "Cross", "Circle"];
 pub const CROSSHAIR_COLOURS: &[&str] = &["White", "Green", "Red", "Yellow", "Cyan"];
 pub const CROSSHAIR_SIZES: &[&str] = &["Small", "Medium", "Large"];
-pub const VR_MODES: &[&str] = &["Off", "On (SteamVR / OpenXR)"];
+pub const VR_MODES: &[&str] = &["Off", "On (SteamVR / OpenXR)", "Auto (when SteamVR is running)"];
+const VR_MODE_KEYS: [&str; 3] = ["off", "on", "auto"];
+/// Foveated rendering in VR.
+pub const VR_FOVEAS: &[&str] = &["Off", "Eye-tracked", "Fixed (centre)"];
+const VR_FOVEA_KEYS: [&str; 3] = ["off", "eye", "fixed"];
 /// World scale: game units per metre of head movement for each choice.
 pub const VR_SCALES: &[&str] = &["Life size", "You are bigger", "You are smaller"];
 /// VR turning on the right stick, and the snap step in degrees (0 smooth).
@@ -152,9 +157,10 @@ pub const ROWS: &[Row] = &[
     Row { id: Id::BenchRun, label: "Run the benchmark", help: "Plays 30 seconds from your quick save (F5) with no input, the same every time, and reports the average frame rate and the 1% lows, to compare settings. The game goes back to where it was afterwards.", kind: Kind::Action("Run") },
     Row { id: Id::BenchLast, label: "Last result", help: "The latest benchmark result (all results are in benchmarks.txt beside the game).", kind: Kind::Choice(&[]) },
     Row { id: Id::HVr, label: "VR headset", help: "", kind: Kind::Header },
-    Row { id: Id::Vr, label: "VR (restart the game)", help: "Plays in a VR headset through SteamVR (or any OpenXR runtime): the game in 3D with your head moving the camera, the HUD on a panel in front of you, and menus and movies on a big screen. Start SteamVR and turn the headset on first; the window keeps showing the game. Needs the PC 3D renderer (F1 > Display > 3D renderer: PC); scenes it cannot draw again yet show on the big screen. Off is the original game. Takes effect when the game starts again.", kind: Kind::Choice(VR_MODES) },
+    Row { id: Id::Vr, label: "VR (restart the game)", help: "Auto (default) starts VR by itself when SteamVR (or another VR runtime) is already running with a headset when the game starts, and plays flat otherwise (it never starts SteamVR for you). On always tries VR. Plays in a VR headset through SteamVR (or any OpenXR runtime): the game in 3D with your head moving the camera, the HUD on a panel in front of you, and menus and movies on a big screen. Start SteamVR and turn the headset on first; the window keeps showing the game. Needs the PC 3D renderer (F1 > Display > 3D renderer: PC); scenes it cannot draw again yet show on the big screen. Off is the original game. Takes effect when the game starts again.", kind: Kind::Choice(VR_MODES) },
     Row { id: Id::VrScale, label: "VR world scale", help: "How big the world feels: life size, or as if you were bigger or smaller (how far the view moves when you move your head).", kind: Kind::Choice(VR_SCALES) },
     Row { id: Id::VrPitch, label: "VR follows the camera's tilt", help: "Off (comfortable): the view stays level and only your head tilts it. On: the game camera's own up and down tilt is kept as well.", kind: Kind::Toggle },
+    Row { id: Id::VrFovea, label: "VR foveated rendering", help: "Draws the whole view at a lower resolution and a sharp inset where you look, so the GPU does less work. Eye-tracked follows your eyes when the headset tracks them (Steam Frame) and stays in the middle otherwise; Fixed always keeps the sharp part in the middle. Off draws everything at full resolution.", kind: Kind::Choice(VR_FOVEAS) },
     Row { id: Id::VrTurn, label: "VR turning", help: "How the right stick turns you in VR: smoothly, or in quick 30 or 45 degree steps (more comfortable if smooth turning makes you queasy). Needs the Orbit or First person camera.", kind: Kind::Choice(VR_TURNS) },
     Row { id: Id::VrGestures, label: "VR motion gestures", help: "On: raise your left hand in front of you to guard (shield up), swing your right hand to attack, swing either hand while guarding to parry (Parry row sets the timing; Off = no parry). Off: buttons only. Buttons: right trigger attack, right grip pick up, A sub-weapon, B throw, left grip guard, left trigger lock-on, left stick move, right stick turn.", kind: Kind::Toggle },
     Row { id: Id::VrRecenter, label: "Recentre the view (Home)", help: "Makes the way you face now the game camera's forward, at the height your head is now. The Home key does the same while you play.", kind: Kind::Action("Recentre") },
@@ -204,7 +210,10 @@ pub struct Modern {
     pub bench_last: String,
     /// VR headset (OpenXR) at start, world scale (index into
     /// [`VR_SCALES`]; `vr_units` overrides it), keep the camera's tilt.
-    pub vr: bool,
+    /// [`VR_MODES`]: 0 off, 1 on, 2 auto.
+    pub vr: u8,
+    /// [`VR_FOVEAS`] index.
+    pub vr_fovea: u8,
     pub vr_scale: u8,
     pub vr_units: Option<f32>,
     pub vr_pitch: bool,
@@ -238,7 +247,8 @@ impl Default for Modern {
             chapter: 0,
             chapters: Vec::new(),
             bench_last: String::new(),
-            vr: false,
+            vr: 2,
+            vr_fovea: 1,
             vr_scale: 0,
             vr_units: None,
             vr_pitch: false,
@@ -318,7 +328,14 @@ impl Modern {
                 }
                 "print_screen" => m.screenshot_key = on(v),
                 "achievement_popups" => m.popups = on(v),
-                "vr" => m.vr = on(v),
+                "vr" => {
+                    m.vr = match v.to_ascii_lowercase().as_str() {
+                        "auto" => 2,
+                        x if on(x) => 1,
+                        _ => 0,
+                    }
+                }
+                "vr_foveated" => m.vr_fovea = VR_FOVEA_KEYS.iter().position(|x| x.eq_ignore_ascii_case(v)).unwrap_or(1) as u8,
                 "vr_world_scale" => m.vr_scale = ["life", "bigger", "smaller"].iter().position(|x| x.eq_ignore_ascii_case(v)).unwrap_or(0) as u8,
                 "vr_units_per_metre" => m.vr_units = v.parse::<f32>().ok().filter(|u| u.is_finite() && *u > 0.0),
                 "vr_follow_tilt" => m.vr_pitch = on(v),
@@ -355,7 +372,7 @@ impl Modern {
              # Print Screen saves a PNG in screenshots\\\n\
              print_screen = {}\n\
              achievement_popups = {}\n\
-             # VR headset through SteamVR / OpenXR (on takes effect at the next start)\n\
+             # VR headset through SteamVR / OpenXR: off, on, auto (when SteamVR runs; next start)\n\
              vr = {}\n\
              # VR world scale: life, bigger (you), smaller (you); vr_units_per_metre = N overrides\n\
              vr_world_scale = {}\n\
@@ -366,6 +383,8 @@ impl Modern {
              vr_gestures = {}\n\
              # VR turning on the right stick: smooth, snap30, snap45\n\
              vr_turn = {}\n\
+             # VR foveated rendering: off, eye (eye-tracked, centre without eye tracking), fixed\n\
+             vr_foveated = {}\n\
              # parry: off (original), generous, normal, strict\n\
              parry = {}\n",
             self.shake,
@@ -381,12 +400,13 @@ impl Modern {
             LOOKS[self.photo_look.min(4) as usize].to_ascii_lowercase(),
             oo(self.screenshot_key),
             oo(self.popups),
-            oo(self.vr),
+            VR_MODE_KEYS[self.vr.min(2) as usize],
             ["life", "bigger", "smaller"][self.vr_scale.min(2) as usize],
             self.vr_units.map_or(String::new(), |u| format!("vr_units_per_metre = {u}\n")),
             oo(self.vr_pitch),
             oo(self.vr_gestures),
             VR_TURN_KEYS[self.vr_turn.min(2) as usize],
+            VR_FOVEA_KEYS[self.vr_fovea.min(2) as usize],
             PARRY[self.parry.min(3) as usize].to_ascii_lowercase(),
         )
     }
@@ -425,7 +445,8 @@ impl Modern {
             Id::Popups => b(self.popups),
             Id::Parry => self.parry as f32,
             Id::Chapter => self.chapter as f32,
-            Id::Vr => b(self.vr),
+            Id::Vr => self.vr as f32,
+            Id::VrFovea => self.vr_fovea as f32,
             Id::VrScale => self.vr_scale as f32,
             Id::VrTurn => self.vr_turn as f32,
             Id::VrPitch => b(self.vr_pitch),
@@ -497,7 +518,8 @@ impl Modern {
             Id::Popups => self.popups = on,
             Id::Parry => self.parry = i.min(PARRY.len() - 1) as u8,
             Id::Chapter => self.chapter = i.min(self.chapters.len().saturating_sub(1)),
-            Id::Vr => self.vr = on,
+            Id::Vr => self.vr = i.min(2) as u8,
+            Id::VrFovea => self.vr_fovea = i.min(2) as u8,
             Id::VrTurn => self.vr_turn = i.min(VR_TURNS.len() - 1) as u8,
             Id::VrScale => {
                 self.vr_scale = i.min(VR_SCALES.len() - 1) as u8;
@@ -540,7 +562,7 @@ impl Modern {
             Id::FilterStrength => self.filter == 0,
             Id::CrosshairColour | Id::CrosshairSize => self.crosshair == 0,
             Id::Chapter | Id::ChapterGo => self.chapters.is_empty(),
-            Id::VrScale | Id::VrPitch | Id::VrGestures | Id::VrTurn | Id::VrRecenter => !self.vr,
+            Id::VrScale | Id::VrPitch | Id::VrGestures | Id::VrTurn | Id::VrFovea | Id::VrRecenter => self.vr == 0,
             _ => false,
         }
     }
@@ -605,11 +627,11 @@ mod tests {
             (35, 2, 2, 3, false)
         );
         assert!((n.filter_strength - 0.6).abs() < 1e-4 && (n.hud_scale - 0.8).abs() < 1e-4);
-        assert!(!n.vr && n.vr_scale == 0 && n.vr_units.is_none());
+        assert!(n.vr == 2 && n.vr_fovea == 1 && n.vr_scale == 0 && n.vr_units.is_none());
         let mut v = Modern::default();
-        (v.vr, v.vr_scale, v.vr_pitch, v.vr_units, v.vr_gestures, v.vr_turn) = (true, 2, true, Some(120.0), false, 2);
+        (v.vr, v.vr_scale, v.vr_pitch, v.vr_units, v.vr_gestures, v.vr_turn, v.vr_fovea) = (1, 2, true, Some(120.0), false, 2, 2);
         let w = Modern::parse(&v.to_ini());
-        assert!(w.vr && w.vr_pitch && w.vr_scale == 2 && w.vr_units == Some(120.0) && !w.vr_gestures && w.vr_turn == 2);
+        assert!(w.vr == 1 && w.vr_fovea == 2 && w.vr_pitch && w.vr_scale == 2 && w.vr_units == Some(120.0) && !w.vr_gestures && w.vr_turn == 2);
         assert_eq!(w.vr_units_per_metre(), 120.0);
     }
 

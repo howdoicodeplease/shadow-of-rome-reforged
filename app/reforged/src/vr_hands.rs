@@ -215,7 +215,7 @@ mod tests {
 
     fn hands() -> Hands {
         let hand = Hand { active: true, ..Default::default() };
-        Hands { left: hand, right: hand, head: Some(([0.0, 1.6, 0.0], [0.0, 0.0, 0.0, 1.0])) }
+        Hands { left: hand, right: hand, head: Some(([0.0, 1.6, 0.0], [0.0, 0.0, 0.0, 1.0])), gaze: None }
     }
 
     #[test]

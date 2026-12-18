@@ -20,17 +20,76 @@ use std::time::Duration;
 
 use sor_render::{VrEye, VrShown, VrTargets, VrView};
 
-/// Finds the headset when VR is on. `Err` says why VR is off this run.
-pub fn prepare(on: bool) -> Option<Result<sor_vr::XrSetup, String>> {
-    if !on && std::env::var("SOR_VR").map_or(true, |v| v != "1") {
-        return None;
+/// Finds the headset for VR mode `mode` (0 off, 1 on, 2 auto). `Err`
+/// says why VR is off this run. Auto only looks when a VR runtime is
+/// already running (asking OpenXR would start SteamVR), and plays flat
+/// without a word when there is no headset.
+pub fn prepare(mode: u8) -> Option<Result<sor_vr::XrSetup, String>> {
+    let forced = std::env::var("SOR_VR").is_ok_and(|v| v == "1");
+    let mode = if forced { 1 } else { mode };
+    match mode {
+        1 => {}
+        2 => match sor_vr::runtime_running() {
+            Some(rt) => println!("reforged: VR auto: {rt} is running, looking for a headset"),
+            None => {
+                println!("reforged: VR auto: no VR runtime running, playing flat");
+                return None;
+            }
+        },
+        _ => return None,
     }
     let r = sor_vr::XrSetup::new();
     match &r {
-        Ok(s) => println!("reforged: VR: {} on {:?}", s.system_name, s.runtime),
+        Ok(s) => println!("reforged: VR: {} on {:?} (eye tracking: {})", s.system_name, s.runtime, s.eye_gaze),
         Err(e) => println!("reforged: VR off this run: {e}"),
     }
+    if mode == 2 && r.is_err() {
+        return None;
+    }
     Some(r)
+}
+
+/// While playing flat with VR on Auto: looks every few seconds for a VR
+/// runtime starting, so the game can say a restart puts it in VR.
+pub struct VrWatch {
+    found: Arc<Mutex<Option<&'static str>>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl VrWatch {
+    pub fn start() -> VrWatch {
+        let found = Arc::new(Mutex::new(None));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (f, st) = (found.clone(), stop.clone());
+        let _ = std::thread::Builder::new().name("sor-vr-watch".into()).spawn(move || {
+            while !st.load(Ordering::Relaxed) {
+                for _ in 0..50 {
+                    std::thread::sleep(Duration::from_millis(100));
+                    if st.load(Ordering::Relaxed) {
+                        return;
+                    }
+                }
+                if let Some(rt) = sor_vr::runtime_running() {
+                    if let Ok(mut g) = f.lock() {
+                        *g = Some(rt);
+                    }
+                    return;
+                }
+            }
+        });
+        VrWatch { found, stop }
+    }
+
+    /// A VR runtime started (once).
+    pub fn take(&self) -> Option<&'static str> {
+        self.found.lock().ok()?.take()
+    }
+}
+
+impl Drop for VrWatch {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
 }
 
 /// Settings the VR thread reads every frame.
@@ -46,6 +105,8 @@ struct Live {
     gestures: AtomicBool,
     /// Snap-turn step in degrees (f32 bits; 0 smooth).
     snap_bits: AtomicU32,
+    /// Foveated rendering: 0 off, 1 eye-tracked, 2 fixed.
+    fovea: AtomicU32,
     /// The controllers, for the game's next tick.
     pad: Mutex<crate::vr_hands::VrPad>,
 }
@@ -63,20 +124,14 @@ impl VrRunner {
         setup: sor_vr::XrSetup,
         device: gpu::Device,
         remote: sor_render::thread::Remote,
-        units_per_metre: f32,
-        follow_pitch: bool,
-        gestures: bool,
-        snap_deg: f32,
+        settings: &crate::modern::Modern,
     ) -> Result<VrRunner, String> {
         let ctx = device.raw_vk().ok_or("VR needs the Vulkan device")?.clone();
         let name = setup.system_name.clone();
         let session = sor_vr::Session::new(setup, ctx)?;
         println!("reforged: VR session on {name}: eyes {:?}", session.eye_chains());
         let live = Arc::new(Live::default());
-        live.units_bits.store(units_per_metre.to_bits(), Ordering::Relaxed);
-        live.follow_pitch.store(follow_pitch, Ordering::Relaxed);
-        live.gestures.store(gestures, Ordering::Relaxed);
-        live.snap_bits.store(snap_deg.to_bits(), Ordering::Relaxed);
+        store(&live, settings);
         let status = Arc::new(Mutex::new("starting".to_string()));
         let (l, st) = (live.clone(), status.clone());
         let thread = std::thread::Builder::new()
@@ -95,11 +150,9 @@ impl VrRunner {
         self.live.recenter.store(true, Ordering::Relaxed);
     }
 
-    pub fn set_view(&self, units_per_metre: f32, follow_pitch: bool, gestures: bool, snap_deg: f32) {
-        self.live.snap_bits.store(snap_deg.to_bits(), Ordering::Relaxed);
-        self.live.units_bits.store(units_per_metre.to_bits(), Ordering::Relaxed);
-        self.live.follow_pitch.store(follow_pitch, Ordering::Relaxed);
-        self.live.gestures.store(gestures, Ordering::Relaxed);
+    /// The F1 VR rows, live.
+    pub fn set_view(&self, settings: &crate::modern::Modern) {
+        store(&self.live, settings);
     }
 
     /// The controllers since the last call: held buttons and sticks, and
@@ -126,6 +179,19 @@ impl Drop for VrRunner {
         }
     }
 }
+
+fn store(live: &Live, m: &crate::modern::Modern) {
+    live.units_bits.store(m.vr_units_per_metre().to_bits(), Ordering::Relaxed);
+    live.follow_pitch.store(m.vr_pitch, Ordering::Relaxed);
+    live.gestures.store(m.vr_gestures, Ordering::Relaxed);
+    live.snap_bits.store(m.vr_snap_degrees().to_bits(), Ordering::Relaxed);
+    live.fovea.store(m.vr_fovea as u32, Ordering::Relaxed);
+}
+
+/// The sharp inset: a third of the field each way (about a ninth of
+/// it), the whole field at 55% of the eye images' resolution.
+const FOVEA_SIZE: f32 = 0.38;
+const FOVEA_OUTER: f32 = 0.55;
 
 fn eye(e: &sor_vr::Eye) -> VrEye {
     VrEye { orientation: e.orientation, position: e.position, fov: e.fov }
@@ -208,6 +274,11 @@ fn run(mut s: sor_vr::Session, device: gpu::Device, remote: sor_render::thread::
                         eyes: [eye(&frame.eyes[0]), eye(&frame.eyes[1])],
                         units_per_metre: f32::from_bits(live.units_bits.load(Ordering::Relaxed)),
                         follow_pitch: live.follow_pitch.load(Ordering::Relaxed),
+                        fovea: match live.fovea.load(Ordering::Relaxed) {
+                            1 => Some(sor_render::VrFovea { centre: hands.gaze.unwrap_or([0.0, 0.0]), size: FOVEA_SIZE, outer: FOVEA_OUTER }),
+                            2 => Some(sor_render::VrFovea { centre: [0.0, 0.0], size: FOVEA_SIZE, outer: FOVEA_OUTER }),
+                            _ => None,
+                        },
                     };
                     // The images are drawn and submitted on the render
                     // thread, in order with the game's frames.

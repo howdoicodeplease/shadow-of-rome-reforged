@@ -436,7 +436,15 @@ impl Renderer {
     /// second without 3D).
     pub(crate) fn upscale_ratio_update(&mut self) {
         let three_d = self.taa.last_3d + 30 >= self.frame && self.taa.last_3d > 0;
-        let want = if self.taa.upscaling() && three_d { self.taa.quality.ratio() } else { 1.0 };
+        // VR: the eyes' own resolution (lower with foveated rendering).
+        let vr = self.vr_ratio().filter(|_| three_d);
+        let want = if let Some(r) = vr {
+            r
+        } else if self.taa.upscaling() && three_d {
+            self.taa.quality.ratio()
+        } else {
+            1.0
+        };
         if (want - self.settings.render_ratio).abs() > 1e-3 {
             self.settings.render_ratio = want;
             self.taa.reset = true;
