@@ -994,6 +994,7 @@ impl Game {
         let mut open_tab = None;
         let mut open_game_page = false;
         let mut want_thumb = false;
+        let mut release_capture = false;
         let mut thumb_for = None;
         if let Some(rt) = self.vr_watch.as_ref().and_then(|w| w.take()) {
             self.vr_watch = None;
@@ -1139,6 +1140,10 @@ impl Game {
             // Load Game's save list: while it is up the title waits and
             // gets no buttons.
             self.menus.browser_overlay = self.browser.active;
+            if self.browser.active && self.controls.captured {
+                // The list is used with a free pointer.
+                release_capture = true;
+            }
             // More than ten saves (F1 > Saves): the shelf's folder, or none.
             let shelf = if self.display.saves.more_saves { self.browser.root() } else { None };
             if m.pc_save.shelf_root.as_deref() != shelf {
@@ -1403,6 +1408,9 @@ impl Game {
             // Snapshots: loads the picked file (the title is back on its
             // menu under it).
             self.load_picked_snapshot(&p);
+        }
+        if release_capture {
+            self.set_capture(false);
         }
         if open_game_page {
             self.open_settings(false, 3);
@@ -2706,6 +2714,14 @@ impl ApplicationHandler for Game {
                 if code != OPEN_KEY && !pc_key && self.modern_key(code, pressed, repeat) {
                     return;
                 }
+                // Load Game's list: Esc / Backspace go back (Esc is Start
+                // elsewhere).
+                if self.browser.active && matches!(code, KeyCode::Escape | KeyCode::Backspace) {
+                    if pressed && !repeat {
+                        self.browser.ask_back();
+                    }
+                    return;
+                }
                 match code {
                     OPEN_KEY if pressed && !repeat => {
                         let embedded = self.menus.options_active(self.ticks) || self.menus.pause_active(self.ticks);
@@ -2796,6 +2812,16 @@ impl ApplicationHandler for Game {
                         self.open_settings(true, t);
                         return;
                     }
+                }
+                // Load Game's list: a left click goes to it, a right click
+                // goes back; the mouse is never captured under it.
+                if self.browser.active {
+                    if pressed && button == MouseButton::Left {
+                        self.menus.click();
+                    } else if pressed && button == MouseButton::Right {
+                        self.browser.ask_back();
+                    }
+                    return;
                 }
                 // In a menu the pointer stays free: a left click picks the
                 // item under it.

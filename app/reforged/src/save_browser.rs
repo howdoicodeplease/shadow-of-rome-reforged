@@ -11,7 +11,7 @@
 //! Up / Down (d-pad, stick, arrows) or the pointer pick a line; Cross,
 //! Enter or a click loads it (the list then stays up, that line lit, with
 //! "Loading", taking no buttons, until the game is in); Triangle / Circle
-//! / Esc go back. A card file
+//! / Esc / Backspace / a right click / the Back button go back. A card file
 //! is read by the game's own load, with no screen ([`Pick::File`]); a
 //! snapshot is handed to the host ([`SaveBrowser::take_snapshot`]) and the
 //! title goes back to its menu under it.
@@ -297,6 +297,8 @@ const LIST_Y: f32 = 0.19;
 const ROW_H: f32 = 0.148;
 const ROWS: usize = 4;
 const FOOT_Y: f32 = 0.895;
+/// The Back button (x, y, w, h), bottom left of the panel.
+const BACK_BOX: [f32; 4] = [PANEL[0] + 0.02, FOOT_Y - 0.035, 0.2, 0.06];
 
 const INK: Rgba = rgb(0xf3ecdf, 1.0);
 const SOFT: Rgba = rgb(0xd8ccb6, 0.9);
@@ -325,6 +327,10 @@ pub struct SaveBrowser {
     /// with that line lit and "Loading", and takes every button, until
     /// the game has left the title.
     loading: Option<Loading>,
+    /// Esc / Backspace / right click asked to close the list.
+    back_asked: bool,
+    /// The pointer is over the Back button (drawn lit).
+    back_hot: bool,
 }
 
 /// The wait after a pick (see [`SaveBrowser::loading`]).
@@ -369,6 +375,8 @@ impl SaveBrowser {
             painted: None,
             pending_thumb: None,
             loading: None,
+            back_asked: false,
+            back_hot: false,
         }
     }
 
@@ -408,6 +416,7 @@ impl SaveBrowser {
     /// (the game's buttons are then held back).
     pub fn before_frame(&mut self, m: &mut Machine, pad: &sor_platform::pad::PadInput, pointer: Option<(f32, f32)>, moved: bool, clicked: bool) -> bool {
         if self.loading.is_some() {
+            self.back_asked = false;
             return self.loading_step(m);
         }
         let want = m.pc_save.browser_open && m.pc_save.pick.is_none();
@@ -451,7 +460,12 @@ impl SaveBrowser {
             self.dirty = true;
         }
         let mut choose = edge & btn::CROSS != 0;
-        let mut back = edge & (btn::TRIANGLE | btn::CIRCLE) != 0;
+        let mut back = edge & (btn::TRIANGLE | btn::CIRCLE) != 0 || std::mem::take(&mut self.back_asked);
+        let hot = pointer.is_some_and(|p| matches!(self.hit(p), Some(Hit::Back)));
+        if hot != self.back_hot {
+            self.back_hot = hot;
+            self.dirty = true;
+        }
         if let Some(p) = pointer {
             match self.hit(p) {
                 Some(Hit::Row(i)) => {
@@ -555,6 +569,14 @@ impl SaveBrowser {
         true
     }
 
+    /// Closes the list on the next tick (Esc, Backspace, a right click),
+    /// unless a picked save is already loading.
+    pub fn ask_back(&mut self) {
+        if self.active && self.loading.is_none() {
+            self.back_asked = true;
+        }
+    }
+
     /// The save folder, if any.
     pub fn root(&self) -> Option<&Path> {
         self.save_root.as_deref()
@@ -593,7 +615,8 @@ impl SaveBrowser {
         if p.0 < x || p.0 > x + w || p.1 < y || p.1 > y + h {
             return None;
         }
-        if p.1 >= FOOT_Y - 0.03 && p.0 < x + w * 0.35 {
+        let [kx, ky, kw, kh] = BACK_BOX;
+        if p.0 >= kx && p.0 <= kx + kw && p.1 >= ky && p.1 <= ky + kh {
             return Some(Hit::Back);
         }
         let (ux, uy) = (x + w - 0.035, LIST_Y - 0.012);
@@ -725,8 +748,19 @@ impl SaveBrowser {
             let t = format!("Loading save{}", ".".repeat(d as usize));
             text(&mut c, Face::Belleza, sy(0.028), sx(bx + 0.03), sy(FOOT_Y), &t, GOLD);
         } else {
-            text(&mut c, Face::Belleza, sy(0.028), sx(bx + 0.03), sy(FOOT_Y), "Back", SOFT);
-            c.text_right(f, Face::Belleza, sy(0.028), sx(bx + bw - 0.03), sy(FOOT_Y), "Load", SOFT);
+            // Back: a button for the mouse (Esc, Backspace, Circle,
+            // Triangle and a right click do the same).
+            let [kx, ky, kw, kh] = BACK_BOX;
+            let (fill, edge, ink) = if self.back_hot {
+                ([0.55, 0.40, 0.18, 0.45], [GOLD[0], GOLD[1], GOLD[2], 1.0], INK)
+            } else {
+                ([1.0, 1.0, 1.0, 0.06], [GOLD[0], GOLD[1], GOLD[2], 0.6], SOFT)
+            };
+            c.rrect(sx(kx), sy(ky), sx(kw), sy(kh), sy(0.01), fill);
+            c.rrect_line(sx(kx), sy(ky), sx(kw), sy(kh), sy(0.01), (ph * 0.002).max(1.0), edge);
+            c.triangle((sx(kx + 0.022), sy(ky + kh * 0.5)), (sx(kx + 0.042), sy(ky + kh * 0.25)), (sx(kx + 0.042), sy(ky + kh * 0.75)), edge);
+            text(&mut c, Face::Belleza, sy(0.03), sx(kx + 0.058), sy(FOOT_Y), "Back", ink);
+            c.text_right(f, Face::Belleza, sy(0.026), sx(bx + bw - 0.03), sy(FOOT_Y), "Esc  Back     Enter / click  Load", FAINT);
         }
         Some((c, x0 as u32, y0 as u32))
     }
@@ -828,6 +862,9 @@ mod tests {
             enc.write_header().unwrap().write_image_data(&out).unwrap();
         };
         shot(&mut b, "list.png");
+        b.back_hot = true;
+        shot(&mut b, "list-back-hover.png");
+        b.back_hot = false;
         b.loading = Some(Loading { since: Instant::now(), title_frames: 0, title_still: 0, title_after_load: 0, dots: 3 });
         shot(&mut b, "loading.png");
     }
