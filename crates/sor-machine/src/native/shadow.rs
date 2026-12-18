@@ -129,7 +129,7 @@ pub(super) fn planner(g: &mut dyn Guest, int: &[u64], seen: &Seen) -> Option<Bui
         let extra = attached(g, seen, m, detailed);
         work_casters(g, work, wb, &scene_wc, &scene_ws, detailed, None, None, &extra, &mut Out { casters: &mut casters, meshes: &mut meshes, claims: &mut claims });
     }
-    claims.sort_by_key(|r| r.start);
+    let claims = merged(claims);
     Some(Built {
         item: Item::Shadows(PlanarShadows {
             casters,
@@ -746,8 +746,7 @@ pub(super) fn reflect(g: &mut dyn Guest, int: &[u64], seen: &Seen) -> Option<Bui
             claims.extend(b.claims);
         }
     }
-    claims.sort_by_key(|r| r.start);
-    Some(Built { item: Item::Models(ModelSet { instance: this | 0x8000_0000, draws }), claims, meshes })
+    Some(Built { item: Item::Models(ModelSet { instance: this | 0x8000_0000, draws }), claims: merged(claims), meshes })
 }
 
 /// `classSHADOW::shadowmap_draw(this, work)` (0x3c1be0, a hand port in
@@ -789,7 +788,23 @@ pub(super) fn shadowmap(g: &mut dyn Guest, int: &[u64], seen: &Seen) -> Option<B
     if !(ty == 3 || ty == 4) || model == 0 {
         return None;
     }
-    let d = vec4(g, work + W_MAP_DIR);
+    let mut d = vec4(g, work + W_MAP_DIR);
+    // `SHADOW_MODEL_WORK::mode` 0: `dir` is the light's position (the map
+    // looks from there at the model); otherwise the light's direction.
+    if g.read_u8(work + 0x13) == 0 {
+        let wm = g.read_u32(model + 0x90);
+        if wm == 0 {
+            return None;
+        }
+        let c = [0x30, 0x34, 0x38].map(|o| f32::from_bits(g.read_u32(wm + o)));
+        d = [c[0] - d[0], c[1] - d[1], c[2] - d[2], 0.0];
+    }
+    // A light from below (some areas, e.g. 093, set one): flattening along
+    // -dir puts every point at the same place on the plane, so take the
+    // light as from above.
+    if d[1] > 0.0 {
+        d = [-d[0], -d[1], -d[2], 0.0];
+    }
     let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
     if !len.is_finite() || len < 1e-6 || d[1] / len > -0.1 {
         // Not from above: nothing sensible to flatten onto the ground.
@@ -819,7 +834,10 @@ pub(super) fn shadowmap(g: &mut dyn Guest, int: &[u64], seen: &Seen) -> Option<B
     let scene_ws = mat4(g, SCENE_WS);
     let mut casters = Vec::new();
     let mut meshes = Vec::new();
-    let mut unused = Vec::new();
+    // The map packet, the static packets it calls (`shadowmap_init`'s map
+    // clear and blur, 0x4b1f90 / 0x566990) and the shadow-only parts'
+    // chains.
+    let mut claims: Vec<Range<u32>> = vec![top..end];
     // Sharp: the shadow-only parts, as the game's own type 3 casts.
     // Detailed (and type 4): the parts the model shows.
     let detailed = quality >= 2 || ty == 4;
@@ -834,8 +852,12 @@ pub(super) fn shadowmap(g: &mut dyn Guest, int: &[u64], seen: &Seen) -> Option<B
         Some((1, PANEL_LIFT)),
         Some((plane, dir)),
         &extra,
-        &mut Out { casters: &mut casters, meshes: &mut meshes, claims: &mut unused },
+        &mut Out { casters: &mut casters, meshes: &mut meshes, claims: &mut claims },
     );
+    if map_statics_on() {
+        let skip = chains_of(g, std::iter::once(model).chain(extra.iter().copied()), wb);
+        claims.extend(static_calls(g, top..end, &skip));
+    }
     if std::env::var_os("SOR_SHADOW_DEBUG").is_some() {
         eprintln!("shadow map: work {work:#x} type {ty} ground {} dir {dir:?} casters {}", low - MAP_GROUND_BELOW_JOINT, casters.len());
     }
@@ -849,9 +871,86 @@ pub(super) fn shadowmap(g: &mut dyn Guest, int: &[u64], seen: &Seen) -> Option<B
             darkness: if a == 0 { 64 } else { a },
             target: TargetKey { fbp: 0, fbw: 8, psm: 0, zbuf: None },
         }),
-        claims: vec![top..end],
+        claims: merged(claims),
         meshes,
     })
+}
+
+/// Sorted, overlaps joined: one item may reach a chain twice (two works
+/// on one model), and its own claims must not overlap.
+fn merged(mut v: Vec<Range<u32>>) -> Vec<Range<u32>> {
+    v.sort_by_key(|r| r.start);
+    let mut out: Vec<Range<u32>> = Vec::with_capacity(v.len());
+    for r in v {
+        match out.last_mut() {
+            Some(l) if r.start < l.end => l.end = l.end.max(r.end),
+            _ => out.push(r),
+        }
+    }
+    out
+}
+
+/// `SOR_SHADOW_MAP_STATICS=0`: the map clear/blur packets stay on the GS
+/// path.
+fn map_statics_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("SOR_SHADOW_MAP_STATICS").is_none_or(|v| v != "0"))
+}
+
+/// The part chains (this frame's buffer) of `models`, which other items
+/// or the casters' claims own.
+fn chains_of(g: &mut dyn Guest, models: impl Iterator<Item = u32>, wb: u32) -> Vec<Range<u32>> {
+    let mut out = Vec::new();
+    for model in models {
+        let parts = g.read_u32(model + MODEL_PARTS_WORK);
+        let n = g.read_u16(model + 0x68) as u32;
+        if parts == 0 {
+            continue;
+        }
+        let tag_end = g.read_u32(model + 0x14c) & 0x0fff_ffff;
+        for k in 0..n.min(256) {
+            let start = g.read_u32(parts + k * PART_STRIDE + 0x40 + wb * 4) & 0x0fff_ffff;
+            let stop = if k + 1 < n { g.read_u32(parts + (k + 1) * PART_STRIDE + 0x40 + wb * 4) & 0x0fff_ffff } else { tag_end };
+            if start != 0 && stop > start && stop - start < 0x10_0000 {
+                out.push(start..stop);
+            }
+        }
+    }
+    out
+}
+
+/// The DMA `call` targets in `packet` outside it and outside `skip` (the
+/// models' chains), each as the run of tags up to its `ret`.
+fn static_calls(g: &mut dyn Guest, packet: Range<u32>, skip: &[Range<u32>]) -> Vec<Range<u32>> {
+    let mut out: Vec<Range<u32>> = Vec::new();
+    let mut q = packet.start;
+    while q < packet.end {
+        let tag = g.read_u64(q);
+        q += 16;
+        if (tag >> 28) & 7 != 5 {
+            continue;
+        }
+        let at = (tag >> 32) as u32 & 0x0fff_fff0;
+        if at == 0 || packet.contains(&at) || skip.iter().any(|r| r.contains(&at)) || out.iter().any(|r| r.contains(&at)) {
+            continue;
+        }
+        // cnt/ref tags up to the ret.
+        let mut t = at;
+        for _ in 0..1024 {
+            let tg = g.read_u64(t);
+            let qwc = (tg & 0xffff) as u32;
+            match (tg >> 28) & 7 {
+                1 => t += 16 + qwc * 16,
+                3 | 4 => t += 16,
+                6 => {
+                    out.push(at..t + 16 + qwc * 16);
+                    break;
+                }
+                _ => break,
+            }
+        }
+    }
+    out
 }
 
 fn g_model(g: &mut dyn Guest, work: u32) -> u32 {
