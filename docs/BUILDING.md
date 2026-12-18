@@ -86,6 +86,21 @@ none of it. Ray tracing needs no extra crate: it runs on our own Vulkan
 (`rhi-vk`) / D3D12 (`rhi-dx12`) through `sor_native::rt::gpu::RtGpu`.
 `dlss-sdk\` and the `nvngx_*.dll` files are git-ignored: they are NVIDIA's.
 
+DLSS frame generation (F1 > Display > "Frame generation", off by default)
+uses NVIDIA Streamline. Download the newest release zip from
+https://github.com/NVIDIA-RTX/Streamline/releases (the big `streamline-sdk-*.zip`,
+not "Source code") and unzip it into `streamline-sdk\` here, so that this
+file exists:
+
+    streamline-sdk\bin\x64\sl.interposer.dll
+
+Build.bat then builds with `--features dlssg` and copies `sl.interposer.dll`,
+`sl.common.dll`, `sl.dlss_g.dll`, `sl.reflex.dll`, `sl.pcl.dll` and
+`nvngx_dlssg.dll` next to the exes. Nothing is linked: `crates/sor-framegen`
+loads them at run time, and the game opens Vulkan through `sl.interposer.dll`
+when frame generation is on (Vulkan: 2x to 4x; Reflex low latency is turned
+on with it). `streamline-sdk\` and the `sl.*.dll` files are git-ignored.
+
 Test switches: `SOR_AA=off|taa|dlss|fsr` and
 `SOR_UPSCALE=native|quality|...` override the settings;
 `SOR_TAA_SHARPEN` (default 0.5), `SOR_TAA_WEIGHT` (new-frame share, 0.1),

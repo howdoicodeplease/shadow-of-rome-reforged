@@ -130,3 +130,6 @@ nvngx_dlssd.dll
 # ONNX Runtime + DirectML, copied here by the remaster enhance step
 /onnxruntime.dll
 /DirectML.dll
+/streamline-sdk/
+/sl.*.dll
+/nvngx_dlssg.dll
