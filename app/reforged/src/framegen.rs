@@ -100,10 +100,12 @@ impl FrameGen {
                     s.max_generated,
                     s.min_size
                 );
+                // Status bits before the first frame (Reflex not seen
+                // yet and the like) say nothing yet; the per-frame state
+                // is logged by Streamline (streamline-log\).
                 if s.status != 0 {
-                    let _ = self.sl.set_mode(Mode::Off, size, 0.0);
-                    return Err(format!(
-                        "DLSS frame generation is not available on this GPU/driver (status {})",
+                    crate::bootlog::mark(&format!(
+                        "frame generation status {} before the first frame",
                         s.status
                     ));
                 }
@@ -117,6 +119,13 @@ impl FrameGen {
             let _ = size;
             Err("frame generation is not in this build".into())
         }
+    }
+
+    /// Frame generation could not start, but the GPU device was opened
+    /// through Streamline's loader: Streamline stays loaded for the rest of
+    /// the run (shutting it down under a live device breaks presenting).
+    pub fn keep_loaded(self) {
+        std::mem::forget(self);
     }
 
     /// Frame generation off before the swapchain is resized or

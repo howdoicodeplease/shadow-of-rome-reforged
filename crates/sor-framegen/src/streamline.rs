@@ -228,6 +228,15 @@ impl Streamline {
             .chain([0])
             .collect();
         let paths = [wide.as_ptr()];
+        // Streamline's own log (sl.log): streamline-log\ next to the exe.
+        let logs = dir.join("streamline-log");
+        let _ = std::fs::create_dir_all(&logs);
+        let logs_wide: Vec<u16> = logs
+            .as_os_str()
+            .to_string_lossy()
+            .encode_utf16()
+            .chain([0])
+            .collect();
         let features = [sl::FEATURE_DLSS_G, sl::FEATURE_REFLEX, sl::FEATURE_PCL];
         let pref = sl::Preferences {
             base: Base::new(sl::PREFERENCES, 1),
@@ -239,7 +248,7 @@ impl Streamline {
             },
             paths_to_plugins: paths.as_ptr(),
             num_paths_to_plugins: 1,
-            path_to_logs_and_data: std::ptr::null(),
+            path_to_logs_and_data: logs_wide.as_ptr(),
             allocate_callback: std::ptr::null(),
             release_callback: std::ptr::null(),
             log_message_callback: Some(log),
