@@ -3678,7 +3678,20 @@ impl Renderer {
         // buffer's 512+ lines here remade it every frame (a new 4K texture,
         // a copy and the extra lines seeded from GS memory on the CPU).
         let stand_in = if swap.is_some() && !pc_regrow_shown() { self.pc.layout.map(|l| l.shown) } else { None };
+        let dbg_pre = present_debug(self.frame).then(|| format!(
+            "present-dbg frame {} replay {:?} layout {:?} slot {} shown {:?} replay_slot {:?} copied {} aa_swapped {} active {} prev_active {} swap {} stand_in {:?}",
+            self.frame, self.replay.alpha, self.pc.layout.map(|l| (l.scene, l.shown)), self.pc.slot, self.pc.shown, self.pc.replay_slot,
+            self.pc.copied, self.pc.aa_swapped, self.pc.active, self.pc.prev_active, swap.is_some(), stand_in));
         let out = self.present_inner(regs, mem, stand_in);
+        if let Some(pre) = dbg_pre {
+            let lit = |px: &[u8]| px.chunks_exact(4).filter(|c| c[0] | c[1] | c[2] != 0).count() as f32 / (px.len() / 4).max(1) as f32;
+            let main = if regs.en(0) { 0 } else { 1 };
+            let c = regs.circuit(main);
+            let src = self.targets.get(&tkey(c.fbp, c.fbw)).map(|t| { let (w, h, px) = self.read_rgba(&t.tex); format!("{w}x{h} lit {:.3}", lit(&px)) });
+            let slots: Vec<String> = (0..3).map(|i| self.targets.get(&(pc_frame::PC_KEY + i)).map(|t| { let (w, h, px) = self.read_rgba(&t.tex); format!("{i}:{w}x{h} lit {:.3}", lit(&px)) }).unwrap_or_else(|| format!("{i}:none"))).collect();
+            let o = out.as_ref().map(|t| { let (w, h, px) = self.read_rgba(t); format!("{w}x{h} lit {:.3}", lit(&px)) });
+            eprintln!("{pre} | shown fbp {:#x} src {src:?} slots {slots:?} out {o:?}", c.fbp);
+        }
         self.vr_presented(&out);
         self.pc_present_end(swap);
         self.gmark_now("present");
@@ -5361,6 +5374,14 @@ mod movie_tests {
 /// buffer's size at present (default). `SOR_PC_REGROW_SHOWN=0` skips that
 /// (saves ~0.5 ms a frame, but in the game, not headless, the game's own
 /// frames then showed black: Dec 19; off until that is understood).
+/// SOR_PRESENT_DEBUG=1 (tests): for 8 presents every 300 renderer
+/// frames, logs what the present showed and reads back how much of the
+/// source, the PC pictures and the output is not black (slow).
+fn present_debug(frame: u64) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("SOR_PRESENT_DEBUG").is_some()) && frame % 300 < 8
+}
+
 fn pc_regrow_shown() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("SOR_PC_REGROW_SHOWN").map_or(true, |v| v != "0"))
