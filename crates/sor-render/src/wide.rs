@@ -731,7 +731,7 @@ impl WideState {
                 }
                 // The PC HUD knows its elements: two never join, and
                 // nothing else joins them.
-                let (ex, ey) = (self.hud_elems.get(&dx), self.hud_elems.get(&dy));
+                let (ex, ey) = (self.hud_elems.get(&dx).map(|&e| hud_family(e)), self.hud_elems.get(&dy).map(|&e| hud_family(e)));
                 if ex != ey {
                     continue;
                 }
@@ -823,6 +823,16 @@ impl WideState {
             }
         }
         plan.retain(|_, v| v.iter().any(|m| !m.is_ident()));
+    }
+}
+
+/// The PC HUD element a record goes with for placement: a message's
+/// button icons (`classMESSAGE::button_disp`) sit inside its text
+/// (`classMESSAGE` text 0x215120), so they move as one; else itself.
+fn hud_family(e: u32) -> u32 {
+    match e {
+        0x216150 => 0x215120,
+        e => e,
     }
 }
 

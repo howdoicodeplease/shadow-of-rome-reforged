@@ -380,6 +380,10 @@ fn main() {
     if std::env::var("BOOT_SHOT_HUD_ART").as_deref() == Ok("1") {
         settings.hud_art = true;
     }
+    // BOOT_SHOT_CRISP=1: crisp text (fonts redrawn at screen size).
+    if std::env::var("BOOT_SHOT_CRISP").as_deref() == Ok("1") {
+        settings.crisp_text = true;
+    }
     // BOOT_SHOT_ASPECT=W:H: widescreen at that aspect (with --display).
     if let Some((w, h)) = std::env::var("BOOT_SHOT_ASPECT").ok().and_then(|v| {
         let (w, h) = v.split_once(':')?;
