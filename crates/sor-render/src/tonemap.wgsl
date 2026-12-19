@@ -76,7 +76,14 @@ fn fs_lum(i: VOut) -> @location(0) vec4<f32> {
             let c = textureSampleLevel(src, lin, px / dims, 0.0).rgb;
             // Clamped: a bright window or sky (or a pitch-black corner)
             // must not swing the whole picture's exposure.
-            acc = acc + clamp(log2(luminance(to_scene(c)) + 1e-4), -10.0, -1.5);
+            // A NaN texel (a shader's 0/0 somewhere in the 3D) must not
+            // poison the exposure: one made every game frame black on
+            // NVIDIA (the frames between ticks reset it).
+            var lv = log2(luminance(to_scene(c)) + 1e-4);
+            if (!(lv > -1e30 && lv < 1e30)) {
+                lv = -10.0;
+            }
+            acc = acc + clamp(lv, -10.0, -1.5);
         }
     }
     let m = acc / 16.0;
@@ -100,7 +107,10 @@ fn fs_down(i: VOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_adapt(i: VOut) -> @location(0) vec4<f32> {
     let m = textureLoad(src, vec2<i32>(0, 0), 0);
-    let mean = m.r / max(m.g, 1e-4);
+    var mean = m.r / max(m.g, 1e-4);
+    if (!(abs(mean) < 1e30)) {
+        mean = log2(0.08);
+    }
     // Bring the mean towards the game's usual exposure (its frames average
     // about 8% linear), part of the way and within a stop either side: the
     // game's own lighting stays the artistic intent.
@@ -185,7 +195,10 @@ const AGX_GAIN: f32 = 0.8086;
 const ACES_GAIN: f32 = 1.4619;
 
 fn tone(c: vec3<f32>) -> vec3<f32> {
-    let ev = textureLoad(expo, vec2<i32>(0, 0), 0).r + u.look.x;
+    var ev = textureLoad(expo, vec2<i32>(0, 0), 0).r + u.look.x;
+    if (!(abs(ev) < 64.0)) {
+        ev = u.look.x;
+    }
     var v = to_scene(c) * exp2(ev);
     let y = luminance(v);
     v = max(mix(vec3<f32>(y), v, u.look.w), vec3<f32>(0.0));
