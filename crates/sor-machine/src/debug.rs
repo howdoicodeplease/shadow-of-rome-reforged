@@ -112,6 +112,14 @@ pub struct Ctl {
     pub notes: Vec<String>,
 }
 
+impl Ctl {
+    /// No start is armed or in progress (everything the hook keeps for a
+    /// new game is done with): the game's future no longer depends on it.
+    pub fn settled(&self) -> bool {
+        self.start.is_none() && self.scene_due.is_none() && !self.armed_seen && self.saved_row.is_none()
+    }
+}
+
 pub type Handle = Arc<Mutex<Ctl>>;
 
 struct DebugHook {

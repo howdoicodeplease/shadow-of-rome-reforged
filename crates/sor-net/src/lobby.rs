@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 /// Bumped whenever the messages or the game's state layout change: both
 /// sides must run the same build of the game anyway.
-pub const PROTOCOL: u32 = 1;
+pub const PROTOCOL: u32 = 2;
 
 /// Biggest message accepted (the start snapshot, compressed, fits easily).
 const MAX_MSG: usize = 256 << 20;
@@ -36,7 +36,38 @@ pub struct SessionConfig {
     /// Game-affecting options, as `key=value` lines (co-op mode, parry
     /// timing, ...): the client sets its own to these while in the game.
     pub options: Vec<(String, String)>,
+    /// Armour colour per slot as the game's colour list index.
+    pub colour_ids: Vec<u8>,
+    /// The mode the host picked in the lobby (the game's own numbering).
+    pub mode: u8,
 }
+
+/// One seat in the lobby.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Seat {
+    pub name: String,
+    /// Armour colour (the game's colour list index; no two seats share one).
+    pub colour: u8,
+    /// Where this player's game inputs come from, as the host saw them
+    /// arrive (behind a router: the router's side).
+    pub udp: Option<SocketAddr>,
+}
+
+/// The lobby as the host has it: sent to everyone whenever it changes.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LobbyState {
+    /// Four seats; seat 0 is the host.
+    pub seats: Vec<Option<Seat>>,
+    /// The mode the host has picked (the game's own numbering).
+    pub mode: u8,
+    /// The host has begun: the game is being made ready.
+    pub starting: bool,
+}
+
+/// First bytes of the small UDP packets sent in the lobby so routers let
+/// the game's traffic through both ways ("hole punching"), then the
+/// sender's seat.
+pub const PUNCH: &[u8; 4] = b"SORP";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Msg {
@@ -54,6 +85,16 @@ pub enum Msg {
     Chat { from: String, text: String },
     /// Either way: leaving.
     Bye,
+    /// Host -> everyone in the lobby: who sits where, the mode.
+    Lobby(LobbyState),
+    /// Client -> host: this player's name.
+    SetName { name: String },
+    /// Client -> host: this player's colour (taken only if nobody has it).
+    SetColour { colour: u8 },
+    /// Host -> client: the game begins. The settings, where every other
+    /// player's inputs come from (slot, address) and the game (deflated
+    /// [`pack`]). Answer [`Msg::Ready`] once loaded.
+    Go { config: SessionConfig, peers: Vec<(u8, SocketAddr)>, snapshot: Vec<u8> },
 }
 
 /// A reliable, ordered message channel to one peer.
@@ -246,4 +287,37 @@ pub fn join(addr: SocketAddr, name: &str, udp_port: u16) -> Result<(TcpLink, u8,
         other => return Err(format!("unexpected {other:?}")),
     };
     Ok((l, slot, config, snap, SocketAddr::new(addr.ip(), host_udp)))
+}
+
+/// Client side of the lobby: connects to the host at `addr`, says hello.
+/// Returns the link, this player's seat and the host's UDP port.
+pub fn lobby_join(addr: SocketAddr, name: &str, udp_port: u16) -> Result<(TcpLink, u8, u16), String> {
+    let mut l = TcpLink::connect(addr, Duration::from_secs(10))?;
+    l.send(&Msg::Hello { protocol: PROTOCOL, name: name.to_string(), udp_port })?;
+    match l.wait(Duration::from_secs(30))? {
+        Msg::Welcome { slot, udp_port, .. } => Ok((l, slot, udp_port)),
+        Msg::Refused { why } => Err(format!("the host said no: {why}")),
+        other => Err(format!("unexpected {other:?}")),
+    }
+}
+
+/// Host side: sends [`Msg::Go`] to each player and waits until every one
+/// has loaded the game. Each entry: (seat, link, the peers it plays with).
+pub fn host_go(links: Vec<(u8, TcpLink, Vec<(u8, SocketAddr)>)>, config: &SessionConfig, packed: &[u8]) -> Result<Vec<(u8, TcpLink)>, String> {
+    let mut out = Vec::new();
+    for (slot, mut l, peers) in links {
+        l.send(&Msg::Go { config: config.clone(), peers, snapshot: packed.to_vec() })?;
+        out.push((slot, l));
+    }
+    for (slot, l) in out.iter_mut() {
+        loop {
+            match l.wait(Duration::from_secs(300))? {
+                Msg::Ready => break,
+                Msg::Bye => return Err(format!("player {} gave up loading", *slot + 1)),
+                // Lobby leftovers (a late name or colour change, chat).
+                _ => {}
+            }
+        }
+    }
+    Ok(out)
 }

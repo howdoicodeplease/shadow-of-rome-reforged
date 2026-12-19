@@ -52,6 +52,8 @@ mod gfx_preset;
 mod mods;
 mod octavian_recap;
 mod online;
+mod online_test;
+mod online_lobby;
 mod travel_art;
 mod travel_menu;
 mod inbetween;

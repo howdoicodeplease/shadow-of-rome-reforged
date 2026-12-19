@@ -140,29 +140,33 @@ fn assign_step(seats: &mut Vec<(Device, String, u8)>, d: &DevIn, new: u16, need:
 /// The first arena (Story: "First Battle"), where Survive Together runs.
 pub const WAVES_AREA: u16 = 0x071;
 
-const LIT: Rgba = rgb(0xf6f1e7, 1.0);
-const DIM: Rgba = rgb(0xd6ccbb, 0.8);
-const OFF: Rgba = rgb(0x9a9080, 0.55);
-const NOTE: Rgba = rgb(0xe9dcc2, 0.92);
-const GOLD: Rgba = rgb(0xe8c873, 1.0);
-const SHADOW: Rgba = [0.0, 0.0, 0.0, 0.6];
+pub(crate) const LIT: Rgba = rgb(0xf6f1e7, 1.0);
+pub(crate) const DIM: Rgba = rgb(0xd6ccbb, 0.8);
+pub(crate) const OFF: Rgba = rgb(0x9a9080, 0.55);
+pub(crate) const NOTE: Rgba = rgb(0xe9dcc2, 0.92);
+pub(crate) const GOLD: Rgba = rgb(0xe8c873, 1.0);
+pub(crate) const SHADOW: Rgba = [0.0, 0.0, 0.0, 0.6];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Item {
     Story,
     Survive,
     Versus,
+    HostOnline,
+    JoinOnline,
     Back,
 }
 
 impl Item {
-    pub const ALL: [Item; 4] = [Item::Story, Item::Survive, Item::Versus, Item::Back];
+    pub const ALL: [Item; 6] = [Item::Story, Item::Survive, Item::Versus, Item::HostOnline, Item::JoinOnline, Item::Back];
 
     pub fn name(self) -> &'static str {
         match self {
             Item::Story => "Story Together",
             Item::Survive => "Survive Together",
             Item::Versus => "Fight Each Other",
+            Item::HostOnline => "Host an Online Game",
+            Item::JoinOnline => "Join an Online Game",
             Item::Back => "Back",
         }
     }
@@ -172,6 +176,8 @@ impl Item {
             Item::Story => "The whole story with a friend. Player 2 can drop in at any time.",
             Item::Survive => "Endless arena waves, one more gladiator each time. Stand by a fallen friend to revive them.",
             Item::Versus => "2 to 4 players in an empty arena, last one standing takes the round. First to 3 rounds wins.",
+            Item::HostOnline => "Up to 4 players over the internet: open a lobby, friends join, you pick the mode.",
+            Item::JoinOnline => "Join a friend's lobby: type the address they see when hosting.",
             Item::Back => "Back to the title menu.",
         }
     }
@@ -271,6 +277,13 @@ pub struct CoopMenu {
     /// The kills card: what it shows and ticks left.
     results: Option<(Results, u32)>,
     results_seq: u32,
+    /// The title's main menu was up at the last frame.
+    pub at_title: bool,
+    /// Online: the tags show the players' names.
+    pub online_names: bool,
+    /// The co-op screen's online entries: the player picked one (the game
+    /// takes it).
+    pub online_pick: Option<Item>,
 }
 
 impl CoopMenu {
@@ -291,6 +304,9 @@ impl CoopMenu {
             extras: Extras::default(),
             results: None,
             results_seq: 0,
+            at_title: false,
+            online_names: false,
+            online_pick: None,
             title,
             modes,
             debug,
@@ -329,12 +345,14 @@ impl CoopMenu {
             let mut t = self.title.lock().unwrap_or_else(|e| e.into_inner());
             (std::mem::take(&mut t.chosen), t.line, std::mem::take(&mut t.at_main))
         };
+        self.at_title = at_main;
         // A run is over once the title's menu is back.
         if at_main && self.in_run {
             self.in_run = false;
             self.session = false;
             self.chosen = None;
             self.names = Default::default();
+            self.online_names = false;
             self.results = None;
             coop_stats::lock(&self.stats).reset();
             self.modes.lock().unwrap_or_else(|e| e.into_inner()).reset();
@@ -444,6 +462,11 @@ impl CoopMenu {
         if item == Item::Back {
             return self.close();
         }
+        if matches!(item, Item::HostOnline | Item::JoinOnline) {
+            self.online_pick = Some(item);
+            self.close();
+            return;
+        }
         // Who plays with what. The device that picked (its confirm still
         // held) sits down as player 1.
         let mut seats = Vec::new();
@@ -457,7 +480,7 @@ impl CoopMenu {
 
     fn start(&mut self, item: Item) {
         match item {
-            Item::Back => return self.close(),
+            Item::Back | Item::HostOnline | Item::JoinOnline => return self.close(),
             Item::Story => {
                 self.modes.lock().unwrap_or_else(|e| e.into_inner()).mode = Mode::Off;
             }
@@ -515,8 +538,51 @@ impl CoopMenu {
         }
         (0..4)
             .filter(|&k| self.names[k].is_some())
-            .map(|k| (k, format!("P{}", k + 1), colour_rgba(self.colours[k])))
+            .map(|k| {
+                let tag = match (&self.names[k], self.online_names) {
+                    (Some(n), true) => n.clone(),
+                    _ => format!("P{}", k + 1),
+                };
+                (k, tag, colour_rgba(self.colours[k]))
+            })
             .collect()
+    }
+
+    /// A mode run (started from here or online) is on.
+    pub fn running(&self) -> bool {
+        self.in_run
+    }
+
+    /// The debug start a mode armed has been used up (or none was armed).
+    pub fn start_settled(&self) -> bool {
+        self.debug.lock().unwrap_or_else(|e| e.into_inner()).settled()
+    }
+
+    /// Online, host: starts lobby mode `mode` (0 Story, 1 Survive, 2
+    /// Fight Each Other) as a new game on this PC; the players' names and
+    /// colours come from the lobby.
+    pub fn start_online(&mut self, mode: u8, names: &[String], colours: &[u8]) {
+        self.online_seats(names, colours);
+        self.title.lock().unwrap_or_else(|e| e.into_inner()).enabled = true;
+        let item = match mode {
+            1 => Item::Survive,
+            2 => Item::Versus,
+            _ => Item::Story,
+        };
+        self.chosen = None;
+        self.start(item);
+    }
+
+    /// Online: the players' names and colours (tags, armour, kills card),
+    /// and a co-op run on (it ends back on the title).
+    pub fn online_seats(&mut self, names: &[String], colours: &[u8]) {
+        self.names = Default::default();
+        for k in 0..4 {
+            self.names[k] = names.get(k).cloned();
+            self.colours[k] = colours.get(k).copied().unwrap_or(0);
+        }
+        self.online_names = true;
+        self.session = true;
     }
 
     pub fn word_shown(&self) -> bool {
@@ -572,7 +638,7 @@ impl CoopMenu {
 // width (the column).
 const HEAD_Y: f32 = 0.30;
 const LIST_Y: f32 = 0.42;
-const STEP: f32 = 0.075;
+const STEP: f32 = 0.062;
 
 /// The item under a pointer at `p` (0..1 of the window).
 fn hit(p: (f32, f32)) -> Option<usize> {
@@ -583,7 +649,7 @@ fn hit(p: (f32, f32)) -> Option<usize> {
     (i >= 0.0 && (i as usize) < Item::ALL.len() && (p.1 - (LIST_Y + i * STEP)).abs() < STEP * 0.45).then_some(i as usize)
 }
 
-fn shadowed(c: &mut Canvas, f: &Fonts, face: Face, size: f32, cx: f32, y: f32, t: &str, col: Rgba) {
+pub(crate) fn shadowed(c: &mut Canvas, f: &Fonts, face: Face, size: f32, cx: f32, y: f32, t: &str, col: Rgba) {
     let o = (size * 0.06).max(1.0);
     c.text_centred(f, face, size, cx + o, y + o, t, SHADOW);
     c.text_centred(f, face, size, cx, y, t, col);

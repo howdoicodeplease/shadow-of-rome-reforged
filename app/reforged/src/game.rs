@@ -143,6 +143,8 @@ struct Gpu {
     /// Co-op from the title: the "Co-op" word, the co-op screen, the wave
     /// banner (see `coop_menu`).
     coop_menu_ui: crate::ui::UiPass,
+    /// The online lobby (`online_lobby`).
+    lobby_ui: crate::ui::UiPass,
     /// The PC title screen (`title_screen`): backdrop and logo, the lower
     /// lines (menu, difficulty, copyright), Press Start.
     title_back_ui: crate::ui::UiPass,
@@ -239,6 +241,13 @@ struct Game {
     /// Joined a friend's game: this PC's own game to go back to, and its
     /// own settings (the host's are used meanwhile).
     online_back: Option<(Vec<u8>, crate::online::NetSettings)>,
+    /// The online lobby screen (and the join form).
+    lobby_ui: crate::online_lobby::LobbyUi,
+    lobby_shown: bool,
+    /// Host: when Begin was pressed (the new game gets going).
+    online_started: Option<Instant>,
+    /// A Shift key is held (typing capitals).
+    shift: bool,
     /// Blood pools kept (`Display::blood_pools`), set every frame.
     blood: sor_machine::blood_limit::Handle,
     /// Instant screen fades (`display.ini` `screen_fades`).
@@ -325,6 +334,8 @@ struct Game {
     snap_pending: Option<u64>,
     /// `SOR_PERF_TEST=SNAPSHOT,SECONDS` (see `perf_test_step`).
     perf_test: Option<PerfTest>,
+    /// `SOR_ONLINE_TEST` (see `crate::online_test`).
+    online_test: Option<crate::online_test::OnlineTest>,
     /// `SOR_OPTIONS_TEST=1`: walks title > Options and checks the PC
     /// settings open in its place and the game's screen is left after.
     options_test: Option<OptionsTest>,
@@ -547,6 +558,10 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         cull_now: (1.0, 1.0),
         online: None,
         online_back: None,
+        lobby_ui: Default::default(),
+        lobby_shown: false,
+        online_started: None,
+        shift: false,
         blood,
         fades,
         cover_ticks: 0,
@@ -586,6 +601,7 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         snap_dir,
         snap_pending: None,
         perf_test: PerfTest::from_env(),
+        online_test: crate::online_test::OnlineTest::from_env(),
         options_test: std::env::var("SOR_OPTIONS_TEST").ok().map(|_| OptionsTest { phase: 0, at: 0, buttons: 0, since: Instant::now(), saw_game: false, on_row: false, downs: 0, last: 0 }),
         snap_writing: None,
         toast: None,
@@ -730,6 +746,7 @@ impl Game {
         let minimap_ui = crate::ui::UiPass::new(&device, config.format);
         let crowd_ui = crate::ui::UiPass::new(&device, config.format);
         let coop_menu_ui = crate::ui::UiPass::new(&device, config.format);
+        let lobby_ui = crate::ui::UiPass::new(&device, config.format);
         let title_back_ui = crate::ui::UiPass::new(&device, config.format);
         let title_low_ui = crate::ui::UiPass::new(&device, config.format);
         let title_press_ui = crate::ui::UiPass::new(&device, config.format);
@@ -851,6 +868,7 @@ impl Game {
             crowd_ui,
             crowd_key: None,
             coop_menu_ui,
+            lobby_ui,
             title_back_ui,
             title_low_ui,
             title_press_ui,
@@ -957,61 +975,153 @@ impl Game {
         }
     }
 
-    /// F1: host an online game on the port in controls.ini.
+    /// Host an online game on the port in controls.ini: the lobby opens.
     fn online_host(&mut self) {
         if self.online.is_some() {
             return self.say("Already online (leave first)");
         }
-        match crate::online::Online::host(self.controls.online_port, &self.controls.online_name) {
-            Ok(o) => {
+        let colours = crate::coop_menu::COLOURS.len() as u8;
+        match crate::online::Online::host(self.controls.online_port, &self.controls.online_name, colours) {
+            Ok(mut o) => {
+                // At the title: a new game in a co-op mode; in a game:
+                // everyone joins it.
+                let at_title = self.coop_menu.as_ref().is_some_and(|c| c.at_title);
+                o.set_mode(if at_title { 0 } else { crate::online_lobby::MODE_HERE });
                 self.online = Some(o);
-                self.online_screens(true);
-                let ip = crate::online::local_ip().map_or(String::new(), |a| format!(" (home network: {a}:{})", self.controls.online_port));
-                self.say(format!("Hosting: friends join your internet address, port {}{ip}", self.controls.online_port));
+                self.lobby_ui.form = None;
+                self.lobby_ui.dirty();
+                println!("reforged: online: hosting a lobby on port {}", self.controls.online_port);
             }
             Err(e) => self.say(format!("Could not host: {e}")),
         }
     }
 
-    /// F1: join the host at the address in controls.ini.
+    /// Join the host at the address in controls.ini: the lobby opens once
+    /// connected.
     fn online_join(&mut self) {
         if self.online.is_some() {
             return self.say("Already online (leave first)");
         }
-        // This PC's own game, to go back to after.
-        let back = match self.snapshot_bytes() {
-            Ok(b) => b,
-            Err(e) => return self.say(format!("Cannot join at this moment ({e}): try again in a second")),
-        };
         match crate::online::Online::join(&self.controls.online_address, self.controls.online_port, &self.controls.online_name) {
             Ok(o) => {
-                self.online_back = Some((back, self.net_settings()));
                 self.online = Some(o);
+                self.lobby_ui.form = None;
+                self.lobby_ui.dirty();
             }
             Err(e) => self.say(format!("Could not join: {e}")),
         }
     }
 
-    /// F1: leave the online game (or stop hosting).
+    /// Leave the online game (or stop hosting).
     fn online_leave(&mut self) {
         if let Some(o) = self.online.as_mut() {
             o.leave();
         }
     }
 
-    /// Online co-op before a tick: connections, the hand-over, chat, the
-    /// end. True while the game must wait.
+    /// The lobby screen (or the join form) is up.
+    fn lobby_up(&self) -> bool {
+        lobby_up_of(self.online.as_ref(), &self.lobby_ui)
+    }
+
+    fn lobby_view(&self) -> crate::online_lobby::View {
+        lobby_view_of(self.online.as_ref(), self.coop_menu.as_ref())
+    }
+
+    /// The lobby's buttons and choices, once a tick (before the game
+    /// would run).
+    fn lobby_frame(&mut self) {
+        // From the co-op screen on the title.
+        if let Some(item) = self.coop_menu.as_mut().and_then(|c| c.online_pick.take()) {
+            match item {
+                crate::coop_menu::Item::HostOnline => self.online_host(),
+                _ => {
+                    let (a, n, p) = (self.controls.online_address.clone(), self.controls.online_name.clone(), self.controls.online_port);
+                    self.lobby_ui.open_form(&a, &n, p);
+                }
+            }
+        }
+        if !self.lobby_up() || self.settings.open {
+            return;
+        }
+        let typing = self.online.as_ref().is_some_and(|o| o.typing.is_some());
+        let mut buttons = 0;
+        if !typing {
+            buttons = self.controls.keyboard_menu_bits();
+            for (a, _) in self.gamepads.pads() {
+                buttons |= self.gamepads.menu_buttons_of(a);
+            }
+        }
+        let v = self.lobby_view();
+        let act = self.lobby_ui.step(buttons, &v);
+        self.lobby_act(act);
+    }
+
+    fn lobby_act(&mut self, act: crate::online_lobby::Act) {
+        use crate::online_lobby::Act;
+        let colours = crate::coop_menu::COLOURS.len() as u8;
+        match act {
+            Act::None => {}
+            Act::Leave => {
+                if self.lobby_ui.form.take().is_some() {
+                    self.lobby_ui.dirty();
+                } else {
+                    self.online_leave();
+                }
+            }
+            Act::Name(n) => {
+                self.controls.online_name = n.clone();
+                self.controls.save();
+                if let Some(o) = self.online.as_mut() {
+                    o.set_name(&n);
+                }
+            }
+            Act::Colour(d) => {
+                if let Some(o) = self.online.as_mut() {
+                    o.step_colour(d, colours);
+                }
+            }
+            Act::Mode(m) => {
+                if let Some(o) = self.online.as_mut() {
+                    o.set_mode(m);
+                }
+            }
+            Act::Begin => {
+                let Some(o) = self.online.as_mut() else { return };
+                o.begin();
+                let cfg = o.session_config();
+                let mode = o.lobby.mode;
+                // The game's own screens from now on (a PC-only screen in
+                // the new game's start would wait for a press).
+                self.online_screens(true);
+                println!("reforged: online: {} players begin {}", cfg.players, crate::online_lobby::MODES[mode as usize % 4].0);
+                if mode != crate::online_lobby::MODE_HERE {
+                    if let Some(cm) = self.coop_menu.as_mut() {
+                        cm.start_online(mode, &cfg.names, &cfg.colour_ids);
+                    }
+                }
+                self.online_started = Some(Instant::now());
+            }
+            Act::Join(f) => {
+                self.controls.online_address = f.address.clone();
+                self.controls.online_name = f.name.clone();
+                self.controls.save();
+                self.online_join();
+            }
+        }
+    }
+
+    /// Online co-op before a tick: connections, the lobby, the hand-over,
+    /// chat, the end. True while the game must wait.
     fn online_before(&mut self) -> bool {
+        self.lobby_frame();
         let Some(o) = self.online.as_mut() else { return false };
-        o.poll_accept();
-        o.poll_sent();
-        o.poll_joined();
-        o.poll_link();
+        o.poll(crate::coop_menu::COLOURS.len() as u8);
         for l in o.take_log() {
             println!("reforged: online: {l}");
         }
         let notes = std::mem::take(&mut o.notes);
-        let connected = matches!(o.phase, crate::online::Phase::Connected(_));
+        let starting = matches!(o.phase, crate::online::Phase::Starting);
         let arrived = matches!(o.phase, crate::online::Phase::Arrived(_));
         let needs_hook = o.playing() && o.net.as_ref().is_some_and(|n| n.before_frame.is_none());
         let ended = o.ended.take();
@@ -1025,32 +1135,57 @@ impl Game {
                 n.before_frame = Some(Box::new(move |_m, _ins, again| out.set_discard(again)));
             }
         }
-        if connected {
-            self.online_send();
-        }
-        if arrived {
-            self.online_load();
-        }
         if let Some(why) = ended {
             self.online_end(why);
             return false;
         }
-        self.online.as_ref().is_some_and(|o| o.holds_game())
+        if starting {
+            self.online_starting();
+        }
+        if arrived {
+            self.online_load();
+        }
+        // While the lobby is up this PC's game waits (nobody plays it);
+        // the host's runs while a new game is being made ready.
+        let Some(o) = self.online.as_ref() else { return false };
+        match o.phase {
+            crate::online::Phase::Starting | crate::online::Phase::Playing => false,
+            // A friend whose own game could not be saved yet runs on
+            // until it can (see `online_load`).
+            crate::online::Phase::Arrived(_) => self.online_back.is_some(),
+            _ => true,
+        }
     }
 
-    /// Host: hands the game to the friend who connected (tried each tick
-    /// until a snapshot can be taken).
+    /// Host, after Begin: once the new game has got going (the title left,
+    /// any start place used up) and can be saved, hand it over.
+    fn online_starting(&mut self) {
+        let here = self.online.as_ref().is_some_and(|o| o.lobby.mode == crate::online_lobby::MODE_HERE);
+        let waited = self.online_started.map_or(0.0, |t| t.elapsed().as_secs_f64());
+        let ready = here
+            || self.coop_menu.as_ref().is_some_and(|c| c.running() && !c.at_title && c.start_settled())
+            || waited > 90.0;
+        if ready {
+            self.online_send();
+        }
+    }
+
+    /// Host: hands the game to everyone (tried each tick until a snapshot
+    /// can be taken).
     fn online_send(&mut self) {
         if self.boot.rewind_ready().is_err() {
             return;
         }
-        let players = self.online.as_ref().map_or(2, |o| o.players);
-        // The friend comes in as player 2 at the session's first frame, on
-        // both PCs alike (the co-op hook's state goes with the game).
+        let Some(cfg) = self.online.as_ref().map(|o| o.session_config()) else { return };
+        // The friends come in as players 2.. at the session's first frame,
+        // on every PC alike (the co-op hook's state goes with the game).
         if let Some(h) = &self.coop {
             let mut st = h.lock().unwrap_or_else(|e| e.into_inner());
-            st.want = players;
+            st.want = cfg.players;
             st.join_now = true;
+        }
+        if let Some(cm) = self.coop_menu.as_mut() {
+            cm.online_seats(&cfg.names, &cfg.colour_ids);
         }
         self.online_screens(true);
         let game = match self.boot.net_snapshot() {
@@ -1066,12 +1201,21 @@ impl Game {
         }
     }
 
-    /// Friend: loads the host's game and starts playing.
+    /// Friend: loads the host's game and starts playing. This PC's own game
+    /// is saved first (to go back to after); until that can be done it
+    /// runs on.
     fn online_load(&mut self) {
+        if self.online_back.is_none() {
+            match self.snapshot_bytes() {
+                Ok(b) => self.online_back = Some((b, self.net_settings())),
+                Err(_) => return,
+            }
+        }
         let Some(o) = self.online.as_mut() else { return };
         let crate::online::Phase::Arrived(x) = std::mem::replace(&mut o.phase, crate::online::Phase::Playing) else { return };
-        let (link, slot, cfg, data, host_udp) = *x;
-        let host_name = cfg.names.first().cloned().unwrap_or_else(|| "the host".into());
+        let (cfg, peers, data) = *x;
+        // This PC's player number: the one nobody else has.
+        let me = (1..cfg.players.max(2)).find(|k| !peers.iter().any(|(p, _)| p == k)).unwrap_or(1);
         let r = crate::online::unpack_start(&data).and_then(|(game, fe, settings)| {
             self.boot.net_restore(&game)?;
             if let Err(e) = self.fe.load_state(fe) {
@@ -1084,10 +1228,13 @@ impl Game {
                 self.boot.set_card_writes(false);
                 self.use_net_settings(&settings);
                 self.online_screens(true);
+                if let Some(cm) = self.coop_menu.as_mut() {
+                    cm.online_seats(&cfg.names, &cfg.colour_ids);
+                }
                 self.hold_pad = true;
                 let o = self.online.as_mut().expect("online");
                 o.settings = Some(settings);
-                if let Err(e) = o.joined(link, slot, host_udp, host_name) {
+                if let Err(e) = o.joined(me, cfg, peers) {
                     o.ended = Some(format!("Could not start: {e}"));
                 }
             }
@@ -1356,7 +1503,8 @@ impl Game {
             };
             // Online with the PC settings open: the game runs on with
             // nothing pressed (the menu has the buttons).
-            if online && (self.settings.open || self.online.as_ref().is_some_and(|o| o.typing.is_some())) {
+            let lobby = lobby_up_of(self.online.as_ref(), &self.lobby_ui);
+            if lobby || (online && (self.settings.open || self.online.as_ref().is_some_and(|o| o.typing.is_some()))) {
                 pad = Default::default();
                 pad.sticks = [0x80; 4];
                 pad.connected = true;
@@ -1443,7 +1591,10 @@ impl Game {
             pad.buttons |= self.diff.before_frame(&pad, self.menus.pos, moved, clicked);
             // Co-op from the title: its screen takes the input while open.
             if let Some(cm) = &mut self.coop_menu {
-                cm.set_enabled(self.controls.coop_title && self.online.is_none());
+                // Online, the host's new game starts through the title's
+                // co-op line too.
+                let starting = self.online.as_ref().is_some_and(|o| matches!(o.phase, crate::online::Phase::Starting));
+                cm.set_enabled((self.controls.coop_title && self.online.is_none()) || starting);
                 cm.extras = crate::coop_menu::Extras {
                     kills: self.controls.coop_kills,
                     colours: self.controls.coop_colours,
@@ -1691,6 +1842,9 @@ impl Game {
             if online {
                 // Online: this PC's player, sent to the other PC; the
                 // session puts everyone's input in before each frame.
+                if let Some(t) = self.online_test.as_mut() {
+                    pad = t.pad(pad);
+                }
                 net_input = Some(sor_net::NetInput::pad(&pad).with_host(m));
             } else {
                 m.plat.pads.set_input(0, pad);
@@ -1799,7 +1953,8 @@ impl Game {
         }
         let saved = self.boot.machine().and_then(|m| m.pc_save.saved.take());
         if let (Some(_), Some(o)) = (saved, self.online_back.as_ref().and(self.online.as_ref())) {
-            self.say(format!("{}'s game saved (on their PC)", o.peer));
+            let host = o.config.as_ref().and_then(|c| c.names.first().cloned()).unwrap_or_else(|| "The host".into());
+            self.say(format!("{host}'s game saved (on their PC)"));
         } else if let Some(f) = saved {
             self.say(format!("Progress saved (save {})", f + 1));
         }
@@ -2534,6 +2689,16 @@ impl Game {
             }
             self.coop_menu_shown = cm.shown;
         }
+        let lobby_up = lobby_up_of(self.online.as_ref(), &self.lobby_ui);
+        if lobby_up {
+            let v = lobby_view_of(self.online.as_ref(), self.coop_menu.as_ref());
+            if let Some(canvas) = self.lobby_ui.paint(w, h, &v) {
+                gpu.lobby_ui.upload(&gpu.rt.device, &gpu.rt.queue, &canvas, 0, 0);
+            }
+        } else if self.lobby_shown {
+            self.lobby_ui.dirty();
+        }
+        self.lobby_shown = lobby_up;
         if let Some((canvas, x, y)) = self.browser.paint(w, h, gpu.settings.menu_rect(w, h)) {
             gpu.browser_ui.upload(&gpu.rt.device, &gpu.rt.queue, &canvas, x, y);
         }
@@ -2931,6 +3096,7 @@ impl Game {
             || self.start_shown
             || self.title_shown.0
             || self.coop_menu_shown
+            || self.lobby_shown
             || self.modern.photo.is_some();
         if gpu.fg.as_ref().is_some_and(|f| !f.wants_present(fg_picture, fg_plain)) {
             return;
@@ -2943,7 +3109,7 @@ impl Game {
         }
         // Online: the status line, recent chat and the line being typed
         // join the toast.
-        let online_text = self.online.as_ref().map(|o| {
+        let online_text = self.online.as_ref().filter(|o| o.playing()).map(|o| {
             let mut t = o.status();
             for (who, line, at) in &o.chat {
                 if at.elapsed() < std::time::Duration::from_secs(12) {
@@ -2975,6 +3141,7 @@ impl Game {
         let title_pulse = self.title.as_ref().map_or(1.0, |t| t.pulse);
         let browser_shown = self.browser_shown;
         let start_shown = self.start_shown;
+        let lobby_shown = self.lobby_shown;
         let dbg = &self.debug;
         self.timing.time(Part::Show, || {
             let mut enc = gpu.rt.device
@@ -3066,6 +3233,10 @@ impl Game {
             if coop_menu_shown {
                 let size = (gpu.config.width, gpu.config.height);
                 gpu.coop_menu_ui.draw(&gpu.rt.queue, &mut enc, &view, size, 0.0);
+            }
+            if lobby_shown {
+                let size = (gpu.config.width, gpu.config.height);
+                gpu.lobby_ui.draw(&gpu.rt.queue, &mut enc, &view, size, 0.0);
             }
             if start_shown {
                 // Over everything the game and the menus drew: the window
@@ -3165,8 +3336,19 @@ impl ApplicationHandler for Game {
                 ..
             } => {
                 let pressed = state == ElementState::Pressed;
+                if matches!(code, KeyCode::ShiftLeft | KeyCode::ShiftRight) {
+                    self.shift = pressed;
+                }
+                // The lobby's name / address rows being typed.
+                if pressed && self.lobby_ui.editing.is_some() && !self.settings.open {
+                    if let Some(act) = self.lobby_ui.key(code, self.shift) {
+                        self.lobby_act(act);
+                        return;
+                    }
+                }
                 // Online chat: T starts a line, Enter sends it, Esc drops it.
-                if let Some(o) = self.online.as_mut().filter(|o| o.playing() && !self.settings.open) {
+                let lobby = self.lobby_up();
+                if let Some(o) = self.online.as_mut().filter(|o| (o.playing() || (lobby && !matches!(o.phase, crate::online::Phase::Connecting(_)))) && !self.settings.open) {
                     if let Some(t) = o.typing.as_mut() {
                         if pressed {
                             match code {
@@ -3443,6 +3625,7 @@ impl ApplicationHandler for Game {
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         self.perf_test_step(el);
+        self.online_test_step(el);
         self.options_test_step(el);
         let Some(gpu) = &self.gpu else { return };
         // The frame cap: sleep (still taking input) until close to the
@@ -3615,6 +3798,135 @@ impl Game {
             _ => {}
         }
     }
+}
+
+impl Game {
+    /// `SOR_ONLINE_TEST`: hosts or joins on its own, prints the session's
+    /// numbers, quits (see `crate::online_test`).
+    fn online_test_step(&mut self, el: &ActiveEventLoop) {
+        let Some(t) = self.online_test.as_ref() else { return };
+        let waited = t.since.elapsed().as_secs_f64();
+        let ready = self.gpu.is_some() && self.boot.state == RunState::Running;
+        match t.phase {
+            0 if t.host && waited >= 10.0 && ready => {
+                let path = std::path::PathBuf::from(&t.target);
+                if let Some(p) = t.port {
+                    self.controls.online_port = p;
+                }
+                match self.load_snapshot(&path) {
+                    Ok(()) => println!("online test: loaded {}", path.display()),
+                    Err(e) => {
+                        eprintln!("online test: {e}");
+                        return el.exit();
+                    }
+                }
+                self.online_host();
+                if let Some(o) = self.online.as_mut() {
+                    // The snapshot is a game in progress: everyone joins it.
+                    o.set_mode(crate::online_lobby::MODE_HERE);
+                }
+                println!("online test: hosting: {}", self.online.as_ref().map_or("failed".into(), |o| o.status()));
+                let t = self.online_test.as_mut().expect("checked");
+                t.phase = 1;
+                t.since = std::time::Instant::now();
+            }
+            0 if !t.host && waited >= 20.0 && ready => {
+                let target = t.target.clone();
+                if let Some(p) = t.port {
+                    self.controls.online_port = p;
+                }
+                self.controls.online_address = target.clone();
+                self.online_join();
+                println!("online test: joining {target}: {}", self.online.as_ref().map_or("failed".into(), |o| o.status()));
+                let t = self.online_test.as_mut().expect("checked");
+                t.phase = 1;
+                t.since = std::time::Instant::now();
+            }
+            1 => {
+                let full = self.online.as_ref().is_some_and(|o| o.host && matches!(o.phase, crate::online::Phase::Lobby) && o.seated() >= 2);
+                if full {
+                    println!("online test: a friend is in the lobby: begin");
+                    self.lobby_act(crate::online_lobby::Act::Begin);
+                }
+                if self.online.as_ref().is_some_and(|o| o.playing()) {
+                    println!("online test: playing");
+                    let t = self.online_test.as_mut().expect("checked");
+                    t.phase = 2;
+                    t.since = std::time::Instant::now();
+                } else if self.online.is_none() || waited >= 180.0 {
+                    println!("online test: never started ({})", if self.online.is_none() { "session ended" } else { "timed out" });
+                    el.exit();
+                }
+            }
+            2 => {
+                let print = t.last_print.elapsed().as_secs_f64() >= 5.0;
+                let done = waited >= t.seconds;
+                if print || done {
+                    let line = match self.online.as_ref() {
+                        Some(o) => {
+                            let s = o.net.as_ref().map(|n| format!("{:?}", n.stats)).unwrap_or_default();
+                            format!("{} | game frame {} | {s}", o.status(), self.boot.frames)
+                        }
+                        None => "session ended".into(),
+                    };
+                    println!("online test: {:.0} s: {line}", waited);
+                    self.online_test.as_mut().expect("checked").last_print = std::time::Instant::now();
+                }
+                if done || self.online.is_none() {
+                    println!("online test: done");
+                    if let Some(o) = self.online.as_mut() {
+                        o.leave();
+                    }
+                    let t = self.online_test.as_mut().expect("checked");
+                    t.phase = 3;
+                    t.since = std::time::Instant::now();
+                }
+            }
+            3 if waited >= 3.0 => el.exit(),
+            _ => {}
+        }
+    }
+}
+
+
+/// The lobby screen (or the join form) is up.
+fn lobby_up_of(online: Option<&crate::online::Online>, ui: &crate::online_lobby::LobbyUi) -> bool {
+    ui.form.is_some() || online.is_some_and(|o| o.in_lobby())
+}
+
+/// What the lobby screen shows.
+fn lobby_view_of(online: Option<&crate::online::Online>, cm: Option<&crate::coop_menu::CoopMenu>) -> crate::online_lobby::View {
+    use crate::online::Phase;
+    let mut v = crate::online_lobby::View::default();
+    let Some(o) = online else { return v };
+    v.host = o.host;
+    v.me = o.me;
+    for k in 0..4 {
+        v.seats[k] = o.lobby.seats.get(k).and_then(|s| s.as_ref()).map(|s| (s.name.clone(), s.colour));
+    }
+    v.mode = o.lobby.mode;
+    let at_title = cm.is_some_and(|c| c.at_title);
+    v.modes = [at_title, at_title, at_title, !at_title];
+    v.starting = o.lobby.starting || !matches!(o.phase, Phase::Lobby | Phase::Connecting(_));
+    let n = o.seated();
+    v.status = match &o.phase {
+        Phase::Connecting(_) => "Connecting to the host...".into(),
+        Phase::Lobby if o.lobby.starting => "The host has begun: the game is on its way...".into(),
+        Phase::Lobby if o.host && n < 2 => "Waiting for friends to join".into(),
+        Phase::Lobby if o.host => "Pick the mode, then Begin".into(),
+        Phase::Lobby => "The host picks the mode and begins".into(),
+        Phase::Starting | Phase::Sending(_) => "Starting: getting the game ready for everyone...".into(),
+        Phase::Arrived(_) => "Loading the host's game...".into(),
+        Phase::Playing => String::new(),
+    };
+    if o.host {
+        let port = o.port;
+        let home = crate::online::local_ip().map_or(String::new(), |a| format!(" (same house: {a}:{port})"));
+        v.address = format!("Friends join your internet address, port {port}{home}. Your router must pass port {port} (TCP and UDP) to this PC.");
+    }
+    v.chat = o.chat.iter().map(|(w, t, _)| (w.clone(), t.clone())).collect();
+    v.typing = o.typing.clone();
+    v
 }
 
 /// Ticks Select is held to open the travel map in the hub (0.5 s).
