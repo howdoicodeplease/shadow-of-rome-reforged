@@ -448,8 +448,11 @@ impl Renderer {
             // tracing's composite, sky, photo, ground effects) scale by
             // `psm`: with the made-up Z32 the ray-traced light matched no
             // pixel and never showed.
-            if let Some(d) = self.depths.get_mut(&zkey) {
-                d.psm = ctx.zbuf.psm();
+            // SOR_PC_DEPTH_PSM=0: the old made-up Z32 (test switch).
+            if std::env::var("SOR_PC_DEPTH_PSM").map_or(true, |v| v.trim() != "0") {
+                if let Some(d) = self.depths.get_mut(&zkey) {
+                    d.psm = ctx.zbuf.psm();
+                }
             }
             return Prep { key, zkey, tw, th, zmsk: ctx.zbuf.zmsk(), zpsm: ctx.zbuf.psm(), kx: squeeze / fov, ky: 1.0 / fov, offset };
         }
