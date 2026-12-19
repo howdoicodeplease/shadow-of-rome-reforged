@@ -284,6 +284,122 @@ impl CallHook for ModeHooks {
         "coop modes"
     }
 
+    fn net_save(&self, w: &mut sor_platform::Writer) -> bool {
+        let s = lock(&self.st);
+        w.u8(s.mode as u8);
+        w.u32(s.wave);
+        w.u32(s.spawned);
+        w.u8(s.max_alive);
+        w.len(s.placed.len());
+        for p in &s.placed {
+            w.len(p.int.len());
+            for v in &p.int {
+                w.u64(*v);
+            }
+            w.len(p.float.len());
+            for v in &p.float {
+                w.u32(v.to_bits());
+            }
+            for v in &p.pos {
+                w.u32(v.to_bits());
+            }
+            w.u8(p.file_id);
+        }
+        w.u32(s.quiet);
+        for v in s.score {
+            w.u8(v);
+        }
+        w.u8(s.fighters);
+        w.u32(s.round);
+        w.u8(match s.round_result {
+            None => 0,
+            Some(None) => 1,
+            Some(Some(p)) => 2 + p,
+        });
+        w.u8(s.match_winner.map_or(0xff, |p| p));
+        for v in s.matches {
+            w.u32(v);
+        }
+        w.u32(s.pause);
+        w.bool(s.start.is_some());
+        for p in s.start.unwrap_or_default() {
+            for v in p {
+                w.u32(v.to_bits());
+            }
+        }
+        true
+    }
+
+    fn net_load(&mut self, r: &mut sor_platform::Reader<'_>) -> Result<(), sor_platform::SnapError> {
+        let f = |r: &mut sor_platform::Reader<'_>| r.u32().map(Ps2F32::from_bits);
+        let mode = match r.u8()? {
+            1 => Mode::Waves,
+            2 => Mode::Versus,
+            _ => Mode::Off,
+        };
+        let (wave, spawned, max_alive) = (r.u32()?, r.u32()?, r.u8()?);
+        let n = r.len(4096)?;
+        let mut placed = Vec::with_capacity(n);
+        for _ in 0..n {
+            let k = r.len(64)?;
+            let mut int = Vec::with_capacity(k);
+            for _ in 0..k {
+                int.push(r.u64()?);
+            }
+            let k = r.len(64)?;
+            let mut float = Vec::with_capacity(k);
+            for _ in 0..k {
+                float.push(f(r)?);
+            }
+            let pos = [f(r)?, f(r)?, f(r)?];
+            placed.push(Placed { int, float, pos, file_id: r.u8()? });
+        }
+        let quiet = r.u32()?;
+        let score = [r.u8()?, r.u8()?, r.u8()?, r.u8()?];
+        let (fighters, round) = (r.u8()?, r.u32()?);
+        let round_result = match r.u8()? {
+            0 => None,
+            1 => Some(None),
+            p => Some(Some(p - 2)),
+        };
+        let match_winner = match r.u8()? {
+            0xff => None,
+            p => Some(p),
+        };
+        let matches = [r.u32()?, r.u32()?, r.u32()?, r.u32()?];
+        let pause = r.u32()?;
+        let has_start = r.bool()?;
+        let mut start = [[Ps2F32::from_bits(0); 3]; 4];
+        for p in &mut start {
+            for v in p {
+                *v = f(r)?;
+            }
+        }
+        let mut s = lock(&self.st);
+        let log = std::mem::take(&mut s.log);
+        let test_reach = s.test_reach;
+        *s = ModeState {
+            mode, wave, spawned, max_alive, log, placed, quiet, score, fighters, round, round_result, match_winner, matches, pause, test_reach,
+            start: has_start.then_some(start),
+        };
+        Ok(())
+    }
+
+    fn rewind_save(&self) -> Option<Box<dyn std::any::Any + Send>> {
+        let mut s = lock(&self.st).clone();
+        s.log = Vec::new();
+        Some(Box::new(s))
+    }
+
+    fn rewind_load(&mut self, state: &(dyn std::any::Any + Send)) {
+        if let Some(s) = state.downcast_ref::<ModeState>() {
+            let mut st = lock(&self.st);
+            let log = std::mem::take(&mut st.log);
+            let test_reach = st.test_reach;
+            *st = ModeState { log, test_reach, ..s.clone() };
+        }
+    }
+
     fn addrs(&self) -> Vec<u32> {
         vec![CHARACTER_SET, ALL_DIE_CHECK, ALL_KILL_CHECK, SCENE_DIE_CNT_GET, PLAYER_MOVE, AREA_INIT, HIT_CHECK, LOCK_AUTO, LOCK_MANUAL]
     }

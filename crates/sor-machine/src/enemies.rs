@@ -333,6 +333,31 @@ impl CallHook for EnemyHooks {
         "more-enemies"
     }
 
+    fn net_save(&self, w: &mut sor_platform::Writer) -> bool {
+        let s = *self.stats();
+        w.u64(s.placed);
+        w.u64(s.added);
+        w.u64(s.refused);
+        w.u64(s.kept);
+        true
+    }
+
+    fn net_load(&mut self, r: &mut sor_platform::Reader<'_>) -> Result<(), sor_platform::SnapError> {
+        let s = Stats { placed: r.u64()?, added: r.u64()?, refused: r.u64()?, kept: r.u64()? };
+        *self.stats() = s;
+        Ok(())
+    }
+
+    fn rewind_save(&self) -> Option<Box<dyn std::any::Any + Send>> {
+        Some(Box::new(*self.stats()))
+    }
+
+    fn rewind_load(&mut self, state: &(dyn std::any::Any + Send)) {
+        if let Some(s) = state.downcast_ref::<Stats>() {
+            *self.stats() = *s;
+        }
+    }
+
     fn addrs(&self) -> Vec<u32> {
         vec![CHARACTER_SET, ENEMY_SET_BY_FILE, APPEND_CHARACTER_SET]
     }

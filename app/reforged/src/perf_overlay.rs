@@ -287,8 +287,9 @@ fn paint(
         Level::Full => 330.0,
     } * k;
     let width = if graph { width.max(300.0 * k) } else { width };
+    // The toast may hold several lines (online: status and chat).
     let width = match toast {
-        Some(t) => width.max(Canvas::measure(fonts, Face::Belleza, fs, t) + 2.0 * pad),
+        Some(t) => t.lines().fold(width, |w, l| w.max(Canvas::measure(fonts, Face::Belleza, fs, l) + 2.0 * pad)),
         None => width,
     };
 
@@ -335,7 +336,7 @@ fn paint(
     }
 
     let head = if level != Level::Off { 34.0 * k } else { 0.0 };
-    let toast_h = if toast.is_some() { row } else { 0.0 };
+    let toast_h = toast.map_or(0.0, |t| row * t.lines().count().max(1) as f32);
     let rows_h: f32 = rows.iter().map(|r| if r.is_some() { row } else { 9.0 * k }).sum();
     let panel_h = if level == Level::Off && toast.is_none() { 0.0 } else { pad + toast_h + head + rows_h + pad * 0.6 };
     let gap = if panel_h > 0.0 { 8.0 * k } else { 0.0 };
@@ -349,7 +350,9 @@ fn paint(
         c.rrect_line(0.0, 0.0, width, panel_h, r, 1.0, EDGE);
         let mut y = pad;
         if let Some(t) = toast {
-            c.text(fonts, Face::Belleza, fs, pad, y + fs, t, TEXT);
+            for (i, l) in t.lines().enumerate() {
+                c.text(fonts, Face::Belleza, fs, pad, y + fs + row * i as f32, l, TEXT);
+            }
             y += toast_h;
         }
         if level != Level::Off {

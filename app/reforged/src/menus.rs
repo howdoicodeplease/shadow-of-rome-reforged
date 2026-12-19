@@ -281,6 +281,9 @@ pub struct MenuMouse {
     /// rows. `overlay_input` is this tick's (moved, clicked) for it.
     pub difficulty_overlay: bool,
     pub overlay_input: (bool, bool),
+    /// Online co-op: the pointer does not move the game's cursors (what
+    /// one PC alone writes would make the two games drift apart).
+    pub online: bool,
     /// The PC save list (`crate::save_browser`) is up over the title: the
     /// pointer goes to it.
     pub browser_overlay: bool,
@@ -424,7 +427,7 @@ impl MenuMouse {
             self.overlay_input = (moved, clicked);
             return buttons;
         }
-        if !self.active(tick) {
+        if !self.active(tick) || self.online {
             return buttons;
         }
         let Some((menu, _)) = self.menu else { return buttons };

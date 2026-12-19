@@ -90,6 +90,58 @@ impl CallHook for StatsHooks {
         "coop-stats"
     }
 
+    fn net_save(&self, w: &mut sor_platform::Writer) -> bool {
+        let s = lock(&self.st);
+        w.bool(s.enabled);
+        for v in s.level.iter().chain(&s.total) {
+            w.u32(*v);
+        }
+        w.bool(s.last.is_some());
+        for v in s.last.unwrap_or_default() {
+            w.u32(v);
+        }
+        w.u32(s.last_seq);
+        w.u32(s.unknown);
+        true
+    }
+
+    fn net_load(&mut self, r: &mut sor_platform::Reader<'_>) -> Result<(), sor_platform::SnapError> {
+        let enabled = r.bool()?;
+        let mut v = [0u32; 8];
+        for x in &mut v {
+            *x = r.u32()?;
+        }
+        let has_last = r.bool()?;
+        let mut last = [0u32; 4];
+        for x in &mut last {
+            *x = r.u32()?;
+        }
+        let (last_seq, unknown) = (r.u32()?, r.u32()?);
+        let mut s = lock(&self.st);
+        s.enabled = enabled;
+        s.level.copy_from_slice(&v[..4]);
+        s.total.copy_from_slice(&v[4..]);
+        s.last = has_last.then_some(last);
+        s.last_seq = last_seq;
+        s.unknown = unknown;
+        Ok(())
+    }
+
+    fn rewind_save(&self) -> Option<Box<dyn std::any::Any + Send>> {
+        let mut s = lock(&self.st).clone();
+        s.log = Vec::new();
+        Some(Box::new(s))
+    }
+
+    fn rewind_load(&mut self, state: &(dyn std::any::Any + Send)) {
+        if let Some(s) = state.downcast_ref::<StatsState>() {
+            let mut st = lock(&self.st);
+            let log = std::mem::take(&mut st.log);
+            let probe = st.probe;
+            *st = StatsState { log, probe, ..s.clone() };
+        }
+    }
+
     fn addrs(&self) -> Vec<u32> {
         vec![DAMAGE_RESULT, AREA_INIT]
     }

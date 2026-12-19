@@ -4306,4 +4306,603 @@ let _ = {
 }
 m.leave(fp);
 }
+
+/// Resume variant of `main_loop_1e9eb0_body`: the parked call to 0x12e230 returns, then the
+/// rest runs as in the original (see `tools/resumegen`).
+pub(super) fn resume_1e9eb0_12e230(g: &mut dyn Guest, int: &[u64], float: &[Ps2F32]) -> (u64, Ps2F32) {
+let this: u32 = rt_arg(int, 0) as u32;
+resume_1e9eb0_12e230_body(&mut Mem::with_args(g, int, float), this);
+(0, Ps2F32::ZERO)
+}
+
+#[allow(unreachable_code, unused_labels, unused_variables, unused_mut, unused_assignments, non_snake_case, clippy::all)]
+fn resume_1e9eb0_12e230_body(m: &mut Mem<'_>, this: u32) {
+let fp = m.enter(0x10);
+#[allow(unused_assignments, unused_mut)]
+let mut sys_timer_add: i32  = 0i32;
+#[allow(unused_assignments, unused_mut)]
+let mut pReg: u32  = 0u32;
+m.reload();
+let mut __resumed = true;
+'l0: loop {
+if __resumed {
+__resumed = false;
+let _ = m.resume_call();
+if !((m.r_u32(0x4ea168u32) & 0x8000000u32) != 0) {
+            {
+                let __t42: u32 = 0x4d3610u32;
+                {
+                    let _ = m.call(0x14d590, &[rt::sx(__t42)], &[]);
+                }
+            };
+            {
+                let __t43: u32 = 0x4f0830u32;
+                {
+                    let _ = m.call(0x218dd0, &[rt::sx(__t43)], &[]);
+                }
+            };
+            {
+                let __t44: u32 = 0x4b1c20u32;
+                {
+                    let _ = m.call(0x2b2400, &[rt::sx(__t44)], &[]);
+                }
+            };
+            {
+                let __t45: u32 = 0x4c3520u32;
+                {
+                    let _ = m.call(0x13cf90, &[rt::sx(__t45)], &[]);
+                }
+            };
+            {
+                let __t46: u32 = 0x568840u32;
+                {
+                    let _ = m.call(0x3e5080, &[rt::sx(__t46)], &[]);
+                }
+            };
+            {
+                let __t47: u32 = this;
+                {
+                    let _ = m.call(0x1e7f00, &[rt::sx(__t47)], &[]);
+                }
+            };
+            {
+                let __t48: u32 = 0x4f07f0u32;
+                let __t49: u32 = 12u32;
+                {
+                    let _ = m.call(0x137850, &[rt::sx(__t48), rt::sx(__t49)], &[]);
+                }
+            };
+            {
+                let __t50: u32 = 0x4f0810u32;
+                let __t51: u32 = 5u32;
+                {
+                    let _ = m.call(0x137850, &[rt::sx(__t50), rt::sx(__t51)], &[]);
+                }
+            };
+            {
+                let __t52: u32 = 0x4f0820u32;
+                let __t53: u32 = 9u32;
+                {
+                    let _ = m.call(0x137850, &[rt::sx(__t52), rt::sx(__t53)], &[]);
+                }
+            };
+            pReg = m.r_u32(this.wrapping_add(0x212c /* classSYSTEM::m212c */));
+            if (pReg != 0) {
+                m.w_u32(pReg /* REG::mTag */, 0x80000000u32);
+                m.w_u32(pReg.wrapping_add(4 /* REG::mAttr */), 0x4100047u32);
+                m.w_u64(pReg.wrapping_add(8 /* REG::mData */), 0x517fdu64);
+                {
+                    let __t54: u32 = 0x4f0800u32;
+                    let __t55: u32 = pReg;
+                    let __t56: u32 = 0u32;
+                    {
+                        let _ = m.call(
+                            0x1378e0,
+                            &[rt::sx(__t54), rt::sx(__t55), rt::sx(__t56)],
+                            &[],
+                        );
+                    }
+                };
+                m.w_u32(pReg.wrapping_add(0x10) /* REG::mTag */, 0x80000000u32);
+                m.w_u32(
+                    (pReg.wrapping_add(0x10)).wrapping_add(4 /* REG::mAttr */),
+                    0x4100048u32,
+                );
+                m.w_u64(
+                    (pReg.wrapping_add(0x10)).wrapping_add(8 /* REG::mData */),
+                    0x5020bu64,
+                );
+                {
+                    let __t57: u32 = 0x4f0800u32;
+                    let __t58: u32 = pReg.wrapping_add(0x10);
+                    let __t59: u32 = 0u32;
+                    {
+                        let _ = m.call(
+                            0x1378e0,
+                            &[rt::sx(__t57), rt::sx(__t58), rt::sx(__t59)],
+                            &[],
+                        );
+                    }
+                };
+            }
+            {
+                let __t60: u32 = 0x4f0800u32;
+                let __t61: u32 = 16u32;
+                {
+                    let _ = m.call(0x137850, &[rt::sx(__t60), rt::sx(__t61)], &[]);
+                }
+            };
+            {
+                let __a = this.wrapping_add(0x30 /* classSYSTEM::m30 */);
+                let __v = m.r_i32(this.wrapping_add(0x44 /* classSYSTEM::m44 */));
+                m.w_i32(__a, __v);
+            }
+            {
+                let __a = (this.wrapping_add(0x30 /* classSYSTEM::m30 */)).wrapping_add(4);
+                let __v = m.r_i32((this.wrapping_add(0x44 /* classSYSTEM::m44 */)).wrapping_add(4));
+                m.w_i32(__a, __v);
+            }
+            {
+                let __a = (this.wrapping_add(0x30 /* classSYSTEM::m30 */)).wrapping_add(8);
+                let __v = m.r_i32((this.wrapping_add(0x44 /* classSYSTEM::m44 */)).wrapping_add(8));
+                m.w_i32(__a, __v);
+            }
+            {
+                let __a = (this.wrapping_add(0x30 /* classSYSTEM::m30 */)).wrapping_add(0xc);
+                let __v =
+                    m.r_i32((this.wrapping_add(0x44 /* classSYSTEM::m44 */)).wrapping_add(0xc));
+                m.w_i32(__a, __v);
+            }
+            {
+                let __a = (this.wrapping_add(0x30 /* classSYSTEM::m30 */)).wrapping_add(0x10);
+                let __v =
+                    m.r_i32((this.wrapping_add(0x44 /* classSYSTEM::m44 */)).wrapping_add(0x10));
+                m.w_i32(__a, __v);
+            }
+        }
+let _ = {
+            let __t62: i32 = 0i32;
+            let __t63: i32 = 0i32;
+            (m.call(0x1011c8, &[__t62 as i64 as u64, __t63 as i64 as u64], &[])
+                .0 as i32)
+        };
+} else {
+m.step();
+if (({
+            let __t3: u32 = 0x4bd720u32;
+            let __t4: u32 = 1u32;
+            (m.call(0x12e0e0, &[rt::sx(__t3), rt::sx(__t4)], &[]).0 as i32)
+        } != 0i32)
+            && ((m.r_u32(0x4bd774u32) as u32) == (0x144150u32 as u32)))
+        {
+            {
+                let __t5 = this.wrapping_add(0x2bf0 /* classSYSTEM::m2bf0 */);
+                {
+                    let __a = __t5;
+                    let __v = (m.r_u32(__t5) | 1u32);
+                    m.w_u32(__a, __v);
+                }
+            }
+        } else {
+            {
+                let __t6 = this.wrapping_add(0x2bf0 /* classSYSTEM::m2bf0 */);
+                {
+                    let __a = __t6;
+                    let __v = (m.r_u32(__t6) & 0xfffffffeu32);
+                    m.w_u32(__a, __v);
+                }
+            }
+        }
+if (({
+            let __t7: u32 = 0x4bd720u32;
+            let __t8: u32 = 2u32;
+            (m.call(0x12e0e0, &[rt::sx(__t7), rt::sx(__t8)], &[]).0 as i32)
+        } != 0)
+            && ((m.r_u32(0x4bd7b4u32) as u32) == (0x2ee6e0u32 as u32)))
+        {
+            {
+                let __t9 = this.wrapping_add(0x2bf0 /* classSYSTEM::m2bf0 */);
+                {
+                    let __a = __t9;
+                    let __v = (m.r_u32(__t9) | 2u32);
+                    m.w_u32(__a, __v);
+                }
+            }
+        } else {
+            {
+                let __t10 = this.wrapping_add(0x2bf0 /* classSYSTEM::m2bf0 */);
+                {
+                    let __a = __t10;
+                    let __v = (m.r_u32(__t10) & 0xfffffffdu32);
+                    m.w_u32(__a, __v);
+                }
+            }
+        }
+{
+            let __a = 0x4ec270u32;
+            let __v = ((((m.r_u32(0x4ec270u32)).wrapping_shl(1u32))
+                .wrapping_add((m.r_u32(0x4ec270u32)).wrapping_shr(31u32)))
+            .wrapping_add(1u32)
+                ^ 0x873ca9e5u32);
+            m.w_u32(__a, __v);
+        }
+m.w_i32(this /* classSYSTEM::m0 */, 0i32);
+m.w_u8(this.wrapping_add(9 /* classSYSTEM::m9 */), 1u8);
+{
+            let __t11 = this.wrapping_add(0xc /* classSYSTEM::mC */);
+            {
+                let __a = __t11;
+                let __v = (m.r_i32(__t11)).wrapping_add(1i32);
+                m.w_i32(__a, __v);
+            }
+        }
+'l1: while (m.r_i32(this /* classSYSTEM::m0 */) == 0i32) {
+            m.step();
+        }
+sys_timer_add = ((!((m.r_u32(0x4ea198u32) & 0x80000000u32) != 0) as u8) as i32);
+{
+            let __a = 0x552658u32;
+            let __v = (m.r_i32(0x552658u32)).wrapping_add(1i32);
+            m.w_i32(__a, __v);
+        }
+{
+            let __a = 0x4be314u32;
+            let __v = (m.r_i32(0x4be314u32)).wrapping_add(1i32);
+            m.w_i32(__a, __v);
+        }
+if (((m.r_u8(0x551402u32) as i32) == 2i32)
+            && (rt::rem_u32(
+                m.r_u32(this.wrapping_add(0x2bf4 /* classSYSTEM::m2bf4 */)),
+                5u32,
+            ) == 0u32))
+        {
+            {
+                let __a = 0x552658u32;
+                let __v = (m.r_i32(0x552658u32)).wrapping_add(1i32);
+                m.w_i32(__a, __v);
+            }
+            {
+                let __a = 0x4be314u32;
+                let __v = (m.r_i32(0x4be314u32)).wrapping_add(1i32);
+                m.w_i32(__a, __v);
+            }
+        }
+{
+            let __t12 = this.wrapping_add(0x2bf8 /* classSYSTEM::m2bf8 */);
+            {
+                let __a = __t12;
+                let __v = (m.r_i32(__t12)).wrapping_add(1i32);
+                m.w_i32(__a, __v);
+            }
+        }
+{
+            let __t13 = this.wrapping_add(0x2bf4 /* classSYSTEM::m2bf4 */);
+            {
+                let __a = __t13;
+                let __v = (m.r_u32(__t13)).wrapping_add((sys_timer_add as u32));
+                m.w_u32(__a, __v);
+            }
+        }
+{
+            let __t14: u32 = this;
+            {
+                let _ = m.call(0x1e79d0, &[rt::sx(__t14)], &[]);
+            }
+        };
+{
+            let __t15: u32 = this.wrapping_add(off!(classSYSTEM, mDisplay_list));
+            let __t16: u32 = (m.r_u8(this.wrapping_add(0xa /* classSYSTEM::mA */)) as u32);
+            {
+                let _ = m.call(0x21eb10, &[rt::sx(__t15), rt::sx(__t16)], &[]);
+            }
+        };
+{
+            let __t17 = this.wrapping_add(0xa /* classSYSTEM::mA */);
+            {
+                let __a = __t17;
+                let __v = (((m.r_u8(__t17) as i32) ^ 1i32) as u8);
+                m.w_u8(__a, __v);
+            }
+        }
+{
+            let __t18: u32 = this.wrapping_add(off!(classSYSTEM, mDisplay_list));
+            let __t19: u32 = (m.r_u8(this.wrapping_add(0xa /* classSYSTEM::mA */)) as u32);
+            {
+                let _ = m.call(0x21ec60, &[rt::sx(__t18), rt::sx(__t19)], &[]);
+            }
+        };
+{
+            let __a = this.wrapping_add(0x2bfc /* classSYSTEM::m2bfc */);
+            let __v = ((if (m.r_u8(this.wrapping_add(0xa /* classSYSTEM::mA */)) != 0) {
+                0x7a0000i32
+            } else {
+                0x918000i32
+            }) as u32);
+            m.w_u32(__a, __v);
+        }
+{
+            let __a = this.wrapping_add(0x2c00 /* classSYSTEM::m2c00 */);
+            let __v = ((if (m.r_u8(this.wrapping_add(0xa /* classSYSTEM::mA */)) != 0) {
+                0x918000i32
+            } else {
+                0xa90000i32
+            }) as u32);
+            m.w_u32(__a, __v);
+        }
+m.w_u64((fp + 0) /* QWORD::I64 */, 0x80000u64);
+m.w_u64(((fp + 0)/* QWORD::I64 */).wrapping_add(8), 76u64);
+let _ = {
+            let __t20: u32 = this;
+            let __t21: u32 = (fp + 0);
+            let __t22: u32 = 13u32;
+            (m.call(
+                0x1e8b40,
+                &[rt::sx(__t20), rt::sx(__t21), rt::sx(__t22)],
+                &[],
+            )
+            .0 as u32)
+        };
+{
+            let __t23 = (fp + 0) /* QWORD::I64 */;
+            {
+                let __a = __t23;
+                let __v = (m.r_u64(__t23) | 0xff00000000000000u64);
+                m.w_u64(__a, __v);
+            }
+        }
+let _ = {
+            let __t24: u32 = this;
+            let __t25: u32 = (fp + 0);
+            let __t26: u32 = 12u32;
+            (m.call(
+                0x1e8b40,
+                &[rt::sx(__t24), rt::sx(__t25), rt::sx(__t26)],
+                &[],
+            )
+            .0 as u32)
+        };
+{
+            let __t27: u32 = this;
+            {
+                let _ = m.call(0x1e92d0, &[rt::sx(__t27)], &[]);
+            }
+        };
+{
+            let __t28: u32 = 0x504cc0u32;
+            {
+                let _ = m.call(0x22cf50, &[rt::sx(__t28)], &[]);
+            }
+        };
+{
+            let __t29: u32 = 0x4c3520u32;
+            {
+                let _ = m.call(0x13d000, &[rt::sx(__t29)], &[]);
+            }
+        };
+{
+            let __t30: u32 = 0x4e6980u32;
+            {
+                let _ = m.call(0x158d10, &[rt::sx(__t30)], &[]);
+            }
+        };
+m.w_i32(0x10003010u32, 4i32);
+{
+            let __t31: u32 = 0x4d3610u32;
+            let __t32: u32 = (m.r_u8(this.wrapping_add(0xa /* classSYSTEM::mA */)) as u32);
+            {
+                let _ = m.call(0x14d740, &[rt::sx(__t31), rt::sx(__t32)], &[]);
+            }
+        };
+{
+            let __t33: u32 = 0x4f07f0u32;
+            {
+                let _ = m.call(0x137930, &[rt::sx(__t33)], &[]);
+            }
+        };
+{
+            let __t34: u32 = 0x4f0800u32;
+            {
+                let _ = m.call(0x137930, &[rt::sx(__t34)], &[]);
+            }
+        };
+{
+            let __t35: u32 = 0x4f0810u32;
+            {
+                let _ = m.call(0x137930, &[rt::sx(__t35)], &[]);
+            }
+        };
+{
+            let __t36: u32 = 0x4f0820u32;
+            {
+                let _ = m.call(0x137930, &[rt::sx(__t36)], &[]);
+            }
+        };
+{
+            let __a = this.wrapping_add(0x2128 /* classSYSTEM::m2128 */);
+            let __v = {
+                let __t37: u32 = 128u32;
+                main_loop_1e9eb0__packet_alloc(m, __t37)
+            };
+            m.w_u32(__a, __v);
+        }
+{
+            let __a = this.wrapping_add(0x212c /* classSYSTEM::m212c */);
+            let __v = {
+                let __t38: u32 = 32u32;
+                main_loop_1e9eb0__packet_alloc(m, __t38)
+            };
+            m.w_u32(__a, __v);
+        }
+{
+            let __t39: u32 = 0x4bc400u32;
+            {
+                let _ = m.call(0x12dd40, &[rt::sx(__t39)], &[]);
+            }
+        };
+if !(({
+            let __t40: u32 = 0x4bc400u32;
+            (m.call(0x12c9c0, &[rt::sx(__t40)], &[]).0 as i32)
+        } & 1i32)
+            != 0)
+        {
+            {
+                let __a = 0x4ea16cu32;
+                let __v = (m.r_u32(0x4ea16cu32) | 0x2000u32);
+                m.w_u32(__a, __v);
+            }
+        } else {
+            {
+                let __a = 0x4ea16cu32;
+                let __v = (m.r_u32(0x4ea16cu32) & 0xffffdfffu32);
+                m.w_u32(__a, __v);
+            }
+        }
+{
+            let __t41: u32 = 0x4bd720u32;
+            {
+                let _ = m.call(0x12e230, &[rt::sx(__t41)], &[]);
+            }
+        };
+if !((m.r_u32(0x4ea168u32) & 0x8000000u32) != 0) {
+            {
+                let __t42: u32 = 0x4d3610u32;
+                {
+                    let _ = m.call(0x14d590, &[rt::sx(__t42)], &[]);
+                }
+            };
+            {
+                let __t43: u32 = 0x4f0830u32;
+                {
+                    let _ = m.call(0x218dd0, &[rt::sx(__t43)], &[]);
+                }
+            };
+            {
+                let __t44: u32 = 0x4b1c20u32;
+                {
+                    let _ = m.call(0x2b2400, &[rt::sx(__t44)], &[]);
+                }
+            };
+            {
+                let __t45: u32 = 0x4c3520u32;
+                {
+                    let _ = m.call(0x13cf90, &[rt::sx(__t45)], &[]);
+                }
+            };
+            {
+                let __t46: u32 = 0x568840u32;
+                {
+                    let _ = m.call(0x3e5080, &[rt::sx(__t46)], &[]);
+                }
+            };
+            {
+                let __t47: u32 = this;
+                {
+                    let _ = m.call(0x1e7f00, &[rt::sx(__t47)], &[]);
+                }
+            };
+            {
+                let __t48: u32 = 0x4f07f0u32;
+                let __t49: u32 = 12u32;
+                {
+                    let _ = m.call(0x137850, &[rt::sx(__t48), rt::sx(__t49)], &[]);
+                }
+            };
+            {
+                let __t50: u32 = 0x4f0810u32;
+                let __t51: u32 = 5u32;
+                {
+                    let _ = m.call(0x137850, &[rt::sx(__t50), rt::sx(__t51)], &[]);
+                }
+            };
+            {
+                let __t52: u32 = 0x4f0820u32;
+                let __t53: u32 = 9u32;
+                {
+                    let _ = m.call(0x137850, &[rt::sx(__t52), rt::sx(__t53)], &[]);
+                }
+            };
+            pReg = m.r_u32(this.wrapping_add(0x212c /* classSYSTEM::m212c */));
+            if (pReg != 0) {
+                m.w_u32(pReg /* REG::mTag */, 0x80000000u32);
+                m.w_u32(pReg.wrapping_add(4 /* REG::mAttr */), 0x4100047u32);
+                m.w_u64(pReg.wrapping_add(8 /* REG::mData */), 0x517fdu64);
+                {
+                    let __t54: u32 = 0x4f0800u32;
+                    let __t55: u32 = pReg;
+                    let __t56: u32 = 0u32;
+                    {
+                        let _ = m.call(
+                            0x1378e0,
+                            &[rt::sx(__t54), rt::sx(__t55), rt::sx(__t56)],
+                            &[],
+                        );
+                    }
+                };
+                m.w_u32(pReg.wrapping_add(0x10) /* REG::mTag */, 0x80000000u32);
+                m.w_u32(
+                    (pReg.wrapping_add(0x10)).wrapping_add(4 /* REG::mAttr */),
+                    0x4100048u32,
+                );
+                m.w_u64(
+                    (pReg.wrapping_add(0x10)).wrapping_add(8 /* REG::mData */),
+                    0x5020bu64,
+                );
+                {
+                    let __t57: u32 = 0x4f0800u32;
+                    let __t58: u32 = pReg.wrapping_add(0x10);
+                    let __t59: u32 = 0u32;
+                    {
+                        let _ = m.call(
+                            0x1378e0,
+                            &[rt::sx(__t57), rt::sx(__t58), rt::sx(__t59)],
+                            &[],
+                        );
+                    }
+                };
+            }
+            {
+                let __t60: u32 = 0x4f0800u32;
+                let __t61: u32 = 16u32;
+                {
+                    let _ = m.call(0x137850, &[rt::sx(__t60), rt::sx(__t61)], &[]);
+                }
+            };
+            {
+                let __a = this.wrapping_add(0x30 /* classSYSTEM::m30 */);
+                let __v = m.r_i32(this.wrapping_add(0x44 /* classSYSTEM::m44 */));
+                m.w_i32(__a, __v);
+            }
+            {
+                let __a = (this.wrapping_add(0x30 /* classSYSTEM::m30 */)).wrapping_add(4);
+                let __v = m.r_i32((this.wrapping_add(0x44 /* classSYSTEM::m44 */)).wrapping_add(4));
+                m.w_i32(__a, __v);
+            }
+            {
+                let __a = (this.wrapping_add(0x30 /* classSYSTEM::m30 */)).wrapping_add(8);
+                let __v = m.r_i32((this.wrapping_add(0x44 /* classSYSTEM::m44 */)).wrapping_add(8));
+                m.w_i32(__a, __v);
+            }
+            {
+                let __a = (this.wrapping_add(0x30 /* classSYSTEM::m30 */)).wrapping_add(0xc);
+                let __v =
+                    m.r_i32((this.wrapping_add(0x44 /* classSYSTEM::m44 */)).wrapping_add(0xc));
+                m.w_i32(__a, __v);
+            }
+            {
+                let __a = (this.wrapping_add(0x30 /* classSYSTEM::m30 */)).wrapping_add(0x10);
+                let __v =
+                    m.r_i32((this.wrapping_add(0x44 /* classSYSTEM::m44 */)).wrapping_add(0x10));
+                m.w_i32(__a, __v);
+            }
+        }
+let _ = {
+            let __t62: i32 = 0i32;
+            let __t63: i32 = 0i32;
+            (m.call(0x1011c8, &[__t62 as i64 as u64, __t63 as i64 as u64], &[])
+                .0 as i32)
+        };
+}
+}
+m.leave(fp);
+}
 // ---- end of resume variants ----

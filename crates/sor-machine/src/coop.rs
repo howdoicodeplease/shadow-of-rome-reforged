@@ -503,6 +503,50 @@ impl CallHook for CoopHooks {
         "coop"
     }
 
+    fn net_save(&self, w: &mut sor_platform::Writer) -> bool {
+        let s = lock(&self.st);
+        w.u8(s.want);
+        w.len(s.made.len());
+        for &(a, b) in &s.made {
+            w.u8(a);
+            w.u32(b);
+        }
+        w.u32(s.refused);
+        w.bool(s.join_now);
+        w.u64(s.swaps);
+        w.u64(s.enemy_calls);
+        w.u32(s.revives);
+        true
+    }
+
+    fn net_load(&mut self, r: &mut sor_platform::Reader<'_>) -> Result<(), sor_platform::SnapError> {
+        let want = r.u8()?;
+        let n = r.len(64)?;
+        let mut made = Vec::with_capacity(n);
+        for _ in 0..n {
+            made.push((r.u8()?, r.u32()?));
+        }
+        let (refused, join_now, swaps, enemy_calls, revives) = (r.u32()?, r.bool()?, r.u64()?, r.u64()?, r.u32()?);
+        let mut s = lock(&self.st);
+        let log = std::mem::take(&mut s.log);
+        *s = State { want, made, refused, log, join_now, swaps, enemy_calls, revives };
+        Ok(())
+    }
+
+    fn rewind_save(&self) -> Option<Box<dyn std::any::Any + Send>> {
+        let mut s = lock(&self.st).clone();
+        s.log = Vec::new();
+        Some(Box::new(s))
+    }
+
+    fn rewind_load(&mut self, state: &(dyn std::any::Any + Send)) {
+        if let Some(s) = state.downcast_ref::<State>() {
+            let mut st = lock(&self.st);
+            let log = std::mem::take(&mut st.log);
+            *st = State { log, ..s.clone() };
+        }
+    }
+
     fn addrs(&self) -> Vec<u32> {
         vec![AREA_INIT, PLAYER_MOVE, CAM_MOVE, EM_MAIN, EM_RECALC, PL_MAIN, PL_AFTER, PL_RECALC, GET_PL, PL_MOVE_DIE]
     }

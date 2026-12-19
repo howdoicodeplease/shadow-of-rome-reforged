@@ -130,6 +130,10 @@ impl<'a> Reader<'a> {
         a.copy_from_slice(self.take(8)?);
         Ok(u64::from_le_bytes(a))
     }
+    /// The next `n` raw bytes (no length prefix).
+    pub fn slice(&mut self, n: usize) -> Result<&'a [u8], SnapError> {
+        self.take(n)
+    }
     pub fn bytes(&mut self) -> Result<Vec<u8>, SnapError> {
         let n = self.u32()? as usize;
         Ok(self.take(n)?.to_vec())

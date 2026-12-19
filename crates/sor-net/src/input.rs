@@ -1,0 +1,112 @@
+//! One player's input for one frame, as sent over the network.
+
+use serde::{Deserialize, Serialize};
+use sor_machine::{CamMouse, Machine, OrbitIn};
+use sor_platform::pad::PadInput;
+
+/// `flags` bits.
+pub const PRESENT: u8 = 1;
+/// The host's orbit camera input is in `orbit`.
+pub const ORBIT: u8 = 2;
+/// The host's mouse look is in `mouse`.
+pub const MOUSE: u8 = 4;
+/// First-person view on (orbit camera mode).
+pub const FIRST_PERSON: u8 = 8;
+/// Skip the running cutscene (Start held, as offline).
+pub const SKIP: u8 = 16;
+
+/// A player's whole say in one frame. Small and plain: it goes out every
+/// frame (GGRS delta-encodes it).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct NetInput {
+    pub flags: u8,
+    /// libpad layout, active high.
+    pub buttons: u16,
+    /// Right X, right Y, left X, left Y (0x80 centred).
+    pub sticks: [u8; 4],
+    /// Buttons held by a latch (lock-on / crouch toggles), so the crowd
+    /// meter knows they are not held by hand.
+    pub latched: u32,
+    /// Orbit camera turn: yaw, pitch, stick yaw, stick pitch (host only:
+    /// the camera is shared).
+    pub orbit: [f32; 4],
+    /// Mouse look: yaw step, pitch stick value (host only).
+    pub mouse: (i32, i16),
+}
+
+/// A plugged-in pad with nothing pressed (what GGRS uses before a
+/// player's first input arrives).
+impl Default for NetInput {
+    fn default() -> Self {
+        NetInput { flags: PRESENT, buttons: 0, sticks: [0x80; 4], latched: 0, orbit: [0.0; 4], mouse: (0, 0) }
+    }
+}
+
+impl NetInput {
+    /// A plain pad state.
+    pub fn pad(p: &PadInput) -> NetInput {
+        NetInput {
+            flags: if p.connected { PRESENT } else { 0 },
+            buttons: p.buttons,
+            sticks: p.sticks,
+            latched: 0,
+            orbit: [0.0; 4],
+            mouse: (0, 0),
+        }
+    }
+
+    /// The pad as the game gets it.
+    pub fn pad_input(&self) -> PadInput {
+        PadInput {
+            connected: self.flags & PRESENT != 0,
+            buttons: self.buttons,
+            sticks: if self.flags & PRESENT != 0 { self.sticks } else { [0x80; 4] },
+            pressure: None,
+        }
+    }
+
+    /// Adds the camera and latches the host's frame carries.
+    pub fn with_host(mut self, m: &Machine) -> NetInput {
+        if let Some(o) = m.orbit {
+            self.flags |= ORBIT;
+            self.orbit = [o.yaw, o.pitch, o.stick_yaw, o.stick_pitch];
+        }
+        if let Some(c) = m.cam_mouse {
+            self.flags |= MOUSE;
+            self.mouse = (c.yaw, c.pitch);
+        }
+        if m.first_person {
+            self.flags |= FIRST_PERSON;
+        }
+        if m.skip_event {
+            self.flags |= SKIP;
+        }
+        self.latched = m.crowd_latched;
+        self
+    }
+}
+
+/// Puts every player's input into the machine for the next frame: player
+/// 1 on port 1 (with the shared camera), the others on the multitap.
+/// `inputs[k]` is player k+1's; `None` = not playing (unplugged).
+pub fn apply(m: &mut Machine, inputs: &[Option<NetInput>]) {
+    let host = inputs.first().copied().flatten().unwrap_or_default();
+    m.plat.pads.set_input(0, host.pad_input());
+    m.orbit = (host.flags & ORBIT != 0).then(|| OrbitIn {
+        yaw: host.orbit[0],
+        pitch: host.orbit[1],
+        stick_yaw: host.orbit[2],
+        stick_pitch: host.orbit[3],
+    });
+    m.cam_mouse = (host.flags & MOUSE != 0).then_some(CamMouse { yaw: host.mouse.0, pitch: host.mouse.1 });
+    m.first_person = host.flags & FIRST_PERSON != 0;
+    m.skip_event = host.flags & SKIP != 0;
+    m.crowd_latched = host.latched;
+    for (k, i) in inputs.iter().enumerate().skip(1) {
+        let mut p = i.map(|i| i.pad_input()).unwrap_or_default();
+        if i.is_none() {
+            p.connected = false;
+        }
+        m.plat.pads.set_player_input(k, p);
+    }
+}

@@ -56,6 +56,7 @@ pub mod pcterms;
 pub mod savedir;
 pub mod shelf;
 pub mod snap;
+pub mod rewind;
 pub mod transition;
 pub mod screen_fx;
 pub mod sound3d;
@@ -1857,7 +1858,9 @@ impl Ctx {
         // Fast path: plain main RAM (the common case), no region lookup.
         if (addr as usize) + n <= mem::RAM_SIZE {
             let a = addr as usize;
-            let main = &mut self.m().ram.main;
+            let ram = &mut self.m().ram;
+            ram.mark(a, n);
+            let main = &mut ram.main;
             match n {
                 1 => main[a] = v as u8,
                 2 => main[a..a + 2].copy_from_slice(&(v as u16).to_le_bytes()),
@@ -2102,6 +2105,8 @@ pub struct Boot {
     pub state: RunState,
     pub frames: u64,
     saves: Option<savedir::SaveStore>,
+    /// The save folder while card writes are off ([`Boot::set_card_writes`]).
+    saves_off: Option<savedir::SaveStore>,
 }
 
 impl Boot {
@@ -2180,7 +2185,22 @@ impl Boot {
             state: RunState::Running,
             frames: 0,
             saves,
+            saves_off: None,
         })
+    }
+
+    /// Online, in a friend's game: their memory card is in the machine,
+    /// so nothing the game saves may reach this PC's save folder. Off
+    /// keeps the folder aside; on puts it back. The game sees no
+    /// difference (the card in memory is written either way).
+    pub fn set_card_writes(&mut self, on: bool) {
+        if on {
+            if self.saves.is_none() {
+                self.saves = self.saves_off.take();
+            }
+        } else if self.saves.is_some() {
+            self.saves_off = self.saves.take();
+        }
     }
 
     pub fn machine(&mut self) -> Option<&mut Machine> {

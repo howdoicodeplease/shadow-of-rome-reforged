@@ -94,6 +94,13 @@ impl PagedMem {
     pub fn pages(&self) -> impl Iterator<Item = (u32, &[u8; 4096])> {
         self.pages.iter().map(|(&n, p)| (n, &**p))
     }
+
+    /// Puts a whole page (`data` is 4096 bytes), as writing every byte of
+    /// it would (snapshot loads).
+    pub fn set_page(&mut self, n: u32, data: &[u8]) {
+        let p = self.pages.entry(n).or_insert_with(|| Box::new([0; 4096]));
+        p.copy_from_slice(&data[..4096]);
+    }
 }
 
 impl GuestMem for PagedMem {

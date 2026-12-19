@@ -4231,6 +4231,17 @@ impl Renderer {
     /// drawn where the front end placed their `Command::Native` marks, in
     /// place of the GS data they own. Frames arrive before their commands;
     /// the oldest are dropped once 16 are waiting.
+    /// A frame that is not drawn (online play: played again after going
+    /// back): only what it uploads is kept (meshes, textures), since later
+    /// frames count on it being there.
+    pub fn add_native_uploads(&mut self, mut f: sor_native::NativeFrame) {
+        self.native_uploads(&mut f.uploads);
+        self.native_stage_uploads(&mut f.stage_uploads);
+        for t in f.textures.drain(..) {
+            self.scene.held.insert(t.id, std::sync::Arc::new(t));
+        }
+    }
+
     pub fn add_native(&mut self, mut f: sor_native::NativeFrame) {
         self.native_uploads(&mut f.uploads);
         self.native_stage_uploads(&mut f.stage_uploads);

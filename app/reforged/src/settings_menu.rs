@@ -263,6 +263,12 @@ enum Item {
     CoopKills,
     CoopColours,
     CoopTags,
+    OnlineHost,
+    OnlineAddress,
+    OnlineJoin,
+    OnlineName,
+    OnlinePort,
+    OnlineLeave,
     CrouchMode,
     MouseCamera,
     Key(usize),
@@ -676,6 +682,7 @@ fn base_items(tab: usize) -> Vec<Item> {
         2 => {
             let mut v = vec![Header("Character"), Character, Header("Camera"), CamUd, CamLr, AutoCamera, Header("Lock-on and crouch"), LockMode, AutoLock, LockMarker, CrouchMode];
             v.extend([Header("Local co-op"), Coop, CoopTitle, CoopKills, CoopColours, CoopTags]);
+            v.extend([Header("Online co-op"), OnlineHost, OnlineAddress, OnlineJoin, OnlineName, OnlinePort, OnlineLeave]);
             v.extend(pad::ROWS.iter().map(|r| if r.kind == PadKind2::Header { Header(r.label) } else { PadRow(r.id) }));
             v.push(Header("Buttons"));
             v.extend((0..PS2_BUTTONS.len()).map(Pad));
@@ -791,6 +798,50 @@ pub struct Effects {
     /// Ray tracing preset or anti-aliasing changed: hand them to the
     /// renderer.
     pub rt: bool,
+    /// Online co-op: host, join or leave.
+    pub online: Option<OnlineAct>,
+}
+
+/// What the Online co-op rows ask for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnlineAct {
+    Host,
+    Join,
+    Leave,
+}
+
+/// The Online co-op text row being typed in (0 none, 1 address, 2 name,
+/// 3 port): the text goes straight into the controls, shown with a caret.
+static EDITING: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+fn editing() -> u8 {
+    EDITING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A typed character for the text rows (no shift: lower case).
+pub(crate) fn key_char(code: KeyCode) -> Option<char> {
+    use KeyCode::*;
+    Some(match code {
+        Digit0 | Numpad0 => '0',
+        Digit1 | Numpad1 => '1',
+        Digit2 | Numpad2 => '2',
+        Digit3 | Numpad3 => '3',
+        Digit4 | Numpad4 => '4',
+        Digit5 | Numpad5 => '5',
+        Digit6 | Numpad6 => '6',
+        Digit7 | Numpad7 => '7',
+        Digit8 | Numpad8 => '8',
+        Digit9 | Numpad9 => '9',
+        Period | NumpadDecimal => '.',
+        Semicolon => ':',
+        Minus | NumpadSubtract => '-',
+        Space => ' ',
+        KeyA => 'a', KeyB => 'b', KeyC => 'c', KeyD => 'd', KeyE => 'e', KeyF => 'f', KeyG => 'g',
+        KeyH => 'h', KeyI => 'i', KeyJ => 'j', KeyK => 'k', KeyL => 'l', KeyM => 'm', KeyN => 'n',
+        KeyO => 'o', KeyP => 'p', KeyQ => 'q', KeyR => 'r', KeyS => 's', KeyT => 't', KeyU => 'u',
+        KeyV => 'v', KeyW => 'w', KeyX => 'x', KeyY => 'y', KeyZ => 'z',
+        _ => return None,
+    })
 }
 
 impl Effects {
@@ -805,6 +856,9 @@ impl Effects {
         self.effects |= o.effects;
         self.present |= o.present;
         self.rt |= o.rt;
+        if o.online.is_some() {
+            self.online = o.online;
+        }
     }
 }
 
@@ -888,6 +942,8 @@ pub struct SettingsMenu {
     slot: usize,
     scroll: usize,
     listen: Option<Listen>,
+    /// The Online co-op text row's text before typing (Escape puts it back).
+    edit_old: Option<String>,
     /// Pointer in window pixels.
     mouse: Option<(f32, f32)>,
     /// Slider being dragged (list index).
@@ -938,6 +994,7 @@ impl SettingsMenu {
             slot: 0,
             scroll: 0,
             listen: None,
+            edit_old: None,
             mouse: None,
             drag: None,
             bar_drag: None,
@@ -1772,6 +1829,21 @@ impl SettingsMenu {
             Item::CoopKills => c.coop_kills = !c.coop_kills,
             Item::CoopColours => c.coop_colours = !c.coop_colours,
             Item::CoopTags => c.coop_tags = !c.coop_tags,
+            Item::OnlineHost => fx.online = Some(OnlineAct::Host),
+            Item::OnlineJoin => fx.online = Some(OnlineAct::Join),
+            Item::OnlineLeave => fx.online = Some(OnlineAct::Leave),
+            Item::OnlineAddress | Item::OnlineName | Item::OnlinePort if dir == 0 => {
+                let (row, old) = match item {
+                    Item::OnlineAddress => (1, c.online_address.clone()),
+                    Item::OnlineName => (2, c.online_name.clone()),
+                    _ => (3, c.online_port.to_string()),
+                };
+                self.edit_old = Some(old);
+                EDITING.store(row, std::sync::atomic::Ordering::Relaxed);
+                self.say("Type, then Enter (Esc to cancel)");
+            }
+            Item::OnlinePort => c.online_port = (c.online_port as i32 + dir).clamp(1024, 65535) as u16,
+            Item::OnlineAddress | Item::OnlineName => {}
             Item::MouseCamera => c.native_camera = !c.native_camera,
             Item::Confirm => c.circle_back = !c.circle_back,
             Item::Skip => c.skip_cutscenes = !c.skip_cutscenes,
@@ -1978,6 +2050,54 @@ impl SettingsMenu {
     /// while it is open.
     pub fn key(&mut self, code: KeyCode, pressed: bool, repeat: bool, ctx: &mut Ctx) -> Effects {
         if !pressed {
+            return Effects::default();
+        }
+        if editing() != 0 {
+            let c = &mut *ctx.controls;
+            let row = editing();
+            match code {
+                KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Escape | KeyCode::F1 if !repeat => {
+                    EDITING.store(0, std::sync::atomic::Ordering::Relaxed);
+                    if code == KeyCode::Escape || code == KeyCode::F1 {
+                        if let Some(old) = self.edit_old.take() {
+                            match row {
+                                1 => c.online_address = old,
+                                2 => c.online_name = old,
+                                _ => c.online_port = old.parse().unwrap_or(crate::online::DEFAULT_PORT),
+                            }
+                        }
+                    } else {
+                        if c.online_name.trim().is_empty() {
+                            c.online_name = "Player".into();
+                        }
+                        c.online_port = c.online_port.max(1024);
+                    }
+                }
+                KeyCode::Backspace => match row {
+                    1 => drop(c.online_address.pop()),
+                    2 => drop(c.online_name.pop()),
+                    _ => c.online_port /= 10,
+                },
+                _ => {
+                    if let Some(ch) = key_char(code) {
+                        match row {
+                            1 if ch != ' ' && c.online_address.len() < 64 => c.online_address.push(ch),
+                            2 if c.online_name.chars().count() < 16 => {
+                                let ch = if c.online_name.is_empty() { ch.to_ascii_uppercase() } else { ch };
+                                c.online_name.push(ch);
+                            }
+                            3 => {
+                                if let Some(d) = ch.to_digit(10) {
+                                    let p = c.online_port as u32 * 10 + d;
+                                    c.online_port = if p > 65535 { d as u16 } else { p as u16 };
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            self.dirty = true;
             return Effects::default();
         }
         if self.listen.is_some() {
@@ -3469,6 +3589,12 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::CoopKills => "Co-op kills after each level".into(),
         Item::CoopColours => "Co-op armour colours".into(),
         Item::CoopTags => "Co-op name tags".into(),
+        Item::OnlineHost => "Host an online game".into(),
+        Item::OnlineAddress => "Host's address".into(),
+        Item::OnlineJoin => "Join that game".into(),
+        Item::OnlineName => "Your name".into(),
+        Item::OnlinePort => "Port".into(),
+        Item::OnlineLeave => "Leave the online game".into(),
         Item::MouseCamera => "Mouse camera".into(),
         Item::Key(a) => crate::input::action_label(crate::input::live_character(), a).into(),
         Item::ResetKeys if crate::input::live_character() > 0 => "Same as Agrippa".into(),
@@ -3726,6 +3852,16 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         Item::CoopKills => if c.coop_kills { "On" } else { "Off" }.into(),
         Item::CoopColours => if c.coop_colours { "On" } else { "Original" }.into(),
         Item::CoopTags => if c.coop_tags { "On" } else { "Off" }.into(),
+        Item::OnlineHost => "Start".into(),
+        Item::OnlineJoin => "Join".into(),
+        Item::OnlineLeave => "Leave".into(),
+        Item::OnlineAddress => match (editing() == 1, c.online_address.is_empty()) {
+            (true, _) => format!("{}_", c.online_address),
+            (false, true) => "Enter to type".into(),
+            (false, false) => c.online_address.clone(),
+        },
+        Item::OnlineName => if editing() == 2 { format!("{}_", c.online_name) } else { c.online_name.clone() },
+        Item::OnlinePort => if editing() == 3 { format!("{}_", c.online_port) } else { c.online_port.to_string() },
         Item::OrbitCamera => if !c.orbit_camera {
             "Original"
         } else if c.first_person {
@@ -3901,6 +4037,12 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::CoopKills => "In a co-op run, a card at the end of every level shows each player's kills (and the run's total).".into(),
         Item::CoopColours => "Each co-op player's armour in the colour they pick on the co-op seat screen (Up / Down there). Original keeps everyone in the game's own colours.".into(),
         Item::CoopTags => "P1..P4 floating over each co-op player, in their colour, so you can tell who is who.".into(),
+        Item::OnlineHost => "Opens your game to a friend on another PC: they join as player 2, wherever you are (title or mid-story). Friends on the internet need your internet address and the port open on your router (TCP and UDP). Experimental.".into(),
+        Item::OnlineAddress => "The host's address: an IP like 203.0.113.5 (or 192.168.1.20 at home), with :port if it is not the one below. Enter to type it.".into(),
+        Item::OnlineJoin => "Joins the host's game as player 2. Your own game is kept and comes back when you leave; nothing is saved to your PC while in theirs.".into(),
+        Item::OnlineName => "Shown to the other player (and in chat). Enter to type it.".into(),
+        Item::OnlinePort => "The port a host opens (and a friend joins on, unless the address says another). Left / right, or Enter to type it.".into(),
+        Item::OnlineLeave => "Leaves the online game (or stops hosting). A friend goes back to their own game.".into(),
         Item::CoopTitle => "Adds a Co-op line under the title's own menu: Story Together, Survive Together (endless arena waves) and Fight Each Other. Off shows the original title.".into(),
         Item::Coop => "A second controller joins as player 2 when you press its Start (Options), right in the fight. Made for arena fights; story levels are experimental. Off plays exactly as the original.".into(),
         Item::OrbitCamera => "Orbit lets the mouse swing the camera freely around your fighter. First person puts the camera at your fighter's eyes with the body, arms, weapon and shield still there (works in VR too). Original keeps the game's own follow camera.".into(),

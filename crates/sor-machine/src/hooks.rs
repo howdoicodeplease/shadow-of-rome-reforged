@@ -84,6 +84,23 @@ pub trait CallHook: Send {
     fn before(&mut self, _cx: &mut HookCx<'_>, _call: &mut Call) {}
     /// After the call (also after a call a `before` hook answered).
     fn after(&mut self, _cx: &mut HookCx<'_>, _call: &mut Call) {}
+    /// Online play: writes the same state as [`CallHook::rewind_save`] as
+    /// bytes, for a player joining a running game. `false`: nothing.
+    fn net_save(&self, _w: &mut sor_platform::Writer) -> bool {
+        false
+    }
+    /// Reads what [`CallHook::net_save`] wrote (decode fully before
+    /// changing anything).
+    fn net_load(&mut self, _r: &mut sor_platform::Reader<'_>) -> Result<(), sor_platform::SnapError> {
+        Ok(())
+    }
+    /// Fast rewind (rollback): a copy of whatever state of this hook the
+    /// game's future depends on. `None`: nothing (the default).
+    fn rewind_save(&self) -> Option<Box<dyn std::any::Any + Send>> {
+        None
+    }
+    /// Puts back a copy [`CallHook::rewind_save`] made.
+    fn rewind_load(&mut self, _state: &(dyn std::any::Any + Send)) {}
 }
 
 /// Code addresses below this are tested in a bitmap (the game's code ends
@@ -170,6 +187,48 @@ impl Hooks {
             self.list[i].before(cx, call);
             if call.ret.is_some() {
                 break;
+            }
+        }
+    }
+
+    /// Every hook's state a joining player needs, by hook name.
+    pub fn net_save(&self) -> Vec<u8> {
+        let mut w = sor_platform::Writer::new();
+        for h in &self.list {
+            let mut one = sor_platform::Writer::new();
+            if h.net_save(&mut one) {
+                w.bytes(h.name().as_bytes());
+                w.bytes(&one.buf);
+            }
+        }
+        w.buf
+    }
+
+    /// Puts back [`Hooks::net_save`]'s states (hooks matched by name; one
+    /// not installed here is skipped).
+    pub fn net_load(&mut self, data: &[u8]) -> Result<(), String> {
+        let mut r = sor_platform::Reader::new(data);
+        while !r.is_empty() {
+            let name = r.bytes().map_err(|e| format!("{e:?}"))?;
+            let body = r.bytes().map_err(|e| format!("{e:?}"))?;
+            if let Some(h) = self.list.iter_mut().find(|h| h.name().as_bytes() == &name[..]) {
+                let mut hr = sor_platform::Reader::new(&body);
+                h.net_load(&mut hr).map_err(|e| format!("{}: {e:?}", String::from_utf8_lossy(&name)))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Every hook's rewind state, in hook order.
+    pub fn rewind_save(&self) -> Vec<Option<Box<dyn std::any::Any + Send>>> {
+        self.list.iter().map(|h| h.rewind_save()).collect()
+    }
+
+    /// Puts back [`Hooks::rewind_save`]'s states (same hooks installed).
+    pub fn rewind_load(&mut self, states: &[Option<Box<dyn std::any::Any + Send>>]) {
+        for (h, s) in self.list.iter_mut().zip(states) {
+            if let Some(s) = s {
+                h.rewind_load(&**s);
             }
         }
     }

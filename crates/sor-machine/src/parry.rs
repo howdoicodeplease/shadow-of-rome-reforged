@@ -395,6 +395,76 @@ impl CallHook for ParryHook {
         "parry"
     }
 
+    fn net_save(&self, w: &mut sor_platform::Writer) -> bool {
+        let mut v: Vec<_> = self.players.iter().collect();
+        v.sort_unstable_by_key(|x| *x.0);
+        w.len(v.len());
+        for (a, p) in v {
+            w.u32(*a);
+            w.bool(p.held);
+            w.u32(p.open);
+            w.u32(p.cooldown);
+            w.bool(p.hit);
+            w.u32(p.linger);
+            w.u64(p.tick);
+        }
+        w.len(self.parrying.len());
+        for a in &self.parrying {
+            w.u32(*a);
+        }
+        w.u32(self.em_parry);
+        w.u32(self.heavy);
+        w.u32(self.pl_parry);
+        w.u32(self.sh.0.parried.load(Ordering::Relaxed));
+        w.u32(self.sh.0.windows.load(Ordering::Relaxed));
+        // The host's setting.
+        w.u32(self.sh.0.timing.load(Ordering::Relaxed));
+        true
+    }
+
+    fn net_load(&mut self, r: &mut sor_platform::Reader<'_>) -> Result<(), sor_platform::SnapError> {
+        let n = r.len(1024)?;
+        let mut players = HashMap::with_capacity(n);
+        for _ in 0..n {
+            let a = r.u32()?;
+            let p = Player { held: r.bool()?, open: r.u32()?, cooldown: r.u32()?, hit: r.bool()?, linger: r.u32()?, tick: r.u64()? };
+            players.insert(a, p);
+        }
+        let n = r.len(1024)?;
+        let mut parrying = Vec::with_capacity(n);
+        for _ in 0..n {
+            parrying.push(r.u32()?);
+        }
+        let (em, heavy, pl, parried, windows, timing) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?, r.u32()?, r.u32()?);
+        self.sh.0.timing.store(timing, Ordering::Relaxed);
+        self.players = players;
+        self.parrying = parrying;
+        self.em_parry = em;
+        self.heavy = heavy;
+        self.pl_parry = pl;
+        self.sh.0.parried.store(parried, Ordering::Relaxed);
+        self.sh.0.windows.store(windows, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn rewind_save(&self) -> Option<Box<dyn std::any::Any + Send>> {
+        let counts = (self.sh.0.parried.load(Ordering::Relaxed), self.sh.0.windows.load(Ordering::Relaxed));
+        Some(Box::new((self.players.clone(), self.parrying.clone(), self.em_parry, self.heavy, self.pl_parry, counts)))
+    }
+
+    fn rewind_load(&mut self, state: &(dyn std::any::Any + Send)) {
+        type S = (HashMap<u32, Player>, Vec<u32>, u32, u32, u32, (u32, u32));
+        if let Some((players, parrying, em, heavy, pl, counts)) = state.downcast_ref::<S>() {
+            self.players = players.clone();
+            self.parrying = parrying.clone();
+            self.em_parry = *em;
+            self.heavy = *heavy;
+            self.pl_parry = *pl;
+            self.sh.0.parried.store(counts.0, Ordering::Relaxed);
+            self.sh.0.windows.store(counts.1, Ordering::Relaxed);
+        }
+    }
+
     fn addrs(&self) -> Vec<u32> {
         vec![PL_AFTER, PL_DAMAGE_RESULT, EM_ATTACK_RESULT, ATTACK_RESULT_CHECK]
     }

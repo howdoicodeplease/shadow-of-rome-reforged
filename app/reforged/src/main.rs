@@ -50,6 +50,7 @@ mod achievements;
 mod gfx_preset;
 mod mods;
 mod octavian_recap;
+mod online;
 mod travel_art;
 mod travel_menu;
 mod inbetween;

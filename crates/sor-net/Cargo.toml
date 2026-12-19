@@ -1,0 +1,19 @@
+[package]
+name = "sor-net"
+description = "Online co-op: rollback netcode (GGRS) over the fast rewind, input exchange, session setup"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+ggrs = { version = "0.13", features = ["sync-send"] }
+serde = { version = "1", features = ["derive"] }
+sor-machine = { path = "../sor-machine" }
+sor-platform.workspace = true
+bincode = "1"
+flate2 = "1"
+
+[lints]
+workspace = true

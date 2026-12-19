@@ -12,6 +12,8 @@ pub const FRAMES_BASE: u32 = 0x0200_0000;
 pub const FRAMES_END: u32 = 0x1000_0000;
 /// Bytes of frame region per guest thread.
 pub const FRAME_REGION: u32 = 0x0040_0000;
+/// 4 KB pages of main RAM.
+pub const RAM_PAGES: usize = RAM_SIZE >> 12;
 /// 4 KB pages in the frame-region range.
 const FRAME_PAGES: usize = ((FRAMES_END - FRAMES_BASE) >> 12) as usize;
 
@@ -75,6 +77,11 @@ pub struct Ram {
     /// Accesses that hit no memory (address, was_write), first few only.
     pub faults: Vec<(u32, bool)>,
     pub fault_count: u64,
+    /// Main-RAM pages written since the last [`Ram::take_dirty`] (one bit
+    /// per 4 KB page): fast rewind copies only these. Every write path
+    /// into `main` must mark (code outside this file that writes `main`
+    /// directly calls [`Ram::mark`]).
+    pub dirty: Box<[u64; RAM_PAGES / 64]>,
 }
 
 impl Default for Ram {
@@ -91,6 +98,7 @@ impl Ram {
             frames: FramePages::new(),
             faults: Vec::new(),
             fault_count: 0,
+            dirty: Box::new([u64::MAX; RAM_PAGES / 64]),
         }
     }
 
@@ -118,6 +126,35 @@ impl Ram {
         }
     }
 
+    /// Marks main-RAM bytes `a..a + n` (physical offsets) as written.
+    #[inline]
+    pub fn mark(&mut self, a: usize, n: usize) {
+        let first = a >> 12;
+        let last = (a + n.max(1) - 1).min(RAM_SIZE - 1) >> 12;
+        for p in first..=last {
+            self.dirty[p >> 6] |= 1 << (p & 63);
+        }
+    }
+
+    /// Marks all of main RAM as written (a whole-RAM load).
+    pub fn mark_all(&mut self) {
+        self.dirty.fill(u64::MAX);
+    }
+
+    /// The written main-RAM pages since the last call, by page number;
+    /// clears the marks.
+    pub fn take_dirty(&mut self, out: &mut Vec<u32>) {
+        out.clear();
+        for (i, w) in self.dirty.iter_mut().enumerate() {
+            let mut b = std::mem::take(w);
+            while b != 0 {
+                let t = b.trailing_zeros();
+                out.push((i as u32) << 6 | t);
+                b &= b - 1;
+            }
+        }
+    }
+
     fn fault(&mut self, addr: u32, write: bool) {
         self.fault_count += 1;
         if self.faults.len() < 64 {
@@ -141,7 +178,10 @@ impl Ram {
 
     pub fn wr(&mut self, addr: u32, v: u8) {
         match classify(addr) {
-            Region::Ram(a) => self.main[a as usize] = v,
+            Region::Ram(a) => {
+                self.main[a as usize] = v;
+                self.mark(a as usize, 1);
+            }
             Region::Spr(a) => self.spr[a as usize] = v,
             Region::Frame(a) => self.frames.get_mut(a)[(a & 0xfff) as usize] = v,
             Region::Hw(_) | Region::Unmapped => self.fault(addr, true),
@@ -224,6 +264,7 @@ impl Ram {
             let a = a as usize;
             if a + N <= RAM_SIZE {
                 self.main[a..a + N].copy_from_slice(&b);
+                self.mark(a, N);
                 return;
             }
         } else if let Region::Frame(a) = classify(addr) {
@@ -276,6 +317,7 @@ impl GuestMem for Ram {
             Region::Ram(a) if a as usize + data.len() <= RAM_SIZE => {
                 let a = a as usize;
                 self.main[a..a + data.len()].copy_from_slice(data);
+                self.mark(a, data.len());
                 return;
             }
             Region::Spr(a) if a as usize + data.len() <= SPR_SIZE => {

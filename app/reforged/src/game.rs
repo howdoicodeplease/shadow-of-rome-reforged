@@ -228,6 +228,13 @@ struct Game {
     /// The shown view over the game's, for what the game culls before
     /// drawing (see `sor_machine::wide_cull`).
     cull: sor_machine::wide_cull::Handle,
+    /// The culling cone last set (sent to an online friend).
+    cull_now: (f32, f32),
+    /// Online co-op session (see `online`), if hosting or joined.
+    online: Option<crate::online::Online>,
+    /// Joined a friend's game: this PC's own game to go back to, and its
+    /// own settings (the host's are used meanwhile).
+    online_back: Option<(Vec<u8>, crate::online::NetSettings)>,
     /// Blood pools kept (`Display::blood_pools`), set every frame.
     blood: sor_machine::blood_limit::Handle,
     /// Instant screen fades (`display.ini` `screen_fades`).
@@ -517,6 +524,9 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         reported: false,
         widescreen: display.widescreen,
         cull,
+        cull_now: (1.0, 1.0),
+        online: None,
+        online_back: None,
         blood,
         fades,
         cover_ticks: 0,
@@ -835,6 +845,254 @@ impl Game {
         }
     }
 
+    /// The settings that change how the game plays, as this PC has them
+    /// (see `online::NetSettings`).
+    fn net_settings(&self) -> crate::online::NetSettings {
+        use sor_machine::octavian::Mode;
+        let d = &self.display;
+        crate::online::NetSettings {
+            instant_fades: d.instant_fades,
+            blood_pools: d.blood_pools,
+            fast_decompress: d.fast_decompress,
+            octavian: match d.octavian {
+                Mode::Play => 0,
+                Mode::Skip => 1,
+                Mode::SkipKeepCutscenes => 2,
+            },
+            octavian_cutscenes: d.octavian_cutscenes,
+            octavian_recap: d.octavian_recap,
+            octavian_coins: d.octavian_coins,
+            title_modern: d.title_modern,
+            draw_distance: d.draw_distance,
+            circle_back: self.controls.circle_back,
+            shake: d.modern.shake,
+            sub_size: d.modern.sub_size,
+            sub_back: d.modern.sub_back,
+            cull: self.cull_now,
+            card_messages: d.saves.card_messages,
+        }
+    }
+
+    /// Puts `s` in force (a friend takes the host's; back to its own
+    /// after). Only in memory: nothing is written to the ini files.
+    fn use_net_settings(&mut self, s: &crate::online::NetSettings) {
+        use sor_machine::octavian::Mode;
+        let d = &mut self.display;
+        d.instant_fades = s.instant_fades;
+        d.blood_pools = s.blood_pools;
+        d.fast_decompress = s.fast_decompress;
+        d.octavian = match s.octavian {
+            1 => Mode::Skip,
+            2 => Mode::SkipKeepCutscenes,
+            _ => Mode::Play,
+        };
+        d.octavian_cutscenes = s.octavian_cutscenes;
+        d.octavian_recap = s.octavian_recap;
+        d.octavian_coins = s.octavian_coins;
+        d.title_modern = s.title_modern;
+        d.draw_distance = s.draw_distance;
+        d.modern.shake = s.shake;
+        d.modern.sub_size = s.sub_size;
+        d.modern.sub_back = s.sub_back;
+        d.saves.card_messages = s.card_messages;
+        self.controls.circle_back = s.circle_back;
+        self.display.apply_octavian();
+        self.display.modern.apply(&self.modern.shake);
+        self.push_shape();
+    }
+
+    /// What both PCs switch to the game's own screens while online (a
+    /// screen only one PC drives would make the games drift apart): the
+    /// PC load list, more saves, the travel pop-up, the extra difficulty
+    /// levels' overlay. `on` false puts this PC's own choices back.
+    fn online_screens(&mut self, on: bool) {
+        if let Some(m) = self.boot.machine() {
+            if on {
+                m.pc_save.browser = false;
+                m.pc_save.shelf_root = None;
+            } else {
+                self.browser.install(m);
+            }
+        }
+        if on {
+            sor_machine::travel::set_mode(sor_machine::travel::Mode::Original);
+            self.diff.handle.lock().unwrap_or_else(|e| e.into_inner()).extra_levels = false;
+        } else {
+            self.display.apply_travel();
+            self.diff.apply(&self.display.difficulty, self.boot.machine());
+        }
+        if let Some(cm) = &mut self.coop_menu {
+            cm.set_enabled(!on && self.controls.coop_title);
+        }
+    }
+
+    /// F1: host an online game on the port in controls.ini.
+    fn online_host(&mut self) {
+        if self.online.is_some() {
+            return self.say("Already online (leave first)");
+        }
+        match crate::online::Online::host(self.controls.online_port, &self.controls.online_name) {
+            Ok(o) => {
+                self.online = Some(o);
+                self.online_screens(true);
+                let ip = crate::online::local_ip().map_or(String::new(), |a| format!(" (home network: {a}:{})", self.controls.online_port));
+                self.say(format!("Hosting: friends join your internet address, port {}{ip}", self.controls.online_port));
+            }
+            Err(e) => self.say(format!("Could not host: {e}")),
+        }
+    }
+
+    /// F1: join the host at the address in controls.ini.
+    fn online_join(&mut self) {
+        if self.online.is_some() {
+            return self.say("Already online (leave first)");
+        }
+        // This PC's own game, to go back to after.
+        let back = match self.snapshot_bytes() {
+            Ok(b) => b,
+            Err(e) => return self.say(format!("Cannot join at this moment ({e}): try again in a second")),
+        };
+        match crate::online::Online::join(&self.controls.online_address, self.controls.online_port, &self.controls.online_name) {
+            Ok(o) => {
+                self.online_back = Some((back, self.net_settings()));
+                self.online = Some(o);
+            }
+            Err(e) => self.say(format!("Could not join: {e}")),
+        }
+    }
+
+    /// F1: leave the online game (or stop hosting).
+    fn online_leave(&mut self) {
+        if let Some(o) = self.online.as_mut() {
+            o.leave();
+        }
+    }
+
+    /// Online co-op before a tick: connections, the hand-over, chat, the
+    /// end. True while the game must wait.
+    fn online_before(&mut self) -> bool {
+        let Some(o) = self.online.as_mut() else { return false };
+        o.poll_accept();
+        o.poll_sent();
+        o.poll_joined();
+        o.poll_link();
+        for l in o.take_log() {
+            println!("reforged: online: {l}");
+        }
+        let notes = std::mem::take(&mut o.notes);
+        let connected = matches!(o.phase, crate::online::Phase::Connected(_));
+        let arrived = matches!(o.phase, crate::online::Phase::Arrived(_));
+        let needs_hook = o.playing() && o.net.as_ref().is_some_and(|n| n.before_frame.is_none());
+        let ended = o.ended.take();
+        for n in notes {
+            self.say(n);
+        }
+        if needs_hook {
+            // Frames played again after going back are not heard twice.
+            let out = self.sound_out.clone();
+            if let Some(n) = self.online.as_mut().and_then(|o| o.net.as_mut()) {
+                n.before_frame = Some(Box::new(move |_m, _ins, again| out.set_discard(again)));
+            }
+        }
+        if connected {
+            self.online_send();
+        }
+        if arrived {
+            self.online_load();
+        }
+        if let Some(why) = ended {
+            self.online_end(why);
+            return false;
+        }
+        self.online.as_ref().is_some_and(|o| o.holds_game())
+    }
+
+    /// Host: hands the game to the friend who connected (tried each tick
+    /// until a snapshot can be taken).
+    fn online_send(&mut self) {
+        if self.boot.rewind_ready().is_err() {
+            return;
+        }
+        let players = self.online.as_ref().map_or(2, |o| o.players);
+        // The friend comes in as player 2 at the session's first frame, on
+        // both PCs alike (the co-op hook's state goes with the game).
+        if let Some(h) = &self.coop {
+            let mut st = h.lock().unwrap_or_else(|e| e.into_inner());
+            st.want = players;
+            st.join_now = true;
+        }
+        self.online_screens(true);
+        let game = match self.boot.net_snapshot() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        let Some(fe) = self.fe.save_state() else { return };
+        self.boot.net_align();
+        let start = crate::online::pack_start(&game, &fe, &self.net_settings());
+        println!("reforged: online: handing over the game ({} KB)", start.len() / 1024);
+        if let Some(o) = self.online.as_mut() {
+            o.send_game(start);
+        }
+    }
+
+    /// Friend: loads the host's game and starts playing.
+    fn online_load(&mut self) {
+        let Some(o) = self.online.as_mut() else { return };
+        let crate::online::Phase::Arrived(x) = std::mem::replace(&mut o.phase, crate::online::Phase::Playing) else { return };
+        let (link, slot, cfg, data, host_udp) = *x;
+        let host_name = cfg.names.first().cloned().unwrap_or_else(|| "the host".into());
+        let r = crate::online::unpack_start(&data).and_then(|(game, fe, settings)| {
+            self.boot.net_restore(&game)?;
+            if let Err(e) = self.fe.load_state(fe) {
+                eprintln!("reforged: online: graphics state: {e}");
+            }
+            Ok(settings)
+        });
+        match r {
+            Ok(settings) => {
+                self.boot.set_card_writes(false);
+                self.use_net_settings(&settings);
+                self.online_screens(true);
+                self.hold_pad = true;
+                let o = self.online.as_mut().expect("online");
+                o.settings = Some(settings);
+                if let Err(e) = o.joined(link, slot, host_udp, host_name) {
+                    o.ended = Some(format!("Could not start: {e}"));
+                }
+            }
+            Err(e) => {
+                if let Some(o) = self.online.as_mut() {
+                    o.ended = Some(format!("Could not load the host's game: {e}"));
+                }
+            }
+        }
+    }
+
+    /// The session is over: a friend goes back to their own game, the
+    /// host plays on alone.
+    fn online_end(&mut self, why: String) {
+        self.online = None;
+        self.sound_out.set_discard(false);
+        if let Some((back, own)) = self.online_back.take() {
+            match crate::snapshots::decode(&back) {
+                Ok((game, fe)) => {
+                    if let Err(e) = self.boot.restore(&game) {
+                        eprintln!("reforged: online: could not go back to this PC's game: {e}");
+                    }
+                    if let Err(e) = self.fe.load_state(fe) {
+                        eprintln!("reforged: online: graphics state: {e}");
+                    }
+                }
+                Err(e) => eprintln!("reforged: online: own game: {e}"),
+            }
+            self.boot.set_card_writes(true);
+            self.use_net_settings(&own);
+            self.hold_pad = true;
+        }
+        self.online_screens(false);
+        self.say(why);
+    }
+
     fn say(&mut self, msg: impl Into<String>) {
         let msg = msg.into();
         println!("reforged: {msg}");
@@ -983,6 +1241,9 @@ impl Game {
     /// Loads the snapshot file at `path` (between ticks). On error the
     /// running game is unchanged. Used by F6 and by the save browser.
     pub fn load_snapshot(&mut self, path: &std::path::Path) -> Result<(), String> {
+        if self.online.is_some() {
+            return Err("not while online (the other player's game would no longer match)".into());
+        }
         let file = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let (game, fe) = crate::snapshots::decode(&file)?;
         self.boot.restore_keep_cards(&game).map_err(|e| e.to_string())?;
@@ -1000,8 +1261,18 @@ impl Game {
         if self.boot.state != RunState::Running {
             return;
         }
+        // Online co-op: while the game is handed over, nothing runs.
+        if self.online_before() {
+            self.take_pictures();
+            return;
+        }
+        let online = self.online.as_ref().is_some_and(|o| o.playing());
+        let mut net_input = None;
         if let Some(m) = self.boot.machine() {
-            self.debug.before_frame(m);
+            // The debug tools change the game on this PC alone: not online.
+            if self.online.is_none() {
+                self.debug.before_frame(m);
+            }
         }
         let tick = self.ticks;
         self.gamepads.poll();
@@ -1033,8 +1304,12 @@ impl Game {
             crate::game_options::before_frame(m);
             let rumble = self.gamepads.opts.haptics.rumble > 0.0;
             crate::game_options::set(|g| g.vibration = rumble);
-            crate::game_options::sync(m);
-            crate::game_options::menu_buttons(m, self.controls.circle_back);
+            // Online, the game's own options stay as the host's game has
+            // them (they are in its memory, on both PCs).
+            if !online {
+                crate::game_options::sync(m);
+                crate::game_options::menu_buttons(m, self.controls.circle_back);
+            }
             // Co-op seats from the assign screen: player 1 plays only with
             // their own device; the keyboard may belong to another player.
             let assign = self.gamepads.assign;
@@ -1048,6 +1323,14 @@ impl Game {
                 }
                 _ => self.controls.pad_with(state),
             };
+            // Online with the PC settings open: the game runs on with
+            // nothing pressed (the menu has the buttons).
+            if online && (self.settings.open || self.online.as_ref().is_some_and(|o| o.typing.is_some())) {
+                pad = Default::default();
+                pad.sticks = [0x80; 4];
+                pad.connected = true;
+                self.hold_pad = true;
+            }
             // Just after the PC settings menu closed: nothing reaches the
             // game until everything is let go.
             if self.hold_pad {
@@ -1097,6 +1380,7 @@ impl Game {
                 self.tab_bits = pad.buttons & (btn::L1 | btn::R1);
             }
             self.menus.difficulty_overlay = self.diff.active;
+            self.menus.online = self.online.is_some();
             pad.buttons |= self.menus.before_frame(m, tick);
             if self.options_test.is_some() {
                 let on_row = self.menus.on_options_row(m, tick);
@@ -1128,7 +1412,7 @@ impl Game {
             pad.buttons |= self.diff.before_frame(&pad, self.menus.pos, moved, clicked);
             // Co-op from the title: its screen takes the input while open.
             if let Some(cm) = &mut self.coop_menu {
-                cm.set_enabled(self.controls.coop_title);
+                cm.set_enabled(self.controls.coop_title && self.online.is_none());
                 cm.extras = crate::coop_menu::Extras {
                     kills: self.controls.coop_kills,
                     colours: self.controls.coop_colours,
@@ -1152,7 +1436,7 @@ impl Game {
                     pad.buttons = 0;
                     pad.sticks = [0x80; 4];
                 }
-                self.gamepads.assign = if cm.session { cm.chosen } else { None };
+                self.gamepads.assign = if cm.session && self.online.is_none() { cm.chosen } else { None };
             }
             // Load Game's save list: while it is up the title waits and
             // gets no buttons.
@@ -1162,13 +1446,13 @@ impl Game {
                 release_capture = true;
             }
             // More than ten saves (F1 > Saves): the shelf's folder, or none.
-            let shelf = if self.display.saves.more_saves { self.browser.root() } else { None };
+            let shelf = if self.display.saves.more_saves && self.online.is_none() { self.browser.root() } else { None };
             if m.pc_save.shelf_root.as_deref() != shelf {
                 m.pc_save.shelf_root = shelf.map(std::path::Path::to_path_buf);
             }
-            // F1 > Saves "Loading and saving messages".
+            // F1 > Saves "Loading and saving messages" (online: the host's).
             m.pc_save.show_card_messages = self.display.saves.card_messages;
-            if self.browser.before_frame(m, &pad, self.menus.pos, moved, clicked) {
+            if self.online.is_none() && self.browser.before_frame(m, &pad, self.menus.pos, moved, clicked) {
                 pad.buttons = 0;
                 pad.sticks = [0x80; 4];
             }
@@ -1250,6 +1534,7 @@ impl Game {
             // is let go.
             let travel_key = self.controls.take_travel_key();
             let hub_on = self.display.travel_anywhere
+                && self.online.is_none()
                 && sor_machine::travel::mode() == sor_machine::travel::Mode::Menu
                 && self.travel_hook.is_some()
                 && !menu;
@@ -1372,11 +1657,24 @@ impl Game {
             if let Some(p) = self.gamepads.pressure(pad.buttons) {
                 pad.pressure = Some(p);
             }
-            m.plat.pads.set_input(0, pad);
+            if online {
+                // Online: this PC's player, sent to the other PC; the
+                // session puts everyone's input in before each frame.
+                net_input = Some(sor_net::NetInput::pad(&pad).with_host(m));
+            } else {
+                m.plat.pads.set_input(0, pad);
+            }
             // Local co-op: player 2's controller on the multitap's slot B,
             // where the game reads player 2. Joins (drop-in) when it
             // presses Start with the option on.
-            if let Some(h) = &self.coop {
+            if let (true, Some(h), Some(o)) = (online, &self.coop, &self.online) {
+                // Online: the seats are the session's.
+                let mut st = h.lock().unwrap_or_else(|e| e.into_inner());
+                st.want = o.players;
+                for l in st.log.drain(..) {
+                    println!("reforged: {l}");
+                }
+            } else if let Some(h) = &self.coop {
                 // A co-op mode from the title arms the seat too.
                 let armed = self.controls.local_coop || self.coop_menu.as_ref().is_some_and(|c| c.session);
                 // With the assign screen's seats, nobody drops in by Start.
@@ -1445,12 +1743,33 @@ impl Game {
             self.open_settings(true, t);
             return;
         }
-        let out = {
+        let mut outs = if online {
+            let input = net_input.unwrap_or_default();
+            let (boot, o) = (&mut self.boot, self.online.as_mut().expect("online"));
+            let r = self.timing.time(Part::Sim, || o.step(boot, input));
+            self.sound_out.set_discard(false);
+            match r {
+                Some(v) => v,
+                None => {
+                    // Waiting for the other PC's input: the picture stays.
+                    self.take_pictures();
+                    return;
+                }
+            }
+        } else {
             let boot = &mut self.boot;
-            self.timing.time(Part::Sim, || boot.frame())
+            vec![self.timing.time(Part::Sim, || boot.frame())]
         };
+        let out = outs.pop().unwrap_or_default();
+        // Frames played again after going back (online) are not drawn:
+        // only what they hand the renderer to keep (meshes, textures).
+        for extra in outs {
+            self.drop_frame(extra);
+        }
         let saved = self.boot.machine().and_then(|m| m.pc_save.saved.take());
-        if let Some(f) = saved {
+        if let (Some(_), Some(o)) = (saved, self.online_back.as_ref().and(self.online.as_ref())) {
+            self.say(format!("{}'s game saved (on their PC)", o.peer));
+        } else if let Some(f) = saved {
             self.say(format!("Progress saved (save {})", f + 1));
         }
         if let Some(m) = self.boot.machine() {
@@ -1651,6 +1970,24 @@ impl Game {
         self.take_pictures();
         if self.boot.state != RunState::Running {
             self.report();
+        }
+    }
+
+    /// A frame that is not drawn (online: played again after going back).
+    /// Its draws are dropped; its native claims and uploads are kept, since
+    /// later frames count on them.
+    fn drop_frame(&mut self, mut out: sor_machine::FrameOut) {
+        for l in &out.log {
+            print!("[game] {l}");
+            if !l.ends_with('\n') {
+                println!();
+            }
+        }
+        if let Some((nf, claims)) = out.native.take() {
+            self.fe.claim(claims, nf.frame.saturating_sub(8));
+            if let Some(gpu) = self.gpu.as_mut() {
+                gpu.rt.run(move |r| r.add_native_uploads(nf));
+            }
         }
     }
 
@@ -1944,7 +2281,13 @@ impl Game {
         self.fe.set_fov(s.fov);
         // Culling follows the view the VU1 rewrite shows (`squeeze_for`).
         let wide = if s.widescreen { (4.0 / 3.0) / sor_vu1::squeeze_for(s.aspect) } else { 1.0 };
-        self.cull.set(wide * s.fov, s.fov);
+        // Online, a friend culls as the host does (the same game must run
+        // on both PCs).
+        self.cull_now = match self.online.as_ref().and_then(|o| o.settings.as_ref()) {
+            Some(h) => h.cull,
+            None => (wide * s.fov, s.fov),
+        };
+        self.cull.set(self.cull_now.0, self.cull_now.1);
         gpu.set(move |r| r.set_shape(&s));
     }
 
@@ -1952,6 +2295,24 @@ impl Game {
     fn apply_settings(&mut self, fx: Effects) {
         if let Some(v) = &self.vr {
             v.set_view(&self.display.modern);
+        }
+        match fx.online {
+            Some(crate::settings_menu::OnlineAct::Host) => {
+                self.controls.save();
+                self.online_host();
+            }
+            Some(crate::settings_menu::OnlineAct::Join) => {
+                self.controls.save();
+                self.online_join();
+            }
+            Some(crate::settings_menu::OnlineAct::Leave) => {
+                if self.online.is_some() {
+                    self.online_leave();
+                } else {
+                    self.say("Not online");
+                }
+            }
+            None => {}
         }
         if fx.window {
             self.display.saved_mode = None;
@@ -2322,9 +2683,15 @@ impl Game {
         self.pacer.drawn(self.display.fps_cap, now);
         // Extras: photo mode or paused in the background hold the game.
         let hold = self.modern_frame(now);
-        if hold {
+        // Online the game never waits for one PC's menus (the other player
+        // plays on): the settings take the buttons, the game gets none.
+        let online = self.online.as_ref().is_some_and(|o| o.playing());
+        if online && self.settings.open {
+            self.settings_pad();
+        }
+        if hold && !online {
             self.last = now;
-        } else if self.settings.open {
+        } else if self.settings.open && !online {
             // The game waits while the settings menu is open.
             self.last = now;
             self.settings_pad();
@@ -2358,10 +2725,10 @@ impl Game {
                     break;
                 }
             }
-            if ran > 0 && (self.display.seamless_travel || self.travel.active) {
+            if ran > 0 && (self.display.seamless_travel || self.travel.active) && self.online.is_none() {
                 self.seamless_travel(now);
             }
-            if ran > 0 && !self.travel.active && self.display.fast_transitions {
+            if ran > 0 && !self.travel.active && self.display.fast_transitions && self.online.is_none() {
                 self.fast_transition(now);
             }
             self.settings.idle_pad(self.gamepads.menu_pad());
@@ -2503,7 +2870,24 @@ impl Game {
         if self.toast.as_ref().is_some_and(|(_, at)| at.elapsed() >= std::time::Duration::from_secs(3)) {
             self.toast = None;
         }
-        let toast = self.toast.as_ref().map(|(m, _)| m.as_str());
+        // Online: the status line, recent chat and the line being typed
+        // join the toast.
+        let online_text = self.online.as_ref().map(|o| {
+            let mut t = o.status();
+            for (who, line, at) in &o.chat {
+                if at.elapsed() < std::time::Duration::from_secs(12) {
+                    t.push_str(&format!("\n{who}: {line}"));
+                }
+            }
+            if let Some(typed) = &o.typing {
+                t.push_str(&format!("\nSay: {typed}_"));
+            }
+            if let Some((m, _)) = &self.toast {
+                t = format!("{m}\n{t}");
+            }
+            t
+        });
+        let toast = online_text.as_deref().or(self.toast.as_ref().map(|(m, _)| m.as_str()));
         let perf_stats = self.timing.stats.clone();
         let samples: Vec<f32> = if frame_graph {
             self.timing.recent(crate::timing::GRAPH_SAMPLES).collect()
@@ -2706,6 +3090,33 @@ impl ApplicationHandler for Game {
                 ..
             } => {
                 let pressed = state == ElementState::Pressed;
+                // Online chat: T starts a line, Enter sends it, Esc drops it.
+                if let Some(o) = self.online.as_mut().filter(|o| o.playing() && !self.settings.open) {
+                    if let Some(t) = o.typing.as_mut() {
+                        if pressed {
+                            match code {
+                                KeyCode::Enter | KeyCode::NumpadEnter if !repeat => {
+                                    let line = o.typing.take().unwrap_or_default();
+                                    o.say(&line);
+                                }
+                                KeyCode::Escape if !repeat => o.typing = None,
+                                KeyCode::Backspace => drop(t.pop()),
+                                _ => {
+                                    if let Some(ch) = crate::settings_menu::key_char(code) {
+                                        if t.chars().count() < 100 {
+                                            t.push(ch);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        return;
+                    }
+                    if pressed && !repeat && code == KeyCode::KeyT {
+                        o.typing = Some(String::new());
+                        return;
+                    }
+                }
                 if !self.settings.open {
                     let was_open = self.debug.open;
                     if self.debug.key(code, pressed, repeat) {

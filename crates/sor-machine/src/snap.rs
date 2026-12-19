@@ -84,7 +84,7 @@ pub struct Parked {
 }
 
 impl Parked {
-    fn chain(&self) -> String {
+    pub(crate) fn chain(&self) -> String {
         self.frames.iter().map(|&a| describe(a)).collect::<Vec<_>>().join(" > ")
     }
 
@@ -191,9 +191,9 @@ fn load_parked(r: &mut Reader<'_>) -> Result<(i32, Parked), SnapError> {
 }
 
 impl Boot {
-    /// Takes a snapshot now, between frames. `Err` says why it cannot be
-    /// taken at this frame (try again on a later one).
-    pub fn snapshot(&mut self) -> Result<Vec<u8>, String> {
+    /// Every started guest thread's parked chain, or why a snapshot
+    /// (or a rewind point) cannot be taken at this frame.
+    pub(crate) fn parked_chains(&self) -> Result<Vec<(i32, Parked)>, String> {
         if !matches!(self.state, RunState::Running) {
             return Err("the game is not running".into());
         }
@@ -242,7 +242,15 @@ impl Boot {
         }
         drop(parked);
         drop(host_threads);
+        Ok(chains)
+    }
 
+    /// Takes a snapshot now, between frames. `Err` says why it cannot be
+    /// taken at this frame (try again on a later one).
+    pub fn snapshot(&mut self) -> Result<Vec<u8>, String> {
+        let chains = self.parked_chains()?;
+        let m = self.m.as_deref().ok_or("machine not at the host")?;
+        let t0 = std::time::Instant::now();
         let mut w = Writer::new();
         w.buf.extend_from_slice(MAGIC);
         w.u32(VERSION);
@@ -259,7 +267,9 @@ impl Boot {
         for t in m.timers {
             w.u32(t);
         }
+        let a0 = w.buf.len(); let t1 = t0.elapsed();
         m.plat.save_state(&mut w);
+        let a1 = w.buf.len(); let t2 = t0.elapsed();
         w.section(TAG_IOP);
         let mut iop = Writer::new();
         m.plat.iop.save_state(&mut iop);
@@ -269,6 +279,7 @@ impl Boot {
         for (tid, p) in &chains {
             save_parked(&mut w, *tid, p);
         }
+        if std::env::var_os("SOR_SNAP_PROF").is_some() { eprintln!("SNAPPROF save ram {a0} B {:?}, plat {} B {:?}, iop+thr {} B total {:?}", t1, a1-a0, t2-t1, w.buf.len()-a1, t0.elapsed()); }
         Ok(w.buf)
     }
 
@@ -285,6 +296,7 @@ impl Boot {
     }
 
     fn restore_with(&mut self, data: &[u8], keep_cards: bool) -> Result<(), LoadError> {
+        let t0 = std::time::Instant::now();
         if data.len() < 12 || &data[..8] != MAGIC {
             return Err(LoadError::NotASnapshot);
         }
@@ -331,6 +343,7 @@ impl Boot {
             }
             chains.push((tid, p));
         }
+        let td = t0.elapsed();
         let m = self.m.as_deref_mut().ok_or(LoadError::Bad(SnapError::Invalid("machine busy")))?;
         if keep_cards {
             m.plat.load_state_keep_cards(&mut plat_r)?;
@@ -343,8 +356,11 @@ impl Boot {
         if m.native.is_some() {
             m.plat.hw.set_tracking(true);
         }
+        let tp = t0.elapsed();
         m.plat.iop.load_state(&mut Reader::new(&iop))?;
+        let ti = t0.elapsed();
         m.ram.main.copy_from_slice(&main);
+        m.ram.mark_all();
         m.ram.spr.copy_from_slice(&spr);
         m.ram.set_frame_pages(pages);
         m.timers = timers;
@@ -359,7 +375,17 @@ impl Boot {
         m.difficulty_unsettled = false;
         m.pc_save.clear_transient();
         self.frames = frames;
+        let tr = t0.elapsed();
 
+        self.respawn(chains);
+        if std::env::var_os("SOR_SNAP_PROF").is_some() { eprintln!("SNAPPROF load decode {td:?} plat {:?} iop {:?} ram {:?} threads {:?}", tp-td, ti-tp, tr-ti, t0.elapsed()-tr); }
+        Ok(())
+    }
+
+    /// Ends every guest host thread and starts one per parked chain, each
+    /// rebuilding its chain through the resume variants (snapshot loads
+    /// and rewinds).
+    pub(crate) fn respawn(&mut self, chains: Vec<(i32, Parked)>) {
         // Fresh scheduler: the old guest host threads are told to end and
         // can no longer touch anything this run uses.
         for (_, (_, tx)) in self.sched.threads.lock().expect("thread table").drain() {
@@ -388,6 +414,5 @@ impl Boot {
                 .expect("spawn guest thread");
             threads.insert(tid, (gen, tx));
         }
-        Ok(())
     }
 }

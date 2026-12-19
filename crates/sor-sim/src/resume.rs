@@ -34,6 +34,19 @@ pub struct ResumePort {
 
 /// The resume variant for `caller` parked in `callee`, if there is one.
 pub fn lookup(caller: u32, callee: u32) -> Option<GenFn> {
+    use crate::ports::system::hand_b_c_task::{MANAGER, MANAGER_RESUME};
+    if caller == MANAGER {
+        // Off: going back to a frame with the main thread parked in the
+        // manager played the next frame differently now and then (seen in
+        // online tests, 1 load in ~100). Such frames are not kept;
+        // rollback goes back through an earlier frame instead.
+        // SOR_MANAGER_RESUME=1 turns them on (to work on the cause).
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var_os("SOR_MANAGER_RESUME").is_some()) {
+            return None;
+        }
+        return MANAGER_RESUME.iter().find(|(c, _)| *c == callee).map(|(_, f)| *f);
+    }
     crate::ports::system::resume_table::RESUME
         .iter()
         .find(|p| p.caller == caller && p.callee == callee)

@@ -14,6 +14,7 @@ pub static RESUME: &[ResumePort] = &[
     ResumePort { caller: 0x1478b0, callee: 0x10ed20, run: super::cpsnd_e::resume_1478b0_10ed20 },
     ResumePort { caller: 0x148070, callee: 0x113318, run: super::cpsnd_e::resume_148070_113318 },
     ResumePort { caller: 0x1e9eb0, callee: 0x0, run: super::c_system::resume_1e9eb0_0 },
+    ResumePort { caller: 0x1e9eb0, callee: 0x12e230, run: super::c_system::resume_1e9eb0_12e230 },
     ResumePort { caller: 0x21a7b0, callee: 0x12e190, run: super::c_demo01_task::resume_21a7b0_12e190 },
     ResumePort { caller: 0x21e950, callee: 0x12e190, run: super::c_fade_task::resume_21e950_12e190 },
     ResumePort { caller: 0x281e60, callee: 0x10ec00, run: super::c_dvd_task::resume_281e60_10ec00 },

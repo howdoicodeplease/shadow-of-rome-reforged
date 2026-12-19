@@ -77,6 +77,39 @@ impl CallHook for LookHooks {
         "coop-look"
     }
 
+    fn net_save(&self, w: &mut sor_platform::Writer) -> bool {
+        let mut v: Vec<_> = self.orig.iter().collect();
+        v.sort_unstable_by_key(|x| *x.0);
+        w.len(v.len());
+        for (a, c) in v {
+            w.u32(*a);
+            for x in c {
+                w.u32(*x);
+            }
+        }
+        true
+    }
+
+    fn net_load(&mut self, r: &mut sor_platform::Reader<'_>) -> Result<(), sor_platform::SnapError> {
+        let n = r.len(1 << 16)?;
+        let mut orig = HashMap::with_capacity(n);
+        for _ in 0..n {
+            orig.insert(r.u32()?, [r.u32()?, r.u32()?, r.u32()?]);
+        }
+        self.orig = orig;
+        Ok(())
+    }
+
+    fn rewind_save(&self) -> Option<Box<dyn std::any::Any + Send>> {
+        Some(Box::new(self.orig.clone()))
+    }
+
+    fn rewind_load(&mut self, state: &(dyn std::any::Any + Send)) {
+        if let Some(o) = state.downcast_ref::<HashMap<u32, [u32; 3]>>() {
+            self.orig = o.clone();
+        }
+    }
+
     fn addrs(&self) -> Vec<u32> {
         vec![DRAW_ENTRY]
     }

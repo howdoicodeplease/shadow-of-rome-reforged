@@ -254,11 +254,8 @@ impl Snapshot for Sif {
         let mut s = Sif::new();
         for _ in 0..r.len((IOP_RAM >> 12) as usize)? {
             let p = r.u32()?;
-            let mut data = [0u8; 4096];
-            for b in &mut data {
-                *b = r.u8()?;
-            }
-            s.iop_ram.write_bytes(p << 12, &data);
+            let data = r.slice(4096)?;
+            s.iop_ram.set_page(p, data);
         }
         s.heap_top = r.u32()?;
         s.next_dma_id = r.u32()?;

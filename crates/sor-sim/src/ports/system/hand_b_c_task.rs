@@ -47,50 +47,137 @@ fn thread_id(m: &mut Mem<'_>, tw: u32) -> u64 {
     sx(m.r_u32(tw.wrapping_add(TW_THREAD_ID)))
 }
 
+/// Where [`manager_from`] picks up: the top of a slot, or just after one
+/// of its kernel calls returned (a snapshot resume: the main thread can
+/// park in any of them while the thread it started, woke or signalled
+/// runs).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum At {
+    Top,
+    Created(u64),
+    Started,
+    Woken,
+    Signalled,
+    Terminated,
+    Deleted,
+}
+
 fn manager(m: &mut Mem<'_>, this: u32) {
+    manager_from(m, this, this, At::Top);
+}
+
+/// The manager's loop over its slots, from slot `tw` at `at`.
+fn manager_from(m: &mut Mem<'_>, this: u32, mut tw: u32, mut at: At) {
     let end = this.wrapping_add(TASK_SLOTS * TW_SIZE);
-    let mut tw = this;
     loop {
-        m.w_u32(this.wrapping_add(CUR), tw);
-        let stat = m.r_u8(tw.wrapping_add(TW_STAT));
-        let finish = match stat {
-            STAT_NEW => {
-                let (id, _) = m.call(CREATE_THREAD, &[sx(tw.wrapping_add(TW_PARAM))], &[]);
-                m.w_u32(tw.wrapping_add(TW_THREAD_ID), id as u32);
-                let id = thread_id(m, tw);
-                m.call(START_THREAD, &[id, 0], &[]);
-                true
-            }
-            STAT_SLEEP => {
-                let wait = m.r_u8(tw.wrapping_add(TW_WAIT)).wrapping_sub(1);
-                m.w_u8(tw.wrapping_add(TW_WAIT), wait);
-                if wait == 0 {
-                    let id = thread_id(m, tw);
-                    m.call(WAKEUP_THREAD, &[id], &[]);
+        let mut finish = false;
+        if at == At::Top {
+            m.w_u32(this.wrapping_add(CUR), tw);
+            let stat = m.r_u8(tw.wrapping_add(TW_STAT));
+            finish = match stat {
+                STAT_NEW => {
+                    let (id, _) = m.call(CREATE_THREAD, &[sx(tw.wrapping_add(TW_PARAM))], &[]);
+                    at = At::Created(id);
+                    false
                 }
-                wait == 0
-            }
-            STAT_END => true,
-            _ => false,
-        };
+                STAT_SLEEP => {
+                    let wait = m.r_u8(tw.wrapping_add(TW_WAIT)).wrapping_sub(1);
+                    m.w_u8(tw.wrapping_add(TW_WAIT), wait);
+                    if wait == 0 {
+                        let id = thread_id(m, tw);
+                        m.call(WAKEUP_THREAD, &[id], &[]);
+                        at = At::Woken;
+                    }
+                    false
+                }
+                STAT_END => true,
+                _ => false,
+            };
+        }
+        if let At::Created(id) = at {
+            m.w_u32(tw.wrapping_add(TW_THREAD_ID), id as u32);
+            let id = thread_id(m, tw);
+            m.call(START_THREAD, &[id, 0], &[]);
+            at = At::Started;
+        }
+        if matches!(at, At::Started | At::Woken) {
+            finish = true;
+        }
         if finish {
             m.w_u8(tw.wrapping_add(TW_STAT), STAT_DONE);
             let sema = sx(m.r_u32(this.wrapping_add(SEMA_ID)));
             m.call(SIGNAL_SEMA, &[sema], &[]);
+            at = At::Signalled;
         }
-        let stat = m.r_u8(tw.wrapping_add(TW_STAT));
-        if stat == STAT_DONE || stat == STAT_NEW {
-            if stat == STAT_DONE {
-                m.w_u8(tw.wrapping_add(TW_STAT), STAT_FREE);
+        if matches!(at, At::Top | At::Signalled) {
+            let stat = m.r_u8(tw.wrapping_add(TW_STAT));
+            if stat == STAT_DONE || stat == STAT_NEW {
+                if stat == STAT_DONE {
+                    m.w_u8(tw.wrapping_add(TW_STAT), STAT_FREE);
+                }
+                let id = thread_id(m, tw);
+                m.call(TERMINATE_THREAD, &[id], &[]);
+                at = At::Terminated;
             }
-            let id = thread_id(m, tw);
-            m.call(TERMINATE_THREAD, &[id], &[]);
+        }
+        if at == At::Terminated {
             let id = thread_id(m, tw);
             m.call(DELETE_THREAD, &[id], &[]);
         }
+        at = At::Top;
         tw = tw.wrapping_add(TW_SIZE);
         if tw >= end {
             break;
         }
     }
 }
+
+/// Snapshot resume of the manager parked in kernel call `callee`: the
+/// slot it was on is in `classTASK` (+0x180, written before each slot).
+fn resume(g: &mut dyn Guest, int: &[u64], float: &[Ps2F32], callee: u32) -> (u64, Ps2F32) {
+    let this = int.first().copied().unwrap_or(0) as u32;
+    let m = &mut Mem::with_args(g, int, float);
+    let tw = m.r_u32(this.wrapping_add(CUR));
+    let (r, _) = m.resume_call();
+    let at = match callee {
+        CREATE_THREAD => At::Created(r),
+        START_THREAD => At::Started,
+        WAKEUP_THREAD => At::Woken,
+        SIGNAL_SEMA => At::Signalled,
+        TERMINATE_THREAD => At::Terminated,
+        _ => At::Deleted,
+    };
+    manager_from(m, this, tw, at);
+    (0, Ps2F32::ZERO)
+}
+
+pub(crate) fn resume_12e230_create(g: &mut dyn Guest, int: &[u64], float: &[Ps2F32]) -> (u64, Ps2F32) {
+    resume(g, int, float, CREATE_THREAD)
+}
+pub(crate) fn resume_12e230_start(g: &mut dyn Guest, int: &[u64], float: &[Ps2F32]) -> (u64, Ps2F32) {
+    resume(g, int, float, START_THREAD)
+}
+pub(crate) fn resume_12e230_wakeup(g: &mut dyn Guest, int: &[u64], float: &[Ps2F32]) -> (u64, Ps2F32) {
+    resume(g, int, float, WAKEUP_THREAD)
+}
+pub(crate) fn resume_12e230_signal(g: &mut dyn Guest, int: &[u64], float: &[Ps2F32]) -> (u64, Ps2F32) {
+    resume(g, int, float, SIGNAL_SEMA)
+}
+pub(crate) fn resume_12e230_terminate(g: &mut dyn Guest, int: &[u64], float: &[Ps2F32]) -> (u64, Ps2F32) {
+    resume(g, int, float, TERMINATE_THREAD)
+}
+pub(crate) fn resume_12e230_delete(g: &mut dyn Guest, int: &[u64], float: &[Ps2F32]) -> (u64, Ps2F32) {
+    resume(g, int, float, DELETE_THREAD)
+}
+
+/// The manager's kernel calls, by address, with their resume variants
+/// (added to the generated table by [`crate::resume::lookup`]).
+pub(crate) const MANAGER: u32 = 0x0012_e230;
+pub(crate) static MANAGER_RESUME: &[(u32, crate::gen::GenFn)] = &[
+    (CREATE_THREAD, resume_12e230_create),
+    (START_THREAD, resume_12e230_start),
+    (WAKEUP_THREAD, resume_12e230_wakeup),
+    (SIGNAL_SEMA, resume_12e230_signal),
+    (TERMINATE_THREAD, resume_12e230_terminate),
+    (DELETE_THREAD, resume_12e230_delete),
+];

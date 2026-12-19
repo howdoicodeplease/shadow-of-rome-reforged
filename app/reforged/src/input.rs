@@ -271,6 +271,12 @@ pub struct Controls {
     pub coop_colours: bool,
     /// Co-op: P1..P4 tags floating over the players.
     pub coop_tags: bool,
+    /// Online co-op: the host's address to join ("1.2.3.4" or with
+    /// ":port"), this PC's port when hosting, and the name shown to the
+    /// other player.
+    pub online_address: String,
+    pub online_port: u16,
+    pub online_name: String,
     /// The switch-target input: held last tick, and pressed this tick.
     switch_prev: bool,
     switch_edge: bool,
@@ -330,6 +336,9 @@ impl Controls {
             coop_kills: true,
             coop_colours: true,
             coop_tags: true,
+            online_address: String::new(),
+            online_port: crate::online::DEFAULT_PORT,
+            online_name: "Player".into(),
             switch_prev: false,
             switch_edge: false,
             travel_prev: false,
@@ -414,6 +423,14 @@ impl Controls {
                 "coop_kills" => c.coop_kills = !matches!(v, "0" | "false" | "no" | "off"),
                 "coop_colours" => c.coop_colours = !matches!(v, "0" | "false" | "no" | "off"),
                 "coop_tags" => c.coop_tags = !matches!(v, "0" | "false" | "no" | "off"),
+                "online_address" => c.online_address = v.chars().filter(|ch| !ch.is_whitespace()).take(64).collect(),
+                "online_port" => c.online_port = v.parse().ok().filter(|&p: &u16| p >= 1024).unwrap_or(crate::online::DEFAULT_PORT),
+                "online_name" => {
+                    let n: String = v.chars().filter(|ch| !ch.is_control()).take(16).collect();
+                    if !n.trim().is_empty() {
+                        c.online_name = n.trim().to_string();
+                    }
+                }
                 "options_menu" => c.original_options = v.eq_ignore_ascii_case("original"),
                 "skip_cutscenes" => c.skip_cutscenes = !matches!(v, "0" | "false" | "no" | "off"),
                 "menu_circle_goes_back" => {
@@ -682,6 +699,12 @@ impl Controls {
              coop_kills = {}\n\
              coop_colours = {}\n\
              coop_tags = {}\n\
+             # Online co-op: the host's address to join (an IP, or IP:port),\n\
+             # the port to host on (open it on your router for friends on the\n\
+             # internet: TCP and UDP) and the name the other player sees.\n\
+             online_address = {}\n\
+             online_port = {}\n\
+             online_name = {}\n\
              # The game's Options screen: pc (opens these settings in its place)\n\
              # or original (the original screen).\n\
              options_menu = {}\n\n",
@@ -704,6 +727,9 @@ impl Controls {
             self.coop_kills,
             self.coop_colours,
             self.coop_tags,
+            self.online_address,
+            self.online_port,
+            self.online_name,
             if self.original_options { "original" } else { "pc" },
         );
         // Agrippa's bindings first, then the other characters' own ones.

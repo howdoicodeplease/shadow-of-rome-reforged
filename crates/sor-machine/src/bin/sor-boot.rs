@@ -61,6 +61,11 @@ fn main() {
     // K frames and compare every frame's state and output.
     let mut snap_at: Option<u64> = None;
     let mut snap_test: Option<u64> = None;
+    // --rewind-test K[:E]: fast rewind check. A rewind point every frame;
+    // every E frames (default 1) go back K frames and play them again with
+    // the same input: each replayed frame must hash as it did the first
+    // time.
+    let mut rewind_test: Option<(u64, u64)> = None;
     let mut snap_out: Option<PathBuf> = None;
     let mut snap_in: Option<PathBuf> = None;
     let mut enemies_pct: Option<u16> = None;
@@ -173,6 +178,14 @@ fn main() {
             "--skip-events" => skip_events = true,
             "--snap-at" => snap_at = it.next().and_then(|v| v.parse().ok()),
             "--snap-test" => snap_test = it.next().and_then(|v| v.parse().ok()),
+            "--rewind-test" => {
+                rewind_test = it.next().and_then(|v| {
+                    let mut p = v.split(':');
+                    let k = p.next()?.parse().ok()?;
+                    let e = p.next().map_or(Some(1), |e| e.parse().ok())?;
+                    Some((k, e))
+                })
+            }
             "--snap-out" => snap_out = it.next().map(Into::into),
             "--snap-in" => snap_in = it.next().map(Into::into),
             "--hash-log" => hash_log = it.next().map(Into::into),
@@ -439,6 +452,7 @@ fn main() {
         println!("LEVEL set {} (base {}): {:?}", l.name(), d::level_name(base), d::read_active(m));
     }
     let mut taken: Option<(u64, Vec<u8>)> = None;
+    let mut prev_ram: Vec<u8> = Vec::new();
     let mut first_hashes: Vec<u64> = Vec::new();
     let mut second_hashes: Vec<u64> = Vec::new();
     let mut replaying = false;
@@ -446,6 +460,12 @@ fn main() {
     let mut first_rams: Vec<(Vec<u8>, (usize, usize, usize), Vec<Vec<u8>>, Vec<(u32, u64)>)> = Vec::new();
     let mut hashes_out = String::new();
     let mut last_reason = String::new();
+    let mut rw = sor_machine::rewind::Rewind::new(rewind_test.map_or(1, |(k, _)| k as usize + 2));
+    let mut rw_hash: std::collections::HashMap<u64, u64> = Default::default();
+    let mut rw_key: std::collections::HashMap<u64, u64> = Default::default();
+    let (mut rw_ok, mut rw_bad, mut rw_loads, mut rw_next) = (0u64, 0u64, 0u64, 0u64);
+    let (mut rw_save_us, mut rw_load_us, mut rw_saves, mut rw_pages, mut rw_load_pages) = (0u64, 0u64, 0u64, 0usize, 0usize);
+    let mut rw_last = String::new();
     while f < frames {
         if let Some(m) = boot.machine() {
             let buttons = presses.iter().filter(|p| p.0 <= f && f < p.0 + 6).fold(hold, |a, p| a | p.1);
@@ -869,6 +889,17 @@ fn main() {
             println!("MISSING-SECTORS {}", missed[0]);
             break;
         }
+        if std::env::var_os("SOR_PAGE_DIFF").is_some() {
+            if let Some(m) = boot.machine() {
+                let cur = &m.ram.main;
+                if prev_ram.len() == cur.len() {
+                    let n = cur.chunks(4096).zip(prev_ram.chunks(4096)).filter(|(a, b)| a != b).count();
+                    let fp = m.ram.frame_pages().len();
+                    println!("PAGEDIFF f{f} main {n} pages, frame pages {fp}");
+                }
+                prev_ram = cur.clone();
+            }
+        }
         if snap_test.is_some() || hash_log.is_some() || taken.is_some() {
             let h = frame_hash(&mut boot, &out);
             if hash_log.is_some() {
@@ -956,7 +987,93 @@ fn main() {
                 break;
             }
         }
+        if let Some((k, every)) = rewind_test {
+            let h = frame_hash(&mut boot, &out);
+            match rw_hash.get(&f) {
+                Some(&h0) if h0 == h => rw_ok += 1,
+                Some(_) => {
+                    rw_bad += 1;
+                    println!("REWIND-TEST frame {f} differs after a rewind");
+                    if rw_bad > 5 {
+                        break;
+                    }
+                }
+                None => {
+                    rw_hash.insert(f, h);
+                }
+            }
+            // Saved twice now and then, as GGRS does when it holds a frame.
+            if f % 3 == 0 && std::env::var_os("SOR_REWIND_PERTURB").is_some() {
+                let _ = rw.save(&mut boot);
+            }
+            match rw.save(&mut boot) {
+                Ok(()) => {
+                    if std::env::var_os("SOR_REWIND_SUM").is_some() {
+                        if let Some(m) = boot.machine() {
+                            let full = sor_machine::rewind::ram_checksum(&m.ram.main);
+                            if full != rw.checksum() {
+                                println!("REWIND-TEST checksum wrong after frame {f}: {full:016x} vs {:016x}", rw.checksum());
+                            }
+                        }
+                    }
+                    rw_key.insert(f, boot.frames);
+                    rw_saves += 1;
+                    rw_save_us += rw.stats.save_us;
+                    rw_pages += rw.stats.save_pages;
+                }
+                Err(e) => {
+                    if e != rw_last {
+                        println!("REWIND no point after frame {f}: {e}");
+                        rw_last = e;
+                    }
+                }
+            }
+            if f >= rw_next && f >= k {
+                let t = f - k;
+                if let Some(&key) = rw_key.get(&t).filter(|&&key| rw.frames().any(|x| x == key)) {
+                    rw.load(&mut boot, key).unwrap_or_else(|e| die(&format!("rewind: {e}")));
+                    // SOR_REWIND_PERTURB=1: first play the K frames with
+                    // other (made-up) input, then go back again: a write
+                    // the rewind missed now shows as a difference.
+                    if std::env::var_os("SOR_REWIND_PERTURB").is_some() {
+                        let mut x = f.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+                        for _ in 0..k {
+                            x ^= x << 13;
+                            x ^= x >> 7;
+                            x ^= x << 17;
+                            if let Some(m) = boot.machine() {
+                                let b = (x as u16) & 0x00f0 | if x & 0x100 != 0 { 0x4000 } else { 0 };
+                                m.plat.pads.set_input(0, sor_platform::pad::PadInput { buttons: b, sticks: [0x80, 0x80, (x >> 20) as u8, (x >> 28) as u8], ..Default::default() });
+                                if m.plat.pads.tap[0].input.0.connected {
+                                    m.plat.pads.set_player_input(1, sor_platform::pad::PadInput { buttons: (x >> 40) as u16 & 0x00f0, ..Default::default() });
+                                }
+                            }
+                            boot.frame();
+                        }
+                        rw.load(&mut boot, key).unwrap_or_else(|e| die(&format!("rewind: {e}")));
+                    }
+                    rw_loads += 1;
+                    rw_load_us += rw.stats.load_us;
+                    rw_load_pages += rw.stats.load_pages;
+                    rw_next = f + every;
+                    f = t + 1;
+                    continue;
+                }
+            }
+        }
         f += 1;
+    }
+    if rewind_test.is_some() {
+        let n = rw_saves.max(1);
+        let l = rw_loads.max(1);
+        println!(
+            "REWIND-TEST {}: {rw_ok} replayed frames identical, {rw_bad} differ; {rw_saves} points (avg {:.0} us, {:.0} pages), {rw_loads} rewinds (avg {:.0} us, {:.0} pages)",
+            if rw_bad == 0 && rw_loads > 0 { "PASS" } else { "FAIL" },
+            rw_save_us as f64 / n as f64,
+            rw_pages as f64 / n as f64,
+            rw_load_us as f64 / l as f64,
+            rw_load_pages as f64 / l as f64
+        );
     }
     if let Some(p) = &hash_log {
         let _ = std::fs::write(p, hashes_out);

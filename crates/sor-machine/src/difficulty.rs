@@ -607,6 +607,89 @@ impl CallHook for DifficultyHooks {
         "difficulty"
     }
 
+    fn net_save(&self, w: &mut sor_platform::Writer) -> bool {
+        let t = |w: &mut sor_platform::Writer, t: &Tuning| {
+            w.u8(t.base);
+            w.u8(t.ai);
+            for v in [t.taken, t.dealt, t.health, t.crowd, t.weapons, t.healing, t.enemies] {
+                w.u16(v);
+            }
+        };
+        w.u32(self.food);
+        w.bool(self.title.is_some());
+        let (a, b, c) = self.title.unwrap_or_default();
+        w.u32(a);
+        w.u8(b);
+        w.u8(c);
+        w.bool(self.trans_skipped);
+        match self.pending {
+            None => w.u8(0),
+            Some(None) => w.u8(1),
+            Some(Some(act)) => {
+                w.u8(2);
+                w.u8(Level::ALL.iter().position(|&l| l == act.level).unwrap_or(0) as u8);
+                t(w, &act.tuning);
+            }
+        }
+        // The host's settings that change the game.
+        let s = self.shared();
+        w.bool(s.extra_levels);
+        t(w, &s.custom);
+        let o = *s.enemy_override.lock().unwrap_or_else(|e| e.into_inner());
+        w.bool(o.is_some());
+        let o = o.unwrap_or(crate::enemies::Scale { percent: 0, max_alive: 0, spacing: 0.0 });
+        w.u16(o.percent);
+        w.u8(o.max_alive);
+        w.u32(o.spacing.to_bits());
+        true
+    }
+
+    fn net_load(&mut self, r: &mut sor_platform::Reader<'_>) -> Result<(), sor_platform::SnapError> {
+        let t = |r: &mut sor_platform::Reader<'_>| -> Result<Tuning, sor_platform::SnapError> {
+            Ok(Tuning { base: r.u8()?, ai: r.u8()?, taken: r.u16()?, dealt: r.u16()?, health: r.u16()?, crowd: r.u16()?, weapons: r.u16()?, healing: r.u16()?, enemies: r.u16()? })
+        };
+        let food = r.u32()?;
+        let has_title = r.bool()?;
+        let title = (r.u32()?, r.u8()?, r.u8()?);
+        let trans_skipped = r.bool()?;
+        let pending = match r.u8()? {
+            0 => None,
+            1 => Some(None),
+            _ => {
+                let level = Level::ALL.get(r.u8()? as usize).copied().unwrap_or(Level::Normal);
+                Some(Some(Active { level, tuning: t(r)? }))
+            }
+        };
+        let extra_levels = r.bool()?;
+        let custom = t(r)?;
+        let has_o = r.bool()?;
+        let o = crate::enemies::Scale { percent: r.u16()?, max_alive: r.u8()?, spacing: f32::from_bits(r.u32()?) };
+        self.food = food;
+        self.title = has_title.then_some(title);
+        self.trans_skipped = trans_skipped;
+        self.pending = pending;
+        let s = self.shared();
+        let mut s = s;
+        s.extra_levels = extra_levels;
+        s.custom = custom;
+        *s.enemy_override.lock().unwrap_or_else(|e| e.into_inner()) = has_o.then_some(o);
+        Ok(())
+    }
+
+    fn rewind_save(&self) -> Option<Box<dyn std::any::Any + Send>> {
+        Some(Box::new((self.food, self.title, self.trans_skipped, self.pending)))
+    }
+
+    fn rewind_load(&mut self, state: &(dyn std::any::Any + Send)) {
+        type S = (u32, Option<(u32, u8, u8)>, bool, Option<Option<Active>>);
+        if let Some((food, title, skipped, pending)) = state.downcast_ref::<S>() {
+            self.food = *food;
+            self.title = *title;
+            self.trans_skipped = *skipped;
+            self.pending = *pending;
+        }
+    }
+
     fn addrs(&self) -> Vec<u32> {
         vec![
             PL_LIFE_SET,

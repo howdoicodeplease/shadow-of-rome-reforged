@@ -6,6 +6,7 @@ members = [
     "crates/sor-platform",
     "crates/sor-runtime",
     "crates/sor-machine",
+    "crates/sor-net",
     "crates/sor-types",
     "crates/sor-gs",
     "crates/sor-render",

@@ -29,6 +29,8 @@ rhi-vk = { path = "../../crates/rhi-vk" }
 # VR headsets (OpenXR, loaded at run time).
 sor-vr = { path = "../../crates/sor-vr" }
 sor-audio.workspace = true
+# Online co-op (rollback netcode).
+sor-net = { path = "../../crates/sor-net" }
 cpal = "0.18"
 gpu = { package = "sor-gpu", path = "../../crates/sor-gpu" }
 winit = "0.30"
