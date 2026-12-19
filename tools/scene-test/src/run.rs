@@ -484,6 +484,11 @@ fn run_inner(scene: &Scene, d: Box<dyn Disc + Send>, disc: &DiscArgs, out: &Path
             }
         }
         let t1 = std::time::Instant::now();
+        // SOR_SCENE_AA_SWITCH=F:mode: anti-aliasing changes at frame F (as
+        // in F1 mid-game).
+        if let Some((af, m)) = std::env::var("SOR_SCENE_AA_SWITCH").ok().and_then(|v| { let (a, b) = v.split_once(':')?; Some((a.trim().parse::<u64>().ok()?, sor_render::AntiAliasing::parse(b)?)) }) {
+            if f == af { r.set_anti_aliasing(m); }
+        }
         let tex = if replay_hold { None } else { r.present(&fe.gs.priv_regs, &fe.gs.mem) };
         // SOR_SCENE_RESCALE=F:WxH: at frame F the output changes (a settings
         // change) and the picture is shown again without a new frame (the
