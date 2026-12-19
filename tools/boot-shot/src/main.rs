@@ -273,6 +273,12 @@ fn main() {
         let mut st = h.lock().expect("coop");
         st.want = n;
         st.join_now = coop_join;
+        // SOR_COOP_CHARS=HEX,HEX.. (slots 1..): PL_ENTRY ids (0 Agrippa, 10 Octavianus).
+        if let Ok(v) = std::env::var("SOR_COOP_CHARS") {
+            for (i, c) in v.split(',').enumerate().take(3) {
+                st.chars[i + 1] = u16::from_str_radix(c.trim(), 16).ok();
+            }
+        }
         drop(st);
         h
     });

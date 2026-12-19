@@ -51,6 +51,87 @@ pub const PLAYER_MOVE: u32 = 0x0016_e870;
 /// `PL_ENTRY` rows (in `Global`): +0 id, +2 kind, +4 type.
 pub const PL_ENTRY: u32 = 0x004b_e338;
 pub const PL_ENTRY_SIZE: u32 = 0x88;
+/// `PL_FILE_TBL` (key = id << 8 | type, file; ends at a negative key).
+const PL_FILE_TBL: u32 = 0x0042_7520;
+/// `classRESOURCE` and `classRESOURCE::resource_set(file, res_id, pFn)`.
+const RESOURCE: u32 = 0x004b_f9c0;
+const RESOURCE_SET: u32 = 0x0013_b370;
+/// The free-memory pointer resource_set(.., 2, ..) loads at and bumps.
+const FREE_PTR: u32 = 0x004e_cd44;
+/// IMAGE0/0513: Octavianus's motion pack (8c 0a e0/e2/e6/e7/e8).
+const OCTAVIANUS_MOTIONS: u32 = 513;
+
+/// The end of the free memory the level's packs load into (0xf85000 on;
+/// the system heap starts here).
+const FREE_END: u32 = 0x01c1_2000;
+/// Kept clear above the free pointer for the game's own later loads
+/// (background streams load there).
+const FREE_MARGIN: u32 = 0x0010_0000;
+/// Most a player pack can spread over while loading (the biggest on the
+/// disc is 2.2 MB, most of it moves player 1 already has).
+const PACK_MAX: u32 = 0x0028_0000;
+/// The same for Octavianus's motion pack (1.4 MB on the disc).
+const MOTIONS_MAX: u32 = 0x0018_0000;
+const MDR_MAN: u32 = 0x004b_1bf8;
+
+/// Is a model / motion with this (group, id) in the model data list?
+fn mdr_has(g: &mut dyn Guest, group: u8, id: u8) -> bool {
+    let mut p = g.read_u32(MDR_MAN);
+    for _ in 0..4096 {
+        if p == 0 {
+            return false;
+        }
+        if g.read_u8(p + 8) == group && g.read_u8(p + 9) == id {
+            return true;
+        }
+        p = g.read_u32(p);
+    }
+    false
+}
+
+/// Loads a second player character's pack (and Octavianus's moves) into
+/// the level's free memory, next to player 1's, the way the game loads
+/// level packs. Returns the memory it took.
+fn load_character(g: &mut dyn Guest, id: u16) -> Result<(u32, u32), &'static str> {
+    let file = pl_file(g, id as u32, 0);
+    if file < 0 {
+        return Err("no such character");
+    }
+    let motions = id >> 4 == 1 && !mdr_has(g, 0x0a, 0xe0);
+    let need = PACK_MAX + if motions { MOTIONS_MAX } else { 0 };
+    let from = g.read_u32(FREE_PTR);
+    if FREE_END <= from || FREE_END - from < need + FREE_MARGIN {
+        return Err("no room in this level");
+    }
+    // resource_set_main takes a player pack only while
+    // classRESOURCE::mpFont (+0x31c) is empty: it holds player 1's.
+    let keep = g.read_u32(RESOURCE + 0x31c);
+    g.write_u32(RESOURCE + 0x31c, 0);
+    g.call(RESOURCE_SET, &[RESOURCE as u64, file as i64 as u64, 2, 0], &[]);
+    g.write_u32(RESOURCE + 0x31c, keep);
+    if motions {
+        g.call(RESOURCE_SET, &[RESOURCE as u64, OCTAVIANUS_MOTIONS as u64, 2, 0], &[]);
+    }
+    if !mdr_has(g, 0, id as u8) {
+        g.write_u32(FREE_PTR, from);
+        return Err("the game refused the pack");
+    }
+    Ok((from, g.read_u32(FREE_PTR)))
+}
+
+fn pl_file(g: &mut dyn Guest, id: u32, ty: u32) -> i32 {
+    let key = (id << 8 | ty) as i32;
+    for i in 0..512u32 {
+        let k = g.read_u32(PL_FILE_TBL + 8 * i) as i32;
+        if k < 0 {
+            break;
+        }
+        if k == key {
+            return g.read_u32(PL_FILE_TBL + 8 * i + 4) as i32;
+        }
+    }
+    -1
+}
 /// `classEMNPC_CORE::emnpc_main` / `recalc`: one enemy's (or NPC's) frame.
 pub const EM_MAIN: u32 = 0x0024_f9b0;
 pub const EM_RECALC: u32 = 0x0024_d570;
@@ -120,6 +201,9 @@ pub struct State {
     pub enemy_calls: u64,
     /// Players brought back by a partner.
     pub revives: u32,
+    /// Character per slot (`PL_ENTRY` id: 0x00 Agrippa, 0x10
+    /// Octavianus); None keeps what the game has in the row.
+    pub chars: [Option<u16>; 4],
 }
 
 pub type Handle = Arc<Mutex<State>>;
@@ -377,6 +461,7 @@ impl CoopHooks {
             return;
         }
         g.write_u8(PLAYER_NUM, want.max(1));
+        self.set_chars(g, want);
         for slot in 1..want as u32 {
             if g.read_u32(PLAYER_SLOTS + 4 * slot) != 0 {
                 continue;
@@ -467,6 +552,36 @@ impl CoopHooks {
         let want = lock(&self.st).want.min(4);
         if want > 1 {
             g.write_u8(PLAYER_NUM, want);
+            self.set_chars(g, want);
+        }
+    }
+
+    /// Each extra player's character: the `PL_ENTRY` row's id. Slot 0
+    /// stays the story's own character.
+    fn set_chars(&mut self, g: &mut dyn Guest, want: u8) {
+        let chars = lock(&self.st).chars;
+        let mut have = vec![g.read_u16(PL_ENTRY) & 0xff];
+        for slot in 1..want.min(4) as u32 {
+            let row = PL_ENTRY + PL_ENTRY_SIZE * slot;
+            let Some(id) = chars[slot as usize] else { continue };
+            if have.contains(&id) || mdr_has(g, 0, id as u8) {
+                g.write_u16(row, id);
+                continue;
+            }
+            let l = match load_character(g, id) {
+                Ok((from, to)) => {
+                    have.push(id);
+                    g.write_u16(row, id);
+                    format!("coop: slot {slot}: character {id:#x} loaded {from:#x}..{to:#x}")
+                }
+                Err(why) => {
+                    // The level's own character instead.
+                    let own = g.read_u16(PL_ENTRY);
+                    g.write_u16(row, own);
+                    format!("coop: slot {slot}: character {id:#x} not loaded ({why}), using {own:#x}")
+                }
+            };
+            lock(&self.st).log.push(l);
         }
     }
 
@@ -516,6 +631,9 @@ impl CallHook for CoopHooks {
         w.u64(s.swaps);
         w.u64(s.enemy_calls);
         w.u32(s.revives);
+        for c in s.chars {
+            w.u16(c.map_or(0xffff, |v| v));
+        }
         true
     }
 
@@ -527,9 +645,14 @@ impl CallHook for CoopHooks {
             made.push((r.u8()?, r.u32()?));
         }
         let (refused, join_now, swaps, enemy_calls, revives) = (r.u32()?, r.bool()?, r.u64()?, r.u64()?, r.u32()?);
+        let mut chars = [None; 4];
+        for c in &mut chars {
+            let v = r.u16()?;
+            *c = (v != 0xffff).then_some(v);
+        }
         let mut s = lock(&self.st);
         let log = std::mem::take(&mut s.log);
-        *s = State { want, made, refused, log, join_now, swaps, enemy_calls, revives };
+        *s = State { want, made, refused, log, join_now, swaps, enemy_calls, revives, chars };
         Ok(())
     }
 

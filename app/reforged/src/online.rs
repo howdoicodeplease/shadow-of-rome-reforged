@@ -245,7 +245,7 @@ impl Online {
         o.listener = Some(l);
         o.udp = lobby_udp(port);
         let mut seats = seats_empty();
-        seats[0] = Some(Seat { name: o.name.clone(), colour: free_colour(&seats, colours), udp: None });
+        seats[0] = Some(Seat { name: o.name.clone(), colour: free_colour(&seats, colours), character: 0, udp: None });
         o.lobby = LobbyState { seats, mode: 0, starting: false };
         Ok(o)
     }
@@ -417,7 +417,7 @@ impl Online {
                     if p.link.send(&Msg::Welcome { slot: slot as u8, config: SessionConfig::default(), udp_port: self.port }).is_err() {
                         continue;
                     }
-                    self.lobby.seats[slot] = Some(Seat { name: name.clone(), colour, udp: ip.map(|ip| SocketAddr::new(ip, udp_port)) });
+                    self.lobby.seats[slot] = Some(Seat { name: name.clone(), colour, character: 0, udp: ip.map(|ip| SocketAddr::new(ip, udp_port)) });
                     self.links.push((slot as u8, p.link));
                     self.dirty = true;
                     self.notes.push(format!("{name} joined the lobby"));
@@ -482,6 +482,12 @@ impl Online {
                 Msg::SetName { name } if self.host => {
                     if let Some(Some(seat)) = self.lobby.seats.get_mut(slot as usize) {
                         seat.name = clean_name(&name);
+                        self.dirty = true;
+                    }
+                }
+                Msg::SetCharacter { character } if self.host => {
+                    if let Some(Some(seat)) = self.lobby.seats.get_mut(slot as usize) {
+                        seat.character = character;
                         self.dirty = true;
                     }
                 }
@@ -579,6 +585,23 @@ impl Online {
         }
     }
 
+    /// This player's character: `count` of them, the next one in
+    /// direction `dir` (several players may pick the same).
+    pub fn step_character(&mut self, dir: i32, count: u8) {
+        let me = self.me;
+        let Some(Some(cur)) = self.lobby.seats.get(me).cloned() else { return };
+        let n = count.max(1) as i32;
+        let c = (cur.character as i32 + dir).rem_euclid(n) as u8;
+        if let Some(Some(s)) = self.lobby.seats.get_mut(me) {
+            s.character = c;
+        }
+        if self.host {
+            self.dirty = true;
+        } else if let Some((_, l)) = self.links.first_mut() {
+            let _ = l.send(&Msg::SetCharacter { character: c });
+        }
+    }
+
     /// Host: the mode picked in the lobby.
     pub fn set_mode(&mut self, mode: u8) {
         if self.host && self.lobby.mode != mode {
@@ -617,6 +640,7 @@ impl Online {
             options: Vec::new(),
             colour_ids: o.iter().map(|(_, s)| s.colour).collect(),
             mode: self.lobby.mode,
+            chars: o.iter().map(|(_, s)| s.character).collect(),
         }
     }
 
@@ -812,15 +836,11 @@ mod tests {
         let port = 47000 + (std::process::id() % 1000) as u16;
         let colours = 9;
         let mut host = Online::host(port, "Titus", colours).unwrap();
-        let mut friends: Vec<Online> = ["Marcus", "Livia", "Gaius"].iter().enumerate().map(|(i, n)| Online::join("127.0.0.1", port, n).map(|mut o| {
-            // Each friend on its own UDP port (one PC).
-            o.port = port + 1 + i as u16;
-            o
-        }).unwrap()).collect();
+        let mut friends: Vec<Online> = Vec::new();
         let spin = |host: &mut Online, friends: &mut Vec<Online>, until: &dyn Fn(&Online, &[Online]) -> bool| {
             let end = Instant::now() + std::time::Duration::from_secs(20);
             while !until(host, friends) {
-                assert!(Instant::now() < end, "timed out: host {} / {:?}", host.status(), friends.iter().map(|f| f.status()).collect::<Vec<_>>());
+                assert!(Instant::now() < end, "timed out: host {} / {:?} seats {:?} friend seats {:?}", host.status(), friends.iter().map(|f| f.status()).collect::<Vec<_>>(), host.lobby.seats, friends.iter().map(|f| (f.me, f.lobby.seats.clone())).collect::<Vec<_>>());
                 host.poll(colours);
                 for f in friends.iter_mut() {
                     f.poll(colours);
@@ -829,15 +849,25 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
         };
+        // One at a time, so the seats go in this order.
+        for (i, n) in ["Marcus", "Livia", "Gaius"].iter().enumerate() {
+            let mut o = Online::join("127.0.0.1", port, n).unwrap();
+            // Each friend on its own UDP port (one PC).
+            o.port = port + 1 + i as u16;
+            friends.push(o);
+            spin(&mut host, &mut friends, &|h, _| h.seated() == i + 2);
+        }
         spin(&mut host, &mut friends, &|h, fs| h.seated() == 4 && fs.iter().all(|f| matches!(f.phase, Phase::Lobby) && f.seated() == 4));
         let cols: Vec<u8> = host.lobby.seats.iter().flatten().map(|s| s.colour).collect();
         assert_eq!(cols, vec![1, 2, 3, 4], "each gets its own colour");
         // Marcus wants Gold (taken by Gaius: 4): steps past it.
         friends[0].step_colour(1, colours); // 2 -> 3 taken -> 4 taken -> 5
         friends[1].set_name("Livia Drusilla");
+        friends[1].step_character(-1, 17); // 0 -> 16 (wraps)
         host.set_mode(1);
         spin(&mut host, &mut friends, &|h, fs| {
             h.lobby.seats[1].as_ref().is_some_and(|s| s.colour == 5)
+                && h.lobby.seats[2].as_ref().is_some_and(|s| s.character == 16)
                 && h.lobby.seats[2].as_ref().is_some_and(|s| s.name == "Livia Drusilla")
                 && fs.iter().all(|f| f.lobby.mode == 1 && f.lobby.seats[1].as_ref().is_some_and(|s| s.colour == 5))
         });
@@ -855,6 +885,7 @@ mod tests {
             assert_eq!(cfg.players, 4);
             assert_eq!(cfg.names, vec!["Titus", "Marcus", "Livia Drusilla", "Gaius"]);
             assert_eq!(cfg.colour_ids, vec![1, 5, 3, 4]);
+            assert_eq!(cfg.chars, vec![0, 0, 16, 0]);
             assert_eq!(cfg.mode, 1);
             let me = (1..cfg.players).find(|k| !peers.iter().any(|(p, _)| p == k)).unwrap();
             assert_eq!(peers.len(), 2, "the other two friends");
@@ -878,7 +909,7 @@ mod tests {
 
     #[test]
     fn colours_never_shared() {
-        let seat = |c| Some(Seat { name: "x".into(), colour: c, udp: None });
+        let seat = |c| Some(Seat { name: "x".into(), colour: c, character: 0, udp: None });
         let seats = vec![seat(1), seat(2), None, seat(4)];
         assert_eq!(free_colour(&seats, 9), 3);
         // Player 1 (seat 0, Blue) steps right: Red and ... 2 taken, so 3.

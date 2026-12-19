@@ -6,7 +6,7 @@
 //! Drawn like the co-op screen (16:9, PC fonts, the menu's gold). The
 //! network side is `crate::online`; this file only shows and reads keys.
 
-use crate::coop_menu::{colour_rgba, shadowed, COLOURS, DIM, GOLD, LIT, NOTE, OFF};
+use crate::coop_menu::{char_name, colour_rgba, is_octavianus, shadowed, COLOURS, DIM, GOLD, LIT, NOTE, OFF};
 use crate::input::btn;
 use crate::ui::{Canvas, Face, Fonts, Rgba};
 use winit::keyboard::KeyCode;
@@ -27,8 +27,8 @@ pub struct View {
     pub host: bool,
     /// This player's seat.
     pub me: usize,
-    /// (name, colour) by seat; seat 0 is the host.
-    pub seats: [Option<(String, u8)>; 4],
+    /// (name, colour, character) by seat; seat 0 is the host.
+    pub seats: [Option<(String, u8, u8)>; 4],
     pub mode: u8,
     /// Which modes can be picked now (the new-game ones need the title).
     pub modes: [bool; 4],
@@ -57,6 +57,7 @@ pub enum Row {
     Address,
     Name,
     Colour,
+    Character,
     Mode,
     Begin,
     Join,
@@ -69,6 +70,7 @@ impl Row {
             Row::Address => "Host's address",
             Row::Name => "Your name",
             Row::Colour => "Armour colour",
+            Row::Character => "Character",
             Row::Mode => "Mode",
             Row::Begin => "Begin",
             Row::Join => "Join",
@@ -88,6 +90,7 @@ pub enum Act {
     Begin,
     Name(String),
     Colour(i32),
+    Character(i32),
     Mode(u8),
     /// The join form: connect.
     Join(Form),
@@ -119,7 +122,7 @@ pub fn rows(v: &View, form: bool) -> Vec<Row> {
     } else if v.host {
         vec![Row::Name, Row::Colour, Row::Mode, Row::Begin, Row::Leave]
     } else {
-        vec![Row::Name, Row::Colour, Row::Leave]
+        vec![Row::Name, Row::Colour, Row::Character, Row::Leave]
     }
 }
 
@@ -182,6 +185,8 @@ impl LobbyUi {
         match self.cursor {
             Row::Colour if dir != 0 => Act::Colour(dir),
             Row::Colour if confirm => Act::Colour(1),
+            Row::Character if dir != 0 => Act::Character(dir),
+            Row::Character if confirm => Act::Character(1),
             Row::Mode if dir != 0 || confirm => {
                 let m = next_mode(v.modes, v.mode, if dir == 0 { 1 } else { dir });
                 if m != v.mode {
@@ -375,7 +380,10 @@ fn trap(c: &mut Canvas, x: f32, ty: f32, tw: f32, by: f32, bw: f32, col: Rgba) {
 
 /// A seated gladiator in armour colour `col`, facing us (the host wears a
 /// gold laurel crown).
-fn figure(c: &mut Canvas, x: f32, seat: f32, u: f32, col: Rgba, host: bool) {
+fn figure(c: &mut Canvas, x: f32, seat: f32, u: f32, col: Rgba, host: bool, octavianus: bool) {
+    if octavianus {
+        return figure_octavianus(c, x, seat, u, col, host);
+    }
     let shade = |k: f32| [col[0] * k, col[1] * k, col[2] * k, 1.0];
     let skin = [0.74, 0.55, 0.40, 1.0];
     let skin_d = [0.60, 0.43, 0.31, 1.0];
@@ -411,6 +419,48 @@ fn figure(c: &mut Canvas, x: f32, seat: f32, u: f32, col: Rgba, host: bool) {
     c.rect(x - 1.0 * u, seat - 14.0 * u, 2.0 * u, 2.4 * u, skin_d);
     c.ellipse(x, seat - 15.6 * u, 2.2 * u, 2.7 * u, skin);
     trap(c, x, seat - 18.2 * u, 3.2 * u, seat - 16.2 * u, 4.6 * u, [0.12, 0.09, 0.07, 1.0]);
+    if host {
+        wreath(c, x, seat - 15.8 * u, 2.9 * u, 15f32.to_radians(), (-85f32).to_radians(), false, [GOLD[0], GOLD[1], GOLD[2], 1.0]);
+    }
+}
+
+/// Octavianus seated: no armour, a tunic in the player's colour over a
+/// cream undershirt, a rope belt, chin-length fair hair.
+fn figure_octavianus(c: &mut Canvas, x: f32, seat: f32, u: f32, col: Rgba, host: bool) {
+    let shade = |k: f32| [col[0] * k, col[1] * k, col[2] * k, 1.0];
+    let skin = [0.80, 0.62, 0.47, 1.0];
+    let skin_d = [0.66, 0.49, 0.37, 1.0];
+    let cream = [0.86, 0.80, 0.66, 1.0];
+    let hair = [0.86, 0.71, 0.38, 1.0];
+    let hair_d = [0.66, 0.51, 0.24, 1.0];
+    // Shins, sandal straps.
+    for s in [-1.0f32, 1.0] {
+        c.rect(x + s * 2.0 * u - 0.8 * u, seat + 1.0 * u, 1.6 * u, 4.8 * u, skin_d);
+        c.rect(x + s * 2.0 * u - 1.0 * u, seat + 5.2 * u, 2.0 * u, 0.8 * u, [0.30, 0.21, 0.12, 1.0]);
+        for k in 0..3 {
+            c.rect(x + s * 2.0 * u - 0.85 * u, seat + 2.2 * u + k as f32 * 1.0 * u, 1.7 * u, 0.3 * u, [0.30, 0.21, 0.12, 1.0]);
+        }
+    }
+    // Cream skirt, then the tunic over it.
+    trap(c, x, seat - 3.0 * u, 7.0 * u, seat + 2.0 * u, 8.8 * u, cream);
+    trap(c, x, seat - 11.6 * u, 7.6 * u, seat - 1.0 * u, 7.8 * u, shade(0.85));
+    trap(c, x, seat - 11.6 * u, 6.6 * u, seat - 8.6 * u, 6.0 * u, shade(0.95));
+    // Rope belt with a gold clasp; a satchel strap across.
+    c.rect(x - 3.6 * u, seat - 4.8 * u, 7.2 * u, 0.6 * u, [0.70, 0.60, 0.42, 1.0]);
+    c.ellipse(x, seat - 4.5 * u, 0.7 * u, 0.6 * u, [0.92, 0.75, 0.30, 1.0]);
+    c.line((x - 3.4 * u, seat - 11.2 * u), (x + 3.4 * u, seat - 5.6 * u), 0.6 * u, [0.42, 0.29, 0.16, 1.0]);
+    // Bare arms, short cream sleeves.
+    for s in [-1.0f32, 1.0] {
+        c.ellipse(x + s * 4.2 * u, seat - 10.6 * u, 1.7 * u, 1.3 * u, cream);
+        c.line((x + s * 4.4 * u, seat - 9.6 * u), (x + s * 4.4 * u, seat - 3.0 * u), 1.5 * u, skin);
+        c.ellipse(x + s * 4.3 * u, seat - 1.8 * u, 0.9 * u, 0.9 * u, skin);
+    }
+    // Neck, head, fair hair to the chin with a side fringe.
+    c.rect(x - 0.9 * u, seat - 14.0 * u, 1.8 * u, 2.4 * u, skin_d);
+    trap(c, x, seat - 17.6 * u, 5.0 * u, seat - 13.4 * u, 5.4 * u, hair_d);
+    c.ellipse(x, seat - 15.6 * u, 2.1 * u, 2.6 * u, skin);
+    trap(c, x, seat - 18.4 * u, 3.6 * u, seat - 16.4 * u, 5.0 * u, hair);
+    trap(c, x - 0.8 * u, seat - 16.8 * u, 2.6 * u, seat - 15.8 * u, 1.0 * u, hair);
     if host {
         wreath(c, x, seat - 15.8 * u, 2.9 * u, 15f32.to_radians(), (-85f32).to_radians(), false, [GOLD[0], GOLD[1], GOLD[2], 1.0]);
     }
@@ -528,8 +578,8 @@ fn paint(f: &Fonts, w: u32, h: u32, v: &View, form: Option<&Form>, cursor: Row, 
         let mine = seat.is_some() && k == v.me;
         let u = hf * 0.0095;
         chair(&mut c, fx, seat_y, u, seat.is_some());
-        if let Some((_, col)) = seat {
-            figure(&mut c, fx, seat_y, u, colour_rgba(*col), k == 0);
+        if let Some((_, col, ch)) = seat {
+            figure(&mut c, fx, seat_y, u, colour_rgba(*col), k == 0, k > 0 && is_octavianus(*ch));
         }
         // The plaque under the seat.
         let pw = step_x * 0.86;
@@ -539,11 +589,12 @@ fn paint(f: &Fonts, w: u32, h: u32, v: &View, form: Option<&Form>, cursor: Row, 
         c.rect(px, py, pw, ph, if seat.is_some() { [0.20, 0.17, 0.13, 0.92] } else { [0.08, 0.07, 0.06, 0.75] });
         edge(&mut c, px, py, pw, ph, t * if mine { 1.6 } else { 0.8 }, if mine { gold_a(1.0) } else if seat.is_some() { gold_a(0.5) } else { [OFF[0], OFF[1], OFF[2], 0.35] });
         match seat {
-            Some((name, col)) => {
+            Some((name, col, ch)) => {
                 let line = format!("{}  {name}", NUMERALS[k]);
                 let size = fit(f, Face::Cinzel, hf * 0.032, &line, pw * 0.92);
                 shadowed(&mut c, f, Face::Cinzel, size, fx, py + ph * 0.42, &line, LIT);
-                let mut sub = format!("Agrippa \u{2022} {}", COLOURS[*col as usize % COLOURS.len()].0);
+                let who = if k == 0 { "Story's hero" } else { char_name(k, *ch) };
+                let mut sub = format!("{who} \u{2022} {}", COLOURS[*col as usize % COLOURS.len()].0);
                 if k == 0 {
                     sub = format!("Host \u{2022} {sub}");
                 }
@@ -573,6 +624,7 @@ fn paint(f: &Fonts, w: u32, h: u32, v: &View, form: Option<&Form>, cursor: Row, 
                 _ => me.map(|s| s.0.clone()).unwrap_or_default(),
             }),
             Row::Colour => me.map(|s| format!("<  {}  >", COLOURS[s.1 as usize % COLOURS.len()].0)),
+            Row::Character => me.map(|s| format!("<  {}  >", char_name(v.me, s.2))),
             Row::Mode if v.starting || !v.host => Some(MODES[v.mode as usize % 4].0.to_string()),
             Row::Mode => Some(format!("<  {}  >", MODES[v.mode as usize % 4].0)),
             _ => None,
@@ -700,7 +752,7 @@ mod tests {
         View {
             host: true,
             me: 0,
-            seats: [Some(("Titus".into(), 1)), Some(("Marcus".into(), 2)), None, None],
+            seats: [Some(("Titus".into(), 1, 0)), Some(("Marcus".into(), 2, 9)), None, None],
             mode: 0,
             modes: [true, true, true, false],
             status: "Waiting for players".into(),
@@ -727,7 +779,7 @@ mod tests {
         assert_eq!(ui.step(btn::CROSS, &v), Act::Begin);
         ui.step(0, &v);
         // One player: no begin.
-        let alone = View { seats: [Some(("Titus".into(), 1)), None, None, None], ..v.clone() };
+        let alone = View { seats: [Some(("Titus".into(), 1, 0)), None, None, None], ..v.clone() };
         assert_eq!(ui.step(btn::CROSS, &alone), Act::None);
         assert_eq!(ui.step(btn::CIRCLE, &v), Act::Leave);
     }
@@ -774,10 +826,10 @@ mod tests {
         c.host = false;
         c.me = 1;
         c.mode = 1;
-        c.seats[2] = Some(("Livia".into(), 4));
+        c.seats[2] = Some(("Livia".into(), 4, 16));
         c.address = String::new();
         c.status = "The host picks the mode and begins".into();
-        save(&paint(&f, sw, sh, &c, None, Row::Colour, None), "lobby-friend.png");
+        save(&paint(&f, sw, sh, &c, None, Row::Character, None), "lobby-friend.png");
         let mut s = c.clone();
         s.starting = true;
         s.status = "Starting: the host's game is on its way...".into();

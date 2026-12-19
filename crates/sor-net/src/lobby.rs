@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 /// Bumped whenever the messages or the game's state layout change: both
 /// sides must run the same build of the game anyway.
-pub const PROTOCOL: u32 = 2;
+pub const PROTOCOL: u32 = 3;
 
 /// Biggest message accepted (the start snapshot, compressed, fits easily).
 const MAX_MSG: usize = 256 << 20;
@@ -40,6 +40,9 @@ pub struct SessionConfig {
     pub colour_ids: Vec<u8>,
     /// The mode the host picked in the lobby (the game's own numbering).
     pub mode: u8,
+    /// Character per slot (the game's character list index; slot 0 keeps
+    /// the level's own).
+    pub chars: Vec<u8>,
 }
 
 /// One seat in the lobby.
@@ -48,6 +51,8 @@ pub struct Seat {
     pub name: String,
     /// Armour colour (the game's colour list index; no two seats share one).
     pub colour: u8,
+    /// Character (the game's character list index; 0 = player 1's own).
+    pub character: u8,
     /// Where this player's game inputs come from, as the host saw them
     /// arrive (behind a router: the router's side).
     pub udp: Option<SocketAddr>,
@@ -91,6 +96,8 @@ pub enum Msg {
     SetName { name: String },
     /// Client -> host: this player's colour (taken only if nobody has it).
     SetColour { colour: u8 },
+    /// Client -> host: this player's character.
+    SetCharacter { character: u8 },
     /// Host -> client: the game begins. The settings, where every other
     /// player's inputs come from (slot, address) and the game (deflated
     /// [`pack`]). Answer [`Msg::Ready`] once loaded.

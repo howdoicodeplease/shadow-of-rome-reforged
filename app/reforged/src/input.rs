@@ -831,7 +831,7 @@ impl Controls {
     /// controller (buttons combined, the larger tilt wins on each stick).
     /// The keyboard as a menu pad, for the co-op assign screen: Space or
     /// Enter = Cross, Enter also = Start, Escape or Backspace = Circle,
-    /// arrows / A D W S = the d-pad. Fixed keys (not the bindings).
+    /// arrows / A D W S = the d-pad, C = Square. Fixed keys (not the bindings).
     pub fn keyboard_menu_bits(&self) -> u16 {
         let k = |c: KeyCode| self.held.contains_key(&Input::Key(c));
         let mut b = 0;
@@ -855,6 +855,10 @@ impl Controls {
         }
         if k(KeyCode::ArrowDown) || k(KeyCode::KeyS) {
             b |= btn::DOWN;
+        }
+        // C = Square (the co-op screen's character pick).
+        if k(KeyCode::KeyC) {
+            b |= btn::SQUARE;
         }
         b
     }
