@@ -1695,6 +1695,7 @@ impl Renderer {
         // Ray tracing runs after each frame's last native 3D item.
         let rt_points = self.rt_points(cmds);
         if self.replay.alpha.is_none() {
+            self.pc.art_scan = art.clone();
             self.pc_begin(cmds, &hud, &rt_points, &plan);
         }
         let census = std::env::var_os("SOR_FRAME_CENSUS").is_some();

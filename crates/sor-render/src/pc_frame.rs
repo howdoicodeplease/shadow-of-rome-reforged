@@ -37,7 +37,8 @@
 //! the original way; `fallbacks` counts those, by
 //! reason, for the stats line. The game itself is never touched.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 use sor_gs::draw::{Command, NativeCtx};
 use sor_native::items::{FrameOpKind, Item};
 
@@ -84,6 +85,10 @@ pub(crate) struct KeptScene {
     pub copy: Option<sor_gs::draw::Draw>,
     /// The tick's native display copy (see `PcFrame::frame_copy`).
     pub frame_copy: Option<Command>,
+    /// Draws in `items` (by position) drawn with a wide picture's piece
+    /// (`Renderer::scan_wide_art`): without it a frame between ticks shows
+    /// the 4:3 picture stretched.
+    pub art: HashMap<usize, Arc<sor_gs::tex::Replacement>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
@@ -125,6 +130,10 @@ pub(crate) struct PcFrame {
     pub frame_copy: Option<Command>,
     /// The picture stands in the back buffer's place for the display copy.
     pub aa_swapped: bool,
+    /// This tick's wide pictures' pieces by command index (set before
+    /// `pc_begin`), and by position in `items` (`pc_check`).
+    pub art_scan: HashMap<usize, Arc<sor_gs::tex::Replacement>>,
+    pub art_items: HashMap<usize, Arc<sor_gs::tex::Replacement>>,
     /// Stats: ticks drawn the PC way, ticks drawn the original way (by
     /// reason), frames between ticks.
     pub ticks: u64,
@@ -195,6 +204,7 @@ impl Renderer {
     /// the 3D items (each with whether ray tracing runs after it, from
     /// `rt_points`). `Err` names why not.
     pub(crate) fn pc_check(&mut self, cmds: &[Command], hud: &[bool], rt_points: &[usize], plan: Option<&crate::wide::Plan>) -> Result<(Clear, Vec<(Command, bool)>), &'static str> {
+        self.pc.art_items.clear();
         if !self.pc_frame() {
             return Err("off");
         }
@@ -308,6 +318,9 @@ impl Renderer {
                     if k == l.scene && !route && l.shift == [0.0, 0.0] && !self.samples_target(d) {
                         if clear.is_none() {
                             return Err("3d before the clear");
+                        }
+                        if let Some(a) = self.pc.art_scan.get(&i) {
+                            self.pc.art_items.insert(items.len(), a.clone());
                         }
                         items.push((c.clone(), false));
                         continue;
@@ -544,7 +557,7 @@ impl Renderer {
             Ok((clear, items)) => {
                 self.pc.active = true;
                 self.pc.clear = Some(clear);
-                self.pc.kept = Some(KeptScene { items: items.clone(), clear, efx_at: self.pc.efx_at.clone(), copy: self.pc.copy.clone(), frame_copy: self.pc.frame_copy.clone() });
+                self.pc.kept = Some(KeptScene { items: items.clone(), clear, efx_at: self.pc.efx_at.clone(), copy: self.pc.copy.clone(), frame_copy: self.pc.frame_copy.clone(), art: self.pc.art_items.clone() });
                 self.pc.items = items;
                 self.pc.ticks += 1;
             }
@@ -886,7 +899,7 @@ impl Renderer {
         }
         let mut efx = kept.efx_at.iter();
         self.gmark(&mut enc, "pc clear");
-        for (c, rt) in &kept.items {
+        for (n, (c, rt)) in kept.items.iter().enumerate() {
             if self.gprof.is_some() {
                 let l = self.gprof_label(c);
                 self.gmark(&mut enc, l);
@@ -927,7 +940,9 @@ impl Renderer {
                 }
                 Command::Draw(d) => {
                     self.efx_flush(&mut enc, &mut b, mem);
+                    self.art_now = kept.art.get(&n).cloned();
                     self.draw(&mut enc, &mut b, d, mem);
+                    self.art_now = None;
                 }
                 _ => {}
             }

@@ -413,6 +413,11 @@ fn run_inner(scene: &Scene, d: Box<dyn Disc + Send>, disc: &DiscArgs, out: &Path
     if let Some(md) = &mods {
         r.set_texture_replacer(md.texture_replacer());
     }
+    // SOR_SCENE_WIDE_ART=dir: 16:9 versions of full-screen 4:3 pictures,
+    // as the game's wide-art packs give them (needs SOR_SCENE_WIDE).
+    if let Ok(d) = std::env::var("SOR_SCENE_WIDE_ART") {
+        r.set_wide_art(Some(Box::new(sor_mod::wideart::WideArtDir::new(std::path::Path::new(&d), false))));
+    }
     // Detailed models (the mods' hd-meshes) as F1 > Display > Detailed
     // models gives them: off unless SOR_HD_MODELS=1 (read by set_hd_models).
     r.set_hd_models(false);
