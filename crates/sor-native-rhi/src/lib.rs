@@ -378,9 +378,10 @@ pub enum Rec {
         pipe: PipeKey,
         params: ModelParams,
         mesh: MeshKey,
-        joints: Vec<Mat4>,
+        /// Shared with the motion history (one copy per part and frame).
+        joints: std::sync::Arc<[Mat4]>,
         /// Last frame's joints (the current ones when there is no history).
-        prev_joints: Option<Vec<Mat4>>,
+        prev_joints: Option<std::sync::Arc<[Mat4]>>,
         tex: Tex,
         sampler: usize,
         /// The clipping programs read the continuous strip.
@@ -623,15 +624,15 @@ pub struct Prep {
     pub smooth_textures: bool,
     pub pixel_shift: [f32; 2],
     pub jitter: [f32; 2],
-    history: HashMap<PartKey, (Vec<Mat4>, Mat4)>,
-    current: HashMap<PartKey, (Vec<Mat4>, Mat4)>,
+    history: HashMap<PartKey, (std::sync::Arc<[Mat4]>, Mat4)>,
+    current: HashMap<PartKey, (std::sync::Arc<[Mat4]>, Mat4)>,
     /// Motion history as `sor_native::backend::Backend` keeps it: the
     /// history the last real frame drew against, the real frame's own
     /// matrices while an in-between frame is drawn, and the poses one tick
     /// back from the in-between frame's (`set_motion_prev`).
-    before: HashMap<PartKey, (Vec<Mat4>, Mat4)>,
-    replay_kept: Option<HashMap<PartKey, (Vec<Mat4>, Mat4)>>,
-    replay_prev: Option<HashMap<PartKey, (Vec<Mat4>, Mat4)>>,
+    before: HashMap<PartKey, (std::sync::Arc<[Mat4]>, Mat4)>,
+    replay_kept: Option<HashMap<PartKey, (std::sync::Arc<[Mat4]>, Mat4)>>,
+    replay_prev: Option<HashMap<PartKey, (std::sync::Arc<[Mat4]>, Mat4)>>,
     /// The encode being prepared writes motion vectors (its target has a
     /// motion attachment).
     pub motion: bool,
@@ -673,7 +674,7 @@ impl Prep {
     /// drawn (see [`Self::replay_begin`]).
     pub fn set_motion_prev(&mut self, part: PartKey, joints: Vec<Mat4>, ws: Mat4) {
         if let Some(m) = self.replay_prev.as_mut() {
-            m.insert(part, (joints, ws));
+            m.insert(part, (joints.into(), ws));
         }
     }
 
@@ -705,7 +706,7 @@ impl Prep {
         }
     }
 
-    fn prev_of(&self, part: &PartKey) -> Option<&(Vec<Mat4>, Mat4)> {
+    fn prev_of(&self, part: &PartKey) -> Option<&(std::sync::Arc<[Mat4]>, Mat4)> {
         self.replay_prev.as_ref().unwrap_or(&self.history).get(part)
     }
 
@@ -810,7 +811,7 @@ impl Prep {
             ],
             fx: d.program.fx(),
         };
-        let prev_joints = prev.map(|p| p.0.clone());
+        let prev_joints = prev.map(|p| std::sync::Arc::clone(&p.0));
         // Material shading: lit programs, MODULATE with a texture that has
         // maps, a perspective camera.
         let material = match tex {
@@ -835,7 +836,8 @@ impl Prep {
             *self.stats.skipped.entry("material shading (drawn)").or_default() += 1;
         }
         self.stats.triangles += tri_count as u64;
-        self.current.insert(d.part, (d.joints.clone(), d.camera.ws));
+        let joints: std::sync::Arc<[Mat4]> = std::sync::Arc::from(&d.joints[..]);
+        self.current.insert(d.part, (std::sync::Arc::clone(&joints), d.camera.ws));
         out.push(Rec::Model {
             pipe: PipeKey {
                 kind: Kind::Model,
@@ -847,7 +849,7 @@ impl Prep {
             },
             params,
             mesh: d.mesh,
-            joints: d.joints.clone(),
+            joints,
             prev_joints,
             tex,
             sampler: self.sampler(m, true),
@@ -942,7 +944,7 @@ impl Prep {
                 self.stats.triangles += *count as u64;
             }
         }
-        self.current.insert(d.part, (Vec::new(), d.camera.ws));
+        self.current.insert(d.part, (std::sync::Arc::from(&[][..]), d.camera.ws));
         out.extend(recs);
     }
 }

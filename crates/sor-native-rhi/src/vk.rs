@@ -929,8 +929,8 @@ impl VkNative {
     fn scene_draws(&mut self, ctx: &Arc<Context>, recs: &[Rec], draws: &mut Vec<Draw>, w: &mut Writes) {
         let buf_infos = &mut w.bufs;
         let img_infos = &mut w.imgs;
-        let groups = if self.persist.is_some() { instance_groups(recs) } else { (0..recs.len()).map(|i| vec![i]).collect() };
-        for g in &groups {
+        let groups = if self.persist.is_some() { instance_groups(recs) } else { Groups::singles(recs.len()) };
+        for g in groups.iter() {
             let r = &recs[g[0]];
             let pipe = match r {
                 Rec::Model { pipe, .. } | Rec::Stage { pipe, .. } => *pipe,
@@ -1010,24 +1010,35 @@ impl VkNative {
                     let (verts, tris) = (m.verts.raw, t.raw);
                     let (vsize, tsize) = (m.verts.size, t.size);
                     // As the old path binds them: no joints = one zero matrix.
-                    let mats = |j: &[sor_native::items::Mat4]| -> Vec<u8> {
+                    fn mats(j: &[sor_native::items::Mat4]) -> &[u8] {
+                        const ZERO: [u8; 64] = [0; 64];
                         if j.is_empty() {
-                            vec![0u8; 64]
+                            &ZERO
                         } else {
-                            bytemuck::cast_slice(j).to_vec()
+                            bytemuck::cast_slice(j)
                         }
-                    };
+                    }
                     // Every instance's parameters, joints and last frame's
                     // joints, each kind back to back (the group shares the
                     // mesh, texture and pipeline).
-                    let (mut rps, mut jb, mut pb) = (Vec::with_capacity(g.len()), Vec::new(), Vec::new());
+                    let jlen = |k: usize| match &recs[k] {
+                        Rec::Model { joints, prev_joints, .. } => {
+                            (mats(joints).len(), mats(prev_joints.as_deref().unwrap_or(&joints[..])).len())
+                        }
+                        Rec::Stage { .. } => (0, 0),
+                    };
+                    let (jn, pn) = g.iter().fold((0, 0), |a, &k| {
+                        let (j, p) = jlen(k);
+                        (a.0 + j, a.1 + p)
+                    });
+                    let (mut rps, mut jb, mut pb) = (Vec::with_capacity(g.len()), Vec::with_capacity(jn), Vec::with_capacity(pn));
                     for &k in g {
                         let Rec::Model { params, joints, prev_joints, .. } = &recs[k] else { unreachable!("grouped with a model") };
                         let j = mats(joints);
-                        let p = mats(prev_joints.as_deref().unwrap_or(joints));
+                        let p = mats(prev_joints.as_deref().unwrap_or(&joints[..]));
                         rps.push(crate::RhiModelParams { p: *params, jcount: [(j.len() / 64) as u32, (p.len() / 64) as u32, (jb.len() / 64) as u32, (pb.len() / 64) as u32] });
-                        jb.extend_from_slice(&j);
-                        pb.extend_from_slice(&p);
+                        jb.extend_from_slice(j);
+                        pb.extend_from_slice(p);
                     }
                     let psize = std::mem::size_of::<crate::RhiModelParams>() as u64;
                     let all = bytemuck::cast_slice::<_, u8>(&rps);
@@ -1085,7 +1096,7 @@ impl VkNative {
                         }
                     };
                     let jb = mats(joints);
-                    let pb = mats(prev_joints.as_deref().unwrap_or(joints));
+                    let pb = mats(prev_joints.as_deref().unwrap_or(&joints[..]));
                     let j = arena.alloc(ctx, &jb);
                     let pj = arena.alloc(ctx, &pb);
                     let info = |b: (vk::Buffer, u64), size: u64| vk::DescriptorBufferInfo { buffer: b.0, offset: b.1, range: size };
@@ -1583,11 +1594,11 @@ impl Drop for VkNative {
 /// texture and no material constants merge (up to [`MAX_INSTANCES`], and
 /// joints within [`JOINT_RANGE`]). Everything else keeps its place, alone.
 /// `SOR_RHI_INSTANCE=0`: no merging or sorting.
-fn instance_groups(recs: &[Rec]) -> Vec<Vec<usize>> {
+fn instance_groups(recs: &[Rec]) -> Groups {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let on = *ON.get_or_init(|| !matches!(std::env::var("SOR_RHI_INSTANCE").as_deref(), Ok("0") | Ok("off")));
     if !on {
-        return (0..recs.len()).map(|i| vec![i]).collect();
+        return Groups::singles(recs.len());
     }
     type Key = (PipeKey, MeshKey, bool, Tex, usize);
     let key = |r: &Rec| -> Option<Key> {
@@ -1606,11 +1617,12 @@ fn instance_groups(recs: &[Rec]) -> Vec<Vec<usize>> {
             _ => 0,
         }
     };
-    let mut out = Vec::with_capacity(recs.len());
+    let mut out = Groups { order: Vec::with_capacity(recs.len()), ends: Vec::with_capacity(recs.len()) };
     let mut i = 0;
     while i < recs.len() {
         if key(&recs[i]).is_none() {
-            out.push(vec![i]);
+            out.order.push(i);
+            out.ends.push(out.order.len());
             i += 1;
             continue;
         }
@@ -1637,22 +1649,46 @@ fn instance_groups(recs: &[Rec]) -> Vec<Vec<usize>> {
         let mut idx: Vec<(u64, usize)> = (start..i).map(|j| (hash(j), j)).collect();
         idx.sort_by_key(|&(h, _)| h);
         let idx = idx.into_iter().map(|(_, j)| j);
-        let mut g: Vec<usize> = Vec::new();
+        // The open group: its first record and size.
+        let mut g: Option<(usize, usize)> = None;
         let mut used = 0u64;
         for j in idx {
-            let fits = g.first().is_some_and(|&f| key(&recs[f]) == key(&recs[j])) && g.len() < MAX_INSTANCES && used + joints(&recs[j]) <= JOINT_RANGE;
-            if !fits && !g.is_empty() {
-                out.push(std::mem::take(&mut g));
+            let fits = g.is_some_and(|(f, n)| key(&recs[f]) == key(&recs[j]) && n < MAX_INSTANCES) && used + joints(&recs[j]) <= JOINT_RANGE;
+            if !fits && g.is_some() {
+                out.ends.push(out.order.len());
+                g = None;
                 used = 0;
             }
             used += joints(&recs[j]);
-            g.push(j);
+            out.order.push(j);
+            g = Some(g.map_or((j, 1), |(f, n)| (f, n + 1)));
         }
-        if !g.is_empty() {
-            out.push(g);
+        if g.is_some() {
+            out.ends.push(out.order.len());
         }
     }
     out
+}
+
+/// Draw order and group bounds from [`instance_groups`]: group `n` is
+/// `order[ends[n - 1]..ends[n]]` (one allocation each, not one per group).
+struct Groups {
+    order: Vec<usize>,
+    ends: Vec<usize>,
+}
+
+impl Groups {
+    fn singles(n: usize) -> Self {
+        Groups { order: (0..n).collect(), ends: (1..=n).collect() }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &[usize]> {
+        self.ends.iter().scan(0, move |start, &end| {
+            let g = &self.order[*start..end];
+            *start = end;
+            Some(g)
+        })
+    }
 }
 
 /// `SOR_RHI_PROF=1`: CPU time of `VkNative::encode` by part, printed every
