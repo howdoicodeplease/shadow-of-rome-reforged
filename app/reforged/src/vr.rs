@@ -197,6 +197,22 @@ fn eye(e: &sor_vr::Eye) -> VrEye {
     VrEye { orientation: e.orientation, position: e.position, fov: e.fov }
 }
 
+/// The headset's hands for the physical sword and props: grip poses in the
+/// play space, grip squeeze, and the world scale.
+fn physical_input(h: &sor_vr::Hands, units_per_metre: f32) -> sor_machine::vr_physical::Input {
+    use sor_machine::vr_physical::Pose;
+    let pose = |hand: &sor_vr::Hand| match (hand.active, hand.position, hand.orientation) {
+        (true, Some(pos), Some(rot)) => Some(Pose { pos, rot }),
+        _ => None,
+    };
+    sor_machine::vr_physical::Input {
+        head: h.head.map(|(pos, rot)| Pose { pos, rot }),
+        hands: [pose(&h.left), pose(&h.right)],
+        grip: [h.left.grip, h.right.grip],
+        units_per_metre,
+    }
+}
+
 fn run(mut s: sor_vr::Session, device: gpu::Device, remote: sor_render::thread::Remote, live: Arc<Live>, status: Arc<Mutex<String>>) {
     let set = |t: String| {
         if let Ok(mut g) = status.lock() {
@@ -213,6 +229,10 @@ fn run(mut s: sor_vr::Session, device: gpu::Device, remote: sor_render::thread::
     let mut last_report = std::time::Instant::now();
     let mut exiting: Option<std::time::Instant> = None;
     let mut gestures = crate::vr_hands::Gestures::default();
+    // Physical sword and grab-and-throw (F1 Extras): hands go to the game's
+    // hit and prop hooks; new hits and grabs buzz the controllers.
+    let phys = sor_machine::vr_physical::global();
+    let (mut seen_hits, mut seen_grabs) = (phys.hits(), phys.grabs());
     loop {
         if live.stop.load(Ordering::Relaxed) && exiting.is_none() {
             exiting = Some(std::time::Instant::now());
@@ -228,6 +248,7 @@ fn run(mut s: sor_vr::Session, device: gpu::Device, remote: sor_render::thread::
             }
             sor_vr::Status::Idle => {
                 sor_audio::spatial::set_head(None, false);
+                phys.feed(None);
                 live.running.store(false, Ordering::Relaxed);
                 set(format!("waiting for the headset ({})", s.state));
                 if exiting.is_some() {
@@ -255,10 +276,35 @@ fn run(mut s: sor_vr::Session, device: gpu::Device, remote: sor_render::thread::
         let hands = s.hands(&frame);
         let dt = (frame.period_ns as f32 * 1e-9).clamp(0.001, 0.05);
         let parried = sor_machine::parry::global().parried();
-        let buzz = match live.pad.lock() {
-            Ok(mut p) => gestures.step(&hands, dt, live.gestures.load(Ordering::Relaxed), f32::from_bits(live.snap_bits.load(Ordering::Relaxed)), parried, &mut p),
+        let units = f32::from_bits(live.units_bits.load(Ordering::Relaxed));
+        let physical = phys.sword() || phys.props();
+        phys.feed(physical.then(|| physical_input(&hands, units)));
+        let holding = [phys.holding(0), phys.holding(1)];
+        let mut buzz = match live.pad.lock() {
+            Ok(mut p) => gestures.step(
+                &hands,
+                dt,
+                live.gestures.load(Ordering::Relaxed),
+                f32::from_bits(live.snap_bits.load(Ordering::Relaxed)),
+                parried,
+                phys.sword() && hands.right.active,
+                holding,
+                &mut p,
+            ),
             Err(_) => Vec::new(),
         };
+        let (hits, grabs) = (phys.hits(), phys.grabs());
+        if hits != seen_hits {
+            buzz.push((1, 0.8, 0.07));
+        }
+        if grabs != seen_grabs {
+            for (hand, held) in holding.iter().enumerate() {
+                if *held {
+                    buzz.push((hand, 0.35, 0.04));
+                }
+            }
+        }
+        (seen_hits, seen_grabs) = (hits, grabs);
         for (hand, amp, secs) in buzz {
             s.buzz(hand, amp, secs);
         }
@@ -321,6 +367,7 @@ fn run(mut s: sor_vr::Session, device: gpu::Device, remote: sor_render::thread::
     }
     live.running.store(false, Ordering::Relaxed);
     sor_audio::spatial::set_head(None, false);
+    phys.feed(None);
     if let Ok(mut p) = live.pad.lock() {
         *p = Default::default();
     }

@@ -63,6 +63,8 @@ pub enum Id {
     VrScale,
     VrPitch,
     VrGestures,
+    VrSword,
+    VrProps,
     VrTurn,
     VrFovea,
     VrRecenter,
@@ -174,6 +176,8 @@ pub const ROWS: &[Row] = &[
     Row { id: Id::VrFovea, label: "VR foveated rendering", help: "Draws the whole view at a lower resolution and a sharp inset where you look, so the GPU does less work. Eye-tracked follows your eyes when the headset tracks them (Steam Frame) and stays in the middle otherwise; Fixed always keeps the sharp part in the middle. Off draws everything at full resolution.", kind: Kind::Choice(VR_FOVEAS) },
     Row { id: Id::VrTurn, label: "VR turning", help: "How the right stick turns you in VR: smoothly, or in quick 30 or 45 degree steps (more comfortable if smooth turning makes you queasy). Needs the Orbit or First person camera.", kind: Kind::Choice(VR_TURNS) },
     Row { id: Id::VrGestures, label: "VR motion gestures", help: "On: raise your left hand in front of you to guard (shield up), swing your right hand to attack, swing either hand while guarding to parry (Parry row sets the timing; Off = no parry). Off: buttons only. Buttons: right trigger attack, right grip pick up, A sub-weapon, B throw, left grip guard, left trigger lock-on, left stick move, right stick turn.", kind: Kind::Toggle },
+    Row { id: Id::VrSword, label: "VR physical sword", help: "On: your sword and arms follow your real hands, and a blow lands where the blade actually touches, as hard as you swing it (a slow swing does about half the damage, a fast one up to 1.6 times). Swinging no longer plays an attack animation; the trigger still does the game's own attacks, and their blade follows your hand too. Each swing hits each enemy once. Off: the original attack animations (with VR motion gestures on, a swing plays one).", kind: Kind::Toggle },
+    Row { id: Id::VrProps, label: "VR grab and throw", help: "On: squeeze a grip near a loose weapon, shield, helmet or body part lying around to pick it up in that hand, and let go mid-swing to throw it; it flies, bounces and lands where it falls. Just for fun: thrown things do no damage yet. Off: the original (pick things up with the button).", kind: Kind::Toggle },
     Row { id: Id::SubSize, label: "Subtitle size", help: "Makes subtitles in movies and cutscenes bigger. They grow from where the game puts them and stay on screen. Conversations in a message box keep their size (the box is a fixed picture). Original is the game's size.", kind: Kind::Choice(SUB_SIZES) },
     Row { id: Id::SubBack, label: "Subtitle background", help: "A see-through dark band behind subtitles in movies and cutscenes, so they are easy to read on bright pictures. It fades in and out with the text. Off is the original game (no band).", kind: Kind::Choice(SUB_BACKS) },
     Row { id: Id::VrRecenter, label: "Recentre the view (Home)", help: "Makes the way you face now the game camera's forward, at the height your head is now. The Home key does the same while you play.", kind: Kind::Action("Recentre") },
@@ -231,6 +235,11 @@ pub struct Modern {
     pub vr_units: Option<f32>,
     pub vr_pitch: bool,
     pub vr_gestures: bool,
+    /// VR physical sword (and arms), VR grab and throw.
+    pub vr_sword: bool,
+    pub vr_props: bool,
+    /// Turns the drawn sword about its blade (degrees, extras.ini only).
+    pub vr_sword_roll: f32,
     /// [`VR_TURNS`] index.
     pub vr_turn: u8,
     /// Subtitle size and background (indices into [`SUB_SIZES`],
@@ -270,6 +279,9 @@ impl Default for Modern {
             vr_units: None,
             vr_pitch: false,
             vr_gestures: true,
+            vr_sword: true,
+            vr_props: true,
+            vr_sword_roll: 0.0,
             vr_turn: 0,
             sub_size: 0,
             sub_back: 0,
@@ -359,6 +371,9 @@ impl Modern {
                 "vr_units_per_metre" => m.vr_units = v.parse::<f32>().ok().filter(|u| u.is_finite() && *u > 0.0),
                 "vr_follow_tilt" => m.vr_pitch = on(v),
                 "vr_gestures" => m.vr_gestures = on(v),
+                "vr_physical_sword" => m.vr_sword = on(v),
+                "vr_grab_throw" => m.vr_props = on(v),
+                "vr_sword_roll" => m.vr_sword_roll = v.parse::<f32>().ok().filter(|r| r.is_finite()).unwrap_or(0.0),
                 "vr_turn" => m.vr_turn = VR_TURN_KEYS.iter().position(|x| x.eq_ignore_ascii_case(v)).unwrap_or(0) as u8,
                 "parry" => m.parry = pick(PARRY, v),
                 "subtitle_size" => {
@@ -405,6 +420,12 @@ impl Modern {
              vr_follow_tilt = {}\n\
              # VR motion gestures: shield up guards, swings attack / parry (off: buttons only)\n\
              vr_gestures = {}\n\
+             # VR physical sword: the blade and arms follow your hands, blows land where it touches (off: attack animations)\n\
+             vr_physical_sword = {}\n\
+             # turn the drawn sword about its blade, degrees (if it sits wrong in your hand)\n\
+             vr_sword_roll = {}\n\
+             # VR grab and throw loose weapons, shields and body parts with the grips\n\
+             vr_grab_throw = {}\n\
              # VR turning on the right stick: smooth, snap30, snap45\n\
              vr_turn = {}\n\
              # VR foveated rendering: off, eye (eye-tracked, centre without eye tracking), fixed\n\
@@ -432,6 +453,9 @@ impl Modern {
             self.vr_units.map_or(String::new(), |u| format!("vr_units_per_metre = {u}\n")),
             oo(self.vr_pitch),
             oo(self.vr_gestures),
+            oo(self.vr_sword),
+            self.vr_sword_roll,
+            oo(self.vr_props),
             VR_TURN_KEYS[self.vr_turn.min(2) as usize],
             VR_FOVEA_KEYS[self.vr_fovea.min(2) as usize],
             PARRY[self.parry.min(3) as usize].to_ascii_lowercase(),
@@ -480,6 +504,8 @@ impl Modern {
             Id::VrTurn => self.vr_turn as f32,
             Id::VrPitch => b(self.vr_pitch),
             Id::VrGestures => b(self.vr_gestures),
+            Id::VrSword => b(self.vr_sword),
+            Id::VrProps => b(self.vr_props),
             Id::SubSize => self.sub_size as f32,
             Id::SubBack => self.sub_back as f32,
             _ => 0.0,
@@ -558,6 +584,8 @@ impl Modern {
             }
             Id::VrPitch => self.vr_pitch = on,
             Id::VrGestures => self.vr_gestures = on,
+            Id::VrSword => self.vr_sword = on,
+            Id::VrProps => self.vr_props = on,
             Id::SubSize => self.sub_size = i.min(SUB_SIZES.len() - 1) as u8,
             Id::SubBack => self.sub_back = i.min(SUB_BACKS.len() - 1) as u8,
             _ => {}
@@ -595,7 +623,7 @@ impl Modern {
             Id::FilterStrength => self.filter == 0,
             Id::CrosshairColour | Id::CrosshairSize => self.crosshair == 0,
             Id::Chapter | Id::ChapterGo => self.chapters.is_empty(),
-            Id::VrScale | Id::VrPitch | Id::VrGestures | Id::VrTurn | Id::VrFovea | Id::VrRecenter => self.vr == 0,
+            Id::VrScale | Id::VrPitch | Id::VrGestures | Id::VrSword | Id::VrProps | Id::VrTurn | Id::VrFovea | Id::VrRecenter => self.vr == 0,
             _ => false,
         }
     }
@@ -614,6 +642,10 @@ impl Modern {
     pub fn apply(&self, shake: &sor_machine::comfort::Handle) {
         shake.set(self.shake);
         sor_machine::parry::global().set(sor_machine::parry::Timing::from_u32(self.parry as u32));
+        let phys = sor_machine::vr_physical::global();
+        phys.set_sword(self.vr_sword);
+        phys.set_props(self.vr_props);
+        phys.set_roll(self.vr_sword_roll);
         sor_render::access::set_colour_filter(self.filter, self.filter_strength);
         sor_render::access::set_hud_scale(self.hud_scale);
         sor_machine::subtitles::global().set(SUB_PERCENT[self.sub_size.min(3) as usize], self.sub_back);
@@ -680,6 +712,12 @@ mod tests {
         let w = Modern::parse(&v.to_ini());
         assert!(w.vr == 1 && w.vr_fovea == 2 && w.vr_pitch && w.vr_scale == 2 && w.vr_units == Some(120.0) && !w.vr_gestures && w.vr_turn == 2);
         assert_eq!(w.vr_units_per_metre(), 120.0);
+        let d = Modern::parse("");
+        assert!(d.vr_sword && d.vr_props && d.vr_sword_roll == 0.0);
+        let mut v = d;
+        (v.vr_sword, v.vr_props, v.vr_sword_roll) = (false, false, 90.0);
+        let w = Modern::parse(&v.to_ini());
+        assert!(!w.vr_sword && !w.vr_props && w.vr_sword_roll == 90.0);
     }
 
     #[test]

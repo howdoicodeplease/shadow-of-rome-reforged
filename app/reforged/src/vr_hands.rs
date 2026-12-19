@@ -13,6 +13,10 @@
 //! - swing the right hand: a main-weapon attack.
 //! - swing either hand while guarding: parry (`sor_machine::parry`; its
 //!   timing is the F1 > Extras > Parry row, Off means no parry).
+//!
+//! With the VR physical sword on (`sor_machine::vr_physical`) a swing
+//! plays no attack: the blade itself hits. A hand holding a prop (VR grab
+//! and throw) has its grip taken off the buttons.
 
 use sor_vr::Hands;
 
@@ -85,7 +89,10 @@ impl Gestures {
     /// One headset frame: adds to `pad` and returns vibrations to play.
     /// `parried` is the parry hook's running count (for a buzz on each).
     /// `snap_deg`: snap-turn step (0: smooth turning on the stick).
-    pub fn step(&mut self, h: &Hands, dt: f32, gestures: bool, snap_deg: f32, parried: u32, pad: &mut VrPad) -> Vec<Buzz> {
+    /// `physical`: the real blade hits (a swing plays no attack);
+    /// `holding`: a hand (left, right) holds a prop (its grip is no button).
+    #[allow(clippy::too_many_arguments)]
+    pub fn step(&mut self, h: &Hands, dt: f32, gestures: bool, snap_deg: f32, parried: u32, physical: bool, holding: [bool; 2], pad: &mut VrPad) -> Vec<Buzz> {
         let mut buzz = Vec::new();
         let (l, r) = (&h.left, &h.right);
         pad.active = l.active || r.active;
@@ -103,12 +110,12 @@ impl Gestures {
             }
         };
         on(r.trigger > PULL, btn::CROSS);
-        on(r.grip > PULL, btn::CIRCLE);
+        on(r.grip > PULL && !holding[1], btn::CIRCLE);
         on(r.primary, btn::SQUARE);
         on(r.secondary, btn::TRIANGLE);
         on(r.stick_click, btn::R3);
         on(l.trigger > PULL, btn::R1);
-        on(l.grip > PULL, btn::L1);
+        on(l.grip > PULL && !holding[0], btn::L1);
         on(l.stick_click, btn::L2);
         on(l.primary, btn::SELECT);
         on(l.secondary || l.menu, btn::START);
@@ -166,7 +173,7 @@ impl Gestures {
             if guard {
                 pad.parries += 1;
                 buzz.push((i, 0.5, 0.05));
-            } else if i == 1 {
+            } else if i == 1 && !physical {
                 pad.pulses |= btn::CROSS;
                 buzz.push((1, 0.3, 0.04));
             }
@@ -224,7 +231,7 @@ mod tests {
         h.right.trigger = 1.0;
         h.left.grip = 1.0;
         let (mut g, mut p) = (Gestures::default(), VrPad::default());
-        g.step(&h, 0.011, false, 0.0, 0, &mut p);
+        g.step(&h, 0.011, false, 0.0, 0, false, [false; 2], &mut p);
         assert_eq!(p.held, btn::CROSS | btn::L1);
     }
 
@@ -234,13 +241,13 @@ mod tests {
         // Left hand 30 cm in front of the eyes, 20 cm lower: shield up.
         h.left.position = Some([0.0, 1.4, -0.3]);
         let (mut g, mut p) = (Gestures::default(), VrPad::default());
-        let buzz = g.step(&h, 0.011, true, 0.0, 0, &mut p);
+        let buzz = g.step(&h, 0.011, true, 0.0, 0, false, [false; 2], &mut p);
         assert!(p.held & btn::L1 != 0 && !buzz.is_empty());
         h.right.velocity = Some([3.0, 0.0, 0.0]);
-        g.step(&h, 0.011, true, 0.0, 0, &mut p);
+        g.step(&h, 0.011, true, 0.0, 0, false, [false; 2], &mut p);
         assert_eq!((p.parries, p.pulses), (1, 0));
         // Held fast: no second swing until the hand slows down.
-        g.step(&h, 0.5, true, 0.0, 0, &mut p);
+        g.step(&h, 0.5, true, 0.0, 0, false, [false; 2], &mut p);
         assert_eq!(p.parries, 1);
     }
 
@@ -250,12 +257,29 @@ mod tests {
         h.left.position = Some([0.2, 0.9, 0.0]);
         h.right.velocity = Some([0.0, -3.0, 0.0]);
         let (mut g, mut p) = (Gestures::default(), VrPad::default());
-        g.step(&h, 0.011, true, 0.0, 0, &mut p);
+        g.step(&h, 0.011, true, 0.0, 0, false, [false; 2], &mut p);
         assert_eq!((p.held & btn::L1, p.pulses, p.parries), (0, btn::CROSS, 0));
         // Gestures off: nothing.
         let (mut g, mut p) = (Gestures::default(), VrPad::default());
-        g.step(&h, 0.011, false, 0.0, 0, &mut p);
+        g.step(&h, 0.011, false, 0.0, 0, false, [false; 2], &mut p);
         assert_eq!(p.pulses, 0);
+    }
+
+    #[test]
+    fn physical_sword_and_held_props() {
+        let mut h = hands();
+        h.left.position = Some([0.2, 0.9, 0.0]);
+        h.right.velocity = Some([0.0, -3.0, 0.0]);
+        let (mut g, mut p) = (Gestures::default(), VrPad::default());
+        // The real blade hits: a swing plays no attack.
+        g.step(&h, 0.011, true, 0.0, 0, true, [false; 2], &mut p);
+        assert_eq!(p.pulses, 0);
+        // A hand holding a prop: its grip is not a button.
+        h.right.velocity = None;
+        h.left.grip = 1.0;
+        h.right.grip = 1.0;
+        g.step(&h, 0.011, false, 0.0, 0, true, [true, false], &mut p);
+        assert_eq!(p.held & (btn::L1 | btn::CIRCLE), btn::CIRCLE);
     }
 
     #[test]
@@ -263,20 +287,20 @@ mod tests {
         let mut h = hands();
         let (mut g, mut p) = (Gestures::default(), VrPad::default());
         h.right.stick = [0.0, 0.0];
-        g.step(&h, 0.011, false, 30.0, 0, &mut p);
+        g.step(&h, 0.011, false, 30.0, 0, false, [false; 2], &mut p);
         h.right.stick = [0.9, 0.0];
         for _ in 0..10 {
-            g.step(&h, 0.011, false, 30.0, 0, &mut p);
+            g.step(&h, 0.011, false, 30.0, 0, false, [false; 2], &mut p);
         }
         assert!((p.snap - 30f32.to_radians()).abs() < 1e-5 && p.turn == 0.0);
         h.right.stick = [0.1, 0.0];
-        g.step(&h, 0.011, false, 30.0, 0, &mut p);
+        g.step(&h, 0.011, false, 30.0, 0, false, [false; 2], &mut p);
         h.right.stick = [-0.9, 0.0];
-        g.step(&h, 0.011, false, 30.0, 0, &mut p);
+        g.step(&h, 0.011, false, 30.0, 0, false, [false; 2], &mut p);
         assert!(p.snap.abs() < 1e-5);
         // Smooth: the stick turns, no steps.
         let (mut g, mut p) = (Gestures::default(), VrPad::default());
-        g.step(&h, 0.011, false, 0.0, 0, &mut p);
+        g.step(&h, 0.011, false, 0.0, 0, false, [false; 2], &mut p);
         assert!(p.turn < -0.8 && p.snap == 0.0);
     }
 

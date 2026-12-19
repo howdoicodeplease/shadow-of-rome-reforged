@@ -75,6 +75,14 @@ fn main() {
     let mut parry_level: Option<u32> = None;
     let mut parry_ext: Vec<u64> = Vec::new();
     let mut parry_log: u64 = 0;
+    // --vr-sword-test FROM:TO (scripted real-blade swings at the nearest
+    // enemy), --vr-grab-test FROM (pick up the nearest loose prop, lift,
+    // throw), --vr-units U (world scale), --vr-feed-only (hands fed, both
+    // options off: must change nothing).
+    let mut vr_sword_test: Option<(u64, u64)> = None;
+    let mut vr_grab_test: Option<u64> = None;
+    let mut vr_units: f32 = 100.0;
+    let mut vr_feed_only = false;
     // Player 2's pad: (from, frames, buttons, lx, ly).
     let mut pad2: Vec<(u64, u64, u16, u8, u8)> = Vec::new();
     let mut coop_log: u64 = 0;
@@ -204,6 +212,14 @@ fn main() {
             "--coop-join" => coop_join = true,
             "--parry" => parry_level = Some(it.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| die("--parry 0-3"))),
             "--parry-ext" => parry_ext.push(it.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| die("--parry-ext FRAME"))),
+            "--vr-sword-test" => {
+                let v = it.next().unwrap_or_default();
+                let (a, b) = v.split_once(':').unwrap_or_else(|| die("--vr-sword-test FROM:TO"));
+                vr_sword_test = Some((a.parse().unwrap_or_else(|_| die("from")), b.parse().unwrap_or_else(|_| die("to"))));
+            }
+            "--vr-grab-test" => vr_grab_test = Some(it.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| die("--vr-grab-test FROM"))),
+            "--vr-units" => vr_units = it.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| die("--vr-units U")),
+            "--vr-feed-only" => vr_feed_only = true,
             "--parry-log" => parry_log = it.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| die("--parry-log EVERY")),
             "--coop-tp" => {
                 let v = it.next().unwrap_or_default();
@@ -344,6 +360,17 @@ fn main() {
         sor_machine::parry::install(m, h.clone());
         h
     });
+    // VR physical sword / props (sor_machine::vr_physical), fed scripted hands.
+    let vr_phys = (vr_sword_test.is_some() || vr_grab_test.is_some()).then(|| {
+        let m = boot.machine().expect("machine");
+        let h = sor_machine::vr_physical::Handle::default();
+        h.set_sword(vr_sword_test.is_some() && !vr_feed_only);
+        h.set_props(vr_grab_test.is_some() && !vr_feed_only);
+        h.set_log(true);
+        sor_machine::vr_physical::install(m, h.clone());
+        h
+    });
+    let mut vrt = VrTest::default();
     let coop_title = (std::env::var_os("SOR_COOP_TITLE_PROBE").is_some() || std::env::var_os("SOR_COOP_TITLE").is_some()).then(|| boot.machine().map(sor_machine::coop_title::install)).flatten();
     if let Some(h) = &coop_title {
         h.lock().expect("title").enabled = std::env::var_os("SOR_COOP_TITLE").is_some();
@@ -706,6 +733,9 @@ fn main() {
                     story_state = st;
                 }
             }
+        }
+        if let (Some(h), Some(m)) = (&vr_phys, boot.machine()) {
+            vrt.step(m, h, f, vr_sword_test, vr_grab_test, vr_units);
         }
         if let Some(h) = &parry {
             if parry_ext.contains(&f) {
@@ -1170,4 +1200,166 @@ fn parse_place(v: &str) -> sor_machine::debug::Place {
     let scene = it.next().map(|d| d.parse().unwrap_or_else(|_| die("scene")));
     let player = it.next().map(|d| u16::from_str_radix(d, 16).unwrap_or_else(|_| die("player (hex)")));
     sor_machine::debug::Place { area, door, scene, player, ..Default::default() }
+}
+
+
+/// Scripted VR hands for `--vr-sword-test` / `--vr-grab-test`.
+#[derive(Default)]
+struct VrTest {
+    /// Sweep frame, target, direction, side (play space).
+    sweep: Option<(u32, [f32; 3], [f32; 3], [f32; 3])>,
+    cool: u32,
+    lives: std::collections::HashMap<u32, i16>,
+    grab: Option<(u32, u64, [f32; 3])>,
+    watch: Option<u32>,
+}
+
+fn vrt_rd32(m: &sor_machine::Machine, a: u32) -> u32 {
+    let a = (a & 0x1ff_ffff) as usize;
+    u32::from_le_bytes(m.ram.main[a..a + 4].try_into().unwrap_or([0; 4]))
+}
+fn vrt_v3(m: &sor_machine::Machine, a: u32) -> [f32; 3] {
+    [0u32, 4, 8].map(|o| f32::from_bits(vrt_rd32(m, a + o)))
+}
+/// The rotation (x, y, z, w) that turns play -Z onto `d`.
+fn vrt_q(d: [f32; 3]) -> [f32; 4] {
+    let a = [0.0f32, 0.0, -1.0];
+    let n = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(1e-6);
+    let b = [d[0] / n, d[1] / n, d[2] / n];
+    let c = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    let w = 1.0 + a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    if w < 1e-5 {
+        return [0.0, 1.0, 0.0, 0.0];
+    }
+    let l = (c[0] * c[0] + c[1] * c[1] + c[2] * c[2] + w * w).sqrt();
+    [c[0] / l, c[1] / l, c[2] / l, w / l]
+}
+
+impl VrTest {
+    fn enemies(m: &sor_machine::Machine) -> Vec<u32> {
+        let mut v = Vec::new();
+        for head in [0x4e69e0u32 + 4, 0x4e69e0 + 8] {
+            let mut n = vrt_rd32(m, head);
+            let mut g = 0;
+            while n != 0 && g < 256 {
+                let w = vrt_rd32(m, n + 4);
+                if w != 0 && !v.contains(&w) {
+                    v.push(w);
+                }
+                n = vrt_rd32(m, n);
+                g += 1;
+            }
+        }
+        v
+    }
+
+    fn step(&mut self, m: &mut sor_machine::Machine, h: &sor_machine::vr_physical::Handle, f: u64, sword: Option<(u64, u64)>, grab: Option<u64>, units: f32) {
+        use sor_machine::vr_physical::{Input, Pose};
+        for l in h.take_log() {
+            println!("f{f} VRP {l}");
+        }
+        let life = |m: &sor_machine::Machine, e: u32| (vrt_rd32(m, e + 0x380) >> 16) as u16 as i16;
+        for e in Self::enemies(m) {
+            let l = life(m, e);
+            if let Some(&o) = self.lives.get(&e) {
+                if o != l {
+                    println!("f{f} VRT enemy {e:x} life {o} -> {l}");
+                }
+            }
+            self.lives.insert(e, l);
+        }
+        let in_sword = sword.is_some_and(|(a, b)| f >= a && f <= b);
+        let in_grab = grab.is_some_and(|a| f >= a);
+        if !in_sword && !in_grab {
+            return;
+        }
+        let ident = [0.0, 0.0, 0.0, 1.0];
+        let mut right = Pose { pos: [0.25, -0.3, -0.35], rot: ident };
+        let mut left = Pose { pos: [-0.25, -0.3, -0.3], rot: ident };
+        let mut grip = [0.0f32; 2];
+        let w = h.world();
+        if in_sword {
+            if let Some((k, t, d, s)) = self.sweep {
+                let o = 0.6 - 0.1 * k as f32;
+                right.pos = [t[0] - d[0] * 0.4 + s[0] * o, t[1], t[2] - d[2] * 0.4 + s[2] * o];
+                right.rot = vrt_q(d);
+                self.sweep = if k >= 12 { None } else { Some((k + 1, t, d, s)) };
+                if k >= 12 {
+                    self.cool = 30;
+                }
+            } else if self.cool > 0 {
+                self.cool -= 1;
+            } else if let Some(w) = w {
+                let near = Self::enemies(m)
+                    .into_iter()
+                    .filter(|&e| life(m, e) > 0)
+                    .map(|e| {
+                        let p = vrt_v3(m, e + 0x90);
+                        let t = w.to_play([p[0], p[1] + 100.0, p[2]]);
+                        (e, t, (t[0] * t[0] + t[2] * t[2]).sqrt())
+                    })
+                    .filter(|x| x.2.is_finite())
+                    .min_by(|a, b| a.2.total_cmp(&b.2));
+                if let Some((e, t, d)) = near {
+                    if d < 2.2 {
+                        let dir = [t[0] / d, 0.0, t[2] / d];
+                        let side = [-dir[2], 0.0, dir[0]];
+                        println!("f{f} VRT sweep at {e:x} ({d:.2} m, play {:.2},{:.2},{:.2})", t[0], t[1], t[2]);
+                        self.sweep = Some((0, t, dir, side));
+                    }
+                }
+            }
+        }
+        if in_grab {
+            if let (None, Some(w)) = (self.grab, w) {
+                // The nearest loose prop.
+                let mut n = vrt_rd32(m, 0x4e69e0 + 16);
+                let mut best: Option<(u32, f32, [f32; 3])> = None;
+                while n != 0 {
+                    let o = vrt_rd32(m, n + 4);
+                    if o != 0 && vrt_rd32(m, o + 0x384) == 0 && matches!(m.ram.main[((o + 0x397) & 0x1ff_ffff) as usize], 0 | 1) {
+                        let p = vrt_v3(m, o + 0x90);
+                        let t = w.to_play([p[0], p[1] + 8.0, p[2]]);
+                        let d = (t[0] * t[0] + t[2] * t[2]).sqrt();
+                        if best.is_none_or(|b| d < b.1) {
+                            best = Some((o, d, t));
+                        }
+                    }
+                    n = vrt_rd32(m, n);
+                }
+                if let Some((o, d, t)) = best {
+                    println!("f{f} VRT reach for prop {o:x} ({d:.2} m away, play {:.2},{:.2},{:.2}) at {:?}", t[0], t[1], t[2], vrt_v3(m, o + 0x90));
+                    self.grab = Some((o, f, t));
+                    self.watch = Some(o);
+                }
+            }
+            if let Some((_, f0, t)) = self.grab {
+                let k = (f - f0) as f32;
+                let start = left.pos;
+                let lerp = |a: [f32; 3], b: [f32; 3], x: f32| [a[0] + (b[0] - a[0]) * x, a[1] + (b[1] - a[1]) * x, a[2] + (b[2] - a[2]) * x];
+                let lift = [t[0], t[1] + 0.6, t[2]];
+                if k < 30.0 {
+                    left.pos = lerp(start, t, k / 30.0);
+                } else if k < 35.0 {
+                    left.pos = t;
+                    grip[0] = 1.0;
+                } else if k < 55.0 {
+                    left.pos = lerp(t, lift, (k - 35.0) / 20.0);
+                    grip[0] = 1.0;
+                } else if k < 62.0 {
+                    let j = (k - 55.0).min(6.0);
+                    left.pos = [lift[0], lift[1] + 0.05 * j, lift[2] - 0.12 * j];
+                    grip[0] = if k < 61.0 { 1.0 } else { 0.0 };
+                } else {
+                    left.pos = start;
+                }
+            }
+            if let Some(o) = self.watch {
+                if f % 5 == 0 {
+                    println!("f{f} VRT prop {o:x} at {:?} status {} holding {}", vrt_v3(m, o + 0x90), m.ram.main[((o + 0x397) & 0x1ff_ffff) as usize] as i8, h.holding(0));
+                }
+            }
+        }
+        h.feed(Some(Input { head: None, hands: [Some(left), Some(right)], grip, units_per_metre: units }));
+    }
 }

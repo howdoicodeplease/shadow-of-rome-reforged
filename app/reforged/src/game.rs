@@ -490,6 +490,9 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
     // Parrying (F1 > Extras > Combat): does nothing while Off.
     if let Some(m) = boot.machine() {
         sor_machine::parry::install(m, sor_machine::parry::global().clone());
+        // VR physical sword and grab-and-throw: idle unless the VR thread
+        // feeds hands with the F1 options on.
+        sor_machine::vr_physical::install(m, sor_machine::vr_physical::global().clone());
     }
     // Footsteps and the ground under them (read only), for the renderer's
     // dust and footprints.
