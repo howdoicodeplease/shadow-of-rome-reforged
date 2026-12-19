@@ -56,7 +56,18 @@ impl HudArt {
             self.cache.insert(t.id, Entry::No);
             return None;
         }
-        let pack = packs.and_then(|p| p.replace(t));
+        let (pack, pending) = match packs {
+            Some(p) => {
+                let r = p.replace(t);
+                let pending = r.is_none() && p.pending(t.id);
+                (r, pending)
+            }
+            None => (None, false),
+        };
+        if pending {
+            // The pack's sheet is still being read: ask again next frame.
+            return None;
+        }
         let texels = t.texels.clone();
         let id = t.id ^ 0x6875_6461_7274_2131;
         let (tx, rx) = channel();

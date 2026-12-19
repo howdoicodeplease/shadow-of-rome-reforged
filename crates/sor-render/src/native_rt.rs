@@ -390,6 +390,10 @@ impl Renderer {
         }
         let id = t.id;
         let r = self.texture_replacer.as_mut().and_then(|r| r.replace(t));
+        if r.is_none() && self.texture_replacer.as_mut().is_some_and(|tr| tr.pending(id)) {
+            // Still being read in the background: asked again next frame.
+            return;
+        }
         let maps: Vec<sor_native::rt::game::PackMap> = r
             .as_ref()
             .map(|r| {

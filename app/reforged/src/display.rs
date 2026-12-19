@@ -596,6 +596,12 @@ pub struct Display {
     /// speed (same result byte for byte); off runs the original routine
     /// instruction by instruction, as slow as before. On by default.
     pub fast_decompress: bool,
+    /// Texture packs read in the background (`pack_loading = background`):
+    /// a texture shows as the game's own for a moment until its pack files
+    /// are read, and the game never waits for the disk. Off (`wait`): each
+    /// draw waits for its pack files, as before (seconds at an area's
+    /// first frame).
+    pub pack_background: bool,
     /// Skip the content warning and the Capcom logo at start (`skip_logos`).
     pub skip_logos: bool,
     /// Skip the opening movie before the title menu (`skip_intro`).
@@ -888,6 +894,7 @@ impl Display {
             seamless_travel: true,
             instant_fades: true,
             fast_decompress: true,
+            pack_background: true,
             skip_logos: true,
             skip_intro: false,
             loading_facts: true,
@@ -1320,6 +1327,7 @@ impl Display {
                 "seamless_travel" => self.seamless_travel = !matches!(v.to_ascii_lowercase().as_str(), "off" | "false" | "0"),
                 "screen_fades" => self.instant_fades = !matches!(v.to_ascii_lowercase().as_str(), "original" | "off" | "false" | "0"),
                 "fast_decompress" => self.fast_decompress = !matches!(v.to_ascii_lowercase().as_str(), "off" | "false" | "0"),
+                "pack_loading" => self.pack_background = !matches!(v.to_ascii_lowercase().as_str(), "wait" | "original" | "off"),
                 // `renderer = pc` was the 3D renderer row's key for a while
                 // (now `renderer_3d`); that file's own startup line follows.
                 "renderer" if v.trim().eq_ignore_ascii_case("pc") => self.pc_frame = true,
@@ -1706,6 +1714,8 @@ impl Display {
              screen_fades = {}\n\
              # fast decompression: on unpacks game data at PC speed (same data, ~10x quicker loads); off = original speed\n\
              fast_decompress = {}\n\
+             # texture packs: background (read while the game runs; a texture sharpens a moment after it first shows) or wait (the game waits for the files: freezes on area loads)\n\
+             pack_loading = {}\n\
              # at start: skip the content warning and Capcom logo (on/off), skip the opening movie (on/off)\n\
              skip_logos = {}\n\
              skip_intro = {}\n\
@@ -1825,6 +1835,7 @@ impl Display {
             if self.seamless_travel { "on" } else { "off" },
             if self.instant_fades { "instant" } else { "original" },
             if self.fast_decompress { "on" } else { "off" },
+            if self.pack_background { "background" } else { "wait" },
             if self.skip_logos { "on" } else { "off" },
             if self.skip_intro { "on" } else { "off" },
             if self.loading_facts { "on" } else { "off" },
@@ -2220,6 +2231,7 @@ ambient_occlusion = ray-traced
             seamless_travel: true,
             instant_fades: true,
             fast_decompress: true,
+            pack_background: true,
             skip_logos: true,
             skip_intro: false,
             loading_facts: true,

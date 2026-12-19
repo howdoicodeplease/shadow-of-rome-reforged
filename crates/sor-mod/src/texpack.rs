@@ -45,6 +45,90 @@ pub fn set_of_mod(id: &str) -> Option<u8> {
 /// Character looks turned on now (bits): a look mod's textures and
 /// detailed meshes are drawn only while its bit is set (F1 > Display).
 pub static LOOKS: AtomicU32 = AtomicU32::new(0);
+
+/// Pack loading (F1 > Graphics > "Texture pack loading", display.ini
+/// `pack_loading`): true = in the background (a texture is drawn as the
+/// game's own until its pack files are read, a moment later; the game
+/// never waits), false = the draw waits for the files (the old way: an
+/// area's first frame could hold the game up for seconds).
+pub static BACKGROUND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Threads reading pack files in the background: a few at once keeps a
+/// hard disk from seeking between many files and still uses the CPU.
+const LOADERS: usize = 3;
+
+/// What one replacement needs read: everything [`TexturePacks::build`]
+/// looks up, so a loader thread can read it with no access to the packs.
+struct Plan {
+    id: u64,
+    colour: Option<(PathBuf, usize)>,
+    extra: Option<Vec<PathBuf>>,
+    /// For maps only: the game's own colour.
+    game: (u32, u32, Vec<u32>),
+}
+
+impl Plan {
+    fn run(&self, parallel: bool) -> Option<Arc<Replacement>> {
+        match &self.colour {
+            Some((path, set)) => match load_files(Some(path), self.extra.as_ref(), parallel) {
+                (Some(Ok((w, h, texels))), maps) if w > 0 && h > 0 => Some(Arc::new(Replacement {
+                    id: self.id ^ if *set == 3 { LOOK_SALT } else { SET_SALT[*set] },
+                    width: w,
+                    height: h,
+                    texels,
+                    maps,
+                })),
+                (Some(Err(e)), _) => {
+                    eprintln!("mods: texture {}: {e}", path.display());
+                    None
+                }
+                _ => None,
+            },
+            // Maps only: the game's own colour, with the pack's maps. Same
+            // id as the original (same texels), so renderers share its GPU
+            // copy and draw it exactly as before; only the maps are new.
+            None => {
+                let (_, maps) = load_files(None, self.extra.as_ref(), parallel);
+                (!maps.is_empty()).then(|| {
+                    Arc::new(Replacement { id: self.id, width: self.game.0, height: self.game.1, texels: self.game.2.clone(), maps })
+                })
+            }
+        }
+    }
+}
+
+/// The background loader threads: plans in, replacements out (with the
+/// choice generation they were asked under).
+struct Loader {
+    tx: Sender<(u64, Plan)>,
+    rx: std::sync::Mutex<std::sync::mpsc::Receiver<(u64, u64, Option<Arc<Replacement>>)>>,
+    asked: HashSet<u64>,
+    gen: u64,
+}
+
+impl Loader {
+    fn new() -> Option<Loader> {
+        let (tx, jobs) = channel::<(u64, Plan)>();
+        let (done_tx, rx) = channel();
+        let jobs = Arc::new(std::sync::Mutex::new(jobs));
+        for i in 0..LOADERS {
+            let jobs = Arc::clone(&jobs);
+            let done = done_tx.clone();
+            std::thread::Builder::new()
+                .name(format!("texture packs {i}"))
+                .spawn(move || loop {
+                    let job = jobs.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                    let Ok((gen, plan)) = job else { break };
+                    let r = plan.run(false);
+                    if done.send((gen, plan.id, r)).is_err() {
+                        break;
+                    }
+                })
+                .ok()?;
+        }
+        Some(Loader { tx, rx: std::sync::Mutex::new(rx), asked: HashSet::new(), gen: 0 })
+    }
+}
 /// Female Octavianus (mod `octavianus-female`).
 pub const LOOK_OCTAVIANUS_FEMALE: u32 = 1;
 
@@ -289,6 +373,10 @@ pub struct TexturePacks {
     look_meshes: HashMap<u64, Vec<(PathBuf, u32)>>,
     /// [`LOOKS`] when `loaded` was filled.
     looks_now: u32,
+    /// Background reading ([`BACKGROUND`]), started on first use.
+    loader: Option<Loader>,
+    /// Tests: background or not regardless of [`BACKGROUND`].
+    force_background: Option<bool>,
 }
 
 struct Dumper {
@@ -348,6 +436,8 @@ impl TexturePacks {
             look_colours: HashMap::new(),
             look_meshes: HashMap::new(),
             looks_now: LOOKS.load(Relaxed),
+            loader: None,
+            force_background: None,
         }
     }
 
@@ -514,16 +604,34 @@ impl TextureReplacer for TexturePacks {
             }
         }
         self.sync_choice();
+        self.take_finished();
         if let Some(r) = self.loaded.get(&t.id) {
             return r.clone();
+        }
+        if self.background() && self.ask(t) {
+            return None;
         }
         let r = self.build(t, true);
         self.loaded.insert(t.id, r.clone());
         r
     }
 
+    fn pending(&mut self, id: u64) -> bool {
+        self.take_finished();
+        self.loader.as_ref().is_some_and(|l| l.asked.contains(&id))
+    }
+
     fn prefetch(&mut self, ts: &[&Texture]) {
         self.sync_choice();
+        if self.background() {
+            self.take_finished();
+            for t in ts {
+                if !self.loaded.contains_key(&t.id) {
+                    self.ask(t);
+                }
+            }
+            return;
+        }
         let mut seen = HashSet::new();
         let want: Vec<&Texture> = ts
             .iter()
@@ -567,46 +675,67 @@ impl TexturePacks {
             self.set_now = set;
             self.looks_now = looks;
             self.loaded.clear();
+            if let Some(l) = self.loader.as_mut() {
+                // Files still being read are for the old choice.
+                l.gen += 1;
+                l.asked.clear();
+            }
+        }
+    }
+
+    fn background(&self) -> bool {
+        self.force_background.unwrap_or_else(|| BACKGROUND.load(Relaxed))
+    }
+
+    /// What reading `t`'s replacement takes; None: there is none.
+    fn plan(&self, t: &Texture) -> Option<Plan> {
+        let extra = self.maps.get(&t.id).cloned();
+        let colour = self.colour_for(t.id).map(|(p, set)| (p.clone(), set));
+        if colour.is_none() && extra.is_none() {
+            return None;
+        }
+        let game = if colour.is_none() { (t.width, t.height, t.texels.clone()) } else { (0, 0, Vec::new()) };
+        Some(Plan { id: t.id, colour, extra, game })
+    }
+
+    /// Background mode: has `t`'s files read on the loader threads.
+    /// False when there is nothing to read (`loaded` then says None) or
+    /// the threads could not start (the caller reads it itself).
+    fn ask(&mut self, t: &Texture) -> bool {
+        if self.loader.as_ref().is_some_and(|l| l.asked.contains(&t.id)) {
+            return true;
+        }
+        let Some(plan) = self.plan(t) else {
+            self.loaded.insert(t.id, None);
+            return true;
+        };
+        if self.loader.is_none() {
+            self.loader = Loader::new();
+        }
+        let Some(l) = self.loader.as_mut() else { return false };
+        if l.tx.send((l.gen, plan)).is_err() {
+            return false;
+        }
+        l.asked.insert(t.id);
+        true
+    }
+
+    /// Replacements the loader threads have finished, into `loaded`.
+    fn take_finished(&mut self) {
+        let Some(l) = self.loader.as_mut() else { return };
+        let done: Vec<_> = l.rx.lock().unwrap_or_else(|e| e.into_inner()).try_iter().collect();
+        for (gen, id, r) in done {
+            if gen == l.gen {
+                l.asked.remove(&id);
+                self.loaded.insert(id, r);
+            }
         }
     }
 
     /// The replacement for `t` from the files (no cache). `parallel`:
     /// decode its files on threads of their own.
     fn build(&self, t: &Texture, parallel: bool) -> Option<Arc<Replacement>> {
-        let extra = self.maps.get(&t.id);
-        match self.colour_for(t.id) {
-            Some((path, set)) => match load_files(Some(path), extra, parallel) {
-                (Some(Ok((w, h, texels))), maps) if w > 0 && h > 0 => {
-                    Some(Arc::new(Replacement {
-                        id: t.id ^ if set == 3 { LOOK_SALT } else { SET_SALT[set] }, // "mod_tex!", "enh_tex!", "rem_tex!", "look_tex"
-                        width: w,
-                        height: h,
-                        texels,
-                        maps,
-                    }))
-                }
-                (Some(Err(e)), _) => {
-                    eprintln!("mods: texture {}: {e}", path.display());
-                    None
-                }
-                _ => None,
-            },
-            // Maps only: the game's own colour, with the pack's maps. Same
-            // id as the original (same texels), so renderers share its GPU
-            // copy and draw it exactly as before; only the maps are new.
-            None => {
-                let (_, maps) = load_files(None, Some(extra?), parallel);
-                (!maps.is_empty()).then(|| {
-                    Arc::new(Replacement {
-                        id: t.id,
-                        width: t.width,
-                        height: t.height,
-                        texels: t.texels.clone(),
-                        maps,
-                    })
-                })
-            }
-        }
+        self.plan(t)?.run(parallel)
     }
 }
 
@@ -620,6 +749,47 @@ mod tests {
         assert_eq!(id_of("00000000000000ff.png"), Some(255));
         assert_eq!(id_of("1a2b3c4d5e6f7a8b_gate.png"), Some(0x1a2b3c4d5e6f7a8b));
         assert_eq!(id_of("1a2b.png"), None);
+    }
+
+    #[test]
+    fn background_loading_gives_the_same_a_moment_later() {
+        let dir = std::env::temp_dir().join(format!("sor-mod-bg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let a = dir.join("a").join("textures");
+        std::fs::create_dir_all(&a).unwrap();
+        for id in 1u32..=4 {
+            encode_png(&a.join(format!("{id:016x}.png")), 2, 1, &[0x8000_0000 | id, 0x4000_0100 | id]).unwrap();
+            encode_png(&a.join(format!("{id:016x}_normal.png")), 1, 1, &[0x8000_0011]).unwrap();
+        }
+        let files = || {
+            let mut t = Vec::new();
+            scan(&a, &mut t);
+            t
+        };
+        let tex = |id| Texture { id, width: 1, height: 1, texels: vec![0x8012_3456], tex0: Tex0(0) };
+        let mut wait = TexturePacks::new(files(), None);
+        wait.force_background = Some(false);
+        let mut bg = TexturePacks::new(files(), None);
+        bg.force_background = Some(true);
+        let t = tex(2);
+        assert!(bg.replace(&t).is_none(), "nothing yet: the game's own texture is drawn");
+        assert!(bg.pending(2));
+        assert!(bg.replace(&tex(77)).is_none());
+        assert!(!bg.pending(77), "no pack file: nothing to wait for");
+        let r = loop {
+            if let Some(r) = bg.replace(&t) {
+                break r;
+            }
+            assert!(bg.pending(2));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert!(!bg.pending(2));
+        let w = wait.replace(&t).unwrap();
+        assert_eq!((r.id, r.width, &r.texels, r.maps.len()), (w.id, w.width, &w.texels, w.maps.len()));
+        let refs = [tex(3), tex(4)];
+        bg.prefetch(&refs.iter().collect::<Vec<_>>());
+        assert!(bg.pending(3) && bg.pending(4));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -656,6 +826,8 @@ mod tests {
             .collect();
         let mut one = TexturePacks::new(files(), None);
         let mut ahead = TexturePacks::new(files(), None);
+        one.force_background = Some(false);
+        ahead.force_background = Some(false);
         let refs: Vec<&Texture> = texs.iter().collect();
         ahead.prefetch(&refs);
         for t in &texs {

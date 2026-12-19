@@ -940,7 +940,13 @@ impl Renderer {
                 let v = if !px::opaque(&t.texels) {
                     None
                 } else {
-                    let pack = self.texture_replacer.as_mut().and_then(|r| r.replace(t)).and_then(|r| {
+                    let rep = self.texture_replacer.as_mut().and_then(|r| r.replace(t));
+                    if rep.is_none() && self.texture_replacer.as_mut().is_some_and(|tr| tr.pending(t.id)) {
+                        // The pack (maybe with a height map) is still being
+                        // read: no relief until it is, nothing kept.
+                        return;
+                    }
+                    let pack = rep.and_then(|r| {
                         let hm = r.maps.iter().find(|mm| mm.kind == "height")?;
                         let opaque_colour: Vec<u32> = r.texels.iter().map(|&c| (c & 0x00ff_ffff) | 0x8000_0000).collect();
                         let h = px::soften(r.width, r.height, &px::pack_height(hm.width, hm.height, &hm.texels, r.width, r.height));

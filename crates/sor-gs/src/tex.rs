@@ -418,6 +418,13 @@ pub trait TextureReplacer: Send {
     /// together). Only a speed-up: `replace` gives the same either way.
     fn prefetch(&mut self, _ts: &[&Texture]) {}
 
+    /// Whether `replace` gave None for texture `id` only because its
+    /// replacement is still being read in the background: ask again
+    /// later, and keep nothing worked out from the missing replacement.
+    fn pending(&mut self, _id: u64) -> bool {
+        false
+    }
+
     /// A detailed model mesh (a `sor_native::hdmesh` file) for the native
     /// group mesh with this content hash, if a mod has one.
     fn hd_mesh(&mut self, _hash: u64) -> Option<Vec<u8>> {

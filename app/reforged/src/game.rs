@@ -736,6 +736,7 @@ impl Game {
             Ok(f) => f,
             Err(e) => {
                 println!("reforged: frame generation off: {e}");
+                crate::bootlog::mark(&format!("frame generation off: {e}"));
                 self.say(format!("Frame generation is off: {e}"));
                 None
             }
@@ -808,11 +809,19 @@ impl Game {
         crate::bootlog::mark("renderer made");
         if let Some(f) = fg.as_mut() {
             match f.device_ready(renderer.frame_gen_slot(), (config.width, config.height)) {
-                Ok(()) => renderer.set_frame_gen(true),
+                Ok(()) => {
+                    crate::bootlog::mark("frame generation on");
+                    renderer.set_frame_gen(true);
+                }
                 Err(e) => {
                     println!("reforged: frame generation off: {e}");
+                    crate::bootlog::mark(&format!("frame generation off: {e}"));
                     self.say(format!("Frame generation is off: {e}"));
-                    fg = None;
+                    // The device came through Streamline's loader: it must
+                    // stay loaded (no slShutdown) while the device lives.
+                    if let Some(f) = fg.take() {
+                        f.keep_loaded();
+                    }
                 }
             }
         }
@@ -3178,6 +3187,7 @@ impl Game {
                 step.ticks = step.ticks.min(1);
             }
             sor_sim::ports::finish::FAST_LZSS.store(self.display.fast_decompress, std::sync::atomic::Ordering::Relaxed);
+            sor_mod::texpack::BACKGROUND.store(self.display.pack_background, std::sync::atomic::Ordering::Relaxed);
             self.display.apply_world();
             self.blood.set(self.display.blood_pools);
             self.fades.set(self.display.instant_fades);
