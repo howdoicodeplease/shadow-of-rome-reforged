@@ -365,7 +365,7 @@ pub fn sampler_descs() -> [SamplerDesc; SAMPLERS] {
 }
 
 /// What a draw samples.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Tex {
     /// The 1x1 grey placeholder (untextured draws).
     Dummy,

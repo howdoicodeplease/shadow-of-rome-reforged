@@ -1601,13 +1601,24 @@ fn instance_groups(recs: &[Rec]) -> Vec<Vec<usize>> {
         while i < recs.len() && key(&recs[i]).is_some() {
             i += 1;
         }
-        let mut idx: Vec<usize> = (start..i).collect();
-        let k = |j: usize| {
+        // Sort by a hash of the key (cheap: no strings); equal keys end up
+        // next to each other in their original order, and the merge below
+        // still compares the keys themselves.
+        let hash = |j: usize| {
+            use std::hash::{Hash, Hasher};
             let (p, m, c, t, s) = key(&recs[j]).expect("sortable");
-            (format!("{p:?}"), m.addr, m.generation, c, format!("{t:?}"), s)
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            p.hash(&mut h);
+            m.addr.hash(&mut h);
+            m.generation.hash(&mut h);
+            c.hash(&mut h);
+            t.hash(&mut h);
+            s.hash(&mut h);
+            h.finish()
         };
-        let keys: std::collections::HashMap<usize, _> = idx.iter().map(|&j| (j, k(j))).collect();
-        idx.sort_by(|a, b| keys[a].cmp(&keys[b]));
+        let mut idx: Vec<(u64, usize)> = (start..i).map(|j| (hash(j), j)).collect();
+        idx.sort_by_key(|&(h, _)| h);
+        let idx = idx.into_iter().map(|(_, j)| j);
         let mut g: Vec<usize> = Vec::new();
         let mut used = 0u64;
         for j in idx {
