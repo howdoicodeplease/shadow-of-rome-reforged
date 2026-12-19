@@ -1662,6 +1662,7 @@ impl Renderer {
             self.ui.drop_layer(k);
         }
         self.replay_new_frame();
+        self.pc_slot_report("exec-start");
         // Native 2D lists become the draws they make, in place, before
         // anything else looks at the frame (see `native_ui`).
         let expanded = self.expand_native_ui(cmds);
@@ -1940,6 +1941,7 @@ impl Renderer {
         let t = std::time::Instant::now();
         self.submit(enc, &mut b);
         self.prof[5] += t.elapsed();
+        self.pc_slot_report("exec-end");
     }
 
     /// Debug tools: attaches the draw inspector and pass views (`None`
@@ -3696,6 +3698,7 @@ impl Renderer {
         }
         let t = std::time::Instant::now();
         self.gmark_now("before present");
+        self.pc_slot_report(if self.replay.alpha.is_some() { "present-between" } else { "present-tick" });
         let swap = self.pc_present_begin(regs);
         // The PC picture standing in for the displayed buffer already covers
         // the display (`pc_present_begin` checked): growing it to the GS
@@ -4823,6 +4826,24 @@ impl Renderer {
     /// Reads an RGBA8 texture back to the CPU (for screenshots and tests).
     /// An `Rgba16Float` picture (the HDR signal, see `photo`) is clamped to
     /// 0..1 and scaled to 8 bits.
+    /// The texture's bytes, rows padded to 256 (debug readback).
+    pub(crate) fn read_raw(&self, tex: &gpu::Texture) -> Vec<u8> {
+        let (w, h) = (tex.width(), tex.height());
+        let bpp = if matches!(tex.format(), gpu::TextureFormat::Rgba16Float | gpu::TextureFormat::Rgba16Unorm) { 8 } else { 4 };
+        let row = (w * bpp).div_ceil(256) * 256;
+        let buf = self.device.create_buffer(&gpu::BufferDescriptor { label: Some("readback raw"), size: (row * h) as u64, usage: gpu::BufferUsages::COPY_DST | gpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        enc.copy_texture_to_buffer(
+            tex.as_image_copy(),
+            gpu::TexelCopyBufferInfo { buffer: &buf, layout: gpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(h) } },
+            gpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+        self.queue.submit([enc.finish()]);
+        buf.slice(..).map_async(gpu::MapMode::Read, |_| {});
+        let _ = self.device.poll(gpu::PollType::wait_indefinitely());
+        buf.get_mapped_range(..).map(|d| d.to_vec()).unwrap_or_else(|_| vec![0; (row * h) as usize])
+    }
+
     pub fn read_rgba(&self, tex: &gpu::Texture) -> (u32, u32, Vec<u8>) {
         let (w, h) = (tex.width(), tex.height());
         let half = tex.format() == gpu::TextureFormat::Rgba16Float;
@@ -4959,6 +4980,10 @@ impl Drop for Renderer {
             let _ = dx.wait_idle();
         }
     }
+}
+
+pub(crate) fn f16_to_f32_pub(h: u16) -> f32 {
+    f16_to_f32(h)
 }
 
 fn f16_to_f32(h: u16) -> f32 {
@@ -5426,7 +5451,10 @@ mod movie_tests {
 /// source, the PC pictures and the output is not black (slow).
 fn present_debug(frame: u64) -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("SOR_PRESENT_DEBUG").is_some()) && frame % 300 < 8
+    static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // `SOR_PRESENT_DEBUG=all`: every frame (short test runs).
+    let all = *ALL.get_or_init(|| std::env::var("SOR_PRESENT_DEBUG").is_ok_and(|v| v == "all"));
+    *ON.get_or_init(|| std::env::var_os("SOR_PRESENT_DEBUG").is_some()) && (all || frame % 300 < 8)
 }
 
 fn pc_regrow_shown() -> bool {

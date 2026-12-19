@@ -280,6 +280,7 @@ impl Renderer {
             self.replay.after = self.save_state(&keys, old);
         }
         self.replay.kept = Some(Kept { cmds, mem, regs, expanded, copy });
+        self.pc_slot_report("keep");
     }
 
     /// Whether a kept frame can be replayed (one with a display copy).

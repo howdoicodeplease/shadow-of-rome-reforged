@@ -139,6 +139,8 @@ pub(crate) struct PcFrame {
     pub ticks: u64,
     pub fallbacks: std::collections::BTreeMap<&'static str, u64>,
     pub replays: u64,
+    /// `pc_slot_report` reports per (frame, label).
+    pub dbg_count: HashMap<(u64, String), u32>,
     /// The internal scale each picture slot was made at: a change of
     /// scale (a settings change) keeps the pictures, shown scaled, until
     /// the next tick draws them again (else the screen went black under
@@ -993,6 +995,7 @@ impl Renderer {
         self.submit(enc, &mut b);
         self.pc.copied = undo.is_some();
         let copied = tick_copied;
+        self.pc_slot_report("replay-drawn");
         let pic = self.present(regs, mem);
         self.pc.copied = copied;
         if let Some((key, saved, layers)) = undo {
@@ -1035,4 +1038,69 @@ pub(crate) struct PcSwap {
     scene: u32,
     layer: bool,
     had_old: bool,
+}
+
+impl Renderer {
+    /// `SOR_PRESENT_DEBUG=1` (frames `present_debug` picks): where the PC
+    /// picture slots are blank or NaN, for `at`. Per slot: on-screen rows
+    /// NaN/inf, black (rgb 0 and alpha 0) and lit fractions, then the
+    /// rows below. Reads back on the CPU (slow; debug only).
+    pub(crate) fn pc_slot_report(&mut self, at: &str) {
+        if !crate::present_debug(self.frame) {
+            return;
+        }
+        // At most 4 reports of one label per frame (in-betweens repeat).
+        let n = self.pc.dbg_count.entry((self.frame, at.to_string())).or_default();
+        *n += 1;
+        if *n > 4 {
+            return;
+        }
+        if self.pc.dbg_count.len() > 64 {
+            let f = self.frame;
+            self.pc.dbg_count.retain(|k, _| k.0 == f);
+        }
+        let Some(l) = self.pc.layout else { return };
+        let mut parts = Vec::new();
+        for i in 0..3u32 {
+            let Some(t) = self.targets.get(&(PC_KEY + i)) else {
+                parts.push(format!("{i}:none"));
+                continue;
+            };
+            let rows = ((l.size[1] as f32 * t.tex.height() as f32 / t.height.max(1) as f32).round() as u32).min(t.tex.height());
+            let (w, h, fmt) = (t.tex.width(), t.tex.height(), t.tex.format());
+            let raw = self.read_raw(&t.tex);
+            let bpp = if fmt == gpu::TextureFormat::Rgba16Float { 8 } else { 4 };
+            let row = (w * bpp).div_ceil(256) * 256;
+            let mut c = [[0u64; 4]; 2];
+            for y in 0..h {
+                let r = (y >= rows) as usize;
+                let line = &raw[(y * row) as usize..(y * row + w * bpp) as usize];
+                for px in line.chunks_exact(bpp as usize) {
+                    let v: [f32; 4] = if bpp == 8 {
+                        std::array::from_fn(|k| crate::f16_to_f32_pub(u16::from_le_bytes([px[k * 2], px[k * 2 + 1]])))
+                    } else {
+                        std::array::from_fn(|k| px[k] as f32 / 255.0)
+                    };
+                    c[r][3] += 1;
+                    if v.iter().any(|x| !x.is_finite()) {
+                        c[r][0] += 1;
+                    } else if v[0] == 0.0 && v[1] == 0.0 && v[2] == 0.0 && v[3] == 0.0 {
+                        c[r][1] += 1;
+                    } else if v[0] > 0.0 || v[1] > 0.0 || v[2] > 0.0 {
+                        c[r][2] += 1;
+                    }
+                }
+            }
+            let f = |x: u64, n: u64| x as f32 / n.max(1) as f32;
+            parts.push(format!(
+                "{i}:{w}x{h} rows {rows} top nan {:.3} zero {:.3} lit {:.3} | below nan {:.3} zero {:.3} lit {:.3}",
+                f(c[0][0], c[0][3]), f(c[0][1], c[0][3]), f(c[0][2], c[0][3]),
+                f(c[1][0], c[1][3]), f(c[1][1], c[1][3]), f(c[1][2], c[1][3])
+            ));
+        }
+        eprintln!(
+            "pc-slots frame {} at {at} replay {:?} slot {} shown {:?} active {} | {}",
+            self.frame, self.replay.alpha, self.pc.slot, self.pc.shown, self.pc.active, parts.join(" || ")
+        );
+    }
 }
