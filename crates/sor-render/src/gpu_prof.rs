@@ -215,7 +215,7 @@ impl Renderer {
                 Some(sor_native::Item::Movie(_)) => "movie",
                 Some(sor_native::Item::Post(_)) => "post",
                 Some(sor_native::Item::Water(_)) => "water",
-                Some(sor_native::Item::Ui(_)) => "ui",
+                Some(sor_native::Item::Ui(_) | sor_native::Item::Hud(_)) => "ui",
                 Some(sor_native::Item::Fx(_)) => "fx",
                 Some(sor_native::Item::Shadows(_)) => "shadows",
                 Some(sor_native::Item::Frame(_)) => "frame op",

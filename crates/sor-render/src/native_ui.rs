@@ -16,7 +16,7 @@ use std::sync::Arc;
 use sor_gs::draw::{Command, Draw, DrawKind, DrawState, NativeCtx, Vertex};
 use sor_gs::gs::{Context, Env, VertexRegs};
 use sor_gs::regs::*;
-use sor_native::items::{UiList, UiOp};
+use sor_native::items::{HudList, UiList, UiOp};
 
 /// Lists assembled, the draws they made, and textured primitives with no
 /// captured texture (should stay 0).
@@ -51,6 +51,10 @@ struct Asm<'a> {
     out: Vec<Command>,
     /// Textured draws whose texture was not among the replaced packets'.
     missing: u64,
+    /// The HUD element of the ops being assembled (`HudRec::elem`), and
+    /// of each draw in `out` (draws of two elements never merge).
+    elem: u32,
+    elems: Vec<u32>,
 }
 
 /// The draws a list makes from the state at its mark, and how many
@@ -66,11 +70,37 @@ pub(crate) fn assemble(list: &UiList, ctx: &NativeCtx) -> (Vec<Command>, u64) {
         ctx,
         out: Vec::new(),
         missing: 0,
+        elem: 0,
+        elems: Vec::new(),
     };
     for op in &list.ops {
         a.op(op);
     }
     (a.out, a.missing)
+}
+
+/// The draws of the PC HUD (`HudList`): its records as register writes
+/// on the state at its mark, with the HUD element of each draw.
+pub(crate) fn assemble_hud(list: &HudList, ctx: &NativeCtx) -> (Vec<Command>, Vec<u32>, u64) {
+    let mut a = Asm {
+        env: ctx.env,
+        vregs: ctx.vregs,
+        queue: Vec::new(),
+        fan_first: None,
+        whole_lines: ctx.whole_lines,
+        path: ctx.path,
+        ctx,
+        out: Vec::new(),
+        missing: 0,
+        elem: 0,
+        elems: Vec::new(),
+    };
+    let (ops, elems) = list.ops();
+    for (op, e) in ops.iter().zip(elems) {
+        a.elem = e;
+        a.op(op);
+    }
+    (a.out, a.elems, a.missing)
 }
 
 impl Asm<'_> {
@@ -358,12 +388,14 @@ impl Asm<'_> {
                 (None, None) => true,
                 _ => false,
             };
-            if d.state == state && d.kind == kind && same_tex && d.path == self.path {
+            let same_elem = self.elems.last().is_none_or(|&e| e == self.elem);
+            if d.state == state && d.kind == kind && same_tex && d.path == self.path && same_elem {
                 d.vertices.extend_from_slice(&out);
                 return;
             }
         }
         self.out.push(Command::Draw(Draw { state, vertices: out, kind, texture, palette, path: self.path }));
+        self.elems.push(self.elem);
     }
 }
 

@@ -601,6 +601,121 @@ pub struct UiList {
     pub ops: Vec<UiOp>,
 }
 
+/// The gameplay HUD the PC way (display.ini `hud_renderer = pc`): the
+/// records the game's HUD code entered into its 2D list (`classPRIM_OT`
+/// 0x4f0800: life gauge, item box, crowd meter, numbers, icons), read
+/// straight from the list, each tagged with the HUD element (the game
+/// routine) that entered it. No packet is read: the renderer draws the
+/// records itself and places each element for the screen's shape.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HudList {
+    /// Guest address of the `classPRIM_OT`.
+    pub ot: u32,
+    pub recs: Vec<HudRec>,
+}
+
+/// One record of a [`HudList`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HudRec {
+    /// The game routine that entered the record (the caller of
+    /// `classPRIM_OT::entry`, or of `classANM_SPR::spr_gp_disp` for its
+    /// sprites); 0 when not known. See [`hud_elem`].
+    pub elem: u32,
+    pub kind: HudKind,
+}
+
+/// What a [`HudRec`] does.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum HudKind {
+    /// Sets a GS register for the records after it: the game's `REG`
+    /// records (alpha test, filtering, clipping), and the blend factor or
+    /// fog colour a blended or fogged record sets first.
+    Reg { reg: u8, value: u64 },
+    /// A shape: its attributes (GS `PRIM`: type, blending, texturing,
+    /// context), texture (`TEX0`, as `classTEX_HANDLE::get_tex0` gives it),
+    /// colour, and corners in the game's screen units (`XYZF2`: 1/16 px
+    /// plus the screen offset; `UV` in 1/16 texels).
+    Prim { prim: u16, tex0: Option<u64>, rgba: u32, verts: Vec<HudVert> },
+}
+
+/// A corner of a [`HudKind::Prim`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HudVert {
+    pub xyz: u64,
+    pub uv: u32,
+}
+
+/// Where a HUD element sits, by the game routine that draws it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HudPlace {
+    /// Kept at the left edge of the HUD area.
+    Left,
+    /// Kept at the right edge of the HUD area.
+    Right,
+    /// Over something in the 3D world (cursors, talk icons, NPC bars):
+    /// moves with the 3D.
+    World,
+    /// Not known: placed by its position on the screen.
+    Auto,
+}
+
+/// The place of the element drawn by game routine `elem`.
+pub fn hud_elem(elem: u32) -> HudPlace {
+    match elem {
+        // classGAUGE::entry00_life_gauge, classITEM_DISP::item_entry.
+        0x20f400 | 0x205210 => HudPlace::Left,
+        // classCOCKPIT::level_disp_trans (crowd meter, salvos, chains).
+        0x207490 => HudPlace::Right,
+        // classITEM_DISP::entry_arrow_icon, lock-on / throw / select
+        // cursors, NPC life gauge.
+        0x204dc0 | 0x1fdab0 | 0x2013d0 | 0x201be0 | 0x20eed0 => HudPlace::World,
+        _ => HudPlace::Auto,
+    }
+}
+
+impl HudList {
+    /// The GS register writes the records stand for, in order (as the
+    /// game's `draw_tag_make` would send them), and the element of each.
+    /// The GS model takes the state they leave at the item's mark.
+    pub fn ops(&self) -> (Vec<UiOp>, Vec<u32>) {
+        const PRIM: u8 = 0x00;
+        const RGBAQ: u8 = 0x01;
+        const UV: u8 = 0x03;
+        const XYZF2: u8 = 0x04;
+        const TEX0_1: u8 = 0x06;
+        let mut ops = Vec::new();
+        let mut elems = Vec::new();
+        let mut put = |reg: u8, lo: u64, e: u32| {
+            ops.push(UiOp { packed: false, reg, lo, hi: 0 });
+            elems.push(e);
+        };
+        for r in &self.recs {
+            match &r.kind {
+                HudKind::Reg { reg, value } => put(*reg, *value, r.elem),
+                HudKind::Prim { prim, tex0, rgba, verts } => {
+                    put(PRIM, *prim as u64, r.elem);
+                    if let Some(t) = tex0 {
+                        put(TEX0_1 + ((*prim >> 9) & 1) as u8, *t, r.elem);
+                    }
+                    put(RGBAQ, (0x3f80_0000u64 << 32) | *rgba as u64, r.elem);
+                    for v in verts {
+                        if tex0.is_some() {
+                            put(UV, v.uv as u64, r.elem);
+                        }
+                        put(XYZF2, v.xyz, r.elem);
+                    }
+                }
+            }
+        }
+        (ops, elems)
+    }
+
+    /// As a register list (`UiList`).
+    pub fn ui(&self) -> UiList {
+        UiList { ot: self.ot, ops: self.ops().0 }
+    }
+}
+
 /// A whole-frame operation the game does with one GS sprite each frame:
 /// the clear of the frame and depth buffer before the scene, and the copy
 /// of the finished picture into the display buffer (`classSYSTEM::
@@ -777,13 +892,15 @@ pub enum Item {
     Shadows(PlanarShadows),
     /// Frame clear / display copy (`FrameOp`).
     Frame(FrameOp),
+    /// The gameplay HUD the PC way (`HudList`).
+    Hud(HudList),
 }
 
 impl Item {
     pub fn layer(&self) -> Layer {
         match self {
             Item::Sprites(d) => d.layer,
-            Item::Movie(_) | Item::Ui(_) | Item::Frame(_) => Layer::Ui,
+            Item::Movie(_) | Item::Ui(_) | Item::Hud(_) | Item::Frame(_) => Layer::Ui,
             Item::Model(_) | Item::Models(_) | Item::Stage(_) | Item::Post(_) | Item::Fx(_) | Item::Shadows(_) | Item::Water(_) => Layer::Scene,
         }
     }
@@ -806,7 +923,7 @@ impl Item {
             Item::Shadows(d) => d.target,
             Item::Water(d) => d.target,
             // The list sets its own target (from the state at its mark).
-            Item::Ui(_) | Item::Frame(_) => TargetKey { fbp: 0, fbw: 8, psm: 0, zbuf: None },
+            Item::Ui(_) | Item::Hud(_) | Item::Frame(_) => TargetKey { fbp: 0, fbw: 8, psm: 0, zbuf: None },
         }
     }
 }

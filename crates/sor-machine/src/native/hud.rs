@@ -19,7 +19,7 @@
 
 use std::ops::Range;
 
-use sor_native::items::{UiList, UiOp};
+use sor_native::items::{HudKind, HudList, HudRec, HudVert, UiList, UiOp};
 use sor_native::Item;
 use sor_sim::guest::Guest;
 
@@ -52,6 +52,22 @@ pub fn entry(g: &mut dyn Guest, int: &[u64], _seen: &Seen) -> Option<Built> {
             eprintln!("hud-why ot {this:x}: buffer {start:x}..{end:x} rejected");
         }
         return None;
+    }
+    if this == pc::GAME_HUD && pc::on() {
+        let recs = pc::records(g, this);
+        pc::forget();
+        match recs {
+            Ok(recs) => {
+                if why {
+                    let mut by: std::collections::BTreeMap<u32, usize> = Default::default();
+                    recs.iter().for_each(|r| *by.entry(r.elem).or_default() += 1);
+                    eprintln!("hud-why ot {this:x}: PC HUD {} records by element {by:x?}", recs.len());
+                }
+                return Some(Built { item: Item::Hud(HudList { ot: this, recs }), claims: vec![start..end], meshes: Vec::new() });
+            }
+            Err(kind) if why => eprintln!("hud-why ot {this:x}: PC HUD left to the packet path (record kind {kind})"),
+            Err(_) => {}
+        }
     }
     let Some((data, spans)) = chain_data(g, start, end) else {
         if why {
@@ -89,6 +105,179 @@ pub fn entry(g: &mut dyn Guest, int: &[u64], _seen: &Seen) -> Option<Built> {
         eprintln!("hud-why ot {this:x}: claims {:x?} ops {}", claims, ops.len());
     }
     Some(Built { item: Item::Ui(UiList { ot: this, ops }), claims, meshes: Vec::new() })
+}
+
+/// The gameplay HUD the PC way (display.ini `hud_renderer = pc`): the
+/// records of the HUD's list read straight from it, each tagged with the
+/// game routine that entered it.
+pub mod pc {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
+
+    use super::*;
+    use crate::hooks::{Call, CallHook, HookCx};
+
+    /// The gameplay HUD's list (life gauge, item box, crowd meter,
+    /// numbers, icons). Menus, text and effects keep their register lists.
+    pub const GAME_HUD: u32 = 0x4f0800;
+    /// `classPRIM_OT::entry(this, prim, depth)` and `entry(this, prim)`.
+    const ENTRY_DEPTH: u32 = 0x1378e0;
+    const ENTRY: u32 = 0x137910;
+    /// `classANM_SPR::spr_gp_disp`: the sprite drawer HUD code calls.
+    const SPR: u32 = 0x334c00;
+    /// The fog colour a fogged record sets first.
+    const FOG_COLOUR: u32 = 0x4e4810;
+    const MAX_RECS: usize = 1 << 16;
+
+    static ON: AtomicBool = AtomicBool::new(false);
+
+    /// Record address -> game routine that entered it.
+    fn owners() -> &'static Mutex<HashMap<u32, u32>> {
+        static M: std::sync::OnceLock<Mutex<HashMap<u32, u32>>> = std::sync::OnceLock::new();
+        M.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    /// Turns the PC HUD on or off (the owner hook must be installed:
+    /// [`install`]). `SOR_PC_HUD=0/1` overrides.
+    pub fn set(on: bool) {
+        ON.store(on, Ordering::Relaxed);
+    }
+
+    pub fn on() -> bool {
+        static ENV: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+        let env = *ENV.get_or_init(|| std::env::var("SOR_PC_HUD").ok().map(|v| v.trim() != "0"));
+        env.unwrap_or_else(|| ON.load(Ordering::Relaxed))
+    }
+
+    /// Records drawn: their owners are not needed again.
+    pub fn forget() {
+        owners().lock().unwrap().clear();
+    }
+
+    struct Owners {
+        spr_caller: Option<u32>,
+    }
+
+    impl CallHook for Owners {
+        fn name(&self) -> &str {
+            "pc hud owners"
+        }
+        fn addrs(&self) -> Vec<u32> {
+            vec![ENTRY_DEPTH, ENTRY, SPR]
+        }
+        fn before(&mut self, _cx: &mut HookCx<'_>, call: &mut Call) {
+            if !on() {
+                return;
+            }
+            match call.addr {
+                SPR => self.spr_caller = Some(call.caller),
+                _ => {
+                    let rec = call.int.get(1).copied().unwrap_or(0) as u32;
+                    let who = self.spr_caller.unwrap_or(call.caller);
+                    owners().lock().unwrap().insert(rec, who);
+                }
+            }
+        }
+        fn after(&mut self, _cx: &mut HookCx<'_>, call: &mut Call) {
+            if call.addr == SPR {
+                self.spr_caller = None;
+            }
+        }
+    }
+
+    /// Adds the hook that notes which game routine entered each record.
+    pub fn install(m: &mut crate::Machine) {
+        m.hooks.get_or_insert_with(|| Box::new(crate::hooks::Hooks::new())).add(Box::new(Owners { spr_caller: None }));
+    }
+
+    /// The records of list `ot` (after `draw`, which leaves them in
+    /// place), as `draw_tag_make` (0x133960) reads them. `Err(kind)` for a
+    /// record kind not read here (the list then keeps the packet path).
+    pub fn records(g: &mut dyn Guest, ot: u32) -> Result<Vec<HudRec>, u32> {
+        let owners = owners().lock().unwrap().clone();
+        let mut out = Vec::new();
+        let mut p = g.read_u32(ot + 8);
+        let mut n = 0;
+        while p != 0 {
+            n += 1;
+            if n > MAX_RECS {
+                return Err(u32::MAX);
+            }
+            let tag = g.read_u32(p);
+            if tag & 0x8000_0000 == 0 {
+                p = tag;
+                continue;
+            }
+            let attr = g.read_u32(p + 4);
+            let elem = owners.get(&p).copied().unwrap_or(0);
+            let mut push = |kind: HudKind| out.push(HudRec { elem, kind });
+            let ctx = ((attr >> 9) & 1) as u8;
+            if attr & 0x40 != 0 {
+                // ALPHA_1/2: the record's fixed alpha and blend.
+                let value = (g.read_u8(p + 0xf) as u64) << 32 | ((attr >> 11) & 0xff) as u64;
+                push(HudKind::Reg { reg: 0x42 + ctx, value });
+            }
+            if attr & 0x20 != 0 {
+                push(HudKind::Reg { reg: 0x3d, value: g.read_u32(FOG_COLOUR) as u64 });
+            }
+            let prim = (attr & 0x7ff) as u16;
+            let xyz = |g: &mut dyn Guest, o: u32| HudVert { xyz: g.read_u64(p + o), uv: 0 };
+            let tex = |g: &mut dyn Guest| {
+                let (t, pix, clut) = (g.read_u32(p + 0x10), g.read_u16(p + 0x14) as u32, g.read_u16(p + 0x16) as u32);
+                sor_sim::gen::c_vram::get_tex0_12ea90(g, t, pix, clut)
+            };
+            // A corner `wh` (W + H << 15, as the game adds it) past `v`.
+            let past = |v: HudVert, w: u16, h: u16| {
+                let lo = (v.xyz as u32).wrapping_add((w as i32).wrapping_add((h as i32) << 15) as u32);
+                HudVert { xyz: (v.xyz & !0xffff_ffff) | lo as u64, uv: 0 }
+            };
+            let rgba = g.read_u32(p + 8);
+            let kind = attr >> 26;
+            match kind {
+                1 => push(HudKind::Reg { reg: (attr & 0xff) as u8, value: g.read_u64(p + 8) }),
+                // TILE / TILE_WH.
+                5 | 11 => {
+                    let verts = vec![xyz(g, 0x10), xyz(g, 0x18)];
+                    push(HudKind::Prim { prim, tex0: None, rgba, verts });
+                }
+                6 => {
+                    let v0 = xyz(g, 0x10);
+                    let v1 = past(v0, g.read_u16(p + 0x18), g.read_u16(p + 0x1a));
+                    push(HudKind::Prim { prim, tex0: None, rgba, verts: vec![v0, v1] });
+                }
+                // SPRT_UV.
+                8 => {
+                    let tex0 = tex(g);
+                    let mut v0 = xyz(g, 0x20);
+                    v0.uv = g.read_u32(p + 0x18);
+                    let mut v1 = past(v0, g.read_u16(p + 0x28), g.read_u16(p + 0x2a));
+                    v1.uv = g.read_u32(p + 0x1c);
+                    push(HudKind::Prim { prim, tex0: Some(tex0), rgba, verts: vec![v0, v1] });
+                }
+                // POLY_F3 / POLY_F4.
+                12 | 13 => {
+                    let n = if kind == 12 { 3 } else { 4 };
+                    let verts = (0..n).map(|i| xyz(g, 0x10 + 8 * i)).collect();
+                    push(HudKind::Prim { prim, tex0: None, rgba, verts });
+                }
+                // POLY_FT3_UV / POLY_FT4_UV.
+                16 | 17 => {
+                    let tex0 = tex(g);
+                    let at = [(0x18, 0x20), (0x1c, 0x28), (0x30, 0x38), (0x34, 0x40)];
+                    let n = if kind == 16 { 3 } else { 4 };
+                    let verts = at[..n]
+                        .iter()
+                        .map(|&(u, x)| HudVert { xyz: g.read_u64(p + x), uv: g.read_u32(p + u) })
+                        .collect();
+                    push(HudKind::Prim { prim, tex0: Some(tex0), rgba, verts });
+                }
+                k => return Err(k),
+            }
+            p = tag & 0x7fff_ffff;
+        }
+        Ok(out)
+    }
 }
 
 /// The GIF data of the DMA chain the builder wrote at `start`, in order,

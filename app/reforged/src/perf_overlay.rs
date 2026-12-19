@@ -149,6 +149,7 @@ impl NativeTriangles {
                 // About two triangles per kicked vertex pair (the lists are
                 // mostly sprites).
                 Item::Ui(u) => u.ops.iter().filter(|o| matches!(o.reg, 4 | 5)).count() as u64,
+                Item::Hud(h) => h.recs.len() as u64,
             })
             .sum()
     }

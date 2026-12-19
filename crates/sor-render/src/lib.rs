@@ -1713,7 +1713,7 @@ impl Renderer {
                             Some(sor_native::Item::Movie(_)) => "movie",
                             Some(sor_native::Item::Post(_)) => "post",
                             Some(sor_native::Item::Water(_)) => "water",
-                            Some(sor_native::Item::Ui(_)) => "ui",
+                            Some(sor_native::Item::Ui(_) | sor_native::Item::Hud(_)) => "ui",
                             Some(sor_native::Item::Fx(_)) => "fx",
                             Some(sor_native::Item::Shadows(_)) => "shadows",
                             Some(sor_native::Item::Frame(_)) => "frame",
@@ -4278,7 +4278,7 @@ impl Renderer {
                 FrameOpKind::Copy { fbp, .. } => NativeMark::Copy(fbp),
                 FrameOpKind::Clear { .. } => NativeMark::Boundary,
             }),
-            sor_native::Item::Frame(_) | sor_native::Item::Ui(_) => None,
+            sor_native::Item::Frame(_) | sor_native::Item::Ui(_) | sor_native::Item::Hud(_) => None,
             sor_native::Item::Post(_) | sor_native::Item::Movie(_) => Some(NativeMark::Boundary),
             _ => Some(NativeMark::Scene),
         }
@@ -4287,11 +4287,12 @@ impl Renderer {
     fn expand_native_ui(&mut self, cmds: &[Command]) -> Option<Vec<Command>> {
         let _prof = prof::time(prof::Part::NativeUi);
         self.efx.idx.clear();
+        self.wide.hud_elems.clear();
         let is_ui = |r: &Self, frame: u64, anchor: u32| {
             r.native
                 .get(&frame)
                 .and_then(|f| f.entries.get(anchor as usize))
-                .is_some_and(|e| matches!(e.item, sor_native::Item::Ui(_)))
+                .is_some_and(|e| matches!(e.item, sor_native::Item::Ui(_) | sor_native::Item::Hud(_)))
         };
         if self.native.is_empty()
             || !cmds.iter().any(|c| matches!(c, Command::Native { frame, anchor, .. } if is_ui(self, *frame, *anchor)))
@@ -4302,14 +4303,26 @@ impl Renderer {
         for c in cmds {
             out.push(c.clone());
             let Command::Native { frame, anchor, ctx } = c else { continue };
-            let Some(sor_native::Item::Ui(list)) =
-                self.native.get(frame).and_then(|f| f.entries.get(*anchor as usize)).map(|e| &e.item)
-            else {
-                continue;
-            };
+            let item = self.native.get(frame).and_then(|f| f.entries.get(*anchor as usize)).map(|e| &e.item);
             if std::env::var_os("SOR_NATIVE_HIDE").is_some() {
                 continue;
             }
+            // The PC HUD: drawn from the game's records, each draw tagged
+            // with its HUD element for the wide placement (`wide`).
+            if let Some(sor_native::Item::Hud(list)) = item {
+                let (draws, elems, missing) = native_ui::assemble_hud(list, ctx);
+                for (i, e) in elems.into_iter().enumerate() {
+                    self.wide.hud_elems.insert(out.len() + i, e);
+                }
+                self.ui_native.lists += 1;
+                self.ui_native.draws += draws.len() as u64;
+                self.ui_native.missing += missing;
+                out.extend(draws);
+                continue;
+            }
+            let Some(sor_native::Item::Ui(list)) = item else {
+                continue;
+            };
             let (draws, missing) = native_ui::assemble(list, ctx);
             if list.ot == native_scene::efx::EFFECT_OT && self.efx.on() {
                 self.efx.idx.extend(out.len()..out.len() + draws.len());
@@ -4406,7 +4419,7 @@ impl Renderer {
             sor_native::Item::Post(p) => self.draw_post(enc, b, &p, ctx, mem, frame),
             sor_native::Item::Frame(f) => self.draw_frame_op(enc, b, &f, ctx, mem),
             // Already in the command list as draws (`expand_native_ui`).
-            sor_native::Item::Ui(_) => {}
+            sor_native::Item::Ui(_) | sor_native::Item::Hud(_) => {}
             // Later phases draw these.
             _ => {}
         }

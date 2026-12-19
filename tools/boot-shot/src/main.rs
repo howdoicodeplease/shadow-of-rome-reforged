@@ -212,6 +212,9 @@ fn main() {
     }
     if let Some(m) = boot.machine() {
         sor_machine::fxforce::install_from_env(m);
+        sor_machine::hud_census::install_from_env(m);
+        // SOR_PC_HUD=1: the gameplay HUD drawn the PC way.
+        sor_machine::native::hud::pc::install(m);
     }
     // SOR_PC_MOVIES=1: movies the PC way (decoder planes to the GPU, no
     // macroblocks in game memory); SOR_MOVIE_GAME=DIR (an installed `game`

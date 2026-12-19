@@ -320,6 +320,11 @@ pub struct Display {
     /// The HUD, menus and text drawn by their own renderer (true, the
     /// default) or through the PS2 graphics path (`hud_renderer`).
     pub hud_native: bool,
+    /// With `hud_native`: the gameplay HUD drawn the PC way, from the
+    /// game's own HUD records, each element placed for the screen's shape
+    /// (`hud_renderer = pc`, the default), or from its register list
+    /// (`native`).
+    pub hud_pc: bool,
     /// Textures read from the PC texture store, the game's uploads kept as
     /// PC images (true, the default), or decoded from the emulated PS2
     /// graphics memory like before (`texture_source`). Pictures are the
@@ -788,6 +793,7 @@ impl Display {
             title_modern: true,
             crisp_text: true,
             hud_native: true,
+            hud_pc: true,
             tex_store: true,
             tex_table: true,
             perf: crate::perf_overlay::Level::Off,
@@ -933,7 +939,11 @@ impl Display {
                 "dust_layers" => {}
                 "haze" if matches!(v.trim(), "true" | "false") => {}
                 "text" => self.crisp_text = !v.eq_ignore_ascii_case("original"),
-                "hud_renderer" => self.hud_native = !v.trim().eq_ignore_ascii_case("original"),
+                "hud_renderer" => {
+                    let v = v.trim();
+                    self.hud_native = !v.eq_ignore_ascii_case("original");
+                    self.hud_pc = !v.eq_ignore_ascii_case("original") && !v.eq_ignore_ascii_case("native");
+                }
                 "texture_source" => {
                     let v = v.trim();
                     self.tex_store = !v.eq_ignore_ascii_case("ps2");
@@ -1474,7 +1484,9 @@ impl Display {
              title = {}\n\
              # text: crisp (sharp at any resolution) or original (the PS2's bitmap font); F8 switches in game\n\
              text = {}\n\
-             # HUD, menus and text: native (their own renderer) or original (drawn like the PS2 did)\n\
+             # HUD, menus and text: pc (own renderer; the gameplay HUD drawn from the game's HUD\n\
+             # records, each part kept at its edge), native (own renderer, HUD from its PS2\n\
+             # register list) or original (drawn like the PS2 did)\n\
              hud_renderer = {}\n\
              # where textures are read from: area (loaded once from the game's texture files\n\
              # as each area loads), pc (the uploads the game repeats every frame, kept as PC\n\
@@ -1700,7 +1712,7 @@ impl Display {
             if self.wide_pictures { "16:9" } else { "original" },
             if self.title_modern { "modern" } else { "original" },
             if self.crisp_text { "crisp" } else { "original" },
-            if self.hud_native { "native" } else { "original" },
+            if !self.hud_native { "original" } else if self.hud_pc { "pc" } else { "native" },
             if !self.tex_store { "ps2" } else if self.tex_table { "area" } else { "pc" },
             self.perf.name(),
             if self.frame_graph { "on" } else { "off" },
@@ -2091,6 +2103,7 @@ ambient_occlusion = ray-traced
             title_modern: true,
             crisp_text: true,
             hud_native: true,
+            hud_pc: true,
             tex_store: true,
             tex_table: true,
             perf: crate::perf_overlay::Level::Off,

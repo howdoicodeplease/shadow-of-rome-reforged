@@ -434,6 +434,7 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         sor_machine::blood_limit::install(m, blood.clone());
         sor_machine::fades::install(m, fades.clone());
         sor_machine::screen_fx::install(m, screen_fx.clone());
+        sor_machine::native::hud::pc::install(m);
         mods.install(m);
     }
     let modern = modern_game::State::new(boot.machine(), &display);
@@ -733,6 +734,7 @@ impl Game {
         renderer.set_upscale_quality(self.display.upscaling);
         renderer.set_sharpening(self.display.sharpening as f32 / 100.0);
         renderer.set_hud_native(hud_native);
+        sor_machine::native::hud::pc::set(hud_native && self.display.hud_pc);
         renderer.set_hd_movies(self.display.hd_movies && !self.display.movies_ps2, Some(crate::launcher::data_dir().join("movies-hd")));
         renderer.set_pc_frame(self.display.pc_frame);
         renderer.set_ray_tracing_style(self.display.rt_full);
@@ -2349,6 +2351,7 @@ impl Game {
             }
             if let Some(gpu) = self.gpu.as_mut() {
                 let on = self.display.hud_native;
+                sor_machine::native::hud::pc::set(on && self.display.hud_pc);
                 let pc = self.display.pc_frame;
                 let hd = self.display.hd_movies && !movies_ps2;
                 let dir = crate::launcher::data_dir().join("movies-hd");

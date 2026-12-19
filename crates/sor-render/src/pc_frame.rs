@@ -397,7 +397,7 @@ impl Renderer {
                             }
                             items.push((c.clone(), false));
                         }
-                        Item::Post(_) | Item::Ui(_) => {}
+                        Item::Post(_) | Item::Ui(_) | Item::Hud(_) => {}
                         Item::Water(_) => return Err("water"),
                         Item::Movie(_) | Item::Sprites(_) => return Err("2d item"),
                         it if is_3d(it) => {

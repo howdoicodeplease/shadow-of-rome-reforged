@@ -824,7 +824,7 @@ impl Backend {
                 }
                 Item::Post(_) => skip(&mut self.stats, "post effect (not native yet)"),
                 Item::Frame(_) => skip(&mut self.stats, "frame clear/copy (drawn by the renderer)"),
-                Item::Ui(_) => skip(&mut self.stats, "2D list (drawn by the renderer's 2D path)"),
+                Item::Ui(_) | Item::Hud(_) => skip(&mut self.stats, "2D list (drawn by the renderer's 2D path)"),
                 // Drawn by `encode_fx`, in a pass of its own.
                 Item::Fx(_) => skip(&mut self.stats, "fx item through encode"),
                 Item::Shadows(_) => skip(&mut self.stats, "planar shadows (drawn by encode_shadows)"),

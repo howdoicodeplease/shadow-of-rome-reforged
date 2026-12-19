@@ -41,6 +41,7 @@ pub mod coop_title;
 pub mod coop_modes;
 pub mod parry;
 pub mod title_screen;
+pub mod hud_census;
 pub mod disc;
 pub mod footsteps;
 pub mod haptics;

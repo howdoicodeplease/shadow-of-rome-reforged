@@ -100,6 +100,8 @@ pub fn textures(item: &Item) -> Option<Vec<u64>> {
                 return None;
             }
         }
+        // The PC HUD: TEX0s only, from its records (`HudList::ops`).
+        Item::Hud(_) if ui_own() => {}
         Item::Frame(f) if own_state(item) && !f.regs.is_empty() => {}
         // Water: its texture is the one the draw packet's own A+D writes
         // leave in the context at the mark (`Declared::env_tex`).
@@ -115,9 +117,15 @@ pub fn textures(item: &Item) -> Option<Vec<u64>> {
 
 /// Declares an item (see [`textures`]).
 pub fn put(frame: u64, anchor: u32, item: &Item, tex0s: Vec<u64>) {
+    let hud_ops = match item {
+        Item::Hud(h) => Some(h.ops().0),
+        _ => None,
+    };
     let regs = match item {
-        Item::Ui(u) => u
-            .ops
+        Item::Ui(_) | Item::Hud(_) => match item {
+            Item::Ui(u) => &u.ops,
+            _ => hud_ops.as_ref().unwrap(),
+        }
             .iter()
             .filter(|o| {
                 let r = if o.packed && o.reg == 0xe { (o.hi & 0xff) as u8 } else { o.reg };
@@ -132,7 +140,7 @@ pub fn put(frame: u64, anchor: u32, item: &Item, tex0s: Vec<u64>) {
         Item::Frame(f) => Some(f.regs_before as usize),
         _ => None,
     };
-    let d = Declared { tex0s, own_state: own_state(item), own_sampler: own_sampler(item), env_tex: matches!(item, Item::Ui(_) | Item::Water(_)), regs, regs_before };
+    let d = Declared { tex0s, own_state: own_state(item), own_sampler: own_sampler(item), env_tex: matches!(item, Item::Ui(_) | Item::Hud(_) | Item::Water(_)), regs, regs_before };
     map().lock().unwrap().insert((frame, anchor), Arc::new(d));
 }
 
@@ -159,7 +167,7 @@ pub fn own_state(item: &Item) -> bool {
         Item::Fx(_) => *FX.get_or_init(|| std::env::var("SOR_PS2_FX_OWN").map_or(true, |v| v != "0")),
         // 2D lists: the renderer assembles them from the register state at
         // the mark and their own writes (`sor-render` native_ui).
-        Item::Ui(_) => ui_own(),
+        Item::Ui(_) | Item::Hud(_) => ui_own(),
         // Frame clear and display copy: target from the context after
         // their own register writes (`FrameOp::regs`).
         Item::Frame(_) => {

@@ -27,6 +27,7 @@
 use std::collections::{HashMap, HashSet};
 
 use sor_gs::draw::{Draw, DrawKind};
+use sor_native::items::HudPlace;
 use sor_gs::Command;
 
 /// Frames in a row without any 3D before the picture is shown at 4:3: a
@@ -116,6 +117,10 @@ pub struct WideState {
     /// version (`Renderer::scan_wide_art`): left full width, and the frame
     /// is not flat.
     pub art_draws: HashSet<usize>,
+    /// Command index -> HUD element (`sor_native::items::HudRec::elem`)
+    /// of the PC HUD's draws: pieces of two elements never group, and an
+    /// element whose place is known (`hud_elem`) goes there.
+    pub hud_elems: HashMap<usize, u32>,
 }
 
 /// The shape changes for one frame: per command index, one map per
@@ -202,6 +207,27 @@ impl Layout {
     fn centre(&self) -> Map {
         let c = self.width / 2.0;
         Map::x(c, c, self.k)
+    }
+
+    /// Kept at the left edge of the HUD area.
+    fn left(&self) -> Map {
+        let c = self.width / 2.0;
+        Map::x(0.0, c - c * self.hud, self.k)
+    }
+
+    /// Kept at the right edge of the HUD area.
+    fn right(&self) -> Map {
+        let c = self.width / 2.0;
+        Map::x(self.width, c + c * self.hud, self.k)
+    }
+
+    /// A HUD piece centred on `mid` over something in the 3D: its middle
+    /// goes where the 3D puts that point, its shape squeezed like other 2D.
+    fn over_world(&self, mid: f32) -> Map {
+        let c = self.width / 2.0;
+        let f = self.fov.max(0.1);
+        let to = c + (mid - c) * self.k / f;
+        Map { from: mid, to, k: self.k, cy: self.cy, ky: 1.0, world: false }
     }
 
     /// EE-projected 3D: squeezed like VU1's, field of view included.
@@ -695,6 +721,19 @@ impl WideState {
                 if off(r) != off(s) {
                     continue;
                 }
+                // The PC HUD knows its elements: two never join, and
+                // nothing else joins them.
+                let (ex, ey) = (self.hud_elems.get(&dx), self.hud_elems.get(&dy));
+                if ex != ey {
+                    continue;
+                }
+                if ex.is_some() && dx != dy {
+                    // Same element: one piece of it, wherever its parts are.
+                    if r[0] - 4.0 * PAD <= s[2] && s[0] - 4.0 * PAD <= r[2] && r[1] - 4.0 * PAD <= s[3] && s[1] - 4.0 * PAD <= r[3] {
+                        dsu.join(x, y);
+                    }
+                    continue;
+                }
                 // One draw's pieces on the same band are one element: a text
                 // box's left and right corners come in one draw, its middle
                 // pieces in later ones.
@@ -748,10 +787,16 @@ impl WideState {
         for x in 0..n {
             let g0 = dsu.find(x);
             let s = span[&g0];
-            let m = match lay.group(s[0], s[1]) {
+            let place = self.hud_elems.get(&pieces[x].0).map(|&e| sor_native::items::hud_elem(e));
+            let m = match (lay.group(s[0], s[1]), place) {
                 _ if wipes.contains(&pieces[x].0) => ident,
-                Some(_) if centred => lay.centre(),
-                g => g.unwrap_or(ident),
+                (Some(_), _) if centred => lay.centre(),
+                (_, Some(HudPlace::Left)) if lay.fix_2d => lay.left(),
+                (_, Some(HudPlace::Right)) if lay.fix_2d => lay.right(),
+                // Over the 3D: its middle moves with the 3D, its shape
+                // stays true.
+                (_, Some(HudPlace::World)) if lay.fix_2d => lay.over_world((s[0] + s[1]) * 0.5),
+                (g, _) => g.unwrap_or(ident),
             };
             let (i, p) = (pieces[x].0, pieces[x].1);
             let Command::Draw(d) = &cmds[i] else {
@@ -1033,5 +1078,33 @@ mod tests {
         let l = Layout::new(512, 21.0 / 9.0, 4.0 / 3.0);
         let m = l.group(0.0, 100.0).unwrap();
         assert!((m.apply(0.0) - (256.0 - 256.0 * l.k)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn pc_hud_elements_go_where_the_game_means() {
+        // 32:9. A talk icon over a character near the left of the screen
+        // (classITEM_DISP::entry_arrow_icon, 0x204dc0) and the life gauge
+        // touching it (0x20f400).
+        let l = Layout::new(512, 32.0 / 9.0, f32::INFINITY);
+        let cmds = vec![
+            quad(100.0, 100.0, 300.0, 300.0, 1),
+            quad(40.0, 60.0, 70.0, 80.0, 3),
+            quad(10.0, 20.0, 200.0, 62.0, 3),
+            Command::VSync { field: 0 },
+        ];
+        // Guessed from the picture: both are one group at the left edge.
+        let mut w = WideState::default();
+        let plan = w.plan(&cmds, l, &|_| false);
+        assert_eq!(plan[&1][0].apply(55.0), plan[&2][0].apply(55.0), "joined as one piece");
+        // The PC HUD: the icon stays over the character (where the 3D puts
+        // x 55), the gauge goes to the left edge.
+        let mut w = WideState::default();
+        w.hud_elems.insert(1, 0x204dc0);
+        w.hud_elems.insert(2, 0x20f400);
+        let plan = w.plan(&cmds, l, &|_| false);
+        let at = 256.0 + (55.0 - 256.0) * l.k;
+        assert!((plan[&1][0].apply(55.0) - at).abs() < 1e-3, "icon follows the 3D");
+        assert!((plan[&1][0].apply(70.0) - plan[&1][0].apply(40.0) - 30.0 * l.k).abs() < 1e-3, "icon keeps its shape");
+        assert!(plan[&2][0].apply(10.0).abs() < 10.0 * l.k + 1e-3, "gauge at the left edge");
     }
 }

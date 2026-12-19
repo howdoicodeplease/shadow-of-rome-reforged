@@ -24,7 +24,7 @@ pub mod cloth;
 pub mod crowd;
 pub(crate) mod frame;
 mod fx;
-mod hud;
+pub mod hud;
 mod model;
 pub mod post;
 mod post_color;
@@ -351,6 +351,7 @@ impl Capture {
                         1
                     }
                     Item::Ui(u) => u.ops.len(),
+                    Item::Hud(h) => h.recs.len(),
                     Item::Shadows(s) => s.casters.len(),
                     _ => 1,
                 };
