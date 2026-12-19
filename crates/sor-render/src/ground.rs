@@ -219,6 +219,8 @@ pub fn wetness_at(world: [f32; 3], wet: u8) -> f32 {
 /// This frame's 3D view, shared by the ground and volume passes.
 pub(crate) struct View {
     pub key: u32,
+    /// The frame's depth buffer.
+    pub zkey: u32,
     /// 3D area (texels) and the whole target.
     pub w: u32,
     pub h: u32,
@@ -266,7 +268,7 @@ pub(crate) fn sun_of(l: &ModelLights) -> Option<([f32; 3], [f32; 3])> {
 impl View {
     pub(crate) fn new(
         key: u32,
-        _zkey: u32,
+        zkey: u32,
         target: (u32, u32, u32, u32),
         dpsm: u8,
         camera: &Camera,
@@ -304,7 +306,7 @@ impl View {
                 }
             }
         }
-        Some(View { key, w, h, tw, th, wfp, pfw, eye, up, sun: lights.and_then(sun_of) })
+        Some(View { key, zkey, w, h, tw, th, wfp, pfw, eye, up, sun: lights.and_then(sun_of) })
     }
 }
 
@@ -837,6 +839,8 @@ pub(crate) struct Scratch {
     pub depth: gpu::Texture,
     /// 3x1: sky colour/share, open-space share, outdoor memory.
     pub sky: gpu::Texture,
+    /// 32x32 view samples fs_sky sums (see `fs_sky_samples`).
+    samples: gpu::Texture,
     /// Last frame's `sky` (the outdoor memory reads it).
     sky_prev: gpu::Texture,
     /// Frames drawn with these images (0: `sky_prev` holds nothing yet).
@@ -978,6 +982,7 @@ impl Renderer {
                 depth: photo::image(&device, "ground depth", w, h, photo::DEPTH_COPY),
                 sky: photo::image(&device, "ground sky", 3, 1, photo::FORMAT),
                 sky_prev: photo::image(&device, "ground sky", 3, 1, photo::FORMAT),
+                samples: photo::image(&device, "ground sky samples", 32, 32, photo::FORMAT),
                 sky_frames: 0,
                 buf: device.create_buffer(&gpu::BufferDescriptor {
                     label: Some("ground depth"),
@@ -992,6 +997,10 @@ impl Renderer {
         let s = self.ground.scratch.as_ref().expect("made above");
         let ext = gpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
         enc.copy_texture_to_texture(t.tex.as_image_copy(), s.colour.as_image_copy(), ext);
+        if self.wfx_depth_direct() {
+            // The passes read the depth buffer itself.
+            return Some(v);
+        }
         let row = (w * 4).div_ceil(256) * 256;
         let layout = gpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(h) };
         enc.copy_texture_to_buffer(
@@ -1082,6 +1091,23 @@ impl Renderer {
         }
         self.fb_copy = None;
         self.work[0] += 1;
+    }
+
+    /// The world effects read the frame's depth buffer itself (Vulkan),
+    /// not a copy made first (Direct3D 12, or SOR_WFX_DEPTH_COPY=1).
+    pub(crate) fn wfx_depth_direct(&self) -> bool {
+        matches!(self.scene.rhi, Some(crate::native_scene::Rhi::Vk(_))) && !std::env::var("SOR_WFX_DEPTH_COPY").is_ok_and(|x| x == "1")
+    }
+
+    /// The depth view and shader the world effects use (see
+    /// [`Self::wfx_depth_direct`]).
+    pub(crate) fn wfx_depth(&self, v: &View, copy: &gpu::Texture, copy_shader: FsShader, direct_shader: FsShader) -> Option<(gpu::TextureView, FsShader)> {
+        if self.wfx_depth_direct() {
+            let d = self.depths.get(&v.zkey)?;
+            Some((d.view.clone(), direct_shader))
+        } else {
+            Some((photo::view(copy), copy_shader))
+        }
     }
 
     /// How outdoors the view has been lately (the ground pass's outdoor
@@ -1286,8 +1312,10 @@ impl Renderer {
 
         let device = self.device.clone();
         let Some(s) = self.ground.scratch.as_ref() else { return false };
-        let (cv, dv, skv) = (photo::view(&s.colour), photo::view(&s.depth), photo::view(&s.sky));
+        let (cv, skv) = (photo::view(&s.colour), photo::view(&s.sky));
         let prev = photo::view(&s.sky_prev);
+        let smv = photo::view(&s.samples);
+        let Some((dv, sh)) = self.wfx_depth(v, &s.depth, FsShader::Ground, FsShader::GroundZ) else { return false };
         let Some(t) = self.targets.get(&v.key) else { return false };
         let target_view = t.view.clone();
         let Some(mut f) = crate::native_gs::fs_hook(&mut self.scene, &self.device, &self.queue) else {
@@ -1301,11 +1329,12 @@ impl Renderer {
         let l = &mut self.ground.layouts;
         let ub = bytemuck::bytes_of(&u);
         let ok = if sky_only {
-            photo::pass(&device, l, enc, &mut *hook, FsShader::Ground, "fs_sky", (&skv, [3, 1], None), ub, &[(1, &cv), (3, &dv), (4, &prev)], true)
+            photo::pass(&device, l, enc, &mut *hook, sh, "fs_sky_samples", (&smv, [32, 32], None), ub, &[(1, &cv), (3, &dv)], true)
+                && photo::pass(&device, l, enc, &mut *hook, sh, "fs_sky", (&skv, [3, 1], None), ub, &[(1, &cv), (3, &dv), (4, &prev), (5, &smv)], true)
         } else {
             let r = self.ground.drawn.unwrap_or([0, 0, v.w, v.h]);
             let vp = Some([r[0] as f32, r[1] as f32, r[2] as f32, r[3] as f32]);
-            photo::pass(&device, l, enc, &mut *hook, FsShader::Ground, "fs_ground", (&target_view, [v.tw, v.th], vp), ub, &[(1, &cv), (3, &dv), (4, &skv)], true)
+            photo::pass(&device, l, enc, &mut *hook, sh, "fs_ground", (&target_view, [v.tw, v.th], vp), ub, &[(1, &cv), (3, &dv), (4, &skv)], true)
         };
         if !ok && !self.ground.warned {
             eprintln!("sor-render: ground effects: a pass could not be drawn natively; they stay off this frame");
@@ -1472,7 +1501,8 @@ mod tests {
 
     #[test]
     fn shaders_parse() {
-        for (name, src) in [("ground", include_str!("ground.wgsl")), ("volume", sor_native_rhi::fs::VOLUME_WGSL)] {
+        use sor_native_rhi::fs::{GROUND_WGSL, GROUND_Z_WGSL, VOLUME_WGSL, VOLUME_Z_WGSL};
+        for (name, src) in [("ground", GROUND_WGSL), ("ground z", GROUND_Z_WGSL), ("volume", VOLUME_WGSL), ("volume z", VOLUME_Z_WGSL)] {
             let m = naga::front::wgsl::parse_str(src).unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(src)));
             let mut v = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all());
             v.validate(&m).unwrap_or_else(|e| panic!("{name}: {e:?}"));

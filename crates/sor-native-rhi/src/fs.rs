@@ -15,9 +15,21 @@ pub const BLUR_WGSL: &str = include_str!("../../sor-render/src/blur.wgsl");
 /// Lens glare, chromatic aberration, vignette (`sor-render` `photo.rs`).
 pub const LENS_WGSL: &str = include_str!("../../sor-render/src/lens.wgsl");
 /// Footprints, dust and wet surfaces (`sor-render` `ground.rs`).
-pub const GROUND_WGSL: &str = include_str!("../../sor-render/src/ground.wgsl");
+pub const GROUND_WGSL: &str = concat!(include_str!("../../sor-render/src/depth_copy.wgsl"), include_str!("../../sor-render/src/ground.wgsl"));
+/// The same reading the depth buffer itself (no copy; Vulkan).
+pub const GROUND_Z_WGSL: &str = concat!(include_str!("../../sor-render/src/depth_direct.wgsl"), include_str!("../../sor-render/src/ground.wgsl"));
 /// Volumetric light and cloud shadows (`sor-render` `volume.rs`).
-pub const VOLUME_WGSL: &str = concat!(include_str!("../../sor-render/src/clouds_common.wgsl"), include_str!("../../sor-render/src/volume.wgsl"));
+pub const VOLUME_WGSL: &str = concat!(
+    include_str!("../../sor-render/src/clouds_common.wgsl"),
+    include_str!("../../sor-render/src/depth_copy.wgsl"),
+    include_str!("../../sor-render/src/volume.wgsl")
+);
+/// The same reading the depth buffer itself (no copy; Vulkan).
+pub const VOLUME_Z_WGSL: &str = concat!(
+    include_str!("../../sor-render/src/clouds_common.wgsl"),
+    include_str!("../../sor-render/src/depth_direct.wgsl"),
+    include_str!("../../sor-render/src/volume.wgsl")
+);
 /// Physical sky and clouds (`sor-render` `sky.rs`), after the shared
 /// cloud layer.
 pub const SKY_WGSL: &str = concat!(include_str!("../../sor-render/src/clouds_common.wgsl"), include_str!("../../sor-render/src/sky.wgsl"));
@@ -32,6 +44,8 @@ pub enum FsShader {
     Lens,
     Ground,
     Volume,
+    GroundZ,
+    VolumeZ,
     Sky,
 }
 
@@ -46,6 +60,8 @@ impl FsShader {
             FsShader::Lens => LENS_WGSL,
             FsShader::Ground => GROUND_WGSL,
             FsShader::Volume => VOLUME_WGSL,
+            FsShader::GroundZ => GROUND_Z_WGSL,
+            FsShader::VolumeZ => VOLUME_Z_WGSL,
             FsShader::Sky => SKY_WGSL,
         }
     }

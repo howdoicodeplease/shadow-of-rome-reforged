@@ -185,7 +185,8 @@ impl Renderer {
         u.extra = [cloud_low as u32 as f32, 0.0, 0.0, 0.0];
         let ub_bytes = bytemuck::bytes_of(&u).to_vec();
         let Some(s) = self.ground.scratch.as_ref() else { return };
-        let (cv, dv, skv) = (photo::view(&s.colour), photo::view(&s.depth), photo::view(&s.sky));
+        let (cv, skv) = (photo::view(&s.colour), photo::view(&s.sky));
+        let Some((dv, sh)) = self.wfx_depth(v, &s.depth, FsShader::Volume, FsShader::VolumeZ) else { return };
         let cmv = match (&self.volume.cloud_map, cloud_low) {
             (Some(c), true) => photo::view(&c.2),
             _ => photo::view(self.volume.dummy.as_ref().expect("made above")),
@@ -200,16 +201,16 @@ impl Renderer {
         let l = &mut self.volume.layouts;
         let ub = &ub_bytes[..];
         let ok = (|| {
-            if cloud_low && !photo::pass(&device, l, enc, &mut *hook, FsShader::Volume, "fs_cloud", (&cmv, [qw, qh], None), ub, &[(1, &cv), (3, &dv), (4, &skv)], true) {
+            if cloud_low && !photo::pass(&device, l, enc, &mut *hook, sh, "fs_cloud", (&cmv, [qw, qh], None), ub, &[(1, &cv), (3, &dv), (4, &skv)], true) {
                 return false;
             }
             if level > 0
-                && !photo::pass(&device, l, enc, &mut *hook, FsShader::Volume, "fs_march", (&mv, [hw, hh], None), ub, &[(1, &cv), (3, &dv), (4, &skv), (5, &visv)], true)
+                && !photo::pass(&device, l, enc, &mut *hook, sh, "fs_march", (&mv, [hw, hh], None), ub, &[(1, &cv), (3, &dv), (4, &skv), (5, &visv)], true)
             {
                 return false;
             }
             let vp = Some([0.0, 0.0, v.w as f32, v.h as f32]);
-            photo::pass(&device, l, enc, &mut *hook, FsShader::Volume, "fs_apply", (&target_view, [v.tw, v.th], vp), ub, &[(1, &cv), (3, &dv), (4, &skv), (5, &mv), (6, &cmv)], true)
+            photo::pass(&device, l, enc, &mut *hook, sh, "fs_apply", (&target_view, [v.tw, v.th], vp), ub, &[(1, &cv), (3, &dv), (4, &skv), (5, &mv), (6, &cmv)], true)
         })();
         if !ok && !self.volume.warned {
             eprintln!("sor-render: volumetric light / cloud shadows: a pass could not be drawn natively; they stay off this frame");

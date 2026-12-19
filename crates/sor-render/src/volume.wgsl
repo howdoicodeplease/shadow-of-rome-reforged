@@ -42,8 +42,8 @@ struct U {
 // The frame buffer (a copy of it).
 @group(0) @binding(1) var src: texture_2d<f32>;
 @group(0) @binding(2) var lin: sampler;
-// The depth buffer as R32Float: larger is nearer, 0 = cleared.
-@group(0) @binding(3) var depth: texture_2d<f32>;
+// The depth buffer (binding 3): `depth_copy.wgsl` or `depth_direct.wgsl`
+// is put in front of this file; read it through `depth_load`.
 // 1x1: rgb = mean sky colour (linear), a = sky share of the view.
 @group(0) @binding(4) var sky: texture_2d<f32>;
 // Half size: rgb in-scattered light (linear), a transmittance (fs_apply);
@@ -91,8 +91,7 @@ fn pixel_of(w: vec3<f32>) -> vec3<f32> {
 }
 
 fn depth_load(p: vec2<i32>) -> f32 {
-    let dd = vec2<i32>(textureDimensions(depth));
-    return textureLoad(depth, clamp(p, vec2<i32>(0), dd - 1), 0).r;
+    return depth_raw(p);
 }
 
 fn hash2(p: vec2<f32>) -> f32 {

@@ -58,12 +58,15 @@ fn tile_bits(p: vec2<f32>) -> vec4<u32> {
 // The frame buffer (a copy of it).
 @group(0) @binding(1) var src: texture_2d<f32>;
 @group(0) @binding(2) var lin: sampler;
-// The depth buffer as R32Float: z / 2^bits, larger is nearer, 0 = cleared.
-@group(0) @binding(3) var depth: texture_2d<f32>;
+// The depth buffer (binding 3): `depth_copy.wgsl` or `depth_direct.wgsl`
+// is put in front of this file; read it through `depth_load`.
 // 3x1: texel 0 rgb = mean sky colour (premultiplied), a = sky share;
 // texel 1 r = open-space share; texel 2 r = outdoor memory 0..1. In
 // `fs_sky` this is last frame's copy.
 @group(0) @binding(4) var sky: texture_2d<f32>;
+// fs_sky: the 32x32 samples from fs_sky_samples (rows 0-15: sky colour
+// premultiplied and sky share; rows 16-31: open space, ceiling).
+@group(0) @binding(5) var samples: texture_2d<f32>;
 
 struct VOut {
     @builtin(position) pos: vec4<f32>,
@@ -114,8 +117,7 @@ fn pixel_of(w: vec3<f32>) -> vec3<f32> {
 }
 
 fn depth_load(p: vec2<i32>) -> f32 {
-    let dd = vec2<i32>(textureDimensions(depth));
-    return textureLoad(depth, clamp(p, vec2<i32>(0), dd - 1), 0).r;
+    return depth_raw(p);
 }
 
 fn colour_at(p: vec2<f32>) -> vec3<f32> {
@@ -151,54 +153,71 @@ fn puddle_at(xz: vec2<f32>) -> f32 {
 // ---- Sky colour and share: 1x1 from 16x8 samples of the view ----
 
 @fragment
-fn fs_sky(i: VOut) -> @location(0) vec4<f32> {
-    // Texel 0: sky colour (premultiplied) and sky share; texel 1: share of
-    // the view that is open space (sky, or farther than a big room);
-    // texel 2: outdoor memory (holds a few seconds after the sky leaves
-    // the view, e.g. while the camera looks down at the sand).
+fn fs_sky_samples(i: VOut) -> @location(0) vec4<f32> {
+    // One of the 32x16 view samples fs_sky sums: rows 0-15 sky colour
+    // (premultiplied) and sky share; rows 16-31 open space and ceiling.
     // Sky test as the physical sky's (`sky.wgsl`): soft over the last
     // fifth of the sky distance.
-    var acc = vec4<f32>(0.0);
-    var open = 0.0;
-    var roof = 0.0;
+    let a = i32(i.pos.x);
+    let row = i32(i.pos.y);
+    let b = row % 16;
     let up = up_vec();
-    for (var a = 0; a < 32; a = a + 1) {
-        for (var b = 0; b < 16; b = b + 1) {
-            let p = (vec2<f32>(f32(a), f32(b)) + 0.5) / vec2<f32>(32.0, 16.0) * u.size.xy;
-            let d = depth_load(vec2<i32>(p));
-            var s = 1.0;
-            var o = 1.0;
-            if (d > 0.0) {
-                let w = world_at(p, d);
-                if (w.w > 0.0) {
-                    let t = length(w.xyz - u.eye.xyz);
-                    s = smoothstep(u.sun_col.w * 0.8, u.sun_col.w, t);
-                    if (t < 2500.0) {
-                        o = 0.0;
-                        // A ceiling: a nearby surface above the eye that
-                        // faces down (a room, even one with windows).
-                        if (dot(w.xyz - u.eye.xyz, up) > 40.0) {
-                            let wx = world_at(p + vec2<f32>(2.0, 0.0), depth_load(vec2<i32>(p) + vec2<i32>(2, 0)));
-                            let wy = world_at(p + vec2<f32>(0.0, 2.0), depth_load(vec2<i32>(p) + vec2<i32>(0, 2)));
-                            if (wx.w > 0.0 && wy.w > 0.0) {
-                                var n = cross(wx.xyz - w.xyz, wy.xyz - w.xyz);
-                                let l = length(n);
-                                if (l > 1e-6) {
-                                    n = n / l;
-                                    if (dot(n, u.eye.xyz - w.xyz) < 0.0) {
-                                        n = -n;
-                                    }
-                                    if (dot(n, up) < -0.7) {
-                                        roof = roof + 1.0;
-                                    }
-                                }
+    let p = (vec2<f32>(f32(a), f32(b)) + 0.5) / vec2<f32>(32.0, 16.0) * u.size.xy;
+    let d = depth_load(vec2<i32>(p));
+    var s = 1.0;
+    var o = 1.0;
+    var roof = 0.0;
+    if (d > 0.0) {
+        let w = world_at(p, d);
+        if (w.w > 0.0) {
+            let t = length(w.xyz - u.eye.xyz);
+            s = smoothstep(u.sun_col.w * 0.8, u.sun_col.w, t);
+            if (t < 2500.0) {
+                o = 0.0;
+                // A ceiling: a nearby surface above the eye that faces
+                // down (a room, even one with windows).
+                if (row >= 16 && dot(w.xyz - u.eye.xyz, up) > 40.0) {
+                    let wx = world_at(p + vec2<f32>(2.0, 0.0), depth_load(vec2<i32>(p) + vec2<i32>(2, 0)));
+                    let wy = world_at(p + vec2<f32>(0.0, 2.0), depth_load(vec2<i32>(p) + vec2<i32>(0, 2)));
+                    if (wx.w > 0.0 && wy.w > 0.0) {
+                        var n = cross(wx.xyz - w.xyz, wy.xyz - w.xyz);
+                        let l = length(n);
+                        if (l > 1e-6) {
+                            n = n / l;
+                            if (dot(n, u.eye.xyz - w.xyz) < 0.0) {
+                                n = -n;
+                            }
+                            if (dot(n, up) < -0.7) {
+                                roof = 1.0;
                             }
                         }
                     }
                 }
             }
-            acc = acc + vec4<f32>(colour_at(p) * s, s);
-            open = open + o;
+        }
+    }
+    if (row >= 16) {
+        return vec4<f32>(o, roof, 0.0, 1.0);
+    }
+    return vec4<f32>(colour_at(p) * s, s);
+}
+
+@fragment
+fn fs_sky(i: VOut) -> @location(0) vec4<f32> {
+    // Texel 0: sky colour (premultiplied) and sky share; texel 1: share of
+    // the view that is open space (sky, or farther than a big room);
+    // texel 2: outdoor memory (holds a few seconds after the sky leaves
+    // the view, e.g. while the camera looks down at the sand). Sums the
+    // samples fs_sky_samples made (many pixels at once, not one long loop).
+    var acc = vec4<f32>(0.0);
+    var open = 0.0;
+    var roof = 0.0;
+    for (var a = 0; a < 32; a = a + 1) {
+        for (var b = 0; b < 16; b = b + 1) {
+            acc = acc + textureLoad(samples, vec2<i32>(a, b), 0);
+            let q = textureLoad(samples, vec2<i32>(a, b + 16), 0);
+            open = open + q.r;
+            roof = roof + q.g;
         }
     }
     acc = acc / 512.0;
