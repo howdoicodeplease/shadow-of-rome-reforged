@@ -400,70 +400,151 @@ impl Art<'_, '_> {
         self.fill(&ellipse(cx, cy, br, br), grad((cx - br, cy - br), (cx + br, cy + br), &[(0.0, SHINE), (0.6, MID), (1.0, DARK)]));
     }
 
-    /// The scrolls down the box's left side and the lower right curl.
-    fn scrolls_left(&mut self) {
-        // A stem joining the scrolls, behind them.
-        let mut pb = PathBuilder::new();
-        pb.move_to(30.0, 19.5);
-        pb.cubic_to(36.0, 30.0, 26.0, 36.0, 32.0, 42.0);
-        pb.cubic_to(37.0, 47.0, 30.0, 52.0, 32.5, 58.0);
-        pb.cubic_to(34.0, 62.0, 32.0, 65.0, 33.5, 69.0);
-        let stem = pb.finish().expect("stem");
-        self.rod(&stem, 2.4, false);
-        // Top rosette under the guard, and the smaller one below it.
-        self.volute(26.2, 27.6, 7.0, -0.6, 1.5, -1.0, 3.2);
-        self.volute(31.0, 42.8, 5.2, 0.2, 1.45, -1.0, 2.7);
-        // The small leaves and curls at the bottom.
-        self.volute(32.0, 56.4, 3.0, -0.9, 1.25, 1.0, 2.0);
-        // Lower right of the box: one curl between the ring and the slot.
-        let mut pb = PathBuilder::new();
-        pb.move_to(124.0, 47.6);
-        pb.cubic_to(128.5, 48.6, 130.4, 52.0, 129.6, 55.0);
-        self.rod(&pb.finish().expect("curl"), 1.6, false);
-        self.volute(127.4, 57.8, 3.1, -1.2, 1.3, 1.0, 2.1);
-        let mut pb = PathBuilder::new();
-        pb.move_to(126.0, 61.4);
-        pb.cubic_to(125.6, 64.0, 127.6, 66.6, 127.0, 69.8);
-        self.rod(&pb.finish().expect("curl2"), 1.5, false);
+    /// A raised scroll band along `pts`, `w0` wide at the start narrowing
+    /// to `w1` at the end (a volute's eye), with a soft shadow under it and
+    /// a small boss where it ends if `eye`. Drawn pass by pass so crossings
+    /// and joins read as one piece of metal.
+    fn band(&mut self, pts: &[(f32, f32)], w0: f32, w1: f32, eye: bool) {
+        if pts.len() < 2 {
+            return;
+        }
+        let n = 8.min(pts.len() - 1);
+        let chunk = |k: usize, dx: f32, dy: f32| {
+            let (i0, i1) = (k * (pts.len() - 1) / n, ((k + 1) * (pts.len() - 1) / n).min(pts.len() - 1));
+            let mut pb = PathBuilder::new();
+            pb.move_to(pts[i0].0 + dx, pts[i0].1 + dy);
+            for p in &pts[i0 + 1..=i1] {
+                pb.line_to(p.0 + dx, p.1 + dy);
+            }
+            pb.finish()
+        };
+        let w = |k: usize| w0 + (w1 - w0) * (k as f32 + 0.5) / n as f32;
+        // Shadow, outline, body, then the shine towards the top left.
+        for k in 0..n {
+            if let Some(p) = chunk(k, 0.45, 0.6) {
+                self.stroke_c(&p, (0, 0, 0, 110), w(k) + 1.2);
+            }
+        }
+        for k in 0..n {
+            if let Some(p) = chunk(k, 0.0, 0.0) {
+                self.stroke_c(&p, OUTLINE, w(k) + 0.8);
+            }
+        }
+        for k in 0..n {
+            if let Some(p) = chunk(k, 0.0, 0.0) {
+                self.stroke_c(&p, c(84, 80, 66), w(k));
+            }
+        }
+        for k in 0..n {
+            if let Some(p) = chunk(k, 0.0, 0.0) {
+                self.stroke_c(&p, c(118, 113, 97), w(k) * 0.6);
+            }
+        }
+        for k in 0..n {
+            if let Some(p) = chunk(k, -w(k) * 0.14, -w(k) * 0.18) {
+                self.stroke_c(&p, (184, 180, 158, 210), w(k) * 0.24);
+            }
+        }
+        if eye {
+            let (x, y) = pts[pts.len() - 1];
+            let r = (w1 * 0.75).max(0.6);
+            self.fill_c(&ellipse(x, y, r + 0.4, r + 0.4), OUTLINE);
+            self.fill(&ellipse(x, y, r, r), grad((x - r, y - r), (x + r, y + r), &[(0.0, SHINE), (0.6, MID), (1.0, DARK)]));
+        }
     }
 
-    /// The ring right of the box and the bracket and scroll between it
-    /// and the blade.
-    fn ring(&mut self) {
-        // The bracket under the blade, from the box to past the ring.
-        let mut pb = PathBuilder::new();
-        pb.move_to(116.0, 19.3);
-        pb.line_to(158.8, 19.3);
-        pb.cubic_to(155.0, 21.5, 152.5, 24.5, 151.2, 28.0);
-        pb.line_to(146.0, 28.0);
-        pb.cubic_to(143.0, 23.5, 132.0, 22.0, 123.6, 25.6);
-        pb.line_to(116.0, 25.6);
-        pb.close();
-        let br = pb.finish().expect("bracket");
-        self.fill_c(&br, OUTLINE);
-        if let Some(i) = br.clone().transform(Transform::from_translate(-137.0, -22.0).post_scale(0.985, 0.8).post_translate(137.0, 21.9)) {
-            self.fill(&i, grad((0.0, 19.6), (0.0, 26.0), &[(0.0, c(57, 54, 44)), (0.25, BAND), (0.7, c(86, 80, 68)), (1.0, c(42, 39, 32))]));
+    /// A volute's head: a domed disc with a spiral groove cut from its rim
+    /// (where the band runs in, at angle `a0`) round `turns` times into the
+    /// eye (`dir` 1 clockwise on screen, -1 the other way).
+    fn rosette(&mut self, at: (f32, f32), r: f32, a0: f32, turns: f32, dir: f32) {
+        let (x, y) = at;
+        self.fill_c(&ellipse(x + 0.45, y + 0.6, r + 0.6, r + 0.6), (0, 0, 0, 110));
+        self.fill_c(&ellipse(x, y, r + 0.4, r + 0.4), OUTLINE);
+        self.fill(&ellipse(x, y, r, r), grad((x - r, y - r), (x + r, y + r), &[(0.0, c(150, 146, 126)), (0.45, c(110, 105, 90)), (1.0, c(60, 56, 46))]));
+        // The groove: dark cut with a lit lip on its lower right side.
+        let g = spiral_pts(at, r * 0.97, a0, turns, dir, 0.16);
+        let path = |dx: f32, dy: f32| {
+            let mut pb = PathBuilder::new();
+            pb.move_to(g[0].0 + dx, g[0].1 + dy);
+            for p in &g[1..] {
+                pb.line_to(p.0 + dx, p.1 + dy);
+            }
+            pb.finish()
+        };
+        let w = (r * 0.2).max(0.45);
+        if let Some(p) = path(w * 0.35, w * 0.45) {
+            self.stroke_c(&p, (176, 172, 150, 170), w * 0.55);
         }
-        // Engraved line along the bracket's lower edge.
-        let mut pb = PathBuilder::new();
-        pb.move_to(124.5, 24.4);
-        pb.cubic_to(132.0, 21.6, 142.0, 22.0, 146.6, 26.6);
-        self.stroke_c(&pb.finish().expect("eng"), (40, 36, 29, 200), 0.5);
+        if let Some(p) = path(0.0, 0.0) {
+            self.stroke_c(&p, (30, 27, 21, 235), w);
+        }
+        // The eye.
+        let (ex, ey) = g[g.len() - 1];
+        let er = (r * 0.2).max(0.55);
+        self.fill_c(&ellipse(ex, ey, er + 0.3, er + 0.3), OUTLINE);
+        self.fill(&ellipse(ex, ey, er, er), grad((ex - er, ey - er), (ex + er, ey + er), &[(0.0, SHINE), (1.0, DARK)]));
+    }
+
+    /// The scrollwork down the box's left side, as one connected console
+    /// like those under a column: from the guard a large volute winding
+    /// one way, flowing into a smaller one winding the other way (an S),
+    /// then a stem down to the slot with curled leaves stacked along it.
+    fn scrolls_left(&mut self) {
+        use std::f32::consts::{FRAC_PI_2, PI};
+        let (c1, r1) = ((25.8, 28.0), 7.0);
+        let (c2, r2) = ((31.0, 43.0), 5.2);
+        // Stem: from the large volute's lower right, an S into the second
+        // volute, then down to the slot.
+        let s0 = (c1.0 + r1 * 0.55, c1.1 + r1 * 0.75);
+        self.band(&curve(s0, (s0.0 + 3.4, s0.1 + 3.2), (c2.0 + r2 + 1.0, c2.1 - 4.0), (c2.0 + r2 - 0.2, c2.1)), 3.4, 3.0, false);
+        let foot = (c2.0 + 1.4, c2.1 + r2 - 0.4);
+        self.band(&curve(foot, (foot.0 + 2.6, foot.1 + 4.0), (31.2, 62.0), (33.0, 69.4)), 3.0, 2.4, false);
+        // From the guard over the top of the large volute.
+        self.band(&curve((34.8, 19.4), (32.0, 20.0), (29.0, 20.6), (c1.0, c1.1 - r1)), 3.0, 3.4, false);
+        // Leaves along the stem, opening left, each a small volute.
+        for (i, &(y, r)) in [(52.8, 2.8f32), (58.6, 2.5), (64.0, 2.1)].iter().enumerate() {
+            let x = 33.6 - i as f32 * 0.5;
+            let lc = (x - r * 1.1, y + r * 0.2);
+            self.band(&curve((x + 0.6, y - r * 0.9), (x - 0.4, y - r * 1.5), (lc.0 + 0.4, lc.1 - r * 1.3), (lc.0, lc.1 - r)), 2.0, 2.2, false);
+            self.rosette(lc, r, -FRAC_PI_2, 1.5, -1.0);
+        }
+        self.rosette(c2, r2, 0.0, 1.7, 1.0);
+        self.rosette(c1, r1, -FRAC_PI_2, 1.8, -1.0);
+        let _ = PI;
+    }
+
+    /// The ring right of the box with the scrollwork round it: the band
+    /// under the blade runs over the ring and curls down its right side as
+    /// an S of two volutes; under the ring a stem with leaves (mirroring
+    /// the left side) runs down to the slot.
+    fn ring(&mut self) {
+        use std::f32::consts::PI;
+        // The band under the blade, from the box to the right curl.
+        self.bands(116.0, 146.0, 19.0, &[c(31, 26, 20), c(57, 54, 44), BAND, mix(BAND, LIGHT, 0.4), BAND, c(98, 92, 80), c(42, 39, 32)]);
+        // Under the ring: a stem down to the slot with leaves opening right.
+        self.band(&curve((128.6, 43.6), (126.0, 50.0), (129.0, 60.0), (127.2, 69.6)), 2.9, 2.3, false);
+        for (i, &(y, r)) in [(51.8, 2.5f32), (57.8, 2.2), (63.4, 1.9)].iter().enumerate() {
+            let x = 127.6 + i as f32 * 0.4;
+            let lc = (x + r * 1.1, y + r * 0.2);
+            self.band(&curve((x - 0.6, y - r * 0.9), (x + 0.4, y - r * 1.5), (lc.0 - 0.4, lc.1 - r * 1.3), (lc.0, lc.1 - r)), 1.9, 2.0, false);
+            self.rosette(lc, r, -PI / 2.0, 1.5, 1.0);
+        }
         // The ring.
-        let o = ellipse(135.8, 33.4, 9.4, 13.0);
-        self.stroke_c(&o, OUTLINE, 3.4);
+        let o = ellipse(135.8, 33.6, 9.4, 13.0);
+        self.stroke_c(&o, (0, 0, 0, 110), 3.8);
+        self.stroke_c(&o, OUTLINE, 3.3);
         self.stroke(&o, grad((126.0, 20.0), (146.0, 47.0), &[(0.0, SHINE), (0.4, LIGHT), (0.75, MID), (1.0, DARK)]), 2.5);
-        let hl = ellipse(135.6, 33.1, 9.5, 13.1);
+        let hl = ellipse(135.6, 33.3, 9.5, 13.1);
         self.stroke(&hl, grad((126.0, 21.0), (140.0, 30.0), &[(0.0, (210, 208, 190, 150)), (1.0, (210, 208, 190, 0))]), 0.6);
-        // The scroll right of the ring, hanging from the bracket.
-        self.volute(149.4, 31.4, 3.2, -1.9, 1.35, 1.0, 2.1);
-        let mut pb = PathBuilder::new();
-        pb.move_to(151.4, 27.0);
-        pb.cubic_to(153.6, 30.0, 153.4, 33.8, 151.6, 36.0);
-        self.rod(&pb.finish().expect("hang"), 1.5, false);
-        self.fill_c(&ellipse(151.2, 37.2, 1.6, 1.8), OUTLINE);
-        self.fill(&ellipse(151.2, 37.2, 1.2, 1.4), grad((150.0, 36.0), (152.4, 38.6), &[(0.0, SHINE), (1.0, DARK)]));
-        // A curl below the ring, back to the box.
+        // Right: the band runs on into a volute curling down and in, then
+        // an S into a smaller one turning the other way, hugging the ring.
+        let (c1, r1) = ((151.0, 25.0), 3.9);
+        let (c2, r2) = ((148.4, 35.0), 3.2);
+        let s0 = (c1.0 - r1 * 0.8, c1.1 + r1 * 0.6);
+        self.band(&curve(s0, (s0.0 - 1.4, s0.1 + 2.6), (c2.0 - r2 - 0.2, c2.1 - 2.6), (c2.0 - r2 + 0.2, c2.1)), 2.6, 2.4, false);
+        self.band(&curve((142.0, 21.4), (146.0, 20.8), (149.0, 20.6), (c1.0, c1.1 - r1)), 2.6, 2.8, false);
+        self.rosette(c2, r2, PI, 1.6, -1.0);
+        self.rosette(c1, r1, -PI / 2.0, 1.7, 1.0);
     }
 
     /// Pommel, grip bead and guard (silver).
@@ -621,6 +702,33 @@ fn grain(pm: &mut Pixmap, per_texel: f32) {
             *p = q;
         }
     }
+}
+
+/// Points along a cubic from `a` to `d`.
+fn curve(a: (f32, f32), b: (f32, f32), c: (f32, f32), d: (f32, f32)) -> Vec<(f32, f32)> {
+    (0..=16)
+        .map(|i| {
+            let t = i as f32 / 16.0;
+            let u = 1.0 - t;
+            let f = |p: f32, q: f32, r: f32, s: f32| u * u * u * p + 3.0 * u * u * t * q + 3.0 * u * t * t * r + t * t * t * s;
+            (f(a.0, b.0, c.0, d.0), f(a.1, b.1, c.1, d.1))
+        })
+        .collect()
+}
+
+/// Points of a volute: from radius `r` at angle `a0` round `centre`,
+/// `turns` times (`dir` 1 clockwise on screen, -1 the other way), the
+/// radius shrinking to `end` of itself at the eye.
+fn spiral_pts(centre: (f32, f32), r: f32, a0: f32, turns: f32, dir: f32, end: f32) -> Vec<(f32, f32)> {
+    let steps = (turns * 48.0) as usize;
+    (1..=steps)
+        .map(|i| {
+            let t = i as f32 / steps as f32;
+            let a = a0 + dir * turns * std::f32::consts::TAU * t;
+            let rr = r * (1.0 - (1.0 - end) * t.powf(0.85));
+            (centre.0 + rr * a.cos(), centre.1 + rr * a.sin())
+        })
+        .collect()
 }
 
 /// Part `t0..t1` (0 outer end, 1 centre) of a spiral wound `turns` times
