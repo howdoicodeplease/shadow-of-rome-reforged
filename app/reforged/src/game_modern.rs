@@ -56,6 +56,8 @@ pub(super) struct State {
     ch_check: u64,
     /// The chapter list was read from the folder.
     ch_listed: bool,
+    /// Which difficulties each chapter is open on (`unlocks.ini`).
+    unlocks: crate::chapter_unlocks::Unlocks,
 }
 
 /// Decides when a chapter checkpoint is due, from the chapter the game is
@@ -199,6 +201,7 @@ impl State {
             book_saved: None,
             bench: None,
             watch: ChapterWatch::default(),
+            unlocks: Default::default(),
             ch_due: None,
             ch_writing: None,
             ch_check: 0,
@@ -417,13 +420,32 @@ impl Game {
     fn chapters_frame(&mut self) {
         if !self.modern.ch_listed {
             self.modern.ch_listed = true;
-            self.display.modern.chapters = chapter_list(&self.chapter_dir());
+            self.modern.unlocks = crate::chapter_unlocks::Unlocks::load(&self.chapter_dir());
+            self.chapters_relist();
         }
         if let Some(rx) = &self.modern.ch_writing {
             if rx.try_recv().is_ok() {
                 self.modern.ch_writing = None;
-                self.display.modern.chapters = chapter_list(&self.chapter_dir());
+                self.chapters_relist();
             }
+        }
+        // The title's More Modes screen: its chapter list, and a pick.
+        if let Some(cm) = self.coop_menu.as_mut() {
+            if cm.open {
+                let e = self.modern.unlocks.entries(&self.display.modern.chapters);
+                if cm.chapters != e {
+                    cm.chapters = e;
+                }
+            }
+        }
+        if let Some((c, level)) = self.coop_menu.as_mut().and_then(|cm| cm.chapter_pick.take()) {
+            if let Some(i) = self.display.modern.chapters.iter().position(|e| e.0 == c) {
+                self.chapter_play(i, level);
+            }
+        }
+        if !self.display.modern.chapter_save {
+            self.modern.ch_due = None;
+            return;
         }
         if self.boot.state != sor_machine::RunState::Running || self.ticks < self.modern.ch_check + 30 {
             return;
@@ -440,6 +462,16 @@ impl Game {
         if area != 0 && usize::from(chapter) < sor_machine::debug::CHAPTER_MSG.len() {
             if let Some(c) = self.modern.watch.see(chapter, time) {
                 self.modern.ch_due = Some((c, self.ticks + 60 * 300));
+                // Reached in play: open for this difficulty and every
+                // easier one.
+                if let Some(level) = sor_machine::difficulty::current(m) {
+                    let r = crate::chapter_unlocks::rank(level, &self.display.difficulty.custom);
+                    if self.modern.unlocks.reach(c, r) {
+                        self.modern.unlocks.save(&self.chapter_dir());
+                        println!("reforged: chapter {} unlocked up to {}", c + 1, level.name());
+                        self.chapters_relist();
+                    }
+                }
             }
         }
         let Some((c, deadline)) = self.modern.ch_due else { return };
@@ -486,18 +518,53 @@ impl Game {
         }
     }
 
-    /// Plays a chapter from its checkpoint.
-    fn chapter_play(&mut self, i: usize) {
+    /// The chapter list and each chapter's open difficulties, again.
+    fn chapters_relist(&mut self) {
+        let list = chapter_list(&self.chapter_dir());
+        self.display.modern.chapter_levels = self.modern.unlocks.entries(&list).into_iter().map(|e| e.levels).collect();
+        self.display.modern.chapters = list;
+    }
+
+    /// Plays a chapter from its checkpoint, on `level` (None: the
+    /// checkpoint's own). Only difficulties the chapter is open on.
+    fn chapter_play(&mut self, i: usize, level: Option<sor_machine::difficulty::Level>) {
         let Some((c, label)) = self.display.modern.chapters.get(i).cloned() else { return };
+        let open = crate::chapter_unlocks::allowed(self.modern.unlocks.best(c));
+        if !open.contains(&level) {
+            let name = crate::chapter_unlocks::level_label(level);
+            return self.say(format!("Chapter {label} is not open on {name} yet: reach it on {name} or harder"));
+        }
         let path = chapter_file(&self.chapter_dir(), c);
         match self.load_snapshot(&path) {
             Ok(()) => {
-                // A replay is a new run: its next save takes a new file
-                // instead of the playthrough the checkpoint came from.
+                let custom = self.display.difficulty.custom;
+                let dir = self.chapter_dir();
+                let mut on = String::new();
                 if let Some(m) = self.boot.machine() {
+                    // A replay is a new run: its next save takes a new file
+                    // instead of the playthrough the checkpoint came from.
                     m.pc_save.file = None;
+                    match level {
+                        Some(l) => crate::chapter_unlocks::set_level(m, l, &custom),
+                        None => {
+                            // An old checkpoint: what it holds is what the
+                            // chapter was reached on.
+                            if let Some(l) = sor_machine::difficulty::current(m) {
+                                if self.modern.unlocks.reach(c, crate::chapter_unlocks::rank(l, &custom)) {
+                                    self.modern.unlocks.save(&dir);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(l) = sor_machine::difficulty::current(m) {
+                        on = format!(" on {}", l.name());
+                    }
                 }
-                self.say(format!("Playing chapter {label}. Its next save goes to a new save file"));
+                if let Some(cm) = self.coop_menu.as_mut() {
+                    cm.close_for_chapter();
+                }
+                self.chapters_relist();
+                self.say(format!("Playing chapter {label}{on}. Its next save goes to a new save file"));
             }
             Err(e) => self.say(format!("Could not start the chapter: {e}")),
         }
@@ -532,12 +599,12 @@ impl Game {
                 }
                 self.bench_start();
             }
-            Action::Chapter(i) => {
+            Action::Chapter(i, level) => {
                 if self.settings.open {
                     let fx = self.settings.close_now();
                     self.apply_settings(fx);
                 }
-                self.chapter_play(i);
+                self.chapter_play(i, level);
             }
             Action::Stats => self.say("Coming in a later update"),
         }

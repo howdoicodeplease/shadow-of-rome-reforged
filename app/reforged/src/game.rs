@@ -513,7 +513,11 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         display.mode = Mode::Windowed;
     }
     let controls = Controls::load(&dir);
-    let coop_menu = boot.machine().map(|m| crate::coop_menu::CoopMenu::new(m, controls.coop_title));
+    let mut coop_menu = boot.machine().map(|m| crate::coop_menu::CoopMenu::new(m, controls.coop_title));
+    // Endless Arena's best run, beside the other settings files.
+    if let Some(cm) = coop_menu.as_mut() {
+        cm.set_records(dir.join("endless.ini"));
+    }
     // After the co-op line's hook: the title's lines (its own included)
     // are drawn by the PC title when it is on.
     let title = boot
@@ -1676,7 +1680,13 @@ impl Game {
                 // Online, the host's new game starts through the title's
                 // co-op line too.
                 let starting = self.online.as_ref().is_some_and(|o| matches!(o.phase, crate::online::Phase::Starting));
-                cm.set_enabled((self.controls.coop_title && self.online.is_none()) || starting);
+                let local = self.online.is_none();
+                let offer = crate::coop_menu::Offer {
+                    coop: self.controls.coop_title && local,
+                    endless: self.display.modern.endless_title && local,
+                    chapters: self.display.modern.chapter_title && local,
+                };
+                cm.set_offer(offer, starting);
                 cm.extras = crate::coop_menu::Extras {
                     kills: self.controls.coop_kills,
                     colours: self.controls.coop_colours,
@@ -1943,7 +1953,7 @@ impl Game {
                 }
             } else if let Some(h) = &self.coop {
                 // A co-op mode from the title arms the seat too.
-                let armed = self.controls.local_coop || self.coop_menu.as_ref().is_some_and(|c| c.session);
+                let armed = self.controls.local_coop || self.coop_menu.as_ref().is_some_and(|c| c.arms_seats());
                 // With the assign screen's seats, nobody drops in by Start.
                 self.gamepads.coop_armed = armed && assign.is_none();
                 if !armed {

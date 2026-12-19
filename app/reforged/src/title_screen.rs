@@ -59,7 +59,7 @@ pub fn menu_step(n: usize) -> f32 {
 fn menu_words(menu: &[u8], i: usize) -> &'static str {
     let id = menu[i];
     if id == 0 && menu[..i].contains(&0) {
-        return "Co-op";
+        return crate::coop_menu::title_word();
     }
     game::menu_name(id).unwrap_or("")
 }

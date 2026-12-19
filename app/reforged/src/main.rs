@@ -29,6 +29,7 @@ mod coop_hud;
 mod crowd_hud;
 mod coop_tags;
 mod coop_menu;
+mod chapter_unlocks;
 mod cursor;
 mod debug;
 mod audio;

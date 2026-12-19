@@ -9,9 +9,21 @@
 //! sits down with Start on a second controller, as with the F1 option.
 //! Back on the title, the mode ends.
 //!
+//! The same screen holds the solo extras when they are on (F1 > Extras >
+//! Extra modes): Endless Arena (Survive Together's waves for one player,
+//! with a best-wave record) and Chapter Select (`crate::chapter_unlocks`:
+//! a chapter replays on the difficulty it was reached on or an easier
+//! one). With either on, the title line reads "More Modes".
+//!
 //! Everything is drawn here (16:9, PC fonts); the game's title keeps its
-//! own look. Off (F1 > Controller > "Co-op on the title menu") = the
-//! game's title untouched.
+//! own look. All off (F1 > Controller > "Co-op on the title menu", F1 >
+//! Extras > Extra modes) = the game's title untouched.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use crate::chapter_unlocks::{level_label, Entry};
+use sor_machine::difficulty::Level;
 
 use sor_machine::coop_look::{self, LookHandle};
 use sor_machine::coop_modes::{self, Mode, ModeHandle};
@@ -149,6 +161,10 @@ pub(crate) const SHADOW: Rgba = [0.0, 0.0, 0.0, 0.6];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Item {
+    /// Solo: Survive Together's waves for one player.
+    Endless,
+    /// Solo: replay a reached chapter.
+    Chapters,
     Story,
     Survive,
     Versus,
@@ -157,11 +173,63 @@ pub enum Item {
     Back,
 }
 
-impl Item {
-    pub const ALL: [Item; 6] = [Item::Story, Item::Survive, Item::Versus, Item::HostOnline, Item::JoinOnline, Item::Back];
+/// Which entries the screen offers (F1 switches).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Offer {
+    pub coop: bool,
+    pub endless: bool,
+    pub chapters: bool,
+}
 
+impl Default for Offer {
+    fn default() -> Offer {
+        Offer { coop: true, endless: false, chapters: false }
+    }
+}
+
+impl Offer {
+    pub fn any(self) -> bool {
+        self.coop || self.endless || self.chapters
+    }
+
+    pub fn solo(self) -> bool {
+        self.endless || self.chapters
+    }
+
+    /// The screen's lines, in order.
+    pub fn items(self) -> Vec<Item> {
+        let mut v = Vec::new();
+        if self.endless {
+            v.push(Item::Endless);
+        }
+        if self.chapters {
+            v.push(Item::Chapters);
+        }
+        if self.coop {
+            v.extend([Item::Story, Item::Survive, Item::Versus, Item::HostOnline, Item::JoinOnline]);
+        }
+        v.push(Item::Back);
+        v
+    }
+}
+
+/// The title line says "More Modes" (solo entries on) or "Co-op".
+static MORE_MODES: AtomicBool = AtomicBool::new(false);
+
+/// The words of the PC's extra title line.
+pub fn title_word() -> &'static str {
+    if MORE_MODES.load(Ordering::Relaxed) {
+        "More Modes"
+    } else {
+        "Co-op"
+    }
+}
+
+impl Item {
     pub fn name(self) -> &'static str {
         match self {
+            Item::Endless => "Endless Arena",
+            Item::Chapters => "Chapter Select",
             Item::Story => "Story Together",
             Item::Survive => "Survive Together",
             Item::Versus => "Fight Each Other",
@@ -173,6 +241,8 @@ impl Item {
 
     pub fn blurb(self) -> &'static str {
         match self {
+            Item::Endless => "On your own: waves of gladiators that never end, one more each wave. How far can you get?",
+            Item::Chapters => "Replay any chapter you have reached, on its difficulty or an easier one.",
             Item::Story => "The whole story with a friend. Player 2 can drop in at any time.",
             Item::Survive => "Endless arena waves, one more gladiator each time. Stand by a fallen friend to revive them.",
             Item::Versus => "2 to 4 players in an empty arena, last one standing takes the round. First to 3 rounds wins.",
@@ -195,8 +265,11 @@ enum View {
     Word(Line),
     /// The co-op screen: (cursor, player 2 seated).
     Screen(usize, bool),
-    /// Survive Together's banner: the wave being fought.
-    Banner(u32),
+    /// Survive Together's banner: the wave being fought (and Endless
+    /// Arena's best).
+    Banner(u32, Option<u32>),
+    /// Chapter Select.
+    Chapters(ChapterView),
     /// Fight Each Other's scoreboard.
     Versus(Score),
     /// Who plays with what.
@@ -248,6 +321,85 @@ pub struct Score {
     pub ready: bool,
 }
 
+/// Chapter Select as the screen shows it.
+#[derive(Debug, Clone, PartialEq, Hash)]
+pub struct ChapterView {
+    /// (label, difficulty shown, more than one difficulty open).
+    pub rows: Vec<(String, String, bool)>,
+    pub cursor: usize,
+    /// First row shown.
+    pub top: usize,
+}
+
+/// Chapter Select's rows on screen at once.
+const CHAPTER_ROWS: usize = 9;
+
+/// Chapter Select: the cursor and each chapter's picked difficulty
+/// (index into its levels; `usize::MAX` = the hardest open).
+#[derive(Debug, Default)]
+struct ChapterScreen {
+    cursor: usize,
+    top: usize,
+    level: Vec<usize>,
+}
+
+impl ChapterScreen {
+    fn level_of(&self, e: &Entry, i: usize) -> usize {
+        self.level.get(i).copied().unwrap_or(usize::MAX).min(e.levels.len().saturating_sub(1))
+    }
+
+    /// One frame of new buttons: Ok(Some(pick)) to play, Err(()) = back.
+    fn step(&mut self, list: &[Entry], new: u16) -> Result<Option<(u8, Option<Level>)>, ()> {
+        if new & (btn::CIRCLE | btn::TRIANGLE) != 0 {
+            return Err(());
+        }
+        let n = list.len();
+        self.level.resize(n, usize::MAX);
+        if n == 0 {
+            return Ok(None);
+        }
+        self.cursor = self.cursor.min(n - 1);
+        if new & btn::UP != 0 {
+            self.cursor = (self.cursor + n - 1) % n;
+        }
+        if new & btn::DOWN != 0 {
+            self.cursor = (self.cursor + 1) % n;
+        }
+        let e = &list[self.cursor];
+        let k = e.levels.len().max(1);
+        let cur = self.level_of(e, self.cursor);
+        if new & btn::LEFT != 0 {
+            self.level[self.cursor] = (cur + k - 1) % k;
+        }
+        if new & btn::RIGHT != 0 {
+            self.level[self.cursor] = (cur + 1) % k;
+        }
+        if self.cursor < self.top {
+            self.top = self.cursor;
+        }
+        if self.cursor >= self.top + CHAPTER_ROWS {
+            self.top = self.cursor + 1 - CHAPTER_ROWS;
+        }
+        if new & (btn::CROSS | btn::START) != 0 {
+            let l = e.levels.get(self.level_of(e, self.cursor)).copied().flatten();
+            return Ok(Some((e.chapter, l)));
+        }
+        Ok(None)
+    }
+
+    fn view(&self, list: &[Entry]) -> ChapterView {
+        let rows = list
+            .iter()
+            .enumerate()
+            .map(|(i, e)| {
+                let l = e.levels.get(self.level_of(e, i)).copied().flatten();
+                (e.label.clone(), level_label(l).to_string(), e.levels.len() > 1)
+            })
+            .collect();
+        ChapterView { rows, cursor: self.cursor, top: self.top }
+    }
+}
+
 pub struct CoopMenu {
     pub title: TitleHandle,
     pub modes: ModeHandle,
@@ -277,6 +429,19 @@ pub struct CoopMenu {
     /// The kills card: what it shows and ticks left.
     results: Option<(Results, u32)>,
     results_seq: u32,
+    /// The entries offered (F1 switches).
+    pub offer: Offer,
+    /// The run is Endless Arena (one player, no seats).
+    pub solo: bool,
+    /// Endless Arena's best: waves cleared (kept in `records`).
+    pub best_wave: u32,
+    /// `endless.ini` (None: not kept).
+    pub records: Option<PathBuf>,
+    /// Chapter Select's list (the host fills it while the screen is open).
+    pub chapters: Vec<Entry>,
+    /// A chapter picked to play: (chapter, difficulty); the host takes it.
+    pub chapter_pick: Option<(u8, Option<Level>)>,
+    chap: Option<ChapterScreen>,
     /// The title's main menu was up at the last frame.
     pub at_title: bool,
     /// Online: the tags show the players' names.
@@ -284,6 +449,19 @@ pub struct CoopMenu {
     /// The co-op screen's online entries: the player picked one (the game
     /// takes it).
     pub online_pick: Option<Item>,
+}
+
+/// Endless Arena's best wave from `endless.ini`.
+pub fn read_best(path: &std::path::Path) -> u32 {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|t| {
+            t.lines().find_map(|l| {
+                let (k, v) = l.split_once('=')?;
+                (k.trim() == "best_wave").then(|| v.trim().parse().ok()).flatten()
+            })
+        })
+        .unwrap_or(0)
 }
 
 impl CoopMenu {
@@ -304,6 +482,13 @@ impl CoopMenu {
             extras: Extras::default(),
             results: None,
             results_seq: 0,
+            offer: Offer { coop: enabled, ..Offer::default() },
+            solo: false,
+            best_wave: 0,
+            records: None,
+            chapters: Vec::new(),
+            chapter_pick: None,
+            chap: None,
             at_title: false,
             online_names: false,
             online_pick: None,
@@ -331,6 +516,33 @@ impl CoopMenu {
         }
     }
 
+    /// The entries offered; the title line is on when any is (or the
+    /// online host's start goes through it: `starting`).
+    pub fn set_offer(&mut self, offer: Offer, starting: bool) {
+        self.offer = offer;
+        MORE_MODES.store(offer.solo(), Ordering::Relaxed);
+        self.set_enabled(offer.any() || starting);
+    }
+
+    /// The endless record file (and the best kept there).
+    pub fn set_records(&mut self, path: PathBuf) {
+        self.best_wave = read_best(&path);
+        self.records = Some(path);
+    }
+
+    /// Other players may sit down (a co-op mode, not Endless Arena).
+    pub fn arms_seats(&self) -> bool {
+        self.session && !self.solo
+    }
+
+    /// A chapter is being played: the screen closes.
+    pub fn close_for_chapter(&mut self) {
+        self.open = false;
+        self.chap = None;
+        self.assign = None;
+        self.title.lock().unwrap_or_else(|e| e.into_inner()).hold = false;
+    }
+
     pub fn mode(&self) -> Mode {
         self.modes.lock().unwrap_or_else(|e| e.into_inner()).mode
     }
@@ -350,6 +562,7 @@ impl CoopMenu {
         if at_main && self.in_run {
             self.in_run = false;
             self.session = false;
+            self.solo = false;
             self.chosen = None;
             self.names = Default::default();
             self.online_names = false;
@@ -372,7 +585,31 @@ impl CoopMenu {
             self.open = false;
         }
         let mut take = false;
-        if self.open && self.assign.is_some() {
+        if self.open && self.chap.is_some() {
+            take = true;
+            let mut new = pad.buttons & !self.prev;
+            self.prev = pad.buttons;
+            let list = std::mem::take(&mut self.chapters);
+            let mut ch = self.chap.take().expect("chapter screen");
+            if let Some(i) = pointer.and_then(|p| chapter_hit(p, ch.top, list.len())) {
+                if moved || clicked {
+                    ch.cursor = i;
+                }
+                if clicked {
+                    new |= btn::CROSS;
+                }
+            }
+            match ch.step(&list, new) {
+                Err(()) => println!("reforged: chapter select closed"),
+                Ok(Some(p)) => {
+                    println!("reforged: chapter {} picked on {}", p.0 + 1, level_label(p.1));
+                    self.chapter_pick = Some(p);
+                    self.chap = Some(ch);
+                }
+                Ok(None) => self.chap = Some(ch),
+            }
+            self.chapters = list;
+        } else if self.open && self.assign.is_some() {
             take = true;
             self.prev = pad.buttons;
             let a = self.assign.as_mut().expect("assign");
@@ -408,7 +645,9 @@ impl CoopMenu {
             take = true;
             let new = pad.buttons & !self.prev;
             self.prev = pad.buttons;
-            let n = Item::ALL.len();
+            let items = self.offer.items();
+            let n = items.len();
+            self.cursor = self.cursor.min(n - 1);
             if new & btn::UP != 0 {
                 self.cursor = (self.cursor + n - 1) % n;
             }
@@ -416,7 +655,7 @@ impl CoopMenu {
                 self.cursor = (self.cursor + 1) % n;
             }
             let mut confirm = new & (btn::CROSS | btn::START) != 0;
-            if let Some(i) = pointer.and_then(hit) {
+            if let Some(i) = pointer.and_then(|p| hit(p, n)) {
                 if moved || clicked {
                     self.cursor = i;
                 }
@@ -425,12 +664,14 @@ impl CoopMenu {
             if new & (btn::CIRCLE | btn::TRIANGLE) != 0 {
                 self.close();
             } else if confirm {
-                self.pick(Item::ALL[self.cursor], devices);
+                self.pick(items[self.cursor], devices);
             }
         }
         self.title.lock().unwrap_or_else(|e| e.into_inner()).hold = self.open;
         self.extras_frame();
-        self.view = if let Some(a) = self.assign.as_ref().filter(|_| self.open) {
+        self.view = if let Some(c) = self.chap.as_ref().filter(|_| self.open) {
+            View::Chapters(c.view(&self.chapters))
+        } else if let Some(a) = self.assign.as_ref().filter(|_| self.open) {
             View::Assign(a.view())
         } else if self.open {
             View::Screen(self.cursor, p2_seated)
@@ -439,7 +680,7 @@ impl CoopMenu {
         } else if let Some((r, _)) = self.results.filter(|_| self.in_run) {
             View::Results(r)
         } else if self.in_run && self.mode() == Mode::Waves {
-            View::Banner(self.modes.lock().unwrap_or_else(|e| e.into_inner()).wave + 1)
+            View::Banner(self.modes.lock().unwrap_or_else(|e| e.into_inner()).wave + 1, self.solo.then_some(self.best_wave))
         } else if self.in_run && self.mode() == Mode::Versus {
             let m = self.modes.lock().unwrap_or_else(|e| e.into_inner());
             View::Versus(Score { score: m.score, fighters: m.fighters, round: m.round, result: m.round_result, match_winner: m.match_winner, ready: m.fighters >= 2 && m.round > 0 })
@@ -452,6 +693,7 @@ impl CoopMenu {
     fn close(&mut self) {
         self.open = false;
         self.assign = None;
+        self.chap = None;
         println!("reforged: co-op menu closed");
     }
 
@@ -461,6 +703,19 @@ impl CoopMenu {
         }
         if item == Item::Back {
             return self.close();
+        }
+        if item == Item::Chapters {
+            self.chap = Some(ChapterScreen::default());
+            println!("reforged: chapter select opened");
+            return;
+        }
+        if item == Item::Endless {
+            // One player with every device as usual: no seats to pick.
+            self.solo = true;
+            self.chosen = None;
+            self.names = Default::default();
+            self.colours = [0; 4];
+            return self.start(Item::Endless);
         }
         if matches!(item, Item::HostOnline | Item::JoinOnline) {
             self.online_pick = Some(item);
@@ -480,11 +735,11 @@ impl CoopMenu {
 
     fn start(&mut self, item: Item) {
         match item {
-            Item::Back | Item::HostOnline | Item::JoinOnline => return self.close(),
+            Item::Back | Item::HostOnline | Item::JoinOnline | Item::Chapters => return self.close(),
             Item::Story => {
                 self.modes.lock().unwrap_or_else(|e| e.into_inner()).mode = Mode::Off;
             }
-            Item::Survive => {
+            Item::Survive | Item::Endless => {
                 self.modes.lock().unwrap_or_else(|e| e.into_inner()).mode = Mode::Waves;
                 self.debug.lock().unwrap_or_else(|e| e.into_inner()).start =
                     Some(sor_machine::debug::Place { area: WAVES_AREA, ..Default::default() });
@@ -515,6 +770,20 @@ impl CoopMenu {
                 if let Some(kills) = last {
                     self.results = Some((Results { kills, total, players, colours: self.colours }, RESULTS_TICKS));
                 }
+            }
+        }
+        // Endless Arena: the best run, kept as soon as it grows.
+        if self.solo && self.in_run && self.mode() == Mode::Waves {
+            let cleared = self.modes.lock().unwrap_or_else(|e| e.into_inner()).wave;
+            if cleared > self.best_wave {
+                self.best_wave = cleared;
+                if let Some(p) = &self.records {
+                    let text = format!("# Endless Arena (title > More Modes): most waves cleared in one run\nbest_wave = {cleared}\n");
+                    if let Err(e) = std::fs::write(p, text) {
+                        eprintln!("reforged: {}: {e}", p.display());
+                    }
+                }
+                println!("reforged: endless arena best: {cleared} waves");
             }
         }
         if let Some((_, t)) = self.results.as_mut() {
@@ -596,7 +865,13 @@ impl CoopMenu {
             View::None => 0,
             View::Word(l) => 1 + l.index as u32 * 2 + l.lit as u32,
             View::Screen(c, s) => 100 + *c as u32 * 2 + *s as u32,
-            View::Banner(n) => 1000 + n,
+            View::Banner(n, b) => 1000 + n + (b.map_or(0, |b| b + 1) << 12),
+            View::Chapters(v) => {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                v.hash(&mut h);
+                0x1000_0000 | (h.finish() as u32 & 0x0fff_ffff)
+            }
             View::Versus(v) => {
                 use std::hash::{Hash, Hasher};
                 let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -625,8 +900,9 @@ impl CoopMenu {
         Some(match &self.view {
             View::None => (Canvas::new(1, 1), 0, 0),
             View::Word(l) => paint_word(&self.fonts, menu, *l),
-            View::Screen(c, s) => (paint_screen(&self.fonts, w, h, *c, *s), 0, 0),
-            View::Banner(n) => paint_banner(&self.fonts, w, h, *n),
+            View::Screen(c, s) => (paint_screen(&self.fonts, w, h, &self.offer.items(), *c, *s), 0, 0),
+            View::Banner(n, b) => paint_banner(&self.fonts, w, h, *n, *b),
+            View::Chapters(v) => (paint_chapters(&self.fonts, w, h, v), 0, 0),
             View::Versus(v) => paint_versus(&self.fonts, w, h, *v),
             View::Assign(a) => (paint_assign(&self.fonts, w, h, a), 0, 0),
             View::Results(r) => paint_results(&self.fonts, w, h, *r),
@@ -640,13 +916,41 @@ const HEAD_Y: f32 = 0.30;
 const LIST_Y: f32 = 0.42;
 const STEP: f32 = 0.062;
 
-/// The item under a pointer at `p` (0..1 of the window).
-fn hit(p: (f32, f32)) -> Option<usize> {
+/// Header, first line and line step for `n` lines: the co-op screen's
+/// own up to 6, closer together (and higher) with more.
+fn layout(n: usize) -> (f32, f32, f32) {
+    if n <= 6 {
+        (HEAD_Y, LIST_Y, STEP)
+    } else {
+        (0.2, 0.31, (0.45 / n as f32).min(STEP))
+    }
+}
+
+/// The item under a pointer at `p` (0..1 of the window), of `n` lines.
+fn hit(p: (f32, f32), n: usize) -> Option<usize> {
     if !(0.3..=0.7).contains(&p.0) {
         return None;
     }
-    let i = ((p.1 - LIST_Y) / STEP).round();
-    (i >= 0.0 && (i as usize) < Item::ALL.len() && (p.1 - (LIST_Y + i * STEP)).abs() < STEP * 0.45).then_some(i as usize)
+    let (_, list_y, step) = layout(n);
+    let i = ((p.1 - list_y) / step).round();
+    (i >= 0.0 && (i as usize) < n && (p.1 - (list_y + i * step)).abs() < step * 0.45).then_some(i as usize)
+}
+
+// Chapter Select's layout (shares of the window height).
+const CH_LIST_Y: f32 = 0.27;
+const CH_STEP: f32 = 0.06;
+
+/// The chapter row under a pointer (index into the whole list).
+fn chapter_hit(p: (f32, f32), top: usize, n: usize) -> Option<usize> {
+    if !(0.15..=0.85).contains(&p.0) {
+        return None;
+    }
+    let i = ((p.1 - CH_LIST_Y) / CH_STEP).round();
+    if i < 0.0 || (p.1 - (CH_LIST_Y + i * CH_STEP)).abs() > CH_STEP * 0.45 {
+        return None;
+    }
+    let k = top + i as usize;
+    (i < CHAPTER_ROWS as f32 && k < n).then_some(k)
 }
 
 pub(crate) fn shadowed(c: &mut Canvas, f: &Fonts, face: Face, size: f32, cx: f32, y: f32, t: &str, col: Rgba) {
@@ -655,7 +959,11 @@ pub(crate) fn shadowed(c: &mut Canvas, f: &Fonts, face: Face, size: f32, cx: f32
     c.text_centred(f, face, size, cx, y, t, col);
 }
 
-fn paint_screen(f: &Fonts, w: u32, h: u32, cursor: usize, p2: bool) -> Canvas {
+fn paint_screen(f: &Fonts, w: u32, h: u32, items: &[Item], cursor: usize, p2: bool) -> Canvas {
+    let (head_y, list_y, step) = layout(items.len());
+    let solo = items.iter().any(|i| matches!(i, Item::Endless | Item::Chapters));
+    let coop = items.contains(&Item::Story);
+    let head = if solo { "More Modes" } else { "Co-op" };
     let mut c = Canvas::new(w, h);
     let (wf, hf) = (w as f32, h as f32);
     // Darken the title behind, most in the middle column.
@@ -664,12 +972,22 @@ fn paint_screen(f: &Fonts, w: u32, h: u32, cursor: usize, p2: bool) -> Canvas {
         [0.035, 0.025, 0.015, 0.93 - 0.08 * t * t]
     });
     let cx = wf / 2.0;
-    shadowed(&mut c, f, Face::Cinzel, hf * 0.075, cx, hf * HEAD_Y, "Co-op", GOLD);
-    let rule = hf * HEAD_Y + hf * 0.03;
+    shadowed(&mut c, f, Face::Cinzel, hf * 0.075, cx, hf * head_y, head, GOLD);
+    let rule = hf * head_y + hf * 0.03;
     c.line((cx - hf * 0.22, rule), (cx + hf * 0.22, rule), (hf * 0.002).max(1.0), [GOLD[0], GOLD[1], GOLD[2], 0.6]);
-    for (i, item) in Item::ALL.iter().enumerate() {
+    let cursor = cursor.min(items.len().saturating_sub(1));
+    for (i, item) in items.iter().enumerate() {
         let lit = i == cursor;
-        let y = hf * (LIST_Y + STEP * i as f32) + hf * 0.015;
+        let y = hf * (list_y + step * i as f32) + hf * 0.015;
+        // Solo and co-op entries: a small label left of each group's first.
+        let group = match item {
+            Item::Endless | Item::Chapters if i == 0 && coop => Some("Solo"),
+            Item::Story if solo => Some("Co-op"),
+            _ => None,
+        };
+        if let Some(g) = group {
+            shadowed(&mut c, f, Face::Belleza, hf * 0.026, cx - hf * 0.42, y, g, [GOLD[0], GOLD[1], GOLD[2], 0.75]);
+        }
         let size = hf * if lit { 0.046 } else { 0.04 };
         let col = if !item.ready() { OFF } else if lit { LIT } else { DIM };
         if lit {
@@ -683,10 +1001,13 @@ fn paint_screen(f: &Fonts, w: u32, h: u32, cursor: usize, p2: bool) -> Canvas {
         }
         shadowed(&mut c, f, Face::Cinzel, size, cx, y, item.name(), col);
     }
-    let note_y = hf * (LIST_Y + STEP * Item::ALL.len() as f32) + hf * 0.02;
-    shadowed(&mut c, f, Face::Belleza, hf * 0.03, cx, note_y, Item::ALL[cursor].blurb(), NOTE);
-    let p2_text = if p2 { "Player 2 is ready" } else { "Next: choose who plays with which controller or the keyboard" };
-    shadowed(&mut c, f, Face::Belleza, hf * 0.028, cx, hf * 0.9, p2_text, if p2 { GOLD } else { DIM });
+    let note_y = hf * (list_y + step * items.len() as f32) + hf * 0.02;
+    let item = items.get(cursor).copied().unwrap_or(Item::Back);
+    shadowed(&mut c, f, Face::Belleza, hf * 0.03, cx, note_y, item.blurb(), NOTE);
+    if matches!(item, Item::Story | Item::Survive | Item::Versus) {
+        let p2_text = if p2 { "Player 2 is ready" } else { "Next: choose who plays with which controller or the keyboard" };
+        shadowed(&mut c, f, Face::Belleza, hf * 0.028, cx, hf * 0.9, p2_text, if p2 { GOLD } else { DIM });
+    }
     c
 }
 
@@ -702,19 +1023,71 @@ fn paint_word(f: &Fonts, menu: [f32; 4], l: Line) -> (Canvas, u32, u32) {
     let y = centre - ch / 2.0;
     let mut c = Canvas::new(cw.ceil() as u32, ch.ceil() as u32);
     let col = if l.lit { rgb(0xf2ecdc, 1.0) } else { rgb(0xf2ecdc, 0.5) };
-    shadowed(&mut c, f, Face::Cinzel, size, cw / 2.0, ch / 2.0 + size * 0.35, "Co-op", col);
+    shadowed(&mut c, f, Face::Cinzel, size, cw / 2.0, ch / 2.0 + size * 0.35, title_word(), col);
     (c, x.max(0.0) as u32, y.max(0.0) as u32)
 }
 
 /// Survive Together's banner, top middle: the wave being fought.
-fn paint_banner(f: &Fonts, w: u32, h: u32, wave: u32) -> (Canvas, u32, u32) {
+fn paint_banner(f: &Fonts, w: u32, h: u32, wave: u32, best: Option<u32>) -> (Canvas, u32, u32) {
     let hf = h as f32;
     let cw = (hf * 0.5).max(1.0);
-    let ch = (hf * 0.07).max(1.0);
+    let line = hf * 0.07;
+    let ch = (if best.is_some() { line * 1.5 } else { line }).max(1.0);
     let mut c = Canvas::new(cw.ceil() as u32, ch.ceil() as u32);
-    shadowed(&mut c, f, Face::Cinzel, ch * 0.55, cw / 2.0, ch * 0.7, &format!("Wave {wave}"), GOLD);
+    shadowed(&mut c, f, Face::Cinzel, line * 0.55, cw / 2.0, line * 0.7, &format!("Wave {wave}"), GOLD);
+    // Endless Arena: the best run under it.
+    if let Some(b) = best {
+        let t = if b == 0 { "Best: none yet".to_string() } else { format!("Best: {b} {}", if b == 1 { "wave" } else { "waves" }) };
+        shadowed(&mut c, f, Face::Belleza, line * 0.34, cw / 2.0, line * 1.28, &t, NOTE);
+    }
     let x = (w as f32 - cw) / 2.0;
     (c, x.max(0.0) as u32, (hf * 0.03) as u32)
+}
+
+/// Chapter Select: the reached chapters, a page at a time, each with the
+/// difficulty it will be played on (Left / Right change it).
+fn paint_chapters(f: &Fonts, w: u32, h: u32, v: &ChapterView) -> Canvas {
+    let mut c = Canvas::new(w, h);
+    let (wf, hf) = (w as f32, h as f32);
+    c.rect_with(0.0, 0.0, wf, hf, |x, _| {
+        let t = ((x - wf * 0.5) / (wf * 0.5)).abs().min(1.0);
+        [0.035, 0.025, 0.015, 0.94 - 0.06 * t * t]
+    });
+    let cx = wf / 2.0;
+    shadowed(&mut c, f, Face::Cinzel, hf * 0.065, cx, hf * 0.14, "Chapter Select", GOLD);
+    let rule = hf * 0.17;
+    c.line((cx - hf * 0.3, rule), (cx + hf * 0.3, rule), (hf * 0.002).max(1.0), [GOLD[0], GOLD[1], GOLD[2], 0.6]);
+    if v.rows.is_empty() {
+        shadowed(&mut c, f, Face::Belleza, hf * 0.034, cx, hf * 0.42, "No chapters reached yet.", NOTE);
+        shadowed(&mut c, f, Face::Belleza, hf * 0.028, cx, hf * 0.48, "Play the story: each chapter you reach opens here for its difficulty and every easier one.", DIM);
+    }
+    // Two columns: the chapter left, its difficulty right.
+    let name_x = cx - hf * 0.62;
+    let level_x = cx + hf * 0.5;
+    for (k, (label, level, more)) in v.rows.iter().enumerate().skip(v.top).take(CHAPTER_ROWS) {
+        let i = k - v.top;
+        let lit = k == v.cursor;
+        let y = hf * (CH_LIST_Y + CH_STEP * i as f32) + hf * 0.012;
+        if lit {
+            c.rect(name_x - hf * 0.03, y - hf * 0.04, (level_x - name_x) + hf * 0.24, hf * 0.054, [GOLD[0] * 0.3, GOLD[1] * 0.25, GOLD[2] * 0.15, 0.55]);
+        }
+        let mut s = hf * if lit { 0.036 } else { 0.032 };
+        while s > hf * 0.02 && Canvas::measure(f, Face::Cinzel, s, label) > (level_x - name_x) - hf * 0.2 {
+            s *= 0.92;
+        }
+        let o = (s * 0.06).max(1.0);
+        c.text(f, Face::Cinzel, s, name_x + o, y + o, label, SHADOW);
+        c.text(f, Face::Cinzel, s, name_x, y, label, if lit { LIT } else { DIM });
+        let shown = if lit && *more { format!("\u{2039}  {level}  \u{203a}") } else { level.clone() };
+        shadowed(&mut c, f, Face::Belleza, hf * 0.03, level_x, y, &shown, if lit { GOLD } else { DIM });
+    }
+    if v.rows.len() > CHAPTER_ROWS {
+        let more = format!("{}-{} of {}", v.top + 1, (v.top + CHAPTER_ROWS).min(v.rows.len()), v.rows.len());
+        shadowed(&mut c, f, Face::Belleza, hf * 0.024, cx, hf * (CH_LIST_Y + CH_STEP * CHAPTER_ROWS as f32), &more, DIM);
+    }
+    shadowed(&mut c, f, Face::Belleza, hf * 0.027, cx, hf * 0.86, "A chapter opens on the difficulty you reached it on and every easier one", NOTE);
+    shadowed(&mut c, f, Face::Belleza, hf * 0.025, cx, hf * 0.91, "Up / Down: chapter   Left / Right: difficulty   Cross / Enter: play   Circle / Esc: back", DIM);
+    c
 }
 
 /// The assign screen: four seats; each controller (or the keyboard) sits
@@ -884,12 +1257,49 @@ mod tests {
     }
 
     #[test]
+    fn chapter_screen_picks_open_levels_only() {
+        use crate::chapter_unlocks::allowed;
+        let list = vec![
+            Entry { chapter: 0, label: "1. A".into(), levels: allowed(Some(3)) },
+            Entry { chapter: 4, label: "5. B".into(), levels: allowed(None) },
+        ];
+        let mut s = ChapterScreen::default();
+        // Starts on the hardest open level.
+        assert_eq!(s.step(&list, btn::CROSS), Ok(Some((0, Some(Level::Hard)))));
+        s.step(&list, btn::LEFT).unwrap();
+        assert_eq!(s.step(&list, btn::CROSS), Ok(Some((0, Some(Level::Normal)))));
+        // Right past the hardest wraps to the easiest, never beyond Hard.
+        s.step(&list, btn::RIGHT).unwrap();
+        s.step(&list, btn::RIGHT).unwrap();
+        assert_eq!(s.step(&list, btn::CROSS), Ok(Some((0, Some(Level::Story)))));
+        s.step(&list, btn::DOWN).unwrap();
+        s.step(&list, btn::RIGHT).unwrap();
+        assert_eq!(s.step(&list, btn::CROSS), Ok(Some((4, None))), "an old checkpoint: as saved only");
+        assert_eq!(s.step(&list, btn::CIRCLE), Err(()));
+        assert_eq!(s.view(&list).rows[0].1, "Story");
+    }
+
+    #[test]
+    fn offer_lists_and_word() {
+        assert_eq!(Offer::default().items().first(), Some(&Item::Story));
+        let solo = Offer { coop: false, endless: true, chapters: false };
+        assert_eq!(solo.items(), vec![Item::Endless, Item::Back]);
+        assert!(!Offer { coop: false, endless: false, chapters: false }.any());
+    }
+
+    #[test]
     fn pointer_hits_each_line() {
-        for i in 0..Item::ALL.len() {
-            assert_eq!(hit((0.5, LIST_Y + STEP * i as f32)), Some(i));
+        for n in [4, 6, 8] {
+            let (_, y0, st) = layout(n);
+            for i in 0..n {
+                assert_eq!(hit((0.5, y0 + st * i as f32), n), Some(i));
+            }
+            assert_eq!(hit((0.1, y0), n), None);
+            assert_eq!(hit((0.5, y0 - st), n), None);
         }
-        assert_eq!(hit((0.1, LIST_Y)), None);
-        assert_eq!(hit((0.5, LIST_Y - STEP)), None);
+        // Everything fits above the note line with all 8 entries.
+        let (_, y0, st) = layout(8);
+        assert!(y0 + st * 8.0 < 0.85);
     }
 
     /// `SOR_MENU_SHOTS=dir cargo test -p reforged coop_menu_shots -- --ignored`
@@ -906,10 +1316,19 @@ mod tests {
             e.set_depth(png::BitDepth::Eight);
             e.write_header().unwrap().write_image_data(&c.bytes()).unwrap();
         };
-        save(&paint_screen(&f, sw, sh, 1, false), "coop-screen.png");
-        save(&paint_screen(&f, sw, sh, 0, true), "coop-screen-p2.png");
+        let coop = Offer::default().items();
+        let all = Offer { coop: true, endless: true, chapters: true }.items();
+        save(&paint_screen(&f, sw, sh, &coop, 1, false), "coop-screen.png");
+        save(&paint_screen(&f, sw, sh, &coop, 0, true), "coop-screen-p2.png");
+        save(&paint_screen(&f, sw, sh, &all, 0, false), "more-modes.png");
+        save(&paint_screen(&f, sw, sh, &Offer { coop: false, endless: true, chapters: true }.items(), 1, false), "more-modes-solo.png");
+        save(&paint_banner(&f, sw, sh, 7, Some(12)).0, "endless-banner.png");
+        let rows: Vec<(String, String, bool)> = (1..=14).map(|i| (format!("{i}. Chapter name {i}"), if i < 4 { "Hard".to_string() } else { "Normal".to_string() }, i != 9)).collect();
+        save(&paint_chapters(&f, sw, sh, &ChapterView { rows: rows.clone(), cursor: 2, top: 0 }), "chapter-select.png");
+        save(&paint_chapters(&f, sw, sh, &ChapterView { rows, cursor: 12, top: 5 }), "chapter-select-scrolled.png");
+        save(&paint_chapters(&f, sw, sh, &ChapterView { rows: Vec::new(), cursor: 0, top: 0 }), "chapter-select-empty.png");
         save(&paint_word(&f, [(sw as f32 - sh as f32 * 4.0 / 3.0) / 2.0, 0.0, sh as f32 * 4.0 / 3.0, sh as f32], Line { index: 4, count: 5, lit: true }).0, "coop-word.png");
-        save(&paint_banner(&f, sw, sh, 3).0, "coop-banner.png");
+        save(&paint_banner(&f, sw, sh, 3, None).0, "coop-banner.png");
         let v = Score { score: [2, 1, 0, 0], fighters: 2, round: 4, result: Some(Some(0)), match_winner: None, ready: true };
         save(&paint_versus(&f, sw, sh, v).0, "versus-round.png");
         save(&paint_versus(&f, sw, sh, Score { score: [3, 1, 0, 0], match_winner: Some(0), ..v }).0, "versus-match.png");

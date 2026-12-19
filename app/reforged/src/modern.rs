@@ -53,8 +53,13 @@ pub enum Id {
     Popups,
     ShowStats,
     HChapters,
+    ChapterSave,
     Chapter,
+    ChapterLevel,
     ChapterGo,
+    HModes,
+    EndlessTitle,
+    ChapterTitle,
     HBenchmark,
     BenchRun,
     BenchLast,
@@ -78,7 +83,9 @@ pub enum Action {
     Photo,
     OpenShots,
     Stats,
-    Chapter(usize),
+    /// Chapter (index into `chapters`) and the difficulty to replay it
+    /// on (None: as the checkpoint was kept).
+    Chapter(usize, Option<sor_machine::difficulty::Level>),
     Benchmark,
     VrRecenter,
 }
@@ -164,8 +171,13 @@ pub const ROWS: &[Row] = &[
     Row { id: Id::Popups, label: "Achievement pop-ups", help: "A short note in the corner when you earn an achievement. Achievements and stats are kept on this PC (achievements.ini beside the game) and never change the game.", kind: Kind::Choice(POPUPS) },
     Row { id: Id::ShowStats, label: "Achievements and lifetime stats", help: "Shows what you have earned and your totals.", kind: Kind::Action("Show") },
     Row { id: Id::HChapters, label: "Chapter select", help: "", kind: Kind::Header },
-    Row { id: Id::Chapter, label: "Chapter", help: "Any chapter you have reached on this PC. When a chapter begins the game keeps a checkpoint of it (in the snapshots\\chapters folder); playing one puts you back at that chapter's start, with the difficulty, weapons and progress you had then.", kind: Kind::Choice(&[]) },
+    Row { id: Id::ChapterSave, label: "Keep chapter checkpoints", help: "When a chapter begins the game keeps a checkpoint of it (in the snapshots\\chapters folder) and unlocks it in the chapter select for the difficulty you are playing and every easier one. Off: no checkpoints are kept and nothing new unlocks (the ones you have stay). The game itself plays the same either way.", kind: Kind::Toggle },
+    Row { id: Id::Chapter, label: "Chapter", help: "Any chapter you have reached on this PC. Playing one puts you back at that chapter's start, with the weapons and progress you had then.", kind: Kind::Choice(&[]) },
+    Row { id: Id::ChapterLevel, label: "Difficulty", help: "The difficulty to replay the chapter on. A chapter opens on the difficulty you reached it on and every easier one: reach it on Hard and it replays on Story, Easy, Normal or Hard. As saved: a checkpoint kept before unlocks existed, played on the difficulty inside it (reach the chapter again to open the others). Enemies already standing when the checkpoint was kept keep their old strength; everything after follows the new difficulty.", kind: Kind::Choice(&[]) },
     Row { id: Id::ChapterGo, label: "Play this chapter", help: "Plays the chosen chapter from its start. The run you are in is left as it was saved, and the next save of the replayed chapter goes to a new save file, so it never overwrites the playthrough it came from.", kind: Kind::Action("Start") },
+    Row { id: Id::HModes, label: "Extra modes", help: "", kind: Kind::Header },
+    Row { id: Id::EndlessTitle, label: "Endless Arena on the title", help: "Adds Endless Arena to the title menu's More Modes screen: you alone in the first arena against waves of gladiators that never end, one more each wave, until you fall. Your best wave is kept. Off: the entry is gone (the co-op modes stay under their own F1 switch).", kind: Kind::Toggle },
+    Row { id: Id::ChapterTitle, label: "Chapter select on the title", help: "Adds Chapter Select to the title menu's More Modes screen, the same list and difficulty choice as the rows above. Off: only here in F1.", kind: Kind::Toggle },
     Row { id: Id::HBenchmark, label: "Benchmark", help: "", kind: Kind::Header },
     Row { id: Id::BenchRun, label: "Run the benchmark", help: "Plays 30 seconds from your quick save (F5) with no input, the same every time, and reports the average frame rate and the 1% lows, to compare settings. The game goes back to where it was afterwards.", kind: Kind::Action("Run") },
     Row { id: Id::BenchLast, label: "Last result", help: "The latest benchmark result (all results are in benchmarks.txt beside the game).", kind: Kind::Choice(&[]) },
@@ -223,6 +235,16 @@ pub struct Modern {
     pub chapter: usize,
     /// Chapters reached in the saves (filled by the game), with names.
     pub chapters: Vec<(u8, String)>,
+    /// Per entry of `chapters`: the difficulties it is open on, easiest
+    /// first (filled by the game, `crate::chapter_unlocks`).
+    pub chapter_levels: Vec<Vec<Option<sor_machine::difficulty::Level>>>,
+    /// Difficulty picked for the chapter (index into its levels).
+    pub chapter_level: usize,
+    /// Keep chapter checkpoints and unlocks.
+    pub chapter_save: bool,
+    /// Endless Arena and Chapter Select on the title's More Modes screen.
+    pub endless_title: bool,
+    pub chapter_title: bool,
     /// Latest benchmark line.
     pub bench_last: String,
     /// VR headset (OpenXR) at start, world scale (index into
@@ -272,6 +294,11 @@ impl Default for Modern {
             parry: 0,
             chapter: 0,
             chapters: Vec::new(),
+            chapter_levels: Vec::new(),
+            chapter_level: usize::MAX,
+            chapter_save: true,
+            endless_title: true,
+            chapter_title: true,
             bench_last: String::new(),
             vr: 2,
             vr_fovea: 1,
@@ -376,6 +403,9 @@ impl Modern {
                 "vr_sword_roll" => m.vr_sword_roll = v.parse::<f32>().ok().filter(|r| r.is_finite()).unwrap_or(0.0),
                 "vr_turn" => m.vr_turn = VR_TURN_KEYS.iter().position(|x| x.eq_ignore_ascii_case(v)).unwrap_or(0) as u8,
                 "parry" => m.parry = pick(PARRY, v),
+                "chapter_checkpoints" => m.chapter_save = on(v),
+                "endless_arena_title" => m.endless_title = on(v),
+                "chapter_select_title" => m.chapter_title = on(v),
                 "subtitle_size" => {
                     let p = v.trim_end_matches('%').trim().parse::<u32>().unwrap_or(100);
                     m.sub_size = SUB_PERCENT.iter().position(|&x| x == p).unwrap_or(0) as u8;
@@ -434,7 +464,11 @@ impl Modern {
              parry = {}\n\
              # subtitles in movies and cutscenes: size 100 (original), 125, 150, 175; background off, light, dark, solid\n\
              subtitle_size = {}\n\
-             subtitle_background = {}\n",
+             subtitle_background = {}\n\
+             # chapter checkpoints + unlocks; Endless Arena / Chapter Select on the title's More Modes screen\n\
+             chapter_checkpoints = {}\n\
+             endless_arena_title = {}\n\
+             chapter_select_title = {}\n",
             self.shake,
             sor_render::access::COLOUR_FILTERS[self.filter as usize % sor_render::access::COLOUR_FILTERS.len()],
             self.filter_strength * 100.0,
@@ -461,6 +495,9 @@ impl Modern {
             PARRY[self.parry.min(3) as usize].to_ascii_lowercase(),
             SUB_PERCENT[self.sub_size.min(3) as usize],
             SUB_BACK_KEYS[self.sub_back.min(3) as usize],
+            oo(self.chapter_save),
+            oo(self.endless_title),
+            oo(self.chapter_title),
         )
     }
 
@@ -498,6 +535,10 @@ impl Modern {
             Id::Popups => b(self.popups),
             Id::Parry => self.parry as f32,
             Id::Chapter => self.chapter as f32,
+            Id::ChapterLevel => self.level_index() as f32,
+            Id::ChapterSave => b(self.chapter_save),
+            Id::EndlessTitle => b(self.endless_title),
+            Id::ChapterTitle => b(self.chapter_title),
             Id::Vr => self.vr as f32,
             Id::VrFovea => self.vr_fovea as f32,
             Id::VrScale => self.vr_scale as f32,
@@ -530,7 +571,7 @@ impl Modern {
                         Id::OpenShots => Some(Action::OpenShots),
                         Id::ShowStats => Some(Action::Stats),
                         Id::ChapterGo if !self.chapters.is_empty() => {
-                            Some(Action::Chapter(self.chapter))
+                            Some(Action::Chapter(self.chapter, self.picked_level()))
                         }
                         Id::BenchRun => Some(Action::Benchmark),
                         Id::VrRecenter => Some(Action::VrRecenter),
@@ -542,6 +583,8 @@ impl Modern {
             Kind::Choice(c) => {
                 let n = if id == Id::Chapter {
                     self.chapters.len()
+                } else if id == Id::ChapterLevel {
+                    self.levels().len()
                 } else {
                     c.len()
                 };
@@ -574,7 +617,15 @@ impl Modern {
             Id::Screenshots => self.screenshot_key = on,
             Id::Popups => self.popups = on,
             Id::Parry => self.parry = i.min(PARRY.len() - 1) as u8,
-            Id::Chapter => self.chapter = i.min(self.chapters.len().saturating_sub(1)),
+            Id::Chapter => {
+                self.chapter = i.min(self.chapters.len().saturating_sub(1));
+                // A new chapter: its hardest open difficulty.
+                self.chapter_level = usize::MAX;
+            }
+            Id::ChapterLevel => self.chapter_level = i.min(self.levels().len().saturating_sub(1)),
+            Id::ChapterSave => self.chapter_save = on,
+            Id::EndlessTitle => self.endless_title = on,
+            Id::ChapterTitle => self.chapter_title = on,
             Id::Vr => self.vr = i.min(2) as u8,
             Id::VrFovea => self.vr_fovea = i.min(2) as u8,
             Id::VrTurn => self.vr_turn = i.min(VR_TURNS.len() - 1) as u8,
@@ -599,6 +650,10 @@ impl Modern {
                 Some((_, n)) => n.clone(),
                 None => "No chapters reached yet".into(),
             },
+            (Id::ChapterLevel, _) => match self.levels().get(self.level_index()) {
+                Some(l) => crate::chapter_unlocks::level_label(*l).into(),
+                None => "-".into(),
+            },
             (Id::BenchLast, _) => {
                 if self.bench_last.is_empty() {
                     "Not run yet".into()
@@ -622,10 +677,26 @@ impl Modern {
         match id {
             Id::FilterStrength => self.filter == 0,
             Id::CrosshairColour | Id::CrosshairSize => self.crosshair == 0,
-            Id::Chapter | Id::ChapterGo => self.chapters.is_empty(),
+            Id::Chapter | Id::ChapterLevel | Id::ChapterGo => self.chapters.is_empty(),
             Id::VrScale | Id::VrPitch | Id::VrGestures | Id::VrSword | Id::VrProps | Id::VrTurn | Id::VrFovea | Id::VrRecenter => self.vr == 0,
             _ => false,
         }
+    }
+
+    /// The open difficulties of the chapter picked in the menu.
+    pub fn levels(&self) -> &[Option<sor_machine::difficulty::Level>] {
+        self.chapter_levels.get(self.chapter).map_or(&[], |v| v.as_slice())
+    }
+
+    /// The picked difficulty's index (the hardest open one until one is
+    /// picked).
+    fn level_index(&self) -> usize {
+        self.chapter_level.min(self.levels().len().saturating_sub(1))
+    }
+
+    /// The difficulty to replay the picked chapter on.
+    pub fn picked_level(&self) -> Option<sor_machine::difficulty::Level> {
+        self.levels().get(self.level_index()).copied().flatten()
     }
 
     /// VR snap-turn step in degrees (0: smooth turning).
@@ -676,6 +747,32 @@ mod tests {
         let o = Modern::parse("subtitle_size = 175%\nsubtitle_background = light");
         assert_eq!((o.sub_size, o.sub_back), (3, 1));
         assert_eq!(Modern::parse("subtitle_size = 130").sub_size, 0);
+    }
+
+    #[test]
+    fn extra_modes_round_trip() {
+        let m = Modern::default();
+        assert!(m.chapter_save && m.endless_title && m.chapter_title);
+        let mut m = Modern::default();
+        (m.chapter_save, m.endless_title, m.chapter_title) = (false, false, true);
+        let n = Modern::parse(&m.to_ini());
+        assert_eq!((n.chapter_save, n.endless_title, n.chapter_title), (false, false, true));
+    }
+
+    #[test]
+    fn chapter_difficulty_row() {
+        use sor_machine::difficulty::Level;
+        let mut m = Modern::default();
+        m.chapters = vec![(0, "1. A".into()), (3, "4. B".into())];
+        m.chapter_levels = vec![crate::chapter_unlocks::allowed(Some(3)), vec![None]];
+        assert_eq!(m.picked_level(), Some(Level::Hard), "the hardest open level first");
+        m.step(Id::ChapterLevel, 1);
+        assert_eq!(m.picked_level(), Some(Level::Story));
+        m.step(Id::Chapter, 1);
+        assert_eq!(m.picked_level(), None);
+        assert_eq!(m.text(Id::ChapterLevel), "As saved");
+        m.step(Id::ChapterGo, 0);
+        assert_eq!(m.take_action(), Some(Action::Chapter(1, None)));
     }
 
     #[test]
