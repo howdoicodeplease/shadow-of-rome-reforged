@@ -121,6 +121,10 @@ struct Gpu {
     browser_ui: crate::ui::UiPass,
     /// The "Starting new game" card (`starting`).
     start_ui: crate::ui::UiPass,
+    /// The loading card with a picture and a fact (`loading_facts`), and
+    /// its moving "Loading" line.
+    loading_ui: crate::ui::UiPass,
+    loading_label_ui: crate::ui::UiPass,
     diff_ui: crate::ui::UiPass,
     /// The lock-on marker, and where and how big it was last drawn.
     marker_ui: crate::ui::UiPass,
@@ -286,6 +290,10 @@ struct Game {
     /// Leaving the title: a card until the game is in (`starting`).
     start_card: crate::starting::StartCard,
     start_shown: bool,
+    /// Loading screens with Roman pictures and facts (`loading_facts`);
+    /// its opacity this frame (0 = not drawn).
+    loading_card: crate::loading_facts::LoadingCard,
+    loading_alpha: f32,
     /// Octavianus missions skip (`sor_machine::octavian`) and its recap
     /// card; the game waits while the card is up.
     octavian: Option<sor_machine::octavian::Handle>,
@@ -609,6 +617,8 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         browser_shown: false,
         start_card: crate::starting::StartCard::new(),
         start_shown: false,
+        loading_card: crate::loading_facts::LoadingCard::new(&crate::display::game_folder()),
+        loading_alpha: 0.0,
         octavian,
         recap: crate::octavian_recap::Recap::new(),
         recap_pad_held: true,
@@ -781,6 +791,8 @@ impl Game {
         let diff_ui = crate::ui::UiPass::new(&device, config.format);
         let browser_ui = crate::ui::UiPass::new(&device, config.format);
         let start_ui = crate::ui::UiPass::new(&device, config.format);
+        let loading_ui = crate::ui::UiPass::new(&device, config.format);
+        let loading_label_ui = crate::ui::UiPass::new(&device, config.format);
         let marker_ui = crate::ui::UiPass::new(&device, config.format);
         let coop_ui = crate::ui::UiPass::new(&device, config.format);
         let tag_ui: Vec<crate::ui::UiPass> = (0..4).map(|_| crate::ui::UiPass::new(&device, config.format)).collect();
@@ -906,6 +918,8 @@ impl Game {
             diff_ui,
             browser_ui,
             start_ui,
+            loading_ui,
+            loading_label_ui,
             marker_ui,
             marker_at: None,
             tag_ui,
@@ -2917,6 +2931,28 @@ impl Game {
             gpu.start_ui.upload(&gpu.rt.device, &gpu.rt.queue, &canvas, x, y);
         }
         self.start_shown = self.start_card.active();
+        // Loading screens: starting a game, seamless travel holding the
+        // picture, or the game sitting between areas behind a full fade
+        // (the original black "Now Loading").
+        let between = self.boot.machine().is_some_and(|m| sor_machine::transition::covered(m));
+        let loading = if let Some(what) = self.start_card.what() {
+            Some(what)
+        } else if self.travel.active || between {
+            Some("Loading")
+        } else {
+            None
+        };
+        let online = self.online.is_some();
+        self.loading_card.update(self.display.loading_facts && !online, loading, self.start_card.active(), w, h);
+        if let Some((cw, ch, bytes)) = self.loading_card.take_upload() {
+            gpu.loading_ui.upload_bytes(&gpu.rt.device, &gpu.rt.queue, cw, ch, bytes, 0, 0);
+        }
+        self.loading_alpha = self.loading_card.alpha();
+        if self.loading_alpha > 0.0 {
+            if let Some((canvas, x, y)) = self.loading_card.paint_label(w, h) {
+                gpu.loading_label_ui.upload(&gpu.rt.device, &gpu.rt.queue, &canvas, x, y);
+            }
+        }
         let want = if self.settings.open || self.resume_hold > 0 {
             UiShown::Panel(w, h)
         } else if self.recap.active() {
@@ -3327,6 +3363,7 @@ impl Game {
             || self.diff_shown
             || self.browser_shown
             || self.start_shown
+            || self.loading_alpha > 0.0
             || self.title_shown.0
             || self.coop_menu_shown
             || self.lobby_shown
@@ -3374,6 +3411,7 @@ impl Game {
         let title_pulse = self.title.as_ref().map_or(1.0, |t| t.pulse);
         let browser_shown = self.browser_shown;
         let start_shown = self.start_shown;
+        let loading_alpha = self.loading_alpha;
         let lobby_shown = self.lobby_shown;
         let dbg = &self.debug;
         let _busy = crate::bootlog::open().then(|| crate::bootlog::Busy::new("drawing and showing the picture"));
@@ -3477,6 +3515,13 @@ impl Game {
                 // goes dark around the card.
                 let size = (gpu.config.width, gpu.config.height);
                 gpu.start_ui.draw(&gpu.rt.queue, &mut enc, &view, size, 1.0);
+            }
+            if loading_alpha > 0.0 {
+                // The loading card covers the whole window (a picture and
+                // a fact about Rome, `loading_facts`).
+                let size = (gpu.config.width, gpu.config.height);
+                gpu.loading_ui.draw_alpha(&gpu.rt.queue, &mut enc, &view, size, 0.0, loading_alpha);
+                gpu.loading_label_ui.draw_alpha(&gpu.rt.queue, &mut enc, &view, size, 0.0, loading_alpha);
             }
             match ui_shown {
                 UiShown::Panel(..) => {

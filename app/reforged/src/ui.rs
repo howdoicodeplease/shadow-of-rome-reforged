@@ -485,8 +485,15 @@ impl UiPass {
 
     /// Uploads a new canvas to show at window pixel (x, y).
     pub fn upload(&mut self, device: &gpu::Device, queue: &gpu::Queue, canvas: &Canvas, x: u32, y: u32) {
-        let size = gpu::Extent3d { width: canvas.w, height: canvas.h, depth_or_array_layers: 1 };
-        let fits = self.tex.as_ref().is_some_and(|(t, _)| t.width() == canvas.w && t.height() == canvas.h);
+        self.upload_bytes(device, queue, canvas.w, canvas.h, &canvas.bytes(), x, y);
+    }
+
+    /// Uploads premultiplied RGBA8 pixels (`w` x `h`) to show at window
+    /// pixel (x, y).
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_bytes(&mut self, device: &gpu::Device, queue: &gpu::Queue, w: u32, h: u32, bytes: &[u8], x: u32, y: u32) {
+        let size = gpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
+        let fits = self.tex.as_ref().is_some_and(|(t, _)| t.width() == w && t.height() == h);
         if !fits {
             let tex = device.create_texture(&gpu::TextureDescriptor {
                 label: Some("ui"),
@@ -518,15 +525,15 @@ impl UiPass {
                 origin: gpu::Origin3d::ZERO,
                 aspect: gpu::TextureAspect::All,
             },
-            &canvas.bytes(),
+            bytes,
             gpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(canvas.w * 4),
-                rows_per_image: Some(canvas.h),
+                bytes_per_row: Some(w * 4),
+                rows_per_image: Some(h),
             },
             size,
         );
-        self.rect = [x, y, canvas.w, canvas.h];
+        self.rect = [x, y, w, h];
     }
 
     /// Moves the uploaded canvas to window pixel (x, y) (no new upload).

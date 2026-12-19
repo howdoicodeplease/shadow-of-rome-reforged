@@ -84,6 +84,11 @@ impl StartCard {
         self.run.is_some()
     }
 
+    /// What the card says ("Starting new game"), while up.
+    pub fn what(&self) -> Option<&'static str> {
+        self.run.as_ref().map(|r| r.what)
+    }
+
     /// Just started, not on screen yet: run no more ticks before drawing.
     pub fn fresh(&self) -> bool {
         self.fresh

@@ -46,6 +46,7 @@ mod timing;
 mod gamepad;
 mod input;
 mod launcher;
+mod loading_facts;
 mod launcher_ui;
 mod menus;
 mod minimap;

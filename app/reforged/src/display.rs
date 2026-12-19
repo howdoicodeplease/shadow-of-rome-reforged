@@ -600,6 +600,9 @@ pub struct Display {
     pub skip_logos: bool,
     /// Skip the opening movie before the title menu (`skip_intro`).
     pub skip_intro: bool,
+    /// Long loads show a picture and a fact about ancient Rome
+    /// (`loading_facts`, see `loading_facts.rs`). On by default.
+    pub loading_facts: bool,
     /// How each of the game's full-screen effects is drawn, in
     /// `Effect::ALL` order (all off by default; was all on: the
     /// original look); switched live from the settings menu.
@@ -887,6 +890,7 @@ impl Display {
             fast_decompress: true,
             skip_logos: true,
             skip_intro: false,
+            loading_facts: true,
             effects: Default::default(),
             effect_strength: [1.0; Effect::ALL.len()],
             game_fx: [false; GAME_FX.len()],
@@ -1321,6 +1325,7 @@ impl Display {
                 "renderer" if v.trim().eq_ignore_ascii_case("pc") => self.pc_frame = true,
                 "skip_logos" => self.skip_logos = !matches!(v.to_ascii_lowercase().as_str(), "off" | "false" | "0"),
                 "skip_intro" => self.skip_intro = matches!(v.to_ascii_lowercase().as_str(), "on" | "true" | "1"),
+                "loading_facts" => self.loading_facts = !matches!(v.to_ascii_lowercase().as_str(), "off" | "false" | "0"),
                 "renderer" => match crate::startup::Renderer::parse(v) {
                     Some(r) => self.startup.renderer = r,
                     None => eprintln!("display.ini: unknown renderer {v}"),
@@ -1704,6 +1709,8 @@ impl Display {
              # at start: skip the content warning and Capcom logo (on/off), skip the opening movie (on/off)\n\
              skip_logos = {}\n\
              skip_intro = {}\n\
+             # loading screens: on shows a picture and a fact about ancient Rome while the game loads (off = no card)\n\
+             loading_facts = {}\n\
              # what draws the game: native (the new PC renderer) or ps2 (the PS2 graphics translation)\n\
              renderer = {}\n\
              # the native renderer's systems: all, or a list such as model:native,stage:native\n\
@@ -1820,6 +1827,7 @@ impl Display {
             if self.fast_decompress { "on" } else { "off" },
             if self.skip_logos { "on" } else { "off" },
             if self.skip_intro { "on" } else { "off" },
+            if self.loading_facts { "on" } else { "off" },
             self.startup.renderer.name(),
             if self.startup.native_systems.trim().is_empty() { "all" } else { self.startup.native_systems.trim() },
             self.startup.api.name(),
@@ -2214,6 +2222,7 @@ ambient_occlusion = ray-traced
             fast_decompress: true,
             skip_logos: true,
             skip_intro: false,
+            loading_facts: true,
             effects: Default::default(),
             effect_strength: [1.0; Effect::ALL.len()],
             game_fx: [false; GAME_FX.len()],

@@ -321,6 +321,9 @@ enum Item {
     /// Skip the warning and logo / the opening movie at start.
     SkipLogos,
     SkipIntro,
+    /// Pictures and facts about Rome on loading screens
+    /// (`Display::loading_facts`).
+    LoadingFacts,
     /// What draws the game, the graphics API and the debug tools, from the
     /// next start (`Display::startup`, see `crate::startup`).
     GfxRenderer,
@@ -468,7 +471,7 @@ fn group_of(tab: usize, item: Item) -> Option<&'static str> {
             SetupPreset => "Quick setup",
             Skip | Octavianus | OctCutscenes | OctRecap | OctCoins => "Story",
             TravelMap | TravelHub | MiniMap | MiniMapSize | MiniMapRange => "Maps",
-            SeamlessTravel | InstantFades | FastTransitions | FastDecompress | SkipLogos | SkipIntro => "Loading",
+            SeamlessTravel | InstantFades | FastTransitions | FastDecompress | SkipLogos | SkipIntro | LoadingFacts => "Loading",
             Language | Hz | Delta => "Region and speed",
             _ => return None,
         }),
@@ -657,6 +660,7 @@ const SETUP_ROWS: &[(Item, [Option<&str>; 5])] = {
         (Item::FastTransitions, all("Off", "On")),
         (Item::FastDecompress, all("Off", "On")),
         (Item::SkipLogos, all("Off", "On")),
+        (Item::LoadingFacts, all("Off", "On")),
         (Item::Delta, [Some("Off"), N, N, N, N]),
         (Item::GfxRenderer, [N, Some("Native"), Some("Native"), Some("Native"), Some("Native")]),
         (Item::MoreSaves, all("Off", "On")),
@@ -995,6 +999,7 @@ fn base_items(tab: usize) -> Vec<Item> {
             FastDecompress,
             SkipLogos,
             SkipIntro,
+            LoadingFacts,
             Header("Renderer"),
             GfxRenderer,
             GfxApi,
@@ -2001,6 +2006,7 @@ impl SettingsMenu {
                 d.skip_logos = !d.skip_logos;
                 self.say("Used from the next start.");
             }
+            Item::LoadingFacts => d.loading_facts = !d.loading_facts,
             Item::SkipIntro => {
                 d.skip_intro = !d.skip_intro;
                 self.say("Used from the next start.");
@@ -3771,6 +3777,7 @@ fn save(item: Item, ctx: &mut Ctx) {
         | Item::FastDecompress
         | Item::SkipLogos
         | Item::SkipIntro
+        | Item::LoadingFacts
         | Item::GfxRenderer
         | Item::GfxApi
         | Item::DebugTools
@@ -3954,6 +3961,7 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::FastDecompress => "Fast loading (decompression)".into(),
         Item::SkipLogos => "Skip warning and logo".into(),
         Item::SkipIntro => "Skip opening movie".into(),
+        Item::LoadingFacts => "Loading screen facts".into(),
         Item::GfxRenderer => "Renderer".into(),
         Item::GfxApi => "Graphics API".into(),
         Item::DebugTools => "Debug tools".into(),
@@ -4255,6 +4263,7 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         Item::FastDecompress => on_off(d.fast_decompress),
         Item::SkipLogos => on_off(d.skip_logos),
         Item::SkipIntro => on_off(d.skip_intro),
+        Item::LoadingFacts => on_off(d.loading_facts),
         Item::GfxRenderer => d.startup.renderer.label().into(),
         Item::GfxApi => d.startup.api.label().into(),
         Item::DebugTools => on_off(d.startup.debug_tools),
@@ -4417,6 +4426,7 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::Hz => "The game's own speed, not your screen's refresh rate: 60 Hz is the smooth mode, 50 Hz the original European speed. From the next start. Frames shown a second follow Frame rate cap, VSync and In-between frames.".into(),
         Item::Delta => "Below 60 fps the game keeps its real speed: it runs every 60 Hz step it owes, so gravity, timers, AI and the camera all behave exactly as at 60. Off: the game slows down instead, as on the PS2. Above 60 fps, see In-between frames.".into(),
         Item::SkipLogos => "At start, goes past the content warning and the Capcom logo. Off shows them as the PS2 did. From the next start.".into(),
+        Item::LoadingFacts => "While the game loads for more than a moment (starting a game, a slow area change), shows a painting of ancient Rome and a short historical fact instead of a still or black screen. Off: no card, loading looks as before.".into(),
         Item::SkipIntro => "At start, goes straight to the title menu without the opening movie (it still plays on the title screen when you leave it alone). From the next start.".into(),
         Item::FastDecompress => "Unpacks the game's data at PC speed instead of running the PS2 routine step by step: the same data, loads about ten times quicker. Off loads at the original speed.".into(),
         Item::InstantFades => "Instant: the black fades and wipes between screens (title, menus, options, areas) finish at once, and where the screen would sit black the last picture stays instead. Screens move on sooner. Original: the PS2's fades and wipes.".into(),
