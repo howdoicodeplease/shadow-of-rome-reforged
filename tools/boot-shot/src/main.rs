@@ -35,6 +35,10 @@ fn main() {
     let mut skip_events = false;
     let mut orbit = false;
     let mut first_person = false;
+    // `--vr-hands hands|full`: VR hands held still in front of the head
+    // (sor_machine::vr_physical), for a picture of the hands-only body or
+    // the arms reaching.
+    let mut vr_hands: Option<bool> = None;
     let mut snap_at: Option<u64> = None;
     let mut snap_test: Option<u64> = None;
     // Functions to watch (the menu probe): each frame they run is logged.
@@ -124,6 +128,7 @@ fn main() {
             "--skip-events" => skip_events = true,
             "--orbit" => orbit = true,
             "--first-person" => first_person = true,
+            "--vr-hands" => vr_hands = it.next().map(|v| v != "full"),
             "--snap-at" => snap_at = it.next().and_then(|v| v.parse().ok()),
             "--snap-test" => snap_test = it.next().and_then(|v| v.parse().ok()),
             "--mods" => mods_dir = it.next().map(PathBuf::from),
@@ -235,6 +240,14 @@ fn main() {
         print!("{}", md.report());
         md.write_report();
     }
+    let vr_phys = vr_hands.map(|hands_only| {
+        let h = sor_machine::vr_physical::Handle::default();
+        h.set_sword(true);
+        h.set_hands_only(hands_only);
+        h.set_log(true);
+        sor_machine::vr_physical::install(boot.machine().expect("machine"), h.clone());
+        h
+    });
     if let Some(lv) = parry {
         let h = sor_machine::parry::Handle::default();
         h.set(sor_machine::parry::Timing::from_u32(lv));
@@ -467,7 +480,23 @@ fn main() {
             m.menu.calls.clear();
             m.menu.seen = None;
         }
+        if let Some(h) = &vr_phys {
+            use sor_machine::vr_physical::{Input, Pose};
+            // Hands at chest height in front, grips pointing forward.
+            let q = [0.0, 0.0, 0.0, 1.0];
+            h.feed(Some(Input {
+                head: Some(Pose { pos: [0.0; 3], rot: q }),
+                hands: [Some(Pose { pos: [-0.22, -0.12, -0.5], rot: q }), Some(Pose { pos: [0.22, -0.12, -0.5], rot: q })],
+                grip: [0.0; 2],
+                units_per_metre: 100.0,
+            }));
+        }
         let o = boot.frame();
+        if let Some(h) = &vr_phys {
+            for l in h.take_log() {
+                println!("VRP f{f} {l}");
+            }
+        }
         if ram_dumps.contains(&(f as u64)) {
             if let Some(m) = boot.machine() {
                 let b: Vec<u8> = (0..0x0200_0000u32).map(|a| m.ram.rd(a)).collect();

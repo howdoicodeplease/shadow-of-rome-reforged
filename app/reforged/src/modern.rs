@@ -71,6 +71,7 @@ pub enum Id {
     VrGestures,
     VrSword,
     VrProps,
+    VrBody,
     VrTurn,
     VrFovea,
     VrRecenter,
@@ -119,6 +120,7 @@ const VR_FOVEA_KEYS: [&str; 3] = ["off", "eye", "fixed"];
 /// World scale: game units per metre of head movement for each choice.
 pub const VR_SCALES: &[&str] = &["Life size", "You are bigger", "You are smaller"];
 /// VR turning on the right stick, and the snap step in degrees (0 smooth).
+pub const VR_BODIES: &[&str] = &["Hands only", "Full body"];
 pub const VR_TURNS: &[&str] = &["Smooth", "Snap 30\u{b0}", "Snap 45\u{b0}"];
 const VR_TURN_KEYS: [&str; 3] = ["smooth", "snap30", "snap45"];
 const VR_SNAP_DEG: [f32; 3] = [0.0, 30.0, 45.0];
@@ -191,6 +193,7 @@ pub const ROWS: &[Row] = &[
     Row { id: Id::VrTurn, label: "VR turning", help: "How the right stick turns you in VR: smoothly, or in quick 30 or 45 degree steps (more comfortable if smooth turning makes you queasy). Needs the Orbit or First person camera.", kind: Kind::Choice(VR_TURNS) },
     Row { id: Id::VrGestures, label: "VR motion gestures", help: "On: raise your left hand in front of you to guard (shield up), swing your right hand to attack, swing either hand while guarding to parry (Parry row sets the timing; Off = no parry). Off: buttons only. Buttons: right trigger attack, right grip pick up, A sub-weapon, B throw, left grip guard, left trigger lock-on, left stick move, right stick turn.", kind: Kind::Toggle },
     Row { id: Id::VrSword, label: "VR physical sword", help: "On: your sword and arms follow your real hands, and a blow lands where the blade actually touches, as hard as you swing it (a slow swing does about half the damage, a fast one up to 1.6 times). Swinging no longer plays an attack animation; the trigger still does the game's own attacks, and their blade follows your hand too. Each swing hits each enemy once. Off: the original attack animations (with VR motion gestures on, a swing plays one).", kind: Kind::Toggle },
+    Row { id: Id::VrBody, label: "VR body", help: "Hands only: like most VR games, your body is hidden and only your hands (with your sword and shield) are shown, exactly where your controllers are. Full body: Agrippa's whole body stays, and his arms reach for your hands as far as they can. Your shadow follows what is shown.", kind: Kind::Choice(VR_BODIES) },
     Row { id: Id::VrProps, label: "VR grab and throw", help: "On: squeeze a grip near a loose weapon, shield, helmet or body part lying around to pick it up in that hand, and let go mid-swing to throw it; it flies, bounces and lands where it falls. Just for fun: thrown things do no damage yet. Off: the original (pick things up with the button).", kind: Kind::Toggle },
     Row { id: Id::SubSize, label: "Subtitle size", help: "Makes subtitles in movies and cutscenes bigger. They grow from where the game puts them and stay on screen. Conversations in a message box keep their size (the box is a fixed picture). Original is the game's size.", kind: Kind::Choice(SUB_SIZES) },
     Row { id: Id::SubBack, label: "Subtitle background", help: "A see-through dark band behind subtitles in movies and cutscenes, so they are easy to read on bright pictures. It fades in and out with the text. Off is the original game (no band).", kind: Kind::Choice(SUB_BACKS) },
@@ -264,6 +267,8 @@ pub struct Modern {
     /// VR physical sword (and arms), VR grab and throw.
     pub vr_sword: bool,
     pub vr_props: bool,
+    /// 0 hands only, 1 full body.
+    pub vr_body: u8,
     /// Turns the drawn sword about its blade (degrees, extras.ini only).
     pub vr_sword_roll: f32,
     /// [`VR_TURNS`] index.
@@ -313,6 +318,7 @@ impl Default for Modern {
             vr_gestures: true,
             vr_sword: true,
             vr_props: true,
+            vr_body: 0,
             vr_sword_roll: 0.0,
             vr_turn: 0,
             sub_size: 0,
@@ -405,6 +411,7 @@ impl Modern {
                 "vr_gestures" => m.vr_gestures = on(v),
                 "vr_physical_sword" => m.vr_sword = on(v),
                 "vr_grab_throw" => m.vr_props = on(v),
+                "vr_body" => m.vr_body = u8::from(v.eq_ignore_ascii_case("full")),
                 "vr_sword_roll" => m.vr_sword_roll = v.parse::<f32>().ok().filter(|r| r.is_finite()).unwrap_or(0.0),
                 "vr_turn" => m.vr_turn = VR_TURN_KEYS.iter().position(|x| x.eq_ignore_ascii_case(v)).unwrap_or(0) as u8,
                 "parry" => m.parry = pick(PARRY, v),
@@ -460,6 +467,8 @@ impl Modern {
              vr_physical_sword = {}\n\
              # turn the drawn sword about its blade, degrees (if it sits wrong in your hand)\n\
              vr_sword_roll = {}\n\
+             # VR body: hands (body hidden, hands where the controllers are) or full (arms reach for your hands)\n\
+             vr_body = {}\n\
              # VR grab and throw loose weapons, shields and body parts with the grips\n\
              vr_grab_throw = {}\n\
              # VR turning on the right stick: smooth, snap30, snap45\n\
@@ -497,6 +506,7 @@ impl Modern {
             oo(self.vr_gestures),
             oo(self.vr_sword),
             self.vr_sword_roll,
+            ["hands", "full"][self.vr_body.min(1) as usize],
             oo(self.vr_props),
             VR_TURN_KEYS[self.vr_turn.min(2) as usize],
             VR_FOVEA_KEYS[self.vr_fovea.min(2) as usize],
@@ -557,6 +567,7 @@ impl Modern {
             Id::VrGestures => b(self.vr_gestures),
             Id::VrSword => b(self.vr_sword),
             Id::VrProps => b(self.vr_props),
+            Id::VrBody => self.vr_body as f32,
             Id::SubSize => self.sub_size as f32,
             Id::SubBack => self.sub_back as f32,
             _ => 0.0,
@@ -648,6 +659,7 @@ impl Modern {
             Id::VrGestures => self.vr_gestures = on,
             Id::VrSword => self.vr_sword = on,
             Id::VrProps => self.vr_props = on,
+            Id::VrBody => self.vr_body = i.min(VR_BODIES.len() - 1) as u8,
             Id::SubSize => self.sub_size = i.min(SUB_SIZES.len() - 1) as u8,
             Id::SubBack => self.sub_back = i.min(SUB_BACKS.len() - 1) as u8,
             _ => {}
@@ -689,7 +701,7 @@ impl Modern {
             Id::FilterStrength => self.filter == 0,
             Id::CrosshairColour | Id::CrosshairSize => self.crosshair == 0,
             Id::Chapter | Id::ChapterLevel | Id::ChapterGo => self.chapters.is_empty(),
-            Id::VrScale | Id::VrPitch | Id::VrGestures | Id::VrSword | Id::VrProps | Id::VrTurn | Id::VrFovea | Id::VrRecenter => self.vr == 0,
+            Id::VrScale | Id::VrPitch | Id::VrGestures | Id::VrSword | Id::VrProps | Id::VrBody | Id::VrTurn | Id::VrFovea | Id::VrRecenter => self.vr == 0,
             _ => false,
         }
     }
@@ -728,6 +740,7 @@ impl Modern {
         phys.set_sword(self.vr_sword);
         phys.set_props(self.vr_props);
         phys.set_roll(self.vr_sword_roll);
+        phys.set_hands_only(self.vr_body == 0);
         sor_render::access::set_colour_filter(self.filter, self.filter_strength);
         sor_render::access::set_hud_scale(self.hud_scale);
         sor_machine::subtitles::global().set(SUB_PERCENT[self.sub_size.min(3) as usize], self.sub_back);
@@ -826,6 +839,10 @@ mod tests {
         (v.vr_sword, v.vr_props, v.vr_sword_roll) = (false, false, 90.0);
         let w = Modern::parse(&v.to_ini());
         assert!(!w.vr_sword && !w.vr_props && w.vr_sword_roll == 90.0);
+        let mut v = Modern::default();
+        assert_eq!(v.vr_body, 0);
+        v.vr_body = 1;
+        assert_eq!(Modern::parse(&v.to_ini()).vr_body, 1);
     }
 
     #[test]

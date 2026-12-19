@@ -277,7 +277,7 @@ fn run(mut s: sor_vr::Session, device: gpu::Device, remote: sor_render::thread::
         let dt = (frame.period_ns as f32 * 1e-9).clamp(0.001, 0.05);
         let parried = sor_machine::parry::global().parried();
         let units = f32::from_bits(live.units_bits.load(Ordering::Relaxed));
-        let physical = phys.sword() || phys.props();
+        let physical = phys.sword() || phys.props() || phys.hands_only();
         phys.feed(physical.then(|| physical_input(&hands, units)));
         let holding = [phys.holding(0), phys.holding(1)];
         let mut buzz = match live.pad.lock() {

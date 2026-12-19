@@ -43,11 +43,16 @@
 //! swing already hit). Everything after the touch is the game's: damage,
 //! reactions, blood, hit stop, crowd, guard and parry rules.
 //!
-//! The arms follow the hands: before `classMODEL::draw_entry` (0x1526f0)
-//! draws the player, the arm joints (`mpWmat`, and `mpWnmat` by the same
+//! The arms follow the hands: right after `classMODEL_BASE::update_matrix`
+//! (0x2223a0) poses the player (before it is drawn and before the weapon
+//! and shield are placed on its mounts), the arm joints (`mpWmat`, and `mpWnmat` by the same
 //! move) are set by two-bone IK: right shoulder 12, elbow 13, wrist 14,
 //! sword mount 19; left 16, 17, 18, 20 (Agrippa's 24-joint skeleton,
-//! checked against the parent table; other skeletons are left alone). The
+//! checked against the parent table; other skeletons are left alone).
+//! "Hands only" (the VR body option) instead puts each wrist exactly at
+//! its controller and shrinks every other joint's skinning matrix to a
+//! point on the line between the hands: body, head and upper arms vanish
+//! from every renderer and the shadow, the forearms taper into the wrists. The
 //! sword mount turns so the weapon's blade lies along the grip; the held
 //! weapon is drawn on those joints, so the drawn blade is the hitting
 //! blade.
@@ -78,8 +83,12 @@ pub const HIT_CHECK: u32 = 0x0017_2af0;
 pub const HIT_CHECK_MAIN: u32 = 0x0017_2550;
 /// `classHIT_MAN::hit_entry(this, pHit)`: queues a `classHIT`'s live works.
 pub const HIT_ENTRY: u32 = 0x0017_2e50;
-/// `classMODEL::draw_entry(this, pTag)`.
-pub const DRAW_ENTRY: u32 = 0x0015_26f0;
+/// `classMODEL_BASE::mCenter_r`: the view-clip sphere's radius.
+const CENTER_R: u32 = 0x84;
+/// The clip radius while the hands are posed (2.5 m at life size).
+const WIDE_CLIP: f32 = 250.0;
+/// `classMODEL_BASE::update_matrix(this)`: a model's joint matrices.
+pub const UPDATE_MATRIX: u32 = 0x0022_23a0;
 /// `Adj_scr_floor_height_check(pManager, pos, pIs_pos, pNormal)`.
 const FLOOR_CHECK: u32 = 0x0015_39e0;
 /// The stage's floor manager (as the effects use it).
@@ -163,6 +172,9 @@ pub struct Input {
 struct Shared {
     sword: AtomicBool,
     props: AtomicBool,
+    /// Hands only: the player's body hidden, the hands (and what they
+    /// hold) where the controllers are, like most VR games.
+    hands_only: AtomicBool,
     roll_bits: AtomicU32,
     input: Mutex<(u64, Option<Input>)>,
     hits: AtomicU32,
@@ -190,6 +202,13 @@ impl Handle {
     }
     pub fn props(&self) -> bool {
         self.0.props.load(Ordering::Relaxed)
+    }
+    /// Hands only (body hidden) or the full body with arms that reach.
+    pub fn set_hands_only(&self, on: bool) {
+        self.0.hands_only.store(on, Ordering::Relaxed);
+    }
+    pub fn hands_only(&self) -> bool {
+        self.0.hands_only.load(Ordering::Relaxed)
     }
     /// Turns the drawn sword about its blade (degrees), in case the
     /// controller's grip and the gladius's flat disagree on a headset.
@@ -317,6 +336,21 @@ fn frame_from(fwd: V3, side: V3) -> Option<M3> {
     let x = norm(sub(side, scale(z, dot(side, z))))?;
     let y = cross(z, x);
     Some([x, y, z])
+}
+
+/// A wrist's world rotation (rows: the model's x, y, z) from its
+/// controller's grip axes (rows x, y, z in the world). The bind pose is a
+/// T-pose facing +Z with every joint unrotated: fingers out along -x
+/// (right) / +x (left), palms down, thumbs forward. The grip pose has -Z
+/// from little finger to thumb, +X to the user's right and fingers along
+/// -Y when the hand is open.
+fn hand_rot(grip: &M3, side: usize) -> M3 {
+    let [x, y, z] = *grip;
+    if side == 1 {
+        [y, x, scale(z, -1.0)]
+    } else {
+        [scale(y, -1.0), scale(x, -1.0), scale(z, -1.0)]
+    }
 }
 
 /// A game matrix (4 rows of 4 floats, translation last).
@@ -595,6 +629,11 @@ struct PhysHook {
     /// The held weapon's fixed turn on its mount (weapon rows = turn x
     /// mount rows), measured when both matrices are of the same frame.
     turn: Option<(u32, M3)>,
+    /// The player model's view-clip radius, widened while the hands are
+    /// posed (model, original bits): the game culls the whole model, and
+    /// the weapon on it, by a sphere round the hips, which a first-person
+    /// eye is inside of or above, so the hands in front would not draw.
+    widened: Option<(u32, u32)>,
 }
 
 /// Installs the hook (it does nothing without hand poses).
@@ -617,6 +656,7 @@ pub fn install(m: &mut crate::Machine, sh: Handle) {
         hand_hist: [VecDeque::new(), VecDeque::new()],
         grip_was: [0.0; 2],
         turn: None,
+        widened: None,
     }));
 }
 
@@ -843,6 +883,9 @@ impl PhysHook {
     // ----- arms -----
 
     fn arms(&mut self, cx: &mut HookCx<'_>, pl: u32) {
+        if self.sh.hands_only() {
+            return self.hands(cx, pl);
+        }
         let Some(inp) = self.input.filter(|_| self.sh.sword()) else { return };
         let Some(w) = self.world(cx, pl, &inp) else { return };
         let roll = f32::from_bits(self.sh.0.roll_bits.load(Ordering::Relaxed));
@@ -878,6 +921,65 @@ impl PhysHook {
                 write_mat(g, wn + j * 64, &mat_mul(&mat_mul(&n, &inv), &new[k]));
                 write_mat(g, wm + j * 64, &new[k]);
             }
+        }
+    }
+
+    /// Hands only: each wrist goes where its controller is (no reach
+    /// limit), and every other joint is shrunk to a point on the line
+    /// between the hands, so the body, head and upper arms vanish and the
+    /// forearms taper into the wrists. Weapon and shield ride the mounts.
+    fn hands(&mut self, cx: &mut HookCx<'_>, pl: u32) {
+        let Some(inp) = self.input else { return };
+        let Some(w) = self.world(cx, pl, &inp) else { return };
+        let roll = f32::from_bits(self.sh.0.roll_bits.load(Ordering::Relaxed));
+        let g = cx.guest();
+        if !agrippa(g, pl) {
+            return;
+        }
+        let (wm, wn) = (g.read_u32(pl + WMAT), g.read_u32(pl + WNMAT));
+        if wm == 0 || wn == 0 {
+            return;
+        }
+        let mut placed = [[0.0f32; 3]; 2];
+        for (side, arm) in [(0usize, LEFT_ARM), (1, RIGHT_ARM)] {
+            let [_, _, wj, mj] = arm.joints;
+            let (cw, cm) = (read_mat(g, wm + wj * 64), read_mat(g, wm + mj * 64));
+            placed[side] = cw.t;
+            let Some(hand) = inp.hands[side] else { continue };
+            let wep = g.read_u32(pl + WEAPON_RH);
+            let held = match (side, Self::blade(g, pl, &w, &hand, roll), self.turn) {
+                // The right hand holds the sword so the drawn blade lies
+                // along the controller, as the hits use it.
+                (1, Some((_, _, wep_rot, _)), Some((tw, turn))) if wep != 0 && tw == wep => Some(m3_mul(&m3_t(&turn), &wep_rot)),
+                _ => None,
+            };
+            let rot = held.unwrap_or_else(|| hand_rot(&w.rot(hand.rot), side));
+            // Mount (fist) at the controller, keeping the joint's scale.
+            let (_, sc) = split_scale(&cm.r);
+            let mount = Mat { r: std::array::from_fn(|i| scale(rot[i], sc[i])), t: w.point(hand.pos) };
+            // The wrist keeps its offset to the mount.
+            let Some(local_inv) = mat_inv(&cw).and_then(|i| mat_inv(&mat_mul(&cm, &i))) else { continue };
+            let new_w = mat_mul(&local_inv, &mount);
+            for (j, cur, new) in [(wj, cw, new_w), (mj, cm, mount)] {
+                let Some(inv) = mat_inv(&cur) else { continue };
+                let n = read_mat(g, wn + j * 64);
+                write_mat(g, wn + j * 64, &mat_mul(&mat_mul(&n, &inv), &new));
+                write_mat(g, wm + j * 64, &new);
+            }
+            placed[side] = new_w.t;
+        }
+        self.log(format!("hands L {:?} R {:?}", placed[0], placed[1]));
+        // All on one line, so no hidden triangle keeps any area.
+        let wrist = [placed[0], placed[1], scale(add(placed[0], placed[1]), 0.5)];
+        let n = g.read_u16(pl + JNT_NUM) as u32;
+        for j in 0..n {
+            let at = match j {
+                14 | 19 | 18 | 20 => continue,
+                11..=13 => wrist[1],
+                15..=17 => wrist[0],
+                _ => wrist[2],
+            };
+            write_mat(g, wn + j * 64, &Mat { r: [[0.0; 3]; 3], t: at });
         }
     }
 
@@ -1121,7 +1223,7 @@ impl CallHook for PhysHook {
     }
 
     fn addrs(&self) -> Vec<u32> {
-        let mut v = vec![HIT_CHECK, HIT_CHECK_MAIN, DRAW_ENTRY];
+        let mut v = vec![HIT_CHECK, HIT_CHECK_MAIN, UPDATE_MATRIX];
         v.extend_from_slice(&WEAPON_STATES);
         v
     }
@@ -1130,6 +1232,9 @@ impl CallHook for PhysHook {
         let a0 = call.int.first().copied().unwrap_or(0) as u32;
         match call.addr {
             HIT_CHECK => {
+                if let Some((model, r)) = self.widened.take() {
+                    cx.guest().write_u32(model + CENTER_R, r);
+                }
                 self.tick += 1;
                 self.refresh();
                 if self.input.is_none() && self.held.iter().all(Option::is_none) && self.flying.is_empty() {
@@ -1157,15 +1262,6 @@ impl CallHook for PhysHook {
                     }
                 }
             }
-            DRAW_ENTRY => {
-                if self.input.is_some() {
-                    if let Some(pl) = player(cx.guest()) {
-                        if a0 == pl + MODEL {
-                            self.arms(cx, pl);
-                        }
-                    }
-                }
-            }
             _ => {
                 // A prop in a hand or in the air: its own state is skipped.
                 if WEAPON_STATES.contains(&call.addr) && self.controlled(a0) {
@@ -1178,6 +1274,27 @@ impl CallHook for PhysHook {
     fn after(&mut self, cx: &mut HookCx<'_>, call: &mut Call) {
         match call.addr {
             HIT_CHECK => self.sword_after_check(cx),
+            // The player's joints are posed: arms and hands go to the
+            // controllers before anything draws or rides on them.
+            UPDATE_MATRIX => {
+                let a0 = call.int.first().copied().unwrap_or(0) as u32;
+                if self.input.is_some() {
+                    if let Some(pl) = player(cx.guest()) {
+                        if a0 == pl + MODEL && (self.sh.sword() || self.sh.hands_only()) {
+                            self.arms(cx, pl);
+                            // Drawn this frame even when the eye is inside
+                            // the body's sphere; put back at the next
+                            // hit_check, after every draw of the frame.
+                            let g = cx.guest();
+                            if self.widened.is_none() && agrippa(g, pl) {
+                                let r = g.read_u32(a0 + CENTER_R);
+                                self.widened = Some((a0, r));
+                                g.write_u32(a0 + CENTER_R, f32::from_bits(r).max(WIDE_CLIP).to_bits());
+                            }
+                        }
+                    }
+                }
+            }
             HIT_CHECK_MAIN => {
                 if call.ret.is_some_and(|r| r.0 as i32 != 0) {
                     if let Some(t) = self.pair_target(cx, call) {
@@ -1191,12 +1308,7 @@ impl CallHook for PhysHook {
                             if g.read_u8(other + 2) != 9 {
                                 self.sh.0.hits.fetch_add(1, Ordering::Relaxed);
                             }
-                            let r = call.ret.map_or(0, |r| r.0);
-                            let g = cx.guest();
-                            let (qm, qs) = (call.int[1] as u32, call.int[2] as u32);
-                            let (wm, ws) = (g.read_u32(qm + 4), g.read_u32(qs + 4));
-                            let d = format!("{wm:x} {:?}-{:?} / {ws:x} {:?}-{:?}", read_v3(g, wm + 0x20), read_v3(g, wm + 0x30), read_v3(g, ws + 0x20), read_v3(g, ws + 0x30));
-                            self.log(format!("t{} blade hit {t:x} (ret {r:x}) {d}", self.tick));
+                            self.log(format!("t{} blade hit {t:x}", self.tick));
                         }
                     }
                 }
@@ -1282,6 +1394,24 @@ mod tests {
         assert_eq!(blow_scale(20.0), 1.6);
         let b = scaled(&LIGHT_SLASH, 1.5);
         assert_eq!((b.damage, b.stun, b.attr), (135, 300, LIGHT_SLASH.attr));
+    }
+
+    #[test]
+    fn hands_turn_with_the_grips() {
+        // Grip held level, pointing ahead (-Z), +X right, in a world whose
+        // axes are the play space's: right hand fingers (model -x) wrap
+        // down (-Y), thumb (model +z) ahead, palm (model -y) to the left.
+        let grip: M3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let r = hand_rot(&grip, 1);
+        assert_eq!(r, [[0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0]]);
+        let l = hand_rot(&grip, 0);
+        for m in [r, l] {
+            let det = dot(m[0], cross(m[1], m[2]));
+            assert!((det - 1.0).abs() < 1e-6, "a proper rotation");
+        }
+        // Mirror images: the same thumb, opposite fingers and palms.
+        assert_eq!(l[2], r[2]);
+        assert_eq!(l[0], scale(r[0], -1.0));
     }
 
     #[test]
