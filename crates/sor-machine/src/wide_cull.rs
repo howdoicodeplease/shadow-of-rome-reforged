@@ -46,13 +46,14 @@ const MARGIN: f32 = 1.1;
 /// game's 4:3). Shared with the front end, which sets it when the picture
 /// changes shape.
 #[derive(Debug, Clone, Default)]
-pub struct Handle(Arc<[AtomicU32; 2]>);
+pub struct Handle(Arc<[AtomicU32; 3]>);
 
 impl Handle {
     pub fn new() -> Self {
         Handle(Arc::new([
             AtomicU32::new(1f32.to_bits()),
             AtomicU32::new(1f32.to_bits()),
+            AtomicU32::new(0),
         ]))
     }
     /// `wide`: the shown width over the game's (aspect over 4:3, times the
@@ -67,6 +68,15 @@ impl Handle {
         };
         self.0[0].store(ok(wide).to_bits(), Ordering::Relaxed);
         self.0[1].store(ok(tall).to_bits(), Ordering::Relaxed);
+    }
+    /// Split screen: every view sees a different part of the level, so
+    /// nothing is left out by the game's view (`true`), or back to the
+    /// view's planes (`false`).
+    pub fn set_all(&self, all: bool) {
+        self.0[2].store(all as u32, Ordering::Relaxed);
+    }
+    pub fn all(&self) -> bool {
+        self.0[2].load(Ordering::Relaxed) != 0
     }
     pub fn get(&self) -> (f32, f32) {
         (
@@ -152,6 +162,17 @@ impl CallHook for WideCull {
     }
 
     fn before(&mut self, cx: &mut HookCx<'_>, _call: &mut Call) {
+        if self.shared.all() {
+            // Planes nothing is outside of (normal 0, distance far inside).
+            let g = cx.guest();
+            let orig: [u128; 4] = std::array::from_fn(|i| g.read_u128(CLIP_PLANES + 16 * i as u32));
+            for i in 0..4u32 {
+                let q = if i == 3 { (0..4).fold(0u128, |q, j| q | ((-1.0e9f32).to_bits() as u128) << (32 * j)) } else { 0 };
+                g.write_u128(CLIP_PLANES + 16 * i, q);
+            }
+            self.saved.push(Some(orig));
+            return;
+        }
         let (wide, tall) = self.shared.get();
         if wide <= 1.0001 && tall <= 1.0001 {
             self.saved.push(None);

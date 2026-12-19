@@ -370,6 +370,8 @@ struct Game {
     marker: Option<(f32, f32)>,
     /// Co-op name tags this frame.
     tags: Vec<crate::coop_tags::Tag>,
+    /// Local co-op split screen showing now (see `split_views`).
+    split_on: bool,
     /// Player 2's life bar (local co-op), when player 2 is in the game.
     p2_bar: Option<crate::coop_hud::P2Bar>,
     /// The mini map's view (F1 > Game > Mini map), when shown.
@@ -646,6 +648,7 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         stick_s: (0.0, 0.0),
         marker: None,
         tags: Vec::new(),
+        split_on: false,
         p2_bar: None,
         minimap: None,
         crowd: None,
@@ -1094,6 +1097,25 @@ impl Game {
 
     /// The frame cap now: the player's, but at most 60 while the lobby is
     /// up (a still menu; another game on the same GPU needs it more).
+    /// Local co-op split screen: asks the co-op hooks to keep the camera
+    /// on player 1 and the culling off, and returns this tick's views
+    /// (empty: one shared picture, as with the setting off, single player,
+    /// online play or a VR headset).
+    fn split_views(&mut self) -> Vec<sor_render::SplitView> {
+        let want = self.controls.coop_split && self.online.is_none() && self.vr.is_none();
+        let views = match &self.coop {
+            Some(h) => {
+                let mut st = h.lock().unwrap_or_else(|e| e.into_inner());
+                st.split = want;
+                if want { sor_render::split_views(&st.views) } else { Vec::new() }
+            }
+            None => Vec::new(),
+        };
+        self.split_on = views.len() > 1;
+        self.cull.set_all(self.split_on);
+        views
+    }
+
     fn frame_cap(&self) -> u32 {
         let c = self.display.fps_cap;
         if lobby_up_of(self.online.as_ref(), &self.lobby_ui) && (c == 0 || c > 60) {
@@ -2193,7 +2215,8 @@ impl Game {
             self.p2_bar = if self.coop.is_some() && !self.menus.active(tick) { crate::coop_hud::read(m, revives) } else { None };
             // Co-op name tags over the players.
             let want = self.coop_menu.as_ref().map(|c| c.tags()).unwrap_or_default();
-            self.tags = if !want.is_empty() && !self.menus.active(tick) && !self.settings.open && !sor_render::access::hud_hidden() {
+            // (Split screen: no tags, they follow the shared camera.)
+            self.tags = if !want.is_empty() && !self.split_on && !self.menus.active(tick) && !self.settings.open && !sor_render::access::hud_hidden() {
                 crate::coop_tags::read(m, &want)
             } else {
                 Vec::new()
@@ -2280,6 +2303,9 @@ impl Game {
             });
         self.cover_ticks = if covered { self.cover_ticks.saturating_add(1) } else { 0 };
         let cover_hold = (1..=COVER_HOLD_MAX).contains(&self.cover_ticks);
+        // Local co-op split screen: a view per player (empty = one shared
+        // picture). Never online: each PC shows its own picture there.
+        let split = self.split_views();
         for fr in frames {
             self.timing.add(Part::Vu1, fr.vu1_time);
             self.timing.add(Part::Gs, fr.gs_time);
@@ -2294,7 +2320,8 @@ impl Game {
                 // VR redraws the kept tick for each eye, so ticks are kept
                 // with VR on even without in-between frames.
                 let fg_on = gpu.fg.as_ref().is_some_and(|f| f.active);
-                let keep = (self.display.inbetween && !fg_on) || self.vr.is_some();
+                let keep = (self.display.inbetween && !fg_on) || self.vr.is_some() || !split.is_empty();
+                let split = split.clone();
                 let hold = self.travel.active || cover_hold || self.resume_hold > 0;
                 let queue = gpu.rt.pending_counter();
                 // When this game frame was handed over: the next one comes
@@ -2309,6 +2336,7 @@ impl Game {
                         };
                         let slot = timer.as_ref().and_then(lock);
                         r.hold_picture = hold;
+                        r.set_split(split);
                         if keep {
                             r.before_frame(&fr.commands);
                         }

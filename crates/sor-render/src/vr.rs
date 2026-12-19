@@ -124,6 +124,58 @@ pub(crate) struct VrState {
     /// The 3D resolution share VR wants (`Settings::render_ratio`; set
     /// from the eye images' size and foveation).
     pub(crate) ratio: Option<f32>,
+    /// Split screen: each player's view (see [`SplitView`]); empty = off.
+    pub(crate) split: Vec<SplitView>,
+    /// While a split view is drawn: its move from the game camera (world
+    /// units) and its picture's width over height, as a share of the
+    /// whole picture's.
+    split_now: Option<([f32; 3], [f32; 3], f32)>,
+    /// Inside `split_frame` (its redraws are plain ones).
+    split_busy: bool,
+    split_out: Option<gpu::Texture>,
+    split_hud: Option<gpu::Texture>,
+    /// Pictures drawn split.
+    pub split_frames: u64,
+}
+
+/// The parts of the screen for `n` split views (shares of the picture:
+/// x, y, width, height): 2 side by side, 3 or 4 in quarters (the 3rd
+/// player gets the bottom left, the bottom right stays dark).
+pub fn split_rects(n: usize) -> Vec<[f32; 4]> {
+    match n {
+        0 | 1 => vec![[0.0, 0.0, 1.0, 1.0]],
+        2 => vec![[0.0, 0.0, 0.5, 1.0], [0.5, 0.0, 0.5, 1.0]],
+        _ => [[0.0, 0.0, 0.5, 0.5], [0.5, 0.0, 0.5, 0.5], [0.0, 0.5, 0.5, 0.5], [0.5, 0.5, 0.5, 0.5]].into_iter().take(n.min(4)).collect(),
+    }
+}
+
+/// Split views from players' positions (`(slot, now, one tick before)`,
+/// the first one followed by the game's camera), laid out by
+/// `split_rects`.
+pub fn split_views(players: &[(u8, [f32; 3], [f32; 3])]) -> Vec<SplitView> {
+    let Some(&(_, follow, follow_old)) = players.first() else { return Vec::new() };
+    players
+        .iter()
+        .zip(split_rects(players.len()))
+        .map(|(&(_, pos, pos_old), rect)| SplitView { pos, pos_old, follow, follow_old, rect })
+        .collect()
+}
+
+/// One player's part of a split screen.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SplitView {
+    /// This view's player (world units, x y z) now and one tick earlier
+    /// (in-betweens move from one to the other).
+    pub pos: [f32; 3],
+    pub pos_old: [f32; 3],
+    /// The player the game's camera follows, now and one tick earlier.
+    /// Each view is the game's camera moved by `pos - follow`, the player
+    /// pulled in towards the middle of their part if the game's camera
+    /// had them near its edge.
+    pub follow: [f32; 3],
+    pub follow_old: [f32; 3],
+    /// Where it goes on the screen, as shares of the picture (x, y, w, h).
+    pub rect: [f32; 4],
 }
 
 impl Renderer {
@@ -362,6 +414,14 @@ impl Renderer {
                 let r = self.vr.region;
                 let region = [r[0] + ctx.offset[0] + shift[0], r[1] + ctx.offset[1] + shift[1], r[2], r[3]];
                 self.vr.game_fov = game_fov(&ws, region);
+                let mut eye = eye;
+                if let (Some((pos, follow, k)), Some(g), Some((ge, r, d, f))) = (self.vr.split_now, self.vr.game_fov, game_axes(&ws)) {
+                    // The game's own camera, moved to this player and
+                    // cropped to its part of the screen (the height kept).
+                    let [l, rr, u, dd] = g.map(f32::tan);
+                    eye.fov = [(l * k).atan(), (rr * k).atan(), u.atan(), dd.atan()];
+                    eye.position = split_eye(ge, r, d, f, pos, follow, [l * k, rr * k]);
+                }
                 self.vr.moves = eye_moves(&ws, &wc, region, &eye, upm, pitch).and_then(|(ls, lc)| {
                     Some((mul(&mul(&invert(&kw)?, &ls), &kw), mul(&mul(&invert(&kc)?, &lc), &kc)))
                 });
@@ -409,6 +469,144 @@ impl Renderer {
             }
             other => other,
         }
+    }
+
+    /// Split screen views for the pictures from now on (empty: off).
+    pub fn set_split(&mut self, views: Vec<SplitView>) {
+        self.vr.split = views;
+    }
+
+    /// Pictures drawn split so far.
+    pub fn split_frames(&self) -> u64 {
+        self.vr.split_frames
+    }
+
+    /// Whether the next pictures are drawn split.
+    pub(crate) fn split_wanted(&self) -> bool {
+        self.vr.split.len() > 1 && !self.vr.split_busy && self.vr.eye.is_none() && !self.vr.on && self.pc_can_replay() && self.replay.kept.is_some()
+    }
+
+    /// The kept tick drawn once per player into their part of one picture
+    /// (at `alpha` between the last two ticks), the HUD laid over the whole.
+    /// `None` when it cannot be (a menu, a movie, a tick the PC frame
+    /// cannot draw again): the plain picture is shown then.
+    pub(crate) fn split_frame(&mut self, alpha: f32) -> Option<gpu::Texture> {
+        let region = self.vr_region()?;
+        if self.vr.pipes.is_none() {
+            self.vr.pipes = Some(Pipes::new(&self.device));
+        }
+        self.vr.split_busy = true;
+        self.vr.hud_written = false;
+        let views = self.vr.split.clone();
+        let mut out: Option<gpu::Texture> = None;
+        let mut hud: Option<gpu::Texture> = None;
+        let mut screen = [0.0f32; 4];
+        for (i, v) in views.iter().enumerate() {
+            // Width over height of this part, over the whole picture's.
+            let k = v.rect[2] / v.rect[3].max(0.01);
+            self.vr.eye = Some((VrEye::default(), 1.0, true));
+            let lerp = |a: [f32; 3], b: [f32; 3]| -> [f32; 3] { std::array::from_fn(|i| a[i] + (b[i] - a[i]) * alpha) };
+            self.vr.split_now = Some((lerp(v.pos_old, v.pos), lerp(v.follow_old, v.follow), k));
+            self.vr.region = region;
+            self.vr.moves = None;
+            self.vr.hide_hud = true;
+            self.vr.hud_to = if i == 0 { hud.clone() } else { None };
+            let pic = self.replay(alpha);
+            self.vr.hud_to = None;
+            let Some(p) = pic else { continue };
+            let vp = self.vr.last_vp.unwrap_or([0.0, 0.0, p.width() as f32, p.height() as f32]);
+            if out.is_none() {
+                // The same size and kind as the presented picture.
+                let make = |d: &gpu::Device, label: &'static str| {
+                    d.create_texture(&gpu::TextureDescriptor {
+                        label: Some(label),
+                        size: gpu::Extent3d { width: p.width(), height: p.height(), depth_or_array_layers: 1 },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: gpu::TextureDimension::D2,
+                        format: p.format(),
+                        usage: gpu::TextureUsages::RENDER_ATTACHMENT | gpu::TextureUsages::TEXTURE_BINDING | gpu::TextureUsages::COPY_SRC,
+                        view_formats: &[],
+                        texture_binding_view_dimension: None,
+                    })
+                };
+                let fits = |t: &Option<gpu::Texture>| t.as_ref().is_some_and(|t| t.width() == p.width() && t.height() == p.height() && t.format() == p.format());
+                if !fits(&self.vr.split_out) {
+                    self.vr.split_out = Some(make(&self.device, "split screen"));
+                    self.vr.split_hud = Some(make(&self.device, "split screen hud"));
+                }
+                out = self.vr.split_out.clone();
+                hud = self.vr.split_hud.clone();
+                screen = vp;
+                let mut enc = self.device.create_command_encoder(&Default::default());
+                if let (Some(o), Some(h)) = (&out, &hud) {
+                    clear(&mut enc, o);
+                    clear(&mut enc, h);
+                }
+                self.queue.submit([enc.finish()]);
+                if i == 0 {
+                    // The first view again, now with the HUD written.
+                    self.vr.moves = None;
+                    self.vr.hud_to = hud.clone();
+                    let again = self.replay(alpha);
+                    self.vr.hud_to = None;
+                    if let Some(a) = again {
+                        self.split_put(&a, vp, out.as_ref(), v.rect, screen);
+                    }
+                    continue;
+                }
+            }
+            self.split_put(&p, vp, out.as_ref(), v.rect, screen);
+        }
+        self.vr.eye = None;
+        self.vr.split_now = None;
+        self.vr.moves = None;
+        self.vr.hide_hud = false;
+        self.vr.split_busy = false;
+        let out = out?;
+        if self.vr.hud_written {
+            if let Some(h) = &hud {
+                let mut enc = self.device.create_command_encoder(&Default::default());
+                let u = [0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0];
+                if let Some(pp) = self.vr.pipes.as_mut() {
+                    pp.draw_in(&self.device, &self.queue, &mut enc, Shader::Over, &[h.create_view(&Default::default())], &u, &out, Some(screen));
+                }
+                self.queue.submit([enc.finish()]);
+            }
+        }
+        self.vr.last_vp = Some(screen);
+        self.vr.split_frames += 1;
+        Some(out)
+    }
+
+    /// Puts one split view (`vp` of `src`) into its part `rect` (shares)
+    /// of the picture at `screen` (pixels) in `out`, a thin line kept dark
+    /// between parts.
+    fn split_put(&mut self, src: &gpu::Texture, vp: [f32; 4], out: Option<&gpu::Texture>, rect: [f32; 4], screen: [f32; 4]) {
+        let Some(out) = out else { return };
+        let gap = (screen[3] * 0.003).max(1.0);
+        let mut px = [screen[0] + rect[0] * screen[2], screen[1] + rect[1] * screen[3], rect[2] * screen[2], rect[3] * screen[3]];
+        if rect[0] > 0.0 {
+            px[0] += gap;
+            px[2] -= gap;
+        }
+        if rect[0] + rect[2] < 0.999 {
+            px[2] -= gap;
+        }
+        if rect[1] > 0.0 {
+            px[1] += gap;
+            px[3] -= gap;
+        }
+        if rect[1] + rect[3] < 0.999 {
+            px[3] -= gap;
+        }
+        let (sw, sh) = (src.width() as f32, src.height() as f32);
+        let u = [vp[0] / sw, vp[1] / sh, vp[2] / sw, vp[3] / sh, 0.0, 0.0, 0.0, 0.0];
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        if let Some(pp) = self.vr.pipes.as_mut() {
+            pp.draw_in(&self.device, &self.queue, &mut enc, Shader::Blit, &[src.create_view(&Default::default())], &u, out, Some(px));
+        }
+        self.queue.submit([enc.finish()]);
     }
 
     /// Draws `vp` of `src` into `rect` (pixels) of `dst` over what is
@@ -522,6 +720,32 @@ fn game_axes(ws: &Mat4) -> Option<([f32; 3], [f32; 3], [f32; 3], [f32; 3])> {
     let yv = [ws[0][1], ws[1][1], ws[2][1]];
     let d = norm(sub(sub(yv, scale(f, dot(yv, f))), scale(r, dot(yv, r))))?;
     Some((eye, r, d, f))
+}
+
+/// A split view's eye, as a VR eye position (right, up, back from the
+/// game camera at `ge` with axes `r` `d` `f`): the camera moved by `pos -
+/// follow`, keeping how the game frames the followed player, except that
+/// a player the game had off to the side (a wide fixed camera) is pulled
+/// in near the middle of the part (`tans`: its left and right edge
+/// slopes).
+fn split_eye(ge: [f32; 3], r: [f32; 3], d: [f32; 3], f: [f32; 3], pos: [f32; 3], follow: [f32; 3], tans: [f32; 2]) -> [f32; 3] {
+    let o = sub(follow, ge);
+    let (mut or, od, of) = (dot(o, r), dot(o, d), dot(o, f));
+    if of > 1.0 {
+        let (lo, hi) = (tans[0].min(tans[1]) * of * 0.15, tans[0].max(tans[1]) * of * 0.15);
+        or = or.clamp(lo, hi);
+    }
+    // Where this view's eye is: the player minus the kept offset.
+    let at = sub(pos, [r[0] * or + d[0] * od + f[0] * of, r[1] * or + d[1] * od + f[1] * of, r[2] * or + d[2] * od + f[2] * of]);
+    let m = sub(at, ge);
+    if std::env::var_os("SOR_SPLIT_DEBUG").is_some() {
+        let p = sub(pos, ge);
+        eprintln!(
+            "split eye: game eye {ge:?} followed at r {:.1} d {:.1} f {:.1} (kept r {or:.1}); player at r {:.1} d {:.1} f {:.1}; tans {tans:?}",
+            dot(o, r), od, of, dot(p, r), dot(p, d), dot(p, f)
+        );
+    }
+    [dot(m, r), -dot(m, d), -dot(m, f)]
 }
 
 /// The base view the head moves: the game camera's position and heading,
@@ -648,6 +872,8 @@ pub(crate) enum Shader {
     Hud,
     /// The foveation inset: as Blit, alpha fading out at its edges.
     Inset,
+    /// A premultiplied picture laid over (the split screen's HUD).
+    Over,
 }
 
 const WGSL: &str = r#"
@@ -694,6 +920,11 @@ fn sample(uv: vec2<f32>) -> vec3<f32> {
 @fragment
 fn fs(i: VOut) -> @location(0) vec4<f32> {
     return vec4<f32>(sample(i.uv), 1.0);
+}
+
+@fragment
+fn fs_over(i: VOut) -> @location(0) vec4<f32> {
+    return textureSampleLevel(t0, s0, u.r.xy + i.uv * u.r.zw, 0.0);
 }
 
 @fragment
@@ -781,11 +1012,12 @@ impl Pipes {
 
     fn pipeline(&mut self, device: &gpu::Device, shader: Shader, format: gpu::TextureFormat) -> &gpu::RenderPipeline {
         let module = match shader {
-            Shader::Blit | Shader::Inset => &self.blit,
+            Shader::Blit | Shader::Inset | Shader::Over => &self.blit,
             Shader::Hud => &self.hud,
         };
         let (fs, blend) = match shader {
             Shader::Inset => ("fs_inset", Some(gpu::BlendState::ALPHA_BLENDING)),
+            Shader::Over => ("fs_over", Some(gpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING)),
             _ => ("fs", None),
         };
         self.made.entry((shader, format)).or_insert_with(|| {
@@ -824,7 +1056,7 @@ impl Pipes {
 
     /// As `draw`; with `rect` (pixels) only there, over what `dst` holds.
     #[allow(clippy::too_many_arguments)]
-    fn draw_in(
+    pub(crate) fn draw_in(
         &mut self,
         device: &gpu::Device,
         queue: &gpu::Queue,
@@ -849,7 +1081,7 @@ impl Pipes {
         for (i, v) in views.iter().enumerate() {
             entries.push(gpu::BindGroupEntry { binding: 1 + i as u32, resource: gpu::BindingResource::TextureView(v) });
         }
-        if matches!(shader, Shader::Blit | Shader::Inset) {
+        if matches!(shader, Shader::Blit | Shader::Inset | Shader::Over) {
             entries.push(gpu::BindGroupEntry { binding: 2, resource: gpu::BindingResource::Sampler(&sampler) });
         }
         let bind = device.create_bind_group(&gpu::BindGroupDescriptor { label: Some("vr"), layout: &layout, entries: &entries });
@@ -888,6 +1120,32 @@ impl Pipes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_layouts_cover_the_screen() {
+        assert_eq!(split_rects(2), vec![[0.0, 0.0, 0.5, 1.0], [0.5, 0.0, 0.5, 1.0]]);
+        assert_eq!(split_rects(3).len(), 3);
+        assert_eq!(split_rects(4).iter().map(|r| r[2] * r[3]).sum::<f32>(), 1.0);
+        let v = split_views(&[(0, [1.0, 0.0, 0.0], [0.0; 3]), (1, [5.0, 0.0, 0.0], [4.0, 0.0, 0.0])]);
+        assert_eq!(v[1].follow, [1.0, 0.0, 0.0]);
+        assert_eq!(v[1].pos_old, [4.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn split_eye_follows_its_player() {
+        // Game camera at the origin looking down +z (right +x, down +y).
+        let (ge, r, d, f) = ([0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+        // Player 1 straight ahead: each view keeps that framing, moved.
+        let e = split_eye(ge, r, d, f, [30.0, 0.0, 100.0], [0.0, 0.0, 100.0], [-0.4, 0.4]);
+        assert_eq!(e, [30.0, 0.0, 0.0]);
+        // Player 1 far to the side of a fixed camera: pulled in to 0.15
+        // of the part's half width (0.4 * 100 * 0.15 = 6).
+        let e = split_eye(ge, r, d, f, [80.0, 0.0, 100.0], [80.0, 0.0, 100.0], [-0.4, 0.4]);
+        assert!((e[0] - 74.0).abs() < 1e-4, "{e:?}");
+        // Height kept (eye position up = -down).
+        let e = split_eye(ge, r, d, f, [0.0, 10.0, 100.0], [0.0, 0.0, 100.0], [-0.4, 0.4]);
+        assert_eq!(e, [0.0, -10.0, 0.0]);
+    }
 
     /// A game-like camera: at `eye`, looking along +z with y down on
     /// screen, focal length `fl` px, screen centre (cx, cy) in primitive

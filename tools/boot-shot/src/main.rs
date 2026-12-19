@@ -292,9 +292,18 @@ fn main() {
                 }
             }
         }
+        // BOOT_SHOT_SPLIT=1: split screen (camera on player 1, nothing
+        // culled by the game's view); saved frames also as fNNNNN-split.png.
+        st.split = std::env::var_os("BOOT_SHOT_SPLIT").is_some();
         drop(st);
         h
     });
+    let split_shots = coop_h.as_ref().is_some_and(|h| h.lock().expect("coop").split);
+    if split_shots {
+        let cull = sor_machine::wide_cull::Handle::new();
+        cull.set_all(true);
+        sor_machine::wide_cull::install(boot.machine().expect("machine"), cull);
+    }
     // SOR_COOP_TINT=RRGGBB[,RRGGBB..] (players 1..4), SOR_COOP_TINT_PARTS=HEX
     // (part mask): armour colours.
     let _look = std::env::var("SOR_COOP_TINT").ok().map(|v| {
@@ -627,8 +636,24 @@ fn main() {
                 pr.pmode, pr.dispfb, pr.display
             );
         }
+        if split_shots {
+            r.before_frame(&cmds);
+        }
         r.execute(&cmds, &fe.gs.mem);
         let tex = r.present(&fe.gs.priv_regs, &fe.gs.mem);
+        if split_shots && f % every == every - 1 {
+            r.keep_frame(cmds.clone(), fe.gs.mem.clone(), fe.gs.priv_regs);
+            let views = coop_h.as_ref().map(|h| h.lock().expect("coop").views.clone()).unwrap_or_default();
+            r.set_split(sor_render::split_views(&views));
+            println!("split f{f}: views {views:?}");
+            for (alpha, tag) in [(1.0, "split"), (0.5, "split-half")] {
+                if let Some(t) = r.replay(alpha) {
+                    let (w, h, px) = r.read_rgba(&t);
+                    write_png(&out.join(format!("f{f:05}-{tag}.png")), w, h, &px);
+                }
+            }
+            r.set_split(Vec::new());
+        }
         if f % every == every - 1 {
             match tex {
                 Some(t) => {

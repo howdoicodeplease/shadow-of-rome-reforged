@@ -595,7 +595,40 @@ fn run_inner(scene: &Scene, d: Box<dyn Disc + Send>, disc: &DiscArgs, out: &Path
             // and the same frame flat without HUD (fNNNNN-vr-flat.png).
             // fov "game": the game's own field of view (with yaw, pitch and
             // ipd 0 the eyes must equal the flat picture).
+            // SOR_SPLIT=x,y,z;x,y,z[;..]: split screen, one view per
+            // player moved by that much from the game camera (game units),
+            // on each shot frame: fNNNNN-split.png (tick) and
+            // fNNNNN-split-half.png (alpha 0.5).
             if shot {
+                if let Ok(v) = std::env::var("SOR_SPLIT") {
+                    let shifts: Vec<[f32; 3]> = v
+                        .split(';')
+                        .map(|p| {
+                            let n: Vec<f32> = p.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                            [n.first().copied().unwrap_or(0.0), n.get(1).copied().unwrap_or(0.0), n.get(2).copied().unwrap_or(0.0)]
+                        })
+                        .collect();
+                    // Player 1's position from guest RAM (the shifts are from it).
+                    let p1 = boot.machine().map_or([0.0; 3], |m| {
+                        let rd = |a: usize| u32::from_le_bytes([m.ram.main[a], m.ram.main[a + 1], m.ram.main[a + 2], m.ram.main[a + 3]]);
+                        let w = rd(0x4e6e60) as usize & 0x1ff_ffff;
+                        std::array::from_fn(|i| if w == 0 { 0.0 } else { f32::from_bits(rd(w + 0x90 + 4 * i)) })
+                    });
+                    let ps: Vec<(u8, [f32; 3], [f32; 3])> =
+                        shifts.iter().enumerate().map(|(i, s)| (i as u8, std::array::from_fn(|k| p1[k] + s[k]), std::array::from_fn(|k| p1[k] + s[k]))).collect();
+                    r.set_split(sor_render::split_views(&ps));
+                    for (alpha, tag) in [(1.0, "split"), (0.5, "split-half")] {
+                        match r.replay(alpha) {
+                            Some(t) => {
+                                let (w, h, px) = r.read_rgba(&t);
+                                write_png(&out.join(format!("f{f:05}-{tag}.png")), w, h, &px)?;
+                            }
+                            None => eprintln!("split f{f}: no picture (can replay: {})", r.can_replay()),
+                        }
+                    }
+                    eprintln!("split f{f}: {} split pictures", r.split_frames());
+                    r.set_split(Vec::new());
+                }
                 if let Ok(v) = std::env::var("SOR_VR_EYES") {
                     vr_shot(&mut r, &v, f, out)?;
                 }

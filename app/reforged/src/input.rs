@@ -271,6 +271,9 @@ pub struct Controls {
     pub coop_colours: bool,
     /// Co-op: P1..P4 tags floating over the players.
     pub coop_tags: bool,
+    /// Local co-op: a part of the screen per player (`false` = one shared
+    /// camera, the original way).
+    pub coop_split: bool,
     /// Online co-op: the host's address to join ("1.2.3.4" or with
     /// ":port"), this PC's port when hosting, and the name shown to the
     /// other player.
@@ -336,6 +339,7 @@ impl Controls {
             coop_kills: true,
             coop_colours: true,
             coop_tags: true,
+            coop_split: false,
             online_address: String::new(),
             online_port: crate::online::DEFAULT_PORT,
             online_name: "Player".into(),
@@ -423,6 +427,7 @@ impl Controls {
                 "coop_kills" => c.coop_kills = !matches!(v, "0" | "false" | "no" | "off"),
                 "coop_colours" => c.coop_colours = !matches!(v, "0" | "false" | "no" | "off"),
                 "coop_tags" => c.coop_tags = !matches!(v, "0" | "false" | "no" | "off"),
+                "coop_camera" => c.coop_split = v == "split",
                 "online_address" => c.online_address = v.chars().filter(|ch| !ch.is_whitespace()).take(64).collect(),
                 "online_port" => c.online_port = v.parse().ok().filter(|&p: &u16| p >= 1024).unwrap_or(crate::online::DEFAULT_PORT),
                 "online_name" => {
@@ -699,6 +704,9 @@ impl Controls {
              coop_kills = {}\n\
              coop_colours = {}\n\
              coop_tags = {}\n\
+             # Local co-op camera: shared (one camera for all) or split (a part\n\
+             # of the screen per player).\n\
+             coop_camera = {}\n\
              # Online co-op: the host's address to join (an IP, or IP:port),\n\
              # the port to host on (open it on your router for friends on the\n\
              # internet: TCP and UDP) and the name the other player sees.\n\
@@ -727,6 +735,7 @@ impl Controls {
             self.coop_kills,
             self.coop_colours,
             self.coop_tags,
+            if self.coop_split { "split" } else { "shared" },
             self.online_address,
             self.online_port,
             self.online_name,

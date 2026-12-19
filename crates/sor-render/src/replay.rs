@@ -288,6 +288,12 @@ impl Renderer {
         let kept = self.replay.kept.take()?;
         let pic = self.present(&kept.regs, &kept.mem);
         self.replay.kept = Some(kept);
+        // Split screen: the tick once per player instead.
+        if self.split_wanted() {
+            if let Some(s) = self.split_frame(1.0) {
+                return Some(s);
+            }
+        }
         pic
     }
 
@@ -295,6 +301,11 @@ impl Renderer {
     /// the newest) and returns the picture, as `present` does. `None` when
     /// nothing is kept or the frame has no display copy to leave out.
     pub fn replay(&mut self, alpha: f32) -> Option<gpu::Texture> {
+        if self.split_wanted() {
+            if let Some(s) = self.split_frame(alpha) {
+                return Some(s);
+            }
+        }
         // The PC frame draws only the tick's 3D again (`pc_frame`).
         if self.pc_can_replay() {
             let kept = self.replay.kept.take()?;

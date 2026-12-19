@@ -211,6 +211,13 @@ pub struct State {
     /// character stays where it is, takes no damage, and counts for
     /// nothing (camera, enemies, revives, game over) until they are back.
     pub away: u8,
+    /// Split screen (local co-op): the game's camera follows player 1
+    /// only, and `views` says where every player stands from it.
+    pub split: bool,
+    /// With `split`, after each camera move: per player still in (slot
+    /// order) their position now and one tick before (world units; x y
+    /// z). The first is the one the camera follows.
+    pub views: Vec<(u8, [f32; 3], [f32; 3])>,
 }
 
 pub type Handle = Arc<Mutex<State>>;
@@ -432,8 +439,19 @@ impl CoopHooks {
     /// middle of all players (put back right after, so nothing else sees
     /// it). The game's camera and the PC orbit camera then frame them all.
     fn camera_in(&mut self, g: &mut dyn Guest) {
-        let away = lock(&self.st).away;
+        let (away, split) = {
+            let st = lock(&self.st);
+            (st.away, st.split)
+        };
         let ps = active(g, away);
+        if split {
+            // Each player gets a view of their own: the camera stays on
+            // player 1, the others' offsets go to the renderer.
+            let at = |g: &mut dyn Guest, w: u32, base: u32| -> [f32; 3] { std::array::from_fn(|i| f32::from_bits(g.read_u32(w + base + 4 * i as u32))) };
+            let views = if ps.len() > 1 { ps.iter().map(|&(slot, w)| (slot as u8, at(g, w, POS), at(g, w, POS_OLD))).collect() } else { Vec::new() };
+            lock(&self.st).views = views;
+            return;
+        }
         if ps.len() < 2 {
             return;
         }
@@ -743,7 +761,9 @@ impl CallHook for CoopHooks {
         let away = r.u8()?;
         let mut s = lock(&self.st);
         let log = std::mem::take(&mut s.log);
-        *s = State { want, made, refused, log, join_now, swaps, enemy_calls, revives, chars, gear, away };
+        // This PC's own: how it shows the game.
+        let (split, views) = (s.split, std::mem::take(&mut s.views));
+        *s = State { want, made, refused, log, join_now, swaps, enemy_calls, revives, chars, gear, away, split, views };
         Ok(())
     }
 
@@ -757,7 +777,8 @@ impl CallHook for CoopHooks {
         if let Some(s) = state.downcast_ref::<State>() {
             let mut st = lock(&self.st);
             let log = std::mem::take(&mut st.log);
-            *st = State { log, ..s.clone() };
+            let split = st.split;
+            *st = State { log, split, ..s.clone() };
         }
     }
 

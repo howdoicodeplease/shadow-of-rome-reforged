@@ -273,6 +273,7 @@ enum Item {
     CoopKills,
     CoopColours,
     CoopTags,
+    CoopCamera,
     OnlineHost,
     OnlineAddress,
     OnlineJoin,
@@ -602,7 +603,7 @@ fn needs(item: Item, ctx: &Ctx) -> Option<&'static str> {
         TravelHub if d.travel_map != sor_machine::travel::Mode::Menu => Some("Travel map (In game)"),
         CustomBase | CustomAi | Taken | Dealt | Health | Crowd | Weapons | Healing | Enemies if !d.difficulty.extra => Some("Extra difficulty levels"),
         SpeakerVolume if crate::audio::options().speaker == sor_audio::mix::Speaker::Off => Some("Controller speaker"),
-        CoopKills | CoopColours | CoopTags if !c.local_coop && !c.coop_title => Some("Local co-op or the Co-op title entry"),
+        CoopKills | CoopColours | CoopTags | CoopCamera if !c.local_coop && !c.coop_title => Some("Local co-op or the Co-op title entry"),
         _ => None,
     }
 }
@@ -936,7 +937,7 @@ fn base_items(tab: usize) -> Vec<Item> {
         }
         2 => {
             let mut v = vec![Header("Character"), Character, Header("Camera"), CamUd, CamLr, AutoCamera, Header("Lock-on and crouch"), LockMode, AutoLock, LockMarker, CrouchMode];
-            v.extend([Header("Local co-op"), Coop, CoopTitle, CoopKills, CoopColours, CoopTags]);
+            v.extend([Header("Local co-op"), Coop, CoopTitle, CoopCamera, CoopKills, CoopColours, CoopTags]);
             v.extend([Header("Online co-op"), OnlineHost, OnlineAddress, OnlineJoin, OnlineName, OnlinePort, OnlineLeave]);
             v.extend(pad::ROWS.iter().map(|r| if r.kind == PadKind2::Header { Header(r.label) } else { PadRow(r.id) }));
             v.push(Header("Buttons"));
@@ -2141,6 +2142,7 @@ impl SettingsMenu {
             Item::CoopKills => c.coop_kills = !c.coop_kills,
             Item::CoopColours => c.coop_colours = !c.coop_colours,
             Item::CoopTags => c.coop_tags = !c.coop_tags,
+            Item::CoopCamera => c.coop_split = !c.coop_split,
             Item::OnlineHost => fx.online = Some(OnlineAct::Host),
             Item::OnlineJoin => fx.online = Some(OnlineAct::Join),
             Item::OnlineLeave => fx.online = Some(OnlineAct::Leave),
@@ -3918,6 +3920,7 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::CoopKills => "Co-op kills after each level".into(),
         Item::CoopColours => "Co-op armour colours".into(),
         Item::CoopTags => "Co-op name tags".into(),
+        Item::CoopCamera => "Co-op camera".into(),
         Item::OnlineHost => "Host an online game".into(),
         Item::OnlineAddress => "Host's address".into(),
         Item::OnlineJoin => "Join that game".into(),
@@ -4186,6 +4189,7 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         Item::CoopKills => if c.coop_kills { "On" } else { "Off" }.into(),
         Item::CoopColours => if c.coop_colours { "On" } else { "Original" }.into(),
         Item::CoopTags => if c.coop_tags { "On" } else { "Off" }.into(),
+        Item::CoopCamera => if c.coop_split { "Split screen" } else { "Shared" }.into(),
         Item::OnlineHost => "Start".into(),
         Item::OnlineJoin => "Join".into(),
         Item::OnlineLeave => "Leave".into(),
@@ -4375,6 +4379,7 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::OptionsScreen => "Options in the title and pause menus: open these settings (their Game page) or the original Options screen.".into(),
         Item::CoopKills => "In a co-op run, a card at the end of every level shows each player's kills (and the run's total).".into(),
         Item::CoopColours => "Each co-op player's armour in the colour they pick on the co-op seat screen (Up / Down there). Original keeps everyone in the game's own colours.".into(),
+        Item::CoopCamera => "Shared: one camera frames all players (the original game's camera, moved to their middle). Split screen: every local player gets their own part of the screen, side by side for 2 players and quarters for 3 or 4, each following the game's camera from where that player stands. Online play always uses its own screen per PC.".into(),
         Item::CoopTags => "P1..P4 floating over each co-op player, in their colour, so you can tell who is who.".into(),
         Item::OnlineHost => "Opens your game to a friend on another PC: they join as player 2, wherever you are (title or mid-story). Friends on the internet need your internet address and the port open on your router (TCP and UDP). Experimental.".into(),
         Item::OnlineAddress => "The host's address: an IP like 203.0.113.5 (or 192.168.1.20 at home), with :port if it is not the one below. Enter to type it.".into(),

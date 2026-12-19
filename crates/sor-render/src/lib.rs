@@ -89,7 +89,7 @@ mod fixtures;
 mod framegen;
 mod vr;
 pub use framegen::{FgFrame, FgImage, FgSlot};
-pub use vr::{VrEye, VrFovea, VrShown, VrTargets, VrView};
+pub use vr::{split_rects, split_views, SplitView, VrEye, VrFovea, VrShown, VrTargets, VrView};
 mod gpu_prof;
 pub use gpu_prof::{gpu_frame_ms, gpu_profile_text};
 pub mod post;
