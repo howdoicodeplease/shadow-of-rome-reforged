@@ -109,6 +109,7 @@ struct RemakeOnly {
     pc_frame: bool,
     hud_native: bool,
     tex_store: bool,
+    tex_table: bool,
     title_modern: bool,
     crisp_text: bool,
     wide_pictures: bool,
@@ -119,6 +120,7 @@ const REMAKE_ONLY: RemakeOnly = RemakeOnly {
     pc_frame: true,
     hud_native: true,
     tex_store: true,
+    tex_table: true,
     title_modern: true,
     crisp_text: true,
     wide_pictures: true,
@@ -168,6 +170,7 @@ fn remake_only(d: &Display) -> RemakeOnly {
         pc_frame: d.pc_frame,
         hud_native: d.hud_native,
         tex_store: d.tex_store,
+        tex_table: d.tex_table,
         title_modern: d.title_modern,
         crisp_text: d.crisp_text,
         wide_pictures: d.wide_pictures,
@@ -317,6 +320,7 @@ pub fn apply(d: &mut Display, l: Level) {
         d.pc_frame = r.pc_frame;
         d.hud_native = r.hud_native;
         d.tex_store = r.tex_store;
+        d.tex_table = r.tex_table;
         d.title_modern = r.title_modern;
         d.crisp_text = r.crisp_text;
         d.wide_pictures = r.wide_pictures;
@@ -327,6 +331,7 @@ pub fn apply(d: &mut Display, l: Level) {
     sor_machine::native::crowd::set_enabled(d.crowd);
     sor_machine::native::lights::set_enabled(d.fire_lights_read());
     sor_gs::store::set_enabled(d.tex_store);
+    sor_native::textab::set_enabled(d.tex_store && d.tex_table);
     sor_render::set_foliage(d.foliage);
     d.apply_world();
 }

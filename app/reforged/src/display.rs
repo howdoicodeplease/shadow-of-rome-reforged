@@ -325,6 +325,11 @@ pub struct Display {
     /// graphics memory like before (`texture_source`). Pictures are the
     /// same either way.
     pub tex_store: bool,
+    /// Native models, levels and effects take their textures from the
+    /// texture table, loaded once from the game's own texture files as it
+    /// loads them (true, the default: `texture_source = area`), instead of
+    /// from the uploads the game repeats every frame. Same picture.
+    pub tex_table: bool,
     /// The performance overlay in the top-left corner (`performance`);
     /// F7 cycles its levels in game.
     pub perf: crate::perf_overlay::Level,
@@ -780,6 +785,7 @@ impl Display {
             crisp_text: true,
             hud_native: true,
             tex_store: true,
+            tex_table: true,
             perf: crate::perf_overlay::Level::Off,
             frame_graph: false,
             fps_cap: 0,
@@ -923,7 +929,11 @@ impl Display {
                 "haze" if matches!(v.trim(), "true" | "false") => {}
                 "text" => self.crisp_text = !v.eq_ignore_ascii_case("original"),
                 "hud_renderer" => self.hud_native = !v.trim().eq_ignore_ascii_case("original"),
-                "texture_source" => self.tex_store = !v.trim().eq_ignore_ascii_case("ps2"),
+                "texture_source" => {
+                    let v = v.trim();
+                    self.tex_store = !v.eq_ignore_ascii_case("ps2");
+                    self.tex_table = !v.eq_ignore_ascii_case("ps2") && !v.eq_ignore_ascii_case("pc");
+                }
                 // The old on/off frame counter: on is the Compact level.
                 "show_fps" | "performance" => match crate::perf_overlay::Level::parse(v) {
                     Some(l) => self.perf = l,
@@ -1458,8 +1468,9 @@ impl Display {
              text = {}\n\
              # HUD, menus and text: native (their own renderer) or original (drawn like the PS2 did)\n\
              hud_renderer = {}\n\
-             # where textures are read from: pc (the game's uploads kept as PC images) or\n\
-             # ps2 (decoded from the emulated PS2 graphics memory, as before); same picture\n\
+             # where textures are read from: area (loaded once from the game's texture files\n\
+             # as each area loads), pc (the uploads the game repeats every frame, kept as PC\n\
+             # images) or ps2 (decoded from the emulated PS2 graphics memory); same picture\n\
              texture_source = {}\n\
              # performance overlay, top left: off, fps, compact or full; F7 cycles in game\n\
              performance = {}\n\
@@ -1682,7 +1693,7 @@ impl Display {
             if self.title_modern { "modern" } else { "original" },
             if self.crisp_text { "crisp" } else { "original" },
             if self.hud_native { "native" } else { "original" },
-            if self.tex_store { "pc" } else { "ps2" },
+            if !self.tex_store { "ps2" } else if self.tex_table { "area" } else { "pc" },
             self.perf.name(),
             if self.frame_graph { "on" } else { "off" },
             FPS_CAP_MAX,
@@ -2073,6 +2084,7 @@ ambient_occlusion = ray-traced
             crisp_text: true,
             hud_native: true,
             tex_store: true,
+            tex_table: true,
             perf: crate::perf_overlay::Level::Off,
             frame_graph: false,
             fps_cap: 0,

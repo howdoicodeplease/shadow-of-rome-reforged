@@ -668,6 +668,7 @@ impl Game {
         settings.crisp_text = self.display.crisp_text;
         let hud_native = self.display.hud_native;
         sor_gs::store::set_enabled(self.display.tex_store);
+        sor_native::textab::set_enabled(self.display.tex_store && self.display.tex_table);
         settings.ray_tracing = self.display.ray_tracing;
         settings.parallax = self.display.parallax;
         for e in sor_render::effects::Effect::ALL {

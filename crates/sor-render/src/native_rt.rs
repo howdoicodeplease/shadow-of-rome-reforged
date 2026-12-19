@@ -379,9 +379,12 @@ impl Renderer {
     /// Hands ray tracing a texture's pack maps (`_normal`, `_roughness`,
     /// `_metal`, `_ao`), looked up once per texture while it is on.
     pub(crate) fn rt_pack_maps(&mut self, tex0: u64, ctx: &sor_gs::draw::NativeCtx, mem: &sor_gs::LocalMemory) {
+        if self.scene.rt.is_none() {
+            return;
+        }
+        let Some(t) = self.scene.game_texture(tex0, None, ctx, mem) else { return };
+        let t = &*t;
         let Some(rt) = self.scene.rt.as_ref() else { return };
-        let Some(nt) = ctx.texture(tex0) else { return };
-        let t = nt.texture.get(mem);
         if !rt.wants_maps(t.id) {
             return;
         }

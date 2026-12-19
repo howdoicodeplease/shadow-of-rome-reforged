@@ -510,6 +510,9 @@ impl Capture {
         let mut f = std::mem::take(&mut self.items);
         f.vsync = vsync;
         f.frame = self.frame;
+        if sor_native::textab::enabled() {
+            f.tex_table = Some(sor_native::textab::current());
+        }
         let mut claims = std::mem::take(&mut self.claims);
         let cur = std::mem::take(&mut self.post_claims);
         if self.post_history.len() == 2 {

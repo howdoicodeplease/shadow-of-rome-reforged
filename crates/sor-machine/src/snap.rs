@@ -32,6 +32,9 @@ const VERSION: u32 = 1;
 const TAG_MACHINE: u32 = u32::from_le_bytes(*b"MCH1");
 const TAG_THREADS: u32 = u32::from_le_bytes(*b"THR1");
 const TAG_IOP: u32 = u32::from_le_bytes(*b"IOP1");
+/// Optional last section: the texture table (`vram_tex`). Older snapshots
+/// end before it.
+const TAG_TEXTURES: u32 = u32::from_le_bytes(*b"TEX1");
 
 /// The arguments one guest call was entered with.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -280,6 +283,8 @@ impl Boot {
             save_parked(&mut w, *tid, p);
         }
         if std::env::var_os("SOR_SNAP_PROF").is_some() { eprintln!("SNAPPROF save ram {a0} B {:?}, plat {} B {:?}, iop+thr {} B total {:?}", t1, a1-a0, t2-t1, w.buf.len()-a1, t0.elapsed()); }
+        w.section(TAG_TEXTURES);
+        crate::vram_tex::save(&mut w);
         Ok(w.buf)
     }
 
@@ -344,6 +349,14 @@ impl Boot {
             chains.push((tid, p));
         }
         let td = t0.elapsed();
+        // Textures the game loaded before the snapshot (none in older files:
+        // the table then fills as the game loads textures again).
+        let textures = if r.is_empty() {
+            Vec::new()
+        } else {
+            r.section(TAG_TEXTURES)?;
+            crate::vram_tex::load(&mut r)?
+        };
         let m = self.m.as_deref_mut().ok_or(LoadError::Bad(SnapError::Invalid("machine busy")))?;
         if keep_cards {
             m.plat.load_state_keep_cards(&mut plat_r)?;
@@ -374,6 +387,7 @@ impl Boot {
         m.in_boot_check = false;
         m.difficulty_unsettled = false;
         m.pc_save.clear_transient();
+        crate::vram_tex::reset_to(textures);
         self.frames = frames;
         let tr = t0.elapsed();
 

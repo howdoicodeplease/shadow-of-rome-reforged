@@ -60,6 +60,7 @@ pub mod rewind;
 pub mod transition;
 pub mod screen_fx;
 pub mod sound3d;
+pub mod vram_tex;
 pub mod wide_cull;
 pub mod writers;
 
@@ -2139,6 +2140,9 @@ impl Boot {
         // each effect. It does nothing until SOR_AUDIO3D/audio.ini turns
         // the spatial path on.
         sound3d::install(&mut m);
+        // Texture table (sor_native::textab): a read-only hook on the
+        // game's VRAM manager that files each texture once as it loads.
+        vram_tex::install(&mut m);
         m.trace_first_calls = opts.trace_first_calls;
         m.pc_boot = opts.pc_boot;
         // Native renderer (SOR_NATIVE): capture items and tag DMA chunks.
@@ -2332,7 +2336,7 @@ impl Boot {
             }
         }
         let frames = self.frames as u64;
-        FrameOut {
+        let out = FrameOut {
             packets: m.plat.hw.take_packets(),
             writes: m.plat.hw.take_log(),
             log: std::mem::take(&mut m.log),
@@ -2342,7 +2346,13 @@ impl Boot {
                 native::late_camera(&mut out.0, &mut m.ram);
                 out
             }),
+        };
+        // Effect animation frames sent this frame go out after its draws:
+        // the next frame's textures show them.
+        if sor_native::textab::enabled() {
+            vram_tex::settle(&mut debug::RamGuest(&mut m.ram));
         }
+        out
     }
 }
 

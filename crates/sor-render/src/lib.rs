@@ -4359,6 +4359,9 @@ impl Renderer {
         else {
             return;
         };
+        // The textures as the game had them loaded when this frame was
+        // captured (`sor_native::textab`).
+        self.scene.tex_table = self.native.get(&frame).and_then(|f| f.tex_table.clone()).filter(|_| sor_native::textab::enabled());
         let item = self.replay_item(item);
         // A VR eye (`vr`): the eye's camera on top.
         let item = self.vr_move(item, ctx);

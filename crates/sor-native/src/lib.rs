@@ -46,6 +46,7 @@ pub mod rt;
 pub mod post;
 pub mod system;
 pub mod tangent;
+pub mod textab;
 pub mod upscale;
 pub mod water;
 

@@ -202,6 +202,31 @@ pub(crate) struct NativeScene {
     pub(crate) held: HashMap<u64, std::sync::Arc<sor_native::crowd::Texture>>,
     /// Foliage wind and grass (`foliage`).
     foliage: foliage::Foliage,
+    /// The texture table of the native frame being drawn
+    /// (`sor_native::textab`: the game's textures loaded once from its
+    /// files); `None` with it off.
+    pub(crate) tex_table: Option<std::sync::Arc<sor_native::textab::Table>>,
+    /// Table textures in the GS path's type, for code that takes one
+    /// (texture packs), by content id. Dropped when it grows large.
+    table_tex: HashMap<u64, std::sync::Arc<sor_gs::tex::Texture>>,
+}
+
+/// A game texture a native draw uses: from the texture table (loaded once
+/// from the game's files) when the frame's table has it, else as the GS
+/// path decoded it. Same texels and id either way.
+pub(crate) enum GameTex<'a> {
+    Gs(&'a sor_gs::tex::Texture),
+    Table(std::sync::Arc<sor_gs::tex::Texture>),
+}
+
+impl std::ops::Deref for GameTex<'_> {
+    type Target = sor_gs::tex::Texture;
+    fn deref(&self) -> &sor_gs::tex::Texture {
+        match self {
+            GameTex::Gs(t) => t,
+            GameTex::Table(t) => t,
+        }
+    }
 }
 
 /// A level texture with its height in alpha (`sor_native::parallax`).
@@ -885,8 +910,8 @@ impl Renderer {
         let v = match self.scene.parallax.get(&id) {
             Some(v) => v.clone(),
             None => {
-                let Some(nt) = ctx.texture(tex0) else { return };
-                let t = nt.texture.get(mem);
+                let Some(t) = self.scene.game_texture(tex0, None, ctx, mem) else { return };
+                let t = &*t;
                 let v = if !px::opaque(&t.texels) {
                     None
                 } else {
@@ -1002,20 +1027,77 @@ impl NativeScene {
     /// backend when there is one, and to wgpu when `wgpu_too`: it draws
     /// the item). False when it was not among them (the draw is dropped
     /// and counted).
+    /// The texture table's copy of a game texture (`None`: the table is
+    /// off or does not hold it).
+    fn table_texture(&mut self, tex0: u64, texa: u64) -> Option<std::sync::Arc<sor_gs::tex::Texture>> {
+        let t = self.tex_table.as_ref()?.lookup(tex0, texa)?;
+        if let Some(g) = self.table_tex.get(&t.id) {
+            return Some(g.clone());
+        }
+        if self.table_tex.len() >= 4096 {
+            self.table_tex.clear();
+        }
+        let g = std::sync::Arc::new(sor_gs::tex::Texture {
+            id: t.id,
+            width: t.width,
+            height: t.height,
+            texels: t.texels.clone(),
+            tex0: sor_gs::regs::Tex0(tex0),
+        });
+        self.table_tex.insert(t.id, g.clone());
+        Some(g)
+    }
+
+    /// A game texture by `TEX0`: the texture table's copy first, else the
+    /// GS path's (`texa`: the draw's; `None` takes the context's).
+    pub(crate) fn game_texture<'a>(&mut self, tex0: u64, texa: Option<u64>, ctx: &'a NativeCtx, mem: &'a LocalMemory) -> Option<GameTex<'a>> {
+        if let Some(t) = self.table_texture(tex0, texa.unwrap_or(ctx.texa.0)) {
+            return Some(GameTex::Table(t));
+        }
+        Some(GameTex::Gs(ctx.texture(tex0)?.texture.get(mem)))
+    }
+
     fn native_texture_for(&mut self, m: &mut Material, ctx: &NativeCtx, mem: &LocalMemory, frame: u64, wgpu_too: bool) -> bool {
-        let tex0 = match m.texture {
-            Some(TexRef::Gs { tex0, .. }) => tex0,
+        let (tex0, texa) = match m.texture {
+            Some(TexRef::Gs { tex0, texa }) => (tex0, texa),
             Some(TexRef::Native(id)) => {
                 self.held_texture(id, frame, wgpu_too);
                 return true;
             }
             None => return true,
         };
-        let Some(nt) = ctx.texture(tex0) else {
-            self.missing_textures += 1;
-            return false;
+        let nt = ctx.texture(tex0);
+        let from_table = self.table_texture(tex0, texa);
+        if self.tex_table.is_some() {
+            use sor_native::textab;
+            let hit = from_table.is_some();
+            textab::count(|s| if hit { s.hits += 1 } else { s.misses += 1 });
+            if !hit && textab::logging() && textab::stats().misses <= 50 {
+                eprintln!("texture table: miss tex0 {tex0:#018x} (GS path has it: {})", nt.is_some());
+            }
+            // SOR_TEX_TABLE_CHECK=1: the table's texels must be the GS
+            // path's.
+            if let (true, Some(t), Some(nt)) = (textab::checking(), &from_table, nt) {
+                let g = nt.texture.get(mem);
+                let differ = g.id != t.id;
+                textab::count(|s| {
+                    s.checked += 1;
+                    s.differ += differ as u64;
+                });
+                if differ && textab::stats().differ <= 20 {
+                    eprintln!("texture table: DIFFERS from the GS path: tex0 {tex0:#018x} {}x{}", g.width, g.height);
+                }
+            }
+        }
+        let t: GameTex<'_> = match (&from_table, nt) {
+            (Some(t), _) => GameTex::Table(t.clone()),
+            (None, Some(nt)) => GameTex::Gs(nt.texture.get(mem)),
+            (None, None) => {
+                self.missing_textures += 1;
+                return false;
+            }
         };
-        let t = nt.texture.get(mem);
+        let t = &*t;
         Renderer::rt_texture(self, t.id, t.width, t.height, bytemuck::cast_slice(&t.texels));
         if let Some(r) = self.rhi.as_mut() {
             if !r.has_texture(t.id) {
@@ -1034,7 +1116,7 @@ impl NativeScene {
         m.texture = Some(TexRef::Native(t.id));
         // Items with their own state keep their own wrap mode (the
         // context's CLAMP at the mark is not theirs).
-        if !ctx.own_state {
+        if let (false, Some(nt)) = (ctx.own_state, nt) {
             m.repeat = nt.clamp.wms() == 0 && nt.clamp.wmt() == 0;
         }
         true
@@ -1227,10 +1309,10 @@ impl Renderer {
         if !m.on {
             return;
         }
-        let Some(nt) = ctx.texture(tex0) else { return };
-        let t = nt.texture.get(mem);
+        let Some(t) = self.scene.game_texture(tex0, None, ctx, mem) else { return };
+        let t = &*t;
         let key = key.unwrap_or(t.id);
-        if r.has_material(key) {
+        if self.scene.rhi.as_ref().is_none_or(|r| r.has_material(key)) {
             return;
         }
         let Some(rep) = self.texture_replacer.as_mut().and_then(|tr| tr.replace(t)) else { return };

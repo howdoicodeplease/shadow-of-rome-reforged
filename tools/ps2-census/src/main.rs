@@ -57,6 +57,8 @@ struct Args {
     frames: Option<u64>,
     from: u64,
     list: Vec<u64>,
+    /// Frames at which the machine is snapshotted and restored in place.
+    resnap: Vec<u64>,
     blame: Option<[f32; 4]>,
     out: Option<PathBuf>,
     top: usize,
@@ -98,6 +100,7 @@ fn parse_args() -> Result<Args, String> {
         frames: None,
         from: 2,
         list: Vec::new(),
+        resnap: Vec::new(),
         blame: None,
         out: None,
         top: 25,
@@ -125,6 +128,11 @@ fn parse_args() -> Result<Args, String> {
             "--list" => {
                 for f in need(&mut it, &k)?.split(',') {
                     a.list.push(f.trim().parse().map_err(|_| "--list: frame numbers")?);
+                }
+            }
+            "--resnap" => {
+                for f in need(&mut it, &k)?.split(',') {
+                    a.resnap.push(f.trim().parse().map_err(|_| "--resnap: frame numbers")?);
                 }
             }
             "--blame" => {
@@ -330,6 +338,12 @@ fn run(a: &Args) -> Result<(), String> {
                 eprintln!("ps2-census: f{f}: warp to {:03x} {}", w.area, if ok { "requested" } else { "refused" });
             }
         }
+        if a.resnap.contains(&(f as u64)) {
+            let before = sor_native::textab::current().len();
+            let snap = boot.snapshot().map_err(|e| format!("snapshot at f{f}: {e}"))?;
+            boot.restore(&snap).map_err(|e| format!("restore at f{f}: {e:?}"))?;
+            eprintln!("ps2-census: f{f}: snapshot + restore ({} MB), texture table {before} -> {}", snap.len() >> 20, sor_native::textab::current().len());
+        }
         let o = boot.frame();
         fe.apply_writes(&o.writes);
         let mut systems: Vec<(sor_native::System, u32)> = Vec::new();
@@ -339,6 +353,8 @@ fn run(a: &Args) -> Result<(), String> {
                 fe.native.claim(owner, ranges);
             }
             systems = nf.entries.iter().map(|e| (e.system, e.hook)).collect();
+            // The table this frame's items took (the renderer's view).
+            census.frame_table = nf.tex_table.clone();
         }
         let counting = f >= a.from;
         let listing = a.list.contains(&f);
@@ -397,6 +413,30 @@ fn run(a: &Args) -> Result<(), String> {
         }
     }
     std::fs::write(out.join("hashes.txt"), &hashes).map_err(|e| e.to_string())?;
+    // Differing table palettes against the GS memory as it is now (the
+    // truth when nothing sent to that palette since).
+    {
+        let table = sor_native::textab::current();
+        for &k in &census.table_differ {
+            let Some(e) = table.get(k) else { continue };
+            let Some(pal) = &e.palette else { continue };
+            let cbp = (k >> 37 & 0x3fff) as u32;
+            let eight = pal.len() == 256;
+            let mem: Vec<u32> = (0..pal.len() as u32)
+                .map(|i| {
+                    let (x, y) = if eight {
+                        let j = (i & 0xe7) | ((i & 0x08) << 1) | ((i & 0x10) >> 1);
+                        (j % 16, j / 16)
+                    } else {
+                        (i % 8, i / 8)
+                    };
+                    fe.gs.mem.read_pixel(0, cbp, 1, x, y)
+                })
+                .collect();
+            let same = mem.iter().zip(pal.iter()).filter(|(a, b)| a == b).count();
+            eprintln!("table palette check {k:#x} cbp {cbp:#x}: GS memory now matches table in {same}/{} entries (mem first {:08x}, table first {:08x})", pal.len(), mem[0], pal[0]);
+        }
+    }
     let w = boot.machine().and_then(|m| m.writers.as_deref()).unwrap_or(&empty);
     let refs = refs::Refs::load(&a.src);
     if std::env::var_os("SOR_GS_REGCOUNT").is_some() {
@@ -492,6 +532,26 @@ fn vu1_report(c: &Census) -> String {
                 .collect::<Vec<_>>()
                 .join("; ")
         }
+    );
+    let st = sor_native::textab::stats();
+    let hex = |v: &BTreeSet<u64>| v.iter().take(12).map(|k| format!("{k:#x}")).collect::<Vec<_>>().join(" ");
+    let _ = writeln!(
+        s,
+        "Texture table (loaded once): native mark textures same as GS path {}, DIFFER {}, missing {} ({} distinct: {}), not checkable {}; files filed {} ({} pictures), skipped {}; effect animation frames {} (no texture {}), palettes re-sent {}; table now {} textures{}",
+        c.table[0],
+        c.table[1],
+        c.table[2],
+        c.table_missing.len(),
+        hex(&c.table_missing),
+        c.table[3],
+        st.files,
+        st.pictures,
+        st.skipped,
+        st.anim,
+        st.anim_missing,
+        st.repaints,
+        sor_native::textab::current().len(),
+        if c.table_differ.is_empty() { String::new() } else { format!("; DIFFER tex0s: {}", c.table_differ_n.iter().map(|(k, n)| format!("{k:#x} x{n}")).collect::<Vec<_>>().join(" ")) }
     );
     let _ = writeln!(s, "Front-end time here (writer map on, so slower than the game): VIF1/VU1 {:.3} ms/frame, GS {:.3} ms/frame", c.ns[0] as f64 / fr / 1e6, c.ns[1] as f64 / fr / 1e6);
     s
@@ -601,6 +661,59 @@ struct Census {
     dropped_free: u64,
     /// Owned program calls of items that are not free (they need VU1).
     owned_not_free_calls: u64,
+    /// Texture table (`sor_native::textab`) against the GS path, over the
+    /// textures native marks used: [same, differ, missing from the table,
+    /// not checkable (decoded from GS memory)].
+    table: [u64; 4],
+    /// Distinct TEX0s missing from the table / differing.
+    table_missing: BTreeSet<u64>,
+    table_differ: BTreeSet<u64>,
+    /// The texture table of the frame being checked.
+    frame_table: Option<std::sync::Arc<sor_native::textab::Table>>,
+    table_differ_n: std::collections::BTreeMap<u64, u64>,
+}
+
+impl Census {
+    /// Checks every texture a native mark used against the texture table
+    /// as it is now (the census runs the front end in step with the game).
+    fn check_table(&mut self, ctx: &sor_gs::draw::NativeCtx) {
+        static NO_MEM: std::sync::OnceLock<Box<sor_gs::LocalMemory>> = std::sync::OnceLock::new();
+        let table = self.frame_table.clone().unwrap_or_else(sor_native::textab::current);
+        for nt in &ctx.textures {
+            if !nt.texture.stored() {
+                self.table[3] += 1;
+                continue;
+            }
+            let g = nt.texture.get(NO_MEM.get_or_init(|| Box::new(sor_gs::LocalMemory::new())));
+            match table.lookup(nt.tex0.0, ctx.texa.0) {
+                None => {
+                    self.table[2] += 1;
+                    self.table_missing.insert(nt.tex0.0 & sor_native::textab::KEY);
+                }
+                Some(t) if t.id == g.id => self.table[0] += 1,
+                Some(t) => {
+                    self.table[1] += 1;
+                    *self.table_differ_n.entry(nt.tex0.0 & sor_native::textab::KEY).or_default() += 1;
+                    if self.table_differ.insert(nt.tex0.0 & sor_native::textab::KEY) {
+                        let e = table.get(nt.tex0.0).expect("looked up");
+                        let n = t.texels.iter().zip(&g.texels).filter(|(a, b)| a != b).count();
+                        let first = t.texels.iter().zip(&g.texels).position(|(a, b)| a != b);
+                        let pal = match (&e.palette, &nt.palette) {
+                            (Some(a), Some(b)) => {
+                                let d: Vec<usize> = (0..a.len()).filter(|&i| a[i] != b[i]).collect();
+                                format!("palette entries differ: {} (first {:?}: table {:08x?} gs {:08x?})", d.len(), d.first(), d.first().map(|&i| a[i]), d.first().map(|&i| b[i]))
+                            }
+                            _ => "no palette".into(),
+                        };
+                        eprintln!(
+                            "table DIFFER tex0 {:#x} info {:#x} clut_no {} frame {}: {n} texels differ, first {:?} table {:08x?} gs {:08x?}; {pal}",
+                            nt.tex0.0, e.tex_info, e.clut_no, e.frame, first, first.map(|i| t.texels[i]), first.map(|i| g.texels[i])
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// One GS event of a listed frame.
@@ -711,7 +824,10 @@ impl FrameCtx<'_> {
                         ev.push(Event::Read { src, bp: rect.bp, rect: [rect.x, rect.y, rect.w, rect.h] });
                     }
                 }
-                Command::Native { anchor, .. } => {
+                Command::Native { anchor, ctx, .. } => {
+                    if self.counting {
+                        self.census.check_table(ctx);
+                    }
                     let (system, hook) = self
                         .systems
                         .get(*anchor as usize)

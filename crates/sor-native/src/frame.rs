@@ -67,6 +67,11 @@ pub struct NativeFrame {
     /// empty when the crowd is off.
     #[serde(default)]
     pub crowd_rt: crate::crowd::RtCrowd,
+    /// The game's textures as loaded when this frame was captured
+    /// (`textab`): native items look their `TEX0` up here before falling
+    /// back to the GS path. `None` with the table off.
+    #[serde(skip)]
+    pub tex_table: Option<std::sync::Arc<crate::textab::Table>>,
 }
 
 /// One view of the scene. The game's camera stays the logic camera; a view
