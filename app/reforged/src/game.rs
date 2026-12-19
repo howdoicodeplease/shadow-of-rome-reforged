@@ -1166,6 +1166,12 @@ impl Game {
                     o.step_character(d, crate::coop_menu::CHARACTERS.len() as u8);
                 }
             }
+            Act::Gear(k, d) => {
+                if let Some(o) = self.online.as_mut() {
+                    let n = crate::coop_menu::GEAR_NAMES[k as usize % 3].len() as u8;
+                    o.step_gear(k as usize % 3, d, n);
+                }
+            }
             Act::Mode(m) => {
                 if let Some(o) = self.online.as_mut() {
                     o.set_mode(m);
@@ -1182,7 +1188,7 @@ impl Game {
                 println!("reforged: online: {} players begin {}", cfg.players, crate::online_lobby::MODES[mode as usize % 4].0);
                 if mode != crate::online_lobby::MODE_HERE {
                     if let Some(cm) = self.coop_menu.as_mut() {
-                        cm.start_online(mode, &cfg.names, &cfg.colour_ids, &cfg.chars);
+                        cm.start_online(mode, &cfg.names, &cfg.colour_ids, &cfg.chars, &cfg.gear);
                     }
                 }
                 self.online_started = Some(Instant::now());
@@ -1274,7 +1280,7 @@ impl Game {
             st.join_now = true;
         }
         if let Some(cm) = self.coop_menu.as_mut() {
-            cm.online_seats(&cfg.names, &cfg.colour_ids, &cfg.chars);
+            cm.online_seats(&cfg.names, &cfg.colour_ids, &cfg.chars, &cfg.gear);
         }
         self.online_screens(true);
         let game = match self.boot.net_snapshot() {
@@ -1325,7 +1331,7 @@ impl Game {
                 self.use_net_settings(&settings);
                 self.online_screens(true);
                 if let Some(cm) = self.coop_menu.as_mut() {
-                    cm.online_seats(&cfg.names, &cfg.colour_ids, &cfg.chars);
+                    cm.online_seats(&cfg.names, &cfg.colour_ids, &cfg.chars, &cfg.gear);
                 }
                 self.hold_pad = true;
                 let o = self.online.as_mut().expect("online");
@@ -1996,6 +2002,7 @@ impl Game {
                 st.want = o.players;
                 if let Some(cm) = self.coop_menu.as_ref() {
                     st.chars = crate::coop_menu::char_ids(&cm.chars);
+                    st.gear = crate::coop_menu::gear_ids(&cm.gear);
                 }
                 for l in st.log.drain(..) {
                     println!("reforged: {l}");
@@ -2019,9 +2026,9 @@ impl Game {
                     let more = players > st.want.max(1);
                     st.want = players;
                     // The assign screen's characters (players 2-4).
-                    st.chars = match self.coop_menu.as_ref() {
-                        Some(cm) if cm.session && assign.is_some() => crate::coop_menu::char_ids(&cm.chars),
-                        _ => [None; 4],
+                    (st.chars, st.gear) = match self.coop_menu.as_ref() {
+                        Some(cm) if cm.session && assign.is_some() => (crate::coop_menu::char_ids(&cm.chars), crate::coop_menu::gear_ids(&cm.gear)),
+                        _ => ([None; 4], [[0; 3]; 4]),
                     };
                     if std::mem::take(&mut self.gamepads.seat2_joined) || (more && assign.is_some()) {
                         st.join_now = true;
@@ -4083,7 +4090,7 @@ fn lobby_view_of(online: Option<&crate::online::Online>, cm: Option<&crate::coop
     v.host = o.host;
     v.me = o.me;
     for k in 0..4 {
-        v.seats[k] = o.lobby.seats.get(k).and_then(|s| s.as_ref()).map(|s| (s.name.clone(), s.colour, s.character));
+        v.seats[k] = o.lobby.seats.get(k).and_then(|s| s.as_ref()).map(|s| (s.name.clone(), s.colour, s.character, s.gear));
     }
     v.mode = o.lobby.mode;
     let at_title = cm.is_some_and(|c| c.at_title);

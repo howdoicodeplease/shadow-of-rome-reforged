@@ -204,6 +204,9 @@ pub struct State {
     /// Character per slot (`PL_ENTRY` id: 0x00 Agrippa, 0x10
     /// Octavianus); None keeps what the game has in the row.
     pub chars: [Option<u16>; 4],
+    /// Gear per slot: helmet, shoulder guard, shield (index into `GEAR`
+    /// + 1; 0 = none).
+    pub gear: [[u8; 3]; 4],
 }
 
 pub type Handle = Arc<Mutex<State>>;
@@ -462,6 +465,11 @@ impl CoopHooks {
         }
         g.write_u8(PLAYER_NUM, want.max(1));
         self.set_chars(g, want);
+        // The first partner this area (a run carried on mid-level): player
+        // 1 has not had their gear yet either.
+        if lock(&self.st).made.is_empty() {
+            self.put_gear(g, 0, p1);
+        }
         for slot in 1..want as u32 {
             if g.read_u32(PLAYER_SLOTS + 4 * slot) != 0 {
                 continue;
@@ -483,6 +491,8 @@ impl CoopHooks {
             let mut st = lock(&self.st);
             st.made.push((slot as u8, w));
             st.log.push(format!("coop: slot {slot}: joined, player {w:#x} pad {}", g.read_u8(w + PAD_NO)));
+            drop(st);
+            self.put_gear(g, slot as u8, w);
         }
     }
 
@@ -610,8 +620,56 @@ impl CoopHooks {
                 g.read_i16(w + LIFE)
             ));
         }
+        let made = st.made.clone();
+        drop(st);
+        for slot in 0..want {
+            let w = if slot == 0 { p1 } else { made.iter().find(|m| m.0 == slot).map_or(0, |m| m.1) };
+            self.put_gear(g, slot, w);
+        }
+    }
+
+    /// Puts on the gear chosen for `slot` (helmet, shoulder guard, shield)
+    /// that the level has loaded; anything else is skipped.
+    fn put_gear(&mut self, g: &mut dyn Guest, slot: u8, w: u32) {
+        let pick = lock(&self.st).gear[slot as usize & 3];
+        if w == 0 || pick == [0; 3] {
+            return;
+        }
+        let mut log = Vec::new();
+        for (kind, &n) in pick.iter().enumerate() {
+            let Some(&(id, no, name)) = (n as usize).checked_sub(1).and_then(|i| GEAR[kind].get(i)) else { continue };
+            if !mdr_has(g, GEAR_GROUP, id as u8) {
+                log.push(format!("coop: slot {slot}: {name} not in this level"));
+                continue;
+            }
+            let (r, _) = g.call(WEAPON_EQUIP, &[w as u64, id as u64, 0, 0, no as u64, 0, (-1i64) as u64], &[]);
+            log.push(format!("coop: slot {slot}: {name} {}", if r == 0 { "refused" } else { "on" }));
+        }
+        lock(&self.st).log.extend(log);
     }
 }
+
+/// Model group of weapons and worn gear in the `MDR` list.
+const GEAR_GROUP: u8 = 4;
+/// Gear a player can start with, per kind: (`WEAPON_DATA` id, attach
+/// point, name). Ids from `player_weapon_init`'s per-player kit; all are
+/// in the arena and most early area packs.
+pub const GEAR: [&[(u16, u8, &str)]; 3] = [
+    &[(0x36, 10, "Iron helmet"), (0x37, 10, "Gold helmet"), (0x43, 10, "Crested helmet")],
+    &[(0x32, 6, "Iron shoulder guard"), (0x34, 6, "Gold shoulder guard")],
+    &[(0x30, 2, "Round shield")],
+];
+/// Gear work: its `WEAPON_DATA` id (u16) and the owner it hangs on (a
+/// pointer into the owner's work).
+pub const GEAR_ID: u32 = 0x2;
+pub const GEAR_OWNER: u32 = 0x384;
+
+pub fn is_gear(id: u16) -> bool {
+    GEAR.iter().any(|k| k.iter().any(|g| g.0 == id))
+}
+
+/// `classCHARACTER::weapon_equip(id, type, kind, parent_no, pos, life)`.
+const WEAPON_EQUIP: u32 = 0x001b_7910;
 
 impl CallHook for CoopHooks {
     fn name(&self) -> &str {
@@ -634,6 +692,11 @@ impl CallHook for CoopHooks {
         for c in s.chars {
             w.u16(c.map_or(0xffff, |v| v));
         }
+        for g in s.gear {
+            for v in g {
+                w.u8(v);
+            }
+        }
         true
     }
 
@@ -650,9 +713,15 @@ impl CallHook for CoopHooks {
             let v = r.u16()?;
             *c = (v != 0xffff).then_some(v);
         }
+        let mut gear = [[0u8; 3]; 4];
+        for g in &mut gear {
+            for v in g {
+                *v = r.u8()?;
+            }
+        }
         let mut s = lock(&self.st);
         let log = std::mem::take(&mut s.log);
-        *s = State { want, made, refused, log, join_now, swaps, enemy_calls, revives, chars };
+        *s = State { want, made, refused, log, join_now, swaps, enemy_calls, revives, chars, gear };
         Ok(())
     }
 

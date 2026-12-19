@@ -37,6 +37,47 @@ use crate::gamepad::{Assign, Device};
 use crate::input::btn;
 use crate::ui::{rgb, Canvas, Face, Fonts, Rgba};
 
+/// One seat on the assign screen.
+#[derive(Debug, Clone, PartialEq)]
+struct Seat {
+    dev: Device,
+    name: String,
+    /// Armour colour (`COLOURS` index).
+    colour: u8,
+    /// Character (`CHARACTERS` index; unused for player 1).
+    ch: u8,
+    /// Starting gear: helmet, shoulder guard, shield (`GEAR_NAMES` index).
+    gear: [u8; 3],
+    /// The card row Left / Right changes (`ROWS` index).
+    row: u8,
+}
+
+impl Seat {
+    fn new(dev: Device, name: String, colour: u8) -> Seat {
+        Seat { dev, name, colour, ch: 0, gear: [0; 3], row: 0 }
+    }
+}
+
+/// The rows of a seated card (player 1 has no Character row).
+pub const ROWS: [&str; 5] = ["Colour", "Character", "Helmet", "Shoulders", "Shield"];
+
+/// Gear choices per kind (index 0 = none); the same order as
+/// `sor_machine::coop::GEAR` (choice i = its entry i - 1).
+pub const GEAR_NAMES: [&[&str]; 3] = [
+    &["No helmet", "Iron helmet", "Gold helmet", "Crested helmet"],
+    &["No shoulder guard", "Iron guard", "Gold guard"],
+    &["No shield", "Round shield"],
+];
+
+/// The rows a player's card has, in order.
+fn rows_of(slot: usize) -> &'static [u8] {
+    if slot == 0 {
+        &[0, 2, 3, 4]
+    } else {
+        &[0, 1, 2, 3, 4]
+    }
+}
+
 /// One device as the assign screen sees it this frame.
 #[derive(Debug, Clone)]
 pub struct DevIn {
@@ -49,9 +90,8 @@ pub struct DevIn {
 /// The assign screen: who plays with what.
 struct AssignScreen {
     item: Item,
-    /// Seats in order, no gaps: (device, name, colour in `COLOURS`,
-    /// character in `CHARACTERS`).
-    seats: Vec<(Device, String, u8, u8)>,
+    /// Seats in order, no gaps.
+    seats: Vec<Seat>,
     prev: Vec<(Device, u16)>,
 }
 
@@ -68,12 +108,16 @@ impl AssignScreen {
         let mut names: [Option<String>; 4] = Default::default();
         let mut colours = [0u8; 4];
         let mut chars = [0u8; 4];
-        for (k, (_, n, c, ch)) in self.seats.iter().enumerate().take(4) {
-            names[k] = Some(n.clone());
-            colours[k] = *c;
-            chars[k] = *ch;
+        let mut gear = [[0u8; 3]; 4];
+        let mut rows = [0u8; 4];
+        for (k, s) in self.seats.iter().enumerate().take(4) {
+            names[k] = Some(s.name.clone());
+            colours[k] = s.colour;
+            chars[k] = s.ch;
+            gear[k] = s.gear;
+            rows[k] = s.row;
         }
-        AssignView { item: self.item, names, colours, chars, ready: self.seats.len() >= self.need() }
+        AssignView { item: self.item, names, colours, chars, gear, rows, ready: self.seats.len() >= self.need() }
     }
 }
 
@@ -87,6 +131,10 @@ pub struct AssignView {
     /// Each seat's character (`CHARACTERS` index; player 1 keeps the
     /// level's own).
     pub chars: [u8; 4],
+    /// Each seat's starting gear (`GEAR_NAMES` indices).
+    pub gear: [[u8; 3]; 4],
+    /// Each seat's highlighted row (`ROWS` index).
+    pub rows: [u8; 4],
     pub ready: bool,
 }
 
@@ -132,6 +180,18 @@ pub fn char_name(slot: usize, ch: u8) -> &'static str {
     }
 }
 
+/// The gear for the coop hook (`GEAR_NAMES` index = `coop::GEAR` index + 1).
+pub fn gear_ids(gear: &[[u8; 3]; 4]) -> [[u8; 3]; 4] {
+    let mut out = [[0; 3]; 4];
+    for k in 0..4 {
+        for g in 0..3 {
+            let v = gear[k][g];
+            out[k][g] = if (v as usize) < GEAR_NAMES[g].len() { v } else { 0 };
+        }
+    }
+    out
+}
+
 /// Is this character Octavianus (else Agrippa)?
 pub fn is_octavianus(ch: u8) -> bool {
     CHARACTERS[ch as usize % CHARACTERS.len()].1 >> 4 == 1
@@ -151,8 +211,8 @@ pub const COLOURS: [(&str, u32); 9] = [
 ];
 
 /// The colour a new seat gets: the first (after Original) nobody has.
-fn free_colour(seats: &[(Device, String, u8, u8)]) -> u8 {
-    (1..COLOURS.len() as u8).find(|c| !seats.iter().any(|s| s.2 == *c)).unwrap_or(1)
+fn free_colour(seats: &[Seat]) -> u8 {
+    (1..COLOURS.len() as u8).find(|c| !seats.iter().any(|s| s.colour == *c)).unwrap_or(1)
 }
 
 /// RGB 0..1 of a colour index (None = the game's own).
@@ -171,13 +231,13 @@ pub fn colour_rgba(i: u8) -> Rgba {
 
 /// What the screen does with one frame of a device's buttons. Pure, for
 /// tests: (seats after, begin, back).
-fn assign_step(seats: &mut Vec<(Device, String, u8, u8)>, d: &DevIn, new: u16, need: usize) -> (bool, bool) {
-    let at = seats.iter().position(|(x, _, _, _)| *x == d.dev);
+fn assign_step(seats: &mut Vec<Seat>, d: &DevIn, new: u16, need: usize) -> (bool, bool) {
+    let at = seats.iter().position(|s| s.dev == d.dev);
     match at {
         None => {
             if new & (btn::CROSS | btn::START) != 0 && seats.len() < 4 {
                 let c = free_colour(seats);
-                seats.push((d.dev, d.name.clone(), c, 0));
+                seats.push(Seat::new(d.dev, d.name.clone(), c));
             } else if new & (btn::CIRCLE | btn::TRIANGLE) != 0 && seats.is_empty() {
                 return (false, true);
             }
@@ -188,24 +248,48 @@ fn assign_step(seats: &mut Vec<(Device, String, u8, u8)>, d: &DevIn, new: u16, n
             }
             if new & (btn::CIRCLE | btn::TRIANGLE) != 0 {
                 seats.remove(k);
-            } else if new & btn::LEFT != 0 && k > 0 {
+            } else if new & btn::L1 != 0 && k > 0 {
                 seats.swap(k, k - 1);
-            } else if new & btn::RIGHT != 0 && k + 1 < seats.len() {
+                fix_row(&mut seats[k - 1], k - 1);
+            } else if new & btn::R1 != 0 && k + 1 < seats.len() {
                 seats.swap(k, k + 1);
+                fix_row(&mut seats[k + 1], k + 1);
             } else if new & (btn::UP | btn::DOWN) != 0 {
-                // Up / Down: the next armour colour.
-                let n = COLOURS.len() as u8;
-                let c = &mut seats[k].2;
-                *c = if new & btn::DOWN != 0 { (*c + 1) % n } else { (*c + n - 1) % n };
-            } else if new & (btn::SQUARE | btn::L1 | btn::R1) != 0 {
-                // Square / R1: the next character (L1: the one before).
-                let n = CHARACTERS.len() as u8;
-                let c = &mut seats[k].3;
-                *c = if new & btn::L1 != 0 { (*c + n - 1) % n } else { (*c + 1) % n };
+                // Up / Down: the row.
+                let rows = rows_of(k);
+                let s = &mut seats[k];
+                let i = rows.iter().position(|&r| r == s.row).unwrap_or(0);
+                let n = rows.len();
+                s.row = rows[if new & btn::DOWN != 0 { (i + 1) % n } else { (i + n - 1) % n }];
+            } else if new & (btn::LEFT | btn::RIGHT | btn::SQUARE) != 0 {
+                // Left / Right: that row's value (Square: the next character).
+                let back = new & btn::LEFT != 0;
+                let s = &mut seats[k];
+                let row = if new & btn::SQUARE != 0 && k > 0 { 1 } else { s.row };
+                let step = |v: &mut u8, n: usize| {
+                    let n = n as u8;
+                    *v = if back { (*v + n - 1) % n } else { (*v + 1) % n };
+                };
+                match row {
+                    0 => step(&mut s.colour, COLOURS.len()),
+                    1 if k > 0 => step(&mut s.ch, CHARACTERS.len()),
+                    2..=4 => {
+                        let g = (row - 2) as usize;
+                        step(&mut s.gear[g], GEAR_NAMES[g].len());
+                    }
+                    _ => {}
+                }
             }
         }
     }
     (false, false)
+}
+
+/// Player 1's card has no Character row.
+fn fix_row(s: &mut Seat, slot: usize) {
+    if !rows_of(slot).contains(&s.row) {
+        s.row = 0;
+    }
 }
 
 /// The first arena (Story: "First Battle"), where Survive Together runs.
@@ -500,6 +584,8 @@ pub struct CoopMenu {
     pub colours: [u8; 4],
     /// Their characters (`CHARACTERS` index; player 1's is unused).
     pub chars: [u8; 4],
+    /// Their starting gear (`GEAR_NAMES` indices).
+    pub gear: [[u8; 3]; 4],
     pub extras: Extras,
     /// The kills card: what it shows and ticks left.
     results: Option<(Results, u32)>,
@@ -569,6 +655,7 @@ impl CoopMenu {
             names: Default::default(),
             colours: [0; 4],
             chars: [0; 4],
+            gear: [[0; 3]; 4],
             extras: Extras::default(),
             results: None,
             results_seq: 0,
@@ -731,7 +818,7 @@ impl CoopMenu {
             }
             a.prev = devices.iter().map(|d| (d.dev, d.buttons)).collect();
             // A controller unplugged leaves its seat.
-            a.seats.retain(|(x, _, _, _)| devices.iter().any(|d| d.dev == *x));
+            a.seats.retain(|s| devices.iter().any(|d| d.dev == s.dev));
             if back {
                 self.assign = None;
                 println!("reforged: co-op assign screen closed");
@@ -740,12 +827,14 @@ impl CoopMenu {
                 let mut chosen: Assign = [None; 4];
                 self.names = Default::default();
                 self.chars = [0; 4];
-                for (k, (d, n, c, ch)) in a.seats.iter().enumerate().take(4) {
-                    chosen[k] = Some(*d);
-                    self.names[k] = Some(n.clone());
-                    self.colours[k] = *c;
-                    self.chars[k] = *ch;
-                    println!("reforged: co-op player {} = {n} ({})", k + 1, COLOURS[*c as usize % COLOURS.len()].0);
+                self.gear = [[0; 3]; 4];
+                for (k, s) in a.seats.iter().enumerate().take(4) {
+                    chosen[k] = Some(s.dev);
+                    self.names[k] = Some(s.name.clone());
+                    self.colours[k] = s.colour;
+                    self.chars[k] = s.ch;
+                    self.gear[k] = s.gear;
+                    println!("reforged: co-op player {} = {} ({})", k + 1, s.name, COLOURS[s.colour as usize % COLOURS.len()].0);
                 }
                 self.chosen = Some(chosen);
                 self.start(a.item);
@@ -853,7 +942,7 @@ impl CoopMenu {
         // held) sits down as player 1.
         let mut seats = Vec::new();
         if let Some(d) = devices.iter().find(|d| d.buttons & (btn::CROSS | btn::START) != 0) {
-            seats.push((d.dev, d.name.clone(), 1, 0));
+            seats.push(Seat::new(d.dev, d.name.clone(), 1));
         }
         let prev = devices.iter().map(|d| (d.dev, d.buttons)).collect();
         self.assign = Some(AssignScreen { item, seats, prev });
@@ -979,8 +1068,8 @@ impl CoopMenu {
     /// Online, host: starts lobby mode `mode` (0 Story, 1 Survive, 2
     /// Fight Each Other) as a new game on this PC; the players' names and
     /// colours come from the lobby.
-    pub fn start_online(&mut self, mode: u8, names: &[String], colours: &[u8], chars: &[u8]) {
-        self.online_seats(names, colours, chars);
+    pub fn start_online(&mut self, mode: u8, names: &[String], colours: &[u8], chars: &[u8], gear: &[[u8; 3]]) {
+        self.online_seats(names, colours, chars, gear);
         self.title.lock().unwrap_or_else(|e| e.into_inner()).enabled = true;
         let item = match mode {
             1 => Item::Survive,
@@ -993,12 +1082,13 @@ impl CoopMenu {
 
     /// Online: the players' names and colours (tags, armour, kills card),
     /// and a co-op run on (it ends back on the title).
-    pub fn online_seats(&mut self, names: &[String], colours: &[u8], chars: &[u8]) {
+    pub fn online_seats(&mut self, names: &[String], colours: &[u8], chars: &[u8], gear: &[[u8; 3]]) {
         self.names = Default::default();
         for k in 0..4 {
             self.names[k] = names.get(k).cloned();
             self.colours[k] = colours.get(k).copied().unwrap_or(0);
             self.chars[k] = chars.get(k).copied().unwrap_or(0);
+            self.gear[k] = gear.get(k).copied().unwrap_or([0; 3]);
         }
         self.online_names = true;
         self.session = true;
@@ -1321,16 +1411,47 @@ fn paint_assign(f: &Fonts, w: u32, h: u32, a: &AssignView) -> Canvas {
                 while size > hf * 0.016 && Canvas::measure(f, Face::Belleza, size, n) > cw * 0.9 {
                     size *= 0.9;
                 }
-                shadowed(&mut c, f, Face::Belleza, size, mid, top + ch * 0.45, n, GOLD);
+                shadowed(&mut c, f, Face::Belleza, size, mid, top + ch * 0.33, n, GOLD);
                 let ci = a.colours[k];
                 let col = colour_rgba(ci);
-                let sw = cw * 0.5;
-                c.rect(mid - sw / 2.0, top + ch * 0.56, sw, ch * 0.05, [col[0], col[1], col[2], 0.95]);
-                shadowed(&mut c, f, Face::Belleza, hf * 0.024, mid, top + ch * 0.66, COLOURS[ci as usize % COLOURS.len()].0, LIT);
-                shadowed(&mut c, f, Face::Belleza, hf * 0.024, mid, top + ch * 0.74, char_name(k, a.chars[k]), if k == 0 { DIM } else { GOLD });
-                let hint = if k == 0 { "Up / Down: colour   Left / Right: move" } else { "Up / Down: colour   Square / R1 / C: character" };
-                shadowed(&mut c, f, Face::Belleza, hf * 0.017, mid, top + ch * 0.84, hint, DIM);
-                shadowed(&mut c, f, Face::Belleza, hf * 0.017, mid, top + ch * 0.92, if k == 0 { "Circle / Esc: leave" } else { "Left / Right: move   Circle / Esc: leave" }, DIM);
+                // The rows: the highlighted one in gold between arrows.
+                let rows = rows_of(k);
+                let step = ch * 0.085;
+                let y0 = top + ch * 0.44;
+                for (i, &r) in rows.iter().enumerate() {
+                    let y = y0 + step * i as f32;
+                    let on = a.rows[k] == r;
+                    let value = match r {
+                        0 => COLOURS[ci as usize % COLOURS.len()].0,
+                        1 => char_name(k, a.chars[k]),
+                        _ => {
+                            let g = (r - 2) as usize;
+                            GEAR_NAMES[g][a.gear[k][g] as usize % GEAR_NAMES[g].len()]
+                        }
+                    };
+                    if on {
+                        c.rect(x + cw * 0.04, y - step * 0.62, cw * 0.92, step * 0.82, [0.3, 0.22, 0.1, 0.55]);
+                    }
+                    let lx = x + cw * 0.08;
+                    let size = hf * 0.019;
+                    c.text(f, Face::Belleza, size, lx, y, ROWS[r as usize], if on { LIT } else { DIM });
+                    let mut vsize = hf * 0.019;
+                    let room = cw * 0.52;
+                    while vsize > hf * 0.012 && Canvas::measure(f, Face::Belleza, vsize, value) > room {
+                        vsize *= 0.92;
+                    }
+                    let vx = x + cw * 0.67;
+                    shadowed(&mut c, f, Face::Belleza, vsize, vx, y, value, if on { GOLD } else { LIT });
+                    if r == 0 {
+                        c.rect(x + cw * 0.3, y - step * 0.42, cw * 0.05, step * 0.5, [col[0], col[1], col[2], 0.95]);
+                    }
+                    if on {
+                        shadowed(&mut c, f, Face::Belleza, size, x + cw * 0.41, y, "<", GOLD);
+                        shadowed(&mut c, f, Face::Belleza, size, x + cw * 0.93, y, ">", GOLD);
+                    }
+                }
+                shadowed(&mut c, f, Face::Belleza, hf * 0.016, mid, top + ch * 0.89, "Up / Down: row   Left / Right: change", DIM);
+                shadowed(&mut c, f, Face::Belleza, hf * 0.016, mid, top + ch * 0.95, "L1 / R1 (Q / E): move   Circle / Esc: leave", DIM);
             }
             None => {
                 shadowed(&mut c, f, Face::Belleza, hf * 0.026, mid, top + ch * 0.52, "Press Cross / A", NOTE);
@@ -1429,6 +1550,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn gear_matches_the_hook() {
+        for g in 0..3 {
+            assert_eq!(GEAR_NAMES[g].len(), sor_machine::coop::GEAR[g].len() + 1);
+        }
+    }
+
+    #[test]
     fn assign_seats_join_move_leave_begin() {
         let kb = DevIn { dev: Device::Keyboard, name: "Keyboard".into(), buttons: 0 };
         let mut seats = Vec::new();
@@ -1438,18 +1566,35 @@ mod tests {
         assert_eq!(assign_step(&mut seats, &kb, btn::START, 2), (false, false));
         let pad = DevIn { dev: Device::Pad(crate::gamepad::Active::Sony(7)), name: "DualSense".into(), buttons: 0 };
         assign_step(&mut seats, &pad, btn::CROSS, 2);
-        assert_eq!(seats[1].0, pad.dev);
-        assert_eq!(seats[1].2, 2, "second seat gets the next free colour");
-        assign_step(&mut seats, &pad, btn::DOWN, 2);
-        assert_eq!(seats[1].2, 3);
+        assert_eq!(seats[1].dev, pad.dev);
+        assert_eq!(seats[1].colour, 2, "second seat gets the next free colour");
+        assign_step(&mut seats, &pad, btn::RIGHT, 2);
+        assert_eq!(seats[1].colour, 3, "row 0: colour");
         assign_step(&mut seats, &pad, btn::SQUARE, 2);
-        assert_eq!(seats[1].3, 1, "Square: the next character");
-        assign_step(&mut seats, &pad, btn::L1, 2);
-        assign_step(&mut seats, &pad, btn::L1, 2);
-        assert_eq!(seats[1].3, CHARACTERS.len() as u8 - 1, "L1 goes back (wrapping)");
+        assert_eq!(seats[1].ch, 1, "Square: the next character");
+        assign_step(&mut seats, &pad, btn::DOWN, 2);
         assign_step(&mut seats, &pad, btn::LEFT, 2);
-        assert_eq!(seats[0].0, pad.dev);
-        assert_eq!(seats[0].2, 3, "the colour moves with the seat");
+        assign_step(&mut seats, &pad, btn::LEFT, 2);
+        assert_eq!(seats[1].ch, CHARACTERS.len() as u8 - 1, "Left goes back (wrapping)");
+        assign_step(&mut seats, &pad, btn::DOWN, 2);
+        assign_step(&mut seats, &pad, btn::RIGHT, 2);
+        assign_step(&mut seats, &pad, btn::RIGHT, 2);
+        assert_eq!(seats[1].gear, [2, 0, 0], "helmet row");
+        assign_step(&mut seats, &pad, btn::UP, 2);
+        assign_step(&mut seats, &pad, btn::UP, 2);
+        assign_step(&mut seats, &pad, btn::UP, 2);
+        assign_step(&mut seats, &pad, btn::RIGHT, 2);
+        assert_eq!(seats[1].gear, [2, 0, 1], "rows wrap: shield");
+        assign_step(&mut seats, &kb, btn::UP, 2);
+        assign_step(&mut seats, &kb, btn::UP, 2);
+        assert_eq!(seats[0].row, 3, "player 1 has no character row");
+        assign_step(&mut seats, &pad, btn::DOWN, 2);
+        assign_step(&mut seats, &pad, btn::DOWN, 2);
+        assert_eq!(seats[1].row, 1);
+        assign_step(&mut seats, &pad, btn::L1, 2);
+        assert_eq!(seats[0].dev, pad.dev);
+        assert_eq!(seats[0].colour, 3, "the colour moves with the seat");
+        assert_eq!(seats[0].row, 0, "no character row as player 1");
         assert_eq!(assign_step(&mut seats, &kb, btn::START, 2), (true, false));
         assign_step(&mut seats, &pad, btn::CIRCLE, 2);
         assign_step(&mut seats, &kb, btn::CIRCLE, 2);
@@ -1537,7 +1682,7 @@ mod tests {
         save(&paint_versus(&f, sw, sh, Score { result: None, ..v }).0, "versus-score.png");
         save(&paint_versus(&f, sw, sh, Score { score: [1, 2, 0, 1], fighters: 4, result: Some(Some(1)), ..v }).0, "versus-4.png");
         let names = [Some("Keyboard".to_string()), Some("DualSense".to_string()), Some("Xbox Wireless Controller".to_string()), None];
-        save(&paint_assign(&f, sw, sh, &AssignView { item: Item::Versus, names, colours: [1, 2, 4, 0], chars: [0, 9, 4, 0], ready: true }), "coop-assign.png");
+        save(&paint_assign(&f, sw, sh, &AssignView { item: Item::Versus, names, colours: [1, 2, 4, 0], chars: [0, 9, 4, 0], gear: [[1, 2, 1], [2, 0, 0], [3, 1, 1], [0; 3]], rows: [0, 2, 1, 0], ready: true }), "coop-assign.png");
         let r = Results { kills: [7, 4, 9, 0], total: [21, 15, 19, 0], players: 3, colours: [1, 2, 3, 0] };
         save(&paint_results(&f, sw, sh, r).0, "coop-results.png");
         save(&paint_results(&f, sw, sh, Results { players: 2, ..r }).0, "coop-results-2.png");

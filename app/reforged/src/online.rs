@@ -245,7 +245,7 @@ impl Online {
         o.listener = Some(l);
         o.udp = lobby_udp(port);
         let mut seats = seats_empty();
-        seats[0] = Some(Seat { name: o.name.clone(), colour: free_colour(&seats, colours), character: 0, udp: None });
+        seats[0] = Some(Seat { name: o.name.clone(), colour: free_colour(&seats, colours), character: 0, gear: [0; 3], udp: None });
         o.lobby = LobbyState { seats, mode: 0, starting: false };
         Ok(o)
     }
@@ -417,7 +417,7 @@ impl Online {
                     if p.link.send(&Msg::Welcome { slot: slot as u8, config: SessionConfig::default(), udp_port: self.port }).is_err() {
                         continue;
                     }
-                    self.lobby.seats[slot] = Some(Seat { name: name.clone(), colour, character: 0, udp: ip.map(|ip| SocketAddr::new(ip, udp_port)) });
+                    self.lobby.seats[slot] = Some(Seat { name: name.clone(), colour, character: 0, gear: [0; 3], udp: ip.map(|ip| SocketAddr::new(ip, udp_port)) });
                     self.links.push((slot as u8, p.link));
                     self.dirty = true;
                     self.notes.push(format!("{name} joined the lobby"));
@@ -482,6 +482,12 @@ impl Online {
                 Msg::SetName { name } if self.host => {
                     if let Some(Some(seat)) = self.lobby.seats.get_mut(slot as usize) {
                         seat.name = clean_name(&name);
+                        self.dirty = true;
+                    }
+                }
+                Msg::SetGear { gear } if self.host => {
+                    if let Some(Some(seat)) = self.lobby.seats.get_mut(slot as usize) {
+                        seat.gear = gear;
                         self.dirty = true;
                     }
                 }
@@ -602,6 +608,24 @@ impl Online {
         }
     }
 
+    /// This player's starting gear of kind `kind` (helmet, shoulder
+    /// guard, shield): `count` choices, the next one in direction `dir`.
+    pub fn step_gear(&mut self, kind: usize, dir: i32, count: u8) {
+        let me = self.me;
+        let Some(Some(cur)) = self.lobby.seats.get(me).cloned() else { return };
+        let mut gear = cur.gear;
+        let Some(v) = gear.get_mut(kind) else { return };
+        *v = (*v as i32 + dir).rem_euclid(count.max(1) as i32) as u8;
+        if let Some(Some(s)) = self.lobby.seats.get_mut(me) {
+            s.gear = gear;
+        }
+        if self.host {
+            self.dirty = true;
+        } else if let Some((_, l)) = self.links.first_mut() {
+            let _ = l.send(&Msg::SetGear { gear });
+        }
+    }
+
     /// Host: the mode picked in the lobby.
     pub fn set_mode(&mut self, mode: u8) {
         if self.host && self.lobby.mode != mode {
@@ -641,6 +665,7 @@ impl Online {
             colour_ids: o.iter().map(|(_, s)| s.colour).collect(),
             mode: self.lobby.mode,
             chars: o.iter().map(|(_, s)| s.character).collect(),
+            gear: o.iter().map(|(_, s)| s.gear).collect(),
         }
     }
 
@@ -864,10 +889,15 @@ mod tests {
         friends[0].step_colour(1, colours); // 2 -> 3 taken -> 4 taken -> 5
         friends[1].set_name("Livia Drusilla");
         friends[1].step_character(-1, 17); // 0 -> 16 (wraps)
+        friends[2].step_gear(0, 1, 4);
+        friends[2].step_gear(2, -1, 2);
+        host.step_gear(1, 1, 3);
         host.set_mode(1);
         spin(&mut host, &mut friends, &|h, fs| {
             h.lobby.seats[1].as_ref().is_some_and(|s| s.colour == 5)
                 && h.lobby.seats[2].as_ref().is_some_and(|s| s.character == 16)
+                && h.lobby.seats[3].as_ref().is_some_and(|s| s.gear == [1, 0, 1])
+                && fs[0].lobby.seats[0].as_ref().is_some_and(|s| s.gear == [0, 1, 0])
                 && h.lobby.seats[2].as_ref().is_some_and(|s| s.name == "Livia Drusilla")
                 && fs.iter().all(|f| f.lobby.mode == 1 && f.lobby.seats[1].as_ref().is_some_and(|s| s.colour == 5))
         });
@@ -886,6 +916,7 @@ mod tests {
             assert_eq!(cfg.names, vec!["Titus", "Marcus", "Livia Drusilla", "Gaius"]);
             assert_eq!(cfg.colour_ids, vec![1, 5, 3, 4]);
             assert_eq!(cfg.chars, vec![0, 0, 16, 0]);
+            assert_eq!(cfg.gear, vec![[0, 1, 0], [0; 3], [0; 3], [1, 0, 1]]);
             assert_eq!(cfg.mode, 1);
             let me = (1..cfg.players).find(|k| !peers.iter().any(|(p, _)| p == k)).unwrap();
             assert_eq!(peers.len(), 2, "the other two friends");
@@ -909,7 +940,7 @@ mod tests {
 
     #[test]
     fn colours_never_shared() {
-        let seat = |c| Some(Seat { name: "x".into(), colour: c, character: 0, udp: None });
+        let seat = |c| Some(Seat { name: "x".into(), colour: c, character: 0, gear: [0; 3], udp: None });
         let seats = vec![seat(1), seat(2), None, seat(4)];
         assert_eq!(free_colour(&seats, 9), 3);
         // Player 1 (seat 0, Blue) steps right: Red and ... 2 taken, so 3.

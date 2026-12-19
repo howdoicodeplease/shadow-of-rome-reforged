@@ -860,6 +860,13 @@ impl Controls {
         if k(KeyCode::KeyC) {
             b |= btn::SQUARE;
         }
+        // Q / E = L1 / R1 (move a seat on the co-op screen).
+        if k(KeyCode::KeyQ) {
+            b |= btn::L1;
+        }
+        if k(KeyCode::KeyE) {
+            b |= btn::R1;
+        }
         b
     }
 

@@ -279,6 +279,15 @@ fn main() {
                 st.chars[i + 1] = u16::from_str_radix(c.trim(), 16).ok();
             }
         }
+        // SOR_COOP_GEARS=HSX,HSX.. (slots 0..): helmet, shoulder guard,
+        // shield per player, one digit each (index in coop::GEAR + 1, 0 none).
+        if let Ok(v) = std::env::var("SOR_COOP_GEARS") {
+            for (i, c) in v.split(',').enumerate().take(4) {
+                for (j, d) in c.trim().chars().take(3).enumerate() {
+                    st.gear[i][j] = d.to_digit(10).unwrap_or(0) as u8;
+                }
+            }
+        }
         drop(st);
         h
     });

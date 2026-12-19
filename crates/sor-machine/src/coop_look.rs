@@ -125,11 +125,26 @@ impl CallHook for LookHooks {
         let this = call.int.first().copied().unwrap_or(0) as u32;
         let g = cx.guest();
         let ps = crate::coop::real_players(g);
-        let Some(k) = ps.iter().position(|&p| p != 0 && p + OWN_MODEL == this) else { return };
+        let (k, mask) = match ps.iter().position(|&p| p != 0 && p + OWN_MODEL == this) {
+            Some(k) => {
+                let n16 = g.read_u16(this + PARTS_NUM);
+                // The armour mask fits one model; any other is left as it
+                // is (and given back its first colours if it had some).
+                (k, if n16 == AGRIPPA_PARTS || mask == u64::MAX { mask } else { 0 })
+            }
+            None => {
+                // Starting gear (helmet, shoulder guard, shield) hanging on
+                // a player: all of it takes the colour.
+                let Some(work) = this.checked_sub(OWN_MODEL) else { return };
+                if !crate::coop::is_gear(g.read_u16(work + crate::coop::GEAR_ID)) {
+                    return;
+                }
+                let owner = g.read_u32(work + crate::coop::GEAR_OWNER);
+                let Some(k) = ps.iter().position(|&p| p != 0 && owner >= p && owner < p + 0x1000) else { return };
+                (k, u64::MAX)
+            }
+        };
         let n16 = g.read_u16(this + PARTS_NUM);
-        // The armour mask fits one model; any other is left as it is (and
-        // given back its first colours if it had some).
-        let mask = if n16 == AGRIPPA_PARTS || mask == u64::MAX { mask } else { 0 };
         let n = (n16 as u32).min(64);
         let parts = g.read_u32(this + PARTS);
         if parts == 0 {
