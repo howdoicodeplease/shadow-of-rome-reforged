@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Sender};
-use std::sync::atomic::{AtomicU32, AtomicU8, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering::Relaxed};
 use std::sync::Arc;
 
 use sor_gs::tex::{MaterialMap, Replacement, Texture, TextureReplacer};
@@ -112,10 +112,30 @@ pub fn scan(dir: &Path, out: &mut Vec<(u64, PathBuf)>) {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
     };
-    let mut v: Vec<_> = rd.flatten().map(|e| e.path()).collect();
+    // The listing's own file types and names: asking the file system
+    // about each of tens of thousands of pack files again (is it a
+    // folder? is the colour beside this map there?) took seconds at every
+    // start on Windows.
+    let mut v: Vec<(PathBuf, bool)> = rd
+        .flatten()
+        .map(|e| {
+            let p = e.path();
+            let is_dir = match e.file_type() {
+                Ok(t) if t.is_symlink() => p.is_dir(),
+                Ok(t) => t.is_dir(),
+                Err(_) => p.is_dir(),
+            };
+            (p, is_dir)
+        })
+        .collect();
     v.sort();
-    for p in v {
-        if p.is_dir() {
+    let files: HashSet<String> = v
+        .iter()
+        .filter(|(_, d)| !d)
+        .filter_map(|(p, _)| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()))
+        .collect();
+    for (p, is_dir) in v {
+        if is_dir {
             scan(&p, out);
         } else if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")) {
             if let Some(id) = p.file_name().and_then(|n| id_of(&n.to_string_lossy())) {
@@ -124,12 +144,20 @@ pub fn scan(dir: &Path, out: &mut Vec<(u64, PathBuf)>) {
                     // A map with no colour file beside it belongs to a
                     // maps-only pack (sor-matgen's): it is listed too and
                     // [`TexturePacks::new`] files it under its id.
-                    Some(kind) if !colour_of_map(&p, kind).is_file() => out.push((map_key(id, kind), p)),
+                    Some(kind) if !has_colour(&files, &p, kind) => out.push((map_key(id, kind), p)),
                     Some(_) => {}
                 }
             }
         }
     }
+}
+
+/// Whether the colour file of the map `p` (`colour_of_map`) is among the
+/// folder's `files` (lower-case names; Windows names ignore case).
+fn has_colour(files: &HashSet<String>, p: &Path, kind: &str) -> bool {
+    colour_of_map(p, kind)
+        .file_name()
+        .is_some_and(|n| files.contains(&n.to_string_lossy().to_ascii_lowercase()))
 }
 
 /// The key [`scan`] lists a maps-only map under: one per texture id and
@@ -173,6 +201,22 @@ pub fn decode_png(path: &Path) -> Result<(u32, u32, Vec<u32>), String> {
 
 /// `gs_alpha`: convert alpha to the GS range (colour); off for material maps.
 pub fn decode_png_as(path: &Path, gs_alpha: bool) -> Result<(u32, u32, Vec<u32>), String> {
+    let t0 = std::time::Instant::now();
+    let r = decode_png_inner(path, gs_alpha);
+    DECODED.fetch_add(1, Relaxed);
+    DECODE_US.fetch_add(t0.elapsed().as_micros() as u64, Relaxed);
+    r
+}
+
+static DECODED: AtomicU64 = AtomicU64::new(0);
+static DECODE_US: AtomicU64 = AtomicU64::new(0);
+
+/// Pack PNGs decoded so far and the time they took (for the boot log).
+pub fn decode_stats() -> (u64, std::time::Duration) {
+    (DECODED.load(Relaxed), std::time::Duration::from_micros(DECODE_US.load(Relaxed)))
+}
+
+fn decode_png_inner(path: &Path, gs_alpha: bool) -> Result<(u32, u32, Vec<u32>), String> {
     let f = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let mut dec = png::Decoder::new(std::io::BufReader::new(f));
     dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);

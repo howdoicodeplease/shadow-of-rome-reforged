@@ -156,6 +156,7 @@ impl Gpu {
     /// Changes a renderer setting (in order with the frames) and reads the
     /// settings back for picture placement.
     fn set(&mut self, f: impl FnOnce(&mut Renderer) + Send + 'static) {
+        let _busy = crate::bootlog::open().then(|| crate::bootlog::Busy::new("a renderer setting (waits for the render thread)"));
         if let Some(s) = self.rt.call(move |r| {
             f(r);
             r.settings()
@@ -228,6 +229,9 @@ struct Game {
     /// Triangle counts of native meshes, for the overlay's native share.
     native_tris: crate::perf_overlay::NativeTriangles,
     started: Instant,
+    /// Boot steps and freezes (`boot-log.txt`); the F7 overlay waits for
+    /// `loaded`.
+    boot_view: crate::bootlog::BootView,
     reported: bool,
     /// PC option: 16:9 (3D drawn with a wider view), F9 toggles.
     widescreen: bool,
@@ -395,6 +399,7 @@ const SNAP_PATIENCE: u64 = 300;
 
 pub fn run(mut args: GameArgs) -> Result<(), String> {
     let dir = std::env::current_dir().unwrap_or_default();
+    crate::bootlog::mark("game starting");
     let mut display = Display::load(&dir);
     sor_machine::native::bodies::set_cap(display.bodies);
     sor_machine::native::cloth::set_enabled(display.cloth);
@@ -420,10 +425,13 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         pb.skip_logos = display.skip_logos;
         pb.skip_intro = display.skip_intro;
     }
+    crate::bootlog::mark("settings read");
     let disc = crate::launcher::open_disc(&args.iso)?;
+    crate::bootlog::mark("game data opened");
     // Mods: the mods folder next to the game (created on first run).
     let mut mods = sor_mod::Mods::load(&dir.join("mods"));
     let disc = mods.prepare_disc(disc);
+    crate::bootlog::mark("mods loaded");
     let sound = sor_audio::AudioOut::new();
     let opts = BootOptions {
         port_status: args
@@ -438,6 +446,7 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         audio: Some(sound.clone()),
     };
     let mut boot = Boot::new(disc, None, opts)?;
+    crate::bootlog::mark("game machine booted (Boot::new)");
     // PC difficulty levels first, so mods hooking the same calls have the
     // last word.
     let cull = sor_machine::wide_cull::Handle::new();
@@ -486,6 +495,7 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
     if let Some(m) = boot.machine() {
         sor_machine::footsteps::install(m, footstep_sink(ground_steps.clone()));
     }
+    crate::bootlog::mark("game hooks installed");
     print!("{}", mods.report());
     mods.write_report();
     crate::mods::set_textures(mods.texture_replacer());
@@ -513,6 +523,7 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         println!("reforged: movies known for the HD pack: {}", ids.len());
         m.plat.mpeg.movie_ids = std::sync::Arc::new(ids);
     }
+    crate::bootlog::mark("movies listed, title set up");
     let gamepads = Gamepads::new(controls.pad_settings, controls.pad_map)
         .with_options(crate::pad::PadOptions::load(&dir, controls.pad_settings));
     let snap_dir = crate::snapshots::dir(args.save_dir.as_deref());
@@ -552,6 +563,7 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         timing: crate::timing::Timing::new(),
         native_tris: Default::default(),
         started: Instant::now(),
+        boot_view: Default::default(),
         reported: false,
         widescreen: display.widescreen,
         cull,
@@ -637,6 +649,7 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
     if ring_secs > 0 {
         println!("reforged: ` saves a bug report (keeps the last {ring_secs} s of graphics)");
     }
+    crate::bootlog::mark("opening the window");
     let el = EventLoop::new().map_err(|e| e.to_string())?;
     el.run_app(&mut g).map_err(|e| e.to_string())?;
     g.report();
@@ -656,7 +669,12 @@ impl Game {
             crate::icon::with_icon(Window::default_attributes().with_title("Shadow of Rome: Reforged")),
             el.primary_monitor(),
         );
+        // Hidden until its first (black) picture is up: a window shown
+        // before the GPU is ready sits unpainted (white) while the
+        // renderer is built, and Windows calls it not responding.
+        let attrs = attrs.with_visible(false);
         let window = Arc::new(el.create_window(attrs).map_err(|e| e.to_string())?);
+        crate::bootlog::mark("window made (hidden)");
         // Gladius pointer, sized for the display's scale.
         let size = (32.0 * window.scale_factor()).round().clamp(32.0, 128.0) as u16;
         let hot = (size as u32 / 32) as u16;
@@ -694,7 +712,9 @@ impl Game {
         };
         let loader = fg.as_ref().and_then(|f| f.loader());
         let mode = if fg.is_some() { gpu::PresentMode::Immediate } else { present_mode(self.display.vsync, &present_modes) };
+        crate::bootlog::mark("VR and frame generation checked");
         let (device, queue, surface, config) = open_window_gpu_xr(&window, mode, xr.as_ref(), loader)?;
+        crate::bootlog::mark("GPU and swap chain opened");
         let info = device.adapter_info();
         let vk = device.raw_vk().cloned();
         println!("reforged: vsync {} -> {:?}, fps cap {}", self.display.vsync.name(), config.present_mode, self.display.fps_cap);
@@ -750,7 +770,9 @@ impl Game {
         let title_back_ui = crate::ui::UiPass::new(&device, config.format);
         let title_low_ui = crate::ui::UiPass::new(&device, config.format);
         let title_press_ui = crate::ui::UiPass::new(&device, config.format);
+        crate::bootlog::mark("overlay and menu passes made");
         let mut renderer = Renderer::with_device(device, queue, settings);
+        crate::bootlog::mark("renderer made");
         if let Some(f) = fg.as_mut() {
             match f.device_ready(renderer.frame_gen_slot(), (config.width, config.height)) {
                 Ok(()) => renderer.set_frame_gen(true),
@@ -791,10 +813,13 @@ impl Game {
         renderer.set_sky(self.display.sky);
         renderer.set_motion_blur(self.display.motion_blur);
         renderer.set_lens(self.display.lens_glare, self.display.chromatic, self.display.vignette);
+        crate::bootlog::mark("renderer settings applied");
         if let Some(vk) = vk {
             renderer.set_vulkan(vk);
         }
+        crate::bootlog::mark("native Vulkan renderer made");
         renderer.set_texture_replacer(crate::mods::take_textures());
+        crate::bootlog::mark("texture packs handed over");
         // 16:9 versions of the game's 4:3 full-screen pictures: mods'
         // wide-art packs in load order, then wide-art\ (wins); each picture
         // shown is also written to wide-art\_dump to extend
@@ -817,6 +842,7 @@ impl Game {
         }
         let settings = renderer.settings();
         let rt = RenderThread::new(renderer);
+        crate::bootlog::mark("render thread started");
         if let (Some(x), Some(remote)) = (xr, rt.remote()) {
             let m = &self.display.modern;
             match crate::vr::VrRunner::start(x, rt.device.clone(), remote, m) {
@@ -875,7 +901,35 @@ impl Game {
             coop_at: None,
             coop_fonts: crate::ui::Fonts::new(),
         });
+        self.show_window_black();
         Ok(())
+    }
+
+    /// Puts one black picture in the (hidden) new window, then shows it:
+    /// the window never appears unpainted.
+    fn show_window_black(&mut self) {
+        let Some(gpu) = self.gpu.as_mut() else { return };
+        if let gpu::CurrentSurfaceTexture::Success(f) | gpu::CurrentSurfaceTexture::Suboptimal(f) = gpu.surface.get_current_texture() {
+            let view = f.texture.create_view(&gpu::TextureViewDescriptor { format: Some(gpu.config.format), ..Default::default() });
+            let mut enc = gpu.rt.device.create_command_encoder(&Default::default());
+            let _ = enc.begin_render_pass(&gpu::RenderPassDescriptor {
+                label: Some("first black picture"),
+                color_attachments: &[Some(gpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: gpu::Operations { load: gpu::LoadOp::Clear(gpu::Color::BLACK), store: gpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            gpu.rt.queue.submit([enc.finish()]);
+            f.present();
+        }
+        gpu.window.set_visible(true);
+        crate::bootlog::mark("window shown (black)");
     }
 
     /// The last picture shown, scaled down for a save's thumbnail.
@@ -2122,6 +2176,7 @@ impl Game {
                 // about a game frame later (in-between frames must be done
                 // by then, see `inbetween`).
                 let submitted = Instant::now();
+                let _busy = crate::bootlog::open().then(|| crate::bootlog::Busy::new("handing a game frame to the render thread (it was busy)"));
                 self.timing.time(Part::Present, || {
                     gpu.rt.run(move |r| {
                         let lock = |t: &Arc<std::sync::Mutex<crate::gpu_timer::GpuTimer>>| {
@@ -2894,6 +2949,7 @@ impl Game {
     }
 
     fn redraw(&mut self) {
+        self.boot_view.frame_start();
         let now = Instant::now();
         self.pacer.drawn(self.display.fps_cap, now);
         // Extras: photo mode or paused in the background hold the game.
@@ -2934,6 +2990,7 @@ impl Game {
             self.blood.set(self.display.blood_pools);
             self.fades.set(self.display.instant_fades);
             let ran = self.debug.ticks(step.ticks);
+            let _busy = crate::bootlog::open().then(|| crate::bootlog::Busy::new("game ticks (with fast or seamless area loads)"));
             for _ in 0..ran {
                 self.tick();
                 if self.take_recap() || self.take_travel() {
@@ -2975,7 +3032,10 @@ impl Game {
             gpu.set(move |r| r.set_draw_debug(Some(link)));
         }
         self.debug.prepare(&gpu.rt.device, &gpu.rt.queue, gpu.config.format, (gpu.config.width, gpu.config.height), self.frames);
-        let acquired = self.timing.time(Part::Acquire, || gpu.surface.get_current_texture());
+        let acquired = {
+            let _busy = crate::bootlog::open().then(|| crate::bootlog::Busy::new("waiting for a swap chain image"));
+            self.timing.time(Part::Acquire, || gpu.surface.get_current_texture())
+        };
         let frame = match acquired {
             gpu::CurrentSurfaceTexture::Success(f)
             | gpu::CurrentSurfaceTexture::Suboptimal(f) => f,
@@ -3083,8 +3143,16 @@ impl Game {
             }
         });
         let picture = &self.picture;
-        let perf_level = self.display.perf;
-        let frame_graph = self.display.frame_graph;
+        // Not before the game has loaded: over the black boot screen the
+        // overlay and its graph of boot-length frames look broken.
+        let loaded = self.boot_view.update(
+            self.title_shown.0,
+            self.start_shown,
+            self.picture.is_some(),
+            self.ticks,
+        );
+        let perf_level = if loaded { self.display.perf } else { crate::perf_overlay::Level::Off };
+        let frame_graph = self.display.frame_graph && loaded;
         // DLSS frame generation: one present per real game picture (each
         // present shows the generated frames too); menus, the title and
         // photo mode go out as drawn, without generated frames.
@@ -3143,6 +3211,7 @@ impl Game {
         let start_shown = self.start_shown;
         let lobby_shown = self.lobby_shown;
         let dbg = &self.debug;
+        let _busy = crate::bootlog::open().then(|| crate::bootlog::Busy::new("drawing and showing the picture"));
         self.timing.time(Part::Show, || {
             let mut enc = gpu.rt.device
                 .create_command_encoder(&Default::default());

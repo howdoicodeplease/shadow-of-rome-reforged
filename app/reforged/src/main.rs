@@ -23,6 +23,7 @@ use sor_runtime::FixedStep;
 use sor_sim::{TickInput, World};
 
 mod asset_export;
+mod bootlog;
 mod bugreport;
 mod coop_hud;
 mod crowd_hud;
@@ -237,6 +238,7 @@ fn parse_args() -> Args {
 }
 
 fn main() {
+    bootlog::start();
     let mut args = parse_args();
     if args.verify_data {
         if let Err(e) = launcher::verify() {
