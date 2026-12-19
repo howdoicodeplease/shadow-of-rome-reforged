@@ -709,11 +709,35 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
     Ok(())
 }
 
+/// The monitor the window opens on: the primary one, or with
+/// `SOR_MONITOR` (tests) the one matching its index, a part of its name
+/// or its size as WxH.
+fn pick_monitor(el: &ActiveEventLoop) -> Option<winit::monitor::MonitorHandle> {
+    let Ok(want) = std::env::var("SOR_MONITOR") else { return el.primary_monitor() };
+    let all: Vec<_> = el.available_monitors().collect();
+    for (i, m) in all.iter().enumerate() {
+        println!("monitor {i}: {:?} {}x{}", m.name(), m.size().width, m.size().height);
+    }
+    let want = want.trim().to_lowercase();
+    let found = all.iter().enumerate().find(|(i, m)| {
+        want == i.to_string()
+            || want == format!("{}x{}", m.size().width, m.size().height)
+            || m.name().is_some_and(|n| n.to_lowercase().contains(&want))
+    });
+    match found {
+        Some((i, m)) => {
+            println!("monitor: opening on {i}");
+            Some(m.clone())
+        }
+        None => el.primary_monitor(),
+    }
+}
+
 impl Game {
     fn init_gpu(&mut self, el: &ActiveEventLoop) -> Result<(), String> {
         let attrs = self.display.attributes(
             crate::icon::with_icon(Window::default_attributes().with_title("Shadow of Rome: Reforged")),
-            el.primary_monitor(),
+            pick_monitor(el),
         );
         // Hidden until its first (black) picture is up: a window shown
         // before the GPU is ready sits unpainted (white) while the
