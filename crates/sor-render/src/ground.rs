@@ -93,6 +93,9 @@ fn ground_of(steps: &[(f32, [f32; 3], u8)], now: f32, p: &[f32; 3]) -> Option<u8
 }
 
 const MAX_PRINTS: usize = 96;
+/// Mesh key generation of the detailed crowd's spectators
+/// (`sor_machine::native::crowd` PERSON_GEN).
+const SPECTATOR_GEN: u32 = 0xc20d_c20d;
 /// Screen tiles for the ground pass: each says which prints and puffs
 /// can touch it (bits), so a pixel only looks at those and pixels with
 /// none are skipped (or not drawn at all when wet ground is off).
@@ -909,6 +912,9 @@ impl Renderer {
     pub(crate) fn ground_meshes(&mut self, uploads: &[(MeshKey, ModelMesh)]) {
         let frame = self.frame;
         for (k, m) in uploads {
+            if k.generation == SPECTATOR_GEN {
+                continue;
+            }
             self.ground.meshes.insert(*k, (Arc::new(m.clone()), frame));
         }
         if self.ground.meshes.len() > 3000 {
@@ -921,12 +927,18 @@ impl Renderer {
 
     /// Notes a character model set (its joints) for footprints and dust.
     pub(crate) fn ground_note_models(&mut self, set: &ModelSet) {
+        // Spectators in the stands (the detailed crowd, ~170 sets) leave no
+        // prints and stay out of the rain's way: skinning them cost ~1 ms.
+        if set.draws.iter().any(|d| d.mesh.generation == SPECTATOR_GEN) {
+            return;
+        }
         let fx = self.ground.fx.effective();
         // Wet ground needs them too: characters stay dry.
         if !(fx.footprints || fx.dust || fx.wet > 0) {
             return;
         }
-        if std::env::var("SOR_GROUND_LOG").is_ok_and(|v| v == "2") {
+        static LOG2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *LOG2.get_or_init(|| std::env::var("SOR_GROUND_LOG").is_ok_and(|v| v == "2")) {
             eprintln!("ground: set {:#x} draws {} joints {:?}", set.instance, set.draws.len(), set.draws.iter().map(|d| d.joints.len()).collect::<Vec<_>>());
         }
         let frame = self.frame;
