@@ -1134,3 +1134,49 @@ fn pc_precopy_old() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("SOR_PC_PRECOPY_OLD").is_ok_and(|v| v == "1"))
 }
+
+impl Renderer {
+    /// `SOR_PRESENT_DEBUG=1` + `SOR_PC_TRACE=1`: lit fraction of a 32x32
+    /// patch in the middle of each tick slot's on-screen area (rgb > 0,
+    /// finite), read back now (the caller submitted first).
+    pub(crate) fn pc_probe(&self) -> [f32; 2] {
+        let mut out = [-1.0f32; 2];
+        let Some(l) = self.pc.layout else { return out };
+        for i in 0..2u32 {
+            let Some(t) = self.targets.get(&(PC_KEY + i)) else { continue };
+            let rows = ((l.size[1] as f32 * t.tex.height() as f32 / t.height.max(1) as f32) as u32).min(t.tex.height());
+            let (x, y) = ((t.tex.width() / 2).saturating_sub(16), (rows / 2).saturating_sub(16));
+            let half = t.tex.format() == gpu::TextureFormat::Rgba16Float;
+            let bpp = if half { 8 } else { 4 };
+            let buf = self.device.create_buffer(&gpu::BufferDescriptor { label: Some("pc probe"), size: 256 * 32, usage: gpu::BufferUsages::COPY_DST | gpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+            let mut enc = self.device.create_command_encoder(&Default::default());
+            let mut src = t.tex.as_image_copy();
+            src.origin = gpu::Origin3d { x, y, z: 0 };
+            enc.copy_texture_to_buffer(src, gpu::TexelCopyBufferInfo { buffer: &buf, layout: gpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(256), rows_per_image: Some(32) } }, gpu::Extent3d { width: 32, height: 32, depth_or_array_layers: 1 });
+            self.queue.submit([enc.finish()]);
+            buf.slice(..).map_async(gpu::MapMode::Read, |_| {});
+            let _ = self.device.poll(gpu::PollType::wait_indefinitely());
+            let Ok(d) = buf.get_mapped_range(..) else { continue };
+            let mut lit = 0;
+            for r in 0..32usize {
+                for px in d[r * 256..r * 256 + 32 * bpp].chunks_exact(bpp) {
+                    let v: [f32; 3] = if half {
+                        std::array::from_fn(|k| crate::f16_to_f32_pub(u16::from_le_bytes([px[k * 2], px[k * 2 + 1]])))
+                    } else {
+                        std::array::from_fn(|k| px[k] as f32)
+                    };
+                    if v.iter().all(|x| x.is_finite()) && v.iter().any(|&x| x > 0.0) {
+                        lit += 1;
+                    }
+                }
+            }
+            out[i as usize] = lit as f32 / 1024.0;
+        }
+        out
+    }
+}
+
+pub(crate) fn pc_trace_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOR_PC_TRACE").is_ok_and(|v| v == "1"))
+}

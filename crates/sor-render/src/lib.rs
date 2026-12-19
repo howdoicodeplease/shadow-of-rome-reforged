@@ -1727,7 +1727,31 @@ impl Renderer {
         let mut cen: std::collections::BTreeMap<String, u32> = Default::default();
         let mut cen_work = self.work;
         self.gmark(&mut enc, "execute start");
+        // `SOR_PC_TRACE=1` (frames `present_debug` picks, ticks only): after
+        // every command, which PC tick slots' middle patch changed lit
+        // state, and by which command (slow: a submit and readback each).
+        let trace = pc_frame::pc_trace_on() && present_debug(self.frame) && self.replay.alpha.is_none() && self.pc.layout.is_some();
+        let mut probe = if trace { self.pc_probe() } else { [0.0; 2] };
+        if trace {
+            eprintln!("pc-trace frame {} start {} cmds slot {} shown {:?} active {} probe {probe:?}", self.frame, cmds.len(), self.pc.slot, self.pc.shown, self.pc.active);
+        }
         for (i, c) in cmds.iter().enumerate() {
+            if trace && i > 0 {
+                enc = self.submit(enc, &mut b);
+                let now = self.pc_probe();
+                if (0..2).any(|k| (now[k] - probe[k]).abs() > 0.2) {
+                    let prev = &cmds[i - 1];
+                    let what = match prev {
+                        Command::Draw(d) => format!("draw fbp {:#x} fbw {} tme {} tex {:#x} kind {:?} n {} hud {} abe {} path {}", d.state.frame.fbp(), d.state.frame.fbw(), d.state.tme, d.state.tex0.tbp0(), d.kind, d.vertices.len(), hud.get(i - 1).copied().unwrap_or(false), d.state.abe, d.path),
+                        Command::Native { frame, anchor, ctx } => format!("native {} into {:#x}", self.native.get(frame).and_then(|f| f.entries.get(*anchor as usize)).map(|e| format!("{:?}", e.item).chars().take(60).collect::<String>()).unwrap_or_default(), ctx.frame.fbp()),
+                        Command::MemWrite { rect, .. } => format!("memwrite bp {:#x}", rect.bp),
+                        Command::MemRead(_) => "memread".into(),
+                        Command::VSync { .. } => "vsync".into(),
+                    };
+                    eprintln!("pc-trace frame {} after cmd {} ({what}) rt_point {}: slot {} shown {:?} probe {probe:?} -> {now:?}", self.frame, i - 1, rt_points.contains(&(i - 1)), self.pc.slot, self.pc.shown);
+                    probe = now;
+                }
+            }
             if i > 0 && self.gprof.is_some() {
                 let l = self.gprof_label(&cmds[i - 1]);
                 self.gmark(&mut enc, l);
@@ -1941,6 +1965,10 @@ impl Renderer {
         let t = std::time::Instant::now();
         self.submit(enc, &mut b);
         self.prof[5] += t.elapsed();
+        if trace {
+            let now = self.pc_probe();
+            eprintln!("pc-trace frame {} end slot {} shown {:?} probe {probe:?} -> {now:?}", self.frame, self.pc.slot, self.pc.shown);
+        }
         self.pc_slot_report("exec-end");
     }
 

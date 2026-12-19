@@ -373,7 +373,13 @@ impl Renderer {
                 t.unclamped = true;
             }
         }
-        self.pc_display_swap(swapped);
+        // Only put back a swap made above: `pc_display_swap(None)` makes a
+        // new one. Called for every effect, it left the picture shown
+        // swapped out after an odd number of effects in a tick: the HUD
+        // over the displayed buffer (black) on every game frame.
+        if swapped.is_some() {
+            self.pc_display_swap(swapped);
+        }
         let i = (id as usize).min(23);
         if drawn {
             self.post_native.drawn[i] += 1;
