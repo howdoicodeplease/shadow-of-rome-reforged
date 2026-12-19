@@ -468,12 +468,40 @@ struct Targets {
     gi_irr: Image,
     spec_illum: Image,
     color: Image,
+    /// The own denoiser's history and filter images: made on its first
+    /// use, dropped while DLSS Ray Reconstruction denoises (80 bytes per
+    /// pixel, ~660 MB at 4K).
+    dn: Option<DnImages>,
+    final_color: Image,
+}
+
+struct DnImages {
     hist_diff: [Image; 2],
     hist_spec: [Image; 2],
     mom: [Image; 2],
     filt_diff: [Image; 2],
     filt_spec: [Image; 2],
-    final_color: Image,
+}
+
+impl DnImages {
+    fn new(gpu: &mut dyn RtGpu, size: [u32; 2]) -> Self {
+        let mut t = |label: &str| tex(gpu, label, size, Format::Rgba16Float);
+        DnImages {
+            hist_diff: [t("pt hist diffuse"), t("pt hist diffuse")],
+            hist_spec: [t("pt hist specular"), t("pt hist specular")],
+            mom: [t("pt moments"), t("pt moments")],
+            filt_diff: [t("pt filter diffuse"), t("pt filter diffuse")],
+            filt_spec: [t("pt filter specular"), t("pt filter specular")],
+        }
+    }
+
+    fn destroy(&self, gpu: &mut dyn RtGpu) {
+        for p in [&self.hist_diff, &self.hist_spec, &self.mom, &self.filt_diff, &self.filt_spec] {
+            for &i in p {
+                gpu.destroy_image(i);
+            }
+        }
+    }
 }
 
 impl Targets {
@@ -499,11 +527,7 @@ impl Targets {
             gi_irr: t("pt indirect diffuse", Rgba16Float),
             spec_illum: t("pt specular illumination", Rgba16Float),
             color: t("pt noisy colour", Rgba16Float),
-            hist_diff: [t("pt hist diffuse", Rgba16Float), t("pt hist diffuse", Rgba16Float)],
-            hist_spec: [t("pt hist specular", Rgba16Float), t("pt hist specular", Rgba16Float)],
-            mom: [t("pt moments", Rgba16Float), t("pt moments", Rgba16Float)],
-            filt_diff: [t("pt filter diffuse", Rgba16Float), t("pt filter diffuse", Rgba16Float)],
-            filt_spec: [t("pt filter specular", Rgba16Float), t("pt filter specular", Rgba16Float)],
+            dn: None,
             final_color: t("pt final colour", Rgba16Float),
         }
     }
@@ -522,7 +546,7 @@ impl Targets {
             self.color,
             self.final_color,
         ];
-        for p in [&self.geo, &self.di, &self.gi_a, &self.gi_b, &self.gi_c, &self.sp_a, &self.sp_b, &self.sp_c, &self.hist_diff, &self.hist_spec, &self.mom, &self.filt_diff, &self.filt_spec] {
+        for p in [&self.geo, &self.di, &self.gi_a, &self.gi_b, &self.gi_c, &self.sp_a, &self.sp_b, &self.sp_c] {
             v.extend_from_slice(p);
         }
         v
@@ -531,6 +555,9 @@ impl Targets {
     fn destroy(&self, gpu: &mut dyn RtGpu) {
         for i in self.all() {
             gpu.destroy_image(i);
+        }
+        if let Some(d) = &self.dn {
+            d.destroy(gpu);
         }
     }
 }
@@ -568,6 +595,11 @@ pub struct PtView {
     /// The motion vectors of the last [`PtView::render`] (the denoiser's
     /// reprojection).
     motion: Option<Image>,
+    /// Frames in a row DLSS Ray Reconstruction denoised (the own
+    /// denoiser's images go after a while of not being used).
+    external_run: u32,
+    /// The last [`PtView::render`] started its history over.
+    was_reset: bool,
 }
 
 fn t(binding: u32, image: Image) -> Bind {
@@ -617,6 +649,8 @@ impl PtView {
             cur: 0,
             rendered: false,
             motion: None,
+            external_run: 0,
+            was_reset: false,
         }
     }
 
@@ -650,8 +684,12 @@ impl PtView {
     pub fn resize(&mut self, gpu: &mut dyn RtGpu, size: [u32; 2]) {
         if size != self.size {
             self.size = size;
+            let had_dn = self.targets.dn.is_some();
             self.targets.destroy(gpu);
             self.targets = Targets::new(gpu, size);
+            if had_dn {
+                self.targets.dn = Some(DnImages::new(gpu, size));
+            }
             self.fresh = true;
         }
     }
@@ -686,6 +724,7 @@ impl PtView {
     pub fn render(&mut self, gpu: &mut dyn RtGpu, scene: &RtScene, input: &PtFrameInput) {
         let s = self.settings;
         let reset = input.reset_history || self.fresh;
+        self.was_reset = reset;
         let cur = (self.frame_index & 1) as usize;
         let prev = cur ^ 1;
 
@@ -853,11 +892,27 @@ impl PtView {
         }
         let tg = &self.targets;
         gpu.timer("pt_denoise");
+        self.external_run = 0;
         if !self.settings.denoise {
             gpu.copy_image(tg.color, tg.final_color);
             gpu.end_timer();
             return;
         }
+        if tg.dn.is_none() {
+            // First use (or back from Ray Reconstruction): new history. A
+            // frame that started over anyway denoises as before; otherwise
+            // it shows the noisy colour and the next frame starts over.
+            let dn = DnImages::new(gpu, self.size);
+            self.targets.dn = Some(dn);
+            if !self.was_reset {
+                gpu.copy_image(self.targets.color, self.targets.final_color);
+                self.fresh = true;
+                gpu.end_timer();
+                return;
+            }
+        }
+        let tg = &self.targets;
+        let dn = tg.dn.as_ref().expect("made above");
         let cur = self.cur;
         let prev = cur ^ 1;
         let motion = self.motion.expect("rendered");
@@ -870,16 +925,16 @@ impl PtView {
             t(15, motion),
             t(16, tg.geo[cur]),
             t(17, tg.geo[prev]),
-            t(18, tg.hist_diff[prev]),
-            t(19, tg.hist_spec[prev]),
-            t(20, tg.mom[prev]),
+            t(18, dn.hist_diff[prev]),
+            t(19, dn.hist_spec[prev]),
+            t(20, dn.mom[prev]),
             t(21, tg.normal),
-            w(22, tg.hist_diff[cur]),
-            w(23, tg.hist_spec[cur]),
-            w(24, tg.mom[cur]),
+            w(22, dn.hist_diff[cur]),
+            w(23, dn.hist_spec[cur]),
+            w(24, dn.mom[cur]),
         ]);
         gpu.dispatch(self.dn_temporal, &b, groups);
-        let (mut d, mut sp) = (tg.hist_diff[cur], tg.hist_spec[cur]);
+        let (mut d, mut sp) = (dn.hist_diff[cur], dn.hist_spec[cur]);
         for (i, step) in self.step_bufs.iter().enumerate() {
             let dst = i & 1;
             let mut b = base.to_vec();
@@ -887,14 +942,14 @@ impl PtView {
                 t(13, d),
                 t(14, sp),
                 t(16, tg.geo[cur]),
-                t(26, tg.mom[cur]),
+                t(26, dn.mom[cur]),
                 Bind::new(0, 25, uniform(*step, 16)),
-                w(22, tg.filt_diff[dst]),
-                w(23, tg.filt_spec[dst]),
+                w(22, dn.filt_diff[dst]),
+                w(23, dn.filt_spec[dst]),
             ]);
             gpu.dispatch(self.dn_atrous, &b, groups);
-            d = tg.filt_diff[dst];
-            sp = tg.filt_spec[dst];
+            d = dn.filt_diff[dst];
+            sp = dn.filt_spec[dst];
         }
         let mut b = base.to_vec();
         b.extend([t(13, d), t(14, sp), t(27, tg.diff_albedo), t(28, tg.spec_albedo), w(29, tg.final_color)]);
@@ -910,6 +965,13 @@ impl PtView {
         gpu.timer("pt_denoise");
         gpu.copy_image(image, self.targets.final_color);
         gpu.end_timer();
+        // Ray Reconstruction kept on: free the own denoiser's images.
+        self.external_run = self.external_run.saturating_add(1);
+        if self.external_run == 120 {
+            if let Some(d) = self.targets.dn.take() {
+                d.destroy(gpu);
+            }
+        }
     }
 }
 
