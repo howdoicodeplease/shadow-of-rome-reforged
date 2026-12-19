@@ -876,6 +876,9 @@ impl VkNative {
         // Pipelines and descriptor sets first (recording borrows nothing).
         // Models and level geometry, and fx items, in item order.
         let ctx = self.ctx.clone();
+        let prof = rhi_prof_on();
+        let t0 = std::time::Instant::now();
+        let (mut t_prep, mut t_scene, mut n_recs, mut n_runs) = (0f64, 0f64, 0usize, 0usize);
         self.sweep_kept();
         let mut draws = Vec::new();
         let mut w = Writes::default();
@@ -887,9 +890,17 @@ impl VkNative {
                 run.push(*item);
             }
             if (fx || i + 1 == items.len()) && !run.is_empty() {
+                let ta = std::time::Instant::now();
                 let recs = self.prep.prepare(&target.t, &run);
                 run.clear();
+                let tb = std::time::Instant::now();
                 self.scene_draws(&ctx, &recs, &mut draws, &mut w);
+                if prof {
+                    t_prep += (tb - ta).as_secs_f64();
+                    t_scene += tb.elapsed().as_secs_f64();
+                    n_recs += recs.len();
+                    n_runs += 1;
+                }
             }
             if let Item::Fx(set) = item {
                 self.fx_draws(&ctx, &target.t, set, &mut draws, &mut w);
@@ -902,9 +913,16 @@ impl VkNative {
             self.cull_jobs.clear();
             return None;
         }
+        let n_draws = draws.len();
+        let tc = std::time::Instant::now();
         self.cull_sets(&mut w);
         self.write_sets(&ctx, &w);
-        self.record(target, color_view, depth_view, draws)
+        let td = std::time::Instant::now();
+        let cb = self.record(target, color_view, depth_view, draws);
+        if prof {
+            rhi_prof_add([t_prep, t_scene, (td - tc).as_secs_f64(), td.elapsed().as_secs_f64(), t0.elapsed().as_secs_f64()], [n_recs, n_runs, n_draws]);
+        }
+        cb
     }
 
     /// Sets and draws for prepared model/level records.
@@ -1635,4 +1653,32 @@ fn instance_groups(recs: &[Rec]) -> Vec<Vec<usize>> {
         }
     }
     out
+}
+
+/// `SOR_RHI_PROF=1`: CPU time of `VkNative::encode` by part, printed every
+/// 300 encodes (as ms per encode call and counts per call).
+fn rhi_prof_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOR_RHI_PROF").is_ok_and(|v| v == "1"))
+}
+
+fn rhi_prof_add(t: [f64; 5], n: [usize; 3]) {
+    static ACC: std::sync::Mutex<([f64; 5], [usize; 3], usize)> = std::sync::Mutex::new(([0.0; 5], [0; 3], 0));
+    let mut a = ACC.lock().unwrap_or_else(|e| e.into_inner());
+    for i in 0..5 {
+        a.0[i] += t[i];
+    }
+    for i in 0..3 {
+        a.1[i] += n[i];
+    }
+    a.2 += 1;
+    if a.2 == 300 {
+        let k = a.2 as f64;
+        eprintln!(
+            "rhi prof per encode: prep {:.3} scene {:.3} sets {:.3} record {:.3} total {:.3} ms; recs {:.0} runs {:.1} draws {:.0}",
+            a.0[0] * 1e3 / k, a.0[1] * 1e3 / k, a.0[2] * 1e3 / k, a.0[3] * 1e3 / k, a.0[4] * 1e3 / k,
+            a.1[0] as f64 / k, a.1[1] as f64 / k, a.1[2] as f64 / k
+        );
+        *a = ([0.0; 5], [0; 3], 0);
+    }
 }
