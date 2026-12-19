@@ -5329,9 +5329,11 @@ mod movie_tests {
     }
 }
 
-/// `SOR_PC_REGROW_SHOWN=1`: the old way (the PC picture swapped in for the
-/// displayed buffer is grown to the GS buffer's size at present).
+/// The PC picture swapped in for the displayed buffer is grown to the GS
+/// buffer's size at present (default). `SOR_PC_REGROW_SHOWN=0` skips that
+/// (saves ~0.5 ms a frame, but in the game, not headless, the game's own
+/// frames then showed black: Dec 19; off until that is understood).
 fn pc_regrow_shown() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("SOR_PC_REGROW_SHOWN").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var("SOR_PC_REGROW_SHOWN").map_or(true, |v| v != "0"))
 }
