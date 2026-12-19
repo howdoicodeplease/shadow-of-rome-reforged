@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 /// Bumped whenever the messages or the game's state layout change: both
 /// sides must run the same build of the game anyway.
-pub const PROTOCOL: u32 = 4;
+pub const PROTOCOL: u32 = 5;
 
 /// Biggest message accepted (the start snapshot, compressed, fits easily).
 const MAX_MSG: usize = 256 << 20;
@@ -61,6 +61,9 @@ pub struct Seat {
     /// Where this player's game inputs come from, as the host saw them
     /// arrive (behind a router: the router's side).
     pub udp: Option<SocketAddr>,
+    /// In a running game: this player has dropped out; the seat (and
+    /// character) is kept for them, or for anyone who joins next.
+    pub away: bool,
 }
 
 /// The lobby as the host has it: sent to everyone whenever it changes.
@@ -108,7 +111,10 @@ pub enum Msg {
     /// Host -> client: the game begins. The settings, where every other
     /// player's inputs come from (slot, address) and the game (deflated
     /// [`pack`]). Answer [`Msg::Ready`] once loaded.
-    Go { config: SessionConfig, peers: Vec<(u8, SocketAddr)>, snapshot: Vec<u8> },
+    Go { config: SessionConfig, peers: Vec<(u8, SocketAddr)>, snapshot: Vec<u8>, slot: u8 },
+    /// Host -> players in a running game: someone is joining (again); stop
+    /// playing and wait for the game to come anew ([`Msg::Go`]).
+    Regroup { why: String },
 }
 
 /// A reliable, ordered message channel to one peer.
@@ -188,18 +194,22 @@ impl Link for TcpLink {
 
     fn poll(&mut self) -> Result<Option<Msg>, String> {
         let mut tmp = [0u8; 64 * 1024];
+        let mut closed = false;
         loop {
             match self.s.read(&mut tmp) {
                 Ok(0) => {
-                    if self.buf.len() < 4 {
-                        return Err("connection closed".into());
-                    }
+                    closed = true;
                     break;
                 }
                 Ok(n) => self.buf.extend_from_slice(&tmp[..n]),
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                 Err(e) => return Err(e.to_string()),
             }
+        }
+        // Closed: what is left whole is still read, then it is over.
+        let whole = self.buf.len() >= 4 && self.buf.len() >= 4 + u32::from_le_bytes(self.buf[..4].try_into().expect("4 bytes")) as usize;
+        if closed && !whole {
+            return Err("connection closed".into());
         }
         if self.buf.len() < 4 {
             return Ok(None);
@@ -317,21 +327,32 @@ pub fn lobby_join(addr: SocketAddr, name: &str, udp_port: u16) -> Result<(TcpLin
 
 /// Host side: sends [`Msg::Go`] to each player and waits until every one
 /// has loaded the game. Each entry: (seat, link, the peers it plays with).
-pub fn host_go(links: Vec<(u8, TcpLink, Vec<(u8, SocketAddr)>)>, config: &SessionConfig, packed: &[u8]) -> Result<Vec<(u8, TcpLink)>, String> {
+/// Returns the links of the players who loaded it, and the seats that
+/// dropped out on the way (with why).
+pub fn host_go(links: Vec<(u8, TcpLink, Vec<(u8, SocketAddr)>)>, config: &SessionConfig, packed: &[u8]) -> (Vec<(u8, TcpLink)>, Vec<(u8, String)>) {
     let mut out = Vec::new();
+    let mut lost = Vec::new();
     for (slot, mut l, peers) in links {
-        l.send(&Msg::Go { config: config.clone(), peers, snapshot: packed.to_vec() })?;
-        out.push((slot, l));
-    }
-    for (slot, l) in out.iter_mut() {
-        loop {
-            match l.wait(Duration::from_secs(300))? {
-                Msg::Ready => break,
-                Msg::Bye => return Err(format!("player {} gave up loading", *slot + 1)),
-                // Lobby leftovers (a late name or colour change, chat).
-                _ => {}
-            }
+        match l.send(&Msg::Go { config: config.clone(), peers, snapshot: packed.to_vec(), slot }) {
+            Ok(()) => out.push((slot, l)),
+            Err(e) => lost.push((slot, e)),
         }
     }
-    Ok(out)
+    let mut ready = Vec::new();
+    for (slot, mut l) in out {
+        let r = loop {
+            match l.wait(Duration::from_secs(300)) {
+                Ok(Msg::Ready) => break Ok(()),
+                Ok(Msg::Bye) => break Err(format!("player {} gave up loading", slot + 1)),
+                // Lobby leftovers (a late name or colour change, chat).
+                Ok(_) => {}
+                Err(e) => break Err(e),
+            }
+        };
+        match r {
+            Ok(()) => ready.push((slot, l)),
+            Err(e) => lost.push((slot, e)),
+        }
+    }
+    (ready, lost)
 }

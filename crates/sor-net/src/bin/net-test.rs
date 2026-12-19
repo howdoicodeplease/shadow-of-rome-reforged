@@ -10,6 +10,10 @@
 //!   --press F:HEX (this side's player) [--press-other F:HEX (offline: P2)]
 //!   --frames N [--delay MS --jitter MS --loss PCT --input-delay D]
 //!   [--sums FILE]
+//!   [--me K --peers K=HOST:PORT,..] (3-4 players, full mesh)
+//!   [--empty K] (a kept seat: the host plays slot K with an unplugged pad,
+//!   the others list it as the host's; offline: K unplugged)
+//!   [--quit-at F] (this side drops out at frame F: no goodbye)
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -49,6 +53,12 @@ fn main() {
     // --pre N: the host (and offline) play N frames alone before the
     // session, so the friend joins a running game.
     let mut pre = 0u32;
+    let mut me_arg = None::<usize>;
+    let mut mesh: Vec<(usize, SocketAddr)> = Vec::new();
+    let mut empty: Vec<usize> = Vec::new();
+    let mut quit_at = None::<i32>;
+    // --join: the missing players come in at the first frame (all sides).
+    let mut join_now = false;
     let press = |v: String| -> (i64, u16) {
         let (f, b) = v.split_once(':').unwrap_or_else(|| die("press F:HEX"));
         (f.parse().unwrap_or_else(|_| die("press frame")), u16::from_str_radix(b, 16).unwrap_or_else(|_| die("press hex")))
@@ -77,6 +87,16 @@ fn main() {
             "--sums" => sums_out = Some(v().into()),
             "--lobby" => lobby = Some(v()),
             "--pre" => pre = v().parse().unwrap_or(0),
+            "--me" => me_arg = v().parse().ok(),
+            "--peers" => {
+                for p in v().split(',') {
+                    let (k, a) = p.split_once('=').unwrap_or_else(|| die("--peers K=HOST:PORT,.."));
+                    mesh.push((k.parse().unwrap_or_else(|_| die("peer slot")), a.parse().unwrap_or_else(|_| die("peer address"))));
+                }
+            }
+            "--empty" => empty.push(v().parse().unwrap_or_else(|_| die("--empty K"))),
+            "--quit-at" => quit_at = v().parse().ok(),
+            "--join" => join_now = true,
             o => die(&format!("unknown argument {o}")),
         }
     }
@@ -106,6 +126,7 @@ fn main() {
             parry.set(sor_machine::parry::Timing::from_u32(lv));
         }
     }
+    coop_h.lock().expect("coop").join_now = join_now;
     let joining = role == "client" && lobby.is_some();
     let mut link = None;
     let mut lobby_peer = None::<SocketAddr>;
@@ -228,7 +249,15 @@ fn main() {
             let p1 = NetInput::pad(&PadInput { buttons: held(&mine, f as i64), ..Default::default() });
             let p2 = NetInput::pad(&PadInput { buttons: held(&other, f as i64), ..Default::default() });
             let mut ins = vec![Some(p1), Some(p2)];
-            ins.resize(coop as usize, None);
+            ins.resize(coop as usize, Some(NetInput::pad(&PadInput { buttons: 0, ..Default::default() })));
+            // (Online the first `input_delay` frames are GGRS's blank
+            // input, a plugged pad.)
+            for &k in &empty {
+                if k < ins.len() && f >= input_delay as i32 {
+                    ins[k] = Some(NetInput::away());
+                }
+            }
+            coop_h.lock().expect("coop").away = sor_net::session::away_mask(&ins);
             if let Some(m) = boot.machine() {
                 sor_net::input::apply(m, &ins);
             }
@@ -236,7 +265,7 @@ fn main() {
         }
     } else {
         let peer = lobby_peer.or(peer).unwrap_or_else(|| die("--peer needed"));
-        let me = if role == "host" { 0 } else { 1 };
+        let me = me_arg.unwrap_or(if role == "host" { 0 } else { 1 });
         let sock = UdpNonBlockingSocket::bind_to_port(port).unwrap_or_else(|e| die(&format!("bind: {e}")));
         let c = Conditions { delay: Duration::from_millis(delay), jitter: Duration::from_millis(jitter), loss };
         let sock = Lossy::new(sock, c, 0x5eed ^ port as u64);
@@ -247,11 +276,23 @@ fn main() {
             .with_max_prediction_window(8)
             .with_desync_detection_mode(DesyncDetection::On { interval: 10 });
         for k in 0..coop as usize {
-            let t = if k == me { PlayerType::Local } else { PlayerType::Remote(peer) };
+            let t = if k == me || (me == 0 && empty.contains(&k)) {
+                PlayerType::Local
+            } else if let Some(a) = mesh.iter().find(|p| p.0 == k) {
+                PlayerType::Remote(a.1)
+            } else {
+                // Two players, or a kept seat: the host's.
+                PlayerType::Remote(peer)
+            };
             b = b.add_player(t, k).unwrap_or_else(|e| die(&format!("{e}")));
         }
         let sess = b.start_p2p_session(sock).unwrap_or_else(|e| die(&format!("{e}")));
         let mut net = NetGame::new(sess, coop as usize, 12);
+        if me == 0 {
+            net.empty = empty.clone();
+        }
+        net.coop = Some(coop_h.clone());
+        let mut last_away = 0u8;
         net.sums = Some(BTreeMap::new());
         net.deep = Some(BTreeMap::new());
         net.used = Some(BTreeMap::new());
@@ -268,6 +309,11 @@ fn main() {
             // Past the end only empty input (the other side may still need frames).
             let bt = if cur < frames + 30 { held(&mine, f) } else { 0 };
             let input = NetInput::pad(&PadInput { buttons: bt, ..Default::default() });
+            if quit_at.is_some_and(|q| cur >= q) {
+                // Drops out: no goodbye, the others time it out.
+                println!("{role}: dropping out at frame {cur}");
+                std::process::exit(0);
+            }
             let st = if cur < frames + 30 {
                 net.step(&mut boot, &[(me, input)]).unwrap_or_else(|e| die(&e))
             } else {
@@ -276,6 +322,11 @@ fn main() {
             };
             for l in net.log.drain(..) {
                 println!("{role}: {l}");
+            }
+            let away = coop_h.lock().expect("coop").away;
+            if away != last_away {
+                println!("{role}: frame {cur}: away players {away:#x}");
+                last_away = away;
             }
             if st.waiting {
                 idle += 1;
@@ -309,6 +360,13 @@ fn main() {
             "{role}: {} frames, {} rollbacks ({} frames replayed, most {} at once), {} waits, {} lockstep, {} desyncs",
             s.frames, s.rollbacks, s.resim, s.max_resim, s.waits, s.lockstep, s.desyncs
         );
+    }
+    {
+        let st = coop_h.lock().expect("coop");
+        println!("{role}: players made {:?}, away {:#x}", st.made, st.away);
+        if let Some(m) = boot.machine() {
+            let _ = m;
+        }
     }
     println!("{role}: done in {:.1}s", t0.elapsed().as_secs_f64());
     let text: String = sums.range(..frames).map(|(f, s)| format!("{f} {s:016x}\n")).collect();

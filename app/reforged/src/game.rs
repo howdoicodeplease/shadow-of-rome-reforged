@@ -1222,8 +1222,11 @@ impl Game {
         if needs_hook {
             // Frames played again after going back are not heard twice.
             let out = self.sound_out.clone();
+            let coop = self.coop.clone();
             if let Some(n) = self.online.as_mut().and_then(|o| o.net.as_mut()) {
                 n.before_frame = Some(Box::new(move |_m, _ins, again| out.set_discard(again)));
+                // Who is away (dropped out) goes to the co-op hook each frame.
+                n.coop = coop;
             }
         }
         if let Some(why) = ended {
@@ -1251,7 +1254,7 @@ impl Game {
     /// Host, after Begin: once the new game has got going (the title left,
     /// any start place used up) and can be saved, hand it over.
     fn online_starting(&mut self) {
-        let here = self.online.as_ref().is_some_and(|o| o.lobby.mode == crate::online_lobby::MODE_HERE);
+        let here = self.online.as_ref().is_some_and(|o| o.lobby.mode == crate::online_lobby::MODE_HERE || o.regroup);
         let waited = self.online_started.map_or(0.0, |t| t.elapsed().as_secs_f64());
         let ready = here
             || self.coop_menu.as_ref().is_some_and(|c| c.running() && !c.at_title && c.start_settled())
@@ -1315,9 +1318,7 @@ impl Game {
         }
         let Some(o) = self.online.as_mut() else { return };
         let crate::online::Phase::Arrived(x) = std::mem::replace(&mut o.phase, crate::online::Phase::Playing) else { return };
-        let (cfg, peers, data) = *x;
-        // This PC's player number: the one nobody else has.
-        let me = (1..cfg.players.max(2)).find(|k| !peers.iter().any(|(p, _)| p == k)).unwrap_or(1);
+        let (cfg, peers, data, me) = *x;
         let r = crate::online::unpack_start(&data).and_then(|(game, fe, settings)| {
             self.boot.net_restore(&game)?;
             if let Err(e) = self.fe.load_state(fe) {
@@ -1996,7 +1997,13 @@ impl Game {
             // Local co-op: player 2's controller on the multitap's slot B,
             // where the game reads player 2. Joins (drop-in) when it
             // presses Start with the option on.
-            if let (true, Some(h), Some(o)) = (online, &self.coop, &self.online) {
+            if self.online.as_ref().is_some_and(|o| o.regroup) {
+                // Host, handing a running game over again: the seats stay
+                // as the session had them (nobody else plays meanwhile).
+                for k in 1..4 {
+                    m.plat.pads.set_player_input(k, sor_net::NetInput::away().pad_input());
+                }
+            } else if let (true, Some(h), Some(o)) = (online, &self.coop, &self.online) {
                 // Online: the seats are the session's.
                 let mut st = h.lock().unwrap_or_else(|e| e.into_inner());
                 st.want = o.players;
@@ -2024,6 +2031,7 @@ impl Game {
                 {
                     let mut st = h.lock().unwrap_or_else(|e| e.into_inner());
                     let more = players > st.want.max(1);
+                    st.away = 0;
                     st.want = players;
                     // The assign screen's characters (players 2-4).
                     (st.chars, st.gear) = match self.coop_menu.as_ref() {
@@ -4105,7 +4113,7 @@ fn lobby_view_of(online: Option<&crate::online::Online>, cm: Option<&crate::coop
         Phase::Lobby => "The host picks the mode and begins".into(),
         Phase::Starting | Phase::Sending(_) => "Starting: getting the game ready for everyone...".into(),
         Phase::Arrived(_) => "Loading the host's game...".into(),
-        Phase::Playing => String::new(),
+        Phase::Playing | Phase::Regroup => String::new(),
     };
     if o.host {
         let port = o.port;

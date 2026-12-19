@@ -78,6 +78,17 @@ where
     pub before_frame: Option<BeforeFrame>,
     /// A peer has gone (timed out or left).
     pub disconnected: bool,
+    /// The players whose peer has gone (handles), in the order they went.
+    pub gone: Vec<PlayerHandle>,
+    /// Players whose connection is shaky right now (no news for a while;
+    /// the game waits for them until they come back or time out).
+    pub shaky: Vec<PlayerHandle>,
+    /// The co-op hook: told which players are away (dropped out, or a
+    /// seat kept for someone who left) before every frame, on every PC
+    /// alike (the inputs say so).
+    pub coop: Option<sor_machine::coop::Handle>,
+    /// Host: seats nobody is at, played here with an unplugged pad.
+    pub empty: Vec<PlayerHandle>,
     /// Players in the game (the machine's player slots 1..=n).
     players: usize,
     /// Frames to hold back (GGRS's time sync: this side is ahead).
@@ -107,7 +118,7 @@ where
     /// window + 2).
     pub fn new(sess: P2PSession<Cfg<A>>, players: usize, keep: usize) -> Self {
         let keep = keep.max(sess.max_prediction() + 2);
-        NetGame { sess, rw: Rewind::new(keep), before_frame: None, disconnected: false, players, skip: 0, stats: NetStats::default(), log: Vec::new(), sums: None, deep: None, used: None, played: Default::default(), kept: Default::default() }
+        NetGame { sess, rw: Rewind::new(keep), before_frame: None, disconnected: false, gone: Vec::new(), shaky: Vec::new(), coop: None, empty: Vec::new(), players, skip: 0, stats: NetStats::default(), log: Vec::new(), sums: None, deep: None, used: None, played: Default::default(), kept: Default::default() }
     }
 
     pub fn running(&self) -> bool {
@@ -121,7 +132,27 @@ where
                 GgrsEvent::WaitRecommendation { skip_frames } => self.skip = self.skip.max(skip_frames),
                 GgrsEvent::Disconnected { addr } => {
                     self.disconnected = true;
-                    self.log.push(format!("{addr:?} left"));
+                    let hs = self.sess.handles_by_address(addr.clone());
+                    for h in &hs {
+                        if !self.gone.contains(h) {
+                            self.gone.push(*h);
+                        }
+                    }
+                    self.shaky.retain(|h| !hs.contains(h));
+                    self.log.push(format!("{addr:?} left (players {hs:?})"));
+                }
+                GgrsEvent::NetworkInterrupted { addr, disconnect_timeout } => {
+                    for h in self.sess.handles_by_address(addr.clone()) {
+                        if !self.shaky.contains(&h) {
+                            self.shaky.push(h);
+                        }
+                    }
+                    self.log.push(format!("{addr:?} not heard from (dropped in {disconnect_timeout} ms unless it comes back)"));
+                }
+                GgrsEvent::NetworkResumed { addr } => {
+                    let hs = self.sess.handles_by_address(addr.clone());
+                    self.shaky.retain(|h| !hs.contains(h));
+                    self.log.push(format!("{addr:?} back"));
                 }
                 GgrsEvent::DesyncDetected { frame, local_checksum, remote_checksum, addr } => {
                     self.stats.desyncs += 1;
@@ -154,6 +185,7 @@ where
         self.kept.retain(|f, _| *f <= from);
         for f in from..frame {
             let ins = self.played.get(&f).cloned().ok_or_else(|| format!("inputs of frame {f} are gone"))?;
+            self.note_away(&ins);
             if let Some(m) = boot.machine() {
                 apply(m, &ins);
                 if let Some(cb) = self.before_frame.as_mut() {
@@ -168,6 +200,15 @@ where
         self.stats.resim += (frame - from) as u64;
         self.log.push(format!("back to frame {frame} through frame {from}"));
         Ok(())
+    }
+
+    /// Tells the co-op hook who is away this frame: a player with no input
+    /// (dropped out) or an unplugged one (a kept seat).
+    fn note_away(&self, inputs: &[Option<NetInput>]) {
+        if let Some(h) = &self.coop {
+            let mask = away_mask(inputs);
+            h.lock().unwrap_or_else(|e| e.into_inner()).away = mask;
+        }
     }
 
     /// Round trip to player `handle`'s peer, in milliseconds.
@@ -204,6 +245,9 @@ where
         }
         for (h, i) in local {
             self.sess.add_local_input(*h, *i).map_err(|e| format!("input: {e}"))?;
+        }
+        for h in self.empty.clone() {
+            self.sess.add_local_input(h, NetInput::away()).map_err(|e| format!("input: {e}"))?;
         }
         let reqs = match self.sess.advance_frame() {
             Ok(r) => r,
@@ -276,6 +320,7 @@ where
                         *slot = (st != InputStatus::Disconnected).then_some(i);
                     }
                     advances_left -= 1;
+                    self.note_away(&inputs);
                     if let Some(m) = boot.machine() {
                         apply(m, &inputs);
                         if let Some(cb) = self.before_frame.as_mut() {
@@ -312,6 +357,17 @@ where
     }
 }
 
+/// Players 2.. with no input or an unplugged pad (bit per slot).
+pub fn away_mask(inputs: &[Option<NetInput>]) -> u8 {
+    let mut m = 0;
+    for (k, i) in inputs.iter().enumerate().skip(1).take(8) {
+        if i.is_none_or(|i| i.flags & crate::input::PRESENT == 0) {
+            m |= 1 << k;
+        }
+    }
+    m
+}
+
 /// Peers' addresses for [`udp_game`]: (player slot, where its inputs come from).
 pub type Peers = Vec<(usize, std::net::SocketAddr)>;
 
@@ -336,14 +392,18 @@ pub fn udp_game(port: u16, players: usize, me: usize, peers: &Peers, input_delay
         .with_max_prediction_window(8)
         .with_desync_detection_mode(ggrs::DesyncDetection::On { interval: 10 });
     for k in 0..players {
-        let t = if k == me {
-            ggrs::PlayerType::Local
-        } else {
-            let a = peers.iter().find(|p| p.0 == k).ok_or_else(|| format!("no address for player {}", k + 1))?.1;
-            ggrs::PlayerType::Remote(a)
+        // The host plays any seat nobody is at (someone who dropped out
+        // and may come back) with an unplugged pad (see [`NetGame::away`]).
+        let t = match peers.iter().find(|p| p.0 == k) {
+            _ if k == me => ggrs::PlayerType::Local,
+            Some(p) => ggrs::PlayerType::Remote(p.1),
+            None if me == 0 => ggrs::PlayerType::Local,
+            None => return Err(format!("no address for player {}", k + 1)),
         };
         b = b.add_player(t, k).map_err(|e| e.to_string())?;
     }
     let sess = b.start_p2p_session(sock).map_err(|e| e.to_string())?;
-    Ok(NetGame::new(sess, players, 12))
+    let mut g = NetGame::new(sess, players, 12);
+    g.empty = (0..players).filter(|&k| k != me && me == 0 && !peers.iter().any(|p| p.0 == k)).collect();
+    Ok(g)
 }

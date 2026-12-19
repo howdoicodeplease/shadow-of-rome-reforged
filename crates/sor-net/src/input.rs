@@ -43,6 +43,12 @@ impl Default for NetInput {
 }
 
 impl NetInput {
+    /// Nobody there: an unplugged pad (a seat kept for a player who
+    /// dropped out).
+    pub fn away() -> NetInput {
+        NetInput { flags: 0, ..NetInput::default() }
+    }
+
     /// A plain pad state.
     pub fn pad(p: &PadInput) -> NetInput {
         NetInput {

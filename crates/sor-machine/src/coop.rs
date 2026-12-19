@@ -207,6 +207,10 @@ pub struct State {
     /// Gear per slot: helmet, shoulder guard, shield (index into `GEAR`
     /// + 1; 0 = none).
     pub gear: [[u8; 3]; 4],
+    /// Online: players whose PC has dropped out (bit per slot). Their
+    /// character stays where it is, takes no damage, and counts for
+    /// nothing (camera, enemies, revives, game over) until they are back.
+    pub away: u8,
 }
 
 pub type Handle = Arc<Mutex<State>>;
@@ -255,6 +259,16 @@ fn players(g: &mut dyn Guest) -> Vec<(u32, u32)> {
         })
         .collect()
 }
+
+/// [`players`] without those marked away (`away`: bit per slot).
+fn active(g: &mut dyn Guest, away: u8) -> Vec<(u32, u32)> {
+    let mut ps = players(g);
+    ps.retain(|&(s, _)| away & 1 << s == 0);
+    ps
+}
+
+/// `Pl_life_set(this, life change, flag)`: every change to a player's life.
+const PL_LIFE_SET: u32 = 0x0015_9420;
 
 /// The player an enemy at `em` goes for. The game's own target search
 /// (`classLOCKON_MAN`) already sees every player, and the enemy keeps the
@@ -375,8 +389,12 @@ impl CoopHooks {
         let p1 = g.read_u32(PLAYER_SLOTS);
         let who = match call.addr {
             EM_MAIN | EM_RECALC => {
-                lock(&self.st).enemy_calls += 1;
-                let ps = players(g);
+                let away = {
+                    let mut st = lock(&self.st);
+                    st.enemy_calls += 1;
+                    st.away
+                };
+                let ps = active(g, away);
                 if ps.len() < 2 {
                     None
                 } else {
@@ -414,7 +432,8 @@ impl CoopHooks {
     /// middle of all players (put back right after, so nothing else sees
     /// it). The game's camera and the PC orbit camera then frame them all.
     fn camera_in(&mut self, g: &mut dyn Guest) {
-        let ps = players(g);
+        let away = lock(&self.st).away;
+        let ps = active(g, away);
         if ps.len() < 2 {
             return;
         }
@@ -521,7 +540,8 @@ impl CoopHooks {
             g.write_u16(pl + TIMER0, (HELD + 1) as u16);
             return false;
         }
-        let mut ps = players(g);
+        let away = lock(&self.st).away;
+        let mut ps = active(g, away);
         // Inside a swapped call (player 2's own routine), slot 0 holds the
         // swapped-in player: the real player 1 is the outermost saved one.
         if let (Some(&p1), Some(first)) = (self.swapped.iter().find(|&&w| w != 0), ps.first_mut()) {
@@ -697,6 +717,7 @@ impl CallHook for CoopHooks {
                 w.u8(v);
             }
         }
+        w.u8(s.away);
         true
     }
 
@@ -719,9 +740,10 @@ impl CallHook for CoopHooks {
                 *v = r.u8()?;
             }
         }
+        let away = r.u8()?;
         let mut s = lock(&self.st);
         let log = std::mem::take(&mut s.log);
-        *s = State { want, made, refused, log, join_now, swaps, enemy_calls, revives, chars, gear };
+        *s = State { want, made, refused, log, join_now, swaps, enemy_calls, revives, chars, gear, away };
         Ok(())
     }
 
@@ -740,7 +762,7 @@ impl CallHook for CoopHooks {
     }
 
     fn addrs(&self) -> Vec<u32> {
-        vec![AREA_INIT, PLAYER_MOVE, CAM_MOVE, EM_MAIN, EM_RECALC, PL_MAIN, PL_AFTER, PL_RECALC, GET_PL, PL_MOVE_DIE]
+        vec![AREA_INIT, PLAYER_MOVE, CAM_MOVE, EM_MAIN, EM_RECALC, PL_MAIN, PL_AFTER, PL_RECALC, GET_PL, PL_MOVE_DIE, PL_LIFE_SET]
     }
 
     fn before(&mut self, cx: &mut HookCx<'_>, call: &mut Call) {
@@ -753,6 +775,14 @@ impl CallHook for CoopHooks {
             PLAYER_MOVE => self.join(g),
             CAM_MOVE => self.camera_in(g),
             GET_PL => self.redirect_get_pl(g, call),
+            PL_LIFE_SET => {
+                // A player who is away takes no damage.
+                let away = lock(&self.st).away;
+                let this = call.int.first().copied().unwrap_or(0) as u32;
+                if away != 0 && (call.int.get(1).copied().unwrap_or(0) as i32) < 0 && real_players(g).iter().enumerate().any(|(k, &w)| w != 0 && w == this && away & 1 << k != 0) {
+                    call.int[1] = 0;
+                }
+            }
             PL_MOVE_DIE => {
                 let pl = call.int.first().copied().unwrap_or(0) as u32;
                 if self.die_tick(g, pl) {
@@ -771,7 +801,7 @@ impl CallHook for CoopHooks {
         match call.addr {
             AREA_INIT => self.after_area(g),
             CAM_MOVE => self.camera_out(g),
-            PLAYER_MOVE | GET_PL | PL_MOVE_DIE => {}
+            PLAYER_MOVE | GET_PL | PL_MOVE_DIE | PL_LIFE_SET => {}
             _ => self.swap_out(g),
         }
     }
