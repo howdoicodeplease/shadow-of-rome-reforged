@@ -621,6 +621,10 @@ pub struct HudRec {
     /// `classPRIM_OT::entry`, or of `classANM_SPR::spr_gp_disp` for its
     /// sprites); 0 when not known. See [`hud_elem`].
     pub elem: u32,
+    /// Which part of the element: the sprite number + 1 for records
+    /// `spr_gp_disp` made (its `id` argument), 0 for ones the element
+    /// entered itself (gauge fills, strips).
+    pub part: u32,
     pub kind: HudKind,
 }
 
@@ -643,6 +647,19 @@ pub enum HudKind {
 pub struct HudVert {
     pub xyz: u64,
     pub uv: u32,
+    /// This corner's own colour (Gouraud records, and shapes the PC draws
+    /// with a gradient); `None`: the record's.
+    pub rgba: Option<u32>,
+    /// Perspective texture coordinates (`ST`, two floats' bits) and `Q`
+    /// (float bits), for records that give them instead of `UV`.
+    pub st: Option<u64>,
+    pub q: Option<u32>,
+}
+
+impl HudVert {
+    pub fn at(xyz: u64) -> HudVert {
+        HudVert { xyz, uv: 0, rgba: None, st: None, q: None }
+    }
 }
 
 /// Where a HUD element sits, by the game routine that draws it.
@@ -680,6 +697,7 @@ impl HudList {
     pub fn ops(&self) -> (Vec<UiOp>, Vec<u32>) {
         const PRIM: u8 = 0x00;
         const RGBAQ: u8 = 0x01;
+        const ST: u8 = 0x02;
         const UV: u8 = 0x03;
         const XYZF2: u8 = 0x04;
         const TEX0_1: u8 = 0x06;
@@ -699,7 +717,13 @@ impl HudList {
                     }
                     put(RGBAQ, (0x3f80_0000u64 << 32) | *rgba as u64, r.elem);
                     for v in verts {
-                        if tex0.is_some() {
+                        if v.rgba.is_some() || v.q.is_some() {
+                            let q = v.q.unwrap_or(0x3f80_0000) as u64;
+                            put(RGBAQ, (q << 32) | v.rgba.unwrap_or(*rgba) as u64, r.elem);
+                        }
+                        if let Some(st) = v.st {
+                            put(ST, st, r.elem);
+                        } else if tex0.is_some() {
                             put(UV, v.uv as u64, r.elem);
                         }
                         put(XYZF2, v.xyz, r.elem);

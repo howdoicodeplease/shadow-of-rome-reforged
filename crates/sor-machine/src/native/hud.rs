@@ -53,15 +53,25 @@ pub fn entry(g: &mut dyn Guest, int: &[u64], _seen: &Seen) -> Option<Built> {
         }
         return None;
     }
-    if this == pc::GAME_HUD && pc::on() {
+    if pc::LISTS.contains(&this) && pc::on() {
         let recs = pc::records(g, this);
-        pc::forget();
         match recs {
             Ok(recs) => {
                 if why {
                     let mut by: std::collections::BTreeMap<u32, usize> = Default::default();
                     recs.iter().for_each(|r| *by.entry(r.elem).or_default() += 1);
-                    eprintln!("hud-why ot {this:x}: PC HUD {} records by element {by:x?}", recs.len());
+                    eprintln!("hud-why ot {this:x}: PC HUD {} records by element {by:x?} crowd {:?}", recs.len(), pc::crowd());
+                    if std::env::var_os("SOR_HUD_PARTS").is_some() {
+                        for r in &recs {
+                            if let HudKind::Prim { verts, tex0, rgba, prim } = &r.kind {
+                                let xs = verts.iter().map(|v| (v.xyz & 0xffff) as f32 / 16.0);
+                                let ys = verts.iter().map(|v| ((v.xyz >> 16) & 0xffff) as f32 / 16.0);
+                                let (x0, x1) = xs.fold((f32::MAX, f32::MIN), |a, x| (a.0.min(x), a.1.max(x)));
+                                let (y0, y1) = ys.fold((f32::MAX, f32::MIN), |a, y| (a.0.min(y), a.1.max(y)));
+                                eprintln!("  part {:x} {:>3} prim {prim:x} tex {:x} rgba {rgba:08x} x {x0:.1}..{x1:.1} y {y0:.1}..{y1:.1}", r.elem, r.part, tex0.unwrap_or(0) & 0x3fff);
+                            }
+                        }
+                    }
                 }
                 return Some(Built { item: Item::Hud(HudList { ot: this, recs }), claims: vec![start..end], meshes: Vec::new() });
             }
@@ -119,22 +129,31 @@ pub mod pc {
     use crate::hooks::{Call, CallHook, HookCx};
 
     /// The gameplay HUD's list (life gauge, item box, crowd meter,
-    /// numbers, icons). Menus, text and effects keep their register lists.
+    /// numbers, icons; also the title, menus and fades).
     pub const GAME_HUD: u32 = 0x4f0800;
+    /// The 2D lists read as records: the HUD's and the two after it
+    /// (menus, message windows, text). 0x4f07f0 (effects) keeps its
+    /// register list.
+    pub const LISTS: [u32; 3] = [GAME_HUD, 0x4f0810, 0x4f0820];
     /// `classPRIM_OT::entry(this, prim, depth)` and `entry(this, prim)`.
     const ENTRY_DEPTH: u32 = 0x1378e0;
     const ENTRY: u32 = 0x137910;
     /// `classANM_SPR::spr_gp_disp`: the sprite drawer HUD code calls.
     const SPR: u32 = 0x334c00;
+    /// `classCOCKPIT::level_disp_trans(this)`: the crowd meter's drawer.
+    const LEVEL_DISP: u32 = 0x207490;
+    /// `classGAUGE::entry00_life_gauge(this, ...)`: the player's life bar.
+    const LIFE_GAUGE: u32 = 0x20f400;
     /// The fog colour a fogged record sets first.
     const FOG_COLOUR: u32 = 0x4e4810;
     const MAX_RECS: usize = 1 << 16;
 
     static ON: AtomicBool = AtomicBool::new(false);
 
-    /// Record address -> game routine that entered it.
-    fn owners() -> &'static Mutex<HashMap<u32, u32>> {
-        static M: std::sync::OnceLock<Mutex<HashMap<u32, u32>>> = std::sync::OnceLock::new();
+    /// Record address -> (game routine that entered it, sprite number + 1
+    /// or 0).
+    fn owners() -> &'static Mutex<HashMap<u32, (u32, u32)>> {
+        static M: std::sync::OnceLock<Mutex<HashMap<u32, (u32, u32)>>> = std::sync::OnceLock::new();
         M.get_or_init(|| Mutex::new(HashMap::new()))
     }
 
@@ -150,13 +169,36 @@ pub mod pc {
         env.unwrap_or_else(|| ON.load(Ordering::Relaxed))
     }
 
-    /// Records drawn: their owners are not needed again.
-    pub fn forget() {
-        owners().lock().unwrap().clear();
+    static MODERN: AtomicBool = AtomicBool::new(true);
+
+    /// HUD style with the PC HUD: Modern (true: the crowd meter shows its
+    /// exact value, moves smoothly and lights up as the crowd gets going)
+    /// or Exact (false: as the game draws it). `SOR_HUD_STYLE=exact|modern`
+    /// overrides.
+    pub fn set_modern(on: bool) {
+        MODERN.store(on, Ordering::Relaxed);
+    }
+
+    pub fn modern() -> bool {
+        static ENV: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+        let env = *ENV.get_or_init(|| std::env::var("SOR_HUD_STYLE").ok().map(|v| v.trim() != "exact"));
+        env.unwrap_or_else(|| MODERN.load(Ordering::Relaxed))
+    }
+
+    /// Records drawn: their owners are not needed again (only this
+    /// list's: the other lists are drawn after it).
+    fn forget(recs: &[u32]) {
+        let mut o = owners().lock().unwrap();
+        if o.len() > 1 << 16 {
+            o.clear();
+        }
+        recs.iter().for_each(|r| {
+            o.remove(r);
+        });
     }
 
     struct Owners {
-        spr_caller: Option<u32>,
+        spr_caller: Option<(u32, u32)>,
     }
 
     impl CallHook for Owners {
@@ -164,17 +206,19 @@ pub mod pc {
             "pc hud owners"
         }
         fn addrs(&self) -> Vec<u32> {
-            vec![ENTRY_DEPTH, ENTRY, SPR]
+            vec![ENTRY_DEPTH, ENTRY, SPR, LEVEL_DISP, LIFE_GAUGE]
         }
         fn before(&mut self, _cx: &mut HookCx<'_>, call: &mut Call) {
             if !on() {
                 return;
             }
             match call.addr {
-                SPR => self.spr_caller = Some(call.caller),
+                LEVEL_DISP => COCKPIT.store(call.int.first().copied().unwrap_or(0) as u32, Ordering::Relaxed),
+                LIFE_GAUGE => GAUGE.store(call.int.first().copied().unwrap_or(0) as u32, Ordering::Relaxed),
+                SPR => self.spr_caller = Some((call.caller, call.int.get(1).copied().unwrap_or(0) as u32 + 1)),
                 _ => {
                     let rec = call.int.get(1).copied().unwrap_or(0) as u32;
-                    let who = self.spr_caller.unwrap_or(call.caller);
+                    let who = self.spr_caller.unwrap_or((call.caller, 0));
                     owners().lock().unwrap().insert(rec, who);
                 }
             }
@@ -195,6 +239,13 @@ pub mod pc {
     /// place), as `draw_tag_make` (0x133960) reads them. `Err(kind)` for a
     /// record kind not read here (the list then keeps the packet path).
     pub fn records(g: &mut dyn Guest, ot: u32) -> Result<Vec<HudRec>, u32> {
+        let mut seen = Vec::new();
+        let r = read_records(g, ot, &mut seen);
+        forget(&seen);
+        r
+    }
+
+    fn read_records(g: &mut dyn Guest, ot: u32, seen: &mut Vec<u32>) -> Result<Vec<HudRec>, u32> {
         let owners = owners().lock().unwrap().clone();
         let mut out = Vec::new();
         let mut p = g.read_u32(ot + 8);
@@ -209,9 +260,10 @@ pub mod pc {
                 p = tag;
                 continue;
             }
+            seen.push(p);
             let attr = g.read_u32(p + 4);
-            let elem = owners.get(&p).copied().unwrap_or(0);
-            let mut push = |kind: HudKind| out.push(HudRec { elem, kind });
+            let (elem, part) = owners.get(&p).copied().unwrap_or((0, 0));
+            let mut push = |kind: HudKind| out.push(HudRec { elem, part, kind });
             let ctx = ((attr >> 9) & 1) as u8;
             if attr & 0x40 != 0 {
                 // ALPHA_1/2: the record's fixed alpha and blend.
@@ -222,7 +274,7 @@ pub mod pc {
                 push(HudKind::Reg { reg: 0x3d, value: g.read_u32(FOG_COLOUR) as u64 });
             }
             let prim = (attr & 0x7ff) as u16;
-            let xyz = |g: &mut dyn Guest, o: u32| HudVert { xyz: g.read_u64(p + o), uv: 0 };
+            let xyz = |g: &mut dyn Guest, o: u32| HudVert::at(g.read_u64(p + o));
             let tex = |g: &mut dyn Guest| {
                 let (t, pix, clut) = (g.read_u32(p + 0x10), g.read_u16(p + 0x14) as u32, g.read_u16(p + 0x16) as u32);
                 sor_sim::gen::c_vram::get_tex0_12ea90(g, t, pix, clut)
@@ -230,7 +282,7 @@ pub mod pc {
             // A corner `wh` (W + H << 15, as the game adds it) past `v`.
             let past = |v: HudVert, w: u16, h: u16| {
                 let lo = (v.xyz as u32).wrapping_add((w as i32).wrapping_add((h as i32) << 15) as u32);
-                HudVert { xyz: (v.xyz & !0xffff_ffff) | lo as u64, uv: 0 }
+                HudVert { xyz: (v.xyz & !0xffff_ffff) | lo as u64, ..HudVert::at(0) }
             };
             let rgba = g.read_u32(p + 8);
             let kind = attr >> 26;
@@ -268,16 +320,261 @@ pub mod pc {
                     let n = if kind == 16 { 3 } else { 4 };
                     let verts = at[..n]
                         .iter()
-                        .map(|&(u, x)| HudVert { xyz: g.read_u64(p + x), uv: g.read_u32(p + u) })
+                        .map(|&(u, x)| HudVert { uv: g.read_u32(p + u), ..HudVert::at(g.read_u64(p + x)) })
                         .collect();
                     push(HudKind::Prim { prim, tex0: Some(tex0), rgba, verts });
+                }
+                // SPRT_ST: a sprite with float texture coordinates.
+                7 => {
+                    let tex0 = tex(g);
+                    let mut v0 = xyz(g, 0x20);
+                    v0.st = Some(g.read_u64(p + 0x18));
+                    let mut v1 = past(v0, g.read_u16(p + 0x30), g.read_u16(p + 0x32));
+                    v1.st = Some(g.read_u64(p + 0x28));
+                    v0.q = Some(0x3f80_0000);
+                    push(HudKind::Prim { prim, tex0: Some(tex0), rgba, verts: vec![v0, v1] });
+                }
+                // LINE_G2.
+                18 => {
+                    let mut v0 = xyz(g, 0x10);
+                    v0.rgba = Some(g.read_u32(p + 0x20));
+                    let mut v1 = xyz(g, 0x18);
+                    v1.rgba = Some(g.read_u32(p + 0x24));
+                    push(HudKind::Prim { prim, tex0: None, rgba: v0.rgba.unwrap_or(0), verts: vec![v0, v1] });
+                }
+                // POLY_G3 / POLY_G4.
+                19 | 20 => {
+                    let at: &[(u32, u32)] = if kind == 19 { &[(0x8, 0x18), (0x10, 0x20), (0x14, 0x28)] } else { &[(0x10, 0x18), (0x14, 0x20), (0x28, 0x30), (0x2c, 0x38)] };
+                    let verts: Vec<HudVert> = at.iter().map(|&(c, x)| HudVert { rgba: Some(g.read_u32(p + c)), ..HudVert::at(g.read_u64(p + x)) }).collect();
+                    let first = verts[0].rgba.unwrap_or(0);
+                    push(HudKind::Prim { prim, tex0: None, rgba: first, verts });
+                }
+                // POLY_GT3_UV / POLY_GT4_UV.
+                21 | 22 => {
+                    let tex0 = tex(g);
+                    let n = if kind == 21 { 3 } else { 4 };
+                    let verts: Vec<HudVert> = (0..n)
+                        .map(|i| {
+                            let b = p + 0x18 + 0x10 * i;
+                            HudVert { rgba: Some(g.read_u32(b)), uv: g.read_u32(b + 4), ..HudVert::at(g.read_u64(b + 8)) }
+                        })
+                        .collect();
+                    let first = verts[0].rgba.unwrap_or(0);
+                    push(HudKind::Prim { prim, tex0: Some(tex0), rgba: first, verts });
+                }
+                // Strips: their length in the attributes.
+                23 | 24 | 27 | 28 | 25 | 26 | 29 | 30 => {
+                    let n = (attr >> 19) & 127;
+                    let (tex0, first, step, count) = match kind {
+                        23 | 24 => (None, 0x10, 8, n),
+                        27 | 28 => (None, 0x10, 0x10, n),
+                        25 => (Some(tex(g)), 0x18, 0x10, n),
+                        26 | 30 => (Some(tex(g)), 0x18, 0x18, n >> 1),
+                        _ => (Some(tex(g)), 0x18, 0x10, n >> 1),
+                    };
+                    if count == 0 || count > 64 {
+                        return Err(kind);
+                    }
+                    let verts: Vec<HudVert> = (0..count)
+                        .map(|i| {
+                            let b = p + first + step * i;
+                            let mut v = HudVert::at(g.read_u64(b));
+                            match kind {
+                                27 | 28 => v.rgba = Some(g.read_u32(b + 8)),
+                                25 => v.uv = g.read_u32(b + 0xc),
+                                26 => {
+                                    v.q = Some(g.read_u32(b + 0xc));
+                                    v.st = Some(g.read_u64(b + 0x10));
+                                    v.rgba = Some(rgba);
+                                }
+                                29 => {
+                                    v.uv = g.read_u32(b + 0xc);
+                                    v.rgba = Some(g.read_u32(b + 8));
+                                }
+                                30 => {
+                                    let rq = g.read_u64(b + 8);
+                                    v.rgba = Some(rq as u32);
+                                    v.q = Some((rq >> 32) as u32);
+                                    v.st = Some(g.read_u64(b + 0x10));
+                                }
+                                _ => {}
+                            }
+                            v
+                        })
+                        .collect();
+                    push(HudKind::Prim { prim, tex0, rgba, verts });
                 }
                 k => return Err(k),
             }
             p = tag & 0x7fff_ffff;
         }
+        if ot == GAME_HUD && modern() {
+            modern_crowd::apply(g, &mut out);
+            modern_life::apply(g, &mut out);
+        }
         Ok(out)
     }
+
+    /// The Modern crowd meter (HUD style Modern): the game's own meter
+    /// (horn, fill, "Total", the salvo count and the chain-timer bar,
+    /// all `classCOCKPIT::level_disp_trans` records below y 164 of the
+    /// 224-line field) is left out, and the game's numbers go to the PC,
+    /// which draws its own meter ([`crowd`]). Display only: nothing in
+    /// the game changes.
+    mod modern_crowd {
+        use super::*;
+
+        /// classAUDIENCE state (+0xc54 of 0x4fe920): 0 filling, 1 full,
+        /// 2-3 a weapon thrown in, 4 the player holds it.
+        const STATE: u32 = 0x4ff574;
+        /// `classCOCKPIT` fields (sor-types).
+        const DISP_TOTAL: u32 = 0x4448;
+        const DISP_SALVO: u32 = 0x444c;
+        const METER: u32 = 0x4458;
+        const METER_MAX: u32 = 0x445c;
+        /// The meter's records: y (1/16 px, with the screen offset) at or
+        /// below this. The salvo banners sit far above (y < 2020).
+        const LOW: u64 = 2100 * 16;
+
+        pub(super) fn apply(g: &mut dyn Guest, recs: &mut Vec<HudRec>) {
+            let low = |r: &HudRec| match &r.kind {
+                HudKind::Prim { verts, .. } => verts.iter().all(|v| (v.xyz >> 16) & 0xffff >= LOW),
+                HudKind::Reg { .. } => false,
+            };
+            let ours = |r: &HudRec| r.elem == 0x207490 && low(r);
+            if !recs.iter().any(ours) {
+                return;
+            }
+            let cockpit = COCKPIT.load(Ordering::Relaxed);
+            if cockpit == 0 {
+                return;
+            }
+            let view = Crowd {
+                meter: g.read_u32(cockpit + METER) as i32,
+                max: g.read_u32(cockpit + METER_MAX) as i32,
+                state: g.read_u8(STATE),
+                total: g.read_u32(cockpit + DISP_TOTAL) as i32,
+                salvo: g.read_u32(cockpit + DISP_SALVO) as i32,
+                seq: 0,
+            };
+            recs.retain(|r| !ours(r));
+            let mut c = crowd_slot().lock().unwrap();
+            let seq = c.as_ref().map_or(0, |v| v.seq) + 1;
+            *c = Some(Crowd { seq, ..view });
+        }
+    }
+
+    /// The player's `classGAUGE` (the `this` of its last life-bar draw).
+    static GAUGE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+    /// The Modern life bar: the game's fill (a yellow picture strip inside
+    /// its frame) drawn as a shape with a gold gradient instead, its width
+    /// eased so a hit slides it down behind the game's red trail, and a
+    /// red glow that beats while life is under a sixth. The frame, trail
+    /// and everything else stay the game's.
+    mod modern_life {
+        use super::*;
+
+        const YELLOW: u32 = 0x7f00_7f7f;
+        /// `classGAUGE`: mOrg (life) +0x10, mMax +0x18.
+        const ORG: u32 = 0x10;
+        const MAX: u32 = 0x18;
+
+        #[derive(Default)]
+        struct Ease {
+            w: Option<f32>,
+            t: u32,
+        }
+
+        fn ease() -> &'static Mutex<Ease> {
+            static E: std::sync::OnceLock<Mutex<Ease>> = std::sync::OnceLock::new();
+            E.get_or_init(|| Mutex::new(Ease::default()))
+        }
+
+        pub(super) fn apply(g: &mut dyn Guest, recs: &mut Vec<HudRec>) {
+            let Some(i) = recs.iter().position(|r| {
+                r.elem == LIFE_GAUGE && r.part == 0 && matches!(&r.kind, HudKind::Prim { tex0: Some(_), rgba, verts, .. } if *rgba == YELLOW && verts.len() == 2)
+            }) else {
+                return;
+            };
+            let HudKind::Prim { prim, verts, .. } = recs[i].kind.clone() else { return };
+            let gauge = GAUGE.load(Ordering::Relaxed);
+            let (life, max) = if gauge != 0 { (g.read_u32(gauge + ORG) as i32, g.read_u32(gauge + MAX) as i32) } else { (1, 1) };
+            let (x0, y0) = ((verts[0].xyz & 0xffff) as f32, ((verts[0].xyz >> 16) & 0xffff) as f32);
+            let (x1, y1) = ((verts[1].xyz & 0xffff) as f32, ((verts[1].xyz >> 16) & 0xffff) as f32);
+            let want = x1 - x0;
+            let mut e = ease().lock().unwrap();
+            e.t = e.t.wrapping_add(1);
+            let w = match e.w {
+                Some(w) if (w - want).abs() < 2400.0 => w + (want - w) * 0.22,
+                _ => want,
+            };
+            e.w = Some(w);
+            let t = e.t as f32;
+            drop(e);
+            let z = verts[0].xyz & !0xffff_ffff;
+            let at = |x: f32, y: f32, c: u32| HudVert { rgba: Some(c), ..HudVert::at(z | (y.round() as u64 & 0xffff) << 16 | (x.round() as u64 & 0xffff)) };
+            let xe = x0 + w.max(0.0);
+            // Light gold above, deep amber below (untextured: 0..255).
+            let (top, bottom) = (0x80_68_f4_ffu32, 0x80_10_a0_e8u32);
+            // Untextured, Gouraud, triangle strip; blending and context kept.
+            let shape = (prim & (0x40 | 0x200)) as u16 | 4 | 8;
+            let bar = vec![at(x0, y0, top), at(xe, y0, top), at(x0, y1, bottom), at(xe, y1, bottom)];
+            recs[i].kind = HudKind::Prim { prim: shape, tex0: None, rgba: top, verts: bar };
+            // Low life: a red glow round the bar, beating.
+            if max > 0 && life * 6 < max && life > 0 {
+                let beat = 0.5 + 0.5 * (t * 0.18).sin();
+                let a = (beat * 0x60 as f32) as u32;
+                let red = a << 24 | 0x00_20_30_ff;
+                let ctx = ((prim >> 9) & 1) as u8;
+                let pad = 48.0;
+                let glow = vec![at(x0 - pad, y0 - pad, red), at(xe + pad, y0 - pad, red), at(x0 - pad, y1 + pad, red), at(xe + pad, y1 + pad, red)];
+                let elem = recs[i].elem;
+                // Additive: Cs * As + Cd; the bar's own blend after it.
+                let blend = recs[..i].iter().rev().find_map(|r| match r.kind {
+                    HudKind::Reg { reg, value } if reg == 0x42 + ctx => Some(value),
+                    _ => None,
+                });
+                let mut add = vec![
+                    HudRec { elem, part: 0, kind: HudKind::Reg { reg: 0x42 + ctx, value: 0x48 } },
+                    HudRec { elem, part: 0, kind: HudKind::Prim { prim: 4 | 8 | 0x40 | (ctx as u16) << 9, tex0: None, rgba: red, verts: glow } },
+                ];
+                if let Some(v) = blend {
+                    add.push(HudRec { elem, part: 0, kind: HudKind::Reg { reg: 0x42 + ctx, value: v } });
+                }
+                recs.splice(i..i, add);
+            }
+        }
+    }
+
+    /// `classCOCKPIT` (the `this` of its last `level_disp_trans`).
+    static COCKPIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+    /// What the game's crowd meter showed in the last frame it drew one
+    /// (HUD style Modern). `seq` counts the frames it was drawn in.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub struct Crowd {
+        /// Excitement and its maximum (`classCOCKPIT::mMeter`/`mMeter_max`).
+        pub meter: i32,
+        pub max: i32,
+        /// classAUDIENCE state: 0 filling, 1 full, 2-3 weapon thrown, 4 held.
+        pub state: u8,
+        /// Salvos in total and the last salvo, as the game counts them up.
+        pub total: i32,
+        pub salvo: i32,
+        pub seq: u64,
+    }
+
+    fn crowd_slot() -> &'static Mutex<Option<Crowd>> {
+        static C: std::sync::OnceLock<Mutex<Option<Crowd>>> = std::sync::OnceLock::new();
+        C.get_or_init(|| Mutex::new(None))
+    }
+
+    /// The crowd meter the game last drew (Modern style), for the PC's own.
+    pub fn crowd() -> Option<Crowd> {
+        *crowd_slot().lock().unwrap()
+    }
+
 }
 
 /// The GIF data of the DMA chain the builder wrote at `start`, in order,

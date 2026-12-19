@@ -325,6 +325,9 @@ pub struct Display {
     /// (`hud_renderer = pc`, the default), or from its register list
     /// (`native`).
     pub hud_pc: bool,
+    /// With the PC HUD: HUD parts drawn by the PC (`hud_style = modern`,
+    /// the default: the crowd meter) or the game's pictures (`exact`).
+    pub hud_modern: bool,
     /// Textures read from the PC texture store, the game's uploads kept as
     /// PC images (true, the default), or decoded from the emulated PS2
     /// graphics memory like before (`texture_source`). Pictures are the
@@ -794,6 +797,7 @@ impl Display {
             crisp_text: true,
             hud_native: true,
             hud_pc: true,
+            hud_modern: true,
             tex_store: true,
             tex_table: true,
             perf: crate::perf_overlay::Level::Off,
@@ -939,6 +943,7 @@ impl Display {
                 "dust_layers" => {}
                 "haze" if matches!(v.trim(), "true" | "false") => {}
                 "text" => self.crisp_text = !v.eq_ignore_ascii_case("original"),
+                "hud_style" => self.hud_modern = !v.trim().eq_ignore_ascii_case("exact"),
                 "hud_renderer" => {
                     let v = v.trim();
                     self.hud_native = !v.eq_ignore_ascii_case("original");
@@ -1488,6 +1493,9 @@ impl Display {
              # records, each part kept at its edge), native (own renderer, HUD from its PS2\n\
              # register list) or original (drawn like the PS2 did)\n\
              hud_renderer = {}\n\
+             # HUD style with hud_renderer = pc: modern (HUD parts drawn by the PC, sharp at\n\
+             # any size: the crowd meter) or exact (the game's own HUD pictures)\n\
+             hud_style = {}\n\
              # where textures are read from: area (loaded once from the game's texture files\n\
              # as each area loads), pc (the uploads the game repeats every frame, kept as PC\n\
              # images) or ps2 (decoded from the emulated PS2 graphics memory); same picture\n\
@@ -1713,6 +1721,7 @@ impl Display {
             if self.title_modern { "modern" } else { "original" },
             if self.crisp_text { "crisp" } else { "original" },
             if !self.hud_native { "original" } else if self.hud_pc { "pc" } else { "native" },
+            if self.hud_modern { "modern" } else { "exact" },
             if !self.tex_store { "ps2" } else if self.tex_table { "area" } else { "pc" },
             self.perf.name(),
             if self.frame_graph { "on" } else { "off" },
@@ -2104,6 +2113,7 @@ ambient_occlusion = ray-traced
             crisp_text: true,
             hud_native: true,
             hud_pc: true,
+            hud_modern: true,
             tex_store: true,
             tex_table: true,
             perf: crate::perf_overlay::Level::Off,

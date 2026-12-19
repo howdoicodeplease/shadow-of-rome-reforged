@@ -135,6 +135,10 @@ struct Gpu {
     /// The mini map (`minimap`), what it last showed and where.
     minimap_ui: crate::ui::UiPass,
     minimap_key: Option<(Vec<i32>, u32, u32)>,
+    /// HUD style Modern: the PC's crowd meter (`crowd_hud`) and what it
+    /// last showed.
+    crowd_ui: crate::ui::UiPass,
+    crowd_key: Option<(i32, i64, u8, u32, u32, u32)>,
     coop_fonts: crate::ui::Fonts,
     /// Co-op from the title: the "Co-op" word, the co-op screen, the wave
     /// banner (see `coop_menu`).
@@ -351,6 +355,12 @@ struct Game {
     p2_bar: Option<crate::coop_hud::P2Bar>,
     /// The mini map's view (F1 > Game > Mini map), when shown.
     minimap: Option<sor_machine::minimap::View>,
+    /// HUD style Modern: the crowd meter the game drew last (its frame
+    /// counter and the tick it changed), and the PC meter's animation.
+    crowd: Option<sor_machine::native::hud::pc::Crowd>,
+    crowd_seen: Option<(u64, u64)>,
+    crowd_hud: crate::crowd_hud::CrowdHud,
+    crowd_clock: Instant,
     /// Locked on last tick (the camera faces the target, not the mouse).
     look_locked: bool,
     /// Mouse look not yet in a game frame, sampled before each redraw (see
@@ -593,6 +603,10 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         tags: Vec::new(),
         p2_bar: None,
         minimap: None,
+        crowd: None,
+        crowd_seen: None,
+        crowd_hud: Default::default(),
+        crowd_clock: Instant::now(),
         look_locked: false,
         look_delta: LookDelta::default(),
         pacer: Default::default(),
@@ -714,6 +728,7 @@ impl Game {
         let coop_ui = crate::ui::UiPass::new(&device, config.format);
         let tag_ui: Vec<crate::ui::UiPass> = (0..4).map(|_| crate::ui::UiPass::new(&device, config.format)).collect();
         let minimap_ui = crate::ui::UiPass::new(&device, config.format);
+        let crowd_ui = crate::ui::UiPass::new(&device, config.format);
         let coop_menu_ui = crate::ui::UiPass::new(&device, config.format);
         let title_back_ui = crate::ui::UiPass::new(&device, config.format);
         let title_low_ui = crate::ui::UiPass::new(&device, config.format);
@@ -735,6 +750,7 @@ impl Game {
         renderer.set_sharpening(self.display.sharpening as f32 / 100.0);
         renderer.set_hud_native(hud_native);
         sor_machine::native::hud::pc::set(hud_native && self.display.hud_pc);
+        sor_machine::native::hud::pc::set_modern(self.display.hud_modern);
         renderer.set_hd_movies(self.display.hd_movies && !self.display.movies_ps2, Some(crate::launcher::data_dir().join("movies-hd")));
         renderer.set_pc_frame(self.display.pc_frame);
         renderer.set_ray_tracing_style(self.display.rt_full);
@@ -832,6 +848,8 @@ impl Game {
             coop_ui,
             minimap_ui,
             minimap_key: None,
+            crowd_ui,
+            crowd_key: None,
             coop_menu_ui,
             title_back_ui,
             title_low_ui,
@@ -1846,6 +1864,16 @@ impl Game {
             } else {
                 Vec::new()
             };
+            // HUD style Modern: the crowd meter, while the game draws its
+            // own (it hands the numbers over and leaves its picture out).
+            let crowd = sor_machine::native::hud::pc::crowd();
+            if let Some(c) = crowd {
+                if self.crowd_seen.map(|s| s.0) != Some(c.seq) {
+                    self.crowd_seen = Some((c.seq, tick));
+                }
+            }
+            let fresh = self.crowd_seen.is_some_and(|s| tick.saturating_sub(s.1) <= 3);
+            self.crowd = crowd.filter(|_| fresh && !self.settings.open && !sor_render::access::hud_hidden());
             // The mini map: guards and what they see, while playing.
             self.minimap = if self.display.minimap != crate::minimap::Mode::Off
                 && !self.menus.active(tick)
@@ -2352,6 +2380,7 @@ impl Game {
             if let Some(gpu) = self.gpu.as_mut() {
                 let on = self.display.hud_native;
                 sor_machine::native::hud::pc::set(on && self.display.hud_pc);
+                sor_machine::native::hud::pc::set_modern(self.display.hud_modern);
                 let pc = self.display.pc_frame;
                 let hd = self.display.hd_movies && !movies_ps2;
                 let dir = crate::launcher::data_dir().join("movies-hd");
@@ -2853,6 +2882,27 @@ impl Game {
                 gpu.coop_at = Some(at);
             }
         });
+        // HUD style Modern: the PC crowd meter, bottom right of the HUD
+        // area, repainted while it moves or glows.
+        let dt = self.crowd_clock.elapsed().as_secs_f32();
+        self.crowd_clock = Instant::now();
+        let crowd_shown = self.crowd.map(|c| {
+            let (w, h) = (gpu.config.width, gpu.config.height);
+            let spread = if gpu.settings.fix_2d { gpu.settings.hud_aspect } else { f32::INFINITY };
+            let r = crate::coop_hud::hud_area(gpu.settings.picture_rect(w, h), spread);
+            let (cw, ch, x, y) = crate::crowd_hud::layout(r);
+            let look = self.crowd_hud.step(&c, dt);
+            let still = look.glow < 0.01 && look.pop.is_none() && look.gain < 0.005;
+            let key = ((look.frac * 4000.0) as i32, look.total, look.state, cw, x, y);
+            if !still || gpu.crowd_key != Some(key) {
+                let canvas = crate::crowd_hud::paint(&gpu.coop_fonts, cw, ch, &look);
+                gpu.crowd_ui.upload(&gpu.rt.device, &gpu.rt.queue, &canvas, x, y);
+                gpu.crowd_key = Some(key);
+            }
+        });
+        if crowd_shown.is_none() {
+            self.crowd_hud = Default::default();
+        }
         // The mini map, top right of the picture, repainted when what it
         // shows moves by a pixel or a degree.
         let minimap_shown = self.minimap.as_ref().map(|v| {
@@ -2981,6 +3031,10 @@ impl Game {
                     let size = (gpu.config.width, gpu.config.height);
                     gpu.tag_ui[k].draw(&gpu.rt.queue, &mut enc, &view, size, 0.0);
                 }
+            }
+            if crowd_shown.is_some() {
+                let size = (gpu.config.width, gpu.config.height);
+                gpu.crowd_ui.draw(&gpu.rt.queue, &mut enc, &view, size, 0.0);
             }
             if minimap_shown.is_some() {
                 let size = (gpu.config.width, gpu.config.height);

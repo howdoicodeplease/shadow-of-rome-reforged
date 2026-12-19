@@ -126,6 +126,9 @@ enum Item {
     Text,
     /// HUD and menus on their own renderer or the PS2 path (`Display::hud_native`).
     HudRenderer,
+    /// Exact (the game's HUD pictures) or Modern (HUD parts drawn by the
+    /// PC: the crowd meter) (`Display::hud_modern`).
+    HudStyle,
     /// Textures from the PC texture store or PS2 memory (`Display::tex_store`).
     TextureSource,
     Fps,
@@ -435,7 +438,7 @@ fn group_of(tab: usize, item: Item) -> Option<&'static str> {
         0 => Some(match item {
             Mode | Resolution | Aspect | HudArea | Shape2d | Fov | Cutscenes | Menus | TitleScreen | Movies | Text => "Screen",
             Fps | FpsGraph | FpsCap | VSync | Inbetween | FrameTiming | FrameGen => "Frame rate",
-            HudRenderer | TextureSource | Renderer3d | Meshlets => "Renderer",
+            HudRenderer | HudStyle | TextureSource | Renderer3d | Meshlets => "Renderer",
             GfxPreset | GfxQuality => "Graphics preset",
             AntiAliasing | Upscaling | Sharpening => "Anti-aliasing",
             RayTracing | Reflections | AmbientOcclusion | RayTracingStyle | OpacityMicromaps => "Ray tracing",
@@ -580,6 +583,7 @@ fn needs(item: Item, ctx: &Ctx) -> Option<&'static str> {
         {
             Some("DLSS, FSR or XeSS (Anti-aliasing)")
         }
+        HudStyle if !(d.hud_native && d.hud_pc) => Some("HUD and menus: PC"),
         CrowdRt if !d.crowd => Some("Detailed crowd"),
         CrowdRt if !rt && !pt => Some("Ray tracing or Path tracing"),
         TravelHub if d.travel_map != sor_machine::travel::Mode::Menu => Some("Travel map (In game)"),
@@ -594,7 +598,7 @@ fn base_items(tab: usize) -> Vec<Item> {
     use Item::*;
     match tab {
         0 => {
-            let mut v = vec![Header("Screen"), Mode, Resolution, Aspect, HudArea, Shape2d, Fov, Cutscenes, Menus, TitleScreen, Movies, Text, HudRenderer, TextureSource, Fps, FpsGraph, FpsCap, VSync, Inbetween, FrameTiming, Renderer3d, Meshlets, Header("Ray tracing"), RayTracing, RayTracingStyle, PathTracing, RayReconstruction, Parallax, Materials, EyeGloss, Sweat, SkinBlood, StrandHair, HdModels, OctavianusLook, Header("Anti-aliasing"), AntiAliasing, Upscaling, Sharpening, Header("Light and colour"), ToneMapping, AutoExposure, Fog, VolumetricLight, CloudShadows, Hdr, HdrBrightness, Header("World"), DrawDistance, Shadows, ShadowOverlap, Bodies, BloodPools, Footprints, Dust, WetSurfaces];
+            let mut v = vec![Header("Screen"), Mode, Resolution, Aspect, HudArea, Shape2d, Fov, Cutscenes, Menus, TitleScreen, Movies, Text, HudRenderer, HudStyle, TextureSource, Fps, FpsGraph, FpsCap, VSync, Inbetween, FrameTiming, Renderer3d, Meshlets, Header("Ray tracing"), RayTracing, RayTracingStyle, PathTracing, RayReconstruction, Parallax, Materials, EyeGloss, Sweat, SkinBlood, StrandHair, HdModels, OctavianusLook, Header("Anti-aliasing"), AntiAliasing, Upscaling, Sharpening, Header("Light and colour"), ToneMapping, AutoExposure, Fog, VolumetricLight, CloudShadows, Hdr, HdrBrightness, Header("World"), DrawDistance, Shadows, ShadowOverlap, Bodies, BloodPools, Footprints, Dust, WetSurfaces];
             // Upscaled texture set, first in World (its own line, so other rows' edits merge).
             if let Some(i) = v.iter().position(|x| matches!(x, DrawDistance)) {
                 v.insert(i, Textures);
@@ -1361,6 +1365,10 @@ impl SettingsMenu {
             Item::Text => {
                 d.crisp_text = !d.crisp_text;
                 fx.crisp = true;
+            }
+            Item::HudStyle => {
+                d.hud_modern = !d.hud_modern;
+                fx.hud = true;
             }
             Item::HudRenderer => {
                 // PC -> Native -> Original -> PC.
@@ -3386,6 +3394,7 @@ fn save(item: Item, ctx: &mut Ctx) {
         | Item::Movies
         | Item::Text
         | Item::HudRenderer
+        | Item::HudStyle
         | Item::TextureSource
         | Item::Fps
         | Item::FpsGraph
@@ -3523,6 +3532,7 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::Movies => "Movies".into(),
         Item::Text => "Text".into(),
         Item::HudRenderer => "HUD and menus".into(),
+        Item::HudStyle => "HUD style".into(),
         Item::TextureSource => "Texture source".into(),
         Item::Fps => "Performance overlay".into(),
         Item::FpsGraph => "Frame-time graph".into(),
@@ -3723,6 +3733,7 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         .into(),
         Item::Text => if d.crisp_text { "Crisp" } else { "Original" }.into(),
         Item::HudRenderer => if !d.hud_native { "Original" } else if d.hud_pc { "PC" } else { "Native" }.into(),
+        Item::HudStyle => if d.hud_modern { "Modern" } else { "Exact" }.into(),
         Item::TextureSource => if !d.tex_store { "PS2 memory" } else if d.tex_table { "Loaded once" } else { "PC store" }.into(),
         Item::Fps => d.perf.label().into(),
         Item::FpsGraph => on_off(d.frame_graph),
@@ -3979,6 +3990,7 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::Cutscenes => "Wide shows in-game cutscenes as wide as the screen. Original 4:3 keeps the game's framing, with bars at the sides.".into(),
         Item::Text => "Crisp redraws the game's text with a sharp font at any size. F8 also switches.".into(),
         Item::TextureSource => "Loaded once reads each texture from the game's own texture files once, when the area loads, the way a PC game does. PC store reads them from the uploads the game repeats every frame, kept as PC images. PS2 memory decodes them from the emulated PS2 graphics memory, as the PS2 did. The picture is the same in all three.".into(),
+        Item::HudStyle => "Modern draws the arena's crowd meter in code, sharp at any size: it shows the crowd's true excitement (the game's own bar jitters a few pixels every frame), moves smoothly, glows as the crowd nears its peak, pulses when it is full and rolls the salvo total up with a +N for each new salvo. Exact keeps the game's own HUD pictures.".into(),
         Item::HudRenderer => "PC draws the HUD, menus and text with their own renderer, and the gameplay HUD straight from the game's HUD parts (life gauge, item box, crowd meter, icons), each kept at its own edge of the screen or over what it points at. Native uses the same renderer but places the HUD by looking at the picture. Both stay apart from the 3D picture so anti-aliasing and upscalers never blur them. Original draws them like the PS2 did, into the picture (the motion blur then smears them faintly, as on the console).".into(),
         Item::Fps => "Top left. FPS only: frames per second and frame time. Compact adds the 1% low (the slowest frames) and CPU and GPU time. Full adds where each frame's time goes, which renderer and graphics API are drawing, and how much of the picture the native renderer draws. F7 also cycles.".into(),
         Item::FpsCap => "Most frames shown a second (0 = no cap). The game itself always runs at 60; frames in between are drawn from the newest camera. With G-Sync/FreeSync, set it a few fps under the screen's refresh rate.".into(),
