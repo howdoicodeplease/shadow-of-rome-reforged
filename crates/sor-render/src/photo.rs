@@ -808,6 +808,10 @@ impl Renderer {
     /// (`native_scene`): where it was drawn, its camera, and for
     /// characters their lights.
     pub(crate) fn photo_note(&mut self, key: u32, zkey: u32, camera: Option<&Camera>, lights: Option<&ModelLights>) {
+        // Field of view centre for EE-projected 3D (`wide::Layout::world_cy`).
+        if let Some(c) = camera {
+            self.wide.centre_y = Some(2048.0 - c.offset[1]);
+        }
         if self.fg.on {
             if let Some(c) = camera {
                 self.fg.camera = Some(*c);

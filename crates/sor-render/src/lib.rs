@@ -1938,6 +1938,10 @@ impl Renderer {
         let aspect = if st.widescreen { st.picture_aspect() } else { 4.0 / 3.0 };
         let mut lay = wide::Layout::new(self.display.0, aspect, st.hud_aspect);
         lay.cy = self.display.1 as f32;
+        // EE-projected 3D scales about the camera's centre, as VU1's does
+        // (it used the read-out height, the bottom: with a wider field of
+        // view flames and glows slid down).
+        lay.world_cy = self.wide.centre_y;
         lay.fov = st.fov;
         lay.cutscenes_43 = st.cutscenes_43 && st.widescreen;
         lay.fix_2d = st.fix_2d;

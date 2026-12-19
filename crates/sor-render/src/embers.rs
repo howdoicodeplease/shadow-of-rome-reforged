@@ -4,8 +4,10 @@
 //! Embers: glowing sparks that rise from the game's fires, drawn by the
 //! renderer only (the game never sees them, so game RAM stays the same).
 //! The fires come from the game's light list (`NativeFrame::lights`, read by
-//! `sor_machine::native::lights`): every warm point light
-//! ([`LightKind::Fire`]) near the camera spawns sparks. A small CPU
+//! `sor_machine::native::lights`) and the fixtures: every big warm point
+//! light ([`LightKind::Fire`] reaching at least `reach`, 400 units: camp
+//! fires, braziers) near the camera spawns sparks. Candles, oil lamps and
+//! small torches (reach 250-350) give light but no sparks. A small CPU
 //! simulation moves them (rise, drag, turbulence, cooling from orange to
 //! red), and each spark is drawn as a short additive streak along its
 //! motion, facing the camera, through the native effects path
@@ -14,7 +16,7 @@
 //! them on too, so they stay smooth at high frame rates.
 //!
 //! Env: `SOR_EMBERS=0|1` and `SOR_FIRE_FLICKER=0|1` override the settings;
-//! `SOR_EMBERS_TUNE=rate,life,rise,size,bright` (comma separated `key=value`);
+//! `SOR_EMBERS_TUNE=rate,life,rise,size,bright,reach` (comma separated `key=value`);
 //! `SOR_EMBERS_LOG=1`; `SOR_EMBERS_DT` pins the time step (tests).
 
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -89,11 +91,14 @@ struct Tune {
     size: f32,
     /// Brightness (1 = full vertex colour).
     bright: f32,
+    /// Smallest fire (its light's reach, units) that throws sparks: a
+    /// wood fire, not a candle or an oil lamp.
+    reach: f32,
 }
 
 impl Tune {
     fn from_env() -> Tune {
-        let mut t = Tune { rate: 32.0, life: 2.6, rise: 95.0, size: 2.2, bright: 1.0 };
+        let mut t = Tune { rate: 32.0, life: 2.6, rise: 95.0, size: 2.2, bright: 1.0, reach: 400.0 };
         if let Ok(s) = std::env::var("SOR_EMBERS_TUNE") {
             for kv in s.split(',') {
                 let Some((k, v)) = kv.split_once('=') else { continue };
@@ -104,6 +109,7 @@ impl Tune {
                     "rise" => t.rise = v,
                     "size" => t.size = v,
                     "bright" => t.bright = v,
+                    "reach" => t.reach = v,
                     _ => {}
                 }
             }
@@ -259,6 +265,12 @@ impl Embers {
     }
 }
 
+/// The fires that throw sparks: warm lights reaching at least `reach`
+/// (wood fires; candles and oil lamps reach less).
+fn spark_fires(lights: &sor_native::lights::SceneLights, reach: f32) -> Vec<([f32; 3], u32)> {
+    lights.points.iter().filter(|l| l.kind == LightKind::Fire && l.end >= reach).map(|l| (l.pos, l.id)).collect()
+}
+
 fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
@@ -317,7 +329,8 @@ impl Renderer {
         let mut lights = self.native.values().next_back().map(|f| f.lights.clone()).unwrap_or_default();
         // Torches and braziers the game gave no light (`fixtures`).
         self.with_fixtures(&mut lights);
-        let fires: Vec<([f32; 3], u32)> = lights.points.iter().filter(|l| l.kind == LightKind::Fire).map(|l| (l.pos, l.id)).collect();
+        let reach = self.embers.tune.get_or_insert_with(Tune::from_env).reach;
+        let fires = spark_fires(&lights, reach);
         self.embers.step(dt, &fires, eye);
         let verts = self.embers.strip(eye);
         self.embers.drawn = (verts.len() / 4) as u32;
@@ -355,6 +368,17 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn candles_and_lamps_throw_no_sparks() {
+        use sor_native::lights::{PointLight, SceneLights};
+        let fire = |end: f32, id: u32| PointLight { pos: [0.0; 3], start: end * 0.6, end, color: [2.0, 1.0, 0.2], kind: LightKind::Fire, id };
+        let mut l = SceneLights::default();
+        // Campfire (500), brazier (400), candle (250), small torch fixture (335).
+        l.points = vec![fire(500.0, 1), fire(400.0, 2), fire(250.0, 3), fire(335.0, 4)];
+        let ids: Vec<u32> = spark_fires(&l, 400.0).iter().map(|f| f.1).collect();
+        assert_eq!(ids, vec![1, 2]);
+    }
 
     #[test]
     fn sparks_rise_cool_and_die() {

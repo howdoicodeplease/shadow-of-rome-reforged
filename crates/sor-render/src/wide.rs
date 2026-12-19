@@ -117,6 +117,10 @@ pub struct WideState {
     /// version (`Renderer::scan_wide_art`): left full width, and the frame
     /// is not flat.
     pub art_draws: HashSet<usize>,
+    /// The 3D camera's centre line in frame-buffer lines (GS 2048 less the
+    /// camera's offset), as last seen: where VU1's field of view scales
+    /// about, so EE-projected 3D (flames, glows) scales about it too.
+    pub centre_y: Option<f32>,
     /// Command index -> HUD element (`sor_native::items::HudRec::elem`)
     /// of the PC HUD's draws: pieces of two elements never group, and an
     /// element whose place is known (`hud_elem`) goes there.
@@ -146,6 +150,9 @@ pub struct Layout {
     /// Field of view over the game's (1 = unchanged): EE-drawn 3D is
     /// scaled by 1/fov about the centre, like VU1's.
     pub fov: f32,
+    /// The line that field of view scales about: the 3D camera's centre
+    /// (`WideState::centre_y`), else `cy`.
+    pub world_cy: Option<f32>,
     /// Cutscenes shown at the game's 4:3 framing: the 2D all stays in the
     /// middle 4:3 part, the part that is shown.
     pub cutscenes_43: bool,
@@ -170,6 +177,7 @@ impl Layout {
             width: width.max(1) as f32,
             cy: 224.0,
             fov: 1.0,
+            world_cy: None,
             cutscenes_43: false,
             fix_2d: true,
             k,
@@ -238,7 +246,7 @@ impl Layout {
             from: c,
             to: c,
             k: self.k / f,
-            cy: self.cy,
+            cy: self.world_cy.unwrap_or(self.cy),
             ky: 1.0 / f,
             world: true,
         }

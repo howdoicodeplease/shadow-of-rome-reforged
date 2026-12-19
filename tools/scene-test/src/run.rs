@@ -305,6 +305,11 @@ fn run_inner(scene: &Scene, d: Box<dyn Disc + Send>, disc: &DiscArgs, out: &Path
         fe.vif1.widescreen = true;
         fe.vif1.squeeze = sor_vu1::squeeze_for(a);
     }
+    // SOR_SCENE_FOV=1.3: the F1 field of view.
+    if let Some(f) = std::env::var("SOR_SCENE_FOV").ok().and_then(|v| v.trim().parse::<f32>().ok()) {
+        settings.fov = f;
+        fe.vif1.fov = f;
+    }
     // SOR_SCENE_TIMING=1: per-frame render timing (60-frame averages) on
     // stderr; =sync also waits for the GPU after each frame.
     let timing = std::env::var("SOR_SCENE_TIMING").ok();
