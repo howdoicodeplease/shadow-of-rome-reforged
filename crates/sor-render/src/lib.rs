@@ -3762,6 +3762,7 @@ impl Renderer {
             Some(u) => Some(u.tex.clone()),
             None => self.targets.get(&main_key).map(|t| t.tex.clone()),
         };
+        let pp_any = pp.any();
         let post_view = match (pp.any(), post_src) {
             (true, Some(tex)) => {
                 let mut f = native_gs::fs_hook(&mut self.scene, &self.device, &self.queue);
@@ -3878,6 +3879,20 @@ impl Renderer {
                     pu.lin[i] = 1.0;
                 }
             }
+        }
+        if present_debug(self.frame) {
+            let lit = |px: &[u8]| px.chunks_exact(4).filter(|c| c[0] | c[1] | c[2] != 0).count() as f32 / (px.len() / 4).max(1) as f32;
+            let rd = |r: &Self, t: &gpu::Texture| { let (w, h, px) = r.read_rgba(t); format!("{w}x{h} {:?} lit {:.3} a {:.3}", t.format(), lit(&px), px.chunks_exact(4).filter(|c| c[3] != 0).count() as f32 / (px.len() / 4).max(1) as f32) };
+            self.queue.submit([std::mem::replace(&mut enc, self.device.create_command_encoder(&Default::default())).finish()]);
+            let post = post_view.as_ref().map(|v| rd(self, v.texture()));
+            let tone = tone_view.as_ref().map(|v| rd(self, v.texture()));
+            let ui = rd(self, self.ui.view(main_key).texture());
+            let (fl, ce) = match &self.hud2d {
+                Some(h) => (Some(rd(self, h.floor(self.ui.view(main_key)).texture())), Some(rd(self, h.ceiling(self.ui.view(main_key)).texture()))),
+                None => (None, None),
+            };
+            eprintln!("present-dbg2 frame {} pp {} movie {} crop {crop} flat {flat} vp {vp:?} r1 {:?} r2 {:?} mode {:?} lin {:?} out {:?} | post {post:?} tone {tone:?} ui {ui} floor {fl:?} ceiling {ce:?}",
+                self.frame, pp_any, movie.is_some(), pu.r1, pu.r2, pu.mode, pu.lin, pu.out);
         }
         let out_format = self.present_format();
         // Frame generation: picture-sized targets for the HUD-less picture

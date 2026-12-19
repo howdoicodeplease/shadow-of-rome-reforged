@@ -494,7 +494,13 @@ fn run_inner(scene: &Scene, d: Box<dyn Disc + Send>, disc: &DiscArgs, out: &Path
         if let Some((af, m)) = std::env::var("SOR_SCENE_AA_SWITCH").ok().and_then(|v| { let (a, b) = v.split_once(':')?; Some((a.trim().parse::<u64>().ok()?, sor_render::AntiAliasing::parse(b)?)) }) {
             if f == af { r.set_anti_aliasing(m); }
         }
-        let tex = if replay_hold { None } else { r.present(&fe.gs.priv_regs, &fe.gs.mem) };
+        // SOR_SCENE_APP_ORDER=1: as the game does with in-between frames
+        // (keep the frame, then present the kept one).
+        let app_order = !replay_alphas.is_empty() && std::env::var_os("SOR_SCENE_APP_ORDER").is_some();
+        if app_order {
+            r.keep_frame(cmds.clone(), fe.gs.mem.clone(), fe.gs.priv_regs);
+        }
+        let tex = if replay_hold { None } else if app_order { r.present_kept() } else { r.present(&fe.gs.priv_regs, &fe.gs.mem) };
         // SOR_SCENE_RESCALE=F:WxH: at frame F the output changes (a settings
         // change) and the picture is shown again without a new frame (the
         // game is stopped under the settings menu): saved as fF-rescaled.png.
@@ -529,7 +535,9 @@ fn run_inner(scene: &Scene, d: Box<dyn Disc + Send>, disc: &DiscArgs, out: &Path
                     write_png(&out.join(format!("f{f:05}.png")), w, h, &px)?;
                 }
             }
-            r.keep_frame(cmds.clone(), fe.gs.mem.clone(), fe.gs.priv_regs);
+            if !app_order {
+                r.keep_frame(cmds.clone(), fe.gs.mem.clone(), fe.gs.priv_regs);
+            }
             let alphas: &[f32] = if shot || replay_hold || replay_every_all {
                 &replay_alphas
             } else if replay_every {
