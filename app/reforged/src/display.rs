@@ -871,7 +871,7 @@ impl Display {
             shadows: 2,
             shadow_merge: true,
             meshlets: true,
-            crowd_rt: sor_native::rt::game::CROWD_RT_INSTANCED,
+            crowd_rt: sor_native::rt::game::CROWD_RT_OFF,
 
             textures: 2,
 

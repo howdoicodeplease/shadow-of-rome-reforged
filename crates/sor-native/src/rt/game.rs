@@ -1897,6 +1897,9 @@ impl GameRt {
                 })
                 .flatten()
                 .filter(|d| !(matches!(d.program, ModelProgram::LightMap | ModelProgram::LightMapClipped | ModelProgram::Effect(_)) || d.material.alpha_fail))
+                // Detailed crowd spectators (mesh generation 0xc20d_c20d):
+                // only with "Crowd in ray tracing" Full (crowd thread).
+                .filter(|d| crowd_mode == CROWD_RT_FULL || d.mesh.generation != 0xc20d_c20d)
                 .filter_map(|d| self.models.get(&d.mesh).filter(|g| !g.tris.is_empty()).map(|g| (d, g)))
                 .collect();
             let work = |(d, g): &(&ModelDraw, &ModelGeo)| {

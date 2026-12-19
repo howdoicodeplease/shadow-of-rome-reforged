@@ -4,15 +4,18 @@
 //!
 //! The arena stands are covered by about 250 upright cards, each showing
 //! the whole of one 256x128 picture of 14 people (a 4-bit texture). This
-//! finds those cards in the level's meshes and, for the ones nearest the
-//! camera, draws 3D spectators standing on them in their place (the cards
-//! themselves are flattened in a copy of the level mesh). The spectators
+//! finds those cards in the level's meshes and draws 3D spectators on
+//! every one in view in their place (all cards are cut out of a copy of
+//! the level mesh, so flat and 3D people never mix). The people of one
+//! card are one mesh and one draw (near cards full detail, far ones the
+//! game's low-detail models, re-posed every other frame). The spectators
 //! are the game's own townsfolk models (`sor_extract::crowd`, loaded once
 //! in the background by the loader the front end gives [`set_loader`]),
 //! posed by `sor_native::crowd::pose`: they sway and look around, and
 //! cheer, pump their fists or clap as the arena's crowd meter fills.
 //!
-//! The spectators are ordinary skinned model draws appended to a model set
+//! The spectators are ordinary skinned model draws (no ray tracing, no
+//! effects) appended to a model set
 //! of the frame (the first lit character's, whose camera, lights and
 //! target they share), with their own meshes and textures sent with the
 //! frame (`NativeFrame::uploads`, `NativeFrame::textures`).
@@ -115,7 +118,7 @@ fn is_crowd_texture(tex0: u64) -> bool {
 
 /// Loaded spectators: each with its rig and mesh keys.
 struct Ready {
-    people: Vec<(cr::Person, Rig, Vec<MeshKey>)>,
+    people: Vec<(cr::Person, Rig)>,
     textures: Vec<cr::Texture>,
 }
 
@@ -145,8 +148,6 @@ struct Job {
     pick: usize,
     place: Mat4,
     mood: Mood,
-    instance: u32,
-    j: u32,
 }
 
 /// A level mesh's flattened copy.
@@ -173,8 +174,22 @@ pub struct CrowdPass {
     /// Seconds spent (trace), and of them posing and making draws.
     cost: f64,
     pose_cost: f64,
-    /// Ray-tracing bank poses sent since the last resend.
-    bank_sent: HashSet<u64>,
+    /// Each card's people as one mesh (one draw per card), by card.
+    card_meshes: HashMap<(MeshKey, u32), CardMesh>,
+    next_card: u32,
+    /// Card meshes sent since the last resend.
+    card_sent: HashSet<MeshKey>,
+    /// Picture formats (`TEX0`) of the stands' crowd groups: a group with
+    /// fewer cards (a front row) counts when its picture is one of them.
+    crowd_tex: HashSet<u64>,
+}
+
+/// One card's spectators joined in one mesh: whose meshes (by person,
+/// each with its joints after the ones before) and their last pose.
+struct CardMesh {
+    key: MeshKey,
+    picks: Vec<usize>,
+    joints: Vec<Mat4>,
 }
 
 impl Default for CrowdPass {
@@ -192,9 +207,40 @@ impl Default for CrowdPass {
             trace: std::env::var_os("SOR_CROWD_TRACE").is_some(),
             cost: 0.0,
             pose_cost: 0.0,
-            bank_sent: HashSet::new(),
+            card_meshes: HashMap::new(),
+            next_card: 0,
+            card_sent: HashSet::new(),
+            crowd_tex: HashSet::new(),
         }
     }
+}
+
+/// A card's people (`picks`) as one mesh: each person's joints after the
+/// ones before (indices are VU qword addresses, joint * 4; B = 0 stays
+/// "rigid on A"), each person's strip starting afresh.
+fn card_mesh(ready: &Ready, picks: &[usize]) -> sor_native::items::ModelMesh {
+    let mut m = sor_native::items::ModelMesh::default();
+    let mut base = 0u32;
+    for &pk in picks {
+        let p = &ready.people[pk].0;
+        let at = m.vertices.len();
+        if let Some((pm, _)) = p.meshes.first() {
+            m.vertices.extend(pm.vertices.iter().map(|v| {
+                let mut v = *v;
+                v.mat_a += base * 4;
+                if v.mat_b != 0 {
+                    v.mat_b += base * 4;
+                }
+                v
+            }));
+            m.batches.extend_from_slice(&pm.batches);
+        }
+        for v in m.vertices.iter_mut().skip(at).take(2) {
+            v.h |= 0x800;
+        }
+        base += p.bind.len() as u32;
+    }
+    m
 }
 
 /// General 4x4 inverse (column-major).
@@ -283,11 +329,9 @@ impl CrowdPass {
                 let people: Vec<_> = a
                     .people
                     .into_iter()
-                    .enumerate()
-                    .map(|(i, p)| {
+                    .map(|p| {
                         let rig = Rig::find(&p);
-                        let keys = (0..p.meshes.len()).map(|m| MeshKey { addr: PERSON_ADDR | ((i as u32) << 4) | m as u32, generation: PERSON_GEN }).collect();
-                        (p, rig, keys)
+                        (p, rig)
                     })
                     .collect();
                 eprintln!("crowd: {} spectator models, {} textures", people.len(), a.textures.len());
@@ -380,7 +424,10 @@ impl CrowdPass {
                         .clone();
                     // A crowd is many cards (a banner or a sign with the
                     // same texture size is not).
-                    if cards.len() < 16 {
+                    let tex_key = tex0 & 0x1fff_ffff_ffff_ffff;
+                    if cards.len() >= 16 {
+                        self.crowd_tex.insert(tex_key);
+                    } else if cards.is_empty() || !self.crowd_tex.contains(&tex_key) {
                         continue;
                     }
                     let Some(w) = world_of else { continue };
@@ -437,12 +484,7 @@ impl CrowdPass {
         // Meshes and textures: once, then again now and then.
         if self.sent.is_none_or(|f| f + tune::RESEND <= now) {
             self.sent = Some(now);
-            self.bank_sent.clear();
-            for (p, _, keys) in &ready.people {
-                for ((m, _), k) in p.meshes.iter().zip(keys) {
-                    frame.uploads.push((*k, m.clone()));
-                }
-            }
+            self.card_sent.clear();
             frame.textures.extend(ready.textures.iter().cloned());
             for f in self.flats.values_mut() {
                 f.cards.clear(); // re-sent below
@@ -558,6 +600,9 @@ impl CrowdPass {
         }
         let mut draws: Vec<ModelDraw> = Vec::new();
         let mut jobs: Vec<Job> = Vec::new();
+        // Per card: its key, seed, people (`jobs` range) and whether it is
+        // posed this frame.
+        let mut plans: Vec<(MeshKey, u32, u32, std::ops::Range<usize>, bool)> = Vec::new();
         // Near cards: any full-detail person; far ones: the low-detail
         // versions of the townsfolk (the game's own LOD models).
         let full: Vec<usize> = (0..ready.people.len()).filter(|&i| !ready.people[i].0.low).collect();
@@ -583,12 +628,13 @@ impl CrowdPass {
             let ph = (s.height * tune::HEIGHT_OF_CARD).clamp(tune::MIN_HEIGHT, tune::MAX_HEIGHT);
             let count = ((s.width / (ph * tune::SPACING)).floor() as usize).clamp(1, 16);
             let card_seed = cr::hash(s.mesh.addr ^ s.first.wrapping_mul(0x9e37_79b9));
+            let first_job = jobs.len();
             for j in 0..count {
                 let seed = cr::hash(card_seed ^ (j as u32).wrapping_mul(0x85eb_ca6b));
                 // The same person near or far (no swap of clothes when a
                 // card changes rank), robes far as townsfolk.
-                // A quarter in the robes and togas (the picture has many).
-                let hi = if !robes.is_empty() && cr::unit(seed ^ 9) < 0.25 { robes[seed as usize % robes.len()] } else { full[seed as usize % full.len()] };
+                // A fifth in the togas and robes (the well-off).
+                let hi = if !robes.is_empty() && cr::unit(seed ^ 9) < 0.2 { robes[seed as usize % robes.len()] } else { full[seed as usize % full.len()] };
                 let pick = if near { hi } else { ready.people[hi].0.lod.unwrap_or(far[seed as usize % far.len()]) };
                 let p = &ready.people[pick].0;
                 let along = -0.5 * s.width + (j as f32 + 0.5 + (cr::unit(seed ^ 1) - 0.5) * 0.4) * s.width / count as f32;
@@ -616,60 +662,82 @@ impl CrowdPass {
                 let blend = blend * blend * (3.0 - 2.0 * blend);
                 let cheer = on(k.wrapping_sub(1)) + (on(k) - on(k.wrapping_sub(1))) * blend;
                 let mood = Mood { t: t + 10.0 * cr::unit(seed ^ 5), cheer, style: cr::unit(seed ^ 6) };
-                jobs.push(Job { pick, place, mood, instance: PERSON_ADDR ^ (card_seed & 0xffff), j: j as u32 });
+                jobs.push(Job { pick, place, mood });
             }
+            // Far cards are re-posed every other frame (half of them each
+            // frame); the renderer blends in-between frames anyway.
+            let fresh = near || (now + card_seed as u64) % 2 == 0;
+            plans.push((s.mesh, s.first, card_seed, first_job..jobs.len(), fresh));
         }
         let tp = std::time::Instant::now();
-        // Posing is the cost (hundreds of people): spread over the cores.
-        let poses: Vec<Vec<Mat4>> = {
+        // Whose cards need a pose this frame (new cards too).
+        let mut todo: Vec<usize> = Vec::new();
+        for (mesh, first, _, range, fresh) in &plans {
+            let picks: Vec<usize> = jobs[range.clone()].iter().map(|j| j.pick).collect();
+            let known = self.card_meshes.get(&(*mesh, *first)).is_some_and(|c| c.picks == picks && !c.joints.is_empty());
+            if *fresh || !known {
+                todo.extend(range.clone());
+            }
+        }
+        // Posing (hundreds of people): spread over the cores.
+        let posed: Vec<Vec<Mat4>> = {
             let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 4);
-            let pose = |j: &Job| {
-                let (p, rig, _) = &ready.people[j.pick];
+            let pose = |&i: &usize| {
+                let j = &jobs[i];
+                let (p, rig) = &ready.people[j.pick];
                 cr::pose(p, rig, j.mood, &j.place)
             };
-            if threads == 1 || jobs.len() < 64 {
-                jobs.iter().map(pose).collect()
+            if threads == 1 || todo.len() < 64 {
+                todo.iter().map(pose).collect()
             } else {
-                let chunk = jobs.len().div_ceil(threads);
+                let chunk = todo.len().div_ceil(threads);
                 std::thread::scope(|sc| {
-                    let hs: Vec<_> = jobs.chunks(chunk).map(|c| sc.spawn(move || c.iter().map(pose).collect::<Vec<_>>())).collect();
+                    let hs: Vec<_> = todo.chunks(chunk).map(|c| sc.spawn(move || c.iter().map(pose).collect::<Vec<_>>())).collect();
                     hs.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
                 })
             }
         };
-        // Ray-tracing stand-ins: each person's nearest bank pose (shared
-        // geometry in the rays; see `sor_native::crowd::RtCrowd`).
-        for job in &jobs {
-            let (idx, bank_mood) = cr::bank_pose(job.mood);
-            let id = ((job.pick as u64) << 32) | idx as u64 | 0xc20d_0000_0000_0000;
-            if self.bank_sent.insert(id) {
-                let (p, rig, _) = &ready.people[job.pick];
-                frame.crowd_rt.poses.push((id, cr::pose(p, rig, bank_mood, &cr::ident())));
-            }
-            frame.crowd_rt.people.push(cr::RtPerson { instance: job.instance, j: job.j, pose: id, place: job.place });
-        }
+        let mut poses: HashMap<usize, Vec<Mat4>> = todo.into_iter().zip(posed).collect();
+        // No ray-tracing stand-ins: the spectators stay out of the rays
+        // (and every other effect), to cost next to nothing.
         let mut material = rd.material;
         if let Some(f) = fog {
             material.fog = f;
         }
-        for (job, joints) in jobs.iter().zip(poses) {
-            let (p, _, keys) = &ready.people[job.pick];
-            let n = p.meshes.len();
-            let mut joints = Some(joints);
-            for (mi, ((_, tex), key)) in p.meshes.iter().zip(keys).enumerate() {
-                let joints = if mi + 1 == n { joints.take().unwrap_or_default() } else { joints.clone().unwrap_or_default() };
-                draws.push(ModelDraw {
-                    part: PartKey { instance: job.instance, part: (job.j << 8) | mi as u32 },
-                    mesh: *key,
-                    program: ModelProgram::Base,
-                    joints,
-                    camera: rd.camera,
-                    lights,
-                    alpha: alpha.unwrap_or(rd.alpha),
-                    material: sor_native::items::Material { texture: Some(TexRef::Native(*tex)), ..material },
-                    target: rd.target,
-                });
+        for (mesh, first, card_seed, range, _) in &plans {
+            let picks: Vec<usize> = jobs[range.clone()].iter().map(|j| j.pick).collect();
+            let next = &mut self.next_card;
+            let cm = self.card_meshes.entry((*mesh, *first)).or_insert_with(|| {
+                *next += 1;
+                CardMesh { key: MeshKey { addr: PERSON_ADDR | (*next & 0xffff), generation: PERSON_GEN }, picks: Vec::new(), joints: Vec::new() }
+            });
+            if cm.picks != picks {
+                cm.picks = picks;
+                cm.joints.clear();
+                frame.uploads.push((cm.key, card_mesh(&ready, &cm.picks)));
+                self.card_sent.insert(cm.key);
+            } else if self.card_sent.insert(cm.key) {
+                // Again after a resend (for replays).
+                frame.uploads.push((cm.key, card_mesh(&ready, &cm.picks)));
             }
+            if range.clone().all(|i| poses.contains_key(&i)) {
+                cm.joints.clear();
+                for i in range.clone() {
+                    cm.joints.extend(poses.remove(&i).unwrap_or_default());
+                }
+            }
+            let tex = ready.people.get(cm.picks[0]).and_then(|p| p.0.meshes.first()).map_or(0, |m| m.1);
+            draws.push(ModelDraw {
+                part: PartKey { instance: PERSON_ADDR ^ (card_seed & 0xffff), part: 0 },
+                mesh: cm.key,
+                program: ModelProgram::Base,
+                joints: cm.joints.clone(),
+                camera: rd.camera,
+                lights,
+                alpha: alpha.unwrap_or(rd.alpha),
+                material: sor_native::items::Material { texture: Some(TexRef::Native(tex)), ..material },
+                target: rd.target,
+            });
         }
         let people = jobs.len();
         if self.trace {
