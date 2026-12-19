@@ -811,6 +811,8 @@ pub struct Renderer {
     /// The HUD's own 2D renderer (`sor-ui`): draws the layer's draws
     /// instead of the GS path. Off with `SOR_UI_NATIVE=0`.
     hud2d: Option<sor_ui::UiRenderer>,
+    /// SOR_PRESENT_DEBUG: present_inner's inputs, read back by `present`.
+    dbg_present: Option<(String, Vec<(&'static str, gpu::Texture)>)>,
     /// The UI layer as asked for by `set_ui_layer` (anti-aliasing,
     /// `SOR_UI_LAYER`); the native HUD turns it on as well.
     ui_wanted: bool,
@@ -1177,6 +1179,7 @@ impl Renderer {
         let mut r = Renderer {
             ui,
             hud2d,
+            dbg_present: None,
             ui_wanted,
             no_floor: sor_ui::no_floor(&device, &queue),
             no_ceiling: sor_ui::no_ceiling(&device, &queue),
@@ -3712,6 +3715,10 @@ impl Renderer {
             let slots: Vec<String> = (0..3).map(|i| self.targets.get(&(pc_frame::PC_KEY + i)).map(|t| { let (w, h, px) = self.read_rgba(&t.tex); format!("{i}:{w}x{h} lit {:.3}", lit(&px)) }).unwrap_or_else(|| format!("{i}:none"))).collect();
             let o = out.as_ref().map(|t| { let (w, h, px) = self.read_rgba(t); format!("{w}x{h} lit {:.3}", lit(&px)) });
             eprintln!("{pre} | shown fbp {:#x} src {src:?} slots {slots:?} out {o:?}", c.fbp);
+            if let Some((line, texs)) = self.dbg_present.take() {
+                let parts: Vec<String> = texs.iter().map(|(n, t)| { let (w, h, px) = self.read_rgba(t); format!("{n} {w}x{h} {:?} lit {:.3} a {:.3}", t.format(), lit(&px), px.chunks_exact(4).filter(|c| c[3] != 0).count() as f32 / (px.len() / 4).max(1) as f32) }).collect();
+                eprintln!("{line} | {}", parts.join(" | "));
+            }
         }
         self.vr_presented(&out);
         self.pc_present_end(swap);
@@ -3881,18 +3888,17 @@ impl Renderer {
             }
         }
         if present_debug(self.frame) {
-            let lit = |px: &[u8]| px.chunks_exact(4).filter(|c| c[0] | c[1] | c[2] != 0).count() as f32 / (px.len() / 4).max(1) as f32;
-            let rd = |r: &Self, t: &gpu::Texture| { let (w, h, px) = r.read_rgba(t); format!("{w}x{h} {:?} lit {:.3} a {:.3}", t.format(), lit(&px), px.chunks_exact(4).filter(|c| c[3] != 0).count() as f32 / (px.len() / 4).max(1) as f32) };
-            self.queue.submit([std::mem::replace(&mut enc, self.device.create_command_encoder(&Default::default())).finish()]);
-            let post = post_view.as_ref().map(|v| rd(self, v.texture()));
-            let tone = tone_view.as_ref().map(|v| rd(self, v.texture()));
-            let ui = rd(self, self.ui.view(main_key).texture());
-            let (fl, ce) = match &self.hud2d {
-                Some(h) => (Some(rd(self, h.floor(self.ui.view(main_key)).texture())), Some(rd(self, h.ceiling(self.ui.view(main_key)).texture()))),
-                None => (None, None),
-            };
-            eprintln!("present-dbg2 frame {} pp {} movie {} crop {crop} flat {flat} vp {vp:?} r1 {:?} r2 {:?} mode {:?} lin {:?} out {:?} | post {post:?} tone {tone:?} ui {ui} floor {fl:?} ceiling {ce:?}",
-                self.frame, pp_any, movie.is_some(), pu.r1, pu.r2, pu.mode, pu.lin, pu.out);
+            // Read back after the present is submitted (`present`).
+            let mut t: Vec<(&'static str, gpu::Texture)> = Vec::new();
+            if let Some(v) = &post_view { t.push(("post", v.texture().clone())); }
+            if let Some(v) = &tone_view { t.push(("tone", v.texture().clone())); }
+            t.push(("ui", self.ui.view(main_key).texture().clone()));
+            if let Some(h) = &self.hud2d {
+                t.push(("floor", h.floor(self.ui.view(main_key)).texture().clone()));
+                t.push(("ceiling", h.ceiling(self.ui.view(main_key)).texture().clone()));
+            }
+            self.dbg_present = Some((format!("present-dbg2 frame {} pp {} movie {} crop {crop} flat {flat} vp {vp:?} r1 {:?} r2 {:?} mode {:?} lin {:?} out {:?}",
+                self.frame, pp_any, movie.is_some(), pu.r1, pu.r2, pu.mode, pu.lin, pu.out), t));
         }
         let out_format = self.present_format();
         // Frame generation: picture-sized targets for the HUD-less picture
