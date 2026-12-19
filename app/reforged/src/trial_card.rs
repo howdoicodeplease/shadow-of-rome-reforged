@@ -263,7 +263,7 @@ pub fn paint(f: &Fonts, w: u32, h: u32, v: &CardScreen) -> Canvas {
     let mut c = Canvas::new(w, h);
     let (wf, hf) = (w as f32, h as f32);
     c.rect_with(0.0, 0.0, wf, hf, |x, _| {
-        let t = ((x - wf * 0.5) / (wf * 0.5)).abs().min(1.0);
+        let t = ((x - 0.5) / 0.5).abs().min(1.0);
         [0.035, 0.025, 0.015, 0.82 - 0.1 * t * t]
     });
     let n = v.rows.len().max(1);

@@ -108,6 +108,10 @@ pub struct TitleScreen {
     painted_back: Option<(u32, u32)>,
     painted_low: Option<(u32, u32, String)>,
     painted_press: Option<(u32, u32, String)>,
+    /// The game's Press Start is up (PC or original title).
+    pub press_up: bool,
+    last_any: u64,
+    any_tick: u64,
 }
 
 impl TitleScreen {
@@ -130,6 +134,9 @@ impl TitleScreen {
             painted_back: None,
             painted_low: None,
             painted_press: None,
+            press_up: false,
+            last_any: 0,
+            any_tick: 0,
         }
     }
 
@@ -146,10 +153,15 @@ impl TitleScreen {
     /// After a game frame: what the title drew. `pc_difficulty`: the PC
     /// difficulty list is up.
     pub fn update(&mut self, tick: u64, pc_difficulty: bool) {
-        let (view, frames, fade, on) = {
+        let (view, frames, fade, on, any) = {
             let s = game::lock(&self.handle);
-            (s.view.clone(), s.frames, s.fade, s.enabled)
+            (s.view.clone(), s.frames, s.fade, s.enabled, (s.any_kind, s.any_frames))
         };
+        if any.1 != self.last_any {
+            self.last_any = any.1;
+            self.any_tick = tick;
+        }
+        self.press_up = any.0 == 1 && tick.saturating_sub(self.any_tick) <= 2;
         if frames != self.last_frames {
             self.last_frames = frames;
             self.seen_tick = tick;

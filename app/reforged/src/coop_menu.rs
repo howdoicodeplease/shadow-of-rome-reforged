@@ -1280,10 +1280,11 @@ fn paint_screen(f: &Fonts, w: u32, h: u32, items: &[Item], cursor: usize, p2: bo
     let head = if solo { "More Modes" } else { "Co-op" };
     let mut c = Canvas::new(w, h);
     let (wf, hf) = (w as f32, h as f32);
-    // Darken the title behind, most in the middle column.
+    // A screen of its own: the title's list is hidden under it (game.rs)
+    // and only a hint of the backdrop shows at the sides.
     c.rect_with(0.0, 0.0, wf, hf, |x, _| {
-        let t = ((x - wf * 0.5) / (wf * 0.5)).abs().min(1.0);
-        [0.035, 0.025, 0.015, 0.93 - 0.08 * t * t]
+        let t = ((x - 0.5) / 0.5).abs().min(1.0);
+        [0.035, 0.025, 0.015, 0.99 - 0.12 * t * t]
     });
     let cx = wf / 2.0;
     shadowed(&mut c, f, Face::Cinzel, hf * 0.075, cx, hf * head_y, head, GOLD);
@@ -1397,8 +1398,8 @@ fn paint_chapters(f: &Fonts, w: u32, h: u32, v: &ChapterView) -> Canvas {
     let mut c = Canvas::new(w, h);
     let (wf, hf) = (w as f32, h as f32);
     c.rect_with(0.0, 0.0, wf, hf, |x, _| {
-        let t = ((x - wf * 0.5) / (wf * 0.5)).abs().min(1.0);
-        [0.035, 0.025, 0.015, 0.94 - 0.06 * t * t]
+        let t = ((x - 0.5) / 0.5).abs().min(1.0);
+        [0.035, 0.025, 0.015, 0.99 - 0.12 * t * t]
     });
     let cx = wf / 2.0;
     shadowed(&mut c, f, Face::Cinzel, hf * 0.065, cx, hf * 0.14, "Chapter Select", GOLD);
@@ -1444,8 +1445,8 @@ fn paint_assign(f: &Fonts, w: u32, h: u32, a: &AssignView) -> Canvas {
     let mut c = Canvas::new(w, h);
     let (wf, hf) = (w as f32, h as f32);
     c.rect_with(0.0, 0.0, wf, hf, |x, _| {
-        let t = ((x - wf * 0.5) / (wf * 0.5)).abs().min(1.0);
-        [0.035, 0.025, 0.015, 0.94 - 0.06 * t * t]
+        let t = ((x - 0.5) / 0.5).abs().min(1.0);
+        [0.035, 0.025, 0.015, 0.99 - 0.12 * t * t]
     });
     let cx = wf / 2.0;
     shadowed(&mut c, f, Face::Cinzel, hf * 0.06, cx, hf * 0.2, a.item.name(), GOLD);

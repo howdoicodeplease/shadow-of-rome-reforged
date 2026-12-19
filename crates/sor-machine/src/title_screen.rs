@@ -71,6 +71,10 @@ pub struct TitleScreenState {
     pub fade: f32,
     /// The fade task's words (attr, rgba, timer/max), for tests.
     pub fade_raw: [u32; 3],
+    /// Every title frame, on or off: its `title_trans` type and a frame
+    /// count (Esc does nothing on Press Start, with either title).
+    pub any_kind: u8,
+    pub any_frames: u64,
 }
 
 pub type TitleScreenHandle = Arc<Mutex<TitleScreenState>>;
@@ -143,6 +147,8 @@ impl CallHook for TitleScreen {
                 let spr0 = g.read_u32(this + T_SPR0);
                 let spr1 = g.read_u32(this + T_SPR1);
                 let mut s = lock(&self.st);
+                s.any_kind = kind;
+                s.any_frames = s.any_frames.wrapping_add(1);
                 if !s.enabled {
                     return;
                 }

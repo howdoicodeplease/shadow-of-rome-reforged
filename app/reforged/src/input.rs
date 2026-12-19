@@ -758,6 +758,17 @@ impl Controls {
         s
     }
 
+    /// Esc is held and nothing else held gives Start: the Start this
+    /// tick (if any) is Esc's alone, so the caller may turn it into Back
+    /// in a menu (Esc means Back in menus, Pause / Resume in play).
+    pub fn esc_only_start(&self) -> bool {
+        let esc = Input::Key(KeyCode::Escape);
+        self.held.contains_key(&esc)
+            && !self.held.keys().any(|i| {
+                *i != esc && self.binds.get(i).is_some_and(|a| a.contains(&Action::Button(btn::START)))
+            })
+    }
+
     pub fn is_bound(&self, i: Input) -> bool {
         self.binds.contains_key(&i)
     }
@@ -1300,6 +1311,24 @@ mod tests {
         let mut e = d;
         e.reset_keys();
         assert_eq!(e.bindings(9), &[Input::Mouse(MouseButton::Left), Input::Key(KeyCode::KeyZ)]);
+    }
+
+    #[test]
+    fn esc_alone_is_known() {
+        let mut c = Controls::parse(&default_file(), &PathBuf::from("x"));
+        assert!(!c.esc_only_start());
+        c.press(Input::Key(KeyCode::Escape));
+        assert!(c.esc_only_start());
+        assert!(c.pad().buttons & btn::START != 0);
+        // Another key bound to Start held too: that Start is not Esc's.
+        let other = c.lists[ACTIONS.iter().position(|a| a.1 == Action::Button(btn::START)).unwrap()].first().copied();
+        if let Some(o) = other.filter(|o| *o != Input::Key(KeyCode::Escape)) {
+            c.press(o);
+            assert!(!c.esc_only_start());
+            c.release(o);
+        }
+        c.release(Input::Key(KeyCode::Escape));
+        assert!(!c.esc_only_start());
     }
 
     #[test]

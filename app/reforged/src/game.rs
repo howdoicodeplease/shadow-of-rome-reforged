@@ -284,6 +284,8 @@ struct Game {
     title: Option<crate::title_screen::TitleScreen>,
     /// What the title showed at the last paint: (shown, Press Start).
     title_shown: (bool, bool),
+    /// Esc went Back in a menu: swallowed until let go.
+    esc_back: bool,
     /// Load Game's save list (see `save_browser`).
     browser: crate::save_browser::SaveBrowser,
     browser_shown: bool,
@@ -613,6 +615,7 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         coop_menu_shown: false,
         title,
         title_shown: (false, false),
+        esc_back: false,
         browser,
         browser_shown: false,
         start_card: crate::starting::StartCard::new(),
@@ -1687,6 +1690,29 @@ impl Game {
             if menu && self.controls.circle_back && pad.buttons & btn::CIRCLE != 0 {
                 pad.buttons = (pad.buttons & !btn::CIRCLE) | btn::TRIANGLE;
             }
+            // Esc means Back in menus and Pause / Resume in play, never
+            // "go": in a menu (the title, its More Modes screens, Options,
+            // a Yes / No choice...) its Start becomes the game's Back
+            // (Triangle); on Press Start it does nothing. The pause menu
+            // keeps Start (Esc resumes), and so do cutscenes (Esc skips).
+            // One press is one thing: once Esc went Back (or did nothing),
+            // it stays swallowed until let go, so the screen it lands on
+            // never sees it as Start.
+            if !self.controls.esc_only_start() {
+                self.esc_back = false;
+            } else if pad.buttons & btn::START != 0 {
+                let press = self.title.as_ref().is_some_and(|t| t.press_up);
+                let more = self.coop_menu.as_ref().is_some_and(|c| c.open);
+                if self.esc_back {
+                    pad.buttons &= !btn::START;
+                } else if press && !more {
+                    pad.buttons &= !btn::START;
+                    self.esc_back = true;
+                } else if (menu && !self.menus.pause_active(tick)) || more {
+                    pad.buttons = (pad.buttons & !btn::START) | btn::TRIANGLE;
+                    self.esc_back = true;
+                }
+            }
             // On the game's Options screen L1 / R1 step to the PC pages
             // (the tabs drawn over it), so they do not reach the game.
             // The game's Options screen: the PC settings open on their Game
@@ -1817,7 +1843,10 @@ impl Game {
             }
             // Load Game's save list: while it is up the title waits and
             // gets no buttons.
-            self.menus.browser_overlay = self.browser.active || self.start_card.active();
+            // The title's More Modes screens too: the pointer is theirs,
+            // never the title list's underneath.
+            let more_open = self.coop_menu.as_ref().is_some_and(|c| c.open);
+            self.menus.browser_overlay = self.browser.active || self.start_card.active() || more_open;
             if self.browser.active && self.controls.captured {
                 // The list is used with a free pointer.
                 release_capture = true;
@@ -3417,6 +3446,9 @@ impl Game {
         let coop_menu_shown = self.coop_menu_shown
             && !(self.title_shown.0 && self.coop_menu.as_ref().is_some_and(|c| c.word_shown()));
         let title_shown = self.title_shown;
+        // A More Modes screen open over the title: the title's own list is
+        // not drawn under it (one screen at a time).
+        let title_list = !self.coop_menu.as_ref().is_some_and(|c| c.open);
         let title_alpha = self.title.as_ref().map_or(1.0, |t| t.alpha());
         let title_pulse = self.title.as_ref().map_or(1.0, |t| t.pulse);
         let browser_shown = self.browser_shown;
@@ -3462,7 +3494,9 @@ impl Game {
                 // game's fade to black is the title's opacity.
                 let size = (gpu.config.width, gpu.config.height);
                 gpu.title_back_ui.draw_alpha(&gpu.rt.queue, &mut enc, &view, size, 0.0, title_alpha);
-                gpu.title_low_ui.draw_alpha(&gpu.rt.queue, &mut enc, &view, size, 0.0, title_alpha);
+                if title_list {
+                    gpu.title_low_ui.draw_alpha(&gpu.rt.queue, &mut enc, &view, size, 0.0, title_alpha);
+                }
                 if title_shown.1 {
                     gpu.title_press_ui.draw_alpha(&gpu.rt.queue, &mut enc, &view, size, 0.0, title_alpha * title_pulse);
                 }
