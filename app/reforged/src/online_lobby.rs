@@ -287,6 +287,59 @@ impl LobbyUi {
 
 const NUMERALS: [&str; 4] = ["I", "II", "III", "IV"];
 
+/// One laurel leaf: a pointed oval `len` long (half), `wid` wide (half),
+/// turned `ang` radians.
+fn leaf(c: &mut Canvas, cx: f32, cy: f32, len: f32, wid: f32, ang: f32, col: Rgba) {
+    let (s, co) = ang.sin_cos();
+    c.sdf(cx - len, cy - len, cx + len, cy + len, col, |px, py| {
+        let (dx, dy) = (px - cx, py - cy);
+        let u = (dx * co + dy * s) / len;
+        let v = (-dx * s + dy * co) / wid;
+        // Pointed ends: narrower towards the tips.
+        let v = v / (1.0 - 0.35 * u * u).max(0.2);
+        (u.hypot(v) - 1.0) * wid
+    });
+}
+
+/// The host's gold laurel wreath around a seat's numeral: two branches
+/// rising from a tie at the bottom, leaves in pairs, open at the top.
+fn laurel(c: &mut Canvas, cx: f32, cy: f32, r: f32, col: Rgba) {
+    let n = 7;
+    let t = (r * 0.035).max(1.0);
+    for side in [-1.0f32, 1.0] {
+        let at = |a: f32| (cx + side * r * a.cos(), cy + r * a.sin());
+        let a0 = 80f32.to_radians();
+        let a1 = (-55f32).to_radians();
+        let mut prev = at(a0);
+        for k in 0..n {
+            let a = a0 + (a1 - a0) * k as f32 / (n - 1) as f32;
+            let p = at(a);
+            c.line(prev, p, t, col);
+            prev = p;
+            // Going up the branch.
+            let (tx, ty) = (side * r * a.sin(), -r * a.cos());
+            let dir = ty.atan2(tx);
+            let size = r * (0.28 - 0.012 * k as f32);
+            for (off, tilt) in [(1.0f32, 0.55f32), (-1.0, -0.55)] {
+                let ang = dir + side * tilt;
+                let (s, co) = ang.sin_cos();
+                // The leaf's base sits on the branch.
+                let lx = p.0 + co * size * 0.9 + off * 0.0;
+                let ly = p.1 + s * size * 0.9;
+                leaf(c, lx, ly, size, size * 0.38, ang, col);
+            }
+        }
+        // A berry at the tip.
+        let tip = at(a1 - 0.12);
+        c.ellipse(tip.0, tip.1, r * 0.06, r * 0.06, col);
+    }
+    // The tie at the bottom.
+    let b = (cx, cy + r * 0.98);
+    c.diamond(b.0, b.1, r * 0.1, col);
+    c.line((b.0 - r * 0.2, b.1 + r * 0.16), b, t * 1.4, col);
+    c.line((b.0 + r * 0.2, b.1 + r * 0.16), b, t * 1.4, col);
+}
+
 fn edge(c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, t: f32, col: Rgba) {
     c.line((x, y), (x + w, y), t, col);
     c.line((x, y + h), (x + w, y + h), t, col);
@@ -349,8 +402,12 @@ fn paint(f: &Fonts, w: u32, h: u32, v: &View, form: Option<&Form>, cursor: Row, 
         // Inner frame, as on a stone tablet.
         let i = cw * 0.04;
         edge(&mut c, x + i, top + i, cw - 2.0 * i, ch - 2.0 * i, t * 0.5, if seat.is_some() { gold_a(0.3) } else { [OFF[0], OFF[1], OFF[2], 0.2] });
+        if k == 0 && seat.is_some() {
+            // The host wears the laurels.
+            laurel(&mut c, mid, top + ch * 0.25 - hf * 0.022, hf * 0.04, gold_a(0.95));
+        }
         shadowed(&mut c, f, Face::Cinzel, hf * 0.06, mid, top + ch * 0.25, NUMERALS[k], if seat.is_some() { GOLD } else { OFF });
-        shadowed(&mut c, f, Face::Belleza, hf * 0.022, mid, top + ch * 0.35, &format!("Player {} of 4", k + 1), if seat.is_some() { DIM } else { OFF });
+        shadowed(&mut c, f, Face::Belleza, hf * 0.022, mid, top + ch * 0.385, &format!("Player {} of 4", k + 1), if seat.is_some() { DIM } else { OFF });
         match seat {
             Some((name, col)) => {
                 let size = fit(f, Face::Cinzel, hf * 0.036, name, cw * 0.86);
@@ -378,8 +435,8 @@ fn paint(f: &Fonts, w: u32, h: u32, v: &View, form: Option<&Form>, cursor: Row, 
             }
         }
     }
-    // The rows.
-    let rows = rows(v, false);
+    // The rows (once begun: the mode picked, shown, and Leave).
+    let rows = if v.starting { vec![Row::Mode, Row::Leave] } else { rows(v, false) };
     let row_top = hf * 0.6;
     let step = hf * 0.056;
     let me = v.seats.get(v.me).and_then(|s| s.as_ref());
@@ -392,6 +449,7 @@ fn paint(f: &Fonts, w: u32, h: u32, v: &View, form: Option<&Form>, cursor: Row, 
                 _ => me.map(|s| s.0.clone()).unwrap_or_default(),
             }),
             Row::Colour => me.map(|s| format!("<  {}  >", COLOURS[s.1 as usize % COLOURS.len()].0)),
+            Row::Mode if v.starting || !v.host => Some(MODES[v.mode as usize % 4].0.to_string()),
             Row::Mode => Some(format!("<  {}  >", MODES[v.mode as usize % 4].0)),
             _ => None,
         };

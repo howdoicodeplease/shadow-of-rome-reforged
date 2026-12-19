@@ -250,6 +250,8 @@ struct Game {
     lobby_shown: bool,
     /// Host: when Begin was pressed (the new game gets going).
     online_started: Option<Instant>,
+    /// Host: ticks the hand-over waited for a frame it can save at.
+    online_tries: u64,
     /// A Shift key is held (typing capitals).
     shift: bool,
     /// Blood pools kept (`Display::blood_pools`), set every frame.
@@ -573,6 +575,7 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         lobby_ui: Default::default(),
         lobby_shown: false,
         online_started: None,
+        online_tries: 0,
         shift: false,
         blood,
         fades,
@@ -1073,6 +1076,17 @@ impl Game {
         }
     }
 
+    /// The frame cap now: the player's, but at most 60 while the lobby is
+    /// up (a still menu; another game on the same GPU needs it more).
+    fn frame_cap(&self) -> u32 {
+        let c = self.display.fps_cap;
+        if lobby_up_of(self.online.as_ref(), &self.lobby_ui) && (c == 0 || c > 60) {
+            60
+        } else {
+            c
+        }
+    }
+
     /// The lobby screen (or the join form) is up.
     fn lobby_up(&self) -> bool {
         lobby_up_of(self.online.as_ref(), &self.lobby_ui)
@@ -1227,7 +1241,11 @@ impl Game {
     /// Host: hands the game to everyone (tried each tick until a snapshot
     /// can be taken).
     fn online_send(&mut self) {
-        if self.boot.rewind_ready().is_err() {
+        if let Err(e) = self.boot.rewind_ready() {
+            self.online_tries += 1;
+            if self.online_tries % 60 == 1 {
+                println!("reforged: online: waiting for a frame the game can be saved at ({e})");
+            }
             return;
         }
         let Some(cfg) = self.online.as_ref().map(|o| o.session_config()) else { return };
@@ -1244,8 +1262,15 @@ impl Game {
         self.online_screens(true);
         let game = match self.boot.net_snapshot() {
             Ok(g) => g,
-            Err(_) => return,
+            Err(e) => {
+                self.online_tries += 1;
+                if self.online_tries % 60 == 1 {
+                    println!("reforged: online: the game cannot be saved yet ({e})");
+                }
+                return;
+            }
         };
+        self.online_tries = 0;
         let Some(fe) = self.fe.save_state() else { return };
         self.boot.net_align();
         let start = crate::online::pack_start(&game, &fe, &self.net_settings());
@@ -2951,7 +2976,8 @@ impl Game {
     fn redraw(&mut self) {
         self.boot_view.frame_start();
         let now = Instant::now();
-        self.pacer.drawn(self.display.fps_cap, now);
+        let cap = self.frame_cap();
+        self.pacer.drawn(cap, now);
         // Extras: photo mode or paused in the background hold the game.
         let hold = self.modern_frame(now);
         // Online the game never waits for one PC's menus (the other player
@@ -3699,7 +3725,7 @@ impl ApplicationHandler for Game {
         let Some(gpu) = &self.gpu else { return };
         // The frame cap: sleep (still taking input) until close to the
         // next frame's time; the pacer spins the last stretch.
-        match self.pacer.ready(self.display.fps_cap) {
+        match self.pacer.ready(self.frame_cap()) {
             Err(at) => el.set_control_flow(ControlFlow::WaitUntil(at)),
             Ok(()) => {
                 el.set_control_flow(ControlFlow::Poll);
