@@ -161,7 +161,7 @@ pub(crate) struct NativeScene {
     /// Native items waiting to be drawn through `rhi` in one hand-over:
     /// consecutive model/level items on the same target with no wgpu work
     /// between them (see `rhi_flush`).
-    waiting: Option<Pending>,
+    pub(crate) waiting: Option<Pending>,
     /// Meshes received before the backend existed.
     pending: Vec<(MeshKey, ModelMesh)>,
     pending_stage: Vec<(MeshKey, StageMesh)>,
@@ -880,7 +880,7 @@ impl Renderer {
 
 /// What [`Renderer::scene_prep`] found for an item.
 /// Waiting native items (`NativeScene::waiting`).
-struct Pending {
+pub(crate) struct Pending {
     key: u32,
     zkey: u32,
     /// GS FRAME/scissor/ZBUF of the items: a next item with the same ones
@@ -888,7 +888,7 @@ struct Pending {
     sig: Option<(u32, u32, u32, u32, u32, u32)>,
     gs_size: [f32; 2],
     zpsm: u8,
-    items: Vec<Item>,
+    pub(crate) items: Vec<Item>,
     /// The motion-vector target models/levels among `items` write.
     motion: Option<(gpu::Texture, gpu::TextureView)>,
 }

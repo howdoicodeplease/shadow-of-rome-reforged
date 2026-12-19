@@ -1943,6 +1943,11 @@ impl GameRt {
                         if matches!(d.program, ModelProgram::LightMap | ModelProgram::LightMapClipped | ModelProgram::Effect(_)) || d.material.alpha_fail {
                             continue;
                         }
+                        // As the skinning jobs above: spectators only with
+                        // the crowd in ray tracing Full.
+                        if crowd_mode != CROWD_RT_FULL && d.mesh.generation == 0xc20d_c20d {
+                            continue;
+                        }
                         let opaque_blend = matches!(d.material.blend, Blend::Opaque);
                         let Some(geo) = self.models.get(&d.mesh) else { continue };
                         if geo.tris.is_empty() {

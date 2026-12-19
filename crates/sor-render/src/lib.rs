@@ -1767,6 +1767,16 @@ impl Renderer {
                 self.fb_copy = None;
             }
             if self.scene.rhi.is_some() && !self.is_native_scene_item(c) {
+                if std::env::var_os("SOR_FLUSH_LOG").is_some() && self.scene.waiting.as_ref().is_some_and(|q| !q.items.is_empty()) && self.frame % 60 == 30 {
+                    let what = match c {
+                        Command::Native { frame, anchor, ctx } => format!("native {} into {:#x}", self.native.get(frame).and_then(|f| f.entries.get(*anchor as usize)).map(|e| format!("{:?}", std::mem::discriminant(&e.item))).unwrap_or_default(), ctx.frame.fbp()),
+                        Command::Draw(d) => format!("draw fbp {:#x} zbp {:#x} tme {} tex {:#x} kind {:?} n {} hud {} path {}", d.state.frame.fbp(), d.state.zbuf.zbp(), d.state.tme, d.state.tex0.tbp0(), d.kind, d.vertices.len(), hud.get(i).copied().unwrap_or(false), d.path),
+                        Command::MemWrite { rect, .. } => format!("memwrite bp {:#x}", rect.bp),
+                        Command::VSync { .. } => "vsync".into(),
+                        _ => "other".into(),
+                    };
+                    eprintln!("flush frame {} at {i}: {what}", self.frame);
+                }
                 self.rhi_flush(&mut enc);
             }
             if !matches!(c, Command::Draw(_)) || !self.efx.idx.contains(&i) {
