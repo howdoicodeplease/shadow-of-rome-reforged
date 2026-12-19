@@ -103,6 +103,40 @@ fn load_character(g: &mut dyn Guest, id: u16) -> Result<(u32, u32), &'static str
     if FREE_END <= from || FREE_END - from < need + FREE_MARGIN {
         return Err("no room in this level");
     }
+    // Video memory: a player pack's pictures go to VRAM frame 2, which
+    // only has room for player 1's (the next frame, the level's, starts
+    // right after it: a second pack there drew over the floor). They go
+    // at the free end of the level's frame instead, which then starts
+    // after them.
+    let (Some(pf), Some(lf)) = (vram_frame(g, VF_PLAYER), vram_frame(g, VF_LEVEL)) else {
+        return Err("no video memory frames");
+    };
+    let lf_end = g.read_u32(lf + FI_HEAD) + u32::from(g.read_u16(lf + FI_SIZE));
+    let lf_adr = g.read_u32(lf + FI_ADR);
+    if lf_end < lf_adr + vram_need(id) {
+        return Err("no room in video memory");
+    }
+    // Palettes the same way: player 1's palette area is full too (the
+    // next one lost its first palettes), the level's has room.
+    let lf_cf = g.read_u32(lf + FI_CF_NO);
+    let cm = VRAM + CLUT_MAN + 8 * lf_cf;
+    if lf_cf >= 5 || u32::from(g.read_u16(cm + 2)) + CLUT_NEED > g.read_u32(cm + 4) {
+        return Err("no room for palettes");
+    }
+    let pf_cf = g.read_u32(pf + FI_CF_NO);
+    let hud_tex = g.read_u32(PL_HUD_TEX);
+    let saved: [u32; 4] = [g.read_u32(pf + FI_HEAD), g.read_u32(pf + FI_ADR), g.read_u32(pf + FI_ADR_S), u32::from(g.read_u16(pf + FI_SIZE))];
+    g.write_u32(pf + FI_HEAD, lf_adr);
+    g.write_u32(pf + FI_ADR, lf_adr);
+    g.write_u32(pf + FI_ADR_S, 0);
+    g.write_u16(pf + FI_SIZE, (lf_end - lf_adr) as u16);
+    g.write_u32(pf + FI_CF_NO, lf_cf);
+    // And an empty texture list while it loads: the game finds a texture
+    // by kind in the frame, and a kind player 1's pack already has (their
+    // weapon icon) was "sent again in place" over player 1's picture.
+    let (first, tail) = (g.read_u32(pf + FI_FIRST_HEAD), g.read_u32(pf + FI_TAIL_HEAD));
+    g.write_u32(pf + FI_FIRST_HEAD, 0);
+    g.write_u32(pf + FI_TAIL_HEAD, pf + FI_ANCHOR);
     // resource_set_main takes a player pack only while
     // classRESOURCE::mpFont (+0x31c) is empty: it holds player 1's.
     let keep = g.read_u32(RESOURCE + 0x31c);
@@ -112,11 +146,79 @@ fn load_character(g: &mut dyn Guest, id: u16) -> Result<(u32, u32), &'static str
     if motions {
         g.call(RESOURCE_SET, &[RESOURCE as u64, OCTAVIANUS_MOTIONS as u64, 2, 0], &[]);
     }
+    // Loading a player pack also points the HUD's weapon box picture at
+    // the new pack's first texture: player 1's again.
+    g.write_u32(PL_HUD_TEX, hud_tex);
+    let used_to = g.read_u32(pf + FI_ADR);
+    if std::env::var_os("SOR_COOP_VRAM").is_some() {
+        eprintln!(
+            "coop: character {id:#x} pictures at VRAM blocks {lf_adr:#x}..{used_to:#x} (level frame ends {lf_end:#x}), palettes to {:#x} of {:#x}",
+            g.read_u16(cm + 2),
+            g.read_u32(cm + 4)
+        );
+    }
+    g.write_u32(pf + FI_HEAD, saved[0]);
+    g.write_u32(pf + FI_ADR, saved[1]);
+    g.write_u32(pf + FI_ADR_S, saved[2]);
+    g.write_u16(pf + FI_SIZE, saved[3] as u16);
+    g.write_u32(pf + FI_CF_NO, pf_cf);
+    // The new textures after player 1's.
+    let (new_first, new_tail) = (g.read_u32(pf + FI_FIRST_HEAD), g.read_u32(pf + FI_TAIL_HEAD));
+    g.write_u32(pf + FI_FIRST_HEAD, first);
+    g.write_u32(pf + FI_TAIL_HEAD, tail);
+    if new_first != 0 {
+        g.write_u32(tail + HEAD_NEXT, new_first);
+        g.write_u32(pf + FI_TAIL_HEAD, new_tail);
+    }
+    g.write_u32(lf + FI_ADR, used_to.max(lf_adr));
+    if used_to > lf_end {
+        // (Cannot happen while `vram_need` holds.)
+        eprintln!("coop: character {id:#x} pictures ran past video memory ({used_to:#x} > {lf_end:#x})");
+    }
     if !mdr_has(g, 0, id as u8) {
         g.write_u32(FREE_PTR, from);
         return Err("the game refused the pack");
     }
     Ok((from, g.read_u32(FREE_PTR)))
+}
+
+/// The player pack's first `TEX_INFO`, as the HUD's weapon box draws it
+/// (set by the game when it loads a player pack).
+const PL_HUD_TEX: u32 = 0x0050_1a60;
+/// `classVRAM` (its `FRAME_INFO`s first, 0x70 bytes each).
+const VRAM: u32 = 0x004e_cd50;
+/// FRAME_INFO: Id (u8), Size (u16, blocks), Pix_adr_head, Pix_adr (next
+/// free block), Pix_adr_s.
+const FI_ID: u32 = 0x1;
+const FI_SIZE: u32 = 0x2;
+const FI_HEAD: u32 = 0x4;
+const FI_ADR: u32 = 0x8;
+const FI_ADR_S: u32 = 0xc;
+/// FRAME_INFO texture list: its anchor (an embedded `_TEX_INFO_HEAD`),
+/// whose next (+0x14) is the first head, and the last head; heads link by
+/// `HEAD_NEXT`.
+const FI_ANCHOR: u32 = 0x18;
+const FI_FIRST_HEAD: u32 = 0x2c;
+const FI_TAIL_HEAD: u32 = 0x30;
+const HEAD_NEXT: u32 = 0x14;
+/// FRAME_INFO Cf_no: which `classCLUT_MAN` (palette area) it uses.
+const FI_CF_NO: u32 = 0x14;
+/// classVRAM mClut_frame[5]: base block (u16), next free (u16), end (u32).
+const CLUT_MAN: u32 = 0x460;
+/// Palette blocks a character pack takes at most (Octavianus: 8).
+const CLUT_NEED: u32 = 0x10;
+/// Frame ids: player 1's pack, the level's pictures.
+const VF_PLAYER: u8 = 2;
+const VF_LEVEL: u8 = 3;
+/// VRAM blocks (256 bytes) a character's pack takes, measured: Agrippa's
+/// outfits 0x300-0x340, Octavianus's 0x200-0x280.
+fn vram_need(id: u16) -> u32 {
+    if id >> 4 == 1 { 0x280 } else { 0x340 }
+}
+
+/// The `FRAME_INFO` with this Id.
+fn vram_frame(g: &mut dyn Guest, id: u8) -> Option<u32> {
+    (0..10u32).map(|i| VRAM + 0x70 * i).find(|&f| g.read_u8(f + FI_ID) == id)
 }
 
 fn pl_file(g: &mut dyn Guest, id: u32, ty: u32) -> i32 {
