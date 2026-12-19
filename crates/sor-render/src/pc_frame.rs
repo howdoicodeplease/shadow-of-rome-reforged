@@ -130,6 +130,9 @@ pub(crate) struct PcFrame {
     pub frame_copy: Option<Command>,
     /// The picture stands in the back buffer's place for the display copy.
     pub aa_swapped: bool,
+    /// This tick's display copy has run (`pc_on_copy`). Until then the
+    /// tick draws into the slot the copy will make current (`pc_draw_slot`).
+    pub tick_copied: bool,
     /// This tick's wide pictures' pieces by command index (set before
     /// `pc_begin`), and by position in `items` (`pc_check`).
     pub art_scan: HashMap<usize, Arc<sor_gs::tex::Replacement>>,
@@ -483,6 +486,12 @@ impl Renderer {
         if self.replay.alpha.is_some() {
             return;
         }
+        // A second copy in one tick changes nothing (the slots were
+        // swapped by the first).
+        if self.pc.tick_copied && !pc_precopy_old() {
+            return;
+        }
+        self.pc.tick_copied = true;
         self.pc.shown = self.pc.prev_active.then_some(self.pc.slot);
         self.pc.slot ^= 1;
         if std::env::var_os("SOR_PC_DEBUG").is_some() && (100..110).contains(&self.frame) {
@@ -555,6 +564,7 @@ impl Renderer {
         self.pc.copy = None;
         self.pc.frame_copy = None;
         self.pc.copied = false;
+        self.pc.tick_copied = false;
         match self.pc_check(cmds, hud, rt_points, Some(plan)) {
             Ok((clear, items)) => {
                 self.pc.active = true;
@@ -648,8 +658,23 @@ impl Renderer {
         }
         match (self.replay.alpha, self.pc.replay_slot) {
             (Some(_), Some(s)) => Some(s),
-            (None, _) if self.pc.active => Some(self.pc.slot),
+            (None, _) if self.pc.active => Some(self.pc_draw_slot()),
             _ => None,
+        }
+    }
+
+    /// The slot this tick draws into. Before the tick's display copy has
+    /// run, that is the slot the copy will make current, not `slot`: that
+    /// one holds the last tick's picture, which the copy makes the one
+    /// shown. (In the game, draws into the back buffer before the copy
+    /// went into the picture about to be shown and blacked it out: the
+    /// HUD over black on every game frame. `SOR_PC_PRECOPY_OLD=1`: the old
+    /// way.)
+    pub(crate) fn pc_draw_slot(&self) -> u32 {
+        if self.pc.tick_copied || pc_precopy_old() {
+            self.pc.slot
+        } else {
+            self.pc.slot ^ 1
         }
     }
 
@@ -708,7 +733,7 @@ impl Renderer {
                 self.flush(enc, b);
                 self.rhi_flush(enc);
                 let c = self.pc.clear.unwrap_or_default();
-                let slot = self.pc.slot;
+                let slot = self.pc_draw_slot();
                 self.pc_clear(enc, slot, c);
             }
             _ => {}
@@ -1103,4 +1128,9 @@ impl Renderer {
             self.frame, self.replay.alpha, self.pc.slot, self.pc.shown, self.pc.active, parts.join(" || ")
         );
     }
+}
+
+fn pc_precopy_old() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOR_PC_PRECOPY_OLD").is_ok_and(|v| v == "1"))
 }
