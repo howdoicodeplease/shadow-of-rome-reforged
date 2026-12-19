@@ -279,7 +279,9 @@ impl Dx12Native {
                 Binding { binding: 3, kind: BindKind::Sampler, count: 1 },
             ],
         )?;
-        let model_set = SetLayout::new(&ctx, &[root_u, storage(1), storage(2), root_s(3), root_s(4)])?;
+        // Persistent path: the model parameters are an array (instances).
+        let model_params = if persist { root_s(0) } else { root_u };
+        let model_set = SetLayout::new(&ctx, &[model_params, storage(1), storage(2), root_s(3), root_s(4)])?;
         let stage_set = SetLayout::new(&ctx, &[root_u, storage(1), root_s(2)])?;
         let tex_set = SetLayout::new(
             &ctx,

@@ -53,10 +53,56 @@ pub fn model_material_wgsl() -> String {
 /// parameters (`RhiModelParams::jcount`) in place of `arrayLength`. Same
 /// results otherwise.
 pub fn model_wgsl_rhi(src: &str) -> String {
-    let s = src.replacen("    fx: vec4<f32>,\n};", "    fx: vec4<f32>,\n    // Joint matrices bound (x) and last frame's (y): the persistent path.\n    jcount: vec4<u32>,\n};", 1);
+    let s = src.replacen(
+        "    fx: vec4<f32>,\n};",
+        "    fx: vec4<f32>,\n    // Joint matrices bound (x) and last frame's (y), and where this\n    // instance's start in the joint arrays (z, w): the persistent path.\n    jcount: vec4<u32>,\n};",
+        1,
+    );
     let s = s.replace("arrayLength(&joints)", "P.jcount.x").replace("arrayLength(&prev_joints)", "P.jcount.y");
-    debug_assert!(s.contains("jcount: vec4<u32>") && !s.contains("arrayLength(&joints)") && !s.contains("arrayLength(&prev_joints)"));
-    s
+    // Instanced: the draw's parameters are an array, one per instance
+    // (`instance_index`), carried to the fragment stage in `VOut.inst`.
+    let s = s.replacen("@group(0) @binding(0) var<uniform> P: Params;", "@group(0) @binding(0) var<storage, read> PS: array<Params>;\nvar<private> PI: u32;", 1);
+    let s = replace_ident_dot(&s, "P", "PS[PI]");
+    let s = s
+        .replacen("    @location(4) @interpolate(linear) nq: vec3<f32>,\n};", "    @location(4) @interpolate(linear) nq: vec3<f32>,\n    @location(5) @interpolate(flat) inst: u32,\n};", 1)
+        .replacen("    o.nq = nw * q;\n    return o;", "    o.nq = nw * q;\n    o.inst = PI;\n    return o;", 1)
+        .replacen("fn vs(@builtin(vertex_index) vi: u32) -> VOut {", "fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut {\n    PI = ii;", 1)
+        .replace("return joints[i];", "return joints[PS[PI].jcount.z + i];")
+        .replace("return prev_joints[i];", "return prev_joints[PS[PI].jcount.w + i];");
+    // Every fragment entry reads its instance first.
+    let mut out = String::with_capacity(s.len() + 256);
+    let mut rest = s.as_str();
+    while let Some(k) = rest.find("(i: VOut) -> ") {
+        let Some(b) = rest[k..].find('{') else { break };
+        let end = k + b + 1;
+        out.push_str(&rest[..end]);
+        out.push_str("\n    PI = i.inst;");
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    debug_assert!(out.contains("jcount: vec4<u32>") && out.contains("inst: u32") && out.contains("PI = ii;") && out.contains("o.inst = PI;") && !out.contains("arrayLength(&joints)"));
+    out
+}
+
+/// `src` with every `name.` that starts an identifier (`P.x`, not `MP.x`)
+/// written `with.`.
+fn replace_ident_dot(src: &str, name: &str, with: &str) -> String {
+    let pat = format!("{name}.");
+    let mut out = String::with_capacity(src.len() + src.len() / 8);
+    let b = src.as_bytes();
+    let mut i = 0;
+    while i < src.len() {
+        if src[i..].starts_with(&pat) && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_')) {
+            out.push_str(with);
+            out.push('.');
+            i += pat.len();
+        } else {
+            let c = src[i..].chars().next().expect("in range");
+            out.push(c);
+            i += c.len_utf8();
+        }
+    }
+    out
 }
 
 /// [`ModelParams`] with the joint counts the persistent path's shader reads

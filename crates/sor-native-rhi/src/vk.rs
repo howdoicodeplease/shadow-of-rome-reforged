@@ -53,7 +53,9 @@ const ALIGN: u64 = 256;
 const SETS_PER_POOL: u32 = 4096;
 /// Persistent path: room bound for one draw's joint matrices (dynamic
 /// storage range); a draw with more gets a set of its own.
-const JOINT_RANGE: u64 = 256 * 64;
+const JOINT_RANGE: u64 = 1024 * 64;
+/// Persistent path: most instances in one model draw.
+const MAX_INSTANCES: usize = 64;
 /// Persistent path: first size of a slot's draw buffer.
 const DRAW_BUF: u64 = 8 << 20;
 /// Persistent path: sets left behind (their mesh, texture or draw buffer
@@ -365,7 +367,9 @@ impl VkNative {
                 frag(3, vk::DescriptorType::SAMPLER),
             ],
         )?;
-        let model_set = SetLayout::new(&ctx, &[dyn_uniform, storage(1), storage(2), dyn_storage(3), dyn_storage(4)])?;
+        // Persistent path: the model parameters are an array (instances).
+        let model_params = if persist { Binding { kind: sb, ..uniform() } } else { dyn_uniform };
+        let model_set = SetLayout::new(&ctx, &[model_params, storage(1), storage(2), dyn_storage(3), dyn_storage(4)])?;
         let stage_set = SetLayout::new(&ctx, &[dyn_uniform, storage(1), storage(2)])?;
         let tex_set = SetLayout::new(
             &ctx,
@@ -907,7 +911,9 @@ impl VkNative {
     fn scene_draws(&mut self, ctx: &Arc<Context>, recs: &[Rec], draws: &mut Vec<Draw>, w: &mut Writes) {
         let buf_infos = &mut w.bufs;
         let img_infos = &mut w.imgs;
-        for r in recs {
+        let groups = if self.persist.is_some() { instance_groups(recs) } else { (0..recs.len()).map(|i| vec![i]).collect() };
+        for g in &groups {
+            let r = &recs[g[0]];
             let pipe = match r {
                 Rec::Model { pipe, .. } | Rec::Stage { pipe, .. } => *pipe,
             };
@@ -993,19 +999,31 @@ impl VkNative {
                             bytemuck::cast_slice(j).to_vec()
                         }
                     };
-                    let jb = mats(joints);
-                    let pb = mats(prev_joints.as_deref().unwrap_or(joints));
-                    let rp = crate::RhiModelParams { p: *params, jcount: [(jb.len() / 64) as u32, (pb.len() / 64) as u32, 0, 0] };
-                    let psize = std::mem::size_of_val(&rp) as u64;
-                    let buf = self.draw_reserve(psize + jb.len() as u64 + pb.len() as u64 + 3 * ALIGN);
-                    let op = self.draw_put(bytemuck::bytes_of(&rp));
+                    // Every instance's parameters, joints and last frame's
+                    // joints, each kind back to back (the group shares the
+                    // mesh, texture and pipeline).
+                    let (mut rps, mut jb, mut pb) = (Vec::with_capacity(g.len()), Vec::new(), Vec::new());
+                    for &k in g {
+                        let Rec::Model { params, joints, prev_joints, .. } = &recs[k] else { unreachable!("grouped with a model") };
+                        let j = mats(joints);
+                        let p = mats(prev_joints.as_deref().unwrap_or(joints));
+                        rps.push(crate::RhiModelParams { p: *params, jcount: [(j.len() / 64) as u32, (p.len() / 64) as u32, (jb.len() / 64) as u32, (pb.len() / 64) as u32] });
+                        jb.extend_from_slice(&j);
+                        pb.extend_from_slice(&p);
+                    }
+                    let psize = std::mem::size_of::<crate::RhiModelParams>() as u64;
+                    let all = bytemuck::cast_slice::<_, u8>(&rps);
+                    let buf = self.draw_reserve(all.len() as u64 + jb.len() as u64 + pb.len() as u64 + 3 * ALIGN);
+                    let op = self.draw_put(all);
                     let oj = self.draw_put(&jb);
                     let opj = self.draw_put(&pb);
+                    let psize_all = all.len() as u64;
+                    let _ = params;
                     let info = |b: vk::Buffer, off: u64, size: u64| vk::DescriptorBufferInfo { buffer: b, offset: off, range: size };
                     let (set0, dyn0) = if jb.len() as u64 > JOINT_RANGE || pb.len() as u64 > JOINT_RANGE {
                         // Too many joints for the kept range: a set of its own.
                         let s = self.alloc_set(Kind3::Model);
-                        buf_infos.push((s, 0, vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC, info(buf, u64::from(op), psize)));
+                        buf_infos.push((s, 0, vk::DescriptorType::STORAGE_BUFFER_DYNAMIC, info(buf, u64::from(op), psize_all)));
                         buf_infos.push((s, 1, vk::DescriptorType::STORAGE_BUFFER, info(verts, 0, vsize)));
                         buf_infos.push((s, 2, vk::DescriptorType::STORAGE_BUFFER, info(tris, 0, tsize)));
                         buf_infos.push((s, 3, vk::DescriptorType::STORAGE_BUFFER_DYNAMIC, info(buf, u64::from(oj), jb.len() as u64)));
@@ -1020,7 +1038,7 @@ impl VkNative {
                             }
                             None => {
                                 let s = self.keep_set(Kind3::Model);
-                                buf_infos.push((s, 0, vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC, info(buf, 0, psize)));
+                                buf_infos.push((s, 0, vk::DescriptorType::STORAGE_BUFFER_DYNAMIC, info(buf, 0, psize * MAX_INSTANCES as u64)));
                                 buf_infos.push((s, 1, vk::DescriptorType::STORAGE_BUFFER, info(verts, 0, vsize)));
                                 buf_infos.push((s, 2, vk::DescriptorType::STORAGE_BUFFER, info(tris, 0, tsize)));
                                 buf_infos.push((s, 3, vk::DescriptorType::STORAGE_BUFFER_DYNAMIC, info(buf, 0, JOINT_RANGE)));
@@ -1031,7 +1049,7 @@ impl VkNative {
                         };
                         (s, [op, oj, opj])
                     };
-                    draws.push(Draw { pipe: DrawPipe::Scene(pipe), sets: [set0, set1], mat, first: 0, count: *vertices, vb: None, fix: if matches!(pipe.blend, Blend::AlphaFix(_)) { params.misc[3] } else { 1.0 }, shadow: None, indirect: None, dyn0: (dyn0, 3), dyn_mat });
+                    draws.push(Draw { pipe: DrawPipe::Scene(pipe), sets: [set0, set1], mat, first: 0, count: *vertices, vb: None, fix: if matches!(pipe.blend, Blend::AlphaFix(_)) { params.misc[3] } else { 1.0 }, shadow: None, indirect: None, dyn0: (dyn0, 3), dyn_mat, instances: g.len() as u32 });
                 }
                 Rec::Model { params, mesh, joints, prev_joints, vertices, continuous, .. } => {
                     let Some(m) = self.meshes.get(mesh) else { continue };
@@ -1059,7 +1077,7 @@ impl VkNative {
                     buf_infos.push((set0, 3, vk::DescriptorType::STORAGE_BUFFER, info(j, jb.len() as u64)));
                     buf_infos.push((set0, 4, vk::DescriptorType::STORAGE_BUFFER, info(pj, pb.len() as u64)));
                     let fix = if matches!(pipe.blend, Blend::AlphaFix(_)) { params.misc[3] } else { 1.0 };
-                    draws.push(Draw { pipe: DrawPipe::Scene(pipe), sets: [set0, set1], mat, first: 0, count: *vertices, vb: None, fix, shadow: None, indirect: None, dyn0: ([0; 3], 0), dyn_mat });
+                    draws.push(Draw { pipe: DrawPipe::Scene(pipe), sets: [set0, set1], mat, first: 0, count: *vertices, vb: None, fix, shadow: None, indirect: None, dyn0: ([0; 3], 0), dyn_mat, instances: 1 });
                 }
                 Rec::Stage { params, mesh, first, count, per, .. } => {
                     let Some(m) = self.stage_meshes.get(mesh) else { continue };
@@ -1114,7 +1132,7 @@ impl VkNative {
                             indirect = Some((first_cmd, clusters));
                         }
                     }
-                    draws.push(Draw { pipe: DrawPipe::Scene(pipe), sets: [set0, set1], mat, first: first * per, count: count * per, vb: None, fix: 1.0, shadow: None, indirect, dyn0, dyn_mat });
+                    draws.push(Draw { pipe: DrawPipe::Scene(pipe), sets: [set0, set1], mat, first: first * per, count: count * per, vb: None, fix: 1.0, shadow: None, indirect, dyn0, dyn_mat, instances: 1 });
                 }
             }
         }
@@ -1339,7 +1357,7 @@ impl VkNative {
                     d.cmd_set_blend_constants(cb, &[dr.fix; 4]);
                     match (dr.indirect, cull_buf) {
                         (Some((first, n)), Some(buf)) if cull_pipe.is_some() => d.cmd_draw_indirect(cb, buf, u64::from(first) * 16, n, 16),
-                        _ => d.cmd_draw(cb, dr.count, 1, dr.first, 0),
+                        _ => d.cmd_draw(cb, dr.count, dr.instances, dr.first, 0),
                     }
                 }
                 d.cmd_end_rendering(cb);
@@ -1414,6 +1432,9 @@ struct Draw {
     /// 2's.
     dyn0: ([u32; 3], u8),
     dyn_mat: Option<u32>,
+    /// Instances (persistent path: a run of the same model mesh, each with
+    /// its own parameters and joints).
+    instances: u32,
 }
 
 /// Descriptor writes collected while making draws.
@@ -1535,4 +1556,72 @@ impl Drop for VkNative {
             unsafe { self.ctx.device.destroy_sampler(s, None) };
         }
     }
+}
+
+/// Persistent path: the order to draw `recs` in, as groups drawn as one
+/// instanced draw. Runs of opaque, depth-writing model records (whose order
+/// only matters where two surfaces sit at exactly the same depth) are
+/// sorted by what they bind, and neighbours with the same pipeline, mesh,
+/// texture and no material constants merge (up to [`MAX_INSTANCES`], and
+/// joints within [`JOINT_RANGE`]). Everything else keeps its place, alone.
+/// `SOR_RHI_INSTANCE=0`: no merging or sorting.
+fn instance_groups(recs: &[Rec]) -> Vec<Vec<usize>> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| !matches!(std::env::var("SOR_RHI_INSTANCE").as_deref(), Ok("0") | Ok("off")));
+    if !on {
+        return (0..recs.len()).map(|i| vec![i]).collect();
+    }
+    type Key = (PipeKey, MeshKey, bool, Tex, usize);
+    let key = |r: &Rec| -> Option<Key> {
+        match r {
+            Rec::Model { pipe, mesh, continuous, tex, sampler, material: None, .. }
+                if pipe.blend == Blend::Opaque && matches!(pipe.depth, Some((_, true))) && !pipe.material =>
+            {
+                Some((*pipe, *mesh, *continuous, *tex, *sampler))
+            }
+            _ => None,
+        }
+    };
+    let joints = |r: &Rec| -> u64 {
+        match r {
+            Rec::Model { joints, prev_joints, .. } => (joints.len().max(1).max(prev_joints.as_ref().map_or(0, |p| p.len())) * 64) as u64,
+            _ => 0,
+        }
+    };
+    let mut out = Vec::with_capacity(recs.len());
+    let mut i = 0;
+    while i < recs.len() {
+        if key(&recs[i]).is_none() {
+            out.push(vec![i]);
+            i += 1;
+            continue;
+        }
+        // A run of sortable records.
+        let start = i;
+        while i < recs.len() && key(&recs[i]).is_some() {
+            i += 1;
+        }
+        let mut idx: Vec<usize> = (start..i).collect();
+        let k = |j: usize| {
+            let (p, m, c, t, s) = key(&recs[j]).expect("sortable");
+            (format!("{p:?}"), m.addr, m.generation, c, format!("{t:?}"), s)
+        };
+        let keys: std::collections::HashMap<usize, _> = idx.iter().map(|&j| (j, k(j))).collect();
+        idx.sort_by(|a, b| keys[a].cmp(&keys[b]));
+        let mut g: Vec<usize> = Vec::new();
+        let mut used = 0u64;
+        for j in idx {
+            let fits = g.first().is_some_and(|&f| key(&recs[f]) == key(&recs[j])) && g.len() < MAX_INSTANCES && used + joints(&recs[j]) <= JOINT_RANGE;
+            if !fits && !g.is_empty() {
+                out.push(std::mem::take(&mut g));
+                used = 0;
+            }
+            used += joints(&recs[j]);
+            g.push(j);
+        }
+        if !g.is_empty() {
+            out.push(g);
+        }
+    }
+    out
 }

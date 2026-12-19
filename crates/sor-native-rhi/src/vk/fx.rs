@@ -163,6 +163,7 @@ impl VkNative {
                 indirect: None,
                 dyn0: ([0; 3], 0),
                 dyn_mat: None,
+            instances: 1,
             });
         }
     }
