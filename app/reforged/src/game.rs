@@ -296,6 +296,11 @@ struct Game {
     /// its opacity this frame (0 = not drawn).
     loading_card: crate::loading_facts::LoadingCard,
     loading_alpha: f32,
+    /// Tick the game was first seen playing an area uncovered (the card
+    /// never stays up over that, see `LOADING_PLAY_TICKS`).
+    loading_play_since: Option<u64>,
+    /// Tick the current loading signal began (`LOADING_SIGNAL_TICKS`).
+    loading_between_since: Option<u64>,
     /// Octavianus missions skip (`sor_machine::octavian`) and its recap
     /// card; the game waits while the card is up.
     octavian: Option<sor_machine::octavian::Handle>,
@@ -622,6 +627,8 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         start_shown: false,
         loading_card: crate::loading_facts::LoadingCard::new(&crate::display::game_folder()),
         loading_alpha: 0.0,
+        loading_play_since: None,
+        loading_between_since: None,
         octavian,
         recap: crate::octavian_recap::Recap::new(),
         recap_pad_held: true,
@@ -2973,9 +2980,34 @@ impl Game {
         // picture, or the game sitting between areas behind a full fade
         // (the original black "Now Loading").
         let between = self.boot.machine().is_some_and(|m| sor_machine::transition::covered(m));
+        // Never over gameplay: the game playing an area with nothing
+        // covering it (no fade in or out running) for a moment means the
+        // load is over, whatever else says otherwise.
+        let playing = self.boot.machine().is_some_and(|m| {
+            let t = sor_machine::transition::travel(m);
+            t.in_area && !t.covered && !t.darkening && !t.fading && !t.movie
+        });
+        if !playing {
+            self.loading_play_since = None;
+        } else if self.loading_play_since.is_none() {
+            self.loading_play_since = Some(self.ticks);
+        }
+        let in_play = self.loading_play_since.is_some_and(|t| self.ticks.saturating_sub(t) >= LOADING_PLAY_TICKS);
+        // An area change takes a couple of seconds of game time (~135
+        // ticks measured, fewer seen with fast transitions). A loading
+        // signal that stays on for much longer while the game runs on is
+        // not a load (a fade left covering the screen, a stuck travel
+        // state): no card then.
+        let signal = self.travel.active || between;
+        if !signal {
+            self.loading_between_since = None;
+        } else if self.loading_between_since.is_none() {
+            self.loading_between_since = Some(self.ticks);
+        }
+        let too_long = self.loading_between_since.is_some_and(|t| self.ticks.saturating_sub(t) >= LOADING_SIGNAL_TICKS);
         let loading = if let Some(what) = self.start_card.what() {
             Some(what)
-        } else if self.travel.active || between {
+        } else if signal && !in_play && !too_long {
             Some("Loading")
         } else {
             None
@@ -4268,6 +4300,13 @@ struct Travel {
     /// Ticks run since it began.
     ticks: u32,
 }
+
+/// Ticks of the game playing an area uncovered after which the loading
+/// card goes, even if a loading signal is stuck on.
+const LOADING_PLAY_TICKS: u64 = 20;
+/// Game ticks a loading signal (seamless travel, a between-areas fade)
+/// may last and still count as loading.
+const LOADING_SIGNAL_TICKS: u64 = 480;
 
 /// Longest a covered screen keeps the last picture with instant fades.
 const COVER_HOLD_MAX: u32 = 240;

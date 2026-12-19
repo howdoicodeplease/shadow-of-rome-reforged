@@ -34,6 +34,11 @@ const SHOW_AFTER: Duration = Duration::from_millis(700);
 /// Fade in / out times.
 const FADE_IN: f32 = 0.25;
 const FADE_OUT: f32 = 0.35;
+/// Hard limits: the card never stays longer than this in one go (a
+/// stuck loading signal must not hide the game). Starting a game can
+/// take longer (the first area's textures), its card ends by itself.
+const MAX_SHOWN: Duration = Duration::from_secs(20);
+const MAX_SHOWN_START: Duration = Duration::from_secs(70);
 /// A long load moves on to the next fact after this long.
 const NEXT_FACT: Duration = Duration::from_secs(12);
 
@@ -153,6 +158,8 @@ pub struct LoadingCard {
     /// The big card was uploaded for this (fact, w, h).
     uploaded: Option<(usize, u32, u32)>,
     small_painted: Option<(u32, u32, &'static str, u32)>,
+    /// Up too long (`MAX_SHOWN`): hidden until the loading signal drops.
+    expired: bool,
     fonts: Fonts,
 }
 
@@ -180,6 +187,7 @@ impl LoadingCard {
             dots: 0,
             uploaded: None,
             small_painted: None,
+            expired: false,
             fonts: Fonts::new(),
         }
     }
@@ -192,7 +200,21 @@ impl LoadingCard {
         let dt = now.duration_since(self.last).as_secs_f32().min(0.1);
         self.last = now;
         self.poll();
-        let loading = loading.filter(|_| enabled);
+        let mut loading = loading.filter(|_| enabled);
+        if loading.is_none() {
+            self.expired = false;
+        } else if let Some(since) = self.since {
+            let max = if instant { MAX_SHOWN_START } else { MAX_SHOWN };
+            if now.duration_since(since) >= max {
+                if !self.expired {
+                    println!("reforged: loading card: still loading after {} s, hiding it", max.as_secs());
+                }
+                self.expired = true;
+            }
+        }
+        if self.expired {
+            loading = None;
+        }
         match loading {
             Some(l) => {
                 self.label = l;
@@ -216,7 +238,9 @@ impl LoadingCard {
                 }
             }
             None => {
-                self.since = None;
+                if !self.expired {
+                    self.since = None;
+                }
                 self.alpha = (self.alpha - dt / FADE_OUT).max(0.0);
                 if self.alpha == 0.0 && self.shown_since.take().is_some() {
                     // Shown: the next load gets the next fact.
@@ -316,7 +340,7 @@ impl LoadingCard {
         self.small_painted = Some(key);
         let r = safe_rect(w as f32, h as f32);
         let size = r[3] * 0.032;
-        let (cw, ch) = ((size * 14.0).ceil() as u32, (size * 1.8).ceil() as u32);
+        let (cw, ch) = ((size * 22.0).ceil() as u32, (size * 1.8).ceil() as u32);
         let mut c = Canvas::new(cw, ch);
         let f = &self.fonts;
         let text_w = Canvas::measure(f, Face::Cinzel, size, self.label);
@@ -595,6 +619,16 @@ mod tests {
         step(&mut c, None, 600);
         assert_eq!(c.alpha(), 0.0);
         assert_ne!(c.fact, first, "the next load gets another fact");
+        // A stuck loading signal: hidden after MAX_SHOWN, until it drops.
+        let mut stuck = LoadingCard::new(Path::new("/nonexistent"));
+        step(&mut stuck, None, 300);
+        step(&mut stuck, Some("Loading"), 1000);
+        assert!(stuck.alpha() > 0.9);
+        stuck.since = Some(Instant::now() - MAX_SHOWN);
+        step(&mut stuck, Some("Loading"), 500);
+        assert_eq!(stuck.alpha(), 0.0, "never longer than MAX_SHOWN");
+        step(&mut stuck, None, 50);
+        assert!(!stuck.expired);
         // Off: never shown.
         let mut off = LoadingCard::new(Path::new("/nonexistent"));
         for _ in 0..100 {
