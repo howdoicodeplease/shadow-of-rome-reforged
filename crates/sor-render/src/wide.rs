@@ -729,13 +729,16 @@ impl WideState {
                 if off(r) != off(s) {
                     continue;
                 }
-                // The PC HUD knows its elements: two never join, and
-                // nothing else joins them.
+                // The PC HUD knows its elements: one with a known place
+                // (edge, over the 3D) never joins another. Elements with no
+                // known place (a message box and its text, menus) join by
+                // where they sit, as before.
                 let (ex, ey) = (self.hud_elems.get(&dx).map(|&e| hud_family(e)), self.hud_elems.get(&dy).map(|&e| hud_family(e)));
-                if ex != ey {
+                let known = |e: Option<u32>| e.is_some_and(|e| sor_native::items::hud_elem(e) != HudPlace::Auto);
+                if ex != ey && (known(ex) || known(ey)) {
                     continue;
                 }
-                if ex.is_some() && dx != dy {
+                if ex == ey && ex.is_some() && dx != dy {
                     // Same element: one piece of it, wherever its parts are.
                     if r[0] - 4.0 * PAD <= s[2] && s[0] - 4.0 * PAD <= r[2] && r[1] - 4.0 * PAD <= s[3] && s[1] - 4.0 * PAD <= r[3] {
                         dsu.join(x, y);
