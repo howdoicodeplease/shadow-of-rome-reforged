@@ -1128,4 +1128,25 @@ mod tests {
         assert!((plan[&1][0].apply(70.0) - plan[&1][0].apply(40.0) - 30.0 * l.k).abs() < 1e-3, "icon keeps its shape");
         assert!(plan[&2][0].apply(10.0).abs() < 10.0 * l.k + 1e-3, "gauge at the left edge");
     }
+
+    #[test]
+    fn pc_hud_text_stays_in_its_message_box() {
+        // 16:9. A message box across the bottom (0x217200) and its text in
+        // the box's left half (0x215120): neither has a known place, so the
+        // text moves with its box.
+        let l = Layout::new(512, 16.0 / 9.0, f32::INFINITY);
+        let cmds = vec![
+            quad(100.0, 100.0, 300.0, 140.0, 1),
+            quad(40.0, 160.0, 472.0, 220.0, 3),
+            quad(60.0, 170.0, 200.0, 190.0, 3),
+            Command::VSync { field: 0 },
+        ];
+        let mut w = WideState::default();
+        w.hud_elems.insert(1, 0x217200);
+        w.hud_elems.insert(2, 0x215120);
+        let plan = w.plan(&cmds, l, &|_| false);
+        let (b, t) = (plan.get(&1).map(|v| v[0]).unwrap_or(IDENT), plan.get(&2).map(|v| v[0]).unwrap_or(IDENT));
+        assert!(!t.is_ident(), "the 2D is fixed up at all");
+        assert!((b.apply(60.0) - t.apply(60.0)).abs() < 1e-3, "text keeps its place in the box");
+    }
 }
