@@ -4154,6 +4154,7 @@ struct PerfTest {
     shots: u32,
     shot_n: u32,
     shot_last: u64,
+    shot_src: &'static str,
 }
 
 impl PerfTest {
@@ -4161,7 +4162,7 @@ impl PerfTest {
         let v = std::env::var("SOR_PERF_TEST").ok()?;
         let (path, secs) = v.rsplit_once(',').unwrap_or((&v, "30"));
         let shots = std::env::var("SOR_PERF_SHOTS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
-        Some(PerfTest { snapshot: path.into(), seconds: secs.trim().parse().unwrap_or(30.0), phase: 0, since: std::time::Instant::now(), shots, shot_n: 0, shot_last: 0 })
+        Some(PerfTest { snapshot: path.into(), seconds: secs.trim().parse().unwrap_or(30.0), phase: 0, since: std::time::Instant::now(), shots, shot_n: 0, shot_last: 0, shot_src: "" })
     }
 }
 
@@ -4219,14 +4220,20 @@ impl Game {
                 }
                 let src = self.picture_src;
                 // SOR_PERF_SHOTS_ONLY=between (or tick/travel): only those
-                // pictures (each read back stalls a frame).
-                if std::env::var("SOR_PERF_SHOTS_ONLY").is_ok_and(|o| o != src) {
+                // pictures (each read back stalls a frame); =alt: a game
+                // frame, then an in-between, and so on.
+                let only = std::env::var("SOR_PERF_SHOTS_ONLY").ok();
+                if only.as_deref().is_some_and(|o| o != "alt" && o != src) {
+                    return;
+                }
+                if only.as_deref() == Some("alt") && self.perf_test.as_ref().is_some_and(|t| t.shot_src == src) {
                     return;
                 }
                 let Some(gpu) = self.gpu.as_mut() else { return };
                 let Some((w, h, px)) = gpu.rt.call(move |r| r.read_rgba(&tex)) else { return };
                 let t = self.perf_test.as_mut().expect("checked");
                 t.shot_last = key;
+                t.shot_src = src;
                 let n = t.shot_n;
                 t.shot_n += 1;
                 perf_shot(n, src, w, h, &px);

@@ -1766,7 +1766,7 @@ impl Renderer {
                 // `draw`: the feedback copy's bookkeeping does not see them.
                 self.fb_copy = None;
             }
-            if self.scene.rhi.is_some() && !self.is_native_scene_item(c) {
+            if self.scene.rhi.is_some() && !self.is_native_scene_item(c) && !self.rhi_keeps_over(c) {
                 if std::env::var_os("SOR_FLUSH_LOG").is_some() && self.scene.waiting.as_ref().is_some_and(|q| !q.items.is_empty()) && self.frame % 60 == 30 {
                     let what = match c {
                         Command::Native { frame, anchor, ctx } => format!("native {} into {:#x}", self.native.get(frame).and_then(|f| f.entries.get(*anchor as usize)).map(|e| format!("{:?}", std::mem::discriminant(&e.item))).unwrap_or_default(), ctx.frame.fbp()),
@@ -4378,6 +4378,22 @@ impl Renderer {
     /// Draws native item `anchor` of capture frame `frame`.
     /// A native model/level item: drawn through `scene.rhi` with the
     /// waiting ones when it can join them (`native_scene::rhi_flush`).
+    /// Whether the waiting native 3D can stay open across `c`: a CPU write
+    /// into GS memory while the 3D goes into the PC picture (its own
+    /// targets, outside GS memory; the items' textures were uploaded when
+    /// they were queued). Keeps the frame's 3D in one pass where the game
+    /// uploads textures between models. `SOR_RHI_ONE_PASS=0`: off.
+    fn rhi_keeps_over(&self, c: &Command) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("SOR_RHI_ONE_PASS").map_or(true, |v| v != "0")) {
+            return false;
+        }
+        matches!(c, Command::MemWrite { .. })
+            && self.scene.waiting.as_ref().is_some_and(|q| {
+                (pc_frame::PC_KEY..pc_frame::PC_KEY + 3).contains(&q.key) && q.zkey == pc_frame::PC_ZKEY
+            })
+    }
+
     fn is_native_scene_item(&self, c: &Command) -> bool {
         let Command::Native { frame, anchor, .. } = c else { return false };
         let item = self.native.get(frame).and_then(|f| f.entries.get(*anchor as usize)).map(|e| &e.item);

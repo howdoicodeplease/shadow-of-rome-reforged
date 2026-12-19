@@ -881,8 +881,8 @@ impl Renderer {
 /// What [`Renderer::scene_prep`] found for an item.
 /// Waiting native items (`NativeScene::waiting`).
 pub(crate) struct Pending {
-    key: u32,
-    zkey: u32,
+    pub(crate) key: u32,
+    pub(crate) zkey: u32,
     /// GS FRAME/scissor/ZBUF of the items: a next item with the same ones
     /// can join without its preparation recording any wgpu work.
     sig: Option<(u32, u32, u32, u32, u32, u32)>,
