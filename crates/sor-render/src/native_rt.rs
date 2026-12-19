@@ -22,11 +22,16 @@
 //! with ray queries (rhi-vk turns them on when the GPU has them);
 //! `SOR_RT_DEVICE=0` keeps it off.
 
+#![cfg_attr(not(windows), allow(irrefutable_let_patterns))]
+
 use sor_native::items::{ModelSet, StageSet};
 use sor_native::rt::game::RtTarget;
 use sor_native::rt::gpu::Format;
 use sor_native_rhi::rt_rr::PtDenoiser;
 use sor_native_rhi::rt_vk::RtVk;
+#[cfg(windows)]
+use sor_native_rhi::rt_dx12::RtDx12;
+use sor_native::rt::gpu::RtGpu;
 use sor_native::rt::RtQuality;
 
 use crate::{Batch, Command, Renderer};
@@ -119,8 +124,32 @@ fn env_level() -> Option<u8> {
 /// Vulkan commands (`sor_native_rhi::rt_vk`, through the
 /// `sor_native::rt::gpu::RtGpu` interface) inside the renderer's encoder,
 /// on the renderer's device.
+/// The tracer's GPU backend: the device's API.
+pub(crate) enum RtBe {
+    Vk(RtVk),
+    #[cfg(windows)]
+    Dx(RtDx12),
+}
+
+impl RtBe {
+    fn dyn_gpu(&mut self) -> &mut dyn RtGpu {
+        match self {
+            RtBe::Vk(g) => g,
+            #[cfg(windows)]
+            RtBe::Dx(g) => g,
+        }
+    }
+}
+
+/// The device's API context the tracer runs on.
+enum RtCtx {
+    Vk(std::sync::Arc<rhi_vk::Context>),
+    #[cfg(windows)]
+    Dx(std::sync::Arc<rhi_dx12::Context>),
+}
+
 pub(crate) struct GameRt {
-    gpu: RtVk,
+    gpu: RtBe,
     rt: sor_native::rt::game::GameRt,
     /// The path tracer's denoiser choice: DLSS Ray Reconstruction (made on
     /// the first path-traced frame that wants it; once it fails it stays
@@ -146,17 +175,24 @@ impl std::ops::DerefMut for GameRt {
 
 impl Drop for GameRt {
     fn drop(&mut self) {
-        self.pt.destroy(&mut self.gpu);
-        self.rt.destroy(&mut self.gpu);
+        if let RtBe::Vk(g) = &mut self.gpu {
+            self.pt.destroy(g);
+        }
+        self.rt.destroy(self.gpu.dyn_gpu());
     }
 }
 
 /// The Vulkan context ray tracing runs on, when the device can trace.
-fn rt_context(device: &gpu::Device) -> Option<std::sync::Arc<rhi_vk::Context>> {
+fn rt_context(device: &gpu::Device) -> Option<RtCtx> {
     if no_rays() {
         return None;
     }
-    any_context(device).filter(|c| c.info.ray_query)
+    match any_context(device)? {
+        RtCtx::Vk(c) => c.info.ray_query.then_some(RtCtx::Vk(c)),
+        // DXR 1.1 inline ray queries (tier 1.1).
+        #[cfg(windows)]
+        RtCtx::Dx(c) => c.info.ray_query.then_some(RtCtx::Dx(c)),
+    }
 }
 
 /// `SOR_RT_DEVICE=0`: act as a GPU without ray tracing.
@@ -166,8 +202,15 @@ fn no_rays() -> bool {
 
 /// The Vulkan context, traced or not: the screen-space reflections and
 /// ambient occlusion run on any.
-fn any_context(device: &gpu::Device) -> Option<std::sync::Arc<rhi_vk::Context>> {
-    device.raw_vk().cloned()
+fn any_context(device: &gpu::Device) -> Option<RtCtx> {
+    if let Some(c) = device.raw_vk() {
+        return Some(RtCtx::Vk(c.clone()));
+    }
+    #[cfg(windows)]
+    if let Some(c) = device.raw_dx12() {
+        return Some(RtCtx::Dx(c.clone()));
+    }
+    None
 }
 
 /// This frame's collected items and where they were drawn.
@@ -271,15 +314,26 @@ impl Renderer {
                 }
                 return;
             };
-            let mut gpu = match RtVk::new(ctx) {
+            let timers = std::env::var("SOR_RT_GPU_TIMES").is_ok_and(|v| v == "1");
+            let made = match ctx {
+                RtCtx::Vk(ctx) => RtVk::new(ctx).map(|mut g| {
+                    g.set_timers(timers);
+                    RtBe::Vk(g)
+                }).map_err(|e| e.to_string()),
+                #[cfg(windows)]
+                RtCtx::Dx(ctx) => RtDx12::new(ctx).map(|mut g| {
+                    g.set_timers(timers);
+                    RtBe::Dx(g)
+                }).map_err(|e| e.to_string()),
+            };
+            let mut gpu = match made {
                 Ok(g) => g,
                 Err(e) => {
                     eprintln!("sor-render: ray tracing could not start: {e}");
                     return;
                 }
             };
-            gpu.set_timers(std::env::var("SOR_RT_GPU_TIMES").is_ok_and(|v| v == "1"));
-            let rt = sor_native::rt::game::GameRt::new(&mut gpu, TARGET_FORMAT_RT);
+            let rt = sor_native::rt::game::GameRt::new(gpu.dyn_gpu(), TARGET_FORMAT_RT);
             self.scene.rt = Some(Box::new(GameRt { gpu, rt, pt: PtDenoiser::new(), ran_frame: None }));
         }
         let full = match std::env::var("SOR_RT_STYLE").as_deref() {
@@ -445,15 +499,35 @@ impl Renderer {
         if host.ran_frame != Some(frame) {
             return false;
         }
-        let (image, view) = (out.raw_vk(), out_view.raw_vk());
         let size = [out.width(), out.height()];
         let mut ran = false;
+        #[cfg(windows)]
+        if let RtBe::Dx(gpu) = &mut host.gpu {
+            let Some(res) = out.raw_dx12() else { return false };
+            let rt = &mut host.rt;
+            let fence = gpu.fence().clone();
+            let mut value = None;
+            enc.record_dx12(|ctx, cmd| {
+                value = dx_record(ctx, cmd, gpu, &[&res], |gpu, imp| {
+                    let o = gpu.import_image(imp[0], Format::R32Float, size, rhi_dx12::windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON);
+                    ran = rt.volume_shadow(gpu, o, steps, jitter);
+                    gpu.release_image(o);
+                });
+            });
+            if let Some(v) = value {
+                enc.signal_dx12(fence, v);
+            }
+            return ran;
+        }
+        let _ = out_view;
+        let RtBe::Vk(gpu) = &mut host.gpu else { return false };
+        let (image, view) = (out.raw_vk(), out_view.raw_vk());
+        let rt = &mut host.rt;
         let mut signal = None;
         enc.record_vk(|_, cb| {
-            let gpu = &mut host.gpu;
             gpu.begin(cb);
             let o = gpu.import_image(image, view, Format::R32Float, size, rhi_vk::ash::vk::ImageLayout::GENERAL);
-            ran = host.rt.volume_shadow(gpu, o, steps, jitter);
+            ran = rt.volume_shadow(gpu, o, steps, jitter);
             gpu.release_image(o);
             signal = Some(gpu.end());
         });
@@ -533,8 +607,7 @@ impl Renderer {
         let d = &self.depths[&zkey];
         // Texel sizes (the targets are drawn at the display scale; `width`
         // and `height` are GS pixels, kept in `gs_size`).
-        let (color, color_view, size) = (t.tex.raw_vk(), t.view.raw_vk(), [t.tex.width(), t.tex.height()]);
-        let (depth, depth_view, dsize) = (d._tex.raw_vk(), d.view.raw_vk(), [d._tex.width(), d._tex.height()]);
+        let (size, dsize) = ([t.tex.width(), t.tex.height()], [d._tex.width(), d._tex.height()]);
         let gs_size = [t.width as f32, t.height as f32];
         // Texel rows on screen (the path tracer traces only those): the
         // pictures are taller than the screen (512 GS lines at least).
@@ -552,8 +625,34 @@ impl Renderer {
         let host = &mut **self.scene.rt.as_mut().expect("enabled");
         let mut ran = false;
         let mut signal = None;
+        #[cfg(windows)]
+        if let RtBe::Dx(gpu) = &mut host.gpu {
+            // Direct3D 12: recorded into sor-gpu's list (the tracer's own
+            // legacy barriers between moves to and from COMMON); the path
+            // tracer's own denoiser (Ray Reconstruction is Vulkan only).
+            let (Some(cres), Some(zres)) = (t.tex.raw_dx12(), d._tex.raw_dx12()) else { return };
+            let rt = &mut host.rt;
+            let fence = gpu.fence().clone();
+            let mut value = None;
+            enc.record_dx12(|ctx, cmd| {
+                value = dx_record(ctx, cmd, gpu, &[&cres, &zres], |gpu, imp| {
+                    let common = rhi_dx12::windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON;
+                    let c = gpu.import_image(imp[0], TARGET_FORMAT_RT, size, common);
+                    let z = gpu.import_image(imp[1], Format::Depth32Float, dsize, common);
+                    let target = RtTarget { color: c, depth: z, gs_size, zpsm, rows };
+                    ran = if rt.path_tracing() { rt.render_pt(gpu, &target) && rt.composite_pt(gpu, &target, None) } else { rt.render(gpu, &target) };
+                    gpu.release_image(c);
+                    gpu.release_image(z);
+                });
+            });
+            if let Some(v) = value {
+                enc.signal_dx12(fence, v);
+            }
+        }
+        if let RtBe::Vk(gpu) = &mut host.gpu {
+        let (color, color_view) = (t.tex.raw_vk(), t.view.raw_vk());
+        let (depth, depth_view) = (d._tex.raw_vk(), d.view.raw_vk());
         enc.record_vk(|_, cb| {
-            let gpu = &mut host.gpu;
             gpu.begin(cb);
             // sor-gpu keeps every image in GENERAL.
             let c = gpu.import_image(color, color_view, TARGET_FORMAT_RT, size, rhi_vk::ash::vk::ImageLayout::GENERAL);
@@ -568,6 +667,7 @@ impl Renderer {
             gpu.release_image(z);
             signal = Some(gpu.end());
         });
+        }
         if let Some((sem, value)) = signal {
             enc.signal_vk(sem, value);
         }
@@ -596,7 +696,7 @@ impl Renderer {
             if rt.path_tracing() {
                 eprintln!("path tracing denoiser: {}", if rt.pt.active() { "DLSS Ray Reconstruction" } else { "own" });
             }
-            if let Some(t) = { let GameRt { gpu, rt, .. } = &mut **rt; rt.gpu_times(gpu) } {
+            if let Some(t) = { let GameRt { gpu, rt, .. } = &mut **rt; rt.gpu_times(gpu.dyn_gpu()) } {
                 let parts: Vec<String> = sor_native::rt::game::PHASES
                     .iter()
                     .zip(t)
@@ -610,4 +710,33 @@ impl Renderer {
             }
         }
     }
+}
+
+/// Records the tracer into sor-gpu's Direct3D 12 list: `targets` (resting
+/// in DIRECT_QUEUE_COMMON) move to COMMON, which the tracer's legacy
+/// barriers start from and `end` returns them to, then back to rest;
+/// sor-gpu's heaps are set again after (the tracer sets its own). `f` gets
+/// the targets in order. Returns the fence value the host's submit must
+/// signal on the tracer's fence.
+#[cfg(windows)]
+fn dx_record(
+    ctx: &rhi_dx12::Context,
+    cmd: &rhi_dx12::gpu::Cmd,
+    gpu: &mut RtDx12,
+    targets: &[&rhi_dx12::windows::Win32::Graphics::Direct3D12::ID3D12Resource],
+    f: impl FnOnce(&mut RtDx12, &[&rhi_dx12::windows::Win32::Graphics::Direct3D12::ID3D12Resource]),
+) -> Option<u64> {
+    use rhi_dx12::gpu::Layout;
+    use rhi_dx12::windows::core::Interface;
+    let list = cmd.list.cast::<rhi_dx12::windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList>().ok()?;
+    let to: Vec<_> = targets.iter().map(|r| (*r, None, Layout::Rest, Layout::Common)).collect();
+    rhi_dx12::gpu::layouts_on(&cmd.list, &to);
+    gpu.begin(&list);
+    f(gpu, targets);
+    let value = gpu.end();
+    gpu.host_signals();
+    let back: Vec<_> = targets.iter().map(|r| (*r, None, Layout::Common, Layout::Rest)).collect();
+    rhi_dx12::gpu::layouts_on(&cmd.list, &back);
+    rhi_dx12::gpu::Rec { ctx, list: &cmd.list }.heaps();
+    Some(value)
 }

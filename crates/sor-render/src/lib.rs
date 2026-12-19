@@ -895,8 +895,21 @@ pub struct Renderer {
 
 impl Renderer {
     /// Creates a renderer on the best available GPU (headless), on the
-    /// engine's own Vulkan layer (`sor-gpu`).
+    /// engine's own GPU layer (`sor-gpu`): Vulkan, or Direct3D 12 with
+    /// `SOR_DX12=1` (test tools; the game itself goes through
+    /// `with_device_native`).
     pub fn new(settings: Settings) -> Result<Self, RenderError> {
+        if std::env::var("SOR_DX12").is_ok_and(|v| v == "1") {
+            let opts = gpu::Options {
+                backend: Some(gpu::Backend::Dx12),
+                prefer: std::env::var("SOR_GPU").ok().filter(|s| !s.is_empty()),
+                validation: std::env::var("RHI_DX12_VALIDATION").is_ok_and(|v| v == "1"),
+                ..Default::default()
+            };
+            let (device, queue) = gpu::open(&opts).map_err(|e| RenderError::Device(e.to_string()))?;
+            eprintln!("sor-render: headless on Direct3D 12 ({})", device.adapter_info().name);
+            return Ok(Self::with_device_native(device, queue, settings));
+        }
         let opts = gpu::Options {
             backend: Some(gpu::Backend::Vulkan),
             prefer: std::env::var("SOR_GPU").ok().filter(|s| !s.is_empty()),
@@ -917,9 +930,17 @@ impl Renderer {
     /// device's own Vulkan context.
     pub fn with_device_native(device: gpu::Device, queue: gpu::Queue, settings: Settings) -> Self {
         let ctx = device.raw_vk().cloned();
+        #[cfg(windows)]
+        let dx = device.raw_dx12().cloned();
         let mut r = Self::with_device(device, queue, settings);
         if let Some(ctx) = ctx {
             r.set_vulkan(ctx);
+        }
+        // Direct3D 12: scene items through sor-native-rhi's D3D12 renderer
+        // (SOR_NATIVE_RHI=0 keeps them on the generic sor-gpu path).
+        #[cfg(windows)]
+        if let Some(ctx) = dx {
+            r.set_dx12(ctx);
         }
         r
     }

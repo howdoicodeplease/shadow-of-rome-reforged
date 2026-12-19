@@ -211,6 +211,27 @@ pub mod name {
     pub const PRESET_ULTRA_QUALITY: &[u8] = b"DLSS.Hint.Render.Preset.UltraQuality\0";
 }
 
+// The Direct3D 12 entry points (same static library; COM pointers as raw).
+#[cfg(windows)]
+extern "C" {
+    pub fn NVSDK_NGX_D3D12_Init_with_ProjectID(
+        project_id: *const c_char,
+        engine_type: i32,
+        engine_version: *const c_char,
+        data_path: *const WChar,
+        device: *mut c_void,
+        feature_info: *const FeatureCommonInfo,
+        version: i32,
+    ) -> NgxResult;
+    pub fn NVSDK_NGX_D3D12_Shutdown1(device: *mut c_void) -> NgxResult;
+    pub fn NVSDK_NGX_D3D12_GetCapabilityParameters(out: *mut *mut Parameter) -> NgxResult;
+    pub fn NVSDK_NGX_D3D12_DestroyParameters(p: *mut Parameter) -> NgxResult;
+    pub fn NVSDK_NGX_D3D12_CreateFeature(cmd: *mut c_void, feature: i32, params: *mut Parameter, out: *mut *mut Handle) -> NgxResult;
+    pub fn NVSDK_NGX_D3D12_EvaluateFeature_C(cmd: *mut c_void, handle: *const Handle, params: *const Parameter, callback: *const c_void) -> NgxResult;
+    pub fn NVSDK_NGX_D3D12_ReleaseFeature(handle: *mut Handle) -> NgxResult;
+    pub fn NVSDK_NGX_Parameter_SetD3d12Resource(p: *mut Parameter, name: *const c_char, v: *mut c_void);
+}
+
 /// A result as text (the header's names).
 pub fn describe(r: NgxResult) -> String {
     let what = match r {

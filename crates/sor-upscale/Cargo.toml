@@ -24,6 +24,8 @@ libloading = "0.8"
 # version as rhi-dx12, which already pulls it in on Windows); on, like ash,
 # so the stub API has the same signatures.
 [target.'cfg(windows)'.dependencies]
+# DLSS on Direct3D 12 sets sor-gpu's heaps again after NGX records.
+rhi-dx12 = { path = "../rhi-dx12" }
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",

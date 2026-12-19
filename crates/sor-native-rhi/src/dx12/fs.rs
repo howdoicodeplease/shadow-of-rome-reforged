@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use rhi_dx12::cmd::Targets;
+use rhi_dx12::cmd::{Targets, Use};
 use rhi_dx12::pipeline::{self as p, Binding, DescriptorSet, Kind as BindKind, Pipeline, SetLayout};
 use rhi_dx12::resource::{Extent, Sampler};
 use rhi_dx12::shader::{Shader, Stage};
@@ -216,6 +216,12 @@ impl Dx12Native {
         };
         let [w, h] = pass.size;
         let colors = [(rtv, None)];
+        // sor-gpu's textures rest in DIRECT_QUEUE_COMMON: move the target in
+        // and back (wgpu left it as a render target).
+        let moved = rhi_dx12::cmd::layouts_on().then(|| dtex.raw_dx12()).flatten();
+        if let Some(r) = &moved {
+            rhi_dx12::cmd::transition_raw(&cl, r, Use::SAMPLED, Use::COLOR_TARGET);
+        }
         rhi_dx12::cmd::begin_rendering(&ctx, &cl, &Targets { color: &colors, depth: None, extent: Extent { width: w, height: h } });
         let pipe = &self.fs.as_deref().expect("made above").pipes[&key];
         pipe.bind(&cl);
@@ -229,6 +235,9 @@ impl Dx12Native {
             cl.DrawInstanced(3, 1, 0, 0);
         }
         rhi_dx12::cmd::end_rendering(&ctx, &cl);
+        if let Some(r) = &moved {
+            rhi_dx12::cmd::transition_raw(&cl, r, Use::COLOR_TARGET, Use::SAMPLED);
+        }
         if let Err(e) = self.frames.submit() {
             eprintln!("native dx12: submit: {e}");
         }

@@ -752,11 +752,15 @@ impl Game {
             Ok(src) => window.set_cursor(el.create_custom_cursor(src)),
             Err(e) => eprintln!("reforged: pointer image: {e}"),
         }
-        // The engine's own GPU layer (sor-gpu) on our Vulkan backend: no
-        // wgpu. (Its Direct3D 12 backend is being built; graphics_api = dx12
-        // uses Vulkan until then.)
-        if std::env::var("SOR_DX12").is_ok_and(|v| v == "1") {
-            println!("reforged: Direct3D 12 is not on the native GPU layer yet; using Vulkan");
+        // The engine's own GPU layer (sor-gpu) on our Vulkan or Direct3D 12
+        // backend: no wgpu. Direct3D 12 (SOR_DX12=1 / graphics_api = dx12)
+        // is only opened once it is ready (startup::DX12_READY) or when
+        // asked for outright with SOR_DX12_FORCE=1 (tests); VR and frame
+        // generation stay on Vulkan.
+        let want_dx12 = std::env::var("SOR_DX12").is_ok_and(|v| v == "1")
+            && (crate::startup::DX12_READY || std::env::var("SOR_DX12_FORCE").is_ok_and(|v| v == "1"));
+        if std::env::var("SOR_DX12").is_ok_and(|v| v == "1") && !want_dx12 {
+            println!("reforged: Direct3D 12 is not ready yet (F1 > Graphics API); using Vulkan");
         }
         let present_modes = vec![gpu::PresentMode::Fifo, gpu::PresentMode::Mailbox, gpu::PresentMode::Immediate];
         // VR (F1 > Extras): the headset's runtime picks the GPU and the
@@ -784,7 +788,18 @@ impl Game {
         let loader = fg.as_ref().and_then(|f| f.loader());
         let mode = if fg.is_some() { gpu::PresentMode::Immediate } else { present_mode(self.display.vsync, &present_modes) };
         crate::bootlog::mark("VR and frame generation checked");
-        let (device, queue, surface, config) = open_window_gpu_xr(&window, mode, xr.as_ref(), loader)?;
+        let dx12 = want_dx12 && xr.is_none() && fg.is_none();
+        let (device, queue, surface, config) = match dx12 {
+            true => match open_window_gpu_api(&window, mode, gpu::Backend::Dx12, None, None) {
+                Ok(v) => v,
+                Err(e) => {
+                    println!("reforged: Direct3D 12 did not open ({e}); using Vulkan");
+                    self.say(format!("Direct3D 12 did not open ({e}); using Vulkan"));
+                    open_window_gpu_xr(&window, mode, xr.as_ref(), loader)?
+                }
+            },
+            false => open_window_gpu_xr(&window, mode, xr.as_ref(), loader)?,
+        };
         crate::bootlog::mark("GPU and swap chain opened");
         let info = device.adapter_info();
         let vk = device.raw_vk().cloned();
@@ -4053,11 +4068,23 @@ pub(crate) fn open_window_gpu_xr(
     xr: Option<&sor_vr::XrSetup>,
     loader: Option<std::path::PathBuf>,
 ) -> Result<(gpu::Device, gpu::Queue, gpu::Surface, gpu::SurfaceConfiguration), String> {
+    open_window_gpu_api(window, mode, gpu::Backend::Vulkan, xr, loader)
+}
+
+/// [`open_window_gpu_xr`] on a chosen API (Direct3D 12 takes no VR set-up
+/// or loader).
+pub(crate) fn open_window_gpu_api(
+    window: &winit::window::Window,
+    mode: gpu::PresentMode,
+    backend: gpu::Backend,
+    xr: Option<&sor_vr::XrSetup>,
+    loader: Option<std::path::PathBuf>,
+) -> Result<(gpu::Device, gpu::Queue, gpu::Surface, gpu::SurfaceConfiguration), String> {
     let handle = window_handle(window)?;
     let mut opts = gpu::Options {
-        backend: Some(gpu::Backend::Vulkan),
+        backend: Some(backend),
         prefer: std::env::var("SOR_GPU").ok().filter(|s| !s.is_empty()),
-        validation: std::env::var("RHI_VK_VALIDATION").is_ok_and(|v| v == "1"),
+        validation: std::env::var(if backend == gpu::Backend::Dx12 { "RHI_DX12_VALIDATION" } else { "RHI_VK_VALIDATION" }).is_ok_and(|v| v == "1"),
         window: Some(handle),
         // DLSS (when built) and XeSS (when its library is there) need
         // extensions and features; FSR 4 uses more where the GPU has them.

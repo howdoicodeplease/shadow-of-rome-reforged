@@ -321,6 +321,8 @@ pub struct RtDx12 {
     up_pool: Vec<RawResource>,
     views: Option<(ViewRange, u32)>,
     views_pool: Vec<ViewRange>,
+    /// Rows of `copy_image` between images of different sizes.
+    copy_scratch: Option<RawResource>,
 
     timers_on: bool,
     timer_pool: Vec<(ID3D12QueryHeap, RawResource)>,
@@ -452,6 +454,7 @@ impl RtDx12 {
             up_pool: Vec::new(),
             views: None,
             views_pool: Vec::new(),
+            copy_scratch: None,
             timers_on: false,
             timer_pool: Vec::new(),
             timestamp_hz: hz as f64,
@@ -588,6 +591,15 @@ impl RtDx12 {
         self.signalled = value;
         self.in_flight.push_back((value, res));
         Ok(())
+    }
+
+    /// Instead of [`RtDx12::submitted`], when the host's own submit signals
+    /// [`RtDx12::fence`] to the value [`RtDx12::end`] returned after the
+    /// list (sor-gpu: `CommandEncoder::signal_dx12`). Call right after `end`.
+    pub fn host_signals(&mut self) {
+        let Some((value, res)) = self.ended.take() else { return };
+        self.signalled = value;
+        self.in_flight.push_back((value, res));
     }
 
     /// The backend's fence (frame `n` completes at value `n`).
@@ -847,46 +859,65 @@ impl RtDx12 {
     /// Writes the pipeline's tables for `binds`; returns (root parameter,
     /// table) pairs.
     fn write_tables(&mut self, pipe: usize, binds: &[Bind]) -> Vec<(u32, D3D12_GPU_DESCRIPTOR_HANDLE)> {
-        let groups = self.pipes[pipe].groups.clone();
-        let label = self.pipes[pipe].label.clone();
-        let mut out = Vec::with_capacity(groups.len());
-        for (g, param) in &groups {
-            let (cpu, gpu) = self.table(g.table_len);
-            let mut sampler_ids = vec![0u32; g.sampler_slots as usize];
-            for e in &g.entries {
-                let b = binds
-                    .iter()
-                    .find(|b| b.group == g.group && b.binding == e.binding)
-                    .unwrap_or_else(|| panic!("rt_dx12: {label}: nothing bound at @group({}) @binding({})", g.group, e.binding));
-                if let Res::Sampler(s) = b.res {
-                    sampler_ids[e.binding as usize] = self.samplers[s.0 as usize].index;
-                    continue;
-                }
-                self.write_view(&label, e.kind, b.res, self.slot(cpu, e.offset));
-            }
-            if g.sampler_slots > 0 {
-                let bytes: Vec<u8> = sampler_ids.iter().flat_map(|i| i.to_le_bytes()).collect();
-                let (res, off, _) = self.stage(bytes.len() as u64, 256, |m| m[..bytes.len()].copy_from_slice(&bytes));
-                let d = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                    Format: DXGI_FORMAT_UNKNOWN,
-                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
-                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                        Buffer: D3D12_BUFFER_SRV {
-                            FirstElement: off / 4,
-                            NumElements: g.sampler_slots,
-                            StructureByteStride: 4,
-                            Flags: D3D12_BUFFER_SRV_FLAG_NONE,
-                        },
-                    },
-                };
-                // SAFETY: live upload buffer (kept with this frame), slot in
-                // this frame's table.
-                unsafe { self.ctx.device.CreateShaderResourceView(&res, Some(&d), self.slot(cpu, g.table_len - 1)) };
-            }
-            out.push((*param, gpu));
-        }
+        // Borrowed out of the pipeline while the tables are written (no
+        // per-call clone of the layouts); put back below.
+        let groups = std::mem::take(&mut self.pipes[pipe].groups);
+        let label = std::mem::take(&mut self.pipes[pipe].label);
+        let out = groups.iter().map(|(g, param)| (*param, self.write_group(&label, g, binds))).collect();
+        self.pipes[pipe].groups = groups;
+        self.pipes[pipe].label = label;
         out
+    }
+
+    /// Writes one group's table for `binds` (its views, and the sampler
+    /// ids buffer in its last slot); returns the table.
+    fn write_group(&mut self, label: &str, g: &GroupLayout, binds: &[Bind]) -> D3D12_GPU_DESCRIPTOR_HANDLE {
+        let (cpu, gpu) = self.table(g.table_len);
+        let mut sampler_ids = [0u32; 64];
+        let mut sampler_vec = Vec::new();
+        let ids: &mut [u32] = if g.sampler_slots as usize <= sampler_ids.len() {
+            &mut sampler_ids[..g.sampler_slots as usize]
+        } else {
+            sampler_vec.resize(g.sampler_slots as usize, 0);
+            &mut sampler_vec
+        };
+        for e in &g.entries {
+            let b = binds
+                .iter()
+                .find(|b| b.group == g.group && b.binding == e.binding)
+                .unwrap_or_else(|| panic!("rt_dx12: {label}: nothing bound at @group({}) @binding({})", g.group, e.binding));
+            if let Res::Sampler(s) = b.res {
+                ids[e.binding as usize] = self.samplers[s.0 as usize].index;
+                continue;
+            }
+            self.write_view(label, e.kind, b.res, self.slot(cpu, e.offset));
+        }
+        if g.sampler_slots > 0 {
+            let n = ids.len() * 4;
+            let ids: &[u32] = ids;
+            let (res, off, _) = self.stage(n as u64, 256, |m| {
+                for (i, v) in ids.iter().enumerate() {
+                    m[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+                }
+            });
+            let d = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_UNKNOWN,
+                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_SRV {
+                        FirstElement: off / 4,
+                        NumElements: g.sampler_slots,
+                        StructureByteStride: 4,
+                        Flags: D3D12_BUFFER_SRV_FLAG_NONE,
+                    },
+                },
+            };
+            // SAFETY: live upload buffer (kept with this frame), slot in
+            // this frame's table.
+            unsafe { self.ctx.device.CreateShaderResourceView(&res, Some(&d), self.slot(cpu, g.table_len - 1)) };
+        }
+        gpu
     }
 
     fn write_view(&self, label: &str, kind: BindKind, res: Res, dst: D3D12_CPU_DESCRIPTOR_HANDLE) {
@@ -1528,9 +1559,31 @@ impl RtGpu for RtDx12 {
             list.RSSetViewports(&[D3D12_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: size[0] as f32, Height: size[1] as f32, MinDepth: 0.0, MaxDepth: 1.0 }]);
             list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: size[0] as i32, bottom: size[1] as i32 }]);
         }
-        for d in draws {
-            let tables = self.write_tables(pi, d.binds);
-            self.bind_pipeline(&list, pi, &tables);
+        // Pipeline, heaps and root signature once; per draw only the groups
+        // whose binds changed get a new table (most draws of a pass share
+        // all but their per-object group). SOR_RT_DX12_TABLES=draw: every
+        // group every draw (the old way).
+        self.bind_pipeline(&list, pi, &[]);
+        let groups = std::mem::take(&mut self.pipes[pi].groups);
+        let mut last: Vec<Option<(usize, D3D12_GPU_DESCRIPTOR_HANDLE)>> = vec![None; groups.len()];
+        let every = tables_every_draw();
+        for (di, d) in draws.iter().enumerate() {
+            for (gi, (g, param)) in groups.iter().enumerate() {
+                let same = !every
+                    && last[gi].is_some_and(|(pd, _)| {
+                        let mine = d.binds.iter().filter(|b| b.group == g.group);
+                        let theirs = draws[pd].binds.iter().filter(|b| b.group == g.group);
+                        mine.eq(theirs)
+                    });
+                if same {
+                    continue;
+                }
+                let t = self.write_group(&label, g, d.binds);
+                // SAFETY: recording list with this pipeline's root
+                // signature bound; the table is in the bound heap.
+                unsafe { list.SetGraphicsRootDescriptorTable(*param, t) };
+                last[gi] = Some((di, t));
+            }
             // SAFETY: recording list with the raster pipeline, its tables
             // and targets bound; buffers live and in their states.
             unsafe {
@@ -1555,20 +1608,72 @@ impl RtGpu for RtDx12 {
                 }
             }
         }
+        self.pipes[pi].groups = groups;
     }
 
     fn copy_image(&mut self, src: Image, dst: Image) {
         let list = self.must_record("copy_image");
-        {
+        let (same, depth, ssize, dsize, layers, sfmt, dfmt, bpt) = {
             let (s, d) = (self.images.get(src.0), self.images.get(dst.0));
-            assert!(s.size == d.size && s.format == d.format && s.layers == d.layers, "rt_dx12: copy_image between different images");
-        }
+            assert!(s.format == d.format, "rt_dx12: copy_image between formats");
+            (s.size == d.size && s.layers == d.layers, s.format.is_depth(), s.size, d.size, s.layers.min(d.layers), s.copy, d.copy, s.format.bytes_per_texel())
+        };
         let mut needs = Needs::default();
         needs.add(Key::Img(src.0), D3D12_RESOURCE_STATE_COPY_SOURCE);
         needs.add(Key::Img(dst.0), D3D12_RESOURCE_STATE_COPY_DEST);
         self.barriers(&list, &needs);
-        // SAFETY: recording list; same-sized images in the copy states.
-        unsafe { list.CopyResource(&self.images.get(dst.0).raw, &self.images.get(src.0).raw) };
+        let (sraw, draw) = (self.images.get(src.0).raw.clone(), self.images.get(dst.0).raw.clone());
+        if same {
+            // SAFETY: recording list; same-sized images in the copy states.
+            unsafe { list.CopyResource(&draw, &sraw) };
+            return;
+        }
+        // Different sizes: the overlap (top-left), as Vulkan's copy does.
+        let w = ssize[0].min(dsize[0]);
+        let h = ssize[1].min(dsize[1]);
+        if !depth {
+            for l in 0..layers {
+                let b = D3D12_BOX { left: 0, top: 0, front: 0, right: w, bottom: h, back: 1 };
+                // SAFETY: recording list; images in the copy states, box
+                // inside both.
+                unsafe { list.CopyTextureRegion(&subresource(&draw, l), 0, 0, 0, &subresource(&sraw, l), Some(&b)) };
+            }
+            return;
+        }
+        // Depth: D3D12 copies only whole depth subresources, so through a
+        // buffer: all of the source's rows in, the destination's rows out
+        // (rows past the source's are left as they were in the buffer).
+        let pitch = ((ssize[0].max(dsize[0]) * bpt) as u64).next_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT as u64);
+        let slice = (pitch * ssize[1].max(dsize[1]) as u64).next_multiple_of(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as u64);
+        let need = slice * layers as u64;
+        if self.copy_scratch.as_ref().is_none_or(|b| b.size < need) {
+            // The old buffer may still be in use: freed when this frame
+            // retires (not `uploads`, which are reused as mapped upload chunks).
+            if let Some(old) = self.copy_scratch.take() {
+                self.cur.garbage.push(Box::new(old));
+            }
+            match RawResource::buffer(&self.ctx, need, MemoryLocation::GpuOnly, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON, "rt copy_image rows") {
+                Ok(b) => self.copy_scratch = Some(b),
+                Err(e) => {
+                    eprintln!("rt_dx12: copy_image rows: {e}");
+                    return;
+                }
+            }
+        }
+        let buf = self.copy_scratch.as_ref().unwrap().raw.clone();
+        // SAFETY: recording list; images in the copy states, the buffer
+        // (COMMON, promoted to COPY_DEST by the first copy) holds `need`
+        // bytes; the barriers name live resources.
+        unsafe {
+            for l in 0..layers {
+                list.CopyTextureRegion(&footprint(&buf, l as u64 * slice, sfmt, ssize, pitch as u32), 0, 0, 0, &subresource(&sraw, l), None);
+            }
+            list.ResourceBarrier(&[transition(&buf, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            for l in 0..layers {
+                list.CopyTextureRegion(&subresource(&draw, l), 0, 0, 0, &footprint(&buf, l as u64 * slice, dfmt, dsize, pitch as u32), None);
+            }
+            list.ResourceBarrier(&[transition(&buf, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
+        }
     }
 
     fn timer(&mut self, name: &'static str) {
@@ -1661,4 +1766,11 @@ impl RtDx12 {
         });
         Pipeline(self.pipes.len() as u32 - 1)
     }
+}
+
+/// `SOR_RT_DX12_TABLES=draw`: raster passes write every group's table for
+/// every draw (the old way; same pictures, more CPU).
+fn tables_every_draw() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOR_RT_DX12_TABLES").is_ok_and(|v| v == "draw"))
 }

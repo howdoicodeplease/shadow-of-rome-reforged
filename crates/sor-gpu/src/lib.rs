@@ -5,21 +5,29 @@
 //! (same type and method names for the parts the game uses), so a module
 //! moves over by changing `wgpu::` to `sor_gpu::`. Underneath it is plain:
 //!
-//! - Every image lives in the `GENERAL` layout from creation on; each pass,
-//!   copy or dispatch starts with one full memory barrier. No per-resource
-//!   state tracking, so recording is cheap and ordering is exact.
-//! - Command encoders record straight into native command buffers.
+//! - Every image lives in one layout between commands (Vulkan `GENERAL`,
+//!   D3D12 `DIRECT_QUEUE_COMMON`); each pass, copy or dispatch starts with
+//!   one full memory barrier, and a render pass moves its attachments to
+//!   the target layout and back (D3D12). No per-resource state tracking,
+//!   so recording is cheap and ordering is exact.
+//! - Command encoders record straight into native command buffers / lists.
 //! - `Queue::write_buffer`/`write_texture` record into an upload command
 //!   buffer that runs first in the next `Queue::submit`.
 //! - Every object a command buffer uses is kept alive (by `Arc`) until the
 //!   GPU timeline passes that submission.
-//! - WGSL goes through naga with wgpu's options (`shader.rs`).
+//! - WGSL goes through naga with wgpu's options (`shader.rs`): SPIR-V for
+//!   Vulkan, HLSL + DXC for Direct3D 12 (`dxb.rs`).
 //!
-//! `raw_vk()` accessors hand the native handles to `sor-native-rhi` and the
-//! DLSS/Streamline code, which record into the same command buffers.
+//! `raw_vk()` / `raw_dx12()` accessors hand the native handles to
+//! `sor-native-rhi` and the vendor SDKs, which record into the same
+//! command buffers (`record_vk` / `record_dx12`).
 
 #![forbid(unsafe_code)]
+// On Linux only the Vulkan arm of each backend enum exists.
+#![cfg_attr(not(windows), allow(irrefutable_let_patterns))]
 
+#[cfg(windows)]
+mod dxb;
 mod shader;
 mod types;
 pub mod util;
@@ -69,7 +77,7 @@ fn must<T>(r: rhi_vk::Result<T>, what: &str) -> T {
 /// How to open a device.
 #[derive(Clone, Debug, Default)]
 pub struct Options {
-    /// Native API (only Vulkan is built so far on every OS).
+    /// Native API: Vulkan (default, every OS) or Direct3D 12 (Windows).
     pub backend: Option<Backend>,
     /// Prefer an adapter whose name contains this (any case).
     pub prefer: Option<String>,
@@ -111,6 +119,7 @@ struct InFlight {
 
 type MapCallback = Box<dyn FnOnce(Result<(), BufferAsyncError>) + Send>;
 
+/// The Vulkan device's shared state.
 struct Shared {
     ctx: Arc<rhi_vk::Context>,
     queue: vkg::Queue,
@@ -152,25 +161,10 @@ impl Shared {
             self.queue.free(&f.cbs);
         }
         drop(finished);
-        let due: Vec<MapCallback> = {
-            let mut m = self.maps.lock().unwrap();
-            let mut due = Vec::new();
-            let mut i = 0;
-            while i < m.len() {
-                if m[i].0 <= done {
-                    due.push(m.swap_remove(i).1);
-                } else {
-                    i += 1;
-                }
-            }
-            due
-        };
-        for cb in due {
-            cb(Ok(()));
-        }
+        fire_maps(&self.maps, done);
     }
 
-    fn submit_inner(&self, user: Vec<CommandBuffer>, signals: &[(vk::Semaphore, u64)]) -> u64 {
+    fn submit_inner(&self, user: Vec<(Option<vk::CommandBuffer>, Vec<Keep>, Vec<(vk::Semaphore, u64)>)>, signals: &[(vk::Semaphore, u64)]) -> u64 {
         // The pending uploads stay locked until this submission is on the
         // queue. Two threads submit (main thread: window; render thread:
         // frames), and either may carry the other's uploads, layout set-ups
@@ -186,12 +180,12 @@ impl Shared {
             must(self.queue.end(cb), "end upload commands");
             cbs.push(cb);
         }
-        for c in user {
-            if let Some(cb) = c.cb {
+        for (cb, k, s) in user {
+            if let Some(cb) = cb {
                 cbs.push(cb);
             }
-            keep.extend(c.keep);
-            signals.extend(c.signals);
+            keep.extend(k);
+            signals.extend(s);
         }
         if cbs.is_empty() && waits.is_empty() && signals.is_empty() {
             return self.queue.last_submitted();
@@ -202,6 +196,26 @@ impl Shared {
         drop(p);
         self.retire();
         value
+    }
+}
+
+/// Fires the buffer-map callbacks whose submission is done.
+fn fire_maps(maps: &Mutex<Vec<(u64, MapCallback)>>, done: u64) {
+    let due: Vec<MapCallback> = {
+        let mut m = maps.lock().unwrap();
+        let mut due = Vec::new();
+        let mut i = 0;
+        while i < m.len() {
+            if m[i].0 <= done {
+                due.push(m.swap_remove(i).1);
+            } else {
+                i += 1;
+            }
+        }
+        due
+    };
+    for cb in due {
+        cb(Ok(()));
     }
 }
 
@@ -219,10 +233,58 @@ impl Drop for Shared {
     }
 }
 
+/// The backend a device runs on, with its shared state.
+#[derive(Clone)]
+enum Be {
+    Vk(Arc<Shared>),
+    #[cfg(windows)]
+    Dx(Arc<dxb::Shared>),
+}
+
+impl Be {
+    fn last_submitted(&self) -> u64 {
+        match self {
+            Be::Vk(s) => s.queue.last_submitted(),
+            #[cfg(windows)]
+            Be::Dx(s) => s.queue.last_submitted(),
+        }
+    }
+
+    fn wait(&self, value: u64, timeout_ns: u64) -> bool {
+        match self {
+            Be::Vk(s) => s.queue.wait(value, timeout_ns),
+            #[cfg(windows)]
+            Be::Dx(s) => s.queue.wait(value, timeout_ns),
+        }
+    }
+
+    fn retire(&self) {
+        match self {
+            Be::Vk(s) => s.retire(),
+            #[cfg(windows)]
+            Be::Dx(s) => s.retire(),
+        }
+    }
+
+    fn maps(&self) -> &Mutex<Vec<(u64, MapCallback)>> {
+        match self {
+            Be::Vk(s) => &s.maps,
+            #[cfg(windows)]
+            Be::Dx(s) => &s.maps,
+        }
+    }
+}
+
 /// Opens a device and its queue.
 pub fn open(opts: &Options) -> Result<(Device, Queue), Error> {
     if opts.backend == Some(Backend::Dx12) {
-        return Err(Error("the Direct3D 12 backend of sor-gpu is not built yet".into()));
+        #[cfg(windows)]
+        {
+            let s = dxb::open(opts)?;
+            return Ok((Device { be: Be::Dx(s.clone()) }, Queue { be: Be::Dx(s) }));
+        }
+        #[cfg(not(windows))]
+        return Err(Error("Direct3D 12 needs Windows".into()));
     }
     let mut ro = rhi_vk::Options {
         validation: opts.validation,
@@ -283,19 +345,19 @@ pub fn from_context(ctx: Arc<rhi_vk::Context>) -> Result<(Device, Queue), Error>
         timestamp_period,
         empty_set,
     });
-    Ok((Device { shared: shared.clone() }, Queue { shared }))
+    Ok((Device { be: Be::Vk(shared.clone()) }, Queue { be: Be::Vk(shared) }))
 }
 
 /// The device: makes GPU objects.
 #[derive(Clone)]
 pub struct Device {
-    shared: Arc<Shared>,
+    be: Be,
 }
 
 /// The queue: uploads and submissions.
 #[derive(Clone)]
 pub struct Queue {
-    shared: Arc<Shared>,
+    be: Be,
 }
 
 /// What `Queue::submit` returns.
@@ -340,21 +402,46 @@ impl std::fmt::Display for BufferAsyncError {
     }
 }
 
+
 impl Device {
     pub fn features(&self) -> Features {
-        self.shared.features
+        match &self.be {
+            Be::Vk(s) => s.features,
+            #[cfg(windows)]
+            Be::Dx(s) => s.features,
+        }
     }
 
     pub fn limits(&self) -> Limits {
-        self.shared.limits.clone()
+        match &self.be {
+            Be::Vk(s) => s.limits.clone(),
+            #[cfg(windows)]
+            Be::Dx(s) => s.limits.clone(),
+        }
     }
 
     pub fn adapter_info(&self) -> AdapterInfo {
-        self.shared.info.clone()
+        match &self.be {
+            Be::Vk(s) => s.info.clone(),
+            #[cfg(windows)]
+            Be::Dx(s) => s.info.clone(),
+        }
     }
 
     pub fn backend(&self) -> Backend {
-        Backend::Vulkan
+        match &self.be {
+            Be::Vk(_) => Backend::Vulkan,
+            #[cfg(windows)]
+            Be::Dx(_) => Backend::Dx12,
+        }
+    }
+
+    fn vk(&self) -> &Arc<Shared> {
+        match &self.be {
+            Be::Vk(s) => s,
+            #[cfg(windows)]
+            Be::Dx(_) => panic!("sor-gpu: a Vulkan-only call on a Direct3D 12 device"),
+        }
     }
 
     /// The Vulkan context under this device (for `sor-native-rhi`, DLSS).
@@ -364,33 +451,45 @@ impl Device {
     pub fn wrap_vk_image(&self, raw: vk::Image, format: vk::Format, width: u32, height: u32, usage: TextureUsages) -> Texture {
         Texture {
             inner: Arc::new(TextureInner {
-                image: None,
-                swap: Some(raw),
                 size: Extent3d { width, height, depth_or_array_layers: 1 },
                 format: from_vk_format(format),
                 usage,
                 mips: 1,
                 dimension: TextureDimension::D2,
-                shared: self.shared.clone(),
+                imp: TexImp::Vk { image: None, swap: Some(raw), shared: self.vk().clone() },
             }),
         }
     }
 
+    /// The Vulkan context, when the device runs on Vulkan.
     pub fn raw_vk(&self) -> Option<&Arc<rhi_vk::Context>> {
-        Some(&self.shared.ctx)
+        match &self.be {
+            Be::Vk(s) => Some(&s.ctx),
+            #[cfg(windows)]
+            Be::Dx(_) => None,
+        }
+    }
+
+    /// The Direct3D 12 context, when the device runs on Direct3D 12.
+    #[cfg(windows)]
+    pub fn raw_dx12(&self) -> Option<&Arc<rhi_dx12::Context>> {
+        match &self.be {
+            Be::Vk(_) => None,
+            Be::Dx(s) => Some(&s.ctx),
+        }
     }
 
     pub fn poll(&self, ty: PollType<SubmissionIndex>) -> Result<PollStatus, PollError> {
         match ty {
             PollType::Poll => {
-                self.shared.retire();
+                self.be.retire();
                 Ok(PollStatus::Poll)
             }
             PollType::Wait { submission_index, timeout } => {
-                let target = submission_index.map_or(self.shared.queue.last_submitted(), |s| s.0);
+                let target = submission_index.map_or(self.be.last_submitted(), |s| s.0);
                 let ns = timeout.map_or(u64::MAX, |t| t.as_nanos().min(u64::MAX as u128) as u64);
-                let ok = self.shared.queue.wait(target, ns);
-                self.shared.retire();
+                let ok = self.be.wait(target, ns);
+                self.be.retire();
                 if ok {
                     Ok(PollStatus::WaitSucceeded)
                 } else {
@@ -401,122 +500,38 @@ impl Device {
     }
 
     pub fn create_texture(&self, desc: &TextureDescriptor) -> Texture {
-        let s = &self.shared;
-        let format = vk_format(desc.format);
-        let mut usage = vk::ImageUsageFlags::empty();
-        if desc.usage.contains(TextureUsages::COPY_SRC) {
-            usage |= vk::ImageUsageFlags::TRANSFER_SRC;
-        }
-        if desc.usage.contains(TextureUsages::COPY_DST) {
-            usage |= vk::ImageUsageFlags::TRANSFER_DST;
-        }
-        if desc.usage.contains(TextureUsages::TEXTURE_BINDING) {
-            usage |= vk::ImageUsageFlags::SAMPLED;
-        }
-        if desc.usage.contains(TextureUsages::STORAGE_BINDING) {
-            usage |= vk::ImageUsageFlags::STORAGE;
-        }
-        if desc.usage.contains(TextureUsages::RENDER_ATTACHMENT) {
-            usage |= if desc.format.is_depth_stencil_format() {
-                vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
-            } else {
-                vk::ImageUsageFlags::COLOR_ATTACHMENT
-            };
-        }
-        // Copies and clears work on any image here.
-        usage |= vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
-        let extent = vk::Extent3D { width: desc.size.width.max(1), height: desc.size.height.max(1), depth: 1 };
-        let image = must(
-            vkg::Image::new(&s.ctx, extent, desc.mip_level_count, desc.size.depth_or_array_layers.max(1), format, usage, desc.label.unwrap_or("texture")),
-            "create texture",
-        );
-        let aspect = image.aspect();
-        let raw = image.raw;
-        s.with_pending(|r, _| r.layout(raw, aspect, vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL));
+        let imp = match &self.be {
+            Be::Vk(s) => vk_create_texture(s, desc),
+            #[cfg(windows)]
+            Be::Dx(s) => TexImp::Dx { tex: dxb::create_texture(s, desc), shared: s.clone() },
+        };
         Texture {
             inner: Arc::new(TextureInner {
-                image: Some(image),
-                swap: None,
                 size: desc.size,
                 format: desc.format,
                 usage: desc.usage,
                 mips: desc.mip_level_count.max(1),
                 dimension: desc.dimension,
-                shared: s.clone(),
+                imp,
             }),
         }
     }
 
     pub fn create_buffer(&self, desc: &BufferDescriptor) -> Buffer {
-        let s = &self.shared;
-        let mut usage = vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
-        if desc.usage.contains(BufferUsages::INDEX) {
-            usage |= vk::BufferUsageFlags::INDEX_BUFFER;
-        }
-        if desc.usage.contains(BufferUsages::VERTEX) {
-            usage |= vk::BufferUsageFlags::VERTEX_BUFFER;
-        }
-        if desc.usage.contains(BufferUsages::UNIFORM) {
-            usage |= vk::BufferUsageFlags::UNIFORM_BUFFER;
-        }
-        if desc.usage.contains(BufferUsages::STORAGE) {
-            usage |= vk::BufferUsageFlags::STORAGE_BUFFER;
-        }
-        if desc.usage.contains(BufferUsages::INDIRECT) {
-            usage |= vk::BufferUsageFlags::INDIRECT_BUFFER;
-        }
-        let location = if desc.usage.contains(BufferUsages::MAP_READ) {
-            vkg::MemoryLocation::GpuToCpu
-        } else if desc.usage.contains(BufferUsages::MAP_WRITE) || desc.mapped_at_creation {
-            vkg::MemoryLocation::CpuToGpu
-        } else {
-            vkg::MemoryLocation::GpuOnly
+        let imp = match &self.be {
+            Be::Vk(s) => vk_create_buffer(s, desc),
+            #[cfg(windows)]
+            Be::Dx(s) => BufImp::Dx { buf: Some(dxb::create_buffer(s, desc)), shared: s.clone() },
         };
-        let buf = must(vkg::Buffer::new(&s.ctx, desc.size, usage, location, desc.label.unwrap_or("buffer")), "create buffer");
-        Buffer {
-            inner: Arc::new(BufferInner {
-                buf,
-                size: desc.size,
-                usage: desc.usage,
-                written: Mutex::new(None),
-                shared: s.clone(),
-            }),
-        }
+        Buffer { inner: Arc::new(BufferInner { size: desc.size, usage: desc.usage, written: Mutex::new(None), imp }) }
     }
 
     pub fn create_sampler(&self, desc: &SamplerDescriptor) -> Sampler {
-        let am = |a: AddressMode| match a {
-            AddressMode::ClampToEdge => vk::SamplerAddressMode::CLAMP_TO_EDGE,
-            AddressMode::Repeat => vk::SamplerAddressMode::REPEAT,
-            AddressMode::MirrorRepeat => vk::SamplerAddressMode::MIRRORED_REPEAT,
-            AddressMode::ClampToBorder => vk::SamplerAddressMode::CLAMP_TO_BORDER,
-        };
-        let f = |m: FilterMode| if m == FilterMode::Linear { vk::Filter::LINEAR } else { vk::Filter::NEAREST };
-        let mut ci = vk::SamplerCreateInfo::default()
-            .mag_filter(f(desc.mag_filter))
-            .min_filter(f(desc.min_filter))
-            .mipmap_mode(if desc.mipmap_filter == MipmapFilterMode::Linear {
-                vk::SamplerMipmapMode::LINEAR
-            } else {
-                vk::SamplerMipmapMode::NEAREST
-            })
-            .address_mode_u(am(desc.address_mode_u))
-            .address_mode_v(am(desc.address_mode_v))
-            .address_mode_w(am(desc.address_mode_w))
-            .min_lod(desc.lod_min_clamp)
-            .max_lod(desc.lod_max_clamp)
-            .border_color(match desc.border_color {
-                Some(SamplerBorderColor::OpaqueBlack) => vk::BorderColor::FLOAT_OPAQUE_BLACK,
-                Some(SamplerBorderColor::OpaqueWhite) => vk::BorderColor::FLOAT_OPAQUE_WHITE,
-                _ => vk::BorderColor::FLOAT_TRANSPARENT_BLACK,
-            });
-        if desc.anisotropy_clamp > 1 {
-            ci = ci.anisotropy_enable(true).max_anisotropy(desc.anisotropy_clamp as f32);
+        match &self.be {
+            Be::Vk(s) => Sampler { inner: Arc::new(SamplerImp::Vk(vk_create_sampler(s, desc))) },
+            #[cfg(windows)]
+            Be::Dx(s) => Sampler { inner: Arc::new(SamplerImp::Dx(dxb::create_sampler(s, desc))) },
         }
-        if let Some(c) = desc.compare {
-            ci = ci.compare_enable(true).compare_op(vk_compare(c));
-        }
-        Sampler { inner: Arc::new(must(vkg::Sampler::new(&self.shared.ctx, &ci), "create sampler")) }
     }
 
     pub fn create_shader_module(&self, desc: ShaderModuleDescriptor) -> ShaderModule {
@@ -530,12 +545,12 @@ impl Device {
     }
 
     pub fn create_bind_group_layout(&self, desc: &BindGroupLayoutDescriptor) -> BindGroupLayout {
-        BindGroupLayout { inner: Arc::new(make_set_layout(&self.shared, desc.entries)) }
+        BindGroupLayout { inner: Arc::new(make_set_layout(&self.be, desc.entries)) }
     }
 
     pub fn create_pipeline_layout(&self, desc: &PipelineLayoutDescriptor) -> PipelineLayout {
         let groups: Vec<Option<BindGroupLayout>> = desc.bind_group_layouts.iter().map(|g| g.cloned()).collect();
-        PipelineLayout { inner: Arc::new(make_pipeline_layout(&self.shared, groups, desc.immediate_size)) }
+        PipelineLayout { inner: Arc::new(make_pipeline_layout(&self.be, groups, desc.immediate_size)) }
     }
 
     fn layout_for(&self, layout: Option<&PipelineLayout>, stages: &[(&shader::Parsed, ShaderStages, &str)]) -> Arc<PipelineLayoutInner> {
@@ -544,15 +559,14 @@ impl Device {
             None => {
                 let groups = shader::derive_layouts(stages)
                     .into_iter()
-                    .map(|entries| Some(BindGroupLayout { inner: Arc::new(make_set_layout(&self.shared, &entries)) }))
+                    .map(|entries| Some(BindGroupLayout { inner: Arc::new(make_set_layout(&self.be, &entries)) }))
                     .collect();
-                Arc::new(make_pipeline_layout(&self.shared, groups, 0))
+                Arc::new(make_pipeline_layout(&self.be, groups, 0))
             }
         }
     }
 
     pub fn create_render_pipeline(&self, desc: &RenderPipelineDescriptor) -> RenderPipeline {
-        let s = &self.shared;
         let vs_mod = &desc.vertex.module.inner;
         let vs_entry = must_s(shader::entry_name(vs_mod, ShaderStages::VERTEX, desc.vertex.entry_point));
         let fs = desc.fragment.as_ref().map(|f| {
@@ -564,154 +578,312 @@ impl Device {
             stages.push((&f.module.inner, ShaderStages::FRAGMENT, e.as_str()));
         }
         let layout = self.layout_for(desc.layout, &stages);
-        let vs_words = must_s(shader::spirv(vs_mod, ShaderStages::VERTEX, &vs_entry, s.robust_image));
-        let vs = must(vkg::Module::new(&s.ctx, &vs_words), "vertex shader");
-        let fs_mod = fs.as_ref().map(|(f, e)| {
-            let words = must_s(shader::spirv(&f.module.inner, ShaderStages::FRAGMENT, e, s.robust_image));
-            must(vkg::Module::new(&s.ctx, &words), "fragment shader")
-        });
-        let vs_name = std::ffi::CString::new(vs_entry.clone()).unwrap();
-        let fs_name = fs.as_ref().map(|(_, e)| std::ffi::CString::new(e.clone()).unwrap());
-        let mut bindings = Vec::new();
-        let mut attrs = Vec::new();
-        for (slot, b) in desc.vertex.buffers.iter().enumerate() {
-            let Some(b) = b else { continue };
-            bindings.push(vk::VertexInputBindingDescription {
-                binding: slot as u32,
-                stride: b.array_stride as u32,
-                input_rate: if b.step_mode == VertexStepMode::Instance { vk::VertexInputRate::INSTANCE } else { vk::VertexInputRate::VERTEX },
-            });
-            for a in b.attributes {
-                attrs.push(vk::VertexInputAttributeDescription {
-                    location: a.shader_location,
-                    binding: slot as u32,
-                    format: vk_vertex_format(a.format),
-                    offset: a.offset as u32,
-                });
-            }
-        }
-        let mut color_formats = Vec::new();
-        let mut blends = Vec::new();
-        if let Some((f, _)) = &fs {
-            for t in f.targets {
-                match t {
-                    Some(t) => {
-                        color_formats.push(vk_format(t.format));
-                        blends.push(vk_blend(t.blend, t.write_mask));
-                    }
-                    None => {
-                        color_formats.push(vk::Format::UNDEFINED);
-                        blends.push(vk::PipelineColorBlendAttachmentState::default());
-                    }
-                }
-            }
-        }
-        let (depth_format, depth_test, depth_write, depth_compare, depth_bias) = match &desc.depth_stencil {
-            Some(d) => {
-                let cmp = d.depth_compare.unwrap_or(CompareFunction::Always);
-                let bias = (d.bias.constant != 0 || d.bias.slope_scale != 0.0).then_some((d.bias.constant as f32, d.bias.clamp, d.bias.slope_scale));
-                (vk_format(d.format), true, d.depth_write_enabled.unwrap_or(false), vk_compare(cmp), bias)
-            }
-            None => (vk::Format::UNDEFINED, false, false, vk::CompareOp::ALWAYS, None),
+        hlsl_check(&stages, desc.label);
+        let imp = match &self.be {
+            Be::Vk(s) => PipeImp::Vk(vk_render_pipeline(s, desc, &layout, &vs_entry, fs.as_ref().map(|(f, e)| (*f, e.as_str())))),
+            #[cfg(windows)]
+            Be::Dx(s) => PipeImp::Dx(dxb::render_pipeline(s, desc, &layout, &vs_entry, fs.as_ref().map(|(f, e)| (*f, e.as_str())))),
         };
-        let p = &desc.primitive;
-        let info = vkg::GraphicsInfo {
-            layout: layout.layout.raw,
-            vertex: (vs.raw, vs_name.as_c_str()),
-            fragment: fs_mod.as_ref().zip(fs_name.as_ref()).map(|(m, n)| (m.raw, n.as_c_str())),
-            vertex_bindings: &bindings,
-            vertex_attributes: &attrs,
-            topology: match p.topology {
-                PrimitiveTopology::PointList => vk::PrimitiveTopology::POINT_LIST,
-                PrimitiveTopology::LineList => vk::PrimitiveTopology::LINE_LIST,
-                PrimitiveTopology::LineStrip => vk::PrimitiveTopology::LINE_STRIP,
-                PrimitiveTopology::TriangleList => vk::PrimitiveTopology::TRIANGLE_LIST,
-                PrimitiveTopology::TriangleStrip => vk::PrimitiveTopology::TRIANGLE_STRIP,
-            },
-            cull: match p.cull_mode {
-                None => vk::CullModeFlags::NONE,
-                Some(Face::Front) => vk::CullModeFlags::FRONT,
-                Some(Face::Back) => vk::CullModeFlags::BACK,
-            },
-            // The flipped viewport mirrors winding, as in wgpu-hal.
-            front_face: if p.front_face == FrontFace::Ccw { vk::FrontFace::COUNTER_CLOCKWISE } else { vk::FrontFace::CLOCKWISE },
-            polygon: match p.polygon_mode {
-                PolygonMode::Fill => vk::PolygonMode::FILL,
-                PolygonMode::Line => vk::PolygonMode::LINE,
-                PolygonMode::Point => vk::PolygonMode::POINT,
-            },
-            depth_clamp: p.unclipped_depth,
-            color_formats: &color_formats,
-            blends: &blends,
-            depth_format,
-            depth_test,
-            depth_write,
-            depth_compare,
-            depth_bias,
-        };
-        let pipe = must(vkg::Pipeline::graphics(&s.ctx, &info), desc.label.unwrap_or("render pipeline"));
-        RenderPipeline { inner: Arc::new(PipelineInner { pipe, layout }) }
+        RenderPipeline { inner: Arc::new(PipelineInner { imp, layout }) }
     }
 
     pub fn create_compute_pipeline(&self, desc: &ComputePipelineDescriptor) -> ComputePipeline {
-        let s = &self.shared;
         let m = &desc.module.inner;
         let entry = must_s(shader::entry_name(m, ShaderStages::COMPUTE, desc.entry_point));
         let layout = self.layout_for(desc.layout, &[(m, ShaderStages::COMPUTE, entry.as_str())]);
-        let words = must_s(shader::spirv(m, ShaderStages::COMPUTE, &entry, s.robust_image));
-        let module = must(vkg::Module::new(&s.ctx, &words), "compute shader");
-        let name = std::ffi::CString::new(entry).unwrap();
-        let pipe = must(vkg::Pipeline::compute(&s.ctx, layout.layout.raw, module.raw, &name), desc.label.unwrap_or("compute pipeline"));
-        ComputePipeline { inner: Arc::new(PipelineInner { pipe, layout }) }
+        hlsl_check(&[(m, ShaderStages::COMPUTE, entry.as_str())], desc.label);
+        let imp = match &self.be {
+            Be::Vk(s) => {
+                let words = must_s(shader::spirv(m, ShaderStages::COMPUTE, &entry, s.robust_image));
+                let module = must(vkg::Module::new(&s.ctx, &words), "compute shader");
+                let name = std::ffi::CString::new(entry).unwrap();
+                let LayoutImp::Vk(pl) = &layout.imp else { unreachable!("Vulkan layout on a Vulkan device") };
+                PipeImp::Vk(must(vkg::Pipeline::compute(&s.ctx, pl.raw, module.raw, &name), desc.label.unwrap_or("compute pipeline")))
+            }
+            #[cfg(windows)]
+            Be::Dx(s) => PipeImp::Dx(dxb::compute_pipeline(s, desc, &layout, &entry)),
+        };
+        ComputePipeline { inner: Arc::new(PipelineInner { imp, layout }) }
     }
 
     pub fn create_bind_group(&self, desc: &BindGroupDescriptor) -> BindGroup {
-        let s = &self.shared;
-        let l = &desc.layout.inner;
-        let set = must(s.sets.alloc(l.raw.raw), "allocate bind group");
-        let mut writes = Vec::with_capacity(desc.entries.len());
-        let mut keep: Vec<Keep> = vec![desc.layout.inner.clone()];
-        for e in desc.entries {
-            let ty = l.entries.iter().find(|x| x.binding == e.binding).map(|x| x.ty);
-            match &e.resource {
-                BindingResource::Buffer(b) => {
-                    let (dt, _) = match ty {
-                        Some(BindingType::Buffer { ty: BufferBindingType::Uniform, has_dynamic_offset, .. }) => {
-                            (if has_dynamic_offset { vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC } else { vk::DescriptorType::UNIFORM_BUFFER }, ())
-                        }
-                        Some(BindingType::Buffer { has_dynamic_offset, .. }) => {
-                            (if has_dynamic_offset { vk::DescriptorType::STORAGE_BUFFER_DYNAMIC } else { vk::DescriptorType::STORAGE_BUFFER }, ())
-                        }
-                        _ => (vk::DescriptorType::UNIFORM_BUFFER, ()),
-                    };
-                    let range = b.size.map_or(b.buffer.inner.size - b.offset, |s| s.get());
-                    writes.push(vkg::SetWrite::Buffer { binding: e.binding, ty: dt, buffer: b.buffer.inner.buf.raw, offset: b.offset, range });
-                    keep.push(b.buffer.inner.clone());
-                }
-                BindingResource::Sampler(smp) => {
-                    writes.push(vkg::SetWrite::Sampler { binding: e.binding, sampler: smp.inner.raw });
-                    keep.push(smp.inner.clone());
-                }
-                BindingResource::TextureView(v) => {
-                    let dt = match ty {
-                        Some(BindingType::StorageTexture { .. }) => vk::DescriptorType::STORAGE_IMAGE,
-                        _ => vk::DescriptorType::SAMPLED_IMAGE,
-                    };
-                    writes.push(vkg::SetWrite::Image { binding: e.binding, ty: dt, view: v.inner.view.raw });
-                    keep.push(v.inner.clone());
-                }
-            }
+        match &self.be {
+            Be::Vk(s) => vk_bind_group(s, desc),
+            #[cfg(windows)]
+            Be::Dx(s) => dxb::bind_group(s, desc),
         }
-        set.write(&writes);
-        BindGroup { inner: Arc::new(BindGroupInner { set, _keep: keep }) }
     }
 
     pub fn create_command_encoder(&self, _desc: &CommandEncoderDescriptor) -> CommandEncoder {
-        CommandEncoder { shared: self.shared.clone(), cb: None, keep: Arc::new(Mutex::new(Vec::new())), signals: Vec::new() }
+        let imp = match &self.be {
+            Be::Vk(s) => EncImp::Vk { shared: s.clone(), cb: None, signals: Vec::new() },
+            #[cfg(windows)]
+            Be::Dx(s) => EncImp::Dx(dxb::Enc::new(s.clone())),
+        };
+        CommandEncoder { keep: Arc::new(Mutex::new(Vec::new())), imp }
     }
 
     pub fn create_query_set(&self, desc: &QuerySetDescriptor) -> QuerySet {
-        QuerySet { inner: Arc::new(must(vkg::QueryPool::timestamps(&self.shared.ctx, desc.count), "create query set")) }
+        match &self.be {
+            Be::Vk(s) => QuerySet { inner: Arc::new(QueryImp::Vk(must(vkg::QueryPool::timestamps(&s.ctx, desc.count), "create query set"))) },
+            #[cfg(windows)]
+            Be::Dx(s) => QuerySet { inner: Arc::new(QueryImp::Dx(dxb::query_set(s, desc.count))) },
+        }
+    }
+}
+
+fn vk_create_texture(s: &Arc<Shared>, desc: &TextureDescriptor) -> TexImp {
+    let format = vk_format(desc.format);
+    let mut usage = vk::ImageUsageFlags::empty();
+    if desc.usage.contains(TextureUsages::COPY_SRC) {
+        usage |= vk::ImageUsageFlags::TRANSFER_SRC;
+    }
+    if desc.usage.contains(TextureUsages::COPY_DST) {
+        usage |= vk::ImageUsageFlags::TRANSFER_DST;
+    }
+    if desc.usage.contains(TextureUsages::TEXTURE_BINDING) {
+        usage |= vk::ImageUsageFlags::SAMPLED;
+    }
+    if desc.usage.contains(TextureUsages::STORAGE_BINDING) {
+        usage |= vk::ImageUsageFlags::STORAGE;
+    }
+    if desc.usage.contains(TextureUsages::RENDER_ATTACHMENT) {
+        usage |= if desc.format.is_depth_stencil_format() {
+            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+        } else {
+            vk::ImageUsageFlags::COLOR_ATTACHMENT
+        };
+    }
+    // Copies and clears work on any image here.
+    usage |= vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
+    let extent = vk::Extent3D { width: desc.size.width.max(1), height: desc.size.height.max(1), depth: 1 };
+    let image = must(
+        vkg::Image::new(&s.ctx, extent, desc.mip_level_count, desc.size.depth_or_array_layers.max(1), format, usage, desc.label.unwrap_or("texture")),
+        "create texture",
+    );
+    let aspect = image.aspect();
+    let raw = image.raw;
+    s.with_pending(|r, _| r.layout(raw, aspect, vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL));
+    TexImp::Vk { image: Some(image), swap: None, shared: s.clone() }
+}
+
+fn vk_create_buffer(s: &Arc<Shared>, desc: &BufferDescriptor) -> BufImp {
+    let mut usage = vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
+    if desc.usage.contains(BufferUsages::INDEX) {
+        usage |= vk::BufferUsageFlags::INDEX_BUFFER;
+    }
+    if desc.usage.contains(BufferUsages::VERTEX) {
+        usage |= vk::BufferUsageFlags::VERTEX_BUFFER;
+    }
+    if desc.usage.contains(BufferUsages::UNIFORM) {
+        usage |= vk::BufferUsageFlags::UNIFORM_BUFFER;
+    }
+    if desc.usage.contains(BufferUsages::STORAGE) {
+        usage |= vk::BufferUsageFlags::STORAGE_BUFFER;
+    }
+    if desc.usage.contains(BufferUsages::INDIRECT) {
+        usage |= vk::BufferUsageFlags::INDIRECT_BUFFER;
+    }
+    let location = if desc.usage.contains(BufferUsages::MAP_READ) {
+        vkg::MemoryLocation::GpuToCpu
+    } else if desc.usage.contains(BufferUsages::MAP_WRITE) || desc.mapped_at_creation {
+        vkg::MemoryLocation::CpuToGpu
+    } else {
+        vkg::MemoryLocation::GpuOnly
+    };
+    let buf = must(vkg::Buffer::new(&s.ctx, desc.size, usage, location, desc.label.unwrap_or("buffer")), "create buffer");
+    BufImp::Vk { buf, shared: s.clone() }
+}
+
+fn vk_create_sampler(s: &Arc<Shared>, desc: &SamplerDescriptor) -> vkg::Sampler {
+    let am = |a: AddressMode| match a {
+        AddressMode::ClampToEdge => vk::SamplerAddressMode::CLAMP_TO_EDGE,
+        AddressMode::Repeat => vk::SamplerAddressMode::REPEAT,
+        AddressMode::MirrorRepeat => vk::SamplerAddressMode::MIRRORED_REPEAT,
+        AddressMode::ClampToBorder => vk::SamplerAddressMode::CLAMP_TO_BORDER,
+    };
+    let f = |m: FilterMode| if m == FilterMode::Linear { vk::Filter::LINEAR } else { vk::Filter::NEAREST };
+    let mut ci = vk::SamplerCreateInfo::default()
+        .mag_filter(f(desc.mag_filter))
+        .min_filter(f(desc.min_filter))
+        .mipmap_mode(if desc.mipmap_filter == MipmapFilterMode::Linear {
+            vk::SamplerMipmapMode::LINEAR
+        } else {
+            vk::SamplerMipmapMode::NEAREST
+        })
+        .address_mode_u(am(desc.address_mode_u))
+        .address_mode_v(am(desc.address_mode_v))
+        .address_mode_w(am(desc.address_mode_w))
+        .min_lod(desc.lod_min_clamp)
+        .max_lod(desc.lod_max_clamp)
+        .border_color(match desc.border_color {
+            Some(SamplerBorderColor::OpaqueBlack) => vk::BorderColor::FLOAT_OPAQUE_BLACK,
+            Some(SamplerBorderColor::OpaqueWhite) => vk::BorderColor::FLOAT_OPAQUE_WHITE,
+            _ => vk::BorderColor::FLOAT_TRANSPARENT_BLACK,
+        });
+    if desc.anisotropy_clamp > 1 {
+        ci = ci.anisotropy_enable(true).max_anisotropy(desc.anisotropy_clamp as f32);
+    }
+    if let Some(c) = desc.compare {
+        ci = ci.compare_enable(true).compare_op(vk_compare(c));
+    }
+    must(vkg::Sampler::new(&s.ctx, &ci), "create sampler")
+}
+
+fn vk_render_pipeline(s: &Arc<Shared>, desc: &RenderPipelineDescriptor, layout: &PipelineLayoutInner, vs_entry: &str, fs: Option<(&FragmentState, &str)>) -> vkg::Pipeline {
+    let vs_mod = &desc.vertex.module.inner;
+    let vs_words = must_s(shader::spirv(vs_mod, ShaderStages::VERTEX, vs_entry, s.robust_image));
+    let vs = must(vkg::Module::new(&s.ctx, &vs_words), "vertex shader");
+    let fs_mod = fs.as_ref().map(|(f, e)| {
+        let words = must_s(shader::spirv(&f.module.inner, ShaderStages::FRAGMENT, e, s.robust_image));
+        must(vkg::Module::new(&s.ctx, &words), "fragment shader")
+    });
+    let vs_name = std::ffi::CString::new(vs_entry).unwrap();
+    let fs_name = fs.as_ref().map(|(_, e)| std::ffi::CString::new(*e).unwrap());
+    let mut bindings = Vec::new();
+    let mut attrs = Vec::new();
+    for (slot, b) in desc.vertex.buffers.iter().enumerate() {
+        let Some(b) = b else { continue };
+        bindings.push(vk::VertexInputBindingDescription {
+            binding: slot as u32,
+            stride: b.array_stride as u32,
+            input_rate: if b.step_mode == VertexStepMode::Instance { vk::VertexInputRate::INSTANCE } else { vk::VertexInputRate::VERTEX },
+        });
+        for a in b.attributes {
+            attrs.push(vk::VertexInputAttributeDescription {
+                location: a.shader_location,
+                binding: slot as u32,
+                format: vk_vertex_format(a.format),
+                offset: a.offset as u32,
+            });
+        }
+    }
+    let mut color_formats = Vec::new();
+    let mut blends = Vec::new();
+    if let Some((f, _)) = &fs {
+        for t in f.targets {
+            match t {
+                Some(t) => {
+                    color_formats.push(vk_format(t.format));
+                    blends.push(vk_blend(t.blend, t.write_mask));
+                }
+                None => {
+                    color_formats.push(vk::Format::UNDEFINED);
+                    blends.push(vk::PipelineColorBlendAttachmentState::default());
+                }
+            }
+        }
+    }
+    let (depth_format, depth_test, depth_write, depth_compare, depth_bias) = match &desc.depth_stencil {
+        Some(d) => {
+            let cmp = d.depth_compare.unwrap_or(CompareFunction::Always);
+            let bias = (d.bias.constant != 0 || d.bias.slope_scale != 0.0).then_some((d.bias.constant as f32, d.bias.clamp, d.bias.slope_scale));
+            (vk_format(d.format), true, d.depth_write_enabled.unwrap_or(false), vk_compare(cmp), bias)
+        }
+        None => (vk::Format::UNDEFINED, false, false, vk::CompareOp::ALWAYS, None),
+    };
+    let p = &desc.primitive;
+    let LayoutImp::Vk(pl) = &layout.imp else { unreachable!("Vulkan layout on a Vulkan device") };
+    let info = vkg::GraphicsInfo {
+        layout: pl.raw,
+        vertex: (vs.raw, vs_name.as_c_str()),
+        fragment: fs_mod.as_ref().zip(fs_name.as_ref()).map(|(m, n)| (m.raw, n.as_c_str())),
+        vertex_bindings: &bindings,
+        vertex_attributes: &attrs,
+        topology: match p.topology {
+            PrimitiveTopology::PointList => vk::PrimitiveTopology::POINT_LIST,
+            PrimitiveTopology::LineList => vk::PrimitiveTopology::LINE_LIST,
+            PrimitiveTopology::LineStrip => vk::PrimitiveTopology::LINE_STRIP,
+            PrimitiveTopology::TriangleList => vk::PrimitiveTopology::TRIANGLE_LIST,
+            PrimitiveTopology::TriangleStrip => vk::PrimitiveTopology::TRIANGLE_STRIP,
+        },
+        cull: match p.cull_mode {
+            None => vk::CullModeFlags::NONE,
+            Some(Face::Front) => vk::CullModeFlags::FRONT,
+            Some(Face::Back) => vk::CullModeFlags::BACK,
+        },
+        // The flipped viewport mirrors winding, as in wgpu-hal.
+        front_face: if p.front_face == FrontFace::Ccw { vk::FrontFace::COUNTER_CLOCKWISE } else { vk::FrontFace::CLOCKWISE },
+        polygon: match p.polygon_mode {
+            PolygonMode::Fill => vk::PolygonMode::FILL,
+            PolygonMode::Line => vk::PolygonMode::LINE,
+            PolygonMode::Point => vk::PolygonMode::POINT,
+        },
+        depth_clamp: p.unclipped_depth,
+        color_formats: &color_formats,
+        blends: &blends,
+        depth_format,
+        depth_test,
+        depth_write,
+        depth_compare,
+        depth_bias,
+    };
+    must(vkg::Pipeline::graphics(&s.ctx, &info), desc.label.unwrap_or("render pipeline"))
+}
+
+fn vk_bind_group(s: &Arc<Shared>, desc: &BindGroupDescriptor) -> BindGroup {
+    let l = &desc.layout.inner;
+    let SetLayoutImp::Vk(raw_layout) = &l.imp else { panic!("sor-gpu: bind group layout of another device") };
+    let set = must(s.sets.alloc(raw_layout.raw), "allocate bind group");
+    let mut writes = Vec::with_capacity(desc.entries.len());
+    let mut keep: Vec<Keep> = vec![desc.layout.inner.clone()];
+    for e in desc.entries {
+        let ty = l.entries.iter().find(|x| x.binding == e.binding).map(|x| x.ty);
+        match &e.resource {
+            BindingResource::Buffer(b) => {
+                let dt = match ty {
+                    Some(BindingType::Buffer { ty: BufferBindingType::Uniform, has_dynamic_offset, .. }) => {
+                        if has_dynamic_offset {
+                            vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC
+                        } else {
+                            vk::DescriptorType::UNIFORM_BUFFER
+                        }
+                    }
+                    Some(BindingType::Buffer { has_dynamic_offset, .. }) => {
+                        if has_dynamic_offset {
+                            vk::DescriptorType::STORAGE_BUFFER_DYNAMIC
+                        } else {
+                            vk::DescriptorType::STORAGE_BUFFER
+                        }
+                    }
+                    _ => vk::DescriptorType::UNIFORM_BUFFER,
+                };
+                let range = b.size.map_or(b.buffer.inner.size - b.offset, |s| s.get());
+                writes.push(vkg::SetWrite::Buffer { binding: e.binding, ty: dt, buffer: b.buffer.raw_vk(), offset: b.offset, range });
+                keep.push(b.buffer.inner.clone());
+            }
+            BindingResource::Sampler(smp) => {
+                writes.push(vkg::SetWrite::Sampler { binding: e.binding, sampler: smp.raw_vk() });
+                keep.push(smp.inner.clone());
+            }
+            BindingResource::TextureView(v) => {
+                let dt = match ty {
+                    Some(BindingType::StorageTexture { .. }) => vk::DescriptorType::STORAGE_IMAGE,
+                    _ => vk::DescriptorType::SAMPLED_IMAGE,
+                };
+                writes.push(vkg::SetWrite::Image { binding: e.binding, ty: dt, view: v.raw_vk() });
+                keep.push(v.inner.clone());
+            }
+        }
+    }
+    set.write(&writes);
+    BindGroup { inner: Arc::new(BindGroupInner { imp: GroupImp::Vk(set), _keep: keep }) }
+}
+
+/// `SOR_GPU_HLSL_CHECK=1`: also translate every pipeline's shaders to
+/// HLSL (as Direct3D 12 would) and report failures, on any API: finds
+/// shaders the D3D12 backend can't take while running on Vulkan.
+fn hlsl_check(stages: &[(&shader::Parsed, ShaderStages, &str)], label: Label) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("SOR_GPU_HLSL_CHECK").is_ok_and(|v| v == "1")) {
+        return;
+    }
+    for (p, st, e) in stages {
+        for sm in [Some(7), None] {
+            if let Err(err) = shader::hlsl(p, *st, e, sm) {
+                eprintln!("sor-gpu HLSL check: {} {e} ({sm:?}): {err}", label.unwrap_or("pipeline"));
+            }
+        }
     }
 }
 
@@ -726,37 +898,70 @@ impl Queue {
     /// The timeline semaphore that reaches `SubmissionIndex.0` when that
     /// submission is done (for native code waiting on GPU work).
     pub fn raw_vk_timeline(&self) -> vk::Semaphore {
-        self.shared.queue.timeline()
+        match &self.be {
+            Be::Vk(s) => s.queue.timeline(),
+            #[cfg(windows)]
+            Be::Dx(_) => vk::Semaphore::null(),
+        }
+    }
+
+    /// The fence that reaches `SubmissionIndex.0` when that submission is
+    /// done (Direct3D 12).
+    #[cfg(windows)]
+    pub fn raw_dx12_fence(&self) -> Option<rhi_dx12::windows::Win32::Graphics::Direct3D12::ID3D12Fence> {
+        match &self.be {
+            Be::Vk(_) => None,
+            Be::Dx(s) => Some(s.queue.fence().clone()),
+        }
     }
 
     pub fn submit<I: IntoIterator<Item = CommandBuffer>>(&self, cbs: I) -> SubmissionIndex {
-        SubmissionIndex(self.shared.submit_inner(cbs.into_iter().collect(), &[]))
+        match &self.be {
+            Be::Vk(s) => {
+                let user = cbs
+                    .into_iter()
+                    .map(|c| match c.imp {
+                        CbImp::Vk { cb, signals } => (cb, c.keep, signals),
+                        #[cfg(windows)]
+                        CbImp::Dx(_) => panic!("sor-gpu: Direct3D 12 commands on a Vulkan queue"),
+                    })
+                    .collect();
+                SubmissionIndex(s.submit_inner(user, &[]))
+            }
+            #[cfg(windows)]
+            Be::Dx(s) => SubmissionIndex(dxb::submit(s, cbs.into_iter().collect())),
+        }
     }
 
     /// Nanoseconds per timestamp tick.
     pub fn get_timestamp_period(&self) -> f32 {
-        self.shared.timestamp_period
+        match &self.be {
+            Be::Vk(s) => s.timestamp_period,
+            #[cfg(windows)]
+            Be::Dx(s) => s.queue.timestamp_period(),
+        }
     }
 
     pub fn write_buffer(&self, buffer: &Buffer, offset: BufferAddress, data: &[u8]) {
         if data.is_empty() {
             return;
         }
-        let s = &self.shared;
-        let b = &buffer.inner;
-        if b.buf.is_mapped() && !b.usage.contains(BufferUsages::MAP_READ) {
-            // Host-visible: still ordered with earlier GPU reads by going
-            // through a copy, like everything else.
-        }
+        let s = match &self.be {
+            Be::Vk(s) => s,
+            #[cfg(windows)]
+            Be::Dx(s) => return dxb::write_buffer(s, buffer, offset, data),
+        };
+        let BufImp::Vk { buf, .. } = &buffer.inner.imp else { panic!("sor-gpu: buffer of another device") };
         let staging = must(
             vkg::Buffer::new(&s.ctx, data.len() as u64, vk::BufferUsageFlags::TRANSFER_SRC, vkg::MemoryLocation::CpuToGpu, "write_buffer staging"),
             "staging buffer",
         );
         staging.write(0, data);
         let staging = Arc::new(staging);
+        let dst = buf.raw;
         s.with_pending(|r, keep| {
             r.barrier();
-            r.copy_buffer(staging.raw, 0, b.buf.raw, offset, data.len() as u64);
+            r.copy_buffer(staging.raw, 0, dst, offset, data.len() as u64);
             keep.push(staging.clone());
             keep.push(buffer.inner.clone());
         });
@@ -766,7 +971,11 @@ impl Queue {
         if data.is_empty() || size.width == 0 || size.height == 0 {
             return;
         }
-        let s = &self.shared;
+        let s = match &self.be {
+            Be::Vk(s) => s,
+            #[cfg(windows)]
+            Be::Dx(s) => return dxb::write_texture(s, dst, data, layout, size),
+        };
         let t = &dst.texture.inner;
         let bpp = t.format.block_copy_size(None).unwrap_or(4);
         let bpr = layout.bytes_per_row.unwrap_or(size.width * bpp);
@@ -836,24 +1045,36 @@ impl Default for TextureDescriptor<'_> {
     }
 }
 
+enum TexImp {
+    Vk {
+        image: Option<vkg::Image>,
+        /// A swapchain image (not owned).
+        swap: Option<vk::Image>,
+        shared: Arc<Shared>,
+    },
+    #[cfg(windows)]
+    Dx { tex: rhi_dx12::gpu::Texture, shared: Arc<dxb::Shared> },
+}
+
 struct TextureInner {
-    image: Option<vkg::Image>,
-    /// A swapchain image (not owned).
-    swap: Option<vk::Image>,
     size: Extent3d,
     format: TextureFormat,
     usage: TextureUsages,
     mips: u32,
     dimension: TextureDimension,
-    shared: Arc<Shared>,
+    imp: TexImp,
 }
 
 impl TextureInner {
     fn raw(&self) -> vk::Image {
-        self.image.as_ref().map_or_else(|| self.swap.unwrap_or_default(), |i| i.raw)
+        match &self.imp {
+            TexImp::Vk { image, swap, .. } => image.as_ref().map_or_else(|| swap.unwrap_or_default(), |i| i.raw),
+            #[cfg(windows)]
+            TexImp::Dx { .. } => vk::Image::null(),
+        }
     }
-}
 
+}
 /// A texture.
 #[derive(Clone)]
 pub struct Texture {
@@ -882,17 +1103,21 @@ impl Texture {
     pub fn create_view(&self, desc: &TextureViewDescriptor) -> TextureView {
         let t = &self.inner;
         let format = desc.format.unwrap_or(t.format);
-        let aspect = aspect_vk(format, desc.aspect);
         let mips = desc.mip_level_count.unwrap_or(t.mips - desc.base_mip_level);
         let layers = desc.array_layer_count.unwrap_or(t.size.depth_or_array_layers.max(1) - desc.base_array_layer);
-        let view = must(
-            vkg::View::new(&t.shared.ctx, t.raw(), vk_format(format), aspect, desc.base_mip_level, mips, desc.base_array_layer, layers),
-            "create view",
-        );
+        let imp = match &t.imp {
+            TexImp::Vk { shared, .. } => {
+                let aspect = aspect_vk(format, desc.aspect);
+                ViewImp::Vk(must(
+                    vkg::View::new(&shared.ctx, t.raw(), vk_format(format), aspect, desc.base_mip_level, mips, desc.base_array_layer, layers),
+                    "create view",
+                ))
+            }
+            #[cfg(windows)]
+            TexImp::Dx { tex, shared } => ViewImp::Dx(dxb::create_view(shared, tex, format, desc, mips, layers)),
+        };
         let ext = t.size.mip_level_size(desc.base_mip_level, t.dimension);
-        TextureView {
-            inner: Arc::new(ViewInner { view, texture: self.clone(), format, extent: vk::Extent2D { width: ext.width, height: ext.height } }),
-        }
+        TextureView { inner: Arc::new(ViewInner { imp, texture: self.clone(), format, extent: vk::Extent2D { width: ext.width, height: ext.height } }) }
     }
 
     pub fn width(&self) -> u32 {
@@ -929,14 +1154,25 @@ impl Texture {
         TexelCopyTextureInfo { texture: self, mip_level: 0, origin: Origin3d::ZERO, aspect: TextureAspect::All }
     }
 
-    /// The Vulkan image (for `sor-native-rhi`, DLSS, Streamline). It is in
-    /// `GENERAL` layout between commands.
     /// The D3D12 resource when the device runs on Direct3D 12 (`None` on
-    /// Vulkan; the D3D12 backend of sor-gpu is not built yet).
+    /// Vulkan). It rests in `D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON`
+    /// between commands (see `CommandEncoder::record_dx12`).
     #[cfg(windows)]
     pub fn raw_dx12(&self) -> Option<rhi_dx12::windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
-        None
+        match &self.inner.imp {
+            TexImp::Dx { tex, .. } => Some(tex.raw.clone()),
+            TexImp::Vk { .. } => None,
+        }
     }
+
+    /// The DXGI format of the D3D12 resource's views (Direct3D 12 only).
+    #[cfg(windows)]
+    pub fn raw_dx12_format(&self) -> rhi_dx12::windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT {
+        dxb::dx_format(self.inner.format)
+    }
+
+    /// The Vulkan image (for `sor-native-rhi`, DLSS, Streamline). It is in
+    /// `GENERAL` layout between commands. Null on Direct3D 12.
     pub fn raw_vk(&self) -> vk::Image {
         self.inner.raw()
     }
@@ -987,8 +1223,14 @@ pub struct TextureViewDescriptor<'a> {
     pub swizzle: TextureComponentSwizzle,
 }
 
+enum ViewImp {
+    Vk(vkg::View),
+    #[cfg(windows)]
+    Dx(rhi_dx12::gpu::View),
+}
+
 struct ViewInner {
-    view: vkg::View,
+    imp: ViewImp,
     texture: Texture,
     format: TextureFormat,
     extent: vk::Extent2D,
@@ -1010,9 +1252,21 @@ impl TextureView {
     pub fn texture(&self) -> &Texture {
         &self.inner.texture
     }
-    /// The Vulkan image view.
+    /// The Vulkan image view (null on Direct3D 12).
     pub fn raw_vk(&self) -> vk::ImageView {
-        self.inner.view.raw
+        match &self.inner.imp {
+            ViewImp::Vk(v) => v.raw,
+            #[cfg(windows)]
+            ViewImp::Dx(_) => vk::ImageView::null(),
+        }
+    }
+    /// The D3D12 view (its descriptors), on Direct3D 12.
+    #[cfg(windows)]
+    pub fn raw_dx12(&self) -> Option<&rhi_dx12::gpu::View> {
+        match &self.inner.imp {
+            ViewImp::Dx(v) => Some(v),
+            ViewImp::Vk(_) => None,
+        }
     }
     /// Size of the viewed mip.
     pub fn extent(&self) -> (u32, u32) {
@@ -1034,13 +1288,50 @@ pub struct BufferDescriptor<'a> {
     pub mapped_at_creation: bool,
 }
 
+enum BufImp {
+    Vk { buf: vkg::Buffer, shared: Arc<Shared> },
+    #[cfg(windows)]
+    /// None only while dropping (the buffer goes back to the pool).
+    Dx { buf: Option<rhi_dx12::gpu::Buffer>, shared: Arc<dxb::Shared> },
+}
+
 struct BufferInner {
-    buf: vkg::Buffer,
     size: u64,
     usage: BufferUsages,
     /// Bytes copied out by the last `get_mapped_range`.
     written: Mutex<Option<()>>,
-    shared: Arc<Shared>,
+    imp: BufImp,
+}
+
+impl Drop for BufferInner {
+    fn drop(&mut self) {
+        // Direct3D 12: the last holder is gone, so the GPU is done with it
+        // (submissions keep their buffers until they retire): reuse it.
+        #[cfg(windows)]
+        if let BufImp::Dx { buf, shared } = &mut self.imp {
+            if let Some(b) = buf.take() {
+                dxb::recycle_buffer(shared, b, self.usage);
+            }
+        }
+    }
+}
+
+impl BufferInner {
+    fn be(&self) -> Be {
+        match &self.imp {
+            BufImp::Vk { shared, .. } => Be::Vk(shared.clone()),
+            #[cfg(windows)]
+            BufImp::Dx { shared, .. } => Be::Dx(shared.clone()),
+        }
+    }
+
+    fn read(&self, offset: u64, out: &mut [u8]) -> bool {
+        match &self.imp {
+            BufImp::Vk { buf, .. } => buf.read(offset, out),
+            #[cfg(windows)]
+            BufImp::Dx { buf, .. } => buf.as_ref().is_some_and(|b| b.read(offset, out)),
+        }
+    }
 }
 
 /// A buffer.
@@ -1083,9 +1374,9 @@ impl Buffer {
     /// Calls `callback` once the GPU work submitted so far is done (on the
     /// next `Device::poll` or `Queue::submit` after that).
     pub fn map_async(&self, _mode: MapMode, _r: impl RangeBounds<BufferAddress>, callback: impl FnOnce(Result<(), BufferAsyncError>) + Send + 'static) {
-        let s = &self.inner.shared;
-        let at = s.queue.last_submitted();
-        s.maps.lock().unwrap().push((at, Box::new(callback)));
+        let be = self.inner.be();
+        let at = be.last_submitted();
+        be.maps().lock().unwrap().push((at, Box::new(callback)));
     }
     pub fn get_mapped_range(&self, r: impl RangeBounds<BufferAddress>) -> Result<BufferView, BufferAsyncError> {
         let (start, end) = range_of(r, self.inner.size);
@@ -1095,8 +1386,21 @@ impl Buffer {
         *self.inner.written.lock().unwrap() = None;
     }
     pub fn destroy(&self) {}
+    /// The Vulkan buffer (null on Direct3D 12).
     pub fn raw_vk(&self) -> vk::Buffer {
-        self.inner.buf.raw
+        match &self.inner.imp {
+            BufImp::Vk { buf, .. } => buf.raw,
+            #[cfg(windows)]
+            BufImp::Dx { .. } => vk::Buffer::null(),
+        }
+    }
+    /// The D3D12 buffer, on Direct3D 12.
+    #[cfg(windows)]
+    pub fn raw_dx12(&self) -> Option<&rhi_dx12::gpu::Buffer> {
+        match &self.inner.imp {
+            BufImp::Dx { buf, .. } => buf.as_ref(),
+            BufImp::Vk { .. } => None,
+        }
     }
     pub fn keep_alive(&self) -> Arc<dyn Any + Send + Sync> {
         self.inner.clone()
@@ -1124,7 +1428,7 @@ impl BufferSlice<'_> {
     /// The bytes (a copy of the mapped memory; the GPU work must be done).
     pub fn get_mapped_range(&self) -> Result<BufferView, BufferAsyncError> {
         let mut out = vec![0u8; (self.end - self.start) as usize];
-        if !self.buffer.inner.buf.read(self.start, &mut out) {
+        if !self.buffer.inner.read(self.start, &mut out) {
             return Err(BufferAsyncError);
         }
         Ok(BufferView { data: out })
@@ -1168,7 +1472,13 @@ pub struct SamplerDescriptor<'a> {
 /// A sampler.
 #[derive(Clone)]
 pub struct Sampler {
-    inner: Arc<vkg::Sampler>,
+    inner: Arc<SamplerImp>,
+}
+
+enum SamplerImp {
+    Vk(vkg::Sampler),
+    #[cfg(windows)]
+    Dx(rhi_dx12::gpu::Sampler),
 }
 
 impl std::fmt::Debug for Sampler {
@@ -1178,14 +1488,26 @@ impl std::fmt::Debug for Sampler {
 }
 
 impl Sampler {
+    /// The Vulkan sampler (null on Direct3D 12).
     pub fn raw_vk(&self) -> vk::Sampler {
-        self.inner.raw
+        match &*self.inner {
+            SamplerImp::Vk(s) => s.raw,
+            #[cfg(windows)]
+            SamplerImp::Dx(_) => vk::Sampler::null(),
+        }
+    }
+    /// The sampler heap slot, on Direct3D 12.
+    #[cfg(windows)]
+    pub fn raw_dx12_index(&self) -> Option<u32> {
+        match &*self.inner {
+            SamplerImp::Dx(s) => Some(s.index),
+            SamplerImp::Vk(_) => None,
+        }
     }
 }
 
 // ---------------------------------------------------------------------------
 // Shaders, layouts, pipelines, bind groups
-// ---------------------------------------------------------------------------
 
 pub enum ShaderSource<'a> {
     Wgsl(std::borrow::Cow<'a, str>),
@@ -1220,12 +1542,23 @@ pub struct BindGroupLayoutDescriptor<'a> {
     pub entries: &'a [BindGroupLayoutEntry],
 }
 
+enum SetLayoutImp {
+    Vk(vkg::SetLayout),
+    #[cfg(windows)]
+    Dx(dxb::SetLayout),
+}
+
 struct SetLayoutInner {
-    raw: vkg::SetLayout,
+    imp: SetLayoutImp,
     entries: Vec<BindGroupLayoutEntry>,
 }
 
-fn make_set_layout(s: &Shared, entries: &[BindGroupLayoutEntry]) -> SetLayoutInner {
+fn make_set_layout(be: &Be, entries: &[BindGroupLayoutEntry]) -> SetLayoutInner {
+    let s = match be {
+        Be::Vk(s) => s,
+        #[cfg(windows)]
+        Be::Dx(s) => return SetLayoutInner { imp: SetLayoutImp::Dx(dxb::set_layout(s, entries)), entries: entries.to_vec() },
+    };
     let bindings: Vec<vk::DescriptorSetLayoutBinding> = entries
         .iter()
         .map(|e| {
@@ -1255,7 +1588,7 @@ fn make_set_layout(s: &Shared, entries: &[BindGroupLayoutEntry]) -> SetLayoutInn
                 .stage_flags(st)
         })
         .collect();
-    SetLayoutInner { raw: must(vkg::SetLayout::new(&s.ctx, &bindings), "create bind group layout"), entries: entries.to_vec() }
+    SetLayoutInner { imp: SetLayoutImp::Vk(must(vkg::SetLayout::new(&s.ctx, &bindings), "create bind group layout")), entries: entries.to_vec() }
 }
 
 /// A bind group layout.
@@ -1277,14 +1610,34 @@ pub struct PipelineLayoutDescriptor<'a> {
     pub immediate_size: u32,
 }
 
+enum LayoutImp {
+    Vk(vkg::PipelineLayout),
+    #[cfg(windows)]
+    Dx(dxb::Root),
+}
+
 struct PipelineLayoutInner {
-    layout: vkg::PipelineLayout,
+    imp: LayoutImp,
     groups: Vec<Option<BindGroupLayout>>,
 }
 
-fn make_pipeline_layout(s: &Shared, groups: Vec<Option<BindGroupLayout>>, push: u32) -> PipelineLayoutInner {
-    let raws: Vec<vk::DescriptorSetLayout> = groups.iter().map(|g| g.as_ref().map_or(s.empty_set.raw, |g| g.inner.raw.raw)).collect();
-    PipelineLayoutInner { layout: must(vkg::PipelineLayout::new(&s.ctx, &raws, push), "create pipeline layout"), groups }
+fn make_pipeline_layout(be: &Be, groups: Vec<Option<BindGroupLayout>>, push: u32) -> PipelineLayoutInner {
+    match be {
+        Be::Vk(s) => {
+            let raws: Vec<vk::DescriptorSetLayout> = groups
+                .iter()
+                .map(|g| match g.as_ref().map(|g| &g.inner.imp) {
+                    Some(SetLayoutImp::Vk(l)) => l.raw,
+                    None => s.empty_set.raw,
+                    #[cfg(windows)]
+                    Some(SetLayoutImp::Dx(_)) => panic!("sor-gpu: bind group layout of another device"),
+                })
+                .collect();
+            PipelineLayoutInner { imp: LayoutImp::Vk(must(vkg::PipelineLayout::new(&s.ctx, &raws, push), "create pipeline layout")), groups }
+        }
+        #[cfg(windows)]
+        Be::Dx(s) => PipelineLayoutInner { imp: LayoutImp::Dx(dxb::root(s, &groups, push)), groups },
+    }
 }
 
 /// A pipeline layout.
@@ -1336,8 +1689,14 @@ pub struct ComputePipelineDescriptor<'a> {
     pub cache: Option<&'a PipelineCache>,
 }
 
+enum PipeImp {
+    Vk(vkg::Pipeline),
+    #[cfg(windows)]
+    Dx(dxb::Pso),
+}
+
 struct PipelineInner {
-    pipe: vkg::Pipeline,
+    imp: PipeImp,
     layout: Arc<PipelineLayoutInner>,
 }
 
@@ -1411,8 +1770,14 @@ pub struct BindGroupDescriptor<'a> {
     pub entries: &'a [BindGroupEntry<'a>],
 }
 
+enum GroupImp {
+    Vk(vkg::Set),
+    #[cfg(windows)]
+    Dx(dxb::Group),
+}
+
 struct BindGroupInner {
-    set: vkg::Set,
+    imp: GroupImp,
     _keep: Vec<Keep>,
 }
 
@@ -1444,7 +1809,13 @@ impl Default for QueryType {
 /// Timestamp queries.
 #[derive(Clone)]
 pub struct QuerySet {
-    inner: Arc<vkg::QueryPool>,
+    inner: Arc<QueryImp>,
+}
+
+enum QueryImp {
+    Vk(vkg::QueryPool),
+    #[cfg(windows)]
+    Dx(rhi_dx12::gpu::Queries),
 }
 
 // ---------------------------------------------------------------------------
@@ -1458,17 +1829,26 @@ pub struct CommandEncoderDescriptor<'a> {
 
 /// Records commands into one native command buffer.
 pub struct CommandEncoder {
-    shared: Arc<Shared>,
-    cb: Option<vk::CommandBuffer>,
     keep: Arc<Mutex<Vec<Keep>>>,
-    signals: Vec<(vk::Semaphore, u64)>,
+    imp: EncImp,
+}
+
+enum EncImp {
+    Vk { shared: Arc<Shared>, cb: Option<vk::CommandBuffer>, signals: Vec<(vk::Semaphore, u64)> },
+    #[cfg(windows)]
+    Dx(dxb::Enc),
 }
 
 /// Recorded commands, ready for `Queue::submit`.
 pub struct CommandBuffer {
-    cb: Option<vk::CommandBuffer>,
     keep: Vec<Keep>,
-    signals: Vec<(vk::Semaphore, u64)>,
+    imp: CbImp,
+}
+
+enum CbImp {
+    Vk { cb: Option<vk::CommandBuffer>, signals: Vec<(vk::Semaphore, u64)> },
+    #[cfg(windows)]
+    Dx(dxb::Cb),
 }
 
 #[derive(Clone, Debug)]
@@ -1525,29 +1905,54 @@ pub struct ComputePassDescriptor<'a> {
 }
 
 impl CommandEncoder {
-    fn cb(&mut self) -> vk::CommandBuffer {
-        if self.cb.is_none() {
-            self.cb = Some(must(self.shared.queue.begin(), "begin commands"));
+    fn vk(&mut self) -> (&Arc<Shared>, vk::CommandBuffer) {
+        match &mut self.imp {
+            EncImp::Vk { shared, cb, .. } => {
+                if cb.is_none() {
+                    *cb = Some(must(shared.queue.begin(), "begin commands"));
+                }
+                (shared, cb.unwrap())
+            }
+            #[cfg(windows)]
+            EncImp::Dx(_) => panic!("sor-gpu: a Vulkan-only call on a Direct3D 12 encoder"),
         }
-        self.cb.unwrap()
     }
 
     fn keep(&self, k: Keep) {
         self.keep.lock().unwrap().push(k);
     }
 
+    /// The API these commands are recorded for.
+    pub fn backend(&self) -> Backend {
+        match &self.imp {
+            EncImp::Vk { .. } => Backend::Vulkan,
+            #[cfg(windows)]
+            EncImp::Dx(_) => Backend::Dx12,
+        }
+    }
+
     /// Records native commands in order with everything else, between full
     /// barriers. For `sor-native-rhi` and SDKs (DLSS, Streamline).
     pub fn record_vk(&mut self, f: impl FnOnce(&rhi_vk::Context, vk::CommandBuffer)) {
-        let cb = self.cb();
-        let r = vkg::Rec { ctx: &self.shared.ctx, cb };
+        let (shared, cb) = self.vk();
+        let r = vkg::Rec { ctx: &shared.ctx, cb };
         r.barrier();
-        f(&self.shared.ctx, cb);
+        f(&shared.ctx, cb);
         r.barrier();
     }
 
-    /// The submit that carries these commands also signals `semaphore`
-    /// (a timeline semaphore to `value`; a binary one with `value` 0).
+    /// Records native Direct3D 12 commands in order with everything else,
+    /// between global barriers. Textures are in their resting layout
+    /// (`DIRECT_QUEUE_COMMON`, see `rhi_dx12::gpu::Layout::Rest`) and must be
+    /// left there; the shader-visible heaps are set and must stay set.
+    #[cfg(windows)]
+    pub fn record_dx12(&mut self, f: impl FnOnce(&rhi_dx12::Context, &rhi_dx12::gpu::Cmd)) {
+        match &mut self.imp {
+            EncImp::Dx(e) => e.record(f),
+            EncImp::Vk { .. } => panic!("sor-gpu: a Direct3D 12 call on a Vulkan encoder"),
+        }
+    }
+
     /// Moves a texture's image between layouts (for images that are not
     /// sor-gpu's own: OpenXR swapchain images come and go in
     /// `COLOR_ATTACHMENT_OPTIMAL`, everything here uses `GENERAL`).
@@ -1557,8 +1962,23 @@ impl CommandEncoder {
         self.record_vk(|ctx, cb| vkg::Rec { ctx, cb }.layout(raw, vk::ImageAspectFlags::COLOR, from, to));
     }
 
+    /// The submit that carries these commands also signals `semaphore`
+    /// (a timeline semaphore to `value`; a binary one with `value` 0).
     pub fn signal_vk(&mut self, semaphore: vk::Semaphore, value: u64) {
-        self.signals.push((semaphore, value));
+        match &mut self.imp {
+            EncImp::Vk { signals, .. } => signals.push((semaphore, value)),
+            #[cfg(windows)]
+            EncImp::Dx(_) => panic!("sor-gpu: a Vulkan-only call on a Direct3D 12 encoder"),
+        }
+    }
+
+    /// The submit that carries these commands also signals `fence` to `value`.
+    #[cfg(windows)]
+    pub fn signal_dx12(&mut self, fence: rhi_dx12::windows::Win32::Graphics::Direct3D12::ID3D12Fence, value: u64) {
+        match &mut self.imp {
+            EncImp::Dx(e) => e.signals.push((fence, value)),
+            EncImp::Vk { .. } => panic!("sor-gpu: a Direct3D 12 call on a Vulkan encoder"),
+        }
     }
 
     /// Keeps objects alive until this encoder's commands finish.
@@ -1567,8 +1987,23 @@ impl CommandEncoder {
     }
 
     pub fn begin_render_pass<'enc>(&'enc mut self, desc: &RenderPassDescriptor<'_>) -> RenderPass<'enc> {
-        let cb = self.cb();
-        let shared = self.shared.clone();
+        let keep = self.keep.clone();
+        #[cfg(windows)]
+        if let EncImp::Dx(e) = &mut self.imp {
+            let imp = PassImp::Dx(e.begin_render_pass(desc, &keep));
+            return RenderPass { keep, imp: Some(imp), _p: PhantomData };
+        }
+        for a in desc.color_attachments.iter().flatten() {
+            self.keep(a.view.inner.clone());
+        }
+        if let Some(d) = &desc.depth_stencil_attachment {
+            self.keep(d.view.inner.clone());
+        }
+        if let Some(t) = &desc.timestamp_writes {
+            self.keep(t.query_set.inner.clone());
+        }
+        let (shared, cb) = self.vk();
+        let shared = shared.clone();
         let rec = vkg::Rec { ctx: &shared.ctx, cb };
         rec.barrier();
         let mut extent = vk::Extent2D { width: 1, height: 1 };
@@ -1576,23 +2011,21 @@ impl CommandEncoder {
         for a in desc.color_attachments.iter().flatten() {
             extent = a.view.inner.extent;
             colors.push(vkg::ColorAttachment {
-                view: a.view.inner.view.raw,
+                view: a.view.raw_vk(),
                 clear: match a.ops.load {
                     LoadOp::Clear(c) => Some([c.r as f32, c.g as f32, c.b as f32, c.a as f32]),
                     LoadOp::Load => None,
                 },
                 store: a.ops.store == StoreOp::Store,
             });
-            self.keep(a.view.inner.clone());
         }
         let depth = desc.depth_stencil_attachment.as_ref().map(|d| {
             if colors.is_empty() {
                 extent = d.view.inner.extent;
             }
-            self.keep(d.view.inner.clone());
             let ops = d.depth_ops.unwrap_or_default();
             vkg::DepthAttachment {
-                view: d.view.inner.view.raw,
+                view: d.view.raw_vk(),
                 clear: match ops.load {
                     LoadOp::Clear(v) => Some(v),
                     LoadOp::Load => None,
@@ -1600,62 +2033,43 @@ impl CommandEncoder {
                 store: ops.store == StoreOp::Store,
             }
         });
-        let mut end_ts = None;
-        if let Some(t) = &desc.timestamp_writes {
-            let pool = t.query_set.inner.raw;
-            if let Some(i) = t.beginning_of_pass_write_index {
-                rec.reset_queries(pool, i, 1);
-                rec.timestamp(pool, i);
-            }
-            if let Some(i) = t.end_of_pass_write_index {
-                rec.reset_queries(pool, i, 1);
-                end_ts = Some((pool, i));
-            }
-            self.keep(t.query_set.inner.clone());
-        }
+        let end_ts = vk_pass_timestamps(&rec, desc.timestamp_writes.as_ref());
         rec.begin_rendering(&colors, depth.as_ref(), extent);
         rec.viewport(0.0, 0.0, extent.width as f32, extent.height as f32, 0.0, 1.0);
         rec.scissor(0, 0, extent.width, extent.height);
         rec.blend_constants([0.0; 4]);
-        RenderPass {
-            shared,
-            cb,
-            keep: self.keep.clone(),
-            layout: None,
-            end_ts,
-            compute: false,
-            sets: Vec::new(),
-            sets_dirty: false,
-            _p: PhantomData,
-        }
+        let imp = PassImp::Vk(VkPass { shared, cb, layout: None, end_ts, compute: false, sets: Vec::new(), sets_dirty: false });
+        RenderPass { keep, imp: Some(imp), _p: PhantomData }
     }
 
     pub fn begin_compute_pass<'enc>(&'enc mut self, desc: &ComputePassDescriptor<'_>) -> ComputePass<'enc> {
-        let cb = self.cb();
-        let shared = self.shared.clone();
-        let rec = vkg::Rec { ctx: &shared.ctx, cb };
-        rec.barrier();
-        let mut end_ts = None;
+        let keep = self.keep.clone();
+        #[cfg(windows)]
+        if let EncImp::Dx(e) = &mut self.imp {
+            let imp = PassImp::Dx(e.begin_compute_pass(desc, &keep));
+            return ComputePass { inner: RenderPass { keep, imp: Some(imp), _p: PhantomData } };
+        }
         if let Some(t) = &desc.timestamp_writes {
-            let pool = t.query_set.inner.raw;
-            if let Some(i) = t.beginning_of_pass_write_index {
-                rec.reset_queries(pool, i, 1);
-                rec.timestamp(pool, i);
-            }
-            if let Some(i) = t.end_of_pass_write_index {
-                rec.reset_queries(pool, i, 1);
-                end_ts = Some((pool, i));
-            }
             self.keep(t.query_set.inner.clone());
         }
-        ComputePass {
-            inner: RenderPass { shared, cb, keep: self.keep.clone(), layout: None, end_ts, compute: true, sets: Vec::new(), sets_dirty: false, _p: PhantomData },
-        }
+        let (shared, cb) = self.vk();
+        let shared = shared.clone();
+        let rec = vkg::Rec { ctx: &shared.ctx, cb };
+        rec.barrier();
+        let end_ts = vk_pass_timestamps(&rec, desc.timestamp_writes.as_ref());
+        let imp = PassImp::Vk(VkPass { shared, cb, layout: None, end_ts, compute: true, sets: Vec::new(), sets_dirty: false });
+        ComputePass { inner: RenderPass { keep, imp: Some(imp), _p: PhantomData } }
     }
 
     pub fn copy_texture_to_texture(&mut self, src: TexelCopyTextureInfo, dst: TexelCopyTextureInfo, size: Extent3d) {
-        let cb = self.cb();
-        let r = vkg::Rec { ctx: &self.shared.ctx, cb };
+        self.keep(src.texture.inner.clone());
+        self.keep(dst.texture.inner.clone());
+        #[cfg(windows)]
+        if let EncImp::Dx(e) = &mut self.imp {
+            return e.copy_texture_to_texture(src, dst, size);
+        }
+        let (shared, cb) = self.vk();
+        let r = vkg::Rec { ctx: &shared.ctx, cb };
         r.barrier();
         let (s, d) = (&src.texture.inner, &dst.texture.inner);
         for layer in 0..size.depth_or_array_layers.max(1) {
@@ -1671,13 +2085,17 @@ impl CommandEncoder {
                 [size.width, size.height, 1],
             );
         }
-        self.keep(src.texture.inner.clone());
-        self.keep(dst.texture.inner.clone());
     }
 
     pub fn copy_texture_to_buffer(&mut self, src: TexelCopyTextureInfo, dst: TexelCopyBufferInfo, size: Extent3d) {
-        let cb = self.cb();
-        let r = vkg::Rec { ctx: &self.shared.ctx, cb };
+        self.keep(src.texture.inner.clone());
+        self.keep(dst.buffer.inner.clone());
+        #[cfg(windows)]
+        if let EncImp::Dx(e) = &mut self.imp {
+            return e.copy_texture_to_buffer(src, dst, size);
+        }
+        let (shared, cb) = self.vk();
+        let r = vkg::Rec { ctx: &shared.ctx, cb };
         r.barrier();
         let s = &src.texture.inner;
         let bpp = s.format.block_copy_size(None).unwrap_or(4);
@@ -1690,19 +2108,23 @@ impl CommandEncoder {
                 src.mip_level,
                 [src.origin.x, src.origin.y, src.origin.z + layer],
                 [size.width, size.height, 1],
-                dst.buffer.inner.buf.raw,
+                dst.buffer.raw_vk(),
                 dst.layout.offset + (layer as u64) * (bpr as u64) * (rows as u64),
                 bpr / bpp,
                 rows,
             );
         }
-        self.keep(src.texture.inner.clone());
-        self.keep(dst.buffer.inner.clone());
     }
 
     pub fn copy_buffer_to_texture(&mut self, src: TexelCopyBufferInfo, dst: TexelCopyTextureInfo, size: Extent3d) {
-        let cb = self.cb();
-        let r = vkg::Rec { ctx: &self.shared.ctx, cb };
+        self.keep(src.buffer.inner.clone());
+        self.keep(dst.texture.inner.clone());
+        #[cfg(windows)]
+        if let EncImp::Dx(e) = &mut self.imp {
+            return e.copy_buffer_to_texture(src, dst, size);
+        }
+        let (shared, cb) = self.vk();
+        let r = vkg::Rec { ctx: &shared.ctx, cb };
         r.barrier();
         let d = &dst.texture.inner;
         let bpp = d.format.block_copy_size(None).unwrap_or(4);
@@ -1710,7 +2132,7 @@ impl CommandEncoder {
         let rows = src.layout.rows_per_image.unwrap_or(size.height);
         for layer in 0..size.depth_or_array_layers.max(1) {
             r.copy_buffer_to_image(
-                src.buffer.inner.buf.raw,
+                src.buffer.raw_vk(),
                 src.layout.offset + (layer as u64) * (bpr as u64) * (rows as u64),
                 bpr / bpp,
                 rows,
@@ -1721,71 +2143,130 @@ impl CommandEncoder {
                 [size.width, size.height, 1],
             );
         }
-        self.keep(src.buffer.inner.clone());
-        self.keep(dst.texture.inner.clone());
     }
 
     pub fn copy_buffer_to_buffer(&mut self, src: &Buffer, src_offset: BufferAddress, dst: &Buffer, dst_offset: BufferAddress, size: impl Into<Option<BufferAddress>>) {
         let size = size.into().unwrap_or(src.inner.size - src_offset);
-        let cb = self.cb();
-        let r = vkg::Rec { ctx: &self.shared.ctx, cb };
-        r.barrier();
-        r.copy_buffer(src.inner.buf.raw, src_offset, dst.inner.buf.raw, dst_offset, size);
         self.keep(src.inner.clone());
         self.keep(dst.inner.clone());
+        #[cfg(windows)]
+        if let EncImp::Dx(e) = &mut self.imp {
+            return e.copy_buffer_to_buffer(src, src_offset, dst, dst_offset, size);
+        }
+        let (shared, cb) = self.vk();
+        let r = vkg::Rec { ctx: &shared.ctx, cb };
+        r.barrier();
+        r.copy_buffer(src.raw_vk(), src_offset, dst.raw_vk(), dst_offset, size);
     }
 
     pub fn clear_buffer(&mut self, buffer: &Buffer, offset: BufferAddress, size: Option<BufferAddress>) {
         let size = size.unwrap_or(buffer.inner.size - offset);
-        let cb = self.cb();
-        let r = vkg::Rec { ctx: &self.shared.ctx, cb };
-        r.barrier();
-        r.fill_buffer(buffer.inner.buf.raw, offset, size, 0);
         self.keep(buffer.inner.clone());
+        #[cfg(windows)]
+        if let EncImp::Dx(e) = &mut self.imp {
+            return e.clear_buffer(buffer, offset, size);
+        }
+        let (shared, cb) = self.vk();
+        let r = vkg::Rec { ctx: &shared.ctx, cb };
+        r.barrier();
+        r.fill_buffer(buffer.raw_vk(), offset, size, 0);
     }
 
     pub fn write_timestamp(&mut self, query_set: &QuerySet, index: u32) {
-        let cb = self.cb();
-        let r = vkg::Rec { ctx: &self.shared.ctx, cb };
-        r.reset_queries(query_set.inner.raw, index, 1);
-        r.timestamp(query_set.inner.raw, index);
         self.keep(query_set.inner.clone());
+        match &*query_set.inner {
+            QueryImp::Vk(pool) => {
+                let (shared, cb) = self.vk();
+                let r = vkg::Rec { ctx: &shared.ctx, cb };
+                r.reset_queries(pool.raw, index, 1);
+                r.timestamp(pool.raw, index);
+            }
+            #[cfg(windows)]
+            QueryImp::Dx(q) => match &mut self.imp {
+                EncImp::Dx(e) => e.timestamp(q, index),
+                EncImp::Vk { .. } => panic!("sor-gpu: query set of another device"),
+            },
+        }
     }
 
     pub fn resolve_query_set(&mut self, query_set: &QuerySet, range: std::ops::Range<u32>, dst: &Buffer, offset: BufferAddress) {
-        let cb = self.cb();
-        let r = vkg::Rec { ctx: &self.shared.ctx, cb };
-        r.barrier();
-        r.resolve_queries(query_set.inner.raw, range.start, range.end - range.start, dst.inner.buf.raw, offset);
         self.keep(query_set.inner.clone());
         self.keep(dst.inner.clone());
+        match &*query_set.inner {
+            QueryImp::Vk(pool) => {
+                let dst = dst.raw_vk();
+                let (shared, cb) = self.vk();
+                let r = vkg::Rec { ctx: &shared.ctx, cb };
+                r.barrier();
+                r.resolve_queries(pool.raw, range.start, range.end - range.start, dst, offset);
+            }
+            #[cfg(windows)]
+            QueryImp::Dx(q) => match &mut self.imp {
+                EncImp::Dx(e) => e.resolve(q, range, dst, offset),
+                EncImp::Vk { .. } => panic!("sor-gpu: query set of another device"),
+            },
+        }
     }
 
     pub fn finish(mut self) -> CommandBuffer {
-        let cb = self.cb.take();
-        if let Some(cb) = cb {
-            must(self.shared.queue.end(cb), "end commands");
-        }
         let keep = std::mem::take(&mut *self.keep.lock().unwrap());
-        CommandBuffer { cb, keep, signals: std::mem::take(&mut self.signals) }
+        let imp = match &mut self.imp {
+            EncImp::Vk { shared, cb, signals } => {
+                let cb = cb.take();
+                if let Some(cb) = cb {
+                    must(shared.queue.end(cb), "end commands");
+                }
+                CbImp::Vk { cb, signals: std::mem::take(signals) }
+            }
+            #[cfg(windows)]
+            EncImp::Dx(e) => CbImp::Dx(e.finish()),
+        };
+        CommandBuffer { keep, imp }
     }
 }
 
 impl Drop for CommandEncoder {
     fn drop(&mut self) {
-        if let Some(cb) = self.cb.take() {
-            // Never submitted: end and free it.
-            let _ = self.shared.queue.end(cb);
-            self.shared.queue.free(&[cb]);
+        if let EncImp::Vk { shared, cb, .. } = &mut self.imp {
+            if let Some(cb) = cb.take() {
+                // Never submitted: end and free it.
+                let _ = shared.queue.end(cb);
+                shared.queue.free(&[cb]);
+            }
         }
+        // dxb::Enc frees its own list on drop.
     }
+}
+
+fn vk_pass_timestamps(rec: &vkg::Rec, t: Option<&RenderPassTimestampWrites>) -> Option<(vk::QueryPool, u32)> {
+    let t = t?;
+    let QueryImp::Vk(pool) = &*t.query_set.inner else { panic!("sor-gpu: query set of another device") };
+    let pool = pool.raw;
+    if let Some(i) = t.beginning_of_pass_write_index {
+        rec.reset_queries(pool, i, 1);
+        rec.timestamp(pool, i);
+    }
+    let i = t.end_of_pass_write_index?;
+    rec.reset_queries(pool, i, 1);
+    Some((pool, i))
 }
 
 /// Recording inside a render pass (ends on drop).
 pub struct RenderPass<'enc> {
+    keep: Arc<Mutex<Vec<Keep>>>,
+    imp: Option<PassImp>,
+    _p: PhantomData<&'enc ()>,
+}
+
+enum PassImp {
+    Vk(VkPass),
+    #[cfg(windows)]
+    Dx(dxb::Pass),
+}
+
+struct VkPass {
     shared: Arc<Shared>,
     cb: vk::CommandBuffer,
-    keep: Arc<Mutex<Vec<Keep>>>,
     layout: Option<vk::PipelineLayout>,
     end_ts: Option<(vk::QueryPool, u32)>,
     compute: bool,
@@ -1793,51 +2274,21 @@ pub struct RenderPass<'enc> {
     /// setting them before the pipeline): bound at the next draw/dispatch.
     sets: Vec<Option<(vk::DescriptorSet, Vec<u32>)>>,
     sets_dirty: bool,
-    _p: PhantomData<&'enc ()>,
 }
 
-impl RenderPass<'_> {
+impl VkPass {
     fn rec(&self) -> vkg::Rec<'_> {
         vkg::Rec { ctx: &self.shared.ctx, cb: self.cb }
     }
 
-    /// The same pass without the encoder borrow (wgpu's `forget_lifetime`).
-    pub fn forget_lifetime(self) -> RenderPass<'static> {
-        let this = std::mem::ManuallyDrop::new(self);
-        RenderPass {
-            shared: this.shared.clone(),
-            cb: this.cb,
-            keep: this.keep.clone(),
-            layout: this.layout,
-            end_ts: this.end_ts,
-            compute: this.compute,
-            sets: this.sets.clone(),
-            sets_dirty: this.sets_dirty,
-            _p: PhantomData,
-        }
-    }
-
-    pub fn set_pipeline(&mut self, p: &RenderPipeline) {
-        self.rec().bind_pipeline(vk::PipelineBindPoint::GRAPHICS, p.inner.pipe.raw);
-        if self.layout != Some(p.inner.layout.layout.raw) {
+    fn set_pipeline(&mut self, bp: vk::PipelineBindPoint, p: &PipelineInner) {
+        let PipeImp::Vk(pipe) = &p.imp else { panic!("sor-gpu: pipeline of another device") };
+        let LayoutImp::Vk(layout) = &p.layout.imp else { unreachable!() };
+        self.rec().bind_pipeline(bp, pipe.raw);
+        if self.layout != Some(layout.raw) {
             self.sets_dirty = true;
         }
-        self.layout = Some(p.inner.layout.layout.raw);
-        self.keep.lock().unwrap().push(p.inner.clone());
-    }
-
-    pub fn set_bind_group<'a>(&mut self, index: u32, bg: impl Into<Option<&'a BindGroup>>, offsets: &[DynamicOffset]) {
-        let i = index as usize;
-        if self.sets.len() <= i {
-            self.sets.resize(i + 1, None);
-        }
-        let Some(bg) = bg.into() else {
-            self.sets[i] = None;
-            return;
-        };
-        self.sets[i] = Some((bg.inner.set.raw, offsets.to_vec()));
-        self.sets_dirty = true;
-        self.keep.lock().unwrap().push(bg.inner.clone());
+        self.layout = Some(layout.raw);
     }
 
     /// Binds the bind groups set so far with the current pipeline's layout.
@@ -1855,37 +2306,114 @@ impl RenderPass<'_> {
             }
         }
     }
+}
+
+impl<'enc> RenderPass<'enc> {
+    fn imp(&mut self) -> &mut PassImp {
+        self.imp.as_mut().expect("sor-gpu: pass already ended")
+    }
+
+    /// The same pass without the encoder borrow (wgpu's `forget_lifetime`).
+    pub fn forget_lifetime(mut self) -> RenderPass<'static> {
+        RenderPass { keep: self.keep.clone(), imp: self.imp.take(), _p: PhantomData }
+    }
+
+    pub fn set_pipeline(&mut self, p: &RenderPipeline) {
+        self.keep.lock().unwrap().push(p.inner.clone());
+        match self.imp() {
+            PassImp::Vk(v) => v.set_pipeline(vk::PipelineBindPoint::GRAPHICS, &p.inner),
+            #[cfg(windows)]
+            PassImp::Dx(d) => d.set_pipeline(&p.inner),
+        }
+    }
+
+    pub fn set_bind_group<'a>(&mut self, index: u32, bg: impl Into<Option<&'a BindGroup>>, offsets: &[DynamicOffset]) {
+        let bg = bg.into();
+        if let Some(bg) = bg {
+            self.keep.lock().unwrap().push(bg.inner.clone());
+        }
+        match self.imp() {
+            PassImp::Vk(v) => {
+                let i = index as usize;
+                if v.sets.len() <= i {
+                    v.sets.resize(i + 1, None);
+                }
+                let Some(bg) = bg else {
+                    v.sets[i] = None;
+                    return;
+                };
+                let GroupImp::Vk(set) = &bg.inner.imp else { panic!("sor-gpu: bind group of another device") };
+                v.sets[i] = Some((set.raw, offsets.to_vec()));
+                v.sets_dirty = true;
+            }
+            #[cfg(windows)]
+            PassImp::Dx(d) => d.set_bind_group(index, bg, offsets),
+        }
+    }
 
     pub fn set_vertex_buffer(&mut self, slot: u32, slice: BufferSlice<'_>) {
-        self.rec().vertex_buffer(slot, slice.buffer.inner.buf.raw, slice.start);
         self.keep.lock().unwrap().push(slice.buffer.inner.clone());
+        match self.imp() {
+            PassImp::Vk(v) => v.rec().vertex_buffer(slot, slice.buffer.raw_vk(), slice.start),
+            #[cfg(windows)]
+            PassImp::Dx(d) => d.set_vertex_buffer(slot, slice),
+        }
     }
 
     pub fn set_index_buffer(&mut self, slice: BufferSlice<'_>, format: IndexFormat) {
-        self.rec().index_buffer(slice.buffer.inner.buf.raw, slice.start, format == IndexFormat::Uint32);
         self.keep.lock().unwrap().push(slice.buffer.inner.clone());
+        match self.imp() {
+            PassImp::Vk(v) => v.rec().index_buffer(slice.buffer.raw_vk(), slice.start, format == IndexFormat::Uint32),
+            #[cfg(windows)]
+            PassImp::Dx(d) => d.set_index_buffer(slice, format),
+        }
     }
 
     pub fn set_viewport(&mut self, x: f32, y: f32, w: f32, h: f32, min_depth: f32, max_depth: f32) {
-        self.rec().viewport(x, y, w, h, min_depth, max_depth);
+        match self.imp() {
+            PassImp::Vk(v) => v.rec().viewport(x, y, w, h, min_depth, max_depth),
+            #[cfg(windows)]
+            PassImp::Dx(d) => d.rec().viewport(x, y, w, h, min_depth, max_depth),
+        }
     }
 
     pub fn set_scissor_rect(&mut self, x: u32, y: u32, w: u32, h: u32) {
-        self.rec().scissor(x, y, w, h);
+        match self.imp() {
+            PassImp::Vk(v) => v.rec().scissor(x, y, w, h),
+            #[cfg(windows)]
+            PassImp::Dx(d) => d.rec().scissor(x, y, w, h),
+        }
     }
 
     pub fn set_blend_constant(&mut self, c: Color) {
-        self.rec().blend_constants([c.r as f32, c.g as f32, c.b as f32, c.a as f32]);
+        let c = [c.r as f32, c.g as f32, c.b as f32, c.a as f32];
+        match self.imp() {
+            PassImp::Vk(v) => v.rec().blend_constants(c),
+            #[cfg(windows)]
+            PassImp::Dx(d) => d.rec().blend_factor(c),
+        }
     }
 
     pub fn draw(&mut self, vertices: std::ops::Range<u32>, instances: std::ops::Range<u32>) {
-        self.flush_sets();
-        self.rec().draw(vertices.end - vertices.start, instances.end - instances.start, vertices.start, instances.start);
+        match self.imp() {
+            PassImp::Vk(v) => {
+                v.flush_sets();
+                v.rec().draw(vertices.end - vertices.start, instances.end - instances.start, vertices.start, instances.start);
+            }
+            #[cfg(windows)]
+            PassImp::Dx(d) => d.draw(vertices, instances),
+        }
     }
 
     pub fn draw_indexed(&mut self, indices: std::ops::Range<u32>, base_vertex: i32, instances: std::ops::Range<u32>) {
-        self.flush_sets();
-        self.rec().draw_indexed(indices.end - indices.start, instances.end - instances.start, indices.start, base_vertex, instances.start);
+        match self.imp() {
+            PassImp::Vk(v) => {
+                v.flush_sets();
+                v.rec().draw_indexed(indices.end - indices.start, instances.end - instances.start, indices.start, base_vertex, instances.start);
+            }
+            #[cfg(windows)]
+            PassImp::Dx(d) => d.draw_indexed(indices, base_vertex, instances),
+        }
     }
 
     pub fn push_debug_group(&mut self, _label: &str) {}
@@ -1895,12 +2423,19 @@ impl RenderPass<'_> {
 
 impl Drop for RenderPass<'_> {
     fn drop(&mut self) {
-        let r = self.rec();
-        if !self.compute {
-            r.end_rendering();
-        }
-        if let Some((pool, i)) = self.end_ts {
-            r.timestamp(pool, i);
+        match self.imp.take() {
+            None => {}
+            Some(PassImp::Vk(v)) => {
+                let r = v.rec();
+                if !v.compute {
+                    r.end_rendering();
+                }
+                if let Some((pool, i)) = v.end_ts {
+                    r.timestamp(pool, i);
+                }
+            }
+            #[cfg(windows)]
+            Some(PassImp::Dx(d)) => d.end(),
         }
     }
 }
@@ -1912,12 +2447,12 @@ pub struct ComputePass<'enc> {
 
 impl ComputePass<'_> {
     pub fn set_pipeline(&mut self, p: &ComputePipeline) {
-        self.inner.rec().bind_pipeline(vk::PipelineBindPoint::COMPUTE, p.inner.pipe.raw);
-        if self.inner.layout != Some(p.inner.layout.layout.raw) {
-            self.inner.sets_dirty = true;
-        }
-        self.inner.layout = Some(p.inner.layout.layout.raw);
         self.inner.keep.lock().unwrap().push(p.inner.clone());
+        match self.inner.imp() {
+            PassImp::Vk(v) => v.set_pipeline(vk::PipelineBindPoint::COMPUTE, &p.inner),
+            #[cfg(windows)]
+            PassImp::Dx(d) => d.set_pipeline(&p.inner),
+        }
     }
 
     pub fn set_bind_group<'a>(&mut self, index: u32, bg: impl Into<Option<&'a BindGroup>>, offsets: &[DynamicOffset]) {
@@ -1925,11 +2460,17 @@ impl ComputePass<'_> {
     }
 
     pub fn dispatch_workgroups(&mut self, x: u32, y: u32, z: u32) {
-        self.inner.flush_sets();
-        let r = self.inner.rec();
-        r.dispatch(x, y, z);
-        // Later dispatches in the pass may read what this one wrote.
-        r.barrier();
+        match self.inner.imp() {
+            PassImp::Vk(v) => {
+                v.flush_sets();
+                let r = v.rec();
+                r.dispatch(x, y, z);
+                // Later dispatches in the pass may read what this one wrote.
+                r.barrier();
+            }
+            #[cfg(windows)]
+            PassImp::Dx(d) => d.dispatch(x, y, z),
+        }
     }
 
     pub fn forget_lifetime(self) -> ComputePass<'static> {
@@ -1963,7 +2504,13 @@ pub enum CompositeAlphaMode {
 
 /// A window's swapchain.
 pub struct Surface {
-    inner: Arc<SurfaceInner>,
+    imp: SurfImp,
+}
+
+enum SurfImp {
+    Vk(Arc<SurfaceInner>),
+    #[cfg(windows)]
+    Dx(Arc<dxb::Surface>),
 }
 
 struct SurfaceInner {
@@ -1986,25 +2533,34 @@ pub enum CurrentSurfaceTexture {
 /// One acquired swapchain image; `present` shows it.
 pub struct SurfaceTexture {
     pub texture: Texture,
-    surface: Arc<SurfaceInner>,
-    acquired: rhi_vk::swapchain::Acquired,
+    imp: SurfTexImp,
+}
+
+enum SurfTexImp {
+    Vk { surface: Arc<SurfaceInner>, acquired: rhi_vk::swapchain::Acquired },
+    #[cfg(windows)]
+    Dx { surface: Arc<dxb::Surface>, acquired: rhi_dx12::swapchain::Acquired },
 }
 
 impl Surface {
     /// A surface for a window. The swapchain is made by `configure`.
     pub fn new(device: &Device, window: WindowHandle) -> Result<Surface, Error> {
+        let shared = match &device.be {
+            Be::Vk(s) => s.clone(),
+            #[cfg(windows)]
+            Be::Dx(s) => return Ok(Surface { imp: SurfImp::Dx(Arc::new(dxb::Surface::new(s.clone(), window)?)) }),
+        };
         Ok(Surface {
-            inner: Arc::new(SurfaceInner {
-                shared: device.shared.clone(),
-                swapchain: Mutex::new(None),
-                window,
-                frame: AtomicU64::new(0),
-            }),
+            imp: SurfImp::Vk(Arc::new(SurfaceInner { shared, swapchain: Mutex::new(None), window, frame: AtomicU64::new(0) })),
         })
     }
 
     pub fn configure(&self, _device: &Device, config: &SurfaceConfiguration) {
-        let s = &self.inner;
+        let s = match &self.imp {
+            SurfImp::Vk(s) => s,
+            #[cfg(windows)]
+            SurfImp::Dx(s) => return s.configure(config),
+        };
         let mode = match config.present_mode {
             PresentMode::Immediate | PresentMode::AutoNoVsync => rhi_vk::swapchain::PresentMode::Immediate,
             PresentMode::Mailbox => rhi_vk::swapchain::PresentMode::Mailbox,
@@ -2025,12 +2581,21 @@ impl Surface {
 
     /// The format the swapchain images have.
     pub fn format(&self) -> Option<TextureFormat> {
-        let sc = self.inner.swapchain.lock().unwrap();
+        let s = match &self.imp {
+            SurfImp::Vk(s) => s,
+            #[cfg(windows)]
+            SurfImp::Dx(s) => return s.format(),
+        };
+        let sc = s.swapchain.lock().unwrap();
         sc.as_ref().map(|c| from_vk_format(c.format))
     }
 
     pub fn get_current_texture(&self) -> CurrentSurfaceTexture {
-        let s = &self.inner;
+        let s = match &self.imp {
+            SurfImp::Vk(s) => s,
+            #[cfg(windows)]
+            SurfImp::Dx(s) => return dxb::Surface::current(s),
+        };
         let mut guard = s.swapchain.lock().unwrap();
         let Some(sc) = guard.as_mut() else { return CurrentSurfaceTexture::Lost };
         let frame = s.frame.fetch_add(1, Ordering::Relaxed) as usize;
@@ -2053,17 +2618,15 @@ impl Surface {
         s.shared.with_pending(|r, _| r.layout(raw, vk::ImageAspectFlags::COLOR, vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL));
         let texture = Texture {
             inner: Arc::new(TextureInner {
-                image: None,
-                swap: Some(raw),
                 size: Extent3d { width: w, height: h, depth_or_array_layers: 1 },
                 format,
                 usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_DST | TextureUsages::COPY_SRC,
                 mips: 1,
                 dimension: TextureDimension::D2,
-                shared: s.shared.clone(),
+                imp: TexImp::Vk { image: None, swap: Some(raw), shared: s.shared.clone() },
             }),
         };
-        let st = SurfaceTexture { texture, surface: s.clone(), acquired: a };
+        let st = SurfaceTexture { texture, imp: SurfTexImp::Vk { surface: s.clone(), acquired: a } };
         if a.suboptimal {
             CurrentSurfaceTexture::Suboptimal(st)
         } else {
@@ -2075,17 +2638,21 @@ impl Surface {
 impl SurfaceTexture {
     /// Moves the image to present layout and shows it.
     pub fn present(self) {
-        let s = &self.surface;
+        let (s, acquired) = match &self.imp {
+            SurfTexImp::Vk { surface, acquired } => (surface, acquired),
+            #[cfg(windows)]
+            SurfTexImp::Dx { surface, acquired } => return surface.present(&self.texture, *acquired),
+        };
         let raw = self.texture.inner.raw();
         s.shared.with_pending(|r, keep| {
             r.barrier();
             r.layout(raw, vk::ImageAspectFlags::COLOR, vk::ImageLayout::GENERAL, vk::ImageLayout::PRESENT_SRC_KHR);
             keep.push(self.texture.inner.clone());
         });
-        s.shared.submit_inner(Vec::new(), &[(self.acquired.render_done, 0)]);
+        s.shared.submit_inner(Vec::new(), &[(acquired.render_done, 0)]);
         let mut guard = s.swapchain.lock().unwrap();
         if let Some(sc) = guard.as_mut() {
-            let _ = s.shared.queue.present(sc, &self.acquired);
+            let _ = s.shared.queue.present(sc, acquired);
         }
     }
 }
@@ -2100,6 +2667,14 @@ pub enum WindowHandle {
 }
 
 impl WindowHandle {
+    /// The Win32 window, when this is one (Direct3D 12 swapchains).
+    pub fn hwnd(self) -> Option<isize> {
+        match self {
+            WindowHandle::Win32 { hwnd, .. } => Some(hwnd),
+            _ => None,
+        }
+    }
+
     fn raw(self) -> rhi_vk::swapchain::RawSurface {
         use rhi_vk::swapchain::RawSurface as R;
         match self {
@@ -2265,3 +2840,4 @@ fn vk_blend(b: Option<BlendState>, mask: ColorWrites) -> vk::PipelineColorBlendA
     }
     s
 }
+

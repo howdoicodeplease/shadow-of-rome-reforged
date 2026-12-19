@@ -169,7 +169,12 @@ impl Context {
     pub fn wrap(device: ID3D12Device, queue: ID3D12CommandQueue, adapter: Option<IDXGIAdapter1>) -> Result<Self> {
         let info = query_info(&device);
         let allocator = gpu_allocator::d3d12::Allocator::new(&gpu_allocator::d3d12::AllocatorCreateDesc {
-            device: gpu_allocator::d3d12::ID3D12DeviceVersion::Device(device.clone()),
+            // Device10 lets resources be made with an initial barrier
+            // layout (enhanced barriers, sor-gpu's backend).
+            device: match device.cast::<ID3D12Device10>() {
+                Ok(d) if info.enhanced_barriers => gpu_allocator::d3d12::ID3D12DeviceVersion::Device10(d),
+                _ => gpu_allocator::d3d12::ID3D12DeviceVersion::Device(device.clone()),
+            },
             debug_settings: Default::default(),
             allocation_sizes: Default::default(),
         })

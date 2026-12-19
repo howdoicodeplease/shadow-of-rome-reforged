@@ -66,6 +66,58 @@ pub fn spirv(p: &Parsed, stage: ShaderStages, entry: &str, robust_image: bool) -
     spv::write_vec(&p.module, &p.info, &options, Some(&pipeline)).map_err(|e| e.to_string())
 }
 
+/// Register space of `var<immediate>` (b0) and naga's first-vertex /
+/// first-instance constants (b1) on Direct3D 12.
+pub const ROOT_CONSTANTS_SPACE: u8 = 254;
+
+/// HLSL for one entry point (Direct3D 12), written like wgpu-hal's D3D12
+/// backend: `@group(g) @binding(b)` at register b, space g; samplers through
+/// naga's sampler heap + per-group index buffer (t{g}, space255);
+/// `var<immediate>` at b0 and vertex/instance base constants at b1 in space
+/// 254. `sm6_minor`: shader model 6.x, or None for 5.1 (FXC). Returns the
+/// source and the entry point's name in it.
+pub fn hlsl(p: &Parsed, stage: ShaderStages, entry: &str, sm6_minor: Option<u8>) -> Result<(String, String), String> {
+    use naga::back::hlsl;
+    let shader_model = match sm6_minor {
+        None => hlsl::ShaderModel::V5_1,
+        Some(0) => hlsl::ShaderModel::V6_0,
+        Some(1) => hlsl::ShaderModel::V6_1,
+        Some(2) => hlsl::ShaderModel::V6_2,
+        Some(3) => hlsl::ShaderModel::V6_3,
+        Some(4) => hlsl::ShaderModel::V6_4,
+        Some(5) => hlsl::ShaderModel::V6_5,
+        Some(6) => hlsl::ShaderModel::V6_6,
+        Some(_) => hlsl::ShaderModel::V6_7,
+    };
+    let target = |register| hlsl::BindTarget { space: ROOT_CONSTANTS_SPACE, register, ..Default::default() };
+    let options = hlsl::Options {
+        shader_model,
+        fake_missing_bindings: true,
+        special_constants_binding: Some(target(1)),
+        immediates_target: Some(target(0)),
+        zero_initialize_workgroup_memory: true,
+        restrict_indexing: true,
+        force_loop_bounding: true,
+        ..Default::default()
+    };
+    let st = stage_of(stage);
+    let pipeline = hlsl::PipelineOptions { entry_point: Some((st, entry.to_string())), multisampled: false };
+    let mut source = String::new();
+    let mut w = hlsl::Writer::new(&mut source, &options, &pipeline);
+    let reflection = w.write(&p.module, &p.info, None).map_err(|e| e.to_string())?;
+    let mut names = reflection.entry_point_names;
+    let at = if names.len() == p.module.entry_points.len() {
+        p.module.entry_points.iter().position(|e| e.name == entry && e.stage == st).ok_or_else(|| format!("no {st:?} entry point {entry}"))?
+    } else {
+        0
+    };
+    if at >= names.len() {
+        return Err(format!("no {st:?} entry point {entry}"));
+    }
+    let name = names.swap_remove(at).map_err(|e| e.to_string())?;
+    Ok((source, name))
+}
+
 /// Bind group layout entries the given entry points use, per group, for
 /// pipelines made with `layout: None` (as wgpu derives them).
 pub fn derive_layouts(stages: &[(&Parsed, ShaderStages, &str)]) -> Vec<Vec<BindGroupLayoutEntry>> {
@@ -139,4 +191,54 @@ pub fn derive_layouts(stages: &[(&Parsed, ShaderStages, &str)]) -> Vec<Vec<BindG
         g.sort_by_key(|e| e.binding);
     }
     groups
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every stand-alone WGSL file in the workspace that parses also turns
+    /// into HLSL for each entry point (Direct3D 12), for shader model 6.7
+    /// and 5.1. Files that are pieces of bigger shaders don't parse alone
+    /// and are skipped.
+    #[test]
+    fn every_wgsl_file_translates_to_hlsl() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut stack = vec![root];
+        let (mut files, mut entries, mut failed) = (0, 0, Vec::new());
+        while let Some(d) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(&d) else { continue };
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    if !p.ends_with("target") {
+                        stack.push(p);
+                    }
+                    continue;
+                }
+                if p.extension().is_none_or(|x| x != "wgsl") {
+                    continue;
+                }
+                let Ok(src) = std::fs::read_to_string(&p) else { continue };
+                let Ok(parsed) = parse(&src, None) else { continue };
+                files += 1;
+                for ep in &parsed.module.entry_points {
+                    let stage = match ep.stage {
+                        naga::ShaderStage::Vertex => ShaderStages::VERTEX,
+                        naga::ShaderStage::Fragment => ShaderStages::FRAGMENT,
+                        naga::ShaderStage::Compute => ShaderStages::COMPUTE,
+                        _ => continue,
+                    };
+                    entries += 1;
+                    for sm in [Some(7), None] {
+                        if let Err(e) = hlsl(&parsed, stage, &ep.name, sm) {
+                            failed.push(format!("{} {} ({sm:?}): {e}", p.display(), ep.name));
+                        }
+                    }
+                }
+            }
+        }
+        eprintln!("{files} WGSL files, {entries} entry points");
+        assert!(failed.is_empty(), "{}", failed.join("\n"));
+    }
 }

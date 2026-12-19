@@ -56,6 +56,63 @@ impl Use {
     pub const PRESENT: Use = Use { state: D3D12_RESOURCE_STATE_PRESENT };
 }
 
+/// On: [`transition_raw`] records enhanced barriers (layouts) instead of
+/// legacy state changes. Set when the device belongs to sor-gpu's Direct3D
+/// 12 backend, whose textures rest in `DIRECT_QUEUE_COMMON`
+/// (`gpu::Layout::Rest`): there, every read, storage and copy state below is
+/// that resting layout, so native code hands textures back as sor-gpu
+/// expects them.
+static LAYOUTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn use_layouts(on: bool) {
+    LAYOUTS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn layouts_on() -> bool {
+    LAYOUTS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The layout standing for a legacy state in the enhanced model.
+fn layout_of(u: Use, before: bool) -> crate::gpu::Layout {
+    use crate::gpu::Layout;
+    if u == Use::COLOR_TARGET {
+        Layout::RenderTarget
+    } else if u == Use::DEPTH_TARGET {
+        Layout::DepthWrite
+    } else if u == Use::UNDEFINED {
+        // COMMON (= PRESENT = "undefined" here): contents are not kept
+        // when leaving it (fresh images); entering it is the present layout.
+        if before { Layout::Undefined } else { Layout::Common }
+    } else {
+        Layout::Rest
+    }
+}
+
+fn transition_layouts(cl: &CommandList, resource: &ID3D12Resource, from: Use, to: Use) {
+    if from == to && to != Use::STORAGE {
+        return;
+    }
+    let Ok(list) = cl.cast::<crate::gpu::List>() else {
+        eprintln!("rhi-dx12: no enhanced barriers on this list");
+        return;
+    };
+    let (a, b) = (layout_of(from, true), layout_of(to, false));
+    if a == b {
+        // Same layout (two read/storage/copy uses): order the accesses.
+        let g = [D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_ALL,
+            SyncAfter: D3D12_BARRIER_SYNC_ALL,
+            AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+            AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+        }];
+        let group = [D3D12_BARRIER_GROUP { Type: D3D12_BARRIER_TYPE_GLOBAL, NumBarriers: 1, Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: g.as_ptr() } }];
+        // SAFETY: recording list; the array lives through the call.
+        unsafe { list.Barrier(&group) };
+        return;
+    }
+    crate::gpu::layouts_on(&list, &[(resource, None, a, b)]);
+}
+
 /// Records a state change of every subresource of `image`.
 pub fn transition(_ctx: &Context, cl: &CommandList, image: &Image, from: Use, to: Use) {
     transition_raw(cl, &image.raw, from, to);
@@ -65,6 +122,9 @@ pub fn transition(_ctx: &Context, cl: &CommandList, image: &Image, from: Use, to
 /// or an SDK's). Same state on both sides of a storage use is a UAV
 /// barrier; otherwise same state does nothing.
 pub fn transition_raw(cl: &CommandList, resource: &ID3D12Resource, from: Use, to: Use) {
+    if LAYOUTS.load(std::sync::atomic::Ordering::Relaxed) {
+        return transition_layouts(cl, resource, from, to);
+    }
     let barrier = if from == to {
         if to != Use::STORAGE {
             return;

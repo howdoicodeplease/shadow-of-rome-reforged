@@ -20,7 +20,7 @@ impl DeviceExt for Device {
     fn create_buffer_init(&self, desc: &BufferInitDescriptor) -> Buffer {
         let size = (desc.contents.len() as u64).div_ceil(COPY_BUFFER_ALIGNMENT) * COPY_BUFFER_ALIGNMENT;
         let buf = self.create_buffer(&BufferDescriptor { label: desc.label, size: size.max(4), usage: desc.usage | BufferUsages::COPY_DST, mapped_at_creation: false });
-        let q = Queue { shared: self.shared.clone() };
+        let q = Queue { be: self.be.clone() };
         q.write_buffer(&buf, 0, desc.contents);
         buf
     }

@@ -29,6 +29,8 @@ pub mod rt;
 #[cfg(windows)]
 pub mod cmd;
 #[cfg(windows)]
+pub mod gpu;
+#[cfg(windows)]
 mod descriptors;
 #[cfg(windows)]
 pub mod pipeline;

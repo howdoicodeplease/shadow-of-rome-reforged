@@ -86,6 +86,31 @@ struct InitParams {
     pipeline_cache: vk::PipelineCache,
 }
 
+/// `xess_d3d12_execute_params_t`.
+#[repr(C)]
+struct DxExecuteParams {
+    color: *mut c_void,
+    velocity: *mut c_void,
+    depth: *mut c_void,
+    exposure_scale: *mut c_void,
+    responsive_mask: *mut c_void,
+    output: *mut c_void,
+    jitter_x: f32,
+    jitter_y: f32,
+    exposure: f32,
+    reset: u32,
+    input_width: u32,
+    input_height: u32,
+    color_base: V2,
+    velocity_base: V2,
+    depth_base: V2,
+    mask_base: V2,
+    reserved0: V2,
+    output_base: V2,
+    descriptor_heap: *mut c_void,
+    descriptor_heap_offset: u32,
+}
+
 // xess_init_flags_t
 const INVERTED_DEPTH: u32 = 1 << 1;
 const LDR_INPUT_COLOR: u32 = 1 << 6;
@@ -106,6 +131,17 @@ type ExecuteFn = unsafe extern "C" fn(Handle, vk::CommandBuffer, *const ExecuteP
 type DestroyFn = unsafe extern "C" fn(Handle) -> XResult;
 type SetScaleFn = unsafe extern "C" fn(Handle, f32, f32) -> XResult;
 type GetVersionFn = unsafe extern "C" fn(*mut Version) -> XResult;
+type DxCreateFn = unsafe extern "C" fn(*mut c_void, *mut Handle) -> XResult;
+type DxExecuteFn = unsafe extern "C" fn(Handle, *mut c_void, *const DxExecuteParams) -> XResult;
+
+/// The Direct3D 12 entry points (`xess_d3d12.h`;
+/// `xess_d3d12_init_params_t` has [`InitParams`]' layout, with null heaps
+/// and pipeline library).
+struct DxFns {
+    create: DxCreateFn,
+    init: InitFn,
+    execute: DxExecuteFn,
+}
 
 struct Lib {
     _lib: libloading::Library,
@@ -119,6 +155,7 @@ struct Lib {
     set_jitter_scale: SetScaleFn,
     set_velocity_scale: SetScaleFn,
     version: String,
+    dx: Option<DxFns>,
 }
 
 const DLL: &str = "libxess.dll";
@@ -157,6 +194,14 @@ fn lib() -> Result<&'static Lib, String> {
                 set_jitter_scale: sym!(SetScaleFn, "xessSetJitterScale"),
                 set_velocity_scale: sym!(SetScaleFn, "xessSetVelocityScale"),
                 version,
+                dx: (|| -> Result<DxFns, String> {
+                    Ok(DxFns {
+                        create: sym!(DxCreateFn, "xessD3D12CreateContext"),
+                        init: sym!(InitFn, "xessD3D12Init"),
+                        execute: sym!(DxExecuteFn, "xessD3D12Execute"),
+                    })
+                })()
+                .ok(),
                 _lib: lib,
             })
         }
@@ -242,23 +287,31 @@ pub struct Xess {
     device: gpu::Device,
     ctx: Handle,
     size: ([u32; 2], [u32; 2]),
+    dx12: bool,
 }
 
 // SAFETY: the context is used from one thread at a time (the renderer's).
 unsafe impl Send for Xess {}
 
 impl Xess {
-    /// Makes XeSS from `render` to `out` pixels (Vulkan only).
+    /// Makes XeSS from `render` to `out` pixels (Vulkan or Direct3D 12).
     pub fn new(device: &gpu::Device, render: [u32; 2], out: [u32; 2]) -> Result<Self, String> {
         let lib = lib()?;
-        let vkc = device.raw_vk().ok_or("XeSS needs the Vulkan API")?.clone();
+        let dx12 = device.raw_vk().is_none();
         let mut ctx: Handle = std::ptr::null_mut();
-        // SAFETY: this device's handles.
-        let r = unsafe { (lib.create)(vkc.instance.handle(), vkc.physical, vkc.device.handle(), &mut ctx) };
+        let r = if let Some(vkc) = device.raw_vk() {
+            // SAFETY: this device's handles.
+            unsafe { (lib.create)(vkc.instance.handle(), vkc.physical, vkc.device.handle(), &mut ctx) }
+        } else {
+            let dx = lib.dx.as_ref().ok_or("this libxess.dll has no Direct3D 12 entry points")?;
+            let dev = dx_device(device)?;
+            // SAFETY: this device's ID3D12Device, alive while `device` is.
+            unsafe { (dx.create)(dev, &mut ctx) }
+        };
         if r != SUCCESS || ctx.is_null() {
             return Err(format!("XeSS context not made (code {r}; the device may lack its extensions)"));
         }
-        let me = Xess { device: device.clone(), ctx, size: (render, out) };
+        let me = Xess { device: device.clone(), ctx, size: (render, out), dx12 };
         let ratio = (render[0] as f32 / out[0].max(1) as f32).max(render[1] as f32 / out[1].max(1) as f32);
         let init = InitParams {
             output: V2 { x: out[0], y: out[1] },
@@ -268,8 +321,12 @@ impl Xess {
             visible_node_mask: 1,
             ..Default::default()
         };
+        let init_fn = match (dx12, lib.dx.as_ref()) {
+            (true, Some(dx)) => dx.init,
+            _ => lib.init,
+        };
         // SAFETY: live context; XeSS builds its pipelines here (blocking).
-        let r = unsafe { (lib.init)(me.ctx, &init) };
+        let r = unsafe { init_fn(me.ctx, &init) };
         if r != SUCCESS {
             return Err(format!("XeSS init failed (code {r})"));
         }
@@ -282,6 +339,10 @@ impl Xess {
 
     /// Records XeSS for `f` into `enc`.
     pub fn evaluate(&mut self, enc: &mut gpu::CommandEncoder, f: &Frame) -> Result<(), String> {
+        #[cfg(windows)]
+        if self.dx12 {
+            return self.evaluate_dx12(enc, f);
+        }
         let lib = lib()?;
         vendor::keep(enc, &[f.color, f.depth, f.motion, f.output]);
         let ins = [VkImage::of(f.color), VkImage::of(f.depth), VkImage::of(f.motion)];
@@ -326,14 +387,86 @@ impl Xess {
     }
 }
 
+#[cfg(windows)]
+fn dx_device(device: &gpu::Device) -> Result<*mut c_void, String> {
+    use rhi_dx12::windows::core::Interface;
+    Ok(device.raw_dx12().ok_or("XeSS needs Vulkan or Direct3D 12")?.device.as_raw())
+}
+
+#[cfg(not(windows))]
+fn dx_device(_: &gpu::Device) -> Result<*mut c_void, String> {
+    Err("XeSS needs the Vulkan API".into())
+}
+
+#[cfg(windows)]
+impl Xess {
+    fn evaluate_dx12(&mut self, enc: &mut gpu::CommandEncoder, f: &Frame) -> Result<(), String> {
+        use rhi_dx12::windows::core::Interface;
+        let lib = lib()?;
+        let dx = lib.dx.as_ref().ok_or("this libxess.dll has no Direct3D 12 entry points")?;
+        vendor::keep(enc, &[f.color, f.depth, f.motion, f.output]);
+        let ins = [vendor::dx::raw(f.color)?, vendor::dx::raw(f.depth)?, vendor::dx::raw(f.motion)?];
+        let out = vendor::dx::raw(f.output)?;
+        let render = [f.render[0].min(self.size.0[0]), f.render[1].min(self.size.0[1])];
+        let base = V2 { x: f.base[0], y: f.base[1] };
+        let p = DxExecuteParams {
+            color: ins[0].as_raw(),
+            velocity: ins[2].as_raw(),
+            depth: ins[1].as_raw(),
+            exposure_scale: std::ptr::null_mut(),
+            responsive_mask: std::ptr::null_mut(),
+            output: out.as_raw(),
+            jitter_x: f.jitter[0],
+            jitter_y: f.jitter[1],
+            exposure: 1.0,
+            reset: f.reset as u32,
+            input_width: render[0],
+            input_height: render[1],
+            color_base: base,
+            velocity_base: base,
+            depth_base: base,
+            mask_base: V2::default(),
+            reserved0: V2::default(),
+            output_base: V2::default(),
+            descriptor_heap: std::ptr::null_mut(),
+            descriptor_heap_offset: 0,
+        };
+        // SAFETY: live context; plain setters.
+        unsafe {
+            (lib.set_jitter_scale)(self.ctx, 1.0, 1.0);
+            (lib.set_velocity_scale)(self.ctx, f.mv_scale[0], f.mv_scale[1]);
+        }
+        let ctx = self.ctx;
+        let mut r = SUCCESS;
+        vendor::dx::around(enc, &ins, &out, |list| {
+            // SAFETY: the resources live until the list has run (kept
+            // above), inputs readable and output writable (`around`); XeSS
+            // records compute work into `list`.
+            r = unsafe { (dx.execute)(ctx, list, &p) };
+        });
+        if r != SUCCESS {
+            return Err(format!("XeSS execute failed (code {r})"));
+        }
+        Ok(())
+    }
+}
+
 impl Drop for Xess {
     fn drop(&mut self) {
-        if let (Ok(lib), Some(vkc)) = (lib(), self.device.raw_vk()) {
+        let Ok(lib) = lib() else { return };
+        if let Some(vkc) = self.device.raw_vk() {
             // SAFETY: the device is idle, so the context is not in use.
             unsafe {
                 let _ = vkc.device.device_wait_idle();
                 (lib.destroy)(self.ctx);
             }
+            return;
+        }
+        #[cfg(windows)]
+        if let Some(dx) = self.device.raw_dx12() {
+            let _ = dx.wait_idle();
+            // SAFETY: the queue is idle, so the context is not in use.
+            unsafe { (lib.destroy)(self.ctx) };
         }
     }
 }
@@ -353,6 +486,10 @@ mod tests {
         assert_eq!(size_of::<ExecuteParams>(), 360);
         assert_eq!(offset_of!(InitParams, temp_buffer_heap), 24);
         assert_eq!(size_of::<InitParams>(), 64);
+        assert_eq!(offset_of!(DxExecuteParams, jitter_x), 48);
+        assert_eq!(offset_of!(DxExecuteParams, color_base), 72);
+        assert_eq!(offset_of!(DxExecuteParams, descriptor_heap), 120);
+        assert_eq!(size_of::<DxExecuteParams>(), 136);
     }
 
     #[test]

@@ -234,9 +234,10 @@ mod win {
             Some(Dxc { _lib: lib, _dxil: dxil_lib, path: PathBuf::from("dxcompiler.dll"), create })
         }
 
-        /// Compiles HLSL to DXIL (HLSL 2021, -O3).
+        /// Compiles HLSL to DXIL (HLSL 2018 as wgpu: naga writes vector
+        /// ternaries, which HLSL 2021 rejects; -O3).
         pub fn compile(&self, hlsl: &str, entry: &str, target: &str) -> Result<Vec<u8>> {
-            self.compile_args(hlsl, entry, target, &["-HV", "2021", "-O3"])
+            self.compile_args(hlsl, entry, target, &["-HV", "2018", "-O3"])
         }
 
         /// Compiles HLSL to DXIL with wgpu's arguments.

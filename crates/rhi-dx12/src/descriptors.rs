@@ -131,9 +131,9 @@ pub(crate) struct Heaps {
 impl Heaps {
     pub fn new(device: &ID3D12Device) -> Result<Self> {
         Ok(Heaps {
-            rtv: SlotHeap::new(device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1024, false, "render target")?,
-            dsv: SlotHeap::new(device, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 256, false, "depth")?,
-            staging: SlotHeap::new(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 16384, false, "staging view")?,
+            rtv: SlotHeap::new(device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 8192, false, "render target")?,
+            dsv: SlotHeap::new(device, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 2048, false, "depth")?,
+            staging: SlotHeap::new(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1 << 17, false, "staging view")?,
             views: RangeHeap::new(device, 1 << 18)?,
             samplers: SlotHeap::new(device, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, crate::shader::SAMPLER_HEAP_SIZE, true, "sampler")?,
         })

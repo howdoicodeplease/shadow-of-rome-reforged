@@ -306,7 +306,7 @@ impl Dx12Native {
             if !self.caster_pipe(*key) {
                 continue;
             }
-            if let Some(Draw::Scene { sets, count, roots, .. }) = self.scene_draw(&ctx, rec) {
+            if let Some(Draw::Scene { sets, count, roots, .. }) = self.scene_draw(&ctx, std::slice::from_ref(rec), &[0]) {
                 casters.push((*key, sets, count, roots));
             }
         }

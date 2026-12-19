@@ -104,6 +104,8 @@ struct Slot {
     garbage: Garbage,
     /// Fence value of this slot's last list.
     wait: u64,
+    /// `ext_fence` value after this slot's last sor-gpu command buffer.
+    ext_wait: u64,
 }
 
 enum Upload {
@@ -175,7 +177,7 @@ const LEAK_MAX: u32 = 16384;
 enum Draw {
     /// `mat`: a material draw's group 2 (`fs_material`); `roots`: the
     /// persistent path's root views; `fix`: the blend factor ([`Blend::AlphaFix`]).
-    Scene { pipe: PipeKey, sets: [DescriptorSet; 2], mat: Option<DescriptorSet>, count: u32, roots: Roots, fix: f32 },
+    Scene { pipe: PipeKey, sets: [DescriptorSet; 2], mat: Option<DescriptorSet>, count: u32, roots: Roots, fix: f32, instances: u32 },
     Fx(fx::FxDraw),
     Shadow(Box<shadow::ShadowDraw>),
 }
@@ -212,6 +214,10 @@ pub struct Dx12Native {
     colors: HashMap<usize, Wrapped>,
     depths: HashMap<usize, Wrapped>,
     frames: Frames,
+    /// Signalled after each command buffer `encode` hands back (they run
+    /// when the caller submits them; `frames` covers our own lists).
+    ext_fence: ID3D12Fence,
+    ext_next: u64,
     pub prep: Prep,
     /// Particles, decals, water (made on first use).
     fx: Option<fx::FxState>,
@@ -315,9 +321,11 @@ impl Dx12Native {
         let dummy = Image::new(&ctx, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, ImageUsage::SAMPLED | ImageUsage::COPY_DST, 1, "native dummy")?;
         let up = image_upload(&ctx, &dummy, &[(1, 1, vec![0x80; 4])]);
         let slots = (0..SLOTS)
-            .map(|_| Slot { arena: Arena { chunks: Vec::new(), at: (0, 0) }, pools: Vec::new(), pool_at: 0, garbage: Garbage::default(), wait: 0 })
+            .map(|_| Slot { arena: Arena { chunks: Vec::new(), at: (0, 0) }, pools: Vec::new(), pool_at: 0, garbage: Garbage::default(), wait: 0, ext_wait: 0 })
             .collect();
         let frames = Frames::new(&ctx, LISTS)?;
+        // SAFETY: valid device.
+        let ext_fence: ID3D12Fence = unsafe { ctx.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.map_err(|e| rhi_dx12::Error::Dx("CreateFence", e.to_string()))?;
         Ok(Dx12Native {
             ctx,
             shaders,
@@ -342,6 +350,8 @@ impl Dx12Native {
             colors: HashMap::new(),
             depths: HashMap::new(),
             frames,
+            ext_fence,
+            ext_next: 1,
             prep: Prep::default(),
             fx: None,
             shadow: None,
@@ -497,6 +507,7 @@ impl Dx12Native {
                 }
             }
         }
+        wait_fence(&self.ext_fence, slot.ext_wait);
         slot.arena.at = (0, 0);
         for p in &slot.pools {
             let _ = p.reset();
@@ -690,21 +701,22 @@ impl Dx12Native {
         Some(if depth { w.color.dsv() } else { w.color.rtv() })
     }
 
-    /// Records and executes `items` into `target`, in order, on the shared
-    /// queue. Call right after submitting wgpu's work up to this point.
-    pub fn encode(&mut self, target: &DxTarget, items: &[&Item]) {
-        let Some(rtv) = self.wrap(target.color, false) else { return };
+    /// Records `items` into `target`, in order; returns the command buffer to queue with the
+    /// frame's others (None: nothing to draw, or `SOR_DX12_OWN_LIST=1`, the
+    /// old way that executes a list of its own here).
+    pub fn encode(&mut self, target: &DxTarget, items: &[&Item]) -> Option<gpu::CommandBuffer> {
+        let Some(rtv) = self.wrap(target.color, false) else { return None };
         let dsv = match target.depth {
             Some(d) => match self.wrap(d, true) {
                 Some(h) => Some(h),
-                None => return,
+                None => return None,
             },
             None => None,
         };
         let mrtv = match target.motion {
             Some(m) => match self.wrap_as(m, MOTION_FORMAT) {
                 Some(h) => Some(h),
-                None => return,
+                None => return None,
             },
             None => None,
         };
@@ -724,8 +736,11 @@ impl Dx12Native {
             if (fx || i + 1 == items.len()) && !run.is_empty() {
                 let recs = self.prep.prepare(&target.t, &run);
                 run.clear();
-                for r in &recs {
-                    if let Some(d) = self.scene_draw(&ctx, r) {
+                // Persistent path: instanced groups, as Vulkan draws them
+                // (same order, so the same pictures).
+                let groups = if self.persist.is_some() { crate::vk::instance_groups(&recs) } else { crate::vk::Groups::singles(recs.len()) };
+                for g in groups.iter() {
+                    if let Some(d) = self.scene_draw(&ctx, &recs, g) {
                         draws.push(d);
                     }
                 }
@@ -739,15 +754,56 @@ impl Dx12Native {
 
         self.flush_uploads();
         if draws.is_empty() {
-            return;
+            return None;
         }
-        let cl = match self.frames.begin() {
-            Ok(cl) => cl.clone(),
-            Err(e) => {
-                eprintln!("native dx12: {e}");
-                return;
+        self.prep.stats.segments += 1;
+        if own_list() {
+            // Old way: a list of our own, executed now (the GPU waits for
+            // it while it is recorded).
+            let cl = match self.frames.begin() {
+                Ok(cl) => cl.clone(),
+                Err(e) => {
+                    eprintln!("native dx12: {e}");
+                    return None;
+                }
+            };
+            self.record_draws(&cl, target, &draws, rtv, dsv, mrtv, color_key);
+            if let Err(e) = self.frames.submit() {
+                eprintln!("native dx12: submit: {e}");
             }
-        };
+            self.slots[self.cur].wait = self.frames_value();
+            return None;
+        }
+        // Into a sor-gpu command buffer that the caller queues with the
+        // rest of the frame (as Vulkan's `VkNative::encode`): no submit
+        // here, so the GPU is not left waiting while this is recorded.
+        let mut enc = self._device.create_command_encoder(&Default::default());
+        enc.record_dx12(|_, cmd| match cmd.list.cast::<ID3D12GraphicsCommandList>() {
+            Ok(cl) => self.record_draws(&cl, target, &draws, rtv, dsv, mrtv, color_key),
+            Err(e) => eprintln!("native dx12: list: {e}"),
+        });
+        let v = self.ext_next;
+        self.ext_next += 1;
+        enc.signal_dx12(self.ext_fence.clone(), v);
+        self.slots[self.cur].ext_wait = v;
+        Some(enc.finish())
+    }
+
+    /// Records `draws` into `cl` (targets moved in and out on the
+    /// enhanced-barrier path).
+    #[allow(clippy::too_many_arguments)]
+    fn record_draws(
+        &mut self,
+        cl: &ID3D12GraphicsCommandList,
+        target: &DxTarget,
+        draws: &[Draw],
+        rtv: D3D12_CPU_DESCRIPTOR_HANDLE,
+        dsv: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+        mrtv: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+        color_key: usize,
+    ) {
+        let ctx = self.ctx.clone();
+        let cl = cl.clone();
         // Colour, and the motion vectors for models/levels when the target
         // has them (fx and shadow pipelines have one target).
         let colors = [(rtv, None), (mrtv.unwrap_or(rtv), None)];
@@ -762,49 +818,87 @@ impl Dx12Native {
                 },
             );
         };
+        // sor-gpu's textures rest in DIRECT_QUEUE_COMMON (wgpu left them in
+        // the target states): move the targets in, and back at the end.
+        let handover: Vec<(ID3D12Resource, Use)> = if rhi_dx12::cmd::layouts_on() {
+            [
+                target.color.raw_dx12().map(|r| (r, Use::COLOR_TARGET)),
+                target.depth.and_then(|d| d.raw_dx12()).map(|r| (r, Use::DEPTH_TARGET)),
+                target.motion.and_then(|m| m.raw_dx12()).map(|r| (r, Use::COLOR_TARGET)),
+            ]
+            .into_iter()
+            .flatten()
+            .collect()
+        } else {
+            Vec::new()
+        };
+        for (r, u) in &handover {
+            rhi_dx12::cmd::transition_raw(&cl, r, Use::SAMPLED, *u);
+        }
         let wants_mv = |d: &Draw| matches!(d, Draw::Scene { pipe, .. } if pipe.motion);
         let mut cur_mv = draws.first().is_some_and(wants_mv);
         bind(cur_mv);
-        for d in &draws {
+        // What is bound: pipeline (with heaps and root signature), blend
+        // factor and tables; only changes are recorded (a new root
+        // signature drops every root argument, so the tables go again).
+        let mut bound: Option<(PipeKey, f32, [(u32, u32); 3])> = None;
+        let none = (u32::MAX, u32::MAX);
+        for d in draws {
             let mv = wants_mv(d);
             if mv != cur_mv {
                 bind(mv);
                 cur_mv = mv;
             }
             match d {
-                Draw::Scene { pipe, sets, mat, count, roots, fix } => {
+                Draw::Scene { pipe, sets, mat, count, roots, fix, instances } => {
                     let Some(p) = self.pipes.get(pipe) else { continue };
-                    p.bind(&cl);
-                    // SAFETY: recording list.
-                    unsafe { cl.OMSetBlendFactor(Some(&[*fix; 4])) };
-                    p.bind_set(&cl, 0, &sets[0]);
-                    p.bind_set(&cl, 1, &sets[1]);
-                    if let Some(ms) = mat {
-                        p.bind_set(&cl, 2, ms);
+                    let (mut b_fix, mut b_sets) = (f32::NAN, [none; 3]);
+                    match bound {
+                        Some((bp, f, s)) if bp == *pipe => (b_fix, b_sets) = (f, s),
+                        _ => p.bind(&cl),
                     }
+                    if b_fix.to_bits() != fix.to_bits() {
+                        // SAFETY: recording list.
+                        unsafe { cl.OMSetBlendFactor(Some(&[*fix; 4])) };
+                    }
+                    let want = [sets[0].key(), sets[1].key(), mat.as_ref().map_or(none, |m| m.key())];
+                    for i in 0..2 {
+                        if b_sets[i] != want[i] {
+                            p.bind_set(&cl, i, &sets[i]);
+                        }
+                    }
+                    if let Some(ms) = mat {
+                        if b_sets[2] != want[2] {
+                            p.bind_set(&cl, 2, ms);
+                        }
+                    }
+                    bound = Some((*pipe, *fix, want));
                     bind_roots(p, &cl, roots);
                     // SAFETY: recording list with pipeline, root tables and targets set.
-                    unsafe { cl.DrawInstanced(*count, 1, 0, 0) };
+                    unsafe { cl.DrawInstanced(*count, *instances, 0, 0) };
                 }
-                Draw::Fx(f) => self.record_fx(&cl, f),
+                Draw::Fx(f) => {
+                    bound = None;
+                    self.record_fx(&cl, f)
+                }
                 Draw::Shadow(sd) => {
+                    bound = None;
                     let extent = Extent { width: target.t.size[0], height: target.t.size[1] };
                     self.record_shadow(&cl, sd, color_key, rtv, dsv, extent);
                 }
             }
         }
         rhi_dx12::cmd::end_rendering(&ctx, &cl);
-        if let Err(e) = self.frames.submit() {
-            eprintln!("native dx12: submit: {e}");
+        for (r, u) in &handover {
+            rhi_dx12::cmd::transition_raw(&cl, r, *u, Use::SAMPLED);
         }
-        self.slots[self.cur].wait = self.frames_value();
-        self.prep.stats.segments += 1;
     }
 
     /// Descriptor sets and count for one model or level record (`None`:
     /// its mesh, texture or pipeline is missing).
-    fn scene_draw(&mut self, ctx: &Arc<Context>, r: &Rec) -> Option<Draw> {
+    fn scene_draw(&mut self, ctx: &Arc<Context>, recs: &[Rec], g: &[usize]) -> Option<Draw> {
         let ctx = ctx.clone();
+        let r = &recs[g[0]];
         let pipe = match r {
             Rec::Model { pipe, .. } | Rec::Stage { pipe, .. } => *pipe,
         };
@@ -835,7 +929,7 @@ impl Dx12Native {
             _ => {}
         }
         if self.persist.is_some() {
-            return self.scene_draw_kept(&ctx, r, pipe, tex, sampler);
+            return self.scene_draw_kept(&ctx, recs, g, pipe, tex, sampler);
         }
         let set1 = self.alloc_set(2);
         {
@@ -890,7 +984,7 @@ impl Dx12Native {
                 pool.write_buffer(&set0, 3, BindKind::StorageRead, &ch[j.0], j.1, jb.len() as u64);
                 pool.write_buffer(&set0, 4, BindKind::StorageRead, &ch[pj.0], pj.1, pb.len() as u64);
                 let fix = if matches!(pipe.blend, Blend::AlphaFix(_)) { params.misc[3] } else { 1.0 };
-                Some(Draw::Scene { pipe, sets: [set0, set1], mat, count: *vertices, roots: ([(0, 0, 0); 4], 0), fix })
+                Some(Draw::Scene { pipe, sets: [set0, set1], mat, count: *vertices, roots: ([(0, 0, 0); 4], 0), fix, instances: 1 })
             }
             Rec::Stage { params, mesh, first, count, per, .. } => {
                 let set0 = self.alloc_set(1);
@@ -904,14 +998,17 @@ impl Dx12Native {
                 // The group's triangles from the view's start: D3D's
                 // SV_VertexID starts at 0 whatever the draw's start.
                 pool.write_buffer(&set0, 2, BindKind::StorageRead, &m.tris, *first as u64 * 4, *count as u64 * 4);
-                Some(Draw::Scene { pipe, sets: [set0, set1], mat, count: count * per, roots: ([(0, 0, 0); 4], 0), fix: 1.0 })
+                Some(Draw::Scene { pipe, sets: [set0, set1], mat, count: count * per, roots: ([(0, 0, 0); 4], 0), fix: 1.0, instances: 1 })
             }
         }
     }
 
     /// `scene_draw` on the persistent path: kept tables, and the draw's
     /// parameters and joints as root views into this frame's data.
-    fn scene_draw_kept(&mut self, ctx: &Arc<Context>, r: &Rec, pipe: PipeKey, tex: Tex, sampler: usize) -> Option<Draw> {
+    /// `g`: the records drawn as one instanced draw (one, or models that
+    /// share pipeline, mesh and texture: `vk::instance_groups`).
+    fn scene_draw_kept(&mut self, ctx: &Arc<Context>, recs: &[Rec], g: &[usize], pipe: PipeKey, tex: Tex, sampler: usize) -> Option<Draw> {
+        let r = &recs[g[0]];
         // The texture's table.
         let img_key = match tex {
             Tex::Dummy => self.dummy.raw.as_raw() as usize,
@@ -978,18 +1075,32 @@ impl Dx12Native {
                     }
                 };
                 // As the old path binds them: no joints = one zero matrix.
-                let mats = |j: &[sor_native::items::Mat4]| -> Vec<u8> {
+                fn mats(j: &[sor_native::items::Mat4]) -> &[u8] {
+                    const ZERO: [u8; 64] = [0; 64];
                     if j.is_empty() {
-                        vec![0u8; 64]
+                        &ZERO
                     } else {
-                        bytemuck::cast_slice(j).to_vec()
+                        bytemuck::cast_slice(j)
                     }
-                };
-                let jb = mats(joints);
-                let pb = mats(prev_joints.as_deref().unwrap_or(&joints[..]));
-                let rp = crate::RhiModelParams { p: *params, jcount: [(jb.len() / 64) as u32, (pb.len() / 64) as u32, 0, 0], jmix: [0.0; 4] };
+                }
+                // Every instance's parameters, joints and last frame's
+                // joints, each kind back to back (as vk.rs scene_draws).
+                let _ = (params, joints, prev_joints);
+                let (mut rps, mut jb, mut pb) = (Vec::with_capacity(g.len()), Vec::new(), Vec::new());
+                for &k in g {
+                    let Rec::Model { params, joints, prev_joints, jlerp, .. } = &recs[k] else { continue };
+                    let j = mats(joints);
+                    let p = mats(prev_joints.as_deref().unwrap_or(&joints[..]));
+                    rps.push(crate::RhiModelParams {
+                        p: *params,
+                        jcount: [(j.len() / 64) as u32, (p.len() / 64) as u32, (jb.len() / 64) as u32, (pb.len() / 64) as u32],
+                        jmix: crate::RhiModelParams::jmix(*jlerp),
+                    });
+                    jb.extend_from_slice(j);
+                    pb.extend_from_slice(p);
+                }
                 let slot = &mut self.slots[self.cur];
-                let u = slot.arena.alloc(ctx, bytemuck::bytes_of(&rp));
+                let u = slot.arena.alloc(ctx, bytemuck::cast_slice(&rps));
                 let j = slot.arena.alloc(ctx, &jb);
                 let pj = slot.arena.alloc(ctx, &pb);
                 for (b, a) in [(0u32, u), (3, j), (4, pj)] {
@@ -997,7 +1108,7 @@ impl Dx12Native {
                     roots.1 += 1;
                 }
                 let fix = if matches!(pipe.blend, Blend::AlphaFix(_)) { params.misc[3] } else { 1.0 };
-                Some(Draw::Scene { pipe, sets: [set0, set1], mat, count: *vertices, roots, fix })
+                Some(Draw::Scene { pipe, sets: [set0, set1], mat, count: *vertices, roots, fix, instances: rps.len() as u32 })
             }
             Rec::Stage { params, mesh, first, count, per, .. } => {
                 let set0 = match self.persist.as_ref().and_then(|p| p.stage.get(mesh).cloned()) {
@@ -1016,7 +1127,7 @@ impl Dx12Native {
                 roots.0[roots.1 as usize] = (0, 0, addr(slot, u));
                 roots.0[roots.1 as usize + 1] = (0, 2, tris);
                 roots.1 += 2;
-                Some(Draw::Scene { pipe, sets: [set0, set1], mat, count: count * per, roots, fix: 1.0 })
+                Some(Draw::Scene { pipe, sets: [set0, set1], mat, count: count * per, roots, fix: 1.0, instances: 1 })
             }
         }
     }
@@ -1113,8 +1224,35 @@ fn record_uploads(cl: &ID3D12GraphicsCommandList, uploads: &[Upload]) {
     }
 }
 
+/// Waits until `fence` reaches `value` (0: nothing to wait for), at most
+/// 2 s: a command buffer `encode` handed back may never be submitted (the
+/// caller dropped its queue), and then its value only comes with a later
+/// one.
+fn wait_fence(fence: &ID3D12Fence, value: u64) {
+    if value == 0 {
+        return;
+    }
+    let t = std::time::Instant::now();
+    // SAFETY: live fence.
+    while unsafe { fence.GetCompletedValue() } < value {
+        if t.elapsed().as_secs() >= 2 {
+            eprintln!("native dx12: gave up waiting for fence value {value}");
+            return;
+        }
+        std::thread::yield_now();
+    }
+}
+
+/// `SOR_DX12_OWN_LIST=1`: the old way, a list of our own executed in
+/// `encode` (the caller has submitted its work before).
+pub fn own_list() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOR_DX12_OWN_LIST").is_ok_and(|v| v == "1"))
+}
+
 impl Drop for Dx12Native {
     fn drop(&mut self) {
         let _ = self.frames.wait_all();
+        wait_fence(&self.ext_fence, self.ext_next - 1);
     }
 }

@@ -55,7 +55,7 @@ const SETS_PER_POOL: u32 = 4096;
 /// storage range); a draw with more gets a set of its own.
 const JOINT_RANGE: u64 = 1024 * 64;
 /// Persistent path: most instances in one model draw.
-const MAX_INSTANCES: usize = 64;
+pub(crate) const MAX_INSTANCES: usize = 64;
 /// Persistent path: first size of a slot's draw buffer.
 const DRAW_BUF: u64 = 8 << 20;
 /// Persistent path: sets left behind (their mesh, texture or draw buffer
@@ -1598,7 +1598,7 @@ impl Drop for VkNative {
 /// texture and no material constants merge (up to [`MAX_INSTANCES`], and
 /// joints within [`JOINT_RANGE`]). Everything else keeps its place, alone.
 /// `SOR_RHI_INSTANCE=0`: no merging or sorting.
-fn instance_groups(recs: &[Rec]) -> Groups {
+pub(crate) fn instance_groups(recs: &[Rec]) -> Groups {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let on = *ON.get_or_init(|| !matches!(std::env::var("SOR_RHI_INSTANCE").as_deref(), Ok("0") | Ok("off")));
     if !on {
@@ -1676,17 +1676,17 @@ fn instance_groups(recs: &[Rec]) -> Groups {
 
 /// Draw order and group bounds from [`instance_groups`]: group `n` is
 /// `order[ends[n - 1]..ends[n]]` (one allocation each, not one per group).
-struct Groups {
+pub(crate) struct Groups {
     order: Vec<usize>,
     ends: Vec<usize>,
 }
 
 impl Groups {
-    fn singles(n: usize) -> Self {
+    pub(crate) fn singles(n: usize) -> Self {
         Groups { order: (0..n).collect(), ends: (1..=n).collect() }
     }
 
-    fn iter(&self) -> impl Iterator<Item = &[usize]> {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &[usize]> {
         self.ends.iter().scan(0, move |start, &end| {
             let g = &self.order[*start..end];
             *start = end;

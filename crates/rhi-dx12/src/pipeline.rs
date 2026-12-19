@@ -579,6 +579,14 @@ pub struct DescriptorSet {
     offsets: Vec<(u32, u32)>,
 }
 
+impl DescriptorSet {
+    /// Where its tables start in the heaps: equal keys bind the same
+    /// tables (callers skip binding a set again).
+    pub fn key(&self) -> (u32, u32) {
+        (self.first, self.sampler_first)
+    }
+}
+
 /// Descriptor tables handed out from one range of the shader-visible heap,
 /// and reset as a whole (one pool per frame in flight).
 pub struct DescriptorPool {

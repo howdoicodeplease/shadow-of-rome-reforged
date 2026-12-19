@@ -145,3 +145,60 @@ pub(crate) fn keep(enc: &mut gpu::CommandEncoder, views: &[&gpu::TextureView]) {
         enc.keep_alive(v.keep_alive());
     }
 }
+
+/// Direct3D 12 side: sor-gpu textures rest in `DIRECT_QUEUE_COMMON`
+/// (enhanced barriers); the vendor SDKs use legacy resource states. Around
+/// a vendor call: Rest -> COMMON (enhanced), legacy COMMON ->
+/// NON_PIXEL_SHADER_RESOURCE (inputs) / UNORDERED_ACCESS (output), and back;
+/// then sor-gpu's descriptor heaps again.
+#[cfg(windows)]
+pub(crate) mod dx {
+    use std::mem::ManuallyDrop;
+
+    use rhi_dx12::gpu::Layout;
+    use rhi_dx12::windows::Win32::Graphics::Direct3D12::*;
+
+    pub fn raw(v: &gpu::TextureView) -> Result<ID3D12Resource, String> {
+        v.texture().raw_dx12().ok_or_else(|| "not a Direct3D 12 texture".to_string())
+    }
+
+    fn transition(r: &ID3D12Resource, from: D3D12_RESOURCE_STATES, to: D3D12_RESOURCE_STATES) -> D3D12_RESOURCE_BARRIER {
+        D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Transition: ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                    // SAFETY: a borrowed COM pointer that is never released
+                    // (ManuallyDrop); the caller keeps `r` alive.
+                    pResource: unsafe { std::mem::transmute_copy(r) },
+                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    StateBefore: from,
+                    StateAfter: to,
+                }),
+            },
+        }
+    }
+
+    /// Records `f` (given the raw command list) with `ins` readable and
+    /// `out` writable in legacy states.
+    pub fn around(enc: &mut gpu::CommandEncoder, ins: &[ID3D12Resource], out: &ID3D12Resource, f: impl FnOnce(*mut std::ffi::c_void)) {
+        use rhi_dx12::windows::core::Interface;
+        enc.record_dx12(|ctx, cmd| {
+            let all: Vec<&ID3D12Resource> = ins.iter().chain(std::iter::once(out)).collect();
+            let to: Vec<_> = all.iter().map(|r| (*r, None, Layout::Rest, Layout::Common)).collect();
+            rhi_dx12::gpu::layouts_on(&cmd.list, &to);
+            let state = |i: usize| if i < ins.len() { D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE } else { D3D12_RESOURCE_STATE_UNORDERED_ACCESS };
+            let go: Vec<_> = all.iter().enumerate().map(|(i, r)| transition(r, D3D12_RESOURCE_STATE_COMMON, state(i))).collect();
+            // SAFETY: the list is recording; the resources are alive (the
+            // caller keeps them until the list has run).
+            unsafe { cmd.list.ResourceBarrier(&go) };
+            f(cmd.list.as_raw());
+            let back: Vec<_> = all.iter().enumerate().map(|(i, r)| transition(r, state(i), D3D12_RESOURCE_STATE_COMMON)).collect();
+            // SAFETY: as above.
+            unsafe { cmd.list.ResourceBarrier(&back) };
+            let rest: Vec<_> = all.iter().map(|r| (*r, None, Layout::Common, Layout::Rest)).collect();
+            rhi_dx12::gpu::layouts_on(&cmd.list, &rest);
+            rhi_dx12::gpu::Rec { ctx, list: &cmd.list }.heaps();
+        });
+    }
+}

@@ -145,10 +145,41 @@ pub struct Sdk {
 unsafe impl Send for Sdk {}
 
 impl Sdk {
-    /// Starts NGX on `device` (Vulkan only) and checks that DLSS can run.
+    /// Starts NGX on `device` (Vulkan or Direct3D 12) and checks that DLSS
+    /// can run.
     pub fn new(device: &gpu::Device) -> Result<Arc<Mutex<Sdk>>, String> {
         let disc = Discovery::new();
-        let ctx = device.raw_vk().ok_or("DLSS needs the Vulkan API")?.clone();
+        #[cfg(windows)]
+        if let Some(ctx) = device.raw_dx12() {
+            use windows::core::Interface;
+            let dev = ctx.device.as_raw();
+            let mut params = std::ptr::null_mut();
+            // SAFETY: the live D3D12 device; strings live in `disc`.
+            unsafe {
+                check(
+                    ngx::NVSDK_NGX_D3D12_Init_with_ProjectID(
+                        disc.project.as_ptr(),
+                        ngx::ENGINE_TYPE_CUSTOM,
+                        disc.engine.as_ptr(),
+                        disc.data_path.as_ptr(),
+                        dev,
+                        &*disc.common,
+                        ngx::VERSION_API,
+                    ),
+                    "NGX init (D3D12)",
+                )?;
+                check(ngx::NVSDK_NGX_D3D12_GetCapabilityParameters(&mut params), "NGX parameters")?;
+                let mut ok = 0i32;
+                let r = ngx::NVSDK_NGX_Parameter_GetI(params, name::SUPER_SAMPLING_AVAILABLE.as_ptr().cast(), &mut ok);
+                if r != ngx::SUCCESS || ok == 0 {
+                    ngx::NVSDK_NGX_D3D12_DestroyParameters(params);
+                    ngx::NVSDK_NGX_D3D12_Shutdown1(dev);
+                    return Err("DLSS is not available on this GPU or driver".into());
+                }
+            }
+            return Ok(Arc::new(Mutex::new(Sdk { params, device: device.clone(), _disc: disc })));
+        }
+        let ctx = device.raw_vk().ok_or("DLSS needs Vulkan or Direct3D 12")?.clone();
         let mut params = std::ptr::null_mut();
         // SAFETY: handles are this device's; strings live in `disc`.
         unsafe {
@@ -183,6 +214,17 @@ impl Sdk {
 
 impl Drop for Sdk {
     fn drop(&mut self) {
+        #[cfg(windows)]
+        if let Some(ctx) = self.device.raw_dx12() {
+            use windows::core::Interface;
+            let _ = self.device.poll(gpu::PollType::wait_indefinitely());
+            // SAFETY: the device is idle before NGX lets go of it.
+            unsafe {
+                ngx::NVSDK_NGX_D3D12_DestroyParameters(self.params);
+                ngx::NVSDK_NGX_D3D12_Shutdown1(ctx.device.as_raw());
+            }
+            return;
+        }
         // SAFETY: the device is idle before NGX lets go of it.
         unsafe {
             if let Some(ctx) = self.device.raw_vk() {
@@ -319,6 +361,21 @@ impl Dlss {
         let mut enc = s.device.create_command_encoder(&gpu::CommandEncoderDescriptor { label: Some("dlss create") });
         let mut handle = std::ptr::null_mut();
         let mut r = ngx::FAIL | 2;
+        #[cfg(windows)]
+        if enc.backend() == gpu::Backend::Dx12 {
+            enc.record_dx12(|ctx, cmd| {
+                use windows::core::Interface;
+                // SAFETY: NGX records its setup into our open list, which
+                // is submitted right after.
+                r = unsafe { ngx::NVSDK_NGX_D3D12_CreateFeature(cmd.list.as_raw(), ngx::FEATURE_SUPER_SAMPLING, p, &mut handle) };
+                // NGX may set heaps of its own.
+                rhi_dx12::gpu::Rec { ctx, list: &cmd.list }.heaps();
+            });
+            queue.submit([enc.finish()]);
+            check(r, "DLSS create")?;
+            drop(s);
+            return Ok(Dlss { sdk: sdk.clone(), handle, size: (render, out, quality) });
+        }
         enc.record_vk(|ctx, cb| {
             // SAFETY: NGX records its setup into our open command buffer,
             // which is submitted right after.
@@ -339,6 +396,10 @@ impl Dlss {
     /// output to storage in `enc`; the returned command buffer must be
     /// submitted right after `enc`'s, in the same submit.
     pub fn evaluate(&mut self, enc: &mut gpu::CommandEncoder, i: &Inputs) -> Result<gpu::CommandBuffer, String> {
+        #[cfg(windows)]
+        if enc.backend() == gpu::Backend::Dx12 {
+            return self.evaluate_dx12(i);
+        }
         let s = self.sdk.lock().map_err(|_| "NGX lock")?;
         let (mut color, mut depth, mut motion, mut output) = match (resource(i.color), resource(i.depth), resource(i.motion), resource(i.output)) {
             (Some(a), Some(b), Some(c), Some(d)) => (a, b, c, d),
@@ -350,6 +411,69 @@ impl Dlss {
         set_ptr(p, name::OUTPUT, ptr(&mut output));
         set_ptr(p, name::DEPTH, ptr(&mut depth));
         set_ptr(p, name::MOTION_VECTORS, ptr(&mut motion));
+        self.common_params(p, i);
+        let mut denc = s.device.create_command_encoder(&gpu::CommandEncoderDescriptor { label: Some("dlss") });
+        // The images stay alive until this command buffer has run.
+        for v in [i.color, i.depth, i.motion, i.output] {
+            denc.keep_alive(v.keep_alive());
+        }
+        let mut r = ngx::FAIL | 2;
+        let handle = self.handle;
+        denc.record_vk(|_, cb| {
+            // SAFETY: the resources above live until the command buffer has
+            // run (kept above); NGX copies the parameters while recording;
+            // all images are in GENERAL layout (sor-gpu).
+            r = unsafe { ngx::NVSDK_NGX_VULKAN_EvaluateFeature_C(cb, handle, p, std::ptr::null()) };
+        });
+        check(r, "DLSS evaluate")?;
+        Ok(denc.finish())
+    }
+}
+
+#[cfg(windows)]
+impl Dlss {
+    /// [`Dlss::evaluate`] on Direct3D 12: the textures rest in
+    /// DIRECT_QUEUE_COMMON, which allows NGX's reads and its storage write;
+    /// sor-gpu puts global barriers around the recording.
+    fn evaluate_dx12(&mut self, i: &Inputs) -> Result<gpu::CommandBuffer, String> {
+        use windows::core::Interface;
+        let s = self.sdk.lock().map_err(|_| "NGX lock")?;
+        let raw = |v: &gpu::TextureView| v.texture().raw_dx12();
+        let (Some(color), Some(depth), Some(motion), Some(output)) = (raw(i.color), raw(i.depth), raw(i.motion), raw(i.output)) else {
+            return Err("DLSS inputs are not Direct3D 12 textures".into());
+        };
+        let p = s.params;
+        let set_res = |n: &[u8], r: &rhi_dx12::windows::Win32::Graphics::Direct3D12::ID3D12Resource| {
+            // SAFETY: `n` is NUL-terminated; the resource lives until the
+            // list has run (kept below).
+            unsafe { ngx::NVSDK_NGX_Parameter_SetD3d12Resource(p, n.as_ptr() as *const c_char, r.as_raw()) }
+        };
+        set_res(name::COLOR, &color);
+        set_res(name::OUTPUT, &output);
+        set_res(name::DEPTH, &depth);
+        set_res(name::MOTION_VECTORS, &motion);
+        self.common_params(p, i);
+        let mut denc = s.device.create_command_encoder(&gpu::CommandEncoderDescriptor { label: Some("dlss") });
+        for v in [i.color, i.depth, i.motion, i.output] {
+            denc.keep_alive(v.keep_alive());
+        }
+        let mut r = ngx::FAIL | 2;
+        let handle = self.handle;
+        denc.record_dx12(|ctx, cmd| {
+            // SAFETY: the resources live until the list has run (kept
+            // above); NGX copies the parameters while recording.
+            r = unsafe { ngx::NVSDK_NGX_D3D12_EvaluateFeature_C(cmd.list.as_raw(), handle, p, std::ptr::null()) };
+            // NGX sets heaps and root signatures of its own.
+            rhi_dx12::gpu::Rec { ctx, list: &cmd.list }.heaps();
+        });
+        check(r, "DLSS evaluate")?;
+        Ok(denc.finish())
+    }
+}
+
+impl Dlss {
+    /// The evaluation parameters both APIs share (all but the textures).
+    fn common_params(&self, p: *mut ngx::Parameter, i: &Inputs) {
         set_f(p, name::JITTER_OFFSET_X, i.jitter[0]);
         set_f(p, name::JITTER_OFFSET_Y, i.jitter[1]);
         set_f(p, name::SHARPNESS, 0.0);
@@ -377,21 +501,6 @@ impl Dlss {
         set_f(p, name::PRE_EXPOSURE, 1.0);
         set_f(p, name::EXPOSURE_SCALE, 1.0);
         set_f(p, name::FRAME_TIME_DELTA, 0.0);
-        let mut denc = s.device.create_command_encoder(&gpu::CommandEncoderDescriptor { label: Some("dlss") });
-        // The images stay alive until this command buffer has run.
-        for v in [i.color, i.depth, i.motion, i.output] {
-            denc.keep_alive(v.keep_alive());
-        }
-        let mut r = ngx::FAIL | 2;
-        let handle = self.handle;
-        denc.record_vk(|_, cb| {
-            // SAFETY: the resources above live until the command buffer has
-            // run (kept above); NGX copies the parameters while recording;
-            // all images are in GENERAL layout (sor-gpu).
-            r = unsafe { ngx::NVSDK_NGX_VULKAN_EvaluateFeature_C(cb, handle, p, std::ptr::null()) };
-        });
-        check(r, "DLSS evaluate")?;
-        Ok(denc.finish())
     }
 }
 
@@ -402,8 +511,14 @@ impl Drop for Dlss {
             unsafe {
                 if let Some(ctx) = s.device.raw_vk() {
                     let _ = ctx.device.device_wait_idle();
+                    ngx::NVSDK_NGX_VULKAN_ReleaseFeature(self.handle);
+                    return;
                 }
-                ngx::NVSDK_NGX_VULKAN_ReleaseFeature(self.handle);
+                #[cfg(windows)]
+                if s.device.raw_dx12().is_some() {
+                    let _ = s.device.poll(gpu::PollType::wait_indefinitely());
+                    ngx::NVSDK_NGX_D3D12_ReleaseFeature(self.handle);
+                }
             }
         }
     }

@@ -616,14 +616,24 @@ impl Renderer {
             }
             #[cfg(windows)]
             Rhi::Dx12(r) => {
-                // D3D12: wgpu's work so far goes to the queue first, then
-                // ours, on the same queue (wgpu-hal gives no access to its
-                // command list).
-                let mut cbs = std::mem::take(&mut self.scene.queued);
-                cbs.push(done.finish());
-                self.queue.submit(cbs);
                 let dt = sor_native_rhi::dx12::DxTarget { color: &t.tex, depth: Some(&d._tex), motion: q.motion.as_ref().map(|m| &m.0), t: target };
-                r.encode(&dt, &items);
+                if sor_native_rhi::dx12::own_list() {
+                    // Old way (SOR_DX12_OWN_LIST=1): our work so far goes to
+                    // the queue first, then the native list, executed by
+                    // `encode` itself on the same queue.
+                    let mut cbs = std::mem::take(&mut self.scene.queued);
+                    cbs.push(done.finish());
+                    self.queue.submit(cbs);
+                    let _ = r.encode(&dt, &items);
+                } else {
+                    // As Vulkan: the native draws are a command buffer
+                    // queued with the rest (the GPU keeps working while
+                    // they are recorded).
+                    self.scene.queued.push(done.finish());
+                    if let Some(cb) = r.encode(&dt, &items) {
+                        self.scene.queued.push(cb);
+                    }
+                }
             }
         }
         self.gmark(enc, "native 3d (rhi)");

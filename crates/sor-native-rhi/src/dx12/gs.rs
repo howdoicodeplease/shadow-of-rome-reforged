@@ -298,7 +298,9 @@ impl Dx12Native {
         }
         // Targets, views, pipelines, descriptor sets; and with more than
         // one group, the state each group wants of each texture.
-        let many = batches.len() > 1;
+        // With sor-gpu (layouts on) every texture rests in one layout, so
+        // targets always need moving in and out, even for one group.
+        let many = batches.len() > 1 || rhi_dx12::cmd::layouts_on();
         let mut groups: Vec<Vec<Pass>> = Vec::with_capacity(batches.len());
         let mut wants: Vec<Vec<(usize, Use)>> = Vec::with_capacity(batches.len());
         let mut res: HashMap<usize, ID3D12Resource> = HashMap::new();
@@ -418,6 +420,13 @@ impl Dx12Native {
         for want in &wants {
             for &(k, u) in want {
                 wgpu_state.insert(k, u);
+            }
+        }
+        // sor-gpu: every texture rests in one layout (DIRECT_QUEUE_COMMON),
+        // which `transition_raw` names SAMPLED.
+        if rhi_dx12::cmd::layouts_on() {
+            for u in wgpu_state.values_mut() {
+                *u = Use::SAMPLED;
             }
         }
         let mut now = wgpu_state.clone();

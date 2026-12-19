@@ -8,7 +8,7 @@ publish = false
 
 [dependencies]
 rhi-vk = { path = "../rhi-vk" }
-naga = { version = "31", features = ["wgsl-in", "spv-out"] }
+naga = { version = "31", features = ["wgsl-in", "spv-out", "hlsl-out"] }
 
 [target.'cfg(windows)'.dependencies]
 rhi-dx12 = { path = "../rhi-dx12" }
