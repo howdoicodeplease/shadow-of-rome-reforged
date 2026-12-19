@@ -875,6 +875,11 @@ pub(crate) struct Ground {
     /// The part of the frame the last ground pass drew (x, y, w, h), for
     /// the colour copy after it; `None`: nothing drawn.
     drawn: Option<[u32; 4]>,
+    /// Rain or snow (`precip.rs`), its clock and pass layouts.
+    pub weather_in: Option<crate::precip::WeatherNow>,
+    pub precip_start: Option<std::time::Instant>,
+    pub precip_layouts: Layouts,
+    pub precip_warned: bool,
 }
 
 /// The sky distance: beyond it a texel counts as sky.
@@ -883,7 +888,7 @@ pub(crate) const SKY_DIST: f32 = 9000.0;
 impl Renderer {
     /// Whether any world effect is on (`photo_note` then records the 3D).
     pub(crate) fn world_fx_on(&self) -> bool {
-        self.ground.fx.effective().any()
+        self.ground.fx.effective().any() || self.weather_now().on()
     }
 
     /// Sets the world effects (F1 > Display > World).
@@ -1045,8 +1050,14 @@ impl Renderer {
     /// Ground effects, volumetric light and cloud shadows into this
     /// frame's main 3D buffer (after ray tracing, before the atmosphere).
     pub(crate) fn world_fx_run(&mut self, enc: &mut gpu::CommandEncoder, b: &mut crate::Batch) {
-        let fx = self.ground.fx.effective();
-        if !fx.any() {
+        let mut fx = self.ground.fx.effective();
+        // Rain (the arena mix's weather): the ground gets wet while it
+        // falls, whatever the wet surfaces setting.
+        let weather = self.weather_now();
+        if weather.kind == 1 && weather.on() {
+            fx.wet = fx.wet.max(3);
+        }
+        if !fx.any() && !weather.on() {
             self.ground.tracker.notes.clear();
             self.ground.char_boxes.clear();
             return;
@@ -1100,6 +1111,12 @@ impl Renderer {
         if fx.volume > 0 || fx.cloud_shadows {
             self.volume_run(enc, &v, &fx);
             self.gmark(enc, "world fx: volume");
+        }
+        if weather.on() {
+            // The drops read the whole frame as it is now.
+            self.ground.drawn = Some([0, 0, v.w, v.h]);
+            self.world_recopy(enc, &v);
+            self.precip_run(enc, &v, weather);
         }
         self.fb_copy = None;
         self.work[0] += 1;

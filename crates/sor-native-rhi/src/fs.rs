@@ -32,6 +32,10 @@ pub const VOLUME_Z_WGSL: &str = concat!(
 );
 /// Physical sky and clouds (`sor-render` `sky.rs`), after the shared
 /// cloud layer.
+/// Falling rain and snow (`sor-render` `precip.rs`).
+pub const PRECIP_WGSL: &str = concat!(include_str!("../../sor-render/src/depth_copy.wgsl"), include_str!("../../sor-render/src/precip.wgsl"));
+/// Rain and snow reading the frame's depth buffer itself (Vulkan).
+pub const PRECIP_Z_WGSL: &str = concat!(include_str!("../../sor-render/src/depth_direct.wgsl"), include_str!("../../sor-render/src/precip.wgsl"));
 pub const SKY_WGSL: &str = concat!(include_str!("../../sor-render/src/clouds_common.wgsl"), include_str!("../../sor-render/src/sky.wgsl"));
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -47,6 +51,8 @@ pub enum FsShader {
     GroundZ,
     VolumeZ,
     Sky,
+    Precip,
+    PrecipZ,
 }
 
 impl FsShader {
@@ -63,6 +69,8 @@ impl FsShader {
             FsShader::GroundZ => GROUND_Z_WGSL,
             FsShader::VolumeZ => VOLUME_Z_WGSL,
             FsShader::Sky => SKY_WGSL,
+            FsShader::Precip => PRECIP_WGSL,
+            FsShader::PrecipZ => PRECIP_Z_WGSL,
         }
     }
 }

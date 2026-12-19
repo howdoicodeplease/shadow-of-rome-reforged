@@ -24,6 +24,8 @@ fn write_png(path: &std::path::Path, w: u32, h: u32, rgba: &[u8]) {
 fn main() {
     let mut iso = None;
     let mut partial = None;
+    // `--play GAME_FOLDER`: an installed game\ folder (every area's data).
+    let mut play: Option<PathBuf> = None;
     let mut elf = None;
     let mut out = PathBuf::from("shots");
     let mut frames = 600u64;
@@ -80,6 +82,7 @@ fn main() {
     while let Some(a) = it.next() {
         match a.as_str() {
             "--iso" => iso = it.next().map(PathBuf::from),
+            "--play" => play = it.next().map(PathBuf::from),
             "--partial" => partial = Some((PathBuf::from(it.next().expect("img")), PathBuf::from(it.next().expect("ranges")))),
             "--elf" => elf = it.next().map(|p| std::fs::read(p).expect("elf")),
             "--out" => out = it.next().map(PathBuf::from).expect("out"),
@@ -175,7 +178,8 @@ fn main() {
     let disc: Box<dyn Disc + Send> = match (iso, partial) {
         (Some(p), _) => Box::new(FileDisc::open(&p).expect("iso")),
         (None, Some((i, r))) => Box::new(PartialDisc::open(&i, &r).expect("partial")),
-        _ => panic!("--iso or --partial"),
+        _ if play.is_some() => Box::new(sor_install::ExtractedDisc::open(play.as_deref().unwrap()).expect("--play folder")),
+        _ => panic!("--iso, --partial or --play"),
     };
     std::fs::create_dir_all(&out).expect("out dir");
     let mut mods = mods_dir.map(|d| sor_mod::Mods::load(&d));
@@ -312,6 +316,7 @@ fn main() {
         h.lock().expect("mode").mode = sor_machine::coop_modes::Mode::Waves;
         h
     });
+    let mix = coop_mode.clone().and_then(|modes| sor_machine::arena_mix::from_env(boot.machine().expect("machine"), modes));
     let trial = std::env::var("SOR_TRIAL").ok().and_then(|v| {
         let h = sor_machine::trial::install(boot.machine().expect("machine"), coop_mode.clone()?);
         let mut s = sor_machine::trial::lock(&h);
@@ -571,6 +576,11 @@ fn main() {
         }
         if let Some(h) = &trial {
             for l in sor_machine::trial::lock(h).log.drain(..) {
+                println!("f{f} {l}");
+            }
+        }
+        if let Some(h) = &mix {
+            for l in sor_machine::arena_mix::lock(h).log.drain(..) {
                 println!("f{f} {l}");
             }
         }

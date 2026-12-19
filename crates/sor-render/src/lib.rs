@@ -68,6 +68,7 @@ pub use photo::{HdrDisplay, HdrOut, FOG_LEVELS, HDR_MODES, LENS_LEVELS, MOTION_B
 mod ground;
 pub use ground::{puddle_at, wetness_at, GroundStep, GroundSteps, WorldFx, WET_LEVELS};
 mod volume;
+pub mod precip;
 pub use volume::VOLUME_LEVELS;
 pub use taa::{dlss_built, AntiAliasing, UpscaleQuality};
 

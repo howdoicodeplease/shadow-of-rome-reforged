@@ -433,6 +433,8 @@ fn main() {
         drop(s);
         Some(h)
     });
+    // SOR_MIX=SEED: the arena mix on the waves (sor_machine::arena_mix::from_env).
+    let mix = coop_mode.clone().and_then(|modes| sor_machine::arena_mix::from_env(boot.machine()?, modes));
     let delta_scale = delta.map(|_| {
         let s = sor_machine::delta::Scale::default();
         if let Some(m) = boot.machine() {
@@ -812,6 +814,11 @@ fn main() {
         }
         if let Some(h) = &trial {
             for l in h.lock().expect("trial").log.drain(..) {
+                println!("f{f} {l}");
+            }
+        }
+        if let Some(h) = &mix {
+            for l in sor_machine::arena_mix::lock(h).log.drain(..) {
                 println!("f{f} {l}");
             }
         }

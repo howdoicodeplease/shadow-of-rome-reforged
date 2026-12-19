@@ -23,22 +23,22 @@ use crate::coop_modes::{self, Mode, ModeHandle};
 use crate::hooks::{Call, CallHook, HookCx};
 
 /// `classWORK_MAN::player_move`: once a frame while playing.
-const PLAYER_MOVE: u32 = 0x0016_e870;
+pub(crate) const PLAYER_MOVE: u32 = 0x0016_e870;
 /// `classAREA::area_init`.
-const AREA_INIT: u32 = 0x001e_7250;
+pub(crate) const AREA_INIT: u32 = 0x001e_7250;
 /// `classEMNPC_CORE::emnpc_damage_result_check(pEm)`: an enemy's hit is
 /// settled (damage from its HIT_WORK[0]).
-const DAMAGE_RESULT: u32 = 0x0024_b590;
+pub(crate) const DAMAGE_RESULT: u32 = 0x0024_b590;
 /// `Pl_life_set(pPl, life, flag)`: every change of a player's life.
-const PL_LIFE_SET: u32 = 0x0015_9420;
+pub(crate) const PL_LIFE_SET: u32 = 0x0015_9420;
 /// `Pl_move_die(pPl)`: a player's death routine.
 const PL_MOVE_DIE: u32 = 0x0016_02d0;
 /// `classWEAPON::life_set(this, mode, dmg)`: weapon wear (mode 0 adds).
-const WEP_LIFE_SET: u32 = 0x001a_20c0;
+pub(crate) const WEP_LIFE_SET: u32 = 0x001a_20c0;
 /// `classAUDIENCE::cheer_cnt_add(this, ?, cnt)`: the crowd meter fills.
 const CHEER_CNT_ADD: u32 = 0x001f_c6a0;
 /// `classHIT_MAN::hit_check`: all hits of a frame.
-const HIT_CHECK: u32 = 0x0017_2af0;
+pub(crate) const HIT_CHECK: u32 = 0x0017_2af0;
 /// `Wp0b_param_set(type, pParent)`: an arrow leaves a bow.
 const ARROW_SET: u32 = 0x0027_1e90;
 /// `(pos, rot_y, [0, spd_x, spd_z])`: an arrow's flight from its angle.
@@ -55,29 +55,29 @@ const THROW_PARAM_SET: u32 = 0x001a_25b0;
 const KILL_REQ: u32 = 0x0024_8e50;
 
 // classCHARACTER / classPLAYER
-const POS: u32 = 0x90;
-const LIFE_MAX: u32 = 0x380;
-const LIFE: u32 = 0x382;
-const HIT_WORK_PTR: u32 = 0x434;
+pub(crate) const POS: u32 = 0x90;
+pub(crate) const LIFE_MAX: u32 = 0x380;
+pub(crate) const LIFE: u32 = 0x382;
+pub(crate) const HIT_WORK_PTR: u32 = 0x434;
 /// `classCHARACTER::mBurn_flag` (i16, > 0 while burning).
-const BURN: u32 = 0x4d8;
+pub(crate) const BURN: u32 = 0x4d8;
 /// `classPLAYER::mpWeapon[2]` (right, left hand).
-const WEAPONS: [u32; 2] = [0x51c, 0x520];
+pub(crate) const WEAPONS: [u32; 2] = [0x51c, 0x520];
 /// `classCHARACTER::mArrow_num` (i8).
 const ARROW_NUM: u32 = 0x5d6;
 // HIT_WORK
-const HIT_WORK_SIZE: u32 = 0xc0;
-const HW_ATTACK_ATTR: u32 = 0x70;
-const HW_DAMAGE_RESULT: u32 = 0x6a;
-const HW_DAMAGE_WORK: u32 = 0x88;
+pub(crate) const HIT_WORK_SIZE: u32 = 0xc0;
+pub(crate) const HW_ATTACK_ATTR: u32 = 0x70;
+pub(crate) const HW_DAMAGE_RESULT: u32 = 0x6a;
+pub(crate) const HW_DAMAGE_WORK: u32 = 0x88;
 /// Fire attribute of an attack (`emnpc_damage_result_check` tests it).
-const ATTR_FIRE: u64 = 0x28_0000;
+pub(crate) const ATTR_FIRE: u64 = 0x28_0000;
 // classWEAPON
 const WEP_ID: u32 = 2;
 /// `classWEAPON::mpOwner` (arrows: who shot them).
 const WEP_OWNER: u32 = 0x384;
 /// `classWEAPON::mHit` (classHIT; +4 its HIT_WORK pointer).
-const WEP_HIT: u32 = 0x4b0;
+pub(crate) const WEP_HIT: u32 = 0x4b0;
 const WEP_ROT_Y: u32 = 0x3d2;
 const WEP_POS0: u32 = 0x3c0;
 const WEP_SPD_X: u32 = 0x244;
@@ -403,7 +403,7 @@ pub fn lock(h: &TrialHandle) -> std::sync::MutexGuard<'_, TrialState> {
 
 /// Which player (0..3) is behind model `w`: the player, a weapon in their
 /// hands, or something they shot (an arrow's owner).
-fn player_of(g: &mut dyn Guest, w: u32) -> Option<usize> {
+pub(crate) fn player_of(g: &mut dyn Guest, w: u32) -> Option<usize> {
     if w == 0 {
         return None;
     }
@@ -424,11 +424,11 @@ fn player_of(g: &mut dyn Guest, w: u32) -> Option<usize> {
     None
 }
 
-fn slot_of(g: &mut dyn Guest, pl: u32) -> Option<usize> {
+pub(crate) fn slot_of(g: &mut dyn Guest, pl: u32) -> Option<usize> {
     crate::coop::real_players(g).iter().position(|&p| p != 0 && p == pl)
 }
 
-fn scale(v: i32, pct: i32) -> i32 {
+pub(crate) fn scale(v: i32, pct: i32) -> i32 {
     let r = (v as i64 * pct as i64 / 100) as i32;
     if v != 0 && r == 0 {
         v.signum()
@@ -437,13 +437,13 @@ fn scale(v: i32, pct: i32) -> i32 {
     }
 }
 
-fn dist2(g: &mut dyn Guest, a: u32, b: u32) -> f64 {
+pub(crate) fn dist2(g: &mut dyn Guest, a: u32, b: u32) -> f64 {
     let dx = g.read_f32(a + POS).to_f64() - g.read_f32(b + POS).to_f64();
     let dz = g.read_f32(a + POS + 8).to_f64() - g.read_f32(b + POS + 8).to_f64();
     dx * dx + dz * dz
 }
 
-fn heal(g: &mut dyn Guest, pl: u32, amount: i32) {
+pub(crate) fn heal(g: &mut dyn Guest, pl: u32, amount: i32) {
     let (life, max) = (g.read_i16(pl + LIFE) as i32, g.read_i16(pl + LIFE_MAX) as i32);
     if life < 0 || amount <= 0 {
         return;
@@ -452,7 +452,7 @@ fn heal(g: &mut dyn Guest, pl: u32, amount: i32) {
 }
 
 /// The enemies standing (both lists): their works.
-fn standing_enemies(g: &mut dyn Guest) -> Vec<u32> {
+pub(crate) fn standing_enemies(g: &mut dyn Guest) -> Vec<u32> {
     let mut v = Vec::new();
     for head in [crate::enemies::EM_LIST, crate::enemies::NPC_LIST] {
         let mut p = g.read_u32(head);
@@ -730,19 +730,7 @@ impl TrialHooks {
     /// A weapon by the player: `Weapon_set` at their position (moved
     /// `ahead` along x), thrown in from the crowd when `thrown`.
     fn weapon_at(&mut self, g: &mut dyn Guest, pl: u32, id: u8, ahead: f32, thrown: bool) -> u32 {
-        // Weapon_set copies the position (a 4-float vector) from the
-        // player's own mPos; the weapon is moved ahead after.
-        let dir = g.read_i16(pl + 0xb2) as i64 as u64;
-        let w = g.call(WEAPON_SET, &[id as u64, 0, 0, (pl + POS) as u64, dir, 0], &[]).0 as u32;
-        if w == 0 {
-            return 0;
-        }
-        let x = g.read_f32(w + WEP_POS0).to_f64() as f32 + ahead;
-        g.write_f32(w + WEP_POS0, Ps2F32::from_f32_bits(x));
-        if thrown {
-            g.call(THROW_PARAM_SET, &[w as u64, 5, 0], &[]);
-        }
-        w
+        weapon_at(g, pl, id, ahead, thrown)
     }
 
     /// Armoury: a weapon the arena already uses (so its model is loaded),
@@ -808,9 +796,27 @@ impl TrialHooks {
     }
 }
 
+/// A weapon `id` at player `pl`, `ahead` units along x; `thrown`: as
+/// the crowd throws one in.
+pub(crate) fn weapon_at(g: &mut dyn Guest, pl: u32, id: u8, ahead: f32, thrown: bool) -> u32 {
+    // Weapon_set copies the position (a 4-float vector) from the
+    // player's own mPos; the weapon is moved ahead after.
+    let dir = g.read_i16(pl + 0xb2) as i64 as u64;
+    let w = g.call(WEAPON_SET, &[id as u64, 0, 0, (pl + POS) as u64, dir, 0], &[]).0 as u32;
+    if w == 0 {
+        return 0;
+    }
+    let x = g.read_f32(w + WEP_POS0).to_f64() as f32 + ahead;
+    g.write_f32(w + WEP_POS0, Ps2F32::from_f32_bits(x));
+    if thrown {
+        g.call(THROW_PARAM_SET, &[w as u64, 5, 0], &[]);
+    }
+    w
+}
+
 /// Weapon ids lying in the arena or held by anyone now (their models are
 /// loaded): the work manager's weapon list.
-fn arena_weapon_ids(g: &mut dyn Guest) -> Vec<u8> {
+pub(crate) fn arena_weapon_ids(g: &mut dyn Guest) -> Vec<u8> {
     let mut ids = Vec::new();
     let mut p = g.read_u32(crate::enemies::WORK_MAN + 0x10);
     let mut n = 0;

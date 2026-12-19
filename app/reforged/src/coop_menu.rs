@@ -29,6 +29,7 @@ use sor_machine::coop_look::{self, LookHandle};
 use sor_machine::coop_modes::{self, Mode, ModeHandle};
 use sor_machine::coop_stats::{self, StatsHandle};
 use sor_machine::coop_title::{self, Line, TitleHandle};
+use sor_machine::arena_mix::{self, MixHandle};
 use sor_machine::trial::{self, TrialHandle};
 use sor_machine::Machine;
 use sor_platform::pad::PadInput;
@@ -419,8 +420,9 @@ enum View {
     /// The co-op screen: (cursor, player 2 seated).
     Screen(usize, bool),
     /// Survive Together's banner: the wave being fought (and Endless
-    /// Arena's best).
-    Banner(u32, Option<u32>),
+    /// Arena's best), then the arena mix's lines (place, weather,
+    /// modifiers).
+    Banner(u32, Option<u32>, Vec<String>),
     /// Chapter Select.
     Chapters(ChapterView),
     /// Fight Each Other's scoreboard.
@@ -446,6 +448,24 @@ pub struct Results {
 
 /// How long the kills card stays (ticks).
 pub const RESULTS_TICKS: u32 = 8 * 60;
+
+/// The arena mix's F1 switches (wave runs: Survive Together, Endless
+/// Arena, Gladiator's Trial).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MixOpts {
+    /// Move to another arena every few waves.
+    pub places: bool,
+    /// Rain or snow (rain: slippery footing, snow: slower steps).
+    pub weather: bool,
+    /// Wave modifiers (twice the gladiators, brittle steel, ...).
+    pub modifiers: bool,
+}
+
+impl MixOpts {
+    fn any(&self) -> bool {
+        self.places || self.weather || self.modifiers
+    }
+}
 
 /// The co-op extras' F1 switches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -613,6 +633,9 @@ pub struct CoopMenu {
     /// Gladiator's Trial: the game side, the pick card's input, the best
     /// run and where it is kept (`trial.ini`).
     pub trial: TrialHandle,
+    /// The arena mix (places, weather, wave modifiers) of wave runs.
+    pub mix: MixHandle,
+    pub mix_opts: MixOpts,
     picker: crate::trial_card::Picker,
     pub trial_best: u32,
     pub trial_records: Option<PathBuf>,
@@ -644,8 +667,11 @@ impl CoopMenu {
         let look = coop_look::install(m);
         coop_look::lock(&look).parts = coop_look::AGRIPPA_ARMOUR;
         let trial = trial::install(m, modes.clone());
+        let mix = arena_mix::install(m, modes.clone());
         CoopMenu {
             trial,
+            mix,
+            mix_opts: MixOpts::default(),
             picker: crate::trial_card::Picker::default(),
             trial_best: 0,
             trial_records: None,
@@ -761,6 +787,7 @@ impl CoopMenu {
             if std::mem::take(&mut self.trial_run) {
                 trial::lock(&self.trial).stop();
             }
+            arena_mix::lock(&self.mix).stop();
             coop_stats::lock(&self.stats).reset();
             self.modes.lock().unwrap_or_else(|e| e.into_inner()).reset();
             self.debug.lock().unwrap_or_else(|e| e.into_inner()).start = None;
@@ -896,7 +923,8 @@ impl CoopMenu {
             View::Results(r)
         } else if self.in_run && self.mode() == Mode::Waves {
             let best = if self.trial_run { Some(self.trial_best) } else { self.solo.then_some(self.best_wave) };
-            View::Banner(self.modes.lock().unwrap_or_else(|e| e.into_inner()).wave + 1, best)
+            let lines = arena_mix::lock(&self.mix).banner();
+            View::Banner(self.modes.lock().unwrap_or_else(|e| e.into_inner()).wave + 1, best, lines)
         } else if self.in_run && self.mode() == Mode::Versus {
             let m = self.modes.lock().unwrap_or_else(|e| e.into_inner());
             View::Versus(Score { score: m.score, fighters: m.fighters, round: m.round, result: m.round_result, match_winner: m.match_winner, ready: m.fighters >= 2 && m.round > 0 })
@@ -904,6 +932,17 @@ impl CoopMenu {
             View::None
         };
         take
+    }
+
+    /// Rain or snow for the renderer (none outside a wave run).
+    pub fn weather(&self) -> sor_render::precip::Weather {
+        let s = arena_mix::lock(&self.mix);
+        let on = s.on && self.in_run && self.mode() == Mode::Waves;
+        match s.weather {
+            arena_mix::Weather::Rain if on => sor_render::precip::Weather { kind: 1, strength: 1.0 },
+            arena_mix::Weather::Snow if on => sor_render::precip::Weather { kind: 2, strength: 1.0 },
+            _ => sor_render::precip::Weather::default(),
+        }
     }
 
     fn close(&mut self) {
@@ -975,6 +1014,18 @@ impl CoopMenu {
                 self.debug.lock().unwrap_or_else(|e| e.into_inner()).start =
                     Some(sor_machine::debug::Place { area: WAVES_AREA, ..Default::default() });
             }
+        }
+        // Wave runs: the arena mix with the F1 switches.
+        if matches!(item, Item::Trial | Item::Survive | Item::Endless) && self.mix_opts.any() {
+            let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(7, |d| d.as_nanos() as u64 ^ 0x5bd1_e995);
+            let mut s = arena_mix::lock(&self.mix);
+            s.places_on = self.mix_opts.places;
+            s.weather_on = self.mix_opts.weather;
+            s.modifiers_on = self.mix_opts.modifiers;
+            s.places = arena_mix::PLACES.to_vec();
+            s.start(seed);
+        } else {
+            arena_mix::lock(&self.mix).stop();
         }
         self.session = true;
         self.open = false;
@@ -1110,7 +1161,12 @@ impl CoopMenu {
                 0x1000_0000 | (h.finish() as u32 & 0x0fff_ffff)
             }
             View::Screen(c, s) => 100 + *c as u32 * 2 + *s as u32,
-            View::Banner(n, b) => 1000 + n + (b.map_or(0, |b| b + 1) << 12),
+            View::Banner(n, b, lines) => {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                (n, b, lines).hash(&mut h);
+                0x2000_0000 | (h.finish() as u32 & 0x0fff_ffff)
+            }
             View::Chapters(v) => {
                 use std::hash::{Hash, Hasher};
                 let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -1153,7 +1209,7 @@ impl CoopMenu {
             View::None => (Canvas::new(1, 1), 0, 0),
             View::Word(ls) => paint_word(&self.fonts, menu, ls),
             View::Screen(c, s) => (paint_screen(&self.fonts, w, h, &self.offer.items(), *c, *s), 0, 0),
-            View::Banner(n, b) => paint_banner(&self.fonts, w, h, *n, *b),
+            View::Banner(n, b, lines) => paint_banner(&self.fonts, w, h, *n, *b, lines),
             View::Chapters(v) => (paint_chapters(&self.fonts, w, h, v), 0, 0),
             View::Versus(v) => paint_versus(&self.fonts, w, h, *v),
             View::Assign(a) => (paint_assign(&self.fonts, w, h, a), 0, 0),
@@ -1294,17 +1350,24 @@ fn paint_word(f: &Fonts, menu: [f32; 4], ls: &[(Line, &'static str)]) -> (Canvas
 }
 
 /// Survive Together's banner, top middle: the wave being fought.
-fn paint_banner(f: &Fonts, w: u32, h: u32, wave: u32, best: Option<u32>) -> (Canvas, u32, u32) {
+fn paint_banner(f: &Fonts, w: u32, h: u32, wave: u32, best: Option<u32>, lines: &[String]) -> (Canvas, u32, u32) {
     let hf = h as f32;
-    let cw = (hf * 0.5).max(1.0);
+    let cw = (hf * 0.9).min(w as f32).max(1.0);
     let line = hf * 0.07;
-    let ch = (if best.is_some() { line * 1.5 } else { line }).max(1.0);
+    let small = line * 0.42;
+    let top = if best.is_some() { line * 1.5 } else { line };
+    let ch = (top + lines.len() as f32 * small + if lines.is_empty() { 0.0 } else { small * 0.4 }).max(1.0);
     let mut c = Canvas::new(cw.ceil() as u32, ch.ceil() as u32);
     shadowed(&mut c, f, Face::Cinzel, line * 0.55, cw / 2.0, line * 0.7, &format!("Wave {wave}"), GOLD);
     // Endless Arena: the best run under it.
     if let Some(b) = best {
         let t = if b == 0 { "Best: none yet".to_string() } else { format!("Best: {b} {}", if b == 1 { "wave" } else { "waves" }) };
         shadowed(&mut c, f, Face::Belleza, line * 0.34, cw / 2.0, line * 1.28, &t, NOTE);
+    }
+    // The arena mix: where, the weather, this wave's modifiers.
+    for (i, l) in lines.iter().enumerate() {
+        let col = if i == 0 { NOTE } else { DIM };
+        shadowed(&mut c, f, Face::Belleza, line * 0.3, cw / 2.0, top + small * (i as f32 + 0.85), l, col);
     }
     let x = (w as f32 - cw) / 2.0;
     (c, x.max(0.0) as u32, (hf * 0.03) as u32)
@@ -1669,13 +1732,15 @@ mod tests {
         save(&paint_screen(&f, sw, sh, &all, 0, false), "more-modes.png");
         save(&paint_screen(&f, sw, sh, &Offer { coop: false, endless: true, chapters: true, trial: true }.items(), 1, false), "more-modes-solo.png");
         save(&paint_over(&f, sw, sh, "Trial over: 7 waves cleared", "A new best!").0, "trial-over.png");
-        save(&paint_banner(&f, sw, sh, 7, Some(12)).0, "endless-banner.png");
+        save(&paint_banner(&f, sw, sh, 7, Some(12), &[]).0, "endless-banner.png");
+        let mix: Vec<String> = ["The Arena: the siege engines", "Snow", "Twice the gladiators", "Burning blades: every blow sets fire"].map(String::from).to_vec();
+        save(&paint_banner(&f, sw, sh, 9, Some(12), &mix).0, "mix-banner.png");
         let rows: Vec<(String, String, bool)> = (1..=14).map(|i| (format!("{i}. Chapter name {i}"), if i < 4 { "Hard".to_string() } else { "Normal".to_string() }, i != 9)).collect();
         save(&paint_chapters(&f, sw, sh, &ChapterView { rows: rows.clone(), cursor: 2, top: 0 }), "chapter-select.png");
         save(&paint_chapters(&f, sw, sh, &ChapterView { rows, cursor: 12, top: 5 }), "chapter-select-scrolled.png");
         save(&paint_chapters(&f, sw, sh, &ChapterView { rows: Vec::new(), cursor: 0, top: 0 }), "chapter-select-empty.png");
         save(&paint_word(&f, [(sw as f32 - sh as f32 * 4.0 / 3.0) / 2.0, 0.0, sh as f32 * 4.0 / 3.0, sh as f32], &[(Line { index: 4, count: 6, lit: true }, "Co-op"), (Line { index: 5, count: 6, lit: false }, "Cheats")]).0, "coop-word.png");
-        save(&paint_banner(&f, sw, sh, 3, None).0, "coop-banner.png");
+        save(&paint_banner(&f, sw, sh, 3, None, &[]).0, "coop-banner.png");
         let v = Score { score: [2, 1, 0, 0], fighters: 2, round: 4, result: Some(Some(0)), match_winner: None, ready: true };
         save(&paint_versus(&f, sw, sh, v).0, "versus-round.png");
         save(&paint_versus(&f, sw, sh, Score { score: [3, 1, 0, 0], match_winner: Some(0), ..v }).0, "versus-match.png");

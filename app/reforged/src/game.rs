@@ -213,6 +213,8 @@ struct Game {
     coop: Option<sor_machine::coop::Handle>,
     /// The game's footsteps for the renderer's dust and prints.
     ground_steps: sor_render::GroundSteps,
+    /// Rain or snow for the renderer (the arena mix's weather in wave runs).
+    weather_now: sor_render::precip::WeatherNow,
     mixer: crate::pad::haptics::Mixer,
     /// Native mouse look: yaw not yet turned (angle units), held pitch.
     yaw_acc: f32,
@@ -567,6 +569,7 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         haptic_events,
         coop,
         ground_steps,
+        weather_now: Default::default(),
         mixer: crate::pad::haptics::Mixer::new(),
         yaw_acc: 0.0,
         pitch: 0.0,
@@ -824,6 +827,7 @@ impl Game {
         renderer.set_strand_hair(self.display.strand_hair);
         renderer.set_world_fx(self.display.world);
         renderer.set_ground_steps(self.ground_steps.clone());
+        renderer.set_weather(self.weather_now.clone());
         renderer.set_fog(self.display.fog);
         renderer.set_sky(self.display.sky);
         renderer.set_motion_blur(self.display.motion_blur);
@@ -1711,6 +1715,12 @@ impl Game {
                     colours: self.controls.coop_colours,
                     tags: self.controls.coop_tags,
                 };
+                cm.mix_opts = crate::coop_menu::MixOpts {
+                    places: self.display.modern.mix_places,
+                    weather: self.display.modern.mix_weather,
+                    modifiers: self.display.modern.mix_mods,
+                };
+                *self.weather_now.lock().unwrap_or_else(|e| e.into_inner()) = cm.weather();
                 // Every device, for the assign screen.
                 let devs: Vec<crate::coop_menu::DevIn> = if cm.open || cm.trial_picking() {
                     let mut v = vec![crate::coop_menu::DevIn {

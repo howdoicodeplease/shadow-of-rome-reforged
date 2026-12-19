@@ -61,6 +61,9 @@ pub enum Id {
     EndlessTitle,
     ChapterTitle,
     TrialTitle,
+    MixPlaces,
+    MixWeather,
+    MixMods,
     HBenchmark,
     BenchRun,
     BenchLast,
@@ -182,6 +185,9 @@ pub const ROWS: &[Row] = &[
     Row { id: Id::EndlessTitle, label: "Endless Arena on the title", help: "Adds Endless Arena to the title menu's More Modes screen: you alone in the first arena against waves of gladiators that never end, one more each wave, until you fall. Your best wave is kept. Off: the entry is gone (the co-op modes stay under their own F1 switch).", kind: Kind::Toggle },
     Row { id: Id::ChapterTitle, label: "Chapter select on the title", help: "Adds Chapter Select to the title menu's More Modes screen, the same list and difficulty choice as the rows above. Off: only here in F1.", kind: Kind::Toggle },
     Row { id: Id::TrialTitle, label: "Gladiator's Trial on the title", help: "Adds Gladiator's Trial to the title menu's More Modes screen: endless arena waves, alone or with up to 3 friends, and after each cleared wave every player picks one of three abilities (Flaming Blade, Triple Shot, Iron Skin and more), with a rare pick every 5th. Your best wave is kept. Off: the entry is gone and the game is untouched.", kind: Kind::Toggle },
+    Row { id: Id::MixPlaces, label: "Wave runs move between arenas", help: "Endless Arena, Survive Together and Gladiator's Trial: every 3 cleared waves the fight moves on to another of the game's arenas, in a new shuffled order each run, and that arena's own opening fight is the next wave. Off: the whole run stays in the first arena.", kind: Kind::Toggle },
+    Row { id: Id::MixWeather, label: "Wave runs have weather", help: "Wave runs roll the weather for each arena: clear, rain or snow. Rain makes the sand slippery (your steps slide on a little), snow slows every step. Drawn falling over the arena by the PC renderer. Off: always clear.", kind: Kind::Toggle },
+    Row { id: Id::MixMods, label: "Wave modifiers", help: "From wave 3 each wave can bring a twist, more of them the longer you last: twice the gladiators, glass bones (every hit hurts more), gifts from the stands (weapons thrown in), brittle steel, burning blades (every blow sets fire) or starting at half life. Shown under the wave number. Off: plain waves.", kind: Kind::Toggle },
     Row { id: Id::HBenchmark, label: "Benchmark", help: "", kind: Kind::Header },
     Row { id: Id::BenchRun, label: "Run the benchmark", help: "Plays 30 seconds from your quick save (F5) with no input, the same every time, and reports the average frame rate and the 1% lows, to compare settings. The game goes back to where it was afterwards.", kind: Kind::Action("Run") },
     Row { id: Id::BenchLast, label: "Last result", help: "The latest benchmark result (all results are in benchmarks.txt beside the game).", kind: Kind::Choice(&[]) },
@@ -252,6 +258,10 @@ pub struct Modern {
     pub chapter_title: bool,
     /// Gladiator's Trial on the title's More Modes screen.
     pub trial_title: bool,
+    /// Wave runs: move between arenas, weather, wave modifiers.
+    pub mix_places: bool,
+    pub mix_weather: bool,
+    pub mix_mods: bool,
     /// Latest benchmark line.
     pub bench_last: String,
     /// VR headset (OpenXR) at start, world scale (index into
@@ -309,6 +319,9 @@ impl Default for Modern {
             endless_title: true,
             chapter_title: true,
             trial_title: true,
+            mix_places: true,
+            mix_weather: true,
+            mix_mods: true,
             bench_last: String::new(),
             vr: 2,
             vr_fovea: 1,
@@ -419,6 +432,9 @@ impl Modern {
                 "endless_arena_title" => m.endless_title = on(v),
                 "chapter_select_title" => m.chapter_title = on(v),
                 "gladiators_trial_title" => m.trial_title = on(v),
+                "wave_runs_move" => m.mix_places = on(v),
+                "wave_runs_weather" => m.mix_weather = on(v),
+                "wave_modifiers" => m.mix_mods = on(v),
                 "subtitle_size" => {
                     let p = v.trim_end_matches('%').trim().parse::<u32>().unwrap_or(100);
                     m.sub_size = SUB_PERCENT.iter().position(|&x| x == p).unwrap_or(0) as u8;
@@ -485,7 +501,11 @@ impl Modern {
              endless_arena_title = {}\n\
              chapter_select_title = {}\n\
              # Gladiator's Trial (waves with ability picks, solo or co-op) on the title's More Modes screen\n\
-             gladiators_trial_title = {}\n",
+             gladiators_trial_title = {}\n\
+             # Wave runs (Endless Arena, Survive Together, Gladiator's Trial): move between arenas every 3 waves, rain/snow, wave modifiers\n\
+             wave_runs_move = {}\n\
+             wave_runs_weather = {}\n\
+             wave_modifiers = {}\n",
             self.shake,
             sor_render::access::COLOUR_FILTERS[self.filter as usize % sor_render::access::COLOUR_FILTERS.len()],
             self.filter_strength * 100.0,
@@ -517,6 +537,9 @@ impl Modern {
             oo(self.endless_title),
             oo(self.chapter_title),
             oo(self.trial_title),
+            oo(self.mix_places),
+            oo(self.mix_weather),
+            oo(self.mix_mods),
         )
     }
 
@@ -559,6 +582,9 @@ impl Modern {
             Id::EndlessTitle => b(self.endless_title),
             Id::ChapterTitle => b(self.chapter_title),
             Id::TrialTitle => b(self.trial_title),
+            Id::MixPlaces => b(self.mix_places),
+            Id::MixWeather => b(self.mix_weather),
+            Id::MixMods => b(self.mix_mods),
             Id::Vr => self.vr as f32,
             Id::VrFovea => self.vr_fovea as f32,
             Id::VrScale => self.vr_scale as f32,
@@ -648,6 +674,9 @@ impl Modern {
             Id::EndlessTitle => self.endless_title = on,
             Id::ChapterTitle => self.chapter_title = on,
             Id::TrialTitle => self.trial_title = on,
+            Id::MixPlaces => self.mix_places = on,
+            Id::MixWeather => self.mix_weather = on,
+            Id::MixMods => self.mix_mods = on,
             Id::Vr => self.vr = i.min(2) as u8,
             Id::VrFovea => self.vr_fovea = i.min(2) as u8,
             Id::VrTurn => self.vr_turn = i.min(VR_TURNS.len() - 1) as u8,

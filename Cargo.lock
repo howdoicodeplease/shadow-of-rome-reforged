@@ -232,6 +232,7 @@ dependencies = [
  "png",
  "sor-gfx",
  "sor-gs",
+ "sor-install",
  "sor-machine",
  "sor-mod",
  "sor-platform",

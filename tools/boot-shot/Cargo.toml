@@ -8,6 +8,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+sor-install.workspace = true
 sor-machine = { path = "../../crates/sor-machine" }
 sor-platform.workspace = true
 sor-gfx = { path = "../../crates/sor-gfx" }

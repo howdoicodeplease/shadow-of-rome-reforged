@@ -122,6 +122,12 @@ pub struct ModeState {
     start: Option<[[Ps2F32; 3]; 4]>,
     /// Waves: the next wave waits while set (Gladiator's Trial picks).
     pub hold: bool,
+    /// Waves: gladiators per wave in percent of the usual (0 = 100; the
+    /// arena mix's "twice the gladiators").
+    pub size_pct: u16,
+    /// Waves: a new area keeps the wave count (the arena mix moves the
+    /// run to another place between waves).
+    pub carry: bool,
 }
 
 impl ModeState {
@@ -184,12 +190,17 @@ impl ModeHooks {
         if placed.is_empty() {
             return false;
         }
-        let n = ModeState::wave_size(placed.len(), wave);
+        let pct = match lock(&self.st).size_pct {
+            0 => 100,
+            p => p as usize,
+        };
+        let n = ModeState::wave_size(placed.len(), wave) * pct / 100;
+        let cap = (cap as usize * pct / 100).clamp(cap as usize, 24);
         let pl = g.read_u32(PLAYER);
         let player = (pl != 0).then(|| read_vec(g, pl + 0x90));
         let mut made = 0u32;
         for k in 0..n {
-            if enemies::alive(g) >= cap as usize {
+            if enemies::alive(g) >= cap {
                 break;
             }
             let p = &placed[k % placed.len()];
@@ -339,6 +350,9 @@ impl CallHook for ModeHooks {
                 w.u32(v.to_bits());
             }
         }
+        w.bool(s.hold);
+        w.u16(s.size_pct);
+        w.bool(s.carry);
         true
     }
 
@@ -387,13 +401,16 @@ impl CallHook for ModeHooks {
                 *v = f(r)?;
             }
         }
+        let (hold, size_pct, carry) = (r.bool()?, r.u16()?, r.bool()?);
         let mut s = lock(&self.st);
         let log = std::mem::take(&mut s.log);
         let test_reach = s.test_reach;
         *s = ModeState {
             mode, wave, spawned, max_alive, log, placed, quiet, score, fighters, round, round_result, match_winner, matches, pause, test_reach,
             start: has_start.then_some(start),
-            hold: false,
+            hold,
+            size_pct,
+            carry,
         };
         Ok(())
     }
@@ -519,7 +536,11 @@ impl CallHook for ModeHooks {
         if call.addr == AREA_INIT {
             let mut s = lock(&self.st);
             s.placed.clear();
-            s.wave = 0;
+            // The arena mix's move keeps the run's count (once: a Continue
+            // later starts again).
+            if !std::mem::take(&mut s.carry) {
+                s.wave = 0;
+            }
             s.quiet = 0;
             return;
         }
