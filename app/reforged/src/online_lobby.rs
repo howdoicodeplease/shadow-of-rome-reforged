@@ -287,6 +287,135 @@ impl LobbyUi {
 
 const NUMERALS: [&str; 4] = ["I", "II", "III", "IV"];
 
+/// The curia behind the players: marble columns, the senators' curved
+/// tiers (faint figures on them) and the front bench.
+fn senate(c: &mut Canvas, wf: f32, hf: f32) {
+    let cx = wf / 2.0;
+    let marble = |a: f32| [0.62, 0.57, 0.49, a];
+    // Columns along the back wall.
+    let n = 10;
+    for i in 0..n {
+        let x = wf * (i as f32 + 0.5) / n as f32;
+        let w = hf * 0.034;
+        let (top, bot) = (hf * 0.03, hf * 0.42);
+        c.rect(x - w / 2.0, top, w, bot - top, marble(0.10));
+        for f in [-0.25f32, 0.0, 0.25] {
+            c.line((x + f * w, top + hf * 0.02), (x + f * w, bot - hf * 0.01), (hf * 0.0015).max(1.0), [0.0, 0.0, 0.0, 0.10]);
+        }
+        c.rect(x - w * 0.8, top - hf * 0.006, w * 1.6, hf * 0.014, marble(0.14));
+        c.rect(x - w * 0.75, bot, w * 1.5, hf * 0.012, marble(0.12));
+    }
+    // An architrave over them.
+    c.rect(0.0, hf * 0.012, wf, hf * 0.012, marble(0.12));
+    // Tiers: curved benches, the far ones higher and fainter.
+    let base = hf * 0.66;
+    for (i, (rx, ry)) in [(wf * 0.52, hf * 0.40), (wf * 0.45, hf * 0.32), (wf * 0.38, hf * 0.245)].iter().enumerate() {
+        let a = 0.16 + 0.05 * i as f32;
+        let t = hf * 0.016;
+        // Drawn whole; the floor hides the lower half.
+        let (rx, ry) = (*rx, *ry);
+        let arc = |cy: f32, w: f32| {
+            move |px: f32, py: f32| {
+                if py > base {
+                    return 1e9;
+                }
+                let (u, v) = ((px - cx) / rx, (py - cy) / ry);
+                ((u.hypot(v) - 1.0) * rx.min(ry)).abs() - w / 2.0
+            }
+        };
+        c.sdf(cx - rx - t, base - ry - t, cx + rx + t, base, marble(a), arc(base, t));
+        c.sdf(cx - rx - t, base - ry, cx + rx + t, base, [0.0, 0.0, 0.0, a * 0.9], arc(base + t * 0.7, t * 0.3));
+        // Senators: faint heads and shoulders along the tier.
+        let count = 26 - 4 * i;
+        for s in 0..count {
+            let f = (s as f32 + 0.5) / count as f32;
+            let th = std::f32::consts::PI * (1.0 + 0.08 + 0.84 * f);
+            let p = (cx + rx * th.cos(), base + ry * th.sin() - t * 0.6);
+            // Keep the middle clear above the players.
+            if (p.0 - cx).abs() < wf * 0.08 && i == 2 {
+                continue;
+            }
+            let r = hf * (0.009 + 0.002 * i as f32);
+            c.ellipse(p.0, p.1 - r * 2.6, r, r * 1.15, [0.80, 0.74, 0.64, 0.10 + 0.03 * i as f32]);
+            c.ellipse(p.0, p.1 - r * 0.6, r * 2.0, r * 1.2, [0.85, 0.82, 0.74, 0.08 + 0.03 * i as f32]);
+        }
+    }
+    // The floor: the curia's patterned marble, darker.
+    c.rect_with(0.0, base - hf * 0.005, wf, hf - base, |x, y| {
+        let d = ((x - cx) / wf).abs();
+        let check = (((x / (hf * 0.06)).floor() + (y / (hf * 0.06)).floor()) as i32 & 1) as f32;
+        [0.05 + 0.012 * check, 0.04 + 0.01 * check, 0.03 + 0.008 * check, 1.0 - 0.15 * d]
+    });
+    // The front bench the players sit on.
+    let (bx, bw) = (cx - wf * 0.44, wf * 0.88);
+    let by = hf * 0.45;
+    c.rect(bx, by - hf * 0.004, bw, hf * 0.014, marble(0.45));
+    c.rect(bx, by + hf * 0.01, bw, hf * 0.05, [0.30, 0.27, 0.22, 0.55]);
+    c.line((bx, by + hf * 0.01), (bx + bw, by + hf * 0.01), (hf * 0.002).max(1.0), [0.0, 0.0, 0.0, 0.4]);
+}
+
+/// A bronze sella curulis (the magistrate's folding chair) at a seat.
+fn chair(c: &mut Canvas, x: f32, y: f32, u: f32, taken: bool) {
+    let bronze = [0.72, 0.55, 0.28, if taken { 0.9 } else { 0.4 }];
+    let t = (u * 0.45).max(1.0);
+    c.line((x - 4.0 * u, y), (x + 4.0 * u, y + 5.0 * u), t, bronze);
+    c.line((x + 4.0 * u, y), (x - 4.0 * u, y + 5.0 * u), t, bronze);
+    c.line((x - 4.5 * u, y + 5.0 * u), (x - 3.0 * u, y + 5.0 * u), t, bronze);
+    c.line((x + 3.0 * u, y + 5.0 * u), (x + 4.5 * u, y + 5.0 * u), t, bronze);
+    c.rrect(x - 5.0 * u, y - 0.9 * u, 10.0 * u, 1.1 * u, 0.4 * u, [0.55, 0.12, 0.10, if taken { 0.95 } else { 0.4 }]);
+}
+
+/// A trapezoid: top edge `tw` wide at `ty`, bottom `bw` wide at `by`.
+fn trap(c: &mut Canvas, x: f32, ty: f32, tw: f32, by: f32, bw: f32, col: Rgba) {
+    let (a, b) = ((x - tw / 2.0, ty), (x + tw / 2.0, ty));
+    let (d, e) = ((x - bw / 2.0, by), (x + bw / 2.0, by));
+    c.triangle(a, b, e, col);
+    c.triangle(a, e, d, col);
+}
+
+/// A seated gladiator in armour colour `col`, facing us (the host wears a
+/// gold laurel crown).
+fn figure(c: &mut Canvas, x: f32, seat: f32, u: f32, col: Rgba, host: bool) {
+    let shade = |k: f32| [col[0] * k, col[1] * k, col[2] * k, 1.0];
+    let skin = [0.74, 0.55, 0.40, 1.0];
+    let skin_d = [0.60, 0.43, 0.31, 1.0];
+    let tunic = [0.42, 0.13, 0.10, 1.0];
+    // Cape behind.
+    trap(c, x, seat - 11.5 * u, 10.0 * u, seat + 3.5 * u, 13.0 * u, shade(0.45));
+    // Shins and sandals.
+    for s in [-1.0f32, 1.0] {
+        c.rect(x + s * 2.2 * u - 0.9 * u, seat + 1.0 * u, 1.8 * u, 4.8 * u, skin_d);
+        c.rect(x + s * 2.2 * u - 1.1 * u, seat + 5.2 * u, 2.2 * u, 0.9 * u, [0.25, 0.17, 0.10, 1.0]);
+        // Greaves.
+        c.rect(x + s * 2.2 * u - 1.0 * u, seat + 1.8 * u, 2.0 * u, 2.4 * u, shade(0.8));
+    }
+    // Kilt (pteruges strips over a tunic).
+    trap(c, x, seat - 4.2 * u, 6.8 * u, seat + 1.6 * u, 9.6 * u, tunic);
+    for i in 0..5 {
+        let sx = x + (i as f32 - 2.0) * 1.7 * u;
+        c.rect(sx - 0.65 * u, seat - 3.8 * u, 1.3 * u, 4.2 * u, shade(0.7));
+    }
+    // Cuirass: lighter at the chest, a belt.
+    trap(c, x, seat - 12.0 * u, 8.6 * u, seat - 4.0 * u, 6.6 * u, shade(0.9));
+    trap(c, x, seat - 12.0 * u, 7.0 * u, seat - 8.5 * u, 6.0 * u, shade(1.05_f32.min(1.0 / col[0].max(col[1]).max(col[2]).max(0.01))));
+    c.rect(x - 3.4 * u, seat - 4.6 * u, 6.8 * u, 0.9 * u, [0.80, 0.62, 0.25, 1.0]);
+    // Arms resting on the knees.
+    for s in [-1.0f32, 1.0] {
+        c.line((x + s * 5.0 * u, seat - 10.8 * u), (x + s * 4.6 * u, seat - 3.0 * u), 1.7 * u, skin);
+        c.ellipse(x + s * 4.4 * u, seat - 1.8 * u, 1.0 * u, 1.0 * u, skin);
+        // Shoulder plates.
+        c.ellipse(x + s * 4.8 * u, seat - 11.2 * u, 2.3 * u, 1.5 * u, shade(0.95));
+        c.rect(x + s * 4.75 * u - 0.95 * u, seat - 7.2 * u, 1.9 * u, 1.2 * u, [0.55, 0.40, 0.20, 1.0]);
+    }
+    // Neck and head, short dark hair.
+    c.rect(x - 1.0 * u, seat - 14.0 * u, 2.0 * u, 2.4 * u, skin_d);
+    c.ellipse(x, seat - 15.6 * u, 2.2 * u, 2.7 * u, skin);
+    trap(c, x, seat - 18.2 * u, 3.2 * u, seat - 16.2 * u, 4.6 * u, [0.12, 0.09, 0.07, 1.0]);
+    if host {
+        wreath(c, x, seat - 15.8 * u, 2.9 * u, 15f32.to_radians(), (-85f32).to_radians(), false, [GOLD[0], GOLD[1], GOLD[2], 1.0]);
+    }
+}
+
 /// One laurel leaf: a pointed oval `len` long (half), `wid` wide (half),
 /// turned `ang` radians.
 fn leaf(c: &mut Canvas, cx: f32, cy: f32, len: f32, wid: f32, ang: f32, col: Rgba) {
@@ -303,13 +432,19 @@ fn leaf(c: &mut Canvas, cx: f32, cy: f32, len: f32, wid: f32, ang: f32, col: Rgb
 
 /// The host's gold laurel wreath around a seat's numeral: two branches
 /// rising from a tie at the bottom, leaves in pairs, open at the top.
+#[allow(dead_code)]
 fn laurel(c: &mut Canvas, cx: f32, cy: f32, r: f32, col: Rgba) {
+    wreath(c, cx, cy, r, 80f32.to_radians(), (-55f32).to_radians(), true, col);
+}
+
+/// Laurel branches on a circle `r` round (`cx`, `cy`), both sides, from
+/// angle `a0` up to `a1` (radians, 0 = right, negative = up); `tie`: the
+/// bow at the bottom.
+fn wreath(c: &mut Canvas, cx: f32, cy: f32, r: f32, a0: f32, a1: f32, tie: bool, col: Rgba) {
     let n = 7;
     let t = (r * 0.035).max(1.0);
     for side in [-1.0f32, 1.0] {
         let at = |a: f32| (cx + side * r * a.cos(), cy + r * a.sin());
-        let a0 = 80f32.to_radians();
-        let a1 = (-55f32).to_radians();
         let mut prev = at(a0);
         for k in 0..n {
             let a = a0 + (a1 - a0) * k as f32 / (n - 1) as f32;
@@ -332,6 +467,9 @@ fn laurel(c: &mut Canvas, cx: f32, cy: f32, r: f32, col: Rgba) {
         // A berry at the tip.
         let tip = at(a1 - 0.12);
         c.ellipse(tip.0, tip.1, r * 0.06, r * 0.06, col);
+    }
+    if !tie {
+        return;
     }
     // The tie at the bottom.
     let b = (cx, cy + r * 0.98);
@@ -379,66 +517,52 @@ fn paint(f: &Fonts, w: u32, h: u32, v: &View, form: Option<&Form>, cursor: Row, 
     let n = seated(v);
     let sub = if v.host { format!("Your lobby \u{2022} {n}/4 players") } else { format!("Lobby \u{2022} {n}/4 players") };
     shadowed(&mut c, f, Face::Belleza, hf * 0.032, cx, hf * 0.18, &sub, NOTE);
-    // Four seats.
-    let cw = (wf * 0.8 / 4.0).min(hf * 0.36);
-    let gap = cw * 0.08;
-    let total = 4.0 * cw + 3.0 * gap;
-    let ch = hf * 0.3;
-    let top = hf * 0.215;
+    // The curia: the senators' tiers behind, and on the front bench the
+    // four players, each in their armour colour.
+    senate(&mut c, wf, hf);
+    let seat_y = hf * 0.45;
+    let step_x = (wf * 0.2).min(hf * 0.4);
     for k in 0..4 {
-        let x = cx - total / 2.0 + k as f32 * (cw + gap);
-        let mid = x + cw / 2.0;
+        let fx = cx + (k as f32 - 1.5) * step_x;
         let seat = v.seats[k].as_ref();
         let mine = seat.is_some() && k == v.me;
-        let fill = match seat {
-            Some((_, col)) => {
-                let cc = colour_rgba(*col);
-                [0.10 + cc[0] * 0.06, 0.075 + cc[1] * 0.05, 0.045 + cc[2] * 0.05, 0.88]
-            }
-            None => [0.05, 0.04, 0.03, 0.7],
-        };
-        c.rect(x, top, cw, ch, fill);
-        edge(&mut c, x, top, cw, ch, t * if mine { 1.6 } else { 1.0 }, if seat.is_some() { gold_a(if mine { 1.0 } else { 0.75 }) } else { [OFF[0], OFF[1], OFF[2], 0.45] });
-        // Inner frame, as on a stone tablet.
-        let i = cw * 0.04;
-        edge(&mut c, x + i, top + i, cw - 2.0 * i, ch - 2.0 * i, t * 0.5, if seat.is_some() { gold_a(0.3) } else { [OFF[0], OFF[1], OFF[2], 0.2] });
-        if k == 0 && seat.is_some() {
-            // The host wears the laurels.
-            laurel(&mut c, mid, top + ch * 0.25 - hf * 0.022, hf * 0.04, gold_a(0.95));
+        let u = hf * 0.0095;
+        chair(&mut c, fx, seat_y, u, seat.is_some());
+        if let Some((_, col)) = seat {
+            figure(&mut c, fx, seat_y, u, colour_rgba(*col), k == 0);
         }
-        shadowed(&mut c, f, Face::Cinzel, hf * 0.06, mid, top + ch * 0.25, NUMERALS[k], if seat.is_some() { GOLD } else { OFF });
-        shadowed(&mut c, f, Face::Belleza, hf * 0.022, mid, top + ch * 0.385, &format!("Player {} of 4", k + 1), if seat.is_some() { DIM } else { OFF });
+        // The plaque under the seat.
+        let pw = step_x * 0.86;
+        let ph = hf * 0.085;
+        let py = seat_y + hf * 0.075;
+        let px = fx - pw / 2.0;
+        c.rect(px, py, pw, ph, if seat.is_some() { [0.20, 0.17, 0.13, 0.92] } else { [0.08, 0.07, 0.06, 0.75] });
+        edge(&mut c, px, py, pw, ph, t * if mine { 1.6 } else { 0.8 }, if mine { gold_a(1.0) } else if seat.is_some() { gold_a(0.5) } else { [OFF[0], OFF[1], OFF[2], 0.35] });
         match seat {
             Some((name, col)) => {
-                let size = fit(f, Face::Cinzel, hf * 0.036, name, cw * 0.86);
-                shadowed(&mut c, f, Face::Cinzel, size, mid, top + ch * 0.52, name, LIT);
-                let cc = colour_rgba(*col);
-                let sw = cw * 0.46;
-                c.rect(mid - sw / 2.0, top + ch * 0.6, sw, ch * 0.045, [cc[0], cc[1], cc[2], 0.95]);
-                shadowed(&mut c, f, Face::Belleza, hf * 0.022, mid, top + ch * 0.73, COLOURS[*col as usize % COLOURS.len()].0, DIM);
-                let tag = match (k == 0, mine) {
-                    (true, true) => "Host \u{2022} You",
-                    (true, false) => "Host",
-                    (false, true) => "You",
-                    _ => "",
-                };
-                if !tag.is_empty() {
-                    let tw = Canvas::measure(f, Face::Cinzel, hf * 0.024, tag) + hf * 0.03;
-                    let by = top + ch * 0.8;
-                    c.rect(mid - tw / 2.0, by, tw, hf * 0.034, gold_a(if k == 0 { 0.85 } else { 0.25 }));
-                    let tc = if k == 0 { [0.1, 0.07, 0.03, 1.0] } else { GOLD };
-                    c.text_centred(f, Face::Cinzel, hf * 0.024, mid, by + hf * 0.025, tag, tc);
+                let line = format!("{}  {name}", NUMERALS[k]);
+                let size = fit(f, Face::Cinzel, hf * 0.032, &line, pw * 0.92);
+                shadowed(&mut c, f, Face::Cinzel, size, fx, py + ph * 0.42, &line, LIT);
+                let mut sub = format!("Agrippa \u{2022} {}", COLOURS[*col as usize % COLOURS.len()].0);
+                if k == 0 {
+                    sub = format!("Host \u{2022} {sub}");
                 }
+                if mine {
+                    sub = format!("{sub} \u{2022} You");
+                }
+                let ss = fit(f, Face::Belleza, hf * 0.021, &sub, pw * 0.92);
+                shadowed(&mut c, f, Face::Belleza, ss, fx, py + ph * 0.8, &sub, if k == 0 { GOLD } else { DIM });
             }
             None => {
-                shadowed(&mut c, f, Face::Belleza, hf * 0.026, mid, top + ch * 0.58, "Waiting for a player", OFF);
+                shadowed(&mut c, f, Face::Cinzel, hf * 0.026, fx, py + ph * 0.45, NUMERALS[k], OFF);
+                shadowed(&mut c, f, Face::Belleza, hf * 0.021, fx, py + ph * 0.8, "Waiting for a player", OFF);
             }
         }
     }
     // The rows (once begun: the mode picked, shown, and Leave).
     let rows = if v.starting { vec![Row::Mode, Row::Leave] } else { rows(v, false) };
-    let row_top = hf * 0.6;
-    let step = hf * 0.056;
+    let row_top = hf * 0.65;
+    let step = hf * 0.05;
     let me = v.seats.get(v.me).and_then(|s| s.as_ref());
     for (i, r) in rows.iter().enumerate() {
         let y = row_top + step * i as f32;
@@ -489,10 +613,10 @@ fn paint(f: &Fonts, w: u32, h: u32, v: &View, form: Option<&Form>, cursor: Row, 
     let bs = fit(f, Face::Belleza, hf * 0.026, &blurb, wf * 0.7);
     shadowed(&mut c, f, Face::Belleza, bs, cx, blurb_y, &blurb, NOTE);
     // Status and where friends join.
-    shadowed(&mut c, f, Face::Belleza, hf * 0.028, cx, hf * 0.93, &v.status, if v.starting { GOLD } else { DIM });
+    shadowed(&mut c, f, Face::Belleza, hf * 0.028, cx, hf * 0.948, &v.status, if v.starting { GOLD } else { DIM });
     if !v.address.is_empty() {
         let s = fit(f, Face::Belleza, hf * 0.022, &v.address, wf * 0.9);
-        shadowed(&mut c, f, Face::Belleza, s, cx, hf * 0.965, &v.address, DIM);
+        shadowed(&mut c, f, Face::Belleza, s, cx, hf * 0.978, &v.address, DIM);
     }
     // Chat, bottom left.
     let mut y = hf * 0.62;
