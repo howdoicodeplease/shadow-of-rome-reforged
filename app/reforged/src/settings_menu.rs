@@ -1563,6 +1563,7 @@ impl SettingsMenu {
             || (matches!(item, Item::MiniMapSize | Item::MiniMapRange) && ctx.display.minimap == crate::minimap::Mode::Off)
             || (is_game_item(item) && crate::game_options::get().is_none())
             || needs(item, ctx).is_some()
+            || (item == Item::GfxApi && !crate::startup::DX12_READY)
     }
 
     /// Changes `item` one step in `dir` (-1, +1), or (0) activates it.
@@ -1570,6 +1571,10 @@ impl SettingsMenu {
         let mut fx = Effects::default();
         if let Some(p) = needs(item, ctx) {
             self.say(format!("Needs {p} on first. Your choice here is kept for when it is."));
+            return fx;
+        }
+        if item == Item::GfxApi && !crate::startup::DX12_READY {
+            self.say("Vulkan only for now: DirectX 12 comes back here once it matches Vulkan.");
             return fx;
         }
         let step = if dir == 0 { 1 } else { dir };
@@ -4273,6 +4278,7 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         Item::SkipIntro => on_off(d.skip_intro),
         Item::LoadingFacts => on_off(d.loading_facts),
         Item::GfxRenderer => d.startup.renderer.label().into(),
+        Item::GfxApi if !crate::startup::DX12_READY => "Vulkan".into(),
         Item::GfxApi => d.startup.api.label().into(),
         Item::DebugTools => on_off(d.startup.debug_tools),
         Item::ExtraLevels => if d.difficulty.extra { "Story to Shadow of Rome, and Custom" } else { "The game's own only" }.into(),
@@ -4442,6 +4448,7 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::SeamlessTravel => "Going from one area to the next keeps the picture on screen until the new area is ready: no wipe, no black Now Loading screen, no fade. The game runs exactly the same steps, just without showing or waiting for them. Off shows the original wipe and loading screen (Fast area transitions still shortens the wait).".into(),
         Item::FastTransitions => "Skips the black screen between areas: the PS2 kept it up about two seconds while the music faded out. The game runs exactly the same ticks, just without waiting. Off keeps the original pause.".into(),
         Item::GfxRenderer => "Native: the new PC renderer draws characters, levels, effects, HUD and movies. PS2 path: everything through the PS2 graphics translation. From the next start.".into(),
+        Item::GfxApi if !crate::startup::DX12_READY => "Vulkan only for now. DirectX 12 is being rebuilt on the game's own GPU layer and comes back here once it gives the same pictures and speed as Vulkan; until then a saved DirectX 12 choice runs Vulkan.".into(),
         Item::GfxApi => "Automatic lets the system choose. Vulkan and DirectX 12 share one device with the native renderer's own backends. From the next start.".into(),
         Item::DebugTools => "F2 debug panel (level select, draw inspector, views, cheats), F3 pause, F4 step a frame, F10 views, F12 draw list. From the next start.".into(),
         Item::Effect(i) => effect_text(Effect::ALL[i]).1.into(),
@@ -4800,7 +4807,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sor-settings-renderer-{}", std::process::id()));
         let back = Display::load(&dir);
         assert_eq!(back.startup.renderer, crate::startup::Renderer::Native);
-        assert_eq!(back.startup.api, crate::startup::Api::Vulkan);
+        // Greyed out (Vulkan only) until DirectX 12 is ready.
+        let api = if crate::startup::DX12_READY { crate::startup::Api::Vulkan } else { crate::startup::Api::Auto };
+        assert_eq!(back.startup.api, api);
         assert!(back.startup.debug_tools);
         assert_eq!(back.startup.render_stats, None);
         let _ = std::fs::remove_dir_all(dir);

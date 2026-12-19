@@ -92,7 +92,7 @@ fn settings() -> Vec<Setting> {
     vec![
         setting("mode", "Display mode", &[("borderless", "Borderless"), ("fullscreen", "Fullscreen"), ("windowed", "Windowed")]),
         setting("aspect", "Picture shape", &[("auto", "Match screen"), ("16:9", "16:9"), ("16:10", "16:10"), ("21:9", "21:9"), ("32:9", "32:9")]),
-        setting("graphics_api", "Graphics API", &[("auto", "Automatic"), ("vulkan", "Vulkan"), ("dx12", "DirectX 12")]),
+        setting("graphics_api", "Graphics API", &[("auto", "Automatic"), ("vulkan", "Vulkan"), ("dx12", if crate::startup::DX12_READY { "DirectX 12" } else { "DirectX 12 (not ready: runs Vulkan)" })]),
         setting("renderer", "Renderer", &[("native", "Native PC renderer"), ("ps2", "PS2 graphics translation")]),
         setting("anti_aliasing", "Anti-aliasing", &aa),
         setting("upscaling", "Upscaling (DLSS/FSR/XeSS)", &[("native", "Native"), ("quality", "Quality"), ("balanced", "Balanced"), ("performance", "Performance"), ("ultra", "Ultra performance")]),
