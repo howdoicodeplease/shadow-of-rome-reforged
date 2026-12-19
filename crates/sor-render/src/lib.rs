@@ -4826,7 +4826,10 @@ impl Renderer {
     pub fn read_rgba(&self, tex: &gpu::Texture) -> (u32, u32, Vec<u8>) {
         let (w, h) = (tex.width(), tex.height());
         let half = tex.format() == gpu::TextureFormat::Rgba16Float;
-        let bpp = if half { 8 } else { 4 };
+        // 16-bit unorm (the HUD layer's floor and ceiling): 8 bytes a texel
+        // too; a 4-byte row here overran the buffer (GPU fault).
+        let unorm16 = tex.format() == gpu::TextureFormat::Rgba16Unorm;
+        let bpp = if half || unorm16 { 8 } else { 4 };
         let row = (w * bpp).div_ceil(256) * 256;
         let buf = self.device.create_buffer(&gpu::BufferDescriptor {
             label: Some("readback"),
@@ -4866,6 +4869,8 @@ impl Renderer {
                     let v = f16_to_f32(u16::from_le_bytes([c[0], c[1]]));
                     (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
                 }));
+            } else if unorm16 {
+                out.extend(line.chunks_exact(2).map(|c| c[1]));
             } else {
                 out.extend_from_slice(line);
             }
