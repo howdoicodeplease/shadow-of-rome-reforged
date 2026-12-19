@@ -1790,8 +1790,13 @@ impl Game {
             // Native mouse look: the mouse turns the camera by angle while it
             // is captured and keyboard and mouse are in use.
             let look = self.controls.take_look();
+            // VR is always first person (third person in a headset is
+            // janky): the orbit camera at Agrippa's eyes while the headset
+            // runs, whatever F1 > Controller > Camera says for the screen.
+            let vr_eyes = self.vr.as_ref().is_some_and(|v| v.running());
+            let orbit_camera = self.controls.orbit_camera || vr_eyes;
             // Lock-on is the game's R1 (hold). The toggle option latches it.
-            m.lock_watch = self.controls.lockon_marker || self.controls.lockon_toggle || self.controls.orbit_camera;
+            m.lock_watch = self.controls.lockon_marker || self.controls.lockon_toggle || orbit_camera;
             let lock = m.lock_out;
             let r1 = pad.buttons & btn::R1 != 0;
             // A separate toggle button (Action preset: R3) beside a held
@@ -1912,8 +1917,8 @@ impl Game {
             // in menus or while locked on (the lock-on camera frames the
             // target itself).
             let gyro = self.gamepads.gyro_look(menu || locked);
-            m.first_person = self.controls.orbit_camera && self.controls.first_person;
-            m.orbit = if self.controls.orbit_camera {
+            m.first_person = orbit_camera && (self.controls.first_person || vr_eyes);
+            m.orbit = if orbit_camera {
                 let mouse = self.controls.captured && !menu;
                 let (mx, my) = if mouse { look } else { (0.0, 0.0) };
                 // Gyro joins the mouse, in the same counts (0.15 degrees).
