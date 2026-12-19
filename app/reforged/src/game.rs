@@ -519,6 +519,7 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
     // Endless Arena's best run, beside the other settings files.
     if let Some(cm) = coop_menu.as_mut() {
         cm.set_records(dir.join("endless.ini"));
+        cm.set_trial_records(dir.join("trial.ini"));
     }
     // After the co-op line's hook: the title's lines (its own included)
     // are drawn by the PC title when it is on.
@@ -1690,6 +1691,7 @@ impl Game {
                     coop: self.controls.coop_title && local,
                     endless: self.display.modern.endless_title && local,
                     chapters: self.display.modern.chapter_title && local,
+                    trial: self.display.modern.trial_title && local,
                 };
                 cm.set_offer(offer, starting);
                 cm.extras = crate::coop_menu::Extras {
@@ -1698,7 +1700,7 @@ impl Game {
                     tags: self.controls.coop_tags,
                 };
                 // Every device, for the assign screen.
-                let devs: Vec<crate::coop_menu::DevIn> = if cm.open {
+                let devs: Vec<crate::coop_menu::DevIn> = if cm.open || cm.trial_picking() {
                     let mut v = vec![crate::coop_menu::DevIn {
                         dev: crate::gamepad::Device::Keyboard,
                         name: "Keyboard".into(),

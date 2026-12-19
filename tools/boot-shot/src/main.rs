@@ -277,6 +277,28 @@ fn main() {
         drop(s);
         h
     });
+    // SOR_COOP_MODE=waves + SOR_TRIAL=SEED [SOR_TRIAL_GIVE=1:Quiver,..]:
+    // Gladiator's Trial (log printed each frame).
+    let coop_mode = std::env::var_os("SOR_COOP_MODE").map(|_| {
+        let h = sor_machine::coop_modes::install(boot.machine().expect("machine"));
+        h.lock().expect("mode").mode = sor_machine::coop_modes::Mode::Waves;
+        h
+    });
+    let trial = std::env::var("SOR_TRIAL").ok().and_then(|v| {
+        let h = sor_machine::trial::install(boot.machine().expect("machine"), coop_mode.clone()?);
+        let mut s = sor_machine::trial::lock(&h);
+        s.start(v.parse().unwrap_or(1));
+        s.test_auto = std::env::var("SOR_TRIAL_AUTO").ok().and_then(|v| v.parse().ok());
+        for g in std::env::var("SOR_TRIAL_GIVE").unwrap_or_default().split(',').filter(|g| !g.is_empty()) {
+            let (p, n) = g.split_once(':').unwrap_or(("1", g));
+            let p = p.trim().parse::<usize>().unwrap_or(1).clamp(1, 4) - 1;
+            if let Some(a) = sor_machine::trial::Ability::parse(n) {
+                s.test_give.push((p, a));
+            }
+        }
+        drop(s);
+        Some(h)
+    });
     // SOR_DEBUG_START=AREA (hex): the next new game starts there.
     let start_area = std::env::var("SOR_DEBUG_START").ok().and_then(|v| u16::from_str_radix(&v, 16).ok());
     if !warps.is_empty() || start_area.is_some() {
@@ -502,6 +524,11 @@ fn main() {
                 fe.native.claim(owner, ranges);
             }
             r.add_native(nf);
+        }
+        if let Some(h) = &trial {
+            for l in sor_machine::trial::lock(h).log.drain(..) {
+                println!("f{f} {l}");
+            }
         }
         fe.submit(&o.packets);
         let field = boot.machine().map_or(0, |m| m.plat.hw.field() as u8);

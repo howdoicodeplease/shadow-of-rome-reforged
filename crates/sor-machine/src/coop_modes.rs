@@ -120,6 +120,8 @@ pub struct ModeState {
     pub test_reach: bool,
     /// Where the players stand at the start of a round (P1..P4).
     start: Option<[[Ps2F32; 3]; 4]>,
+    /// Waves: the next wave waits while set (Gladiator's Trial picks).
+    pub hold: bool,
 }
 
 impl ModeState {
@@ -134,12 +136,22 @@ impl ModeState {
     pub fn wave_size(base: usize, w: u32) -> usize {
         base + w as usize
     }
+
+    /// Waves: the fight's own gladiators were seen (waves can follow).
+    pub fn fight_started(&self) -> bool {
+        !self.placed.is_empty()
+    }
 }
 
 pub type ModeHandle = Arc<Mutex<ModeState>>;
 
 fn lock(h: &ModeHandle) -> std::sync::MutexGuard<'_, ModeState> {
     h.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The modes' state, for other modules (the Trial).
+pub fn lock_pub(h: &ModeHandle) -> std::sync::MutexGuard<'_, ModeState> {
+    lock(h)
 }
 
 fn read_vec(g: &mut dyn Guest, a: u32) -> [Ps2F32; 3] {
@@ -381,6 +393,7 @@ impl CallHook for ModeHooks {
         *s = ModeState {
             mode, wave, spawned, max_alive, log, placed, quiet, score, fighters, round, round_result, match_winner, matches, pause, test_reach,
             start: has_start.then_some(start),
+            hold: false,
         };
         Ok(())
     }
@@ -518,7 +531,7 @@ impl CallHook for ModeHooks {
         let empty = enemies::alive(g) == 0;
         let due = {
             let mut s = lock(&self.st);
-            if s.placed.is_empty() || !empty {
+            if s.placed.is_empty() || !empty || s.hold {
                 s.quiet = 0;
                 false
             } else {

@@ -60,6 +60,7 @@ pub enum Id {
     HModes,
     EndlessTitle,
     ChapterTitle,
+    TrialTitle,
     HBenchmark,
     BenchRun,
     BenchLast,
@@ -178,6 +179,7 @@ pub const ROWS: &[Row] = &[
     Row { id: Id::HModes, label: "Extra modes", help: "", kind: Kind::Header },
     Row { id: Id::EndlessTitle, label: "Endless Arena on the title", help: "Adds Endless Arena to the title menu's More Modes screen: you alone in the first arena against waves of gladiators that never end, one more each wave, until you fall. Your best wave is kept. Off: the entry is gone (the co-op modes stay under their own F1 switch).", kind: Kind::Toggle },
     Row { id: Id::ChapterTitle, label: "Chapter select on the title", help: "Adds Chapter Select to the title menu's More Modes screen, the same list and difficulty choice as the rows above. Off: only here in F1.", kind: Kind::Toggle },
+    Row { id: Id::TrialTitle, label: "Gladiator's Trial on the title", help: "Adds Gladiator's Trial to the title menu's More Modes screen: endless arena waves, alone or with up to 3 friends, and after each cleared wave every player picks one of three abilities (Flaming Blade, Triple Shot, Iron Skin and more), with a rare pick every 5th. Your best wave is kept. Off: the entry is gone and the game is untouched.", kind: Kind::Toggle },
     Row { id: Id::HBenchmark, label: "Benchmark", help: "", kind: Kind::Header },
     Row { id: Id::BenchRun, label: "Run the benchmark", help: "Plays 30 seconds from your quick save (F5) with no input, the same every time, and reports the average frame rate and the 1% lows, to compare settings. The game goes back to where it was afterwards.", kind: Kind::Action("Run") },
     Row { id: Id::BenchLast, label: "Last result", help: "The latest benchmark result (all results are in benchmarks.txt beside the game).", kind: Kind::Choice(&[]) },
@@ -245,6 +247,8 @@ pub struct Modern {
     /// Endless Arena and Chapter Select on the title's More Modes screen.
     pub endless_title: bool,
     pub chapter_title: bool,
+    /// Gladiator's Trial on the title's More Modes screen.
+    pub trial_title: bool,
     /// Latest benchmark line.
     pub bench_last: String,
     /// VR headset (OpenXR) at start, world scale (index into
@@ -299,6 +303,7 @@ impl Default for Modern {
             chapter_save: true,
             endless_title: true,
             chapter_title: true,
+            trial_title: true,
             bench_last: String::new(),
             vr: 2,
             vr_fovea: 1,
@@ -406,6 +411,7 @@ impl Modern {
                 "chapter_checkpoints" => m.chapter_save = on(v),
                 "endless_arena_title" => m.endless_title = on(v),
                 "chapter_select_title" => m.chapter_title = on(v),
+                "gladiators_trial_title" => m.trial_title = on(v),
                 "subtitle_size" => {
                     let p = v.trim_end_matches('%').trim().parse::<u32>().unwrap_or(100);
                     m.sub_size = SUB_PERCENT.iter().position(|&x| x == p).unwrap_or(0) as u8;
@@ -468,7 +474,9 @@ impl Modern {
              # chapter checkpoints + unlocks; Endless Arena / Chapter Select on the title's More Modes screen\n\
              chapter_checkpoints = {}\n\
              endless_arena_title = {}\n\
-             chapter_select_title = {}\n",
+             chapter_select_title = {}\n\
+             # Gladiator's Trial (waves with ability picks, solo or co-op) on the title's More Modes screen\n\
+             gladiators_trial_title = {}\n",
             self.shake,
             sor_render::access::COLOUR_FILTERS[self.filter as usize % sor_render::access::COLOUR_FILTERS.len()],
             self.filter_strength * 100.0,
@@ -498,6 +506,7 @@ impl Modern {
             oo(self.chapter_save),
             oo(self.endless_title),
             oo(self.chapter_title),
+            oo(self.trial_title),
         )
     }
 
@@ -539,6 +548,7 @@ impl Modern {
             Id::ChapterSave => b(self.chapter_save),
             Id::EndlessTitle => b(self.endless_title),
             Id::ChapterTitle => b(self.chapter_title),
+            Id::TrialTitle => b(self.trial_title),
             Id::Vr => self.vr as f32,
             Id::VrFovea => self.vr_fovea as f32,
             Id::VrScale => self.vr_scale as f32,
@@ -626,6 +636,7 @@ impl Modern {
             Id::ChapterSave => self.chapter_save = on,
             Id::EndlessTitle => self.endless_title = on,
             Id::ChapterTitle => self.chapter_title = on,
+            Id::TrialTitle => self.trial_title = on,
             Id::Vr => self.vr = i.min(2) as u8,
             Id::VrFovea => self.vr_fovea = i.min(2) as u8,
             Id::VrTurn => self.vr_turn = i.min(VR_TURNS.len() - 1) as u8,

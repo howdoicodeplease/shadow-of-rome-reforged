@@ -59,6 +59,7 @@ mod online_test;
 mod online_lobby;
 mod travel_art;
 mod travel_menu;
+mod trial_card;
 mod inbetween;
 mod pacer;
 mod pad;

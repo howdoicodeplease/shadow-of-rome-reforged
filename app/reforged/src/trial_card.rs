@@ -1,0 +1,431 @@
+//! Gladiator's Trial (title > More Modes / Co-op): the ability pick card
+//! between waves, the run's banner and its end.
+//!
+//! The game side is `sor_machine::trial`: it holds the next wave back
+//! while the card is up and changes the game for each pick. This file only
+//! draws the card (16:9, full window) and turns each player's buttons into
+//! choices: Left / Right pick a card, Down goes to Reroll, Cross / Space /
+//! Enter takes it. In co-op every seated player picks with their own
+//! controller at the same time; player 1 can also use the mouse.
+
+use sor_machine::trial::{self, Ability, TrialHandle, TrialState};
+
+use crate::coop_menu::{colour_rgba, shadowed, DevIn, DIM, GOLD, LIT, NOTE, OFF};
+use crate::gamepad::Assign;
+use crate::input::btn;
+use crate::ui::{Canvas, Face, Fonts, Rgba};
+
+/// Best wave and how many runs, kept in `trial.ini` beside the settings.
+pub fn read_best(path: &std::path::Path) -> u32 {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|t| {
+            t.lines().find_map(|l| {
+                let (k, v) = l.split_once('=')?;
+                (k.trim() == "best_wave").then(|| v.trim().parse().ok()).flatten()
+            })
+        })
+        .unwrap_or(0)
+}
+
+pub fn write_best(path: &std::path::Path, best: u32) {
+    let text = format!("# Gladiator's Trial (title > More Modes / Co-op): most waves cleared in one run\nbest_wave = {best}\n");
+    if let Err(e) = std::fs::write(path, text) {
+        eprintln!("reforged: {}: {e}", path.display());
+    }
+}
+
+/// One card as drawn.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CardView {
+    pub name: &'static str,
+    /// Level after taking it (1 = new).
+    pub level: u8,
+    pub max: u8,
+    pub blurb: String,
+    pub rare: bool,
+}
+
+/// One player's row.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RowView {
+    pub player: u8,
+    pub colour: u8,
+    pub cards: Vec<CardView>,
+    /// 0..2 a card, 3 the reroll button.
+    pub cursor: u8,
+    pub chosen: Option<u8>,
+    pub rerolls: u8,
+    /// What they hold already (name and level), for the row's footer.
+    pub owned: Vec<(&'static str, u8)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CardScreen {
+    /// Waves cleared.
+    pub wave: u32,
+    pub rare: bool,
+    pub rows: Vec<RowView>,
+}
+
+/// The card's own input state (cursors and last buttons per player).
+#[derive(Default)]
+pub struct Picker {
+    cursor: [u8; 4],
+    prev: [u16; 4],
+    open: bool,
+}
+
+impl Picker {
+    /// Once a frame while the Trial runs. `p1`: player 1's merged buttons
+    /// (keyboard and pad); `devices` and `seats`: every device's buttons and
+    /// who sits where (None: one player, `p1` only). `pointer`: the mouse
+    /// in the window (0..1) and whether it moved / clicked. Returns true
+    /// while the card is up (player 1's buttons go to the card, not the
+    /// game).
+    pub fn frame(&mut self, h: &TrialHandle, p1: u16, devices: &[DevIn], seats: Option<&Assign>, pointer: Option<(f32, f32)>, moved: bool, clicked: bool) -> bool {
+        let mut s = trial::lock(h);
+        if !s.on || !s.picking {
+            self.open = false;
+            return false;
+        }
+        let n = s.players.clamp(1, 4) as usize;
+        let buttons = |k: usize| -> u16 {
+            let dev = seats.and_then(|a| a[k]);
+            match dev {
+                Some(d) => devices.iter().find(|x| x.dev == d).map_or(if k == 0 { p1 } else { 0 }, |x| x.buttons),
+                None if k == 0 => p1,
+                None => 0,
+            }
+        };
+        if !self.open {
+            // Fresh card: cursors on the first card; buttons already held
+            // (the last swing) do not count as presses.
+            self.open = true;
+            self.cursor = [0; 4];
+            for k in 0..4 {
+                self.prev[k] = buttons(k);
+            }
+            return true;
+        }
+        for k in 0..n {
+            let b = buttons(k);
+            let new = b & !self.prev[k];
+            self.prev[k] = b;
+            if s.chosen[k].is_some() || s.offers[k][0] == 0xff {
+                continue;
+            }
+            let cards = s.offers[k].iter().filter(|&&a| a != 0xff).count().max(1) as u8;
+            let c = &mut self.cursor[k];
+            if new & btn::LEFT != 0 && *c < 3 {
+                *c = (*c + cards - 1) % cards;
+            }
+            if new & btn::RIGHT != 0 && *c < 3 {
+                *c = (*c + 1) % cards;
+            }
+            if new & btn::DOWN != 0 && s.rerolls[k] > 0 {
+                *c = 3;
+            }
+            if new & btn::UP != 0 && *c == 3 {
+                *c = 0;
+            }
+            let mut take = new & (btn::CROSS | btn::START) != 0;
+            if k == 0 {
+                if let Some(i) = pointer.and_then(|p| hit(p, n)) {
+                    if moved || clicked {
+                        *c = i;
+                    }
+                    take |= clicked;
+                }
+            }
+            if take {
+                let c = *c;
+                if c == 3 {
+                    s.reroll(k);
+                    self.cursor[k] = 0;
+                } else {
+                    s.choose(k, c);
+                }
+            }
+        }
+        true
+    }
+
+    /// What the card shows now (None: no card).
+    pub fn view(&self, s: &TrialState, colours: &[u8; 4]) -> Option<CardScreen> {
+        if !s.on || !s.picking {
+            return None;
+        }
+        let n = s.players.clamp(1, 4) as usize;
+        let rows = (0..n)
+            .map(|k| RowView {
+                player: k as u8,
+                colour: colours[k],
+                cards: s.offers[k]
+                    .iter()
+                    .filter_map(|&a| Ability::from_u8(a))
+                    .map(|a| {
+                        let level = (s.level(k, a) + 1).min(a.max_level());
+                        CardView { name: a.name(), level, max: a.max_level(), blurb: a.blurb(level), rare: a.rare() }
+                    })
+                    .collect(),
+                cursor: self.cursor[k],
+                chosen: s.chosen[k],
+                rerolls: s.rerolls[k],
+                owned: Ability::ALL.iter().filter(|&&a| s.level(k, a) > 0).map(|&a| (a.name(), s.level(k, a))).collect(),
+            })
+            .collect();
+        Some(CardScreen { wave: s.wave, rare: s.rare, rows })
+    }
+}
+
+/// Where one row's pieces go, in window pixels.
+struct Geo {
+    /// Left of the first card, the row's top, card size and gap.
+    x0: f32,
+    y: f32,
+    card_w: f32,
+    card_h: f32,
+    gap: f32,
+    /// The reroll button: top, height, width (centred).
+    by: f32,
+    bh: f32,
+    bw: f32,
+    /// The column's centre.
+    cx: f32,
+}
+
+/// Row `r` of `n`: three cards in a centred 16:9 column (pillarboxed on
+/// ultrawide), the reroll button under them. One player gets bigger cards
+/// in the middle of the screen; more players share the height.
+fn geo(n: usize, r: usize, w: f32, h: f32) -> Geo {
+    let col = (h * 16.0 / 9.0).min(w);
+    let left = (w - col) / 2.0;
+    let cx = left + col / 2.0;
+    let card_w = col * 0.24;
+    let gap = card_w * 0.08;
+    let x0 = left + (col - (3.0 * card_w + 2.0 * gap)) / 2.0;
+    if n <= 1 {
+        let card_h = card_w * 0.78;
+        let bh = h * 0.06;
+        let y = h * 0.24;
+        return Geo { x0, y, card_w, card_h, gap, by: y + card_h + h * 0.04, bh, bw: card_w * 0.8, cx };
+    }
+    let top = h * 0.19;
+    let row_h = (h * 0.74) / n as f32;
+    let card_h = row_h * 0.7;
+    let bh = (row_h * 0.17).max(h * 0.028);
+    let y = top + r as f32 * row_h;
+    Geo { x0, y, card_w, card_h, gap, by: y + card_h + row_h * 0.04, bh, bw: card_w * 0.7, cx }
+}
+
+/// The card under the pointer (player 1's row), or 3 for the reroll
+/// button.
+fn hit(p: (f32, f32), n: usize) -> Option<u8> {
+    let (w, h) = (16.0, 9.0);
+    let g = geo(n, 0, w, h);
+    let (x, y) = (p.0 * w, p.1 * h);
+    if y >= g.y && y <= g.y + g.card_h {
+        for i in 0..3 {
+            let cx = g.x0 + i as f32 * (g.card_w + g.gap);
+            if x >= cx && x <= cx + g.card_w {
+                return Some(i);
+            }
+        }
+    }
+    if y >= g.by && y <= g.by + g.bh && (x - g.cx).abs() < g.bw * 0.5 {
+        return Some(3);
+    }
+    None
+}
+
+/// Wraps `t` into lines no wider than `w`.
+fn wrap(f: &Fonts, face: Face, size: f32, t: &str, w: f32) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut cur = String::new();
+    for word in t.split_whitespace() {
+        let next = if cur.is_empty() { word.to_string() } else { format!("{cur} {word}") };
+        if Canvas::measure(f, face, size, &next) > w && !cur.is_empty() {
+            lines.push(std::mem::take(&mut cur));
+            cur = word.to_string();
+        } else {
+            cur = next;
+        }
+    }
+    if !cur.is_empty() {
+        lines.push(cur);
+    }
+    lines
+}
+
+/// The whole card, window sized.
+pub fn paint(f: &Fonts, w: u32, h: u32, v: &CardScreen) -> Canvas {
+    let mut c = Canvas::new(w, h);
+    let (wf, hf) = (w as f32, h as f32);
+    c.rect_with(0.0, 0.0, wf, hf, |x, _| {
+        let t = ((x - wf * 0.5) / (wf * 0.5)).abs().min(1.0);
+        [0.035, 0.025, 0.015, 0.82 - 0.1 * t * t]
+    });
+    let n = v.rows.len().max(1);
+    let cx = geo(n, 0, wf, hf).cx;
+    let head = if v.wave == 0 { "The arena is clear".to_string() } else { format!("Wave {} cleared", v.wave) };
+    shadowed(&mut c, f, Face::Cinzel, hf * 0.055, cx, hf * 0.08, &head, GOLD);
+    let sub = if v.rare { "A rare gift from the crowd: choose one" } else { "Choose an ability" };
+    shadowed(&mut c, f, Face::Belleza, hf * 0.03, cx, hf * 0.135, sub, NOTE);
+    let t = (hf * 0.0028).max(1.0);
+    for (r, row) in v.rows.iter().enumerate() {
+        let g = geo(n, r, wf, hf);
+        let (ry, card_w, card_h) = (g.y, g.card_w, g.card_h);
+        let pc = colour_rgba(row.colour);
+        if n > 1 {
+            // Player label left of the row, in their colour.
+            c.text_right(f, Face::Cinzel, (hf * 0.032).min(card_h * 0.3), g.x0 - card_w * 0.08, ry + card_h * 0.55, &format!("P{}", row.player + 1), [pc[0], pc[1], pc[2], 1.0]);
+        }
+        let size_name = if n == 1 { hf * 0.036 } else { (card_h * 0.17).min(hf * 0.03) };
+        let size_blurb = if n == 1 { hf * 0.025 } else { (card_h * 0.12).min(hf * 0.022) };
+        // Name, level line and blurb, spread over the card.
+        let (name_y, lv_y, blurb_y) = if n == 1 { (0.22, 0.34, 0.52) } else { (0.24, 0.42, 0.62) };
+        for (i, card) in row.cards.iter().enumerate() {
+            let x = g.x0 + i as f32 * (card_w + g.gap);
+            let lit = row.chosen.is_none() && row.cursor == i as u8;
+            let taken = row.chosen == Some(i as u8);
+            let dim = row.chosen.is_some() && !taken;
+            let bg = if taken {
+                [0.26, 0.19, 0.08, 0.95]
+            } else if lit {
+                [0.2, 0.15, 0.08, 0.92]
+            } else {
+                [0.08, 0.06, 0.04, if dim { 0.55 } else { 0.85 }]
+            };
+            c.rrect(x, ry, card_w, card_h, card_w * 0.04, bg);
+            let ec = if taken || lit {
+                GOLD
+            } else if card.rare {
+                [0.75, 0.45, 0.95, 0.8]
+            } else {
+                [OFF[0], OFF[1], OFF[2], 0.6]
+            };
+            c.rrect_line(x, ry, card_w, card_h, card_w * 0.04, if lit || taken { t * 2.0 } else { t }, ec);
+            let mid = x + card_w / 2.0;
+            let tc = if dim { DIM } else { LIT };
+            let mut s = size_name;
+            while s > size_name * 0.6 && Canvas::measure(f, Face::Cinzel, s, card.name) > card_w * 0.9 {
+                s *= 0.92;
+            }
+            shadowed(&mut c, f, Face::Cinzel, s, mid, ry + card_h * name_y, card.name, if taken || lit { GOLD } else { tc });
+            let lv = if card.level <= 1 { "New".to_string() } else { format!("Level {} of {}", card.level, card.max) };
+            let lv = if taken { format!("Taken  -  {lv}") } else if card.rare { format!("Rare  -  {lv}") } else { lv };
+            let lc = if taken { GOLD } else if card.rare { [0.85, 0.6, 1.0, 1.0] } else { NOTE };
+            shadowed(&mut c, f, Face::Belleza, size_blurb, mid, ry + card_h * lv_y, &lv, lc);
+            let lines = wrap(f, Face::Belleza, size_blurb, &card.blurb, card_w * 0.86);
+            let room = (((card_h * (0.97 - blurb_y)) / (size_blurb * 1.25)).floor() as usize).max(1);
+            for (j, l) in lines.iter().take(room).enumerate() {
+                shadowed(&mut c, f, Face::Belleza, size_blurb, mid, ry + card_h * blurb_y + j as f32 * size_blurb * 1.25, l, tc);
+            }
+        }
+        // Reroll button, or what the player waits for.
+        let (by, bh, bw) = (g.by, g.bh, g.bw);
+        let bs = (bh * 0.5).min(size_blurb);
+        if row.chosen.is_none() {
+            let on = row.cursor == 3;
+            let label = if row.rerolls > 0 { "Reroll (once a run)" } else { "No reroll left" };
+            c.rrect(cx - bw / 2.0, by, bw, bh, bh * 0.3, if on { [0.2, 0.15, 0.08, 0.92] } else { [0.08, 0.06, 0.04, 0.7] });
+            if on {
+                c.rrect_line(cx - bw / 2.0, by, bw, bh, bh * 0.3, t * 2.0, GOLD);
+            }
+            shadowed(&mut c, f, Face::Belleza, bs, cx, by + bh * 0.5 + bs * 0.35, label, if row.rerolls == 0 { OFF } else if on { GOLD } else { LIT });
+        } else if v.rows.iter().any(|r| r.chosen.is_none()) {
+            shadowed(&mut c, f, Face::Belleza, bs, cx, by + bh * 0.5 + bs * 0.35, "Waiting for the others", DIM);
+        }
+        // One player: what they hold already, under the button.
+        if n == 1 && !row.owned.is_empty() {
+            let held = row.owned.iter().map(|(a, l)| if *l > 1 { format!("{a} {l}") } else { a.to_string() }).collect::<Vec<_>>().join(", ");
+            let y = by + bh + hf * 0.07;
+            shadowed(&mut c, f, Face::Belleza, hf * 0.024, cx, y, "Yours so far", [GOLD[0], GOLD[1], GOLD[2], 0.8]);
+            for (j, l) in wrap(f, Face::Belleza, hf * 0.024, &held, wf.min(hf * 16.0 / 9.0) * 0.7).iter().take(2).enumerate() {
+                shadowed(&mut c, f, Face::Belleza, hf * 0.024, cx, y + hf * 0.04 * (j + 1) as f32, l, NOTE);
+            }
+        }
+    }
+    let hint = "Left / Right: choose     Down: reroll     Cross / Space / click: take";
+    shadowed(&mut c, f, Face::Belleza, hf * 0.024, cx, hf * 0.955, hint, DIM);
+    c
+}
+
+/// The run's banner text under the wave banner: best wave and, once
+/// everyone is down, the result.
+pub fn over_text(wave: u32, best: u32) -> (String, String) {
+    let w = if wave == 1 { "wave" } else { "waves" };
+    let head = format!("Trial over: {wave} {w} cleared");
+    let sub = if wave >= best && wave > 0 { "A new best!".to_string() } else { format!("Best: {best}") };
+    (head, sub)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn players_pick_with_their_own_buttons() {
+        let h: TrialHandle = std::sync::Arc::new(std::sync::Mutex::new(TrialState::default()));
+        {
+            let mut s = trial::lock(&h);
+            s.start(9);
+            s.players = 2;
+            // Open the card as the game would (via a cleared wave): use the
+            // public test path.
+            s.picking = true;
+            s.offers = [[0, 3, 4], [5, 6, 7], [0xff; 3], [0xff; 3]];
+        }
+        let pad = |d| DevIn { dev: d, name: String::new(), buttons: 0 };
+        use crate::gamepad::Device;
+        let seats: Assign = [Some(Device::Keyboard), None, None, None];
+        let mut p = Picker::default();
+        let mut devs = vec![pad(Device::Keyboard)];
+        assert!(p.frame(&h, 0, &devs, Some(&seats), None, false, false));
+        devs[0].buttons = btn::RIGHT;
+        p.frame(&h, 0, &devs, Some(&seats), None, false, false);
+        devs[0].buttons = 0;
+        p.frame(&h, 0, &devs, Some(&seats), None, false, false);
+        devs[0].buttons = btn::CROSS;
+        p.frame(&h, 0, &devs, Some(&seats), None, false, false);
+        let s = trial::lock(&h);
+        assert_eq!(s.chosen[0], Some(1));
+        assert_eq!(s.chosen[1], None, "player 2 has no device here");
+    }
+
+    #[test]
+    #[ignore]
+    fn card_shots() {
+        // SOR_MENU_SHOTS=dir: writes the card at 16:9 and 21:9.
+        let Some(dir) = std::env::var_os("SOR_MENU_SHOTS") else { return };
+        let f = Fonts::new();
+        let mk = |n: usize| CardScreen {
+            wave: 4,
+            rare: true,
+            rows: (0..n)
+                .map(|k| RowView {
+                    player: k as u8,
+                    colour: k as u8 + 1,
+                    cards: [Ability::FlamingBlade, Ability::TripleShot, Ability::SecondWind]
+                        .iter()
+                        .map(|&a| CardView { name: a.name(), level: 1, max: a.max_level(), blurb: a.blurb(1), rare: a.rare() })
+                        .collect(),
+                    cursor: (k % 4) as u8,
+                    chosen: (k == 1).then_some(2),
+                    rerolls: 1,
+                    owned: vec![("Heavy Hand", 2), ("Iron Skin", 1), ("Quiver", 1)],
+                })
+                .collect(),
+        };
+        for (n, w, h) in [(1usize, 1920u32, 1080u32), (2, 1920, 1080), (4, 1920, 1080), (1, 2560, 1080)] {
+            let c = paint(&f, w, h, &mk(n));
+            let p = std::path::Path::new(&dir).join(format!("trial-card-{n}p-{w}x{h}.png"));
+            let file = std::fs::File::create(&p).unwrap();
+            let mut e = png::Encoder::new(std::io::BufWriter::new(file), c.w, c.h);
+            e.set_color(png::ColorType::Rgba);
+            e.set_depth(png::BitDepth::Eight);
+            e.write_header().unwrap().write_image_data(&c.bytes()).unwrap();
+        }
+    }
+}

@@ -29,6 +29,7 @@ use sor_machine::coop_look::{self, LookHandle};
 use sor_machine::coop_modes::{self, Mode, ModeHandle};
 use sor_machine::coop_stats::{self, StatsHandle};
 use sor_machine::coop_title::{self, Line, TitleHandle};
+use sor_machine::trial::{self, TrialHandle};
 use sor_machine::Machine;
 use sor_platform::pad::PadInput;
 
@@ -165,6 +166,8 @@ pub enum Item {
     Endless,
     /// Solo: replay a reached chapter.
     Chapters,
+    /// Gladiator's Trial: waves with ability picks, 1 to 4 players.
+    Trial,
     Story,
     Survive,
     Versus,
@@ -179,21 +182,24 @@ pub struct Offer {
     pub coop: bool,
     pub endless: bool,
     pub chapters: bool,
+    /// Gladiator's Trial.
+    pub trial: bool,
 }
 
 impl Default for Offer {
     fn default() -> Offer {
-        Offer { coop: true, endless: false, chapters: false }
+        Offer { coop: true, endless: false, chapters: false, trial: false }
     }
 }
 
 impl Offer {
     pub fn any(self) -> bool {
-        self.coop || self.endless || self.chapters
+        self.coop || self.endless || self.chapters || self.trial
     }
 
+    /// The title line reads "More Modes" (not just "Co-op").
     pub fn solo(self) -> bool {
-        self.endless || self.chapters
+        self.endless || self.chapters || self.trial
     }
 
     /// The screen's lines, in order.
@@ -204,6 +210,9 @@ impl Offer {
         }
         if self.chapters {
             v.push(Item::Chapters);
+        }
+        if self.trial {
+            v.push(Item::Trial);
         }
         if self.coop {
             v.extend([Item::Story, Item::Survive, Item::Versus, Item::HostOnline, Item::JoinOnline]);
@@ -230,6 +239,7 @@ impl Item {
         match self {
             Item::Endless => "Endless Arena",
             Item::Chapters => "Chapter Select",
+            Item::Trial => "Gladiator's Trial",
             Item::Story => "Story Together",
             Item::Survive => "Survive Together",
             Item::Versus => "Fight Each Other",
@@ -243,6 +253,7 @@ impl Item {
         match self {
             Item::Endless => "On your own: waves of gladiators that never end, one more each wave. How far can you get?",
             Item::Chapters => "Replay any chapter you have reached, on its difficulty or an easier one.",
+            Item::Trial => "Alone or with friends: endless waves, and after each one every player picks a new ability. Flaming blades, triple arrows and more.",
             Item::Story => "The whole story with a friend. Player 2 can drop in at any time.",
             Item::Survive => "Endless arena waves, one more gladiator each time. Stand by a fallen friend to revive them.",
             Item::Versus => "2 to 4 players in an empty arena, last one standing takes the round. First to 3 rounds wins.",
@@ -276,6 +287,10 @@ enum View {
     Assign(AssignView),
     /// A level's end: kills per player.
     Results(Results),
+    /// Gladiator's Trial: the pick card.
+    Trial(crate::trial_card::CardScreen),
+    /// Gladiator's Trial: everyone fell (waves cleared, best).
+    TrialOver(u32, u32),
 }
 
 /// The kills card after a level.
@@ -449,6 +464,14 @@ pub struct CoopMenu {
     /// The co-op screen's online entries: the player picked one (the game
     /// takes it).
     pub online_pick: Option<Item>,
+    /// Gladiator's Trial: the game side, the pick card's input, the best
+    /// run and where it is kept (`trial.ini`).
+    pub trial: TrialHandle,
+    picker: crate::trial_card::Picker,
+    pub trial_best: u32,
+    pub trial_records: Option<PathBuf>,
+    /// The run is a Trial.
+    trial_run: bool,
 }
 
 /// Endless Arena's best wave from `endless.ini`.
@@ -474,7 +497,13 @@ impl CoopMenu {
         let stats = coop_stats::install(m);
         let look = coop_look::install(m);
         coop_look::lock(&look).parts = coop_look::AGRIPPA_ARMOUR;
+        let trial = trial::install(m, modes.clone());
         CoopMenu {
+            trial,
+            picker: crate::trial_card::Picker::default(),
+            trial_best: 0,
+            trial_records: None,
+            trial_run: false,
             stats,
             look,
             names: Default::default(),
@@ -530,6 +559,19 @@ impl CoopMenu {
         self.records = Some(path);
     }
 
+    /// Gladiator's Trial's record file.
+    pub fn set_trial_records(&mut self, path: PathBuf) {
+        self.trial_best = crate::trial_card::read_best(&path);
+        trial::lock(&self.trial).best = self.trial_best;
+        self.trial_records = Some(path);
+    }
+
+    /// The Trial's pick card is up (it wants every device's buttons).
+    pub fn trial_picking(&self) -> bool {
+        let s = trial::lock(&self.trial);
+        s.on && s.picking
+    }
+
     /// Other players may sit down (a co-op mode, not Endless Arena).
     pub fn arms_seats(&self) -> bool {
         self.session && !self.solo
@@ -568,6 +610,9 @@ impl CoopMenu {
             self.names = Default::default();
             self.online_names = false;
             self.results = None;
+            if std::mem::take(&mut self.trial_run) {
+                trial::lock(&self.trial).stop();
+            }
             coop_stats::lock(&self.stats).reset();
             self.modes.lock().unwrap_or_else(|e| e.into_inner()).reset();
             self.debug.lock().unwrap_or_else(|e| e.into_inner()).start = None;
@@ -669,7 +714,22 @@ impl CoopMenu {
             }
         }
         self.title.lock().unwrap_or_else(|e| e.into_inner()).hold = self.open;
+        // Gladiator's Trial: the pick card takes player 1's buttons (and
+        // every seated player's own device).
+        if self.trial_run && !self.open {
+            let seats = self.chosen;
+            take |= self.picker.frame(&self.trial, pad.buttons, devices, seats.as_ref(), pointer, moved, clicked);
+        }
         self.extras_frame();
+        let card = if self.trial_run && self.in_run {
+            let s = trial::lock(&self.trial);
+            match s.over {
+                Some(w) => Some(View::TrialOver(w, self.trial_best)),
+                None => self.picker.view(&s, &self.colours).map(View::Trial),
+            }
+        } else {
+            None
+        };
         self.view = if let Some(c) = self.chap.as_ref().filter(|_| self.open) {
             View::Chapters(c.view(&self.chapters))
         } else if let Some(a) = self.assign.as_ref().filter(|_| self.open) {
@@ -678,10 +738,13 @@ impl CoopMenu {
             View::Screen(self.cursor, p2_seated)
         } else if at_main && !words.is_empty() {
             View::Word(words)
+        } else if let Some(v) = card {
+            v
         } else if let Some((r, _)) = self.results.filter(|_| self.in_run) {
             View::Results(r)
         } else if self.in_run && self.mode() == Mode::Waves {
-            View::Banner(self.modes.lock().unwrap_or_else(|e| e.into_inner()).wave + 1, self.solo.then_some(self.best_wave))
+            let best = if self.trial_run { Some(self.trial_best) } else { self.solo.then_some(self.best_wave) };
+            View::Banner(self.modes.lock().unwrap_or_else(|e| e.into_inner()).wave + 1, best)
         } else if self.in_run && self.mode() == Mode::Versus {
             let m = self.modes.lock().unwrap_or_else(|e| e.into_inner());
             View::Versus(Score { score: m.score, fighters: m.fighters, round: m.round, result: m.round_result, match_winner: m.match_winner, ready: m.fighters >= 2 && m.round > 0 })
@@ -737,6 +800,16 @@ impl CoopMenu {
     fn start(&mut self, item: Item) {
         match item {
             Item::Back | Item::HostOnline | Item::JoinOnline | Item::Chapters => return self.close(),
+            Item::Trial => {
+                self.modes.lock().unwrap_or_else(|e| e.into_inner()).mode = Mode::Waves;
+                self.debug.lock().unwrap_or_else(|e| e.into_inner()).start =
+                    Some(sor_machine::debug::Place { area: WAVES_AREA, ..Default::default() });
+                let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
+                let mut s = trial::lock(&self.trial);
+                s.best = self.trial_best;
+                s.start(seed);
+                self.trial_run = true;
+            }
             Item::Story => {
                 self.modes.lock().unwrap_or_else(|e| e.into_inner()).mode = Mode::Off;
             }
@@ -785,6 +858,18 @@ impl CoopMenu {
                     }
                 }
                 println!("reforged: endless arena best: {cleared} waves");
+            }
+        }
+        // Gladiator's Trial: its best run, kept as soon as it grows.
+        if self.trial_run && self.in_run {
+            let cleared = trial::lock(&self.trial).wave;
+            if cleared > self.trial_best {
+                self.trial_best = cleared;
+                trial::lock(&self.trial).best = cleared;
+                if let Some(p) = &self.trial_records {
+                    crate::trial_card::write_best(p, cleared);
+                }
+                println!("reforged: gladiator's trial best: {cleared} waves");
             }
         }
         if let Some((_, t)) = self.results.as_mut() {
@@ -896,6 +981,13 @@ impl CoopMenu {
                 r.hash(&mut h);
                 0x2000_0000 | (h.finish() as u32 & 0x1fff_ffff)
             }
+            View::Trial(v) => {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                v.hash(&mut h);
+                0x0800_0000 | (h.finish() as u32 & 0x07ff_ffff)
+            }
+            View::TrialOver(w, b) => 0x0400_0000 | ((*w & 0x1fff) << 13) | (*b).min(0x1fff),
         };
         let key = (w, h, menu.map(|v| v as i32), tag);
         self.shown = self.view != View::None;
@@ -912,6 +1004,11 @@ impl CoopMenu {
             View::Versus(v) => paint_versus(&self.fonts, w, h, *v),
             View::Assign(a) => (paint_assign(&self.fonts, w, h, a), 0, 0),
             View::Results(r) => paint_results(&self.fonts, w, h, *r),
+            View::Trial(v) => (crate::trial_card::paint(&self.fonts, w, h, v), 0, 0),
+            View::TrialOver(n, b) => {
+                let (head, sub) = crate::trial_card::over_text(*n, *b);
+                paint_over(&self.fonts, w, h, &head, &sub)
+            }
         })
     }
 }
@@ -967,7 +1064,8 @@ pub(crate) fn shadowed(c: &mut Canvas, f: &Fonts, face: Face, size: f32, cx: f32
 
 fn paint_screen(f: &Fonts, w: u32, h: u32, items: &[Item], cursor: usize, p2: bool) -> Canvas {
     let (head_y, list_y, step) = layout(items.len());
-    let solo = items.iter().any(|i| matches!(i, Item::Endless | Item::Chapters));
+    let solo = items.iter().any(|i| matches!(i, Item::Endless | Item::Chapters | Item::Trial));
+    let solo_only = items.iter().any(|i| matches!(i, Item::Endless | Item::Chapters));
     let coop = items.contains(&Item::Story);
     let head = if solo { "More Modes" } else { "Co-op" };
     let mut c = Canvas::new(w, h);
@@ -988,6 +1086,7 @@ fn paint_screen(f: &Fonts, w: u32, h: u32, items: &[Item], cursor: usize, p2: bo
         // Solo and co-op entries: a small label left of each group's first.
         let group = match item {
             Item::Endless | Item::Chapters if i == 0 && coop => Some("Solo"),
+            Item::Trial if coop || solo_only => Some("Trial"),
             Item::Story if solo => Some("Co-op"),
             _ => None,
         };
@@ -1055,6 +1154,24 @@ fn paint_banner(f: &Fonts, w: u32, h: u32, wave: u32, best: Option<u32>) -> (Can
     }
     let x = (w as f32 - cw) / 2.0;
     (c, x.max(0.0) as u32, (hf * 0.03) as u32)
+}
+
+/// Gladiator's Trial is over: the waves cleared and the best, high in the
+/// middle (the game's own game over runs below it).
+fn paint_over(f: &Fonts, w: u32, h: u32, head: &str, sub: &str) -> (Canvas, u32, u32) {
+    let hf = h as f32;
+    let cw = (hf * 1.1).min(w as f32).max(1.0);
+    let line = hf * 0.07;
+    let ch = (line * 1.9).max(1.0);
+    let mut c = Canvas::new(cw.ceil() as u32, ch.ceil() as u32);
+    c.rect_with(0.0, 0.0, cw, ch, |x, _| {
+        let t = ((x - cw * 0.5) / (cw * 0.5)).abs().min(1.0);
+        [0.035, 0.025, 0.015, 0.75 * (1.0 - t * t)]
+    });
+    shadowed(&mut c, f, Face::Cinzel, line * 0.62, cw / 2.0, line * 0.85, head, GOLD);
+    shadowed(&mut c, f, Face::Belleza, line * 0.38, cw / 2.0, line * 1.5, sub, NOTE);
+    let x = (w as f32 - cw) / 2.0;
+    (c, x.max(0.0) as u32, (hf * 0.12) as u32)
 }
 
 /// Chapter Select: the reached chapters, a page at a time, each with the
@@ -1295,9 +1412,9 @@ mod tests {
     #[test]
     fn offer_lists_and_word() {
         assert_eq!(Offer::default().items().first(), Some(&Item::Story));
-        let solo = Offer { coop: false, endless: true, chapters: false };
+        let solo = Offer { coop: false, endless: true, chapters: false, trial: false };
         assert_eq!(solo.items(), vec![Item::Endless, Item::Back]);
-        assert!(!Offer { coop: false, endless: false, chapters: false }.any());
+        assert!(!Offer { coop: false, endless: false, chapters: false, trial: false }.any());
     }
 
     #[test]
@@ -1330,11 +1447,12 @@ mod tests {
             e.write_header().unwrap().write_image_data(&c.bytes()).unwrap();
         };
         let coop = Offer::default().items();
-        let all = Offer { coop: true, endless: true, chapters: true }.items();
+        let all = Offer { coop: true, endless: true, chapters: true, trial: true }.items();
         save(&paint_screen(&f, sw, sh, &coop, 1, false), "coop-screen.png");
         save(&paint_screen(&f, sw, sh, &coop, 0, true), "coop-screen-p2.png");
         save(&paint_screen(&f, sw, sh, &all, 0, false), "more-modes.png");
-        save(&paint_screen(&f, sw, sh, &Offer { coop: false, endless: true, chapters: true }.items(), 1, false), "more-modes-solo.png");
+        save(&paint_screen(&f, sw, sh, &Offer { coop: false, endless: true, chapters: true, trial: true }.items(), 1, false), "more-modes-solo.png");
+        save(&paint_over(&f, sw, sh, "Trial over: 7 waves cleared", "A new best!").0, "trial-over.png");
         save(&paint_banner(&f, sw, sh, 7, Some(12)).0, "endless-banner.png");
         let rows: Vec<(String, String, bool)> = (1..=14).map(|i| (format!("{i}. Chapter name {i}"), if i < 4 { "Hard".to_string() } else { "Normal".to_string() }, i != 9)).collect();
         save(&paint_chapters(&f, sw, sh, &ChapterView { rows: rows.clone(), cursor: 2, top: 0 }), "chapter-select.png");

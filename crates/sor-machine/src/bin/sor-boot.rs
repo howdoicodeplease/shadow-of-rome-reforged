@@ -412,6 +412,27 @@ fn main() {
         drop(st);
         h
     });
+    // SOR_TRIAL=SEED: Gladiator's Trial on Survive Together's waves (needs
+    // SOR_COOP_MODE=waves). SOR_TRIAL_AUTO=F: everyone takes their first
+    // card F frames after the picks open. SOR_TRIAL_SLAY=N: one enemy
+    // falls every N frames (the game's scripted kill). SOR_TRIAL_GIVE=
+    // "1:Heavy Hand,2:Bond": abilities at the start (player:name).
+    let trial = std::env::var("SOR_TRIAL").ok().and_then(|v| {
+        let modes = coop_mode.clone()?;
+        let h = sor_machine::trial::install(boot.machine()?, modes);
+        let mut s = h.lock().expect("trial");
+        s.start(v.parse().unwrap_or(1));
+        s.test_auto = std::env::var("SOR_TRIAL_AUTO").ok().and_then(|v| v.parse().ok());
+        s.test_slay = std::env::var("SOR_TRIAL_SLAY").ok().and_then(|v| v.parse().ok());
+        for g in std::env::var("SOR_TRIAL_GIVE").unwrap_or_default().split(',').filter(|g| !g.is_empty()) {
+            let (p, n) = g.split_once(':').unwrap_or(("1", g));
+            let p = p.trim().parse::<usize>().unwrap_or(1).clamp(1, 4) - 1;
+            let a = sor_machine::trial::Ability::parse(n).unwrap_or_else(|| die("SOR_TRIAL_GIVE: unknown ability"));
+            s.test_give.push((p, a));
+        }
+        drop(s);
+        Some(h)
+    });
     let delta_scale = delta.map(|_| {
         let s = sor_machine::delta::Scale::default();
         if let Some(m) = boot.machine() {
@@ -786,6 +807,11 @@ fn main() {
         }
         if let Some(h) = &coop_stats {
             for l in h.lock().expect("stats").log.drain(..) {
+                println!("f{f} {l}");
+            }
+        }
+        if let Some(h) = &trial {
+            for l in h.lock().expect("trial").log.drain(..) {
                 println!("f{f} {l}");
             }
         }
