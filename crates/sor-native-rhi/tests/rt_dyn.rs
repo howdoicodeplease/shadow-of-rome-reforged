@@ -191,5 +191,18 @@ fn a_campfire_lights_the_floor_and_the_wall_shadows_it() {
             assert_eq!(off[k..k + 4], input[k..k + 4], "empty pixel {x},{y} changed");
         }
     }
+    // Full shadows (every pixel traces) against the default fast ones (one
+    // pixel in four, the rest from neighbours on the same surface): the
+    // same firelight and shadow, a few pixels off at most.
+    sor_native::rt::game::dynlights::set_dyn_shadows_full(true);
+    let (full, _) = frame(&mut gpu, 1);
+    sor_native::rt::game::dynlights::set_dyn_shadows_full(false);
+    let diff: Vec<u32> = (0..(w * 48) as usize).map(|p| (0..3).map(|c| (full[p * 4 + c] as i32 - on[p * 4 + c] as i32).unsigned_abs()).max().unwrap()).collect();
+    let big = diff.iter().filter(|&&d| d > 8).count();
+    let mean_d = diff.iter().sum::<u32>() as f32 / diff.len() as f32;
+    eprintln!("dynamic light shadows fast vs full: mean {mean_d:.2}, {big} px over 8");
+    assert!(mean(&full, 53..60, 39..42) > lit_off * 1.05, "full: the fire should light the open floor");
+    assert!(mean(&full, 29..36, 40..43) <= sh_off + 1.0, "full: the wall's shadow should get no firelight");
+    assert!(mean_d < 1.5 && big < (w * 48 / 50) as usize, "fast shadows should match full ones (mean {mean_d}, {big} px)");
     assert_eq!(gpu.validation_errors(), 0, "Vulkan validation errors");
 }

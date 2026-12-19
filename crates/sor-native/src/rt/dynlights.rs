@@ -81,6 +81,24 @@ pub(super) const DYN_COMP_SIZE: u64 = std::mem::size_of::<GpuDynComp>() as u64;
 /// `SOR_FIRE_AREA` = 0/1 overrides.
 static FIRE_AREA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
+/// Dynamic light shadows: full (every pixel traces its own shadow rays) or
+/// fast (one pixel in four traces, the rest take the shadow from
+/// neighbours on the same surface; edges still trace). F1 "Dynamic light
+/// shadows". `SOR_DYN_SHADOWS` = full/fast overrides.
+static DYN_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_dyn_shadows_full(on: bool) {
+    DYN_FULL.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn dyn_shadows_full() -> bool {
+    match std::env::var("SOR_DYN_SHADOWS").as_deref() {
+        Ok("full") | Ok("1") => true,
+        Ok("fast") | Ok("0") => false,
+        _ => DYN_FULL.load(std::sync::atomic::Ordering::Relaxed),
+    }
+}
+
 pub fn set_fire_area(on: bool) {
     FIRE_AREA.store(on, std::sync::atomic::Ordering::Relaxed);
 }
@@ -167,6 +185,10 @@ pub struct DynLights {
     time: f32,
     tuning: Option<DynTuning>,
     pipeline: Option<Pipeline>,
+    /// Fast shadows: the quarter-rate trace and the full-size resolve.
+    half_pipeline: Option<Pipeline>,
+    resolve_pipeline: Option<Pipeline>,
+    half_image: Option<(Image, [u32; 2])>,
     frame_buf: Option<Buffer>,
     dyn_buf: Option<Buffer>,
     comp_buf: Option<Buffer>,
@@ -408,16 +430,46 @@ impl GameRt {
                 i
             }
         };
-        let pipeline = *self.dynl.pipeline.get_or_insert_with(|| {
-            let src = format!(
+        let src = || {
+            format!(
                 "enable wgpu_ray_query;\n{}\n{}\n{}\n{}",
                 include_str!("../backend/pbr.wgsl"),
                 include_str!("../backend/rt_common.wgsl"),
                 include_str!("../backend/rt_trace.wgsl"),
                 include_str!("../backend/rt_dyn.wgsl")
-            );
-            gpu.compute_pipeline("rt dynamic lights", &src, "dyn_lights")
-        });
+            )
+        };
+        let full = dyn_shadows_full();
+        let pipeline = if full {
+            *self.dynl.pipeline.get_or_insert_with(|| gpu.compute_pipeline("rt dynamic lights", &src(), "dyn_lights"))
+        } else {
+            *self.dynl.resolve_pipeline.get_or_insert_with(|| gpu.compute_pipeline("rt dynamic lights resolve", &src(), "dyn_resolve"))
+        };
+        let half = if full {
+            None
+        } else {
+            let hs = [size[0].div_ceil(2), size[1].div_ceil(2)];
+            let hi = match self.dynl.half_image {
+                Some((i, s)) if s == hs => i,
+                old => {
+                    if let Some((i, _)) = old {
+                        gpu.destroy_image(i);
+                    }
+                    let i = gpu.create_image(&ImageDesc {
+                        label: "rt dyn lights half",
+                        width: hs[0],
+                        height: hs[1],
+                        layers: 1,
+                        format: Format::Rgba16Float,
+                        usage: ImageUsage { sampled: true, storage: true, target: false },
+                    });
+                    self.dynl.half_image = Some((i, hs));
+                    i
+                }
+            };
+            let hp = *self.dynl.half_pipeline.get_or_insert_with(|| gpu.compute_pipeline("rt dynamic lights half", &src(), "dyn_half"));
+            Some((hi, hs, hp))
+        };
         let fsize = std::mem::size_of::<GpuVolFrame>() as u64;
         let frame_buf = *self.dynl.frame_buf.get_or_insert_with(|| gpu.create_buffer("rt dyn frame", fsize, BufferUsage::UNIFORM));
         let dsize = std::mem::size_of::<GpuDynFrame>() as u64;
@@ -449,6 +501,13 @@ impl GameRt {
         ];
         binds.extend(self.scene.binds(1));
         gpu.timer("dynamic");
+        if let Some((hi, hs, hp)) = half {
+            let mut hb = binds.clone();
+            hb.retain(|b| !(b.group == 0 && b.binding == 21));
+            hb.push(Bind::new(0, 26, Res::StorageImage(hi)));
+            gpu.dispatch(hp, &hb, [hs[0].div_ceil(8), hs[1].div_ceil(8), 1]);
+            binds.push(Bind::new(0, 25, Res::Texture(hi)));
+        }
         gpu.dispatch(pipeline, &binds, [size[0].div_ceil(8), size[1].div_ceil(8), 1]);
         self.dynl.traced = pts.len() as u32;
         let boost = tu.boost * if strong { 1.75 } else { 1.0 };
@@ -463,7 +522,7 @@ impl GameRt {
         for b in [d.frame_buf.take(), d.dyn_buf.take(), d.comp_buf.take()].into_iter().flatten() {
             gpu.destroy_buffer(b);
         }
-        for i in [d.image.take().map(|x| x.0), d.dummy.take()].into_iter().flatten() {
+        for i in [d.image.take().map(|x| x.0), d.half_image.take().map(|x| x.0), d.dummy.take()].into_iter().flatten() {
             gpu.destroy_image(i);
         }
     }

@@ -398,6 +398,10 @@ pub struct Display {
     /// tracer as glowing balls with soft shadows
     /// (`sor_native::rt::game::dynlights::set_fire_area`).
     pub fire_area: bool,
+    /// Dynamic light shadows (`dynamic_light_shadows = fast|full`): full
+    /// traces every pixel; fast one in four and shares the result
+    /// (`sor_native::rt::game::dynlights::set_dyn_shadows_full`).
+    pub dyn_shadows_full: bool,
     /// DLSS Ray Reconstruction as the path tracer's denoiser
     /// (`ray_reconstruction`), when the GPU and build have it; else our own.
     pub ray_reconstruction: bool,
@@ -819,6 +823,7 @@ impl Display {
             fire_embers: true,
             stable_lighting: true,
             fire_area: true,
+            dyn_shadows_full: false,
             ray_reconstruction: true,
             radiance_cache: true,
             blue_noise: true,
@@ -1221,6 +1226,11 @@ impl Display {
                     "off" => self.fire_flicker = false,
                     v => eprintln!("display.ini: unknown fire_flicker {v}"),
                 },
+                "dynamic_light_shadows" => match v.trim().to_ascii_lowercase().as_str() {
+                    "full" => self.dyn_shadows_full = true,
+                    "fast" => self.dyn_shadows_full = false,
+                    v => eprintln!("display.ini: dynamic_light_shadows {v} is not fast or full"),
+                },
                 "fire_area_lights" => match v.trim().to_ascii_lowercase().as_str() {
                     "on" | "yes" | "true" | "1" => self.fire_area = true,
                     "off" | "no" | "false" | "0" => self.fire_area = false,
@@ -1561,6 +1571,9 @@ impl Display {
              # fires as glowing balls with soft shadows in path tracing (on) or points with hard\n\
              # shadows (off)\n\
              fire_area_lights = {}\n\
+             # dynamic light shadows: fast (one pixel in four traces, neighbours share; about\n\
+             # four times cheaper) or full (every pixel traces its own)\n\
+             dynamic_light_shadows = {}\n\
              # anti-aliasing on the 3D (the HUD and text stay sharp): off, taa, dlss or fsr\n\
              # (dlss: NVIDIA, needs a build with DLSS, an RTX GPU and Vulkan, otherwise fsr)\n\
              anti_aliasing = {}\n\
@@ -1748,6 +1761,7 @@ impl Display {
             if self.fire_embers { "on" } else { "off" },
             if self.stable_lighting { "on" } else { "off" },
             if self.fire_area { "on" } else { "off" },
+            if self.dyn_shadows_full { "full" } else { "fast" },
             self.anti_aliasing.name(),
             self.upscaling.name(),
             self.sharpening,
@@ -2136,6 +2150,7 @@ ambient_occlusion = ray-traced
             fire_embers: true,
             stable_lighting: true,
             fire_area: true,
+            dyn_shadows_full: false,
             ray_reconstruction: true,
             radiance_cache: true,
             blue_noise: true,
@@ -2298,6 +2313,7 @@ impl Display {
         sor_native::rt::pt::set_spec_reuse(self.reflection_reuse);
         sor_native::rt::pt::set_skin_sss(self.skin_sss);
         sor_native::rt::game::dynlights::set_fire_area(self.fire_area);
+        sor_native::rt::game::dynlights::set_dyn_shadows_full(self.dyn_shadows_full);
         sor_mod::texpack::COLOUR_SET.store(self.textures.min(2), Relaxed);
         sor_mod::texpack::LOOKS.store(self.looks(), Relaxed);
     }

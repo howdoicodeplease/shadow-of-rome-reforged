@@ -54,6 +54,66 @@ fn d_falloff(d: f32, start: f32, end: f32) -> f32 {
     return k * k;
 }
 
+// Fast mode (`set_dyn_shadows(false)`, F1 "Dynamic light shadows: Fast"):
+// `dyn_half` traces the shadow rays of the first 4 lights once per 2x2
+// block (at the block's top-left pixel) into `d_half_out` (one visibility
+// per channel); `dyn_resolve` then shades every pixel exactly as
+// `dyn_lights` does, taking each light's visibility from the nearby half
+// texels that lie on the same surface (position and normal), and traces
+// for itself where none does (edges) and for lights past the fourth.
+@group(0) @binding(25) var d_half: texture_2d<f32>;
+@group(0) @binding(26) var d_half_out: texture_storage_2d<rgba16float, write>;
+
+// One light's falloff and n.l at `p` (x or y 0 when it does not reach).
+fn d_shade(L: DynLight, p: vec3<f32>, n: vec3<f32>, level: bool) -> vec2<f32> {
+    let to = L.pos.xyz - p;
+    let dist = length(to);
+    let f = d_falloff(dist, L.pos.w, L.col.w);
+    if f <= 0.0 {
+        return vec2<f32>(0.0);
+    }
+    let l = to / max(dist, 1e-3);
+    // Characters: a little wrap, so the terminator is soft like skin
+    // and cloth; level faces: plain n.l with a floor for strips whose
+    // normals are rough guesses.
+    let ndl = dot(n, l);
+    var shade = 0.0;
+    if level {
+        shade = max(ndl, dyn.misc.y);
+    } else {
+        shade = max((ndl + dyn.misc.x) / (1.0 + dyn.misc.x), 0.0);
+    }
+    return vec2<f32>(f, max(shade, 0.0));
+}
+
+// Share of `rays` shadow rays from `origin` (surface `p`) that reach
+// points on a disc around light `i`'s flame, facing the surface.
+fn d_vis(i: u32, p: vec3<f32>, origin: vec3<f32>, bias: f32, px: vec2<u32>, rays: u32) -> f32 {
+    let L = dyn.lights[i];
+    let to = L.pos.xyz - p;
+    let b = rt_basis(to / max(length(to), 1e-3));
+    var vis = 0.0;
+    let rot = d_hash(px, dyn.counts.z, i) * 6.2831853;
+    for (var r = 0u; r < rays; r++) {
+        let a = rot + f32(r) * 6.2831853 / f32(rays);
+        let rad = L.nominal.w * sqrt((f32(r) + 0.5) / f32(rays));
+        let tp = L.pos.xyz + (b[0] * cos(a) + b[1] * sin(a)) * rad;
+        let tv = tp - origin;
+        let td = length(tv);
+        if td <= bias * 2.0 {
+            vis += 1.0;
+            continue;
+        }
+        // Stop short of the flame itself (logs and the fire's own
+        // geometry sit right at the light).
+        let t_max = max(td - max(L.nominal.w, 8.0), bias);
+        if trace(origin, tv / td, t_max, dyn.counts.w, true).kind == RAY_QUERY_INTERSECTION_NONE {
+            vis += 1.0;
+        }
+    }
+    return vis / f32(rays);
+}
+
 @compute @workgroup_size(8, 8)
 fn dyn_lights(@builtin(global_invocation_id) id: vec3<u32>) {
     let od = textureDimensions(d_out);
@@ -77,51 +137,114 @@ fn dyn_lights(@builtin(global_invocation_id) id: vec3<u32>) {
     var nominal = 0.0;
     for (var i = 0u; i < count; i++) {
         let L = dyn.lights[i];
-        let to = L.pos.xyz - p;
-        let dist = length(to);
-        let f = d_falloff(dist, L.pos.w, L.col.w);
-        if f <= 0.0 {
+        let s = d_shade(L, p, n, level);
+        if s.x <= 0.0 || s.y <= 0.0 {
             continue;
         }
-        let l = to / max(dist, 1e-3);
-        // Characters: a little wrap, so the terminator is soft like skin
-        // and cloth; level faces: plain n.l with a floor for strips whose
-        // normals are rough guesses.
-        let ndl = dot(n, l);
-        var shade = 0.0;
-        if level {
-            shade = max(ndl, dyn.misc.y);
-        } else {
-            shade = max((ndl + dyn.misc.x) / (1.0 + dyn.misc.x), 0.0);
+        nominal += rt_luma(L.nominal.rgb) * s.x * s.y;
+        lit += L.col.rgb * s.x * s.y * d_vis(i, p, origin, bias, id.xy, rays);
+    }
+    textureStore(d_out, pix, vec4<f32>(lit, nominal));
+}
+
+@compute @workgroup_size(8, 8)
+fn dyn_half(@builtin(global_invocation_id) id: vec3<u32>) {
+    let hd = textureDimensions(d_half_out);
+    if id.x >= hd.x || id.y >= hd.y {
+        return;
+    }
+    let fd = textureDimensions(d_depth);
+    let pix = vec2<i32>(min(id.xy * 2u, fd - 1u));
+    let depth = textureLoad(d_depth, pix, 0);
+    if depth == frame.camera.w {
+        textureStore(d_half_out, vec2<i32>(id.xy), vec4<f32>(1.0));
+        return;
+    }
+    let p = rt_world(pix, depth);
+    let n = pbr_oct_decode(textureLoad(d_normal, pix, 0).xy);
+    let level = textureLoad(d_info, pix, 0).x > 0.75;
+    let bias = ray_bias(p);
+    let origin = p + n * bias;
+    let count = min(dyn.counts.x, 4u);
+    let rays = clamp(dyn.counts.y, 1u, 8u);
+    var v = vec4<f32>(1.0);
+    for (var i = 0u; i < count; i++) {
+        let s = d_shade(dyn.lights[i], p, n, level);
+        if s.x > 0.0 && s.y > 0.0 {
+            v[i] = d_vis(i, p, origin, bias, vec2<u32>(pix), rays);
         }
-        if shade <= 0.0 {
-            continue;
-        }
-        nominal += rt_luma(L.nominal.rgb) * f * shade;
-        // Shadow rays toward points on a disc around the flame, facing the
-        // surface.
-        let b = rt_basis(l);
-        var vis = 0.0;
-        let rot = d_hash(id.xy, dyn.counts.z, i) * 6.2831853;
-        for (var r = 0u; r < rays; r++) {
-            let a = rot + f32(r) * 6.2831853 / f32(rays);
-            let rad = L.nominal.w * sqrt((f32(r) + 0.5) / f32(rays));
-            let tp = L.pos.xyz + (b[0] * cos(a) + b[1] * sin(a)) * rad;
-            let tv = tp - origin;
-            let td = length(tv);
-            if td <= bias * 2.0 {
-                vis += 1.0;
+    }
+    textureStore(d_half_out, vec2<i32>(id.xy), v);
+}
+
+@compute @workgroup_size(8, 8)
+fn dyn_resolve(@builtin(global_invocation_id) id: vec3<u32>) {
+    let od = textureDimensions(d_out);
+    if id.x >= od.x || id.y >= od.y {
+        return;
+    }
+    let pix = vec2<i32>(id.xy);
+    let depth = textureLoad(d_depth, pix, 0);
+    if depth == frame.camera.w {
+        textureStore(d_out, pix, vec4<f32>(0.0));
+        return;
+    }
+    let p = rt_world(pix, depth);
+    let n = pbr_oct_decode(textureLoad(d_normal, pix, 0).xy);
+    let level = textureLoad(d_info, pix, 0).x > 0.75;
+    let bias = ray_bias(p);
+    let origin = p + n * bias;
+    let count = min(dyn.counts.x, 16u);
+    let rays = clamp(dyn.counts.y, 1u, 8u);
+
+    // The half texels around this pixel (the blocks whose sample pixels
+    // are nearest), weighted by distance and by lying on the same surface.
+    let hd = vec2<i32>(textureDimensions(d_half));
+    let fd = vec2<i32>(od);
+    let base = (pix - vec2<i32>(1)) / 2;
+    let tol = max(length(p - frame.camera.xyz) * 0.02, 2.0);
+    var vsum = vec4<f32>(0.0);
+    var wsum = 0.0;
+    for (var dy = 0; dy < 2; dy++) {
+        for (var dx = 0; dx < 2; dx++) {
+            let h = clamp(base + vec2<i32>(dx, dy), vec2<i32>(0), hd - 1);
+            let sp = min(h * 2, fd - 1);
+            let sd = textureLoad(d_depth, sp, 0);
+            if sd == frame.camera.w {
                 continue;
             }
-            // Stop short of the flame itself (logs and the fire's own
-            // geometry sit right at the light).
-            let t_max = max(td - max(L.nominal.w, 8.0), bias);
-            if trace(origin, tv / td, t_max, dyn.counts.w, true).kind == RAY_QUERY_INTERSECTION_NONE {
-                vis += 1.0;
+            let q = rt_world(sp, sd);
+            let qn = pbr_oct_decode(textureLoad(d_normal, sp, 0).xy);
+            // Off the surface's plane, or a different facing: skip.
+            let off = abs(dot(q - p, n));
+            if off > tol || dot(qn, n) < 0.8 {
+                continue;
             }
+            let dd = vec2<f32>(sp - pix);
+            let w = 1.0 / (1.0 + dot(dd, dd)) * (1.0 - off / tol);
+            vsum += textureLoad(d_half, h, 0) * w;
+            wsum += w;
         }
-        vis = vis / f32(rays);
-        lit += L.col.rgb * f * shade * vis;
+    }
+    let have = wsum > 1e-4;
+    let hv = vsum / max(wsum, 1e-4);
+
+    var lit = vec3<f32>(0.0);
+    var nominal = 0.0;
+    for (var i = 0u; i < count; i++) {
+        let L = dyn.lights[i];
+        let s = d_shade(L, p, n, level);
+        if s.x <= 0.0 || s.y <= 0.0 {
+            continue;
+        }
+        nominal += rt_luma(L.nominal.rgb) * s.x * s.y;
+        var v = 0.0;
+        if have && i < 4u {
+            v = hv[i];
+        } else {
+            v = d_vis(i, p, origin, bias, id.xy, rays);
+        }
+        lit += L.col.rgb * s.x * s.y * v;
     }
     textureStore(d_out, pix, vec4<f32>(lit, nominal));
 }
