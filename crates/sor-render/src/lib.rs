@@ -3660,7 +3660,12 @@ impl Renderer {
         let t = std::time::Instant::now();
         self.gmark_now("before present");
         let swap = self.pc_present_begin(regs);
-        let out = self.present_inner(regs, mem);
+        // The PC picture standing in for the displayed buffer already covers
+        // the display (`pc_present_begin` checked): growing it to the GS
+        // buffer's 512+ lines here remade it every frame (a new 4K texture,
+        // a copy and the extra lines seeded from GS memory on the CPU).
+        let stand_in = if swap.is_some() && !pc_regrow_shown() { self.pc.layout.map(|l| l.shown) } else { None };
+        let out = self.present_inner(regs, mem, stand_in);
         self.vr_presented(&out);
         self.pc_present_end(swap);
         self.gmark_now("present");
@@ -3670,7 +3675,7 @@ impl Renderer {
         out
     }
 
-    fn present_inner(&mut self, regs: &PrivRegs, mem: &LocalMemory) -> Option<gpu::Texture> {
+    fn present_inner(&mut self, regs: &PrivRegs, mem: &LocalMemory, stand_in: Option<u32>) -> Option<gpu::Texture> {
         self.fb_copy = None;
         let en = [regs.en(0), regs.en(1)];
         if !en[0] && !en[1] {
@@ -3682,7 +3687,7 @@ impl Renderer {
         let mut enc = self.device.create_command_encoder(&Default::default());
         let mut b = Batch::default();
         for (i, c) in circ.iter().enumerate() {
-            if en[i] {
+            if en[i] && !(stand_in == Some(tkey(c.fbp, c.fbw)) && self.targets.contains_key(&tkey(c.fbp, c.fbw))) {
                 self.ensure_target(&mut enc, &mut b, c.fbp, c.fbw, c.psm, c.dby + c.height, mem);
             }
         }
@@ -5321,4 +5326,11 @@ mod movie_tests {
         assert!(m.active(103));
         assert!(!m.active(104));
     }
+}
+
+/// `SOR_PC_REGROW_SHOWN=1`: the old way (the PC picture swapped in for the
+/// displayed buffer is grown to the GS buffer's size at present).
+fn pc_regrow_shown() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOR_PC_REGROW_SHOWN").is_ok_and(|v| v == "1"))
 }
