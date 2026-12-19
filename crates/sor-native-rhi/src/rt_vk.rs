@@ -606,6 +606,21 @@ impl RtVk {
         unsafe { self.ctx.device.get_semaphore_counter_value(self.timeline) }.expect("rt_vk: vkGetSemaphoreCounterValue")
     }
 
+    /// After a failed allocation: waits (at most 2 s) for the batches
+    /// already handed over, then drops what they held (destroyed buffers,
+    /// images and BLAS wait there until the GPU is done with them).
+    fn reclaim(&mut self) {
+        if let Some(serial) = self.retired.back().map(|r| r.serial) {
+            let sems = [self.timeline];
+            let vals = [serial];
+            let wi = vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&vals);
+            // SAFETY: our timeline semaphore; a timeout only means some
+            // garbage stays a little longer.
+            let _ = unsafe { self.ctx.device.wait_semaphores(&wi, 2_000_000_000) };
+        }
+        self.collect();
+    }
+
     /// Recycles what finished batches held.
     fn collect(&mut self) {
         let done = self.completed();
@@ -1071,8 +1086,22 @@ impl RtGpu for RtVk {
         if usage.as_input && self.rt.is_some() {
             u |= vrt::BUILD_INPUT;
         }
-        let buf = VkBuffer::new(&self.ctx, vrt::align_up(size.max(4), 4), u, MemoryLocation::GpuOnly, label)
-            .unwrap_or_else(|e| panic!("rt_vk: buffer {label}: {e}"));
+        let len = vrt::align_up(size.max(4), 4);
+        // Video memory full (path tracing at 4K beside other programs): free
+        // what finished batches still hold and try again, then fall back to
+        // system memory (slower, but the game keeps drawing).
+        let buf = match VkBuffer::new(&self.ctx, len, u, MemoryLocation::GpuOnly, label) {
+            Ok(b) => b,
+            Err(_) => {
+                self.reclaim();
+                VkBuffer::new(&self.ctx, len, u, MemoryLocation::GpuOnly, label)
+                    .or_else(|e| {
+                        eprintln!("rt_vk: video memory full ({e}): buffer {label} ({} MB) goes to system memory", len >> 20);
+                        VkBuffer::new(&self.ctx, len, u, MemoryLocation::CpuToGpu, label)
+                    })
+                    .unwrap_or_else(|e| panic!("rt_vk: buffer {label}: {e}"))
+            }
+        };
         self.buffers.push(Some(BufRes { buf, size }));
         g::Buffer(self.buffers.len() as u32 - 1)
     }
@@ -1107,8 +1136,15 @@ impl RtGpu for RtVk {
         if desc.usage.target {
             u |= if desc.format.is_depth() { vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT } else { vk::ImageUsageFlags::COLOR_ATTACHMENT };
         }
-        let img = LayeredImage::new(&self.ctx, desc.width.max(1), desc.height.max(1), desc.layers.max(1), vk_format(desc.format), u, desc.label)
-            .unwrap_or_else(|e| panic!("rt_vk: image {}: {e}", desc.label));
+        let make = |ctx: &_| LayeredImage::new(ctx, desc.width.max(1), desc.height.max(1), desc.layers.max(1), vk_format(desc.format), u, desc.label);
+        let img = match make(&self.ctx) {
+            Ok(i) => i,
+            Err(_) => {
+                // As for buffers: free what finished batches hold, retry.
+                self.reclaim();
+                make(&self.ctx).unwrap_or_else(|e| panic!("rt_vk: image {}: {e}", desc.label))
+            }
+        };
         self.images.push(Some(ImgRes {
             kind: ImgKind::Owned(img),
             format: desc.format,

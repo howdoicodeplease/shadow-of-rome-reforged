@@ -54,7 +54,15 @@ pub(crate) struct Kept {
 }
 
 /// Per-part matrices of one real frame: joints, Ws, Wc.
-pub(crate) type Parts = HashMap<PartKey, (Vec<Mat4>, Mat4, Mat4)>;
+pub(crate) type Parts = HashMap<PartKey, (std::sync::Arc<[Mat4]>, Mat4, Mat4)>;
+
+/// An in-between frame's joints one tick back from the moment drawn (for
+/// motion vectors): blended here, or the tick before's for the GPU to
+/// blend (`sor_native_rhi::Prep::set_motion_from`).
+enum BackJoints {
+    Cpu(Vec<Mat4>),
+    Gpu(std::sync::Arc<[Mat4]>),
+}
 
 #[derive(Default)]
 pub(crate) struct ReplayState {
@@ -414,15 +422,15 @@ impl Renderer {
             match &item {
                 Item::Models(s) => {
                     for d in &s.draws {
-                        self.replay.cur.insert(d.part, (d.joints.clone(), d.camera.ws, d.camera.wc));
+                        self.replay.cur.insert(d.part, (std::sync::Arc::from(&d.joints[..]), d.camera.ws, d.camera.wc));
                     }
                 }
                 Item::Model(d) => {
-                    self.replay.cur.insert(d.part, (d.joints.clone(), d.camera.ws, d.camera.wc));
+                    self.replay.cur.insert(d.part, (std::sync::Arc::from(&d.joints[..]), d.camera.ws, d.camera.wc));
                 }
                 Item::Stage(s) => {
                     for d in &s.draws {
-                        self.replay.cur.insert(d.part, (Vec::new(), d.camera.ws, d.camera.wc));
+                        self.replay.cur.insert(d.part, (std::sync::Arc::from(&[][..]), d.camera.ws, d.camera.wc));
                     }
                 }
                 Item::Shadows(s) => {
@@ -436,11 +444,14 @@ impl Renderer {
         };
         let prev = &self.replay.prev;
         let mut still = false;
+        // The GPU blends the joints of parts the Vulkan path draws (with
+        // ray tracing off: the tracer takes the blended poses from here).
+        let gpu_lerp = !self.rt_enabled() && self.scene.rhi.as_mut().is_some_and(|r| r.prep().gpu_joint_lerp());
         // Motion vectors of an in-between frame point one tick back from
         // the pose drawn (alpha - 1 between the two real frames), so they
         // have the same length as a real frame's; the anti-aliasing scales
         // them by the time since the picture before (`taa`).
-        let mut motion: Vec<(PartKey, Vec<Mat4>, Mat4)> = Vec::new();
+        let mut motion: Vec<(PartKey, BackJoints, Mat4)> = Vec::new();
         // The camera's move to the moment drawn and one tick before it
         // (Ws, Wc, Ws one tick back), from the first part that moves
         // rigidly; parts that change shape between ticks (growing blood
@@ -448,10 +459,10 @@ impl Renderer {
         let mut first_move: Option<(Mat4, Mat4, Mat4)> = self.replay.cam_move;
         type Moved = (Option<Mat4>, Option<Mat4>, Option<Mat4>);
         let mut memo: Option<((Mat4, Mat4, Mat4, Mat4), Moved)> = None;
-        let mut cam = |part: &PartKey, c: &mut sor_native::items::Camera, joints: Option<&[Mat4]>, motion: &mut Vec<(PartKey, Vec<Mat4>, Mat4)>, first: &mut Option<(Mat4, Mat4, Mat4)>| -> Option<Vec<Mat4>> {
+        let mut cam = |part: &PartKey, c: &mut sor_native::items::Camera, joints: Option<&[Mat4]>, gpu: bool, motion: &mut Vec<(PartKey, BackJoints, Mat4)>, first: &mut Option<(Mat4, Mat4, Mat4)>| -> Option<Vec<Mat4>> {
             let Some((j0, ws0, wc0)) = prev.get(part) else {
                 if let Some((mws, mwc, mback)) = *first {
-                    motion.push((*part, joints.map_or_else(Vec::new, |j| j.to_vec()), interp::mul(&mback, &c.ws)));
+                    motion.push((*part, BackJoints::Cpu(joints.map_or_else(Vec::new, |j| j.to_vec())), interp::mul(&mback, &c.ws)));
                     c.ws = interp::mul(&mws, &c.ws);
                     c.wc = interp::mul(&mwc, &c.wc);
                 }
@@ -468,8 +479,14 @@ impl Renderer {
                     r
                 }
             };
-            let jt = joints.map(|j| interp::lerp_joints(j0, j, alpha));
-            let jb = joints.map_or_else(Vec::new, |j| interp::lerp_joints(j0, j, alpha - 1.0));
+            // GPU blending: the newest joints stay, the tick before's go
+            // with them (same count: a changed set is not blended).
+            let gpu = gpu && joints.is_some_and(|j| j.len() == j0.len() && !j.is_empty());
+            let (jt, jb) = if gpu {
+                (None, BackJoints::Gpu(std::sync::Arc::clone(j0)))
+            } else {
+                (joints.map(|j| interp::lerp_joints(j0, j, alpha)), BackJoints::Cpu(joints.map_or_else(Vec::new, |j| interp::lerp_joints(j0, j, alpha - 1.0))))
+            };
             match moved {
                 (Some(ws), Some(wc), Some(back)) => {
                     if first.is_none() {
@@ -487,29 +504,38 @@ impl Renderer {
                         c.ws = interp::mul(&mws, &c.ws);
                         c.wc = interp::mul(&mwc, &c.wc);
                     }
-                    None => still = true,
+                    None => {
+                        still = true;
+                        // No motion entry to hand the GPU the blend: blend here.
+                        if gpu {
+                            return joints.map(|j| interp::lerp_joints(j0, j, alpha));
+                        }
+                    }
                 },
             }
             jt
         };
         let item = match item {
             Item::Models(mut s) => {
+                // A set the wgpu backend draws too (`draw_models`) is blended here.
+                let gpu = gpu_lerp && s.draws.iter().all(sor_native_rhi::supports_model);
                 for d in &mut s.draws {
-                    if let Some(j) = cam(&d.part, &mut d.camera, Some(&d.joints), &mut motion, &mut first_move) {
+                    if let Some(j) = cam(&d.part, &mut d.camera, Some(&d.joints), gpu, &mut motion, &mut first_move) {
                         d.joints = j;
                     }
                 }
                 Item::Models(s)
             }
             Item::Model(mut d) => {
-                if let Some(j) = cam(&d.part, &mut d.camera, Some(&d.joints), &mut motion, &mut first_move) {
+                let gpu = gpu_lerp && sor_native_rhi::supports_model(&d);
+                if let Some(j) = cam(&d.part, &mut d.camera, Some(&d.joints), gpu, &mut motion, &mut first_move) {
                     d.joints = j;
                 }
                 Item::Model(d)
             }
             Item::Stage(mut s) => {
                 for d in &mut s.draws {
-                    cam(&d.part, &mut d.camera, None, &mut motion, &mut first_move);
+                    cam(&d.part, &mut d.camera, None, false, &mut motion, &mut first_move);
                 }
                 Item::Stage(s)
             }
@@ -549,11 +575,21 @@ impl Renderer {
         let item = crate::access::photo_move(item);
         self.replay.cam_move = first_move;
         for (part, joints, ws) in motion {
-            if let Some(r) = self.scene.rhi.as_mut() {
-                r.prep().set_motion_prev(part, joints.clone(), ws);
-            }
-            if let Some(be) = self.scene.backend.as_mut() {
-                be.set_motion_prev(part, joints, ws);
+            match joints {
+                BackJoints::Cpu(joints) => {
+                    if let Some(r) = self.scene.rhi.as_mut() {
+                        r.prep().set_motion_prev(part, joints.clone(), ws);
+                    }
+                    if let Some(be) = self.scene.backend.as_mut() {
+                        be.set_motion_prev(part, joints, ws);
+                    }
+                }
+                // Only the Vulkan path draws these parts.
+                BackJoints::Gpu(prev) => {
+                    if let Some(r) = self.scene.rhi.as_mut() {
+                        r.prep().set_motion_from(part, prev, ws, alpha);
+                    }
+                }
             }
         }
         if still {

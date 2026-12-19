@@ -447,7 +447,7 @@ impl VkNative {
             shadow: None,
             fs: None,
             gs_data: None,
-            prep: Prep::default(),
+            prep: Prep { joint_lerp: persist, ..Prep::default() },
             cull: None,
             cull_jobs: Vec::new(),
             persist: persist.then(Persist::default),
@@ -1036,7 +1036,11 @@ impl VkNative {
                         let Rec::Model { params, joints, prev_joints, .. } = &recs[k] else { unreachable!("grouped with a model") };
                         let j = mats(joints);
                         let p = mats(prev_joints.as_deref().unwrap_or(&joints[..]));
-                        rps.push(crate::RhiModelParams { p: *params, jcount: [(j.len() / 64) as u32, (p.len() / 64) as u32, (jb.len() / 64) as u32, (pb.len() / 64) as u32] });
+                        let jlerp = match &recs[k] {
+                            Rec::Model { jlerp, .. } => *jlerp,
+                            Rec::Stage { .. } => None,
+                        };
+                        rps.push(crate::RhiModelParams { p: *params, jcount: [(j.len() / 64) as u32, (p.len() / 64) as u32, (jb.len() / 64) as u32, (pb.len() / 64) as u32], jmix: crate::RhiModelParams::jmix(jlerp) });
                         jb.extend_from_slice(j);
                         pb.extend_from_slice(p);
                     }

@@ -987,7 +987,7 @@ impl Dx12Native {
                 };
                 let jb = mats(joints);
                 let pb = mats(prev_joints.as_deref().unwrap_or(&joints[..]));
-                let rp = crate::RhiModelParams { p: *params, jcount: [(jb.len() / 64) as u32, (pb.len() / 64) as u32, 0, 0] };
+                let rp = crate::RhiModelParams { p: *params, jcount: [(jb.len() / 64) as u32, (pb.len() / 64) as u32, 0, 0], jmix: [0.0; 4] };
                 let slot = &mut self.slots[self.cur];
                 let u = slot.arena.alloc(ctx, bytemuck::bytes_of(&rp));
                 let j = slot.arena.alloc(ctx, &jb);

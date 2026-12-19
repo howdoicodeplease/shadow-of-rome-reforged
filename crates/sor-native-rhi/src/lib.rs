@@ -55,7 +55,7 @@ pub fn model_material_wgsl() -> String {
 pub fn model_wgsl_rhi(src: &str) -> String {
     let s = src.replacen(
         "    fx: vec4<f32>,\n};",
-        "    fx: vec4<f32>,\n    // Joint matrices bound (x) and last frame's (y), and where this\n    // instance's start in the joint arrays (z, w): the persistent path.\n    jcount: vec4<u32>,\n};",
+        "    fx: vec4<f32>,\n    // Joint matrices bound (x) and last frame's (y), and where this\n    // instance's start in the joint arrays (z, w): the persistent path.\n    jcount: vec4<u32>,\n    // In-between frames blended on the GPU (z = 1): the joints at x and\n    // last frame's at y of the way from the previous tick's (in the\n    // `prev_joints` array) to the newest (`joints`).\n    jmix: vec4<f32>,\n};",
         1,
     );
     let s = s.replace("arrayLength(&joints)", "P.jcount.x").replace("arrayLength(&prev_joints)", "P.jcount.y");
@@ -67,8 +67,14 @@ pub fn model_wgsl_rhi(src: &str) -> String {
         .replacen("    @location(4) @interpolate(linear) nq: vec3<f32>,\n};", "    @location(4) @interpolate(linear) nq: vec3<f32>,\n    @location(5) @interpolate(flat) inst: u32,\n};", 1)
         .replacen("    o.nq = nw * q;\n    return o;", "    o.nq = nw * q;\n    o.inst = PI;\n    return o;", 1)
         .replacen("fn vs(@builtin(vertex_index) vi: u32) -> VOut {", "fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut {\n    PI = ii;", 1)
-        .replace("return joints[i];", "return joints[PS[PI].jcount.z + i];")
-        .replace("return prev_joints[i];", "return prev_joints[PS[PI].jcount.w + i];");
+        .replace(
+            "return joints[i];",
+            "if (PS[PI].jmix.z > 0.5) {\n        let a = prev_joints[PS[PI].jcount.w + i];\n        return a + (joints[PS[PI].jcount.z + i] - a) * PS[PI].jmix.x;\n    }\n    return joints[PS[PI].jcount.z + i];",
+        )
+        .replace(
+            "return prev_joints[i];",
+            "if (PS[PI].jmix.z > 0.5) {\n        let a = prev_joints[PS[PI].jcount.w + i];\n        return a + (joints[PS[PI].jcount.z + i] - a) * PS[PI].jmix.y;\n    }\n    return prev_joints[PS[PI].jcount.w + i];",
+        );
     // Every fragment entry reads its instance first.
     let mut out = String::with_capacity(s.len() + 256);
     let mut rest = s.as_str();
@@ -112,6 +118,19 @@ fn replace_ident_dot(src: &str, name: &str, with: &str) -> String {
 pub struct RhiModelParams {
     pub p: ModelParams,
     pub jcount: [u32; 4],
+    /// See `jmix` in [`model_wgsl_rhi`]: zero but for GPU-blended joints.
+    pub jmix: [f32; 4],
+}
+
+impl RhiModelParams {
+    /// `jmix` for a record: blend at `t` (and `t - 1` for last frame's)
+    /// when its joints are blended on the GPU.
+    pub fn jmix(jlerp: Option<f32>) -> [f32; 4] {
+        match jlerp {
+            Some(t) => [t, t - 1.0, 1.0, 0.0],
+            None => [0.0; 4],
+        }
+    }
 }
 
 /// Per-pixel material shading for level geometry (`fs_material`):
@@ -382,6 +401,10 @@ pub enum Rec {
         joints: std::sync::Arc<[Mat4]>,
         /// Last frame's joints (the current ones when there is no history).
         prev_joints: Option<std::sync::Arc<[Mat4]>>,
+        /// An in-between frame blended on the GPU: `joints` are the newest
+        /// tick's, `prev_joints` the tick before's, drawn this far between
+        /// them (see [`Prep::set_motion_from`]).
+        jlerp: Option<f32>,
         tex: Tex,
         sampler: usize,
         /// The clipping programs read the continuous strip.
@@ -633,6 +656,12 @@ pub struct Prep {
     before: HashMap<PartKey, (std::sync::Arc<[Mat4]>, Mat4)>,
     replay_kept: Option<HashMap<PartKey, (std::sync::Arc<[Mat4]>, Mat4)>>,
     replay_prev: Option<HashMap<PartKey, (std::sync::Arc<[Mat4]>, Mat4)>>,
+    /// Parts of the in-between frame being drawn whose joints the GPU
+    /// blends, and how far ([`Self::set_motion_from`]).
+    replay_lerp: HashMap<PartKey, f32>,
+    /// The API module's shader can blend joints (the persistent Vulkan
+    /// path; see [`Self::gpu_joint_lerp`]).
+    pub joint_lerp: bool,
     /// The encode being prepared writes motion vectors (its target has a
     /// motion attachment).
     pub motion: bool,
@@ -691,6 +720,7 @@ impl Prep {
     /// from the pose drawn (`set_motion_prev`), as the wgpu backend's.
     pub fn replay_begin(&mut self) {
         self.replay_prev = Some(HashMap::new());
+        self.replay_lerp.clear();
         if self.replay_kept.is_none() {
             self.replay_kept = Some(std::mem::replace(&mut self.history, self.before.clone()));
         }
@@ -700,9 +730,30 @@ impl Prep {
     /// history again.
     pub fn replay_end(&mut self) {
         self.replay_prev = None;
+        self.replay_lerp.clear();
         if let Some(h) = self.replay_kept.take() {
             self.history = h;
             self.current.clear();
+        }
+    }
+
+    /// Whether in-between frames may hand over the two ticks' joints for
+    /// the GPU to blend ([`Self::set_motion_from`]) instead of blended
+    /// ones: the persistent Vulkan path, unless `SOR_GPU_JOINT_LERP=0`.
+    pub fn gpu_joint_lerp(&self) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        // Off by default until checked with TAA and on the PC: SOR_GPU_JOINT_LERP=1.
+        self.joint_lerp && *ON.get_or_init(|| matches!(std::env::var("SOR_GPU_JOINT_LERP").as_deref(), Ok("1") | Ok("on")))
+    }
+
+    /// In-between frame, GPU blending: `part` comes with the newest tick's
+    /// joints; `prev` are the tick before's (same count), drawn `t` of
+    /// the way between them, and `ws` is its matrix one tick before the
+    /// moment drawn (as [`Self::set_motion_prev`] takes it).
+    pub fn set_motion_from(&mut self, part: PartKey, prev: std::sync::Arc<[Mat4]>, ws: Mat4, t: f32) {
+        if let Some(m) = self.replay_prev.as_mut() {
+            m.insert(part, (prev, ws));
+            self.replay_lerp.insert(part, t);
         }
     }
 
@@ -836,6 +887,7 @@ impl Prep {
             *self.stats.skipped.entry("material shading (drawn)").or_default() += 1;
         }
         self.stats.triangles += tri_count as u64;
+        let jlerp = self.replay_lerp.get(&d.part).copied().filter(|_| prev_joints.as_ref().is_some_and(|p| p.len() == d.joints.len()));
         let joints: std::sync::Arc<[Mat4]> = std::sync::Arc::from(&d.joints[..]);
         self.current.insert(d.part, (std::sync::Arc::clone(&joints), d.camera.ws));
         out.push(Rec::Model {
@@ -851,6 +903,7 @@ impl Prep {
             mesh: d.mesh,
             joints,
             prev_joints,
+            jlerp,
             tex,
             sampler: self.sampler(m, true),
             continuous,
