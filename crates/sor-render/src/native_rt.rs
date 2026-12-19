@@ -574,6 +574,9 @@ impl Renderer {
         if ran {
             self.work[0] += 1;
         }
+        if std::env::var_os("SOR_RT_DEBUG").is_some() {
+            eprintln!("rt_run frame {} replay {:?} key {key:#x} zkey {zkey:#x} size {size:?} rows {rows} ran {ran} pc_slot {:?}", self.frame, self.replay.alpha, self.pc.layout.map(|_| self.pc.slot));
+        }
         let rt = self.scene.rt.as_mut().expect("enabled");
         rt.ran_frame = ran.then_some(self.frame);
         if std::env::var_os("SOR_RENDER_STATS").is_some() && self.frame % 60 == 0 {

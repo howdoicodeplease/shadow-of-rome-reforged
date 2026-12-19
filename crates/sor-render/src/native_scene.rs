@@ -443,6 +443,14 @@ impl Renderer {
         if let Some((key, zkey, tw, th, shift)) = self.pc_prep(enc, b, crate::tkey(fbp, fbw)) {
             self.scene_backend();
             let offset = [ctx.offset[0] + shift[0], ctx.offset[1] + shift[1]];
+            // The picture's depth holds what the items write: values scaled
+            // for the game's depth format. Readers of the depth (ray
+            // tracing's composite, sky, photo, ground effects) scale by
+            // `psm`: with the made-up Z32 the ray-traced light matched no
+            // pixel and never showed.
+            if let Some(d) = self.depths.get_mut(&zkey) {
+                d.psm = ctx.zbuf.psm();
+            }
             return Prep { key, zkey, tw, th, zmsk: ctx.zbuf.zmsk(), zpsm: ctx.zbuf.psm(), kx: squeeze / fov, ky: 1.0 / fov, offset };
         }
         let key = self.ensure_target(enc, b, fbp, fbw, fpsm, ctx.scissor.y1() + 1, mem);
