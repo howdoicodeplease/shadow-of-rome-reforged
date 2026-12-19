@@ -4194,6 +4194,11 @@ impl Game {
                     return;
                 }
                 let src = self.picture_src;
+                // SOR_PERF_SHOTS_ONLY=between (or tick/travel): only those
+                // pictures (each read back stalls a frame).
+                if std::env::var("SOR_PERF_SHOTS_ONLY").is_ok_and(|o| o != src) {
+                    return;
+                }
                 let Some(gpu) = self.gpu.as_mut() else { return };
                 let Some((w, h, px)) = gpu.rt.call(move |r| r.read_rgba(&tex)) else { return };
                 let t = self.perf_test.as_mut().expect("checked");
