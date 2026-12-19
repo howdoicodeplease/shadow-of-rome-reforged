@@ -585,10 +585,17 @@ impl Renderer {
         // it (that garbled near-camera floor textures on lavapipe).
         // `SOR_PC_SCREEN_HEIGHT=0`: the GS path's 512-line power of two
         // (the old guard band); `=N`: at least N lines (tests).
+        //
+        // Default since Dec 19: the full 512-line size, as the displayed
+        // buffer the picture stands in for at `present`. A screen-high
+        // picture was grown to that size there on every game frame (a new
+        // texture and a copy), and on NVIDIA in the game that copy came out
+        // black (the HUD over black on every game frame).
+        // `SOR_PC_SCREEN_HEIGHT=1`: screen height (the old way).
         let h = match std::env::var("SOR_PC_SCREEN_HEIGHT").ok().and_then(|v| v.parse::<u32>().ok()) {
-            Some(0) => h.next_power_of_two().max(512),
+            Some(1) => h,
             Some(n) if n > 1 => h.max(n),
-            _ => h,
+            _ => h.next_power_of_two().max(512),
         };
         let key = PC_KEY + slot;
         let frame = self.frame;
