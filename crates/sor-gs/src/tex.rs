@@ -413,6 +413,11 @@ pub trait TextureReplacer: Send {
     /// so it must be cheap when there is none (one map lookup).
     fn replace(&mut self, t: &Texture) -> Option<std::sync::Arc<Replacement>>;
 
+    /// Gets the replacements of `ts` ready ahead of their `replace` calls
+    /// (all at once, in parallel: a level's or model's textures arrive
+    /// together). Only a speed-up: `replace` gives the same either way.
+    fn prefetch(&mut self, _ts: &[&Texture]) {}
+
     /// A detailed model mesh (a `sor_native::hdmesh` file) for the native
     /// group mesh with this content hash, if a mod has one.
     fn hd_mesh(&mut self, _hash: u64) -> Option<Vec<u8>> {

@@ -412,45 +412,68 @@ impl TexturePacks {
     }
 }
 
-/// The material maps beside a colour file (`<stem>_normal.png` and so on).
-fn material_maps(colour: &Path) -> Vec<MaterialMap> {
+/// The material map files beside a colour file (`<stem>_normal.png` and
+/// so on), in [`MAP_KINDS`] order.
+fn material_map_files(colour: &Path) -> Vec<(&'static str, PathBuf)> {
     let (Some(dir), Some(stem)) = (colour.parent(), colour.file_stem()) else {
         return Vec::new();
     };
     let stem = stem.to_string_lossy();
-    let mut out = Vec::new();
-    for kind in MAP_KINDS {
-        let p = dir.join(format!("{stem}_{kind}.png"));
-        if !p.is_file() {
-            continue;
-        }
-        match decode_png_as(&p, false) {
-            Ok((width, height, texels)) => out.push(MaterialMap {
-                kind,
-                width,
-                height,
-                texels,
-            }),
-            Err(e) => eprintln!("mods: texture {}: {e}", p.display()),
-        }
-    }
-    out
+    MAP_KINDS
+        .into_iter()
+        .map(|kind| (kind, dir.join(format!("{stem}_{kind}.png"))))
+        .filter(|(_, p)| p.is_file())
+        .collect()
 }
 
-/// Loads `extra` (maps-only pack files, load order) over `maps`: each
-/// replaces an earlier map of the same kind.
-fn overlay_maps(maps: &mut Vec<MaterialMap>, extra: Option<&Vec<PathBuf>>) {
-    for p in extra.into_iter().flatten() {
-        let Some(kind) = map_kind(p) else { continue };
-        match decode_png_as(p, false) {
-            Ok((width, height, texels)) if width > 0 && height > 0 => {
-                maps.retain(|m| m.kind != kind);
-                maps.push(MaterialMap { kind, width, height, texels });
-            }
-            Ok(_) => {}
-            Err(e) => eprintln!("mods: texture {}: {e}", p.display()),
+/// Decodes `paths` (colour or not, per `gs_alpha`), on threads of their
+/// own when `parallel` and there is more than one; results in order.
+type Decoded = Result<(u32, u32, Vec<u32>), String>;
+fn decode_all(paths: &[(&Path, bool)], parallel: bool) -> Vec<Decoded> {
+    if !parallel || paths.len() < 2 {
+        return paths.iter().map(|(p, a)| decode_png_as(p, *a)).collect();
+    }
+    std::thread::scope(|sc| {
+        let hs: Vec<_> = paths.iter().map(|(p, a)| sc.spawn(move || decode_png_as(p, *a))).collect();
+        hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("decoder panicked".into()))).collect()
+    })
+}
+
+/// A replacement's files, decoded: the colour (if any), the maps beside
+/// it, then `extra` (maps-only pack files, load order), each of which
+/// replaces an earlier map of the same kind. Same result as decoding them
+/// one after another.
+fn load_files(colour: Option<&Path>, extra: Option<&Vec<PathBuf>>, parallel: bool) -> (Option<Decoded>, Vec<MaterialMap>) {
+    let beside = colour.map(material_map_files).unwrap_or_default();
+    let extra: Vec<(&'static str, &PathBuf)> =
+        extra.into_iter().flatten().filter_map(|p| Some((map_kind(p)?, p))).collect();
+    let mut jobs: Vec<(&Path, bool)> = Vec::new();
+    if let Some(c) = colour {
+        jobs.push((c, true));
+    }
+    jobs.extend(beside.iter().map(|(_, p)| (p.as_path(), false)));
+    jobs.extend(extra.iter().map(|(_, p)| (p.as_path(), false)));
+    let mut out = decode_all(&jobs, parallel).into_iter();
+    let colour = colour.map(|_| out.next().unwrap_or_else(|| Err("missing".into())));
+    let mut maps = Vec::new();
+    for (kind, p) in &beside {
+        match out.next() {
+            Some(Ok((width, height, texels))) => maps.push(MaterialMap { kind, width, height, texels }),
+            Some(Err(e)) => eprintln!("mods: texture {}: {e}", p.display()),
+            None => {}
         }
     }
+    for (kind, p) in &extra {
+        match out.next() {
+            Some(Ok((width, height, texels))) if width > 0 && height > 0 => {
+                maps.retain(|m| m.kind != *kind);
+                maps.push(MaterialMap { kind, width, height, texels });
+            }
+            Some(Ok(_)) | None => {}
+            Some(Err(e)) => eprintln!("mods: texture {}: {e}", p.display()),
+        }
+    }
+    (colour, maps)
 }
 
 impl TextureReplacer for TexturePacks {
@@ -490,6 +513,54 @@ impl TextureReplacer for TexturePacks {
                 let _ = d.tx.send((t.id, t.width, t.height, t.texels.clone()));
             }
         }
+        self.sync_choice();
+        if let Some(r) = self.loaded.get(&t.id) {
+            return r.clone();
+        }
+        let r = self.build(t, true);
+        self.loaded.insert(t.id, r.clone());
+        r
+    }
+
+    fn prefetch(&mut self, ts: &[&Texture]) {
+        self.sync_choice();
+        let mut seen = HashSet::new();
+        let want: Vec<&Texture> = ts
+            .iter()
+            .copied()
+            .filter(|t| !self.loaded.contains_key(&t.id) && seen.insert(t.id))
+            .filter(|t| self.colour_for(t.id).is_some() || self.maps.contains_key(&t.id))
+            .collect();
+        if want.len() < 2 {
+            return;
+        }
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(2, 16);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let me = &*self;
+        let built: Vec<(u64, Option<Arc<Replacement>>)> = std::thread::scope(|sc| {
+            let hs: Vec<_> = (0..threads.min(want.len()))
+                .map(|_| {
+                    sc.spawn(|| {
+                        let mut out = Vec::new();
+                        loop {
+                            let i = next.fetch_add(1, Relaxed);
+                            let Some(t) = want.get(i) else { break };
+                            out.push((t.id, me.build(t, false)));
+                        }
+                        out
+                    })
+                })
+                .collect();
+            hs.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+        });
+        self.loaded.extend(built);
+    }
+}
+
+impl TexturePacks {
+    /// Follows a change of texture set or looks: what was loaded for the
+    /// old choice is dropped.
+    fn sync_choice(&mut self) {
         let set = COLOUR_SET.load(Relaxed);
         let looks = LOOKS.load(Relaxed);
         if set != self.set_now || looks != self.looks_now {
@@ -497,15 +568,15 @@ impl TextureReplacer for TexturePacks {
             self.looks_now = looks;
             self.loaded.clear();
         }
-        if let Some(r) = self.loaded.get(&t.id) {
-            return r.clone();
-        }
+    }
+
+    /// The replacement for `t` from the files (no cache). `parallel`:
+    /// decode its files on threads of their own.
+    fn build(&self, t: &Texture, parallel: bool) -> Option<Arc<Replacement>> {
         let extra = self.maps.get(&t.id);
-        let r = match self.colour_for(t.id) {
-            Some((path, set)) => match decode_png(path) {
-                Ok((w, h, texels)) if w > 0 && h > 0 => {
-                    let mut maps = material_maps(path);
-                    overlay_maps(&mut maps, extra);
+        match self.colour_for(t.id) {
+            Some((path, set)) => match load_files(Some(path), extra, parallel) {
+                (Some(Ok((w, h, texels))), maps) if w > 0 && h > 0 => {
                     Some(Arc::new(Replacement {
                         id: t.id ^ if set == 3 { LOOK_SALT } else { SET_SALT[set] }, // "mod_tex!", "enh_tex!", "rem_tex!", "look_tex"
                         width: w,
@@ -514,18 +585,17 @@ impl TextureReplacer for TexturePacks {
                         maps,
                     }))
                 }
-                Ok(_) => None,
-                Err(e) => {
+                (Some(Err(e)), _) => {
                     eprintln!("mods: texture {}: {e}", path.display());
                     None
                 }
+                _ => None,
             },
             // Maps only: the game's own colour, with the pack's maps. Same
             // id as the original (same texels), so renderers share its GPU
             // copy and draw it exactly as before; only the maps are new.
             None => {
-                let mut maps = Vec::new();
-                overlay_maps(&mut maps, Some(extra?));
+                let (_, maps) = load_files(None, Some(extra?), parallel);
                 (!maps.is_empty()).then(|| {
                     Arc::new(Replacement {
                         id: t.id,
@@ -536,9 +606,7 @@ impl TextureReplacer for TexturePacks {
                     })
                 })
             }
-        };
-        self.loaded.insert(t.id, r.clone());
-        r
+        }
     }
 }
 
@@ -552,6 +620,59 @@ mod tests {
         assert_eq!(id_of("00000000000000ff.png"), Some(255));
         assert_eq!(id_of("1a2b3c4d5e6f7a8b_gate.png"), Some(0x1a2b3c4d5e6f7a8b));
         assert_eq!(id_of("1a2b.png"), None);
+    }
+
+    #[test]
+    fn prefetch_gives_what_replace_gives() {
+        let dir = std::env::temp_dir().join(format!("sor-mod-prefetch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (a, b) = (dir.join("a").join("textures"), dir.join("b").join("textures"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        for id in 1u32..=6 {
+            encode_png(&a.join(format!("{id:016x}.png")), 2, 1, &[0x8000_0000 | id, 0x4000_0100 | id]).unwrap();
+            for (k, v) in [("normal", 0x11), ("roughness", 0x12), ("ao", 0x13)] {
+                encode_png(&a.join(format!("{id:016x}_{k}.png")), 1, 1, &[0x8000_0000 | v | id << 8]).unwrap();
+            }
+            // A maps-only pack over it, and one with maps only.
+            encode_png(&b.join(format!("{id:016x}_roughness.png")), 1, 1, &[0x8000_0077]).unwrap();
+            encode_png(&b.join(format!("{:016x}_normal.png", id + 100)), 1, 1, &[0x8000_0066]).unwrap();
+        }
+        let files = || {
+            let mut joined: HashMap<u64, PathBuf> = HashMap::new();
+            for d in [&a, &b] {
+                let mut t = Vec::new();
+                scan(d, &mut t);
+                joined.extend(t);
+            }
+            let mut v: Vec<(u64, PathBuf)> = joined.into_iter().collect();
+            v.sort();
+            v
+        };
+        let texs: Vec<Texture> = (1u64..=6)
+            .chain(101..=106)
+            .chain([999])
+            .map(|id| Texture { id, width: 1, height: 1, texels: vec![0x8012_3456], tex0: Tex0(0) })
+            .collect();
+        let mut one = TexturePacks::new(files(), None);
+        let mut ahead = TexturePacks::new(files(), None);
+        let refs: Vec<&Texture> = texs.iter().collect();
+        ahead.prefetch(&refs);
+        for t in &texs {
+            let (x, y) = (one.replace(t), ahead.replace(t));
+            assert_eq!(x.is_some(), y.is_some(), "{:x}", t.id);
+            if let (Some(x), Some(y)) = (x, y) {
+                assert_eq!((x.id, x.width, x.height, &x.texels), (y.id, y.width, y.height, &y.texels));
+                let m = |r: &Replacement| r.maps.iter().map(|m| (m.kind, m.width, m.height, m.texels.clone())).collect::<Vec<_>>();
+                assert_eq!(m(&x), m(&y));
+            }
+        }
+        let r = one.replace(&texs[0]).unwrap();
+        let kinds: Vec<&str> = r.maps.iter().map(|m| m.kind).collect();
+        assert_eq!(kinds, vec!["normal", "ao", "roughness"], "the maps-only roughness replaces the one beside the colour");
+        assert!(one.replace(&texs[6]).is_some(), "maps only");
+        assert!(one.replace(&texs[12]).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

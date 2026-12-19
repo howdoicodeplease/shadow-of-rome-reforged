@@ -656,6 +656,7 @@ impl Renderer {
         let frame = self.frame;
         let mut out = ModelSet { instance: set.instance, draws: Vec::with_capacity(set.draws.len()) };
         let wgpu_too = !rhi || !set.draws.iter().all(sor_native_rhi::supports_model);
+        self.prefetch_packs(set.draws.iter().map(|d| &d.material), ctx, mem);
         let prep_prof = crate::prof::time(crate::prof::Part::ModelsPrep);
         for d in &set.draws {
             let mut d = d.clone();
@@ -701,6 +702,29 @@ impl Renderer {
         }
     }
 
+    /// Texture packs: has the replacements of these materials' textures
+    /// decoded together, in parallel, before the draws ask for them one by
+    /// one (a new area's level and characters arrive in one frame: one
+    /// after another their PNGs held the game up for seconds).
+    fn prefetch_packs<'m>(&mut self, mats: impl Iterator<Item = &'m Material>, ctx: &NativeCtx, mem: &LocalMemory) {
+        if self.texture_replacer.is_none() {
+            return;
+        }
+        let ts: Vec<GameTex<'_>> = mats
+            .filter_map(|m| match m.texture {
+                Some(TexRef::Gs { tex0, texa }) => self.scene.game_texture(tex0, Some(texa), ctx, mem),
+                _ => None,
+            })
+            .collect();
+        if ts.len() < 2 {
+            return;
+        }
+        let refs: Vec<&sor_gs::tex::Texture> = ts.iter().map(|t| &**t).collect();
+        if let Some(r) = self.texture_replacer.as_mut() {
+            r.prefetch(&refs);
+        }
+    }
+
     /// Draws a level model's parts in place of their packets.
     pub(crate) fn draw_stage(
         &mut self,
@@ -721,6 +745,7 @@ impl Renderer {
         let mut out = StageSet { instance: set.instance, draws: Vec::with_capacity(set.draws.len()) };
         let wgpu_too = !rhi;
         let foliage_on = foliage::enabled();
+        self.prefetch_packs(set.draws.iter().flat_map(|d| d.groups.iter()), ctx, mem);
         for d in &set.draws {
             let mut d = d.clone();
             p.view(&mut d.camera);
