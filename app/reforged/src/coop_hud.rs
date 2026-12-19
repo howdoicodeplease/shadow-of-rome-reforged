@@ -90,14 +90,25 @@ pub fn paint(fonts: &Fonts, w: u32, h: u32, bar: P2Bar) -> Canvas {
         let Some((life, max)) = *b else { continue };
         let top = row * hf;
         row += 1.0;
-        // Frame, then the empty gauge, then the life (yellow, as the game's).
-        let gy = top + hf * 0.25;
-        let gh = hf * 0.5;
-        c.rect(gx, gy - 2.0, gw, gh + 4.0, rgb(0x2a2620, 0.9));
-        c.rect(gx + 2.0, gy, gw - 4.0, gh, rgb(0x5a1010, 0.9));
+        // The game's sword life bar, drawn in code (sor_hudart) and
+        // pointing left (the bar sits top right), the life in its blade,
+        // emptying towards the point like player 1's.
+        let sh = (hf * 0.92).round().max(8.0) as u32;
+        let sw = gw.round().max(sor_hudart::sword_ends(sh) + 8.0) as u32;
+        let (img, fl) = sor_hudart::paint_sword(sw, sh, true);
+        let tex: Vec<[f32; 4]> = img.chunks_exact(4).map(|p| [p[0] as f32 / 255.0, p[1] as f32 / 255.0, p[2] as f32 / 255.0, p[3] as f32 / 255.0]).collect();
+        let sy = top + (hf - sh as f32) / 2.0;
+        c.image_part(&tex, sw, sh, [0.0, 0.0, sw as f32, sh as f32], [gx, sy, sw as f32, sh as f32], [1.0; 4]);
         let f = (life as f32 / max as f32).clamp(0.0, 1.0);
         if f > 0.0 {
-            c.rect(gx + 2.0, gy, (gw - 4.0) * f, gh, rgb(0xf0e010, 1.0));
+            let fw = (fl[2] - fl[0]) * f;
+            let (fx, fy, fh) = (gx + fl[2] - fw, sy + fl[1], fl[3] - fl[1]);
+            // Gold, light on top (as the Modern HUD's own bar).
+            c.rect_with(fx, fy, fw, fh, |_, v| {
+                let (a, b) = ([1.0, 0.957, 0.408], [0.91, 0.627, 0.063]);
+                let t = v.clamp(0.0, 1.0);
+                [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t, 1.0]
+            });
         }
         // (text y is the baseline)
         c.text(fonts, Face::Belleza, label, 0.0, top + hf * 0.5 + label * 0.36, &format!("P{}", k + 2), rgb(0xf0e0b0, 1.0));

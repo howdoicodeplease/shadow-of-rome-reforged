@@ -739,6 +739,7 @@ impl Game {
         self.fe.set_aspect(settings.aspect);
         self.fe.set_fov(settings.fov);
         settings.crisp_text = self.display.crisp_text;
+        settings.hud_art = self.display.hud_native && self.display.hud_pc && self.display.hud_modern;
         let hud_native = self.display.hud_native;
         sor_gs::store::set_enabled(self.display.tex_store);
         sor_native::textab::set_enabled(self.display.tex_store && self.display.tex_table);
@@ -2670,6 +2671,8 @@ impl Game {
                 let on = self.display.hud_native;
                 sor_machine::native::hud::pc::set(on && self.display.hud_pc);
                 sor_machine::native::hud::pc::set_modern(self.display.hud_modern);
+                let art = on && self.display.hud_pc && self.display.hud_modern;
+                gpu.set(move |r| r.set_hud_art(art));
                 let pc = self.display.pc_frame;
                 let hd = self.display.hd_movies && !movies_ps2;
                 let dir = crate::launcher::data_dir().join("movies-hd");

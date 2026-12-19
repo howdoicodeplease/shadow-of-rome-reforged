@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 png = "0.18"
+sor-hudart = { path = "../../crates/sor-hudart" }
 sor-ps2.workspace = true
 sor-sim.workspace = true
 sor-platform.workspace = true

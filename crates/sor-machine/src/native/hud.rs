@@ -68,7 +68,8 @@ pub fn entry(g: &mut dyn Guest, int: &[u64], _seen: &Seen) -> Option<Built> {
                                 let ys = verts.iter().map(|v| ((v.xyz >> 16) & 0xffff) as f32 / 16.0);
                                 let (x0, x1) = xs.fold((f32::MAX, f32::MIN), |a, x| (a.0.min(x), a.1.max(x)));
                                 let (y0, y1) = ys.fold((f32::MAX, f32::MIN), |a, y| (a.0.min(y), a.1.max(y)));
-                                eprintln!("  part {:x} {:>3} prim {prim:x} tex {:x} rgba {rgba:08x} x {x0:.1}..{x1:.1} y {y0:.1}..{y1:.1}", r.elem, r.part, tex0.unwrap_or(0) & 0x3fff);
+                                let uv: Vec<(u32, u32)> = verts.iter().map(|v| ((v.uv & 0x3fff) / 16, (v.uv >> 16 & 0x3fff) / 16)).collect();
+                                eprintln!("  part {:x} {:>3} prim {prim:x} tex {:x} rgba {rgba:08x} x {x0:.1}..{x1:.1} y {y0:.1}..{y1:.1} uv {uv:?}", r.elem, r.part, tex0.unwrap_or(0) & 0x3fff);
                             }
                         }
                     }

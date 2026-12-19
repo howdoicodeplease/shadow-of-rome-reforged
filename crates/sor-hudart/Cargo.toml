@@ -1,0 +1,13 @@
+[package]
+name = "sor-hudart"
+description = "The HUD's life-bar frame (sword, item box, ring, scrolls, button bars) drawn in code at high resolution, in the game's HUD sheet layout"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
+
+[lints]
+workspace = true

@@ -19,6 +19,7 @@ members = [
     "crates/rhi-dx12",
     "crates/sor-gpu",
     "crates/sor-ui",
+    "crates/sor-hudart",
     "crates/sor-native-rhi",
     "crates/sor-vr",
     "crates/sor-upscale",

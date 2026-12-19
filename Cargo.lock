@@ -2247,6 +2247,7 @@ dependencies = [
  "sor-gfx",
  "sor-gpu",
  "sor-gs",
+ "sor-hudart",
  "sor-install",
  "sor-machine",
  "sor-mod",
@@ -2683,6 +2684,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "sor-hudart"
+version = "0.1.0"
+dependencies = [
+ "tiny-skia",
+]
+
+[[package]]
 name = "sor-install"
 version = "0.1.0"
 dependencies = [
@@ -2798,6 +2806,7 @@ dependencies = [
  "rhi-vk",
  "sor-gpu",
  "sor-gs",
+ "sor-hudart",
  "sor-native",
  "sor-native-rhi",
  "sor-platform",

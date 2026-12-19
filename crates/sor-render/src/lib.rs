@@ -29,6 +29,7 @@
 pub mod debug_draws;
 pub mod effects;
 pub mod font;
+pub mod hud_art;
 pub mod prompts;
 pub mod thread;
 pub mod wide;
@@ -299,6 +300,9 @@ pub struct Settings {
     /// font sheet (see [`font`]), so it stays sharp at any resolution. Off
     /// gives the PS2's bitmap text.
     pub crisp_text: bool,
+    /// PC option (Modern HUD style): the life bar's frame drawn from vector
+    /// art (see [`hud_art`]) instead of the game's low-resolution sheet.
+    pub hud_art: bool,
     /// PC option: when upscaling, let the game's glow and blur passes
     /// average every texel they shrink, so bright windows and lights glow
     /// smoothly instead of in blocks. Off gives the PS2's sampling.
@@ -350,6 +354,7 @@ impl Default for Settings {
             haze: true,
             vram_budget_mb: DEFAULT_VRAM_BUDGET_MB,
             crisp_text: true,
+            hud_art: false,
             smooth_glow: true,
             effects: effects::Effects::NONE,
             modern_effects: effects::Effects::NONE,
@@ -725,6 +730,7 @@ pub struct Renderer {
     textures: HashMap<u64, CachedTex>,
     /// High-resolution copies of the font sheet (crisp text).
     font: font::FontSwap,
+    hud_art: hud_art::HudArt,
     /// The button icon texture's redrawn copies (PC prompts).
     prompts: prompts::PromptSwap,
     /// The prompts to draw; `None` keeps the game's icons.
@@ -1204,6 +1210,7 @@ impl Renderer {
             depths: HashMap::new(),
             textures: HashMap::new(),
             font: font::FontSwap::new(),
+            hud_art: hud_art::HudArt::default(),
             prompts: prompts::PromptSwap::new(),
             prompt_set: None,
             vertex_shift: None,
@@ -2644,6 +2651,17 @@ impl Renderer {
                 tex_bind = TexBind::Cached(h.id);
                 u.sc[0] = prompts::SCALE as f32;
                 u.sc[1] = prompts::SCALE as f32;
+                u.opt[2] = 1;
+            } else if let Some(h) = d.texture.as_ref().filter(|_| self.settings.hud_art && st.fst).and_then(|t| {
+                let t = t.get(mem);
+                self.hud_art.hires(t, self.texture_replacer.as_mut())
+            }) {
+                // The life-bar frame drawn from vector art: the sheet's 8x
+                // copy, read through the upscaled-source path.
+                self.upload(h.id, h.width, h.height, &h.texels);
+                tex_bind = TexBind::Cached(h.id);
+                u.sc[0] = hud_art::SCALE as f32;
+                u.sc[1] = hud_art::SCALE as f32;
                 u.opt[2] = 1;
             } else if let Some(h) = d
                 .texture
@@ -4503,6 +4521,12 @@ impl Renderer {
     pub fn set_parallax(&mut self, level: u8) {
         let env = std::env::var("SOR_PARALLAX").ok().and_then(|v| PARALLAX_LEVELS.iter().position(|&n| n.eq_ignore_ascii_case(v.trim())));
         self.settings.parallax = env.map_or(level, |i| i as u8).min(3);
+    }
+
+    /// The life-bar frame from vector art (Modern HUD style) or the game's
+    /// sheet.
+    pub fn set_hud_art(&mut self, on: bool) {
+        self.settings.hud_art = on;
     }
 
     pub fn set_crisp_text(&mut self, on: bool) {
