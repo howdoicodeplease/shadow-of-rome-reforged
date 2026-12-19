@@ -385,6 +385,8 @@ struct Game {
     pub look_delta: LookDelta,
     /// Debug tools (off unless `debug.ini` or `SOR_DEBUG` turns them on).
     debug: crate::debug::DebugTools,
+    /// F1 > Cheats in the game (`crate::cheats`).
+    cheats: crate::cheats::Runtime,
     /// The frame-rate cap (`display.ini` `fps_cap`).
     pacer: crate::pacer::Pacer,
     /// When to ask for in-between frames (`display.ini` `inbetween_frames`).
@@ -544,6 +546,7 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
     let mut g = Game {
         bugs,
         debug,
+        cheats: Default::default(),
         _args: args,
         boot,
         fe: sor_gfx::Pipeline::new(table, display.widescreen),
@@ -1544,6 +1547,7 @@ impl Game {
         let menu = self.menus.active(tick);
         self.send_prompts(menu);
         let mut open_tab = None;
+        let mut cheat_note: Option<String> = None;
         let mut open_game_page = false;
         let mut want_thumb = false;
         let mut release_capture = false;
@@ -1711,6 +1715,35 @@ impl Game {
                     pad.sticks = [0x80; 4];
                 }
                 self.gamepads.assign = if cm.session && self.online.is_none() { cm.chosen } else { None };
+                // Cheats: the title's Cheats line and Disco armour.
+                let cheats_off = self.online.is_some();
+                let open_cheats = {
+                    let mut t = cm.title.lock().unwrap_or_else(|e| e.into_inner());
+                    t.cheats = self.display.cheats.title_line && !cheats_off;
+                    std::mem::take(&mut t.cheats_chosen)
+                };
+                if open_cheats {
+                    open_tab = Some(usize::MAX);
+                }
+                if let Some(col) = self.cheats.disco(&self.display.cheats, cheats_off) {
+                    sor_machine::coop_look::lock(&cm.look).colour[0] = Some(col);
+                }
+            }
+            // Cheats: the game side follows F1 > Cheats; button codes.
+            {
+                let cheats_off = self.online.is_some();
+                let over = self.diff.handle.lock().unwrap_or_else(|e| e.into_inner()).enemy_override.clone();
+                if let Some(n) = self.cheats.before_frame(m, &mut self.display.cheats, cheats_off, &over) {
+                    cheat_note = Some(n);
+                }
+                if self.display.cheats.codes && !cheats_off {
+                    if let Some(id) = self.cheats.codes.feed(pad.buttons, tick) {
+                        let n = self.display.cheats.code_entered(id);
+                        self.display.cheats.save();
+                        println!("reforged: {n}");
+                        cheat_note = Some(n);
+                    }
+                }
             }
             // Load Game's save list: while it is up the title waits and
             // gets no buttons.
@@ -2014,6 +2047,14 @@ impl Game {
         }
         if open_game_page {
             self.open_settings(false, 3);
+            return;
+        }
+        if let Some(n) = cheat_note {
+            self.say(n);
+        }
+        if open_tab == Some(usize::MAX) {
+            println!("reforged: Cheats chosen on the title: F1 > Cheats");
+            self.open_settings(false, crate::settings_menu::CHEATS_TAB);
             return;
         }
         if let Some(t) = open_tab {
@@ -3029,6 +3070,9 @@ impl Game {
             self.blood.set(self.display.blood_pools);
             self.fades.set(self.display.instant_fades);
             let ran = self.debug.ticks(step.ticks);
+            // F1 > Cheats > Game speed (while playing; menus keep theirs).
+            let playing = !self.menus.active(self.ticks);
+            let ran = self.cheats.ticks(ran, &self.display.cheats, playing, self.online.is_some());
             let _busy = crate::bootlog::open().then(|| crate::bootlog::Busy::new("game ticks (with fast or seamless area loads)"));
             for _ in 0..ran {
                 self.tick();

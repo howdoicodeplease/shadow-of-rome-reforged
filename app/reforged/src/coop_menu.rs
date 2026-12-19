@@ -261,8 +261,8 @@ impl Item {
 #[derive(Debug, Clone, PartialEq)]
 enum View {
     None,
-    /// The "Co-op" word over the game's list.
-    Word(Line),
+    /// The "Co-op" / "Cheats" words over the game's list.
+    Word(Vec<(Line, &'static str)>),
     /// The co-op screen: (cursor, player 2 seated).
     Screen(usize, bool),
     /// Survive Together's banner: the wave being fought (and Endless
@@ -553,10 +553,11 @@ impl CoopMenu {
     /// `devices`: every controller and the keyboard with their buttons this
     /// frame (for the assign screen).
     pub fn before_frame(&mut self, pad: &PadInput, pointer: Option<(f32, f32)>, moved: bool, clicked: bool, p2_seated: bool, devices: &[DevIn]) -> bool {
-        let (chosen, line, at_main) = {
+        let (chosen, line, cheats_line, at_main) = {
             let mut t = self.title.lock().unwrap_or_else(|e| e.into_inner());
-            (std::mem::take(&mut t.chosen), t.line, std::mem::take(&mut t.at_main))
+            (std::mem::take(&mut t.chosen), t.line, t.cheats_line, std::mem::take(&mut t.at_main))
         };
+        let words: Vec<(Line, &'static str)> = [(line, title_word()), (cheats_line, "Cheats")].into_iter().filter_map(|(l, w)| l.map(|l| (l, w))).collect();
         self.at_title = at_main;
         // A run is over once the title's menu is back.
         if at_main && self.in_run {
@@ -675,8 +676,8 @@ impl CoopMenu {
             View::Assign(a.view())
         } else if self.open {
             View::Screen(self.cursor, p2_seated)
-        } else if let Some(l) = line.filter(|_| at_main) {
-            View::Word(l)
+        } else if at_main && !words.is_empty() {
+            View::Word(words)
         } else if let Some((r, _)) = self.results.filter(|_| self.in_run) {
             View::Results(r)
         } else if self.in_run && self.mode() == Mode::Waves {
@@ -863,7 +864,12 @@ impl CoopMenu {
     pub fn paint(&mut self, w: u32, h: u32, menu: [f32; 4]) -> Option<(Canvas, u32, u32)> {
         let tag = match &self.view {
             View::None => 0,
-            View::Word(l) => 1 + l.index as u32 * 2 + l.lit as u32,
+            View::Word(ls) => {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                ls.hash(&mut h);
+                0x1000_0000 | (h.finish() as u32 & 0x0fff_ffff)
+            }
             View::Screen(c, s) => 100 + *c as u32 * 2 + *s as u32,
             View::Banner(n, b) => 1000 + n + (b.map_or(0, |b| b + 1) << 12),
             View::Chapters(v) => {
@@ -899,7 +905,7 @@ impl CoopMenu {
         self.painted = Some(key);
         Some(match &self.view {
             View::None => (Canvas::new(1, 1), 0, 0),
-            View::Word(l) => paint_word(&self.fonts, menu, *l),
+            View::Word(ls) => paint_word(&self.fonts, menu, ls),
             View::Screen(c, s) => (paint_screen(&self.fonts, w, h, &self.offer.items(), *c, *s), 0, 0),
             View::Banner(n, b) => paint_banner(&self.fonts, w, h, *n, *b),
             View::Chapters(v) => (paint_chapters(&self.fonts, w, h, v), 0, 0),
@@ -1011,19 +1017,26 @@ fn paint_screen(f: &Fonts, w: u32, h: u32, items: &[Item], cursor: usize, p2: bo
     c
 }
 
-/// The "Co-op" word where the game would draw line `l` of its list (the
-/// game's lines sit at 159 + 10.25 i of 255 rows of its menu picture).
-fn paint_word(f: &Fonts, menu: [f32; 4], l: Line) -> (Canvas, u32, u32) {
+/// The added words ("Co-op", "Cheats") where the game would draw lines
+/// of its list (the game's lines sit at 159 + 9.35 i of 255 rows of its
+/// menu picture).
+fn paint_word(f: &Fonts, menu: [f32; 4], ls: &[(Line, &'static str)]) -> (Canvas, u32, u32) {
     let [mx, my, mw, mh] = menu;
     let size = mh * 0.046;
     let cw = (mw * 0.5).max(1.0);
     let ch = (size * 1.6).max(1.0);
-    let centre = my + mh * (159.0 + 9.35 * l.index as f32) / 255.0;
+    let centre = |l: &Line| my + mh * (159.0 + 9.35 * l.index as f32) / 255.0;
+    let first = ls.iter().map(|(l, _)| centre(l)).fold(f32::MAX, f32::min);
+    let last = ls.iter().map(|(l, _)| centre(l)).fold(f32::MIN, f32::max);
     let x = mx + (mw - cw) / 2.0;
-    let y = centre - ch / 2.0;
-    let mut c = Canvas::new(cw.ceil() as u32, ch.ceil() as u32);
-    let col = if l.lit { rgb(0xf2ecdc, 1.0) } else { rgb(0xf2ecdc, 0.5) };
-    shadowed(&mut c, f, Face::Cinzel, size, cw / 2.0, ch / 2.0 + size * 0.35, title_word(), col);
+    let y = first - ch / 2.0;
+    let total = (last - first + ch).max(1.0);
+    let mut c = Canvas::new(cw.ceil() as u32, total.ceil() as u32);
+    for (l, w) in ls {
+        let col = if l.lit { rgb(0xf2ecdc, 1.0) } else { rgb(0xf2ecdc, 0.5) };
+        let cy = centre(l) - first + ch / 2.0;
+        shadowed(&mut c, f, Face::Cinzel, size, cw / 2.0, cy + size * 0.35, w, col);
+    }
     (c, x.max(0.0) as u32, y.max(0.0) as u32)
 }
 
@@ -1327,7 +1340,7 @@ mod tests {
         save(&paint_chapters(&f, sw, sh, &ChapterView { rows: rows.clone(), cursor: 2, top: 0 }), "chapter-select.png");
         save(&paint_chapters(&f, sw, sh, &ChapterView { rows, cursor: 12, top: 5 }), "chapter-select-scrolled.png");
         save(&paint_chapters(&f, sw, sh, &ChapterView { rows: Vec::new(), cursor: 0, top: 0 }), "chapter-select-empty.png");
-        save(&paint_word(&f, [(sw as f32 - sh as f32 * 4.0 / 3.0) / 2.0, 0.0, sh as f32 * 4.0 / 3.0, sh as f32], Line { index: 4, count: 5, lit: true }).0, "coop-word.png");
+        save(&paint_word(&f, [(sw as f32 - sh as f32 * 4.0 / 3.0) / 2.0, 0.0, sh as f32 * 4.0 / 3.0, sh as f32], &[(Line { index: 4, count: 6, lit: true }, "Co-op"), (Line { index: 5, count: 6, lit: false }, "Cheats")]).0, "coop-word.png");
         save(&paint_banner(&f, sw, sh, 3, None).0, "coop-banner.png");
         let v = Score { score: [2, 1, 0, 0], fighters: 2, round: 4, result: Some(Some(0)), match_winner: None, ready: true };
         save(&paint_versus(&f, sw, sh, v).0, "versus-round.png");

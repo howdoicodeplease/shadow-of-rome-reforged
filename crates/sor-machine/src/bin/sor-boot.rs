@@ -117,6 +117,10 @@ fn main() {
     let mut dbg_start: Option<sor_machine::debug::Place> = None;
     let mut dbg_warps: Vec<(u64, sor_machine::debug::Place)> = Vec::new();
     let mut dbg_god = false;
+    // F1 > Cheats: game bits (hex), PC cheats by name, log every N frames.
+    let mut cheat_bits: Option<u32> = None;
+    let mut cheat_names: Vec<String> = Vec::new();
+    let mut cheat_log: u64 = 0;
     let mut dbg_one_hit = false;
     let mut dbg_info: Option<u64> = None;
     let mut it = std::env::args().skip(1);
@@ -281,6 +285,9 @@ fn main() {
             "--bring-back" => bring_back = it.next(),
             "--catalog" => catalog = true,
             "--debug-god" => dbg_god = true,
+            "--cheats" => cheat_bits = Some(u32::from_str_radix(it.next().unwrap_or_default().trim_start_matches("0x"), 16).unwrap_or_else(|_| die("--cheats HEXBITS"))),
+            "--cheat" => cheat_names.push(it.next().unwrap_or_else(|| die("--cheat vampire|crowd"))),
+            "--cheat-log" => cheat_log = it.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| die("--cheat-log N")),
             "--debug-one-hit" => dbg_one_hit = true,
             "--debug-start" => dbg_start = Some(parse_place(&it.next().unwrap_or_default())),
             "--debug-warp" => {
@@ -371,8 +378,11 @@ fn main() {
         h
     });
     let mut vrt = VrTest::default();
-    let coop_title = (std::env::var_os("SOR_COOP_TITLE_PROBE").is_some() || std::env::var_os("SOR_COOP_TITLE").is_some()).then(|| boot.machine().map(sor_machine::coop_title::install)).flatten();
+    // SOR_CHEATS_TITLE=1: the title's Cheats line too (with or without Co-op).
+    let cheats_title = std::env::var_os("SOR_CHEATS_TITLE").is_some();
+    let coop_title = (std::env::var_os("SOR_COOP_TITLE_PROBE").is_some() || std::env::var_os("SOR_COOP_TITLE").is_some() || cheats_title).then(|| boot.machine().map(sor_machine::coop_title::install)).flatten();
     if let Some(h) = &coop_title {
+        h.lock().expect("title").cheats = cheats_title;
         h.lock().expect("title").enabled = std::env::var_os("SOR_COOP_TITLE").is_some();
     }
     // SOR_COOP_MODE=waves: Survive Together.
@@ -416,6 +426,23 @@ fn main() {
         c.start = dbg_start;
         c.god = dbg_god;
         c.one_hit = dbg_one_hit;
+        drop(c);
+        h
+    });
+    // The cheats hook (installed with --cheats/--cheat/--cheat-log; all
+    // off unless asked).
+    let cheats = (cheat_bits.is_some() || !cheat_names.is_empty() || cheat_log > 0).then(|| {
+        let m = boot.machine().expect("machine");
+        let h = sor_machine::cheats::install(m);
+        let mut c = sor_machine::cheats::lock(&h);
+        c.game = cheat_bits.unwrap_or(0) & sor_machine::cheats::GAME_BITS;
+        for n in &cheat_names {
+            match n.as_str() {
+                "vampire" => c.vampire = true,
+                "crowd" => c.crowd = true,
+                _ => die("--cheat vampire|crowd"),
+            }
+        }
         drop(c);
         h
     });
@@ -807,6 +834,15 @@ fn main() {
             if std::mem::take(&mut t.chosen) {
                 println!("f{f} COOP-TITLE chosen");
             }
+            if std::mem::take(&mut t.cheats_chosen) {
+                println!("f{f} CHEATS-TITLE chosen");
+            }
+            if t.line.is_some() || t.cheats_line.is_some() {
+                let k = (t.line, t.cheats_line);
+                if f % 50 == 0 {
+                    println!("f{f} TITLE-LINES coop {:?} cheats {:?}", k.0, k.1);
+                }
+            }
             // SOR_COOP_PICK=F (test): at frame F the host picks a mode
             // (New Game, as the co-op screen does).
             if std::env::var("SOR_COOP_PICK").ok().and_then(|v| v.parse::<u64>().ok()) == Some(f) {
@@ -857,6 +893,18 @@ fn main() {
                     { let st = h.lock().expect("coop"); println!("COOP-STATS swaps {} enemy calls {}", st.swaps, st.enemy_calls); }
                     println!("COOP f{f}: num {} {}", rd(m, sor_machine::coop::PLAYER_NUM, 1) as i8, parts.join(" "));
                 }
+            }
+        }
+        if cheat_log > 0 && f % cheat_log == 0 {
+            if let (Some(h), Some(m)) = (&cheats, boot.machine()) {
+                let rd = |m: &mut sor_machine::Machine, a: u32, n: u32| (0..n).fold(0u32, |v, i| v | (m.ram.rd(a + i) as u32) << (8 * i));
+                let flag = rd(m, sor_machine::cheats::FLAG_WORD, 4);
+                let p1 = rd(m, sor_machine::coop::PLAYER_SLOTS, 4);
+                let (hp, max) = if p1 != 0 { (rd(m, p1 + 0x382, 2) as i16, rd(m, p1 + 0x380, 2) as i16) } else { (0, 0) };
+                let meter = rd(m, 0x4fe920 + 0xc98, 4) as i32;
+                let aud = rd(m, 0x4fe920 + 0xc54, 1);
+                let (healed, filled) = { let c = sor_machine::cheats::lock(h); (c.healed, c.filled) };
+                println!("CHEATS f{f}: flags {:03x} p1 hp {hp}/{max} crowd {meter} state {aud} healed {healed} filled {filled} alive {}", flag & 0xfff, sor_machine::enemies::alive_in(m));
             }
         }
         if enemy_log.is_some_and(|n| n > 0 && f % n == 0) {

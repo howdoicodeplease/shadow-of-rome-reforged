@@ -90,10 +90,10 @@ const INK: Rgba = rgb(0x2a1a0d, 1.0);
 /// A row's bar.
 const BAR: Rgba = rgb(0x7a6652, 0.55);
 
-const TABS: [&str; 6] = ["Display", "Keyboard", "Controller", "Game", "Audio", "Extras"];
+const TABS: [&str; 7] = ["Display", "Keyboard", "Controller", "Game", "Audio", "Extras", "Cheats"];
 /// The order the tabs are shown in (indices into `TABS`): the game's own
 /// options first, then picture, sound and controls.
-const ORDER: [usize; 6] = [3, 0, 4, 1, 2, 5];
+const ORDER: [usize; 7] = [3, 0, 4, 1, 2, 5, 6];
 
 /// Where tab `t` (index into `TABS`) is shown.
 fn tab_pos(t: usize) -> usize {
@@ -103,6 +103,8 @@ fn tab_pos(t: usize) -> usize {
 const EXTRAS_TAB: usize = 5;
 /// The Audio tab (`crate::audio`).
 const AUDIO_TAB: usize = 4;
+/// The Cheats tab (`crate::cheats`).
+pub const CHEATS_TAB: usize = 6;
 
 /// The game's own Options page, first in the row of tabs when the PC
 /// pages are opened from it.
@@ -353,6 +355,8 @@ enum Item {
     Enemies,
     /// A row of the extras (`crate::modern`, `extras.ini`).
     ExRow(crate::modern::Id),
+    /// A row of the Cheats tab (`crate::cheats`).
+    CheatRow(crate::cheats::Id),
     /// A lifetime stat (below `crate::achievements::stat_rows().len()`)
     /// or an achievement (after them); read only.
     StatRow(usize),
@@ -704,6 +708,7 @@ fn base_items(tab: usize) -> Vec<Item> {
             }
             v
         }
+        CHEATS_TAB => crate::cheats::ROWS.iter().map(|r| if r.kind == crate::cheats::Kind::Header { Header(r.label) } else { CheatRow(r.id) }).collect(),
         AUDIO_TAB => {
             let mut v = vec![Header("Output"), AudioDevice, Header("Volume")];
             v.extend((0..crate::audio::BUSES.len()).map(Volume));
@@ -1758,6 +1763,11 @@ impl SettingsMenu {
                     return fx;
                 }
                 d.modern.step(id, dir);
+            }
+            Item::CheatRow(id) => {
+                if let Some(n) = d.cheats.step(id, dir) {
+                    self.say(n);
+                }
             }
             Item::PadRow(id) => {
                 let p = &mut *ctx.pad;
@@ -3493,6 +3503,7 @@ fn save(item: Item, ctx: &mut Ctx) {
         Item::AudioDevice | Item::Volume(_) | Item::PadSpeaker | Item::SpeakerVolume | Item::Audio3d | Item::SmoothSound => crate::audio::options().save(),
         Item::PadRow(_) => ctx.pad.save(),
         Item::ExRow(_) => ctx.display.modern.save(),
+        Item::CheatRow(_) => ctx.display.cheats.save(),
         Item::StatRow(_) => {}
         Item::SaveFolder | Item::Browse | Item::Backups | Item::MoreSaves | Item::CardMessages => ctx.display.save_saves(),
         Item::ExtraLevels | Item::CustomBase | Item::CustomAi | Item::Enemies => ctx.display.difficulty.save(),
@@ -3666,6 +3677,7 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::Strength(_) => "Strength".into(),
         Item::PadRow(id) => pad::row(id).label.into(),
         Item::ExRow(id) => crate::modern::row(id).label.into(),
+        Item::CheatRow(id) => crate::cheats::row_of(id).label.into(),
         Item::StatRow(i) => stat_row(i).0,
         Item::SaveFolder => "Save location".into(),
         Item::Browse => "Choose a folder".into(),
@@ -3931,6 +3943,7 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         },
         Item::PadRow(id) => ctx.pad.text(id, c),
         Item::ExRow(id) => ctx.display.modern.text(id),
+        Item::CheatRow(id) => ctx.display.cheats.text(id),
         Item::StatRow(i) => stat_row(i).1,
         Item::Effect(i) => match d.effect(Effect::ALL[i]) {
             EffectMode::Off => "Off",
@@ -4125,6 +4138,7 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::FxPreset => "Sets every effect at once. Clean: all off. Original: as the game drew them. Modern: sharp new versions where there are some.".into(),
         Item::PadRow(id) => pad::row(id).help.into(),
         Item::ExRow(id) => crate::modern::row(id).help.into(),
+        Item::CheatRow(id) => crate::cheats::Cheats::help(id),
         Item::StatRow(i) => stat_row(i).2,
         Item::Strength(i) => format!("How strong {} is: 100% is the game's own, 0% none, 200% double.", effect_text(Effect::ALL[i]).0.to_lowercase()),
         Item::SaveFolder => format!("Saves go to {}. From the next start.", ctx.display.saves.resolve().display()),
@@ -4521,6 +4535,8 @@ mod tests {
             (1, None, Item::Key(12), "keyboard-octavianus", Model::None, 1),
             (0, None, Item::RadianceCache, "display-path-tracing", Model::None, 0),
             (0, None, Item::GameFx(0), "display-game-fx", Model::None, 0),
+            (CHEATS_TAB, None, Item::CheatRow(crate::cheats::Id::DemiGod), "cheats", Model::None, 0),
+            (CHEATS_TAB, None, Item::CheatRow(crate::cheats::Id::Speed), "cheats-fun", Model::None, 0),
         ] {
             po.model = model;
             c.set_character(ch);

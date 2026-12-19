@@ -1,9 +1,13 @@
-//! Co-op on the title menu: one more line, "Co-op", under the game's own
-//! (New Game, Load Game, ...). The game's menu runs as ever; this adds an
-//! entry to its list, keeps the game from drawing that entry (the host
-//! draws the word in its place) and, when it is confirmed, swallows the
-//! confirm and tells the host, which opens the PC co-op menu. Off (the
-//! default) = the game's title untouched.
+//! Extra lines on the title menu: "Co-op" and "Cheats", under the game's
+//! own (New Game, Load Game, ...). The game's menu runs as ever; this adds
+//! entries to its list, keeps the game from drawing them (the host draws
+//! the words in their place) and, when one is confirmed, swallows the
+//! confirm and tells the host, which opens the PC co-op menu or the
+//! Cheats page. Both off = the game's title untouched.
+//!
+//! Every added entry is a second New Game id (0) at the end of the list;
+//! which word each one is follows the fixed order [`Extra::ALL`] over the
+//! lines turned on ([`EXTRA_WORDS`] tells the title screen).
 
 use std::sync::{Arc, Mutex};
 
@@ -33,8 +37,36 @@ const MENU_MAX: u8 = 8;
 /// Main menu: mRno2 2, waiting for a choice in mRno3 1.
 const MAIN: u8 = 2;
 
-/// Where the added line is, for the host to draw it.
+/// The lines this can add, in their order on the menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Extra {
+    Coop,
+    Cheats,
+}
+
+impl Extra {
+    pub const ALL: [Extra; 2] = [Extra::Coop, Extra::Cheats];
+
+    pub fn word(self) -> &'static str {
+        match self {
+            Extra::Coop => "Co-op",
+            Extra::Cheats => "Cheats",
+        }
+    }
+}
+
+/// The added lines on the menu now (bit per [`Extra::ALL`] entry), for the
+/// title screen's words.
+pub static EXTRA_WORDS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
+
+/// The words of the added lines, in menu order, for a mask from
+/// [`EXTRA_WORDS`].
+pub fn words(mask: u8) -> Vec<&'static str> {
+    Extra::ALL.iter().enumerate().filter(|(i, _)| mask & 1 << i != 0).map(|(_, e)| e.word()).collect()
+}
+
+/// Where the added line is, for the host to draw it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Line {
     /// Line number in the game's list (0 = first).
     pub index: u8,
@@ -52,6 +84,12 @@ pub struct TitleState {
     pub chosen: bool,
     /// The line as drawn this frame (None: no list on screen).
     pub line: Option<Line>,
+    /// Offer the "Cheats" line.
+    pub cheats: bool,
+    /// The "Cheats" line was confirmed (the host takes it).
+    pub cheats_chosen: bool,
+    /// The "Cheats" line as drawn this frame.
+    pub cheats_line: Option<Line>,
     /// The host's menu is up: the title idles (no attract movie).
     pub hold: bool,
     /// Host asks: confirm New Game now (a co-op mode starts as a new
@@ -68,26 +106,67 @@ pub type TitleHandle = Arc<Mutex<TitleState>>;
 struct CoopTitle {
     st: TitleHandle,
     last: Vec<u8>,
-    /// Inside title_trans type 2: (our line, its sprite y).
-    drawing: Option<i32>,
+    /// Inside title_trans type 2: our lines' sprite y.
+    drawing: Vec<i32>,
     /// The pad trigger word taken away for one move_main call.
     trg_saved: Option<u32>,
-    /// Line seen in a frame's draw.
-    seen: Option<Line>,
+    /// Our lines seen in a frame's draw (in menu order).
+    seen: Vec<Line>,
+}
+
+impl TitleState {
+    /// The lines wanted, in menu order.
+    fn wanted(&self) -> Vec<Extra> {
+        Extra::ALL.into_iter().filter(|e| match e {
+            Extra::Coop => self.enabled,
+            Extra::Cheats => self.cheats,
+        }).collect()
+    }
+}
+
+fn mask_of(v: &[Extra]) -> u8 {
+    v.iter().map(|e| 1u8 << Extra::ALL.iter().position(|x| x == e).unwrap_or(0)).fold(0, |a, b| a | b)
 }
 
 fn lock(h: &TitleHandle) -> std::sync::MutexGuard<'_, TitleState> {
     h.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Our line in the task's list, if it is there: a second New Game id at
-/// the end (the game's own list never holds an id twice).
+/// Our first line in the task's list, if any is there: our lines are the
+/// New Game ids after the game's own one, all at the end (the game's own
+/// list never holds an id twice).
 fn our_index(g: &mut dyn sor_sim::guest::Guest, this: u32) -> Option<u8> {
     let n = g.read_u8(this + T_MENU_NUM);
-    if !(2..=MENU_MAX).contains(&n) || g.read_u8(this + T_MENU + n as u32 - 1) != ENTRY_ID {
+    if !(2..=MENU_MAX).contains(&n) {
         return None;
     }
-    (0..n - 1).any(|k| g.read_u8(this + T_MENU + k as u32) == ENTRY_ID).then_some(n - 1)
+    let ids: Vec<u8> = (0..n).map(|k| g.read_u8(this + T_MENU + k as u32)).collect();
+    extras_start(&ids).map(|k| k as u8)
+}
+
+/// Where our lines start in a list of ids: the run of New Game ids at the
+/// end, after the game's own New Game.
+fn extras_start(ids: &[u8]) -> Option<usize> {
+    let first = ids.iter().position(|&x| x == ENTRY_ID)?;
+    let mut start = ids.len();
+    while start > first + 1 && ids[start - 1] == ENTRY_ID {
+        start -= 1;
+    }
+    (start < ids.len()).then_some(start)
+}
+
+/// The words for line `i` of a title menu holding `menu` ids, when it is
+/// one of our lines (`mask`: [`EXTRA_WORDS`]).
+pub fn extra_word(menu: &[u8], i: usize, mask: u8) -> Option<&'static str> {
+    if menu.get(i) != Some(&ENTRY_ID) {
+        return None;
+    }
+    let start = extras_start(menu)?;
+    if i < start {
+        return None;
+    }
+    let w = words(mask);
+    Some(w.get(i - start).copied().unwrap_or("Co-op"))
 }
 
 impl CoopTitle {
@@ -109,33 +188,43 @@ impl CoopTitle {
         if std::env::var_os("SOR_COOP_TITLE_PROBE").is_some() {
             self.probe(g, this);
         }
-        let enabled = lock(&self.st).enabled;
+        let want = lock(&self.st).wanted();
         let rno2 = g.read_u8(this + T_RNO2);
-        let mut idx = our_index(g, this);
-        if !enabled {
-            // Turned off while the list holds our line: take it out.
-            if let Some(i) = idx {
-                g.write_u8(this + T_MENU + i as u32, 0xff);
-                g.write_u8(this + T_MENU_NUM, i);
-                if g.read_u8(this + T_CURSOR) as i8 >= i as i8 {
-                    g.write_u8(this + T_CURSOR, 0);
-                }
+        let n = g.read_u8(this + T_MENU_NUM);
+        let idx = our_index(g, this);
+        let base = idx.unwrap_or(n);
+        let have = n.saturating_sub(base) as usize;
+        if want.len() < have {
+            // Turned off while the list holds our lines: take them out.
+            let keep = base + want.len() as u8;
+            for j in keep..n {
+                g.write_u8(this + T_MENU + j as u32, 0xff);
             }
+            g.write_u8(this + T_MENU_NUM, keep);
+            if g.read_u8(this + T_CURSOR) as i8 >= keep as i8 {
+                g.write_u8(this + T_CURSOR, 0);
+            }
+        }
+        if want.is_empty() {
             return;
         }
+        EXTRA_WORDS.store(mask_of(&want), std::sync::atomic::Ordering::Relaxed);
         if rno2 != MAIN {
             return;
         }
-        if idx.is_none() {
-            let n = g.read_u8(this + T_MENU_NUM);
-            if n == 0 || n >= MENU_MAX {
+        if want.len() > have {
+            // Needs the game's own New Game id in the list to copy.
+            let has_new = (0..base).any(|k| g.read_u8(this + T_MENU + k as u32) == ENTRY_ID);
+            let total = base as usize + want.len();
+            if base == 0 || !has_new || total > MENU_MAX as usize {
                 return;
             }
-            g.write_u8(this + T_MENU + n as u32, ENTRY_ID);
-            g.write_u8(this + T_MENU_NUM, n + 1);
-            idx = Some(n);
+            for j in base as usize + have..total {
+                g.write_u8(this + T_MENU + j as u32, ENTRY_ID);
+            }
+            g.write_u8(this + T_MENU_NUM, total as u8);
         }
-        let Some(i) = idx else { return };
+        let i = base;
         if lock(&self.st).hold {
             g.write_u16(this + T_TIMER, 0);
         }
@@ -149,13 +238,19 @@ impl CoopTitle {
                 return;
             }
         }
-        // A confirm on our line: the host's, not the game's.
-        if g.read_u8(this + T_RNO3) == 1 && g.read_u8(this + T_CURSOR) == i {
+        // A confirm on one of our lines: the host's, not the game's.
+        let cur = g.read_u8(this + T_CURSOR);
+        if g.read_u8(this + T_RNO3) == 1 && cur >= i {
+            let Some(&which) = want.get((cur - i) as usize) else { return };
             let trg = g.read_u32(PAD_TRG);
             if trg & DECIDE != 0 {
                 g.write_u32(PAD_TRG, trg & !DECIDE);
                 self.trg_saved = Some(trg);
-                lock(&self.st).chosen = true;
+                let mut s = lock(&self.st);
+                match which {
+                    Extra::Coop => s.chosen = true,
+                    Extra::Cheats => s.cheats_chosen = true,
+                }
             }
         }
     }
@@ -176,10 +271,13 @@ impl CallHook for CoopTitle {
             TITLE_MAIN => {
                 let this = arg(0) as u32;
                 // A new frame of the title: what the last frame drew.
-                let seen = self.seen.take();
+                let seen = std::mem::take(&mut self.seen);
                 {
                     let mut s = lock(&self.st);
-                    s.line = seen;
+                    let want = s.wanted();
+                    let at = |e: Extra| want.iter().position(|&x| x == e).and_then(|k| seen.get(k).copied());
+                    s.line = at(Extra::Coop);
+                    s.cheats_line = at(Extra::Cheats);
                     s.at_main = cx.guest().read_u8(this + T_RNO2) == MAIN;
                 }
                 let g = cx.guest();
@@ -190,17 +288,16 @@ impl CallHook for CoopTitle {
                 let g = cx.guest();
                 if let Some(i) = our_index(g, this) {
                     let sel = arg(2) as u8;
-                    self.seen = Some(Line { index: i, count: i + 1, lit: sel == i });
-                    self.drawing = Some(62 + 18 * i as i32);
+                    let n = g.read_u8(this + T_MENU_NUM);
+                    self.seen = (i..n).map(|k| Line { index: k, count: n, lit: sel == k }).collect();
+                    self.drawing = (i..n).map(|k| 62 + 18 * k as i32).collect();
                 }
             }
             SPR_DRAW => {
                 // title_trans draws each line twice over (measure, then
                 // draw); only the draw at our line's y is skipped.
-                if let Some(y) = self.drawing {
-                    if arg(4) as i32 == y {
-                        call.ret = Some((0, sor_ps2::Ps2F32::ZERO));
-                    }
+                if self.drawing.contains(&(arg(4) as i32)) {
+                    call.ret = Some((0, sor_ps2::Ps2F32::ZERO));
                 }
             }
             _ => {}
@@ -214,17 +311,40 @@ impl CallHook for CoopTitle {
                     cx.guest().write_u32(PAD_TRG, t);
                 }
             }
-            TITLE_TRANS => self.drawing = None,
+            TITLE_TRANS => self.drawing.clear(),
             _ => {}
         }
     }
 }
 
-/// Adds the hook; `enabled` in the returned state turns the line on.
+/// Adds the hook; `enabled` / `cheats` in the returned state turn the
+/// lines on.
 pub fn install(m: &mut crate::Machine) -> TitleHandle {
     let st: TitleHandle = Default::default();
     m.hooks
         .get_or_insert_with(|| Box::new(crate::hooks::Hooks::new()))
-        .add(Box::new(CoopTitle { st: st.clone(), last: Vec::new(), drawing: None, trg_saved: None, seen: None }));
+        .add(Box::new(CoopTitle { st: st.clone(), last: Vec::new(), drawing: Vec::new(), trg_saved: None, seen: Vec::new() }));
     st
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn words_follow_the_lines_turned_on() {
+        let both = [0u8, 2, 5, 3, 0, 0];
+        assert_eq!(extra_word(&both, 4, 3), Some("Co-op"));
+        assert_eq!(extra_word(&both, 5, 3), Some("Cheats"));
+        assert_eq!(extra_word(&both, 0, 3), None);
+        assert_eq!(extra_word(&both, 1, 3), None);
+        let cheats = [0u8, 2, 5, 3, 0];
+        assert_eq!(extra_word(&cheats, 4, 2), Some("Cheats"));
+        assert_eq!(extra_word(&cheats, 4, 1), Some("Co-op"));
+        assert_eq!(extra_word(&[1u8, 0, 2, 5, 3, 0], 5, 1), Some("Co-op"));
+        assert_eq!(extras_start(&[0, 2, 5, 3]), None);
+        assert_eq!(extras_start(&[0, 2, 5, 3, 0, 0]), Some(4));
+        assert_eq!(extras_start(&[2, 5, 3, 0]), None);
+        assert_eq!(extras_start(&[0, 0]), Some(1));
+    }
 }

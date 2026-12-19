@@ -54,14 +54,20 @@ pub fn menu_step(n: usize) -> f32 {
     }
 }
 
-/// The words for line `i` of a title menu: the game's ids, with a second
-/// New Game id (the co-op line the PC adds) as "Co-op".
+/// The words for line `i` of a title menu: the game's ids, with the
+/// lines the PC adds after them (second New Game ids) as "Co-op" /
+/// "Cheats" (`sor_machine::coop_title`).
 fn menu_words(menu: &[u8], i: usize) -> &'static str {
-    let id = menu[i];
-    if id == 0 && menu[..i].contains(&0) {
-        return crate::coop_menu::title_word();
+    let mask = sor_machine::coop_title::EXTRA_WORDS.load(std::sync::atomic::Ordering::Relaxed);
+    menu_words_with(menu, i, mask)
+}
+
+fn menu_words_with(menu: &[u8], i: usize, mask: u8) -> &'static str {
+    if let Some(w) = sor_machine::coop_title::extra_word(menu, i, mask) {
+        // The co-op line reads "More Modes" while solo modes are offered.
+        return if w == "Co-op" { crate::coop_menu::title_word() } else { w };
     }
-    game::menu_name(id).unwrap_or("")
+    game::menu_name(menu[i]).unwrap_or("")
 }
 
 fn difficulty_name(id: u8) -> &'static str {
@@ -191,7 +197,8 @@ impl TitleScreen {
     /// The lower canvas (menu rows, difficulty rows or the copyright line)
     /// and its window position, when it changed.
     pub fn paint_low(&mut self, w: u32, h: u32) -> Option<(Canvas, u32, u32)> {
-        let key = (w, h, format!("{:?}", self.show));
+        let words = sor_machine::coop_title::EXTRA_WORDS.load(std::sync::atomic::Ordering::Relaxed);
+        let key = (w, h, format!("{:?} {words}", self.show));
         if self.painted_low.as_ref() == Some(&key) {
             return None;
         }
@@ -648,9 +655,11 @@ mod tests {
 
     #[test]
     fn co_op_line_is_named() {
-        assert_eq!(menu_words(&[0, 2, 5, 3, 0], 4), "Co-op");
-        assert_eq!(menu_words(&[0, 2, 5, 3, 0], 0), "New Game");
-        assert_eq!(menu_words(&[1, 0, 2, 5, 3, 0], 1), "New Game");
+        assert_eq!(menu_words_with(&[0, 2, 5, 3, 0], 4, 1), "Co-op");
+        assert_eq!(menu_words_with(&[0, 2, 5, 3, 0], 0, 1), "New Game");
+        assert_eq!(menu_words_with(&[1, 0, 2, 5, 3, 0], 1, 1), "New Game");
+        assert_eq!(menu_words_with(&[0, 2, 5, 3, 0, 0], 5, 3), "Cheats");
+        assert_eq!(menu_words_with(&[0, 2, 5, 3, 0], 4, 2), "Cheats");
     }
 
     #[test]
@@ -686,11 +695,14 @@ mod tests {
         let f = Fonts::new();
         let t0 = std::time::Instant::now();
         let base = paint_back(&f, back.as_ref(), w, h);
+        // Both PC lines on (Co-op, Cheats).
+        sor_machine::coop_title::EXTRA_WORDS.store(3, std::sync::atomic::Ordering::Relaxed);
         println!("backdrop + logo {w}x{h}: {:?}", t0.elapsed());
         let shows = [
             ("press", Show::Press),
             ("menu", Show::Menu { menu: vec![0, 2, 5, 3, 0], sel: 0 }),
             ("menu-continue", Show::Menu { menu: vec![1, 0, 2, 5, 3, 0], sel: 5 }),
+            ("menu-cheats", Show::Menu { menu: vec![1, 0, 2, 5, 3, 0, 0], sel: 6 }),
             ("difficulty", Show::Difficulty { names: vec![0, 1], sel: 1, pc_list: false }),
         ];
         for (name, s) in shows {

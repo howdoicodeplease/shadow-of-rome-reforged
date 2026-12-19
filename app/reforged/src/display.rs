@@ -611,6 +611,8 @@ pub struct Display {
     /// `extras.ini` beside this file: comfort, photo mode, achievements
     /// (`crate::modern`).
     pub modern: crate::modern::Modern,
+    /// `cheats.ini` beside this file: F1 > Cheats (`crate::cheats`).
+    pub cheats: crate::cheats::Cheats,
     /// `difficulty.ini` beside this file: the PC levels' switch and the
     /// Custom level (see `crate::difficulty`).
     pub difficulty: crate::difficulty::DiffSettings,
@@ -885,6 +887,7 @@ impl Display {
             game_fx: [false; GAME_FX.len()],
             saves: std::fs::read_to_string(dir.join("saves.ini")).map(|t| SaveChoice::parse(&t)).unwrap_or_default(),
             modern: crate::modern::Modern::load(dir),
+            cheats: crate::cheats::Cheats::load(dir),
             difficulty: crate::difficulty::DiffSettings::load(dir),
             startup: Default::default(),
             path: dir.join("display.ini"),
@@ -2201,6 +2204,7 @@ ambient_occlusion = ray-traced
             game_fx: [false; GAME_FX.len()],
             saves: SaveChoice::default(),
             modern: crate::modern::Modern::default(),
+            cheats: crate::cheats::Cheats::default(),
             difficulty: crate::difficulty::DiffSettings::load(Path::new("no-such-folder")),
             startup: Default::default(),
             path: PathBuf::new(),
