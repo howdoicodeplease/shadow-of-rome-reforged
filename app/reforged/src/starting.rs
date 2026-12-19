@@ -18,10 +18,7 @@ use sor_machine::Machine;
 
 use crate::ui::{rgb, Canvas, Face, Fonts, Rgba};
 
-/// The title task's steps that leave the title (`classTITLE_TASK`
-/// `mRno1`): 6 a new game, 4 continue from a loaded save.
-const STEP_NEW_GAME: u8 = 6;
-const STEP_CONTINUE: u8 = 4;
+use sor_machine::pcsave::{TITLE_STEP_CONTINUE as STEP_CONTINUE, TITLE_STEP_NEW_GAME as STEP_NEW_GAME};
 
 /// Ticks with no title frame before the title counts as gone.
 const TITLE_GONE_TICKS: u32 = 6;
@@ -39,9 +36,9 @@ const CARD_H: f32 = 0.3;
 pub struct StartCard {
     fonts: Fonts,
     run: Option<Run>,
-    /// The title's frame count when last looked at (a step left from an
-    /// earlier title does not start the card).
-    last_frames: u64,
+    /// Started and not drawn yet: the host runs no more ticks this frame,
+    /// so the card is on screen before the first area's loading starts.
+    fresh: bool,
     dirty: bool,
     painted: Option<(u32, u32)>,
 }
@@ -79,7 +76,7 @@ impl Wait {
 
 impl StartCard {
     pub fn new() -> StartCard {
-        StartCard { fonts: Fonts::new(), run: None, last_frames: 0, dirty: true, painted: None }
+        StartCard { fonts: Fonts::new(), run: None, fresh: false, dirty: true, painted: None }
     }
 
     /// The card is up.
@@ -87,25 +84,32 @@ impl StartCard {
         self.run.is_some()
     }
 
+    /// Just started, not on screen yet: run no more ticks before drawing.
+    pub fn fresh(&self) -> bool {
+        self.fresh
+    }
+
     /// Before a tick: starts the card when the title is being left, ends
     /// it once the game is in. True while up (the game's buttons are then
     /// held back).
     pub fn before_frame(&mut self, m: &mut Machine, enabled: bool) -> bool {
         let tf = m.pc_save.title_frames;
-        let title_live = tf != self.last_frames;
-        self.last_frames = tf;
         if self.run.is_none() {
-            if !enabled || !title_live {
+            // The leaving step, kept for us (it lasts two ticks, and
+            // several ticks can run between two calls here).
+            let left = m.pc_save.title_left.take();
+            if !enabled {
                 return false;
             }
-            let what = match m.pc_save.title_step {
-                STEP_NEW_GAME => "Starting new game",
-                STEP_CONTINUE => "Loading your game",
+            let what = match left {
+                Some(STEP_NEW_GAME) => "Starting new game",
+                Some(STEP_CONTINUE) => "Loading your game",
                 _ => return false,
             };
             println!("reforged: {what}");
             self.run = Some(Run { what, since: Instant::now(), title_frames: tf, title_still: 0, dots: 0 });
             self.dirty = true;
+            self.fresh = true;
             return true;
         }
         let Some(r) = &mut self.run else { return false };
@@ -144,6 +148,7 @@ impl StartCard {
             return None;
         }
         self.dirty = false;
+        self.fresh = false;
         self.painted = Some(key);
         let hf = h as f32;
         let (cw, ch) = ((hf * CARD_W).min(w as f32).ceil() as u32, (hf * CARD_H).ceil() as u32);

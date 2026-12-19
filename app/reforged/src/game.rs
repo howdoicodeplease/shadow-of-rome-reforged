@@ -3004,7 +3004,7 @@ impl Game {
         while n < 600 && start.elapsed() < BUDGET {
             let covered = self.boot.machine().is_some_and(|m| sor_machine::transition::covered(m));
             let behind = self.gpu.as_ref().is_some_and(|g| g.rt.pending() > 2);
-            if !covered || behind || self.boot.state != RunState::Running {
+            if !covered || behind || self.boot.state != RunState::Running || self.start_card.fresh() {
                 break;
             }
             self.sound_out.set_discard(true);
@@ -3035,7 +3035,7 @@ impl Game {
                 break;
             }
             let behind = self.gpu.as_ref().is_some_and(|g| g.rt.pending() > 2);
-            if behind || self.boot.state != RunState::Running {
+            if behind || self.boot.state != RunState::Running || self.start_card.fresh() {
                 break;
             }
             self.sound_out.set_discard(true);
@@ -3102,11 +3102,17 @@ impl Game {
                 if self.take_recap() || self.take_travel() {
                     break;
                 }
+                if self.start_card.fresh() {
+                    // "Starting new game" goes on screen before any more
+                    // ticks (the first area's textures can keep the
+                    // render thread busy for seconds).
+                    break;
+                }
             }
-            if ran > 0 && (self.display.seamless_travel || self.travel.active) && self.online.is_none() {
+            if ran > 0 && !self.start_card.fresh() && (self.display.seamless_travel || self.travel.active) && self.online.is_none() {
                 self.seamless_travel(now);
             }
-            if ran > 0 && !self.travel.active && self.display.fast_transitions && self.online.is_none() {
+            if ran > 0 && !self.start_card.fresh() && !self.travel.active && self.display.fast_transitions && self.online.is_none() {
                 self.fast_transition(now);
             }
             self.settings.idle_pad(self.gamepads.menu_pad());

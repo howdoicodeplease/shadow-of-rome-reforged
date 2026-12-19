@@ -55,6 +55,10 @@ const DISP_SLOT_CURSOR: u32 = 0x0033_c410;
 /// loaded).
 const TITLE_TASK_INIT: u32 = 0x0013_fc30;
 const TITLE_TO_CONTINUE: u32 = 0x0013_e560;
+/// `classTITLE_TASK` `mRno1` steps that leave the title: continue (from a
+/// loaded save) and a new game.
+pub const TITLE_STEP_CONTINUE: u8 = 4;
+pub const TITLE_STEP_NEW_GAME: u8 = 6;
 /// `classRESULT_TASK::task_init`: a mission's results start.
 const RESULT_TASK_INIT: u32 = 0x003d_d7f0;
 /// `classRESULT_TASK::save_screen`, the after-mission save question.
@@ -153,6 +157,10 @@ pub struct PcSave {
     /// game, 4 continues from a loaded save (both leave the title). 0 once
     /// a title starts.
     pub title_step: u8,
+    /// The title was left by step 6 (new game) or 4 (continue), kept
+    /// until the host takes it (`Option::take`). Cleared when a title
+    /// starts.
+    pub title_left: Option<u8>,
     /// The load of a pick hit an error the game shows (a damaged save):
     /// the host steps aside for the game's message.
     pub load_error: bool,
@@ -515,6 +523,7 @@ pub(crate) fn hook(cx: &mut crate::Ctx, addr: u32, int: &[u64], float: &[Ps2F32]
         TITLE_TASK_INIT => {
             cx.m().pc_save.file = None;
             cx.m().pc_save.title_step = 0;
+            cx.m().pc_save.title_left = None;
             None
         }
         crate::title_screen::TITLE_TRANS => {
@@ -522,6 +531,11 @@ pub(crate) fn hook(cx: &mut crate::Ctx, addr: u32, int: &[u64], float: &[Ps2F32]
             let ps = &mut cx.m().pc_save;
             ps.title_frames = ps.title_frames.wrapping_add(1);
             ps.title_step = step;
+            if matches!(step, TITLE_STEP_CONTINUE | TITLE_STEP_NEW_GAME) {
+                // Kept until the host takes it: the step lasts two ticks,
+                // and fast loading runs several ticks per host frame.
+                ps.title_left = Some(step);
+            }
             None
         }
         TITLE_TO_CONTINUE => {
