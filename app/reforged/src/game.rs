@@ -482,6 +482,15 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
     let title = boot
         .machine()
         .map(|m| crate::title_screen::TitleScreen::new(m, display.title_modern, &crate::display::game_folder()));
+    // Movies the PC way (F1 Movies): the decoder's pictures go straight to
+    // the renderer; each movie is known by its first video bytes (for the
+    // HD pack).
+    if let Some(m) = boot.machine() {
+        m.pc_movies = !display.movies_ps2;
+        let ids = sor_platform::mpeg::movie_ids(&crate::launcher::data_dir());
+        println!("reforged: movies known for the HD pack: {}", ids.len());
+        m.plat.mpeg.movie_ids = std::sync::Arc::new(ids);
+    }
     let gamepads = Gamepads::new(controls.pad_settings, controls.pad_map)
         .with_options(crate::pad::PadOptions::load(&dir, controls.pad_settings));
     let snap_dir = crate::snapshots::dir(args.save_dir.as_deref());
@@ -724,6 +733,7 @@ impl Game {
         renderer.set_upscale_quality(self.display.upscaling);
         renderer.set_sharpening(self.display.sharpening as f32 / 100.0);
         renderer.set_hud_native(hud_native);
+        renderer.set_hd_movies(self.display.hd_movies && !self.display.movies_ps2, Some(crate::launcher::data_dir().join("movies-hd")));
         renderer.set_pc_frame(self.display.pc_frame);
         renderer.set_ray_tracing_style(self.display.rt_full);
         renderer.set_rt_effects(self.display.reflections, self.display.ambient_occlusion);
@@ -2333,12 +2343,19 @@ impl Game {
             }
         }
         if fx.hud {
+            let movies_ps2 = self.display.movies_ps2;
+            if let Some(m) = self.boot.machine() {
+                m.pc_movies = !movies_ps2;
+            }
             if let Some(gpu) = self.gpu.as_mut() {
                 let on = self.display.hud_native;
                 let pc = self.display.pc_frame;
+                let hd = self.display.hd_movies && !movies_ps2;
+                let dir = crate::launcher::data_dir().join("movies-hd");
                 gpu.set(move |r| {
                     r.set_hud_native(on);
                     r.set_pc_frame(pc);
+                    r.set_hd_movies(hd, Some(dir));
                 });
             }
         }

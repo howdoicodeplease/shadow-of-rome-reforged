@@ -122,6 +122,7 @@ enum Item {
     Cutscenes,
     Menus,
     TitleScreen,
+    Movies,
     Text,
     /// HUD and menus on their own renderer or the PS2 path (`Display::hud_native`).
     HudRenderer,
@@ -432,7 +433,7 @@ fn group_of(tab: usize, item: Item) -> Option<&'static str> {
     use Item::*;
     match tab {
         0 => Some(match item {
-            Mode | Resolution | Aspect | HudArea | Shape2d | Fov | Cutscenes | Menus | TitleScreen | Text => "Screen",
+            Mode | Resolution | Aspect | HudArea | Shape2d | Fov | Cutscenes | Menus | TitleScreen | Movies | Text => "Screen",
             Fps | FpsGraph | FpsCap | VSync | Inbetween | FrameTiming | FrameGen => "Frame rate",
             HudRenderer | TextureSource | Renderer3d | Meshlets => "Renderer",
             GfxPreset | GfxQuality => "Graphics preset",
@@ -593,7 +594,7 @@ fn base_items(tab: usize) -> Vec<Item> {
     use Item::*;
     match tab {
         0 => {
-            let mut v = vec![Header("Screen"), Mode, Resolution, Aspect, HudArea, Shape2d, Fov, Cutscenes, Menus, TitleScreen, Text, HudRenderer, TextureSource, Fps, FpsGraph, FpsCap, VSync, Inbetween, FrameTiming, Renderer3d, Meshlets, Header("Ray tracing"), RayTracing, RayTracingStyle, PathTracing, RayReconstruction, Parallax, Materials, EyeGloss, Sweat, SkinBlood, StrandHair, HdModels, OctavianusLook, Header("Anti-aliasing"), AntiAliasing, Upscaling, Sharpening, Header("Light and colour"), ToneMapping, AutoExposure, Fog, VolumetricLight, CloudShadows, Hdr, HdrBrightness, Header("World"), DrawDistance, Shadows, ShadowOverlap, Bodies, BloodPools, Footprints, Dust, WetSurfaces];
+            let mut v = vec![Header("Screen"), Mode, Resolution, Aspect, HudArea, Shape2d, Fov, Cutscenes, Menus, TitleScreen, Movies, Text, HudRenderer, TextureSource, Fps, FpsGraph, FpsCap, VSync, Inbetween, FrameTiming, Renderer3d, Meshlets, Header("Ray tracing"), RayTracing, RayTracingStyle, PathTracing, RayReconstruction, Parallax, Materials, EyeGloss, Sweat, SkinBlood, StrandHair, HdModels, OctavianusLook, Header("Anti-aliasing"), AntiAliasing, Upscaling, Sharpening, Header("Light and colour"), ToneMapping, AutoExposure, Fog, VolumetricLight, CloudShadows, Hdr, HdrBrightness, Header("World"), DrawDistance, Shadows, ShadowOverlap, Bodies, BloodPools, Footprints, Dust, WetSurfaces];
             // Upscaled texture set, first in World (its own line, so other rows' edits merge).
             if let Some(i) = v.iter().position(|x| matches!(x, DrawDistance)) {
                 v.insert(i, Textures);
@@ -1348,6 +1349,15 @@ impl SettingsMenu {
                 fx.widescreen = true;
             }
             Item::TitleScreen => d.title_modern = !d.title_modern,
+            Item::Movies => {
+                // HD -> Original -> PS2 way -> HD.
+                (d.hd_movies, d.movies_ps2) = match (d.hd_movies, d.movies_ps2) {
+                    (_, true) => (true, false),
+                    (true, false) => (false, false),
+                    (false, false) => (false, true),
+                };
+                fx.hud = true;
+            }
             Item::Text => {
                 d.crisp_text = !d.crisp_text;
                 fx.crisp = true;
@@ -3368,6 +3378,7 @@ fn save(item: Item, ctx: &mut Ctx) {
         | Item::Cutscenes
         | Item::Menus
         | Item::TitleScreen
+        | Item::Movies
         | Item::Text
         | Item::HudRenderer
         | Item::TextureSource
@@ -3504,6 +3515,7 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::Cutscenes => "Cutscenes".into(),
         Item::Menus => "Menu screens".into(),
         Item::TitleScreen => "Title screen".into(),
+        Item::Movies => "Movies".into(),
         Item::Text => "Text".into(),
         Item::HudRenderer => "HUD and menus".into(),
         Item::TextureSource => "Texture source".into(),
@@ -3697,6 +3709,7 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         Item::Fov => if d.fov == 100 { "Original".into() } else { format!("{}%", d.fov) },
         Item::Cutscenes => if d.cutscenes_43 { "Original 4:3" } else { "Wide" }.into(),
         Item::TitleScreen => if d.title_modern { "Modern 16:9" } else { "Original" }.into(),
+        Item::Movies => if d.movies_ps2 { "PS2 way" } else if d.hd_movies { "HD" } else { "Original" }.into(),
         Item::Menus => match (d.fill_menus, d.wide_pictures) {
             (true, true) => "16:9 pictures",
             (true, false) => "Fill screen",
@@ -3956,6 +3969,7 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::Shape2d => "True shape keeps the HUD, menus and movies as the game drew them, with bars beside 4:3 screens. Stretched fills the screen.".into(),
         Item::Fov => "How much of the scene the camera shows. Only the picture changes; the game's own camera is not touched.".into(),
         Item::Menus => "16:9 pictures draws the title, menus, briefings and other 2D screens from 16:9 versions of their pictures (wide-art folder, or a mod's), so they fill the screen like the game; screens without one use Fill screen. Fill screen keeps them their shape in the middle with the sides carrying on their edges softly. Original 4:3 shows black bars at the sides.".into(),
+        Item::Movies => "HD plays the upscaled movies Enhance.bat made (the original where a movie has none yet). Original plays the game's own movies, decoded straight to the graphics card and drawn smoothly at your resolution. PS2 way decodes them into game memory as the PS2's video chip did and copies them to the screen pixel for pixel.".into(),
         Item::TitleScreen => "Modern 16:9 draws the title screen at your screen's resolution: the picture fills a wide screen from the first frame, \"Shadow of Rome\" is drawn as sharp metal letters, and the menu lines are spaced so they never overlap. Original shows the game's own title (its 4:3 picture and sprite menu).".into(),
         Item::Cutscenes => "Wide shows in-game cutscenes as wide as the screen. Original 4:3 keeps the game's framing, with bars at the sides.".into(),
         Item::Text => "Crisp redraws the game's text with a sharp font at any size. F8 also switches.".into(),

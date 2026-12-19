@@ -12,6 +12,7 @@ sor-native = { workspace = true, features = ["gpu", "rt"] }
 sor-gs = { path = "../sor-gs", default-features = false }
 gpu = { package = "sor-gpu", path = "../sor-gpu" }
 sor-ui = { path = "../sor-ui" }
+sor-platform = { workspace = true }
 rhi-vk = { path = "../rhi-vk" }
 sor-native-rhi = { path = "../sor-native-rhi" }
 sor-upscale = { path = "../sor-upscale" }

@@ -36,6 +36,7 @@ mod native_gs;
 pub mod native_vk;
 mod prof;
 mod native_frame;
+mod native_movie;
 mod native_post;
 mod post_color;
 mod post_edge;
@@ -832,6 +833,8 @@ pub struct Renderer {
     /// Frame-buffer areas the CPU wrote since the last present (movie
     /// frames): target key -> (x0, y0, x1, y1) in GS pixels.
     movie_acc: HashMap<u32, [u32; 4]>,
+    /// Movies the PC way: decoder planes / HD pack on the GPU (`native_movie`).
+    movie_gpu: native_movie::MovieGpu,
     /// The movie playing, if any (see `movie_view`).
     movie: Option<Movie>,
     /// Pictures presented so far.
@@ -1170,6 +1173,7 @@ impl Renderer {
             fg: Default::default(),
             native: std::collections::BTreeMap::new(),
             movie_acc: HashMap::new(),
+            movie_gpu: Default::default(),
             movie: None,
             presents: 0,
             movie_3d: 0,
@@ -4371,6 +4375,7 @@ impl Renderer {
             return;
         }
         match item {
+            sor_native::Item::Movie(m) if self.draw_movie_native(enc, b, &m, mem) => {}
             sor_native::Item::Movie(m) => {
                 // The decoded picture, written where the game's upload went;
                 // drawn smoothly like any CPU-written picture (`lowres`).

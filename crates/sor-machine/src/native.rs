@@ -144,7 +144,30 @@ pub fn builder(addr: u32) -> Option<Builder> {
     BUILDERS.iter().find(|(a, _)| *a == addr).map(|(_, b)| *b)
 }
 
-const BUILDERS: &[(u32, Builder)] = &[(0x30ec50, movie_frame)];
+const BUILDERS: &[(u32, Builder)] = &[(MOVIE_SET_IMAGE, movie_frame)];
+
+/// `Cms_MovieSetImage(mstr, image, packet, base)`.
+pub const MOVIE_SET_IMAGE: u32 = 0x30ec50;
+
+/// The movie item for the field `Cms_MovieSetImage` uploads from `image`,
+/// from the decoder's own picture (YCbCr planes, converted on the GPU).
+pub fn movie_item(pic: &sor_platform::mpeg::HostPicture, image: u32) -> Option<Item> {
+    use sor_native::items::{MovieFrame, MovieSource, MovieYuv, TargetKey};
+    let (half, f) = pic.field_at(image)?;
+    if f.width == 0 || f.height == 0 {
+        return None;
+    }
+    let (w, h) = (pic.mb[0] * 16, (pic.mb[1] / 2) * 16);
+    Some(Item::Movie(MovieFrame {
+        width: w,
+        height: h,
+        rgba: Vec::new(),
+        rect: [0.0, 32.0, w as f32, 32.0 + h as f32],
+        target: TargetKey { fbp: 0, fbw: (w / 64).max(1), psm: 0, zbuf: None },
+        yuv: Some(MovieYuv { width: f.width, height: f.height, y: f.y, chroma: f.chroma, cb: f.cb, cr: f.cr }),
+        source: pic.movie.map(|(bank, index)| MovieSource { bank, index, picture: pic.number, half }),
+    }))
+}
 
 /// Post-call builders by retail address (see [`PostBuilder`]).
 pub fn post_builder(addr: u32) -> Option<PostBuilder> {
@@ -221,6 +244,8 @@ fn movie_frame(g: &mut dyn Guest, int: &[u64]) -> Option<Item> {
         rgba,
         rect: [0.0, 32.0, w as f32, 32.0 + h as f32],
         target: TargetKey { fbp: 0, fbw: (w / 64).max(1), psm: 0, zbuf: None },
+        yuv: None,
+        source: None,
     }))
 }
 

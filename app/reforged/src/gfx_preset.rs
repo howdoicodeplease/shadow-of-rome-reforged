@@ -325,6 +325,7 @@ pub fn apply(d: &mut Display, l: Level) {
         d.crisp_text = r.crisp_text;
         d.wide_pictures = r.wide_pictures;
         d.hd_movies = r.hd_movies;
+        d.movies_ps2 = false;
     }
     sor_machine::native::bodies::set_cap(d.bodies);
     sor_machine::native::cloth::set_enabled(d.cloth);

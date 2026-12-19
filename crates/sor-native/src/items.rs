@@ -418,10 +418,51 @@ pub struct SpriteBatch {
 pub struct MovieFrame {
     pub width: u32,
     pub height: u32,
-    /// RGBA8 rows from the IPU decode in `sor-platform::mpeg`.
+    /// RGBA8 rows read back from the game's macroblocks (the PS2 way;
+    /// empty when the decoder handed its picture over directly, `yuv`).
     pub rgba: Vec<u8>,
     pub rect: [f32; 4],
     pub target: TargetKey,
+    /// The decoder's own picture for this field, straight from
+    /// `sor-platform::mpeg` (no macroblocks, no GS upload): the renderer
+    /// converts it on the GPU.
+    #[serde(default)]
+    pub yuv: Option<MovieYuv>,
+    /// Which movie and where in it (for the HD pack).
+    #[serde(default)]
+    pub source: Option<MovieSource>,
+}
+
+/// One field of a decoded picture as YCbCr 4:2:0 planes (BT.601 studio
+/// range, as the IPU took them).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MovieYuv {
+    pub width: u32,
+    pub height: u32,
+    /// `width * height` luma bytes.
+    pub y: Vec<u8>,
+    pub chroma: [u32; 2],
+    /// `chroma[0] * chroma[1]` bytes each.
+    pub cb: Vec<u8>,
+    pub cr: Vec<u8>,
+}
+
+/// A movie by its file (`IMAGEn/NNNN.pss`) and the field shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MovieSource {
+    pub bank: u8,
+    pub index: u16,
+    /// The game's picture count (1 = the first picture).
+    pub picture: u32,
+    /// 0 top field, 1 bottom field.
+    pub half: u8,
+}
+
+impl MovieSource {
+    /// The HD pack's frame (one per field: `2 x picture + half`).
+    pub fn hd_frame(&self) -> u32 {
+        self.picture.saturating_sub(1) * 2 + u32::from(self.half)
+    }
 }
 
 /// A `classSCREFC` module call. Parameters are filled per effect when its

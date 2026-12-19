@@ -549,6 +549,10 @@ pub struct Display {
     /// Play the enhanced (upscaled) movies from `game/movies-hd` when they
     /// exist (`movies = hd`), or always the originals (`movies = original`).
     pub hd_movies: bool,
+    /// Movies the PS2 way (`movies = ps2`): the decoder writes IPU
+    /// macroblocks into game memory and the game uploads them through the
+    /// GS. Off: the decoder's pictures go straight to the GPU.
+    pub movies_ps2: bool,
     /// The game's language, used from the next start (`--language`
     /// overrides it).
     pub language: Language,
@@ -856,6 +860,7 @@ impl Display {
             strand_hair: false,
             world: Default::default(),
             hd_movies: true,
+            movies_ps2: false,
             language: Language::English,
             sixty_hz: true,
             delta_time: true,
@@ -1269,7 +1274,10 @@ impl Display {
                     Some(x) => self.vsync = x,
                     None => eprintln!("display.ini: unknown vsync {v}"),
                 },
-                "movies" => self.hd_movies = !v.eq_ignore_ascii_case("original"),
+                "movies" => {
+                    self.movies_ps2 = v.eq_ignore_ascii_case("ps2");
+                    self.hd_movies = !v.eq_ignore_ascii_case("original") && !self.movies_ps2;
+                }
                 "language" => match Language::parse(v) {
                     Some(l) => self.language = l,
                     None => eprintln!("display.ini: unknown language {v}"),
@@ -1640,7 +1648,7 @@ impl Display {
              volumetric_light = {}\n\
              # moving cloud shadows on the ground outdoors (native renderer): on or off\n\
              cloud_shadows = {}\n\
-             # movies: hd (the upscaled ones made by Enhance.bat, when they exist) or original\n\
+             # movies: hd (the upscaled ones made by Enhance.bat, when they exist), original (decoded straight to the GPU) or ps2 (the PS2 way, through game memory)\n\
              movies = {}\n\
              # the game's language: english, french, german, spanish or italian (from the next start)\n\
              language = {}\n\
@@ -1764,7 +1772,7 @@ impl Display {
             sor_render::WET_LEVELS[self.world.wet.min(3) as usize],
             sor_render::VOLUME_LEVELS[self.world.volume.min(3) as usize],
             if self.world.cloud_shadows { "on" } else { "off" },
-            if self.hd_movies { "hd" } else { "original" },
+            if self.movies_ps2 { "ps2" } else if self.hd_movies { "hd" } else { "original" },
             LANGUAGES[language_index(self.language)].1,
             if self.sixty_hz { 60 } else { 50 },
             if self.delta_time { "on" } else { "off" },
@@ -2155,6 +2163,7 @@ ambient_occlusion = ray-traced
             strand_hair: false,
             world: Default::default(),
             hd_movies: true,
+            movies_ps2: false,
             language: Language::English,
             sixty_hz: true,
             delta_time: false,

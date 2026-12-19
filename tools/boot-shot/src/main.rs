@@ -213,6 +213,19 @@ fn main() {
     if let Some(m) = boot.machine() {
         sor_machine::fxforce::install_from_env(m);
     }
+    // SOR_PC_MOVIES=1: movies the PC way (decoder planes to the GPU, no
+    // macroblocks in game memory); SOR_MOVIE_GAME=DIR (an installed `game`
+    // folder): movies known by name, and DIR/movies-hd played when
+    // SOR_HD_MOVIES=1.
+    let movie_game = std::env::var_os("SOR_MOVIE_GAME").map(PathBuf::from);
+    if let Some(m) = boot.machine() {
+        m.pc_movies = std::env::var("SOR_PC_MOVIES").is_ok_and(|v| v == "1");
+        if let Some(g) = &movie_game {
+            let ids = sor_platform::mpeg::movie_ids(g);
+            println!("movies known: {}", ids.len());
+            m.plat.mpeg.movie_ids = std::sync::Arc::new(ids);
+        }
+    }
     let mut fx_last = String::new();
     if let (Some(md), Some(m)) = (&mut mods, boot.machine()) {
         md.install(m);
@@ -305,6 +318,7 @@ fn main() {
         settings.aspect = w / h;
     }
     let mut r = Renderer::new(settings).expect("renderer");
+    r.set_hd_movies(std::env::var("SOR_HD_MOVIES").is_ok_and(|v| v == "1"), movie_game.as_ref().map(|g| g.join("movies-hd")));
     // BOOT_SHOT_VIEW=normal|tint|wire|overdraw|only:N|hide:N (N = position
     // in debug_draws::Class::all()): the debug tools' picture views, with
     // each saved frame's draw list written beside its picture.

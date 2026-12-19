@@ -2800,6 +2800,7 @@ dependencies = [
  "sor-gs",
  "sor-native",
  "sor-native-rhi",
+ "sor-platform",
  "sor-ui",
  "sor-upscale",
 ]

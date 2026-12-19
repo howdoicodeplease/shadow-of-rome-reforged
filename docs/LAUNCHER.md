@@ -58,9 +58,15 @@ Both steps resume where they stopped.
   `game/movies-hd/IMAGEn/NNNN.m2v`: one HD frame per field, frame =
   2 x picture + half (0 top, 1 bottom). `index.txt` lists each movie with
   its exact picture and frame counts. `sor_platform::hdmovie::HdPack` and
-  `HdMovie` read the pack and decode ahead on a thread. The native renderer
-  draws them in place of the originals when `movies = hd` in display.ini
-  (the default; `original` turns them off). Work in progress goes to
+  `HdMovie` read the pack and decode ahead (one closed GOP per thread, 2-4
+  threads). The game's movie is known by its first 4 KB of video
+  (`sor_platform::mpeg::movie_ids`, from `game/IMAGEn/*.pss`); the native
+  renderer (`sor-render/src/native_movie.rs`) draws the HD frame for the
+  field the game shows (`2 x picture + half`) when `movies = hd` in
+  display.ini / F1 Display > Movies (the default). `original` plays the
+  game's own movies, `ps2` the PS2 way (IPU macroblocks through game
+  memory and a GS upload). In `hd` and `original` the decoder's YCbCr
+  planes go straight to the GPU and a shader converts them. Work in progress goes to
   `game/movies-hd/.work` in 600-field chunks.
 - **Textures** (`sor_enhance::textures`): every PNG in the texture dump
   (`mods/_dump/textures`, made while playing with `dump_textures = true`)

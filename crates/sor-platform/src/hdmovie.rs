@@ -23,6 +23,8 @@ use std::sync::Arc;
 
 use crate::mpeg::{ycbcr_to_rgb, VideoStream};
 
+pub use filmcraft_mpeg2v::Picture;
+
 /// One movie in the pack.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HdEntry {
@@ -96,16 +98,28 @@ impl HdPack {
     pub fn movie(&self, bank: u8, index: u16) -> Option<HdMovie> {
         HdMovie::start(self.entry(bank, index)?.clone())
     }
+
+    /// Starts decoding a movie at (the closed GOP holding) frame `first`.
+    pub fn movie_at(&self, bank: u8, index: u16, first: u32) -> Option<HdMovie> {
+        HdMovie::start_at(self.entry(bank, index)?.clone(), first)
+    }
 }
 
-/// One decoded HD frame: RGBA8 rows, alpha 0x80 (the PS2's opaque, as the
-/// original movie pixels).
+/// One decoded HD frame as the decoder made it: YCbCr planes (BT.601
+/// studio range), converted on the GPU by the renderer.
 #[derive(Debug, Clone)]
 pub struct HdFrame {
     pub index: u32,
     pub width: u32,
     pub height: u32,
-    pub rgba: Arc<Vec<u8>>,
+    pub pic: Arc<filmcraft_mpeg2v::Picture>,
+}
+
+impl HdFrame {
+    /// RGBA8 rows, alpha 0x80 (tools and tests).
+    pub fn rgba(&self) -> Vec<u8> {
+        to_rgba(&self.pic)
+    }
 }
 
 /// A movie being decoded ahead of playback.
@@ -120,32 +134,122 @@ pub struct HdMovie {
 /// Frames decoded ahead of the one asked for.
 const AHEAD: usize = 6;
 
+/// Closed GOPs decoded at once, each on its own thread (an HD frame takes
+/// a single decoder longer than a field lasts on slower CPUs).
+fn workers() -> usize {
+    std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(1, 4))
+}
+
+/// The stream cut at its sequence headers: (start, end, pictures before).
+/// The enhance step writes closed GOPs, each after its own sequence
+/// header, so every piece decodes on its own.
+pub fn segments(es: &[u8]) -> Vec<(usize, usize, u32)> {
+    let starts: Vec<usize> = es.windows(4).enumerate().filter(|(_, w)| *w == [0, 0, 1, 0xb3]).map(|(i, _)| i).collect();
+    if starts.is_empty() {
+        return vec![(0, es.len(), 0)];
+    }
+    let mut out = Vec::with_capacity(starts.len());
+    let mut before = 0u32;
+    for (k, &a) in starts.iter().enumerate() {
+        let a = if k == 0 { 0 } else { a };
+        let b = starts.get(k + 1).copied().unwrap_or(es.len());
+        out.push((a, b, before));
+        before += es[a..b].windows(4).filter(|w| *w == [0, 0, 1, 0]).count() as u32;
+    }
+    out
+}
+
 impl HdMovie {
     fn start(entry: HdEntry) -> Option<HdMovie> {
-        let data = std::fs::read(&entry.path).ok()?;
+        Self::start_at(entry, 0)
+    }
+
+    /// Starts decoding at the closed GOP holding frame `first` (frames
+    /// before it are not sent).
+    pub fn start_at(entry: HdEntry, first: u32) -> Option<HdMovie> {
+        if !entry.path.is_file() {
+            return None;
+        }
         let (tx, rx) = sync_channel(AHEAD);
+        let path = entry.path.clone();
         std::thread::Builder::new()
             .name("hd-movie".into())
             .spawn(move || {
-                let mut v = VideoStream::new();
-                v.push(&data);
-                drop(data);
-                let mut n = 0u32;
-                while let Some(pic) = v.next_picture(true) {
-                    let f = HdFrame {
-                        index: n,
-                        width: pic.width,
-                        height: pic.height,
-                        rgba: Arc::new(to_rgba(&pic)),
-                    };
-                    n += 1;
-                    if tx.send(f).is_err() {
-                        return; // the movie was dropped
+                // Read here, not on the caller's thread (a movie is a few
+                // hundred MB): the caller shows the original until frames come.
+                let Ok(data) = std::fs::read(&path) else { return };
+                let segs = segments(&data);
+                let from = segs.iter().rposition(|s| s.2 <= first).unwrap_or(0);
+                let segs = &segs[from..];
+                use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+                use std::sync::{Condvar, Mutex};
+                let next = AtomicUsize::new(0);
+                // Segments sent so far (workers stay a few ahead of it).
+                let sent = Mutex::new(0usize);
+                let cv = Condvar::new();
+                let stop = AtomicBool::new(false);
+                let done: Vec<Mutex<Option<Vec<filmcraft_mpeg2v::Picture>>>> = segs.iter().map(|_| Mutex::new(None)).collect();
+                let n_workers = workers();
+                std::thread::scope(|sc| {
+                    for _ in 0..n_workers {
+                        sc.spawn(|| loop {
+                            let i = next.fetch_add(1, Ordering::SeqCst);
+                            if i >= segs.len() {
+                                return;
+                            }
+                            {
+                                let mut s = sent.lock().unwrap_or_else(|e| e.into_inner());
+                                while i > *s + n_workers + 1 && !stop.load(Ordering::SeqCst) {
+                                    s = cv.wait(s).unwrap_or_else(|e| e.into_inner());
+                                }
+                            }
+                            if stop.load(Ordering::SeqCst) {
+                                return;
+                            }
+                            let (a, b, _) = segs[i];
+                            let mut v = VideoStream::new();
+                            v.push(&data[a..b]);
+                            let mut pics = Vec::new();
+                            while let Some(p) = v.next_picture(true) {
+                                pics.push(p);
+                            }
+                            *done[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(pics);
+                            cv.notify_all();
+                        });
                     }
-                }
+                    // In order, to the player.
+                    'send: for (i, seg) in segs.iter().enumerate() {
+                        let pics = loop {
+                            if let Some(p) = done[i].lock().unwrap_or_else(|e| e.into_inner()).take() {
+                                break p;
+                            }
+                            let s = sent.lock().unwrap_or_else(|e| e.into_inner());
+                            let _ = cv.wait_timeout(s, std::time::Duration::from_millis(5));
+                        };
+                        for (k, pic) in pics.into_iter().enumerate() {
+                            let index = seg.2 + k as u32;
+                            if index < first {
+                                continue;
+                            }
+                            let f = HdFrame { index, width: pic.width, height: pic.height, pic: Arc::new(pic) };
+                            if tx.send(f).is_err() {
+                                break 'send; // the movie was dropped
+                            }
+                        }
+                        *sent.lock().unwrap_or_else(|e| e.into_inner()) = i + 1;
+                        cv.notify_all();
+                    }
+                    stop.store(true, Ordering::SeqCst);
+                    cv.notify_all();
+                });
             })
             .ok()?;
         Some(HdMovie { entry, rx, held: None, done: false })
+    }
+
+    /// The newest frame taken from the decoder.
+    pub fn held(&self) -> Option<u32> {
+        self.held.as_ref().map(|h| h.index)
     }
 
     /// Frame `n` (2 x picture + half) if decoded, else the newest decoded

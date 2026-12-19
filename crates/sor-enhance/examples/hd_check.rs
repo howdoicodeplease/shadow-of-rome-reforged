@@ -29,13 +29,14 @@ fn main() {
     let mut n_dec = 0;
     for k in [0u32, 1, 2, 57, 58, 120, e.frames - 2, e.frames - 1] {
         let f = m.frame_blocking(k).expect("frame").clone();
+        let rgba = f.rgba();
         n_dec = k;
         // HD -> 512x160 by box average, against fields k-1, k, k+1.
         let (w, h) = (f.width as usize, f.height as usize);
         let small = |x: usize, y: usize, c: usize| {
             let (x0, x1, y0, y1) = (x * w / 512, (x + 1) * w / 512, y * h / 160, (y + 1) * h / 160);
             let mut s = 0u32; let mut n = 0;
-            for yy in y0..y1 { for xx in x0..x1 { s += f.rgba[(yy * w + xx) * 4 + c] as u32; n += 1; } }
+            for yy in y0..y1 { for xx in x0..x1 { s += rgba[(yy * w + xx) * 4 + c] as u32; n += 1; } }
             s / n
         };
         let mut row = format!("frame {k:4}:");

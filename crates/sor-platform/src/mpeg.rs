@@ -176,6 +176,136 @@ pub struct Mpeg {
     picture: Option<PictureJob>,
     /// Pictures decoded, for the host's statistics.
     pub pictures: u64,
+    /// The PC way (`movies` native): pictures go to the renderer as they
+    /// come out of the decoder ([`Mpeg::shown`]) and are not written into
+    /// guest memory as IPU macroblocks. Off = the PS2 way (the game's
+    /// buffer gets the macroblocks it would have had from the IPU).
+    pub host_pictures: bool,
+    /// The last pictures decoded, by the guest buffer they were asked into
+    /// (the game alternates buffers).
+    recent: VecDeque<std::sync::Arc<HostPicture>>,
+    /// Movies by the start of their video stream (see [`movie_key`]).
+    pub movie_ids: std::sync::Arc<std::collections::HashMap<u64, (u8, u16)>>,
+    /// The movie playing (bank, index), when [`Mpeg::movie_ids`] knows it.
+    pub movie: Option<(u8, u16)>,
+    /// The first [`KEY_BYTES`] video bytes of the stream (to know it).
+    head: Vec<u8>,
+}
+
+/// A decoded picture as the decoder gave it (YCbCr planes).
+#[derive(Debug)]
+pub struct HostPicture {
+    /// The guest buffer it was asked into, and its size in macroblocks
+    /// (the game uploads from there: `image` in `Cms_MovieSetImage`).
+    pub buf: u32,
+    pub mb: [u32; 2],
+    pub width: u32,
+    pub height: u32,
+    pub chroma: [u32; 2],
+    pub y: Vec<u8>,
+    pub cb: Vec<u8>,
+    pub cr: Vec<u8>,
+    /// The stream's picture count when it came out (1 = first).
+    pub number: u32,
+    pub movie: Option<(u8, u16)>,
+}
+
+impl HostPicture {
+    /// The field `Cms_MovieSetImage` uploads from `image`: the game sends
+    /// the top `mb_rows / 2` macroblocks of each column from `buf` (top
+    /// field) or from half a column further (bottom field). Rows of a
+    /// field in luma and chroma planes: `(y, cb, cr, half)`.
+    pub fn field_at(&self, image: u32) -> Option<(u8, FieldPlanes)> {
+        let off = image.wrapping_sub(self.buf);
+        let size = self.mb[0] * self.mb[1] * 0x400;
+        if off >= size {
+            return None;
+        }
+        let rows = self.mb[1] / 2;
+        let half = u8::from((off / 0x400) % self.mb[1].max(1) >= rows && rows > 0);
+        let h = self.height / 2;
+        let ch = self.chroma[1] / 2;
+        let (y0, c0) = (u32::from(half) * h, u32::from(half) * ch);
+        let w = self.width as usize;
+        let cw = self.chroma[0] as usize;
+        let y = self.y[y0 as usize * w..(y0 + h) as usize * w].to_vec();
+        let cb = self.cb[c0 as usize * cw..(c0 + ch) as usize * cw].to_vec();
+        let cr = self.cr[c0 as usize * cw..(c0 + ch) as usize * cw].to_vec();
+        Some((half, FieldPlanes { width: self.width, height: h, chroma: [self.chroma[0], ch], y, cb, cr }))
+    }
+}
+
+/// One field of a picture: YCbCr planes.
+#[derive(Debug, Clone)]
+pub struct FieldPlanes {
+    pub width: u32,
+    pub height: u32,
+    pub chroma: [u32; 2],
+    pub y: Vec<u8>,
+    pub cb: Vec<u8>,
+    pub cr: Vec<u8>,
+}
+
+/// Video bytes a movie is known by.
+pub const KEY_BYTES: usize = 4096;
+
+/// A movie's key: FNV-1a of the first [`KEY_BYTES`] bytes of its video
+/// elementary stream (what the game feeds the IPU first).
+pub fn movie_key(es: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in &es[..es.len().min(KEY_BYTES)] {
+        h = (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+    }
+    h
+}
+
+/// The key of a `.pss` file's movie from its first bytes (`None` when
+/// fewer than [`KEY_BYTES`] video bytes are in `data`).
+pub fn pss_key(data: &[u8]) -> Option<u64> {
+    let mut es = Vec::with_capacity(KEY_BYTES);
+    let mut p = 0;
+    while es.len() < KEY_BYTES {
+        match next_packet(&data[p..]) {
+            Packet::Incomplete | Packet::End => return None,
+            Packet::Skip(k) | Packet::Junk(k) => p += k,
+            Packet::Pes { len, stream_id, payload, .. } => {
+                if (0xe0..=0xef).contains(&stream_id) {
+                    es.extend_from_slice(&data[p + payload..p + len]);
+                }
+                p += len;
+            }
+        }
+    }
+    Some(movie_key(&es))
+}
+
+/// Keys of the movies in `game/IMAGE0..2/NNNN.pss` (reads 256 KiB of each).
+pub fn movie_ids(game: &std::path::Path) -> std::collections::HashMap<u64, (u8, u16)> {
+    use std::io::Read;
+    let mut out = std::collections::HashMap::new();
+    for bank in 0u8..=2 {
+        let Ok(rd) = std::fs::read_dir(game.join(format!("IMAGE{bank}"))) else { continue };
+        for e in rd.flatten() {
+            let p = e.path();
+            if !p.extension().is_some_and(|x| x.eq_ignore_ascii_case("pss")) {
+                continue;
+            }
+            let Some(index) = p.file_stem().and_then(|s| s.to_str()).and_then(|s| s.parse::<u16>().ok()) else { continue };
+            let mut buf = vec![0u8; 256 * 1024];
+            let Ok(mut f) = std::fs::File::open(&p) else { continue };
+            let mut n = 0;
+            while n < buf.len() {
+                match f.read(&mut buf[n..]) {
+                    Ok(0) | Err(_) => break,
+                    Ok(k) => n += k,
+                }
+            }
+            if let Some(k) = pss_key(&buf[..n]) {
+                out.insert(k, (bank, index));
+            }
+        }
+    }
+    out
 }
 
 impl std::fmt::Debug for Mpeg {
@@ -184,6 +314,7 @@ impl std::fmt::Debug for Mpeg {
             .field("streams", &self.streams.len())
             .field("ipu", &self.ipu.len())
             .field("pictures", &self.pictures)
+            .field("movie", &self.movie)
             .finish_non_exhaustive()
     }
 }
@@ -210,12 +341,18 @@ impl Mpeg {
                 }
                 self.streams.insert(mp, Stream::new(work, size));
                 self.ipu.clear();
+                self.head.clear();
+                self.movie = None;
+                self.recent.clear();
                 u64::from(mp)
             }
             SCE_MPEG_INIT => 0,
             SCE_MPEG_DELETE => {
                 self.streams.remove(&u(0));
                 self.ipu.clear();
+                self.head.clear();
+                self.movie = None;
+                self.recent.clear();
                 0
             }
             SCE_MPEG_RESET => {
@@ -228,6 +365,10 @@ impl Mpeg {
                 }
                 mem.write_u32(mp.wrapping_add(MP_FRAME_COUNT), 0);
                 self.ipu.clear();
+                // A restart from the top is the same movie again; anything
+                // else is told by its first bytes.
+                self.head.clear();
+                self.recent.clear();
                 0
             }
             SCE_MPEG_IS_END => {
@@ -268,6 +409,21 @@ impl Mpeg {
     pub fn ipu_dma(&mut self, data: &[u8]) {
         self.ipu.extend_from_slice(data);
         self.ipu_total += data.len() as u64;
+        if self.head.len() < KEY_BYTES {
+            let n = (KEY_BYTES - self.head.len()).min(data.len());
+            self.head.extend_from_slice(&data[..n]);
+            if self.head.len() == KEY_BYTES {
+                if let Some(&id) = self.movie_ids.get(&movie_key(&self.head)) {
+                    self.movie = Some(id);
+                }
+            }
+        }
+    }
+
+    /// The picture the game uploads from guest address `image`
+    /// (`Cms_MovieSetImage`), as the decoder made it.
+    pub fn shown(&self, image: u32) -> Option<&std::sync::Arc<HostPicture>> {
+        self.recent.iter().rev().find(|p| image.wrapping_sub(p.buf) < p.mb[0] * p.mb[1] * 0x400)
     }
 
     /// `sceMpegDemuxPssRing(mp, start, size, ring, ring_size)`. Start with
@@ -391,19 +547,41 @@ impl Mpeg {
         // more to send (end of file, or it is stopping the movie).
         let starved = job.dry_calls >= 2;
         if let Some(pic) = s.video.next_picture(starved) {
+            let pts = pic.pts;
             s.frame_count += 1;
-            write_picture(mem, &pic, job.buf, job.mb_count);
-            mem.write_u32(mp + MP_WIDTH, pic.width.next_multiple_of(16));
-            mem.write_u32(mp + MP_HEIGHT, pic.height.next_multiple_of(16));
+            if !self.host_pictures {
+                write_picture(mem, &pic, job.buf, job.mb_count);
+            }
+            let hp = HostPicture {
+                buf: job.buf,
+                mb: [pic.width.div_ceil(16), pic.height.div_ceil(16)],
+                width: pic.width,
+                height: pic.height,
+                chroma: [pic.chroma_width(), pic.chroma_height()],
+                number: s.frame_count as u32,
+                movie: self.movie,
+                y: pic.y,
+                cb: pic.cb,
+                cr: pic.cr,
+            };
+            let pic_w = hp.width;
+            let pic_h = hp.height;
+            self.recent.retain(|p| p.buf != hp.buf);
+            self.recent.push_back(std::sync::Arc::new(hp));
+            while self.recent.len() > 4 {
+                self.recent.pop_front();
+            }
+            mem.write_u32(mp + MP_WIDTH, pic_w.next_multiple_of(16));
+            mem.write_u32(mp + MP_HEIGHT, pic_h.next_multiple_of(16));
             mem.write_u32(mp + MP_FRAME_COUNT, s.frame_count as u32);
-            mem.write_u64(mp + MP_PTS, pic.pts as u64);
-            mem.write_u64(mp + MP_DTS, pic.pts as u64);
+            mem.write_u64(mp + MP_PTS, pts as u64);
+            mem.write_u64(mp + MP_DTS, pts as u64);
             self.pictures += 1;
             if self.pictures % 30 == 1 && std::env::var_os("SOR_MPEG_LOG").is_some() {
                 eprintln!(
                     "[mpeg] picture {} ({}x{}) of stream {mp:#x}, {} MB to {:#x} (room for {}), ipu {} bytes",
-                    s.frame_count, pic.width, pic.height,
-                    (pic.width.div_ceil(16) * pic.height.div_ceil(16)), job.buf, job.mb_count, ipu_total
+                    s.frame_count, pic_w, pic_h,
+                    (pic_w.div_ceil(16) * pic_h.div_ceil(16)), job.buf, job.mb_count, ipu_total
                 );
             }
             return Step::Return(0);
@@ -698,6 +876,36 @@ pub fn ycbcr_to_rgb(y: u8, cb: u8, cr: u8) -> (u8, u8, u8) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_picture_fields_follow_the_upload_address() {
+        // 32x64 picture: 2x4 macroblocks, fields of 2 macroblock rows.
+        let (w, h) = (32u32, 64u32);
+        let y: Vec<u8> = (0..w * h).map(|i| (i / w) as u8).collect();
+        let c: Vec<u8> = (0..(w / 2) * (h / 2)).map(|i| (i / (w / 2)) as u8).collect();
+        let p = HostPicture { buf: 0x1000, mb: [2, 4], width: w, height: h, chroma: [w / 2, h / 2], y, cb: c.clone(), cr: c, number: 1, movie: None };
+        let (half, f) = p.field_at(0x1000).unwrap();
+        assert_eq!((half, f.height, f.y[0], f.cb[0]), (0, 32, 0, 0));
+        // Half a column further down: the bottom field.
+        let (half, f) = p.field_at(0x1000 + 2 * 0x400).unwrap();
+        assert_eq!((half, f.height, f.y[0], f.cb[0], f.chroma), (1, 32, 32, 16, [16, 16]));
+        assert!(p.field_at(0x1000 + 8 * 0x400).is_none());
+    }
+
+    #[test]
+    fn movies_are_known_by_their_first_video_bytes() {
+        // Two PES packets of video (stream 0xe0) in a pack-less stream.
+        let es: Vec<u8> = (0..KEY_BYTES as u32 + 100).map(|i| (i * 7) as u8).collect();
+        let mut pss = Vec::new();
+        for part in es.chunks(3000) {
+            pss.extend_from_slice(&[0, 0, 1, 0xe0]);
+            pss.extend_from_slice(&((part.len() + 3) as u16).to_be_bytes());
+            pss.extend_from_slice(&[0x80, 0, 0]);
+            pss.extend_from_slice(part);
+        }
+        assert_eq!(pss_key(&pss), Some(movie_key(&es)));
+        assert_eq!(pss_key(&pss[..2000]), None);
+    }
 
     #[test]
     fn pack_and_pes_parse() {

@@ -213,6 +213,11 @@ pub struct Machine {
     /// Native renderer capture (see [`native`]); `None` unless `SOR_NATIVE`
     /// turns a system on.
     pub native: Option<native::Capture>,
+    /// Movies the PC way (F1 Movies, not "PS2 way"): the decoder hands its
+    /// pictures to the native movie item (`native::movie_item`) instead of
+    /// writing IPU macroblocks into guest memory. Only while the native
+    /// capture owns movies; otherwise the PS2 way.
+    pub pc_movies: bool,
     /// Who wrote each line of guest memory (see [`writers`]); `None`
     /// unless a tool or `SOR_WRITERS` turns it on.
     pub writers: Option<Box<writers::Writers>>,
@@ -525,6 +530,7 @@ impl Machine {
             cam_tick_no: 0,
             hooks: None,
             native: None,
+            pc_movies: false,
             writers: None,
         }
     }
@@ -1208,7 +1214,10 @@ impl Ctx {
                 // Builders only read; their reads must not count towards the
                 // game's spin detection (that would change its timing).
                 let quiet = self.quiet_reads;
-                let item = build(self, int);
+                let item = match self.movie_from_decoder(addr, int) {
+                    Some(item) => Some(item),
+                    None => build(self, int),
+                };
                 self.quiet_reads = quiet;
                 let m = self.m();
                 m.plat.hw.take_dma_writes();
@@ -1233,6 +1242,18 @@ impl Ctx {
             }
             None => was,
         }
+    }
+
+    /// `Cms_MovieSetImage`: the field it uploads, straight from the
+    /// decoder's picture (no macroblocks read back), when the decoder
+    /// still holds it.
+    fn movie_from_decoder(&mut self, addr: u32, int: &[u64]) -> Option<sor_native::Item> {
+        if addr != native::MOVIE_SET_IMAGE || !self.m().pc_movies {
+            return None;
+        }
+        let image = *int.get(1)? as u32;
+        let pic = self.m().plat.mpeg.shown(image)?.clone();
+        native::movie_item(&pic, image)
     }
 
     fn native_end(&mut self, addr: u32) {
@@ -1686,6 +1707,8 @@ impl Ctx {
             let step = if addr == mpeg::SCE_MPEG_DEMUX_PSS_RING {
                 m.plat.mpeg.demux_step(&mut m.ram, int, ret)
             } else {
+                m.plat.mpeg.host_pictures = m.pc_movies
+                    && m.native.as_ref().is_some_and(|c| c.switches.get(sor_native::System::Movie) != sor_native::Mode::Gs);
                 m.plat.mpeg.picture_step(&mut m.ram, int, ret)
             };
             match step {
