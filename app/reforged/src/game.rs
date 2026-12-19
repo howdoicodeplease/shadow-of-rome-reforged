@@ -194,6 +194,10 @@ struct Game {
     clock: FixedStep,
     last: Instant,
     picture: Option<gpu::Texture>,
+    /// Where `picture` came from (perf test shots): tick, between, travel.
+    picture_src: &'static str,
+    /// Counts pictures put up (with `picture_src`).
+    picture_gen: u64,
     /// Extras: photo mode, background pause, screen shake (`modern_game`).
     modern: modern_game::State,
     /// The VR headset's thread (`crate::vr`), when VR is on and found.
@@ -573,6 +577,8 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         clock: FixedStep::original(),
         last: Instant::now(),
         picture: None,
+        picture_src: "none",
+        picture_gen: 0,
         modern,
         vr: None,
         vr_pulse: [0; 16],
@@ -2657,6 +2663,8 @@ impl Game {
                 self.travel_hold = true;
                 if let Some(p) = self.clean_picture.clone() {
                     self.picture = Some(p);
+                    self.picture_src = "travel";
+                    self.picture_gen += 1;
                 }
                 return true;
             }
@@ -2666,6 +2674,8 @@ impl Game {
             // From the map's first frame: the area's last clean picture.
             if let Some(p) = self.clean_picture.clone() {
                 self.picture = Some(p);
+                self.picture_src = "travel";
+                self.picture_gen += 1;
             }
         }
         self.travel_hold = hold;
@@ -3090,6 +3100,8 @@ impl Game {
                 // The game shows the frame before: this picture is alpha 0
                 // of the newest frame's in-betweens.
                 self.picture = p;
+                self.picture_src = "tick";
+                self.picture_gen += 1;
                 // In-betweens of the frame before that are still held: too late.
                 gpu.held.clear();
                 gpu.shown_key = self.inbetween.gen() as f64;
@@ -3120,6 +3132,8 @@ impl Game {
             let (_, k, p) = gpu.held.drain(..=i).last().expect("found");
             if !self.travel_hold {
                 self.picture = Some(p);
+                self.picture_src = "between";
+                self.picture_gen += 1;
                 gpu.shown_key = k;
                 self.timing.shown();
             }
@@ -4110,14 +4124,49 @@ struct PerfTest {
     seconds: f64,
     phase: u8,
     since: std::time::Instant,
+    /// `SOR_PERF_SHOTS=N`: the first N pictures shown from 3 s after the
+    /// snapshot loads, saved small to `perf-shots\` with their mean
+    /// brightness (flicker checks of the real present path).
+    shots: u32,
+    shot_n: u32,
+    shot_last: u64,
 }
 
 impl PerfTest {
     fn from_env() -> Option<PerfTest> {
         let v = std::env::var("SOR_PERF_TEST").ok()?;
         let (path, secs) = v.rsplit_once(',').unwrap_or((&v, "30"));
-        Some(PerfTest { snapshot: path.into(), seconds: secs.trim().parse().unwrap_or(30.0), phase: 0, since: std::time::Instant::now() })
+        let shots = std::env::var("SOR_PERF_SHOTS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+        Some(PerfTest { snapshot: path.into(), seconds: secs.trim().parse().unwrap_or(30.0), phase: 0, since: std::time::Instant::now(), shots, shot_n: 0, shot_last: 0 })
     }
+}
+
+/// One `SOR_PERF_SHOTS` picture: a quarter-size PNG and a log line with
+/// the mean brightness of the whole picture and of its middle.
+fn perf_shot(n: u32, src: &str, w: u32, h: u32, px: &[u8]) {
+    let (w, h) = (w as usize, h as usize);
+    if w < 4 || h < 4 || px.len() < w * h * 4 {
+        return;
+    }
+    let (sw, sh) = (w / 4, h / 4);
+    let mut small = vec![0u8; sw * sh * 4];
+    let (mut all, mut mid, mut mid_n) = (0f64, 0f64, 0f64);
+    for y in 0..sh {
+        for x in 0..sw {
+            let i = ((y * 4 + 2) * w + x * 4 + 2) * 4;
+            small[(y * sw + x) * 4..(y * sw + x) * 4 + 4].copy_from_slice(&px[i..i + 4]);
+            let l = (f64::from(px[i]) + f64::from(px[i + 1]) + f64::from(px[i + 2])) / 3.0;
+            all += l;
+            if (sw / 4..sw * 3 / 4).contains(&x) && (sh / 4..sh * 3 / 4).contains(&y) {
+                mid += l;
+                mid_n += 1.0;
+            }
+        }
+    }
+    let dir = std::path::Path::new("perf-shots");
+    let _ = std::fs::create_dir_all(dir);
+    let _ = crate::bugreport::write_png(&dir.join(format!("{n:04}-{src}.png")), sw as u32, sh as u32, &small);
+    println!("perf shot {n}: {src} {w}x{h} mean {:.1} middle {:.1}", all / (sw * sh) as f64, mid / mid_n.max(1.0));
 }
 
 impl Game {
@@ -4137,6 +4186,21 @@ impl Game {
                 let t = self.perf_test.as_mut().expect("checked");
                 t.phase = 1;
                 t.since = std::time::Instant::now();
+            }
+            1 if waited >= 3.0 && t.shot_n < t.shots && waited < t.seconds => {
+                let Some(tex) = self.picture.clone() else { return };
+                let key = self.picture_gen;
+                if key == t.shot_last {
+                    return;
+                }
+                let src = self.picture_src;
+                let Some(gpu) = self.gpu.as_mut() else { return };
+                let Some((w, h, px)) = gpu.rt.call(move |r| r.read_rgba(&tex)) else { return };
+                let t = self.perf_test.as_mut().expect("checked");
+                t.shot_last = key;
+                let n = t.shot_n;
+                t.shot_n += 1;
+                perf_shot(n, src, w, h, &px);
             }
             1 if waited >= t.seconds => {
                 for l in self.timing.stats.lines() {
