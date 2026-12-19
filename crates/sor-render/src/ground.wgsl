@@ -37,7 +37,22 @@ struct U {
     puffs: array<vec4<f32>, 64>,
     // Two entries per character: box low corner (xyz), high corner (xyz).
     chars: array<vec4<f32>, 64>,
+    // x, y: tile size (pixels), z: columns, w: 1 tiles on.
+    tile: vec4<f32>,
+    // Per tile: bits of the prints (0-31, 32-63, 64-95) and puffs that
+    // can touch it.
+    tiles: array<vec4<u32>, 576>,
 };
+
+// This pixel's tile bits (all set when tiles are off).
+fn tile_bits(p: vec2<f32>) -> vec4<u32> {
+    if (u.tile.w < 0.5) {
+        return vec4<u32>(0xffffffffu);
+    }
+    let t = vec2<u32>(p / u.tile.xy);
+    let i = min(t.y * u32(u.tile.z) + t.x, 575u);
+    return u.tiles[i];
+}
 
 @group(0) @binding(0) var<uniform> u: U;
 // The frame buffer (a copy of it).
@@ -295,13 +310,23 @@ struct Marks {
     g: vec2<f32>,
 };
 
-fn marks_at(w: vec3<f32>) -> Marks {
+fn marks_at(w: vec3<f32>, tb: vec4<u32>) -> Marks {
     var m: Marks;
     m.h = 0.0;
     m.g = vec2<f32>(0.0);
     let n = u32(u.counts.x);
     let up = up_vec();
-    for (var i = 0u; i < n; i = i + 1u) {
+    for (var word = 0u; word < 3u; word = word + 1u) {
+      var bits = tb[word];
+      loop {
+        if (bits == 0u) {
+            break;
+        }
+        let i = word * 32u + firstTrailingBit(bits);
+        bits = bits & (bits - 1u);
+        if (i >= n) {
+            break;
+        }
         let a = u.prints[i * 2u];
         let b = u.prints[i * 2u + 1u];
         let rel = w - a.xyz;
@@ -327,6 +352,7 @@ fn marks_at(w: vec3<f32>) -> Marks {
         // Gradient in local, then back to world x/z.
         let gl = vec2<f32>(hx - h0, hy - h0) / e * depth_k;
         m.g = m.g + f * gl.x + s * gl.y;
+      }
     }
     return m;
 }
@@ -400,12 +426,21 @@ fn dust_ground(i: u32) -> vec3<f32> {
 }
 
 // Front-to-back dust over the view ray: rgb premultiplied, a coverage.
-fn dust(dir: vec3<f32>, dist: f32) -> vec4<f32> {
+fn dust(dir: vec3<f32>, dist: f32, tb: vec4<u32>) -> vec4<f32> {
     var acc = vec4<f32>(0.0);
     let n = u32(u.counts.y);
     let e = u.eye.xyz;
     let up = up_vec();
-    for (var i = 0u; i < n; i = i + 1u) {
+    var bits = tb.w;
+    loop {
+        if (bits == 0u) {
+            break;
+        }
+        let i = firstTrailingBit(bits);
+        bits = bits & (bits - 1u);
+        if (i >= n) {
+            break;
+        }
         let a = u.puffs[i * 2u];
         let b = u.puffs[i * 2u + 1u];
         let oc = e - a.xyz;
@@ -447,6 +482,12 @@ fn dust(dir: vec3<f32>, dist: f32) -> vec4<f32> {
 fn fs_ground(i: VOut) -> @location(0) vec4<f32> {
     let ip = vec2<i32>(i.pos.xy);
     let s = textureLoad(src, ip, 0);
+    let tb = tile_bits(i.pos.xy);
+    // Nothing here: no marks or dust can touch this tile, and no wet
+    // ground (or debug view) needs every pixel.
+    if (u.wet.x < 0.5 && u.size.w < 0.5 && all(tb == vec4<u32>(0u))) {
+        return s;
+    }
     let p = i.pos.xy;
     let d = depth_load(ip);
     var c = to_linear(s.rgb);
@@ -497,11 +538,11 @@ fn fs_ground(i: VOut) -> @location(0) vec4<f32> {
             return vec4<f32>(clamp(vec3<f32>((w.y + 12.0) / 200.0 + 0.5, (w.x - 2700.0) / 1000.0 + 0.5, (w.z + 5600.0) / 1000.0 + 0.5), vec3<f32>(0.0), vec3<f32>(1.0)), s.a);
         }
         if (u.size.w > 2.5) {
-            let m = marks_at(w.xyz);
+            let m = marks_at(w.xyz, tb);
             return vec4<f32>(sandy(c) * flat_k, min(abs(m.h), 1.0), upness * 0.5 + 0.5, s.a);
         }
         if (u.wet.w > 0.5 && u.counts.x > 0.0) {
-            let m = marks_at(w.xyz);
+            let m = marks_at(w.xyz, tb);
             let k = sandy(c) * flat_k;
             if (k > 0.0 && (m.h != 0.0 || dot(m.g, m.g) > 0.0)) {
                 // Light across the dents: the sun's side lights, the far
@@ -571,7 +612,7 @@ fn fs_ground(i: VOut) -> @location(0) vec4<f32> {
     }
     // Dust in front of everything along the ray.
     if (u.counts.z > 0.5 && u.counts.y > 0.0) {
-        let dd = dust(dir, dist);
+        let dd = dust(dir, dist, tb);
         c = c * (1.0 - dd.a) + dd.rgb;
     }
     return vec4<f32>(to_display(c), s.a);

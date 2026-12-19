@@ -34,6 +34,8 @@ struct U {
     // The physical sky's clouds (`clouds_common.wgsl`); b.w 0 = sky off,
     // then the shadows use this pass's own cloud noise.
     clouds: Clouds,
+    // x: cloud shadows from the quarter-size map (1) or per pixel (0).
+    extra: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: U;
@@ -47,6 +49,8 @@ struct U {
 // Half size: rgb in-scattered light (linear), a transmittance (fs_apply);
 // or the ray-traced lit fraction in r (fs_march).
 @group(0) @binding(5) var vol: texture_2d<f32>;
+// Quarter size: sun light through the clouds (r), from fs_cloud.
+@group(0) @binding(6) var cloud_map: texture_2d<f32>;
 
 struct VOut {
     @builtin(position) pos: vec4<f32>,
@@ -257,6 +261,21 @@ fn fs_march(i: VOut) -> @location(0) vec4<f32> {
     return vec4<f32>(acc, tr);
 }
 
+// Quarter-size cloud shadow map: the sun light through the clouds at
+// the surface under each texel (1 for sky).
+@fragment
+fn fs_cloud(i: VOut) -> @location(0) vec4<f32> {
+    let p = i.uv * u.size.xy;
+    let d = depth_load(vec2<i32>(p));
+    if (d > 0.0) {
+        let w = world_at(p, d);
+        if (w.w > 0.0 && length(w.xyz - u.eye.xyz) <= u.sun_col.w) {
+            return vec4<f32>(cloud_light(w.xyz), 0.0, 0.0, 1.0);
+        }
+    }
+    return vec4<f32>(1.0, 0.0, 0.0, 1.0);
+}
+
 // ---- The frame ----
 
 @fragment
@@ -283,7 +302,13 @@ fn fs_apply(i: VOut) -> @location(0) vec4<f32> {
     // Cloud shadows on the ground and walls (outdoors only).
     if (u.cloud.x > 0.5 && !is_sky) {
         let outdoor = outdoors();
-        let sh = 1.0 - cloud_light(w.xyz);
+        var light = 1.0;
+        if (u.extra.x > 0.5) {
+            light = textureSampleLevel(cloud_map, lin, i.uv, 0.0).r;
+        } else {
+            light = cloud_light(w.xyz);
+        }
+        let sh = 1.0 - light;
         c = c * (1.0 - sh * u.cloud.w * outdoor);
         if (u.march.w > 1.5) {
             return vec4<f32>(vec3<f32>(1.0 - sh), s.a);

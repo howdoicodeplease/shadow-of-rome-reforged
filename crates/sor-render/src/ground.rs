@@ -93,6 +93,11 @@ fn ground_of(steps: &[(f32, [f32; 3], u8)], now: f32, p: &[f32; 3]) -> Option<u8
 }
 
 const MAX_PRINTS: usize = 96;
+/// Screen tiles for the ground pass: each says which prints and puffs
+/// can touch it (bits), so a pixel only looks at those and pixels with
+/// none are skipped (or not drawn at all when wet ground is off).
+const TILE_COLS: usize = 32;
+const TILE_ROWS: usize = 18;
 const MAX_PUFFS: usize = 32;
 /// Characters' boxes the wet pass leaves dry (the nearest ones).
 const MAX_CHARS: usize = 32;
@@ -781,6 +786,32 @@ struct GroundU {
     puffs: [[f32; 4]; MAX_PUFFS * 2],
     /// Two entries per character: box low corner, high corner (world).
     chars: [[f32; 4]; MAX_CHARS * 2],
+    /// x, y: tile size (pixels), z: columns, w: 1 tiles on (else every
+    /// pixel looks at everything).
+    tile: [f32; 4],
+    /// Per tile: bits of prints 0-31, 32-63, 64-95 and of puffs 0-31.
+    tiles: [[u32; 4]; TILE_COLS * TILE_ROWS],
+}
+
+/// Screen rectangle (pixels: x0, y0, x1, y1) of a world box around `c`
+/// with half sizes `h`; `None` when part of it is behind the eye (then it
+/// may cover anything).
+fn screen_box(pfw: &[[f32; 4]; 4], c: [f32; 3], h: [f32; 3]) -> Option<[f32; 4]> {
+    let mut r = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+    for k in 0..8 {
+        let p = [
+            c[0] + if k & 1 == 0 { -h[0] } else { h[0] },
+            c[1] + if k & 2 == 0 { -h[1] } else { h[1] },
+            c[2] + if k & 4 == 0 { -h[2] } else { h[2] },
+        ];
+        let q = m4::transform(pfw, [p[0], p[1], p[2], 1.0]);
+        if q[3] <= 1e-3 {
+            return None;
+        }
+        let (x, y) = (q[0] / q[3], q[1] / q[3]);
+        r = [r[0].min(x), r[1].min(y), r[2].max(x), r[3].max(y)];
+    }
+    Some(r)
 }
 
 /// The outdoor memory read back to the CPU (for the ray/path tracers'
@@ -834,6 +865,9 @@ pub(crate) struct Ground {
     /// instance can come as several sets: every part counts).
     char_boxes: Vec<([f32; 3], [f32; 3])>,
     pub outdoor: OutdoorReadback,
+    /// The part of the frame the last ground pass drew (x, y, w, h), for
+    /// the colour copy after it; `None`: nothing drawn.
+    drawn: Option<[u32; 4]>,
 }
 
 /// The sky distance: beyond it a texel counts as sky.
@@ -973,8 +1007,18 @@ impl Renderer {
     /// changed it).
     pub(crate) fn world_recopy(&mut self, enc: &mut gpu::CommandEncoder, v: &View) {
         let (Some(t), Some(s)) = (self.targets.get(&v.key), self.ground.scratch.as_ref()) else { return };
-        let ext = gpu::Extent3d { width: v.w, height: v.h, depth_or_array_layers: 1 };
-        enc.copy_texture_to_texture(t.tex.as_image_copy(), s.colour.as_image_copy(), ext);
+        // Only what the ground pass drew changed.
+        let Some(r) = self.ground.drawn else { return };
+        if r[2] == 0 || r[3] == 0 {
+            return;
+        }
+        let ext = gpu::Extent3d { width: r[2], height: r[3], depth_or_array_layers: 1 };
+        let origin = gpu::Origin3d { x: r[0], y: r[1], z: 0 };
+        let mut src = t.tex.as_image_copy();
+        src.origin = origin;
+        let mut dst = s.colour.as_image_copy();
+        dst.origin = origin;
+        enc.copy_texture_to_texture(src, dst, ext);
     }
 
     /// Ground effects, volumetric light and cloud shadows into this
@@ -1018,19 +1062,23 @@ impl Renderer {
             }
         }
         self.ground.frame_no = self.ground.frame_no.wrapping_add(1);
+        self.gmark(enc, "world fx: copies");
         // The sky colour and share: always (the volume pass reads it too).
         if !self.ground_pass(enc, &v, &fx, true) {
             return;
         }
         self.outdoor_readback(enc);
+        self.gmark(enc, "world fx: sky");
         if fx.ground_on() {
             self.ground_pass(enc, &v, &fx, false);
+            self.gmark(enc, "world fx: ground");
             if fx.volume > 0 || fx.cloud_shadows {
                 self.world_recopy(enc, &v);
             }
         }
         if fx.volume > 0 || fx.cloud_shadows {
             self.volume_run(enc, &v, &fx);
+            self.gmark(enc, "world fx: volume");
         }
         self.fb_copy = None;
         self.work[0] += 1;
@@ -1127,28 +1175,90 @@ impl Renderer {
         u.size = [v.w as f32, v.h as f32, now % 3600.0, view];
         let steps = if fx.wet >= 2 { 24.0 } else { 14.0 };
         u.wet = [fx.wet as f32, 1.0, steps, fx.footprints as u32 as f32];
-        // The nearest prints (to the eye), faded with age.
-        let mut prints: Vec<&Print> = tr.prints.iter().collect();
-        prints.sort_by(|a, b| dist2h(&a.pos, &v.eye).total_cmp(&dist2h(&b.pos, &v.eye)));
+        let tiles_on = !sky_only && !std::env::var("SOR_GROUND_TILES").is_ok_and(|x| x == "0");
+        let (sw, sh) = (v.w as f32, v.h as f32);
+        let on_screen = |b: &Option<[f32; 4]>| b.is_none_or(|r| r[2] >= 0.0 && r[3] >= 0.0 && r[0] < sw && r[1] < sh);
+        // The nearest prints (to the eye) on screen, faded with age.
+        // A mark reaches 2 sizes + 20 along the ground, 30 up and down.
+        let pbox = |p: &Print| {
+            let e = p.size * 2.0 + 20.0;
+            screen_box(&v.pfw, p.pos, [e, 30.0, e])
+        };
+        let mut prints: Vec<(&Print, Option<[f32; 4]>)> = tr.prints.iter().map(|p| (p, pbox(p))).filter(|(_, b)| !tiles_on || on_screen(b)).collect();
+        prints.sort_by(|a, b| dist2h(&a.0.pos, &v.eye).total_cmp(&dist2h(&b.0.pos, &v.eye)));
         let np = prints.len().min(MAX_PRINTS);
-        for (i, p) in prints.iter().take(np).enumerate() {
+        let mut boxes: Vec<(usize, Option<[f32; 4]>)> = Vec::new();
+        for (i, (p, bx)) in prints.iter().take(np).enumerate() {
+            boxes.push((i, *bx));
             let age = now - p.born;
             let alpha = 1.0 - smoothstep(PRINT_LIFE - PRINT_FADE, PRINT_LIFE, age);
             u.prints[i * 2] = [p.pos[0], p.pos[1], p.pos[2], p.size];
             u.prints[i * 2 + 1] = [p.dir[0], p.dir[1], p.kind as f32, alpha.max(0.01) * p.side];
         }
-        let mut puffs: Vec<&Puff> = tr.puffs.iter().collect();
+        let radius = |p: &Puff| {
+            let t = ((now - p.born) / p.life).clamp(0.0, 1.0);
+            (t, p.r0 + (p.r1 - p.r0) * (1.0 - (1.0 - t) * (1.0 - t)))
+        };
+        let mut puffs: Vec<(&Puff, Option<[f32; 4]>)> =
+            tr.puffs.iter().map(|p| (p, screen_box(&v.pfw, p.pos, [radius(p).1; 3]))).filter(|(_, b)| !tiles_on || on_screen(b)).collect();
         puffs.sort_by(|a, b| {
-            let da = sub(a.pos, v.eye);
-            let db = sub(b.pos, v.eye);
+            let da = sub(a.0.pos, v.eye);
+            let db = sub(b.0.pos, v.eye);
             dot(da, da).total_cmp(&dot(db, db))
         });
         let nf = puffs.len().min(MAX_PUFFS);
-        for (i, p) in puffs.iter().take(nf).enumerate() {
-            let t = ((now - p.born) / p.life).clamp(0.0, 1.0);
-            let r = p.r0 + (p.r1 - p.r0) * (1.0 - (1.0 - t) * (1.0 - t));
+        for (i, (p, bx)) in puffs.iter().take(nf).enumerate() {
+            let (t, r) = radius(p);
             u.puffs[i * 2] = [p.pos[0], p.pos[1], p.pos[2], r];
             u.puffs[i * 2 + 1] = [p.density, t, p.seed, 0.0];
+            boxes.push((96 + i, *bx));
+        }
+        // Tiles: which prints / puffs can touch each; the union of the
+        // tiles that have any (the pass draws only there when wet ground is
+        // off and no debug view is on).
+        let full_pass = !tiles_on || fx.wet > 0 || view > 0.0;
+        let mut drawn: Option<[u32; 4]> = None;
+        if tiles_on {
+            let (tw, th) = ((v.w as usize).div_ceil(TILE_COLS).max(1), (v.h as usize).div_ceil(TILE_ROWS).max(1));
+            u.tile = [tw as f32, th as f32, TILE_COLS as f32, 1.0];
+            let mut lo = [usize::MAX; 2];
+            let mut hi = [0usize; 2];
+            for (bit, bx) in &boxes {
+                let (c0, r0, c1, r1) = match bx {
+                    // Grown a little for the shader's 1-pixel neighbours.
+                    Some(r) => (
+                        ((r[0] - 2.0).max(0.0) as usize / tw).min(TILE_COLS - 1),
+                        ((r[1] - 2.0).max(0.0) as usize / th).min(TILE_ROWS - 1),
+                        ((r[2] + 2.0).clamp(0.0, sw - 1.0) as usize / tw).min(TILE_COLS - 1),
+                        ((r[3] + 2.0).clamp(0.0, sh - 1.0) as usize / th).min(TILE_ROWS - 1),
+                    ),
+                    None => (0, 0, TILE_COLS - 1, TILE_ROWS - 1),
+                };
+                for ty in r0..=r1 {
+                    for tx in c0..=c1 {
+                        u.tiles[ty * TILE_COLS + tx][bit / 32] |= 1 << (bit % 32);
+                    }
+                }
+                lo = [lo[0].min(c0), lo[1].min(r0)];
+                hi = [hi[0].max(c1), hi[1].max(r1)];
+            }
+            if lo[0] != usize::MAX {
+                let x0 = (lo[0] * tw) as u32;
+                let y0 = (lo[1] * th) as u32;
+                let x1 = (((hi[0] + 1) * tw) as u32).min(v.w);
+                let y1 = (((hi[1] + 1) * th) as u32).min(v.h);
+                drawn = Some([x0, y0, x1 - x0, y1 - y0]);
+            }
+        }
+        if !sky_only {
+            if full_pass {
+                drawn = Some([0, 0, v.w, v.h]);
+            } else if drawn.is_none() {
+                // Nothing on screen and no wet ground: no pass at all.
+                self.ground.drawn = None;
+                return true;
+            }
+            self.ground.drawn = drawn;
         }
         if sky_only {
             if let Some(s) = self.ground.scratch.as_mut() {
@@ -1193,7 +1303,8 @@ impl Renderer {
         let ok = if sky_only {
             photo::pass(&device, l, enc, &mut *hook, FsShader::Ground, "fs_sky", (&skv, [3, 1], None), ub, &[(1, &cv), (3, &dv), (4, &prev)], true)
         } else {
-            let vp = Some([0.0, 0.0, v.w as f32, v.h as f32]);
+            let r = self.ground.drawn.unwrap_or([0, 0, v.w, v.h]);
+            let vp = Some([r[0] as f32, r[1] as f32, r[2] as f32, r[3] as f32]);
             photo::pass(&device, l, enc, &mut *hook, FsShader::Ground, "fs_ground", (&target_view, [v.tw, v.th], vp), ub, &[(1, &cv), (3, &dv), (4, &skv)], true)
         };
         if !ok && !self.ground.warned {

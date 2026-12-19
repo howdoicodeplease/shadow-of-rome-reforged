@@ -47,6 +47,8 @@ struct VolumeU {
     cloud: [f32; 4],
     cloud2: [f32; 4],
     clouds: [[f32; 4]; 3],
+    /// x: cloud shadows from the quarter-size map (1) or per pixel (0).
+    extra: [f32; 4],
 }
 
 /// Volume state between frames.
@@ -63,6 +65,8 @@ pub(crate) struct Volume {
     /// game's footsteps, else set once below the eye and kept until the
     /// camera cuts elsewhere, so moving the camera never moves the fog.
     floor: Option<f32>,
+    /// Quarter-size cloud shadow map (sun light through the clouds, r).
+    cloud_map: Option<(u32, u32, gpu::Texture)>,
     floor_eye: [f32; 3],
 }
 
@@ -171,8 +175,21 @@ impl Renderer {
         }
         u.cloud2 = [wind * 0.8, wind * 0.6, tune("scale").unwrap_or(1600.0), (level > 0) as u32 as f32];
 
+        // Cloud shadows change slowly across the world: worked out at a
+        // quarter size and filtered up (SOR_CLOUD_SHADOW_FULL=1: per pixel).
+        let cloud_low = fx.cloud_shadows && !std::env::var("SOR_CLOUD_SHADOW_FULL").is_ok_and(|x| x == "1");
+        let (qw, qh) = ((v.w / 4).max(1), (v.h / 4).max(1));
+        if cloud_low && self.volume.cloud_map.as_ref().is_none_or(|c| c.0 != qw || c.1 != qh) {
+            self.volume.cloud_map = Some((qw, qh, photo::image(&device, "cloud shadow map", qw, qh, photo::FORMAT)));
+        }
+        u.extra = [cloud_low as u32 as f32, 0.0, 0.0, 0.0];
+        let ub_bytes = bytemuck::bytes_of(&u).to_vec();
         let Some(s) = self.ground.scratch.as_ref() else { return };
         let (cv, dv, skv) = (photo::view(&s.colour), photo::view(&s.depth), photo::view(&s.sky));
+        let cmv = match (&self.volume.cloud_map, cloud_low) {
+            (Some(c), true) => photo::view(&c.2),
+            _ => photo::view(self.volume.dummy.as_ref().expect("made above")),
+        };
         let (_, _, march, vis) = self.volume.sized.as_ref().expect("made above");
         let mv = photo::view(march);
         let visv = if rt { photo::view(vis) } else { photo::view(self.volume.dummy.as_ref().expect("made above")) };
@@ -181,15 +198,18 @@ impl Renderer {
         let Some(mut f) = crate::native_gs::fs_hook(&mut self.scene, &self.device, &self.queue) else { return };
         let hook: Hook = &mut f;
         let l = &mut self.volume.layouts;
-        let ub = bytemuck::bytes_of(&u);
+        let ub = &ub_bytes[..];
         let ok = (|| {
+            if cloud_low && !photo::pass(&device, l, enc, &mut *hook, FsShader::Volume, "fs_cloud", (&cmv, [qw, qh], None), ub, &[(1, &cv), (3, &dv), (4, &skv)], true) {
+                return false;
+            }
             if level > 0
                 && !photo::pass(&device, l, enc, &mut *hook, FsShader::Volume, "fs_march", (&mv, [hw, hh], None), ub, &[(1, &cv), (3, &dv), (4, &skv), (5, &visv)], true)
             {
                 return false;
             }
             let vp = Some([0.0, 0.0, v.w as f32, v.h as f32]);
-            photo::pass(&device, l, enc, &mut *hook, FsShader::Volume, "fs_apply", (&target_view, [v.tw, v.th], vp), ub, &[(1, &cv), (3, &dv), (4, &skv), (5, &mv)], true)
+            photo::pass(&device, l, enc, &mut *hook, FsShader::Volume, "fs_apply", (&target_view, [v.tw, v.th], vp), ub, &[(1, &cv), (3, &dv), (4, &skv), (5, &mv), (6, &cmv)], true)
         })();
         if !ok && !self.volume.warned {
             eprintln!("sor-render: volumetric light / cloud shadows: a pass could not be drawn natively; they stay off this frame");
