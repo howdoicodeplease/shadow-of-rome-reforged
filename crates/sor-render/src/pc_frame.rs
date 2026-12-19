@@ -555,6 +555,10 @@ impl Renderer {
                 }
             }
         }
+        // For bug reports (`pc_frame_text`): why ticks went the original way.
+        if (self.pc.ticks + self.pc.fallbacks.values().sum::<u64>()) % 30 == 0 {
+            *PC_TEXT.lock().unwrap_or_else(|e| e.into_inner()) = self.pc_stats();
+        }
     }
 
     /// Makes sure picture slot `slot` and the depth buffer exist at the
@@ -992,6 +996,14 @@ impl Renderer {
         let fb: Vec<String> = self.pc.fallbacks.iter().map(|(k, n)| format!("{k} {n}")).collect();
         format!("pc frame: {} ticks, {} between, original: {}", self.pc.ticks, self.pc.replays, if fb.is_empty() { "-".into() } else { fb.join(", ") })
     }
+}
+
+static PC_TEXT: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+/// The PC renderer's tick counts and the reasons ticks were drawn the
+/// original way, for bug reports. Empty before the first ticks.
+pub fn pc_frame_text() -> String {
+    PC_TEXT.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// What `pc_present_begin` swapped.

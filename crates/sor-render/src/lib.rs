@@ -84,6 +84,7 @@ pub fn xess_available() -> bool {
 }
 mod replay;
 mod pc_frame;
+pub use pc_frame::pc_frame_text;
 mod embers;
 mod fixtures;
 mod framegen;

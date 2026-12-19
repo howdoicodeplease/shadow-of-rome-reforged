@@ -245,6 +245,12 @@ fn write_report(root: &Path, game_dir: &Path, folder: &Path, name: &str, when: u
     if !gpu.is_empty() {
         let _ = writeln!(t, "{gpu}");
     }
+    // How many ticks the PC renderer drew, and why the others went the
+    // original way.
+    let pc = sor_render::pc_frame_text();
+    if !pc.is_empty() {
+        let _ = writeln!(t, "{pc}");
+    }
     let _ = writeln!(t, "\n[environment]");
     let mut env: Vec<(String, String)> = std::env::vars().filter(|(k, _)| k.starts_with("SOR_")).collect();
     env.sort();
