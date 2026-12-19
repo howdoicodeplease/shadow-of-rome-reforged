@@ -56,6 +56,8 @@ struct Args {
     native: Option<String>,
     frames: Option<u64>,
     from: u64,
+    /// Skip cutscenes (movies, in-engine events) before counting starts.
+    skip_movies: bool,
     list: Vec<u64>,
     /// Frames at which the machine is snapshotted and restored in place.
     resnap: Vec<u64>,
@@ -78,6 +80,8 @@ const USAGE: &str = "usage: ps2-census [SCENES.ini --scene NAME | --snap FILE | 
   --frames N      frames to run (default: the scene's)
   --warp F:PLACE  at frame F, the game's own door jump to PLACE (hex area[:door[:scene]]), from a snapshot
   --start PLACE   boot from the disc into a debug-tools place (hex area, door, scene; e.g. 71:0, 20:4:1)
+  --skip-movies   skip movies + in-engine cutscenes (the game's own skip) before --from;
+                  SOR_CENSUS_MASH=1 also taps Cross (text boxes after a cutscene)
   --from F        census counts frames F.. only (default 2: native claims start a frame after a load)
   --list F,..     write frame-NNNNN.txt: that frame's GS events in order (draws, uploads, native marks)
   --blame X,Y,W,H in the --list frames, mark the draws whose box covers that rectangle (GS pixels)
@@ -99,6 +103,7 @@ fn parse_args() -> Result<Args, String> {
         native: None,
         frames: None,
         from: 2,
+        skip_movies: false,
         list: Vec::new(),
         resnap: Vec::new(),
         blame: None,
@@ -124,6 +129,7 @@ fn parse_args() -> Result<Args, String> {
             "--elf" => a.elf = Some(need(&mut it, &k)?.into()),
             "--native" => a.native = Some(need(&mut it, &k)?),
             "--frames" => a.frames = Some(need(&mut it, &k)?.parse().map_err(|_| "--frames: number")?),
+            "--skip-movies" => a.skip_movies = true,
             "--from" => a.from = need(&mut it, &k)?.parse().map_err(|_| "--from: number")?,
             "--list" => {
                 for f in need(&mut it, &k)?.split(',') {
@@ -324,7 +330,20 @@ fn run(a: &Args) -> Result<(), String> {
     let mut lazy_last = [0u64; 4];
     for f in 0..p.frames {
         if let Some(m) = boot.machine() {
-            let buttons = p.presses.iter().filter(|q| q.0 <= f && f < q.0 + 6).fold(0u16, |acc, q| acc | q.1);
+            let mut buttons = p.presses.iter().filter(|q| q.0 <= f && f < q.0 + 6).fold(0u16, |acc, q| acc | q.1);
+            // --skip-movies: the game's own cutscene skip (movies and
+            // in-engine events, PC skip as in a game run) until counting.
+            if a.skip_movies {
+                m.skip_event = f < a.from;
+                // Text boxes after a cutscene: tap Cross too (SOR_CENSUS_MASH=1).
+                if f < a.from && f >= 30 && f % 20 < 3 && m.movie_quiet >= 4 && std::env::var_os("SOR_CENSUS_MASH").is_some() {
+                    buttons |= 0x40;
+                }
+                // A movie reads Start from the pad repeat word: tap it.
+                if f < a.from && m.movie_quiet < 4 && f % 12 < 3 {
+                    buttons |= 0x800;
+                }
+            }
             let mut input = sor_platform::pad::PadInput { buttons, ..Default::default() };
             for &(from, len, lx, ly) in &p.sticks {
                 if from <= f && f < from + len {

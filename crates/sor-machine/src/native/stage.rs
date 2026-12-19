@@ -20,9 +20,10 @@
 //!
 //! Parts on the normal programs (stage[0..3]) and their full-clipping
 //! versions (stage[4..7], parts whose sphere straddles the view, attr
-//! 0x40) are taken. Semi parts (attr 1), moving parts (attr 0x8000, their
-//! own matrices) and whole-model constant colour (stage[21]) stay on the
-//! GS path; only the chains of the parts taken are claimed. Models also
+//! 0x40) are taken, and moving parts (attr 0x8000) with the matrices of
+//! their own `MD_MOVE_SCR_PARTS_TRANS` packet (`SOR_NATIVE_STAGE_MOVING=0`
+//! leaves them on the GS path). Semi parts (attr 1) and whole-model
+//! constant colour (stage[21]) stay on the GS path; only the chains of the parts taken are claimed. Models also
 //! drawn by the water reflection go native with it when water is native
 //! (`mirror_entry`, the mirrored camera and program stage[11]/[12]);
 //! `SOR_NATIVE_MIRROR=0` leaves both passes of those on the GS path. A clipped part's per-frame scissor packet
@@ -141,6 +142,45 @@ fn native_stage_clip() -> bool {
     *ON.get_or_init(|| std::env::var("SOR_NATIVE_STAGE_CLIP").map_or(true, |v| v != "0"))
 }
 
+/// Moving stage parts (attr 0x8000) go native unless `SOR_NATIVE_STAGE_MOVING=0`.
+fn native_stage_moving() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOR_NATIVE_STAGE_MOVING").map_or(true, |v| v != "0"))
+}
+
+/// A moving part's own matrices, as `classSCR::entry` 0x223e30 sent them:
+/// its `MD_EX_MOVE_SCR` (ex parts work id 3, list at part work +0x20)
+/// holds `mWs` (+0x10) and `mWc` (+0x50), copied into the part's
+/// `MD_MOVE_SCR_PARTS_TRANS` packet (VU 0x3f0 Wc, 0x3f4 Ws) in front of
+/// its chain. `None` when entry did not link the part this frame (no ex
+/// work, or neither a unit matrix nor a `SCR_PARTS_MOVE` row for it).
+fn moving_matrices(g: &mut dyn Guest, model: u32, part: u32, p: u32) -> Option<([[f32; 4]; 4], [[f32; 4]; 4])> {
+    let mut q = g.read_u32(part + 0x20);
+    let mut n = 0;
+    while q != 0 && g.read_u32(q) != 3 {
+        q = g.read_u32(q + 4);
+        n += 1;
+        if n > 64 {
+            return None;
+        }
+    }
+    if q == 0 {
+        return None;
+    }
+    // MOD_HEAD +0x10: parts table, 0x50 a row; MOD_PARTS_TBL +0x18 mUnit.
+    let tbl = g.read_u32(model + 0x78) + 0x10 + p * 0x50;
+    let unit = g.read_u8(tbl + 0x18) as u32;
+    if unit & g.read_u32(model + 0x1c0) == 0 {
+        // classMODEL_SCR::mpParts_move (+0x1d0), mParts_move_num (+0x1d4):
+        // SCR_PARTS_MOVE rows of 0x50, part number at +0x40.
+        let (rows, num) = (g.read_u32(model + 0x1d0), g.read_u32(model + 0x1d4));
+        if rows == 0 || !(0..num.min(4096)).any(|i| g.read_u32(rows + i * 0x50 + 0x40) == p) {
+            return None;
+        }
+    }
+    Some((mat4(g, q + 0x50), mat4(g, q + 0x10)))
+}
+
 /// Semi-transparent stage parts go native unless `SOR_NATIVE_STAGE_SEMI=0`.
 fn native_stage_semi() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -214,7 +254,18 @@ pub(super) fn entry(g: &mut dyn Guest, int: &[u64], seen: &Seen) -> Option<Built
         // each on its own, so each becomes its own item, placed where the
         // GS draws it (as model semi parts).
         let semi = pa & 1 != 0 && native_stage_semi();
-        if pa & (0x800_0000 | 0x8000 | 0x1) & !(semi as u32) != 0 || seen.shadowed.contains(&(model, p)) {
+        // Moving parts (attr 0x8000): own matrices, each linked into the
+        // ordering table on its own; opaque ones, outside water reflections.
+        let moving = pa & 0x8000 != 0 && pa & 1 == 0 && native_stage_moving() && !seen.mirrored.contains(&this);
+        let moved = if moving {
+            match moving_matrices(g, model, part, p) {
+                Some(m) => Some(m),
+                None => continue,
+            }
+        } else {
+            None
+        };
+        if pa & (0x800_0000 | 0x8000 | 0x1) & !(semi as u32) & !(if moving { 0x8000 } else { 0 }) != 0 || seen.shadowed.contains(&(model, p)) {
             if pa & 0x800_0000 == 0 && !seen.shadowed.contains(&(model, p)) {
                 stage_why(g, part, wb, &format!("stage attr {:#x} vu {vu}", pa & 0x8001));
             }
@@ -256,7 +307,10 @@ pub(super) fn entry(g: &mut dyn Guest, int: &[u64], seen: &Seen) -> Option<Built
             part: PartKey { instance: model, part: p },
             mesh: key,
             program,
-            camera,
+            camera: match moved {
+                Some((wc, ws)) => Camera { wc, ws, ..camera },
+                None => camera,
+            },
             lights: if lit { StageLights { lc, lv } } else { StageLights::default() },
             alpha: g.read_u32(part + 0xe0) as u8,
             groups: mats,
@@ -268,6 +322,13 @@ pub(super) fn entry(g: &mut dyn Guest, int: &[u64], seen: &Seen) -> Option<Built
             groups: std::mem::take(&mut fails),
             ..draw.clone()
         });
+        if moved.is_some() {
+            // Its own item: marked where the GS draws it, and its camera
+            // kept by `late_camera` (instance bit 30).
+            let draws = std::iter::once(draw).chain(fail).collect();
+            semis.push(Built { item: Item::Stage(StageSet { instance: model | 0x4000_0000, draws }), claims: vec![range], meshes: Vec::new() });
+            continue;
+        }
         taken.push(p);
         if semi {
             let draws = std::iter::once(draw).chain(fail).collect();

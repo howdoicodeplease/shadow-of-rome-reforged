@@ -784,7 +784,9 @@ pub fn late_camera(frame: &mut NativeFrame, ram: &mut crate::mem::Ram) {
             }
             // The water's planar reflection (`stage::mirror_entry`) has its
             // own mirrored camera, sent in its packet.
-            Item::Stage(set) if set.instance & 0x8000_0000 != 0 => {}
+            // A moving stage part (`stage::entry`, instance bit 30) keeps
+            // the matrices its packet sent.
+            Item::Stage(set) if set.instance & 0xc000_0000 != 0 => {}
             Item::Stage(set) => {
                 for d in set.draws.iter_mut() {
                     d.camera.wc = wc;
