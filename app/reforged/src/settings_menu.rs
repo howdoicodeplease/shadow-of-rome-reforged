@@ -166,6 +166,8 @@ enum Item {
     FireEmbers,
     /// Stable lighting on/off (`Display::stable_lighting`).
     StableLighting,
+    /// Lamp and fire brightness, percent (`Display::lamp_bright`).
+    LampBrightness,
     /// Fire area lights on/off (`Display::fire_area`).
     FireArea,
     /// Dynamic light shadows Fast/Full (`Display::dyn_shadows_full`).
@@ -457,7 +459,7 @@ fn group_of(tab: usize, item: Item) -> Option<&'static str> {
             SetupPreset | GfxPreset | GfxQuality => "Graphics preset",
             AntiAliasing | Upscaling | Sharpening => "Anti-aliasing",
             RayTracing | Reflections | AmbientOcclusion | RayTracingStyle | OpacityMicromaps => "Ray tracing",
-            DynamicLights | DynShadows | FireFlicker | FireEmbers | FireArea => "Fire and lights",
+            DynamicLights | DynShadows | FireFlicker | FireEmbers | FireArea | LampBrightness => "Fire and lights",
             PathTracing | RayReconstruction | RadianceCache | BlueNoise | ReflectionReuse | SkinScattering => "Path tracing",
             Parallax | Materials | EyeGloss | Sweat | SkinBlood | StrandHair => "Materials",
             HdModels | OctavianusLook | Cloth | DetailedCrowd | CrowdRt | Bodies => "Characters",
@@ -589,7 +591,7 @@ fn needs(item: Item, ctx: &Ctx) -> Option<&'static str> {
         OpacityMicromaps if !rt && !pt => Some("Ray tracing or Path tracing"),
         RayReconstruction | RadianceCache | BlueNoise | ReflectionReuse | SkinScattering | FireArea if !pt => Some("Path tracing"),
         FireFlicker if (d.dyn_lights == 0 || !rt) && !pt => Some("Dynamic lights or Path tracing"),
-        DynShadows if d.dyn_lights == 0 || !rt => Some("Dynamic lights"),
+        DynShadows | LampBrightness if d.dyn_lights == 0 || !rt => Some("Dynamic lights"),
         EyeGloss | Sweat | SkinBlood | StrandHair if !d.materials => Some("Material shading"),
         AutoExposure if d.tone_mapping == 0 => Some("Tone mapping"),
         HdrBrightness if d.hdr == sor_render::HdrOut::Off => Some("HDR"),
@@ -707,6 +709,7 @@ fn setup_keeps(item: Item) -> bool {
             | Sharpening
             | Hdr
             | HdrBrightness
+            | LampBrightness
             | GameSubtitles
             | GameTutorial
             | GameViolence
@@ -893,6 +896,10 @@ fn base_items(tab: usize) -> Vec<Item> {
             // Stable lighting, after Fire embers (own lines).
             if let Some(i) = v.iter().position(|x| matches!(x, FireEmbers)) {
                 v.insert(i + 1, StableLighting);
+            }
+            // Lamp and fire brightness, after Stable lighting (own lines).
+            if let Some(i) = v.iter().position(|x| matches!(x, StableLighting)) {
+                v.insert(i + 1, LampBrightness);
             }
             // Cloth physics, before Persistent bodies (own lines, so other
             // rows' edits merge).
@@ -1768,6 +1775,13 @@ impl SettingsMenu {
             Item::StableLighting => {
                 d.stable_lighting = !d.stable_lighting;
                 fx.rt = true;
+            }
+            Item::LampBrightness => {
+                // 25..=200 % in steps of 25, wrapping.
+                let steps: Vec<u32> = (25..=200).step_by(25).collect();
+                let i = steps.iter().position(|&x| x >= d.lamp_bright).unwrap_or(0);
+                d.lamp_bright = steps[cycle(i, steps.len())];
+                d.apply_world();
             }
             Item::FireEmbers => {
                 d.fire_embers = !d.fire_embers;
@@ -3723,6 +3737,7 @@ fn save(item: Item, ctx: &mut Ctx) {
         | Item::FireFlicker
         | Item::FireEmbers
         | Item::StableLighting
+        | Item::LampBrightness
         | Item::FireArea
         | Item::DynShadows
         | Item::PathTracing
@@ -3865,6 +3880,7 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::FireFlicker => "Fire flicker".into(),
         Item::FireEmbers => "Fire embers".into(),
         Item::StableLighting => "Stable lighting".into(),
+        Item::LampBrightness => "Lamp and fire brightness".into(),
         Item::FireArea => "Fire area lights".into(),
         Item::DynShadows => "Dynamic light shadows".into(),
         Item::PathTracing => "Path tracing".into(),
@@ -4072,6 +4088,7 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         Item::FireFlicker => if d.fire_flicker { "On" } else { "Off" }.into(),
         Item::FireEmbers => if d.fire_embers { "On" } else { "Off" }.into(),
         Item::StableLighting => if d.stable_lighting { "On" } else { "Off" }.into(),
+        Item::LampBrightness => format!("{}%", d.lamp_bright),
         Item::FireArea => if d.fire_area { "On" } else { "Off" }.into(),
         Item::DynShadows => if d.dyn_shadows_full { "Full" } else { "Fast" }.into(),
         Item::PathTracing => if d.path_tracing { "On" } else { "Off" }.into(),
@@ -4371,6 +4388,7 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::FireArea => "With path tracing, fires (campfires, torches, braziers) light the scene as glowing balls the size of their flames, so the shadows they cast are soft and widen away from the object, like real firelight. Off: each fire is a single point with hard-edged shadows, as before.".into(),
         Item::DynShadows => "How dynamic lights (fires, torches) trace their shadows. Fast: one pixel in four traces its shadow rays and the pixels around it on the same surface share the result (edges still trace their own), about four times cheaper. Full: every pixel traces its own, the most exact.".into(),
         Item::FireEmbers => "Glowing embers rise from campfires, torches and braziers, drift and cool from orange to red. Works with or without ray tracing. Off shows the game's fires as they were; the Original effects preset turns it off.".into(),
+        Item::LampBrightness => "With dynamic lights: how brightly candles, wall lamps, torches and fires light the room around them. 100% is tuned so a candle lights the wall it hangs on and a camp fire lights the camp; lower it for darker, moodier rooms, raise it for stronger firelight.".into(),
         Item::StableLighting => "With ray tracing on, the game's light on each character is aimed at the nearest lamp from where the character stands, and the whole room is lit with it, so walking a few steps swings the room's light and shadows with you. On holds that light still while you walk and eases changes in. Off lets it follow the character as the game aims it; the Original effects preset turns it off.".into(),
         Item::Reflections => "Reflections on water, wet ground and shiny armour and weapons. Ray-traced shows what is really there, also things off screen; Screen-space reuses what is on screen (cheaper, and works on any GPU, but reflections fade at the edges of the picture). Ray-traced uses screen-space on a GPU without ray tracing. Auto follows Ray tracing (on from High). Off keeps the original look; the Original style turns it off.".into(),
         Item::AmbientOcclusion => "Soft contact shadows where things meet: in corners, under ledges, around feet and under characters. Ray-traced is the most accurate; Screen-space works on any GPU. Ray-traced uses screen-space on a GPU without ray tracing. Auto follows Ray tracing (on from Medium). Off keeps the original look; the Original style turns it off.".into(),

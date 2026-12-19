@@ -111,8 +111,25 @@ pub fn fire_area_on() -> bool {
     }
 }
 
+/// Lamp and fire light brightness (F1 "Lamp and fire brightness", 1 = as tuned), as
+/// f32 bits. `SOR_FIRE_BRIGHT` overrides.
+static FIRE_BRIGHT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3f80_0000);
+
+/// Sets how bright fires, candles and lamps light the scene (F1 "Lamp and
+/// fire brightness": 0.25..2, 1 = as tuned).
+pub fn set_fire_brightness(k: f32) {
+    FIRE_BRIGHT.store(k.clamp(0.0, 4.0).to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn fire_brightness() -> f32 {
+    std::env::var("SOR_FIRE_BRIGHT")
+        .ok()
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .unwrap_or_else(|| f32::from_bits(FIRE_BRIGHT.load(std::sync::atomic::Ordering::Relaxed)))
+}
+
 /// Knobs, `SOR_DYN_TUNE=key=value,...` (range, radius, rays, boost, share,
-/// shadow, moon, moonshadow, wrap).
+/// shadow, moon, moonshadow, wrap, small, smallrange, smallstart, smallgain).
 #[derive(Debug, Clone, Copy)]
 pub struct DynTuning {
     /// Reach scale over the game's own `end` (the game's fires reach ~5 m,
@@ -138,11 +155,24 @@ pub struct DynTuning {
     pub glow_size: f32,
     /// How much overlapping lights cut each other's share (0 = none).
     pub overlap: f32,
+    /// Lights the game gives this reach or less (candles, wall lamps, small
+    /// torch stands; camp fires reach 500), unless deep orange (braziers,
+    /// some reaching 400), are small
+    /// flames: a short reach (`small_range` over the game's), falling off
+    /// from `small_start` of it, and `small_gain` of the colour.
+    pub small: f32,
+    pub small_range: f32,
+    pub small_start: f32,
+    pub small_gain: f32,
+    /// Extra light (`boost`) is weighed against the rest of the pixel's
+    /// light plus this, so it follows the light's strength (0 = old: a
+    /// candle's extra as strong as a fire's next to it).
+    pub extra_rest: f32,
 }
 
 impl Default for DynTuning {
     fn default() -> Self {
-        DynTuning { range: 2.5, radius: 18.0, rays: 4, boost: 2.0, share: 0.25, shadow: 0.9, moon: 0.35, moon_shadow: 0.85, wrap: 0.3, lift: 60.0, glow: 0.08, glow_size: 70.0, overlap: 0.6 }
+        DynTuning { range: 2.5, radius: 18.0, rays: 4, boost: 2.5, share: 0.25, shadow: 0.9, moon: 0.35, moon_shadow: 0.85, wrap: 0.3, lift: 60.0, glow: 0.08, glow_size: 70.0, overlap: 0.6, small: 400.0, small_range: 1.3, small_start: 0.1, small_gain: 0.35, extra_rest: 1.5 }
     }
 }
 
@@ -167,6 +197,11 @@ impl DynTuning {
                     "glow" => t.glow = x,
                     "glowsize" => t.glow_size = x,
                     "overlap" => t.overlap = x,
+                    "small" => t.small = x,
+                    "smallrange" => t.small_range = x,
+                    "smallstart" => t.small_start = x,
+                    "smallgain" => t.small_gain = x,
+                    "extrarest" => t.extra_rest = x,
                     _ => {}
                 }
             }
@@ -334,8 +369,17 @@ impl GameRt {
 
         // Point lights: nearest first, those that can reach the view.
         let mut pts: Vec<(f32, GpuDynLight)> = Vec::new();
+        let bright = fire_brightness();
         for l in &self.dynl.lights.points {
-            let end = l.end * tu.range;
+            // A candle lights the wall it hangs on, not the room.
+            // Deep orange fires (braziers, 0x30add1) stay big whatever their reach.
+            let deep = l.color[2] < 0.3 * l.color[0];
+            let small = l.end <= tu.small && !deep;
+            let end = l.end * if small { tu.small_range } else { tu.range };
+            let start = if small { end * tu.small_start } else { l.start * tu.range };
+            // Fills and lamps (not fires) are lit by the game already: they
+            // add shadows and a little light, not a blaze.
+            let gain = if small || l.kind != LightKind::Fire { tu.small_gain } else { 1.0 } * bright;
             let d = ((l.pos[0] - eye[0]).powi(2) + (l.pos[1] - eye[1]).powi(2) + (l.pos[2] - eye[2]).powi(2)).sqrt();
             // Beyond its reach plus the furthest a lit pixel matters.
             if d > end + 6000.0 {
@@ -345,15 +389,15 @@ impl GameRt {
             // Fires: the game's colour is the flame's; a touch more red in
             // the dips, as embers glow when the flame drops.
             let ember = if l.kind == LightKind::Fire { (1.0 - k).max(0.0) * 0.6 } else { 0.0 };
-            let col = [l.color[0] * k, l.color[1] * k * (1.0 - ember * 0.5), l.color[2] * k * (1.0 - ember)];
+            let col = [l.color[0] * k * gain, l.color[1] * k * (1.0 - ember * 0.5) * gain, l.color[2] * k * (1.0 - ember) * gain];
             let radius = if l.kind == LightKind::Fire { tu.radius } else { tu.radius * 0.5 };
-            let lift = if l.kind == LightKind::Fire { tu.lift } else { 0.0 };
+            let lift = if l.kind == LightKind::Fire && !small { tu.lift } else { 0.0 };
             pts.push((
                 d,
                 GpuDynLight {
-                    pos: [l.pos[0] + wob[0], l.pos[1] + (lift + wob[1].abs()) * self.up, l.pos[2] + wob[2], l.start * tu.range],
+                    pos: [l.pos[0] + wob[0], l.pos[1] + (lift + wob[1].abs()) * self.up, l.pos[2] + wob[2], start],
                     col: [col[0], col[1], col[2], end],
-                    nominal: [l.color[0], l.color[1], l.color[2], radius],
+                    nominal: [l.color[0] * gain, l.color[1] * gain, l.color[2] * gain, radius],
                 },
             ));
         }
@@ -386,12 +430,19 @@ impl GameRt {
         for (_, l) in &pts {
             let warm = l.nominal[0] > l.nominal[2] * 1.6 && l.nominal[0] >= l.nominal[1] * 1.15;
             if warm && gk > 0.0 && ng < 4 {
-                comp.glow_pos[ng] = [l.pos[0], l.pos[1], l.pos[2], tu.glow_size];
+                // A small flame's halo is smaller.
+                let size = if l.col[3] <= tu.small * tu.small_range + 0.5 { tu.glow_size * 0.5 } else { tu.glow_size };
+                comp.glow_pos[ng] = [l.pos[0], l.pos[1], l.pos[2], size];
                 comp.glow_col[ng] = [l.col[0] * gk, l.col[1] * gk, l.col[2] * gk, 0.0];
                 ng += 1;
             }
         }
-        comp.glow_n = [ng as f32, 0.0, 0.0, 0.0];
+        comp.glow_n = [ng as f32, tu.extra_rest, 0.0, 0.0];
+        if std::env::var_os("SOR_DYN_LIST").is_some() && self.dynl.frame % 30 == 0 {
+            for (d, l) in &pts {
+                eprintln!("dyn light d {d:.0} pos {:?} start {:.0} end {:.0} col {:?}", l.pos, l.pos[3], l.col[3], &l.col[..3]);
+            }
+        }
         if std::env::var_os("SOR_DYN_LOG").is_some() && self.dynl.frame % 30 == 0 {
             eprintln!(
                 "dynamic lights: {} game point lights, {} infinite, {} traced, moon {:?}, eye {eye:?}, first {:?}",

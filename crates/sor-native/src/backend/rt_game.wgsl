@@ -331,7 +331,11 @@ fn fs_comp(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             // surface its own baking already lit (next to a brazier) gets
             // less, so it is not blown out.
             let kb = 1.0 - 0.75 * smoothstep(0.1, 0.45, luma(col));
-            col = col * (vec3<f32>(1.0) + dc.on.y * kb * s * v * tint);
+            // The extra light grows with the light's strength (a candle adds
+            // less than a camp fire right next to it), saturating later than
+            // the share (`glow_n.y` more weighed against it).
+            let sx = u / (u + rest + dc.glow_n.y);
+            col = col * (vec3<f32>(1.0) + dc.on.y * kb * sx * v * tint);
         }
     }
 

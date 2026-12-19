@@ -394,6 +394,10 @@ pub struct Display {
     /// Stable lighting (`stable_lighting = on|off`): the ray-traced light
     /// holds still while the character walks instead of swinging with it.
     pub stable_lighting: bool,
+    /// Lamp and fire brightness in percent (`lamp_fire_brightness = 25..200`,
+    /// 100 = as tuned): how strongly candles, lamps and fires light the
+    /// scene with dynamic lights (`dynlights::set_fire_brightness`).
+    pub lamp_bright: u32,
     /// Fire area lights (`fire_area_lights = on|off`): fires light the path
     /// tracer as glowing balls with soft shadows
     /// (`sor_native::rt::game::dynlights::set_fire_area`).
@@ -831,6 +835,7 @@ impl Display {
             fire_flicker: true,
             fire_embers: true,
             stable_lighting: true,
+            lamp_bright: 100,
             fire_area: true,
             dyn_shadows_full: false,
             ray_reconstruction: true,
@@ -1247,6 +1252,10 @@ impl Display {
                     "off" | "no" | "false" | "0" => self.fire_area = false,
                     v => eprintln!("display.ini: fire_area_lights {v} is not on or off"),
                 },
+                "lamp_fire_brightness" => match v.trim().trim_end_matches('%').parse::<u32>() {
+                    Ok(n) => self.lamp_bright = n.clamp(25, 200),
+                    Err(_) => eprintln!("display.ini: lamp_fire_brightness {v} is not a number (25..200)"),
+                },
                 "stable_lighting" => match v.trim().to_ascii_lowercase().as_str() {
                     "on" => self.stable_lighting = true,
                     "off" => self.stable_lighting = false,
@@ -1581,6 +1590,9 @@ impl Display {
              fire_embers = {}\n\
              # ray-traced light holds still while you walk (off: it swings with the character): on or off\n\
              stable_lighting = {}\n\
+             # how brightly candles, lamps and fires light the scene with dynamic lights, in\n\
+             # percent (25..200, 100 = as tuned)\n\
+             lamp_fire_brightness = {}\n\
              # fires as glowing balls with soft shadows in path tracing (on) or points with hard\n\
              # shadows (off)\n\
              fire_area_lights = {}\n\
@@ -1777,6 +1789,7 @@ impl Display {
             if self.fire_flicker { "on" } else { "off" },
             if self.fire_embers { "on" } else { "off" },
             if self.stable_lighting { "on" } else { "off" },
+            self.lamp_bright,
             if self.fire_area { "on" } else { "off" },
             if self.dyn_shadows_full { "full" } else { "fast" },
             self.anti_aliasing.name(),
@@ -2168,6 +2181,7 @@ ambient_occlusion = ray-traced
             fire_flicker: true,
             fire_embers: true,
             stable_lighting: true,
+            lamp_bright: 100,
             fire_area: true,
             dyn_shadows_full: false,
             ray_reconstruction: true,
@@ -2334,6 +2348,7 @@ impl Display {
         sor_native::rt::pt::set_spec_reuse(self.reflection_reuse);
         sor_native::rt::pt::set_skin_sss(self.skin_sss);
         sor_native::rt::game::dynlights::set_fire_area(self.fire_area);
+        sor_native::rt::game::dynlights::set_fire_brightness(self.lamp_bright.clamp(25, 200) as f32 / 100.0);
         sor_native::rt::game::dynlights::set_dyn_shadows_full(self.dyn_shadows_full);
         sor_mod::texpack::COLOUR_SET.store(self.textures.min(2), Relaxed);
         sor_mod::texpack::LOOKS.store(self.looks(), Relaxed);
