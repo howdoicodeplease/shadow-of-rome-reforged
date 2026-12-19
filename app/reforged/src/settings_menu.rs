@@ -115,6 +115,8 @@ pub const PAUSE_TAB: &str = "Pause Menu";
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Item {
     Header(&'static str),
+    /// One-pick setup preset (`SETUPS`): graphics, game and extras at once.
+    SetupPreset,
     Mode,
     Resolution,
     Aspect,
@@ -423,6 +425,7 @@ const DISPLAY_GROUPS: &[&str] = &[
 
 /// Game tab groups, in the order shown.
 const GAME_GROUPS: &[&str] = &[
+    "Quick setup",
     "Game options",
     "Menus",
     "Story",
@@ -445,7 +448,7 @@ fn group_of(tab: usize, item: Item) -> Option<&'static str> {
             Mode | Resolution | Aspect | HudArea | Shape2d | Fov | Cutscenes | Menus | TitleScreen | Movies | Text => "Screen",
             Fps | FpsGraph | FpsCap | VSync | Inbetween | FrameTiming | FrameGen => "Frame rate",
             HudRenderer | HudStyle | TextureSource | Renderer3d | Meshlets => "Renderer",
-            GfxPreset | GfxQuality => "Graphics preset",
+            SetupPreset | GfxPreset | GfxQuality => "Graphics preset",
             AntiAliasing | Upscaling | Sharpening => "Anti-aliasing",
             RayTracing | Reflections | AmbientOcclusion | RayTracingStyle | OpacityMicromaps => "Ray tracing",
             DynamicLights | DynShadows | FireFlicker | FireEmbers | FireArea => "Fire and lights",
@@ -461,6 +464,7 @@ fn group_of(tab: usize, item: Item) -> Option<&'static str> {
             _ => return None,
         }),
         3 => Some(match item {
+            SetupPreset => "Quick setup",
             Skip | Octavianus | OctCutscenes | OctRecap | OctCoins => "Story",
             TravelMap | TravelHub | MiniMap | MiniMapSize | MiniMapRange => "Maps",
             SeamlessTravel | InstantFades | FastTransitions | FastDecompress | SkipLogos | SkipIntro => "Loading",
@@ -519,6 +523,7 @@ fn groups(list: &[Item]) -> Vec<(usize, &'static str)> {
 fn group_short(name: &str) -> &str {
     match name {
         "Graphics preset" => "Preset",
+        "Quick setup" => "Setup",
         "Light and colour" => "Colour",
         "Fire and lights" => "Fire",
         "Movement and camera" => "Movement",
@@ -602,6 +607,239 @@ fn needs(item: Item, ctx: &Ctx) -> Option<&'static str> {
     }
 }
 
+/// The setup presets: name, what it is, and the graphics preset under it.
+const SETUPS: [(&str, &str, crate::gfx_preset::Level); 5] = {
+    use crate::gfx_preset::{Level as L, Quality as Q};
+    [
+        ("Original", "Original: the game as it was on the PS2, picture, loading and menus (kept in 16:9).", L::Original),
+        ("Performance", "Performance: the remastered look without ray tracing, for older PCs and Steam Deck.", L::Remake(Q::Low)),
+        ("Remastered", "Remastered: remastered look with ray-traced shadows, fog and fire lights.", L::Remake(Q::Medium)),
+        ("Ray traced", "Ray traced: full ray tracing, longer draw distance, more bodies and blood.", L::Remake(Q::High)),
+        ("Max", "Max: path tracing with every extra on. Needs a fast RTX-class GPU.", L::Remake(Q::VeryHigh)),
+    ]
+};
+
+/// Rows the setups set besides the graphics preset's own, with the value
+/// each setup picks (in `SETUPS` order; None leaves the row as it is).
+/// Parents come before the rows that need them. A NEW ROW must be added
+/// here, or to `setup_keeps` (a personal choice) or `gfx_preset` (the
+/// test `every_row_has_a_setup_value` checks).
+const SETUP_ROWS: &[(Item, [Option<&str>; 5])] = {
+    const fn all(o: &'static str, m: &'static str) -> [Option<&'static str>; 5] {
+        [Some(o), Some(m), Some(m), Some(m), Some(m)]
+    }
+    const N: Option<&str> = None;
+    &[
+        // Display.
+        (Item::Movies, [Some("Original"), N, N, N, N]),
+        (Item::HudStyle, all("Exact", "Modern")),
+        (Item::StableLighting, all("Off", "On")),
+        (Item::DynShadows, [N, N, Some("Fast"), Some("Fast"), Some("Full")]),
+        (Item::OpacityMicromaps, [N, N, Some("On"), Some("On"), Some("On")]),
+        (Item::RadianceCache, [N, N, N, N, Some("On")]),
+        (Item::BlueNoise, [N, N, N, N, Some("On")]),
+        (Item::ReflectionReuse, [N, N, N, N, Some("On")]),
+        (Item::SkinScattering, [N, N, N, N, Some("On")]),
+        (Item::FireArea, [N, N, N, N, Some("On")]),
+        (Item::SkinBlood, all("Off", "Light")),
+        (Item::StrandHair, [Some("Off"), Some("Off"), Some("On"), Some("On"), Some("On")]),
+        (Item::OctavianusLook, [Some("Male"), N, N, N, N]),
+        (Item::CrowdRt, [N, N, Some("Instanced"), Some("Instanced"), Some("Instanced")]),
+        // Game.
+        (Item::Confirm, all("Old (original)", "New")),
+        (Item::Skip, all("Original rules", "Every scene")),
+        (Item::TravelMap, all("Original", "In game")),
+        (Item::TravelHub, [N, Some("On"), Some("On"), Some("On"), Some("On")]),
+        (Item::MiniMap, [Some("Off"), N, N, N, N]),
+        (Item::SeamlessTravel, all("Off", "On")),
+        (Item::InstantFades, all("Original", "Instant")),
+        (Item::FastTransitions, all("Off", "On")),
+        (Item::FastDecompress, all("Off", "On")),
+        (Item::SkipLogos, all("Off", "On")),
+        (Item::Delta, [Some("Off"), N, N, N, N]),
+        (Item::GfxRenderer, [N, Some("Native"), Some("Native"), Some("Native"), Some("Native")]),
+        (Item::MoreSaves, all("Off", "On")),
+        (Item::CardMessages, all("Shown", "Hidden")),
+        // Extras.
+        (Item::ExRow(crate::modern::Id::Hudless), [Some("Off"), N, N, N, N]),
+        (Item::ExRow(crate::modern::Id::Crosshair), [Some("Off"), N, N, N, N]),
+        (Item::ExRow(crate::modern::Id::Parry), [Some("Off"), N, N, N, N]),
+        (Item::ExRow(crate::modern::Id::EndlessTitle), all("Off", "On")),
+        (Item::ExRow(crate::modern::Id::ChapterTitle), all("Off", "On")),
+        (Item::ExRow(crate::modern::Id::TrialTitle), all("Off", "On")),
+    ]
+};
+
+/// Rows the setups leave alone: personal, hardware or accessibility
+/// choices, buttons and read-only rows.
+fn setup_keeps(item: Item) -> bool {
+    use crate::modern::Id as X;
+    use Item::*;
+    matches!(
+        item,
+        Header(_)
+            | SetupPreset
+            | Mode
+            | Resolution
+            | Aspect
+            | HudArea
+            | Shape2d
+            | Fov
+            | Cutscenes
+            | Fps
+            | FpsGraph
+            | FpsCap
+            | VSync
+            | FrameTiming
+            | FrameGen
+            | Meshlets
+            | Sharpening
+            | Hdr
+            | HdrBrightness
+            | GameSubtitles
+            | GameTutorial
+            | GameViolence
+            | GameBlood
+            | OptionsScreen
+            | Octavianus
+            | OctCutscenes
+            | OctRecap
+            | OctCoins
+            | MiniMapSize
+            | MiniMapRange
+            | SkipIntro
+            | Language
+            | Hz
+            | ExtraLevels
+            | CustomBase
+            | CustomAi
+            | Taken
+            | Dealt
+            | Health
+            | Crowd
+            | Weapons
+            | Healing
+            | Enemies
+            | GfxApi
+            | DebugTools
+            | SaveFolder
+            | Browse
+            | Backups
+            | OpenSaves
+            | ExportAssets
+            | OpenExport
+            | StatRow(_)
+    ) || matches!(
+        item,
+        ExRow(
+            X::SubSize
+                | X::SubBack
+                | X::Shake
+                | X::Filter
+                | X::FilterStrength
+                | X::Background
+                | X::HudScale
+                | X::CrosshairColour
+                | X::CrosshairSize
+                | X::PhotoOpen
+                | X::PhotoHud
+                | X::PhotoLook
+                | X::Screenshots
+                | X::OpenShots
+                | X::Popups
+                | X::ChapterSave
+                | X::Chapter
+                | X::ChapterLevel
+                | X::ChapterGo
+                | X::BenchRun
+                | X::BenchLast
+                | X::Vr
+                | X::VrScale
+                | X::VrPitch
+                | X::VrFovea
+                | X::VrTurn
+                | X::VrGestures
+                | X::VrSword
+                | X::VrBody
+                | X::VrProps
+                | X::VrRecenter
+        )
+    )
+}
+
+/// Rows the graphics preset (`crate::gfx_preset`) sets.
+fn gfx_preset_sets(item: Item) -> bool {
+    use Item::*;
+    matches!(
+        item,
+        GfxPreset
+            | GfxQuality
+            | Menus
+            | TitleScreen
+            | Movies
+            | Text
+            | HudRenderer
+            | TextureSource
+            | Renderer3d
+            | Inbetween
+            | AntiAliasing
+            | Upscaling
+            | RayTracing
+            | Reflections
+            | AmbientOcclusion
+            | RayTracingStyle
+            | DynamicLights
+            | FireFlicker
+            | FireEmbers
+            | PathTracing
+            | RayReconstruction
+            | Parallax
+            | Materials
+            | EyeGloss
+            | Sweat
+            | HdModels
+            | Cloth
+            | DetailedCrowd
+            | Bodies
+            | ToneMapping
+            | AutoExposure
+            | Fog
+            | Sky
+            | VolumetricLight
+            | CloudShadows
+            | MotionBlur3d
+            | LensGlare
+            | Chromatic
+            | Vignette
+            | Textures
+            | DrawDistance
+            | Shadows
+            | ShadowOverlap
+            | Foliage
+            | BloodPools
+            | Footprints
+            | Dust
+            | WetSurfaces
+            | FxPreset
+            | Effect(_)
+            | Strength(_)
+            | GameFx(_)
+    )
+}
+
+/// The setup the settings match now (None: Custom).
+fn current_setup(ctx: &Ctx, desktop: (u32, u32)) -> Option<usize> {
+    let g = crate::gfx_preset::current(ctx.display)?;
+    let i = SETUPS.iter().position(|x| x.2 == g)?;
+    SETUP_ROWS
+        .iter()
+        .all(|&(item, want)| match want[i] {
+            Some(w) => needs(item, ctx).is_some() || value(item, ctx, &[], desktop) == w,
+            None => true,
+        })
+        .then_some(i)
+}
+
 fn base_items(tab: usize) -> Vec<Item> {
     use Item::*;
     match tab {
@@ -613,7 +851,7 @@ fn base_items(tab: usize) -> Vec<Item> {
             }
             // Graphics preset: its own section before ray tracing.
             if let Some(i) = v.iter().position(|x| matches!(x, Header("Ray tracing"))) {
-                v.splice(i..i, [Header("Graphics preset"), GfxPreset, GfxQuality]);
+                v.splice(i..i, [Header("Graphics preset"), SetupPreset, GfxPreset, GfxQuality]);
             }
             // Physical sky, after the fog row.
             if let Some(i) = v.iter().position(|x| matches!(x, Fog)) {
@@ -721,6 +959,8 @@ fn base_items(tab: usize) -> Vec<Item> {
             v
         }
         _ => vec![
+            Header("Quick setup"),
+            SetupPreset,
             Header("Game options"),
             GameSubtitles,
             ExRow(crate::modern::Id::SubSize),
@@ -1052,11 +1292,11 @@ impl SettingsMenu {
     /// a note on it.
     pub fn first_run(&mut self) {
         self.set_tab(0);
-        if let Some(i) = items(0).iter().position(|&x| x == Item::GfxPreset) {
+        if let Some(i) = items(0).iter().position(|&x| x == Item::SetupPreset) {
             self.sel = i;
             self.keep_visible();
         }
-        self.say("Welcome! Pick a graphics preset (left / right), then close with Esc. Everything can be changed here any time with F1.");
+        self.say("Welcome! Pick a setup (left / right), then close with Esc. Every setting can still be changed one by one here any time with F1.");
     }
 
     /// Closes the menu from the game (an Extras button).
@@ -1237,6 +1477,27 @@ impl SettingsMenu {
         self.slot = 0;
         self.scroll = h.min(list.len().saturating_sub(self.layout().1));
         self.dirty = true;
+    }
+
+    /// Applies setup `i`: the graphics preset, then each of its rows,
+    /// stepped like a press until it shows the value wanted (so every
+    /// row's own side effects and saving run).
+    fn apply_setup(&mut self, i: usize, ctx: &mut Ctx) -> Effects {
+        let mut fx = Effects { rt: true, effects: true, hud: true, crisp: true, widescreen: true, ..Default::default() };
+        crate::gfx_preset::apply(ctx.display, SETUPS[i].2);
+        ctx.display.save();
+        for &(item, want) in SETUP_ROWS {
+            let Some(w) = want[i] else { continue };
+            for _ in 0..16 {
+                if needs(item, ctx).is_some() || value(item, ctx, &[], self.desktop) == w {
+                    break;
+                }
+                fx.merge(self.adjust(item, 1, ctx));
+            }
+        }
+        self.say(format!("Setup: {}. Change any row to fine-tune it.", SETUPS[i].0));
+        self.dirty = true;
+        fx
     }
 
     /// The previous (-1) or next (+1) group.
@@ -1895,6 +2156,14 @@ impl SettingsMenu {
             Item::MouseCamera => c.native_camera = !c.native_camera,
             Item::Confirm => c.circle_back = !c.circle_back,
             Item::Skip => c.skip_cutscenes = !c.skip_cutscenes,
+            Item::SetupPreset => {
+                let j = match current_setup(ctx, self.desktop) {
+                    Some(i) => cycle(i, SETUPS.len()),
+                    None if step > 0 => 0,
+                    None => SETUPS.len() - 1,
+                };
+                return self.apply_setup(j, ctx);
+            }
             Item::GfxPreset | Item::GfxQuality => {
                 if item == Item::GfxPreset {
                     crate::gfx_preset::step_style(d, dir);
@@ -3401,6 +3670,8 @@ fn rt_effect_label(mode: u8, preset_on: bool) -> &'static str {
 /// Writes the file the item lives in.
 fn save(item: Item, ctx: &mut Ctx) {
     match item {
+        // Each row it sets saved itself.
+        Item::SetupPreset => {}
         Item::Mode
         | Item::Resolution
         | Item::Aspect
@@ -3683,6 +3954,7 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::Effect(i) => effect_text(Effect::ALL[i]).0.into(),
         Item::GameFx(i) => crate::display::GAME_FX[i].label.into(),
         Item::FxPreset => "Preset".into(),
+        Item::SetupPreset => "Setup".into(),
         Item::GfxPreset => "Graphics style".into(),
         Item::GfxQuality => "Remake quality".into(),
         Item::Strength(_) => "Strength".into(),
@@ -3966,6 +4238,7 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         Item::Hz => if d.sixty_hz { "60 Hz (NTSC)" } else { "50 Hz (PAL)" }.into(),
         Item::GameFx(i) => on_off(d.game_fx[i]),
         Item::FxPreset => d.preset().label().into(),
+        Item::SetupPreset => current_setup(ctx, desktop).map_or("Custom", |i| SETUPS[i].0).into(),
         Item::GfxPreset => crate::gfx_preset::style_label(d).into(),
         Item::GfxQuality => crate::gfx_preset::quality_label(d).into(),
         Item::Delta => on_off(d.delta_time),
@@ -4146,6 +4419,11 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::DebugTools => "F2 debug panel (level select, draw inspector, views, cheats), F3 pause, F4 step a frame, F10 views, F12 draw list. From the next start.".into(),
         Item::Effect(i) => effect_text(Effect::ALL[i]).1.into(),
         Item::GameFx(i) => crate::display::GAME_FX[i].help.into(),
+        Item::SetupPreset => {
+            let i = current_setup(ctx, (1920, 1080)).unwrap_or(usize::MAX);
+            let what = SETUPS.get(i).map_or("Custom: your own mix. Pick a setup to set everything at once.", |x| x.1);
+            format!("{what} One pick sets the graphics, loading and menu options and the extras together; every row can still be changed on its own afterwards (the setup then shows Custom). Window, resolution, controls, audio, difficulty and accessibility are left as they are.")
+        }
         Item::GfxPreset => "Original: the PS2 picture, every enhancement off. Full Remake: every enhancement on: remastered textures, the PC renderer and HUD, ray tracing and fire lights, materials and detailed models, the 3D crowd, cloth, foliage, embers, the PC title screen and HD movies. Changing any row they set makes it Custom.".into(),
         Item::GfxQuality => "How much of the costly work the Full Remake does. Low: no ray tracing. Medium: ray-traced shadows, fog, fire lights. High: full ray tracing, longer draw distance, more bodies and blood. Very High: path tracing and the longest draw distance. Picking one turns the Full Remake on.".into(),
         Item::FxPreset => "Sets every effect at once. Clean: all off. Original: as the game drew them. Modern: sharp new versions where there are some.".into(),
@@ -4357,6 +4635,44 @@ mod tests {
     }
 
     #[test]
+    fn every_row_has_a_setup_value() {
+        for tab in [0usize, 3, EXTRAS_TAB] {
+            for it in items(tab) {
+                let set = SETUP_ROWS.iter().any(|r| r.0 == it);
+                assert!(set || setup_keeps(it) || gfx_preset_sets(it), "{it:?} (tab {tab}): add it to SETUP_ROWS, setup_keeps or gfx_preset");
+            }
+        }
+    }
+
+    #[test]
+    fn each_setup_reads_back() {
+        let (mut d, mut c) = fixture("setups");
+        let mut po = PadOptions::default();
+        let mut m = SettingsMenu::new();
+        m.show(vec![(1920, 1080)], (1920, 1080), false, 3);
+        let mut ctx = Ctx { display: &mut d, controls: &mut c, pad: &mut po, device: None };
+        for i in (0..SETUPS.len()).chain([2, 0]) {
+            m.apply_setup(i, &mut ctx);
+            for &(item, want) in SETUP_ROWS {
+                if let (Some(w), None) = (want[i], needs(item, &ctx)) {
+                    assert_eq!(value(item, &ctx, &[], (1920, 1080)), w, "{} {item:?}", SETUPS[i].0);
+                }
+            }
+            assert_eq!(current_setup(&ctx, (1920, 1080)), Some(i), "{}", SETUPS[i].0);
+        }
+        // Stepping the row walks the setups; a tweak makes it Custom.
+        let row = items(3).iter().position(|&x| x == Item::SetupPreset).unwrap();
+        m.sel = row;
+        m.key(KeyCode::ArrowRight, true, false, &mut ctx);
+        assert_eq!(current_setup(&ctx, (1920, 1080)), Some(1));
+        m.adjust(Item::Skip, 1, &mut ctx);
+        assert_eq!(current_setup(&ctx, (1920, 1080)), None);
+        assert_eq!(value(Item::SetupPreset, &ctx, &[], (1920, 1080)), "Custom");
+        let dir = std::env::temp_dir().join(format!("sor-settings-setups-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn groups_keep_every_row() {
         for tab in 0..TABS.len() {
             let raw = base_items(tab);
@@ -4414,7 +4730,7 @@ mod tests {
         m.show(vec![(2560, 1440), (1920, 1080), (1920, 1080)], (2560, 1440), false, 0);
         let mut ctx = Ctx { display: &mut d, controls: &mut c, pad: &mut po, device: None };
         // The preset group comes first; ] jumps to the Screen group.
-        assert_eq!(items(0)[m.sel], Item::GfxPreset);
+        assert_eq!(items(0)[m.sel], Item::SetupPreset);
         m.key(KeyCode::BracketRight, true, false, &mut ctx);
         assert_eq!(items(0)[m.sel], Item::Mode);
         // Display mode: Borderless -> Windowed.
