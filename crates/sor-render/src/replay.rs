@@ -435,6 +435,8 @@ impl Renderer {
         // rigidly; parts that change shape between ticks (growing blood
         // pools) or have no last pose follow the camera with it.
         let mut first_move: Option<(Mat4, Mat4, Mat4)> = self.replay.cam_move;
+        type Moved = (Option<Mat4>, Option<Mat4>, Option<Mat4>);
+        let mut memo: Option<((Mat4, Mat4, Mat4, Mat4), Moved)> = None;
         let mut cam = |part: &PartKey, c: &mut sor_native::items::Camera, joints: Option<&[Mat4]>, motion: &mut Vec<(PartKey, Vec<Mat4>, Mat4)>, first: &mut Option<(Mat4, Mat4, Mat4)>| -> Option<Vec<Mat4>> {
             let Some((j0, ws0, wc0)) = prev.get(part) else {
                 if let Some((mws, mwc, mback)) = *first {
@@ -444,10 +446,20 @@ impl Renderer {
                 }
                 return None;
             };
-            let back = interp::ws_between(ws0, &c.ws, alpha - 1.0);
+            // The parts of one model mostly share their matrices: the
+            // in-between ones are worked out once per distinct pair.
+            let key = (*ws0, *wc0, c.ws, c.wc);
+            let moved = match memo.as_ref() {
+                Some((k, r)) if *k == key => *r,
+                _ => {
+                    let r = (interp::ws_between(ws0, &c.ws, alpha), interp::ws_between(wc0, &c.wc, alpha), interp::ws_between(ws0, &c.ws, alpha - 1.0));
+                    memo = Some((key, r));
+                    r
+                }
+            };
             let jt = joints.map(|j| interp::lerp_joints(j0, j, alpha));
             let jb = joints.map_or_else(Vec::new, |j| interp::lerp_joints(j0, j, alpha - 1.0));
-            match (interp::ws_between(ws0, &c.ws, alpha), interp::ws_between(wc0, &c.wc, alpha), back) {
+            match moved {
                 (Some(ws), Some(wc), Some(back)) => {
                     if first.is_none() {
                         if let (Some(a), Some(b)) = (interp::inverse(&c.ws), interp::inverse(&c.wc)) {
