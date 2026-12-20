@@ -284,6 +284,9 @@ pub(crate) enum Item {
     OctavianusLook,
     /// Agrippa drawn as an imported model (`Display::agrippa_model`).
     AgrippaLook,
+    /// An enemy or NPC drawn as an imported model: index into
+    /// `other_characters()` (`Display::character_models`).
+    CharacterLook(u8),
     /// Eye and teeth gloss on / off (`Display::eye_gloss`).
     EyeGloss,
     /// Skin sweat off / light / heavy (`Display::sweat`).
@@ -622,7 +625,7 @@ fn group_of(tab: usize, item: Item) -> Option<&'static str> {
             DynamicLights | DynShadows | FireFlicker | FireEmbers | FireArea | LampBrightness => "Fire and lights",
             PathTracing | RayReconstruction | RadianceCache | BlueNoise | ReflectionReuse | SkinScattering => "Path tracing",
             Parallax | Materials | EyeGloss | Sweat | SkinBlood | StrandHair => "Materials",
-            HdModels | AgrippaLook | OctavianusLook | Cloth | DetailedCrowd | CrowdRt | Bodies => "Characters",
+            HdModels | AgrippaLook | OctavianusLook | CharacterLook(_) | Cloth | DetailedCrowd | CrowdRt | Bodies => "Characters",
             ToneMapping | AutoExposure | Hdr | HdrBrightness => "Light and colour",
             Fog | Sky | VolumetricLight | CloudShadows => "Atmosphere",
             MotionBlur3d | LensGlare | Chromatic | Vignette => "Camera",
@@ -782,6 +785,14 @@ fn imported_looks(character: &str) -> Vec<sor_mod::texpack::ImportedLook> {
     sor_mod::texpack::imported_looks().into_iter().filter(|l| l.character == character).collect()
 }
 
+/// Enemies and NPCs with imported models (their `[look] character`), sorted.
+fn other_characters() -> Vec<String> {
+    let mut v: Vec<String> = sor_mod::texpack::imported_looks().into_iter().map(|l| l.character).filter(|c| c != "agrippa" && c != "octavianus").collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
 /// An imported model's name in F1 (its mod id when it isn't loaded).
 fn look_name(id: &str) -> String {
     match sor_mod::texpack::imported_looks().into_iter().find(|l| l.id == id) {
@@ -873,6 +884,7 @@ fn setup_keeps(item: Item) -> bool {
         item,
         Header(_)
             | SetupPreset
+            | CharacterLook(_)
             | Mode
             | Resolution
             | Aspect
@@ -1043,6 +1055,12 @@ fn base_items(tab: usize) -> Vec<Item> {
         0 => {
             let mut v = vec![Header("Screen"), Mode, Resolution, Aspect, HudArea, Shape2d, Fov, Cutscenes, Menus, TitleScreen, Movies, Text, HudRenderer, HudStyle, TextureSource, Fps, FpsGraph, FpsCap, VSync, Inbetween, FrameTiming, KeepSpeed, Renderer3d, Meshlets, Header("Ray tracing"), RayTracing, RayTracingStyle, PathTracing, RayReconstruction, Parallax, Materials, EyeGloss, Sweat, SkinBlood, StrandHair, HdModels, AgrippaLook, OctavianusLook, Header("Anti-aliasing"), AntiAliasing, Upscaling, Sharpening, Header("Light and colour"), ToneMapping, AutoExposure, Fog, VolumetricLight, CloudShadows, Hdr, HdrBrightness, Header("World"), DrawDistance, Shadows, ShadowOverlap, Bodies, BloodPools, Footprints, Dust, WetSurfaces];
             // Upscaled texture set, first in World (its own line, so other rows' edits merge).
+            // One row per enemy/NPC with an imported model.
+            if let Some(i) = v.iter().position(|x| matches!(x, OctavianusLook)) {
+                for k in (0..other_characters().len().min(64)).rev() {
+                    v.insert(i + 1, CharacterLook(k as u8));
+                }
+            }
             if let Some(i) = v.iter().position(|x| matches!(x, DrawDistance)) {
                 v.insert(i, Textures);
                 v.insert(i + 1, TextureEdges);
@@ -2233,6 +2251,24 @@ impl SettingsMenu {
                 }
                 d.apply_world();
                 fx.rt = true;
+            }
+            Item::CharacterLook(k) => {
+                // Original, then the imported models of that character.
+                if let Some(c) = other_characters().get(k as usize).cloned() {
+                    let imported = imported_looks(&c);
+                    let now = d.character_models.get(&c).cloned().unwrap_or_default();
+                    let cur = imported.iter().position(|l| l.id == now).map_or(0, |i| i + 1);
+                    match cycle(cur, imported.len() + 1) {
+                        0 => {
+                            d.character_models.remove(&c);
+                        }
+                        i => {
+                            d.character_models.insert(c, imported[i - 1].id.clone());
+                        }
+                    }
+                    d.apply_world();
+                    fx.rt = true;
+                }
             }
             Item::AgrippaLook => {
                 // Original, then the imported models.
@@ -4177,6 +4213,7 @@ fn save(item: Item, ctx: &mut Ctx) {
         | Item::HdModels
         | Item::OctavianusLook
         | Item::AgrippaLook
+        | Item::CharacterLook(_)
         | Item::EyeGloss
         | Item::Sweat
         | Item::SkinBlood
@@ -4326,6 +4363,10 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::HdModels => "Detailed models".into(),
         Item::OctavianusLook => "Octavianus".into(),
         Item::AgrippaLook => "Agrippa".into(),
+        Item::CharacterLook(k) => match other_characters().get(k as usize) {
+            Some(c) => format!("Character {c}"),
+            None => "Character".into(),
+        },
         Item::EyeGloss => "Eye and teeth gloss".into(),
         Item::Sweat => "Skin sweat".into(),
         Item::SkinBlood => "Blood on skin".into(),
@@ -4596,6 +4637,10 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
                 "Male".into()
             }
         }
+        Item::CharacterLook(k) => match other_characters().get(k as usize).and_then(|c| d.character_models.get(c)) {
+            Some(id) => look_name(id),
+            None => "Original".into(),
+        },
         Item::AgrippaLook => if d.agrippa_model.is_empty() { "Original".into() } else { look_name(&d.agrippa_model) },
         Item::EyeGloss => if d.eye_gloss { "On" } else { "Off" }.into(),
         Item::Sweat => ["Off", "Light", "Heavy"][d.sweat.min(2) as usize].into(),
@@ -4819,6 +4864,7 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::StrandHair => "Hair gets fine strands and the two shiny highlights real hair has, running the way the hair is painted. Only the picture changes. Part of Material shading: needs it on.".into(),
         Item::SkinBlood => "Wet, dark red blood spreads over a fighter's skin as they lose life, the player and enemies alike, stronger on Heavy. Only the picture changes. Part of Material shading: needs it on.".into(),
         Item::Sweat => "A damp sheen on skin that catches the light, stronger on Heavy. Part of Material shading: needs it on.".into(),
+        Item::CharacterLook(_) => "Draws this enemy or NPC (named by its folder in extracted\\models\\enemies-and-npcs) as a model you imported with Import character.bat, everywhere it appears. Original is the game's. Only the picture changes: animations, hits and gameplay stay the game's. Native renderer only.".into(),
         Item::AgrippaLook => "Draws Agrippa as a model you imported with Import character.bat (any rigged human model: glTF, GLB or VRM), fitted to the game's skeleton, in every outfit. Original is the game's Agrippa. Only the picture changes: animations, hits and gameplay stay the game's. Native renderer only.".into(),
         Item::OctavianusLook => "Female draws Octavianus as a woman in every outfit: a remade figure and face on the same skeleton and animations, with a Roman hairstyle (mods\\octavianus-female). Male is the game's Octavianus. Models you imported with Import character.bat follow. Only the picture changes; the story, voice and gameplay stay as they are. Native renderer only.".into(),
         Item::HdModels => "Draws the high-detail versions of characters and props that mods bring (remade models in a mod's hd-models folder, built with sor-extract --hd) in place of the game's own. Only the picture changes: the game loads, animates and plays with its original models. Native renderer only.".into(),

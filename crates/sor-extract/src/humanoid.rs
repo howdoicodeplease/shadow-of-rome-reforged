@@ -823,7 +823,7 @@ fn slots_by_shape(bones: &[usize], parent: &[Option<usize>], pos: &[V3]) -> Hash
         out.insert(Slot::Hand(side), rest[wrist]);
     }
     // Head: the highest leaf above the chest.
-    if let Some(top) = leaves.iter().copied().filter(|&l| is_ancestor(parent, chest, l) && pos[l][2] > pos[chest][2] && !out.values().any(|&v| is_ancestor(parent, v, l) && v != chest)).max_by(|&a, &b| pos[a][2].total_cmp(&pos[b][2])) {
+    if let Some(top) = leaves.iter().copied().filter(|&l| is_ancestor(parent, chest, l) && pos[l][2] > pos[chest][2] && !out.iter().any(|(k, &v)| !matches!(k, Slot::Hips | Slot::Spine | Slot::Chest) && is_ancestor(parent, v, l))).max_by(|&a, &b| pos[a][2].total_cmp(&pos[b][2])) {
         let c = chain(top, chest);
         if c.len() >= 3 {
             out.insert(Slot::Neck, c[0]);
@@ -1274,34 +1274,64 @@ fn write_rgba_png(path: &Path, w: u32, h: u32, px: &[[u8; 4]]) -> Result<(), Str
     wr.write_image_data(&data).map_err(|e| e.to_string())
 }
 
-/// The characters a model can replace.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The characters a model can replace: the player's two, or any enemy or
+/// NPC by its export folder (`ch05` = `extracted/models/enemies-and-npcs/ch05`).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Character {
     Agrippa,
     Octavianus,
+    /// An enemy or NPC (`chNN`, `g01_NN`), lower case.
+    Other(String),
 }
 
 impl Character {
     pub fn parse(s: &str) -> Option<Character> {
-        match s.to_ascii_lowercase().as_str() {
+        let s = s.trim().to_ascii_lowercase();
+        let s = s.trim_start_matches("enemies-and-npcs/").trim_end_matches('/');
+        match s {
             "agrippa" => Some(Character::Agrippa),
             "octavianus" | "octavian" => Some(Character::Octavianus),
+            _ if !s.is_empty() && s.len() <= 16 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') => Some(Character::Other(s.to_string())),
             _ => None,
         }
     }
-    pub fn id(self) -> &'static str {
+    /// What `[look] character` says and the settings key.
+    pub fn id(&self) -> &str {
         match self {
             Character::Agrippa => "agrippa",
             Character::Octavianus => "octavianus",
+            Character::Other(id) => id,
         }
     }
-    /// Export names of the character's outfit folders (`player/plNN00`).
-    fn outfit(self, model: &str) -> bool {
-        let Some(rest) = model.strip_prefix("player/pl") else { return false };
-        let Ok(n) = rest.get(..2).unwrap_or("").parse::<u32>() else { return false };
+    /// The name people see.
+    pub fn display(&self) -> String {
         match self {
-            Character::Agrippa => n <= 9,
-            Character::Octavianus => (10..=18).contains(&n),
+            Character::Agrippa => "Agrippa".into(),
+            Character::Octavianus => "Octavianus".into(),
+            Character::Other(id) => format!("character {id}"),
+        }
+    }
+    /// Export names of the character's models: the player's outfit folders
+    /// (`player/plNN00`), or the enemy's folder.
+    fn outfit(&self, model: &str) -> bool {
+        match self {
+            Character::Other(id) => model.strip_prefix("enemies-and-npcs/").and_then(|r| r.strip_prefix(id.as_str())).is_some_and(|r| r.starts_with('/')),
+            _ => {
+                let Some(rest) = model.strip_prefix("player/pl") else { return false };
+                let Ok(n) = rest.get(..2).unwrap_or("").parse::<u32>() else { return false };
+                match self {
+                    Character::Agrippa => n <= 9,
+                    _ => (10..=18).contains(&n),
+                }
+            }
+        }
+    }
+    /// The model that carries the body: `plNN00_body`, or the enemy's own
+    /// (`ch05/ch05`); the folder's other models are extra pieces.
+    fn is_body(&self, model: &str) -> bool {
+        match self {
+            Character::Other(id) => model.rsplit('/').next() == Some(id.as_str()),
+            _ => model.ends_with("_body"),
         }
     }
 }
@@ -1372,7 +1402,7 @@ pub fn import(game: &Path, src_path: &Path, mod_dir: &Path, opt: &Options) -> Re
         let Some(m) = model::parse(&f.link.data) else { return Ok(()) };
         let images: Vec<oim::Image> = f.texture.map(|t| oim::decode(&t.data)).unwrap_or_default();
         let img_of = |tex_no: u8, clut: u8| images.iter().find(|i| i.pix == tex_no as usize && i.palette == clut as usize).or_else(|| images.iter().find(|i| i.pix == tex_no as usize));
-        let is_body = name.ends_with("_body");
+        let is_body = opt.character.is_body(&name);
         // Untextured pieces (pl04/pl05 attachments) can't be named by a
         // texture id: they stay as they are.
         if images.is_empty() {
@@ -1391,7 +1421,10 @@ pub fn import(game: &Path, src_path: &Path, mod_dir: &Path, opt: &Options) -> Re
                 Some((jn, fit_)) if *jn == m.joints.len() => fit_,
                 _ => {
                     let (gs, gpos) = game_slots(&m)?;
-                    let ft = fit(&src, &ss, &gs, &gpos);
+                    // Source bones whose slot this game skeleton lacks (a
+                    // crowd figure with no neck or chest) follow their parent.
+                    let ss_here: HashMap<Slot, usize> = ss.iter().filter(|(k, _)| gs.contains_key(k)).map(|(k, v)| (*k, *v)).collect();
+                    let ft = fit(&src, &ss_here, &gs, &gpos);
                     fitted_cache = Some((m.joints.len(), ft));
                     &fitted_cache.as_ref().unwrap().1
                 }
@@ -1403,12 +1436,33 @@ pub fn import(game: &Path, src_path: &Path, mod_dir: &Path, opt: &Options) -> Re
                     *best.entry((pi, p.tex_no, p.clut, p.alpha)).or_default() += p.indices.len();
                 }
             }
+            // The part the new body goes in must always be drawn: a torso
+            // part (mostly on the hips, spine or chest joints), never one of
+            // a pair of alternatives (open/closed hands: the game shows one).
+            let (gsl, _) = game_slots(&m)?;
+            let torso: HashSet<u16> = [Slot::Hips, Slot::Spine, Slot::Chest].iter().filter_map(|k| gsl.get(k)).map(|&j| j as u16).collect();
+            let main_joint = |pi: usize| -> (u16, usize) {
+                let mut w: HashMap<u16, f32> = HashMap::new();
+                let mut tris = 0;
+                for p in &m.parts[pi] {
+                    tris += p.indices.len() / 3;
+                    for (j, x) in p.joints.iter().zip(&p.weights) {
+                        *w.entry(j[0]).or_default() += x[0];
+                    }
+                }
+                (w.into_iter().max_by(|a, b| a.1.total_cmp(&b.1)).map_or(0, |e| e.0), tris)
+            };
+            let sig: Vec<(u16, usize)> = (0..m.parts.len()).map(main_joint).collect();
+            let twin = |pi: usize| sig.iter().enumerate().any(|(o, x)| o != pi && *x == sig[pi]);
+            let on_torso = |pi: usize| torso.contains(&sig[pi].0);
             let pick = |alpha: bool, prefer: Option<(u8, u8)>| -> Option<(usize, u8, u8)> {
-                let mut v: Vec<(&(usize, u8, u8, bool), &usize)> = best.iter().filter(|(k, _)| k.3 == alpha).collect();
+                let mut v: Vec<(&(usize, u8, u8, bool), &usize)> = best.iter().filter(|(k, _)| k.3 == alpha && !twin(k.0)).collect();
                 v.sort_by(|a, b| {
+                    let ta = on_torso(a.0 .0);
+                    let tb = on_torso(b.0 .0);
                     let pa = prefer.is_some_and(|p| (a.0 .1, a.0 .2) == p);
                     let pb = prefer.is_some_and(|p| (b.0 .1, b.0 .2) == p);
-                    pb.cmp(&pa).then(b.1.cmp(a.1)).then(a.0 .0.cmp(&b.0 .0))
+                    tb.cmp(&ta).then(pb.cmp(&pa)).then(b.1.cmp(a.1)).then(a.0 .0.cmp(&b.0 .0))
                 });
                 v.first().map(|(k, _)| (k.0, k.1, k.2))
             };
@@ -1518,7 +1572,7 @@ pub fn import(game: &Path, src_path: &Path, mod_dir: &Path, opt: &Options) -> Re
         return Err(errors.join("\n"));
     }
     if rep.outfits.is_empty() {
-        return Err(format!("no {} outfits found in the game files", opt.character.id()));
+        return Err(format!("no models of {} found in the game files (export names: extracted\\models)", opt.character.display()));
     }
     for id in &atlas_ids {
         write_rgba_png(&tex_dir.join(format!("{id:016x}.png")), atlas.size, atlas.size, &atlas.px)?;
@@ -1537,15 +1591,15 @@ pub fn import(game: &Path, src_path: &Path, mod_dir: &Path, opt: &Options) -> Re
     let name = opt.name.clone().unwrap_or_else(|| src_path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| id.clone()));
     let toml = format!(
         "# Made by sor-extract --character from {src}: a model drawn in place of\n\
-         # {who} while F1 > Display > {who} model is set to it. Renderer only:\n\
+         # {who} while F1 > Display > Characters picks it. Renderer only:\n\
          # the game's skeleton, animations, hits and collisions stay as they are.\n\
          [mod]\nid = {idq}\nname = {nameq}\nversion = \"1.0.0\"\nauthor = \"(see the model's licence)\"\n\
          description = {desc}\ngameplay = false\napi = 1\n\n[look]\ncharacter = \"{ch}\"\n",
         src = src_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
-        who = if opt.character == Character::Agrippa { "Agrippa" } else { "Octavianus" },
+        who = opt.character.display(),
         idq = toml_str(&id),
         nameq = toml_str(&name),
-        desc = toml_str(&format!("{name} as {} (imported model, renderer only).", if opt.character == Character::Agrippa { "Agrippa" } else { "Octavianus" })),
+        desc = toml_str(&format!("{name} as {} (imported model, renderer only).", opt.character.display())),
         ch = opt.character.id(),
     );
     let tp = mod_dir.join("mod.toml");

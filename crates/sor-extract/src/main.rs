@@ -110,12 +110,12 @@ fn main() {
     }
     if a.iter().any(|x| x == "--character") {
         if pos.len() < 4 {
-            eprintln!("usage: sor-extract --character GAME_FOLDER MODEL(.glb|.gltf|.vrm) agrippa|octavianus MODS/<id> [--name NAME] [--atlas SIZE]");
+            eprintln!("usage: sor-extract --character GAME_FOLDER MODEL(.glb|.gltf|.vrm) agrippa|octavianus|chNN MODS/<id> [--name NAME] [--atlas SIZE]");
             std::process::exit(2);
         }
         let flag = |k: &str| a.iter().position(|x| x == k).and_then(|i| a.get(i + 1)).cloned();
         let Some(character) = sor_extract::humanoid::Character::parse(pos[2]) else {
-            eprintln!("error: character must be agrippa or octavianus, not {}", pos[2]);
+            eprintln!("error: character must be agrippa, octavianus or an enemy/NPC folder name like ch05, not {}", pos[2]);
             std::process::exit(2);
         };
         let opt = sor_extract::humanoid::Options {

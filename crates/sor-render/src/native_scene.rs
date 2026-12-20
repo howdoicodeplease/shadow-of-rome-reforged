@@ -704,7 +704,9 @@ impl Renderer {
             }
             if let Some(tex0) = tex0 {
                 self.rt_pack_maps(tex0, ctx, mem);
-                self.pack_colour(&mut d.material, tex0, texa, ctx, mem, frame, wgpu_too);
+                // A character look's own mesh wears the look's textures.
+                let look = self.scene.hd.get(&d.mesh).filter(|e| e.look.is_some()).map(|e| e.hash);
+                self.pack_colour(&mut d.material, tex0, texa, look, ctx, mem, frame, wgpu_too);
                 if rhi {
                     // Under the id the draw uses (a pack's colour has its own).
                     let key = match d.material.texture {
@@ -810,7 +812,7 @@ impl Renderer {
                 let drawn = self.scene.native_texture_for(m, ctx, mem, frame, wgpu_too);
                 if let (true, Some(tex0)) = (drawn, tex0) {
                     self.rt_pack_maps(tex0, ctx, mem);
-                    self.pack_colour(m, tex0, texa, ctx, mem, frame, wgpu_too);
+                    self.pack_colour(m, tex0, texa, None, ctx, mem, frame, wgpu_too);
                 }
                 // Foliage: what the texture shows (worked out once).
                 if let (true, true, Some(tex0), Some(TexRef::Native(id))) = (drawn, foliage_on, tex0, m.texture) {
@@ -1369,14 +1371,15 @@ impl Renderer {
 
     /// Texture packs on native models and level groups: the pack's colour
     /// (Enhanced/Remastered sets as F1 > Textures picks them, other mods'
-    /// replacements, an imported character's own textures while its look
-    /// is on) drawn in place of the game's texture, under its own id.
+    /// replacements, and on a look's own mesh (`look` = its content hash)
+    /// that look's textures) drawn in place of the game's texture, under
+    /// its own id.
     /// Ray tracing gets the same picture. `SOR_NATIVE_PACKS=0`: the game's
     /// textures only (the old way). Same on Vulkan and D3D12: both draw a
     /// `TexRef::Native` id they were handed. UVs are 0..1 of the texture,
     /// so any size fits (like the GS path's upscaled-source reads).
     #[allow(clippy::too_many_arguments)]
-    fn pack_colour(&mut self, m: &mut Material, tex0: u64, texa: Option<u64>, ctx: &NativeCtx, mem: &LocalMemory, frame: u64, wgpu_too: bool) {
+    fn pack_colour(&mut self, m: &mut Material, tex0: u64, texa: Option<u64>, look: Option<u64>, ctx: &NativeCtx, mem: &LocalMemory, frame: u64, wgpu_too: bool) {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if !*ON.get_or_init(|| std::env::var("SOR_NATIVE_PACKS").map_or(true, |v| v.trim() != "0")) {
             return;
@@ -1390,7 +1393,7 @@ impl Renderer {
         if t.id != game_id {
             return;
         }
-        let Some(r) = self.texture_replacer.as_mut().and_then(|tr| tr.replace(t)) else { return };
+        let Some(r) = self.texture_replacer.as_mut().and_then(|tr| look.and_then(|h| tr.look_replace(t, h)).or_else(|| tr.replace(t))) else { return };
         // Maps only: the game's own colour (same id), nothing to swap.
         if r.id == game_id || r.texels.is_empty() || r.width == 0 || r.height == 0 {
             return;

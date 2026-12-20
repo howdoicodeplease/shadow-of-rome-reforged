@@ -553,6 +553,10 @@ pub struct Display {
     /// Imported model drawn as Octavianus (`octavianus = <mod id>`); wins
     /// over `octavianus_female`; empty = none.
     pub octavianus_model: String,
+    /// Imported models drawn as enemies and NPCs, by the character's export
+    /// folder name (`look_ch05 = <mod id>` in display.ini; missing =
+    /// the game's).
+    pub character_models: std::collections::BTreeMap<String, String>,
     /// Eye and teeth gloss (`eye_gloss = on|off`), part of material shading.
     pub eye_gloss: bool,
     /// Skin sweat (`skin_sweat = off|light|heavy`): 0, 1, 2.
@@ -921,6 +925,7 @@ impl Display {
             octavianus_female: false,
             agrippa_model: String::new(),
             octavianus_model: String::new(),
+            character_models: std::collections::BTreeMap::new(),
             eye_gloss: false,
             sweat: 0,
             skin_blood: 0,
@@ -1234,6 +1239,14 @@ impl Display {
                         _ => self.octavianus_model = t.to_string(),
                     }
                 }
+                k if k.starts_with("look_") && k.len() > 5 => {
+                    let t = v.trim();
+                    if t.is_empty() || t.eq_ignore_ascii_case("original") {
+                        self.character_models.remove(&k[5..]);
+                    } else {
+                        self.character_models.insert(k[5..].to_string(), t.to_string());
+                    }
+                }
                 "agrippa" => {
                     let t = v.trim();
                     self.agrippa_model = if t.is_empty() || t.eq_ignore_ascii_case("original") { String::new() } else { t.to_string() };
@@ -1490,6 +1503,7 @@ impl Display {
             self.octavianus_female = false;
             self.agrippa_model.clear();
             self.octavianus_model.clear();
+            self.character_models.clear();
             self.eye_gloss = false;
             self.sweat = 0;
             self.skin_blood = 0;
@@ -1978,6 +1992,13 @@ impl Display {
                 .map(|(g, on)| format!("{} = {}\n", g.key, if on { "on" } else { "off" }))
                 .collect::<String>(),
         );
+        let mut text = text;
+        if !self.character_models.is_empty() {
+            text.push_str("# enemies and NPCs drawn as imported models (Import character.bat): look_<character> = <mod id>\n");
+            for (c, m) in &self.character_models {
+                text.push_str(&format!("look_{c} = {m}\n"));
+            }
+        }
         if let Err(e) = std::fs::write(&self.path, text) {
             eprintln!("reforged: could not save {}: {e}", self.path.display());
         }
@@ -2156,6 +2177,23 @@ ambient_occlusion = ray-traced
         let e = Display::load(&dir);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!((e.reflections, e.ambient_occlusion), (2, 3));
+    }
+
+    #[test]
+    fn imported_character_models_round_trip() {
+        let dir = std::env::temp_dir().join(format!("sor-look-ini-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut d = Display::load(&dir);
+        d.parse("agrippa = knight\noctavianus = vrm-girl\nlook_ch05 = soldier\nlook_g01_01 = original\n");
+        assert_eq!(d.agrippa_model, "knight");
+        assert_eq!(d.octavianus_model, "vrm-girl");
+        assert_eq!(d.character_models.get("ch05").map(String::as_str), Some("soldier"));
+        assert!(!d.character_models.contains_key("g01_01"));
+        d.save();
+        let e = Display::load(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!((e.agrippa_model.as_str(), e.octavianus_model.as_str()), ("knight", "vrm-girl"));
+        assert_eq!(e.character_models, d.character_models);
     }
 
     #[test]
@@ -2356,6 +2394,7 @@ ambient_occlusion = ray-traced
             octavianus_female: false,
             agrippa_model: String::new(),
             octavianus_model: String::new(),
+            character_models: std::collections::BTreeMap::new(),
             eye_gloss: false,
             sweat: 0,
             skin_blood: 0,
@@ -2487,7 +2526,7 @@ impl Display {
         if self.octavianus_female && self.octavianus_model.is_empty() {
             b |= sor_mod::texpack::LOOK_OCTAVIANUS_FEMALE;
         }
-        for id in [&self.agrippa_model, &self.octavianus_model] {
+        for id in [&self.agrippa_model, &self.octavianus_model].into_iter().chain(self.character_models.values()) {
             if !id.is_empty() {
                 b |= sor_mod::texpack::look_of_mod(id).unwrap_or(0);
             }

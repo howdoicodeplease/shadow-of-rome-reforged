@@ -144,15 +144,18 @@ what was swapped, part by part, or why not.
 Checked headless: a boot to the cell with the player model swapped for its
 own unchanged export, and with an edited one.
 
-### 2c. Import any character model (Agrippa, Octavianus)
+### 2c. Import any character model (Agrippa, Octavianus, enemies, NPCs)
 
 Any rigged human model (`.glb`, `.gltf` or `.vrm`: VRoid/VRM, Mixamo,
 Unreal/Rigify/MakeHuman rigs, most Sketchfab characters) can be drawn as
-Agrippa or Octavianus in every outfit. Drag the file onto
-**Import character.bat** (or run
-`sor-extract --character game MODEL agrippa|octavianus mods/<id> [--name N] [--atlas 2048]`),
-then pick it in F1 > Display > **Agrippa** / **Octavianus**. Original stays
-the default; each imported model is its own choice.
+Agrippa or Octavianus in every outfit, or as any humanoid enemy or NPC
+(named by its folder in `extracted/models/enemies-and-npcs`, e.g. `ch05`).
+Drag the file onto **Import character.bat** (or run
+`sor-extract --character game MODEL agrippa|octavianus|ch05 mods/<id> [--name N] [--atlas 2048]`),
+then pick it in F1 > Display > **Agrippa** / **Octavianus** / **Character
+ch05** (one row per enemy or NPC that has an imported model). Original stays
+the default; each imported model is its own choice. Each import is an
+ordinary mod folder: it is in `load-order.txt` and "Pack mod.bat" zips it.
 
 * Bones are matched to the game's joints by the VRM bone list, else by name
   (hips, spine, chest, neck, head, shoulder, upper/lower arm, hand,
@@ -164,9 +167,14 @@ the default; each imported model is its own choice.
   game's own animations drive it. Hits, reach and collisions come from the
   game's skeleton, so gameplay is exactly the same (tested: game memory
   identical with and without the model).
-* Its textures are packed into one atlas (2048 by default) that replaces the
-  outfit's texture only while the model is picked (`[look] character = ...`
-  in its `mod.toml`). Untextured attachments (pl04/pl05) stay as they are.
+* Its textures are packed into one atlas (2048 by default), drawn only on
+  the imported model's own meshes while it is picked (`[look] character =
+  ...` in its `mod.toml`): another character that shares the original
+  texture keeps its own look. Untextured attachments (pl04/pl05) stay as
+  they are; an enemy's extra pieces (helmets, armour) are hidden.
+* The new body goes into a torso part of the game model (always drawn); the
+  model's other parts draw nothing. Enemies whose skeleton is not humanoid
+  (animals, chariots) are refused.
 * Renderer only (native renderer, Vulkan or D3D12): the game files are not
   changed. The model's own animations are not used.
 * Respect the model's licence before sharing the mod folder.

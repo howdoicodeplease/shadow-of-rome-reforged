@@ -421,6 +421,8 @@ pub struct TexturePacks {
     /// Detailed meshes by the original mesh's hash (later mods win).
     meshes: HashMap<u64, PathBuf>,
     loaded: HashMap<u64, Option<Arc<Replacement>>>,
+    /// Looks' colours by (texture id, look bit), see `look_replace`.
+    look_loaded: HashMap<(u64, u32), Option<Arc<Replacement>>>,
     dump: Option<Dumper>,
     /// Upscaled-set colour files by id: index 0 enhanced, 1 remastered.
     sets: HashMap<u64, [Option<PathBuf>; 2]>,
@@ -491,6 +493,7 @@ impl TexturePacks {
             maps,
             meshes,
             loaded: HashMap::new(),
+            look_loaded: HashMap::new(),
             dump,
             sets: HashMap::new(),
             set_now: COLOUR_SET.load(Relaxed),
@@ -541,12 +544,10 @@ impl TexturePacks {
         self
     }
 
-    /// The colour file for `id` and its set (0 = another mod's, 3 + look
-    /// bit index = a look's), if any.
+    /// The colour file for `id` and its set (0 = another mod's, 1/2 an
+    /// upscaled set's), if any. Looks' colours are not here: only their own
+    /// meshes wear them (`look_replace`).
     fn colour_for(&self, id: u64) -> Option<(&PathBuf, usize)> {
-        if let Some((p, bit)) = Self::look_pick_bit(self.look_colours.get(&id), self.looks_now) {
-            return Some((p, 3 + bit.trailing_zeros() as usize));
-        }
         if let Some(p) = self.files.get(&id) {
             return Some((p, 0));
         }
@@ -664,6 +665,22 @@ impl TextureReplacer for TexturePacks {
         self.look_meshes.contains_key(&hash)
     }
 
+    fn look_replace(&mut self, t: &Texture, mesh_hash: u64) -> Option<Arc<Replacement>> {
+        self.sync_choice();
+        // The look that gave this mesh, and its colour for this texture.
+        let (_, bit) = Self::look_pick_bit(self.look_meshes.get(&mesh_hash), self.looks_now)?;
+        if let Some(r) = self.look_loaded.get(&(t.id, bit)) {
+            return r.clone();
+        }
+        let path = self.look_colours.get(&t.id).and_then(|v| v.iter().rev().find(|(_, l)| *l == bit)).map(|(p, _)| p.clone());
+        let r = path.and_then(|p| {
+            let set = 3 + bit.trailing_zeros() as usize;
+            Plan { id: t.id, colour: Some((p, set)), extra: None, game: (0, 0, Vec::new()), edges: false }.run(true)
+        });
+        self.look_loaded.insert((t.id, bit), r.clone());
+        r
+    }
+
     fn replace(&mut self, t: &Texture) -> Option<Arc<Replacement>> {
         if let Some(d) = &mut self.dump {
             if d.seen.insert(t.id) {
@@ -744,6 +761,7 @@ impl TexturePacks {
             self.looks_now = looks;
             self.edges_now = edges;
             self.loaded.clear();
+            self.look_loaded.clear();
             if let Some(l) = self.loader.as_mut() {
                 // Files still being read are for the old choice.
                 l.gen += 1;
@@ -1003,10 +1021,15 @@ mod tests {
         assert!(packs.look_mesh(0xdead_beef, 0).is_none());
         assert_eq!(packs.look_mesh(0xdead_beef, LOOK_OCTAVIANUS_FEMALE).as_deref(), Some(&b"female"[..]));
         LOOKS.store(LOOK_OCTAVIANUS_FEMALE, Relaxed);
-        let on = packs.replace(&tex).unwrap();
+        // The look's colour only on the look's own mesh; anything else
+        // sharing the texture keeps the other mod's colour.
+        assert_eq!(packs.replace(&tex).unwrap().texels, vec![0x8000_0001]);
+        let on = packs.look_replace(&tex, 0xdead_beef).unwrap();
         assert_eq!(on.texels, vec![0x8000_0002]);
         assert_ne!(on.id, off.id);
+        assert!(packs.look_replace(&tex, 0x1234).is_none());
         LOOKS.store(0, Relaxed);
+        assert!(packs.look_replace(&tex, 0xdead_beef).is_none());
         assert_eq!(packs.replace(&tex).unwrap().texels, vec![0x8000_0001]);
         let _ = std::fs::remove_dir_all(&dir);
     }

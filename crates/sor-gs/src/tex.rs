@@ -429,6 +429,14 @@ pub trait TextureReplacer: Send {
         false
     }
 
+    /// A character look's colour for `t` as drawn on that look's own mesh
+    /// (the look that gave the mesh with content hash `mesh_hash`): only
+    /// that mesh wears it, so another model sharing the texture keeps the
+    /// game's (or a pack's) colour. None: the look has no colour for it.
+    fn look_replace(&mut self, _t: &Texture, _mesh_hash: u64) -> Option<std::sync::Arc<Replacement>> {
+        None
+    }
+
     /// A detailed model mesh (a `sor_native::hdmesh` file) for the native
     /// group mesh with this content hash, if a mod has one.
     fn hd_mesh(&mut self, _hash: u64) -> Option<Vec<u8>> {
