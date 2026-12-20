@@ -590,7 +590,8 @@ impl Renderer {
         // Dynamic lights: the newest native frame's game lights.
         let dyn_mode = dynamic_lights_mode();
         let flicker = crate::embers::fire_flicker_on();
-        let mut dyn_lights = if dyn_mode > 0 || flicker { self.native.values().next_back().map(|f| f.lights.clone()) } else { None };
+        // Stable lighting lights the level from the game's own sun lights.
+        let mut dyn_lights = if dyn_mode > 0 || flicker || crate::embers::stable_lights_on() { self.native.values().next_back().map(|f| f.lights.clone()) } else { None };
         // Glowing fixtures with no game light (torches, braziers).
         if let Some(l) = dyn_lights.as_mut() {
             self.with_fixtures(l);

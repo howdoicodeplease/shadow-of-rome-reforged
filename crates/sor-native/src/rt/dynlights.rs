@@ -247,6 +247,11 @@ pub struct DynLights {
     /// lights and ambient taken from a model (for frames with none).
     pub(super) light_model: Option<u32>,
     pub(super) last_lights: Option<(Vec<RtLight>, [f32; 3])>,
+    /// When the light model was last drawn: while it is off screen (the
+    /// camera turned away) its last lights stay for [`light_hold`].
+    pub(super) light_seen: Option<std::time::Instant>,
+    /// Last frame's eased ambient (stable lighting).
+    eased_ambient: Option<[f32; 3]>,
 }
 
 impl GameRt {
@@ -660,6 +665,79 @@ impl GameRt {
         self.dynl.eased = out.iter().filter(|l| matches!(l.kind, RtLightKind::Directional { .. })).copied().collect();
         *lights = out;
     }
+}
+
+impl GameRt {
+    /// Ambient eases like the lights' colours (F1 "Stable lighting"): a
+    /// new light model's ambient used to land in one frame and shift the
+    /// whole picture's colour.
+    pub(super) fn stable_ambient(&mut self, ambient: &mut [f32; 3]) {
+        if self.dynl.no_stable {
+            self.dynl.eased_ambient = None;
+            return;
+        }
+        if let Some(p) = self.dynl.eased_ambient {
+            *ambient = std::array::from_fn(|k| p[k] + (ambient[k] - p[k]) * EASE);
+        }
+        self.dynl.eased_ambient = Some(*ambient);
+    }
+
+    /// The level's own sun and sky lights (the game's infinite lights, in
+    /// world space), when the light list is read and "Stable lighting" is
+    /// on: they light the level the same wherever the camera looks, as in
+    /// any PC engine. None: light the level from a character's lights, as
+    /// before (`SOR_RT_WORLD_LIGHTS=0`, or no list).
+    pub(super) fn world_lights(&self) -> Option<Vec<RtLight>> {
+        if self.dynl.no_stable || !world_lights_on() || self.dynl.lights.infinite.is_empty() {
+            return None;
+        }
+        let k = world_light_scale();
+        let v: Vec<RtLight> = self
+            .dynl
+            .lights
+            .infinite
+            .iter()
+            .map(|l| RtLight {
+                kind: RtLightKind::Directional { to_light: l.to_light, angular_radius: 0.03 },
+                color: l.color.map(|c| c * k),
+            })
+            .filter(|l| l.color.iter().any(|&c| c > 1e-3))
+            .collect();
+        (!v.is_empty()).then_some(v)
+    }
+
+    /// A new area: the level's light is picked and taken afresh.
+    pub(super) fn reset_light_pick(&mut self) {
+        self.dynl.light_model = None;
+        self.dynl.last_lights = None;
+        self.dynl.light_seen = None;
+        self.dynl.eased.clear();
+        self.dynl.eased_ambient = None;
+    }
+}
+
+/// `SOR_RT_WORLD_LIGHTS=0`: no world lights (character lights as before).
+fn world_lights_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| !std::env::var("SOR_RT_WORLD_LIGHTS").is_ok_and(|v| matches!(v.trim(), "0" | "off")))
+}
+
+/// Game light colour (0x80 = 1, times intensity and weight) to the
+/// strength a character gets from the same light: measured in the endless
+/// arena, both its lights match a character's to 1% at 0.59
+/// (`SOR_RT_WORLD_LIGHT_SCALE`).
+fn world_light_scale() -> f32 {
+    static V: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("SOR_RT_WORLD_LIGHT_SCALE").ok().and_then(|v| v.parse().ok()).unwrap_or(0.59))
+}
+
+/// How long the level keeps an off-screen light model's lights before it
+/// takes another character's (`SOR_RT_LIGHT_HOLD` seconds, default 3; 0 =
+/// switch at once, as before).
+pub(super) fn light_hold() -> std::time::Duration {
+    static H: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    let s = *H.get_or_init(|| std::env::var("SOR_RT_LIGHT_HOLD").ok().and_then(|v| v.parse().ok()).unwrap_or(3.0));
+    std::time::Duration::from_secs_f32(s.max(0.0))
 }
 
 fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {

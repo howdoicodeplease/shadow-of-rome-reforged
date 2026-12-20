@@ -1819,10 +1819,19 @@ impl GameRt {
                     break;
                 }
             }
-            kept.or(first)
+            // The chosen model left the view (the camera turned): its
+            // last lights stay for a while, so turning the camera doesn't
+            // swap the level's light for another character's.
+            let held = kept.is_none()
+                && self.dynl.last_lights.is_some()
+                && self.dynl.light_seen.is_some_and(|t| t.elapsed() < dynlights::light_hold());
+            if held { None } else { kept.or(first) }
         };
         if !old_light_pick() {
-            self.dynl.light_model = lit.map(|d| d.part.instance).or(self.dynl.light_model);
+            if let Some(d) = lit {
+                self.dynl.light_model = Some(d.part.instance);
+                self.dynl.light_seen = Some(std::time::Instant::now());
+            }
         }
         if let Some(d) = lit {
             let (lv, lc) = (&d.lights.lv, &d.lights.lc);
@@ -1855,9 +1864,20 @@ impl GameRt {
                 _ => {}
             }
         }
+        // The level's own sun and sky lights when the game's light list is
+        // read: fixed in the world, whoever is on screen. (Characters still
+        // give the ambient.)
+        let world = if old_light_pick() { None } else { self.world_lights() };
+        let from_world = world.is_some();
+        if let Some(w) = world {
+            lights = w;
+        }
         // Character lights hold still while the character walks (F1
         // "Stable lighting").
         self.stable_lights(&mut lights);
+        if !old_light_pick() {
+            self.stable_ambient(&mut ambient);
+        }
         // Brightest light first: it gets the level's shadow.
         lights.sort_by(|a, b| {
             let s = |l: &RtLight| l.color[0] + l.color[1] + l.color[2];
@@ -1871,7 +1891,7 @@ impl GameRt {
                     RtLightKind::Point { position, range, .. } => format!("point [{:.0} {:.0} {:.0}] range {:.0} col [{:.2} {:.2} {:.2}]", position[0], position[1], position[2], range, l.color[0], l.color[1], l.color[2]),
                 })
                 .collect();
-            eprintln!("rt lights: model {:?} ambient [{:.2} {:.2} {:.2}] {}", lit.map(|d| d.part), ambient[0], ambient[1], ambient[2], l.join(" | "));
+            eprintln!("rt lights: world {from_world} model {:?} ambient [{:.2} {:.2} {:.2}] {}", lit.map(|d| d.part), ambient[0], ambient[1], ambient[2], l.join(" | "));
         }
 
         // Area loads give meshes a new generation: the static scene starts
@@ -1896,6 +1916,7 @@ impl GameRt {
                     }
                 }
                 self.reset_history = true;
+                self.reset_light_pick();
             }
             self.generation = gen;
         }

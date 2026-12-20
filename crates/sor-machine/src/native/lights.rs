@@ -34,7 +34,7 @@ pub fn enabled() -> bool {
             let set = |k: &str| std::env::var(k).is_ok_and(|v| !matches!(v.trim(), "" | "0" | "off"));
             // Without the app's setting: any of the renderer's fire
             // switches turned on by env.
-            let on = set("SOR_DYNAMIC_LIGHTS") || set("SOR_EMBERS") || set("SOR_FIRE_FLICKER");
+            let on = set("SOR_DYNAMIC_LIGHTS") || set("SOR_EMBERS") || set("SOR_FIRE_FLICKER") || set("SOR_STABLE_LIGHTS");
             ON.store(if on { 2 } else { 1 }, Ordering::Relaxed);
             on
         }
@@ -110,10 +110,16 @@ pub fn read(ram: &Ram, log: bool) -> SceneLights {
             match kind {
                 1 => {
                     let d = [rdf(ram, hdr + 0x10), rdf(ram, hdr + 0x14), rdf(ram, hdr + 0x18)];
+                    let w = rdf(ram, hdr + 0x1c);
                     let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-                    if finite(&d) && l > 1e-6 {
-                        // The game's vector is the way the light travels.
-                        out.infinite.push(DirLight { to_light: [-d[0] / l, -d[1] / l, -d[2] / l], color });
+                    // The game's vector points at the light (the endless
+                    // arena's sun 0.50 0.81 0.30 is exactly the key light
+                    // characters get), and its w weighs the light: a w of
+                    // 0 lights nothing (the arena's warm 0,0,1 light never
+                    // reaches a character).
+                    if finite(&d) && l > 1e-6 && w.is_finite() && w > 0.0 {
+                        let w = w.min(4.0);
+                        out.infinite.push(DirLight { to_light: [d[0] / l, d[1] / l, d[2] / l], color: color.map(|c| c * w) });
                     }
                 }
                 2 | 3 => {

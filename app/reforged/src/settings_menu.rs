@@ -2121,6 +2121,7 @@ impl SettingsMenu {
             }
             Item::StableLighting => {
                 d.stable_lighting = !d.stable_lighting;
+                sor_machine::native::lights::set_enabled(d.fire_lights_read());
                 fx.rt = true;
             }
             Item::LampBrightness => {

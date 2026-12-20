@@ -828,7 +828,8 @@ impl Display {
     /// The game's light list is read (`sor_machine::native::lights`) when
     /// dynamic lights, fire flicker or embers need it.
     pub fn fire_lights_read(&self) -> bool {
-        self.dyn_lights > 0 || self.fire_flicker || self.fire_embers
+        // Stable lighting lights the ray-traced level from the game's sun.
+        self.dyn_lights > 0 || self.fire_flicker || self.fire_embers || self.stable_lighting
     }
 
     /// Reads `display.ini` in `dir`, writing it with the defaults if it is

@@ -54,6 +54,8 @@ pub struct PointLight {
 pub struct DirLight {
     /// Unit direction from a surface towards the light.
     pub to_light: [f32; 3],
+    /// Linear colour times intensity times the light's weight (the w of
+    /// its direction), 1 = the game's full light.
     pub color: [f32; 3],
 }
 
