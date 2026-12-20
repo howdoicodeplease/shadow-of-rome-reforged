@@ -506,6 +506,11 @@ impl VkNative {
         g.buffers.push(m.verts);
         g.buffers.push(m.tris);
         g.buffers.extend(m.tris_cont);
+        // Level meshes' meshlet spheres too: dropped here they were
+        // destroyed at once, while the GPU (or a pending upload into them)
+        // still used them; wind-moved foliage replaces its mesh every frame
+        // (Vulkan DEVICE_LOST, validation: copy into a destroyed VkBuffer).
+        g.buffers.extend(m.clusters);
     }
 
     pub fn has_mesh(&self, key: &MeshKey) -> bool {
