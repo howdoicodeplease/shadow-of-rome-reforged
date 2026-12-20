@@ -513,7 +513,14 @@ impl Context {
             physical_device: physical,
             debug_settings: Default::default(),
             buffer_device_address: true,
-            allocation_sizes: Default::default(),
+            // 64 MB shared blocks (default 256): with 8 MB+ allocations
+            // dedicated, the rest are small; a block is only freed when it
+            // is empty, and the settings test reserved 16.2 GB for 11 GB
+            // used (paging, 2-3 fps). `SOR_VK_BLOCK_MB` sets it.
+            allocation_sizes: gpu_allocator::AllocationSizes::new(
+                std::env::var("SOR_VK_BLOCK_MB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(64) << 20,
+                64 << 20,
+            ),
         })
         .map_err(|e| Error::Alloc(e.to_string()))?;
 
@@ -614,12 +621,15 @@ impl Drop for Context {
     }
 }
 
-/// Allocations of 32 MB and up get their own device memory (dedicated):
+/// Allocations of 8 MB and up (`SOR_VK_DEDICATED_MB`) get their own device memory (dedicated):
 /// in the shared 256 MB blocks a 4K target of 100-200 MB left the rest of
 /// its block to small things only, and the settings test saw 18.5 GB of
 /// blocks for 10 GB of allocations (paging, 1 fps). `SOR_VK_DEDICATED=0`:
 /// all from the shared blocks (old).
-const DEDICATED_FROM: u64 = 32 << 20;
+fn dedicated_from() -> u64 {
+    static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("SOR_VK_DEDICATED_MB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(8) << 20)
+}
 
 fn dedicated_on() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -627,7 +637,7 @@ fn dedicated_on() -> bool {
 }
 
 pub(crate) fn image_scheme(raw: vk::Image, size: u64) -> gpu_allocator::vulkan::AllocationScheme {
-    if size >= DEDICATED_FROM && dedicated_on() {
+    if size >= dedicated_from() && dedicated_on() {
         gpu_allocator::vulkan::AllocationScheme::DedicatedImage(raw)
     } else {
         gpu_allocator::vulkan::AllocationScheme::GpuAllocatorManaged
@@ -635,7 +645,7 @@ pub(crate) fn image_scheme(raw: vk::Image, size: u64) -> gpu_allocator::vulkan::
 }
 
 pub(crate) fn buffer_scheme(raw: vk::Buffer, size: u64) -> gpu_allocator::vulkan::AllocationScheme {
-    if size >= DEDICATED_FROM && dedicated_on() {
+    if size >= dedicated_from() && dedicated_on() {
         gpu_allocator::vulkan::AllocationScheme::DedicatedBuffer(raw)
     } else {
         gpu_allocator::vulkan::AllocationScheme::GpuAllocatorManaged
