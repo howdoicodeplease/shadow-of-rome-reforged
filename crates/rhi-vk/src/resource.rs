@@ -24,6 +24,7 @@ impl Buffer {
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
         // SAFETY: valid device and create info.
         let raw = unsafe { ctx.device.create_buffer(&ci, None) }.ctx("vkCreateBuffer")?;
+        crate::track::created(raw, name);
         // SAFETY: `raw` was just made from this device.
         let requirements = unsafe { ctx.device.get_buffer_memory_requirements(raw) };
         let alloc = ctx
@@ -93,6 +94,7 @@ impl Buffer {
 impl Drop for Buffer {
     fn drop(&mut self) {
         // SAFETY: the owner keeps buffers alive until the GPU is done with them.
+        crate::track::destroyed(self.raw);
         unsafe { self.ctx.device.destroy_buffer(self.raw, None) };
         if let Some(a) = self.alloc.take() {
             if let Some(al) = self.ctx.allocator.lock().unwrap().as_mut() {
@@ -177,6 +179,7 @@ impl Image {
             });
         // SAFETY: view of the image just made.
         let view = unsafe { ctx.device.create_image_view(&vci, None) }.ctx("vkCreateImageView")?;
+        crate::track::name(view, name);
         Ok(Image {
             ctx: ctx.clone(),
             raw,

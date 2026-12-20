@@ -404,6 +404,16 @@ impl std::fmt::Display for BufferAsyncError {
 
 
 impl Device {
+    /// Vulkan: video memory held by the allocator, by name (see
+    /// `rhi_vk::Context::memory_report`); None on Direct3D 12.
+    pub fn memory_report(&self, top: usize) -> Option<String> {
+        match &self.be {
+            Be::Vk(s) => Some(s.ctx.memory_report(top)),
+            #[cfg(windows)]
+            Be::Dx(_) => None,
+        }
+    }
+
     pub fn features(&self) -> Features {
         match &self.be {
             Be::Vk(s) => s.features,

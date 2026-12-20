@@ -38,11 +38,19 @@ pub const DEPTH_FORMAT: vk::Format = vk::Format::D32_SFLOAT;
 /// `wgpu_hal::vulkan::conv::derive_image_layout`).
 /// Records raw Vulkan commands into a sor-gpu command buffer (between
 /// full barriers), in order with the renderer's other work.
-pub(crate) fn record(device: &gpu::Device, f: impl FnOnce(vk::CommandBuffer)) -> Option<gpu::CommandBuffer> {
+/// `keep`: what the commands use by raw handle (targets, views), kept
+/// alive until they finish: the renderer may drop or replace a target
+/// before this command buffer is submitted.
+pub(crate) fn record(device: &gpu::Device, keep: Vec<Keep>, f: impl FnOnce(vk::CommandBuffer)) -> Option<gpu::CommandBuffer> {
     let mut enc = device.create_command_encoder(&gpu::CommandEncoderDescriptor { label: Some("native vk") });
+    for k in keep {
+        enc.keep_alive(k);
+    }
     enc.record_vk(|_, cb| f(cb));
     Some(enc.finish())
 }
+
+pub(crate) type Keep = Arc<dyn std::any::Any + Send + Sync>;
 
 pub const DEPTH_LAYOUT: vk::ImageLayout = vk::ImageLayout::GENERAL;
 
@@ -502,6 +510,22 @@ impl VkNative {
     }
 
     fn retire(&mut self, m: Mesh) {
+        // Uploads into these buffers not recorded yet are moot: uploads and
+        // draws are recorded together at the next encode, so nothing drawn
+        // reads them. Recorded later, they would copy into a buffer the
+        // slot may already have freed.
+        let gone: Vec<vk::Buffer> =
+            [Some(&m.verts), Some(&m.tris), m.tris_cont.as_ref(), m.clusters.as_ref()].into_iter().flatten().map(|b| b.raw).collect();
+        let mut i = 0;
+        while i < self.uploads.len() {
+            if matches!(&self.uploads[i], Upload::Buffer { dst, .. } if gone.contains(dst)) {
+                if let Upload::Buffer { src, .. } = self.uploads.remove(i) {
+                    self.slots[self.cur].garbage.buffers.push(src);
+                }
+            } else {
+                i += 1;
+            }
+        }
         let g = &mut self.slots[self.cur].garbage;
         g.buffers.push(m.verts);
         g.buffers.push(m.tris);
@@ -1310,7 +1334,12 @@ impl VkNative {
             _ => None,
         };
         let mut fresh = self.shadow_state().and_then(|s| s.masks_fresh()).unwrap_or(false);
-        let cb = crate::vk::record(self.device.as_ref().expect("native vk: encode needs a wgpu device"), |cb| {
+        let mut keep: Vec<Keep> = vec![target.color.keep_alive(), target.color_view.keep_alive()];
+        for (t, v) in target.depth.into_iter().chain(target.motion) {
+            keep.push(t.keep_alive());
+            keep.push(v.keep_alive());
+        }
+        let cb = crate::vk::record(self.device.as_ref().expect("native vk: encode needs a wgpu device"), keep, |cb| {
             let d = &ctx.device;
             // SAFETY (whole closure): `cb` is recording; every handle is
             // alive until this submission completes (per-frame slots, the
@@ -1539,6 +1568,7 @@ unsafe fn record_uploads(d: &rhi_vk::ash::Device, cb: vk::CommandBuffer, uploads
     for u in uploads {
         match u {
             Upload::Buffer { src, dst } => {
+                rhi_vk::track::check(*dst, "native upload dst");
                 d.cmd_copy_buffer(cb, src.raw, *dst, &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: src.size }]);
             }
             Upload::Image { src, dst, levels } => {

@@ -199,7 +199,13 @@ impl VkNative {
         let pipe = &self.fs.as_ref().expect("made above").pipes[&key];
         let [w, h] = pass.size;
         let vp = pass.viewport.unwrap_or([0.0, 0.0, w as f32, h as f32]);
-        let cb = crate::vk::record(self.device.as_ref().expect("native vk: encode needs a wgpu device"), |cb| {
+        let mut keep: Vec<crate::vk::Keep> = vec![pass.dst.keep_alive()];
+        for &(_, k) in &pass.bindings {
+            if let FsBinding::Texture(v) = k {
+                keep.push(v.keep_alive());
+            }
+        }
+        let cb = crate::vk::record(self.device.as_ref().expect("native vk: encode needs a wgpu device"), keep, |cb| {
             let d = &ctx.device;
             // SAFETY: `cb` is recording; handles live until the slot's
             // submission completes; barriers order it with wgpu's work.

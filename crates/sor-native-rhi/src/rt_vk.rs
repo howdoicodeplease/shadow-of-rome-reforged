@@ -1122,6 +1122,8 @@ impl RtGpu for RtVk {
         let region = [vk::BufferCopy { src_offset: at, dst_offset: offset, size: data.len() as u64 }];
         // SAFETY: `cb` is recording outside a render pass; both buffers are
         // live and the region is inside both.
+        rhi_vk::track::check(dst, "rt write_buffer dst");
+        rhi_vk::track::check(src, "rt write_buffer staging");
         unsafe { self.ctx.device.cmd_copy_buffer(cb, src, dst, &region) };
     }
 
@@ -1425,6 +1427,7 @@ impl RtGpu for RtVk {
             let region = [vk::BufferCopy { src_offset: at, dst_offset: 0, size: vrt::INSTANCE_SIZE * vk_instances.len() as u64 }];
             // SAFETY: `cb` is recording outside a render pass; both buffers
             // are live and the region fits (checked against `max` above).
+            rhi_vk::track::check(inst_buf, "rt instances dst");
             unsafe { self.ctx.device.cmd_copy_buffer(cb, src, inst_buf, &region) };
         }
         let cb = self.cb();

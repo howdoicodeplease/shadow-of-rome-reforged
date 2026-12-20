@@ -188,6 +188,7 @@ pub fn copy_buffer(ctx: &Context, cb: vk::CommandBuffer, src: &Buffer, dst: &Buf
     let n = size.min(src.size).min(dst.size);
     let region = [vk::BufferCopy::default().size(n)];
     // SAFETY: `cb` is recording; both buffers are live.
+    crate::track::check(dst.raw, "cmd copy dst");
     unsafe { ctx.device.cmd_copy_buffer(cb, src.raw, dst.raw, &region) };
 }
 

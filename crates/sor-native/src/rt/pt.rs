@@ -862,6 +862,7 @@ impl PtView {
             w(25, tg.diff_illum),
             w(26, tg.gi_irr),
         ]);
+        gpu.timer("pt_gi_reuse");
         gpu.dispatch(self.gi_spatial, &b, groups);
 
         gpu.timer("pt_spec");

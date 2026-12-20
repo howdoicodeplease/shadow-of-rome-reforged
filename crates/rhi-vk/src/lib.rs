@@ -23,6 +23,7 @@ pub mod resource;
 pub mod rt;
 pub mod shader;
 pub mod swapchain;
+pub mod track;
 
 use ash::vk;
 use std::ffi::{c_char, CStr};
@@ -506,6 +507,7 @@ impl Context {
             ray_query,
         };
         log::info!("rhi-vk: {} (Vulkan {}.{}), ray query {}, opacity micromaps {}", info.name, vk::api_version_major(info.api_version), vk::api_version_minor(info.api_version), ray_query, omm);
+        crate::track::init(instance, &device);
         Ok(Context {
             entry: entry.clone(),
             instance: instance.clone(),
@@ -525,6 +527,35 @@ impl Context {
             multi_draw_indirect: multi_draw,
             opacity_micromap: omm,
         })
+    }
+
+    /// Video memory this context's allocator holds, by allocation name
+    /// (largest first, `top` lines) with the totals. Memory that SDKs
+    /// (DLSS, the driver's swap chain) allocate themselves is not in it.
+    pub fn memory_report(&self, top: usize) -> String {
+        let Ok(guard) = self.allocator.lock() else { return String::new() };
+        let Some(al) = guard.as_ref() else { return String::new() };
+        let r = al.generate_report();
+        let mut by: std::collections::HashMap<&str, (u64, u32)> = std::collections::HashMap::new();
+        for a in &r.allocations {
+            let e = by.entry(a.name.as_str()).or_default();
+            e.0 += a.size;
+            e.1 += 1;
+        }
+        let mut v: Vec<_> = by.into_iter().collect();
+        v.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
+        let mb = |b: u64| b as f64 / (1024.0 * 1024.0);
+        let mut out = format!(
+            "video memory (allocator): {:.0} MB in {} allocations, {:.0} MB in {} blocks",
+            mb(r.total_allocated_bytes),
+            r.allocations.len(),
+            mb(r.total_capacity_bytes),
+            r.blocks.len()
+        );
+        for (name, (bytes, n)) in v.into_iter().take(top) {
+            out.push_str(&format!("\n  {:8.1} MB {n:5}x {name}", mb(bytes)));
+        }
+        out
     }
 
     /// Waits until the GPU has finished all submitted work.

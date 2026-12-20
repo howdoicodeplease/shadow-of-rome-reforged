@@ -2023,7 +2023,10 @@ impl Renderer {
                 }
                 Command::VSync { .. } => {
                     self.atmos.frame = Default::default();
-                    self.native_end_frame();
+                    // No native_end_frame: nothing native was drawn, and
+                    // moving the native backends' frame slots on would free
+                    // retired buffers that recorded-later uploads still name
+                    // (Vulkan: copy into a destroyed buffer, device lost).
                     self.frame += 1;
                     enc = self.submit(enc, &mut b);
                 }
@@ -2184,6 +2187,12 @@ impl Renderer {
             );
             eprintln!("{}", prof::take(60.0));
             eprintln!("{}", gsmem_text());
+            // Every 600 frames: where video memory goes (Vulkan allocator).
+            if frame % 600 < 60 || std::env::var_os("SOR_VK_MEMREPORT").is_some() {
+                if let Some(r) = self.device.memory_report(30) {
+                    eprintln!("{r}");
+                }
+            }
             if self.pc_frame() {
                 eprintln!("{}", self.pc_stats());
             }

@@ -144,6 +144,7 @@ impl View {
             });
         // SAFETY: the caller keeps `image` alive longer than the view.
         let raw = unsafe { ctx.device.create_image_view(&vci, None) }.ctx("vkCreateImageView")?;
+        crate::track::name(raw, "view");
         Ok(View { ctx: ctx.clone(), raw })
     }
 }
@@ -168,6 +169,7 @@ impl Buffer {
         let ci = vk::BufferCreateInfo::default().size(size.max(4)).usage(usage).sharing_mode(vk::SharingMode::EXCLUSIVE);
         // SAFETY: valid device and create info.
         let raw = unsafe { ctx.device.create_buffer(&ci, None) }.ctx("vkCreateBuffer")?;
+        crate::track::created(raw, name);
         // SAFETY: `raw` was just made from this device.
         let requirements = unsafe { ctx.device.get_buffer_memory_requirements(raw) };
         let alloc = ctx.allocator.lock().unwrap().as_mut().unwrap().allocate(&AllocationCreateDesc {
@@ -225,6 +227,7 @@ impl Buffer {
 impl Drop for Buffer {
     fn drop(&mut self) {
         // SAFETY: dropped only after the GPU is done with it.
+        crate::track::destroyed(self.raw);
         unsafe { self.ctx.device.destroy_buffer(self.raw, None) };
         if let Some(a) = self.alloc.take() {
             if let Some(al) = self.ctx.allocator.lock().unwrap().as_mut() {
@@ -992,6 +995,8 @@ impl Rec<'_> {
     pub fn copy_buffer(&self, src: vk::Buffer, src_offset: u64, dst: vk::Buffer, dst_offset: u64, size: u64) {
         let r = [vk::BufferCopy { src_offset, dst_offset, size }];
         // SAFETY: recording; buffers alive.
+        crate::track::check(src, "copy_buffer src");
+        crate::track::check(dst, "copy_buffer dst");
         unsafe { self.ctx.device.cmd_copy_buffer(self.cb, src, dst, &r) };
     }
 

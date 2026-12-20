@@ -350,7 +350,15 @@ impl VkNative {
         let uploads = std::mem::take(&mut self.uploads);
         let pipes = &self.gs.as_ref().expect("made above").pipes;
         let mut stats = (0u64, 0u64);
-        let cb = crate::vk::record(self.device.as_ref().expect("native vk: encode needs a wgpu device"), |cb| {
+        let mut keep: Vec<crate::vk::Keep> = Vec::new();
+        for gp in &batch.passes {
+            keep.push(gp.color.keep_alive());
+            keep.extend(gp.depth.map(|v| v.keep_alive()));
+            for d in &gp.draws {
+                keep.extend(d.views.iter().map(|v| v.keep_alive()));
+            }
+        }
+        let cb = crate::vk::record(self.device.as_ref().expect("native vk: encode needs a wgpu device"), keep, |cb| {
             let d = &ctx.device;
             // SAFETY (whole closure): `cb` is recording; every handle lives
             // until this submission completes (the slot keeps the views);

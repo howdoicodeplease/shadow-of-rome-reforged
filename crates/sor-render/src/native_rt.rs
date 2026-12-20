@@ -524,6 +524,10 @@ impl Renderer {
         let _ = out_view;
         let RtBe::Vk(gpu) = &mut host.gpu else { return false };
         let (image, view) = (out.raw_vk(), out_view.raw_vk());
+        // The tracer reads these by raw handle: alive until the commands
+        // finish, even if the renderer drops them first.
+        enc.keep_alive(out.keep_alive());
+        enc.keep_alive(out_view.keep_alive());
         let rt = &mut host.rt;
         let mut signal = None;
         enc.record_vk(|_, cb| {
@@ -662,6 +666,14 @@ impl Renderer {
         if let RtBe::Vk(gpu) = &mut host.gpu {
         let (color, color_view) = (t.tex.raw_vk(), t.view.raw_vk());
         let (depth, depth_view) = (d._tex.raw_vk(), d.view.raw_vk());
+        // Used by raw handle (the tracer's own descriptor sets): kept alive
+        // until this encoder's commands finish. A target replaced later in
+        // the frame (render scale change, F1 Setup) was destroyed while the
+        // command buffer still used it (validation: "bound VkImageView was
+        // destroyed", then device lost).
+        for k in [t.tex.keep_alive(), t.view.keep_alive(), d._tex.keep_alive(), d.view.keep_alive()] {
+            enc.keep_alive(k);
+        }
         enc.record_vk(|_, cb| {
             gpu.begin(cb);
             // sor-gpu keeps every image in GENERAL.
