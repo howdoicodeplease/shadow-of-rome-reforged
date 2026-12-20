@@ -23,6 +23,7 @@ use sor_runtime::FixedStep;
 use sor_sim::{TickInput, World};
 
 mod asset_export;
+mod char_import;
 mod bootlog;
 mod bugreport;
 mod win_sched;

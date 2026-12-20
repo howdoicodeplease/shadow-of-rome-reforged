@@ -108,6 +108,23 @@ fn main() {
         eprintln!("{models} model(s), {meshes} detailed mesh file(s): {tris_in} triangles -> {tris_out}");
         std::process::exit(0);
     }
+    if a.iter().any(|x| x == "--targets") {
+        // The enemies/NPCs a model can be imported as (the game's F1 list).
+        match pos.first().map(|g| sor_extract::humanoid::targets(std::path::Path::new(g))) {
+            Some(Ok(t)) => {
+                println!("{}", t.join(" "));
+                std::process::exit(0);
+            }
+            Some(Err(e)) => {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+            None => {
+                eprintln!("usage: sor-extract --targets GAME_FOLDER");
+                std::process::exit(2);
+            }
+        }
+    }
     if a.iter().any(|x| x == "--character") {
         if pos.len() < 4 {
             eprintln!("usage: sor-extract --character GAME_FOLDER MODEL(.glb|.gltf|.vrm) agrippa|octavianus|chNN MODS/<id> [--name NAME] [--atlas SIZE]");

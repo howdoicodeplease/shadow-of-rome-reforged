@@ -439,7 +439,25 @@ fn run_inner(scene: &Scene, d: Box<dyn Disc + Send>, disc: &DiscArgs, out: &Path
         let i = sor_machine::debug::info(m);
         let _ = writeln!(log, "start: area {:03x} chapter {} game time {}", i.area, i.chapter, i.game_time);
     }
+    // SOR_SCENE_LIVE_MODS=DIR@F[@id,id..]: at frame F load the mods in DIR
+    // and hand them over mid-run, with those looks on, as an F1 character
+    // import does in the game (texture replacer swap + meshes sent again).
+    let live_mods: Option<(String, u64, String)> = std::env::var("SOR_SCENE_LIVE_MODS").ok().and_then(|v| {
+        let mut it = v.split('@');
+        let d = it.next()?.to_string();
+        let f = it.next()?.trim().parse().ok()?;
+        Some((d, f, it.next().unwrap_or("").to_string()))
+    });
     for f in 0..frames {
+        if let Some((d, at, ids)) = live_mods.as_ref().filter(|l| l.1 == f) {
+            let md = sor_mod::Mods::load(Path::new(d));
+            r.set_texture_replacer(md.texture_replacer());
+            let bits = ids.split(',').filter_map(|id| sor_mod::texpack::look_of_mod(id.trim())).fold(0, |a, b| a | b);
+            sor_mod::texpack::LOOKS.store(bits, std::sync::atomic::Ordering::Relaxed);
+            r.set_looks(bits);
+            sor_machine::native::resend_meshes();
+            let _ = writeln!(log, "f{at}: mods from {d} handed over, looks {bits:#x}");
+        }
         if let Some(m) = boot.machine() {
             let buttons = scene.presses.iter().filter(|p| p.0 <= f && f < p.0 + 6).fold(0u16, |a, p| a | p.1);
             let mut input = sor_platform::pad::PadInput { buttons, ..Default::default() };

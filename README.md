@@ -156,7 +156,7 @@ Tools for mod authors:
 - **`sor-modtool`**: list and extract game files by asset ID, unpack and
   rebuild packs, find functions to hook, start a new mod.
 - **`mods-sdk/`**: Rust bindings for scripts (`sor-mod-api`) and a sample
-  mod. `Pack mod.bat` packs a mod for sharing.
+  mod. F1 > Game > Modding imports character models and packs a mod for sharing.
 
 ## Building from source
 

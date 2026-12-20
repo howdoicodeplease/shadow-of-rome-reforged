@@ -472,6 +472,7 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
     // with the game's own mods from its own settings folder).
     let mods_dir = std::env::var_os("SOR_MODS_DIR").map(std::path::PathBuf::from).unwrap_or_else(|| dir.join("mods"));
     let mut mods = sor_mod::Mods::load(&mods_dir);
+    crate::char_import::set_mods_dir(mods_dir.clone());
     // Imported character models get their look bits as the mods load.
     sor_mod::texpack::LOOKS.store(display.looks(), std::sync::atomic::Ordering::Relaxed);
     let disc = mods.prepare_disc(disc);
@@ -1692,6 +1693,7 @@ impl Game {
         if self.boot.state != RunState::Running {
             return;
         }
+        self.take_import();
         // Online co-op: while the game is handed over, nothing runs.
         if self.online_before() {
             self.take_pictures();
@@ -2872,6 +2874,37 @@ impl Game {
         };
         self.cull.set(self.cull_now.0, self.cull_now.1);
         gpu.set(move |r| r.set_shape(&s));
+    }
+
+    /// A character model imported from F1 (`crate::char_import`): its
+    /// character's row switches to it and the renderer takes the reloaded
+    /// mods, then every mesh is sent again so it shows at once.
+    fn take_import(&mut self) {
+        let Some(r) = crate::char_import::take_ready() else { return };
+        match r.character.as_str() {
+            "agrippa" => self.display.agrippa_model = r.id.clone(),
+            "octavianus" => self.display.octavianus_model = r.id.clone(),
+            c => {
+                self.display.character_models.insert(c.to_string(), r.id.clone());
+            }
+        }
+        self.display.apply_world();
+        self.display.save();
+        let looks = self.display.looks();
+        let replacer = r.replacer;
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.set(move |rr| {
+                rr.set_texture_replacer(replacer);
+                rr.set_looks(looks);
+                // After the swap (on the render thread), so the meshes
+                // sent again meet the new replacer.
+                sor_machine::native::resend_meshes();
+            });
+        } else {
+            crate::mods::set_textures(replacer);
+        }
+        self.settings.mark_dirty();
+        eprintln!("character import: {} now shown as {}", r.id, r.character);
     }
 
     /// Carries out what a settings change needs beyond the ini files.

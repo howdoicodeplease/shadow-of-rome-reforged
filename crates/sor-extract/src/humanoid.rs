@@ -1648,3 +1648,34 @@ mod tests {
         }
     }
 }
+
+/// The enemies and NPCs of the installed game in `game` that can take an
+/// imported model: their own body model has a humanoid skeleton and
+/// textures. Ids (`ch05`, `g01_01`), sorted.
+pub fn targets(game: &Path) -> Result<Vec<String>, String> {
+    let names = std::fs::read(game.join("disc").join("SLES_529.50")).map(|e| pack::file_names(&e)).unwrap_or_default();
+    let files: Vec<usize> = (0..1000).filter(|n| game.join("IMAGE0").join(format!("{n:04}.bin")).exists()).collect();
+    if files.is_empty() {
+        return Err(format!("{}: no IMAGE0 files (install the game first)", game.display()));
+    }
+    let mut out: std::collections::BTreeSet<String> = Default::default();
+    models::scan(&names, &files, &mut |n| std::fs::read(game.join("IMAGE0").join(format!("{n:04}.bin"))).ok(), &mut |_, _| {}, &mut |f| {
+        let name = f.entry.model.to_ascii_lowercase();
+        let Some(rest) = name.strip_prefix("enemies-and-npcs/") else { return Ok(()) };
+        let mut it = rest.split('/');
+        let (Some(folder), Some(leaf)) = (it.next(), it.next()) else { return Ok(()) };
+        if folder != leaf || !f.entry.first || f.texture.is_none() || out.contains(folder) {
+            return Ok(());
+        }
+        if Character::parse(folder).is_none() {
+            return Ok(());
+        }
+        if let Some(m) = model::parse(&f.link.data) {
+            if game_slots(&m).is_ok() {
+                out.insert(folder.to_string());
+            }
+        }
+        Ok(())
+    })?;
+    Ok(out.into_iter().collect())
+}

@@ -150,12 +150,22 @@ Any rigged human model (`.glb`, `.gltf` or `.vrm`: VRoid/VRM, Mixamo,
 Unreal/Rigify/MakeHuman rigs, most Sketchfab characters) can be drawn as
 Agrippa or Octavianus in every outfit, or as any humanoid enemy or NPC
 (named by its folder in `extracted/models/enemies-and-npcs`, e.g. `ch05`).
-Drag the file onto **Import character.bat** (or run
-`sor-extract --character game MODEL agrippa|octavianus|ch05 mods/<id> [--name N] [--atlas 2048]`),
-then pick it in F1 > Display > **Agrippa** / **Octavianus** / **Character
-ch05** (one row per enemy or NPC that has an imported model). Original stays
-the default; each imported model is its own choice. Each import is an
-ordinary mod folder: it is in `load-order.txt` and "Pack mod.bat" zips it.
+In the game: F1 > Game > **Modding**, set **Import as** (Agrippa,
+Octavianus or an enemy/NPC; the list comes from the game files), then
+**Import character model** and pick the file (the picker starts in the
+`import` folder beside the game; on Linux/Steam Deck, with no picker, the
+newest model in that folder is used). The import runs in the background
+(progress in the help line), is saved as a new mod folder
+`mods\<file>-<character>` and is shown at once, no restart. Switch back or
+between imports in F1 > Display > **Agrippa** / **Octavianus** /
+**Character ch05** (one row per enemy or NPC that has an imported model);
+Original stays the default. **Mod to pack** + **Pack a mod** zip any mod
+folder (with INSTALL.txt) into `packed-mods\` beside the game to share it.
+
+For developers the same import is `sor-extract --character game MODEL
+agrippa|octavianus|ch05 mods/<id> [--name N] [--atlas 2048]` (or drag onto
+Import character.bat), and `sor-extract --targets game` lists the enemies
+and NPCs a model can replace.
 
 * Bones are matched to the game's joints by the VRM bone list, else by name
   (hips, spine, chest, neck, head, shoulder, upper/lower arm, hand,

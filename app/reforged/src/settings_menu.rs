@@ -451,6 +451,12 @@ pub(crate) enum Item {
     /// and open the folder they go to.
     ExportAssets,
     OpenExport,
+    /// Modding: who an imported model replaces, the import itself, the mod
+    /// to pack and the pack button (`crate::char_import`).
+    ImportAs,
+    ImportModel,
+    PackPick,
+    PackMod,
     /// Difficulty: the PC levels on / off, then the Custom level.
     ExtraLevels,
     CustomBase,
@@ -936,6 +942,10 @@ fn setup_keeps(item: Item) -> bool {
             | OpenSaves
             | ExportAssets
             | OpenExport
+            | ImportAs
+            | ImportModel
+            | PackPick
+            | PackMod
             | StatRow(_)
     ) || matches!(
         item,
@@ -1246,6 +1256,10 @@ fn base_items(tab: usize) -> Vec<Item> {
             Header("Modding"),
             ExportAssets,
             OpenExport,
+            ImportAs,
+            ImportModel,
+            PackPick,
+            PackMod,
         ],
     }
 }
@@ -1448,6 +1462,8 @@ pub struct SettingsMenu {
     dirty: bool,
     /// `asset_export::status()` generation last painted.
     export_seen: std::cell::Cell<u64>,
+    /// `char_import::status()` generation last painted.
+    import_seen: std::cell::Cell<u64>,
     /// Fullscreen sizes the monitor offers, largest first.
     resolutions: Vec<(u32, u32)>,
     desktop: (u32, u32),
@@ -1496,6 +1512,7 @@ impl SettingsMenu {
             note: None,
             dirty: true,
             export_seen: std::cell::Cell::new(0),
+            import_seen: std::cell::Cell::new(0),
             resolutions: Vec::new(),
             desktop: (1920, 1080),
             origin: (0.0, 0.0),
@@ -1551,10 +1568,16 @@ impl SettingsMenu {
         Effects { closed: true, ..Default::default() }
     }
 
+    /// Paint again (something the menu shows changed outside it).
+    pub fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
     pub fn needs_paint(&self) -> bool {
         self.dirty
             || self.note.as_ref().is_some_and(|(_, t)| t.elapsed() > Duration::from_secs(4))
             || crate::asset_export::status().0 != self.export_seen.get()
+            || crate::char_import::status().0 != self.import_seen.get()
     }
 
     /// True while a binding is being listened for.
@@ -2669,6 +2692,59 @@ impl SettingsMenu {
                 self.dirty = true;
                 return fx;
             }
+            Item::ImportAs => {
+                let t = crate::char_import::targets();
+                let cur = crate::char_import::import_target();
+                let i = t.iter().position(|x| *x == cur).unwrap_or(0);
+                crate::char_import::set_import_target(t[cycle(i, t.len())].clone());
+                self.dirty = true;
+                return fx;
+            }
+            Item::ImportModel => {
+                if dir != 0 {
+                    return fx;
+                }
+                if crate::char_import::running() {
+                    self.say("Busy: wait for the import or pack to finish.");
+                } else {
+                    let start = crate::char_import::import_dir();
+                    let _ = std::fs::create_dir_all(&start);
+                    match pick_model(&start, self.window.as_deref()).or_else(crate::char_import::newest_in_import_dir) {
+                        Some(p) => {
+                            crate::char_import::start_import(p, crate::char_import::import_target());
+                            self.say("Importing in the background; you can keep playing.");
+                        }
+                        None => self.say(format!("No model picked. Put a .glb, .gltf or .vrm in {} and press again.", start.display())),
+                    }
+                }
+                self.dirty = true;
+                return fx;
+            }
+            Item::PackPick => {
+                let m = crate::char_import::packable();
+                if !m.is_empty() {
+                    let cur = crate::char_import::pack_pick();
+                    let i = m.iter().position(|x| *x == cur).map_or(0, |i| cycle(i, m.len()));
+                    crate::char_import::set_pack_pick(m[i].clone());
+                }
+                self.dirty = true;
+                return fx;
+            }
+            Item::PackMod => {
+                if dir != 0 {
+                    return fx;
+                }
+                let m = crate::char_import::pack_pick();
+                if crate::char_import::running() {
+                    self.say("Busy: wait for the import or pack to finish.");
+                } else if m.is_empty() {
+                    self.say("No mods to pack in the mods folder.");
+                } else {
+                    crate::char_import::start_pack(m);
+                }
+                self.dirty = true;
+                return fx;
+            }
             Item::OpenExport => {
                 if dir != 0 {
                     return fx;
@@ -3206,6 +3282,7 @@ impl SettingsMenu {
     pub fn paint(&mut self, w: u32, h: u32, ctx: &Ctx) -> (Canvas, u32, u32) {
         self.dirty = false;
         self.export_seen.set(crate::asset_export::status().0);
+        self.import_seen.set(crate::char_import::status().0);
         if self.note.as_ref().is_some_and(|(_, t)| t.elapsed() > Duration::from_secs(4)) {
             self.note = None;
         }
@@ -3518,7 +3595,7 @@ impl SettingsMenu {
                 c.text_centred(f, Face::Belleza, r(22.0), r((vx0 + vx1) / 2.0), r(y + 33.0), &t, if listening || sel { GOLD } else { PARCH });
                 hits.push((Rect { x: vx0, y, w: vx1 - vx0, h: ROW_H }, Hit::Row(li, 10)));
             }
-            Item::ResetKeys | Item::ResetPad | Item::Browse | Item::OpenSaves | Item::ExportAssets | Item::OpenExport => {
+            Item::ResetKeys | Item::ResetPad | Item::Browse | Item::OpenSaves | Item::ExportAssets | Item::OpenExport | Item::ImportModel | Item::PackMod => {
                 let (bx, bw) = (vx0 + (vx1 - vx0) * 0.2, (vx1 - vx0) * 0.6);
                 c.rect(r(bx), r(y + 7.0), r(bw), r(36.0), rgb(0x3e2f22, if sel { 0.95 } else { 0.7 }));
                 c.frame(r(bx), r(y + 7.0), r(bw), r(36.0), r(1.5), if sel { GOLD } else { GOLD_DIM });
@@ -4277,7 +4354,7 @@ fn save(item: Item, ctx: &mut Ctx) {
         | Item::Strength(_) => {
             ctx.display.save()
         }
-        Item::Header(_) | Item::OpenSaves | Item::ExportAssets | Item::OpenExport => {}
+        Item::Header(_) | Item::OpenSaves | Item::ExportAssets | Item::OpenExport | Item::ImportAs | Item::ImportModel | Item::PackPick | Item::PackMod => {}
         // The game's own settings live in its memory and are saved with
         // its system data.
         i if is_game_item(i) => {}
@@ -4486,6 +4563,10 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::OpenSaves => "Save folder".into(),
         Item::ExportAssets => "Export textures and models".into(),
         Item::OpenExport => "Exported files".into(),
+        Item::ImportAs => "Import as".into(),
+        Item::ImportModel => "Import character model".into(),
+        Item::PackPick => "Mod to pack".into(),
+        Item::PackMod => "Pack a mod".into(),
         Item::ExtraLevels => "Extra difficulty levels".into(),
         Item::CustomBase => "Built on".into(),
         Item::CustomAi => "Enemy tactics".into(),
@@ -4640,6 +4721,11 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         Item::CharacterLook(k) => match other_characters().get(k as usize).and_then(|c| d.character_models.get(c)) {
             Some(id) => look_name(id),
             None => "Original".into(),
+        },
+        Item::ImportAs => crate::char_import::target_name(&crate::char_import::import_target()),
+        Item::PackPick => match crate::char_import::pack_pick() {
+            m if m.is_empty() => "None".into(),
+            m => m,
         },
         Item::AgrippaLook => if d.agrippa_model.is_empty() { "Original".into() } else { look_name(&d.agrippa_model) },
         Item::EyeGloss => if d.eye_gloss { "On" } else { "Off" }.into(),
@@ -5003,6 +5089,23 @@ fn help(item: Item, ctx: &Ctx) -> String {
             }
         }
         Item::OpenExport => format!("Opens {} in Explorer.", crate::launcher::extract_dir().display()),
+        Item::ImportAs => {
+            if crate::char_import::targets_known() {
+                "Who the next imported model replaces: Agrippa, Octavianus, or one of the enemies and NPCs with a human skeleton (by their game folder name, as in Exported files).".into()
+            } else {
+                "Who the next imported model replaces: Agrippa or Octavianus (the enemies and NPCs are being looked up in the game files).".into()
+            }
+        }
+        Item::ImportModel | Item::PackPick | Item::PackMod => {
+            let (_, st) = crate::char_import::status();
+            if !st.is_empty() {
+                st
+            } else if item == Item::ImportModel {
+                "Pick any rigged human model (.glb, .gltf or .vrm, e.g. from Mixamo, VRoid or Sketchfab). It takes the character's place with its own textures, follows the game's animations and fights exactly as before (hits come from the game's skeleton). It is saved as a new mod and shown at once; switch back under Display > Characters.".into()
+            } else {
+                format!("Zips the chosen mod folder with install notes into {}, ready to share. Nothing is uploaded. Mods made from the game's own files carry its artwork: your call where you share them.", crate::char_import::packed_dir().display())
+            }
+        }
         Item::ExtraLevels => "Adds Story, Nightmare, Insane, Shadow of Rome (Insane with twice the enemies) and Custom to the game's difficulty select, and shows Easy and Extreme from the start. The game's own levels play exactly as on the PS2.".into(),
         Item::CustomBase => "The game level Custom starts from: its enemy numbers, timings and records. Used from the next new game.".into(),
         Item::CustomAi => "How the enemies fight: the level their tactics are written for.".into(),
@@ -5060,6 +5163,8 @@ fn button_text(item: Item) -> &'static str {
         Item::Browse => "BROWSE…",
         Item::OpenSaves | Item::OpenExport => "OPEN",
         Item::ExportAssets => "EXPORT",
+        Item::ImportModel => "IMPORT…",
+        Item::PackMod => "PACK",
         _ => "RESET",
     }
 }
@@ -5084,6 +5189,26 @@ fn pick_folder(start: &std::path::Path, parent: Option<&winit::window::Window>) 
         d = d.set_directory(start);
     }
     d.pick_folder()
+}
+
+/// Asks for a model file with the system's file picker.
+#[cfg(windows)]
+fn pick_model(start: &std::path::Path, parent: Option<&winit::window::Window>) -> Option<std::path::PathBuf> {
+    let mut d = rfd::FileDialog::new().set_title("Choose a character model to import").add_filter("Character models", &["glb", "gltf", "vrm"]);
+    if let Some(w) = parent {
+        d = d.set_parent(w);
+    }
+    if start.is_dir() {
+        d = d.set_directory(start);
+    }
+    d.pick_file()
+}
+
+/// No picker here (Linux, Steam Deck): the newest model in the import
+/// folder is used.
+#[cfg(not(windows))]
+fn pick_model(_start: &std::path::Path, _parent: Option<&winit::window::Window>) -> Option<std::path::PathBuf> {
+    None
 }
 
 #[cfg(not(windows))]
@@ -5219,6 +5344,10 @@ fn test_skips(item: Item) -> bool {
             | OpenSaves
             | ExportAssets
             | OpenExport
+            | ImportAs
+            | ImportModel
+            | PackPick
+            | PackMod
             | StatRow(_)
             | AudioDevice
             | Character

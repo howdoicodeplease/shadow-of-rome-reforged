@@ -124,6 +124,16 @@ pub enum Mesh {
     Stage(StageMesh),
 }
 
+/// Bumped by [`resend_meshes`].
+static RESEND: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Sends every mesh again as it is next drawn (render side only: the game
+/// is untouched), so a texture replacer handed over mid-game (a character
+/// model imported from F1) gets to swap in its meshes.
+pub fn resend_meshes() {
+    RESEND.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Loads a mesh named by [`Built::meshes`].
 pub fn load_mesh(g: &mut dyn Guest, src: &MeshSource) -> Mesh {
     match src.kind {
@@ -270,6 +280,8 @@ pub struct Capture {
     active: Option<Active>,
     /// Meshes already sent (in some frame's `uploads`).
     sent: HashSet<MeshKey>,
+    /// [`RESEND`] when `sent` was last emptied.
+    resend_seen: u32,
     pub seen: Seen,
     /// Ranges post-call builders claimed this frame, and in the last two
     /// frames (oldest first): part chains are persistent and double
@@ -303,6 +315,7 @@ impl Capture {
             claims: Vec::new(),
             active: None,
             sent: HashSet::new(),
+            resend_seen: RESEND.load(std::sync::atomic::Ordering::Relaxed),
             seen: Seen::default(),
             post_claims: Vec::new(),
             post_history: std::collections::VecDeque::new(),
@@ -457,6 +470,11 @@ impl Capture {
 
     /// Of `meshes`, those not sent yet (now counted as sent).
     pub fn unsent(&mut self, meshes: &[MeshSource]) -> Vec<MeshSource> {
+        let g = RESEND.load(std::sync::atomic::Ordering::Relaxed);
+        if g != self.resend_seen {
+            self.resend_seen = g;
+            self.sent.clear();
+        }
         meshes.iter().filter(|m| self.sent.insert(m.key)).copied().collect()
     }
 
