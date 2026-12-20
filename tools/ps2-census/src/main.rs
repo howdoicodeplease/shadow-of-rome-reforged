@@ -495,10 +495,10 @@ fn run(a: &Args) -> Result<(), String> {
 /// Texture table against GS memory, per item routine, with the writer of
 /// the last upload to each missed/differing texture's TBP and CBP.
 fn table_report(c: &Census, names: &names::Names, w: &Writers, refs: &refs::Refs) -> String {
-    let mut s = String::from("\nTexture table vs GS memory, by item routine (native mark textures: same / DIFFER / missing / read from GS memory = render targets):\n");
+    let mut s = String::from("\nTexture table vs GS memory, by item routine (native mark textures: same / DIFFER / missing / read from GS memory = render targets / same only with the palette buffer):\n");
     let fr = c.frames.max(1) as f64;
     for (who, n) in &c.table_by {
-        let _ = writeln!(s, "  {who}: {} / {} / {} / {} ({:.1} / {:.1} / {:.1} / {:.1} per frame)", n[0], n[1], n[2], n[3], n[0] as f64 / fr, n[1] as f64 / fr, n[2] as f64 / fr, n[3] as f64 / fr);
+        let _ = writeln!(s, "  {who}: {} / {} / {} / {} / {} ({:.1} / {:.1} / {:.1} / {:.1} / {:.1} per frame)", n[0], n[1], n[2], n[3], n[4], n[0] as f64 / fr, n[1] as f64 / fr, n[2] as f64 / fr, n[3] as f64 / fr, n[4] as f64 / fr);
         for ((w2, tbp, psm), k) in &c.table_gsmem_by {
             if w2 == who {
                 let (tbp, tab) = (tbp & 0x3fff, if tbp >> 31 != 0 { "not in the PC store but in the texture table" } else { "from GS memory only" });
@@ -731,7 +731,9 @@ struct Census {
     /// Last upload into GS memory by start block: (blocks, writer).
     last_upload: BTreeMap<u32, (u32, Key)>,
     /// Texture table check per item routine ("system hook"): [same, differ, missing].
-    table_by: BTreeMap<String, [u64; 4]>,
+    table_by: BTreeMap<String, [u64; 5]>,
+    /// The palette buffer as the marks' TEX0s load it (`textab::Clut`).
+    clut: sor_native::textab::Clut,
     /// Textures read from GS memory (not uploads: render targets) per routine, by (tbp, psm).
     table_gsmem_by: BTreeMap<(String, u32, u8), u64>,
     /// Missed or differing TEX0 keys per item routine: (missed, differed,
@@ -779,7 +781,17 @@ impl Census {
                 continue;
             }
             let g = nt.texture.get(NO_MEM.get_or_init(|| Box::new(sor_gs::LocalMemory::new())));
-            match table.lookup(nt.tex0.0, ctx.texa.0) {
+            self.clut.set_tex0(&table, nt.tex0.0);
+            let plain = table.lookup(nt.tex0.0, ctx.texa.0);
+            if plain.as_ref().is_some_and(|t| t.id != g.id) || plain.is_none() {
+                // Palette reuse (CLD 0): the buffer as the TEX0s so far left it.
+                if table.lookup_with(nt.tex0.0, ctx.texa.0, &self.clut).is_some_and(|t| t.id == g.id) {
+                    self.table[0] += 1;
+                    self.table_by.entry(who.to_string()).or_default()[4] += 1;
+                    continue;
+                }
+            }
+            match plain {
                 None => {
                     self.note_check(who, nt.tex0.0, 2);
                     self.table[2] += 1;

@@ -845,6 +845,13 @@ pub struct Renderer {
     /// Frame-buffer areas the CPU wrote since the last present (movie
     /// frames): target key -> (x0, y0, x1, y1) in GS pixels.
     movie_acc: HashMap<u32, [u32; 4]>,
+    /// Uploads into frame-buffer memory no target held yet (oldest first),
+    /// for seeding a target made later without reading GS memory
+    /// (`seed_from_uploads`).
+    orphan_writes: std::collections::VecDeque<(MemRect, Vec<u32>)>,
+    /// CPU copies of what uploads wrote into targets waiting for
+    /// `refilter_lowres` (width, pixels), when it reads no GS memory.
+    lowres_px: HashMap<u32, (u32, Vec<u32>)>,
     /// Movies the PC way: decoder planes / HD pack on the GPU (`native_movie`).
     movie_gpu: native_movie::MovieGpu,
     /// The movie playing, if any (see `movie_view`).
@@ -1207,6 +1214,8 @@ impl Renderer {
             fg: Default::default(),
             native: std::collections::BTreeMap::new(),
             movie_acc: HashMap::new(),
+            orphan_writes: Default::default(),
+            lowres_px: HashMap::new(),
             movie_gpu: Default::default(),
             movie: None,
             presents: 0,
@@ -2309,6 +2318,37 @@ impl Renderer {
             return key;
         }
         let h = height - y0;
+        if seed_from_uploads() {
+            // Black, with the uploads into this buffer that came before it
+            // existed, in order (in native drawing nothing else writes GS
+            // memory, so this is what memory holds).
+            let mut px = vec![0u32; (width * h) as usize];
+            let mut used = Vec::new();
+            for (n, (r, data)) in self.orphan_writes.iter().enumerate() {
+                if r.bp != fbp * 32 || r.bw.max(1) != fbw {
+                    continue;
+                }
+                used.push(n);
+                for yy in 0..r.h {
+                    let y = r.y + yy;
+                    if y < y0 || y >= height {
+                        continue;
+                    }
+                    for xx in 0..r.w {
+                        let x = r.x + xx;
+                        if x < width {
+                            px[((y - y0) * width + x) as usize] = data[(yy * r.w + xx) as usize];
+                        }
+                    }
+                }
+            }
+            for n in used.into_iter().rev() {
+                self.orphan_writes.remove(n);
+            }
+            let rect = MemRect { bp: fbp * 32, bw: fbw, psm: p, x: 0, y: y0, w: width, h };
+            self.blit_pixels(b, key, &rect, &px);
+            return key;
+        }
         GSMEM_READS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         GSMEM_READS[1].fetch_add(u64::from(width * h), std::sync::atomic::Ordering::Relaxed);
         let mut px = Vec::with_capacity((width * h) as usize);
@@ -2427,6 +2467,41 @@ impl Renderer {
                 if e.0 == rect.psm {
                     e.1 = [e.1[0].min(r[0]), e.1[1].min(r[1]), e.1[2].max(r[2]), e.1[3].max(r[3])];
                 }
+                if seed_from_uploads() && px.len() == (rect.w * rect.h) as usize {
+                    // What memory would hold there, for the refilter.
+                    let tw = self.targets.get(&key).map_or(0, |t| t.width);
+                    let th = self.targets.get(&key).map_or(0, |t| t.height);
+                    let (w, buf) = self.lowres_px.entry(key).or_insert_with(|| (tw, vec![0; (tw * th) as usize]));
+                    if (*w, buf.len()) != (tw, (tw * th) as usize) {
+                        // The target was remade at another size: keep what fits.
+                        let mut n = vec![0u32; (tw * th) as usize];
+                        for y in 0..th.min(buf.len() as u32 / (*w).max(1)) {
+                            for x in 0..tw.min(*w) {
+                                n[(y * tw + x) as usize] = buf[(y * *w + x) as usize];
+                            }
+                        }
+                        (*w, *buf) = (tw, n);
+                    }
+                    for yy in 0..rect.h {
+                        for xx in 0..rect.w {
+                            let (x, y) = (rect.x + xx, rect.y + yy);
+                            if x < *w {
+                                if let Some(d) = buf.get_mut((y * *w + x) as usize) {
+                                    *d = px[(yy * rect.w + xx) as usize];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if seed_from_uploads() && px.len() == (rect.w * rect.h) as usize {
+            // Kept for a target made later (bounded: oldest go first).
+            self.orphan_writes.retain(|(r, _)| (r.bp, r.bw, r.x, r.y, r.w, r.h) != (rect.bp, rect.bw, rect.x, rect.y, rect.w, rect.h));
+            self.orphan_writes.push_back((*rect, px.to_vec()));
+            let mut total: usize = self.orphan_writes.iter().map(|(_, p)| p.len()).sum();
+            while total > ORPHAN_PX_MAX {
+                let Some((_, p)) = self.orphan_writes.pop_front() else { break };
+                total -= p.len();
             }
         }
     }
@@ -2457,9 +2532,18 @@ impl Renderer {
             } else {
                 continue;
             };
+            let mut px = Vec::with_capacity((w * h) as usize);
+            if seed_from_uploads() {
+                // From the uploads' own pixels (`lowres_px`).
+                let Some((bw, buf)) = self.lowres_px.get(&key) else { continue };
+                for y in r[1]..r[3] {
+                    for x in r[0]..r[2] {
+                        px.push(buf.get((y * bw + x) as usize).copied().unwrap_or(0));
+                    }
+                }
+            } else {
             GSMEM_READS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             GSMEM_READS[3].fetch_add(u64::from(w * h), std::sync::atomic::Ordering::Relaxed);
-            let mut px = Vec::with_capacity((w * h) as usize);
             for y in r[1]..r[3] {
                 for x in r[0]..r[2] {
                     px.push(sor_gs::tex::fb_to_rgba(
@@ -2467,6 +2551,7 @@ impl Renderer {
                         mem.read_pixel(p, fbp * 32, fbw, x % 2048, y % 2048),
                     ));
                 }
+            }
             }
             let rect = MemRect {
                 bp: fbp * 32,
@@ -5562,4 +5647,17 @@ pub fn gsmem_text() -> String {
         "GS memory reads: renderer {} targets seeded ({} px), {} movie refilters ({} px); PS2 front end (GS model) {} textures decoded from memory ({} of them render targets), {} palettes from memory",
         r[0], r[1], r[2], r[3], st.fallback, st.targets, st.clut_fallback
     )
+}
+
+/// Most pixels of uploads kept for targets made later (`orphan_writes`).
+const ORPHAN_PX_MAX: usize = 4 << 20;
+
+/// The renderer reads no GS memory: new render targets start black plus
+/// the uploads made into them before they existed (the GS model never
+/// draws into its memory, so that is what memory holds, except right after
+/// a snapshot load), and the movie refilter takes the uploads' own pixels.
+/// `SOR_TARGET_SEED=mem`: read GS memory as before.
+fn seed_from_uploads() -> bool {
+    static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *E.get_or_init(|| std::env::var("SOR_TARGET_SEED").map_or(true, |v| v != "mem"))
 }
