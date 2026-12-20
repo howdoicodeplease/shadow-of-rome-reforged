@@ -2167,6 +2167,7 @@ impl Renderer {
                 c[1]
             );
             eprintln!("{}", prof::take(60.0));
+            eprintln!("{}", gsmem_text());
             if self.pc_frame() {
                 eprintln!("{}", self.pc_stats());
             }
@@ -2308,6 +2309,8 @@ impl Renderer {
             return key;
         }
         let h = height - y0;
+        GSMEM_READS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        GSMEM_READS[1].fetch_add(u64::from(width * h), std::sync::atomic::Ordering::Relaxed);
         let mut px = Vec::with_capacity((width * h) as usize);
         for y in y0..height {
             for x in 0..width {
@@ -2454,6 +2457,8 @@ impl Renderer {
             } else {
                 continue;
             };
+            GSMEM_READS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            GSMEM_READS[3].fetch_add(u64::from(w * h), std::sync::atomic::Ordering::Relaxed);
             let mut px = Vec::with_capacity((w * h) as usize);
             for y in r[1]..r[3] {
                 for x in r[0]..r[2] {
@@ -5540,4 +5545,21 @@ fn present_debug(frame: u64) -> bool {
 fn pc_regrow_shown() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("SOR_PC_REGROW_SHOWN").map_or(true, |v| v != "0"))
+}
+
+/// What the renderer read from GS local memory (the PS2 memory model):
+/// [new targets seeded from memory, their pixels, movie pictures refiltered
+/// from memory, their pixels]. Item 8 of the PS2-way audit: all must stay 0
+/// before the memory model can go.
+static GSMEM_READS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// The renderer's reads of GS memory so far (with the texture store's
+/// decodes from memory), for stats lines and bug reports.
+pub fn gsmem_text() -> String {
+    let r: Vec<u64> = GSMEM_READS.iter().map(|a| a.load(std::sync::atomic::Ordering::Relaxed)).collect();
+    let st = sor_gs::store::stats();
+    format!(
+        "GS memory reads: renderer {} targets seeded ({} px), {} movie refilters ({} px); PS2 front end (GS model) {} textures decoded from memory ({} of them render targets), {} palettes from memory",
+        r[0], r[1], r[2], r[3], st.fallback, st.targets, st.clut_fallback
+    )
 }

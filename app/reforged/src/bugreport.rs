@@ -251,6 +251,9 @@ fn write_report(root: &Path, game_dir: &Path, folder: &Path, name: &str, when: u
     if !pc.is_empty() {
         let _ = writeln!(t, "{pc}");
     }
+    // What the renderer still read from PS2 (GS) memory: must be 0 before
+    // the memory model can be removed.
+    let _ = writeln!(t, "{}", sor_render::gsmem_text());
     let _ = writeln!(t, "\n[environment]");
     let mut env: Vec<(String, String)> = std::env::vars().filter(|(k, _)| k.starts_with("SOR_")).collect();
     env.sort();

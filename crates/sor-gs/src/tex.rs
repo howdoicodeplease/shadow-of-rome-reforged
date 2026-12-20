@@ -86,6 +86,10 @@ impl TexRef {
             crate::store::count_decode(false, false);
             if self.target {
                 crate::store::count_target();
+                static TRACE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if std::env::var_os("SOR_TARGET_DECODE_TRACE").is_some() && TRACE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6 {
+                    eprintln!("target texture decoded from GS memory: tbp0 {:#x} psm {:#x}\n{}", self.tex0.tbp0(), self.tex0.psm(), std::backtrace::Backtrace::force_capture());
+                }
             }
             if crate::store::logging() && !self.target && crate::store::stats().fallback - crate::store::stats().targets <= 200 {
                 eprintln!("tex-store: from GS memory: tbp0 {:#x} tbw {} psm {:#x} {}x{} cbp {:#x}", self.tex0.tbp0(), self.tex0.tbw(), self.tex0.psm(), self.width, self.height, self.tex0.cbp());
