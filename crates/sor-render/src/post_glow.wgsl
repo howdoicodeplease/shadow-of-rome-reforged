@@ -41,7 +41,13 @@ fn fs_glow_reduce(i: FsOut) -> @location(0) vec4<f32> {
     // Sampled at the pixel's corner like the GS: the 2x2 block at
     // (2x-1, 2y-1), clamped at the frame's edge.
     let corner = floor(i.pos.xy) / g.size.xy;
-    let c = floor(gs_units(textureSampleLevel(src, smp, corner * g.k.yz, 0.0)) + 0.5);
+    var c = floor(gs_units(textureSampleLevel(src, smp, corner * g.k.yz, 0.0)) + 0.5);
+    if HD {
+        // The whole 2x2 GS block this texel stands for, at render size.
+        let lo = (floor(i.pos.xy) - 0.5) / g.size.xy * g.k.yz;
+        let hi = (floor(i.pos.xy) + 0.5) / g.size.xy * g.k.yz;
+        c = gs_units(hd_area(src, smp, lo, hi));
+    }
     let lum = table(u32(c.g));
     var rgb = min(floor(c.rgb * lum / 128.0), vec3<f32>(255.0));
     // The object id: the frame alpha of the top-left pixel of the block.
@@ -85,6 +91,14 @@ fn fs_glow_add(i: FsOut) -> @location(0) vec4<f32> {
     let corner = floor(i.pos.xy) / g.size.xy;
     // st.xy: a texel offset (bloom glare reads from (1, 1)); work buffers
     // may hold sums past 255 (see fs_bloom_star), the GS would have clamped.
+    if HD {
+        // Smooth, unstepped (the same glow, no 8-bit bands or blocks).
+        let uv = (i.pos.xy / g.size.xy) * g.k.yz + g.st.xy;
+        let c = min(max(hd_bicubic(src, smp, uv), vec4<f32>(0.0)), vec4<f32>(255.0));
+        let fr = clamp(f.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * 255.0;
+        let rgb = min(fr + c.rgb * g.k.x / 128.0, vec3<f32>(255.0));
+        return vec4<f32>(rgb / 255.0, f.a);
+    }
     let c = min(floor(textureSampleLevel(src, smp, corner * g.k.yz + g.st.xy, 0.0) + 0.5), vec4<f32>(255.0));
     let fr = round(clamp(f.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * 255.0);
     let rgb = min(fr + floor(c.rgb * g.k.x / 128.0), vec3<f32>(255.0));

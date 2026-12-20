@@ -436,6 +436,7 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
     sor_machine::native::lights::set_enabled(display.fire_lights_read());
     sor_machine::native::crowd::set_enabled(display.crowd);
     sor_render::set_foliage(display.foliage);
+    sor_render::set_hd_effects(display.screen_fx_hd);
     {
         // The detailed crowd's spectators come from the installed game's
         // IMAGE0 (read once, on a thread, the first time a crowd shows).

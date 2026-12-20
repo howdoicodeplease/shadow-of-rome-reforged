@@ -115,7 +115,7 @@ fn pipe(c: &mut PostCtx, key: &'static str, fs: &'static str, format: gpu::Textu
     c.pipeline(key, |d| {
         let module = d.create_shader_module(gpu::ShaderModuleDescriptor {
             label: Some("post focus"),
-            source: gpu::ShaderSource::Wgsl(format!("{FULLSCREEN_VS}\n{SHADER}").into()),
+            source: gpu::ShaderSource::Wgsl(format!("{}\n{FULLSCREEN_VS}\n{SHADER}", crate::native_post::hd_prelude()).into()),
         });
         let tex = |binding| gpu::BindGroupLayoutEntry {
             binding,

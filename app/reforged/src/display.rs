@@ -487,6 +487,10 @@ pub struct Display {
     /// Foliage wind and grass (`foliage = on|off`): trees and bushes sway,
     /// grass tufts grow on grass patches (`sor_render::set_foliage`).
     pub foliage: bool,
+    /// Screen effects at full resolution (`screen_effects = modern|ps2`):
+    /// glow, bloom, focus blur and film grain sampled per rendered pixel
+    /// (`sor_render::set_hd_effects`); ps2 = the PS2's low-res buffers.
+    pub screen_fx_hd: bool,
     /// Draw distance and model detail (`draw_distance`), percent of the
     /// game's distances: 100 = original. Scales where models switch to
     /// their simpler far versions and where they and level parts stop being
@@ -874,6 +878,7 @@ impl Display {
             cloth: true,
             crowd: true,
             foliage: true,
+            screen_fx_hd: true,
             octavian: sor_machine::octavian::Mode::Play,
             octavian_cutscenes: false,
             octavian_recap: true,
@@ -1065,6 +1070,11 @@ impl Display {
                 "travel_map" => match sor_machine::travel::Mode::parse(v) {
                     Some(m) => self.travel_map = m,
                     None => eprintln!("display.ini: travel_map {v} is not menu or original"),
+                },
+                "screen_effects" => match v.trim().to_ascii_lowercase().as_str() {
+                    "modern" | "hd" | "on" => self.screen_fx_hd = true,
+                    "ps2" | "original" | "off" => self.screen_fx_hd = false,
+                    v => eprintln!("display.ini: screen_effects {v} is not modern or ps2"),
                 },
                 "foliage" => match v.trim().to_ascii_lowercase().as_str() {
                     "on" | "yes" | "true" | "1" => self.foliage = true,
@@ -1473,6 +1483,10 @@ impl Display {
         if p == FxPreset::Original {
             self.foliage = false;
         }
+        // Screen effects at PS2 resolution (its own lines).
+        if p == FxPreset::Original {
+            self.screen_fx_hd = false;
+        }
     }
 
     /// Hands the game-effect switches to the game.
@@ -1664,6 +1678,8 @@ impl Display {
              detailed_crowd = {}\n\
              # foliage wind and grass: trees and bushes sway, grass tufts on grass patches (on/off; native renderer only)\n\
              foliage = {}\n\
+             # screen effects (glow, bloom, focus blur, film grain): modern = sampled at full resolution, ps2 = the PS2's low-res buffers\n\
+             screen_effects = {}\n\
              # Octavianus's stealth missions: play (the original game) or skip\n\
              octavianus_missions = {}\n\
              # skipped missions: still play their cutscenes (on/off), show a recap card of what\n\
@@ -1837,6 +1853,7 @@ impl Display {
             if self.cloth { "on" } else { "off" },
             if self.crowd { "on" } else { "off" },
             if self.foliage { "on" } else { "off" },
+            if self.screen_fx_hd { "modern" } else { "ps2" },
             if self.octavian == sor_machine::octavian::Mode::Play { "play" } else { "skip" },
             if self.octavian_cutscenes { "on" } else { "off" },
             if self.octavian_recap { "on" } else { "off" },
@@ -2249,6 +2266,7 @@ ambient_occlusion = ray-traced
             cloth: true,
             crowd: true,
             foliage: true,
+            screen_fx_hd: true,
             octavian: sor_machine::octavian::Mode::Play,
             octavian_cutscenes: false,
             octavian_recap: true,

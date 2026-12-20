@@ -145,6 +145,14 @@ fn fs_focus_scope(i: FsOut) -> @location(0) vec4<f32> {
 fn fs_focus_final(i: FsOut) -> @location(0) vec4<f32> {
     let f = textureLoad(aux, vec2<i32>(floor(i.pos.xy)), 0);
     let g = floor(i.pos.xy) * u.k.xy;
+    if HD {
+        let gc = (i.pos.xy - 0.5) * u.k.xy;
+        let t = hd_bicubic(src, smp, (vec2<f32>(0.75, 0.75) + gc * 0.5) / u.size.zw);
+        let cs = clamp(t * u.color / 128.0, vec4<f32>(0.0), vec4<f32>(255.0));
+        let cd = clamp(f.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * 255.0;
+        let rgb = clamp((cs.rgb - cd) * cs.a / 128.0 + cd, vec3<f32>(0.0), vec3<f32>(255.0));
+        return vec4<f32>(rgb / 255.0, f.a);
+    }
     let t = bilinear(vec2<f32>(0.75, 0.75) + g * 0.5);
     let cs = min(floor(t * u.color / 128.0), vec4<f32>(255.0));
     let cd = to8(f.rgb);
@@ -158,7 +166,11 @@ fn fs_focus_final(i: FsOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_bloom_reduce(i: FsOut) -> @location(0) vec4<f32> {
     let p = floor(i.pos.xy);
-    let c = bilinear(p * 2.0);
+    var c = bilinear(p * 2.0);
+    if HD && u.m.x != 0.0 {
+        // The whole 2x2 GS block, at render size.
+        c = gs_units(hd_area(src, smp, (p * 2.0 - 1.0) / u.size.zw, (p * 2.0 + 1.0) / u.size.zw));
+    }
     let lum = table(u32(c.g));
     var rgb = min(floor(c.rgb * lum / 128.0), vec3<f32>(255.0));
     let fs = vec2<f32>(textureDimensions(src));
@@ -217,6 +229,14 @@ fn fs_bloom_step(i: FsOut) -> @location(0) vec4<f32> {
 fn fs_bloom_add(i: FsOut) -> @location(0) vec4<f32> {
     let f = textureLoad(aux, vec2<i32>(floor(i.pos.xy)), 0);
     let g = floor(i.pos.xy) * u.k.xy;
+    if HD {
+        let gc = (i.pos.xy - 0.5) * u.k.xy;
+        let uv = (vec2<f32>(u.k.z) + (gc + vec2<f32>(u.k.w)) * u.m.zw / vec2<f32>(512.0, 224.0)) / u.size.zw;
+        let t = max(hd_bicubic(src, smp, uv), vec4<f32>(0.0));
+        let cd = clamp(f.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * 255.0;
+        let rgb = min(cd + t.rgb * u.color.a / 128.0, vec3<f32>(255.0));
+        return vec4<f32>(rgb / 255.0, f.a);
+    }
     let t = bilinear(vec2<f32>(u.k.z) + (g + vec2<f32>(u.k.w)) * u.m.zw / vec2<f32>(512.0, 224.0));
     let rgb = min(to8(f.rgb) + floor(t.rgb * u.color.a / 128.0), vec3<f32>(255.0));
     return vec4<f32>(rgb / 255.0, f.a);

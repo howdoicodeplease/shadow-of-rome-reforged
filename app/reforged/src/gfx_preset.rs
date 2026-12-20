@@ -334,6 +334,7 @@ pub fn apply(d: &mut Display, l: Level) {
     sor_gs::store::set_enabled(d.tex_store);
     sor_native::textab::set_enabled(d.tex_store && d.tex_table);
     sor_render::set_foliage(d.foliage);
+    sor_render::set_hd_effects(d.screen_fx_hd);
     d.apply_world();
 }
 

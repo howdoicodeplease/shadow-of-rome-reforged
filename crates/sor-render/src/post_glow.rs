@@ -168,7 +168,7 @@ const SHADER: &str = include_str!("post_glow.wgsl");
 
 fn pipe(c: &mut PostCtx, key: &'static str, fs: &'static str, format: gpu::TextureFormat) -> gpu::RenderPipeline {
     c.pipeline(key, |d| {
-        let src = format!("{FULLSCREEN_VS}\n{SHADER}");
+        let src = format!("{}\n{FULLSCREEN_VS}\n{SHADER}", crate::native_post::hd_prelude());
         let module = d.create_shader_module(gpu::ShaderModuleDescriptor {
             label: Some("post glow"),
             source: gpu::ShaderSource::Wgsl(src.into()),

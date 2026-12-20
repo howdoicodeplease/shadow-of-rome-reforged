@@ -209,7 +209,13 @@ fn tile_texel(x: i32, y: i32, tile: i32) -> vec3<i32> {
 fn fs_noise(i: FsOut) -> @location(0) vec4<f32> {
     let px = vec2<i32>(i.pos.xy);
     let src = textureLoad(frame, px, 0);
-    let g = vec2<i32>(floor(i.pos.xy * vec2<f32>(p.size.xy) / vec2<f32>(p.size.zw)));
+    var g = vec2<i32>(floor(i.pos.xy * vec2<f32>(p.size.xy) / vec2<f32>(p.size.zw)));
+    if HD {
+        // One grain per rendered pixel (the PS2's grain is a GS pixel, a
+        // 7x7 block at 4K): the same noise, tiled over the screen.
+        let cover = vec2<i32>(i32(p.size.x), i32(p.n.y) * i32(p.n.z));
+        g = vec2<i32>(i.pos.xy) % max(cover, vec2<i32>(1));
+    }
     let sw = i32(p.n.x);
     let sh = i32(p.n.y);
     let ny = i32(p.n.z);
@@ -295,7 +301,7 @@ fn haze_fs(v: HazeOut) -> @location(0) vec4<f32> {
 fn module(device: &gpu::Device) -> gpu::ShaderModule {
     device.create_shader_module(gpu::ShaderModuleDescriptor {
         label: Some("post color"),
-        source: gpu::ShaderSource::Wgsl(format!("{FULLSCREEN_VS}\n{SHADER}").into()),
+        source: gpu::ShaderSource::Wgsl(format!("{}\n{FULLSCREEN_VS}\n{SHADER}", crate::native_post::hd_prelude()).into()),
     })
 }
 

@@ -51,7 +51,7 @@ mod pass_ids_tests {
 #[derive(Default)]
 pub(crate) struct PostPool {
     textures: HashMap<(&'static str, u32), gpu::Texture>,
-    pipelines: HashMap<&'static str, gpu::RenderPipeline>,
+    pipelines: HashMap<(&'static str, bool), gpu::RenderPipeline>,
     samplers: HashMap<bool, gpu::Sampler>,
     /// Effects not drawn, by id (`SOR_NATIVE_TRACE` prints them once).
     pub skipped: [u64; 24],
@@ -183,8 +183,75 @@ impl PostCtx<'_> {
     /// A pipeline made once under `key` by `make`.
     pub fn pipeline(&mut self, key: &'static str, make: impl FnOnce(&gpu::Device) -> gpu::RenderPipeline) -> gpu::RenderPipeline {
         let device = self.device;
-        self.pool.pipelines.entry(key).or_insert_with(|| make(device)).clone()
+        self.pool.pipelines.entry((key, hd_effects())).or_insert_with(|| make(device)).clone()
     }
+}
+
+/// PC setting "Screen effects": `true` (Modern, default) draws the game's
+/// glow, bloom, glare and focus effects with full-resolution sampling: the
+/// frame is averaged over each work texel's whole footprint going in
+/// (no shimmer on bright edges), and the small work buffers come back out
+/// with a smooth B-spline filter and without the GS's 8-bit steps (no
+/// blocks or banding at 4K). Their size, shape and strength are the
+/// game's. `false` (PS2): exactly as the GS drew them.
+static HD_EFFECTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn set_hd_effects(on: bool) {
+    HD_EFFECTS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn hd_effects() -> bool {
+    // SOR_HD_EFFECTS=0/1 (headless checks) wins over the setting.
+    static ENV: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    if let Some(v) = *ENV.get_or_init(|| std::env::var("SOR_HD_EFFECTS").ok().map(|v| v != "0")) {
+        return v;
+    }
+    HD_EFFECTS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// WGSL shared by the passes that honour [`hd_effects`]: `const HD`, a
+/// footprint average and a B-spline (bicubic) sample.
+pub(crate) fn hd_prelude() -> String {
+    format!(
+        "const HD: bool = {};\n{}",
+        hd_effects(),
+        r#"
+// Mean of `t` over the rectangle [lo, hi) in normalised coordinates, from
+// a 4x4 grid of bilinear taps (each a 2x2 box): the whole footprint of a
+// work texel at any render size.
+fn hd_area(t: texture_2d<f32>, s: sampler, lo: vec2<f32>, hi: vec2<f32>) -> vec4<f32> {
+    var acc = vec4<f32>(0.0);
+    for (var y = 0; y < 4; y++) {
+        for (var x = 0; x < 4; x++) {
+            let f = (vec2<f32>(f32(x), f32(y)) + 0.5) / 4.0;
+            acc += textureSampleLevel(t, s, mix(lo, hi, f), 0.0);
+        }
+    }
+    return acc / 16.0;
+}
+
+// Cubic B-spline sample at normalised `uv` from four bilinear taps: smooth
+// (no blocks, no diamond pattern) when a small buffer covers a big frame.
+fn hd_bicubic(t: texture_2d<f32>, s: sampler, uv: vec2<f32>) -> vec4<f32> {
+    let size = vec2<f32>(textureDimensions(t));
+    let p = uv * size - 0.5;
+    let i = floor(p);
+    let f = p - i;
+    let f2 = f * f;
+    let f3 = f2 * f;
+    let w0 = (1.0 - 3.0 * f + 3.0 * f2 - f3) / 6.0;
+    let w1 = (4.0 - 6.0 * f2 + 3.0 * f3) / 6.0;
+    let w2 = (1.0 + 3.0 * f + 3.0 * f2 - 3.0 * f3) / 6.0;
+    let w3 = f3 / 6.0;
+    let g0 = w0 + w1;
+    let g1 = w2 + w3;
+    let h0 = (i - 1.0 + w1 / g0 + 0.5) / size;
+    let h1 = (i + 1.0 + w3 / g1 + 0.5) / size;
+    return g0.y * (g0.x * textureSampleLevel(t, s, vec2<f32>(h0.x, h0.y), 0.0) + g1.x * textureSampleLevel(t, s, vec2<f32>(h1.x, h0.y), 0.0))
+         + g1.y * (g0.x * textureSampleLevel(t, s, vec2<f32>(h0.x, h1.y), 0.0) + g1.x * textureSampleLevel(t, s, vec2<f32>(h1.x, h1.y), 0.0));
+}
+"#
+    )
 }
 
 /// A full-screen pass helper: the vertex stage of [`FULLSCREEN_VS`] with

@@ -46,6 +46,13 @@ mod post_misc;
 mod post_glow;
 mod native_scene;
 
+/// Screen effects (glow, bloom, focus blur, film grain) sampled at full
+/// resolution (true, default) or at the PS2's buffer sizes (F1 Advanced >
+/// "Screen effects"). `SOR_HD_EFFECTS=0|1` overrides.
+pub fn set_hd_effects(on: bool) {
+    native_post::set_hd_effects(on);
+}
+
 /// Foliage wind and denser grass on or off (F1 > Display > "Foliage wind
 /// and grass"; any thread; env `SOR_FOLIAGE` wins).
 pub fn set_foliage(on: bool) {
