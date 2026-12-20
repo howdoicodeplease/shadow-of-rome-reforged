@@ -88,7 +88,6 @@ struct Sig {
     crowd: bool,
     foliage: bool,
     dist: u32,
-    shadows: u8,
     shadow_merge: bool,
     textures: u8,
     sky: u8,
@@ -150,7 +149,6 @@ fn sig(d: &Display) -> Sig {
         crowd: d.crowd,
         foliage: d.foliage,
         dist: d.draw_distance,
-        shadows: d.shadows,
         shadow_merge: d.shadow_merge,
         textures: d.textures,
         sky: d.sky,
@@ -202,7 +200,6 @@ fn values(l: Level) -> Sig {
         crowd: false,
         foliage: false,
         dist: 100,
-        shadows: 0,
         shadow_merge: false,
         textures: 0,
         sky: 0,
@@ -227,7 +224,6 @@ fn values(l: Level) -> Sig {
         cloth: true,
         crowd: true,
         foliage: true,
-        shadows: 1,
         shadow_merge: true,
         textures: 2,
         sky: 1,
@@ -247,7 +243,7 @@ fn values(l: Level) -> Sig {
     // screen-space both (no ray tracing), Medium screen-space reflections
     // and traced occlusion, High and up both traced.
     let remake = Sig { refl_ao: (2, 2), ..remake };
-    let medium = Sig { rt: 1, dyn_lights: 1, parallax: 2, fog: 1, dist: 200, shadows: 2, world: (true, true, 0, 1, true), ..remake };
+    let medium = Sig { rt: 1, dyn_lights: 1, parallax: 2, fog: 1, dist: 200, world: (true, true, 0, 1, true), ..remake };
     let medium = Sig { refl_ao: (2, 3), ..medium };
     let high = Sig { rt: 3, rt_full: true, parallax: 3, dist: 300, bodies: 16, blood: 512, world: (true, true, 0, 2, true), ..medium };
     // Under path tracing fires and fixtures become path-traced lights
@@ -303,7 +299,6 @@ pub fn apply(d: &mut Display, l: Level) {
     d.crowd = s.crowd;
     d.foliage = s.foliage;
     d.draw_distance = s.dist;
-    d.shadows = s.shadows;
     d.shadow_merge = s.shadow_merge;
     d.textures = s.textures;
     d.sky = s.sky;

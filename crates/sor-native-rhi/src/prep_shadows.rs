@@ -47,6 +47,9 @@ impl Prep {
             return None;
         }
         let px = t.size;
+        if sor_native::items::planar_shadows_off() {
+            return None;
+        }
         if s.casters.is_empty() || px[0] == 0 || px[1] == 0 {
             return None;
         }
@@ -70,7 +73,7 @@ impl Prep {
                 scale,
                 px[0] as f32 / t.gs_size[0].max(1.0),
                 px[1] as f32 / t.gs_size[1].max(1.0),
-                sor_native::items::shadow_edge_mode(),
+                sor_native::items::shadow_edge_mode_for(s),
             ],
         };
         Some(ShadowPrepared { params, casters })

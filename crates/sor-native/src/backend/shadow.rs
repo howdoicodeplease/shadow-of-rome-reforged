@@ -275,7 +275,7 @@ impl Backend {
             super::skip(&mut self.stats, "shadows without a depth buffer");
             return;
         };
-        if s.casters.is_empty() || px[0] == 0 || px[1] == 0 {
+        if s.casters.is_empty() || px[0] == 0 || px[1] == 0 || crate::items::planar_shadows_off() {
             return;
         }
         self.shadow_masks(px);
@@ -295,7 +295,7 @@ impl Backend {
         let params = self.device.create_buffer_init(&gpu::util::BufferInitDescriptor {
             label: Some("native shadow params"),
             contents: bytemuck::bytes_of(&ShadowParams {
-                scale: [scale, px[0] as f32 / t.gs_size[0].max(1.0), px[1] as f32 / t.gs_size[1].max(1.0), crate::items::shadow_edge_mode()],
+                scale: [scale, px[0] as f32 / t.gs_size[0].max(1.0), px[1] as f32 / t.gs_size[1].max(1.0), crate::items::shadow_edge_mode_for(s)],
             }),
             usage: gpu::BufferUsages::UNIFORM,
         });

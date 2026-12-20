@@ -504,9 +504,6 @@ pub struct Display {
     /// their simpler far versions and where they and level parts stop being
     /// drawn (`sor_sim::ports::draw_distance`). Drawing only.
     pub draw_distance: u32,
-    /// Planar shadows (`shadows`): 0 original (soft PS2 edge), 1 sharp,
-    /// 2 sharp + cast by the detailed models (`sor_native::items::SHADOW_QUALITY`).
-    pub shadows: u8,
     /// Shadow overlap (`shadow_overlap = merge|original`): a character's
     /// shadow does not darken ground already in the level's own shade
     /// (`sor_native::items::SHADOW_MERGE`).
@@ -914,7 +911,6 @@ impl Display {
             minimap_size: 1,
             minimap_range: 1,
             draw_distance: 200,
-            shadows: 2,
             shadow_merge: true,
             meshlets: true,
             texture_compression: true,
@@ -1067,10 +1063,10 @@ impl Display {
                     "original" | "off" | "false" => self.texture_edges = false,
                     _ => eprintln!("display.ini: texture_edges {v} is not smooth or original"),
                 },
-                "shadows" => match SHADOW_LEVELS.iter().position(|&n| n.eq_ignore_ascii_case(v.trim())) {
-                    Some(i) => self.shadows = i as u8,
-                    None => eprintln!("display.ini: shadows {v} is not one of {SHADOW_LEVELS:?}"),
-                },
+                // Older files' shadow quality (original / sharp / detailed):
+                // character shadows are now always the soft, full-model,
+                // screen-resolution ones (see `apply_world`).
+                "shadows" => {}
                 "octavianus_missions" => match sor_machine::octavian::Mode::parse(v) {
                     // The first version's third choice: skip, cutscenes kept.
                     Some(sor_machine::octavian::Mode::SkipKeepCutscenes) => {
@@ -1503,7 +1499,6 @@ impl Display {
         if p == FxPreset::Original {
             self.parallax = 0;
             self.draw_distance = 100;
-            self.shadows = 0;
             self.shadow_merge = false;
             self.textures = 0;
             self.texture_edges = false;
@@ -1774,9 +1769,6 @@ impl Display {
              # draw distance: how far models stay detailed and models and level parts stay drawn,\n\
              # original or a factor 1.5x, 2x, 3x, 4x (drawing only; the game itself is unchanged)\n\
              draw_distance = {}\n\
-             # shadows (native renderer): original (soft PS2 edge), sharp, or detailed (sharp and\n\
-             # cast by the full character models)\n\
-             shadows = {}\n\
              # shadow overlap: merge (a character's shadow does not darken ground already in a\n\
              # building's shade) or original (darkens it twice, as on the PS2)\n\
              shadow_overlap = {}\n\
@@ -1945,7 +1937,6 @@ impl Display {
             crate::minimap::SIZES[(self.minimap_size as usize).min(2)].0,
             crate::minimap::RANGES[(self.minimap_range as usize).min(2)].0,
             draw_distance_name(self.draw_distance),
-            SHADOW_LEVELS[self.shadows.min(2) as usize],
             if self.shadow_merge { "merge" } else { "original" },
             if self.meshlets { "on" } else { "off" },
             if self.texture_compression { "on" } else { "off" },
@@ -2392,7 +2383,6 @@ ambient_occlusion = ray-traced
             minimap_size: 1,
             minimap_range: 1,
             draw_distance: 100,
-            shadows: 0,
             shadow_merge: false,
             meshlets: true,
             texture_compression: true,
@@ -2491,9 +2481,6 @@ ambient_occlusion = ray-traced
     }
 }
 
-/// `shadows` in display.ini, by `Display::shadows`.
-pub const SHADOW_LEVELS: [&str; 3] = ["original", "sharp", "detailed"];
-
 /// Draw distance choices in the settings menu, percent.
 pub const DRAW_DISTANCES: [u32; 5] = [100, 150, 200, 300, 400];
 
@@ -2516,7 +2503,11 @@ impl Display {
     pub fn apply_world(&self) {
         use std::sync::atomic::Ordering::Relaxed;
         sor_sim::ports::draw_distance::DRAW_DISTANCE.store(self.draw_distance.clamp(100, 1600), Relaxed);
-        sor_native::items::SHADOW_QUALITY.store(self.shadows.min(2), Relaxed);
+        // Character shadows: always cast by the full models with a soft
+        // edge at screen resolution, never the PS2's small shadow map (the
+        // user dropped the Original choice, Dec 20).
+        sor_native::items::SHADOW_QUALITY.store(2, Relaxed);
+        sor_native::items::SHADOW_SOFT.store(sor_native::items::SHADOW_SOFT_MODERN, Relaxed);
         sor_native::items::SHADOW_MERGE.store(self.shadow_merge, Relaxed);
         sor_native::items::MESHLETS.store(self.meshlets, Relaxed);
         sor_texcomp::set_on(self.texture_compression);

@@ -367,6 +367,11 @@ impl Renderer {
     /// The indices of `cmds` after which a frame's ray tracing runs: each
     /// frame's last native model or level item.
     pub(crate) fn rt_points(&self, cmds: &[Command]) -> Vec<usize> {
+        if !self.rt_enabled() {
+            // Ray tracing off: the planar shadows draw again (`rt_run`
+            // sets this while it traces).
+            sor_native::items::RT_SHADOWS_ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
         if !self.rt_enabled() && !self.atmos_on() && !self.world_fx_on() && !self.sky_on()
             && !crate::embers::embers_on()
             && !crate::fixtures::fixtures_on()
@@ -555,7 +560,11 @@ impl Renderer {
         self.scene.rt_frame.ray_reconstruction = frame.ray_reconstruction;
         self.scene.rt_frame.effects = frame.effects;
         let want_rr = frame.ray_reconstruction;
-        if frame.items.is_empty() || !self.rt_enabled() {
+        let tracing = !frame.items.is_empty() && self.rt_enabled();
+        // Traced frames take the characters' shadows from the traced
+        // lights: the planar shadow items stand down (next frame on).
+        sor_native::items::RT_SHADOWS_ACTIVE.store(tracing, std::sync::atomic::Ordering::Relaxed);
+        if !tracing {
             return;
         }
         // The main buffer: the one with the most items.

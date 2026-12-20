@@ -864,10 +864,61 @@ pub fn shadow_merge() -> bool {
     env.unwrap_or_else(|| SHADOW_MERGE.load(std::sync::atomic::Ordering::Relaxed))
 }
 
-/// `shadow.wgsl`'s `Params.scale.w`: 1 = sharp edges ([`shadow_quality`]),
-/// + 2 = merge with baked shade ([`shadow_merge`]).
+/// PC option: soft shadow edges, the radius in quarter GS pixels (0 = the
+/// edge [`shadow_quality`] gives: the PS2's or sharp). The same width on
+/// screen at any resolution; a spread over the receiving ground only.
+pub static SHADOW_SOFT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Soft edge radius of the Soft shadows level, in quarter GS pixels.
+pub const SHADOW_SOFT_MODERN: u8 = 6;
+/// Soft edge radius of the (non-exact) Original shadows level: about the
+/// PS2's own softness, drawn smooth at the screen's resolution.
+pub const SHADOW_SOFT_ORIGINAL: u8 = 4;
+
+/// [`SHADOW_SOFT`], or `SOR_SHADOW_SOFT` (quarter GS pixels) when set.
+pub fn shadow_soft() -> u8 {
+    use std::sync::OnceLock;
+    static ENV: OnceLock<Option<u8>> = OnceLock::new();
+    let env = *ENV.get_or_init(|| std::env::var("SOR_SHADOW_SOFT").ok().and_then(|v| v.trim().parse().ok()));
+    env.unwrap_or_else(|| SHADOW_SOFT.load(std::sync::atomic::Ordering::Relaxed)).min(63)
+}
+
+/// Set by the renderer each frame it ray traces (or path traces) the 3D:
+/// the characters' shadows then come from the traced lights, and the
+/// planar shadow items are not drawn (one shadow per character, as in
+/// other PC games). `SOR_PLANAR_WITH_RT=1` keeps both (old behaviour).
+pub static RT_SHADOWS_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether planar shadow items are left out this frame (see
+/// [`RT_SHADOWS_ACTIVE`]).
+pub fn planar_shadows_off() -> bool {
+    use std::sync::OnceLock;
+    static KEEP: OnceLock<bool> = OnceLock::new();
+    let keep = *KEEP.get_or_init(|| std::env::var_os("SOR_PLANAR_WITH_RT").is_some_and(|v| v != "0"));
+    !keep && RT_SHADOWS_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `shadow.wgsl`'s `Params.scale.w` bits: 1 = sharp edges
+/// ([`shadow_quality`]), 2 = merge with baked shade ([`shadow_merge`]),
+/// 4..252 = soft edge radius ([`shadow_soft`]); see also
+/// [`shadow_edge_mode_for`].
 pub fn shadow_edge_mode() -> f32 {
-    (if shadow_quality() >= 1 { 1.0 } else { 0.0 }) + if shadow_merge() { 2.0 } else { 0.0 }
+    let sharp = (shadow_quality() >= 1) as u32;
+    let merge = shadow_merge() as u32;
+    (sharp | merge << 1 | (shadow_soft() as u32) << 2) as f32
+}
+
+/// [`shadow_edge_mode`] with the groups (bits 8-11) whose casters fall on
+/// everything: with soft edges their shadow spreads past its hard shape
+/// (their receivers mask is that shape only).
+pub fn shadow_edge_mode_for(s: &PlanarShadows) -> f32 {
+    let mut ev = 0u32;
+    for c in &s.casters {
+        if c.everywhere {
+            ev |= 1 << (c.group & 3);
+        }
+    }
+    shadow_edge_mode() + (ev << 8) as f32
 }
 
 /// Stage `Params.flags.x` bit 3: put the vertex light into receiver tags.

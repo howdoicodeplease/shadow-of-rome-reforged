@@ -329,8 +329,6 @@ pub(crate) enum Item {
     FullFont,
     /// Draw distance / model detail (`Display::draw_distance`).
     DrawDistance,
-    /// Shadow quality (`Display::shadows`).
-    Shadows,
     /// Shadow overlap merge / original (`Display::shadow_merge`).
     ShadowOverlap,
     /// Upscaled texture set (`Display::textures`).
@@ -637,7 +635,7 @@ fn group_of(tab: usize, item: Item) -> Option<&'static str> {
             ToneMapping | AutoExposure | Hdr | HdrBrightness => "Light and colour",
             Fog | Sky | VolumetricLight | CloudShadows => "Atmosphere",
             MotionBlur3d | LensGlare | Chromatic | Vignette => "Camera",
-            Textures | TextureEdges | DrawDistance | Shadows | ShadowOverlap | BloodPools | Footprints | Dust | WetSurfaces | Foliage => "World",
+            Textures | TextureEdges | DrawDistance | ShadowOverlap | BloodPools | Footprints | Dust | WetSurfaces | Foliage => "World",
             FxPreset | ScreenFx | FullFont | Effect(_) | Strength(_) => "Effects",
             GameFx(_) => "Game effects",
             _ => return None,
@@ -1036,7 +1034,6 @@ fn gfx_preset_sets(item: Item) -> bool {
             | Textures
             | TextureEdges
             | DrawDistance
-            | Shadows
             | ShadowOverlap
             | Foliage
             | BloodPools
@@ -1067,7 +1064,7 @@ fn base_items(tab: usize) -> Vec<Item> {
     use Item::*;
     match tab {
         0 => {
-            let mut v = vec![Header("Screen"), Mode, Resolution, Aspect, HudArea, Shape2d, Fov, Cutscenes, Menus, TitleScreen, Movies, Text, HudRenderer, HudStyle, TextureSource, Fps, FpsGraph, FpsCap, VSync, Inbetween, FrameTiming, KeepSpeed, Renderer3d, Meshlets, Header("Ray tracing"), RayTracing, RayTracingStyle, PathTracing, RayReconstruction, Parallax, Materials, EyeGloss, Sweat, SkinBlood, StrandHair, HdModels, AgrippaLook, OctavianusLook, Header("Anti-aliasing"), AntiAliasing, Upscaling, Sharpening, Header("Light and colour"), ToneMapping, AutoExposure, Fog, VolumetricLight, CloudShadows, Hdr, HdrBrightness, Header("World"), DrawDistance, Shadows, ShadowOverlap, Bodies, BloodPools, Footprints, Dust, WetSurfaces];
+            let mut v = vec![Header("Screen"), Mode, Resolution, Aspect, HudArea, Shape2d, Fov, Cutscenes, Menus, TitleScreen, Movies, Text, HudRenderer, HudStyle, TextureSource, Fps, FpsGraph, FpsCap, VSync, Inbetween, FrameTiming, KeepSpeed, Renderer3d, Meshlets, Header("Ray tracing"), RayTracing, RayTracingStyle, PathTracing, RayReconstruction, Parallax, Materials, EyeGloss, Sweat, SkinBlood, StrandHair, HdModels, AgrippaLook, OctavianusLook, Header("Anti-aliasing"), AntiAliasing, Upscaling, Sharpening, Header("Light and colour"), ToneMapping, AutoExposure, Fog, VolumetricLight, CloudShadows, Hdr, HdrBrightness, Header("World"), DrawDistance, ShadowOverlap, Bodies, BloodPools, Footprints, Dust, WetSurfaces];
             // Upscaled texture set, first in World (its own line, so other rows' edits merge).
             // One row per enemy/NPC with an imported model.
             if let Some(i) = v.iter().position(|x| matches!(x, OctavianusLook)) {
@@ -2179,10 +2176,6 @@ impl SettingsMenu {
             }
             Item::TextureEdges => {
                 d.texture_edges = !d.texture_edges;
-                d.apply_world();
-            }
-            Item::Shadows => {
-                d.shadows = cycle(d.shadows.min(2) as usize, crate::display::SHADOW_LEVELS.len()) as u8;
                 d.apply_world();
             }
             Item::Octavianus => {
@@ -4336,7 +4329,6 @@ fn save(item: Item, ctx: &mut Ctx) {
         | Item::MiniMapSize
         | Item::MiniMapRange
         | Item::DrawDistance
-        | Item::Shadows
         | Item::ShadowOverlap
         | Item::Textures
         | Item::TextureEdges
@@ -4481,7 +4473,6 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::ScreenFx => "Screen effects".into(),
         Item::FullFont => "Letters for PC wording".into(),
         Item::DrawDistance => "Draw distance".into(),
-        Item::Shadows => "Shadows".into(),
         Item::ShadowOverlap => "Shadow overlap".into(),
         Item::Textures => "Textures".into(),
         Item::TextureEdges => "Texture edges".into(),
@@ -4776,7 +4767,6 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         Item::FullFont => if d.full_font { "Whole font" } else { "List only" }.into(),
         Item::Bodies => if d.bodies == 0 { "Off".into() } else { format!("Keep {}", d.bodies) },
         Item::DrawDistance => if d.draw_distance == 100 { "Original".into() } else { crate::display::draw_distance_name(d.draw_distance) },
-        Item::Shadows => ["Original", "Sharp", "Detailed"][d.shadows.min(2) as usize].into(),
         Item::ShadowOverlap => if d.shadow_merge { "Merge" } else { "Original" }.into(),
         Item::Textures => ["Original", "Enhanced", "Remastered"][d.textures.min(2) as usize].into(),
         Item::TextureEdges => if d.texture_edges { "Smooth" } else { "Original" }.into(),
@@ -4941,7 +4931,6 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::Textures => "Remastered draws every texture 4x sharper, upscaled on your PC by a model trained on game textures (Enhance.bat, option 3). Enhanced is the first upscale (Real-ESRGAN). Textures the chosen set lacks fall back to the next one. Original is the game's own; the Original effects preset sets it back.".into(),
         Item::TextureEdges => "Smooth hides the seams where textures meet: material shading no longer lights a thin ridge along every texture's edge, and Enhanced/Remastered textures blend their outermost texels back to the game's own colour so neighbouring textures line up again. Only a texture's border changes. Colours switch at once; material shading and ray tracing pick it up the next time the game starts. Original uses the texture packs exactly as they are; the Original effects preset sets it back.".into(),
         Item::ShadowOverlap => "Merge stops a character's shadow from darkening ground that is already in a building's shade, so shadows don't double up. Original darkens it twice, as the PS2 did. Native renderer only; the Original effects preset sets it back.".into(),
-        Item::Shadows => "Sharp draws character shadows with clean edges at your screen resolution instead of the blurry PS2 edge. Detailed also casts them from the full character models instead of the simple shadow shapes. Native renderer only; Original is the game's look, and the Original effects preset sets it back.".into(),
         Item::FullFont => "Where the game's messages are reworded for the PC (save folder instead of memory card, keyboard keys instead of PS2 buttons), the new words may use every letter of the game's font. List only uses just the letters that message list already contains, so some messages keep their PS2 wording (how the port worked before). Applies to messages loaded after the change.".into(),
         Item::ScreenFx => "Glow, bloom, focus blur and film grain. Modern: the same effects, as strong and in the same places, but worked out for every screen pixel, so they are smooth at 4K instead of blocky. PS2: made in the console's small buffers and stretched up, as the original looked; the Original effects preset picks it.".into(),
         Item::Foliage => "Trees, bushes and vines sway in a gusting breeze, and grass tufts grow out of the grass patches on the ground and sway with it. Only the picture changes: the game plays exactly as before. Native renderer only. Off draws the plants exactly as the game does; the Original effects preset turns it off.".into(),
@@ -5749,7 +5738,7 @@ mod tests {
             (0, None, Item::GameFx(0), "display-game-fx", Model::None, 0),
             (CHEATS_TAB, None, Item::CheatRow(crate::cheats::Id::DemiGod), "cheats", Model::None, 0),
             (ADVANCED_TAB, None, Item::FastDecompress, "advanced", Model::None, 0),
-            (SEARCH_TAB, None, Item::Shadows, "search", Model::None, 0),
+            (SEARCH_TAB, None, Item::ShadowOverlap, "search", Model::None, 0),
             (CHEATS_TAB, None, Item::CheatRow(crate::cheats::Id::Speed), "cheats-fun", Model::None, 0),
         ] {
             po.model = model;
