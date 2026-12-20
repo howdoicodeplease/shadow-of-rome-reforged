@@ -477,6 +477,14 @@ fn run_inner(scene: &Scene, d: Box<dyn Disc + Send>, disc: &DiscArgs, out: &Path
         let native_marks = cmds.iter().filter(|c| matches!(c, sor_gs::Command::Native { .. })).count();
         let gs_draws = cmds.iter().filter(|c| matches!(c, sor_gs::Command::Draw(_))).count();
         let t0 = std::time::Instant::now();
+        // SOR_SCENE_LIGHT=N: every Nth frame that is no shot is dropped as
+        // "Keep game speed" drops one (`execute_light`); the shots after it
+        // must match a run without.
+        let light_every = std::env::var("SOR_SCENE_LIGHT").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
+        if light_every > 0 && f % light_every == light_every - 1 && scene.shots.binary_search(&f).is_err() && r.execute_light(&cmds, &fe.gs.mem) {
+            let _ = writeln!(log, "f{f}: dropped (light)");
+            continue;
+        }
         if !replay_alphas.is_empty() {
             // As the game does before a frame it will replay.
             r.before_frame(&cmds);

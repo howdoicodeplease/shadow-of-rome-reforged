@@ -98,6 +98,9 @@ struct Gpu {
     /// in-between frames (see `inbetween`).
     pictures: Receiver<(Option<gpu::Texture>, bool, Instant)>,
     picture_tx: Sender<(Option<gpu::Texture>, bool, Instant)>,
+    /// Game frames handed to the render thread and not finished ("Keep
+    /// game speed" drops a frame's drawing when too many are).
+    frame_gate: sor_render::thread::FrameGate,
     /// In-between pictures from the render thread, tagged with the count
     /// of game pictures they were drawn after (stale ones are dropped).
     replays: Receiver<(u64, std::time::Duration, Option<gpu::Texture>, Instant, f32)>,
@@ -970,6 +973,7 @@ impl Game {
             settings,
             pictures,
             picture_tx,
+            frame_gate: Default::default(),
             replays,
             replay_tx,
             held: Vec::new(),
@@ -2433,8 +2437,33 @@ impl Game {
                 // by then, see `inbetween`).
                 let submitted = Instant::now();
                 let _busy = crate::bootlog::open().then(|| crate::bootlog::Busy::new("handing a game frame to the render thread (it was busy)"));
+                // Keep game speed: with KEEP_SPEED_DEPTH game frames still
+                // being drawn, this one is not drawn (`execute_light`): the
+                // game goes on at 60 and the screen shows fewer of its
+                // frames. Off (the old way): the game waits for room, so it
+                // slows down with the GPU. Never in VR (each eye redraws the
+                // kept frame).
+                let light = self.display.keep_speed && self.vr.is_none() && gpu.frame_gate.count() >= keep_speed_depth();
+                let gate = gpu.frame_gate.clone();
+                if light {
+                    static SAID: std::sync::Once = std::sync::Once::new();
+                    SAID.call_once(|| println!("keep game speed: the render thread is behind, frames it can't keep up with are not drawn"));
+                } else {
+                    let t = Instant::now();
+                    gate.enter_below(if self.display.keep_speed { usize::MAX } else { 1 });
+                    self.timing.add(Part::Present, t.elapsed());
+                }
                 self.timing.time(Part::Present, || {
                     gpu.rt.run(move |r| {
+                        if light {
+                            if r.execute_light(&fr.commands, &fr.mem) {
+                                return;
+                            }
+                            // Not a frame that may be dropped: drawn as usual
+                            // (counted in flight from here).
+                            gate.enter_below(usize::MAX);
+                        }
+                        let _leave = GateLeave(gate);
                         let lock = |t: &Arc<std::sync::Mutex<crate::gpu_timer::GpuTimer>>| {
                             t.lock().unwrap_or_else(|e| e.into_inner()).begin()
                         };
@@ -4127,6 +4156,23 @@ pub(crate) fn open_window_gpu_api(
 
 /// The native handles of `window` (Win32 on Windows and under Proton; X11
 /// or Wayland on Linux, e.g. Steam Deck desktop builds).
+/// Game frames that may be in flight before "Keep game speed" drops one
+/// (`SOR_KEEP_SPEED_DEPTH`, default 2: one being drawn, one waiting).
+fn keep_speed_depth() -> usize {
+    static D: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *D.get_or_init(|| std::env::var("SOR_KEEP_SPEED_DEPTH").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2).max(1))
+}
+
+/// Ends a game frame's count in `FrameGate` when its job ends (also when
+/// the job is dropped unrun or panics).
+struct GateLeave(sor_render::thread::FrameGate);
+
+impl Drop for GateLeave {
+    fn drop(&mut self) {
+        self.0.leave();
+    }
+}
+
 fn window_handle(window: &winit::window::Window) -> Result<gpu::WindowHandle, String> {
     use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
     let w = window.window_handle().map_err(|e| e.to_string())?.as_raw();

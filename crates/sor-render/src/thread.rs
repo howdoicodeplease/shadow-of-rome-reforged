@@ -30,8 +30,42 @@ pub struct RenderThread {
     pub queue: gpu::Queue,
 }
 
-/// Jobs that may wait: one frame being recorded and one queued behind it.
-const DEPTH: usize = 1;
+/// Jobs that may wait behind the running one. How many game frames may be
+/// in flight is the caller's choice ([`FrameGate`]): small jobs (a tick's
+/// native data, settings, frames "Keep game speed" drops) must not block
+/// the game behind a slow frame.
+const DEPTH: usize = 16;
+
+/// Counts the game frames handed to the render thread and not finished,
+/// so the game can wait for room (the old way) or drop a frame's drawing
+/// instead (`Renderer::execute_light`).
+#[derive(Clone, Default)]
+pub struct FrameGate(Arc<(std::sync::Mutex<usize>, std::sync::Condvar)>);
+
+impl FrameGate {
+    /// Frames in flight.
+    pub fn count(&self) -> usize {
+        *self.0 .0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Waits until fewer than `n` frames are in flight, then counts one more.
+    pub fn enter_below(&self, n: usize) {
+        let (m, cv) = &*self.0;
+        let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
+        while *g >= n.max(1) {
+            g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+        *g += 1;
+    }
+
+    /// A frame counted by `enter_below` finished.
+    pub fn leave(&self) {
+        let (m, cv) = &*self.0;
+        let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
+        *g = g.saturating_sub(1);
+        cv.notify_all();
+    }
+}
 
 impl RenderThread {
     pub fn new(renderer: Renderer) -> Self {

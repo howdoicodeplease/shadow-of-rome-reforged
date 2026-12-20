@@ -29,6 +29,8 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Dxgi_Common",
     # IDXGIOutput6::GetDesc1 (display HDR range) needs it.
     "Win32_Graphics_Gdi",
+    # timeBeginPeriod (`sched`).
+    "Win32_Media",
     "Win32_Security",
     "Win32_System_Threading",
 ] }

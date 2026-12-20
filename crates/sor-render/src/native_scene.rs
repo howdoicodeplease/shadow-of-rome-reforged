@@ -1301,6 +1301,8 @@ impl Renderer {
         (m.eyes, m.sweat) = self.scene.skin;
         m.blood = self.scene.blood;
         m.hair = self.scene.hair;
+        // Ray tracing then leaves the maps' bump and AO to this pass.
+        sor_native::rt::game::set_raster_materials(m.on && m.normal > 0.0);
         self.scene.materials = Some(m);
     }
 

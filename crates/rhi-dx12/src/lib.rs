@@ -26,6 +26,10 @@
 pub mod shader;
 pub mod rt;
 
+/// Process scheduling for the game (power throttling, timer): Windows
+/// calls that need `unsafe`, kept here with the crate's other OS calls.
+#[cfg(windows)]
+pub mod sched;
 #[cfg(windows)]
 pub mod cmd;
 #[cfg(windows)]

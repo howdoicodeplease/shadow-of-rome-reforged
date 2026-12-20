@@ -100,6 +100,7 @@ fn fs_pre(i: PreOut) -> PreTargets {
     let wet = select(0.0, rt_wetness(i.world, n, pf.size.z, pf.size.w), pd.params.z > 0.75);
     var rough = pd.params.x;
     var metal = pd.params.y;
+    var skin = 0.0;
     var ao = 1.0;
     var bump = 1.0;
     if pd.maps.x >= 0.0 {
@@ -135,12 +136,16 @@ fn fs_pre(i: PreOut) -> PreTargets {
         if (bits & 8u) != 0u {
             ao = orm.b;
         }
+        // Skin amount (the pack's `_sss` map), models only.
+        if (bits & 16u) != 0u && pd.params.z <= 0.75 {
+            skin = orm.a;
+        }
     }
     var o: PreTargets;
     rough = mix(rough, 0.05, wet);
     o.normal_rough = vec4<f32>(pbr_oct_encode(n), rough, metal);
-    // z: the pack's ambient occlusion, w: bump shading / 2.
-    o.info = vec4<f32>(pd.params.z, pd.params.w, ao, bump * 0.5);
+    // y: skin amount, z: the pack's ambient occlusion, w: bump shading / 2.
+    o.info = vec4<f32>(pd.params.z, skin, ao, bump * 0.5);
     return o;
 }
 
@@ -250,9 +255,12 @@ fn fs_comp(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let nr = textureLoad(pre_normal, p, 0);
     let info = textureLoad(pre_info, p, 0);
     let n = pbr_oct_decode(nr.xy);
-    let roughness = nr.z;
-    let metallic = nr.w;
     let level = info.x > 0.75;
+    // Skin (flag 16): a rough dielectric (F0 0.028 below), never metal,
+    // even on a part the game gives a shine pass.
+    let skin = select(0.0, clamp(info.y, 0.0, 1.0), (u32(c.misc.w) & 16u) != 0u && !level);
+    let roughness = mix(nr.z, max(nr.z, 0.6), skin);
+    let metallic = nr.w * (1.0 - skin);
     let h = c.world_from_pixel * vec4<f32>(vec2<f32>(p) + 0.5, pd, 1.0);
     let world = h.xyz / h.w;
     let v = normalize(c.eye.xyz - world);
@@ -267,6 +275,7 @@ fn fs_comp(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 
     // 1. Direct light the rays found blocked, and ambient occlusion.
     var keep = 1.0;
+    var keep3 = vec3<f32>(-1.0);
     if level {
         // Baked level light: the key light's share goes where its shadow
         // ray is blocked, on faces turned to it.
@@ -291,16 +300,62 @@ fn fs_comp(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             kept = kept + d * vis;
         }
         keep = kept / max(total, 1e-3);
+        // Skin scattering (flag 128; 256 = strong): light goes in under the
+        // skin and comes out a little way off, red furthest, so shadow
+        // edges on skin are soft and warm. Each light's traced visibility
+        // is averaged over the nearby skin with a falloff per colour
+        // (reach ~3 mean free paths, the path tracer's: 0.367/0.137/0.068
+        // game units ~ cm), from this pixel's size in the world.
+        if (flags & 128u) != 0u && skin > 0.02 && (flags & 1u) != 0u && lights > 0u {
+            let scale = select(1.0, 3.0, (flags & 256u) != 0u);
+            let h1 = c.world_from_pixel * vec4<f32>(vec2<f32>(p) + vec2<f32>(1.5, 0.5), pd, 1.0);
+            let px_w = max(distance(h1.xyz / h1.w, world), 1e-4);
+            let reach = vec3<f32>(0.367, 0.137, 0.068) * 3.0 * scale / px_w;
+            let rmax = min(reach.x, 48.0);
+            if rmax >= 1.0 {
+                let dims = vec2<i32>(textureDimensions(rt_vis));
+                var acc = array<vec3<f32>, 3>(vis_ao.rrr, vis_ao.ggg, vis_ao.bbb);
+                var wsum = vec3<f32>(1.0);
+                for (var k = 0u; k < 16u; k = k + 1u) {
+                    let fk = f32(k) + 0.5;
+                    let r = rmax * sqrt(fk / 16.0);
+                    let a = fk * 2.39996;
+                    let q = clamp(p + vec2<i32>(round(vec2<f32>(cos(a), sin(a)) * r)), vec2<i32>(0), dims - 1);
+                    let qd = textureLoad(pre_depth, q, 0);
+                    // Only other skin on the same surface.
+                    if textureLoad(pre_info, q, 0).y <= 0.02 || abs(qd - pd) > pd * 0.02 + 1e-5 {
+                        continue;
+                    }
+                    let w = exp(-2.0 * (r / max(reach, vec3<f32>(1e-3))) * (r / max(reach, vec3<f32>(1e-3))));
+                    let qv = textureLoad(rt_vis, q, 0);
+                    acc[0] = acc[0] + w * qv.r;
+                    acc[1] = acc[1] + w * qv.g;
+                    acc[2] = acc[2] + w * qv.b;
+                    wsum = wsum + w;
+                }
+                var kept3 = vec3<f32>(amb * ao_k);
+                for (var i = 0u; i < min(lights, 3u); i = i + 1u) {
+                    let d = luma(c.light_col[i].rgb) * max(dot(n, c.light_dir[i].xyz), 0.0);
+                    kept3 = kept3 + d * mix(vec3<f32>(1.0), acc[i] / wsum, c.tune1.z);
+                }
+                keep3 = mix(vec3<f32>(keep), kept3 / max(total, 1e-3), skin);
+            }
+        }
     }
     // Texture-pack maps (1 where a texture has none): bump shading and
     // half of the pack's ambient occlusion (the picture's colour already
     // carries some of it).
-    let bump = mix(1.0, info.w * 2.0, 0.6);
-    let pack_ao = mix(1.0, info.z, 0.35);
+    // Flag 32: the raster pass shaded these maps already (Material shading).
+    let raster_maps = (flags & 32u) != 0u;
+    let bump = select(mix(1.0, info.w * 2.0, 0.6), 1.0, raster_maps);
+    let pack_ao = select(mix(1.0, info.z, 0.35), 1.0, raster_maps);
     // Never darker than this share of the game's own shading: its colour
     // already carries the light, so a fully blocked pixel keeps some.
     let floor = select(0.4, 0.3, level) * c.tune1.w;
-    var col = base * max(keep * bump * pack_ao, floor);
+    if keep3.x < 0.0 {
+        keep3 = vec3<f32>(keep);
+    }
+    var col = base * max(keep3 * bump * pack_ao, vec3<f32>(floor));
 
     // 1b. Dynamic lights. The moon at night: its traced shadow takes its
     // share of level light (more than the day's sun share: at night the
@@ -355,13 +410,29 @@ fn fs_comp(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     // 2. Bounce light: the traced irradiance against the flat ambient the
     // game assumed, on the ambient share.
     if (flags & 4u) != 0u {
-        let g = clamp(irr / max(c.ambient.rgb, vec3<f32>(0.05)), vec3<f32>(0.6), vec3<f32>(1.8));
+        var g: vec3<f32>;
+        if (flags & 64u) != 0u {
+            // Old: a ratio per colour channel. A channel the ambient barely
+            // has (a dim green) got up to 1.8x while the others got 0.6x:
+            // rooms washed purple or magenta.
+            g = clamp(irr / max(c.ambient.rgb, vec3<f32>(0.05)), vec3<f32>(0.6), vec3<f32>(1.8));
+        } else {
+            // Brightness from the luminance ratio; the bounce's own colour
+            // only as a mild tint against the ambient's.
+            let li = luma(irr);
+            let la = max(luma(c.ambient.rgb), 0.05);
+            let gl = clamp(li / la, 0.6, 1.8);
+            let ti = irr / max(li, 1e-4);
+            let ta = max(c.ambient.rgb, vec3<f32>(1e-3)) / max(luma(c.ambient.rgb), 1e-3);
+            let tint = clamp(ti / ta, vec3<f32>(0.8), vec3<f32>(1.25));
+            g = gl * mix(vec3<f32>(1.0), tint, 0.5);
+        }
         col = col * mix(vec3<f32>(1.0), g, c.tune0.z);
     }
 
     // 3. PBR highlights from the game's lights and traced reflections.
     let albedo = clamp(base * 1.4, vec3<f32>(0.0), vec3<f32>(1.0));
-    let f0 = pbr_f0(albedo, metallic);
+    let f0 = mix(pbr_f0(albedo, metallic), vec3<f32>(0.028), skin);
     var spec = vec3<f32>(0.0);
     for (var i = 0u; i < min(lights, 3u); i = i + 1u) {
         var vis = 1.0;
@@ -376,7 +447,7 @@ fn fs_comp(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         let r = clamp(roughness, PBR_MIN_ROUGHNESS, 1.0);
         let w = pbr_env_brdf(f0, r, n_dot_v);
         let so = clamp(pow(n_dot_v + ao, exp2(-16.0 * r - 1.0)) - 1.0 + ao, 0.0, 1.0);
-        col = col + refl.rgb * w * so * c.tune1.x;
+        col = col + refl.rgb * w * so * c.tune1.x * (1.0 - 0.7 * skin);
     }
 
     // Debug views (SOR_RT_VIEW).

@@ -25,6 +25,7 @@ use sor_sim::{TickInput, World};
 mod asset_export;
 mod bootlog;
 mod bugreport;
+mod win_sched;
 mod cheats;
 mod coop_hud;
 mod crowd_hud;
@@ -243,6 +244,7 @@ fn parse_args() -> Args {
 
 fn main() {
     bootlog::start();
+    win_sched::init();
     let mut args = parse_args();
     if args.verify_data {
         if let Err(e) = launcher::verify() {

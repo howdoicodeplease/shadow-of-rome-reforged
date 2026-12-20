@@ -175,6 +175,20 @@ pub struct RtTarget {
     pub rows: u32,
 }
 
+/// The raster pass already shades with a material pack's normal and AO
+/// maps (F1 Material shading, `Renderer::set_materials`): the composite
+/// then leaves bump shading and pack AO out (doubled, they made walls look
+/// gritty: every dark speck a deep pit). `SOR_RT_BUMP=1`: always apply.
+static RASTER_MATERIALS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_raster_materials(on: bool) {
+    RASTER_MATERIALS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn raster_materials() -> bool {
+    RASTER_MATERIALS.load(std::sync::atomic::Ordering::Relaxed) && !std::env::var("SOR_RT_BUMP").is_ok_and(|v| v == "1")
+}
+
 /// Counters for the stats line and the tests.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct GameRtStats {
@@ -2461,6 +2475,28 @@ impl GameRt {
             if on {
                 flags |= bit;
             }
+        }
+        // Skin as skin (F1 Skin scattering on, `SOR_RT_SKIN=0` off): where
+        // a material pack marks skin (`_sss`), the composite's highlights
+        // and reflections treat it as a rough dielectric, never as metal.
+        if crate::rt::pt::skin_sss() > 0 && !std::env::var("SOR_RT_SKIN").is_ok_and(|v| v == "0") {
+            flags |= 16;
+        }
+        if raster_materials() {
+            flags |= 32;
+        }
+        // Skin scattering (F1 Skin scattering On / Strong; `SOR_RT_SSS=0`
+        // off): soft warm shadow edges on skin a material pack marks.
+        if flags & 16 != 0 && !std::env::var("SOR_RT_SSS").is_ok_and(|v| v == "0") {
+            flags |= 128;
+            if crate::rt::pt::skin_sss() >= 2 {
+                flags |= 256;
+            }
+        }
+        // `SOR_RT_GI_TINT=old`: bounce light as a ratio per colour channel
+        // (washed rooms purple; now luminance plus a mild tint).
+        if std::env::var("SOR_RT_GI_TINT").is_ok_and(|v| v == "old") {
+            flags |= 64;
         }
         let mut light_dir = [[0.0f32; 4]; 3];
         let mut light_col = [[0.0f32; 4]; 3];

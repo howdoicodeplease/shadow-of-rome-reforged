@@ -353,6 +353,29 @@ impl Context {
                 device_extensions.push(e);
             }
         }
+        // Video memory shared with other programs (alt-tab to a game or a
+        // browser): with pageable device-local memory the driver moves our
+        // memory out and back in by priority instead of leaving it in
+        // system memory after another program took VRAM (slow until a
+        // restart). `SOR_VK_PAGEABLE=0` turns it off.
+        let pageable_ext = has(ash::ext::pageable_device_local_memory::NAME)
+            && has(ash::ext::memory_priority::NAME)
+            && std::env::var("SOR_VK_PAGEABLE").as_deref() != Ok("0");
+        let mut pg_have = vk::PhysicalDevicePageableDeviceLocalMemoryFeaturesEXT::default();
+        let mut mp_have = vk::PhysicalDeviceMemoryPriorityFeaturesEXT::default();
+        if pageable_ext {
+            let mut f = vk::PhysicalDeviceFeatures2::default().push_next(&mut pg_have).push_next(&mut mp_have);
+            // SAFETY: query with a two-struct chain living through the call.
+            unsafe { instance.get_physical_device_features2(physical, &mut f) };
+        }
+        let pageable = pageable_ext && pg_have.pageable_device_local_memory == vk::TRUE && mp_have.memory_priority == vk::TRUE;
+        if pageable {
+            for e in [ash::ext::memory_priority::NAME, ash::ext::pageable_device_local_memory::NAME] {
+                if !device_extensions.contains(&e) {
+                    device_extensions.push(e);
+                }
+            }
+        }
         let ext_ptrs: Vec<*const c_char> = device_extensions.iter().map(|e| e.as_ptr()).collect();
 
         // Robust image reads (out-of-range loads return zero), as wgpu turns
@@ -430,6 +453,11 @@ impl Context {
         }
         if mutable {
             f2 = f2.push_next(&mut mutable_feat);
+        }
+        let mut pg_feat = vk::PhysicalDevicePageableDeviceLocalMemoryFeaturesEXT::default().pageable_device_local_memory(true);
+        let mut mp_feat = vk::PhysicalDeviceMemoryPriorityFeaturesEXT::default().memory_priority(true);
+        if pageable {
+            f2 = f2.push_next(&mut pg_feat).push_next(&mut mp_feat);
         }
         if float8 {
             // Not in ash 0.38: linked by hand at the head of the chain.

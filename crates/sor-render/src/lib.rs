@@ -776,6 +776,8 @@ pub struct Renderer {
     /// state carries over) but no picture is handed out, so the last one
     /// shown stays on screen.
     pub hold_picture: bool,
+    /// Game frames dropped by `execute_light`.
+    light_frames: u64,
     /// Wide screens: which frames have 3D, for the 2D shape fix.
     wide: wide::WideState,
     /// Reused copy textures (see `scratch`).
@@ -1265,6 +1267,7 @@ impl Renderer {
             out: Vec::new(),
             out_full_logged: false,
             hold_picture: false,
+            light_frames: 0,
             wide: wide::WideState::default(),
             stats_next: 0,
             display_next: ((0, 0), 0),
@@ -1970,6 +1973,55 @@ impl Renderer {
             eprintln!("pc-trace frame {} end slot {} shown {:?} probe {probe:?} -> {now:?}", self.frame, self.pc.slot, self.pc.shown);
         }
         self.pc_slot_report("exec-end");
+    }
+
+    /// A game frame the render thread is too far behind to draw ("Keep
+    /// game speed"): only what later frames count on is done (the game's
+    /// memory writes, the frame's end bookkeeping, native frame aging);
+    /// nothing is drawn and no picture is made, so the caller presents
+    /// nothing and the last picture stays up. Only for a frame of 3D play
+    /// after one drawn the PC way (`pc_frame`): its picture lives in the PC
+    /// slots, which this leaves alone. Any other frame (menus, loading,
+    /// movies: cheap, and they may build pictures once that later frames
+    /// read) does nothing and returns false: the caller draws it as usual.
+    pub fn execute_light(&mut self, cmds: &[Command], _mem: &LocalMemory) -> bool {
+        if !self.pc_frame() || !self.pc.active || self.pc.layout.is_none() || !self.held.is_empty() || self.replay.alpha.is_some() {
+            return false;
+        }
+        let native_3d = cmds.iter().any(|c| match c {
+            Command::Native { frame, anchor, .. } => self.native.get(frame).and_then(|f| f.entries.get(*anchor as usize)).is_some_and(|e| {
+                matches!(e.item, sor_native::Item::Model(_) | sor_native::Item::Models(_) | sor_native::Item::Stage(_))
+            }),
+            _ => false,
+        });
+        if !native_3d {
+            return false;
+        }
+        let mut b = Batch::default();
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        for c in cmds {
+            match c {
+                Command::MemWrite { rect, pixels: Some(px) } => {
+                    self.fb_copy = None;
+                    self.mem_write(&mut enc, &mut b, rect, px);
+                }
+                Command::VSync { .. } => {
+                    self.atmos.frame = Default::default();
+                    self.native_end_frame();
+                    self.frame += 1;
+                    enc = self.submit(enc, &mut b);
+                }
+                _ => {}
+            }
+        }
+        self.submit(enc, &mut b);
+        self.light_frames += 1;
+        true
+    }
+
+    /// Game frames `execute_light` dropped so far.
+    pub fn light_frames(&self) -> u64 {
+        self.light_frames
     }
 
     /// Debug tools: attaches the draw inspector and pass views (`None`

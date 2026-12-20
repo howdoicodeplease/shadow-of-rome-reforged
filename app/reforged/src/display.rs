@@ -350,6 +350,11 @@ pub struct Display {
     /// Draw frames between the game's 60 a second, the native characters
     /// and level moved to the time shown (`inbetween_frames`).
     pub inbetween: bool,
+    /// When the GPU falls behind, the game keeps running at 60 and frames
+    /// the render thread can't keep up with are not drawn
+    /// (`keep_game_speed`); off: the game slows down with the GPU, as on
+    /// the PS2.
+    pub keep_speed: bool,
     /// When in-between frames are drawn (`frame_timing`): true `free`
     /// (every frame shown is drawn for its own moment, one after another as
     /// fast as the PC allows, about one game frame behind the game), false
@@ -829,6 +834,7 @@ impl Display {
             fps_cap: 0,
             vsync: VSync::Off,
             inbetween: true,
+            keep_speed: true,
             free_frames: true,
             pc_frame: true,
             ray_tracing: 0,
@@ -998,6 +1004,7 @@ impl Display {
                     },
                 },
                 "inbetween_frames" => self.inbetween = matches!(v.trim().to_ascii_lowercase().as_str(), "on" | "true" | "1" | "yes"),
+                "keep_game_speed" => self.keep_speed = matches!(v.trim().to_ascii_lowercase().as_str(), "on" | "true" | "1" | "yes"),
                 "frame_timing" => self.free_frames = !v.trim().eq_ignore_ascii_case("fit"),
                 "renderer_3d" => self.pc_frame = !v.trim().eq_ignore_ascii_case("original"),
                 "draw_distance" => {
@@ -1559,6 +1566,9 @@ impl Display {
              # in-between frames: on draws frames between the game's 60 a second (characters,\n\
              # level and camera moved to the moment shown; the game itself stays at 60), or off\n\
              inbetween_frames = {}\n\
+             # keep game speed: on keeps the game at 60 when the GPU falls behind (frames it can't\n\
+             # keep up with are not drawn), or off (the game slows down with the GPU, as on the PS2)\n\
+             keep_game_speed = {}\n\
              # when in-between frames are drawn: free (every frame drawn for its own moment, as fast\n\
              # as the PC allows, about one game frame behind) or fit (only where they fit, as before)\n\
              frame_timing = {}\n\
@@ -1789,6 +1799,7 @@ impl Display {
             self.fps_cap,
             self.vsync.name(),
             if self.inbetween { "on" } else { "off" },
+            if self.keep_speed { "on" } else { "off" },
             if self.free_frames { "free" } else { "fit" },
             if self.pc_frame { "pc" } else { "original" },
             sor_render::RT_LEVELS[self.ray_tracing.min(4) as usize],
@@ -2198,6 +2209,7 @@ ambient_occlusion = ray-traced
             fps_cap: 0,
             vsync: VSync::Off,
             inbetween: true,
+            keep_speed: true,
             free_frames: true,
             pc_frame: true,
             ray_tracing: 0,
