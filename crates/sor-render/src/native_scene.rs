@@ -1028,7 +1028,13 @@ impl Renderer {
         }
         if let Some(r) = self.scene.rhi.as_mut() {
             if !r.has_texture(v.id) {
-                r.upload_texture(v.id, v.w, v.h, bytes);
+                // A pack's colour + height: pack-sized, so compressed with
+                // the texture compression setting like the pack itself.
+                if v.from_pack {
+                    r.upload_pack_texture(v.id, v.w, v.h, bytes);
+                } else {
+                    r.upload_texture(v.id, v.w, v.h, bytes);
+                }
             }
             r.prep().parallax.insert(v.id, depth);
         }

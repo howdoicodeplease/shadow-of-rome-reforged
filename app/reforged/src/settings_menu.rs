@@ -358,6 +358,8 @@ pub(crate) enum Item {
     Renderer3d,
     /// Meshlet culling on/off (`Display::meshlets`).
     Meshlets,
+    /// Texture packs BC7-compressed in video memory (`Display::texture_compression`).
+    TextureCompression,
     Sensitivity,
     InvertY,
     OrbitCamera,
@@ -526,7 +528,7 @@ fn advanced_group(item: Item) -> Option<&'static str> {
         Skip | MoreSaves => "Cutscenes and saves",
         Confirm | OptionsScreen | Text | Shape2d | TitleScreen | Menus | Movies | HudStyle => "Menus and screens",
         Hz | Delta => "Game speed",
-        GfxRenderer | GfxApi | HudRenderer | TextureSource | Renderer3d | Meshlets | DebugTools => "Renderer",
+        GfxRenderer | GfxApi | HudRenderer | TextureSource | Renderer3d | Meshlets | TextureCompression | DebugTools => "Renderer",
         StableLighting | DynShadows | OpacityMicromaps => "Ray tracing tuning",
         ScreenFx | FullFont | Reverb | MusicTiming => "Look and sound",
         _ => return None,
@@ -613,7 +615,7 @@ fn group_of(tab: usize, item: Item) -> Option<&'static str> {
         0 => Some(match item {
             Mode | Resolution | Aspect | HudArea | Shape2d | Fov | Cutscenes | Menus | TitleScreen | Movies | Text => "Screen",
             Fps | FpsGraph | FpsCap | VSync | Inbetween | FrameTiming | KeepSpeed | FrameGen => "Frame rate",
-            HudRenderer | HudStyle | TextureSource | Renderer3d | Meshlets => "Renderer",
+            HudRenderer | HudStyle | TextureSource | Renderer3d | Meshlets | TextureCompression => "Renderer",
             SetupPreset | GfxPreset | GfxQuality => "Graphics preset",
             AntiAliasing | Upscaling | Sharpening => "Anti-aliasing",
             RayTracing | Reflections | AmbientOcclusion | RayTracingStyle | OpacityMicromaps => "Ray tracing",
@@ -885,6 +887,7 @@ fn setup_keeps(item: Item) -> bool {
             | FrameTiming
             | FrameGen
             | Meshlets
+            | TextureCompression
             | Sharpening
             | Hdr
             | HdrBrightness
@@ -1043,6 +1046,10 @@ fn base_items(tab: usize) -> Vec<Item> {
             if let Some(i) = v.iter().position(|x| matches!(x, DrawDistance)) {
                 v.insert(i, Textures);
                 v.insert(i + 1, TextureEdges);
+            }
+            // Texture compression, after meshlets (its own line, so other rows' edits merge).
+            if let Some(i) = v.iter().position(|x| matches!(x, Meshlets)) {
+                v.insert(i + 1, TextureCompression);
             }
             // Graphics preset: its own section before ray tracing.
             if let Some(i) = v.iter().position(|x| matches!(x, Header("Ray tracing"))) {
@@ -2164,6 +2171,10 @@ impl SettingsMenu {
             }
             Item::Meshlets => {
                 d.meshlets = !d.meshlets;
+                d.apply_world();
+            }
+            Item::TextureCompression => {
+                d.texture_compression = !d.texture_compression;
                 d.apply_world();
             }
             Item::Bodies => {
@@ -4138,6 +4149,7 @@ fn save(item: Item, ctx: &mut Ctx) {
         | Item::KeepSpeed
         | Item::Renderer3d
         | Item::Meshlets
+        | Item::TextureCompression
         | Item::RayTracing
         | Item::RayTracingStyle
         | Item::Reflections
@@ -4286,6 +4298,7 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::KeepSpeed => "Keep game speed".into(),
         Item::Renderer3d => "3D renderer".into(),
         Item::Meshlets => "Meshlets".into(),
+        Item::TextureCompression => "Texture compression".into(),
         Item::RayTracing => "Ray tracing".into(),
         Item::RayTracingStyle => "Ray tracing style".into(),
         Item::Reflections => "Reflections".into(),
@@ -4501,6 +4514,7 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         Item::KeepSpeed => on_off(d.keep_speed),
         Item::Renderer3d => if d.pc_frame { "PC" } else { "Original" }.into(),
         Item::Meshlets => if d.meshlets { "On" } else { "Off" }.into(),
+        Item::TextureCompression => if d.texture_compression { "On" } else { "Off" }.into(),
         Item::RayTracing => ["Off", "Shadows", "Medium", "High", "Ultra"][d.ray_tracing.min(4) as usize].into(),
         Item::RayTracingStyle => if d.rt_full { "Full" } else { "Faithful" }.into(),
         Item::Reflections => rt_effect_label(d.reflections, d.ray_tracing >= 3).into(),
@@ -4833,6 +4847,7 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::AmbientOcclusion => "Soft contact shadows where things meet: in corners, under ledges, around feet and under characters. Ray-traced is the most accurate; Screen-space works on any GPU. Ray-traced uses screen-space on a GPU without ray tracing. Auto follows Ray tracing (on from Medium). Off keeps the original look; the Original style turns it off.".into(),
         Item::RayTracingStyle => "Faithful keeps the game's own lighting look: only characters cast shadows and nothing gets darker than the original. Full lets levels and props cast shadows too, removes that floor and doubles the bounce light: more real, less like the original, and it can get dark indoors. Only matters with Ray tracing on.".into(),
         Item::RayTracing => "Ray-traced lighting on characters and levels, drawn over the game's own light. Shadows: characters cast real shadows. Medium adds ambient occlusion. High adds bounce light, reflections and PBR highlights. Ultra traces at full resolution. Needs a GPU with ray tracing; the game itself is unchanged.".into(),
+        Item::TextureCompression => "On keeps texture packs (Enhanced/Remastered colours and material maps) BC7-compressed in video memory: a quarter of the size, the way PC games ship their textures, very hard to tell apart. A texture's first use draws it uncompressed for a moment while it is compressed in the background; the copy is kept in the texture-cache folder (up to 3 GB), so later visits load it straight away. Off keeps the packs exact, using four times the video memory. Vulkan and Direct3D 12.".into(),
         Item::Meshlets => "On splits big level pieces into small clusters of 64 triangles and lets the GPU skip the ones that are off screen, so less is drawn. Off draws every piece whole. The picture is the same either way. Vulkan only; Direct3D 12 always draws whole pieces.".into(),
         Item::FrameTiming => "Free: like other PC games, every frame shown is drawn for its own moment, one after another as fast as your PC allows, and none waits for room between the game's frames. The picture is about one game frame (17 ms) behind the game. Fit: the game's frame is shown at once and in-between frames are only added where they fit before the next one (the old way).".into(),
         Item::KeepSpeed => "On: when your GPU can't draw 60 frames a second, the game itself still runs at full speed and the frames it can't keep up with are skipped, like other PC games. Off: the game slows down with the GPU, as the PS2 did.".into(),

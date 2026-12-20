@@ -266,6 +266,8 @@ pub struct VkNative {
     mat_set: SetLayout,
     /// Material maps by native texture key: (normal, rmas).
     materials: HashMap<u64, (Image, Image)>,
+    /// Texture-pack textures kept BC7-compressed (`crate::packtex`).
+    pack: crate::packtex::PackTex,
     model_set: SetLayout,
     stage_set: SetLayout,
     tex_set: SetLayout,
@@ -438,6 +440,7 @@ impl VkNative {
             mv_fs: None,
             mat_set,
             materials: HashMap::new(),
+            pack: Default::default(),
             model_set,
             stage_set,
             tex_set,
@@ -567,22 +570,46 @@ impl VkNative {
     /// Uploads an RGBA8 texture under a native key (mipmapped with the
     /// smooth-textures option, as the wgpu backend does).
     pub fn upload_texture(&mut self, key: u64, width: u32, height: u32, rgba: &[u8]) {
-        self.upload_texture_as(key, width, height, rgba, "native texture");
+        self.pack.clear(crate::packtex::Slot::Texture(key));
+        self.upload_rgba(key, width, height, rgba, "native texture");
+    }
+
+    fn upload_rgba(&mut self, key: u64, width: u32, height: u32, rgba: &[u8], name: &str) {
+        let levels = texture_levels(width, height, rgba, self.prep.smooth_textures);
+        let img = self.rgba_image(&levels, name);
+        self.put_texture(key, img, width, height);
     }
 
     /// A texture pack's colour (or an imported character's atlas) drawn in
-    /// place of a game texture: like [`Self::upload_texture`], listed as
-    /// "pack texture" in the memory report.
+    /// place of a game texture: drawn as [`Self::upload_texture`] would,
+    /// listed as "pack texture" in the memory report, and kept
+    /// BC7-compressed (a quarter of the memory) while the setting is on
+    /// (`crate::packtex`).
     pub fn upload_pack_texture(&mut self, key: u64, width: u32, height: u32, rgba: &[u8]) {
-        self.upload_texture_as(key, width, height, rgba, "pack texture");
+        let mips = self.prep.smooth_textures;
+        let bc = self.ctx.texture_compression_bc;
+        match self.pack.take(crate::packtex::Slot::Texture(key), sor_texcomp::Layer::Colour, width, height, rgba, mips, bc) {
+            Some(c) => {
+                let img = self.bc_image(&c, "pack texture (bc7)");
+                self.put_texture(key, img, width, height);
+            }
+            None => self.upload_rgba(key, width, height, rgba, "pack texture"),
+        }
     }
 
-    fn upload_texture_as(&mut self, key: u64, width: u32, height: u32, rgba: &[u8], name: &'static str) {
-        let levels = texture_levels(width, height, rgba, self.prep.smooth_textures);
+    fn put_texture(&mut self, key: u64, img: Image, width: u32, height: u32) {
+        if let Some(old) = self.textures.insert(key, img) {
+            self.forget_view(old.view);
+            self.slots[self.cur].garbage.images.push(old);
+        }
+        self.prep.textures.insert(key, [width, height]);
+    }
+
+    fn rgba_image(&mut self, levels: &[(u32, u32, Vec<u8>)], name: &str) -> Image {
         let img = Image::new(
             &self.ctx,
-            width,
-            height,
+            levels[0].0,
+            levels[0].1,
             vk::Format::R8G8B8A8_UNORM,
             vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
             levels.len() as u32,
@@ -591,40 +618,73 @@ impl VkNative {
         .expect("native: texture memory");
         let src = levels.iter().map(|(_, _, d)| staging(&self.ctx, d)).collect();
         self.uploads.push(Upload::Image { src, dst: img.raw, levels: levels.iter().map(|l| (l.0, l.1)).collect() });
-        if let Some(old) = self.textures.insert(key, img) {
-            self.forget_view(old.view);
-            self.slots[self.cur].garbage.images.push(old);
-        }
-        self.prep.textures.insert(key, [width, height]);
+        img
+    }
+
+    /// A BC7 image with its levels queued for upload (block rows tightly
+    /// packed: a zero buffer row length counts in blocks).
+    fn bc_image(&mut self, c: &sor_texcomp::Compressed, name: &str) -> Image {
+        let img = Image::new(
+            &self.ctx,
+            c.width,
+            c.height,
+            vk::Format::BC7_UNORM_BLOCK,
+            vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+            c.levels.len() as u32,
+            name,
+        )
+        .expect("native: texture memory");
+        let src = c.levels.iter().map(|(_, _, d)| staging(&self.ctx, d)).collect();
+        self.uploads.push(Upload::Image { src, dst: img.raw, levels: c.levels.iter().map(|l| (l.0, l.1)).collect() });
+        sor_texcomp::note_upload(c);
+        img
     }
 
     /// Uploads a texture's material maps (`crate::material_layers`: RGBA8
     /// normal and roughness/metal/AO/subsurface, mipmapped) under its key.
     /// Models drawn with that texture get material shading while
-    /// `prep.materials` is on.
+    /// `prep.materials` is on. Pack maps: BC7 while the texture
+    /// compression setting is on (`crate::packtex`).
     pub fn upload_material(&mut self, key: u64, width: u32, height: u32, normal: &[u8], rmas: &[u8]) {
-        let mut make = |data: &[u8], name: &str| {
-            let levels = texture_levels(width, height, data, true);
-            let img = Image::new(
-                &self.ctx,
-                width,
-                height,
-                vk::Format::R8G8B8A8_UNORM,
-                vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
-                levels.len() as u32,
-                name,
-            )
-            .expect("native: material memory");
-            let src = levels.iter().map(|(_, _, d)| staging(&self.ctx, d)).collect();
-            self.uploads.push(Upload::Image { src, dst: img.raw, levels: levels.iter().map(|l| (l.0, l.1)).collect() });
-            img
+        use crate::packtex::Slot;
+        use sor_texcomp::Layer;
+        let bc = self.ctx.texture_compression_bc;
+        let make = |me: &mut Self, slot: Slot, layer: Layer, data: &[u8], name: &str| match me.pack.take(slot, layer, width, height, data, true, bc) {
+            Some(c) => me.bc_image(&c, name),
+            None => me.rgba_image(&texture_levels(width, height, data, true), name),
         };
-        let pair = (make(normal, "material normal"), make(rmas, "material rmas"));
+        let pair = (make(self, Slot::Normal(key), Layer::Normal, normal, "material normal"), make(self, Slot::Rmas(key), Layer::Rmas, rmas, "material rmas"));
         if let Some((a, b)) = self.materials.insert(key, pair) {
             self.forget_material(key);
             self.slots[self.cur].garbage.images.extend([a, b]);
         }
         self.prep.material_maps.insert(key);
+    }
+
+    /// Swaps in pack textures whose compressed copy just became ready,
+    /// and uploads every pack texture again when the setting changed.
+    fn poll_pack(&mut self) {
+        use crate::packtex::Slot;
+        let p = self.pack.poll();
+        for k in p.drop {
+            self.drop_texture(k);
+        }
+        for (slot, c) in p.ready {
+            match slot {
+                Slot::Texture(k) if self.textures.contains_key(&k) => {
+                    let img = self.bc_image(&c, "pack texture (bc7)");
+                    self.put_texture(k, img, c.width, c.height);
+                }
+                Slot::Normal(k) | Slot::Rmas(k) if self.materials.contains_key(&k) => {
+                    let img = self.bc_image(&c, "material (bc7)");
+                    let pair = self.materials.get_mut(&k).expect("checked");
+                    let old = if matches!(slot, Slot::Normal(_)) { std::mem::replace(&mut pair.0, img) } else { std::mem::replace(&mut pair.1, img) };
+                    self.forget_material(k);
+                    self.slots[self.cur].garbage.images.push(old);
+                }
+                _ => {}
+            }
+        }
     }
 
     pub fn has_material(&self, key: u64) -> bool {
@@ -636,6 +696,7 @@ impl VkNative {
     }
 
     pub fn drop_texture(&mut self, key: u64) {
+        self.pack.forget(key);
         if let Some(old) = self.textures.remove(&key) {
             self.forget_view(old.view);
             self.slots[self.cur].garbage.images.push(old);
@@ -667,6 +728,7 @@ impl VkNative {
         slot.pool_at = 0;
         slot.sets_in_pool = 0;
         slot.garbage = Garbage::default();
+        self.poll_pack();
     }
 
     /// The renderer submitted wgpu's queue: everything recorded so far is

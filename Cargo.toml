@@ -21,6 +21,7 @@ members = [
     "crates/sor-ui",
     "crates/sor-hudart",
     "crates/sor-native-rhi",
+    "crates/sor-texcomp",
     "crates/sor-vr",
     "crates/sor-upscale",
     "crates/sor-framegen",

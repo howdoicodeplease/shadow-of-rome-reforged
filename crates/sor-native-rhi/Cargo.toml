@@ -12,6 +12,8 @@ publish = false
 [dependencies]
 sor-native = { workspace = true, features = ["gpu", "rt"] }
 rhi-vk = { path = "../rhi-vk" }
+# BC7 compression of texture-pack textures (F1 "Texture compression").
+sor-texcomp = { path = "../sor-texcomp" }
 bytemuck = { version = "1", features = ["derive"] }
 gpu = { package = "sor-gpu", path = "../sor-gpu" }
 naga = { version = "31", features = ["wgsl-in", "spv-out"] }

@@ -179,6 +179,9 @@ pub struct Context {
     /// `VK_EXT_opacity_micromap` is on (micromaps for cut-out BLAS
     /// geometry: the traversal skips any-hit work on known texels).
     pub opacity_micromap: bool,
+    /// `textureCompressionBC` is on (BC1-BC7 sampled images: compressed
+    /// texture packs, `sor-texcomp`).
+    pub texture_compression_bc: bool,
 }
 
 const VALIDATION: &CStr = c"VK_LAYER_KHRONOS_validation";
@@ -438,6 +441,7 @@ impl Context {
         let mut rq_feat = vk::PhysicalDeviceRayQueryFeaturesKHR::default().ray_query(true);
         let base = vk::PhysicalDeviceFeatures::default()
             .sampler_anisotropy(true)
+            .texture_compression_bc(have_base.texture_compression_bc == vk::TRUE)
             .independent_blend(true)
             .fill_mode_non_solid(true)
             .robust_buffer_access(robust_buffer)
@@ -548,6 +552,7 @@ impl Context {
             robust_image_access: robust_image,
             multi_draw_indirect: multi_draw,
             opacity_micromap: omm,
+            texture_compression_bc: have_base.texture_compression_bc == vk::TRUE,
         })
     }
 

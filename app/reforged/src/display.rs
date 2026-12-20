@@ -511,6 +511,10 @@ pub struct Display {
     /// 64-triangle clusters and the GPU skips the ones off screen
     /// (`sor_native::items::MESHLETS`; Vulkan only, same picture).
     pub meshlets: bool,
+    /// Texture compression (`texture_compression = on|off`): texture-pack
+    /// colours and material maps kept BC7-compressed in video memory, a
+    /// quarter of the size (`sor_texcomp::ON`, texture-cache folder).
+    pub texture_compression: bool,
     /// Crowd in ray tracing (`crowd_ray_tracing = full|instanced|off`):
     /// the detailed crowd's people in the rays as their exact pose rebuilt
     /// every frame, as shared canned poses (much cheaper), or left out
@@ -904,6 +908,7 @@ impl Display {
             shadows: 2,
             shadow_merge: true,
             meshlets: true,
+            texture_compression: true,
             crowd_rt: sor_native::rt::game::CROWD_RT_OFF,
 
             textures: 2,
@@ -1109,6 +1114,11 @@ impl Display {
                     "on" | "yes" | "true" | "1" => self.cloth = true,
                     "off" | "no" | "false" | "0" => self.cloth = false,
                     v => eprintln!("display.ini: cloth_physics {v} is not on or off"),
+                },
+                "texture_compression" => match v.trim().to_ascii_lowercase().as_str() {
+                    "on" | "yes" | "true" | "1" | "bc7" => self.texture_compression = true,
+                    "off" | "no" | "false" | "0" => self.texture_compression = false,
+                    v => eprintln!("display.ini: texture_compression {v} is not on or off"),
                 },
                 "meshlets" => match v.trim().to_ascii_lowercase().as_str() {
                     "on" | "yes" | "true" | "1" => self.meshlets = true,
@@ -1747,6 +1757,9 @@ impl Display {
              # meshlets: on (level pieces split into small clusters; the GPU skips those off\n\
              # screen, Vulkan only, same picture) or off (each piece drawn whole)\n\
              meshlets = {}\n\
+             # texture compression: on (texture packs kept BC7-compressed in video memory, a quarter\n\
+             # of the size; copies cached in texture-cache\\) or off (packs as plain RGBA, exact)\n\
+             texture_compression = {}\n\
              # crowd in ray tracing: full (each spectator's exact pose, rebuilt every frame: slow),\n\
              # instanced (shared canned poses, much faster) or off (the crowd casts no traced shadows)\n\
              crowd_ray_tracing = {}\n\
@@ -1908,6 +1921,7 @@ impl Display {
             SHADOW_LEVELS[self.shadows.min(2) as usize],
             if self.shadow_merge { "merge" } else { "original" },
             if self.meshlets { "on" } else { "off" },
+            if self.texture_compression { "on" } else { "off" },
             CROWD_RT_NAMES[self.crowd_rt.min(2) as usize],
             self.blood_pools,
             sor_mod::texpack::SET_NAMES[self.textures.min(2) as usize],
@@ -2329,6 +2343,7 @@ ambient_occlusion = ray-traced
             shadows: 0,
             shadow_merge: false,
             meshlets: true,
+            texture_compression: true,
             crowd_rt: sor_native::rt::game::CROWD_RT_FULL,
 
             textures: 2,
@@ -2451,6 +2466,7 @@ impl Display {
         sor_native::items::SHADOW_QUALITY.store(self.shadows.min(2), Relaxed);
         sor_native::items::SHADOW_MERGE.store(self.shadow_merge, Relaxed);
         sor_native::items::MESHLETS.store(self.meshlets, Relaxed);
+        sor_texcomp::set_on(self.texture_compression);
         sor_native::rt::game::set_crowd_rt(self.crowd_rt);
         sor_native::rt::pt::set_sharc(self.radiance_cache);
         sor_native::rt::pt::set_blue_noise(self.blue_noise);

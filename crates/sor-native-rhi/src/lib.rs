@@ -24,6 +24,7 @@ use sor_native::items::*;
 use sor_native::reference::{depth_scale, stage_back_face, stage_lit, stage_strip, strip_indices, strip_indices_continuous};
 
 pub mod fs;
+pub mod packtex;
 pub mod gs;
 pub mod prep_more;
 pub mod prep_shadows;

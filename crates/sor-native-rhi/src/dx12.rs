@@ -110,8 +110,10 @@ struct Slot {
 
 enum Upload {
     Buffer { src: Buffer, dst: ID3D12Resource, size: u64 },
-    /// One staging buffer per level, rows at a 256-byte pitch.
-    Image { src: Vec<(Buffer, u32, u32, u32)>, dst: ID3D12Resource },
+    /// One staging buffer per level, rows at a 256-byte pitch: (buffer,
+    /// footprint width, footprint height, pitch). BC7 levels count rows
+    /// of blocks; their footprint is rounded up to whole 4x4 blocks.
+    Image { src: Vec<(Buffer, u32, u32, u32)>, dst: ID3D12Resource, format: DXGI_FORMAT },
 }
 
 struct Mesh {
@@ -197,6 +199,8 @@ pub struct Dx12Native {
     mat_set: SetLayout,
     /// Material maps by native texture key: (normal, rmas).
     materials: HashMap<u64, (Image, Image)>,
+    /// Texture-pack textures kept BC7-compressed (`crate::packtex`).
+    pack: crate::packtex::PackTex,
     model_set: SetLayout,
     stage_set: SetLayout,
     tex_set: SetLayout,
@@ -255,7 +259,27 @@ fn image_upload(ctx: &Arc<Context>, dst: &Image, levels: &[(u32, u32, Vec<u8>)])
             (staging(ctx, &padded), *w, *h, pitch)
         })
         .collect();
-    Upload::Image { src, dst: dst.raw.clone() }
+    Upload::Image { src, dst: dst.raw.clone(), format: DXGI_FORMAT_R8G8B8A8_UNORM }
+}
+
+/// [`image_upload`] for BC7 levels (rows of 4x4 blocks, 16 bytes each).
+fn bc_upload(ctx: &Arc<Context>, dst: &Image, c: &sor_texcomp::Compressed) -> Upload {
+    let src = c
+        .levels
+        .iter()
+        .map(|(w, h, data)| {
+            let (bw, bh) = (w.div_ceil(4), h.div_ceil(4));
+            let row = bw * 16;
+            let pitch = row.next_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+            let mut padded = vec![0u8; (pitch * bh) as usize];
+            for y in 0..bh as usize {
+                padded[y * pitch as usize..y * pitch as usize + row as usize].copy_from_slice(&data[y * row as usize..(y + 1) * row as usize]);
+            }
+            (staging(ctx, &padded), bw * 4, bh * 4, pitch)
+        })
+        .collect();
+    sor_texcomp::note_upload(c);
+    Upload::Image { src, dst: dst.raw.clone(), format: DXGI_FORMAT_BC7_UNORM }
 }
 
 impl Dx12Native {
@@ -334,6 +358,7 @@ impl Dx12Native {
             mv_fs: None,
             mat_set,
             materials: HashMap::new(),
+            pack: Default::default(),
             model_set,
             stage_set,
             tex_set,
@@ -427,29 +452,34 @@ impl Dx12Native {
     }
 
     pub fn upload_texture(&mut self, key: u64, width: u32, height: u32, rgba: &[u8]) {
-        self.upload_texture_as(key, width, height, rgba, "native texture");
+        self.pack.clear(crate::packtex::Slot::Texture(key));
+        self.upload_rgba(key, width, height, rgba, "native texture");
+    }
+
+    fn upload_rgba(&mut self, key: u64, width: u32, height: u32, rgba: &[u8], name: &str) {
+        let levels = texture_levels(width, height, rgba, self.prep.smooth_textures);
+        let img = self.rgba_image(&levels, name);
+        self.put_texture(key, img, width, height);
     }
 
     /// A texture pack's colour (or an imported character's atlas) drawn in
-    /// place of a game texture: like [`Self::upload_texture`], listed as
-    /// "pack texture" in the memory report.
+    /// place of a game texture: drawn as [`Self::upload_texture`] would,
+    /// listed as "pack texture" in the memory report, and kept
+    /// BC7-compressed (a quarter of the memory) while the setting is on
+    /// (`crate::packtex`). Every
+    /// Direct3D 12 device samples BC7.
     pub fn upload_pack_texture(&mut self, key: u64, width: u32, height: u32, rgba: &[u8]) {
-        self.upload_texture_as(key, width, height, rgba, "pack texture");
+        let mips = self.prep.smooth_textures;
+        match self.pack.take(crate::packtex::Slot::Texture(key), sor_texcomp::Layer::Colour, width, height, rgba, mips, true) {
+            Some(c) => {
+                let img = self.bc_image(&c, "pack texture (bc7)");
+                self.put_texture(key, img, width, height);
+            }
+            None => self.upload_rgba(key, width, height, rgba, "pack texture"),
+        }
     }
 
-    fn upload_texture_as(&mut self, key: u64, width: u32, height: u32, rgba: &[u8], name: &'static str) {
-        let levels = texture_levels(width, height, rgba, self.prep.smooth_textures);
-        let img = Image::new(
-            &self.ctx,
-            width,
-            height,
-            DXGI_FORMAT_R8G8B8A8_UNORM,
-            ImageUsage::SAMPLED | ImageUsage::COPY_DST,
-            levels.len() as u32,
-            name,
-        )
-        .expect("native: texture memory");
-        self.uploads.push(image_upload(&self.ctx, &img, &levels));
+    fn put_texture(&mut self, key: u64, img: Image, width: u32, height: u32) {
         if let Some(old) = self.textures.insert(key, img) {
             self.forget_image(old.raw.as_raw() as usize);
             self.slots[self.cur].garbage.images.push(old);
@@ -457,30 +487,78 @@ impl Dx12Native {
         self.prep.textures.insert(key, [width, height]);
     }
 
+    fn rgba_image(&mut self, levels: &[(u32, u32, Vec<u8>)], name: &str) -> Image {
+        let img = Image::new(
+            &self.ctx,
+            levels[0].0,
+            levels[0].1,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            ImageUsage::SAMPLED | ImageUsage::COPY_DST,
+            levels.len() as u32,
+            name,
+        )
+        .expect("native: texture memory");
+        self.uploads.push(image_upload(&self.ctx, &img, levels));
+        img
+    }
+
+    fn bc_image(&mut self, c: &sor_texcomp::Compressed, name: &str) -> Image {
+        let img = Image::new(
+            &self.ctx,
+            c.width,
+            c.height,
+            DXGI_FORMAT_BC7_UNORM,
+            ImageUsage::SAMPLED | ImageUsage::COPY_DST,
+            c.levels.len() as u32,
+            name,
+        )
+        .expect("native: texture memory");
+        self.uploads.push(bc_upload(&self.ctx, &img, c));
+        img
+    }
+
     /// Uploads a texture's material maps (`crate::material_layers`: RGBA8
     /// normal and roughness/metal/AO/subsurface, mipmapped) under its key.
+    /// Pack maps: BC7 while the texture compression setting is on.
     pub fn upload_material(&mut self, key: u64, width: u32, height: u32, normal: &[u8], rmas: &[u8]) {
-        let mut make = |data: &[u8], name: &str| {
-            let levels = texture_levels(width, height, data, true);
-            let img = Image::new(
-                &self.ctx,
-                width,
-                height,
-                DXGI_FORMAT_R8G8B8A8_UNORM,
-                ImageUsage::SAMPLED | ImageUsage::COPY_DST,
-                levels.len() as u32,
-                name,
-            )
-            .expect("native: material memory");
-            self.uploads.push(image_upload(&self.ctx, &img, &levels));
-            img
+        use crate::packtex::Slot;
+        use sor_texcomp::Layer;
+        let make = |me: &mut Self, slot: Slot, layer: Layer, data: &[u8], name: &str| match me.pack.take(slot, layer, width, height, data, true, true) {
+            Some(c) => me.bc_image(&c, name),
+            None => me.rgba_image(&texture_levels(width, height, data, true), name),
         };
-        let pair = (make(normal, "material normal"), make(rmas, "material rmas"));
+        let pair = (make(self, Slot::Normal(key), Layer::Normal, normal, "material normal"), make(self, Slot::Rmas(key), Layer::Rmas, rmas, "material rmas"));
         if let Some((a, b)) = self.materials.insert(key, pair) {
             self.forget_material(key);
             self.slots[self.cur].garbage.images.extend([a, b]);
         }
         self.prep.material_maps.insert(key);
+    }
+
+    /// Swaps in pack textures whose compressed copy just became ready,
+    /// and uploads every pack texture again when the setting changed.
+    fn poll_pack(&mut self) {
+        use crate::packtex::Slot;
+        let p = self.pack.poll();
+        for k in p.drop {
+            self.drop_texture(k);
+        }
+        for (slot, c) in p.ready {
+            match slot {
+                Slot::Texture(k) if self.textures.contains_key(&k) => {
+                    let img = self.bc_image(&c, "pack texture (bc7)");
+                    self.put_texture(k, img, c.width, c.height);
+                }
+                Slot::Normal(k) | Slot::Rmas(k) if self.materials.contains_key(&k) => {
+                    let img = self.bc_image(&c, "material (bc7)");
+                    let pair = self.materials.get_mut(&k).expect("checked");
+                    let old = if matches!(slot, Slot::Normal(_)) { std::mem::replace(&mut pair.0, img) } else { std::mem::replace(&mut pair.1, img) };
+                    self.forget_material(k);
+                    self.slots[self.cur].garbage.images.push(old);
+                }
+                _ => {}
+            }
+        }
     }
 
     pub fn has_material(&self, key: u64) -> bool {
@@ -492,6 +570,7 @@ impl Dx12Native {
     }
 
     pub fn drop_texture(&mut self, key: u64) {
+        self.pack.forget(key);
         if let Some(old) = self.textures.remove(&key) {
             self.forget_image(old.raw.as_raw() as usize);
             self.slots[self.cur].garbage.images.push(old);
@@ -540,6 +619,7 @@ impl Dx12Native {
         }
         slot.pool_at = 0;
         slot.garbage = Garbage::default();
+        self.poll_pack();
     }
 
     /// Persistent path: a kept table from the never-reset pools.
@@ -1220,7 +1300,7 @@ fn record_uploads(cl: &ID3D12GraphicsCommandList, uploads: &[Upload]) {
             Upload::Buffer { src, dst, size } => unsafe {
                 cl.CopyBufferRegion(dst, 0, &src.raw, 0, *size);
             },
-            Upload::Image { src, dst } => {
+            Upload::Image { src, dst, format } => {
                 rhi_dx12::cmd::transition_raw(cl, dst, Use::UNDEFINED, Use::COPY_DST);
                 for (level, (buf, w, h, pitch)) in src.iter().enumerate() {
                     let to = D3D12_TEXTURE_COPY_LOCATION {
@@ -1237,7 +1317,7 @@ fn record_uploads(cl: &ID3D12GraphicsCommandList, uploads: &[Upload]) {
                             PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                                 Offset: 0,
                                 Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                                    Format: *format,
                                     Width: *w,
                                     Height: *h,
                                     Depth: 1,

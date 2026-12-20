@@ -26,6 +26,7 @@ sor-enhance.workspace = true
 sor-extract.workspace = true
 sor-vu1 = { path = "../../crates/sor-vu1" }
 sor-native.workspace = true
+sor-texcomp = { path = "../../crates/sor-texcomp" }
 rhi-vk = { path = "../../crates/rhi-vk" }
 # VR headsets (OpenXR, loaded at run time).
 sor-vr = { path = "../../crates/sor-vr" }

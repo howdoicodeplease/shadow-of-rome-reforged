@@ -1,0 +1,17 @@
+[package]
+name = "sor-texcomp"
+description = "GPU block compression (BC7) for texture-pack textures, with an on-disk cache and background encoder threads."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+# Intel ISPC texture compressor (prebuilt kernels for Windows MSVC, Linux,
+# macOS; no ISPC needed at build time).
+intel_tex_2 = "0.5"
+zstd = "0.13"
+bcdec_rs = "0.2"
+png = "0.18"
+twox-hash = { version = "2", default-features = false, features = ["xxhash3_64"] }
+

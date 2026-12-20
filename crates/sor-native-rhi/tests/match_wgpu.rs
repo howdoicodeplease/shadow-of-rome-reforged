@@ -1385,3 +1385,100 @@ fn vulkan_motion_vectors_like_wgpu() {
     drop(r);
 }
 
+
+/// A 64x64 pack-sized stand-in for `checker`: smooth colours, opaque and
+/// half alpha, so BC7 keeps it close.
+fn pack_colour() -> Vec<u8> {
+    let mut t = Vec::new();
+    for y in 0..64u32 {
+        for x in 0..64u32 {
+            let on = (x / 8 + y / 8) % 2 == 0;
+            t.extend_from_slice(&if on { [250 - x as u8, 40 + y as u8, 10, 0x80] } else { [20, 200 - y as u8, 90 + x as u8, 0x40] });
+        }
+    }
+    t
+}
+
+fn pack_picture(sh: &Shared, r: &mut sor_native_rhi::vk::VkNative) -> Vec<u8> {
+    let (dev, q) = (&sh.device, &sh.queue);
+    let t = target(dev, q);
+    for item in &scene() {
+        let mut enc = dev.create_command_encoder(&Default::default());
+        pass(&mut enc, &t.cv, &t.dv, false);
+        let vt = sor_native_rhi::vk::VkTarget { color: &t.color, color_view: &t.cv, depth: Some((&t.depth, &t.dv)), motion: None, t: rhi_target() };
+        let cb = r.encode(&vt, &[item]).expect("recorded");
+        let i = q.submit([enc.finish(), cb]);
+        r.submitted(&i);
+    }
+    read(dev, q, &t.color)
+}
+
+/// Texture compression (`sor-texcomp`, F1 "Texture compression"): a pack
+/// colour's first upload is RGBA8 (the same picture as a plain upload),
+/// its BC7 copy is swapped in once the encoder thread has cached it (the
+/// picture stays close), the next upload reads the cache, and turning the
+/// setting off drops it so it is uploaded again as RGBA8.
+#[test]
+fn vulkan_pack_textures_compress() {
+    let Some(sh) = open_vk() else { return };
+    if !sh.ctx.texture_compression_bc {
+        eprintln!("device without BC textures: skipped");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("sor-texcomp-vk-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::env::set_var("SOR_TEXCACHE_DIR", &dir);
+    let mk = |sh: &Shared| {
+        let mut r = sor_native_rhi::vk::VkNative::new(sh.ctx.clone(), sh.device.clone()).expect("native vk");
+        r.upload_mesh(MeshKey { addr: 0x10_0000, generation: 0 }, &model_mesh());
+        r.upload_mesh(BIG, &big_mesh());
+        r.upload_stage_mesh(MeshKey { addr: 0x20_0000, generation: 0 }, &stage_mesh());
+        r
+    };
+    let mut plain = mk(&sh);
+    plain.upload_texture(TEX, 64, 64, &pack_colour());
+    let want = pack_picture(&sh, &mut plain);
+    drop(plain);
+
+    let mut r = mk(&sh);
+    r.upload_pack_texture(TEX, 64, 64, &pack_colour());
+    compare(&want, &pack_picture(&sh, &mut r), "first upload (RGBA8 while compressing)");
+    // The encoder thread caches it; the next frame swaps it in.
+    let t = std::time::Instant::now();
+    while sor_texcomp::queued() > 0 {
+        assert!(t.elapsed().as_secs() < 60, "never compressed");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    r.end_frame();
+    let before = sor_texcomp::STATS.gpu_bytes.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(before > 0, "the BC7 copy was uploaded");
+    let got = pack_picture(&sh, &mut r);
+    // The target is RGBA16F: compare values, not bytes.
+    let half = |b: &[u8]| -> f32 {
+        let h = u16::from_le_bytes([b[0], b[1]]) as u32;
+        let (e, m) = ((h >> 10) & 0x1f, h & 0x3ff);
+        let v = if e == 0 { m as f32 / 1024.0 * 2f32.powi(-14) } else { (1.0 + m as f32 / 1024.0) * 2f32.powi(e as i32 - 15) };
+        if h & 0x8000 != 0 { -v } else { v }
+    };
+    let worst = want.chunks(2).zip(got.chunks(2)).map(|(a, b)| (half(a) - half(b)).abs()).fold(0f32, f32::max);
+    let differ = want.chunks(8).zip(got.chunks(8)).filter(|(a, b)| a != b).count();
+    eprintln!("BC7 vs RGBA8: {differ} pixels differ, worst channel {:.1}/255", worst * 255.0);
+    assert!(worst * 255.0 <= 24.0, "compressed picture strays: worst {:.1}/255", worst * 255.0);
+    // A fresh renderer (next game start) reads the cache straight away.
+    let mut again = mk(&sh);
+    again.upload_pack_texture(TEX, 64, 64, &pack_colour());
+    assert!(sor_texcomp::STATS.gpu_bytes.load(std::sync::atomic::Ordering::Relaxed) > before, "cache hit uploads BC7");
+    assert_eq!(pack_picture(&sh, &mut again), got, "cache copy = swapped copy");
+    // Setting off: dropped, then uploaded as RGBA8 again by the renderer.
+    sor_texcomp::set_on(false);
+    again.end_frame();
+    assert!(!again.has_texture(TEX), "dropped for re-upload");
+    again.upload_pack_texture(TEX, 64, 64, &pack_colour());
+    compare(&want, &pack_picture(&sh, &mut again), "setting off");
+    sor_texcomp::set_on(true);
+    for _ in 0..4 {
+        r.end_frame();
+        again.end_frame();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
