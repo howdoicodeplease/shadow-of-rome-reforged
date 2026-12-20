@@ -24,9 +24,10 @@ pub const NATIVE_ALL: &str =
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Renderer {
     /// The PS2 graphics translation (GS emulation on the GPU).
-    #[default]
     Ps2,
-    /// The new native PC renderer for the systems in `native_systems`.
+    /// The new native PC renderer for the systems in `native_systems`
+    /// (the default: the modern choice; PS2 path is under F1 > Advanced).
+    #[default]
     Native,
 }
 
@@ -321,9 +322,11 @@ mod tests {
     }
 
     #[test]
-    fn defaults_are_the_ps2_path() {
+    fn defaults_are_the_native_renderer() {
         let c = run(&Saved::default(), &[], &[]);
-        assert_eq!(c, Choice { native: None, api: Api::Auto, debug: false, render_stats: false });
+        assert_eq!(c, Choice { native: Some(NATIVE_ALL.to_string()), api: Api::Auto, debug: false, render_stats: true });
+        let ps2 = Saved { renderer: Renderer::Ps2, ..Saved::default() };
+        assert_eq!(run(&ps2, &[], &[]).native, None);
     }
 
     #[test]

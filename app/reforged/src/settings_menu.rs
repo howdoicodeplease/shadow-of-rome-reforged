@@ -90,10 +90,10 @@ const INK: Rgba = rgb(0x2a1a0d, 1.0);
 /// A row's bar.
 const BAR: Rgba = rgb(0x7a6652, 0.55);
 
-const TABS: [&str; 7] = ["Display", "Keyboard", "Controller", "Game", "Audio", "Extras", "Cheats"];
+const TABS: [&str; 8] = ["Display", "Keyboard", "Controller", "Game", "Audio", "Extras", "Cheats", "Advanced"];
 /// The order the tabs are shown in (indices into `TABS`): the game's own
 /// options first, then picture, sound and controls.
-const ORDER: [usize; 7] = [3, 0, 4, 1, 2, 5, 6];
+const ORDER: [usize; 8] = [3, 0, 4, 1, 2, 5, ADVANCED_TAB, 6];
 
 /// Where tab `t` (index into `TABS`) is shown.
 fn tab_pos(t: usize) -> usize {
@@ -105,6 +105,9 @@ const EXTRAS_TAB: usize = 5;
 const AUDIO_TAB: usize = 4;
 /// The Cheats tab (`crate::cheats`).
 pub const CHEATS_TAB: usize = 6;
+/// The Advanced tab: original-behaviour and technical switches few
+/// players change (`advanced_group`), moved out of the other tabs.
+const ADVANCED_TAB: usize = 7;
 
 /// The game's own Options page, first in the row of tabs when the PC
 /// pages are opened from it.
@@ -261,6 +264,8 @@ enum Item {
     Inbetween,
     /// In-between frames drawn free or fitted (`Display::free_frames`).
     FrameTiming,
+    /// Game stays at 60 when the GPU is behind (`Display::keep_speed`).
+    KeepSpeed,
     /// DLSS frame generation off / 2x / 3x / 4x (`Display::frame_gen`).
     FrameGen,
     /// 3D drawn the PC way or the original way (`Display::pc_frame`).
@@ -410,7 +415,65 @@ const PERCENTS: [Item; 6] = [Item::Taken, Item::Dealt, Item::Health, Item::Crowd
 
 /// The rows of tab `tab`, sorted into their groups (`regroup`).
 fn items(tab: usize) -> Vec<Item> {
-    regroup(tab, base_items(tab))
+    if tab == ADVANCED_TAB {
+        return advanced_items();
+    }
+    let v: Vec<Item> = regroup(tab, base_items(tab)).into_iter().filter(|&x| advanced_group(x).is_none()).collect();
+    drop_empty_groups(v)
+}
+
+/// The Advanced tab's group for a row that lives there (None: the row
+/// stays on its own tab). These are the switches back to the PS2's own
+/// behaviour that few players turn on again, and technical renderer
+/// switches; each keeps its modern choice as the default. A NEW ROW that
+/// only exists for purists or for testing belongs here too.
+fn advanced_group(item: Item) -> Option<&'static str> {
+    use Item::*;
+    Some(match item {
+        SeamlessTravel | InstantFades | FastTransitions | FastDecompress | SkipLogos | CardMessages => "Loading",
+        Skip | MoreSaves => "Cutscenes and saves",
+        Confirm | OptionsScreen | Text | Shape2d | TitleScreen | Menus | Movies | HudStyle => "Menus and screens",
+        Hz | Delta => "Game speed",
+        GfxRenderer | GfxApi | HudRenderer | TextureSource | Renderer3d | Meshlets | DebugTools => "Renderer",
+        StableLighting | DynShadows | OpacityMicromaps => "Ray tracing tuning",
+        _ => return None,
+    })
+}
+
+/// Advanced tab groups, in the order shown.
+const ADVANCED_GROUPS: &[&str] = &["Loading", "Cutscenes and saves", "Menus and screens", "Game speed", "Renderer", "Ray tracing tuning"];
+
+/// The Advanced tab: the rows `advanced_group` takes from the Game,
+/// Display, Extras and Audio tabs, in their groups.
+fn advanced_items() -> Vec<Item> {
+    let mut groups: Vec<(&str, Vec<Item>)> = ADVANCED_GROUPS.iter().map(|&g| (g, Vec::new())).collect();
+    for tab in [3, 0, EXTRAS_TAB, AUDIO_TAB] {
+        for it in regroup(tab, base_items(tab)) {
+            if let Some(g) = advanced_group(it) {
+                if let Some(x) = groups.iter_mut().find(|x| x.0 == g) {
+                    if !x.1.contains(&it) {
+                        x.1.push(it);
+                    }
+                }
+            }
+        }
+    }
+    groups.into_iter().filter(|g| !g.1.is_empty()).flat_map(|(g, rows)| std::iter::once(Item::Header(g)).chain(rows)).collect()
+}
+
+/// Drops headers with no rows under them.
+fn drop_empty_groups(v: Vec<Item>) -> Vec<Item> {
+    let mut out: Vec<Item> = Vec::with_capacity(v.len());
+    for it in v {
+        if matches!(it, Item::Header(_)) && matches!(out.last(), Some(Item::Header(_))) {
+            out.pop();
+        }
+        out.push(it);
+    }
+    if matches!(out.last(), Some(Item::Header(_))) {
+        out.pop();
+    }
+    out
 }
 
 /// Display tab groups, in the order shown.
@@ -456,7 +519,7 @@ fn group_of(tab: usize, item: Item) -> Option<&'static str> {
     match tab {
         0 => Some(match item {
             Mode | Resolution | Aspect | HudArea | Shape2d | Fov | Cutscenes | Menus | TitleScreen | Movies | Text => "Screen",
-            Fps | FpsGraph | FpsCap | VSync | Inbetween | FrameTiming | FrameGen => "Frame rate",
+            Fps | FpsGraph | FpsCap | VSync | Inbetween | FrameTiming | KeepSpeed | FrameGen => "Frame rate",
             HudRenderer | HudStyle | TextureSource | Renderer3d | Meshlets => "Renderer",
             SetupPreset | GfxPreset | GfxQuality => "Graphics preset",
             AntiAliasing | Upscaling | Sharpening => "Anti-aliasing",
@@ -591,7 +654,8 @@ fn needs(item: Item, ctx: &Ctx) -> Option<&'static str> {
     match item {
         RayTracingStyle | DynamicLights if !rt => Some("Ray tracing"),
         OpacityMicromaps if !rt && !pt => Some("Ray tracing or Path tracing"),
-        RayReconstruction | RadianceCache | BlueNoise | ReflectionReuse | SkinScattering | FireArea if !pt => Some("Path tracing"),
+        SkinScattering if !pt && !rt => Some("Ray tracing or Path tracing"),
+        RayReconstruction | RadianceCache | BlueNoise | ReflectionReuse | FireArea if !pt => Some("Path tracing"),
         FireFlicker if (d.dyn_lights == 0 || !rt) && !pt => Some("Dynamic lights or Path tracing"),
         DynShadows | LampBrightness if d.dyn_lights == 0 || !rt => Some("Dynamic lights"),
         EyeGloss | Sweat | SkinBlood | StrandHair if !d.materials => Some("Material shading"),
@@ -643,13 +707,14 @@ const SETUP_ROWS: &[(Item, [Option<&str>; 5])] = {
         // Display.
         (Item::Movies, [Some("Original"), N, N, N, N]),
         (Item::HudStyle, all("Exact", "Modern")),
+        (Item::KeepSpeed, all("Off", "On")),
         (Item::StableLighting, all("Off", "On")),
         (Item::DynShadows, [N, N, Some("Fast"), Some("Fast"), Some("Full")]),
         (Item::OpacityMicromaps, [N, N, Some("On"), Some("On"), Some("On")]),
         (Item::RadianceCache, [N, N, N, N, Some("On")]),
         (Item::BlueNoise, [N, N, N, N, Some("On")]),
         (Item::ReflectionReuse, [N, N, N, N, Some("On")]),
-        (Item::SkinScattering, [N, N, N, N, Some("On")]),
+        (Item::SkinScattering, [Some("Off"), N, Some("On"), Some("On"), Some("On")]),
         (Item::FireArea, [N, N, N, N, Some("On")]),
         (Item::SkinBlood, all("Off", "Light")),
         (Item::StrandHair, [Some("Off"), Some("Off"), Some("On"), Some("On"), Some("On")]),
@@ -861,7 +926,7 @@ fn base_items(tab: usize) -> Vec<Item> {
     use Item::*;
     match tab {
         0 => {
-            let mut v = vec![Header("Screen"), Mode, Resolution, Aspect, HudArea, Shape2d, Fov, Cutscenes, Menus, TitleScreen, Movies, Text, HudRenderer, HudStyle, TextureSource, Fps, FpsGraph, FpsCap, VSync, Inbetween, FrameTiming, Renderer3d, Meshlets, Header("Ray tracing"), RayTracing, RayTracingStyle, PathTracing, RayReconstruction, Parallax, Materials, EyeGloss, Sweat, SkinBlood, StrandHair, HdModels, OctavianusLook, Header("Anti-aliasing"), AntiAliasing, Upscaling, Sharpening, Header("Light and colour"), ToneMapping, AutoExposure, Fog, VolumetricLight, CloudShadows, Hdr, HdrBrightness, Header("World"), DrawDistance, Shadows, ShadowOverlap, Bodies, BloodPools, Footprints, Dust, WetSurfaces];
+            let mut v = vec![Header("Screen"), Mode, Resolution, Aspect, HudArea, Shape2d, Fov, Cutscenes, Menus, TitleScreen, Movies, Text, HudRenderer, HudStyle, TextureSource, Fps, FpsGraph, FpsCap, VSync, Inbetween, FrameTiming, KeepSpeed, Renderer3d, Meshlets, Header("Ray tracing"), RayTracing, RayTracingStyle, PathTracing, RayReconstruction, Parallax, Materials, EyeGloss, Sweat, SkinBlood, StrandHair, HdModels, OctavianusLook, Header("Anti-aliasing"), AntiAliasing, Upscaling, Sharpening, Header("Light and colour"), ToneMapping, AutoExposure, Fog, VolumetricLight, CloudShadows, Hdr, HdrBrightness, Header("World"), DrawDistance, Shadows, ShadowOverlap, Bodies, BloodPools, Footprints, Dust, WetSurfaces];
             // Upscaled texture set, first in World (its own line, so other rows' edits merge).
             if let Some(i) = v.iter().position(|x| matches!(x, DrawDistance)) {
                 v.insert(i, Textures);
@@ -973,6 +1038,7 @@ fn base_items(tab: usize) -> Vec<Item> {
             }
             v
         }
+        ADVANCED_TAB => Vec::new(),
         CHEATS_TAB => crate::cheats::ROWS.iter().map(|r| if r.kind == crate::cheats::Kind::Header { Header(r.label) } else { CheatRow(r.id) }).collect(),
         AUDIO_TAB => {
             let mut v = vec![Header("Output"), AudioDevice, Header("Volume")];
@@ -1710,6 +1776,7 @@ impl SettingsMenu {
             }
             Item::Inbetween => d.inbetween = !d.inbetween,
             Item::FrameTiming => d.free_frames = !d.free_frames,
+            Item::KeepSpeed => d.keep_speed = !d.keep_speed,
             Item::Renderer3d => {
                 d.pc_frame = !d.pc_frame;
                 fx.hud = true;
@@ -1721,6 +1788,18 @@ impl SettingsMenu {
             Item::PathTracing => {
                 d.path_tracing = !d.path_tracing;
                 fx.rt = true;
+                // Path tracing at the full output size (anti-aliasing off or
+                // TAA: no upscaler) costs ~4x a 4K frame (about 20 fps on an
+                // RTX 5080): turning it on picks DLSS at Performance, which
+                // the row's help names; the rows stay free to change.
+                use sor_render::{AntiAliasing as Aa, UpscaleQuality as Q};
+                if d.path_tracing && !matches!(d.anti_aliasing, Aa::Dlss | Aa::Fsr | Aa::Xess | Aa::Fsr1) {
+                    d.anti_aliasing = Aa::Dlss;
+                    if matches!(d.upscaling, Q::Native | Q::Quality | Q::Balanced) {
+                        d.upscaling = Q::Performance;
+                    }
+                    self.say("Path tracing on: anti-aliasing set to DLSS, upscaling to Performance (path tracing at full size is about 4x slower).");
+                }
             }
             Item::RayReconstruction => {
                 d.ray_reconstruction = !d.ray_reconstruction;
@@ -3735,6 +3814,7 @@ fn save(item: Item, ctx: &mut Ctx) {
         | Item::VSync
         | Item::Inbetween
         | Item::FrameTiming
+        | Item::KeepSpeed
         | Item::Renderer3d
         | Item::Meshlets
         | Item::RayTracing
@@ -3879,6 +3959,7 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::VSync => "VSync".into(),
         Item::Inbetween => "In-between frames".into(),
         Item::FrameTiming => "Frame timing".into(),
+        Item::KeepSpeed => "Keep game speed".into(),
         Item::Renderer3d => "3D renderer".into(),
         Item::Meshlets => "Meshlets".into(),
         Item::RayTracing => "Ray tracing".into(),
@@ -4088,6 +4169,7 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         Item::VSync => d.vsync.label().into(),
         Item::Inbetween => on_off(d.inbetween),
         Item::FrameTiming => if d.free_frames { "Free" } else { "Fit" }.into(),
+        Item::KeepSpeed => on_off(d.keep_speed),
         Item::Renderer3d => if d.pc_frame { "PC" } else { "Original" }.into(),
         Item::Meshlets => if d.meshlets { "On" } else { "Off" }.into(),
         Item::RayTracing => ["Off", "Shadows", "Medium", "High", "Ultra"][d.ray_tracing.min(4) as usize].into(),
@@ -4388,8 +4470,8 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::CloudShadows => "Slow-moving shadows of clouds drifting over the ground and walls outdoors, and the same clouds dimming the light in the fog. Needs the Vulkan or Direct3D 12 renderer.".into(),
         Item::Materials => "Shades characters, weapons, floors and walls with full materials: bumps from normal maps, soft light through skin (subsurface scattering), shine on metal, leather and stone, and darker cracks. Needs the material pack from Make materials.bat and the Vulkan or DX12 renderer. Off draws them exactly as the game does; the Original effects preset turns it off.".into(),
         Item::Parallax => "Gives floors and walls real depth: sand, stone and brick show relief that shifts with the camera (parallax occlusion mapping). Uses a texture pack's height maps, or reads them from the textures. Native renderer only; the Original effects preset turns it off.".into(),
-        Item::PathTracing => "Lights the 3D with path tracing: the sun, torches and other lights cast real shadows from everything, light bounces between surfaces and shiny parts get traced reflections. It replaces the game's own lighting, so it looks less like the original. Needs a GPU with ray tracing (Vulkan for now); heavy. Off keeps the original lighting.".into(),
-        Item::SkinScattering => "Path tracing lets light soak into skin and come out a little further on: for each skin pixel it traces short rays to nearby points on the surface, with red travelling furthest, as in real skin. Shadow edges on faces and arms turn soft and warm (light shining through thin parts like ears is not done yet). On: real skin's distances. Strong: three times further, which shows more at the game's camera distances. Needs the skin maps of the material pack (mods\\pbr-materials). Off: skin lit like any other surface. Only matters with Path tracing on.".into(),
+        Item::PathTracing => "Lights the 3D with path tracing: the sun, torches and other lights cast real shadows from everything, light bounces between surfaces and shiny parts get traced reflections. It replaces the game's own lighting, so it looks less like the original. Needs a GPU with ray tracing; heavy. Turning it on sets anti-aliasing to DLSS and upscaling to Performance: with anti-aliasing Off or TAA it traces every pixel of the full screen, about 4x slower. Off keeps the original lighting.".into(),
+        Item::SkinScattering => "Path tracing lets light soak into skin and come out a little further on: for each skin pixel it traces short rays to nearby points on the surface, with red travelling furthest, as in real skin. Shadow edges on faces and arms turn soft and warm (light shining through thin parts like ears is not done yet). On: real skin's distances. Strong: three times further, which shows more at the game's camera distances. Needs the skin maps of the material pack (mods\\pbr-materials). With regular ray tracing (path tracing off) skin gets the same soft, warm shadow edges from the traced shadows, and is shaded as rough skin, never as metal. Off: skin lit like any other surface.".into(),
         Item::ReflectionReuse => "Path tracing lets each glossy reflection (polished metal, wet stone, armour) reuse the reflected paths it found last frame, re-weighted for this frame's view (ReSTIR path reuse). Same reflections on average with less flicker and noise, for a small cost (a few more textures read and written). Mirror-like surfaces are left as they are. Off: each frame's reflection rays alone. Only matters with Path tracing on.".into(),
         Item::OpacityMicromaps => "Ray tracing marks which parts of see-through models (hair, banners, crowd cards, grates) are solid or empty, once per model, so the graphics card skips them itself instead of asking the shader for the texture at every hit. Same picture, faster rays. Needs Vulkan and a card that supports it (for example NVIDIA RTX 40 and 50 series); elsewhere it does nothing. Off: every hit on those models is checked in the shader, as before.".into(),
         Item::BlueNoise => "Path tracing spreads its first random choices per pixel (bounce and reflection directions, which light to sample, soft-shadow jitter) as blue noise across the screen and over frames, instead of plain random. The light is the same on average; the leftover noise is finer and evenly spread, so the denoiser (or Ray Reconstruction) gets a cleaner, steadier picture. Off: plain random, as before. Only matters with Path tracing on.".into(),
@@ -4408,6 +4490,7 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::RayTracing => "Ray-traced lighting on characters and levels, drawn over the game's own light. Shadows: characters cast real shadows. Medium adds ambient occlusion. High adds bounce light, reflections and PBR highlights. Ultra traces at full resolution. Needs a GPU with ray tracing; the game itself is unchanged.".into(),
         Item::Meshlets => "On splits big level pieces into small clusters of 64 triangles and lets the GPU skip the ones that are off screen, so less is drawn. Off draws every piece whole. The picture is the same either way. Vulkan only; Direct3D 12 always draws whole pieces.".into(),
         Item::FrameTiming => "Free: like other PC games, every frame shown is drawn for its own moment, one after another as fast as your PC allows, and none waits for room between the game's frames. The picture is about one game frame (17 ms) behind the game. Fit: the game's frame is shown at once and in-between frames are only added where they fit before the next one (the old way).".into(),
+        Item::KeepSpeed => "On: when your GPU can't draw 60 frames a second, the game itself still runs at full speed and the frames it can't keep up with are skipped, like other PC games. Off: the game slows down with the GPU, as the PS2 did.".into(),
         Item::Renderer3d => "PC draws each game frame's 3D into a picture of its own, the size of your screen, so in-between frames only redraw the 3D (much cheaper, so more of them fit). Original draws into the PS2's frame buffers as before. Both look the same; scenes the PC way cannot draw yet fall back to Original by themselves.".into(),
         Item::Inbetween => "Adds frames between the game's 60 a second, on top of the game's own: characters, level and camera are moved to the moment shown, the HUD stays as the game drew it. The frame rate goes above 60 as far as your GPU allows (Frame rate cap limits it). The game itself always runs at 60, exactly as before.".into(),
         Item::VSync => "Off shows each frame at once (lowest delay, may tear). On waits for the screen. Fast never tears and never waits: the newest frame is shown at each refresh.".into(),
@@ -4700,7 +4783,7 @@ mod tests {
 
     #[test]
     fn every_row_has_a_setup_value() {
-        for tab in [0usize, 3, EXTRAS_TAB] {
+        for tab in [0usize, 3, EXTRAS_TAB, ADVANCED_TAB] {
             for it in items(tab) {
                 let set = SETUP_ROWS.iter().any(|r| r.0 == it);
                 assert!(set || setup_keeps(it) || gfx_preset_sets(it), "{it:?} (tab {tab}): add it to SETUP_ROWS, setup_keeps or gfx_preset");
@@ -4741,10 +4824,10 @@ mod tests {
         for tab in 0..TABS.len() {
             let raw = base_items(tab);
             let got = items(tab);
-            let rows = |v: &[Item]| v.iter().filter(|x| !matches!(x, Item::Header(_))).count();
-            assert_eq!(rows(&raw), rows(&got), "tab {tab}");
+            let adv = items(ADVANCED_TAB);
             for x in raw.iter().filter(|x| !matches!(x, Item::Header(_))) {
-                assert!(got.contains(x), "tab {tab} lost {x:?}");
+                assert!(got.contains(x) || (advanced_group(*x).is_some() && adv.contains(x)), "tab {tab} lost {x:?}");
+                assert!(!(got.contains(x) && advanced_group(*x).is_some()), "tab {tab} still shows advanced {x:?}");
             }
             // No empty group, no group twice.
             let gs = groups(&got);
@@ -4836,7 +4919,8 @@ mod tests {
         save(Item::GfxRenderer, &mut ctx);
         let dir = std::env::temp_dir().join(format!("sor-settings-renderer-{}", std::process::id()));
         let back = Display::load(&dir);
-        assert_eq!(back.startup.renderer, crate::startup::Renderer::Native);
+        // Native is the default; one step is the PS2 path.
+        assert_eq!(back.startup.renderer, crate::startup::Renderer::Ps2);
         // Greyed out (Vulkan only) until DirectX 12 is ready.
         let api = if crate::startup::DX12_READY { crate::startup::Api::Vulkan } else { crate::startup::Api::Auto };
         assert_eq!(back.startup.api, api);
@@ -4931,6 +5015,7 @@ mod tests {
             (0, None, Item::RadianceCache, "display-path-tracing", Model::None, 0),
             (0, None, Item::GameFx(0), "display-game-fx", Model::None, 0),
             (CHEATS_TAB, None, Item::CheatRow(crate::cheats::Id::DemiGod), "cheats", Model::None, 0),
+            (ADVANCED_TAB, None, Item::FastDecompress, "advanced", Model::None, 0),
             (CHEATS_TAB, None, Item::CheatRow(crate::cheats::Id::Speed), "cheats-fun", Model::None, 0),
         ] {
             po.model = model;
