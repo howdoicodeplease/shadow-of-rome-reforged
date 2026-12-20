@@ -578,6 +578,10 @@ impl ChapterScreen {
 }
 
 pub struct CoopMenu {
+    /// The first arena's tutorial boxes kept closed while a wave run is on.
+    tips: sor_machine::arena_tips::Handle,
+    /// F1 > Extras: show them anyway.
+    pub arena_tips_shown: bool,
     pub title: TitleHandle,
     pub modes: ModeHandle,
     debug: sor_machine::debug::Handle,
@@ -668,7 +672,10 @@ impl CoopMenu {
         coop_look::lock(&look).parts = coop_look::AGRIPPA_ARMOUR;
         let trial = trial::install(m, modes.clone());
         let mix = arena_mix::install(m, modes.clone());
+        let (tips, _) = sor_machine::arena_tips::install(m);
         CoopMenu {
+            tips,
+            arena_tips_shown: false,
             trial,
             mix,
             mix_opts: MixOpts::default(),
@@ -777,21 +784,7 @@ impl CoopMenu {
         self.at_title = at_main;
         // A run is over once the title's menu is back.
         if at_main && self.in_run {
-            self.in_run = false;
-            self.session = false;
-            self.solo = false;
-            self.chosen = None;
-            self.names = Default::default();
-            self.online_names = false;
-            self.results = None;
-            if std::mem::take(&mut self.trial_run) {
-                trial::lock(&self.trial).stop();
-            }
-            arena_mix::lock(&self.mix).stop();
-            coop_stats::lock(&self.stats).reset();
-            self.modes.lock().unwrap_or_else(|e| e.into_inner()).reset();
-            self.debug.lock().unwrap_or_else(|e| e.into_inner()).start = None;
-            println!("reforged: co-op mode over (back on the title)");
+            self.end_run();
         }
         if !at_main && self.session && !self.in_run {
             self.in_run = true;
@@ -945,6 +938,33 @@ impl CoopMenu {
         }
     }
 
+    /// A mode run ends: back to no mode, nothing kept but the records.
+    fn end_run(&mut self) {
+        self.in_run = false;
+        self.session = false;
+        self.solo = false;
+        self.chosen = None;
+        self.names = Default::default();
+        self.online_names = false;
+        self.results = None;
+        if std::mem::take(&mut self.trial_run) {
+            trial::lock(&self.trial).stop();
+        }
+        arena_mix::lock(&self.mix).stop();
+        coop_stats::lock(&self.stats).reset();
+        self.modes.lock().unwrap_or_else(|e| e.into_inner()).reset();
+        self.debug.lock().unwrap_or_else(|e| e.into_inner()).start = None;
+        println!("reforged: co-op mode over (back on the title)");
+    }
+
+    /// The title's Press Start screen is up: a mode run that went back to
+    /// the title (pause menu, game over) is over, before its menu returns.
+    pub fn title_press_seen(&mut self) {
+        if self.in_run {
+            self.end_run();
+        }
+    }
+
     fn close(&mut self) {
         self.open = false;
         self.assign = None;
@@ -1035,6 +1055,9 @@ impl CoopMenu {
 
     /// Once a frame: kills counting, the kills card, armour colours.
     fn extras_frame(&mut self) {
+        // Wave runs start in the story's first arena: its tutorial boxes
+        // stay closed there (F1 > Extras can show them).
+        self.tips.set(self.in_run && !self.arena_tips_shown && self.mode() == Mode::Waves);
         let players = self.names.iter().filter(|n| n.is_some()).count().max(1) as u8;
         let (seq, last, total) = {
             let mut st = coop_stats::lock(&self.stats);

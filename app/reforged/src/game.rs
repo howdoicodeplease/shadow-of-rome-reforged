@@ -1881,6 +1881,7 @@ impl Game {
                     trial: self.display.modern.trial_title && local,
                 };
                 cm.set_offer(offer, starting);
+                cm.arena_tips_shown = self.display.modern.arena_tips;
                 cm.extras = crate::coop_menu::Extras {
                     kills: self.controls.coop_kills,
                     colours: self.controls.coop_colours,
@@ -3102,6 +3103,13 @@ impl Game {
                 }
             }
             self.title_shown = (true, press);
+            // Back at Press Start: a mode run (Endless Arena...) is over,
+            // its wave banner goes.
+            if press {
+                if let Some(cm) = self.coop_menu.as_mut() {
+                    cm.title_press_seen();
+                }
+            }
         } else {
             self.title_shown = (false, false);
         }

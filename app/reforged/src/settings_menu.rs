@@ -881,6 +881,7 @@ const SETUP_ROWS: &[(Item, [Option<&str>; 5])] = {
         (Item::ExRow(crate::modern::Id::MixPlaces), all("Off", "On")),
         (Item::ExRow(crate::modern::Id::MixWeather), all("Off", "On")),
         (Item::ExRow(crate::modern::Id::MixMods), all("Off", "On")),
+        (Item::ExRow(crate::modern::Id::ArenaTips), [Some("On"), Some("Off"), Some("Off"), Some("Off"), Some("Off")]),
     ]
 };
 

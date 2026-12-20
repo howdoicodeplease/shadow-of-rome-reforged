@@ -409,6 +409,14 @@ fn main() {
         h.lock().expect("mode").test_reach = std::env::var_os("SOR_PVP_REACH").is_some();
         Some(h)
     });
+    // SOR_ARENA_TIPS=0: the first arena's tutorial boxes stay closed (as
+    // in the PC's arena modes); =1: the hook installed but off. The count
+    // is printed at the end.
+    let arena_tips = std::env::var("SOR_ARENA_TIPS").ok().and_then(|v| {
+        let (h, n) = sor_machine::arena_tips::install(boot.machine()?);
+        h.set(v == "0");
+        Some((h, n))
+    });
     // SOR_COOP_STATS=1 (2 = also log every hit): kills per player.
     let coop_stats = std::env::var("SOR_COOP_STATS").ok().and_then(|v| {
         let h = sor_machine::coop_stats::install(boot.machine()?);
@@ -1207,6 +1215,9 @@ fn main() {
     }
     let secs = t0.elapsed().as_secs_f64();
     println!("--- {} frames in {secs:.2}s; state {:?}", boot.frames, boot.state);
+    if let Some((_, n)) = &arena_tips {
+        println!("ARENA-TIPS kept closed: {}", n.load(std::sync::atomic::Ordering::Relaxed));
+    }
     println!("GS/VIF packets: {packets}, {packet_bytes} bytes");
     if let Some(m) = boot.machine() {
         let k = &m.plat.kernel;

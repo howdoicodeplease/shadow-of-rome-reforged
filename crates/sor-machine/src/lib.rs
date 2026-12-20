@@ -40,6 +40,7 @@ pub mod coop;
 pub mod coop_title;
 pub mod cheats;
 pub mod coop_modes;
+pub mod arena_tips;
 pub mod trial;
 pub mod arena_mix;
 pub mod parry;

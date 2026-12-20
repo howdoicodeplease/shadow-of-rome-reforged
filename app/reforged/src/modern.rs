@@ -59,6 +59,7 @@ pub enum Id {
     ChapterGo,
     HModes,
     EndlessTitle,
+    ArenaTips,
     ChapterTitle,
     TrialTitle,
     MixPlaces,
@@ -182,6 +183,7 @@ pub const ROWS: &[Row] = &[
     Row { id: Id::ChapterLevel, label: "Difficulty", help: "The difficulty to replay the chapter on. A chapter opens on the difficulty you reached it on and every easier one: reach it on Hard and it replays on Story, Easy, Normal or Hard. As saved: a checkpoint kept before unlocks existed, played on the difficulty inside it (reach the chapter again to open the others). Enemies already standing when the checkpoint was kept keep their old strength; everything after follows the new difficulty.", kind: Kind::Choice(&[]) },
     Row { id: Id::ChapterGo, label: "Play this chapter", help: "Plays the chosen chapter from its start. The run you are in is left as it was saved, and the next save of the replayed chapter goes to a new save file, so it never overwrites the playthrough it came from.", kind: Kind::Action("Start") },
     Row { id: Id::HModes, label: "Extra modes", help: "", kind: Kind::Header },
+    Row { id: Id::ArenaTips, label: "Tutorial boxes in arena modes", help: "The first arena's how-to-play boxes (attack, pick up weapons, throw...) that the story shows in its first fight. Off (default): Endless Arena, Survive Together and the other wave modes start without them. On: they show as in the story. The story itself always shows them (the game's own Tutorial messages option still applies there).", kind: Kind::Toggle },
     Row { id: Id::EndlessTitle, label: "Endless Arena on the title", help: "Adds Endless Arena to the title menu's More Modes screen: you alone in the first arena against waves of gladiators that never end, one more each wave, until you fall. Your best wave is kept. Off: the entry is gone (the co-op modes stay under their own F1 switch).", kind: Kind::Toggle },
     Row { id: Id::ChapterTitle, label: "Chapter select on the title", help: "Adds Chapter Select to the title menu's More Modes screen, the same list and difficulty choice as the rows above. Off: only here in F1.", kind: Kind::Toggle },
     Row { id: Id::TrialTitle, label: "Gladiator's Trial on the title", help: "Adds Gladiator's Trial to the title menu's More Modes screen: endless arena waves, alone or with up to 3 friends, and after each cleared wave every player picks one of three abilities (Flaming Blade, Triple Shot, Iron Skin and more), with a rare pick every 5th. Your best wave is kept. Off: the entry is gone and the game is untouched.", kind: Kind::Toggle },
@@ -262,6 +264,8 @@ pub struct Modern {
     pub mix_places: bool,
     pub mix_weather: bool,
     pub mix_mods: bool,
+    /// The first arena's tutorial boxes in the wave modes.
+    pub arena_tips: bool,
     /// Latest benchmark line.
     pub bench_last: String,
     /// VR headset (OpenXR) at start, world scale (index into
@@ -322,6 +326,7 @@ impl Default for Modern {
             mix_places: true,
             mix_weather: true,
             mix_mods: true,
+            arena_tips: false,
             bench_last: String::new(),
             vr: 2,
             vr_fovea: 1,
@@ -435,6 +440,7 @@ impl Modern {
                 "wave_runs_move" => m.mix_places = on(v),
                 "wave_runs_weather" => m.mix_weather = on(v),
                 "wave_modifiers" => m.mix_mods = on(v),
+                "arena_mode_tutorial" => m.arena_tips = on(v),
                 "subtitle_size" => {
                     let p = v.trim_end_matches('%').trim().parse::<u32>().unwrap_or(100);
                     m.sub_size = SUB_PERCENT.iter().position(|&x| x == p).unwrap_or(0) as u8;
@@ -505,7 +511,9 @@ impl Modern {
              # Wave runs (Endless Arena, Survive Together, Gladiator's Trial): move between arenas every 3 waves, rain/snow, wave modifiers\n\
              wave_runs_move = {}\n\
              wave_runs_weather = {}\n\
-             wave_modifiers = {}\n",
+             wave_modifiers = {}\n\
+             # the first arena's tutorial boxes in the wave modes (off: skipped)\n\
+             arena_mode_tutorial = {}\n",
             self.shake,
             sor_render::access::COLOUR_FILTERS[self.filter as usize % sor_render::access::COLOUR_FILTERS.len()],
             self.filter_strength * 100.0,
@@ -540,6 +548,7 @@ impl Modern {
             oo(self.mix_places),
             oo(self.mix_weather),
             oo(self.mix_mods),
+            oo(self.arena_tips),
         )
     }
 
@@ -585,6 +594,7 @@ impl Modern {
             Id::MixPlaces => b(self.mix_places),
             Id::MixWeather => b(self.mix_weather),
             Id::MixMods => b(self.mix_mods),
+            Id::ArenaTips => b(self.arena_tips),
             Id::Vr => self.vr as f32,
             Id::VrFovea => self.vr_fovea as f32,
             Id::VrScale => self.vr_scale as f32,
@@ -677,6 +687,7 @@ impl Modern {
             Id::MixPlaces => self.mix_places = on,
             Id::MixWeather => self.mix_weather = on,
             Id::MixMods => self.mix_mods = on,
+            Id::ArenaTips => self.arena_tips = on,
             Id::Vr => self.vr = i.min(2) as u8,
             Id::VrFovea => self.vr_fovea = i.min(2) as u8,
             Id::VrTurn => self.vr_turn = i.min(VR_TURNS.len() - 1) as u8,
@@ -810,6 +821,10 @@ mod tests {
         (m.chapter_save, m.endless_title, m.chapter_title) = (false, false, true);
         let n = Modern::parse(&m.to_ini());
         assert_eq!((n.chapter_save, n.endless_title, n.chapter_title), (false, false, true));
+        assert!(!Modern::default().arena_tips, "arena modes skip the tutorial by default");
+        let mut t = Modern::default();
+        t.arena_tips = true;
+        assert!(Modern::parse(&t.to_ini()).arena_tips);
     }
 
     #[test]
