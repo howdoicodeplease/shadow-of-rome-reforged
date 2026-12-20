@@ -533,6 +533,16 @@ impl CallHook for ModeHooks {
         if mode != Mode::Waves {
             return;
         }
+        if call.addr == CHARACTER_SET && call.caller == enemies::APPEND_CHARACTER_SET {
+            // No reinforcements in a wave run: the arena sets them behind a
+            // gate (area 071: in the tunnel past the portcullis) that its
+            // script opens only once it sees the fight end, which here it
+            // never does. They would stand behind the bars for good, so the
+            // field is never clear and the next wave never comes. The waves
+            // take their place (the game checks for none, as in Versus).
+            call.ret = Some((0, Ps2F32::ZERO));
+            return;
+        }
         if call.addr == AREA_INIT {
             let mut s = lock(&self.st);
             s.placed.clear();
