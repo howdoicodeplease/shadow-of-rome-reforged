@@ -80,6 +80,9 @@ impl Buffer {
             _ => D3D12_RESOURCE_STATE_COMMON,
         };
         let desc = buffer_desc(alloc_size, flags);
+        let committed = ctx.wants_committed(&desc, location);
+        let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let kind = if committed { ResourceType::Committed { heap_properties: &props, heap_flags: D3D12_HEAP_FLAG_NONE } } else { ResourceType::Placed };
         let res = ctx
             .allocator
             .lock()
@@ -94,10 +97,13 @@ impl Buffer {
                 castable_formats: &[],
                 clear_value: None,
                 initial_state_or_layout: ResourceStateOrBarrierLayout::ResourceState(state),
-                resource_type: &ResourceType::Placed,
+                resource_type: &kind,
             })
             .map_err(|e| Error::Alloc(e.to_string()))?;
         let raw = res.resource().clone();
+        if committed {
+            ctx.raise_priority(&raw);
+        }
         let mut ptr = std::ptr::null_mut();
         if location != MemoryLocation::GpuOnly {
             let mut p = std::ptr::null_mut();
@@ -283,6 +289,9 @@ impl Image {
         } else {
             ResourceCategory::OtherTexture
         };
+        let committed = ctx.wants_committed(&desc, MemoryLocation::GpuOnly);
+        let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let kind = if committed { ResourceType::Committed { heap_properties: &props, heap_flags: D3D12_HEAP_FLAG_NONE } } else { ResourceType::Placed };
         let res = ctx
             .allocator
             .lock()
@@ -297,10 +306,13 @@ impl Image {
                 castable_formats: &[],
                 clear_value: None,
                 initial_state_or_layout: ResourceStateOrBarrierLayout::ResourceState(D3D12_RESOURCE_STATE_COMMON),
-                resource_type: &ResourceType::Placed,
+                resource_type: &kind,
             })
             .map_err(|e| Error::Alloc(e.to_string()))?;
         let raw = res.resource().clone();
+        if committed {
+            ctx.raise_priority(&raw);
+        }
         let mut img = Self::from_raw(ctx, raw, format, width, height, mips, usage)?;
         img.resource = Some(res);
         Ok(img)

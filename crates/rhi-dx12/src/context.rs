@@ -81,7 +81,46 @@ fn adapter_name(desc: &DXGI_ADAPTER_DESC1) -> String {
     String::from_utf16_lossy(&desc.Description[..n])
 }
 
+/// Resources at least this big get their own heap (committed): placed in
+/// the allocator's shared 256 MB heaps they leave holes that keep whole
+/// heaps alive after they are freed.
+pub(crate) const COMMITTED_MIN: u64 = 16 << 20;
+
+/// `SOR_DX12_COMMITTED=0`: place big resources in shared heaps (old way).
+pub(crate) fn committed_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("SOR_DX12_COMMITTED").is_ok_and(|v| v == "0"))
+}
+
+/// `SOR_DX12_RESIDENCY=0`: leave big resources at normal residency priority.
+fn residency_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("SOR_DX12_RESIDENCY").is_ok_and(|v| v == "0"))
+}
+
 impl Context {
+    /// Whether a video-memory resource of this shape gets its own heap.
+    pub(crate) fn wants_committed(&self, desc: &D3D12_RESOURCE_DESC, location: gpu_allocator::MemoryLocation) -> bool {
+        location == gpu_allocator::MemoryLocation::GpuOnly && committed_on() && {
+            // SAFETY: plain query on a live device.
+            let info = unsafe { self.device.GetResourceAllocationInfo(0, &[*desc]) };
+            info.SizeInBytes >= COMMITTED_MIN
+        }
+    }
+
+    /// Big committed resources (targets, ray-tracing reservoirs) are what
+    /// every frame touches: when video memory is over budget, let Windows
+    /// move other things (idle textures, upload memory) out first.
+    pub(crate) fn raise_priority(&self, res: &ID3D12Resource) {
+        if !residency_on() {
+            return;
+        }
+        let Ok(d1) = self.device.cast::<ID3D12Device1>() else { return };
+        let Ok(p) = res.cast::<ID3D12Pageable>() else { return };
+        // SAFETY: one live pageable object and its priority.
+        let _ = unsafe { d1.SetResidencyPriority(1, &Some(p), &D3D12_RESIDENCY_PRIORITY_HIGH) };
+    }
+
     /// Video and upload memory held by the allocator: (bytes in live
     /// allocations, bytes of its heaps, heap count, allocation count, the
     /// biggest users by name as (name, bytes, count)), for diagnostics.

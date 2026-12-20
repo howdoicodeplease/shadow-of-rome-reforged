@@ -228,15 +228,6 @@ impl Drop for Memory {
     }
 }
 
-/// Textures at least this big get their own heap (see `place`).
-const COMMITTED_MIN: u64 = 16 << 20;
-
-/// `SOR_DX12_COMMITTED=0`: place big textures in shared heaps (old way).
-fn committed_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !std::env::var("SOR_DX12_COMMITTED").is_ok_and(|v| v == "0"))
-}
-
 fn place(ctx: &Arc<Context>, desc: &D3D12_RESOURCE_DESC, location: MemoryLocation, state: D3D12_RESOURCE_STATES, texture: bool, rt: bool, name: &str) -> Result<(ID3D12Resource, Memory)> {
     let category = if !texture {
         ResourceCategory::Buffer
@@ -245,15 +236,9 @@ fn place(ctx: &Arc<Context>, desc: &D3D12_RESOURCE_DESC, location: MemoryLocatio
     } else {
         ResourceCategory::OtherTexture
     };
-    // Big textures (4K targets and the like) get their own heap: placed
-    // in the allocator's shared 256 MB heaps they leave holes that keep
-    // whole heaps alive after they are freed, and video memory then stays
-    // over the budget (the driver pages, every frame slows down).
-    let committed = texture && location == MemoryLocation::GpuOnly && committed_on() && {
-        // SAFETY: plain query on a live device.
-        let info = unsafe { ctx.device.GetResourceAllocationInfo(0, &[*desc]) };
-        info.SizeInBytes >= COMMITTED_MIN
-    };
+    // Big resources (4K targets, ray-tracing reservoirs) get their own
+    // heap, so freeing them returns the memory (see `Context::wants_committed`).
+    let committed = ctx.wants_committed(desc, location);
     let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
     let kind = if committed {
         ResourceType::Committed { heap_properties: &props, heap_flags: D3D12_HEAP_FLAG_NONE }
@@ -285,6 +270,9 @@ fn place(ctx: &Arc<Context>, desc: &D3D12_RESOURCE_DESC, location: MemoryLocatio
         })
         .map_err(|e| Error::Alloc(format!("{name}: {e}")))?;
     let raw = res.resource().clone();
+    if committed {
+        ctx.raise_priority(&raw);
+    }
     Ok((raw, Memory { ctx: ctx.clone(), res: Some(res) }))
 }
 

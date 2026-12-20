@@ -454,6 +454,11 @@ mod win {
             name: &str,
             size: u64,
         ) -> Result<Self> {
+            // Big ones get their own heap and high residency (see
+            // `Context::wants_committed` / `raise_priority`).
+            let committed = ctx.wants_committed(desc, location);
+            let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let kind = if committed { ResourceType::Committed { heap_properties: &props, heap_flags: D3D12_HEAP_FLAG_NONE } } else { ResourceType::Placed };
             let res = ctx
                 .allocator
                 .lock()
@@ -468,10 +473,13 @@ mod win {
                     castable_formats: &[],
                     clear_value: None,
                     initial_state_or_layout: ResourceStateOrBarrierLayout::ResourceState(state),
-                    resource_type: &ResourceType::Placed,
+                    resource_type: &kind,
                 })
                 .map_err(|e| Error::Alloc(format!("{name}: {e}")))?;
             let raw = res.resource().clone();
+            if committed {
+                ctx.raise_priority(&raw);
+            }
             let mut ptr = std::ptr::null_mut();
             if location != MemoryLocation::GpuOnly {
                 let mut p = std::ptr::null_mut();
