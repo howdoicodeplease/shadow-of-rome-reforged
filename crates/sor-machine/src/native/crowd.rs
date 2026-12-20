@@ -20,7 +20,7 @@
 //! target they share), with their own meshes and textures sent with the
 //! frame (`NativeFrame::uploads`, `NativeFrame::textures`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -179,6 +179,9 @@ pub struct CrowdPass {
     next_card: u32,
     /// Card meshes sent since the last resend.
     card_sent: HashSet<MeshKey>,
+    /// Keys of card meshes no longer drawn, with the frame they were let
+    /// go: reused only after `KEY_REST` frames.
+    free_keys: VecDeque<(MeshKey, u64)>,
     /// Picture formats (`TEX0`) of the stands' crowd groups: a group with
     /// fewer cards (a front row) counts when its picture is one of them.
     crowd_tex: HashSet<u64>,
@@ -190,6 +193,27 @@ struct CardMesh {
     key: MeshKey,
     picks: Vec<usize>,
     joints: Vec<Mat4>,
+}
+
+/// Frames a card mesh key rests before it is used again. The renderer
+/// takes a frame's meshes when the frame arrives (up to 16 frames ahead of
+/// drawing) and keeps drawing older frames and their in-betweens with
+/// them: a mesh replaced under a key still in use put one layout of
+/// people under another's joints (long streaks across the stands).
+const KEY_REST: u64 = 120;
+
+/// A card mesh key that rested long enough, else a new one.
+fn card_key(next: &mut u32, free: &mut VecDeque<(MeshKey, u64)>, now: u64) -> MeshKey {
+    match free.front() {
+        Some(&(k, at)) if at + KEY_REST <= now => {
+            free.pop_front();
+            k
+        }
+        _ => {
+            *next += 1;
+            MeshKey { addr: PERSON_ADDR | (*next & 0xffff), generation: PERSON_GEN }
+        }
+    }
 }
 
 impl Default for CrowdPass {
@@ -210,6 +234,7 @@ impl Default for CrowdPass {
             card_meshes: HashMap::new(),
             next_card: 0,
             card_sent: HashSet::new(),
+            free_keys: VecDeque::new(),
             crowd_tex: HashSet::new(),
         }
     }
@@ -368,6 +393,14 @@ impl CrowdPass {
             self.cards.retain(|(k, _), _| live.contains(k));
             self.flats.retain(|k, _| live.contains(k));
             self.groups.retain(|(k, _), _| live.contains(k));
+            let free = &mut self.free_keys;
+            self.card_meshes.retain(|(k, _), cm| {
+                let keep = live.contains(k);
+                if !keep {
+                    free.push_back((cm.key, now));
+                }
+                keep
+            });
         }
         if !enabled() {
             self.chosen.clear();
@@ -704,14 +737,16 @@ impl CrowdPass {
         if let Some(f) = fog {
             material.fog = f;
         }
-        for (mesh, first, card_seed, range, _) in &plans {
+        for (mesh, first, _, range, _) in &plans {
             let picks: Vec<usize> = jobs[range.clone()].iter().map(|j| j.pick).collect();
-            let next = &mut self.next_card;
-            let cm = self.card_meshes.entry((*mesh, *first)).or_insert_with(|| {
-                *next += 1;
-                CardMesh { key: MeshKey { addr: PERSON_ADDR | (*next & 0xffff), generation: PERSON_GEN }, picks: Vec::new(), joints: Vec::new() }
-            });
+            let (next, free) = (&mut self.next_card, &mut self.free_keys);
+            let cm = self.card_meshes.entry((*mesh, *first)).or_insert_with(|| CardMesh { key: card_key(next, free, now), picks: Vec::new(), joints: Vec::new() });
             if cm.picks != picks {
+                // Never replace a mesh under a key in use: a new key.
+                if !cm.picks.is_empty() {
+                    free.push_back((cm.key, now));
+                    cm.key = card_key(next, free, now);
+                }
                 cm.picks = picks;
                 cm.joints.clear();
                 frame.uploads.push((cm.key, card_mesh(&ready, &cm.picks)));
@@ -728,7 +763,10 @@ impl CrowdPass {
             }
             let tex = ready.people.get(cm.picks[0]).and_then(|p| p.0.meshes.first()).map_or(0, |m| m.1);
             draws.push(ModelDraw {
-                part: PartKey { instance: PERSON_ADDR ^ (card_seed & 0xffff), part: 0 },
+                // One key per card mesh: in-between frames and motion blend
+                // a part's joints with its previous ones, so two cards (or
+                // two builds of one) must never share one.
+                part: PartKey { instance: cm.key.addr, part: 0 },
                 mesh: cm.key,
                 program: ModelProgram::Base,
                 joints: cm.joints.clone(),
