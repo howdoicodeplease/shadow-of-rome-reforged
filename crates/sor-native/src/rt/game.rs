@@ -1793,7 +1793,37 @@ impl GameRt {
         // Lights: the characters' three directional lights and ambient.
         let mut lights: Vec<RtLight> = Vec::new();
         let mut ambient = [0.5f32; 3];
-        let lit = first_model.filter(|d| !matches!(d.program, ModelProgram::Unlit | ModelProgram::LightMap | ModelProgram::LightMapClipped));
+        let is_lit = |d: &&ModelDraw| !matches!(d.program, ModelProgram::Effect(_) | ModelProgram::Unlit | ModelProgram::LightMap | ModelProgram::LightMapClipped);
+        let lit = if old_light_pick() {
+            first_model.filter(|d| is_lit(d))
+        } else {
+            // The game lights each character with its own three lights. The
+            // first model drawn changes as characters spawn, die and turn
+            // (in the Endless arena every few seconds), and an unlit first
+            // model (a shiny weapon) gave no lights at all: the whole
+            // level's light jumped. Keep the model chosen before while it
+            // is drawn, else take the first lit one.
+            let mut first = None;
+            let mut kept = None;
+            for c in items.iter() {
+                if let Collected::Models(s) = c {
+                    for d in s.draws.iter().filter(is_lit) {
+                        first.get_or_insert(d);
+                        if Some(d.part.instance) == self.dynl.light_model {
+                            kept = Some(d);
+                            break;
+                        }
+                    }
+                }
+                if kept.is_some() {
+                    break;
+                }
+            }
+            kept.or(first)
+        };
+        if !old_light_pick() {
+            self.dynl.light_model = lit.map(|d| d.part.instance).or(self.dynl.light_model);
+        }
         if let Some(d) = lit {
             let (lv, lc) = (&d.lights.lv, &d.lights.lc);
             for i in 0..3 {
@@ -1813,6 +1843,17 @@ impl GameRt {
             }
             let k = lv[3][3].max(0.0);
             ambient = [lc[3][0] / 128.0 * k, lc[3][1] / 128.0 * k, lc[3][2] / 128.0 * k];
+        }
+        if !old_light_pick() {
+            match (lit, &self.dynl.last_lights) {
+                // No lit model this frame: last frame's light stays.
+                (None, Some((l, a))) => {
+                    lights = l.clone();
+                    ambient = *a;
+                }
+                (Some(_), _) => self.dynl.last_lights = Some((lights.clone(), ambient)),
+                _ => {}
+            }
         }
         // Character lights hold still while the character walks (F1
         // "Stable lighting").
@@ -3529,4 +3570,11 @@ struct GpuVolFrame {
     counts: [u32; 4],
     extra: [u32; 4],
     lights: [[f32; 8]; 4],
+}
+
+/// `SOR_RT_LIGHT_PICK=old`: the level's light from the first model drawn
+/// each frame (none when it is unlit), as before.
+fn old_light_pick() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("SOR_RT_LIGHT_PICK").is_ok_and(|v| v.trim() == "old"))
 }

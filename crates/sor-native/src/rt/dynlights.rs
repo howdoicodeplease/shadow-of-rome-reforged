@@ -242,6 +242,11 @@ pub struct DynLights {
     no_stable: bool,
     /// Last frame's eased directional lights (stable lighting).
     eased: Vec<RtLight>,
+    /// The model whose lights light the level (kept while it is drawn, so
+    /// the light doesn't jump to another character's), and the last
+    /// lights and ambient taken from a model (for frames with none).
+    pub(super) light_model: Option<u32>,
+    pub(super) last_lights: Option<(Vec<RtLight>, [f32; 3])>,
 }
 
 impl GameRt {
