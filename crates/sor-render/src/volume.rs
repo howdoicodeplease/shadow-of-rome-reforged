@@ -96,7 +96,15 @@ impl Renderer {
     /// Volumetric light and cloud shadows into the frame buffer `v`.
     pub(crate) fn volume_run(&mut self, enc: &mut gpu::CommandEncoder, v: &View, fx: &WorldFx) {
         let device = self.device.clone();
-        let (hw, hh) = ((v.w / 2).max(1), (v.h / 2).max(1));
+        // March (and its ray-traced sun visibility) at a quarter of the
+        // frame's width and height: fog and shafts are soft, and the
+        // depth-aware upsample keeps edges. At 4K the half size cost about
+        // 7 ms (Very High). `SOR_VOLUME_DIV=2`: half size (old).
+        static DIV: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        let div = *DIV.get_or_init(|| std::env::var("SOR_VOLUME_DIV").ok().and_then(|x| x.parse::<u32>().ok()).unwrap_or(4).clamp(1, 8));
+        // Below 1080p keep the half size (a quarter of a small frame is coarse).
+        let div = if v.h < 1400 { div.min(2) } else { div };
+        let (hw, hh) = ((v.w / div).max(1), (v.h / div).max(1));
         if self.volume.sized.as_ref().is_none_or(|s| s.0 != hw || s.1 != hh) {
             self.volume.sized = Some((hw, hh, photo::image(&device, "volume march", hw, hh, photo::FORMAT), storage_image(&device, "volume rt shadow", hw, hh)));
         }
