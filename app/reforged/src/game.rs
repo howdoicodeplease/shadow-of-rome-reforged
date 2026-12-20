@@ -404,6 +404,7 @@ struct Game {
     crowd_seen: Option<(u64, u64)>,
     crowd_hud: crate::crowd_hud::CrowdHud,
     crowd_clock: Instant,
+    crowd_painted: Instant,
     /// Locked on last tick (the camera faces the target, not the mouse).
     look_locked: bool,
     /// Mouse look not yet in a game frame, sampled before each redraw (see
@@ -686,6 +687,7 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         crowd_seen: None,
         crowd_hud: Default::default(),
         crowd_clock: Instant::now(),
+        crowd_painted: Instant::now(),
         look_locked: false,
         look_delta: LookDelta::default(),
         pacer: Default::default(),
@@ -3473,12 +3475,15 @@ impl Game {
             let r = crate::coop_hud::hud_area(gpu.settings.picture_rect(w, h), spread);
             let (cw, ch, x, y) = crate::crowd_hud::layout(r);
             let look = self.crowd_hud.step(&c, dt);
-            let still = look.glow < 0.01 && look.pop.is_none() && look.gain < 0.005;
             let key = ((look.frac * 4000.0) as i32, look.total, look.state, cw, x, y);
-            if !still || gpu.crowd_key != Some(key) {
+            // While it moves, about 60 repaints a second is plenty, at
+            // any frame rate.
+            let due = self.crowd_painted.elapsed().as_secs_f32() >= 1.0 / 62.0;
+            if (look.animating() && due) || gpu.crowd_key != Some(key) {
                 let canvas = crate::crowd_hud::paint(&gpu.coop_fonts, cw, ch, &look);
                 gpu.crowd_ui.upload(&gpu.rt.device, &gpu.rt.queue, &canvas, x, y);
                 gpu.crowd_key = Some(key);
+                self.crowd_painted = Instant::now();
             }
         });
         if crowd_shown.is_none() {
