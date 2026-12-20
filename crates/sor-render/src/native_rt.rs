@@ -175,8 +175,10 @@ impl std::ops::DerefMut for GameRt {
 
 impl Drop for GameRt {
     fn drop(&mut self) {
-        if let RtBe::Vk(g) = &mut self.gpu {
-            self.pt.destroy(g);
+        match &mut self.gpu {
+            RtBe::Vk(g) => self.pt.destroy(g),
+            #[cfg(windows)]
+            RtBe::Dx(g) => self.pt.destroy(g),
         }
         self.rt.destroy(self.gpu.dyn_gpu());
     }
@@ -634,10 +636,12 @@ impl Renderer {
         #[cfg(windows)]
         if let RtBe::Dx(gpu) = &mut host.gpu {
             // Direct3D 12: recorded into sor-gpu's list (the tracer's own
-            // legacy barriers between moves to and from COMMON); the path
-            // tracer's own denoiser (Ray Reconstruction is Vulkan only).
+            // legacy barriers between moves to and from COMMON); Ray
+            // Reconstruction as on Vulkan (SOR_RR_DX12=0: the path
+            // tracer's own denoiser).
             let (Some(cres), Some(zres)) = (t.tex.raw_dx12(), d._tex.raw_dx12()) else { return };
-            let rt = &mut host.rt;
+            let want_rr = want_rr && std::env::var("SOR_RR_DX12").map_or(true, |v| v != "0");
+            let (rt, pt) = (&mut host.rt, &mut host.pt);
             let fence = gpu.fence().clone();
             let mut value = None;
             enc.record_dx12(|ctx, cmd| {
@@ -646,7 +650,7 @@ impl Renderer {
                     let c = gpu.import_image(imp[0], TARGET_FORMAT_RT, size, common);
                     let z = gpu.import_image(imp[1], Format::Depth32Float, dsize, common);
                     let target = RtTarget { color: c, depth: z, gs_size, zpsm, rows };
-                    ran = if rt.path_tracing() { rt.render_pt(gpu, &target) && rt.composite_pt(gpu, &target, None) } else { rt.render(gpu, &target) };
+                    ran = if rt.path_tracing() { pt.render(gpu, rt, &target, want_rr) } else { rt.render(gpu, &target) };
                     gpu.release_image(c);
                     gpu.release_image(z);
                 });

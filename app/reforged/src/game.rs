@@ -803,6 +803,16 @@ impl Game {
         let mode = if fg.is_some() { gpu::PresentMode::Immediate } else { present_mode(self.display.vsync, &present_modes) };
         crate::bootlog::mark("VR and frame generation checked");
         let dx12 = want_dx12 && xr.is_none() && fg.is_none();
+        if want_dx12 && !dx12 {
+            // Never a silent Vulkan fallback: say why.
+            let why = if xr.is_some() {
+                "DirectX 12 does not run with VR yet; using Vulkan"
+            } else {
+                "DirectX 12 does not run with frame generation yet; using Vulkan"
+            };
+            println!("reforged: {why}");
+            self.say(why);
+        }
         let (device, queue, surface, config) = match dx12 {
             true => match open_window_gpu_api(&window, mode, gpu::Backend::Dx12, None, None) {
                 Ok(v) => v,
@@ -817,6 +827,8 @@ impl Game {
         crate::bootlog::mark("GPU and swap chain opened");
         let info = device.adapter_info();
         let vk = device.raw_vk().cloned();
+        #[cfg(windows)]
+        let dx = device.raw_dx12().cloned();
         println!("reforged: vsync {} -> {:?}, fps cap {}", self.display.vsync.name(), config.present_mode, self.display.fps_cap);
         let monitor = window.current_monitor().map(|m| m.size()).unwrap_or(window.inner_size());
         let mut settings = Settings::for_display(monitor.width.max(1), monitor.height.max(1));
@@ -928,6 +940,10 @@ impl Game {
         crate::bootlog::mark("renderer settings applied");
         if let Some(vk) = vk {
             renderer.set_vulkan(vk);
+        }
+        #[cfg(windows)]
+        if let Some(dx) = dx {
+            renderer.set_dx12(dx);
         }
         crate::bootlog::mark("native Vulkan renderer made");
         renderer.set_texture_replacer(crate::mods::take_textures());

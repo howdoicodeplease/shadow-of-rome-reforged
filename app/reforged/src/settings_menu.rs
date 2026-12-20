@@ -4603,7 +4603,7 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::FastTransitions => "Skips the black screen between areas: the PS2 kept it up about two seconds while the music faded out. The game runs exactly the same ticks, just without waiting. Off keeps the original pause.".into(),
         Item::GfxRenderer => "Native: the new PC renderer draws characters, levels, effects, HUD and movies. PS2 path: everything through the PS2 graphics translation. From the next start.".into(),
         Item::GfxApi if !crate::startup::DX12_READY => "Vulkan only for now. DirectX 12 is being rebuilt on the game's own GPU layer and comes back here once it gives the same pictures and speed as Vulkan; until then a saved DirectX 12 choice runs Vulkan.".into(),
-        Item::GfxApi => "Automatic lets the system choose. Vulkan and DirectX 12 share one device with the native renderer's own backends. From the next start.".into(),
+        Item::GfxApi => "DirectX 12 and Vulkan give the same pictures; VR and frame generation use Vulkan. Automatic lets the system choose. From the next start.".into(),
         Item::DebugTools => "F2 debug panel (level select, draw inspector, views, cheats), F3 pause, F4 step a frame, F10 views, F12 draw list. From the next start.".into(),
         Item::Effect(i) => effect_text(Effect::ALL[i]).1.into(),
         Item::GameFx(i) => crate::display::GAME_FX[i].help.into(),

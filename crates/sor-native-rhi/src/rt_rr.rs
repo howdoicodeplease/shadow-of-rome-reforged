@@ -21,6 +21,9 @@
 //! current minus previous (`mv_scale` -1 makes it RR's previous minus
 //! current). The camera is not jittered yet ([0, 0]).
 //!
+//! On Direct3D 12, [`PtRrDx12`] does the same through NGX's D3D12 API
+//! (`RtDx12` moves the images to the states NGX wants around it).
+//!
 //! Without the `dlss` feature every RR constructor fails, so
 //! [`PtRrVk::new`] returns `Err` and [`PtDenoiser`] falls back.
 
@@ -34,6 +37,10 @@ use sor_native::rt::gpu::{self as g, RtGpu};
 use sor_upscale::{RayReconstructionVk, RrFlags, RrFrame, RrImageVk, RrInputsVk, RrPreset, RrQuality, RrSdkVk, RrVkDevice};
 
 use crate::rt_vk::RtVk;
+#[cfg(windows)]
+use crate::rt_dx12::RtDx12;
+#[cfg(windows)]
+use sor_upscale::{RayReconstructionDx12, RrInputsDx12, RrSdkDx12};
 
 const IDENTITY: [f32; 16] = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.];
 
@@ -205,13 +212,153 @@ impl PtRrVk {
     }
 }
 
+/// NGX on the Direct3D 12 tracer's device and one RR feature per render
+/// size (see [`PtRrVk`]). [`PtRrDx12::denoise`] records into RtDx12's open
+/// list: RtDx12 moves the inputs to NON_PIXEL_SHADER_RESOURCE and the output
+/// to UNORDERED_ACCESS first ([`RtDx12::external_commands`]); NGX sets its
+/// own heaps and root signature, which RtDx12 sets again for its next
+/// command. Features dropped while frames may still use them go to
+/// RtDx12's garbage (freed once the GPU is past them).
+#[cfg(windows)]
+pub struct PtRrDx12 {
+    features: Vec<RayReconstructionDx12>,
+    made: u32,
+    sdk: RrSdkDx12,
+    _ctx: Arc<rhi_dx12::Context>,
+}
+
+#[cfg(windows)]
+impl PtRrDx12 {
+    /// Starts NGX for RR on `ctx`'s device. `Err` (with the reason) when
+    /// this build has no DLSS or the GPU / driver cannot run RR.
+    pub fn new(ctx: &Arc<rhi_dx12::Context>) -> Result<Self, String> {
+        if !sor_upscale::RR_BUILT {
+            return Err("this build has no DLSS (Cargo feature dlss)".into());
+        }
+        let app_data: PathBuf = std::env::temp_dir().join("sor-ngx");
+        let sdk = RrSdkDx12::new(&ctx.device, sor_upscale::DEFAULT_PROJECT_ID, &app_data)?;
+        Ok(PtRrDx12 { features: Vec::new(), made: 0, sdk, _ctx: ctx.clone() })
+    }
+
+    /// As [`PtRrVk::denoise`], on the Direct3D 12 tracer.
+    pub fn denoise(&mut self, rt: &mut RtDx12, outputs: &PtOutputs, denoised: g::Image, frame: &RrFrameInfo) -> Result<(), String> {
+        let size = outputs.size;
+        if rt.image_size(denoised) != size {
+            return Err(format!("denoised image is {:?}, the path tracer renders {size:?}", rt.image_size(denoised)));
+        }
+        let reads = [outputs.color, outputs.diffuse_albedo, outputs.specular_albedo, outputs.normal_roughness, outputs.depth, outputs.motion];
+        let list = rt.external_commands(&reads, &[denoised]);
+        let mut reset = frame.reset;
+        if let Some(i) = self.features.iter().position(|f| f.render_size() == size) {
+            let f = self.features.remove(i);
+            self.features.push(f);
+        } else {
+            if self.features.len() >= RR_SIZES {
+                let old = self.features.remove(0);
+                rt.drop_when_done(Box::new(old));
+            }
+            // NGX records the feature's setup into the open list, ahead of
+            // this frame's evaluate.
+            let f = RayReconstructionDx12::new(&self.sdk, &list, size, size, RrQuality::Dlaa, RrPreset::Default, PT_RR_FLAGS)?;
+            self.made += 1;
+            if self.made <= 8 {
+                eprintln!("ray reconstruction (Direct3D 12): feature {} made at {}x{}", self.made, size[0], size[1]);
+            }
+            self.features.push(f);
+            reset = true;
+        }
+        let raw = |i: g::Image| rt.raw_image(i);
+        let (color, diffuse, specular, normals, depth, motion, output) = (
+            raw(outputs.color),
+            raw(outputs.diffuse_albedo),
+            raw(outputs.specular_albedo),
+            raw(outputs.normal_roughness),
+            raw(outputs.depth),
+            raw(outputs.motion),
+            raw(denoised),
+        );
+        let i = RrInputsDx12 {
+            color: &color,
+            diffuse_albedo: &diffuse,
+            specular_albedo: &specular,
+            normals: &normals,
+            roughness: None,
+            depth: &depth,
+            motion: &motion,
+            specular_hit_distance: None,
+            specular_motion: None,
+            output: &output,
+            frame: rr_frame(size, &RrFrameInfo { reset, ..*frame }),
+        };
+        let f = self.features.last_mut().expect("made above");
+        // The images are RtDx12's, freed only once the frame's fence value
+        // is reached, so they outlive the list; they are in the states RR
+        // wants (barriers above).
+        f.evaluate(&list, &i)
+    }
+}
+
+/// RR on one ray tracing backend.
+pub enum RrBe {
+    Vk(PtRrVk),
+    #[cfg(windows)]
+    Dx(PtRrDx12),
+}
+
+/// A ray tracing backend RR runs on ([`RtVk`], and `RtDx12` on Windows).
+pub trait RrHost: RtGpu {
+    /// Starts NGX for RR on this backend's device.
+    fn start_rr(&mut self) -> Result<RrBe, String>;
+    /// Records RR over `outputs` into `denoised` (see [`PtRrVk::denoise`]).
+    fn denoise(&mut self, rr: &mut RrBe, outputs: &PtOutputs, denoised: g::Image, frame: &RrFrameInfo) -> Result<(), String>;
+    /// Lets go of RR once the GPU no longer uses it.
+    fn drop_rr(&mut self, rr: RrBe) {
+        // Vulkan: RR's drop waits for the device itself.
+        drop(rr);
+    }
+}
+
+impl RrHost for RtVk {
+    fn start_rr(&mut self) -> Result<RrBe, String> {
+        PtRrVk::new(self.context()).map(RrBe::Vk)
+    }
+
+    fn denoise(&mut self, rr: &mut RrBe, outputs: &PtOutputs, denoised: g::Image, frame: &RrFrameInfo) -> Result<(), String> {
+        match rr {
+            RrBe::Vk(r) => r.denoise(self, outputs, denoised, frame),
+            #[cfg(windows)]
+            RrBe::Dx(_) => Err("Direct3D 12 RR on the Vulkan tracer".into()),
+        }
+    }
+}
+
+#[cfg(windows)]
+impl RrHost for RtDx12 {
+    fn start_rr(&mut self) -> Result<RrBe, String> {
+        PtRrDx12::new(self.context()).map(RrBe::Dx)
+    }
+
+    fn denoise(&mut self, rr: &mut RrBe, outputs: &PtOutputs, denoised: g::Image, frame: &RrFrameInfo) -> Result<(), String> {
+        match rr {
+            RrBe::Dx(r) => r.denoise(self, outputs, denoised, frame),
+            RrBe::Vk(_) => Err("Vulkan RR on the Direct3D 12 tracer".into()),
+        }
+    }
+
+    fn drop_rr(&mut self, rr: RrBe) {
+        // D3D12 features and NGX may only go once the GPU has run every list
+        // with an evaluate: after the frame being recorded.
+        self.drop_when_done(Box::new(rr));
+    }
+}
+
 /// The renderer's path-traced frame with RR as the denoiser when it works
 /// (see the module docs). Holds RR (made on the first frame that wants it),
 /// the denoised image, and why RR is unavailable once it failed (so it is
 /// not retried every frame).
 #[derive(Default)]
 pub struct PtDenoiser {
-    rr: Option<PtRrVk>,
+    rr: Option<RrBe>,
     unavailable: Option<String>,
     out: Option<g::Image>,
     last: Option<Instant>,
@@ -237,7 +384,7 @@ impl PtDenoiser {
     /// Path traces `rt`'s collected items into `target` (inside a batch
     /// of `gpu`): [`GameRt::render_pt`], RR when `want_rr` and it works,
     /// [`GameRt::composite_pt`]. Returns whether anything was traced.
-    pub fn render(&mut self, gpu: &mut RtVk, rt: &mut GameRt, target: &RtTarget, want_rr: bool) -> bool {
+    pub fn render<G: RrHost>(&mut self, gpu: &mut G, rt: &mut GameRt, target: &RtTarget, want_rr: bool) -> bool {
         let now = Instant::now();
         let frame_time_ms = self.last.map_or(0.0, |t| now.duration_since(t).as_secs_f32() * 1000.0);
         self.last = Some(now);
@@ -249,15 +396,15 @@ impl PtDenoiser {
         rt.composite_pt(gpu, target, denoised)
     }
 
-    fn rr(&mut self, gpu: &mut RtVk, rt: &GameRt, frame_time_ms: f32) -> Option<g::Image> {
+    fn rr<G: RrHost>(&mut self, gpu: &mut G, rt: &GameRt, frame_time_ms: f32) -> Option<g::Image> {
         if self.unavailable.is_some() {
             return None;
         }
         let outputs = rt.pt_outputs()?;
         if self.rr.is_none() {
-            match PtRrVk::new(gpu.context()) {
+            match gpu.start_rr() {
                 Ok(r) => self.rr = Some(r),
-                Err(e) => return self.fail(e),
+                Err(e) => return self.fail(gpu, e),
             }
         }
         let out = match self.out.filter(|&i| gpu.image_size(i) == outputs.size) {
@@ -285,28 +432,33 @@ impl PtDenoiser {
             info.view_to_clip = c.view_to_clip;
         }
         gpu.timer("pt_rr");
-        let r = self.rr.as_mut().expect("made above").denoise(gpu, &outputs, out, &info);
+        let mut rr = self.rr.take().expect("made above");
+        let r = gpu.denoise(&mut rr, &outputs, out, &info);
+        self.rr = Some(rr);
         gpu.end_timer();
         match r {
             Ok(()) => Some(out),
-            Err(e) => self.fail(e),
+            Err(e) => self.fail(gpu, e),
         }
     }
 
-    fn fail(&mut self, why: String) -> Option<g::Image> {
+    fn fail<G: RrHost>(&mut self, gpu: &mut G, why: String) -> Option<g::Image> {
         eprintln!("ray reconstruction: off, the path tracer's own denoiser runs instead: {why}");
         self.unavailable = Some(why);
-        // Its drop waits for the device: fine between frames' commands.
-        self.rr = None;
+        if let Some(rr) = self.rr.take() {
+            gpu.drop_rr(rr);
+        }
         None
     }
 
-    /// Frees the denoised image (RR itself is released on drop).
-    pub fn destroy(&mut self, gpu: &mut RtVk) {
+    /// Frees the denoised image and RR.
+    pub fn destroy<G: RrHost>(&mut self, gpu: &mut G) {
         if let Some(i) = self.out.take() {
             gpu.destroy_image(i);
         }
-        self.rr = None;
+        if let Some(rr) = self.rr.take() {
+            gpu.drop_rr(rr);
+        }
     }
 }
 

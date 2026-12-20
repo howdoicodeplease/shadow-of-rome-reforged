@@ -644,6 +644,36 @@ impl RtDx12 {
         Image(self.images.insert(img))
     }
 
+    /// For an outside library (DLSS Ray Reconstruction) recording into the
+    /// open list between our commands: barriers after our last command move
+    /// `reads` to NON_PIXEL_SHADER_RESOURCE and `writes` to
+    /// UNORDERED_ACCESS; returns the list. The caller records right away
+    /// and leaves the images in those states; our next command barriers
+    /// from them and sets its own heaps, pipeline and root signature.
+    pub fn external_commands(&mut self, reads: &[Image], writes: &[Image]) -> ID3D12GraphicsCommandList {
+        let list = self.must_record("external_commands");
+        let mut needs = Needs::default();
+        for r in reads {
+            needs.add(Key::Img(r.0), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        }
+        for w in writes {
+            needs.add(Key::Img(w.0), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        }
+        self.barriers(&list, &needs);
+        list
+    }
+
+    /// The D3D12 resource of an image (ours or imported).
+    pub fn raw_image(&self, image: Image) -> ID3D12Resource {
+        self.images.get(image.0).raw.clone()
+    }
+
+    /// Keeps `thing` alive until the GPU has finished the frame being
+    /// recorded (or the last ended one), then drops it.
+    pub fn drop_when_done(&mut self, thing: Box<dyn Any>) {
+        self.cur.garbage.push(thing);
+    }
+
     /// Forgets an imported image (its views go once the GPU is done).
     pub fn release_image(&mut self, image: Image) {
         self.destroy_image(image);

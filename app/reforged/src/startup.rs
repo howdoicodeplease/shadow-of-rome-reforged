@@ -70,10 +70,10 @@ pub enum Api {
     Dx12,
 }
 
-/// Direct3D 12 is not on the engine's own GPU layer (sor-gpu) yet, so
-/// `graphics_api = dx12` runs Vulkan. While this is false the F1 Graphics
-/// API row is greyed out with a note, and the launcher says so too.
-pub const DX12_READY: bool = false;
+/// Direct3D 12 runs on the engine's own GPU layer (sor-gpu) with the
+/// native D3D12 renderer, so `graphics_api = dx12` is offered. Set it to
+/// false to grey out the F1 Graphics API row and run Vulkan instead.
+pub const DX12_READY: bool = true;
 
 impl Api {
     pub const ALL: [Api; 3] = [Api::Auto, Api::Vulkan, Api::Dx12];
