@@ -83,6 +83,12 @@ pub struct SndDrv {
     sources: [Option<([f32; 3], u64)>; VOICES],
     /// Host only: binaural/3D rendering for voices with a source.
     spatial: Spatialiser,
+    /// Host only, not in snapshots: the effect volume (EVOL L/R) the game
+    /// last set on core 1 with `set_effect` (status command 0x14); `None`
+    /// until it does, when the area table stands in (see [`crate::reverb`]).
+    pub(crate) effect_depth: Option<[u16; 2]>,
+    /// Host only: core 1's reverb.
+    reverb: crate::reverb::Reverb,
 }
 
 impl Default for SndDrv {
@@ -97,6 +103,8 @@ impl Default for SndDrv {
             crowd_on: false,
             sources: [None; VOICES],
             spatial: Spatialiser::new(),
+            effect_depth: None,
+            reverb: crate::reverb::Reverb::default(),
         }
     }
 }
@@ -135,6 +143,10 @@ impl SndDrv {
 
     pub fn rpc(&mut self, rpc_id: u32, fno: u32, send: &[u8], recv: &mut [u8], ram: &mut PagedMem) {
         let cmd = fno >> 16;
+        if std::env::var_os("SOR_SND_CMDLOG").is_some() && !(rpc_id == QUEUE_SERVER && (cmd == 0x30 || cmd == 0xff)) && !(rpc_id == STATUS_SERVER && (cmd == 0x31 || cmd == 0x80)) {
+            let w: Vec<String> = (0..8).map(|i| format!("{:08x}", le32(send, i * 4))).collect();
+            eprintln!("[sndcmd] srv {rpc_id:x} fno {fno:08x} {}", w.join(" "));
+        }
         match rpc_id {
             QUEUE_SERVER => {
                 if cmd == 0xff {
@@ -149,6 +161,17 @@ impl SndDrv {
                 reply(recv, &[0]);
             }
             STATUS_SERVER => match cmd {
+                // CmdCpSetEffect: core (+8), mode (+0xc, Studio C = 4),
+                // effect volume L/R (+0x10/+0x14, already << 8). The
+                // module sets the mode and EVOL with libsd; here only the
+                // volume matters (the mode is always Studio C).
+                0x14 => {
+                    if le32(send, 8) == 1 {
+                        let d = |at| le32(send, at).min(0x7fff) as u16;
+                        self.effect_depth = Some([d(0x10), d(0x14)]);
+                    }
+                    reply(recv, &[0]);
+                }
                 0x31 => {
                     let mut mask = [0u32; 2];
                     for (v, voice) in self.spu.voices.iter().enumerate() {
@@ -410,6 +433,7 @@ impl SndDrv {
             v.adsr2 = t.adsr2;
             v.vol = [(l & 0x7fff) as i16, (r & 0x7fff) as i16];
             v.dry = [t.mix & 1 != 0, t.mix & 2 != 0];
+            v.wet = [t.mix & 4 != 0, t.mix & 8 != 0];
         }
         self.key_on_mask(0, kon[0]);
         self.key_on_mask(1, kon[1]);
@@ -417,21 +441,33 @@ impl SndDrv {
 
     /// Mixes the effects into `out`; crowd voices go to `pad` instead
     /// when the controller speaker takes them (`crate::mix::speaker_route`).
-    pub fn render(&mut self, out: &mut [[i32; 2]], pad: &mut [[i32; 2]]) {
+    /// `depth` is core 1's effect volume; `streams` the music/voice stream
+    /// mix, which feeds the reverb too in PS2 mode (core 1's PCM input).
+    pub fn render(&mut self, out: &mut [[i32; 2]], pad: &mut [[i32; 2]], depth: [u16; 2], streams: &[[i32; 2]]) {
         let g = crate::mix::gain(crate::mix::Bus::Sfx);
         let route = crate::mix::speaker_route();
         let three = spatial::enabled();
-        if g == 1.0 && route.is_none() && !three {
+        let rmode = crate::reverb::mode();
+        let reverb = rmode != crate::reverb::Mode::Off && depth != [0, 0];
+        // (`streams` is empty unless the reverb runs.)
+        if g == 1.0 && route.is_none() && !three && !reverb {
+            self.reverb.clear();
             self.spu.render(out);
             return;
         }
         let mut se = vec![[0i32; 2]; out.len()];
         let mut side = vec![[0i32; 2]; out.len()];
+        let mut wet = if reverb { vec![[0i32; 2]; out.len()] } else { Vec::new() };
+        // On the PS2 only core 1's voices could reach the reverb (MMIX
+        // 0xc00 on core 0), and the game plays its effects on core 0, so
+        // they stayed dry; the modern mix puts the effects in the room too.
+        let all_cores = rmode == crate::reverb::Mode::Modern;
         self.spatial.begin(out.len(), &self.sources);
+        let w = if reverb { Some(&mut wet[..]) } else { None };
         if route.is_some() {
-            self.spu.render_split(&mut se, &mut side, &self.crowd, Some(&mut self.spatial));
+            self.spu.render_split(&mut se, &mut side, &self.crowd, Some(&mut self.spatial), w, all_cores);
         } else {
-            self.spu.render_split(&mut se, &mut [], &[false; VOICES], Some(&mut self.spatial));
+            self.spu.render_split(&mut se, &mut [], &[false; VOICES], Some(&mut self.spatial), w, all_cores);
         }
         let (both, pg) = route.unwrap_or((true, 1.0));
         for (i, (o, s)) in out.iter_mut().zip(&se).enumerate() {
@@ -449,6 +485,29 @@ impl SndDrv {
                 out[i][0] += crate::mix::scale_f32(*l, g);
                 out[i][1] += crate::mix::scale_f32(*r, g);
             }
+        }
+        if reverb {
+            // The effects' sends at the effects volume; in PS2 mode the
+            // streams' input as well (it has its own volume already).
+            let wf: Vec<[f32; 2]> = wet
+                .iter()
+                .enumerate()
+                .map(|(i, w)| {
+                    let st = streams.get(i).copied().unwrap_or([0, 0]);
+                    [
+                        (w[0] as f32 * g + st[0] as f32) / 32768.0,
+                        (w[1] as f32 * g + st[1] as f32) / 32768.0,
+                    ]
+                })
+                .collect();
+            let mut rv = vec![[0.0f32; 2]; out.len()];
+            self.reverb.render(&wf, &mut rv, depth);
+            for (o, r) in out.iter_mut().zip(&rv) {
+                o[0] += (r[0] * 32768.0) as i32;
+                o[1] += (r[1] * 32768.0) as i32;
+            }
+        } else {
+            self.reverb.clear();
         }
     }
 
@@ -492,7 +551,7 @@ impl SndDrv {
             let a = r.u32()?;
             queue.push((a, r.bytes()?));
         }
-        Ok(SndDrv { spu, banks, queue, se_volume: r.i32()?, unknown: r.u64()?, crowd: [false; VOICES], crowd_on: false, sources: [None; VOICES], spatial: Spatialiser::new() })
+        Ok(SndDrv { spu, banks, queue, se_volume: r.i32()?, unknown: r.u64()?, crowd: [false; VOICES], crowd_on: false, sources: [None; VOICES], spatial: Spatialiser::new(), effect_depth: None, reverb: crate::reverb::Reverb::default() })
     }
 }
 

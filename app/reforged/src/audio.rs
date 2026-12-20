@@ -53,6 +53,8 @@ pub struct AudioOptions {
     /// Smooth sound: sound effects and speech resampled with a cubic
     /// filter (on) or the straight-line blend used so far (off).
     pub smooth: bool,
+    /// Reverb: modern (default), the PS2's own, or off (dry).
+    pub reverb: sor_audio::reverb::Mode,
     /// Output devices seen last (names), for the menu. Not saved.
     pub devices: Vec<String>,
     /// The device playing now. Not saved.
@@ -69,6 +71,7 @@ impl Default for AudioOptions {
             speaker_volume: 0.8,
             spatial: Mode::Off,
             smooth: true,
+            reverb: sor_audio::reverb::Mode::Modern,
             devices: Vec::new(),
             playing: String::new(),
             path: None,
@@ -116,6 +119,14 @@ impl AudioOptions {
                 self.spatial = Mode::parse(v);
                 continue;
             }
+            if k == "reverb" {
+                self.reverb = match v.to_ascii_lowercase().as_str() {
+                    "off" | "dry" | "0" => sor_audio::reverb::Mode::Off,
+                    "ps2" | "original" => sor_audio::reverb::Mode::Ps2,
+                    _ => sor_audio::reverb::Mode::Modern,
+                };
+                continue;
+            }
             if k == "smooth_sound" {
                 self.smooth = !matches!(v.to_ascii_lowercase().as_str(), "off" | "false" | "0");
                 continue;
@@ -156,6 +167,9 @@ impl AudioOptions {
         s += &format!("audio_3d = {}\n", self.spatial.key());
         s += "# Smooth sound: on resamples effects and speech with a cubic filter; off = the plain blend.\n";
         s += &format!("smooth_sound = {}\n", if self.smooth { "on" } else { "off" });
+        s += "# Reverb in the places the game has it: modern (smooth stereo room, effects included),\n\
+              # ps2 (the PS2 sound chip's own reverb, as the console played it) or off (dry).\n";
+        s += &format!("reverb = {}\n", reverb_key(self.reverb));
         s
     }
 
@@ -175,11 +189,21 @@ impl AudioOptions {
         mix::set_speaker(self.speaker, self.speaker_volume);
         spatial::set_mode(self.spatial);
         sor_audio::spu::set_smooth(self.smooth);
+        sor_audio::reverb::set_mode(self.reverb);
         if self.spatial == Mode::Hrtf {
             // Build the HRIR sphere now (a menu change), not on the first
             // sound in the game.
             spatial::warm();
         }
+    }
+
+    /// Steps the reverb choice (modern, PS2, off).
+    pub fn step_reverb(&mut self, dir: i32) {
+        use sor_audio::reverb::Mode as R;
+        let all = [R::Modern, R::Ps2, R::Off];
+        let i = all.iter().position(|&m| m == self.reverb).unwrap_or(0) as i32;
+        self.reverb = all[(i + if dir < 0 { -1 } else { 1 }).rem_euclid(all.len() as i32) as usize];
+        self.apply_volumes();
     }
 
     /// Steps the 3D audio choice (off, HRTF, speakers).
@@ -508,5 +532,21 @@ mod tests {
         o.step_device(-1);
         o.step_device(-1);
         assert_eq!(o.device, "B");
+    }
+}
+
+pub fn reverb_key(m: sor_audio::reverb::Mode) -> &'static str {
+    match m {
+        sor_audio::reverb::Mode::Modern => "modern",
+        sor_audio::reverb::Mode::Ps2 => "ps2",
+        sor_audio::reverb::Mode::Off => "off",
+    }
+}
+
+pub fn reverb_label(m: sor_audio::reverb::Mode) -> &'static str {
+    match m {
+        sor_audio::reverb::Mode::Modern => "Modern",
+        sor_audio::reverb::Mode::Ps2 => "PS2",
+        sor_audio::reverb::Mode::Off => "Off",
     }
 }

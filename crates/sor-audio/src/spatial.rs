@@ -416,6 +416,12 @@ impl Spatialiser {
         self.mono = mono;
     }
 
+    /// The mono signal of the voice last rendered by
+    /// [`Spatialiser::render_voice_from`] (game volume applied).
+    pub fn last_mono(&self) -> &[f32] {
+        &self.mono
+    }
+
     /// Forgets per-voice convolution state (snapshot load).
     pub fn reset(&mut self) {
         *self = Spatialiser { block: self.block, ..Spatialiser::default() };

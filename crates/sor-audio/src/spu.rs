@@ -46,6 +46,9 @@ pub struct Voice {
     pub lsa: u32,
     /// VMIXL/VMIXR: the voice reaches the dry output.
     pub dry: [bool; 2],
+    /// VMIXEL/VMIXER: the voice feeds its core's reverb. Host only (not in
+    /// snapshots): after a load it is off until the voice is keyed again.
+    pub wet: [bool; 2],
     // Playback.
     nax: u32,
     dec: Adpcm,
@@ -289,24 +292,31 @@ impl Spu {
 
     /// Mixes all voices into `out`.
     pub fn render(&mut self, out: &mut [[i32; 2]]) {
-        self.render_split(out, &mut [], &[false; VOICES], None);
+        self.render_split(out, &mut [], &[false; VOICES], None, None, false);
     }
 
     /// Mixes voices into `out`, except those marked in `side`, which go to
     /// `side_out` (as long as it is; every voice advances the same either
     /// way, so the voices' state does not depend on the split). Voices that
     /// have a 3D position (`spatial.has`) go to the spatial bus instead.
+    /// Voices of core 1 (24-47; any voice with `all_cores`) with their
+    /// reverb sends on also add to `wet` (when given), at their own volume:
+    /// the reverb's input.
     pub fn render_split(
         &mut self,
         out: &mut [[i32; 2]],
         side_out: &mut [[i32; 2]],
         side: &[bool; VOICES],
         spatial: Option<&mut crate::spatial::Spatialiser>,
+        wet: Option<&mut [[i32; 2]]>,
+        all_cores: bool,
     ) {
         let ram = &self.ram;
         let mut spatial = spatial;
+        let mut wet = wet;
         for (i, v) in self.voices.iter_mut().enumerate().filter(|(_, v)| v.active()) {
             let to_side = side[i] && side_out.len() >= out.len();
+            let send = (all_cores || i >= VOICES / 2) && (v.wet[0] || v.wet[1]);
             if !to_side && spatial.as_ref().is_some_and(|s| s.has(i)) {
                 // The game's own volume still sets loudness; the pan is
                 // replaced by the 3D direction, so use the louder channel
@@ -314,18 +324,37 @@ impl Spu {
                 let gain = i32::from(v.vol[0].max(v.vol[1])) as f32 / 16384.0;
                 let s = spatial.as_mut().expect("checked");
                 s.render_voice_from(i, v, ram, gain);
+                if send {
+                    if let Some(w) = wet.as_deref_mut() {
+                        // The room hears the voice from no direction.
+                        for (o, m) in w.iter_mut().zip(s.last_mono()) {
+                            let x = (*m * 0.707) as i32;
+                            o[0] += x;
+                            o[1] += x;
+                        }
+                    }
+                }
                 continue;
             }
             let out: &mut [[i32; 2]] = if to_side { &mut *side_out } else { &mut *out };
             let vl = i32::from(v.vol[0]);
             let vr = i32::from(v.vol[1]);
-            for o in out.iter_mut() {
+            let mut w = if send { wet.as_deref_mut() } else { None };
+            for (k, o) in out.iter_mut().enumerate() {
                 let Some(s) = v.sample(ram) else { break };
                 if v.dry[0] {
                     o[0] += (s * vl) >> 14;
                 }
                 if v.dry[1] {
                     o[1] += (s * vr) >> 14;
+                }
+                if let Some(w) = w.as_deref_mut().and_then(|w| w.get_mut(k)) {
+                    if v.wet[0] {
+                        w[0] += (s * vl) >> 14;
+                    }
+                    if v.wet[1] {
+                        w[1] += (s * vr) >> 14;
+                    }
                 }
             }
         }
@@ -497,7 +526,7 @@ mod tests {
         let mut plain = vec![[0i32; 2]; 800];
         let mut split = vec![[0i32; 2]; 800];
         a.render(&mut plain);
-        b.render_split(&mut split, &mut [], &[false; VOICES], None);
+        b.render_split(&mut split, &mut [], &[false; VOICES], None, None, false);
         assert_eq!(plain, split);
     }
 }

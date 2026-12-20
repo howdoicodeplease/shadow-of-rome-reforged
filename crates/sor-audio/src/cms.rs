@@ -287,6 +287,14 @@ impl Cms {
 
     /// Mixes `frames` stereo frames of output, adding them to `out`.
     pub fn render(&mut self, ram: &mut PagedMem, out: &mut [[i32; 2]]) {
+        self.render_parts(ram, out, None);
+    }
+
+    /// [`Cms::render`], also adding the streams other than music (voice,
+    /// ambience; at their player volume) to `other` when given. Host only:
+    /// for the reverb's input.
+    pub fn render_parts(&mut self, ram: &mut PagedMem, out: &mut [[i32; 2]], other: Option<&mut [[i32; 2]]>) {
+        let mut other = other;
         if self.voice_mode {
             self.render_voices(ram, out);
         } else {
@@ -295,9 +303,13 @@ impl Cms {
             }
             use crate::mix::{gain, scale, Bus};
             let (gm, gv) = (gain(Bus::Music), gain(Bus::Voice));
-            for o in out.iter_mut() {
+            for (k, o) in out.iter_mut().enumerate() {
                 let f = self.mixed.pop_front().unwrap_or([0, 0]);
                 let sp = self.split.pop_front();
+                if let (Some(p), Some(w)) = (sp, other.as_deref_mut().and_then(|w| w.get_mut(k))) {
+                    w[0] += scale(p[2], gv);
+                    w[1] += scale(p[3], gv);
+                }
                 match sp {
                     Some(p) if gm != gv => {
                         o[0] += scale(p[0], gm) + scale(p[2], gv);

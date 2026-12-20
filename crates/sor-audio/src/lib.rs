@@ -17,6 +17,7 @@
 pub mod adpcm;
 pub mod cms;
 pub mod mix;
+pub mod reverb;
 pub mod out;
 pub mod snddrv;
 pub mod spatial;
@@ -64,6 +65,7 @@ impl SoundIop {
     /// mixed is also written there as a WAV file (for headless checks).
     pub fn new(out: AudioOut) -> Self {
         spatial::init_from_env();
+        reverb::init_from_env();
         let wav = std::env::var_os("SOR_AUDIO_WAV").and_then(|p| match wav::WavWriter::create(&p) {
             Ok(w) => Some(w),
             Err(e) => {
@@ -156,11 +158,27 @@ impl IopServices for SoundIop {
         self.drain_sources();
         let n = self.frames_this_tick();
         let mut mix = vec![[0i32; 2]; n];
-        self.cms.render(ram, &mut mix);
+        let mut voices = vec![[0i32; 2]; n];
+        self.cms.render_parts(ram, &mut mix, Some(&mut voices));
+        // Core 1's reverb depth: what the game last set, else the game's
+        // own area table (after a snapshot load, before it sets it again).
+        let depth = reverb::forced_depth().map(|d| [d, d]).or(self.snd.effect_depth).unwrap_or_else(|| {
+            use sor_platform::GuestMem;
+            let d = reverb::area_depth(ram.read_u16(0x4be2e8), ram.read_u16(0x4be2e0) as i16);
+            [d, d]
+        });
+        // The reverb's stream input: on the PS2 all of core 1's PCM input
+        // (music too); the modern mix keeps music dry.
+        let streams = match reverb::mode() {
+            _ if depth == [0, 0] => Vec::new(),
+            reverb::Mode::Ps2 => mix.clone(),
+            reverb::Mode::Modern => voices,
+            reverb::Mode::Off => Vec::new(),
+        };
         self.snd.crowd_on = mix::crowd_tick();
         let live = mix::speaker_live();
         let mut pad = if live { vec![[0i32; 2]; n] } else { Vec::new() };
-        self.snd.render(&mut mix, &mut pad);
+        self.snd.render(&mut mix, &mut pad, depth, &streams);
         if live {
             let pf: Vec<[i16; 2]> = pad.iter().map(|f| [f[0].clamp(-32768, 32767) as i16, f[1].clamp(-32768, 32767) as i16]).collect();
             mix::speaker_out().push(&pf);
