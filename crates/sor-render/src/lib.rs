@@ -5628,10 +5628,10 @@ mod movie_tests {
     }
 }
 
-/// The PC picture swapped in for the displayed buffer is grown to the GS
-/// buffer's size at present (default). `SOR_PC_REGROW_SHOWN=0` skips that
-/// (saves ~0.5 ms a frame, but in the game, not headless, the game's own
-/// frames then showed black: Dec 19; off until that is understood).
+/// Whether the PC picture swapped in for the displayed buffer is grown to
+/// the GS buffer's size at present. Dec 19 skipping it showed black game
+/// frames in the game; that black was the native post swap bug (E:
+/// 6194199), so since Dec 20 it is skipped with screen-high pictures.
 /// SOR_PRESENT_DEBUG=1 (tests): for 8 presents every 300 renderer
 /// frames, logs what the present showed and reads back how much of the
 /// source, the PC pictures and the output is not black (slow).
@@ -5645,7 +5645,14 @@ fn present_debug(frame: u64) -> bool {
 
 fn pc_regrow_shown() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("SOR_PC_REGROW_SHOWN").map_or(true, |v| v != "0"))
+    // Regrowing a screen-high picture to the GS buffer's size at present
+    // made a new texture + copy every frame; off with screen-high pictures
+    // (the default). `SOR_PC_REGROW_SHOWN=1|0` forces it.
+    *ON.get_or_init(|| match std::env::var("SOR_PC_REGROW_SHOWN").ok().as_deref() {
+        Some("0") => false,
+        Some(_) => true,
+        None => pc_frame::pc_full_height(),
+    })
 }
 
 /// What the renderer read from GS local memory (the PS2 memory model):

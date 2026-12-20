@@ -595,19 +595,21 @@ impl Renderer {
         // the picture in the shader (stage.wgsl `band`, on for targets
         // under 512 lines), so the rasterizer never clips points far past
         // it (that garbled near-camera floor textures on lavapipe).
-        // `SOR_PC_SCREEN_HEIGHT=0`: the GS path's 512-line power of two
-        // (the old guard band); `=N`: at least N lines (tests).
+        // `SOR_PC_SCREEN_HEIGHT=N` (N > 1): at least N lines (tests).
         //
-        // Default since Dec 19: the full 512-line size, as the displayed
-        // buffer the picture stands in for at `present`. A screen-high
-        // picture was grown to that size there on every game frame (a new
-        // texture and a copy), and on NVIDIA in the game that copy came out
-        // black (the HUD over black on every game frame).
-        // `SOR_PC_SCREEN_HEIGHT=1`: screen height (the old way).
+        // Default since Dec 20: the screen's height. Dec 19 to 20 it was
+        // the GS path's 512-line size (`SOR_PC_FULL_HEIGHT=1` or
+        // `SOR_PC_SCREEN_HEIGHT=0` = that way), because the picture regrown
+        // to that size at `present` came out black on NVIDIA; that black was
+        // the native post swap bug (fixed in E: 6194199), and `present` no
+        // longer regrows a screen-high picture (`pc_regrow_shown`). At 4K
+        // the 512-line size made the picture and every buffer sized from it
+        // (ray tracing, post copies, UI layer) 4937 rows for a 2160-row
+        // screen: about 1 GB more video memory, and traced rows nobody sees.
         let h = match std::env::var("SOR_PC_SCREEN_HEIGHT").ok().and_then(|v| v.parse::<u32>().ok()) {
-            Some(1) => h,
             Some(n) if n > 1 => h.max(n),
-            _ => h.next_power_of_two().max(512),
+            _ if pc_full_height() => h.next_power_of_two().max(512),
+            _ => h,
         };
         let key = PC_KEY + slot;
         let frame = self.frame;
@@ -1179,4 +1181,14 @@ impl Renderer {
 pub(crate) fn pc_trace_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("SOR_PC_TRACE").is_ok_and(|v| v == "1"))
+}
+
+/// `SOR_PC_FULL_HEIGHT=1` (or the older `SOR_PC_SCREEN_HEIGHT=0`): PC
+/// pictures at the GS path's 512-line size (Dec 19 to Dec 20 default).
+pub(crate) fn pc_full_height() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("SOR_PC_FULL_HEIGHT").is_ok_and(|v| v == "1")
+            || std::env::var("SOR_PC_SCREEN_HEIGHT").is_ok_and(|v| v.trim() == "0")
+    })
 }
