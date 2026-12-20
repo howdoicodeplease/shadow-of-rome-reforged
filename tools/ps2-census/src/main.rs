@@ -474,6 +474,12 @@ fn run(a: &Args) -> Result<(), String> {
     }
     let mut report = census.report(&names, w, &refs, &p, a.top);
     report += &vu1_report(&census);
+    report += &table_report(&census, &names, w, &refs);
+    if std::env::var_os("SOR_CENSUS_UPLOADS").is_some() {
+        for (bp, (n, k)) in &census.last_upload {
+            eprintln!("upload bp {bp:#x} blocks {n}: {}", key_name(*k, &names, w, &refs));
+        }
+    }
     std::fs::write(out.join("census.txt"), &report).map_err(|e| e.to_string())?;
     std::fs::write(out.join("census.tsv"), census.tsv(&names, w, &refs)).map_err(|e| e.to_string())?;
     let mut ft = String::from("frame\tgs_draws\tuploads\tupload_kb\towned_feeds\tnative_marks\n");
@@ -484,6 +490,32 @@ fn run(a: &Args) -> Result<(), String> {
     print!("{report}");
     eprintln!("ps2-census: wrote {}", out.display());
     Ok(())
+}
+
+/// Texture table against GS memory, per item routine, with the writer of
+/// the last upload to each missed/differing texture's TBP and CBP.
+fn table_report(c: &Census, names: &names::Names, w: &Writers, refs: &refs::Refs) -> String {
+    let mut s = String::from("\nTexture table vs GS memory, by item routine (native mark textures: same / DIFFER / missing):\n");
+    let fr = c.frames.max(1) as f64;
+    for (who, n) in &c.table_by {
+        let _ = writeln!(s, "  {who}: {} / {} / {} ({:.1} / {:.1} / {:.1} per frame)", n[0], n[1], n[2], n[0] as f64 / fr, n[1] as f64 / fr, n[2] as f64 / fr);
+        for ((w2, key), (miss, diff, tw, cw)) in &c.table_miss_by {
+            if w2 != who {
+                continue;
+            }
+            let name = |k: &Option<Key>| k.map_or("(not sent in this run: before the snapshot)".to_string(), |k| key_name(k, names, w, refs));
+            let _ = writeln!(
+                s,
+                "    tex0 {key:#x} (tbp {:#x} psm {:#x} cbp {:#x}): missing {miss}, differ {diff}; TBP last sent by {}; CBP last sent by {}",
+                key & 0x3fff,
+                key >> 20 & 0x3f,
+                key >> 37 & 0x3fff,
+                name(tw),
+                name(cw)
+            );
+        }
+    }
+    s
 }
 
 /// Owned register write counts (SOR_GS_REGCOUNT), per register.
@@ -690,12 +722,43 @@ struct Census {
     /// The texture table of the frame being checked.
     frame_table: Option<std::sync::Arc<sor_native::textab::Table>>,
     table_differ_n: std::collections::BTreeMap<u64, u64>,
+    /// Last upload into GS memory by start block: (blocks, writer).
+    last_upload: BTreeMap<u32, (u32, Key)>,
+    /// Texture table check per item routine ("system hook"): [same, differ, missing].
+    table_by: BTreeMap<String, [u64; 3]>,
+    /// Missed or differing TEX0 keys per item routine: (missed, differed,
+    /// writer of the last upload to TBP, to CBP).
+    table_miss_by: BTreeMap<(String, u64), (u64, u64, Option<Key>, Option<Key>)>,
 }
 
 impl Census {
     /// Checks every texture a native mark used against the texture table
     /// as it is now (the census runs the front end in step with the game).
-    fn check_table(&mut self, ctx: &sor_gs::draw::NativeCtx) {
+    /// The writer of the last upload covering GS block `bp`.
+    fn uploader(&self, bp: u32) -> Option<Key> {
+        let (&start, &(blocks, k)) = self.last_upload.range(..=bp).next_back()?;
+        (bp < start + blocks.max(1)).then_some(k)
+    }
+
+    fn note_check(&mut self, who: &str, tex0: u64, slot: usize) {
+        self.table_by.entry(who.to_string()).or_default()[slot] += 1;
+        if slot == 0 {
+            return;
+        }
+        let key = tex0 & sor_native::textab::KEY;
+        let tw = self.uploader((tex0 & 0x3fff) as u32);
+        let cw = (matches!(tex0 >> 20 & 0x3f, 0x13 | 0x14 | 0x1b | 0x24 | 0x2c)).then(|| self.uploader((tex0 >> 37 & 0x3fff) as u32)).flatten();
+        let e = self.table_miss_by.entry((who.to_string(), key)).or_insert((0, 0, None, None));
+        if slot == 2 {
+            e.0 += 1;
+        } else {
+            e.1 += 1;
+        }
+        e.2 = tw.or(e.2);
+        e.3 = cw.or(e.3);
+    }
+
+    fn check_table(&mut self, ctx: &sor_gs::draw::NativeCtx, who: &str) {
         static NO_MEM: std::sync::OnceLock<Box<sor_gs::LocalMemory>> = std::sync::OnceLock::new();
         let table = self.frame_table.clone().unwrap_or_else(sor_native::textab::current);
         for nt in &ctx.textures {
@@ -706,11 +769,16 @@ impl Census {
             let g = nt.texture.get(NO_MEM.get_or_init(|| Box::new(sor_gs::LocalMemory::new())));
             match table.lookup(nt.tex0.0, ctx.texa.0) {
                 None => {
+                    self.note_check(who, nt.tex0.0, 2);
                     self.table[2] += 1;
                     self.table_missing.insert(nt.tex0.0 & sor_native::textab::KEY);
                 }
-                Some(t) if t.id == g.id => self.table[0] += 1,
+                Some(t) if t.id == g.id => {
+                    self.note_check(who, nt.tex0.0, 0);
+                    self.table[0] += 1
+                }
                 Some(t) => {
+                    self.note_check(who, nt.tex0.0, 1);
                     self.table[1] += 1;
                     *self.table_differ_n.entry(nt.tex0.0 & sor_native::textab::KEY).or_default() += 1;
                     if self.table_differ.insert(nt.tex0.0 & sor_native::textab::KEY) {
@@ -825,6 +893,7 @@ impl FrameCtx<'_> {
                     let bytes = u64::from(rect.w) * u64::from(rect.h) * bpp(rect.psm) / 8;
                     self.census.cur[1] += 1;
                     self.census.cur[2] += bytes;
+                    self.census.last_upload.insert(rect.bp, ((bytes / 256) as u32, src.key()));
                     if let Some(s) = self.site(src) {
                         s.uploads += 1;
                         s.upload_bytes += bytes;
@@ -844,13 +913,13 @@ impl FrameCtx<'_> {
                     }
                 }
                 Command::Native { anchor, ctx, .. } => {
-                    if self.counting {
-                        self.census.check_table(ctx);
-                    }
                     let (system, hook) = self
                         .systems
                         .get(*anchor as usize)
                         .map_or(("(item of an earlier frame)".to_string(), 0), |(s, h)| (s.name().to_string(), *h));
+                    if self.counting {
+                        self.census.check_table(ctx, &format!("{system} hook {hook:#x}"));
+                    }
                     self.census.cur[4] += 1;
                     if self.counting {
                         *self.census.marks.entry(system.clone()).or_default() += 1;
