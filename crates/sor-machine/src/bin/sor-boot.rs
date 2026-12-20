@@ -308,6 +308,18 @@ fn main() {
         _ if play.is_some() => Box::new(sor_install::ExtractedDisc::open(play.as_deref().unwrap()).unwrap_or_else(|e| die(&e))),
         _ => die("give --iso GAME.iso"),
     };
+    // SOR_RTMUSIC_INLINE=1: the real-time music player reads its own copy
+    // of the disc and plays into the tick's sound (headless check).
+    if std::env::var_os("SOR_RTMUSIC_INLINE").is_some() {
+        let src: Option<Box<dyn Disc + Send>> = match (&iso, &partial) {
+            (Some(p), _) => FileDisc::open(p).ok().map(|d| Box::new(d) as Box<dyn Disc + Send>),
+            (None, Some((img, rng))) => PartialDisc::open(img, rng).ok().map(|d| Box::new(d) as Box<dyn Disc + Send>),
+            _ => None,
+        };
+        if let Some(d) = src {
+            sor_audio::rtmusic::set_source(d);
+        }
+    }
     struct Dyn(Box<dyn Disc + Send>);
     impl Disc for Dyn {
         fn sectors(&self) -> u32 {

@@ -495,6 +495,12 @@ impl Mods {
 
     /// Wraps the player's disc so replaced files are found. Call before
     /// `Boot::new`; [`Mods::install`] then points the game at them.
+    /// True when mods replace game files or models (the disc the game
+    /// reads then differs from the installed one).
+    pub fn replaces_files(&self) -> bool {
+        !self.files.is_empty() || !self.models.is_empty()
+    }
+
     pub fn prepare_disc(&mut self, disc: Box<dyn Disc + Send>) -> Box<dyn Disc + Send> {
         self.prepare_disc_with_elf(disc, None)
     }

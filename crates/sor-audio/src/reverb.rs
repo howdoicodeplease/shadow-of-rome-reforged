@@ -79,6 +79,20 @@ pub fn mode() -> Mode {
 /// 4): `rev_num` by area id (u16 at `0x4be2e8`); `sub` is the u16 at
 /// `0x4be2e0`, which picks between two depths in area 227. The driver
 /// sends `rev_num << 8` as the effect volume (0x7fff = full).
+static AREA: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The game's area id (`0x4be2e8`) and sub value (`0x4be2e0`), read from
+/// EE memory by the machine before each VBlank.
+pub fn set_area(area: u16, sub: i16) {
+    AREA.store(u32::from(area) | (u32::from(sub as u16) << 16), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// What [`set_area`] last gave.
+pub fn area() -> (u16, i16) {
+    let v = AREA.load(std::sync::atomic::Ordering::Relaxed);
+    (v as u16, (v >> 16) as u16 as i16)
+}
+
 pub fn area_depth(area: u16, sub: i16) -> u16 {
     let n: u16 = match area {
         16 | 96 | 64 | 65 | 66 | 67 | 186 | 17 | 97 | 196 => 22,

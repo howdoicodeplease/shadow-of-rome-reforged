@@ -20,6 +20,26 @@ pub const DISK_TYPE_PS2DVD: i32 = 0x14;
 /// `sceCdDiskReady` result: drive ready.
 pub const CD_COMPLETE: i32 = 2;
 
+/// The last `sceCdRead` requests (`lsn`, sectors, guest buffer), newest
+/// last. Host only, never in snapshots: the real-time music player
+/// (`sor_audio::rtmusic`) finds where a stream's file starts from them.
+static RECENT_READS: std::sync::Mutex<std::collections::VecDeque<(u32, u32, u32)>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+
+fn note_read(lsn: u32, sectors: u32, buf: u32) {
+    if let Ok(mut q) = RECENT_READS.lock() {
+        if q.len() >= 32 {
+            q.pop_front();
+        }
+        q.push_back((lsn, sectors, buf));
+    }
+}
+
+/// The recent `sceCdRead` requests, oldest first (see `RECENT_READS`).
+pub fn recent_reads() -> Vec<(u32, u32, u32)> {
+    RECENT_READS.lock().map(|q| q.iter().copied().collect()).unwrap_or_default()
+}
+
 /// A read-only 2048-byte-sector disc image.
 pub trait Disc {
     /// Number of sectors on the disc.
@@ -228,6 +248,7 @@ impl Cdvd {
             self.error = CDERR_READ;
             return 0;
         };
+        note_read(lsn, sectors, buf);
         let mut sec = [0; SECTOR];
         for k in 0..sectors {
             if !disc.read_sector(lsn.wrapping_add(k), &mut sec) {

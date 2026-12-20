@@ -395,6 +395,8 @@ enum Item {
     /// Smooth sound (`AudioOptions::smooth`).
     SmoothSound,
     Reverb,
+    /// Music timing: real time / game ticks (`AudioOptions::rt_music`).
+    MusicTiming,
     /// The game's own options (`crate::game_options`): subtitles,
     /// tutorial messages, violence, blood.
     GameSubtitles,
@@ -441,7 +443,7 @@ fn advanced_group(item: Item) -> Option<&'static str> {
         Hz | Delta => "Game speed",
         GfxRenderer | GfxApi | HudRenderer | TextureSource | Renderer3d | Meshlets | DebugTools => "Renderer",
         StableLighting | DynShadows | OpacityMicromaps => "Ray tracing tuning",
-        ScreenFx | FullFont | Reverb => "Look and sound",
+        ScreenFx | FullFont | Reverb | MusicTiming => "Look and sound",
         _ => return None,
     })
 }
@@ -716,6 +718,7 @@ const SETUP_ROWS: &[(Item, [Option<&str>; 5])] = {
         (Item::ScreenFx, all("PS2", "Modern")),
         (Item::FullFont, all("List only", "Whole font")),
         (Item::Reverb, all("PS2", "Modern")),
+        (Item::MusicTiming, all("Game frames", "Real time")),
         (Item::KeepSpeed, all("Off", "On")),
         (Item::StableLighting, all("Off", "On")),
         (Item::DynShadows, [N, N, Some("Fast"), Some("Fast"), Some("Full")]),
@@ -1054,7 +1057,7 @@ fn base_items(tab: usize) -> Vec<Item> {
         AUDIO_TAB => {
             let mut v = vec![Header("Output"), AudioDevice, Header("Volume")];
             v.extend((0..crate::audio::BUSES.len()).map(Volume));
-            v.extend([Header("3D audio"), Audio3d, SmoothSound, Reverb, Header("Controller speaker"), PadSpeaker, SpeakerVolume]);
+            v.extend([Header("3D audio"), Audio3d, SmoothSound, Reverb, MusicTiming, Header("Controller speaker"), PadSpeaker, SpeakerVolume]);
             v
         }
         _ => vec![
@@ -2155,6 +2158,11 @@ impl SettingsMenu {
             Item::PadSpeaker => crate::audio::options().step_speaker(step),
             Item::Audio3d => crate::audio::options().step_spatial(step),
             Item::Reverb => crate::audio::options().step_reverb(step),
+            Item::MusicTiming => {
+                let mut o = crate::audio::options();
+                o.rt_music = !o.rt_music;
+                o.apply_volumes();
+            }
             Item::SmoothSound => {
                 let mut o = crate::audio::options();
                 o.smooth = !o.smooth;
@@ -3931,7 +3939,7 @@ fn save(item: Item, ctx: &mut Ctx) {
         // The game's own settings live in its memory and are saved with
         // its system data.
         i if is_game_item(i) => {}
-        Item::AudioDevice | Item::Volume(_) | Item::PadSpeaker | Item::SpeakerVolume | Item::Audio3d | Item::SmoothSound | Item::Reverb => crate::audio::options().save(),
+        Item::AudioDevice | Item::Volume(_) | Item::PadSpeaker | Item::SpeakerVolume | Item::Audio3d | Item::SmoothSound | Item::Reverb | Item::MusicTiming => crate::audio::options().save(),
         Item::PadRow(_) => ctx.pad.save(),
         Item::ExRow(_) => ctx.display.modern.save(),
         Item::CheatRow(_) => ctx.display.cheats.save(),
@@ -4049,6 +4057,7 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::Audio3d => "3D audio".into(),
         Item::SmoothSound => "Smooth sound".into(),
         Item::Reverb => "Reverb".into(),
+        Item::MusicTiming => "Music timing".into(),
         Item::Volume(i) => crate::audio::BUSES[i].2.into(),
         Item::Sensitivity => "Mouse sensitivity".into(),
         Item::InvertY => "Invert mouse look".into(),
@@ -4297,6 +4306,7 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         Item::Audio3d => crate::audio::spatial_label(crate::audio::options().spatial).into(),
         Item::SmoothSound => on_off(crate::audio::options().smooth),
         Item::Reverb => crate::audio::reverb_label(crate::audio::options().reverb).into(),
+        Item::MusicTiming => if crate::audio::options().rt_music { "Real time" } else { "Game frames" }.into(),
         Item::BloodPools => if d.blood_pools <= 64 { "Original (64)".into() } else { format!("Keep {}", d.blood_pools) },
         Item::Cloth => if d.cloth { "On" } else { "Off" }.into(),
         Item::DetailedCrowd => if d.crowd { "On" } else { "Off" }.into(),
@@ -4650,6 +4660,7 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::Volume(_) => "Sound of the full-motion movies.".into(),
         Item::PadSpeaker => "Plays the arena crowd's cheers and boos from the DualSense's own speaker (or headphones plugged into it), Astro Bot style: on the controller only, or on both. Needs the DualSense on USB; over Bluetooth the crowd stays on your speakers. Only what you hear changes.".into(),
         Item::SpeakerVolume => "How loud the controller speaker plays.".into(),
+        Item::MusicTiming => "Real time plays the game's music tracks on the sound card's own clock, straight from the game files: the same notes, loops and volume, but never stretched when frames run slow and not cut off while an area loads. Speech stays timed by the game, so lip-sync is unchanged. Game frames makes the music once per game frame, as the PS2 did.".into(),
         Item::Reverb => "Room echo in the places the PS2 game had it (stone halls, caves). Modern: a smooth stereo reverb, sound effects included, music kept dry. PS2: the console's own reverb, on what it was used for (music, voices, ambience). Off: dry, as this port sounded before.".into(),
         Item::SmoothSound => "Resamples sound effects and speech to 48 kHz with a smooth cubic curve instead of a straight-line blend: less grain and hiss on the game's low-rate sounds. Off: the plain blend.".into(),
         Item::Audio3d => "Places effects around you where the game puts them: HRTF is binaural, for headphones (sounds to your left, right, above, behind); Speakers is a plain left/right pan. Music, speech, movies and effects without a position stay exactly as they were. Off is the original stereo mix, bit for bit.".into(),

@@ -55,6 +55,9 @@ pub struct AudioOptions {
     pub smooth: bool,
     /// Reverb: modern (default), the PS2's own, or off (dry).
     pub reverb: sor_audio::reverb::Mode,
+    /// Music timing: real time on the sound device (default) or the game's
+    /// ticks, as on the PS2 (`sor_audio::rtmusic`).
+    pub rt_music: bool,
     /// Output devices seen last (names), for the menu. Not saved.
     pub devices: Vec<String>,
     /// The device playing now. Not saved.
@@ -72,6 +75,7 @@ impl Default for AudioOptions {
             spatial: Mode::Off,
             smooth: true,
             reverb: sor_audio::reverb::Mode::Modern,
+            rt_music: true,
             devices: Vec::new(),
             playing: String::new(),
             path: None,
@@ -127,6 +131,10 @@ impl AudioOptions {
                 };
                 continue;
             }
+            if k == "music_timing" {
+                self.rt_music = !matches!(v.to_ascii_lowercase().as_str(), "game" | "ps2" | "tick" | "off");
+                continue;
+            }
             if k == "smooth_sound" {
                 self.smooth = !matches!(v.to_ascii_lowercase().as_str(), "off" | "false" | "0");
                 continue;
@@ -170,6 +178,9 @@ impl AudioOptions {
         s += "# Reverb in the places the game has it: modern (smooth stereo room, effects included),\n\
               # ps2 (the PS2 sound chip's own reverb, as the console played it) or off (dry).\n";
         s += &format!("reverb = {}\n", reverb_key(self.reverb));
+        s += "# Music timing: realtime (played on the sound device's clock, never stretched or stopped\n\
+              # by slow frames or loading) or game (made once per game frame, as on the PS2).\n";
+        s += &format!("music_timing = {}\n", if self.rt_music { "realtime" } else { "game" });
         s
     }
 
@@ -190,6 +201,7 @@ impl AudioOptions {
         spatial::set_mode(self.spatial);
         sor_audio::spu::set_smooth(self.smooth);
         sor_audio::reverb::set_mode(self.reverb);
+        sor_audio::rtmusic::set_enabled(self.rt_music);
         if self.spatial == Mode::Hrtf {
             // Build the HRIR sphere now (a menu change), not on the first
             // sound in the game.
@@ -452,6 +464,9 @@ where
 /// [`Player`], which keeps the sound smooth when the game runs slow.
 struct Resampler {
     player: Player,
+    /// Real-time music rendered a block at a time (`sor_audio::rtmusic`).
+    music: Vec<[f32; 2]>,
+    music_at: usize,
     step: f64,
     pos: f64,
     prev: [f32; 2],
@@ -462,6 +477,8 @@ impl Resampler {
     fn new(out: AudioOut, from: u32, to: u32) -> Self {
         Resampler {
             player: Player::new(out),
+            music: vec![[0.0; 2]; 256],
+            music_at: 256,
             step: f64::from(from) / f64::from(to.max(1)),
             pos: 0.0,
             prev: [0.0; 2],
@@ -470,7 +487,15 @@ impl Resampler {
     }
 
     fn source(&mut self) -> [f32; 2] {
-        self.player.next_frame()
+        if self.music_at >= self.music.len() {
+            self.music.fill([0.0; 2]);
+            sor_audio::rtmusic::render(&mut self.music);
+            self.music_at = 0;
+        }
+        let m = self.music[self.music_at];
+        self.music_at += 1;
+        let f = self.player.next_frame();
+        [f[0] + m[0], f[1] + m[1]]
     }
 
     /// The next output frame.

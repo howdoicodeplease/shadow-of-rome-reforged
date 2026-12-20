@@ -2336,6 +2336,15 @@ impl Boot {
         }
         if self.frames > 0 {
             if let Some(m) = self.m.as_mut() {
+                // Host-only views of EE memory for the sound mixer (the
+                // IOP side sees only IOP memory): real-time music streams
+                // and the area's reverb.
+                sor_audio::rtmusic::set_descs(sor_audio::rtmusic::read_descs(&mut m.ram));
+                {
+                    use sor_platform::GuestMem;
+                    let (a, b) = (m.ram.read_u16(0x4be2e8), m.ram.read_u16(0x4be2e0) as i16);
+                    sor_audio::reverb::set_area(a, b);
+                }
                 m.plat.vblank();
                 m.movie_quiet = m.movie_quiet.saturating_add(1);
             }

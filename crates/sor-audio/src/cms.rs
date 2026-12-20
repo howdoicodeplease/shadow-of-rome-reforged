@@ -74,6 +74,10 @@ struct Stream {
     /// Mode 1: ADPCM history of the two channels and decoded frames.
     dec: [Adpcm; 2],
     pending: std::collections::VecDeque<[i16; 2]>,
+    /// Host only (never in snapshots): stereo frames mixed since the
+    /// stream began, `None` when it began before a snapshot load. The
+    /// real-time music player lines up with it.
+    played: Option<u64>,
 }
 
 impl Stream {
@@ -95,6 +99,7 @@ impl Stream {
         self.avail = 0;
         self.dec = Default::default();
         self.pending.clear();
+        self.played = Some(0);
     }
 }
 
@@ -146,6 +151,29 @@ fn reply(recv: &mut [u8], words: &[u32]) {
 impl Cms {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A stream's state for the real-time music player (host only):
+    /// (state, paused, volume with 0xffff00 = full).
+    pub fn stream_info(&self, idx: usize) -> (u8, bool, i32) {
+        let s = &self.streams[idx % STREAMS];
+        (s.state, s.paused, s.vol)
+    }
+
+    /// Stereo frames of stream `idx` mixed since it began (host only;
+    /// `None` after a snapshot load until it begins again).
+    pub fn played(&self, idx: usize) -> Option<u64> {
+        self.streams[idx % STREAMS].played
+    }
+
+    /// Frames mixed but not yet handed to the tick (the mix runs ahead).
+    pub fn queued(&self) -> usize {
+        self.mixed.len()
+    }
+
+    /// The PCM input volume (`fno 5`), 0x3fff = full.
+    pub fn master_volume(&self) -> i32 {
+        self.master.clamp(0, MASTER_FULL)
     }
 
     /// True while any stream is playing (for logs and tests).
@@ -402,8 +430,14 @@ impl Cms {
                         }
                     }
                     let count = (n / 2) as usize;
+                    if let Some(p) = s.played.as_mut() {
+                        *p += n as u64 / 4;
+                    }
                     ram.read_bytes(src, &mut tmp[..n as usize]);
-                    let v = s.vol >> 8;
+                    // Streams the real-time music player plays itself are
+                    // still consumed (the game sees no change) but left
+                    // out of this mix.
+                    let v = if crate::rtmusic::claimed(idx) { 0 } else { s.vol >> 8 };
                     for (k, d) in buf.iter_mut().enumerate().take(count) {
                         let x = i32::from(i16::from_le_bytes([tmp[2 * k], tmp[2 * k + 1]]));
                         // (x * v) / 65536, rounding toward zero as the module does.
@@ -560,6 +594,7 @@ impl Stream {
             total: r.i32()?,
             dec: [Adpcm::load(r)?, Adpcm::load(r)?],
             pending: load_frames(r)?,
+            played: None,
         })
     }
 }

@@ -18,6 +18,7 @@ pub mod adpcm;
 pub mod cms;
 pub mod mix;
 pub mod reverb;
+pub mod rtmusic;
 pub mod out;
 pub mod snddrv;
 pub mod spatial;
@@ -159,12 +160,23 @@ impl IopServices for SoundIop {
         let n = self.frames_this_tick();
         let mut mix = vec![[0i32; 2]; n];
         let mut voices = vec![[0i32; 2]; n];
+        // Real-time music: follow the game's music streams first, so the
+        // ones played on the device clock stay out of this tick's mix.
+        let descs = rtmusic::take_descs();
+        let cms = &self.cms;
+        // Tick sound between the mix and the speakers: the mix's own
+        // queue, then (with a device) the output queue and the player's
+        // buffer.
+        let ahead = if std::env::var_os("SOR_RTMUSIC_INLINE").is_some() { 0 } else { self.out.queued() + Player::TARGET };
+        rtmusic::sync(&descs, |i| cms.stream_info(i), cms.master_volume(), |i| {
+            cms.played(i).map(|p| (p, (cms.queued() + ahead) as u32))
+        });
         self.cms.render_parts(ram, &mut mix, Some(&mut voices));
         // Core 1's reverb depth: what the game last set, else the game's
         // own area table (after a snapshot load, before it sets it again).
         let depth = reverb::forced_depth().map(|d| [d, d]).or(self.snd.effect_depth).unwrap_or_else(|| {
-            use sor_platform::GuestMem;
-            let d = reverb::area_depth(ram.read_u16(0x4be2e8), ram.read_u16(0x4be2e0) as i16);
+            let (a, b) = reverb::area();
+            let d = reverb::area_depth(a, b);
             [d, d]
         });
         // The reverb's stream input: on the PS2 all of core 1's PCM input
@@ -192,6 +204,22 @@ impl IopServices for SoundIop {
                 [l.clamp(-32768, 32767) as i16, r.clamp(-32768, 32767) as i16]
             })
             .collect();
+        // Headless check of the real-time music (`SOR_RTMUSIC_INLINE=1`):
+        // play it into this tick's frames, as if the device ran in step.
+        let frames = if std::env::var_os("SOR_RTMUSIC_INLINE").is_some() {
+            let mut rt = vec![[0f32; 2]; frames.len()];
+            rtmusic::render(&mut rt);
+            frames
+                .iter()
+                .zip(&rt)
+                .map(|(f, r)| {
+                    let add = |a: i16, b: f32| (i32::from(a) + (b * 32768.0) as i32).clamp(-32768, 32767) as i16;
+                    [add(f[0], r[0]), add(f[1], r[1])]
+                })
+                .collect()
+        } else {
+            frames
+        };
         if let Some(w) = &mut self.wav {
             w.write(&frames);
         }
