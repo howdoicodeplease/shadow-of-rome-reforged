@@ -82,6 +82,24 @@ fn adapter_name(desc: &DXGI_ADAPTER_DESC1) -> String {
 }
 
 impl Context {
+    /// Video and upload memory held by the allocator: (bytes in live
+    /// allocations, bytes of its heaps, heap count, allocation count, the
+    /// biggest users by name as (name, bytes, count)), for diagnostics.
+    pub fn memory_report(&self, top: usize) -> Option<(u64, u64, usize, usize, Vec<(String, u64, usize)>)> {
+        let g = self.allocator.lock().unwrap();
+        let r = g.as_ref()?.generate_report();
+        let mut by: std::collections::HashMap<&str, (u64, usize)> = std::collections::HashMap::new();
+        for a in &r.allocations {
+            let e = by.entry(a.name.as_str()).or_default();
+            e.0 += a.size;
+            e.1 += 1;
+        }
+        let mut v: Vec<(String, u64, usize)> = by.into_iter().map(|(n, (b, c))| (n.to_string(), b, c)).collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1));
+        v.truncate(top);
+        Some((r.total_allocated_bytes, r.total_capacity_bytes, r.blocks.len(), r.allocations.len(), v))
+    }
+
     /// Opens the best adapter: discrete (high-performance order) first,
     /// then the `prefer` name; it must run feature level 12.0.
     pub fn new(opts: &Options) -> Result<Self> {

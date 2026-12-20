@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use rhi_dx12::cmd::{Targets, Use};
 use rhi_dx12::pipeline::{self as p, Binding, DescriptorSet, Kind as BindKind, Pipeline, SetLayout};
-use rhi_dx12::resource::{Buffer, BufferUsage, Extent, Image, ImageUsage, Sampler};
+use rhi_dx12::resource::{Extent, Image, ImageUsage, Sampler};
 use rhi_dx12::shader::{Shader, Stage};
 use rhi_dx12::windows::core::Interface;
 use rhi_dx12::windows::Win32::Foundation::RECT;
@@ -33,8 +33,9 @@ pub(super) struct GsState {
     pipes: HashMap<(GsPipe, i32), Pipeline>,
     /// Shader views of wgpu textures, by resource.
     views: HashMap<usize, (Image, gpu::Texture, u64)>,
-    /// The current flush's data: (batch id, slot, uniforms, vertices).
-    data: Option<(u64, usize, Buffer, Buffer)>,
+    /// The current flush's data: (batch id, slot, uniforms, vertices,
+    /// vertex bytes); uniforms and vertices live in that slot's arena.
+    data: Option<(u64, usize, (usize, u64), (usize, u64), u64)>,
 }
 
 pub(super) fn factor(f: gpu::BlendFactor) -> D3D12_BLEND {
@@ -197,6 +198,11 @@ impl GsState {
         Some(key)
     }
 
+    /// (views, pipelines) held, for `SOR_DX12_STATS`.
+    pub(super) fn counts(&self) -> (usize, usize) {
+        (self.views.len(), self.pipes.len())
+    }
+
     /// The image behind a key from [`GsState::view`].
     pub(super) fn image(&self, key: usize) -> &Image {
         &self.views[&key].0
@@ -283,18 +289,15 @@ impl Dx12Native {
             // CBVs cover 256 bytes past the last block's start.
             let mut u = batch.uniforms.to_vec();
             u.resize(u.len() + 256, 0);
-            let v = if batch.vertices.is_empty() { vec![0u8; 32] } else { batch.vertices.to_vec() };
-            let (Ok(ub), Ok(vb)) = (
-                Buffer::with_data(&ctx, &u, BufferUsage::UNIFORM, "native gs uniforms"),
-                Buffer::with_data(&ctx, &v, BufferUsage::VERTEX, "native gs vertices"),
-            ) else {
+            let v: &[u8] = if batch.vertices.is_empty() { &[0u8; 32] } else { batch.vertices };
+            let arena = &mut self.slots[self.cur].arena;
+            let (Some(ub), Some(vb)) = (arena.alloc_any(&ctx, &u, "native gs uniforms"), arena.alloc_any(&ctx, v, "native gs vertices")) else {
                 eprintln!("native dx12: gs: out of memory");
                 return false;
             };
+            let vlen = v.len() as u64;
             let gs = self.gs.as_deref_mut().expect("made above");
-            if let Some((_, slot, a, b)) = gs.data.replace((batch.id, self.cur, ub, vb)) {
-                self.slots[slot].garbage.buffers.extend([a, b]);
-            }
+            gs.data = Some((batch.id, self.cur, ub, vb, vlen));
         }
         // Targets, views, pipelines, descriptor sets; and with more than
         // one group, the state each group wants of each texture.
@@ -397,13 +400,14 @@ impl Dx12Native {
         // Descriptors.
         {
             let gs = self.gs.as_deref().expect("made above");
-            let (_, _, ub, _) = gs.data.as_ref().expect("set above");
+            let &(_, _, (ui, uo), _, _) = gs.data.as_ref().expect("set above");
             let slot = &self.slots[self.cur];
+            let ub = slot.arena.buf(ui);
             // Each set is written through the pool it came from (its
             // sampler indices live in that pool's buffer).
             for (&off, &i) in &uset_of {
                 let (set, pi) = &usets[i];
-                slot.pools[*pi].write_buffer(set, 0, BindKind::Uniform, ub, off as u64, batch.uniform_size);
+                slot.pools[*pi].write_buffer(set, 0, BindKind::Uniform, ub, uo + off as u64, batch.uniform_size);
             }
             for (keys, &i) in &tset_of {
                 let (s, pi) = &tsets[i];
@@ -439,8 +443,8 @@ impl Dx12Native {
             }
         };
         let gs = self.gs.as_deref().expect("made above");
-        let (_, _, _, vb) = gs.data.as_ref().expect("set above");
-        let vbv = D3D12_VERTEX_BUFFER_VIEW { BufferLocation: vb.address(), SizeInBytes: vb.size as u32, StrideInBytes: GS_STRIDE };
+        let &(_, _, _, (vi, vo), vlen) = gs.data.as_ref().expect("set above");
+        let vbv = D3D12_VERTEX_BUFFER_VIEW { BufferLocation: self.slots[self.cur].arena.buf(vi).address() + vo, SizeInBytes: vlen as u32, StrideInBytes: GS_STRIDE };
         let mut stats = (0u64, 0u64);
         for (passes, want) in groups.iter().zip(&wants) {
             for &(k, u) in want {

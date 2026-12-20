@@ -58,7 +58,12 @@ pub struct DxTarget<'a> {
 struct Arena {
     chunks: Vec<Buffer>,
     at: (usize, u64),
+    /// Uploads larger than half a chunk, freed with the slot.
+    big: Vec<Buffer>,
 }
+
+/// Marks an [`Arena::alloc_any`] index as one of `big`.
+const BIG: usize = 1 << 30;
 
 impl Arena {
     /// Copies `data` in; returns the chunk and offset. Room is kept up to a
@@ -82,10 +87,25 @@ impl Arena {
         self.at.1 = off + n;
         (self.at.0, off)
     }
+
+    /// Like `alloc`, but data of any size: big data gets its own buffer
+    /// (kept until the slot comes round again). Read back with `buf`.
+    fn alloc_any(&mut self, ctx: &Arc<Context>, data: &[u8], name: &str) -> Option<(usize, u64)> {
+        if data.len() as u64 > CHUNK / 2 {
+            let b = Buffer::with_data(ctx, data, BufferUsage::UNIFORM | BufferUsage::STORAGE | BufferUsage::VERTEX, name).ok()?;
+            self.big.push(b);
+            return Some((BIG | (self.big.len() - 1), 0));
+        }
+        Some(self.alloc(ctx, data))
+    }
+
+    fn buf(&self, i: usize) -> &Buffer {
+        if i & BIG != 0 { &self.big[i & !BIG] } else { &self.chunks[i] }
+    }
 }
 
 fn new_chunk(ctx: &Arc<Context>) -> Buffer {
-    Buffer::new(ctx, CHUNK, BufferUsage::UNIFORM | BufferUsage::STORAGE, MemoryLocation::CpuToGpu, "native frame data")
+    Buffer::new(ctx, CHUNK, BufferUsage::UNIFORM | BufferUsage::STORAGE | BufferUsage::VERTEX, MemoryLocation::CpuToGpu, "native frame data")
         .expect("native: host memory")
 }
 
@@ -345,7 +365,7 @@ impl Dx12Native {
         let dummy = Image::new(&ctx, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, ImageUsage::SAMPLED | ImageUsage::COPY_DST, 1, "native dummy")?;
         let up = image_upload(&ctx, &dummy, &[(1, 1, vec![0x80; 4])]);
         let slots = (0..SLOTS)
-            .map(|_| Slot { arena: Arena { chunks: Vec::new(), at: (0, 0) }, pools: Vec::new(), pool_at: 0, garbage: Garbage::default(), wait: 0, ext_wait: 0 })
+            .map(|_| Slot { arena: Arena { chunks: Vec::new(), at: (0, 0), big: Vec::new() }, pools: Vec::new(), pool_at: 0, garbage: Garbage::default(), wait: 0, ext_wait: 0 })
             .collect();
         let frames = Frames::new(&ctx, LISTS)?;
         // SAFETY: valid device.
@@ -588,6 +608,9 @@ impl Dx12Native {
     pub fn end_frame(&mut self) {
         self.prep.end_frame();
         self.frame += 1;
+        if self.frame % 120 == 0 && std::env::var("SOR_DX12_STATS").is_ok_and(|v| v == "1") {
+            self.print_stats();
+        }
         self.gs_end_frame();
         let frame = self.frame;
         for map in [&mut self.colors, &mut self.depths] {
@@ -614,12 +637,54 @@ impl Dx12Native {
         }
         wait_fence(&self.ext_fence, slot.ext_wait);
         slot.arena.at = (0, 0);
+        slot.arena.big.clear();
         for p in &slot.pools {
             let _ = p.reset();
         }
         slot.pool_at = 0;
         slot.garbage = Garbage::default();
         self.poll_pack();
+    }
+
+    /// `SOR_DX12_STATS=1`: what this side holds, and video memory in use.
+    fn print_stats(&self) {
+        let (mut chunks, mut big, mut pools, mut garbage) = (0, 0, 0, 0);
+        for s in &self.slots {
+            chunks += s.arena.chunks.len();
+            big += s.arena.big.len();
+            pools += s.pools.len();
+            garbage += s.garbage.buffers.len() + s.garbage.images.len() + s.garbage.wgpu.len() + s.garbage.pools.len();
+        }
+        let (gviews, gpipes) = self.gs.as_ref().map_or((0, 0), |g| g.counts());
+        let vram = self.ctx.adapter.as_ref().and_then(|a| a.cast::<rhi_dx12::windows::Win32::Graphics::Dxgi::IDXGIAdapter3>().ok()).and_then(|a| {
+            let mut info = rhi_dx12::windows::Win32::Graphics::Dxgi::DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            // SAFETY: plain query on a live adapter.
+            unsafe { a.QueryVideoMemoryInfo(0, rhi_dx12::windows::Win32::Graphics::Dxgi::DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info) }.ok()?;
+            Some((info.CurrentUsage >> 20, info.Budget >> 20))
+        });
+        eprintln!(
+            "dx12 stats f{}: meshes {} stage {} textures {} materials {} colors {} depths {} pipes {} uploads {} | arena chunks {} big {} pools {} garbage {} | gs views {} pipes {} | vram {:?} MiB (used, budget)",
+            self.frame,
+            self.meshes.len(),
+            self.stage_meshes.len(),
+            self.textures.len(),
+            self.materials.len(),
+            self.colors.len(),
+            self.depths.len(),
+            self.pipes.len(),
+            self.uploads.len(),
+            chunks,
+            big,
+            pools,
+            garbage,
+            gviews,
+            gpipes,
+            vram
+        );
+        if let Some((used, cap, blocks, allocs, top)) = self.ctx.memory_report(8) {
+            let top: Vec<String> = top.iter().map(|(n, b, c)| format!("{n} {}M x{c}", b >> 20)).collect();
+            eprintln!("dx12 mem f{}: allocations {} MiB in {allocs}, heaps {} MiB in {blocks}; top: {}", self.frame, used >> 20, cap >> 20, top.join(", "));
+        }
     }
 
     /// Persistent path: a kept table from the never-reset pools.

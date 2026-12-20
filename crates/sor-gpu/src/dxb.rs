@@ -298,6 +298,12 @@ impl Shared {
         self.inflight.lock().unwrap().push_back(InFlight { value, cmds, _keep: keep });
         drop(p);
         self.retire();
+        if value % 1000 == 0 && std::env::var("SOR_DX12_STATS").is_ok_and(|v| v == "1") {
+            let ring = self.ring.lock().unwrap().chunks.len();
+            let (pool_n, pool_b) = { let p = self.pool.lock().unwrap(); (p.free.values().map(Vec::len).sum::<usize>(), p.bytes >> 20) };
+            let inflight = self.inflight.lock().unwrap().len();
+            eprintln!("dx12 gpu stats submit {value}: ring chunks {ring} (16 MB each), pool {pool_n} buffers {pool_b} MiB, in flight {inflight}, done {}", self.queue.completed());
+        }
         value
     }
 
