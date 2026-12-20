@@ -48,6 +48,18 @@ pub struct Manifest {
     pub files: BTreeMap<String, String>,
     #[serde(default)]
     pub config: BTreeMap<String, toml::Value>,
+    /// An imported character model (`sor-extract --character`): its
+    /// textures and detailed meshes are drawn only while it is picked in
+    /// F1 > Display for that character.
+    #[serde(default)]
+    pub look: Option<Look>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Look {
+    /// `agrippa` or `octavianus`.
+    pub character: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

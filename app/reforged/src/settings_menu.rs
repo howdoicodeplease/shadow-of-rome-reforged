@@ -282,6 +282,8 @@ pub(crate) enum Item {
     HdModels,
     /// Octavianus look: male (the game's) / female (`Display::octavianus_female`).
     OctavianusLook,
+    /// Agrippa drawn as an imported model (`Display::agrippa_model`).
+    AgrippaLook,
     /// Eye and teeth gloss on / off (`Display::eye_gloss`).
     EyeGloss,
     /// Skin sweat off / light / heavy (`Display::sweat`).
@@ -618,7 +620,7 @@ fn group_of(tab: usize, item: Item) -> Option<&'static str> {
             DynamicLights | DynShadows | FireFlicker | FireEmbers | FireArea | LampBrightness => "Fire and lights",
             PathTracing | RayReconstruction | RadianceCache | BlueNoise | ReflectionReuse | SkinScattering => "Path tracing",
             Parallax | Materials | EyeGloss | Sweat | SkinBlood | StrandHair => "Materials",
-            HdModels | OctavianusLook | Cloth | DetailedCrowd | CrowdRt | Bodies => "Characters",
+            HdModels | AgrippaLook | OctavianusLook | Cloth | DetailedCrowd | CrowdRt | Bodies => "Characters",
             ToneMapping | AutoExposure | Hdr | HdrBrightness => "Light and colour",
             Fog | Sky | VolumetricLight | CloudShadows => "Atmosphere",
             MotionBlur3d | LensGlare | Chromatic | Vignette => "Camera",
@@ -772,6 +774,20 @@ fn needs(item: Item, ctx: &Ctx) -> Option<&'static str> {
     }
 }
 
+/// Imported character models (mods made by `sor-extract --character`) for
+/// `character` (`agrippa`, `octavianus`), in load order.
+fn imported_looks(character: &str) -> Vec<sor_mod::texpack::ImportedLook> {
+    sor_mod::texpack::imported_looks().into_iter().filter(|l| l.character == character).collect()
+}
+
+/// An imported model's name in F1 (its mod id when it isn't loaded).
+fn look_name(id: &str) -> String {
+    match sor_mod::texpack::imported_looks().into_iter().find(|l| l.id == id) {
+        Some(l) => l.name,
+        None => format!("{id} (not found)"),
+    }
+}
+
 /// The setup presets: name, what it is, and the graphics preset under it.
 const SETUPS: [(&str, &str, crate::gfx_preset::Level); 5] = {
     use crate::gfx_preset::{Level as L, Quality as Q};
@@ -814,6 +830,7 @@ const SETUP_ROWS: &[(Item, [Option<&str>; 5])] = {
         (Item::SkinBlood, all("Off", "Light")),
         (Item::StrandHair, [Some("Off"), Some("Off"), Some("On"), Some("On"), Some("On")]),
         (Item::OctavianusLook, [Some("Male"), N, N, N, N]),
+        (Item::AgrippaLook, [Some("Original"), N, N, N, N]),
         (Item::CrowdRt, [N, N, Some("Instanced"), Some("Instanced"), Some("Instanced")]),
         // Game.
         (Item::Confirm, all("Old (original)", "New")),
@@ -1021,7 +1038,7 @@ fn base_items(tab: usize) -> Vec<Item> {
     use Item::*;
     match tab {
         0 => {
-            let mut v = vec![Header("Screen"), Mode, Resolution, Aspect, HudArea, Shape2d, Fov, Cutscenes, Menus, TitleScreen, Movies, Text, HudRenderer, HudStyle, TextureSource, Fps, FpsGraph, FpsCap, VSync, Inbetween, FrameTiming, KeepSpeed, Renderer3d, Meshlets, Header("Ray tracing"), RayTracing, RayTracingStyle, PathTracing, RayReconstruction, Parallax, Materials, EyeGloss, Sweat, SkinBlood, StrandHair, HdModels, OctavianusLook, Header("Anti-aliasing"), AntiAliasing, Upscaling, Sharpening, Header("Light and colour"), ToneMapping, AutoExposure, Fog, VolumetricLight, CloudShadows, Hdr, HdrBrightness, Header("World"), DrawDistance, Shadows, ShadowOverlap, Bodies, BloodPools, Footprints, Dust, WetSurfaces];
+            let mut v = vec![Header("Screen"), Mode, Resolution, Aspect, HudArea, Shape2d, Fov, Cutscenes, Menus, TitleScreen, Movies, Text, HudRenderer, HudStyle, TextureSource, Fps, FpsGraph, FpsCap, VSync, Inbetween, FrameTiming, KeepSpeed, Renderer3d, Meshlets, Header("Ray tracing"), RayTracing, RayTracingStyle, PathTracing, RayReconstruction, Parallax, Materials, EyeGloss, Sweat, SkinBlood, StrandHair, HdModels, AgrippaLook, OctavianusLook, Header("Anti-aliasing"), AntiAliasing, Upscaling, Sharpening, Header("Light and colour"), ToneMapping, AutoExposure, Fog, VolumetricLight, CloudShadows, Hdr, HdrBrightness, Header("World"), DrawDistance, Shadows, ShadowOverlap, Bodies, BloodPools, Footprints, Dust, WetSurfaces];
             // Upscaled texture set, first in World (its own line, so other rows' edits merge).
             if let Some(i) = v.iter().position(|x| matches!(x, DrawDistance)) {
                 v.insert(i, Textures);
@@ -2192,7 +2209,28 @@ impl SettingsMenu {
                 fx.rt = true;
             }
             Item::OctavianusLook => {
-                d.octavianus_female = !d.octavianus_female;
+                // Male, Female, then the imported models.
+                let imported = imported_looks("octavianus");
+                let cur = match imported.iter().position(|l| l.id == d.octavianus_model) {
+                    Some(i) if !d.octavianus_model.is_empty() => i + 2,
+                    _ => usize::from(d.octavianus_female),
+                };
+                match cycle(cur, imported.len() + 2) {
+                    0 => (d.octavianus_female, d.octavianus_model) = (false, String::new()),
+                    1 => (d.octavianus_female, d.octavianus_model) = (true, String::new()),
+                    i => d.octavianus_model = imported[i - 2].id.clone(),
+                }
+                d.apply_world();
+                fx.rt = true;
+            }
+            Item::AgrippaLook => {
+                // Original, then the imported models.
+                let imported = imported_looks("agrippa");
+                let cur = imported.iter().position(|l| l.id == d.agrippa_model).map_or(0, |i| i + 1);
+                d.agrippa_model = match cycle(cur, imported.len() + 1) {
+                    0 => String::new(),
+                    i => imported[i - 1].id.clone(),
+                };
                 d.apply_world();
                 fx.rt = true;
             }
@@ -4126,6 +4164,7 @@ fn save(item: Item, ctx: &mut Ctx) {
         | Item::Materials
         | Item::HdModels
         | Item::OctavianusLook
+        | Item::AgrippaLook
         | Item::EyeGloss
         | Item::Sweat
         | Item::SkinBlood
@@ -4273,6 +4312,7 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::Materials => "Material shading".into(),
         Item::HdModels => "Detailed models".into(),
         Item::OctavianusLook => "Octavianus".into(),
+        Item::AgrippaLook => "Agrippa".into(),
         Item::EyeGloss => "Eye and teeth gloss".into(),
         Item::Sweat => "Skin sweat".into(),
         Item::SkinBlood => "Blood on skin".into(),
@@ -4533,7 +4573,16 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         Item::Parallax => ["Off", "Low", "Medium", "High"][d.parallax.min(3) as usize].into(),
         Item::Materials => if d.materials { "On" } else { "Off" }.into(),
         Item::HdModels => if d.hd_models { "On" } else { "Off" }.into(),
-        Item::OctavianusLook => if d.octavianus_female { "Female" } else { "Male" }.into(),
+        Item::OctavianusLook => {
+            if !d.octavianus_model.is_empty() {
+                look_name(&d.octavianus_model)
+            } else if d.octavianus_female {
+                "Female".into()
+            } else {
+                "Male".into()
+            }
+        }
+        Item::AgrippaLook => if d.agrippa_model.is_empty() { "Original".into() } else { look_name(&d.agrippa_model) },
         Item::EyeGloss => if d.eye_gloss { "On" } else { "Off" }.into(),
         Item::Sweat => ["Off", "Light", "Heavy"][d.sweat.min(2) as usize].into(),
         Item::SkinBlood => ["Off", "Light", "Heavy"][d.skin_blood.min(2) as usize].into(),
@@ -4756,7 +4805,8 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::StrandHair => "Hair gets fine strands and the two shiny highlights real hair has, running the way the hair is painted. Only the picture changes. Part of Material shading: needs it on.".into(),
         Item::SkinBlood => "Wet, dark red blood spreads over a fighter's skin as they lose life, the player and enemies alike, stronger on Heavy. Only the picture changes. Part of Material shading: needs it on.".into(),
         Item::Sweat => "A damp sheen on skin that catches the light, stronger on Heavy. Part of Material shading: needs it on.".into(),
-        Item::OctavianusLook => "Female draws Octavianus as a woman in every outfit: a remade figure and face on the same skeleton and animations, with a Roman hairstyle (mods\\octavianus-female). Male is the game's Octavianus. Only the picture changes; the story, voice and gameplay stay as they are. Native renderer only.".into(),
+        Item::AgrippaLook => "Draws Agrippa as a model you imported with Import character.bat (any rigged human model: glTF, GLB or VRM), fitted to the game's skeleton, in every outfit. Original is the game's Agrippa. Only the picture changes: animations, hits and gameplay stay the game's. Native renderer only.".into(),
+        Item::OctavianusLook => "Female draws Octavianus as a woman in every outfit: a remade figure and face on the same skeleton and animations, with a Roman hairstyle (mods\\octavianus-female). Male is the game's Octavianus. Models you imported with Import character.bat follow. Only the picture changes; the story, voice and gameplay stay as they are. Native renderer only.".into(),
         Item::HdModels => "Draws the high-detail versions of characters and props that mods bring (remade models in a mod's hd-models folder, built with sor-extract --hd) in place of the game's own. Only the picture changes: the game loads, animates and plays with its original models. Native renderer only.".into(),
         Item::Footprints => "Feet press prints into sand as people walk and run, and a body that falls leaves its outline. Prints fade after about a minute and a half. Only the picture changes; the game is the same. Needs the Vulkan or Direct3D 12 renderer.".into(),
         Item::Dust => "Puffs of dust kicked up by running steps, hard landings and falls, in the colour of the ground and lit by the sun. Only the picture changes. Needs the Vulkan or Direct3D 12 renderer.".into(),

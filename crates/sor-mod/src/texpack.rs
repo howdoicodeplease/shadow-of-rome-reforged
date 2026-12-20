@@ -85,7 +85,9 @@ impl Plan {
         match &self.colour {
             Some((path, set)) => match load_files(Some(path), self.extra.as_ref(), parallel) {
                 (Some(Ok((w, h, mut texels))), mut maps) if w > 0 && h > 0 => {
-                    let mut id = self.id ^ if *set == 3 { LOOK_SALT } else { SET_SALT[*set] };
+                    // Sets 3.. are looks (3 + look bit index): each its own salt, so
+                    // two looks of one texture never share a GPU copy.
+                    let mut id = self.id ^ if *set >= 3 { LOOK_SALT.rotate_left(*set as u32) } else { SET_SALT[*set] };
                     if self.edges {
                         crate::edges::fix_maps(&mut maps);
                         if matches!(*set, 1 | 2) && self.game.0 > 0 {
@@ -153,11 +155,47 @@ impl Loader {
 /// Female Octavianus (mod `octavianus-female`).
 pub const LOOK_OCTAVIANUS_FEMALE: u32 = 1;
 
+/// A character model imported with `sor-extract --character` (a mod with a
+/// `[look]` table): drawn in place of that character while its bit is on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportedLook {
+    /// The mod's id (display.ini keeps this).
+    pub id: String,
+    /// The mod's name, shown in F1.
+    pub name: String,
+    /// `agrippa` or `octavianus`.
+    pub character: String,
+    /// Its bit in [`LOOKS`].
+    pub bit: u32,
+}
+
+/// Imported looks found by the mod loader, by bit (2, 4, 8, ..; bit 1 is
+/// the female Octavianus).
+static IMPORTED: std::sync::Mutex<Vec<ImportedLook>> = std::sync::Mutex::new(Vec::new());
+
+/// Gives the imported look of mod `id` its bit (the same one again if it
+/// already has one); None once all 31 are taken.
+pub fn register_look(id: &str, name: &str, character: &str) -> Option<u32> {
+    let mut v = IMPORTED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(l) = v.iter().find(|l| l.id == id) {
+        return Some(l.bit);
+    }
+    let used: u32 = v.iter().fold(LOOK_OCTAVIANUS_FEMALE, |a, l| a | l.bit);
+    let bit = (0..32).map(|i| 1u32 << i).find(|b| used & b == 0)?;
+    v.push(ImportedLook { id: id.to_string(), name: name.to_string(), character: character.to_ascii_lowercase(), bit });
+    Some(bit)
+}
+
+/// The imported looks, in load order.
+pub fn imported_looks() -> Vec<ImportedLook> {
+    IMPORTED.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 /// The look a mod belongs to, by mod id (see [`LOOKS`]).
 pub fn look_of_mod(id: &str) -> Option<u32> {
     match id {
         "octavianus-female" => Some(LOOK_OCTAVIANUS_FEMALE),
-        _ => None,
+        _ => IMPORTED.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|l| l.id == id).map(|l| l.bit),
     }
 }
 
@@ -484,7 +522,12 @@ impl TexturePacks {
 
     /// The look file turned on now among `v` (the last one listed wins).
     fn look_pick(v: Option<&Vec<(PathBuf, u32)>>, looks: u32) -> Option<&PathBuf> {
-        v?.iter().rev().find(|(_, l)| looks & l != 0).map(|(p, _)| p)
+        Self::look_pick_bit(v, looks).map(|(p, _)| p)
+    }
+
+    /// [`Self::look_pick`] with the look's bit.
+    fn look_pick_bit(v: Option<&Vec<(PathBuf, u32)>>, looks: u32) -> Option<(&PathBuf, u32)> {
+        v?.iter().rev().find(|(_, l)| looks & l != 0).map(|(p, l)| (p, *l))
     }
 
     /// Adds the upscaled sets' colour files (`(id, path, set)`, see
@@ -498,11 +541,11 @@ impl TexturePacks {
         self
     }
 
-    /// The colour file for `id` and its set (0 = another mod's, 3 = a
-    /// look's), if any.
+    /// The colour file for `id` and its set (0 = another mod's, 3 + look
+    /// bit index = a look's), if any.
     fn colour_for(&self, id: u64) -> Option<(&PathBuf, usize)> {
-        if let Some(p) = Self::look_pick(self.look_colours.get(&id), self.looks_now) {
-            return Some((p, 3));
+        if let Some((p, bit)) = Self::look_pick_bit(self.look_colours.get(&id), self.looks_now) {
+            return Some((p, 3 + bit.trailing_zeros() as usize));
         }
         if let Some(p) = self.files.get(&id) {
             return Some((p, 0));
@@ -914,6 +957,22 @@ mod tests {
     /// the later mod's): an upscale pack's colour and a later maps-only
     /// pack's maps of the same texture all reach the renderer, and so do a
     /// mod's detailed meshes.
+    /// Imported character models get their own look bits (never the
+    /// female Octavianus' one), the same bit again on a second load.
+    #[test]
+    fn imported_looks_get_their_own_bits() {
+        let a = register_look("test-import-a", "A", "Agrippa").unwrap();
+        let b = register_look("test-import-b", "B", "octavianus").unwrap();
+        assert_ne!(a, LOOK_OCTAVIANUS_FEMALE);
+        assert_ne!(a, b);
+        assert_eq!(a.count_ones(), 1);
+        assert_eq!(register_look("test-import-a", "A", "agrippa"), Some(a));
+        assert_eq!(look_of_mod("test-import-b"), Some(b));
+        assert_eq!(look_of_mod("octavianus-female"), Some(LOOK_OCTAVIANUS_FEMALE));
+        let l = imported_looks();
+        assert!(l.iter().any(|x| x.id == "test-import-a" && x.character == "agrippa"));
+    }
+
     /// A look mod's colour and mesh are drawn only while its look is on;
     /// switching gives a fresh cache id (no stale GPU copy).
     #[test]

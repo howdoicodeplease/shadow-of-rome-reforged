@@ -427,6 +427,17 @@ impl Dx12Native {
     }
 
     pub fn upload_texture(&mut self, key: u64, width: u32, height: u32, rgba: &[u8]) {
+        self.upload_texture_as(key, width, height, rgba, "native texture");
+    }
+
+    /// A texture pack's colour (or an imported character's atlas) drawn in
+    /// place of a game texture: like [`Self::upload_texture`], listed as
+    /// "pack texture" in the memory report.
+    pub fn upload_pack_texture(&mut self, key: u64, width: u32, height: u32, rgba: &[u8]) {
+        self.upload_texture_as(key, width, height, rgba, "pack texture");
+    }
+
+    fn upload_texture_as(&mut self, key: u64, width: u32, height: u32, rgba: &[u8], name: &'static str) {
         let levels = texture_levels(width, height, rgba, self.prep.smooth_textures);
         let img = Image::new(
             &self.ctx,
@@ -435,7 +446,7 @@ impl Dx12Native {
             DXGI_FORMAT_R8G8B8A8_UNORM,
             ImageUsage::SAMPLED | ImageUsage::COPY_DST,
             levels.len() as u32,
-            "native texture",
+            name,
         )
         .expect("native: texture memory");
         self.uploads.push(image_upload(&self.ctx, &img, &levels));

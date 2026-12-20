@@ -472,6 +472,8 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
     // with the game's own mods from its own settings folder).
     let mods_dir = std::env::var_os("SOR_MODS_DIR").map(std::path::PathBuf::from).unwrap_or_else(|| dir.join("mods"));
     let mut mods = sor_mod::Mods::load(&mods_dir);
+    // Imported character models get their look bits as the mods load.
+    sor_mod::texpack::LOOKS.store(display.looks(), std::sync::atomic::Ordering::Relaxed);
     let disc = mods.prepare_disc(disc);
     // Real-time music reads its own handle on the game data (not when mods
     // change the files: then the game's own stream plays).

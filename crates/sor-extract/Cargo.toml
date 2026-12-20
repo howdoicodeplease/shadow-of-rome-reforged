@@ -15,5 +15,9 @@ png = "0.18"
 # Reads edited models back (import); no image or base64 decoding needed.
 gltf = { version = "1.4", default-features = false, features = ["utils", "names"] }
 
+# Character importer: VRM humanBones (JSON) and JPEG textures in GLB files.
+serde_json = "1"
+jpeg-decoder = { version = "0.3", default-features = false }
+
 [lints]
 workspace = true

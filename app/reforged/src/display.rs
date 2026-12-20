@@ -542,6 +542,13 @@ pub struct Display {
     /// Octavianus drawn as a woman (`octavianus = male|female`): the
     /// `octavianus-female` look mod (`sor_mod::texpack::LOOKS`).
     pub octavianus_female: bool,
+    /// Imported model drawn as Agrippa (`agrippa = original|<mod id>`): a
+    /// look mod made by `sor-extract --character` ("Import character.bat");
+    /// empty = the game's Agrippa.
+    pub agrippa_model: String,
+    /// Imported model drawn as Octavianus (`octavianus = <mod id>`); wins
+    /// over `octavianus_female`; empty = none.
+    pub octavianus_model: String,
     /// Eye and teeth gloss (`eye_gloss = on|off`), part of material shading.
     pub eye_gloss: bool,
     /// Skin sweat (`skin_sweat = off|light|heavy`): 0, 1, 2.
@@ -907,6 +914,8 @@ impl Display {
             materials: false,
             hd_models: false,
             octavianus_female: false,
+            agrippa_model: String::new(),
+            octavianus_model: String::new(),
             eye_gloss: false,
             sweat: 0,
             skin_blood: 0,
@@ -1200,11 +1209,25 @@ impl Display {
                     "off" | "no" | "false" | "0" => self.strand_hair = false,
                     v => eprintln!("display.ini: strand_hair {v} is not on or off"),
                 },
-                "octavianus" => match v.trim().to_ascii_lowercase().as_str() {
-                    "female" => self.octavianus_female = true,
-                    "male" => self.octavianus_female = false,
-                    v => eprintln!("display.ini: octavianus {v} is not male or female"),
-                },
+                "octavianus" => {
+                    let t = v.trim();
+                    match t.to_ascii_lowercase().as_str() {
+                        "female" => {
+                            self.octavianus_female = true;
+                            self.octavianus_model.clear();
+                        }
+                        "male" | "" => {
+                            self.octavianus_female = false;
+                            self.octavianus_model.clear();
+                        }
+                        // An imported model's mod id.
+                        _ => self.octavianus_model = t.to_string(),
+                    }
+                }
+                "agrippa" => {
+                    let t = v.trim();
+                    self.agrippa_model = if t.is_empty() || t.eq_ignore_ascii_case("original") { String::new() } else { t.to_string() };
+                }
                 "detailed_models" => match v.trim().to_ascii_lowercase().as_str() {
                     "on" | "yes" | "true" | "1" => self.hd_models = true,
                     "off" | "no" | "false" | "0" => self.hd_models = false,
@@ -1455,6 +1478,8 @@ impl Display {
             self.materials = false;
             self.hd_models = false;
             self.octavianus_female = false;
+            self.agrippa_model.clear();
+            self.octavianus_model.clear();
             self.eye_gloss = false;
             self.sweat = 0;
             self.skin_blood = 0;
@@ -1742,8 +1767,11 @@ impl Display {
              # detailed models (native renderer): mods' high-detail meshes (hd-meshes) drawn\n\
              # in place of the game's; on or off\n\
              detailed_models = {}\n\
-             # Octavianus (native renderer): male (the game's) or female (mods\\octavianus-female)\n\
+             # Octavianus (native renderer): male (the game's), female (mods\\octavianus-female)\n\
+             # or the mod id of a model made by Import character.bat\n\
              octavianus = {}\n\
+             # Agrippa (native renderer): original or the mod id of a model made by Import character.bat\n\
+             agrippa = {}\n\
              # eye and teeth gloss, skin sweat (parts of material shading): on/off, off/light/heavy\n\
              eye_gloss = {}\n\
              skin_sweat = {}\n\
@@ -1887,7 +1915,14 @@ impl Display {
             sor_render::SKY_MODES[self.sky.min(2) as usize],
             if self.materials { "on" } else { "off" },
             if self.hd_models { "on" } else { "off" },
-            if self.octavianus_female { "female" } else { "male" },
+            if !self.octavianus_model.is_empty() {
+                self.octavianus_model.as_str()
+            } else if self.octavianus_female {
+                "female"
+            } else {
+                "male"
+            },
+            if self.agrippa_model.is_empty() { "original" } else { self.agrippa_model.as_str() },
             if self.eye_gloss { "on" } else { "off" },
             SWEAT_LEVELS[self.sweat.min(2) as usize],
             SWEAT_LEVELS[self.skin_blood.min(2) as usize],
@@ -2304,6 +2339,8 @@ ambient_occlusion = ray-traced
             materials: false,
             hd_models: false,
             octavianus_female: false,
+            agrippa_model: String::new(),
+            octavianus_model: String::new(),
             eye_gloss: false,
             sweat: 0,
             skin_blood: 0,
@@ -2430,11 +2467,16 @@ impl Display {
 
     /// Character looks turned on (`sor_mod::texpack::LOOKS` bits).
     pub fn looks(&self) -> u32 {
-        if self.octavianus_female {
-            sor_mod::texpack::LOOK_OCTAVIANUS_FEMALE
-        } else {
-            0
+        let mut b = 0;
+        if self.octavianus_female && self.octavianus_model.is_empty() {
+            b |= sor_mod::texpack::LOOK_OCTAVIANUS_FEMALE;
         }
+        for id in [&self.agrippa_model, &self.octavianus_model] {
+            if !id.is_empty() {
+                b |= sor_mod::texpack::look_of_mod(id).unwrap_or(0);
+            }
+        }
+        b
     }
     /// The Octavianus hook's mode from the missions row and the cutscenes
     /// switch.

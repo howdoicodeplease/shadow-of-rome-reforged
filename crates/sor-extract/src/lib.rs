@@ -16,6 +16,7 @@ pub mod swap;
 pub mod hdmesh;
 pub mod crowd;
 pub mod hdauto;
+pub mod humanoid;
 
 use std::path::Path;
 

@@ -15,6 +15,11 @@
 //! detailed models (subdivided, rounded) of the player and every enemy and
 //! NPC (`--all`: every character/prop model) into OUT (a mod's
 //! `hd-meshes` folder).
+//!
+//! `sor-extract --character GAME_FOLDER MODEL agrippa|octavianus MODS/<id>
+//! [--name NAME] [--atlas SIZE]`: any rigged humanoid (glTF, GLB, VRM) made
+//! into a look mod for that character: fitted to the game skeleton, own
+//! textures, chosen in F1 (renderer only).
 
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
@@ -102,6 +107,35 @@ fn main() {
         }
         eprintln!("{models} model(s), {meshes} detailed mesh file(s): {tris_in} triangles -> {tris_out}");
         std::process::exit(0);
+    }
+    if a.iter().any(|x| x == "--character") {
+        if pos.len() < 4 {
+            eprintln!("usage: sor-extract --character GAME_FOLDER MODEL(.glb|.gltf|.vrm) agrippa|octavianus MODS/<id> [--name NAME] [--atlas SIZE]");
+            std::process::exit(2);
+        }
+        let flag = |k: &str| a.iter().position(|x| x == k).and_then(|i| a.get(i + 1)).cloned();
+        let Some(character) = sor_extract::humanoid::Character::parse(pos[2]) else {
+            eprintln!("error: character must be agrippa or octavianus, not {}", pos[2]);
+            std::process::exit(2);
+        };
+        let opt = sor_extract::humanoid::Options {
+            character,
+            name: flag("--name"),
+            atlas: flag("--atlas").and_then(|s| s.parse().ok()).unwrap_or(2048),
+        };
+        match sor_extract::humanoid::import(std::path::Path::new(pos[0]), std::path::Path::new(pos[1]), std::path::Path::new(pos[3]), &opt) {
+            Ok(r) => {
+                for l in &r.log {
+                    eprintln!("{l}");
+                }
+                eprintln!("{} outfit(s), {} detailed mesh file(s)", r.outfits.len(), r.meshes);
+                std::process::exit(0);
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+        }
     }
     if a.iter().any(|x| x == "--hd") {
         if pos.len() < 3 {

@@ -421,6 +421,13 @@ fn run_inner(scene: &Scene, d: Box<dyn Disc + Send>, disc: &DiscArgs, out: &Path
     // Detailed models (the mods' hd-meshes) as F1 > Display > Detailed
     // models gives them: off unless SOR_HD_MODELS=1 (read by set_hd_models).
     r.set_hd_models(false);
+    // SOR_LOOKS=id,id..: character looks turned on by mod id (imported
+    // models, octavianus-female), as F1 > Display > Agrippa/Octavianus.
+    if let Ok(v) = std::env::var("SOR_LOOKS") {
+        let bits = v.split(',').filter_map(|id| sor_mod::texpack::look_of_mod(id.trim())).fold(0, |a, b| a | b);
+        sor_mod::texpack::LOOKS.store(bits, std::sync::atomic::Ordering::Relaxed);
+        r.set_looks(bits);
+    }
     if scene.display.is_some() {
         r.set_output(scene.display);
     }

@@ -144,6 +144,33 @@ what was swapped, part by part, or why not.
 Checked headless: a boot to the cell with the player model swapped for its
 own unchanged export, and with an edited one.
 
+### 2c. Import any character model (Agrippa, Octavianus)
+
+Any rigged human model (`.glb`, `.gltf` or `.vrm`: VRoid/VRM, Mixamo,
+Unreal/Rigify/MakeHuman rigs, most Sketchfab characters) can be drawn as
+Agrippa or Octavianus in every outfit. Drag the file onto
+**Import character.bat** (or run
+`sor-extract --character game MODEL agrippa|octavianus mods/<id> [--name N] [--atlas 2048]`),
+then pick it in F1 > Display > **Agrippa** / **Octavianus**. Original stays
+the default; each imported model is its own choice.
+
+* Bones are matched to the game's joints by the VRM bone list, else by name
+  (hips, spine, chest, neck, head, shoulder, upper/lower arm, hand,
+  thigh/calf/foot, left/right in any spelling), else by the skeleton's
+  shape. Twist and other helper bones follow the limb they lie along;
+  fingers, toes and hair follow their parent.
+* The model is turned into the game's T-pose, scaled to the character's
+  height and given the game's joints as weights (two per vertex), so the
+  game's own animations drive it. Hits, reach and collisions come from the
+  game's skeleton, so gameplay is exactly the same (tested: game memory
+  identical with and without the model).
+* Its textures are packed into one atlas (2048 by default) that replaces the
+  outfit's texture only while the model is picked (`[look] character = ...`
+  in its `mod.toml`). Untextured attachments (pl04/pl05) stay as they are.
+* Renderer only (native renderer, Vulkan or D3D12): the game files are not
+  changed. The model's own animations are not used.
+* Respect the model's licence before sharing the mod folder.
+
 ### 3. Scripts: hooks on any game function
 
 A script is a WebAssembly module (`.wasm`). It runs before and/or after any

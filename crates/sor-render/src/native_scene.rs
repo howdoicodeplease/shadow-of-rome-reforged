@@ -78,6 +78,14 @@ impl Rhi {
         }
     }
 
+    fn upload_pack_texture(&mut self, k: u64, w: u32, h: u32, rgba: &[u8]) {
+        match self {
+            Rhi::Vk(r) => r.upload_pack_texture(k, w, h, rgba),
+            #[cfg(windows)]
+            Rhi::Dx12(r) => r.upload_pack_texture(k, w, h, rgba),
+        }
+    }
+
     /// Material maps (`sor_native_rhi::material_layers`) under a texture
     /// key, for material shading (`SOR_MATERIALS`).
     fn has_material(&self, k: u64) -> bool {
@@ -687,13 +695,23 @@ impl Renderer {
                 Some(TexRef::Gs { tex0, .. }) => Some(tex0),
                 _ => None,
             };
+            let texa = match d.material.texture {
+                Some(TexRef::Gs { texa, .. }) => Some(texa),
+                _ => None,
+            };
             if !self.scene.native_texture_for(&mut d.material, ctx, mem, frame, wgpu_too) {
                 continue;
             }
             if let Some(tex0) = tex0 {
                 self.rt_pack_maps(tex0, ctx, mem);
+                self.pack_colour(&mut d.material, tex0, texa, ctx, mem, frame, wgpu_too);
                 if rhi {
-                    self.material_maps_for(tex0, None, ctx, mem);
+                    // Under the id the draw uses (a pack's colour has its own).
+                    let key = match d.material.texture {
+                        Some(TexRef::Native(k)) => Some(k),
+                        _ => None,
+                    };
+                    self.material_maps_for(tex0, key, ctx, mem);
                 }
             }
             out.draws.push(d);
@@ -785,9 +803,14 @@ impl Renderer {
                     Some(TexRef::Gs { tex0, .. }) => Some(tex0),
                     _ => None,
                 };
+                let texa = match m.texture {
+                    Some(TexRef::Gs { texa, .. }) => Some(texa),
+                    _ => None,
+                };
                 let drawn = self.scene.native_texture_for(m, ctx, mem, frame, wgpu_too);
                 if let (true, Some(tex0)) = (drawn, tex0) {
                     self.rt_pack_maps(tex0, ctx, mem);
+                    self.pack_colour(m, tex0, texa, ctx, mem, frame, wgpu_too);
                 }
                 // Foliage: what the texture shows (worked out once).
                 if let (true, true, Some(tex0), Some(TexRef::Native(id))) = (drawn, foliage_on, tex0, m.texture) {
@@ -1336,6 +1359,53 @@ impl Renderer {
         if let Some(m) = self.scene.materials.as_mut() {
             (m.eyes, m.sweat) = self.scene.skin;
         }
+    }
+
+    /// Texture packs on native models and level groups: the pack's colour
+    /// (Enhanced/Remastered sets as F1 > Textures picks them, other mods'
+    /// replacements, an imported character's own textures while its look
+    /// is on) drawn in place of the game's texture, under its own id.
+    /// Ray tracing gets the same picture. `SOR_NATIVE_PACKS=0`: the game's
+    /// textures only (the old way). Same on Vulkan and D3D12: both draw a
+    /// `TexRef::Native` id they were handed. UVs are 0..1 of the texture,
+    /// so any size fits (like the GS path's upscaled-source reads).
+    #[allow(clippy::too_many_arguments)]
+    fn pack_colour(&mut self, m: &mut Material, tex0: u64, texa: Option<u64>, ctx: &NativeCtx, mem: &LocalMemory, frame: u64, wgpu_too: bool) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("SOR_NATIVE_PACKS").map_or(true, |v| v.trim() != "0")) {
+            return;
+        }
+        let Some(TexRef::Native(game_id)) = m.texture else { return };
+        if self.texture_replacer.is_none() {
+            return;
+        }
+        let Some(t) = self.scene.game_texture(tex0, texa, ctx, mem) else { return };
+        let t = &*t;
+        if t.id != game_id {
+            return;
+        }
+        let Some(r) = self.texture_replacer.as_mut().and_then(|tr| tr.replace(t)) else { return };
+        // Maps only: the game's own colour (same id), nothing to swap.
+        if r.id == game_id || r.texels.is_empty() || r.width == 0 || r.height == 0 {
+            return;
+        }
+        let bytes: &[u8] = bytemuck::cast_slice(&r.texels);
+        let sc = &mut self.scene;
+        Renderer::rt_texture(sc, r.id, r.width, r.height, bytes);
+        if let Some(b) = sc.rhi.as_mut() {
+            if !b.has_texture(r.id) {
+                b.upload_pack_texture(r.id, r.width, r.height, bytes);
+            }
+        }
+        if wgpu_too {
+            if let Some(be) = sc.backend.as_mut() {
+                if !be.has_texture(r.id) {
+                    be.upload_texture(r.id, r.width, r.height, bytes);
+                }
+            }
+        }
+        sc.textures.insert(r.id, frame);
+        m.texture = Some(TexRef::Native(r.id));
     }
 
     /// Material shading (`SOR_MATERIALS`): hands the native backend the

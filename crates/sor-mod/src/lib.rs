@@ -334,7 +334,11 @@ impl Mods {
                 sets.extend(colour.into_iter().map(|(id, p)| (id, p, set)));
                 t = rest;
             }
-            if let Some(look) = texpack::look_of_mod(&m.id) {
+            let imported = m.manifest.look.as_ref().and_then(|l| {
+                let name = m.manifest.info.name.clone().unwrap_or_else(|| m.id.clone());
+                texpack::register_look(&m.id, &name, &l.character)
+            });
+            if let Some(look) = imported.or_else(|| texpack::look_of_mod(&m.id)) {
                 // A character look: everything it brings is kept apart and
                 // drawn only while the look is on in the settings.
                 looks.extend(t.drain(..).map(|(id, p)| (id, p, look)));
