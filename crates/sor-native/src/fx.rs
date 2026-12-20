@@ -374,22 +374,72 @@ pub fn strip_triangles(d: &StripDraw, out: &mut Vec<FxVertex>) {
         if k < 2 || v.rgbf[3] & 2 != 0 {
             continue;
         }
-        if bits.iter().all(|&b| b == 0) {
+        let in_front = recs.iter().all(|r| r[3] >= NEAR_W);
+        if bits.iter().all(|&b| b == 0) && (in_front || guard_drop()) {
             out.extend_from_slice(&win);
-        } else if d.clip && bits[0] & bits[1] & bits[2] == 0 {
-            let poly = clip_polygon(&recs);
-            let fan: Vec<FxVertex> = poly
-                .iter()
-                .map(|r| {
-                    let rgba = [r[7], r[8], r[9], r[10]].map(|x| x.clamp(0.0, 255.0) as u8);
-                    screen([r[4], r[5], r[6], 1.0], [r[11], r[12]], rgba, false)
-                })
-                .collect();
-            for i in 1..fan.len().saturating_sub(1) {
-                out.extend_from_slice(&[fan[0], fan[i], fan[i + 1]]);
+        } else if guard_drop() {
+            if d.clip && bits[0] & bits[1] & bits[2] == 0 {
+                fan_out(out, &clip_polygon(&recs), false, &screen);
             }
+        } else if bits[0] & bits[1] & bits[2] == 0 {
+            // The PS2 programs drop a triangle with a corner outside the
+            // guard band (0x40c4e0) or clip it to the band (0x40c4f0), and
+            // the band test takes |w|, so a corner behind the eye can pass
+            // and be drawn stretched. Near the camera (a decal under the
+            // player, a wide field of view) big decals came out cut into
+            // wedges, and which wedges went changed with every camera move
+            // and in-between frame: the blood flickered. Here only the part
+            // behind the eye is cut off; the rasteriser clips the rest.
+            fan_out(out, &clip_near(&recs), !d.clip, &screen);
         }
     }
+}
+
+/// The clipped polygon `poly` as a fan of screen triangles.
+fn fan_out(out: &mut Vec<FxVertex>, poly: &[Rec], fogged: bool, screen: &dyn Fn(V4, [f32; 2], [u8; 4], bool) -> FxVertex) {
+    let fan: Vec<FxVertex> = poly
+        .iter()
+        .map(|r| {
+            let rgba = [r[7], r[8], r[9], r[10]].map(|x| x.clamp(0.0, 255.0) as u8);
+            screen([r[4], r[5], r[6], 1.0], [r[11], r[12]], rgba, fogged)
+        })
+        .collect();
+    for i in 1..fan.len().saturating_sub(1) {
+        out.extend_from_slice(&[fan[0], fan[i], fan[i + 1]]);
+    }
+}
+
+/// `SOR_BLOOD_GUARD_DROP=1`: blood decals drop (or band-clip) triangles
+/// by the PS2 programs' guard-band test (the old look).
+fn guard_drop() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("SOR_BLOOD_GUARD_DROP").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Nearest clip-space w kept by [`clip_near`] (world units in front of
+/// the eye).
+const NEAR_W: f32 = 1.0;
+
+/// The triangle with the part closer than [`NEAR_W`] (and behind the eye)
+/// cut off; every attribute interpolated in clip space.
+fn clip_near(tri: &[Rec; 3]) -> Vec<Rec> {
+    let mut out = Vec::with_capacity(4);
+    for e in 0..3 {
+        let (p, q) = (tri[e], tri[(e + 1) % 3]);
+        let (dp, dq) = (p[3] - NEAR_W, q[3] - NEAR_W);
+        if dp >= 0.0 {
+            out.push(p);
+        }
+        if (dp >= 0.0) != (dq >= 0.0) {
+            let t = dp / (dp - dq);
+            let mut r = [0.0; REC];
+            for l in 0..REC {
+                r[l] = (q[l] - p[l]) * t + p[l];
+            }
+            out.push(r);
+        }
+    }
+    out
 }
 
 /// A clipper record: clip-space position, world position, colour, S T.
@@ -490,6 +540,44 @@ mod tests {
         assert!(v.iter().all(|x| x.z == 100.0));
         assert_eq!(v[0].st, [0.0, 0.0]);
         assert_eq!(v[4].st, [16.0, 16.0]);
+    }
+
+    fn strip(clip: bool, xs: [f32; 3]) -> StripDraw {
+        StripDraw {
+            camera: cam(),
+            material: Material::default(),
+            gs_alpha: None,
+            alpha_rgb_only: None,
+            clip,
+            verts: xs.iter().enumerate().map(|(i, &x)| StripVertex { pos: [x, i as f32, 0.0], st: [0, 0], rgbf: [0x80, 0, 0, 0x80] }).collect(),
+        }
+    }
+
+    #[test]
+    fn blood_strip_crossing_the_guard_band_is_drawn_not_dropped() {
+        // Guard band: |x * 0.1| <= 1, so x = 20 is outside.
+        let mut v = Vec::new();
+        strip_triangles(&strip(false, [0.0, 1.0, 20.0]), &mut v);
+        assert_eq!(v.len(), 3, "drawn whole (nothing behind the eye)");
+        assert_eq!(v[2].xy[0], 2048.0 + 200.0);
+        // Wholly outside on one side: still skipped.
+        v.clear();
+        strip_triangles(&strip(false, [15.0, 16.0, 20.0]), &mut v);
+        assert!(v.is_empty());
+    }
+
+    #[test]
+    fn clip_near_cuts_the_part_behind_the_eye() {
+        let r = |w: f32| {
+            let mut x = [0.0; REC];
+            x[3] = w;
+            x[4] = w;
+            x
+        };
+        let poly = clip_near(&[r(5.0), r(-5.0), r(5.0)]);
+        assert_eq!(poly.len(), 4);
+        assert!(poly.iter().all(|p| p[3] >= NEAR_W - 1e-4));
+        assert!(clip_near(&[r(-1.0), r(-2.0), r(0.5)]).is_empty());
     }
 
     #[test]

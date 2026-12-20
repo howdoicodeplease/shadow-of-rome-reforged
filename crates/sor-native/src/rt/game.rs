@@ -57,6 +57,12 @@ pub struct Tuning {
     pub sun_share: f32,
     pub ao: f32,
     pub gi: f32,
+    /// How much of the bounce light's own colour tints the picture (0:
+    /// brightness only). The game's colours already carry the scene's
+    /// colour bleeding: a full tint (0.5, the old value) pushed the sand's
+    /// orange into everything (saturation +20% in the arena).
+    /// `SOR_RT_TUNE=gitint=0.5` = old.
+    pub gi_tint: f32,
     pub highlights: f32,
     pub reflections: f32,
     /// How much a metal's diffuse colour gives way to its reflection.
@@ -101,6 +107,7 @@ impl Default for Tuning {
             sun_share: 0.55,
             ao: 0.8,
             gi: 0.35,
+            gi_tint: 0.1,
             highlights: 0.6,
             reflections: 0.8,
             metal_darken: 0.35,
@@ -132,6 +139,7 @@ impl Tuning {
                     "sun" => t.sun_share = v,
                     "ao" => t.ao = v,
                     "gi" => t.gi = v,
+                    "gitint" => t.gi_tint = v,
                     "spec" => t.highlights = v,
                     "refl" => t.reflections = v,
                     "metal" => t.metal_darken = v,
@@ -2516,7 +2524,7 @@ impl GameRt {
             // Z24 steps are 6e-8 of the range; the prepass does not truncate
             // positions to 12.4 as the GS does, so allow a little.
             misc: [2e-3, 4e-6, lights.len().min(3) as f32, flags as f32],
-            ambient: [ambient[0], ambient[1], ambient[2], 0.0],
+            ambient: [ambient[0], ambient[1], ambient[2], tu.gi_tint],
             light_dir,
             light_col,
             tune0: [tu.sun_share, tu.ao, tu.gi, tu.highlights],

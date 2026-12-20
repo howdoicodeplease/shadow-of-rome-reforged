@@ -77,6 +77,10 @@ fn material_shade(i: VOut) -> vec4<f32> {
     let q = i.stq.z;
     let uv = i.stq.xy / q;
     let wp = i.wq / q;
+    // The game lights the normal as its joints leave it (not unit
+    // length); the light terms below keep that length so a flat map gives
+    // exactly the game's light.
+    let n_len = length(i.nq / q);
     var n = normalize(i.nq / q);
 
     // Cotangent frame from screen derivatives (no tangents in the mesh).
@@ -183,20 +187,27 @@ fn material_shade(i: VOut) -> vec4<f32> {
 
     // Ambient: the game's fourth term (lv row 3, usually just the
     // constant lv[3].w), darkened in cavities; then the three lights.
-    var diffuse = P.lc[3].xyz * (max(dot(mat_light_dir(3u), n) + P.lv[3].w, 0.0) * ao);
+    var diffuse = P.lc[3].xyz * (max(dot(mat_light_dir(3u), n) * n_len + P.lv[3].w, 0.0) * ao);
     var spec = vec3(0.0);
     let tint = vec3(1.0, 0.42, 0.28);
     for (var k = 0u; k < 3u; k++) {
         let ld = mat_light_dir(k);
         let len = length(ld);
         let col = P.lc[k].xyz;
-        if (len < 1e-6 || dot(col, col) < 1e-6) {
+        if (dot(col, col) < 1e-6) {
+            continue;
+        }
+        // The game's own term (scaled light vector, its offset).
+        let raw = dot(ld, n) * n_len + P.lv[3][k];
+        let lit = max(raw, 0.0);
+        // A light with no direction is a flat fill (only its offset): the
+        // game uses these, e.g. in town shade. It lights every side the
+        // same; skipping it left characters there near black.
+        if (len < 1e-6) {
+            diffuse += col * lit * (1.0 - metal);
             continue;
         }
         let l = ld / len;
-        // The game's own term (scaled light vector, its offset).
-        let raw = dot(ld, n) + P.lv[3][k];
-        let lit = max(raw, 0.0);
         // Skin: wrapped diffuse, the extra light reddened, and light seen
         // through thin parts (ears, fingers) from behind.
         let w = 0.5 * sss;

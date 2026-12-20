@@ -159,7 +159,7 @@ struct Comp {
     // Depth match tolerance: relative, absolute; light count; flags
     // (1 shadows, 2 ao, 4 gi, 8 reflections).
     misc: vec4<f32>,
-    // Ambient colour (rgb).
+    // Ambient colour (rgb); w: how much the bounce light's own colour tints.
     ambient: vec4<f32>,
     // Directions to the lights (xyz, unit).
     light_dir: array<vec4<f32>, 3>,
@@ -425,7 +425,7 @@ fn fs_comp(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             let ti = irr / max(li, 1e-4);
             let ta = max(c.ambient.rgb, vec3<f32>(1e-3)) / max(luma(c.ambient.rgb), 1e-3);
             let tint = clamp(ti / ta, vec3<f32>(0.8), vec3<f32>(1.25));
-            g = gl * mix(vec3<f32>(1.0), tint, 0.5);
+            g = gl * mix(vec3<f32>(1.0), tint, c.ambient.w);
         }
         col = col * mix(vec3<f32>(1.0), g, c.tune0.z);
     }
