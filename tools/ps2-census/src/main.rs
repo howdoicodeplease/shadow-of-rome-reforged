@@ -495,10 +495,16 @@ fn run(a: &Args) -> Result<(), String> {
 /// Texture table against GS memory, per item routine, with the writer of
 /// the last upload to each missed/differing texture's TBP and CBP.
 fn table_report(c: &Census, names: &names::Names, w: &Writers, refs: &refs::Refs) -> String {
-    let mut s = String::from("\nTexture table vs GS memory, by item routine (native mark textures: same / DIFFER / missing):\n");
+    let mut s = String::from("\nTexture table vs GS memory, by item routine (native mark textures: same / DIFFER / missing / read from GS memory = render targets):\n");
     let fr = c.frames.max(1) as f64;
     for (who, n) in &c.table_by {
-        let _ = writeln!(s, "  {who}: {} / {} / {} ({:.1} / {:.1} / {:.1} per frame)", n[0], n[1], n[2], n[0] as f64 / fr, n[1] as f64 / fr, n[2] as f64 / fr);
+        let _ = writeln!(s, "  {who}: {} / {} / {} / {} ({:.1} / {:.1} / {:.1} / {:.1} per frame)", n[0], n[1], n[2], n[3], n[0] as f64 / fr, n[1] as f64 / fr, n[2] as f64 / fr, n[3] as f64 / fr);
+        for ((w2, tbp, psm), k) in &c.table_gsmem_by {
+            if w2 == who {
+                let (tbp, tab) = (tbp & 0x3fff, if tbp >> 31 != 0 { "not in the PC store but in the texture table" } else { "from GS memory only" });
+                let _ = writeln!(s, "    {tab}: tbp {tbp:#x} psm {psm:#x} ({:.1}/frame), last uploaded by {}", *k as f64 / fr, c.uploader(tbp).map_or("(no upload: drawn into as a render target, or before this run)".to_string(), |k| key_name(k, names, w, refs)));
+            }
+        }
         for ((w2, key), (miss, diff, tw, cw)) in &c.table_miss_by {
             if w2 != who {
                 continue;
@@ -725,7 +731,9 @@ struct Census {
     /// Last upload into GS memory by start block: (blocks, writer).
     last_upload: BTreeMap<u32, (u32, Key)>,
     /// Texture table check per item routine ("system hook"): [same, differ, missing].
-    table_by: BTreeMap<String, [u64; 3]>,
+    table_by: BTreeMap<String, [u64; 4]>,
+    /// Textures read from GS memory (not uploads: render targets) per routine, by (tbp, psm).
+    table_gsmem_by: BTreeMap<(String, u32, u8), u64>,
     /// Missed or differing TEX0 keys per item routine: (missed, differed,
     /// writer of the last upload to TBP, to CBP).
     table_miss_by: BTreeMap<(String, u64), (u64, u64, Option<Key>, Option<Key>)>,
@@ -764,6 +772,10 @@ impl Census {
         for nt in &ctx.textures {
             if !nt.texture.stored() {
                 self.table[3] += 1;
+                self.table_by.entry(who.to_string()).or_default()[3] += 1;
+                // In the table: the renderer takes it from there, no GS memory needed.
+                let in_table = table.lookup(nt.tex0.0, ctx.texa.0).is_some() as u32;
+                *self.table_gsmem_by.entry((who.to_string(), nt.tex0.tbp0() | in_table << 31, nt.tex0.psm())).or_default() += 1;
                 continue;
             }
             let g = nt.texture.get(NO_MEM.get_or_init(|| Box::new(sor_gs::LocalMemory::new())));
