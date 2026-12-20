@@ -82,6 +82,8 @@ var<private> pt_pixel: vec2<f32>;
 var<private> pt_dim: u32;
 
 const PT_BLUE: u32 = 16u;
+// Old GI reuse: one shadow ray per spatial neighbour (SOR_PT_GI_VIS=each).
+const PT_GI_VIS_EACH: u32 = 64u;
 
 fn pt_seed_init(pixel: vec2<i32>, salt: u32) {
     pt_seed = rt_pcg(u32(pixel.x) * 1973u + rt_pcg(u32(pixel.y) * 9277u + rt_pcg(pt.counts2.z * 26699u + salt)));

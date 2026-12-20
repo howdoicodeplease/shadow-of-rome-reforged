@@ -617,7 +617,13 @@ impl Renderer {
             _ => 0.0,
         };
         let rows = if gs_rows > 0.0 && gs_rows + 1.0 < t.height as f32 {
-            (((gs_rows + 1.0) * size[1] as f32 / t.height as f32).ceil() as u32).min(size[1])
+            // Rounded up to 64 rows: the traced size picks the path
+            // tracer's buffers and Ray Reconstruction's feature, and a few
+            // rows' change (screen shake, layout) remade them, a hitch of
+            // hundreds of ms (SOR_PT_ROWS_EXACT=1: old exact rows).
+            let exact = ((gs_rows + 1.0) * size[1] as f32 / t.height as f32).ceil() as u32;
+            let step = if pt_rows_exact() { 1 } else { 64 };
+            (exact.div_ceil(step) * step).min(size[1])
         } else {
             0
         };
@@ -739,4 +745,11 @@ fn dx_record(
     rhi_dx12::gpu::layouts_on(&cmd.list, &back);
     rhi_dx12::gpu::Rec { ctx, list: &cmd.list }.heaps();
     Some(value)
+}
+
+/// SOR_PT_ROWS_EXACT=1: path trace exactly the rows on screen (old; the
+/// traced size then changed with small layout moves).
+fn pt_rows_exact() -> bool {
+    static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENV.get_or_init(|| std::env::var("SOR_PT_ROWS_EXACT").as_deref() == Ok("1"))
 }

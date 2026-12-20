@@ -159,6 +159,13 @@ fn gi_spatial(@builtin(global_invocation_id) id: vec3<u32>) {
     let qb = textureLoad(gi_b, p, 0);
     let qc = textureLoad(gi_c, p, 0);
     gi_add(&r, qa.xyz, qc.xyz, qb.rgb, qc.w * qa.w * qb.w, qb.w, qc.w);
+    // Visibility at the end (PT_GI_VIS_EACH off): neighbours merge
+    // untraced and only the winner gets one shadow ray; a blocked winner
+    // falls back to the pixel's own sample. Saves ~3 rays a pixel.
+    let vis_each = pt_flag(PT_GI_VIS_EACH);
+    let own = r;
+    var won_far = false;
+    var won_nb = false;
 
     if pt_flag(PT_RESTIR) {
         for (var k = 0u; k < pt.counts.z; k += 1u) {
@@ -207,12 +214,28 @@ fn gi_spatial(@builtin(global_invocation_id) id: vec3<u32>) {
                 }
                 jac = min(jac, 8.0);
             }
-            let reach = select(dist_q - 2.0 * bias, pt.misc.w, far);
-            if trace(origin, dir_q, max(reach, bias), MASK_ALL, true).kind != RAY_QUERY_INTERSECTION_NONE {
-                continue;
+            if vis_each {
+                let reach = select(dist_q - 2.0 * bias, pt.misc.w, far);
+                if trace(origin, dir_q, max(reach, bias), MASK_ALL, true).kind != RAY_QUERY_INTERSECTION_NONE {
+                    continue;
+                }
             }
             let t = gi_target(s.pos, s.n, y, nb.rgb);
             gi_add(&r, y, nc.xyz, nb.rgb, t * na.w * nb.w * jac, nb.w, t);
+            // The current pick is this neighbour's (the pixel's own sample
+            // can't be picked again once a neighbour won).
+            if all(r.pos == y) && r.p == t {
+                won_nb = true;
+                won_far = far;
+            }
+        }
+        if !vis_each && won_nb {
+            let dq = r.pos - s.pos;
+            let dist_q = length(dq);
+            let reach = select(dist_q - 2.0 * bias, pt.misc.w, won_far);
+            if trace(origin, dq / max(dist_q, 1e-4), max(reach, bias), MASK_ALL, true).kind != RAY_QUERY_INTERSECTION_NONE {
+                r = own;
+            }
         }
     }
 
