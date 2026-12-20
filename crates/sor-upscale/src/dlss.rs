@@ -228,7 +228,7 @@ impl Drop for Sdk {
         // SAFETY: the device is idle before NGX lets go of it.
         unsafe {
             if let Some(ctx) = self.device.raw_vk() {
-                let _ = ctx.device.device_wait_idle();
+                let _ = ctx.wait_idle();
                 ngx::NVSDK_NGX_VULKAN_DestroyParameters(self.params);
                 ngx::NVSDK_NGX_VULKAN_Shutdown1(ctx.device.handle());
             }
@@ -510,7 +510,7 @@ impl Drop for Dlss {
             // SAFETY: the device is idle, so the feature is not in use.
             unsafe {
                 if let Some(ctx) = s.device.raw_vk() {
-                    let _ = ctx.device.device_wait_idle();
+                    let _ = ctx.wait_idle();
                     ngx::NVSDK_NGX_VULKAN_ReleaseFeature(self.handle);
                     return;
                 }

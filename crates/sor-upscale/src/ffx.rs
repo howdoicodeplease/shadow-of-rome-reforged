@@ -674,7 +674,7 @@ impl Drop for Fsr {
             if let Ok(lib) = lib() {
                 // SAFETY: the device is idle, so the context is not in use.
                 unsafe {
-                    let _ = vkc.device.device_wait_idle();
+                    let _ = vkc.wait_idle();
                     (lib.destroy)(&mut self.ctx, std::ptr::null());
                 }
             }

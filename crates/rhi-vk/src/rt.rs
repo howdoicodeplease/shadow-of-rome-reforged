@@ -464,16 +464,20 @@ impl Rt {
             })
             .collect();
         let tri_at = align_up(input.data.len().max(1) as u64, 256);
+        // Both addresses must be multiples of 256 (VUID-07515): the
+        // buffer's own address need not be, so 256 bytes spare to start
+        // the data on the next multiple.
         let mut src = Buffer::new(
             &self.ctx,
-            tri_at + tri_bytes.len().max(8) as u64,
+            256 + tri_at + tri_bytes.len().max(8) as u64,
             vk::BufferUsageFlags::MICROMAP_BUILD_INPUT_READ_ONLY_EXT,
             MemoryLocation::CpuToGpu,
             "rt omm input",
         )?;
-        src.write(0, input.data);
-        src.write(tri_at as usize, &tri_bytes);
-        let base = src.address();
+        let base = align_up(src.address(), 256);
+        let pad = (base - src.address()) as usize;
+        src.write(pad, input.data);
+        src.write(pad + tri_at as usize, &tri_bytes);
         let build_usage = [vk::MicromapUsageEXT { count: input.triangles.len() as u32, subdivision_level: input.level, format: FORMAT as u32 }];
         let mut info = vk::MicromapBuildInfoEXT {
             ty: vk::MicromapTypeEXT::OPACITY_MICROMAP,

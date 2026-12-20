@@ -20,10 +20,38 @@ struct Map {
 static DU: OnceLock<ash::ext::debug_utils::Device> = OnceLock::new();
 
 /// With the switch on: object names for the validation layer's messages.
-pub fn init(instance: &ash::Instance, device: &ash::Device) {
+/// Also hooks the validation layer's messages: errors about destroyed or
+/// in-use objects get the game-side callers printed under them (the layer
+/// reports `vkDestroy*` in the destroying thread, so that is where it was
+/// destroyed from).
+pub fn init(entry: &ash::Entry, instance: &ash::Instance, device: &ash::Device) {
     if on() {
         let _ = DU.set(ash::ext::debug_utils::Device::new(instance, device));
+        let di = ash::ext::debug_utils::Instance::new(entry, instance);
+        let ci = vk::DebugUtilsMessengerCreateInfoEXT::default()
+            .message_severity(vk::DebugUtilsMessageSeverityFlagsEXT::ERROR)
+            .message_type(vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION)
+            .pfn_user_callback(Some(on_message));
+        // SAFETY: valid instance; the messenger lives as long as it (debug
+        // switch only, never destroyed).
+        let _ = unsafe { di.create_debug_utils_messenger(&ci, None) };
     }
+}
+
+unsafe extern "system" fn on_message(
+    _sev: vk::DebugUtilsMessageSeverityFlagsEXT,
+    _ty: vk::DebugUtilsMessageTypeFlagsEXT,
+    data: *const vk::DebugUtilsMessengerCallbackDataEXT<'_>,
+    _user: *mut std::ffi::c_void,
+) -> vk::Bool32 {
+    static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    // SAFETY: the layer passes valid data for the call's duration.
+    let msg = unsafe { data.as_ref().and_then(|d| d.message_as_c_str()).map(|c| c.to_string_lossy().into_owned()) }.unwrap_or_default();
+    let wanted = ["in use", "destroyed", "01000", "00734", "00926"].iter().any(|w| msg.contains(w));
+    if wanted && SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 40 {
+        eprintln!("buftrack-vvl: {}\n  called from: {}", msg.lines().next().unwrap_or(""), callers());
+    }
+    vk::FALSE
 }
 
 /// The game-side callers of the current function (crate frames only),

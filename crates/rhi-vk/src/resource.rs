@@ -2,7 +2,7 @@
 
 use crate::{Context, Error, Result, VkCtx};
 use ash::vk;
-use gpu_allocator::vulkan::{Allocation, AllocationCreateDesc, AllocationScheme};
+use gpu_allocator::vulkan::{Allocation, AllocationCreateDesc};
 pub use gpu_allocator::MemoryLocation;
 use std::sync::Arc;
 
@@ -38,7 +38,7 @@ impl Buffer {
                 requirements,
                 location,
                 linear: true,
-                allocation_scheme: AllocationScheme::GpuAllocatorManaged,
+                allocation_scheme: crate::buffer_scheme(raw, requirements.size),
             })
             .map_err(|e| Error::Alloc(e.to_string()));
         let alloc = match alloc {
@@ -139,6 +139,7 @@ impl Image {
             .initial_layout(vk::ImageLayout::UNDEFINED);
         // SAFETY: valid device and create info.
         let raw = unsafe { ctx.device.create_image(&ci, None) }.ctx("vkCreateImage")?;
+        crate::track::name(raw, name);
         // SAFETY: `raw` was just made from this device.
         let requirements = unsafe { ctx.device.get_image_memory_requirements(raw) };
         let alloc = ctx
@@ -152,7 +153,7 @@ impl Image {
                 requirements,
                 location: MemoryLocation::GpuOnly,
                 linear: false,
-                allocation_scheme: AllocationScheme::GpuAllocatorManaged,
+                allocation_scheme: crate::image_scheme(raw, requirements.size),
             })
             .map_err(|e| Error::Alloc(e.to_string()));
         let alloc = match alloc {

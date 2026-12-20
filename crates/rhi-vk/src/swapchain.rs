@@ -553,7 +553,7 @@ impl Drop for Swapchain {
         // SAFETY: waits for all submitted work, then tears down children
         // before the surface. The context outlives us (Arc).
         unsafe {
-            let _ = self.ctx.device.device_wait_idle();
+            let _ = self.ctx.wait_idle();
             self.destroy_swapchain();
             self.surface_fn.destroy_surface(self.surface, None);
         }

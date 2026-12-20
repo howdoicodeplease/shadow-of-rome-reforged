@@ -31,6 +31,7 @@ use std::sync::Mutex;
 
 /// `VK_EXT_shader_float8` (newer than ash 0.38), from vulkan_core.h.
 const EXT_SHADER_FLOAT8: &CStr = c"VK_EXT_shader_float8";
+const KHR_COMPUTE_SHADER_DERIVATIVES: &CStr = c"VK_KHR_compute_shader_derivatives";
 const STRUCTURE_TYPE_SHADER_FLOAT8_FEATURES: vk::StructureType = vk::StructureType::from_raw(1_000_567_000);
 
 /// `VkPhysicalDeviceShaderFloat8FeaturesEXT`.
@@ -349,7 +350,18 @@ impl Context {
         let coop = opts.upscaler_features && has(ash::khr::cooperative_matrix::NAME);
         let float8 = opts.upscaler_features && has(EXT_SHADER_FLOAT8);
         let mutable = opts.upscaler_features && has(ash::ext::mutable_descriptor_type::NAME);
-        for (on, e) in [(coop, ash::khr::cooperative_matrix::NAME), (float8, EXT_SHADER_FLOAT8), (mutable, ash::ext::mutable_descriptor_type::NAME)] {
+        // FSR 3.1/4 shaders declare SPV_KHR_compute_shader_derivatives +
+        // ComputeDerivativeGroupLinear (VUID pCode-08740/08742 without).
+        // The KHR feature struct has the NV one's type and layout.
+        let derivs_ext = opts.upscaler_features && has(KHR_COMPUTE_SHADER_DERIVATIVES);
+        let mut dv_have = vk::PhysicalDeviceComputeShaderDerivativesFeaturesNV::default();
+        if derivs_ext {
+            let mut f = vk::PhysicalDeviceFeatures2::default().push_next(&mut dv_have);
+            // SAFETY: query with a one-struct chain living through the call.
+            unsafe { instance.get_physical_device_features2(physical, &mut f) };
+        }
+        let derivs = derivs_ext && dv_have.compute_derivative_group_linear == vk::TRUE;
+        for (on, e) in [(coop, ash::khr::cooperative_matrix::NAME), (float8, EXT_SHADER_FLOAT8), (mutable, ash::ext::mutable_descriptor_type::NAME), (derivs, KHR_COMPUTE_SHADER_DERIVATIVES)] {
             if on && !device_extensions.contains(&e) {
                 device_extensions.push(e);
             }
@@ -411,6 +423,10 @@ impl Context {
             .shader_subgroup_extended_types(on(have12.shader_subgroup_extended_types))
             .storage_buffer8_bit_access(on(have12.storage_buffer8_bit_access))
             .vulkan_memory_model(on(have12.vulkan_memory_model))
+            // naga emits Device-scope barriers/atomics (workgroupBarrier with
+            // storage, atomics): VUID-RuntimeSpirv-vulkanMemoryModel-06265
+            // without this.
+            .vulkan_memory_model_device_scope(on(have12.vulkan_memory_model) && on(have12.vulkan_memory_model_device_scope))
             .timeline_semaphore(true)
             .buffer_device_address(true)
             .descriptor_indexing(true)
@@ -454,6 +470,12 @@ impl Context {
         }
         if mutable {
             f2 = f2.push_next(&mut mutable_feat);
+        }
+        let mut dv_feat = vk::PhysicalDeviceComputeShaderDerivativesFeaturesNV::default()
+            .compute_derivative_group_linear(true)
+            .compute_derivative_group_quads(dv_have.compute_derivative_group_quads == vk::TRUE);
+        if derivs {
+            f2 = f2.push_next(&mut dv_feat);
         }
         let mut pg_feat = vk::PhysicalDevicePageableDeviceLocalMemoryFeaturesEXT::default().pageable_device_local_memory(true);
         let mut mp_feat = vk::PhysicalDeviceMemoryPriorityFeaturesEXT::default().memory_priority(true);
@@ -507,7 +529,7 @@ impl Context {
             ray_query,
         };
         log::info!("rhi-vk: {} (Vulkan {}.{}), ray query {}, opacity micromaps {}", info.name, vk::api_version_major(info.api_version), vk::api_version_minor(info.api_version), ray_query, omm);
-        crate::track::init(instance, &device);
+        crate::track::init(entry, instance, &device);
         Ok(Context {
             entry: entry.clone(),
             instance: instance.clone(),
@@ -559,8 +581,13 @@ impl Context {
     }
 
     /// Waits until the GPU has finished all submitted work.
+    /// Holds the queue lock: vkDeviceWaitIdle uses every queue, and another
+    /// thread submitting or presenting meanwhile is a threading error
+    /// (UNASSIGNED-Threading-MultipleThreads-Write, seen with DLSS feature
+    /// remakes on the render thread while the main thread presented).
     pub fn wait_idle(&self) -> Result<()> {
-        // SAFETY: valid device.
+        let _q = self.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: valid device; the queue is locked.
         unsafe { self.device.device_wait_idle() }.ctx("vkDeviceWaitIdle")
     }
 }
@@ -579,5 +606,33 @@ impl Drop for Context {
                 self.instance.destroy_instance(None);
             }
         }
+    }
+}
+
+/// Allocations of 32 MB and up get their own device memory (dedicated):
+/// in the shared 256 MB blocks a 4K target of 100-200 MB left the rest of
+/// its block to small things only, and the settings test saw 18.5 GB of
+/// blocks for 10 GB of allocations (paging, 1 fps). `SOR_VK_DEDICATED=0`:
+/// all from the shared blocks (old).
+const DEDICATED_FROM: u64 = 32 << 20;
+
+fn dedicated_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("SOR_VK_DEDICATED").as_deref() != Ok("0"))
+}
+
+pub(crate) fn image_scheme(raw: vk::Image, size: u64) -> gpu_allocator::vulkan::AllocationScheme {
+    if size >= DEDICATED_FROM && dedicated_on() {
+        gpu_allocator::vulkan::AllocationScheme::DedicatedImage(raw)
+    } else {
+        gpu_allocator::vulkan::AllocationScheme::GpuAllocatorManaged
+    }
+}
+
+pub(crate) fn buffer_scheme(raw: vk::Buffer, size: u64) -> gpu_allocator::vulkan::AllocationScheme {
+    if size >= DEDICATED_FROM && dedicated_on() {
+        gpu_allocator::vulkan::AllocationScheme::DedicatedBuffer(raw)
+    } else {
+        gpu_allocator::vulkan::AllocationScheme::GpuAllocatorManaged
     }
 }

@@ -457,7 +457,7 @@ impl Drop for Xess {
         if let Some(vkc) = self.device.raw_vk() {
             // SAFETY: the device is idle, so the context is not in use.
             unsafe {
-                let _ = vkc.device.device_wait_idle();
+                let _ = vkc.wait_idle();
                 (lib.destroy)(self.ctx);
             }
             return;
