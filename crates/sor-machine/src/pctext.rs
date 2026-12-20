@@ -217,6 +217,62 @@ fn text(lang: Lang, k: Kind) -> &'static str {
 /// One 6-byte record.
 type Rec = [u8; 6];
 
+/// Every plain ASCII character the game's font sheet holds, as the record
+/// the game's own message lists use for it: `[code, 0, cell, 0, advance,
+/// 2]` (read from the English lists; the sheet and its advances are the
+/// same in every language). With these, PC wording is no longer limited to
+/// the letters a list happens to use (a French list with no "q" can still
+/// say "quitter"). `;`, `+` and `$` are not used by the English lists: their
+/// advances are those of `:` and the digits.
+const SHEET: &[(char, u8, u8)] = &[
+    (' ', 0x0e, 0x39), ('!', 0x0a, 0x39), ('"', 0x14, 0x40), ('$', 0x1b, 0x70), ('&', 0x0f, 0x80),
+    ('\'', 0x15, 0x20), ('(', 0x0c, 0x39), (')', 0x0d, 0x39), ('+', 0x18, 0x70), (',', 0x12, 0x39),
+    ('-', 0x17, 0x3b), ('.', 0x13, 0x39), ('/', 0x19, 0x32), (':', 0x10, 0x34), (';', 0x11, 0x34),
+    ('?', 0x0b, 0x62), ('@', 0x1a, 0x80), ('[', 0x50, 0x3b), (']', 0x51, 0x3b),
+    ('A', 0x1c, 0x7b), ('B', 0x1d, 0x74), ('C', 0x1e, 0x7b), ('D', 0x1f, 0x80), ('E', 0x20, 0x70),
+    ('F', 0x21, 0x66), ('G', 0x22, 0x80), ('H', 0x23, 0x80), ('I', 0x24, 0x3b), ('J', 0x25, 0x3b),
+    ('K', 0x26, 0x79), ('L', 0x27, 0x62), ('M', 0x28, 0x80), ('N', 0x29, 0x80), ('O', 0x2a, 0x80),
+    ('P', 0x2b, 0x69), ('Q', 0x2c, 0x80), ('R', 0x2d, 0x79), ('S', 0x2e, 0x69), ('T', 0x2f, 0x76),
+    ('U', 0x30, 0x80), ('V', 0x31, 0x79), ('W', 0x32, 0x80), ('X', 0x33, 0x80), ('Y', 0x34, 0x74),
+    ('Z', 0x35, 0x76), ('a', 0x36, 0x64), ('b', 0x37, 0x72), ('c', 0x38, 0x5d), ('d', 0x39, 0x74),
+    ('e', 0x3a, 0x69), ('f', 0x3b, 0x40), ('g', 0x3c, 0x6d), ('h', 0x3d, 0x72), ('i', 0x3e, 0x39),
+    ('j', 0x3f, 0x39), ('k', 0x40, 0x6b), ('l', 0x41, 0x36), ('m', 0x42, 0x80), ('n', 0x43, 0x72),
+    ('o', 0x44, 0x76), ('p', 0x45, 0x74), ('q', 0x46, 0x72), ('r', 0x47, 0x4d), ('s', 0x48, 0x56),
+    ('t', 0x49, 0x49), ('u', 0x4a, 0x72), ('v', 0x4b, 0x60), ('w', 0x4c, 0x80), ('x', 0x4d, 0x64),
+    ('y', 0x4e, 0x60), ('z', 0x4f, 0x64),
+];
+
+static FULL_FONT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// PC wording may use every letter of the font sheet (true, default) or
+/// only the letters the message list itself uses (false: how the port
+/// worked before). `SOR_FULL_FONT=0|1` overrides.
+pub fn set_full_font(on: bool) {
+    FULL_FONT.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn full_font() -> bool {
+    match std::env::var("SOR_FULL_FONT").as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => FULL_FONT.load(std::sync::atomic::Ordering::Relaxed),
+    }
+}
+
+/// Fills in the font sheet's characters a list's own glyphs lack.
+pub(crate) fn add_sheet_glyphs(glyphs: &mut HashMap<u8, Rec>) {
+    if !full_font() {
+        return;
+    }
+    for &(c, cell, adv) in SHEET {
+        glyphs.entry(c as u8).or_insert([c as u8, 0, cell, 0, adv, 2]);
+    }
+    // Digits: cells 0-9, all one width.
+    for d in 0..10u8 {
+        glyphs.entry(b'0' + d).or_insert([b'0' + d, 0, d, 0, 0x70, 2]);
+    }
+}
+
 fn is_code(r: &Rec) -> bool {
     r[5] == 4 || r[1] != 0
 }
@@ -396,6 +452,7 @@ pub fn after_set_data(g: &mut dyn Guest, this: u32, id: u32) -> usize {
             glyphs.entry(r[0]).or_insert(*r);
         }
     }
+    add_sheet_glyphs(&mut glyphs);
     let mut n = 0;
     for (no, (p, m)) in msgs.iter().enumerate() {
         if let Some(new) = rewrite(m, no as u32, &glyphs) {
@@ -494,5 +551,22 @@ mod tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod sheet_tests {
+    use super::*;
+
+    #[test]
+    fn sheet_glyphs_fill_gaps_only() {
+        let mut g: HashMap<u8, Rec> = HashMap::new();
+        g.insert(b'q', [b'q', 0, 0x46, 0, 0x72, 2]);
+        g.insert(b'e', [b'e', 9, 9, 9, 9, 9]);
+        add_sheet_glyphs(&mut g);
+        assert_eq!(g[&b'e'], [b'e', 9, 9, 9, 9, 9], "the list's own record wins");
+        assert_eq!(g[&b'Q'], [b'Q', 0, 0x2c, 0, 0x80, 2]);
+        assert_eq!(g[&b'7'], [b'7', 0, 7, 0, 0x70, 2]);
+        assert_eq!(g.len(), SHEET.len() + 10);
     }
 }

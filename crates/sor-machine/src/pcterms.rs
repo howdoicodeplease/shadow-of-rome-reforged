@@ -306,6 +306,7 @@ pub fn after_set_data(m: &mut Machine, this: u32, id: u32) {
             glyphs.entry(r[0]).or_insert(*r);
         }
     }
+    crate::pctext::add_sheet_glyphs(&mut glyphs);
     // Only messages that name a controller part, or a button after an
     // icon, are kept.
     let saved: Vec<Saved> = msgs

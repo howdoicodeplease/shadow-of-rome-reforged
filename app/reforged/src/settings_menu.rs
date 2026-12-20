@@ -238,6 +238,8 @@ enum Item {
     Foliage,
     /// Screen effects Modern (full resolution) / PS2 (`Display::screen_fx_hd`).
     ScreenFx,
+    /// Letters PC wording may use: whole font / list only (`Display::full_font`).
+    FullFont,
     /// Draw distance / model detail (`Display::draw_distance`).
     DrawDistance,
     /// Shadow quality (`Display::shadows`).
@@ -439,7 +441,7 @@ fn advanced_group(item: Item) -> Option<&'static str> {
         Hz | Delta => "Game speed",
         GfxRenderer | GfxApi | HudRenderer | TextureSource | Renderer3d | Meshlets | DebugTools => "Renderer",
         StableLighting | DynShadows | OpacityMicromaps => "Ray tracing tuning",
-        ScreenFx | Reverb => "Look and sound",
+        ScreenFx | FullFont | Reverb => "Look and sound",
         _ => return None,
     })
 }
@@ -536,7 +538,7 @@ fn group_of(tab: usize, item: Item) -> Option<&'static str> {
             Fog | Sky | VolumetricLight | CloudShadows => "Atmosphere",
             MotionBlur3d | LensGlare | Chromatic | Vignette => "Camera",
             Textures | TextureEdges | DrawDistance | Shadows | ShadowOverlap | BloodPools | Footprints | Dust | WetSurfaces | Foliage => "World",
-            FxPreset | ScreenFx | Effect(_) | Strength(_) => "Effects",
+            FxPreset | ScreenFx | FullFont | Effect(_) | Strength(_) => "Effects",
             GameFx(_) => "Game effects",
             _ => return None,
         }),
@@ -712,6 +714,7 @@ const SETUP_ROWS: &[(Item, [Option<&str>; 5])] = {
         (Item::Movies, [Some("Original"), N, N, N, N]),
         (Item::HudStyle, all("Exact", "Modern")),
         (Item::ScreenFx, all("PS2", "Modern")),
+        (Item::FullFont, all("List only", "Whole font")),
         (Item::Reverb, all("PS2", "Modern")),
         (Item::KeepSpeed, all("Off", "On")),
         (Item::StableLighting, all("Off", "On")),
@@ -949,6 +952,7 @@ fn base_items(tab: usize) -> Vec<Item> {
             v.push(Header("Effects"));
             v.push(FxPreset);
             v.push(ScreenFx);
+            v.push(FullFont);
             // Camera look rows (photo), after HDR brightness (own lines, so
             // other rows' edits merge).
             // Reflections and ambient occlusion, after Ray tracing (own
@@ -1988,6 +1992,10 @@ impl SettingsMenu {
             Item::ScreenFx => {
                 d.screen_fx_hd = !d.screen_fx_hd;
                 sor_render::set_hd_effects(d.screen_fx_hd);
+            }
+            Item::FullFont => {
+                d.full_font = !d.full_font;
+                sor_machine::pctext::set_full_font(d.full_font);
             }
             Item::Parallax => {
                 d.parallax = cycle(d.parallax.min(3) as usize, sor_render::PARALLAX_LEVELS.len()) as u8;
@@ -3880,6 +3888,7 @@ fn save(item: Item, ctx: &mut Ctx) {
         | Item::CrowdRt
         | Item::Foliage
         | Item::ScreenFx
+        | Item::FullFont
         | Item::Octavianus
         | Item::OctCutscenes
         | Item::OctRecap
@@ -4026,6 +4035,7 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::CrowdRt => "Crowd in ray tracing".into(),
         Item::Foliage => "Foliage wind and grass".into(),
         Item::ScreenFx => "Screen effects".into(),
+        Item::FullFont => "Letters for PC wording".into(),
         Item::DrawDistance => "Draw distance".into(),
         Item::Shadows => "Shadows".into(),
         Item::ShadowOverlap => "Shadow overlap".into(),
@@ -4293,6 +4303,7 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         Item::CrowdRt => ["Full", "Instanced", "Off"][d.crowd_rt.min(2) as usize].into(),
         Item::Foliage => if d.foliage { "On" } else { "Off" }.into(),
         Item::ScreenFx => if d.screen_fx_hd { "Modern" } else { "PS2" }.into(),
+        Item::FullFont => if d.full_font { "Whole font" } else { "List only" }.into(),
         Item::Bodies => if d.bodies == 0 { "Off".into() } else { format!("Keep {}", d.bodies) },
         Item::DrawDistance => if d.draw_distance == 100 { "Original".into() } else { crate::display::draw_distance_name(d.draw_distance) },
         Item::Shadows => ["Original", "Sharp", "Detailed"][d.shadows.min(2) as usize].into(),
@@ -4461,6 +4472,7 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::TextureEdges => "Smooth hides the seams where textures meet: material shading no longer lights a thin ridge along every texture's edge, and Enhanced/Remastered textures blend their outermost texels back to the game's own colour so neighbouring textures line up again. Only a texture's border changes. Colours switch at once; material shading and ray tracing pick it up the next time the game starts. Original uses the texture packs exactly as they are; the Original effects preset sets it back.".into(),
         Item::ShadowOverlap => "Merge stops a character's shadow from darkening ground that is already in a building's shade, so shadows don't double up. Original darkens it twice, as the PS2 did. Native renderer only; the Original effects preset sets it back.".into(),
         Item::Shadows => "Sharp draws character shadows with clean edges at your screen resolution instead of the blurry PS2 edge. Detailed also casts them from the full character models instead of the simple shadow shapes. Native renderer only; Original is the game's look, and the Original effects preset sets it back.".into(),
+        Item::FullFont => "Where the game's messages are reworded for the PC (save folder instead of memory card, keyboard keys instead of PS2 buttons), the new words may use every letter of the game's font. List only uses just the letters that message list already contains, so some messages keep their PS2 wording (how the port worked before). Applies to messages loaded after the change.".into(),
         Item::ScreenFx => "Glow, bloom, focus blur and film grain. Modern: the same effects, as strong and in the same places, but worked out for every screen pixel, so they are smooth at 4K instead of blocky. PS2: made in the console's small buffers and stretched up, as the original looked; the Original effects preset picks it.".into(),
         Item::Foliage => "Trees, bushes and vines sway in a gusting breeze, and grass tufts grow out of the grass patches on the ground and sway with it. Only the picture changes: the game plays exactly as before. Native renderer only. Off draws the plants exactly as the game does; the Original effects preset turns it off.".into(),
         Item::CrowdRt => "How the detailed crowd's spectators take part in ray tracing and path tracing (their shadows, bounce light and reflections). Full traces every spectator in their exact pose, rebuilt every frame: the most exact, and very heavy on the processor with a full arena. Instanced traces each spectator as the nearest of a few shared canned poses, placed like a copy: far faster, and only their shadows can be a beat behind their movement. Off leaves the crowd out of the rays. The crowd you see on screen is the same in all three.".into(),

@@ -491,6 +491,10 @@ pub struct Display {
     /// glow, bloom, focus blur and film grain sampled per rendered pixel
     /// (`sor_render::set_hd_effects`); ps2 = the PS2's low-res buffers.
     pub screen_fx_hd: bool,
+    /// PC wording in the game's messages may use every letter of the font
+    /// sheet (`pc_text_letters = font|list`; `sor_machine::pctext::
+    /// set_full_font`); list = only letters that message list already uses.
+    pub full_font: bool,
     /// Draw distance and model detail (`draw_distance`), percent of the
     /// game's distances: 100 = original. Scales where models switch to
     /// their simpler far versions and where they and level parts stop being
@@ -879,6 +883,7 @@ impl Display {
             crowd: true,
             foliage: true,
             screen_fx_hd: true,
+            full_font: true,
             octavian: sor_machine::octavian::Mode::Play,
             octavian_cutscenes: false,
             octavian_recap: true,
@@ -1070,6 +1075,11 @@ impl Display {
                 "travel_map" => match sor_machine::travel::Mode::parse(v) {
                     Some(m) => self.travel_map = m,
                     None => eprintln!("display.ini: travel_map {v} is not menu or original"),
+                },
+                "pc_text_letters" => match v.trim().to_ascii_lowercase().as_str() {
+                    "font" | "full" | "on" => self.full_font = true,
+                    "list" | "off" => self.full_font = false,
+                    v => eprintln!("display.ini: pc_text_letters {v} is not font or list"),
                 },
                 "screen_effects" => match v.trim().to_ascii_lowercase().as_str() {
                     "modern" | "hd" | "on" => self.screen_fx_hd = true,
@@ -1680,6 +1690,8 @@ impl Display {
              foliage = {}\n\
              # screen effects (glow, bloom, focus blur, film grain): modern = sampled at full resolution, ps2 = the PS2's low-res buffers\n\
              screen_effects = {}\n\
+             # letters PC wording in the game's messages may use: font = every letter of the game's font, list = only those the message list already uses\n\
+             pc_text_letters = {}\n\
              # Octavianus's stealth missions: play (the original game) or skip\n\
              octavianus_missions = {}\n\
              # skipped missions: still play their cutscenes (on/off), show a recap card of what\n\
@@ -1854,6 +1866,7 @@ impl Display {
             if self.crowd { "on" } else { "off" },
             if self.foliage { "on" } else { "off" },
             if self.screen_fx_hd { "modern" } else { "ps2" },
+            if self.full_font { "font" } else { "list" },
             if self.octavian == sor_machine::octavian::Mode::Play { "play" } else { "skip" },
             if self.octavian_cutscenes { "on" } else { "off" },
             if self.octavian_recap { "on" } else { "off" },
@@ -2267,6 +2280,7 @@ ambient_occlusion = ray-traced
             crowd: true,
             foliage: true,
             screen_fx_hd: true,
+            full_font: true,
             octavian: sor_machine::octavian::Mode::Play,
             octavian_cutscenes: false,
             octavian_recap: true,
