@@ -16,6 +16,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
+use std::time::Duration;
 
 use sor_machine::{Boot, BootOptions, RunState};
 use sor_render::{Blit, RenderThread, Renderer, Settings};
@@ -407,6 +408,9 @@ struct Game {
     crowd_hud: crate::crowd_hud::CrowdHud,
     crowd_clock: Instant,
     crowd_painted: Instant,
+    /// Main-loop time per window redraw by phase (`RedrawProf`), printed
+    /// every 10 s next to the timing line.
+    rprof: RedrawProf,
     /// Locked on last tick (the camera faces the target, not the mouse).
     look_locked: bool,
     /// Mouse look not yet in a game frame, sampled before each redraw (see
@@ -711,6 +715,7 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         crowd_hud: Default::default(),
         crowd_clock: Instant::now(),
         crowd_painted: Instant::now(),
+        rprof: RedrawProf::default(),
         look_locked: false,
         look_delta: LookDelta::default(),
         pacer: Default::default(),
@@ -3377,6 +3382,7 @@ impl Game {
     fn redraw(&mut self) {
         self.boot_view.frame_start();
         let now = Instant::now();
+        self.rprof.start(now);
         let cap = self.frame_cap();
         self.pacer.drawn(cap, now);
         // Extras: photo mode or paused in the background hold the game.
@@ -3460,15 +3466,20 @@ impl Game {
         for msg in self.bugs.finished() {
             self.say(msg);
         }
+        self.rprof.mark(RP_TICKS);
         self.take_pictures();
+        self.rprof.mark(RP_PICTURES);
         self.inbetween_frames(Instant::now());
+        self.rprof.mark(RP_INBETWEEN);
         self.update_ui();
+        self.rprof.mark(RP_UI);
         self.timing.redraw();
         let Some(gpu) = self.gpu.as_mut() else { return };
         if let Some(link) = self.debug.renderer_link() {
             gpu.set(move |r| r.set_draw_debug(Some(link)));
         }
         self.debug.prepare(&gpu.rt.device, &gpu.rt.queue, gpu.config.format, (gpu.config.width, gpu.config.height), self.frames);
+        self.rprof.mark(RP_PREPARE);
         let acquired = {
             let _busy = crate::bootlog::open().then(|| crate::bootlog::Busy::new("waiting for a swap chain image"));
             self.timing.time(Part::Acquire, || gpu.surface.get_current_texture())
@@ -4155,7 +4166,10 @@ impl ApplicationHandler for Game {
         // The frame cap: sleep (still taking input) until close to the
         // next frame's time; the pacer spins the last stretch.
         match self.pacer.ready(self.frame_cap()) {
-            Err(at) => el.set_control_flow(ControlFlow::WaitUntil(at)),
+            Err(at) => {
+                self.rprof.waited(at);
+                el.set_control_flow(ControlFlow::WaitUntil(at));
+            }
             Ok(()) => {
                 el.set_control_flow(ControlFlow::Poll);
                 gpu.window.request_redraw();
@@ -4802,4 +4816,69 @@ pub(crate) fn footstep_sink(q: sor_render::GroundSteps) -> sor_machine::footstep
         }
         v.push(sor_render::GroundStep { pos: s.pos, ground: s.ground, kind: s.kind });
     })
+}
+
+const RP_TICKS: usize = 0;
+const RP_PICTURES: usize = 1;
+const RP_INBETWEEN: usize = 2;
+const RP_UI: usize = 3;
+const RP_PREPARE: usize = 4;
+const RP_NAMES: [&str; 5] = ["ticks", "pictures", "in-betweens", "ui", "prepare"];
+
+/// Main-loop wall time per window redraw, by phase: what keeps the loop
+/// from going round (a slow loop shows few in-between frames). The rest
+/// of a redraw (acquire, overlays, present) and the time outside redraws
+/// (event loop, input) is "rest": start-to-start minus the phases.
+/// Printed every 10 s ("reforged: redraw ms ...").
+#[derive(Default)]
+struct RedrawProf {
+    since: Option<Instant>,
+    prev_start: Option<Instant>,
+    last: Option<Instant>,
+    sums: [Duration; 5],
+    period: Duration,
+    worst: Duration,
+    n: u32,
+    /// Frame-cap sleeps asked for (`about_to_wait`) and their total length.
+    waits: u32,
+    wait_asked: Duration,
+}
+
+impl RedrawProf {
+    fn start(&mut self, now: Instant) {
+        if let Some(p) = self.prev_start {
+            let d = now.saturating_duration_since(p);
+            self.period += d;
+            self.worst = self.worst.max(d);
+            self.n += 1;
+        }
+        self.prev_start = Some(now);
+        self.last = Some(now);
+        let since = *self.since.get_or_insert(now);
+        if now.saturating_duration_since(since) >= Duration::from_secs(10) && self.n > 0 {
+            let ms = |d: Duration| d.as_secs_f64() * 1000.0 / f64::from(self.n);
+            let mut line = format!("reforged: redraw ms over {} redraws: period {:.2} (worst {:.1})", self.n, ms(self.period), self.worst.as_secs_f64() * 1000.0);
+            let mut sum = Duration::ZERO;
+            for (i, name) in RP_NAMES.iter().enumerate() {
+                line += &format!(" {name} {:.2}", ms(self.sums[i]));
+                sum += self.sums[i];
+            }
+            line += &format!(" rest {:.2}; frame-cap sleeps {} asking {:.1} ms in all", ms(self.period.saturating_sub(sum)), self.waits, self.wait_asked.as_secs_f64() * 1000.0);
+            println!("{line}");
+            *self = RedrawProf { prev_start: Some(now), last: Some(now), since: Some(now), ..Default::default() };
+        }
+    }
+
+    fn waited(&mut self, until: Instant) {
+        self.waits += 1;
+        self.wait_asked += until.saturating_duration_since(Instant::now());
+    }
+
+    fn mark(&mut self, i: usize) {
+        let now = Instant::now();
+        if let Some(l) = self.last {
+            self.sums[i] += now.saturating_duration_since(l);
+        }
+        self.last = Some(now);
+    }
 }
