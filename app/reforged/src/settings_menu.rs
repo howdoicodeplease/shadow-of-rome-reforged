@@ -108,6 +108,86 @@ pub const CHEATS_TAB: usize = 6;
 /// The Advanced tab: original-behaviour and technical switches few
 /// players change (`advanced_group`), moved out of the other tabs.
 const ADVANCED_TAB: usize = 7;
+/// The search results page (not a tab of its own in the row).
+const SEARCH_TAB: usize = 100;
+
+/// The rows the last search found (`SettingsMenu::run_search`), grouped
+/// under their tabs' names.
+static SEARCH_HITS: std::sync::Mutex<Vec<Item>> = std::sync::Mutex::new(Vec::new());
+
+/// Lower-case words of `s`.
+fn words(s: &str) -> Vec<String> {
+    s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(|w| w.to_lowercase()).collect()
+}
+
+/// Edit distance between two short words (for typos).
+fn edit_distance(a: &str, b: &str) -> usize {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for i in 1..=a.len() {
+        let mut cur = vec![i; b.len() + 1];
+        for j in 1..=b.len() {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            cur[j] = (prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + cost);
+        }
+        prev = cur;
+    }
+    prev[b.len()]
+}
+
+/// How well one typed word matches a text's words: a word starting with
+/// it, inside one, or one typo away. 0: no match.
+fn word_score(tok: &str, ws: &[String], strong: u32) -> u32 {
+    if ws.iter().any(|w| w.starts_with(tok)) {
+        return strong;
+    }
+    if tok.len() >= 3 && ws.iter().any(|w| w.contains(tok)) {
+        return strong * 2 / 3;
+    }
+    let slack = match tok.chars().count() {
+        0..=3 => 0,
+        4..=6 => 1,
+        _ => 2,
+    };
+    if slack > 0
+        && ws.iter().any(|w| {
+            let wl = w.chars().count();
+            let pre: String = w.chars().take(tok.chars().count()).collect();
+            (wl + slack >= tok.chars().count()) && (edit_distance(tok, w) <= slack || edit_distance(tok, &pre) <= slack)
+        })
+    {
+        return strong / 2;
+    }
+    0
+}
+
+/// A row's score for a query (0: not a match). Every typed word must
+/// match the row's name, its group or tab, its value or its help text;
+/// the name counts most.
+fn search_score(query: &str, name: &str, place: &str, value: &str, help: &str) -> u32 {
+    let (n, p, v, h) = (words(name), words(place), words(value), words(help));
+    let toks = words(query);
+    if toks.is_empty() {
+        return 0;
+    }
+    let mut total = 0;
+    for t in &toks {
+        let best = word_score(t, &n, 30).max(word_score(t, &p, 14)).max(word_score(t, &v, 8)).max(word_score(t, &h, 6));
+        if best == 0 {
+            return 0;
+        }
+        total += best;
+    }
+    // The whole query inside the name reads best.
+    let (nl, ql) = (name.to_lowercase(), query.trim().to_lowercase());
+    if nl.contains(&ql) {
+        total += 20;
+    }
+    if nl.starts_with(&ql) {
+        total += 10;
+    }
+    total
+}
 
 /// The game's own Options page, first in the row of tabs when the PC
 /// pages are opened from it.
@@ -422,6 +502,9 @@ const PERCENTS: [Item; 6] = [Item::Taken, Item::Dealt, Item::Health, Item::Crowd
 
 /// The rows of tab `tab`, sorted into their groups (`regroup`).
 fn items(tab: usize) -> Vec<Item> {
+    if tab == SEARCH_TAB {
+        return SEARCH_HITS.lock().map(|v| v.clone()).unwrap_or_default();
+    }
     if tab == ADVANCED_TAB {
         return advanced_items();
     }
@@ -1235,6 +1318,8 @@ enum Hit {
     /// 10 + n slot n, 20 the slider bar, 30 the row's label.
     Row(usize, i32),
     Close,
+    /// The search box.
+    Search,
     /// A sub-tab: a group of the open tab (index into `groups`).
     Group(usize),
     /// The scroll bar.
@@ -1303,6 +1388,11 @@ pub struct SettingsMenu {
     listen: Option<Listen>,
     /// The Online co-op text row's text before typing (Escape puts it back).
     edit_old: Option<String>,
+    /// The search box's text, whether it has the keyboard, and the tab
+    /// to go back to when the search is cleared.
+    search: String,
+    searching: bool,
+    search_from: usize,
     /// Pointer in window pixels.
     mouse: Option<(f32, f32)>,
     /// Slider being dragged (list index).
@@ -1354,6 +1444,9 @@ impl SettingsMenu {
             scroll: 0,
             listen: None,
             edit_old: None,
+            search: String::new(),
+            searching: false,
+            search_from: 0,
             mouse: None,
             drag: None,
             bar_drag: None,
@@ -1448,6 +1541,10 @@ impl SettingsMenu {
     /// Steps to the previous (-1) or next (+1) tab. From the PC pages'
     /// first tab, back steps onto the game's own Options page.
     fn step_tab(&mut self, dir: i32) -> Effects {
+        if self.tab == SEARCH_TAB {
+            self.end_search();
+            return Effects::default();
+        }
         let p = tab_pos(self.tab) as i32 + dir;
         if self.embedded {
             if p < 0 {
@@ -1474,6 +1571,10 @@ impl SettingsMenu {
     }
 
     fn set_tab(&mut self, t: usize) {
+        if t != SEARCH_TAB && (self.tab == SEARCH_TAB || self.searching) {
+            self.search.clear();
+            self.searching = false;
+        }
         if t != self.tab {
             self.tab = t;
             self.first_selectable();
@@ -1602,6 +1703,84 @@ impl SettingsMenu {
         self.say(format!("Setup: {}. Change any row to fine-tune it.", SETUPS[i].0));
         self.dirty = true;
         fx
+    }
+
+    /// Gives the search box the keyboard.
+    fn start_search(&mut self) {
+        if !self.searching {
+            self.searching = true;
+            if self.tab != SEARCH_TAB {
+                self.search_from = self.tab;
+            }
+        }
+        self.listen = None;
+        self.dirty = true;
+    }
+
+    /// Clears the search and goes back to the tab it started from.
+    fn end_search(&mut self) {
+        let back = self.search_from;
+        self.search.clear();
+        self.searching = false;
+        if self.tab == SEARCH_TAB {
+            self.set_tab(back);
+        }
+        self.dirty = true;
+    }
+
+    /// Finds the rows matching the search box, best first, grouped under
+    /// their tabs, and shows them.
+    fn run_search(&mut self, ctx: &Ctx) {
+        if self.search.trim().is_empty() {
+            let back = self.search_from;
+            if self.tab == SEARCH_TAB {
+                self.tab = back;
+                self.first_selectable();
+            }
+            self.dirty = true;
+            return;
+        }
+        let mut found: Vec<(usize, u32, Item)> = Vec::new();
+        for (k, &t) in ORDER.iter().enumerate() {
+            let list = items(t);
+            let mut group = "";
+            for &it in &list {
+                if let Item::Header(h) = it {
+                    group = h;
+                    continue;
+                }
+                if found.iter().any(|f| f.2 == it) {
+                    continue;
+                }
+                let place = format!("{} {}", TABS[t], group);
+                let sc = search_score(&self.search, &label(it, ctx.device), &place, &value(it, ctx, &[], self.desktop), &help(it, ctx));
+                if sc > 0 {
+                    found.push((k, sc, it));
+                }
+            }
+        }
+        // Tabs in the order of their best match; rows best first.
+        let mut tabs: Vec<(usize, u32)> = Vec::new();
+        for f in &found {
+            match tabs.iter_mut().find(|x| x.0 == f.0) {
+                Some(x) => x.1 = x.1.max(f.1),
+                None => tabs.push((f.0, f.1)),
+            }
+        }
+        tabs.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        let mut v = Vec::new();
+        for (k, _) in tabs {
+            let mut rows: Vec<&(usize, u32, Item)> = found.iter().filter(|f| f.0 == k).collect();
+            rows.sort_by(|a, b| b.1.cmp(&a.1));
+            v.push(Item::Header(TABS[ORDER[k]]));
+            v.extend(rows.into_iter().map(|f| f.2));
+        }
+        if let Ok(mut h) = SEARCH_HITS.lock() {
+            *h = v;
+        }
+        self.tab = SEARCH_TAB;
+        self.first_selectable();
+        self.dirty = true;
     }
 
     /// The previous (-1) or next (+1) group.
@@ -2583,6 +2762,47 @@ impl SettingsMenu {
             }
             return Effects::default();
         }
+        // The search box: typing goes into it; arrows still choose and
+        // change the rows it found.
+        if self.searching {
+            match code {
+                KeyCode::Escape if !repeat => {
+                    self.end_search();
+                    return Effects::default();
+                }
+                KeyCode::Enter | KeyCode::NumpadEnter if !repeat => {
+                    self.searching = false;
+                    self.dirty = true;
+                    return Effects::default();
+                }
+                KeyCode::Backspace => {
+                    self.search.pop();
+                    self.run_search(ctx);
+                    return Effects::default();
+                }
+                KeyCode::ArrowUp | KeyCode::ArrowDown | KeyCode::ArrowLeft | KeyCode::ArrowRight | KeyCode::F1 | KeyCode::Tab | KeyCode::PageUp | KeyCode::PageDown => {}
+                _ => {
+                    if let Some(ch) = key_char(code) {
+                        if self.search.chars().count() < 40 {
+                            self.search.push(ch);
+                            self.run_search(ctx);
+                        }
+                    }
+                    return Effects::default();
+                }
+            }
+        }
+        match code {
+            KeyCode::KeyF | KeyCode::Slash | KeyCode::NumpadDivide if !repeat => {
+                self.start_search();
+                return Effects::default();
+            }
+            KeyCode::Escape if !repeat && self.tab == SEARCH_TAB => {
+                self.end_search();
+                return Effects::default();
+            }
+            _ => {}
+        }
         let item = items(self.tab).get(self.sel).copied();
         match code {
             KeyCode::Escape | KeyCode::F1 if !repeat => return self.close(),
@@ -2743,7 +2963,16 @@ impl SettingsMenu {
         if b != MouseButton::Left {
             return Effects::default();
         }
-        match self.hit() {
+        let hit = self.hit();
+        if hit != Some(Hit::Search) && self.searching {
+            self.searching = false;
+            self.dirty = true;
+        }
+        match hit {
+            Some(Hit::Search) => {
+                self.start_search();
+                Effects::default()
+            }
             Some(Hit::Close) => self.close(),
             Some(Hit::Tab(t)) => self.click_tab(t),
             Some(Hit::Group(g)) => {
@@ -2925,9 +3154,31 @@ impl SettingsMenu {
         c.text_centred(f, Face::Belleza, r(30.0), r(cx + 18.0), r(68.0), "×", if close_hover { PARCH } else { INK });
         hits.push((Rect { x: cx, y: 40.0, w: 36.0, h: 36.0 }, Hit::Close));
 
+        // Search box, left of the close button.
+        {
+            let (bx, bw) = (cx - 24.0 - 520.0, 520.0);
+            let hover = self.mouse_hit_is(Hit::Search);
+            let on = self.searching;
+            c.rrect(r(bx), r(40.0), r(bw), r(36.0), r(4.0), [1.0, 0.97, 0.9, if on { 0.35 } else if hover { 0.25 } else { 0.15 }]);
+            c.rrect_line(r(bx), r(40.0), r(bw), r(36.0), r(4.0), r(if on { 2.0 } else { 1.5 }), if on { INK } else { [INK[0], INK[1], INK[2], 0.55] });
+            // Magnifying glass.
+            let (gx, gy) = (bx + 20.0, 56.0);
+            c.rrect_line(r(gx - 8.0), r(gy - 8.0), r(15.0), r(15.0), r(7.5), r(2.0), INK);
+            c.rect(r(gx + 5.0), r(gy + 5.0), r(7.0), r(2.5), INK);
+            let (t, col) = if self.search.is_empty() && !on {
+                ("Search settings   (F or /)".to_string(), [INK[0], INK[1], INK[2], 0.6])
+            } else if on {
+                (format!("{}|", self.search), INK)
+            } else {
+                (self.search.clone(), INK)
+            };
+            c.text(f, Face::Belleza, r(23.0), r(bx + 42.0), r(66.0), &t, col);
+            hits.push((Rect { x: bx, y: 40.0, w: bw, h: 36.0 }, Hit::Search));
+        }
+
         // Tabs, with the bumper / key names either side.
         let names = self.tab_names();
-        let shown = tab_pos(self.tab) + usize::from(self.embedded);
+        let shown = if self.tab == SEARCH_TAB { usize::MAX } else { tab_pos(self.tab) + usize::from(self.embedded) };
         let (lk, rk) = tab_keys(ctx);
         let rw = key_cap_width(f, s, &rk);
         // Between the key hints; each name gets its own width plus an
@@ -3006,6 +3257,9 @@ impl SettingsMenu {
         }
 
         // Rows.
+        if self.tab == SEARCH_TAB && list.is_empty() {
+            c.text_centred(f, Face::Belleza, r(26.0), r(PW / 2.0), r(list_y + 80.0), &format!("No settings match \"{}\"", self.search), MUTED);
+        }
         let end = (self.scroll + visible).min(list.len());
         for (row, li) in (self.scroll..end).enumerate() {
             let item = list[li];
@@ -4863,6 +5117,39 @@ mod tests {
     }
 
     #[test]
+    fn search_finds_rows_with_typos() {
+        let (mut d, mut c) = fixture("search");
+        let mut po = PadOptions::default();
+        let mut m = SettingsMenu::new();
+        m.show(vec![(1920, 1080)], (1920, 1080), false, 3);
+        let mut ctx = Ctx { display: &mut d, controls: &mut c, pad: &mut po, device: None };
+        let typ = |m: &mut SettingsMenu, ctx: &mut Ctx, t: &str| {
+            m.key(KeyCode::Slash, true, false, ctx);
+            for ch in t.chars() {
+                use KeyCode::*;
+                let all = [KeyA, KeyB, KeyC, KeyD, KeyE, KeyF, KeyG, KeyH, KeyI, KeyJ, KeyK, KeyL, KeyM, KeyN, KeyO, KeyP, KeyQ, KeyR, KeyS, KeyT, KeyU, KeyV, KeyW, KeyX, KeyY, KeyZ, Space];
+                let code = all.into_iter().find(|&k| key_char(k) == Some(ch)).unwrap();
+                m.key(code, true, false, ctx);
+            }
+        };
+        typ(&mut m, &mut ctx, "path trac");
+        assert_eq!(m.tab, SEARCH_TAB);
+        assert_eq!(items(SEARCH_TAB)[m.sel], Item::PathTracing, "{:?}", items(SEARCH_TAB));
+        // Arrows still change the row found; Esc goes back.
+        m.key(KeyCode::Escape, true, false, &mut ctx);
+        assert_eq!(m.tab, 3);
+        typ(&mut m, &mut ctx, "vsyn");
+        assert!(items(SEARCH_TAB).contains(&Item::VSync));
+        m.key(KeyCode::Escape, true, false, &mut ctx);
+        typ(&mut m, &mut ctx, "subtitels");
+        assert!(items(SEARCH_TAB).contains(&Item::GameSubtitles), "typo");
+        m.key(KeyCode::Escape, true, false, &mut ctx);
+        typ(&mut m, &mut ctx, "zzqx");
+        assert!(items(SEARCH_TAB).is_empty());
+        let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!("sor-settings-search-{}", std::process::id())));
+    }
+
+    #[test]
     fn groups_keep_every_row() {
         for tab in 0..TABS.len() {
             let raw = base_items(tab);
@@ -5059,13 +5346,20 @@ mod tests {
             (0, None, Item::GameFx(0), "display-game-fx", Model::None, 0),
             (CHEATS_TAB, None, Item::CheatRow(crate::cheats::Id::DemiGod), "cheats", Model::None, 0),
             (ADVANCED_TAB, None, Item::FastDecompress, "advanced", Model::None, 0),
+            (SEARCH_TAB, None, Item::Shadows, "search", Model::None, 0),
             (CHEATS_TAB, None, Item::CheatRow(crate::cheats::Id::Speed), "cheats-fun", Model::None, 0),
         ] {
             po.model = model;
             c.set_character(ch);
             crate::game_options::test_known();
             let mut ctx = Ctx { display: &mut d, controls: &mut c, pad: &mut po, device };
-            m.set_tab(tab);
+            if tab == SEARCH_TAB {
+                m.search = "shadow".into();
+                m.searching = true;
+                m.run_search(&ctx);
+            } else {
+                m.set_tab(tab);
+            }
             m.sel = items(tab).iter().position(|&i| i == want).unwrap();
             m.keep_visible();
             m.mouse = None;
