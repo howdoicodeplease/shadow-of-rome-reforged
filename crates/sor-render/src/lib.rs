@@ -1426,6 +1426,28 @@ impl Renderer {
         }
     }
 
+    /// Frees frame and depth buffers (and their UI layers) not drawn to or
+    /// read for `SOR_TARGET_IDLE_FRAMES` renderer frames (600, about 10 s;
+    /// 0 = keep them, the old way). Switching settings (Remake quality,
+    /// Graphics style) left the buffers of the other way cached for good:
+    /// the settings test came back to defaults at 13.5 GB against 5-7 GB
+    /// at the start (and every kept buffer is copied aside per replay).
+    fn drop_idle_targets(&mut self) {
+        static IDLE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let idle = *IDLE.get_or_init(|| std::env::var("SOR_TARGET_IDLE_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(600));
+        let frame = self.frame;
+        if idle == 0 || frame % 60 != 0 {
+            return;
+        }
+        let old: Vec<u32> = self.targets.iter().filter(|(k, t)| **k < pc_frame::PC_KEY && t.last_used + idle <= frame).map(|(k, _)| *k).collect();
+        for k in old {
+            self.ui.layers.remove(&k);
+            self.targets.remove(&k);
+            self.churn[0] += 1;
+        }
+        self.depths.retain(|k, d| *k == pc_frame::PC_ZKEY || d.last_used + idle > frame);
+    }
+
     /// Frees frame and depth buffers not used in the last two frames, oldest
     /// first, until `extra` more bytes fit in the video memory budget.
     fn make_room(&mut self, extra: u64, keep_target: Option<u32>, keep_depth: Option<u32>) {
@@ -2136,6 +2158,7 @@ impl Renderer {
         // Drop textures unused for a while, and one-shot uploads (memory
         // writes into frame buffers) now that their draws are submitted.
         let frame = self.frame;
+        self.drop_idle_targets();
         self.textures
             .retain(|_, t| !t.one_shot && frame.saturating_sub(t.last_used) < 120);
         // And keep decoded textures within a budget (oldest out first).
@@ -3873,6 +3896,16 @@ impl Renderer {
         };
         // Most recently drawn last.
         let t = ring.remove(at);
+        // Spare textures past two go: a burst of held pictures (settings
+        // changes, a stall) grew the ring to 8 and it stayed (4K: 2 GB).
+        let mut spare = 0;
+        ring.retain(|r| {
+            if !r.is_unique() {
+                return true;
+            }
+            spare += 1;
+            spare <= 2
+        });
         ring.push(t.clone());
         t
     }

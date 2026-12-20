@@ -127,6 +127,13 @@ struct Shared {
     pending: Mutex<Pending>,
     inflight: Mutex<VecDeque<InFlight>>,
     maps: Mutex<Vec<(u64, MapCallback)>>,
+    /// Images and views whose last owner let go (`bury`): freed with the
+    /// second submission after that, not at once. Raw-handle users (native
+    /// passes, upscalers, ray tracing) record them into command buffers
+    /// sor-gpu cannot see; destroying them at once was
+    /// VUID-vkDestroyImage-image-01000 (settings changes in the settings
+    /// test). `SOR_GPU_BURY=0`: destroy at once (old).
+    grave: Mutex<[Vec<Keep>; 2]>,
     features: Features,
     limits: Limits,
     info: AdapterInfo,
@@ -145,6 +152,14 @@ impl Shared {
         let cb = p.cb.unwrap();
         let rec = vkg::Rec { ctx: &self.ctx, cb };
         f(&rec, &mut p.keep)
+    }
+
+    /// Keeps `k` alive until the second submission after now is done.
+    fn bury(&self, k: Keep) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *ON.get_or_init(|| std::env::var("SOR_GPU_BURY").as_deref() != Ok("0")) {
+            self.grave.lock().unwrap_or_else(|e| e.into_inner())[1].push(k);
+        }
     }
 
     /// Frees what finished; fires buffer-map callbacks that are due.
@@ -174,6 +189,13 @@ impl Shared {
         // the screen).
         let mut p = self.pending.lock().unwrap();
         let (pending_cb, mut keep, waits) = (p.cb.take(), std::mem::take(&mut p.keep), std::mem::take(&mut p.waits));
+        // Buried two submissions ago: freed once this one is done.
+        {
+            let mut g = self.grave.lock().unwrap_or_else(|e| e.into_inner());
+            let newer = std::mem::take(&mut g[1]);
+            keep.append(&mut g[0]);
+            g[0] = newer;
+        }
         let mut cbs = Vec::with_capacity(user.len() + 1);
         let mut signals = signals.to_vec();
         if let Some(cb) = pending_cb {
@@ -338,6 +360,7 @@ pub fn from_context(ctx: Arc<rhi_vk::Context>) -> Result<(Device, Queue), Error>
         pending: Mutex::new(Pending { cb: None, keep: Vec::new(), waits: Vec::new() }),
         inflight: Mutex::new(VecDeque::new()),
         maps: Mutex::new(Vec::new()),
+        grave: Mutex::new([Vec::new(), Vec::new()]),
         features,
         limits,
         info,
@@ -1118,10 +1141,10 @@ impl Texture {
         let imp = match &t.imp {
             TexImp::Vk { shared, .. } => {
                 let aspect = aspect_vk(format, desc.aspect);
-                ViewImp::Vk(must(
+                ViewImp::Vk(Some(must(
                     vkg::View::new(&shared.ctx, t.raw(), vk_format(format), aspect, desc.base_mip_level, mips, desc.base_array_layer, layers),
                     "create view",
-                ))
+                )))
             }
             #[cfg(windows)]
             TexImp::Dx { tex, shared } => ViewImp::Dx(dxb::create_view(shared, tex, format, desc, mips, layers)),
@@ -1234,7 +1257,8 @@ pub struct TextureViewDescriptor<'a> {
 }
 
 enum ViewImp {
-    Vk(vkg::View),
+    /// None only while dropping (buried).
+    Vk(Option<vkg::View>),
     #[cfg(windows)]
     Dx(rhi_dx12::gpu::View),
 }
@@ -1244,6 +1268,26 @@ struct ViewInner {
     texture: Texture,
     format: TextureFormat,
     extent: vk::Extent2D,
+}
+
+impl Drop for ViewInner {
+    fn drop(&mut self) {
+        if let (ViewImp::Vk(v), TexImp::Vk { shared, .. }) = (&mut self.imp, &self.texture.inner.imp) {
+            if let Some(v) = v.take() {
+                shared.bury(Arc::new(v));
+            }
+        }
+    }
+}
+
+impl Drop for TextureInner {
+    fn drop(&mut self) {
+        if let TexImp::Vk { image, shared, .. } = &mut self.imp {
+            if let Some(i) = image.take() {
+                shared.bury(Arc::new(i));
+            }
+        }
+    }
 }
 
 /// A view of a texture.
@@ -1265,7 +1309,7 @@ impl TextureView {
     /// The Vulkan image view (null on Direct3D 12).
     pub fn raw_vk(&self) -> vk::ImageView {
         match &self.inner.imp {
-            ViewImp::Vk(v) => v.raw,
+            ViewImp::Vk(v) => v.as_ref().map_or(vk::ImageView::null(), |v| v.raw),
             #[cfg(windows)]
             ViewImp::Dx(_) => vk::ImageView::null(),
         }
