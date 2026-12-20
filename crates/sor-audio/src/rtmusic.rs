@@ -309,10 +309,19 @@ pub fn read_descs(ram: &mut dyn GuestMem) -> Vec<(usize, Desc)> {
 }
 
 static DESCS: Mutex<Vec<(usize, Desc)>> = Mutex::new(Vec::new());
+static MUSIC: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// True when IOP stream `idx` plays a looping music track (the game's
+/// title, briefing and area music use stream 5, not only stream 0): it
+/// follows the Music volume, not Voice.
+pub fn is_music(idx: usize) -> bool {
+    MUSIC.load(Ordering::Relaxed) & (1 << (idx % STREAMS)) != 0
+}
 
 /// The sim's view of the game's music streams for the next mix (set from
 /// EE memory before each VBlank; the IOP side cannot read EE memory).
 pub fn set_descs(d: Vec<(usize, Desc)>) {
+    MUSIC.store(d.iter().fold(0u32, |m, &(i, _)| m | 1 << i), Ordering::Relaxed);
     if let Ok(mut g) = DESCS.lock() {
         *g = d;
     }
@@ -446,7 +455,7 @@ pub fn sync(
         t.game_pos = d.pos;
         let (_, paused, vol) = iop(idx);
         t.paused = paused;
-        let bus = if idx == 0 { mix::Bus::Music } else { mix::Bus::Voice };
+        let bus = if idx == 0 || is_music(idx) { mix::Bus::Music } else { mix::Bus::Voice };
         t.target = (vol >> 8) as f32 / 65536.0 * master as f32 / 0x3fff as f32 * mix::gain(bus);
         CLAIMED[idx].store(true, Ordering::Relaxed);
         // Sectors to have ready: from the play position on.

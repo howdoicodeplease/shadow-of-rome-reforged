@@ -308,6 +308,10 @@ fn main() {
         _ if play.is_some() => Box::new(sor_install::ExtractedDisc::open(play.as_deref().unwrap()).unwrap_or_else(|e| die(&e))),
         _ => die("give --iso GAME.iso"),
     };
+    // SOR_MUSIC_VOLUME=0..1: the player's Music volume (headless checks).
+    if let Some(v) = std::env::var("SOR_MUSIC_VOLUME").ok().and_then(|v| v.parse::<f32>().ok()) {
+        sor_audio::mix::set_gain(sor_audio::mix::Bus::Music, v);
+    }
     // SOR_RTMUSIC_INLINE=1: the real-time music player reads its own copy
     // of the disc and plays into the tick's sound (headless check).
     if std::env::var_os("SOR_RTMUSIC_INLINE").is_some() {

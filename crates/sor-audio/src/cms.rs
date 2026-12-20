@@ -438,11 +438,14 @@ impl Cms {
                     // still consumed (the game sees no change) but left
                     // out of this mix.
                     let v = if crate::rtmusic::claimed(idx) { 0 } else { s.vol >> 8 };
+                    // Looping music tracks follow the Music volume, on
+                    // whichever stream the game plays them.
+                    let is_music = crate::rtmusic::is_music(idx);
                     for (k, d) in buf.iter_mut().enumerate().take(count) {
                         let x = i32::from(i16::from_le_bytes([tmp[2 * k], tmp[2 * k + 1]]));
                         // (x * v) / 65536, rounding toward zero as the module does.
                         let y = (x * v) / 65536;
-                        if idx == 0 {
+                        if idx == 0 || is_music {
                             music[k] += y;
                         } else {
                             other[k] += y;
