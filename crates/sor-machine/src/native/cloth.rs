@@ -42,6 +42,9 @@ use crate::mem::{Ram, RAM_SIZE};
 /// Simulated meshes' keys: an address no guest data has.
 const CLOTH_ADDR: u32 = 0xc10f_0000;
 const CLOTH_GEN: u32 = 0xc10f_c10f;
+/// Cloth mesh keys per cloth mesh, used in turn (one per frame): more
+/// than the frames the renderer can hold before drawing one (16).
+const KEY_RING: u64 = 20;
 
 static MODE: AtomicU32 = AtomicU32::new(u32::MAX);
 
@@ -299,7 +302,7 @@ pub struct ClothPass {
     profiles: HashMap<u64, Option<Arc<Profile>>>,
     set: ClothSet,
     /// Each simulated part's own mesh key.
-    keys: HashMap<(u32, u32, u32), MeshKey>,
+    keys: HashMap<(u32, u32, u32, u32), MeshKey>,
     next_key: u32,
     /// World up, voted by every character's hips.
     up: [f32; 3],
@@ -506,7 +509,12 @@ impl ClothPass {
                     }
                     at += m.vertices.len();
                     let next = &mut self.next_key;
-                    let ck = *self.keys.entry((inst, orig.addr, orig.generation)).or_insert_with(|| {
+                    // A key per frame in a ring: the renderer takes a frame's
+                    // meshes when it arrives, frames ahead of drawing it, and
+                    // a mesh replaced under a key an older frame still draws
+                    // pulled the cloth off the body (stretched ribbons).
+                    let slot = (self.frame % KEY_RING) as u32;
+                    let ck = *self.keys.entry((inst, orig.addr, orig.generation, slot)).or_insert_with(|| {
                         *next += 1;
                         MeshKey { addr: CLOTH_ADDR | (*next & 0xffff), generation: CLOTH_GEN ^ (*next >> 16) }
                     });

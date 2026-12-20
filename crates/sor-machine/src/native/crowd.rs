@@ -179,6 +179,10 @@ pub struct CrowdPass {
     next_card: u32,
     /// Card meshes sent since the last resend.
     card_sent: HashSet<MeshKey>,
+    /// Every card's world base once seen: the arena centre is their
+    /// middle (from the cards drawn this frame alone it moved with the
+    /// camera, and the people turned and slid with it).
+    bases: HashMap<(MeshKey, u32), [f32; 3]>,
     /// Keys of card meshes no longer drawn, with the frame they were let
     /// go: reused only after `KEY_REST` frames.
     free_keys: VecDeque<(MeshKey, u64)>,
@@ -234,6 +238,7 @@ impl Default for CrowdPass {
             card_meshes: HashMap::new(),
             next_card: 0,
             card_sent: HashSet::new(),
+            bases: HashMap::new(),
             free_keys: VecDeque::new(),
             crowd_tex: HashSet::new(),
         }
@@ -393,6 +398,7 @@ impl CrowdPass {
             self.cards.retain(|(k, _), _| live.contains(k));
             self.flats.retain(|k, _| live.contains(k));
             self.groups.retain(|(k, _), _| live.contains(k));
+            self.bases.retain(|(k, _), _| live.contains(k));
             let free = &mut self.free_keys;
             self.card_meshes.retain(|(k, _), cm| {
                 let keep = live.contains(k);
@@ -524,9 +530,12 @@ impl CrowdPass {
             }
         }
 
-        // Arena centre: the middle of all the cards.
-        let n = seen.len() as f32;
-        let centre = seen.iter().fold([0.0f32; 3], |a, s| [a[0] + s.base[0] / n, a[1] + s.base[1] / n, a[2] + s.base[2] / n]);
+        // Arena centre: the middle of all the cards seen so far.
+        for s in &seen {
+            self.bases.insert((s.mesh, s.first), s.base);
+        }
+        let n = self.bases.len() as f32;
+        let centre = self.bases.values().fold([0.0f32; 3], |a, b| [a[0] + b[0] / n, a[1] + b[1] / n, a[2] + b[2] / n]);
         // Look direction: towards the clip w axis (row 3 of Wc).
         let fwd = {
             let w = [rd.camera.wc[0][3], rd.camera.wc[1][3], rd.camera.wc[2][3]];
@@ -639,8 +648,6 @@ impl CrowdPass {
         // Near cards: any full-detail person; far ones: the low-detail
         // versions of the townsfolk (the game's own LOD models).
         let full: Vec<usize> = (0..ready.people.len()).filter(|&i| !ready.people[i].0.low).collect();
-        let far: Vec<usize> = (0..ready.people.len()).filter_map(|i| ready.people[i].0.lod).collect();
-        let far = if far.is_empty() { full.clone() } else { far };
         let robes: Vec<usize> = full.iter().copied().filter(|&i| ready.people[i].0.lod.is_none()).collect();
         // Who could be on screen (a wide margin: the camera turns).
         let in_view = |s: &Seen| {
@@ -665,10 +672,11 @@ impl CrowdPass {
             for j in 0..count {
                 let seed = cr::hash(card_seed ^ (j as u32).wrapping_mul(0x85eb_ca6b));
                 // The same person near or far (no swap of clothes when a
-                // card changes rank), robes far as townsfolk.
+                // card changes rank as the camera moves): the robes have
+                // no low-detail version and stay as they are.
                 // A fifth in the togas and robes (the well-off).
                 let hi = if !robes.is_empty() && cr::unit(seed ^ 9) < 0.2 { robes[seed as usize % robes.len()] } else { full[seed as usize % full.len()] };
-                let pick = if near { hi } else { ready.people[hi].0.lod.unwrap_or(far[seed as usize % far.len()]) };
+                let pick = if near { hi } else { ready.people[hi].0.lod.unwrap_or(hi) };
                 let p = &ready.people[pick].0;
                 let along = -0.5 * s.width + (j as f32 + 0.5 + (cr::unit(seed ^ 1) - 0.5) * 0.4) * s.width / count as f32;
                 // Two rows, as the picture has: every other person a step

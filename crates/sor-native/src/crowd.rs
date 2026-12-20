@@ -370,7 +370,8 @@ fn runs(mesh: &StageMesh, group: usize) -> Vec<(u32, u32)> {
 
 /// The cards of `mesh`'s group `group`: quads (four vertices at an even
 /// offset in a strip; neighbouring cards often share a strip) whose UVs
-/// cover the whole texture.
+/// cover the texture's whole height. Many are cut: a piece of the
+/// picture's width (the stands' ends, between pillars); they count too.
 pub fn cards(mesh: &StageMesh, group: usize) -> Vec<Card> {
     let vs = &mesh.vertices;
     let mut out = Vec::new();
@@ -386,12 +387,17 @@ pub fn cards(mesh: &StageMesh, group: usize) -> Vec<Card> {
     out
 }
 
+/// The narrowest piece of a card picture taken for a card (1/4096 of its
+/// width): the game's pieces seen are 690 and up.
+const MIN_PIECE: u16 = 480;
+
 fn card_at(vs: &[crate::items::StageVertex], s: u32) -> Option<Card> {
     let q: Vec<_> = (s..s + 4).map(|k| vs[k as usize]).collect();
     let (u0, u1) = q.iter().fold((u16::MAX, 0u16), |(a, b), v| (a.min(v.uv[0]), b.max(v.uv[0])));
     let (v0, v1) = q.iter().fold((u16::MAX, 0u16), |(a, b), v| (a.min(v.uv[1]), b.max(v.uv[1])));
-    // Whole texture: 0..1 in 1/4096 (a little slack for half texels).
-    if u1 - u0 < 3900 || v1 - v0 < 3900 {
+    // Whole height: 0..1 in 1/4096 (a little slack for half texels);
+    // any piece of the width from about an eighth.
+    if u1 - u0 < MIN_PIECE || v1 - v0 < 3900 {
         return None;
     }
     // Bottom: the two vertices with the larger V (the picture's feet).
@@ -401,7 +407,7 @@ fn card_at(vs: &[crate::items::StageVertex], s: u32) -> Option<Card> {
     let (t0, t1) = (q[idx[2]].pos, q[idx[3]].pos);
     let d = [b1[0] - b0[0], b1[1] - b0[1], b1[2] - b0[2]];
     let width = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-    if width <= 0.0 || q[idx[0]].uv[0].abs_diff(q[idx[1]].uv[0]) < 3900 {
+    if width <= 0.0 || q[idx[0]].uv[0].abs_diff(q[idx[1]].uv[0]) < MIN_PIECE {
         return None;
     }
     let base = [(b0[0] + b1[0]) * 0.5, (b0[1] + b1[1]) * 0.5, (b0[2] + b1[2]) * 0.5];
