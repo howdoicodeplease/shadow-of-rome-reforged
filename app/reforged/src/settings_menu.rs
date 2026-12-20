@@ -241,6 +241,8 @@ enum Item {
     ShadowOverlap,
     /// Upscaled texture set (`Display::textures`).
     Textures,
+    /// Texture edge repair (`Display::texture_edges`).
+    TextureEdges,
     /// Physical sky (`Display::sky`).
     Sky,
     /// Blood pools kept on the ground (`Display::blood_pools`).
@@ -466,7 +468,7 @@ fn group_of(tab: usize, item: Item) -> Option<&'static str> {
             ToneMapping | AutoExposure | Hdr | HdrBrightness => "Light and colour",
             Fog | Sky | VolumetricLight | CloudShadows => "Atmosphere",
             MotionBlur3d | LensGlare | Chromatic | Vignette => "Camera",
-            Textures | DrawDistance | Shadows | ShadowOverlap | BloodPools | Footprints | Dust | WetSurfaces | Foliage => "World",
+            Textures | TextureEdges | DrawDistance | Shadows | ShadowOverlap | BloodPools | Footprints | Dust | WetSurfaces | Foliage => "World",
             FxPreset | Effect(_) | Strength(_) => "Effects",
             GameFx(_) => "Game effects",
             _ => return None,
@@ -826,6 +828,7 @@ fn gfx_preset_sets(item: Item) -> bool {
             | Chromatic
             | Vignette
             | Textures
+            | TextureEdges
             | DrawDistance
             | Shadows
             | ShadowOverlap
@@ -862,6 +865,7 @@ fn base_items(tab: usize) -> Vec<Item> {
             // Upscaled texture set, first in World (its own line, so other rows' edits merge).
             if let Some(i) = v.iter().position(|x| matches!(x, DrawDistance)) {
                 v.insert(i, Textures);
+                v.insert(i + 1, TextureEdges);
             }
             // Graphics preset: its own section before ray tracing.
             if let Some(i) = v.iter().position(|x| matches!(x, Header("Ray tracing"))) {
@@ -1825,6 +1829,10 @@ impl SettingsMenu {
             }
             Item::Textures => {
                 d.textures = cycle(d.textures.min(2) as usize, sor_mod::texpack::SET_NAMES.len()) as u8;
+                d.apply_world();
+            }
+            Item::TextureEdges => {
+                d.texture_edges = !d.texture_edges;
                 d.apply_world();
             }
             Item::Shadows => {
@@ -3791,6 +3799,7 @@ fn save(item: Item, ctx: &mut Ctx) {
         | Item::Shadows
         | Item::ShadowOverlap
         | Item::Textures
+        | Item::TextureEdges
         | Item::Sky
         | Item::BloodPools
         | Item::Language
@@ -3925,6 +3934,7 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::Shadows => "Shadows".into(),
         Item::ShadowOverlap => "Shadow overlap".into(),
         Item::Textures => "Textures".into(),
+        Item::TextureEdges => "Texture edges".into(),
         Item::Sky => "Sky".into(),
         Item::BloodPools => "Blood on the ground".into(),
         Item::AudioDevice => "Output device".into(),
@@ -4188,6 +4198,7 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         Item::Shadows => ["Original", "Sharp", "Detailed"][d.shadows.min(2) as usize].into(),
         Item::ShadowOverlap => if d.shadow_merge { "Merge" } else { "Original" }.into(),
         Item::Textures => ["Original", "Enhanced", "Remastered"][d.textures.min(2) as usize].into(),
+        Item::TextureEdges => if d.texture_edges { "Smooth" } else { "Original" }.into(),
         Item::Sky => ["Original", "Physical", "Blend"][d.sky.min(2) as usize].into(),
         Item::InvertY => on_off(c.invert_y),
         Item::LockMode => if c.lockon_toggle { "Toggle" } else { "Hold" }.into(),
@@ -4347,6 +4358,7 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::DrawDistance => "Keeps characters and objects in full detail further away, and draws models and level parts that the game would drop in the distance. 2x doubles every distance. Only the picture changes: the game, its AI and saves run exactly as before. Original uses the PS2's distances; the Original effects preset sets it back.".into(),
         Item::Sky => "Physical redraws the sky as real air would light it: blue overhead, pale at the horizon, warm near a low sun, with a sun disk and slowly drifting clouds. Blend keeps the game's painted clouds over the new sky. Both are matched to each stage's own sky brightness, so dusk and night stay dark. Original is the game's sky; the Original effects preset sets it back. Needs the Vulkan or Direct3D 12 renderer.".into(),
         Item::Textures => "Remastered draws every texture 4x sharper, upscaled on your PC by a model trained on game textures (Enhance.bat, option 3). Enhanced is the first upscale (Real-ESRGAN). Textures the chosen set lacks fall back to the next one. Original is the game's own; the Original effects preset sets it back.".into(),
+        Item::TextureEdges => "Smooth hides the seams where textures meet: material shading no longer lights a thin ridge along every texture's edge, and Enhanced/Remastered textures blend their outermost texels back to the game's own colour so neighbouring textures line up again. Only a texture's border changes. Colours switch at once; material shading and ray tracing pick it up the next time the game starts. Original uses the texture packs exactly as they are; the Original effects preset sets it back.".into(),
         Item::ShadowOverlap => "Merge stops a character's shadow from darkening ground that is already in a building's shade, so shadows don't double up. Original darkens it twice, as the PS2 did. Native renderer only; the Original effects preset sets it back.".into(),
         Item::Shadows => "Sharp draws character shadows with clean edges at your screen resolution instead of the blurry PS2 edge. Detailed also casts them from the full character models instead of the simple shadow shapes. Native renderer only; Original is the game's look, and the Original effects preset sets it back.".into(),
         Item::Foliage => "Trees, bushes and vines sway in a gusting breeze, and grass tufts grow out of the grass patches on the ground and sway with it. Only the picture changes: the game plays exactly as before. Native renderer only. Off draws the plants exactly as the game does; the Original effects preset turns it off.".into(),

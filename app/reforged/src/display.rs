@@ -507,6 +507,11 @@ pub struct Display {
     /// (mods/enhanced-textures), 2 remastered (mods/remastered-textures;
     /// textures it lacks fall back to enhanced). `sor_mod::texpack::COLOUR_SET`.
     pub textures: u8,
+    /// Texture edge repair (`texture_edges = smooth|original`): pack
+    /// material maps lose the ridge along their borders and upscaled
+    /// colours meet their neighbours like the game's own
+    /// (`sor_mod::texpack::EDGE_FIX`, `sor_mod::edges`).
+    pub texture_edges: bool,
     /// Physical sky (`sky`): 0 off (the game's), 1 physical with clouds,
     /// 2 physical keeping the game's clouds (`sor_render::SKY_MODES`).
     pub sky: u8,
@@ -879,6 +884,7 @@ impl Display {
             crowd_rt: sor_native::rt::game::CROWD_RT_OFF,
 
             textures: 2,
+            texture_edges: true,
 
             sky: 0,
             blood_pools: 256,
@@ -1014,6 +1020,11 @@ impl Display {
                 "textures" => match sor_mod::texpack::SET_NAMES.iter().position(|&n| n.eq_ignore_ascii_case(v.trim())) {
                     Some(i) => self.textures = i as u8,
                     None => eprintln!("display.ini: textures {v} is not one of {:?}", sor_mod::texpack::SET_NAMES),
+                },
+                "texture_edges" => match v.trim().to_ascii_lowercase().as_str() {
+                    "smooth" | "on" | "true" => self.texture_edges = true,
+                    "original" | "off" | "false" => self.texture_edges = false,
+                    _ => eprintln!("display.ini: texture_edges {v} is not smooth or original"),
                 },
                 "shadows" => match SHADOW_LEVELS.iter().position(|&n| n.eq_ignore_ascii_case(v.trim())) {
                     Some(i) => self.shadows = i as u8,
@@ -1412,6 +1423,7 @@ impl Display {
             self.shadows = 0;
             self.shadow_merge = false;
             self.textures = 0;
+            self.texture_edges = false;
             self.sky = 0;
             self.materials = false;
             self.hd_models = false;
@@ -1680,6 +1692,9 @@ impl Display {
              # textures: original (the game's own), enhanced (mods\\enhanced-textures) or remastered\n\
              # (mods\\remastered-textures from Enhance.bat; missing ones fall back to enhanced)\n\
              textures = {}\n\
+             # texture_edges: smooth (no lit ridge along the edges of texture packs' material\n\
+             # maps; upscaled textures meet their neighbours like the game's own) or original\n\
+             texture_edges = {}\n\
              # sky (Vulkan or DX12): off (the game's), physical (sun, scattering and moving clouds)\n\
              # or blend (physical sky keeping the game's painted clouds)\n\
              sky = {}\n\
@@ -1827,6 +1842,7 @@ impl Display {
             CROWD_RT_NAMES[self.crowd_rt.min(2) as usize],
             self.blood_pools,
             sor_mod::texpack::SET_NAMES[self.textures.min(2) as usize],
+            if self.texture_edges { "smooth" } else { "original" },
             sor_render::SKY_MODES[self.sky.min(2) as usize],
             if self.materials { "on" } else { "off" },
             if self.hd_models { "on" } else { "off" },
@@ -2067,8 +2083,20 @@ ambient_occlusion = ray-traced
         let mut o = e;
         o.parse("sky = blend\n");
         assert_eq!(o.sky, 2);
+        assert!(o.texture_edges, "edges repaired by default");
+        o.parse("texture_edges = original\n");
+        assert!(!o.texture_edges);
+        o.parse("texture_edges = smooth\n");
+        std::fs::create_dir_all(&dir).unwrap();
+        o.save();
+        assert!(Display::load(&dir).texture_edges);
+        o.parse("texture_edges = original\n");
+        o.save();
+        assert!(!Display::load(&dir).texture_edges);
+        let _ = std::fs::remove_dir_all(&dir);
+        o.texture_edges = true;
         o.apply_preset(FxPreset::Original);
-        assert_eq!((o.textures, o.sky), (0, 0));
+        assert_eq!((o.textures, o.sky, o.texture_edges), (0, 0, false));
     }
 
     #[test]
@@ -2225,6 +2253,7 @@ ambient_occlusion = ray-traced
             crowd_rt: sor_native::rt::game::CROWD_RT_FULL,
 
             textures: 2,
+            texture_edges: true,
 
             sky: 0,
             blood_pools: 256,
@@ -2351,6 +2380,7 @@ impl Display {
         sor_native::rt::game::dynlights::set_fire_brightness(self.lamp_bright.clamp(25, 200) as f32 / 100.0);
         sor_native::rt::game::dynlights::set_dyn_shadows_full(self.dyn_shadows_full);
         sor_mod::texpack::COLOUR_SET.store(self.textures.min(2), Relaxed);
+        sor_mod::texpack::EDGE_FIX.store(self.texture_edges, Relaxed);
         sor_mod::texpack::LOOKS.store(self.looks(), Relaxed);
     }
 

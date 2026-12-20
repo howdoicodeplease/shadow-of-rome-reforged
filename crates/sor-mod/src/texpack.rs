@@ -42,6 +42,16 @@ pub fn set_of_mod(id: &str) -> Option<u8> {
     }
 }
 
+/// Texture edge repair (F1 > Display > World > "Texture edges",
+/// display.ini `texture_edges`): true = pack material maps get no ridge
+/// along their borders and upscaled colours meet their neighbours like the
+/// game's own ([`crate::edges`]); false = the pack files as they are.
+pub static EDGE_FIX: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Cache-id salt of a colour replacement with its edges repaired, so
+/// switching [`EDGE_FIX`] never draws a stale GPU copy.
+const EDGE_SALT: u64 = 0x6564_6765_5f66_6978;
+
 /// Character looks turned on now (bits): a look mod's textures and
 /// detailed meshes are drawn only while its bit is set (F1 > Display).
 pub static LOOKS: AtomicU32 = AtomicU32::new(0);
@@ -63,21 +73,29 @@ struct Plan {
     id: u64,
     colour: Option<(PathBuf, usize)>,
     extra: Option<Vec<PathBuf>>,
-    /// For maps only: the game's own colour.
+    /// For maps only, or an upscaled set's colour with [`EDGE_FIX`]: the
+    /// game's own colour.
     game: (u32, u32, Vec<u32>),
+    /// [`EDGE_FIX`] when planned.
+    edges: bool,
 }
 
 impl Plan {
     fn run(&self, parallel: bool) -> Option<Arc<Replacement>> {
         match &self.colour {
             Some((path, set)) => match load_files(Some(path), self.extra.as_ref(), parallel) {
-                (Some(Ok((w, h, texels))), maps) if w > 0 && h > 0 => Some(Arc::new(Replacement {
-                    id: self.id ^ if *set == 3 { LOOK_SALT } else { SET_SALT[*set] },
-                    width: w,
-                    height: h,
-                    texels,
-                    maps,
-                })),
+                (Some(Ok((w, h, mut texels))), mut maps) if w > 0 && h > 0 => {
+                    let mut id = self.id ^ if *set == 3 { LOOK_SALT } else { SET_SALT[*set] };
+                    if self.edges {
+                        crate::edges::fix_maps(&mut maps);
+                        if matches!(*set, 1 | 2) && self.game.0 > 0 {
+                            let (ow, oh, ref orig) = self.game;
+                            crate::edges::anchor_colour_edges(&mut texels, w as usize, h as usize, orig, ow as usize, oh as usize);
+                        }
+                        id ^= EDGE_SALT;
+                    }
+                    Some(Arc::new(Replacement { id, width: w, height: h, texels, maps }))
+                }
                 (Some(Err(e)), _) => {
                     eprintln!("mods: texture {}: {e}", path.display());
                     None
@@ -88,7 +106,10 @@ impl Plan {
             // id as the original (same texels), so renderers share its GPU
             // copy and draw it exactly as before; only the maps are new.
             None => {
-                let (_, maps) = load_files(None, self.extra.as_ref(), parallel);
+                let (_, mut maps) = load_files(None, self.extra.as_ref(), parallel);
+                if self.edges {
+                    crate::edges::fix_maps(&mut maps);
+                }
                 (!maps.is_empty()).then(|| {
                     Arc::new(Replacement { id: self.id, width: self.game.0, height: self.game.1, texels: self.game.2.clone(), maps })
                 })
@@ -373,6 +394,8 @@ pub struct TexturePacks {
     look_meshes: HashMap<u64, Vec<(PathBuf, u32)>>,
     /// [`LOOKS`] when `loaded` was filled.
     looks_now: u32,
+    /// [`EDGE_FIX`] when `loaded` was filled.
+    edges_now: bool,
     /// Background reading ([`BACKGROUND`]), started on first use.
     loader: Option<Loader>,
     /// Tests: background or not regardless of [`BACKGROUND`].
@@ -436,6 +459,7 @@ impl TexturePacks {
             look_colours: HashMap::new(),
             look_meshes: HashMap::new(),
             looks_now: LOOKS.load(Relaxed),
+            edges_now: EDGE_FIX.load(Relaxed),
             loader: None,
             force_background: None,
         }
@@ -671,9 +695,11 @@ impl TexturePacks {
     fn sync_choice(&mut self) {
         let set = COLOUR_SET.load(Relaxed);
         let looks = LOOKS.load(Relaxed);
-        if set != self.set_now || looks != self.looks_now {
+        let edges = EDGE_FIX.load(Relaxed);
+        if set != self.set_now || looks != self.looks_now || edges != self.edges_now {
             self.set_now = set;
             self.looks_now = looks;
+            self.edges_now = edges;
             self.loaded.clear();
             if let Some(l) = self.loader.as_mut() {
                 // Files still being read are for the old choice.
@@ -694,8 +720,10 @@ impl TexturePacks {
         if colour.is_none() && extra.is_none() {
             return None;
         }
-        let game = if colour.is_none() { (t.width, t.height, t.texels.clone()) } else { (0, 0, Vec::new()) };
-        Some(Plan { id: t.id, colour, extra, game })
+        let edges = self.edges_now;
+        let upscaled = colour.as_ref().is_some_and(|(_, set)| matches!(set, 1 | 2));
+        let game = if colour.is_none() || (edges && upscaled) { (t.width, t.height, t.texels.clone()) } else { (0, 0, Vec::new()) };
+        Some(Plan { id: t.id, colour, extra, game, edges })
     }
 
     /// Background mode: has `t`'s files read on the loader threads.

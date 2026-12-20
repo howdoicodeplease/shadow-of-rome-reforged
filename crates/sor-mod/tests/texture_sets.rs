@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering::Relaxed;
 
 use sor_gs::regs::Tex0;
 use sor_gs::tex::Texture;
-use sor_mod::texpack::{encode_png, COLOUR_SET, SET_ENHANCED, SET_ORIGINAL, SET_REMASTERED};
+use sor_mod::texpack::{encode_png, COLOUR_SET, EDGE_FIX, SET_ENHANCED, SET_ORIGINAL, SET_REMASTERED};
 use sor_mod::Mods;
 
 fn make_mod(root: &std::path::Path, id: &str) -> std::path::PathBuf {
@@ -59,6 +59,7 @@ fn sets_and_maps_only_packs() {
         x.map(|x| (x.width, x.texels[0] & 0xff, x.maps.len(), x.id))
     };
 
+    EDGE_FIX.store(false, Relaxed);
     COLOUR_SET.store(SET_REMASTERED, Relaxed);
     let a = colour(&mut r, 0xa).unwrap();
     // Remastered colour, and all 7 maps (pbr-materials' win over the set's normal).
@@ -77,5 +78,17 @@ fn sets_and_maps_only_packs() {
     assert_eq!((a0.0, a0.1, a0.2, a0.3), (1, 0x56, 7, 0xa));
     assert_eq!(colour(&mut r, 0xc).unwrap().1, 9);
     COLOUR_SET.store(SET_REMASTERED, Relaxed);
+
+    // Edge repair on: the upscale's border takes the game's colour (a 2x
+    // of a 1x texture is all border), with a GPU cache id of its own;
+    // another mod's colour is left as it is.
+    EDGE_FIX.store(true, Relaxed);
+    let e = colour(&mut r, 0xa).unwrap();
+    assert_eq!((e.0, e.1, e.2), (2, 0x56, 7));
+    assert_ne!(e.3, a.3, "repaired edges have their own GPU cache id");
+    assert_eq!(colour(&mut r, 0xc).unwrap().1, 9);
+    EDGE_FIX.store(false, Relaxed);
+    assert_eq!(colour(&mut r, 0xa).unwrap(), a, "switching back gives the pack's own again");
+    EDGE_FIX.store(true, Relaxed);
     let _ = std::fs::remove_dir_all(&root);
 }

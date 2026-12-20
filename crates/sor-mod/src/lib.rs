@@ -26,6 +26,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod edges;
 pub mod ini;
 pub mod manifest;
 pub mod script;
