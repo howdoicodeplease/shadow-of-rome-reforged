@@ -504,6 +504,9 @@ pub fn make_plan(dir: &Path, o: &PlanOpts) -> Plan {
         start_of.insert(r.key.clone(), start);
     }
     let _ = st.apply(&rows, &defaults, &[Act::Defaults]);
+    // Rows with one value (read-only, or set by the running game) are
+    // never put back: what they show is not ours.
+    plan.defaults.retain(|(k, _)| all_vals.get(k).is_some_and(|v| v.len() > 1));
     if has("rows") {
         for r in rows.iter().filter(|r| wanted(r)) {
             let def = defaults.iter().find(|d| d.0 == r.key).map(|d| d.1.clone()).unwrap_or_default();
