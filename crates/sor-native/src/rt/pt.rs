@@ -314,6 +314,26 @@ const FLAG_SHARC: u32 = 8;
 const FLAG_BLUE: u32 = 16;
 const FLAG_SPEC_REUSE: u32 = 32;
 const FLAG_GI_VIS_EACH: u32 = 64;
+const FLAG_GI_HALF: u32 = 128;
+
+/// F1 > Display > "Bounce light rays" (path tracing): Half per frame (on)
+/// traces new bounce rays for alternate pixels each frame, the rest keep
+/// their temporally reused sample. `SOR_PT_GI_HALF=0|1` overrides.
+static GI_HALF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn set_gi_half(on: bool) {
+    GI_HALF.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn gi_half_on() -> bool {
+    static ENV: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    ENV.get_or_init(|| match std::env::var("SOR_PT_GI_HALF").as_deref() {
+        Ok("0") | Ok("off") => Some(false),
+        Ok("1") | Ok("on") => Some(true),
+        _ => None,
+    })
+    .unwrap_or_else(|| GI_HALF.load(std::sync::atomic::Ordering::Relaxed))
+}
 
 /// SOR_PT_GI_VIS=each: old GI spatial reuse with one shadow ray per
 /// neighbour (default: one ray for the chosen sample only).
@@ -770,7 +790,7 @@ impl PtView {
         gpu.write_buffer(self.frame_buf, 0, bytemuck::bytes_of(&frame));
         let mut flags = 0;
         let sharc = s.sharc && sharc_on();
-        for (on, bit) in [(s.restir, FLAG_RESTIR), (s.multi_bounce, FLAG_FEEDBACK), (s.denoise, FLAG_DENOISE), (sharc, FLAG_SHARC), (s.blue_noise && blue_noise_on(), FLAG_BLUE), (s.restir && s.spec_reuse && spec_reuse_on(), FLAG_SPEC_REUSE), (gi_vis_each(), FLAG_GI_VIS_EACH)] {
+        for (on, bit) in [(s.restir, FLAG_RESTIR), (s.multi_bounce, FLAG_FEEDBACK), (s.denoise, FLAG_DENOISE), (sharc, FLAG_SHARC), (s.blue_noise && blue_noise_on(), FLAG_BLUE), (s.restir && s.spec_reuse && spec_reuse_on(), FLAG_SPEC_REUSE), (gi_vis_each(), FLAG_GI_VIS_EACH), (s.restir && gi_half_on(), FLAG_GI_HALF)] {
             if on {
                 flags |= bit;
             }

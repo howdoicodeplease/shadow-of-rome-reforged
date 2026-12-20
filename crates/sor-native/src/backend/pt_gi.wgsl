@@ -98,20 +98,10 @@ fn gi_initial(@builtin(global_invocation_id) id: vec3<u32>) {
     let origin = s.pos + s.n * ray_bias(s.pos);
 
     var r = gi_empty();
-    let paths = max(pt.counts2.x, 1u);
-    for (var k = 0u; k < paths; k += 1u) {
-        let dir = rt_cosine_dir(s.n, pt_blue2());
-        let c = dot(s.n, dir);
-        if c <= 1e-4 {
-            r.m += 1.0;
-            continue;
-        }
-        let path = pt_trace_path(origin, dir);
-        let t = rt_luma(path.lo) * c;
-        // Source pdf cos / pi.
-        gi_add(&r, path.pos, path.n, path.lo, t * PBR_PI / c, 1.0, t);
-    }
-
+    // Last frame's reservoir first (the merge order does not matter): with
+    // PT_GI_HALF the pixels of one checkerboard colour per frame keep it
+    // and trace nothing new, unless it was lost (disocclusion, new pixel).
+    var reused = false;
     if pt_flag(PT_RESTIR) && pt.counts2.w == 0u {
         let mv = textureLoad(g_motion, p, 0).xy;
         let pp = vec2<i32>(floor(pt_prev_pixel(p, mv)));
@@ -125,11 +115,26 @@ fn gi_initial(@builtin(global_invocation_id) id: vec3<u32>) {
                     let m = min(qb.w, pt.reuse.y);
                     let t = gi_target(s.pos, s.n, qa.xyz, qb.rgb);
                     gi_add(&r, qa.xyz, qc.xyz, qb.rgb, t * qa.w * m, m, t);
+                    reused = true;
                 } else if qb.w > 0.0 {
                     r.m += min(qb.w, pt.reuse.y);
                 }
             }
         }
+    }
+    let skip = reused && pt_flag(PT_GI_HALF) && ((u32(p.x + p.y) + pt.counts2.z) & 1u) == 1u;
+    let paths = select(max(pt.counts2.x, 1u), 0u, skip);
+    for (var k = 0u; k < paths; k += 1u) {
+        let dir = rt_cosine_dir(s.n, pt_blue2());
+        let c = dot(s.n, dir);
+        if c <= 1e-4 {
+            r.m += 1.0;
+            continue;
+        }
+        let path = pt_trace_path(origin, dir);
+        let t = rt_luma(path.lo) * c;
+        // Source pdf cos / pi.
+        gi_add(&r, path.pos, path.n, path.lo, t * PBR_PI / c, 1.0, t);
     }
     textureStore(out_a, p, vec4<f32>(r.pos, gi_weight(r)));
     textureStore(out_b, p, vec4<f32>(r.lo, r.m));

@@ -426,6 +426,10 @@ pub struct Display {
     /// Path tracing: glossy reflections reuse last frame's paths
     /// (`reflection_reuse = on|off`; `sor_native::rt::pt::set_spec_reuse`).
     pub reflection_reuse: bool,
+    /// Path tracing: new bounce rays for half the pixels per frame, the
+    /// other half keep last frame's reused sample (`bounce_rays =
+    /// half|every`; `sor_native::rt::pt::set_gi_half`). Speed.
+    pub bounce_half: bool,
     /// Path tracing skin subsurface scattering: 0 off, 1 on, 2 strong
     /// (`skin_scattering = off|on|strong`; `sor_native::rt::pt::set_skin_sss`).
     pub skin_sss: u8,
@@ -877,6 +881,7 @@ impl Display {
             blue_noise: true,
             opacity_micromaps: true,
             reflection_reuse: true,
+            bounce_half: true,
             skin_sss: 1,
             anti_aliasing: sor_render::AntiAliasing::Off,
             frame_gen: sor_framegen::Mode::Off,
@@ -1370,6 +1375,11 @@ impl Display {
                     "off" | "no" | "false" | "0" => self.reflection_reuse = false,
                     v => eprintln!("display.ini: reflection_reuse {v} is not on or off"),
                 },
+                "bounce_rays" => match v.trim().to_ascii_lowercase().as_str() {
+                    "half" => self.bounce_half = true,
+                    "every" | "all" => self.bounce_half = false,
+                    v => eprintln!("display.ini: bounce_rays {v} is not half or every"),
+                },
                 "skin_scattering" => match v.trim().to_ascii_lowercase().as_str() {
                     "off" | "0" => self.skin_sss = 0,
                     "on" | "1" => self.skin_sss = 1,
@@ -1674,6 +1684,8 @@ impl Display {
              opacity_micromaps = {}\n\
              # path tracing: glossy reflections reuse last frame's paths (ReSTIR, steadier): on or off\n\
              reflection_reuse = {}\n\
+             # path tracing: new bounce rays per frame for half the pixels (the rest reuse last frame's, faster) or every pixel: half or every\n\
+             bounce_rays = {}\n\
              # path tracing: light scatters under skin (needs a material pack's skin maps): off, on or strong\n\
              skin_scattering = {}\n\
              # dynamic lights (with ray tracing on): fires, torches and the moon cast soft traced\n\
@@ -1893,6 +1905,7 @@ impl Display {
             if self.blue_noise { "on" } else { "off" },
             if self.opacity_micromaps { "on" } else { "off" },
             if self.reflection_reuse { "on" } else { "off" },
+            if self.bounce_half { "half" } else { "every" },
             ["off", "on", "strong"][self.skin_sss.min(2) as usize],
             sor_render::DYN_LIGHTS[self.dyn_lights.min(2) as usize],
             if self.fire_flicker { "on" } else { "off" },
@@ -2346,6 +2359,7 @@ ambient_occlusion = ray-traced
             blue_noise: true,
             opacity_micromaps: true,
             reflection_reuse: true,
+            bounce_half: true,
             skin_sss: 1,
             anti_aliasing: sor_render::AntiAliasing::Off,
             frame_gen: sor_framegen::Mode::Off,
@@ -2511,6 +2525,7 @@ impl Display {
         sor_native::rt::pt::set_blue_noise(self.blue_noise);
         sor_native::rt::omm::set_opacity_micromaps(self.opacity_micromaps);
         sor_native::rt::pt::set_spec_reuse(self.reflection_reuse);
+        sor_native::rt::pt::set_gi_half(self.bounce_half);
         sor_native::rt::pt::set_skin_sss(self.skin_sss);
         sor_native::rt::game::dynlights::set_fire_area(self.fire_area);
         sor_native::rt::game::dynlights::set_fire_brightness(self.lamp_bright.clamp(25, 200) as f32 / 100.0);
