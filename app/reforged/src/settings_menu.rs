@@ -838,7 +838,6 @@ const SETUP_ROWS: &[(Item, [Option<&str>; 5])] = {
         (Item::Reverb, all("PS2", "Modern")),
         (Item::MusicTiming, all("Game frames", "Real time")),
         (Item::KeepSpeed, all("Off", "On")),
-        (Item::StableLighting, all("Off", "On")),
         (Item::DynShadows, [N, N, Some("Fast"), Some("Fast"), Some("Full")]),
         (Item::OpacityMicromaps, [N, N, Some("On"), Some("On"), Some("On")]),
         (Item::RadianceCache, [N, N, N, N, Some("On")]),
@@ -1112,12 +1111,10 @@ fn base_items(tab: usize) -> Vec<Item> {
                 v.insert(i + 1, FireEmbers);
                 v.insert(i + 1, FireFlicker);
             }
-            // Stable lighting, after Fire embers (own lines).
+            // Stable lighting has no row: the level is always lit by the
+            // game's world lights (user, Dec 20: no settings nobody would
+            // turn on). Lamp and fire brightness, after Fire embers.
             if let Some(i) = v.iter().position(|x| matches!(x, FireEmbers)) {
-                v.insert(i + 1, StableLighting);
-            }
-            // Lamp and fire brightness, after Stable lighting (own lines).
-            if let Some(i) = v.iter().position(|x| matches!(x, StableLighting)) {
                 v.insert(i + 1, LampBrightness);
             }
             // Cloth physics, before Persistent bodies (own lines, so other

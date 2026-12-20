@@ -1344,7 +1344,8 @@ impl Display {
                 },
                 "stable_lighting" => match v.trim().to_ascii_lowercase().as_str() {
                     "on" => self.stable_lighting = true,
-                    "off" => self.stable_lighting = false,
+                    // Always on now (no F1 row): an old "off" is ignored.
+                    "off" => self.stable_lighting = true,
                     v => eprintln!("display.ini: unknown stable_lighting {v}"),
                 },
                 "fire_embers" => match v.trim().to_ascii_lowercase().as_str() {
@@ -1535,10 +1536,6 @@ impl Display {
         if p == FxPreset::Original {
             self.fire_flicker = false;
             self.fire_embers = false;
-        }
-        // Stable lighting (its own lines, so other rows' edits merge).
-        if p == FxPreset::Original {
-            self.stable_lighting = false;
         }
         // Detailed crowd (its own lines, so other rows' edits merge).
         if p == FxPreset::Original {
