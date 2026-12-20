@@ -506,6 +506,9 @@ impl Renderer {
         #[cfg(windows)]
         if let RtBe::Dx(gpu) = &mut host.gpu {
             let Some(res) = out.raw_dx12() else { return false };
+            // Used by raw resource (the tracer's own descriptors): kept
+            // alive until the commands finish, as on Vulkan.
+            enc.keep_alive(out.keep_alive());
             let rt = &mut host.rt;
             let fence = gpu.fence().clone();
             let mut value = None;
@@ -644,6 +647,11 @@ impl Renderer {
             // Reconstruction as on Vulkan (SOR_RR_DX12=0: the path
             // tracer's own denoiser).
             let (Some(cres), Some(zres)) = (t.tex.raw_dx12(), d._tex.raw_dx12()) else { return };
+            // Used by raw resource: alive until the commands finish, even if
+            // the renderer replaces the targets later in the frame.
+            for k in [t.tex.keep_alive(), d._tex.keep_alive()] {
+                enc.keep_alive(k);
+            }
             let want_rr = want_rr && std::env::var("SOR_RR_DX12").map_or(true, |v| v != "0");
             let (rt, pt) = (&mut host.rt, &mut host.pt);
             let fence = gpu.fence().clone();

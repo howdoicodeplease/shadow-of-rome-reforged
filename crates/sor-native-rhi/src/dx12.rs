@@ -377,6 +377,21 @@ impl Dx12Native {
     }
 
     fn retire(&mut self, m: Mesh) {
+        // Uploads into these buffers not recorded yet are moot (uploads go
+        // to the GPU at the next encode, before the draws that would read
+        // them): recorded later, they could copy into a buffer the slot
+        // has already freed (as on Vulkan, vk-lifetimes-v5).
+        let gone: Vec<&ID3D12Resource> = [Some(&m.verts.raw), Some(&m.tris.raw), m.tris_cont.as_ref().map(|t| &t.0.raw)].into_iter().flatten().collect();
+        let mut i = 0;
+        while i < self.uploads.len() {
+            if matches!(&self.uploads[i], Upload::Buffer { dst, .. } if gone.contains(&dst)) {
+                if let Upload::Buffer { src, .. } = self.uploads.remove(i) {
+                    self.slots[self.cur].garbage.buffers.push(src);
+                }
+            } else {
+                i += 1;
+            }
+        }
         let g = &mut self.slots[self.cur].garbage;
         g.buffers.push(m.verts);
         g.buffers.push(m.tris);
@@ -778,6 +793,11 @@ impl Dx12Native {
         // rest of the frame (as Vulkan's `VkNative::encode`): no submit
         // here, so the GPU is not left waiting while this is recorded.
         let mut enc = self._device.create_command_encoder(&Default::default());
+        // The targets are used by raw resource: alive until the commands
+        // finish (the renderer may replace them before this is submitted).
+        for t in [Some(target.color), target.depth, target.motion].into_iter().flatten() {
+            enc.keep_alive(t.keep_alive());
+        }
         enc.record_dx12(|_, cmd| match cmd.list.cast::<ID3D12GraphicsCommandList>() {
             Ok(cl) => self.record_draws(&cl, target, &draws, rtv, dsv, mrtv, color_key),
             Err(e) => eprintln!("native dx12: list: {e}"),
