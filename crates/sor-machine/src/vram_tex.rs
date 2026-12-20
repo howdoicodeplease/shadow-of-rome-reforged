@@ -13,10 +13,9 @@
 //! Read-only: it never writes guest memory, never changes an argument and
 //! never answers a call, so the game runs exactly as without it.
 //!
-//! Files the table does not read yet are skipped (and counted): palettes
-//! packed into the pixels (`Injection_clut`), whole-page transfers (OIM
-//! `Trans_flg`), mode 2 (registered without a copy). Their textures keep
-//! coming from the GS path.
+//! Files the table does not read yet are skipped (and counted): whole-page
+//! transfers (OIM `Trans_flg`) and mode 2 files registered for the first
+//! time without a copy. Their textures keep coming from the GS path.
 
 use std::sync::{Arc, Mutex};
 
@@ -201,7 +200,10 @@ fn file(g: &mut dyn Guest, p: &Pending, first: u32) -> Option<usize> {
         // Takes a file already loaded: nothing new is sent.
         return Some(0);
     }
-    if clut_pack || mode == 2 || (mode == 1 && g.read_u8(p.oim.wrapping_add(OH_TRANS_FLG)) != 0) {
+    // Packed palettes (`Injection_clut`) are copied into the picture's own
+    // pages; the palette rectangles are still the clut groups' images.
+    let _ = clut_pack;
+    if mode == 2 || (mode == 1 && g.read_u8(p.oim.wrapping_add(OH_TRANS_FLG)) != 0) {
         return None;
     }
     if !in_ram(p.oim, OIM_HEADER_SIZE) || !in_ram(first, TEX_INFO_SIZE) {
@@ -302,10 +304,26 @@ fn file(g: &mut dyn Guest, p: &Pending, first: u32) -> Option<usize> {
     let entries = read(g, &Planned { frame: p.frame, oim: p.oim, pics: plan });
     textab::update(|t| {
         for (k, e) in entries {
+            if let Some(pal) = &e.palette {
+                t.send_palette((k >> 37 & 0x3fff) as u16, send_of(pal));
+            }
             t.insert(k, e);
         }
     });
     Some(n)
+}
+
+/// The rectangle a palette (index order) was sent as: 256 colours as 16x16
+/// in the GS's CSM1 order (index bits 3 and 4 swapped), 16 as 8x2.
+fn send_of(pal: &[u32]) -> textab::PaletteSend {
+    let eight = pal.len() == 256;
+    let mut data = vec![0u32; pal.len()];
+    for (i, &c) in pal.iter().enumerate() {
+        let j = if eight { (i & 0xe7) | ((i & 0x08) << 1) | ((i & 0x10) >> 1) } else { i };
+        data[j] = c;
+    }
+    let (width, height) = if eight { (16, 16) } else { (8, 2) };
+    textab::PaletteSend { ct16: false, width, height, data: data.into() }
 }
 
 /// A texture a file holds.
@@ -340,9 +358,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The `TEX0` fields that say which pixels a key shows (TBP0, TBW, PSM,
-/// TW, TH): keys that differ only in palette share them.
-const PIXEL_KEY: u64 = 0x3fff_ffff;
+use textab::PIXEL_KEY;
 
 /// Reads a file's pictures and palettes. `alloc` sends them to the GS
 /// before it returns (`sceGsExecLoadImage` + `sceGsSyncPath`), so what RAM
@@ -378,6 +394,9 @@ fn repaint(sent: &[(u16, textab::Palette)], eight: bool, from: u32) {
     }
     let n = if eight { 256 } else { 16 };
     textab::update(|t| {
+        for (cbp, pal) in sent {
+            t.send_palette(*cbp, send_of(pal));
+        }
         let hit: Vec<(u64, Arc<Entry>)> = t
             .entries()
             .filter(|(k, e)| e.palette.as_ref().is_some_and(|p| p.len() == n) && sent.iter().any(|s| u64::from(s.0) == k >> 37 & 0x3fff))
@@ -430,6 +449,17 @@ fn effanim_load(g: &mut dyn Guest, call: &Call) {
     repaint(&[(cbp, palette(g, clut, eight))], eight, clut);
 }
 
+/// Runs `f` on guest RAM read straight from the machine. The table only
+/// reads, and its reads must not count towards the game's spin detection:
+/// a big texture file is hundreds of thousands of reads, which would end
+/// the game thread's turn early and move where its frames end.
+fn quiet<R>(cx: &mut HookCx<'_>, f: impl FnOnce(&mut dyn Guest) -> R) -> R {
+    cx.with_machine(|mut m| {
+        let r = f(&mut crate::debug::RamGuest(&mut m.ram));
+        (m, r)
+    })
+}
+
 /// Frames seen (for log lines).
 static FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -480,52 +510,60 @@ impl CallHook for VramTexHook {
     }
 
     fn before(&mut self, cx: &mut HookCx<'_>, call: &mut Call) {
+        let arg = |i: usize| call.int.get(i).copied().unwrap_or(0) as u32;
+        if call.addr == ALLOC {
+            // Always paired with `after`, even when the table is off.
+            let (vram, oim, frame, kind, alloc_type) = (arg(0), arg(1), arg(2) as u8, arg(3), arg(4));
+            let reload = textab::enabled()
+                && in_ram(vram, FRAMES * FRAME_INFO_SIZE)
+                && quiet(cx, |g| holds(g, vram, frame, kind & 0x00ff_ffff));
+            self.pending.push(Pending { vram, oim, frame, alloc_type, reload });
+            return;
+        }
         if !textab::enabled() {
             return;
         }
-        let arg = |i: usize| call.int.get(i).copied().unwrap_or(0) as u32;
         match call.addr {
-            ALLOC => {
-                let (vram, oim, frame, kind, alloc_type) = (arg(0), arg(1), arg(2) as u8, arg(3), arg(4));
-                let reload = in_ram(vram, FRAMES * FRAME_INFO_SIZE) && holds(cx.guest(), vram, frame, kind & 0x00ff_ffff);
-                self.pending.push(Pending { vram, oim, frame, alloc_type, reload });
-            }
             MAPPING_OIM_CLUT => {
                 // Palettes sent over ones the table already holds (a file
                 // registered without pictures, mode 2, can share a
                 // palette slot): textures keyed on that slot now show the
                 // new colours, as the GS would.
                 let (image, v_adrs, num, eight) = (arg(0), arg(1) as u16, arg(2), arg(3) != 0);
-                let g = cx.guest();
                 if detail() {
                     eprintln!("texture table:   palettes from {image:#x} to {v_adrs:#x} x{num} {}", if eight { 256 } else { 16 });
                 }
                 let size = if eight { 0x400 } else { 0x40 };
-                let mut sent: Vec<(u16, textab::Palette)> = Vec::new();
-                for k in 0..num.min(64) {
-                    let at = image.wrapping_add(k * size);
-                    if !in_ram(at, size) {
-                        break;
+                let sent = quiet(cx, |g| {
+                    let mut sent: Vec<(u16, textab::Palette)> = Vec::new();
+                    for k in 0..num.min(64) {
+                        let at = image.wrapping_add(k * size);
+                        if !in_ram(at, size) {
+                            break;
+                        }
+                        sent.push((clut_adr(v_adrs, k, eight), palette(g, at, eight)));
                     }
-                    sent.push((clut_adr(v_adrs, k, eight), palette(g, at, eight)));
-                }
+                    sent
+                });
                 repaint(&sent, eight, image);
             }
             EFFANIM_BLT => {
-                let g = cx.guest();
                 let (this, no) = (arg(0), arg(1));
-                let w = this.wrapping_add(no.wrapping_mul(EW_SIZE));
-                if g.read_u32(BLT_OFF) & 0x1000_0000 != 0 || !in_ram(w, EW_SIZE) || g.read_u32(w + EW_DATA) == 0 {
-                    return;
+                let sent = quiet(cx, |g| {
+                    let w = this.wrapping_add(no.wrapping_mul(EW_SIZE));
+                    if g.read_u32(BLT_OFF) & 0x1000_0000 != 0 || !in_ram(w, EW_SIZE) || g.read_u32(w + EW_DATA) == 0 {
+                        return None;
+                    }
+                    let tex = g.read_u32(w + EW_TEX).wrapping_add(g.read_u32(w + EW_TEX_NO).wrapping_mul(TEX_INFO_SIZE));
+                    let pix = g.read_u32(w + EW_PIX).wrapping_add(g.read_u32(w + EW_PIX_NO).wrapping_mul(4));
+                    if !in_ram(tex, 8) || !in_ram(pix, 4) {
+                        return None;
+                    }
+                    Some((g.read_u64(tex), g.read_u32(pix) & 0x0fff_ffff))
+                });
+                if let Some(s) = sent {
+                    lock(&ANIM).push(s);
                 }
-                let tex = g.read_u32(w + EW_TEX).wrapping_add(g.read_u32(w + EW_TEX_NO).wrapping_mul(TEX_INFO_SIZE));
-                let pix = g.read_u32(w + EW_PIX).wrapping_add(g.read_u32(w + EW_PIX_NO).wrapping_mul(4));
-                if !in_ram(tex, 8) || !in_ram(pix, 4) {
-                    return;
-                }
-                let tex0 = g.read_u64(tex);
-                let src = g.read_u32(pix) & 0x0fff_ffff;
-                lock(&ANIM).push((tex0, src));
             }
             FRAME_FREE | FRAME_INIT => {
                 let frame = arg(1) as u8;
@@ -546,7 +584,7 @@ impl CallHook for VramTexHook {
     fn after(&mut self, cx: &mut HookCx<'_>, call: &mut Call) {
         if call.addr == EFFANIM_LOAD {
             if textab::enabled() && call.ret.is_some_and(|r| r.0 as u32 != 0) {
-                effanim_load(cx.guest(), call);
+                quiet(cx, |g| effanim_load(g, call));
             }
             return;
         }
@@ -559,7 +597,7 @@ impl CallHook for VramTexHook {
             return;
         }
         let _ = p.vram;
-        match file(cx.guest(), &p, first) {
+        match quiet(cx, |g| file(g, &p, first)) {
             Some(n) => {
                 textab::count(|s| {
                     s.files += 1;
@@ -670,6 +708,10 @@ pub fn reset_to(entries: Vec<(u64, Entry)>) {
     textab::update(|t| {
         t.clear();
         for (k, e) in entries {
+            // Palette slots as the textures' palettes left them.
+            if let Some(pal) = &e.palette {
+                t.send_palette((k >> 37 & 0x3fff) as u16, send_of(pal));
+            }
             t.insert(k, e);
         }
     });

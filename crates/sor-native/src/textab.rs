@@ -218,6 +218,29 @@ pub fn decode(p: &Pixels, palette: Option<&[u32]>, texa: Texa) -> Texture {
     Texture { id, width: w, height: h, texels }
 }
 
+fn compose(px: &Arc<Pixels>, pal: Option<&[u32]>, texa: Texa) -> Arc<Texture> {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    pal.hash(&mut h);
+    if matches!(px.psm, psm::CT24 | psm::CT16 | psm::CT16S) || pal.is_some() {
+        texa.hash(&mut h);
+    }
+    let key = (Arc::as_ptr(px) as usize, h.finish());
+    let mut c = composed().lock().unwrap_or_else(|e| e.into_inner());
+    // The entry holds its pixels, so the address names them while cached.
+    if let Some((p, t)) = c.get(&key) {
+        if Arc::ptr_eq(p, px) {
+            return t.clone();
+        }
+    }
+    if c.len() > 1024 {
+        c.clear();
+    }
+    let t = Arc::new(decode(px, pal, texa));
+    c.insert(key, (px.clone(), t.clone()));
+    t
+}
+
 /// The textures the game has loaded, by the `TEX0` it draws them with.
 #[derive(Debug, Default)]
 pub struct Table {
@@ -227,6 +250,176 @@ pub struct Table {
     /// `(TEX_INFO address, clut_no)` -> key, for readers that know the
     /// game's texture records rather than a `TEX0`.
     by_info: HashMap<(u32, u32), u64>,
+    /// Pictures by the `TEX0` fields that say which pixels a draw samples
+    /// ([`PIXEL_KEY`]), the last one filed there.
+    pictures: HashMap<u64, Arc<Pixels>>,
+    /// Palette rectangles by the palette slot (`CBP`) they were sent to.
+    palettes: HashMap<u16, PaletteSend>,
+}
+
+/// `TEX0` bits that say which pixels a draw samples: TBP0, TBW, PSM, TW, TH.
+pub const PIXEL_KEY: u64 = 0x3_ffff_ffff;
+
+/// A palette rectangle the game sent to a palette slot, as sent: raw values
+/// in rectangle rows (CT32 colours, or CT16 colours in the low 16 bits).
+/// 256-colour CT32 palettes are 16x16, 16-colour ones 8x2.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaletteSend {
+    pub ct16: bool,
+    pub width: u32,
+    pub height: u32,
+    pub data: Arc<[u32]>,
+}
+
+impl PaletteSend {
+    fn at(&self, x: u32, y: u32) -> Option<u32> {
+        (x < self.width && y < self.height).then(|| self.data[(y * self.width + x) as usize])
+    }
+}
+
+/// The GS palette buffer a draw list's palette loads fill (`TEX0`/`TEX2`
+/// `CLD`, `CSM`, `CSA`, `CPSM`), built from the table's palette sends
+/// instead of GS memory. Step it with every `TEX0`/`TEX2` a list sets, in
+/// order, then ask [`Table::lookup_with`].
+#[derive(Debug, Clone)]
+pub struct Clut {
+    buf: [u16; 512],
+    /// Which 16-entry rows hold colours the table knew.
+    known: [bool; 32],
+    cbp0: u16,
+    cbp1: u16,
+}
+
+impl Default for Clut {
+    fn default() -> Clut {
+        Clut { buf: [0; 512], known: [false; 32], cbp0: 0, cbp1: 0 }
+    }
+}
+
+mod tf {
+    pub fn psm(t: u64) -> u8 {
+        (t >> 20 & 0x3f) as u8
+    }
+    pub fn cbp(t: u64) -> u16 {
+        (t >> 37 & 0x3fff) as u16
+    }
+    pub fn cpsm(t: u64) -> u8 {
+        (t >> 51 & 0xf) as u8
+    }
+    pub fn csm(t: u64) -> u8 {
+        (t >> 55 & 1) as u8
+    }
+    pub fn csa(t: u64) -> u32 {
+        (t >> 56 & 0x1f) as u32
+    }
+    pub fn cld(t: u64) -> u8 {
+        (t >> 61 & 7) as u8
+    }
+}
+
+/// CT32 or CT24 palette colours (else 16-bit).
+fn clut32(cpsm: u8) -> bool {
+    cpsm == psm::CT32 || cpsm == 1
+}
+
+impl Clut {
+    /// A `TEX0`/`TEX2` write: loads the palette buffer when `CLD` says so,
+    /// as the GS does.
+    pub fn set_tex0(&mut self, table: &Table, t: u64) {
+        let p = tf::psm(t);
+        if !psm::palettized(p) {
+            return;
+        }
+        let cbp = tf::cbp(t);
+        let load = match tf::cld(t) {
+            1 => true,
+            2 => {
+                self.cbp0 = cbp;
+                true
+            }
+            3 => {
+                self.cbp1 = cbp;
+                true
+            }
+            4 => {
+                let l = self.cbp0 != cbp;
+                self.cbp0 = cbp;
+                l
+            }
+            5 => {
+                let l = self.cbp1 != cbp;
+                self.cbp1 = cbp;
+                l
+            }
+            _ => false,
+        };
+        if !load {
+            return;
+        }
+        let eight = psm::eight(p);
+        let n = if eight { 256u32 } else { 16 };
+        let c32 = clut32(tf::cpsm(t));
+        let send = table.palettes.get(&cbp).filter(|s| s.ct16 != c32);
+        // CSM2 (a row of TEXCLUT) is not followed: those rows are unknown.
+        let csm1 = tf::csm(t) == 0;
+        for i in 0..n {
+            let (x, y) = if eight {
+                let j = (i & 0xe7) | ((i & 0x08) << 1) | ((i & 0x10) >> 1);
+                (j % 16, j / 16)
+            } else {
+                (i % 8, i / 8)
+            };
+            let v = if csm1 { send.and_then(|s| s.at(x, y)) } else { None };
+            let slot = |k: usize| k / 16;
+            if c32 {
+                let off = if eight { 0 } else { (tf::csa(t) & 15) * 16 };
+                let k = ((off + i) & 255) as usize;
+                self.buf[k] = v.unwrap_or(0) as u16;
+                self.buf[k + 256] = (v.unwrap_or(0) >> 16) as u16;
+                self.known[slot(k)] = v.is_some();
+                self.known[slot(k + 256)] = v.is_some();
+            } else {
+                let k = ((tf::csa(t) * 16 + i) & 511) as usize;
+                self.buf[k] = v.unwrap_or(0) as u16;
+                self.known[slot(k)] = v.is_some();
+            }
+        }
+    }
+
+    /// The palette (RGBA8, index order) a draw with `TEX0` `t` samples, or
+    /// `None` when part of it never came from a send the table saw.
+    pub fn palette(&self, t: u64, texa: Texa) -> Option<Vec<u32>> {
+        let eight = psm::eight(tf::psm(t));
+        let n = if eight { 256 } else { 16 };
+        let c32 = clut32(tf::cpsm(t));
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let v = if c32 {
+                let off = if eight { 0 } else { (tf::csa(t) as usize & 15) * 16 };
+                let k = (off + i) & 255;
+                if !self.known[k / 16] || !self.known[(k + 256) / 16] {
+                    return None;
+                }
+                u32::from(self.buf[k]) | u32::from(self.buf[k + 256]) << 16
+            } else {
+                let k = (tf::csa(t) as usize * 16 + i) & 511;
+                if !self.known[k / 16] {
+                    return None;
+                }
+                expand16(u32::from(self.buf[k]), texa)
+            };
+            out.push(v);
+        }
+        Some(out)
+    }
+}
+
+/// Textures decoded with a palette other than their entry's own, by
+/// (pixels, palette, `TEXA`).
+#[allow(clippy::type_complexity)]
+fn composed() -> &'static Mutex<HashMap<(usize, u64), (Arc<Pixels>, Arc<Texture>)>> {
+    static C: OnceLock<Mutex<HashMap<(usize, u64), (Arc<Pixels>, Arc<Texture>)>>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 impl PartialEq for Table {
@@ -253,6 +446,55 @@ impl Table {
         Some(self.get(tex0)?.texture(Texa(texa)))
     }
 
+    /// The texture a draw samples given the palette buffer as `clut`
+    /// holds it (2D lists that load palettes with `CLD`/`CSA`/`CT16`).
+    /// Pixels come from the entry filed under `tex0`, or else the last
+    /// picture filed with the same pixel fields.
+    pub fn lookup_with(&self, tex0: u64, texa: u64, clut: &Clut) -> Option<Arc<Texture>> {
+        let texa = Texa(texa);
+        let entry = self.get(tex0);
+        if !psm::palettized(tf::psm(tex0)) {
+            return match entry {
+                Some(e) => Some(e.texture(texa)),
+                None => {
+                    let px = self.pictures.get(&(tex0 & PIXEL_KEY))?;
+                    Some(compose(px, None, texa))
+                }
+            };
+        }
+        let pal = clut.palette(tex0, texa)?;
+        if let Some(e) = entry {
+            if e.palette.as_deref() == Some(&pal[..]) {
+                return Some(e.texture(texa));
+            }
+        }
+        let px = entry.map(|e| &e.pixels).or_else(|| self.pictures.get(&(tex0 & PIXEL_KEY)))?;
+        Some(compose(px, Some(&pal), texa))
+    }
+
+    /// The palette rectangle last sent to slot `cbp`.
+    pub fn palette_send(&self, cbp: u16) -> Option<&PaletteSend> {
+        self.palettes.get(&cbp)
+    }
+
+    /// Records a palette send (later sends to the slot replace it).
+    pub fn send_palette(&mut self, cbp: u16, send: PaletteSend) {
+        self.palettes.insert(cbp, send);
+    }
+
+    /// Replaces the pixels of every texture filed with these pixel fields
+    /// (a picture sent again over the same place), keeping their palettes.
+    pub fn replace_pixels(&mut self, pixel_key: u64, px: Arc<Pixels>) -> usize {
+        let keys: Vec<u64> = self.entries.keys().copied().filter(|k| k & PIXEL_KEY == pixel_key).collect();
+        for &k in &keys {
+            let e = &self.entries[&k];
+            let n = Entry::new(px.clone(), e.palette.clone(), e.frame, e.tex_info, e.clut_no);
+            self.entries.insert(k, Arc::new(n));
+        }
+        self.pictures.insert(pixel_key, px);
+        keys.len()
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }
@@ -269,6 +511,7 @@ impl Table {
     pub fn insert(&mut self, tex0: u64, e: Entry) {
         let key = tex0 & KEY;
         self.by_info.insert((e.tex_info, e.clut_no), key);
+        self.pictures.insert(key & PIXEL_KEY, e.pixels.clone());
         self.entries.insert(key, Arc::new(e));
     }
 
@@ -278,12 +521,15 @@ impl Table {
         self.entries.retain(|_, e| e.frame != frame);
         let entries = &self.entries;
         self.by_info.retain(|_, k| entries.contains_key(k));
+        self.pictures.retain(|pk, px| entries.iter().any(|(k, e)| k & PIXEL_KEY == *pk && Arc::ptr_eq(&e.pixels, px)));
         before - self.entries.len()
     }
 
     pub fn clear(&mut self) {
         self.entries.clear();
         self.by_info.clear();
+        self.pictures.clear();
+        self.palettes.clear();
     }
 }
 
@@ -319,6 +565,8 @@ pub fn update(f: impl FnOnce(&mut Table)) {
         version: VERSION.fetch_add(1, Relaxed) + 1,
         entries: cur.entries.clone(),
         by_info: cur.by_info.clone(),
+        pictures: cur.pictures.clone(),
+        palettes: cur.palettes.clone(),
     };
     f(&mut t);
     *cur = Arc::new(t);
@@ -370,6 +618,39 @@ pub fn logging() -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn clut_buffer_follows_cld_and_csa() {
+        // A 4-bit picture whose 2x1 pixels use indices 1 and 2.
+        let px = Arc::new(Pixels { psm: psm::T4, width: 2, height: 1, data: vec![0x21].into() });
+        let pal_a: Vec<u32> = (0..16).map(|i| 0x8000_0000 | i).collect();
+        let pal_b: Vec<u32> = (0..16).map(|i| 0x8000_0100 | i).collect();
+        let mut t = Table::default();
+        let send = |p: &Vec<u32>| PaletteSend { ct16: false, width: 8, height: 2, data: p.clone().into() };
+        t.send_palette(0x1d00, send(&pal_a));
+        t.send_palette(0x1d01, send(&pal_b));
+        // TEX0: TBP0 0x100, TBW 1, PSM T4, TW 1, TH 0, CBP, CPSM CT32, CSM1.
+        let tex0 = |cbp: u64, csa: u64, cld: u64| 0x100 | 1 << 14 | u64::from(psm::T4) << 20 | 1 << 26 | cbp << 37 | csa << 56 | cld << 61;
+        t.insert(tex0(0x1d00, 0, 0), Entry::new(px, Some(pal_a.clone().into()), 0, 0, 0));
+        let mut clut = Clut::default();
+        // Nothing loaded yet: unknown.
+        assert!(t.lookup_with(tex0(0x1d00, 0, 0), 0, &clut).is_none());
+        clut.set_tex0(&t, tex0(0x1d00, 0, 1));
+        let a = t.lookup_with(tex0(0x1d00, 0, 0), 0, &clut).expect("loaded");
+        assert_eq!(a.texels, vec![pal_a[1], pal_a[2]]);
+        // CLD 0 with another CBP keeps the loaded colours (as the GS does).
+        let kept = t.lookup_with(tex0(0x1d01, 0, 0), 0, &clut).expect("buffer kept");
+        assert_eq!(kept.texels, vec![pal_a[1], pal_a[2]]);
+        // Palette B loaded at CSA 1: a draw at CSA 1 sees it, CSA 0 still A.
+        clut.set_tex0(&t, tex0(0x1d01, 1, 1));
+        let b = t.lookup_with(tex0(0x1d01, 1, 0), 0, &clut).expect("csa 1");
+        assert_eq!(b.texels, vec![pal_b[1], pal_b[2]]);
+        let a2 = t.lookup_with(tex0(0x1d00, 0, 0), 0, &clut).expect("csa 0");
+        assert_eq!(a2.id, a.id);
+        // CLD 4 reloads only when CBP changes from CBP0.
+        clut.set_tex0(&t, tex0(0x1d01, 0, 4));
+        assert_eq!(t.lookup_with(tex0(0x1d01, 0, 0), 0, &clut).expect("b").texels, vec![pal_b[1], pal_b[2]]);
+    }
+
     use super::*;
 
     fn px(psm: u8, w: u32, h: u32, data: Vec<u8>) -> Arc<Pixels> {
