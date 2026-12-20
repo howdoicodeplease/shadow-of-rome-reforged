@@ -831,8 +831,6 @@ pub fn run(a: Args) -> Result<bool, String> {
     if !ini.exists() {
         let _ = std::fs::write(&ini, "mode = windowed\n");
     }
-    // The game's mods (texture packs, materials, wide art) as in play.
-    link_mods(&config);
     let plan = if a.resume && plan_path.exists() {
         Plan::read(&plan_path)?
     } else {
@@ -893,6 +891,9 @@ pub fn run(a: Args) -> Result<bool, String> {
         cmd.env("SOR_SETTINGS_TEST", &out)
             .env("SOR_SETTINGS_SNAP", &snapshot)
             .env("SOR_SETTINGS_FRAMES", a.frames.to_string())
+            // The game's own mods, read in place: no link to them is ever
+            // made, so nothing that removes the test's folders can reach them.
+            .env("SOR_MODS_DIR", crate::display::game_folder().join("mods"))
             .env("SOR_SETTINGS_STUCK", (a.timeout * 2 / 5).to_string())
             // A VR headset is never started by the test.
             .env("SOR_HEADLESS", "1")
@@ -992,28 +993,6 @@ fn phase_counts(plan: &Plan) -> String {
         }
     }
     c.iter().map(|(p, n)| format!("{n} {p}")).collect::<Vec<_>>().join(", ")
-}
-
-/// `config\mods` -> the game's own `mods` folder.
-fn link_mods(config: &Path) {
-    let mods = crate::display::game_folder().join("mods");
-    let link = config.join("mods");
-    if link.exists() || !mods.is_dir() {
-        return;
-    }
-    #[cfg(windows)]
-    {
-        let _ = std::process::Command::new("cmd")
-            .args(["/C", "mklink", "/J"])
-            .arg(&link)
-            .arg(&mods)
-            .stdout(std::process::Stdio::null())
-            .status();
-    }
-    #[cfg(unix)]
-    {
-        let _ = std::os::unix::fs::symlink(&mods, &link);
-    }
 }
 
 /// Lines in a run log that mean something went wrong.
