@@ -369,6 +369,8 @@ struct Game {
     /// `SOR_OPTIONS_TEST=1`: walks title > Options and checks the PC
     /// settings open in its place and the game's screen is left after.
     options_test: Option<OptionsTest>,
+    /// `SOR_SETTINGS_TEST` (see `settings_test_run`).
+    settings_test: Option<settings_test_run::Child>,
     /// A snapshot being written on a worker thread.
     snap_writing: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
     /// A short message in the corner ("Saved", "Loaded", why not).
@@ -428,6 +430,10 @@ struct Game {
 /// card save in progress) before saying why it could not: 5 s.
 const SNAP_PATIENCE: u64 = 300;
 
+/// The game side of `--settings-test` (`crate::settings_test`).
+#[path = "settings_test_run.rs"]
+mod settings_test_run;
+
 pub fn run(mut args: GameArgs) -> Result<(), String> {
     let dir = std::env::current_dir().unwrap_or_default();
     crate::bootlog::mark("game starting");
@@ -485,7 +491,10 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         save_backups: Some(args.save_backups),
         audio: Some(sound.clone()),
     };
-    let mut boot = Boot::new(disc, None, opts)?;
+    // SOR_ELF=FILE: the game program from a file (tests on a partial disc
+    // image that lacks it).
+    let elf = std::env::var_os("SOR_ELF").and_then(|p| std::fs::read(p).ok());
+    let mut boot = Boot::new(disc, elf, opts)?;
     crate::bootlog::mark("game machine booted (Boot::new)");
     // PC difficulty levels first, so mods hooking the same calls have the
     // last word.
@@ -672,6 +681,7 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         snap_pending: None,
         perf_test: PerfTest::from_env(),
         online_test: crate::online_test::OnlineTest::from_env(),
+        settings_test: settings_test_run::Child::from_env(),
         options_test: std::env::var("SOR_OPTIONS_TEST").ok().map(|_| OptionsTest { phase: 0, at: 0, buttons: 0, since: Instant::now(), saw_game: false, on_row: false, downs: 0, last: 0 }),
         snap_writing: None,
         toast: None,
@@ -4094,6 +4104,7 @@ impl ApplicationHandler for Game {
         self.perf_test_step(el);
         self.online_test_step(el);
         self.options_test_step(el);
+        self.settings_test_step(el);
         let Some(gpu) = &self.gpu else { return };
         // The frame cap: sleep (still taking input) until close to the
         // next frame's time; the pacer spins the last stretch.

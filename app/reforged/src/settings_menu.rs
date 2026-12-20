@@ -196,7 +196,7 @@ const GAME_TAB: &str = "Game Options";
 pub const PAUSE_TAB: &str = "Pause Menu";
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Item {
+pub(crate) enum Item {
     Header(&'static str),
     /// One-pick setup preset (`SETUPS`): graphics, game and extras at once.
     SetupPreset,
@@ -5064,6 +5064,156 @@ fn meander_v(c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, col: Rgba) {
         c.rect(cx + u, cy + cell - u - t, w - 3.0 * t - u, t, col);
         c.rect(cx + u, cy + u + t, t, cell - 2.0 * u - t, col);
         c.rect(cx + u, cy + u + t, 2.0 * u, t, col);
+    }
+}
+
+// ----------------------------------------------------------------------
+// The automatic settings test (`crate::settings_test`): every row a player
+// can change, stepped through the same `adjust` a key press uses, so each
+// row's own side effects and saving run as in play.
+
+/// A row the settings test walks: its key ("Tab/Label", unique), its tab
+/// and the row.
+#[derive(Debug, Clone)]
+pub(crate) struct TestRow {
+    pub key: String,
+    pub tab: usize,
+    pub item: Item,
+}
+
+/// Rows the settings test leaves alone: headers and read-only rows, rows
+/// that change the window or open a folder, picker or network session,
+/// key and button binding rows (they wait for a key), and the setup row
+/// (the test applies each setup itself).
+fn test_skips(item: Item) -> bool {
+    use Item::*;
+    matches!(
+        item,
+        Header(_)
+            | SetupPreset
+            | Mode
+            | Resolution
+            | Key(_)
+            | ResetKeys
+            | Pad(_)
+            | ResetPad
+            | OnlineHost
+            | OnlineAddress
+            | OnlineJoin
+            | OnlineName
+            | OnlinePort
+            | OnlineLeave
+            | SaveFolder
+            | Browse
+            | OpenSaves
+            | ExportAssets
+            | OpenExport
+            | StatRow(_)
+            | AudioDevice
+            | Character
+    ) || matches!(
+        item,
+        ExRow(crate::modern::Id::PhotoOpen | crate::modern::Id::OpenShots | crate::modern::Id::ChapterGo | crate::modern::Id::BenchRun | crate::modern::Id::VrRecenter)
+    )
+}
+
+/// Every row the settings test walks, tab by tab (each row once: a row
+/// shown on two tabs keeps its first).
+pub(crate) fn test_rows() -> Vec<TestRow> {
+    let mut out: Vec<TestRow> = Vec::new();
+    for tab in 0..TABS.len() {
+        for item in items(tab) {
+            if test_skips(item) || out.iter().any(|r| r.item == item) {
+                continue;
+            }
+            let base = format!("{}/{}", TABS[tab], label(item, None));
+            let mut key = base.clone();
+            let mut n = 2;
+            while out.iter().any(|r| r.key == key) {
+                key = format!("{base} #{n}");
+                n += 1;
+            }
+            out.push(TestRow { key, tab, item });
+        }
+    }
+    out
+}
+
+/// True for the game's own Options rows (read from the running game).
+pub(crate) fn test_live_only(item: Item) -> bool {
+    is_game_item(item)
+}
+
+/// The setup names, in order.
+pub(crate) fn test_setups() -> Vec<&'static str> {
+    SETUPS.iter().map(|s| s.0).collect()
+}
+
+/// What a row needs on first (None: it can be changed now).
+pub(crate) fn test_needs(item: Item, ctx: &Ctx) -> Option<&'static str> {
+    needs(item, ctx)
+}
+
+impl SettingsMenu {
+    /// The row's value as the menu shows it.
+    pub(crate) fn test_value(&self, item: Item, ctx: &Ctx) -> String {
+        let v = value(item, ctx, &self.resolutions, self.desktop);
+        if !v.is_empty() {
+            return v;
+        }
+        // Sliders show a bar, not text.
+        match slider(item, ctx.controls, ctx.display) {
+            Some(x) => format!("{x:.2}"),
+            None => v,
+        }
+    }
+
+    /// One press to the right on the row (or left with `dir` -1).
+    pub(crate) fn test_press(&mut self, item: Item, dir: i32, ctx: &mut Ctx) -> Effects {
+        self.adjust(item, dir, ctx)
+    }
+
+    /// Steps the row until it shows `want`: right first, then left (for
+    /// sliders that stop at their ends). False when it never does.
+    pub(crate) fn test_set(&mut self, item: Item, want: &str, ctx: &mut Ctx) -> (bool, Effects) {
+        // "Auto (Off)" and "Auto (Ray-traced)" are the same choice: the
+        // part in brackets says what other rows make of it.
+        let choice = |v: &str| v.split(" (").next().unwrap_or(v).to_string();
+        let same = |v: &str| v == want || choice(v) == choice(want);
+        let mut fx = Effects::default();
+        if same(&self.test_value(item, ctx)) {
+            return (true, fx);
+        }
+        if needs(item, ctx).is_some() {
+            return (false, fx);
+        }
+        for dir in [1, -1] {
+            let start = self.test_value(item, ctx);
+            let mut last = start.clone();
+            for _ in 0..400 {
+                fx.merge(self.adjust(item, dir, ctx));
+                let now = self.test_value(item, ctx);
+                if same(&now) {
+                    return (true, fx);
+                }
+                // Stopped at an end, or all the way round.
+                if now == last || now == start {
+                    break;
+                }
+                last = now;
+            }
+        }
+        (false, fx)
+    }
+
+    /// Applies setup `i` as picking it on the Setup row does.
+    pub(crate) fn test_setup(&mut self, i: usize, ctx: &mut Ctx) -> Effects {
+        self.apply_setup(i, ctx)
+    }
+
+    /// The setup the settings match (None: Custom).
+    pub(crate) fn test_current_setup(&self, ctx: &Ctx) -> Option<usize> {
+        current_setup(ctx, self.desktop)
     }
 }
 

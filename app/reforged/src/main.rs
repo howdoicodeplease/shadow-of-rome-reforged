@@ -69,6 +69,7 @@ mod prompts;
 mod save_browser;
 mod saves;
 mod settings_menu;
+mod settings_test;
 mod snapshots;
 mod starting;
 mod startup;
@@ -243,6 +244,26 @@ fn parse_args() -> Args {
 }
 
 fn main() {
+    // `--settings-test SNAPSHOT ...`: the automatic settings test (it runs
+    // this exe again as the game, see `settings_test`).
+    {
+        let mut it = std::env::args().skip(1);
+        if it.next().as_deref() == Some("--settings-test") {
+            let Some(snap) = it.next() else {
+                eprintln!("reforged --settings-test SNAPSHOT [--out DIR] [--game DIR|ISO] [--api vulkan|dx12] [--validation] [--phases rows,setups,pairs,random] [--only TEXT,..] [--frames N] [--quick] [--resume] [--plan-only]");
+                std::process::exit(2);
+            };
+            let a = settings_test::parse(&mut it, snap);
+            match settings_test::run(a) {
+                Ok(true) => std::process::exit(0),
+                Ok(false) => std::process::exit(1),
+                Err(e) => {
+                    eprintln!("settings test: {e}");
+                    std::process::exit(2);
+                }
+            }
+        }
+    }
     bootlog::start();
     win_sched::init();
     let mut args = parse_args();
