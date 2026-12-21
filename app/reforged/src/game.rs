@@ -4567,6 +4567,12 @@ struct PerfTest {
     shot_n: u32,
     shot_last: u64,
     shot_src: &'static str,
+    /// `SOR_PERF_SHOT_FRAME=N`: one bug report (screenshot) N game frames
+    /// after the snapshot loads, so runs with different settings can be
+    /// compared at the same game frame (the sim runs the same with no input).
+    shot_frame: Option<u64>,
+    /// Game frame counter when the snapshot loaded.
+    start_frame: u64,
 }
 
 impl PerfTest {
@@ -4574,7 +4580,7 @@ impl PerfTest {
         let v = std::env::var("SOR_PERF_TEST").ok()?;
         let (path, secs) = v.rsplit_once(',').unwrap_or((&v, "30"));
         let shots = std::env::var("SOR_PERF_SHOTS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
-        Some(PerfTest { snapshot: path.into(), seconds: secs.trim().parse().unwrap_or(30.0), phase: 0, since: std::time::Instant::now(), shots, shot_n: 0, shot_last: 0, shot_src: "" })
+        Some(PerfTest { snapshot: path.into(), seconds: secs.trim().parse().unwrap_or(30.0), phase: 0, since: std::time::Instant::now(), shots, shot_n: 0, shot_last: 0, shot_src: "", shot_frame: std::env::var("SOR_PERF_SHOT_FRAME").ok().and_then(|v| v.trim().parse().ok()), start_frame: 0 })
     }
 }
 
@@ -4620,9 +4626,16 @@ impl Game {
                         el.exit();
                     }
                 }
+                let start = self.boot.frames as u64;
                 let t = self.perf_test.as_mut().expect("checked");
                 t.phase = 1;
                 t.since = std::time::Instant::now();
+                t.start_frame = start;
+            }
+            1 if t.shot_frame.is_some_and(|n| self.boot.frames as u64 >= t.start_frame + n) => {
+                println!("perf test: shot at game frame {} ({} after the load)", self.boot.frames, self.boot.frames as u64 - t.start_frame);
+                self.bug_report();
+                self.perf_test.as_mut().expect("checked").shot_frame = None;
             }
             1 if waited >= 3.0 && t.shot_n < t.shots && waited < t.seconds => {
                 let Some(tex) = self.picture.clone() else { return };
