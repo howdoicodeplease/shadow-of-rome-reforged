@@ -26,7 +26,8 @@ struct U {
     colour: vec4<f32>,
     misc: vec4<f32>,
     // Scaled copy: texel = floor(a + p * b) per axis at GS pixel p (xy = a,
-    // zw = b); stretch.x < -1e8 = 1:1 copy.
+    // zw = b); stretch.x < -1e8 = 1:1 copy. misc.z = 1: read it smoothly at
+    // the source's resolution (upscaled pictures).
     stretch: vec4<f32>,
     // Target pixels per GS pixel: destination xy, source zw.
     scale: vec4<f32>,
@@ -63,12 +64,25 @@ fn fs_clear_colour() -> @location(0) vec4<f32> {
 fn fs_copy(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     var p = vec2<i32>(floor(pos.xy)) + vec2<i32>(u.misc.xy);
     if (u.stretch.x > -1e8) {
-        // The GS pixel this target pixel lies in, the texel the GS takes
-        // for it, and the same place inside that texel at source scale.
         let q = pos.xy / u.scale.xy;
-        let g = floor(q);
-        let t = floor(u.stretch.xy + g * u.stretch.zw);
-        p = vec2<i32>(floor((t + (q - g)) * u.scale.zw));
+        if (u.misc.z > 0.5) {
+            // An upscaled picture: the same mapping, continuous, read at
+            // the source's resolution (as the GS path reads a scaled copy
+            // of an upscaled buffer). Pixel centre p + 0.5 takes texel
+            // a + p b, so a rendered pixel at GS position q takes
+            // a + (q - 0.5) b. Snapping to GS pixels first repeated a
+            // whole GS line (8+ rendered rows at 4K) every 8 lines of the
+            // cell's 224-onto-256 copy: horizontal streaks.
+            let t = u.stretch.xy + (q - 0.5) * u.stretch.zw;
+            p = clamp(vec2<i32>(floor(t * u.scale.zw)), vec2<i32>(0), vec2<i32>(textureDimensions(src)) - 1);
+        } else {
+            // The GS pixel this target pixel lies in, the texel the GS
+            // takes for it, and the same place inside that texel at source
+            // scale.
+            let g = floor(q);
+            let t = floor(u.stretch.xy + g * u.stretch.zw);
+            p = vec2<i32>(floor((t + (q - g)) * u.scale.zw));
+        }
     }
     let c = textureLoad(src, p, 0);
     // A texture read gives 8-bit values (as the GS path's texel fetch:
@@ -268,15 +282,23 @@ impl Renderer {
                 // HUD/menu layer over 1:1, so menus differ from Original
                 // there. SOR_FRAME_STRETCH=0: 1:1 like the GS path's layer.
                 let hw = std::env::var("SOR_FRAME_STRETCH").map_or(true, |v| v != "0");
+                let mut smooth = 0.0f32;
                 if let (Some(st), Some(k), true) = (st, src_key, hw) {
                     let [[ax, bx], [ay, by]] = st.affine();
                     stretch = [ax as f32, ay as f32, bx as f32, by as f32];
                     let s = &self.targets[&k];
                     scale[2] = s.tex.width() as f32 / s.width as f32;
                     scale[3] = s.tex.height() as f32 / s.height as f32;
+                    // At the PS2's own size the GS's point sampling is kept
+                    // exactly; upscaled, it is read smoothly (see fs_copy).
+                    // SOR_FRAME_STRETCH_GS=1: snap to GS pixels as before.
+                    let upscaled = scale.iter().any(|&k| k > 1.001);
+                    if upscaled && std::env::var("SOR_FRAME_STRETCH_GS").map_or(true, |v| v != "1") {
+                        smooth = 1.0;
+                    }
                 }
                 let (dx, dy) = (px(src[0], sx) as f32 - x0 as f32, px(src[1], sy) as f32 - y0 as f32);
-                (1u8, [0.0; 4], [dx, dy, 0.0, 0.0])
+                (1u8, [0.0; 4], [dx, dy, smooth, 0.0])
             }
         };
         let mut bytes = Vec::with_capacity(64);
