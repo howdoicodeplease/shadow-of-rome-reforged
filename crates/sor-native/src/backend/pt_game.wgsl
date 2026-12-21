@@ -166,6 +166,10 @@ struct PtComp {
     // Depth match tolerance: relative, absolute; exposure; view (0 the
     // tonemapped colour, 1 raw [0, 1], 2 normals, 3 motion, 4 match mask).
     misc: vec4<f32>,
+    // xy: where this pixel's colour is in `hdr`, relative to the pixel
+    // (texels; minus the jitter for Ray Reconstruction's unjittered
+    // picture, read bilinearly), else 0.
+    shift: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> pc: PtComp;
@@ -207,7 +211,33 @@ fn fs_pt_comp(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     if !matched {
         discard;
     }
-    let c = textureLoad(hdr, p, 0);
+    var c = textureLoad(hdr, p, 0);
+    if any(pc.shift.xy != vec2<f32>(0.0)) {
+        // Bilinear at the shifted spot, clamped to the picture, from taps
+        // on the same surface only (prepass depth close to this pixel's):
+        // a tap across an edge (another surface, or nothing traced, which
+        // is black) left dark or light outlines.
+        let hi = vec2<i32>(textureDimensions(hdr)) - vec2<i32>(1);
+        let q = vec2<f32>(p) + pc.shift.xy;
+        let q0 = floor(q);
+        let f = q - q0;
+        var acc = vec4<f32>(0.0);
+        var wsum = 0.0;
+        for (var k = 0; k < 4; k++) {
+            let o = vec2<i32>(k & 1, k >> 1);
+            let t = clamp(vec2<i32>(q0) + o, vec2<i32>(0), hi);
+            let w = select(1.0 - f.x, f.x, o.x == 1) * select(1.0 - f.y, f.y, o.y == 1);
+            let td = textureLoad(pre_depth, t, 0);
+            let same = td > 0.0 && abs(td - pdp) <= max(pc.misc.y, pdp * pc.misc.x) * 4.0;
+            if same && w > 0.0 {
+                acc += textureLoad(hdr, t, 0) * w;
+                wsum += w;
+            }
+        }
+        if wsum > 1e-4 {
+            c = acc / wsum;
+        }
+    }
     var col = vec3<f32>(0.0);
     if view == 1u {
         col = c.rgb;

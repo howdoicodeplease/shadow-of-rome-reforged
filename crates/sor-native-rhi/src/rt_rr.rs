@@ -19,7 +19,8 @@
 //! roughness in alpha, the prepass's hardware depth (larger is nearer, 0
 //! where nothing was drawn: `depth_inverted`), and motion in render pixels,
 //! current minus previous (`mv_scale` -1 makes it RR's previous minus
-//! current). The camera is not jittered yet ([0, 0]).
+//! current). The jitter is the scene's (`PtCamera::jitter`); the matrices
+//! have none.
 //!
 //! On Direct3D 12, [`PtRrDx12`] does the same through NGX's D3D12 API
 //! (`RtDx12` moves the images to the states NGX wants around it).
@@ -430,6 +431,13 @@ impl PtDenoiser {
             info.reset |= c.reset;
             info.world_to_view = c.world_to_view;
             info.view_to_clip = c.view_to_clip;
+            // The frame was traced moved by the scene's jitter; RR takes
+            // it with DLSS's sign (SOR_RR_JITTER=- flips it, =0 drops it).
+            info.jitter = match std::env::var("SOR_RR_JITTER").as_deref().map(str::trim) {
+                Ok("0") => [0.0; 2],
+                Ok("-") => [-c.jitter[0], -c.jitter[1]],
+                _ => c.jitter,
+            };
         }
         gpu.timer("pt_rr");
         let mut rr = self.rr.take().expect("made above");

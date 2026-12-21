@@ -596,7 +596,11 @@ impl Renderer {
         if let Some(l) = dyn_lights.as_mut() {
             self.with_fixtures(l);
         }
+        // The scene's sub-pixel jitter (TAA/DLSS/FSR/XeSS; texels of the
+        // frame buffers): the prepass and the path tracer follow it.
+        let jitter = if self.taa.active() { self.taa.jitter() } else { [0.0; 2] };
         let rt = self.scene.rt.as_mut().expect("enabled");
+        rt.set_jitter(jitter);
         rt.set_wetness(wet);
         rt.set_dynamic_lights(dyn_mode);
         rt.set_fire_flicker(flicker);

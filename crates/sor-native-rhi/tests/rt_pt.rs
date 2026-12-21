@@ -593,6 +593,60 @@ fn motion_vectors_follow_a_camera_pan() {
     assert_eq!(gpu.validation_errors(), 0, "Vulkan validation errors");
 }
 
+/// The scene's sub-pixel jitter (TAA/DLSS) moves the traced picture but
+/// not the motion vectors: a pan with a different jitter on each frame has
+/// the same motion as without, and Ray Reconstruction is told the jitter.
+#[test]
+fn jitter_stays_out_of_the_motion_vectors() {
+    let Some(mut gpu) = gpu() else { return };
+    let f = Frame::new(&mut gpu);
+    let key = MeshKey { addr: 0x5000_0000, generation: 1 };
+    let mesh = StageMesh { vertices: quad(-2000.0, 2000.0, -20.0, 4000.0, 0.0), groups: vec![4] };
+    let mut rt = GameRt::new(&mut gpu, Format::Rgba8Unorm);
+    let texels: Vec<u8> = (0..16).flat_map(|_| [180, 170, 150, 0x80]).collect();
+    rt.add_texture(TEX, 4, 4, &texels);
+    rt.add_stage_mesh(key, &mesh);
+    rt.set_path_tracing(true);
+    let pan = 3.0f32;
+    for (p, j) in [(0.0, [0.25, -0.125]), (pan, [-0.375, 0.3125])] {
+        let stage = StageSet { instance: 1, draws: vec![stage_draw(0, key, 1, camera(p), StageProgram::Prelit, StageLights::default(), TEX)] };
+        f.reset(&mut gpu);
+        rt.set_jitter(j);
+        rt.add_stage(&stage);
+        assert!(rt.render(&mut gpu, &f.target()));
+        gpu.flush();
+    }
+    assert_eq!(rt.pt_camera().unwrap().jitter, [-0.375, 0.3125]);
+    let o = rt.pt_outputs().unwrap();
+    let mb = gpu.read_image(o.motion).unwrap();
+    let lin = gpu.read_image(o.linear_depth).unwrap();
+    let (mut n, mut worst) = (0, 0.0f32);
+    for y in 26..44 {
+        for x in 0..W {
+            let i = (y * W + x) as usize;
+            let ld = f32::from_le_bytes([lin[i * 4], lin[i * 4 + 1], lin[i * 4 + 2], lin[i * 4 + 3]]);
+            if ld <= 0.0 {
+                continue;
+            }
+            let m = [f16_to_f32(u16::from_le_bytes([mb[i * 4], mb[i * 4 + 1]])), f16_to_f32(u16::from_le_bytes([mb[i * 4 + 2], mb[i * 4 + 3]]))];
+            // Traced at the jittered spot: the floor there is at row
+            // y + 0.5 - jy.
+            let w = 30.0 * F / (y as f32 + 0.5 - 0.3125 - 24.0);
+            assert!((ld / w - 1.0).abs() < 1e-3, "linear depth {ld} at {x},{y}, want {w} (jittered)");
+            let want = -F * pan / w;
+            worst = worst.max((m[0] - want).abs()).max(m[1].abs());
+            n += 1;
+        }
+    }
+    eprintln!("jittered motion vectors: {n} pixels, worst error {worst:.4} px");
+    assert!(n as u32 > 18 * W * 9 / 10, "{n} floor pixels");
+    assert!(worst < 0.01, "motion vectors off by {worst} px (jitter leaked in)");
+    rt.destroy(&mut gpu);
+    f.destroy(&mut gpu);
+    gpu.flush();
+    assert_eq!(gpu.validation_errors(), 0, "Vulkan validation errors");
+}
+
 /// (e, models) A skinned model that moves: the wall of the arena slides
 /// `dx` along x between frames under a still camera; its pixels (view
 /// depth 130) move F * dx / 130 pixels, the floor's not at all.

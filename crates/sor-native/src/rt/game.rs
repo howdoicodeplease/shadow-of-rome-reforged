@@ -305,6 +305,10 @@ struct PtPreFrame {
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct PtComp {
     misc: [f32; 4],
+    /// xy: where in the denoised picture this pixel's colour is, relative
+    /// to the pixel (texels): minus the jitter when the denoiser gave back
+    /// an unjittered picture (Ray Reconstruction), else 0.
+    shift: [f32; 4],
 }
 
 const PT_PRE_FRAME_SIZE: u64 = std::mem::size_of::<PtPreFrame>() as u64;
@@ -350,6 +354,10 @@ pub struct PtCamera {
     pub view_to_clip: [f32; 16],
     /// The frame dropped history (first frame, camera cut, mode change).
     pub reset: bool,
+    /// The sub-pixel jitter the frame was traced with (render pixels, +x
+    /// right, +y down; [`GameRt::set_jitter`]); the matrices above have
+    /// none.
+    pub jitter: [f32; 2],
 }
 
 /// Splits a perspective `pixel_from_world` (world to `(x w, y w, depth w,
@@ -604,7 +612,12 @@ pub struct GameRt {
     model_ibuf: Buffer,
     comp_pipeline: Pipeline,
     comp_buf: Buffer,
+    /// Last traced frame's camera, without its jitter.
     prev_pixel_from_world: Option<Mat4>,
+    /// This frame's sub-pixel jitter (target texels, +x right, +y down):
+    /// the raster scene's, which the prepass and path tracer follow so the
+    /// traced picture lines up with the jittered one ([`Self::set_jitter`]).
+    jitter: [f32; 2],
     /// Mesh generation the static scene was built for (area loads bump it).
     generation: Option<u32>,
     reset_history: bool,
@@ -678,6 +691,8 @@ struct PtState {
     /// The last [`GameRt::render_pt`] frame's camera (world to render
     /// pixel and depth) and whether it dropped history.
     pixel_from_world: Mat4,
+    /// Its jitter (texels).
+    jitter: [f32; 2],
     reset: bool,
 }
 
@@ -686,7 +701,11 @@ struct Frame {
     lap: std::time::Instant,
     t0: std::time::Instant,
     size: [u32; 2],
+    /// Pixel from world with this frame's jitter (what the prepass draws).
     pfw: Mat4,
+    /// The same without the jitter (motion history, Ray Reconstruction's
+    /// camera).
+    pfw_raw: Mat4,
     wfp: Mat4,
     eye: [f32; 3],
     lights: Vec<RtLight>,
@@ -1013,6 +1032,33 @@ fn screen_matrix(ws: &Mat4, offset: [f32; 2]) -> Mat4 {
     m
 }
 
+/// `m` (to `(x w, y w, z w, w)`) with its picture moved by `d` in x and y
+/// (its own pixel units).
+fn jitter_matrix(m: &Mat4, d: [f32; 2]) -> Mat4 {
+    let mut m = *m;
+    if d != [0.0; 2] {
+        for col in &mut m {
+            col[0] += d[0] * col[3];
+            col[1] += d[1] * col[3];
+        }
+    }
+    m
+}
+
+/// `SOR_RT_JITTER=0`: the prepass and path tracer ignore the scene's
+/// jitter (as before Dec 21 2026).
+fn rt_jitter_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("SOR_RT_JITTER").map_or(true, |v| v.trim() != "0"))
+}
+
+/// `SOR_RR_REJITTER=0`: Ray Reconstruction's picture composited as it
+/// comes (unjittered), as before Dec 21 2026.
+fn rr_rejitter() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| rt_jitter_on() && std::env::var("SOR_RR_REJITTER").map_or(true, |v| v.trim() != "0"))
+}
+
 /// The eye of a perspective screen matrix: the point it sends to x = y =
 /// w = 0. `None` for a degenerate matrix.
 pub fn eye_of(ws: &Mat4) -> Option<[f32; 3]> {
@@ -1188,6 +1234,7 @@ impl GameRt {
             comp_pipeline,
             comp_buf,
             prev_pixel_from_world: None,
+            jitter: [0.0; 2],
             generation: None,
             reset_history: true,
             settings_changed: false,
@@ -1344,6 +1391,21 @@ impl GameRt {
 
     pub fn quality(&self) -> RtQuality {
         self.quality
+    }
+
+    /// This frame's sub-pixel jitter (target texels, +x right, +y down),
+    /// the one the raster scene was drawn with; zero when nothing jitters.
+    /// The prepass draws with it (so depths match the picture's and the
+    /// composite lines up), and the path tracer hands it to Ray
+    /// Reconstruction. Motion stays jitter-free.
+    pub fn set_jitter(&mut self, jitter: [f32; 2]) {
+        self.jitter = if rt_jitter_on() && jitter.iter().all(|v| v.is_finite()) { jitter } else { [0.0; 2] };
+    }
+
+    /// Last frame's camera for the motion vectors, moved by THIS frame's
+    /// jitter: the motion `pfw - prev` then holds no jitter.
+    fn prev_jittered(&self, pfw_raw: Mat4) -> Mat4 {
+        jitter_matrix(&self.prev_pixel_from_world.unwrap_or(pfw_raw), self.jitter)
     }
 
     /// Wet ground for the prepass (the host's world effects setting): 0
@@ -1799,8 +1861,13 @@ impl GameRt {
         // composite leaves the rest alone).
         let size = if pt && target.rows > 0 { [size[0], size[1].min(target.rows)] } else { size };
         let dscale = reference::depth_scale(target.zpsm);
-        let pfw = pixel_from_world(&screen, texels, dscale);
-        let wfp = world_from_pixel(&screen, texels, dscale)?;
+        let pfw_raw = pixel_from_world(&screen, texels, dscale);
+        // The raster scene was drawn moved by the jitter (texels): the
+        // prepass follows, so depths and edges match the picture's.
+        let jit = [self.jitter[0] / texels[0].max(1e-6), self.jitter[1] / texels[1].max(1e-6)];
+        let screen_j = jitter_matrix(&screen, jit);
+        let pfw = pixel_from_world(&screen_j, texels, dscale);
+        let wfp = world_from_pixel(&screen_j, texels, dscale)?;
         let screen_inv = invert(&screen)?;
         let eye = eye_of(&screen).unwrap_or([0.0; 3]);
         // Up: a point ahead of the eye and one 100 units higher along +y;
@@ -2383,6 +2450,7 @@ impl GameRt {
             t0,
             size,
             pfw,
+            pfw_raw,
             wfp,
             eye,
             lights,
@@ -2417,7 +2485,7 @@ impl GameRt {
         if !self.enabled() || items.is_empty() {
             return false;
         }
-        let Some(Frame { mut lap, t0, size, pfw, wfp, eye, lights, ambient, draws, stage_calls, model_calls, bank_calls, model_verts, model_idx, mut st, .. }) = self.collect(gpu, target, &items, false) else {
+        let Some(Frame { mut lap, t0, size, pfw, pfw_raw, wfp, eye, lights, ambient, draws, stage_calls, model_calls, bank_calls, model_verts, model_idx, mut st, .. }) = self.collect(gpu, target, &items, false) else {
             return false;
         };
         let rays = self.uses_rays();
@@ -2527,7 +2595,7 @@ impl GameRt {
 
         // 3. Trace and denoise ("trace", "temporal", "atrous", "resolve").
         let reset = std::mem::take(&mut self.reset_history);
-        let prev = self.prev_pixel_from_world.unwrap_or(pfw);
+        let prev = self.prev_jittered(pfw_raw);
         if !rays {
             // The screen-space tracer reads the picture as drawn so far.
             gpu.copy_image(target.color, tg.color_copy);
@@ -2551,7 +2619,7 @@ impl GameRt {
         } else {
             view.render_screen(gpu, &input, &ScreenTrace { color: tg.color_copy, pixel_from_world: pfw });
         }
-        self.prev_pixel_from_world = Some(pfw);
+        self.prev_pixel_from_world = Some(pfw_raw);
 
         // 3b. Dynamic lights (fires, moon): their own shadow rays (none
         // without rays: mode 0 hands the composite nothing).
@@ -2872,6 +2940,7 @@ impl GameRt {
                     size,
                     pending: false,
                     pixel_from_world: [[0.0; 4]; 4],
+                    jitter: [0.0; 2],
                     reset: true,
                 });
             }
@@ -2894,13 +2963,13 @@ impl GameRt {
             return false;
         }
         let Some(f) = self.collect(gpu, target, &items, true) else { return false };
-        let Frame { mut lap, t0, size, pfw, wfp, eye, lights, ambient, draws, stage_calls, model_calls, bank_calls, model_idx, mut st, pt_model_verts, point_lights, .. } = f;
+        let Frame { mut lap, t0, size, pfw, pfw_raw, wfp, eye, lights, ambient, draws, stage_calls, model_calls, bank_calls, model_idx, mut st, pt_model_verts, point_lights, .. } = f;
         // Fires flicker in the path tracer too (F1 "Fire flicker").
         let mut point_lights = point_lights;
         self.pt_fire_lights(&mut point_lights);
         self.vol = VolFrame::new(wfp, eye, &lights, size);
         self.ensure_pt(gpu, size);
-        let prev = self.prev_pixel_from_world.unwrap_or(pfw);
+        let prev = self.prev_jittered(pfw_raw);
 
         // Uploads.
         let mut stage_vbufs = Vec::with_capacity(stage_calls.len());
@@ -3048,9 +3117,10 @@ impl GameRt {
             },
         );
         p.pending = true;
-        p.pixel_from_world = pfw;
+        p.pixel_from_world = pfw_raw;
+        p.jitter = self.jitter;
         p.reset = reset;
-        self.prev_pixel_from_world = Some(pfw);
+        self.prev_pixel_from_world = Some(pfw_raw);
         cpu_part(4, &mut lap);
         cpu_parts_frame();
         st.cpu_ms = t0.elapsed().as_secs_f32() * 1000.0;
@@ -3131,7 +3201,7 @@ impl GameRt {
     pub fn pt_camera(&self) -> Option<PtCamera> {
         let p = self.pt.as_ref()?;
         let (world_to_view, view_to_clip) = view_and_projection(&p.pixel_from_world, p.size)?;
-        Some(PtCamera { world_to_view, view_to_clip, reset: p.reset })
+        Some(PtCamera { world_to_view, view_to_clip, reset: p.reset, jitter: p.jitter })
     }
 
     /// The path tracer's own buffers (demodulated illumination, the final
@@ -3155,6 +3225,12 @@ impl GameRt {
         let Some(p) = self.pt.as_mut().filter(|p| p.pending) else { return false };
         let Some(tg) = self.targets.as_ref() else { return false };
         p.pending = false;
+        // Ray Reconstruction takes the jitter and gives back a picture with
+        // none, like DLSS; the frame it lands in was drawn jittered (and
+        // DLSS Super Resolution undoes that jitter after), so it is put
+        // back. Without that, the path-traced picture shook by the jitter
+        // under the upscaler: blur and a picture moving while still.
+        let shift = if denoised.is_some() && rr_rejitter() { [-p.jitter[0], -p.jitter[1], 0.0, 0.0] } else { [0.0; 4] };
         match denoised {
             Some(image) => p.view.accept_denoised(gpu, image),
             None => p.view.denoise(gpu),
@@ -3171,7 +3247,7 @@ impl GameRt {
             5 => (o.final_color, 4.0),
             _ => (o.final_color, 0.0),
         };
-        let comp = PtComp { misc: [2e-3, 4e-6, self.pt_settings.exposure, mode] };
+        let comp = PtComp { misc: [2e-3, 4e-6, self.pt_settings.exposure, mode], shift };
         gpu.write_buffer(p.comp_buf, 0, bytemuck::bytes_of(&comp));
         let t = |binding: u32, image: Image| Bind::new(0, binding, Res::Texture(image));
         let binds = [Bind::new(0, 0, uniform(p.comp_buf, PT_COMP_SIZE)), t(1, tg.game_depth), t(2, tg.depth), t(3, image)];
@@ -3513,6 +3589,24 @@ mod tests {
             }
         }
         assert!(pool.cap >= 9_600_000, "cap {}", pool.cap);
+    }
+
+    #[test]
+    fn jitter_moves_the_picture_not_the_motion() {
+        let m: Mat4 = [[320.0, 0.0, 0.0, 0.0], [0.0, -224.0, 0.0, 0.0], [2048.0, 2048.0, 1.0e6, 1.0], [10.0, 20.0, -3.0e7, 5.0]];
+        let j = [0.25, -0.375];
+        let mj = jitter_matrix(&m, j);
+        let w = [3.0, -7.0, 40.0, 1.0];
+        let (a, b) = (xform(&m, w), xform(&mj, w));
+        assert!((b[0] / b[3] - a[0] / a[3] - j[0]).abs() < 1e-3);
+        assert!((b[1] / b[3] - a[1] / a[3] - j[1]).abs() < 1e-3);
+        assert_eq!(a[2], b[2]);
+        // Same camera, two jitters: the motion (cur - prev, both moved by
+        // the current jitter) is zero.
+        let prev = jitter_matrix(&m, j);
+        let (c, p) = (xform(&mj, w), xform(&prev, w));
+        assert!((c[0] / c[3] - p[0] / p[3]).abs() < 1e-4 && (c[1] / c[3] - p[1] / p[3]).abs() < 1e-4);
+        assert_eq!(jitter_matrix(&m, [0.0; 2]), m);
     }
 
     #[test]

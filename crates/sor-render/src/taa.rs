@@ -717,6 +717,14 @@ impl Renderer {
             // Same jitter as the real frame; history is not touched.
             return first.then(|| (gs(self.taa.jitter_px), false));
         }
+        if replay && dlss_replay_same_jitter() {
+            // SOR_DLSS_REPLAY_JITTER=same: in-between frames reuse the real
+            // frame's jitter (a check).
+            if first {
+                dlss_log(|| format!("parts frame {} replay {:?} same jitter {:?}", self.frame, self.replay_alpha(), self.taa.jitter_px));
+            }
+            return first.then(|| (gs(self.taa.jitter_px), false));
+        }
         if replay {
             // DLSS keeps its own history, so every drawn frame (in-between
             // ones too) is a new sample with the next jitter.
@@ -726,6 +734,7 @@ impl Renderer {
             self.taa.index += 1;
             let j = sor_native::upscale::jitter(self.taa.index, self.taa_phases());
             self.taa.jitter_px = j;
+            dlss_log(|| format!("parts frame {} replay {:?} jitter {j:?}", self.frame, self.replay_alpha()));
             return Some((gs(j), false));
         }
         if !first {
@@ -761,6 +770,7 @@ impl Renderer {
         self.taa.index += 1;
         let j = sor_native::upscale::jitter(self.taa.index, self.taa_phases());
         self.taa.jitter_px = j;
+        dlss_log(|| format!("parts frame {} real jitter {j:?} cut {cut}", self.frame));
         Some((gs(j), cut))
     }
 
@@ -868,6 +878,7 @@ impl Renderer {
         }
         let mkey = (src, replay);
         let recent = self.taa.motion.get(&mkey).is_some_and(|m| m.size == size && m.drawn + 2 >= self.taa.ticks);
+        dlss_log(|| format!("resolve frame {frame} src {src:#x} replay {:?} drawn {} recent {recent} size {size:?}", self.replay_alpha(), self.taa.replay_drawn));
         if !recent {
             if std::env::var_os("SOR_PC_DEBUG").is_some() {
                 eprintln!("taa: frame {frame} src {src:#x} replay {replay} not recent: size {size:?} motion {:?}", self.taa.motion.get(&mkey).map(|m| (m.size, m.drawn, self.taa.ticks)));
@@ -1158,6 +1169,20 @@ impl Renderer {
     ) -> Result<gpu::TextureView, String> {
         let src = mkey.0;
         let mode = self.taa.mode;
+        // SOR_DLSS_FAKE=1 (builds without DLSS, DLAA only): DLSS's input
+        // picture is shown as it is, with the log of what DLSS would be
+        // told; for checking the inputs in the cloud.
+        if mode == AntiAliasing::Dlss && !sor_upscale::DLSS_BUILT && plan.is_none() && std::env::var_os("SOR_DLSS_FAKE").is_some() {
+            let f = match self.taa.t_dlss {
+                Some(t) if !self.taa.reset && now >= t - 1e-6 && now - t <= 3.0 => (now - t) as f32,
+                _ => 1.0,
+            };
+            self.taa.t_dlss = Some(now);
+            dlss_log(|| format!("dlss(fake) frame {} src {src:#x} replay {:?} now {now:.3} f {f:.3} jitter {:?} reset {}", self.frame, self.replay_alpha(), self.taa.jitter_px, self.taa.reset));
+            self.taa.reset = false;
+            let _ = k;
+            return Ok(self.targets[&src].tex.create_view(&Default::default()));
+        }
         if mode == AntiAliasing::Dlss && !sor_upscale::DLSS_BUILT {
             return Err("this build has no DLSS".into());
         }
@@ -1241,6 +1266,7 @@ impl Renderer {
         };
         self.taa.t_dlss = Some(now);
         let f = f.max(1e-4);
+        dlss_log(|| format!("dlss frame {} src {src:#x} now {now:.3} f {f:.3} jitter {:?} reset {} zkey {:#x} render {render:?}", self.frame, self.taa.jitter_px, self.taa.reset, self.taa.motion[&mkey].zkey));
         let m = &self.taa.motion[&mkey];
         let depth = self.depths.get(&m.zkey).ok_or("no depth buffer for the frame")?;
         let color = self.targets[&src].tex.create_view(&Default::default());
@@ -1303,6 +1329,23 @@ impl Renderer {
         self.work[0] += 1;
         Ok(self.taa.dlss_out.as_ref().expect("made above").1.clone())
     }
+}
+
+/// `SOR_DLSS_LOG=N`: the first N lines of what DLSS/TAA are given
+/// (jitter per drawn frame, each resolve), on stderr.
+fn dlss_log(f: impl FnOnce() -> String) {
+    static LEFT: std::sync::OnceLock<std::sync::atomic::AtomicI64> = std::sync::OnceLock::new();
+    let left = LEFT.get_or_init(|| std::sync::atomic::AtomicI64::new(std::env::var("SOR_DLSS_LOG").ok().and_then(|v| v.parse().ok()).unwrap_or(0)));
+    if left.load(std::sync::atomic::Ordering::Relaxed) > 0 && left.fetch_sub(1, std::sync::atomic::Ordering::Relaxed) > 0 {
+        eprintln!("dlss-log {}", f());
+    }
+}
+
+/// `SOR_DLSS_REPLAY_JITTER=same`: in-between frames keep the real frame's
+/// jitter instead of a new one (a check).
+fn dlss_replay_same_jitter() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("SOR_DLSS_REPLAY_JITTER").is_ok_and(|v| v.trim() == "same"))
 }
 
 #[cfg(test)]
