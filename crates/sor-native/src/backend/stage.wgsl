@@ -84,7 +84,7 @@ fn lit(p: vec3<f32>, c: vec3<f32>) -> vec3<f32> {
     let dz = P.lv[2] - vec4(p.z);
     let a = max(vec4(1.0) - (dx * dx + dy * dy + dz * dz) * P.lv[3], vec4(0.0));
     let col = c + P.lc[0].xyz * 128.0 * a.x + P.lc[1].xyz * 128.0 * a.y + P.lc[2].xyz * 128.0 * a.z + P.lc[3].xyz * 128.0 * a.w;
-    return trunc(clamp(col, vec3(0.0), vec3(255.0)));
+    return clamp(col, vec3(0.0), vec3(255.0));
 }
 
 // A clipper record (reference.rs `ClipRec`): clip-space position, object
@@ -182,8 +182,11 @@ fn gs_vertex(pos: vec3<f32>, uv: vec2<f32>, rgb: vec3<f32>, no_fog: bool) -> VOu
     let p = vec4(pos, 1.0);
     let s = P.ws * p;
     let q = 1.0 / s.w;
-    let xy = trunc(s.xy * q * 16.0) / 16.0 - P.offset_size.xy;
-    let z = floor(trunc(s.z * q * 16.0) / 16.0);
+    // PC precision: the exact screen position and depth (the PS2 snapped
+    // corners to 1/16 of its pixel and depth to whole steps: a shimmer at
+    // 4K, where one PS2 pixel is 7.5 x 9.6 screen pixels).
+    let xy = s.xy * q - P.offset_size.xy;
+    let z = s.z * q;
     let jx = xy + P.jitter.xy;
     o.pos = vec4(jx.x / P.offset_size.z * 2.0 - 1.0, 1.0 - jx.y / P.offset_size.w * 2.0, clamp(z * P.misc.y, 0.0, 1.0), 1.0);
     o.motion = vec2(0.0);
@@ -194,9 +197,10 @@ fn gs_vertex(pos: vec3<f32>, uv: vec2<f32>, rgb: vec3<f32>, no_fog: bool) -> VOu
     o.color = vec4(rgb, P.misc.x);
     o.stq = vec3(uv * q, q);
     o.pq = pos * q;
-    // F = bits 4..11 of FTOI4(min(fs * z / w, 255)), no lower clamp.
+    // F = min(fs * z / w, 255), unrounded (the PS2 kept 8 bits; a value
+    // below 0 wrapped round to 256 + F there, kept).
     let f = min(P.misc.w * s.z * q, 255.0);
-    o.fog = f32(u32(i32(trunc(f * 16.0)) >> 4u) & 0xffu);
+    o.fog = clamp(select(f, f + 256.0, f < 0.0), 0.0, 255.0);
     o.no_fog = u32(no_fog);
     return o;
 }
@@ -321,7 +325,7 @@ fn vs(@builtin(vertex_index) vi: u32) -> VOut {
     if (!any_out) {
         return gs_vertex(r.p, r.uv, r.col, false);
     }
-    return gs_vertex(r.p, r.uv, trunc(clamp(r.col, vec3(0.0), vec3(255.0))), true);
+    return gs_vertex(r.p, r.uv, clamp(r.col, vec3(0.0), vec3(255.0)), true);
 }
 
 // The eye in object space: the point the clip matrix sends to x = y = w = 0.
@@ -469,8 +473,9 @@ fn shade(i: VOut) -> vec4<f32> {
     }
     if (P.fog.w != 0.0 && i.no_fog == 0u) {
         // GS fog: (F * C + (255 - F) * FOGCOL) >> 8.
-        let f = trunc(i.fog);
-        c = vec4(floor((f * c.rgb + (255.0 - f) * P.fog.rgb) / 256.0), c.a);
+        // Unrounded (the PS2 dropped the low 8 bits of the sum).
+        let f = clamp(i.fog, 0.0, 255.0);
+        c = vec4((f * c.rgb + (255.0 - f) * P.fog.rgb) / 255.0, c.a);
     }
     if (P.misc.z >= 0.0 && c.a < P.misc.z) {
         discard;

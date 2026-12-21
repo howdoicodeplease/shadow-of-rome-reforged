@@ -188,8 +188,11 @@ fn gs_vertex(pw: vec3<f32>, uv: vec2<f32>, rgb: vec3<f32>, prev: vec3<f32>, nw: 
     var o: VOut;
     let s = P.ws * vec4(pw, 1.0);
     let q = 1.0 / s.w;
-    let xy = trunc(s.xy * q * 16.0) / 16.0 - P.offset_size.xy;
-    let z = floor(trunc(s.z * q * 16.0) / 16.0);
+    // PC precision: the exact screen position and depth (the PS2 snapped
+    // corners to 1/16 of its pixel and depth to whole steps: a shimmer at
+    // 4K, where one PS2 pixel is 7.5 x 9.6 screen pixels).
+    let xy = s.xy * q - P.offset_size.xy;
+    let z = s.z * q;
     // Jitter moves the picture, not the motion vectors.
     let jx = xy + P.jitter.xy;
     o.pos = vec4(jx.x / P.offset_size.z * 2.0 - 1.0, 1.0 - jx.y / P.offset_size.w * 2.0, clamp(z * P.misc.y, 0.0, 1.0), 1.0);
@@ -215,7 +218,7 @@ fn colour(v: Vertex, m: mat4x4<f32>) -> vec3<f32> {
         let d = max(P.lv * vec4(nw, 1.0), vec4(0.0));
         rgb = (P.lc[3] * d.w + P.lc[0] * d.x + P.lc[1] * d.y + P.lc[2] * d.z).xyz;
     }
-    return trunc(clamp(rgb, vec3(0.0), vec3(255.0)));
+    return clamp(rgb, vec3(0.0), vec3(255.0));
 }
 
 // model[12] pass 2 (docs/vu1/model-effects.md, spec3): nV = R * nW,
@@ -349,7 +352,7 @@ fn vs(@builtin(vertex_index) vi: u32) -> VOut {
     let r = a[idx];
     // Motion for a clipped point: the piece moves with its triangle; use
     // this frame's point (no history for generated vertices).
-    return gs_vertex(r.p, r.uv, trunc(clamp(r.col, vec3(0.0), vec3(255.0))), r.p, r.n);
+    return gs_vertex(r.p, r.uv, clamp(r.col, vec3(0.0), vec3(255.0)), r.p, r.n);
 }
 
 // Output convention shared with sor-render: rgb / 255, alpha / 128.

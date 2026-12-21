@@ -91,8 +91,9 @@ fn shade(i: VOut) -> vec4<f32> {
     }
     if (P.fog.w != 0.0 && i.fog >= 0.0) {
         // GS fog: (F * C + (255 - F) * FOGCOL) >> 8.
-        let f = trunc(i.fog);
-        c = vec4(floor((f * c.rgb + (255.0 - f) * P.fog.rgb) / 256.0), c.a);
+        // Unrounded (the PS2 dropped the low 8 bits of the sum).
+        let f = clamp(i.fog, 0.0, 255.0);
+        c = vec4((f * c.rgb + (255.0 - f) * P.fog.rgb) / 255.0, c.a);
     }
     if (P.misc.y >= 0.0 && c.a < P.misc.y) {
         discard;

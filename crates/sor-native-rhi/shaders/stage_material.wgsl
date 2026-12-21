@@ -33,6 +33,20 @@ struct MatParams {
 @group(2) @binding(2) var rmas: texture_2d<f32>;
 @group(2) @binding(3) var msamp: sampler;
 
+// Specular anti-aliasing: the material normal maps' bumps are much finer
+// than a pixel far away, and a sharp highlight on them sparkled (distant
+// walls and floors flickered). The highlight widens by how much the
+// mapped normal varies across the pixel (its screen derivatives,
+// Tokuyoshi-Kaplanyan) and by how short the mip-filtered normal is
+// (Toksvig). `kern`: half the summed squared derivatives of the mapped
+// tangent-space normal. Returns the GGX alpha (roughness squared).
+fn spec_aa_alpha(rough: f32, tn: vec3<f32>, kern: f32) -> f32 {
+    let a = rough * rough;
+    let l = length(tn);
+    let tok = min(clamp((1.0 - l) / max(l, 1e-3), 0.0, 1.0), 0.5);
+    return sqrt(clamp(a * a + min(2.0 * kern, 0.18) + tok, 0.0, 1.0));
+}
+
 fn stage_ggx(n_dot_h: f32, a: f32) -> f32 {
     let a2 = a * a;
     let d = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0;
@@ -66,6 +80,8 @@ fn material_shade(i: VOut) -> vec4<f32> {
         t = textureSample(tex, samp, uv0) * 255.0;
     }
     let tn = textureSampleGrad(nmap, msamp, uv, du1, du2).xyz * 2.0 - 1.0;
+    let tnk = tn * vec3(M.tune.z, M.tune.z, 1.0);
+    let tn_kern = 0.5 * (dot(dpdx(tnk), dpdx(tnk)) + dot(dpdy(tnk), dpdy(tnk)));
     let m = textureSampleGrad(rmas, msamp, uv, du1, du2);
 
     // Flat normal toward the eye, view direction, key light.
@@ -108,7 +124,7 @@ fn material_shade(i: VOut) -> vec4<f32> {
         let metal = m.g;
         factor = bump * ao * (1.0 - 0.35 * metal);
         let rough = clamp(m.r, 0.08, 1.0);
-        let a = rough * rough;
+        let a = spec_aa_alpha(rough, tn, tn_kern);
         let n_dot_l = dot(nm, l);
         if (n_dot_l > 0.0) {
             let h = normalize(l + vn);

@@ -60,6 +60,20 @@ fn mat_light_dir(k: u32) -> vec3<f32> {
     return vec3(P.lv[0][k], P.lv[1][k], P.lv[2][k]);
 }
 
+// Specular anti-aliasing: the material normal maps' bumps are much finer
+// than a pixel far away, and a sharp highlight on them sparkled (distant
+// walls and floors flickered). The highlight widens by how much the
+// mapped normal varies across the pixel (its screen derivatives,
+// Tokuyoshi-Kaplanyan) and by how short the mip-filtered normal is
+// (Toksvig). `kern`: half the summed squared derivatives of the mapped
+// tangent-space normal. Returns the GGX alpha (roughness squared).
+fn spec_aa_alpha(rough: f32, tn: vec3<f32>, kern: f32) -> f32 {
+    let a = rough * rough;
+    let l = length(tn);
+    let tok = min(clamp((1.0 - l) / max(l, 1e-3), 0.0, 1.0), 0.5);
+    return sqrt(clamp(a * a + min(2.0 * kern, 0.18) + tok, 0.0, 1.0));
+}
+
 fn ggx(n_dot_h: f32, a: f32) -> f32 {
     let a2 = a * a;
     let d = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0;
@@ -96,6 +110,8 @@ fn material_shade(i: VOut) -> vec4<f32> {
     let ns = textureSample(nmap, msamp, uv);
     let tn = ns.xyz * 2.0 - 1.0;
     let s = M.tune.z;
+    let tnk = tn * vec3(s, s, 1.0);
+    let tn_kern = 0.5 * (dot(dpdx(tnk), dpdx(tnk)) + dot(dpdy(tnk), dpdy(tnk)));
     let mapped = t * inv * tn.x * s + b * inv * tn.y * s + n * max(tn.z, 0.05);
     if (dot(mapped, mapped) > 1e-8) {
         n = normalize(mapped);
