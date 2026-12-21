@@ -457,7 +457,12 @@ impl Renderer {
                 Item::Fx(s)
             }
             Item::Shadows(mut s) => {
-                s.casters.iter_mut().for_each(|c| mv(&mut c.draw.camera));
+                s.casters.iter_mut().for_each(|c| {
+                    mv(&mut c.draw.camera);
+                    if let Some(cam) = c.scene.as_mut() {
+                        mv(cam);
+                    }
+                });
                 Item::Shadows(s)
             }
             // Effects that blend in the last picture or place things where

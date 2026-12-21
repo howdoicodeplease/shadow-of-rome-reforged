@@ -22,13 +22,15 @@ use crate::prep_shadows::{CasterKey, SHADOW_WGSL};
 use crate::Target;
 
 const MASK_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;
+/// The casters: coverage (planar) or the light's depth (shadow map).
+const CAST_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
 
 pub(super) struct ShadowState {
     /// Full-screen vertex stage, receivers, factor, multiply; the model's
     /// `fs_mask`.
     vs_full: Shader,
     fs_mask: Shader,
-    /// a, b, params.
+    /// a, b, params, the target's depth.
     set: SetLayout,
     /// params, factor, sampler.
     set_multiply: SetLayout,
@@ -97,7 +99,7 @@ impl ShadowState {
             kind: BindKind::Uniform,
             count: 1,
         };
-        let set = SetLayout::new(ctx, &[tex(0), tex(1), uniform])?;
+        let set = SetLayout::new(ctx, &[tex(0), tex(1), uniform, tex(5)])?;
         let set_multiply = SetLayout::new(
             ctx,
             &[
@@ -159,6 +161,8 @@ pub(super) struct ShadowDraw {
     recv_set: DescriptorSet,
     factor_set: DescriptorSet,
     multiply_set: DescriptorSet,
+    /// Shadow map (else planar): the target's depth, read by the factor.
+    map: Option<ID3D12Resource>,
     /// Caster pipeline, model sets, vertex count.
     casters: Vec<(CasterKey, [DescriptorSet; 2], u32, super::Roots)>,
 }
@@ -192,10 +196,19 @@ impl Dx12Native {
             2 => D3D12_COLOR_WRITE_ENABLE_BLUE.0,
             _ => D3D12_COLOR_WRITE_ENABLE_ALPHA.0,
         } as u8;
+        // Shadow map: the nearest depth to the light stays.
+        let min = p::Blend {
+            src: D3D12_BLEND_ONE,
+            dst: D3D12_BLEND_ONE,
+            op: D3D12_BLEND_OP_MIN,
+            src_alpha: D3D12_BLEND_ONE,
+            dst_alpha: D3D12_BLEND_ONE,
+            op_alpha: D3D12_BLEND_OP_MIN,
+        };
         let color = [
             p::ColorTarget {
-                format: MASK_FORMAT,
-                blend: None,
+                format: CAST_FORMAT,
+                blend: key.map.then_some(min),
                 write: bit,
             },
             p::ColorTarget {
@@ -251,21 +264,21 @@ impl Dx12Native {
         if st.masks.as_ref().is_some_and(|m| m.size == size) {
             return true;
         }
-        let make = |name| {
+        let make = |name, format| {
             Image::new(
                 &ctx,
                 size[0],
                 size[1],
-                MASK_FORMAT,
+                format,
                 ImageUsage::COLOR_TARGET | ImageUsage::SAMPLED,
                 1,
                 name,
             )
         };
         let (cast, recv, factor) = match (
-            make("native shadow casters"),
-            make("native shadow receivers"),
-            make("native shadow factor"),
+            make("native shadow casters", CAST_FORMAT),
+            make("native shadow receivers", MASK_FORMAT),
+            make("native shadow factor", MASK_FORMAT),
         ) {
             (Ok(a), Ok(b), Ok(c)) => (a, b, c),
             _ => {
@@ -291,12 +304,20 @@ impl Dx12Native {
         &mut self,
         t: &Target,
         color_key: usize,
+        depth_key: Option<usize>,
         s: &PlanarShadows,
         out: &mut Vec<Draw>,
     ) {
         let Some(prepared) = self.prep.prepare_shadows(t, s) else {
             return;
         };
+        // The shadow map reads the target's depth: without a sampleable
+        // one there is no shadow (its casters were drawn from the light).
+        let map = prepared.params.map[0] > 0.5;
+        let depth = depth_key.and_then(|k| self.depths.get(&k)).filter(|w| w.color.usage.contains(ImageUsage::SAMPLED)).map(|w| w.color.raw.clone());
+        if map && depth.is_none() {
+            return;
+        }
         if self.shadow_state().is_none() || !self.shadow_masks(t.size) {
             return;
         }
@@ -328,6 +349,10 @@ impl Dx12Native {
         let ub = &slot.arena.chunks[u.0];
         pool.write_image(&recv_set, 0, 0, BindKind::Texture, color);
         pool.write_image(&recv_set, 1, 0, BindKind::Texture, color);
+        // Binding 5 needs a view in both sets; the depth when there is one.
+        let depth_img = depth_key.and_then(|k| self.depths.get(&k)).map(|w| &w.color).filter(|i| i.usage.contains(ImageUsage::SAMPLED));
+        pool.write_image(&recv_set, 5, 0, BindKind::Texture, depth_img.unwrap_or(color));
+        pool.write_image(&factor_set, 5, 0, BindKind::Texture, depth_img.unwrap_or(&m.recv));
         pool.write_buffer(&recv_set, 2, BindKind::Uniform, ub, u.1, usize_);
         pool.write_image(&factor_set, 0, 0, BindKind::Texture, &m.cast);
         pool.write_image(&factor_set, 1, 0, BindKind::Texture, &m.recv);
@@ -339,6 +364,7 @@ impl Dx12Native {
             recv_set,
             factor_set,
             multiply_set,
+            map: if map { depth } else { None },
             casters,
         })));
     }
@@ -380,8 +406,12 @@ impl Dx12Native {
             unsafe { cl.DrawInstanced(3, 1, 0, 0) };
         };
         to_target(cl, m);
-        // 1. Receivers from the target's alpha tags.
-        transition_raw(cl, color, Use::COLOR_TARGET, Use::SAMPLED);
+        let map = d.map.is_some();
+        // 1. Receivers from the target's alpha tags (planar only: the
+        // shadow map finds them by depth).
+        if !map {
+            transition_raw(cl, color, Use::COLOR_TARGET, Use::SAMPLED);
+        }
         let clear = Some([0.0; 4]);
         rhi_dx12::cmd::begin_rendering(
             &ctx,
@@ -392,15 +422,19 @@ impl Dx12Native {
                 extent,
             },
         );
-        draw_full(cl, &st.recv, &d.recv_set);
-        transition_raw(cl, color, Use::SAMPLED, Use::COLOR_TARGET);
-        // 2. Casters: into `cast` (cleared) and, for falls-on-everything
-        // ones, `recv`; depth tested, never written.
+        if !map {
+            draw_full(cl, &st.recv, &d.recv_set);
+            transition_raw(cl, color, Use::SAMPLED, Use::COLOR_TARGET);
+        }
+        // 2. Casters: into `cast` (cleared: no coverage, or the far end of
+        // the light's view) and, for falls-on-everything ones, `recv`;
+        // planar ones depth tested, never written.
+        let cast_clear = Some(if map { [1.0; 4] } else { [0.0; 4] });
         rhi_dx12::cmd::begin_rendering(
             &ctx,
             cl,
             &Targets {
-                color: &[(m.cast.rtv(), clear), (m.recv.rtv(), None)],
+                color: &[(m.cast.rtv(), cast_clear), (m.recv.rtv(), None)],
                 depth: dsv.map(|h| (h, None)),
                 extent,
             },
@@ -416,7 +450,10 @@ impl Dx12Native {
             // SAFETY: as above.
             unsafe { cl.DrawInstanced(*count, 1, 0, 0) };
         }
-        // 3. The factor.
+        // 3. The factor (the shadow map's reads the target's depth).
+        if let Some(z) = &d.map {
+            transition_raw(cl, z, Use::DEPTH_TARGET, Use::SAMPLED);
+        }
         to_sampled(cl, &m.cast);
         to_sampled(cl, &m.recv);
         rhi_dx12::cmd::begin_rendering(
@@ -429,6 +466,9 @@ impl Dx12Native {
             },
         );
         draw_full(cl, &st.factor, &d.factor_set);
+        if let Some(z) = &d.map {
+            transition_raw(cl, z, Use::SAMPLED, Use::DEPTH_TARGET);
+        }
         // 4. The multiply, over the target; then the hand-over's targets
         // are bound again for what follows.
         to_sampled(cl, &m.factor);

@@ -418,6 +418,11 @@ fn fs_mask(i: VOut) -> MaskOut {
     let c = shade(i);
     var o: MaskOut;
     o.caster = vec4(1.0, 1.0, 1.0, c.a * 0.0 + 1.0);
+    // Shadow map (jitter.w 1): the depth from the light, kept per group
+    // by a MIN blend.
+    if (P.jitter.w > 0.5) {
+        o.caster = vec4(i.pos.z);
+    }
     o.recv = o.caster;
     return o;
 }

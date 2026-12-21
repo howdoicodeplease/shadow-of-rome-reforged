@@ -886,6 +886,9 @@ impl Renderer {
         for c in &set.casters {
             let mut c = c.clone();
             p.view(&mut c.draw.camera);
+            if let Some(cam) = c.scene.as_mut() {
+                p.view(cam);
+            }
             if !self.scene.native_texture_for(&mut c.draw.material, ctx, mem, frame, !rhi) {
                 continue;
             }

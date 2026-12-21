@@ -863,7 +863,15 @@ impl Dx12Native {
         let map = if depth { &mut self.depths } else { &mut self.colors };
         if !map.contains_key(&key) {
             let s = tex.size();
-            let (format, usage) = if depth { (DEPTH_FORMAT, ImageUsage::DEPTH_TARGET) } else { (COLOR_FORMAT, ImageUsage::COLOR_TARGET | ImageUsage::SAMPLED) };
+            let (format, usage) = if depth {
+                // Sampleable (the shadow map reads it) when sor-gpu made
+                // it typeless for its texture use.
+                // SAFETY: live resource.
+                let typeless = unsafe { raw.GetDesc() }.Format == DXGI_FORMAT_R32_TYPELESS;
+                (DEPTH_FORMAT, if typeless { ImageUsage::DEPTH_TARGET | ImageUsage::SAMPLED } else { ImageUsage::DEPTH_TARGET })
+            } else {
+                (COLOR_FORMAT, ImageUsage::COLOR_TARGET | ImageUsage::SAMPLED)
+            };
             let img = Image::from_raw(&self.ctx, raw, format, s.width, s.height, 1, usage).ok()?;
             map.insert(key, Wrapped { color: img, _tex: tex.clone(), last: frame });
         }
@@ -894,6 +902,7 @@ impl Dx12Native {
         let ctx = self.ctx.clone();
         self.sweep_kept();
         let color_key = target.color.raw_dx12().map_or(0, |r| r.as_raw() as usize);
+        let depth_key = target.depth.and_then(|d| d.raw_dx12()).map(|r| r.as_raw() as usize);
         self.prep.motion = mrtv.is_some();
         // Models and level geometry, fx items (particles, decals, water)
         // and planar shadows, in item order, all on one list.
@@ -918,7 +927,7 @@ impl Dx12Native {
             }
             match item {
                 Item::Fx(set) => self.fx_draws(&target.t, set, &mut draws),
-                Item::Shadows(s) => self.shadow_draws(&target.t, color_key, s, &mut draws),
+                Item::Shadows(s) => self.shadow_draws(&target.t, color_key, depth_key, s, &mut draws),
                 _ => {}
             }
         }

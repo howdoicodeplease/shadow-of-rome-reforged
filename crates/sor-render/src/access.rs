@@ -257,6 +257,9 @@ pub(crate) fn photo_move(item: sor_native::Item) -> sor_native::Item {
         Item::Shadows(mut s) => {
             for c in &mut s.casters {
                 mv(&mut c.draw.camera);
+                if let Some(cam) = c.scene.as_mut() {
+                    mv(cam);
+                }
             }
             Item::Shadows(s)
         }

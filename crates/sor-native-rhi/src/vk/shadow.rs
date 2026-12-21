@@ -19,6 +19,8 @@ use crate::prep_shadows::{CasterKey, SHADOW_WGSL};
 use crate::Target;
 
 const MASK_FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
+/// The casters: coverage (planar) or the light's depth (shadow map).
+const CAST_FORMAT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
 
 pub(super) struct ShadowState {
     ctx: Arc<Context>,
@@ -86,7 +88,7 @@ impl ShadowState {
         let frag = vk::ShaderStageFlags::FRAGMENT;
         let img = |binding| Binding { binding, kind: vk::DescriptorType::SAMPLED_IMAGE, count: 1, stages: frag };
         let uniform = Binding { binding: 2, kind: vk::DescriptorType::UNIFORM_BUFFER, count: 1, stages: frag };
-        let set = SetLayout::new(ctx, &[img(0), img(1), uniform])?;
+        let set = SetLayout::new(ctx, &[img(0), img(1), uniform, img(5)])?;
         let set_multiply =
             SetLayout::new(ctx, &[uniform, img(3), Binding { binding: 4, kind: vk::DescriptorType::SAMPLER, count: 1, stages: frag }])?;
         // As the wgpu backend's: linear, clamped, no mips.
@@ -133,6 +135,8 @@ pub(super) struct ShadowDraw {
     recv_set: vk::DescriptorSet,
     factor_set: vk::DescriptorSet,
     multiply_set: vk::DescriptorSet,
+    /// Shadow map (else planar).
+    map: bool,
     /// Caster pipeline, model sets, vertex count.
     casters: Vec<(CasterKey, [vk::DescriptorSet; 2], u32, ([u32; 3], u8))>,
 }
@@ -162,10 +166,14 @@ impl VkNative {
         if st.masks.as_ref().is_some_and(|m| m.size == size) {
             return true;
         }
-        let make = |name| {
-            Image::new(&ctx, size[0], size[1], MASK_FORMAT, vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED, 1, name)
+        let make = |name, format| {
+            Image::new(&ctx, size[0], size[1], format, vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED, 1, name)
         };
-        let (cast, recv, factor) = match (make("native shadow casters"), make("native shadow receivers"), make("native shadow factor")) {
+        let (cast, recv, factor) = match (
+            make("native shadow casters", CAST_FORMAT),
+            make("native shadow receivers", MASK_FORMAT),
+            make("native shadow factor", MASK_FORMAT),
+        ) {
             (Ok(a), Ok(b), Ok(c)) => (a, b, c),
             _ => {
                 eprintln!("native vk: shadow masks: out of video memory");
@@ -192,8 +200,17 @@ impl VkNative {
             2 => C::B,
             _ => C::A,
         };
+        // Shadow map: the nearest depth to the light stays.
+        let min = p::Blend {
+            src: vk::BlendFactor::ONE,
+            dst: vk::BlendFactor::ONE,
+            op: vk::BlendOp::MIN,
+            src_alpha: vk::BlendFactor::ONE,
+            dst_alpha: vk::BlendFactor::ONE,
+            op_alpha: vk::BlendOp::MIN,
+        };
         let color = [
-            p::ColorTarget { format: MASK_FORMAT, blend: None, write: bit },
+            p::ColorTarget { format: CAST_FORMAT, blend: key.map.then_some(min), write: bit },
             p::ColorTarget { format: MASK_FORMAT, blend: None, write: if key.everywhere { bit } else { C::empty() } },
         ];
         let depth = p::Depth {
@@ -236,11 +253,17 @@ impl VkNative {
         ctx: &Arc<Context>,
         t: &Target,
         color_view: vk::ImageView,
+        depth_view: Option<vk::ImageView>,
         s: &PlanarShadows,
         out: &mut Vec<Draw>,
         w: &mut Writes,
     ) {
         let Some(prepared) = self.prep.prepare_shadows(t, s) else { return };
+        // The shadow map reads the target's depth: without one there is no
+        // shadow (its casters were drawn from the light).
+        if prepared.params.map[0] > 0.5 && depth_view.is_none() {
+            return;
+        }
         if !self.shadow_ready(t.size) {
             return;
         }
@@ -271,6 +294,12 @@ impl VkNative {
         w.raw_imgs.push((factor_set, 0, m.cast.view));
         w.raw_imgs.push((factor_set, 1, m.recv.view));
         w.raw_imgs.push((multiply_set, 3, m.factor.view));
+        // The target's depth (the shadow map's factor reads it); the
+        // receivers' set needs a valid one too.
+        let depth_for_sets = depth_view.unwrap_or(m.recv.view);
+        w.raw_imgs.push((recv_set, 5, depth_for_sets));
+        w.raw_imgs.push((factor_set, 5, depth_for_sets));
+        let map = prepared.params.map[0] > 0.5;
         w.samplers.push((multiply_set, 4, st.sampler));
         out.push(Draw {
             mat: None,
@@ -280,7 +309,7 @@ impl VkNative {
             count: 0,
             vb: None,
             fix: 1.0,
-            shadow: Some(Box::new(ShadowDraw { recv_set, factor_set, multiply_set, casters })),
+            shadow: Some(Box::new(ShadowDraw { recv_set, factor_set, multiply_set, map, casters })),
             indirect: None,
             dyn0: ([0; 3], 0),
             dyn_mat: None,
@@ -351,15 +380,24 @@ pub(super) unsafe fn record_shadow(d: &rhi_vk::ash::Device, ctx: &Context, cb: v
     for img in [&m.cast, &m.recv, &m.factor] {
         transition_raw(ctx, cb, img.raw, color_aspect, 1, from, Use::G_COLOR);
     }
-    // 1. Receivers from the target's alpha tags.
-    transition_raw(ctx, cb, r.color, color_aspect, 1, Use::G_COLOR, Use::G_SAMPLED);
+    // 1. Receivers from the target's alpha tags (planar only: the shadow
+    // map finds them by depth).
+    if !sd.map {
+        transition_raw(ctx, cb, r.color, color_aspect, 1, Use::G_COLOR, Use::G_SAMPLED);
+    }
     begin(&[att(m.recv.view, Some([0.0; 4]))], None);
-    full(&st.recv, sd.recv_set);
+    if !sd.map {
+        full(&st.recv, sd.recv_set);
+    }
     d.cmd_end_rendering(cb);
-    transition_raw(ctx, cb, r.color, color_aspect, 1, Use::G_SAMPLED, Use::G_COLOR);
-    // 2. Casters into `cast` (cleared) and, for falls-on-everything ones,
-    // `recv`; depth tested, never written.
-    begin(&[att(m.cast.view, Some([0.0; 4])), att(m.recv.view, None)], r.depth_view.map(depth_att));
+    if !sd.map {
+        transition_raw(ctx, cb, r.color, color_aspect, 1, Use::G_SAMPLED, Use::G_COLOR);
+    }
+    // 2. Casters into `cast` (cleared: no coverage, or the far end of the
+    // light's view) and, for falls-on-everything ones, `recv`; planar
+    // ones depth tested, never written.
+    let cast_clear = if sd.map { [1.0; 4] } else { [0.0; 4] };
+    begin(&[att(m.cast.view, Some(cast_clear)), att(m.recv.view, None)], r.depth_view.map(depth_att));
     for (key, sets, count, dyn0) in &sd.casters {
         let Some(pp) = st.casters.get(key) else { continue };
         pp.bind(cb);
@@ -367,7 +405,15 @@ pub(super) unsafe fn record_shadow(d: &rhi_vk::ash::Device, ctx: &Context, cb: v
         d.cmd_draw(cb, *count, 1, 0, 0);
     }
     d.cmd_end_rendering(cb);
-    // 3. The factor.
+    // 3. The factor (the shadow map's reads the target's depth).
+    if sd.map {
+        let mb = [vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS)
+            .src_access_mask(vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+            .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)];
+        d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&mb));
+    }
     transition_raw(ctx, cb, m.cast.raw, color_aspect, 1, Use::G_COLOR, Use::G_SAMPLED);
     transition_raw(ctx, cb, m.recv.raw, color_aspect, 1, Use::G_COLOR, Use::G_SAMPLED);
     begin(&[att(m.factor.view, Some([1.0; 4]))], None);

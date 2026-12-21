@@ -832,6 +832,11 @@ pub struct ShadowCaster {
     /// everything it covers, not only on the receiving ground (frame
     /// alpha tag `0xf8 + group`).
     pub everywhere: bool,
+    /// The scene camera without the flattening (the backends' shadow map
+    /// finds each screen pixel's world point with it); `None` from older
+    /// recordings: drawn the planar way.
+    #[serde(default)]
+    pub scene: Option<Camera>,
 }
 
 /// PC option for planar shadows (F1 > Display): 0 = original (the PS2's

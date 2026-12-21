@@ -72,6 +72,16 @@ impl ShadowState {
                 tex(0),
                 tex(1),
                 gpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: gpu::ShaderStages::FRAGMENT,
+                    ty: gpu::BindingType::Texture {
+                        sample_type: gpu::TextureSampleType::Depth,
+                        view_dimension: gpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                gpu::BindGroupLayoutEntry {
                     binding: 2,
                     visibility: gpu::ShaderStages::FRAGMENT,
                     ty: gpu::BindingType::Buffer {
@@ -172,6 +182,9 @@ struct ShadowParams {
     /// x: colour scale where shadowed; yz: one GS pixel in target pixels;
     /// w: 1 = sharp edges (`items::shadow_edge_mode`).
     scale: [f32; 4],
+    /// The shadow map's (`sor_native_rhi::prep_shadows`); this backend
+    /// draws planar shadows (all zero).
+    map_rest: [f32; 44],
 }
 
 impl Backend {
@@ -296,6 +309,7 @@ impl Backend {
             label: Some("native shadow params"),
             contents: bytemuck::bytes_of(&ShadowParams {
                 scale: [scale, px[0] as f32 / t.gs_size[0].max(1.0), px[1] as f32 / t.gs_size[1].max(1.0), crate::items::shadow_edge_mode_for(s)],
+                map_rest: [0.0; 44],
             }),
             usage: gpu::BufferUsages::UNIFORM,
         });
@@ -310,6 +324,7 @@ impl Backend {
                     gpu::BindGroupEntry { binding: 0, resource: gpu::BindingResource::TextureView(a) },
                     gpu::BindGroupEntry { binding: 1, resource: gpu::BindingResource::TextureView(b) },
                     gpu::BindGroupEntry { binding: 2, resource: params.as_entire_binding() },
+                    gpu::BindGroupEntry { binding: 5, resource: gpu::BindingResource::TextureView(depth) },
                 ],
             })
         };

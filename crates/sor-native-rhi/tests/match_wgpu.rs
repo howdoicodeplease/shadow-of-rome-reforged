@@ -598,7 +598,7 @@ fn shadow_item() -> Item {
         depth_test: DepthTest::GreaterEqual,
         ..Default::default()
     };
-    let caster = |n, x, z, m, group, everywhere| ShadowCaster { draw: model_part(n, x, z, m), flatten: ID, group, everywhere };
+    let caster = |n, x, z, m, group, everywhere| ShadowCaster { draw: model_part(n, x, z, m), flatten: ID, group, everywhere, scene: None };
     Item::Shadows(PlanarShadows {
         casters: vec![
             caster(10, -12.0, 3000.0, Material { depth_test: DepthTest::GreaterEqual, ..Default::default() }, 0, true),

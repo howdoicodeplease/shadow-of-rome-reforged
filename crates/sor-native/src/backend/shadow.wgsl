@@ -9,6 +9,15 @@ struct Params {
     // radius in quarter GS pixels (bits 2-7), 256..3840 the groups whose
     // casters fall on everything (bits 8-11).
     scale: vec4<f32>,
+    // Shadow map (`prep_shadows::ShadowParams`): GS screen point to world,
+    // world to the casters' map (u, v, depth), x: 1 = shadow map, y: depth
+    // buffer value per GS z, zw: XYOFFSET; map world size (x, y, depth);
+    // direction to the light.
+    inv_scene: mat4x4<f32>,
+    light: mat4x4<f32>,
+    map: vec4<f32>,
+    map2: vec4<f32>,
+    to_light: vec4<f32>,
 };
 
 fn flags() -> u32 {
@@ -26,6 +35,8 @@ fn soft_radius() -> f32 {
 @group(0) @binding(0) var a: texture_2d<f32>;
 @group(0) @binding(1) var b: texture_2d<f32>;
 @group(0) @binding(2) var<uniform> P: Params;
+// Shadow map: the target's depth.
+@group(0) @binding(5) var scene_depth: texture_depth_2d;
 
 @vertex
 fn vs_full(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
@@ -106,9 +117,123 @@ fn soft_cover(p: vec2<f32>, radius: f32) -> vec4<f32> {
     return sum / wsum;
 }
 
+// Shadow map: the world point under target pixel `q` (None-like w 0 where
+// nothing was drawn).
+fn world_at(q: vec2<i32>) -> vec4<f32> {
+    let size = vec2<i32>(textureDimensions(scene_depth));
+    let c = clamp(q, vec2(0), size - 1);
+    let d = textureLoad(scene_depth, c, 0);
+    let g = (vec2<f32>(c) + 0.5) / P.scale.yz + P.map.zw;
+    let h = P.inv_scene * vec4(g, d / P.map.y, 1.0);
+    if (d <= 0.0 || abs(h.w) < 1e-12) {
+        return vec4(0.0);
+    }
+    return vec4(h.xyz / h.w, 1.0);
+}
+
+// The nearer of the two differences to the neighbours (across a depth
+// edge the far one is the other surface).
+fn edge_step(c: vec3<f32>, a: vec4<f32>, b: vec4<f32>) -> vec3<f32> {
+    let da = select(vec3(1e30), c - a.xyz, a.w > 0.0);
+    let db = select(vec3(1e30), b.xyz - c, b.w > 0.0);
+    return select(db, da, dot(da, da) < dot(db, db));
+}
+
+const MAP_TAPS: i32 = 24;
+
+// Shadow map: how much of the light the casters keep from this pixel
+// (0..1), every group together. Surfaces turned away from the light are
+// left to the game's own lighting.
+fn map_shadow(p: vec2<f32>) -> f32 {
+    let q = vec2<i32>(p);
+    let w = world_at(q);
+    if (w.w == 0.0) {
+        return 0.0;
+    }
+    let dx = edge_step(w.xyz, world_at(q - vec2(1, 0)), world_at(q + vec2(1, 0)));
+    let dy = edge_step(w.xyz, world_at(q - vec2(0, 1)), world_at(q + vec2(0, 1)));
+    if (dot(dx, dx) > 1e29 || dot(dy, dy) > 1e29) {
+        return 0.0;
+    }
+    var n = normalize(cross(dx, dy));
+    // Toward the camera: a point a little nearer (larger GS z) on the
+    // same pixel.
+    let size = vec2<i32>(textureDimensions(scene_depth));
+    let d = textureLoad(scene_depth, clamp(q, vec2(0), size - 1), 0);
+    let g = (vec2<f32>(q) + 0.5) / P.scale.yz + P.map.zw;
+    let h2 = P.inv_scene * vec4(g, d / P.map.y * 1.001 + 1.0, 1.0);
+    let toward = h2.xyz / h2.w - w.xyz;
+    if (dot(n, toward) < 0.0) {
+        n = -n;
+    }
+    let l = P.to_light.xyz;
+    let ndl = dot(n, l);
+    if (P.map2.w > 0.5 && P.map2.w < 1.5) {
+        return fract(w.y / 4.0);
+    }
+    if (P.map2.w > 2.5) {
+        return 0.5 + 0.5 * n.y;
+    }
+    if (ndl <= 0.02) {
+        return 0.0;
+    }
+    // One map texel in world units; the soft edge as wide as the planar
+    // one's (`soft_radius` target pixels, here in world units).
+    let msize = vec2<f32>(textureDimensions(a));
+    let texel = max(P.map2.x / msize.x, P.map2.y / msize.y);
+    // The finer of the pixel's two sides: at a grazing view the other
+    // one stretches far along the ground and would wash small shadows out.
+    let pix = min(length(dx), length(dy));
+    let radius = max(soft_radius() * pix, 1.5 * texel);
+    // Lift off the surface along its normal against self-shadowing.
+    let wp = w.xyz + n * (1.0 * texel + 0.5 * pix);
+    let m = P.light * vec4(wp, 1.0);
+    if (any(m.xy < vec2(0.0)) || any(m.xy > vec2(1.0))) {
+        return 0.0;
+    }
+    let bias = 0.5 * texel / max(P.map2.z, 1e-6);
+    // Tangent axes of the map for the disc of taps.
+    let ru = radius / P.map2.x;
+    let rv = radius / P.map2.y;
+    var sum = 0.0;
+    var wsum = 0.0;
+    for (var k = 0; k < MAP_TAPS; k++) {
+        let t = (f32(k) + 0.5) / f32(MAP_TAPS);
+        let ang = f32(k) * GOLDEN;
+        let o = sqrt(t) * vec2(cos(ang) * ru, sin(ang) * rv);
+        let uv = m.xy + o;
+        let tc = clamp(vec2<i32>(floor(uv * msize)), vec2(0), vec2<i32>(msize) - 1);
+        let occ = textureLoad(a, tc, 0);
+        let near = min(min(occ.x, occ.y), min(occ.z, occ.w));
+        let wt = exp(-2.5 * t);
+        sum += select(0.0, wt, m.z > near + bias);
+        wsum += wt;
+    }
+    if (P.map2.w > 1.5 && P.map2.w < 2.5) {
+        let tc = clamp(vec2<i32>(floor(m.xy * msize)), vec2(0), vec2<i32>(msize) - 1);
+        let occ = textureLoad(a, tc, 0);
+        return select(0.0, 1.0, m.z > min(min(occ.x, occ.y), min(occ.z, occ.w)) + bias);
+    }
+    // Grazing light fades the shadow in, as the lighting does.
+    return sum / wsum * smoothstep(0.02, 0.2, ndl);
+}
+
 // `a`: casters, `b`: receivers. The colour factor per pixel.
 @fragment
 fn fs_factor(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+    if (P.map.x > 0.5) {
+        if (P.map2.w > 3.5) {
+            let occ = textureLoad(a, vec2<i32>(p.xy), 0);
+            return vec4(min(min(occ.x, occ.y), min(occ.z, occ.w)));
+        }
+        if (P.map2.w > 1.5 && P.map2.w < 2.5) {
+            return vec4(1.0 - 0.8 * map_shadow(p.xy));
+        }
+        if (P.map2.w > 0.5) {
+            return vec4(map_shadow(p.xy));
+        }
+        return vec4(mix(1.0, P.scale.x, map_shadow(p.xy)));
+    }
     let rv = textureLoad(b, vec2<i32>(p.xy), 0);
     let radius = soft_radius();
     if (radius > 0.0) {

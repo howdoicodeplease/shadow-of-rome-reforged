@@ -619,6 +619,7 @@ fn work_casters(
                 flatten,
                 group,
                 everywhere: attr & 2 == 0,
+                scene: Some(Camera { wc: *scene_wc, ws: *scene_ws, offset: [0.0; 2], fog_scale: 0.0 }),
             });
         }
     }

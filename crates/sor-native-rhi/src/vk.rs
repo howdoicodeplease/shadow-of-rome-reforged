@@ -1008,7 +1008,7 @@ impl VkNative {
                 self.fx_draws(&ctx, &target.t, set, &mut draws, &mut w);
             }
             if let Item::Shadows(set) = item {
-                self.shadow_draws(&ctx, &target.t, color_view, set, &mut draws, &mut w);
+                self.shadow_draws(&ctx, &target.t, color_view, depth_view, set, &mut draws, &mut w);
             }
         }
         if draws.is_empty() && self.uploads.is_empty() {
