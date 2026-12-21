@@ -46,6 +46,12 @@ pub(crate) fn gs_blend(alpha: u64) -> Option<FxBlend> {
         // (Cs - Cd) * C + Cs is not linear in wgpu terms; (Cd - Cs) * C + Cs
         // = Cs * (1 - C) + Cd * C.
         (1, 0, 0) => f(one_minus_cf, cf, O::Add),
+        // (0 - Cd) * C + Cd = Cd * (1 - C): darkening (campfire smoke).
+        (2, 1, 1) => f(F::Zero, one_minus_cf, O::Add),
+        // Cd * C + Cs, Cd * C, Cs * (1 - C).
+        (1, 2, 0) => f(F::One, cf, O::Add),
+        (1, 2, 2) => f(F::Zero, cf, O::Add),
+        (2, 0, 0) => f(one_minus_cf, F::Zero, O::Add),
         // Cs (A - B = Cs - 0, C = 1 is the D = Cs form's degenerate) and
         // plain copies.
         (0, 0, 0) | (1, 1, 0) | (2, 2, 0) => f(F::One, F::Zero, O::Add),
@@ -337,5 +343,6 @@ mod tests {
         assert_eq!(gs_blend(0x80_0000_0068).map(|b| (b.src, b.dst)), Some((F::Constant, F::One)));
         // Cd - Cs * As
         assert_eq!(gs_blend(0x42).map(|b| b.op), Some(gpu::BlendOperation::ReverseSubtract));
+        assert_eq!(gs_blend(0x46).map(|b| (b.src, b.dst)), Some((F::Zero, F::OneMinusSrcAlpha)));
     }
 }

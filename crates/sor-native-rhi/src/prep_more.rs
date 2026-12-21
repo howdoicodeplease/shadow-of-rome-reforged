@@ -169,6 +169,11 @@ pub fn gs_blend(alpha: u64) -> Option<FxBlend> {
         (0, 2, 2) => f(cf, F::Zero, Op::Add),
         (2, 0, 1) => f(cf, F::One, Op::ReverseSubtract),
         (1, 0, 0) => f(one_minus_cf, cf, Op::Add),
+        // (0 - Cd) * C + Cd = Cd * (1 - C): darkening (campfire smoke).
+        (2, 1, 1) => f(F::Zero, one_minus_cf, Op::Add),
+        (1, 2, 0) => f(F::One, cf, Op::Add),
+        (1, 2, 2) => f(F::Zero, cf, Op::Add),
+        (2, 0, 0) => f(one_minus_cf, F::Zero, Op::Add),
         (0, 0, 0) | (1, 1, 0) | (2, 2, 0) => f(F::One, F::Zero, Op::Add),
         (0, 0, 1) | (1, 1, 1) | (2, 2, 1) => f(F::Zero, F::One, Op::Add),
         _ => None,
@@ -395,6 +400,7 @@ mod tests {
             Some((Factor::Constant, Factor::One))
         );
         assert_eq!(gs_blend(0x42).map(|b| b.op), Some(Op::ReverseSubtract));
+        assert_eq!(gs_blend(0x46).map(|b| (b.src, b.dst)), Some((Factor::Zero, Factor::OneMinusSrcAlpha)));
     }
 
     #[test]

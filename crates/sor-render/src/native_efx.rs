@@ -77,7 +77,7 @@ fn blend_ok(alpha: u64) -> bool {
     c <= 2
         && matches!(
             (a, b, d),
-            (0, 1, 1) | (0, 2, 1) | (0, 2, 2) | (2, 0, 1) | (1, 0, 0) | (0, 0, 0) | (1, 1, 0) | (2, 2, 0) | (0, 0, 1) | (1, 1, 1) | (2, 2, 1)
+            (0, 1, 1) | (0, 2, 1) | (0, 2, 2) | (2, 0, 1) | (1, 0, 0) | (2, 1, 1) | (1, 2, 0) | (1, 2, 2) | (2, 0, 0) | (0, 0, 0) | (1, 1, 0) | (2, 2, 0) | (0, 0, 1) | (1, 1, 1) | (2, 2, 1)
         )
 }
 
@@ -336,7 +336,7 @@ mod tests {
     #[test]
     fn common_effect_blends_are_supported() {
         // (Cs - Cd) * As + Cd, Cs * As + Cd, Cd - Cs * As.
-        assert!(blend_ok(0x44) && blend_ok(0x48) && blend_ok(0x42));
+        assert!(blend_ok(0x44) && blend_ok(0x48) && blend_ok(0x42) && blend_ok(0x46));
         // (Cs - 0) * As + 0 is fine; C = 3 is not a GS form.
         assert!(!blend_ok(0x34));
     }
