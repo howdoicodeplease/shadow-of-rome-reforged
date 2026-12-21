@@ -123,6 +123,14 @@ impl Source {
     }
 }
 
+/// Uploads on a page another upload writes stay when none of their 256-byte
+/// blocks was written (`SOR_TEX_STORE_BLOCKS=0`: the whole page goes, as
+/// before, and palettes beside a re-sent one are read from GS memory).
+fn block_level() -> bool {
+    static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *B.get_or_init(|| std::env::var("SOR_TEX_STORE_BLOCKS").map_or(true, |v| v.trim() != "0"))
+}
+
 /// Formats whose stored value is exactly what a read in the same format
 /// returns (no depth formats: their block order differs).
 fn storable(p: u8) -> bool {
@@ -141,9 +149,14 @@ pub struct Store {
     /// Write generation every page had right after the last whole-memory
     /// load (snapshot, dump), if any.
     loaded_gen: Option<u32>,
+    /// After a load: per page, the generation it had when every change
+    /// since the load was a kept upload (one of `written`'s blocks).
+    clean: Vec<u32>,
+    /// After a load: 256-byte blocks kept uploads wrote since.
+    written: Vec<bool>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Pending {
     dbp: u32,
     dbw: u32,
@@ -153,6 +166,8 @@ struct Pending {
     w: u32,
     h: u32,
     need: usize,
+    /// Its pages' generations before it (after a load only).
+    gens_before: Vec<(usize, u32)>,
 }
 
 /// Bytes the store may hold; past it the oldest half of every list goes
@@ -291,7 +306,12 @@ impl Store {
         let bits = u64::from(w) * u64::from(h) * u64::from(psm::transfer_bpp(p));
         let need = bits.div_ceil(8) as usize;
         self.drop_stale(p, dbp, dbw, x0, y0, w, h, mem);
-        self.pending = Some((Pending { dbp, dbw, psm: p, x0, y0, w, h, need }, Vec::with_capacity(need)));
+        let gens_before = if self.loaded_gen.is_some() {
+            LocalMemory::pages_covered(p, dbp, dbw.max(1), x0, y0, w, h).into_iter().map(|pg| (pg, mem.page_gen(pg))).collect()
+        } else {
+            Vec::new()
+        };
+        self.pending = Some((Pending { dbp, dbw, psm: p, x0, y0, w, h, need, gens_before }, Vec::with_capacity(need)));
     }
 
     /// The transfer in progress will not be whole (restored mid-way).
@@ -312,6 +332,18 @@ impl Store {
         let Some((p, buf)) = self.pending.take() else { return };
         if buf.len() < p.need {
             return;
+        }
+        // After a load: the pages stay importable outside its blocks.
+        if self.loaded_gen.is_some() && !self.clean.is_empty() {
+            let n = self.written.len();
+            for b in crate::mem::blocks_covered(p.psm, p.dbp, p.dbw.max(1), p.x0, p.y0, p.w, p.h) {
+                self.written[b as usize % n] = true;
+            }
+            for &(pg, g) in &p.gens_before {
+                if self.clean[pg % PAGES] == g {
+                    self.clean[pg % PAGES] = mem.page_gen(pg);
+                }
+            }
         }
         let pages: Vec<(usize, u32)> = LocalMemory::pages_covered(p.psm, p.dbp, p.dbw.max(1), p.x0, p.y0, p.w, p.h)
             .into_iter()
@@ -364,6 +396,8 @@ impl Store {
         self.bytes = 0;
         self.pending = None;
         self.loaded_gen = Some(mem.page_gen(0));
+        self.clean = if block_level() { (0..PAGES).map(|p| mem.page_gen(p)).collect() } else { Vec::new() };
+        self.written = if block_level() { vec![false; 16384] } else { Vec::new() };
     }
 
     fn insert(&mut self, up: Upload, mem: &LocalMemory) {
@@ -384,6 +418,10 @@ impl Store {
             }
         }
         let mut freed = 0;
+        // The 256-byte blocks the new upload wrote (worked out when an
+        // older upload shares one of its pages).
+        let mut new_blocks: Option<Vec<u32>> = None;
+        let block_level = block_level();
         for (&k, list) in self.by_base.iter_mut() {
             list.retain_mut(|u| {
                 if !u.pages.iter().any(|&(p, _)| hit[p % PAGES]) {
@@ -394,8 +432,21 @@ impl Store {
                 // it covers whole is gone.
                 let same = k == key && u.dbw == up.dbw;
                 let hidden = up.x0 <= u.x0 && up.y0 <= u.y0 && u.x0 + u.w <= up.x0 + up.w && u.y0 + u.h <= up.y0 + up.h;
+                // Another buffer on a shared page (a palette next to the
+                // one a screen effect re-sends every frame): untouched when
+                // no block of it was written.
+                let apart = !same
+                    && block_level
+                    && {
+                        let nb = new_blocks.get_or_insert_with(|| {
+                            crate::mem::blocks_covered(up.psm, up.dbp, up.dbw.max(1), up.x0, up.y0, up.w, up.h)
+                        });
+                        crate::mem::blocks_covered(u.psm, u.dbp, u.dbw.max(1), u.x0, u.y0, u.w, u.h)
+                            .iter()
+                            .all(|b| nb.binary_search(b).is_err())
+                    };
                 // Its own other pages must still be as it left them.
-                if same && !hidden && u.pages.iter().all(|&(p, g)| hit[p % PAGES] || mem.page_gen(p) == g) {
+                if ((same && !hidden) || apart) && u.pages.iter().all(|&(p, g)| hit[p % PAGES] || mem.page_gen(p) == g) {
                     let mut v = (**u).clone_meta();
                     for e in &mut v.pages {
                         e.1 = mem.page_gen(e.0);
@@ -465,7 +516,14 @@ impl Store {
         }
         let pages = LocalMemory::pages_covered(p, bp, bw, x, y, w, h);
         if !pages.iter().all(|&pg| mem.page_gen(pg) == g) {
-            return None;
+            // Pages that only kept uploads changed since: fine when none
+            // of them wrote this texture's blocks.
+            let clean = !self.clean.is_empty()
+                && pages.iter().all(|&pg| mem.page_gen(pg) == self.clean[pg % PAGES])
+                && crate::mem::blocks_covered(p, bp, bw, x, y, w, h).iter().all(|&b| !self.written[b as usize % self.written.len()]);
+            if !clean {
+                return None;
+            }
         }
         let bpp = psm::transfer_bpp(p);
         let mut data = vec![0u8; (u64::from(w) * u64::from(h) * u64::from(bpp)).div_ceil(8) as usize];
@@ -493,7 +551,7 @@ impl Store {
             h,
             data: data.into(),
             serial: next_serial(),
-            pages: pages.into_iter().map(|pg| (pg, g)).collect(),
+            pages: pages.into_iter().map(|pg| (pg, mem.page_gen(pg))).collect(),
             imported: true,
         });
         self.bytes += up.data.len();
@@ -663,6 +721,22 @@ mod tests {
         upload(&mut gs, psm::CT32, 0, 1, 32, 0, 32, 32, 2);
         assert!(same_as_memory(&mut gs, psm::CT32, 0, 1, 32, 32));
         assert!(same_as_memory(&mut gs, psm::CT32, 0, 1, 64, 32));
+    }
+
+    #[test]
+    fn palettes_beside_a_resent_one_stay() {
+        // Two 16x16 CT32 palettes in one page (blocks 0x1ee4 and 0x1efc):
+        // re-sending the second keeps the first.
+        let mut gs = Gs::new();
+        upload(&mut gs, psm::CT32, 0x1ee4, 1, 0, 0, 16, 16, 1);
+        upload(&mut gs, psm::CT32, 0x1efc, 1, 0, 0, 16, 16, 2);
+        upload(&mut gs, psm::CT32, 0x1efc, 1, 0, 0, 16, 16, 3);
+        assert!(gs.store.find(psm::CT32, 0x1ee4, 1, 0, 0, 16, 16, &gs.mem.clone()).is_some());
+        assert!(same_as_memory(&mut gs, psm::CT32, 0x1ee4, 1, 16, 16));
+        // One written over in part goes.
+        upload(&mut gs, psm::CT32, 0x1ee4, 1, 0, 0, 8, 8, 4);
+        upload(&mut gs, psm::T8, 0x1ee4, 1, 0, 0, 16, 16, 5);
+        assert!(gs.store.find(psm::CT32, 0x1ee4, 1, 0, 0, 16, 16, &gs.mem.clone()).is_none());
     }
 
     #[test]
