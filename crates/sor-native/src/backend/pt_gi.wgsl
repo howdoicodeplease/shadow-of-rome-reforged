@@ -122,7 +122,11 @@ fn gi_initial(@builtin(global_invocation_id) id: vec3<u32>) {
             }
         }
     }
-    let skip = reused && pt_flag(PT_GI_HALF) && ((u32(p.x + p.y) + pt.counts2.z) & 1u) == 1u;
+    // Which half traces this frame: 8x8 blocks (a whole warp/wave skips
+    // or traces together; a per-pixel checkerboard left half of every
+    // warp idle and saved little), or the old per-pixel checkerboard.
+    let cell = select((u32(p.x) >> 3u) + (u32(p.y) >> 3u), u32(p.x + p.y), pt_flag(PT_GI_HALF_PIXEL));
+    let skip = reused && pt_flag(PT_GI_HALF) && ((cell + pt.counts2.z) & 1u) == 1u;
     let paths = select(max(pt.counts2.x, 1u), 0u, skip);
     for (var k = 0u; k < paths; k += 1u) {
         let dir = rt_cosine_dir(s.n, pt_blue2());

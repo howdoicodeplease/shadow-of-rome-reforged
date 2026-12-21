@@ -317,6 +317,7 @@ const FLAG_GI_VIS_EACH: u32 = 64;
 const FLAG_GI_HALF: u32 = 128;
 /// The radiance cache also keeps characters and props (`SOR_PT_SHARC_ALL=1`, before Dec 21).
 const FLAG_SHARC_ALL: u32 = 256;
+const FLAG_GI_HALF_PIXEL: u32 = 512;
 
 /// F1 > Display > "Bounce light rays" (path tracing): Half per frame (on)
 /// traces new bounce rays for alternate pixels each frame, the rest keep
@@ -335,6 +336,13 @@ pub fn gi_half_on() -> bool {
         _ => None,
     })
     .unwrap_or_else(|| GI_HALF.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// SOR_PT_GI_HALF_PATTERN=pixel: the old per-pixel checkerboard for the
+/// bounce rays at half per frame (default 8x8 blocks: whole warps skip).
+fn gi_half_pixel() -> bool {
+    static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENV.get_or_init(|| std::env::var("SOR_PT_GI_HALF_PATTERN").is_ok_and(|v| v == "pixel"))
 }
 
 /// SOR_PT_GI_VIS=each: old GI spatial reuse with one shadow ray per
@@ -799,7 +807,7 @@ impl PtView {
         gpu.write_buffer(self.frame_buf, 0, bytemuck::bytes_of(&frame));
         let mut flags = 0;
         let sharc = s.sharc && sharc_on();
-        for (on, bit) in [(s.restir, FLAG_RESTIR), (s.multi_bounce, FLAG_FEEDBACK), (s.denoise, FLAG_DENOISE), (sharc, FLAG_SHARC), (s.blue_noise && blue_noise_on(), FLAG_BLUE), (s.restir && s.spec_reuse && spec_reuse_on(), FLAG_SPEC_REUSE), (gi_vis_each(), FLAG_GI_VIS_EACH), (s.restir && gi_half_on(), FLAG_GI_HALF), (sharc_all(), FLAG_SHARC_ALL)] {
+        for (on, bit) in [(s.restir, FLAG_RESTIR), (s.multi_bounce, FLAG_FEEDBACK), (s.denoise, FLAG_DENOISE), (sharc, FLAG_SHARC), (s.blue_noise && blue_noise_on(), FLAG_BLUE), (s.restir && s.spec_reuse && spec_reuse_on(), FLAG_SPEC_REUSE), (gi_vis_each(), FLAG_GI_VIS_EACH), (s.restir && gi_half_on(), FLAG_GI_HALF), (sharc_all(), FLAG_SHARC_ALL), (gi_half_pixel(), FLAG_GI_HALF_PIXEL)] {
             if on {
                 flags |= bit;
             }
