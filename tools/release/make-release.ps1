@@ -22,6 +22,10 @@ $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' |
 $lib = Join-Path $root 'dlss-sdk\lib\Windows_x86_64\x64\nvsdk_ngx_d.lib'
 $Dlss = (-not $NoDlss) -and (Test-Path $lib)
 if (-not $NoDlss -and -not $Dlss) { Write-Warning "dlss-sdk not found: building WITHOUT DLSS ($lib)" }
+# DLSS frame generation (Streamline) and the FSR / XeSS / OpenXR runtime
+# libraries are bundled when their SDK folders are present.
+$slBin = Join-Path $root 'streamline-sdk\bin\x64'
+$Streamline = $Dlss -and (Test-Path (Join-Path $slBin 'sl.interposer.dll'))
 $name = "ShadowOfRome-Reforged-v$version-windows-x64"
 if (-not $Dlss) { $name += '-nodlss' }
 $dist = Join-Path $root 'dist'
@@ -34,10 +38,15 @@ $cargo = 'cargo'
 if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { $cargo = Join-Path $env:USERPROFILE '.cargo\bin\cargo.exe' }
 if (-not $NoBuild) {
     $cargoArgs = @('build', '--release', '-p', 'reforged', '--locked')
+    # Online co-op through Steam's relay (steam_api64.dll is loaded only when
+    # going online; it is NOT in the zip: Valve's SDK terms).
+    $features = @('steam')
     if ($Dlss) {
         $env:DLSS_SDK = Join-Path $root 'dlss-sdk'
-        $cargoArgs += @('--features', 'dlss')
+        $features += 'dlss'
     }
+    if ($Dlss -and $Streamline) { $features += 'dlssg' }
+    $cargoArgs += @('--features', ($features -join ','))
     Write-Host "cargo $($cargoArgs -join ' ')"
     & $cargo @cargoArgs
     if ($LASTEXITCODE -ne 0) { throw 'build failed' }
@@ -71,6 +80,31 @@ foreach ($f in 'generate.bat', 'generate_wide_art.py', 'keep.csv', 'requirements
 if ($Dlss) {
     Put 'dlss-sdk\lib\Windows_x86_64\rel\nvngx_dlss.dll' 'nvngx_dlss.dll'
     Put 'dlss-sdk\LICENSE.txt' 'licenses\NVIDIA-DLSS-SDK-LICENSE.txt'
+    # Ray Reconstruction (path tracing denoiser).
+    if (Test-Path 'dlss-sdk\lib\Windows_x86_64\rel\nvngx_dlssd.dll') { Put 'dlss-sdk\lib\Windows_x86_64\rel\nvngx_dlssd.dll' 'nvngx_dlssd.dll' }
+}
+if ($Streamline) {
+    foreach ($d in 'sl.interposer.dll', 'sl.common.dll', 'sl.dlss_g.dll', 'sl.reflex.dll', 'sl.pcl.dll', 'nvngx_dlssg.dll', 'NvLowLatencyVk.dll') {
+        if (Test-Path (Join-Path $slBin $d)) { Put "streamline-sdk\bin\x64\$d" $d }
+    }
+    Put 'streamline-sdk\license.txt' 'licenses\NVIDIA-Streamline-LICENSE.txt'
+}
+# AMD FSR 4 / 3.1 (MIT-style binary licence).
+if (Test-Path 'fsr-sdk\amd_fidelityfx_loader_vk.dll') {
+    foreach ($d in 'amd_fidelityfx_loader_vk.dll', 'amd_fidelityfx_loader_dx12.dll', 'amd_fidelityfx_upscaler_vk.dll', 'amd_fidelityfx_upscaler_dx12.dll') {
+        if (Test-Path "fsr-sdk\$d") { Put "fsr-sdk\$d" $d }
+    }
+    Put 'fsr-sdk\LICENSE.md' 'licenses\AMD-FidelityFX-LICENSE.md'
+}
+# Intel XeSS (Intel Simplified Software License).
+if (Test-Path 'xess-sdk\libxess.dll') {
+    Put 'xess-sdk\libxess.dll' 'libxess.dll'
+    Put 'xess-sdk\LICENSE.txt' 'licenses\Intel-XeSS-LICENSE.txt'
+}
+# OpenXR loader for VR (Apache-2.0).
+if (Test-Path 'vr\openxr_loader.dll') {
+    Put 'vr\openxr_loader.dll' 'openxr_loader.dll'
+    Put 'vr\LICENSE-openxr-loader.txt' 'licenses\OpenXR-loader-LICENSE.txt'
 }
 
 # 3. Licences of every Rust crate compiled into the exe (from their own
@@ -109,7 +143,7 @@ foreach ($p in $pkgs) {
 Write-Host "  $($pkgs.Count) crates"
 
 # 4. Safety check: only the files above, nothing that looks like game data.
-$allowed = '^(Shadow of Rome\.exe|nvngx_dlss\.dll|README\.txt|RELEASE-NOTES\.md|licenses\\[^\\]+\.(txt|md)|tools\\wide-art\\(generate\.bat|generate_wide_art\.py|keep\.csv|requirements\.txt))$'
+$allowed = '^(Shadow of Rome\.exe|nvngx_dlss\.dll|nvngx_dlssd\.dll|nvngx_dlssg\.dll|NvLowLatencyVk\.dll|sl\.(interposer|common|dlss_g|reflex|pcl)\.dll|amd_fidelityfx_(loader|upscaler)_(vk|dx12)\.dll|libxess\.dll|openxr_loader\.dll|README\.txt|RELEASE-NOTES\.md|licenses\\[^\\]+\.(txt|md)|tools\\wide-art\\(generate\.bat|generate_wide_art\.py|keep\.csv|requirements\.txt))$'
 $bad = '(?i)(SLES_|\.iso$|\.img$|\.bin$|\.pss$|\.elf$|\.png$|\.jpg$|\.wav$|\.m2v$|game\\|mods\\|saves\\|extracted\\|wide-art\\[0-9a-f]{16})'
 foreach ($f in Get-ChildItem -LiteralPath $stage -Recurse -File) {
     $rel = $f.FullName.Substring($stage.Length + 1)

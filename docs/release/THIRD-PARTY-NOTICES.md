@@ -14,6 +14,10 @@ Sony Interactive Entertainment, NVIDIA or any other company named here.
 | Cinzel font (Cinzel Project Authors) | SIL Open Font License 1.1 | `fonts-Cinzel-OFL.txt` |
 | Belleza font (Belleza Project Authors) | SIL Open Font License 1.1 | `fonts-Belleza-OFL.txt` |
 | Controller pictures (from dualsense-tester and Open Joystick Display, altered) | MIT; Open Joystick Display licence | `controller-art-*.txt` |
+| NVIDIA Streamline (`sl.*.dll`) and DLSS Frame Generation (`nvngx_dlssg.dll`), Reflex (`NvLowLatencyVk.dll`), DLSS Ray Reconstruction (`nvngx_dlssd.dll`) | Streamline: MIT; NVIDIA DLLs: NVIDIA RTX SDK licence (see DLSS below) | `NVIDIA-Streamline-LICENSE.txt`, `NVIDIA-DLSS-SDK-LICENSE.txt` |
+| AMD FidelityFX FSR 4 / 3.1 (`amd_fidelityfx_*.dll`) | AMD binary redistribution licence | `AMD-FidelityFX-LICENSE.md` |
+| Intel XeSS (`libxess.dll`) | Intel Simplified Software License | `Intel-XeSS-LICENSE.txt` |
+| Khronos OpenXR loader (`openxr_loader.dll`) | Apache-2.0 | `OpenXR-loader-LICENSE.txt` |
 
 PlayStation, DualSense and DualShock are trademarks of Sony Interactive
 Entertainment; Xbox is a trademark of Microsoft; Nintendo Switch is a
@@ -35,6 +39,11 @@ run on the player's PC under their own licences.
 FFmpeg is run as a separate program and is not linked into Reforged, so
 the GPL does not extend to Reforged; the player receives FFmpeg (with its
 licence and source offer) from its own publisher.
+
+## Not bundled: Steam
+
+Online co-op uses Steam's relay through `steam_api64.dll`, which is not in
+the zip (Valve's Steamworks SDK terms). Everything else works without it.
 
 ## NVIDIA DLSS
 
