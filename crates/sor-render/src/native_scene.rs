@@ -54,6 +54,22 @@ impl Rhi {
         }
     }
 
+    fn mesh_count(&self) -> usize {
+        match self {
+            Rhi::Vk(r) => r.mesh_count(),
+            #[cfg(windows)]
+            Rhi::Dx12(r) => r.mesh_count(),
+        }
+    }
+
+    fn forget_meshes(&mut self, keys: &[MeshKey]) {
+        match self {
+            Rhi::Vk(r) => r.forget_meshes(keys),
+            #[cfg(windows)]
+            Rhi::Dx12(r) => r.forget_meshes(keys),
+        }
+    }
+
     fn upload_stage_mesh(&mut self, k: MeshKey, m: &StageMesh) {
         match self {
             Rhi::Vk(r) => r.upload_stage_mesh(k, m),
@@ -314,6 +330,30 @@ impl Renderer {
                 }
             }
             None => self.scene.pending.append(uploads),
+        }
+    }
+
+    /// Frees meshes a native frame no longer draws (`NativeFrame::forget`)
+    /// on every path that holds them. `SOR_MESH_FORGET=0` keeps them.
+    pub(crate) fn native_forget(&mut self, keys: &[MeshKey]) {
+        if keys.is_empty() || !sor_native::frame::mesh_forget() {
+            return;
+        }
+        if let Some(r) = self.scene.rhi.as_mut() {
+            r.forget_meshes(keys);
+        }
+        if let Some(rt) = self.scene.rt.as_mut() {
+            rt.forget_meshes(keys);
+        }
+        if let Some(be) = self.scene.backend.as_mut() {
+            be.forget_meshes(keys);
+        }
+        self.scene.pending.retain(|(k, _)| !keys.contains(k));
+        self.scene.pending_stage.retain(|(k, _)| !keys.contains(k));
+        static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *TRACE.get_or_init(|| std::env::var_os("SOR_MESH_FORGET_TRACE").is_some()) {
+            let held = self.scene.rhi.as_ref().map_or(0, |r| r.mesh_count());
+            eprintln!("mesh forget: {} keys, {held} meshes held after", keys.len());
         }
     }
 

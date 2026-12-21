@@ -855,6 +855,9 @@ pub struct Renderer {
     /// Native renderer frames by capture frame number, waiting for their
     /// `Command::Native` marks (see `add_native`).
     native: std::collections::BTreeMap<u64, sor_native::NativeFrame>,
+    /// Meshes frames asked to free (`NativeFrame::forget`), by frame:
+    /// freed once no older frame is left to draw (`flush_forget`).
+    forget_wait: Vec<(u64, Vec<sor_native::items::MeshKey>)>,
     /// Frame-buffer areas the CPU wrote since the last present (movie
     /// frames): target key -> (x0, y0, x1, y1) in GS pixels.
     movie_acc: HashMap<u32, [u32; 4]>,
@@ -1234,6 +1237,7 @@ impl Renderer {
             vr: Default::default(),
             fg: Default::default(),
             native: std::collections::BTreeMap::new(),
+            forget_wait: Vec::new(),
             movie_acc: HashMap::new(),
             orphan_writes: Default::default(),
             lowres_px: HashMap::new(),
@@ -4633,6 +4637,32 @@ impl Renderer {
         for t in f.textures.drain(..) {
             self.scene.held.insert(t.id, std::sync::Arc::new(t));
         }
+        if !f.forget.is_empty() {
+            self.forget_wait.push((f.frame, std::mem::take(&mut f.forget)));
+        }
+        self.flush_forget();
+    }
+
+    /// Frees the meshes frames asked to forget once every frame older than
+    /// the asking one is gone (drawn, or dropped): the asking frame and
+    /// later ones never draw them, older ones might.
+    fn flush_forget(&mut self) {
+        if self.forget_wait.is_empty() {
+            return;
+        }
+        let oldest = self.native.first_key_value().map(|(&k, _)| k);
+        let mut done: Vec<sor_native::items::MeshKey> = Vec::new();
+        self.forget_wait.retain_mut(|(f, keys)| {
+            if oldest.is_none_or(|o| o >= *f) {
+                done.append(keys);
+                false
+            } else {
+                true
+            }
+        });
+        if !done.is_empty() {
+            self.native_forget(&done);
+        }
     }
 
     pub fn add_native(&mut self, mut f: sor_native::NativeFrame) {
@@ -4641,10 +4671,14 @@ impl Renderer {
         for t in f.textures.drain(..) {
             self.scene.held.insert(t.id, std::sync::Arc::new(t));
         }
+        if !f.forget.is_empty() {
+            self.forget_wait.push((f.frame, std::mem::take(&mut f.forget)));
+        }
         self.native.insert(f.frame, f);
         while self.native.len() > 16 {
             self.native.pop_first();
         }
+        self.flush_forget();
     }
 
     /// The frame's commands with each native 2D list's draws after its
@@ -4770,8 +4804,13 @@ impl Renderer {
         // Frames two older than this one are done. One older is kept: the
         // game's frame clear and display copy (claimed by capture frame N)
         // come in the stream before frame N-1's scene items.
+        let mut popped = false;
         while self.native.first_key_value().is_some_and(|(&k, _)| k + 1 < frame) {
             self.native.pop_first();
+            popped = true;
+        }
+        if popped {
+            self.flush_forget();
         }
         let Some(item) = self
             .native

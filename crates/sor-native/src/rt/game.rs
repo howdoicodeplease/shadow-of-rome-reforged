@@ -1562,6 +1562,18 @@ impl GameRt {
         self.models.insert(key, ModelGeo { mesh: mesh.clone(), tris });
     }
 
+    /// Drops these meshes (model or level): `NativeFrame::forget`.
+    pub fn forget_meshes(&mut self, keys: &[MeshKey]) {
+        for k in keys {
+            self.models.remove(k);
+            self.stage_src.remove(k);
+            if let Some(old) = self.stages.remove(k) {
+                self.trash.buffers.push(old.vbuf);
+                self.trash.buffers.extend(old.pt_vbuf);
+            }
+        }
+    }
+
     /// A level mesh the renderer received (each once).
     pub fn add_stage_mesh(&mut self, key: MeshKey, mesh: &StageMesh) {
         self.stage_src.insert(key, mesh.clone());

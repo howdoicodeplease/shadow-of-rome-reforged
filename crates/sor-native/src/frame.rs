@@ -54,6 +54,12 @@ pub struct NativeFrame {
     /// again now and then, so a replay starting mid-way has them.
     #[serde(default)]
     pub textures: Vec<crate::crowd::Texture>,
+    /// Meshes (model or level, by key) that neither this frame nor any
+    /// later one draws: the renderer frees them once every frame before
+    /// this one is done (frames reach it ahead of drawing, so a key
+    /// dropped at once could still be drawn by an older frame).
+    #[serde(default)]
+    pub forget: Vec<MeshKey>,
     /// The game's light sources (fires, torches, sun, moon), read from RAM
     /// for the renderer's dynamic lights; empty when that is off.
     #[serde(default)]
@@ -120,6 +126,15 @@ impl NativeFrame {
 }
 
 pub const MAGIC: &[u8; 8] = b"SORNAT1\0";
+
+/// Whether producers may hand the renderer `NativeFrame::forget` lists and
+/// so give every rebuilt mesh a fresh key. `SOR_MESH_FORGET=0` turns it off:
+/// the renderer then keeps every mesh and producers go back to reusing a
+/// small ring of keys (bounded memory, the old way).
+pub fn mesh_forget() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("SOR_MESH_FORGET").is_ok_and(|v| v.trim() == "0"))
+}
 
 pub fn write_header(w: &mut impl Write) -> std::io::Result<()> {
     w.write_all(MAGIC)

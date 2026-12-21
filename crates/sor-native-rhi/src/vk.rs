@@ -548,6 +548,27 @@ impl VkNative {
         self.stage_meshes.contains_key(key)
     }
 
+    /// Frees these meshes (model or level) once the GPU is done with them.
+    /// Model and level meshes held (`SOR_MESH_FORGET_TRACE`).
+    pub fn mesh_count(&self) -> usize {
+        self.meshes.len() + self.stage_meshes.len()
+    }
+
+    pub fn forget_meshes(&mut self, keys: &[MeshKey]) {
+        for &k in keys {
+            if let Some(m) = self.meshes.remove(&k) {
+                self.retire(m);
+                self.forget_mesh(k);
+            }
+            self.prep.model_tris.remove(&k);
+            if let Some(m) = self.stage_meshes.remove(&k) {
+                self.retire(m);
+                self.forget_mesh(k);
+            }
+            self.prep.stage_ranges.remove(&k);
+        }
+    }
+
     pub fn retire_meshes(&mut self, keep: impl Fn(&MeshKey) -> bool) {
         let drop_m: Vec<MeshKey> = self.meshes.keys().filter(|k| !keep(k)).copied().collect();
         for k in drop_m {

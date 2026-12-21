@@ -496,6 +496,14 @@ impl Backend {
         self.stage_meshes.contains_key(key)
     }
 
+    /// Drops these meshes (model or level).
+    pub fn forget_meshes(&mut self, keys: &[MeshKey]) {
+        for k in keys {
+            self.meshes.remove(k);
+            self.stage_meshes.remove(k);
+        }
+    }
+
     /// Drops meshes whose guest memory was reloaded (older generation).
     pub fn retire_meshes(&mut self, keep: impl Fn(&MeshKey) -> bool) {
         self.meshes.retain(|k, _| keep(k));

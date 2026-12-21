@@ -36,6 +36,7 @@ use std::sync::Arc;
 use sor_native::cloth::{self as sim, ClothParams, ClothSet, Collider, V3};
 use sor_native::items::{MeshKey, ModelDraw, ModelMesh, ModelProgram, ModelVertex, PartKey};
 use sor_native::{Item, NativeFrame};
+use sor_native::frame::mesh_forget;
 
 use crate::mem::{Ram, RAM_SIZE};
 
@@ -305,6 +306,9 @@ pub struct ClothPass {
     set: ClothSet,
     /// Each simulated part's own mesh key.
     keys: HashMap<(u32, u32, u32, u32), MeshKey>,
+    /// With `mesh_forget`: each simulated mesh's key of the last frame it
+    /// was sent (a fresh key every frame; the one before is forgotten).
+    live: HashMap<(u32, u32, u32), (MeshKey, u64)>,
     next_key: u32,
     /// World up, voted by every character's hips.
     up: [f32; 3],
@@ -377,6 +381,7 @@ impl ClothPass {
             if !self.set.is_empty() {
                 self.set.clear();
             }
+            frame.forget.extend(self.live.drain().map(|(_, (k, _))| k));
             return;
         }
         self.trace = std::env::var_os("SOR_CLOTH_TRACE").is_some();
@@ -511,6 +516,18 @@ impl ClothPass {
                     }
                     at += m.vertices.len();
                     let next = &mut self.next_key;
+                    if mesh_forget() {
+                        // A fresh key every frame; the last one is freed
+                        // once no frame the renderer keeps draws it.
+                        *next = next.wrapping_add(1);
+                        let ck = MeshKey { addr: CLOTH_ADDR | (*next & 0xffff), generation: CLOTH_GEN ^ (*next >> 16) };
+                        if let Some((old, _)) = self.live.insert((inst, orig.addr, orig.generation), (ck, self.frame)) {
+                            frame.forget.push(old);
+                        }
+                        uploads.push((ck, out));
+                        swap.push((orig, ck));
+                        continue;
+                    }
                     // A key per frame in a ring: the renderer takes a frame's
                     // meshes when it arrives, frames ahead of drawing it, and
                     // a mesh replaced under a key an older frame still draws
@@ -535,6 +552,16 @@ impl ClothPass {
         if self.keys.len() > 60_000 {
             self.keys.clear();
         }
+        // Pieces not simulated this frame (gone, out of view, area left).
+        let now = self.frame;
+        let forget = &mut frame.forget;
+        self.live.retain(|_, (k, at)| {
+            let keep = *at == now;
+            if !keep {
+                forget.push(*k);
+            }
+            keep
+        });
         if self.trace && self.frame % 60 == 0 {
             eprintln!("cloth: {pieces} pieces, {} uploads, up {:?}", uploads.len(), self.up);
         }

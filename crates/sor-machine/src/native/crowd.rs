@@ -27,6 +27,7 @@ use std::sync::{Arc, Mutex};
 use sor_native::crowd::{self as cr, Assets, Card, Mood, Rig};
 use sor_native::items::{Mat4, MeshKey, ModelDraw, ModelProgram, PartKey, StageMesh, TexRef};
 use sor_native::{Item, NativeFrame};
+use sor_native::frame::mesh_forget;
 
 use crate::mem::{Ram, RAM_SIZE};
 
@@ -191,6 +192,9 @@ pub struct CrowdPass {
     /// Keys of card meshes no longer drawn, with the frame they were let
     /// go: reused only after `KEY_REST` frames.
     free_keys: VecDeque<(MeshKey, u64)>,
+    /// Meshes let go this frame, for `NativeFrame::forget` (the renderer
+    /// frees them once no frame it keeps draws them).
+    gone: Vec<MeshKey>,
     /// Picture formats (`TEX0`) of the stands' crowd groups: a group with
     /// fewer cards (a front row) counts when its picture is one of them.
     crowd_tex: HashSet<u64>,
@@ -211,17 +215,36 @@ struct CardMesh {
 /// people under another's joints (long streaks across the stands).
 const KEY_REST: u64 = 120;
 
-/// A card mesh key that rested long enough, else a new one.
-fn card_key(next: &mut u32, free: &mut VecDeque<(MeshKey, u64)>, now: u64) -> MeshKey {
-    match free.front() {
-        Some(&(k, at)) if at + KEY_REST <= now => {
-            free.pop_front();
-            k
+/// A card mesh key that rested long enough, else a new one. With
+/// `mesh_forget` every card mesh gets a key of its own (old ones are
+/// forgotten, never reused); `live` are the keys cards hold now.
+fn card_key(next: &mut u32, free: &mut VecDeque<(MeshKey, u64)>, now: u64, live: &HashSet<MeshKey>) -> MeshKey {
+    if !mesh_forget() {
+        if let Some(&(k, at)) = free.front() {
+            if at + KEY_REST <= now {
+                free.pop_front();
+                return k;
+            }
         }
-        _ => {
-            *next += 1;
-            MeshKey { addr: PERSON_ADDR | (*next & 0xffff), generation: PERSON_GEN }
+    }
+    loop {
+        *next += 1;
+        // The generation marks spectators (RT, ground effects): only the
+        // address counts, so skip keys a card still holds after a wrap.
+        let k = MeshKey { addr: PERSON_ADDR | (*next & 0xffff), generation: PERSON_GEN };
+        if !live.contains(&k) {
+            return k;
         }
+    }
+}
+
+/// A card mesh key no card uses any more: forgotten by the renderer
+/// (`mesh_forget`), else rested and reused.
+fn release(k: MeshKey, now: u64, free: &mut VecDeque<(MeshKey, u64)>, gone: &mut Vec<MeshKey>) {
+    if mesh_forget() {
+        gone.push(k);
+    } else {
+        free.push_back((k, now));
     }
 }
 
@@ -245,6 +268,7 @@ impl Default for CrowdPass {
             card_sent: HashSet::new(),
             bases: HashMap::new(),
             free_keys: VecDeque::new(),
+            gone: Vec::new(),
             crowd_tex: HashSet::new(),
         }
     }
@@ -384,6 +408,12 @@ impl CrowdPass {
     pub fn apply(&mut self, frame: &mut NativeFrame, ram: &Ram) {
         let t0 = std::time::Instant::now();
         self.run(frame, ram);
+        if !self.gone.is_empty() {
+            if self.trace {
+                eprintln!("crowd: forget {} meshes", self.gone.len());
+            }
+            frame.forget.append(&mut self.gone);
+        }
         if self.trace {
             self.cost += t0.elapsed().as_secs_f64();
             if self.frame % 120 == 0 {
@@ -401,14 +431,21 @@ impl CrowdPass {
             self.stage.retain(|_, (_, last)| *last + 1200 >= now);
             let live: HashSet<MeshKey> = self.stage.keys().copied().collect();
             self.cards.retain(|(k, _), _| live.contains(k));
-            self.flats.retain(|k, _| live.contains(k));
+            let gone = &mut self.gone;
+            self.flats.retain(|k, f| {
+                let keep = live.contains(k);
+                if !keep && mesh_forget() {
+                    gone.push(f.key);
+                }
+                keep
+            });
             self.groups.retain(|(k, _), _| live.contains(k));
             self.bases.retain(|(k, _), _| live.contains(k));
-            let free = &mut self.free_keys;
+            let (free, gone) = (&mut self.free_keys, &mut self.gone);
             self.card_meshes.retain(|(k, _), cm| {
                 let keep = live.contains(k);
                 if !keep {
-                    free.push_back((cm.key, now));
+                    release(cm.key, now, free, gone);
                 }
                 keep
             });
@@ -419,6 +456,12 @@ impl CrowdPass {
         let area = rd32(ram, AREA_NO) & 0xffff;
         if !enabled() || !ARENA_STAGES.contains(&(area >> 4)) {
             self.chosen.clear();
+            // Out of the arena: its people and cut stands are let go.
+            if mesh_forget() && !(self.card_meshes.is_empty() && self.flats.is_empty()) {
+                self.gone.extend(self.card_meshes.drain().map(|(_, cm)| cm.key));
+                self.gone.extend(self.flats.drain().map(|(_, f)| f.key));
+                self.card_sent.clear();
+            }
             return;
         }
         // The reference character draw: camera (world to clip), lights,
@@ -628,6 +671,13 @@ impl CrowdPass {
             let mut firsts = firsts;
             firsts.sort();
             if flat.cards != firsts {
+                // Never replace a mesh under a key in use: older frames
+                // still draw the old cut.
+                if mesh_forget() && !flat.cards.is_empty() {
+                    self.gone.push(flat.key);
+                    self.next_flat += 1;
+                    flat.key = MeshKey { addr: FLAT_ADDR | (self.next_flat & 0xffff), generation: FLAT_GEN ^ (self.next_flat >> 16) };
+                }
                 // Later groups first: cutting a group moves only the
                 // vertices after it.
                 let mut copy = (**mesh).clone();
@@ -774,13 +824,18 @@ impl CrowdPass {
         }
         for (mesh, first, _, range, _) in &plans {
             let picks: Vec<usize> = jobs[range.clone()].iter().map(|j| j.pick).collect();
-            let (next, free) = (&mut self.next_card, &mut self.free_keys);
-            let cm = self.card_meshes.entry((*mesh, *first)).or_insert_with(|| CardMesh { key: card_key(next, free, now), picks: Vec::new(), joints: Vec::new() });
+            let live: HashSet<MeshKey> = if self.card_meshes.contains_key(&(*mesh, *first)) && self.card_meshes[&(*mesh, *first)].picks == picks {
+                HashSet::new()
+            } else {
+                self.card_meshes.values().map(|c| c.key).collect()
+            };
+            let (next, free, gone) = (&mut self.next_card, &mut self.free_keys, &mut self.gone);
+            let cm = self.card_meshes.entry((*mesh, *first)).or_insert_with(|| CardMesh { key: card_key(next, free, now, &live), picks: Vec::new(), joints: Vec::new() });
             if cm.picks != picks {
                 // Never replace a mesh under a key in use: a new key.
                 if !cm.picks.is_empty() {
-                    free.push_back((cm.key, now));
-                    cm.key = card_key(next, free, now);
+                    release(cm.key, now, free, gone);
+                    cm.key = card_key(next, free, now, &live);
                 }
                 cm.picks = picks;
                 cm.joints.clear();
