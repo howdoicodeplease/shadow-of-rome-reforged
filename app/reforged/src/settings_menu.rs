@@ -5070,7 +5070,7 @@ fn help(item: Item, ctx: &Ctx) -> String {
         }
         Item::GfxPreset => "Original: the PS2 picture, every enhancement off. Full Remake: every enhancement on: remastered textures, the PC renderer and HUD, ray tracing and fire lights, materials and detailed models, the 3D crowd, cloth, foliage, embers, the PC title screen and HD movies. Changing any row they set makes it Custom.".into(),
         Item::GfxQuality => "How much of the costly work the Full Remake does. Low: no ray tracing. Medium: ray-traced shadows, fog, fire lights. High: full ray tracing, longer draw distance, more bodies and blood. Very High: path tracing and the longest draw distance. Picking one turns the Full Remake on.".into(),
-        Item::FxPreset => "Sets every effect at once. Clean: all off. Original: as the game drew them. Modern: sharp new versions where there are some.".into(),
+        Item::FxPreset => "Sets every effect at once. Clean: all off. Original: as the game drew them. Modern: sharp new versions where there are some. Remake: the Full Remake's look, none of the game's old full-screen filters (the remake's own tone mapping, glare, fog and motion blur replace them), only heat shimmer and water ripples kept.".into(),
         Item::PadRow(id) => pad::row(id).help.into(),
         Item::ExRow(id) => crate::modern::row(id).help.into(),
         Item::CheatRow(id) => crate::cheats::Cheats::help(id),

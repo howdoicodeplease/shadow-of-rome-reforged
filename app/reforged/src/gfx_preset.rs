@@ -3,7 +3,9 @@
 //! - **Style**: Original (the PS2 picture: every enhancement off) or Full
 //!   Remake (every enhancement on: remastered textures, the PC renderer and
 //!   HUD, ray tracing, materials, detailed models, crowd, cloth, foliage,
-//!   the PC title screen, HD movies...).
+//!   the PC title screen, HD movies...). The game's own PS2 full-screen
+//!   filters stay off in the remake (effects preset Remake): its tone
+//!   mapping, glare, fog and motion blur replace them.
 //! - **Quality** (Full Remake only): Low, Medium, High, Very High: how much
 //!   of the costly work (ray tracing, path tracing, fog, draw distance,
 //!   parallax) the remake does.
@@ -234,7 +236,7 @@ fn values(l: Level) -> Sig {
         sweat: 1,
         world: (true, true, 0, 0, true),
         inbetween: true,
-        fx: FxPreset::Modern,
+        fx: FxPreset::Remake,
         parallax: 1,
         dist: 150,
         ..orig

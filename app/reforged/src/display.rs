@@ -43,6 +43,13 @@ pub enum FxPreset {
     /// smoothing, glow, film grain, colour grading), the game's own for the
     /// rest, no afterimage smear.
     Modern,
+    /// The Full Remake's look: none of the game's PS2 full-screen filters
+    /// (its glow, glare, haze, mist, blur, grain, gamma and grading were
+    /// made for a blurry 480i TV and smear a sharp picture). The remake's
+    /// own replacements do those jobs: TAA, tone mapping and auto
+    /// exposure, lens glare, fog and light shafts, motion blur. Only the
+    /// local distortions stay: heat shimmer over fires and water ripples.
+    Remake,
     Custom,
 }
 
@@ -50,13 +57,14 @@ pub enum FxPreset {
 const HAS_MODERN: [Effect; 4] = [Effect::EdgeSmoothing, Effect::Bloom, Effect::FilmGrain, Effect::ColourGrading];
 
 impl FxPreset {
-    pub const CHOICES: [FxPreset; 3] = [FxPreset::Clean, FxPreset::Original, FxPreset::Modern];
+    pub const CHOICES: [FxPreset; 4] = [FxPreset::Clean, FxPreset::Original, FxPreset::Modern, FxPreset::Remake];
 
     pub fn name(self) -> &'static str {
         match self {
             FxPreset::Clean => "clean",
             FxPreset::Original => "original",
             FxPreset::Modern => "modern",
+            FxPreset::Remake => "remake",
             FxPreset::Custom => "custom",
         }
     }
@@ -66,6 +74,7 @@ impl FxPreset {
             FxPreset::Clean => "Clean",
             FxPreset::Original => "Original",
             FxPreset::Modern => "Modern",
+            FxPreset::Remake => "Remake",
             FxPreset::Custom => "Custom",
         }
     }
@@ -87,9 +96,17 @@ impl FxPreset {
                 }),
                 [true; GAME_FX.len()],
             ),
+            FxPreset::Remake => (
+                [EffectMode::Off; Effect::ALL.len()],
+                GAME_FX.map(|g| REMAKE_GAME_FX.contains(&g.key)),
+            ),
         }
     }
 }
+
+/// The game's own screen effects the Remake preset keeps: local
+/// distortions with no remake replacement, not whole-picture filters.
+const REMAKE_GAME_FX: [&str; 2] = ["heat_shimmer", "water_ripples"];
 
 pub const GAME_FX: [GameFx; 7] = {
     use sor_machine::screen_fx::Kind as K;
@@ -2259,6 +2276,16 @@ ambient_occlusion = ray-traced
         assert_eq!(d.effect(Effect::Afterimage), EffectMode::Off);
         d.set_effect(Effect::FilmGrain, EffectMode::Off);
         assert_eq!(d.preset(), FxPreset::Custom);
+        // Remake: none of the game's full-screen filters, only its local
+        // distortions (heat shimmer, water ripples).
+        d.apply_preset(FxPreset::Remake);
+        assert_eq!(d.preset(), FxPreset::Remake);
+        assert!(d.effects.iter().all(|&m| m == EffectMode::Off));
+        let on: Vec<&str> = GAME_FX.iter().zip(d.game_fx).filter(|x| x.1).map(|x| x.0.key).collect();
+        assert_eq!(on, ["heat_shimmer", "water_ripples"]);
+        let mut back = Display::load(Path::new("no-such-folder-presets"));
+        back.parse("effects_format = 2\neffects_preset = remake\nheat_shimmer = on\nwater_ripples = on\n");
+        assert_eq!(back.preset(), FxPreset::Remake);
         // Old files: every effect off and the game switches on = Clean.
         let mut d = Display::load(Path::new("no-such-folder-presets"));
         d.parse("effects_format = 2\nbloom = off\nglare = on\nmist = on\n");
