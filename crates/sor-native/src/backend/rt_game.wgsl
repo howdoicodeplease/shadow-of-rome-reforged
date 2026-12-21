@@ -300,6 +300,13 @@ fn fs_comp(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             kept = kept + d * vis;
         }
         keep = kept / max(total, 1e-3);
+        // Flag 512 (Full style): the game's character lights leave out the
+        // sky (no ambient at all with the world's lights), so blocking them
+        // took the light the sky still gives and characters in shade went
+        // near black. As on the level, only the sun's share (tune0.x) goes.
+        if (flags & 512u) != 0u {
+            keep = 1.0 - c.tune0.x * (1.0 - keep);
+        }
         // Skin scattering (flag 128; 256 = strong): light goes in under the
         // skin and comes out a little way off, red furthest, so shadow
         // edges on skin are soft and warm. Each light's traced visibility

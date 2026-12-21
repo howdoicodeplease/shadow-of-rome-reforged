@@ -1086,6 +1086,13 @@ pub fn eye_of(ws: &Mat4) -> Option<[f32; 3]> {
     Some(out)
 }
 
+/// `SOR_RT_SHADE=old`: Full style's shade as before Dec 21 (sun share 0.75,
+/// characters in shade lose all of the game's light).
+fn shade_old() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("SOR_RT_SHADE").is_ok_and(|v| v == "old"))
+}
+
 /// `SOR_RT_SHINY=old`: every part with the game's specular pass traced as
 /// 85% metal (before Dec 21).
 fn shiny_old() -> bool {
@@ -1380,7 +1387,16 @@ impl GameRt {
                 floor: 0.75,
                 gi: (b.gi * 2.0).min(1.0),
                 character_shadows: 1.0,
-                sun_share: b.sun_share.max(0.75),
+                // The sun's share of the level's light, which its shadow
+                // takes: 0.4 gives the arena's shade the brightness path
+                // tracing finds there (shade / sunlit 0.54 against 0.53);
+                // 0.75 left shade at a fifth, dark and oversaturated after
+                // tone mapping (`SOR_RT_SHADE=old`; `SOR_RT_FULL_SUN=x`).
+                sun_share: match std::env::var("SOR_RT_FULL_SUN").ok().and_then(|v| v.parse().ok()) {
+                    Some(v) => v,
+                    None if shade_old() => b.sun_share.max(0.75),
+                    None => 0.4,
+                },
                 ..b
             }
         } else {
@@ -2667,6 +2683,10 @@ impl GameRt {
         // (washed rooms purple; now luminance plus a mild tint).
         if std::env::var("SOR_RT_GI_TINT").is_ok_and(|v| v == "old") {
             flags |= 64;
+        }
+        // Full style: characters in shade keep the sky's share (flag 512).
+        if self.full && !shade_old() {
+            flags |= 512;
         }
         let mut light_dir = [[0.0f32; 4]; 3];
         let mut light_col = [[0.0f32; 4]; 3];
