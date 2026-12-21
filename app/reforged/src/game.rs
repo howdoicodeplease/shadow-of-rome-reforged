@@ -2595,6 +2595,7 @@ impl Game {
                             // (counted in flight from here).
                             gate.enter_below(usize::MAX);
                         }
+                        let job_start = Instant::now();
                         let _leave = GateLeave(gate);
                         let lock = |t: &Arc<std::sync::Mutex<crate::gpu_timer::GpuTimer>>| {
                             t.lock().unwrap_or_else(|e| e.into_inner()).begin()
@@ -2606,6 +2607,7 @@ impl Game {
                             r.before_frame(&fr.commands);
                         }
                         r.execute(&fr.commands, &fr.mem);
+                        let executed = Instant::now();
                         if keep {
                             // Shown at once as without in-between frames,
                             // and kept: until the next game frame the
@@ -2616,9 +2618,15 @@ impl Game {
                             // is behind (a job waits behind this one).
                             let behind = queue.load(std::sync::atomic::Ordering::Acquire) > 1;
                             let replayable = r.can_replay() && !behind;
-                            let _ = tx.send((r.present_kept(), replayable, submitted));
+                            let kept = Instant::now();
+                            let pic = r.present_kept();
+                            job_lat(submitted, job_start, executed, kept);
+                            let _ = tx.send((pic, replayable, submitted));
                         } else {
-                            let _ = tx.send((r.present(&fr.priv_regs, &fr.mem), false, submitted));
+                            let kept = Instant::now();
+                            let pic = r.present(&fr.priv_regs, &fr.mem);
+                            job_lat(submitted, job_start, executed, kept);
+                            let _ = tx.send((pic, false, submitted));
                         }
                         if let (Some(t), Some(s)) = (&timer, slot) {
                             t.lock().unwrap_or_else(|e| e.into_inner()).end(s);
@@ -4225,7 +4233,10 @@ impl ApplicationHandler for Game {
                 self.modern_focus(false);
             }
             WindowEvent::Focused(true) => self.modern_focus(true),
-            WindowEvent::RedrawRequested => self.redraw(),
+            WindowEvent::RedrawRequested => {
+                self.redraw();
+                self.rprof.end();
+            }
             _ => {}
         }
     }
@@ -4240,10 +4251,12 @@ impl ApplicationHandler for Game {
     }
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        let hook = Instant::now();
         self.perf_test_step(el);
         self.online_test_step(el);
         self.options_test_step(el);
         self.settings_test_step(el);
+        self.rprof.sums[RP_WAITHOOK] += hook.elapsed();
         let Some(gpu) = &self.gpu else { return };
         // The frame cap: sleep (still taking input) until close to the
         // next frame's time; the pacer spins the last stretch.
@@ -4919,7 +4932,14 @@ const RP_PICTURES: usize = 1;
 const RP_INBETWEEN: usize = 2;
 const RP_UI: usize = 3;
 const RP_PREPARE: usize = 4;
-const RP_NAMES: [&str; 5] = ["ticks", "pictures", "in-betweens", "ui", "prepare"];
+/// From the prepare mark to the end of `redraw` (acquire, overlays, show).
+const RP_TAIL: usize = 5;
+/// From the end of one redraw to the start of the next (the event loop,
+/// other window and device events, `about_to_wait`).
+const RP_OUTSIDE: usize = 6;
+/// `about_to_wait`'s own work (part of outside).
+const RP_WAITHOOK: usize = 7;
+const RP_NAMES: [&str; 8] = ["ticks", "pictures", "in-betweens", "ui", "prepare", "tail", "outside", "(of which about_to_wait)"];
 
 /// Main-loop wall time per window redraw, by phase: what keeps the loop
 /// from going round (a slow loop shows few in-between frames). The rest
@@ -4931,7 +4951,9 @@ struct RedrawProf {
     since: Option<Instant>,
     prev_start: Option<Instant>,
     last: Option<Instant>,
-    sums: [Duration; 5],
+    sums: [Duration; 8],
+    /// End of the latest redraw (`end`).
+    ended: Option<Instant>,
     period: Duration,
     worst: Duration,
     n: u32,
@@ -4942,6 +4964,9 @@ struct RedrawProf {
 
 impl RedrawProf {
     fn start(&mut self, now: Instant) {
+        if let Some(e) = self.ended.take() {
+            self.sums[RP_OUTSIDE] += now.saturating_duration_since(e);
+        }
         if let Some(p) = self.prev_start {
             let d = now.saturating_duration_since(p);
             self.period += d;
@@ -4957,12 +4982,23 @@ impl RedrawProf {
             let mut sum = Duration::ZERO;
             for (i, name) in RP_NAMES.iter().enumerate() {
                 line += &format!(" {name} {:.2}", ms(self.sums[i]));
-                sum += self.sums[i];
+                if i != RP_WAITHOOK {
+                    sum += self.sums[i];
+                }
             }
             line += &format!(" rest {:.2}; frame-cap sleeps {} asking {:.1} ms in all", ms(self.period.saturating_sub(sum)), self.waits, self.wait_asked.as_secs_f64() * 1000.0);
             println!("{line}");
+            if let Some(l) = job_lat_take() {
+                println!("{l}");
+            }
             *self = RedrawProf { prev_start: Some(now), last: Some(now), since: Some(now), ..Default::default() };
         }
+    }
+
+    /// The end of a redraw: the rest of it counts as tail.
+    fn end(&mut self) {
+        self.mark(RP_TAIL);
+        self.ended = self.last;
     }
 
     fn waited(&mut self, until: Instant) {
@@ -4977,4 +5013,40 @@ impl RedrawProf {
         }
         self.last = Some(now);
     }
+}
+
+/// Game-frame jobs on the render thread, summed since the last print:
+/// waiting in the queue, `execute`, keeping the frame, the picture read-out
+/// (`present_kept`/`present`). Their sum is what the in-between timing
+/// calls "game frame drawn in" (less the main loop's pick-up).
+static JOB_LAT: std::sync::Mutex<([Duration; 4], u32, Duration)> = std::sync::Mutex::new(([Duration::ZERO; 4], 0, Duration::ZERO));
+
+fn job_lat(submitted: Instant, start: Instant, executed: Instant, kept: Instant) {
+    let now = Instant::now();
+    let mut l = JOB_LAT.lock().unwrap_or_else(|e| e.into_inner());
+    l.0[0] += start.saturating_duration_since(submitted);
+    l.0[1] += executed.saturating_duration_since(start);
+    l.0[2] += kept.saturating_duration_since(executed);
+    l.0[3] += now.saturating_duration_since(kept);
+    l.1 += 1;
+    l.2 = l.2.max(now.saturating_duration_since(submitted));
+}
+
+fn job_lat_take() -> Option<String> {
+    let mut l = JOB_LAT.lock().unwrap_or_else(|e| e.into_inner());
+    if l.1 == 0 {
+        return None;
+    }
+    let ms = |d: Duration| d.as_secs_f64() * 1000.0 / f64::from(l.1);
+    let s = format!(
+        "reforged: game frame jobs ms over {}: queued {:.2} execute {:.2} keep {:.2} picture {:.2} (worst total {:.1})",
+        l.1,
+        ms(l.0[0]),
+        ms(l.0[1]),
+        ms(l.0[2]),
+        ms(l.0[3]),
+        l.2.as_secs_f64() * 1000.0
+    );
+    *l = ([Duration::ZERO; 4], 0, Duration::ZERO);
+    Some(s)
 }
