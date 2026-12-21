@@ -71,6 +71,11 @@ fn rd32(ram: &Ram, addr: u32) -> u32 {
 
 /// `classAUDIENCE` (the crowd meter; see docs in `crowd-meter`).
 const AUDIENCE: u32 = 0x4fe920;
+/// `Global::Area_no` (hex-named areas; the stage is `area >> 4`).
+const AREA_NO: u32 = 0x4be200 + 0xe8;
+/// Stages whose crowd cards are spectators: the Colosseum (stage 7, where
+/// the crowd picture comes from).
+const ARENA_STAGES: [u32; 1] = [0x7];
 
 /// Spectator meshes' keys (no guest address is this high).
 const PERSON_ADDR: u32 = 0xc20d_0000;
@@ -408,7 +413,11 @@ impl CrowdPass {
                 keep
             });
         }
-        if !enabled() {
+        // The Colosseum only (stage 7: its areas 0x70-0x7f): elsewhere
+        // pictures of the same size are tents, roofs and the distant
+        // Colosseum, not spectators.
+        let area = rd32(ram, AREA_NO) & 0xffff;
+        if !enabled() || !ARENA_STAGES.contains(&(area >> 4)) {
             self.chosen.clear();
             return;
         }

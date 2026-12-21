@@ -43,8 +43,10 @@ use crate::mem::{Ram, RAM_SIZE};
 const CLOTH_ADDR: u32 = 0xc10f_0000;
 const CLOTH_GEN: u32 = 0xc10f_c10f;
 /// Cloth mesh keys per cloth mesh, used in turn (one per frame): more
-/// than the frames the renderer can hold before drawing one (16).
-const KEY_RING: u64 = 20;
+/// than the frames between a frame's arrival at the renderer and its
+/// drawing (2 normally; up to 16 when the render thread falls far behind,
+/// which this does not cover). Each key holds a copy on the GPU.
+const KEY_RING: u64 = 6;
 
 static MODE: AtomicU32 = AtomicU32::new(u32::MAX);
 
