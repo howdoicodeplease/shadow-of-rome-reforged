@@ -76,7 +76,9 @@ pub fn open() -> bool {
 pub fn finish(dir: &std::path::Path, why: &str) {
     mark(why);
     let (n, took) = sor_mod::texpack::decode_stats();
-    push(format!("texture packs: {n} PNG(s) decoded so far, {:.0} ms in all (on the render thread)", ms(took)));
+    // All decodes, the background loader threads' included (not only
+    // render-thread time; SOR_RENDER_STATS has that per 120 frames).
+    push(format!("texture packs: {n} PNG(s) decoded so far, {:.0} ms in all (all threads)", ms(took)));
     let text = {
         let mut l = LOG.lock().unwrap_or_else(|e| e.into_inner());
         if l.written {

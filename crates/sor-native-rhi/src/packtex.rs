@@ -37,6 +37,41 @@ pub struct PackTex {
     frames: u64,
     /// Read position in `sor_texcomp::finished_since`.
     cursor: usize,
+    /// Cached copies read from the disk cache on a thread of its own
+    /// (`SOR_TEXCOMP_SYNC=1`: read in `take`, as before).
+    fetch: Option<Fetch>,
+    /// Cache entries the read thread found unreadable (logged once each).
+    unreadable: HashSet<u64>,
+}
+
+/// The cache-read thread: keys in, compressed copies out.
+struct Fetch {
+    tx: std::sync::mpsc::Sender<u64>,
+    rx: std::sync::mpsc::Receiver<(u64, Option<Compressed>)>,
+}
+
+impl Fetch {
+    fn new() -> Option<Fetch> {
+        let (tx, jobs) = std::sync::mpsc::channel::<u64>();
+        let (done, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("texture cache read".into())
+            .spawn(move || {
+                while let Ok(k) = jobs.recv() {
+                    if done.send((k, sor_texcomp::get(k))).is_err() {
+                        break;
+                    }
+                }
+            })
+            .ok()?;
+        Some(Fetch { tx, rx })
+    }
+}
+
+/// `SOR_TEXCOMP_SYNC=1`: a cached copy is read in [`PackTex::take`] and
+/// uploaded at once (the old way; read per call so tests can switch).
+fn sync_reads() -> bool {
+    std::env::var("SOR_TEXCOMP_SYNC").is_ok_and(|v| v.trim() == "1")
 }
 
 /// What [`PackTex::poll`] found.
@@ -75,6 +110,31 @@ impl PackTex {
         {
             sor_texcomp::note_plain(w, h, mips);
             return None;
+        }
+        if !sync_reads() {
+            // The cache file is read on a thread of its own: RGBA8 now, the
+            // compressed copy swapped in by `poll` when it has been read
+            // (or encoded, as on a miss).
+            let k = sor_texcomp::key(layer, w, h, rgba, mips);
+            self.current.insert(slot, k);
+            if sor_texcomp::has(k) {
+                if self.fetch.is_none() {
+                    self.fetch = Fetch::new();
+                }
+                if self.fetch.as_ref().is_some_and(|f| f.tx.send(k).is_ok()) {
+                    sor_texcomp::note_plain(w, h, mips);
+                    self.waiting.entry(k).or_default().push(slot);
+                    return None;
+                }
+            }
+            // A miss, or no read thread: looked up here as before (a hit is
+            // uploaded compressed at once; a miss goes to the encoder).
+            let c = sor_texcomp::lookup_keyed(k, layer, w, h, rgba, mips, crate::texture_levels);
+            if c.is_none() {
+                sor_texcomp::note_plain(w, h, mips);
+                self.waiting.entry(k).or_default().push(slot);
+            }
+            return c;
         }
         let (k, c) = sor_texcomp::lookup(layer, w, h, rgba, mips, crate::texture_levels);
         self.current.insert(slot, k);
@@ -121,6 +181,25 @@ impl PackTex {
             self.waiting.clear();
             return out;
         }
+        // Cache files read meanwhile: swapped in like finished encodes, for
+        // the slots that still show that key.
+        let fetched: Vec<(u64, Option<Compressed>)> = self.fetch.as_ref().map(|f| f.rx.try_iter().collect()).unwrap_or_default();
+        for (k, c) in fetched {
+            let Some(c) = c else {
+                // Listed but unreadable (damaged or deleted; `get` dropped
+                // it from the index, so the next upload encodes it again).
+                if self.unreadable.insert(k) {
+                    eprintln!("texture cache: {k:016x} unreadable, kept RGBA8");
+                }
+                self.waiting.remove(&k);
+                continue;
+            };
+            let Some(slots) = self.waiting.remove(&k) else { continue };
+            if !sor_texcomp::on() {
+                continue;
+            }
+            out.ready.extend(slots.into_iter().filter(|s| self.current.get(s) == Some(&k)).map(|s| (s, c.clone())));
+        }
         for k in sor_texcomp::finished_since(&mut self.cursor) {
             let Some(slots) = self.waiting.remove(&k) else {
                 continue;
@@ -143,6 +222,35 @@ impl PackTex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A cached copy is read off the calling thread: RGBA8 first, the BC7
+    /// copy handed back by `poll`; a slot uploaded again before then drops
+    /// the late copy.
+    #[test]
+    fn cache_hit_is_read_in_the_background() {
+        let dir = std::env::temp_dir().join(format!("sor-packtex-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::env::set_var("SOR_TEXCACHE_DIR", &dir);
+        let rgba: Vec<u8> = (0..64 * 64 * 4).map(|i| (i * 7 % 251) as u8).collect();
+        let k = sor_texcomp::key(Layer::Colour, 64, 64, &rgba, true);
+        let c = sor_texcomp::encode(64, 64, &rgba, true, crate::texture_levels, Layer::Colour, sor_texcomp::Effort::Fast);
+        sor_texcomp::store(k, &c).expect("cache write");
+        let mut p = PackTex::default();
+        assert!(p.take(Slot::Texture(1), Layer::Colour, 64, 64, &rgba, true, true).is_none(), "RGBA8 now");
+        // Same texels in a second slot, which is then re-uploaded plain.
+        assert!(p.take(Slot::Texture(2), Layer::Colour, 64, 64, &rgba, true, true).is_none());
+        p.clear(Slot::Texture(2));
+        let t = std::time::Instant::now();
+        let mut ready = Vec::new();
+        while ready.is_empty() && t.elapsed().as_secs() < 10 {
+            ready = p.poll().ready;
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let slots: Vec<Slot> = ready.iter().map(|(s, _)| *s).collect();
+        assert_eq!(slots, vec![Slot::Texture(1)], "only the slot still showing it");
+        assert_eq!(ready[0].1.levels, c.levels);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn off_or_unsupported_gives_rgba() {

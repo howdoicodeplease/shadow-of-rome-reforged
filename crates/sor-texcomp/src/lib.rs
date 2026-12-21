@@ -577,13 +577,27 @@ pub fn lookup(
     mips_fn: MipFn,
 ) -> (u64, Option<Compressed>) {
     let k = key(layer, width, height, rgba, mips);
+    (k, lookup_keyed(k, layer, width, height, rgba, mips, mips_fn))
+}
+
+/// [`lookup`] with the key already worked out ([`key`]).
+#[allow(clippy::too_many_arguments)]
+pub fn lookup_keyed(
+    k: u64,
+    layer: Layer,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    mips: bool,
+    mips_fn: MipFn,
+) -> Option<Compressed> {
     if let Some(c) = get(k) {
-        return (k, Some(c));
+        return Some(c);
     }
     QUEUE_STARTED.store(true, Relaxed);
     request(k, layer, width, height, rgba, mips, mips_fn);
     STATS.misses.fetch_add(1, Relaxed);
-    (k, None)
+    None
 }
 
 #[derive(Default)]

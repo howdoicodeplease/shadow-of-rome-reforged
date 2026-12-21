@@ -45,6 +45,7 @@ mod post_focus;
 mod post_misc;
 mod post_glow;
 mod native_scene;
+mod hd_load;
 
 /// Screen effects (glow, bloom, focus blur, film grain) sampled at full
 /// resolution (true, default) or at the PS2's buffer sizes (F1 Advanced >

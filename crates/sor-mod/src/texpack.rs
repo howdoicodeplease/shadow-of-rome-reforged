@@ -78,6 +78,8 @@ struct Plan {
     game: (u32, u32, Vec<u32>),
     /// [`EDGE_FIX`] when planned.
     edges: bool,
+    /// A look's colour (`look_replace`): the look's bit; 0 = a pack's.
+    look: u32,
 }
 
 impl Plan {
@@ -124,8 +126,11 @@ impl Plan {
 /// choice generation they were asked under).
 struct Loader {
     tx: Sender<(u64, Plan)>,
-    rx: std::sync::Mutex<std::sync::mpsc::Receiver<(u64, u64, Option<Arc<Replacement>>)>>,
+    /// (generation, texture id, look bit or 0, replacement).
+    rx: std::sync::Mutex<std::sync::mpsc::Receiver<(u64, u64, u32, Option<Arc<Replacement>>)>>,
     asked: HashSet<u64>,
+    /// Looks' colours being read, by (texture id, look bit).
+    look_asked: HashSet<(u64, u32)>,
     gen: u64,
 }
 
@@ -143,13 +148,13 @@ impl Loader {
                     let job = jobs.lock().unwrap_or_else(|e| e.into_inner()).recv();
                     let Ok((gen, plan)) = job else { break };
                     let r = plan.run(false);
-                    if done.send((gen, plan.id, r)).is_err() {
+                    if done.send((gen, plan.id, plan.look, r)).is_err() {
                         break;
                     }
                 })
                 .ok()?;
         }
-        Some(Loader { tx, rx: std::sync::Mutex::new(rx), asked: HashSet::new(), gen: 0 })
+        Some(Loader { tx, rx: std::sync::Mutex::new(rx), asked: HashSet::new(), look_asked: HashSet::new(), gen: 0 })
     }
 }
 /// Female Octavianus (mod `octavianus-female`).
@@ -665,6 +670,15 @@ impl TextureReplacer for TexturePacks {
         self.look_meshes.contains_key(&hash)
     }
 
+    fn hd_files(&self, hash: u64, looks: u32) -> Option<sor_gs::tex::HdFiles> {
+        let has_look = self.look_meshes.contains_key(&hash);
+        Some(sor_gs::tex::HdFiles {
+            hd: self.meshes.get(&hash).cloned(),
+            has_look,
+            look: if has_look { Self::look_pick(self.look_meshes.get(&hash), looks).cloned() } else { None },
+        })
+    }
+
     fn look_replace(&mut self, t: &Texture, mesh_hash: u64) -> Option<Arc<Replacement>> {
         self.sync_choice();
         // The look that gave this mesh, and its colour for this texture.
@@ -673,10 +687,42 @@ impl TextureReplacer for TexturePacks {
             return r.clone();
         }
         let path = self.look_colours.get(&t.id).and_then(|v| v.iter().rev().find(|(_, l)| *l == bit)).map(|(p, _)| p.clone());
-        let r = path.and_then(|p| {
-            let set = 3 + bit.trailing_zeros() as usize;
-            Plan { id: t.id, colour: Some((p, set)), extra: None, game: (0, 0, Vec::new()), edges: false }.run(true)
-        });
+        let Some(p) = path else {
+            self.look_loaded.insert((t.id, bit), None);
+            return None;
+        };
+        let set = 3 + bit.trailing_zeros() as usize;
+        let plan = Plan { id: t.id, colour: Some((p, set)), extra: None, game: (0, 0, Vec::new()), edges: false, look: bit };
+        // In the background like the packs: None while it is read (the
+        // caller draws the pack's or the game's colour meanwhile).
+        // SOR_LOOK_SYNC=1: read here, as before.
+        let sync = std::env::var("SOR_LOOK_SYNC").is_ok_and(|v| v.trim() == "1");
+        if self.background() && !sync {
+            self.take_finished();
+            if let Some(r) = self.look_loaded.get(&(t.id, bit)) {
+                return r.clone();
+            }
+            if self.loader.as_ref().is_some_and(|l| l.look_asked.contains(&(t.id, bit))) {
+                return None;
+            }
+            if self.loader.is_none() {
+                self.loader = Loader::new();
+            }
+            if let Some(l) = self.loader.as_mut() {
+                match l.tx.send((l.gen, plan)) {
+                    Ok(()) => {
+                        l.look_asked.insert((t.id, bit));
+                        return None;
+                    }
+                    Err(e) => {
+                        let r = e.0 .1.run(true);
+                        self.look_loaded.insert((t.id, bit), r.clone());
+                        return r;
+                    }
+                }
+            }
+        }
+        let r = plan.run(true);
         self.look_loaded.insert((t.id, bit), r.clone());
         r
     }
@@ -766,6 +812,7 @@ impl TexturePacks {
                 // Files still being read are for the old choice.
                 l.gen += 1;
                 l.asked.clear();
+                l.look_asked.clear();
             }
         }
     }
@@ -784,7 +831,7 @@ impl TexturePacks {
         let edges = self.edges_now;
         let upscaled = colour.as_ref().is_some_and(|(_, set)| matches!(set, 1 | 2));
         let game = if colour.is_none() || (edges && upscaled) { (t.width, t.height, t.texels.clone()) } else { (0, 0, Vec::new()) };
-        Some(Plan { id: t.id, colour, extra, game, edges })
+        Some(Plan { id: t.id, colour, extra, game, edges, look: 0 })
     }
 
     /// Background mode: has `t`'s files read on the loader threads.
@@ -813,8 +860,14 @@ impl TexturePacks {
     fn take_finished(&mut self) {
         let Some(l) = self.loader.as_mut() else { return };
         let done: Vec<_> = l.rx.lock().unwrap_or_else(|e| e.into_inner()).try_iter().collect();
-        for (gen, id, r) in done {
-            if gen == l.gen {
+        for (gen, id, look, r) in done {
+            if gen != l.gen {
+                continue;
+            }
+            if look != 0 {
+                l.look_asked.remove(&(id, look));
+                self.look_loaded.insert((id, look), r);
+            } else {
                 l.asked.remove(&id);
                 self.loaded.insert(id, r);
             }
@@ -1029,6 +1082,26 @@ mod tests {
         assert_eq!(on.texels, vec![0x8000_0002]);
         assert_ne!(on.id, off.id);
         assert!(packs.look_replace(&tex, 0x1234).is_none());
+        // The mesh files for a worker thread (`hd_files`).
+        let f = packs.hd_files(0xdead_beef, LOOK_OCTAVIANUS_FEMALE).unwrap();
+        assert!(f.has_look && f.hd.is_some() && f.look.as_ref().is_some_and(|p| p.starts_with(dir.join("octavianus-female"))));
+        assert!(packs.hd_files(0xdead_beef, 0).unwrap().look.is_none());
+        assert_eq!(packs.hd_files(0x1234, 0).unwrap(), sor_gs::tex::HdFiles::default());
+        // In the background: None while the look's colour is read, then
+        // the same colour as read in place.
+        packs.force_background = Some(true);
+        packs.look_loaded.clear();
+        let t = std::time::Instant::now();
+        let bg = loop {
+            if let Some(r) = packs.look_replace(&tex, 0xdead_beef) {
+                break r;
+            }
+            assert!(t.elapsed().as_secs() < 10, "look colour never arrived");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        };
+        assert_eq!(bg.texels, on.texels);
+        assert_eq!(bg.id, on.id);
+        packs.force_background = None;
         LOOKS.store(0, Relaxed);
         assert!(packs.look_replace(&tex, 0xdead_beef).is_none());
         assert_eq!(packs.replace(&tex).unwrap().texels, vec![0x8000_0001]);

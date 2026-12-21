@@ -457,9 +457,17 @@ impl Renderer {
             return;
         }
         let id = t.id;
+        let t0 = std::time::Instant::now();
         let r = self.texture_replacer.as_mut().and_then(|r| r.replace(t));
         if r.is_none() && self.texture_replacer.as_mut().is_some_and(|tr| tr.pending(id)) {
             // Still being read in the background: asked again next frame.
+            return;
+        }
+        // Resampling the maps costs time: only in a frame with budget left
+        // (nothing kept, `wants_maps` stays true: asked again next frame).
+        let heavy = r.as_ref().is_some_and(|r| !r.maps.is_empty());
+        let frame = self.frame;
+        if heavy && !self.scene.loads.open(frame) {
             return;
         }
         let maps: Vec<sor_native::rt::game::PackMap> = r
@@ -473,6 +481,9 @@ impl Renderer {
             .unwrap_or_default();
         if let Some(rt) = self.scene.rt.as_mut() {
             rt.add_texture_maps(id, &maps);
+        }
+        if heavy {
+            self.scene.loads.charge(frame, crate::hd_load::Load::Pack, t0);
         }
     }
 

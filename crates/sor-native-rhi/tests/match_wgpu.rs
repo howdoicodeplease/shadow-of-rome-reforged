@@ -1467,6 +1467,14 @@ fn vulkan_pack_textures_compress() {
     // A fresh renderer (next game start) reads the cache straight away.
     let mut again = mk(&sh);
     again.upload_pack_texture(TEX, 64, 64, &pack_colour());
+    // The cache file is read on a thread of its own (hitch-free-loads-v1):
+    // RGBA8 at first, the BC7 copy a frame or so later.
+    let t = std::time::Instant::now();
+    while sor_texcomp::STATS.gpu_bytes.load(std::sync::atomic::Ordering::Relaxed) <= before {
+        assert!(t.elapsed().as_secs() < 30, "cache hit never swapped in");
+        again.end_frame();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     assert!(sor_texcomp::STATS.gpu_bytes.load(std::sync::atomic::Ordering::Relaxed) > before, "cache hit uploads BC7");
     assert_eq!(pack_picture(&sh, &mut again), got, "cache copy = swapped copy");
     // Setting off: dropped, then uploaded as RGBA8 again by the renderer.

@@ -462,6 +462,26 @@ pub trait TextureReplacer: Send {
     fn has_look_mesh(&self, _hash: u64) -> bool {
         false
     }
+
+    /// The files [`Self::hd_mesh`] and [`Self::look_mesh`] would read for
+    /// the group mesh with this content hash (one map lookup, no file
+    /// access), so the renderer can read them on a worker thread. None:
+    /// not supported here (the renderer then reads through `hd_mesh` and
+    /// `look_mesh` itself).
+    fn hd_files(&self, _hash: u64, _looks: u32) -> Option<HdFiles> {
+        None
+    }
+}
+
+/// See [`TextureReplacer::hd_files`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HdFiles {
+    /// The detailed mesh's file, if a mod has one.
+    pub hd: Option<std::path::PathBuf>,
+    /// Whether some look has a mesh for it ([`TextureReplacer::has_look_mesh`]).
+    pub has_look: bool,
+    /// The look's mesh file for the looks turned on, if any.
+    pub look: Option<std::path::PathBuf>,
 }
 
 /// One piece of a full-screen picture (see [`WideArt`]): a draw's texture,

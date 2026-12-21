@@ -235,6 +235,14 @@ pub(crate) struct NativeScene {
     /// Table textures in the GS path's type, for code that takes one
     /// (texture packs), by content id. Dropped when it grows large.
     table_tex: HashMap<u64, std::sync::Arc<sor_gs::tex::Texture>>,
+    /// Render-thread time for pack results and detailed meshes per frame
+    /// (`crate::hd_load`).
+    pub(crate) loads: crate::hd_load::LoadBudget,
+    /// Detailed and look meshes read on worker threads (`hd_swap`).
+    hd_loader: crate::hd_load::HdLoader,
+    /// Detailed/look meshes already decoded, by (game mesh hash, looks):
+    /// a mesh sent again swaps at once.
+    hd_ready: HashMap<(u64, u32), HdReady>,
 }
 
 /// A game texture a native draw uses: from the texture table (loaded once
@@ -350,6 +358,10 @@ impl Renderer {
         }
         self.scene.pending.retain(|(k, _)| !keys.contains(k));
         self.scene.pending_stage.retain(|(k, _)| !keys.contains(k));
+        // A detailed mesh still being read for a forgotten key is dropped.
+        for k in keys {
+            self.scene.hd_loader.forget(k);
+        }
         static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *TRACE.get_or_init(|| std::env::var_os("SOR_MESH_FORGET_TRACE").is_some()) {
             let held = self.scene.rhi.as_ref().map_or(0, |r| r.mesh_count());
@@ -410,6 +422,13 @@ impl Renderer {
     /// moves on.
     pub(crate) fn native_end_frame(&mut self) {
         let frame = self.frame;
+        // Detailed meshes read meanwhile (also while no native frame comes).
+        self.hd_take_finished();
+        if std::env::var_os("SOR_RENDER_STATS").is_some() {
+            if let Some(line) = self.scene.loads.stats_line() {
+                eprintln!("{line}");
+            }
+        }
         if frame % 300 == 0 && self.ui_native.lists > 0 && std::env::var_os("SOR_RENDER_STATS").is_some() {
             let u = self.ui_native;
             eprintln!("native 2D: {} lists, {} draws, {} missing textures", u.lists, u.draws, u.missing);
@@ -1045,6 +1064,12 @@ impl Renderer {
         let v = match self.scene.parallax.get(&id) {
             Some(v) => v.clone(),
             None => {
+                // Making the variant costs time: only in a frame with budget
+                // left (no relief until then, nothing kept).
+                if !self.scene.loads.open(frame) {
+                    return;
+                }
+                let t0 = std::time::Instant::now();
                 let Some(t) = self.scene.game_texture(tex0, None, ctx, mem) else { return };
                 let t = &*t;
                 let v = if !px::opaque(&t.texels) {
@@ -1079,6 +1104,7 @@ impl Renderer {
                     }
                 }
                 self.scene.parallax.insert(id, v.clone());
+                self.scene.loads.charge(frame, crate::hd_load::Load::Pack, t0);
                 v
             }
         };
@@ -1280,6 +1306,14 @@ struct HdEntry {
     hash: u64,
 }
 
+/// Read detailed/look meshes for one game mesh and looks (`hd_ready`).
+#[derive(Clone)]
+struct HdReady {
+    hd: Option<std::sync::Arc<ModelMesh>>,
+    look: Option<std::sync::Arc<ModelMesh>>,
+    has_look: bool,
+}
+
 impl HdEntry {
     /// What to draw: a look first, then the detailed mesh when on.
     fn pick(&self, hd_on: bool) -> &ModelMesh {
@@ -1355,11 +1389,132 @@ impl Renderer {
 
     /// Notes the meshes a mod has a detailed version of and, with detailed
     /// models on, swaps them in.
+    ///
+    /// The mesh files are read on worker threads (`crate::hd_load`): the
+    /// game's mesh is uploaded now and the detailed one swapped in under
+    /// the same key when it is ready (`hd_take_finished`). `SOR_HD_SYNC=1`:
+    /// read here, as before.
     fn hd_swap(&mut self, uploads: &mut [(MeshKey, ModelMesh)]) {
-        let Some(tr) = self.texture_replacer.as_mut() else { return };
+        self.hd_take_finished();
+        let Some(tr) = self.texture_replacer.as_ref() else { return };
         if !tr.has_hd_meshes() {
             return;
         }
+        if crate::hd_load::hd_sync() {
+            return self.hd_swap_sync(uploads);
+        }
+        let looks = self.scene.looks;
+        let frame = self.frame;
+        for (k, m) in uploads.iter_mut() {
+            if k.addr & 0xffff_0000 == 0xc10f_0000 {
+                continue;
+            }
+            // A key sent again: whatever was still out for it is stale.
+            self.scene.hd_loader.forget(k);
+            let t0 = std::time::Instant::now();
+            let h = sor_native::hdmesh::hash(m);
+            let Some(tr) = self.texture_replacer.as_ref() else { return };
+            let Some(files) = tr.hd_files(h, looks) else {
+                // A replacer without file paths: read here.
+                let mut one = [(*k, std::mem::take(m))];
+                self.hd_swap_sync(&mut one);
+                let [(_, back)] = one;
+                *m = back;
+                continue;
+            };
+            if files.hd.is_none() && !files.has_look {
+                continue;
+            }
+            if let Some(r) = self.scene.hd_ready.get(&(h, looks)).cloned() {
+                self.hd_apply(*k, m, h, r);
+                self.scene.loads.charge(frame, crate::hd_load::Load::Hd, t0);
+                continue;
+            }
+            // Drawn as the game's until the files are read.
+            self.scene.hd.remove(k);
+            let job = crate::hd_load::HdJob {
+                key: *k,
+                ticket: 0,
+                hash: h,
+                looks,
+                game: std::sync::Arc::new(m.clone()),
+                hd: files.hd,
+                has_look: files.has_look,
+                look: files.look,
+            };
+            if self.scene.hd_loader.ask(job).is_err() {
+                // No worker thread: read here.
+                let mut one = [(*k, std::mem::take(m))];
+                self.hd_swap_sync(&mut one);
+                let [(_, back)] = one;
+                *m = back;
+            }
+            self.scene.loads.charge(frame, crate::hd_load::Load::Hd, t0);
+        }
+    }
+
+    /// Puts a read detailed/look mesh in place of `m` (the game's mesh
+    /// under `k`, content hash `h`).
+    fn hd_apply(&mut self, k: MeshKey, m: &mut ModelMesh, h: u64, r: HdReady) {
+        if r.hd.is_none() && !r.has_look {
+            return;
+        }
+        if std::env::var_os("SOR_RENDER_STATS").is_some() {
+            let n = |x: &Option<std::sync::Arc<ModelMesh>>| x.as_ref().map_or(0, |m| m.vertices.len());
+            eprintln!("detailed models: mesh {h:016x} ({} vertices) -> {} vertices, look {}", m.vertices.len(), n(&r.hd), n(&r.look));
+        }
+        let game = std::sync::Arc::new(std::mem::take(m));
+        let e = HdEntry { game, hd: r.hd, look: r.look, hash: h };
+        *m = e.pick(self.scene.hd_on).clone();
+        self.scene.hd.insert(k, e);
+    }
+
+    /// Detailed meshes the workers have read: swapped in under their keys
+    /// (every path, as `set_hd_models` does). Once a frame.
+    pub(crate) fn hd_take_finished(&mut self) {
+        let done = self.scene.hd_loader.finished();
+        if done.is_empty() {
+            return;
+        }
+        let t0 = std::time::Instant::now();
+        let frame = self.frame;
+        let looks = self.scene.looks;
+        let mut again: Vec<(MeshKey, ModelMesh)> = Vec::new();
+        for d in done {
+            let r = HdReady { hd: d.hd, look: d.look, has_look: d.has_look };
+            self.scene.hd_ready.insert((d.hash, d.looks), r.clone());
+            if d.has_look && d.looks != looks {
+                // The looks changed while it was read: read the look's mesh
+                // for the looks on now.
+                if let Some(files) = self.texture_replacer.as_ref().and_then(|tr| tr.hd_files(d.hash, looks)) {
+                    let job = crate::hd_load::HdJob {
+                        key: d.key,
+                        ticket: 0,
+                        hash: d.hash,
+                        looks,
+                        game: d.game,
+                        hd: files.hd,
+                        has_look: files.has_look,
+                        look: files.look,
+                    };
+                    let _ = self.scene.hd_loader.ask(job);
+                }
+                continue;
+            }
+            let mut m = (*d.game).clone();
+            self.hd_apply(d.key, &mut m, d.hash, r);
+            if self.scene.hd.get(&d.key).is_some_and(|e| e.look.is_some() || (e.hd.is_some() && self.scene.hd_on)) {
+                again.push((d.key, m));
+            }
+        }
+        again.sort_by_key(|(k, _)| *k);
+        self.upload_meshes(&mut again);
+        self.scene.loads.charge(frame, crate::hd_load::Load::Hd, t0);
+    }
+
+    /// [`Self::hd_swap`] reading the files here (`SOR_HD_SYNC=1`, the old way).
+    fn hd_swap_sync(&mut self, uploads: &mut [(MeshKey, ModelMesh)]) {
+        let Some(tr) = self.texture_replacer.as_mut() else { return };
         for (k, m) in uploads.iter_mut() {
             // Cloth parts (sor-machine native cloth) are re-sent every frame
             // under keys of their own: never a detailed mesh, skip hashing.
@@ -1466,9 +1621,22 @@ impl Renderer {
         if t.id != game_id {
             return;
         }
+        let t0 = std::time::Instant::now();
         let Some(r) = self.texture_replacer.as_mut().and_then(|tr| look.and_then(|h| tr.look_replace(t, h)).or_else(|| tr.replace(t))) else { return };
         // Maps only: the game's own colour (same id), nothing to swap.
         if r.id == game_id || r.texels.is_empty() || r.width == 0 || r.height == 0 {
+            return;
+        }
+        // New to a path (first use, or dropped after going undrawn): the
+        // copies below cost time, so they wait for a frame with budget left
+        // (the game's texture is drawn meanwhile).
+        let new = {
+            let sc = &self.scene;
+            sc.rhi.as_ref().is_some_and(|b| !b.has_texture(r.id))
+                || sc.rt.as_ref().is_some_and(|rt| rt.enabled() && !rt.has_texture(r.id))
+                || (wgpu_too && sc.backend.as_ref().is_some_and(|be| !be.has_texture(r.id)))
+        };
+        if new && !self.scene.loads.open(frame) {
             return;
         }
         let bytes: &[u8] = bytemuck::cast_slice(&r.texels);
@@ -1488,6 +1656,9 @@ impl Renderer {
         }
         sc.textures.insert(r.id, frame);
         m.texture = Some(TexRef::Native(r.id));
+        if new {
+            self.scene.loads.charge(frame, crate::hd_load::Load::Pack, t0);
+        }
     }
 
     /// Material shading (`SOR_MATERIALS`): hands the native backend the
@@ -1521,13 +1692,25 @@ impl Renderer {
         if self.scene.rhi.as_ref().is_none_or(|r| r.has_material(key)) {
             return;
         }
+        let t0 = std::time::Instant::now();
         let Some(rep) = self.texture_replacer.as_mut().and_then(|tr| tr.replace(t)) else { return };
+        if rep.maps.is_empty() {
+            return;
+        }
+        // Building the layers costs time: in a frame with budget left
+        // (asked again next frame; flat shading meanwhile, as while a pack
+        // is still being read).
+        let frame = self.frame;
+        if !self.scene.loads.open(frame) {
+            return;
+        }
         let maps: Vec<(&str, u32, u32, &[u32])> = rep.maps.iter().map(|m| (m.kind, m.width, m.height, m.texels.as_slice())).collect();
         if let Some((w, h, normal, rmas)) = sor_native_rhi::material_layers(&maps) {
             if let Some(r) = self.scene.rhi.as_mut() {
                 r.upload_material(key, w, h, &normal, &rmas);
             }
         }
+        self.scene.loads.charge(frame, crate::hd_load::Load::Pack, t0);
     }
 }
 

@@ -504,6 +504,9 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
     crate::char_import::set_mods_dir(mods_dir.clone());
     // Imported character models get their look bits as the mods load.
     sor_mod::texpack::LOOKS.store(display.looks(), std::sync::atomic::Ordering::Relaxed);
+    // Before the first frame too: an area loaded at once reads its packs
+    // in the background when that is the setting.
+    sor_mod::texpack::BACKGROUND.store(display.pack_background, std::sync::atomic::Ordering::Relaxed);
     let disc = mods.prepare_disc(disc);
     // Real-time music reads its own handle on the game data (not when mods
     // change the files: then the game's own stream plays).
@@ -3528,6 +3531,9 @@ impl Game {
         let cap = self.frame_cap();
         self.pacer.drawn(cap, now);
         // Extras: photo mode or paused in the background hold the game.
+        // Texture packs read in the background (F1 > Graphics > Texture pack loading):
+        // every frame, so menus, recaps and the travel map follow the setting too.
+        sor_mod::texpack::BACKGROUND.store(self.display.pack_background, std::sync::atomic::Ordering::Relaxed);
         let hold = self.modern_frame(now);
         // Online the game never waits for one PC's menus (the other player
         // plays on): the settings take the buttons, the game gets none.
@@ -3561,7 +3567,6 @@ impl Game {
                 step.ticks = step.ticks.min(1);
             }
             sor_sim::ports::finish::FAST_LZSS.store(self.display.fast_decompress, std::sync::atomic::Ordering::Relaxed);
-            sor_mod::texpack::BACKGROUND.store(self.display.pack_background, std::sync::atomic::Ordering::Relaxed);
             self.display.apply_world();
             self.blood.set(self.display.blood_pools);
             self.fades.set(self.display.instant_fades);
