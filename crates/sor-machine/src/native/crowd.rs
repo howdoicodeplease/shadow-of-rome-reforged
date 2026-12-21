@@ -427,8 +427,21 @@ impl CrowdPass {
                 break;
             }
         }
+        // The crowd's world: the space of the stands themselves (the
+        // first crowd level part's camera). Characters' clip matrices
+        // carry a small per-frame shift and shear of their own, so a world
+        // taken from them moved the people against the stands as the
+        // camera (and the character) moved.
+        let anchor = frame
+            .entries
+            .iter()
+            .filter_map(|e| if let Item::Stage(set) = &e.item { Some(set) } else { None })
+            .flat_map(|set| set.draws.iter())
+            .filter(|d| d.groups.iter().any(|m| matches!(m.texture, Some(TexRef::Gs { tex0, .. }) if is_crowd_texture(tex0))))
+            .min_by_key(|d| (d.mesh.addr, d.mesh.generation))
+            .map(|d| d.camera);
         // The crowd cards drawn this frame, in world space.
-        let world_of = reference.as_ref().and_then(|(_, d)| invert(&d.camera.wc));
+        let world_of = anchor.as_ref().and_then(|c| invert(&c.wc));
         let mut seen: Vec<Seen> = Vec::new();
         let mut alpha = None;
         // The crowd group's fog (its colour, when the level part fogs).
@@ -470,7 +483,8 @@ impl CrowdPass {
                         continue;
                     }
                     let Some(w) = world_of else { continue };
-                    let ms = cr::mul(&w, &d.camera.wc);
+                    // The stands' own part: exactly their space.
+                    let ms = if anchor.is_some_and(|c| c.wc == d.camera.wc) { cr::ident() } else { cr::mul(&w, &d.camera.wc) };
                     alpha.get_or_insert(d.alpha);
                     fog.get_or_insert(m.fog);
                     if self.trace && now % 120 == 0 {
@@ -517,7 +531,11 @@ impl CrowdPass {
             return;
         }
         let Some(ready) = self.ready() else { return };
-        let Some((ref_entry, rd)) = reference else { return };
+        let Some((ref_entry, mut rd)) = reference else { return };
+        // Drawn with the stands' camera (the world above).
+        if let Some(c) = anchor {
+            rd.camera = c;
+        }
         let Some(eye) = cr::eye(&rd.camera.wc) else { return };
 
         // Meshes and textures: once, then again now and then.
