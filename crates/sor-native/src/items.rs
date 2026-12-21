@@ -683,9 +683,11 @@ pub fn hud_elem(elem: u32) -> HudPlace {
         0x20f400 | 0x205210 => HudPlace::Left,
         // classCOCKPIT::level_disp_trans (crowd meter, salvos, chains).
         0x207490 => HudPlace::Right,
-        // classITEM_DISP::entry_arrow_icon, lock-on / throw / select
-        // cursors, NPC life gauge.
-        0x204dc0 | 0x1fdab0 | 0x2013d0 | 0x201be0 | 0x20eed0 => HudPlace::World,
+        // classITEM_DISP::entry_arrow_icon, lock-on / throw cursors, NPC
+        // life gauge. (`select_cursor_disp` 0x201be0 is not one of them:
+        // it draws the action menu's panel and arrow, a screen box whose
+        // words come from the message text, so it is placed with them.)
+        0x204dc0 | 0x1fdab0 | 0x2013d0 | 0x20eed0 => HudPlace::World,
         _ => HudPlace::Auto,
     }
 }
@@ -1025,4 +1027,19 @@ pub fn meshlets() -> bool {
     static ENV: OnceLock<Option<bool>> = OnceLock::new();
     let env = *ENV.get_or_init(|| std::env::var("SOR_MESHLETS").ok().map(|v| v.trim() != "0"));
     env.unwrap_or_else(|| MESHLETS.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+#[cfg(test)]
+mod hud_place_tests {
+    use super::*;
+
+    /// The action menu's panel and arrow (`select_cursor_disp`) are placed
+    /// with its words, not over the 3D: tagged as a world marker, the words
+    /// went to the screen's edges while the panel stayed in the middle.
+    #[test]
+    fn action_menu_panel_moves_with_its_words() {
+        assert_eq!(hud_elem(0x201be0), HudPlace::Auto);
+        assert_eq!(hud_elem(0x215120), HudPlace::Auto);
+        assert_eq!(hud_elem(0x1fdab0), HudPlace::World);
+    }
 }
