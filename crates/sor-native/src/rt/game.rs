@@ -723,6 +723,13 @@ struct Frame {
     point_lights: Vec<RtLight>,
 }
 
+/// `SOR_RT_BLEND_CUT=0`: alpha-blended model parts stay out of the rays
+/// and the prepass (before Dec 21: path tracing showed what lay under hair).
+fn opaque_blend_old() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("SOR_RT_BLEND_CUT").is_ok_and(|v| v == "0"))
+}
+
 /// Alpha-tested draws cut in the prepass and level groups traced as
 /// cut-out (`SOR_RT_CUTOUT=0`: off, everything solid as before).
 fn cutout_prepass_on() -> bool {
@@ -2159,7 +2166,12 @@ impl GameRt {
                         if crowd_mode != CROWD_RT_FULL && d.mesh.generation == 0xc20d_c20d {
                             continue;
                         }
-                        let opaque_blend = matches!(d.material.blend, Blend::Opaque);
+                        // Alpha-blended parts with an alpha test (hair, fringes)
+                        // go into the rays and the prepass as cut-outs: left
+                        // out, path tracing shaded what lay under them (the
+                        // scalp showed through the hair as a skin patch).
+                        let blend_cut = !opaque_blend_old() && cutout_prepass_on() && matches!(d.material.blend, Blend::Alpha) && d.material.alpha_ref.is_some() && d.material.tcc && crowd_hint(d).is_none();
+                        let opaque_blend = matches!(d.material.blend, Blend::Opaque) || blend_cut;
                         let Some(geo) = self.models.get(&d.mesh) else { continue };
                         if geo.tris.is_empty() {
                             continue;
