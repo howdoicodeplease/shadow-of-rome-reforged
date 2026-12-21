@@ -256,6 +256,8 @@ impl Kind {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Overrides {
     rules: HashMap<u64, Vec<Rule>>,
+    /// `= skinzone` boxes: where a character texture's skin may be.
+    zones: HashMap<u64, Vec<[f32; 4]>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -293,6 +295,11 @@ impl Overrides {
                 4 => [nums[0], nums[1], nums[2], nums[3]],
                 _ => return Err(err("a box needs four numbers")),
             };
+            // `= skinzone`: an area the skin may be in (see `skin_regions`).
+            if matches!(rhs.trim().to_ascii_lowercase().as_str(), "skinzone" | "skin-zone" | "skin_zone") {
+                o.zones.entry(id).or_default().push(rect);
+                continue;
+            }
             // `= class key=value ...`: the class is the first word, values follow.
             let mut r = rhs.split_whitespace();
             let class = r
@@ -334,7 +341,18 @@ impl Overrides {
     }
 
     pub fn has(&self, id: u64) -> bool {
-        self.rules.contains_key(&id)
+        self.rules.contains_key(&id) || self.zones.contains_key(&id)
+    }
+
+    /// The `skinzone` boxes of a texture (empty: none marked).
+    pub fn skin_zones(&self, id: u64) -> &[[f32; 4]] {
+        self.zones.get(&id).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    /// Whether any texture has `skinzone` boxes (the file marks skin by
+    /// hand, so character textures without boxes have no skin).
+    pub fn marks_skin(&self) -> bool {
+        !self.zones.is_empty()
     }
 
     /// The rule covering texel centre `(u, v)` (0..1), last one wins.
@@ -518,6 +536,14 @@ pub fn build(
     // Streakiness (wood grain, hair): coherence of the structure tensor.
     let (coherence, flow) = tensor(&lum, w, h, r_local);
 
+    // Where the skin is, decided per region (not per texel, which left
+    // real skin blotchy and marked skin-coloured straps and wraps as skin).
+    let skin_mask = if kind == Kind::Character && overrides.marks_skin() {
+        skin_regions(w, h, rgba, overrides.skin_zones(id))
+    } else {
+        Vec::new()
+    };
+
     // Relief and cavities from the existing heuristic (tiles, like the game).
     let derived = derive_maps(width, height, rgba, DeriveOptions::default());
 
@@ -551,7 +577,11 @@ pub fn build(
         let (x, y) = (i % w, i / w);
         let (u, v) = ((x as f32 + 0.5) / w as f32, (y as f32 + 0.5) / h as f32);
         let rule = overrides.at(id, u, v);
-        let auto = || classify(kind, hue, sat, val, std[i], coherence[i], lum[i] - mean[i]);
+        let auto = || match skin_mask.get(i) {
+            Some(true) => (Class::Skin, Class::Skin.params()),
+            Some(false) => classify_ex(kind, hue, sat, val, std[i], coherence[i], lum[i] - mean[i], false),
+            None => classify(kind, hue, sat, val, std[i], coherence[i], lum[i] - mean[i]),
+        };
         // A hair box marks where the hair is painted: what in it is smooth
         // (forehead, temples, cheeks: no streaks, little detail) keeps its
         // own class, the streaky rest is hair, with the strand direction
@@ -716,6 +746,90 @@ pub fn classify(
     coh: f32,
     glint: f32,
 ) -> (Class, Params) {
+    classify_ex(kind, hue, sat, val, std, coh, glint, true)
+}
+
+/// The skin of a character texture as whole regions (true = skin).
+///
+/// Telling skin from skin-coloured gear (wraps, straps, leather) by colour
+/// alone failed: texel by texel it left real skin blotchy (dark painted
+/// shading dropped out) and marked striped arm wraps as skin, which then
+/// glowed red under subsurface scattering and sparkled under sweat. So
+/// where the skin may be is marked by hand (`= skinzone` boxes in
+/// materials.txt, drawn round each face, body and hand patch of the
+/// atlas); no box, no skin. Inside the boxes skin is anything skin-toned
+/// (warm, not grey, not black). Most textures also say it in their alpha:
+/// skin carries a grey copy of its brightness (the PS2's shine mask), gear
+/// opaque white; in a box that is mostly grey alpha, white-alpha texels
+/// are not skin. The answer is then cleaned up as regions: a majority vote
+/// over about 1/96 of the texture (drops specks, fills blotches) and a
+/// closing (fills holes such as shading painted dark), kept inside the
+/// boxes, so a skin area is skin all over.
+pub fn skin_regions(w: usize, h: usize, rgba: &[u8], zones: &[[f32; 4]]) -> Vec<bool> {
+    let n = w * h;
+    let inside = |i: usize| {
+        let (u, v) = (((i % w) as f32 + 0.5) / w as f32, ((i / w) as f32 + 0.5) / h as f32);
+        zones.iter().any(|r| u >= r[0] && u < r[2] && v >= r[1] && v < r[3])
+    };
+    if zones.is_empty() {
+        return vec![false; n];
+    }
+    let grey_alpha = |i: usize| (6..=245).contains(&rgba[i * 4 + 3]);
+    let zone: Vec<bool> = (0..n).map(inside).collect();
+    // Whether the alpha marks skin, box by box (some faces have plain
+    // white alpha while the rest of their texture uses the grey mask).
+    let by_alpha: Vec<bool> = zones
+        .iter()
+        .map(|r| {
+            let (x0, x1) = ((r[0] * w as f32) as usize, ((r[2] * w as f32) as usize).min(w));
+            let (y0, y1) = ((r[1] * h as f32) as usize, ((r[3] * h as f32) as usize).min(h));
+            let (mut grey, mut all) = (0usize, 0usize);
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    all += 1;
+                    grey += grey_alpha(y * w + x) as usize;
+                }
+            }
+            grey * 10 > all * 3
+        })
+        .collect();
+    let alpha_says_gear = |i: usize| {
+        let (u, v) = (((i % w) as f32 + 0.5) / w as f32, ((i / w) as f32 + 0.5) / h as f32);
+        rgba[i * 4 + 3] > 245
+            && zones
+                .iter()
+                .zip(&by_alpha)
+                .any(|(r, &a)| a && u >= r[0] && u < r[2] && v >= r[1] && v < r[3])
+    };
+    let raw: Vec<f32> = (0..n)
+        .map(|i| {
+            let px = |k: usize| rgba[i * 4 + k] as f32 / 255.0;
+            let (hue, sat, val) = hsv(px(0), px(1), px(2));
+            let tone = hue_band(hue, -25.0, -15.0, 50.0, 65.0) * band(sat, 0.06, 0.12, 1.0, 1.01) * band(val, 0.02, 0.04, 0.97, 1.01);
+            let yes = zone[i] && tone > 0.5 && !alpha_says_gear(i);
+            if yes { 1.0 } else { 0.0 }
+        })
+        .collect();
+    let r = (w.min(h) / 96).max(1);
+    let vote: Vec<f32> = blur(&raw, w, h, r).into_iter().map(|v| if v > 0.5 { 1.0 } else { 0.0 }).collect();
+    let rc = (w.min(h) / 64).max(1);
+    let grown: Vec<f32> = blur(&vote, w, h, rc).into_iter().map(|v| if v > 0.02 { 1.0 } else { 0.0 }).collect();
+    blur(&grown, w, h, rc).into_iter().zip(zone).map(|(v, z)| z && v > 0.98).collect()
+}
+
+/// `classify`, with skin left out when `allow_skin` is false (the texel
+/// is outside the texture's skin regions).
+#[allow(clippy::too_many_arguments)]
+pub fn classify_ex(
+    kind: Kind,
+    hue: f32,
+    sat: f32,
+    val: f32,
+    std: f32,
+    coh: f32,
+    glint: f32,
+    allow_skin: bool,
+) -> (Class, Params) {
     use Class::*;
     // Thresholds measured on the player's textures (std of sqrt
     // luminance over ~1/64 of the texture): skin ~0.02-0.03, straps and
@@ -774,6 +888,9 @@ pub fn classify(
             // Hand boxes only.
             Eye | Teeth => 0.0,
         };
+        if c == Skin && !allow_skin {
+            return 0.0;
+        }
         raw * kind.prior(c)
     };
     let mut best = (Cloth, -1.0f32);
@@ -1019,6 +1136,33 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn skin_only_inside_skinzones() {
+        let o = Overrides::parse("0123456789abcdef 0 0 0.5 1 = skinzone\n").unwrap();
+        let id = 0x0123456789abcdef;
+        assert_eq!(o.skin_zones(id), &[[0.0, 0.0, 0.5, 1.0]]);
+        assert!(o.marks_skin() && o.has(id));
+        // A skin-toned texture with plain white alpha: skin fills the box
+        // whole (shading painted dark included), nothing outside it.
+        let (w, h) = (64, 64);
+        let mut rgba = Vec::new();
+        for i in 0..w * h {
+            let dark = (i % 7) == 0;
+            rgba.extend_from_slice(if dark { &[60, 35, 25, 255] } else { &[180, 120, 90, 255] });
+        }
+        let m = skin_regions(w, h, &rgba, o.skin_zones(id));
+        for y in 0..h {
+            for x in 0..w {
+                assert_eq!(m[y * w + x], x < w / 2, "texel {x},{y}");
+            }
+        }
+        // Grey sky-blue: never skin.
+        let blue: Vec<u8> = (0..w * h).flat_map(|_| [60u8, 90, 200, 255]).collect();
+        assert!(skin_regions(w, h, &blue, o.skin_zones(id)).iter().all(|&s| !s));
+        // No boxes: no skin.
+        assert!(skin_regions(w, h, &rgba, &[]).iter().all(|&s| !s));
+    }
 
     #[test]
     fn blur_matches_naive() {
