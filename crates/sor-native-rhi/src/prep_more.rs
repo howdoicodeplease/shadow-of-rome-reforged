@@ -4,7 +4,10 @@
 //! (`dx12`, `vk`) only record what this hands them.
 
 use bytemuck::{Pod, Zeroable};
-use sor_native::fx::{FxSet, FxVertex};
+use std::collections::HashMap;
+
+use sor_native::decal::DecalVertex;
+use sor_native::fx::{FxDraw, FxSet, FxVertex};
 use sor_native::items::{DepthTest, Filter, Material, TexRef};
 use sor_native::reference::depth_scale;
 
@@ -26,6 +29,93 @@ pub struct FxParams {
     pub pull: [f32; 4],
 }
 
+/// `decal.wgsl`, the realistic blood decals ([`sor_native::decal`]).
+pub const DECAL_WGSL: &str = include_str!("../../sor-native/src/backend/decal.wgsl");
+
+/// `decal.wgsl`'s `Params`.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable, Debug, PartialEq)]
+pub struct DecalParams {
+    pub inv_ws: [[f32; 4]; 4],
+    pub view: [f32; 4],
+    pub misc: [f32; 4],
+    pub eye: [f32; 4],
+    pub light: [f32; 4],
+    pub light_col: [f32; 4],
+    pub fog: [f32; 4],
+    pub tune: [f32; 4],
+    pub tune2: [f32; 4],
+}
+
+/// `DecalVertex` attributes as `decal.wgsl` reads them: (location,
+/// offset); formats RG32F, RG32F, four RGBA32F, RGBA8 unorm.
+pub const DECAL_ATTRS: [(u32, u32); 7] = [(0, 0), (1, 8), (2, 16), (3, 32), (4, 48), (5, 64), (6, 80)];
+pub const DECAL_STRIDE: u32 = std::mem::size_of::<DecalVertex>() as u32;
+
+/// One realistic blood draw: its box corners are
+/// [`FxPrepared::decal_vertices`]`[verts]`; drawn colour only with
+/// `dst * src` blending and the scene depth bound (group 0 binding 1).
+#[derive(Debug, Clone, Copy)]
+pub struct DecalRec {
+    pub params: DecalParams,
+    pub tex: Tex,
+    pub sampler: usize,
+    pub verts: usize,
+}
+
+/// Realistic blood on the ground (F1 > Display > World > Blood look).
+#[derive(Debug, Default)]
+pub struct BloodDecals {
+    /// Projected wet-to-dry decals (else the game's flat splats).
+    pub realistic: bool,
+    /// Direction to the level's sun or moon (world, unit) when the game's
+    /// light list gives one: the wet blood's highlight.
+    pub light: Option<[f32; 3]>,
+    /// Game time, seconds (splats dry as it passes).
+    pub time: f32,
+    /// When each splat was first and last seen (game seconds).
+    ages: HashMap<(i32, i32, i32, u16, u16), (f32, f32)>,
+}
+
+impl BloodDecals {
+    /// Seconds since the splat `key` was first seen.
+    fn age(&mut self, key: (i32, i32, i32, u16, u16)) -> f32 {
+        let now = self.time;
+        let e = self.ages.entry(key).or_insert((now, now));
+        e.1 = now;
+        (now - e.0).max(0.0)
+    }
+
+    /// The game time now (once per frame): splats unseen for a minute are
+    /// forgotten, and all of them when time went back (a load).
+    pub fn set_time(&mut self, t: f32) {
+        if t + 1.0 < self.time {
+            self.ages.clear();
+        }
+        self.time = t;
+        if self.ages.len() > 256 {
+            self.ages.retain(|_, v| v.1 + 60.0 > t);
+        }
+    }
+}
+
+/// `SOR_BLOOD_TUNE=above,below,dry_from,dry_to,gloss,bump,sheen` (world
+/// units, seconds, strengths); `SOR_BLOOD_DEBUG=1` shows the boxes.
+fn blood_tuning() -> ([f32; 7], bool) {
+    static T: std::sync::OnceLock<([f32; 7], bool)> = std::sync::OnceLock::new();
+    *T.get_or_init(|| {
+        let mut t = [8.0, 26.0, 45.0, 200.0, 1.0, 0.5, 0.5];
+        if let Ok(v) = std::env::var("SOR_BLOOD_TUNE") {
+            for (i, x) in v.split(',').enumerate().take(7) {
+                if let Ok(f) = x.trim().parse::<f32>() {
+                    t[i] = f;
+                }
+            }
+        }
+        (t, std::env::var("SOR_BLOOD_DEBUG").is_ok_and(|v| v.trim() == "1"))
+    })
+}
+
 /// A blend factor, API-neutral.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Factor {
@@ -37,6 +127,8 @@ pub enum Factor {
     OneMinusDstAlpha,
     Constant,
     OneMinusConstant,
+    /// The source colour (realistic blood multiplies the picture).
+    SrcColor,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -110,6 +202,9 @@ pub struct FxRec {
 pub struct FxPrepared {
     pub vertices: Vec<Vec<FxVertex>>,
     pub recs: Vec<FxRec>,
+    /// Realistic blood: drawn after `recs`.
+    pub decal_vertices: Vec<Vec<DecalVertex>>,
+    pub decals: Vec<DecalRec>,
 }
 
 /// Vertex attributes of `FxVertex` as `fx.wgsl` reads them: (location,
@@ -134,6 +229,9 @@ impl Prep {
         self.stats.items += 1;
         let mut out = FxPrepared::default();
         for d in &set.draws {
+            if self.blood_decals.realistic && t.has_depth && self.decal_draw(t, d, &mut out) {
+                continue;
+            }
             let mut tris = Vec::new();
             d.triangles(&mut tris);
             if tris.is_empty() {
@@ -227,6 +325,61 @@ impl Prep {
     }
 }
 
+impl Prep {
+    /// Realistic blood: a blood strip as projected decals (`false`: the
+    /// draw is not one, or cannot be; it is drawn the game's way).
+    fn decal_draw(&mut self, t: &Target, d: &FxDraw, out: &mut FxPrepared) -> bool {
+        let FxDraw::Strip(sd) = d else { return false };
+        let Some(decals) = sor_native::decal::strip_decals(sd) else { return false };
+        if decals.is_empty() {
+            return true;
+        }
+        let m = d.material();
+        let (tex, _, textured) = match self.fx_tex(&m) {
+            Ok(v) => v,
+            Err(_) => return false,
+        };
+        if !textured {
+            return false;
+        }
+        let cam = d.camera();
+        let Some(inv) = sor_native::decal::invert(&cam.ws) else { return false };
+        let Some(eye) = sor_native::decal::eye(&inv) else { return false };
+        let (k, debug) = blood_tuning();
+        let reach = sor_native::decal::Reach { above: k[0], below: k[1] };
+        let mut verts = Vec::with_capacity(decals.len() * 30);
+        for dec in &decals {
+            let age = self.blood_decals.age(dec.key());
+            sor_native::decal::decal_box(dec, &cam.ws, eye, reach, age, &mut verts);
+        }
+        if verts.is_empty() {
+            return true;
+        }
+        self.stats.triangles += verts.len() as u64 / 3;
+        let light = self.blood_decals.light;
+        let params = DecalParams {
+            inv_ws: inv,
+            view: [t.gs_size[0], t.gs_size[1], cam.offset[0], cam.offset[1]],
+            misc: [depth_scale(t.zpsm), self.jitter[0] + self.pixel_shift[0], self.jitter[1] + self.pixel_shift[1], cam.fog_scale],
+            eye: [eye[0], eye[1], eye[2], debug as u32 as f32],
+            light: match light {
+                Some(l) => [l[0], l[1], l[2], 1.0],
+                None => [0.0; 4],
+            },
+            light_col: [1.0, 1.0, 1.0, k[6]],
+            fog: match m.fog {
+                Some(c) => [c[0] as f32, c[1] as f32, c[2] as f32, 1.0],
+                None => [0.0; 4],
+            },
+            tune: [k[0], k[1], k[2], k[3]],
+            tune2: [k[4], k[5], 0.0, 0.0],
+        };
+        out.decals.push(DecalRec { params, tex, sampler: 1, verts: out.decal_vertices.len() });
+        out.decal_vertices.push(verts);
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -248,5 +401,7 @@ mod tests {
     fn fx_vertex_layout() {
         assert_eq!(FX_STRIDE, 32);
         assert_eq!(std::mem::size_of::<FxParams>(), 96);
+        assert_eq!(DECAL_STRIDE, 96);
+        assert_eq!(std::mem::size_of::<DecalParams>(), 192);
     }
 }

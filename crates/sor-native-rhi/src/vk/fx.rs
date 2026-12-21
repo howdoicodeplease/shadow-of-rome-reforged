@@ -13,7 +13,7 @@ use rhi_vk::Context;
 use sor_native::fx::FxSet;
 
 use super::{compare, Draw, DrawPipe, Kind3, VkNative, Writes, COLOR_FORMAT, DEPTH_FORMAT};
-use crate::prep_more::{Factor, FxKey, Op, FX_ATTRS, FX_STRIDE, FX_WGSL};
+use crate::prep_more::{Factor, FxKey, Op, DECAL_ATTRS, DECAL_STRIDE, DECAL_WGSL, FX_ATTRS, FX_STRIDE, FX_WGSL};
 use crate::{Target, Tex};
 
 /// The fx shaders, set layout and pipelines.
@@ -22,6 +22,11 @@ pub(super) struct FxState {
     fs: Shader,
     pub(super) set: SetLayout,
     pub(super) pipes: HashMap<FxKey, Pipeline>,
+    /// Realistic blood (`decal.wgsl`): uniform + scene depth, and its one
+    /// pipeline (made on first use; `None` until then or when it failed).
+    pub(super) decal_set: SetLayout,
+    pub(super) decal: Option<Pipeline>,
+    decal_tried: bool,
 }
 
 fn factor(f: Factor) -> vk::BlendFactor {
@@ -35,6 +40,7 @@ fn factor(f: Factor) -> vk::BlendFactor {
         Factor::OneMinusDstAlpha => F::ONE_MINUS_DST_ALPHA,
         Factor::Constant => F::CONSTANT_COLOR,
         Factor::OneMinusConstant => F::ONE_MINUS_CONSTANT_COLOR,
+        Factor::SrcColor => F::SRC_COLOR,
     }
 }
 
@@ -45,7 +51,71 @@ impl FxState {
             fs: Shader::from_wgsl(ctx, FX_WGSL, Stage::Fragment, "fs")?,
             set: SetLayout::new(ctx, &[super::uniform()])?,
             pipes: HashMap::new(),
+            decal_set: SetLayout::new(
+                ctx,
+                &[
+                    super::uniform(),
+                    rhi_vk::pipeline::Binding {
+                        binding: 1,
+                        kind: vk::DescriptorType::SAMPLED_IMAGE,
+                        count: 1,
+                        stages: vk::ShaderStageFlags::FRAGMENT,
+                    },
+                ],
+            )?,
+            decal: None,
+            decal_tried: false,
         })
+    }
+
+    /// The realistic blood pipeline: `dst * src` over the colour, no depth
+    /// attachment (rendering is begun without it while the depth is read).
+    fn decal_pipeline(&mut self, ctx: &Arc<Context>, tex_set: &SetLayout) -> bool {
+        if self.decal_tried {
+            return self.decal.is_some();
+        }
+        self.decal_tried = true;
+        let made = (|| -> rhi_vk::Result<Pipeline> {
+            let vs = Shader::from_wgsl(ctx, DECAL_WGSL, Stage::Vertex, "vs")?;
+            let fs = Shader::from_wgsl(ctx, DECAL_WGSL, Stage::Fragment, "fs")?;
+            let blend = Some(p::Blend {
+                src: vk::BlendFactor::ZERO,
+                dst: vk::BlendFactor::SRC_COLOR,
+                op: vk::BlendOp::ADD,
+                src_alpha: vk::BlendFactor::ZERO,
+                dst_alpha: vk::BlendFactor::ONE,
+                op_alpha: vk::BlendOp::ADD,
+            });
+            use vk::ColorComponentFlags as C;
+            let color = [p::ColorTarget { format: COLOR_FORMAT, blend, write: C::R | C::G | C::B }];
+            let f4 = vk::Format::R32G32B32A32_SFLOAT;
+            let fmts = [vk::Format::R32G32_SFLOAT, vk::Format::R32G32_SFLOAT, f4, f4, f4, f4, vk::Format::R8G8B8A8_UNORM];
+            let vb = p::VertexBuffer {
+                stride: DECAL_STRIDE,
+                per_instance: false,
+                attributes: DECAL_ATTRS.iter().zip(fmts).map(|(&(loc, off), f)| (loc, f, off)).collect(),
+            };
+            Pipeline::graphics(
+                ctx,
+                &p::GraphicsDesc {
+                    vertex: &vs,
+                    fragment: Some(&fs),
+                    buffers: &[vb],
+                    topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+                    cull: vk::CullModeFlags::NONE,
+                    front_ccw: true,
+                    color: &color,
+                    depth: None,
+                    sets: &[&self.decal_set, tex_set],
+                    push: 0,
+                },
+            )
+        })();
+        match made {
+            Ok(pp) => self.decal = Some(pp),
+            Err(e) => eprintln!("native vk: blood decal pipeline: {e}"),
+        }
+        self.decal.is_some()
     }
 
     fn pipeline(&mut self, ctx: &Arc<Context>, tex_set: &SetLayout, key: FxKey) -> bool {
@@ -114,9 +184,12 @@ impl FxState {
 
 impl VkNative {
     /// The draws of one fx item (as `Backend::encode_fx` makes them).
-    pub(super) fn fx_draws(&mut self, ctx: &Arc<Context>, t: &Target, set: &FxSet, out: &mut Vec<Draw>, w: &mut Writes) {
-        let prepared = self.prep.prepare_fx(t, set);
-        if prepared.recs.is_empty() {
+    pub(super) fn fx_draws(&mut self, ctx: &Arc<Context>, t: &Target, set: &FxSet, depth_view: Option<vk::ImageView>, out: &mut Vec<Draw>, w: &mut Writes) {
+        let mut prepared = self.prep.prepare_fx(t, set);
+        if depth_view.is_none() {
+            prepared.decals.clear();
+        }
+        if prepared.recs.is_empty() && prepared.decals.is_empty() {
             return;
         }
         if self.fx.is_none() {
@@ -164,6 +237,47 @@ impl VkNative {
                 dyn0: ([0; 3], 0),
                 dyn_mat: None,
             instances: 1,
+            });
+        }
+        // Realistic blood, after the item's other draws.
+        let Some(depth_view) = depth_view else { return };
+        if prepared.decals.is_empty() || !self.fx.as_mut().expect("made above").decal_pipeline(ctx, &self.tex_set) {
+            return;
+        }
+        for r in &prepared.decals {
+            let view = match r.tex {
+                Tex::Dummy => self.dummy.view,
+                Tex::Native(k) => match self.textures.get(&k) {
+                    Some(i) => i.view,
+                    None => continue,
+                },
+            };
+            let verts = &prepared.decal_vertices[r.verts];
+            let vb = self.slots[self.cur].arena.alloc(ctx, bytemuck::cast_slice(verts));
+            let set0 = self.alloc_set(Kind3::FxDecal);
+            let set1 = self.alloc_set(Kind3::Tex);
+            let u = self.slots[self.cur].arena.alloc(ctx, bytemuck::bytes_of(&r.params));
+            w.bufs.push((
+                set0,
+                0,
+                vk::DescriptorType::UNIFORM_BUFFER,
+                vk::DescriptorBufferInfo { buffer: u.0, offset: u.1, range: std::mem::size_of_val(&r.params) as u64 },
+            ));
+            w.raw_imgs.push((set0, 1, depth_view));
+            w.imgs.push((set1, view, self.samplers[r.sampler]));
+            out.push(Draw {
+                mat: None,
+                pipe: DrawPipe::Decal,
+                sets: [set0, set1],
+                first: 0,
+                count: verts.len() as u32,
+                vb: Some(vb),
+                fix: 1.0,
+                shadow: None,
+                indirect: None,
+                dyn0: ([0; 3], 0),
+                dyn_mat: None,
+                instances: 1,
             });
         }
     }

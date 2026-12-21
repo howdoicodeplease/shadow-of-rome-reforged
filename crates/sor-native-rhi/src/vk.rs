@@ -871,6 +871,7 @@ impl VkNative {
             Kind3::Tex => &self.tex_set,
             Kind3::Material => &self.mat_set,
             Kind3::Fx => &self.fx.as_ref().expect("fx made before its sets").set,
+            Kind3::FxDecal => &self.fx.as_ref().expect("fx made before its sets").decal_set,
             Kind3::GsUniform => &self.gs.as_ref().expect("gs made before its sets").uset,
             Kind3::GsTex => &self.gs.as_ref().expect("gs made before its sets").tset,
             Kind3::Shadow => &self.shadow.as_ref().expect("shadows made before their sets").set,
@@ -1005,7 +1006,7 @@ impl VkNative {
                 }
             }
             if let Item::Fx(set) = item {
-                self.fx_draws(&ctx, &target.t, set, &mut draws, &mut w);
+                self.fx_draws(&ctx, &target.t, set, depth_view, &mut draws, &mut w);
             }
             if let Item::Shadows(set) = item {
                 self.shadow_draws(&ctx, &target.t, color_view, depth_view, set, &mut draws, &mut w);
@@ -1400,6 +1401,7 @@ impl VkNative {
         let cull_buf = self.slots[self.cur].cull_buf.as_ref().map(|b| b.raw);
         let pipes = &self.pipes;
         let fx_pipes = self.fx.as_ref().map(|f| &f.pipes);
+        let decal_pipe = self.fx.as_ref().and_then(|f| f.decal.as_ref());
         let (w, h) = (target.t.size[0], target.t.size[1]);
         let has_shadows = draws.iter().any(|d| d.shadow.is_some());
         let shadow_rec = match (has_shadows, self.shadow_state(), Some(target.color.raw_vk())) {
@@ -1466,10 +1468,47 @@ impl VkNative {
                 };
                 let wants_mv = |dr: &Draw| matches!(dr.pipe, DrawPipe::Scene(k) if k.motion) && dr.shadow.is_none();
                 let mut cur_mv = draws.first().is_some_and(|dr| wants_mv(dr));
+                // Realistic blood reads the depth: rendered colour only, after
+                // the depth writes before it are done.
+                let begin_decals = || {
+                    let mb = [vk::MemoryBarrier2::default()
+                        .src_stage_mask(vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS)
+                        .src_access_mask(vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE)
+                        .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+                        .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)];
+                    d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&mb));
+                    let ri = vk::RenderingInfo::default().render_area(area).layer_count(1).color_attachments(&color[..1]);
+                    d.cmd_begin_rendering(cb, &ri);
+                    d.cmd_set_viewport(
+                        cb,
+                        0,
+                        &[vk::Viewport { x: 0.0, y: h as f32, width: w as f32, height: -(h as f32), min_depth: 0.0, max_depth: 1.0 }],
+                    );
+                    d.cmd_set_scissor(cb, 0, &[area]);
+                };
+                let mut in_decals = false;
                 begin(cur_mv);
                 for dr in &draws {
+                    let decal = matches!(dr.pipe, DrawPipe::Decal);
+                    if decal != in_decals {
+                        d.cmd_end_rendering(cb);
+                        if decal {
+                            begin_decals();
+                        } else {
+                            // The depth reads finish before depth is written again.
+                            let mb = [vk::MemoryBarrier2::default()
+                                .src_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+                                .src_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
+                                .dst_stage_mask(vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS)
+                                .dst_access_mask(vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ)];
+                            d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&mb));
+                            cur_mv = wants_mv(dr);
+                            begin(cur_mv);
+                        }
+                        in_decals = decal;
+                    }
                     let mv = wants_mv(dr);
-                    if mv != cur_mv {
+                    if !decal && mv != cur_mv {
                         d.cmd_end_rendering(cb);
                         begin(mv);
                         cur_mv = mv;
@@ -1482,6 +1521,7 @@ impl VkNative {
                     let p = match dr.pipe {
                         DrawPipe::Scene(k) => pipes.get(&k),
                         DrawPipe::Fx(k) => fx_pipes.and_then(|f| f.get(&k)),
+                        DrawPipe::Decal => decal_pipe,
                         DrawPipe::Shadow => None,
                     };
                     let Some(p) = p else { continue };
@@ -1536,6 +1576,8 @@ enum Kind3 {
     Tex,
     Material,
     Fx,
+    /// Realistic blood: uniform and the scene depth.
+    FxDecal,
     GsUniform,
     GsTex,
     Shadow,
@@ -1549,6 +1591,9 @@ enum Kind3 {
 enum DrawPipe {
     Scene(PipeKey),
     Fx(FxKey),
+    /// Realistic blood (`fx::FxState::decal`): colour only, the target's
+    /// depth sampled, so rendering is begun again without it.
+    Decal,
     /// A shadow item (`Draw::shadow`).
     Shadow,
 }

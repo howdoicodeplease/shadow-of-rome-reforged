@@ -757,6 +757,7 @@ impl Dx12Native {
             6 => &self.gs.as_ref().expect("gs made before its sets").uset,
             7 => &self.gs.as_ref().expect("gs made before its sets").tset,
             8 => &self.mat_set,
+            9 => &self.fx.as_ref().expect("fx made before its sets").decal_set,
             _ => &self.tex_set,
         };
         alloc_in(&ctx, &mut self.slots[self.cur], layout)
@@ -926,7 +927,7 @@ impl Dx12Native {
                 }
             }
             match item {
-                Item::Fx(set) => self.fx_draws(&target.t, set, &mut draws),
+                Item::Fx(set) => self.fx_draws(&target.t, set, depth_key, &mut draws),
                 Item::Shadows(s) => self.shadow_draws(&target.t, color_key, depth_key, s, &mut draws),
                 _ => {}
             }
@@ -1023,14 +1024,46 @@ impl Dx12Native {
         let wants_mv = |d: &Draw| matches!(d, Draw::Scene { pipe, .. } if pipe.motion);
         let mut cur_mv = draws.first().is_some_and(wants_mv);
         bind(cur_mv);
+        // Realistic blood reads the depth: while its draws run, the depth is
+        // a texture and only the colour is bound.
+        let mut decal_depth: Option<ID3D12Resource> = None;
         // What is bound: pipeline (with heaps and root signature), blend
         // factor and tables; only changes are recorded (a new root
         // signature drops every root argument, so the tables go again).
         let mut bound: Option<(PipeKey, f32, [(u32, u32); 3])> = None;
         let none = (u32::MAX, u32::MAX);
         for d in draws {
+            let decal = match d {
+                Draw::Fx(f) => f.decal.clone(),
+                _ => None,
+            };
+            if decal.is_some() != decal_depth.is_some() {
+                match (&decal, decal_depth.take()) {
+                    (Some(z), _) => {
+                        rhi_dx12::cmd::transition_raw(&cl, z, Use::DEPTH_TARGET, Use::SAMPLED);
+                        rhi_dx12::cmd::begin_rendering(
+                            &ctx,
+                            &cl,
+                            &Targets {
+                                color: &colors[..1],
+                                depth: None,
+                                extent: Extent { width: target.t.size[0], height: target.t.size[1] },
+                            },
+                        );
+                        decal_depth = Some(z.clone());
+                        bound = None;
+                    }
+                    (None, Some(z)) => {
+                        rhi_dx12::cmd::transition_raw(&cl, &z, Use::SAMPLED, Use::DEPTH_TARGET);
+                        cur_mv = wants_mv(d);
+                        bind(cur_mv);
+                        bound = None;
+                    }
+                    (None, None) => {}
+                }
+            }
             let mv = wants_mv(d);
-            if mv != cur_mv {
+            if decal_depth.is_none() && mv != cur_mv {
                 bind(mv);
                 cur_mv = mv;
             }
@@ -1072,6 +1105,9 @@ impl Dx12Native {
                     self.record_shadow(&cl, sd, color_key, rtv, dsv, extent);
                 }
             }
+        }
+        if let Some(z) = decal_depth.take() {
+            rhi_dx12::cmd::transition_raw(&cl, &z, Use::SAMPLED, Use::DEPTH_TARGET);
         }
         rhi_dx12::cmd::end_rendering(&ctx, &cl);
         for (r, u) in &handover {

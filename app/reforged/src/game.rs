@@ -980,6 +980,7 @@ impl Game {
         renderer.set_looks(self.display.looks());
         renderer.set_skin_detail(self.display.eye_gloss, crate::display::sweat_amount(self.display.sweat));
         renderer.set_skin_blood(crate::display::blood_amount(self.display.skin_blood));
+        renderer.set_blood_decals(self.display.blood_decals);
         sor_machine::native::blood::set_enabled(self.display.skin_blood > 0);
         renderer.set_strand_hair(self.display.strand_hair);
         renderer.set_world_fx(self.display.world);
@@ -3147,6 +3148,7 @@ impl Game {
                 let looks = self.display.looks();
                 let skin = (self.display.eye_gloss, crate::display::sweat_amount(self.display.sweat));
                 let skin_blood = crate::display::blood_amount(self.display.skin_blood);
+                let blood_decals = self.display.blood_decals;
                 let strand_hair = self.display.strand_hair;
                 let world = self.display.world;
                 let (tone, auto_ev, fog) = (self.display.tone_mapping, self.display.auto_exposure, self.display.fog);
@@ -3175,6 +3177,7 @@ impl Game {
                     r.set_looks(looks);
                     r.set_skin_detail(skin.0, skin.1);
                     r.set_skin_blood(skin_blood);
+                    r.set_blood_decals(blood_decals);
                     r.set_strand_hair(strand_hair);
                     r.set_world_fx(world);
                 });

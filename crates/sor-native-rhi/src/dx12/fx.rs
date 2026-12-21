@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use rhi_dx12::pipeline::{
     self as p, Binding, DescriptorSet, Kind as BindKind, Pipeline, SetLayout,
 };
+use rhi_dx12::resource::ImageUsage;
 use rhi_dx12::shader::{Shader, Stage};
 use rhi_dx12::windows::Win32::Graphics::Direct3D12::*;
 use rhi_dx12::windows::Win32::Graphics::Dxgi::Common::*;
@@ -15,7 +16,7 @@ use sor_native::fx::FxSet;
 use sor_native::items::DepthTest;
 
 use super::{Draw, Dx12Native, COLOR_FORMAT, DEPTH_FORMAT};
-use crate::prep_more::{Factor, FxKey, Op, FX_ATTRS, FX_STRIDE, FX_WGSL};
+use crate::prep_more::{Factor, FxKey, Op, DECAL_ATTRS, DECAL_STRIDE, DECAL_WGSL, FX_ATTRS, FX_STRIDE, FX_WGSL};
 use crate::{Target, Tex};
 
 /// The fx shaders, set layout and pipelines (made on first use).
@@ -24,6 +25,11 @@ pub(super) struct FxState {
     fs: Shader,
     pub(super) set: SetLayout,
     pipes: HashMap<FxKey, Pipeline>,
+    /// Realistic blood (`decal.wgsl`): uniform + scene depth, and its one
+    /// pipeline (made on first use; `None` until then or when it failed).
+    pub(super) decal_set: SetLayout,
+    decal: Option<Pipeline>,
+    decal_tried: bool,
 }
 
 fn factor(f: Factor) -> D3D12_BLEND {
@@ -36,6 +42,7 @@ fn factor(f: Factor) -> D3D12_BLEND {
         Factor::OneMinusDstAlpha => D3D12_BLEND_INV_DEST_ALPHA,
         Factor::Constant => D3D12_BLEND_BLEND_FACTOR,
         Factor::OneMinusConstant => D3D12_BLEND_INV_BLEND_FACTOR,
+        Factor::SrcColor => D3D12_BLEND_SRC_COLOR,
     }
 }
 
@@ -62,7 +69,78 @@ impl FxState {
                 }],
             )?,
             pipes: HashMap::new(),
+            decal_set: SetLayout::new(
+                ctx,
+                &[
+                    Binding {
+                        binding: 0,
+                        kind: BindKind::Uniform,
+                        count: 1,
+                    },
+                    Binding {
+                        binding: 1,
+                        kind: BindKind::Texture,
+                        count: 1,
+                    },
+                ],
+            )?,
+            decal: None,
+            decal_tried: false,
         })
+    }
+
+    /// The realistic blood pipeline: `dst * src` over the colour, no depth
+    /// (rendering is begun without it while the depth is read).
+    fn decal_pipeline(&mut self, ctx: &std::sync::Arc<rhi_dx12::Context>, tex_set: &SetLayout) -> bool {
+        if self.decal_tried {
+            return self.decal.is_some();
+        }
+        self.decal_tried = true;
+        let made = (|| -> rhi_dx12::Result<Pipeline> {
+            let vs = Shader::from_wgsl(ctx, DECAL_WGSL, Stage::Vertex, "vs")?;
+            let fs = Shader::from_wgsl(ctx, DECAL_WGSL, Stage::Fragment, "fs")?;
+            let blend = Some(p::Blend {
+                src: D3D12_BLEND_ZERO,
+                dst: D3D12_BLEND_SRC_COLOR,
+                op: D3D12_BLEND_OP_ADD,
+                src_alpha: D3D12_BLEND_ZERO,
+                dst_alpha: D3D12_BLEND_ONE,
+                op_alpha: D3D12_BLEND_OP_ADD,
+            });
+            let write = (D3D12_COLOR_WRITE_ENABLE_RED.0 | D3D12_COLOR_WRITE_ENABLE_GREEN.0 | D3D12_COLOR_WRITE_ENABLE_BLUE.0) as u8;
+            let color = [p::ColorTarget {
+                format: COLOR_FORMAT,
+                blend,
+                write,
+            }];
+            let f4 = DXGI_FORMAT_R32G32B32A32_FLOAT;
+            let fmts = [DXGI_FORMAT_R32G32_FLOAT, DXGI_FORMAT_R32G32_FLOAT, f4, f4, f4, f4, DXGI_FORMAT_R8G8B8A8_UNORM];
+            let vb = p::VertexBuffer {
+                stride: DECAL_STRIDE,
+                per_instance: false,
+                attributes: DECAL_ATTRS.iter().zip(fmts).map(|(&(loc, off), f)| (loc, f, off)).collect(),
+            };
+            Pipeline::graphics(
+                ctx,
+                &p::GraphicsDesc {
+                    vertex: &vs,
+                    fragment: Some(&fs),
+                    buffers: &[vb],
+                    topology: p::Topology::TriangleList,
+                    cull: p::Cull::None,
+                    front_ccw: true,
+                    color: &color,
+                    depth: None,
+                    sets: &[&self.decal_set, tex_set],
+                    push: 0,
+                },
+            )
+        })();
+        match made {
+            Ok(pp) => self.decal = Some(pp),
+            Err(e) => eprintln!("native dx12: blood decal pipeline: {e}"),
+        }
+        self.decal.is_some()
     }
 
     fn pipeline(
@@ -156,14 +234,23 @@ pub(super) struct FxDraw {
     vb: D3D12_VERTEX_BUFFER_VIEW,
     n: u32,
     fix: f32,
+    /// Realistic blood (the decal pipeline): rendered colour only, with
+    /// this depth (the target's) read as a texture.
+    pub(super) decal: Option<ID3D12Resource>,
 }
 
 impl Dx12Native {
     /// The draws of one fx item (as `Backend::encode_fx` makes them),
     /// appended to `out`: vertices go to the frame arena.
-    pub(super) fn fx_draws(&mut self, t: &Target, set: &FxSet, out: &mut Vec<Draw>) {
-        let prepared = self.prep.prepare_fx(t, set);
-        if prepared.recs.is_empty() {
+    pub(super) fn fx_draws(&mut self, t: &Target, set: &FxSet, depth_key: Option<usize>, out: &mut Vec<Draw>) {
+        let mut prepared = self.prep.prepare_fx(t, set);
+        // Realistic blood reads the target's depth: without a sampleable
+        // one it is not drawn.
+        let depth = depth_key.and_then(|k| self.depths.get(&k)).filter(|w| w.color.usage.contains(ImageUsage::SAMPLED)).map(|w| w.color.raw.clone());
+        if depth.is_none() {
+            prepared.decals.clear();
+        }
+        if prepared.recs.is_empty() && prepared.decals.is_empty() {
             return;
         }
         if self.fx.is_none() {
@@ -224,13 +311,67 @@ impl Dx12Native {
                 vb: vbs[r.verts],
                 n: prepared.vertices[r.verts].len() as u32,
                 fix: r.fix,
+                decal: None,
+            }));
+        }
+        // Realistic blood, after the item's other draws.
+        let Some(depth) = depth else { return };
+        if prepared.decals.is_empty() || !self.fx.as_mut().expect("made above").decal_pipeline(&ctx, &self.tex_set) {
+            return;
+        }
+        for r in &prepared.decals {
+            if let Tex::Native(k) = r.tex {
+                if !self.textures.contains_key(&k) {
+                    continue;
+                }
+            }
+            let verts = &prepared.decal_vertices[r.verts];
+            let bytes: &[u8] = bytemuck::cast_slice(verts);
+            let (c, off) = self.slots[self.cur].arena.alloc(&ctx, bytes);
+            let vb = D3D12_VERTEX_BUFFER_VIEW {
+                BufferLocation: self.slots[self.cur].arena.chunks[c].address() + off,
+                SizeInBytes: bytes.len() as u32,
+                StrideInBytes: DECAL_STRIDE,
+            };
+            let set0 = self.alloc_set(9);
+            let set1 = self.alloc_set(2);
+            let Some(depth_img) = depth_key.and_then(|k| self.depths.get(&k)).map(|w| &w.color) else { return };
+            let slot = &mut self.slots[self.cur];
+            let u = slot.arena.alloc(&ctx, bytemuck::bytes_of(&r.params));
+            let pool = &slot.pools[slot.pool_at];
+            pool.write_buffer(
+                &set0,
+                0,
+                BindKind::Uniform,
+                &slot.arena.chunks[u.0],
+                u.1,
+                std::mem::size_of_val(&r.params) as u64,
+            );
+            pool.write_image(&set0, 1, 0, BindKind::Texture, depth_img);
+            let img = match r.tex {
+                Tex::Dummy => &self.dummy,
+                Tex::Native(k) => &self.textures[&k],
+            };
+            pool.write_image(&set1, 0, 0, BindKind::Texture, img);
+            pool.write_sampler(&set1, 1, &self.samplers[r.sampler]);
+            out.push(Draw::Fx(FxDraw {
+                key: FxKey { mask: 1, blend: None, depth: None },
+                sets: [set0, set1],
+                vb,
+                n: verts.len() as u32,
+                fix: 1.0,
+                decal: Some(depth.clone()),
             }));
         }
     }
 
     /// Records one fx draw inside the hand-over's rendering.
     pub(super) fn record_fx(&self, cl: &ID3D12GraphicsCommandList, d: &FxDraw) {
-        let Some(p) = self.fx.as_ref().and_then(|f| f.pipes.get(&d.key)) else {
+        let p = match d.decal {
+            Some(_) => self.fx.as_ref().and_then(|f| f.decal.as_ref()),
+            None => self.fx.as_ref().and_then(|f| f.pipes.get(&d.key)),
+        };
+        let Some(p) = p else {
             return;
         };
         p.bind(cl);

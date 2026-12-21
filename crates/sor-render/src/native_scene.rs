@@ -198,6 +198,8 @@ pub(crate) struct NativeScene {
     skin: (bool, f32),
     /// Blood on skin, 0..1 (`set_skin_blood`).
     blood: f32,
+    /// Realistic blood on the ground (`set_blood_decals`).
+    blood_decals: bool,
     /// Strand hair shading (`set_strand_hair`).
     hair: bool,
     /// Meshes a mod has a detailed version or a look of, so the switches
@@ -380,6 +382,25 @@ impl Renderer {
             blood.clear();
             if let Some(f) = self.native.values().next_back() {
                 blood.extend(f.blood.iter().copied());
+            }
+            // Realistic blood: on or off, the game time (splats dry) and
+            // the level's sun or moon (the strongest of its infinite
+            // lights) for the wet highlight.
+            let realistic = blood_look_env().unwrap_or(self.scene.blood_decals);
+            let newest = self.native.values().next_back().map(|f| {
+                let sun = f.lights.infinite.iter().filter(|l| l.color.iter().any(|&c| c > 1e-3)).max_by(|a, b| {
+                    let lum = |c: [f32; 3]| c[0] * 0.3 + c[1] * 0.6 + c[2] * 0.1;
+                    lum(a.color).total_cmp(&lum(b.color))
+                });
+                (f.frame, sun.map(|l| l.to_light))
+            });
+            let bd = &mut r.prep().blood_decals;
+            bd.realistic = realistic;
+            if let Some((frame, sun)) = newest {
+                bd.set_time(frame as f32 / 60.0);
+                if sun.is_some() {
+                    bd.light = sun;
+                }
             }
             r.end_frame();
             let old: Vec<u64> =
@@ -1363,6 +1384,15 @@ impl Renderer {
         }
     }
 
+    /// Blood on the ground (F1 > Display > World > Blood look): realistic
+    /// draws each splat as a projected decal that lies on the real ground
+    /// (steps, slopes, sand), wet and glossy dark red, drying to a matte
+    /// brown; off draws the game's flat splats. `SOR_BLOOD_LOOK=original`
+    /// or `realistic` wins.
+    pub fn set_blood_decals(&mut self, realistic: bool) {
+        self.scene.blood_decals = realistic;
+    }
+
     /// Eye and teeth gloss and skin sweat (F1 > Display; parts of material
     /// shading, so they show only with it on). `sweat` 0..1.
     pub fn set_skin_detail(&mut self, eyes: bool, sweat: f32) {
@@ -1492,4 +1522,16 @@ fn st_due(next: &mut u64, frame: u64) -> bool {
     }
     *next = frame + 300;
     true
+}
+
+/// `SOR_BLOOD_LOOK=original|realistic`: wins over the setting.
+fn blood_look_env() -> Option<bool> {
+    static V: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("SOR_BLOOD_LOOK").ok().and_then(|v| match v.trim() {
+            "original" | "ps2" | "0" | "off" => Some(false),
+            "realistic" | "1" | "on" => Some(true),
+            _ => None,
+        })
+    })
 }

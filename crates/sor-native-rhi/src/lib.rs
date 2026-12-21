@@ -681,6 +681,10 @@ pub struct Prep {
     /// How hurt each character is, by model instance (`NativeFrame::blood`),
     /// for blood on skin.
     pub blood: HashMap<u32, f32>,
+    /// Blood splats on the ground (F1 > Display > World > Blood look):
+    /// realistic draws them as projected wet-to-dry decals
+    /// (`prep_more::BloodDecals`), else the game's way.
+    pub blood_decals: crate::prep_more::BloodDecals,
     pub stats: Stats,
 }
 

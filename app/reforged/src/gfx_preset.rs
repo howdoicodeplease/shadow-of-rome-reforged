@@ -94,6 +94,7 @@ struct Sig {
     textures: u8,
     sky: u8,
     blood: u32,
+    blood_look: bool,
     materials: bool,
     hd_models: bool,
     eyes: bool,
@@ -155,6 +156,7 @@ fn sig(d: &Display) -> Sig {
         textures: d.textures,
         sky: d.sky,
         blood: d.blood_pools,
+        blood_look: d.blood_decals,
         materials: d.materials,
         hd_models: d.hd_models,
         eyes: d.eye_gloss,
@@ -206,6 +208,7 @@ fn values(l: Level) -> Sig {
         textures: 0,
         sky: 0,
         blood: sor_machine::blood_limit::ORIGINAL,
+        blood_look: false,
         materials: false,
         hd_models: false,
         eyes: false,
@@ -230,6 +233,7 @@ fn values(l: Level) -> Sig {
         textures: 2,
         sky: 1,
         blood: 256,
+        blood_look: true,
         materials: true,
         hd_models: true,
         eyes: true,
@@ -305,6 +309,7 @@ pub fn apply(d: &mut Display, l: Level) {
     d.textures = s.textures;
     d.sky = s.sky;
     d.blood_pools = s.blood;
+    d.blood_decals = s.blood_look;
     d.materials = s.materials;
     d.hd_models = s.hd_models;
     d.eye_gloss = s.eyes;
