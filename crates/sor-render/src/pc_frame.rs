@@ -1181,8 +1181,7 @@ impl Renderer {
     /// Audit item 8: the colour and depth buffers used in the last second,
     /// by shape. PS2-shaped: named by a GS memory address (not the PC
     /// picture or its depth) and taller than the picture (the GS path's
-    /// 512-line buffers), or any buffer while pixels are not square (the
-    /// internal scale differs across and down).
+    /// 512-line buffers). `SOR_TARGET_WHY=1` names what asks for them.
     pub(crate) fn buffer_census(&self) -> String {
         let recent = |last: u64| last + 60 >= self.frame;
         let screen_h = self.pc.layout.map_or(448, |l| l.size[1]);
@@ -1212,13 +1211,15 @@ impl Renderer {
             }
         }
         ps2.sort();
-        let square = (sx - sy).abs() < 1e-3;
+        // The picture's own pixels (one per screen pixel at 100% scale);
+        // the GS units it is drawn in map onto them by `sx` x `sy`.
+        let pic = self.pc.layout.map(|l| self.px(l.size[0], l.size[1]));
         format!(
-            "buffers: {} screen-shaped, {} PS2-shaped{}; pixels {} ({sx:.2} x {sy:.2} per GS pixel)",
+            "buffers: {} screen-shaped, {} PS2-shaped{}; picture {} ({sx:.2} x {sy:.2} px per GS unit)",
             pc,
             ps2.len(),
             if ps2.is_empty() { String::new() } else { format!(" ({})", ps2.join(", ")) },
-            if square { "square" } else { "not square" }
+            pic.map_or("-".into(), |(w, h)| format!("{w}x{h} px"))
         )
     }
 }

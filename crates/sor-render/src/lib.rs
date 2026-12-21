@@ -2306,6 +2306,14 @@ impl Renderer {
         let fbw = fbw.max(1);
         let key = tkey(fbp, fbw);
         let width = fbw * 64;
+        // Audit item 8: what still asks for a GS-shaped buffer in a PC tick
+        // (`SOR_TARGET_WHY=1`, the first callers by name).
+        static WHY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if self.pc.active && *WHY.get_or_init(|| std::env::var_os("SOR_TARGET_WHY").is_some()) {
+            let bt = std::backtrace::Backtrace::force_capture().to_string();
+            let fns: Vec<&str> = bt.lines().filter(|l| l.contains("sor_render::") && !l.contains("ensure_target")).take(3).map(|l| l.trim()).collect();
+            eprintln!("target-why {fbp:#x}/{fbw} h {height}: {fns:?}");
+        }
         // At least 512 lines (a whole PS2 frame), in powers of two, so frame
         // buffers sharing a depth buffer mostly have the same size and it is
         // rarely remade mid-frame (depth buffers are kept per height too:
