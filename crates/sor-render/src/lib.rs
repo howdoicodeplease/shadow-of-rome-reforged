@@ -865,6 +865,13 @@ pub struct Renderer {
     movie: Option<Movie>,
     /// Pictures presented so far.
     presents: u64,
+    /// Game frames executed so far: the clock a movie's hold runs on
+    /// (`Movie::seen`). It ran on presents before, so with in-between
+    /// frames (5+ presents a tick) a held full-screen picture lapsed
+    /// between the game's writes and ticks flipped between the original
+    /// path (picture shown) and the PC frame (picture lost): the cell's
+    /// room board flickered. `SOR_MOVIE_CLOCK=presents` = old.
+    movie_clock: u64,
     /// 3D (VU1) draws since the last present.
     movie_3d: u32,
     /// Native scene items (characters, levels; see `native_scene`).
@@ -1226,6 +1233,7 @@ impl Renderer {
             movie_gpu: Default::default(),
             movie: None,
             presents: 0,
+            movie_clock: 0,
             movie_3d: 0,
             scene: native_scene::NativeScene::default(),
             ui_native: native_ui::Stats::default(),
@@ -1696,6 +1704,7 @@ impl Renderer {
     /// Runs a list of GS commands. `mem` is the GS local memory as it is
     /// now (used to seed new render targets).
     pub fn execute(&mut self, cmds: &[Command], mem: &LocalMemory) {
+        self.movie_clock += 1;
         // Buffers kept through a rescale are at the old scale: drawing goes
         // into fresh ones.
         for k in std::mem::take(&mut self.held).into_keys() {
@@ -4409,7 +4418,7 @@ impl Renderer {
     /// `d` moved up onto the picture when it is a subtitle in the bottom
     /// bar of a playing movie (the same draws `movie_overlay` would frame).
     fn movie_lift(&self, d: &Draw) -> Option<Draw> {
-        let m = self.movie.as_ref().filter(|m| m.active(self.presents))?;
+        let m = self.movie.as_ref().filter(|m| m.active(self.movie_now()))?;
         let st = &d.state;
         if !self.lifts_subtitles()
             || d.path == 1
@@ -4445,7 +4454,7 @@ impl Renderer {
         if d.path == 1 {
             self.movie_3d += 1;
         }
-        let presents = self.presents;
+        let presents = self.movie_now();
         // Another picture over the whole buffer (not a clear or a fade to
         // black: the subtitles fading out over it keep the movie's framing).
         let covers =
@@ -4479,6 +4488,16 @@ impl Renderer {
     /// with black bars baked in above and below; shown as is, inside the
     /// 4:3 frame, they sat in a small box on a wide screen. `SOR_MOVIE_FILL=0`
     /// turns this off.
+    /// Now on the clock a movie's hold runs on (see `movie_clock`).
+    fn movie_now(&self) -> u64 {
+        static OLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *OLD.get_or_init(|| std::env::var("SOR_MOVIE_CLOCK").is_ok_and(|v| v.trim() == "presents")) {
+            self.presents
+        } else {
+            self.movie_clock
+        }
+    }
+
     fn movie_view(&mut self, c: &sor_gs::regs::DisplayCircuit, ow: u32, oh: u32) -> Option<([f32; 4], [f32; 4])> {
         self.presents += 1;
         let acc = std::mem::take(&mut self.movie_acc);
@@ -4504,7 +4523,7 @@ impl Renderer {
             .reduce(|a, r| [a[0].min(r[0]), a[1].min(r[1]), a[2].max(r[2]), a[3].max(r[3])]);
         let active = |m: &Movie, now: u64| m.active(now);
         if let Some(r) = wrote {
-            let now = self.presents;
+            let now = self.movie_now();
             self.movie = Some(match self.movie {
                 Some(m) if now <= m.seen + 3 && m.fbw == c.fbw as u32 => Movie {
                     rect: [m.rect[0].min(r[0]), m.rect[1].min(r[1]), m.rect[2].max(r[2]), m.rect[3].max(r[3])],
@@ -4523,7 +4542,7 @@ impl Renderer {
                 },
             });
         }
-        let m = self.movie.filter(|m| active(m, self.presents))?;
+        let m = self.movie.filter(|m| active(m, self.movie_now()))?;
         if self.settings.output.is_none() || !self.settings.keep_aspect || std::env::var("SOR_MOVIE_FILL").is_ok_and(|v| v == "0")
         {
             return None;
@@ -5240,7 +5259,7 @@ struct Movie {
     /// Subtitles and other small textured draws over it outside its area,
     /// kept until the movie ends so the framing doesn't jump.
     over: Option<[u32; 4]>,
-    /// The present it was last written before.
+    /// The game frame (`movie_clock`) it was last written in.
     seen: u64,
     /// Bottom of the read-out area, in GS pixels (where the bottom bar,
     /// and the subtitles in it, end).
@@ -5252,7 +5271,7 @@ struct Movie {
     covered: bool,
 }
 
-/// Presents a stopped movie keeps its framing while its last frame is
+/// Game frames a stopped movie keeps its framing while its last frame is
 /// still on screen (see `Movie::covered`).
 const MOVIE_HOLD: u64 = 240;
 
