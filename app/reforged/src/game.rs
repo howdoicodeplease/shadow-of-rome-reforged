@@ -142,7 +142,11 @@ struct Gpu {
     coop_at: Option<(u32, u32, u32, u32, crate::coop_hud::P2Bar)>,
     /// The mini map (`minimap`), what it last showed and where.
     minimap_ui: crate::ui::UiPass,
+    /// The map last asked of the painter (key, place), and whether a
+    /// painted map of the current showing is uploaded (drawn only then).
     minimap_key: Option<(Vec<i32>, u32, u32)>,
+    minimap_ready: bool,
+    minimap_painter: crate::minimap::Painter,
     /// HUD style Modern: the PC's crowd meter (`crowd_hud`) and what it
     /// last showed.
     crowd_ui: crate::ui::UiPass,
@@ -1054,6 +1058,8 @@ impl Game {
             coop_ui,
             minimap_ui,
             minimap_key: None,
+            minimap_ready: false,
+            minimap_painter: crate::minimap::Painter::new(),
             crowd_ui,
             crowd_key: None,
             coop_menu_ui,
@@ -3604,8 +3610,15 @@ impl Game {
             let size = ((r[3] / 11.0).round() as u32).clamp(24, 220);
             let at = ((x - size as f32 / 2.0).max(0.0) as u32, (y - size as f32 / 2.0).max(0.0) as u32, size);
             if gpu.marker_at != Some(at) {
-                let canvas = crate::cursor::wreath(size);
-                gpu.marker_ui.upload(&gpu.rt.device, &gpu.rt.queue, &canvas, at.0, at.1);
+                // The wreath only changes with its size: a move is a new
+                // place, not a new paint (it follows the target every
+                // frame while locked on).
+                if gpu.marker_at.map(|a| a.2) != Some(size) {
+                    let canvas = crate::cursor::wreath(size);
+                    gpu.marker_ui.upload(&gpu.rt.device, &gpu.rt.queue, &canvas, at.0, at.1);
+                } else {
+                    gpu.marker_ui.place(at.0, at.1);
+                }
                 gpu.marker_at = Some(at);
             }
         });
@@ -3680,11 +3693,30 @@ impl Game {
             let range = crate::minimap::RANGES[(self.display.minimap_range as usize).min(2)].1;
             let key = (crate::minimap::key(v, side, range), x, y);
             if gpu.minimap_key.as_ref() != Some(&key) {
-                let canvas = crate::minimap::paint(side, v, range, self.display.minimap == crate::minimap::Mode::Stealth);
-                gpu.minimap_ui.upload(&gpu.rt.device, &gpu.rt.queue, &canvas, x, y);
+                // Painted on its own thread (see `minimap::Painter`): the
+                // main loop never waits for it.
+                gpu.minimap_painter.ask(crate::minimap::Job {
+                    view: v.clone(),
+                    side,
+                    range,
+                    stealth_only: self.display.minimap == crate::minimap::Mode::Stealth,
+                    tag: key.clone(),
+                });
                 gpu.minimap_key = Some(key);
             }
+            if let Some(((_, x, y), side, bytes)) = gpu.minimap_painter.take() {
+                gpu.minimap_ui.upload_bytes(&gpu.rt.device, &gpu.rt.queue, side, side, &bytes, x, y);
+                gpu.minimap_ready = true;
+            }
         });
+        if minimap_shown.is_none() && (gpu.minimap_ready || gpu.minimap_key.is_some()) {
+            // Gone: the next showing starts from a fresh paint, never an
+            // old map.
+            gpu.minimap_painter.clear();
+            gpu.minimap_key = None;
+            gpu.minimap_ready = false;
+        }
+        let minimap_shown = minimap_shown.filter(|_| gpu.minimap_ready);
         let tail_ovl = Instant::now();
         let picture = &self.picture;
         // Not before the game has loaded: over the black boot screen the

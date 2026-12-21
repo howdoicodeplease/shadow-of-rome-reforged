@@ -214,6 +214,99 @@ pub fn paint(side: u32, v: &View, range: f32, stealth_only: bool) -> Canvas {
     cv
 }
 
+/// The map painted off the main loop: a 4K map is ~600 px square and
+/// costs 10-30 ms of CPU to paint, and it changes on almost every game
+/// frame in a stealth area (guards turn and walk), which held the whole
+/// main loop to the paint's pace (no in-between frames). One worker
+/// thread paints the newest asked-for view; older asks it never started
+/// are dropped. The main loop only uploads finished maps.
+pub struct Painter {
+    shared: std::sync::Arc<(std::sync::Mutex<Slot>, std::sync::Condvar)>,
+}
+
+/// A map to paint: the view, canvas side, range, stealth-only, and a tag
+/// handed back with the result (key and place).
+pub struct Job<T> {
+    pub view: View,
+    pub side: u32,
+    pub range: f32,
+    pub stealth_only: bool,
+    pub tag: T,
+}
+
+type Tag = (Vec<i32>, u32, u32);
+
+#[derive(Default)]
+struct Slot {
+    job: Option<Job<Tag>>,
+    done: Option<(Tag, u32, Vec<u8>)>,
+    quit: bool,
+}
+
+impl Painter {
+    pub fn new() -> Painter {
+        let shared = std::sync::Arc::new((std::sync::Mutex::new(Slot::default()), std::sync::Condvar::new()));
+        let w = shared.clone();
+        let spawned = std::thread::Builder::new().name("minimap paint".into()).spawn(move || {
+            let (m, cv) = &*w;
+            loop {
+                let job = {
+                    let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        if g.quit {
+                            return;
+                        }
+                        if let Some(j) = g.job.take() {
+                            break j;
+                        }
+                        g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
+                    }
+                };
+                let bytes = paint(job.side, &job.view, job.range, job.stealth_only).bytes();
+                m.lock().unwrap_or_else(|e| e.into_inner()).done = Some((job.tag, job.side, bytes));
+            }
+        });
+        if let Err(e) = spawned {
+            eprintln!("reforged: mini map painter thread: {e}");
+        }
+        Painter { shared }
+    }
+
+    /// Asks for a map; replaces an ask the worker has not started yet.
+    pub fn ask(&self, job: Job<Tag>) {
+        let (m, cv) = &*self.shared;
+        m.lock().unwrap_or_else(|e| e.into_inner()).job = Some(job);
+        cv.notify_one();
+    }
+
+    /// The newest finished map, if one came since the last call: its tag,
+    /// side and premultiplied RGBA8 pixels.
+    pub fn take(&self) -> Option<(Tag, u32, Vec<u8>)> {
+        self.shared.0.lock().unwrap_or_else(|e| e.into_inner()).done.take()
+    }
+
+    /// Drops any ask and any finished map (the map went away).
+    pub fn clear(&self) {
+        let mut g = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        g.job = None;
+        g.done = None;
+    }
+}
+
+impl Default for Painter {
+    fn default() -> Painter {
+        Painter::new()
+    }
+}
+
+impl Drop for Painter {
+    fn drop(&mut self) {
+        let (m, cv) = &*self.shared;
+        m.lock().unwrap_or_else(|e| e.into_inner()).quit = true;
+        cv.notify_one();
+    }
+}
+
 /// What the map last showed, to repaint only on a change: positions in
 /// pixels, angles in degrees, rounded.
 pub fn key(v: &View, side: u32, range: f32) -> Vec<i32> {
