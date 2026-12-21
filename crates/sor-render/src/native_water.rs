@@ -86,7 +86,8 @@ impl Renderer {
         if let Some(nt) = &tex {
             let t0 = nt.tex0;
             m.texture = Some(TexRef::Gs { tex0: t0.0, texa: 0 });
-            m.filter = if nt.tex1.mmag() { Filter::Linear } else { Filter::Nearest };
+            // Always filtered (point sampling was blocky above PS2 resolution).
+            m.filter = Filter::Linear;
             m.tfx = match t0.tfx() {
                 0 => TexFunc::Modulate,
                 1 => TexFunc::Decal,

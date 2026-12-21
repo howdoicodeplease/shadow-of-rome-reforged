@@ -501,7 +501,16 @@ impl Renderer {
                             items.push((c.clone(), false));
                         }
                         Item::Post(_) | Item::Ui(_) | Item::Hud(_) => {}
-                        Item::Water(_) => return Err("water"),
+                        // Water draws into the picture like the rest of the
+                        // 3D; what it samples (the frame copied aside, the
+                        // mirrored stage) is a buffer drawn earlier this tick
+                        // (plain copies read the picture, see `reads_at`).
+                        Item::Water(_) => {
+                            if clear.is_none() {
+                                return Err("3d before the clear");
+                            }
+                            items.push((c.clone(), false));
+                        }
                         Item::Movie(_) | Item::Sprites(_) => return Err("2d item"),
                         it if is_3d(it) => {
                             if clear.is_none() {

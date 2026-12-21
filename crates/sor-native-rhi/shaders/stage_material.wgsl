@@ -143,8 +143,9 @@ fn material_shade(i: VOut) -> vec4<f32> {
     if (P.flags.w != 0u) { a = min(t.a * c.a / 128.0, 255.0); }
     c = vec4(rgb, a);
     if (P.fog.w != 0.0 && i.no_fog == 0u) {
-        let f = trunc(i.fog);
-        c = vec4(floor((f * c.rgb + (255.0 - f) * P.fog.rgb) / 256.0), c.a);
+        // Full precision, as stage.wgsl (no PS2 8-bit steps).
+        let f = clamp(i.fog, 0.0, 255.0);
+        c = vec4((f * c.rgb + (255.0 - f) * P.fog.rgb) / 255.0, c.a);
     }
     if (P.misc.z >= 0.0 && c.a < P.misc.z) {
         discard;

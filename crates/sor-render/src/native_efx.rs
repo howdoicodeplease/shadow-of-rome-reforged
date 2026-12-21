@@ -178,7 +178,9 @@ fn material(d: &Draw) -> Result<Option<Writes>, &'static str> {
     };
     let material = Material {
         texture,
-        filter: if s.tex1.mmag() { Filter::Linear } else { Filter::Nearest },
+        // Always filtered: the PS2's point sampling only made effects blocky
+        // when drawn above PS2 resolution.
+        filter: Filter::Linear,
         tfx: match s.tex0.tfx() {
             0 => TexFunc::Modulate,
             1 => TexFunc::Decal,

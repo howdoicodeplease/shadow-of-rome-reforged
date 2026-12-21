@@ -81,8 +81,9 @@ fn texel(t: texture_2d<f32>, u: texture_2d<f32>, m: texture_2d<f32>, mc: texture
     // (blends can leave the float target outside that range).
     let sc = clamp(s.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
     let c = vec4<f32>(min(ce.rgb, max(fl.rgb, sc * l.a + l.rgb)), s.a);
-    // Stored values keep blend fractions the GS truncates: drop them.
-    let rgb = floor(clamp(c.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * 255.0 + 0.13) / 255.0;
+    // Full precision: the PS2's 8-bit truncation of stored blends is not
+    // copied (it only darkened and banded the picture).
+    let rgb = clamp(c.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
     return vec4<f32>(rgb, c.a);
 }
 

@@ -9,7 +9,7 @@ use sor_gs::draw::NativeCtx;
 use sor_gs::LocalMemory;
 use sor_native::backend::TargetViews;
 use sor_native::fx::FxSet;
-use sor_native::items::{Filter, TexRef};
+use sor_native::items::Filter;
 
 use crate::{Batch, Renderer};
 
@@ -37,13 +37,9 @@ impl Renderer {
             if m.fog.is_some() {
                 m.fog = Some([fog[0], fog[1], fog[2]]);
             }
-            // The packets leave TEX1 and CLAMP to the GS context: take them
-            // as the GS had them when the replaced draws ran.
-            if let Some(TexRef::Gs { tex0, .. }) = m.texture {
-                if let Some(nt) = ctx.texture(tex0) {
-                    m.filter = if nt.tex1.mmag() { Filter::Linear } else { Filter::Nearest };
-                }
-            }
+            // Always filtered: the GS context's TEX1 may ask for point
+            // sampling, which only made effects blocky above PS2 resolution.
+            m.filter = Filter::Linear;
             if !self.scene.native_texture_for(m, ctx, mem, frame, !rhi) {
                 continue;
             }
