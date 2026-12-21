@@ -1319,6 +1319,7 @@ impl Ctx {
         let Some(c) = m.native.as_mut() else { return };
         let Some((post, args)) = c.post_due(addr) else {
             c.end(addr, dma);
+            self.native_elide();
             return;
         };
         // Built after the call: its reads see what the call left. They do
@@ -1337,6 +1338,15 @@ impl Ctx {
         self.quiet_reads = quiet;
         if let Some(c) = self.m().native.as_mut() {
             c.end_built(addr, dma, built, uploads);
+        }
+        self.native_elide();
+    }
+
+    /// Hands the native items' skipped vertex lines to the DMA capture.
+    fn native_elide(&mut self) {
+        let m = self.m();
+        if let Some(r) = m.native.as_mut().and_then(|c| c.take_elide()) {
+            m.plat.hw.elide.set(r);
         }
     }
 
@@ -2442,6 +2452,21 @@ impl Boot {
             }
         }
         let frames = self.frames as u64;
+        // SOR_DMA_ELIDE_LOG=1: vertex bytes left out of the capture
+        // (`sor_platform::hw::Elide`), every 60 frames.
+        {
+            static LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            static SUM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let b = m.plat.hw.elide.take_bytes();
+            if *LOG.get_or_init(|| std::env::var_os("SOR_DMA_ELIDE_LOG").is_some()) {
+                let total = SUM.fetch_add(b, std::sync::atomic::Ordering::Relaxed) + b;
+                if frames % 60 == 59 {
+                    let kept: usize = m.plat.hw.packets_bytes();
+                    eprintln!("dma elide: {} KB/frame left out over the last 60 frames (this frame's capture {} KB)", total / 60 / 1024, kept / 1024);
+                    SUM.store(0, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        }
         let out = FrameOut {
             packets: m.plat.hw.take_packets(),
             writes: m.plat.hw.take_log(),

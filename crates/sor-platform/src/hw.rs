@@ -172,6 +172,94 @@ pub struct Hardware {
     /// memory (fromSPR), since those are packet writes no guest store makes.
     track: bool,
     dma_writes: Vec<(u32, u32)>,
+    /// VIF1 data the native renderer draws from the game's own structures
+    /// (see [`Elide`]): not copied into the captured transfer.
+    pub elide: Elide,
+}
+
+/// Tag addresses whose `ref` payload need not be captured: the packet
+/// lines a native item claimed whose data the front end skips anyway (a
+/// model's or level's vertex arrays, referenced from the game's mesh data
+/// every frame). Such a tag keeps its two VIFcodes in the capture (marks
+/// and VIF state as before) with its trailing `UNPACK` made a `NOP`, and
+/// its payload is left out. Host-side only: guest memory and registers
+/// are untouched, and it compares equal whatever it holds.
+#[derive(Clone, Default)]
+pub struct Elide {
+    /// Sorted, non-overlapping guest ranges (start, end).
+    ranges: Vec<(u32, u32)>,
+    /// Payload bytes left out since the last [`Elide::take_bytes`].
+    bytes: u64,
+}
+
+impl Elide {
+    /// Replaces the ranges (any order, may overlap).
+    pub fn set(&mut self, mut ranges: Vec<(u32, u32)>) {
+        ranges.retain(|r| r.0 < r.1);
+        ranges.sort_unstable();
+        let mut merged: Vec<(u32, u32)> = Vec::with_capacity(ranges.len());
+        for r in ranges {
+            match merged.last_mut() {
+                Some(l) if r.0 <= l.1 => l.1 = l.1.max(r.1),
+                _ => merged.push(r),
+            }
+        }
+        self.ranges = merged;
+    }
+
+    pub fn covers(&self, addr: u32) -> bool {
+        let i = self.ranges.partition_point(|r| r.1 <= addr);
+        self.ranges.get(i).is_some_and(|r| r.0 <= addr)
+    }
+
+    pub fn take_bytes(&mut self) -> u64 {
+        std::mem::take(&mut self.bytes)
+    }
+}
+
+impl PartialEq for Elide {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+impl Eq for Elide {}
+impl std::fmt::Debug for Elide {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Elide({} ranges)", self.ranges.len())
+    }
+}
+
+/// The tag's upper half with its second VIFcode, an `UNPACK` whose data is
+/// exactly the tag's `qwc` quadwords, made a `NOP`; `None` when the codes
+/// are anything else (the payload is then captured as usual). The first
+/// code must carry no data of its own.
+fn elide_codes(hi: u64, qwc: u32) -> Option<u64> {
+    let c0 = hi as u32;
+    let c1 = (hi >> 32) as u32;
+    let cmd0 = (c0 >> 24) & 0x7f;
+    // NOP, STCYCL, OFFSET, BASE, ITOP, STMOD, MSKPATH3, MARK, FLUSHE,
+    // FLUSH, FLUSHA, MSCAL, MSCALF, MSCNT.
+    if !matches!(cmd0, 0x00..=0x07 | 0x10 | 0x11 | 0x13 | 0x14 | 0x15 | 0x17) {
+        return None;
+    }
+    let cmd1 = (c1 >> 24) & 0x7f;
+    if cmd1 & 0x60 != 0x60 {
+        return None;
+    }
+    // A STCYCL just before with WL > CL (filling write) changes the size.
+    if cmd0 == 0x01 && ((c0 >> 8) & 0xff) > (c0 & 0xff) {
+        return None;
+    }
+    let vn = (cmd1 >> 2) & 3;
+    let vl = cmd1 & 3;
+    let num = match (c1 >> 16) & 0xff {
+        0 => 256,
+        n => n,
+    };
+    // Bits per element: 32, 16, 8, 5 (V4-5 packs a vertex in 16 bits).
+    let bits = if vl == 3 { 16 } else { (32 >> vl) * (vn + 1) };
+    let bytes = (num * bits).div_ceil(8);
+    (bytes.div_ceil(16) == qwc).then_some(hi & 0x0000_0000_ffff_ffff)
 }
 
 impl Hardware {
@@ -205,6 +293,11 @@ impl Hardware {
         if self.track && end > start {
             chunks.push(DmaChunk { tag_addr, start, end });
         }
+    }
+
+    /// Bytes of the captured transfers waiting for [`Hardware::take_packets`].
+    pub fn packets_bytes(&self) -> usize {
+        self.packets.iter().map(|p| p.data.len()).sum()
     }
 
     /// Captured transfers, oldest first.
@@ -406,7 +499,15 @@ impl Hardware {
                 }
                 3 | 4 => {
                     // ref / refs
-                    copy_qw(mem, addr, qwc, out);
+                    let elided = tte && self.track && ch == Channel::Vif1 && qwc > 0 && self.elide.covers(tadr);
+                    match elided.then(|| elide_codes(hi, qwc)).flatten() {
+                        Some(codes) => {
+                            let at = out.len() - 8;
+                            out[at..].copy_from_slice(&codes.to_le_bytes());
+                            self.elide.bytes += u64::from(qwc) * 16;
+                        }
+                        None => copy_qw(mem, addr, qwc, out),
+                    }
                     next = Some(after);
                 }
                 5 => {
@@ -655,6 +756,7 @@ impl Snapshot for Hardware {
             log: Vec::new(),
             track: false,
             dma_writes: Vec::new(),
+            elide: Elide::default(),
         })
     }
 }
@@ -662,6 +764,24 @@ impl Snapshot for Hardware {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn elide_codes_only_a_whole_unpack() {
+        // STCYCL 1,1 then UNPACK V4-32 x24: 24 qwords.
+        let hi = 0x0101u64 | (0x0101u64 << 24) | ((0x6c18_0000u64 | 0x8000) << 32);
+        assert_eq!(elide_codes(hi, 24), Some(hi & 0xffff_ffff));
+        assert_eq!(elide_codes(hi, 23), None);
+        // DIRECT (image data) is never left out.
+        assert_eq!(elide_codes(0x5000_0010u64 << 32, 16), None);
+        // V3-16 x10: 60 bytes -> 4 qwords.
+        assert_eq!(elide_codes(0x6900_0000u64 << 32 | 0x000a_0000u64 << 32, 4), Some(0));
+        // Filling write (WL 4 > CL 2) changes the size.
+        assert_eq!(elide_codes(0x0100_0402u64 | (0x6c18_0000u64 << 32), 24), None);
+        let mut e = Elide::default();
+        e.set(vec![(0x200, 0x300), (0x100, 0x180), (0x170, 0x210)]);
+        assert!(e.covers(0x100) && e.covers(0x20f) && e.covers(0x2ff));
+        assert!(!e.covers(0xff) && !e.covers(0x300));
+    }
     use crate::mem::PagedMem;
 
     fn tag(m: &mut PagedMem, at: u32, id: u64, qwc: u64, addr: u32, irq: bool) {

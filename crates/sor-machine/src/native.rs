@@ -298,6 +298,23 @@ pub struct Capture {
     cloth: cloth::ClothPass,
     /// Detailed crowd (`crowd`): 3D spectators on the near crowd cards.
     crowd: crowd::CrowdPass,
+    /// Claimed packet lines of this frame's and the last frame's items
+    /// whose vertex data the front end skips (`elide_ok`): their `ref`
+    /// payloads need not be captured (`sor_platform::hw::Elide`).
+    elide: Vec<(u64, Range<u32>)>,
+    elide_dirty: bool,
+}
+
+/// Whether an item's packets carry vertex data the front end never reads:
+/// levels, characters and shadow casters that name their own textures and
+/// state (`sor_native::declared`). `SOR_DMA_ELIDE=0`: capture it all.
+fn elide_ok(item: &sor_native::Item) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOR_DMA_ELIDE").map_or(true, |v| v != "0"))
+        && matches!(item, sor_native::Item::Models(_) | sor_native::Item::Stage(_) | sor_native::Item::Shadows(_))
+        && sor_native::declared::at_mark()
+        && sor_native::declared::own_state(item)
+        && sor_native::declared::textures(item).is_some()
 }
 
 impl Capture {
@@ -323,6 +340,24 @@ impl Capture {
             bodies: bodies::Bodies::default(),
             cloth: cloth::ClothPass::default(),
             crowd: crowd::CrowdPass::default(),
+            elide: Vec::new(),
+            elide_dirty: false,
+        }
+    }
+
+    /// The ranges for `sor_platform::hw::Elide` when they changed since
+    /// the last call.
+    pub fn take_elide(&mut self) -> Option<Vec<(u32, u32)>> {
+        if !std::mem::take(&mut self.elide_dirty) {
+            return None;
+        }
+        Some(self.elide.iter().map(|(_, r)| (r.start, r.end)).collect())
+    }
+
+    fn note_elide(&mut self, item: &sor_native::Item, ranges: &[Range<u32>]) {
+        if elide_ok(item) && !ranges.is_empty() {
+            self.elide.extend(ranges.iter().map(|r| (self.frame, r.clone())));
+            self.elide_dirty = true;
         }
     }
 
@@ -504,6 +539,7 @@ impl Capture {
             }
         }
         for b in built.into_iter().chain(fx::take_more()).chain(water::take_more()) {
+            self.note_elide(&b.item, &b.claims);
             let anchor = self.items.push(a.hook.system, a.hook.addr, b.item);
             self.post_claims.extend(b.claims.iter().cloned());
             self.claims.push((Owner { frame: self.frame, anchor }, b.claims));
@@ -525,8 +561,10 @@ impl Capture {
             a.writes.record(at, len);
         }
         if let Some(item) = a.item {
+            let ranges = a.writes.finish();
+            self.note_elide(&item, &ranges);
             let anchor = self.items.push(a.hook.system, a.hook.addr, item);
-            self.claims.push((Owner { frame: self.frame, anchor }, a.writes.finish()));
+            self.claims.push((Owner { frame: self.frame, anchor }, ranges));
         }
     }
 
@@ -579,6 +617,12 @@ impl Capture {
             }
             sor_native::declared::retire_before(f.frame.saturating_sub(16));
         }
+        // This frame's packets may go out during the next one: keep its
+        // lines one more frame (packet buffers alternate between frames).
+        let before = self.elide.len();
+        let keep_from = self.frame;
+        self.elide.retain(|(f, _)| *f >= keep_from);
+        self.elide_dirty |= self.elide.len() != before;
         self.frame += 1;
         (f, claims)
     }
