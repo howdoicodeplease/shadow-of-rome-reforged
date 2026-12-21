@@ -22,6 +22,8 @@ pub struct FxParams {
     pub flags: [u32; 4],
     pub tex_size: [f32; 4],
     pub fog: [f32; 4],
+    /// Ground decals the PC way (`sor_native::fx::decal_params`).
+    pub pull: [f32; 4],
 }
 
 /// A blend factor, API-neutral.
@@ -170,6 +172,7 @@ impl Prep {
                 (None, _) => &[(all, m.alpha_ref, dw)],
                 (Some(r), _) => &[(1, None, dw), (2, Some(r), dw)],
             };
+            let pull = if d.is_decal() && t.has_depth { sor_native::fx::decal_params(&tris) } else { [0.0; 4] };
             let mut used = false;
             for &(mask, aref, dw) in passes {
                 let params = FxParams {
@@ -191,6 +194,7 @@ impl Prep {
                         Some(c) => [c[0] as f32, c[1] as f32, c[2] as f32, 1.0],
                         None => [0.0; 4],
                     },
+                    pull,
                 };
                 let depth = t.has_depth.then_some((m.depth_test, dw));
                 if mask == 3 && depth.is_none_or(|d| !d.1) {
@@ -234,6 +238,6 @@ mod tests {
     #[test]
     fn fx_vertex_layout() {
         assert_eq!(FX_STRIDE, 32);
-        assert_eq!(std::mem::size_of::<FxParams>(), 80);
+        assert_eq!(std::mem::size_of::<FxParams>(), 96);
     }
 }

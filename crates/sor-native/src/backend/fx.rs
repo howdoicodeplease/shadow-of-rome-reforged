@@ -70,7 +70,7 @@ struct FxParams {
     misc: [f32; 4],
     flags: [u32; 4],
     tex_size: [f32; 4],
-    fog: [f32; 4],
+    fog: [f32; 4],    pull: [f32; 4],
 }
 
 /// The fx pipelines, made on first use.
@@ -253,6 +253,7 @@ impl Backend {
                         Some(c) => [c[0] as f32, c[1] as f32, c[2] as f32, 1.0],
                         None => [0.0; 4],
                     },
+                    pull: [0.0; 4],
                 };
                 let depth = Self::depth_key(&Material { depth_write: dw, ..m }, t.depth.is_some());
                 if mask == 3 && depth.is_none_or(|d| !d.1) {

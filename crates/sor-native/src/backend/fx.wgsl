@@ -15,6 +15,10 @@ struct Params {
     tex_size: vec4<f32>,
     // FOGCOL (0..255) and w: fogged.
     fog: vec4<f32>,
+    // Ground decals drawn the PC way (sor_native::fx::decal_params): x
+    // dz/dq, y lift toward the eye (world units, depth only), z alpha
+    // floor (of 128), w 1 = on.
+    pull: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> P: Params;
@@ -41,7 +45,15 @@ struct VOut {
 fn vs(v: VIn) -> VOut {
     var o: VOut;
     let xy = v.xy - P.offset_size.xy + P.misc.zw;
-    o.pos = vec4(xy.x / P.offset_size.z * 2.0 - 1.0, 1.0 - xy.y / P.offset_size.w * 2.0, clamp(v.zq.x * P.misc.x, 0.0, 1.0), 1.0);
+    var z = v.zq.x;
+    if (P.pull.y > 0.0 && v.zq.y > 0.0) {
+        // The same point moved `lift` toward the eye along its view ray:
+        // only its depth changes.
+        let w = 1.0 / v.zq.y;
+        let q2 = 1.0 / max(w - P.pull.y, w * 0.5);
+        z = z + P.pull.x * (q2 - v.zq.y);
+    }
+    o.pos = vec4(xy.x / P.offset_size.z * 2.0 - 1.0, 1.0 - xy.y / P.offset_size.w * 2.0, clamp(z * P.misc.x, 0.0, 1.0), 1.0);
     o.color = v.rgba * 255.0;
     o.stq = vec3(v.st * v.zq.y, v.zq.y);
     o.fog = v.fog;
@@ -70,6 +82,12 @@ fn shade(i: VOut) -> vec4<f32> {
             if (P.flags.z != 0u) { a = select(t.a + c.a, t.a, tfx == 3u); }
             c = vec4(rgb, a);
         }
+    }
+    if (P.pull.w > 0.0 && P.flags.x != 0u && P.flags.z != 0u) {
+        // The faintest texels of a decal are left out, the rest keep
+        // their strength.
+        let fl = P.pull.z;
+        c.a = select(0.0, (c.a - fl) * 128.0 / max(128.0 - fl, 1.0), c.a > fl);
     }
     if (P.fog.w != 0.0 && i.fog >= 0.0) {
         // GS fog: (F * C + (255 - F) * FOGCOL) >> 8.

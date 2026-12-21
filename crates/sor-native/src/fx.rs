@@ -200,6 +200,14 @@ impl FxDraw {
         }
     }
 
+    /// Ground decals (blood strips and the game's projected blood pools):
+    /// drawn as PC decals ([`decal_params`]).
+    pub fn is_decal(&self) -> bool {
+        // Screen draws that write depth where the texture is solid are the
+        // blood pools; the rest (sword trails, sparks) stay as they are.
+        matches!(self, FxDraw::Strip(_)) || matches!(self, FxDraw::Screen(d) if d.depth_on_pass.is_some())
+    }
+
     /// Its triangles in screen space (GS coordinates).
     pub fn triangles(&self, out: &mut Vec<FxVertex>) {
         match self {
@@ -599,4 +607,71 @@ mod tests {
         assert!((up[0] - 2048.0).abs() < 0.1, "{up:?}");
         assert!((up[1] - (2048.0 + 10.0 * std::f32::consts::SQRT_2)).abs() < 0.1, "{up:?}");
     }
+}
+
+/// How a ground decal is drawn on PC (`fx.wgsl` `pull`): `[dz/dq, lift,
+/// alpha floor, 1]`, or zeros for the PS2 way.
+///
+/// The PS2 drew the ground and its blood with the same integer depth maths,
+/// so blood lay exactly on the ground. On PC the ground's depth comes from
+/// the GPU and the blood's from the CPU, a hair apart, so the ground cut
+/// splats along straight lines and they flickered as the camera moved. A
+/// decal is now lifted `lift` world units toward the eye in depth only
+/// (its place on screen and its texture stay), so the ground under it can
+/// never win, while anything standing on it (feet, bodies) still covers it.
+/// The texture's faintest texels (below `alpha floor`, of 128) are left
+/// out: on the PS2's soft sand they were invisible, on detailed ground they
+/// showed as a lighter haze around each splat.
+///
+/// `dz/dq`: GS depth is linear in Q (1 / view depth) for one camera, and
+/// the slope comes from the decal's own vertices (least squares). Too
+/// little spread in Q (a decal seen flat on, far away) gives none, and the
+/// decal is drawn the PS2 way. `SOR_DECALS=ps2` draws all the PS2 way;
+/// `SOR_DECAL_TUNE=lift,floor` (defaults 16, 6).
+pub fn decal_params(verts: &[FxVertex]) -> [f32; 4] {
+    let (lift, floor) = decal_tuning();
+    if lift <= 0.0 && floor <= 0.0 {
+        return [0.0; 4];
+    }
+    let n = verts.len() as f64;
+    if n < 3.0 {
+        return [0.0; 4];
+    }
+    let (mut sq, mut sz, mut sqq, mut sqz) = (0f64, 0f64, 0f64, 0f64);
+    let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+    for v in verts {
+        let (q, z) = (v.q as f64, v.z as f64);
+        sq += q;
+        sz += z;
+        sqq += q * q;
+        sqz += q * z;
+        lo = lo.min(v.q);
+        hi = hi.max(v.q);
+    }
+    let var = sqq - sq * sq / n;
+    let slope = if hi > 0.0 && lo > 0.0 && (hi - lo) > hi * 1e-3 && var > 0.0 { ((sqz - sq * sz / n) / var) as f32 } else { 0.0 };
+    if !slope.is_finite() {
+        return [0.0, 0.0, floor, 1.0];
+    }
+    [slope, if slope != 0.0 { lift } else { 0.0 }, floor, 1.0]
+}
+
+fn decal_tuning() -> (f32, f32) {
+    static T: std::sync::OnceLock<(f32, f32)> = std::sync::OnceLock::new();
+    *T.get_or_init(|| {
+        if std::env::var("SOR_DECALS").is_ok_and(|v| matches!(v.trim(), "ps2" | "old" | "0" | "off")) {
+            return (0.0, 0.0);
+        }
+        let mut t = (16.0, 6.0);
+        if let Ok(v) = std::env::var("SOR_DECAL_TUNE") {
+            let p: Vec<f32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+            if let Some(&a) = p.first() {
+                t.0 = a;
+            }
+            if let Some(&b) = p.get(1) {
+                t.1 = b;
+            }
+        }
+        t
+    })
 }
