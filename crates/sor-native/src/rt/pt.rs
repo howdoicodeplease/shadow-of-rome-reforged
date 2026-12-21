@@ -318,6 +318,7 @@ const FLAG_GI_HALF: u32 = 128;
 /// The radiance cache also keeps characters and props (`SOR_PT_SHARC_ALL=1`, before Dec 21).
 const FLAG_SHARC_ALL: u32 = 256;
 const FLAG_GI_HALF_PIXEL: u32 = 512;
+const FLAG_SHARC_OLD: u32 = 1024;
 
 /// F1 > Display > "Bounce light rays" (path tracing): Half per frame (on)
 /// traces new bounce rays for alternate pixels each frame, the rest keep
@@ -425,6 +426,14 @@ static SHARC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new
 /// in the world cells it passed and smeared onto walls and pillars).
 fn sharc_all() -> bool {
     std::env::var("SOR_PT_SHARC_ALL").is_ok_and(|v| v == "1")
+}
+
+/// `SOR_PT_SHARC_CAP=old`: the radiance cache's bounce keeps the full
+/// albedo and its samples are capped by brightness only (before Dec 21:
+/// light bouncing between cached cells grew without end in blue and red,
+/// which brightness barely counts, into a purple and yellow glow on walls).
+fn sharc_old() -> bool {
+    std::env::var("SOR_PT_SHARC_CAP").is_ok_and(|v| v == "old")
 }
 
 pub fn set_sharc(on: bool) {
@@ -816,7 +825,7 @@ impl PtView {
         gpu.write_buffer(self.frame_buf, 0, bytemuck::bytes_of(&frame));
         let mut flags = 0;
         let sharc = s.sharc && sharc_on();
-        for (on, bit) in [(s.restir, FLAG_RESTIR), (s.multi_bounce, FLAG_FEEDBACK), (s.denoise, FLAG_DENOISE), (sharc, FLAG_SHARC), (s.blue_noise && blue_noise_on(), FLAG_BLUE), (s.restir && s.spec_reuse && spec_reuse_on(), FLAG_SPEC_REUSE), (gi_vis_each(), FLAG_GI_VIS_EACH), (s.restir && gi_half_on(), FLAG_GI_HALF), (sharc_all(), FLAG_SHARC_ALL), (gi_half_pixel(), FLAG_GI_HALF_PIXEL)] {
+        for (on, bit) in [(s.restir, FLAG_RESTIR), (s.multi_bounce, FLAG_FEEDBACK), (s.denoise, FLAG_DENOISE), (sharc, FLAG_SHARC), (s.blue_noise && blue_noise_on(), FLAG_BLUE), (s.restir && s.spec_reuse && spec_reuse_on(), FLAG_SPEC_REUSE), (gi_vis_each(), FLAG_GI_VIS_EACH), (s.restir && gi_half_on(), FLAG_GI_HALF), (sharc_all(), FLAG_SHARC_ALL), (gi_half_pixel(), FLAG_GI_HALF_PIXEL), (sharc_old(), FLAG_SHARC_OLD)] {
             if on {
                 flags |= bit;
             }

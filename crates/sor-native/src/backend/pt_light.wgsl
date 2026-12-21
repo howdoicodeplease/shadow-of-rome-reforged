@@ -21,6 +21,11 @@
 
 const PT_SHARC: u32 = 8u;
 const PT_SHARC_ALL: u32 = 256u;
+// Old cache feedback (no albedo cap, no per-channel cap): SOR_PT_SHARC_CAP=old.
+const PT_SHARC_OLD: u32 = 1024u;
+// Most albedo the cache's own bounce passes on: light going round between
+// cached cells loses at least this share each time, so it settles.
+const SHARC_BOUNCE_ALBEDO: f32 = 0.8;
 
 // Whether a hit may train or read the radiance cache: the level only. The
 // cache's cells are fixed in the world and live for seconds, so a moving
@@ -116,7 +121,10 @@ fn sharc_update(pos: vec3<f32>, n: vec3<f32>, lo: vec3<f32>) {
     if atomicAdd(&sharc_acc[b + 3u], 1u) >= 256u {
         return;
     }
-    let f = vec3<u32>(clamp(lo, vec3<f32>(0.0), vec3<f32>(4000.0)) * SHARC_FIXED);
+    // Each channel capped like brightness: a luma cap alone lets blue
+    // and red (which brightness barely counts) climb without end.
+    let cap = select(pt.misc.x, 4000.0, pt_flag(PT_SHARC_OLD));
+    let f = vec3<u32>(clamp(lo, vec3<f32>(0.0), vec3<f32>(min(cap, 4000.0))) * SHARC_FIXED);
     atomicAdd(&sharc_acc[b], f.x);
     atomicAdd(&sharc_acc[b + 1u], f.y);
     atomicAdd(&sharc_acc[b + 2u], f.z);
@@ -319,7 +327,8 @@ fn pt_shade_hit(h: Surface, dist: f32) -> vec3<f32> {
             let h2 = surface_at(hit, o, dir);
             var c = vec3<f32>(0.0);
             if pt_cacheable(h2) && sharc_query(h2.position, h2.normal, length(h2.position - o), &c) {
-                lo += albedo * c;
+                let a = select(min(albedo, vec3<f32>(SHARC_BOUNCE_ALBEDO)), albedo, pt_flag(PT_SHARC_OLD));
+                lo += a * c;
             } else {
                 lo += albedo * pt_shade_hit_local(h2);
                 // Light off a character would outlive it in the cell.
