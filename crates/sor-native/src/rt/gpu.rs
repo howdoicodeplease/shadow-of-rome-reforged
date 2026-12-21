@@ -284,6 +284,14 @@ pub struct Draw<'a> {
 
 /// The backend the ray tracing passes run on. See the module docs for the
 /// rules; handles from one backend are meaningless to another.
+/// A pipeline's shaders for [`RtGpu::warm_pipelines`]: a compute entry
+/// point, or a vertex + fragment pair.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WarmEntry {
+    Compute(&'static str),
+    Raster(&'static str, &'static str),
+}
+
 pub trait RtGpu {
     /// The device can build acceleration structures and trace ray queries.
     fn ray_tracing(&self) -> bool;
@@ -308,6 +316,12 @@ pub trait RtGpu {
     /// shader that does not compile (they are compiled in).
     fn compute_pipeline(&mut self, label: &str, wgsl: &str, entry: &str) -> Pipeline;
     fn raster_pipeline(&mut self, desc: &RasterDesc) -> Pipeline;
+    /// Starts the CPU side of these pipelines' shaders (parsing, SPIR-V or
+    /// DXIL) on a worker thread, so a later [`RtGpu::compute_pipeline`] /
+    /// [`RtGpu::raster_pipeline`] with the same source and entry points only
+    /// makes the device objects. Returns at once; a backend without it
+    /// ignores the call.
+    fn warm_pipelines(&mut self, _jobs: Vec<(String, Vec<WarmEntry>)>) {}
 
     fn create_blas(&mut self, desc: &BlasDesc) -> Blas;
     /// True when [`RtGpu::create_micromap`] can make micromaps.

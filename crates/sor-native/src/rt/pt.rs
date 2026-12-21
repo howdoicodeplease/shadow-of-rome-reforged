@@ -492,6 +492,23 @@ pub mod sources {
     }
 }
 
+/// Starts preparing the path tracer's pipelines on the backend's worker
+/// thread (call when path tracing is switched on): the first traced frame
+/// then only makes the device objects instead of compiling 11 large shaders
+/// on the render thread (1.2-3.2 s in the real game, Dec 21). Cheap to call
+/// again.
+pub fn warm(gpu: &mut dyn RtGpu) {
+    use super::gpu::WarmEntry::{Compute, Raster};
+    gpu.warm_pipelines(vec![
+        (sources::gi(), vec![Compute("gi_initial"), Compute("gi_spatial")]),
+        (sources::di(), vec![Compute("di_initial"), Compute("di_spatial")]),
+        (sources::spec(), vec![Compute("spec_main")]),
+        (sources::game(), vec![Raster("vs_pt", "fs_pt"), Raster("vs_pt_full", "fs_pt_comp")]),
+        (sources::sharc(), vec![Compute("sharc_resolve")]),
+        (sources::denoise(), vec![Compute("dn_temporal"), Compute("dn_atrous"), Compute("dn_remod")]),
+    ]);
+}
+
 fn tex(gpu: &mut dyn RtGpu, label: &str, size: [u32; 2], format: Format) -> Image {
     gpu.create_image(&ImageDesc {
         label,

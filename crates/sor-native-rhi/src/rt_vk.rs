@@ -129,10 +129,9 @@ struct Compiled {
 /// WGSL group/binding as set/binding, as in `rhi_vk::shader`) and reflects
 /// the bindings the entry points use.
 fn compile(src: &str, entries: &[(naga::ShaderStage, &str)]) -> Result<Compiled, String> {
-    let module = naga::front::wgsl::parse_str(src).map_err(|e| e.emit_to_string(src))?;
-    let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
-        .validate(&module)
-        .map_err(|e| e.emit_to_string(src))?;
+    // Parsed once per source (several pipelines share one).
+    let parsed = crate::pipe_memo::parse(src)?;
+    let (module, info) = (&parsed.module, &parsed.info);
     let options = naga::back::spv::Options {
         lang_version: (1, 4),
         // Clip space stays wgpu's: the viewport is flipped instead.
@@ -185,12 +184,40 @@ fn compile(src: &str, entries: &[(naga::ShaderStage, &str)]) -> Result<Compiled,
             shader_stage: stage,
             entry_point: name.to_string(),
         };
-        words.push(naga::back::spv::write_vec(&module, &info, &options, Some(&pipeline)).map_err(|e| e.to_string())?);
+        words.push(naga::back::spv::write_vec(module, info, &options, Some(&pipeline)).map_err(|e| e.to_string())?);
     }
     for g in &mut groups {
         g.sort_by_key(|s| s.binding);
     }
     Ok(Compiled { words, groups })
+}
+
+static COMPILED: crate::pipe_memo::Memo<Compiled> = crate::pipe_memo::Memo::new();
+
+fn compiled_key(src: &str, entries: &[(naga::ShaderStage, &str)]) -> u64 {
+    let mut parts: Vec<&[u8]> = vec![b"rt_vk v1", src.as_bytes()];
+    for (stage, name) in entries {
+        parts.push(match stage {
+            naga::ShaderStage::Vertex => b"vs",
+            naga::ShaderStage::Fragment => b"fs",
+            _ => b"cs",
+        });
+        parts.push(name.as_bytes());
+    }
+    crate::pipe_memo::key(&parts)
+}
+
+/// [`compile`], once per process for each source and entry points (a
+/// `warm_pipelines` worker may have done it already).
+fn compiled(src: &str, entries: &[(naga::ShaderStage, &str)]) -> Result<Arc<Compiled>, String> {
+    COMPILED.get(compiled_key(src, entries), || compile(src, entries))
+}
+
+fn warm_entries(e: crate::pipe_memo::WarmEntry) -> Vec<(naga::ShaderStage, &'static str)> {
+    match e {
+        crate::pipe_memo::WarmEntry::Compute(c) => vec![(naga::ShaderStage::Compute, c)],
+        crate::pipe_memo::WarmEntry::Raster(v, f) => vec![(naga::ShaderStage::Vertex, v), (naga::ShaderStage::Fragment, f)],
+    }
 }
 
 // ---- resources ----
@@ -1191,17 +1218,17 @@ impl RtGpu for RtVk {
     }
 
     fn compute_pipeline(&mut self, label: &str, wgsl: &str, entry: &str) -> g::Pipeline {
-        let c = compile(wgsl, &[(naga::ShaderStage::Compute, entry)]).unwrap_or_else(|e| panic!("rt_vk: {label}: {e}"));
+        let c = compiled(wgsl, &[(naga::ShaderStage::Compute, entry)]).unwrap_or_else(|e| panic!("rt_vk: {label}: {e}"));
         let shader = Shader::from_spirv(&self.ctx, &c.words[0], Stage::Compute, entry).unwrap_or_else(|e| panic!("rt_vk: {label}: {e}"));
         let sets = self.make_pipeline_layouts(&c.groups, vk::ShaderStageFlags::COMPUTE);
         let refs: Vec<&SetLayout> = sets.iter().collect();
         let pipe = VkPipeline::compute(&self.ctx, &shader, &refs, 0).unwrap_or_else(|e| panic!("rt_vk: {label}: {e}"));
-        self.add_pipeline(label, pipe, sets, c.groups, 0)
+        self.add_pipeline(label, pipe, sets, c.groups.clone(), 0)
     }
 
     fn raster_pipeline(&mut self, d: &g::RasterDesc) -> g::Pipeline {
         let label = d.label;
-        let c = compile(d.wgsl, &[(naga::ShaderStage::Vertex, d.vs), (naga::ShaderStage::Fragment, d.fs)])
+        let c = compiled(d.wgsl, &[(naga::ShaderStage::Vertex, d.vs), (naga::ShaderStage::Fragment, d.fs)])
             .unwrap_or_else(|e| panic!("rt_vk: {label}: {e}"));
         let vs = Shader::from_spirv(&self.ctx, &c.words[0], Stage::Vertex, d.vs).unwrap_or_else(|e| panic!("rt_vk: {label}: {e}"));
         let fs = Shader::from_spirv(&self.ctx, &c.words[1], Stage::Fragment, d.fs).unwrap_or_else(|e| panic!("rt_vk: {label}: {e}"));
@@ -1247,7 +1274,22 @@ impl RtGpu for RtVk {
             push: 0,
         };
         let pipe = VkPipeline::graphics(&self.ctx, &desc).unwrap_or_else(|e| panic!("rt_vk: {label}: {e}"));
-        self.add_pipeline(label, pipe, sets, c.groups, d.vertex_stride)
+        self.add_pipeline(label, pipe, sets, c.groups.clone(), d.vertex_stride)
+    }
+
+    fn warm_pipelines(&mut self, jobs: Vec<(String, Vec<crate::pipe_memo::WarmEntry>)>) {
+        let mut todo = Vec::new();
+        for (src, es) in jobs {
+            let src: Arc<str> = src.into();
+            for e in es {
+                if !COMPILED.known(compiled_key(&src, &warm_entries(e))) {
+                    todo.push((src.clone(), e));
+                }
+            }
+        }
+        crate::pipe_memo::spawn_warm("rt_vk", todo, |src, e| {
+            let _ = compiled(src, &warm_entries(e));
+        });
     }
 
     fn create_blas(&mut self, desc: &g::BlasDesc) -> g::Blas {
@@ -1663,5 +1705,30 @@ impl Drop for RtVk {
                 m.loader.destroy_debug_utils_messenger(m.raw, None);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod warm_tests {
+    use super::*;
+    use sor_native::rt::pt::sources;
+
+    /// The path tracer's pipelines compile through the memo (as the warm-up
+    /// thread makes them), and a second ask is the same result.
+    #[test]
+    fn path_tracer_shaders_compile_once() {
+        let t0 = std::time::Instant::now();
+        for (src, entries) in [
+            (sources::gi(), vec![(naga::ShaderStage::Compute, "gi_initial")]),
+            (sources::gi(), vec![(naga::ShaderStage::Compute, "gi_spatial")]),
+            (sources::denoise(), vec![(naga::ShaderStage::Compute, "dn_remod")]),
+            (sources::game(), vec![(naga::ShaderStage::Vertex, "vs_pt"), (naga::ShaderStage::Fragment, "fs_pt")]),
+        ] {
+            let a = compiled(&src, &entries).unwrap();
+            let b = compiled(&src, &entries).unwrap();
+            assert!(Arc::ptr_eq(&a, &b));
+            assert_eq!(a.words.len(), entries.len());
+        }
+        eprintln!("4 pt pipelines' SPIR-V in {:.0} ms", t0.elapsed().as_secs_f64() * 1000.0);
     }
 }

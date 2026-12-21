@@ -1306,11 +1306,13 @@ impl RtGpu for RtDx12 {
     }
 
     fn compute_pipeline(&mut self, label: &str, wgsl: &str, entry: &str) -> Pipeline {
-        let (module, info) = dxr::parse(wgsl).unwrap_or_else(|e| panic!("rt_dx12: {label}: {e}"));
-        let refl = dxr::reflect(&module, &info, &[(Stage::Compute, entry)]).unwrap_or_else(|e| panic!("rt_dx12: {label}: {e}"));
-        let groups = dxr::group_layouts(&refl);
+        // Parsing, reflection and DXIL: memoised, maybe done already by the
+        // warm-up thread, and kept on disk (crate::pipe_memo).
+        let p = crate::pipe_memo::dx::prepare(wgsl, &[(Stage::Compute, entry)], self.ctx.info.shader_model_minor)
+            .unwrap_or_else(|e| panic!("rt_dx12: {label}: {e}"));
+        let groups = p.groups.clone();
         let rl = dxr::root_signature(&self.ctx, &groups, false).unwrap_or_else(|e| panic!("rt_dx12: {label}: {e}"));
-        let cs = dxr::compile_entry(&self.ctx, &module, Stage::Compute, entry).unwrap_or_else(|e| panic!("rt_dx12: {label}: {e}"));
+        let cs = &p.code[0];
         let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
             pRootSignature: std::mem::ManuallyDrop::new(Some(rl.root.clone())),
             CS: D3D12_SHADER_BYTECODE { pShaderBytecode: cs.as_ptr() as *const _, BytecodeLength: cs.len() },
@@ -1326,12 +1328,11 @@ impl RtGpu for RtDx12 {
 
     fn raster_pipeline(&mut self, d: &RasterDesc) -> Pipeline {
         let label = d.label;
-        let (module, info) = dxr::parse(d.wgsl).unwrap_or_else(|e| panic!("rt_dx12: {label}: {e}"));
-        let refl = dxr::reflect(&module, &info, &[(Stage::Vertex, d.vs), (Stage::Fragment, d.fs)]).unwrap_or_else(|e| panic!("rt_dx12: {label}: {e}"));
-        let groups = dxr::group_layouts(&refl);
+        let p = crate::pipe_memo::dx::prepare(d.wgsl, &[(Stage::Vertex, d.vs), (Stage::Fragment, d.fs)], self.ctx.info.shader_model_minor)
+            .unwrap_or_else(|e| panic!("rt_dx12: {label}: {e}"));
+        let groups = p.groups.clone();
         let rl = dxr::root_signature(&self.ctx, &groups, true).unwrap_or_else(|e| panic!("rt_dx12: {label}: {e}"));
-        let vs = dxr::compile_entry(&self.ctx, &module, Stage::Vertex, d.vs).unwrap_or_else(|e| panic!("rt_dx12: {label}: {e}"));
-        let fs = dxr::compile_entry(&self.ctx, &module, Stage::Fragment, d.fs).unwrap_or_else(|e| panic!("rt_dx12: {label}: {e}"));
+        let (vs, fs) = (&p.code[0], &p.code[1]);
         let elements: Vec<D3D12_INPUT_ELEMENT_DESC> = if d.vertex_stride == 0 {
             Vec::new()
         } else {
@@ -1418,6 +1419,10 @@ impl RtGpu for RtDx12 {
         drop(std::mem::ManuallyDrop::into_inner(desc.pRootSignature));
         let pso = pso.unwrap_or_else(|e| panic!("rt_dx12: {label}: CreateGraphicsPipelineState: {e}"));
         self.add_pipe(label, pso, rl, groups, false, d.vertex_stride, d.depth)
+    }
+
+    fn warm_pipelines(&mut self, jobs: Vec<(String, Vec<crate::pipe_memo::WarmEntry>)>) {
+        crate::pipe_memo::dx::warm(jobs, self.ctx.info.shader_model_minor);
     }
 
     fn create_blas(&mut self, desc: &BlasDesc) -> Blas {

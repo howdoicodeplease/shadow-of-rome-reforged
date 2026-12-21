@@ -347,6 +347,10 @@ impl Renderer {
         rt.set_full(full);
         rt.set_quality(quality(level));
         rt.set_path_tracing(pt);
+        if pt {
+            // Its shaders on a worker thread now, not on the first traced frame.
+            sor_native::rt::pt::warm(rt.gpu.dyn_gpu());
+        }
         if no_rays() {
             rt.disable_rays();
         }
