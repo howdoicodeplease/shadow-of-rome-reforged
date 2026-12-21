@@ -64,6 +64,10 @@ struct P {
     z: vec4<u32>,
     // per effect
     e: vec4<f32>,
+    // x: 1 for the HD versions (Screen effects: Modern): read and blend
+    // in full precision per screen pixel, blurs as area averages; 0 for
+    // the PS2 versions (8-bit steps, GS pixel grid)
+    hd: vec4<f32>,
     // a 256-entry table
     tab: array<vec4<u32>, 64>,
 };
@@ -92,10 +96,16 @@ fn tab(i: u32) -> u32 {
 
 // A value as a half float target stores it.
 fn h(v: f32) -> f32 {
+    if (g_hd) {
+        return v;
+    }
     return unpack2x16float(pack2x16float(vec2<f32>(v, 0.0))).x;
 }
 
 fn h3(v: vec3<f32>) -> vec3<f32> {
+    if (g_hd) {
+        return v;
+    }
     return vec3<f32>(unpack2x16float(pack2x16float(v.xy)), h(v.z));
 }
 
@@ -103,11 +113,49 @@ fn h3(v: vec3<f32>) -> vec3<f32> {
 // rendered pixel sits (0..1).
 var<private> g_n: vec2<i32>;
 var<private> g_sub: vec2<f32>;
+var<private> g_pos: vec2<f32>;
+var<private> g_hd: bool;
 
 fn setup(pos: vec2<f32>) {
     let g = pos / u.sc.xy;
     g_n = vec2<i32>(floor(g));
     g_sub = fract(g);
+    g_pos = pos;
+    g_hd = u.hd.x > 0.5;
+}
+
+// An 8-bit step of the PS2 versions; the HD versions keep the value.
+fn q8(v: f32) -> f32 {
+    if (g_hd) {
+        return v;
+    }
+    return floor(v);
+}
+
+fn q83(v: vec3<f32>) -> vec3<f32> {
+    if (g_hd) {
+        return v;
+    }
+    return floor(v);
+}
+
+// HD: the mean colour (0..255) of texture `t` over a box `size` GS pixels
+// wide whose corner is `lo` GS pixels from this screen pixel (4x4 taps,
+// each a bilinear-free load inside the region).
+fn box_rgb(t: texture_2d<f32>, lo: vec2<f32>, size: vec2<f32>, s: vec2<f32>) -> vec3<f32> {
+    let dims = vec2<i32>(textureDimensions(t));
+    let rlo = vec2<f32>(u.reg.xy) * s;
+    let rhi = vec2<f32>(u.reg.zw) * s - 1.0;
+    var c = vec3<f32>(0.0);
+    for (var ty = 0; ty < 4; ty++) {
+        for (var tx = 0; tx < 4; tx++) {
+            let o = lo + (vec2<f32>(f32(tx), f32(ty)) + 0.5) * 0.25 * size;
+            let p = clamp(g_pos + o * s, rlo, rhi);
+            let v = textureLoad(t, clamp(vec2<i32>(floor(p)), vec2<i32>(0), dims - 1), 0);
+            c += clamp(v.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+        }
+    }
+    return c * (255.0 / 16.0);
 }
 
 fn creg(n: vec2<i32>) -> vec2<i32> {
@@ -121,7 +169,11 @@ fn fb(t: texture_2d<f32>, n: vec2<i32>, s: vec2<f32>) -> vec4<f32> {
     let dims = vec2<i32>(textureDimensions(t));
     let p = clamp(vec2<i32>(floor((vec2<f32>(creg(n)) + g_sub) * s)), vec2<i32>(0), dims - 1);
     let v = textureLoad(t, p, 0);
-    return floor(vec4<f32>(clamp(v.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * 255.0, clamp(v.a * 128.0, 0.0, 255.0)) + 0.13);
+    let a = floor(clamp(v.a * 128.0, 0.0, 255.0) + 0.13);
+    if (g_hd) {
+        return vec4<f32>(clamp(v.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * 255.0, a);
+    }
+    return vec4<f32>(floor(clamp(v.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * 255.0 + 0.13), a);
 }
 
 // The stored value of a texture at this rendered pixel (rgb 0..1).
@@ -162,7 +214,7 @@ fn fs_edge(i: FsOut) -> @location(0) vec4<f32> {
             }
         }
     }
-    let a = floor(u.k.x * edges * 0.25);
+    let a = q8(u.k.x * edges * 0.25);
     let f = here(ta, i.pos.xy);
     return vec4<f32>(f.rgb * (1.0 - a / 128.0), f.a);
 }
@@ -177,12 +229,16 @@ fn fs_dof_a(i: FsOut) -> @location(0) vec4<f32> {
     }
     let s = u.sc.xy;
     var c = vec3<f32>(0.0);
-    for (var ey = -1; ey < 1; ey++) {
-        for (var ex = -1; ex < 1; ex++) {
-            c += round(fb(ta, g_n + vec2<i32>(ex, ey), s).rgb);
+    if (g_hd) {
+        c = box_rgb(ta, vec2<f32>(-1.5), vec2<f32>(2.0), s);
+    } else {
+        for (var ey = -1; ey < 1; ey++) {
+            for (var ex = -1; ex < 1; ex++) {
+                c += round(fb(ta, g_n + vec2<i32>(ex, ey), s).rgb);
+            }
         }
+        c = floor(c * 0.25);
     }
-    c = floor(c * 0.25);
     return vec4<f32>(c * u.k.x / 255.0, 0.0);
 }
 
@@ -195,12 +251,16 @@ fn fs_dof_b(i: FsOut) -> @location(0) vec4<f32> {
     }
     let s = u.sc.xy;
     var c = vec3<f32>(0.0);
-    for (var ey = 0; ey < 2; ey++) {
-        for (var ex = 0; ex < 2; ex++) {
-            c += round(fb(tb, g_n + vec2<i32>(ex, ey), s).rgb);
+    if (g_hd) {
+        c = box_rgb(tb, vec2<f32>(-0.5), vec2<f32>(2.0), s);
+    } else {
+        for (var ey = 0; ey < 2; ey++) {
+            for (var ex = 0; ex < 2; ex++) {
+                c += round(fb(tb, g_n + vec2<i32>(ex, ey), s).rgb);
+            }
         }
+        c = floor(c * 0.25);
     }
-    c = floor(c * 0.25);
     return vec4<f32>(c * u.k.x / 255.0, 0.0);
 }
 
@@ -210,6 +270,22 @@ fn fs_dof_b(i: FsOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_af(i: FsOut) -> @location(0) vec4<f32> {
     setup(i.pos.xy);
+    if (g_hd) {
+        // Where this screen pixel falls in the display buffer, read
+        // bilinearly in full precision.
+        let uv = (g_pos / u.sc.xy - 0.5) * u.k.yz;
+        let i0 = vec2<i32>(floor(uv));
+        let fr = fract(uv);
+        let dims = vec2<i32>(textureDimensions(tb));
+        var t: array<vec3<f32>, 4>;
+        for (var k = 0; k < 4; k++) {
+            let n = clamp(i0 + vec2<i32>(k & 1, k >> 1), vec2<i32>(0), vec2<i32>(u.z.xy));
+            let p = clamp(vec2<i32>(floor((vec2<f32>(n) + 0.5) * u.sc.zw)), vec2<i32>(0), dims - 1);
+            t[k] = clamp(textureLoad(tb, p, 0).rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+        }
+        let m = mix(mix(t[0], t[1], fr.x), mix(t[2], t[3], fr.x), fr.y);
+        return vec4<f32>(m * u.k.x, 0.0);
+    }
     let t = vec2<i32>(floor(0.5 + vec2<f32>(g_n) * u.k.yz));
     let dims = vec2<i32>(textureDimensions(tb));
     let n = clamp(t, vec2<i32>(0), vec2<i32>(u.z.xy));
@@ -237,8 +313,12 @@ fn fs_eaa(i: FsOut) -> @location(0) vec4<f32> {
                 }
             }
             m *= 0.25;
-            // W: the mean as stored, read back.
-            blur += floor(h3(m / 255.0) * 255.0 + 0.13);
+            // W: the mean as stored, read back (HD: an area average).
+            if (g_hd) {
+                blur += box_rgb(ta, vec2<f32>(f32(tx), f32(ty)) - 0.5, vec2<f32>(2.0), s);
+            } else {
+                blur += floor(h3(m / 255.0) * 255.0 + 0.13);
+            }
             // The green step, wrapped to a byte, picks the level.
             var step = i32(floor(m.g)) - i32(fb(ta, q, s).g);
             if (u.z.w == 1u) {
@@ -247,11 +327,11 @@ fn fs_eaa(i: FsOut) -> @location(0) vec4<f32> {
             }
             step = step & 255;
             let lv = f32(tab(u32(step)));
-            level += floor(clamp(h(lv / 128.0) * 128.0, 0.0, 255.0) + 0.13);
+            level += q8(clamp(h(lv / 128.0) * 128.0, 0.0, 255.0) + select(0.13, 0.0, g_hd));
         }
     }
-    let cs = floor(blur * 0.25) * u.k.y;
-    let a = floor(level * 0.25 * u.k.x / 128.0);
+    let cs = q83(blur * 0.25) * u.k.y;
+    let a = q8(level * 0.25 * u.k.x / 128.0);
     let f = here(ta, i.pos.xy);
     let o = cs / 255.0 * (a / 128.0) + f.rgb * (1.0 - a / 128.0);
     return vec4<f32>(clamp(o, vec3<f32>(0.0), vec3<f32>(1.0)), f.a);
@@ -294,7 +374,7 @@ fn fs_edge1(i: FsOut) -> @location(0) vec4<f32> {
             }
         }
     }
-    let a = floor(32.0 * edges * u.k.x / 128.0);
+    let a = q8(32.0 * edges * u.k.x / 128.0);
     let f = here(ta, i.pos.xy);
     let o = u.e.xyz / 255.0 * (a / 128.0) + f.rgb * (1.0 - a / 128.0);
     return vec4<f32>(o, f.a);
@@ -307,7 +387,11 @@ fn fs_edge1(i: FsOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_af_slide(i: FsOut) -> @location(0) vec4<f32> {
     setup(i.pos.xy);
-    let uv = u.e.xy + vec2<f32>(g_n) * u.e.zw - 0.5;
+    var gp = vec2<f32>(g_n);
+    if (g_hd) {
+        gp = g_pos / u.sc.xy - 0.5;
+    }
+    let uv = u.e.xy + gp * u.e.zw - 0.5;
     let i0 = vec2<i32>(floor(uv));
     let f = fract(uv);
     let dims = vec2<i32>(textureDimensions(tb));
@@ -315,11 +399,14 @@ fn fs_af_slide(i: FsOut) -> @location(0) vec4<f32> {
     for (var k = 0; k < 4; k++) {
         let n = clamp(i0 + vec2<i32>(k & 1, k >> 1), vec2<i32>(0), vec2<i32>(u.z.xy));
         let p = clamp(vec2<i32>(floor((vec2<f32>(n) + g_sub) * u.sc.zw)), vec2<i32>(0), dims - 1);
-        t[k] = round(floor(clamp(textureLoad(tb, p, 0).rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * 255.0 + 0.13));
+        t[k] = q83(clamp(textureLoad(tb, p, 0).rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * 255.0 + select(0.13, 0.0, g_hd));
+        if (!g_hd) {
+            t[k] = round(t[k]);
+        }
     }
     let m = mix(mix(t[0], t[1], f.x), mix(t[2], t[3], f.x), f.y);
     let col = vec3<f32>(f32(u.z.z & 255u), f32((u.z.z >> 8u) & 255u), f32((u.z.z >> 16u) & 255u));
-    let c = floor(m * col / 128.0);
+    let c = q83(m * col / 128.0);
     return vec4<f32>(c * u.k.x / 255.0, 0.0);
 }
 
@@ -371,7 +458,11 @@ fn fs_eaa0(i: FsOut) -> @location(0) vec4<f32> {
                     }
                 }
             }
-            blur += floor(h3(m * 0.25 / 255.0) * 255.0 + 0.13);
+            if (g_hd) {
+                blur += box_rgb(ta, vec2<f32>(f32(tx), f32(ty)) - 0.5, vec2<f32>(2.0), s);
+            } else {
+                blur += floor(h3(m * 0.25 / 255.0) * 255.0 + 0.13);
+            }
             // Fully inside an edge zone is cleared (DATE on alpha >= 0x80).
             var lv = 32.0 * edges;
             if (lv >= 128.0) {
@@ -380,8 +471,8 @@ fn fs_eaa0(i: FsOut) -> @location(0) vec4<f32> {
             level += lv;
         }
     }
-    let cs = floor(blur * 0.25) * u.k.y;
-    let a = floor(level * 0.25 * u.k.x / 128.0);
+    let cs = q83(blur * 0.25) * u.k.y;
+    let a = q8(level * 0.25 * u.k.x / 128.0);
     let f = here(ta, i.pos.xy);
     let o = cs / 255.0 * (a / 128.0) + f.rgb * (1.0 - a / 128.0);
     return vec4<f32>(clamp(o, vec3<f32>(0.0), vec3<f32>(1.0)), f.a);
@@ -396,13 +487,14 @@ struct Params {
     k: [f32; 4],
     z: [u32; 4],
     e: [f32; 4],
+    hd: [f32; 4],
     tab: [u32; 256],
 }
 
 impl Params {
     fn new(c: &PostCtx, reg: [i32; 4]) -> Self {
         let s = scale(c);
-        Params { sc: [s[0], s[1], 1.0, 1.0], reg, k: [0.0, 0.0, 0.0, c.zbits.exp2()], z: [0; 4], e: [0.0; 4], tab: [0; 256] }
+        Params { sc: [s[0], s[1], 1.0, 1.0], reg, k: [0.0, 0.0, 0.0, c.zbits.exp2()], z: [0; 4], e: [0.0; 4], hd: [crate::native_post::hd_effects() as u32 as f32, 0.0, 0.0, 0.0], tab: [0; 256] }
     }
 }
 
