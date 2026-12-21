@@ -44,6 +44,17 @@ const EW_FRAMES: u32 = 0x10;
 /// `classEFFANIM::blt(this, no)`: sends animation frame `pix_no` of work
 /// `no` into its texture.
 pub const EFFANIM_BLT: u32 = 0x003e_5180;
+/// `classVRAM::make_frame_reload_packet(this, Frame, ppEn)`: builds the
+/// DMA packet that sends a VRAM frame's textures to the GS again (every
+/// frame for the area's textures, whose GS space the screen effects reuse
+/// on a PS2). Per `_TEX_TRANS_WK` it writes 0x80 bytes: a `cnt` tag with
+/// the `sceGsLoadImage` set-up (`DIRECT` 6) and a `ref` tag to the image
+/// data (`DIRECT` n) at +0x70.
+pub const RELOAD: u32 = 0x0012_fcb0;
+const FI_TEX_TRANS_TOP: u32 = 0x34;
+const TW_NEXT: u32 = 0x0;
+const TW_BITBLTBUF: u32 = 0x30;
+const TW_PACKET: u32 = 0x80;
 // EFFANIM_WK (0x2c bytes each, from `this`)
 const EW_SIZE: u32 = 0x2c;
 const EW_DATA: u32 = 0x0;
@@ -506,7 +517,7 @@ impl CallHook for VramTexHook {
     }
 
     fn addrs(&self) -> Vec<u32> {
-        vec![ALLOC, FRAME_FREE, FRAME_INIT, VRAM_INIT, EFFANIM_BLT, MAPPING_OIM_CLUT, EFFANIM_LOAD]
+        vec![ALLOC, FRAME_FREE, FRAME_INIT, VRAM_INIT, EFFANIM_BLT, MAPPING_OIM_CLUT, EFFANIM_LOAD, RELOAD]
     }
 
     fn before(&mut self, cx: &mut HookCx<'_>, call: &mut Call) {
@@ -582,6 +593,19 @@ impl CallHook for VramTexHook {
     }
 
     fn after(&mut self, cx: &mut HookCx<'_>, call: &mut Call) {
+        if call.addr == RELOAD {
+            let top = call.ret.map_or(0, |r| r.0 as u32);
+            if top != 0 && textab::enabled() && reload_elide_on() {
+                let (this, frame) = (call.int.first().copied().unwrap_or(0) as u32, call.int.get(1).copied().unwrap_or(0) as u8);
+                let tags = quiet(cx, |g| reload_tags(g, this, frame, top));
+                let now = FRAME.load(std::sync::atomic::Ordering::Relaxed);
+                let mut r = lock(&RELOADS);
+                r.0.retain(|(f, ..)| *f + 1 >= now);
+                r.0.extend(tags.into_iter().map(|(a, lo, hi)| (now, a, lo, hi)));
+                r.1 = true;
+            }
+            return;
+        }
         if call.addr == EFFANIM_LOAD {
             if textab::enabled() && call.ret.is_some_and(|r| r.0 as u32 != 0) {
                 quiet(cx, |g| effanim_load(g, call));
@@ -615,6 +639,66 @@ impl CallHook for VramTexHook {
             }
         }
     }
+}
+
+/// Re-sent texture tags (frame they were built in, tag address, lower and
+/// upper half), and whether they changed since [`take_reload_tags`].
+static RELOADS: Mutex<(Vec<(u64, u32, u64, u64)>, bool)> = Mutex::new((Vec::new(), false));
+
+/// `SOR_DMA_ELIDE=0` captures the texture re-sends too.
+fn reload_elide_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOR_DMA_ELIDE").map_or(true, |v| v != "0"))
+}
+
+/// The re-send tags of this frame and the one before, when they changed
+/// (see `sor_platform::hw::Elide::set_direct`).
+pub fn take_reload_tags() -> Option<Vec<(u32, u64, u64)>> {
+    let now = FRAME.load(std::sync::atomic::Ordering::Relaxed);
+    let mut r = lock(&RELOADS);
+    let before = r.0.len();
+    r.0.retain(|(f, ..)| *f + 1 >= now);
+    if !std::mem::take(&mut r.1) && r.0.len() == before {
+        return None;
+    }
+    Some(r.0.iter().map(|&(_, a, lo, hi)| (a, lo, hi)).collect())
+}
+
+/// The tags of a re-send packet built at `top` for VRAM frame `frame`
+/// whose every picture the texture table holds (as filed from the same
+/// frame at the same GS address); none when any is missing.
+fn reload_tags(g: &mut dyn Guest, vram: u32, frame: u8, top: u32) -> Vec<(u32, u64, u64)> {
+    let Some(fi) = frame_info(g, vram, frame) else { return Vec::new() };
+    let table = textab::current();
+    let held: std::collections::HashSet<u16> = table
+        .entries()
+        .filter(|(_, e)| e.frame == frame)
+        .map(|(k, _)| (k & 0x3fff) as u16)
+        .collect();
+    let mut out = Vec::new();
+    let mut wk = g.read_u32(fi.wrapping_add(FI_TEX_TRANS_TOP));
+    let mut at = top;
+    for _ in 0..512 {
+        if wk == 0 {
+            return out;
+        }
+        if !in_ram(wk, TW_PACKET + 0x10) || !in_ram(at, TW_PACKET) {
+            break;
+        }
+        let dbp = (g.read_u64(wk.wrapping_add(TW_BITBLTBUF)) >> 32 & 0x3fff) as u16;
+        if !held.contains(&dbp) {
+            if textab::logging() {
+                eprintln!("texture table: re-send of frame {frame} to {dbp:#x} not in the table: captured");
+            }
+            return Vec::new();
+        }
+        for a in [at, at.wrapping_add(0x70)] {
+            out.push((a, g.read_u64(a), g.read_u64(a.wrapping_add(8))));
+        }
+        at = at.wrapping_add(TW_PACKET);
+        wk = g.read_u32(wk.wrapping_add(TW_NEXT));
+    }
+    Vec::new()
 }
 
 /// `SOR_TEX_TABLE_LOG=2`: a line per texture filed.

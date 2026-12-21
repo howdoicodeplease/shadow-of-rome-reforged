@@ -190,6 +190,12 @@ pub struct Elide {
     ranges: Vec<(u32, u32)>,
     /// Payload bytes left out since the last [`Elide::take_bytes`].
     bytes: u64,
+    /// Texture sends whose pictures the PC side already holds (the
+    /// game's per-frame re-send of an area's textures): tag address ->
+    /// the tag as the game wrote it. A tag read there that is still the
+    /// same and is a bare `DIRECT` of its whole payload leaves both codes
+    /// and its payload out of the capture (see [`Elide::set_direct`]).
+    direct: std::collections::HashMap<u32, (u64, u64)>,
 }
 
 impl Elide {
@@ -205,6 +211,18 @@ impl Elide {
             }
         }
         self.ranges = merged;
+    }
+
+    /// Replaces the texture-send tags (tag address, lower and upper half).
+    pub fn set_direct(&mut self, tags: impl IntoIterator<Item = (u32, u64, u64)>) {
+        self.direct = tags.into_iter().map(|(a, lo, hi)| (a, (lo, hi))).collect();
+    }
+
+    /// Whether the tag at `tadr` reads `lo`/`hi`, was handed over by
+    /// [`Elide::set_direct`], and its codes are a `NOP` and a `DIRECT` of
+    /// exactly its `qwc` quadwords.
+    fn direct_ok(&self, tadr: u32, lo: u64, hi: u64, qwc: u32) -> bool {
+        qwc > 0 && self.direct.get(&tadr) == Some(&(lo, hi)) && hi as u32 == 0 && (hi >> 32) as u32 == 0x5000_0000 | qwc
     }
 
     pub fn covers(&self, addr: u32) -> bool {
@@ -489,24 +507,22 @@ impl Hardware {
                 }
                 1 => {
                     // cnt
-                    copy_qw(mem, after, qwc, out);
+                    if !self.elide_payload(ch, tte, tadr, qwc, hi, out) && !self.elide_direct(ch, tte, tadr, lo, hi, qwc, out) {
+                        copy_qw(mem, after, qwc, out);
+                    }
                     next = Some(after.wrapping_add(qwc * 16));
                 }
                 2 => {
                     // next
-                    copy_qw(mem, after, qwc, out);
+                    if !self.elide_payload(ch, tte, tadr, qwc, hi, out) && !self.elide_direct(ch, tte, tadr, lo, hi, qwc, out) {
+                        copy_qw(mem, after, qwc, out);
+                    }
                     next = Some(addr);
                 }
                 3 | 4 => {
                     // ref / refs
-                    let elided = tte && self.track && ch == Channel::Vif1 && qwc > 0 && self.elide.covers(tadr);
-                    match elided.then(|| elide_codes(hi, qwc)).flatten() {
-                        Some(codes) => {
-                            let at = out.len() - 8;
-                            out[at..].copy_from_slice(&codes.to_le_bytes());
-                            self.elide.bytes += u64::from(qwc) * 16;
-                        }
-                        None => copy_qw(mem, addr, qwc, out),
+                    if !self.elide_payload(ch, tte, tadr, qwc, hi, out) && !self.elide_direct(ch, tte, tadr, lo, hi, qwc, out) {
+                        copy_qw(mem, addr, qwc, out);
                     }
                     next = Some(after);
                 }
@@ -550,6 +566,34 @@ impl Hardware {
             }
         }
         DmaEnd::Fault
+    }
+
+    /// Leaves out a tag's payload in elided lines when the tag's own
+    /// VIFcodes end in an `UNPACK` of exactly that payload (see
+    /// [`elide_codes`]): the `UNPACK` becomes a `NOP`. False: capture it.
+    fn elide_payload(&mut self, ch: Channel, tte: bool, tadr: u32, qwc: u32, hi: u64, out: &mut [u8]) -> bool {
+        if !(tte && self.track && ch == Channel::Vif1 && qwc > 0 && self.elide.covers(tadr)) {
+            return false;
+        }
+        let Some(codes) = elide_codes(hi, qwc) else { return false };
+        let at = out.len() - 8;
+        out[at..].copy_from_slice(&codes.to_le_bytes());
+        self.elide.bytes += u64::from(qwc) * 16;
+        true
+    }
+
+    /// Leaves out a texture send the PC side already holds (see
+    /// [`Elide::set_direct`]): both codes become `NOP`s and its image
+    /// data is not captured. False: capture it.
+    #[allow(clippy::too_many_arguments)]
+    fn elide_direct(&mut self, ch: Channel, tte: bool, tadr: u32, lo: u64, hi: u64, qwc: u32, out: &mut [u8]) -> bool {
+        if !(tte && self.track && ch == Channel::Vif1 && self.elide.direct_ok(tadr, lo, hi, qwc)) {
+            return false;
+        }
+        let at = out.len() - 8;
+        out[at..].fill(0);
+        self.elide.bytes += u64::from(qwc) * 16;
+        true
     }
 
     /// The scratchpad channels move data between main memory and the
@@ -777,6 +821,14 @@ mod tests {
         assert_eq!(elide_codes(0x6900_0000u64 << 32 | 0x000a_0000u64 << 32, 4), Some(0));
         // Filling write (WL 4 > CL 2) changes the size.
         assert_eq!(elide_codes(0x0100_0402u64 | (0x6c18_0000u64 << 32), 24), None);
+        let mut d = Elide::default();
+        d.set_direct([(0x100, 0x3000_0000_1000_0004, 0x5000_0004u64 << 32)]);
+        assert!(d.direct_ok(0x100, 0x3000_0000_1000_0004, 0x5000_0004u64 << 32, 4));
+        // Changed since, another address, or codes that are not a bare
+        // DIRECT of the whole payload: captured.
+        assert!(!d.direct_ok(0x100, 0x3000_0000_1000_0005, 0x5000_0004u64 << 32, 4));
+        assert!(!d.direct_ok(0x110, 0x3000_0000_1000_0004, 0x5000_0004u64 << 32, 4));
+        assert!(!d.direct_ok(0x100, 0x3000_0000_1000_0004, 0x5000_0003u64 << 32, 4));
         let mut e = Elide::default();
         e.set(vec![(0x200, 0x300), (0x100, 0x180), (0x170, 0x210)]);
         assert!(e.covers(0x100) && e.covers(0x20f) && e.covers(0x2ff));

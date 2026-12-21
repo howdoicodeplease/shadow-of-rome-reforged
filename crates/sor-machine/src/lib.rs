@@ -1348,6 +1348,12 @@ impl Ctx {
         if let Some(r) = m.native.as_mut().and_then(|c| c.take_elide()) {
             m.plat.hw.elide.set(r);
         }
+        // The area's per-frame texture re-sends, once levels and
+        // characters read their textures from the table (not GS memory).
+        if let Some(t) = vram_tex::take_reload_tags() {
+            let native = m.native.as_ref().is_some_and(|c| c.textures_native());
+            m.plat.hw.elide.set_direct(if native { t } else { Vec::new() });
+        }
     }
 
     /// The PC orbit camera, run just before the game's camera builds its

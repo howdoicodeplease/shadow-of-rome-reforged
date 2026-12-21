@@ -354,6 +354,15 @@ impl Capture {
         Some(self.elide.iter().map(|(_, r)| (r.start, r.end)).collect())
     }
 
+    /// Whether levels and characters draw natively with textures from the
+    /// table (their vertex lines are left out, see [`elide_ok`]): the
+    /// GS-memory copies of the area's textures then have no reader.
+    pub fn textures_native(&self) -> bool {
+        !self.elide.is_empty()
+            && self.switches.get(sor_native::System::Model) != Mode::Gs
+            && self.switches.get(sor_native::System::Stage) != Mode::Gs
+    }
+
     fn note_elide(&mut self, item: &sor_native::Item, ranges: &[Range<u32>]) {
         if elide_ok(item) && !ranges.is_empty() {
             self.elide.extend(ranges.iter().map(|r| (self.frame, r.clone())));
