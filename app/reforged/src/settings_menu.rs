@@ -368,6 +368,8 @@ pub(crate) enum Item {
     OrbitCamera,
     LockMode,
     LockMarker,
+    LockSize,
+    LockHealth,
     Coop,
     CoopTitle,
     CoopKills,
@@ -782,6 +784,7 @@ fn needs(item: Item, ctx: &Ctx) -> Option<&'static str> {
         CustomBase | CustomAi | Taken | Dealt | Health | Crowd | Weapons | Healing | Enemies if !d.difficulty.extra => Some("Extra difficulty levels"),
         SpeakerVolume if crate::audio::options().speaker == sor_audio::mix::Speaker::Off => Some("Controller speaker"),
         CoopKills | CoopColours | CoopTags | CoopCamera if !c.local_coop && !c.coop_title => Some("Local co-op or the Co-op title entry"),
+        LockSize | LockHealth if !c.lockon_marker => Some("Lock-on marker (PC marker or Both)"),
         _ => None,
     }
 }
@@ -1162,13 +1165,13 @@ fn base_items(tab: usize) -> Vec<Item> {
             v.extend((0..9).map(Key));
             v.push(Header("Buttons"));
             v.extend((9..ACTION_LABELS.len()).map(Key));
-            v.extend([Header("Lock-on and crouch"), LockMode, LockMarker, CrouchMode]);
+            v.extend([Header("Lock-on and crouch"), LockMode, LockMarker, LockSize, LockHealth, CrouchMode]);
             v.extend([Header("Layout"), PadRow(PadId::KeyPreset)]);
             v.push(ResetKeys);
             v
         }
         2 => {
-            let mut v = vec![Header("Character"), Character, Header("Camera"), CamUd, CamLr, AutoCamera, Header("Lock-on and crouch"), LockMode, AutoLock, LockMarker, CrouchMode];
+            let mut v = vec![Header("Character"), Character, Header("Camera"), CamUd, CamLr, AutoCamera, Header("Lock-on and crouch"), LockMode, AutoLock, LockMarker, LockSize, LockHealth, CrouchMode];
             v.extend([Header("Local co-op"), Coop, CoopTitle, CoopCamera, CoopKills, CoopColours, CoopTags]);
             v.extend([Header("Online co-op"), OnlineHost, OnlineAddress, OnlineJoin, OnlineName, OnlinePort, OnlineRouter, OnlineLeave]);
             v.extend(pad::ROWS.iter().map(|r| if r.kind == PadKind2::Header { Header(r.label) } else { PadRow(r.id) }));
@@ -2562,6 +2565,8 @@ impl SettingsMenu {
                 }
             }
             Item::LockMode => c.lockon_toggle = !c.lockon_toggle,
+            Item::LockSize => c.lockon_size = cycle(c.lockon_size.min(2) as usize, 3) as u8,
+            Item::LockHealth => c.lockon_life = cycle(c.lockon_life.min(2) as usize, 3) as u8,
             Item::CrouchMode => c.crouch_toggle = !c.crouch_toggle,
             Item::LockMarker => {
                 // Off -> PC marker -> the game's icon -> both.
@@ -4590,6 +4595,8 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::LockMode => "Lock-on".into(),
         Item::CrouchMode => "Crouch".into(),
         Item::LockMarker => "Lock-on marker".into(),
+        Item::LockSize => "Lock-on marker size".into(),
+        Item::LockHealth => "Enemy health on marker".into(),
         Item::GameSubtitles => "Subtitles".into(),
         Item::GameTutorial => "Tutorial messages".into(),
         Item::GameViolence => "Violence".into(),
@@ -4872,6 +4879,8 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         Item::Sky => ["Original", "Physical", "Blend"][d.sky.min(2) as usize].into(),
         Item::InvertY => on_off(c.invert_y),
         Item::LockMode => if c.lockon_toggle { "Toggle" } else { "Hold" }.into(),
+        Item::LockSize => ["Small", "Medium", "Large"][c.lockon_size.min(2) as usize].into(),
+        Item::LockHealth => ["Off", "Bar", "Ring"][c.lockon_life.min(2) as usize].into(),
         Item::CrouchMode => if c.crouch_toggle { "Toggle" } else { "Hold" }.into(),
         Item::LockMarker => {
             let g = crate::game_options::get().map_or(false, |g| g.lock_icon);
@@ -5094,6 +5103,8 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::LockMode => "Hold: lock on while the lock-on button is held. Toggle: press once to lock on, again to let go.".into(),
         Item::CrouchMode => "Hold: crouch while the crouch button is held. Toggle: press once to crouch, again to stand up.".into(),
         Item::LockMarker => "A marker over the enemy you are locked on to: the PC one, the game's own icon, or both.".into(),
+        Item::LockSize => "How big the PC lock-on wreath is: Small, Medium or Large (the first size it had).".into(),
+        Item::LockHealth => "The locked-on enemy's health on the wreath: Bar (a bar the ribbon is tied over), Ring (a ring inside the wreath, filling up from the ribbon) or Off. Health just lost shows pale for a moment.".into(),
         Item::GameSubtitles => "Subtitles in cutscenes and conversations (the game's own setting, saved with your game).".into(),
         Item::GameTutorial => "The tutorial messages that explain the controls as you play (the game's own setting).".into(),
         Item::GameViolence => "On: enemies can be cut into pieces and the pieces used as weapons (the game's own setting).".into(),

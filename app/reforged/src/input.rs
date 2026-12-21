@@ -263,6 +263,12 @@ pub struct Controls {
     pub crouch_toggle: bool,
     /// PC: a marker over the locked-on target.
     pub lockon_marker: bool,
+    /// Size of the PC lock-on marker: 0 small, 1 medium, 2 large (the
+    /// first marker's size).
+    pub lockon_size: u8,
+    /// The target's life on the PC lock-on marker: 0 off, 1 a bar under
+    /// the wreath, 2 a ring inside it.
+    pub lockon_life: u8,
     /// Local co-op: Start on a second controller joins as player 2
     /// (`false` = the original single player; nothing changes).
     pub local_coop: bool,
@@ -343,6 +349,8 @@ impl Controls {
             lockon_toggle: false,
             crouch_toggle: false,
             lockon_marker: true,
+            lockon_size: 0,
+            lockon_life: 1,
             local_coop: false,
             coop_title: true,
             coop_kills: true,
@@ -432,6 +440,12 @@ impl Controls {
                 "crouch_mode" => c.crouch_toggle = v.eq_ignore_ascii_case("toggle"),
                 "pad_lock_toggle" => c.pad_lock_toggle = crate::gamepad::parse_button(v),
                 "lockon_marker" => c.lockon_marker = !matches!(v, "0" | "false" | "no" | "off"),
+                "lockon_size" => {
+                    c.lockon_size = LOCK_SIZES.iter().position(|n| n.eq_ignore_ascii_case(v)).unwrap_or(0) as u8
+                }
+                "lockon_health" => {
+                    c.lockon_life = LOCK_LIFE.iter().position(|n| n.eq_ignore_ascii_case(v)).unwrap_or(1) as u8
+                }
                 "local_coop" => c.local_coop = matches!(v, "1" | "true" | "yes" | "on"),
                 "coop_title" => c.coop_title = matches!(v, "1" | "true" | "yes" | "on"),
                 "coop_kills" => c.coop_kills = !matches!(v, "0" | "false" | "no" | "off"),
@@ -709,6 +723,10 @@ impl Controls {
              pad_lock_toggle = {}\n\
              # A marker over the target you are locked on to.\n\
              lockon_marker = {}\n\
+             # Its size (small, medium or large) and the target's health on it\n\
+             # (off, bar under the wreath, or ring inside it).\n\
+             lockon_size = {}\n\
+             lockon_health = {}\n\
              # Local co-op: Start on a second controller joins as player 2.\n\
              local_coop = {}\n\
              # Co-op modes from the title menu (a \"Co-op\" line under New Game...).\n\
@@ -747,6 +765,8 @@ impl Controls {
             if self.crouch_toggle { "toggle" } else { "hold" },
             self.pad_lock_toggle.and_then(crate::gamepad::button_name).unwrap_or("none"),
             self.lockon_marker,
+            LOCK_SIZES[(self.lockon_size as usize).min(2)],
+            LOCK_LIFE[(self.lockon_life as usize).min(2)],
             self.local_coop,
             self.coop_title,
             self.coop_kills,
@@ -1400,3 +1420,8 @@ pub fn pad_from_state(g: crate::gamepad::PadState) -> PadInput {
         ..Default::default()
     }
 }
+
+/// `lockon_size` values in controls.ini, by `Controls::lockon_size`.
+pub const LOCK_SIZES: [&str; 3] = ["small", "medium", "large"];
+/// `lockon_health` values in controls.ini, by `Controls::lockon_life`.
+pub const LOCK_LIFE: [&str; 3] = ["off", "bar", "ring"];

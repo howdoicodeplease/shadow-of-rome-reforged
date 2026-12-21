@@ -378,6 +378,9 @@ pub struct LockOut {
     pub target: u32,
     pub pos: [f32; 3],
     pub held: bool,
+    /// The target's life and full life (`classCHARACTER::mLife`,
+    /// `mLife_max`), when it is a character with a life to show.
+    pub life: Option<(i16, i16)>,
 }
 
 /// `classPLAYER::mpLockon` (the object the player faces and strikes) and
@@ -386,6 +389,9 @@ pub struct LockOut {
 /// it).
 const PL_LOCKON: u32 = 0x6d8;
 const PL_PAD_ON: u32 = 0x7ec;
+/// `classCHARACTER::mLife` / `mLife_max` (i16) of the lock-on target.
+const TARGET_LIFE: u32 = 0x382;
+const TARGET_LIFE_MAX: u32 = 0x380;
 /// `classWORK_CORE::mCondition` (u64) of the player.
 const PL_CONDITION: u32 = 0x20;
 /// The conditions `Pl_parts_disp_control` hides the player's model for
@@ -1618,7 +1624,10 @@ impl Ctx {
                         && (h[1] - feet[1]).abs() < 300.0
                 });
             let pos = hips.unwrap_or([feet[0], feet[1] + 100.0, feet[2]]);
-            (target != 0 && pos.iter().all(|x| x.is_finite())).then_some(LockOut { target, pos, held })
+            let life = (target != 0)
+                .then(|| (self.read_u16(target.wrapping_add(TARGET_LIFE)) as i16, self.read_u16(target.wrapping_add(TARGET_LIFE_MAX)) as i16))
+                .filter(|&(_, max)| max > 0);
+            (target != 0 && pos.iter().all(|x| x.is_finite())).then_some(LockOut { target, pos, held, life })
         };
         self.m().lock_out = out;
     }

@@ -94,9 +94,22 @@ fn sample(p: (f32, f32), px: f32) -> Option<[f32; 4]> {
 }
 
 
+/// The target's life shown on the lock-on marker.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MarkerLife {
+    /// How it is drawn: 1 = a bar the ribbon is tied over, 2 = a ring
+    /// inside the wreath, filling up both sides from the ribbon.
+    pub style: u8,
+    /// Life left, 0..1.
+    pub now: f32,
+    /// The life lost just now, still shown pale while it drains (>= now).
+    pub ghost: f32,
+}
+
 /// The lock-on marker: a golden laurel wreath, open at the top and tied
-/// with a red ribbon at the bottom, `size` pixels square.
-pub fn wreath(size: u32) -> crate::ui::Canvas {
+/// with a red ribbon at the bottom, `size` pixels square; with `life`, the
+/// target's life merged into it.
+pub fn wreath(size: u32, life: Option<MarkerLife>) -> crate::ui::Canvas {
     use crate::ui::{rgb, Canvas};
     let mut c = Canvas::new(size, size);
     let s = size as f32;
@@ -156,11 +169,106 @@ pub fn wreath(size: u32) -> crate::ui::Canvas {
     // The ribbon where the branches meet.
     let (bx, by) = point(std::f32::consts::PI);
     let red = rgb(0xb3261e, 1.0);
-    c.triangle((bx, by), (bx - s * 0.07, by + s * 0.1), (bx - s * 0.015, by + s * 0.11), red);
-    c.triangle((bx, by), (bx + s * 0.07, by + s * 0.1), (bx + s * 0.015, by + s * 0.11), red);
+    match life {
+        Some(l) if l.style == 1 => life_bar(&mut c, s, bx, by, l),
+        Some(l) => {
+            life_ring(&mut c, s, cx, cy, r * 0.62, l);
+            c.triangle((bx, by), (bx - s * 0.07, by + s * 0.1), (bx - s * 0.015, by + s * 0.11), red);
+            c.triangle((bx, by), (bx + s * 0.07, by + s * 0.1), (bx + s * 0.015, by + s * 0.11), red);
+        }
+        None => {
+            c.triangle((bx, by), (bx - s * 0.07, by + s * 0.1), (bx - s * 0.015, by + s * 0.11), red);
+            c.triangle((bx, by), (bx + s * 0.07, by + s * 0.1), (bx + s * 0.015, by + s * 0.11), red);
+        }
+    }
     c.diamond(bx, by, s * 0.045, shade);
     c.diamond(bx, by, s * 0.032, red);
     c
+}
+
+/// Life fill colours: red, a deeper red at the bottom; pale gold for the
+/// life just lost.
+const LIFE_TOP: [f32; 3] = [0.93, 0.25, 0.18];
+const LIFE_LOW: [f32; 3] = [0.55, 0.07, 0.05];
+const LIFE_LOST: [f32; 3] = [1.0, 0.86, 0.55];
+
+/// The life bar under the wreath: a gold-rimmed bar the ribbon's knot is
+/// tied over, so the bar hangs from the wreath like the ribbon did.
+fn life_bar(c: &mut crate::ui::Canvas, s: f32, bx: f32, by: f32, l: MarkerLife) {
+    use crate::ui::rgb;
+    let w = s * 0.66;
+    let h = (s * 0.085).max(4.0);
+    let rim = (s / 60.0).max(1.0);
+    let (x, y) = (bx - w / 2.0, by + s * 0.035);
+    // Short ribbon ends falling from the knot behind the bar.
+    let red = rgb(0xb3261e, 1.0);
+    c.triangle((bx, by), (bx - s * 0.09, y + h * 0.5), (bx - s * 0.03, y + h * 0.5), red);
+    c.triangle((bx, by), (bx + s * 0.09, y + h * 0.5), (bx + s * 0.03, y + h * 0.5), red);
+    // Shadow, gold rim, dark well.
+    c.rrect(x - rim * 1.5, y - rim * 1.5, w + rim * 3.0, h + rim * 3.0, h * 0.5 + rim * 1.5, rgb(0x2a1a06, 0.75));
+    c.rrect(x - rim, y - rim, w + rim * 2.0, h + rim * 2.0, h * 0.5 + rim, rgb(0xc99a3a, 1.0));
+    c.rrect(x, y, w, h, h * 0.5, rgb(0x1c0d08, 0.92));
+    let inset = (rim * 0.5).max(0.5);
+    let (ix, iy, iw, ih) = (x + inset, y + inset, w - 2.0 * inset, h - 2.0 * inset);
+    let fill = |c: &mut crate::ui::Canvas, frac: f32, col: &dyn Fn(f32) -> [f32; 4]| {
+        if frac <= 0.0 {
+            return;
+        }
+        // The rounded well, cut off at the filled length.
+        let end = ix + iw * frac.min(1.0);
+        let (cx, cy, hx, hy) = (ix + iw / 2.0, iy + ih / 2.0, iw / 2.0, ih / 2.0);
+        let r = (ih * 0.5).min(hx).min(hy);
+        let shape = move |px: f32, py: f32| {
+            let qx = (px - cx).abs() - hx + r;
+            let qy = (py - cy).abs() - hy + r;
+            let d = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r;
+            d.max(px - end)
+        };
+        // Colour by height: a lit top line over a deeper base.
+        let bands = 6;
+        for b in 0..bands {
+            let v0 = iy + ih * b as f32 / bands as f32;
+            let v1 = iy + ih * (b + 1) as f32 / bands as f32;
+            let col = col((b as f32 + 0.5) / bands as f32);
+            c.sdf(ix, v0, end, v1, col, |px, py| if py < v0 || py >= v1 { 1.0 } else { shape(px, py) });
+        }
+    };
+    fill(c, l.ghost, &|_| [LIFE_LOST[0], LIFE_LOST[1], LIFE_LOST[2], 0.9]);
+    fill(c, l.now, &|v| {
+        let k = if v < 0.3 { 1.0 } else { 1.0 - (v - 0.3) / 0.7 };
+        let m = |i: usize| LIFE_LOW[i] + (LIFE_TOP[i] - LIFE_LOW[i]) * k;
+        let lift = if v < 0.25 { 0.18 } else { 0.0 };
+        [(m(0) + lift).min(1.0), m(1) + lift, m(2) + lift, 1.0]
+    });
+}
+
+/// The life ring inside the wreath: from the ribbon up both sides, meeting
+/// at the top when the target is unhurt.
+fn life_ring(c: &mut crate::ui::Canvas, s: f32, cx: f32, cy: f32, rad: f32, l: MarkerLife) {
+    use crate::ui::rgb;
+    use std::f32::consts::PI;
+    let t = (s * 0.05).max(2.5);
+    let e = rad + t;
+    // Angle from the top, 0..PI either side.
+    let arc = move |frac: f32, thick: f32| {
+        let open = PI * (1.0 - frac.clamp(0.0, 1.0));
+        move |px: f32, py: f32| {
+            let (dx, dy) = (px - cx, py - cy);
+            let ring = (dx.hypot(dy) - rad).abs() - thick / 2.0;
+            let ang = dx.atan2(-dy).abs();
+            ring.max((open - ang) * rad)
+        }
+    };
+    c.sdf(cx - e, cy - e, cx + e, cy + e, rgb(0x2a1a06, 0.75), arc(1.0, t + 2.0));
+    c.sdf(cx - e, cy - e, cx + e, cy + e, rgb(0x1c0d08, 0.85), arc(1.0, t));
+    if l.ghost > 0.0 {
+        c.sdf(cx - e, cy - e, cx + e, cy + e, [LIFE_LOST[0], LIFE_LOST[1], LIFE_LOST[2], 0.9], arc(l.ghost, t * 0.8));
+    }
+    if l.now > 0.0 {
+        let hurt = l.now < 0.25;
+        let col = if hurt { [1.0, 0.36, 0.26, 1.0] } else { [LIFE_TOP[0], LIFE_TOP[1], LIFE_TOP[2], 1.0] };
+        c.sdf(cx - e, cy - e, cx + e, cy + e, col, arc(l.now, t * 0.8));
+    }
 }
 
 #[cfg(test)]
@@ -170,11 +278,21 @@ mod tests {
     #[test]
     #[ignore]
     fn wreath_png() {
-        let c = super::wreath(96);
-        let f = std::fs::File::create(std::env::temp_dir().join("wreath.png")).unwrap();
-        let mut e = png::Encoder::new(f, c.w, c.h);
-        e.set_color(png::ColorType::Rgba);
-        e.write_header().unwrap().write_image_data(&c.straight()).unwrap();
+        use super::MarkerLife;
+        let cases = [
+            ("wreath.png", 96, None),
+            ("wreath-bar.png", 96, Some(MarkerLife { style: 1, now: 0.6, ghost: 0.75 })),
+            ("wreath-ring.png", 96, Some(MarkerLife { style: 2, now: 0.6, ghost: 0.75 })),
+            ("wreath-small-bar.png", 60, Some(MarkerLife { style: 1, now: 0.2, ghost: 0.2 })),
+            ("wreath-small-ring.png", 60, Some(MarkerLife { style: 2, now: 1.0, ghost: 1.0 })),
+        ];
+        for (name, size, life) in cases {
+            let c = super::wreath(size, life);
+            let f = std::fs::File::create(std::env::temp_dir().join(name)).unwrap();
+            let mut e = png::Encoder::new(f, c.w, c.h);
+            e.set_color(png::ColorType::Rgba);
+            e.write_header().unwrap().write_image_data(&c.straight()).unwrap();
+        }
     }
 
     #[test]

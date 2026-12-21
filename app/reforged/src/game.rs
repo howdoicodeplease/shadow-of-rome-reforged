@@ -64,6 +64,10 @@ const FLICK_TICKS: u8 = 8;
 const FLICK_REST: u8 = 12;
 /// Lock-on marker: height above the target's hips, in game units.
 const MARKER_LIFT: f32 = 10.0;
+/// Lock-on marker life: how long the life just lost stays pale (seconds),
+/// then how fast it drains (share of full life a second).
+const MARKER_LOST_HOLD: f32 = 0.45;
+const MARKER_LOST_DRAIN: f32 = 0.8;
 
 pub struct GameArgs {
     pub iso: PathBuf,
@@ -133,6 +137,9 @@ struct Gpu {
     /// The lock-on marker, and where and how big it was last drawn.
     marker_ui: crate::ui::UiPass,
     marker_at: Option<(u32, u32, u32)>,
+    /// What the marker's canvas was last painted with (size, life style,
+    /// life and lost life in 1/200ths).
+    marker_paint: Option<(u32, u8, u16, u16)>,
     /// Co-op name tags: one layer each, and what each last showed (text,
     /// colour bits, size).
     tag_ui: Vec<crate::ui::UiPass>,
@@ -405,6 +412,12 @@ struct Game {
     stick_s: (f32, f32),
     /// Where the lock-on marker goes on the picture (0..1), if shown.
     marker: Option<(f32, f32)>,
+    /// The marker's target and its life (0..1), when it has one.
+    marker_life: Option<(u32, f32)>,
+    /// The life just lost on the marker: target, pale level, time held
+    /// before it drains, the life last seen.
+    marker_ghost: (u32, f32, f32, f32),
+    marker_clock: Instant,
     /// Co-op name tags this frame.
     tags: Vec<crate::coop_tags::Tag>,
     /// Local co-op split screen showing now (see `split_views`).
@@ -721,6 +734,9 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         flick_rest: 0,
         stick_s: (0.0, 0.0),
         marker: None,
+        marker_life: None,
+        marker_ghost: (0, 0.0, 0.0, 0.0),
+        marker_clock: Instant::now(),
         tags: Vec::new(),
         split_on: false,
         p2_bar: None,
@@ -1053,6 +1069,7 @@ impl Game {
             loading_label_ui,
             marker_ui,
             marker_at: None,
+            marker_paint: None,
             tag_ui,
             tag_key: vec![None; 4],
             coop_ui,
@@ -2501,6 +2518,9 @@ impl Game {
             } else {
                 None
             };
+            self.marker_life = m
+                .lock_out
+                .and_then(|l| l.life.map(|(life, max)| (l.target, (life.max(0) as f32 / max as f32).clamp(0.0, 1.0))));
         }
         // A menu (pause, options, title) gives the pointer back.
         if self.controls.captured && self.menus.active(tick) {
@@ -3605,6 +3625,29 @@ impl Game {
         // The lock-on marker: where the game's 4:3 3D lands on the picture
         // (the widescreen and field-of-view options widen it about the
         // centre), redrawn only when it moves.
+        // The target's life on the marker; a hit leaves the life just lost
+        // pale for a moment, then it drains down to the life left.
+        let life_dt = self.marker_clock.elapsed().as_secs_f32().min(0.1);
+        self.marker_clock = Instant::now();
+        let style = self.controls.lockon_life.min(2);
+        let life = self.marker_life.filter(|_| style > 0 && self.marker.is_some()).map(|(target, now)| {
+            let g = &mut self.marker_ghost;
+            if g.0 != target || now >= g.1 {
+                *g = (target, now, 0.0, now);
+            } else {
+                if now < g.3 {
+                    g.2 = 0.0;
+                }
+                g.3 = now;
+                if g.2 < MARKER_LOST_HOLD {
+                    g.2 += life_dt;
+                } else {
+                    g.1 = (g.1 - life_dt * MARKER_LOST_DRAIN).max(now);
+                }
+            }
+            crate::cursor::MarkerLife { style, now, ghost: g.1 }
+        });
+        let marker_div = [18.0, 14.0, 11.0][self.controls.lockon_size.min(2) as usize];
         let marker = self.marker.map(|(u, v)| {
             let (w, h) = (gpu.config.width, gpu.config.height);
             let st = &gpu.settings;
@@ -3614,15 +3657,18 @@ impl Game {
             let ky = 1.0 / fov;
             let x = r[0] + r[2] * (0.5 + (u - 0.5) * kx);
             let y = r[1] + r[3] * (0.5 + (v - 0.5) * ky);
-            let size = ((r[3] / 11.0).round() as u32).clamp(24, 220);
+            let size = ((r[3] / marker_div).round() as u32).clamp(24, 220);
             let at = ((x - size as f32 / 2.0).max(0.0) as u32, (y - size as f32 / 2.0).max(0.0) as u32, size);
-            if gpu.marker_at != Some(at) {
-                // The wreath only changes with its size: a move is a new
-                // place, not a new paint (it follows the target every
-                // frame while locked on).
-                if gpu.marker_at.map(|a| a.2) != Some(size) {
-                    let canvas = crate::cursor::wreath(size);
+            let q = |f: f32| (f * 200.0).round() as u16;
+            let paint = (size, life.map_or(0, |l| l.style), life.map_or(0, |l| q(l.now)), life.map_or(0, |l| q(l.ghost)));
+            if gpu.marker_at != Some(at) || gpu.marker_paint != Some(paint) {
+                // The wreath only changes with its size and the life on
+                // it: a move is a new place, not a new paint (it follows
+                // the target every frame while locked on).
+                if gpu.marker_paint != Some(paint) {
+                    let canvas = crate::cursor::wreath(size, life);
                     gpu.marker_ui.upload(&gpu.rt.device, &gpu.rt.queue, &canvas, at.0, at.1);
+                    gpu.marker_paint = Some(paint);
                 } else {
                     gpu.marker_ui.place(at.0, at.1);
                 }
