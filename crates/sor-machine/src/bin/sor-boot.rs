@@ -1187,6 +1187,12 @@ fn main() {
                         }
                         rw.load(&mut boot, key).unwrap_or_else(|e| die(&format!("rewind: {e}")));
                     }
+                    // SOR_REWIND_RESAVE=1: save again right after going
+                    // back, before any thread has run (GGRS does this).
+                    if std::env::var_os("SOR_REWIND_RESAVE").is_some() {
+                        let _ = rw.save(&mut boot);
+                        rw_key.insert(t, boot.frames);
+                    }
                     rw_loads += 1;
                     rw_load_us += rw.stats.load_us;
                     rw_load_pages += rw.stats.load_pages;
@@ -1283,6 +1289,10 @@ fn frame_hash(boot: &mut sor_machine::Boot, out: &sor_machine::FrameOut) -> u64 
     if let Some(m) = boot.machine() {
         h.write(&m.ram.main);
         h.write(&m.ram.spr);
+    }
+    // SOR_REWIND_CHAINS_HASH=1: where each thread is parked counts too.
+    if std::env::var_os("SOR_REWIND_CHAINS_HASH").is_some() {
+        h.write(boot.chains_text().as_bytes());
     }
     for p in &out.packets {
         h.write(&p.data);

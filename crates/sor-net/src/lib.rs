@@ -13,10 +13,14 @@
 //! inputs for them are in (lockstep), so nothing ever needs to go back to
 //! them.
 
+pub mod delta;
 pub mod input;
 pub mod lobby;
 pub mod lossy;
+pub mod relay;
+pub mod selfcheck;
 pub mod session;
+pub mod upnp;
 
 pub use input::NetInput;
 pub use session::{BeforeFrame, NetGame, NetStats, Step};

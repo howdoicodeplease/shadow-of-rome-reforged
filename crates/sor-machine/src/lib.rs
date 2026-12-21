@@ -716,6 +716,10 @@ struct Ctx {
     park: snap::Park,
     /// While rebuilding from a snapshot: the chain and the next level.
     resume: Option<(Arc<snap::Parked>, usize)>,
+    /// A thread started from a snapshot's chain that has not run yet: it
+    /// is parked in that chain (a snapshot or rewind point taken before
+    /// its first turn must keep it, not leave it out as not started).
+    pending: Option<Arc<snap::Parked>>,
 }
 
 /// Loads with no store or call in between after which a thread counts as
@@ -738,14 +742,29 @@ impl Ctx {
         self.m.as_mut().expect("machine held by the running guest thread")
     }
 
-    /// Blocks until this thread is given the machine again.
-    fn wait_turn(&mut self) {
+    /// Records where this thread is parked (for snapshots and rewind
+    /// points). Must run BEFORE the machine leaves this thread: the host
+    /// may save a rewind point the moment it has the machine back, and a
+    /// late record left the previous chain in place (a rolled-back PC then
+    /// resumed the main thread inside `classTASK::manager` while it really
+    /// waited at the VSync spin, and ended a frame behind).
+    fn register(&mut self) {
         if self.tid != 0 {
-            let frames = STACK.with(|s| s.borrow().clone());
-            let args = ARGS.with(|a| a.borrow().clone());
-            let p = snap::Parked { gen: self.gen, frames, args, park: self.park };
+            let p = match &self.pending {
+                Some(r) => snap::Parked { gen: self.gen, ..(**r).clone() },
+                None => {
+                    let frames = STACK.with(|s| s.borrow().clone());
+                    let args = ARGS.with(|a| a.borrow().clone());
+                    snap::Parked { gen: self.gen, frames, args, park: self.park }
+                }
+            };
             self.sched.parked.lock().expect("parked").insert(self.tid, p);
         }
+    }
+
+    /// Blocks until this thread is given the machine again (call
+    /// [`Self::register`] before giving it away).
+    fn wait_turn(&mut self) {
         let rx = self.rx.as_ref().expect("guest thread has a receiver");
         match recv_soon(rx) {
             Ok(Msg::Run(m)) => self.m = Some(m),
@@ -770,6 +789,9 @@ impl Ctx {
     /// Runs queued interrupt handlers (VSync callbacks, alarms).
     fn run_handlers(&mut self) {
         while let Some(h) = self.m().plat.kernel.take_handler() {
+            if std::env::var_os("SOR_KTRACE").is_some() {
+                eprintln!("kt: t{} handler {}", self.tid, describe(h.addr));
+            }
             self.m().plat.kernel.enter_interrupt();
             self.in_handler += 1;
             let args: Vec<u64> = h.args.iter().map(|&a| a as i32 as i64 as u64).collect();
@@ -790,6 +812,10 @@ impl Ctx {
             let tid = self.tid;
             let k = &self.m().plat.kernel;
             if k.idle() {
+                if std::env::var_os("SOR_KTRACE").is_some() {
+                    eprintln!("kt: t{} idle", self.tid);
+                }
+                self.register();
                 let m = self.m.take().expect("machine held");
                 let _ = self.sched.host.send(HostMsg::Idle(m));
                 self.wait_turn();
@@ -802,6 +828,7 @@ impl Ctx {
             if mine {
                 return;
             }
+            self.register();
             self.send_to(cur);
             self.wait_turn();
         }
@@ -892,8 +919,15 @@ fn guest_thread(sched: Arc<Sched>, tid: i32, gen: u32, rx: Receiver<Msg>, start:
         gen,
         park: snap::Park::Fresh,
         resume: None,
+        pending: match &start {
+            // SOR_PENDING_CHAIN=0: the old way (left out until it ran).
+            Start::Resume(_) if std::env::var("SOR_PENDING_CHAIN").as_deref() == Ok("0") => None,
+            Start::Resume(p) => Some(Arc::clone(p)),
+            Start::Entry(..) => None,
+        },
     };
     let r = panic::catch_unwind(AssertUnwindSafe(|| {
+        ctx.register();
         ctx.wait_turn();
         ctx.park = snap::Park::Other;
         let (entry, arg) = match start {
@@ -902,6 +936,8 @@ fn guest_thread(sched: Arc<Sched>, tid: i32, gen: u32, rx: Receiver<Msg>, start:
                 // Parked in `settle` (a kernel call or a spin wait): what
                 // follows the wait there is another `settle`.
                 ctx.settle();
+                // From here the live call stack is the chain being rebuilt.
+                ctx.pending = None;
                 ctx.resume = Some((p, 0));
                 ctx.resume_level();
                 ctx.resume = None;
@@ -1088,6 +1124,15 @@ impl Ctx {
     /// Every game call goes through here (after the hooks, if any).
     fn call_unhooked(&mut self, addr: u32, int: &[u64], float: &[Ps2F32]) -> (u64, Ps2F32) {
         self.quiet_reads = 0;
+        {
+            static CT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *CT.get_or_init(|| std::env::var_os("SOR_CTRACE").is_some()) && self.tid == 1 {
+                let depth = STACK.with(|s| s.borrow().len());
+                if depth <= 3 {
+                    eprintln!("ct: d{depth} {}", describe(addr));
+                }
+            }
+        }
         STACK.with(|s| s.borrow_mut().push(addr));
         let arg0 = int.first().copied().unwrap_or(0) as u32;
         ARG0.with(|s| s.borrow_mut().push(arg0));
@@ -1807,9 +1852,15 @@ impl Ctx {
     #[inline(never)]
     fn spin_park(&mut self) {
         self.quiet_reads = 0;
+        static LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *LOG.get_or_init(|| std::env::var_os("SOR_SPIN_LOG").is_some()) {
+            let stack: Vec<String> = STACK.with(|s| s.borrow().iter().rev().take(5).map(|&a| describe(a)).collect());
+            eprintln!("spin park: thread {} last read {:#x} in {}", self.tid, self.last_read, stack.join(" < "));
+        }
+        self.park = snap::Park::Spin;
+        self.register();
         let m = self.m.take().expect("machine held");
         let _ = self.sched.host.send(HostMsg::Spin(m));
-        self.park = snap::Park::Spin;
         self.wait_turn();
         // Another thread may have been picked after the VBlank.
         self.settle();
@@ -1973,6 +2024,13 @@ impl Ctx {
             }
             let m = self.m.as_mut().expect("machine held");
             let v = m.plat.call(&mut m.ram, addr, int).unwrap_or(0);
+            {
+                static KT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                if *KT.get_or_init(|| std::env::var_os("SOR_KTRACE").is_some()) {
+                    let run = m.plat.kernel.running();
+                    eprintln!("kt: t{} {} {:x?} -> {:#x} (next t{run})", self.tid, describe(addr), &int[..int.len().min(2)], v);
+                }
+            }
             for line in m.plat.log.drain(..) {
                 m.log.push(String::from_utf8_lossy(&line).into_owned());
             }
@@ -2256,6 +2314,7 @@ impl Boot {
                 gen: 0,
                 park: snap::Park::Other,
                 resume: None,
+                pending: None,
             };
             let r = panic::catch_unwind(AssertUnwindSafe(|| {
                 ctx.in_handler = 0;

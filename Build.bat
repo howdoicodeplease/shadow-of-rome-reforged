@@ -41,11 +41,16 @@ if exist "%SLBIN%\sl.interposer.dll" set "FEAT=%FEAT% --features dlssg"
 if exist "%SLBIN%\sl.interposer.dll" echo Streamline SDK found: building with DLSS frame generation.
 if exist "%SLBIN%\sl.interposer.dll" for %%D in (sl.interposer.dll sl.common.dll sl.dlss_g.dll sl.reflex.dll sl.pcl.dll nvngx_dlssg.dll NvLowLatencyVk.dll) do if exist "%SLBIN%\%%D" copy /y "%SLBIN%\%%D" "%~dp0%%D" >nul
 
+rem Steam relay for online co-op (Steam's free test app 480): the game
+rem loads steam_api64.dll only when going online, so it starts without it.
+set "FEAT=%FEAT% --features steam"
+
 if /i "%WHAT%"=="debug" goto debug
 echo Building the game (first build can take several minutes)...
 "%CARGO%" build --release -p reforged %FEAT% >> "%LOG%" 2>&1
 if errorlevel 1 goto buildfail
 call :copyexe "target\release\reforged.exe" "Shadow of Rome.exe" game
+call :steamdll release
 if /i "%WHAT%"=="game" goto done
 
 :debug
@@ -53,6 +58,7 @@ echo Building the debug build (first build can take several minutes)...
 "%CARGO%" build --profile debugging -p reforged %FEAT% >> "%LOG%" 2>&1
 if errorlevel 1 goto buildfail
 call :copyexe "target\debugging\reforged.exe" "Shadow of Rome (debug).exe" debug
+call :steamdll debugging
 
 :done
 echo.
@@ -108,3 +114,8 @@ exit /b 1
 echo.
 if not "%SOR_NO_PAUSE%"=="1" pause
 exit /b %RC%
+
+:steamdll
+rem steam_api64.dll (from the steamworks crate's build) next to the exes.
+for /d %%B in ("%~dp0target\%~1\build\steamworks-sys-*") do if exist "%%B\out\steam_api64.dll" copy /y "%%B\out\steam_api64.dll" "%~dp0steam_api64.dll" >nul
+exit /b 0

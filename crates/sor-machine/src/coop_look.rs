@@ -5,11 +5,11 @@
 //! +0xf0/+0xf4/+0xf8 (f32 RGB) that the part's lighting is multiplied by,
 //! in the game's VU1 path and the native one alike. Before
 //! `classMODEL::draw_entry` 0x1526f0 of a player's own model (player +0x50)
-//! the armour parts get the player's colour; their first colour is kept and
-//! written back when the colour is taken off. Nothing changes while no
-//! colour is set.
+//! the armour parts get the player's colour, and after it the game's own
+//! colour goes back: only drawing sees the tint, never the game's state.
+//! (It used to stay in memory, so two PCs online with different colour
+//! settings, or setting them a frame apart, no longer matched.)
 
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 
@@ -68,8 +68,9 @@ pub fn tint(base: [f32; 3], col: [f32; 3]) -> [f32; 3] {
 
 struct LookHooks {
     st: LookHandle,
-    /// Part work -> its first base colour (bits), for every part touched.
-    orig: HashMap<u32, [u32; 3]>,
+    /// Per running `draw_entry`: the parts tinted for it, with the game's
+    /// colour (bits) and the tint written (bits), to put back after.
+    saved: Vec<(u32, Vec<(u32, [u32; 3], [u32; 3])>)>,
 }
 
 impl CallHook for LookHooks {
@@ -77,37 +78,21 @@ impl CallHook for LookHooks {
         "coop-look"
     }
 
+    // Nothing of the game's state is kept here between calls, so online
+    // hand-overs and rewinds carry nothing (an empty list keeps the
+    // hand-over layout of older builds).
     fn net_save(&self, w: &mut sor_platform::Writer) -> bool {
-        let mut v: Vec<_> = self.orig.iter().collect();
-        v.sort_unstable_by_key(|x| *x.0);
-        w.len(v.len());
-        for (a, c) in v {
-            w.u32(*a);
-            for x in c {
-                w.u32(*x);
-            }
-        }
+        w.len(0);
         true
     }
 
     fn net_load(&mut self, r: &mut sor_platform::Reader<'_>) -> Result<(), sor_platform::SnapError> {
         let n = r.len(1 << 16)?;
-        let mut orig = HashMap::with_capacity(n);
-        for _ in 0..n {
-            orig.insert(r.u32()?, [r.u32()?, r.u32()?, r.u32()?]);
+        for _ in 0..n * 4 {
+            r.u32()?;
         }
-        self.orig = orig;
+        self.saved.clear();
         Ok(())
-    }
-
-    fn rewind_save(&self) -> Option<Box<dyn std::any::Any + Send>> {
-        Some(Box::new(self.orig.clone()))
-    }
-
-    fn rewind_load(&mut self, state: &(dyn std::any::Any + Send)) {
-        if let Some(o) = state.downcast_ref::<HashMap<u32, [u32; 3]>>() {
-            self.orig = o.clone();
-        }
     }
 
     fn addrs(&self) -> Vec<u32> {
@@ -119,7 +104,7 @@ impl CallHook for LookHooks {
             let s = lock(&self.st);
             (s.colour, s.parts)
         };
-        if colour.iter().all(Option::is_none) && self.orig.is_empty() {
+        if colour.iter().all(Option::is_none) {
             return;
         }
         let this = call.int.first().copied().unwrap_or(0) as u32;
@@ -150,23 +135,40 @@ impl CallHook for LookHooks {
         if parts == 0 {
             return;
         }
+        let mut saved = Vec::new();
         for p in 0..n {
+            if mask & 1 << p == 0 {
+                continue;
+            }
+            let Some(col) = colour[k] else { break };
             let part = parts + p * PART_STRIDE;
             let at = |i: u32| part + BASE + 4 * i;
-            match colour[k].filter(|_| mask & 1 << p != 0) {
-                Some(col) => {
-                    let o = *self.orig.entry(part).or_insert_with(|| [0, 1, 2].map(|i| g.read_u32(at(i))));
-                    let t = tint(o.map(f32::from_bits), col);
-                    for i in 0..3 {
-                        g.write_u32(at(i), t[i as usize].to_bits());
-                    }
-                }
-                None => {
-                    if let Some(o) = self.orig.remove(&part) {
-                        for i in 0..3 {
-                            g.write_u32(at(i), o[i as usize]);
-                        }
-                    }
+            let o = [0, 1, 2].map(|i| g.read_u32(at(i)));
+            let t = tint(o.map(f32::from_bits), col).map(f32::to_bits);
+            for i in 0..3 {
+                g.write_u32(at(i), t[i as usize]);
+            }
+            saved.push((part, o, t));
+        }
+        if !saved.is_empty() {
+            self.saved.push((this, saved));
+        }
+    }
+
+    fn after(&mut self, cx: &mut HookCx<'_>, call: &mut Call) {
+        let this = call.int.first().copied().unwrap_or(0) as u32;
+        if call.addr != DRAW_ENTRY || self.saved.last().is_none_or(|s| s.0 != this) {
+            return;
+        }
+        let Some((_, saved)) = self.saved.pop() else { return };
+        let g = cx.guest();
+        for (part, o, t) in saved {
+            for i in 0..3u32 {
+                let a = part + BASE + 4 * i;
+                // Put the game's colour back unless the game itself
+                // changed it meanwhile.
+                if g.read_u32(a) == t[i as usize] {
+                    g.write_u32(a, o[i as usize]);
                 }
             }
         }
@@ -178,6 +180,6 @@ pub fn install(m: &mut crate::Machine) -> LookHandle {
     let st: LookHandle = Arc::new(Mutex::new(LookState::default()));
     m.hooks
         .get_or_insert_with(|| Box::new(crate::hooks::Hooks::new()))
-        .add(Box::new(LookHooks { st: st.clone(), orig: HashMap::new() }));
+        .add(Box::new(LookHooks { st: st.clone(), saved: Vec::new() }));
     st
 }

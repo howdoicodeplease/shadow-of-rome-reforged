@@ -95,12 +95,15 @@ pub struct Rewind {
     /// Debug (`SOR_REWIND_VERIFY`): keep all of RAM per point and report
     /// pages a load did not put back (writes that skipped the marks).
     pub verify: bool,
+    /// No point taken yet: the shadow is all zeros, so the first point
+    /// must copy every page, whatever an earlier ring left marked.
+    fresh: bool,
 }
 
 impl Rewind {
     /// Keeps up to `cap` points (frames).
     pub fn new(cap: usize) -> Self {
-        Rewind { cap: cap.max(1), shadow: vec![0; RAM_SIZE], points: VecDeque::new(), dirty: Vec::new(), sizes: (0, 0), sum: ram_checksum(&vec![0; RAM_SIZE]), verify: std::env::var_os("SOR_REWIND_VERIFY").is_some(), stats: Stats::default() }
+        Rewind { cap: cap.max(1), shadow: vec![0; RAM_SIZE], points: VecDeque::new(), dirty: Vec::new(), sizes: (0, 0), sum: ram_checksum(&vec![0; RAM_SIZE]), verify: std::env::var_os("SOR_REWIND_VERIFY").is_some(), stats: Stats::default(), fresh: true }
     }
 
     /// Frames that can be gone back to, oldest first.
@@ -134,6 +137,12 @@ impl Rewind {
         let chains = boot.parked_chains()?;
         let frame = boot.frames;
         let m = boot.m.as_deref_mut().ok_or("machine not at the host")?;
+        // A new ring (a second online session after a resync, say) after
+        // an earlier one took the marks: without this, pages not written
+        // since kept a zero shadow and a later load put zeros back.
+        if std::mem::take(&mut self.fresh) {
+            m.ram.mark_all();
+        }
         m.ram.take_dirty(&mut self.dirty);
         let mut undo = Vec::with_capacity(self.dirty.len());
         for &p in &self.dirty {

@@ -272,7 +272,7 @@ impl Game {
         }
         // First start: once a game menu (the title) is up, the settings
         // open on the graphics presets.
-        if self.display.modern.first_run && self.ticks > 300 && !self.settings.open && self.menus.active(self.ticks) {
+        if self.display.modern.first_run && self.ticks > 300 && !self.settings.open && self.online.is_none() && self.menus.active(self.ticks) {
             self.display.modern.first_run = false;
             self.display.modern.save();
             self.open_settings(false, 0);

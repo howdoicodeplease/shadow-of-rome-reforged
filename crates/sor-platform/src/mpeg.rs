@@ -330,6 +330,18 @@ impl Mpeg {
         self.streams.is_empty()
     }
 
+    /// Closes every movie stream and drops what the decoder held (a save
+    /// state was loaded: none of it belongs to the game now).
+    pub fn close_all(&mut self) {
+        self.streams.clear();
+        self.ipu.clear();
+        self.demux = None;
+        self.picture = None;
+        self.recent.clear();
+        self.movie = None;
+        self.head.clear();
+    }
+
     /// The entries this module answers directly (no guest calls).
     pub fn call(&mut self, mem: &mut dyn GuestMem, addr: u32, a: &[u64]) -> Option<u64> {
         let u = |i: usize| a.get(i).copied().unwrap_or(0) as u32;

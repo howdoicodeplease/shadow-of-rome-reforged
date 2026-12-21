@@ -17,6 +17,12 @@ fn main() {
     if os != "windows" || env != "msvc" {
         return;
     }
+    // Steam: steam_api64.dll is loaded on first use (going online through
+    // Steam), so the game starts on PCs without it.
+    if std::env::var_os("CARGO_FEATURE_STEAM").is_some() {
+        println!("cargo:rustc-link-arg-bins=/DELAYLOAD:steam_api64.dll");
+        println!("cargo:rustc-link-arg-bins=delayimp.lib");
+    }
     let ico = std::fs::read(ico_path).expect("read assets/shadow-of-rome.ico");
     let res = ico_to_res(&ico).expect("assets/shadow-of-rome.ico is not a valid .ico");
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("shadow-of-rome-icon.res");

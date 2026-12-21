@@ -54,6 +54,9 @@ dlss = ["sor-render/dlss", "sor-upscale/dlss"]
 # sl.interposer.dll next to the exe; nothing to link). Build.bat turns it on
 # when streamline-sdk\ is there.
 dlssg = ["sor-framegen/dlssg"]
+# Online co-op through Steam's relay (steam_api64.dll next to the exe,
+# loaded only when going online). Build.bat turns it on.
+steam = ["sor-net/steam"]
 
 [lints]
 workspace = true

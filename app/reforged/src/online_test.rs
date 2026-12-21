@@ -2,7 +2,8 @@
 //! game windows on one PC:
 //!
 //! - `host,SNAPSHOT,SECONDS[,PORT]`: after 10 s loads SNAPSHOT and hosts.
-//! - `join,ADDRESS,SECONDS[,PORT]`: after 20 s joins ADDRESS.
+//! - `join,ADDRESS,SECONDS[,PORT[,SNAPSHOT]]`: after 20 s joins ADDRESS
+//!   (with SNAPSHOT: loads it at 10 s first, as this PC's own game).
 //!
 //! Both then press scripted buttons (different per side, so the game has
 //! to go back for late input), print the session's numbers every 5 s
@@ -21,6 +22,8 @@ pub struct OnlineTest {
     pub since: Instant,
     pub last_print: Instant,
     pub ticks: u64,
+    /// Join: a snapshot this side loads first (its own game; at 10 s).
+    pub own: Option<String>,
 }
 
 impl OnlineTest {
@@ -44,6 +47,7 @@ impl OnlineTest {
             since: Instant::now(),
             last_print: Instant::now(),
             ticks: 0,
+            own: parts.get(4).filter(|s| !s.is_empty()).map(|s| s.to_string()),
         })
     }
 

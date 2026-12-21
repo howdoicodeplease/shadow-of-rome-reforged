@@ -629,6 +629,10 @@ pub struct CoopMenu {
     chap: Option<ChapterScreen>,
     /// The title's main menu was up at the last frame.
     pub at_title: bool,
+    /// The run on has been past the title screen (in the game).
+    left_title: bool,
+    /// The game's title task ran in the last frame.
+    in_title_now: bool,
     /// Online: the tags show the players' names.
     pub online_names: bool,
     /// The co-op screen's online entries: the player picked one (the game
@@ -700,6 +704,8 @@ impl CoopMenu {
             chapter_pick: None,
             chap: None,
             at_title: false,
+            left_title: false,
+            in_title_now: false,
             online_names: false,
             online_pick: None,
             title,
@@ -778,12 +784,19 @@ impl CoopMenu {
     pub fn before_frame(&mut self, pad: &PadInput, pointer: Option<(f32, f32)>, moved: bool, clicked: bool, p2_seated: bool, devices: &[DevIn]) -> bool {
         let (chosen, line, cheats_line, at_main) = {
             let mut t = self.title.lock().unwrap_or_else(|e| e.into_inner());
+            let in_title = std::mem::take(&mut t.in_title);
+            self.in_title_now = in_title;
+            if !in_title && self.in_run {
+                // Past the title (in the game): from now on the title
+                // coming back means the run is over.
+                self.left_title = true;
+            }
             (std::mem::take(&mut t.chosen), t.line, t.cheats_line, std::mem::take(&mut t.at_main))
         };
         let words: Vec<(Line, &'static str)> = [(line, title_word()), (cheats_line, "Cheats")].into_iter().filter_map(|(l, w)| l.map(|l| (l, w))).collect();
         self.at_title = at_main;
         // A run is over once the title's menu is back.
-        if at_main && self.in_run {
+        if at_main && self.in_run && self.left_title {
             self.end_run();
         }
         if !at_main && self.session && !self.in_run {
@@ -941,6 +954,7 @@ impl CoopMenu {
     /// A mode run ends: back to no mode, nothing kept but the records.
     fn end_run(&mut self) {
         self.in_run = false;
+        self.left_title = false;
         self.session = false;
         self.solo = false;
         self.chosen = None;
@@ -960,7 +974,12 @@ impl CoopMenu {
     /// The title's Press Start screen is up: a mode run that went back to
     /// the title (pause menu, game over) is over, before its menu returns.
     pub fn title_press_seen(&mut self) {
-        if self.in_run {
+        // A run just chosen (online: begun at Press Start) has not left
+        // the title yet: it is starting, not over.
+        // (Only when the game's title really ran: the PC title picture
+        // can still show Press Start for a moment after another game
+        // arrived, online.)
+        if self.in_run && self.left_title && self.in_title_now {
             self.end_run();
         }
     }
@@ -1061,7 +1080,9 @@ impl CoopMenu {
         let players = self.names.iter().filter(|n| n.is_some()).count().max(1) as u8;
         let (seq, last, total) = {
             let mut st = coop_stats::lock(&self.stats);
-            st.enabled = self.in_run;
+            // Online, every PC counts the same way (the counts are part
+            // of the shared game state that rollbacks keep in step).
+            st.enabled = self.in_run || self.online_names;
             (st.last_seq, st.last, st.total)
         };
         if seq != self.results_seq {
@@ -1104,9 +1125,13 @@ impl CoopMenu {
         if self.results.is_some_and(|(_, t)| t == 0) || !self.extras.kills {
             self.results = None;
         }
+        // Online the colours come from the lobby alone, the same on every
+        // PC: drawing a tinted part leaves traces in the game's memory, so
+        // one PC with colours and one without no longer matched.
+        let on = if self.online_names { true } else { self.in_run && self.extras.colours };
         let mut lk = coop_look::lock(&self.look);
         for k in 0..4 {
-            lk.colour[k] = if self.in_run && self.extras.colours && self.names[k].is_some() { colour_rgb(self.colours[k]) } else { None };
+            lk.colour[k] = if on && self.names[k].is_some() { colour_rgb(self.colours[k]) } else { None };
         }
     }
 

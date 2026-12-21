@@ -129,6 +129,14 @@ impl Hooks {
     /// `before` and `after`, so with mods the one loaded last has the last
     /// word.
     pub fn add(&mut self, h: Box<dyn CallHook>) {
+        // Debug: SOR_HOOKS_OFF=all or name,name (find a hook that
+        // changes something).
+        if let Ok(off) = std::env::var("SOR_HOOKS_OFF") {
+            if off == "all" || off.split(',').any(|n| n.trim() == h.name()) {
+                eprintln!("hooks: {} left out (SOR_HOOKS_OFF)", h.name());
+                return;
+            }
+        }
         if self.bits.is_empty() {
             self.bits = vec![0; (BITMAP_END / 4 / 64) as usize];
         }

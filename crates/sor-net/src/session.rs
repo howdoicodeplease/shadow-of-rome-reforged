@@ -69,10 +69,15 @@ pub struct Step {
     pub waiting: bool,
 }
 
+/// Sessions made in this process (debug dumps: first only).
+static SESSIONS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 pub struct NetGame<A>
 where
     A: Clone + PartialEq + Eq + Hash + Send + Sync + Debug + 'static,
 {
+    /// Debug (SOR_NET_HOSTWRITES): page hashes after the last step.
+    hashes: Option<Vec<u64>>,
     pub sess: P2PSession<Cfg<A>>,
     pub rw: Rewind,
     pub before_frame: Option<BeforeFrame>,
@@ -118,7 +123,8 @@ where
     /// window + 2).
     pub fn new(sess: P2PSession<Cfg<A>>, players: usize, keep: usize) -> Self {
         let keep = keep.max(sess.max_prediction() + 2);
-        NetGame { sess, rw: Rewind::new(keep), before_frame: None, disconnected: false, gone: Vec::new(), shaky: Vec::new(), coop: None, empty: Vec::new(), players, skip: 0, stats: NetStats::default(), log: Vec::new(), sums: None, deep: None, used: None, played: Default::default(), kept: Default::default() }
+        SESSIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        NetGame { sess, rw: Rewind::new(keep), before_frame: None, disconnected: false, gone: Vec::new(), shaky: Vec::new(), coop: None, empty: Vec::new(), players, skip: 0, stats: NetStats::default(), log: Vec::new(), sums: None, deep: None, used: None, played: Default::default(), kept: Default::default(), hashes: None }
     }
 
     pub fn running(&self) -> bool {
@@ -220,6 +226,27 @@ where
     /// per local player) and runs the frames GGRS asks for: usually one,
     /// more after going back, none while waiting.
     pub fn step(&mut self, boot: &mut Boot, local: &[(PlayerHandle, NetInput)]) -> Result<Step, String> {
+        // Debug (SOR_NET_HOSTWRITES=1): pages of game memory changed by the
+        // PC between steps (not by a frame): anything there is outside the
+        // rollback and makes two PCs drift.
+        let host_writes = std::env::var_os("SOR_NET_HOSTWRITES").is_some();
+        if host_writes {
+            if let (Some(m), Some(prev)) = (boot.machine(), self.hashes.as_ref()) {
+                let now = crate::delta::page_hashes(&m.ram.main);
+                let changed: Vec<String> = now.iter().zip(prev).enumerate().filter(|(_, (a, b))| a != b).map(|(i, _)| format!("{:#x}", i * crate::delta::PAGE)).take(12).collect();
+                if !changed.is_empty() {
+                    self.log.push(format!("PC wrote game memory between frames (frame {}): pages {}", self.sess.current_frame(), changed.join(" ")));
+                }
+            }
+        }
+        let r = self.step_inner(boot, local);
+        if host_writes {
+            self.hashes = boot.machine().map(|m| crate::delta::page_hashes(&m.ram.main));
+        }
+        r
+    }
+
+    fn step_inner(&mut self, boot: &mut Boot, local: &[(PlayerHandle, NetInput)]) -> Result<Step, String> {
         self.sess.poll_remote_clients();
         self.events();
         let waiting = Step { waiting: true, ..Step::default() };
@@ -281,6 +308,56 @@ where
                     if forget { Err("forgotten (test)".to_string()) } else { self.rw.save(boot) }
                 } {
                     Ok(()) => {
+                        // Debug: SOR_NET_DUMP=F1,F2,..: main RAM as saved at
+                        // those frames, to net-ram-PID-F.bin (find what
+                        // differs between two PCs after a desync).
+                        if let Ok(v) = std::env::var("SOR_NET_DUMP") {
+                            // Only the first session (later ones overwrite
+                            // after a resync).
+                            let sess = SESSIONS.load(std::sync::atomic::Ordering::Relaxed);
+                            if sess <= 3 && v.split(',').any(|x| x.trim().parse::<i32>().ok() == Some(frame)) {
+                                let _ = std::fs::write(format!("net-chains-{}-s{sess}-{frame}.txt", std::process::id()), boot.chains_text());
+                                if let Some(m) = boot.machine() {
+                                    let _ = std::fs::write(format!("net-ram-{}-s{sess}-{frame}.bin", std::process::id()), &m.ram.main);
+                                    {
+                                        let pid = std::process::id();
+                                        let mut w = sor_platform::Writer::new();
+                                        m.plat.save_state(&mut w);
+                                        let _ = std::fs::write(format!("net-plat-{pid}-s{sess}-{frame}.bin"), &w.buf);
+                                        let mut w = sor_platform::Writer::new();
+                                        m.plat.iop.save_state(&mut w);
+                                        let _ = std::fs::write(format!("net-iop-{pid}-s{sess}-{frame}.bin"), &w.buf);
+                                        let _ = std::fs::write(format!("net-hooks-{pid}-s{sess}-{frame}.bin"), m.hooks.as_ref().map(|x| x.net_save()).unwrap_or_default());
+                                        let _ = std::fs::write(format!("net-host-{pid}-s{sess}-{frame}.txt"), format!("{:?}\n{:?}\n{:?}\n{}\n{}\n{:?}\n{}\nspr {:x}\n", m.timers, m.orbit_state, m.cam_ticks, 0, m.crowd_latched, m.lock_out, m.first_person, {
+                                            use std::hash::{Hash, Hasher};
+                                            let mut h = std::collections::hash_map::DefaultHasher::new();
+                                            m.ram.spr.hash(&mut h);
+                                            h.finish()
+                                        }));
+                                    }
+                                    // SOR_NET_WHO=ADDR,..: who last wrote each
+                                    // (needs SOR_WRITERS=1).
+                                    let who: Vec<u32> = std::env::var("SOR_NET_WHO").unwrap_or_default().split(',').filter_map(|x| u32::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok()).collect();
+                                    if let Some(w) = m.writers.as_ref() {
+                                        let ids: Vec<u8> = w.ram_sites().iter().flat_map(|x| x.to_le_bytes()).collect();
+                                        let _ = std::fs::write(format!("net-wr-{}-s{sess}-{frame}.bin", std::process::id()), ids);
+                                        let mut st = String::new();
+                                        for i in 0..w.count() as u32 {
+                                            let names: Vec<String> = w.path(i).iter().filter(|&&f| f != 0).map(|&f| sor_machine::describe(f)).collect();
+                                            st += &format!("{i} {}\n", names.join(" < "));
+                                        }
+                                        let _ = std::fs::write(format!("net-sites-{}-s{sess}-{frame}.txt", std::process::id()), st);
+                                        let mut t = String::new();
+                                        for a in who {
+                                            let path = w.path(w.at(a));
+                                            let names: Vec<String> = path.iter().filter(|&&f| f != 0).map(|&f| sor_machine::describe(f)).collect();
+                                            t += &format!("{a:08x} dma={} {}\n", w.by_dma(a), names.join(" < "));
+                                        }
+                                        let _ = std::fs::write(format!("net-who-{}-{frame}.txt", std::process::id()), t);
+                                    }
+                                }
+                            }
+                        }
                         self.kept.insert(frame, boot.frames);
                         if let Some(s) = self.sums.as_mut() {
                             s.insert(frame, self.rw.checksum());
@@ -368,13 +445,16 @@ pub fn away_mask(inputs: &[Option<NetInput>]) -> u8 {
     m
 }
 
+/// How long a peer may go unheard before it counts as gone.
+pub const DISCONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+
 /// Peers' addresses for [`udp_game`]: (player slot, where its inputs come from).
-pub type Peers = Vec<(usize, std::net::SocketAddr)>;
+pub type Peers = Vec<(usize, crate::relay::PeerAddr)>;
 
 /// A session over UDP on `port`: `me` plays slot `me`, the others are at
 /// `peers`. `SOR_NET_LAG=delay,jitter,loss` (ms, ms, percent) adds a bad
 /// connection on purpose (tests).
-pub fn udp_game(port: u16, players: usize, me: usize, peers: &Peers, input_delay: usize) -> Result<NetGame<std::net::SocketAddr>, String> {
+pub fn udp_game(port: u16, players: usize, me: usize, hub: bool, peers: &Peers, input_delay: usize, relay: Option<std::sync::Arc<crate::relay::Hub>>) -> Result<NetGame<crate::relay::PeerAddr>, String> {
     use crate::lossy::{Conditions, Lossy};
     use std::time::Duration;
     let sock = ggrs::UdpNonBlockingSocket::bind_to_port(port).map_err(|e| format!("UDP port {port}: {e}"))?;
@@ -385,25 +465,32 @@ pub fn udp_game(port: u16, players: usize, me: usize, peers: &Peers, input_delay
         loss: lag.get(2).copied().unwrap_or(0) as u32,
     };
     let sock = Lossy::new(sock, c, 0x5eed ^ port as u64);
-    let mut b = ggrs::SessionBuilder::<Cfg<std::net::SocketAddr>>::new()
+    let sock = crate::relay::MixSocket { udp: sock, hub: relay };
+    let mut b = ggrs::SessionBuilder::<Cfg<crate::relay::PeerAddr>>::new()
         .with_num_players(players)
         .map_err(|e| e.to_string())?
         .with_input_delay(input_delay)
         .with_max_prediction_window(8)
+        // A PC that stops for a moment (a level loading, a slow first
+        // frame, a busy GPU) is waited for rather than dropped: "not heard
+        // from" after 1 s, gone after 8 s.
+        .with_disconnect_timeout(DISCONNECT_TIMEOUT)
+        .with_disconnect_notify_delay(Duration::from_millis(1000))
         .with_desync_detection_mode(ggrs::DesyncDetection::On { interval: 10 });
     for k in 0..players {
-        // The host plays any seat nobody is at (someone who dropped out
+        // The host (`hub`: whoever holds the game's links, player 1 unless
+        // the first host left) plays any seat nobody is at (someone who dropped out
         // and may come back) with an unplugged pad (see [`NetGame::away`]).
         let t = match peers.iter().find(|p| p.0 == k) {
             _ if k == me => ggrs::PlayerType::Local,
             Some(p) => ggrs::PlayerType::Remote(p.1),
-            None if me == 0 => ggrs::PlayerType::Local,
+            None if hub => ggrs::PlayerType::Local,
             None => return Err(format!("no address for player {}", k + 1)),
         };
         b = b.add_player(t, k).map_err(|e| e.to_string())?;
     }
     let sess = b.start_p2p_session(sock).map_err(|e| e.to_string())?;
     let mut g = NetGame::new(sess, players, 12);
-    g.empty = (0..players).filter(|&k| k != me && me == 0 && !peers.iter().any(|p| p.0 == k)).collect();
+    g.empty = (0..players).filter(|&k| k != me && hub && !peers.iter().any(|p| p.0 == k)).collect();
     Ok(g)
 }

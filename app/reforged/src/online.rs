@@ -26,6 +26,8 @@ use std::sync::mpsc::{channel, Receiver};
 use std::time::Instant;
 
 use sor_net::lobby::{self, Link, LobbyState, Msg, Seat, SessionConfig, TcpLink};
+use sor_net::relay::{Hub, PeerAddr};
+use std::sync::Arc;
 use sor_net::{NetGame, NetInput};
 use sor_platform::{Reader, Writer};
 
@@ -35,6 +37,8 @@ pub const DEFAULT_PORT: u16 = 7777;
 /// Frames of input delay (each side's presses take effect this many
 /// frames later, so fewer guesses go wrong).
 pub const INPUT_DELAY: usize = 2;
+/// zstd level the game is packed at for a hand-over (~0.3 s for 36 MB).
+const HANDOVER_LEVEL: i32 = 12;
 
 /// Settings that change how the game plays. The host's are used on both
 /// PCs while a session runs (sent with the game).
@@ -134,7 +138,11 @@ pub fn unpack_start(b: &[u8]) -> Result<(Vec<u8>, Vec<u8>, NetSettings), String>
 }
 
 /// What joining brings back: link, seat, the host's UDP port.
-type Joined = Result<(TcpLink, u8, u16), String>;
+type Joined = Result<(Box<dyn Link>, u8, u16), String>;
+
+/// Ask the router to open the game port (F1 "Open port on router"),
+/// read when a session starts.
+pub static ROUTER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// Players in an online game at most.
 pub const SEATS: usize = 4;
@@ -150,10 +158,10 @@ pub enum Phase {
     /// host alone until it can be saved and sent).
     Starting,
     /// Host: the game is on its way to everyone (thread).
-    Sending(Receiver<(Vec<(u8, TcpLink)>, Vec<(u8, String)>)>),
+    Sending(Receiver<(Vec<(u8, Box<dyn Link>)>, Vec<(u8, String)>, Vec<String>)>),
     /// Friend: the host's game arrived (settings, peers, game, this PC's
     /// seat); loaded on the game thread.
-    Arrived(Box<(SessionConfig, Vec<(u8, SocketAddr)>, Vec<u8>, u8)>),
+    Arrived(Box<(SessionConfig, Vec<(u8, PeerAddr)>, Vec<u8>, u8)>),
     Playing,
     /// Friend, in a running game: someone is joining (again); the game
     /// waits until the host sends it anew.
@@ -166,7 +174,7 @@ const UDP_SYNC_SECS: u64 = 30;
 
 /// Host: a connection that has not said hello yet.
 struct Pending {
-    link: TcpLink,
+    link: Box<dyn Link>,
     since: Instant,
 }
 
@@ -176,9 +184,9 @@ pub struct Online {
     /// This PC's UDP port for the game (host: also its TCP port).
     pub port: u16,
     pub name: String,
-    pub net: Option<NetGame<SocketAddr>>,
+    pub net: Option<NetGame<PeerAddr>>,
     /// Host: everyone's link by seat. Friend: the host's (seat 0).
-    pub links: Vec<(u8, TcpLink)>,
+    pub links: Vec<(u8, Box<dyn Link>)>,
     listener: Option<TcpListener>,
     pending: Vec<Pending>,
     /// The lobby: seats, mode (the host's copy is the real one).
@@ -191,6 +199,11 @@ pub struct Online {
     /// Friend: the host's address (TCP) and UDP port.
     host_addr: Option<SocketAddr>,
     host_udp: u16,
+    /// Friend: where the host's game is reached (its UDP address, or its
+    /// relay id when joined through Steam).
+    host_peer: Option<PeerAddr>,
+    /// Steam's relay (or the test stand-in), when this session uses it.
+    pub hub: Option<Arc<Hub>>,
     /// This PC's player slot (0 = player 1, the host).
     pub me: usize,
     pub players: u8,
@@ -215,6 +228,23 @@ pub struct Online {
     /// Players already reported as dropped out / not heard from.
     told_gone: Vec<usize>,
     told_shaky: Vec<usize>,
+    /// Friend: the host asked which memory pages this PC holds (the game
+    /// thread answers with [`Online::send_have`]).
+    pub want_have: bool,
+    /// Friend: this PC's game memory as its page hashes were sent (the
+    /// host's game arrives as the difference from it).
+    basis: Option<Vec<u8>>,
+    /// Desyncs already acted on, and when the game was last put right.
+    desyncs_seen: u64,
+    last_resync: Option<Instant>,
+    /// Friend: the host's seat (player 1 unless the first host left) and
+    /// every other player's address (to reach a new host).
+    host_seat: usize,
+    peer_addrs: sor_net::session::Peers,
+    /// The router asked to open this PC's game port (UPnP), and what it
+    /// said last (told once).
+    router: Option<sor_net::upnp::PortOpener>,
+    router_told: Option<sor_net::upnp::RouterState>,
 }
 
 fn seats_empty() -> Vec<Option<Seat>> {
@@ -263,6 +293,17 @@ impl Online {
         let mut seats = seats_empty();
         seats[0] = Some(Seat { name: o.name.clone(), colour: free_colour(&seats, colours), character: 0, gear: [0; 3], away: false, udp: None });
         o.lobby = LobbyState { seats, mode: 0, starting: false };
+        // Steam (when it runs): friends behind routers that let nothing in
+        // can join through it.
+        match sor_net::relay::start() {
+            Ok(h) => {
+                let me = h.relay.name_of(h.relay.me()).unwrap_or_else(|| h.relay.me().to_string());
+                println!("reforged: online: {} relay on: friends join steam:{me}", h.relay.kind());
+                o.notes.push(format!("Friends on {} can also join: steam:{me}", h.relay.kind()));
+                o.hub = Some(h);
+            }
+            Err(e) => println!("reforged: online: no relay ({e})"),
+        }
         Ok(o)
     }
 
@@ -272,6 +313,9 @@ impl Online {
         let a = address.trim();
         if a.is_empty() {
             return Err("type the host's address first".into());
+        }
+        if let Some(who) = a.strip_prefix("steam:").or_else(|| a.strip_prefix("Steam:")) {
+            return Online::join_relay(who.trim(), port, name);
         }
         let with_port = if a.contains(':') { a.to_string() } else { format!("{a}:{port}") };
         let addr = with_port
@@ -286,12 +330,39 @@ impl Online {
         std::thread::Builder::new()
             .name("online-join".into())
             .spawn(move || {
-                let _ = tx.send(lobby::lobby_join(addr, &n, udp));
+                let _ = tx.send(lobby::lobby_join(addr, &n, udp).map(|(l, s, u)| (Box::new(l) as Box<dyn Link>, s, u)));
             })
             .map_err(|e| e.to_string())?;
         let mut o = Online::new(false, Phase::Connecting(rx), udp, name);
         o.host_addr = Some(addr);
         o.notes.push(format!("Joining {addr}..."));
+        Ok(o)
+    }
+
+    /// Starts joining a host through Steam: `who` is their Steam name (a
+    /// friend) or Steam id.
+    fn join_relay(who: &str, port: u16, name: &str) -> Result<Online, String> {
+        let hub = sor_net::relay::start()?;
+        let id = hub.relay.find(who).ok_or_else(|| format!("no {} friend called {who}", hub.relay.kind()))?;
+        Online::join_hub(hub, id, who, port, name)
+    }
+
+    fn join_hub(hub: Arc<Hub>, id: u64, who: &str, port: u16, name: &str) -> Result<Online, String> {
+        let (tx, rx) = channel();
+        let n = clean_name(name);
+        let udp = free_udp(port);
+        let h = Arc::clone(&hub);
+        std::thread::Builder::new()
+            .name("online-join".into())
+            .spawn(move || {
+                let r = lobby::relay_join(h, id, &n, udp).map(|(l, s, u)| (Box::new(l) as Box<dyn Link>, s, u));
+                let _ = tx.send(r);
+            })
+            .map_err(|e| e.to_string())?;
+        let mut o = Online::new(false, Phase::Connecting(rx), udp, name);
+        o.host_peer = Some(PeerAddr::Relay(id));
+        o.hub = Some(hub);
+        o.notes.push(format!("Joining {who} through Steam..."));
         Ok(o)
     }
 
@@ -311,6 +382,8 @@ impl Online {
             punched: None,
             host_addr: None,
             host_udp: port,
+            host_peer: None,
+            hub: None,
             me: if host { 0 } else { 1 },
             players: 1,
             settings: None,
@@ -323,6 +396,16 @@ impl Online {
             began: None,
             told_gone: Vec::new(),
             told_shaky: Vec::new(),
+            want_have: false,
+            basis: None,
+            desyncs_seen: 0,
+            last_resync: None,
+            host_seat: 0,
+            peer_addrs: Vec::new(),
+            // Everyone's port: the host's for the lobby and the game, a
+            // friend's for the game (and for hosting if the host leaves).
+            router: ROUTER.load(std::sync::atomic::Ordering::Relaxed).then(|| sor_net::upnp::PortOpener::start(port)),
+            router_told: None,
         }
     }
 
@@ -357,6 +440,7 @@ impl Online {
     /// Once a tick: connections, lobby messages, chat, leaving.
     /// `colours`: how many armour colours there are.
     pub fn poll(&mut self, colours: u8) {
+        self.poll_router();
         self.poll_connect(colours);
         if self.host {
             self.poll_accept(colours);
@@ -378,6 +462,160 @@ impl Online {
             }
         }
         self.poll_drops();
+        self.poll_desync();
+    }
+
+    /// The games drifted apart (the session's checksums differ): the host
+    /// hands its game over anew to everyone (only what differs is sent,
+    /// so it takes a moment); a friend asks the host to.
+    fn poll_desync(&mut self) {
+        let Some(n) = self.net.as_ref() else { return };
+        if n.stats.desyncs <= self.desyncs_seen {
+            return;
+        }
+        self.desyncs_seen = n.stats.desyncs;
+        let frame = n.sess.current_frame();
+        if self.host {
+            self.resync(&format!("the games drifted apart at frame {frame}"));
+        } else if let Some((_, l)) = self.links.first_mut() {
+            let _ = l.send(&Msg::Desync { frame });
+        }
+    }
+
+    /// Host: puts every game right again (at most every 5 s).
+    fn resync(&mut self, why: &str) {
+        if !self.host || !self.playing() || self.last_resync.is_some_and(|t| t.elapsed().as_secs() < 5) {
+            return;
+        }
+        self.last_resync = Some(Instant::now());
+        println!("reforged: online: resync: {why}");
+        self.notes.push("The games drifted apart: putting them right...".into());
+        self.regroup_all("Putting the games right", None);
+    }
+
+    /// Friend: answers the host's [`Msg::Prepare`] with the page hashes of
+    /// `ram` (this PC's game memory, unchanged until the game arrives).
+    pub fn send_have(&mut self, ram: &[u8]) {
+        self.want_have = false;
+        let hashes = sor_net::delta::page_hashes(ram);
+        self.basis = Some(ram.to_vec());
+        if let Some((_, l)) = self.links.first_mut() {
+            if let Err(e) = l.send(&Msg::Have { hashes }) {
+                self.ended = Some(format!("Lost the connection to the host: {e}"));
+            }
+        }
+    }
+
+    /// The router's answer about the game port, said once.
+    fn poll_router(&mut self) {
+        use sor_net::upnp::RouterState;
+        let Some(st) = self.router.as_ref().map(|r| r.state()) else { return };
+        if st == RouterState::Asking || self.router_told.as_ref() == Some(&st) {
+            return;
+        }
+        match &st {
+            RouterState::Open(ip) => {
+                println!("reforged: online: router opened port {} (TCP+UDP){}", self.port, ip.map(|i| format!(", internet address {i}")).unwrap_or_default());
+                if self.host {
+                    self.notes.push(match ip {
+                        Some(i) => format!("Your router opened port {}: friends join {i}:{}", self.port, self.port),
+                        None => format!("Your router opened port {}", self.port),
+                    });
+                }
+            }
+            RouterState::Failed(why) => {
+                println!("reforged: online: router did not open port {}: {why}", self.port);
+                if self.host {
+                    self.notes.push(format!("Your router did not open port {} by itself: friends outside your home need it forwarded (TCP and UDP)", self.port));
+                }
+            }
+            RouterState::Asking => {}
+        }
+        self.router_told = Some(st);
+    }
+
+    /// Friend, in a running game: the host has left. The first player
+    /// still playing becomes the host and the game goes on: their PC
+    /// takes the others' links (they join it again, which hands the game
+    /// over once more so everyone is in step) and keeps the old host's
+    /// seat for them (they can join back). Needs that player's game port
+    /// reachable by the others (as the first host's was).
+    fn migrate(&mut self) {
+        let old = self.host_seat;
+        let old_name = self.seat_name(old);
+        let gone: Vec<usize> = self.net.as_ref().map(|n| n.gone.clone()).unwrap_or_default();
+        let alive = |k: usize| k != old && !gone.contains(&k) && self.lobby.seats.get(k).and_then(|s| s.as_ref()).is_some_and(|s| !s.away);
+        let Some(new) = (0..SEATS).find(|&k| alive(k)) else {
+            self.ended = Some("The host left the game: back to your own game".into());
+            return;
+        };
+        // The old host's PC is not waited for (8 s) by anyone.
+        if let Some(n) = self.net.as_mut() {
+            if !n.gone.contains(&old) {
+                let _ = n.sess.disconnect_player(old);
+                n.gone.push(old);
+            }
+        }
+        if new == self.me {
+            let l = match TcpListener::bind(("0.0.0.0", self.port)).and_then(|l| l.set_nonblocking(true).map(|_| l)) {
+                Ok(l) => l,
+                Err(e) => {
+                    self.ended = Some(format!("The host left and this PC could not take over (port {}: {e}): back to your own game", self.port));
+                    return;
+                }
+            };
+            println!("reforged: online: the host left: this PC hosts the game now (port {})", self.port);
+            self.host = true;
+            self.listener = Some(l);
+            self.host_addr = None;
+            // Everyone else joins again (their seats wait for them).
+            for (k, s) in self.lobby.seats.iter_mut().enumerate() {
+                if let Some(s) = s.as_mut().filter(|_| k != self.me) {
+                    s.away = true;
+                }
+            }
+            if !self.told_gone.contains(&old) {
+                self.told_gone.push(old);
+            }
+            self.dirty = true;
+            self.notes.push(format!("{old_name} left: you host the game now"));
+            return;
+        }
+        let Some(addr) = self.peer_addrs.iter().find(|(k, _)| *k == new).map(|(_, a)| *a) else {
+            self.ended = Some("The host left the game: back to your own game".into());
+            return;
+        };
+        let name = self.seat_name(new);
+        println!("reforged: online: the host left: joining {name} at {addr}");
+        let (tx, rx) = channel();
+        let n = self.name.clone();
+        let udp = self.port;
+        self.net = None;
+        let hub = self.hub.clone();
+        let spawned = std::thread::Builder::new().name("online-join".into()).spawn(move || {
+            let r = match (addr, hub) {
+                (PeerAddr::Ip(a), _) => lobby::lobby_join(a, &n, udp).map(|(l, s, u)| (Box::new(l) as Box<dyn Link>, s, u)),
+                (PeerAddr::Relay(id), Some(h)) => lobby::relay_join(h, id, &n, udp).map(|(l, s, u)| (Box::new(l) as Box<dyn Link>, s, u)),
+                (PeerAddr::Relay(_), None) => Err("no Steam here".into()),
+            };
+            let _ = tx.send(r);
+        });
+        if spawned.is_err() {
+            self.ended = Some("The host left the game: back to your own game".into());
+            return;
+        }
+        match addr {
+            PeerAddr::Ip(a) => {
+                self.host_addr = Some(a);
+                self.host_peer = None;
+            }
+            PeerAddr::Relay(_) => {
+                self.host_addr = None;
+                self.host_peer = Some(addr);
+            }
+        }
+        self.phase = Phase::Connecting(rx);
+        self.notes.push(format!("{old_name} left: {name} hosts the game now, joining..."));
     }
 
     /// In a running game: players whose PC has dropped out (the session
@@ -389,8 +627,9 @@ impl Online {
         let gone = n.gone.clone();
         let shaky = n.shaky.clone();
         let running = n.running();
-        if !self.host && gone.contains(&0) && self.ended.is_none() {
-            self.ended = Some("Lost the connection to the host: back to your own game".into());
+        if !self.host && gone.contains(&self.host_seat) && self.ended.is_none() {
+            self.links.clear();
+            self.migrate();
             return;
         }
         for h in shaky {
@@ -466,6 +705,9 @@ impl Online {
             Ok((link, slot, host_udp)) => {
                 self.me = slot as usize;
                 self.host_udp = host_udp;
+                if let Some(h) = self.host_addr {
+                    self.host_peer = Some(PeerAddr::Ip(SocketAddr::new(h.ip(), host_udp)));
+                }
                 self.links = vec![(0, link)];
                 self.udp = lobby_udp(self.port);
                 self.phase = Phase::Lobby;
@@ -482,7 +724,7 @@ impl Online {
                 match l.accept() {
                     Ok((s, _)) => {
                         if let Ok(link) = TcpLink::new(s) {
-                            self.pending.push(Pending { link, since: Instant::now() });
+                            self.pending.push(Pending { link: Box::new(link), since: Instant::now() });
                         }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
@@ -493,6 +735,12 @@ impl Online {
                 }
             }
         }
+        // Players reaching this PC through Steam.
+        if let Some(h) = &self.hub {
+            for l in h.newcomers() {
+                self.pending.push(Pending { link: Box::new(l), since: Instant::now() });
+            }
+        }
         let mut still = Vec::new();
         for mut p in std::mem::take(&mut self.pending) {
             match p.link.poll() {
@@ -501,7 +749,8 @@ impl Online {
                     // first), and the game is handed over again.
                     let running = matches!(self.phase, Phase::Playing);
                     let away = |s: &Option<Seat>| s.as_ref().is_some_and(|s| s.away);
-                    let back = (1..SEATS).find(|&k| self.lobby.seats[k].as_ref().is_some_and(|s| s.away && s.name == clean_name(&name))).or_else(|| (1..SEATS).find(|&k| away(&self.lobby.seats[k])));
+                    let me = self.me;
+                    let back = (0..SEATS).filter(|&k| k != me).find(|&k| self.lobby.seats[k].as_ref().is_some_and(|s| s.away && s.name == clean_name(&name))).or_else(|| (0..SEATS).filter(|&k| k != me).find(|&k| away(&self.lobby.seats[k])));
                     let free = if running { back } else { (1..SEATS).find(|&k| self.lobby.seats[k].is_none()) };
                     let why = if protocol != lobby::PROTOCOL {
                         Some("a different version of the game".to_string())
@@ -520,12 +769,17 @@ impl Online {
                     }
                     let slot = free.expect("free seat");
                     let name = clean_name(&name);
-                    let ip = p.link.peer().map(|a| a.ip());
+                    let from = p.link.peer();
                     let colour = free_colour(&self.lobby.seats, colours);
                     if p.link.send(&Msg::Welcome { slot: slot as u8, config: SessionConfig::default(), udp_port: self.port }).is_err() {
                         continue;
                     }
-                    let udp = ip.map(|ip| SocketAddr::new(ip, udp_port));
+                    // Their game: the UDP port they named at their IP, or
+                    // their relay id.
+                    let udp = from.map(|a| match a {
+                        PeerAddr::Ip(a) => PeerAddr::Ip(SocketAddr::new(a.ip(), udp_port)),
+                        r => r,
+                    });
                     if running {
                         // Back in their seat: its colour, character, gear.
                         if let Some(Some(seat)) = self.lobby.seats.get_mut(slot) {
@@ -578,7 +832,8 @@ impl Online {
                 match l.poll() {
                     Ok(Some(m)) => msgs.push((*slot, m)),
                     Ok(None) => break,
-                    Err(_) => {
+                    Err(e) => {
+                        println!("reforged: online: link to player {} lost: {e}", *slot + 1);
                         gone.push(*slot);
                         break;
                     }
@@ -599,7 +854,10 @@ impl Online {
                     }
                     self.note_chat(from, text);
                 }
-                Msg::Bye => gone.push(slot),
+                Msg::Bye => {
+                    println!("reforged: online: player {} said goodbye", slot + 1);
+                    gone.push(slot);
+                }
                 Msg::Lobby(st) if !self.host => {
                     if st.seats.get(self.me).is_some_and(Option::is_none) {
                         self.ended = Some("The host took you out of the lobby".into());
@@ -642,8 +900,12 @@ impl Online {
                     self.phase = Phase::Regroup;
                     self.notes.push(format!("{why}: the game pauses while they load in"));
                 }
-                Msg::Go { config, peers, snapshot, slot } if !self.host => match lobby::unpack(&snapshot) {
+                Msg::Prepare if !self.host => self.want_have = true,
+                Msg::Desync { frame } if self.host => self.resync(&format!("player {} saw the games drift apart at frame {frame}", slot + 1)),
+                Msg::Go { config, peers, snapshot, slot } if !self.host => match sor_net::delta::decode(&snapshot, self.basis.as_deref().unwrap_or(&[])) {
                     Ok(game) => {
+                        self.basis = None;
+                        println!("reforged: online: the host's game arrived ({} KB sent, {} KB whole)", snapshot.len() / 1024, game.len() / 1024);
                         self.players = config.players;
                         self.phase = Phase::Arrived(Box::new((config, peers, game, slot)));
                     }
@@ -652,8 +914,17 @@ impl Online {
                 _ => {}
             }
         }
+        // (A goodbye and the closed link after it come as one.)
+        let mut gone = gone;
+        gone.sort_unstable();
+        gone.dedup();
         for slot in gone {
-            if !self.host || slot == 0 {
+            if !self.host && self.playing() && self.ended.is_none() {
+                // The host left a running game: someone else carries on
+                // hosting it.
+                self.links.clear();
+                self.migrate();
+            } else if !self.host {
                 self.ended.get_or_insert_with(|| "The host left the game: back to your own game".into());
                 self.links.clear();
             } else if self.config.is_some() {
@@ -674,8 +945,8 @@ impl Online {
             if n == 5 && &buf[..4] == lobby::PUNCH && self.host {
                 let slot = buf[4] as usize;
                 if let Some(Some(seat)) = self.lobby.seats.get_mut(slot) {
-                    if slot != 0 && seat.udp != Some(from) {
-                        seat.udp = Some(from);
+                    if slot != 0 && seat.udp != Some(PeerAddr::Ip(from)) {
+                        seat.udp = Some(PeerAddr::Ip(from));
                         self.dirty = true;
                     }
                 }
@@ -686,7 +957,17 @@ impl Online {
         }
         self.punched = Some(Instant::now());
         let msg = [lobby::PUNCH[0], lobby::PUNCH[1], lobby::PUNCH[2], lobby::PUNCH[3], self.me as u8];
-        let mut to: Vec<SocketAddr> = self.lobby.seats.iter().enumerate().filter(|(k, _)| *k != self.me && *k != 0).filter_map(|(_, s)| s.as_ref().filter(|s| !s.away)?.udp).collect();
+        let mut to: Vec<SocketAddr> = self
+            .lobby
+            .seats
+            .iter()
+            .enumerate()
+            .filter(|(k, _)| *k != self.me && *k != 0)
+            .filter_map(|(_, s)| match s.as_ref().filter(|s| !s.away)?.udp? {
+                PeerAddr::Ip(a) => Some(a),
+                PeerAddr::Relay(_) => None,
+            })
+            .collect();
         if let Some(h) = self.host_addr {
             to.push(SocketAddr::new(h.ip(), self.host_udp));
         }
@@ -808,7 +1089,7 @@ impl Online {
     }
 
     /// Host: the game to hand over is ready (`start` from [`pack_start`]).
-    pub fn send_game(&mut self, start: Vec<u8>) {
+    pub fn send_game(&mut self, start: Vec<u8>, phase: usize) {
         if !matches!(self.phase, Phase::Starting) {
             return;
         }
@@ -816,12 +1097,13 @@ impl Online {
         self.poll(0);
         let cfg = self.session_config();
         let order = self.order();
+        let hub_old = self.me;
         // Everyone's address by new player number (the host's own is
         // where the friend reached it).
         // Seats kept for someone who dropped out have nobody to reach: the
         // host plays them (an unplugged pad) and everyone lists them as
         // the host's.
-        let addr_of = |old: usize| -> Option<SocketAddr> { order.iter().find(|(k, _)| *k == old).filter(|(_, s)| !s.away)?.1.udp };
+        let addr_of = |old: usize| -> Option<PeerAddr> { order.iter().find(|(k, _)| *k == old).filter(|(_, s)| !s.away)?.1.udp };
         let new_of = |old: usize| order.iter().position(|(k, _)| *k == old).map(|p| p as u8);
         let mut links = Vec::new();
         for (slot, l) in std::mem::take(&mut self.links) {
@@ -829,7 +1111,7 @@ impl Online {
             // The friend adds the host itself (where it reached it).
             let mut peers = Vec::new();
             for (k, (old, _)) in order.iter().enumerate() {
-                if k as u8 == me_new || *old == 0 {
+                if k as u8 == me_new || *old == hub_old {
                     continue;
                 }
                 if let Some(a) = addr_of(*old) {
@@ -842,8 +1124,7 @@ impl Online {
         self.udp = None;
         self.net = None;
         let spawned = std::thread::Builder::new().name("online-send".into()).spawn(move || {
-            let packed = lobby::pack(&start);
-            let _ = tx.send(lobby::host_go(links, &cfg, &packed));
+            let _ = tx.send(lobby::host_go(links, &cfg, &start, phase, HANDOVER_LEVEL));
         });
         match spawned {
             Ok(_) => self.phase = Phase::Sending(rx),
@@ -857,9 +1138,13 @@ impl Online {
     /// them).
     fn poll_sent(&mut self) {
         let Phase::Sending(rx) = &self.phase else { return };
-        let Ok((links, lost)) = rx.try_recv() else { return };
+        let Ok((links, lost, log)) = rx.try_recv() else { return };
+        for l in log {
+            println!("reforged: online: hand-over: {l}");
+        }
         // From now on seat = player number (the gaps closed).
         let order = self.order();
+        self.me = order.iter().position(|(k, _)| *k == self.me).unwrap_or(0);
         let mut seats = seats_empty();
         for (k, (_, seat)) in order.iter().enumerate() {
             seats[k] = Some(seat.clone());
@@ -877,10 +1162,11 @@ impl Online {
             self.regroup_all(&format!("{} dropped out while loading", names.join(", ")), None);
             return;
         }
-        let peers: sor_net::session::Peers = self.lobby.seats.iter().enumerate().skip(1).filter_map(|(k, s)| Some((k, s.as_ref().filter(|s| !s.away)?.udp?))).collect();
-        match sor_net::session::udp_game(self.port, self.players as usize, 0, &peers, INPUT_DELAY) {
+        let me = self.me;
+        let peers: sor_net::session::Peers = self.lobby.seats.iter().enumerate().filter(|(k, _)| *k != me).filter_map(|(k, s)| Some((k, s.as_ref().filter(|s| !s.away)?.udp?))).collect();
+        match sor_net::session::udp_game(self.port, self.players as usize, me, true, &peers, INPUT_DELAY, self.hub.clone()) {
             Ok(g) => {
-                let names: Vec<String> = (1..self.players as usize).map(|k| self.seat_name(k)).collect();
+                let names: Vec<String> = (0..self.players as usize).filter(|&k| k != me).map(|k| self.seat_name(k)).collect();
                 if self.regroup {
                     self.notes.push("Playing again".to_string());
                 } else {
@@ -892,7 +1178,7 @@ impl Online {
                 self.told_gone.clear();
                 self.told_shaky.clear();
                 // Kept seats count as gone (no news about them to give).
-                for k in 1..self.players as usize {
+                for k in (0..self.players as usize).filter(|&k| k != me) {
                     if self.lobby.seats[k].as_ref().is_some_and(|s| s.away) {
                         self.told_gone.push(k);
                     }
@@ -906,21 +1192,31 @@ impl Online {
 
     /// Friend: the game has been loaded; tells the host and starts the
     /// session. `peers`: the other players (new numbering).
-    pub fn joined(&mut self, me: u8, config: SessionConfig, peers: Vec<(u8, SocketAddr)>) -> Result<(), String> {
+    pub fn joined(&mut self, me: u8, config: SessionConfig, peers: Vec<(u8, PeerAddr)>) -> Result<(), String> {
         self.udp = None;
         self.me = me as usize;
         self.players = config.players;
         let mut p: sor_net::session::Peers = peers.iter().map(|(k, a)| (*k as usize, *a)).collect();
-        if let Some(h) = self.host_addr {
+        if let Some(host) = self.host_peer {
             // The host, and any kept seat it plays meanwhile.
-            let host = SocketAddr::new(h.ip(), self.host_udp);
             for k in 0..self.players as usize {
                 if k != self.me && !p.iter().any(|x| x.0 == k) {
                     p.push((k, host));
                 }
             }
         }
-        let g = sor_net::session::udp_game(self.port, self.players as usize, self.me, &p, INPUT_DELAY)?;
+        // The host's seat: the one played from the host's address that is
+        // not a kept seat (player 1 unless the first host left).
+        let listed: Vec<usize> = peers.iter().map(|(k, _)| *k as usize).collect();
+        self.host_seat = (0..self.players as usize)
+            .find(|&k| k != self.me && !listed.contains(&k) && !self.lobby.seats.get(k).and_then(|s| s.as_ref()).is_some_and(|s| s.away))
+            .unwrap_or(0);
+        // Someone plays through Steam: this PC reaches them that way too.
+        if self.hub.is_none() && p.iter().any(|(_, a)| matches!(a, PeerAddr::Relay(_))) {
+            self.hub = Some(sor_net::relay::start().map_err(|e| format!("another player plays through Steam, but here: {e}"))?);
+        }
+        let g = sor_net::session::udp_game(self.port, self.players as usize, self.me, false, &p, INPUT_DELAY, self.hub.clone())?;
+        self.peer_addrs = p;
         if let Some((_, l)) = self.links.first_mut() {
             l.send(&Msg::Ready)?;
         }
@@ -1059,7 +1355,7 @@ mod tests {
                 assert!(Instant::now() < end, "timed out: host {} / {:?} seats {:?} friend seats {:?}", host.status(), friends.iter().map(|f| f.status()).collect::<Vec<_>>(), host.lobby.seats, friends.iter().map(|f| (f.me, f.lobby.seats.clone())).collect::<Vec<_>>());
                 host.poll(colours);
                 for f in friends.iter_mut() {
-                    f.poll(colours);
+                    f.poll(colours); if f.want_have { f.send_have(&[]); }
                     assert!(f.ended.is_none(), "{:?}", f.ended);
                 }
                 std::thread::sleep(std::time::Duration::from_millis(5));
@@ -1093,11 +1389,11 @@ mod tests {
                 && fs.iter().all(|f| f.lobby.mode == 1 && f.lobby.seats[1].as_ref().is_some_and(|s| s.colour == 5))
         });
         // Every friend punched through: the host has their UDP addresses.
-        spin(&mut host, &mut friends, &|h, _| h.lobby.seats.iter().skip(1).flatten().all(|s| s.udp.is_some_and(|a| a.port() > port)));
+        spin(&mut host, &mut friends, &|h, _| h.lobby.seats.iter().skip(1).flatten().all(|s| s.udp.is_some_and(|a| matches!(a, PeerAddr::Ip(a) if a.port() > port))));
         host.begin();
         assert!(matches!(host.phase, Phase::Starting));
         let start = pack_start(b"the game", b"fe", &NetSettings::default());
-        host.send_game(start.clone());
+        host.send_game(start.clone(), 0);
         spin(&mut host, &mut friends, &|_, fs| fs.iter().all(|f| matches!(f.phase, Phase::Arrived(_))));
         for f in friends.iter_mut() {
             let Phase::Arrived(x) = std::mem::replace(&mut f.phase, Phase::Lobby) else { unreachable!() };
@@ -1123,7 +1419,7 @@ mod tests {
         let end = Instant::now() + std::time::Duration::from_secs(10);
         while late.ended.is_none() && Instant::now() < end {
             host.poll(colours);
-            late.poll(colours);
+            late.poll(colours); if late.want_have { late.send_have(&[]); }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert!(late.ended.as_deref().is_some_and(|e| e.contains("said no")), "{:?}", late.ended);
@@ -1146,7 +1442,7 @@ mod tests {
         assert_eq!(friends[1].me, 2, "her old seat");
         assert!(host.lobby.seats[2].as_ref().is_some_and(|s| !s.away && s.character == 16), "her character kept");
         let again = pack_start(b"the game, later", b"fe", &NetSettings::default());
-        host.send_game(again.clone());
+        host.send_game(again.clone(), 0);
         spin(&mut host, &mut friends, &|_, fs| fs.iter().all(|f| matches!(f.phase, Phase::Arrived(_))));
         for f in friends.iter_mut() {
             let Phase::Arrived(x) = std::mem::replace(&mut f.phase, Phase::Lobby) else { unreachable!() };
@@ -1177,14 +1473,14 @@ mod tests {
         while !(host.regroup && matches!(friends[1].phase, Phase::Lobby) && friends[1].me == 2 && matches!(gaius.phase, Phase::Regroup)) {
             assert!(Instant::now() < end, "regroup: host {} gaius {}", host.status(), gaius.status());
             host.poll(colours);
-            gaius.poll(colours);
+            gaius.poll(colours); if gaius.want_have { gaius.send_have(&[]); }
             for f in friends.iter_mut() {
-                f.poll(colours);
+                f.poll(colours); if f.want_have { f.send_have(&[]); }
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         let third = pack_start(b"third", b"fe", &NetSettings::default());
-        host.send_game(third.clone());
+        host.send_game(third.clone(), 0);
         drop(gaius);
         // The two who load it start playing; then hear it comes again.
         spin(&mut host, &mut friends, &|_, fs| fs.iter().all(|f| matches!(&f.phase, Phase::Arrived(x) if x.2 == third)));
@@ -1195,7 +1491,7 @@ mod tests {
         }
         spin(&mut host, &mut friends, &|h, fs| h.lobby.seats[3].as_ref().is_some_and(|s| s.away) && h.regroup && matches!(h.phase, Phase::Starting) && fs.iter().all(|f| matches!(f.phase, Phase::Regroup)));
         let fourth = pack_start(b"fourth", b"fe", &NetSettings::default());
-        host.send_game(fourth.clone());
+        host.send_game(fourth.clone(), 0);
         spin(&mut host, &mut friends, &|_, fs| fs.iter().all(|f| matches!(&f.phase, Phase::Arrived(x) if x.2 == fourth)));
         for f in friends.iter_mut() {
             let Phase::Arrived(x) = std::mem::replace(&mut f.phase, Phase::Lobby) else { unreachable!() };
@@ -1207,17 +1503,98 @@ mod tests {
         spin(&mut host, &mut friends, &|h, _| h.playing());
         assert_eq!(host.net.as_ref().map(|n| n.empty.clone()), Some(vec![3]));
 
-        // The host leaves: everyone is told and goes back to their own game.
+        // The host leaves: the first player still playing hosts the game
+        // from now on, the other joins it again (the game is handed over
+        // once more), and the old host can come back to their seat.
+        let old_name = host.name.clone();
         host.leave();
-        let end = Instant::now() + std::time::Duration::from_secs(10);
-        while friends.iter().any(|f| f.ended.is_none()) && Instant::now() < end {
-            for f in friends.iter_mut() {
+        drop(host);
+        let pump = |fs: &mut Vec<Online>| {
+            for f in fs.iter_mut() {
                 f.poll(colours);
+                if f.want_have {
+                    f.send_have(&[]);
+                }
+                assert!(f.ended.is_none(), "{:?}", f.ended);
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        let wait = |fs: &mut Vec<Online>, what: &str, until: &dyn Fn(&[Online]) -> bool| {
+            let end = Instant::now() + std::time::Duration::from_secs(20);
+            while !until(fs) {
+                assert!(Instant::now() < end, "{what}: {:?}", fs.iter().map(|f| (f.host, f.me, f.status())).collect::<Vec<_>>());
+                pump(fs);
+            }
+        };
+        wait(&mut friends, "a new host", &|fs| fs.iter().any(|f| f.host) && fs.iter().any(|f| !f.host && matches!(f.phase, Phase::Lobby | Phase::Regroup)));
+        let h = friends.iter().position(|f| f.host).unwrap();
+        assert_eq!(friends[h].me, 1, "the first player left hosts");
+        wait(&mut friends, "regroup", &|fs| fs[h].regroup && matches!(fs[h].phase, Phase::Starting));
+        let fifth = pack_start(b"fifth", b"fe", &NetSettings::default());
+        friends[h].send_game(fifth.clone(), 0);
+        wait(&mut friends, "fifth", &|fs| fs.iter().all(|f| f.host || matches!(&f.phase, Phase::Arrived(x) if x.2 == fifth)));
+        for f in friends.iter_mut().filter(|f| !f.host) {
+            let Phase::Arrived(x) = std::mem::replace(&mut f.phase, Phase::Lobby) else { unreachable!() };
+            let (cfg, peers, _, me) = *x;
+            f.joined(me, cfg, peers).unwrap();
+            assert_eq!(f.host_seat, 1, "the new host plays player 2");
         }
-        for f in &friends {
-            assert!(f.ended.as_deref().is_some_and(|e| e.contains("host left")), "{:?}", f.ended);
+        wait(&mut friends, "playing", &|fs| fs[h].playing());
+        // The old host comes back into player 1's seat.
+        let mut back = Online::join(&format!("127.0.0.1:{}", friends[h].port), port, &old_name).unwrap();
+        back.port = port + 10;
+        friends.push(back);
+        wait(&mut friends, "old host back", &|fs| fs[h].regroup && matches!(fs[h].phase, Phase::Starting) && fs.last().is_some_and(|b| b.me == 0));
+    }
+
+    #[test]
+    fn lobby_through_relay() {
+        use sor_net::relay::UdpRelay;
+        let port = 46000 + (std::process::id() % 1000) as u16;
+        let colours = 9;
+        let base = 700 + (std::process::id() % 100) as u64 * 2;
+        let mut host = Online::host(port, "Titus", colours).unwrap();
+        host.hub = Some(Hub::new(Box::new(UdpRelay::new(base).unwrap())));
+        let hub = Hub::new(Box::new(UdpRelay::new(base + 1).unwrap()));
+        let mut f = Online::join_hub(hub, base, "host", port + 1, "Marcus").unwrap();
+        f.port = port + 1;
+        let end = Instant::now() + std::time::Duration::from_secs(20);
+        let mut step = |host: &mut Online, f: &mut Online| {
+            assert!(Instant::now() < end, "host {} friend {}", host.status(), f.status());
+            host.poll(colours);
+            f.poll(colours);
+            if f.want_have {
+                f.send_have(&[]);
+            }
+            assert!(f.ended.is_none(), "{:?}", f.ended);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        while !(host.seated() == 2 && matches!(f.phase, Phase::Lobby) && f.seated() == 2) {
+            step(&mut host, &mut f);
+        }
+        assert_eq!(host.lobby.seats[1].as_ref().and_then(|s| s.udp), Some(PeerAddr::Relay(base + 1)));
+        host.begin();
+        let game = pack_start(b"relay", b"fe", &NetSettings::default());
+        host.send_game(game.clone(), 0);
+        while !matches!(&f.phase, Phase::Arrived(x) if x.2 == game) {
+            step(&mut host, &mut f);
+        }
+        let Phase::Arrived(x) = std::mem::replace(&mut f.phase, Phase::Lobby) else { unreachable!() };
+        let (cfg, peers, _, me) = *x;
+        f.joined(me, cfg, peers).unwrap();
+        while !(host.playing() && f.playing()) {
+            step(&mut host, &mut f);
+        }
+        // The sessions reach each other through the relay.
+        let end2 = Instant::now() + std::time::Duration::from_secs(20);
+        while !(host.net.as_ref().is_some_and(|n| n.running()) && f.net.as_ref().is_some_and(|n| n.running())) {
+            assert!(Instant::now() < end2, "sessions never synced");
+            for o in [&mut host, &mut f] {
+                if let Some(n) = o.net.as_mut() {
+                    n.sess.poll_remote_clients();
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
     }
 

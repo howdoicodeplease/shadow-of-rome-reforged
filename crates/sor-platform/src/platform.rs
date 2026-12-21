@@ -631,6 +631,10 @@ impl Parts {
         p.pads = self.pads;
         p.sif = self.sif;
         p.event = self.event;
+        // A save state is only taken with no movie open: a movie playing
+        // when it is loaded is over (its stream would otherwise stay open
+        // for good, and no snapshot or rewind point could be taken again).
+        p.mpeg.close_all();
         p.log.clear();
     }
 }

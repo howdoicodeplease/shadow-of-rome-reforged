@@ -379,6 +379,7 @@ pub(crate) enum Item {
     OnlineJoin,
     OnlineName,
     OnlinePort,
+    OnlineRouter,
     OnlineLeave,
     CrouchMode,
     MouseCamera,
@@ -1169,7 +1170,7 @@ fn base_items(tab: usize) -> Vec<Item> {
         2 => {
             let mut v = vec![Header("Character"), Character, Header("Camera"), CamUd, CamLr, AutoCamera, Header("Lock-on and crouch"), LockMode, AutoLock, LockMarker, CrouchMode];
             v.extend([Header("Local co-op"), Coop, CoopTitle, CoopCamera, CoopKills, CoopColours, CoopTags]);
-            v.extend([Header("Online co-op"), OnlineHost, OnlineAddress, OnlineJoin, OnlineName, OnlinePort, OnlineLeave]);
+            v.extend([Header("Online co-op"), OnlineHost, OnlineAddress, OnlineJoin, OnlineName, OnlinePort, OnlineRouter, OnlineLeave]);
             v.extend(pad::ROWS.iter().map(|r| if r.kind == PadKind2::Header { Header(r.label) } else { PadRow(r.id) }));
             v.push(Header("Buttons"));
             v.extend((0..PS2_BUTTONS.len()).map(Pad));
@@ -2589,6 +2590,7 @@ impl SettingsMenu {
                 self.say("Type, then Enter (Esc to cancel)");
             }
             Item::OnlinePort => c.online_port = (c.online_port as i32 + dir).clamp(1024, 65535) as u16,
+            Item::OnlineRouter => c.online_router = !c.online_router,
             Item::OnlineAddress | Item::OnlineName => {}
             Item::MouseCamera => c.native_camera = !c.native_camera,
             Item::Confirm => c.circle_back = !c.circle_back,
@@ -4511,6 +4513,7 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::OnlineJoin => "Join that game".into(),
         Item::OnlineName => "Your name".into(),
         Item::OnlinePort => "Port".into(),
+        Item::OnlineRouter => "Open port on router".into(),
         Item::OnlineLeave => "Leave the online game".into(),
         Item::MouseCamera => "Mouse camera".into(),
         Item::Key(a) => crate::input::action_label(crate::input::live_character(), a).into(),
@@ -4817,6 +4820,7 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         },
         Item::OnlineName => if editing() == 2 { format!("{}_", c.online_name) } else { c.online_name.clone() },
         Item::OnlinePort => if editing() == 3 { format!("{}_", c.online_port) } else { c.online_port.to_string() },
+        Item::OnlineRouter => if c.online_router { "Automatic (UPnP)" } else { "Off" }.into(),
         Item::OrbitCamera => if !c.orbit_camera {
             "Original"
         } else if c.first_person {
@@ -5014,6 +5018,7 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::OnlineJoin => "Joins the host's game as player 2. Your own game is kept and comes back when you leave; nothing is saved to your PC while in theirs.".into(),
         Item::OnlineName => "Shown to the other player (and in chat). Enter to type it.".into(),
         Item::OnlinePort => "The port a host opens (and a friend joins on, unless the address says another). Left / right, or Enter to type it.".into(),
+        Item::OnlineRouter => "While you are in an online lobby or game, ask your router to open the port by itself (UPnP), and close it again when you leave. Off: forward the port yourself (TCP and UDP).".into(),
         Item::OnlineLeave => "Leaves the online game (or stops hosting). A friend goes back to their own game.".into(),
         Item::CoopTitle => "Adds a Co-op line under the title's own menu: Story Together, Survive Together (endless arena waves) and Fight Each Other. Off shows the original title.".into(),
         Item::Coop => "A second controller joins as player 2 when you press its Start (Options), right in the fight. Made for arena fights; story levels are experimental. Off plays exactly as the original.".into(),

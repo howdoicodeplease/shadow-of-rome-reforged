@@ -280,6 +280,9 @@ pub struct Controls {
     pub online_address: String,
     pub online_port: u16,
     pub online_name: String,
+    /// Online: ask the router to open the game port (UPnP) while in an
+    /// online lobby or game.
+    pub online_router: bool,
     /// The switch-target input: held last tick, and pressed this tick.
     switch_prev: bool,
     switch_edge: bool,
@@ -343,6 +346,7 @@ impl Controls {
             online_address: String::new(),
             online_port: crate::online::DEFAULT_PORT,
             online_name: "Player".into(),
+            online_router: true,
             switch_prev: false,
             switch_edge: false,
             travel_prev: false,
@@ -430,6 +434,7 @@ impl Controls {
                 "coop_camera" => c.coop_split = v == "split",
                 "online_address" => c.online_address = v.chars().filter(|ch| !ch.is_whitespace()).take(64).collect(),
                 "online_port" => c.online_port = v.parse().ok().filter(|&p: &u16| p >= 1024).unwrap_or(crate::online::DEFAULT_PORT),
+                "online_router" => c.online_router = !matches!(v, "0" | "false" | "no" | "off"),
                 "online_name" => {
                     let n: String = v.chars().filter(|ch| !ch.is_control()).take(16).collect();
                     if !n.trim().is_empty() {
@@ -713,6 +718,9 @@ impl Controls {
              online_address = {}\n\
              online_port = {}\n\
              online_name = {}\n\
+             # Online: ask the router to open the port by itself (UPnP) while in\n\
+             # an online lobby or game (closed again on leaving): true or false.\n\
+             online_router = {}\n\
              # The game's Options screen: pc (opens these settings in its place)\n\
              # or original (the original screen).\n\
              options_menu = {}\n\n",
@@ -739,6 +747,7 @@ impl Controls {
             self.online_address,
             self.online_port,
             self.online_name,
+            self.online_router,
             if self.original_options { "original" } else { "pc" },
         );
         // Agrippa's bindings first, then the other characters' own ones.

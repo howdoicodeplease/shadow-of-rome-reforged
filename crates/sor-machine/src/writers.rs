@@ -76,6 +76,11 @@ impl Writers {
         self.sites.get(site as usize).copied().unwrap_or([0; DEPTH])
     }
 
+    /// The site of every 16-byte line of main RAM (debug dumps).
+    pub fn ram_sites(&self) -> &[u32] {
+        &self.ram
+    }
+
     /// How many sites exist (ids are `0..count`).
     pub fn count(&self) -> usize {
         self.sites.len()

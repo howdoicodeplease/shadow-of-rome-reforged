@@ -14,6 +14,12 @@ sor-machine = { path = "../sor-machine" }
 sor-platform.workspace = true
 bincode = "1"
 flate2 = "1"
+zstd = { version = "0.13", features = ["zstdmt"] }
+igd-next = "0.18"
+steamworks = { version = "0.13", optional = true }
 
 [lints]
 workspace = true
+
+[features]
+steam = ["dep:steamworks"]

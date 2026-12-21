@@ -194,6 +194,14 @@ fn load_parked(r: &mut Reader<'_>) -> Result<(i32, Parked), SnapError> {
 }
 
 impl Boot {
+    /// Debug: each thread's parked chain as text (online dumps).
+    pub fn chains_text(&self) -> String {
+        match self.parked_chains() {
+            Ok(v) => v.iter().map(|(t, p)| format!("{t}: {:?} gen {} {}\n", p.park, p.gen, p.chain())).collect(),
+            Err(e) => format!("not parked: {e}\n"),
+        }
+    }
+
     /// Every started guest thread's parked chain, or why a snapshot
     /// (or a rewind point) cannot be taken at this frame.
     pub(crate) fn parked_chains(&self) -> Result<Vec<(i32, Parked)>, String> {
@@ -421,6 +429,11 @@ impl Boot {
             let (tx, rx) = channel();
             let s = Arc::clone(&sched);
             let p = Arc::new(p);
+            // Parked from the start (a rewind point taken before the
+            // thread's own first turn must see this chain, not a gap).
+            if std::env::var("SOR_PENDING_CHAIN").as_deref() != Ok("0") {
+                sched.parked.lock().expect("parked").insert(tid, Parked { gen, ..(*p).clone() });
+            }
             std::thread::Builder::new()
                 .name(format!("guest-{tid}"))
                 .stack_size(HOST_STACK)

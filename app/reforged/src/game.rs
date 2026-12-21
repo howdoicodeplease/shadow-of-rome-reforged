@@ -259,6 +259,14 @@ struct Game {
     /// Joined a friend's game: this PC's own game to go back to, and its
     /// own settings (the host's are used meanwhile).
     online_back: Option<(Vec<u8>, crate::online::NetSettings)>,
+    /// Joining: since when this PC's own game has been waited on to be
+    /// kept (it cannot be saved during a movie or a memory card check),
+    /// and whether that was given up on (the session's game is played on
+    /// after it ends, with saving off).
+    online_keep_since: Option<Instant>,
+    /// Debug: rollback check on one PC (`SOR_SELFCHECK`).
+    selfcheck: Option<sor_net::selfcheck::SelfCheck>,
+    online_own_lost: bool,
     /// The online lobby screen (and the join form).
     lobby_ui: crate::online_lobby::LobbyUi,
     lobby_shown: bool,
@@ -641,6 +649,9 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         cull_now: (1.0, 1.0),
         online: None,
         online_back: None,
+        online_keep_since: None,
+        selfcheck: sor_net::selfcheck::SelfCheck::from_env(),
+        online_own_lost: false,
         lobby_ui: Default::default(),
         lobby_shown: false,
         online_started: None,
@@ -1187,6 +1198,7 @@ impl Game {
             return self.say("Already online (leave first)");
         }
         let colours = crate::coop_menu::COLOURS.len() as u8;
+        crate::online::ROUTER.store(self.controls.online_router, std::sync::atomic::Ordering::Relaxed);
         match crate::online::Online::host(self.controls.online_port, &self.controls.online_name, colours) {
             Ok(mut o) => {
                 // At the title: a new game in a co-op mode; in a game:
@@ -1208,6 +1220,7 @@ impl Game {
         if self.online.is_some() {
             return self.say("Already online (leave first)");
         }
+        crate::online::ROUTER.store(self.controls.online_router, std::sync::atomic::Ordering::Relaxed);
         match crate::online::Online::join(&self.controls.online_address, self.controls.online_port, &self.controls.online_name) {
             Ok(o) => {
                 self.online = Some(o);
@@ -1364,6 +1377,14 @@ impl Game {
         self.lobby_frame();
         let Some(o) = self.online.as_mut() else { return false };
         o.poll(crate::coop_menu::COLOURS.len() as u8);
+        if o.want_have {
+            // The host asks which memory pages this PC holds: the game
+            // waits now, so they stay as they are until its game arrives.
+            match self.boot.machine() {
+                Some(m) => o.send_have(&m.ram.main),
+                None => o.send_have(&[]),
+            }
+        }
         for l in o.take_log() {
             println!("reforged: online: {l}");
         }
@@ -1395,16 +1416,46 @@ impl Game {
         if arrived {
             self.online_load();
         }
-        // While the lobby is up this PC's game waits (nobody plays it);
-        // the host's runs while a new game is being made ready.
+        // Joining: this PC's own game is kept as soon as it can be saved
+        // (to go back to after), not only once the host's game arrives
+        // (a movie or the memory card check at the title would hold up
+        // everyone's start meanwhile).
+        let keeping = self.online_keeping();
+        // While the lobby is up this PC's game waits (nobody plays it),
+        // except while it is still being kept; the host's runs while a new
+        // game is being made ready.
         let Some(o) = self.online.as_ref() else { return false };
         match o.phase {
             crate::online::Phase::Starting | crate::online::Phase::Playing => false,
-            // A friend whose own game could not be saved yet runs on
-            // until it can (see `online_load`).
-            crate::online::Phase::Arrived(_) => self.online_back.is_some(),
-            _ => true,
+            crate::online::Phase::Arrived(_) => !keeping,
+            crate::online::Phase::Regroup => true,
+            _ => !keeping,
         }
+    }
+
+    /// Joining: tries to keep this PC's own game (see `online_back`).
+    /// True while it is still being tried (the game must run on until it
+    /// can be saved); gives up after 20 s.
+    fn online_keeping(&mut self) -> bool {
+        let joining = self.online.as_ref().is_some_and(|o| !o.host && o.config.is_none());
+        if !joining || self.online_back.is_some() || self.online_own_lost {
+            return false;
+        }
+        let since = *self.online_keep_since.get_or_insert_with(Instant::now);
+        if self.boot.rewind_ready().is_ok() {
+            if let Ok(b) = self.snapshot_bytes() {
+                println!("reforged: online: kept this PC's own game ({:.1} s)", since.elapsed().as_secs_f64());
+                self.online_back = Some((b, self.net_settings()));
+                return false;
+            }
+        }
+        if since.elapsed().as_secs() >= 20 {
+            let why = self.boot.rewind_ready().err().unwrap_or_default();
+            println!("reforged: online: this PC's own game could not be kept ({why}): joining without it");
+            self.online_own_lost = true;
+            return false;
+        }
+        true
     }
 
     /// Host, after Begin: once the new game has got going (the title left,
@@ -1415,6 +1466,14 @@ impl Game {
         let ready = here
             || self.coop_menu.as_ref().is_some_and(|c| c.running() && !c.at_title && c.start_settled())
             || waited > 90.0;
+        if !ready && std::env::var_os("SOR_NET_DEBUG").is_some() {
+            static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let s = waited as u64;
+            if LAST.swap(s, std::sync::atomic::Ordering::Relaxed) != s {
+                let c = self.coop_menu.as_ref().map(|c| (c.running(), c.at_title, c.start_settled()));
+                println!("reforged: online: starting {waited:.0} s: (running, at title, start used) {c:?}, game frame {}", self.boot.frames);
+            }
+        }
         if ready {
             self.online_send();
         }
@@ -1456,9 +1515,10 @@ impl Game {
         let Some(fe) = self.fe.save_state() else { return };
         self.boot.net_align();
         let start = crate::online::pack_start(&game, &fe, &self.net_settings());
-        println!("reforged: online: handing over the game ({} KB)", start.len() / 1024);
+        let phase = self.boot.machine().map_or(0, |m| sor_net::delta::find_phase(&start, &m.ram.main));
+        println!("reforged: online: handing over the game ({} KB whole)", start.len() / 1024);
         if let Some(o) = self.online.as_mut() {
-            o.send_game(start);
+            o.send_game(start, phase);
         }
     }
 
@@ -1466,11 +1526,8 @@ impl Game {
     /// is saved first (to go back to after); until that can be done it
     /// runs on.
     fn online_load(&mut self) {
-        if self.online_back.is_none() {
-            match self.snapshot_bytes() {
-                Ok(b) => self.online_back = Some((b, self.net_settings())),
-                Err(_) => return,
-            }
+        if self.online_keeping() {
+            return;
         }
         let Some(o) = self.online.as_mut() else { return };
         let crate::online::Phase::Arrived(x) = std::mem::replace(&mut o.phase, crate::online::Phase::Playing) else { return };
@@ -1526,6 +1583,12 @@ impl Game {
             self.use_net_settings(&own);
             self.hold_pad = true;
         }
+        let why = if std::mem::take(&mut self.online_own_lost) {
+            format!("{why}. Your own game could not be kept when you joined: you play on in this one, with saving off until you restart")
+        } else {
+            why
+        };
+        self.online_keep_since = None;
         self.online_screens(false);
         self.say(why);
     }
@@ -1828,6 +1891,7 @@ impl Game {
             } else if !self.controls.original_options && self.options_redirect == 0 && self.menus.options_list_up(tick) {
                 self.options_redirect = 1;
                 open_game_page = true;
+                println!("reforged: the game's Options list is up: PC settings open in its place ({})", self.menus.describe());
             }
             if self.menus.options_active(tick) || self.menus.pause_active(tick) {
                 let bits = pad.buttons & (btn::L1 | btn::R1);
@@ -2182,7 +2246,18 @@ impl Game {
                 }
                 net_input = Some(sor_net::NetInput::pad(&pad).with_host(m));
             } else {
+                // Online test, host starting a mode: confirm whatever
+                // the new game's start asks (difficulty) as a player would.
+                if let Some(t) = self.online_test.as_ref().filter(|t| t.host && t.phase == 1) {
+                    if (t.since.elapsed().as_millis() / 250) % 4 == 0 {
+                        pad.connected = true;
+                        pad.buttons |= btn::CROSS;
+                    }
+                }
                 m.plat.pads.set_input(0, pad);
+                if self.selfcheck.is_some() {
+                    net_input = Some(sor_net::NetInput::pad(&pad).with_host(m));
+                }
             }
             // Local co-op: player 2's controller on the multitap's slot B,
             // where the game reads player 2. Joins (drop-in) when it
@@ -2300,6 +2375,13 @@ impl Game {
                     return;
                 }
             }
+        } else if let (Some(sc), Some(input)) = (self.selfcheck.as_mut(), net_input) {
+            // Debug (SOR_SELFCHECK): rollbacks on one PC, checked.
+            let outs = sc.step(&mut self.boot, input);
+            for l in sc.log.drain(..) {
+                println!("reforged: {l}");
+            }
+            outs
         } else {
             let boot = &mut self.boot;
             vec![self.timing.time(Part::Sim, || boot.frame())]
@@ -4452,12 +4534,23 @@ impl Game {
                 self.online_host();
                 if let Some(o) = self.online.as_mut() {
                     // The snapshot is a game in progress: everyone joins it.
-                    o.set_mode(crate::online_lobby::MODE_HERE);
+                    // SOR_ONLINE_TEST_MODE: another lobby mode (0 Story,
+                    // 1 Survive, 2 Versus: the snapshot should be the title).
+                    let mode = std::env::var("SOR_ONLINE_TEST_MODE").ok().and_then(|v| v.parse().ok());
+                    o.set_mode(mode.unwrap_or(crate::online_lobby::MODE_HERE));
                 }
                 println!("online test: hosting: {}", self.online.as_ref().map_or("failed".into(), |o| o.status()));
                 let t = self.online_test.as_mut().expect("checked");
                 t.phase = 1;
                 t.since = std::time::Instant::now();
+            }
+            0 if !t.host && waited >= 10.0 && ready && t.own.is_some() => {
+                let path = std::path::PathBuf::from(t.own.clone().unwrap_or_default());
+                match self.load_snapshot(&path) {
+                    Ok(()) => println!("online test: loaded own game {}", path.display()),
+                    Err(e) => println!("online test: own game: {e}"),
+                }
+                self.online_test.as_mut().expect("checked").own = None;
             }
             0 if !t.host && waited >= 20.0 && ready => {
                 let target = t.target.clone();
@@ -4489,7 +4582,10 @@ impl Game {
             }
             2 => {
                 let print = t.last_print.elapsed().as_secs_f64() >= 5.0;
-                let done = waited >= t.seconds;
+                // SOR_ONLINE_TEST_LEAVE=S: this side leaves after S seconds
+                // (host migration check).
+                let leave = std::env::var("SOR_ONLINE_TEST_LEAVE").ok().and_then(|v| v.parse::<f64>().ok());
+                let done = waited >= t.seconds || leave.is_some_and(|l| waited >= l);
                 if print || done {
                     let line = match self.online.as_ref() {
                         Some(o) => {

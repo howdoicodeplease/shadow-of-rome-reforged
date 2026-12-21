@@ -15,10 +15,13 @@
 //! the game's random numbers, so later random rolls differ from an
 //! original run (the pools themselves are only pictures).
 //!
-//! The list is emptied when the game resets the queue (each area) and is
-//! not kept in snapshots: after loading one, pools that were waiting stay
-//! until the area changes. Before a waiting pool gets its flag it is
-//! checked to still be the same blood effect.
+//! The list is emptied when the game resets the queue (each area). It is
+//! not kept in save snapshots (after loading one, pools that were waiting
+//! stay until the area changes) but it is in online hand-overs and rewind
+//! points: which pool fades next decides the game's random rolls, so two
+//! PCs (or a frame played again after going back) must agree on it.
+//! Before a waiting pool gets its flag it is checked to still be the same
+//! blood effect.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -73,6 +76,7 @@ pub fn install(m: &mut crate::Machine, shared: Handle) {
 /// A pool waiting in the host list: its flag's address and the effect's
 /// type data (`classEFC_WORK` +0, set when a work is handed out), to check
 /// it is still the same effect.
+#[derive(Clone)]
 struct Waiting {
     flag: u32,
     id: u64,
@@ -102,6 +106,37 @@ impl CallHook for BloodLimit {
 
     fn addrs(&self) -> Vec<u32> {
         vec![QUEUE_SET, QUEUE_INIT]
+    }
+
+    fn net_save(&self, w: &mut sor_platform::Writer) -> bool {
+        w.len(self.waiting.len());
+        for x in &self.waiting {
+            w.u32(x.flag);
+            w.u64(x.id);
+        }
+        true
+    }
+
+    fn net_load(&mut self, r: &mut sor_platform::Reader<'_>) -> Result<(), sor_platform::SnapError> {
+        let n = r.len(MAX as usize + 1)?;
+        let mut waiting = VecDeque::with_capacity(n);
+        for _ in 0..n {
+            waiting.push_back(Waiting { flag: r.u32()?, id: r.u64()? });
+        }
+        self.waiting = waiting;
+        self.pushed = None;
+        Ok(())
+    }
+
+    fn rewind_save(&self) -> Option<Box<dyn std::any::Any + Send>> {
+        Some(Box::new(self.waiting.clone()))
+    }
+
+    fn rewind_load(&mut self, state: &(dyn std::any::Any + Send)) {
+        if let Some(w) = state.downcast_ref::<VecDeque<Waiting>>() {
+            self.waiting = w.clone();
+        }
+        self.pushed = None;
     }
 
     fn before(&mut self, cx: &mut HookCx<'_>, call: &mut Call) {

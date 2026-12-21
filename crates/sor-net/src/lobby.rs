@@ -17,10 +17,10 @@ use serde::{Deserialize, Serialize};
 
 /// Bumped whenever the messages or the game's state layout change: both
 /// sides must run the same build of the game anyway.
-pub const PROTOCOL: u32 = 5;
+pub const PROTOCOL: u32 = 7;
 
 /// Biggest message accepted (the start snapshot, compressed, fits easily).
-const MAX_MSG: usize = 256 << 20;
+pub const MAX_MSG: usize = 256 << 20;
 
 /// Settings both sides must play with (beyond what the snapshot holds).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -60,7 +60,7 @@ pub struct Seat {
     pub gear: [u8; 3],
     /// Where this player's game inputs come from, as the host saw them
     /// arrive (behind a router: the router's side).
-    pub udp: Option<SocketAddr>,
+    pub udp: Option<crate::relay::PeerAddr>,
     /// In a running game: this player has dropped out; the seat (and
     /// character) is kept for them, or for anyone who joins next.
     pub away: bool,
@@ -111,10 +111,20 @@ pub enum Msg {
     /// Host -> client: the game begins. The settings, where every other
     /// player's inputs come from (slot, address) and the game (deflated
     /// [`pack`]). Answer [`Msg::Ready`] once loaded.
-    Go { config: SessionConfig, peers: Vec<(u8, SocketAddr)>, snapshot: Vec<u8>, slot: u8 },
+    Go { config: SessionConfig, peers: Vec<(u8, crate::relay::PeerAddr)>, snapshot: Vec<u8>, slot: u8 },
     /// Host -> players in a running game: someone is joining (again); stop
     /// playing and wait for the game to come anew ([`Msg::Go`]).
     Regroup { why: String },
+    /// Host -> player, just before [`Msg::Go`]: say which memory pages
+    /// you hold ([`Msg::Have`]), so only the others are sent.
+    Prepare,
+    /// Player -> host: the hash of each 4 KB page of this PC's game memory
+    /// as it is now ([`crate::delta::page_hashes`]); kept unchanged until
+    /// the game arrives.
+    Have { hashes: Vec<u64> },
+    /// Player -> host: this PC's game and another's drifted apart at
+    /// `frame` (the session's checksums differ): hand the game over anew.
+    Desync { frame: i32 },
 }
 
 /// A reliable, ordered message channel to one peer.
@@ -123,7 +133,7 @@ pub trait Link: Send {
     /// The next whole message, if one has arrived (never blocks).
     fn poll(&mut self) -> Result<Option<Msg>, String>;
     /// The peer's address (to tell GGRS where its UDP inputs come from).
-    fn peer(&self) -> Option<SocketAddr>;
+    fn peer(&self) -> Option<crate::relay::PeerAddr>;
 }
 
 /// [`Link`] over TCP.
@@ -226,8 +236,8 @@ impl Link for TcpLink {
         Ok(Some(m))
     }
 
-    fn peer(&self) -> Option<SocketAddr> {
-        self.s.peer_addr().ok()
+    fn peer(&self) -> Option<crate::relay::PeerAddr> {
+        self.s.peer_addr().ok().map(crate::relay::PeerAddr::Ip)
     }
 }
 
@@ -313,6 +323,31 @@ pub fn join(addr: SocketAddr, name: &str, udp_port: u16) -> Result<(TcpLink, u8,
     Ok((l, slot, config, snap, SocketAddr::new(addr.ip(), host_udp)))
 }
 
+/// Waits on any link for its next message, up to `timeout`.
+pub fn wait(l: &mut dyn Link, timeout: Duration) -> Result<Msg, String> {
+    let end = Instant::now() + timeout;
+    loop {
+        if let Some(m) = l.poll()? {
+            return Ok(m);
+        }
+        if Instant::now() > end {
+            return Err("the other side stopped answering".into());
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// [`lobby_join`] through a relay: the host is relay id `host`.
+pub fn relay_join(hub: std::sync::Arc<crate::relay::Hub>, host: u64, name: &str, udp_port: u16) -> Result<(crate::relay::RelayLink, u8, u16), String> {
+    let mut l = crate::relay::RelayLink::new(hub, host);
+    l.send(&Msg::Hello { protocol: PROTOCOL, name: name.to_string(), udp_port })?;
+    match l.wait(Duration::from_secs(30))? {
+        Msg::Welcome { slot, udp_port, .. } => Ok((l, slot, udp_port)),
+        Msg::Refused { why } => Err(format!("the host said no: {why}")),
+        other => Err(format!("unexpected {other:?}")),
+    }
+}
+
 /// Client side of the lobby: connects to the host at `addr`, says hello.
 /// Returns the link, this player's seat and the host's UDP port.
 pub fn lobby_join(addr: SocketAddr, name: &str, udp_port: u16) -> Result<(TcpLink, u8, u16), String> {
@@ -329,11 +364,43 @@ pub fn lobby_join(addr: SocketAddr, name: &str, udp_port: u16) -> Result<(TcpLin
 /// has loaded the game. Each entry: (seat, link, the peers it plays with).
 /// Returns the links of the players who loaded it, and the seats that
 /// dropped out on the way (with why).
-pub fn host_go(links: Vec<(u8, TcpLink, Vec<(u8, SocketAddr)>)>, config: &SessionConfig, packed: &[u8]) -> (Vec<(u8, TcpLink)>, Vec<(u8, String)>) {
-    let mut out = Vec::new();
+pub fn host_go(links: Vec<(u8, Box<dyn Link>, Vec<(u8, crate::relay::PeerAddr)>)>, config: &SessionConfig, game: &[u8], phase: usize, level: i32) -> (Vec<(u8, Box<dyn Link>)>, Vec<(u8, String)>, Vec<String>) {
+    let mut asked = Vec::new();
     let mut lost = Vec::new();
+    let mut log = Vec::new();
     for (slot, mut l, peers) in links {
-        match l.send(&Msg::Go { config: config.clone(), peers, snapshot: packed.to_vec(), slot }) {
+        match l.send(&Msg::Prepare) {
+            Ok(()) => asked.push((slot, l, peers)),
+            Err(e) => lost.push((slot, e)),
+        }
+    }
+    let mut out = Vec::new();
+    for (slot, mut l, peers) in asked {
+        // What the player holds (an older build that never answers, or a
+        // slow one: everything is sent).
+        let end = Instant::now() + Duration::from_secs(15);
+        let have = loop {
+            match l.poll() {
+                Ok(Some(Msg::Have { hashes })) => break Ok(hashes),
+                Ok(Some(Msg::Bye)) => break Err(format!("player {} gave up loading", slot + 1)),
+                Ok(Some(_)) => {}
+                Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(2)),
+                Ok(None) => break Ok(Vec::new()),
+                Err(e) => break Err(e),
+            }
+        };
+        let have = match have {
+            Ok(h) => h,
+            Err(e) => {
+                lost.push((slot, e));
+                continue;
+            }
+        };
+        let t = Instant::now();
+        let enc = crate::delta::encode(game, phase, &have, level);
+        let (refs, pages) = crate::delta::stats(&enc).unwrap_or_default();
+        log.push(format!("player {}: {} KB of {} KB to send ({refs} of {pages} pages already there), packed in {:.2} s", slot + 1, enc.len() / 1024, game.len() / 1024, t.elapsed().as_secs_f64()));
+        match l.send(&Msg::Go { config: config.clone(), peers, snapshot: enc, slot }) {
             Ok(()) => out.push((slot, l)),
             Err(e) => lost.push((slot, e)),
         }
@@ -341,10 +408,9 @@ pub fn host_go(links: Vec<(u8, TcpLink, Vec<(u8, SocketAddr)>)>, config: &Sessio
     let mut ready = Vec::new();
     for (slot, mut l) in out {
         let r = loop {
-            match l.wait(Duration::from_secs(300)) {
+            match wait(&mut *l, Duration::from_secs(300)) {
                 Ok(Msg::Ready) => break Ok(()),
                 Ok(Msg::Bye) => break Err(format!("player {} gave up loading", slot + 1)),
-                // Lobby leftovers (a late name or colour change, chat).
                 Ok(_) => {}
                 Err(e) => break Err(e),
             }
@@ -354,5 +420,5 @@ pub fn host_go(links: Vec<(u8, TcpLink, Vec<(u8, SocketAddr)>)>, config: &Sessio
             Err(e) => lost.push((slot, e)),
         }
     }
-    (ready, lost)
+    (ready, lost, log)
 }

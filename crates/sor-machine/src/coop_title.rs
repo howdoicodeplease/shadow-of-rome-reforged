@@ -36,6 +36,11 @@ const ENTRY_ID: u8 = 0;
 const MENU_MAX: u8 = 8;
 /// Main menu: mRno2 2, waiting for a choice in mRno3 1.
 const MAIN: u8 = 2;
+/// `mRno2` while Press Start waits for a press (1 after the fade-in).
+const PRESS_START: u8 = 1;
+/// The pad word Press Start tests (any pad's new presses), and its Start.
+const PRESS_TRG: u32 = 0x004b_d2f4;
+const START: u32 = 8;
 
 /// The lines this can add, in their order on the menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,6 +102,8 @@ pub struct TitleState {
     pub pick_new_game: bool,
     /// The title's main menu ran this frame (a run is over: back home).
     pub at_main: bool,
+    /// The title task ran this frame (any of its screens).
+    pub in_title: bool,
     /// Probe log (SOR_COOP_TITLE_PROBE).
     pub log: Vec<String>,
 }
@@ -109,7 +116,7 @@ struct CoopTitle {
     /// Inside title_trans type 2: our lines' sprite y.
     drawing: Vec<i32>,
     /// The pad trigger word taken away for one move_main call.
-    trg_saved: Option<u32>,
+    trg_saved: Option<(u32, u32)>,
     /// Our lines seen in a frame's draw (in menu order).
     seen: Vec<Line>,
 }
@@ -190,6 +197,15 @@ impl CoopTitle {
         }
         let want = lock(&self.st).wanted();
         let rno2 = g.read_u8(this + T_RNO2);
+        // A mode picked while the title waits at Press Start (an online
+        // host's Begin there): press Start for the player, then New Game
+        // below once the menu is up.
+        if rno2 == PRESS_START && lock(&self.st).pick_new_game && self.trg_saved.is_none() {
+            let trg = g.read_u32(PRESS_TRG);
+            g.write_u32(PRESS_TRG, trg | START);
+            self.trg_saved = Some((PRESS_TRG, trg));
+            return;
+        }
         let n = g.read_u8(this + T_MENU_NUM);
         let idx = our_index(g, this);
         let base = idx.unwrap_or(n);
@@ -234,7 +250,7 @@ impl CoopTitle {
                 g.write_u8(this + T_CURSOR, k);
                 let trg = g.read_u32(PAD_TRG);
                 g.write_u32(PAD_TRG, trg | 0x40);
-                self.trg_saved = Some(trg);
+                self.trg_saved = Some((PAD_TRG, trg));
                 return;
             }
         }
@@ -245,7 +261,7 @@ impl CoopTitle {
             let trg = g.read_u32(PAD_TRG);
             if trg & DECIDE != 0 {
                 g.write_u32(PAD_TRG, trg & !DECIDE);
-                self.trg_saved = Some(trg);
+                self.trg_saved = Some((PAD_TRG, trg));
                 let mut s = lock(&self.st);
                 match which {
                     Extra::Coop => s.chosen = true,
@@ -279,6 +295,7 @@ impl CallHook for CoopTitle {
                     s.line = at(Extra::Coop);
                     s.cheats_line = at(Extra::Cheats);
                     s.at_main = cx.guest().read_u8(this + T_RNO2) == MAIN;
+                    s.in_title = true;
                 }
                 let g = cx.guest();
                 self.main_before(g, this);
@@ -307,8 +324,8 @@ impl CallHook for CoopTitle {
     fn after(&mut self, cx: &mut HookCx<'_>, call: &mut Call) {
         match call.addr {
             TITLE_MAIN => {
-                if let Some(t) = self.trg_saved.take() {
-                    cx.guest().write_u32(PAD_TRG, t);
+                if let Some((a, t)) = self.trg_saved.take() {
+                    cx.guest().write_u32(a, t);
                 }
             }
             TITLE_TRANS => self.drawing.clear(),
