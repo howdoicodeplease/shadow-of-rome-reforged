@@ -1945,17 +1945,19 @@ impl Renderer {
                         false => debug_draws::Plan::default(),
                     };
                     self.art_now = art.get(&i).cloned();
-                    if self.pc.active && self.pc.layout.is_some() && pc_copy.is_none() && !dbg.skip && self.replay.alpha.is_none() {
-                        self.pc.gs_draws += 1;
-                        if std::env::var_os("SOR_PC_DEBUG").is_some() {
-                            eprintln!(
-                                "pc: gs-path draw {i} in a pc tick: fbp {:#x} fbw {} psm {:#x} fbmsk {:#x} tme {} tex {:#x} kind {:?} n {} hud {} path {}",
-                                d.state.frame.fbp(), d.state.frame.fbw(), d.state.frame.psm(), d.state.frame.fbmsk(), d.state.tme, d.state.tex0.tbp0(), d.kind, d.vertices.len(), self.ui.route, d.path
-                            );
-                        }
-                    }
                     let reads = self.pc_reads_swap(&mut enc, &mut b, i);
                     if !dbg.skip && !self.efx_draw(&mut enc, &mut b, i, d, self.ui.route, mem) {
+                        // Audit item 2: a GS-path draw inside a PC tick (the
+                        // effects the fx pipeline took are not counted).
+                        if self.pc.active && self.pc.layout.is_some() && pc_copy.is_none() && !dbg.skip && self.replay.alpha.is_none() {
+                            self.pc.gs_draws += 1;
+                            if std::env::var_os("SOR_PC_DEBUG").is_some() {
+                                eprintln!(
+                                    "pc: gs-path draw {i} in a pc tick: fbp {:#x} fbw {} psm {:#x} fbmsk {:#x} tme {} tex {:#x} kind {:?} n {} hud {} path {} effect list {}",
+                                    d.state.frame.fbp(), d.state.frame.fbw(), d.state.frame.psm(), d.state.frame.fbmsk(), d.state.tme, d.state.tex0.tbp0(), d.kind, d.vertices.len(), self.ui.route, d.path, self.efx.idx.contains(&i)
+                                );
+                            }
+                        }
                         self.draw(&mut enc, &mut b, dbg.replace.as_ref().unwrap_or(d), mem);
                     }
                     if let Some(slot) = reads {
