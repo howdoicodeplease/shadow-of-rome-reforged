@@ -503,6 +503,10 @@ struct TexInfo {
     min_alpha: u8,
     /// `full` holds the PS2's alpha doubled (every texel was <= 0x80).
     ps2_alpha: bool,
+    /// Share of texels the game's specular light-map pass shows at full
+    /// strength: character textures keep a mask in alpha (white on gear,
+    /// a grey copy on skin and cloth).
+    gear: f32,
 }
 
 enum Collected {
@@ -1036,6 +1040,13 @@ pub fn eye_of(ws: &Mat4) -> Option<[f32; 3]> {
     Some(out)
 }
 
+/// `SOR_RT_SHINY=old`: every part with the game's specular pass traced as
+/// 85% metal (before Dec 21).
+fn shiny_old() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("SOR_RT_SHINY").is_ok_and(|v| v == "old"))
+}
+
 /// What a texture says about its material, from its colours: low
 /// saturation, bright and even surfaces (polished stone, metal plates)
 /// read smoother than busy, saturated ones (cloth, sand, foliage).
@@ -1493,6 +1504,9 @@ impl GameRt {
         let n = (small.len() / 4).max(1) as f32;
         let mean = std::array::from_fn(|c| (small.chunks_exact(4).map(|p| p[c] as f32 / 255.0).sum::<f32>() / n).powf(2.2));
         let min_alpha = rgba[..(w * h * 4) as usize].chunks_exact(4).map(|c| c[3]).min().unwrap_or(0);
+        let ps2_alpha = rgba[..(w * h * 4) as usize].chunks_exact(4).all(|c| c[3] <= 0x80);
+        let full_a = if ps2_alpha { 0x78 } else { 0xf0 };
+        let gear = rgba[..(w * h * 4) as usize].chunks_exact(4).filter(|c| c[3] >= full_a).count() as f32 / (w * h).max(1) as f32;
         self.textures.insert(
             id,
             TexInfo {
@@ -1505,7 +1519,8 @@ impl GameRt {
                 mean,
                 roughness,
                 min_alpha,
-                ps2_alpha: rgba[..(w * h * 4) as usize].chunks_exact(4).all(|c| c[3] <= 0x80),
+                ps2_alpha,
+                gear,
             },
         );
     }
@@ -1630,8 +1645,22 @@ impl GameRt {
             }
         }
         if shiny {
-            m.roughness = m.roughness.min(0.3);
-            m.metallic = 0.85;
+            // Parts the game draws again with its specular light map. The
+            // pass is masked by the texture's alpha, so the whole part is
+            // no mirror: a pack's metal map says where the metal is; with
+            // none, the masked share of the texture. (Every shiny part
+            // was 85% metal, roughness 0.3: cloth and skin were tinted
+            // mirrors in traced reflections. SOR_RT_SHINY=old brings that
+            // back.)
+            let has_metal_map = matches!(self.maps.by_id.get(&id), Some(Some(mi)) if mi.bits & 4 != 0);
+            if shiny_old() {
+                m.roughness = m.roughness.min(0.3);
+                m.metallic = 0.85;
+            } else if !has_metal_map {
+                let gear = info.map_or(1.0, |t| t.gear);
+                m.roughness = m.roughness.min(0.3 + 0.4 * (1.0 - gear));
+                m.metallic = 0.85 * gear;
+            }
         }
         if level {
             m.flags |= flags::PRELIT;
