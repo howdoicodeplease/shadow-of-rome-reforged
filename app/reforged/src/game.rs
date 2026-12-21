@@ -3570,6 +3570,7 @@ impl Game {
         }
         self.debug.prepare(&gpu.rt.device, &gpu.rt.queue, gpu.config.format, (gpu.config.width, gpu.config.height), self.frames);
         self.rprof.mark(RP_PREPARE);
+        let tail0 = Instant::now();
         let acquired = {
             let _busy = crate::bootlog::open().then(|| crate::bootlog::Busy::new("waiting for a swap chain image"));
             self.timing.time(Part::Acquire, || gpu.surface.get_current_texture())
@@ -3587,6 +3588,7 @@ impl Game {
             format: Some(gpu.config.format),
             ..Default::default()
         });
+        let tail_acq = Instant::now();
         // The lock-on marker: where the game's 4:3 3D lands on the picture
         // (the widescreen and field-of-view options widen it about the
         // centre), redrawn only when it moves.
@@ -3683,6 +3685,7 @@ impl Game {
                 gpu.minimap_key = Some(key);
             }
         });
+        let tail_ovl = Instant::now();
         let picture = &self.picture;
         // Not before the game has loaded: over the black boot screen the
         // overlay and its graph of boot-length frames look broken.
@@ -3758,6 +3761,9 @@ impl Game {
         let lobby_shown = self.lobby_shown;
         let dbg = &self.debug;
         let _busy = crate::bootlog::open().then(|| crate::bootlog::Busy::new("drawing and showing the picture"));
+        let tail_prep = Instant::now();
+        let tail_sub = std::cell::Cell::new(tail_prep);
+        let tail_pres = std::cell::Cell::new(tail_prep);
         self.timing.time(Part::Show, || {
             let mut enc = gpu.rt.device
                 .create_command_encoder(&Default::default());
@@ -3896,12 +3902,22 @@ impl Game {
             };
             use crate::framegen::Mark;
             mark(Mark::SubmitStart);
+            tail_sub.set(Instant::now());
             gpu.rt.queue.submit([enc.finish()]);
             mark(Mark::SubmitEnd);
             mark(Mark::PresentStart);
+            tail_pres.set(Instant::now());
             frame.present();
             mark(Mark::PresentEnd);
         });
+        let tail_end = Instant::now();
+        let t = &mut self.rprof.tail;
+        let mut prev = tail0;
+        for (i, at) in [tail_acq, tail_ovl, tail_prep, tail_sub.get(), tail_pres.get(), tail_end].into_iter().enumerate() {
+            t[i] += at.saturating_duration_since(prev);
+            prev = at;
+        }
+        self.rprof.tail_n += 1;
         self.frames += 1;
     }
 }
@@ -4939,6 +4955,8 @@ const RP_TAIL: usize = 5;
 const RP_OUTSIDE: usize = 6;
 /// `about_to_wait`'s own work (part of outside).
 const RP_WAITHOOK: usize = 7;
+/// The parts of a redraw's tail (`RedrawProf::tail`).
+const TAIL_NAMES: [&str; 6] = ["acquire", "overlays", "text/fg", "encode", "submit", "present"];
 const RP_NAMES: [&str; 8] = ["ticks", "pictures", "in-betweens", "ui", "prepare", "tail", "outside", "(of which about_to_wait)"];
 
 /// Main-loop wall time per window redraw, by phase: what keeps the loop
@@ -4954,6 +4972,10 @@ struct RedrawProf {
     sums: [Duration; 8],
     /// End of the latest redraw (`end`).
     ended: Option<Instant>,
+    /// The tail of redraws that reached the show step, by part
+    /// (`TAIL_NAMES`), and how many did.
+    tail: [Duration; 6],
+    tail_n: u32,
     period: Duration,
     worst: Duration,
     n: u32,
@@ -4988,6 +5010,13 @@ impl RedrawProf {
             }
             line += &format!(" rest {:.2}; frame-cap sleeps {} asking {:.1} ms in all", ms(self.period.saturating_sub(sum)), self.waits, self.wait_asked.as_secs_f64() * 1000.0);
             println!("{line}");
+            if self.tail_n > 0 {
+                let mut l = format!("reforged: redraw tail ms over {} shown:", self.tail_n);
+                for (i, name) in TAIL_NAMES.iter().enumerate() {
+                    l += &format!(" {name} {:.2}", self.tail[i].as_secs_f64() * 1000.0 / f64::from(self.tail_n));
+                }
+                println!("{l}");
+            }
             if let Some(l) = job_lat_take() {
                 println!("{l}");
             }
