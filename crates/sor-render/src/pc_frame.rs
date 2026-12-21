@@ -54,6 +54,16 @@ fn pc_reads_old() -> bool {
     !*ON.get_or_init(|| std::env::var("SOR_PC_READS").is_ok_and(|v| v == "1"))
 }
 
+/// A draw that reads a buffer as plain colour: 32/24-bit texels, no
+/// palette, and its alpha either not taken from the texture or not
+/// written. Reading the PC picture in its place gives the same picture
+/// (only sharper); palette tricks (channel shuffles through 8-bit reads,
+/// see `pc_reads_old`) do not.
+fn plain_read(d: &sor_gs::draw::Draw) -> bool {
+    use sor_gs::regs::psm;
+    matches!(d.state.tex0.psm(), psm::CT32 | psm::CT24) && (!d.state.tex0.tcc() || d.state.frame.fbmsk() & 0xff00_0000 == 0xff00_0000 || d.state.tex0.psm() == psm::CT24)
+}
+
 /// Target keys of the PC picture's slots (`tkey` keys have FBW <= 63 in
 /// bits 16-21, so these never collide; the low 16 bits are no GS page, so
 /// lookups by page never find them): 0 and 1 for ticks, 2 for frames
@@ -151,6 +161,9 @@ pub(crate) struct PcFrame {
     /// buffer (the game copying the frame aside, e.g. for a later effect):
     /// in a PC tick they read the picture (`pc_reads_swap`).
     pub reads_at: std::collections::HashSet<usize>,
+    /// Those of `reads_at` that come before the tick's clear: they read
+    /// the last tick's picture (on the PS2 the back buffer still held it).
+    pub reads_prev: std::collections::HashSet<usize>,
     /// Stats: ticks drawn the PC way, ticks drawn the original way (by
     /// reason), frames between ticks.
     pub ticks: u64,
@@ -228,6 +241,10 @@ impl Renderer {
     pub(crate) fn pc_check(&mut self, cmds: &[Command], hud: &[bool], rt_points: &[usize], plan: Option<&crate::wide::Plan>) -> Result<(Clear, Vec<(Command, bool)>), &'static str> {
         self.pc.art_items.clear();
         self.pc.reads_at.clear();
+        self.pc.reads_prev.clear();
+        // Buffers this tick filled with a plain copy of the picture
+        // (`plain_read`): reading them back is reading the picture.
+        let mut plain_copies: Vec<u32> = Vec::new();
         if !self.pc_frame() {
             return Err("off");
         }
@@ -356,7 +373,8 @@ impl Renderer {
                     // the same way; one reading the back or shown buffer
                     // is not (only with `SOR_PC_READS=1`).
                     let reads_own = |p: u32| d.state.tex0.tbp0() / 32 == p & 0xffff;
-                    let other_target = !pc_reads_old() && !reads_own(l.scene) && !reads_own(l.shown);
+                    let other_target = !reads_own(l.scene) && !reads_own(l.shown)
+                        && (!pc_reads_old() || (plain_read(d) && plain_copies.iter().any(|&p| d.state.tex0.tbp0() / 32 == p & 0xffff && d.state.tex0.tbw() == (p >> 16) & 0x3f)));
                     if k == l.scene && !route && l.shift == [0.0, 0.0] && (!self.samples_target(d) || other_target) {
                         if clear.is_none() {
                             if std::env::var_os("SOR_PC_DEBUG").is_some() {
@@ -385,8 +403,19 @@ impl Renderer {
                         // Into another buffer (the frame copied aside): it
                         // reads the picture instead (only with
                         // `SOR_PC_READS=1`, see `pc_reads_old`).
-                        if k != l.scene && k != l.shown && !route && l.shift == [0.0, 0.0] && !pc_reads_old() {
+                        // A plain copy (`plain_read`) is always taken that way:
+                        // the arena copies the frame aside like this in the
+                        // real game (Dec 21, 171 ticks of 2274 dropped back).
+                        if k != l.scene && k != l.shown && !route && l.shift == [0.0, 0.0] && (!pc_reads_old() || plain_read(d)) {
                             self.pc.reads_at.insert(i);
+                            if clear.is_none() {
+                                self.pc.reads_prev.insert(i);
+                            }
+                            if plain_read(d) {
+                                plain_copies.push(k);
+                            } else {
+                                plain_copies.retain(|&p| p != k);
+                            }
                             continue;
                         }
                         if std::env::var_os("SOR_PC_DEBUG").is_some() {
@@ -783,7 +812,9 @@ impl Renderer {
         if !self.pc.active || self.replay.alpha.is_some() || !self.pc.reads_at.contains(&i) {
             return None;
         }
-        let slot = self.pc_draw_slot();
+        // Before the clear the back buffer still held the last tick's
+        // picture: that slot until this tick's display copy.
+        let slot = if self.pc.reads_prev.contains(&i) && !self.pc.tick_copied { self.pc.slot } else { self.pc_draw_slot() };
         self.flush(enc, b);
         let ok = self.pc_copy_swap(slot);
         if std::env::var_os("SOR_PC_DEBUG").is_some() {
