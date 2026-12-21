@@ -68,7 +68,7 @@ fn wrong_store_points_at_both_stores() {
         r.text
     );
     // The port's store, with this file's line.
-    assert!(r.port_place.contains("tests/triage.rs"), "{}", r.port_place);
+    assert!(r.port_place.replace('\\', "/").contains("tests/triage.rs"), "{}", r.port_place);
     assert!(r.headline.contains("offset off by +0x4"), "{}", r.headline);
     // Case 0 (all zeros) already fails, so nothing is left to shrink.
     assert!(r.text.contains("-> 0/16"), "{}", r.text);
