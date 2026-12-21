@@ -1,8 +1,8 @@
 # Shadow of Rome: Reforged
 
-A PC version of *Shadow of Rome* (PS2, 2005), written in Rust. The game's
-own logic is ported function by function from the decompiled PAL release
-(`SLES_529.50`) and checked against the original code. Around it sits a new
+A native PC port of *Shadow of Rome* (PS2, 2005), rebuilt in Rust from a
+decompilation: the game's own logic is ported function by function from the
+decompiled PAL release (`SLES_529.50`) and checked against the original code. Around it sits a new
 PC engine: renderer (Vulkan and DirectX 12), input, audio, saves and
 settings.
 
