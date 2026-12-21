@@ -254,6 +254,14 @@ impl Pipeline {
     }
 
     /// Frames submitted and not yet returned.
+    /// Where a frame's memory copy goes back for reuse when the frame is
+    /// consumed on another thread (the render thread): a recycled copy only
+    /// takes the pages that changed, a new one costs a zeroed 4 MB
+    /// allocation and a full copy every frame.
+    pub fn spare_sender(&self) -> SyncSender<Box<LocalMemory>> {
+        self.spare_tx.clone()
+    }
+
     pub fn in_flight(&self) -> usize {
         self.in_flight
     }

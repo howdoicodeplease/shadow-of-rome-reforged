@@ -782,6 +782,9 @@ pub struct Renderer {
     /// Seamless area travel: while set, frames are still drawn (the GPU
     /// state carries over) but no picture is handed out, so the last one
     /// shown stays on screen.
+    /// Where a consumed frame's GS memory copy goes back to the front end
+    /// for reuse (`set_mem_return`).
+    mem_back: Option<std::sync::mpsc::SyncSender<Box<LocalMemory>>>,
     pub hold_picture: bool,
     /// Game frames dropped by `execute_light`.
     light_frames: u64,
@@ -1290,6 +1293,7 @@ impl Renderer {
             fb_copy: None,
             out: Vec::new(),
             out_full_logged: false,
+            mem_back: None,
             hold_picture: false,
             light_frames: 0,
             wide: wide::WideState::default(),
@@ -2047,6 +2051,20 @@ impl Renderer {
     /// slots, which this leaves alone. Any other frame (menus, loading,
     /// movies: cheap, and they may build pictures once that later frames
     /// read) does nothing and returns false: the caller draws it as usual.
+    /// The front end's spare-memory channel: frames' memory copies the
+    /// renderer is done with go back there (see `give_back_mem`).
+    pub fn set_mem_return(&mut self, tx: std::sync::mpsc::SyncSender<Box<LocalMemory>>) {
+        self.mem_back = Some(tx);
+    }
+
+    /// Hands a frame's memory copy back for reuse (dropped when there is no
+    /// channel or it is full).
+    pub fn give_back_mem(&mut self, mem: Box<LocalMemory>) {
+        if let Some(tx) = &self.mem_back {
+            let _ = tx.try_send(mem);
+        }
+    }
+
     pub fn execute_light(&mut self, cmds: &[Command], _mem: &LocalMemory) -> bool {
         if !self.pc_frame() || !self.pc.active || self.pc.layout.is_none() || !self.held.is_empty() || self.replay.alpha.is_some() {
             return false;

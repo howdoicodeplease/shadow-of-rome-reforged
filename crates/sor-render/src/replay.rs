@@ -279,7 +279,9 @@ impl Renderer {
             let old = std::mem::take(&mut self.replay.after);
             self.replay.after = self.save_state(&keys, old);
         }
-        self.replay.kept = Some(Kept { cmds, mem, regs, expanded, copy });
+        if let Some(old) = self.replay.kept.replace(Kept { cmds, mem, regs, expanded, copy }) {
+            self.give_back_mem(Box::new(old.mem));
+        }
         self.pc_slot_report("keep");
     }
 

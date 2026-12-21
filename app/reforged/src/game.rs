@@ -2620,6 +2620,9 @@ impl Game {
                 // kept frame).
                 let light = self.display.keep_speed && self.vr.is_none() && gpu.frame_gate.count() >= keep_speed_depth();
                 let gate = gpu.frame_gate.clone();
+                // Memory copies the render thread is done with go back to
+                // the front end (a new one is a zeroed 4 MB and a full copy).
+                let mem_back = self.fe.spare_sender();
                 if light {
                     static SAID: std::sync::Once = std::sync::Once::new();
                     SAID.call_once(|| println!("keep game speed: the render thread is behind, frames it can't keep up with are not drawn"));
@@ -2630,8 +2633,10 @@ impl Game {
                 }
                 self.timing.time(Part::Present, || {
                     gpu.rt.run(move |r| {
+                        r.set_mem_return(mem_back);
                         if light {
                             if r.execute_light(&fr.commands, &fr.mem) {
+                                r.give_back_mem(fr.mem);
                                 return;
                             }
                             // Not a frame that may be dropped: drawn as usual
@@ -2668,6 +2673,7 @@ impl Game {
                         } else {
                             let kept = Instant::now();
                             let pic = r.present(&fr.priv_regs, &fr.mem);
+                            r.give_back_mem(fr.mem);
                             job_lat(submitted, job_start, executed, kept);
                             let _ = tx.send((pic, false, submitted));
                         }
