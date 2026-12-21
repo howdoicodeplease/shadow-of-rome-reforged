@@ -55,13 +55,13 @@ fn pc_reads_old() -> bool {
 }
 
 /// A draw that reads a buffer as plain colour: 32/24-bit texels, no
-/// palette, and its alpha either not taken from the texture or not
-/// written. Reading the PC picture in its place gives the same picture
-/// (only sharper); palette tricks (channel shuffles through 8-bit reads,
-/// see `pc_reads_old`) do not.
+/// palette. Reading the PC picture in its place gives the same picture
+/// (only sharper), alpha included (the arena's copy aside takes it,
+/// TCC 1); palette tricks (channel shuffles through 8-bit reads, see
+/// `pc_reads_old`) do not.
 fn plain_read(d: &sor_gs::draw::Draw) -> bool {
     use sor_gs::regs::psm;
-    matches!(d.state.tex0.psm(), psm::CT32 | psm::CT24) && (!d.state.tex0.tcc() || d.state.frame.fbmsk() & 0xff00_0000 == 0xff00_0000 || d.state.tex0.psm() == psm::CT24)
+    matches!(d.state.tex0.psm(), psm::CT32 | psm::CT24)
 }
 
 /// Target keys of the PC picture's slots (`tkey` keys have FBW <= 63 in
@@ -419,7 +419,7 @@ impl Renderer {
                             continue;
                         }
                         if std::env::var_os("SOR_PC_DEBUG").is_some() {
-                            eprintln!("pc: draw {i} into {k:#x} reads the picture: tex0 {:#x} psm {} abe {} alpha {:#x} n {} kind {:?} fst {} fx {:?} hud {} v {:?}", d.state.tex0.0, d.state.frame.psm(), d.state.abe, d.state.alpha.0, d.vertices.len(), d.kind, d.state.fst, crate::effects::classify(d), route, d.vertices.iter().take(4).map(|v| (v.x, v.y, v.s, v.t, v.rgba)).collect::<Vec<_>>());
+                            eprintln!("pc: draw {i} into {k:#x} reads the picture: fbmsk {:#x} plain {} tex0 {:#x} psm {} abe {} alpha {:#x} n {} kind {:?} fst {} fx {:?} hud {} v {:?}", d.state.frame.fbmsk(), plain_read(d), d.state.tex0.0, d.state.frame.psm(), d.state.abe, d.state.alpha.0, d.vertices.len(), d.kind, d.state.fst, crate::effects::classify(d), route, d.vertices.iter().take(4).map(|v| (v.x, v.y, v.s, v.t, v.rgba)).collect::<Vec<_>>());
                         }
                         return Err("ps2-path draw reads the picture");
                     }
