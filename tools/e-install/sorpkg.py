@@ -253,7 +253,7 @@ def git_commit(root, name, rels, note=""):
         return r
     ident = []
     if git("config", "user.email", check=False).returncode != 0:
-        ident = ["-c", "user.name=sorpkg", "-c", "user.email=sorpkg@shadow-of-rome.local"]
+        ident = ["-c", "user.name=howdoicodeplease", "-c", "user.email=105949717+howdoicodeplease@users.noreply.github.com"]
     keep = [r for r in rels if git("check-ignore", "-q", "--", r, check=False).returncode != 0]
     if not keep:
         print("commit: every file is git-ignored, nothing to commit")
