@@ -1225,6 +1225,11 @@ vsyncs_seen: 0,
         });
         self.tex_cache_bytes -= freed.min(self.tex_cache_bytes);
         let mem = &self.mem;
+        // A render target is sampled from the renderer's own picture of
+        // it: with uploads kept off memory (native items), its texels are
+        // not read out of GS memory before the write (`SOR_TARGET_SETTLE=1`:
+        // they are, as before).
+        let skip_targets = self.lazy_mem && !target_settle();
         self.lazy.retain(|w| {
             let Some(t) = w.upgrade() else { return false };
             if t.is_decoded() {
@@ -1232,6 +1237,9 @@ vsyncs_seen: 0,
             }
             if !touches(&t) {
                 return true;
+            }
+            if skip_targets && t.target {
+                return false;
             }
             // Held elsewhere than here: by a draw a backend has yet to see,
             // or by the cache (memory it reads is unchanged).
@@ -1888,4 +1896,11 @@ pub static REGCOUNT: [[std::sync::atomic::AtomicU64; 256]; 2] = [const { [const 
 fn lazy_why() -> bool {
     static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *E.get_or_init(|| std::env::var_os("SOR_LAZY_WHY").is_some())
+}
+
+/// `SOR_TARGET_SETTLE=1`: render-target textures are still decoded from GS
+/// memory before an upload writes over them.
+fn target_settle() -> bool {
+    static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *E.get_or_init(|| std::env::var("SOR_TARGET_SETTLE").is_ok_and(|v| v.trim() == "1"))
 }
