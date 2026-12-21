@@ -218,11 +218,21 @@ fn vertices(d: &Draw, size: [f32; 2]) -> Vec<FxVertex> {
 }
 
 impl Renderer {
+    /// A 2D effect-list draw (screen-space overlay, not placed in the
+    /// world) taken by the fx pipeline too when the PC frame is on: it is
+    /// a screen draw like the rest, drawn at the picture's resolution
+    /// instead of by the GS emulation shader (audit item 2).
+    /// `SOR_EFX_2D_GS=1`: the old way.
+    fn efx_2d_ok(&self) -> bool {
+        static OLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        self.pc_frame() && !*OLD.get_or_init(|| std::env::var_os("SOR_EFX_2D_GS").is_some())
+    }
+
     /// Whether `efx_draw` takes this effect-list draw natively (the PC
     /// frame then draws it into its picture, `pc_frame`).
     pub(crate) fn efx_native(&self, d: &Draw, route_ui: bool) -> bool {
         let w = self.display.0 as f32;
-        let world = crate::wide::is_world(d) || (crate::wide::scene_layer(d) && !crate::wide::is_haze(d, w));
+        let world = crate::wide::is_world(d) || (crate::wide::scene_layer(d) && !crate::wide::is_haze(d, w)) || self.efx_2d_ok();
         world && !route_ui && self.draw_debug.is_none() && !self.samples_target(d) && material(d).is_ok()
     }
 
@@ -236,7 +246,7 @@ impl Renderer {
             return false;
         }
         let w = self.display.0 as f32;
-        let world = crate::wide::is_world(d) || (crate::wide::scene_layer(d) && !crate::wide::is_haze(d, w));
+        let world = crate::wide::is_world(d) || (crate::wide::scene_layer(d) && !crate::wide::is_haze(d, w)) || self.efx_2d_ok();
         let why = if !world {
             Err("not 3D")
         } else if route_ui || self.draw_debug.is_some() {
