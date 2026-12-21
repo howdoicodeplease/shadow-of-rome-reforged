@@ -12,6 +12,10 @@
 //! through it (see `viewer`).
 
 #![forbid(unsafe_code)]
+// The game exe opens no console window; the debug exe (debug assertions on)
+// keeps its console for the log. Started from a terminal, the game exe
+// prints there anyway (`win_sched::attach_console`).
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -245,6 +249,7 @@ fn parse_args() -> Args {
 }
 
 fn main() {
+    win_sched::attach_console();
     // `--settings-test SNAPSHOT ...`: the automatic settings test (it runs
     // this exe again as the game, see `settings_test`).
     {
