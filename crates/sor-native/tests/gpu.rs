@@ -428,8 +428,9 @@ fn stage_part_matches_reference_with_fog() {
     assert_eq!(tris.len(), 2);
     let r = tris[0].1[2];
     assert_eq!(r.fog, 100);
-    // (F * C + (255 - F) * 0x40) >> 8.
-    let fog = |c: u8| ((100 * c as u32 + 155 * 0x40) >> 8) as f32;
+    // PC precision (pc-precision-v1): (F * C + (255 - F) * 0x40) / 255,
+    // not the GS's 8-bit `>> 8` steps.
+    let fog = |c: u8| (100.0 * c as f32 + 155.0 * 64.0) / 255.0;
     let want = [fog(r.rgba[0]), fog(r.rgba[1]), fog(r.rgba[2]), 0x81 as f32];
     assert!(near(px[32 * 64 + 32], want, 0.6), "{:?} vs {want:?}", px[32 * 64 + 32]);
     assert_eq!(px[10 * 64 + 10], [0.0; 4]);
