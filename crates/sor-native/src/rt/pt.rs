@@ -315,6 +315,8 @@ const FLAG_BLUE: u32 = 16;
 const FLAG_SPEC_REUSE: u32 = 32;
 const FLAG_GI_VIS_EACH: u32 = 64;
 const FLAG_GI_HALF: u32 = 128;
+/// The radiance cache also keeps characters and props (`SOR_PT_SHARC_ALL=1`, before Dec 21).
+const FLAG_SHARC_ALL: u32 = 256;
 
 /// F1 > Display > "Bounce light rays" (path tracing): Half per frame (on)
 /// traces new bounce rays for alternate pixels each frame, the rest keep
@@ -409,6 +411,13 @@ const SHARC_MAX_AGE: u32 = 120;
 /// bounce, and trained cells stand in for most bounce paths (cheaper).
 /// Off: the original one/two bounces. `SOR_PT_SHARC` = 0/1 overrides.
 static SHARC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// `SOR_PT_SHARC_ALL=1`: hits on characters and props train and read the
+/// radiance cache too (before Dec 21: a moving character's colour stayed
+/// in the world cells it passed and smeared onto walls and pillars).
+fn sharc_all() -> bool {
+    std::env::var("SOR_PT_SHARC_ALL").is_ok_and(|v| v == "1")
+}
 
 pub fn set_sharc(on: bool) {
     SHARC.store(on, std::sync::atomic::Ordering::Relaxed);
@@ -790,7 +799,7 @@ impl PtView {
         gpu.write_buffer(self.frame_buf, 0, bytemuck::bytes_of(&frame));
         let mut flags = 0;
         let sharc = s.sharc && sharc_on();
-        for (on, bit) in [(s.restir, FLAG_RESTIR), (s.multi_bounce, FLAG_FEEDBACK), (s.denoise, FLAG_DENOISE), (sharc, FLAG_SHARC), (s.blue_noise && blue_noise_on(), FLAG_BLUE), (s.restir && s.spec_reuse && spec_reuse_on(), FLAG_SPEC_REUSE), (gi_vis_each(), FLAG_GI_VIS_EACH), (s.restir && gi_half_on(), FLAG_GI_HALF)] {
+        for (on, bit) in [(s.restir, FLAG_RESTIR), (s.multi_bounce, FLAG_FEEDBACK), (s.denoise, FLAG_DENOISE), (sharc, FLAG_SHARC), (s.blue_noise && blue_noise_on(), FLAG_BLUE), (s.restir && s.spec_reuse && spec_reuse_on(), FLAG_SPEC_REUSE), (gi_vis_each(), FLAG_GI_VIS_EACH), (s.restir && gi_half_on(), FLAG_GI_HALF), (sharc_all(), FLAG_SHARC_ALL)] {
             if on {
                 flags |= bit;
             }

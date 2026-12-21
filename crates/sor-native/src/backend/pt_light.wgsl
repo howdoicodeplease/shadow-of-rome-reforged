@@ -20,6 +20,16 @@
 @group(0) @binding(29) var<storage, read> sharc_rad: array<vec4<f32>>;
 
 const PT_SHARC: u32 = 8u;
+const PT_SHARC_ALL: u32 = 256u;
+
+// Whether a hit may train or read the radiance cache: the level only. The
+// cache's cells are fixed in the world and live for seconds, so a moving
+// character's colour (a purple skirt, striped arm wraps) stayed in the
+// cells it passed and lit the wall or pillar beside them as a coloured
+// smear. Characters and props are shaded at the hit instead.
+fn pt_cacheable(h: Surface) -> bool {
+    return (h.flags & PBR_PRELIT) != 0u || pt_flag(PT_SHARC_ALL);
+}
 const SHARC_PROBE: u32 = 8u;
 const SHARC_FIXED: f32 = 1024.0;
 // Samples a slot must have before it stands in for a path.
@@ -286,7 +296,7 @@ fn pt_shade_hit(h: Surface, dist: f32) -> vec3<f32> {
     if pt_prev_lookup(h.position, h.normal, &prev) {
         return h.emissive + pt_clamp_luma(prev, pt.misc.x);
     }
-    let sharc = pt_flag(PT_SHARC);
+    let sharc = pt_flag(PT_SHARC) && pt_cacheable(h);
     // Radiance cache: a trained cell stands in for the whole path (no
     // light sample, no further bounce), except a share kept for training.
     if sharc && pt_rand() >= SHARC_TRAIN {
@@ -304,18 +314,23 @@ fn pt_shade_hit(h: Surface, dist: f32) -> vec3<f32> {
         let o = h.position + h.normal * bias;
         let dir = rt_cosine_dir(h.normal, pt_rand2());
         let hit = trace(o, dir, pt.misc.w, MASK_ALL, false);
+        var train = true;
         if hit.kind != RAY_QUERY_INTERSECTION_NONE {
             let h2 = surface_at(hit, o, dir);
             var c = vec3<f32>(0.0);
-            if sharc_query(h2.position, h2.normal, length(h2.position - o), &c) {
+            if pt_cacheable(h2) && sharc_query(h2.position, h2.normal, length(h2.position - o), &c) {
                 lo += albedo * c;
             } else {
                 lo += albedo * pt_shade_hit_local(h2);
+                // Light off a character would outlive it in the cell.
+                train = pt_cacheable(h2);
             }
         } else {
             lo += albedo * pt.sky.rgb;
         }
-        sharc_update(h.position, h.normal, pt_clamp_luma(lo, pt.misc.x));
+        if train {
+            sharc_update(h.position, h.normal, pt_clamp_luma(lo, pt.misc.x));
+        }
         return lo;
     }
     if pt.counts2.y >= 2u {
