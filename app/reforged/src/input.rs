@@ -219,6 +219,11 @@ pub struct Controls {
     pub invert_y: bool,
     /// Held inputs.
     held: HashMap<Input, ()>,
+    /// Inputs pressed since the last tick ended: a key tapped and let go
+    /// between two ticks still counts as held for one tick (a quick Enter
+    /// or Space in a menu was lost when the press and release came in the
+    /// same frame).
+    taps: Vec<Input>,
     /// Wheel notches: ticks left to hold the bound action.
     wheel: [u8; 2],
     /// Mouse motion since the last tick.
@@ -330,6 +335,7 @@ impl Controls {
             path: path.clone(),
             pad_map: Default::default(),
             mouse_full: 40.0,
+            taps: Vec::new(),
             pad_settings: Default::default(),
             circle_back: true,
             pad_lock_toggle: None,
@@ -535,6 +541,7 @@ impl Controls {
         LIVE_CHARACTER.store(ch, std::sync::atomic::Ordering::Relaxed);
         self.rebuild();
         self.held.clear();
+        self.taps.clear();
         let _ = before;
         true
     }
@@ -558,6 +565,7 @@ impl Controls {
             self.pad_map = p;
             self.rebuild();
             self.held.clear();
+            self.taps.clear();
         }
     }
 
@@ -640,6 +648,7 @@ impl Controls {
         }
         self.rebuild();
         self.held.clear();
+        self.taps.clear();
         Ok(note)
     }
 
@@ -772,8 +781,8 @@ impl Controls {
     /// in a menu (Esc means Back in menus, Pause / Resume in play).
     pub fn esc_only_start(&self) -> bool {
         let esc = Input::Key(KeyCode::Escape);
-        self.held.contains_key(&esc)
-            && !self.held.keys().any(|i| {
+        self.down(esc)
+            && !self.held.keys().chain(self.taps.iter()).any(|i| {
                 *i != esc && self.binds.get(i).is_some_and(|a| a.contains(&Action::Button(btn::START)))
             })
     }
@@ -784,7 +793,19 @@ impl Controls {
 
     pub fn press(&mut self, i: Input) {
         self.used = true;
-        self.held.insert(i, ());
+        if self.held.insert(i, ()).is_none() && !self.taps.contains(&i) {
+            self.taps.push(i);
+        }
+    }
+
+    /// Held now, or pressed since the last tick ended.
+    fn down(&self, i: Input) -> bool {
+        self.held.contains_key(&i) || self.taps.contains(&i)
+    }
+
+    /// The tick is over: taps seen by it no longer count.
+    pub fn end_tick(&mut self) {
+        self.taps.clear();
     }
 
     pub fn release(&mut self, i: Input) {
@@ -812,6 +833,7 @@ impl Controls {
     /// Lets go of everything (focus lost, mouse released).
     pub fn clear(&mut self) {
         self.held.clear();
+        self.taps.clear();
         self.wheel = [0; 2];
         self.mouse_delta = (0.0, 0.0);
         self.mouse_stick = (0.0, 0.0);
@@ -862,7 +884,7 @@ impl Controls {
     /// Enter = Cross, Enter also = Start, Escape or Backspace = Circle,
     /// arrows / A D W S = the d-pad, C = Square. Fixed keys (not the bindings).
     pub fn keyboard_menu_bits(&self) -> u16 {
-        let k = |c: KeyCode| self.held.contains_key(&Input::Key(c));
+        let k = |c: KeyCode| self.down(Input::Key(c));
         let mut b = 0;
         if k(KeyCode::Space) || k(KeyCode::Enter) || k(KeyCode::NumpadEnter) {
             b |= btn::CROSS;
@@ -915,6 +937,7 @@ impl Controls {
             Action::TravelMap => tm = true,
         };
         let mut active: Vec<Input> = self.held.keys().copied().collect();
+        active.extend(self.taps.iter().copied().filter(|i| !self.held.contains_key(i)));
         if self.wheel[0] > 0 {
             active.push(Input::WheelUp);
             self.wheel[0] -= 1;
@@ -1337,7 +1360,25 @@ mod tests {
             c.release(o);
         }
         c.release(Input::Key(KeyCode::Escape));
+        c.end_tick();
         assert!(!c.esc_only_start());
+    }
+
+    #[test]
+    fn quick_tap_lasts_one_tick() {
+        let mut c = Controls::parse(&default_file(), &PathBuf::from("x"));
+        // Enter pressed and let go between two ticks: the next tick sees it.
+        c.press(Input::Key(KeyCode::Enter));
+        c.release(Input::Key(KeyCode::Enter));
+        assert!(c.keyboard_menu_bits() & btn::CROSS != 0);
+        c.end_tick();
+        assert_eq!(c.keyboard_menu_bits() & btn::CROSS, 0);
+        // Space too, and a held key stays held after the tick.
+        c.press(Input::Key(KeyCode::Space));
+        c.end_tick();
+        assert!(c.keyboard_menu_bits() & btn::CROSS != 0);
+        c.release(Input::Key(KeyCode::Space));
+        assert_eq!(c.keyboard_menu_bits() & btn::CROSS, 0);
     }
 
     #[test]

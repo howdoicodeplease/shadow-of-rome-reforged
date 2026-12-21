@@ -112,11 +112,29 @@ pub struct LobbyUi {
     pub editing: Option<(Row, String)>,
     fonts: Fonts,
     painted: Option<u64>,
+    /// The pointer in window pixels, and the window size last painted.
+    pointer: Option<(f32, f32)>,
+    size: (u32, u32),
+    /// A left click waiting for the next step.
+    clicked: bool,
+    /// The pointer moved since the last step (it picks the row under it).
+    moved: bool,
 }
 
 impl Default for LobbyUi {
     fn default() -> Self {
-        LobbyUi { form: None, cursor: Row::Name, prev: 0, editing: None, fonts: Fonts::new(), painted: None }
+        LobbyUi {
+            form: None,
+            cursor: Row::Name,
+            prev: 0,
+            editing: None,
+            fonts: Fonts::new(),
+            painted: None,
+            pointer: None,
+            size: (0, 0),
+            clicked: false,
+            moved: false,
+        }
     }
 }
 
@@ -159,17 +177,59 @@ impl LobbyUi {
         self.painted = None;
     }
 
+    /// The pointer moved (window pixels; None: it left the window).
+    pub fn pointer(&mut self, p: Option<(f32, f32)>) {
+        if p != self.pointer {
+            self.moved = true;
+        }
+        self.pointer = p;
+    }
+
+    /// A left click (taken by the next step).
+    pub fn click(&mut self) {
+        self.clicked = true;
+    }
+
+    /// The row under the pointer, if any.
+    fn row_at(&self, v: &View) -> Option<Row> {
+        let p = self.pointer?;
+        let (w, h) = self.size;
+        if w == 0 || h == 0 {
+            return None;
+        }
+        hit(w as f32, h as f32, v, self.form.is_some(), p)
+    }
+
     /// One frame of menu buttons (every device, PS2 layout by position).
     pub fn step(&mut self, buttons: u16, v: &View) -> Act {
-        let new = buttons & !self.prev;
+        let mut new = buttons & !self.prev;
         self.prev = buttons;
-        if self.editing.is_some() {
+        let clicked = std::mem::take(&mut self.clicked);
+        let moved = std::mem::take(&mut self.moved);
+        let under = if clicked || moved { self.row_at(v) } else { None };
+        if let Some((row, _)) = &self.editing {
+            // Typing (on the keyboard): the controller's Cross / Start, or
+            // a click away from the row, keeps the text; Circle drops it.
+            let row = *row;
+            if new & (btn::CROSS | btn::START) != 0 || (clicked && under != Some(row)) {
+                return self.finish(true).unwrap_or(Act::None);
+            }
+            if new & (btn::CIRCLE | btn::TRIANGLE) != 0 {
+                return self.finish(false).unwrap_or(Act::None);
+            }
             return Act::None;
         }
         let form = self.form.is_some();
         let rows = rows(v, form);
         if !rows.contains(&self.cursor) {
             self.cursor = rows[0];
+        }
+        // The pointer picks the row under it; a click on it is Cross.
+        if let Some(r) = under.filter(|r| rows.contains(r)) {
+            self.cursor = r;
+            if clicked {
+                new |= btn::CROSS;
+            }
         }
         let at = rows.iter().position(|r| *r == self.cursor).unwrap_or(0);
         if new & btn::UP != 0 {
@@ -232,34 +292,25 @@ impl LobbyUi {
         }
     }
 
-    /// A key while a text row is being typed: true if taken. Enter keeps
-    /// the text, Esc drops it.
-    pub fn key(&mut self, code: KeyCode, shift: bool) -> Option<Act> {
+    /// A key while a text row is being typed: Some if taken. `typed` is
+    /// what the press typed (keyboard layout and Shift applied); without
+    /// it the key's own letter is used. Enter keeps the text, Esc drops it.
+    pub fn key(&mut self, code: KeyCode, typed: Option<&str>, shift: bool, repeat: bool) -> Option<Act> {
         let (row, text) = self.editing.as_mut()?;
         let row = *row;
         match code {
             KeyCode::Enter | KeyCode::NumpadEnter => {
-                let t = text.trim().to_string();
-                self.editing = None;
-                self.prev = btn::CROSS | btn::START;
-                match (&mut self.form, row) {
-                    (Some(f), Row::Address) => {
-                        f.address = t;
-                        self.cursor = Row::Join;
-                        Some(Act::None)
-                    }
-                    (Some(f), Row::Name) => {
-                        f.name = crate::online::clean_name(&t);
-                        Some(Act::Name(f.name.clone()))
-                    }
-                    (None, Row::Name) => Some(Act::Name(crate::online::clean_name(&t))),
-                    _ => Some(Act::None),
+                // A held Enter (the one that started typing) never ends it.
+                if repeat {
+                    return Some(Act::None);
                 }
+                self.finish(true)
             }
             KeyCode::Escape => {
-                self.editing = None;
-                self.prev = btn::CIRCLE;
-                Some(Act::None)
+                if repeat {
+                    return Some(Act::None);
+                }
+                self.finish(false)
             }
             KeyCode::Backspace => {
                 text.pop();
@@ -267,9 +318,14 @@ impl LobbyUi {
             }
             _ => {
                 let max = if row == Row::Address { 60 } else { crate::online::NAME_MAX };
-                if let Some(mut ch) = crate::settings_menu::key_char(code) {
-                    if shift {
-                        ch = ch.to_ascii_uppercase();
+                let s: String = match typed {
+                    Some(t) => t.to_string(),
+                    None => crate::settings_menu::key_char(code).map(|c| if shift { c.to_ascii_uppercase() } else { c }).into_iter().collect(),
+                };
+                for ch in s.chars() {
+                    // An address has no spaces.
+                    if row == Row::Address && ch.is_whitespace() {
+                        continue;
                     }
                     if text.chars().count() < max {
                         text.push(ch);
@@ -277,6 +333,30 @@ impl LobbyUi {
                 }
                 Some(Act::None)
             }
+        }
+    }
+
+    /// Ends typing: `keep` keeps the text.
+    fn finish(&mut self, keep: bool) -> Option<Act> {
+        let (row, text) = self.editing.take()?;
+        // The press that ended it is not seen again as a new one.
+        self.prev |= btn::CROSS | btn::START | btn::CIRCLE | btn::TRIANGLE;
+        if !keep {
+            return Some(Act::None);
+        }
+        let t = text.trim().to_string();
+        match (&mut self.form, row) {
+            (Some(f), Row::Address) => {
+                f.address = t;
+                self.cursor = Row::Join;
+                Some(Act::None)
+            }
+            (Some(f), Row::Name) => {
+                f.name = crate::online::clean_name(&t);
+                Some(Act::Name(f.name.clone()))
+            }
+            (None, Row::Name) => Some(Act::Name(crate::online::clean_name(&t))),
+            _ => Some(Act::None),
         }
     }
 
@@ -290,6 +370,7 @@ impl LobbyUi {
             return None;
         }
         self.painted = Some(key);
+        self.size = (w, h);
         Some(paint(&self.fonts, w, h, v, self.form.as_ref(), self.cursor, self.editing.as_ref()))
     }
 
@@ -617,6 +698,38 @@ fn fit(f: &Fonts, face: Face, mut size: f32, text: &str, width: f32) -> f32 {
     size
 }
 
+/// The row drawn at window pixel `p` (the same places `paint` and
+/// `paint_form` put them), if any.
+fn hit(wf: f32, hf: f32, v: &View, form: bool, p: (f32, f32)) -> Option<Row> {
+    let cx = wf / 2.0;
+    if form {
+        if (p.0 - cx).abs() > hf * 0.46 {
+            return None;
+        }
+        let rows = [Row::Address, Row::Name, Row::Join, Row::Leave];
+        return rows.iter().enumerate().find(|(i, _)| (p.1 - (hf * (0.36 + 0.08 * *i as f32) - hf * 0.013)).abs() < hf * 0.04).map(|(_, r)| *r);
+    }
+    let rows = if v.starting { vec![Row::Mode, Row::Leave] } else { rows(v, false) };
+    // Starting gear, bottom right.
+    let gx = wf - wf * 0.025;
+    let mut gy = hf * 0.62 + hf * 0.065;
+    for r in rows.iter().filter(|r| matches!(r, Row::Gear(_))) {
+        if p.0 <= gx && p.0 >= gx - hf * 0.35 && p.1 >= gy - hf * 0.055 && p.1 <= gy + hf * 0.013 {
+            return Some(*r);
+        }
+        gy += hf * 0.068;
+    }
+    if (p.0 - cx).abs() > hf * 0.42 {
+        return None;
+    }
+    let (row_top, step) = (hf * 0.65, hf * 0.05);
+    rows.iter()
+        .filter(|r| !matches!(r, Row::Gear(_)))
+        .enumerate()
+        .find(|(i, _)| (p.1 - (row_top + step * *i as f32 - hf * 0.011)).abs() < step * 0.5)
+        .map(|(_, r)| *r)
+}
+
 fn paint(f: &Fonts, w: u32, h: u32, v: &View, form: Option<&Form>, cursor: Row, editing: Option<&(Row, String)>) -> Canvas {
     let mut c = Canvas::new(w, h);
     let (wf, hf) = (w as f32, h as f32);
@@ -899,17 +1012,107 @@ mod tests {
         ui.step(btn::CROSS, &v);
         assert!(ui.editing.is_some());
         for _ in 0..5 {
-            ui.key(KeyCode::Backspace, false);
+            ui.key(KeyCode::Backspace, None, false, false);
         }
-        ui.key(KeyCode::KeyG, true);
-        ui.key(KeyCode::KeyA, false);
-        ui.key(KeyCode::KeyI, false);
-        ui.key(KeyCode::KeyU, false);
-        ui.key(KeyCode::KeyS, false);
-        assert_eq!(ui.key(KeyCode::Enter, false), Some(Act::Name("Gaius".into())));
+        ui.key(KeyCode::KeyG, None, true, false);
+        ui.key(KeyCode::KeyA, None, false, false);
+        ui.key(KeyCode::KeyI, None, false, false);
+        ui.key(KeyCode::KeyU, None, false, false);
+        ui.key(KeyCode::KeyS, None, false, false);
+        assert_eq!(ui.key(KeyCode::Enter, None, false, false), Some(Act::Name("Gaius".into())));
         assert!(ui.editing.is_none());
         // The Enter still held is not a new press.
         assert_eq!(ui.step(btn::CROSS | btn::START, &v), Act::None);
+    }
+
+    #[test]
+    fn typed_text_and_held_enter() {
+        let mut ui = LobbyUi::default();
+        ui.open_form("", "Titus", 7777);
+        let v = View::default();
+        // Enter opens the address row; the same Enter held (repeats) does
+        // not end it.
+        ui.step(btn::CROSS | btn::START, &v);
+        assert!(matches!(ui.editing, Some((Row::Address, _))));
+        assert_eq!(ui.key(KeyCode::Enter, None, false, true), Some(Act::None));
+        assert!(ui.editing.is_some());
+        // Typed text as the keyboard gave it (Shift, symbols, IPv6).
+        for t in ["[", "2001:db8::1", "]", ":", "7", "7", " ", "7", "7"] {
+            ui.key(KeyCode::KeyA, Some(t), false, false);
+        }
+        ui.key(KeyCode::Enter, None, false, false);
+        assert_eq!(ui.form.as_ref().unwrap().address, "[2001:db8::1]:7777");
+        assert_eq!(ui.cursor, Row::Join);
+        // Name: capitals and symbols, Space types a space.
+        ui.step(0, &v);
+        ui.step(btn::UP, &v);
+        ui.step(0, &v);
+        ui.step(btn::CROSS, &v);
+        assert!(matches!(ui.editing, Some((Row::Name, _))));
+        for _ in 0..10 {
+            ui.key(KeyCode::Backspace, None, false, false);
+        }
+        for t in ["M", "r", ".", " ", "X", "_", "9"] {
+            ui.key(KeyCode::KeyA, Some(t), false, false);
+        }
+        assert_eq!(ui.key(KeyCode::Enter, None, false, false), Some(Act::Name("Mr. X_9".into())));
+    }
+
+    #[test]
+    fn controller_ends_typing() {
+        let mut ui = LobbyUi::default();
+        let v = host_view();
+        ui.step(btn::CROSS, &v);
+        assert!(ui.editing.is_some());
+        ui.key(KeyCode::KeyA, Some("z"), false, false);
+        // Cross still held: nothing.
+        assert_eq!(ui.step(btn::CROSS, &v), Act::None);
+        assert!(ui.editing.is_some());
+        ui.step(0, &v);
+        // Circle drops the text, nothing else happens (not Leave).
+        assert_eq!(ui.step(btn::CIRCLE, &v), Act::None);
+        assert!(ui.editing.is_none());
+        assert_eq!(ui.step(btn::CIRCLE, &v), Act::None, "held Circle is not a new Leave");
+        ui.step(0, &v);
+        ui.step(btn::CROSS, &v);
+        ui.key(KeyCode::KeyA, Some("!"), false, false);
+        ui.step(0, &v);
+        assert_eq!(ui.step(btn::CROSS, &v), Act::Name("Titus!".into()));
+    }
+
+    #[test]
+    fn mouse_picks_and_clicks_rows() {
+        let (w, h) = (1920.0, 1080.0);
+        let mut ui = LobbyUi::default();
+        ui.open_form("1.2.3.4", "Titus", 7777);
+        ui.size = (1920, 1080);
+        let v = View::default();
+        // Every form row is found at the middle of where it is drawn.
+        for (i, r) in [Row::Address, Row::Name, Row::Join, Row::Leave].iter().enumerate() {
+            let y = h * (0.36 + 0.08 * i as f32) - h * 0.013;
+            assert_eq!(hit(w, h, &v, true, (w / 2.0 + 30.0, y)), Some(*r));
+        }
+        assert_eq!(hit(w, h, &v, true, (10.0, 10.0)), None);
+        // Click the name row: typing starts; a click on Join keeps the text.
+        ui.pointer(Some((w / 2.0, h * 0.44 - h * 0.013)));
+        ui.click();
+        ui.step(0, &v);
+        assert!(matches!(ui.editing, Some((Row::Name, _))));
+        ui.key(KeyCode::KeyA, Some("2"), false, false);
+        ui.pointer(Some((w / 2.0, h * 0.52 - h * 0.013)));
+        ui.click();
+        assert_eq!(ui.step(0, &v), Act::Name("Titus2".into()));
+        // Next click on Join joins.
+        ui.click();
+        assert!(matches!(ui.step(0, &v), Act::Join(_)));
+        // The lobby's rows too.
+        let hv = host_view();
+        let centre: Vec<Row> = rows(&hv, false).into_iter().filter(|r| !matches!(r, Row::Gear(_))).collect();
+        for (i, r) in centre.iter().enumerate() {
+            let y = h * 0.65 + h * 0.05 * i as f32 - h * 0.011;
+            assert_eq!(hit(w, h, &hv, false, (w / 2.0, y)), Some(*r));
+        }
+        assert_eq!(hit(w, h, &hv, false, (w - w * 0.025 - 50.0, h * 0.685 - h * 0.01)), Some(Row::Gear(0)));
     }
 
     /// `SOR_MENU_SHOTS=dir cargo test -p reforged lobby_shots -- --ignored`

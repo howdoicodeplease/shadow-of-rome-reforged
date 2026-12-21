@@ -1316,7 +1316,26 @@ fn editing() -> u8 {
     EDITING.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// A typed character for the text rows (no shift: lower case).
+/// The `EDITING` number of a text row (0: not a text row).
+fn edit_row(i: Item) -> u8 {
+    match i {
+        Item::OnlineAddress => 1,
+        Item::OnlineName => 2,
+        Item::OnlinePort => 3,
+        _ => 0,
+    }
+}
+
+/// The printable characters a key press typed, with the keyboard's own
+/// layout and Shift applied by the system (winit's `KeyEvent::text`);
+/// None when it typed nothing printable (Enter, arrows, Ctrl+key).
+pub(crate) fn typed(text: Option<&str>) -> Option<String> {
+    let t: String = text?.chars().filter(|c| (' '..='~').contains(c)).collect();
+    (!t.is_empty()).then_some(t)
+}
+
+/// A typed character for the text rows (no shift: lower case). Only used
+/// when a key press carried no text (tests, synthetic presses).
 pub(crate) fn key_char(code: KeyCode) -> Option<char> {
     use KeyCode::*;
     Some(match code {
@@ -1444,6 +1463,8 @@ pub struct SettingsMenu {
     listen: Option<Listen>,
     /// The Online co-op text row's text before typing (Escape puts it back).
     edit_old: Option<String>,
+    /// A text row was left by closing the menu: tidy it on the next input.
+    edit_fix: bool,
     /// The search box's text, whether it has the keyboard, and the tab
     /// to go back to when the search is cleared.
     search: String,
@@ -1502,6 +1523,7 @@ impl SettingsMenu {
             scroll: 0,
             listen: None,
             edit_old: None,
+            edit_fix: false,
             search: String::new(),
             searching: false,
             search_from: 0,
@@ -1562,6 +1584,14 @@ impl SettingsMenu {
 
     fn close(&mut self) -> Effects {
         self.open = false;
+        // A row being typed keeps what was typed (as Enter would); the
+        // fix-ups (empty name, low port) run on the next input.
+        if editing() != 0 {
+            EDITING.store(0, std::sync::atomic::Ordering::Relaxed);
+            self.edit_old = None;
+            self.edit_fix = true;
+        }
+        self.searching = false;
         self.listen = None;
         self.drag = None;
         self.dirty = true;
@@ -2862,48 +2892,22 @@ impl SettingsMenu {
         if !pressed {
             return Effects::default();
         }
+        self.settle(ctx);
         if editing() != 0 {
-            let c = &mut *ctx.controls;
-            let row = editing();
             match code {
-                KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Escape | KeyCode::F1 if !repeat => {
-                    EDITING.store(0, std::sync::atomic::Ordering::Relaxed);
-                    if code == KeyCode::Escape || code == KeyCode::F1 {
-                        if let Some(old) = self.edit_old.take() {
-                            match row {
-                                1 => c.online_address = old,
-                                2 => c.online_name = old,
-                                _ => c.online_port = old.parse().unwrap_or(crate::online::DEFAULT_PORT),
-                            }
-                        }
-                    } else {
-                        if c.online_name.trim().is_empty() {
-                            c.online_name = "Player".into();
-                        }
-                        c.online_port = c.online_port.max(1024);
+                KeyCode::Enter | KeyCode::NumpadEnter if !repeat => self.end_edit(true, ctx),
+                KeyCode::Escape | KeyCode::F1 if !repeat => self.end_edit(false, ctx),
+                KeyCode::Backspace => {
+                    let c = &mut *ctx.controls;
+                    match editing() {
+                        1 => drop(c.online_address.pop()),
+                        2 => drop(c.online_name.pop()),
+                        _ => c.online_port /= 10,
                     }
                 }
-                KeyCode::Backspace => match row {
-                    1 => drop(c.online_address.pop()),
-                    2 => drop(c.online_name.pop()),
-                    _ => c.online_port /= 10,
-                },
                 _ => {
                     if let Some(ch) = key_char(code) {
-                        match row {
-                            1 if ch != ' ' && c.online_address.len() < 64 => c.online_address.push(ch),
-                            2 if c.online_name.chars().count() < 16 => {
-                                let ch = if c.online_name.is_empty() { ch.to_ascii_uppercase() } else { ch };
-                                c.online_name.push(ch);
-                            }
-                            3 => {
-                                if let Some(d) = ch.to_digit(10) {
-                                    let p = c.online_port as u32 * 10 + d;
-                                    c.online_port = if p > 65535 { d as u16 } else { p as u16 };
-                                }
-                            }
-                            _ => {}
-                        }
+                        self.edit_char(ch, ctx);
                     }
                 }
             }
@@ -2946,10 +2950,7 @@ impl SettingsMenu {
                 KeyCode::ArrowUp | KeyCode::ArrowDown | KeyCode::ArrowLeft | KeyCode::ArrowRight | KeyCode::F1 | KeyCode::Tab | KeyCode::PageUp | KeyCode::PageDown => {}
                 _ => {
                     if let Some(ch) = key_char(code) {
-                        if self.search.chars().count() < 40 {
-                            self.search.push(ch);
-                            self.run_search(ctx);
-                        }
+                        self.search_char(ch, ctx);
                     }
                     return Effects::default();
                 }
@@ -3000,6 +3001,82 @@ impl SettingsMenu {
             _ => {}
         }
         Effects::default()
+    }
+
+    /// A text row or the search box is taking typed text.
+    pub fn wants_text(&self) -> bool {
+        self.open && (editing() != 0 || self.searching)
+    }
+
+    /// Text typed with the keyboard (layout and Shift applied): goes into
+    /// the row being typed, or the search box.
+    pub fn type_text(&mut self, text: &str, ctx: &mut Ctx) {
+        self.settle(ctx);
+        for ch in text.chars() {
+            if editing() != 0 {
+                self.edit_char(ch, ctx);
+            } else if self.searching {
+                self.search_char(ch, ctx);
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn search_char(&mut self, ch: char, ctx: &mut Ctx) {
+        if self.search.chars().count() < 40 {
+            self.search.push(ch);
+            self.run_search(ctx);
+        }
+    }
+
+    /// One typed character into the Online text row being typed.
+    fn edit_char(&mut self, ch: char, ctx: &mut Ctx) {
+        let c = &mut *ctx.controls;
+        match editing() {
+            1 if !ch.is_whitespace() && c.online_address.len() < 64 => c.online_address.push(ch),
+            2 if c.online_name.chars().count() < crate::online::NAME_MAX => c.online_name.push(ch),
+            3 => {
+                if let Some(d) = ch.to_digit(10) {
+                    let p = c.online_port as u32 * 10 + d;
+                    c.online_port = if p > 65535 { d as u16 } else { p as u16 };
+                }
+            }
+            _ => {}
+        }
+        self.dirty = true;
+    }
+
+    /// Stops typing in the Online text row: `keep` keeps the text (Enter,
+    /// a click elsewhere, the controller's confirm), else the old text
+    /// comes back (Esc, the controller's back).
+    fn end_edit(&mut self, keep: bool, ctx: &mut Ctx) {
+        let row = editing();
+        if row == 0 {
+            return;
+        }
+        EDITING.store(0, std::sync::atomic::Ordering::Relaxed);
+        let c = &mut *ctx.controls;
+        match (keep, self.edit_old.take()) {
+            (false, Some(old)) => match row {
+                1 => c.online_address = old,
+                2 => c.online_name = old,
+                _ => c.online_port = old.parse().unwrap_or(crate::online::DEFAULT_PORT),
+            },
+            _ => self.edit_fix = true,
+        }
+        self.settle(ctx);
+        self.dirty = true;
+    }
+
+    /// Tidies the Online text rows after typing ended.
+    fn settle(&mut self, ctx: &mut Ctx) {
+        if std::mem::take(&mut self.edit_fix) {
+            let c = &mut *ctx.controls;
+            c.online_address = c.online_address.trim().to_string();
+            c.online_name = crate::online::clean_name(&c.online_name);
+            c.online_port = c.online_port.max(1024);
+            c.save();
+        }
     }
 
     /// Pointer moved, in window pixels.
@@ -3098,6 +3175,7 @@ impl SettingsMenu {
 
     /// A mouse button. While open, the menu takes every click.
     pub fn mouse_button(&mut self, b: MouseButton, pressed: bool, ctx: &mut Ctx) -> Effects {
+        self.settle(ctx);
         if !pressed {
             if b == MouseButton::Left {
                 if self.bar_drag.take().is_some() {
@@ -3127,6 +3205,15 @@ impl SettingsMenu {
             return Effects::default();
         }
         let hit = self.hit();
+        // A click anywhere but the row being typed keeps the text, like
+        // Enter; a click on that row leaves the caret there.
+        if editing() != 0 {
+            let typed_row = items(self.tab).iter().position(|&i| edit_row(i) == editing());
+            if matches!(hit, Some(Hit::Row(r, _)) if Some(r) == typed_row) {
+                return Effects::default();
+            }
+            self.end_edit(true, ctx);
+        }
         if hit != Some(Hit::Search) && self.searching {
             self.searching = false;
             self.dirty = true;
@@ -3220,6 +3307,17 @@ impl SettingsMenu {
             return Effects::default();
         }
         if self.listen.is_some() {
+            return Effects::default();
+        }
+        self.settle(ctx);
+        // A row being typed (on the keyboard): the controller's confirm
+        // keeps the text, back puts the old text back; nothing else.
+        if editing() != 0 {
+            if edge(mp.confirm, prev.confirm) {
+                self.end_edit(true, ctx);
+            } else if edge(mp.back, prev.back) || edge(mp.close, prev.close) || edge(mp.open, prev.open) {
+                self.end_edit(false, ctx);
+            }
             return Effects::default();
         }
         let item = items(self.tab).get(self.sel).copied();
@@ -5509,6 +5607,67 @@ mod tests {
         assert_eq!(value(Item::SetupPreset, &ctx, &[], (1920, 1080)), "Custom");
         let dir = std::env::temp_dir().join(format!("sor-settings-setups-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn online_text_rows_keyboard_pad_and_close() {
+        let (mut d, mut c) = fixture("online-text");
+        let mut po = PadOptions::default();
+        let mut m = SettingsMenu::new();
+        m.show(vec![(1920, 1080)], (1920, 1080), false, 0);
+        let tab = (0..TABS.len()).find(|&t| items(t).contains(&Item::OnlineName)).expect("online tab");
+        m.tab = tab;
+        m.sel = items(tab).iter().position(|&i| i == Item::OnlineName).unwrap();
+        let mut ctx = Ctx { display: &mut d, controls: &mut c, pad: &mut po, device: None };
+        ctx.controls.online_name = "Titus".into();
+        // Space starts typing too (like Enter); held repeats change nothing.
+        m.key(KeyCode::Space, true, false, &mut ctx);
+        assert_eq!(editing(), 2);
+        assert!(m.wants_text());
+        m.key(KeyCode::Enter, true, true, &mut ctx);
+        assert_eq!(editing(), 2, "a held Enter does not end typing");
+        for _ in 0..5 {
+            m.key(KeyCode::Backspace, true, false, &mut ctx);
+        }
+        // Typed text as the keyboard gave it: capitals, symbols, a space.
+        m.type_text("Mr. X_9", &mut ctx);
+        assert_eq!(ctx.controls.online_name, "Mr. X_9");
+        m.key(KeyCode::Enter, true, false, &mut ctx);
+        assert_eq!(editing(), 0);
+        assert_eq!(ctx.controls.online_name, "Mr. X_9");
+        // Controller: confirm starts nothing new while typing; back puts
+        // the old text back.
+        m.key(KeyCode::Enter, true, false, &mut ctx);
+        m.type_text("!!", &mut ctx);
+        let back = MenuPad { back: true, ..Default::default() };
+        m.pad(Some(back), vec![], &mut ctx);
+        assert_eq!(editing(), 0);
+        assert!(m.open, "back while typing does not close the menu");
+        assert_eq!(ctx.controls.online_name, "Mr. X_9");
+        m.pad(None, vec![], &mut ctx);
+        // Address: no spaces; closing the menu mid-typing keeps the text
+        // and leaves no typing behind for next time.
+        m.sel = items(tab).iter().position(|&i| i == Item::OnlineAddress).unwrap();
+        let ok = MenuPad { confirm: true, ..Default::default() };
+        m.pad(Some(ok), vec![], &mut ctx);
+        assert_eq!(editing(), 1);
+        m.type_text("1.2.3.4 :7777", &mut ctx);
+        assert_eq!(ctx.controls.online_address, "1.2.3.4:7777");
+        m.close_now();
+        assert_eq!(editing(), 0);
+        assert!(!m.wants_text());
+        // Port emptied then closed: tidied to a usable port on next input.
+        m.show(vec![(1920, 1080)], (1920, 1080), false, tab);
+        m.tab = tab;
+        m.sel = items(tab).iter().position(|&i| i == Item::OnlinePort).unwrap();
+        m.key(KeyCode::Enter, true, false, &mut ctx);
+        for _ in 0..6 {
+            m.key(KeyCode::Backspace, true, false, &mut ctx);
+        }
+        m.close_now();
+        m.key(KeyCode::ArrowDown, true, false, &mut ctx);
+        assert!(ctx.controls.online_port >= 1024);
+        let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!("sor-settings-online-text-{}", std::process::id())));
     }
 
     #[test]

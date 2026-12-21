@@ -1764,6 +1764,12 @@ impl Game {
 
     /// One original frame: input, guest run to the next VBlank, graphics.
     fn tick(&mut self) {
+        self.tick_body();
+        // Keys tapped since the last tick were seen by this one.
+        self.controls.end_tick();
+    }
+
+    fn tick_body(&mut self) {
         if self.boot.state != RunState::Running {
             return;
         }
@@ -2022,8 +2028,9 @@ impl Game {
             // The title's More Modes screens too: the pointer is theirs,
             // never the title list's underneath.
             let more_open = self.coop_menu.as_ref().is_some_and(|c| c.open);
-            self.menus.browser_overlay = self.browser.active || self.start_card.active() || more_open;
-            if self.browser.active && self.controls.captured {
+            let lobby = lobby_up_of(self.online.as_ref(), &self.lobby_ui);
+            self.menus.browser_overlay = self.browser.active || self.start_card.active() || more_open || lobby;
+            if (self.browser.active || lobby) && self.controls.captured {
                 // The list is used with a free pointer.
                 release_capture = true;
             }
@@ -4003,17 +4010,21 @@ impl ApplicationHandler for Game {
                         physical_key: PhysicalKey::Code(code),
                         state,
                         repeat,
+                        text,
                         ..
                     },
                 ..
             } => {
                 let pressed = state == ElementState::Pressed;
+                // What the press typed (layout and Shift applied), for the
+                // text boxes.
+                let typed = if pressed { crate::settings_menu::typed(text.as_deref()) } else { None };
                 if matches!(code, KeyCode::ShiftLeft | KeyCode::ShiftRight) {
                     self.shift = pressed;
                 }
                 // The lobby's name / address rows being typed.
                 if pressed && self.lobby_ui.editing.is_some() && !self.settings.open {
-                    if let Some(act) = self.lobby_ui.key(code, self.shift) {
+                    if let Some(act) = self.lobby_ui.key(code, typed.as_deref(), self.shift, repeat) {
                         self.lobby_act(act);
                         return;
                     }
@@ -4031,7 +4042,8 @@ impl ApplicationHandler for Game {
                                 KeyCode::Escape if !repeat => o.typing = None,
                                 KeyCode::Backspace => drop(t.pop()),
                                 _ => {
-                                    if let Some(ch) = crate::settings_menu::key_char(code) {
+                                    let s = typed.clone().or_else(|| crate::settings_menu::key_char(code).map(String::from)).unwrap_or_default();
+                                    for ch in s.chars() {
                                         if t.chars().count() < 100 {
                                             t.push(ch);
                                         }
@@ -4063,6 +4075,10 @@ impl ApplicationHandler for Game {
                     }
                     let mut ctx =
                         Ctx { display: &mut self.display, controls: &mut self.controls, pad: &mut self.gamepads.opts, device: self.device };
+                    if let Some(t) = typed.as_deref().filter(|_| self.settings.wants_text()) {
+                        self.settings.type_text(t, &mut ctx);
+                        return;
+                    }
                     let fx = self.settings.key(code, pressed, repeat, &mut ctx);
                     self.apply_settings(fx);
                     return;
@@ -4208,6 +4224,18 @@ impl ApplicationHandler for Game {
                         return;
                     }
                 }
+                // The online lobby / join form: a left click goes to it,
+                // never to the title's rows underneath.
+                if self.lobby_up() {
+                    if pressed && button == MouseButton::Left {
+                        if self.controls.captured {
+                            self.set_capture(false);
+                        } else {
+                            self.lobby_ui.click();
+                        }
+                    }
+                    return;
+                }
                 // Load Game's list: a left click goes to it, a right click
                 // goes back; the mouse is never captured under it.
                 if self.start_card.active() {
@@ -4246,6 +4274,7 @@ impl ApplicationHandler for Game {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.debug.mouse_moved(position.x as f32, position.y as f32);
+                self.lobby_ui.pointer(Some((position.x as f32, position.y as f32)));
                 let mut ctx = Ctx { display: &mut self.display, controls: &mut self.controls, pad: &mut self.gamepads.opts, device: self.device };
                 let fx = self.settings.cursor(Some((position.x as f32, position.y as f32)), &mut ctx);
                 self.apply_settings(fx);
@@ -4261,6 +4290,7 @@ impl ApplicationHandler for Game {
                 let mut ctx = Ctx { display: &mut self.display, controls: &mut self.controls, pad: &mut self.gamepads.opts, device: self.device };
                 self.settings.cursor(None, &mut ctx);
                 self.menus.moved_to(None);
+                self.lobby_ui.pointer(None);
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 let y = match delta {
