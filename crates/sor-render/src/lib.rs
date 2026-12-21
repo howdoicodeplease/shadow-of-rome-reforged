@@ -1945,7 +1945,7 @@ impl Renderer {
                         false => debug_draws::Plan::default(),
                     };
                     self.art_now = art.get(&i).cloned();
-                    if self.pc.layout.is_some() && pc_copy.is_none() && !dbg.skip && self.replay.alpha.is_none() {
+                    if self.pc.active && self.pc.layout.is_some() && pc_copy.is_none() && !dbg.skip && self.replay.alpha.is_none() {
                         self.pc.gs_draws += 1;
                         if std::env::var_os("SOR_PC_DEBUG").is_some() {
                             eprintln!(

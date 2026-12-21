@@ -454,7 +454,7 @@ impl Renderer {
                             }
                             // Edge detect: the picture went black in the
                             // arena with every effect on (not found yet).
-                            if p.id() == 2 {
+                            if p.id() == 2 && std::env::var_os("SOR_PC_EDGE").is_none() {
                                 return Err("post effect edge detect");
                             }
                             // SOR_PC_NOT_POST=2,6: those effects keep the tick
@@ -1169,11 +1169,56 @@ impl Renderer {
     pub(crate) fn pc_stats(&self) -> String {
         let fb: Vec<String> = self.pc.fallbacks.iter().map(|(k, n)| format!("{k} {n}")).collect();
         format!(
-            "pc frame: {} ticks, {} between, original: {}; gs-path draws in pc ticks {}",
+            "pc frame: {} ticks, {} between, original: {}; gs-path draws in pc ticks {}\n{}",
             self.pc.ticks,
             self.pc.replays,
             if fb.is_empty() { "-".into() } else { fb.join(", ") },
-            self.pc.gs_draws
+            self.pc.gs_draws,
+            self.buffer_census()
+        )
+    }
+
+    /// Audit item 8: the colour and depth buffers used in the last second,
+    /// by shape. PS2-shaped: named by a GS memory address (not the PC
+    /// picture or its depth) and taller than the picture (the GS path's
+    /// 512-line buffers), or any buffer while pixels are not square (the
+    /// internal scale differs across and down).
+    pub(crate) fn buffer_census(&self) -> String {
+        let recent = |last: u64| last + 60 >= self.frame;
+        let screen_h = self.pc.layout.map_or(448, |l| l.size[1]);
+        let [sx, sy] = self.settings.scale;
+        let mut pc = 0;
+        let mut ps2 = Vec::new();
+        for (&k, t) in &self.targets {
+            if !recent(t.last_used) {
+                continue;
+            }
+            if k >= PC_KEY {
+                pc += 1;
+            } else if t.height > screen_h {
+                ps2.push(format!("colour {:#x}/{} {}x{}", k & 0xffff, k >> 16, t.width, t.height));
+            } else {
+                pc += 1;
+            }
+        }
+        for (&k, d) in &self.depths {
+            if !recent(d.last_used) {
+                continue;
+            }
+            if k == PC_ZKEY || d.height <= screen_h {
+                pc += 1;
+            } else {
+                ps2.push(format!("depth {:#x}/{} {}x{}", k & 0xffff, k >> 16, d.width, d.height));
+            }
+        }
+        ps2.sort();
+        let square = (sx - sy).abs() < 1e-3;
+        format!(
+            "buffers: {} screen-shaped, {} PS2-shaped{}; pixels {} ({sx:.2} x {sy:.2} per GS pixel)",
+            pc,
+            ps2.len(),
+            if ps2.is_empty() { String::new() } else { format!(" ({})", ps2.join(", ")) },
+            if square { "square" } else { "not square" }
         )
     }
 }
