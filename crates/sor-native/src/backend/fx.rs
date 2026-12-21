@@ -229,13 +229,22 @@ impl Backend {
             // (colour mask, alpha-test reference, depth write).
             let dw = m.depth_write;
             let all = if d.color_only() { 1 } else { 0 };
+            // SOR_FX_RGB_ONLY=old: AFAIL = RGB_ONLY draws (blood splats)
+            // wrote depth from every pixel, see-through ones too.
+            let new_rgb = std::env::var_os("SOR_FX_RGB_ONLY").is_none_or(|v| v != "old");
             let passes: &[(u8, Option<u8>, bool)] = match (d.alpha_rgb_only(), d.depth_on_pass()) {
                 // AFAIL = FB_ONLY with depth written: colour from every
                 // pixel, depth from the passing ones.
                 (_, Some(r)) => &[(all, None, false), (3, Some(r), dw)],
                 // Alpha is never written: the test changes nothing.
+                (Some(r), _) if all == 1 && new_rgb => &[(1, None, false), (3, Some(r), dw)],
                 (Some(_), _) if all == 1 => &[(1, None, dw)],
                 (None, _) => &[(all, m.alpha_ref, dw)],
+                // AFAIL = RGB_ONLY writes no depth either: only passing pixels
+                // get theirs. (A splat's see-through background wrote depth
+                // and hid the splats under it, which showed and hid as the
+                // camera turned; SOR_FX_RGB_ONLY=old.)
+                (Some(r), _) if new_rgb => &[(1, None, false), (2, Some(r), dw)],
                 (Some(r), _) => &[(1, None, dw), (2, Some(r), dw)],
             };
             for &(mask, aref, dw) in passes {

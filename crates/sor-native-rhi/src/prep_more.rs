@@ -166,10 +166,19 @@ impl Prep {
             self.stats.triangles += tris.len() as u64 / 3;
             let dw = m.depth_write;
             let all = if d.color_only() { 1 } else { 0 };
+            // SOR_FX_RGB_ONLY=old: AFAIL = RGB_ONLY draws (blood splats)
+            // wrote depth from every pixel, see-through ones too.
+            let new_rgb = std::env::var_os("SOR_FX_RGB_ONLY").is_none_or(|v| v != "old");
             let passes: &[(u8, Option<u8>, bool)] = match (d.alpha_rgb_only(), d.depth_on_pass()) {
                 (_, Some(r)) => &[(all, None, false), (3, Some(r), dw)],
+                (Some(r), _) if all == 1 && new_rgb => &[(1, None, false), (3, Some(r), dw)],
                 (Some(_), _) if all == 1 => &[(1, None, dw)],
                 (None, _) => &[(all, m.alpha_ref, dw)],
+                // AFAIL = RGB_ONLY writes no depth either: only passing pixels
+                // get theirs. (A splat's see-through background wrote depth
+                // and hid the splats under it, which showed and hid as the
+                // camera turned; SOR_FX_RGB_ONLY=old.)
+                (Some(r), _) if new_rgb => &[(1, None, false), (2, Some(r), dw)],
                 (Some(r), _) => &[(1, None, dw), (2, Some(r), dw)],
             };
             let pull = if d.is_decal() && t.has_depth { sor_native::fx::decal_params(&tris) } else { [0.0; 4] };
