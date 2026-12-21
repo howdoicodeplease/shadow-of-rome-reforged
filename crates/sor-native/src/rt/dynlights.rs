@@ -294,6 +294,7 @@ impl GameRt {
         // F1 "Fire area lights": flames are glowing balls (soft shadows),
         // else points (hard shadows).
         let fire_radius = if fire_area_on() { tu.radius } else { 0.0 };
+        let mut added: Vec<usize> = Vec::new();
         for l in fires {
             let (k, wob) = self.flicker_now(l.kind, l.id);
             let ember = (1.0 - k).max(0.0) * 0.6;
@@ -314,12 +315,51 @@ impl GameRt {
             }
             if !matched && self.dynl.mode > 0 {
                 // Only with dynamic lights on: otherwise path tracing keeps
-                // the stage's own lights, as before.
-                let position = [l.pos[0] + wob[0], l.pos[1] + (tu.lift + wob[1].abs()) * self.up, l.pos[2] + wob[2]];
-                let color = [l.color[0] * tint[0], l.color[1] * tint[1], l.color[2] * tint[2]];
-                point_lights.push(RtLight { kind: RtLightKind::Point { position, range: l.end * tu.range, radius: fire_radius }, color });
+                // the stage's own lights, as before. The same reach and
+                // strength as ray tracing's (`dyn_trace`): a candle lights
+                // the wall it hangs on, at the lamp brightness setting. (Every
+                // candle was a full-strength fire reaching 2.5x the game's
+                // range: a candle-lit library came out flat daytime orange,
+                // mean brightness 120 against 18. `SOR_PT_FIRES=old`.)
+                let old = pt_fires_old();
+                let deep = l.color[2] < 0.3 * l.color[0];
+                let small = !old && l.end <= tu.small && !deep;
+                let range = l.end * if small { tu.small_range } else { tu.range };
+                let gain = if old { 1.0 } else if small { tu.small_gain * fire_brightness() } else { fire_brightness() };
+                let lift = if small { 0.0 } else { tu.lift };
+                let position = [l.pos[0] + wob[0], l.pos[1] + (lift + wob[1].abs()) * self.up, l.pos[2] + wob[2]];
+                let color = [l.color[0] * tint[0] * gain, l.color[1] * tint[1] * gain, l.color[2] * tint[2] * gain];
+                added.push(point_lights.len());
+                point_lights.push(RtLight { kind: RtLightKind::Point { position, range, radius: fire_radius }, color });
             }
             self.dynl.pt_fires += 1;
+        }
+        // Rows of flames overlap: each added one's share is cut by its
+        // neighbours within reach, as in ray tracing.
+        if !pt_fires_old() {
+            let reach: Vec<([f32; 3], f32)> = added
+                .iter()
+                .filter_map(|&i| match point_lights[i].kind {
+                    RtLightKind::Point { position, range, .. } => Some((position, range)),
+                    _ => None,
+                })
+                .collect();
+            for (a, &i) in added.iter().enumerate() {
+                let (p, e) = reach[a];
+                let n: f32 = reach
+                    .iter()
+                    .enumerate()
+                    .filter(|&(b, _)| b != a)
+                    .map(|(_, (q, f))| {
+                        let d = ((q[0] - p[0]).powi(2) + (q[1] - p[1]).powi(2) + (q[2] - p[2]).powi(2)).sqrt();
+                        (1.0 - d / (0.5 * (e + f)).max(1.0)).clamp(0.0, 1.0)
+                    })
+                    .sum();
+                let k = 1.0 / (1.0 + tu.overlap * n);
+                for c in &mut point_lights[i].color {
+                    *c *= k;
+                }
+            }
         }
     }
 
@@ -714,6 +754,13 @@ impl GameRt {
         self.dynl.eased.clear();
         self.dynl.eased_ambient = None;
     }
+}
+
+/// `SOR_PT_FIRES=old`: path tracing's added flames as before Dec 21 (full
+/// strength, 2.5x the game's reach, candles included).
+fn pt_fires_old() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("SOR_PT_FIRES").is_ok_and(|v| v == "old"))
 }
 
 /// `SOR_RT_WORLD_LIGHTS=0`: no world lights (character lights as before).
