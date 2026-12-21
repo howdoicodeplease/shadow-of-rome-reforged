@@ -869,7 +869,8 @@ mod tests {
             if let Some(r) = bg.replace(&t) {
                 break r;
             }
-            assert!(bg.pending(2));
+            // (It may finish between the two calls: then the next
+            // replace gives it.)
             std::thread::sleep(std::time::Duration::from_millis(5));
         };
         assert!(!bg.pending(2));
