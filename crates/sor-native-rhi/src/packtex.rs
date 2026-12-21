@@ -99,6 +99,27 @@ impl PackTex {
         mips: bool,
         device_bc: bool,
     ) -> Option<Compressed> {
+        self.take_keyed(slot, layer, w, h, rgba, mips, device_bc, None)
+    }
+
+    /// [`Self::take`] for a texture prepared on another thread
+    /// ([`crate::prepare_rgba`]: its cache key is already worked out).
+    pub fn take_prepared(&mut self, slot: Slot, p: &crate::PreparedRgba, device_bc: bool) -> Option<Compressed> {
+        self.take_keyed(slot, p.layer, p.width, p.height, &p.levels[0].2, p.mips, device_bc, p.key)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn take_keyed(
+        &mut self,
+        slot: Slot,
+        layer: Layer,
+        w: u32,
+        h: u32,
+        rgba: &[u8],
+        mips: bool,
+        device_bc: bool,
+        known: Option<u64>,
+    ) -> Option<Compressed> {
         self.current.remove(&slot);
         self.keys.insert(match slot {
             Slot::Texture(k) | Slot::Normal(k) | Slot::Rmas(k) => k,
@@ -115,7 +136,7 @@ impl PackTex {
             // The cache file is read on a thread of its own: RGBA8 now, the
             // compressed copy swapped in by `poll` when it has been read
             // (or encoded, as on a miss).
-            let k = sor_texcomp::key(layer, w, h, rgba, mips);
+            let k = known.unwrap_or_else(|| sor_texcomp::key(layer, w, h, rgba, mips));
             self.current.insert(slot, k);
             if sor_texcomp::has(k) {
                 if self.fetch.is_none() {
@@ -136,7 +157,8 @@ impl PackTex {
             }
             return c;
         }
-        let (k, c) = sor_texcomp::lookup(layer, w, h, rgba, mips, crate::texture_levels);
+        let k = known.unwrap_or_else(|| sor_texcomp::key(layer, w, h, rgba, mips));
+        let c = sor_texcomp::lookup_keyed(k, layer, w, h, rgba, mips, crate::texture_levels);
         self.current.insert(slot, k);
         if c.is_none() {
             sor_texcomp::note_plain(w, h, mips);

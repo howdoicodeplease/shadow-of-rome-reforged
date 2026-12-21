@@ -1179,6 +1179,82 @@ fn small_copy(w: u32, h: u32, rgba: &[u8], max: u32) -> (u32, u32, Vec<u8>) {
     (ow, oh, out)
 }
 
+/// What [`GameRt::add_texture`] keeps of a texture, made on any thread
+/// ([`prepare_texture`]) and handed in with [`GameRt::add_prepared_texture`].
+pub struct PreparedTexture(TexInfo);
+
+/// The tracer's copies and material guesses for a texture (the work of
+/// [`GameRt::add_texture`], with no access to the tracer). None: `rgba` is
+/// shorter than `w * h` texels.
+pub fn prepare_texture(w: u32, h: u32, rgba: &[u8]) -> Option<PreparedTexture> {
+    if rgba.len() < (w * h * 4) as usize {
+        return None;
+    }
+    let (sw, sh, small) = small_copy(w, h, rgba, 64);
+    let roughness = guess_roughness(&small);
+    let (full_w, full_h, full) = small_copy(w, h, rgba, ALBEDO_LAYER);
+    let n = (small.len() / 4).max(1) as f32;
+    let mean = std::array::from_fn(|c| (small.chunks_exact(4).map(|p| p[c] as f32 / 255.0).sum::<f32>() / n).powf(2.2));
+    let px = &rgba[..(w * h * 4) as usize];
+    let min_alpha = px.chunks_exact(4).map(|c| c[3]).min().unwrap_or(0);
+    let ps2_alpha = px.chunks_exact(4).all(|c| c[3] <= 0x80);
+    let full_a = if ps2_alpha { 0x78 } else { 0xf0 };
+    let gear = px.chunks_exact(4).filter(|c| c[3] >= full_a).count() as f32 / (w * h).max(1) as f32;
+    Some(PreparedTexture(TexInfo { w: sw, h: sh, rgba: small, full_w, full_h, full, mean, roughness, min_alpha, ps2_alpha, gear }))
+}
+
+/// A texture's pack maps resampled into the two layers the prepass reads
+/// ([`prepare_maps`], any thread; [`GameRt::add_prepared_maps`] puts them
+/// in a slot).
+pub struct PreparedMaps {
+    layers: [Vec<u8>; 2],
+    bits: u32,
+    roughness: f32,
+    metallic: f32,
+    kinds: Vec<String>,
+}
+
+/// Resamples `maps` (normal, roughness, metal, AO, subsurface) to the
+/// prepass's layer size. None: nothing usable.
+pub fn prepare_maps(maps: &[PackMap]) -> Option<PreparedMaps> {
+    let find = |k: &str| maps.iter().find(|m| m.kind == k && m.width > 0 && m.height > 0 && m.texels.len() >= (m.width * m.height) as usize);
+    let (normal, rough, metal, ao, sss) = (find("normal"), find("roughness"), find("metal"), find("ao"), find("sss"));
+    let bits = normal.is_some() as u32 | (rough.is_some() as u32) << 1 | (metal.is_some() as u32) << 2 | (ao.is_some() as u32) << 3 | (sss.is_some() as u32) << 4;
+    if bits == 0 {
+        return None;
+    }
+    let n = (MAP_SIZE * MAP_SIZE) as usize;
+    // Red channel at a resampled texel (nearest; maps are smooth).
+    let at = |m: &PackMap, i: usize| -> u32 {
+        let (x, y) = ((i as u32 % MAP_SIZE) as u64, (i as u32 / MAP_SIZE) as u64);
+        let sx = (x * m.width as u64 / MAP_SIZE as u64) as u32;
+        let sy = (y * m.height as u64 / MAP_SIZE as u64) as u32;
+        m.texels[(sy * m.width + sx) as usize]
+    };
+    let mut a = vec![0u8; n * 4];
+    let mut b = vec![0u8; n * 4];
+    let (mut rs, mut ms) = (0u64, 0u64);
+    for i in 0..n {
+        let nt = normal.map_or(0x00ff_8080, |m| at(m, i));
+        a[i * 4..i * 4 + 4].copy_from_slice(&[nt as u8, (nt >> 8) as u8, (nt >> 16) as u8, 255]);
+        let r = rough.map_or(204, |m| at(m, i) as u8);
+        let me = metal.map_or(0, |m| at(m, i) as u8);
+        let o = ao.map_or(255, |m| at(m, i) as u8);
+        // Skin (subsurface scattering amount) in alpha.
+        let sc = sss.map_or(0, |m| at(m, i) as u8);
+        rs += r as u64;
+        ms += me as u64;
+        b[i * 4..i * 4 + 4].copy_from_slice(&[r, me, o, sc]);
+    }
+    Some(PreparedMaps {
+        layers: [a, b],
+        bits,
+        roughness: rs as f32 / (n as f32 * 255.0),
+        metallic: ms as f32 / (n as f32 * 255.0),
+        kinds: maps.iter().map(|m| m.kind.to_string()).collect(),
+    })
+}
+
 impl GameRt {
     /// Whether ray tracing can run on this backend.
     pub fn supported(gpu: &dyn RtGpu) -> bool {
@@ -1633,34 +1709,18 @@ impl GameRt {
 
     /// A texture a native draw used, by its content id (each once).
     pub fn add_texture(&mut self, id: u64, w: u32, h: u32, rgba: &[u8]) {
-        if self.textures.contains_key(&id) || rgba.len() < (w * h * 4) as usize {
+        if self.textures.contains_key(&id) {
             return;
         }
-        let (sw, sh, small) = small_copy(w, h, rgba, 64);
-        let roughness = guess_roughness(&small);
-        let (full_w, full_h, full) = small_copy(w, h, rgba, ALBEDO_LAYER);
-        let n = (small.len() / 4).max(1) as f32;
-        let mean = std::array::from_fn(|c| (small.chunks_exact(4).map(|p| p[c] as f32 / 255.0).sum::<f32>() / n).powf(2.2));
-        let min_alpha = rgba[..(w * h * 4) as usize].chunks_exact(4).map(|c| c[3]).min().unwrap_or(0);
-        let ps2_alpha = rgba[..(w * h * 4) as usize].chunks_exact(4).all(|c| c[3] <= 0x80);
-        let full_a = if ps2_alpha { 0x78 } else { 0xf0 };
-        let gear = rgba[..(w * h * 4) as usize].chunks_exact(4).filter(|c| c[3] >= full_a).count() as f32 / (w * h).max(1) as f32;
-        self.textures.insert(
-            id,
-            TexInfo {
-                w: sw,
-                h: sh,
-                rgba: small,
-                full_w,
-                full_h,
-                full,
-                mean,
-                roughness,
-                min_alpha,
-                ps2_alpha,
-                gear,
-            },
-        );
+        if let Some(p) = prepare_texture(w, h, rgba) {
+            self.add_prepared_texture(id, p);
+        }
+    }
+
+    /// [`Self::add_texture`] with the work done beforehand
+    /// ([`prepare_texture`], on any thread).
+    pub fn add_prepared_texture(&mut self, id: u64, p: PreparedTexture) {
+        self.textures.entry(id).or_insert(p.0);
     }
 
     pub fn has_texture(&self, id: u64) -> bool {
@@ -1680,14 +1740,31 @@ impl GameRt {
         if self.maps.by_id.contains_key(&id) {
             return;
         }
-        self.maps.frame = self.stats.frames + 1;
-        let Ok(info) = self.maps.add(maps) else { return };
-        if info.is_some() && std::env::var_os("SOR_RENDER_STATS").is_some() {
-            let kinds: Vec<&str> = maps.iter().map(|m| m.kind).collect();
-            eprintln!("ray tracing: texture {id:016x} uses pack maps {}", kinds.join(", "));
+        let _ = self.add_prepared_maps(id, prepare_maps(maps));
+    }
+
+    /// [`Self::add_texture_maps`] with the resampling done beforehand
+    /// ([`prepare_maps`], on any thread). Err gives the maps back when
+    /// every slot is in use this frame (try again in a later frame).
+    pub fn add_prepared_maps(&mut self, id: u64, p: Option<PreparedMaps>) -> Result<(), PreparedMaps> {
+        if self.maps.by_id.contains_key(&id) {
+            return Ok(());
         }
+        self.maps.frame = self.stats.frames + 1;
+        let info = match p {
+            None => None,
+            Some(p) => {
+                let kinds = p.kinds.clone();
+                let info = self.maps.place(p)?;
+                if std::env::var_os("SOR_RENDER_STATS").is_some() {
+                    eprintln!("ray tracing: texture {id:016x} uses pack maps {}", kinds.join(", "));
+                }
+                Some(info)
+            }
+        };
         self.maps.by_id.insert(id, info);
         self.maps.own(id);
+        Ok(())
     }
 
     /// Texture `variant` (a copy the renderer made of `original`, e.g. the
@@ -3532,15 +3609,9 @@ impl MapStore {
         image
     }
 
-    /// Resamples `maps` into a slot: Ok(None) when there is nothing usable,
-    /// Err(()) when every slot is in use this frame (try again later).
-    fn add(&mut self, maps: &[PackMap]) -> Result<Option<MapInfo>, ()> {
-        let find = |k: &str| maps.iter().find(|m| m.kind == k && m.width > 0 && m.height > 0 && m.texels.len() >= (m.width * m.height) as usize);
-        let (normal, rough, metal, ao, sss) = (find("normal"), find("roughness"), find("metal"), find("ao"), find("sss"));
-        let bits = normal.is_some() as u32 | (rough.is_some() as u32) << 1 | (metal.is_some() as u32) << 2 | (ao.is_some() as u32) << 3 | (sss.is_some() as u32) << 4;
-        if bits == 0 {
-            return Ok(None);
-        }
+    /// Puts resampled maps into a slot; Err gives them back when every
+    /// slot is in use this frame (try again later).
+    fn place(&mut self, p: PreparedMaps) -> Result<MapInfo, PreparedMaps> {
         let mut slot = self.layers.len() as u32;
         let max = map_slots();
         let reuse = slot >= max;
@@ -3552,36 +3623,14 @@ impl MapStore {
                     eprintln!("ray tracing: more than {max} textures with pack maps in one frame; the rest use their colour only");
                     self.full_warned = true;
                 }
-                return Err(());
+                return Err(p);
             }
             slot = k as u32;
             for id in std::mem::take(&mut self.owners[k]) {
                 self.by_id.remove(&id);
             }
         }
-        let n = (MAP_SIZE * MAP_SIZE) as usize;
-        // Red channel at a resampled texel (nearest; maps are smooth).
-        let at = |m: &PackMap, i: usize| -> u32 {
-            let (x, y) = ((i as u32 % MAP_SIZE) as u64, (i as u32 / MAP_SIZE) as u64);
-            let sx = (x * m.width as u64 / MAP_SIZE as u64) as u32;
-            let sy = (y * m.height as u64 / MAP_SIZE as u64) as u32;
-            m.texels[(sy * m.width + sx) as usize]
-        };
-        let mut a = vec![0u8; n * 4];
-        let mut b = vec![0u8; n * 4];
-        let (mut rs, mut ms) = (0u64, 0u64);
-        for i in 0..n {
-            let nt = normal.map_or(0x00ff_8080, |m| at(m, i));
-            a[i * 4..i * 4 + 4].copy_from_slice(&[nt as u8, (nt >> 8) as u8, (nt >> 16) as u8, 255]);
-            let r = rough.map_or(204, |m| at(m, i) as u8);
-            let me = metal.map_or(0, |m| at(m, i) as u8);
-            let o = ao.map_or(255, |m| at(m, i) as u8);
-            // Skin (subsurface scattering amount) in alpha.
-            let sc = sss.map_or(0, |m| at(m, i) as u8);
-            rs += r as u64;
-            ms += me as u64;
-            b[i * 4..i * 4 + 4].copy_from_slice(&[r, me, o, sc]);
-        }
+        let PreparedMaps { layers: [a, b], bits, roughness, metallic, .. } = p;
         if !reuse && slot >= self.cap {
             // The GPU array is remade with every layer at the next sync.
             self.cap = (self.cap * 2).max(8).min(max);
@@ -3595,7 +3644,7 @@ impl MapStore {
             self.owners.push(Vec::new());
             self.last_used.push(self.frame);
         }
-        Ok(Some(MapInfo { slot, bits, roughness: rs as f32 / (n as f32 * 255.0), metallic: ms as f32 / (n as f32 * 255.0) }))
+        Ok(MapInfo { slot, bits, roughness, metallic })
     }
 
     /// Records `id` as a user of its slot (for reuse).

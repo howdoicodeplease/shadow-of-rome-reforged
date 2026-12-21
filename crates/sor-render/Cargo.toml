@@ -16,6 +16,7 @@ sor-hudart = { path = "../sor-hudart" }
 sor-platform = { workspace = true }
 rhi-vk = { path = "../rhi-vk" }
 sor-native-rhi = { path = "../sor-native-rhi" }
+sor-texcomp = { path = "../sor-texcomp" }
 sor-upscale = { path = "../sor-upscale" }
 bytemuck = { version = "1", features = ["derive"] }
 pollster = "0.4"

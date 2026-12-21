@@ -467,6 +467,31 @@ impl Renderer {
         // (nothing kept, `wants_maps` stays true: asked again next frame).
         let heavy = r.as_ref().is_some_and(|r| !r.maps.is_empty());
         let frame = self.frame;
+        if heavy && !crate::tex_prep::sync() {
+            // Resampled on the texture prep threads; colour only until then.
+            use crate::tex_prep::{Done, Job, Kind, Source};
+            let src = Source::new(r.as_ref());
+            if !self.scene.tex_prep.is_ready(Kind::RtMaps, id, &src) {
+                if !self.scene.tex_prep.ask(Kind::RtMaps, id, &src, Job::RtMaps, frame) {
+                    let d = crate::tex_prep::run(Kind::RtMaps, &src, Job::RtMaps);
+                    self.scene.tex_prep.put_back(Kind::RtMaps, id, &src, d, frame);
+                }
+                return;
+            }
+            if !self.scene.loads.open(frame) {
+                return;
+            }
+            if let Some(Done::RtMaps(p)) = self.scene.tex_prep.take(Kind::RtMaps, id, &src) {
+                if let Some(rt) = self.scene.rt.as_mut() {
+                    if let Err(back) = rt.add_prepared_maps(id, p) {
+                        // Every slot drawn this frame: kept for a later one.
+                        self.scene.tex_prep.put_back(Kind::RtMaps, id, &src, Done::RtMaps(Some(back)), frame);
+                    }
+                }
+            }
+            self.scene.loads.charge(frame, crate::hd_load::Load::Pack, t0);
+            return;
+        }
         if heavy && !self.scene.loads.open(frame) {
             return;
         }

@@ -53,6 +53,14 @@ pub struct PerfStats {
     pub game_fps: f32,
     /// Average fps over the slowest 1% of the last ~20 s of frames.
     pub low1_fps: f32,
+    /// The same over the slowest 0.1% (at least one frame).
+    pub low01_fps: f32,
+    /// Game frames in that history that came more than half a tick late
+    /// (an interval over 25 ms: the 60 Hz schedule slipped).
+    pub missed_ticks: u32,
+    /// 1% and 0.1% lows of shown frames (game and in-between pictures).
+    pub shown_low1_fps: f32,
+    pub shown_low01_fps: f32,
     /// The game itself (the recompiled code up to the next VBlank).
     pub sim_ms: f32,
     /// Handing the frame's graphics to the PS2 graphics workers (main thread).
@@ -86,6 +94,10 @@ impl PerfStats {
         vec![
             format!("FPS {:.1}  frame {:.1} ms  game {:.1} FPS  1% low {:.1} FPS  redraws {:.1}/s", self.fps, self.frame_ms, self.game_fps, self.low1_fps, self.redraws),
             format!(
+                "lows (last ~20 s): game 1% {:.1} FPS, 0.1% {:.1} FPS, missed ticks {}; shown frames 1% {:.1} FPS, 0.1% {:.1} FPS",
+                self.low1_fps, self.low01_fps, self.missed_ticks, self.shown_low1_fps, self.shown_low01_fps
+            ),
+            format!(
                 "CPU game {:.1} ms  GPU {}  render thread {:.1} ms  present+wait {:.1} ms",
                 self.sim_ms,
                 opt(self.gpu_ms),
@@ -118,6 +130,119 @@ pub struct Timing {
     ps2_totals: Option<(u64, u64)>,
     /// The overlay's numbers.
     pub stats: PerfStats,
+    /// Shown-frame intervals in ms, oldest first.
+    shown_intervals: std::collections::VecDeque<f32>,
+    last_shown: Option<Instant>,
+    /// Every interval since a perf test's snapshot loaded (`SOR_PERF_TEST`).
+    pub record: Option<Record>,
+}
+
+/// Every game-frame and shown-frame interval of a perf test, with the
+/// frames the test's own saves (screenshots, bug reports) stalled marked.
+#[derive(Default)]
+pub struct Record {
+    start: Option<Instant>,
+    /// (seconds since the start, interval ms, during a harness save).
+    pub ticks: Vec<(f64, f32, bool)>,
+    pub shown: Vec<(f64, f32, bool)>,
+    /// Spans the harness's own saves took (plus 50 ms for the render
+    /// thread to catch up).
+    harness: Vec<(Instant, Instant)>,
+}
+
+/// A game frame later than this is a missed tick (half a 60 Hz tick late).
+const LATE_MS: f32 = 25.0;
+
+impl Record {
+    pub fn new() -> Self {
+        Record { start: Some(Instant::now()), ..Default::default() }
+    }
+
+    /// A harness save ran from `from` to `to`: frames overlapping it are
+    /// left out of the play figures.
+    pub fn harness(&mut self, from: Instant, to: Instant) {
+        let to = to + Duration::from_millis(50);
+        self.harness.push((from, to));
+        let Some(start) = self.start else { return };
+        for list in [&mut self.ticks, &mut self.shown] {
+            for e in list.iter_mut().rev().take(8) {
+                let end = start + Duration::from_secs_f64(e.0);
+                let begin = end.checked_sub(Duration::from_secs_f64(f64::from(e.1) / 1000.0)).unwrap_or(end);
+                if begin < to && end > from {
+                    e.2 = true;
+                }
+            }
+        }
+    }
+
+    fn push(&mut self, shown: bool, now: Instant, ms: f32) {
+        let Some(start) = self.start else { return };
+        let begin = now.checked_sub(Duration::from_secs_f64(f64::from(ms) / 1000.0)).unwrap_or(now);
+        let h = self.harness.iter().any(|&(a, b)| begin < b && now > a);
+        let e = (now.saturating_duration_since(start).as_secs_f64(), ms, h);
+        if shown {
+            self.shown.push(e);
+        } else {
+            self.ticks.push(e);
+        }
+    }
+
+    /// The play figures: the load freeze (until the first second of
+    /// steady 60 Hz game frames), then the lows over the rest with the
+    /// harness frames left out.
+    pub fn summary(&self) -> Vec<String> {
+        let Some(si) = self.ticks.windows(60).position(|w| w.iter().all(|e| e.1 <= LATE_MS)) else {
+            return vec![format!("load: never steady at 60 ({} game frames recorded)", self.ticks.len())];
+        };
+        // The steady second starts where its first interval began.
+        let from = self.ticks[si].0 - f64::from(self.ticks[si].1) / 1000.0;
+        let play = |v: &[(f64, f32, bool)]| -> (Vec<f32>, usize) {
+            let mut out = Vec::new();
+            let mut left = 0;
+            for e in v.iter().filter(|e| e.0 > from) {
+                if e.2 {
+                    left += 1;
+                } else {
+                    out.push(e.1);
+                }
+            }
+            (out, left)
+        };
+        let (t, th) = play(&self.ticks);
+        let (s, sh) = play(&self.shown);
+        let missed = t.iter().filter(|&&ms| ms > LATE_MS).count();
+        let worst = |v: &[f32]| v.iter().copied().fold(0.0f32, f32::max);
+        vec![
+            format!("load: {:.0} ms until steady 60 (the first second with every game frame under {LATE_MS} ms)", from.max(0.0) * 1000.0),
+            format!(
+                "play ({:.0} s, {} game frames, {} shown, {} + {} harness frames left out): game 1% low {:.1} FPS, 0.1% low {:.1} FPS, worst {:.1} ms, missed ticks {}; shown 1% low {:.1} FPS, 0.1% low {:.1} FPS, worst {:.1} ms",
+                self.ticks.last().map_or(0.0, |e| e.0) - from,
+                t.len(),
+                s.len(),
+                th,
+                sh,
+                low_fps(t.iter().copied(), 0.01),
+                low_fps(t.iter().copied(), 0.001),
+                worst(&t),
+                missed,
+                low_fps(s.iter().copied(), 0.01),
+                low_fps(s.iter().copied(), 0.001),
+                worst(&s)
+            ),
+        ]
+    }
+
+    /// Every interval as CSV: kind (game/shown), seconds since the load,
+    /// ms, harness (1 = a harness save stalled it).
+    pub fn csv(&self) -> String {
+        let mut out = String::from("kind,t_s,ms,harness\n");
+        for (kind, v) in [("game", &self.ticks), ("shown", &self.shown)] {
+            for e in v.iter() {
+                out += &format!("{kind},{:.4},{:.3},{}\n", e.0, e.1, u8::from(e.2));
+            }
+        }
+        out
+    }
 }
 
 struct Live {
@@ -167,6 +292,9 @@ impl Timing {
             last_tick: None,
             ps2_totals: None,
             stats: PerfStats::default(),
+            shown_intervals: std::collections::VecDeque::with_capacity(HISTORY),
+            last_shown: None,
+            record: None,
         }
     }
 
@@ -223,7 +351,11 @@ impl Timing {
             if self.intervals.len() == HISTORY {
                 self.intervals.pop_front();
             }
-            self.intervals.push_back((now - t).as_secs_f32() * 1000.0);
+            let ms = (now - t).as_secs_f32() * 1000.0;
+            self.intervals.push_back(ms);
+            if let Some(r) = self.record.as_mut() {
+                r.push(false, now, ms);
+            }
         }
     }
 
@@ -235,6 +367,20 @@ impl Timing {
     /// Counts a new picture on screen (a game frame's or an in-between one).
     pub fn shown(&mut self) {
         self.live.shown += 1;
+        let now = Instant::now();
+        if let Some(t) = self.last_shown.replace(now) {
+            if now - t > Duration::from_secs(1) {
+                return;
+            }
+            if self.shown_intervals.len() == HISTORY {
+                self.shown_intervals.pop_front();
+            }
+            let ms = (now - t).as_secs_f32() * 1000.0;
+            self.shown_intervals.push_back(ms);
+            if let Some(r) = self.record.as_mut() {
+                r.push(true, now, ms);
+            }
+        }
     }
 
     /// Counts a window redraw and prints the averages every 10 seconds.
@@ -287,6 +433,10 @@ impl Timing {
             },
             game_fps: (f64::from(l.ticks) / secs) as f32,
             low1_fps: one_percent_low(self.intervals.iter().copied()),
+            low01_fps: low_fps(self.intervals.iter().copied(), 0.001),
+            missed_ticks: self.intervals.iter().filter(|&&ms| ms > LATE_MS).count() as u32,
+            shown_low1_fps: low_fps(self.shown_intervals.iter().copied(), 0.01),
+            shown_low01_fps: low_fps(self.shown_intervals.iter().copied(), 0.001),
             sim_ms: ms(s[Part::Sim as usize], l.ticks),
             handoff_ms: ms(s[Part::Frontend as usize], l.ticks),
             vu1_ms: ms(s[Part::Vu1 as usize], l.ticks),
@@ -306,12 +456,18 @@ impl Timing {
 /// Frames a second over the slowest 1% of `intervals` (ms): the mean of
 /// that slowest 1% (at least one frame) turned into a rate.
 pub fn one_percent_low(intervals: impl Iterator<Item = f32>) -> f32 {
+    low_fps(intervals, 0.01)
+}
+
+/// Frames a second over the slowest `share` of `intervals` (ms; 0.01 =
+/// the 1% low, 0.001 = the 0.1% low; at least one frame).
+pub fn low_fps(intervals: impl Iterator<Item = f32>, share: f64) -> f32 {
     let mut v: Vec<f32> = intervals.collect();
     if v.is_empty() {
         return 0.0;
     }
     v.sort_by(|a, b| b.total_cmp(a));
-    let n = (v.len() / 100).max(1);
+    let n = ((v.len() as f64 * share) as usize).max(1);
     let mean = v[..n].iter().sum::<f32>() / n as f32;
     if mean > 0.0 { 1000.0 / mean } else { 0.0 }
 }
@@ -328,6 +484,39 @@ mod tests {
         assert_eq!(one_percent_low(std::iter::empty()), 0.0);
         // Fewer than 100 frames: the single slowest.
         assert!((one_percent_low([10.0, 20.0].into_iter()) - 50.0).abs() < 0.01);
+    }
+
+    /// The play figures start after the load freeze and leave out the
+    /// harness's own saves.
+    #[test]
+    fn record_summary_skips_the_load_and_harness_frames() {
+        let mut r = Record { start: Some(Instant::now()), ..Default::default() };
+        let mut t = 0.0f64;
+        let mut add = |r: &mut Record, ms: f32, h: bool| {
+            t += f64::from(ms) / 1000.0;
+            r.ticks.push((t, ms, h));
+        };
+        // Load: a 900 ms freeze and some slow frames.
+        for ms in [900.0, 40.0, 16.7, 50.0] {
+            add(&mut r, ms, false);
+        }
+        for _ in 0..2000 {
+            add(&mut r, 16.7, false);
+        }
+        add(&mut r, 180.0, true); // a harness save
+        for _ in 0..997 {
+            add(&mut r, 16.7, false);
+        }
+        add(&mut r, 30.0, false); // one real hitch in play
+        let s = r.summary();
+        assert!(s[0].starts_with("load: 1007 ms"), "{}", s[0]);
+        assert!(s[1].contains("2998 game frames") && s[1].contains("1 + 0 harness"), "{}", s[1]);
+        assert!(s[1].contains("worst 30.0 ms") && s[1].contains("missed ticks 1"), "{}", s[1]);
+        // 0.1% of 2998 = the 2 slowest: (30 + 16.7) / 2 ms.
+        assert!(s[1].contains("0.1% low 42.8 FPS"), "{}", s[1]);
+        assert_eq!(r.csv().lines().count(), 1 + 3003);
+        // 0.1% of 1000 frames is the single slowest.
+        assert!((low_fps(std::iter::repeat_n(16.0, 999).chain([40.0]), 0.001) - 25.0).abs() < 0.01);
     }
 
     #[test]

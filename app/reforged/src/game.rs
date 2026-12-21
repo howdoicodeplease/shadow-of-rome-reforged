@@ -1758,6 +1758,10 @@ impl Game {
             fps: {
                 let mut l = self.timing.stats.lines();
                 l.push(self.inbetween.line());
+                // A perf test's play figures (from the snapshot load).
+                if let Some(r) = self.timing.record.as_ref() {
+                    l.extend(r.summary());
+                }
                 l
             },
             screenshot,
@@ -4676,6 +4680,8 @@ impl Game {
         match t.phase {
             0 if waited >= 10.0 && self.gpu.is_some() && self.boot.state == RunState::Running => {
                 let path = t.snapshot.clone();
+                // Every frame from here on, for the play figures and the CSV.
+                self.timing.record = Some(crate::timing::Record::new());
                 match self.load_snapshot(&path) {
                     Ok(()) => println!("perf test: loaded {}", path.display()),
                     Err(e) => {
@@ -4691,7 +4697,11 @@ impl Game {
             }
             1 if t.shot_frame.is_some_and(|n| self.boot.frames as u64 >= t.start_frame + n) => {
                 println!("perf test: shot at game frame {} ({} after the load)", self.boot.frames, self.boot.frames as u64 - t.start_frame);
+                let from = std::time::Instant::now();
                 self.bug_report();
+                if let Some(r) = self.timing.record.as_mut() {
+                    r.harness(from, std::time::Instant::now());
+                }
                 self.perf_test.as_mut().expect("checked").shot_frame = None;
             }
             1 if waited >= 3.0 && t.shot_n < t.shots && waited < t.seconds => {
@@ -4712,7 +4722,12 @@ impl Game {
                     return;
                 }
                 let Some(gpu) = self.gpu.as_mut() else { return };
-                let Some((w, h, px)) = gpu.rt.call(move |r| r.read_rgba(&tex)) else { return };
+                let from = std::time::Instant::now();
+                let read = gpu.rt.call(move |r| r.read_rgba(&tex));
+                if let Some(r) = self.timing.record.as_mut() {
+                    r.harness(from, std::time::Instant::now());
+                }
+                let Some((w, h, px)) = read else { return };
                 let t = self.perf_test.as_mut().expect("checked");
                 t.shot_last = key;
                 t.shot_src = src;
@@ -4726,6 +4741,16 @@ impl Game {
                 }
                 println!("perf test: {}", self.inbetween.line());
                 println!("perf test: {}", sor_render::gpu_profile_text());
+                if let Some(r) = self.timing.record.as_ref() {
+                    for l in r.summary() {
+                        println!("perf test: {l}");
+                    }
+                    // Every interval, for checking the lows offline.
+                    match std::fs::write("perf-frames.csv", r.csv()) {
+                        Ok(()) => println!("perf test: frame times in perf-frames.csv"),
+                        Err(e) => eprintln!("perf test: cannot write perf-frames.csv: {e}"),
+                    }
+                }
                 self.bug_report();
                 let t = self.perf_test.as_mut().expect("checked");
                 t.phase = 2;

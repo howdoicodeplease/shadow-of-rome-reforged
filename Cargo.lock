@@ -3085,6 +3085,7 @@ dependencies = [
  "sor-native",
  "sor-native-rhi",
  "sor-platform",
+ "sor-texcomp",
  "sor-ui",
  "sor-upscale",
 ]

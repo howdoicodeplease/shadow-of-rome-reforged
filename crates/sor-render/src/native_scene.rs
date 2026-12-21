@@ -120,6 +120,29 @@ impl Rhi {
         }
     }
 
+    /// Prepared on a worker (`crate::tex_prep`). False: made for another
+    /// mip setting (nothing done).
+    fn upload_pack_texture_prepared(&mut self, k: u64, p: &sor_native_rhi::PreparedRgba) -> bool {
+        match self {
+            Rhi::Vk(r) => r.upload_pack_texture_prepared(k, p),
+            #[cfg(windows)]
+            Rhi::Dx12(r) => r.upload_pack_texture_prepared(k, p),
+        }
+    }
+
+    fn upload_material_prepared(&mut self, k: u64, normal: &sor_native_rhi::PreparedRgba, rmas: &sor_native_rhi::PreparedRgba) {
+        match self {
+            Rhi::Vk(r) => r.upload_material_prepared(k, normal, rmas),
+            #[cfg(windows)]
+            Rhi::Dx12(r) => r.upload_material_prepared(k, normal, rmas),
+        }
+    }
+
+    /// Whether pack textures get mip levels (smooth textures).
+    fn smooth_textures(&mut self) -> bool {
+        self.prep().smooth_textures
+    }
+
     fn drop_texture(&mut self, k: u64) {
         match self {
             Rhi::Vk(r) => r.drop_texture(k),
@@ -243,6 +266,8 @@ pub(crate) struct NativeScene {
     /// Detailed/look meshes already decoded, by (game mesh hash, looks):
     /// a mesh sent again swaps at once.
     hd_ready: HashMap<(u64, u32), HdReady>,
+    /// Pack textures' CPU work on worker threads (`crate::tex_prep`).
+    pub(crate) tex_prep: crate::tex_prep::TexPrep,
 }
 
 /// A game texture a native draw uses: from the texture table (loaded once
@@ -271,6 +296,41 @@ pub(crate) struct ParallaxTex {
     texels: Vec<u32>,
     /// From a texture pack's `_height` map (else derived from the colour).
     from_pack: bool,
+}
+
+impl ParallaxTex {
+    pub(crate) fn w(&self) -> u32 {
+        self.w
+    }
+    pub(crate) fn h(&self) -> u32 {
+        self.h
+    }
+    pub(crate) fn texels(&self) -> &[u32] {
+        &self.texels
+    }
+    pub(crate) fn from_pack(&self) -> bool {
+        self.from_pack
+    }
+}
+
+/// A game texture's parallax variant: colour + height (from the pack's
+/// `_height` map when `rep` has one, else derived from the colour). None:
+/// the texture is not opaque (no variant). Any thread (`crate::tex_prep`).
+pub(crate) fn make_parallax(t: &sor_gs::tex::Texture, rep: Option<&sor_gs::tex::Replacement>) -> Option<ParallaxTex> {
+    use sor_native::parallax as px;
+    if !px::opaque(&t.texels) {
+        return None;
+    }
+    let pack = rep.and_then(|r| {
+        let hm = r.maps.iter().find(|mm| mm.kind == "height")?;
+        let opaque_colour: Vec<u32> = r.texels.iter().map(|&c| (c & 0x00ff_ffff) | 0x8000_0000).collect();
+        let h = px::soften(r.width, r.height, &px::pack_height(hm.width, hm.height, &hm.texels, r.width, r.height));
+        Some(ParallaxTex { id: px::variant_id(r.id), w: r.width, h: r.height, texels: px::pack(&opaque_colour, &h), from_pack: true })
+    });
+    Some(pack.unwrap_or_else(|| {
+        let h = px::soften(t.width, t.height, &px::derive_height(t.width, t.height, &t.texels));
+        ParallaxTex { id: px::variant_id(t.id), w: t.width, h: t.height, texels: px::pack(&t.texels, &h), from_pack: false }
+    }))
 }
 
 /// Frames a native texture may go undrawn before it is dropped.
@@ -424,9 +484,10 @@ impl Renderer {
         let frame = self.frame;
         // Detailed meshes read meanwhile (also while no native frame comes).
         self.hd_take_finished();
+        self.scene.tex_prep.pump(frame);
         if std::env::var_os("SOR_RENDER_STATS").is_some() {
             if let Some(line) = self.scene.loads.stats_line() {
-                eprintln!("{line}");
+                eprintln!("{line}, texture prep waiting {}", self.scene.tex_prep.busy());
             }
         }
         if frame % 300 == 0 && self.ui_native.lists > 0 && std::env::var_os("SOR_RENDER_STATS").is_some() {
@@ -1053,6 +1114,63 @@ impl Prep {
 }
 
 impl Renderer {
+    /// `parallax_for`'s variant made on the texture prep threads: None
+    /// while it is being made (or the frame has no budget left; no relief
+    /// until then), else what `parallax` keeps for `id` (None: no variant).
+    /// Ray tracing's copy and a pack variant's levels are made there too
+    /// and handed over here.
+    #[allow(clippy::type_complexity)]
+    fn parallax_prepared(&mut self, id: u64, tex0: u64, ctx: &NativeCtx, mem: &LocalMemory, frame: u64) -> Option<Option<std::sync::Arc<ParallaxTex>>> {
+        use crate::tex_prep::{Done, Job, Kind, Source};
+        let t = self.scene.game_texture(tex0, None, ctx, mem)?;
+        let rep = self.texture_replacer.as_mut().and_then(|r| r.replace(&t));
+        if rep.is_none() && self.texture_replacer.as_mut().is_some_and(|tr| tr.pending(t.id)) {
+            // The pack (maybe with a height map) is still being read.
+            return None;
+        }
+        let src = Source::new(rep.as_ref());
+        if !self.scene.tex_prep.is_ready(Kind::Parallax, id, &src) {
+            let game = match &t {
+                GameTex::Table(a) => a.clone(),
+                GameTex::Gs(g) => std::sync::Arc::new((*g).clone()),
+            };
+            let mips = self.scene.rhi.as_mut().map(|b| b.smooth_textures());
+            let rt = self.scene.rt.as_ref().is_some_and(|g| g.enabled());
+            if self.scene.tex_prep.ask(Kind::Parallax, id, &src, Job::Parallax { game: game.clone(), mips, rt }, frame) {
+                return None;
+            }
+            let d = crate::tex_prep::run(Kind::Parallax, &src, Job::Parallax { game, mips, rt });
+            self.scene.tex_prep.put_back(Kind::Parallax, id, &src, d, frame);
+        }
+        drop(t);
+        if !self.scene.loads.open(frame) {
+            return None;
+        }
+        let t0 = std::time::Instant::now();
+        let Some(Done::Parallax(d)) = self.scene.tex_prep.take(Kind::Parallax, id, &src) else { return None };
+        let v = d.map(|p| {
+            let v = p.tex;
+            if std::env::var_os("SOR_RENDER_STATS").is_some() {
+                eprintln!("parallax: texture {:016x} {}x{} height from {}", id, v.w, v.h, if v.from_pack { "pack" } else { "colour" });
+            }
+            if let (Some(g), Some(pt)) = (self.scene.rt.as_mut(), p.rt) {
+                if g.enabled() && !g.has_texture(v.id) {
+                    g.add_prepared_texture(v.id, pt);
+                }
+            }
+            if let (Some(b), Some(pr)) = (self.scene.rhi.as_mut(), p.rhi.as_ref()) {
+                if !b.has_texture(v.id) {
+                    // False (another mip setting): `parallax_for` uploads it.
+                    let _ = b.upload_pack_texture_prepared(v.id, pr);
+                }
+            }
+            v
+        });
+        self.scene.parallax.insert(id, v.clone());
+        self.scene.loads.charge(frame, crate::hd_load::Load::Pack, t0);
+        Some(v)
+    }
+
     /// Parallax occlusion mapping for a level group (`sor_native::parallax`):
     /// swaps its texture for the variant with the height in alpha (made
     /// once per texture: a pack's `_height` map, else derived from the
@@ -1073,6 +1191,12 @@ impl Renderer {
             None => {
                 // Making the variant costs time: only in a frame with budget
                 // left (no relief until then, nothing kept).
+                if !crate::tex_prep::sync() {
+                    match self.parallax_prepared(id, tex0, ctx, mem, frame) {
+                        Some(v) => v,
+                        None => return,
+                    }
+                } else {
                 if !self.scene.loads.open(frame) {
                     return;
                 }
@@ -1113,14 +1237,18 @@ impl Renderer {
                 self.scene.parallax.insert(id, v.clone());
                 self.scene.loads.charge(frame, crate::hd_load::Load::Pack, t0);
                 v
+                }
             }
         };
         let Some(v) = v else { return };
         let bytes: &[u8] = bytemuck::cast_slice(&v.texels);
         if !self.scene.textures.contains_key(&v.id) {
-            // Ray tracing sees the plain colour (alpha opaque).
-            let plain: Vec<u32> = v.texels.iter().map(|&c| (c & 0x00ff_ffff) | 0x8000_0000).collect();
-            Renderer::rt_texture(&mut self.scene, v.id, v.w, v.h, bytemuck::cast_slice(&plain));
+            // Ray tracing sees the plain colour (alpha opaque); the copy only
+            // when it still needs it (the prepared path added it already).
+            if self.scene.rt.as_ref().is_some_and(|g| g.enabled() && !g.has_texture(v.id)) {
+                let plain: Vec<u32> = v.texels.iter().map(|&c| (c & 0x00ff_ffff) | 0x8000_0000).collect();
+                Renderer::rt_texture(&mut self.scene, v.id, v.w, v.h, bytemuck::cast_slice(&plain));
+            }
             if let Some(rt) = self.scene.rt.as_mut() {
                 rt.alias_texture_maps(v.id, id);
             }
@@ -1643,14 +1771,75 @@ impl Renderer {
                 || sc.rt.as_ref().is_some_and(|rt| rt.enabled() && !rt.has_texture(r.id))
                 || (wgpu_too && sc.backend.as_ref().is_some_and(|be| !be.has_texture(r.id)))
         };
-        if new && !self.scene.loads.open(frame) {
-            return;
+        if new && !crate::tex_prep::sync() {
+            // Levels, cache key and ray tracing's copies are made on the
+            // texture prep threads; the game's texture is drawn until then.
+            if !self.pack_colour_prepared(&r, frame, wgpu_too, t0) {
+                return;
+            }
+        } else {
+            if new && !self.scene.loads.open(frame) {
+                return;
+            }
+            let bytes: &[u8] = bytemuck::cast_slice(&r.texels);
+            let sc = &mut self.scene;
+            Renderer::rt_texture(sc, r.id, r.width, r.height, bytes);
+            if let Some(b) = sc.rhi.as_mut() {
+                if !b.has_texture(r.id) {
+                    b.upload_pack_texture(r.id, r.width, r.height, bytes);
+                }
+            }
+            if wgpu_too {
+                if let Some(be) = sc.backend.as_mut() {
+                    if !be.has_texture(r.id) {
+                        be.upload_texture(r.id, r.width, r.height, bytes);
+                    }
+                }
+            }
+            if new {
+                self.scene.loads.charge(frame, crate::hd_load::Load::Pack, t0);
+            }
         }
+        self.scene.textures.insert(r.id, frame);
+        m.texture = Some(TexRef::Native(r.id));
+    }
+
+    /// `pack_colour` for a texture new to a path, with its CPU work done on
+    /// the texture prep threads: asks for it, or (when it is ready and the
+    /// frame has budget left) copies the prepared buffers out. True: `r`
+    /// is uploaded everywhere it is drawn.
+    fn pack_colour_prepared(&mut self, r: &std::sync::Arc<sor_gs::tex::Replacement>, frame: u64, wgpu_too: bool, t0: std::time::Instant) -> bool {
+        use crate::tex_prep::{Done, Job, Kind, Source};
+        let src = Source::new(Some(r));
+        if !self.scene.tex_prep.is_ready(Kind::Colour, r.id, &src) {
+            let mips = self.scene.rhi.as_mut().filter(|b| !b.has_texture(r.id)).map(|b| b.smooth_textures());
+            let rt = self.scene.rt.as_ref().is_some_and(|g| g.enabled() && !g.has_texture(r.id));
+            let job = Job::Colour { mips, rt };
+            if self.scene.tex_prep.ask(Kind::Colour, r.id, &src, Job::Colour { mips, rt }, frame) {
+                return false;
+            }
+            // No prep thread: done here.
+            let d = crate::tex_prep::run(Kind::Colour, &src, job);
+            self.scene.tex_prep.put_back(Kind::Colour, r.id, &src, d, frame);
+        }
+        if !self.scene.loads.open(frame) {
+            return false;
+        }
+        let Some(Done::Colour { rhi, rt }) = self.scene.tex_prep.take(Kind::Colour, r.id, &src) else { return false };
         let bytes: &[u8] = bytemuck::cast_slice(&r.texels);
         let sc = &mut self.scene;
-        Renderer::rt_texture(sc, r.id, r.width, r.height, bytes);
+        if let Some(g) = sc.rt.as_mut() {
+            if g.enabled() && !g.has_texture(r.id) {
+                match rt {
+                    Some(p) => g.add_prepared_texture(r.id, p),
+                    // Ray tracing came on after the ask.
+                    None => g.add_texture(r.id, r.width, r.height, bytes),
+                }
+            }
+        }
         if let Some(b) = sc.rhi.as_mut() {
-            if !b.has_texture(r.id) {
+            if !b.has_texture(r.id) && !rhi.as_ref().is_some_and(|p| b.upload_pack_texture_prepared(r.id, p)) {
+                // Made for another mip setting (or not asked): as before.
                 b.upload_pack_texture(r.id, r.width, r.height, bytes);
             }
         }
@@ -1661,11 +1850,8 @@ impl Renderer {
                 }
             }
         }
-        sc.textures.insert(r.id, frame);
-        m.texture = Some(TexRef::Native(r.id));
-        if new {
-            self.scene.loads.charge(frame, crate::hd_load::Load::Pack, t0);
-        }
+        self.scene.loads.charge(frame, crate::hd_load::Load::Pack, t0);
+        true
     }
 
     /// Material shading (`SOR_MATERIALS`): hands the native backend the
@@ -1708,6 +1894,34 @@ impl Renderer {
         // (asked again next frame; flat shading meanwhile, as while a pack
         // is still being read).
         let frame = self.frame;
+        if !crate::tex_prep::sync() {
+            // The layers and their levels are made on the texture prep
+            // threads; flat shading until they are uploaded.
+            use crate::tex_prep::{Done, Job, Kind, Source};
+            let src = Source::new(Some(&rep));
+            if !self.scene.tex_prep.is_ready(Kind::Material, key, &src) {
+                if !self.scene.tex_prep.ask(Kind::Material, key, &src, Job::Material, frame) {
+                    let d = crate::tex_prep::run(Kind::Material, &src, Job::Material);
+                    self.scene.tex_prep.put_back(Kind::Material, key, &src, d, frame);
+                }
+                return;
+            }
+            if !self.scene.loads.open(frame) {
+                return;
+            }
+            match self.scene.tex_prep.take(Kind::Material, key, &src) {
+                Some(Done::Material(Some((normal, rmas)))) => {
+                    if let Some(r) = self.scene.rhi.as_mut() {
+                        r.upload_material_prepared(key, &normal, &rmas);
+                    }
+                }
+                // No normal map: nothing to upload, not asked again.
+                Some(_) => self.scene.tex_prep.note_nothing(Kind::Material, key, &src),
+                None => {}
+            }
+            self.scene.loads.charge(frame, crate::hd_load::Load::Pack, t0);
+            return;
+        }
         if !self.scene.loads.open(frame) {
             return;
         }

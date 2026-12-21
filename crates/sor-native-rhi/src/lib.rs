@@ -587,6 +587,27 @@ fn nonempty(data: &[u8], min: usize) -> Vec<u8> {
     }
 }
 
+/// A pack texture or material layer with its CPU work done beforehand, on
+/// any thread ([`prepare_rgba`]): its mip levels and texture-cache key.
+/// The backends' `*_prepared` uploads then only copy it out.
+pub struct PreparedRgba {
+    pub width: u32,
+    pub height: u32,
+    pub mips: bool,
+    pub layer: sor_texcomp::Layer,
+    /// `sor_texcomp::key` when the texture can be compressed.
+    pub key: Option<u64>,
+    /// [`texture_levels`] of the texels.
+    pub levels: Vec<(u32, u32, Vec<u8>)>,
+}
+
+/// Builds `rgba`'s levels (`mips`: the full chain) and cache key.
+pub fn prepare_rgba(layer: sor_texcomp::Layer, width: u32, height: u32, rgba: &[u8], mips: bool) -> PreparedRgba {
+    // Same key and levels as the plain uploads make (whole slice).
+    let key = (sor_texcomp::eligible(width, height) && rgba.len() >= (width * height * 4) as usize).then(|| sor_texcomp::key(layer, width, height, rgba, mips));
+    PreparedRgba { width, height, mips, layer, key, levels: texture_levels(width, height, rgba, mips) }
+}
+
 /// RGBA8 levels for a texture: level 0, then (with mips) the 2x2 box
 /// filtered chain the wgpu backend builds.
 pub fn texture_levels(width: u32, height: u32, rgba: &[u8], mips: bool) -> Vec<(u32, u32, Vec<u8>)> {

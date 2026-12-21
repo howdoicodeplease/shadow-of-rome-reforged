@@ -300,7 +300,9 @@ fn paint(
     let ms = |v: f32| format!("{v:.1} ms");
     if matches!(level, Level::Compact | Level::Full) {
         rows.push(Some(("Game (logic)".into(), format!("{:.0} FPS", s.game_fps), fps_colour(s.game_fps))));
-        rows.push(Some(("1% low (game)".into(), format!("{:.0} FPS", s.low1_fps), fps_colour(s.low1_fps))));
+        rows.push(Some(("1% / 0.1% low (game)".into(), format!("{:.0} / {:.0} FPS", s.low1_fps, s.low01_fps), fps_colour(s.low01_fps))));
+        rows.push(Some(("1% / 0.1% low (shown)".into(), format!("{:.0} / {:.0} FPS", s.shown_low1_fps, s.shown_low01_fps), fps_colour(s.shown_low01_fps))));
+        rows.push(Some(("Missed ticks (20 s)".into(), format!("{}", s.missed_ticks), if s.missed_ticks == 0 { TEXT } else { fps_colour(30.0) })));
         rows.push(Some(("CPU (game)".into(), ms(s.sim_ms), TEXT)));
         let gpu = match s.gpu_ms {
             Some(g) => ms(g),
@@ -630,6 +632,10 @@ mod tests {
             frame_ms: 16.7,
             game_fps: 59.8,
             low1_fps: 52.3,
+            low01_fps: 41.0,
+            missed_ticks: 2,
+            shown_low1_fps: 50.1,
+            shown_low01_fps: 40.2,
             sim_ms: 4.2,
             handoff_ms: 0.3,
             vu1_ms: 1.4,

@@ -46,6 +46,7 @@ mod post_misc;
 mod post_glow;
 mod native_scene;
 mod hd_load;
+mod tex_prep;
 
 
 /// Foliage wind and denser grass on or off (F1 > Display > "Foliage wind

@@ -520,6 +520,41 @@ impl Dx12Native {
         }
     }
 
+    /// [`Self::upload_pack_texture`] with the CPU work done beforehand
+    /// ([`crate::prepare_rgba`] on another thread): only copies it out.
+    /// False (nothing done): `p` was made for another mip setting.
+    pub fn upload_pack_texture_prepared(&mut self, key: u64, p: &crate::PreparedRgba) -> bool {
+        if p.mips != self.prep.smooth_textures || p.levels.is_empty() {
+            return false;
+        }
+        match self.pack.take_prepared(crate::packtex::Slot::Texture(key), p, true) {
+            Some(c) => {
+                let img = self.bc_image(&c, "pack texture (bc7)");
+                self.put_texture(key, img, p.width, p.height);
+            }
+            None => {
+                let img = self.rgba_image(&p.levels, "pack texture");
+                self.put_texture(key, img, p.width, p.height);
+            }
+        }
+        true
+    }
+
+    /// [`Self::upload_material`] with both layers prepared beforehand
+    /// ([`crate::prepare_rgba`], mips on).
+    pub fn upload_material_prepared(&mut self, key: u64, normal: &crate::PreparedRgba, rmas: &crate::PreparedRgba) {
+        use crate::packtex::Slot;
+        let make = |me: &mut Self, slot: Slot, p: &crate::PreparedRgba, name: &str| match me.pack.take_prepared(slot, p, true) {
+            Some(c) => me.bc_image(&c, name),
+            None => me.rgba_image(&p.levels, name),
+        };
+        let pair = (make(self, Slot::Normal(key), normal, "material normal"), make(self, Slot::Rmas(key), rmas, "material rmas"));
+        if let Some((a, b)) = self.materials.insert(key, pair) {
+            self.forget_material(key);
+            self.slots[self.cur].garbage.images.extend([a, b]);
+        }
+        self.prep.material_maps.insert(key);
+    }
     fn put_texture(&mut self, key: u64, img: Image, width: u32, height: u32) {
         if let Some(old) = self.textures.insert(key, img) {
             self.forget_image(old.raw.as_raw() as usize);
