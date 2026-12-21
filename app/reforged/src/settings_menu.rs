@@ -5032,7 +5032,7 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::Shape2d => "True shape keeps the HUD, menus and movies as the game drew them, with bars beside 4:3 screens. Stretched fills the screen.".into(),
         Item::Fov => "How much of the scene the camera shows. Only the picture changes; the game's own camera is not touched.".into(),
         Item::Menus => "16:9 pictures draws the title, menus, briefings and other 2D screens from 16:9 versions of their pictures (wide-art folder, or a mod's), so they fill the screen like the game; screens without one use Fill screen. Fill screen keeps them their shape in the middle with the sides carrying on their edges softly. Original 4:3 shows black bars at the sides.".into(),
-        Item::Movies => "HD plays the upscaled movies Enhance.bat made (the original where a movie has none yet). Original plays the game's own movies, decoded straight to the graphics card and drawn smoothly at your resolution. PS2 way decodes them into game memory as the PS2's video chip did and copies them to the screen pixel for pixel.".into(),
+        Item::Movies => "HD plays the upscaled movies the launcher's Upscale movies extra made (the original where a movie has none yet). Original plays the game's own movies, decoded straight to the graphics card and drawn smoothly at your resolution. PS2 way decodes them into game memory as the PS2's video chip did and copies them to the screen pixel for pixel.".into(),
         Item::TitleScreen => "Modern 16:9 draws the title screen at your screen's resolution: the picture fills a wide screen from the first frame, \"Shadow of Rome\" is drawn as sharp metal letters, and the menu lines are spaced so they never overlap. Original shows the game's own title (its 4:3 picture and sprite menu).".into(),
         Item::Cutscenes => "Wide shows in-game cutscenes as wide as the screen. Original 4:3 keeps the game's framing, with bars at the sides.".into(),
         Item::Text => "Crisp redraws the game's text with a sharp font at any size. F8 also switches.".into(),
@@ -5043,12 +5043,12 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::FpsCap => "Most frames shown a second (0 = no cap). The game itself always runs at 60; frames in between are drawn from the newest camera. With G-Sync/FreeSync, set it a few fps under the screen's refresh rate.".into(),
         Item::AntiAliasing => "Smooths jagged edges and shimmer on characters and levels by blending each frame with the last ones (the HUD and text stay sharp). TAA works on any GPU at your screen's resolution. DLSS (NVIDIA AI; needs an RTX GPU and a build with DLSS), AMD FSR (FSR 4 on Radeon GPUs that have it, FSR 3.1 on any other GPU including Steam Deck), Intel XeSS (best on Intel Arc, also runs on other GPUs) and the built-in FSR 1 (any GPU) can also draw the 3D at a lower resolution and upscale it: see Upscaling. Off shows the original picture.".into(),
         Item::Sharpening => "Gives back fine detail after anti-aliasing (TAA, DLSS or FSR), which blends frames and softens the picture a little. 0% is off; around 50% suits most screens; higher looks crisper but can add halos on edges. The HUD and text are never sharpened.".into(),
-        Item::FrameGen => "NVIDIA DLSS frame generation: the GPU adds 1 to 3 made-up frames after each real one, for a much higher frame rate on RTX 40 and 50 cards. Turns TAA on (it needs motion vectors) and VSync off, and replaces In-between frames while on. Needs the Streamline SDK files (Build.bat copies them) and takes effect at the next start.".into(),
+        Item::FrameGen => "NVIDIA DLSS frame generation: the GPU adds 1 to 3 made-up frames after each real one, for a much higher frame rate on RTX 40 and 50 cards. Turns TAA on (it needs motion vectors) and VSync off, and replaces In-between frames while on. Needs NVIDIA's Streamline files next to the exe (sl.*.dll, nvngx_dlssg.dll) and takes effect at the next start.".into(),
         Item::Upscaling => "With DLSS or FSR: the resolution the 3D is drawn at before it is upscaled to your screen. Lower is faster; Native draws at full resolution (DLSS: DLAA, the sharpest). Menus always use your screen's resolution.".into(),
         Item::BloodPools => "How many pools of blood stay on floors and walls before the oldest fades. The PS2 game keeps 64. Only the picture changes, but fades come later, so later random rolls differ from the original. Original keeps the game exactly as it was.".into(),
         Item::DrawDistance => "Keeps characters and objects in full detail further away, and draws models and level parts that the game would drop in the distance. 2x doubles every distance. Only the picture changes: the game, its AI and saves run exactly as before. Original uses the PS2's distances; the Original effects preset sets it back.".into(),
         Item::Sky => "Physical redraws the sky as real air would light it: blue overhead, pale at the horizon, warm near a low sun, with a sun disk and slowly drifting clouds. Blend keeps the game's painted clouds over the new sky. Both are matched to each stage's own sky brightness, so dusk and night stay dark. Original is the game's sky; the Original effects preset sets it back. Needs the Vulkan or Direct3D 12 renderer.".into(),
-        Item::Textures => "Remastered draws every texture 4x sharper, upscaled on your PC by a model trained on game textures (Enhance.bat, option 3). Enhanced is the first upscale (Real-ESRGAN). Textures the chosen set lacks fall back to the next one. Original is the game's own; the Original effects preset sets it back.".into(),
+        Item::Textures => "Remastered draws every texture 4x sharper, upscaled on your PC by a model trained on game textures (for now made with the developer tool Enhance.bat, option 3). Enhanced is the first upscale (Real-ESRGAN), made by the launcher's Generate enhanced textures extra. Textures the chosen set lacks fall back to the next one. Original is the game's own; the Original effects preset sets it back.".into(),
         Item::TextureEdges => "Smooth hides the seams where textures meet: material shading no longer lights a thin ridge along every texture's edge, Enhanced/Remastered textures that repeat (sand floors, walls) are joined back up where each copy meets the next, and the rest blend their outermost texels back to the game's own colour so neighbouring textures line up again. Only a texture's border changes. Colours switch at once; material shading and ray tracing pick it up the next time the game starts. Original uses the texture packs exactly as they are; the Original effects preset sets it back.".into(),
         Item::ShadowOverlap => "Merge stops a character's shadow from darkening ground that is already in a building's shade, so shadows don't double up. Original darkens it twice, as the PS2 did. Native renderer only; the Original effects preset sets it back.".into(),
         Item::FullFont => "Where the game's messages are reworded for the PC (save folder instead of memory card, keyboard keys instead of PS2 buttons), the new words may use every letter of the game's font. List only uses just the letters that message list already contains, so some messages keep their PS2 wording (how the port worked before). Applies to messages loaded after the change.".into(),
@@ -5071,9 +5071,9 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::StrandHair => "Hair gets fine strands and the two shiny highlights real hair has, running the way the hair is painted. Only the picture changes. Part of Material shading: needs it on.".into(),
         Item::SkinBlood => "Wet, dark red blood spreads over a fighter's skin as they lose life, the player and enemies alike, stronger on Heavy. Only the picture changes. Part of Material shading: needs it on.".into(),
         Item::Sweat => "A damp sheen on skin that catches the light, stronger on Heavy. Part of Material shading: needs it on.".into(),
-        Item::CharacterLook(_) => "Draws this enemy or NPC (named by its folder in extracted\\models\\enemies-and-npcs) as a model you imported with Import character.bat, everywhere it appears. Original is the game's. Only the picture changes: animations, hits and gameplay stay the game's. Native renderer only.".into(),
-        Item::AgrippaLook => "Draws Agrippa as a model you imported with Import character.bat (any rigged human model: glTF, GLB or VRM), fitted to the game's skeleton, in every outfit. Original is the game's Agrippa. Only the picture changes: animations, hits and gameplay stay the game's. Native renderer only.".into(),
-        Item::OctavianusLook => "Female draws Octavianus as a woman in every outfit: a remade figure and face on the same skeleton and animations, with a Roman hairstyle (mods\\octavianus-female). Male is the game's Octavianus. Models you imported with Import character.bat follow. Only the picture changes; the story, voice and gameplay stay as they are. Native renderer only.".into(),
+        Item::CharacterLook(_) => "Draws this enemy or NPC (named by its folder in extracted\\models\\enemies-and-npcs) as a model you imported (Game > Modding > Import character model), everywhere it appears. Original is the game's. Only the picture changes: animations, hits and gameplay stay the game's. Native renderer only.".into(),
+        Item::AgrippaLook => "Draws Agrippa as a model you imported (Game > Modding > Import character model; any rigged human model: glTF, GLB or VRM), fitted to the game's skeleton, in every outfit. Original is the game's Agrippa. Only the picture changes: animations, hits and gameplay stay the game's. Native renderer only.".into(),
+        Item::OctavianusLook => "Female draws Octavianus as a woman in every outfit: a remade figure and face on the same skeleton and animations, with a Roman hairstyle (mods\\octavianus-female). Male is the game's Octavianus. Models you imported (Game > Modding > Import character model) follow. Only the picture changes; the story, voice and gameplay stay as they are. Native renderer only.".into(),
         Item::HdModels => "Draws the high-detail versions of characters and props that mods bring (remade models in a mod's hd-models folder, built with sor-extract --hd) in place of the game's own. Only the picture changes: the game loads, animates and plays with its original models. Native renderer only.".into(),
         Item::BloodLook => "Realistic: blood on the ground lies on the real surface (over bumps in the sand, down steps, on slopes) instead of flat squares floating over it, with rounded liquid edges. Fresh blood is wet and glossy dark red and catches the light; it dries to a matte brown over a few minutes. Original: the game's own flat splats. Only the picture changes. Needs the Vulkan or Direct3D 12 renderer.".into(),
         Item::Footprints => "Feet press prints into sand as people walk and run, and a body that falls leaves its outline. Prints fade after about a minute and a half. Only the picture changes; the game is the same. Needs the Vulkan or Direct3D 12 renderer.".into(),
@@ -5081,7 +5081,7 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::WetSurfaces => "Wet ground: Damp makes stone, marble and sand darker and glossy, Puddles adds standing water that mirrors the scene and the sky, Rain adds ripples on top. Reflections come from the screen (and ray tracing, when on). Needs the Vulkan or Direct3D 12 renderer.".into(),
         Item::VolumetricLight => "Sunlit fog that shadows fall through: light shafts from behind pillars, walls and people, haze that hangs near the ground. With ray tracing on the shadows in the fog are ray traced; otherwise they come from the screen. Light is subtle, Heavy a misty morning. Needs the Vulkan or Direct3D 12 renderer.".into(),
         Item::CloudShadows => "Slow-moving shadows of clouds drifting over the ground and walls outdoors, and the same clouds dimming the light in the fog. Needs the Vulkan or Direct3D 12 renderer.".into(),
-        Item::Materials => "Shades characters, weapons, floors and walls with full materials: bumps from normal maps, soft light through skin (subsurface scattering), shine on metal, leather and stone, and darker cracks. Needs the material pack from Make materials.bat and the Vulkan or DX12 renderer. Off draws them exactly as the game does; the Original effects preset turns it off.".into(),
+        Item::Materials => "Shades characters, weapons, floors and walls with full materials: bumps from normal maps, soft light through skin (subsurface scattering), shine on metal, leather and stone, and darker cracks. Needs the material pack (for now made with the developer tool Make materials.bat) and the Vulkan or DX12 renderer. Off draws them exactly as the game does; the Original effects preset turns it off.".into(),
         Item::Parallax => "Gives floors and walls real depth: sand, stone and brick show relief that shifts with the camera (parallax occlusion mapping). Uses a texture pack's height maps, or reads them from the textures. Native renderer only; the Original effects preset turns it off.".into(),
         Item::PathTracing => "Lights the 3D with path tracing: the sun, torches and other lights cast real shadows from everything, light bounces between surfaces and shiny parts get traced reflections. It replaces the game's own lighting, so it looks less like the original. Needs a GPU with ray tracing; heavy. Turning it on sets anti-aliasing to DLSS and upscaling to Performance: with anti-aliasing Off or TAA it traces every pixel of the full screen, about 4x slower. Off keeps the original lighting.".into(),
         Item::SkinScattering => "Path tracing lets light soak into skin and come out a little further on: for each skin pixel it traces short rays to nearby points on the surface, with red travelling furthest, as in real skin. Shadow edges on faces and arms turn soft and warm (light shining through thin parts like ears is not done yet). On: real skin's distances. Strong: three times further, which shows more at the game's camera distances. Needs the skin maps of the material pack (mods\\pbr-materials). With regular ray tracing (path tracing off) skin gets the same soft, warm shadow edges from the traced shadows, and is shaded as rough skin, never as metal. Off: skin lit like any other surface.".into(),
@@ -5991,5 +5991,90 @@ mod tests {
         enc.set_color(png::ColorType::Rgba);
         enc.set_depth(png::BitDepth::Eight);
         enc.write_header().unwrap().write_image_data(&img).unwrap();
+    }
+
+    /// Writes the settings reference (README.md, between the settings
+    /// markers) from the menu
+    /// itself: every tab, group and row with its choices, default and help.
+    /// `cargo test -p reforged --release settings_reference -- --ignored`
+    #[test]
+    #[ignore]
+    fn settings_reference() {
+        let (mut d, mut c) = fixture("reference");
+        let mut po = PadOptions::default();
+        let mut m = SettingsMenu::new();
+        m.show(vec![(1920, 1080)], (1920, 1080), false, 3);
+        let mut out = String::new();
+        out.push_str("\nEvery row of the in-game settings menu (**F1**), tab by tab, with the\ngame's own description. \"Default\" is what a fresh install starts with.\nEvery row can be found with the search box at the top of the menu.\n\n<!-- Generated from the menu's code: cargo test -p reforged settings_reference -- --ignored -->\n");
+        let mut toc = String::from("\n");
+        let mut body = String::new();
+        for &tab in ORDER.iter() {
+            let name = TABS[tab];
+            toc.push_str(&format!("- [{name}](#{}-tab)\n", name.to_lowercase()));
+            body.push_str(&format!("\n### {name} tab\n"));
+            for it in items(tab) {
+                if let Item::Header(h) = it {
+                    body.push_str(&format!("\n**{h}**\n\n"));
+                    continue;
+                }
+                let (mut d2, mut c2) = fixture("reference-row");
+                let mut po2 = PadOptions::default();
+                let mut ctx = Ctx { display: &mut d2, controls: &mut c2, pad: &mut po2, device: None };
+                let label = label(it, None);
+                // Paths of this test run and the choices this build lacks
+                // (DLSS, FSR, XeSS libraries) are said as a player sees them.
+                let tidy = |v: String| -> String {
+                    let mut v = v;
+                    if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.display().to_string())) {
+                        v = v.replace(&format!("{dir}/"), "the game folder's ").replace(&dir, "the game folder");
+                    }
+                    for cut in [" (not in this build: FSR)", " (not in this build)", " (library missing: FSR 1)"] {
+                        v = v.replace(cut, "");
+                    }
+                    v
+                };
+                let first = tidy(value(it, &ctx, &[], (1920, 1080)));
+                let first = if first.starts_with('(') { String::new() } else { first };
+                let help = tidy(help(it, &ctx));
+                let mut choices = vec![first.clone()];
+                let mut m2 = SettingsMenu::new();
+                m2.show(vec![(1920, 1080)], (1920, 1080), false, tab);
+                for _ in 0..40 {
+                    let _ = m2.adjust(it, 1, &mut ctx);
+                    let v = tidy(value(it, &ctx, &[], (1920, 1080)));
+                    if v == first || choices.contains(&v) {
+                        break;
+                    }
+                    choices.push(v);
+                }
+                let ch = if choices.len() > 12 {
+                    format!("{} ... {}", choices[..3].join(", "), choices.last().unwrap())
+                } else {
+                    choices.join(" / ")
+                };
+                body.push_str(&format!("- **{label}**"));
+                if !first.is_empty() {
+                    body.push_str(&format!(" (default: {first}"));
+                    if choices.len() > 1 {
+                        body.push_str(&format!("; choices: {ch}"));
+                    }
+                    body.push(')');
+                }
+                if !help.is_empty() {
+                    body.push_str(&format!(": {}", help.replace('\n', " ")));
+                }
+                body.push('\n');
+            }
+        }
+        let _ = (&mut m, &mut d, &mut c, &mut po);
+        out.push_str(&toc);
+        out.push_str(&body);
+        // Goes into README.md between the settings markers.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../README.md");
+        let readme = std::fs::read_to_string(&path).unwrap();
+        let (a, b) = ("<!-- settings:begin -->", "<!-- settings:end -->");
+        let (Some(i), Some(j)) = (readme.find(a), readme.find(b)) else { panic!("README.md lacks the settings markers") };
+        let new = format!("{}{a}\n{out}\n{}", &readme[..i], &readme[j..]);
+        std::fs::write(path, new).unwrap();
     }
 }
