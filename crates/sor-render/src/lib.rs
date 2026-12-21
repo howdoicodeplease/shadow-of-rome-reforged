@@ -1970,6 +1970,11 @@ impl Renderer {
                                     "pc: gs-path draw {i} in a pc tick: fbp {:#x} fbw {} psm {:#x} fbmsk {:#x} tme {} tex {:#x} kind {:?} n {} hud {} path {} effect list {}",
                                     d.state.frame.fbp(), d.state.frame.fbw(), d.state.frame.psm(), d.state.frame.fbmsk(), d.state.tme, d.state.tex0.tbp0(), d.kind, d.vertices.len(), self.ui.route, d.path, self.efx.idx.contains(&i)
                                 );
+                                eprintln!(
+                                    "pc:   tex0 {:#x} abe {} alpha {:#x} test {:#x} zbuf {:#x} scissor {:?} fx {:?} v {:?}",
+                                    d.state.tex0.0, d.state.abe, d.state.alpha.0, d.state.test.0, d.state.zbuf.0, d.state.scissor, crate::effects::classify(d),
+                                    d.vertices.iter().take(2).map(|v| (v.x, v.y, v.s, v.t, v.rgba)).collect::<Vec<_>>()
+                                );
                             }
                         }
                     }

@@ -481,9 +481,10 @@ impl Renderer {
                             if p.id() == 6 && l.stretch != [1.0, 1.0] {
                                 return Err("post effect anti-flicker");
                             }
-                            // Edge detect: the picture went black in the
-                            // arena with every effect on (not found yet).
-                            if p.id() == 2 && std::env::var_os("SOR_PC_EDGE").is_none() {
+                            // Edge detect stays on the PC path (Dec 21: no
+                            // black picture with it on NVIDIA DX12 or lavapipe;
+                            // `SOR_PC_EDGE=0` drops those ticks back as before).
+                            if p.id() == 2 && std::env::var("SOR_PC_EDGE").is_ok_and(|v| v == "0") {
                                 return Err("post effect edge detect");
                             }
                             // SOR_PC_NOT_POST=2,6: those effects keep the tick
