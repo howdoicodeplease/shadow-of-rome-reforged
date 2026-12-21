@@ -132,8 +132,10 @@ fn material_shade(i: VOut) -> vec4<f32> {
     }
     // Sweat: skin (the subsurface map) gets a damp, sharper sheen.
     let skin = select(clamp(m.a, 0.0, 1.0), 0.0, special);
-    rough = mix(rough, 0.15, M.extra.y * skin * 0.85);
-    spec_k *= 1.0 + M.extra.y * skin * 2.5;
+    // (A satin film, not glass: at 0.15 roughness with a 3.5x highlight
+    // every bump of the skin's normal map lit up as a white speck.)
+    rough = mix(rough, max(rough * 0.6, 0.3), M.extra.y * skin);
+    spec_k *= 1.0 + M.extra.y * skin * 0.8;
 
     var tc = textureSample(tex, samp, uv).rgb; // 0..1, the game's colour
     // Blood: wet, dark red patches that spread as the character is hurt;
@@ -145,11 +147,11 @@ fn material_shade(i: VOut) -> vec4<f32> {
         // Not on blades and other metal.
         let blood = smoothstep(edge, edge + 0.08, nz) * mix(0.5, 1.0, skin) * min(hurt * 3.0, 1.0) * (1.0 - smoothstep(0.2, 0.5, metal));
         // Darker in the middle of a patch, brighter wet red at its edges.
-        let red = mix(vec3(0.42, 0.03, 0.02), vec3(0.22, 0.01, 0.01), smoothstep(edge + 0.05, edge + 0.3, nz));
-        tc = mix(tc, red, blood * 0.9);
-        rough = mix(rough, 0.22, blood);
+        let red = mix(vec3(0.3, 0.025, 0.015), vec3(0.2, 0.01, 0.01), smoothstep(edge + 0.05, edge + 0.3, nz));
+        tc = mix(tc, red, blood * 0.85);
+        rough = mix(rough, 0.32, blood);
         sss = sss * (1.0 - 0.7 * blood);
-        spec_k *= 1.0 + blood * 0.6;
+        spec_k *= 1.0 + blood * 0.3;
     }
     // Strand hair: the painted hair gets fine strands running the way
     // sor-matgen found the texture's streaks run, and the two highlights
@@ -182,7 +184,13 @@ fn material_shade(i: VOut) -> vec4<f32> {
     }
     let v = normalize(M.eye.xyz - wp);
     let n_dot_v = max(dot(n, v), 1e-4);
-    let a = rough * rough;
+    // Specular anti-aliasing (Tokuyoshi and Kaplanyan): where the normal
+    // turns faster than a pixel can show (a normal map seen small or at a
+    // glance), the highlight is widened to match, so it shades as a sheen
+    // instead of glittering pixels that flicker as the camera moves.
+    let dn = vec2(dot(dpdx(n), dpdx(n)), dot(dpdy(n), dpdy(n)));
+    let kappa = min(0.5 * (dn.x + dn.y), 0.18);
+    let a = sqrt(clamp(rough * rough * rough * rough + kappa, 0.0, 1.0));
     let f0 = mix(vec3(0.04), tc, metal);
 
     // Ambient: the game's fourth term (lv row 3, usually just the
@@ -212,7 +220,9 @@ fn material_shade(i: VOut) -> vec4<f32> {
         // through thin parts (ears, fingers) from behind.
         let w = 0.5 * sss;
         let wrapped = max((raw + w * len) / (1.0 + w), 0.0);
-        let back = pow(clamp(dot(v, -l), 0.0, 1.0), 4.0) * 0.25 * sss;
+        // Light through from behind only at thin edges (the outline seen
+        // against the light), not over a whole back or arm.
+        let back = pow(clamp(dot(v, -l), 0.0, 1.0), 4.0) * 0.25 * sss * (1.0 - n_dot_v) * (1.0 - n_dot_v);
         diffuse += col * (lit + (wrapped - lit + back * len) * tint) * (1.0 - metal);
         // Specular.
         let n_dot_l = dot(n, l);
