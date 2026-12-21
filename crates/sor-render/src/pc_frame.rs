@@ -156,6 +156,9 @@ pub(crate) struct PcFrame {
     pub ticks: u64,
     pub fallbacks: std::collections::BTreeMap<&'static str, u64>,
     pub replays: u64,
+    /// Stats: GS draws drawn with the GS emulation shader inside PC ticks
+    /// (the display copy not counted). Audit item 2: must stay 0.
+    pub gs_draws: u64,
     /// `pc_slot_report` reports per (frame, label).
     pub dbg_count: HashMap<(u64, String), u32>,
     /// The internal scale each picture slot was made at: a change of
@@ -1165,7 +1168,13 @@ impl Renderer {
     /// The stats line's part.
     pub(crate) fn pc_stats(&self) -> String {
         let fb: Vec<String> = self.pc.fallbacks.iter().map(|(k, n)| format!("{k} {n}")).collect();
-        format!("pc frame: {} ticks, {} between, original: {}", self.pc.ticks, self.pc.replays, if fb.is_empty() { "-".into() } else { fb.join(", ") })
+        format!(
+            "pc frame: {} ticks, {} between, original: {}; gs-path draws in pc ticks {}",
+            self.pc.ticks,
+            self.pc.replays,
+            if fb.is_empty() { "-".into() } else { fb.join(", ") },
+            self.pc.gs_draws
+        )
     }
 }
 
