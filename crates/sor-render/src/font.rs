@@ -136,7 +136,10 @@ impl FontSwap {
 
     /// The high-resolution copy for `t` if it is the game's font sheet.
     pub fn hires(&mut self, t: &Texture) -> Option<Arc<HiRes>> {
-        if t.width == 256 && (t.height == 256 || t.height == 128) && matches!(t.tex0.psm(), psm::T8 | psm::T8H) {
+        // The HUD sheets: 8-bit (title words, "Salvos!", "Total") and the
+        // 4-bit letter sheet of the bonus names.
+        let hud_psm = matches!(t.tex0.psm(), psm::T8 | psm::T8H) || (t.height == 256 && matches!(t.tex0.psm(), psm::T4 | psm::T4HL | psm::T4HH));
+        if t.width == 256 && (t.height == 256 || t.height == 128) && hud_psm {
             if let Some(c) = self.cache.get(&t.id) {
                 return c.clone();
             }

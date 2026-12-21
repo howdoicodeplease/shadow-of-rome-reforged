@@ -105,7 +105,153 @@ const TOTAL: Sheet = Sheet {
     ],
 };
 
-const SHEETS: [&Sheet; 2] = [&SALVOS, &TOTAL];
+/// The HUD's letter sheet (256x256, 4-bit): capitals A to Z in six sizes,
+/// digits, "( ) ? ! & - + /" and the words "KEY" and "RUDIS". The arena's
+/// bonus and combo names ("First Strike", "Hit Fury", "Rest In Peace")
+/// are set letter by letter from it. Each letter is its own group, its
+/// area its fill box grown by the outline and cut halfway to a
+/// neighbour's; the two words are one group each, their letters touching.
+/// The big "1"s are serif capital I's on the sheet, so they are drawn as I.
+const LETTERS: Sheet = Sheet {
+    width: 256,
+    height: 256,
+    groups: &[
+        Group { area: (0, 2, 10, 13), glyphs: &[(2, 4, 8, 11, 'A')] },
+        Group { area: (16, 2, 26, 13), glyphs: &[(18, 4, 24, 11, 'B')] },
+        Group { area: (33, 2, 43, 13), glyphs: &[(35, 4, 41, 11, 'C')] },
+        Group { area: (48, 2, 59, 13), glyphs: &[(50, 4, 57, 11, 'D')] },
+        Group { area: (64, 2, 73, 13), glyphs: &[(66, 4, 71, 11, 'E')] },
+        Group { area: (80, 2, 89, 13), glyphs: &[(82, 4, 87, 11, 'F')] },
+        Group { area: (96, 2, 107, 13), glyphs: &[(98, 4, 105, 11, 'G')] },
+        Group { area: (112, 2, 122, 13), glyphs: &[(114, 4, 120, 11, 'H')] },
+        Group { area: (129, 2, 135, 13), glyphs: &[(131, 4, 133, 11, 'I')] },
+        Group { area: (136, 1, 144, 15), glyphs: &[(138, 3, 142, 13, 'J')] },
+        Group { area: (144, 2, 155, 13), glyphs: &[(146, 4, 153, 11, 'K')] },
+        Group { area: (161, 2, 170, 13), glyphs: &[(163, 4, 168, 11, 'L')] },
+        Group { area: (176, 2, 189, 13), glyphs: &[(178, 4, 187, 11, 'M')] },
+        Group { area: (192, 2, 203, 13), glyphs: &[(194, 4, 201, 11, 'N')] },
+        Group { area: (208, 1, 221, 13), glyphs: &[(210, 3, 219, 11, 'O')] },
+        Group { area: (225, 1, 234, 13), glyphs: &[(227, 3, 232, 11, 'P')] },
+        Group { area: (240, 1, 252, 14), glyphs: &[(242, 3, 250, 12, 'Q')] },
+        Group { area: (0, 17, 11, 29), glyphs: &[(2, 19, 9, 27, 'R')] },
+        Group { area: (16, 17, 26, 29), glyphs: &[(18, 19, 24, 27, 'S')] },
+        Group { area: (32, 17, 42, 29), glyphs: &[(34, 19, 40, 27, 'T')] },
+        Group { area: (49, 17, 59, 29), glyphs: &[(51, 19, 57, 27, 'U')] },
+        Group { area: (65, 17, 76, 29), glyphs: &[(67, 19, 74, 27, 'V')] },
+        Group { area: (80, 17, 93, 28), glyphs: &[(82, 19, 91, 26, 'W')] },
+        Group { area: (96, 17, 107, 29), glyphs: &[(98, 19, 105, 27, 'X')] },
+        Group { area: (112, 17, 122, 29), glyphs: &[(114, 19, 120, 27, 'Y')] },
+        Group { area: (129, 17, 139, 29), glyphs: &[(131, 19, 137, 27, 'Z')] },
+        Group { area: (144, 17, 151, 31), glyphs: &[(146, 19, 149, 29, '(')] },
+        Group { area: (153, 17, 160, 31), glyphs: &[(155, 19, 158, 29, ')')] },
+        Group { area: (161, 19, 171, 37), glyphs: &[(163, 21, 169, 35, '?')] },
+        Group { area: (177, 20, 184, 37), glyphs: &[(179, 22, 182, 35, '!')] },
+        Group { area: (184, 17, 200, 37), glyphs: &[(186, 19, 198, 35, 'Y')] },
+        Group { area: (208, 17, 225, 37), glyphs: &[(210, 19, 223, 35, 'Z')] },
+        Group { area: (233, 17, 253, 38), glyphs: &[(235, 19, 251, 36, '&')] },
+        Group { area: (1, 32, 10, 38), glyphs: &[(3, 34, 8, 36, '-')] },
+        Group { area: (1, 40, 14, 56), glyphs: &[(3, 42, 12, 54, 'A')] },
+        Group { area: (17, 39, 28, 56), glyphs: &[(19, 41, 26, 54, 'B')] },
+        Group { area: (32, 39, 45, 56), glyphs: &[(34, 41, 43, 54, 'C')] },
+        Group { area: (49, 39, 62, 56), glyphs: &[(51, 41, 60, 54, 'D')] },
+        Group { area: (64, 39, 75, 56), glyphs: &[(66, 41, 73, 54, 'E')] },
+        Group { area: (81, 39, 92, 56), glyphs: &[(83, 41, 90, 54, 'F')] },
+        Group { area: (97, 39, 109, 56), glyphs: &[(99, 41, 107, 54, 'G')] },
+        Group { area: (112, 39, 124, 56), glyphs: &[(114, 41, 122, 54, 'H')] },
+        Group { area: (129, 39, 136, 56), glyphs: &[(131, 41, 134, 54, 'I')] },
+        Group { area: (136, 39, 146, 57), glyphs: &[(138, 41, 144, 55, 'J')] },
+        Group { area: (153, 40, 166, 56), glyphs: &[(155, 42, 164, 54, 'K')] },
+        Group { area: (169, 39, 179, 56), glyphs: &[(171, 41, 177, 54, 'L')] },
+        Group { area: (184, 39, 198, 56), glyphs: &[(186, 41, 196, 54, 'M')] },
+        Group { area: (200, 39, 213, 56), glyphs: &[(202, 41, 211, 54, 'N')] },
+        Group { area: (216, 40, 232, 55), glyphs: &[(218, 42, 230, 53, 'O')] },
+        Group { area: (233, 39, 244, 56), glyphs: &[(235, 41, 242, 54, 'P')] },
+        Group { area: (169, 57, 185, 77), glyphs: &[(171, 59, 183, 75, 'A')] },
+        Group { area: (193, 57, 207, 77), glyphs: &[(195, 59, 205, 75, 'B')] },
+        Group { area: (217, 57, 233, 77), glyphs: &[(219, 59, 231, 75, 'C')] },
+        Group { area: (1, 60, 16, 78), glyphs: &[(3, 62, 14, 76, 'Q')] },
+        Group { area: (16, 60, 30, 76), glyphs: &[(18, 62, 28, 74, 'R')] },
+        Group { area: (33, 64, 43, 80), glyphs: &[(35, 66, 41, 78, 'S')] },
+        Group { area: (48, 63, 61, 80), glyphs: &[(50, 65, 59, 78, 'T')] },
+        Group { area: (65, 63, 77, 80), glyphs: &[(67, 65, 75, 78, 'U')] },
+        Group { area: (81, 63, 95, 80), glyphs: &[(83, 65, 93, 78, 'V')] },
+        Group { area: (97, 64, 114, 80), glyphs: &[(99, 66, 112, 78, 'W')] },
+        Group { area: (121, 64, 133, 80), glyphs: &[(123, 66, 131, 78, 'X')] },
+        Group { area: (137, 63, 149, 80), glyphs: &[(139, 65, 147, 78, 'Y')] },
+        Group { area: (153, 64, 164, 80), glyphs: &[(155, 66, 162, 78, 'Z')] },
+        Group { area: (0, 81, 18, 101), glyphs: &[(2, 83, 16, 99, 'D')] },
+        Group { area: (25, 81, 39, 101), glyphs: &[(27, 83, 37, 99, 'E')] },
+        Group { area: (49, 81, 63, 101), glyphs: &[(51, 83, 61, 99, 'F')] },
+        Group { area: (73, 81, 88, 101), glyphs: &[(75, 83, 86, 99, 'G')] },
+        Group { area: (97, 81, 114, 101), glyphs: &[(99, 83, 112, 99, 'H')] },
+        Group { area: (120, 81, 130, 101), glyphs: &[(122, 83, 128, 99, 'I')] },
+        Group { area: (136, 81, 148, 104), glyphs: &[(138, 83, 146, 102, 'J')] },
+        Group { area: (153, 81, 169, 101), glyphs: &[(155, 83, 167, 99, 'K')] },
+        Group { area: (177, 81, 192, 101), glyphs: &[(179, 83, 190, 99, 'L')] },
+        Group { area: (201, 81, 221, 101), glyphs: &[(203, 83, 219, 99, 'M')] },
+        Group { area: (232, 81, 251, 101), glyphs: &[(234, 83, 249, 99, 'N')] },
+        Group { area: (0, 104, 19, 125), glyphs: &[(2, 106, 17, 123, 'O')] },
+        Group { area: (25, 105, 39, 125), glyphs: &[(27, 107, 37, 123, 'P')] },
+        Group { area: (49, 104, 69, 128), glyphs: &[(51, 106, 67, 126, 'Q')] },
+        Group { area: (80, 104, 97, 125), glyphs: &[(82, 106, 95, 123, 'R')] },
+        Group { area: (105, 104, 119, 125), glyphs: &[(107, 106, 117, 123, 'S')] },
+        Group { area: (128, 105, 143, 125), glyphs: &[(130, 107, 141, 123, 'T')] },
+        Group { area: (153, 105, 170, 125), glyphs: &[(155, 107, 168, 123, 'U')] },
+        Group { area: (177, 105, 195, 125), glyphs: &[(179, 107, 193, 123, 'V')] },
+        Group { area: (201, 105, 221, 125), glyphs: &[(203, 107, 219, 123, 'W')] },
+        Group { area: (232, 105, 250, 125), glyphs: &[(234, 107, 248, 123, 'X')] },
+        Group { area: (25, 128, 43, 159), glyphs: &[(27, 130, 41, 157, 'B')] },
+        Group { area: (49, 128, 68, 159), glyphs: &[(51, 130, 66, 157, 'C')] },
+        Group { area: (73, 128, 94, 159), glyphs: &[(75, 130, 92, 157, 'D')] },
+        Group { area: (145, 128, 163, 159), glyphs: &[(147, 130, 161, 157, 'G')] },
+        Group { area: (233, 128, 249, 159), glyphs: &[(235, 130, 247, 157, 'L')] },
+        Group { area: (96, 129, 114, 159), glyphs: &[(98, 131, 112, 157, 'E')] },
+        Group { area: (121, 129, 137, 159), glyphs: &[(123, 131, 135, 157, 'F')] },
+        Group { area: (169, 129, 187, 159), glyphs: &[(171, 131, 185, 157, 'H')] },
+        Group { area: (192, 129, 203, 159), glyphs: &[(194, 131, 201, 157, 'I')] },
+        Group { area: (0, 130, 23, 159), glyphs: &[(2, 132, 21, 157, 'A')] },
+        Group { area: (209, 130, 229, 159), glyphs: &[(211, 132, 227, 157, 'K')] },
+        Group { area: (81, 160, 98, 191), glyphs: &[(83, 162, 96, 189, 'P')] },
+        Group { area: (1, 161, 24, 191), glyphs: &[(3, 163, 22, 189, 'M')] },
+        Group { area: (24, 161, 46, 191), glyphs: &[(26, 163, 44, 189, 'N')] },
+        Group { area: (48, 161, 72, 190), glyphs: &[(50, 163, 70, 188, 'O')] },
+        Group { area: (105, 161, 127, 192), glyphs: &[(107, 163, 125, 190, 'R')] },
+        Group { area: (129, 161, 145, 191), glyphs: &[(131, 163, 143, 189, 'S')] },
+        Group { area: (152, 161, 174, 191), glyphs: &[(154, 163, 172, 189, 'T')] },
+        Group { area: (177, 161, 197, 191), glyphs: &[(179, 163, 195, 189, 'U')] },
+        Group { area: (201, 161, 223, 191), glyphs: &[(203, 163, 221, 189, 'V')] },
+        Group { area: (225, 162, 254, 191), glyphs: &[(227, 164, 252, 189, 'W')] },
+        Group { area: (1, 195, 19, 223), glyphs: &[(3, 197, 17, 221, 'X')] },
+        Group { area: (24, 192, 44, 223), glyphs: &[(26, 194, 42, 221, 'Y')] },
+        Group { area: (192, 192, 208, 226), glyphs: &[(194, 194, 206, 224, 'J')] },
+        Group { area: (48, 193, 66, 223), glyphs: &[(50, 195, 64, 221, 'Z')] },
+        Group { area: (88, 193, 109, 222), glyphs: &[(90, 195, 107, 220, '2')] },
+        Group { area: (209, 193, 235, 227), glyphs: &[(211, 195, 233, 225, 'Q')] },
+        Group { area: (73, 194, 87, 222), glyphs: &[(75, 196, 85, 220, 'I')] },
+        Group { area: (112, 193, 142, 215), glyphs: &[(114, 195, 126, 213, 'K'), (125, 198, 132, 209, 'E'), (133, 198, 140, 209, 'Y')] },
+        Group { area: (144, 193, 191, 215), glyphs: &[(146, 195, 158, 213, 'R'), (157, 198, 166, 210, 'U'), (168, 198, 176, 210, 'D'), (177, 199, 181, 210, 'I'), (182, 198, 189, 210, 'S')] },
+        Group { area: (243, 192, 252, 224), glyphs: &[(245, 194, 250, 222, '!')] },
+        Group { area: (2, 226, 15, 252), glyphs: &[(4, 228, 14, 250, 'I')] },
+        Group { area: (15, 226, 36, 252), glyphs: &[(15, 228, 34, 250, 'O')] },
+        Group { area: (41, 226, 60, 255), glyphs: &[(43, 228, 58, 253, '3')] },
+        Group { area: (65, 224, 90, 255), glyphs: &[(67, 226, 88, 253, '4')] },
+        Group { area: (97, 225, 118, 255), glyphs: &[(99, 227, 116, 253, '8')] },
+        Group { area: (121, 226, 128, 238), glyphs: &[(123, 228, 126, 236, '1')] },
+        Group { area: (136, 226, 147, 238), glyphs: &[(138, 228, 145, 236, '2')] },
+        Group { area: (152, 226, 162, 239), glyphs: &[(154, 228, 160, 237, '3')] },
+        Group { area: (169, 226, 180, 240), glyphs: &[(171, 228, 178, 238, '4')] },
+        Group { area: (121, 242, 132, 256), glyphs: &[(123, 244, 130, 254, '5')] },
+        Group { area: (136, 240, 147, 255), glyphs: &[(138, 242, 145, 253, '6')] },
+        Group { area: (153, 240, 164, 256), glyphs: &[(155, 242, 162, 254, '7')] },
+        Group { area: (169, 240, 179, 255), glyphs: &[(171, 242, 177, 253, '8')] },
+        Group { area: (184, 242, 196, 256), glyphs: &[(186, 244, 194, 254, '9')] },
+        Group { area: (200, 242, 211, 255), glyphs: &[(202, 244, 209, 253, '0')] },
+        Group { area: (235, 242, 245, 255), glyphs: &[(237, 244, 243, 253, '/')] },
+        Group { area: (218, 243, 229, 254), glyphs: &[(220, 245, 227, 252, '+')] },
+    ],
+};
+
+const SHEETS: [&Sheet; 3] = [&SALVOS, &TOTAL, &LETTERS];
 
 /// Outline width, in original texels (the game's is one texel, drawn hard
 /// and then softened by bilinear filtering).
@@ -143,9 +289,10 @@ impl HudSwap {
     }
 
     /// Which of the HUD sheets `t` is, if any: every glyph's fill reaches
-    /// all four sides of its box.
+    /// all four sides of its box. (The 8-bit sheets and the 4-bit letter
+    /// sheet are told apart by those boxes too.)
     fn recognise(t: &Texture) -> Option<&'static Sheet> {
-        if !matches!(t.tex0.psm(), psm::T8 | psm::T8H) {
+        if !matches!(t.tex0.psm(), psm::T8 | psm::T8H | psm::T4 | psm::T4HL | psm::T4HH) {
             return None;
         }
         SHEETS.into_iter().find(|s| {
@@ -322,4 +469,34 @@ fn upscale_bilinear(t: &Texture, s: u32) -> Vec<u32> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sor_gs::regs::Tex0;
+
+    /// Redraws a dumped sheet for checking by eye: SOR_HUD_SHEET = raw
+    /// RGBA8 file named `<id>_<w>x<h>_p<psm hex>.rgba`; writes `<file>.hires`
+    /// (RGBA8, SCALE times larger).
+    #[test]
+    #[ignore]
+    fn redraw_dumped_sheet() {
+        let path = std::env::var("SOR_HUD_SHEET").expect("SOR_HUD_SHEET");
+        let name = std::path::Path::new(&path).file_stem().unwrap().to_string_lossy().into_owned();
+        let parts: Vec<&str> = name.split('_').collect();
+        let (w, h) = parts[1].split_once('x').unwrap();
+        let psm = u64::from_str_radix(parts[2].trim_start_matches('p'), 16).unwrap();
+        let raw = std::fs::read(&path).unwrap();
+        let t = Texture {
+            id: 1,
+            width: w.parse().unwrap(),
+            height: h.parse().unwrap(),
+            texels: raw.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect(),
+            tex0: Tex0(psm << 20),
+        };
+        let hi = HudSwap::new().build(&t).expect("sheet not recognised");
+        let out: Vec<u8> = hi.texels.iter().flat_map(|v| v.to_le_bytes()).collect();
+        std::fs::write(format!("{path}.hires"), out).unwrap();
+    }
 }
