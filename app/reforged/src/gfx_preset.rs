@@ -204,7 +204,8 @@ fn values(l: Level) -> Sig {
         crowd: false,
         foliage: false,
         dist: 100,
-        shadow_merge: false,
+        // Shade darkened twice was a PS2 fault: never brought back.
+        shadow_merge: true,
         textures: 0,
         sky: 0,
         blood: sor_machine::blood_limit::ORIGINAL,

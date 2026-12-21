@@ -974,7 +974,26 @@ impl Display {
             Ok(text) => d.parse(&text),
             Err(_) => d.save(),
         }
+        d.no_ps2_faults();
         d
+    }
+
+    /// Settings whose other value only brought a PS2 fault back are fixed
+    /// to the PC way (Dec 21 user rule: PS2 faults get no original option;
+    /// their F1 rows are gone): the 3D drawn into its own screen-sized
+    /// picture, the HUD on the PC HUD layer, textures from the game's files
+    /// (not decoded out of PS2 memory), smooth texture edges (no seams),
+    /// crisp text (not the PS2 font sheet scaled up), and shadows that do
+    /// not darken shade twice. Older display.ini values are ignored.
+    pub fn no_ps2_faults(&mut self) {
+        self.pc_frame = true;
+        self.hud_native = true;
+        self.hud_pc = true;
+        self.tex_store = true;
+        self.tex_table = true;
+        self.texture_edges = true;
+        self.crisp_text = true;
+        self.shadow_merge = true;
     }
 
     fn parse(&mut self, text: &str) {
@@ -1517,9 +1536,7 @@ impl Display {
         if p == FxPreset::Original {
             self.parallax = 0;
             self.draw_distance = 100;
-            self.shadow_merge = false;
             self.textures = 0;
-            self.texture_edges = false;
             self.sky = 0;
             self.materials = false;
             self.hd_models = false;

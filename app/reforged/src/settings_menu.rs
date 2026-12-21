@@ -1063,7 +1063,18 @@ fn current_setup(ctx: &Ctx, desktop: (u32, u32)) -> Option<usize> {
         .then_some(i)
 }
 
+/// Rows gone for good: their other value only brought a PS2 fault back
+/// (Dec 21 user rule; `Display::no_ps2_faults` fixes their settings).
+fn gone(item: Item) -> bool {
+    use Item::*;
+    matches!(item, Text | HudRenderer | TextureSource | Renderer3d | TextureEdges | ShadowOverlap)
+}
+
 fn base_items(tab: usize) -> Vec<Item> {
+    base_items_all(tab).into_iter().filter(|&x| !gone(x)).collect()
+}
+
+fn base_items_all(tab: usize) -> Vec<Item> {
     use Item::*;
     match tab {
         0 => {
@@ -3796,7 +3807,6 @@ impl SettingsMenu {
                 KeyCode::Escape => Some("Pause"),
                 KeyCode::F1 => Some("Options"),
                 KeyCode::F7 => Some("FPS"),
-                KeyCode::F8 => Some("Text"),
                 KeyCode::F9 => Some("16:9"),
                 KeyCode::F11 => Some("Window"),
                 _ => None,
@@ -5907,7 +5917,7 @@ mod tests {
             (0, None, Item::GameFx(0), "display-game-fx", Model::None, 0),
             (CHEATS_TAB, None, Item::CheatRow(crate::cheats::Id::DemiGod), "cheats", Model::None, 0),
             (ADVANCED_TAB, None, Item::FastDecompress, "advanced", Model::None, 0),
-            (SEARCH_TAB, None, Item::ShadowOverlap, "search", Model::None, 0),
+            (SEARCH_TAB, None, Item::DrawDistance, "search", Model::None, 0),
             (CHEATS_TAB, None, Item::CheatRow(crate::cheats::Id::Speed), "cheats-fun", Model::None, 0),
         ] {
             po.model = model;
