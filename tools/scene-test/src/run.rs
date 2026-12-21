@@ -467,6 +467,24 @@ fn run_inner(scene: &Scene, d: Box<dyn Disc + Send>, disc: &DiscArgs, out: &Path
                     input.sticks[3] = ly;
                 }
             }
+            // SOR_SCENE_RSTICK=FROM:LEN:RX:RY (decimal): the right stick
+            // (camera) held over those frames.
+            if let Ok(v) = std::env::var("SOR_SCENE_RSTICK") {
+                let n: Vec<u64> = v.split(':').filter_map(|x| x.trim().parse().ok()).collect();
+                if n.len() == 4 && n[0] <= f && f < n[0] + n[1] {
+                    input.sticks[0] = n[2] as u8;
+                    input.sticks[1] = n[3] as u8;
+                }
+            }
+            // SOR_SCENE_ORBIT=FROM:LEN:DEG (decimal): the PC orbit camera
+            // on, turned DEG degrees a tick (mouse look) over those frames.
+            if let Ok(v) = std::env::var("SOR_SCENE_ORBIT") {
+                let n: Vec<f32> = v.split(':').filter_map(|x| x.trim().parse().ok()).collect();
+                if n.len() == 3 {
+                    let on = (n[0] as u64) <= f && f < (n[0] + n[1]) as u64;
+                    m.orbit = Some(sor_machine::OrbitIn { yaw: if on { n[2].to_radians() } else { 0.0 }, ..Default::default() });
+                }
+            }
             m.skip_event = scene.skip_events && buttons & 0x800 != 0;
             m.plat.pads.set_input(0, input);
             for &(_, p) in warps.iter().filter(|w| w.0 == f) {

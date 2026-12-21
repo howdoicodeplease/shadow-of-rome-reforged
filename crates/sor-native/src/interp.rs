@@ -248,10 +248,17 @@ pub fn ws_move(ws_prev: &Mat4, ws_cur: &Mat4) -> Option<Mat4> {
     Some(m)
 }
 
-/// `M` raised to `s` in 0..=1 (identity at 0, `M` at 1): the rotation by
-/// quaternion slerp from identity, the translation scaled. Exact for a
-/// pure turn or a pure move; for the small steps between two ticks the
-/// difference from the true path is far below a pixel.
+/// `M` raised to `s` in 0..=1 (identity at 0, `M` at 1) as a screw
+/// motion: the turn by quaternion slerp from identity about the move's own
+/// axis line (the pivot `c` with `c - cR` = the translation across the
+/// axis), plus the share `s` of the slide along it. That is the same path
+/// whatever frame `M` is written in, so a camera orbiting the player turns
+/// about the player for the level (world frame) and for the player's own
+/// parts (model frame) alike. Turning about the frame's origin instead
+/// (translation scaled linearly) put the level and the characters on
+/// different paths in in-between frames: on a fast turn far from the
+/// world's origin, the player drawn twice up to a metre apart.
+/// `SOR_INTERP_SCREW=0` = the old linear translation.
 pub fn rigid_pow(m: &Mat4, s: f32) -> Mat4 {
     let q = quat_from(m);
     // Slerp from identity: angle * s about the same axis.
@@ -265,8 +272,44 @@ pub fn rigid_pow(m: &Mat4, s: f32) -> Mat4 {
         [v[0] * k, v[1] * k, v[2] * k, (half * s).cos()]
     };
     let mut o = mat_from(qs);
-    o[3] = [m[3][0] * s, m[3][1] * s, m[3][2] * s, 1.0];
+    let t = [m[3][0], m[3][1], m[3][2]];
+    o[3] = [t[0] * s, t[1] * s, t[2] * s, 1.0];
+    if !screw_on() {
+        return o;
+    }
+    // Too small a turn to find the axis line: the linear move is exact enough.
+    let Some(u) = norm(v).filter(|_| half > 1e-4) else {
+        return o;
+    };
+    let along = dot(t, u);
+    let across = sub(t, scale(u, along));
+    // c (I - R + u u^T) = across (the u u^T term pins c onto the plane
+    // through the origin across the axis; I - R alone is singular there).
+    let mut a = IDENTITY;
+    for r in 0..3 {
+        for c in 0..3 {
+            a[r][c] = (if r == c { 1.0 } else { 0.0 }) - m[r][c] + u[r] * u[c];
+        }
+    }
+    let Some(ai) = inverse(&a) else {
+        return o;
+    };
+    let p = apply(across, &ai);
+    let c = [p[0], p[1], p[2]];
+    // x -> (x - c) R^s + c + s * along u.
+    let cr = apply(c, &{
+        let mut r = o;
+        r[3] = [0.0, 0.0, 0.0, 1.0];
+        r
+    });
+    let ts = add(sub(c, [cr[0], cr[1], cr[2]]), scale(u, along * s));
+    o[3] = [ts[0], ts[1], ts[2], 1.0];
     o
+}
+
+fn screw_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOR_INTERP_SCREW").map_or(true, |v| v.trim() != "0"))
 }
 
 /// Quaternion (x, y, z, w) of a row-vector rotation matrix's 3x3 part.
@@ -456,6 +499,43 @@ mod tests {
         for r in 0..4 {
             assert!(close(&one[r], &m[r], 1e-4), "{one:?} vs {m:?}");
             assert!(close(&zero[r], &IDENTITY[r], 1e-6));
+        }
+    }
+}
+
+#[cfg(test)]
+mod orbit {
+    use super::*;
+    fn proj() -> Mat4 {
+        [[300.0, 0.0, 0.0, 0.0], [0.0, 300.0, 0.0, 0.0], [2048.0, 2048.0, 1.0, 1.0], [0.0, 0.0, -1.0, 0.0]]
+    }
+    fn screen(p: [f32; 3], m: &Mat4) -> [f32; 2] {
+        let q = apply(p, m);
+        [q[0] / q[3], q[1] / q[3]]
+    }
+    #[test]
+    fn level_and_player_turn_together_far_from_the_origin() {
+        for (tx, deg) in [(0.0f32, 20.0f32), (1000.0, 10.0), (3000.0, 10.0), (3000.0, 20.0), (5000.0, 30.0)] {
+            let tgt = [tx, 20.0, tx * 0.5];
+            let orbit = |a: f32| {
+                let r = a.to_radians();
+                View { pos: [tgt[0] + 200.0 * r.sin(), 80.0, tgt[2] - 200.0 * r.cos()], target: tgt, up: [0.0, 1.0, 0.0] }
+            };
+            let game = |v: &View| mul(&look_at(v).unwrap(), &proj());
+            let (wa, wb) = (game(&orbit(0.0)), game(&orbit(deg)));
+            let mut w = IDENTITY;
+            w[3] = [tgt[0], tgt[1], tgt[2], 1.0];
+            let (ca, cb) = (mul(&w, &wa), mul(&w, &wb));
+            let stage = ws_between(&wa, &wb, 0.5).unwrap();
+            let chr = ws_between(&ca, &cb, 0.5).unwrap();
+            let truth = game(&orbit(deg * 0.5));
+            // The player (at the orbit target) lands where the true
+            // in-between camera puts it, drawn as a level point or as the
+            // player's own part (was off by up to 230 units here).
+            for (got, what) in [(screen(tgt, &stage), "level"), (screen([0.0; 3], &chr), "player")] {
+                let want = screen(tgt, &truth);
+                assert!((got[0] - want[0]).abs() < 1.0 && (got[1] - want[1]).abs() < 1.0, "{what} at tx {tx} turn {deg}: {got:?} vs {want:?}");
+            }
         }
     }
 }
