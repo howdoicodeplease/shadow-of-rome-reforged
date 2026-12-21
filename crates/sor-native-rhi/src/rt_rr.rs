@@ -178,7 +178,10 @@ impl PtRrVk {
             // SAFETY: `cb` is RtVk's command buffer of this device, recording
             // outside a render pass, on the context's graphics + compute
             // queue.
-            let f = unsafe { RayReconstructionVk::new(&self.sdk, cb, size, size, RrQuality::Dlaa, RrPreset::Default, PT_RR_FLAGS) }?;
+            let t0 = std::time::Instant::now();
+            let f = unsafe { RayReconstructionVk::new(&self.sdk, cb, size, size, RrQuality::Dlaa, RrPreset::Default, PT_RR_FLAGS) };
+            eprintln!("rr: made {}x{} in {:.1} ms", size[0], size[1], t0.elapsed().as_secs_f64() * 1000.0);
+            let f = f?;
             self.made += 1;
             if self.made <= 8 {
                 eprintln!("ray reconstruction: feature {} made at {}x{}", self.made, size[0], size[1]);
@@ -260,7 +263,10 @@ impl PtRrDx12 {
             }
             // NGX records the feature's setup into the open list, ahead of
             // this frame's evaluate.
-            let f = RayReconstructionDx12::new(&self.sdk, &list, size, size, RrQuality::Dlaa, RrPreset::Default, PT_RR_FLAGS)?;
+            let t0 = std::time::Instant::now();
+            let f = RayReconstructionDx12::new(&self.sdk, &list, size, size, RrQuality::Dlaa, RrPreset::Default, PT_RR_FLAGS);
+            eprintln!("rr: made {}x{} in {:.1} ms", size[0], size[1], t0.elapsed().as_secs_f64() * 1000.0);
+            let f = f?;
             self.made += 1;
             if self.made <= 8 {
                 eprintln!("ray reconstruction (Direct3D 12): feature {} made at {}x{}", self.made, size[0], size[1]);

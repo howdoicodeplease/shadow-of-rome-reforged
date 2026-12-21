@@ -228,6 +228,11 @@ pub(crate) struct Taa {
     /// why the chosen one can't run (then TAA / FSR 1 is used).
     dlss_sdk: Option<std::sync::Arc<std::sync::Mutex<sor_upscale::Sdk>>>,
     pub(crate) dlss: Option<sor_upscale::Dlss>,
+    /// The DLSS feature used before `dlss` (another render/output size),
+    /// kept so a tick that flips size (a fallback tick resolving the
+    /// PS2-shaped buffer) and back does not remake it each time: making
+    /// one stalls for up to seconds. `SOR_DLSS_SIZES=1`: one feature only.
+    pub(crate) dlss_spare: Option<sor_upscale::Dlss>,
     pub(crate) fsr: Option<sor_upscale::ffx::Fsr>,
     pub(crate) xess: Option<sor_upscale::xess::Xess>,
     dlss_out: Option<(gpu::Texture, gpu::TextureView)>,
@@ -570,6 +575,7 @@ impl Taa {
         self.started = None;
         self.reset = true;
         self.dlss = None;
+        self.dlss_spare = None;
         self.fsr = None;
         self.xess = None;
         self.dlss_out = None;
@@ -942,6 +948,7 @@ impl Renderer {
                     eprintln!("anti-aliasing: {name} off ({e}); using {}", if self.taa.upscaling() { "FSR 1" } else { "TAA" });
                     self.taa.dlss_error = Some(e);
                     self.taa.dlss = None;
+                    self.taa.dlss_spare = None;
                     self.taa.fsr = None;
                     self.taa.xess = None;
                     self.taa.reset = true;
@@ -1224,16 +1231,30 @@ impl Renderer {
             }
             _ => {
                 if self.taa.dlss.as_ref().is_none_or(|d| d.size() != want) {
-                    // Making a feature costs tens of ms: logged (the first
-                    // few), so a size that keeps changing shows.
-                    static MADE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                    let n = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                    if n <= 12 {
-                        eprintln!("anti-aliasing: DLSS feature {n} made: render {}x{} -> {}x{} (frame {}, buffer {}x{})", render[0], render[1], out[0], out[1], self.frame, size.0, size.1);
+                    // Two sizes kept (the one used before stays as the
+                    // spare): a switch to the spare only resets its history,
+                    // since the frames it saw last are not the previous one.
+                    let two = dlss_sizes() >= 2;
+                    if two && self.taa.dlss_spare.as_ref().is_some_and(|d| d.size() == want) {
+                        std::mem::swap(&mut self.taa.dlss, &mut self.taa.dlss_spare);
+                    } else {
+                        // Making a feature costs tens of ms to seconds:
+                        // logged (the first few), so a size that keeps
+                        // changing shows.
+                        static MADE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                        let n = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                        if n <= 12 {
+                            eprintln!("anti-aliasing: DLSS feature {n} made: render {}x{} -> {}x{} (frame {}, buffer {}x{})", render[0], render[1], out[0], out[1], self.frame, size.0, size.1);
+                        }
+                        // The oldest goes; the current one becomes the spare.
+                        let old = self.taa.dlss.take();
+                        self.taa.dlss_spare = if two { old } else { None };
+                        let sdk = self.taa.dlss_sdk.as_ref().expect("made above");
+                        let t0 = std::time::Instant::now();
+                        let made = sor_upscale::Dlss::new(sdk, &self.queue, render, out, quality.ngx());
+                        eprintln!("dlss: made {}x{} -> {}x{} in {:.1} ms", render[0], render[1], out[0], out[1], t0.elapsed().as_secs_f64() * 1000.0);
+                        self.taa.dlss = Some(made?);
                     }
-                    self.taa.dlss = None;
-                    let sdk = self.taa.dlss_sdk.as_ref().expect("made above");
-                    self.taa.dlss = Some(sor_upscale::Dlss::new(sdk, &self.queue, render, out, quality.ngx())?);
                     self.taa.reset = true;
                 }
             }
@@ -1329,6 +1350,13 @@ impl Renderer {
         self.work[0] += 1;
         Ok(self.taa.dlss_out.as_ref().expect("made above").1.clone())
     }
+}
+
+/// How many DLSS features (render/output sizes) are kept: 2, or 1 with`
+/// `SOR_DLSS_SIZES=1` (the old single feature, remade on every size change).
+fn dlss_sizes() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| if std::env::var("SOR_DLSS_SIZES").is_ok_and(|v| v.trim() == "1") { 1 } else { 2 })
 }
 
 /// `SOR_DLSS_LOG=N`: the first N lines of what DLSS/TAA are given

@@ -459,6 +459,7 @@ impl Renderer {
         if self.taa.quality != q {
             self.taa.quality = q;
             self.taa.dlss = None;
+            self.taa.dlss_spare = None;
             self.taa.fsr = None;
             self.taa.xess = None;
             self.taa.reset = true;

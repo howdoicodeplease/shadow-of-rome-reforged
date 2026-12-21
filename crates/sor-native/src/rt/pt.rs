@@ -659,6 +659,15 @@ impl PtView {
     /// `size` is the render resolution (the prepass's size). The backend
     /// must trace rays.
     pub fn new(gpu: &mut dyn RtGpu, size: [u32; 2], settings: PtSettings) -> Self {
+        // Timed: pipelines are compiled here (the first view) and buffers
+        // made per size; a slow one shows as a hitch after a load.
+        let t0 = std::time::Instant::now();
+        let view = Self::make(gpu, size, settings);
+        eprintln!("pt: pipelines made in {:.1} ms ({}x{} view)", t0.elapsed().as_secs_f64() * 1000.0, size[0], size[1]);
+        view
+    }
+
+    fn make(gpu: &mut dyn RtGpu, size: [u32; 2], settings: PtSettings) -> Self {
         let step_bufs = std::array::from_fn(|i| {
             let b = gpu.create_buffer("pt atrous step", 16, BufferUsage::UNIFORM);
             gpu.write_buffer(b, 0, bytemuck::cast_slice(&[1u32 << i, 0, 0, 0]));
