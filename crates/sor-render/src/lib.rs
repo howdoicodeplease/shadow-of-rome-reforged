@@ -1945,8 +1945,13 @@ impl Renderer {
                         false => debug_draws::Plan::default(),
                     };
                     self.art_now = art.get(&i).cloned();
+                    let reads = self.pc_reads_swap(&mut enc, &mut b, i);
                     if !dbg.skip && !self.efx_draw(&mut enc, &mut b, i, d, self.ui.route, mem) {
                         self.draw(&mut enc, &mut b, dbg.replace.as_ref().unwrap_or(d), mem);
+                    }
+                    if let Some(slot) = reads {
+                        self.flush(&mut enc, &mut b);
+                        self.pc_copy_swap(slot);
                     }
                     self.art_now = None;
                     if let Some(slot) = pc_copy {

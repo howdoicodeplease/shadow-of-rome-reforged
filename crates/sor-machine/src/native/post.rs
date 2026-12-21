@@ -85,6 +85,9 @@ pub fn apply_effect(g: &mut dyn Guest, int: &[u64], _seen: &Seen) -> Option<Buil
     if id != 0 && id < sor_native::post::EFFECT_IDS {
         SEEN.with(|m| m.set(m.get() | 1 << id));
     }
+    if std::env::var_os("SOR_POST_HELPER_WHY").is_some() {
+        eprintln!("post apply_effect id {id} own {:#x} drawn {:#x} module {:#x}", sor_native::post::own(), sor_native::post::drawn(), g.read_u32(wk.wrapping_add(HDR_MODULE)));
+    }
     if id == 0 || id >= sor_native::post::EFFECT_IDS || sor_native::post::own() & (1 << id) == 0 {
         return None;
     }
@@ -251,6 +254,9 @@ fn helper_claims(g: &mut dyn Guest, called: &[(u32, u32)], own_module: u32) -> V
     }
     // BASE (1) draws nothing of its own.
     if SEEN.with(|m| m.get()) & !sor_native::post::own() & !(1 << 1) != 0 {
+        if std::env::var_os("SOR_POST_HELPER_WHY").is_some() {
+            eprintln!("post helpers kept on GS: seen {:#x} own {:#x} not owned {:#x}", SEEN.with(|m| m.get()), sor_native::post::own(), SEEN.with(|m| m.get()) & !sor_native::post::own() & !(1 << 1));
+        }
         return Vec::new();
     }
     let mut out: Vec<std::ops::Range<u32>> = Vec::new();

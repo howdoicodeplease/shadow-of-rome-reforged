@@ -44,6 +44,16 @@ use sor_native::items::{FrameOpKind, Item};
 
 use crate::{tkey, Batch, Depth, Renderer, Target, DEPTH_FORMAT};
 
+/// `SOR_PC_READS=1`: GS draws that copy the picture aside (and draw the
+/// copy back) keep the tick on the PC path, reading the PC picture. Off
+/// by default: the game's PS2 colour tricks on that copy (channel
+/// shuffles read through 8-bit palettes) do not survive the PC picture
+/// (arena colour correction on the GS path lost its grade in a cloud test).
+fn pc_reads_old() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    !*ON.get_or_init(|| std::env::var("SOR_PC_READS").is_ok_and(|v| v == "1"))
+}
+
 /// Target keys of the PC picture's slots (`tkey` keys have FBW <= 63 in
 /// bits 16-21, so these never collide; the low 16 bits are no GS page, so
 /// lookups by page never find them): 0 and 1 for ticks, 2 for frames
@@ -137,6 +147,10 @@ pub(crate) struct PcFrame {
     /// `pc_begin`), and by position in `items` (`pc_check`).
     pub art_scan: HashMap<usize, Arc<sor_gs::tex::Replacement>>,
     pub art_items: HashMap<usize, Arc<sor_gs::tex::Replacement>>,
+    /// Command indices of GS draws into other buffers that read the back
+    /// buffer (the game copying the frame aside, e.g. for a later effect):
+    /// in a PC tick they read the picture (`pc_reads_swap`).
+    pub reads_at: std::collections::HashSet<usize>,
     /// Stats: ticks drawn the PC way, ticks drawn the original way (by
     /// reason), frames between ticks.
     pub ticks: u64,
@@ -210,6 +224,7 @@ impl Renderer {
     /// `rt_points`). `Err` names why not.
     pub(crate) fn pc_check(&mut self, cmds: &[Command], hud: &[bool], rt_points: &[usize], plan: Option<&crate::wide::Plan>) -> Result<(Clear, Vec<(Command, bool)>), &'static str> {
         self.pc.art_items.clear();
+        self.pc.reads_at.clear();
         if !self.pc_frame() {
             return Err("off");
         }
@@ -306,10 +321,23 @@ impl Renderer {
                     let c = &Command::Draw(d.clone().into_owned());
                     let d: &sor_gs::draw::Draw = &d;
                     let route = hud.get(i).copied().unwrap_or(false);
+                    // The game's frame clear drawn as a GS sprite (when it
+                    // did not become a native `Item::Frame` clear): taken
+                    // as the picture's clear, not drawn the PS2 way.
+                    if k == l.scene && !route && clear.is_none() {
+                        if let Some(c) = Self::pc_clear_draw(d, l) {
+                            clear = Some(c);
+                            continue;
+                        }
+                    }
                     // Native combat effects go to the picture too (as the
                     // fx item they become, `native_efx`).
                     if k == l.scene && !route && self.efx.idx.contains(&i) && self.efx_native(d, route) {
                         if clear.is_none() {
+                            if std::env::var_os("SOR_PC_DEBUG").is_some() {
+                                eprintln!("pc: draw {i} into the picture before the clear: tme {} tbp {:#x} abe {} n {} kind {:?} fst {} prim {:?} efx {}", d.state.tme, d.state.tex0.tbp0(), d.state.abe, d.vertices.len(), d.kind, d.state.fst, d.vertices.iter().map(|v| (v.x, v.y, v.z, v.rgba)).collect::<Vec<_>>(), self.efx.idx.contains(&i));
+                                eprintln!("pc:   frame {:#x} fbmsk {:#x} zbuf {:#x} test {:#x} alpha {:#x} scissor {:?} prev {:?}", d.state.frame.0, d.state.frame.fbmsk(), d.state.zbuf.0, d.state.test.0, d.state.alpha.0, d.state.scissor, cmds.get(i.wrapping_sub(1)).map(|c| matches!(c, Command::Native{..})));
+                            }
                             return Err("3d before the clear");
                         }
                         items.push((c.clone(), true));
@@ -320,8 +348,18 @@ impl Renderer {
                     // against the scene's depth): drawn the GS way into the
                     // picture, which keeps the back buffer's coordinates
                     // when the copy does not move it.
-                    if k == l.scene && !route && l.shift == [0.0, 0.0] && !self.samples_target(d) {
+                    // A draw sampling another buffer the game drew (its
+                    // copy of the frame made aside, blended back) is drawn
+                    // the same way; one reading the back or shown buffer
+                    // is not (only with `SOR_PC_READS=1`).
+                    let reads_own = |p: u32| d.state.tex0.tbp0() / 32 == p & 0xffff;
+                    let other_target = !pc_reads_old() && !reads_own(l.scene) && !reads_own(l.shown);
+                    if k == l.scene && !route && l.shift == [0.0, 0.0] && (!self.samples_target(d) || other_target) {
                         if clear.is_none() {
+                            if std::env::var_os("SOR_PC_DEBUG").is_some() {
+                                eprintln!("pc: draw {i} into the picture before the clear: tme {} tbp {:#x} abe {} n {} kind {:?} fst {} prim {:?} efx {}", d.state.tme, d.state.tex0.tbp0(), d.state.abe, d.vertices.len(), d.kind, d.state.fst, d.vertices.iter().map(|v| (v.x, v.y, v.z, v.rgba)).collect::<Vec<_>>(), self.efx.idx.contains(&i));
+                                eprintln!("pc:   frame {:#x} fbmsk {:#x} zbuf {:#x} test {:#x} alpha {:#x} scissor {:?} prev {:?}", d.state.frame.0, d.state.frame.fbmsk(), d.state.zbuf.0, d.state.test.0, d.state.alpha.0, d.state.scissor, cmds.get(i.wrapping_sub(1)).map(|c| matches!(c, Command::Native{..})));
+                            }
                             return Err("3d before the clear");
                         }
                         if let Some(a) = self.pc.art_scan.get(&i) {
@@ -341,15 +379,29 @@ impl Renderer {
                     // texture (an effect chain's copy) would read it
                     // without the 3D.
                     if d.state.tme && d.state.tex0.tbp0() / 32 == (l.scene & 0xffff) && d.state.tex0.tbp0() % 32 == 0 {
+                        // Into another buffer (the frame copied aside): it
+                        // reads the picture instead (only with
+                        // `SOR_PC_READS=1`, see `pc_reads_old`).
+                        if k != l.scene && k != l.shown && !route && l.shift == [0.0, 0.0] && !pc_reads_old() {
+                            self.pc.reads_at.insert(i);
+                            continue;
+                        }
                         if std::env::var_os("SOR_PC_DEBUG").is_some() {
-                            eprintln!("pc: draw {i} into {k:#x} reads the picture");
+                            eprintln!("pc: draw {i} into {k:#x} reads the picture: tex0 {:#x} psm {} abe {} alpha {:#x} n {} kind {:?} fst {} fx {:?} hud {} v {:?}", d.state.tex0.0, d.state.frame.psm(), d.state.abe, d.state.alpha.0, d.vertices.len(), d.kind, d.state.fst, crate::effects::classify(d), route, d.vertices.iter().take(4).map(|v| (v.x, v.y, v.s, v.t, v.rgba)).collect::<Vec<_>>());
                         }
                         return Err("ps2-path draw reads the picture");
+                    }
+                    // Only the displayed buffer's alpha written (the game
+                    // resetting destination alpha): it changes nothing the
+                    // PC picture shows; it runs on that buffer as before.
+                    if k == l.shown && k != l.scene && d.state.frame.fbmsk() & 0x00ff_ffff == 0x00ff_ffff {
+                        continue;
                     }
                     if (k == l.scene || k == l.shown) && !route {
                         if std::env::var_os("SOR_PC_DEBUG").is_some() {
                             eprintln!("pc: draw {i}/{} into {k:#x} not hud (hud len {}, ui on {}): tme {} abe {} n {} kind {:?} efx {}", cmds.len(), hud.len(), self.ui.on, d.state.tme, d.state.abe, d.vertices.len(), d.kind, self.efx.idx.contains(&i));
                             let v0 = d.vertices.first();
+                            eprintln!("pc:   frame reg {:#x} fbmsk {:#x} rgba {:?} xy1 {:?}", d.state.frame.0, d.state.frame.fbmsk(), d.vertices.first().map(|v| v.rgba), d.vertices.last().map(|v| (v.x, v.y)));
                             eprintln!("pc:   fst {} tex0 {:#x} zbuf {:#x} test {:#x} alpha {:#x} v0 {:?} world {} scene_layer {} prev {:?}", d.state.fst, d.state.tex0.0, d.state.zbuf.0, d.state.test.0, d.state.alpha.0, v0.map(|v| (v.x, v.y, v.z)), crate::wide::is_world(d), crate::wide::scene_layer(d), cmds.get(i.wrapping_sub(1)).map(|c| match c { Command::Native{..} => self.pc_item(c).map(|it| format!("{:?}", std::mem::discriminant(it))).unwrap_or_default(), Command::Draw(_) => "draw".into(), _ => "other".into() }));
                         }
                         return Err("ps2-path draw into the picture");
@@ -420,6 +472,18 @@ impl Renderer {
                         Item::Movie(_) | Item::Sprites(_) => return Err("2d item"),
                         it if is_3d(it) => {
                             if clear.is_none() {
+                                if std::env::var_os("SOR_PC_DEBUG").is_some() {
+                                    eprintln!("pc: 3d item {i} before the clear: {:?}", format!("{it:?}").chars().take(100).collect::<String>());
+                                    for (j, c) in cmds.iter().enumerate().take(i + 1) {
+                                        let what = match c {
+                                            Command::Draw(d) => format!("draw fbp {:#x} tme {} tbp {:#x} n {} kind {:?}", d.state.frame.fbp(), d.state.tme, d.state.tex0.tbp0(), d.vertices.len(), d.kind),
+                                            Command::Native { ctx, .. } => format!("native fbp {:#x} {:?}", ctx.frame.fbp(), self.pc_item(c).map(|it| format!("{it:?}").chars().take(70).collect::<String>())),
+                                            Command::MemWrite { rect, .. } => format!("memwrite {:#x}", rect.bp),
+                                            _ => "other".into(),
+                                        };
+                                        eprintln!("pc:   {j}: {what}");
+                                    }
+                                }
                                 return Err("3d before the clear");
                             }
                             items.push((c.clone(), rt_points.binary_search(&i).is_ok()));
@@ -445,6 +509,42 @@ impl Renderer {
             Some(c) => Ok((c, items)),
             None => Err("no clear"),
         }
+    }
+
+    /// A GS draw that is a whole-picture clear: untextured, unblended,
+    /// unfogged, one colour, every channel written, depth always passing
+    /// (or off), covering the picture from its top-left corner. Its colour
+    /// and depth as a [`Clear`].
+    pub(crate) fn pc_clear_draw(d: &sor_gs::draw::Draw, l: Layout) -> Option<Clear> {
+        let st = &d.state;
+        if st.tme || st.abe || st.fge || st.frame.fbmsk() != 0 || d.vertices.len() < 2 {
+            return None;
+        }
+        if st.test.zte() && st.test.ztst() != 1 {
+            return None;
+        }
+        let v0 = d.vertices[0];
+        let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        for v in &d.vertices {
+            if v.rgba != v0.rgba || v.z != v0.z {
+                return None;
+            }
+            (x0, y0, x1, y1) = (x0.min(v.x), y0.min(v.y), x1.max(v.x), y1.max(v.y));
+        }
+        if x0 > 0.01 || y0 > 0.01 || x1 + 0.01 < l.size[0] as f32 || y1 + 0.01 < l.size[1] as f32 {
+            return None;
+        }
+        let zbits = match st.zbuf.psm() {
+            sor_gs::regs::psm::Z32 => 32.0f64,
+            sor_gs::regs::psm::Z24 => 24.0,
+            _ => 16.0,
+        };
+        let max = 2f64.powf(zbits) - 1.0;
+        let writes_z = st.test.zte() && !st.zbuf.zmsk();
+        Some(Clear {
+            colour: [v0.rgba[0] as f32 / 255.0, v0.rgba[1] as f32 / 255.0, v0.rgba[2] as f32 / 255.0, v0.rgba[3] as f32 / 128.0],
+            depth: writes_z.then(|| ((v0.z as f64).min(max) / 2f64.powf(zbits)) as f32),
+        })
     }
 
     /// The layout a whole-screen copy drawn on the GS path makes (a 1:1
@@ -672,6 +772,25 @@ impl Renderer {
     /// went into the picture about to be shown and blacked it out: the
     /// HUD over black on every game frame. `SOR_PC_PRECOPY_OLD=1`: the old
     /// way.)
+    /// Around a draw in [`PcFrame::reads_at`]: puts the picture being
+    /// drawn in the back buffer's place (and back again after the draw),
+    /// so a copy of the frame made aside reads the PC picture. Returns the
+    /// slot swapped, `None` when not this tick or the sizes disagree.
+    pub(crate) fn pc_reads_swap(&mut self, enc: &mut gpu::CommandEncoder, b: &mut Batch, i: usize) -> Option<u32> {
+        if !self.pc.active || self.replay.alpha.is_some() || !self.pc.reads_at.contains(&i) {
+            return None;
+        }
+        let slot = self.pc_draw_slot();
+        self.flush(enc, b);
+        let ok = self.pc_copy_swap(slot);
+        if std::env::var_os("SOR_PC_DEBUG").is_some() {
+            let l = self.pc.layout;
+            let sz = |k: u32| self.targets.get(&k).map(|t| (t.width, t.height, t.tex.width(), t.tex.height()));
+            eprintln!("pc: reads swap draw {i} slot {slot} ok {ok} slot tex {:?} scene tex {:?}", sz(PC_KEY + slot), l.and_then(|l| sz(l.scene)));
+        }
+        ok.then_some(slot)
+    }
+
     pub(crate) fn pc_draw_slot(&self) -> u32 {
         if self.pc.tick_copied || pc_precopy_old() {
             self.pc.slot
