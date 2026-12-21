@@ -194,19 +194,11 @@ impl PostCtx<'_> {
 /// with a smooth B-spline filter and without the GS's 8-bit steps (no
 /// blocks or banding at 4K). Their size, shape and strength are the
 /// game's. `false` (PS2): exactly as the GS drew them.
-static HD_EFFECTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-
-pub fn set_hd_effects(on: bool) {
-    HD_EFFECTS.store(on, std::sync::atomic::Ordering::Relaxed);
-}
-
+/// Always on: the PS2 way (low-res work buffers read back with the GS's
+/// 8-bit steps) only made the effects blocky and banded, so it is gone
+/// (Dec 21: no original option for PS2 faults).
 pub fn hd_effects() -> bool {
-    // SOR_HD_EFFECTS=0/1 (headless checks) wins over the setting.
-    static ENV: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    if let Some(v) = *ENV.get_or_init(|| std::env::var("SOR_HD_EFFECTS").ok().map(|v| v != "0")) {
-        return v;
-    }
-    HD_EFFECTS.load(std::sync::atomic::Ordering::Relaxed)
+    true
 }
 
 /// WGSL shared by the passes that honour [`hd_effects`]: `const HD`, a

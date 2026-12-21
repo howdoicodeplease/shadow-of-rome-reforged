@@ -508,10 +508,6 @@ pub struct Display {
     /// Foliage wind and grass (`foliage = on|off`): trees and bushes sway,
     /// grass tufts grow on grass patches (`sor_render::set_foliage`).
     pub foliage: bool,
-    /// Screen effects at full resolution (`screen_effects = modern|ps2`):
-    /// glow, bloom, focus blur and film grain sampled per rendered pixel
-    /// (`sor_render::set_hd_effects`); ps2 = the PS2's low-res buffers.
-    pub screen_fx_hd: bool,
     /// PC wording in the game's messages may use every letter of the font
     /// sheet (`pc_text_letters = font|list`; `sor_machine::pctext::
     /// set_full_font`); list = only letters that message list already uses.
@@ -621,10 +617,6 @@ pub struct Display {
     /// Play the enhanced (upscaled) movies from `game/movies-hd` when they
     /// exist (`movies = hd`), or always the originals (`movies = original`).
     pub hd_movies: bool,
-    /// Movies the PS2 way (`movies = ps2`): the decoder writes IPU
-    /// macroblocks into game memory and the game uploads them through the
-    /// GS. Off: the decoder's pictures go straight to the GPU.
-    pub movies_ps2: bool,
     /// The game's language, used from the next start (`--language`
     /// overrides it).
     pub language: Language,
@@ -923,7 +915,6 @@ impl Display {
             cloth: true,
             crowd: true,
             foliage: true,
-            screen_fx_hd: true,
             full_font: true,
             octavian: sor_machine::octavian::Mode::Play,
             octavian_cutscenes: false,
@@ -958,7 +949,6 @@ impl Display {
             strand_hair: false,
             world: Default::default(),
             hd_movies: true,
-            movies_ps2: false,
             language: Language::English,
             sixty_hz: true,
             delta_time: true,
@@ -1126,11 +1116,10 @@ impl Display {
                     "list" | "off" => self.full_font = false,
                     v => eprintln!("display.ini: pc_text_letters {v} is not font or list"),
                 },
-                "screen_effects" => match v.trim().to_ascii_lowercase().as_str() {
-                    "modern" | "hd" | "on" => self.screen_fx_hd = true,
-                    "ps2" | "original" | "off" => self.screen_fx_hd = false,
-                    v => eprintln!("display.ini: screen_effects {v} is not modern or ps2"),
-                },
+                // Screen effects are always full resolution now (the PS2's
+                // low-res, 8-bit way only made them worse): old files'
+                // `screen_effects` is ignored.
+                "screen_effects" => {}
                 "foliage" => match v.trim().to_ascii_lowercase().as_str() {
                     "on" | "yes" | "true" | "1" => self.foliage = true,
                     "off" | "no" | "false" | "0" => self.foliage = false,
@@ -1443,10 +1432,8 @@ impl Display {
                     Some(x) => self.vsync = x,
                     None => eprintln!("display.ini: unknown vsync {v}"),
                 },
-                "movies" => {
-                    self.movies_ps2 = v.eq_ignore_ascii_case("ps2");
-                    self.hd_movies = !v.eq_ignore_ascii_case("original") && !self.movies_ps2;
-                }
+                // `ps2` (movies through game memory, removed) reads as original.
+                "movies" => self.hd_movies = !v.eq_ignore_ascii_case("original") && !v.eq_ignore_ascii_case("ps2"),
                 "language" => match Language::parse(v) {
                     Some(l) => self.language = l,
                     None => eprintln!("display.ini: unknown language {v}"),
@@ -1574,10 +1561,6 @@ impl Display {
         // Foliage wind and grass (its own lines).
         if p == FxPreset::Original {
             self.foliage = false;
-        }
-        // Screen effects at PS2 resolution (its own lines).
-        if p == FxPreset::Original {
-            self.screen_fx_hd = false;
         }
     }
 
@@ -1772,8 +1755,6 @@ impl Display {
              detailed_crowd = {}\n\
              # foliage wind and grass: trees and bushes sway, grass tufts on grass patches (on/off; native renderer only)\n\
              foliage = {}\n\
-             # screen effects (glow, bloom, focus blur, film grain): modern = sampled at full resolution, ps2 = the PS2's low-res buffers\n\
-             screen_effects = {}\n\
              # letters PC wording in the game's messages may use: font = every letter of the game's font, list = only those the message list already uses\n\
              pc_text_letters = {}\n\
              # Octavianus's stealth missions: play (the original game) or skip\n\
@@ -1852,7 +1833,7 @@ impl Display {
              volumetric_light = {}\n\
              # moving cloud shadows on the ground outdoors (native renderer): on or off\n\
              cloud_shadows = {}\n\
-             # movies: hd (the upscaled ones made by Enhance.bat, when they exist), original (decoded straight to the GPU) or ps2 (the PS2 way, through game memory)\n\
+             # movies: hd (the upscaled ones made by Enhance.bat, when they exist), original (decoded straight to the GPU)\n\
              movies = {}\n\
              # the game's language: english, french, german, spanish or italian (from the next start)\n\
              language = {}\n\
@@ -1956,7 +1937,6 @@ impl Display {
             if self.cloth { "on" } else { "off" },
             if self.crowd { "on" } else { "off" },
             if self.foliage { "on" } else { "off" },
-            if self.screen_fx_hd { "modern" } else { "ps2" },
             if self.full_font { "font" } else { "list" },
             if self.octavian == sor_machine::octavian::Mode::Play { "play" } else { "skip" },
             if self.octavian_cutscenes { "on" } else { "off" },
@@ -1996,7 +1976,7 @@ impl Display {
             sor_render::WET_LEVELS[self.world.wet.min(3) as usize],
             sor_render::VOLUME_LEVELS[self.world.volume.min(3) as usize],
             if self.world.cloud_shadows { "on" } else { "off" },
-            if self.movies_ps2 { "ps2" } else if self.hd_movies { "hd" } else { "original" },
+            if self.hd_movies { "hd" } else { "original" },
             LANGUAGES[language_index(self.language)].1,
             if self.sixty_hz { 60 } else { 50 },
             if self.delta_time { "on" } else { "off" },
@@ -2413,7 +2393,6 @@ ambient_occlusion = ray-traced
             cloth: true,
             crowd: true,
             foliage: true,
-            screen_fx_hd: true,
             full_font: true,
             octavian: sor_machine::octavian::Mode::Play,
             octavian_cutscenes: false,
@@ -2448,7 +2427,6 @@ ambient_occlusion = ray-traced
             strand_hair: false,
             world: Default::default(),
             hd_movies: true,
-            movies_ps2: false,
             language: Language::English,
             sixty_hz: true,
             delta_time: false,

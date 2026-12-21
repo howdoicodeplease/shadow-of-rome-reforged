@@ -323,8 +323,6 @@ pub(crate) enum Item {
     CrowdRt,
     /// Foliage wind and grass on/off (`Display::foliage`).
     Foliage,
-    /// Screen effects Modern (full resolution) / PS2 (`Display::screen_fx_hd`).
-    ScreenFx,
     /// Letters PC wording may use: whole font / list only (`Display::full_font`).
     FullFont,
     /// Draw distance / model detail (`Display::draw_distance`).
@@ -544,7 +542,7 @@ fn advanced_group(item: Item) -> Option<&'static str> {
         Hz | Delta => "Game speed",
         GfxRenderer | GfxApi | HudRenderer | TextureSource | Renderer3d | Meshlets | TextureCompression | DebugTools => "Renderer",
         StableLighting | DynShadows | OpacityMicromaps => "Ray tracing tuning",
-        ScreenFx | FullFont | Reverb | MusicTiming => "Look and sound",
+        FullFont | Reverb | MusicTiming => "Look and sound",
         _ => return None,
     })
 }
@@ -641,7 +639,7 @@ fn group_of(tab: usize, item: Item) -> Option<&'static str> {
             Fog | Sky | VolumetricLight | CloudShadows => "Atmosphere",
             MotionBlur3d | LensGlare | Chromatic | Vignette => "Camera",
             Textures | TextureEdges | DrawDistance | ShadowOverlap | BloodPools | BloodLook | Footprints | Dust | WetSurfaces | Foliage => "World",
-            FxPreset | ScreenFx | FullFont | Effect(_) | Strength(_) => "Effects",
+            FxPreset | FullFont | Effect(_) | Strength(_) => "Effects",
             GameFx(_) => "Game effects",
             _ => return None,
         }),
@@ -839,7 +837,6 @@ const SETUP_ROWS: &[(Item, [Option<&str>; 5])] = {
         // Display.
         (Item::Movies, [Some("Original"), N, N, N, N]),
         (Item::HudStyle, all("Exact", "Modern")),
-        (Item::ScreenFx, all("PS2", "Modern")),
         (Item::FullFont, all("List only", "Whole font")),
         (Item::Reverb, all("PS2", "Modern")),
         (Item::MusicTiming, all("Game frames", "Real time")),
@@ -1096,7 +1093,6 @@ fn base_items(tab: usize) -> Vec<Item> {
             }
             v.push(Header("Effects"));
             v.push(FxPreset);
-            v.push(ScreenFx);
             v.push(FullFont);
             // Camera look rows (photo), after HDR brightness (own lines, so
             // other rows' edits merge).
@@ -2014,12 +2010,9 @@ impl SettingsMenu {
             }
             Item::TitleScreen => d.title_modern = !d.title_modern,
             Item::Movies => {
-                // HD -> Original -> PS2 way -> HD.
-                (d.hd_movies, d.movies_ps2) = match (d.hd_movies, d.movies_ps2) {
-                    (_, true) => (true, false),
-                    (true, false) => (false, false),
-                    (false, false) => (false, true),
-                };
+                // HD <-> Original (the PS2 way of decoding them only made
+                // them worse: gone).
+                d.hd_movies = !d.hd_movies;
                 fx.hud = true;
             }
             Item::Text => {
@@ -2276,10 +2269,6 @@ impl SettingsMenu {
             Item::Foliage => {
                 d.foliage = !d.foliage;
                 sor_render::set_foliage(d.foliage);
-            }
-            Item::ScreenFx => {
-                d.screen_fx_hd = !d.screen_fx_hd;
-                sor_render::set_hd_effects(d.screen_fx_hd);
             }
             Item::FullFont => {
                 d.full_font = !d.full_font;
@@ -2671,7 +2660,6 @@ impl SettingsMenu {
                 sor_machine::native::crowd::set_enabled(d.crowd);
                 sor_machine::native::lights::set_enabled(d.fire_lights_read());
                 sor_render::set_foliage(d.foliage);
-                sor_render::set_hd_effects(d.screen_fx_hd);
                 if P::CHOICES[j] == P::Original {
                     // The Original effects preset is the game as it was,
                     // stereo included.
@@ -4429,7 +4417,6 @@ fn save(item: Item, ctx: &mut Ctx) {
         | Item::DetailedCrowd
         | Item::CrowdRt
         | Item::Foliage
-        | Item::ScreenFx
         | Item::FullFont
         | Item::Octavianus
         | Item::OctCutscenes
@@ -4583,7 +4570,6 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::DetailedCrowd => "Detailed crowd".into(),
         Item::CrowdRt => "Crowd in ray tracing".into(),
         Item::Foliage => "Foliage wind and grass".into(),
-        Item::ScreenFx => "Screen effects".into(),
         Item::FullFont => "Letters for PC wording".into(),
         Item::DrawDistance => "Draw distance".into(),
         Item::ShadowOverlap => "Shadow overlap".into(),
@@ -4734,7 +4720,7 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         Item::Fov => if d.fov == 100 { "Original".into() } else { format!("{}%", d.fov) },
         Item::Cutscenes => if d.cutscenes_43 { "Original 4:3" } else { "Wide" }.into(),
         Item::TitleScreen => if d.title_modern { "Modern 16:9" } else { "Original" }.into(),
-        Item::Movies => if d.movies_ps2 { "PS2 way" } else if d.hd_movies { "HD" } else { "Original" }.into(),
+        Item::Movies => if d.hd_movies { "HD" } else { "Original" }.into(),
         Item::Menus => match (d.fill_menus, d.wide_pictures) {
             (true, true) => "16:9 pictures",
             (true, false) => "Fill screen",
@@ -4880,7 +4866,6 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         Item::DetailedCrowd => if d.crowd { "On" } else { "Off" }.into(),
         Item::CrowdRt => ["Full", "Instanced", "Off"][d.crowd_rt.min(2) as usize].into(),
         Item::Foliage => if d.foliage { "On" } else { "Off" }.into(),
-        Item::ScreenFx => if d.screen_fx_hd { "Modern" } else { "PS2" }.into(),
         Item::FullFont => if d.full_font { "Whole font" } else { "List only" }.into(),
         Item::Bodies => if d.bodies == 0 { "Off".into() } else { format!("Keep {}", d.bodies) },
         Item::DrawDistance => if d.draw_distance == 100 { "Original".into() } else { crate::display::draw_distance_name(d.draw_distance) },
@@ -5032,7 +5017,7 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::Shape2d => "True shape keeps the HUD, menus and movies as the game drew them, with bars beside 4:3 screens. Stretched fills the screen.".into(),
         Item::Fov => "How much of the scene the camera shows. Only the picture changes; the game's own camera is not touched.".into(),
         Item::Menus => "16:9 pictures draws the title, menus, briefings and other 2D screens from 16:9 versions of their pictures (wide-art folder, or a mod's), so they fill the screen like the game; screens without one use Fill screen. Fill screen keeps them their shape in the middle with the sides carrying on their edges softly. Original 4:3 shows black bars at the sides.".into(),
-        Item::Movies => "HD plays the upscaled movies the launcher's Upscale movies extra made (the original where a movie has none yet). Original plays the game's own movies, decoded straight to the graphics card and drawn smoothly at your resolution. PS2 way decodes them into game memory as the PS2's video chip did and copies them to the screen pixel for pixel.".into(),
+        Item::Movies => "HD plays the upscaled movies the launcher's Upscale movies extra made (the original where a movie has none yet). Original plays the game's own movies, decoded straight to the graphics card and drawn smoothly at your resolution.".into(),
         Item::TitleScreen => "Modern 16:9 draws the title screen at your screen's resolution: the picture fills a wide screen from the first frame, \"Shadow of Rome\" is drawn as sharp metal letters, and the menu lines are spaced so they never overlap. Original shows the game's own title (its 4:3 picture and sprite menu).".into(),
         Item::Cutscenes => "Wide shows in-game cutscenes as wide as the screen. Original 4:3 keeps the game's framing, with bars at the sides.".into(),
         Item::Text => "Crisp redraws the game's text with a sharp font at any size. F8 also switches.".into(),
@@ -5052,7 +5037,6 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::TextureEdges => "Smooth hides the seams where textures meet: material shading no longer lights a thin ridge along every texture's edge, Enhanced/Remastered textures that repeat (sand floors, walls) are joined back up where each copy meets the next, and the rest blend their outermost texels back to the game's own colour so neighbouring textures line up again. Only a texture's border changes. Colours switch at once; material shading and ray tracing pick it up the next time the game starts. Original uses the texture packs exactly as they are; the Original effects preset sets it back.".into(),
         Item::ShadowOverlap => "Merge stops a character's shadow from darkening ground that is already in a building's shade, so shadows don't double up. Original darkens it twice, as the PS2 did. Native renderer only; the Original effects preset sets it back.".into(),
         Item::FullFont => "Where the game's messages are reworded for the PC (save folder instead of memory card, keyboard keys instead of PS2 buttons), the new words may use every letter of the game's font. List only uses just the letters that message list already contains, so some messages keep their PS2 wording (how the port worked before). Applies to messages loaded after the change.".into(),
-        Item::ScreenFx => "Glow, bloom, focus blur and film grain. Modern: the same effects, as strong and in the same places, but worked out for every screen pixel, so they are smooth at 4K instead of blocky. PS2: made in the console's small buffers and stretched up, as the original looked; the Original effects preset picks it.".into(),
         Item::Foliage => "Trees, bushes and vines sway in a gusting breeze, and grass tufts grow out of the grass patches on the ground and sway with it. Only the picture changes: the game plays exactly as before. Native renderer only. Off draws the plants exactly as the game does; the Original effects preset turns it off.".into(),
         Item::CrowdRt => "How the detailed crowd's spectators take part in ray tracing and path tracing (their shadows, bounce light and reflections). Full traces every spectator in their exact pose, rebuilt every frame: the most exact, and very heavy on the processor with a full arena. Instanced traces each spectator as the nearest of a few shared canned poses, placed like a copy: far faster, and only their shadows can be a beat behind their movement. Off leaves the crowd out of the rays. The crowd you see on screen is the same in all three.".into(),
         Item::DetailedCrowd => "The arena stands fill with animated 3D spectators (the game's own townsfolk) in place of the flat crowd pictures on screen: they sway, look around and cheer, pump their fists or clap as the crowd meter fills. Only the picture changes: the game plays exactly as before. Native renderer only; heavier on the graphics card (about a million extra triangles in a full arena). Off draws the crowd exactly as the game does; the Original effects preset turns it off.".into(),

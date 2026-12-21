@@ -472,7 +472,6 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
     sor_machine::native::lights::set_enabled(display.fire_lights_read());
     sor_machine::native::crowd::set_enabled(display.crowd);
     sor_render::set_foliage(display.foliage);
-    sor_render::set_hd_effects(display.screen_fx_hd);
     sor_machine::pctext::set_full_font(display.full_font);
     {
         // The detailed crowd's spectators come from the installed game's
@@ -613,7 +612,7 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
     // the renderer; each movie is known by its first video bytes (for the
     // HD pack).
     if let Some(m) = boot.machine() {
-        m.pc_movies = !display.movies_ps2;
+        m.pc_movies = true;
         let ids = sor_platform::mpeg::movie_ids(&crate::launcher::data_dir());
         println!("reforged: movies known for the HD pack: {}", ids.len());
         m.plat.mpeg.movie_ids = std::sync::Arc::new(ids);
@@ -968,7 +967,7 @@ impl Game {
         renderer.set_hud_native(hud_native);
         sor_machine::native::hud::pc::set(hud_native && self.display.hud_pc);
         sor_machine::native::hud::pc::set_modern(self.display.hud_modern);
-        renderer.set_hd_movies(self.display.hd_movies && !self.display.movies_ps2, Some(crate::launcher::data_dir().join("movies-hd")));
+        renderer.set_hd_movies(self.display.hd_movies, Some(crate::launcher::data_dir().join("movies-hd")));
         renderer.set_pc_frame(self.display.pc_frame);
         renderer.set_ray_tracing_style(self.display.rt_full);
         renderer.set_rt_effects(self.display.reflections, self.display.ambient_occlusion);
@@ -3097,10 +3096,6 @@ impl Game {
             }
         }
         if fx.hud {
-            let movies_ps2 = self.display.movies_ps2;
-            if let Some(m) = self.boot.machine() {
-                m.pc_movies = !movies_ps2;
-            }
             if let Some(gpu) = self.gpu.as_mut() {
                 let on = self.display.hud_native;
                 sor_machine::native::hud::pc::set(on && self.display.hud_pc);
@@ -3108,7 +3103,7 @@ impl Game {
                 let art = on && self.display.hud_pc && self.display.hud_modern;
                 gpu.set(move |r| r.set_hud_art(art));
                 let pc = self.display.pc_frame;
-                let hd = self.display.hd_movies && !movies_ps2;
+                let hd = self.display.hd_movies;
                 let dir = crate::launcher::data_dir().join("movies-hd");
                 gpu.set(move |r| {
                     r.set_hud_native(on);
