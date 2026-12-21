@@ -104,7 +104,7 @@ impl BloodDecals {
 fn blood_tuning() -> ([f32; 7], bool) {
     static T: std::sync::OnceLock<([f32; 7], bool)> = std::sync::OnceLock::new();
     *T.get_or_init(|| {
-        let mut t = [8.0, 26.0, 45.0, 200.0, 1.0, 0.5, 0.5];
+        let mut t = [8.0, 26.0, 45.0, 200.0, 1.0, 0.5, 1.5];
         if let Ok(v) = std::env::var("SOR_BLOOD_TUNE") {
             for (i, x) in v.split(',').enumerate().take(7) {
                 if let Ok(f) = x.trim().parse::<f32>() {
