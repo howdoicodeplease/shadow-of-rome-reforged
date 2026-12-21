@@ -34,8 +34,17 @@ const KEEP_UNSEEN: f32 = 20.0;
 /// Fixtures further than this from the camera are dropped.
 const KEEP_DIST: f32 = 9000.0;
 const MAX_FIXTURES: usize = 32;
-/// Frames a fixture's flames must be seen before it lights.
-const MIN_SEEN: u32 = 8;
+/// Frames in a row (gaps up to `MAX_GAP` allowed) a fixture's flames must
+/// burn before it lights: a fire burns on, a combo of hit sparks or a
+/// flash stops.
+const MIN_SEEN: u32 = 45;
+/// Frames the flames may miss while a fixture is still on probation; a
+/// longer gap starts the count again (hit sparks come in bursts).
+const MAX_GAP: u32 = 6;
+/// How far (`near`) a fixture's flames may wander from where they were
+/// first seen while on probation: a fire stays put, hit sparks follow the
+/// fighters and fly off.
+const MAX_WANDER: f32 = 45.0;
 
 /// One flame sample: world position and its weight.
 #[derive(Clone, Copy, Debug)]
@@ -53,9 +62,12 @@ pub(crate) struct Fixture {
     strength: f32,
     /// Frames since last seen.
     unseen: u32,
-    /// Frames it was seen in: a fixture lights up only once its flames
-    /// have burned a while (a hit spark or a flash is not a fire).
+    /// Frames it was seen in, in a row: a fixture lights up only once its
+    /// flames have burned steadily a while (a hit spark or a flash is not
+    /// a fire).
     seen: u32,
+    /// Where the flames were when the count started (probation).
+    anchor: [f32; 3],
     /// 0..1 fade in/out.
     fade: f32,
     id: u32,
@@ -177,57 +189,8 @@ impl Renderer {
             return;
         }
         let eye = camera.and_then(|c| crate::photo::eye_of(&c.ws));
-        // Group the samples.
-        let mut groups: Vec<(Sample, u32)> = Vec::new();
-        for s in samples {
-            match groups.iter_mut().find(|(g, _)| near(g.pos, s.pos) < JOIN) {
-                Some((g, n)) => {
-                    let w = g.weight + s.weight;
-                    for k in 0..3 {
-                        g.pos[k] = (g.pos[k] * g.weight + s.pos[k] * s.weight) / w.max(1e-6);
-                        g.color[k] = g.color[k].max(s.color[k]);
-                    }
-                    g.weight = w;
-                    *n += 1;
-                }
-                None => groups.push((s, 1)),
-            }
-        }
-        // Lone specks (a spark, a reflection) are not fixtures, nor is
-        // anything at the camera itself.
-        groups.retain(|(g, n)| *n >= 2 && g.weight > 0.6 && eye.is_none_or(|e| dist(e, g.pos) > 120.0));
-        let f = &mut self.fixtures;
-        for fx in &mut f.list {
-            fx.unseen += 1;
-        }
-        for (g, _) in groups {
-            let strength = (g.weight / 12.0).clamp(0.25, 1.0);
-            let room = f.list.len() < MAX_FIXTURES;
-            match f.list.iter_mut().find(|x| near(x.pos, g.pos) < JOIN * 1.5) {
-                Some(x) => {
-                    // Smooth, so the light does not jump with the flames.
-                    for k in 0..3 {
-                        x.pos[k] += (g.pos[k] - x.pos[k]) * 0.1;
-                        x.color[k] += (g.color[k] - x.color[k]) * 0.1;
-                    }
-                    x.strength += (strength - x.strength) * 0.1;
-                    x.unseen = 0;
-                    x.seen = x.seen.saturating_add(1);
-                }
-                None if room => {
-                    f.next_id = f.next_id.wrapping_add(1);
-                    f.list.push(Fixture { pos: g.pos, color: g.color, strength, unseen: 0, seen: 1, fade: 0.0, id: 0xf1c0_0000 | f.next_id });
-                }
-                None => {}
-            }
-        }
-        let keep = (KEEP_UNSEEN * 60.0) as u32;
-        for x in &mut f.list {
-            let target = if x.unseen < keep && x.seen >= MIN_SEEN { 1.0 } else { 0.0 };
-            x.fade += (target - x.fade).clamp(-1.0 / 30.0, 1.0 / 20.0);
-        }
-        // A one-off never reaches MIN_SEEN: it goes after a second.
-        f.list.retain(|x| (x.unseen < keep || x.fade > 0.0) && (x.seen >= MIN_SEEN || x.unseen < 60) && eye.is_none_or(|e| dist(e, x.pos) < KEEP_DIST));
+        self.fixtures.update(samples, eye);
+        let f = &self.fixtures;
         if std::env::var("SOR_FIXTURE_LOG").is_ok_and(|v| v == "1") {
             for x in &f.list {
                 eprintln!("fixture {:#x} pos {:?} colour {:?} strength {:.2} unseen {} fade {:.2}", x.id, x.pos, x.color, x.strength, x.unseen, x.fade);
@@ -264,6 +227,71 @@ impl Renderer {
     }
 }
 
+impl Fixtures {
+    /// One game frame's flame samples update the fixtures (`eye`: the
+    /// camera position, if known).
+    fn update(&mut self, samples: Vec<Sample>, eye: Option<[f32; 3]>) {
+        // Group the samples.
+        let mut groups: Vec<(Sample, u32)> = Vec::new();
+        for s in samples {
+            match groups.iter_mut().find(|(g, _)| near(g.pos, s.pos) < JOIN) {
+                Some((g, n)) => {
+                    let w = g.weight + s.weight;
+                    for k in 0..3 {
+                        g.pos[k] = (g.pos[k] * g.weight + s.pos[k] * s.weight) / w.max(1e-6);
+                        g.color[k] = g.color[k].max(s.color[k]);
+                    }
+                    g.weight = w;
+                    *n += 1;
+                }
+                None => groups.push((s, 1)),
+            }
+        }
+        // Lone specks (a spark, a reflection) are not fixtures, nor is
+        // anything at the camera itself.
+        groups.retain(|(g, n)| *n >= 2 && g.weight > 0.6 && eye.is_none_or(|e| dist(e, g.pos) > 120.0));
+        let f = self;
+        for fx in &mut f.list {
+            fx.unseen += 1;
+        }
+        for (g, _) in groups {
+            let strength = (g.weight / 12.0).clamp(0.25, 1.0);
+            let room = f.list.len() < MAX_FIXTURES;
+            match f.list.iter_mut().find(|x| near(x.pos, g.pos) < JOIN * 1.5) {
+                Some(x) => {
+                    // On probation, the flames must burn on in one place:
+                    // a long gap or a move starts the count again.
+                    if x.seen < MIN_SEEN && (x.unseen > MAX_GAP || near(x.anchor, g.pos) > MAX_WANDER) {
+                        x.seen = 0;
+                        x.anchor = g.pos;
+                        x.pos = g.pos;
+                    }
+                    // Smooth, so the light does not jump with the flames.
+                    for k in 0..3 {
+                        x.pos[k] += (g.pos[k] - x.pos[k]) * 0.1;
+                        x.color[k] += (g.color[k] - x.color[k]) * 0.1;
+                    }
+                    x.strength += (strength - x.strength) * 0.1;
+                    x.unseen = 0;
+                    x.seen = x.seen.saturating_add(1);
+                }
+                None if room => {
+                    f.next_id = f.next_id.wrapping_add(1);
+                    f.list.push(Fixture { pos: g.pos, color: g.color, strength, unseen: 0, seen: 1, anchor: g.pos, fade: 0.0, id: 0xf1c0_0000 | f.next_id });
+                }
+                None => {}
+            }
+        }
+        let keep = (KEEP_UNSEEN * 60.0) as u32;
+        for x in &mut f.list {
+            let target = if x.unseen < keep && x.seen >= MIN_SEEN { 1.0 } else { 0.0 };
+            x.fade += (target - x.fade).clamp(-1.0 / 30.0, 1.0 / 20.0);
+        }
+        // Flames that never burned steadily go after a second.
+        f.list.retain(|x| (x.unseen < keep || x.fade > 0.0) && (x.seen >= MIN_SEEN || x.unseen < 60) && eye.is_none_or(|e| dist(e, x.pos) < KEEP_DIST));
+    }
+}
+
 /// Distance with the height counted at 0.4: one fire's flames stack up
 /// (y is up or down in every area).
 fn near(a: [f32; 3], b: [f32; 3]) -> f32 {
@@ -289,6 +317,60 @@ mod tests {
         let w = unproject(&inv, s[0] / s[3], s[1] / s[3], s[2] / s[3]).unwrap();
         for k in 0..3 {
             assert!((w[k] - p[k]).abs() < 0.05, "{w:?}");
+        }
+    }
+
+    /// A few flame samples around `at` (one frame's flames).
+    fn flames(at: [f32; 3], jitter: f32) -> Vec<Sample> {
+        (0..6)
+            .map(|i| {
+                let a = i as f32 * 1.1 + jitter;
+                Sample { pos: [at[0] + 8.0 * a.cos(), at[1] + 10.0 + 5.0 * i as f32, at[2] + 8.0 * a.sin()], color: [200.0, 120.0, 30.0], weight: 1.2 }
+            })
+            .collect()
+    }
+
+    fn lit(f: &Fixtures) -> usize {
+        f.list.iter().filter(|x| x.fade > 0.01).count()
+    }
+
+    #[test]
+    fn a_steady_fire_lights_up() {
+        let mut f = Fixtures::default();
+        let eye = Some([0.0, 150.0, -1500.0]);
+        for n in 0..120 {
+            // Flame sprites flicker: now and then a frame with none.
+            let s = if n % 9 == 4 { Vec::new() } else { flames([300.0, 0.0, 200.0], n as f32 * 0.7) };
+            f.update(s, eye);
+        }
+        assert_eq!(lit(&f), 1, "{:?}", f.list);
+    }
+
+    #[test]
+    fn hit_sparks_in_a_fight_are_no_fire() {
+        // Arena fight (Dec 21 bug report): a burst of warm hit sparks every
+        // ~20 frames for a minute, where the fighters are, then 20 s of
+        // nothing. No fixture may light (no embers, no firelight).
+        let mut f = Fixtures::default();
+        let eye = Some([0.0, 150.0, -1500.0]);
+        for n in 0..3600u32 {
+            let hit = n % 20;
+            let s = if hit < 12 {
+                // Sparks fly out and fall from the hit point; the fighters
+                // shuffle about.
+                let at = [100.0 + 40.0 * (n as f32 / 300.0).sin(), 100.0 - 6.0 * hit as f32, 50.0 + 8.0 * hit as f32];
+                flames(at, n as f32)
+            } else {
+                Vec::new()
+            };
+            f.update(s, eye);
+            assert_eq!(lit(&f), 0, "frame {n}: {:?}", f.list);
+        }
+        // A long combo with sparks every frame but flying about: still none.
+        for n in 0..120u32 {
+            let at = [100.0 + 30.0 * (n % 4) as f32, 100.0 - 5.0 * (n % 10) as f32, 50.0 + 20.0 * (n % 3) as f32];
+            f.update(flames(at, n as f32), eye);
+            assert_eq!(lit(&f), 0, "combo frame {n}: {:?}", f.list);
         }
     }
 
