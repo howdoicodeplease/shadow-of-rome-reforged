@@ -332,6 +332,11 @@ pub struct CoopHooks {
     /// Player 1's position words (mPos, mPos_old) while the camera runs
     /// with the players' middle in their place.
     cam_saved: Option<(u32, [u32; 8])>,
+    /// The last [`talk_owner`] (for the SOR_COOP_TALK_LOG print only).
+    talk_seen: Option<u32>,
+    /// Pad 0's `trg` / `rep` words while [`MSG_QUEUE_MOVE`] runs with every
+    /// player's buttons in them, innermost last.
+    msg_saved: Vec<(u32, u32)>,
 }
 
 fn lock(h: &Handle) -> std::sync::MutexGuard<'_, State> {
@@ -378,6 +383,79 @@ fn active(g: &mut dyn Guest, away: u8) -> Vec<(u32, u32)> {
 
 /// `Pl_life_set(this, life change, flag)`: every change to a player's life.
 const PL_LIFE_SET: u32 = 0x0015_9420;
+
+/// `check_round_items(classCOCKPIT *)`: the action prompts around "the
+/// player" (talk, pick up, switches), read from that player's pad. It only
+/// ever looks at player 1, so in co-op the others could never talk to
+/// anyone; it runs for the player next to someone to talk to.
+pub const CHECK_ROUND_ITEMS: u32 = 0x0020_9c30;
+/// `classMESSAGE::queue_move`: the text box, turned on by the buttons of
+/// pad 0 only (`PAD_WORK[0]` trg / rep). In co-op every player's buttons
+/// count while it runs, so whoever started a talk can read it through.
+pub const MSG_QUEUE_MOVE: u32 = 0x0021_7200;
+/// `PAD_WORK[n]` (`0x3c` apart): `trg` +0, `rep` +4.
+const PAD_WORK: u32 = 0x004b_d318;
+const PAD_WORK_SIZE: u32 = 0x3c;
+/// `classWORK_MAN::mpEm_list` and `mpNpc_list`: who can be talked to.
+const TALK_LISTS: [u32; 2] = [WORK_MAN + 4, WORK_MAN + 8];
+/// The talk search's reach (`talkable_search_near` is called with 150).
+const TALK_REACH: f64 = 150.0;
+
+/// Where the people who can be talked to now stand (x, z), as
+/// `talkable_search_near` (0x203230) picks them.
+fn talkable(g: &mut dyn Guest) -> Vec<[f64; 2]> {
+    let mut people = Vec::new();
+    for head in TALK_LISTS {
+        let mut list = g.read_u32(head);
+        let mut n = 0;
+        while list != 0 && list < 0x0200_0000 && n < 256 {
+            n += 1;
+            // WORK_MAN_LIST: pNext +0, pObj +4.
+            let em = g.read_u32(list + 4);
+            list = g.read_u32(list);
+            if em == 0 || em >= 0x0200_0000 {
+                continue;
+            }
+            let attr = g.read_u64(em + 0x30);
+            if g.read_u8(em) & 4 == 0 || attr & 0x10_0000_0000 != 0 || attr & 0x4_0000_0000 != 0 {
+                continue;
+            }
+            // mTalk_enable_flag 1, mTalk_start_flag 0.
+            if g.read_i8(em + 0x754) != 1 || g.read_i8(em + 0x755) != 0 {
+                continue;
+            }
+            let model = g.read_u32(em + 0xe0);
+            if model == 0 || model >= 0x0200_0000 {
+                continue;
+            }
+            people.push([g.read_f32(model + 0x30).to_f64(), g.read_f32(model + 0x38).to_f64()]);
+        }
+    }
+    people
+}
+
+/// The player [`CHECK_ROUND_ITEMS`] should work for: player 1 when they
+/// have someone to talk to in reach (or nobody has), otherwise the first
+/// other player who has. Read from RAM only (no state of its own), so it
+/// is the same on every PC and after a rollback.
+fn talk_owner(g: &mut dyn Guest, away: u8) -> Option<u32> {
+    let ps = active(g, away);
+    if ps.len() < 2 {
+        return None;
+    }
+    let people = talkable(g);
+    if people.is_empty() {
+        return None;
+    }
+    let near = |g: &mut dyn Guest, w: u32| {
+        let (x, z) = (g.read_f32(w + POS).to_f64(), g.read_f32(w + POS + 8).to_f64());
+        people.iter().any(|p| (p[0] - x).hypot(p[1] - z) < TALK_REACH)
+    };
+    if ps[0].0 == 0 && near(g, ps[0].1) {
+        return None;
+    }
+    ps.iter().find(|&&(s, w)| s != 0 && !is_down(g, w) && near(g, w)).map(|&(_, w)| w)
+}
 
 /// The player an enemy at `em` goes for. The game's own target search
 /// (`classLOCKON_MAN`) already sees every player, and the enemy keeps the
@@ -510,6 +588,15 @@ impl CoopHooks {
                     Some(target_for(g, this, &ps))
                 }
             }
+            CHECK_ROUND_ITEMS => {
+                let away = lock(&self.st).away;
+                let who = talk_owner(g, away);
+                if who != self.talk_seen && std::env::var_os("SOR_COOP_TALK_LOG").is_some() {
+                    eprintln!("coop: action prompts now for {}", who.map_or("player 1".into(), |w| format!("{w:#x}")));
+                }
+                self.talk_seen = who;
+                who
+            }
             _ => (this != p1 && g.read_u32(PLAYER_SLOTS + 4) != 0).then_some(this),
         };
         match who {
@@ -582,6 +669,31 @@ impl CoopHooks {
 
     /// `get_pl_work_adr(0, ..)` ("player 1") while swapped answers the
     /// swapped-in player instead.
+    /// Before the text box runs: pad 0's buttons plus every other
+    /// player's (by their pad, `mPad_no`).
+    fn msg_pads_in(&mut self, g: &mut dyn Guest) {
+        let (trg, rep) = (g.read_u32(PAD_WORK), g.read_u32(PAD_WORK + 4));
+        self.msg_saved.push((trg, rep));
+        let away = lock(&self.st).away;
+        let (mut t, mut r) = (trg, rep);
+        for (_, w) in active(g, away) {
+            let pad = u32::from(g.read_u8(w + PAD_NO));
+            if pad != 0 && pad < 4 {
+                t |= g.read_u32(PAD_WORK + pad * PAD_WORK_SIZE);
+                r |= g.read_u32(PAD_WORK + pad * PAD_WORK_SIZE + 4);
+            }
+        }
+        g.write_u32(PAD_WORK, t);
+        g.write_u32(PAD_WORK + 4, r);
+    }
+
+    fn msg_pads_out(&mut self, g: &mut dyn Guest) {
+        if let Some((trg, rep)) = self.msg_saved.pop() {
+            g.write_u32(PAD_WORK, trg);
+            g.write_u32(PAD_WORK + 4, rep);
+        }
+    }
+
     fn redirect_get_pl(&mut self, g: &mut dyn Guest, call: &mut Call) {
         if self.swapped.last().is_some_and(|&p| p != 0) && call.int.get(1) == Some(&0) {
             let now = g.read_u32(PLAYER_SLOTS);
@@ -885,7 +997,7 @@ impl CallHook for CoopHooks {
     }
 
     fn addrs(&self) -> Vec<u32> {
-        vec![AREA_INIT, PLAYER_MOVE, CAM_MOVE, EM_MAIN, EM_RECALC, PL_MAIN, PL_AFTER, PL_RECALC, GET_PL, PL_MOVE_DIE, PL_LIFE_SET]
+        vec![AREA_INIT, PLAYER_MOVE, CAM_MOVE, EM_MAIN, EM_RECALC, PL_MAIN, PL_AFTER, PL_RECALC, GET_PL, PL_MOVE_DIE, PL_LIFE_SET, CHECK_ROUND_ITEMS, MSG_QUEUE_MOVE]
     }
 
     fn before(&mut self, cx: &mut HookCx<'_>, call: &mut Call) {
@@ -912,12 +1024,13 @@ impl CallHook for CoopHooks {
                     call.ret = Some((0, sor_ps2::Ps2F32::ZERO));
                 }
             }
+            MSG_QUEUE_MOVE => self.msg_pads_in(g),
             _ => self.swap_in(g, call),
         }
     }
 
     fn after(&mut self, cx: &mut HookCx<'_>, call: &mut Call) {
-        if lock(&self.st).want <= 1 && self.swapped.is_empty() && self.cam_saved.is_none() {
+        if lock(&self.st).want <= 1 && self.swapped.is_empty() && self.cam_saved.is_none() && self.msg_saved.is_empty() {
             return;
         }
         let g = cx.guest();
@@ -925,6 +1038,7 @@ impl CallHook for CoopHooks {
             AREA_INIT => self.after_area(g),
             CAM_MOVE => self.camera_out(g),
             PLAYER_MOVE | GET_PL | PL_MOVE_DIE | PL_LIFE_SET => {}
+            MSG_QUEUE_MOVE => self.msg_pads_out(g),
             _ => self.swap_out(g),
         }
     }
@@ -936,6 +1050,6 @@ pub fn install(m: &mut crate::Machine) -> Handle {
     let set = m
         .hooks
         .get_or_insert_with(|| Box::new(crate::hooks::Hooks::new()));
-    set.add(Box::new(CoopHooks { st: st.clone(), swapped: Vec::new(), cam_saved: None }));
+    set.add(Box::new(CoopHooks { st: st.clone(), swapped: Vec::new(), cam_saved: None, talk_seen: None, msg_saved: Vec::new() }));
     st
 }

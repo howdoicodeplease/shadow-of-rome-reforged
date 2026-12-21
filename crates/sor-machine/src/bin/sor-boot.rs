@@ -984,7 +984,7 @@ fn main() {
         }
         if let Some(q) = &hap_q {
             for e in std::mem::take(&mut *q.lock().expect("haptics")) {
-                println!("HAPTICS f{f}: {:?} size {} weapon class {} id {}", e.kind, e.size, e.weapon.class, e.weapon.id);
+                println!("HAPTICS f{f}: pad {} {:?} size {} weapon class {} id {}", e.pad, e.kind, e.size, e.weapon.class, e.weapon.id);
             }
         }
         if let Some(h) = &dbg {

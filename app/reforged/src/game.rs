@@ -2433,12 +2433,22 @@ impl Game {
             // Haptics: the game's motors (read, not taken, so the pad's
             // state is untouched), its vibration events and the player's
             // health for the lightbar.
-            self.mixer.set_motors(m.plat.pads.ports[0].actuator);
-            self.mixer.set_health(sor_machine::haptics::player_health(m));
+            // Only this PC's own player's: online that is our seat (its
+            // motors are on the multitap slot the game rumbles for it),
+            // and in local co-op player 1's, so nobody feels another
+            // player's steps and hits.
+            let seat = self.online.as_ref().map_or(0, |o| o.me);
+            let motors = match seat {
+                0 => m.plat.pads.ports[0].actuator,
+                k => m.plat.pads.tap.get(k - 1).map_or([0; 6], |p| p.actuator),
+            };
+            self.mixer.set_motors(motors);
+            self.mixer.set_health(sor_machine::haptics::player_health(m, seat));
             if let Some(q) = &self.haptic_events {
                 let evs = std::mem::take(&mut *q.lock().unwrap_or_else(|e| e.into_inner()));
-                for e in &evs {
-                    self.mixer.event(e, &self.gamepads.map);
+                for e in evs.iter().filter(|e| e.pad as usize == seat) {
+                    // The mixer works for "this PC's pad" (pad 0).
+                    self.mixer.event(&sor_machine::haptics::Event { pad: 0, ..*e }, &self.gamepads.map);
                 }
             }
             let paused = self.menus.active(tick);

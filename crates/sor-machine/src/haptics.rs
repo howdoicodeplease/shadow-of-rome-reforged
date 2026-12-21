@@ -126,8 +126,9 @@ pub type Queue = Arc<Mutex<Vec<Event>>>;
 /// The read-only hook (see the module docs).
 pub struct HapticsHook {
     queue: Queue,
-    /// For each `snd_seq_call_main` running: is it the player's?
-    seq_stack: Vec<bool>,
+    /// For each `snd_seq_call_main` running: the player it is for (their
+    /// pad, `classCHARACTER::mPad_no`), `None` for anyone else.
+    seq_stack: Vec<Option<u8>>,
 }
 
 impl HapticsHook {
@@ -177,15 +178,15 @@ pub fn weapon(g: &mut dyn sor_sim::guest::Guest) -> Weapon {
     }
 }
 
-/// The player's health, 0..1, read straight from guest RAM (for the
-/// DualSense lightbar). `None` outside play.
-pub fn player_health(m: &crate::Machine) -> Option<f32> {
+/// Player `seat`'s health (0 = player 1), 0..1, read straight from guest
+/// RAM (for the DualSense lightbar). `None` outside play.
+pub fn player_health(m: &crate::Machine, seat: usize) -> Option<f32> {
     let ram = &m.ram.main;
     let rd = |a: u32, n: usize| -> Option<&[u8]> {
         let a = (a & 0x01ff_ffff) as usize;
         ram.get(a..a + n)
     };
-    let p = rd(PLAYER_PTR, 4)?;
+    let p = rd(PLAYER_PTR + 4 * seat.min(3) as u32, 4)?;
     let pl = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
     if pl == 0 || pl >= 0x0200_0000 {
         return None;
@@ -214,18 +215,24 @@ impl CallHook for HapticsHook {
     fn before(&mut self, cx: &mut HookCx<'_>, call: &mut Call) {
         let arg = |i: usize| call.int.get(i).copied().unwrap_or(0);
         if call.addr == SND_SEQ_CALL_MAIN {
-            let pl = cx.guest().read_u32(PLAYER_PTR);
+            // Co-op: any player's step, tagged with that player's pad (in
+            // a co-op player's own calls slot 0 holds them, so the slots
+            // are read as they really are).
+            let this = arg(0) as u32;
+            let g = cx.guest();
+            let players = crate::coop::real_players(g);
+            let pad = (this != 0 && players.contains(&this)).then(|| g.read_u8(this + crate::coop::PAD_NO));
             // Never let a lost `after` grow this without end.
             if self.seq_stack.len() > 8 {
                 self.seq_stack.clear();
             }
-            self.seq_stack.push(pl != 0 && arg(0) as u32 == pl);
+            self.seq_stack.push(pad);
             return;
         }
         if call.addr == SET_FOOT_EFC {
-            if self.seq_stack.last() == Some(&true) {
+            if let Some(&Some(pad)) = self.seq_stack.last() {
                 let weapon = weapon(cx.guest());
-                let ev = Event { pad: 0, kind: Kind::Footstep(arg(1) as u8), size: (arg(2) as u8).min(7), weapon };
+                let ev = Event { pad, kind: Kind::Footstep(arg(1) as u8), size: (arg(2) as u8).min(7), weapon };
                 self.push(ev);
             }
             return;
