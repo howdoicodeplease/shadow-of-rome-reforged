@@ -639,7 +639,11 @@ impl Renderer {
     pub(crate) fn pc_copy_swap(&mut self, slot: u32) -> bool {
         let Some(l) = self.pc.layout else { return false };
         let key = PC_KEY + slot;
+        // A stretching copy's picture has its own density (`pc_density`):
+        // the copy reads each target at its own, so only the width must agree.
+        let own = self.pc_density(&l) != self.settings.scale;
         let same = match (self.targets.get(&key), self.targets.get(&l.scene)) {
+            (Some(a), Some(b)) if own => a.width == b.width && a.tex.width() == b.tex.width(),
             // Same width and scale; the picture may be shorter (screen
             // height, `pc_ensure`): the copy reads only the lines on screen.
             // Pixel sizes are rounded per target (4K: 224 lines x 9.64 =
@@ -659,6 +663,17 @@ impl Renderer {
         self.targets.insert(l.scene, a);
         self.targets.insert(key, b);
         true
+    }
+
+    /// Texels per GS pixel of the PC picture for layout `l`: the global
+    /// density, or for a stretching display copy the density of the
+    /// buffer it is copied to (the copy then reads the picture 1:1).
+    pub(crate) fn pc_density(&self, l: &Layout) -> [f32; 2] {
+        let s = self.settings.scale;
+        if l.stretch == [1.0, 1.0] || pc_stretch_old() {
+            return s;
+        }
+        [0, 1].map(|i| if l.stretch[i] > 0.0 { s[i] / l.stretch[i] } else { s[i] })
     }
 
     /// The internal scale changes (`rescale`): the picture slots are kept
@@ -746,10 +761,18 @@ impl Renderer {
         };
         let key = PC_KEY + slot;
         let frame = self.frame;
-        let scale = self.settings.scale;
+        // Texels per GS pixel. A stretching display copy (the cell: 224
+        // lines onto 256) gets the picture drawn at the density of the
+        // buffer it is copied to, so the copy reads it 1:1: the room is
+        // drawn at the screen's full height, not drawn 224 lines tall and
+        // stretched (that repeated one screen row in 8 at 4K, 1 in 16 with
+        // DLSS Performance). SOR_PC_STRETCH_OLD=1: the global density.
+        let scale = self.pc_density(&l);
+        let max = self.device.limits().max_texture_dimension_2d;
+        let (pw, ph) = (((w as f32 * scale[0]).round() as u32).clamp(1, max), ((h as f32 * scale[1]).round() as u32).clamp(1, max));
         if !self.targets.get(&key).is_some_and(|t| t.width == w && t.height == h) || self.pc.scales.get(&key) != Some(&scale) {
             self.pc.scales.insert(key, scale);
-            let tex = self.new_color(w, h, "pc picture");
+            let tex = self.new_color_px(pw, ph, "pc picture");
             let view = tex.create_view(&Default::default());
             self.targets.insert(
                 key,
@@ -759,8 +782,7 @@ impl Renderer {
         if let Some(t) = self.targets.get_mut(&key) {
             t.last_used = frame;
         }
-        if !self.depths.get(&PC_ZKEY).is_some_and(|d| d.width == w && d.height == h) {
-            let (pw, ph) = self.px(w, h);
+        if !self.depths.get(&PC_ZKEY).is_some_and(|d| d.width == w && d.height == h && d._tex.width() == pw && d._tex.height() == ph) {
             let tex = self.device.create_texture(&gpu::TextureDescriptor {
                 label: Some("pc depth"),
                 size: gpu::Extent3d { width: pw, height: ph, depth_or_array_layers: 1 },
@@ -1391,6 +1413,13 @@ pub(crate) fn pc_trace_on() -> bool {
 
 /// `SOR_PC_FULL_HEIGHT=1` (or the older `SOR_PC_SCREEN_HEIGHT=0`): PC
 /// pictures at the GS path's 512-line size (Dec 19 to Dec 20 default).
+/// `SOR_PC_STRETCH_OLD=1`: a stretching display copy's picture drawn at
+/// the global density and stretched by the copy (before Dec 21).
+pub(crate) fn pc_stretch_old() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("SOR_PC_STRETCH_OLD").is_ok_and(|v| v == "1"))
+}
+
 pub(crate) fn pc_full_height() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| {

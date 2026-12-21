@@ -1601,6 +1601,12 @@ impl Renderer {
 
     fn new_color(&self, w: u32, h: u32, label: &str) -> gpu::Texture {
         let (pw, ph) = self.px(w, h);
+        self.new_color_px(pw, ph, label)
+    }
+
+    /// A colour target of `pw` x `ph` texels (its own density, not
+    /// `settings.scale`: the PC picture of a stretching display copy).
+    fn new_color_px(&self, pw: u32, ph: u32, label: &str) -> gpu::Texture {
         self.device.create_texture(&gpu::TextureDescriptor {
             label: Some(label),
             size: gpu::Extent3d {

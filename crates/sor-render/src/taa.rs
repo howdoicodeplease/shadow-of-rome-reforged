@@ -895,6 +895,7 @@ impl Renderer {
         }
         self.taa.last_3d = frame;
         let plan = region.and_then(|g| self.upscale_plan(size, k, g));
+        dlss_log(|| format!("plan frame {frame} region {region:?} k {k:?} plan {:?}", plan.as_ref().map(|p| (p.base, p.render, p.out, p.origin, p.k))));
         // Frame generation reads this frame's motion and depth over the
         // shown rectangle (texels).
         if self.fg.on {

@@ -241,6 +241,23 @@ impl Renderer {
             self.flush(enc, b);
             let region = match &op.kind {
                 FrameOpKind::Copy { src, stretch: None, .. } => Some(crate::upscale::CopyRegion { dst: key, rect: [r[0], r[1], r[2], r[3]], src: [src[0], src[1]] }),
+                // A stretching copy that reads its source 1:1 in texels
+                // (the PC picture drawn at the destination's density,
+                // `pc_density`): upscaled like an unstretched one, over the
+                // source's rectangle (GS pixels of the source).
+                FrameOpKind::Copy { src, stretch: Some(st), .. } => {
+                    let [[_, kx], [_, ky]] = st.affine();
+                    let d = &self.targets[&key];
+                    let s = &self.targets[&k];
+                    let dens = |t: &crate::Target| [t.tex.width() as f64 / t.width.max(1) as f64, t.tex.height() as f64 / t.height.max(1) as f64];
+                    let (dd, ds) = (dens(d), dens(s));
+                    let one = (ds[0] * kx - dd[0]).abs() < 0.01 * dd[0] && (ds[1] * ky - dd[1]).abs() < 0.01 * dd[1];
+                    one.then(|| {
+                        let w = (f64::from(r[2] - r[0]) * kx).round() as u32;
+                        let h = (f64::from(r[3] - r[1]) * ky).round() as u32;
+                        crate::upscale::CopyRegion { dst: key, rect: [r[0], r[1], r[0] + w, r[1] + h], src: [src[0], src[1]] }
+                    })
+                }
                 _ => None,
             };
             if !op.inner {
