@@ -1,11 +1,15 @@
-# Pushing a tag like v0.1.0 builds the Windows zip with the same script as
-# "Make release.bat" (without DLSS: the DLSS SDK is not in the repository)
-# and attaches it to a DRAFT GitHub release. Nothing is published until you
-# press Publish on the draft.
+# Builds the Windows zip with the same script as "Make release.bat" and
+# publishes it as a GitHub release (marked pre-release).
+#   - push a tag like v0.1.0, or
+#   - push to the `release` branch: the release is named after the version in
+#     Cargo.toml (v<version>), and its tag is made on that commit.
+# DLSS: the public NVIDIA DLSS SDK (github.com/NVIDIA/DLSS) is fetched during
+# the build; if it can't be fetched the zip is built without DLSS.
 name: Release
 on:
   push:
     tags: ['v*']
+    branches: [release]
   workflow_dispatch:
 
 permissions:
@@ -19,13 +23,38 @@ jobs:
       - name: Rust (from rust-toolchain.toml)
         run: rustup show
       - uses: Swatinem/rust-cache@v2
+      - name: Fetch the NVIDIA DLSS SDK
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          git clone --depth 1 https://github.com/NVIDIA/DLSS.git dlss-sdk
+          git -C dlss-sdk lfs pull 2>$null
+          $lib = 'dlss-sdk\lib\Windows_x86_64\x64\nvsdk_ngx_d.lib'
+          $dll = 'dlss-sdk\lib\Windows_x86_64\rel\nvngx_dlss.dll'
+          if (-not (Test-Path $lib) -or -not (Test-Path $dll) -or (Get-Item $dll).Length -lt 1MB -or -not (Test-Path 'dlss-sdk\LICENSE.txt')) {
+            Write-Warning 'DLSS SDK not usable: building without DLSS'
+            Remove-Item -Recurse -Force dlss-sdk -ErrorAction SilentlyContinue
+          }
       - name: Build the release zip
         shell: pwsh
-        run: ./tools/release/make-release.ps1 -NoDlss
-      - name: Draft release
+        run: ./tools/release/make-release.ps1
+      - name: Release name
+        id: ver
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF -like 'refs/tags/*') { $tag = $env:GITHUB_REF_NAME } else {
+            $v = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+            $tag = "v$v"
+          }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+      - name: Publish the release
         uses: softprops/action-gh-release@v2
         with:
-          draft: true
+          tag_name: ${{ steps.ver.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: ${{ steps.ver.outputs.tag }}
+          prerelease: true
+          draft: false
           body_path: docs/release/RELEASE-NOTES.md
           files: |
             dist/*.zip

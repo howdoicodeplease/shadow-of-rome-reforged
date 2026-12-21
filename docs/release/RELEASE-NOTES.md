@@ -1,14 +1,15 @@
 # Shadow of Rome: Reforged v0.1.0 (first public release)
 
-**Draft.** A PC recompilation of *Shadow of Rome* (PS2, 2005, PAL
-SLES-52950). The original game logic runs as ported Rust code; a new PC
-engine is built around it. **No game content is included:** you install the
+**Early pre-release: it plays, but expect bugs.** A native PC port of
+*Shadow of Rome* (PS2, 2005, PAL SLES-52950), rebuilt in Rust from a
+decompilation, with a new PC engine around the game's own logic. **No game content is included:** you install the
 game from your own disc image.
 
 ## Getting started
 
-1. Download `ShadowOfRome-Reforged-v0.1.0-windows-x64.zip` and unzip it.
-2. Run `Shadow of Rome.exe`, click **Install from disc image...** and pick
+1. Download the `ShadowOfRome-Reforged-v0.1.0-windows-x64...zip` below and unzip it
+   into its own folder.
+2. Run `Shadow of Rome.exe`, click **Install from disc image** and pick
    your `.iso` (PAL, SLES-52950).
 3. Choose your settings and press **Play**.
 
