@@ -27,8 +27,8 @@
 @group(0) @binding(16) var out_di: texture_storage_2d<rgba32float, write>;
 @group(0) @binding(17) var out_pt_geo: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(18) var out_normal: texture_storage_2d<rgba16float, write>;
-@group(0) @binding(19) var out_diff_albedo: texture_storage_2d<rgba8unorm, write>;
-@group(0) @binding(20) var out_spec_albedo: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(19) var out_diff_albedo: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(20) var out_spec_albedo: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(21) var out_lin_depth: texture_storage_2d<r32float, write>;
 
 @group(0) @binding(22) var di_cur: texture_2d<f32>;

@@ -320,8 +320,8 @@ const PT_COMP_SIZE: u64 = std::mem::size_of::<PtComp>() as u64;
 /// | field | format | holds |
 /// |---|---|---|
 /// | `color` | Rgba16Float | noisy linear HDR radiance (exposure not applied) |
-/// | `diffuse_albedo` | Rgba8Unorm | linear, base * (1 - metal) |
-/// | `specular_albedo` | Rgba8Unorm | linear, split-sum env BRDF of F0 |
+/// | `diffuse_albedo` | Rgba16Float | linear, base * (1 - metal) |
+/// | `specular_albedo` | Rgba16Float | linear, split-sum env BRDF of F0 |
 /// | `normal_roughness` | Rgba16Float | world normal xyz, perceptual roughness a |
 /// | `depth` | Depth32Float | hardware depth, GS convention: larger is nearer, 0 = nothing drawn (reversed-Z style) |
 /// | `linear_depth` | R32Float | view depth (the camera's w, world units), 0 = nothing drawn |
@@ -2906,7 +2906,8 @@ impl GameRt {
         let settings = self.pt_settings;
         let make_images = |gpu: &mut dyn RtGpu| {
             (
-                texture(gpu, "pt pre albedo", size, Format::Rgba8Unorm, true),
+                // Linear colour: float, as 8 bits linear band dark colours.
+                texture(gpu, "pt pre albedo", size, Format::Rgba16Float, true),
                 texture(gpu, "pt pre baked light", size, Format::Rgba8Unorm, true),
                 texture(gpu, "pt pre motion", size, Format::Rg16Float, true),
             )
@@ -2941,7 +2942,7 @@ impl GameRt {
                     targets: &[
                         ColorTarget { format: PREPASS_NORMAL_FORMAT, write_alpha: true },
                         ColorTarget { format: Format::Rgba8Unorm, write_alpha: true },
-                        ColorTarget { format: Format::Rgba8Unorm, write_alpha: true },
+                        ColorTarget { format: Format::Rgba16Float, write_alpha: true },
                         ColorTarget { format: Format::Rgba8Unorm, write_alpha: true },
                         ColorTarget { format: Format::Rg16Float, write_alpha: true },
                     ],

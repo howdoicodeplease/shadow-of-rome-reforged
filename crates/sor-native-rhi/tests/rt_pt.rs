@@ -233,7 +233,7 @@ fn path_tracing_lights_a_stage_frame() {
     }
     assert!(out.chunks_exact(4).all(|p| p[3] == 200), "alpha changed");
     // Geometry pixels: where the prepass drew (diffuse albedo alpha).
-    let drawn = rgba8(&mut gpu, rt.pt_view_outputs().unwrap().diffuse_albedo);
+    let drawn = rgba16(&mut gpu, rt.pt_view_outputs().unwrap().diffuse_albedo);
     let geo: Vec<(u32, u32)> = (0..H).flat_map(|y| (0..W).map(move |x| (x, y))).filter(|&(x, y)| drawn[(y * W + x) as usize][3] > 0.0).collect();
     let changed = geo.iter().filter(|&&(x, y)| px(x, y) != inp(x, y)).count();
     let total = geo.len();
@@ -385,7 +385,7 @@ fn path_tracing_conserves_energy() {
     let o = rt.pt_view_outputs().unwrap();
     let illum = rgba16(&mut gpu, o.diffuse_illumination);
     let fin = rgba16(&mut gpu, o.final_color);
-    let alb = rgba8(&mut gpu, o.diffuse_albedo);
+    let alb = rgba16(&mut gpu, o.diffuse_albedo);
     let l = c.powf(2.2);
     let want = l * sn;
     let (mut n, mut worst_i, mut worst_f) = (0, 0.0f32, 0.0f32);
@@ -425,7 +425,7 @@ fn wet_ground_is_smoother_and_darker() {
         rt.set_wetness(wet);
         run(gpu, rt, &a, &f, 1);
         let o = rt.pt_view_outputs().unwrap();
-        (rgba16(gpu, o.normal_roughness), rgba8(gpu, o.diffuse_albedo))
+        (rgba16(gpu, o.normal_roughness), rgba16(gpu, o.diffuse_albedo))
     };
     let (dry_n, dry_a) = shot(&mut rt, &mut gpu, 0);
     let (wet_n, wet_a) = shot(&mut rt, &mut gpu, 1);
@@ -821,7 +821,7 @@ fn radiance_cache_adds_further_bounces() {
         run(&mut gpu, &mut rt, &a, &f, 48);
         let o = rt.pt_view_outputs().unwrap();
         let illum = rgba16(&mut gpu, o.diffuse_illumination);
-        let alb = rgba8(&mut gpu, o.diffuse_albedo);
+        let alb = rgba16(&mut gpu, o.diffuse_albedo);
         let (mut s, mut n) = (0.0f32, 0u32);
         for (i, p) in illum.iter().enumerate() {
             if alb[i][3] > 0.0 {

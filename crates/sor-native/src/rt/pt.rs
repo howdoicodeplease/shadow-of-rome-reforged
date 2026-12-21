@@ -208,7 +208,8 @@ pub struct PtFrameInput<'a> {
     pub depth: Image,
     /// [`super::PREPASS_NORMAL_FORMAT`]: oct normal, roughness, metal.
     pub normal_rough: Image,
-    /// `Rgba8Unorm`, linear base colour.
+    /// `Rgba16Float` (any format the prepass draws; float keeps dark
+    /// colours smooth), linear base colour.
     pub albedo: Image,
     /// `Rgba8Unorm`, baked vertex light (display-referred), a = 1 where the
     /// fill applies.
@@ -233,9 +234,9 @@ pub struct PtFrameInput<'a> {
 pub struct PtViewOutputs {
     /// `Rgba16Float`, noisy HDR radiance, linear (exposure not applied).
     pub color: Image,
-    /// `Rgba8Unorm`, linear: base colour * (1 - metal).
+    /// `Rgba16Float`, linear: base colour * (1 - metal).
     pub diffuse_albedo: Image,
-    /// `Rgba8Unorm`, linear: the split-sum environment BRDF of F0 (what the
+    /// `Rgba16Float`, linear: the split-sum environment BRDF of F0 (what the
     /// specular lobe reflects in total).
     pub specular_albedo: Image,
     /// `Rgba16Float`: world normal (xyz, unit), roughness (a, perceptual).
@@ -565,8 +566,11 @@ impl Targets {
         Targets {
             geo: [t("pt geo", Rgba16Float), t("pt geo", Rgba16Float)],
             normal: t("pt normal roughness", Rgba16Float),
-            diff_albedo: t("pt diffuse albedo", Rgba8Unorm),
-            spec_albedo: t("pt specular albedo", Rgba8Unorm),
+            // Float, not 8-bit: these are linear, and 8 bits linear leave a
+            // dark texture (skin, red cloth) only a few steps, which the
+            // denoiser (DLSS-RR divides by them) turns into contour bands.
+            diff_albedo: t("pt diffuse albedo", Rgba16Float),
+            spec_albedo: t("pt specular albedo", Rgba16Float),
             lin_depth: t("pt linear depth", R32Float),
             di: [t("pt di reservoirs", Rgba32Float), t("pt di reservoirs", Rgba32Float)],
             gi_a: [t("pt gi reservoirs a", Rgba32Float), t("pt gi reservoirs a", Rgba32Float)],

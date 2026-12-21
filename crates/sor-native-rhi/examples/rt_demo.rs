@@ -1231,9 +1231,10 @@ mod pt_demo {
             save(&out.join("pt-final-cpu.png"), size, &fin);
         }
         let alb = gpu.read_image(v.diffuse_albedo).expect("read-back");
-        let alb: Vec<u8> = alb.chunks_exact(4).flat_map(|c| {
-            let e = |x: u8| ((x as f32 / 255.0).powf(1.0 / 2.2) * 255.0) as u8;
-            [e(c[0]), e(c[1]), e(c[2]), 255]
+        let alb: Vec<u8> = alb.chunks_exact(8).flat_map(|c| {
+            let g = |k: usize| f16_to_f32(u16::from_le_bytes([c[2 * k], c[2 * k + 1]]));
+            let e = |x: f32| (x.max(0.0).powf(1.0 / 2.2) * 255.0).min(255.0) as u8;
+            [e(g(0)), e(g(1)), e(g(2)), 255]
         }).collect();
         save(&out.join("pt-albedo.png"), size, &alb);
         let nb = gpu.read_image(v.normal_roughness).expect("read-back");
