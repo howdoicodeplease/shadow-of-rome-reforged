@@ -42,8 +42,10 @@ licence and source offer) from its own publisher.
 
 ## Not bundled: Steam
 
-Online co-op uses Steam's relay through `steam_api64.dll`, which is not in
-the zip (Valve's Steamworks SDK terms). Everything else works without it.
+Online co-op can also go through Steam's relay, which needs
+`steam_api64.dll`. It is not in the zip (Valve's Steamworks SDK terms).
+Online co-op by IP address (the router port is opened by UPnP, or forward it
+by hand) works without it, as does everything else.
 
 ## NVIDIA DLSS
 

@@ -369,7 +369,7 @@ pub mod steam {
             {
                 let dll = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.join("steam_api64.dll")));
                 if !dll.is_some_and(|d| d.exists()) {
-                    return Err("steam_api64.dll is not next to the game (run Build.bat)".into());
+                    return Err("steam_api64.dll is not next to the game (only Steam's relay needs it: joining by IP address still works)".into());
                 }
             }
             let client = Client::init_app(APP).map_err(|e| format!("Steam is not running ({e})"))?;

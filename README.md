@@ -70,6 +70,12 @@ Everything not in the launcher is in the game: press **F1**.
 
 If the game crashes, `crash-log.txt` in the game folder says why.
 
+**Online co-op** works by IP address: the host's game asks the router to
+open port **7777 (TCP and UDP)** by UPnP. If the router has UPnP off, forward
+that port to the host's PC by hand. Joining through Steam's relay (for
+routers that let nothing in) also needs `steam_api64.dll` next to the exe,
+which the zip does not include (Valve's terms).
+
 ## What's new
 
 Every addition can be switched off in F1, so the game can still be played
