@@ -837,6 +837,9 @@ pub struct Renderer {
     ui_gs: [u64; 4],
     /// The last layer draw went to `hud2d` (not the GS path).
     ui_native_last: bool,
+    /// The last `draw` reached the GS emulation pipeline (not the HUD
+    /// renderer, not dropped): audit item 2's count.
+    drew_gs: bool,
     /// Filmic tone mapping, auto exposure, HDR signal (`photo`).
     tonemap: photo::Tonemap,
     /// Height fog and light shafts (`photo`).
@@ -1211,6 +1214,7 @@ impl Renderer {
             no_ceiling: sor_ui::no_ceiling(&device, &queue),
             ui_gs: [0; 4],
             ui_native_last: true,
+            drew_gs: false,
             tonemap: Default::default(),
             atmos: Default::default(),
             sky: Default::default(),
@@ -1951,9 +1955,11 @@ impl Renderer {
                     self.art_now = art.get(&i).cloned();
                     let reads = self.pc_reads_swap(&mut enc, &mut b, i);
                     if !dbg.skip && !self.efx_draw(&mut enc, &mut b, i, d, self.ui.route, mem) {
-                        // Audit item 2: a GS-path draw inside a PC tick (the
-                        // effects the fx pipeline took are not counted).
-                        if self.pc.active && self.pc.layout.is_some() && pc_copy.is_none() && !dbg.skip && self.replay.alpha.is_none() {
+                        self.draw(&mut enc, &mut b, dbg.replace.as_ref().unwrap_or(d), mem);
+                        // Audit item 2: a GS-path draw inside a PC tick (effects the fx
+                        // pipeline took and HUD draws the HUD renderer took are
+                        // not counted).
+                        if self.drew_gs && self.pc.active && self.pc.layout.is_some() && pc_copy.is_none() && !dbg.skip && self.replay.alpha.is_none() {
                             self.pc.gs_draws += 1;
                             if std::env::var_os("SOR_PC_DEBUG").is_some() {
                                 eprintln!(
@@ -1962,7 +1968,6 @@ impl Renderer {
                                 );
                             }
                         }
-                        self.draw(&mut enc, &mut b, dbg.replace.as_ref().unwrap_or(d), mem);
                     }
                     if let Some(slot) = reads {
                         self.flush(&mut enc, &mut b);
@@ -2668,6 +2673,9 @@ impl Renderer {
 
     fn draw(&mut self, enc: &mut gpu::CommandEncoder, b: &mut Batch, d: &Draw, mem: &LocalMemory) {
         let _prof = prof::time(prof::Part::Draw);
+        if self.clamping == 0 && !self.converting {
+            self.drew_gs = false;
+        }
         // Taken first: the format-conversion and clamp passes below draw too.
         let shift = if self.clamping == 0 && !self.converting { self.vertex_shift.take() } else { None };
         let st = &d.state;
@@ -3279,6 +3287,9 @@ impl Renderer {
                 self.flush(enc, b);
             }
             self.ui_native_last = false;
+        }
+        if top {
+            self.drew_gs = true;
         }
         let scissor = [sc.x0(), sc.y0(), sc.x1() + 1, sc.y1() + 1];
         let blend_constant = st.alpha.fix() as f64 / 128.0;
