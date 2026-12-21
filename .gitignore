@@ -134,6 +134,8 @@ nvngx_dlssd.dll
 /sl.*.dll
 /nvngx_dlssg.dll
 /NvLowLatencyVk.dll
+# Steamworks redistributable, copied here by Build.bat
+/steam_api64.dll
 
 # Added Dec 18 (release prep): more player settings, debug-tool output and
 # the stopped Blender character remakes (1.7 GB of .blend files)
