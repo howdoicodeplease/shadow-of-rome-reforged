@@ -367,11 +367,14 @@ impl Renderer {
     /// The indices of `cmds` after which a frame's ray tracing runs: each
     /// frame's last native model or level item.
     pub(crate) fn rt_points(&self, cmds: &[Command]) -> Vec<usize> {
-        if !self.rt_enabled() {
-            // Ray tracing off: the planar shadows draw again (`rt_run`
-            // sets this while it traces).
-            sor_native::items::RT_SHADOWS_ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
-        }
+        // Planar character shadows stand down while ray tracing is on (the
+        // traced lights cast them). Set from the setting once per list, not
+        // per traced frame: a list with a second, empty trace point used to
+        // turn them back on for the next frame, so they flickered.
+        // Only real tracing counts: screen-space reflections / ambient
+        // occlusion also run through the tracer with ray tracing off.
+        let traces_shadows = self.scene.rt.as_ref().is_some_and(|r| r.can_trace() && (r.quality() != RtQuality::Off || r.path_tracing()));
+        sor_native::items::RT_SHADOWS_ACTIVE.store(traces_shadows, std::sync::atomic::Ordering::Relaxed);
         if !self.rt_enabled() && !self.atmos_on() && !self.world_fx_on() && !self.sky_on()
             && !crate::embers::embers_on()
             && !crate::fixtures::fixtures_on()
@@ -561,9 +564,6 @@ impl Renderer {
         self.scene.rt_frame.effects = frame.effects;
         let want_rr = frame.ray_reconstruction;
         let tracing = !frame.items.is_empty() && self.rt_enabled();
-        // Traced frames take the characters' shadows from the traced
-        // lights: the planar shadow items stand down (next frame on).
-        sor_native::items::RT_SHADOWS_ACTIVE.store(tracing, std::sync::atomic::Ordering::Relaxed);
         if !tracing {
             return;
         }
