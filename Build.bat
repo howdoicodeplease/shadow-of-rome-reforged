@@ -118,4 +118,6 @@ exit /b %RC%
 :steamdll
 rem steam_api64.dll (from the steamworks crate's build) next to the exes.
 for /d %%B in ("%~dp0target\%~1\build\steamworks-sys-*") do if exist "%%B\out\steam_api64.dll" copy /y "%%B\out\steam_api64.dll" "%~dp0steam_api64.dll" >nul
+rem Newer cargo: build\steamworks-sys\<hash>\out
+if exist "%~dp0target\%~1\build\steamworks-sys\" for /d %%B in ("%~dp0target\%~1\build\steamworks-sys\*") do if exist "%%B\out\steam_api64.dll" copy /y "%%B\out\steam_api64.dll" "%~dp0steam_api64.dll" >nul
 exit /b 0
