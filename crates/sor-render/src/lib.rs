@@ -196,6 +196,22 @@ fn write_box(d: &Draw) -> [u32; 4] {
     ]
 }
 
+/// One axis of [`read_box`]: the range the wrap mode `wm` leaves the
+/// coordinates `lo..hi` in.
+fn read_axis(lo: f32, hi: f32, wm: u32, size: f32, min: u32, max: u32) -> Option<(u32, u32)> {
+    const PAD: f32 = 4.0;
+    let (lo, hi) = match wm {
+        // Repeat: a box only while it stays inside the texture.
+        0 if lo < 0.0 || hi > size => return None,
+        0 | 1 => (lo, hi),
+        // Region clamp: held inside [min, max]. Games can leave them the
+        // wrong way round (seen after loading a snapshot); no plain box then.
+        2 if min <= max => (lo.clamp(min as f32, max as f32), hi.clamp(min as f32, max as f32)),
+        _ => return None,
+    };
+    Some(((lo - PAD).floor().clamp(0.0, size) as u32, (hi + PAD).ceil().clamp(0.0, size) as u32 + 1))
+}
+
 /// The texels a draw can sample, in GS pixels of the buffer it reads
 /// (padded for filtering and box sampling), or `None` when that is not
 /// a plain box (repeats past the texture's edge, region repeats).
@@ -224,21 +240,8 @@ fn read_box(d: &Draw) -> Option<[u32; 4]> {
     if u0 > u1 {
         return None;
     }
-    const PAD: f32 = 4.0;
-    // One axis: the range the wrap mode leaves the coordinates in.
-    let axis = |lo: f32, hi: f32, wm: u32, size: f32, min: u32, max: u32| -> Option<(u32, u32)> {
-        let (lo, hi) = match wm {
-            // Repeat: a box only while it stays inside the texture.
-            0 if lo < 0.0 || hi > size => return None,
-            0 | 1 => (lo, hi),
-            // Region clamp: held inside [min, max].
-            2 => (lo.clamp(min as f32, max as f32), hi.clamp(min as f32, max as f32)),
-            _ => return None,
-        };
-        Some(((lo - PAD).floor().clamp(0.0, size) as u32, (hi + PAD).ceil().clamp(0.0, size) as u32 + 1))
-    };
-    let (x0, x1) = axis(u0, u1, c.wms(), tw, c.minu(), c.maxu())?;
-    let (y0, y1) = axis(v0, v1, c.wmt(), th, c.minv(), c.maxv())?;
+    let (x0, x1) = read_axis(u0, u1, c.wms(), tw, c.minu(), c.maxu())?;
+    let (y0, y1) = read_axis(v0, v1, c.wmt(), th, c.minv(), c.maxv())?;
     Some([x0, y0, x1, y1])
 }
 
@@ -5875,4 +5878,16 @@ fn seed_from_uploads() -> bool {
 fn pc_aa_grow_old() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("SOR_PC_AA_GROW").is_ok_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+mod read_axis_tests {
+    use super::read_axis;
+
+    #[test]
+    fn region_clamp_limits() {
+        assert_eq!(read_axis(0.0, 60.0, 2, 64.0, 8, 49), Some((4, 54)));
+        // The wrong way round: this ended the render thread.
+        assert_eq!(read_axis(0.0, 60.0, 2, 64.0, 49, 0), None);
+    }
 }
