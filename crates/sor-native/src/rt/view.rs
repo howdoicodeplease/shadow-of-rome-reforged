@@ -57,6 +57,9 @@ pub struct RtFrameInput<'a> {
     pub ambient: [f32; 3],
     /// Drop all history (camera cut, area load).
     pub reset_history: bool,
+    /// Real lights stand in for the level's stored light
+    /// ([`super::relight`]): `lights` are the sun, then the rest.
+    pub room: Option<super::relight::AreaLight>,
 }
 
 /// What the screen-space tracer ([`RtView::render_screen`]) reads in place
@@ -118,7 +121,8 @@ struct GpuFrame {
     ambient: [f32; 4],
     counts: [u32; 4],
     extra: [u32; 4],
-    lights: [GpuLight; 4],
+    lights: [GpuLight; super::relight::FRAME_LIGHTS],
+    room: super::relight::GpuRoom,
 }
 
 const FLAG_SHADOWS: u32 = 1;
@@ -368,8 +372,8 @@ impl RtView {
                 flags |= bit;
             }
         }
-        let mut lights = [GpuLight::zeroed(); 4];
-        let count = input.lights.len().min(4);
+        let mut lights = [GpuLight::zeroed(); super::relight::FRAME_LIGHTS];
+        let count = input.lights.len().min(if input.room.is_some() { super::relight::FRAME_LIGHTS } else { 4 });
         for (g, l) in lights.iter_mut().zip(input.lights) {
             match l.kind {
                 RtLightKind::Directional { to_light, angular_radius } => {
@@ -379,6 +383,11 @@ impl RtView {
                 RtLightKind::Point { position, range, .. } => {
                     g.pos_dir = [position[0], position[1], position[2], 1.0];
                     g.color = [l.color[0], l.color[1], l.color[2], 1.0 / range.max(1e-6)];
+                }
+                RtLightKind::Window { position, facing, radius } => {
+                    let (w, yaw) = super::relight::window_words(facing, radius);
+                    g.pos_dir = [position[0], position[1], position[2], w];
+                    g.color = [l.color[0], l.color[1], l.color[2], yaw];
                 }
             }
         }
@@ -393,6 +402,7 @@ impl RtView {
             counts: [self.frame_index, count as u32, flags, div],
             extra: [sub[0], sub[1], s.shadow_lights.min(3), reset as u32],
             lights,
+            room: input.room.map_or(super::relight::GpuRoom::zeroed(), |r| r.gpu()),
         };
         gpu.write_buffer(self.frame_buf, 0, bytemuck::bytes_of(&frame));
 

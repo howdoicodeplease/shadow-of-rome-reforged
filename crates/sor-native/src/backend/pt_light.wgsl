@@ -165,7 +165,15 @@ fn pt_light_count() -> u32 {
 fn pt_light_at(i: u32, x: vec3<f32>) -> PtLightSample {
     let light = pt_lights[i];
     var s: PtLightSample;
-    if light.pos_dir.w > 0.5 {
+    if light.pos_dir.w >= 1000.0 {
+        // A window (`rt::relight`).
+        let d = light.pos_dir.xyz - x;
+        let r = light.pos_dir.w - 1000.0;
+        s.dist = length(d);
+        s.l = d / max(s.dist, 1e-4);
+        s.li = light.color.rgb * rt_window(s.l, s.dist, r, light.color.w);
+        s.radius = atan(r / max(s.dist, 1e-4));
+    } else if light.pos_dir.w > 0.5 {
         let d = light.pos_dir.xyz - x;
         let dist = length(d);
         s.dist = dist;
@@ -230,6 +238,30 @@ fn pt_nee(pos: vec3<f32>, n: vec3<f32>, albedo: vec3<f32>) -> vec3<f32> {
     if count == 0u {
         return vec3<f32>(0.0);
     }
+    if rt_room() {
+        // Real lights: the pick follows what each would give unshadowed
+        // (most windows are nowhere near).
+        var sum = 0.0;
+        var pick = 0u;
+        var pw = 0.0;
+        for (var k = 0u; k < min(count, 24u); k += 1u) {
+            let g = pt_light_at(k, pos);
+            let w = rt_luma(g.li) * max(dot(n, g.l), 0.0);
+            sum += w;
+            if w > 0.0 && pt_rand() * sum <= w {
+                pick = k;
+                pw = w;
+            }
+        }
+        if pw <= 0.0 {
+            return vec3<f32>(0.0);
+        }
+        let g = pt_light_at(pick, pos);
+        if !pt_visible(pos, n, g) {
+            return vec3<f32>(0.0);
+        }
+        return albedo * g.li * (max(dot(n, g.l), 0.0) * sum / pw);
+    }
     // Half the samples go to the directional lights and half to the point
     // lights when there are both (each set picked uniformly).
     let dirs = min(pt.counts3.x, count);
@@ -265,6 +297,20 @@ fn pt_hit_fill(h: Surface) -> vec3<f32> {
         return vec3<f32>(0.0);
     }
     return pt_lin(h.albedo.rgb) * pt_lin(h.vcolor) * pt.sky.w;
+}
+
+// Light of a ray that hit nothing. Where real lights stand in for the
+// stored light, the sky is counted as the windows' own light, so only
+// mirror rays (`pt_mirror_ray`) see it.
+var<private> pt_mirror_ray: bool;
+fn pt_miss(origin: vec3<f32>, dir: vec3<f32>, mirror: bool) -> vec3<f32> {
+    if !rt_room() {
+        return pt.sky.rgb;
+    }
+    if !mirror {
+        return vec3<f32>(0.0);
+    }
+    return rt_room_sky(origin, dir);
 }
 
 // Last frame's final radiance at a world point that was on screen, if the
@@ -335,7 +381,7 @@ fn pt_shade_hit(h: Surface, dist: f32) -> vec3<f32> {
                 train = pt_cacheable(h2);
             }
         } else {
-            lo += albedo * pt.sky.rgb;
+            lo += albedo * pt_miss(o, dir, false);
         }
         if train {
             sharc_update(h.position, h.normal, pt_clamp_luma(lo, pt.misc.x));
@@ -350,8 +396,10 @@ fn pt_shade_hit(h: Surface, dist: f32) -> vec3<f32> {
         if hit.kind != RAY_QUERY_INTERSECTION_NONE {
             lo += albedo * pt_shade_hit_local(surface_at(hit, o, dir));
         } else {
-            lo += albedo * pt.sky.rgb;
+            lo += albedo * pt_miss(o, dir, false);
         }
+    } else if rt_room() {
+        lo += albedo * frame.room_ambient.rgb;
     } else {
         lo += albedo * pt.sky.rgb * 0.5;
     }
@@ -377,7 +425,7 @@ fn pt_trace_path(origin: vec3<f32>, dir: vec3<f32>) -> PtPath {
         p.n = h.normal;
         p.hit = true;
     } else {
-        p.lo = pt_clamp_luma(pt.sky.rgb, pt.misc.x);
+        p.lo = pt_clamp_luma(pt_miss(origin, dir, pt_mirror_ray), pt.misc.x);
         p.pos = origin + dir * pt.misc.w;
         p.n = -dir;
         p.hit = false;

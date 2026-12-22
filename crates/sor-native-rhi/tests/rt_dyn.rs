@@ -105,9 +105,10 @@ fn frame(gpu: &mut RtVk, mode: u8) -> (Vec<u8>, Vec<u8>) {
     let fire = SceneLights {
         points: vec![PointLight { pos: [0.0, 20.0, 60.0], start: 0.0, end: 100.0, color: [1.0, 0.5, 0.12], kind: LightKind::Fire, id: 0x1000 }],
         infinite: Vec::new(),
+        area: 0,
     };
 
-    let input: Vec<u8> = (0..w * h).flat_map(|_| [100u8, 100, 100, 200]).collect();
+    let input: Vec<u8> = (0..w * h).flat_map(|_| [40u8, 40, 40, 200]).collect();
     let usage = ImageUsage { sampled: true, storage: false, target: true };
     let color = gpu.create_image(&ImageDesc { label: "game colour", width: w, height: h, layers: 1, format: Format::Rgba8Unorm, usage });
     let depth = gpu.create_image(&ImageDesc { label: "game depth", width: w, height: h, layers: 1, format: Format::Depth32Float, usage });

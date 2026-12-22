@@ -250,6 +250,9 @@ struct PreVertex {
     pos: [f32; 3],
     normal: [f32; 3],
     uv: [f32; 2],
+    /// The light the game draws here (level: its stored light; characters:
+    /// their own, halved), for areas lit by real lights ([`super::relight`]).
+    color: [u8; 4],
 }
 
 #[repr(C)]
@@ -298,6 +301,8 @@ struct PtPreFrame {
     size: [f32; 4],
     eye: [f32; 4],
     key_light: [f32; 4],
+    room_lo: [f32; 4],
+    room_hi: [f32; 4],
 }
 
 /// `PtComp` in `pt_game.wgsl`.
@@ -458,6 +463,8 @@ struct Comp {
     light_col: [[f32; 4]; 3],
     tune0: [f32; 4],
     tune1: [f32; 4],
+    room_lo: [f32; 4],
+    room_hi: [f32; 4],
 }
 
 const KIND_MODEL: f32 = 0.5;
@@ -539,11 +546,14 @@ struct Targets {
     /// while it draws into the colour target.
     color_copy: Image,
     game_depth: Image,
+    /// The light the game drew with, where real lights replace it
+    /// ([`super::relight`]); made when first needed.
+    light: Option<Image>,
 }
 
 impl Targets {
-    fn images(&self) -> [Image; 5] {
-        [self.depth, self.normal, self.info, self.color_copy, self.game_depth]
+    fn images(&self) -> impl Iterator<Item = Image> {
+        [self.depth, self.normal, self.info, self.color_copy, self.game_depth].into_iter().chain(self.light)
     }
 }
 
@@ -604,6 +614,10 @@ pub struct GameRt {
     targets: Option<Targets>,
     color_format: Format,
     pre_pipeline: Pipeline,
+    /// The prepass that also keeps the game's light ([`Targets::light`]).
+    pre_lit_pipeline: Option<Pipeline>,
+    /// The real lights of the area on screen, when it has them.
+    relight: Option<super::relight::AreaLight>,
     pre_frame_buf: Buffer,
     pre_draw_buf: Buffer,
     map_sampler: Sampler,
@@ -1214,6 +1228,7 @@ impl GameRt {
             Ok("keep") => 7,
             Ok("match") => 8,
             Ok("dyn") => 9,
+            Ok("bare") => 10,
             _ => 0,
         };
         GameRt {
@@ -1239,6 +1254,8 @@ impl GameRt {
             targets: None,
             color_format,
             pre_pipeline,
+            pre_lit_pipeline: None,
+            relight: None,
             pre_frame_buf,
             pre_draw_buf,
             map_sampler,
@@ -1344,6 +1361,21 @@ impl GameRt {
         } else if self.quality == RtQuality::Off {
             base.half_res = true;
         }
+        if self.relight.is_some() {
+            // Real lights: the sun's shadow and the bounce light are the
+            // picture, whatever the preset leaves out.
+            return RtSettings {
+                shadows: true,
+                shadow_lights: 1,
+                gi: true,
+                bias: t.bias,
+                ao_radius: t.ao_radius,
+                denoise: t.denoise.unwrap_or(true),
+                max_distance: base.max_distance.max(8000.0),
+                half_res: t.half_res.unwrap_or(self.quality != RtQuality::Ultra),
+                ..base
+            };
+        }
         RtSettings {
             bias: t.bias,
             ao_radius: t.ao_radius,
@@ -1355,6 +1387,15 @@ impl GameRt {
             shadow_lights: t.shadow_lights.unwrap_or(base.shadow_lights),
             ..base
         }
+    }
+
+    /// The real lights of the area on screen ([`super::relight`]), while
+    /// rays are traced.
+    fn room_now(&self) -> Option<super::relight::AreaLight> {
+        if !self.can_trace || !(self.path_tracing || self.uses_rays()) {
+            return None;
+        }
+        super::relight::find(self.dynl.lights().area)
     }
 
     /// Average GPU ms per phase ([`PHASES`], 0 for a phase that did not
@@ -1776,6 +1817,38 @@ impl GameRt {
         (pid, m.roughness, m.metallic)
     }
 
+    /// The prepass pipeline and target that keep the game's light, for an
+    /// area lit by real lights.
+    fn lit_prepass(&mut self, gpu: &mut dyn RtGpu, size: [u32; 2]) {
+        self.pre_lit_pipeline.get_or_insert_with(|| {
+            let source = format!("{}\n{}", include_str!("../backend/pbr.wgsl"), include_str!("../backend/rt_game.wgsl"));
+            gpu.raster_pipeline(&RasterDesc {
+                label: "rt prepass with light",
+                wgsl: &source,
+                vs: "vs_pre_lit",
+                fs: "fs_pre_lit",
+                vertex_stride: PRE_VERTEX_SIZE as u32,
+                attributes: &[
+                    VertexAttr { location: 0, format: VertexFormat::Float32x3, offset: 0 },
+                    VertexAttr { location: 1, format: VertexFormat::Float32x3, offset: 12 },
+                    VertexAttr { location: 2, format: VertexFormat::Float32x2, offset: 24 },
+                    VertexAttr { location: 3, format: VertexFormat::Unorm8x4, offset: 32 },
+                ],
+                targets: &[
+                    ColorTarget { format: PREPASS_NORMAL_FORMAT, write_alpha: true },
+                    ColorTarget { format: Format::Rgba8Unorm, write_alpha: true },
+                    ColorTarget { format: Format::Rgba8Unorm, write_alpha: true },
+                ],
+                depth: Some(DepthState { format: Format::Depth32Float, compare: Compare::Greater, write: true }),
+            })
+        });
+        if let Some(t) = self.targets.as_mut() {
+            if t.light.is_none() {
+                t.light = Some(texture(gpu, "rt pre game light", size, Format::Rgba8Unorm, true));
+            }
+        }
+    }
+
     fn ensure_targets(&mut self, gpu: &mut dyn RtGpu, size: [u32; 2]) {
         if self.targets.as_ref().is_some_and(|t| t.size == size) {
             return;
@@ -1790,7 +1863,7 @@ impl GameRt {
         let info = texture(gpu, "rt pre info", size, Format::Rgba8Unorm, true);
         let color_copy = texture(gpu, "rt scene colour", size, self.color_format, false);
         let game_depth = texture(gpu, "rt game depth", size, Format::Depth32Float, false);
-        self.targets = Some(Targets { size, depth, normal, info, color_copy, game_depth });
+        self.targets = Some(Targets { size, depth, normal, info, color_copy, game_depth, light: None });
         match self.view.as_mut() {
             Some(v) => v.resize(gpu, size),
             // The path tracer has its own view (`PtState`).
@@ -1823,7 +1896,7 @@ impl GameRt {
                     // Baked light: 0x80 = 1.0 on the PS2.
                     let c = |x: u8| ((x as u32 * 2).min(255)) as u8;
                     verts.push(RtVertex::new(v.pos, n, uv, [c(v.rgbf[0]), c(v.rgbf[1]), c(v.rgbf[2]), 255]));
-                    pre.push(PreVertex { pos: v.pos, normal: n, uv });
+                    pre.push(PreVertex { pos: v.pos, normal: n, uv, color: [v.rgbf[0], v.rgbf[1], v.rgbf[2], 255] });
                     for k in 0..3 {
                         lo[k] = lo[k].min(v.pos[k]);
                         hi[k] = hi[k].max(v.pos[k]);
@@ -1896,11 +1969,17 @@ impl GameRt {
         // composite leaves the rest alone).
         let size = if pt && target.rows > 0 { [size[0], size[1].min(target.rows)] } else { size };
         let dscale = reference::depth_scale(target.zpsm);
-        let pfw_raw = pixel_from_world(&screen, texels, dscale);
+        // The picture is drawn half a target pixel over (`set_pixel_shift`).
+        // Real lights replace its light pixel by pixel, so the prepass has
+        // to see the same surface: half a pixel off, walls seen edge-on
+        // missed the depth match and kept the old light.
+        let real = self.room_now().is_some();
+        let screen_px = if real { jitter_matrix(&screen, [0.5 / texels[0].max(1e-6), 0.5 / texels[1].max(1e-6)]) } else { screen };
+        let pfw_raw = pixel_from_world(&screen_px, texels, dscale);
         // The raster scene was drawn moved by the jitter (texels): the
         // prepass follows, so depths and edges match the picture's.
         let jit = [self.jitter[0] / texels[0].max(1e-6), self.jitter[1] / texels[1].max(1e-6)];
-        let screen_j = jitter_matrix(&screen, jit);
+        let screen_j = jitter_matrix(&screen_px, jit);
         let pfw = pixel_from_world(&screen_j, texels, dscale);
         let wfp = world_from_pixel(&screen_j, texels, dscale)?;
         let screen_inv = invert(&screen)?;
@@ -2014,12 +2093,25 @@ impl GameRt {
             let s = |l: &RtLight| l.color[0] + l.color[1] + l.color[2];
             s(b).total_cmp(&s(a))
         });
+        // An area with real lights: only those (and its fires).
+        let room = self.room_now();
+        if room.map(|a| a.area) != self.relight.map(|a| a.area) {
+            self.settings_changed = true;
+            self.reset_history = true;
+        }
+        self.relight = room;
+        super::relight::set_active(room.is_some());
+        if let Some(a) = room {
+            lights = a.lights();
+            ambient = a.ambient;
+        }
         if std::env::var("SOR_RT_LIGHT_LOG").is_ok_and(|v| v == "1") {
             let l: Vec<String> = lights
                 .iter()
                 .map(|l| match l.kind {
                     RtLightKind::Directional { to_light, .. } => format!("dir [{:.2} {:.2} {:.2}] col [{:.2} {:.2} {:.2}]", to_light[0], to_light[1], to_light[2], l.color[0], l.color[1], l.color[2]),
                     RtLightKind::Point { position, range, .. } => format!("point [{:.0} {:.0} {:.0}] range {:.0} col [{:.2} {:.2} {:.2}]", position[0], position[1], position[2], range, l.color[0], l.color[1], l.color[2]),
+                    RtLightKind::Window { position, radius, .. } => format!("window [{:.0} {:.0} {:.0}] radius {radius:.0} col [{:.2} {:.2} {:.2}]", position[0], position[1], position[2], l.color[0], l.color[1], l.color[2]),
                 })
                 .collect();
             eprintln!("rt lights: world {from_world} model {:?} ambient [{:.2} {:.2} {:.2}] {}", lit.map(|d| d.part), ambient[0], ambient[1], ambient[2], l.join(" | "));
@@ -2090,7 +2182,9 @@ impl GameRt {
         // Skinning (and the game's vertex light for the path tracer) is
         // most of the CPU cost with hundreds of model parts (the detailed
         // crowd): done up front on several threads, used in order below.
-        let fill = pt && fill_on;
+        // With real lights the hybrid picture has the same light divided out.
+        let room = self.relight;
+        let fill = (pt && fill_on) || room.is_some();
         let mut lap = t0;
         cpu_part(0, &mut lap);
         // Crowd people traced as shared bank poses (not skinned here).
@@ -2195,7 +2289,7 @@ impl GameRt {
                             // pose (all face the arena under the same lights)
                             // when the pool wants its vertices this frame.
                             let lit = (d.program != ModelProgram::Unlit && self.bank_pool.wants(bk, pt, st.frames)).then(|| {
-                                if pt && fill {
+                                if pt && fill_on {
                                     let mut ld = d.clone();
                                     ld.joints = poses[&pose].iter().map(|j| crate::crowd::mul(&place, j)).collect();
                                     game_light(&ld, geo)
@@ -2336,7 +2430,7 @@ impl GameRt {
                                 pad = self.pt_pad(tex, false);
                                 pad[1] = if fill_on { 0.5 } else { 0.0 };
                             } else {
-                                model_verts.extend_from_slice(&pv);
+                                model_verts.extend(pv.iter().enumerate().map(|(i, v)| PreVertex { color: lit.get(i).copied().unwrap_or([128; 4]), ..*v }));
                             }
                             model_idx.extend(indices.iter().map(|i| i + base));
                             model_calls.push((draws.len() as u32, first, indices.len() as u32));
@@ -2377,7 +2471,7 @@ impl GameRt {
                         let e2 = [w[2][0] - w[0][0], w[2][1] - w[0][1], w[2][2] - w[0][2]];
                         let n = crate::pbr::normalize([e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]]);
                         for p in w {
-                            model_verts.push(PreVertex { pos: p, normal: n, uv: [0.0; 2] });
+                            model_verts.push(PreVertex { pos: p, normal: n, uv: [0.0; 2], color: [128; 4] });
                         }
                     }
                     let n = model_verts.len() as u32 - base;
@@ -2530,7 +2624,7 @@ impl GameRt {
         };
         let rays = self.uses_rays();
         // Sun shafts trace the scene: only when it is built.
-        self.vol = if rays { VolFrame::new(wfp, eye, &lights, size) } else { None };
+        self.vol = if rays { VolFrame::new(wfp, eye, &lights, size, self.relight) } else { None };
 
         // Uploads.
         gpu.write_buffer(
@@ -2585,6 +2679,9 @@ impl GameRt {
         st.blas_builds = sst.blas_builds;
         st.materials = self.materials.len() as u32;
 
+        if self.relight.is_some() {
+            self.lit_prepass(gpu, size);
+        }
         let tg = self.targets.as_ref().expect("made above");
         // 2. Prepass.
         gpu.timer("prepass");
@@ -2625,9 +2722,15 @@ impl GameRt {
                     });
                 }
             }
+            let mut outs = vec![Attachment { image: tg.normal, clear: Some([0.0, 0.0, 1.0, 0.0]) }, Attachment { image: tg.info, clear: Some([0.0; 4]) }];
+            let mut pipeline = self.pre_pipeline;
+            if let (Some(_), Some(p), Some(light)) = (self.relight, self.pre_lit_pipeline, tg.light) {
+                pipeline = p;
+                outs.push(Attachment { image: light, clear: Some([0.5, 0.5, 0.5, 1.0]) });
+            }
             gpu.render(
-                self.pre_pipeline,
-                &[Attachment { image: tg.normal, clear: Some([0.0, 0.0, 1.0, 0.0]) }, Attachment { image: tg.info, clear: Some([0.0; 4]) }],
+                pipeline,
+                &outs,
                 Some(DepthAttachment { image: tg.depth, clear: Some(0.0) }),
                 &calls,
             );
@@ -2652,6 +2755,7 @@ impl GameRt {
                 motion_scale: 1.0,
                 lights: &lights,
                 ambient,
+                room: self.relight,
                 reset_history: reset,
         };
         if rays {
@@ -2732,6 +2836,8 @@ impl GameRt {
             light_col,
             tune0: [tu.sun_share, tu.ao, tu.gi, tu.highlights],
             tune1: [tu.reflections, tu.metal_darken, tu.character_shadows, tu.floor],
+            room_lo: self.relight.map_or([0.0; 4], |r| [r.lo[0], r.lo[1], r.lo[2], 1.0]),
+            room_hi: self.relight.map_or([0.0; 4], |r| [r.hi[0], r.hi[1], r.hi[2], r.gain()]),
         };
         gpu.write_buffer(self.comp_buf, 0, bytemuck::bytes_of(&comp));
         let out = view.outputs();
@@ -2748,6 +2854,7 @@ impl GameRt {
             t(8, out.reflection),
             t(9, dyn_image),
             Bind::new(0, 10, uniform(dyn_buf, dynlights::DYN_COMP_SIZE)),
+            t(11, tg.light.unwrap_or(tg.info)),
         ];
         gpu.render(
             self.comp_pipeline,
@@ -3012,7 +3119,7 @@ impl GameRt {
         // Fires flicker in the path tracer too (F1 "Fire flicker").
         let mut point_lights = point_lights;
         self.pt_fire_lights(&mut point_lights);
-        self.vol = VolFrame::new(wfp, eye, &lights, size);
+        self.vol = VolFrame::new(wfp, eye, &lights, size, self.relight);
         self.ensure_pt(gpu, size);
         let prev = self.prev_jittered(pfw_raw);
 
@@ -3043,6 +3150,7 @@ impl GameRt {
         let albedo_image = self.sync_albedo(gpu);
         let bank_bufs = if bank_calls.is_empty() { None } else { self.bank_pool.sync(gpu, true) };
         {
+            let (room_lo, room_hi) = self.relight.map_or(([0.0; 4], [0.0; 4]), |r| ([r.lo[0], r.lo[1], r.lo[2], 1.0], [r.hi[0], r.hi[1], r.hi[2], 0.0]));
             let p = self.pt.as_mut().expect("made above");
             gpu.write_buffer(
                 p.pre_frame_buf,
@@ -3053,6 +3161,8 @@ impl GameRt {
                     size: [size[0] as f32, size[1] as f32, self.wet as f32, self.up],
                     eye: [eye[0], eye[1], eye[2], 1.0],
                     key_light,
+                    room_lo,
+                    room_hi,
                 }),
             );
             if !pt_model_verts.is_empty() {
@@ -3135,7 +3245,9 @@ impl GameRt {
         // linear colour: the characters' directional lights and the stage's
         // point lights.
         let mut all: Vec<RtLight> = lights.iter().chain(point_lights.iter()).copied().collect();
-        for l in &mut all {
+        // (Real lights are linear already.)
+        let given = if self.relight.is_some() { lights.len() } else { 0 };
+        for l in all.iter_mut().skip(given) {
             l.color = ptm::linear(l.color);
         }
         let ps = self.pt_settings;
@@ -3158,6 +3270,7 @@ impl GameRt {
                 depth_clear: 0.0,
                 lights: &all,
                 sky,
+                room: self.relight,
                 reset_history: reset,
             },
         );
@@ -3228,6 +3341,7 @@ impl GameRt {
         f.p0 = [0.0, self.settings().max_distance, 0.0, self.tuning.bias];
         f.counts = [frame, 1, 0, steps.clamp(1, 64)];
         f.lights[0] = [sun[0], sun[1], sun[2], 0.0, 1.0, 1.0, 1.0, 0.0];
+        f.room = v.room.map_or(super::relight::GpuRoom::zeroed(), |r| r.gpu());
         gpu.write_buffer(buf, 0, bytemuck::bytes_of(&f));
         let [w, h] = gpu.image_size(out);
         let mut binds = vec![
@@ -3292,7 +3406,7 @@ impl GameRt {
             5 => (o.final_color, 4.0),
             _ => (o.final_color, 0.0),
         };
-        let comp = PtComp { misc: [2e-3, 4e-6, self.pt_settings.exposure, mode], shift };
+        let comp = PtComp { misc: [2e-3, 4e-6, self.pt_settings.exposure * self.relight.map_or(1.0, |r| r.gain()), mode], shift };
         gpu.write_buffer(p.comp_buf, 0, bytemuck::bytes_of(&comp));
         let t = |binding: u32, image: Image| Bind::new(0, binding, Res::Texture(image));
         let binds = [Bind::new(0, 0, uniform(p.comp_buf, PT_COMP_SIZE)), t(1, tg.game_depth), t(2, tg.depth), t(3, image)];
@@ -3606,6 +3720,7 @@ fn skin_model(d: &ModelDraw, geo: &ModelGeo) -> (Vec<RtVertex>, Vec<PreVertex>) 
             pos: [p[0], p[1], p[2]],
             normal: n,
             uv,
+            color: [128; 4],
         });
     }
     (rv, pv)
@@ -3617,7 +3732,7 @@ mod tests {
 
     #[test]
     fn crowd_pool_starts_again_only_between_frames() {
-        let geo = BankGeo { rv: Vec::new(), pv: vec![PreVertex { pos: [0.0; 3], normal: [0.0, 1.0, 0.0], uv: [0.0; 2] }; 400_000], indices: vec![0; 1200] };
+        let geo = BankGeo { rv: Vec::new(), pv: vec![PreVertex { pos: [0.0; 3], normal: [0.0, 1.0, 0.0], uv: [0.0; 2], color: [128; 4] }; 400_000], indices: vec![0; 1200] };
         let mut pool = BankPool::default();
         for frame in 0..3u64 {
             pool.begin_frame();
@@ -3733,15 +3848,16 @@ struct VolFrame {
     /// Direction to the key light, when it is directional.
     sun: Option<[f32; 3]>,
     size: [u32; 2],
+    room: Option<super::relight::AreaLight>,
 }
 
 impl VolFrame {
-    fn new(wfp: Mat4, eye: [f32; 3], lights: &[RtLight], size: [u32; 2]) -> Option<Self> {
+    fn new(wfp: Mat4, eye: [f32; 3], lights: &[RtLight], size: [u32; 2], room: Option<super::relight::AreaLight>) -> Option<Self> {
         let sun = match lights.first().map(|l| l.kind) {
             Some(RtLightKind::Directional { to_light, .. }) => Some(to_light),
             _ => None,
         };
-        Some(VolFrame { wfp, eye, sun, size })
+        Some(VolFrame { wfp, eye, sun, size, room })
     }
 }
 
@@ -3758,7 +3874,8 @@ struct GpuVolFrame {
     ambient: [f32; 4],
     counts: [u32; 4],
     extra: [u32; 4],
-    lights: [[f32; 8]; 4],
+    lights: [[f32; 8]; super::relight::FRAME_LIGHTS],
+    room: super::relight::GpuRoom,
 }
 
 /// `SOR_RT_LIGHT_PICK=old`: the level's light from the first model drawn

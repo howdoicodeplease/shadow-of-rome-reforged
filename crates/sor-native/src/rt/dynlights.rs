@@ -254,6 +254,13 @@ pub struct DynLights {
     eased_ambient: Option<[f32; 3]>,
 }
 
+impl DynLights {
+    /// The game's light list as last read.
+    pub(super) fn lights(&self) -> &SceneLights {
+        &self.lights
+    }
+}
+
 impl GameRt {
     /// Dynamic lights: 0 off, 1 on, 2 strong ([`DYN_MODES`]).
     pub fn set_dynamic_lights(&mut self, mode: u8) {
@@ -398,7 +405,8 @@ impl GameRt {
         });
         let mut comp = GpuDynComp::zeroed();
         self.dynl.traced = 0;
-        if self.dynl.mode == 0 {
+        let room = self.relight;
+        if self.dynl.mode == 0 && room.is_none() {
             gpu.write_buffer(comp_buf, 0, bytemuck::bytes_of(&comp));
             return (dummy, comp_buf);
         }
@@ -421,6 +429,10 @@ impl GameRt {
         let mut pts: Vec<(f32, GpuDynLight)> = Vec::new();
         let bright = fire_brightness();
         for l in &self.dynl.lights.points {
+            // Real lights: the game's fill lights have no source to see.
+            if room.is_some() && (l.kind != LightKind::Fire || self.dynl.mode == 0) {
+                continue;
+            }
             // A candle lights the wall it hangs on, not the room.
             // Deep orange fires (braziers, 0x30add1) stay big whatever their reach.
             let deep = l.color[2] < 0.3 * l.color[0];
@@ -488,6 +500,26 @@ impl GameRt {
             }
         }
         comp.glow_n = [ng as f32, tu.extra_rest, 0.0, 0.0];
+        if room.is_some() {
+            // The area's windows first (fast shadows cover the first four
+            // lights), then its fires, all linear.
+            for (_, l) in &mut pts {
+                for c in 0..3 {
+                    l.col[c] = l.col[c].max(0.0).powf(2.2);
+                    l.nominal[c] = l.nominal[c].max(0.0).powf(2.2);
+                }
+            }
+            let windows = lights.iter().filter_map(|l| match l.kind {
+                RtLightKind::Window { position, facing, radius } => {
+                    let c = l.color;
+                    let yaw = super::super::relight::window_words(facing, radius).1;
+                    Some((0.0, GpuDynLight { pos: [position[0], position[1], position[2], yaw - 1000.0], col: [c[0], c[1], c[2], 0.0], nominal: [c[0], c[1], c[2], radius] }))
+                }
+                _ => None,
+            });
+            pts.splice(0..0, windows);
+            pts.truncate(MAX_LIGHTS);
+        }
         if std::env::var_os("SOR_DYN_LIST").is_some() && self.dynl.frame % 30 == 0 {
             for (d, l) in &pts {
                 eprintln!("dyn light d {d:.0} pos {:?} start {:.0} end {:.0} col {:?}", l.pos, l.pos[3], l.col[3], &l.col[..3]);
@@ -580,11 +612,12 @@ impl GameRt {
         f.camera = [eye[0], eye[1], eye[2], 0.0];
         f.size = [size[0] as f32, size[1] as f32, size[0] as f32, size[1] as f32];
         f.p0 = [0.0, self.settings().max_distance, 0.0, self.tuning.bias];
+        f.room = room.map_or(super::super::relight::GpuRoom::zeroed(), |r| r.gpu());
         gpu.write_buffer(frame_buf, 0, bytemuck::bytes_of(&f));
         let mut d = GpuDynFrame::zeroed();
         // Who casts: characters always; levels and props with the style
         // that lets them shadow the key light too.
-        let casters = if self.tuning.level_shadows { MASK_ALL } else { MASK_SHADOW };
+        let casters = if self.tuning.level_shadows || room.is_some() { MASK_ALL } else { MASK_SHADOW };
         self.dynl.frame = self.dynl.frame.wrapping_add(1);
         d.counts = [pts.len() as u32, tu.rays.clamp(1, 8), 0, casters as u32];
         d.misc = [tu.wrap, 0.0, 0.0, 0.0];

@@ -726,6 +726,7 @@ fn run(gpu: &mut Gpu, scene: &mut RtScene, view: Option<&mut RtView>, stage: &St
                         motion_scale: 1.0,
                         lights: &lights,
                         ambient: light.sky,
+                        room: None,
                         reset_history: false,
                     },
                 );

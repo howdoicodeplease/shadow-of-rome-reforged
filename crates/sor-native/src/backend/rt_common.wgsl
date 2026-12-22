@@ -33,7 +33,17 @@ struct RtFrame {
     // sub-pixel x, y inside the divisor block; lights with shadow rays;
     // 1 = drop history.
     extra: vec4<u32>,
-    lights: array<RtLight, 4>,
+    lights: array<RtLight, 16>,
+    // An area lit by real lights (`rt::relight`; all zero elsewhere).
+    // xyz: lowest corner of the inside of the level; w: 1 = on.
+    room_lo: vec4<f32>,
+    // xyz: highest corner; w: faces that are open sky (bits 1 -x, 2 +x,
+    // 4 -y, 8 +y, 16 -z, 32 +z).
+    room_hi: vec4<f32>,
+    // rgb: sky seen past those faces; w: exposure.
+    room_sky: vec4<f32>,
+    // rgb: light of the bounces that are not traced.
+    room_ambient: vec4<f32>,
 }
 
 const RT_SHADOWS: u32 = 1u;
@@ -54,6 +64,43 @@ fn rt_luma(c: vec3<f32>) -> f32 {
 fn rt_world(pixel: vec2<i32>, d: f32) -> vec3<f32> {
     let h = frame.world_from_pixel * vec4<f32>(vec2<f32>(pixel) + 0.5, d, 1.0);
     return h.xyz / h.w;
+}
+
+// Real lights stand in for the level's stored light in this area. The
+// passes then work in linear light throughout.
+fn rt_room() -> bool {
+    return frame.room_lo.w > 0.5;
+}
+
+// Distance along a ray to where it leaves the level's inside (0 when it
+// starts outside): beyond is a painted backdrop.
+fn rt_room_exit(origin: vec3<f32>, dir: vec3<f32>) -> f32 {
+    if any(origin < frame.room_lo.xyz) || any(origin > frame.room_hi.xyz) {
+        return 0.0;
+    }
+    let inv = 1.0 / select(dir, vec3<f32>(1e-9), abs(dir) < vec3<f32>(1e-9));
+    let far = max((frame.room_lo.xyz - origin) * inv, (frame.room_hi.xyz - origin) * inv);
+    return min(far.x, min(far.y, far.z));
+}
+
+// What a ray that hit nothing inside sees: the sky through an open face.
+fn rt_room_sky(origin: vec3<f32>, dir: vec3<f32>) -> vec3<f32> {
+    let p = origin + dir * rt_room_exit(origin, dir);
+    let a = abs(p - frame.room_lo.xyz);
+    let b = abs(p - frame.room_hi.xyz);
+    let m = min(min(a.x, min(a.y, a.z)), min(b.x, min(b.y, b.z)));
+    var bit = 32u;
+    if m == a.x { bit = 1u; } else if m == b.x { bit = 2u; }
+    else if m == a.y { bit = 4u; } else if m == b.y { bit = 8u; }
+    else if m == a.z { bit = 16u; }
+    return select(frame.room_ambient.rgb, frame.room_sky.rgb, (u32(frame.room_hi.w) & bit) != 0u);
+}
+
+// A window's light arriving from distance `d` along `l` (to the window):
+// share of its radiance, for a disc of radius `r` facing heading `yaw`.
+fn rt_window(l: vec3<f32>, d: f32, r: f32, yaw: f32) -> f32 {
+    let c = max(dot(-l, vec3<f32>(sin(yaw), 0.0, cos(yaw))), 0.0);
+    return r * r * c / (d * d + r * r);
 }
 
 // The full-resolution pixel a trace-resolution pixel stands for this frame.

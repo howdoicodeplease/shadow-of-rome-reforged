@@ -89,7 +89,11 @@ fn hit_alpha(hit: RayIntersection) -> f32 {
 fn trace(origin: vec3<f32>, dir: vec3<f32>, t_max: f32, mask: u32, any_hit: bool) -> RayIntersection {
     var rq: ray_query;
     let flags = select(0u, RAY_TERMINATE_ON_FIRST_HIT, any_hit);
-    rayQueryInitialize(&rq, tlas, RayDesc(flags, mask, 0.0, t_max, origin, dir));
+    var reach = t_max;
+    if rt_room() {
+        reach = min(reach, rt_room_exit(origin, dir));
+    }
+    rayQueryInitialize(&rq, tlas, RayDesc(flags, mask, 0.0, reach, origin, dir));
     // Opaque meshes never stop here; only cut-out meshes (built non-opaque)
     // come back as candidates to be accepted or skipped by their texel.
     while rayQueryProceed(&rq) {
@@ -139,8 +143,96 @@ fn ray_bias(position: vec3<f32>) -> f32 {
     return frame.p0.w + distance(position, frame.camera.xyz) * 1e-3;
 }
 
+// Light `i` of the frame at `p`: direction and distance, and the light
+// arriving unshadowed (linear).
+struct RoomLight {
+    l: vec3<f32>,
+    dist: f32,
+    li: vec3<f32>,
+}
+
+fn room_light(i: u32, p: vec3<f32>) -> RoomLight {
+    let g = frame.lights[i];
+    var o: RoomLight;
+    if g.pos_dir.w < 0.5 {
+        o.l = g.pos_dir.xyz;
+        o.dist = frame.p0.y;
+        o.li = g.color.rgb;
+        return o;
+    }
+    let d = g.pos_dir.xyz - p;
+    o.dist = length(d);
+    o.l = d / max(o.dist, 1e-4);
+    if g.pos_dir.w >= 1000.0 {
+        o.li = g.color.rgb * rt_window(o.l, o.dist, g.pos_dir.w - 1000.0, g.color.w);
+    } else {
+        o.li = g.color.rgb * max(0.0, 1.0 - o.dist * o.dist * g.color.w * g.color.w);
+    }
+    return o;
+}
+
+// Light reflected per unit albedo at a hit in an area with real lights:
+// one light, picked by how much it would give unshadowed, one shadow ray.
+fn room_direct(p: vec3<f32>, n: vec3<f32>, u: f32) -> vec3<f32> {
+    let count = min(frame.counts.y, 16u);
+    var w: array<f32, 16>;
+    var sum = 0.0;
+    for (var i = 0u; i < count; i += 1u) {
+        let s = room_light(i, p);
+        w[i] = rt_luma(s.li) * max(dot(n, s.l), 0.0);
+        sum += w[i];
+    }
+    if sum <= 0.0 {
+        return vec3<f32>(0.0);
+    }
+    var x = u * sum;
+    var pick = 0u;
+    for (var i = 0u; i < count; i += 1u) {
+        if w[i] > 0.0 {
+            pick = i;
+            if x < w[i] {
+                break;
+            }
+            x -= w[i];
+        }
+    }
+    let s = room_light(pick, p);
+    let bias = ray_bias(p);
+    if trace(p + n * bias, s.l, s.dist - bias, MASK_ALL, true).kind != RAY_QUERY_INTERSECTION_NONE {
+        return vec3<f32>(0.0);
+    }
+    return s.li * (max(dot(n, s.l), 0.0) * sum / w[pick]);
+}
+
+fn room_albedo(s: Surface) -> vec3<f32> {
+    var a = s.albedo.rgb;
+    if (s.flags & PBR_PRELIT) == 0u {
+        a = a * s.vcolor;
+    }
+    return pow(clamp(a, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2));
+}
+
+// A hit in an area with real lights: its direct light, one more bounce with
+// the light there, and the constant rest. Nothing is read back from the
+// screen, so the light is the same wherever the camera looks.
+fn room_hit(s: Surface, pixel: vec2<i32>, dim: u32) -> vec3<f32> {
+    let u = rt_rand2(pixel, frame.counts.x, dim);
+    var light = room_direct(s.position, s.normal, u.x);
+    let dir = rt_cosine_dir(s.normal, rt_rand2(pixel, frame.counts.x, dim + 1u));
+    let o = s.position + s.normal * ray_bias(s.position);
+    let hit = trace(o, dir, frame.p0.y, MASK_ALL, false);
+    if hit.kind != RAY_QUERY_INTERSECTION_NONE {
+        let t = surface_at(hit, o, dir);
+        light += room_albedo(t) * (room_direct(t.position, t.normal, u.y) + frame.room_ambient.rgb);
+    }
+    return s.emissive + room_albedo(s) * light;
+}
+
 // Light arriving from a hit surface toward the ray origin.
 fn shade_hit(s: Surface, pixel: vec2<i32>, dim: u32) -> vec3<f32> {
+    if rt_room() {
+        return room_hit(s, pixel, dim);
+    }
     var out = s.emissive;
     if (s.flags & PBR_PRELIT) != 0u {
         // Level geometry carries the game's baked vertex light. Use it as
@@ -261,6 +353,10 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     // One diffuse ray: its hit distance is the ambient occlusion sample and
     // its hit radiance is the bounce light sample.
     var gi = vec4<f32>(frame.ambient.rgb, 0.0);
+    if rt_room() {
+        // A miss leaves through a window, whose light is counted directly.
+        gi = vec4<f32>(0.0);
+    }
     if rt_flag(RT_AO) || rt_flag(RT_GI) {
         let dir = rt_cosine_dir(n, rt_rand2(full, fi, 7u));
         let want_gi = rt_flag(RT_GI);
@@ -295,6 +391,9 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             refl = vec4<f32>(clamp_fireflies(shade_hit(s, full, 17u)), hit.t);
         } else {
             refl = vec4<f32>(frame.ambient.rgb, frame.p0.y);
+            if rt_room() {
+                refl = vec4<f32>(rt_room_sky(origin, dir), frame.p0.y);
+            }
         }
     }
 

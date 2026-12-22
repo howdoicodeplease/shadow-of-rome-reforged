@@ -12,6 +12,8 @@ use crate::mem::{Ram, RAM_SIZE};
 
 /// The game's one `classLIGHT`.
 const CLASS_LIGHT: u32 = 0x503b80;
+/// The area being played.
+const AREA_NO: u32 = 0x4be2e8;
 const M_LIST: u32 = 0xc00;
 const M_PDATA: u32 = 0xc84;
 const HDR_LIST: u32 = 0x14;
@@ -75,7 +77,7 @@ fn colour(ram: &Ram, hdr: u32) -> [f32; 3] {
 
 /// Reads the game's lights. `log`: print each one (`SOR_LIGHTS_LOG`).
 pub fn read(ram: &Ram, log: bool) -> SceneLights {
-    let mut out = SceneLights::default();
+    let mut out = SceneLights { area: rd32(ram, AREA_NO) as u16, ..Default::default() };
     let mut seen: Vec<u32> = Vec::new();
     let data = rd32(ram, CLASS_LIGHT + M_PDATA);
     let mut lists = vec![CLASS_LIGHT + M_LIST];

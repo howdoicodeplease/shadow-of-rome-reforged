@@ -580,6 +580,9 @@ impl Renderer {
         let want_rr = frame.ray_reconstruction;
         let tracing = !frame.items.is_empty() && self.rt_enabled();
         if !tracing {
+            if !self.rt_enabled() {
+                sor_native::rt::relight::set_active(false);
+            }
             return;
         }
         // The main buffer: the one with the most items.

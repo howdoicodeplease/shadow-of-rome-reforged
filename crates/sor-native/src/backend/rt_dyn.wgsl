@@ -64,11 +64,43 @@ fn d_falloff(d: f32, start: f32, end: f32) -> f32 {
 @group(0) @binding(25) var d_half: texture_2d<f32>;
 @group(0) @binding(26) var d_half_out: texture_storage_2d<rgba16float, write>;
 
+// In an area with real lights (`rt::relight`) a texel holds twelve lights:
+// three per channel, each a count of open eighths (base 9, exact in 16-bit
+// floats). Its windows are wide, so their shadows take a wider filter.
+const D_WIDE: f32 = 20.0;
+
+fn d_real() -> bool {
+    return frame.room_lo.w > 0.5;
+}
+
+fn d_half_lights() -> u32 {
+    return select(4u, 12u, d_real());
+}
+
+fn d_unpack(t: vec4<f32>, i: u32) -> f32 {
+    if !d_real() {
+        return t[i & 3u];
+    }
+    let c = u32(t[i / 3u] + 0.5);
+    var d = 1u;
+    if i % 3u == 1u { d = 9u; }
+    if i % 3u == 2u { d = 81u; }
+    return f32((c / d) % 9u) / 8.0;
+}
+
 // One light's falloff and n.l at `p` (x or y 0 when it does not reach).
 fn d_shade(L: DynLight, p: vec3<f32>, n: vec3<f32>, level: bool) -> vec2<f32> {
     let to = L.pos.xyz - p;
     let dist = length(to);
-    let f = d_falloff(dist, L.pos.w, L.col.w);
+    var f = 0.0;
+    if L.pos.w < -500.0 {
+        // A window (`rt::relight`): `pos.w` = its heading - 1000.
+        f = rt_window(to / max(dist, 1e-3), dist, L.nominal.w, L.pos.w + 1000.0);
+        // Too little to see: no rays.
+        f = select(0.0, f, f * rt_luma(L.col.rgb) > 5e-4);
+    } else {
+        f = d_falloff(dist, L.pos.w, L.col.w);
+    }
     if f <= 0.0 {
         return vec2<f32>(0.0);
     }
@@ -157,7 +189,7 @@ fn dyn_half(@builtin(global_invocation_id) id: vec3<u32>) {
     let pix = vec2<i32>(min(id.xy * 2u, fd - 1u));
     let depth = textureLoad(d_depth, pix, 0);
     if depth == frame.camera.w {
-        textureStore(d_half_out, vec2<i32>(id.xy), vec4<f32>(1.0));
+        textureStore(d_half_out, vec2<i32>(id.xy), select(vec4<f32>(1.0), vec4<f32>(728.0), d_real()));
         return;
     }
     let p = rt_world(pix, depth);
@@ -165,13 +197,23 @@ fn dyn_half(@builtin(global_invocation_id) id: vec3<u32>) {
     let level = textureLoad(d_info, pix, 0).x > 0.75;
     let bias = ray_bias(p);
     let origin = p + n * bias;
-    let count = min(dyn.counts.x, 4u);
+    let count = min(dyn.counts.x, d_half_lights());
     let rays = clamp(dyn.counts.y, 1u, 8u);
-    var v = vec4<f32>(1.0);
+    let real = d_real();
+    var v = select(vec4<f32>(1.0), vec4<f32>(0.0), real);
     for (var i = 0u; i < count; i++) {
         let s = d_shade(dyn.lights[i], p, n, level);
+        var open = 1.0;
         if s.x > 0.0 && s.y > 0.0 {
-            v[i] = d_vis(i, p, origin, bias, vec2<u32>(pix), rays);
+            open = d_vis(i, p, origin, bias, vec2<u32>(pix), rays);
+        }
+        if real {
+            var d = 1.0;
+            if i % 3u == 1u { d = 9.0; }
+            if i % 3u == 2u { d = 81.0; }
+            v[i / 3u] += round(open * 8.0) * d;
+        } else {
+            v[i] = open;
         }
     }
     textureStore(d_half_out, vec2<i32>(id.xy), v);
@@ -203,10 +245,15 @@ fn dyn_resolve(@builtin(global_invocation_id) id: vec3<u32>) {
     let fd = vec2<i32>(od);
     let base = (pix - vec2<i32>(1)) / 2;
     let tol = max(length(p - frame.camera.xyz) * 0.02, 2.0);
-    var vsum = vec4<f32>(0.0);
+    var vsum: array<f32, 12>;
     var wsum = 0.0;
-    for (var dy = 0; dy < 2; dy++) {
-        for (var dx = 0; dx < 2; dx++) {
+    // Wide windows: 4 x 4 texels.
+    var vwide: array<f32, 12>;
+    var wwide = 0.0;
+    let real = d_real();
+    let packed = min(count, d_half_lights());
+    for (var dy = select(0, -1, real); dy < select(2, 3, real); dy++) {
+        for (var dx = select(0, -1, real); dx < select(2, 3, real); dx++) {
             let h = clamp(base + vec2<i32>(dx, dy), vec2<i32>(0), hd - 1);
             let sp = min(h * 2, fd - 1);
             let sd = textureLoad(d_depth, sp, 0);
@@ -222,12 +269,23 @@ fn dyn_resolve(@builtin(global_invocation_id) id: vec3<u32>) {
             }
             let dd = vec2<f32>(sp - pix);
             let w = 1.0 / (1.0 + dot(dd, dd)) * (1.0 - off / tol);
-            vsum += textureLoad(d_half, h, 0) * w;
-            wsum += w;
+            let near = dx >= 0 && dx < 2 && dy >= 0 && dy < 2;
+            let t = textureLoad(d_half, h, 0);
+            let ww = select(0.0, 1.0 / (1.0 + 0.1 * dot(dd, dd)) * (1.0 - off / tol), real);
+            for (var i = 0u; i < packed; i++) {
+                let o = d_unpack(t, i);
+                if near {
+                    vsum[i] += o * w;
+                }
+                vwide[i] += o * ww;
+            }
+            if near {
+                wsum += w;
+            }
+            wwide += ww;
         }
     }
     let have = wsum > 1e-4;
-    let hv = vsum / max(wsum, 1e-4);
 
     var lit = vec3<f32>(0.0);
     var nominal = 0.0;
@@ -239,8 +297,10 @@ fn dyn_resolve(@builtin(global_invocation_id) id: vec3<u32>) {
         }
         nominal += rt_luma(L.nominal.rgb) * s.x * s.y;
         var v = 0.0;
-        if have && i < 4u {
-            v = hv[i];
+        if real && i < packed && L.nominal.w > D_WIDE && wwide > 1e-4 {
+            v = vwide[i] / wwide;
+        } else if have && i < packed {
+            v = vsum[i] / max(wsum, 1e-4);
         } else {
             v = d_vis(i, p, origin, bias, id.xy, rays);
         }

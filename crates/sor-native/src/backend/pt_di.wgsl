@@ -94,10 +94,13 @@ fn di_initial(@builtin(global_invocation_id) id: vec3<u32>) {
     // With no more point lights than `cand`, every one once instead.
     var r = DiRes(-1, 0.0, 0.0, 0.0);
     let count = pt_light_count();
-    let dirs = min(pt.counts3.x, count);
+    // An area with real lights: its sun and first window are traced in
+    // every pixel by `di_spatial`; the rest are picked from here.
+    let real = rt_room();
+    let dirs = select(min(pt.counts3.x, count), min(2u, count), real);
     let points = count - dirs;
     let cand = max(pt.counts.y, 1u);
-    for (var i = 0u; i < dirs; i += 1u) {
+    for (var i = select(0u, dirs, real); i < dirs; i += 1u) {
         let t = pt_di_target(s, i);
         di_add(&r, i32(i), t, 0.0, t);
     }
@@ -236,6 +239,19 @@ fn di_spatial(@builtin(global_invocation_id) id: vec3<u32>) {
         let skin = 1.0 - textureLoad(g_albedo, p, 0).a;
         if pt.counts3.y > 0u && skin > 0.02 {
             diff = mix(diff, pt_skin_light(s, u32(r.y), w, diff), skin);
+        }
+    }
+    if rt_room() {
+        // The small bright lights, whose shadows are sharp: a ray each.
+        // Picked by chance they came out as sparse dots and the denoiser
+        // smeared the shadows of the gate's bars away.
+        for (var i = 0u; i < min(2u, count); i += 1u) {
+            let ls = pt_light_at(i, s.pos);
+            let c = dot(s.n, ls.l);
+            if c > 0.0 && any(ls.li > vec3<f32>(0.0)) && pt_visible(s.pos, s.n, ls) {
+                diff += ls.li * c;
+                spec += ls.li * pt_spec_brdf(s.n, s.v, ls.l, s.f0, s.rough);
+            }
         }
     }
     let sa = pt_spec_albedo(s);

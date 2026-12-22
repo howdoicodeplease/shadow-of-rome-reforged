@@ -950,7 +950,7 @@ impl Prep {
                 offset_size: [d.camera.offset[0], d.camera.offset[1], t.gs_size[0], t.gs_size[1]],
                 misc: [d.alpha as f32, depth_scale(t.zpsm), m.alpha_param(), d.camera.fog_scale],
                 flags: [
-                    stage_back_face(d.program) as u32 | (stage_lit(d.program) as u32) << 1 | (d.clip as u32) << 2 | sor_native::items::stage_light_tag_bit() | (band_clip(t.gs_size) as u32) << 4 | (sor_native::reference::stage_mirror(d.program) as u32) << 5,
+                    stage_back_face(d.program) as u32 | (stage_lit(d.program) as u32) << 1 | (d.clip as u32) << 2 | sor_native::items::stage_light_tag_bit() | (band_clip(t.gs_size) as u32) << 4 | (sor_native::reference::stage_mirror(d.program) as u32) << 5 | (sor_native::rt::relight::active() as u32) << 6,
                     textured as u32,
                     m.tfx as u32,
                     m.tcc as u32,
@@ -972,7 +972,10 @@ impl Prep {
             let material = match tex {
                 Tex::Native(k) if self.materials.on && textured && m.tfx == TexFunc::Modulate && self.material_maps.contains(&k) => {
                     let mt = &self.materials;
-                    Some((k, MaterialParams { eye: [0.0; 4], tune: [mt.specular, mt.subsurface, mt.normal, mt.ao], extra: mt.extra() }))
+                    // Lit by real lights: the maps are shaded by those (the
+                    // guessed key light follows the camera).
+                    let tune = if sor_native::rt::relight::active() { [0.0; 4] } else { [mt.specular, mt.subsurface, mt.normal, mt.ao] };
+                    Some((k, MaterialParams { eye: [0.0; 4], tune, extra: mt.extra() }))
                 }
                 _ => None,
             };

@@ -41,6 +41,7 @@ pub mod lod;
 pub mod pt;
 pub mod omm;
 pub mod reference;
+pub mod relight;
 mod scene;
 mod view;
 
@@ -71,6 +72,9 @@ pub enum RtLightKind {
     /// `radius` (world units): a glowing ball of that size, for soft
     /// shadows (the path tracer; 0 = a point, hard shadows).
     Point { position: [f32; 3], range: f32, radius: f32 },
+    /// Daylight through an opening ([`relight`]): a glowing disc that
+    /// faces `facing` (horizontal); the colour is the sky's radiance.
+    Window { position: [f32; 3], facing: [f32; 3], radius: f32 },
 }
 
 /// Named presets, in the order a settings menu would list them.

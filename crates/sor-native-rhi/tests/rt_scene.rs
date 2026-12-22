@@ -127,6 +127,7 @@ fn render(world: &mut World, view: &mut RtView, cam: &PinholeCamera, depth: Imag
                 motion_scale: 1.0,
                 lights,
                 ambient,
+                room: None,
                 reset_history: false,
             },
         );

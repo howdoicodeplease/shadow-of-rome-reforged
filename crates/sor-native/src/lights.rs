@@ -65,6 +65,9 @@ pub struct DirLight {
 pub struct SceneLights {
     pub points: Vec<PointLight>,
     pub infinite: Vec<DirLight>,
+    /// The game's area number (0: not known).
+    #[serde(default)]
+    pub area: u16,
 }
 
 impl SceneLights {

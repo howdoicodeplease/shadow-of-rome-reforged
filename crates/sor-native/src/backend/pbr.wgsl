@@ -251,3 +251,8 @@ fn rt_wetness(world: vec3<f32>, n: vec3<f32>, level: f32, up: f32) -> f32 {
     // Flat, up-facing ground only.
     return min(w, 1.0) * smoothstep(0.6, 0.9, n.y * up);
 }
+
+// Areas with real lights (`rt::relight`): the game draws its characters'
+// textures darker than its walls' and lights them harder to make up for it.
+// The same light on both needs their colours on one scale.
+const ROOM_CHARACTER_ALBEDO: f32 = 3.0;

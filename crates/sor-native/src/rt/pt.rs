@@ -225,6 +225,8 @@ pub struct PtFrameInput<'a> {
     pub lights: &'a [RtLight],
     /// Sky radiance, linear.
     pub sky: [f32; 3],
+    /// The area's own real lights, when it has them ([`super::relight`]).
+    pub room: Option<super::relight::AreaLight>,
     pub reset_history: bool,
 }
 
@@ -271,6 +273,10 @@ impl GpuLight {
                 pos_dir: [position[0], position[1], position[2], 1.0 + radius.max(0.0)],
                 color: [l.color[0], l.color[1], l.color[2], 1.0 / range.max(1e-6)],
             },
+            RtLightKind::Window { position, facing, radius } => {
+                let (w, yaw) = super::relight::window_words(facing, radius);
+                GpuLight { pos_dir: [position[0], position[1], position[2], w], color: [l.color[0], l.color[1], l.color[2], yaw] }
+            }
         }
     }
 }
@@ -288,7 +294,8 @@ struct GpuFrame {
     ambient: [f32; 4],
     counts: [u32; 4],
     extra: [u32; 4],
-    lights: [GpuLight; 4],
+    lights: [GpuLight; super::relight::FRAME_LIGHTS],
+    room: super::relight::GpuRoom,
 }
 
 /// `PtParams` in `pt_common.wgsl`.
@@ -818,7 +825,7 @@ impl PtView {
         // frame), then point lights (sampled).
         let mut ordered: Vec<&RtLight> = input.lights.iter().filter(|l| matches!(l.kind, RtLightKind::Directional { .. })).collect();
         let dirs = ordered.len() as u32;
-        ordered.extend(input.lights.iter().filter(|l| matches!(l.kind, RtLightKind::Point { .. })));
+        ordered.extend(input.lights.iter().filter(|l| !matches!(l.kind, RtLightKind::Directional { .. })));
         let mut lights: Vec<GpuLight> = ordered.into_iter().map(GpuLight::from).collect();
         let count = lights.len() as u32;
         if lights.is_empty() {
@@ -841,7 +848,8 @@ impl PtView {
             ambient: [input.sky[0], input.sky[1], input.sky[2], 0.0],
             counts: [self.frame_index, 0, 0, 1],
             extra: [0, 0, 0, reset as u32],
-            lights: [GpuLight::zeroed(); 4],
+            lights: [GpuLight::zeroed(); super::relight::FRAME_LIGHTS],
+            room: input.room.map_or(super::relight::GpuRoom::zeroed(), |r| r.gpu()),
         };
         gpu.write_buffer(self.frame_buf, 0, bytemuck::bytes_of(&frame));
         let mut flags = 0;
@@ -853,10 +861,10 @@ impl PtView {
         }
         let params = GpuParams {
             pixel_from_world: input.pixel_from_world,
-            counts: [count, s.max_lights_per_pixel.max(1), s.spatial_neighbours, flags],
+            counts: [count, s.max_lights_per_pixel.max(if input.room.is_some() { 16 } else { 1 }), s.spatial_neighbours, flags],
             counts2: [s.samples.clamp(1, 4), s.bounces.clamp(1, 2), self.frame_index, reset as u32],
             reuse: [s.di_history.max(1.0), s.gi_history.max(1.0), s.spatial_radius.max(1.0), s.spec_max_roughness],
-            sky: [input.sky[0], input.sky[1], input.sky[2], s.fill.clamp(0.0, 1.0)],
+            sky: [input.sky[0], input.sky[1], input.sky[2], if input.room.is_some() { 0.0 } else { s.fill.clamp(0.0, 1.0) }],
             misc: [s.firefly_clamp.max(0.01), s.history.max(1.0), s.exposure, s.max_distance],
             counts3: {
                 let scale = s.skin_sss * [0.0, 1.0, 3.0][skin_sss() as usize];

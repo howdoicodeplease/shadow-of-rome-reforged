@@ -84,6 +84,7 @@ fn spec_main(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     pt_seed_init(p, 5u);
+    pt_mirror_ray = true;
     let depth = textureLoad(g_depth, p, 0);
     if depth == frame.camera.w {
         textureStore(out_spec_illum, p, vec4<f32>(0.0));

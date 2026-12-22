@@ -195,6 +195,12 @@ fn gs_vertex(pos: vec3<f32>, uv: vec2<f32>, rgb: vec3<f32>, no_fog: bool) -> VOu
         o.motion = pp.xy / pp.w - s.xy * q;
     }
     o.color = vec4(rgb, P.misc.x);
+    if ((P.flags.x & 64u) != 0u) {
+        // Real lights (sor_native::rt::relight): exactly the light per
+        // surface point, so the ray tracing composite can divide it out
+        // (the PS2 spread it across the screen, which bends it).
+        o.color = vec4(rgb * q, P.misc.x);
+    }
     o.stq = vec3(uv * q, q);
     o.pq = pos * q;
     // F = min(fs * z / w, 255), unrounded (the PS2 kept 8 bits; a value
@@ -439,9 +445,17 @@ fn parallax(i: VOut, uv: vec2<f32>, du1: vec2<f32>, du2: vec2<f32>) -> vec3<f32>
     return vec3(uv + shift * hit, 1.0 - hit * fade);
 }
 
+// The vertex light at this pixel.
+fn vertex_light(i: VOut) -> vec4<f32> {
+    if ((P.flags.x & 64u) != 0u) {
+        return vec4(i.color.rgb / i.stq.z, i.color.a);
+    }
+    return i.color;
+}
+
 // Output convention shared with sor-render: rgb / 255, alpha / 128.
 fn shade(i: VOut) -> vec4<f32> {
-    var c = i.color;
+    var c = vertex_light(i);
     if (P.flags.y != 0u) {
         let uv0 = i.stq.xy / i.stq.z;
         var t: vec4<f32>;
@@ -491,7 +505,7 @@ fn shade(i: VOut) -> vec4<f32> {
     // shadow pass rounds the tag), plain 128 gets +0.125..0.375 (3 steps,
     // never below 128; exactly 128 = no light known). Steps are 1/8: one f16 step at this size. Dithered.
     if ((P.flags.x & 8u) != 0u) {
-        let l = clamp(dot(i.color.rgb, vec3(0.299, 0.587, 0.114)) / 255.0, 0.0, 1.0);
+        let l = clamp(dot(vertex_light(i).rgb, vec3(0.299, 0.587, 0.114)) / 255.0, 0.0, 1.0);
         let n = fract(52.9829189 * fract(dot(i.pos.xy, vec2(0.06711056, 0.00583715)))) - 0.5;
         let tag = round(a);
         if (tag >= 248.0 && tag <= 251.0) {

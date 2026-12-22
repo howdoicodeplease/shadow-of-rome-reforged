@@ -56,10 +56,29 @@ struct PreOut {
     @location(0) normal: vec3<f32>,
     @location(1) world: vec3<f32>,
     @location(2) uv: vec2<f32>,
+    // The light the game put into the picture here (0.5 = the PS2's 0x80).
+    @location(3) color: vec4<f32>,
+}
+
+// The prepass with that light for the composite (`fs_pre_lit`).
+@vertex
+fn vs_pre_lit(@location(0) p: vec3<f32>, @location(1) n: vec3<f32>, @location(2) uv: vec2<f32>, @location(3) color: vec4<f32>) -> PreOut {
+    var o = pre_vertex(p, n, uv);
+    o.color = color;
+    return o;
 }
 
 @vertex
 fn vs_pre(@location(0) p: vec3<f32>, @location(1) n: vec3<f32>, @location(2) uv: vec2<f32>) -> PreOut {
+    return pre_vertex(p, n, uv);
+}
+
+@fragment
+fn fs_pre(i: PreOut) -> PreTargets {
+    return pre_targets(i);
+}
+
+fn pre_vertex(p: vec3<f32>, n: vec3<f32>, uv: vec2<f32>) -> PreOut {
     let w = (pd.model * vec4<f32>(p, 1.0)).xyz;
     let h = pf.pixel_from_world * vec4<f32>(w, 1.0);
     var o: PreOut;
@@ -70,13 +89,24 @@ fn vs_pre(@location(0) p: vec3<f32>, @location(1) n: vec3<f32>, @location(2) uv:
     return o;
 }
 
+struct PreLitTargets {
+    @location(0) normal_rough: vec4<f32>,
+    @location(1) info: vec4<f32>,
+    @location(2) light: vec4<f32>,
+}
+
+@fragment
+fn fs_pre_lit(i: PreOut) -> PreLitTargets {
+    let t = pre_targets(i);
+    return PreLitTargets(t.normal_rough, t.info, vec4<f32>(i.color.rgb, 1.0));
+}
+
 struct PreTargets {
     @location(0) normal_rough: vec4<f32>,
     @location(1) info: vec4<f32>,
 }
 
-@fragment
-fn fs_pre(i: PreOut) -> PreTargets {
+fn pre_targets(i: PreOut) -> PreTargets {
     var n = i.normal;
     let l = length(n);
     n = select(vec3<f32>(0.0, 1.0, 0.0), n / l, l > 1e-8);
@@ -171,6 +201,10 @@ struct Comp {
     // Reflection strength, metal darkening, character shadow strength,
     // brightness floor scale (0 = none, the full style).
     tune1: vec4<f32>,
+    // An area with real lights (`rt::relight`): xyz lowest corner of its
+    // inside, w 1 = on; xyz highest corner, w exposure.
+    room_lo: vec4<f32>,
+    room_hi: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> c: Comp;
@@ -203,6 +237,13 @@ struct DynComp {
 // unshadowed and steady.
 @group(0) @binding(9) var dyn_light: texture_2d<f32>;
 @group(0) @binding(10) var<uniform> dc: DynComp;
+@group(0) @binding(11) var pre_light: texture_2d<f32>;
+
+// Up to 0.8 as it is, then a shoulder (the path tracer's `pt_tonemap`).
+fn room_tone(x: vec3<f32>) -> vec3<f32> {
+    let t = max(x - vec3<f32>(0.8), vec3<f32>(0.0)) / 0.2;
+    return min(x, vec3<f32>(0.8)) + 0.2 * t / (vec3<f32>(1.0) + t);
+}
 
 @vertex
 fn vs_full(@builtin(vertex_index) v: u32) -> @builtin(position) vec4<f32> {
@@ -272,6 +313,38 @@ fn fs_comp(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let refl = textureLoad(rt_refl, p, 0);
     let ao = select(1.0, vis_ao.a, (flags & 2u) != 0u);
     let ao_k = mix(1.0, ao, c.tune0.y);
+
+    // Real lights here: the stored light is divided out of the picture,
+    // which leaves the bare surface, and the traced light goes on instead.
+    if c.room_lo.w > 0.5 {
+        if any(world < c.room_lo.xyz) || any(world > c.room_hi.xyz) {
+            // The painted view outside a window.
+            discard;
+        }
+        let was = textureLoad(pre_light, p, 0).rgb * (255.0 / 128.0);
+        var bare = pow(clamp(base / max(was, vec3<f32>(0.02)), vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2));
+        if !level {
+            bare = min(bare * ROOM_CHARACTER_ALBEDO, vec3<f32>(0.9));
+        }
+        var light = textureLoad(dyn_light, p, 0).rgb + irr * mix(1.0, info.z, 0.6);
+        var shine = vec3<f32>(0.0);
+        let sf0 = mix(pbr_f0(bare, metallic), vec3<f32>(0.028), skin);
+        if lights > 0u {
+            let sun = c.light_col[0].rgb * vis_ao.r;
+            light = light + sun * max(dot(n, c.light_dir[0].xyz), 0.0);
+            shine = highlight(n, v, c.light_dir[0].xyz, sf0, roughness) * sun * PBR_PI;
+        }
+        if (flags & 8u) != 0u {
+            shine = shine + refl.rgb * pbr_env_brdf(sf0, clamp(roughness, PBR_MIN_ROUGHNESS, 1.0), max(abs(dot(n, v)), 1e-4));
+        }
+        var lit = bare * (1.0 - metallic) * light + shine;
+        let rv = u32(c.eye.w);
+        if rv == 1u { lit = vis_ao.rgb; }
+        if rv == 3u { lit = irr; }
+        if rv == 9u { lit = textureLoad(dyn_light, p, 0).rgb; }
+        if rv == 10u { lit = bare; }
+        return vec4<f32>(room_tone(pow(max(lit * c.room_hi.w, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2))), 1.0);
+    }
 
     // 1. Direct light the rays found blocked, and ambient occlusion.
     var keep = 1.0;

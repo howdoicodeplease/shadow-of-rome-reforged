@@ -889,7 +889,14 @@ impl Renderer {
                     Some(TexRef::Gs { texa, .. }) => Some(texa),
                     _ => None,
                 };
+                let game = m.texture;
                 let drawn = self.scene.native_texture_for(m, ctx, mem, frame, wgpu_too);
+                // A shadow the game paints on the level, where ray tracing
+                // casts the real one: left out like an unresolved group.
+                if matches!(m.texture, Some(TexRef::Native(id)) if sor_native::rt::relight::painted_shadow(id)) {
+                    m.texture = game;
+                    continue;
+                }
                 if let (true, Some(tex0)) = (drawn, tex0) {
                     self.rt_pack_maps(tex0, ctx, mem);
                     self.pack_colour(m, tex0, texa, None, ctx, mem, frame, wgpu_too);

@@ -59,7 +59,7 @@ fn stage_smith(n_dot_l: f32, n_dot_v: f32, a: f32) -> f32 {
 }
 
 fn material_shade(i: VOut) -> vec4<f32> {
-    var c = i.color;
+    var c = vertex_light(i);
     let q = i.stq.z;
     let uv0 = i.stq.xy / q;
     let du1 = dpdx(uv0);

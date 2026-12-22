@@ -18,6 +18,10 @@ struct PtPreFrame {
     eye: vec4<f32>,
     // Direction to the key light (xyz), w = 1 when there is one.
     key_light: vec4<f32>,
+    // The inside of an area with real lights (`rt::relight`): xyz corners,
+    // room_lo.w 1 = on. The painted view outside it is left as it is.
+    room_lo: vec4<f32>,
+    room_hi: vec4<f32>,
 }
 
 // `game::PreDraw` (the hybrid prepass's record, whose padding carries the
@@ -98,6 +102,9 @@ fn fs_pt(i: PtPreOut) -> PtPreTargets {
     if pd.cut.y > 0.0 && cut_a < pd.cut.y {
         discard;
     }
+    if pf.room_lo.w > 0.5 && (any(i.world < pf.room_lo.xyz) || any(i.world > pf.room_hi.xyz)) {
+        discard;
+    }
     // Wet ground (levels only), from the geometric normal.
     let wet = select(0.0, rt_wetness(i.world, n, pf.size.z, pf.size.w), pd.params.z > 0.75);
     var rough = pd.params.x;
@@ -139,6 +146,9 @@ fn fs_pt(i: PtPreOut) -> PtPreTargets {
     if pd.pt.x >= 0.0 {
         let t = textureSampleGrad(albedo_layers, pack_samp, i.uv, i32(pd.pt.x), du1, du2).rgb;
         albedo = pow(max(t, vec3<f32>(0.0)), vec3<f32>(2.2));
+    }
+    if pf.room_lo.w > 0.5 && pd.params.z <= 0.75 {
+        albedo = min(albedo * ROOM_CHARACTER_ALBEDO, vec3<f32>(0.9));
     }
     albedo = albedo * mix(1.0, 0.55, wet);
     var mv = vec2<f32>(0.0);
