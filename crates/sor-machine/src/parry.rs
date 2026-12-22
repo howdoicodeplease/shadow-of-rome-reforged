@@ -144,7 +144,14 @@ const LINGER: u32 = 3;
 
 #[derive(Debug, Default)]
 struct Shared {
+    /// This PC's own setting.
     timing: AtomicU32,
+    /// Online: the host's setting as this frame's input carries it, + 1
+    /// (0: no session, the own setting counts).
+    session: AtomicU32,
+    /// Gladiator's Trial, Parry Master: this timing instead, + 1 (0: not).
+    /// Part of the game's state (rewind, joining players).
+    forced: AtomicU32,
     /// External presses waiting (bit per player slot 0..3).
     presses: AtomicU32,
     /// Blows parried since start.
@@ -163,8 +170,27 @@ impl Handle {
     pub fn set(&self, t: Timing) {
         self.0.timing.store(t as u32, Ordering::Relaxed);
     }
+    /// The timing in force: Parry Master's, else the online host's, else
+    /// this PC's setting.
     pub fn timing(&self) -> Timing {
+        match (self.0.forced.load(Ordering::Relaxed), self.0.session.load(Ordering::Relaxed)) {
+            (0, 0) => self.setting(),
+            (0, s) => Timing::from_u32(s - 1),
+            (f, _) => Timing::from_u32(f - 1),
+        }
+    }
+    /// This PC's own setting (what the online host sends).
+    pub fn setting(&self) -> Timing {
         Timing::from_u32(self.0.timing.load(Ordering::Relaxed))
+    }
+    /// Online: the host's setting for the coming frame, the same on every
+    /// PC (`None`: no session).
+    pub fn set_session(&self, t: Option<Timing>) {
+        self.0.session.store(t.map_or(0, |t| t as u32 + 1), Ordering::Relaxed);
+    }
+    /// Parry Master (`None`: back to the setting).
+    pub fn force(&self, t: Option<Timing>) {
+        self.0.forced.store(t.map_or(0, |t| t as u32 + 1), Ordering::Relaxed);
     }
     /// Opens a parry window for player `slot` (0 = player 1) as if the
     /// guard key had just gone down (VR motion input).
@@ -417,8 +443,7 @@ impl CallHook for ParryHook {
         w.u32(self.pl_parry);
         w.u32(self.sh.0.parried.load(Ordering::Relaxed));
         w.u32(self.sh.0.windows.load(Ordering::Relaxed));
-        // The host's setting.
-        w.u32(self.sh.0.timing.load(Ordering::Relaxed));
+        w.u32(self.sh.0.forced.load(Ordering::Relaxed));
         true
     }
 
@@ -435,8 +460,8 @@ impl CallHook for ParryHook {
         for _ in 0..n {
             parrying.push(r.u32()?);
         }
-        let (em, heavy, pl, parried, windows, timing) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?, r.u32()?, r.u32()?);
-        self.sh.0.timing.store(timing, Ordering::Relaxed);
+        let (em, heavy, pl, parried, windows, forced) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?, r.u32()?, r.u32()?);
+        self.sh.0.forced.store(forced, Ordering::Relaxed);
         self.players = players;
         self.parrying = parrying;
         self.em_parry = em;
@@ -449,12 +474,13 @@ impl CallHook for ParryHook {
 
     fn rewind_save(&self) -> Option<Box<dyn std::any::Any + Send>> {
         let counts = (self.sh.0.parried.load(Ordering::Relaxed), self.sh.0.windows.load(Ordering::Relaxed));
-        Some(Box::new((self.players.clone(), self.parrying.clone(), self.em_parry, self.heavy, self.pl_parry, counts)))
+        let forced = self.sh.0.forced.load(Ordering::Relaxed);
+        Some(Box::new((self.players.clone(), self.parrying.clone(), self.em_parry, self.heavy, self.pl_parry, counts, forced)))
     }
 
     fn rewind_load(&mut self, state: &(dyn std::any::Any + Send)) {
-        type S = (HashMap<u32, Player>, Vec<u32>, u32, u32, u32, (u32, u32));
-        if let Some((players, parrying, em, heavy, pl, counts)) = state.downcast_ref::<S>() {
+        type S = (HashMap<u32, Player>, Vec<u32>, u32, u32, u32, (u32, u32), u32);
+        if let Some((players, parrying, em, heavy, pl, counts, forced)) = state.downcast_ref::<S>() {
             self.players = players.clone();
             self.parrying = parrying.clone();
             self.em_parry = *em;
@@ -462,6 +488,7 @@ impl CallHook for ParryHook {
             self.pl_parry = *pl;
             self.sh.0.parried.store(counts.0, Ordering::Relaxed);
             self.sh.0.windows.store(counts.1, Ordering::Relaxed);
+            self.sh.0.forced.store(*forced, Ordering::Relaxed);
         }
     }
 

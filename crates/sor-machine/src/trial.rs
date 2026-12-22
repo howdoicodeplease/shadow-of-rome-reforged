@@ -12,6 +12,13 @@
 //! fire attack attribute, arrows). Nothing is touched while the Trial is
 //! off: with `on` false every hook returns at once.
 //!
+//! Online, every PC runs the whole Trial. The seed and all state here go
+//! with the host's game, and a player's pick travels in their input for
+//! the frame ([`ask`], [`Machine::trial_asks`]), so every PC makes it on
+//! the same frame and a rollback makes it again.
+//!
+//! [`Machine::trial_asks`]: crate::Machine::trial_asks
+//!
 //! [`ModeState::hold`]: crate::coop_modes::ModeState::hold
 
 use std::sync::{Arc, Mutex};
@@ -211,6 +218,31 @@ fn armoury_secs(lv: u8) -> u32 {
     }
 }
 
+/// What a player's input asks of the pick card, packed into 16 bits.
+pub mod ask {
+    /// The player is not there (dropped out): picks go on without them.
+    pub const AWAY: u16 = 0xffff;
+    /// `cmd` of a [`pack`]ed ask: just the cursor.
+    pub const LOOK: u8 = 0;
+    /// Take card 0..2: `TAKE + slot`.
+    pub const TAKE: u8 = 1;
+    /// Swap the three cards.
+    pub const REROLL: u8 = 4;
+
+    /// `cursor` 0..3 (3: the reroll button), what to do, and the card it
+    /// is meant for: the number of picks made before it and the rerolls
+    /// left. An ask that comes for another card is ignored, so it can be
+    /// sent again every frame until the card closes.
+    pub fn pack(cursor: u8, cmd: u8, picks: u32, rerolls: u8) -> u16 {
+        1 << 15 | (rerolls as u16 & 3) << 11 | (picks as u16 & 0x3f) << 5 | (cmd as u16 & 7) << 2 | cursor as u16 & 3
+    }
+
+    /// (cursor, cmd, picks, rerolls); `None`: nothing asked.
+    pub fn unpack(v: u16) -> Option<(u8, u8, u8, u8)> {
+        (v & 1 << 15 != 0 && v != AWAY).then_some(((v & 3) as u8, (v >> 2 & 7) as u8, (v >> 5 & 0x3f) as u8, (v >> 11 & 3) as u8))
+    }
+}
+
 /// The run as both sides see it.
 #[derive(Debug, Clone, Default)]
 pub struct TrialState {
@@ -228,6 +260,9 @@ pub struct TrialState {
     pub offers: [[u8; 3]; 4],
     /// Each player's choice this pick (0..2), once made.
     pub chosen: [Option<u8>; 4],
+    /// Where each player's cursor is, online (0..2 a card, 3 the reroll
+    /// button); on one PC the card's own input keeps it.
+    pub cursors: [u8; 4],
     /// Rerolls left per player this run.
     pub rerolls: [u8; 4],
     /// Picks made so far (per run).
@@ -255,8 +290,6 @@ pub struct TrialState {
     armoury: [u32; 4],
     /// Quiver: the wave (+1) whose arrows each player has had.
     quiver_wave: [u32; 4],
-    /// Parry timing before Parry Master took over (restored at the end).
-    parry_before: Option<u32>,
     /// Tests: pick the first card for everyone after this many frames.
     pub test_auto: Option<u32>,
     /// Tests: every N frames one standing enemy dies (the game's own
@@ -278,21 +311,23 @@ pub struct TrialState {
 impl TrialState {
     /// A new run: everything but the best wave and test switches cleared.
     pub fn start(&mut self, seed: u64) {
-        let keep = (self.best, self.test_auto, self.test_slay, std::mem::take(&mut self.log), self.parry_before);
+        let keep = (self.best, self.test_auto, self.test_slay, std::mem::take(&mut self.log));
         *self = TrialState { on: true, seed: seed | 1, rerolls: [1; 4], ..Default::default() };
-        (self.best, self.test_auto, self.test_slay, self.log, self.parry_before) = keep;
+        (self.best, self.test_auto, self.test_slay, self.log) = keep;
+        crate::parry::global().force(None);
         self.probe = std::env::var_os("SOR_TRIAL_PROBE").is_some();
-        let env = |k: &str| std::env::var(k).ok().and_then(|v| v.parse().ok());
+        let env = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u64>().ok());
         self.test_down = env("SOR_TRIAL_DOWN");
         self.test_tp_bow = env("SOR_TRIAL_TP_BOW");
         self.test_shoot = env("SOR_TRIAL_SHOOT");
+        self.test_slay = self.test_slay.or(env("SOR_TRIAL_SLAY").map(|v| v as u32));
+        self.test_auto = self.test_auto.or(env("SOR_TRIAL_AUTO").map(|v| v as u32));
     }
 
-    /// Off: the run is gone (Parry Master's override is put back on the
-    /// next frame the hook runs, or here when no frame comes).
+    /// Off: the run is gone, and Parry Master's timing with it.
     pub fn stop(&mut self) {
-        if let Some(t) = self.parry_before.take() {
-            crate::parry::global().set(crate::parry::Timing::from_u32(t));
+        if self.on {
+            crate::parry::global().force(None);
         }
         let keep = (self.best, self.test_auto, self.test_slay, std::mem::take(&mut self.log));
         *self = TrialState::default();
@@ -340,6 +375,34 @@ impl TrialState {
         true
     }
 
+    /// What player `p`'s input asks this frame (see [`ask`]). Online every
+    /// PC calls this alike.
+    pub fn asked(&mut self, p: usize, v: u16) {
+        if !self.picking || p >= self.players as usize {
+            return;
+        }
+        if v == ask::AWAY {
+            // Nobody there to pick: the first card, so the others go on
+            // and the player has an ability to come back to.
+            self.choose(p, 0);
+            return;
+        }
+        let Some((cursor, cmd, picks, rerolls)) = ask::unpack(v) else { return };
+        if picks != (self.picks & 0x3f) as u8 {
+            return;
+        }
+        self.cursors[p] = cursor;
+        match cmd {
+            ask::REROLL if rerolls == self.rerolls[p] => {
+                self.reroll(p);
+            }
+            c if (ask::TAKE..ask::TAKE + 3).contains(&c) && rerolls == self.rerolls[p] => {
+                self.choose(p, c - ask::TAKE);
+            }
+            _ => {}
+        }
+    }
+
     /// Every seated player has picked.
     pub fn all_chosen(&self) -> bool {
         (0..self.players as usize).all(|p| self.chosen[p].is_some() || self.offers[p][0] == 0xff)
@@ -384,6 +447,7 @@ impl TrialState {
     fn open(&mut self) {
         self.rare = (self.picks + 1) % 5 == 0;
         self.chosen = [None; 4];
+        self.cursors = [0; 4];
         for p in 0..4 {
             self.offers[p] = if p < self.players as usize { self.deal(p, 0) } else { [0xff; 3] };
         }
@@ -481,16 +545,13 @@ struct TrialHooks {
 }
 
 impl TrialHooks {
-    fn frame(&mut self, g: &mut dyn Guest) {
+    fn frame(&mut self, g: &mut dyn Guest, asks: [u16; 4]) {
         let (mode, mwave, fight) = {
             let m = coop_modes::lock_pub(&self.modes);
             (m.mode, m.wave, m.fight_started())
         };
         let mut s = lock(&self.st);
         if !s.on || mode != Mode::Waves {
-            if let Some(t) = s.parry_before.take() {
-                crate::parry::global().set(crate::parry::Timing::from_u32(t));
-            }
             return;
         }
         s.frame += 1;
@@ -526,9 +587,12 @@ impl TrialHooks {
         }
         if s.test_down == Some(s.frame) && ps[0] != 0 {
             drop(s);
-            g.call(PL_LIFE_SET, &[ps[0] as u64, (-30000i64) as u64, 0], &[]);
+            // Everyone falls, one after the other's blow.
+            for &p in ps.iter().filter(|&&p| p != 0) {
+                crate::coop::knock_down(g, p);
+            }
             s = lock(&self.st);
-            s.log.push("TRIAL test: player 1 struck down".into());
+            s.log.push("TRIAL test: every player struck down".into());
         }
         if s.probe && s.frame % 120 == 0 {
             for k in 0..n as usize {
@@ -572,18 +636,12 @@ impl TrialHooks {
             }
         }
         // Parry Master: the widest window while anyone has it.
-        if s.top(Ability::ParryMaster) > 0 {
-            let h = crate::parry::global();
-            if h.timing() != crate::parry::Timing::Generous {
-                if s.parry_before.is_none() {
-                    s.parry_before = Some(h.timing() as u32);
-                }
-                h.set(crate::parry::Timing::Generous);
-            }
-        }
-        // The run is over once every player is down.
-        if n > 0 && s.over.is_none() && (0..n as usize).all(|k| crate::coop::is_down(g, ps[k])) {
-            let has_wind = (0..n as usize).any(|k| s.second_wind[k] > 0);
+        crate::parry::global().force((s.top(Ability::ParryMaster) > 0).then_some(crate::parry::Timing::Generous));
+        // The run is over once every player is down (those who dropped
+        // out of an online game do not count).
+        let here: Vec<usize> = (0..n as usize).filter(|&k| asks[k] != ask::AWAY).collect();
+        if !here.is_empty() && s.over.is_none() && here.iter().all(|&k| crate::coop::is_down(g, ps[k])) {
+            let has_wind = here.iter().any(|&k| s.second_wind[k] > 0);
             if !has_wind {
                 let w = s.wave;
                 s.over = Some(w);
@@ -655,6 +713,9 @@ impl TrialHooks {
                         s.choose(p, 0);
                     }
                 }
+            }
+            for (p, &a) in asks.iter().enumerate() {
+                s.asked(p, a);
             }
             if s.all_chosen() {
                 s.picking = false;
@@ -873,6 +934,19 @@ impl CallHook for TrialHooks {
         w.u32(s.quiet);
         w.u64(s.frame);
         w.u32(s.last_wave);
+        w.u32(s.wave);
+        for v in s.cursors {
+            w.u8(v);
+        }
+        w.len(s.pending.len());
+        for &(p, a) in &s.pending {
+            w.u8(p);
+            w.u8(a as u8);
+        }
+        // Tests: the host's go for everyone.
+        w.u32(s.test_auto.unwrap_or(u32::MAX));
+        w.u32(s.test_slay.unwrap_or(0));
+        w.u64(s.test_down.unwrap_or(0));
         true
     }
 
@@ -923,7 +997,20 @@ impl CallHook for TrialHooks {
         s.quiet = r.u32()?;
         s.frame = r.u64()?;
         s.last_wave = r.u32()?;
+        s.wave = r.u32()?;
+        for p in 0..4 {
+            s.cursors[p] = r.u8()?;
+        }
         s.pending.clear();
+        for _ in 0..r.len(256)? {
+            let (p, a) = (r.u8()?, r.u8()?);
+            if let (true, Some(a)) = (p < 4, Ability::from_u8(a)) {
+                s.pending.push((p, a));
+            }
+        }
+        s.test_auto = Some(r.u32()?).filter(|&v| v != u32::MAX);
+        s.test_slay = Some(r.u32()?).filter(|&v| v != 0);
+        s.test_down = Some(r.u64()?).filter(|&v| v != 0);
         Ok(())
     }
 
@@ -955,9 +1042,10 @@ impl CallHook for TrialHooks {
             return;
         }
         let arg = |i: usize| call.int.get(i).copied().unwrap_or(0);
+        let asks = if call.addr == PLAYER_MOVE { cx.with_machine(|m| { let a = m.trial_asks; (m, a) }) } else { [0; 4] };
         let g = cx.guest();
         match call.addr {
-            PLAYER_MOVE => self.frame(g),
+            PLAYER_MOVE => self.frame(g, asks),
             AREA_INIT => {
                 // A Continue or a new area: the waves start again, and so
                 // does the pick count (levels stay).
@@ -1224,6 +1312,66 @@ mod tests {
         assert!(s.choose(1, 0));
         assert!(s.all_chosen());
         assert_eq!(s.level(0, a), 1);
+    }
+
+    #[test]
+    fn asks_are_made_once_and_only_for_their_card() {
+        let mut s = run(2);
+        s.open();
+        let before = s.offers[1];
+        // The reroll, sent on several frames: one reroll.
+        let v = ask::pack(3, ask::REROLL, 0, 1);
+        for _ in 0..4 {
+            s.asked(1, v);
+        }
+        assert_eq!((s.rerolls[1], s.cursors[1]), (0, 3));
+        assert_ne!(s.offers[1], before);
+        // A pick meant for the cards before the reroll does nothing.
+        s.asked(1, ask::pack(1, ask::TAKE + 1, 0, 1));
+        assert_eq!(s.chosen[1], None);
+        s.asked(1, ask::pack(1, ask::TAKE + 1, 0, 0));
+        assert_eq!(s.chosen[1], Some(1));
+        // Nor does one for another pick's card, or an empty ask.
+        s.asked(0, ask::pack(0, ask::TAKE, 1, 1));
+        s.asked(0, 0);
+        assert_eq!(s.chosen[0], None);
+        // A player who is gone does not hold the others up.
+        s.asked(0, ask::AWAY);
+        assert!(s.all_chosen());
+    }
+
+    #[test]
+    fn asks_pack_and_unpack() {
+        for (c, m, p, r) in [(0, 0, 0, 0), (3, 4, 63, 1), (2, 3, 17, 0), (1, 1, 64 + 5, 1)] {
+            let v = ask::pack(c, m, p, r);
+            assert_ne!(v, ask::AWAY);
+            assert_eq!(ask::unpack(v), Some((c, m, (p & 0x3f) as u8, r)));
+        }
+        assert_eq!(ask::unpack(0), None);
+        assert_eq!(ask::unpack(ask::AWAY), None);
+    }
+
+    #[test]
+    fn a_joining_player_gets_the_whole_run() {
+        let modes: ModeHandle = Default::default();
+        let hooks = |s: TrialState| TrialHooks { st: Arc::new(Mutex::new(s)), modes: modes.clone(), settling: Vec::new(), saved_attr: Vec::new(), in_arrow: false };
+        let mut s = run(2);
+        s.wave = 4;
+        s.test_slay = Some(40);
+        s.open();
+        s.asked(1, ask::pack(2, ask::LOOK, 0, 1));
+        s.choose(0, 0);
+        assert_eq!(s.pending.len(), 1, "the pick has not changed the game yet");
+        let a = hooks(s);
+        let mut w = sor_platform::Writer::new();
+        a.net_save(&mut w);
+        let mut b = hooks(TrialState::default());
+        b.net_load(&mut sor_platform::Reader::new(&w.buf)).expect("loads");
+        let mut w2 = sor_platform::Writer::new();
+        b.net_save(&mut w2);
+        assert_eq!(w.buf, w2.buf);
+        let (x, y) = (lock(&a.st).clone(), lock(&b.st).clone());
+        assert_eq!((x.pending, x.wave, x.cursors, x.offers, x.seed), (y.pending, y.wave, y.cursors, y.offers, y.seed));
     }
 
     #[test]

@@ -340,6 +340,7 @@ impl Boot {
             m.cam_tick_no = 0;
             m.lock_out = None;
             m.crowd_latched = 0;
+            m.trial_asks = [0; 4];
             m.skip_event = false;
         }
     }

@@ -191,6 +191,42 @@ pub struct MixState {
 }
 
 impl MixState {
+    /// Tests: the SOR_MIX_* switches (see [`from_env`]).
+    pub fn test_env(&mut self) {
+        self.test_weather = match std::env::var("SOR_MIX_WEATHER").ok().as_deref() {
+            Some("rain") => Some(Weather::Rain),
+            Some("snow") => Some(Weather::Snow),
+            Some("clear") => Some(Weather::Clear),
+            _ => self.test_weather,
+        };
+        for n in std::env::var("SOR_MIX_MODS").unwrap_or_default().split(',').filter(|n| !n.is_empty()) {
+            if let Some(md) = Modifier::parse(n) {
+                self.test_mods |= 1 << md as u8;
+            }
+        }
+        if let Ok(v) = std::env::var("SOR_MIX_PLACES") {
+            self.places = v
+                .split(',')
+                .filter_map(|p| {
+                    let mut it = p.split(':');
+                    let area = u16::from_str_radix(it.next()?.trim(), 16).ok()?;
+                    let door = it.next().and_then(|d| d.parse().ok()).unwrap_or(0);
+                    let kind = it.next().and_then(|k| k.parse().ok());
+                    Some(Place { area, door, kind, weather: None, name: PLACES.iter().find(|p| p.area == area).map_or("Test place", |p| p.name) })
+                })
+                .collect();
+        }
+        if let Some(n) = std::env::var("SOR_MIX_EVERY").ok().and_then(|v| v.parse().ok()) {
+            self.every = n;
+        }
+        self.test_slay = std::env::var("SOR_MIX_SLAY").ok().and_then(|v| v.parse().ok()).or(self.test_slay);
+    }
+
+    /// What the arena throws player `k` (index into its weapon list).
+    fn gift(&self, k: usize, weapons: usize) -> usize {
+        (self.rand(0x91f7 + k as u64 * 0x1000 + self.frame) % weapons as u64) as usize
+    }
+
     /// A new run (switches and the place list stay).
     pub fn start(&mut self, seed: u64) {
         let keep = (self.places_on, self.weather_on, self.modifiers_on, self.every, std::mem::take(&mut self.places), self.test_weather, self.test_mods, self.test_slay, std::mem::take(&mut self.log));
@@ -408,7 +444,7 @@ impl MixHooks {
             if ids.is_empty() {
                 break;
             }
-            let pick = ids[(lock(&self.st).rand(0x91f7 + k as u64 * 0x1000 + lock(&self.st).frame) % ids.len() as u64) as usize];
+            let pick = ids[lock(&self.st).gift(k, ids.len())];
             let w = weapon_at(g, ps[k], pick, 70.0, true);
             lock(&self.st).log.push(format!("MIX p{} gift: weapon id {pick} -> {w:x}", k + 1));
         }
@@ -541,6 +577,26 @@ impl CallHook for MixHooks {
         for v in s.gifts {
             w.u32(v);
         }
+        // The host's switches and its list of places, in its order.
+        w.bool(s.places_on);
+        w.bool(s.weather_on);
+        w.bool(s.modifiers_on);
+        w.u32(s.every);
+        w.len(s.places.len());
+        for p in &s.places {
+            w.u16(p.area);
+            w.u8(p.door);
+            w.u8(p.kind.unwrap_or(0xff));
+            w.u8(p.weather.map_or(0xff, |v| v as u8));
+        }
+        w.len(s.order.len());
+        for &i in &s.order {
+            w.u8(i);
+        }
+        w.u16(PLACES.iter().find(|p| p.name == s.place_name).map_or(0, |p| p.area));
+        w.u8(s.test_weather.map_or(0xff, |v| v as u8));
+        w.u32(s.test_mods);
+        w.u32(s.test_slay.unwrap_or(0));
         true
     }
 
@@ -566,6 +622,27 @@ impl CallHook for MixHooks {
         for k in 0..4 {
             s.gifts[k] = r.u32()?;
         }
+        s.places_on = r.bool()?;
+        s.weather_on = r.bool()?;
+        s.modifiers_on = r.bool()?;
+        s.every = r.u32()?;
+        let name = |area: u16| PLACES.iter().find(|p| p.area == area).map_or("", |p| p.name);
+        s.places.clear();
+        for _ in 0..r.len(256)? {
+            let (area, door, kind, weather) = (r.u16()?, r.u8()?, r.u8()?, r.u8()?);
+            s.places.push(Place { area, door, kind: (kind != 0xff).then_some(kind), weather: (weather != 0xff).then(|| Weather::from_u8(weather)), name: name(area) });
+        }
+        s.order.clear();
+        for _ in 0..r.len(256)? {
+            let i = r.u8()?;
+            if (i as usize) < s.places.len() {
+                s.order.push(i);
+            }
+        }
+        s.place_name = name(r.u16()?);
+        s.test_weather = Some(r.u8()?).filter(|&v| v != 0xff).map(Weather::from_u8);
+        s.test_mods = r.u32()?;
+        s.test_slay = Some(r.u32()?).filter(|&v| v != 0);
         Ok(())
     }
 
@@ -698,33 +775,7 @@ pub fn from_env(m: &mut crate::Machine, modes: ModeHandle) -> Option<MixHandle> 
     let seed: u64 = std::env::var("SOR_MIX").ok()?.parse().unwrap_or(1);
     let h = install(m, modes);
     let mut s = lock(&h);
-    s.test_weather = match std::env::var("SOR_MIX_WEATHER").ok().as_deref() {
-        Some("rain") => Some(Weather::Rain),
-        Some("snow") => Some(Weather::Snow),
-        Some("clear") => Some(Weather::Clear),
-        _ => None,
-    };
-    for n in std::env::var("SOR_MIX_MODS").unwrap_or_default().split(',').filter(|n| !n.is_empty()) {
-        if let Some(md) = Modifier::parse(n) {
-            s.test_mods |= 1 << md as u8;
-        }
-    }
-    if let Ok(v) = std::env::var("SOR_MIX_PLACES") {
-        s.places = v
-            .split(',')
-            .filter_map(|p| {
-                let mut it = p.split(':');
-                let area = u16::from_str_radix(it.next()?.trim(), 16).ok()?;
-                let door = it.next().and_then(|d| d.parse().ok()).unwrap_or(0);
-                let kind = it.next().and_then(|k| k.parse().ok());
-                Some(Place { area, door, kind, weather: None, name: "Test place" })
-            })
-            .collect();
-    }
-    if let Some(n) = std::env::var("SOR_MIX_EVERY").ok().and_then(|v| v.parse().ok()) {
-        s.every = n;
-    }
-    s.test_slay = std::env::var("SOR_MIX_SLAY").ok().and_then(|v| v.parse().ok());
+    s.test_env();
     s.start(seed);
     drop(s);
     Some(h)
@@ -763,6 +814,25 @@ mod tests {
         let mut t = MixState { places: s.places.clone(), ..Default::default() };
         t.start(6);
         assert_ne!(s.order, t.order, "a different mix each run");
+    }
+
+    #[test]
+    fn a_joining_player_goes_to_the_same_places() {
+        let modes: ModeHandle = Default::default();
+        let hooks = |s: MixState| MixHooks { st: Arc::new(Mutex::new(s)), modes: modes.clone(), saved_attr: Vec::new() };
+        let mut s = MixState { places_on: true, weather_on: true, modifiers_on: false, every: 3, places: PLACES.to_vec(), ..Default::default() };
+        s.start(99);
+        let a = hooks(s);
+        let mut w = sor_platform::Writer::new();
+        a.net_save(&mut w);
+        // The other PC has its own switches and no list yet.
+        let mut b = hooks(MixState { places_on: false, modifiers_on: true, every: 7, ..Default::default() });
+        b.net_load(&mut sor_platform::Reader::new(&w.buf)).expect("loads");
+        let (x, y) = (lock(&a.st).clone(), lock(&b.st).clone());
+        assert_eq!(x.next_place(), y.next_place());
+        assert_eq!((x.places, x.order, x.place_name, x.weather), (y.places, y.order, y.place_name, y.weather));
+        assert_eq!((y.places_on, y.weather_on, y.modifiers_on, y.every), (true, true, false, 3));
+        assert_eq!((x.seed, x.moved_at), (y.seed, y.moved_at));
     }
 
     #[test]

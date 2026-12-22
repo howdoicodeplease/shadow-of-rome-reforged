@@ -74,6 +74,28 @@ impl CallHook for Fades {
         vec![TASK_MOVE]
     }
 
+    // Online play: the count decides the tick a fade ends on, so a rewound
+    // or joining game must carry it.
+    fn net_save(&self, w: &mut sor_platform::Writer) -> bool {
+        w.u8(self.ran);
+        true
+    }
+
+    fn net_load(&mut self, r: &mut sor_platform::Reader<'_>) -> Result<(), sor_platform::SnapError> {
+        self.ran = r.u8()?;
+        Ok(())
+    }
+
+    fn rewind_save(&self) -> Option<Box<dyn std::any::Any + Send>> {
+        Some(Box::new(self.ran))
+    }
+
+    fn rewind_load(&mut self, state: &(dyn std::any::Any + Send)) {
+        if let Some(&ran) = state.downcast_ref::<u8>() {
+            self.ran = ran;
+        }
+    }
+
     fn before(&mut self, cx: &mut HookCx<'_>, call: &mut Call) {
         if !self.shared.get() {
             return;
@@ -97,5 +119,24 @@ impl CallHook for Fades {
         // Finished: the game stops moving the fade, so the next one may
         // start without a tick at 0 in between.
         self.ran = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_fade_under_way_is_rewound_and_handed_over() {
+        let host = Fades { shared: Handle::new(true), ran: 2 };
+        let mut w = sor_platform::Writer::new();
+        assert!(host.net_save(&mut w));
+        let mut friend = Fades { shared: Handle::new(true), ran: 0 };
+        friend.net_load(&mut sor_platform::Reader::new(&w.buf)).unwrap();
+        assert_eq!(friend.ran, 2);
+        let kept = friend.rewind_save().unwrap();
+        friend.ran = 0;
+        friend.rewind_load(&*kept);
+        assert_eq!(friend.ran, 2);
     }
 }

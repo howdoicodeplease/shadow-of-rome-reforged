@@ -169,9 +169,7 @@ impl Buffer {
 impl Drop for Buffer {
     fn drop(&mut self) {
         if let Some(r) = self.resource.take() {
-            if let Some(al) = self.ctx.allocator.lock().unwrap().as_mut() {
-                let _ = al.free_resource(r);
-            }
+            self.ctx.free_resource(r);
         }
     }
 }
@@ -409,9 +407,7 @@ impl Drop for Image {
             h.staging.free(s);
         }
         if let Some(r) = self.resource.take() {
-            if let Some(al) = self.ctx.allocator.lock().unwrap().as_mut() {
-                let _ = al.free_resource(r);
-            }
+            self.ctx.free_resource(r);
         }
     }
 }

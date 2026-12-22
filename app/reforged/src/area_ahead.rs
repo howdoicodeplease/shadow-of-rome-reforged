@@ -63,15 +63,23 @@ fn parse(text: &str) -> HashMap<u16, Vec<u16>> {
         .collect()
 }
 
-/// The files of `areas`, each once, the most wanted area's first.
-fn files_for(areas: &[u16]) -> Vec<u16> {
+/// The files of each of `areas`, the most wanted area's first.
+fn files_for(areas: &[u16]) -> Vec<Vec<u16>> {
+    areas.iter().take(AREAS).map(|a| files_of(*a).to_vec()).filter(|v| !v.is_empty()).collect()
+}
+
+/// One of each list in turn: the guesses are about equally likely, and the
+/// memory for what is read ahead may not hold them all.
+fn in_turn<T>(lists: Vec<Vec<T>>) -> Vec<T> {
+    let mut its: Vec<_> = lists.into_iter().map(Vec::into_iter).collect();
     let mut out = Vec::new();
-    for f in areas.iter().take(AREAS).flat_map(|a| files_of(*a)) {
-        if !out.contains(f) {
-            out.push(*f);
+    loop {
+        let n = out.len();
+        out.extend(its.iter_mut().filter_map(Iterator::next));
+        if out.len() == n {
+            return out;
         }
     }
-    out
 }
 
 /// One file's textures as the renderer asks the packs for them.
@@ -84,7 +92,7 @@ fn textures(path: &Path) -> Vec<Texture> {
 
 /// The reader thread: file lists in (the newest one counts), all their
 /// textures out.
-fn reader(game: PathBuf, jobs: Receiver<Vec<u16>>, out: Sender<Vec<Texture>>) {
+fn reader(game: PathBuf, jobs: Receiver<Vec<Vec<u16>>>, out: Sender<Vec<Texture>>) {
     // The files of the latest list, decoded.
     let mut kept: HashMap<u16, Arc<Vec<Texture>>> = HashMap::new();
     let mut next = None;
@@ -94,8 +102,8 @@ fn reader(game: PathBuf, jobs: Receiver<Vec<u16>>, out: Sender<Vec<Texture>>) {
             want = newer;
         }
         let t = Instant::now();
-        kept.retain(|f, _| want.contains(f));
-        for f in &want {
+        kept.retain(|f, _| want.iter().flatten().any(|w| w == f));
+        for f in want.iter().flatten() {
             if let Ok(newer) = jobs.try_recv() {
                 next = Some(newer);
                 break;
@@ -105,9 +113,9 @@ fn reader(game: PathBuf, jobs: Receiver<Vec<u16>>, out: Sender<Vec<Texture>>) {
         if next.is_some() {
             continue;
         }
-        let all: Vec<Texture> = want.iter().filter_map(|f| kept.get(f)).flat_map(|v| v.iter().cloned()).collect();
+        let all: Vec<Texture> = in_turn(want.iter().map(|a| a.iter().filter_map(|f| kept.get(f)).flat_map(|v| v.iter().cloned()).collect()).collect());
         if log() {
-            eprintln!("area ahead: read {} files, {} textures in {:.0} ms", want.len(), all.len(), t.elapsed().as_secs_f64() * 1000.0);
+            eprintln!("area ahead: read {} files, {} textures in {:.0} ms", kept.len(), all.len(), t.elapsed().as_secs_f64() * 1000.0);
         }
         if out.send(all).is_err() {
             return;
@@ -117,7 +125,7 @@ fn reader(game: PathBuf, jobs: Receiver<Vec<u16>>, out: Sender<Vec<Texture>>) {
 
 pub(crate) struct AreaAhead {
     /// The reader; None: off or it could not start.
-    link: Option<(Sender<Vec<u16>>, Receiver<Vec<Texture>>)>,
+    link: Option<(Sender<Vec<Vec<u16>>>, Receiver<Vec<Texture>>)>,
     /// Ticks in play in this area so far.
     area: Option<u16>,
     played: u32,
@@ -191,14 +199,9 @@ mod tests {
     }
 
     #[test]
-    fn files_once_and_in_order() {
-        let both = files_for(&[0x41, 0x40, 0x41]);
-        let one = files_of(0x41);
-        assert_eq!(&both[..one.len()], one);
-        let mut s = both.clone();
-        s.sort_unstable();
-        s.dedup();
-        assert_eq!(s.len(), both.len());
+    fn files_by_area_and_textures_in_turn() {
+        assert_eq!(files_for(&[0x41, 0x40]), vec![files_of(0x41).to_vec(), files_of(0x40).to_vec()]);
+        assert_eq!(in_turn(vec![vec![1, 2, 3], vec![], vec![10]]), vec![1, 10, 2, 3]);
         assert!(files_for(&[0xfff0]).is_empty());
     }
 }

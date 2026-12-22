@@ -6,23 +6,30 @@
 //! Drawn like the co-op screen (16:9, PC fonts, the menu's gold). The
 //! network side is `crate::online`; this file only shows and reads keys.
 
-use crate::coop_menu::{char_name, colour_rgba, is_octavianus, shadowed, COLOURS, DIM, GEAR_NAMES, GOLD, LIT, NOTE, OFF};
+use crate::coop_menu::{team_rgba, TeamSetup, char_name, colour_rgba, is_octavianus, shadowed, COLOURS, DIM, GEAR_NAMES, GOLD, LIT, NOTE, OFF};
+use sor_machine::team_fights::TEAM_NAMES;
 use crate::input::btn;
 use crate::ui::{Canvas, Face, Fonts, Rgba};
 use winit::keyboard::KeyCode;
 
 /// The modes the host can pick (index = `LobbyState::mode`).
-pub const MODES: [(&str, &str); 5] = [
+pub const MODES: [(&str, &str); 7] = [
     ("Story Together", "The whole story from the start, side by side."),
     ("Survive Together", "Endless arena waves, one more gladiator each time. Stand by a fallen friend to revive them."),
     ("Fight Each Other", "An empty arena, last one standing takes the round. First to 3 rounds wins."),
     ("Carry On Here", "Everyone joins the host's game where it is now."),
     ("A Made Arena", "The arena the host picked in the Arena Maker, fought together."),
+    ("Team Fights", "Red against Blue: pick a side, computer gladiators fill the empty places. First to 3 rounds wins."),
+    ("Gladiator's Trial", "Endless waves, and everyone picks a new ability after each."),
 ];
 /// `MODES` index of "carry on with the host's game".
 pub const MODE_HERE: u8 = 3;
 /// `MODES` index of a made arena (Arena Maker, "Play online").
 pub const MODE_ARENA: u8 = 4;
+/// `MODES` index of Team Fights.
+pub const MODE_TEAMS: u8 = 5;
+/// `MODES` index of Gladiator's Trial.
+pub const MODE_TRIAL: u8 = 6;
 
 /// What the lobby shows this frame (made by the game from `Online`).
 #[derive(Debug, Clone, PartialEq, Default, Hash)]
@@ -33,6 +40,9 @@ pub struct View {
     /// (name, colour, character, gear) by seat; seat 0 is the host.
     pub seats: [Option<(String, u8, u8, [u8; 3])>; 4],
     pub mode: u8,
+    /// Team Fights: each seat's side, and the host's setup.
+    pub teams: [u8; 4],
+    pub setup: TeamSetup,
     /// Which modes can be picked now (the new-game ones need the title).
     pub modes: [bool; MODES.len()],
     /// The line under the seats ("Waiting for players", "Starting...").
@@ -60,10 +70,15 @@ pub enum Row {
     Address,
     Name,
     Colour,
+    /// Team Fights (in place of Colour): the side.
+    Team,
     Character,
     /// Starting gear: 0 helmet, 1 shoulder guard, 2 shield.
     Gear(u8),
     Mode,
+    /// Team Fights, the host: fighters a side, the arena.
+    TeamSize,
+    TeamPlace,
     Begin,
     Join,
     Leave,
@@ -75,6 +90,9 @@ impl Row {
             Row::Address => "Host's address",
             Row::Name => "Your name",
             Row::Colour => "Armour colour",
+            Row::Team => "Team",
+            Row::TeamSize => "Fighters a side",
+            Row::TeamPlace => "Arena",
             Row::Character => "Character",
             Row::Gear(0) => "Helmet",
             Row::Gear(1) => "Shoulders",
@@ -98,6 +116,10 @@ pub enum Act {
     Begin,
     Name(String),
     Colour(i32),
+    /// The other side.
+    Team,
+    /// Host: Team Fights' setup.
+    Teams(TeamSetup),
     Character(i32),
     /// Gear of a kind, a step.
     Gear(u8, i32),
@@ -143,14 +165,17 @@ impl Default for LobbyUi {
 
 /// The rows, top to bottom.
 pub fn rows(v: &View, form: bool) -> Vec<Row> {
+    let teams = v.mode == MODE_TEAMS;
+    let colour = if teams { Row::Team } else { Row::Colour };
     if form {
         vec![Row::Address, Row::Name, Row::Join, Row::Leave]
     } else if v.starting {
         vec![Row::Leave]
     } else if v.host {
-        vec![Row::Name, Row::Colour, Row::Gear(0), Row::Gear(1), Row::Gear(2), Row::Mode, Row::Begin, Row::Leave]
+        let setup: &[Row] = if teams { &[Row::TeamSize, Row::TeamPlace] } else { &[] };
+        [&[Row::Name, colour, Row::Gear(0), Row::Gear(1), Row::Gear(2), Row::Mode], setup, &[Row::Begin, Row::Leave]].concat()
     } else {
-        vec![Row::Name, Row::Colour, Row::Character, Row::Gear(0), Row::Gear(1), Row::Gear(2), Row::Leave]
+        vec![Row::Name, colour, Row::Character, Row::Gear(0), Row::Gear(1), Row::Gear(2), Row::Leave]
     }
 }
 
@@ -255,6 +280,9 @@ impl LobbyUi {
         match self.cursor {
             Row::Colour if dir != 0 => Act::Colour(dir),
             Row::Colour if confirm => Act::Colour(1),
+            Row::Team if dir != 0 || confirm => Act::Team,
+            Row::TeamSize if dir != 0 || confirm => Act::Teams(v.setup.step_size(if dir == 0 { 1 } else { dir })),
+            Row::TeamPlace if dir != 0 || confirm => Act::Teams(v.setup.step_place(if dir == 0 { 1 } else { dir })),
             Row::Character if dir != 0 => Act::Character(dir),
             Row::Character if confirm => Act::Character(1),
             Row::Gear(k) if dir != 0 => Act::Gear(k, dir),
@@ -725,12 +753,21 @@ fn hit(wf: f32, hf: f32, v: &View, form: bool, p: (f32, f32)) -> Option<Row> {
     if (p.0 - cx).abs() > hf * 0.42 {
         return None;
     }
-    let (row_top, step) = (hf * 0.65, hf * 0.05);
+    let (row_top, step) = (hf * 0.65, row_step(&rows) * hf);
     rows.iter()
         .filter(|r| !matches!(r, Row::Gear(_)))
         .enumerate()
         .find(|(i, _)| (p.1 - (row_top + step * *i as f32 - hf * 0.011)).abs() < step * 0.5)
         .map(|(_, r)| *r)
+}
+
+/// The middle rows' step (share of the height): closer with Team Fights'.
+fn row_step(rows: &[Row]) -> f32 {
+    if rows.contains(&Row::TeamSize) {
+        0.038
+    } else {
+        0.05
+    }
 }
 
 fn paint(f: &Fonts, w: u32, h: u32, v: &View, form: Option<&Form>, cursor: Row, editing: Option<&(Row, String)>) -> Canvas {
@@ -761,6 +798,7 @@ fn paint(f: &Fonts, w: u32, h: u32, v: &View, form: Option<&Form>, cursor: Row, 
     // The curia: the senators' tiers behind, and on the front bench the
     // four players, each in their armour colour.
     senate(&mut c, wf, hf);
+    let teams = v.mode == MODE_TEAMS;
     let seat_y = hf * 0.45;
     let step_x = (wf * 0.2).min(hf * 0.4);
     for k in 0..4 {
@@ -770,7 +808,7 @@ fn paint(f: &Fonts, w: u32, h: u32, v: &View, form: Option<&Form>, cursor: Row, 
         let u = hf * 0.0095;
         chair(&mut c, fx, seat_y, u, seat.is_some());
         if let Some((_, col, ch, gear)) = seat {
-            figure(&mut c, fx, seat_y, u, colour_rgba(*col), k == 0, k > 0 && is_octavianus(*ch), *gear);
+            figure(&mut c, fx, seat_y, u, if teams { team_rgba(v.teams[k]) } else { colour_rgba(*col) }, k == 0, k > 0 && is_octavianus(*ch), *gear);
         }
         // The plaque under the seat.
         let pw = step_x * 0.86;
@@ -785,7 +823,8 @@ fn paint(f: &Fonts, w: u32, h: u32, v: &View, form: Option<&Form>, cursor: Row, 
                 let size = fit(f, Face::Cinzel, hf * 0.032, &line, pw * 0.92);
                 shadowed(&mut c, f, Face::Cinzel, size, fx, py + ph * 0.42, &line, LIT);
                 let who = if k == 0 { "Story's hero" } else { char_name(k, *ch) };
-                let mut sub = format!("{who} \u{2022} {}", COLOURS[*col as usize % COLOURS.len()].0);
+                let look = if teams { TEAM_NAMES[v.teams[k] as usize & 1] } else { COLOURS[*col as usize % COLOURS.len()].0 };
+                let mut sub = format!("{who} \u{2022} {look}");
                 if k == 0 {
                     sub = format!("Host \u{2022} {sub}");
                 }
@@ -804,7 +843,7 @@ fn paint(f: &Fonts, w: u32, h: u32, v: &View, form: Option<&Form>, cursor: Row, 
     // The rows (once begun: the mode picked, shown, and Leave).
     let rows = if v.starting { vec![Row::Mode, Row::Leave] } else { rows(v, false) };
     let row_top = hf * 0.65;
-    let step = hf * 0.05;
+    let step = hf * row_step(&rows);
     let me = v.seats.get(v.me).and_then(|s| s.as_ref());
     let centre: Vec<Row> = rows.iter().copied().filter(|r| !matches!(r, Row::Gear(_))).collect();
     // Starting gear: a panel bottom right (the centre column is full).
@@ -840,6 +879,9 @@ fn paint(f: &Fonts, w: u32, h: u32, v: &View, form: Option<&Form>, cursor: Row, 
                 _ => me.map(|s| s.0.clone()).unwrap_or_default(),
             }),
             Row::Colour => me.map(|s| format!("<  {}  >", COLOURS[s.1 as usize % COLOURS.len()].0)),
+            Row::Team => Some(format!("<  {}  >", TEAM_NAMES[v.teams[v.me & 3] as usize & 1])),
+            Row::TeamSize => Some(format!("<  {}  >", v.setup.size)),
+            Row::TeamPlace => Some(format!("<  {}  >", v.setup.place_name())),
             Row::Character => me.map(|s| format!("<  {}  >", char_name(v.me, s.2))),
             Row::Mode if v.starting || !v.host => Some(MODES[v.mode as usize % MODES.len()].0.to_string()),
             Row::Mode => Some(format!("<  {}  >", MODES[v.mode as usize % MODES.len()].0)),
@@ -850,15 +892,15 @@ fn paint(f: &Fonts, w: u32, h: u32, v: &View, form: Option<&Form>, cursor: Row, 
             _ => true,
         };
         let col = if !enabled { OFF } else if lit { LIT } else { DIM };
-        let size = hf * if lit { 0.036 } else { 0.032 };
+        let size = (hf * if lit { 0.036 } else { 0.032 }).min(step * 0.85);
         match value {
             Some(val) => {
                 c.text_right(f, Face::Cinzel, size, cx - hf * 0.02, y, r.label(false), col);
                 let vc = if lit { GOLD } else { NOTE };
                 c.text(f, Face::Belleza, size, cx + hf * 0.02, y, &val, vc);
-                if *r == Row::Colour {
+                if matches!(r, Row::Colour | Row::Team) {
                     if let Some(s) = me {
-                        let cc = colour_rgba(s.1);
+                        let cc = if *r == Row::Team { team_rgba(v.teams[v.me & 3]) } else { colour_rgba(s.1) };
                         c.diamond(cx + hf * 0.02 + Canvas::measure(f, Face::Belleza, size, &val) + hf * 0.025, y - size * 0.33, hf * 0.011, [cc[0], cc[1], cc[2], 1.0]);
                     }
                 }
@@ -877,7 +919,8 @@ fn paint(f: &Fonts, w: u32, h: u32, v: &View, form: Option<&Form>, cursor: Row, 
     }
     // The mode's blurb (everyone sees what was picked).
     let blurb_y = row_top + step * centre.len() as f32 + hf * 0.005;
-    let blurb = if v.host { MODES[v.mode as usize % MODES.len()].1.to_string() } else { format!("{}: {}", MODES[v.mode as usize % MODES.len()].0, MODES[v.mode as usize % MODES.len()].1) };
+    let setup = format!("{} a side in {}. ", v.setup.size, v.setup.place_name());
+    let blurb = if v.host { MODES[v.mode as usize % MODES.len()].1.to_string() } else { format!("{}: {}{}", MODES[v.mode as usize % MODES.len()].0, if teams { setup.as_str() } else { "" }, MODES[v.mode as usize % MODES.len()].1) };
     let bs = fit(f, Face::Belleza, hf * 0.026, &blurb, wf * 0.7);
     shadowed(&mut c, f, Face::Belleza, bs, cx, blurb_y, &blurb, NOTE);
     // Status and where friends join.
@@ -970,10 +1013,33 @@ mod tests {
             me: 0,
             seats: [Some(("Titus".into(), 1, 0, [1, 0, 0])), Some(("Marcus".into(), 2, 9, [3, 2, 1])), None, None],
             mode: 0,
-            modes: [true, true, true, false, false],
+            modes: [true, true, true, false, false, false, true],
             status: "Waiting for players".into(),
             ..Default::default()
         }
+    }
+
+    /// Team Fights' rows: the side in place of the colour, the host's
+    /// setup; the pointer finds every row where it is drawn.
+    #[test]
+    fn team_rows() {
+        let v = View { mode: MODE_TEAMS, modes: [true, true, true, false, false, true, true], ..host_view() };
+        let r = rows(&v, false);
+        assert!(r.contains(&Row::Team) && r.contains(&Row::TeamSize) && !r.contains(&Row::Colour));
+        assert!(!rows(&View { host: false, me: 1, ..v.clone() }, false).contains(&Row::TeamSize));
+        let centre: Vec<Row> = r.iter().copied().filter(|r| !matches!(r, Row::Gear(_))).collect();
+        for (i, want) in centre.iter().enumerate() {
+            let y = 1080.0 * (0.65 - 0.011 + 0.038 * i as f32);
+            assert_eq!(hit(1920.0, 1080.0, &v, false, (960.0, y)), Some(*want));
+        }
+        let mut ui = LobbyUi::default();
+        ui.step(0, &v);
+        ui.step(btn::DOWN, &v);
+        assert_eq!(ui.step(btn::RIGHT, &v), Act::Team);
+        ui.cursor = Row::TeamSize;
+        assert_eq!(ui.step(btn::LEFT, &v), Act::Teams(TeamSetup { size: 3, place: 0 }));
+        ui.cursor = Row::TeamPlace;
+        assert_eq!(ui.step(btn::RIGHT, &v), Act::Teams(TeamSetup { size: 4, place: 1 }));
     }
 
     #[test]
@@ -997,7 +1063,11 @@ mod tests {
         ui.step(0, &v);
         // Mode can't be "carry on" at the title: wraps past it.
         let v3 = View { mode: 2, ..v.clone() };
-        assert_eq!(ui.step(btn::RIGHT, &v3), Act::Mode(0));
+        assert_eq!(ui.step(btn::RIGHT, &v3), Act::Mode(MODE_TRIAL));
+        ui.step(0, &v);
+        // Past the last one: round to the first.
+        let v6 = View { mode: MODE_TRIAL, ..v.clone() };
+        assert_eq!(ui.step(btn::RIGHT, &v6), Act::Mode(0));
         ui.step(0, &v);
         ui.step(btn::DOWN, &v);
         assert_eq!(ui.step(btn::CROSS, &v), Act::Begin);
@@ -1136,6 +1206,9 @@ mod tests {
         v.address = "Friends join: your internet address, port 7777 (same house: 192.168.1.20:7777)".into();
         v.chat = vec![("Marcus".into(), "ready when you are".into()), ("Titus".into(), "one sec".into())];
         save(&paint(&f, sw, sh, &v, None, Row::Mode, None), "lobby-host.png");
+        let mut t = v.clone();
+        t.mode = MODE_TRIAL;
+        save(&paint(&f, sw, sh, &t, None, Row::Mode, None), "lobby-host-trial.png");
         let mut c = v.clone();
         c.host = false;
         c.me = 1;

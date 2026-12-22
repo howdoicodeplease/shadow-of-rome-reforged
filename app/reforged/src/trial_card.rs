@@ -7,8 +7,13 @@
 //! choices: Left / Right pick a card, Down goes to Reroll, Cross / Space /
 //! Enter takes it. In co-op every seated player picks with their own
 //! controller at the same time; player 1 can also use the mouse.
+//!
+//! Online every PC shows everyone's row but only takes its own player's
+//! buttons, and never picks here: it sends the pick with that player's
+//! input ([`Picker::online`]) and every PC's game makes it on the same
+//! frame.
 
-use sor_machine::trial::{self, Ability, TrialHandle, TrialState};
+use sor_machine::trial::{self, ask, Ability, TrialHandle, TrialState};
 
 use crate::coop_menu::{colour_rgba, shadowed, DevIn, DIM, GOLD, LIT, NOTE, OFF};
 use crate::gamepad::Assign;
@@ -50,6 +55,10 @@ pub struct CardView {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RowView {
     pub player: u8,
+    /// Online: the player's name (else "P1" ..).
+    pub name: Option<String>,
+    /// Online: this PC's own player.
+    pub me: bool,
     pub colour: u8,
     pub cards: Vec<CardView>,
     /// 0..2 a card, 3 the reroll button.
@@ -74,6 +83,31 @@ pub struct Picker {
     cursor: [u8; 4],
     prev: [u16; 4],
     open: bool,
+    /// Online: what this player asked for on the card that is up (sent
+    /// again every frame until it closes).
+    want: u16,
+}
+
+/// Cursor moves of the buttons `new`, `cards` on offer; true: taken.
+fn steer(c: &mut u8, new: u16, cards: u8, rerolls: u8) -> bool {
+    if new & btn::LEFT != 0 && *c < 3 {
+        *c = (*c + cards - 1) % cards;
+    }
+    if new & btn::RIGHT != 0 && *c < 3 {
+        *c = (*c + 1) % cards;
+    }
+    if new & btn::DOWN != 0 && rerolls > 0 {
+        *c = 3;
+    }
+    if new & btn::UP != 0 && *c == 3 {
+        *c = 0;
+    }
+    new & (btn::CROSS | btn::START) != 0
+}
+
+/// Cards on offer in a row.
+fn cards_of(o: &[u8; 3]) -> u8 {
+    o.iter().filter(|&&a| a != 0xff).count().max(1) as u8
 }
 
 impl Picker {
@@ -115,23 +149,11 @@ impl Picker {
             if s.chosen[k].is_some() || s.offers[k][0] == 0xff {
                 continue;
             }
-            let cards = s.offers[k].iter().filter(|&&a| a != 0xff).count().max(1) as u8;
+            let cards = cards_of(&s.offers[k]);
             let c = &mut self.cursor[k];
-            if new & btn::LEFT != 0 && *c < 3 {
-                *c = (*c + cards - 1) % cards;
-            }
-            if new & btn::RIGHT != 0 && *c < 3 {
-                *c = (*c + 1) % cards;
-            }
-            if new & btn::DOWN != 0 && s.rerolls[k] > 0 {
-                *c = 3;
-            }
-            if new & btn::UP != 0 && *c == 3 {
-                *c = 0;
-            }
-            let mut take = new & (btn::CROSS | btn::START) != 0;
+            let mut take = steer(c, new, cards, s.rerolls[k]);
             if k == 0 {
-                if let Some(i) = pointer.and_then(|p| hit(p, n)) {
+                if let Some(i) = pointer.and_then(|p| hit(p, 0, n)) {
                     if moved || clicked {
                         *c = i;
                     }
@@ -151,8 +173,56 @@ impl Picker {
         true
     }
 
-    /// What the card shows now (None: no card).
-    pub fn view(&self, s: &TrialState, colours: &[u8; 4]) -> Option<CardScreen> {
+    /// Online, once a tick: this PC's player is `me`, `buttons` theirs.
+    /// Returns what to send with their input (`trial::ask`; 0: no card, and
+    /// the buttons go to the game).
+    pub fn online(&mut self, h: &TrialHandle, me: usize, buttons: u16, pointer: Option<(f32, f32)>, moved: bool, clicked: bool) -> u16 {
+        let s = trial::lock(h);
+        if !s.on || !s.picking || me >= 4 {
+            self.open = false;
+            self.want = 0;
+            return 0;
+        }
+        if !self.open {
+            self.open = true;
+            self.cursor = [0; 4];
+            self.prev[me] = buttons;
+            self.want = 0;
+        }
+        let new = buttons & !self.prev[me];
+        self.prev[me] = buttons;
+        let n = s.players.clamp(1, 4) as usize;
+        // After a reroll went through, its new cards can be picked from.
+        if ask::unpack(self.want).is_some_and(|(_, cmd, _, left)| cmd == ask::REROLL && left != s.rerolls[me]) {
+            self.want = 0;
+        }
+        if self.want == 0 && s.chosen[me].is_none() && s.offers[me][0] != 0xff {
+            let cards = cards_of(&s.offers[me]);
+            let c = &mut self.cursor[me];
+            let mut take = steer(c, new, cards, s.rerolls[me]);
+            if let Some(i) = pointer.and_then(|p| hit(p, me, n)).filter(|&i| i == 3 || i < cards) {
+                if moved || clicked {
+                    *c = i;
+                }
+                take |= clicked;
+            }
+            if take && *c < 3 {
+                self.want = ask::pack(*c, ask::TAKE + *c, s.picks, s.rerolls[me]);
+            } else if take && s.rerolls[me] > 0 {
+                self.want = ask::pack(3, ask::REROLL, s.picks, s.rerolls[me]);
+                *c = 0;
+            }
+        }
+        if self.want != 0 {
+            self.want
+        } else {
+            ask::pack(self.cursor[me], ask::LOOK, s.picks, s.rerolls[me])
+        }
+    }
+
+    /// What the card shows now (None: no card). `online`: this PC's player
+    /// and everyone's names.
+    pub fn view(&self, s: &TrialState, colours: &[u8; 4], online: Option<(usize, &[Option<String>; 4])>) -> Option<CardScreen> {
         if !s.on || !s.picking {
             return None;
         }
@@ -160,6 +230,8 @@ impl Picker {
         let rows = (0..n)
             .map(|k| RowView {
                 player: k as u8,
+                name: online.and_then(|(_, n)| n[k].clone()),
+                me: online.is_some_and(|(me, _)| me == k),
                 colour: colours[k],
                 cards: s.offers[k]
                     .iter()
@@ -169,7 +241,7 @@ impl Picker {
                         CardView { name: a.name(), level, max: a.max_level(), blurb: a.blurb(level), rare: a.rare() }
                     })
                     .collect(),
-                cursor: self.cursor[k],
+                cursor: if online.is_some_and(|(me, _)| me != k) { s.cursors[k] } else { self.cursor[k] },
                 chosen: s.chosen[k],
                 rerolls: s.rerolls[k],
                 owned: Ability::ALL.iter().filter(|&&a| s.level(k, a) > 0).map(|&a| (a.name(), s.level(k, a))).collect(),
@@ -219,11 +291,11 @@ fn geo(n: usize, r: usize, w: f32, h: f32) -> Geo {
     Geo { x0, y, card_w, card_h, gap, by: y + card_h + row_h * 0.04, bh, bw: card_w * 0.7, cx }
 }
 
-/// The card under the pointer (player 1's row), or 3 for the reroll
-/// button.
-fn hit(p: (f32, f32), n: usize) -> Option<u8> {
+/// The card under the pointer in row `r` of `n` (the row the mouse is
+/// for), or 3 for the reroll button.
+fn hit(p: (f32, f32), r: usize, n: usize) -> Option<u8> {
     let (w, h) = (16.0, 9.0);
-    let g = geo(n, 0, w, h);
+    let g = geo(n, r, w, h);
     let (x, y) = (p.0 * w, p.1 * h);
     if y >= g.y && y <= g.y + g.card_h {
         for i in 0..3 {
@@ -279,7 +351,17 @@ pub fn paint(f: &Fonts, w: u32, h: u32, v: &CardScreen) -> Canvas {
         let pc = colour_rgba(row.colour);
         if n > 1 {
             // Player label left of the row, in their colour.
-            c.text_right(f, Face::Cinzel, (hf * 0.032).min(card_h * 0.3), g.x0 - card_w * 0.08, ry + card_h * 0.55, &format!("P{}", row.player + 1), [pc[0], pc[1], pc[2], 1.0]);
+            let label = row.name.clone().unwrap_or_else(|| format!("P{}", row.player + 1));
+            let room = g.x0 - (cx - (hf * 16.0 / 9.0).min(wf) / 2.0) - card_w * 0.12;
+            let full = (hf * 0.032).min(card_h * 0.3);
+            let mut s = full;
+            while s > full * 0.45 && Canvas::measure(f, Face::Cinzel, s, &label) > room {
+                s *= 0.92;
+            }
+            c.text_right(f, Face::Cinzel, s, g.x0 - card_w * 0.08, ry + card_h * 0.55, &label, [pc[0], pc[1], pc[2], 1.0]);
+            if row.me {
+                c.text_right(f, Face::Belleza, full * 0.62, g.x0 - card_w * 0.08, ry + card_h * 0.55 + full * 0.85, "You", NOTE);
+            }
         }
         let size_name = if n == 1 { hf * 0.036 } else { (card_h * 0.17).min(hf * 0.03) };
         let size_blurb = if n == 1 { hf * 0.025 } else { (card_h * 0.12).min(hf * 0.022) };
@@ -395,6 +477,63 @@ mod tests {
     }
 
     #[test]
+    fn online_picks_go_through_the_game() {
+        let h: TrialHandle = std::sync::Arc::new(std::sync::Mutex::new(TrialState::default()));
+        {
+            let mut s = trial::lock(&h);
+            s.start(9);
+            s.players = 2;
+            s.picking = true;
+            s.offers = [[0, 3, 4], [5, 6, 7], [0xff; 3], [0xff; 3]];
+        }
+        let mut p = Picker::default();
+        // Player 2's PC. A button held as the card opens is no pick.
+        let mut tick = |b: u16| p.online(&h, 1, b, None, false, false);
+        assert_eq!(ask::unpack(tick(btn::CROSS)).unwrap().1, ask::LOOK);
+        tick(0);
+        assert_eq!(ask::unpack(tick(btn::RIGHT)).unwrap().0, 1);
+        tick(0);
+        let v = tick(btn::CROSS);
+        assert_eq!(ask::unpack(v).unwrap().1, ask::TAKE + 1);
+        // Nothing is picked on this PC alone; it goes on asking.
+        assert_eq!(trial::lock(&h).chosen[1], None);
+        assert_eq!(tick(0), v);
+        assert_eq!(tick(btn::LEFT), v);
+        trial::lock(&h).asked(1, v);
+        assert_eq!(trial::lock(&h).chosen[1], Some(1));
+        assert_eq!(tick(0), v, "asked until the card closes");
+        trial::lock(&h).picking = false;
+        assert_eq!(tick(0), 0);
+    }
+
+    #[test]
+    fn online_reroll_then_pick() {
+        let h: TrialHandle = std::sync::Arc::new(std::sync::Mutex::new(TrialState::default()));
+        {
+            let mut s = trial::lock(&h);
+            s.start(9);
+            s.players = 1;
+            s.picking = true;
+            s.offers[0] = [0, 3, 4];
+        }
+        let mut p = Picker::default();
+        let mut tick = |b: u16| {
+            let v = p.online(&h, 0, b, None, false, false);
+            trial::lock(&h).asked(0, v);
+            v
+        };
+        tick(0);
+        tick(btn::DOWN);
+        tick(0);
+        tick(btn::CROSS);
+        let s = trial::lock(&h).clone();
+        assert_eq!((s.rerolls[0], s.chosen[0]), (0, None));
+        tick(0);
+        tick(btn::CROSS);
+        assert_eq!(trial::lock(&h).chosen[0], Some(0));
+    }
+
+    #[test]
     #[ignore]
     fn card_shots() {
         // SOR_MENU_SHOTS=dir: writes the card at 16:9 and 21:9.
@@ -406,6 +545,8 @@ mod tests {
             rows: (0..n)
                 .map(|k| RowView {
                     player: k as u8,
+                    name: None,
+                    me: false,
                     colour: k as u8 + 1,
                     cards: [Ability::FlamingBlade, Ability::TripleShot, Ability::SecondWind]
                         .iter()
@@ -418,9 +559,16 @@ mod tests {
                 })
                 .collect(),
         };
-        for (n, w, h) in [(1usize, 1920u32, 1080u32), (2, 1920, 1080), (4, 1920, 1080), (1, 2560, 1080)] {
-            let c = paint(&f, w, h, &mk(n));
-            let p = std::path::Path::new(&dir).join(format!("trial-card-{n}p-{w}x{h}.png"));
+        for (n, w, h, online) in [(1usize, 1920u32, 1080u32, false), (2, 1920, 1080, false), (4, 1920, 1080, false), (1, 2560, 1080, false), (2, 1920, 1080, true), (4, 1920, 1080, true), (4, 2560, 1080, true)] {
+            let mut v = mk(n);
+            if online {
+                for (k, r) in v.rows.iter_mut().enumerate() {
+                    r.name = Some(["Maximus", "A Rather Long Name", "Bo", "Livia"][k].into());
+                    r.me = k == 1;
+                }
+            }
+            let c = paint(&f, w, h, &v);
+            let p = std::path::Path::new(&dir).join(format!("trial-card-{n}p{}-{w}x{h}.png", if online { "-online" } else { "" }));
             let file = std::fs::File::create(&p).unwrap();
             let mut e = png::Encoder::new(std::io::BufWriter::new(file), c.w, c.h);
             e.set_color(png::ColorType::Rgba);

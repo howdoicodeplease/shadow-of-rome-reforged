@@ -48,7 +48,9 @@ pub mod arena_catalog;
 pub mod arena_file;
 pub mod arena_ground;
 pub mod arena_maker;
+pub mod weekly;
 pub mod arena_mix;
+pub mod team_fights;
 pub mod parry;
 pub mod vr_physical;
 pub mod pause_screen;
@@ -191,6 +193,9 @@ pub struct Machine {
     /// (see [`AUDIENCE_MOVE`]), as it would for a player not holding them.
     /// 0 = nothing latched (the original).
     pub crowd_latched: u32,
+    /// Online: what each player asks of Gladiator's Trial's pick card this
+    /// frame ([`trial::ask`]; 0 = nothing), as their input carries it.
+    pub trial_asks: [u16; 4],
     /// The orbit camera at its last two game frames (previous, latest),
     /// for the renderer to blend between at display rate. Cleared when
     /// the orbit hands back.
@@ -567,6 +572,7 @@ impl Machine {
             lock_watch: false,
             lock_out: None,
             crowd_latched: 0,
+            trial_asks: [0; 4],
             cam_ticks: [None; 2],
             cam_tick_no: 0,
             hooks: None,

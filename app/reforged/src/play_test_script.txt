@@ -134,7 +134,8 @@ route boss-rush
   until title 180 mash START 3
   title-line
   until modes-open 15
-  # Boss Rush is the third entry of More Modes.
+  # Boss Rush is the fourth entry of More Modes.
+  press DOWN
   press DOWN
   press DOWN
   press CROSS
@@ -159,13 +160,87 @@ route boss-rush
   watch 4
   expect-clear
 
+route weekly-challenge
+  boot
+  until title 180 mash START 3
+  title-line
+  until modes-open 15
+  # Weekly Challenge is the line after Endless Arena. All with a pad.
+  press DOWN
+  press CROSS
+  until weekly-page 10
+  press DOWN
+  press UP
+  wait 1
+  press CROSS
+  until playing 600
+  wait 3
+  press CROSS 4
+  until wave 1 60
+  watch 6
+  capture weekly-fight
+  # (Quick with SOR_WEEKLY_SLAY=60; on a slow machine it has to be.)
+  cheat god on
+  cheat onehit on
+  hunt on
+  until weekly-card 900 mash SQUARE 0.3
+  hunt off
+  cheat god off
+  cheat onehit off
+  wait 10
+  capture weekly-card
+  # Again, straight into the fight.
+  press CROSS
+  until playing 300
+  wait 3
+  press CROSS 4
+  until wave 1 60
+  # The pause menu's Quit leaves it too (last row, then Yes).
+  press START
+  until pause 15
+  menu-last
+  maybe choice 8
+  menu-last
+  until title-or-press 180 mash START 3
+  watch 4
+  expect-clear
+
+# With SOR_WEEKLY_SLAY=60: the end card, its way out, and back to the title.
+route weekly-challenge-leave
+  boot
+  until title 180 mash START 3
+  title-line
+  until modes-open 15
+  press DOWN
+  press CROSS
+  until weekly-page 10
+  wait 1
+  press CROSS
+  until playing 600
+  wait 3
+  press CROSS 4
+  until weekly-card 900
+  # The card listens after a second of play (longer on a slow machine).
+  wait 10
+  press DOWN
+  press CROSS
+  # The week's page again, with the new best on it.
+  until weekly-page 60
+  wait 1
+  press TRIANGLE
+  wait 1
+  press TRIANGLE
+  until title 10
+  watch 3
+  expect-clear
+
 route arena-maker
   boot
   until title 180 mash START 3
   title-line
   until modes-open 15
   # Arena Maker is the line after Gladiator's Trial.
-  press DOWN 4
+  press DOWN 5
   press CROSS
   maker Make a new arena
   maker Under the North Wall
@@ -203,7 +278,7 @@ route arena-maker-fall
   until title 180 mash START 3
   title-line
   until modes-open 15
-  press DOWN 4
+  press DOWN 5
   press CROSS
   maker Make a new arena
   maker The Statue Ground
@@ -238,7 +313,7 @@ route arena-maker-together
   until title 180 mash START 3
   title-line
   until modes-open 15
-  press DOWN 4
+  press DOWN 5
   press CROSS
   maker Make a new arena
   maker The Statue Ground
@@ -255,13 +330,29 @@ route arena-maker-together
   press SQUARE 4
   watch 20
 
+# Team Fights: the line under Fight Each Other, two players on Red.
+route team-fights-together
+  boot
+  until title 180 mash START 3
+  title-line
+  until modes-open 15
+  press DOWN 9
+  press CROSS
+  friend here
+  until playing 600 mash CROSS 1
+  wait 6
+  press CROSS 6
+  watch 20
+  press SQUARE 4
+  watch 30
+
 # Needs a second copy of the game that joins (SOR_ONLINE_TEST=join,127.0.0.1,60).
 route arena-maker-online
   boot
   until title 180 mash START 3
   title-line
   until modes-open 15
-  press DOWN 4
+  press DOWN 5
   press CROSS
   maker Make a new arena
   maker The Statue Ground

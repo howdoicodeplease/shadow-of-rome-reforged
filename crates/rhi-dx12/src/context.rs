@@ -98,7 +98,56 @@ fn residency_on() -> bool {
     *ON.get_or_init(|| !std::env::var("SOR_DX12_RESIDENCY").is_ok_and(|v| v == "0"))
 }
 
+/// `SOR_DX12_FREE_SYNC=1`: big resources go on the thread that drops them
+/// (old way).
+fn free_sync() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOR_DX12_FREE_SYNC").is_ok_and(|v| v == "1"))
+}
+
+/// How long the free thread holds a resource before letting go of it: the
+/// owner is still dropping its own reference (`raw`, dropped after
+/// [`Context::free_resource`] returns), and only the last one costs time.
+const FREE_AFTER: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// Hands a reference to a big resource to the free thread. Dropped here
+/// when there is no such thread.
+fn free_later(raw: ID3D12Resource) {
+    type Item = (std::time::Instant, ID3D12Resource);
+    static TX: std::sync::OnceLock<Option<Mutex<std::sync::mpsc::Sender<Item>>>> = std::sync::OnceLock::new();
+    let tx = TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Item>();
+        std::thread::Builder::new()
+            .name("sor-dx12-free".into())
+            .spawn(move || {
+                for (at, raw) in rx {
+                    std::thread::sleep(FREE_AFTER.saturating_sub(at.elapsed()));
+                    drop(raw);
+                }
+            })
+            .ok()
+            .map(|_| Mutex::new(tx))
+    });
+    if let Some(tx) = tx {
+        let _ = tx.lock().unwrap().send((std::time::Instant::now(), raw));
+    }
+}
+
 impl Context {
+    /// Frees a resource and its memory; the GPU must be done with it. A big
+    /// one (its own heap, `wants_committed`) is let go on a thread of its
+    /// own: giving a 4K target back to Windows held the render thread for
+    /// 11-20 ms, about 11 s after every load (`drop_idle_targets`).
+    pub(crate) fn free_resource(&self, r: gpu_allocator::d3d12::Resource) {
+        // Only committed ones: a placed one must go before its heap does.
+        if r.allocation.is_none() && !free_sync() {
+            free_later(r.resource().clone());
+        }
+        if let Some(al) = self.allocator.lock().unwrap().as_mut() {
+            let _ = al.free_resource(r);
+        }
+    }
+
     /// Whether a video-memory resource of this shape gets its own heap.
     pub(crate) fn wants_committed(&self, desc: &D3D12_RESOURCE_DESC, location: gpu_allocator::MemoryLocation) -> bool {
         location == gpu_allocator::MemoryLocation::GpuOnly && committed_on() && {

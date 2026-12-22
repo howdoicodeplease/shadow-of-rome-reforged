@@ -59,6 +59,8 @@ fn main() {
     let mut quit_at = None::<i32>;
     // --join: the missing players come in at the first frame (all sides).
     let mut join_now = false;
+    let mut play = None::<PathBuf>;
+    let mut warp = None::<(u64, u16)>;
     let press = |v: String| -> (i64, u16) {
         let (f, b) = v.split_once(':').unwrap_or_else(|| die("press F:HEX"));
         (f.parse().unwrap_or_else(|_| die("press frame")), u16::from_str_radix(b, 16).unwrap_or_else(|_| die("press hex")))
@@ -71,6 +73,8 @@ fn main() {
                 let i = v();
                 partial = Some((i.into(), v().into()))
             }
+            // An installed game\ folder in place of --iso.
+            "--play" => play = Some(PathBuf::from(v())),
             "--elf" => elf = Some(v().into()),
             "--snap-in" => snap = Some(v().into()),
             "--coop" => coop = v().parse().unwrap_or(2),
@@ -86,6 +90,12 @@ fn main() {
             "--input-delay" => input_delay = v().parse().unwrap_or(2),
             "--sums" => sums_out = Some(v().into()),
             "--lobby" => lobby = Some(v()),
+            "--warp" => {
+                // --warp N:AREA (hex): N frames into --pre, go to an area.
+                let v = v();
+                let (f, a) = v.split_once(':').unwrap_or_else(|| die("--warp N:AREA"));
+                warp = Some((f.parse().unwrap_or(0), u16::from_str_radix(a, 16).unwrap_or_else(|_| die("--warp area"))));
+            }
             "--pre" => pre = v().parse().unwrap_or(0),
             "--me" => me_arg = v().parse().ok(),
             "--peers" => {
@@ -103,7 +113,10 @@ fn main() {
     let disc: Box<dyn Disc + Send> = match (&iso, &partial) {
         (Some(p), _) => Box::new(FileDisc::open(p).unwrap_or_else(|e| die(&format!("{e}")))),
         (None, Some((i, r))) => Box::new(PartialDisc::open(i, r).unwrap_or_else(|e| die(&format!("{e}")))),
-        _ => die("give --iso or --partial"),
+        _ => match &play {
+            Some(p) => Box::new(sor_install::ExtractedDisc::open(p).unwrap_or_else(|e| die(&e))),
+            None => die("give --iso, --play or --partial"),
+        },
     };
     let elf = elf.map(|p| std::fs::read(p).unwrap_or_else(|e| die(&format!("elf: {e}"))));
     let mut boot = Boot::new(disc, elf, BootOptions::default()).unwrap_or_else(|e| die(&e));
@@ -115,11 +128,20 @@ fn main() {
     let host_side = role != "client";
     let modes = sor_machine::coop_modes::install(boot.machine().expect("machine"));
     let stats = sor_machine::coop_stats::install(boot.machine().expect("machine"));
+    // Team Fights (SOR_TEAMS, on the host): the client only has the hooks.
+    let teams = boot.machine().and_then(sor_machine::team_fights::from_env);
+    if let Some(h) = teams.as_ref().filter(|_| !host_side) {
+        sor_machine::team_fights::lock(h).stop();
+    }
+    // The arena's tutorial boxes stay shut, as the PC game has them.
+    if std::env::var("SOR_ARENA_TIPS").is_ok_and(|v| v == "0") {
+        sor_machine::arena_tips::install(boot.machine().expect("machine"));
+    }
     let parry = sor_machine::parry::Handle::default();
     sor_machine::parry::install(boot.machine().expect("machine"), parry.clone());
     if host_side {
         if let Ok(v) = std::env::var("SOR_COOP_MODE") {
-            modes.lock().expect("mode").mode = if v == "versus" { sor_machine::coop_modes::Mode::Versus } else { sor_machine::coop_modes::Mode::Waves };
+            modes.lock().expect("mode").mode = if v == "versus" { sor_machine::coop_modes::Mode::Versus } else if v == "teams" { sor_machine::coop_modes::Mode::Teams } else { sor_machine::coop_modes::Mode::Waves };
         }
         stats.lock().expect("stats").enabled = std::env::var_os("SOR_COOP_STATS").is_some();
         if let Some(lv) = std::env::var("SOR_NET_PARRY").ok().and_then(|v| v.parse().ok()) {
@@ -148,8 +170,14 @@ fn main() {
         println!("{role}: loaded {} at frame {}", snap.display(), boot.frames);
         start_data = data;
         if pre > 0 {
-            for _ in 0..pre {
-                let p1 = NetInput::pad(&PadInput { buttons: 0, ..Default::default() });
+            for n in 0..pre {
+                if let (Some((_, area)), Some(m)) = (warp.filter(|w| w.0 == n as u64), boot.machine()) {
+                    let ok = sor_machine::debug::warp(m, sor_machine::debug::Place { area, ..Default::default() });
+                    println!("{role}: warp to {area:03x} {}", if ok { "asked" } else { "refused" });
+                }
+                // (--press before the first online frame, counted back
+                // from it: frame -N.)
+                let p1 = NetInput::pad(&PadInput { buttons: held(&mine, n as i64 - pre as i64), ..Default::default() });
                 let mut ins = vec![Some(p1); 2];
                 ins.resize(coop as usize, None);
                 if let Some(m) = boot.machine() {
@@ -367,6 +395,13 @@ fn main() {
         if let Some(m) = boot.machine() {
             let _ = m;
         }
+    }
+    if let Some(h) = &teams {
+        let mut s = sor_machine::team_fights::lock(h);
+        for l in s.log.drain(..) {
+            println!("{role}: {l}");
+        }
+        println!("{role}: teams round {} score {:?} standing {:?}, {} ticks left", s.round, s.score, s.standing, s.left);
     }
     println!("{role}: done in {:.1}s", t0.elapsed().as_secs_f64());
     let text: String = sums.range(..frames).map(|(f, s)| format!("{f} {s:016x}\n")).collect();

@@ -922,11 +922,23 @@ impl Renderer {
             }
             self.ground.meshes.insert(*k, (Arc::new(m.clone()), frame));
         }
+        // Meshes nobody says goodbye to (`SOR_MESH_FORGET=0`); the others
+        // go one by one in [`Self::ground_forget`].
         if self.ground.meshes.len() > 3000 {
             let mut used: Vec<u64> = self.ground.meshes.values().map(|e| e.1).collect();
             used.sort_unstable();
             let cut = used[used.len() / 2];
             self.ground.meshes.retain(|_, e| e.1 >= cut);
+        }
+    }
+
+    /// Lets go of the copies of meshes no frame draws any more. Cloth sends
+    /// each part under a new key every tick: kept, they piled up to 3000
+    /// and half of them were freed at once, a 10-14 ms wait of the render
+    /// thread (every ~25 s in the library, sooner with more cloth in view).
+    pub(crate) fn ground_forget(&mut self, keys: &[MeshKey]) {
+        for k in keys {
+            self.ground.meshes.remove(k);
         }
     }
 
@@ -1376,6 +1388,29 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Cloth sends its parts under new keys every tick and says goodbye to
+    /// the last ones; the copies kept here go with them.
+    #[test]
+    fn forgotten_meshes_leave_no_copy() {
+        let mut r = match Renderer::new(crate::Settings::default()) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("skipping: {e}");
+                return;
+            }
+        };
+        let key = |n: u64| MeshKey { addr: 0xc10f_0000, generation: n as u32 + 1 };
+        let mut most = 0;
+        for n in 0..200u64 {
+            let forget = if n > 0 { vec![key(n - 1)] } else { Vec::new() };
+            r.add_native(sor_native::NativeFrame { frame: n, uploads: vec![(key(n), ModelMesh::default())], forget, ..Default::default() });
+            most = most.max(r.ground.meshes.len());
+        }
+        assert!(r.ground.meshes.contains_key(&key(199)), "the mesh in use is kept");
+        // Up to 16 frames wait to be drawn, each may still need its mesh.
+        assert!(most <= 20, "{most} copies kept");
+    }
 
     /// A walker along +x (y down, as the game: up = -1): a body and two
     /// feet that alternate swinging and resting on the ground at y = 0.

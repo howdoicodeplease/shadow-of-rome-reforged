@@ -181,6 +181,11 @@ impl DebugTools {
         whole as u32
     }
 
+    /// God mode or one-hit kills are on.
+    pub fn helps(&self) -> bool {
+        self.god || self.one_hit
+    }
+
     /// Before each game frame: installs the hook the first time, places a
     /// warp, and keeps the game's whereabouts for the panel.
     pub fn before_frame(&mut self, m: &mut Machine) {

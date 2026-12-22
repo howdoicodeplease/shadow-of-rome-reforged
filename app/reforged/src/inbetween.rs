@@ -19,6 +19,15 @@
 //! frame a little later (it waits for at most one in-between). See
 //! `want_free`.
 //!
+//! Spacing (`set_space`, on unless `SOR_BETWEEN_SPACE=0`, Dec 22 2026):
+//! free timing drew each in-between for `now` + its cost and showed it as
+//! it came back, so with one in-between a game frame it came 1-3 ms after
+//! the game picture and then nothing for 14 ms (library, cell, street with
+//! ray tracing: 120 a second that looked like 60). Now the number per game
+//! frame is planned (`free_plan`, steady like `plan`) and the k-th is
+//! drawn ahead for its even slot, the game picture's moment + k/(n+1) of a
+//! tick, and held until then.
+//!
 //! (Before Dec 17 2026 the game frame was held back and replaced by an
 //! in-between picture, so the frame rate could never pass 60 when only one
 //! fitted, which it never did with ray tracing at 4K.)
@@ -90,6 +99,13 @@ pub struct Inbetween {
     /// of those bits are filled.
     late_bits: u32,
     late_n: u32,
+    /// Free timing spacing (`set_space`): in-betweens planned per game
+    /// frame, asked for the newest one so far, and game frames in a row
+    /// that had room for more.
+    space: bool,
+    free_plan: Option<u32>,
+    free_asked: u32,
+    free_roomy: u32,
     /// Counts since start, for bug reports (`line`).
     pub stats: Stats,
 }
@@ -185,6 +201,7 @@ impl Inbetween {
         // An answer still on its way belongs to the frame before.
         self.asked_at = None;
         let fit = self.fit(fps_cap);
+        self.plan_free(fit, replayable);
         if fit < self.plan {
             self.plan = fit;
             self.roomy = 0;
@@ -197,6 +214,38 @@ impl Inbetween {
         } else {
             self.roomy = 0;
         }
+    }
+
+    /// Free timing spacing: the number per game frame for the next one. A
+    /// game frame that got fewer than planned lowers it at once; more only
+    /// after `RAISE_AFTER` game frames in a row got all and had room (`fit`),
+    /// so the spacing stays steady.
+    fn plan_free(&mut self, fit: u32, replayable: bool) {
+        let got = std::mem::take(&mut self.free_asked);
+        if !replayable {
+            return;
+        }
+        match self.free_plan {
+            None => self.free_plan = Some(fit.max(1)),
+            Some(p) if got < p => {
+                self.free_plan = Some(got.max(1));
+                self.free_roomy = 0;
+            }
+            Some(p) if fit > p => {
+                self.free_roomy += 1;
+                if self.free_roomy >= RAISE_AFTER {
+                    self.free_plan = Some(p + 1);
+                    self.free_roomy = 0;
+                }
+            }
+            Some(_) => self.free_roomy = 0,
+        }
+    }
+
+    /// Free timing: space the in-betweens evenly in the game frame (see the
+    /// module notes; `SOR_BETWEEN_SPACE=0` = off, the old way).
+    pub fn set_space(&mut self, on: bool) {
+        self.space = on;
     }
 
     /// Free timing on or off (`want_free`; off: `want`).
@@ -253,7 +302,16 @@ impl Inbetween {
             }
             return None;
         }
-        let at = now + cost;
+        let mut at = now + cost;
+        if self.space {
+            // The next even slot of this game frame, drawn ahead and held.
+            let n = self.free_plan.unwrap_or(1).max(1);
+            let k = self.free_asked + 1;
+            if k > n {
+                return None;
+            }
+            at = at.max(anchor + TICK.mul_f32(k as f32 / (n + 1) as f32));
+        }
         let alpha = at.saturating_duration_since(anchor).as_secs_f32() / TICK.as_secs_f32();
         // Within half a replay of the next game frame's moment its own
         // picture comes instead.
@@ -263,6 +321,7 @@ impl Inbetween {
         self.asked_at = Some(now);
         self.last_ask = Some(now);
         self.asked_gen = self.gen;
+        self.free_asked += 1;
         self.stats.asked += 1;
         Some(Want::Replay(self.gen, alpha.clamp(0.0, 1.0), at))
     }
@@ -709,6 +768,64 @@ mod tests {
         for w in shown.windows(2) {
             assert!(w[1].1 >= w[0].1, "went back: {w:?}");
         }
+    }
+
+    /// Free timing with spacing: like `run_free_with`, but each picture is
+    /// shown at the moment it was drawn for (held until then), as the game
+    /// does. Returns the moments shown.
+    fn run_free_spaced(frames: u32, lat: Duration, cost: Duration, space: bool) -> Vec<Instant> {
+        let mut b = Inbetween::default();
+        b.set_free(true);
+        b.set_space(space);
+        let t0 = Instant::now();
+        let mut shown = Vec::new();
+        let mut now = t0;
+        let mut busy_until = t0;
+        let mut next_tick = 0u32;
+        let end = t0 + TICK * frames;
+        while now < end {
+            if now >= t0 + TICK * next_tick && now >= busy_until {
+                let sub = now;
+                busy_until = now + lat;
+                now = busy_until;
+                b.real(now, true, sub, 0);
+                shown.push(now);
+                next_tick += 1;
+                continue;
+            }
+            match b.want_free(true, now >= busy_until, now, 0) {
+                Some(Want::Replay(g, _, at)) => {
+                    let done = now + cost;
+                    busy_until = done;
+                    assert!(b.done(g, cost, done));
+                    shown.push(at.max(done));
+                }
+                None => now += Duration::from_micros(100),
+            }
+        }
+        shown.sort();
+        shown
+    }
+
+    /// Library with ray tracing (game frame drawn in ~11 ms, replays ~2 ms):
+    /// without spacing each in-between came right behind its game picture
+    /// (2 ms, then 15); spaced, the pictures come evenly.
+    #[test]
+    fn spaced_in_betweens_come_evenly() {
+        let gaps = |s: &[Instant]| -> Vec<f32> { s.windows(2).map(|w| (w[1] - w[0]).as_secs_f32() * 1000.0).collect() };
+        let old = gaps(&run_free_spaced(240, ms(11), ms(2), false)[200..]);
+        assert!(old.iter().any(|g| *g < 3.0), "the old way bunched: {old:?}");
+        let new = gaps(&run_free_spaced(240, ms(11), ms(2), true)[200..]);
+        let (lo, hi) = new.iter().fold((f32::MAX, 0.0f32), |(l, h), g| (l.min(*g), h.max(*g)));
+        assert!(hi - lo < 1.0 && lo > 4.0, "spaced gaps {lo:.2}..{hi:.2} ms: {new:?}");
+    }
+
+    /// One fits (game frame drawn in 13 ms): it goes to mid-tick.
+    #[test]
+    fn one_in_between_goes_to_mid_tick() {
+        let s = run_free_spaced(240, ms(13), ms(2), true);
+        let gaps: Vec<f32> = s[200..].windows(2).map(|w| (w[1] - w[0]).as_secs_f32() * 1000.0).collect();
+        assert!(gaps.iter().all(|g| (g - TICK.as_secs_f32() * 500.0).abs() < 0.6), "{gaps:?}");
     }
 
     #[test]

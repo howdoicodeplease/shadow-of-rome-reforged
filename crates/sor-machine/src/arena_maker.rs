@@ -32,6 +32,9 @@ pub const TICKS: u32 = 60;
 const OPENING: u32 = 90;
 /// Between a beaten wave and the next.
 const GAP: u32 = 2 * TICKS;
+/// Further than this from their spot, someone has moved (the walls push
+/// a little as they are put down).
+const STIR: f32 = 60.0;
 /// Online, from a won arena to the next go at it.
 const AGAIN: u32 = 8 * TICKS;
 /// No wave walks in on top of this many standing fighters (the game's
@@ -48,7 +51,7 @@ const UNIT_SET: u32 = 0x001d_6110;
 const ROUND_GOAL: u32 = 0x001f_e3c0;
 const WEAPON_SET: u32 = 0x0030_8630;
 const WORK_MALLOC: u32 = 0x0016_f040;
-const KILL_REQ: u32 = 0x0024_8e50;
+pub(crate) const KILL_REQ: u32 = 0x0024_8e50;
 /// `classENEMY_MAN` (`character_set`'s `this`).
 const ENEMY_MAN: u32 = 0x004e_7ce0;
 /// `classMDR_MAN`: list of loaded models (next +0, group +8, id +9).
@@ -65,7 +68,7 @@ const SAVE_LEN: u32 = 0x1360;
 
 /// `classCOLOSSEUM`: +0x1c the round's win rule (`mpProg_adr`), +0x28 its
 /// set piece (`mpBattle_ctrl_prog_adr`); the game skips either when 0.
-const COLOSSEUM: u32 = 0x0055_f830;
+pub(crate) const COLOSSEUM: u32 = 0x0055_f830;
 
 const GROUP_FIGHTER: u8 = 2;
 const GROUP_WEAPON: u8 = 4;
@@ -154,6 +157,8 @@ pub struct MakerState {
     pub foes: u32,
     /// Champions still to beat (standing or yet to come).
     pub champions: u32,
+    /// Foes that have fallen in the fight (not those the win itself fells).
+    pub beaten: u32,
     /// Things the file asks for that this place could not make.
     pub missing: u32,
     /// What the place can make, once it is loaded.
@@ -169,6 +174,8 @@ pub struct MakerState {
     pub again: bool,
     /// Tests: one foe falls every so many ticks.
     pub test_slay: u32,
+    /// Tests (SOR_ARENA_FALL): every player falls at this tick of the fight.
+    pub test_fall: u32,
     pub log: Vec<String>,
 }
 
@@ -181,7 +188,7 @@ impl MakerState {
     }
 
     pub fn stop(&mut self) {
-        *self = MakerState { version: self.version, ..Default::default() };
+        *self = MakerState { version: self.version, test_fall: self.test_fall, ..Default::default() };
     }
 
     /// A new visit to the place: the fight starts over.
@@ -192,6 +199,7 @@ impl MakerState {
             editing: self.editing,
             again: self.again,
             test_slay: self.test_slay,
+            test_fall: self.test_fall,
             log: std::mem::take(&mut self.log),
             ..Default::default()
         };
@@ -205,6 +213,11 @@ impl MakerState {
     /// Forgets the figures: the place is about to start over.
     pub fn unstage(&mut self) {
         self.staged = None;
+    }
+
+    /// The works of the foes made and not yet seen fallen (test programs).
+    pub fn foe_works(&self) -> Vec<u32> {
+        self.made.iter().filter(|m| m.side != Side::Ally).map(|m| m.work).collect()
     }
 
     /// Seconds left to survive.
@@ -227,14 +240,40 @@ fn f(v: f32) -> Ps2F32 {
 }
 
 /// A work that is still what it was made as (not freed, not going away).
-fn there(g: &mut dyn Guest, w: u32) -> bool {
+pub(crate) fn there(g: &mut dyn Guest, w: u32) -> bool {
     g.read_u8(w) != 0 && g.read_u8(w) & 8 == 0
 }
 
-fn go_away(g: &mut dyn Guest, w: u32) {
+pub(crate) fn go_away(g: &mut dyn Guest, w: u32) {
     if there(g, w) {
         // `classWORK_MAN::free`: the game's own clean-up frees it.
         g.write_u8(w, 8);
+    }
+}
+
+/// Every work on a `classWORK_MAN` list (`head`: the list's head).
+pub(crate) fn works(g: &mut dyn Guest, head: u32) -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut p = g.read_u32(head);
+    for _ in 0..512 {
+        if p == 0 {
+            break;
+        }
+        let w = g.read_u32(p + 4);
+        if w != 0 {
+            out.push(w);
+        }
+        p = g.read_u32(p);
+    }
+    out
+}
+
+/// Every weapon work that is not a player's goes away.
+pub(crate) fn clear_weapons(g: &mut dyn Guest, players: &[u32; 4]) {
+    for w in works(g, enemies::WORK_MAN + 0x10) {
+        if !players.contains(&g.read_u32(w + WEP_OWNER)) {
+            go_away(g, w);
+        }
     }
 }
 
@@ -311,7 +350,7 @@ fn vec4(s: &Spot) -> Vec<u8> {
     [s.at[0], s.at[1], s.at[2], 1.0].iter().flat_map(|v| v.to_bits().to_le_bytes()).collect()
 }
 
-fn make_fighter(g: &mut dyn Guest, t: &Tables, l: &Loaded, x: &Fighter, fights: u8, still: bool) -> u32 {
+pub(crate) fn make_fighter(g: &mut dyn Guest, t: &Tables, l: &Loaded, x: &Fighter, fights: u8, still: bool) -> u32 {
     let Some(mut b) = info(t, l, x, fights, still) else { return 0 };
     debug_assert_eq!(b.len(), FIGHTER_INFO as usize);
     // The item list is empty (count 0): the position rides in its room.
@@ -322,7 +361,7 @@ fn make_fighter(g: &mut dyn Guest, t: &Tables, l: &Loaded, x: &Fighter, fights: 
     })
 }
 
-fn make_item(g: &mut dyn Guest, t: &Tables, l: &Loaded, x: &Item) -> u32 {
+pub(crate) fn make_item(g: &mut dyn Guest, t: &Tables, l: &Loaded, x: &Item) -> u32 {
     let scratch = t.fighters.first().or(t.objects.first()).map_or(0, |e| e.at);
     if scratch == 0 {
         return 0;
@@ -432,20 +471,9 @@ fn stage(g: &mut dyn Guest, s: &mut MakerState, a: &Arena, t: &Tables, wave: usi
             go_away(g, w);
         }
     }
-    // What the last wave held, dropped or wore: every weapon work that is
-    // not a player's (the place's own were never made).
+    // What the last wave held, dropped or wore.
     let ps = crate::coop::real_players(g);
-    let mut p = g.read_u32(enemies::WORK_MAN + 0x10);
-    for _ in 0..512 {
-        if p == 0 {
-            break;
-        }
-        let w = g.read_u32(p + 4);
-        if w != 0 && !ps.contains(&g.read_u32(w + WEP_OWNER)) {
-            go_away(g, w);
-        }
-        p = g.read_u32(p);
-    }
+    clear_weapons(g, &ps);
     s.staged = Some((s.version, wave));
     s.missing = 0;
     for x in &a.items {
@@ -489,6 +517,11 @@ fn play(g: &mut dyn Guest, s: &mut MakerState, a: &Arena, t: &Tables) {
         next_wave(g, s, a, t);
         return;
     }
+    // The place's opening line-up (most wait for Cross) holds everyone
+    // where they were put: the fight's clock starts with the first step.
+    if s.phase == Phase::Fight && s.clock == 1 && s.wave == 1 && !stirred(g, s, a) {
+        (s.clock, s.since) = (0, 0);
+    }
     // Who is still standing.
     let mut left = Vec::with_capacity(s.made.len());
     s.foes = 0;
@@ -503,8 +536,13 @@ fn play(g: &mut dyn Guest, s: &mut MakerState, a: &Arena, t: &Tables) {
         if there(g, m.work) && (max <= 0 || g.read_i16(m.work + LIFE) > 0) {
             s.foes += (m.side != Side::Ally) as u32;
             left.push(m);
-        } else if m.champion {
-            s.champions = s.champions.saturating_sub(1);
+        } else {
+            if m.champion {
+                s.champions = s.champions.saturating_sub(1);
+            }
+            if s.phase == Phase::Fight {
+                s.beaten += (m.side != Side::Ally) as u32;
+            }
         }
     }
     s.made = left;
@@ -516,9 +554,17 @@ fn play(g: &mut dyn Guest, s: &mut MakerState, a: &Arena, t: &Tables) {
         return;
     }
     s.since += 1;
-    if s.test_slay > 0 && s.clock % s.test_slay == 0 {
+    if s.test_slay > 0 && s.clock > 0 && s.clock % s.test_slay == 0 {
         if let Some(m) = s.made.iter().find(|m| m.side != Side::Ally) {
             g.call(KILL_REQ, &[m.work as u64], &[]);
+        }
+    }
+    if s.test_fall > 0 && s.clock == s.test_fall {
+        for slot in 0..4 {
+            let pl = g.read_u32(crate::coop::PLAYER_SLOTS + 4 * slot);
+            if pl != 0 {
+                crate::coop::fall_down(g, pl);
+            }
         }
     }
     let last = s.wave as usize >= a.waves.len();
@@ -549,6 +595,19 @@ fn play(g: &mut dyn Guest, s: &mut MakerState, a: &Arena, t: &Tables) {
     if due {
         next_wave(g, s, a, t);
     }
+}
+
+/// Someone in the first wave has left the spot they were put on, or has
+/// fallen (or nobody is there who could). Not the players: the line-up
+/// moves them about.
+fn stirred(g: &mut dyn Guest, s: &MakerState, a: &Arena) -> bool {
+    let first = &a.waves[0].fighters;
+    s.made.len() < first.len() - s.missing.min(first.len() as u32) as usize
+        || s.made.is_empty()
+        || s.made.iter().any(|m| {
+            let [x, z] = [0, 8].map(|o| g.read_f32(m.work + POS + o).to_f64() as f32);
+            first.iter().all(|f| (x - f.spot.at[0]).powi(2) + (z - f.spot.at[2]).powi(2) > STIR * STIR)
+        })
 }
 
 fn side_of(b: u8) -> Side {
@@ -667,7 +726,7 @@ impl CallHook for MakerHooks {
         w.u32(s.editing.map_or(u32::MAX, |e| e as u32));
         w.bool(s.again);
         w.u8(s.phase as u8);
-        for v in [s.wave, s.clock, s.since, s.quiet, s.foes, s.champions, s.missing] {
+        for v in [s.wave, s.clock, s.since, s.quiet, s.foes, s.champions, s.missing, s.beaten] {
             w.u32(v);
         }
         w.bool(s.tables.is_some());
@@ -698,7 +757,7 @@ impl CallHook for MakerHooks {
             2 => Phase::Won,
             _ => Phase::Opening,
         };
-        let mut v = [0u32; 7];
+        let mut v = [0u32; 8];
         for x in &mut v {
             *x = r.u32()?;
         }
@@ -717,7 +776,7 @@ impl CallHook for MakerHooks {
         let (tables, loaded) = (s.tables.take().filter(|_| had_tables), std::mem::take(&mut s.loaded));
         let log = std::mem::take(&mut s.log);
         *s = MakerState {
-            arena, version, editing, phase, wave: v[0], clock: v[1], since: v[2], quiet: v[3], foes: v[4], champions: v[5], missing: v[6], tables, loaded, made, items, staged: None, again, test_slay: s.test_slay, log,
+            arena, version, editing, phase, wave: v[0], clock: v[1], since: v[2], quiet: v[3], foes: v[4], champions: v[5], missing: v[6], beaten: v[7], tables, loaded, made, items, staged: None, again, test_slay: s.test_slay, test_fall: s.test_fall, log,
         };
         Ok(())
     }
@@ -749,7 +808,7 @@ pub struct Place {
     /// The controller type (`ENEMY_SET_INFO` +5) whose script goes for the
     /// player wherever it is put. The area's others wait for their own
     /// round's steps, or walk off along its story.
-    fights: u8,
+    pub(crate) fights: u8,
 }
 
 pub const PLACES: [Place; 6] = [
@@ -802,6 +861,7 @@ pub fn lining_up(m: &mut crate::Machine) -> bool {
 /// Installs the hooks (no arena set: does nothing).
 pub fn install(m: &mut crate::Machine) -> MakerHandle {
     let st: MakerHandle = Arc::default();
+    lock(&st).test_fall = std::env::var("SOR_ARENA_FALL").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     m.hooks.get_or_insert_with(|| Box::new(crate::hooks::Hooks::new())).add(Box::new(MakerHooks { st: st.clone() }));
     st
 }

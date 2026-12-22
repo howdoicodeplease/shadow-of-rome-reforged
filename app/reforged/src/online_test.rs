@@ -22,6 +22,8 @@ pub struct OnlineTest {
     pub since: Instant,
     pub last_print: Instant,
     pub ticks: u64,
+    /// Ticks the pick card has been up.
+    pub ticks_card: u64,
     /// Join: a snapshot this side loads first (its own game; at 10 s).
     pub own: Option<String>,
 }
@@ -47,8 +49,28 @@ impl OnlineTest {
             since: Instant::now(),
             last_print: Instant::now(),
             ticks: 0,
+            ticks_card: 0,
             own: parts.get(4).filter(|s| !s.is_empty()).map(|s| s.to_string()),
         })
+    }
+
+    /// This side's buttons on Gladiator's Trial's pick card: a different
+    /// card on each side, now and then the reroll first.
+    pub fn card(&self) -> u16 {
+        use crate::input::btn;
+        let t = self.ticks_card;
+        let step = if self.host { 11 } else { 17 };
+        if t % step >= 3 {
+            return 0;
+        }
+        match (t / step, self.host) {
+            (0, _) => 0,
+            (1, false) => btn::DOWN,
+            (2, false) => btn::CROSS,
+            (3, false) | (1, true) => btn::RIGHT,
+            (2, true) => btn::RIGHT,
+            _ => btn::CROSS,
+        }
     }
 
     /// This side's scripted pad for the next tick: walks in a direction

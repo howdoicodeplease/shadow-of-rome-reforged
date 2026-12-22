@@ -12,6 +12,7 @@ ggrs = { version = "0.13", features = ["sync-send"] }
 serde = { version = "1", features = ["derive"] }
 sor-machine = { path = "../sor-machine" }
 sor-platform.workspace = true
+sor-install.workspace = true
 bincode = "1"
 flate2 = "1"
 zstd = { version = "0.13", features = ["zstdmt"] }

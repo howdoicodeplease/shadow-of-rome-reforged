@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 /// Bumped whenever the messages or the game's state layout change: both
 /// sides must run the same build of the game anyway.
-pub const PROTOCOL: u32 = 7;
+pub const PROTOCOL: u32 = 8;
 
 /// Biggest message accepted (the start snapshot, compressed, fits easily).
 pub const MAX_MSG: usize = 256 << 20;
@@ -46,6 +46,11 @@ pub struct SessionConfig {
     /// Starting gear per slot: helmet, shoulder guard, shield (the game's
     /// gear list indices, 0 = none).
     pub gear: Vec<[u8; 3]>,
+    /// Team Fights: each slot's side (0 Red, 1 Blue), fighters a side and
+    /// the arena.
+    pub teams: Vec<u8>,
+    pub team_size: u8,
+    pub team_place: u8,
 }
 
 /// One seat in the lobby.
@@ -58,6 +63,8 @@ pub struct Seat {
     pub character: u8,
     /// Starting gear: helmet, shoulder guard, shield (0 = none).
     pub gear: [u8; 3],
+    /// Team Fights: the side picked (0 Red, 1 Blue).
+    pub team: u8,
     /// Where this player's game inputs come from, as the host saw them
     /// arrive (behind a router: the router's side).
     pub udp: Option<crate::relay::PeerAddr>,
@@ -75,6 +82,9 @@ pub struct LobbyState {
     pub mode: u8,
     /// The host has begun: the game is being made ready.
     pub starting: bool,
+    /// Team Fights: fighters a side and the arena (the host's picks).
+    pub team_size: u8,
+    pub team_place: u8,
 }
 
 /// First bytes of the small UDP packets sent in the lobby so routers let
@@ -108,6 +118,8 @@ pub enum Msg {
     SetCharacter { character: u8 },
     /// Client -> host: this player's starting gear.
     SetGear { gear: [u8; 3] },
+    /// Client -> host: this player's side in Team Fights.
+    SetTeam { team: u8 },
     /// Host -> client: the game begins. The settings, where every other
     /// player's inputs come from (slot, address) and the game (deflated
     /// [`pack`]). Answer [`Msg::Ready`] once loaded.
@@ -125,6 +137,9 @@ pub enum Msg {
     /// Player -> host: this PC's game and another's drifted apart at
     /// `frame` (the session's checksums differ): hand the game over anew.
     Desync { frame: i32 },
+    /// Host -> everyone in a running game: it has gone back to its title.
+    /// Stop playing; the lobby is up again, on the same connection.
+    ToLobby,
 }
 
 /// A reliable, ordered message channel to one peer.

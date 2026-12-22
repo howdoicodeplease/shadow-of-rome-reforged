@@ -39,16 +39,18 @@
 //!   maker WORDS              Arena Maker: click the button or line that
 //!                            begins with WORDS (once it is there)
 //!   friend here              the assign screen: a second player, begin
-//!   friend online            the lobby: begin once a friend is seated
+//!   friend online [MODE]     the lobby: begin once a friend is seated (in
+//!                            that lobby mode, by number)
 //!   maker at X Z             ... or a place on its map
 //!   cheat god|onehit on|off  no damage / one-hit kills (debug tools)
 //!   hunt on|off              player 1 put next to an enemy now and then
-//!   fall on|off              player 1 has 1 life left: the next hit ends it
+//!   fall on|off              players have 1 life left: the next hit ends it
 //!   warp here|AREA [DOOR]    through the real loading screen
 //!   expect-clear             no loading card, mode overlay, menu left
 //!   note TEXT
 //! Conditions: title, press-start, title-or-press, playing, loading,
-//! movie, area HEX, wave N, run-over, modes-open, pause, menu, choice.
+//! movie, area HEX, wave N, run-over, modes-open, weekly-page,
+//! weekly-card, pause, menu, choice.
 //! Pictures are checked during watch/sweep/capture and for 12 s after
 //! every load or cutscene (black surfaces, flicker, flashes); a bug report
 //! is saved when one is found (3 a route at most).
@@ -76,6 +78,9 @@ pub enum Cond {
     Wave,
     RunOver,
     ModesOpen,
+    /// The weekly challenge's page, its end card.
+    WeeklyPage,
+    WeeklyCard,
     Pause,
     Menu,
     Choice,
@@ -94,6 +99,8 @@ impl Cond {
             "wave" => (Cond::Wave, true),
             "run-over" => (Cond::RunOver, false),
             "modes-open" => (Cond::ModesOpen, false),
+            "weekly-page" => (Cond::WeeklyPage, false),
+            "weekly-card" => (Cond::WeeklyCard, false),
             "pause" => (Cond::Pause, false),
             "menu" => (Cond::Menu, false),
             "choice" => (Cond::Choice, false),
@@ -134,7 +141,7 @@ pub enum Cmd {
     TitleLine,
     Maker(String),
     /// A second player: on the assign screen, or (true) in the lobby.
-    Friend(bool),
+    Friend(bool, Option<u8>),
     Cheat(String, bool),
     Hunt(bool),
     Fall(bool),
@@ -269,7 +276,7 @@ pub fn parse_script(text: &str) -> Result<Vec<Route>, String> {
             "menu-first" => Cmd::MenuFirst,
             "menu-last" => Cmd::MenuLast,
             "title-line" => Cmd::TitleLine,
-            "friend" => Cmd::Friend(w.get(1) == Some(&"online")),
+            "friend" => Cmd::Friend(w.get(1) == Some(&"online"), w.get(2).and_then(|m| m.parse().ok())),
             "maker" => Cmd::Maker(line[5..].trim().into()),
             "cheat" => {
                 let which = w.get(1).copied().filter(|x| matches!(*x, "god" | "onehit")).ok_or_else(|| err("cheat god|onehit on|off"))?;

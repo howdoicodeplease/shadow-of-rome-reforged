@@ -3051,6 +3051,7 @@ dependencies = [
  "ggrs",
  "igd-next",
  "serde",
+ "sor-install",
  "sor-machine",
  "sor-platform",
  "steamworks",

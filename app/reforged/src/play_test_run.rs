@@ -500,6 +500,11 @@ impl Game {
         self.play_test_alive(&now);
         self.play_test_watch(&now);
         let Some(t) = self.play_test.as_mut() else { return };
+        // The online lobby holds the game still: a press that opened it is
+        // never read to its end.
+        if self.online.as_ref().is_some_and(|o| matches!(o.phase, crate::online::Phase::Lobby)) {
+            t.taps.clear();
+        }
         // Mashing a button while waiting.
         if let Some((bits, every, next)) = t.mash {
             let at = t.t();
@@ -741,7 +746,7 @@ impl Game {
                 }
                 t.phase = Phase::Next;
             }
-            Cmd::MenuFirst | Cmd::MenuLast | Cmd::TitleLine | Cmd::Maker(_) | Cmd::Friend(_) | Cmd::Wait(_) | Cmd::Watch(_) | Cmd::Maybe(..) => {}
+            Cmd::MenuFirst | Cmd::MenuLast | Cmd::TitleLine | Cmd::Maker(_) | Cmd::Friend(..) | Cmd::Wait(_) | Cmd::Watch(_) | Cmd::Maybe(..) => {}
         }
         if let Some(t) = self.play_test.as_mut() {
             if t.phase == Phase::Next {
@@ -972,9 +977,12 @@ impl Game {
                     finished = true;
                 }
             }
-            Cmd::Friend(online) => {
+            Cmd::Friend(online, mode) => {
                 let begun = if *online {
                     begin_online = self.online.as_ref().is_some_and(|o| o.host && matches!(o.phase, crate::online::Phase::Lobby) && o.seated() >= 2);
+                    if let (true, Some(m), Some(o)) = (begin_online, *mode, self.online.as_mut()) {
+                        o.set_mode(m);
+                    }
                     begin_online
                 } else {
                     self.coop_menu.as_mut().is_some_and(|c| c.test_seats())
@@ -1224,18 +1232,22 @@ impl Game {
         }
     }
 
-    /// `fall on`: player 1 is kept at 1 life, so the next hit is the last.
+    /// `fall on`: every player is kept at 1 life, so the next hit is the
+    /// last.
     fn play_test_fall(&mut self) {
         let Some(m) = self.boot.machine() else { return };
-        let p1 = (0..4).fold(0u32, |v, i| v | (m.ram.rd(sor_machine::coop::PLAYER_SLOTS + i) as u32) << (8 * i));
-        let life = p1.wrapping_add(0x382);
-        if p1 != 0 && i16::from_le_bytes([m.ram.rd(life), m.ram.rd(life + 1)]) > 1 {
-            m.ram.wr(life, 1);
-            m.ram.wr(life + 1, 0);
+        for s in 0..4 {
+            let at = sor_machine::coop::PLAYER_SLOTS + 4 * s;
+            let p = (0..4).fold(0u32, |v, i| v | (m.ram.rd(at + i) as u32) << (8 * i));
+            let life = p.wrapping_add(0x382);
+            if p != 0 && i16::from_le_bytes([m.ram.rd(life), m.ram.rd(life + 1)]) > 1 {
+                m.ram.wr(life, 1);
+                m.ram.wr(life + 1, 0);
+            }
         }
     }
 
-    /// `hunt on`: every 40 frames player 1 is put next to a standing
+    /// `hunt on`: every 40 frames the first player standing is put next to a standing
     /// enemy, so mashed attacks clear the waves.
     fn play_test_hunt(&mut self) {
         if self.ticks % 40 != 0 {
@@ -1243,7 +1255,9 @@ impl Game {
         }
         let Some(m) = self.boot.machine() else { return };
         let rd = |m: &mut sor_machine::Machine, a: u32| (0..4).fold(0u32, |v, i| v | (m.ram.rd(a + i) as u32) << (8 * i));
-        let p1 = rd(m, sor_machine::coop::PLAYER_SLOTS);
+        // The first player still standing.
+        let slots: Vec<u32> = (0..4).map(|s| rd(m, sor_machine::coop::PLAYER_SLOTS + 4 * s)).collect();
+        let p1 = slots.iter().copied().find(|&p| p != 0 && i16::from_le_bytes([m.ram.rd(p + 0x382), m.ram.rd(p + 0x383)]) > 0).unwrap_or(slots[0]);
         let live: Vec<_> = sor_machine::enemies::works_in(m, sor_machine::enemies::NPC_LIST)
             .into_iter()
             .chain(sor_machine::enemies::works_in(m, sor_machine::enemies::EM_LIST))
@@ -1330,6 +1344,8 @@ fn cond_true(c: &Cond, arg: Option<u32>, n: &Now, t: &Child) -> bool {
         Cond::Wave => arg.is_some_and(|w| n.in_run && n.wave >= w),
         Cond::RunOver => !n.in_run,
         Cond::ModesOpen => n.modes_open,
+        Cond::WeeklyPage => n.coop_view == "weekly page",
+        Cond::WeeklyCard => n.coop_view == "weekly card",
         Cond::Pause => n.pause,
         Cond::Menu => n.menu.is_some(),
         Cond::Choice => n.menu.as_ref().is_some_and(|m| m.0.contains("Choice")),

@@ -864,6 +864,16 @@ impl Editor {
         cm.start_maker(self.arena.place, self.arena.scene, true);
     }
 
+    /// Online: back in the lobby. The host's arena stays the picked one.
+    pub fn online_over(&mut self, h: &MakerHandle, host: bool) {
+        if self.screen == Screen::Play && host {
+            self.for_online = Some(self.arena.clone());
+        }
+        self.screen = Screen::Closed;
+        self.online = false;
+        maker::lock(h).stop();
+    }
+
     /// Online, every PC: what the shared game says about the arena in it.
     pub fn online_frame(&mut self, h: &MakerHandle, cm: &mut CoopMenu) {
         let s = maker::lock(h);

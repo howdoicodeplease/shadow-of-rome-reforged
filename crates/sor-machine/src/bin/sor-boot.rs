@@ -404,7 +404,7 @@ fn main() {
     // SOR_COOP_MODE=waves: Survive Together.
     let coop_mode = std::env::var("SOR_COOP_MODE").ok().and_then(|v| {
         let h = sor_machine::coop_modes::install(boot.machine()?);
-        h.lock().expect("mode").mode = match v.as_str() { "versus" => sor_machine::coop_modes::Mode::Versus, "off" => sor_machine::coop_modes::Mode::Off, _ => sor_machine::coop_modes::Mode::Waves };
+        h.lock().expect("mode").mode = match v.as_str() { "teams" => sor_machine::coop_modes::Mode::Teams, "versus" => sor_machine::coop_modes::Mode::Versus, "off" => sor_machine::coop_modes::Mode::Off, _ => sor_machine::coop_modes::Mode::Waves };
         // SOR_PVP_REACH=1: player 1's swings always reach player 2.
         h.lock().expect("mode").test_reach = std::env::var_os("SOR_PVP_REACH").is_some();
         Some(h)
@@ -413,6 +413,17 @@ fn main() {
     // --debug-warp). SOR_ARENA_EDIT=W: wave W stands still, as in the
     // editor. SOR_ARENA_SLAY=N: one foe falls every N ticks.
     let maker = boot.machine().and_then(sor_machine::arena_maker::from_env);
+    // SOR_WEEK=N: the Weekly Challenge of week N (`weekly::Week`), from the
+    // area being played. SOR_WEEK_DIE=F: the player falls F ticks into the
+    // first try. SOR_ARENA_SLAY as above.
+    let (maker, week) = match boot.machine().and_then(sor_machine::weekly::from_env) {
+        Some((h, w)) => (Some(h), Some(w)),
+        None => (maker, None),
+    };
+    let mut week_over = 0u32;
+    // SOR_TEAMS=PLACE:SIZE:TEAMS: Team Fights (with SOR_COOP_MODE=teams;
+    // sor_machine::team_fights::from_env).
+    let teams = boot.machine().and_then(sor_machine::team_fights::from_env);
     // SOR_BOSS_RUSH=N: Boss Rush from boss N (0 = first) once the game is
     // in an area; "off" = the hook installed but off. SOR_RUSH_SLAY=F: the
     // bosses fall F frames into each fight. SOR_RUSH_DIE=F: the player
@@ -878,6 +889,11 @@ fn main() {
                 }
             }
         }
+        if let Some(h) = &teams {
+            for l in sor_machine::team_fights::lock(h).log.drain(..) {
+                println!("f{f} {l}");
+            }
+        }
         if let Some(h) = &coop_stats {
             for l in h.lock().expect("stats").log.drain(..) {
                 println!("f{f} {l}");
@@ -921,22 +937,37 @@ fn main() {
             // to a standing gladiator, so mashed attacks clear the waves.
             if let Some(n) = std::env::var("SOR_COOP_HUNT").ok().and_then(|v| v.parse::<u64>().ok()) {
                 if n > 0 && f % n == 0 {
-                    if let Some(m) = boot.machine() {
-                        let rd = |m: &mut sor_machine::Machine, a: u32| (0..4).fold(0u32, |v, i| v | (m.ram.rd(a + i) as u32) << (8 * i));
-                        let p1 = rd(m, sor_machine::coop::PLAYER_SLOTS);
-                        let target = sor_machine::enemies::works_in(m, sor_machine::enemies::NPC_LIST)
-                            .into_iter()
-                            .chain(sor_machine::enemies::works_in(m, sor_machine::enemies::EM_LIST))
-                            .find(|w| w.4 > 0 && w.2 & 8 == 0);
-                        if let (true, Some(t)) = (p1 != 0, target) {
-                            for base in [0x90u32, 0xa0, 0x390] {
-                                for i in 0..12u32 { let b = m.ram.rd(t.0 + 0x90 + i); m.ram.wr(p1 + base + i, b); }
-                                let x = f32::from_bits(rd(m, p1 + base)) + 50.0;
-                                for (i, b) in x.to_bits().to_le_bytes().into_iter().enumerate() { m.ram.wr(p1 + base + i as u32, b); }
-                            }
-                        }
-                    }
+                    boot.machine().map(|m| hunt(m, None, 0));
                 }
+            }
+        }
+        if let Some(h) = &week {
+            use sor_machine::weekly::Phase;
+            let mut s = sor_machine::weekly::lock(h);
+            for l in std::mem::take(&mut s.log) {
+                println!("f{f} {l}");
+            }
+            // SOR_WEEK_HUNT=N: as SOR_COOP_HUNT, player 1 mortal.
+            // SOR_WEEK_TRIES=N (default 1): falls are tried again.
+            let n = rush_env("SOR_WEEK_HUNT").unwrap_or(0) as u64;
+            if n > 0 && f % n == 0 && s.phase == Phase::Fight {
+                let foes = maker.as_ref().map(|h| sor_machine::arena_maker::lock(h).foe_works());
+                boot.machine().map(|m| hunt(m, foes.as_deref(), f / n));
+                if f % 600 < n {
+                    let life = boot.machine().map_or(0, |m| {
+                        let p = (0..4).fold(0u32, |v, i| v | (m.ram.rd(sor_machine::coop::PLAYER_SLOTS + i) as u32) << (8 * i));
+                        i16::from_le_bytes([m.ram.rd(p + 0x382), m.ram.rd(p + 0x383)])
+                    });
+                    println!("f{f} WEEK life {life}");
+                }
+            }
+            let over = matches!(s.phase, Phase::Won | Phase::Fell);
+            week_over = if over { week_over + 1 } else { 0 };
+            if s.phase == Phase::Fell && week_over == 200 && s.tries < rush_env("SOR_WEEK_TRIES").unwrap_or(1) {
+                s.again();
+            } else if week_over == 300 {
+                println!("f{f} WEEK done");
+                break;
             }
         }
         if let Some(h) = &rush {
@@ -1038,7 +1069,8 @@ fn main() {
                         let rd = |m: &mut sor_machine::Machine, a: u32, n: u32| (0..n).fold(0u32, |v, i| v | (m.ram.rd(a + i) as u32) << (8 * i));
                         let life = w.4;
                         let (x, z) = (f32::from_bits(rd(m, w.0 + 0x90, 4)), f32::from_bits(rd(m, w.0 + 0x98, 4)));
-                        parts.push(format!("{:x}:id{:02x}/f{:02x}/g{}/hp{life}@({x:.0},{z:.0})", w.0, w.1, w.2, w.3));
+                        let t = rd(m, w.0 + sor_machine::coop::TARGET, 4);
+                        parts.push(format!("{:x}:id{:02x}/f{:02x}/g{}/hp{life}@({x:.0},{z:.0})>{t:x}", w.0, w.1, w.2, w.3));
                     }
                     println!("  {name}: {}", parts.join(" "));
                 }
@@ -1564,5 +1596,34 @@ impl VrTest {
             }
         }
         h.feed(Some(Input { head: None, hands: [Some(left), Some(right)], grip, units_per_metre: units }));
+    }
+}
+
+/// Puts player 1 next to a standing gladiator (one of `foes`, if given),
+/// facing them, on another side of them each `turn` (one may be a wall).
+fn hunt(m: &mut sor_machine::Machine, foes: Option<&[u32]>, turn: u64) {
+    let (dx, dz, dir) = [(50.0, 0.0, -1024i16), (0.0, 50.0, 2048), (-50.0, 0.0, 1024), (0.0, -50.0, 0)][(turn % 4) as usize];
+    let rd = |m: &mut sor_machine::Machine, a: u32| (0..4).fold(0u32, |v, i| v | (m.ram.rd(a + i) as u32) << (8 * i));
+    let p1 = rd(m, sor_machine::coop::PLAYER_SLOTS);
+    let target = sor_machine::enemies::works_in(m, sor_machine::enemies::NPC_LIST)
+        .into_iter()
+        .chain(sor_machine::enemies::works_in(m, sor_machine::enemies::EM_LIST))
+        .find(|w| w.4 > 0 && w.2 & 8 == 0 && foes.is_none_or(|l| l.contains(&w.0)));
+    if let (true, Some(t)) = (p1 != 0, target) {
+        for base in [0x90u32, 0xa0, 0x390] {
+            for i in 0..12u32 {
+                let b = m.ram.rd(t.0 + 0x90 + i);
+                m.ram.wr(p1 + base + i, b);
+            }
+            for (o, d) in [(0u32, dx), (8, dz)] {
+                let v: f32 = f32::from_bits(rd(m, p1 + base + o)) + d;
+                for (i, b) in v.to_bits().to_le_bytes().into_iter().enumerate() {
+                    m.ram.wr(p1 + base + o + i as u32, b);
+                }
+            }
+        }
+        for (i, b) in dir.to_le_bytes().into_iter().enumerate() {
+            m.ram.wr(p1 + 0xb2 + i as u32, b);
+        }
     }
 }

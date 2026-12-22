@@ -1,7 +1,8 @@
 //! One player's input for one frame, as sent over the network.
 
 use serde::{Deserialize, Serialize};
-use sor_machine::{CamMouse, Machine, OrbitIn};
+use sor_machine::trial::ask;
+use sor_machine::{parry, CamMouse, Machine, OrbitIn};
 use sor_platform::pad::PadInput;
 
 /// `flags` bits.
@@ -14,6 +15,9 @@ pub const MOUSE: u8 = 4;
 pub const FIRST_PERSON: u8 = 8;
 /// Skip the running cutscene (Start held, as offline).
 pub const SKIP: u8 = 16;
+/// The host's parry timing (`sor_machine::parry::Timing`), two bits up
+/// from here.
+pub const PARRY_SHIFT: u32 = 5;
 
 /// A player's whole say in one frame. Small and plain: it goes out every
 /// frame (GGRS delta-encodes it).
@@ -32,13 +36,16 @@ pub struct NetInput {
     pub orbit: [f32; 4],
     /// Mouse look: yaw step, pitch stick value (host only).
     pub mouse: (i32, i16),
+    /// What the player asks of Gladiator's Trial's pick card
+    /// (`sor_machine::trial::ask`; 0 = nothing).
+    pub ask: u16,
 }
 
 /// A plugged-in pad with nothing pressed (what GGRS uses before a
 /// player's first input arrives).
 impl Default for NetInput {
     fn default() -> Self {
-        NetInput { flags: PRESENT, buttons: 0, sticks: [0x80; 4], latched: 0, orbit: [0.0; 4], mouse: (0, 0) }
+        NetInput { flags: PRESENT, buttons: 0, sticks: [0x80; 4], latched: 0, orbit: [0.0; 4], mouse: (0, 0), ask: 0 }
     }
 }
 
@@ -58,6 +65,7 @@ impl NetInput {
             latched: 0,
             orbit: [0.0; 4],
             mouse: (0, 0),
+            ask: 0,
         }
     }
 
@@ -87,6 +95,7 @@ impl NetInput {
         if m.skip_event {
             self.flags |= SKIP;
         }
+        self.flags |= (parry::global().setting() as u8 & 3) << PARRY_SHIFT;
         self.latched = m.crowd_latched;
         self
     }
@@ -108,6 +117,14 @@ pub fn apply(m: &mut Machine, inputs: &[Option<NetInput>]) {
     m.first_person = host.flags & FIRST_PERSON != 0;
     m.skip_event = host.flags & SKIP != 0;
     m.crowd_latched = host.latched;
+    parry::global().set_session(Some(parry::Timing::from_u32((host.flags >> PARRY_SHIFT & 3) as u32)));
+    for (k, a) in m.trial_asks.iter_mut().enumerate() {
+        *a = match inputs.get(k) {
+            None => 0,
+            Some(Some(i)) if i.flags & PRESENT != 0 => i.ask,
+            Some(_) => ask::AWAY,
+        };
+    }
     for (k, i) in inputs.iter().enumerate().skip(1) {
         let mut p = i.map(|i| i.pad_input()).unwrap_or_default();
         if i.is_none() {

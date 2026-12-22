@@ -437,6 +437,7 @@ impl Renderer {
         if let Some(be) = self.scene.backend.as_mut() {
             be.forget_meshes(keys);
         }
+        self.ground_forget(keys);
         self.scene.pending.retain(|(k, _)| !keys.contains(k));
         self.scene.pending_stage.retain(|(k, _)| !keys.contains(k));
         // A detailed mesh still being read for a forgotten key is dropped.

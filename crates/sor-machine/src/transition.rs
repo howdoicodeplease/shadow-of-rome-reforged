@@ -21,8 +21,19 @@ const FADE: usize = 0x503b40;
 /// `classFADE_TASK::mFade_attr`: bit 0 running, bit 1 finished, bit 2
 /// fading out. All three: the screen is fully covered by the fade colour.
 const FADE_ATTR: usize = FADE + 8;
+/// The program the game's main task runs (its entry address, kept in the
+/// kernel's thread list), and the one that is the title: the opening movie,
+/// Press Start and the title's menu.
+const MAIN_TASK_ENTRY: usize = 0x4bd774;
+const TITLE_TASK: u32 = 0x14_05c0;
 /// Game task step bytes (`mRno0`, `mRno1`): 1,1 = playing an area.
 const GAME_RNO: usize = 0x4c45b0;
+
+/// The game has gone back to its title (its opening movie included).
+pub fn at_title(m: &Machine) -> bool {
+    let r = &m.ram.main;
+    u32::from_le_bytes([r[MAIN_TASK_ENTRY], r[MAIN_TASK_ENTRY + 1], r[MAIN_TASK_ENTRY + 2], r[MAIN_TASK_ENTRY + 3]]) == TITLE_TASK
+}
 
 /// The screen is fully faded out and the game is between areas (not in an
 /// area's own play step), so ticks can run back to back with nothing to see

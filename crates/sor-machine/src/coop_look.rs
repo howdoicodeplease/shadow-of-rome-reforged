@@ -104,29 +104,38 @@ impl CallHook for LookHooks {
             let s = lock(&self.st);
             (s.colour, s.parts)
         };
-        if colour.iter().all(Option::is_none) {
+        let teams = crate::coop_modes::TEAMS.load(std::sync::atomic::Ordering::Relaxed);
+        if !teams && colour.iter().all(Option::is_none) {
             return;
         }
         let this = call.int.first().copied().unwrap_or(0) as u32;
         let g = cx.guest();
         let ps = crate::coop::real_players(g);
-        let (k, mask) = match ps.iter().position(|&p| p != 0 && p + OWN_MODEL == this) {
+        let (col, mask) = match ps.iter().position(|&p| p != 0 && p + OWN_MODEL == this) {
             Some(k) => {
                 let n16 = g.read_u16(this + PARTS_NUM);
                 // The armour mask fits one model; any other is left as it
                 // is (and given back its first colours if it had some).
-                (k, if n16 == AGRIPPA_PARTS || mask == u64::MAX { mask } else { 0 })
+                (colour[k], if n16 == AGRIPPA_PARTS || mask == u64::MAX { mask } else { 0 })
             }
             None => {
                 // Starting gear (helmet, shoulder guard, shield) hanging on
                 // a player: all of it takes the colour.
                 let Some(work) = this.checked_sub(OWN_MODEL) else { return };
-                if !crate::coop::is_gear(g.read_u16(work + crate::coop::GEAR_ID)) {
+                let id = g.read_u16(work + crate::coop::GEAR_ID);
+                if !crate::coop::is_gear(id) && !(teams && crate::team_fights::WORN.contains(&id)) {
                     return;
                 }
                 let owner = g.read_u32(work + crate::coop::GEAR_OWNER);
+                // Team Fights: a computer fighter's armour in its team's
+                // colour (the players' is in `colour` already).
+                let team = if teams && crate::team_fights::WORN.contains(&id) { crate::team_fights::team_colour(g, &ps, owner) } else { None };
+                if let Some(c) = team {
+                    (Some(c), u64::MAX)
+                } else {
                 let Some(k) = ps.iter().position(|&p| p != 0 && owner >= p && owner < p + 0x1000) else { return };
-                (k, u64::MAX)
+                (colour[k], u64::MAX)
+                }
             }
         };
         let n16 = g.read_u16(this + PARTS_NUM);
@@ -140,7 +149,7 @@ impl CallHook for LookHooks {
             if mask & 1 << p == 0 {
                 continue;
             }
-            let Some(col) = colour[k] else { break };
+            let Some(col) = col else { break };
             let part = parts + p * PART_STRIDE;
             let at = |i: u32| part + BASE + 4 * i;
             let o = [0, 1, 2].map(|i| g.read_u32(at(i)));

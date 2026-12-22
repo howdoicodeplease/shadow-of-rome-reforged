@@ -69,6 +69,9 @@ const LOCK_POS_Y: u32 = 0x14;
 const OBJ_HEIGHT: u32 = 0x300;
 
 
+/// Team Fights are on (kept as [`crate::coop::VERSUS`] is).
+pub static TEAMS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Mode {
     #[default]
@@ -77,6 +80,8 @@ pub enum Mode {
     Waves,
     /// Fight Each Other.
     Versus,
+    /// Team Fights: the rounds are `crate::team_fights`'s.
+    Teams,
 }
 
 /// One gladiator as the fight placed it: the call that made it.
@@ -361,6 +366,7 @@ impl CallHook for ModeHooks {
         let mode = match r.u8()? {
             1 => Mode::Waves,
             2 => Mode::Versus,
+            3 => Mode::Teams,
             _ => Mode::Off,
         };
         let (wave, spawned, max_alive) = (r.u32()?, r.u32()?, r.u8()?);
@@ -436,7 +442,8 @@ impl CallHook for ModeHooks {
 
     fn before(&mut self, cx: &mut HookCx<'_>, call: &mut Call) {
         let mode = lock(&self.st).mode;
-        crate::coop::VERSUS.store(mode == Mode::Versus, std::sync::atomic::Ordering::Relaxed);
+        TEAMS.store(mode == Mode::Teams, std::sync::atomic::Ordering::Relaxed);
+        crate::coop::VERSUS.store(matches!(mode, Mode::Versus | Mode::Teams), std::sync::atomic::Ordering::Relaxed);
         if mode == Mode::Versus && call.addr == PLAYER_MOVE {
             self.versus_frame(cx.guest());
             return;
@@ -460,7 +467,9 @@ impl CallHook for ModeHooks {
             // Fight Each Other: a player's lock-on may pick the other
             // players (their team bit added for this search only; the game
             // already skips the seeker itself). Put back in after().
-            if mode != Mode::Versus {
+            // Team Fights: the masks are right already (the other team's bit
+            // is on), only the ranges are needed.
+            if !matches!(mode, Mode::Versus | Mode::Teams) {
                 return;
             }
             let g = cx.guest();
@@ -472,7 +481,9 @@ impl CallHook for ModeHooks {
             }
             let mask = g.read_u8(seeker + LOCK_MASK);
             let team = g.read_u8(seeker + TEAM) & 7;
-            g.write_u8(seeker + LOCK_MASK, mask | 1 << team);
+            if mode == Mode::Versus {
+                g.write_u8(seeker + LOCK_MASK, mask | 1 << team);
+            }
             // Players enter the queue with lock range 0 (nobody targets
             // them in the original game): give them an enemy's range.
             let mut ranges = Vec::new();

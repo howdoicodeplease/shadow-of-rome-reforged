@@ -187,13 +187,39 @@ fn table_bytes(table: &ProgramTable) -> Vec<u8> {
     b
 }
 
+/// Bytes kept in blocks of a fixed size: a segment is hundreds of MB, and
+/// in one buffer every growth copied all of it at once (18-24 ms stalls on
+/// the PC, Dec 22). Blocks are never grown, and are used again.
+#[derive(Default)]
+struct Blocks {
+    full: Vec<Vec<u8>>,
+    len: usize,
+}
+
+const BLOCK: usize = 16 << 20;
+
+impl Blocks {
+    fn extend(&mut self, mut data: &[u8], spare: &mut Vec<Vec<u8>>) {
+        self.len += data.len();
+        while !data.is_empty() {
+            if self.full.last().is_none_or(|b| b.len() == BLOCK) {
+                self.full.push(spare.pop().unwrap_or_else(|| Vec::with_capacity(BLOCK)));
+            }
+            let Some(b) = self.full.last_mut() else { return };
+            let (now, rest) = data.split_at(data.len().min(BLOCK - b.len()));
+            b.extend_from_slice(now);
+            data = rest;
+        }
+    }
+}
+
 /// One stretch of a [`Ring`]: the front-end state where it starts (asked
 /// of the GS stage, which answers once it has drawn every earlier frame)
 /// and the events since.
 struct Segment {
     state: Option<Vec<u8>>,
     pending: Option<std::sync::mpsc::Receiver<Vec<u8>>>,
-    events: Vec<u8>,
+    events: Blocks,
     frames: u32,
 }
 
@@ -227,17 +253,8 @@ pub struct Ring {
     max_bytes: usize,
     table: Vec<u8>,
     segs: std::collections::VecDeque<Segment>,
-    spare: Vec<u8>,
-}
-
-/// The first segment's room (later ones: the last one's size and a quarter).
-/// (run22 arena: about 1 MB a frame, 200+ MB a 240-frame segment.)
-const FIRST_RESERVE: usize = 256 << 20;
-
-/// `SOR_RING_LOG=1`: a line per segment reservation and per growth.
-fn ring_log() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("SOR_RING_LOG").is_ok_and(|v| v.trim() == "1"))
+    /// Emptied blocks, for the next segments.
+    spare: Vec<Vec<u8>>,
 }
 
 impl Ring {
@@ -262,52 +279,33 @@ impl Ring {
     /// Starts a segment at the next frame; `state` delivers the front-end
     /// state as of before that frame.
     pub fn begin(&mut self, state: std::sync::mpsc::Receiver<Vec<u8>>) {
-        // Room for the whole segment up front: grown a doubling at a time,
-        // a segment of a few hundred MB copied itself over and over on the
-        // VU1 stage, 10-19 ms each in the first 12 s after a load (run22,
-        // Dec 22: with one or no frames in flight the main loop waited for
-        // it). The last segment's size plus a quarter; the first, a guess.
-        let want = self.segs.back().map_or(FIRST_RESERVE.min(self.max_bytes / 2), |s| s.events.len() + s.events.len() / 4).min(self.max_bytes);
         for s in self.segs.iter_mut() {
             s.poll(false);
         }
-        let total: usize = self.segs.iter().map(|s| s.events.len()).sum();
+        let total: usize = self.segs.iter().map(|s| s.events.len).sum();
         let mut total = total;
         while self.segs.len() > 2 || (self.segs.len() > 1 && total > self.max_bytes) {
             if let Some(old) = self.segs.pop_front() {
-                total -= old.events.len();
-                if old.events.capacity() > self.spare.capacity() {
-                    self.spare = old.events;
-                }
+                total -= old.events.len;
+                self.spare.extend(old.events.full.into_iter().map(|mut b| {
+                    b.clear();
+                    b
+                }));
             }
         }
-        let mut events = std::mem::take(&mut self.spare);
-        events.clear();
-        if events.capacity() < want {
-            let t = std::time::Instant::now();
-            events.reserve(want);
-            if ring_log() {
-                eprintln!("front-end ring: segment reserved {} MB in {:.2} ms", want >> 20, t.elapsed().as_secs_f64() * 1000.0);
-            }
-        }
-        self.segs.push_back(Segment { state: None, pending: Some(state), events, frames: 0 });
+        self.segs.push_back(Segment { state: None, pending: Some(state), events: Blocks::default(), frames: 0 });
     }
 
-    fn cur(&mut self) -> Option<&mut Vec<u8>> {
-        self.segs.back_mut().map(|s| &mut s.events)
+    fn add(&mut self, parts: &[&[u8]]) {
+        if let Some(s) = self.segs.back_mut() {
+            for p in parts {
+                s.events.extend(p, &mut self.spare);
+            }
+        }
     }
 
     fn put(&mut self, tag: u8, data: &[u8]) {
-        if let Some(e) = self.cur() {
-            if ring_log() && e.len() + 5 + data.len() > e.capacity() {
-                let (t, before) = (std::time::Instant::now(), e.capacity());
-                e.reserve(5 + data.len());
-                eprintln!("front-end ring: grew {} -> {} MB in {:.2} ms", before >> 20, e.capacity() >> 20, t.elapsed().as_secs_f64() * 1000.0);
-            }
-            e.push(tag);
-            e.extend_from_slice(&(data.len() as u32).to_le_bytes());
-            e.extend_from_slice(data);
-        }
+        self.add(&[&[tag], &(data.len() as u32).to_le_bytes(), data]);
     }
 
     pub fn vif1(&mut self, data: &[u8]) {
@@ -319,23 +317,24 @@ impl Ring {
     }
 
     pub fn write(&mut self, addr: u32, v: u64) {
-        if let Some(e) = self.cur() {
-            e.push(3);
-            e.extend_from_slice(&addr.to_le_bytes());
-            e.extend_from_slice(&v.to_le_bytes());
-        }
+        self.add(&[&[3], &addr.to_le_bytes(), &v.to_le_bytes()]);
     }
 
     pub fn vsync(&mut self, field: u8) {
+        self.add(&[&[4, field]]);
         if let Some(s) = self.segs.back_mut() {
-            s.events.extend_from_slice(&[4, field]);
             s.frames += 1;
+        }
+        // Blocks no segment is likely to need go back, one a frame.
+        let most = self.segs.iter().map(|s| s.events.full.len()).max().unwrap_or(0);
+        if self.spare.len() > most + 1 {
+            self.spare.pop();
         }
     }
 
     /// Frames held now, and their size in bytes.
     pub fn held(&self) -> (u32, usize) {
-        (self.segs.iter().map(|s| s.frames).sum(), self.segs.iter().map(|s| s.events.len()).sum())
+        (self.segs.iter().map(|s| s.frames).sum(), self.segs.iter().map(|s| s.events.len).sum())
     }
 
     /// The held frames as a `SORGFX2` recording, from the oldest segment
@@ -347,7 +346,7 @@ impl Ring {
         }
         let first = self.segs.iter().position(|s| s.state.is_some())?;
         let state = self.segs[first].state.as_ref()?;
-        let size: usize = self.segs.iter().skip(first).map(|s| s.events.len()).sum();
+        let size: usize = self.segs.iter().skip(first).map(|s| s.events.len).sum();
         let mut out = Vec::with_capacity(8 + self.table.len() + 4 + state.len() + size);
         out.extend_from_slice(b"SORGFX2\0");
         out.extend_from_slice(&self.table);
@@ -355,7 +354,9 @@ impl Ring {
         out.extend_from_slice(state);
         let mut frames = 0;
         for s in self.segs.iter().skip(first) {
-            out.extend_from_slice(&s.events);
+            for b in &s.events.full {
+                out.extend_from_slice(b);
+            }
             frames += s.frames;
         }
         Some((out, frames))
@@ -443,5 +444,34 @@ mod tests {
         assert_eq!(ev[0], Event::Write(0x1200_0000, 2));
         assert_eq!(ev[1], Event::Gif(vec![2; 16]));
         assert_eq!(ev[14], Event::VSync(0));
+    }
+
+    /// Transfers that cross blocks come back whole, and once the ring is
+    /// full a new segment takes the oldest one's blocks.
+    #[test]
+    fn ring_blocks_split_and_are_used_again() {
+        let mut ring = Ring::new(&ProgramTable::new(), 2, usize::MAX);
+        let big = |f: u8| (0..BLOCK * 2 / 3).map(|i| (i % 251) as u8 ^ f).collect::<Vec<u8>>();
+        for f in 0..8u8 {
+            if ring.wants_state() {
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                tx.send(vec![f]).unwrap();
+                ring.begin(rx);
+            }
+            ring.vif1(&big(f));
+            ring.vsync(0);
+            assert!(ring.segs.iter().flat_map(|s| &s.events.full).chain(&ring.spare).all(|b| b.capacity() == BLOCK));
+        }
+        // Three segments of two blocks, and what one more left over.
+        assert!(ring.segs.iter().map(|s| s.events.full.len()).sum::<usize>() + ring.spare.len() <= 8);
+        let (bytes, frames) = ring.dump().unwrap();
+        assert_eq!(frames, 6);
+        assert_eq!(ring.held().1 + 8 + 4 + 4 + 1, bytes.len());
+        let mut rd = Reader::new(&bytes[..]).unwrap();
+        for f in 2..8u8 {
+            assert!(rd.next_event() == Some(Event::Vif1(big(f))), "frame {f}");
+            assert_eq!(rd.next_event(), Some(Event::VSync(0)));
+        }
+        assert_eq!(rd.next_event(), None);
     }
 }

@@ -404,9 +404,10 @@ impl Pipeline {
             .push_next(&mut rendering);
         // SAFETY: all referenced state lives through the call; modules and
         // layout are alive.
-        let raw = unsafe { ctx.device.create_graphics_pipelines(vk::PipelineCache::null(), &[ci], None) }
+        let raw = unsafe { ctx.device.create_graphics_pipelines(ctx.pipe_cache.raw, &[ci], None) }
             .map_err(|(_, e)| e)
             .ctx("vkCreateGraphicsPipelines")?[0];
+        ctx.pipe_cache.note();
         Ok(Pipeline { ctx: ctx.clone(), raw })
     }
 
@@ -414,9 +415,10 @@ impl Pipeline {
         let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(entry);
         let ci = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout);
         // SAFETY: as in `graphics`.
-        let raw = unsafe { ctx.device.create_compute_pipelines(vk::PipelineCache::null(), &[ci], None) }
+        let raw = unsafe { ctx.device.create_compute_pipelines(ctx.pipe_cache.raw, &[ci], None) }
             .map_err(|(_, e)| e)
             .ctx("vkCreateComputePipelines")?[0];
+        ctx.pipe_cache.note();
         Ok(Pipeline { ctx: ctx.clone(), raw })
     }
 }

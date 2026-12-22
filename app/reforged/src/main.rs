@@ -42,6 +42,7 @@ mod even_pace;
 mod coop_tags;
 mod arena_editor;
 mod boss_rush;
+mod weekly;
 mod coop_menu;
 mod chapter_unlocks;
 mod cursor;

@@ -516,8 +516,9 @@ impl Game {
                 self.chapter_play(i, level);
             }
         }
-        // (A Boss Rush jumps through the story: no chapter is reached.)
-        let rush = self.coop_menu.as_ref().is_some_and(|c| c.rush.on());
+        // (A Boss Rush jumps through the story, the weekly challenge is no
+        // part of it: no chapter is reached.)
+        let rush = self.coop_menu.as_ref().is_some_and(|c| c.rush.on() || c.weekly.on());
         if !self.display.modern.chapter_save || rush {
             self.modern.ch_due = None;
             return;

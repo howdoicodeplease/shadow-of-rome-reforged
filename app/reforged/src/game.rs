@@ -275,6 +275,12 @@ struct Game {
     /// Joined a friend's game: this PC's own game to go back to, and its
     /// own settings (the host's are used meanwhile).
     online_back: Option<(Vec<u8>, crate::online::NetSettings)>,
+    /// Host: the title as the lobby stood on it (kept while the lobby is
+    /// up), to go back to when the game played is over; `Err`: since when
+    /// it has been waited on.
+    online_home: Result<(Vec<u8>, crate::online::NetSettings), Option<Instant>>,
+    /// Host: the shared game has been seen past its title.
+    online_past_title: bool,
     /// Joining: since when this PC's own game has been waited on to be
     /// kept (it cannot be saved during a movie or a memory card check),
     /// and whether that was given up on (the session's game is played on
@@ -663,6 +669,11 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         cm.rush.set_records(crate::boss_rush::records_in(&dir));
     }
     let maker_game = boot.machine().map(sor_machine::arena_maker::install);
+    // After it: the weekly challenge's fight is played by it.
+    if let (Some(cm), Some(h), Some(m)) = (coop_menu.as_mut(), maker_game.as_ref(), boot.machine()) {
+        cm.weekly.set_records(crate::weekly::records_in(&dir));
+        cm.weekly.install(m, h);
+    }
     // After the co-op line's hook: the title's lines (its own included)
     // are drawn by the PC title when it is on.
     let title = boot
@@ -729,6 +740,8 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         cull_now: (1.0, 1.0),
         online: None,
         online_back: None,
+        online_home: Err(None),
+        online_past_title: false,
         online_keep_since: None,
         selfcheck: sor_net::selfcheck::SelfCheck::from_env(),
         online_own_lost: false,
@@ -1015,7 +1028,7 @@ impl Game {
         let loading_label_ui = crate::ui::UiPass::new(&device, config.format);
         let marker_ui = crate::ui::UiPass::new(&device, config.format);
         let coop_ui = crate::ui::UiPass::new(&device, config.format);
-        let tag_ui: Vec<crate::ui::UiPass> = (0..4).map(|_| crate::ui::UiPass::new(&device, config.format)).collect();
+        let tag_ui: Vec<crate::ui::UiPass> = (0..crate::coop_tags::MAX).map(|_| crate::ui::UiPass::new(&device, config.format)).collect();
         let minimap_ui = crate::ui::UiPass::new(&device, config.format);
         let crowd_ui = crate::ui::UiPass::new(&device, config.format);
         let coop_menu_ui = crate::ui::UiPass::new(&device, config.format);
@@ -1165,7 +1178,7 @@ impl Game {
             marker_at: None,
             marker_paint: None,
             tag_ui,
-            tag_key: vec![None; 4],
+            tag_key: vec![None; crate::coop_tags::MAX],
             coop_ui,
             minimap_ui,
             minimap_key: None,
@@ -1330,6 +1343,8 @@ impl Game {
                     true => 0,
                     false => crate::online_lobby::MODE_HERE,
                 });
+                let t = self.coop_menu.as_ref().map(|c| c.team_setup).unwrap_or_default();
+                o.set_teams(t.size, t.place);
                 self.online = Some(o);
                 self.lobby_ui.form = None;
                 self.lobby_ui.dirty();
@@ -1455,6 +1470,19 @@ impl Game {
                     o.step_colour(d, colours);
                 }
             }
+            Act::Team => {
+                if let Some(o) = self.online.as_mut() {
+                    o.swap_team();
+                }
+            }
+            Act::Teams(t) => {
+                if let Some(o) = self.online.as_mut() {
+                    o.set_teams(t.size, t.place);
+                }
+                if let Some(cm) = self.coop_menu.as_mut() {
+                    cm.team_setup = t;
+                }
+            }
             Act::Character(d) => {
                 if let Some(o) = self.online.as_mut() {
                     o.step_character(d, crate::coop_menu::CHARACTERS.len() as u8);
@@ -1485,6 +1513,8 @@ impl Game {
                         cm.online_seats(&cfg.names, &cfg.colour_ids, &cfg.chars, &cfg.gear);
                         self.maker.start_online(cm, h);
                     } else if let Some(cm) = self.coop_menu.as_mut() {
+                        cm.team_setup = crate::coop_menu::TeamSetup { size: cfg.team_size, place: cfg.team_place };
+                        cm.sides = std::array::from_fn(|k| cfg.teams.get(k).copied().unwrap_or(0));
                         cm.start_online(mode, &cfg.names, &cfg.colour_ids, &cfg.chars, &cfg.gear);
                     }
                 }
@@ -1538,6 +1568,7 @@ impl Game {
             self.online_end(why);
             return false;
         }
+        self.online_title();
         if starting {
             self.online_starting();
         }
@@ -1548,7 +1579,7 @@ impl Game {
         // (to go back to after), not only once the host's game arrives
         // (a movie or the memory card check at the title would hold up
         // everyone's start meanwhile).
-        let keeping = self.online_keeping();
+        let keeping = self.online_keeping() || self.online_home_keeping();
         // While the lobby is up this PC's game waits (nobody plays it),
         // except while it is still being kept; the host's runs while a new
         // game is being made ready.
@@ -1559,6 +1590,89 @@ impl Game {
             crate::online::Phase::Regroup => true,
             _ => !keeping,
         }
+    }
+
+    /// Online: the shared game went back to its title (Quit on Game Over or
+    /// in the pause menu, the end of the story): the host takes everyone
+    /// back to the lobby, and each PC gets its own title back.
+    fn online_title(&mut self) {
+        let Some(o) = self.online.as_mut() else { return };
+        if let Some(n) = o.fresh {
+            let t = self.boot.machine().map(|m| sor_machine::transition::travel(m));
+            let title = self.boot.machine().is_some_and(|m| sor_machine::transition::at_title(m));
+            if n > 0 && !title && t.is_some_and(|t| t.movie || (t.in_area && !t.covered)) || n > 600 {
+                o.fresh = None;
+            }
+        }
+        let title = o.playing() && self.boot.machine().is_some_and(|m| sor_machine::transition::at_title(m));
+        if !o.host && title && o.fresh.is_none() {
+            // The host's word is on its way: the lobby is in view already,
+            // not the opening movie.
+            o.fresh = Some(0);
+        }
+        if o.host && o.playing() {
+            // Nothing kept to go back to (hosted from a running game):
+            // this game's own title, once its menu is up.
+            let there = title && (self.online_home.is_ok() || self.coop_menu.as_ref().is_some_and(|c| c.at_title));
+            if !title {
+                self.online_past_title = true;
+            } else if there && self.online_past_title {
+                o.to_lobby();
+            }
+        }
+        if !std::mem::take(&mut o.home) {
+            return;
+        }
+        let host = o.host;
+        self.online_past_title = false;
+        self.online_started = None;
+        self.online_tries = 0;
+        sor_machine::parry::global().set_session(None);
+        self.sound_out.set_discard(false);
+        let kept = if host { self.online_home.as_ref().ok() } else { self.online_back.as_ref() }.cloned();
+        if let Some((title, own)) = kept {
+            match crate::snapshots::decode(&title) {
+                Ok((game, fe)) => {
+                    if let Err(e) = self.boot.restore_keep_cards(&game) {
+                        eprintln!("reforged: online: back to the title: {e}");
+                    }
+                    if let Err(e) = self.fe.load_state(fe) {
+                        eprintln!("reforged: online: graphics state: {e}");
+                    }
+                }
+                Err(e) => eprintln!("reforged: online: the title: {e}"),
+            }
+            self.boot.set_card_writes(true);
+            self.use_net_settings(&own);
+        }
+        if let (Some(cm), Some(h)) = (self.coop_menu.as_mut(), self.maker_game.as_ref()) {
+            self.maker.online_over(h, host);
+            cm.online_over();
+        }
+        self.online_screens(false);
+        self.hold_pad = true;
+        self.modern.watch.jumped();
+        self.modern.ch_pic = None;
+        self.lobby_ui.dirty();
+    }
+
+    /// Hosting from the title: keeps it as soon as it can be saved (see
+    /// `online_home`). True while the game must run on for that.
+    fn online_home_keeping(&mut self) -> bool {
+        let lobby = self.online.as_ref().is_some_and(|o| o.host && matches!(o.phase, crate::online::Phase::Lobby));
+        if !lobby || self.online_home.is_ok() || !self.coop_menu.as_ref().is_some_and(|c| c.at_title) {
+            return false;
+        }
+        let Err(since) = &mut self.online_home else { return false };
+        let since = *since.get_or_insert_with(Instant::now);
+        if self.boot.rewind_ready().is_ok() {
+            if let Ok(b) = self.snapshot_bytes() {
+                println!("reforged: online: kept the title to go back to ({:.1} s)", since.elapsed().as_secs_f64());
+                self.online_home = Ok((b, self.net_settings()));
+                return false;
+            }
+        }
+        since.elapsed().as_secs() < 20
     }
 
     /// Joining: tries to keep this PC's own game (see `online_back`).
@@ -1670,6 +1784,12 @@ impl Game {
         match r {
             Ok(settings) => {
                 self.boot.set_card_writes(false);
+                // Known to the session first: the culling (`push_shape`)
+                // reads the host's view there, and the first tick must
+                // already run with it.
+                if let Some(o) = self.online.as_mut() {
+                    o.settings = Some(settings.clone());
+                }
                 self.use_net_settings(&settings);
                 self.online_screens(true);
                 if let Some(cm) = self.coop_menu.as_mut() {
@@ -1677,7 +1797,6 @@ impl Game {
                 }
                 self.hold_pad = true;
                 let o = self.online.as_mut().expect("online");
-                o.settings = Some(settings);
                 if let Err(e) = o.joined(me, cfg, peers) {
                     o.ended = Some(format!("Could not start: {e}"));
                 }
@@ -1690,11 +1809,12 @@ impl Game {
         }
     }
 
-    /// Arena Maker: the title is kept while its list is up, and put back
-    /// when the editor is left.
+    /// Arena Maker and Weekly Challenge: the title is kept while their
+    /// screens are up over it, and put back when the place is left.
     fn maker_title(&mut self) {
         let Some(cm) = self.coop_menu.as_mut() else { return };
-        if cm.end_maker && self.maker.in_place() {
+        let weekly = cm.weekly.on();
+        if cm.end_maker && (self.maker.in_place() || weekly) {
             if let Some(b) = self.maker_home.as_ref() {
                 match crate::snapshots::decode(b) {
                     Ok((game, fe)) => {
@@ -1711,16 +1831,21 @@ impl Game {
                 self.modern.watch.jumped();
                 self.modern.ch_pic = None;
                 self.maker_home = None;
+                cm.end_maker &= !weekly;
                 return;
             }
             cm.end_maker = false;
-            self.maker.no_way_back();
-        } else if self.maker.up() && cm.maker_up {
+            if weekly {
+                cm.weekly.leave();
+            } else {
+                self.maker.no_way_back();
+            }
+        } else if self.maker.up() && cm.maker_up || cm.weekly.open {
             if self.maker_home.is_none() && self.ticks % 10 == 0 && self.boot.rewind_ready().is_ok() {
                 self.maker_home = self.snapshot_bytes().ok();
                 println!("reforged: arena maker: title kept: {}", self.maker_home.is_some());
             }
-        } else if !self.maker.in_place() && !cm.assigning() && self.maker_home.is_some() {
+        } else if !self.maker.in_place() && !cm.assigning() && !weekly && self.maker_home.is_some() {
             self.maker_home = None;
         }
     }
@@ -1729,6 +1854,9 @@ impl Game {
     /// host plays on alone.
     fn online_end(&mut self, why: String) {
         self.online = None;
+        self.online_home = Err(None);
+        self.online_past_title = false;
+        sor_machine::parry::global().set_session(None);
         self.sound_out.set_discard(false);
         if let Some((back, own)) = self.online_back.take() {
             match crate::snapshots::decode(&back) {
@@ -2132,8 +2260,13 @@ impl Game {
             }
             let (moved, clicked) = self.menus.overlay_input;
             // Going to the Arena Maker's map: the difficulty is asked when
-            // an arena is played, not when one is made.
-            if self.diff.active && self.maker.loading() {
+            // an arena is played, not when one is made. The weekly
+            // challenge is the same for everyone: always on Normal.
+            let weekly = self.coop_menu.as_ref().filter(|_| self.online.is_none()).map_or((false, false), |c| (c.weekly.way(), c.weekly.lines_up()));
+            if weekly.1 {
+                crate::chapter_unlocks::set_level(m, sor_machine::difficulty::Level::Normal, &self.display.difficulty.custom);
+            }
+            if self.diff.active && (self.maker.loading() || weekly.0) {
                 pad.buttons = if tick % 16 < 4 { btn::CROSS } else { 0 };
             }
             pad.buttons |= self.diff.before_frame(&pad, self.menus.pos, moved, clicked);
@@ -2150,8 +2283,13 @@ impl Game {
                     trial: self.display.modern.trial_title && local,
                     maker: self.display.modern.maker_title && local,
                     rush: self.display.modern.boss_rush_title && local,
+                    weekly: self.display.modern.weekly_title && local,
+                    teams: self.display.modern.team_fights_title && local,
                 };
+                cm.cheating = self.display.cheats.any() || self.debug.helps();
                 cm.set_offer(offer, starting);
+                cm.online_me = self.online.as_ref().filter(|_| online).map(|o| o.me);
+                cm.paused = self.menus.pause_active(tick);
                 cm.level = if cm.rush.on() { sor_machine::difficulty::current(m) } else { None };
                 cm.arena_tips_shown = self.display.modern.arena_tips;
                 cm.extras = crate::coop_menu::Extras {
@@ -2179,6 +2317,14 @@ impl Game {
                 } else {
                     Vec::new()
                 };
+                if let Some(t) = self.online_test.as_mut().filter(|_| online) {
+                    if cm.trial_picking() {
+                        pad.buttons = t.card();
+                        t.ticks_card += 1;
+                    } else {
+                        t.ticks_card = 0;
+                    }
+                }
                 let mut maker_pad = pad;
                 if cm.before_frame(&pad, self.menus.pos, moved, clicked, self.gamepads.seat2.is_some(), &devs) {
                     pad.buttons = 0;
@@ -2492,11 +2638,13 @@ impl Game {
             if online {
                 // Online: this PC's player, sent to the other PC; the
                 // session puts everyone's input in before each frame.
-                if let Some(t) = self.online_test.as_mut() {
+                let ask = self.coop_menu.as_ref().map_or(0, |c| c.trial_ask);
+                if let Some(t) = self.online_test.as_mut().filter(|_| ask == 0) {
                     pad = t.pad(pad);
                 }
-                net_input = Some(sor_net::NetInput::pad(&pad).with_host(m));
+                net_input = Some(sor_net::NetInput { ask, ..sor_net::NetInput::pad(&pad).with_host(m) });
             } else {
+                m.trial_asks = [0; 4];
                 // Online test, host starting a mode: confirm whatever
                 // the new game's start asks (difficulty) as a player would.
                 if let Some(t) = self.online_test.as_ref().filter(|t| t.host && t.phase == 1) {
@@ -2504,6 +2652,18 @@ impl Game {
                         pad.connected = true;
                         pad.buttons |= btn::CROSS;
                     }
+                }
+                // Online, host, after Begin: the lobby is drawn over the new
+                // game's own questions (the difficulty), and the player's
+                // buttons belong to the lobby (Cross there is "Leave"), so
+                // they are answered here with what they offer first.
+                if let Some(t) = self.online_started.filter(|_| {
+                    self.online.as_ref().is_some_and(|o| {
+                        o.host && !o.regroup && o.lobby.mode != crate::online_lobby::MODE_HERE && matches!(o.phase, crate::online::Phase::Starting)
+                    }) && self.coop_menu.as_ref().is_some_and(|c| !c.running() || c.at_title || !c.start_settled())
+                }) {
+                    pad.connected = true;
+                    pad.buttons = if (t.elapsed().as_millis() / 250) % 4 == 0 { btn::CROSS } else { 0 };
                 }
                 // Input latency: a pad change counts from this poll (XInput
                 // keeps no time of its own).
@@ -2657,8 +2817,11 @@ impl Game {
         let out = outs.pop().unwrap_or_default();
         // Frames played again after going back (online) are not drawn:
         // only what they hand the renderer to keep (meshes, textures).
-        for extra in outs {
-            self.drop_frame(extra);
+        // The game sends a frame's drawing a tick after building its 3D
+        // scene, so the picture drawn next is of the last one's scene.
+        let last = outs.len().saturating_sub(1);
+        for (k, extra) in outs.into_iter().enumerate() {
+            self.drop_frame(extra, k == last);
         }
         let saved = self.boot.machine().and_then(|m| m.pc_save.saved.take());
         if let (Some(_), Some(o)) = (saved, self.online_back.as_ref().and(self.online.as_ref())) {
@@ -2740,7 +2903,7 @@ impl Game {
             }
             // The lock-on marker, on the target's hips (it follows them
             // down when they fall).
-            let revives = self.coop_menu.as_ref().map_or(true, |c| c.mode() != sor_machine::coop_modes::Mode::Versus);
+            let revives = self.coop_menu.as_ref().map_or(true, |c| !matches!(c.mode(), sor_machine::coop_modes::Mode::Versus | sor_machine::coop_modes::Mode::Teams));
             // The game over screens keep the area's last state in memory:
             // nothing of the play HUD belongs over them.
             let in_play = sor_machine::transition::travel(m).in_area;
@@ -2748,8 +2911,11 @@ impl Game {
             // Co-op name tags over the players.
             let want = self.coop_menu.as_ref().map(|c| c.tags()).unwrap_or_default();
             // (Split screen: no tags, they follow the shared camera.)
-            self.tags = if in_play && !want.is_empty() && !self.split_on && !self.menus.active(tick) && !self.settings.open && !sor_render::access::hud_hidden() {
-                crate::coop_tags::read(m, &want)
+            let marks = self.coop_menu.as_ref().map(|c| c.team_marks()).unwrap_or_default();
+            self.tags = if in_play && !(want.is_empty() && marks.is_empty()) && !self.split_on && !self.menus.active(tick) && !self.settings.open && !sor_render::access::hud_hidden() {
+                let mut t = crate::coop_tags::read(m, &want);
+                t.extend(crate::coop_tags::read_marks(m, &marks));
+                t
             } else {
                 Vec::new()
             };
@@ -3004,8 +3170,9 @@ impl Game {
 
     /// A frame that is not drawn (online: played again after going back).
     /// Its draws are dropped; its native claims and uploads are kept, since
-    /// later frames count on them.
-    fn drop_frame(&mut self, mut out: sor_machine::FrameOut) {
+    /// later frames count on them. `scene`: its 3D scene too, for the
+    /// picture drawn next (without it that one is black behind the HUD).
+    fn drop_frame(&mut self, mut out: sor_machine::FrameOut, scene: bool) {
         for l in &out.log {
             print!("[game] {l}");
             if !l.ends_with('\n') {
@@ -3015,7 +3182,7 @@ impl Game {
         if let Some((nf, claims)) = out.native.take() {
             self.fe.claim(claims, nf.frame.saturating_sub(8));
             if let Some(gpu) = self.gpu.as_mut() {
-                gpu.rt.run(move |r| r.add_native_uploads(nf));
+                gpu.rt.run(move |r| if scene { r.add_native(nf) } else { r.add_native_uploads(nf) });
             }
         }
     }
@@ -3611,7 +3778,7 @@ impl Game {
         }
         let (x, y) = self.maker.pointer_px();
         gpu.maker_ui[crate::arena_editor::LAYERS - 1].place(x, y);
-        let lobby_up = lobby_up_of(self.online.as_ref(), &self.lobby_ui);
+        let lobby_up = lobby_up_of(self.online.as_ref(), &self.lobby_ui) || self.online.as_ref().is_some_and(|o| o.fresh.is_some());
         if lobby_up {
             let v = lobby_view_of(self.online.as_ref(), self.coop_menu.as_ref(), self.maker.for_online.is_some());
             if let Some(canvas) = self.lobby_ui.paint(w, h, &v) {
@@ -3694,6 +3861,9 @@ impl Game {
             UiShown::Recap(w, h)
         } else if self.travel_menu.showing() {
             UiShown::Travel(w, h)
+        } else if self.online.as_ref().is_some_and(|o| o.home_screen()) {
+            // The lobby covers the menu the game was left from.
+            UiShown::Nothing
         } else if (self.menus.options_active(self.ticks) && self.controls.original_options) || (self.menus.pause_active(self.ticks) && !self.menus.pause_screen_open(self.ticks)) {
             UiShown::Strip(w, h)
         } else {
@@ -3935,6 +4105,7 @@ impl Game {
         self.inbetween.set_free(gpu.free_now);
         self.inbetween.set_budget(between_budget());
         self.inbetween.set_guard(between_guard());
+        self.inbetween.set_space(between_space());
         let tx = gpu.replay_tx.clone();
         let idle = gpu.rt.pending() == 0;
         let want = if gpu.free_now {
@@ -4272,7 +4443,7 @@ impl Game {
         });
         // Co-op name tags, mapped like the marker; each tag's canvas is
         // painted again only when its text, colour or size changes.
-        let mut tags_shown = [false; 4];
+        let mut tags_shown = [false; crate::coop_tags::MAX];
         for t in &self.tags {
             let (w, h) = (gpu.config.width, gpu.config.height);
             let st = &gpu.settings;
@@ -4283,7 +4454,7 @@ impl Game {
             let x = r[0] + r[2] * (0.5 + (t.at.0 - 0.5) * kx);
             let y = r[1] + r[3] * (0.5 + (t.at.1 - 0.5) * ky);
             let (tw, th) = crate::coop_tags::size(r[3]);
-            let k = t.player.min(3);
+            let k = t.player.min(crate::coop_tags::MAX - 1);
             let key = (t.text.clone(), t.colour.map(f32::to_bits), tw, th);
             if gpu.tag_key[k].as_ref() != Some(&key) {
                 let canvas = crate::coop_tags::paint(&gpu.coop_fonts, tw, th, &t.text, t.colour);
@@ -4441,7 +4612,7 @@ impl Game {
                 && self.display.perf == crate::perf_overlay::Level::Off
                 && !self.display.frame_graph
                 && !self.debug.enabled
-                && tags_shown == [false; 4]
+                && !tags_shown.contains(&true)
                 && !minimap_new;
             let same = plain
                 && self.presented.gen == self.picture_gen
@@ -4803,8 +4974,10 @@ impl ApplicationHandler for Game {
                     if pressed && self.maker.play_key(code, repeat) {
                         return;
                     }
-                    // No quick save in a made arena, no quick load over it.
-                    if self.maker.in_place() && matches!(code, KeyCode::F5 | KeyCode::F6) {
+                    // No quick save in a made arena, no quick load over it (nor in the
+                    // weekly challenge).
+                    let weekly = self.coop_menu.as_ref().is_some_and(|c| c.weekly.on());
+                    if (self.maker.in_place() || weekly) && matches!(code, KeyCode::F5 | KeyCode::F6) {
                         return;
                     }
                 }
@@ -5301,7 +5474,7 @@ fn between_budget() -> Option<std::time::Duration> {
 /// and their places and paints (`present_pace`).
 type OverlaysShown = (
     bool,
-    [bool; 4],
+    [bool; crate::coop_tags::MAX],
     bool,
     bool,
     bool,
@@ -5328,6 +5501,13 @@ fn no_vsync(m: gpu::PresentMode) -> bool {
 fn show_in_sim() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("SOR_SHOW_IN_SIM").map_or(true, |v| v.trim() != "0"))
+}
+
+/// In-betweens spaced evenly in the game frame (`Inbetween::set_space`);
+/// `SOR_BETWEEN_SPACE=0`: shown as they come back (the old way).
+fn between_space() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOR_BETWEEN_SPACE").map_or(true, |v| v.trim() != "0"))
 }
 
 /// show-wake-v1: the render thread wakes the game's frame as soon as a
@@ -5752,8 +5932,10 @@ fn lobby_view_of(online: Option<&crate::online::Online>, cm: Option<&crate::coop
         v.seats[k] = o.lobby.seats.get(k).and_then(|s| s.as_ref()).map(|s| (s.name.clone(), s.colour, s.character, s.gear));
     }
     v.mode = o.lobby.mode;
+    v.teams = std::array::from_fn(|k| o.lobby.seats.get(k).and_then(|s| s.as_ref()).map_or(0, |s| s.team & 1));
+    v.setup = crate::coop_menu::TeamSetup { size: o.lobby.team_size, place: o.lobby.team_place };
     let at_title = cm.is_some_and(|c| c.at_title);
-    v.modes = [at_title, at_title, at_title, !at_title, at_title && arena];
+    v.modes = [at_title, at_title, at_title, !at_title, at_title && arena, at_title, at_title];
     v.starting = o.lobby.starting || !matches!(o.phase, Phase::Lobby | Phase::Connecting(_));
     let n = o.seated();
     v.status = match &o.phase {
@@ -5764,6 +5946,7 @@ fn lobby_view_of(online: Option<&crate::online::Online>, cm: Option<&crate::coop
         Phase::Lobby => "The host picks the mode and begins".into(),
         Phase::Starting | Phase::Sending(_) => "Starting: getting the game ready for everyone...".into(),
         Phase::Arrived(_) => "Loading the host's game...".into(),
+        Phase::Playing if o.fresh.is_some() => "One moment...".into(),
         Phase::Playing | Phase::Regroup => String::new(),
     };
     if o.host {

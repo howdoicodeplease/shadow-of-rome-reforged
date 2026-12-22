@@ -16,6 +16,7 @@
 //! one). With either on, the title line reads "More Modes".
 //!
 //! Boss Rush (`crate::boss_rush`): every boss in a row, against the clock.
+//! Weekly Challenge (`crate::weekly`): one set fight a week.
 //!
 //! Everything is drawn here (16:9, PC fonts); the game's title keeps its
 //! own look. All off (F1 > Controller > "Co-op on the title menu", F1 >
@@ -32,6 +33,7 @@ use sor_machine::coop_modes::{self, Mode, ModeHandle};
 use sor_machine::coop_stats::{self, StatsHandle};
 use sor_machine::coop_title::{self, Line, TitleHandle};
 use sor_machine::arena_mix::{self, MixHandle};
+use sor_machine::team_fights::{self, TeamHandle, TEAM_NAMES, TEAM_RGB};
 use sor_machine::trial::{self, TrialHandle};
 use sor_machine::Machine;
 use sor_platform::pad::PadInput;
@@ -53,16 +55,56 @@ struct Seat {
     gear: [u8; 3],
     /// The card row Left / Right changes (`ROWS` index).
     row: u8,
+    /// Team Fights: Red or Blue.
+    team: u8,
+}
+
+/// Team Fights' setup, on player 1's card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TeamSetup {
+    /// Fighters a side, computer gladiators included.
+    pub size: u8,
+    /// The arena (`sor_machine::arena_maker::PLACES` index).
+    pub place: u8,
+}
+
+impl TeamSetup {
+    /// One fighter a side more or fewer (wraps).
+    pub fn step_size(mut self, dir: i32) -> TeamSetup {
+        let (lo, hi) = (team_fights::MIN_SIZE as i32, team_fights::MAX_SIZE as i32);
+        self.size = (lo + (self.size as i32 - lo + dir).rem_euclid(hi - lo + 1)) as u8;
+        self
+    }
+
+    /// The next arena.
+    pub fn step_place(mut self, dir: i32) -> TeamSetup {
+        self.place = (self.place as i32 + dir).rem_euclid(sor_machine::arena_maker::PLACES.len() as i32) as u8;
+        self
+    }
+
+    pub fn place_name(self) -> &'static str {
+        sor_machine::arena_maker::PLACES[self.place as usize % sor_machine::arena_maker::PLACES.len()].name
+    }
+}
+
+impl Default for TeamSetup {
+    fn default() -> TeamSetup {
+        TeamSetup { size: team_fights::DEFAULT_SIZE, place: 0 }
+    }
 }
 
 impl Seat {
     fn new(dev: Device, name: String, colour: u8) -> Seat {
-        Seat { dev, name, colour, ch: 0, gear: [0; 3], row: 0 }
+        Seat { dev, name, colour, ch: 0, gear: [0; 3], row: 0, team: team_fights::RED }
     }
 }
 
-/// The rows of a seated card (player 1 has no Character row).
-pub const ROWS: [&str; 5] = ["Colour", "Character", "Helmet", "Shoulders", "Shield"];
+/// The rows of a seated card (player 1 has no Character row; the last
+/// three are Team Fights').
+pub const ROWS: [&str; 8] = ["Colour", "Character", "Helmet", "Shoulders", "Shield", "Team", "Fighters a side", "Arena"];
+const ROW_TEAM: u8 = 5;
+const ROW_SIZE: u8 = 6;
+const ROW_PLACE: u8 = 7;
 
 /// Gear choices per kind (index 0 = none); the same order as
 /// `sor_machine::coop::GEAR` (choice i = its entry i - 1).
@@ -73,11 +115,13 @@ pub const GEAR_NAMES: [&[&str]; 3] = [
 ];
 
 /// The rows a player's card has, in order.
-fn rows_of(slot: usize) -> &'static [u8] {
-    if slot == 0 {
-        &[0, 2, 3, 4]
-    } else {
-        &[0, 1, 2, 3, 4]
+fn rows_of(slot: usize, teams: bool) -> &'static [u8] {
+    match (teams, slot) {
+        (false, 0) => &[0, 2, 3, 4],
+        (false, _) => &[0, 1, 2, 3, 4],
+        // The armour takes the team's colour: no Colour row.
+        (true, 0) => &[ROW_TEAM, ROW_SIZE, ROW_PLACE, 2, 3, 4],
+        (true, _) => &[ROW_TEAM, 1, 2, 3, 4],
     }
 }
 
@@ -96,6 +140,8 @@ struct AssignScreen {
     /// Seats in order, no gaps.
     seats: Vec<Seat>,
     prev: Vec<(Device, u16)>,
+    /// Team Fights: size and arena.
+    setup: TeamSetup,
 }
 
 impl AssignScreen {
@@ -113,14 +159,16 @@ impl AssignScreen {
         let mut chars = [0u8; 4];
         let mut gear = [[0u8; 3]; 4];
         let mut rows = [0u8; 4];
+        let mut teams = [0u8; 4];
         for (k, s) in self.seats.iter().enumerate().take(4) {
             names[k] = Some(s.name.clone());
             colours[k] = s.colour;
             chars[k] = s.ch;
             gear[k] = s.gear;
             rows[k] = s.row;
+            teams[k] = s.team;
         }
-        AssignView { item: self.item, names, colours, chars, gear, rows, ready: self.seats.len() >= self.need() }
+        AssignView { item: self.item, names, colours, chars, gear, rows, teams, setup: self.setup, ready: self.seats.len() >= self.need() }
     }
 }
 
@@ -138,6 +186,9 @@ pub struct AssignView {
     pub gear: [[u8; 3]; 4],
     /// Each seat's highlighted row (`ROWS` index).
     pub rows: [u8; 4],
+    /// Team Fights: each seat's side, and the setup.
+    pub teams: [u8; 4],
+    pub setup: TeamSetup,
     pub ready: bool,
 }
 
@@ -233,14 +284,17 @@ pub fn colour_rgba(i: u8) -> Rgba {
 }
 
 /// What the screen does with one frame of a device's buttons. Pure, for
-/// tests: (seats after, begin, back).
-fn assign_step(seats: &mut Vec<Seat>, d: &DevIn, new: u16, need: usize) -> (bool, bool) {
+/// tests: (seats after, begin, back). `setup`: for Team Fights.
+fn assign_step(seats: &mut Vec<Seat>, d: &DevIn, new: u16, need: usize, setup: Option<&mut TeamSetup>) -> (bool, bool) {
+    let teams = setup.is_some();
     let at = seats.iter().position(|s| s.dev == d.dev);
     match at {
         None => {
             if new & (btn::CROSS | btn::START) != 0 && seats.len() < 4 {
                 let c = free_colour(seats);
+                let slot = seats.len();
                 seats.push(Seat::new(d.dev, d.name.clone(), c));
+                fix_row(&mut seats[slot], slot, teams);
             } else if new & (btn::CIRCLE | btn::TRIANGLE) != 0 && seats.is_empty() {
                 return (false, true);
             }
@@ -251,15 +305,20 @@ fn assign_step(seats: &mut Vec<Seat>, d: &DevIn, new: u16, need: usize) -> (bool
             }
             if new & (btn::CIRCLE | btn::TRIANGLE) != 0 {
                 seats.remove(k);
+                for (slot, s) in seats.iter_mut().enumerate() {
+                    fix_row(s, slot, teams);
+                }
             } else if new & btn::L1 != 0 && k > 0 {
                 seats.swap(k, k - 1);
-                fix_row(&mut seats[k - 1], k - 1);
+                fix_row(&mut seats[k - 1], k - 1, teams);
+                fix_row(&mut seats[k], k, teams);
             } else if new & btn::R1 != 0 && k + 1 < seats.len() {
                 seats.swap(k, k + 1);
-                fix_row(&mut seats[k + 1], k + 1);
+                fix_row(&mut seats[k + 1], k + 1, teams);
+                fix_row(&mut seats[k], k, teams);
             } else if new & (btn::UP | btn::DOWN) != 0 {
                 // Up / Down: the row.
-                let rows = rows_of(k);
+                let rows = rows_of(k, teams);
                 let s = &mut seats[k];
                 let i = rows.iter().position(|&r| r == s.row).unwrap_or(0);
                 let n = rows.len();
@@ -280,6 +339,13 @@ fn assign_step(seats: &mut Vec<Seat>, d: &DevIn, new: u16, need: usize) -> (bool
                         let g = (row - 2) as usize;
                         step(&mut s.gear[g], GEAR_NAMES[g].len());
                     }
+                    ROW_TEAM => step(&mut s.team, 2),
+                    ROW_SIZE | ROW_PLACE => {
+                        if let Some(t) = setup {
+                            let dir = if back { -1 } else { 1 };
+                            *t = if row == ROW_PLACE { t.step_place(dir) } else { t.step_size(dir) };
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -288,10 +354,12 @@ fn assign_step(seats: &mut Vec<Seat>, d: &DevIn, new: u16, need: usize) -> (bool
     (false, false)
 }
 
-/// Player 1's card has no Character row.
-fn fix_row(s: &mut Seat, slot: usize) {
-    if !rows_of(slot).contains(&s.row) {
-        s.row = 0;
+/// The highlighted row is one the card has (player 1's has no Character
+/// row, only player 1's has Team Fights' setup).
+fn fix_row(s: &mut Seat, slot: usize, teams: bool) {
+    let rows = rows_of(slot, teams);
+    if !rows.contains(&s.row) {
+        s.row = rows[0];
     }
 }
 
@@ -309,6 +377,8 @@ pub(crate) const SHADOW: Rgba = [0.0, 0.0, 0.0, 0.6];
 pub enum Item {
     /// Solo: Survive Together's waves for one player.
     Endless,
+    /// Solo: the week's fight, the same for everyone.
+    Weekly,
     /// Solo: replay a reached chapter.
     Chapters,
     /// Solo: every boss in a row, against the clock.
@@ -318,6 +388,8 @@ pub enum Item {
     Story,
     Survive,
     Versus,
+    /// Red against Blue, computer gladiators in the empty places.
+    TeamFights,
     HostOnline,
     JoinOnline,
     Back,
@@ -330,6 +402,8 @@ pub enum Item {
 pub struct Offer {
     pub coop: bool,
     pub endless: bool,
+    /// Weekly Challenge.
+    pub weekly: bool,
     pub chapters: bool,
     /// Gladiator's Trial.
     pub trial: bool,
@@ -337,11 +411,13 @@ pub struct Offer {
     pub maker: bool,
     /// Boss Rush.
     pub rush: bool,
+    /// Team Fights.
+    pub teams: bool,
 }
 
 impl Default for Offer {
     fn default() -> Offer {
-        Offer { coop: true, endless: false, chapters: false, trial: false, rush: false, maker: false }
+        Offer { coop: true, endless: false, weekly: false, chapters: false, trial: false, rush: false, maker: false, teams: false }
     }
 }
 
@@ -352,7 +428,7 @@ impl Offer {
 
     /// The title line reads "More Modes" (not just "Co-op").
     pub fn solo(self) -> bool {
-        self.endless || self.chapters || self.trial || self.rush || self.maker
+        self.endless || self.weekly || self.chapters || self.trial || self.rush || self.maker || self.teams
     }
 
     /// The screen's lines, in order.
@@ -360,6 +436,9 @@ impl Offer {
         let mut v = Vec::new();
         if self.endless {
             v.push(Item::Endless);
+        }
+        if self.weekly {
+            v.push(Item::Weekly);
         }
         if self.chapters {
             v.push(Item::Chapters);
@@ -374,7 +453,13 @@ impl Offer {
             v.push(Item::ArenaMaker);
         }
         if self.coop {
-            v.extend([Item::Story, Item::Survive, Item::Versus, Item::HostOnline, Item::JoinOnline]);
+            v.extend([Item::Story, Item::Survive, Item::Versus]);
+        }
+        if self.teams {
+            v.push(Item::TeamFights);
+        }
+        if self.coop {
+            v.extend([Item::HostOnline, Item::JoinOnline]);
         }
         v.push(Item::Back);
         v
@@ -397,12 +482,14 @@ impl Item {
     pub fn name(self) -> &'static str {
         match self {
             Item::Endless => "Endless Arena",
+            Item::Weekly => "Weekly Challenge",
             Item::Chapters => "Chapter Select",
             Item::BossRush => "Boss Rush",
             Item::Trial => "Gladiator's Trial",
             Item::Story => "Story Together",
             Item::Survive => "Survive Together",
             Item::Versus => "Fight Each Other",
+            Item::TeamFights => "Team Fights",
             Item::HostOnline => "Host an Online Game",
             Item::JoinOnline => "Join an Online Game",
             Item::Back => "Back",
@@ -413,12 +500,14 @@ impl Item {
     pub fn blurb(self) -> &'static str {
         match self {
             Item::Endless => "On your own: waves of gladiators that never end, one more each wave. How far can you get?",
+            Item::Weekly => "On your own: one set fight a week, the same for everyone. A new one every Monday. Can you win gold?",
             Item::Chapters => "Replay any chapter you have reached, on its difficulty or an easier one.",
             Item::BossRush => "On your own: every boss of the story in a row, against the clock. Fall and you face the same boss again.",
             Item::Trial => "Alone or with friends: endless waves, and after each one every player picks a new ability. Flaming blades, triple arrows and more.",
             Item::Story => "The whole story with a friend. Player 2 can drop in at any time.",
             Item::Survive => "Endless arena waves, one more gladiator each time. Stand by a fallen friend to revive them.",
             Item::Versus => "2 to 4 players in an empty arena, last one standing takes the round. First to 3 rounds wins.",
+            Item::TeamFights => "Red against Blue, alone or with friends on either side. Computer gladiators fill the empty places. First to 3 rounds wins.",
             Item::HostOnline => "Up to 4 players over the internet: open a lobby, friends join, you pick the mode.",
             Item::JoinOnline => "Join a friend's lobby: type the address they see when hosting.",
             Item::Back => "Back to the title menu.",
@@ -447,6 +536,8 @@ enum View {
     Chapters(ChapterView),
     /// Fight Each Other's scoreboard.
     Versus(Score),
+    /// Team Fights' scoreboard.
+    Teams(TeamScore),
     /// Who plays with what.
     Assign(AssignView),
     /// A level's end: kills per player.
@@ -454,6 +545,12 @@ enum View {
     /// Boss Rush: the boss and the clock, or the end card.
     Rush(crate::boss_rush::Banner),
     RushDone(crate::boss_rush::Card),
+    /// Weekly Challenge: the week's page, the dark page on the way there
+    /// (its name), the line over the fight, the end card.
+    Weekly(crate::weekly::Page),
+    WeeklyWay(String),
+    WeeklyFight(crate::weekly::Banner),
+    WeeklyDone(crate::weekly::Card),
     /// Gladiator's Trial: the pick card.
     Trial(crate::trial_card::CardScreen),
     /// Gladiator's Trial: everyone fell (waves cleared, best).
@@ -518,6 +615,22 @@ pub struct Score {
     pub result: Option<Option<u8>>,
     pub match_winner: Option<u8>,
     /// Both players are in.
+    pub ready: bool,
+}
+
+/// Team Fights as the screen shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TeamScore {
+    pub score: [u8; 2],
+    /// Fighters standing.
+    pub standing: [u8; 2],
+    pub round: u32,
+    /// Seconds left in the round.
+    pub left: u32,
+    /// The last round's, or the match's, winner.
+    pub result: Option<Option<u8>>,
+    pub match_winner: Option<u8>,
+    /// Rounds have begun.
     pub ready: bool,
 }
 
@@ -667,11 +780,25 @@ pub struct CoopMenu {
     /// The arena mix (places, weather, wave modifiers) of wave runs.
     pub mix: MixHandle,
     pub mix_opts: MixOpts,
+    /// Team Fights: the game side, and the setup last chosen.
+    pub teams: TeamHandle,
+    pub team_setup: TeamSetup,
+    /// Each player's side for the run just chosen.
+    pub sides: [u8; 4],
     picker: crate::trial_card::Picker,
     pub trial_best: u32,
     pub trial_records: Option<PathBuf>,
     /// The run is a Trial.
     trial_run: bool,
+    /// Online: this PC's player (0..3) while a shared game runs.
+    pub online_me: Option<usize>,
+    /// Online: what this player asks of the pick card (goes out with their
+    /// input, see `trial_card::Picker::online`).
+    pub trial_ask: u16,
+    /// The game's pause menu is up (the host says): the pick card lets the
+    /// buttons through, or nobody could close it.
+    pub paused: bool,
+    trial_log: bool,
     /// Arena Maker's own screens are up in place of this one.
     pub maker_up: bool,
     /// The run is an arena of its own (made, tried or played).
@@ -684,6 +811,12 @@ pub struct CoopMenu {
     /// while a rush is on).
     pub rush: crate::boss_rush::BossRush,
     pub level: Option<Level>,
+    /// Weekly Challenge, and whether any cheat is on (the host says:
+    /// F1's and the debug panel's).
+    pub weekly: crate::weekly::Weekly,
+    pub cheating: bool,
+    /// Its end card was left: its page comes up once the title is back.
+    weekly_back: bool,
 }
 
 /// Endless Arena's best wave from `endless.ini`.
@@ -711,6 +844,7 @@ impl CoopMenu {
         coop_look::lock(&look).parts = coop_look::AGRIPPA_ARMOUR;
         let trial = trial::install(m, modes.clone());
         let mix = arena_mix::install(m, modes.clone());
+        let teams = team_fights::install(m);
         let (tips, _) = sor_machine::arena_tips::install(m);
         CoopMenu {
             tips,
@@ -718,16 +852,26 @@ impl CoopMenu {
             trial,
             mix,
             mix_opts: MixOpts::default(),
+            teams,
+            team_setup: TeamSetup::default(),
+            sides: [team_fights::RED; 4],
             picker: crate::trial_card::Picker::default(),
             trial_best: 0,
             trial_records: None,
             trial_run: false,
+            online_me: None,
+            trial_ask: 0,
+            paused: false,
+            trial_log: std::env::var_os("SOR_TRIAL_LOG").is_some(),
             maker_up: false,
             maker_run: false,
             maker_begin: false,
             end_maker: false,
             rush: crate::boss_rush::BossRush::new(sor_machine::boss_rush::install(m)),
             level: None,
+            weekly: crate::weekly::Weekly::new(),
+            cheating: false,
+            weekly_back: false,
             stats,
             look,
             names: Default::default(),
@@ -853,11 +997,22 @@ impl CoopMenu {
             self.open = false;
             self.maker_up = false;
         }
+        if at_main && std::mem::take(&mut self.weekly_back) && self.offer.weekly {
+            self.open = true;
+            self.weekly.show();
+        }
+        self.weekly.open &= self.open;
         let mut take = false;
         if self.open && self.maker_up && self.assign.is_none() {
             // Arena Maker's screens have the input (`crate::arena_editor`).
             take = true;
             self.prev = pad.buttons;
+        } else if self.open && self.weekly.open {
+            take = true;
+            self.prev = pad.buttons;
+            if self.weekly.page_frame(pad.buttons, pointer, moved, clicked) == Some(crate::weekly::Pick::Fight) {
+                self.start_weekly();
+            }
         } else if self.open && self.chap.is_some() {
             take = true;
             let mut new = pad.buttons & !self.prev;
@@ -891,7 +1046,8 @@ impl CoopMenu {
             for d in devices {
                 let old = a.prev.iter().find(|(x, _)| *x == d.dev).map_or(d.buttons, |p| p.1);
                 let new = d.buttons & !old;
-                let (b, k) = assign_step(&mut a.seats, d, new, need);
+                let setup = (a.item == Item::TeamFights).then_some(&mut a.setup);
+                let (b, k) = assign_step(&mut a.seats, d, new, need, setup);
                 begin |= b;
                 back |= k;
             }
@@ -933,19 +1089,40 @@ impl CoopMenu {
         self.title.lock().unwrap_or_else(|e| e.into_inner()).hold = self.open;
         // Gladiator's Trial: the pick card takes player 1's buttons (and
         // every seated player's own device).
-        if self.trial_run && !self.open {
+        self.trial_ask = 0;
+        if self.online_names && self.session {
+            // Online the shared game says whether the run is a Trial.
+            self.trial_run = trial::lock(&self.trial).on;
+        }
+        if self.paused {
+            // The game stands still behind its pause menu.
+        } else if let (Some(me), true) = (self.online_me, self.trial_run && !self.open) {
+            self.trial_ask = self.picker.online(&self.trial, me, pad.buttons, pointer, moved, clicked);
+            take |= self.trial_ask != 0;
+        } else if self.trial_run && !self.open {
             let seats = self.chosen;
             take |= self.picker.frame(&self.trial, pad.buttons, devices, seats.as_ref(), pointer, moved, clicked);
         }
         if self.in_run && self.rush.on() {
             take |= self.rush.frame(self.level, pad.buttons);
         }
+        if self.in_run && self.weekly.on() {
+            let (mine, home) = self.weekly.frame(pad.buttons, self.cheating, pointer, moved, clicked);
+            take |= mine;
+            if home {
+                self.end_maker = true;
+                self.weekly_back = true;
+            }
+            self.maker_sky(self.weekly.sky());
+            arena_mix::lock(&self.mix).mods = self.weekly.mods();
+        }
         self.extras_frame();
         let card = if self.trial_run && self.in_run {
             let s = trial::lock(&self.trial);
             match s.over {
                 Some(w) => Some(View::TrialOver(w, self.trial_best)),
-                None => self.picker.view(&s, &self.colours).map(View::Trial),
+                None if self.paused => None,
+                None => self.picker.view(&s, &self.colours, self.online_me.map(|me| (me, &self.names))).map(View::Trial),
             }
         } else {
             None
@@ -956,8 +1133,12 @@ impl CoopMenu {
             View::Assign(a.view())
         } else if self.open && self.maker_up {
             View::None
+        } else if let Some(p) = self.weekly.page().filter(|_| self.open) {
+            View::Weekly(p)
         } else if self.open {
             View::Screen(self.cursor, p2_seated)
+        } else if self.session && self.weekly.way() {
+            View::WeeklyWay(self.weekly.name())
         } else if at_main && !words.is_empty() {
             View::Word(words)
         } else if let Some(v) = card {
@@ -966,6 +1147,10 @@ impl CoopMenu {
             View::RushDone(c)
         } else if let Some(b) = self.rush.banner().filter(|_| self.in_run) {
             View::Rush(b)
+        } else if let Some(c) = self.weekly.card().filter(|_| self.in_run) {
+            View::WeeklyDone(c)
+        } else if let Some(b) = self.weekly.banner().filter(|_| self.in_run) {
+            View::WeeklyFight(b)
         } else if let Some((r, _)) = self.results.filter(|_| self.in_run) {
             View::Results(r)
         } else if self.in_run && self.mode() == Mode::Waves {
@@ -975,6 +1160,17 @@ impl CoopMenu {
         } else if self.in_run && self.mode() == Mode::Versus {
             let m = self.modes.lock().unwrap_or_else(|e| e.into_inner());
             View::Versus(Score { score: m.score, fighters: m.fighters, round: m.round, result: m.round_result, match_winner: m.match_winner, ready: m.fighters >= 2 && m.round > 0 })
+        } else if self.in_run && self.mode() == Mode::Teams {
+            let t = team_fights::lock(&self.teams);
+            View::Teams(TeamScore {
+                score: t.score,
+                standing: t.standing,
+                round: t.round,
+                left: t.left.div_ceil(team_fights::TICKS),
+                result: t.result,
+                match_winner: t.match_winner,
+                ready: t.round > 0,
+            })
         } else {
             View::None
         };
@@ -992,6 +1188,13 @@ impl CoopMenu {
         }
     }
 
+    /// Online: the game is over and its players are back in the lobby.
+    pub fn online_over(&mut self) {
+        self.end_run();
+        self.open = false;
+        self.maker_up = false;
+    }
+
     /// A mode run ends: back to no mode, nothing kept but the records.
     fn end_run(&mut self) {
         self.in_run = false;
@@ -1007,7 +1210,10 @@ impl CoopMenu {
         }
         self.maker_run = false;
         self.rush.stop();
+        self.weekly.stop();
+        self.end_maker &= !self.weekly_back;
         arena_mix::lock(&self.mix).stop();
+        team_fights::lock(&self.teams).stop();
         coop_stats::lock(&self.stats).reset();
         self.modes.lock().unwrap_or_else(|e| e.into_inner()).reset();
         self.debug.lock().unwrap_or_else(|e| e.into_inner()).start = None;
@@ -1032,6 +1238,7 @@ impl CoopMenu {
         self.assign = None;
         self.chap = None;
         self.maker_up = false;
+        self.weekly.open = false;
         println!("reforged: co-op menu closed");
     }
 
@@ -1063,12 +1270,14 @@ impl CoopMenu {
         self.names = Default::default();
         self.chars = [0; 4];
         self.gear = [[0; 3]; 4];
+        self.team_setup = a.setup;
         for (k, s) in a.seats.iter().enumerate().take(4) {
             chosen[k] = Some(s.dev);
             self.names[k] = Some(s.name.clone());
             self.colours[k] = s.colour;
             self.chars[k] = s.ch;
             self.gear[k] = s.gear;
+            self.sides[k] = s.team;
             println!("reforged: co-op player {} = {} ({})", k + 1, s.name, COLOURS[s.colour as usize % COLOURS.len()].0);
         }
         self.chosen = Some(chosen);
@@ -1132,6 +1341,13 @@ impl CoopMenu {
         println!("reforged: arena maker: area {area:03x} starts");
     }
 
+    /// Weekly Challenge: the week's fight begins.
+    fn start_weekly(&mut self) {
+        if let Some((area, scene)) = self.weekly.start() {
+            self.start_maker(area, scene, false);
+        }
+    }
+
     /// The made arena's weather, footing included (every frame: it can be
     /// changed while the place is up).
     pub fn maker_sky(&mut self, sky: sor_machine::arena_file::Sky) {
@@ -1160,6 +1376,9 @@ impl CoopMenu {
             println!("reforged: chapter select opened");
             return;
         }
+        if item == Item::Weekly {
+            return self.weekly.show();
+        }
         if item == Item::ArenaMaker && !self.maker_up {
             self.maker_up = true;
             return;
@@ -1182,15 +1401,16 @@ impl CoopMenu {
         let mut seats = Vec::new();
         if let Some(d) = devices.iter().find(|d| d.buttons & (btn::CROSS | btn::START) != 0) {
             seats.push(Seat::new(d.dev, d.name.clone(), 1));
+            fix_row(&mut seats[0], 0, item == Item::TeamFights);
         }
         let prev = devices.iter().map(|d| (d.dev, d.buttons)).collect();
-        self.assign = Some(AssignScreen { item, seats, prev });
+        self.assign = Some(AssignScreen { item, seats, prev, setup: self.team_setup });
         println!("reforged: co-op assign screen for {}", item.name());
     }
 
     fn start(&mut self, item: Item) {
         match item {
-            Item::Back | Item::HostOnline | Item::JoinOnline | Item::Chapters | Item::ArenaMaker => return self.close(),
+            Item::Back | Item::HostOnline | Item::JoinOnline | Item::Chapters | Item::ArenaMaker | Item::Weekly => return self.close(),
             Item::Trial => {
                 self.modes.lock().unwrap_or_else(|e| e.into_inner()).mode = Mode::Waves;
                 self.debug.lock().unwrap_or_else(|e| e.into_inner()).start =
@@ -1214,6 +1434,14 @@ impl CoopMenu {
                 self.debug.lock().unwrap_or_else(|e| e.into_inner()).start =
                     Some(sor_machine::debug::Place { area: WAVES_AREA, ..Default::default() });
             }
+            Item::TeamFights => {
+                self.modes.lock().unwrap_or_else(|e| e.into_inner()).mode = Mode::Teams;
+                let mut t = team_fights::lock(&self.teams);
+                t.start(self.team_setup.place, self.team_setup.size, self.sides);
+                let p = t.place();
+                self.debug.lock().unwrap_or_else(|e| e.into_inner()).start =
+                    Some(sor_machine::debug::Place { area: p.area, scene: (p.scene != 0xff).then_some(p.scene as i16), ..Default::default() });
+            }
             Item::Versus => {
                 self.modes.lock().unwrap_or_else(|e| e.into_inner()).mode = Mode::Versus;
                 self.debug.lock().unwrap_or_else(|e| e.into_inner()).start =
@@ -1228,6 +1456,7 @@ impl CoopMenu {
             s.weather_on = self.mix_opts.weather;
             s.modifiers_on = self.mix_opts.modifiers;
             s.places = arena_mix::PLACES.to_vec();
+            s.test_env();
             s.start(seed);
         } else {
             arena_mix::lock(&self.mix).stop();
@@ -1242,7 +1471,7 @@ impl CoopMenu {
     fn extras_frame(&mut self) {
         // Wave runs start in the story's first arena: its tutorial boxes
         // stay closed there (F1 > Extras can show them).
-        self.tips.set(self.in_run && !self.arena_tips_shown && (self.mode() == Mode::Waves || self.maker_run));
+        self.tips.set(self.in_run && !self.arena_tips_shown && (matches!(self.mode(), Mode::Waves | Mode::Teams) || self.maker_run));
         let players = self.names.iter().filter(|n| n.is_some()).count().max(1) as u8;
         let (seq, last, total) = {
             let mut st = coop_stats::lock(&self.stats);
@@ -1253,7 +1482,7 @@ impl CoopMenu {
         };
         if seq != self.results_seq {
             self.results_seq = seq;
-            if self.extras.kills && self.in_run && self.mode() != Mode::Versus {
+            if self.extras.kills && self.in_run && !matches!(self.mode(), Mode::Versus | Mode::Teams) {
                 if let Some(kills) = last {
                     self.results = Some((Results { kills, total, players, colours: self.colours }, RESULTS_TICKS));
                 }
@@ -1271,6 +1500,15 @@ impl CoopMenu {
                     }
                 }
                 println!("reforged: endless arena best: {cleared} waves");
+            }
+        }
+        // Debug (SOR_TRIAL_LOG=1): what the Trial and the arena mix did
+        // (online, frames played again say it again).
+        let mut log = std::mem::take(&mut trial::lock(&self.trial).log);
+        log.append(&mut arena_mix::lock(&self.mix).log);
+        for l in log {
+            if self.trial_log {
+                println!("reforged: {l}");
             }
         }
         // Gladiator's Trial: its best run, kept as soon as it grows.
@@ -1295,9 +1533,13 @@ impl CoopMenu {
         // PC: drawing a tinted part leaves traces in the game's memory, so
         // one PC with colours and one without no longer matched.
         let on = if self.online_names { true } else { self.in_run && self.extras.colours };
+        let sides = self.team_sides();
         let mut lk = coop_look::lock(&self.look);
         for k in 0..4 {
-            lk.colour[k] = if on && self.names[k].is_some() { colour_rgb(self.colours[k]) } else { None };
+            lk.colour[k] = if let Some(s) = sides {
+                // Team Fights: always, or nobody knows who is who.
+                Some(TEAM_RGB[s[k] as usize & 1])
+            } else if on && self.names[k].is_some() { colour_rgb(self.colours[k]) } else { None };
         }
     }
 
@@ -1305,7 +1547,8 @@ impl CoopMenu {
     /// on with two or more players and the option is on.
     pub fn tags(&self) -> Vec<(usize, String, Rgba)> {
         let n = self.names.iter().filter(|n| n.is_some()).count();
-        if !self.in_run || !self.extras.tags || n < 2 {
+        let sides = self.team_sides();
+        if !self.in_run || !self.extras.tags || n < 2 && sides.is_none() {
             return Vec::new();
         }
         (0..4)
@@ -1315,9 +1558,23 @@ impl CoopMenu {
                     (Some(n), true) => n.clone(),
                     _ => format!("P{}", k + 1),
                 };
-                (k, tag, colour_rgba(self.colours[k]))
+                (k, tag, sides.map_or(colour_rgba(self.colours[k]), |s| team_rgba(s[k])))
             })
             .collect()
+    }
+
+    /// Team Fights on: each player's side.
+    fn team_sides(&self) -> Option<[u8; 4]> {
+        (self.in_run && self.mode() == Mode::Teams).then(|| team_fights::lock(&self.teams).team)
+    }
+
+    /// Team Fights: a mark over every computer fighter in their team's
+    /// colour: (the character, colour).
+    pub fn team_marks(&self) -> Vec<(u32, Rgba)> {
+        if self.team_sides().is_none() {
+            return Vec::new();
+        }
+        team_fights::lock(&self.teams).made.iter().map(|&(w, t)| (w, team_rgba(t))).collect()
     }
 
     /// A mode run (started from here or online) is on.
@@ -1325,7 +1582,7 @@ impl CoopMenu {
     /// number, what is drawn over the game).
     pub fn test_state(&self) -> (bool, bool, u32, &'static str) {
         // Boss Rush: the number of the boss being fought.
-        let wave = match self.rush.boss_no() {
+        let wave = match self.rush.boss_no().or_else(|| self.weekly.wave()) {
             Some(n) => n,
             None => self.modes.lock().unwrap_or_else(|e| e.into_inner()).wave,
         };
@@ -1336,10 +1593,15 @@ impl CoopMenu {
             View::Banner(..) => "wave banner",
             View::Chapters(_) => "chapter select",
             View::Versus(_) => "versus score",
+            View::Teams(_) => "team score",
             View::Assign(_) => "assign screen",
             View::Results(_) => "kills card",
             View::Rush(_) => "boss rush banner",
             View::RushDone(_) => "boss rush card",
+            View::Weekly(_) => "weekly page",
+            View::WeeklyWay(_) => "weekly way",
+            View::WeeklyFight(_) => "weekly banner",
+            View::WeeklyDone(_) => "weekly card",
             View::Trial(_) => "trial pick card",
             View::TrialOver(..) => "trial over card",
         };
@@ -1362,7 +1624,8 @@ impl CoopMenu {
     }
 
     /// Online, host: starts lobby mode `mode` (0 Story, 1 Survive, 2
-    /// Fight Each Other) as a new game on this PC; the players' names and
+    /// Fight Each Other, 5 Team Fights: `team_setup` and `sides` set
+    /// before) as a new game on this PC; the players' names and
     /// colours come from the lobby.
     pub fn start_online(&mut self, mode: u8, names: &[String], colours: &[u8], chars: &[u8], gear: &[[u8; 3]]) {
         self.online_seats(names, colours, chars, gear);
@@ -1370,6 +1633,8 @@ impl CoopMenu {
         let item = match mode {
             1 => Item::Survive,
             2 => Item::Versus,
+            crate::online_lobby::MODE_TEAMS => Item::TeamFights,
+            crate::online_lobby::MODE_TRIAL => Item::Trial,
             _ => Item::Story,
         };
         self.chosen = None;
@@ -1424,6 +1689,12 @@ impl CoopMenu {
                 v.hash(&mut h);
                 0x8000_0000 | (h.finish() as u32 & 0x3fff_ffff)
             }
+            View::Teams(v) => {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                v.hash(&mut h);
+                0x8000_0000 | (h.finish() as u32 & 0x3fff_ffff)
+            }
             View::Assign(a) => {
                 use std::hash::{Hash, Hasher};
                 let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -1448,6 +1719,18 @@ impl CoopMenu {
                 v.hash(&mut h);
                 0x2000_0000 | (h.finish() as u32 & 0x1fff_ffff)
             }
+            View::Weekly(_) | View::WeeklyWay(_) | View::WeeklyFight(_) | View::WeeklyDone(_) => {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                match &self.view {
+                    View::Weekly(v) => (0, v).hash(&mut h),
+                    View::WeeklyWay(v) => (1, v).hash(&mut h),
+                    View::WeeklyFight(v) => (2, v).hash(&mut h),
+                    View::WeeklyDone(v) => (3, v).hash(&mut h),
+                    _ => {}
+                }
+                0x3000_0000 | (h.finish() as u32 & 0x0fff_ffff)
+            }
             View::Trial(v) => {
                 use std::hash::{Hash, Hasher};
                 let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -1469,10 +1752,15 @@ impl CoopMenu {
             View::Banner(n, b, lines) => paint_banner(&self.fonts, w, h, *n, *b, lines),
             View::Chapters(v) => (paint_chapters(&self.fonts, w, h, v), 0, 0),
             View::Versus(v) => paint_versus(&self.fonts, w, h, *v),
+            View::Teams(v) => paint_teams(&self.fonts, w, h, *v),
             View::Assign(a) => (paint_assign(&self.fonts, w, h, a), 0, 0),
             View::Results(r) => paint_results(&self.fonts, w, h, *r),
             View::Rush(b) => crate::boss_rush::paint_banner(&self.fonts, w, h, b),
             View::RushDone(v) => (crate::boss_rush::paint_card(&self.fonts, w, h, v), 0, 0),
+            View::Weekly(v) => (crate::weekly::paint_page(&self.fonts, w, h, v), 0, 0),
+            View::WeeklyWay(n) => (crate::weekly::paint_way(&self.fonts, w, h, n), 0, 0),
+            View::WeeklyFight(b) => crate::weekly::paint_banner(&self.fonts, w, h, b),
+            View::WeeklyDone(v) => (crate::weekly::paint_card(&self.fonts, w, h, v), 0, 0),
             View::Trial(v) => (crate::trial_card::paint(&self.fonts, w, h, v), 0, 0),
             View::TrialOver(n, b) => {
                 let (head, sub) = crate::trial_card::over_text(*n, *b);
@@ -1533,8 +1821,8 @@ pub(crate) fn shadowed(c: &mut Canvas, f: &Fonts, face: Face, size: f32, cx: f32
 
 fn paint_screen(f: &Fonts, w: u32, h: u32, items: &[Item], cursor: usize, p2: bool) -> Canvas {
     let (head_y, list_y, step) = layout(items.len());
-    let solo = items.iter().any(|i| matches!(i, Item::Endless | Item::Chapters | Item::BossRush | Item::Trial | Item::ArenaMaker));
-    let solo_only = items.iter().any(|i| matches!(i, Item::Endless | Item::Chapters | Item::BossRush));
+    let solo = items.iter().any(|i| matches!(i, Item::Endless | Item::Weekly | Item::Chapters | Item::BossRush | Item::Trial | Item::ArenaMaker | Item::TeamFights));
+    let solo_only = items.iter().any(|i| matches!(i, Item::Endless | Item::Weekly | Item::Chapters | Item::BossRush));
     let coop = items.contains(&Item::Story);
     let head = if solo { "More Modes" } else { "Co-op" };
     let mut c = Canvas::new(w, h);
@@ -1555,7 +1843,7 @@ fn paint_screen(f: &Fonts, w: u32, h: u32, items: &[Item], cursor: usize, p2: bo
         let y = hf * (list_y + step * i as f32) + hf * 0.015;
         // Solo and co-op entries: a small label left of each group's first.
         let group = match item {
-            Item::Endless | Item::Chapters | Item::BossRush if i == 0 && coop => Some("Solo"),
+            Item::Endless | Item::Weekly | Item::Chapters | Item::BossRush if i == 0 && coop => Some("Solo"),
             Item::Trial if coop || solo_only => Some("Trial"),
             Item::ArenaMaker => Some("Build"),
             Item::Story if solo => Some("Co-op"),
@@ -1580,7 +1868,7 @@ fn paint_screen(f: &Fonts, w: u32, h: u32, items: &[Item], cursor: usize, p2: bo
     let note_y = hf * (list_y + step * items.len() as f32) + hf * 0.02;
     let item = items.get(cursor).copied().unwrap_or(Item::Back);
     shadowed(&mut c, f, Face::Belleza, hf * 0.03, cx, note_y, item.blurb(), NOTE);
-    if matches!(item, Item::Story | Item::Survive | Item::Versus) {
+    if matches!(item, Item::Story | Item::Survive | Item::Versus | Item::TeamFights) {
         let p2_text = if p2 { "Player 2 is ready" } else { "Next: choose who plays with which controller or the keyboard" };
         shadowed(&mut c, f, Face::Belleza, hf * 0.028, cx, hf * 0.9, p2_text, if p2 { GOLD } else { DIM });
     }
@@ -1720,7 +2008,7 @@ fn paint_assign(f: &Fonts, w: u32, h: u32, a: &AssignView) -> Canvas {
     for k in 0..4 {
         let x = cx - total / 2.0 + k as f32 * (cw + gap);
         let name = a.names[k].as_deref();
-        let edge = if name.is_some() { [GOLD[0], GOLD[1], GOLD[2], 0.9] } else { [OFF[0], OFF[1], OFF[2], 0.5] };
+        let edge = if name.is_some() && a.item == Item::TeamFights { team_rgba(a.teams[k]) } else if name.is_some() { [GOLD[0], GOLD[1], GOLD[2], 0.9] } else { [OFF[0], OFF[1], OFF[2], 0.5] };
         c.rect(x, top, cw, ch, if name.is_some() { [0.16, 0.12, 0.07, 0.85] } else { [0.06, 0.05, 0.04, 0.7] });
         let t = (hf * 0.003).max(1.0);
         c.line((x, top), (x + cw, top), t, edge);
@@ -1737,10 +2025,12 @@ fn paint_assign(f: &Fonts, w: u32, h: u32, a: &AssignView) -> Canvas {
                 }
                 shadowed(&mut c, f, Face::Belleza, size, mid, top + ch * 0.33, n, GOLD);
                 let ci = a.colours[k];
+                let size = a.setup.size.to_string();
                 let col = colour_rgba(ci);
                 // The rows: the highlighted one in gold between arrows.
-                let rows = rows_of(k);
-                let step = ch * 0.085;
+                let teams = a.item == Item::TeamFights;
+                let rows = rows_of(k, teams);
+                let step = ch * if rows.len() > 5 { 0.074 } else { 0.085 };
                 let y0 = top + ch * 0.44;
                 for (i, &r) in rows.iter().enumerate() {
                     let y = y0 + step * i as f32;
@@ -1748,6 +2038,9 @@ fn paint_assign(f: &Fonts, w: u32, h: u32, a: &AssignView) -> Canvas {
                     let value = match r {
                         0 => COLOURS[ci as usize % COLOURS.len()].0,
                         1 => char_name(k, a.chars[k]),
+                        ROW_TEAM => TEAM_NAMES[a.teams[k] as usize & 1],
+                        ROW_SIZE => size.as_str(),
+                        ROW_PLACE => a.setup.place_name(),
                         _ => {
                             let g = (r - 2) as usize;
                             GEAR_NAMES[g][a.gear[k][g] as usize % GEAR_NAMES[g].len()]
@@ -1766,7 +2059,8 @@ fn paint_assign(f: &Fonts, w: u32, h: u32, a: &AssignView) -> Canvas {
                     }
                     let vx = x + cw * 0.67;
                     shadowed(&mut c, f, Face::Belleza, vsize, vx, y, value, if on { GOLD } else { LIT });
-                    if r == 0 {
+                    if r == 0 || r == ROW_TEAM {
+                        let col = if r == 0 { col } else { team_rgba(a.teams[k]) };
                         c.rect(x + cw * 0.3, y - step * 0.42, cw * 0.05, step * 0.5, [col[0], col[1], col[2], 0.95]);
                     }
                     if on {
@@ -1782,6 +2076,9 @@ fn paint_assign(f: &Fonts, w: u32, h: u32, a: &AssignView) -> Canvas {
                 shadowed(&mut c, f, Face::Belleza, hf * 0.026, mid, top + ch * 0.62, "or Space to join", NOTE);
             }
         }
+    }
+    if a.item == Item::TeamFights {
+        shadowed(&mut c, f, Face::Belleza, hf * 0.03, cx, hf * 0.745, &lineup_text(a), NOTE);
     }
     let need = if a.item == Item::Versus { 2 } else { 1 };
     let (text, col) = if a.ready {
@@ -1869,6 +2166,67 @@ fn paint_versus(f: &Fonts, w: u32, h: u32, v: Score) -> (Canvas, u32, u32) {
     (c, x.max(0.0) as u32, (hf * 0.02) as u32)
 }
 
+pub(crate) fn team_rgba(t: u8) -> Rgba {
+    let c = TEAM_RGB[t as usize & 1];
+    [c[0], c[1], c[2], 1.0]
+}
+
+/// The two sides in words: "Red: 1 player, 3 gladiators   Blue: ...".
+fn lineup_text(a: &AssignView) -> String {
+    let have = |t: u8| (0..4).filter(|&k| a.names[k].is_some() && a.teams[k] == t).count();
+    let n = (a.setup.size as usize).max(have(0)).max(have(1));
+    let side = |t: u8| {
+        let (p, g) = (have(t), n - have(t));
+        let part = |n: usize, word: &str| (n > 0).then(|| format!("{n} {word}{}", if n == 1 { "" } else { "s" }));
+        format!("{}: {}", TEAM_NAMES[t as usize], [part(p, "player"), part(g, "computer gladiator")].into_iter().flatten().collect::<Vec<_>>().join(" + "))
+    };
+    format!("{}     {}", side(0), side(1))
+}
+
+/// Team Fights: the rounds won, who still stands and the time left, top
+/// middle; a round's or the match's result across the middle.
+fn paint_teams(f: &Fonts, w: u32, h: u32, v: TeamScore) -> (Canvas, u32, u32) {
+    let (wf, hf) = (w as f32, h as f32);
+    let big = match (v.match_winner, v.result) {
+        (Some(t), _) => Some((format!("{} wins the match!", TEAM_NAMES[t as usize & 1]), team_rgba(t), 0.085)),
+        (None, Some(Some(t))) => Some((format!("{} wins the round", TEAM_NAMES[t as usize & 1]), team_rgba(t), 0.065)),
+        (None, Some(None)) => Some(("A draw: no point".to_string(), GOLD, 0.065)),
+        _ => None,
+    };
+    // Small while nobody has won: it is painted again every second.
+    let cw = (hf * if big.is_some() { 1.3 } else { 0.8 }).min(wf).max(1.0);
+    let ch = (hf * if big.is_some() { 0.62 } else { 0.18 }).max(1.0);
+    let mut c = Canvas::new(cw.ceil() as u32, ch.ceil() as u32);
+    let cx = cw / 2.0;
+    let top = hf * 0.06;
+    if v.ready {
+        let size = hf * 0.05;
+        shadowed(&mut c, f, Face::Cinzel, size, cx, top, &format!("{}  \u{2013}  {}", v.score[0], v.score[1]), GOLD);
+        for t in [0usize, 1] {
+            let s = if t == 0 { -1.0 } else { 1.0 };
+            let col = team_rgba(t as u8);
+            shadowed(&mut c, f, Face::Cinzel, size * 0.72, cx + s * hf * 0.17, top - size * 0.05, TEAM_NAMES[t], col);
+            // One bar for each fighter standing.
+            let n = v.standing[t].min(12) as f32;
+            let (bw, gap) = (hf * 0.009, hf * 0.015);
+            for i in 0..n as u32 {
+                let x = cx + s * hf * 0.17 + (i as f32 - (n - 1.0) / 2.0) * gap - bw / 2.0;
+                c.rect(x - 1.0, top + size * 0.32 - 1.0, bw + 2.0, size * 0.4 + 2.0, SHADOW);
+                c.rect(x, top + size * 0.32, bw, size * 0.4, col);
+            }
+        }
+        shadowed(&mut c, f, Face::Belleza, size * 0.5, cx, top + size * 0.72, &format!("Round {}   {}:{:02}", v.round, v.left / 60, v.left % 60), NOTE);
+    } else {
+        shadowed(&mut c, f, Face::Belleza, hf * 0.03, cx, top, "Red against Blue: get ready", NOTE);
+    }
+    if let Some((t, col, size)) = big {
+        shadowed(&mut c, f, Face::Cinzel, hf * size, cx, ch * 0.62, &t, col);
+    }
+    let x = (wf - cw) / 2.0;
+    // (Below the end of the game's life bar.)
+    (c, x.max(0.0) as u32, (hf * 0.055) as u32)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1884,46 +2242,71 @@ mod tests {
     fn assign_seats_join_move_leave_begin() {
         let kb = DevIn { dev: Device::Keyboard, name: "Keyboard".into(), buttons: 0 };
         let mut seats = Vec::new();
-        assert_eq!(assign_step(&mut seats, &kb, btn::CROSS, 2), (false, false));
+        assert_eq!(assign_step(&mut seats, &kb, btn::CROSS, 2, None), (false, false));
         assert_eq!(seats.len(), 1);
         // One player is not enough for Fight Each Other.
-        assert_eq!(assign_step(&mut seats, &kb, btn::START, 2), (false, false));
+        assert_eq!(assign_step(&mut seats, &kb, btn::START, 2, None), (false, false));
         let pad = DevIn { dev: Device::Pad(crate::gamepad::Active::Sony(7)), name: "DualSense".into(), buttons: 0 };
-        assign_step(&mut seats, &pad, btn::CROSS, 2);
+        assign_step(&mut seats, &pad, btn::CROSS, 2, None);
         assert_eq!(seats[1].dev, pad.dev);
         assert_eq!(seats[1].colour, 2, "second seat gets the next free colour");
-        assign_step(&mut seats, &pad, btn::RIGHT, 2);
+        assign_step(&mut seats, &pad, btn::RIGHT, 2, None);
         assert_eq!(seats[1].colour, 3, "row 0: colour");
-        assign_step(&mut seats, &pad, btn::SQUARE, 2);
+        assign_step(&mut seats, &pad, btn::SQUARE, 2, None);
         assert_eq!(seats[1].ch, 1, "Square: the next character");
-        assign_step(&mut seats, &pad, btn::DOWN, 2);
-        assign_step(&mut seats, &pad, btn::LEFT, 2);
-        assign_step(&mut seats, &pad, btn::LEFT, 2);
+        assign_step(&mut seats, &pad, btn::DOWN, 2, None);
+        assign_step(&mut seats, &pad, btn::LEFT, 2, None);
+        assign_step(&mut seats, &pad, btn::LEFT, 2, None);
         assert_eq!(seats[1].ch, CHARACTERS.len() as u8 - 1, "Left goes back (wrapping)");
-        assign_step(&mut seats, &pad, btn::DOWN, 2);
-        assign_step(&mut seats, &pad, btn::RIGHT, 2);
-        assign_step(&mut seats, &pad, btn::RIGHT, 2);
+        assign_step(&mut seats, &pad, btn::DOWN, 2, None);
+        assign_step(&mut seats, &pad, btn::RIGHT, 2, None);
+        assign_step(&mut seats, &pad, btn::RIGHT, 2, None);
         assert_eq!(seats[1].gear, [2, 0, 0], "helmet row");
-        assign_step(&mut seats, &pad, btn::UP, 2);
-        assign_step(&mut seats, &pad, btn::UP, 2);
-        assign_step(&mut seats, &pad, btn::UP, 2);
-        assign_step(&mut seats, &pad, btn::RIGHT, 2);
+        assign_step(&mut seats, &pad, btn::UP, 2, None);
+        assign_step(&mut seats, &pad, btn::UP, 2, None);
+        assign_step(&mut seats, &pad, btn::UP, 2, None);
+        assign_step(&mut seats, &pad, btn::RIGHT, 2, None);
         assert_eq!(seats[1].gear, [2, 0, 1], "rows wrap: shield");
-        assign_step(&mut seats, &kb, btn::UP, 2);
-        assign_step(&mut seats, &kb, btn::UP, 2);
+        assign_step(&mut seats, &kb, btn::UP, 2, None);
+        assign_step(&mut seats, &kb, btn::UP, 2, None);
         assert_eq!(seats[0].row, 3, "player 1 has no character row");
-        assign_step(&mut seats, &pad, btn::DOWN, 2);
-        assign_step(&mut seats, &pad, btn::DOWN, 2);
+        assign_step(&mut seats, &pad, btn::DOWN, 2, None);
+        assign_step(&mut seats, &pad, btn::DOWN, 2, None);
         assert_eq!(seats[1].row, 1);
-        assign_step(&mut seats, &pad, btn::L1, 2);
+        assign_step(&mut seats, &pad, btn::L1, 2, None);
         assert_eq!(seats[0].dev, pad.dev);
         assert_eq!(seats[0].colour, 3, "the colour moves with the seat");
         assert_eq!(seats[0].row, 0, "no character row as player 1");
-        assert_eq!(assign_step(&mut seats, &kb, btn::START, 2), (true, false));
-        assign_step(&mut seats, &pad, btn::CIRCLE, 2);
-        assign_step(&mut seats, &kb, btn::CIRCLE, 2);
+        assert_eq!(assign_step(&mut seats, &kb, btn::START, 2, None), (true, false));
+        assign_step(&mut seats, &pad, btn::CIRCLE, 2, None);
+        assign_step(&mut seats, &kb, btn::CIRCLE, 2, None);
         assert!(seats.is_empty());
-        assert_eq!(assign_step(&mut seats, &kb, btn::CIRCLE, 2), (false, true));
+        assert_eq!(assign_step(&mut seats, &kb, btn::CIRCLE, 2, None), (false, true));
+    }
+
+    /// Team Fights' cards: sides for everyone, the setup on player 1's.
+    #[test]
+    fn team_cards() {
+        let kb = DevIn { dev: Device::Keyboard, name: "Keyboard".into(), buttons: 0 };
+        let pad = DevIn { dev: Device::Pad(crate::gamepad::Active::Sony(7)), name: "DualSense".into(), buttons: 0 };
+        let (mut seats, mut t) = (Vec::new(), TeamSetup::default());
+        assign_step(&mut seats, &kb, btn::CROSS, 1, Some(&mut t));
+        assign_step(&mut seats, &pad, btn::CROSS, 1, Some(&mut t));
+        assert!(seats.iter().all(|s| s.row == ROW_TEAM && s.team == 0));
+        assign_step(&mut seats, &pad, btn::RIGHT, 1, Some(&mut t));
+        assert_eq!(seats[1].team, 1);
+        assign_step(&mut seats, &kb, btn::DOWN, 1, Some(&mut t));
+        for want in [5, 6, 1, 2] {
+            assign_step(&mut seats, &kb, btn::RIGHT, 1, Some(&mut t));
+            assert_eq!(t.size, want);
+        }
+        assign_step(&mut seats, &kb, btn::DOWN, 1, Some(&mut t));
+        assign_step(&mut seats, &kb, btn::LEFT, 1, Some(&mut t));
+        assert_eq!(t.place as usize, sor_machine::arena_maker::PLACES.len() - 1);
+        // As player 2 the setup rows are gone; the side stays.
+        assign_step(&mut seats, &kb, btn::R1, 1, Some(&mut t));
+        assert_eq!((seats[1].dev, seats[1].row, seats[1].team, seats[0].team), (kb.dev, ROW_TEAM, 0, 1));
+        assert_eq!(assign_step(&mut seats, &pad, btn::START, 1, Some(&mut t)), (true, false));
     }
 
     #[test]
@@ -1952,17 +2335,22 @@ mod tests {
     #[test]
     fn offer_lists_and_word() {
         assert_eq!(Offer::default().items().first(), Some(&Item::Story));
-        let solo = Offer { coop: false, endless: true, chapters: false, trial: false, rush: false, maker: false };
+        let solo = Offer { coop: false, endless: true, weekly: false, chapters: false, trial: false, rush: false, maker: false, teams: false };
         assert_eq!(solo.items(), vec![Item::Endless, Item::Back]);
         let rush = Offer { endless: false, rush: true, ..solo };
         assert_eq!(rush.items(), vec![Item::BossRush, Item::Back]);
         assert!(rush.any() && rush.solo());
+        let weekly = Offer { endless: false, weekly: true, ..solo };
+        assert_eq!(weekly.items(), vec![Item::Weekly, Item::Back]);
+        assert!(weekly.any() && weekly.solo());
         assert!(!Offer { rush: false, ..rush }.any());
+        let teams = Offer { coop: true, teams: true, ..solo };
+        assert_eq!(teams.items()[3..6], [Item::Versus, Item::TeamFights, Item::HostOnline]);
     }
 
     #[test]
     fn pointer_hits_each_line() {
-        for n in [4, 6, 8, 10] {
+        for n in [4, 6, 8, 10, 11, 12] {
             let (_, y0, st) = layout(n);
             for i in 0..n {
                 assert_eq!(hit((0.5, y0 + st * i as f32), n), Some(i));
@@ -1971,7 +2359,7 @@ mod tests {
             assert_eq!(hit((0.5, y0 - st), n), None);
         }
         // Everything fits above the note line with all entries.
-        let n = Offer { coop: true, endless: true, chapters: true, trial: true, rush: true, maker: true }.items().len();
+        let n = Offer { coop: true, endless: true, weekly: true, chapters: true, trial: true, rush: true, maker: true, teams: true }.items().len();
         let (_, y0, st) = layout(n);
         assert!(y0 + st * (n as f32) < 0.85);
     }
@@ -1991,11 +2379,11 @@ mod tests {
             e.write_header().unwrap().write_image_data(&c.bytes()).unwrap();
         };
         let coop = Offer::default().items();
-        let all = Offer { coop: true, endless: true, chapters: true, trial: true, rush: true, maker: true }.items();
+        let all = Offer { coop: true, endless: true, weekly: true, chapters: true, trial: true, rush: true, maker: true, teams: true }.items();
         save(&paint_screen(&f, sw, sh, &coop, 1, false), "coop-screen.png");
         save(&paint_screen(&f, sw, sh, &coop, 0, true), "coop-screen-p2.png");
         save(&paint_screen(&f, sw, sh, &all, 0, false), "more-modes.png");
-        save(&paint_screen(&f, sw, sh, &Offer { coop: false, endless: true, chapters: true, trial: true, rush: true, maker: true }.items(), 2, false), "more-modes-solo.png");
+        save(&paint_screen(&f, sw, sh, &Offer { coop: false, endless: true, weekly: true, chapters: true, trial: true, rush: true, maker: true, teams: true }.items(), 2, false), "more-modes-solo.png");
         save(&paint_over(&f, sw, sh, "Trial over: 7 waves cleared", "A new best!").0, "trial-over.png");
         save(&paint_banner(&f, sw, sh, 7, Some(12), &[]).0, "endless-banner.png");
         let mix: Vec<String> = ["The Arena: the siege engines", "Snow", "Twice the gladiators", "Burning blades: every blow sets fire"].map(String::from).to_vec();
@@ -2012,7 +2400,13 @@ mod tests {
         save(&paint_versus(&f, sw, sh, Score { result: None, ..v }).0, "versus-score.png");
         save(&paint_versus(&f, sw, sh, Score { score: [1, 2, 0, 1], fighters: 4, result: Some(Some(1)), ..v }).0, "versus-4.png");
         let names = [Some("Keyboard".to_string()), Some("DualSense".to_string()), Some("Xbox Wireless Controller".to_string()), None];
-        save(&paint_assign(&f, sw, sh, &AssignView { item: Item::Versus, names, colours: [1, 2, 4, 0], chars: [0, 9, 4, 0], gear: [[1, 2, 1], [2, 0, 0], [3, 1, 1], [0; 3]], rows: [0, 2, 1, 0], ready: true }), "coop-assign.png");
+        save(&paint_assign(&f, sw, sh, &AssignView { item: Item::Versus, names, colours: [1, 2, 4, 0], chars: [0, 9, 4, 0], gear: [[1, 2, 1], [2, 0, 0], [3, 1, 1], [0; 3]], rows: [0, 2, 1, 0], teams: [0; 4], setup: TeamSetup::default(), ready: true }), "coop-assign.png");
+        let names = [Some("Keyboard".to_string()), Some("DualSense".to_string()), Some("Xbox Wireless Controller".to_string()), None];
+        save(&paint_assign(&f, sw, sh, &AssignView { item: Item::TeamFights, names, colours: [1, 2, 4, 0], chars: [0, 9, 4, 0], gear: [[1, 2, 1], [2, 0, 0], [3, 1, 1], [0; 3]], rows: [7, 5, 1, 0], teams: [0, 0, 1, 0], setup: TeamSetup { size: 5, place: 4 }, ready: true }), "team-assign.png");
+        let t = TeamScore { score: [2, 1], standing: [3, 2], round: 4, left: 83, result: None, match_winner: None, ready: true };
+        save(&paint_teams(&f, sw, sh, t).0, "team-score.png");
+        save(&paint_teams(&f, sw, sh, TeamScore { result: Some(Some(1)), ..t }).0, "team-round.png");
+        save(&paint_teams(&f, sw, sh, TeamScore { result: Some(Some(0)), match_winner: Some(0), score: [3, 1], ..t }).0, "team-match.png");
         let r = Results { kills: [7, 4, 9, 0], total: [21, 15, 19, 0], players: 3, colours: [1, 2, 3, 0] };
         save(&paint_results(&f, sw, sh, r).0, "coop-results.png");
         save(&paint_results(&f, sw, sh, Results { players: 2, ..r }).0, "coop-results-2.png");

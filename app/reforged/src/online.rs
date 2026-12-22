@@ -248,6 +248,13 @@ pub struct Online {
     /// said last (told once).
     router: Option<sor_net::upnp::PortOpener>,
     router_told: Option<sor_net::upnp::RouterState>,
+    /// The game ended and the lobby is up again: the game thread puts this
+    /// PC's own title (or game) back.
+    pub home: bool,
+    /// A game just begun from the lobby: the shared frames run so far,
+    /// until it has something to show (the lobby stays in view: this PC's
+    /// last picture is still its old title).
+    pub fresh: Option<u32>,
 }
 
 fn seats_empty() -> Vec<Option<Seat>> {
@@ -294,8 +301,8 @@ impl Online {
         o.listener = Some(l);
         o.udp = lobby_udp(port);
         let mut seats = seats_empty();
-        seats[0] = Some(Seat { name: o.name.clone(), colour: free_colour(&seats, colours), character: 0, gear: [0; 3], away: false, udp: None });
-        o.lobby = LobbyState { seats, mode: 0, starting: false };
+        seats[0] = Some(Seat { name: o.name.clone(), colour: free_colour(&seats, colours), character: 0, gear: [0; 3], team: 0, away: false, udp: None });
+        o.lobby = LobbyState { seats, mode: 0, ..Default::default() };
         // Steam (when it runs): friends behind routers that let nothing in
         // can join through it.
         match sor_net::relay::start() {
@@ -379,7 +386,7 @@ impl Online {
             links: Vec::new(),
             listener: None,
             pending: Vec::new(),
-            lobby: LobbyState { seats: seats_empty(), mode: 0, starting: false },
+            lobby: LobbyState { seats: seats_empty(), mode: 0, ..Default::default() },
             dirty: true,
             udp: None,
             punched: None,
@@ -409,6 +416,8 @@ impl Online {
             // friend's for the game (and for hosting if the host leaves).
             router: ROUTER.load(std::sync::atomic::Ordering::Relaxed).then(|| sor_net::upnp::PortOpener::start(port)),
             router_told: None,
+            home: false,
+            fresh: None,
         }
     }
 
@@ -686,6 +695,51 @@ impl Online {
         }
     }
 
+    /// The lobby is what's on screen, not the shared game.
+    pub fn home_screen(&self) -> bool {
+        self.fresh.is_some() || !matches!(self.phase, Phase::Playing | Phase::Regroup)
+    }
+
+    /// Host: the game has gone back to its title: everyone to the lobby.
+    pub fn to_lobby(&mut self) {
+        if !self.host || !self.playing() {
+            return;
+        }
+        // Seats kept for players who dropped out are free again.
+        for s in self.lobby.seats.iter_mut() {
+            if s.as_ref().is_some_and(|s| s.away) {
+                *s = None;
+            }
+        }
+        for (_, l) in self.links.iter_mut() {
+            let _ = l.send(&Msg::ToLobby);
+        }
+        self.lobby_again();
+    }
+
+    /// The session is over, the connections stay: as before it began.
+    fn lobby_again(&mut self) {
+        println!("reforged: online: the game is over: back to the lobby");
+        self.net = None;
+        self.config = None;
+        self.settings = None;
+        self.regroup = false;
+        self.lobby.starting = false;
+        self.told_gone.clear();
+        self.told_shaky.clear();
+        self.began = None;
+        self.want_have = false;
+        self.basis = None;
+        self.desyncs_seen = 0;
+        self.last_resync = None;
+        self.udp = lobby_udp(self.port);
+        self.phase = Phase::Lobby;
+        self.dirty = true;
+        self.home = true;
+        self.fresh = None;
+        self.notes.push("Back in the lobby".into());
+    }
+
     /// Host: hands the running game over again (someone came back, or
     /// dropped out while it was being sent). Everyone else stops and waits.
     fn regroup_all(&mut self, why: &str, newcomer: Option<u8>) {
@@ -801,7 +855,7 @@ impl Online {
                         }
                         continue;
                     }
-                    self.lobby.seats[slot] = Some(Seat { name: name.clone(), colour, character: 0, gear: [0; 3], away: false, udp });
+                    self.lobby.seats[slot] = Some(Seat { name: name.clone(), colour, character: 0, gear: [0; 3], team: 0, away: false, udp });
                     self.links.push((slot as u8, p.link));
                     self.dirty = true;
                     self.notes.push(format!("{name} joined the lobby"));
@@ -879,6 +933,12 @@ impl Online {
                         self.dirty = true;
                     }
                 }
+                Msg::SetTeam { team } if self.host => {
+                    if let Some(Some(seat)) = self.lobby.seats.get_mut(slot as usize) {
+                        seat.team = team & 1;
+                        self.dirty = true;
+                    }
+                }
                 Msg::SetCharacter { character } if self.host => {
                     if let Some(Some(seat)) = self.lobby.seats.get_mut(slot as usize) {
                         seat.character = character;
@@ -903,6 +963,7 @@ impl Online {
                     self.phase = Phase::Regroup;
                     self.notes.push(format!("{why}: the game pauses while they load in"));
                 }
+                Msg::ToLobby if !self.host => self.lobby_again(),
                 Msg::Prepare if !self.host => self.want_have = true,
                 Msg::Desync { frame } if self.host => self.resync(&format!("player {} saw the games drift apart at frame {frame}", slot + 1)),
                 Msg::Go { config, peers, snapshot, slot } if !self.host => match sor_net::delta::decode(&snapshot, self.basis.as_deref().unwrap_or(&[])) {
@@ -1048,6 +1109,27 @@ impl Online {
         }
     }
 
+    /// This player's other side (Team Fights).
+    pub fn swap_team(&mut self) {
+        let me = self.me;
+        let Some(Some(s)) = self.lobby.seats.get_mut(me) else { return };
+        s.team = 1 - (s.team & 1);
+        let team = s.team;
+        if self.host {
+            self.dirty = true;
+        } else if let Some((_, l)) = self.links.first_mut() {
+            let _ = l.send(&Msg::SetTeam { team });
+        }
+    }
+
+    /// Host: Team Fights' fighters a side and arena.
+    pub fn set_teams(&mut self, size: u8, place: u8) {
+        if self.host && (self.lobby.team_size, self.lobby.team_place) != (size, place) {
+            (self.lobby.team_size, self.lobby.team_place) = (size, place);
+            self.dirty = true;
+        }
+    }
+
     /// Host: the mode picked in the lobby.
     pub fn set_mode(&mut self, mode: u8) {
         if self.host && self.lobby.mode != mode {
@@ -1088,6 +1170,9 @@ impl Online {
             mode: self.lobby.mode,
             chars: o.iter().map(|(_, s)| s.character).collect(),
             gear: o.iter().map(|(_, s)| s.gear).collect(),
+            teams: o.iter().map(|(_, s)| s.team & 1).collect(),
+            team_size: self.lobby.team_size,
+            team_place: self.lobby.team_place,
         }
     }
 
@@ -1176,6 +1261,7 @@ impl Online {
                     self.notes.push(format!("Playing with {}", names.join(", ")));
                 }
                 self.net = Some(g);
+                self.fresh = (!self.regroup).then_some(0);
                 self.regroup = false;
                 self.lobby.starting = false;
                 self.told_gone.clear();
@@ -1224,6 +1310,7 @@ impl Online {
             l.send(&Msg::Ready)?;
         }
         self.notes.push(format!("Playing as player {}", self.me + 1));
+        self.fresh = self.config.is_none().then_some(0);
         self.config = Some(config);
         self.net = Some(g);
         self.told_gone.clear();
@@ -1293,7 +1380,12 @@ impl Online {
         let net = self.net.as_mut()?;
         match net.step(boot, &[(me, input)]) {
             Ok(s) if s.outs.is_empty() => None,
-            Ok(s) => Some(s.outs),
+            Ok(s) => {
+                if let Some(n) = self.fresh.as_mut() {
+                    *n += s.outs.len() as u32;
+                }
+                Some(s.outs)
+            }
             Err(e) => {
                 self.ended = Some(format!("Online game stopped: {e}"));
                 None
@@ -1346,6 +1438,48 @@ mod tests {
     /// Four PCs on this one: a host and three friends meet in the lobby,
     /// change names and colours, the host begins, the game goes to all,
     /// and everyone ends up playing with everyone.
+    /// The game ends (Quit): everyone is back in the lobby on the same
+    /// connection, and another game can begin from there.
+    #[test]
+    fn back_to_the_lobby_and_again() {
+        let port = 48000 + (std::process::id() % 1000) as u16;
+        let mut host = Online::host(port, "Titus", 9).unwrap();
+        let mut friend = Online::join("127.0.0.1", port, "Marcus").unwrap();
+        friend.port = port + 1;
+        let spin = |host: &mut Online, friend: &mut Online, until: &dyn Fn(&Online, &Online) -> bool| {
+            let end = Instant::now() + std::time::Duration::from_secs(20);
+            while !until(host, friend) {
+                assert!(Instant::now() < end, "timed out: host {} / friend {}", host.status(), friend.status());
+                for o in [&mut *host, &mut *friend] {
+                    o.poll(9);
+                    if o.want_have {
+                        o.send_have(&[]);
+                    }
+                    assert!(o.ended.is_none(), "{:?}", o.ended);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        let udp = |h: &Online| h.lobby.seats[1].as_ref().is_some_and(|s| s.udp.is_some());
+        for round in 0..2 {
+            spin(&mut host, &mut friend, &|h, f| h.seated() == 2 && f.seated() == 2 && matches!(f.phase, Phase::Lobby) && !f.lobby.starting && udp(h));
+            host.begin();
+            let start = pack_start(b"the game", b"fe", &NetSettings::default());
+            host.send_game(start.clone(), 0);
+            spin(&mut host, &mut friend, &|_, f| matches!(f.phase, Phase::Arrived(_)));
+            let Phase::Arrived(x) = std::mem::replace(&mut friend.phase, Phase::Lobby) else { unreachable!() };
+            let (cfg, peers, data, me) = *x;
+            assert_eq!(data, start, "round {round}");
+            friend.joined(me, cfg, peers).unwrap();
+            spin(&mut host, &mut friend, &|h, _| h.playing());
+            assert!(!host.home && !friend.home);
+            host.to_lobby();
+            spin(&mut host, &mut friend, &|h, f| h.in_lobby() && f.in_lobby());
+            assert!(std::mem::take(&mut host.home) && std::mem::take(&mut friend.home), "each PC puts its own title back");
+            assert!(host.net.is_none() && friend.net.is_none() && friend.config.is_none());
+        }
+    }
+
     #[test]
     fn lobby_four_players() {
         let port = 47000 + (std::process::id() % 1000) as u16;
@@ -1382,11 +1516,14 @@ mod tests {
         friends[2].step_gear(0, 1, 4);
         friends[2].step_gear(2, -1, 2);
         host.step_gear(1, 1, 3);
+        friends[1].swap_team();
+        host.set_teams(5, 3);
         host.set_mode(1);
         spin(&mut host, &mut friends, &|h, fs| {
             h.lobby.seats[1].as_ref().is_some_and(|s| s.colour == 5)
                 && h.lobby.seats[2].as_ref().is_some_and(|s| s.character == 16)
                 && h.lobby.seats[3].as_ref().is_some_and(|s| s.gear == [1, 0, 1])
+                && fs.iter().all(|f| (f.lobby.team_size, f.lobby.team_place) == (5, 3) && f.lobby.seats[2].as_ref().is_some_and(|s| s.team == 1))
                 && fs[0].lobby.seats[0].as_ref().is_some_and(|s| s.gear == [0, 1, 0])
                 && h.lobby.seats[2].as_ref().is_some_and(|s| s.name == "Livia Drusilla")
                 && fs.iter().all(|f| f.lobby.mode == 1 && f.lobby.seats[1].as_ref().is_some_and(|s| s.colour == 5))
@@ -1408,6 +1545,7 @@ mod tests {
             assert_eq!(cfg.chars, vec![0, 0, 16, 0]);
             assert_eq!(cfg.gear, vec![[0, 1, 0], [0; 3], [0; 3], [1, 0, 1]]);
             assert_eq!(cfg.mode, 1);
+            assert_eq!((cfg.teams.clone(), cfg.team_size, cfg.team_place), (vec![0, 0, 1, 0], 5, 3));
             assert!(!peers.iter().any(|(p, _)| *p == me), "not its own peer");
             assert_eq!(peers.len(), 2, "the other two friends");
             f.joined(me, cfg, peers).unwrap();
@@ -1603,7 +1741,7 @@ mod tests {
 
     #[test]
     fn colours_never_shared() {
-        let seat = |c| Some(Seat { name: "x".into(), colour: c, character: 0, gear: [0; 3], away: false, udp: None });
+        let seat = |c| Some(Seat { name: "x".into(), colour: c, character: 0, gear: [0; 3], team: 0, away: false, udp: None });
         let seats = vec![seat(1), seat(2), None, seat(4)];
         assert_eq!(free_colour(&seats, 9), 3);
         // Player 1 (seat 0, Blue) steps right: Red and ... 2 taken, so 3.

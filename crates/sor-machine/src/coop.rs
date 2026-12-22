@@ -281,7 +281,7 @@ const POS_B: u32 = 0x390;
 pub const PAD_NO: u32 = 0x6c2;
 pub const LIFE: u32 = 0x382;
 /// `classCHARACTER::mpTarget`.
-const TARGET: u32 = 0x514;
+pub const TARGET: u32 = 0x514;
 /// `classPLAYER::mPl_no` (the work's number, = its slot).
 const PL_NO: u32 = 0xc;
 
@@ -465,6 +465,16 @@ fn talk_owner(g: &mut dyn Guest, away: u8) -> Option<u32> {
 /// All from guest RAM, so runs, snapshots and rollback stay
 /// deterministic.
 fn target_for(g: &mut dyn Guest, em: u32, ps: &[(u32, u32)]) -> u32 {
+    // Team Fights: players on both sides. Only those this one is out for.
+    let foes: Vec<(u32, u32)>;
+    let mut ps = ps;
+    if VERSUS.load(std::sync::atomic::Ordering::Relaxed) {
+        let mask = g.read_u8(em + crate::team_fights::LOCK_MASK);
+        foes = ps.iter().copied().filter(|&(_, w)| mask >> (g.read_u8(w + crate::team_fights::GROUP) & 7) & 1 != 0).collect();
+        if !foes.is_empty() {
+            ps = &foes;
+        }
+    }
     let t = g.read_u32(em + TARGET);
     if ps.iter().any(|&(_, w)| w == t) && (g.read_i16(t + LIFE) >= 0 || !ps.iter().any(|&(_, w)| g.read_i16(w + LIFE) >= 0)) {
         return t;
@@ -488,6 +498,14 @@ fn target_for(g: &mut dyn Guest, em: u32, ps: &[(u32, u32)]) -> u32 {
         g.write_u32(em + TARGET, pick);
     }
     pick
+}
+
+/// Tests: player `w` falls, as from a deadly blow.
+pub fn knock_down(g: &mut dyn Guest, w: u32) {
+    g.write_u16(w + LIFE, 0xffff);
+    for (i, v) in [1u8, RNO_DIE, 0, 0].into_iter().enumerate() {
+        g.write_u8(w + RNO + i as u32, v);
+    }
 }
 
 /// A player who is down (dying routine, life below 0).
@@ -516,8 +534,6 @@ pub fn revive_progress(g: &mut dyn Guest, w: u32) -> Option<i16> {
     down_state(g.read_i16(w + l), g.read_u8(w + r1), g.read_u8(w + r2), g.read_i16(w + t)).flatten()
 }
 
-/// Set (each frame) while Fight Each Other runs: a downed player stays
-/// down with no partner revive and no game over.
 /// The real player 1 while a swapped call runs (slot 0 then holds the
 /// swapped-in character); 0 when nothing is swapped.
 pub static OUTER_P1: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -536,6 +552,12 @@ pub fn real_players(g: &mut dyn Guest) -> [u32; 4] {
     ps
 }
 
+/// Players away now (bit per slot), as [`State::away`]: for the modes'
+/// round rules.
+pub static AWAY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Set (each frame) while Fight Each Other or Team Fights runs: a downed
+/// player stays down with no partner revive and no game over.
 pub static VERSUS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// A downed player back on their feet at once with `life` (no get-up
@@ -561,6 +583,11 @@ pub fn stand_up(g: &mut dyn Guest, pl: u32, life: i16) {
 /// Headless tests: player 1 falls, as from a deadly blow.
 pub(crate) fn fall(g: &mut dyn Guest) {
     let pl = g.read_u32(PLAYER_SLOTS);
+    fall_down(g, pl);
+}
+
+/// Tests: this player falls, as from a deadly blow.
+pub(crate) fn fall_down(g: &mut dyn Guest, pl: u32) {
     g.write_u16(pl + LIFE, 0xffff);
     for (i, v) in [1u8, RNO_DIE, 0, 0].into_iter().enumerate() {
         g.write_u8(pl + RNO + i as u32, v);
@@ -1010,7 +1037,13 @@ impl CallHook for CoopHooks {
     }
 
     fn before(&mut self, cx: &mut HookCx<'_>, call: &mut Call) {
-        if lock(&self.st).want <= 1 {
+        let (want, away) = {
+            let st = lock(&self.st);
+            (st.want, st.away)
+        };
+        AWAY.store(if want > 1 { away } else { 0 }, std::sync::atomic::Ordering::Relaxed);
+        // (Alone in a team fight, a fall waits for the round's end too.)
+        if want <= 1 && !(call.addr == PL_MOVE_DIE && VERSUS.load(std::sync::atomic::Ordering::Relaxed)) {
             return;
         }
         let g = cx.guest();

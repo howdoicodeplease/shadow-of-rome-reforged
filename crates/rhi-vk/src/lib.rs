@@ -18,6 +18,7 @@
 
 pub mod cmd;
 pub mod gpu;
+mod pipe_cache;
 pub mod pipeline;
 pub mod resource;
 pub mod rt;
@@ -182,6 +183,8 @@ pub struct Context {
     /// `textureCompressionBC` is on (BC1-BC7 sampled images: compressed
     /// texture packs, `sor-texcomp`).
     pub texture_compression_bc: bool,
+    /// Every pipeline is made through it (kept on disk, see the module).
+    pub(crate) pipe_cache: pipe_cache::PipeCache,
 }
 
 const VALIDATION: &CStr = c"VK_LAYER_KHRONOS_validation";
@@ -541,6 +544,7 @@ impl Context {
         };
         log::info!("rhi-vk: {} (Vulkan {}.{}), ray query {}, opacity micromaps {}", info.name, vk::api_version_major(info.api_version), vk::api_version_minor(info.api_version), ray_query, omm);
         crate::track::init(entry, instance, &device);
+        let pipe_cache = pipe_cache::PipeCache::open(&device, &props);
         Ok(Context {
             entry: entry.clone(),
             instance: instance.clone(),
@@ -560,7 +564,15 @@ impl Context {
             multi_draw_indirect: multi_draw,
             opacity_micromap: omm,
             texture_compression_bc: have_base.texture_compression_bc == vk::TRUE,
+            pipe_cache,
         })
+    }
+
+    /// Starts writing the compiled pipelines to disk from a thread of its
+    /// own, each time none has been made for a few seconds. The thread ends
+    /// with the context. Without this call they are written on drop only.
+    pub fn keep_pipelines(self: &std::sync::Arc<Self>) {
+        pipe_cache::start_saver(self);
     }
 
     /// Video memory this context's allocator holds, by allocation name
@@ -613,6 +625,8 @@ impl Drop for Context {
         // first (they hold a reference to it, so they are).
         unsafe {
             let _ = self.device.device_wait_idle();
+            self.pipe_cache.save(&self.device);
+            self.device.destroy_pipeline_cache(self.pipe_cache.raw, None);
             self.device.destroy_command_pool(*self.oneshot_pool.get_mut().unwrap(), None);
             drop(self.allocator.get_mut().unwrap().take());
             if self.owns_device {

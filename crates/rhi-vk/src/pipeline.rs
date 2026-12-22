@@ -233,14 +233,17 @@ impl Pipeline {
             .layout(layout)
             .push_next(&mut rendering)];
         // SAFETY: every struct above lives through the call.
-        let raw = unsafe { ctx.device.create_graphics_pipelines(vk::PipelineCache::null(), &ci, None) };
+        let raw = unsafe { ctx.device.create_graphics_pipelines(ctx.pipe_cache.raw, &ci, None) };
         match raw {
-            Ok(p) => Ok(Pipeline {
-                ctx: ctx.clone(),
-                raw: p[0],
-                layout,
-                bind_point: vk::PipelineBindPoint::GRAPHICS,
-            }),
+            Ok(p) => {
+                ctx.pipe_cache.note();
+                Ok(Pipeline {
+                    ctx: ctx.clone(),
+                    raw: p[0],
+                    layout,
+                    bind_point: vk::PipelineBindPoint::GRAPHICS,
+                })
+            }
             Err((_, e)) => {
                 // SAFETY: unused layout.
                 unsafe { ctx.device.destroy_pipeline_layout(layout, None) };
@@ -257,14 +260,17 @@ impl Pipeline {
             .name(&shader.entry);
         let ci = [vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)];
         // SAFETY: as above.
-        let raw = unsafe { ctx.device.create_compute_pipelines(vk::PipelineCache::null(), &ci, None) };
+        let raw = unsafe { ctx.device.create_compute_pipelines(ctx.pipe_cache.raw, &ci, None) };
         match raw {
-            Ok(p) => Ok(Pipeline {
-                ctx: ctx.clone(),
-                raw: p[0],
-                layout,
-                bind_point: vk::PipelineBindPoint::COMPUTE,
-            }),
+            Ok(p) => {
+                ctx.pipe_cache.note();
+                Ok(Pipeline {
+                    ctx: ctx.clone(),
+                    raw: p[0],
+                    layout,
+                    bind_point: vk::PipelineBindPoint::COMPUTE,
+                })
+            }
             Err((_, e)) => {
                 // SAFETY: unused layout.
                 unsafe { ctx.device.destroy_pipeline_layout(layout, None) };

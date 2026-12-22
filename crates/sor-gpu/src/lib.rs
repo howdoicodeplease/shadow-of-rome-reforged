@@ -427,6 +427,7 @@ pub fn open(opts: &Options) -> Result<(Device, Queue), Error> {
 
 /// Wraps a Vulkan context someone already opened (tests, SDK set-ups).
 pub fn from_context(ctx: Arc<rhi_vk::Context>) -> Result<(Device, Queue), Error> {
+    ctx.keep_pipelines();
     let queue = vkg::Queue::new(&ctx)?;
     let sets = vkg::SetAllocator::new(&ctx);
     let empty_set = vkg::SetLayout::new(&ctx, &[])?;
