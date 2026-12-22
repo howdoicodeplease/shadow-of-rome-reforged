@@ -459,6 +459,27 @@ const ORBIT_WALL_GAP: f32 = 25.0;
 const ORBIT_AREA_NO: u32 = 0x004b_e2e8;
 const ORBIT_TELEPORT: f32 = 400.0;
 const ORBIT_MIN_REACH: f32 = 40.0;
+/// The least distance kept to a wall when there is no room for the two
+/// above.
+const ORBIT_WALL_SKIN: f32 = 6.0;
+
+/// Whether the orbit camera always stays on the player's side of a wall
+/// (`SOR_ORBIT_WALL=0`: the old way, which could end up behind it).
+fn orbit_wall_keep() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOR_ORBIT_WALL").map_or(true, |v| v != "0"))
+}
+
+/// How far (0 to 1) the orbit target moves back towards the player so that
+/// the camera gets `want` of room: `at_target` and `at_player` are the free
+/// distances behind the two.
+fn orbit_pull_back(at_target: f32, at_player: f32, want: f32) -> f32 {
+    if at_target >= want || at_player <= at_target {
+        0.0
+    } else {
+        ((want - at_target) / (at_player - at_target)).clamp(0.0, 1.0)
+    }
+}
 
 /// Lowest and highest the orbit tilts (radians): 65 degrees down onto the
 /// player, 25 degrees up from below.
@@ -1624,10 +1645,17 @@ impl Ctx {
         st.tgt[1] += (goal[1] - st.tgt[1]) * 0.12;
         let (sy, cy) = st.yaw.sin_cos();
         let (sx, cx) = st.pitch.sin_cos();
-        let t = st.tgt;
+        let mut t = st.tgt;
         let reach = st.reach;
         let back = [sy * cx, sx, cy * cx];
         let side = [cy * 18.0, 0.0, -sy * 18.0];
+        // The target runs ahead of the player and trails a sudden stop, so
+        // next to a wall it can sit against or behind it. It comes back
+        // towards the player until the camera has room on this side.
+        let keep_in = orbit_wall_keep();
+        if keep_in {
+            t = self.orbit_target_inside(pl, t, [plp[0], t[1], plp[2]], back, dist);
+        }
         let at = |r: f32, s: f32| {
             [
                 t[0] - r * back[0] + s * side[0],
@@ -1638,21 +1666,27 @@ impl Ctx {
         // Walls: the nearest of three rays (centre and either side) sets
         // how far out the camera may go.
         let mut wall: Option<f32> = None;
+        // The nearest wall itself: the camera is never put past it.
+        let mut hard = f32::INFINITY;
         for s in [0.0f32, -1.0, 1.0] {
             let from = [t[0] + s * side[0], t[1], t[2] + s * side[2]];
             if let Some(h) = self.orbit_obstruct(pl, at(dist, s), from) {
                 let dh = ((h[0] - from[0]).powi(2) + (h[1] - from[1]).powi(2) + (h[2] - from[2]).powi(2)).sqrt();
                 let w = (dh - ORBIT_WALL_GAP).max(ORBIT_MIN_REACH).min(dist);
+                if keep_in {
+                    hard = hard.min((dh - ORBIT_WALL_SKIN).max(1.0));
+                }
                 wall = Some(wall.map_or(w, |o: f32| o.min(w)));
             }
         }
-        let limit = wall.unwrap_or(dist);
+        let limit = wall.unwrap_or(dist).min(hard);
         let reach = if limit < reach {
             // In quickly, and never more than a little behind the wall.
             (reach + (limit - reach) * 0.6).min(limit + 8.0)
         } else {
             reach + (limit - reach) * 0.07
         };
+        let reach = reach.min(hard);
         let st = self.m().orbit_state.as_mut().expect("orbit state");
         st.reach = reach;
         let mut p = at(reach, 0.0);
@@ -1677,6 +1711,32 @@ impl Ctx {
             self.write_u32(cam.wrapping_add(0x10 + 4 * i), t[i as usize].to_bits());
         }
         true
+    }
+
+    /// The orbit target `t` moved towards the player (`own`, the point over
+    /// them at the same height) as far as the walls need: never through a
+    /// wall, and with room behind it for the camera, which looks along
+    /// `back` from up to `dist` away.
+    fn orbit_target_inside(&mut self, pl: u32, t: [f32; 3], own: [f32; 3], back: [f32; 3], dist: f32) -> [f32; 3] {
+        let mix = |a: [f32; 3], b: [f32; 3], k: f32| [0, 1, 2].map(|i| a[i] + (b[i] - a[i]) * k);
+        let gap = |a: [f32; 3], b: [f32; 3]| ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
+        let mut t = t;
+        let off = gap(t, own);
+        if !(off > 1.0) {
+            return t;
+        }
+        if let Some(h) = self.orbit_obstruct(pl, t, own) {
+            t = mix(own, t, ((gap(h, own) - ORBIT_WALL_GAP) / off).clamp(0.0, 1.0));
+        }
+        let want = (ORBIT_MIN_REACH + ORBIT_WALL_GAP).min(dist);
+        let far = |p: [f32; 3]| [0, 1, 2].map(|i| p[i] - back[i] * dist);
+        let Some(h) = self.orbit_obstruct(pl, far(t), t) else { return t };
+        let here = gap(h, t);
+        if here >= want {
+            return t;
+        }
+        let there = self.orbit_obstruct(pl, far(own), own).map_or(dist, |h| gap(h, own));
+        mix(t, own, orbit_pull_back(here, there, want))
     }
 
     /// First-person eye: the head joint's world position, a little in
@@ -2683,5 +2743,21 @@ mod wake_tests {
     fn wake_host_without_a_frame_does_nothing() {
         *WAKE.lock().unwrap() = None;
         wake_host();
+    }
+}
+
+#[cfg(test)]
+mod orbit_wall_tests {
+    use super::orbit_pull_back;
+
+    #[test]
+    fn the_target_comes_back_only_as_far_as_the_camera_needs() {
+        // Room enough, or no more room at the player: it stays.
+        assert_eq!(orbit_pull_back(80.0, 200.0, 65.0), 0.0);
+        assert_eq!(orbit_pull_back(30.0, 20.0, 65.0), 0.0);
+        // Half of the way gives the room.
+        assert_eq!(orbit_pull_back(40.0, 90.0, 65.0), 0.5);
+        // The player stands against the wall too: all the way, no further.
+        assert_eq!(orbit_pull_back(5.0, 30.0, 65.0), 1.0);
     }
 }
