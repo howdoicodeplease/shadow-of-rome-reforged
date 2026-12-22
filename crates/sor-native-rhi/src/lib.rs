@@ -234,8 +234,28 @@ pub fn material_layers(maps: &[(&str, u32, u32, &[u32])]) -> Option<(u32, u32, V
         }
     };
     let (r, m, a, s) = (grey("roughness", 160), grey("metal", 0), grey("ao", 255), grey("sss", 0));
-    let rmas: Vec<u8> = (0..n).flat_map(|i| [r[i], m[i], a[i], s[i]]).collect();
+    let rmas: Vec<u8> = (0..n).flat_map(|i| [r[i], m[i], a[i], rmas_sss(m[i], s[i])]).collect();
     Some((w, h, normal, rmas))
+}
+
+/// Subsurface byte above which, with metal byte 1 or 2, `model_material.wgsl`
+/// reads an eye or teeth mark (its `m.a > 0.97`).
+const MARK_SSS: u8 = 248;
+/// Plain subsurface is kept at most this, well under the mark threshold:
+/// texture compression moves a few bytes per 4x4 block, and full skin
+/// (255) whose metal 0 came back as 1 or 2 drew as glossy eye blocks,
+/// the dark specks on Octavianus' legs. `SOR_SSS_MARK_GAP=0` = old.
+const PLAIN_SSS_MAX: u8 = 232;
+
+/// The rmas layer's subsurface byte for a texel of metal byte `m`, subsurface `s`.
+pub fn rmas_sss(m: u8, s: u8) -> u8 {
+    static OLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let old = *OLD.get_or_init(|| std::env::var("SOR_SSS_MARK_GAP").is_ok_and(|v| v.trim() == "0"));
+    if old || (s >= MARK_SSS && (1..=2).contains(&m)) {
+        s
+    } else {
+        s.min(PLAIN_SSS_MAX)
+    }
 }
 
 /// The camera position in world space: the point `Wc` maps to x = y = w =
@@ -1076,6 +1096,18 @@ mod tests {
         // roughness everywhere 0x40, metal 0, AO 255, sss per texel.
         assert_eq!(&rmas[..8], &[0x40, 0, 255, 0x10, 0x40, 0, 255, 0x20]);
         assert!(material_layers(&[("roughness", 1, 1, &rough)]).is_none());
+    }
+
+    #[test]
+    fn plain_skin_stays_clear_of_eye_marks() {
+        // Full skin with metal 0, 1 (a mark) and 3: only the mark keeps 255.
+        let normal = [0xffff_8080u32; 3];
+        let metal = [0u32, 1, 3];
+        let sss = [255u32, 255, 255];
+        let maps: Vec<(&str, u32, u32, &[u32])> = vec![("normal", 3, 1, &normal), ("metal", 3, 1, &metal), ("sss", 3, 1, &sss)];
+        let (_, _, _, rmas) = material_layers(&maps).unwrap();
+        assert_eq!([rmas[3], rmas[7], rmas[11]], [PLAIN_SSS_MAX, 255, PLAIN_SSS_MAX]);
+        assert!(PLAIN_SSS_MAX + 12 < MARK_SSS);
     }
 
     #[test]
