@@ -68,6 +68,12 @@ pub struct Inbetween {
     free: bool,
     /// Free timing: when the newest request was made.
     last_ask: Option<Instant>,
+    /// Free timing: an in-between starts only when it fits before the
+    /// next game frame (`set_budget`; None = no such check, the old way).
+    budget: Option<Duration>,
+    /// The game frame (`gen`) last counted as having no time (counted once
+    /// a game frame).
+    no_time_gen: u64,
     /// Counts since start, for bug reports (`line`).
     pub stats: Stats,
 }
@@ -87,6 +93,9 @@ pub struct Stats {
     pub skip_busy: u64,
     pub skip_running: u64,
     pub skip_late: u64,
+    /// Free timing with a budget: game frames whose in-betweens did not
+    /// start, as one would have made the next game frame late.
+    pub skip_no_time: u64,
 }
 
 /// Leave at least this much of a game frame free: the render thread must
@@ -188,6 +197,15 @@ impl Inbetween {
                 return None;
             }
         }
+        if let Some(slack) = self.budget {
+            if !self.fits(now, cost, slack) {
+                if self.no_time_gen != self.gen {
+                    self.no_time_gen = self.gen;
+                    self.stats.skip_no_time += 1;
+                }
+                return None;
+            }
+        }
         let at = now + cost;
         let alpha = at.saturating_duration_since(anchor).as_secs_f32() / TICK.as_secs_f32();
         // Within half a replay of the next game frame's moment its own
@@ -199,6 +217,31 @@ impl Inbetween {
         self.last_ask = Some(now);
         self.stats.asked += 1;
         Some(Want::Replay(self.gen, alpha.clamp(0.0, 1.0), at))
+    }
+
+    /// Free timing with a budget (`SOR_BETWEEN_BUDGET`): an in-between is
+    /// started only when it does not hold up the next game frame: on the
+    /// render thread it is done (`now` + its smoothed cost + `MARGIN`)
+    /// by the next game frame's hand-over (the newest one's + a tick) plus
+    /// `slack`, and on the GPU a game frame and one in-between take less
+    /// than a tick. With ray tracing at 4K in the arena (game frame 10 ms of
+    /// GPU, in-between 10 ms, render thread busy 16 ms a game frame) none
+    /// fit: each one only made the next game frame late. With spare GPU
+    /// and a fast render thread they run as before.
+    fn fits(&self, now: Instant, cost: Duration, slack: Duration) -> bool {
+        let Some(submitted) = self.submitted else { return true };
+        let by_cpu = now + cost + MARGIN <= submitted + TICK + slack;
+        let by_gpu = match self.gpu {
+            [Some(g), Some(b)] if b > 0.0 => g + b + GPU_MARGIN_MS <= TICK.as_secs_f32() * 1000.0,
+            _ => true,
+        };
+        by_cpu && by_gpu
+    }
+
+    /// Free timing: an in-between must fit before the next game frame,
+    /// with `slack` of lateness allowed (None: no check, the old way).
+    pub fn set_budget(&mut self, slack: Option<Duration>) {
+        self.budget = slack;
     }
 
     /// Free timing: least time between two requests. The GPU has a game
@@ -274,7 +317,7 @@ impl Inbetween {
         let s = self.stats;
         let ms = |d: Option<Duration>| d.map_or("n/a".into(), |c| format!("{:.1} ms", c.as_secs_f32() * 1000.0));
         format!(
-            "in-between frames ({}): game frames {} (replayable {}), {} per game frame now, asked {}, shown {}, late {}, skipped {} (render thread busy {}, still drawing {}, too late {}), cost {}, game frame drawn in {}",
+            "in-between frames ({}): game frames {} (replayable {}), {} per game frame now, asked {}, shown {}, late {}, skipped {} (render thread busy {}, still drawing {}, too late {}), game frames without in-betweens (no time) {}, cost {}, game frame drawn in {}",
             if self.free { "free timing" } else { "fit timing" },
             s.real,
             s.replayable,
@@ -286,6 +329,7 @@ impl Inbetween {
             s.skip_busy,
             s.skip_running,
             s.skip_late,
+            s.skip_no_time,
             ms(self.cost),
             ms(self.latency),
         )
@@ -369,9 +413,15 @@ mod tests {
     /// taking `cost`. Returns (moment shown, game frame + alpha) of every
     /// picture.
     fn run_free(frames: u32, lat: Duration, cost: Duration, gpu: [Option<f32>; 2]) -> Vec<(Instant, f64)> {
+        run_free_budget(frames, lat, cost, gpu, None).0
+    }
+
+    /// `run_free` with a budget (`set_budget`); also the scheduler.
+    fn run_free_budget(frames: u32, lat: Duration, cost: Duration, gpu: [Option<f32>; 2], budget: Option<Duration>) -> (Vec<(Instant, f64)>, Inbetween) {
         let mut b = Inbetween::default();
         b.set_free(true);
         b.set_gpu(gpu);
+        b.set_budget(budget);
         let t0 = Instant::now();
         let mut shown = Vec::new();
         let mut now = t0;
@@ -399,7 +449,23 @@ mod tests {
                 None => now += Duration::from_micros(100),
             }
         }
-        shown
+        (shown, b)
+    }
+
+    #[test]
+    fn budget_skips_in_betweens_that_would_make_the_next_game_frame_late() {
+        // Arena, ray tracing at 4K: 16 ms game frame on the render thread,
+        // 10 ms in-betweens, 10 + 10 ms of GPU: none fit, none start.
+        let (shown, b) = run_free_budget(120, ms(16), ms(10), [Some(10.0), Some(10.0)], Some(ms(3)));
+        assert_eq!(shown.iter().filter(|(_, k)| k.fract() != 0.0).count(), 0);
+        assert!(b.stats.skip_no_time > 100, "{}", b.stats.skip_no_time);
+        // Without the budget they ran (and held up the game frames).
+        let (shown, _) = run_free_budget(120, ms(16), ms(10), [Some(10.0), Some(10.0)], None);
+        assert!(shown.iter().any(|(_, k)| k.fract() != 0.0));
+        // Spare GPU and a fast render thread: as many as before.
+        let with = run_free_budget(120, ms(3), ms(2), [Some(4.0), Some(2.0)], Some(ms(3))).0.len();
+        let without = run_free_budget(120, ms(3), ms(2), [Some(4.0), Some(2.0)], None).0.len();
+        assert!(with + 120 >= without, "{with} vs {without}");
     }
 
     #[test]

@@ -3542,6 +3542,7 @@ impl Game {
         }
         gpu.free_now = on && self.display.free_frames;
         self.inbetween.set_free(gpu.free_now);
+        self.inbetween.set_budget(between_budget());
         let tx = gpu.replay_tx.clone();
         let idle = gpu.rt.pending() == 0;
         let want = if gpu.free_now {
@@ -4687,6 +4688,22 @@ pub(crate) fn open_window_gpu_api(
 fn present_pace() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("SOR_PRESENT_PACE").map_or(true, |v| v.trim() != "0"))
+}
+
+/// `SOR_BETWEEN_BUDGET` (on by default): free-timing in-between frames
+/// start only when they do not hold up the next game frame
+/// (`Inbetween::fits`), allowing this much lateness on the render thread
+/// (`SOR_BETWEEN_SLACK_MS`, default 3: a little lateness for one more
+/// frame, as town at 4K had). `=0`: no check (the old way).
+fn between_budget() -> Option<std::time::Duration> {
+    static B: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
+    *B.get_or_init(|| {
+        if std::env::var("SOR_BETWEEN_BUDGET").is_ok_and(|v| v.trim() == "0") {
+            return None;
+        }
+        let ms: f64 = std::env::var("SOR_BETWEEN_SLACK_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(3.0);
+        Some(std::time::Duration::from_secs_f64(ms.clamp(0.0, 16.0) / 1000.0))
+    })
 }
 
 /// What a redraw shows besides the game picture: which overlays are up
