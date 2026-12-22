@@ -56,6 +56,22 @@ pub enum FsShader {
 }
 
 impl FsShader {
+    pub const ALL: [FsShader; 13] = [
+        FsShader::Post,
+        FsShader::Present,
+        FsShader::Tonemap,
+        FsShader::Atmos,
+        FsShader::Blur,
+        FsShader::Lens,
+        FsShader::Ground,
+        FsShader::Volume,
+        FsShader::GroundZ,
+        FsShader::VolumeZ,
+        FsShader::Sky,
+        FsShader::Precip,
+        FsShader::PrecipZ,
+    ];
+
     pub fn wgsl(self) -> &'static str {
         match self {
             FsShader::Post => POST_WGSL,

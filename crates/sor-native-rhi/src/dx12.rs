@@ -175,6 +175,39 @@ fn model_src_material(persist: bool) -> String {
     if persist { crate::model_wgsl_rhi(&s) } else { s }
 }
 
+/// The shaders made when something is first drawn, those of an area's first
+/// picture first: got ready while the title shows instead.
+fn warm_shaders(persist: bool) -> Vec<rhi_dx12::shader::WarmShader> {
+    use crate::prep_more::{DECAL_WGSL, FX_WGSL};
+    use rhi_dx12::shader::WarmShader;
+    use std::borrow::Cow;
+    use Stage::{Fragment as F, Vertex as V};
+    let model = model_src(persist);
+    let mut v: Vec<WarmShader> = vec![
+        (model.clone().into(), F, "fs_mv".into()),
+        (crate::STAGE_WGSL.into(), F, "fs_mv".into()),
+        (model_src_material(persist).into(), F, "fs_material_mv".into()),
+        (crate::stage_material_wgsl().into(), F, "fs_material_mv".into()),
+        (crate::prep_shadows::SHADOW_WGSL.into(), V, "vs_full".into()),
+    ];
+    for e in ["fs_recv", "fs_factor", "fs_multiply"] {
+        v.push((crate::prep_shadows::SHADOW_WGSL.into(), F, e.into()));
+    }
+    v.push((model.into(), F, "fs_mask".into()));
+    for src in [FX_WGSL, crate::gs::GS_WGSL, DECAL_WGSL] {
+        v.push((src.into(), V, "vs".into()));
+        v.push((src.into(), F, "fs".into()));
+    }
+    for s in crate::fs::FsShader::ALL {
+        let Ok(p) = crate::pipe_memo::parse(s.wgsl()) else { continue };
+        for ep in &p.module.entry_points {
+            let stage = if ep.stage == naga::ShaderStage::Vertex { V } else { F };
+            v.push((Cow::Borrowed(s.wgsl()), stage, ep.name.clone()));
+        }
+    }
+    v
+}
+
 /// Persistent path (`SOR_RHI_PERSIST`, default on): each mesh's and each
 /// texture's (and material's) descriptor tables are made once and kept;
 /// a draw's parameters and joints are root views (GPU addresses into the
@@ -314,6 +347,7 @@ impl Dx12Native {
             Shader::from_wgsl(&ctx, crate::STAGE_WGSL, Stage::Vertex, "vs")?,
             Shader::from_wgsl(&ctx, crate::STAGE_WGSL, Stage::Fragment, "fs")?,
         ];
+        rhi_dx12::shader::warm(&ctx, move || warm_shaders(persist));
         let material_fs = Shader::from_wgsl(&ctx, &model_src_material(persist), Stage::Fragment, "fs_material")?;
         // Persistent path: what changes per draw is a root view.
         let (u_root, s_root) = if persist { (BindKind::UniformRoot, BindKind::StorageReadRoot) } else { (BindKind::Uniform, BindKind::StorageRead) };

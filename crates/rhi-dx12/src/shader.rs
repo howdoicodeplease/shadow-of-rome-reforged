@@ -129,6 +129,80 @@ pub fn wgsl_to_hlsl(src: &str, stage: Stage, entry: &str, model: Model) -> Resul
     Ok(Hlsl { source, entry })
 }
 
+/// 64-bit FNV-1a over several byte strings (each followed by a separator).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn key(parts: &[&[u8]]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for p in parts {
+        for &b in p.iter().chain(&[0xffu8]) {
+            h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    h
+}
+
+type Slot = std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<Vec<u8>>>>>;
+
+/// Compiled shaders by [`key`], kept for the process and, with a folder, on
+/// disk. Two threads asking for one shader compile it once.
+struct Bytecodes(std::sync::Mutex<Option<std::collections::HashMap<u64, Slot>>>);
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl Bytecodes {
+    const fn new() -> Self {
+        Bytecodes(std::sync::Mutex::new(None))
+    }
+
+    /// A failed compile is not kept: the next caller gets its own error.
+    fn get<E>(&self, key: u64, dir: Option<&std::path::Path>, make: impl FnOnce() -> Result<Vec<u8>, E>) -> Result<Vec<u8>, E> {
+        let slot = {
+            let mut map = self.0.lock().unwrap_or_else(|p| p.into_inner());
+            map.get_or_insert_default().entry(key).or_default().clone()
+        };
+        let mut have = slot.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(code) = have.as_ref() {
+            return Ok(code.to_vec());
+        }
+        let file = dir.map(|d| d.join(format!("{key:016x}.bin")));
+        // DXIL and DXBC both start with "DXBC" and hold their size: a cut
+        // or foreign file is compiled again.
+        let whole = |c: &Vec<u8>| c.len() >= 28 && &c[..4] == b"DXBC" && c[24..28] == (c.len() as u32).to_le_bytes();
+        let code = match file.as_ref().and_then(|f| std::fs::read(f).ok()).filter(whole) {
+            Some(code) => code,
+            None => {
+                let code = make()?;
+                if let Some(f) = &file {
+                    let _ = f.parent().map(std::fs::create_dir_all);
+                    // Written whole under a temporary name, then renamed: a
+                    // reader never sees half a file.
+                    let tmp = f.with_extension(format!("tmp{}", std::process::id()));
+                    if std::fs::write(&tmp, &code).is_ok() && std::fs::rename(&tmp, f).is_err() {
+                        let _ = std::fs::remove_file(&tmp);
+                    }
+                }
+                code
+            }
+        };
+        *have = Some(std::sync::Arc::new(code.clone()));
+        Ok(code)
+    }
+}
+
+/// `<exe>\shader-cache\dx12\native` (`SOR_SHADER_CACHE` = another base
+/// folder, or `off`), beside sor-gpu's and the ray tracing's.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn cache_dir() -> Option<std::path::PathBuf> {
+    let base = match std::env::var("SOR_SHADER_CACHE") {
+        Ok(v) if v.eq_ignore_ascii_case("off") => return None,
+        Ok(v) if !v.is_empty() => std::path::PathBuf::from(v),
+        _ => std::env::current_exe().ok()?.parent()?.join("shader-cache"),
+    };
+    Some(base.join("dx12").join("native"))
+}
+
+/// A shader to have ready: WGSL source, stage and entry point.
+pub type WarmShader = (std::borrow::Cow<'static, str>, Stage, String);
+
 #[cfg(windows)]
 pub use win::*;
 
@@ -381,35 +455,61 @@ mod win {
         pub hlsl: String,
     }
 
+    /// The bytecode of one entry point, its shader model and HLSL. DXC takes
+    /// tens to hundreds of milliseconds a shader, so its output is kept
+    /// ([`Bytecodes`]), keyed by the HLSL text and how it is compiled.
+    fn compile_wgsl(like_wgpu: bool, minor: u8, src: &str, stage: Stage, entry: &str) -> Result<(Vec<u8>, Model, String)> {
+        static KEPT: Bytecodes = Bytecodes::new();
+        static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+        let dxc = if like_wgpu { dxc_like_wgpu() } else { dxc() };
+        let model = match dxc {
+            Some(_) => Model::Sm6(minor.min(7)),
+            None => Model::Sm51,
+        };
+        let h = wgsl_to_hlsl(src, stage, entry, model).map_err(Error::Shader)?;
+        let target = model.target(stage);
+        let how: &[u8] = if like_wgpu { b"like wgpu" } else { b"own" };
+        let k = key(&[b"rhi-dx12 v1", h.source.as_bytes(), h.entry.as_bytes(), target.as_bytes(), how]);
+        let bytecode = KEPT.get(k, DIR.get_or_init(cache_dir).as_deref(), || match (dxc, like_wgpu) {
+            (Some(d), true) => d.compile_like_wgpu(&h.source, &h.entry, &target),
+            (Some(d), false) => d.compile(&h.source, &h.entry, &target),
+            (None, true) => fxc_compile_like_wgpu(&h.source, &h.entry, &target),
+            (None, false) => fxc_compile(&h.source, &h.entry, &target),
+        })?;
+        Ok((bytecode, model, h.source))
+    }
+
+    /// Has the shaders `jobs` lists compiled on a thread of their own, in
+    /// order, before they are asked for ([`Shader::from_wgsl`] then finds them). Errors are left
+    /// to the caller that asks for the shader. `SOR_PIPE_WARM=0`: not done.
+    pub fn warm(ctx: &Context, jobs: impl FnOnce() -> Vec<WarmShader> + Send + 'static) {
+        if std::env::var("SOR_PIPE_WARM").is_ok_and(|v| v == "0") {
+            return;
+        }
+        let (like_wgpu, minor) = (ctx.like_wgpu, ctx.info.shader_model_minor);
+        let spawned = std::thread::Builder::new().name("shader warm".into()).spawn(move || {
+            let t0 = std::time::Instant::now();
+            let jobs = jobs();
+            let n = jobs.len();
+            let bad = jobs.into_iter().filter(|(src, stage, entry)| compile_wgsl(like_wgpu, minor, src, *stage, entry).is_err()).count();
+            eprintln!("rhi-dx12: {n} shaders prepared in the background in {:.1} ms ({bad} failed)", t0.elapsed().as_secs_f64() * 1000.0);
+        });
+        if let Err(e) = spawned {
+            eprintln!("rhi-dx12: no warm-up thread ({e}); shaders are made when first used");
+        }
+    }
+
     impl Shader {
         /// Translates and compiles one entry point, with DXC (shader model
         /// 6.x, the device's highest up to 6.7) or FXC (5.1).
         pub fn from_wgsl(ctx: &Arc<Context>, src: &str, stage: Stage, entry: &str) -> Result<Self> {
-            if ctx.like_wgpu {
-                let dxc = dxc_like_wgpu();
-                let model = match dxc {
-                    Some(_) => Model::Sm6(ctx.info.shader_model_minor.min(7)),
-                    None => Model::Sm51,
-                };
-                let h = wgsl_to_hlsl(src, stage, entry, model).map_err(Error::Shader)?;
-                let target = model.target(stage);
-                let bytecode = match dxc {
-                    Some(d) => d.compile_like_wgpu(&h.source, &h.entry, &target)?,
-                    None => fxc_compile_like_wgpu(&h.source, &h.entry, &target)?,
-                };
-                return Ok(Shader { bytecode, stage, model, hlsl: h.source });
+            let t0 = std::time::Instant::now();
+            let (bytecode, model, hlsl) = compile_wgsl(ctx.like_wgpu, ctx.info.shader_model_minor, src, stage, entry)?;
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            if ms > 20.0 {
+                eprintln!("rhi-dx12: shader {entry} took {ms:.0} ms when asked for");
             }
-            let model = match dxc() {
-                Some(_) => Model::Sm6(ctx.info.shader_model_minor.min(7)),
-                None => Model::Sm51,
-            };
-            let h = wgsl_to_hlsl(src, stage, entry, model).map_err(Error::Shader)?;
-            let target = model.target(stage);
-            let bytecode = match dxc() {
-                Some(d) => d.compile(&h.source, &h.entry, &target)?,
-                None => fxc_compile(&h.source, &h.entry, &target)?,
-            };
-            Ok(Shader { bytecode, stage, model, hlsl: h.source })
+            Ok(Shader { bytecode, stage, model, hlsl })
         }
 
         /// Wraps bytecode compiled elsewhere.
@@ -422,6 +522,35 @@ mod win {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn blob(n: u8) -> Vec<u8> {
+        let mut c = vec![n; 64];
+        c[..4].copy_from_slice(b"DXBC");
+        c[24..28].copy_from_slice(&64u32.to_le_bytes());
+        c
+    }
+
+    #[test]
+    fn bytecode_is_made_once_and_kept_on_disk() {
+        let dir = std::env::temp_dir().join(format!("rhi-dx12-kept-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let b = Bytecodes::new();
+        assert_eq!(b.get(1, Some(&dir), || Err::<Vec<u8>, _>("no")), Err("no"));
+        assert_eq!(b.get(1, Some(&dir), || Ok::<_, ()>(blob(7))), Ok(blob(7)));
+        assert_eq!(b.get(1, Some(&dir), || Err("asked twice")), Ok(blob(7)));
+        // Another run finds the file; a cut one is made again.
+        assert_eq!(Bytecodes::new().get(1, Some(&dir), || Err("not on disk")), Ok(blob(7)));
+        let f = dir.join(format!("{:016x}.bin", 1));
+        std::fs::write(&f, &blob(7)[..40]).unwrap();
+        assert_eq!(Bytecodes::new().get(1, Some(&dir), || Ok::<_, ()>(blob(8))), Ok(blob(8)));
+        assert_eq!(std::fs::read(&f).unwrap(), blob(8));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keys_tell_parts_apart() {
+        assert_ne!(key(&[b"ab", b"c"]), key(&[b"a", b"bc"]));
+    }
 
     const SRC: &str = r#"
 struct Push { tint: vec4<f32> }

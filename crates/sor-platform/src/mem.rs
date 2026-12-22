@@ -114,6 +114,30 @@ impl GuestMem for PagedMem {
             .entry(addr >> 12)
             .or_insert_with(|| Box::new([0; 4096]))[(addr & 0xfff) as usize] = v;
     }
+    // A page at a time: a page lookup per byte made copying an area's sound
+    // banks a third of its slowest load tick.
+    fn read_bytes(&mut self, mut addr: u32, mut out: &mut [u8]) {
+        while !out.is_empty() {
+            let at = (addr & 0xfff) as usize;
+            let n = out.len().min(4096 - at);
+            let (now, rest) = out.split_at_mut(n);
+            match self.pages.get(&(addr >> 12)) {
+                Some(p) => now.copy_from_slice(&p[at..at + n]),
+                None => now.fill(0),
+            }
+            addr = addr.wrapping_add(n as u32);
+            out = rest;
+        }
+    }
+    fn write_bytes(&mut self, mut addr: u32, mut data: &[u8]) {
+        while !data.is_empty() {
+            let at = (addr & 0xfff) as usize;
+            let (now, rest) = data.split_at(data.len().min(4096 - at));
+            self.pages.entry(addr >> 12).or_insert_with(|| Box::new([0; 4096]))[at..at + now.len()].copy_from_slice(now);
+            addr = addr.wrapping_add(now.len() as u32);
+            data = rest;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -128,6 +152,26 @@ mod tests {
         assert_eq!(m.read_u16(0x2000), 0x1234);
         m.write_u64(0x10, 0x0102_0304_0506_0708);
         assert_eq!(m.read_u32(0x14), 0x0102_0304);
+    }
+
+    #[test]
+    fn runs_of_bytes_cross_pages() {
+        let mut m = PagedMem::new();
+        let data: Vec<u8> = (0..9000).map(|i| (i % 251) as u8).collect();
+        for start in [0x1ffe, 0x3000, 0xffff_f800] {
+            m.write_bytes(start, &data);
+            assert!((0..9000).all(|i| m.read_u8(start.wrapping_add(i)) == data[i as usize]));
+            let mut back = vec![1; 9000];
+            m.read_bytes(start, &mut back);
+            assert_eq!(back, data);
+        }
+        // Reading makes no pages, and gives zeros.
+        let n = m.pages().count();
+        let mut none = [1; 6000];
+        m.read_bytes(0x10_0000, &mut none);
+        assert_eq!((none, m.pages().count()), ([0; 6000], n));
+        m.write_bytes(0x20_0000, &[]);
+        assert_eq!(m.pages().count(), n);
     }
 
     #[test]

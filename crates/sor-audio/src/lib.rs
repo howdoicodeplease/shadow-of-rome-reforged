@@ -170,7 +170,7 @@ impl IopServices for SoundIop {
         let ahead = if std::env::var_os("SOR_RTMUSIC_INLINE").is_some() { 0 } else { self.out.queued() + Player::TARGET };
         rtmusic::sync(&descs, |i| cms.stream_info(i), cms.master_volume(), |i| {
             cms.played(i).map(|p| (p, (cms.queued() + ahead) as u32))
-        });
+        }, n as u32);
         self.cms.render_parts(ram, &mut mix, Some(&mut voices));
         // Core 1's reverb depth: what the game last set, else the game's
         // own area table (after a snapshot load, before it sets it again).

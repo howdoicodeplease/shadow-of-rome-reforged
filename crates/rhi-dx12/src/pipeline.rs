@@ -462,8 +462,13 @@ impl Pipeline {
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             ..Default::default()
         };
+        let t0 = std::time::Instant::now();
         // SAFETY: every struct and array above lives through the call.
         let raw: ID3D12PipelineState = unsafe { ctx.device.CreateGraphicsPipelineState(&desc) }.ctx("CreateGraphicsPipelineState")?;
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        if ms > 20.0 {
+            eprintln!("rhi-dx12: the driver took {ms:.0} ms to make a pipeline");
+        }
         Ok(Pipeline {
             ctx: ctx.clone(),
             raw,
