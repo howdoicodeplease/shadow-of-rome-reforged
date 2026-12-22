@@ -35,6 +35,7 @@ mod cheats;
 mod coop_hud;
 mod crowd_hud;
 mod overlay_paint;
+mod picture_log;
 mod coop_tags;
 mod boss_rush;
 mod coop_menu;

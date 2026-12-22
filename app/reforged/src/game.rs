@@ -2764,12 +2764,14 @@ impl Game {
                             let kept = Instant::now();
                             let pic = r.present_kept();
                             job_lat(submitted, job_start, executed, kept);
+                            crate::picture_log::game_job(submitted, job_start, executed, kept, Instant::now());
                             let _ = tx.send((pic, replayable, submitted));
                         } else {
                             let kept = Instant::now();
                             let pic = r.present(&fr.priv_regs, &fr.mem);
                             r.give_back_mem(fr.mem);
                             job_lat(submitted, job_start, executed, kept);
+                            crate::picture_log::game_job(submitted, job_start, executed, kept, Instant::now());
                             let _ = tx.send((pic, false, submitted));
                         }
                         if let (Some(t), Some(s)) = (&timer, slot) {
@@ -3596,6 +3598,7 @@ impl Game {
                     continue;
                 }
                 self.inbetween.real(Instant::now(), replayable, submitted, self.display.fps_cap);
+                crate::picture_log::game_taken(submitted, self.inbetween.gen(), Instant::now());
                 // The game shows the frame before: this picture is alpha 0
                 // of the newest frame's in-betweens.
                 self.picture = p;
@@ -3630,6 +3633,7 @@ impl Game {
         if let Some(i) = gpu.held.iter().rposition(|(at, _, _)| *at <= due) {
             let (_, k, p) = gpu.held.drain(..=i).last().expect("found");
             if !self.travel_hold {
+                crate::picture_log::between_taken(k.floor() as u64, k.fract() as f32, Instant::now());
                 self.picture = Some(p);
                 self.picture_gen += 1;
                 self.picture_src = "between";
@@ -3662,6 +3666,7 @@ impl Game {
             gpu.rt.run(move |r| {
                 let t = Instant::now();
                 let p = r.replay(alpha);
+                crate::picture_log::between_job(gen, alpha, t, Instant::now());
                 let _ = tx.send((gen, t.elapsed(), p, at, alpha));
             });
         }
@@ -4106,6 +4111,7 @@ impl Game {
                 && self.presented.shown == Some(shown_now)
                 && self.presented.at.elapsed() < std::time::Duration::from_millis(250);
             if same || !gpu.surface.ready() {
+                crate::picture_log::skipped(!same);
                 self.rprof.skipped += 1;
                 return;
             }
@@ -4360,6 +4366,7 @@ impl Game {
             mark(Mark::PresentEnd);
         });
         let tail_end = Instant::now();
+        crate::picture_log::presented(tail_acq, tail_sub.get(), tail_pres.get(), tail_end);
         let t = &mut self.rprof.tail;
         let mut prev = tail0;
         for (i, at) in [tail_ovl, tail_acq, tail_prep, tail_sub.get(), tail_pres.get(), tail_end].into_iter().enumerate() {
@@ -5164,6 +5171,7 @@ impl Game {
                         println!("perf test: {l}");
                     }
                     // Every interval, for checking the lows offline.
+                    crate::picture_log::flush();
                     match std::fs::write("perf-frames.csv", r.csv()) {
                         Ok(()) => println!("perf test: frame times in perf-frames.csv"),
                         Err(e) => eprintln!("perf test: cannot write perf-frames.csv: {e}"),
