@@ -852,6 +852,16 @@ impl CrowdPass {
             };
             if threads == 1 || todo.len() < 64 {
                 todo.iter().map(pose).collect()
+            } else if sor_native::pool::on() {
+                // On the persistent workers (no thread starts a frame).
+                let items: Vec<(usize, Mood, Mat4)> = todo.iter().map(|&i| (jobs[i].pick, jobs[i].mood, jobs[i].place)).collect();
+                let ready = Arc::clone(&ready);
+                sor_native::pool::global()
+                    .try_map(items, threads, move |(pick, mood, place)| {
+                        let (p, rig) = &ready.people[pick];
+                        cr::pose(p, rig, mood, &place)
+                    })
+                    .unwrap_or_default()
             } else {
                 let chunk = todo.len().div_ceil(threads);
                 std::thread::scope(|sc| {

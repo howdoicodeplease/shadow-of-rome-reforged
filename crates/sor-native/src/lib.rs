@@ -42,6 +42,7 @@ pub mod decal;
 pub mod declared;
 pub mod parallax;
 pub mod pbr;
+pub mod pool;
 pub mod reference;
 #[cfg(feature = "rt")]
 pub mod rt;
