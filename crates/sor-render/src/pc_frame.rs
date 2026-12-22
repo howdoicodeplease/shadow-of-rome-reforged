@@ -177,6 +177,10 @@ pub(crate) struct PcFrame {
     /// Stats: GS draws drawn with the GS emulation shader inside PC ticks
     /// (the display copy not counted). Audit item 2: must stay 0.
     pub gs_draws: u64,
+    /// Display copies done on the picture itself (`pc_direct_copy`).
+    pub direct_copies: u64,
+    /// GS back-buffer clears skipped in PC ticks (`pc_direct_clear`).
+    pub direct_clears: u64,
     /// `pc_slot_report` reports per (frame, label).
     pub dbg_count: HashMap<(u64, String), u32>,
     /// The internal scale each picture slot was made at: a change of
@@ -210,6 +214,15 @@ pub(crate) fn env_override() -> Option<bool> {
 /// Anti-aliasing (TAA, DLSS, FSR...) on the PC picture: its display copy
 /// resolves the picture (`pc_aa_copy_begin`). `SOR_PC_AA=0`: ticks with
 /// anti-aliasing on are drawn the original way, as before.
+/// `SOR_PC_DIRECT=0`: a PC tick's display copy goes the old way (the
+/// picture swapped into the GS back buffer and copied into the GS
+/// displayed buffer).
+pub(crate) fn pc_direct() -> bool {
+    use std::sync::OnceLock;
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var("SOR_PC_DIRECT").map_or(true, |v| v.trim() != "0"))
+}
+
 pub(crate) fn pc_aa() -> bool {
     use std::sync::OnceLock;
     static V: OnceLock<bool> = OnceLock::new();
@@ -257,6 +270,13 @@ impl Renderer {
         self.pc.art_items.clear();
         self.pc.reads_at.clear();
         self.pc.reads_prev.clear();
+        // Test switch: SOR_PC_FALLBACK_EVERY=N draws every Nth frame the
+        // original way (fallback ticks after PC ticks).
+        static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let every = *EVERY.get_or_init(|| std::env::var("SOR_PC_FALLBACK_EVERY").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
+        if every > 0 && self.frame % every == 0 {
+            return Err("forced (SOR_PC_FALLBACK_EVERY)");
+        }
         // Buffers this tick filled with a plain copy of the picture
         // (`plain_read`): reading them back is reading the picture.
         let mut plain_copies: Vec<u32> = Vec::new();
@@ -935,6 +955,33 @@ impl Renderer {
         self.pc_copy_slot(enc, dst ^ 1, dst);
     }
 
+    /// The first tick drawn the original way after PC ticks: the GS
+    /// displayed buffer was not drawn in those (`pc_direct_copy`), so the
+    /// game's effects that read it (anti-flicker) would see a picture from
+    /// before them. It gets the picture shown last.
+    pub(crate) fn pc_seed_shown(&mut self, enc: &mut gpu::CommandEncoder) {
+        if self.pc.active || !self.pc.prev_active || !pc_direct() || self.replay.alpha.is_some() {
+            return;
+        }
+        let (Some(l), Some(slot)) = (self.pc.layout, self.pc.shown) else { return };
+        let key = PC_KEY + slot;
+        let made = self.pc.scales.get(&key).copied().unwrap_or(self.settings.scale);
+        if made != self.settings.scale {
+            return;
+        }
+        let Some(s) = self.targets.get(&key) else { return };
+        // The displayed buffer, and the back buffer: it was not cleared in
+        // the PC ticks (`pc_direct_clear`), so a tick that draws without
+        // clearing it starts from the last picture, as a PC tick does
+        // (`pc_seed`).
+        for k in [l.shown, l.scene] {
+            let Some(d) = self.targets.get(&k).filter(|d| d.tex.width() == s.tex.width()) else { continue };
+            let h = s.tex.height().min(d.tex.height());
+            enc.copy_texture_to_texture(s.tex.as_image_copy(), d.tex.as_image_copy(), gpu::Extent3d { width: d.tex.width(), height: h, depth_or_array_layers: 1 });
+            self.work[1] += 1;
+        }
+    }
+
     /// Copies picture slot `src` into slot `dst` (made if missing); skipped
     /// when `src` is missing or its size differs.
     fn pc_copy_slot(&mut self, enc: &mut gpu::CommandEncoder, src: u32, dst: u32) {
@@ -1008,6 +1055,92 @@ impl Renderer {
             }
             _ => {}
         }
+    }
+
+    /// The display copy `op` of a picture drawn the PC way, without the GS
+    /// buffers: nothing is copied into the GS displayed buffer; `present`
+    /// shows the picture's slot itself (`pc_present_begin`). With
+    /// anti-aliasing the slot is resolved (TAA, or DLSS/FSR/XeSS into the
+    /// upscaler's output) in place. Before, the picture was swapped into
+    /// the 512-line back buffer, clamped and copied into the 512-line
+    /// displayed buffer. A stretching copy (the cell) keeps the old route.
+    /// True when the copy was done.
+    pub(crate) fn pc_direct_copy(&mut self, enc: &mut gpu::CommandEncoder, b: &mut Batch, op: &sor_native::items::FrameOp, ctx: &NativeCtx) -> bool {
+        let FrameOpKind::Copy { fbp, fbw, src, stretch, .. } = op.kind else { return false };
+        if !pc_direct() || stretch.is_some() || self.pc.copy.is_some() {
+            return false;
+        }
+        let Some(l) = self.pc.layout else { return false };
+        if tkey(fbp, fbw) != l.scene || tkey(ctx.frame.fbp(), ctx.frame.fbw()) != l.shown {
+            return false;
+        }
+        let replay = self.replay.alpha.is_some();
+        let slot = if replay { self.pc.replay_slot } else { self.pc.shown };
+        let Some(slot) = slot else { return false };
+        let key = PC_KEY + slot;
+        if !self.targets.contains_key(&key) {
+            return false;
+        }
+        self.flush(enc, b);
+        self.rhi_flush(enc);
+        // The HUD layer goes with a whole-buffer copy, as in
+        // `draw_frame_op_inner`.
+        let r = op.rect;
+        let w = ctx.frame.fbw().max(1) * 64;
+        let whole = r[0] <= w / 20 && r[2] * 20 >= w * 19 && r[1] <= 8;
+        if whole && !self.ui.layers.is_empty() {
+            if let Some(lay) = self.ui.layers.remove(&l.scene) {
+                let size = self.targets.get(&l.shown).or_else(|| self.targets.get(&l.scene)).map(|t| t.tex.size());
+                if size.is_none_or(|s| s == lay.tex.size()) {
+                    self.ui.drop_layer(l.shown);
+                    self.ui.layers.insert(l.shown, lay);
+                } else {
+                    self.ui.spare = Some(lay);
+                }
+            }
+        }
+        // An in-between's first copy (nothing redrawn yet) has nothing new
+        // to resolve.
+        if self.taa.active() && pc_aa() && !(replay && !self.taa.replay_drawn) {
+            let region = crate::upscale::CopyRegion { dst: l.shown, rect: [r[0], r[1], r[2], r[3]], src: [src[0], src[1]] };
+            if let Some(v) = self.taa_resolve(enc, key, Some(region)) {
+                let t = &self.targets[&key].tex;
+                let (a, d) = (v.texture().size(), t.size());
+                if a.width == d.width && a.height == d.height {
+                    enc.copy_texture_to_texture(v.texture().as_image_copy(), t.as_image_copy(), d);
+                }
+            }
+        }
+        if let Some(t) = self.targets.get_mut(&key) {
+            t.last_used = self.frame;
+        }
+        self.pc.copied = false;
+        self.pc.direct_copies += 1;
+        self.frame_native.drawn += 1;
+        true
+    }
+
+    /// The frame clear of the GS back buffer in a tick drawn the PC way:
+    /// `pc_frame_op` cleared the picture's slot; the back buffer itself is
+    /// not drawn in such a tick, so clearing it (a whole 512-line buffer
+    /// and its depth) is skipped. The HUD layer goes as in
+    /// `draw_frame_op_inner`. The first tick drawn the original way after
+    /// PC ticks gets the last picture there (`pc_seed_shown`).
+    pub(crate) fn pc_direct_clear(&mut self, op: &sor_native::items::FrameOp, ctx: &NativeCtx) -> bool {
+        if !matches!(op.kind, FrameOpKind::Clear { .. }) || !pc_direct() || !self.pc.active || self.replay.alpha.is_some() {
+            return false;
+        }
+        let Some(l) = self.pc.layout else { return false };
+        if tkey(ctx.frame.fbp(), ctx.frame.fbw()) != l.scene {
+            return false;
+        }
+        let r = op.rect;
+        let w = ctx.frame.fbw().max(1) * 64;
+        if r[0] <= w / 20 && r[2] * 20 >= w * 19 && r[1] <= 8 {
+            self.ui.drop_layer(l.scene);
+        }
+        self.pc.direct_clears += 1;
+        true
     }
 
     /// Before the native display copy `op`: with anti-aliasing on, puts the
@@ -1149,22 +1282,34 @@ impl Renderer {
     /// the PC way); call again with the result to put it back.
     pub(crate) fn pc_display_swap(&mut self, back: Option<(u32, u32)>) -> Option<(u32, u32)> {
         if let Some((a, b)) = back {
-            if let (Some(x), Some(y)) = (self.targets.remove(&a), self.targets.remove(&b)) {
-                self.targets.insert(a, y);
-                self.targets.insert(b, x);
+            // The displayed buffer may not exist (`pc_direct_copy` does not
+            // draw it): the picture then went there alone and comes back.
+            match (self.targets.remove(&a), self.targets.remove(&b)) {
+                (Some(x), Some(y)) => {
+                    self.targets.insert(a, y);
+                    self.targets.insert(b, x);
+                }
+                (Some(x), None) => {
+                    self.targets.insert(b, x);
+                }
+                (None, Some(y)) => {
+                    self.targets.insert(b, y);
+                }
+                (None, None) => {}
             }
             return None;
         }
         let l = self.pc.layout?;
         let slot = self.pc.shown?;
         let key = PC_KEY + slot;
-        let (x, y) = (self.targets.remove(&l.shown)?, self.targets.remove(&key));
-        let Some(y) = y else {
-            self.targets.insert(l.shown, x);
+        let y = self.targets.remove(&key)?;
+        if let Some(x) = self.targets.remove(&l.shown) {
+            self.targets.insert(key, x);
+        } else if !pc_direct() {
+            self.targets.insert(key, y);
             return None;
-        };
+        }
         self.targets.insert(l.shown, y);
-        self.targets.insert(key, x);
         Some((l.shown, key))
     }
 
@@ -1272,7 +1417,9 @@ impl Renderer {
         // and HUD layers are put back after presenting.
         let stretching = self.pc.layout.is_some_and(|l| l.stretch != [1.0, 1.0]);
         if let (None, Some(Command::Native { frame, anchor, ctx }), Some(l), true) = (&kept.copy, &kept.frame_copy, self.pc.layout, (self.taa.active() && pc_aa()) || stretching) {
-            let saved = self.save_target(l.shown);
+            // A direct copy (`pc_direct_copy`) leaves the displayed buffer
+            // alone: nothing to keep.
+            let saved = if pc_direct() && !stretching { None } else { self.save_target(l.shown) };
             let layers = self.ui.assignment();
             self.pc.copied = false;
             self.draw_native(&mut enc, &mut b, *frame, *anchor, ctx, mem);
@@ -1323,11 +1470,13 @@ impl Renderer {
     pub(crate) fn pc_stats(&self) -> String {
         let fb: Vec<String> = self.pc.fallbacks.iter().map(|(k, n)| format!("{k} {n}")).collect();
         format!(
-            "pc frame: {} ticks, {} between, original: {}; gs-path draws in pc ticks {}\n{}",
+            "pc frame: {} ticks, {} between, original: {}; gs-path draws in pc ticks {}; direct display copies {}, back-buffer clears skipped {}\n{}",
             self.pc.ticks,
             self.pc.replays,
             if fb.is_empty() { "-".into() } else { fb.join(", ") },
             self.pc.gs_draws,
+            self.pc.direct_copies,
+            self.pc.direct_clears,
             self.buffer_census()
         )
     }

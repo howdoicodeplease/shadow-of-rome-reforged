@@ -181,6 +181,10 @@ impl Renderer {
             return;
         }
         self.pc_frame_op(enc, b, op, ctx);
+        // A PC tick's display copy needs no GS buffers (`pc_direct_copy`).
+        if self.pc_direct_copy(enc, b, op, ctx) || self.pc_direct_clear(op, ctx) {
+            return;
+        }
         // With anti-aliasing, the PC picture's display copy resolves the
         // picture itself (`pc_aa_copy_begin`).
         let pc_aa = self.pc_aa_copy_begin(enc, b, op, ctx);

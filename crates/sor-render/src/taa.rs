@@ -1012,7 +1012,7 @@ impl Renderer {
                     sample_count: 1,
                     dimension: gpu::TextureDimension::D2,
                     format: TARGET_FORMAT,
-                    usage: gpu::TextureUsages::RENDER_ATTACHMENT | gpu::TextureUsages::TEXTURE_BINDING,
+                    usage: gpu::TextureUsages::RENDER_ATTACHMENT | gpu::TextureUsages::TEXTURE_BINDING | gpu::TextureUsages::COPY_SRC,
                     view_formats: &[],
                     texture_binding_view_dimension: None,
                 });
@@ -1166,7 +1166,7 @@ impl Renderer {
                 sample_count: 1,
                 dimension: gpu::TextureDimension::D2,
                 format: TARGET_FORMAT,
-                usage: gpu::TextureUsages::RENDER_ATTACHMENT | gpu::TextureUsages::TEXTURE_BINDING,
+                usage: gpu::TextureUsages::RENDER_ATTACHMENT | gpu::TextureUsages::TEXTURE_BINDING | gpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
                 texture_binding_view_dimension: None,
             });
@@ -1360,7 +1360,7 @@ impl Renderer {
                 sample_count: 1,
                 dimension: gpu::TextureDimension::D2,
                 format: TARGET_FORMAT,
-                usage: gpu::TextureUsages::STORAGE_BINDING | gpu::TextureUsages::TEXTURE_BINDING,
+                usage: gpu::TextureUsages::STORAGE_BINDING | gpu::TextureUsages::TEXTURE_BINDING | gpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
                 texture_binding_view_dimension: None,
             });

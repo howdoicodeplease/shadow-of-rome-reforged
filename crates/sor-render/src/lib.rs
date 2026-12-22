@@ -1795,6 +1795,7 @@ impl Renderer {
         if self.replay.alpha.is_none() {
             self.pc.art_scan = art.clone();
             self.pc_begin(cmds, &hud, &rt_points, &plan);
+            self.pc_seed_shown(&mut enc);
         }
         let census = std::env::var_os("SOR_FRAME_CENSUS").is_some();
         let mut cen: std::collections::BTreeMap<String, u32> = Default::default();
@@ -2372,6 +2373,18 @@ impl Renderer {
             .clamp(self.fewest_lines(key, height), 2048)
             .min(max_lines.max(1));
         let frame = self.frame;
+        // The PC picture stands in the back buffer's place for the display
+        // copy's resolve (`pc_aa_copy_begin`): it keeps its own (screen)
+        // height. Growing it to the GS path's 512 lines here (the clamp
+        // draw of an unclamped picture did, in arena fights) made the
+        // resolve see a 512-line picture: TAA/DLSS dropped out for those
+        // frames. `SOR_PC_AA_GROW=1` = old.
+        if self.pc.aa_swapped && self.pc.layout.is_some_and(|l| l.scene == key) && !pc_aa_grow_old() {
+            if let Some(t) = self.targets.get_mut(&key) {
+                t.last_used = frame;
+                return key;
+            }
+        }
         if let Some(t) = self.targets.get_mut(&key) {
             t.last_used = frame;
             if t.height >= height {
@@ -2744,11 +2757,6 @@ impl Renderer {
             self.converting = false;
             self.draws -= 1;
         }
-        // A blend that reads the frame buffer must see clamped values.
-        let reads_cd = st.abe && (st.alpha.a() == 1 || st.alpha.b() == 1 || st.alpha.d() == 1);
-        if reads_cd && self.clamping == 0 {
-            self.clamp_target(enc, b, fbp, mem);
-        }
         let (tw, th) = {
             let t = &self.targets[&fbp];
             (t.width, t.height)
@@ -2763,6 +2771,14 @@ impl Renderer {
             ui_layer::holds(st)
         };
         let ui = top && self.ui.route && self.ui.stopped != Some(self.frame) && holds;
+        // A blend that reads the frame buffer must see clamped values. A
+        // draw into the HUD layer reads the layer, not the frame buffer: the
+        // buffer is neither clamped for it nor marked by it (below).
+        // SOR_UI_CLAMP_OLD=1: as before (clamp passes over the GS buffer).
+        let reads_cd = st.abe && (st.alpha.a() == 1 || st.alpha.b() == 1 || st.alpha.d() == 1);
+        if reads_cd && self.clamping == 0 && (!ui || ui_clamp_old()) {
+            self.clamp_target(enc, b, fbp, mem);
+        }
         if ui {
             let size = self.targets[&fbp].tex.size();
             // Starting (clearing or resizing) a layer: the HUD renderer's
@@ -3084,7 +3100,7 @@ impl Renderer {
         u.zmap[3] = (fb16 && self.clamping == 0 && !partial) as u32;
         if let Some(t) = self.targets.get_mut(&fbp) {
             t.wrote16 = fb16;
-            if self.clamping == 0 && st.abe {
+            if self.clamping == 0 && st.abe && (!ui || ui_clamp_old()) {
                 // Bounding box of the draw, inside the scissor.
                 let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
                 for v in &d.vertices {
@@ -5807,6 +5823,11 @@ fn present_debug(frame: u64) -> bool {
     *ON.get_or_init(|| std::env::var_os("SOR_PRESENT_DEBUG").is_some()) && (all || frame % 300 < 8)
 }
 
+fn ui_clamp_old() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("SOR_UI_CLAMP_OLD").is_ok_and(|v| v.trim() == "1"))
+}
+
 fn pc_regrow_shown() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     // Regrowing a screen-high picture to the GS buffer's size at present
@@ -5847,4 +5868,11 @@ const ORPHAN_PX_MAX: usize = 4 << 20;
 fn seed_from_uploads() -> bool {
     static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *E.get_or_init(|| std::env::var("SOR_TARGET_SEED").map_or(true, |v| v != "mem"))
+}
+
+/// `SOR_PC_AA_GROW=1`: the PC picture swapped in for the resolve may be
+/// grown to the GS path's height again (see `ensure_target`).
+fn pc_aa_grow_old() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("SOR_PC_AA_GROW").is_ok_and(|v| v == "1"))
 }
