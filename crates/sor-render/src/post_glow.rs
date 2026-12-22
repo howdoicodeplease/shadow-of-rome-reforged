@@ -164,7 +164,7 @@ impl Uniform {
     }
 }
 
-const SHADER: &str = include_str!("post_glow.wgsl");
+pub(crate) const SHADER: &str = include_str!("post_glow.wgsl");
 
 fn pipe(c: &mut PostCtx, key: &'static str, fs: &'static str, format: gpu::TextureFormat) -> gpu::RenderPipeline {
     c.pipeline(key, |d| {

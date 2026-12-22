@@ -100,7 +100,7 @@ impl Uniform {
     }
 }
 
-const SHADER: &str = include_str!("post_focus.wgsl");
+pub(crate) const SHADER: &str = include_str!("post_focus.wgsl");
 
 /// What a pass binds besides the uniform: the sampled source (binding 1,
 /// with the sampler at 2), `aux` read texel by texel (3), the depth copy

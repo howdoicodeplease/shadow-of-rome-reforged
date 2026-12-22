@@ -451,3 +451,28 @@ impl Renderer {
         }
     }
 }
+
+#[cfg(test)]
+mod shader_tests {
+    /// The effect shaders parse and validate as they are built (they are
+    /// otherwise only compiled when an area turns the effect on).
+    #[test]
+    fn effect_shaders_validate() {
+        let vs = super::FULLSCREEN_VS;
+        let pre = super::hd_prelude();
+        let (g0, g1) = crate::post_glow::glare::shader_halves();
+        let srcs = [
+            ("focus", format!("{pre}\n{vs}\n{}", crate::post_focus::SHADER)),
+            ("glow", format!("{pre}\n{vs}\n{}", crate::post_glow::SHADER)),
+            ("glare cover", format!("{vs}\n{g0}")),
+            ("glare shape", format!("{g1}")),
+            ("scatter", crate::post_glow::scatter::SHADER.to_string()),
+        ];
+        for (name, src) in srcs {
+            let m = naga::front::wgsl::parse_str(&src).unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(&src)));
+            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+                .validate(&m)
+                .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        }
+    }
+}

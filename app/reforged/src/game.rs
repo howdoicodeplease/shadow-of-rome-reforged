@@ -8,8 +8,8 @@
 //! the ones the original would not let you skip),
 //! Alt+F4 quits, F11 switches between fullscreen,
 //! borderless (fullscreen windowed) and windowed, F9 switches between
-//! widescreen (16:9, the default) and the PS2's 4:3, and ` (under Esc)
-//! saves a bug report
+//! widescreen (16:9, the default) and the PS2's 4:3, F8 between crisp
+//! text and the PS2's bitmap font, and ` (under Esc) saves a bug report
 //! (see `bugreport`). The display options are saved in
 //! `display.ini` (see `display`).
 
@@ -4232,6 +4232,18 @@ impl ApplicationHandler for Game {
                     KeyCode::F5 if pressed && !repeat => self.quick_save(),
                     KeyCode::F6 if pressed && !repeat => self.quick_load(),
                     KeyCode::F5 | KeyCode::F6 => {}
+                    KeyCode::F8 if pressed && !repeat => {
+                        self.display.crisp_text = !self.display.crisp_text;
+                        self.display.save();
+                        if let Some(gpu) = self.gpu.as_mut() {
+                            let crisp = self.display.crisp_text;
+                gpu.set(move |r| r.set_crisp_text(crisp));
+                        }
+                        println!(
+                            "reforged: {} text",
+                            if self.display.crisp_text { "crisp" } else { "original" }
+                        );
+                    }
                     KeyCode::F7 if pressed && !repeat => {
                         self.display.perf = self.display.perf.next();
                         self.display.save();

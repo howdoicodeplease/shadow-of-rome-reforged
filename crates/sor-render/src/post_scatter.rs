@@ -22,7 +22,7 @@ use crate::native_post::PostCtx;
 
 pub(crate) const LIGHT_SCATTERING: u8 = 12;
 
-const SHADER: &str = include_str!("post_scatter.wgsl");
+pub(crate) const SHADER: &str = include_str!("post_scatter.wgsl");
 
 /// `classSCREFC::mEnv` scissor (top, bottom, right, left) and `za_cache`.
 const SCISSOR_T: u32 = 0x78b4 + 0xc;

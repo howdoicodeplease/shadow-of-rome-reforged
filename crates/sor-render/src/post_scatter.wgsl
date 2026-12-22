@@ -77,7 +77,7 @@ fn vs_scatter(v: VIn) -> VOut {
 fn extinction(c: vec3<f32>, k: u32, idx: u32) -> vec3<f32> {
     let m = word(u.masks, k);
     let open = vec3<bool>((m & 0xffu) == 0u, ((m >> 8u) & 0xffu) == 0u, ((m >> 16u) & 0xffu) == 0u);
-    return select(c, floor(c * att(k, idx) / 128.0), open);
+    return select(c, (c * att(k, idx) / 128.0), open);
 }
 
 fn inside(g: vec2<f32>, r: vec4<f32>) -> bool {
@@ -91,7 +91,7 @@ fn inside(g: vec2<f32>, r: vec4<f32>) -> bool {
 fn fs_scatter(i: VOut) -> @location(0) vec4<f32> {
     let p = vec2<i32>(i.pos.xy);
     let f = textureLoad(frame, p, 0);
-    var c = round(clamp(f.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * 255.0);
+    var c = (clamp(f.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * 255.0);
     let g = floor(i.pos.xy / u.k.xy);
     let idx = depth_level(p);
     // No loops: FXC (DX12) can't take a loop that writes a vector lane by
@@ -109,7 +109,7 @@ fn fs_scatter(i: VOut) -> @location(0) vec4<f32> {
         }
     }
     if inside(g, u.rb) {
-        let cs = floor(floor(i.color.rgb) * ins(idx) / 128.0);
+        let cs = ((i.color.rgb) * ins(idx) / 128.0);
         c = min(c + cs, vec3<f32>(255.0));
     }
     return vec4<f32>(c / 255.0, f.a);

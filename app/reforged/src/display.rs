@@ -992,7 +992,7 @@ impl Display {
         self.tex_store = true;
         self.tex_table = true;
         self.texture_edges = true;
-        self.crisp_text = true;
+       
         self.shadow_merge = true;
     }
 

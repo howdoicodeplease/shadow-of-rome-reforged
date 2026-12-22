@@ -82,6 +82,6 @@ fn vs_shape(v: VIn) -> VOut {
 @fragment
 fn fs_shape(i: VOut) -> @location(0) vec4<f32> {
     let t = textureLoad(cover, vec2<i32>(0, 0), 0);
-    let c = floor(floor(i.color) * t / 128.0);
+    let c = ((i.color) * t / 128.0);
     return vec4<f32>(c.rgb / 255.0, c.a / 128.0);
 }

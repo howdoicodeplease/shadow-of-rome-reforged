@@ -304,3 +304,8 @@ fn cover_clut(wk: &[u8], a: usize, t: usize, len: usize, num: usize) -> Option<[
     let t = wk.get(t..t + len)?;
     super::make_level_clut(a, t, num.min(len))
 }
+
+#[cfg(test)]
+pub(crate) fn shader_halves() -> (&'static str, &'static str) {
+    halves()
+}

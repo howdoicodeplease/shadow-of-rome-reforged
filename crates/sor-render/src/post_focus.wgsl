@@ -37,7 +37,7 @@ fn gs_units(c: vec4<f32>) -> vec4<f32> {
 }
 
 fn to8(c: vec3<f32>) -> vec3<f32> {
-    return round(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)) * 255.0);
+    return (clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)) * 255.0);
 }
 
 // Bilinear sample at GS texture coordinates `uv` (GS texels of the
@@ -46,9 +46,9 @@ fn to8(c: vec3<f32>) -> vec3<f32> {
 fn bilinear(uv: vec2<f32>) -> vec4<f32> {
     let t = textureSampleLevel(src, smp, uv / u.size.zw, 0.0);
     if u.m.x != 0.0 {
-        return floor(gs_units(t) + 0.5);
+        return (gs_units(t));
     }
-    return floor(t + 0.5);
+    return (t);
 }
 
 // A copy from `src`, UV = corner * k.xy + k.zw (GS texels): the reduction
@@ -154,9 +154,9 @@ fn fs_focus_final(i: FsOut) -> @location(0) vec4<f32> {
         return vec4<f32>(rgb / 255.0, f.a);
     }
     let t = bilinear(vec2<f32>(0.75, 0.75) + g * 0.5);
-    let cs = min(floor(t * u.color / 128.0), vec4<f32>(255.0));
+    let cs = min((t * u.color / 128.0), vec4<f32>(255.0));
     let cd = to8(f.rgb);
-    let rgb = clamp(floor((cs.rgb - cd) * cs.a / 128.0) + cd, vec3<f32>(0.0), vec3<f32>(255.0));
+    let rgb = clamp(((cs.rgb - cd) * cs.a / 128.0) + cd, vec3<f32>(0.0), vec3<f32>(255.0));
     return vec4<f32>(rgb / 255.0, f.a);
 }
 
@@ -172,12 +172,12 @@ fn fs_bloom_reduce(i: FsOut) -> @location(0) vec4<f32> {
         c = gs_units(hd_area(src, smp, (p * 2.0 - 1.0) / u.size.zw, (p * 2.0 + 1.0) / u.size.zw));
     }
     let lum = table(u32(c.g));
-    var rgb = min(floor(c.rgb * lum / 128.0), vec3<f32>(255.0));
+    var rgb = min((c.rgb * lum / 128.0), vec3<f32>(255.0));
     let fs = vec2<f32>(textureDimensions(src));
     let q = vec2<i32>(floor(p * 2.0 * fs / u.size.zw));
     let fa = u32(clamp(round(textureLoad(src, q, 0).a * 128.0), 0.0, 255.0));
     let oa = table(256u + fa);
-    rgb = min(floor(rgb * oa / 128.0), vec3<f32>(255.0));
+    rgb = min((rgb * oa / 128.0), vec3<f32>(255.0));
     return vec4<f32>(rgb, oa);
 }
 
@@ -193,7 +193,7 @@ fn tap(p: vec2<f32>, off: vec2<f32>, out_c: ptr<function, vec4<f32>>) -> bool {
     }
     let uv = vec2<f32>(0.5) + (p - off) * (wh + vec2<f32>(0.0625)) / wh;
     let t = bilinear(uv);
-    *out_c = min(floor(t * u.color / 128.0), vec4<f32>(255.0));
+    *out_c = min((t * u.color / 128.0), vec4<f32>(255.0));
     return true;
 }
 
@@ -210,13 +210,13 @@ fn fs_bloom_step(i: FsOut) -> @location(0) vec4<f32> {
         v = c;
     }
     if tap(p, vec2<f32>(d.x, -d.y), &c) {
-        v = vec4<f32>(clamp(floor((c.rgb - v.rgb) * 64.0 / 128.0) + v.rgb, vec3<f32>(0.0), vec3<f32>(255.0)), c.a);
+        v = vec4<f32>(clamp(((c.rgb - v.rgb) * 64.0 / 128.0) + v.rgb, vec3<f32>(0.0), vec3<f32>(255.0)), c.a);
     }
     if tap(p, vec2<f32>(-d.x, d.y), &c) {
-        v = vec4<f32>(clamp(floor((c.rgb - v.rgb) * 42.0 / 128.0) + v.rgb, vec3<f32>(0.0), vec3<f32>(255.0)), c.a);
+        v = vec4<f32>(clamp(((c.rgb - v.rgb) * 42.0 / 128.0) + v.rgb, vec3<f32>(0.0), vec3<f32>(255.0)), c.a);
     }
     if tap(p, vec2<f32>(d.x, d.y), &c) {
-        v = vec4<f32>(clamp(floor((c.rgb - v.rgb) * 32.0 / 128.0) + v.rgb, vec3<f32>(0.0), vec3<f32>(255.0)), c.a);
+        v = vec4<f32>(clamp(((c.rgb - v.rgb) * 32.0 / 128.0) + v.rgb, vec3<f32>(0.0), vec3<f32>(255.0)), c.a);
     }
     return v;
 }
@@ -238,7 +238,7 @@ fn fs_bloom_add(i: FsOut) -> @location(0) vec4<f32> {
         return vec4<f32>(rgb / 255.0, f.a);
     }
     let t = bilinear(vec2<f32>(u.k.z) + (g + vec2<f32>(u.k.w)) * u.m.zw / vec2<f32>(512.0, 224.0));
-    let rgb = min(to8(f.rgb) + floor(t.rgb * u.color.a / 128.0), vec3<f32>(255.0));
+    let rgb = min(to8(f.rgb) + (t.rgb * u.color.a / 128.0), vec3<f32>(255.0));
     return vec4<f32>(rgb / 255.0, f.a);
 }
 
@@ -250,10 +250,10 @@ fn fs_star_step(i: FsOut) -> @location(0) vec4<f32> {
     let p = floor(i.pos.xy);
     let wh = u.size.xy;
     let base = bilinear(vec2<f32>(0.5) + p * (wh + vec2<f32>(0.0625)) / wh);
-    var v = min(floor(base * u.color / 128.0), vec4<f32>(255.0));
+    var v = min((base * u.color / 128.0), vec4<f32>(255.0));
     var c = vec4<f32>(0.0);
     if tap(p, u.k.xy, &c) {
-        v = vec4<f32>(min(v.rgb + floor(c.rgb * u.k.z / 128.0), vec3<f32>(255.0)), c.a);
+        v = vec4<f32>(min(v.rgb + (c.rgb * u.k.z / 128.0), vec3<f32>(255.0)), c.a);
     }
     return v;
 }
@@ -277,14 +277,14 @@ fn fs_star_sum(i: FsOut) -> @location(0) vec4<f32> {
 fn fs_after_mask(i: FsOut) -> @location(0) vec4<f32> {
     let p = floor(i.pos.xy);
     let c = textureLoad(aux, vec2<i32>(p), 0);
-    var rgb = min(floor(c.rgb * table(u32(c.g)) / 128.0), vec3<f32>(255.0));
+    var rgb = min((c.rgb * table(u32(round(c.g))) / 128.0), vec3<f32>(255.0));
     let fs = vec2<f32>(textureDimensions(src));
     let gy = clamp(p.y * 2.0, u.sc.y, u.sc.w);
     let q = vec2<i32>(floor(vec2<f32>(p.x * 2.0, gy) * fs / u.size.zw));
     let fa = u32(clamp(round(textureLoad(src, q, 0).a * 128.0), 0.0, 255.0));
     let oa = table(256u + fa);
-    rgb = min(floor(rgb * oa / 128.0), vec3<f32>(255.0));
-    rgb = min(floor(rgb * u.color.rgb / 128.0), vec3<f32>(255.0));
+    rgb = min((rgb * oa / 128.0), vec3<f32>(255.0));
+    rgb = min((rgb * u.color.rgb / 128.0), vec3<f32>(255.0));
     return vec4<f32>(rgb, oa);
 }
 
@@ -301,5 +301,5 @@ fn fs_after_trail(i: FsOut) -> @location(0) vec4<f32> {
     if u.k.y != 0.0 {
         return vec4<f32>(h, c.a);
     }
-    return vec4<f32>(min(c.rgb + floor(h * u.color.rgb / 128.0), vec3<f32>(255.0)), c.a);
+    return vec4<f32>(min(c.rgb + (h * u.color.rgb / 128.0), vec3<f32>(255.0)), c.a);
 }

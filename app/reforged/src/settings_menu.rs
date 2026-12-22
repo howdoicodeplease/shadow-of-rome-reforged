@@ -1067,7 +1067,7 @@ fn current_setup(ctx: &Ctx, desktop: (u32, u32)) -> Option<usize> {
 /// (Dec 21 user rule; `Display::no_ps2_faults` fixes their settings).
 fn gone(item: Item) -> bool {
     use Item::*;
-    matches!(item, Text | HudRenderer | TextureSource | Renderer3d | TextureEdges | ShadowOverlap)
+    matches!(item, HudRenderer | TextureSource | Renderer3d | TextureEdges | ShadowOverlap)
 }
 
 fn base_items(tab: usize) -> Vec<Item> {
@@ -3807,6 +3807,7 @@ impl SettingsMenu {
                 KeyCode::Escape => Some("Pause"),
                 KeyCode::F1 => Some("Options"),
                 KeyCode::F7 => Some("FPS"),
+                KeyCode::F8 => Some("Text"),
                 KeyCode::F9 => Some("16:9"),
                 KeyCode::F11 => Some("Window"),
                 _ => None,

@@ -212,18 +212,20 @@ fn fs(i: VOut) -> FOut {
         let tcc = u.f0.w == 1u;
         var rgb: vec3<f32>;
         var a: f32;
-        // Integer products: (T * C) >> 7.
+        // T * C / 128, kept smooth (the GS cut it to whole steps: banding
+        // on 4K gradients). Alpha keeps the whole step, as the alpha test
+        // compares it with an integer reference.
         if (tfx == 0u) {
-            rgb = floor(t.rgb * c.rgb / 128.0);
+            rgb = t.rgb * c.rgb / 128.0;
             a = select(c.a, floor(t.a * c.a / 128.0), tcc);
         } else if (tfx == 1u) {
             rgb = t.rgb;
             a = select(c.a, t.a, tcc);
         } else if (tfx == 2u) {
-            rgb = floor(t.rgb * c.rgb / 128.0) + c.a;
+            rgb = t.rgb * c.rgb / 128.0 + c.a;
             a = select(c.a, t.a + c.a, tcc);
         } else {
-            rgb = floor(t.rgb * c.rgb / 128.0) + c.a;
+            rgb = t.rgb * c.rgb / 128.0 + c.a;
             a = select(c.a, t.a, tcc);
         }
         c = vec4<f32>(min(rgb, vec3<f32>(255.0)), min(a, 255.0));
