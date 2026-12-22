@@ -72,6 +72,9 @@ unsafe_code = "forbid"
 
 [profile.release]
 debug = 1
+# The game code calls into the runtime for every memory access and call, a
+# crate away: worth about 6% of a game step.
+lto = "thin"
 
 # The debug-profile exe for chasing crashes: release speed, full debug
 # symbols and debug assertions on. "Play Shadow of Rome (debug build).bat"

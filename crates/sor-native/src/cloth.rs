@@ -538,6 +538,48 @@ pub struct ClothSet {
     frame: u32,
 }
 
+/// One part's cloth, out of its [`ClothSet`] for a step.
+#[derive(Debug)]
+pub struct LentPiece {
+    piece: Option<(Cloth, u32)>,
+    frame: u32,
+}
+
+impl LentPiece {
+    /// [`ClothSet::step_free`] for this piece.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_free(
+        &mut self,
+        freedom: &[f32],
+        indices: impl FnOnce() -> Vec<u32>,
+        weld: &[u32],
+        targets: &[V3],
+        params: ClothParams,
+        colliders: &[Collider],
+        wind: V3,
+        dt: f32,
+    ) -> Option<&Cloth> {
+        if targets.len() != freedom.len() || targets.is_empty() {
+            return None;
+        }
+        let fresh = self.piece.as_ref().is_none_or(|(c, _)| c.positions().len() != targets.len());
+        if fresh {
+            let idx = indices();
+            if idx.is_empty() || idx.len() % 3 != 0 || idx.iter().any(|&i| i as usize >= targets.len()) {
+                return None;
+            }
+            let mut cloth = Cloth::new(targets, &idx, freedom, params);
+            cloth.weld(weld);
+            self.piece = Some((cloth, self.frame));
+        }
+        let entry = self.piece.as_mut()?;
+        entry.1 = self.frame;
+        entry.0.params = params;
+        entry.0.step(&ClothInput { targets, colliders, wind, dt });
+        Some(&entry.0)
+    }
+}
+
 impl ClothSet {
     pub fn new() -> Self {
         Self::default()
@@ -600,25 +642,25 @@ impl ClothSet {
         wind: V3,
         dt: f32,
     ) -> Option<&Cloth> {
-        if targets.len() != freedom.len() || targets.is_empty() {
-            return None;
+        let mut piece = self.lend(part);
+        let stepped = piece.step_free(freedom, indices, weld, targets, params, colliders, wind, dt).is_some();
+        self.give_back(part, piece);
+        if stepped { self.pieces.get(&part).map(|(c, _)| c) } else { None }
+    }
+
+    /// Take a part's piece out of the set, to step it on another thread
+    /// ([`LentPiece::step_free`]). Pieces share nothing, so any number can
+    /// be out at once and the order they are stepped in does not matter.
+    /// Give each back ([`ClothSet::give_back`]) before lending it again.
+    pub fn lend(&mut self, part: PartKey) -> LentPiece {
+        LentPiece { piece: self.pieces.remove(&part), frame: self.frame }
+    }
+
+    /// Return a piece taken with [`ClothSet::lend`].
+    pub fn give_back(&mut self, part: PartKey, lent: LentPiece) {
+        if let Some(p) = lent.piece {
+            self.pieces.insert(part, p);
         }
-        let frame = self.frame;
-        let fresh = self.pieces.get(&part).is_none_or(|(c, _)| c.positions().len() != targets.len());
-        if fresh {
-            let idx = indices();
-            if idx.is_empty() || idx.len() % 3 != 0 || idx.iter().any(|&i| i as usize >= targets.len()) {
-                return None;
-            }
-            let mut cloth = Cloth::new(targets, &idx, freedom, params);
-            cloth.weld(weld);
-            self.pieces.insert(part, (cloth, frame));
-        }
-        let entry = self.pieces.get_mut(&part)?;
-        entry.1 = frame;
-        entry.0.params = params;
-        entry.0.step(&ClothInput { targets, colliders, wind, dt });
-        Some(&entry.0)
     }
 
     /// Forget every piece (an area change, the option turned off).

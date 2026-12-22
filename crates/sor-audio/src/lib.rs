@@ -15,6 +15,7 @@
 #![forbid(unsafe_code)]
 
 pub mod adpcm;
+mod beside;
 pub mod cms;
 pub mod mix;
 pub mod reverb;
@@ -29,6 +30,8 @@ pub mod wav;
 pub use out::{AudioOut, RATE};
 pub use stretch::Player;
 
+use std::sync::{Arc, Mutex};
+
 use sor_platform::sif::IopServices;
 use sor_platform::PagedMem;
 
@@ -40,13 +43,17 @@ pub struct SoundIop {
     /// RPC calls answered (all servers).
     pub calls: u64,
     pub cms: cms::Cms,
-    pub snd: snddrv::SndDrv,
+    /// The sound driver, away on the mixing thread between a tick's vblank
+    /// and the game's next sound call.
+    snd: beside::Beside<snddrv::SndDrv>,
+    /// Mix on a thread of its own (`SOR_MIX_BESIDE=0`: in place).
+    beside: bool,
     out: AudioOut,
     /// Sim ticks per second (60, or 50 in the game's PAL mode).
     tick_hz: u32,
     /// Fractional frames carried between ticks.
     carry: u32,
-    wav: Option<wav::WavWriter>,
+    wav: Option<Arc<Mutex<wav::WavWriter>>>,
 }
 
 impl std::fmt::Debug for SoundIop {
@@ -68,7 +75,7 @@ impl SoundIop {
         spatial::init_from_env();
         reverb::init_from_env();
         let wav = std::env::var_os("SOR_AUDIO_WAV").and_then(|p| match wav::WavWriter::create(&p) {
-            Ok(w) => Some(w),
+            Ok(w) => Some(Arc::new(Mutex::new(w))),
             Err(e) => {
                 eprintln!("[audio] cannot write {}: {e}", std::path::Path::new(&p).display());
                 None
@@ -77,7 +84,8 @@ impl SoundIop {
         SoundIop {
             calls: 0,
             cms: cms::Cms::new(),
-            snd: snddrv::SndDrv::new(),
+            snd: beside::Beside::new(snddrv::SndDrv::new()),
+            beside: std::env::var("SOR_MIX_BESIDE").map_or(true, |v| v.trim() != "0"),
             out,
             tick_hz: 60,
             carry: 0,
@@ -106,8 +114,12 @@ impl SoundIop {
     /// Hands the positions the sim recorded to the sound driver. This is a
     /// host-only side channel: nothing here touches RPC replies or game RAM.
     fn drain_sources(&mut self) {
-        for r in spatial::take_records() {
-            self.snd.set_source(r);
+        let records = spatial::take_records();
+        if !records.is_empty() {
+            let mut snd = self.snd.get();
+            for r in records {
+                snd.set_source(r);
+            }
         }
     }
 }
@@ -121,7 +133,7 @@ impl IopServices for SoundIop {
         w.u32(self.tick_hz);
         w.u32(self.carry);
         self.cms.save(w);
-        self.snd.save(w);
+        self.snd.get().save(w);
     }
 
     /// Decodes everything before changing anything.
@@ -136,7 +148,7 @@ impl IopServices for SoundIop {
         self.tick_hz = tick_hz.max(1);
         self.carry = carry;
         self.cms = cms;
-        self.snd = snd;
+        self.snd.set(snd);
         spatial::discard_records();
         Ok(())
     }
@@ -151,11 +163,13 @@ impl IopServices for SoundIop {
             return;
         }
         if SND_SERVERS.contains(&rpc_id) {
-            self.snd.rpc(rpc_id, fno, send, recv, ram);
+            self.snd.get().rpc(rpc_id, fno, send, recv, ram);
         }
     }
 
     fn vblank(&mut self, ram: &mut PagedMem) {
+        // Last tick's mix is in the output queue before this one looks at it.
+        drop(self.snd.get());
         self.drain_sources();
         let n = self.frames_this_tick();
         let mut mix = vec![[0i32; 2]; n];
@@ -174,7 +188,7 @@ impl IopServices for SoundIop {
         self.cms.render_parts(ram, &mut mix, Some(&mut voices));
         // Core 1's reverb depth: what the game last set, else the game's
         // own area table (after a snapshot load, before it sets it again).
-        let depth = reverb::forced_depth().map(|d| [d, d]).or(self.snd.effect_depth).unwrap_or_else(|| {
+        let depth = reverb::forced_depth().map(|d| [d, d]).or(self.snd.get().effect_depth).unwrap_or_else(|| {
             let (a, b) = reverb::area();
             let d = reverb::area_depth(a, b);
             [d, d]
@@ -187,44 +201,48 @@ impl IopServices for SoundIop {
             reverb::Mode::Modern => voices,
             reverb::Mode::Off => Vec::new(),
         };
-        self.snd.crowd_on = mix::crowd_tick();
+        let crowd_on = mix::crowd_tick();
         let live = mix::speaker_live();
-        let mut pad = if live { vec![[0i32; 2]; n] } else { Vec::new() };
-        self.snd.render(&mut mix, &mut pad, depth, &streams);
-        if live {
-            let pf: Vec<[i16; 2]> = pad.iter().map(|f| [f[0].clamp(-32768, 32767) as i16, f[1].clamp(-32768, 32767) as i16]).collect();
-            mix::speaker_out().push(&pf);
-        }
-        // Player volumes (host only: the game never sees the mix).
-        let master = mix::master();
-        let frames: Vec<[i16; 2]> = mix
-            .iter()
-            .map(|f| {
-                let (l, r) = (mix::scale(f[0], master), mix::scale(f[1], master));
-                [l.clamp(-32768, 32767) as i16, r.clamp(-32768, 32767) as i16]
-            })
-            .collect();
         // Headless check of the real-time music (`SOR_RTMUSIC_INLINE=1`):
         // play it into this tick's frames, as if the device ran in step.
-        let frames = if std::env::var_os("SOR_RTMUSIC_INLINE").is_some() {
-            let mut rt = vec![[0f32; 2]; frames.len()];
-            rtmusic::render(&mut rt);
-            frames
-                .iter()
-                .zip(&rt)
-                .map(|(f, r)| {
-                    let add = |a: i16, b: f32| (i32::from(a) + (b * 32768.0) as i32).clamp(-32768, 32767) as i16;
-                    [add(f[0], r[0]), add(f[1], r[1])]
-                })
-                .collect()
-        } else {
-            frames
+        let inline = std::env::var_os("SOR_RTMUSIC_INLINE").is_some();
+        let (out, wav) = (self.out.clone(), self.wav.clone());
+        let mut work = move |snd: &mut snddrv::SndDrv| {
+            snd.crowd_on = crowd_on;
+            let mut pad = if live { vec![[0i32; 2]; n] } else { Vec::new() };
+            snd.render(&mut mix, &mut pad, depth, &streams);
+            finish(&mix, &pad, inline, &out, wav.as_deref());
         };
-        if let Some(w) = &mut self.wav {
-            w.write(&frames);
+        if self.beside && !inline {
+            self.snd.start(work);
+        } else {
+            work(&mut self.snd.get());
         }
-        self.out.push(&frames);
     }
+}
+
+/// The mixed tick to the speakers (and the controller's, and the WAV file).
+fn finish(mix: &[[i32; 2]], pad: &[[i32; 2]], inline: bool, out: &AudioOut, wav: Option<&Mutex<wav::WavWriter>>) {
+    let clamp = |v: i32| v.clamp(-32768, 32767) as i16;
+    if !pad.is_empty() {
+        let pf: Vec<[i16; 2]> = pad.iter().map(|f| f.map(clamp)).collect();
+        mix::speaker_out().push(&pf);
+    }
+    // Player volumes (host only: the game never sees the mix).
+    let master = mix::master();
+    let mut frames: Vec<[i16; 2]> = mix.iter().map(|f| f.map(|v| clamp(mix::scale(v, master)))).collect();
+    if inline {
+        let mut rt = vec![[0f32; 2]; frames.len()];
+        rtmusic::render(&mut rt);
+        let add = |a: i16, b: f32| clamp(i32::from(a) + (b * 32768.0) as i32);
+        for (f, r) in frames.iter_mut().zip(&rt) {
+            *f = [add(f[0], r[0]), add(f[1], r[1])];
+        }
+    }
+    if let Some(w) = wav {
+        w.lock().unwrap_or_else(|e| e.into_inner()).write(&frames);
+    }
+    out.push(&frames);
 }
 
 #[cfg(test)]

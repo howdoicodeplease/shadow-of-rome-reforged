@@ -158,7 +158,8 @@ fn a_corner_on_another_side_is_joined() {
 fn detail_drops_with_distance_and_does_not_flip() {
     assert_eq!(pick_lod(0.0, None), 0);
     assert_eq!(pick_lod(1000.0, None), 1);
-    assert_eq!(pick_lod(5000.0, None), 2);
+    assert_eq!(pick_lod(2000.0, None), 2);
+    assert_eq!(pick_lod(5000.0, None), 3);
     let edge = LODS[1].from + 10.0;
     assert_eq!(pick_lod(edge, Some(0)), 0);
     assert_eq!(pick_lod(edge, Some(1)), 1);
@@ -194,7 +195,7 @@ fn a_face_stays_up_where_another_part_ends_on_it() {
         deep
     };
     assert!(deepest(&[], &LODS[0]) > 3.0);
-    for (lod, most) in LODS.iter().zip([0.1; 3]) {
+    for (lod, most) in LODS.iter().zip([0.1; 4]) {
         let d = deepest(&[&borders], lod);
         assert!(d < most, "{d} at {lod:?}");
     }
@@ -298,4 +299,77 @@ fn coarse_normals_follow_the_coarse_mesh() {
     };
     // (1 = straight out of the wall.)
     assert!(lean(2) > 0.95 && lean(2) > lean(0), "{} {}", lean(0), lean(2));
+}
+
+/// Two corners 0.1 units apart beside a third triangle's tip used to be cut
+/// at each other without end (the City Arena's gate house).
+#[test]
+fn corners_next_to_each_other_do_not_cut_for_ever() {
+    let mut m = StageMesh::default();
+    let y = 462.5;
+    for t in [
+        [[3400.0, y, -1975.0], [3350.0, y, -1975.0], [3000.0, y, -1812.5]],
+        [[3350.1, y, -1975.0], [3400.0, y, -1975.0], [3400.0, y, -2024.0]],
+        [[3350.0, y, -1975.0], [3300.0, y, -2024.0], [3000.0, y, -1812.5]],
+    ] {
+        for (i, p) in t.into_iter().enumerate() {
+            m.vertices.push(StageVertex { pos: p, uv: [0, 0], rgbf: [128, 128, 128, if i < 2 { 2 } else { 0 }] });
+        }
+    }
+    m.groups = vec![9];
+    let n = super::triangles(&m).0.len();
+    assert!((3..12).contains(&n), "{n}");
+}
+
+/// No strip between two pieces sticks out of the wall or its top.
+#[test]
+fn skirts_stay_behind_the_surface() {
+    // A wall (z = 0, facing +z) and its top (y = 300, facing up).
+    let mut m = wall(600.0, 300.0);
+    let uv = [[0.0, 0.0], [3.0, 0.0], [0.0, 1.0], [3.0, 1.0]];
+    quad(&mut m, [[0.0, 300.0, -200.0], [600.0, 300.0, -200.0], [0.0, 300.0, 0.0], [600.0, 300.0, 0.0]], uv, false);
+    m.groups = vec![8];
+    let t = Topology::new(&m, vec![Some(bricks())], &[], &Options { chunk: 170.0, ..Options::default() }).unwrap();
+    for lod in &LODS {
+        for i in 0..t.pieces.len() {
+            let b = t.chunk(i, lod);
+            for (t, &(_, last)) in triangles(&b.mesh).iter().zip(&stage_strip(&b.mesh)) {
+                let n = cross(sub(t[1], t[0]), sub(t[2], t[0]));
+                // Of the top's strips (their flat normal points up), none
+                // may lie in the wall's plane.
+                if b.flat[last as usize][1] > 0.7 && len(n) > 0.5 && n[2].abs() > 0.9 * len(n) {
+                    assert!(t.iter().all(|p| p[1] > 299.9 || p[2] < -0.5), "{t:?} at {lod:?}");
+                }
+            }
+        }
+    }
+}
+
+/// Only the listed textures are held back.
+#[test]
+fn a_listed_texture_goes_less_deep() {
+    let r = bricks();
+    let deepest = |r: &Relief| r.depth.iter().fold(0.0f32, |m, &d| m.max(d));
+    assert_eq!(Relief::clone(&r).of_texture(1).depth, r.depth);
+    let (id, share) = SHALLOW[0];
+    assert!((deepest(&Relief::clone(&r).of_texture(id)) - deepest(&r) * share).abs() < 1e-4);
+}
+
+/// A joint in a wall that runs into the smooth ledge at its foot does not
+/// pull the ledge in after it.
+#[test]
+fn a_ledge_is_not_pulled_into_the_wall() {
+    // A wall (z = 0, facing +z) above a ledge (y = 0, facing up).
+    let mut m = wall(600.0, 300.0);
+    let uv = [[0.0, 0.0], [3.0, 0.0], [0.0, 0.1], [3.0, 0.1]];
+    quad(&mut m, [[0.0, 0.0, 0.0], [600.0, 0.0, 0.0], [0.0, 0.0, 200.0], [600.0, 0.0, 200.0]], uv, false);
+    m.groups = vec![8];
+    let t = Topology::new(&m, vec![Some(bricks())], &[], &Options::default()).unwrap();
+    assert!(t.faces.iter().any(|f| f.n[1] > 0.7 && f.amp > 0.0), "the ledge faces up");
+    for i in 0..t.pieces.len() {
+        let b = t.rebuild(i, &LODS[0], false);
+        for (v, n) in b.mesh.vertices.iter().zip(&b.flat) {
+            assert!(n[1] < 0.7 || v.pos[2] > -7.0, "{:?}", v.pos);
+        }
+    }
 }

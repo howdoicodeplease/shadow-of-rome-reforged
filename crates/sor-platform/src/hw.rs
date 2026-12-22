@@ -153,10 +153,6 @@ pub enum DmaEnd {
     Fault,
 }
 
-/// Bytes the last transfer of each channel carried: the starting capacity
-/// of the next one's buffer. Host-side only (not machine state).
-static DMA_SIZE_HINT: [std::sync::atomic::AtomicUsize; 16] = [const { std::sync::atomic::AtomicUsize::new(0) }; 16];
-
 /// Hardware register state plus captured output.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Hardware {
@@ -175,6 +171,10 @@ pub struct Hardware {
     /// VIF1 data the native renderer draws from the game's own structures
     /// (see [`Elide`]): not copied into the captured transfer.
     pub elide: Elide,
+    /// Where a transfer is gathered before it is stored at its exact size
+    /// (empty in between; a chain's length is only known at its end, and
+    /// growing a new buffer for each copied it again and again).
+    gather: (Vec<u8>, Vec<DmaChunk>),
 }
 
 /// Tag addresses whose `ref` payload need not be captured: the packet
@@ -188,6 +188,9 @@ pub struct Hardware {
 pub struct Elide {
     /// Sorted, non-overlapping guest ranges (start, end).
     ranges: Vec<(u32, u32)>,
+    /// The range the last covered tag was in: a chain's tags follow each
+    /// other through memory.
+    last: usize,
     /// Payload bytes left out since the last [`Elide::take_bytes`].
     bytes: u64,
     /// Texture sends whose pictures the PC side already holds (the
@@ -285,8 +288,12 @@ impl Elide {
         true
     }
 
-    pub fn covers(&self, addr: u32) -> bool {
+    pub fn covers(&mut self, addr: u32) -> bool {
+        if self.ranges.get(self.last).is_some_and(|r| r.0 <= addr && addr < r.1) {
+            return true;
+        }
         let i = self.ranges.partition_point(|r| r.1 <= addr);
+        self.last = i;
         self.ranges.get(i).is_some_and(|r| r.0 <= addr)
     }
 
@@ -482,12 +489,7 @@ impl Hardware {
     pub fn run_channel(&mut self, mem: &mut dyn GuestMem, ch: Channel) {
         let chcr = self.chan_reg(ch, CHCR);
         let mode = (chcr >> 2) & 3;
-        // Sized like this channel's last transfer: a model's VIF1 chain is
-        // hundreds of KB, and growing it by doubling copied it again and
-        // again (pure host cost; the bytes are the same).
-        let hint = &DMA_SIZE_HINT[ch.index() as usize % DMA_SIZE_HINT.len()];
-        let mut out = Vec::with_capacity(hint.load(std::sync::atomic::Ordering::Relaxed));
-        let mut chunks = Vec::new();
+        let (mut out, mut chunks) = std::mem::take(&mut self.gather);
         let end = if matches!(ch, Channel::FromSpr | Channel::ToSpr) {
             self.run_spr(mem, ch, chcr, mode, &mut out)
         } else if mode == 1 && ch.source_chain() {
@@ -503,16 +505,18 @@ impl Hardware {
             self.set_chan_reg(ch, QWC, 0);
             DmaEnd::Done
         };
-        hint.store(out.len().min(1 << 20), std::sync::atomic::Ordering::Relaxed);
         self.set_chan_reg(ch, CHCR, chcr & !CHCR_STR);
         let stat = self.reg(D_STAT) | (1 << ch.index());
         self.regs.insert(D_STAT, stat);
         self.packets.push(DmaPacket {
             channel: ch,
-            data: out,
+            data: out.as_slice().to_vec(),
             end,
-            chunks,
+            chunks: chunks.as_slice().to_vec(),
         });
+        out.clear();
+        chunks.clear();
+        self.gather = (out, chunks);
     }
 
     fn run_chain(
@@ -860,6 +864,7 @@ impl Snapshot for Hardware {
             track: false,
             dma_writes: Vec::new(),
             elide: Elide::default(),
+            gather: Default::default(),
         })
     }
 }

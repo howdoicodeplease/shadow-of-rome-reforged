@@ -427,6 +427,8 @@ pub fn encode_png(path: &Path, w: u32, h: u32, texels: &[u32]) -> Result<(), Str
     wr.write_image_data(&data).map_err(|e| e.to_string())
 }
 
+mod ahead;
+
 /// The packs of all loaded mods, plus the optional dump.
 pub struct TexturePacks {
     files: HashMap<u64, PathBuf>,
@@ -454,6 +456,8 @@ pub struct TexturePacks {
     edges_now: bool,
     /// Background reading ([`BACKGROUND`]), started on first use.
     loader: Option<Loader>,
+    /// Reading for areas not reached yet ([`TextureReplacer::prefetch_ahead`]).
+    ahead: Option<ahead::Ahead>,
     /// Tests: background or not regardless of [`BACKGROUND`].
     force_background: Option<bool>,
 }
@@ -518,6 +522,7 @@ impl TexturePacks {
             looks_now: LOOKS.load(Relaxed),
             edges_now: EDGE_FIX.load(Relaxed),
             loader: None,
+            ahead: None,
             force_background: None,
         }
     }
@@ -751,6 +756,9 @@ impl TextureReplacer for TexturePacks {
         if let Some(r) = self.loaded.get(&t.id) {
             return r.clone();
         }
+        if let Some(r) = self.take_ahead(t.id) {
+            return Some(r);
+        }
         if self.background() && self.ask(t) {
             return None;
         }
@@ -769,11 +777,16 @@ impl TextureReplacer for TexturePacks {
         if self.background() {
             self.take_finished();
             for t in ts {
-                if !self.loaded.contains_key(&t.id) {
+                if !self.loaded.contains_key(&t.id) && self.take_ahead(t.id).is_none() {
                     self.ask(t);
                 }
             }
             return;
+        }
+        for t in ts {
+            if !self.loaded.contains_key(&t.id) {
+                self.take_ahead(t.id);
+            }
         }
         let mut seen = HashSet::new();
         let want: Vec<&Texture> = ts
@@ -806,6 +819,33 @@ impl TextureReplacer for TexturePacks {
         });
         self.loaded.extend(built);
     }
+
+    fn prefetch_ahead(&mut self, mut ts: Vec<Texture>) {
+        self.sync_choice();
+        self.take_finished();
+        let mut seen = HashSet::new();
+        let mut want = Vec::new();
+        for t in &mut ts {
+            let asked = self.loader.as_ref().is_some_and(|l| l.asked.contains(&t.id));
+            if asked || self.loaded.contains_key(&t.id) || !seen.insert(t.id) {
+                continue;
+            }
+            // The texels are moved, not copied: a few hundred textures
+            // come at once, on the render thread.
+            if let Some(plan) = self.plan_with(t.id, || (t.width, t.height, std::mem::take(&mut t.texels))) {
+                want.push(plan);
+            }
+        }
+        if want.is_empty() && self.ahead.is_none() {
+            return;
+        }
+        if self.ahead.is_none() {
+            self.ahead = ahead::Ahead::new(ahead::cap());
+        }
+        if let Some(a) = self.ahead.as_mut() {
+            a.want(want, ts);
+        }
+    }
 }
 
 impl TexturePacks {
@@ -821,6 +861,9 @@ impl TexturePacks {
             self.edges_now = edges;
             self.loaded.clear();
             self.look_loaded.clear();
+            if let Some(a) = self.ahead.as_mut() {
+                a.clear();
+            }
             if let Some(l) = self.loader.as_mut() {
                 // Files still being read are for the old choice.
                 l.gen += 1;
@@ -836,15 +879,21 @@ impl TexturePacks {
 
     /// What reading `t`'s replacement takes; None: there is none.
     fn plan(&self, t: &Texture) -> Option<Plan> {
-        let extra = self.maps.get(&t.id).cloned();
-        let colour = self.colour_for(t.id).map(|(p, set)| (p.clone(), set));
+        self.plan_with(t.id, || (t.width, t.height, t.texels.clone()))
+    }
+
+    /// [`Self::plan`] for texture `id`; `game` gives its own colour (width,
+    /// height, texels) if the plan needs it.
+    fn plan_with(&self, id: u64, game: impl FnOnce() -> (u32, u32, Vec<u32>)) -> Option<Plan> {
+        let extra = self.maps.get(&id).cloned();
+        let colour = self.colour_for(id).map(|(p, set)| (p.clone(), set));
         if colour.is_none() && extra.is_none() {
             return None;
         }
         let edges = self.edges_now;
         let upscaled = colour.as_ref().is_some_and(|(_, set)| matches!(set, 1 | 2));
-        let game = if colour.is_none() || (edges && upscaled) { (t.width, t.height, t.texels.clone()) } else { (0, 0, Vec::new()) };
-        Some(Plan { id: t.id, colour, extra, game, edges, look: 0 })
+        let game = if colour.is_none() || (edges && upscaled) { game() } else { (0, 0, Vec::new()) };
+        Some(Plan { id, colour, extra, game, edges, look: 0 })
     }
 
     /// Background mode: has `t`'s files read on the loader threads.
@@ -862,6 +911,9 @@ impl TexturePacks {
             self.loader = Loader::new();
         }
         let Some(l) = self.loader.as_mut() else { return false };
+        if let Some(a) = &self.ahead {
+            a.skip(t.id);
+        }
         READING.fetch_add(1, Relaxed);
         if l.tx.send((l.gen, plan)).is_err() {
             READING.fetch_sub(1, Relaxed);
@@ -869,6 +921,13 @@ impl TexturePacks {
         }
         l.asked.insert(t.id);
         true
+    }
+
+    /// A replacement read ahead, now needed: into `loaded`.
+    fn take_ahead(&mut self, id: u64) -> Option<Arc<Replacement>> {
+        let r = self.ahead.as_mut()?.take(id)?;
+        self.loaded.insert(id, Some(Arc::clone(&r)));
+        Some(r)
     }
 
     /// Replacements the loader threads have finished, into `loaded`.
@@ -930,7 +989,8 @@ mod tests {
         bg.force_background = Some(true);
         let t = tex(2);
         assert!(bg.replace(&t).is_none(), "nothing yet: the game's own texture is drawn");
-        assert!(bg.pending(2));
+        // (Such small files may be read already here and below.)
+        assert!(bg.pending(2) || bg.loaded.contains_key(&2));
         assert!(bg.replace(&tex(77)).is_none());
         assert!(!bg.pending(77), "no pack file: nothing to wait for");
         let r = loop {
@@ -946,7 +1006,57 @@ mod tests {
         assert_eq!((r.id, r.width, &r.texels, r.maps.len()), (w.id, w.width, &w.texels, w.maps.len()));
         let refs = [tex(3), tex(4)];
         bg.prefetch(&refs.iter().collect::<Vec<_>>());
-        assert!(bg.pending(3) && bg.pending(4));
+        assert!([3, 4].iter().all(|id| bg.pending(*id) || bg.loaded.contains_key(id)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Read ahead for the next areas: `replace` then has them at once, the
+    /// warm-up's count stays 0, and what a new list leaves out is dropped.
+    #[test]
+    fn reading_ahead_gives_the_same_at_once() {
+        let dir = std::env::temp_dir().join(format!("sor-mod-ahead-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let a = dir.join("a").join("textures");
+        std::fs::create_dir_all(&a).unwrap();
+        for id in 1u32..=3 {
+            encode_png(&a.join(format!("{id:016x}.png")), 2, 1, &[0x8000_0000 | id, 0x4000_0100 | id]).unwrap();
+        }
+        let packs = || {
+            let mut t = Vec::new();
+            scan(&a, &mut t);
+            let mut p = TexturePacks::new(t, None);
+            p.force_background = Some(true);
+            p
+        };
+        let tex = |id| Texture { id, width: 1, height: 1, texels: vec![0x8012_3456], tex0: Tex0(0) };
+        let settle = |p: &mut TexturePacks, n: usize| {
+            for _ in 0..1000 {
+                if p.ahead.as_mut().is_some_and(|a| a.ready() == n) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            panic!("not read");
+        };
+        let mut p = packs();
+        p.prefetch_ahead(vec![tex(1), tex(2), tex(2), tex(77)]);
+        settle(&mut p, 2);
+        let r = p.replace(&tex(1)).expect("at once");
+        let mut wait = packs();
+        wait.force_background = Some(false);
+        let w = wait.replace(&tex(1)).unwrap();
+        assert_eq!((r.id, r.width, &r.texels), (w.id, w.width, &w.texels));
+        assert!(!p.pending(1));
+        // Another list: 2 is no longer wanted, 1 is loaded already.
+        p.prefetch_ahead(vec![tex(3), tex(1)]);
+        settle(&mut p, 1);
+        assert!(p.take_ahead(2).is_none());
+        assert!(p.replace(&tex(3)).is_some());
+        // A new choice of set drops everything read ahead.
+        p.prefetch_ahead(vec![tex(2)]);
+        settle(&mut p, 1);
+        p.ahead.as_mut().unwrap().clear();
+        assert_eq!(p.ahead.as_mut().unwrap().ready(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

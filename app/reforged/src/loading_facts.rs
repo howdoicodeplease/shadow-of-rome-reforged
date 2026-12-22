@@ -29,8 +29,11 @@ use crate::ui::{rgb, Canvas, Face, Fonts, Rgba};
 /// The folder (under the game folder) the pictures come from.
 pub const FOLDER: &str = "mods/loading-pictures";
 
-/// A load must last this long before the card shows.
-const SHOW_AFTER: Duration = Duration::from_millis(700);
+/// A load must last this long before the card shows (an area change
+/// takes well under this: the last picture stays up instead).
+const SHOW_AFTER: Duration = Duration::from_millis(2000);
+/// The same with `SOR_AREA_CHANGE=0`.
+const SHOW_AFTER_OLD: Duration = Duration::from_millis(700);
 /// Fade in / out times.
 const FADE_IN: f32 = 0.25;
 const FADE_OUT: f32 = 0.35;
@@ -219,7 +222,7 @@ impl LoadingCard {
             Some(l) => {
                 self.label = l;
                 let since = *self.since.get_or_insert(now);
-                let due = instant || now.duration_since(since) >= SHOW_AFTER;
+                let due = instant || now.duration_since(since) >= if crate::area_ahead::new_changes() { SHOW_AFTER } else { SHOW_AFTER_OLD };
                 let have = self.ready.as_ref().is_some_and(|r| r.0 == self.fact && r.1 == w && r.2 == h);
                 if due && have {
                     self.shown_since.get_or_insert(now);
@@ -609,10 +612,10 @@ mod tests {
         };
         step(&mut c, None, 300); // painted ahead of time
         assert!(c.ready.is_some());
-        step(&mut c, Some("Loading"), 400);
+        step(&mut c, Some("Loading"), 1200);
         assert_eq!(c.alpha(), 0.0, "short load: nothing shown");
         step(&mut c, None, 100);
-        step(&mut c, Some("Loading"), 1200);
+        step(&mut c, Some("Loading"), 2500);
         assert!(c.alpha() > 0.9);
         assert!(c.take_upload().is_some());
         let first = c.fact;
@@ -622,7 +625,7 @@ mod tests {
         // A stuck loading signal: hidden after MAX_SHOWN, until it drops.
         let mut stuck = LoadingCard::new(Path::new("/nonexistent"));
         step(&mut stuck, None, 300);
-        step(&mut stuck, Some("Loading"), 1000);
+        step(&mut stuck, Some("Loading"), 2300);
         assert!(stuck.alpha() > 0.9);
         stuck.since = Some(Instant::now() - MAX_SHOWN);
         step(&mut stuck, Some("Loading"), 500);

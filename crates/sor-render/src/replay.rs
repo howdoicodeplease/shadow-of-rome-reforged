@@ -118,6 +118,11 @@ pub(crate) struct Saved {
     fresh: Vec<u32>,
 }
 
+fn replay_motion_wide() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("SOR_REPLAY_MOTION_WIDE").map_or(true, |v| v.trim() != "0"))
+}
+
 impl Renderer {
     /// Called at the start of each real (not replayed) frame: the newest
     /// frame's part matrices become the previous ones.
@@ -577,7 +582,16 @@ impl Renderer {
         // Photo mode's free camera (`access`): every 3D item moved the same.
         let item = crate::access::photo_move(item);
         self.replay.cam_move = first_move;
-        for (part, joints, ws) in motion {
+        // The items get the wide picture's squeeze and the FOV setting later
+        // (`native_scene::Prep::view`); the poses one tick back get them
+        // here. Without it an in-between frame's motion vectors on a wide
+        // picture pointed up to a sixth of the screen off.
+        // SOR_REPLAY_MOTION_WIDE=0: as before, to compare.
+        let (kx, ky) = if replay_motion_wide() { self.view_scale() } else { (1.0, 1.0) };
+        for (part, joints, mut ws) in motion {
+            if kx != 1.0 || ky != 1.0 {
+                crate::native_scene::widen(&mut [[0.0; 4]; 4], &mut ws, kx, ky);
+            }
             match joints {
                 BackJoints::Cpu(joints) => {
                     if let Some(r) = self.scene.rhi.as_mut() {

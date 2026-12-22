@@ -1367,6 +1367,13 @@ fn frame_hash(boot: &mut sor_machine::Boot, out: &sor_machine::FrameOut) -> u64 
     if let Some(m) = boot.machine() {
         h.write(&m.ram.main);
         h.write(&m.ram.spr);
+        // SOR_HASH_FRAMES=1: the frame regions (locals of calls) too.
+        if std::env::var_os("SOR_HASH_FRAMES").is_some() {
+            for (n, p) in m.ram.frame_pages() {
+                h.write_u32(n);
+                h.write(p);
+            }
+        }
     }
     // SOR_REWIND_CHAINS_HASH=1: where each thread is parked counts too.
     if std::env::var_os("SOR_REWIND_CHAINS_HASH").is_some() {

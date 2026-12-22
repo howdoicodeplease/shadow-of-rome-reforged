@@ -26,6 +26,7 @@ use sor_platform::VBlank;
 use sor_runtime::FixedStep;
 use sor_sim::{TickInput, World};
 
+mod area_ahead;
 mod asset_export;
 mod char_import;
 mod bootlog;

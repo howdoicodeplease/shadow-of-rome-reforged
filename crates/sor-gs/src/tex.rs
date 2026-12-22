@@ -468,6 +468,12 @@ pub trait TextureReplacer: Send {
     /// together). Only a speed-up: `replace` gives the same either way.
     fn prefetch(&mut self, _ts: &[&Texture]) {}
 
+    /// Reads the replacements of `ts` (most wanted first) quietly in the
+    /// background, for areas the game may go to next; the list replaces the
+    /// one before it. Only a speed-up, and never in the way of `prefetch`
+    /// or `replace`.
+    fn prefetch_ahead(&mut self, _ts: Vec<Texture>) {}
+
     /// Whether `replace` gave None for texture `id` only because its
     /// replacement is still being read in the background: ask again
     /// later, and keep nothing worked out from the missing replacement.

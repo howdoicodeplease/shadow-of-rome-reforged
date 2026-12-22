@@ -89,23 +89,34 @@ struct PtPreTargets {
 // A relief mesh's normal (`sor_native::relief`, sent twice as long) leans
 // with the joints, so seen edge-on it can point away from the eye though the
 // surface does not: it is bent back to the picture's side, not turned round.
-fn relief_normal(n: vec3<f32>, v: vec3<f32>) -> vec3<f32> {
+//
+// Nor may it lean out of its own triangle (`dx`, `dy`: the picture's steps
+// on it): rays leave along the normal, and would start inside the wall.
+fn relief_normal(n: vec3<f32>, v: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>) -> vec3<f32> {
     let e = normalize(v);
-    return normalize(n + e * max(0.05 - dot(n, e), 0.0));
+    var r = normalize(n + e * max(0.05 - dot(n, e), 0.0));
+    let g = cross(dx, dy);
+    let l = length(g);
+    if l > 1e-12 {
+        let up = g * (select(-1.0, 1.0, dot(g, e) > 0.0) / l);
+        r = normalize(r + up * max(0.5 - dot(r, up), 0.0));
+    }
+    return r;
 }
 
 @fragment
 fn fs_pt(i: PtPreOut) -> PtPreTargets {
+    let dp1 = dpdx(i.world);
+    let dp2 = dpdy(i.world);
     var n = i.normal;
     let l = length(n);
     n = select(vec3<f32>(0.0, 1.0, 0.0), n / l, l > 1e-8);
-    if l > 1.4 && pd.pt.y > 0.75 {
-        n = relief_normal(n, pf.eye.xyz - i.world);
+    let relief = l > 1.1 && pd.pt.y > 0.75;
+    if relief {
+        n = relief_normal(n, pf.eye.xyz - i.world, dp1, dp2);
     } else if dot(n, pf.eye.xyz - i.world) < 0.0 {
         n = -n;
     }
-    let dp1 = dpdx(i.world);
-    let dp2 = dpdy(i.world);
     let du1 = dpdx(i.uv);
     let du2 = dpdy(i.uv);
     // See-through texels of alpha-tested draws: no surface here.
@@ -136,6 +147,9 @@ fn fs_pt(i: PtPreOut) -> PtPreTargets {
             if m > 1e-30 {
                 let k = inverseSqrt(m);
                 n = normalize(tt * (k * t.x) + bb * (k * t.y) + n * max(t.z, 0.05));
+                if relief {
+                    n = relief_normal(n, pf.eye.xyz - i.world, dp1, dp2);
+                }
             }
         }
         let orm = textureSampleGrad(pack_maps, pack_samp, i.uv, layer + 1, du1, du2);

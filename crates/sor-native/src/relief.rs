@@ -72,7 +72,15 @@ fn lerp2(a: [f32; 2], b: [f32; 2], t: f32) -> [f32; 2] {
 }
 
 /// Areas whose walls and ground get relief (the game's area numbers).
-pub const AREAS: &[u16] = &[0x70];
+pub const AREAS: &[u16] = &[0x70, 0x71];
+
+/// Textures (by content id) that go less deep than the rest, and the share
+/// of the depth they keep. Weathered stone whose wide stains cannot be told
+/// from real dents looks melted at the full depth.
+const SHALLOW: &[(u64, f32)] = &[
+    // City Arena: the pale wall behind the gates.
+    (0x637680b1c30e95be, 0.3),
+];
 
 /// Side of a [`Relief`] in texels, at most: about one per world unit on
 /// the usual 200 unit repeat. Finer detail stays in the normal maps.
@@ -193,6 +201,14 @@ impl Relief {
         Relief { slopes, ..self }
     }
 
+    /// As deep as this texture may go ([`SHALLOW`]).
+    pub fn of_texture(mut self, id: u64) -> Relief {
+        if let Some(&(_, share)) = SHALLOW.iter().find(|s| s.0 == id) {
+            self.depth.iter_mut().chain(&mut self.ground).for_each(|d| *d *= share);
+        }
+        self
+    }
+
     /// The one for ground.
     fn on_ground(&self) -> Relief {
         Relief { depth: self.ground.clone(), ..self.clone() }
@@ -267,10 +283,12 @@ pub struct Lod {
     pub from: f32,
 }
 
-pub const LODS: [Lod; 3] = [
+pub const LODS: [Lod; 4] = [
     Lod { tolerance: 0.8, min_side: 3.0, max_side: 30.0, from: 0.0 },
     Lod { tolerance: 2.0, min_side: 9.0, max_side: 100.0, from: 400.0 },
     Lod { tolerance: 4.0, min_side: 24.0, max_side: 400.0, from: 1200.0 },
+    // Across an arena: hardly more than the game's own triangles.
+    Lod { tolerance: 12.0, min_side: 80.0, max_side: 1600.0, from: 2600.0 },
 ];
 
 /// The detail for a piece `dist` away that is drawn at `now`: with some
@@ -323,7 +341,8 @@ struct Face {
     /// Edges of other faces that end on this one ([`Topology::cap`]).
     ends: Vec<(V3, V3)>,
     /// Outer corners it runs up to, itself or by its neighbours.
-    rims: Vec<(V3, V3)>,
+    /// And how much each may be chipped.
+    rims: Vec<(V3, V3, f32)>,
     /// Sides around it that do not move ([`Side::Fixed`]).
     still: Vec<(V3, V3)>,
 }
@@ -374,7 +393,7 @@ fn sides_of(faces: &[Face]) -> HashMap<(u32, u32), Vec<(u32, u8)>> {
 }
 
 /// Sides where the surface turns away from the room.
-fn outer_corners(faces: &[Face], by_side: &HashMap<(u32, u32), Vec<(u32, u8)>>) -> Vec<(V3, V3)> {
+fn outer_corners(faces: &[Face], by_side: &HashMap<(u32, u32), Vec<(u32, u8)>>) -> Vec<(V3, V3, f32)> {
     let mut e: Vec<_> = by_side.values().filter(|on| on.len() == 2).map(|on| (on[0], on[1])).collect();
     e.sort_unstable();
     e.into_iter()
@@ -382,7 +401,20 @@ fn outer_corners(faces: &[Face], by_side: &HashMap<(u32, u32), Vec<(u32, u8)>>) 
             let (f, g) = (&faces[f as usize], &faces[g as usize]);
             let (a, b) = (f.c[k as usize].pos, f.c[(k as usize + 1) % 3].pos);
             let far = g.c[(j as usize + 2) % 3].pos;
-            (dot(f.n, g.n) < 0.8 && dot(sub(far, a), f.n) < 0.0).then_some((a, b))
+            let folded = dot(f.n, g.n) < 0.8;
+            // An inner corner with something much flatter, like the ledge at
+            // the foot of a wall: a joint running into it would pull the
+            // ledge in after it, stretched and ragged.
+            if folded && dot(sub(far, a), f.n) >= 0.0 {
+                let (low, high) = (f.amp.min(g.amp), f.amp.max(g.amp));
+                return (low < high * 0.5).then_some((a, b, low));
+            }
+            folded.then(|| {
+                // The top of a wall or a step: chipped, the sunlit top would
+                // show as a bright line to an eye below it.
+                let top = f.n[1].max(g.n[1]) > 0.7;
+                (a, b, if top { 0.0 } else { CHIP })
+            })
         })
         .collect()
 }
@@ -553,7 +585,7 @@ impl Face {
     /// The deepest the face may go at a place on it.
     fn cap(&self, p: V3) -> f32 {
         let m = self.ends.iter().fold(f32::MAX, |m, &e| m.min((line_distance(p, e) - REST).max(0.0) * FALL));
-        self.rims.iter().fold(m, |m, &e| m.min(CHIP + line_distance(p, e) * 0.5))
+        self.rims.iter().fold(m, |m, &(a, b, chip)| m.min(chip + line_distance(p, (a, b)) * 0.5))
     }
 }
 
@@ -828,10 +860,10 @@ impl Topology {
                 let mut lines = edges.around(f);
                 lines.extend(solid.around(f).iter().filter_map(|t| through(f, t)));
                 f.ends = ends_on(f, &sides, &lines);
-                let along = |e: &(V3, V3)| [e.0, e.1].iter().all(|&p| dot(sub(p, f.c[0].pos), f.n).abs() < 0.2);
+                let along = |a: V3, b: V3| [a, b].iter().all(|&p| dot(sub(p, f.c[0].pos), f.n).abs() < 0.2);
                 (f.rims, f.still) = (rims.around(f), still.around(f));
-                f.rims.retain(along);
-                f.still.retain(along);
+                f.rims.retain(|e| along(e.0, e.1));
+                f.still.retain(|e| along(e.0, e.1));
             }
         }
         let mut planes: Vec<Vec<(V3, f32)>> = vec![Vec::new(); corner_n];
@@ -1067,7 +1099,7 @@ impl Topology {
         // Over the edge itself hardly any depth passes: the wall behind a
         // ceiling's edge would show through the slit, and be lit. Lines this
         // short lie flat there.
-        if fine && l > REST {
+        if fine && l > REST && lod.tolerance < 8.0 {
             let faces = match side {
                 Some(Side::Shared(_, two)) => *two,
                 _ => [f as u32; 2],
@@ -1252,13 +1284,31 @@ impl Topology {
         out.triangles += list.len() as u32;
         // A skirt behind the piece's cut borders, against slits where the
         // next piece is drawn at another detail.
-        let mut skirt: Vec<(StageVertex, StageVertex)> = Vec::new();
+        let mut skirt: Vec<[(StageVertex, V3); 2]> = Vec::new();
+        // At the face's border it goes behind what lies beyond too: straight
+        // down from the top of a wall it would hang in front of the wall.
+        let down = |b: [f64; 3]| {
+            let deep = lod.tolerance + 0.5;
+            let mut planes = vec![(face.n, deep)];
+            for s in (0..3).filter(|&s| b[(s + 2) % 3] == 0.0) {
+                match &self.sides[face.side[s] as usize] {
+                    Side::Shared([f, g], _) if dot(f.0, g.0) < 0.98 => planes.extend([(f.0, deep), (g.0, deep)]),
+                    Side::Shared(..) => {}
+                    Side::Fixed => {
+                        let (p, q, o) = (face.c[s].pos, face.c[(s + 1) % 3].pos, face.c[(s + 2) % 3].pos);
+                        let m = cross(sub(q, p), face.n);
+                        planes.push((mul(m, if dot(sub(o, p), m) > 0.0 { -1.0 } else { 1.0 } / len(m).max(1e-6)), deep));
+                    }
+                }
+            }
+            mitre(&planes)
+        };
         if face.amp > 0.0 && other != [false; 3] {
             for t in &list {
                 for k in 0..3 {
                     let (a, b) = (t[k], t[(k + 1) % 3]);
                     if on_border(&tri, other, verts[a as usize], verts[b as usize]) {
-                        skirt.push((made[a as usize], made[b as usize]));
+                        skirt.push([a, b].map(|v| (made[v as usize], down(verts[v as usize]))));
                     }
                 }
             }
@@ -1316,10 +1366,9 @@ impl Topology {
                 }
             }
         }
-        for (a, b) in skirt {
-            let down = mul(face.n, -(lod.tolerance + 0.5));
-            let sink = |v: StageVertex| StageVertex { pos: add(v.pos, down), ..v };
-            for (i, mut v) in [a, b, sink(a), sink(b)].into_iter().enumerate() {
+        for [(a, da), (b, db)] in skirt {
+            let sink = |v: StageVertex, d: V3| StageVertex { pos: add(v.pos, d), ..v };
+            for (i, mut v) in [a, b, sink(a, da), sink(b, db)].into_iter().enumerate() {
                 v.rgbf[3] |= if i < 2 { 2 } else { (face.parity != (i % 2 == 0)) as u8 };
                 out.mesh.vertices.push(v);
                 out.normals.push(face.n);
@@ -1424,10 +1473,11 @@ fn cut_at_corners(faces: &mut Vec<Face>) {
         }
     }
     // The corner nearest the middle of a side, if one lies on it.
-    let on = |a: &Corner, b: &Corner| -> Option<(u32, V3, f32)> {
+    let on = |a: &Corner, b: &Corner, o: V3| -> Option<(u32, V3, f32)> {
         let d = sub(b.pos, a.pos);
         let l2 = dot(d, d);
         let l = l2.sqrt();
+        let whole = cross(d, sub(o, a.pos));
         let mut best: Option<(u32, V3, f32)> = None;
         let steps = (l / (CELL * 0.5)).ceil().max(1.0) as i32;
         // The painted distance: sides thousands of units long.
@@ -1451,6 +1501,12 @@ fn cut_at_corners(faces: &mut Vec<Face>) {
                     if t * l < 0.05 || (1.0 - t) * l < 0.05 || len(sub(p, lerp3(a.pos, b.pos, t))) > 0.05 {
                         continue;
                     }
+                    // Beside the third corner both halves would be one line
+                    // and the same triangle again, without end.
+                    let share = dot(cross(sub(p, a.pos), sub(o, a.pos)), whole) / dot(whole, whole).max(1e-12);
+                    if share < t * 0.5 || 1.0 - share < (1.0 - t) * 0.5 {
+                        continue;
+                    }
                     if best.is_none_or(|o| (t - 0.5).abs() < (o.2 - 0.5).abs()) {
                         best = Some((id, p, t));
                     }
@@ -1468,7 +1524,7 @@ fn cut_at_corners(faces: &mut Vec<Face>) {
             let s = [0, 1, 2].map(|k| sub(c[(k + 1) % 3].pos, c[k].pos));
             len(cross(s[0], s[1])) < 0.2 * s.iter().map(|&v| len(v)).fold(0.0, f32::max)
         };
-        let hit = (0..3).filter(|_| !thin).find_map(|k| on(&c[k], &c[(k + 1) % 3]).map(|h| (k, h)));
+        let hit = (0..3).filter(|_| !thin).find_map(|k| on(&c[k], &c[(k + 1) % 3], c[(k + 2) % 3].pos).map(|h| (k, h)));
         match hit {
             Some((k, (id, pos, t))) if faces.len() < 200_000 => {
                 let (a, b, o) = (c[k], c[(k + 1) % 3], c[(k + 2) % 3]);

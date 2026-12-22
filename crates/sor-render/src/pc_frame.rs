@@ -570,7 +570,12 @@ impl Renderer {
                             if clear.is_none() {
                                 return Err("3d before the clear");
                             }
-                            items.push((c.clone(), false));
+                            // Where the sea is the last 3D of the tick, ray
+                            // tracing, sky, embers and mist run after it: the
+                            // frames between ticks were drawn without them.
+                            // SOR_PC_WATER_RT=0: as before, to compare.
+                            let rt = rt_points.binary_search(&i).is_ok() && std::env::var("SOR_PC_WATER_RT").map_or(true, |v| v.trim() != "0");
+                            items.push((c.clone(), rt));
                         }
                         Item::Movie(_) | Item::Sprites(_) => return Err("2d item"),
                         it if is_3d(it) => {

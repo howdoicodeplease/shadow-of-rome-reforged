@@ -151,6 +151,22 @@ pub fn is_entry(addr: u32) -> bool {
 }
 
 pub fn entry(addr: u32) -> Option<&'static Entry> {
+    // Asked for every game call, and nearly every one misses: a bit per
+    // (addr / 4) mod 4096 turns those away before the search.
+    const FILTER: [u64; 64] = {
+        let mut f = [0u64; 64];
+        let mut i = 0;
+        while i < ENTRIES.len() {
+            let k = (ENTRIES[i].addr >> 2) & 4095;
+            f[(k >> 6) as usize] |= 1 << (k & 63);
+            i += 1;
+        }
+        f
+    };
+    let k = (addr >> 2) & 4095;
+    if FILTER[(k >> 6) as usize] & (1 << (k & 63)) == 0 {
+        return None;
+    }
     ENTRIES
         .binary_search_by_key(&addr, |e| e.addr)
         .ok()

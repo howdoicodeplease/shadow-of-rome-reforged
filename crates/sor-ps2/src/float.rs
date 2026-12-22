@@ -186,54 +186,43 @@ fn booth_tree(a: u32, b: u32, exact: u64) -> u64 {
 /// `None` it takes the square root of `start`. Returns the quotient: 25 bits
 /// for division, 27 bits (two extra low bits) for square root.
 fn srt(start: u32, divisor: Option<u32>) -> u32 {
-    let csa = |x: u32, y: u32, z: u32| -> (u32, u32) {
-        let s = x ^ y ^ z;
-        let c = ((x & y) | (z & (x ^ y))) << 1;
-        (s, c)
-    };
+    // Written without branches on the digit: the digits are close to random,
+    // so a branch on them mispredicts about once per digit (25 a division).
+    // `pos`/`neg` are all ones for digit 1 / -1.
+    const LOW: u32 = (1 << 24) - 1;
     // Digit selection from the top bits of sum + carry.
-    let select = |s: u32, c: u32| -> i32 {
-        const LOW: u32 = (1 << 24) - 1;
+    let select = |s: u32, c: u32| -> (u32, u32) {
         let est = ((s & !LOW).wrapping_add(c) | (s & LOW)) as i32;
-        if est >= 1 << 23 {
-            1
-        } else if est < -(1 << 24) {
-            -1
-        } else {
-            0
-        }
+        (((est >= 1 << 23) as u32).wrapping_neg(), ((est < -(1 << 24)) as u32).wrapping_neg())
     };
     let (mut sum, mut carry) = (start, 0u32);
     let mut q: u32 = 0;
-    let mut d: i32 = 1;
+    let (mut pos, mut neg) = (u32::MAX, 0u32);
     for i in 0..25u32 {
+        // Digit d times `w`.
+        let times = |w: u32| (w & pos).wrapping_sub(w & neg);
         let sub = match divisor {
             Some(b) => {
-                q = (q << 1).wrapping_add(d as u32);
+                q = (q << 1).wrapping_add(times(1));
                 b
             }
             None => {
                 // Appending digit d at weight 2^(25-i) adds d*(2q + d*2^(25-i))
                 // to q^2 (in remainder units), which is what gets subtracted.
-                let t = q.wrapping_add((d << (24 - i)) as u32);
-                q = q.wrapping_add((d << (25 - i)) as u32);
+                let t = q.wrapping_add(times(1 << (24 - i)));
+                q = q.wrapping_add(times(1 << (25 - i)));
                 t
             }
         };
-        let add = match d {
-            1 => !sub,
-            -1 => sub,
-            _ => 0,
-        };
-        if d == 1 {
-            carry = carry.wrapping_add(1);
-        }
-        let (ns, nc) = csa(sum, carry, add);
-        d = if d != 0 {
-            select(ns, nc)
-        } else {
-            select(sum, carry)
-        };
+        let add = (!sub & pos) | (sub & neg);
+        carry = carry.wrapping_add(pos & 1);
+        // 3:2 carry-save adder.
+        let ns = sum ^ carry ^ add;
+        let nc = ((sum & carry) | (add & (sum ^ carry))) << 1;
+        // After a digit 0 the estimate is taken before the adder.
+        let nz = pos | neg;
+        let next = select((ns & nz) | (sum & !nz), (nc & nz) | (carry & !nz));
+        (pos, neg) = next;
         sum = ns << 1;
         carry = nc << 1;
     }

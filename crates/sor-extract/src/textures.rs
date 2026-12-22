@@ -152,6 +152,11 @@ pub fn scan(game: &Path, progress: &mut dyn FnMut(usize, usize)) -> Result<BTree
     Ok(out)
 }
 
+/// Every texture in one `IMAGE0` file (nothing when it has none).
+pub fn of_file(path: &Path) -> Vec<Image> {
+    scan_file(0, "", path).into_iter().map(|(img, _)| img).collect()
+}
+
 fn scan_file(num: usize, name: &str, path: &Path) -> Vec<(Image, Source)> {
     let Ok(b) = std::fs::read(path) else { return Vec::new() };
     let mut out = Vec::new();

@@ -202,7 +202,7 @@ impl crate::Ctx {
             let s = s.borrow();
             let mut p = [0u32; DEPTH];
             for (slot, f) in p.iter_mut().zip(s.iter().rev()) {
-                *slot = *f;
+                *slot = f.0;
             }
             p
         })

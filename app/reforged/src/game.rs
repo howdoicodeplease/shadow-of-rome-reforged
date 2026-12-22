@@ -101,8 +101,9 @@ struct Gpu {
     settings: Settings,
     /// Finished pictures from the render thread; `true` = kept for
     /// in-between frames (see `inbetween`).
-    pictures: Receiver<(Option<gpu::Texture>, bool, Instant)>,
-    picture_tx: Sender<(Option<gpu::Texture>, bool, Instant)>,
+    /// (picture, replayable, hand-over, when the render thread finished it).
+    pictures: Receiver<(Option<gpu::Texture>, bool, Instant, Instant)>,
+    picture_tx: Sender<(Option<gpu::Texture>, bool, Instant, Instant)>,
     /// Game frames handed to the render thread and not finished ("Keep
     /// game speed" drops a frame's drawing when too many are).
     frame_gate: sor_render::thread::FrameGate,
@@ -298,6 +299,11 @@ struct Game {
     /// Ticks in a row the fade has covered the screen (instant fades
     /// keep the last picture then, for up to `COVER_HOLD_MAX`).
     cover_ticks: u32,
+    /// For each game frame the front end still holds: whether its picture
+    /// is kept off the screen (area changes, covered screens).
+    hide_fifo: std::collections::VecDeque<bool>,
+    /// Reads the areas that may come next (`crate::area_ahead`).
+    area_ahead: crate::area_ahead::AreaAhead,
     /// The game's screen effects switched off at their source (see
     /// `sor_machine::screen_fx`).
     screen_fx: sor_machine::screen_fx::Handle,
@@ -734,6 +740,8 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         blood,
         fades,
         cover_ticks: 0,
+        hide_fifo: Default::default(),
+        area_ahead: crate::area_ahead::AreaAhead::new(crate::launcher::data_dir()),
         screen_fx,
         display,
         settings: SettingsMenu::new(),
@@ -2733,11 +2741,14 @@ impl Game {
             // The lock-on marker, on the target's hips (it follows them
             // down when they fall).
             let revives = self.coop_menu.as_ref().map_or(true, |c| c.mode() != sor_machine::coop_modes::Mode::Versus);
-            self.p2_bar = if self.coop.is_some() && !self.menus.active(tick) { crate::coop_hud::read(m, revives) } else { None };
+            // The game over screens keep the area's last state in memory:
+            // nothing of the play HUD belongs over them.
+            let in_play = sor_machine::transition::travel(m).in_area;
+            self.p2_bar = if in_play && self.coop.is_some() && !self.menus.active(tick) { crate::coop_hud::read(m, revives) } else { None };
             // Co-op name tags over the players.
             let want = self.coop_menu.as_ref().map(|c| c.tags()).unwrap_or_default();
             // (Split screen: no tags, they follow the shared camera.)
-            self.tags = if !want.is_empty() && !self.split_on && !self.menus.active(tick) && !self.settings.open && !sor_render::access::hud_hidden() {
+            self.tags = if in_play && !want.is_empty() && !self.split_on && !self.menus.active(tick) && !self.settings.open && !sor_render::access::hud_hidden() {
                 crate::coop_tags::read(m, &want)
             } else {
                 Vec::new()
@@ -2753,7 +2764,8 @@ impl Game {
             let fresh = self.crowd_seen.is_some_and(|s| tick.saturating_sub(s.1) <= 3);
             self.crowd = crowd.filter(|_| fresh && !self.settings.open && !sor_render::access::hud_hidden());
             // The mini map: guards and what they see, while playing.
-            self.minimap = if self.display.minimap != crate::minimap::Mode::Off
+            self.minimap = if in_play
+                && self.display.minimap != crate::minimap::Mode::Off
                 && !self.menus.active(tick)
                 && !self.settings.open
                 && !sor_render::access::hud_hidden()
@@ -2768,7 +2780,7 @@ impl Game {
                     self.minimap_level = Some(std::sync::Arc::new((key, sor_machine::minimap::level(&m.ram.main))));
                 }
             }
-            self.marker = if self.controls.lockon_marker && !self.menus.active(tick) {
+            self.marker = if in_play && self.controls.lockon_marker && !self.menus.active(tick) {
                 m.lock_out
                     .filter(|l| l.held)
                     .and_then(|l| m.project([l.pos[0], l.pos[1] + MARKER_LIFT, l.pos[2]]))
@@ -2792,7 +2804,7 @@ impl Game {
         let field = self.boot.machine().map_or(0, |m| m.plat.hw.field() as u8);
         let mut out = out;
         // The graphics run on the pipeline's workers; the screen shows the
-        // frame from two ticks ago (or the last one, once the game stops).
+        // frame from `fe_keep()` ticks ago (or the last one, once the game stops).
         let keep = if self.boot.state == RunState::Running { fe_keep() } else { 0 };
         // Native renderer (SOR_NATIVE): the front end hands the GS path's
         // copy of what the items own to the GS with drawing off and marks
@@ -2842,11 +2854,19 @@ impl Game {
             });
         self.cover_ticks = if covered { self.cover_ticks.saturating_add(1) } else { 0 };
         let cover_hold = (1..=COVER_HOLD_MAX).contains(&self.cover_ticks);
+        // The front end hands frames back `keep` ticks later: whether each
+        // is shown goes with it (deciding it when it came out showed the
+        // last black frames of an area change).
+        self.hide_fifo.push_back(self.travel.hiding() || cover_hold);
+        self.travel.ticked();
         // Local co-op split screen: a view per player (empty = one shared
         // picture). Never online: each PC shows its own picture there.
         let split = self.split_views();
         for fr in frames {
             let input = if crate::picture_log::on() { self.input_fifo.pop_front() } else { None };
+            let hide = self.hide_fifo.pop_front().unwrap_or(false);
+            // SOR_AREA_CHANGE=0: decided as the frame comes out.
+            let hide = if crate::area_ahead::new_changes() { hide } else { self.travel.active || cover_hold };
             self.timing.add(Part::Vu1, fr.vu1_time);
             self.timing.add(Part::Gs, fr.gs_time);
             self.timing.add_ps2_work(fr.stats.vu1_runs, fr.stats.gs_draws);
@@ -2862,7 +2882,7 @@ impl Game {
                 let fg_on = gpu.fg.as_ref().is_some_and(|f| f.active);
                 let keep = (self.display.inbetween && !fg_on) || self.vr.is_some() || !split.is_empty();
                 let split = split.clone();
-                let hold = self.travel.active || cover_hold || self.resume_hold > 0;
+                let hold = hide || self.resume_hold > 0;
                 let queue = gpu.rt.pending_counter();
                 // When this game frame was handed over: the next one comes
                 // about a game frame later (in-between frames must be done
@@ -2933,7 +2953,7 @@ impl Game {
                             let pic = r.present_kept();
                             job_lat(submitted, job_start, executed, kept);
                             crate::picture_log::game_job(submitted, job_start, executed, kept, Instant::now());
-                            let _ = tx.send((pic, replayable, submitted));
+                            let _ = tx.send((pic, replayable, submitted, Instant::now()));
                             wake_for_picture();
                         } else {
                             let kept = Instant::now();
@@ -2941,7 +2961,7 @@ impl Game {
                             r.give_back_mem(fr.mem);
                             job_lat(submitted, job_start, executed, kept);
                             crate::picture_log::game_job(submitted, job_start, executed, kept, Instant::now());
-                            let _ = tx.send((pic, false, submitted));
+                            let _ = tx.send((pic, false, submitted, Instant::now()));
                             wake_for_picture();
                         }
                         if let (Some(t), Some(s)) = (&timer, slot) {
@@ -2952,6 +2972,22 @@ impl Game {
             } else {
                 fr.recycle(&self.fe);
             }
+        }
+        // (In step again after a snapshot load, which starts a new front end.)
+        while self.hide_fifo.len() > keep {
+            self.hide_fifo.pop_front();
+        }
+        if let Some(m) = self.boot.machine() {
+            self.area_ahead.tick(m, self.ticks);
+        }
+        if let (Some(ts), Some(gpu)) = (self.area_ahead.take(), self.gpu.as_mut()) {
+            gpu.rt.run(move |r| {
+                let (n, t) = (ts.len(), Instant::now());
+                r.prefetch_ahead(ts);
+                if crate::area_ahead::log() {
+                    eprintln!("area ahead: {n} textures handed to the packs in {:.2} ms", t.elapsed().as_secs_f64() * 1000.0);
+                }
+            });
         }
         if let Some(gpu) = self.gpu.as_mut() {
             self.timing.add(Part::Execute, gpu.rt.busy());
@@ -3614,14 +3650,14 @@ impl Game {
         // card) until the place picked is on screen.
         if self.travel_menu.travelling() {
             let left = self.boot.machine().is_some_and(|m| !sor_machine::transition::travel(m).in_area);
-            self.travel_menu.trip_update(left, playing && !self.travel.active && !self.travel_hold);
+            self.travel_menu.trip_update(left, playing && !self.travel.hiding() && !self.travel_hold);
         }
         // An area change takes a couple of seconds of game time (~135
         // ticks measured, fewer seen with fast transitions). A loading
         // signal that stays on for much longer while the game runs on is
         // not a load (a fade left covering the screen, a stuck travel
         // state): no card then.
-        let signal = self.travel.active || between;
+        let signal = self.travel.hiding() || between;
         if !signal {
             self.loading_between_since = None;
         } else if self.loading_between_since.is_none() {
@@ -3734,7 +3770,7 @@ impl Game {
     /// generation or VR, which time their own presents.
     fn pump_ok(&self) -> bool {
         self.vr.is_none()
-            && !self.travel.active
+            && !self.travel.hiding()
             && !self.travel_hold
             && !self.start_card.fresh()
             && self.loading_alpha <= 0.0
@@ -3766,7 +3802,7 @@ impl Game {
     fn take_pictures(&mut self) {
         let Some(gpu) = self.gpu.as_ref() else { return };
         let got: Vec<_> = gpu.pictures.try_iter().collect();
-        for (p, replayable, submitted) in got {
+        for (p, replayable, submitted, done) in got {
             let Some(p) = p else { continue };
             if self.clean_now {
                 self.clean_picture = Some(p.clone());
@@ -3777,7 +3813,7 @@ impl Game {
             }
             if self.pace_on() {
                 let now = Instant::now();
-                if let Some(due) = self.pace.arrive(now, submitted, self.inbetween.cost_ms()) {
+                if let Some(due) = self.pace.arrive(now, submitted, done, replayable, self.inbetween.cost_ms()) {
                     // An older picture still waiting is shown now.
                     if let Some(old) = self.pace.hold(now, p, replayable, submitted, due) {
                         self.use_game_picture(old.pic, old.replayable, old.submitted);
@@ -3795,7 +3831,7 @@ impl Game {
     fn pace_on(&self) -> bool {
         crate::even_pace::enabled(self.display.even_pace)
             && self.vr.is_none()
-            && !self.travel.active
+            && !self.travel.hiding()
             && !self.travel_hold
             && self.loading_alpha <= 0.0
             && !self.settings.open
@@ -3879,7 +3915,12 @@ impl Game {
         if let Some(tx) = self.load_warm.want_replay(gpu.rt.pending() == 0, now) {
             gpu.rt.run(move |r| {
                 let t = Instant::now();
+                // The game's own pictures may be held back meanwhile (an
+                // area change); this one goes nowhere, but is made whole.
+                let held = r.hold_picture;
+                r.hold_picture = held && !crate::area_ahead::new_changes();
                 let p = r.replay(1.0);
+                r.hold_picture = held;
                 // Nothing is presented, so nothing else waits for the GPU:
                 // without this the hidden replays ran far ahead of it and
                 // their submissions piled up (the Vulkan boss rush crash).
@@ -3946,21 +3987,45 @@ impl Game {
     /// runs in order with the same input; only what is shown and the wait
     /// differ. A movie, or any other screen fading in (a briefing, the
     /// results), ends it, and so does a long stay (`TRAVEL_MAX` ticks).
-    fn seamless_travel(&mut self, start: Instant) {
-        const BUDGET: std::time::Duration = std::time::Duration::from_millis(8);
+    ///
+    /// The ticks run on every redraw, whether or not one is due, until the
+    /// next area plays; then a few more (`TRAVEL_TAIL`) so that the
+    /// renderer has drawn it, and the held picture goes once that and the
+    /// load's warm-up are done ([`Self::travel_settle`]).
+    fn seamless_travel(&mut self, redraw: Instant) {
+        let new = crate::area_ahead::new_changes();
+        let budget = std::time::Duration::from_millis(if new { 12 } else { 8 });
+        let start = if new { Instant::now() } else { redraw };
         let mut n = 0;
-        while n < 600 && start.elapsed() < BUDGET {
-            let Some(t) = self.boot.machine().map(|m| sor_machine::transition::travel(m)) else { break };
+        while n < 600 && start.elapsed() < budget {
+            let Some((t, area)) = self.boot.machine().map(|m| (sor_machine::transition::travel(m), sor_machine::exits::here(m))) else { break };
+            let was = self.travel.active;
             if !self.travel.step(self.display.seamless_travel, t) {
+                if self.travel.tail == 0 {
+                    break;
+                }
+            } else if !was {
+                self.travel.begun(area.map(|a| a.0));
+            }
+            if self.boot.state != RunState::Running || self.start_card.fresh() || self.travel_menu.active() {
+                self.travel.drop_tail();
                 break;
             }
-            let behind = self.gpu.as_ref().is_some_and(|g| g.rt.pending() > 2);
-            if behind || self.boot.state != RunState::Running || self.start_card.fresh() || self.travel_menu.active() {
-                break;
+            if self.gpu.as_ref().is_some_and(|g| g.rt.pending() > 2) {
+                if !new {
+                    break;
+                }
+                // The render thread is behind: wait for it here, a new
+                // redraw could wait for the display.
+                let w = Instant::now();
+                std::thread::sleep(std::time::Duration::from_micros(200));
+                self.travel.waited += w.elapsed();
+                continue;
             }
             self.sound_out.set_discard(true);
+            let w = Instant::now();
             self.tick();
-            self.travel.ticks += 1;
+            self.travel.ran += w.elapsed();
             n += 1;
         }
         self.sound_out.set_discard(false);
@@ -3968,6 +4033,22 @@ impl Game {
             // The clock owes nothing for ticks run early.
             self.last = Instant::now();
         }
+    }
+
+    /// After the hidden ticks of an area change: whether the game still
+    /// waits, behind the held picture, for the renderer to have drawn the
+    /// new area (the load warm-up starts from its first frames).
+    fn travel_settle(&mut self, now: Instant) -> bool {
+        let behind = self.gpu.as_ref().is_some_and(|g| g.rt.pending() > 0);
+        if self.travel.settle(now, behind) {
+            return true;
+        }
+        if let Some(line) = self.travel.finished(now, self.boot.machine().and_then(|m| sor_machine::exits::here(m)).map(|a| a.0)) {
+            // The new area is ready: every frame from here on is shown.
+            self.hide_fifo.iter_mut().for_each(|h| *h = false);
+            eprintln!("{line}");
+        }
+        false
     }
 
     fn redraw(&mut self) {
@@ -4004,6 +4085,9 @@ impl Game {
         } else if self.load_warm.hold(now, self.online.is_none() && self.boot.state == RunState::Running) {
             // ... and right after a load while the renderer does its
             // first-use work out of sight (`crate::load_warm`).
+            self.last = now;
+        } else if self.travel_settle(now) {
+            // ... and while a new area's first frames are drawn.
             self.last = now;
         } else {
             let mut step = self.clock.advance(now - self.last);
@@ -4043,10 +4127,10 @@ impl Game {
                     break;
                 }
             }
-            if ran > 0 && !self.start_card.fresh() && (self.display.seamless_travel || self.travel.active) && self.online.is_none() {
+            if (ran > 0 || (self.travel.hiding() && crate::area_ahead::new_changes())) && !self.start_card.fresh() && (self.display.seamless_travel || self.travel.hiding()) && self.online.is_none() {
                 self.seamless_travel(now);
             }
-            if ran > 0 && !self.start_card.fresh() && !self.travel.active && self.display.fast_transitions && self.online.is_none() {
+            if ran > 0 && !self.start_card.fresh() && !self.travel.hiding() && self.display.fast_transitions && self.online.is_none() {
                 self.fast_transition(now);
             }
             self.settings.idle_pad(self.gamepads.menu_pad());
@@ -5081,6 +5165,11 @@ impl ApplicationHandler for Game {
         // The frame cap: sleep (still taking input) until close to the
         // next frame's time; the pacer spins the last stretch.
         match self.pacer.ready(self.frame_cap()) {
+            // An area change runs on behind the held picture: no waiting.
+            Err(_) if self.travel.hiding() && crate::area_ahead::new_changes() => {
+                el.set_control_flow(ControlFlow::Poll);
+                gpu.window.request_redraw();
+            }
             Err(at) => {
                 // A paced picture due before then: wake for it.
                 let at = self.pace.due().map_or(at, |d| at.min(d.checked_sub(crate::even_pace::SPIN).unwrap_or(d)));
@@ -5268,11 +5357,14 @@ fn ram_hash_log(tick: u64, ram: Option<&[u8]>) {
 
 /// Game frames the graphics front end keeps in flight while the game runs
 /// (its VU1 and GS workers finish them behind the main loop); each one is a
-/// tick more between a press and its picture. `SOR_FE_KEEP=0|1|2` (test
-/// switch for the input latency work; default 2 as always).
+/// tick more between a press and its picture. Default 1 (run22, Dec 22: 2
+/// -> 1 cut tick start to present 48.8 -> 38.3 ms in the arena, game ticks
+/// barely slower; 0 cut it to 18.6 ms but the main loop then waits ~2.4 ms a
+/// tick for the VU1/GS workers). `SOR_FE_KEEP=0|1|2`; 2 = the old way. The
+/// game's RAM is the same tick for tick at any value.
 fn fe_keep() -> usize {
     static K: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *K.get_or_init(|| std::env::var("SOR_FE_KEEP").ok().and_then(|v| v.trim().parse().ok()).filter(|k| *k <= 2).unwrap_or(2))
+    *K.get_or_init(|| std::env::var("SOR_FE_KEEP").ok().and_then(|v| v.trim().parse().ok()).filter(|k| *k <= 2).unwrap_or(1))
 }
 
 fn show_wake() -> bool {
@@ -5699,7 +5791,25 @@ struct Travel {
     seen_cover: bool,
     /// Ticks run since it began.
     ticks: u32,
+    /// The new area plays: ticks still to run hidden.
+    tail: u32,
+    /// The tail has run and the picture is still held: since when, and
+    /// whether the renderer has caught up since.
+    settling: Option<(Instant, bool)>,
+    /// For the log line: when it began and where, the time its ticks took
+    /// and the time spent waiting for the render thread.
+    start: Option<Instant>,
+    from: Option<u16>,
+    ran: std::time::Duration,
+    waited: std::time::Duration,
 }
+
+/// Ticks run hidden once the new area plays, so that its first two frames
+/// have come through the front end (`fe_keep`) and the load warm-up can
+/// start behind the held picture.
+const TRAVEL_TAIL: u32 = 3;
+/// The longest the held picture waits for the render thread to catch up.
+const TRAVEL_SETTLE_MAX: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Ticks of the game playing an area uncovered after which the loading
 /// card goes, even if a loading signal is stuck on.
@@ -5715,11 +5825,74 @@ const COVER_HOLD_MAX: u32 = 240;
 const TRAVEL_MAX: u32 = 900;
 
 impl Travel {
+    /// Whether the last picture stays up instead of the game's.
+    fn hiding(&self) -> bool {
+        self.active || self.tail > 0 || self.settling.is_some()
+    }
+
+    /// A game tick has run (hidden, while [`Self::hiding`]).
+    fn ticked(&mut self) {
+        if self.active {
+            self.ticks += 1;
+        } else {
+            self.tail = self.tail.saturating_sub(1);
+        }
+    }
+
+    fn begun(&mut self, from: Option<u16>) {
+        self.start = Some(Instant::now());
+        self.from = from;
+    }
+
+    /// Shown from the next tick on.
+    fn drop_tail(&mut self) {
+        self.tail = 0;
+        self.settling = None;
+    }
+
+    /// Whether the game waits for the render thread (`behind`) before the
+    /// new area is shown: from the end of the tail until it has caught up,
+    /// and one more look, as its last frame may ask for a load warm-up.
+    fn settle(&mut self, now: Instant, behind: bool) -> bool {
+        if self.active || self.tail > 0 {
+            return false;
+        }
+        let Some((since, caught_up)) = self.settling else { return false };
+        if now.saturating_duration_since(since) >= TRAVEL_SETTLE_MAX || (caught_up && !behind) {
+            self.settling = None;
+            return false;
+        }
+        self.settling = Some((since, !behind));
+        true
+    }
+
+    /// The log line, once, when an area change is over.
+    fn finished(&mut self, now: Instant, to: Option<u16>) -> Option<String> {
+        if self.hiding() {
+            return None;
+        }
+        let start = self.start.take()?;
+        let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
+        let name = |a: Option<u16>| a.map_or("?".into(), |a| format!("{a:03x}"));
+        Some(format!(
+            "area change: {} to {}: {:.0} ms behind the held picture ({} game ticks {:.0} ms, waiting for the renderer {:.0} ms)",
+            name(self.from),
+            name(to),
+            ms(now.saturating_duration_since(start)),
+            self.ticks,
+            ms(self.ran),
+            ms(self.waited)
+        ))
+    }
+
     /// Whether to run the next tick hidden, given the game's area-change
     /// state now; starts and ends `active`.
     fn step(&mut self, on: bool, t: sor_machine::transition::Travel) -> bool {
         if !self.active {
             if !(on && t.leaving && !t.movie) {
+                if t.movie {
+                    self.drop_tail();
+                }
                 return false;
             }
             *self = Travel { active: true, ..Default::default() };
@@ -5731,6 +5904,10 @@ impl Travel {
         let revealed = (self.seen_cover || t.in_area) && !t.darkening && !(t.in_area && t.fading);
         if t.movie || revealed || self.ticks >= TRAVEL_MAX {
             self.active = false;
+            if t.in_area && self.seen_cover && !t.movie && self.ticks < TRAVEL_MAX && crate::area_ahead::new_changes() {
+                self.tail = TRAVEL_TAIL;
+                self.settling = Some((Instant::now(), false));
+            }
             return false;
         }
         true
@@ -5789,9 +5966,7 @@ mod travel_tests {
             .iter()
             .map(|&(a, b, c)| {
                 let h = tr.step(true, t(a, b, c));
-                if h {
-                    tr.ticks += 1;
-                }
+                tr.ticked();
                 h
             })
             .collect();
@@ -5821,6 +5996,38 @@ mod travel_tests {
         assert_eq!(hidden.iter().position(|&h| h), Some(1));
         assert_eq!(hidden.iter().rposition(|&h| h), Some(timeline.len() - 2));
         assert!(!tr.active);
+    }
+
+    /// Once the new area plays, the picture stays held for the tail's ticks
+    /// and until the render thread has caught up and was looked at again.
+    #[test]
+    fn the_new_area_shows_once_it_has_been_drawn() {
+        let mut tr = Travel::default();
+        for x in [t(1, 2, 0), t(1, 2, 15), t(1, 0, 15), t(1, 1, 11)] {
+            assert!(tr.step(true, x));
+        }
+        tr.begun(Some(0x70));
+        assert!(!tr.step(true, t(1, 1, 0)));
+        assert_eq!(tr.tail, TRAVEL_TAIL);
+        assert!(tr.hiding());
+        let now = Instant::now();
+        // The tail's own ticks are not waited for.
+        assert!(!tr.settle(now, true));
+        assert!(tr.finished(now, None).is_none());
+        for _ in 0..TRAVEL_TAIL {
+            assert!(tr.tail > 0);
+            tr.ticked();
+        }
+        assert!(tr.settle(now, true));
+        assert!(tr.settle(now, false), "caught up: one more look");
+        assert!(!tr.settle(now, false));
+        assert!(!tr.hiding());
+        assert!(tr.finished(now, Some(0x71)).is_some_and(|l| l.starts_with("area change: 070 to 071: ")));
+        assert!(tr.finished(now, Some(0x71)).is_none(), "said once");
+        // A stuck render thread does not hold it for ever.
+        let mut tr = Travel { settling: Some((now, false)), ..Default::default() };
+        assert!(tr.settle(now, true));
+        assert!(!tr.settle(now + TRAVEL_SETTLE_MAX, true));
     }
 
     #[test]

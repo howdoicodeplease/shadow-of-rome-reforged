@@ -36,6 +36,9 @@ use sor_sim::guest::Guest;
 const SAVE_SUB00: u32 = 0x0034_2a00;
 const SAVE_SUB01: u32 = 0x0034_24a0;
 const SAVE_SUB02: u32 = 0x0034_20a0;
+/// `classSAVELOAD::error_sub02`: no save data on the card. While saving it
+/// asks "Create a save file?" and creates it on "yes".
+const ERROR_NO_DATA: u32 = 0x0033_fc10;
 /// `classSAVELOAD::load_sub00/01/02`, the same steps for loading.
 const LOAD_SUB00: u32 = 0x0034_4070;
 const LOAD_SUB01: u32 = 0x0034_3a70;
@@ -89,6 +92,13 @@ const SLOT_NO: u32 = 0x7;
 const FILE_NO: u32 = 0x8;
 const ERR_PROC_FLAG: u32 = 0xa;
 const MSG_TIMER: u32 = 0x16;
+/// The error step's own step (`mErr_rno`), and the one that waits for the
+/// answer to its question.
+const ERR_RNO: u32 = 0x4;
+const ERR_ANSWER_STEP: u8 = 2;
+/// `mErr_no`: which error step runs, and "no save data".
+const ERR_NO: u32 = 0x14;
+const ERR_NO_DATA: u16 = 3;
 const PAD_TRG: u32 = 0x24;
 /// `mSystem.mFile_no`: the file the boot check loaded, or -1.
 const SYSTEM_FILE_NO: u32 = 0x84 + 0x802;
@@ -121,6 +131,10 @@ pub struct PcSave {
     /// A save that needs no screen is running: the save screen is not
     /// drawn.
     auto: bool,
+    /// This save makes the first save file by itself, with no question.
+    creating: bool,
+    /// That save file was made (once per save).
+    created: bool,
     /// Inside `disp`.
     in_disp: bool,
     /// A save just finished, to the file given; the host may show it
@@ -381,13 +395,34 @@ pub(crate) fn hook(cx: &mut crate::Ctx, addr: u32, int: &[u64], float: &[Ps2F32]
         SAVE => {
             if cx.read_u8(this + RNO0) == 0 {
                 cx.m().pc_save.auto = true;
+                cx.m().pc_save.creating = true;
+                cx.m().pc_save.created = false;
             }
             let r = call(cx, addr, int, float);
-            if r.is_some_and(|r| r.0 != 0) || !no_error(cx, this) {
+            if r.is_some_and(|r| r.0 != 0) || !(no_error(cx, this) || making_file(cx, this)) {
                 // Done, or an error to show the player.
                 cx.m().pc_save.auto = false;
             }
             r
+        }
+        // The first save of an empty save folder makes the save file by
+        // itself. The game's question starts on "No", and "No" only asked
+        // it again, as there is no other slot to go back to.
+        ERROR_NO_DATA if making_file(cx, this) => {
+            match cx.read_u8(this + ERR_RNO) {
+                // Made once and still not there: the game says so itself.
+                0 if cx.m().pc_save.created => {
+                    cx.m().pc_save.creating = false;
+                    return None;
+                }
+                ERR_ANSWER_STEP => {
+                    cx.m().pc_save.created = true;
+                    cx.write_u16(MESSAGE_ANSWER, 1);
+                }
+                _ => {}
+            }
+            cx.write_u16(this + MSG_TIMER, 0);
+            run(cx, addr, int, float, true)
         }
         DISP => {
             if cx.m().pc_save.auto {
@@ -631,6 +666,11 @@ fn save_info(cx: &mut crate::Ctx, this: u32, file: u8) -> SaveInfo {
 
 fn no_error(cx: &mut crate::Ctx, this: u32) -> bool {
     cx.read_u8(this + ERR_PROC_FLAG) == 0
+}
+
+/// Whether the running save is making the first save file by itself.
+fn making_file(cx: &mut crate::Ctx, this: u32) -> bool {
+    cx.m().pc_save.creating && cx.m().pc_save.auto && cx.read_u16(this + ERR_NO) == ERR_NO_DATA
 }
 
 /// The file a save goes to without asking: the playthrough's, or for a

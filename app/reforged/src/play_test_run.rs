@@ -1045,7 +1045,9 @@ impl Game {
             // died, a lost device): fail the route and let the parent
             // start the game again for the next one.
             let still = t.last_new.elapsed().as_secs_f32();
-            if t.last_gen != 0 && still > 6.0 && ticks.saturating_sub(t.last_new_tick) > 120 {
+            // SOR_PLAY_TEST_SLOW=1: a software renderer, seconds a picture.
+            let limit = if std::env::var_os("SOR_PLAY_TEST_SLOW").is_some() { 90.0 } else { 6.0 };
+            if t.last_gen != 0 && still > limit && ticks.saturating_sub(t.last_new_tick) > 120 {
                 let d = format!("{:.1} s: no new picture for {still:.1} s while the game ran {} frames", t.t(), ticks - t.last_new_tick);
                 t.check(true, "PICTURE STOPPED", &d, None);
                 eprintln!("play test: picture stopped, quitting so the next route starts fresh");

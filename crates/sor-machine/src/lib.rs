@@ -70,6 +70,7 @@ pub mod savedir;
 pub mod shelf;
 pub mod snap;
 pub mod rewind;
+pub mod exits;
 pub mod transition;
 pub mod screen_fx;
 pub mod sound3d;
@@ -596,6 +597,30 @@ fn registry() -> &'static HashMap<u32, GenFn> {
     })
 }
 
+/// Code words the flat table of [`ported`] covers (the game's code ends
+/// near 0x41f000).
+const PORT_WORDS: usize = 0x0042_0000 / 4;
+
+/// The port of the function at `addr`: [`registry`] as a flat table, since
+/// every game call looks its function up.
+#[inline]
+fn ported(addr: u32) -> Option<GenFn> {
+    static T: OnceLock<Box<[Option<GenFn>]>> = OnceLock::new();
+    let t = T.get_or_init(|| {
+        let mut v = vec![None; PORT_WORDS];
+        for (a, f) in registry() {
+            if a % 4 == 0 && (*a as usize) / 4 < PORT_WORDS {
+                v[*a as usize / 4] = Some(*f);
+            }
+        }
+        v.into_boxed_slice()
+    });
+    if addr % 4 == 0 && (addr as usize) / 4 < PORT_WORDS {
+        return t[addr as usize / 4];
+    }
+    registry().get(&addr).copied()
+}
+
 /// Ports written but not yet comparable on the oracle (`PENDING` lists).
 /// The boot runs them and reports them as unverified.
 fn pending() -> impl Iterator<Item = &'static sor_sim::gen::GenPort> {
@@ -699,13 +724,10 @@ struct Sched {
 }
 
 thread_local! {
-    /// Guest call stack of this host thread, for crash reports.
-    static STACK: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
-    /// First integer argument of each call on `STACK`.
-    static ARG0: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
-    /// Every argument of each call on `STACK` (snapshots rebuild a parked
-    /// thread's calls with them).
-    static ARGS: std::cell::RefCell<Vec<snap::Args>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Guest call stack of this host thread: each call's function and its
+    /// arguments (crash reports, hooks that ask who called, and snapshots,
+    /// which rebuild a parked thread's calls with them).
+    static STACK: std::cell::RefCell<Vec<(u32, snap::Args)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 fn guest_backtrace() -> String {
@@ -714,7 +736,7 @@ fn guest_backtrace() -> String {
             .iter()
             .rev()
             .take(40)
-            .map(|&a| format!("    {}", describe(a)))
+            .map(|(a, _)| format!("    {}", describe(*a)))
             .collect::<Vec<_>>()
             .join("\n")
     })
@@ -784,8 +806,7 @@ impl Ctx {
             let p = match &self.pending {
                 Some(r) => snap::Parked { gen: self.gen, ..(**r).clone() },
                 None => {
-                    let frames = STACK.with(|s| s.borrow().clone());
-                    let args = ARGS.with(|a| a.borrow().clone());
+                    let (frames, args) = STACK.with(|s| s.borrow().iter().copied().unzip());
                     snap::Parked { gen: self.gen, frames, args, park: self.park }
                 }
             };
@@ -1040,9 +1061,7 @@ impl Ctx {
         let a = p.args[n];
         let int = &a.int[..a.n_int as usize];
         let float: Vec<Ps2F32> = a.float[..a.n_float as usize].iter().map(|&b| Ps2F32::from_bits(b)).collect();
-        STACK.with(|s| s.borrow_mut().push(addr));
-        ARG0.with(|s| s.borrow_mut().push(int.first().copied().unwrap_or(0) as u32));
-        ARGS.with(|s| s.borrow_mut().push(a));
+        STACK.with(|s| s.borrow_mut().push((addr, a)));
         let last = n + 1 == p.frames.len();
         let r = match (last, p.park) {
             // The innermost frame is the kernel call itself: it already
@@ -1055,8 +1074,6 @@ impl Ctx {
                 run(self, int, &float)
             }
         };
-        ARGS.with(|s| s.borrow_mut().pop());
-        ARG0.with(|s| s.borrow_mut().pop());
         STACK.with(|s| s.borrow_mut().pop());
         r
     }
@@ -1118,6 +1135,42 @@ impl Guest for Ctx {
         self.m().ram.write_n::<16>(addr, v.to_le_bytes())
     }
 
+    fn write_words(&mut self, addr: u32, bytes: &[u8]) {
+        let n = bytes.len() as u32;
+        // Tools that note each store, and anything not in the frame
+        // regions, go word by word.
+        if n % 4 != 0 || n == 0 || self.m().writers.is_some() || !mem::in_frames(addr, n) {
+            for (i, w) in bytes.chunks_exact(4).enumerate() {
+                self.write_u32(addr.wrapping_add(4 * i as u32), u32::from_le_bytes([w[0], w[1], w[2], w[3]]));
+            }
+            return;
+        }
+        self.quiet_reads = 0;
+        let m = self.m();
+        if let Some(c) = m.native.as_mut() {
+            // As the words one after the other: the first may join the
+            // last range, the rest extend it.
+            c.record(addr, 4);
+            if n > 4 {
+                c.record(addr + 4, n - 4);
+            }
+        }
+        m.ram.frame_write_all(addr, bytes);
+    }
+    fn read_words(&mut self, addr: u32, out: &mut [u8]) {
+        let n = out.len() as u32;
+        // Close to the spin limit the count must stop on the exact load.
+        if n % 4 != 0 || n == 0 || self.quiet_reads + n / 4 >= SPIN_READS || !mem::in_frames(addr, n) {
+            for (i, w) in out.chunks_exact_mut(4).enumerate() {
+                w.copy_from_slice(&self.read_u32(addr.wrapping_add(4 * i as u32)).to_le_bytes());
+            }
+            return;
+        }
+        self.quiet_reads += n / 4;
+        self.last_read = addr + n - 4;
+        self.m().ram.frame_read_all(addr, out);
+    }
+
     fn call(&mut self, addr: u32, int: &[u64], float: &[Ps2F32]) -> (u64, Ps2F32) {
         if self
             .m
@@ -1144,7 +1197,7 @@ impl Ctx {
     /// A call to a hooked address: the hooks' `before`, the call (unless a
     /// hook answered it), then their `after` (see [`hooks`]).
     fn call_hooked(&mut self, addr: u32, int: &[u64], float: &[Ps2F32]) -> (u64, Ps2F32) {
-        let caller = STACK.with(|s| s.borrow().last().copied().unwrap_or(0));
+        let caller = STACK.with(|s| s.borrow().last().map_or(0, |f| f.0));
         let mut c = hooks::Call {
             addr,
             caller,
@@ -1180,10 +1233,8 @@ impl Ctx {
                 }
             }
         }
-        STACK.with(|s| s.borrow_mut().push(addr));
         let arg0 = int.first().copied().unwrap_or(0) as u32;
-        ARG0.with(|s| s.borrow_mut().push(arg0));
-        ARGS.with(|s| s.borrow_mut().push(snap::Args::new(int, float)));
+        STACK.with(|s| s.borrow_mut().push((addr, snap::Args::new(int, float))));
         {
             let menu = &mut self.m().menu;
             if menu.watch.contains(&addr) {
@@ -1226,7 +1277,7 @@ impl Ctx {
         if addr == CAM_SET {
             let caller = STACK.with(|s| {
                 let v = s.borrow();
-                if v.len() >= 2 { v[v.len() - 2] } else { 0 }
+                if v.len() >= 2 { v[v.len() - 2].0 } else { 0 }
             });
             let ty = int.get(1).map(|&t| t as u16).unwrap_or(u16::MAX);
             let ours = (caller == CAM_CTRL_MOVE && ty == 0) || (caller == CAM_FREE_MOVE && ty == 1);
@@ -1288,8 +1339,6 @@ impl Ctx {
         if addr == PAD_ANALOG_GET && self.m().cam_mouse.is_some() {
             self.mouse_look(int);
         }
-        ARGS.with(|s| s.borrow_mut().pop());
-        ARG0.with(|s| s.borrow_mut().pop());
         STACK.with(|s| s.borrow_mut().pop());
         r
     }
@@ -1726,9 +1775,9 @@ impl Ctx {
 
     /// After the camera's right-stick read: puts the mouse look in its place.
     fn mouse_look(&mut self, int: &[u64]) {
-        let below = |v: &Vec<u32>| if v.len() >= 2 { v[v.len() - 2] } else { 0 };
-        let caller = STACK.with(|s| below(&s.borrow()));
-        let this = ARG0.with(|s| below(&s.borrow()));
+        let below = STACK.with(|s| s.borrow().iter().rev().nth(1).copied());
+        let caller = below.map_or(0, |f| f.0);
+        let this = below.map_or(0, |f| f.1.int[0] as u32);
         let Some(cm) = self.m().cam_mouse else { return };
         // While the orbit has the camera the mouse turns it there; this
         // is for the frames it hands back to the game's camera.
@@ -1806,9 +1855,9 @@ impl Ctx {
     /// asked for. Args: this, now, up_key, down_key, num_max, num_min, ...
     fn menu_probe(&mut self, int: &[u64], ret: u64) -> u64 {
         // The caller is the entry below `input_data` on the call stack.
-        let below = |v: &Vec<u32>| if v.len() >= 2 { v[v.len() - 2] } else { 0 };
-        let caller = STACK.with(|s| below(&s.borrow()));
-        let caller_this = ARG0.with(|s| below(&s.borrow()));
+        let below = STACK.with(|s| s.borrow().iter().rev().nth(1).copied());
+        let caller = below.map_or(0, |f| f.0);
+        let caller_this = below.map_or(0, |f| f.1.int[0] as u32);
         let arg = |i: usize| int.get(i).copied().unwrap_or(0) as i32;
         let (max, min) = (arg(4), arg(5));
         let mut cursor = ret as i32;
@@ -1931,7 +1980,7 @@ impl Ctx {
         self.quiet_reads = 0;
         static LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *LOG.get_or_init(|| std::env::var_os("SOR_SPIN_LOG").is_some()) {
-            let stack: Vec<String> = STACK.with(|s| s.borrow().iter().rev().take(5).map(|&a| describe(a)).collect());
+            let stack: Vec<String> = STACK.with(|s| s.borrow().iter().rev().take(5).map(|f| describe(f.0)).collect());
             eprintln!("spin park: thread {} last read {:#x} in {}", self.tid, self.last_read, stack.join(" < "));
         }
         self.park = snap::Park::Spin;
@@ -2126,9 +2175,14 @@ impl Ctx {
         if addr == MESSAGE_SET && self.m().quiet_messages {
             // The box stays closed, but the answer is cleared as `set`
             // does: an answer left from before (3 = "save" at a save
-            // book) would otherwise be read again and save in a loop.
+            // book) would otherwise be read again and save in a loop. A box
+            // still open closes, as `set` would have replaced it: a save
+            // waits for that before it ends.
             let this = int.first().copied().unwrap_or(0) as u32;
             self.write_u16(this.wrapping_add(MESSAGE_ANSWER_OFFSET), 0xffff);
+            if self.read_u16(this.wrapping_add(MESSAGE_FLAG_OFFSET)) != 0 {
+                self.write_u32(this.wrapping_add(MESSAGE_REQ_OFFSET), 1);
+            }
             return (0, Ps2F32::ZERO);
         }
         if self.m().pc_text {
@@ -2195,7 +2249,7 @@ impl Ctx {
                 return (v, Ps2F32::ZERO);
             }
         }
-        if let Some(f) = registry().get(&addr) {
+        if let Some(f) = ported(addr) {
             return f(self, int, float);
         }
         if let Some(r) = self.boot_routine(addr, int) {
@@ -2600,6 +2654,9 @@ impl Boot {
 /// `classMESSAGE`'s answer (1 yes, 2 no, 3 the save book's "save"; -1
 /// none), cleared by `classMESSAGE::set` (0x218760).
 const MESSAGE_ANSWER_OFFSET: u32 = 0x4f0e;
+/// Whether one of its boxes is open, and the request to close it.
+const MESSAGE_FLAG_OFFSET: u32 = 0x4f12;
+const MESSAGE_REQ_OFFSET: u32 = 0x4f6c;
 
 #[cfg(test)]
 mod wake_tests {

@@ -11,6 +11,7 @@
 //! `SOR_RT_POOL=0`: [`on`] is false and callers keep their old
 //! `thread::scope` path.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -109,6 +110,44 @@ impl Pool {
         }
         Some(out)
     }
+
+    /// `f` over `items` with the calling thread doing its share: workers and
+    /// caller each take the next item not yet taken. When every worker is
+    /// busy with someone else's jobs the caller simply does all of it, so
+    /// this never waits longer than one item for a busy pool. Results in
+    /// item order; an item whose `f` panicked is `None`.
+    pub fn share_map<T, R, F>(&self, items: Vec<T>, f: F) -> Vec<Option<R>>
+    where
+        T: Send + 'static,
+        R: Send + 'static,
+        F: Fn(T) -> R + Send + Sync + 'static,
+    {
+        let n = items.len();
+        let work = Arc::new((items.into_iter().map(|x| Mutex::new(Some(x))).collect::<Vec<_>>(), AtomicUsize::new(0), f));
+        let (rtx, rrx) = channel::<(usize, Option<R>)>();
+        let run = move |work: &(Vec<Mutex<Option<T>>>, AtomicUsize, F), rtx: &Sender<(usize, Option<R>)>| loop {
+            let i = work.1.fetch_add(1, Ordering::Relaxed);
+            let Some(slot) = work.0.get(i) else { return };
+            let item = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+            let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| item.map(&work.2))).unwrap_or(None);
+            let _ = rtx.send((i, out));
+        };
+        if n > 1 {
+            let tx = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+            for _ in 0..self.threads.min(n - 1) {
+                let (work, rtx) = (Arc::clone(&work), rtx.clone());
+                let _ = tx.send(Box::new(move || run(&work, &rtx)));
+            }
+        }
+        run(&work, &rtx);
+        // Every item sends exactly one result, so count them: helpers that
+        // never got a turn still hold a sender.
+        let mut out: Vec<Option<R>> = (0..n).map(|_| None).collect();
+        for (i, r) in rrx.iter().take(n) {
+            out[i] = r;
+        }
+        out
+    }
 }
 
 #[cfg(test)]
@@ -129,5 +168,29 @@ mod tests {
         });
         assert!(lost.is_none());
         assert_eq!(p.try_map(vec![1u8, 2, 3], 3, |x| x + 1), Some(vec![2, 3, 4]));
+    }
+
+    #[test]
+    fn share_map_keeps_order_and_never_waits_for_a_busy_pool() {
+        let p = Pool::new(2);
+        let out = p.share_map((0..500u32).collect(), |x| x + 1);
+        assert_eq!(out, (1..501).map(Some).collect::<Vec<_>>());
+        assert_eq!(p.share_map(Vec::<u32>::new(), |x| x), Vec::new());
+        assert_eq!(p.share_map(vec![1, 2, 3], |x| if x == 2 { panic!("test panic") } else { x }), vec![Some(1), None, Some(3)]);
+        // Both workers held up: the caller still finishes.
+        let (hold, wait) = channel::<()>();
+        let wait = Arc::new(Mutex::new(wait));
+        {
+            let tx = p.tx.lock().unwrap();
+            for _ in 0..2 {
+                let wait = Arc::clone(&wait);
+                tx.send(Box::new(move || {
+                    let _ = wait.lock().unwrap().recv();
+                }))
+                .unwrap();
+            }
+        }
+        assert_eq!(p.share_map(vec![5, 6], |x| x), vec![Some(5), Some(6)]);
+        drop(hold);
     }
 }

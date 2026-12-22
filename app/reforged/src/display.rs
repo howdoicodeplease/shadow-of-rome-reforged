@@ -1840,7 +1840,7 @@ impl Display {
              detailed_crowd = {}\n\
              # foliage wind and grass: trees and bushes sway, grass tufts on grass patches (on/off; native renderer only)\n\
              foliage = {}\n\
-             # 3D walls and ground: joints, stones and planks are real shapes (on/off; native renderer only; so far the cells under the city arena)\n\
+             # 3D walls and ground: joints, stones and planks are real shapes (on/off; native renderer only; so far the city arena and the cells under it)\n\
              relief = {}\n\
              # letters PC wording in the game's messages may use: font = every letter of the game's font, list = only those the message list already uses\n\
              pc_text_letters = {}\n\

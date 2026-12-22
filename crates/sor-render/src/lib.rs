@@ -2281,13 +2281,17 @@ impl Renderer {
         // Native models and levels count as the frame's 3D (see
         // `wide::WideState::native_3d`).
         self.wide.native_3d.clear();
+        self.wide.native_clears.clear();
         for c in cmds {
             if let Command::Native { frame, anchor, .. } = c {
-                let is_3d = self.native.get(frame).and_then(|f| f.entries.get(*anchor as usize)).is_some_and(|e| {
-                    matches!(e.item, sor_native::Item::Model(_) | sor_native::Item::Models(_) | sor_native::Item::Stage(_))
-                });
-                if is_3d {
-                    self.wide.native_3d.insert((*frame, *anchor));
+                match self.native.get(frame).and_then(|f| f.entries.get(*anchor as usize)).map(|e| &e.item) {
+                    Some(sor_native::Item::Model(_) | sor_native::Item::Models(_) | sor_native::Item::Stage(_)) => {
+                        self.wide.native_3d.insert((*frame, *anchor));
+                    }
+                    Some(sor_native::Item::Frame(op)) if !op.inner && matches!(op.kind, sor_native::items::FrameOpKind::Clear { .. }) => {
+                        self.wide.native_clears.insert((*frame, *anchor));
+                    }
+                    _ => {}
                 }
             }
         }
@@ -5167,6 +5171,7 @@ impl Renderer {
     /// their piece.
     fn scan_wide_art(&mut self, cmds: &[Command], mem: &LocalMemory) -> HashMap<usize, Arc<sor_gs::tex::Replacement>> {
         let mut out = HashMap::new();
+        self.wide.edge_lines.clear();
         let st = self.settings;
         if self.wide_art.is_none() || !st.wide_art || !st.widescreen || !st.fix_2d {
             return out;
@@ -5286,6 +5291,13 @@ impl Renderer {
                 for ((i, _), p) in strips.iter().zip(pieces) {
                     out.insert(*i, p);
                 }
+                for (j, c) in seg.iter().enumerate() {
+                    if let (Command::Draw(d), false) = (c, out.contains_key(&(base + j))) {
+                        if d.state.tme && !is_target(d) {
+                            edge_lines(d, base + j, w, mem, &mut self.wide.edge_lines);
+                        }
+                    }
+                }
             }
         }
         out
@@ -5293,6 +5305,15 @@ impl Renderer {
 
     pub fn set_texture_replacer(&mut self, r: Option<Box<dyn sor_gs::tex::TextureReplacer>>) {
         self.texture_replacer = r;
+    }
+
+    /// Has the texture packs read these textures' replacements quietly in
+    /// the background, for the areas that may come next (most wanted
+    /// first; replaces the list before it).
+    pub fn prefetch_ahead(&mut self, ts: Vec<sor_gs::tex::Texture>) {
+        if let Some(r) = self.texture_replacer.as_mut() {
+            r.prefetch_ahead(ts);
+        }
     }
 
     /// Sets the button prompts drawn in place of the game's icons (see
@@ -6042,6 +6063,44 @@ mod movie_tests {
 /// the GS buffer's size at present. Dec 19 skipping it showed black game
 /// frames in the game; that black was the native post swap bug (E:
 /// 6194199), so since Dec 20 it is skipped with screen-high pictures.
+/// Finds thin textured lines in `d` that visibly run off the left or right
+/// side of a screen `w` wide (the blood line under "Game Over"): sprites
+/// that touch the side with texels showing there. See
+/// `wide::WideState::edge_lines`.
+fn edge_lines(d: &Draw, i: usize, w: f32, mem: &LocalMemory, out: &mut HashMap<(usize, usize), [bool; 2]>) {
+    let Some(t) = d.texture.as_ref() else { return };
+    let (tw, th) = (t.width as f32, t.height as f32);
+    let sc = d.state.scissor;
+    let thin = 0.06 * (sc.y1() as f32 + 1.0 - sc.y0() as f32);
+    for (p, v) in d.vertices.chunks(wide::prim_len(d)).enumerate() {
+        let (mut r, mut uv) = ([f32::MAX, f32::MAX, f32::MIN, f32::MIN], [f32::MAX, f32::MAX, f32::MIN, f32::MIN]);
+        for v in v {
+            let (s, tt) = if d.state.fst {
+                (v.s, v.t)
+            } else {
+                let q = if v.q != 0.0 { v.q } else { 1.0 };
+                (v.s / q * tw, v.t / q * th)
+            };
+            r = [r[0].min(v.x), r[1].min(v.y), r[2].max(v.x), r[3].max(v.y)];
+            uv = [uv[0].min(s), uv[1].min(tt), uv[2].max(s), uv[3].max(tt)];
+        }
+        let sides = [r[0].abs() <= 1.0, (r[2] - w).abs() <= 1.0];
+        if r[3] - r[1] > thin || r[2] - r[0] < 8.0 || sides == [false, false] {
+            continue;
+        }
+        let tex = t.get(mem);
+        let shows = |u: f32| {
+            let x = (u.max(0.0) as u32).min(tex.width.saturating_sub(1));
+            let (y0, y1) = (uv[1].max(0.0) as u32, (uv[3].ceil() as u32).min(tex.height));
+            (y0..y1).any(|y| tex.texels.get((y * tex.width + x) as usize).is_some_and(|c| c >> 24 > 8))
+        };
+        let e = [sides[0] && shows(uv[0] + 1.0), sides[1] && shows(uv[2] - 2.0)];
+        if e != [false, false] {
+            out.insert((i, p), e);
+        }
+    }
+}
+
 /// SOR_PRESENT_DEBUG=1 (tests): for 8 presents every 300 renderer
 /// frames, logs what the present showed and reads back how much of the
 /// source, the PC pictures and the output is not black (slow).

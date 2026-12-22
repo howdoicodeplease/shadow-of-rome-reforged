@@ -230,6 +230,16 @@ pub struct Ring {
     spare: Vec<u8>,
 }
 
+/// The first segment's room (later ones: the last one's size and a quarter).
+/// (run22 arena: about 1 MB a frame, 200+ MB a 240-frame segment.)
+const FIRST_RESERVE: usize = 256 << 20;
+
+/// `SOR_RING_LOG=1`: a line per segment reservation and per growth.
+fn ring_log() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOR_RING_LOG").is_ok_and(|v| v.trim() == "1"))
+}
+
 impl Ring {
     pub fn new(table: &ProgramTable, seg_frames: u32, max_bytes: usize) -> Ring {
         Ring {
@@ -252,6 +262,12 @@ impl Ring {
     /// Starts a segment at the next frame; `state` delivers the front-end
     /// state as of before that frame.
     pub fn begin(&mut self, state: std::sync::mpsc::Receiver<Vec<u8>>) {
+        // Room for the whole segment up front: grown a doubling at a time,
+        // a segment of a few hundred MB copied itself over and over on the
+        // VU1 stage, 10-19 ms each in the first 12 s after a load (run22,
+        // Dec 22: with one or no frames in flight the main loop waited for
+        // it). The last segment's size plus a quarter; the first, a guess.
+        let want = self.segs.back().map_or(FIRST_RESERVE.min(self.max_bytes / 2), |s| s.events.len() + s.events.len() / 4).min(self.max_bytes);
         for s in self.segs.iter_mut() {
             s.poll(false);
         }
@@ -267,6 +283,13 @@ impl Ring {
         }
         let mut events = std::mem::take(&mut self.spare);
         events.clear();
+        if events.capacity() < want {
+            let t = std::time::Instant::now();
+            events.reserve(want);
+            if ring_log() {
+                eprintln!("front-end ring: segment reserved {} MB in {:.2} ms", want >> 20, t.elapsed().as_secs_f64() * 1000.0);
+            }
+        }
         self.segs.push_back(Segment { state: None, pending: Some(state), events, frames: 0 });
     }
 
@@ -276,6 +299,11 @@ impl Ring {
 
     fn put(&mut self, tag: u8, data: &[u8]) {
         if let Some(e) = self.cur() {
+            if ring_log() && e.len() + 5 + data.len() > e.capacity() {
+                let (t, before) = (std::time::Instant::now(), e.capacity());
+                e.reserve(5 + data.len());
+                eprintln!("front-end ring: grew {} -> {} MB in {:.2} ms", before >> 20, e.capacity() >> 20, t.elapsed().as_secs_f64() * 1000.0);
+            }
             e.push(tag);
             e.extend_from_slice(&(data.len() as u32).to_le_bytes());
             e.extend_from_slice(data);

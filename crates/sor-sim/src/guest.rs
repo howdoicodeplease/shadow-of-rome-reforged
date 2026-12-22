@@ -43,6 +43,23 @@ pub trait Guest {
         panic!("resume_next outside a snapshot resume")
     }
 
+    /// Stores `bytes` (whole words) from `addr` up: the same as one
+    /// [`Guest::write_u32`] per word, which is what the default does. A call
+    /// writes its caller's address-taken locals out this way, so the
+    /// runtime does it in one copy.
+    fn write_words(&mut self, addr: u32, bytes: &[u8]) {
+        for (i, w) in bytes.chunks_exact(4).enumerate() {
+            self.write_u32(addr.wrapping_add(4 * i as u32), u32::from_le_bytes([w[0], w[1], w[2], w[3]]));
+        }
+    }
+    /// Loads whole words from `addr` up: the same as one
+    /// [`Guest::read_u32`] per word (see [`Guest::write_words`]).
+    fn read_words(&mut self, addr: u32, out: &mut [u8]) {
+        for (i, w) in out.chunks_exact_mut(4).enumerate() {
+            w.copy_from_slice(&self.read_u32(addr.wrapping_add(4 * i as u32)).to_le_bytes());
+        }
+    }
+
     /// `lwc1`: a float load into the FPU. A denormal pattern reads as a
     /// signed zero (ADR 0003).
     fn read_f32(&mut self, addr: u32) -> Ps2F32 {

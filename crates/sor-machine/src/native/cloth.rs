@@ -33,7 +33,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
-use sor_native::cloth::{self as sim, ClothParams, ClothSet, Collider, V3};
+use sor_native::cloth::{self as sim, ClothParams, ClothSet, Collider, LentPiece, V3};
 use sor_native::items::{MeshKey, ModelDraw, ModelMesh, ModelProgram, ModelVertex, PartKey};
 use sor_native::{Item, NativeFrame};
 use sor_native::frame::mesh_forget;
@@ -296,6 +296,90 @@ fn apply(m: &sor_native::items::Mat4, p: V3) -> V3 {
     std::array::from_fn(|k| m[0][k] * p[0] + m[1][k] * p[1] + m[2][k] * p[2] + m[3][k])
 }
 
+/// Where a piece's result goes.
+struct Place {
+    /// Index of the model instance in the frame's entries.
+    entry: usize,
+    key: PartKey,
+    /// The game's meshes, in the order of the job's.
+    keys: Vec<MeshKey>,
+}
+
+/// One piece's step, with everything it reads: it runs on any thread.
+struct Job {
+    piece: LentPiece,
+    free: Arc<Vec<f32>>,
+    canon: Arc<Vec<u32>>,
+    /// A draw of each mesh (its joints and program).
+    draws: Vec<ModelDraw>,
+    meshes: Vec<Arc<ModelMesh>>,
+    params: ClothParams,
+    colliders: Vec<Collider>,
+    wind: V3,
+}
+
+/// A stepped piece.
+struct Done {
+    piece: LentPiece,
+    /// The meshes to draw instead; `None`: draw it as the game posed it.
+    meshes: Option<Vec<ModelMesh>>,
+    /// Furthest any vertex is from where the animation put it.
+    stray: f32,
+}
+
+impl Job {
+    fn run(self) -> Done {
+        let Job { mut piece, free, canon, draws, meshes, params, colliders, wind } = self;
+        let mut targets: Vec<V3> = Vec::with_capacity(free.len());
+        for (d, m) in draws.iter().zip(&meshes) {
+            targets.extend(sim::skinned_positions(d, m));
+        }
+        let indices = || {
+            let mut idx = Vec::new();
+            let mut base = 0u32;
+            for m in &meshes {
+                idx.extend(sim::strip_triangles(m).into_iter().map(|i| i + base));
+                base += m.vertices.len() as u32;
+            }
+            idx
+        };
+        let Some(cloth) = piece.step_free(&free, indices, &canon, &targets, params, &colliders, wind, 1.0 / 60.0) else {
+            return Done { piece, meshes: None, stray: 0.0 };
+        };
+        let mut pos = sim::ClothSolver::positions(cloth).to_vec();
+        // Close seams exactly: every welded vertex takes its group's first
+        // position.
+        for i in 0..pos.len() {
+            let c = canon[i] as usize;
+            if c != i {
+                pos[i] = pos[c];
+            }
+        }
+        let stray = pos
+            .iter()
+            .zip(&targets)
+            .map(|(a, b)| ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt())
+            .fold(0.0f32, f32::max);
+        let mut at = 0usize;
+        let mut made = Vec::with_capacity(meshes.len());
+        for (d, m) in draws.iter().zip(&meshes) {
+            let mut out: ModelMesh = (**m).clone();
+            for (i, v) in out.vertices.iter_mut().enumerate() {
+                if free[at + i] > 0.0 {
+                    if let Some(local) = sim::unskin(d, v, pos[at + i]) {
+                        if local.iter().all(|c| c.is_finite()) {
+                            v.pos = local;
+                        }
+                    }
+                }
+            }
+            at += m.vertices.len();
+            made.push(out);
+        }
+        Done { piece, meshes: Some(made), stray }
+    }
+}
+
 #[derive(Default)]
 pub struct ClothPass {
     /// Every model mesh sent so far, by key (the simulation needs the
@@ -375,6 +459,63 @@ impl ClothPass {
         prof
     }
 
+    /// Steps the gathered pieces, spread over the cores, then hands out mesh
+    /// keys in the order the pieces were gathered: the frame is the same
+    /// whichever core did what. Returns how many were simulated.
+    fn run(
+        &mut self,
+        jobs: Vec<(Place, Job)>,
+        swaps: &mut Vec<(usize, MeshKey, MeshKey)>,
+        uploads: &mut Vec<(MeshKey, ModelMesh)>,
+        forget: &mut Vec<MeshKey>,
+    ) -> usize {
+        let (places, work): (Vec<Place>, Vec<Job>) = jobs.into_iter().unzip();
+        let done: Vec<Option<Done>> = if sor_native::pool::on() {
+            sor_native::pool::global().share_map(work, Job::run)
+        } else {
+            work.into_iter().map(|j| Some(j.run())).collect()
+        };
+        let mut pieces = 0;
+        for (place, done) in places.into_iter().zip(done) {
+            let Some(Done { piece, meshes, stray }) = done else { continue };
+            self.set.give_back(place.key, piece);
+            let Some(meshes) = meshes else { continue };
+            pieces += 1;
+            let inst = place.key.instance;
+            if self.trace && self.frame % 60 == 0 {
+                let verts: usize = meshes.iter().map(|m| m.vertices.len()).sum();
+                eprintln!("cloth: inst {inst:#x} part {}: {verts} verts, max off animation {stray:.2}", place.key.part >> 8);
+            }
+            for (out, orig) in meshes.into_iter().zip(place.keys) {
+                let next = &mut self.next_key;
+                if mesh_forget() {
+                    // A fresh key every frame; the last one is freed
+                    // once no frame the renderer keeps draws it.
+                    *next = next.wrapping_add(1);
+                    let ck = MeshKey { addr: CLOTH_ADDR | (*next & 0xffff), generation: CLOTH_GEN ^ (*next >> 16) };
+                    if let Some((old, _)) = self.live.insert((inst, orig.addr, orig.generation), (ck, self.frame)) {
+                        forget.push(old);
+                    }
+                    uploads.push((ck, out));
+                    swaps.push((place.entry, orig, ck));
+                    continue;
+                }
+                // A key per frame in a ring: the renderer takes a frame's
+                // meshes when it arrives, frames ahead of drawing it, and
+                // a mesh replaced under a key an older frame still draws
+                // pulled the cloth off the body (stretched ribbons).
+                let slot = (self.frame % KEY_RING) as u32;
+                let ck = *self.keys.entry((inst, orig.addr, orig.generation, slot)).or_insert_with(|| {
+                    *next += 1;
+                    MeshKey { addr: CLOTH_ADDR | (*next & 0xffff), generation: CLOTH_GEN ^ (*next >> 16) }
+                });
+                uploads.push((ck, out));
+                swaps.push((place.entry, orig, ck));
+            }
+        }
+        pieces
+    }
+
     /// Runs once per frame on the frame's items, before they are sent.
     pub fn apply(&mut self, frame: &mut NativeFrame, ram: &Ram) {
         if !enabled() {
@@ -394,6 +535,9 @@ impl ClothPass {
         self.set.begin_frame();
         let mut uploads: Vec<(MeshKey, ModelMesh)> = Vec::new();
         let mut pieces = 0;
+        let mut jobs: Vec<(Place, Job)> = Vec::new();
+        // (entry, the game's mesh, the simulated one drawn instead)
+        let mut swaps: Vec<(usize, MeshKey, MeshKey)> = Vec::new();
         for ei in 0..frame.entries.len() {
             let Item::Models(set) = &frame.entries[ei].item else { continue };
             let inst = set.instance;
@@ -459,93 +603,43 @@ impl ClothPass {
                 .collect();
             let mut parts: Vec<(&u32, &Plan)> = prof.parts.iter().collect();
             parts.sort_unstable_by_key(|(p, _)| **p);
-            let mut swap: Vec<(MeshKey, MeshKey)> = Vec::new();
             for (&p, plan) in parts {
-                let (keys, free) = (&plan.meshes, &plan.free);
+                let keys = &plan.meshes;
                 // One representative draw per mesh (its first pass).
-                let Item::Models(set) = &frame.entries[ei].item else { break };
-                let firsts: Option<Vec<&ModelDraw>> = keys
+                let firsts: Option<Vec<ModelDraw>> = keys
                     .iter()
-                    .map(|k| set.draws.iter().find(|d| d.part.part >> 8 == p && d.mesh == *k && skinned(d)))
+                    .map(|k| set.draws.iter().find(|d| d.part.part >> 8 == p && d.mesh == *k && skinned(d)).cloned())
                     .collect();
-                let Some(firsts) = firsts else { continue };
+                let Some(draws) = firsts else { continue };
                 let meshes: Option<Vec<Arc<ModelMesh>>> = keys.iter().map(|k| self.meshes.get(k).cloned()).collect();
                 let Some(meshes) = meshes else { continue };
-                let mut targets: Vec<V3> = Vec::with_capacity(free.len());
-                for (d, m) in firsts.iter().zip(&meshes) {
-                    targets.extend(sim::skinned_positions(d, m));
-                }
-                let indices = || {
-                    let mut idx = Vec::new();
-                    let mut base = 0u32;
-                    for m in &meshes {
-                        idx.extend(sim::strip_triangles(m).into_iter().map(|i| i + base));
-                        base += m.vertices.len() as u32;
-                    }
-                    idx
-                };
                 let key = PartKey { instance: inst, part: p << 8 };
-                let Some(cloth) = self.set.step_free(key, free, indices, &plan.canon, &targets, params, &colliders, wind, 1.0 / 60.0) else {
-                    continue;
+                if jobs.iter().any(|(at, _)| at.key == key) {
+                    // The same piece again (its model is drawn twice): the
+                    // second step continues from the first.
+                    pieces += self.run(std::mem::take(&mut jobs), &mut swaps, &mut uploads, &mut frame.forget);
+                }
+                let place = Place { entry: ei, key, keys: keys.clone() };
+                let job = Job {
+                    piece: self.set.lend(key),
+                    free: plan.free.clone(),
+                    canon: plan.canon.clone(),
+                    draws,
+                    meshes,
+                    params,
+                    colliders: colliders.clone(),
+                    wind,
                 };
-                let mut pos = sim::ClothSolver::positions(cloth).to_vec();
-                // Close seams exactly: every welded vertex takes its
-                // group's first position.
-                for i in 0..pos.len() {
-                    let c = plan.canon[i] as usize;
-                    if c != i {
-                        pos[i] = pos[c];
-                    }
-                }
-                pieces += 1;
-                if self.trace && self.frame % 60 == 0 {
-                    let dev = pos.iter().zip(&targets).map(|(a, b)| ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()).fold(0.0f32, f32::max);
-                    eprintln!("cloth: inst {inst:#x} part {p}: {} verts, max off animation {dev:.2}", pos.len());
-                }
-                let mut at = 0usize;
-                for ((d, m), &orig) in firsts.iter().zip(&meshes).zip(keys) {
-                    let mut out: ModelMesh = (**m).clone();
-                    for (i, v) in out.vertices.iter_mut().enumerate() {
-                        if free[at + i] > 0.0 {
-                            if let Some(local) = sim::unskin(d, v, pos[at + i]) {
-                                if local.iter().all(|c| c.is_finite()) {
-                                    v.pos = local;
-                                }
-                            }
-                        }
-                    }
-                    at += m.vertices.len();
-                    let next = &mut self.next_key;
-                    if mesh_forget() {
-                        // A fresh key every frame; the last one is freed
-                        // once no frame the renderer keeps draws it.
-                        *next = next.wrapping_add(1);
-                        let ck = MeshKey { addr: CLOTH_ADDR | (*next & 0xffff), generation: CLOTH_GEN ^ (*next >> 16) };
-                        if let Some((old, _)) = self.live.insert((inst, orig.addr, orig.generation), (ck, self.frame)) {
-                            frame.forget.push(old);
-                        }
-                        uploads.push((ck, out));
-                        swap.push((orig, ck));
-                        continue;
-                    }
-                    // A key per frame in a ring: the renderer takes a frame's
-                    // meshes when it arrives, frames ahead of drawing it, and
-                    // a mesh replaced under a key an older frame still draws
-                    // pulled the cloth off the body (stretched ribbons).
-                    let slot = (self.frame % KEY_RING) as u32;
-                    let ck = *self.keys.entry((inst, orig.addr, orig.generation, slot)).or_insert_with(|| {
-                        *next += 1;
-                        MeshKey { addr: CLOTH_ADDR | (*next & 0xffff), generation: CLOTH_GEN ^ (*next >> 16) }
-                    });
-                    uploads.push((ck, out));
-                    swap.push((orig, ck));
-                }
+                jobs.push((place, job));
             }
+        }
+        pieces += self.run(jobs, &mut swaps, &mut uploads, &mut frame.forget);
+        for (ei, orig, ck) in swaps {
+            // Simulated keys are never a mesh the game sent, so an entry's
+            // swaps cannot chain.
             if let Item::Models(set) = &mut frame.entries[ei].item {
-                for d in set.draws.iter_mut() {
-                    if let Some(&(_, ck)) = swap.iter().find(|(o, _)| *o == d.mesh) {
-                        d.mesh = ck;
-                    }
+                for d in set.draws.iter_mut().filter(|d| d.mesh == orig) {
+                    d.mesh = ck;
                 }
             }
         }

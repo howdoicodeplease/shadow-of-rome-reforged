@@ -22,8 +22,8 @@
 
 #![forbid(unsafe_code)]
 
-#[cfg(feature = "gpu")]
 pub mod areafx;
+#[cfg(feature = "gpu")]
 pub mod backend;
 pub mod frame;
 pub mod fx;

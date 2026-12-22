@@ -69,6 +69,12 @@ pub fn classify(addr: u32) -> Region {
     }
 }
 
+/// Whether `addr..addr + n` lies in the frame regions.
+#[inline]
+pub fn in_frames(addr: u32, n: u32) -> bool {
+    addr >= FRAMES_BASE && addr < FRAMES_END && n <= FRAMES_END - addr
+}
+
 /// RAM, scratchpad and frames.
 pub struct Ram {
     pub main: Vec<u8>,
@@ -220,6 +226,34 @@ impl Ram {
         }
         self.frames.get_mut(addr)[o..o + N].copy_from_slice(&b);
         true
+    }
+
+    /// Frame-region write of any length (see [`in_frames`]).
+    pub fn frame_write_all(&mut self, addr: u32, bytes: &[u8]) {
+        let (mut a, mut b) = (addr, bytes);
+        while !b.is_empty() {
+            let o = (a & 0xfff) as usize;
+            let n = b.len().min(4096 - o);
+            self.frames.get_mut(a)[o..o + n].copy_from_slice(&b[..n]);
+            a += n as u32;
+            b = &b[n..];
+        }
+    }
+
+    /// Frame-region read of any length (see [`in_frames`]).
+    pub fn frame_read_all(&self, addr: u32, out: &mut [u8]) {
+        let (mut a, mut b) = (addr, out);
+        while !b.is_empty() {
+            let o = (a & 0xfff) as usize;
+            let n = b.len().min(4096 - o);
+            let (now, rest) = b.split_at_mut(n);
+            match self.frames.get(a) {
+                Some(p) => now.copy_from_slice(&p[o..o + n]),
+                None => now.fill(0),
+            }
+            a += n as u32;
+            b = rest;
+        }
     }
 
     /// Fast path for aligned accesses inside main RAM.

@@ -104,7 +104,7 @@ fn run(job: Job) -> Done {
                     Some(m) => Relief::from_height(m.width, m.height, &m.texels.iter().map(|&t| t as u8).collect::<Vec<u8>>()),
                     None => Relief::from_height(game.width, game.height, &px::derive_height(game.width, game.height, &game.texels)),
                 };
-                Arc::new(r.with_slopes(slopes))
+                Arc::new(r.with_slopes(slopes).of_texture(id))
             });
             Done::Height { id, relief }
         }
@@ -350,7 +350,7 @@ fn draw_pieces(
         let (lo, hi) = topo.bounds[i];
         let mut c = d.clone();
         c.mesh = piece_key(base, i, lod, d.mesh);
-        c.clip = lod == LODS.len() - 1 || distance(eye, (lo, hi)) < CLIP_NEAR;
+        c.clip = lod >= 2 || distance(eye, (lo, hi)) < CLIP_NEAR;
         tally.triangles += *triangles as u64;
         tally.pieces[lod] += 1;
         if d.part.part & STAGE_UNSEEN != 0 || hidden(&d.camera.ws, d.camera.offset, size, lo, hi) {

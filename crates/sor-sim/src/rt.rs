@@ -274,17 +274,15 @@ impl<'a> Mem<'a> {
     /// Before a call: writes the frame into guest memory, so a callee given
     /// `&local` reads (and can write) the local where its address points.
     fn flush_frame(&mut self) {
-        for (i, w) in self.frame.chunks_exact(4).enumerate() {
-            let v = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
-            self.g.write_u32(self.base + 4 * i as u32, v);
+        if !self.frame.is_empty() {
+            self.g.write_words(self.base, &self.frame);
         }
     }
 
     /// After a call: takes back whatever the callee stored into the locals.
     fn reload_frame(&mut self) {
-        for i in 0..self.frame.len() / 4 {
-            let v = self.g.read_u32(self.base + 4 * i as u32);
-            self.frame[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
+        if !self.frame.is_empty() {
+            self.g.read_words(self.base, &mut self.frame);
         }
     }
 

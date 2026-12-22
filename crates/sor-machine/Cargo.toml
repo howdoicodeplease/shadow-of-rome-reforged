@@ -12,7 +12,7 @@ sor-ps2.workspace = true
 sor-sim.workspace = true
 sor-platform.workspace = true
 sor-audio.workspace = true
-sor-native.workspace = true
+sor-native = { workspace = true, features = ["gpu", "rt"] }
 sor-install.workspace = true
 
 [lints]

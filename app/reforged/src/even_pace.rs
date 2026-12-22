@@ -13,10 +13,13 @@
 //! back this way: shown 1% low 40 -> 55, intervals over 20 ms 404 -> 3,
 //! for 5-8 ms more latency.
 //!
-//! In-between frames are all or nothing: only while the last 2 s show every
-//! game picture's work plus a replay fits in a tick with a millisecond to
-//! spare (a steady 120 and more); then they run as before and the pacing
-//! here stands aside. Otherwise none, and a steady 60.
+//! In-between frames are all or nothing: only while in the last 2 s nearly
+//! every game picture could be replayed and 95% of them left room for a
+//! replay within their tick (the render thread's work from hand-over to
+//! done, plus a replay, plus a millisecond); then they run as before and the
+//! pacing here stands aside. Otherwise none, and a steady 60. (v1 asked it of
+//! every picture, measured up to the main loop's pick-up: in town that was
+//! never true, and in-betweens went from 119 to 70 a second; run22 e/f.)
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -36,8 +39,11 @@ const SLEW_MS: f32 = 0.05;
 const MAX_MS: f32 = 50.0;
 /// Nothing arrived for this long (a menu, a load): learn afresh.
 const QUIET: Duration = Duration::from_millis(500);
-/// In-betweens fit: game work + a replay + this, within a tick.
+/// In-betweens fit: game work + a replay + this, within a tick, for this
+/// share of the game pictures, and this share replayable.
 const FIT_SPARE_MS: f32 = 1.0;
+const FIT_QUANTILE: f64 = 0.95;
+const FIT_REPLAYABLE: f64 = 0.9;
 /// The in-between decision changes at most this often.
 const HOLD: Duration = Duration::from_secs(2);
 /// The last stretch before a picture's time is spun, not slept.
@@ -66,8 +72,9 @@ pub struct Held<T> {
 pub struct EvenPace<T> {
     /// (hand-over, the tick's slot) of game frames sent to the render thread.
     slots: VecDeque<(Instant, Instant)>,
-    /// (arrival, ms ready after the slot, ms of render-thread work).
-    seen: VecDeque<(Instant, f32, f32)>,
+    /// (arrival, ms ready after the slot, ms of render-thread work from
+    /// hand-over to done, replayable).
+    seen: VecDeque<(Instant, f32, f32, bool)>,
     /// `L`, ms after the slot (None: still learning).
     l_ms: Option<f32>,
     held: Option<Held<T>>,
@@ -123,7 +130,7 @@ impl<T> EvenPace<T> {
     /// A game picture handed over at `submitted` is ready at `now`. Returns
     /// when it should be shown (None: at once). `replay_ms`: an in-between
     /// frame's cost on the render thread, for the all-or-nothing rule.
-    pub fn arrive(&mut self, now: Instant, submitted: Instant, replay_ms: f32) -> Option<Instant> {
+    pub fn arrive(&mut self, now: Instant, submitted: Instant, done: Instant, replayable: bool, replay_ms: f32) -> Option<Instant> {
         if self.seen.back().is_some_and(|s| now.duration_since(s.0) > QUIET) {
             self.seen.clear();
             self.l_ms = None;
@@ -139,8 +146,8 @@ impl<T> EvenPace<T> {
             _ => return None,
         };
         let ready_ms = now.saturating_duration_since(slot).as_secs_f32() * 1000.0;
-        let work_ms = now.saturating_duration_since(submitted).as_secs_f32() * 1000.0;
-        self.seen.push_back((now, ready_ms, work_ms));
+        let work_ms = done.saturating_duration_since(submitted).as_secs_f32() * 1000.0;
+        self.seen.push_back((now, ready_ms, work_ms, replayable));
         while self.seen.front().is_some_and(|s| now.duration_since(s.0) > WINDOW) {
             self.seen.pop_front();
         }
@@ -171,8 +178,14 @@ impl<T> EvenPace<T> {
     /// All or nothing: in-betweens only while every game picture of the
     /// last 2 s left room for a replay within its tick.
     fn decide_between(&mut self, now: Instant, replay_ms: f32) {
-        let fits = self.seen.len() >= LEARN
-            && self.seen.iter().all(|s| s.2 + replay_ms + FIT_SPARE_MS <= TICK.as_secs_f32() * 1000.0);
+        let n = self.seen.len();
+        let fits = n >= LEARN && {
+            let mut w: Vec<f32> = self.seen.iter().map(|s| s.2).collect();
+            w.sort_by(f32::total_cmp);
+            let q = w[((n as f64 * FIT_QUANTILE) as usize).min(n - 1)];
+            let rep = self.seen.iter().filter(|s| s.3).count() as f64 / n as f64;
+            q + replay_ms + FIT_SPARE_MS <= TICK.as_secs_f32() * 1000.0 && rep >= FIT_REPLAYABLE
+        };
         if fits != self.between && self.between_since.is_none_or(|t| now.duration_since(t) >= HOLD) {
             self.between = fits;
             self.between_since = Some(now);
@@ -251,7 +264,7 @@ mod tests {
             let submitted = slot + ms(6.0);
             p.handed_over(submitted, slot);
             let ready = slot + ms(15.0 + (i * 7 % 5) as f32);
-            if let Some(d) = p.arrive(ready, submitted, 20.0) {
+            if let Some(d) = p.arrive(ready, submitted, ready, true, 20.0) {
                 dues.push((i, d));
             }
         }
@@ -278,12 +291,30 @@ mod tests {
             let slot = t0 + TICK * i;
             let submitted = slot + ms(4.0);
             p.handed_over(submitted, slot);
-            if p.arrive(submitted + ms(6.0), submitted, 4.0).is_some() {
+            if p.arrive(submitted + ms(6.0), submitted, submitted + ms(6.0), true, 4.0).is_some() {
                 paced += 1;
             }
         }
         assert!(p.between());
         assert_eq!(paced, 0);
+    }
+
+    /// Town (run22 e/f): 7-9 ms of work, a 16 ms one now and then, 6 ms
+    /// replays: in-betweens fit. The same not replayable (path tracing): no.
+    #[test]
+    fn town_keeps_its_in_betweens() {
+        for (replayable, want) in [(true, true), (false, false)] {
+            let mut p: EvenPace<u32> = EvenPace::new();
+            let t0 = Instant::now();
+            for i in 0..240u32 {
+                let slot = t0 + TICK * i;
+                let submitted = slot + ms(5.0);
+                let work = if i % 50 == 49 { 16.0 } else { 7.0 + (i % 3) as f32 };
+                p.handed_over(submitted, slot);
+                p.arrive(submitted + ms(work + 4.0), submitted, submitted + ms(work), replayable, 6.2);
+            }
+            assert_eq!(p.between(), want, "replayable {replayable}");
+        }
     }
 
     /// A held picture comes back only at its time; a newer one hands the
@@ -308,12 +339,12 @@ mod tests {
         for i in 0..60u32 {
             let slot = t0 + TICK * i;
             p.handed_over(slot, slot);
-            p.arrive(slot + ms(30.0), slot, 20.0);
+            p.arrive(slot + ms(30.0), slot, slot + ms(30.0), true, 20.0);
         }
         assert!(p.latency_ms().is_some());
         let slot = t0 + Duration::from_secs(5);
         p.handed_over(slot, slot);
-        assert!(p.arrive(slot + ms(10.0), slot, 20.0).is_none());
+        assert!(p.arrive(slot + ms(10.0), slot, slot + ms(10.0), true, 20.0).is_none());
         assert!(p.latency_ms().is_none());
     }
 }

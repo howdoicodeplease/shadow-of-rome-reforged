@@ -111,12 +111,23 @@ pub struct WideState {
     /// and levels in the commands being planned: 3D whose VU1 draws are
     /// off. Filled by the renderer before each `plan`.
     pub native_3d: HashSet<(u64, u32)>,
+    /// Marks of the native frame clear, likewise.
+    pub native_clears: HashSet<(u64, u32)>,
+    /// The last 3D picture is still in the frame buffer: the 3D stopped,
+    /// but nothing has cleared or covered it since. The game freezes the
+    /// scene like this and draws over it ("You Failed!" when Octavianus is
+    /// caught): that is still a wide picture, not a 4:3 screen.
+    frozen_3d: bool,
     /// Frames planned (for traces).
     planned: u64,
     /// Command indices of a full-screen picture drawn from its wide
     /// version (`Renderer::scan_wide_art`): left full width, and the frame
     /// is not flat.
     pub art_draws: HashSet<usize>,
+    /// Thin lines drawn over such a picture that visibly run off the left
+    /// or right side of the screen, by (command index, primitive), as
+    /// `Renderer::scan_wide_art` saw them.
+    pub edge_lines: HashMap<(usize, usize), [bool; 2]>,
     /// The 3D camera's centre line in frame-buffer lines (GS 2048 less the
     /// camera's offset), as last seen: where VU1's field of view scales
     /// about, so EE-projected 3D (flames, glows) scales about it too.
@@ -250,6 +261,20 @@ impl Layout {
             ky: 1.0 / f,
             world: true,
         }
+    }
+
+    /// 2D over a wide picture: where it was on the 4:3 picture, in the
+    /// middle. `from_edge` = a line seen to run in from the screen's left
+    /// or right side (`WideState::edge_lines`): it still starts at that
+    /// side, not where the 4:3 picture ended.
+    fn on_picture(&self, x0: f32, x1: f32, from_edge: [bool; 2]) -> Map {
+        let c = self.centre();
+        if from_edge == [false, false] || x1 - x0 < 1.0 {
+            return c;
+        }
+        let to0 = if from_edge[0] { x0 } else { c.apply(x0) };
+        let to1 = if from_edge[1] { x1 } else { c.apply(x1) };
+        Map::x(x0, to0, (to1 - to0) / (x1 - x0))
     }
 
     /// The map for a group spanning `x0..x1`, or `None` to leave it.
@@ -476,7 +501,11 @@ impl WideState {
                 eprintln!("wide: flat off at plan frame {}", self.planned);
             }
             self.flat = false;
+            self.frozen_3d = true;
+        } else if self.frozen_3d && !self.wiped(cmds, a, b, lay.width, is_target) {
+            self.flat_run = 0;
         } else if draws().any(|(_, d)| d.state.tme && !is_target(d)) {
+            self.frozen_3d = false;
             self.flat_run = self.flat_run.saturating_add(1);
             if self.flat_run >= FLAT_AFTER && lay.fix_2d {
                 if !self.flat && trace() {
@@ -484,6 +513,9 @@ impl WideState {
                 }
                 self.flat = true;
             }
+        }
+        if art {
+            self.frozen_3d = false;
         }
         // Cutscene bars: full-width, untextured, dark bands at the top and
         // the bottom of the scene's buffer.
@@ -586,7 +618,12 @@ impl WideState {
                 }
                 // Full-width pieces (clears, fades, bars) stay as drawn and
                 // must not tie everything they cover into one group.
-                if covers(r[0], r[2], lay.width) {
+                // Over a wide picture only layers do: a line or a caption
+                // across the whole 4:3 screen (the blood line under "Game
+                // Over") belongs to the picture and keeps its place on it.
+                let sc = d.state.scissor;
+                let on_picture = art && d.state.tme && r[3] - r[1] < 0.5 * (sc.y1() as f32 + 1.0 - sc.y0() as f32);
+                if covers(r[0], r[2], lay.width) && !on_picture {
                     continue;
                 }
                 pieces.push((i, p, r));
@@ -625,7 +662,7 @@ impl WideState {
                     .is_some_and(|e| e.3 && e.1 >= 4 && e.0[1] - e.0[0] >= FULL * lay.width)
             };
             pieces.retain(|(i, _, _)| match &cmds[*i] {
-                Command::Draw(d) => !layer(d),
+                Command::Draw(d) => art || !layer(d),
                 _ => false,
             });
         }
@@ -687,31 +724,30 @@ impl WideState {
         // behind it). Like fades they are meant to cover the screen, so they
         // stay as drawn and stretch with the picture to its full width, and
         // they join nothing.
-        let mut by_draw: HashMap<usize, (f32, f32, bool)> = HashMap::new();
+        let mut by_draw: HashMap<usize, [f32; 4]> = HashMap::new();
         for (i, _, r) in &pieces {
-            let e = by_draw.entry(*i).or_insert((f32::MAX, f32::MIN, false));
-            e.0 = e.0.min(r[1]);
-            e.1 = e.1.max(r[3]);
-            e.2 |= r[0] < -2.0 || r[2] > w + 2.0;
+            let e = by_draw.entry(*i).or_insert([f32::MAX, f32::MAX, f32::MIN, f32::MIN]);
+            *e = [e[0].min(r[0]), e[1].min(r[1]), e[2].max(r[2]), e[3].max(r[3])];
         }
         // Top to bottom of the draw's own scissor (the 2D is often drawn to
         // a half-height field buffer, 0..224).
+        by_draw.retain(|i, r| {
+            let Command::Draw(d) = &cmds[*i] else {
+                return false;
+            };
+            let sc = d.state.scissor;
+            let (y0, y1) = (sc.y0() as f32, sc.y1() as f32 + 1.0);
+            let h = y1 - y0;
+            tex(*i) == u64::MAX && h >= 100.0 && r[1] <= y0 + 0.05 * h && r[3] >= y1 - 0.05 * h
+        });
+        // The ragged edge may be a draw of its own that does not reach past
+        // the side yet: it goes with the solid part it touches. Told apart,
+        // the edge was squeezed to the middle and a bar opened between them.
+        let solid: Vec<[f32; 4]> = by_draw.values().copied().filter(|r| r[0] < -2.0 || r[2] > w + 2.0).collect();
         let wipes: HashSet<usize> = by_draw
-            .into_iter()
-            .filter(|(i, t)| {
-                let Command::Draw(d) = &cmds[*i] else {
-                    return false;
-                };
-                let sc = d.state.scissor;
-                let (y0, y1) = (sc.y0() as f32, sc.y1() as f32 + 1.0);
-                let h = y1 - y0;
-                tex(*i) == u64::MAX
-                    && t.2
-                    && h >= 100.0
-                    && t.0 <= y0 + 0.05 * h
-                    && t.1 >= y1 - 0.05 * h
-            })
-            .map(|(i, _)| i)
+            .iter()
+            .filter(|(_, r)| solid.iter().any(|s| *r == s || (r[2] - s[0]).abs() <= 1.0 || (s[2] - r[0]).abs() <= 1.0))
+            .map(|(i, _)| *i)
             .collect();
         if trace() && !wipes.is_empty() {
             eprintln!("wide: wipe draws {wipes:?}");
@@ -801,6 +837,10 @@ impl WideState {
             let place = self.hud_elems.get(&pieces[x].0).map(|&e| sor_native::items::hud_elem(e));
             let m = match (lay.group(s[0], s[1]), place) {
                 _ if wipes.contains(&pieces[x].0) => ident,
+                _ if art => {
+                    let p = &pieces[x];
+                    lay.on_picture(p.2[0], p.2[2], self.edge_lines.get(&(p.0, p.1)).copied().unwrap_or_default())
+                }
                 (Some(_), _) if centred => lay.centre(),
                 (_, Some(HudPlace::Left)) if lay.fix_2d => lay.left(),
                 (_, Some(HudPlace::Right)) if lay.fix_2d => lay.right(),
@@ -826,6 +866,26 @@ impl WideState {
             }
         }
         plan.retain(|_, v| v.iter().any(|m| !m.is_ident()));
+    }
+}
+
+impl WideState {
+    /// A frame that clears the screen or covers it with a picture.
+    fn wiped(&self, cmds: &[Command], a: usize, b: usize, w: f32, is_target: &dyn Fn(&Draw) -> bool) -> bool {
+        cmds[a..b].iter().any(|c| match c {
+            Command::Native { frame, anchor, .. } => self.native_clears.contains(&(*frame, *anchor)),
+            Command::Draw(d) => {
+                let (picture, fill) = (d.state.tme && !is_target(d), !d.state.tme && !d.state.abe);
+                let r = d.vertices.iter().fold([f32::MAX, f32::MAX, f32::MIN, f32::MIN], |r, v| {
+                    [r[0].min(v.x), r[1].min(v.y), r[2].max(v.x), r[3].max(v.y)]
+                });
+                let sc = d.state.scissor;
+                let (y0, y1) = (sc.y0() as f32, sc.y1() as f32 + 1.0);
+                let edge = 0.1 * (y1 - y0);
+                (picture || fill) && covers(r[0], r[2], w) && r[1] <= y0 + edge && r[3] >= y1 - edge
+            }
+            _ => false,
+        })
     }
 }
 
@@ -950,9 +1010,10 @@ mod tests {
         }
         assert!(!w.flat);
         // The same marks when they are not models or levels, with the
-        // menu's own pictures: a menu.
+        // menu's own pictures: a menu. It clears the screen first.
         for f in 30..60 {
             w.native_3d.clear();
+            w.native_clears.insert((f, 0));
             w.plan(
                 &[mark(f), Command::Draw(sprite(true, 100.0)), vs.clone()],
                 l,
@@ -1022,10 +1083,11 @@ mod tests {
         }
         assert!(!w.flat);
         // A screen with pictures of its own (title, menu, briefing): 4:3
-        // (or its wide art) as before.
-        for _ in 0..FLAT_AFTER {
+        // (or its wide art) as before. It clears the screen first.
+        for f in 100..100 + FLAT_AFTER as u64 {
+            w.native_clears.insert((f, 0));
             w.plan(
-                &[Command::Draw(sprite(true, 200.0)), vs.clone()],
+                &[mark(f), Command::Draw(sprite(true, 200.0)), vs.clone()],
                 l,
                 &|_| false,
             );
@@ -1148,5 +1210,93 @@ mod tests {
         let (b, t) = (plan.get(&1).map(|v| v[0]).unwrap_or(IDENT), plan.get(&2).map(|v| v[0]).unwrap_or(IDENT));
         assert!(!t.is_ident(), "the 2D is fixed up at all");
         assert!((b.apply(60.0) - t.apply(60.0)).abs() < 1e-3, "text keeps its place in the box");
+    }
+
+    /// "You Failed!" (Octavianus caught): the scene freezes under a white
+    /// fade and the words, with no 3D and no clear: it stays wide until the
+    /// next screen clears it.
+    #[test]
+    fn frozen_scene_is_not_flat() {
+        let l = Layout::new(512, 16.0 / 9.0, f32::INFINITY);
+        let words = || {
+            let mut c = quad(128.0, 200.0, 384.0, 256.0, 2);
+            if let Command::Draw(d) = &mut c {
+                d.state.tme = true;
+            }
+            c
+        };
+        let fade = || {
+            let mut c = quad(0.0, 0.0, 512.0, 448.0, 2);
+            if let Command::Draw(d) = &mut c {
+                d.state.abe = true;
+            }
+            c
+        };
+        let mut w = WideState::default();
+        w.plan(&[quad(100.0, 100.0, 300.0, 300.0, 1), Command::VSync { field: 0 }], l, &|_| false);
+        for _ in 0..3 * FLAT_AFTER {
+            let plan = w.plan(&[words(), fade(), Command::VSync { field: 0 }], l, &|_| false);
+            assert!(!w.flat && w.frozen_3d);
+            assert!((plan[&0][0].apply(256.0) - 256.0).abs() < 1e-3, "words in the middle");
+            assert!(!plan.contains_key(&1), "the fade covers the screen");
+        }
+        // A screen that clears first is a 4:3 screen again after a while.
+        for _ in 0..FLAT_AFTER {
+            w.plan(&[quad(0.0, 0.0, 512.0, 448.0, 2), words(), Command::VSync { field: 0 }], l, &|_| false);
+        }
+        assert!(w.flat);
+    }
+
+    /// "Game Over" at 16:9: the blood line runs in from the screen's left
+    /// side. Drawn as one full-width piece while it grows (its right end
+    /// clear), then as two: it must not jump between them.
+    #[test]
+    fn game_over_line_does_not_jump() {
+        let l = Layout::new(512, 16.0 / 9.0, f32::INFINITY);
+        let tex = |x0, y0, x1, y1| {
+            let mut c = quad(x0, y0, x1, y1, 2);
+            if let Command::Draw(d) = &mut c {
+                d.state.tme = true;
+            }
+            c
+        };
+        let run = |lines: Vec<Command>, edge: [bool; 2]| {
+            let mut cmds = vec![tex(0.0, 0.0, 512.0, 448.0)];
+            cmds.extend(lines);
+            cmds.push(Command::VSync { field: 0 });
+            let mut w = WideState::default();
+            w.art_draws.insert(0);
+            for p in 0..2 {
+                w.edge_lines.insert((1, p), edge);
+            }
+            let plan = w.plan(&cmds, l, &|_| false);
+            assert!(!w.flat);
+            assert!(!plan.contains_key(&0), "the picture fills the screen");
+            plan
+        };
+        let growing = run(vec![tex(0.0, 168.0, 512.0, 176.0)], [true, false]);
+        let done = run(vec![tex(0.0, 168.0, 344.0, 176.0), tex(344.0, 168.0, 512.0, 176.0)], [true, false]);
+        for p in [&growing, &done] {
+            assert!(p[&1][0].apply(0.0).abs() < 1e-3, "starts at the screen's side");
+        }
+        let end = 256.0 + 256.0 * l.k;
+        assert!((growing[&1][0].apply(512.0) - end).abs() < 1e-2);
+        assert!((done[&2][0].apply(512.0) - end).abs() < 1e-2);
+        assert!((done[&1][0].apply(344.0) - done[&2][0].apply(344.0)).abs() < 1e-2, "no gap");
+    }
+
+    /// A wipe's ragged edge goes with the solid part behind it before it
+    /// reaches the screen's side itself.
+    #[test]
+    fn wipe_edge_and_solid_stay_together() {
+        let l = Layout::new(512, 16.0 / 9.0, f32::INFINITY);
+        let cmds = vec![
+            quad(100.0, 100.0, 300.0, 300.0, 1),
+            quad(210.0, 0.0, 405.0, 448.0, 2),
+            quad(405.0, 0.0, 572.0, 448.0, 2),
+            Command::VSync { field: 0 },
+        ];
+        let plan = WideState::default().plan(&cmds, l, &|_| false);
+        assert!(!plan.contains_key(&1) && !plan.contains_key(&2), "both as drawn");
     }
 }

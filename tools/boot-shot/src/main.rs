@@ -442,6 +442,14 @@ fn main() {
         r.set_draw_debug(Some(link.clone()));
         link
     });
+    // SOR_WIDE_ART=DIR: 16:9 versions of the game's full-screen pictures.
+    if let Some(d) = std::env::var_os("SOR_WIDE_ART") {
+        r.set_wide_art(Some(Box::new(sor_mod::wideart::WideArtDir::new(std::path::Path::new(&d), false))));
+    }
+    // SOR_LOSE=FRAME:MODE:REASON: leave the area as a loss at FRAME (mode 2 =
+    // the player fell, 13 = failed; REASON picks the Game Over words, 0 =
+    // Agrippa's own fall), as the game's scripts do.
+    let lose: Option<Vec<u64>> = std::env::var("SOR_LOSE").ok().map(|v| v.split(':').map(|x| x.parse().expect("SOR_LOSE F:MODE:REASON")).collect());
     if let Some(md) = &mods {
         r.set_texture_replacer(md.texture_replacer());
     }
@@ -557,6 +565,13 @@ fn main() {
                 let b: Vec<u8> = (0..0x0200_0000u32).map(|a| m.ram.rd(a)).collect();
                 std::fs::write(out.join(format!("ram-{f}.bin")), b).expect("ram dump");
             }
+        }
+        if let (Some(l), Some(m)) = (lose.as_deref().filter(|l| l[0] == f), boot.machine()) {
+            m.ram.wr(0x4be2f8, l[1] as u8);
+            m.ram.wr(0x4be2f9, l[2] as u8);
+            let b = m.ram.rd(0x4ea16d);
+            m.ram.wr(0x4ea16d, b | 0x08);
+            println!("LOSE f{f}: mode {} reason {}", l[1], l[2]);
         }
         if !watch.is_empty() {
             if let Some(m) = boot.machine() {
