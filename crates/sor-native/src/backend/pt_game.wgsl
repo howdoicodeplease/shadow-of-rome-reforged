@@ -86,12 +86,22 @@ struct PtPreTargets {
     @location(4) motion: vec4<f32>,
 }
 
+// A relief mesh's normal (`sor_native::relief`, sent twice as long) leans
+// with the joints, so seen edge-on it can point away from the eye though the
+// surface does not: it is bent back to the picture's side, not turned round.
+fn relief_normal(n: vec3<f32>, v: vec3<f32>) -> vec3<f32> {
+    let e = normalize(v);
+    return normalize(n + e * max(0.05 - dot(n, e), 0.0));
+}
+
 @fragment
 fn fs_pt(i: PtPreOut) -> PtPreTargets {
     var n = i.normal;
     let l = length(n);
     n = select(vec3<f32>(0.0, 1.0, 0.0), n / l, l > 1e-8);
-    if dot(n, pf.eye.xyz - i.world) < 0.0 {
+    if l > 1.4 && pd.pt.y > 0.75 {
+        n = relief_normal(n, pf.eye.xyz - i.world);
+    } else if dot(n, pf.eye.xyz - i.world) < 0.0 {
         n = -n;
     }
     let dp1 = dpdx(i.world);

@@ -55,6 +55,12 @@ mod tex_prep;
 pub fn set_foliage(on: bool) {
     native_scene::foliage::set_enabled(on);
 }
+
+/// Real 3D walls and ground on or off (F1 > Display > "3D walls and
+/// ground"; any thread; env `SOR_RELIEF` wins).
+pub fn set_relief(on: bool) {
+    native_scene::relief::set_enabled(on);
+}
 mod native_rt;
 pub use native_rt::{RT_LEVELS, RT_STYLES};
 /// `SOR_PERF_SLOW_MS`: the slowest render frame since the last call, with

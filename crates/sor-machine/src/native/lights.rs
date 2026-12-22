@@ -75,9 +75,14 @@ fn colour(ram: &Ram, hdr: u32) -> [f32; 3] {
     [ch(0), ch(8), ch(16)]
 }
 
+/// The number of the area being played.
+pub fn area(ram: &Ram) -> u16 {
+    rd32(ram, AREA_NO) as u16
+}
+
 /// Reads the game's lights. `log`: print each one (`SOR_LIGHTS_LOG`).
 pub fn read(ram: &Ram, log: bool) -> SceneLights {
-    let mut out = SceneLights { area: rd32(ram, AREA_NO) as u16, ..Default::default() };
+    let mut out = SceneLights { area: area(ram), ..Default::default() };
     let mut seen: Vec<u32> = Vec::new();
     let data = rd32(ram, CLASS_LIGHT + M_PDATA);
     let mut lists = vec![CLASS_LIGHT + M_LIST];

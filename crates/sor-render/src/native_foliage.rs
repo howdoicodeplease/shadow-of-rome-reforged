@@ -63,6 +63,11 @@ pub(crate) struct Foliage {
 }
 
 impl Foliage {
+    /// A level mesh as sent.
+    pub(crate) fn mesh(&self, k: &MeshKey) -> Option<Arc<StageMesh>> {
+        self.meshes.get(k).cloned()
+    }
+
     /// A level mesh the frame sends.
     pub(crate) fn note(&mut self, key: MeshKey, mesh: &StageMesh) {
         self.plans.remove(&key);

@@ -329,6 +329,8 @@ pub(crate) enum Item {
     CrowdRt,
     /// Foliage wind and grass on/off (`Display::foliage`).
     Foliage,
+    /// Real 3D walls and ground on/off (`Display::relief`).
+    Relief,
     /// Letters PC wording may use: whole font / list only (`Display::full_font`).
     FullFont,
     /// Draw distance / model detail (`Display::draw_distance`).
@@ -641,7 +643,7 @@ fn group_of(tab: usize, item: Item) -> Option<&'static str> {
             RayTracing | Reflections | AmbientOcclusion | RayTracingStyle | OpacityMicromaps => "Ray tracing",
             DynamicLights | DynShadows | FireFlicker | FireEmbers | FireArea | LampBrightness => "Fire and lights",
             PathTracing | RayReconstruction | RadianceCache | BlueNoise | ReflectionReuse | BounceRays | SkinScattering => "Path tracing",
-            Parallax | Materials | EyeGloss | Sweat | SkinBlood | StrandHair => "Materials",
+            Parallax | Relief | Materials | EyeGloss | Sweat | SkinBlood | StrandHair => "Materials",
             HdModels | AgrippaLook | OctavianusLook | CharacterLook(_) | Cloth | DetailedCrowd | CrowdRt | Bodies => "Characters",
             ToneMapping | AutoExposure | Hdr | HdrBrightness => "Light and colour",
             Fog | Sky | VolumetricLight | CloudShadows | DriftingMist => "Atmosphere",
@@ -846,6 +848,8 @@ const SETUP_ROWS: &[(Item, [Option<&str>; 5])] = {
         (Item::Movies, [Some("Original"), N, N, N, N]),
         (Item::HudStyle, all("Exact", "Modern")),
         (Item::FullFont, all("List only", "Whole font")),
+        // A trial, not timed on a PC yet: off until switched on by hand.
+        (Item::Relief, all("Off", "Off")),
         (Item::Reverb, all("PS2", "Modern")),
         (Item::MusicTiming, all("Game frames", "Real time")),
         (Item::KeepSpeed, all("Off", "On")),
@@ -1050,6 +1054,7 @@ fn gfx_preset_sets(item: Item) -> bool {
             | DrawDistance
             | ShadowOverlap
             | Foliage
+            | Relief
             | BloodPools
             | BloodLook
             | SmokeLook
@@ -1165,6 +1170,10 @@ fn base_items_all(tab: usize) -> Vec<Item> {
             // Crowd in ray tracing, after Detailed crowd (own lines).
             if let Some(i) = v.iter().position(|x| matches!(x, DetailedCrowd)) {
                 v.insert(i + 1, CrowdRt);
+            }
+            // Real 3D walls and ground, after Parallax (own lines).
+            if let Some(i) = v.iter().position(|x| matches!(x, Parallax)) {
+                v.insert(i + 1, Relief);
             }
             // Foliage wind and grass, after Detailed crowd (own lines).
             if let Some(i) = v.iter().position(|x| matches!(x, DetailedCrowd)) {
@@ -2303,6 +2312,10 @@ impl SettingsMenu {
                 d.foliage = !d.foliage;
                 sor_render::set_foliage(d.foliage);
             }
+            Item::Relief => {
+                d.relief = !d.relief;
+                sor_render::set_relief(d.relief);
+            }
             Item::FullFont => {
                 d.full_font = !d.full_font;
                 sor_machine::pctext::set_full_font(d.full_font);
@@ -2710,6 +2723,7 @@ impl SettingsMenu {
                 sor_machine::native::crowd::set_enabled(d.crowd);
                 sor_machine::native::lights::set_enabled(d.fire_lights_read());
                 sor_render::set_foliage(d.foliage);
+                sor_render::set_relief(d.relief);
                 if P::CHOICES[j] == P::Original {
                     // The Original effects preset is the game as it was,
                     // stereo included.
@@ -4472,6 +4486,7 @@ fn save(item: Item, ctx: &mut Ctx) {
         | Item::DetailedCrowd
         | Item::CrowdRt
         | Item::Foliage
+        | Item::Relief
         | Item::FullFont
         | Item::Octavianus
         | Item::OctCutscenes
@@ -4630,6 +4645,7 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::DetailedCrowd => "Detailed crowd".into(),
         Item::CrowdRt => "Crowd in ray tracing".into(),
         Item::Foliage => "Foliage wind and grass".into(),
+        Item::Relief => "3D walls and ground".into(),
         Item::FullFont => "Letters for PC wording".into(),
         Item::DrawDistance => "Draw distance".into(),
         Item::ShadowOverlap => "Shadow overlap".into(),
@@ -4931,6 +4947,7 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         Item::DetailedCrowd => if d.crowd { "On" } else { "Off" }.into(),
         Item::CrowdRt => ["Full", "Instanced", "Off"][d.crowd_rt.min(2) as usize].into(),
         Item::Foliage => if d.foliage { "On" } else { "Off" }.into(),
+        Item::Relief => if d.relief { "On" } else { "Off" }.into(),
         Item::FullFont => if d.full_font { "Whole font" } else { "List only" }.into(),
         Item::Bodies => if d.bodies == 0 { "Off".into() } else { format!("Keep {}", d.bodies) },
         Item::DrawDistance => if d.draw_distance == 100 { "Original".into() } else { crate::display::draw_distance_name(d.draw_distance) },
@@ -5103,6 +5120,7 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::TextureEdges => "Smooth hides the seams where textures meet: material shading no longer lights a thin ridge along every texture's edge, Enhanced/Remastered textures that repeat (sand floors, walls) are joined back up where each copy meets the next, and the rest blend their outermost texels back to the game's own colour so neighbouring textures line up again. Only a texture's border changes. Colours switch at once; material shading and ray tracing pick it up the next time the game starts. Original uses the texture packs exactly as they are; the Original effects preset sets it back.".into(),
         Item::ShadowOverlap => "Merge stops a character's shadow from darkening ground that is already in a building's shade, so shadows don't double up. Original darkens it twice, as the PS2 did. Native renderer only; the Original effects preset sets it back.".into(),
         Item::FullFont => "Where the game's messages are reworded for the PC (save folder instead of memory card, keyboard keys instead of PS2 buttons), the new words may use every letter of the game's font. List only uses just the letters that message list already contains, so some messages keep their PS2 wording (how the port worked before). Applies to messages loaded after the change.".into(),
+        Item::Relief => "Joints between stones, planks and cobbles become real shapes instead of a trick of the texture: they stand out at edges and corners and catch light and shadow, with ray tracing too. Replaces Parallax surfaces where it draws. Only the picture changes: walking and hits stay the same. A trial: so far only the cells under the city arena. Costs memory and some speed.".into(),
         Item::Foliage => "Trees, bushes and vines sway in a gusting breeze, and grass tufts grow out of the grass patches on the ground and sway with it. Only the picture changes: the game plays exactly as before. Native renderer only. Off draws the plants exactly as the game does; the Original effects preset turns it off.".into(),
         Item::CrowdRt => "How the detailed crowd's spectators take part in ray tracing and path tracing (their shadows, bounce light and reflections). Full traces every spectator in their exact pose, rebuilt every frame: the most exact, and very heavy on the processor with a full arena. Instanced traces each spectator as the nearest of a few shared canned poses, placed like a copy: far faster, and only their shadows can be a beat behind their movement. Off leaves the crowd out of the rays. The crowd you see on screen is the same in all three.".into(),
         Item::DetailedCrowd => "The arena stands fill with animated 3D spectators (the game's own townsfolk) in place of the flat crowd pictures on screen: they sway, look around and cheer, pump their fists or clap as the crowd meter fills. Only the picture changes: the game plays exactly as before. Native renderer only; heavier on the graphics card (about a million extra triangles in a full arena). Off draws the crowd exactly as the game does; the Original effects preset turns it off.".into(),

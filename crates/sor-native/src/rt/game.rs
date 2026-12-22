@@ -487,6 +487,77 @@ struct StageGeo {
     pt_vbuf: Option<Buffer>,
 }
 
+/// A relief mesh ([`crate::relief`]) made ready for ray tracing on any
+/// thread ([`prepare_relief`]).
+pub struct PreparedStage {
+    groups: Vec<PreparedGroup>,
+    pre: Vec<PreVertex>,
+}
+
+struct PreparedGroup {
+    first: u32,
+    /// [`StageGroup::shaded`].
+    shaded: u32,
+    verts: Vec<RtVertex>,
+    indices: Vec<u32>,
+    lo: [f32; 3],
+    hi: [f32; 3],
+}
+
+impl PreparedStage {
+    /// Bytes it holds on the CPU.
+    pub fn bytes(&self) -> usize {
+        self.pre.len() * PRE_VERTEX_SIZE as usize + self.groups.iter().map(|g| g.verts.len() * std::mem::size_of::<RtVertex>() + g.indices.len() * 4).sum::<usize>()
+    }
+}
+
+/// What [`GameRt::stage_geo`] makes of a level mesh, with the normals given
+/// per vertex and corners shared between triangles.
+///
+/// `normals`: what the picture is shaded with, `flat`: what a ray that hits
+/// the mesh sees (its flat face, as for every level mesh).
+pub fn prepare_relief(mesh: &StageMesh, normals: &[[f32; 3]], flat: &[[f32; 3]]) -> PreparedStage {
+    let mut pre: Vec<PreVertex> = Vec::new();
+    let mut groups: Vec<PreparedGroup> = Vec::with_capacity(mesh.groups.len());
+    let strip = reference::stage_strip(mesh);
+    let mut at = 0;
+    for g in 0..mesh.groups.len() as u32 {
+        let mut p = PreparedGroup { first: pre.len() as u32, shaded: 0, verts: Vec::new(), indices: Vec::new(), lo: [f32::MAX; 3], hi: [f32::MIN; 3] };
+        let mut seen: HashMap<([u32; 3], [u16; 2], [u32; 3]), u32> = HashMap::new();
+        let start = at;
+        while at < strip.len() && strip[at].0 == g {
+            at += 1;
+        }
+        // Evenly lit bright faces at the end, as `stage_tris` puts them.
+        let (flat_lit, mut order): (Vec<usize>, Vec<usize>) =
+            strip[start..at].iter().map(|s| s.1 as usize).partition(|&i| evenly_lit([2, 1, 0].map(|k| &mesh.vertices[i - k])));
+        p.shaded = 3 * order.len() as u32;
+        order.extend(flat_lit);
+        for i in order {
+            for k in [i - 2, i - 1, i] {
+                let (v, n) = (&mesh.vertices[k], flat[k]);
+                // Twice as long: `relief_normal` in the prepass shaders.
+                let lean = normals[k].map(|x| x * 2.0);
+                let uv = [v.uv[0] as f32 / 4096.0, v.uv[1] as f32 / 4096.0];
+                pre.push(PreVertex { pos: v.pos, normal: lean, uv, color: [v.rgbf[0], v.rgbf[1], v.rgbf[2], 255] });
+                let next = p.verts.len() as u32;
+                let id = *seen.entry((v.pos.map(f32::to_bits), v.uv, n.map(f32::to_bits))).or_insert(next);
+                if id == next {
+                    let c = |x: u8| ((x as u32 * 2).min(255)) as u8;
+                    p.verts.push(RtVertex::new(v.pos, n, uv, [c(v.rgbf[0]), c(v.rgbf[1]), c(v.rgbf[2]), 255]));
+                    for a in 0..3 {
+                        p.lo[a] = p.lo[a].min(v.pos[a]);
+                        p.hi[a] = p.hi[a].max(v.pos[a]);
+                    }
+                }
+                p.indices.push(id);
+            }
+        }
+        groups.push(p);
+    }
+    PreparedStage { groups, pre }
+}
+
 struct StageGroup {
     /// Range of the group's prepass vertices in `StageGeo::vbuf`.
     first: u32,
@@ -513,12 +584,17 @@ struct StageCall {
 /// The least stored light of a window pane (0x80 = 1.0).
 const PANE_LIGHT: u8 = 100;
 
+/// Whether a triangle's stored light is bright and the same all over.
+fn evenly_lit(t: [&crate::items::StageVertex; 3]) -> bool {
+    let light = |v: &crate::items::StageVertex| [v.rgbf[0], v.rgbf[1], v.rgbf[2]];
+    t[0].rgbf[1] >= PANE_LIGHT && t.iter().all(|v| light(v) == light(t[0]))
+}
+
 /// The triangles of group `g`, those lit brightly and evenly at the end, and
 /// how many those are: a window pane has no shading, the wall round it has.
 fn stage_tris<'a>(mesh: &'a StageMesh, strip: &[(u32, u32)], g: u32) -> (Vec<[&'a crate::items::StageVertex; 3]>, usize) {
     let tris = strip.iter().filter(|(gg, _)| *gg == g).map(|&(_, i)| [2, 1, 0].map(|k| &mesh.vertices[i as usize - k]));
-    let light = |v: &crate::items::StageVertex| [v.rgbf[0], v.rgbf[1], v.rgbf[2]];
-    let (flat, mut all): (Vec<_>, Vec<_>) = tris.partition(|t| t[0].rgbf[1] >= PANE_LIGHT && t.iter().all(|v| light(v) == light(t[0])));
+    let (flat, mut all): (Vec<_>, Vec<_>) = tris.partition(|t| evenly_lit(*t));
     let n = flat.len();
     all.extend(flat);
     (all, n)
@@ -671,6 +747,11 @@ pub struct GameRt {
     /// Frames skinned (`skin_cache` ages).
     skin_frame: u64,
     stage_src: HashMap<MeshKey, StageMesh>,
+    /// Relief meshes, instead of `stage_src` ([`Self::add_relief_mesh`]).
+    relief_src: HashMap<MeshKey, std::sync::Arc<PreparedStage>>,
+    /// Relief meshes to build in the next traced frame, before one draws
+    /// them.
+    relief_new: Vec<MeshKey>,
     stages: HashMap<MeshKey, StageGeo>,
     items: Vec<Collected>,
     targets: Option<Targets>,
@@ -1408,6 +1489,8 @@ impl GameRt {
             skin_cache: HashMap::new(),
             skin_frame: 0,
             stage_src: HashMap::new(),
+            relief_src: HashMap::new(),
+            relief_new: Vec::new(),
             stages: HashMap::new(),
             items: Vec::new(),
             targets: None,
@@ -1781,6 +1864,7 @@ impl GameRt {
         for k in keys {
             self.models.remove(k);
             self.stage_src.remove(k);
+            self.relief_src.remove(k);
             if let Some(old) = self.stages.remove(k) {
                 self.trash.buffers.push(old.vbuf);
                 self.trash.buffers.extend(old.pt_vbuf);
@@ -1791,6 +1875,18 @@ impl GameRt {
     /// A level mesh the renderer received (each once).
     pub fn add_stage_mesh(&mut self, key: MeshKey, mesh: &StageMesh) {
         self.stage_src.insert(key, mesh.clone());
+        if let Some(old) = self.stages.remove(&key) {
+            self.trash.buffers.push(old.vbuf);
+            self.trash.buffers.extend(old.pt_vbuf);
+        }
+    }
+
+    /// A level mesh with relief ([`prepare_relief`]): its acceleration
+    /// structure is built in the next traced frame, so that the frame that
+    /// first draws it does not wait for all of them.
+    pub fn add_relief_mesh(&mut self, key: MeshKey, p: std::sync::Arc<PreparedStage>) {
+        self.relief_src.insert(key, p);
+        self.relief_new.push(key);
         if let Some(old) = self.stages.remove(&key) {
             self.trash.buffers.push(old.vbuf);
             self.trash.buffers.extend(old.pt_vbuf);
@@ -2079,6 +2175,10 @@ impl GameRt {
         if self.stages.contains_key(&key) {
             return true;
         }
+        if let Some(p) = self.relief_src.get(&key).cloned() {
+            self.relief_geo(gpu, key, &p);
+            return true;
+        }
         let Some(mesh) = self.stage_src.get(&key) else { return false };
         let strip = reference::stage_strip(mesh);
         let paint = self.relight.is_some_and(|a| a.paint);
@@ -2141,6 +2241,24 @@ impl GameRt {
         }
         self.stages.insert(key, StageGeo { groups, kept: if dump::wanted() { pre } else { Vec::new() }, vbuf, pt_vbuf: None });
         true
+    }
+
+    /// [`Self::stage_geo`] for a relief mesh.
+    fn relief_geo(&mut self, gpu: &mut dyn RtGpu, key: MeshKey, p: &PreparedStage) {
+        let mut groups = Vec::with_capacity(p.groups.len());
+        for (g, m) in p.groups.iter().enumerate() {
+            let count = m.indices.len() as u32;
+            let skey = if count >= 3 { hash64(&[mesh_word(key), g as u64, 0x5747]) } else { 0 };
+            if skey != 0 {
+                self.scene.add_static(skey, &RtMesh { vertices: &m.verts, indices: &m.indices, opaque: true, micromap: None });
+            }
+            groups.push(StageGroup { first: m.first, count, shaded: m.shaded, key: skey, lo: m.lo, hi: m.hi });
+        }
+        let vbuf = buffer(gpu, "rt pre level", p.pre.len().max(1) as u64 * PRE_VERTEX_SIZE, BufferUsage::VERTEX);
+        if !p.pre.is_empty() {
+            gpu.write_buffer(vbuf, 0, bytemuck::cast_slice(&p.pre));
+        }
+        self.stages.insert(key, StageGeo { groups, kept: if dump::wanted() { p.pre.clone() } else { Vec::new() }, vbuf, pt_vbuf: None });
     }
 
     /// This frame's camera, lights, scene instances and prepass draws from
@@ -2349,6 +2467,9 @@ impl GameRt {
                 self.reset_light_pick();
             }
             self.generation = gen;
+        }
+        for k in std::mem::take(&mut self.relief_new) {
+            self.stage_geo(gpu, k);
         }
 
         if std::mem::take(&mut self.settings_changed) {
@@ -3368,9 +3489,16 @@ impl GameRt {
         if let Some(b) = self.stages.get(&key)?.pt_vbuf {
             return Some(b);
         }
-        let mesh = self.stage_src.get(&key)?;
-        let strip = reference::stage_strip(mesh);
         let mut out: Vec<PtVertex> = Vec::new();
+        let empty = StageMesh::default();
+        let mesh = if let Some(p) = self.relief_src.get(&key) {
+            let c = |x: u8| ((x as u32 * 2).min(255)) as u8;
+            out.extend(p.pre.iter().map(|v| PtVertex { pos: v.pos, normal: v.normal, uv: v.uv, prev: v.pos, color: [c(v.color[0]), c(v.color[1]), c(v.color[2]), 255] }));
+            &empty
+        } else {
+            self.stage_src.get(&key)?
+        };
+        let strip = reference::stage_strip(mesh);
         for g in 0..mesh.groups.len() as u32 {
             for vs in stage_tris(mesh, &strip, g).0 {
                 let n = normalize(cross(sub(vs[1].pos, vs[0].pos), sub(vs[2].pos, vs[0].pos)));

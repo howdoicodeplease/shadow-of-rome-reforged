@@ -499,6 +499,7 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
     sor_machine::native::lights::set_enabled(display.fire_lights_read());
     sor_machine::native::crowd::set_enabled(display.crowd);
     sor_render::set_foliage(display.foliage);
+    sor_render::set_relief(display.relief);
     sor_machine::pctext::set_full_font(display.full_font);
     {
         // The detailed crowd's spectators come from the installed game's

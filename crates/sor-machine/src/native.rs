@@ -616,6 +616,7 @@ impl Capture {
                 let log = std::env::var_os("SOR_LIGHTS_LOG").is_some() && self.frame % 120 == 0;
                 self.items.lights = time("lights", || lights::read(ram, log));
             }
+            self.items.area = lights::area(ram);
             if blood::enabled() {
                 self.items.blood = time("blood", || blood::read(ram));
             }

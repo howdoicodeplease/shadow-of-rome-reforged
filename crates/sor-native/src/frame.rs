@@ -64,6 +64,9 @@ pub struct NativeFrame {
     /// for the renderer's dynamic lights; empty when that is off.
     #[serde(default)]
     pub lights: crate::lights::SceneLights,
+    /// The number of the area being played.
+    #[serde(default)]
+    pub area: u16,
     /// Blood on characters' skin (F1 > Display > Blood on skin): per model
     /// instance (`ModelSet::instance`), 0..1 by damage taken; empty when
     /// that is off.

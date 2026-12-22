@@ -961,6 +961,9 @@ impl Prep {
     }
 
     fn stage(&mut self, d: &StageDraw, t: &Target, out: &mut Vec<Rec>) {
+        // Relief pieces some way off are all small triangles: nothing to
+        // cut at the screen's border, a sixth of the vertex work.
+        let band = band_clip(t.gs_size) && !(sor_native::relief::is_relief(d.mesh) && !d.clip);
         let Some(ranges) = self.stage_ranges.get(&d.mesh) else {
             return skip(&mut self.stats, "stage mesh not uploaded");
         };
@@ -992,7 +995,7 @@ impl Prep {
                 offset_size: [d.camera.offset[0], d.camera.offset[1], t.gs_size[0], t.gs_size[1]],
                 misc: [d.alpha as f32, depth_scale(t.zpsm), m.alpha_param(), d.camera.fog_scale],
                 flags: [
-                    stage_back_face(d.program) as u32 | (stage_lit(d.program) as u32) << 1 | (d.clip as u32) << 2 | sor_native::items::stage_light_tag_bit() | (band_clip(t.gs_size) as u32) << 4 | (sor_native::reference::stage_mirror(d.program) as u32) << 5 | (sor_native::rt::relight::active() as u32) << 6,
+                    stage_back_face(d.program) as u32 | (stage_lit(d.program) as u32) << 1 | (d.clip as u32) << 2 | sor_native::items::stage_light_tag_bit() | (band as u32) << 4 | (sor_native::reference::stage_mirror(d.program) as u32) << 5 | (sor_native::rt::relight::active() as u32) << 6,
                     textured as u32,
                     m.tfx as u32,
                     m.tcc as u32,
@@ -1037,7 +1040,7 @@ impl Prep {
                 mesh: d.mesh,
                 first,
                 count,
-                per: if d.clip || band_clip(t.gs_size) { sor_native::backend::CLIP_PER } else { 3 },
+                per: if d.clip || band { sor_native::backend::CLIP_PER } else { 3 },
                 tex,
                 sampler: self.sampler(m, true),
                 material,

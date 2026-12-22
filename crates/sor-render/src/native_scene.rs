@@ -193,6 +193,8 @@ pub(crate) mod smoke;
 mod water;
 #[path = "native_foliage.rs"]
 pub(crate) mod foliage;
+#[path = "native_relief.rs"]
+pub(crate) mod relief;
 
 /// The native host's state inside the renderer.
 #[derive(Default)]
@@ -253,6 +255,8 @@ pub(crate) struct NativeScene {
     pub(crate) held: HashMap<u64, std::sync::Arc<sor_native::crowd::Texture>>,
     /// Foliage wind and grass (`foliage`).
     foliage: foliage::Foliage,
+    /// Real 3D walls and ground (`relief`).
+    pub(crate) relief: relief::ReliefMeshes,
     /// The texture table of the native frame being drawn
     /// (`sor_native::textab`: the game's textures loaded once from its
     /// files); `None` with it off.
@@ -423,6 +427,7 @@ impl Renderer {
         // A detailed mesh still being read for a forgotten key is dropped.
         for k in keys {
             self.scene.hd_loader.forget(k);
+            self.scene.relief.forget(k);
         }
         static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *TRACE.get_or_init(|| std::env::var_os("SOR_MESH_FORGET_TRACE").is_some()) {
@@ -435,6 +440,7 @@ impl Renderer {
     pub(crate) fn native_stage_uploads(&mut self, uploads: &mut Vec<(MeshKey, StageMesh)>) {
         for (k, m) in uploads.iter() {
             self.scene.foliage.note(*k, m);
+            self.scene.relief.forget(k);
         }
         if let Some(r) = self.scene.rhi.as_mut() {
             for (k, m) in uploads.iter() {
@@ -487,6 +493,7 @@ impl Renderer {
         // Detailed meshes read meanwhile (also while no native frame comes).
         self.hd_take_finished();
         self.scene.tex_prep.pump(frame);
+        self.scene.relief_end_frame(frame);
         if std::env::var_os("SOR_RENDER_STATS").is_some() {
             if let Some(line) = self.scene.loads.stats_line() {
                 eprintln!("{line}, texture prep waiting {}", self.scene.tex_prep.busy());
@@ -929,22 +936,37 @@ impl Renderer {
         let mut out = StageSet { instance: set.instance, draws: Vec::with_capacity(set.draws.len()) };
         // Out of the picture, for the ray tracer only.
         let mut unseen = Vec::new();
+        let mut parts: Vec<(sor_native::items::PartKey, sor_native::items::Mat4)> = Vec::new();
         let wgpu_too = !rhi;
         let foliage_on = foliage::enabled();
+        let relief_on = self.relief_on();
+        let mut heights: Vec<Option<Option<std::sync::Arc<sor_native::relief::Relief>>>> = Vec::new();
         self.prefetch_packs(set.draws.iter().flat_map(|d| d.groups.iter()), ctx, mem);
         for d in &set.draws {
             let mut d = d.clone();
             p.view(&mut d.camera);
             if d.part.part & sor_native::items::STAGE_UNSEEN != 0 {
                 if self.rt_enabled() {
+                    heights.clear();
                     for m in &mut d.groups {
+                        let tex0 = if let Some(TexRef::Gs { tex0, .. }) = m.texture { Some(tex0) } else { None };
                         self.scene.native_texture_for(m, ctx, mem, frame, wgpu_too);
+                        heights.push(match (relief_on, tex0) {
+                            (true, Some(tex0)) => self.relief_height(m, tex0, ctx, mem),
+                            _ => Some(None),
+                        });
                     }
-                    unseen.push(d);
+                    let mut none = Vec::new();
+                    if !relief_on || !self.scene.relief_apply(&d, &heights, [p.tw as f32, p.th as f32], frame, wgpu_too, &mut none, &mut unseen) {
+                        unseen.push(d);
+                    }
                 }
                 continue;
             }
+            heights.clear();
+            let in_relief = relief_on && self.scene.relief.live(&d.mesh);
             for m in &mut d.groups {
+                heights.push(Some(None));
                 m.depth_write = !p.zmsk;
                 // FOGCOL as the GS has it at the mark (the model's
                 // first-trans block comes before its parts).
@@ -971,6 +993,10 @@ impl Renderer {
                     m.texture = game;
                     continue;
                 }
+                if let (true, Some(tex0)) = (relief_on, tex0) {
+                    let h = self.relief_height(m, tex0, ctx, mem);
+                    *heights.last_mut().expect("just pushed") = h;
+                }
                 if let (true, Some(tex0)) = (drawn, tex0) {
                     self.rt_pack_maps(tex0, ctx, mem);
                     self.pack_colour(m, tex0, texa, None, ctx, mem, frame, wgpu_too);
@@ -982,7 +1008,7 @@ impl Renderer {
                         Some((t.width, t.height, t.texels.to_vec()))
                     });
                 }
-                if drawn && depth > 0.0 {
+                if drawn && depth > 0.0 && !(in_relief && relief::takes_relief(m)) {
                     if let Some(tex0) = tex0 {
                         self.parallax_for(m, tex0, ctx, mem, frame, wgpu_too, depth);
                     }
@@ -996,10 +1022,16 @@ impl Renderer {
             if d.groups.iter().all(|m| matches!(m.texture, Some(TexRef::Gs { .. }))) {
                 continue;
             }
+            parts.push((d.part, d.camera.ws));
+            if relief_on {
+                let to = if self.rt_enabled() { &mut unseen } else { &mut Vec::new() };
+                if self.scene.relief_apply(&d, &heights, [p.tw as f32, p.th as f32], frame, wgpu_too, &mut out.draws, to) {
+                    continue;
+                }
+            }
             out.draws.push(d);
         }
         if !out.draws.is_empty() {
-            let parts: Vec<_> = out.draws.iter().map(|d| (d.part, d.camera.ws)).collect();
             if let Some((j, cut)) = self.taa_frame_parts(&parts) {
                 self.scene.backend_begin_frame(j, cut);
             }

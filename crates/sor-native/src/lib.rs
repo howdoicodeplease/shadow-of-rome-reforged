@@ -42,6 +42,7 @@ pub mod decal;
 pub mod smoke;
 pub mod declared;
 pub mod parallax;
+pub mod relief;
 pub mod pbr;
 pub mod pool;
 pub mod reference;

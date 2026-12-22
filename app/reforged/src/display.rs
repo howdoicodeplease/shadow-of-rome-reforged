@@ -518,6 +518,8 @@ pub struct Display {
     /// Foliage wind and grass (`foliage = on|off`): trees and bushes sway,
     /// grass tufts grow on grass patches (`sor_render::set_foliage`).
     pub foliage: bool,
+    /// Real 3D walls and ground (`relief = on|off`; `sor_render::set_relief`).
+    pub relief: bool,
     /// PC wording in the game's messages may use every letter of the font
     /// sheet (`pc_text_letters = font|list`; `sor_machine::pctext::
     /// set_full_font`); list = only letters that message list already uses.
@@ -933,6 +935,7 @@ impl Display {
             cloth: true,
             crowd: true,
             foliage: true,
+            relief: false,
             full_font: true,
             octavian: sor_machine::octavian::Mode::Play,
             octavian_cutscenes: false,
@@ -1163,6 +1166,11 @@ impl Display {
                     "on" | "yes" | "true" | "1" => self.foliage = true,
                     "off" | "no" | "false" | "0" => self.foliage = false,
                     v => eprintln!("display.ini: foliage {v} is not on or off"),
+                },
+                "relief" => match v.trim().to_ascii_lowercase().as_str() {
+                    "on" | "yes" | "true" | "1" => self.relief = true,
+                    "off" | "no" | "false" | "0" => self.relief = false,
+                    v => eprintln!("display.ini: relief {v} is not on or off"),
                 },
                 "detailed_crowd" => match v.trim().to_ascii_lowercase().as_str() {
                     "on" | "yes" | "true" | "1" => self.crowd = true,
@@ -1619,6 +1627,10 @@ impl Display {
         if p == FxPreset::Original {
             self.foliage = false;
         }
+        // Real 3D walls and ground (its own lines).
+        if p == FxPreset::Original {
+            self.relief = false;
+        }
     }
 
     /// Hands the game-effect switches to the game.
@@ -1820,6 +1832,8 @@ impl Display {
              detailed_crowd = {}\n\
              # foliage wind and grass: trees and bushes sway, grass tufts on grass patches (on/off; native renderer only)\n\
              foliage = {}\n\
+             # 3D walls and ground: joints, stones and planks are real shapes (on/off; native renderer only; so far the cells under the city arena)\n\
+             relief = {}\n\
              # letters PC wording in the game's messages may use: font = every letter of the game's font, list = only those the message list already uses\n\
              pc_text_letters = {}\n\
              # Octavianus's stealth missions: play (the original game) or skip\n\
@@ -2009,6 +2023,7 @@ impl Display {
             if self.cloth { "on" } else { "off" },
             if self.crowd { "on" } else { "off" },
             if self.foliage { "on" } else { "off" },
+            if self.relief { "on" } else { "off" },
             if self.full_font { "font" } else { "list" },
             if self.octavian == sor_machine::octavian::Mode::Play { "play" } else { "skip" },
             if self.octavian_cutscenes { "on" } else { "off" },
@@ -2466,6 +2481,7 @@ ambient_occlusion = ray-traced
             cloth: true,
             crowd: true,
             foliage: true,
+            relief: false,
             full_font: true,
             octavian: sor_machine::octavian::Mode::Play,
             octavian_cutscenes: false,
