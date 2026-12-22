@@ -33,7 +33,7 @@ struct Group {
     glyphs: &'static [(u32, u32, u32, u32, char)],
 }
 
-struct Sheet {
+pub(super) struct Sheet {
     width: u32,
     height: u32,
     groups: &'static [Group],
@@ -297,7 +297,7 @@ impl HudSwap {
     /// Which of the HUD sheets `t` is, if any: every glyph's fill reaches
     /// all four sides of its box. (The 8-bit sheets and the 4-bit letter
     /// sheet are told apart by those boxes too.)
-    fn recognise(t: &Texture) -> Option<&'static Sheet> {
+    pub(super) fn recognise(t: &Texture) -> Option<&'static Sheet> {
         if !matches!(t.tex0.psm(), psm::T8 | psm::T8H | psm::T4 | psm::T4HL | psm::T4HH) {
             return None;
         }

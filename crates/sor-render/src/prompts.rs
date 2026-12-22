@@ -19,7 +19,7 @@ use ab_glyph::{Font, FontRef, PxScale};
 use sor_gs::regs::psm;
 use sor_gs::tex::Texture;
 
-use super::font::HiRes;
+use super::font::{HiRes, Made};
 
 /// High-resolution texels per original texel.
 pub const SCALE: u32 = 8;
@@ -171,7 +171,9 @@ pub struct PromptSwap {
     font: FontRef<'static>,
     /// (original id, set id) -> copy; `None` when the texture is not the
     /// icon texture.
-    cache: HashMap<(u64, u64), Option<Arc<Swapped>>>,
+    cache: HashMap<(u64, u64), Made<Swapped>>,
+    /// The copy each icon texture was last drawn with.
+    last: HashMap<u64, Arc<Swapped>>,
     not_icons: HashMap<u64, ()>,
 }
 
@@ -228,6 +230,7 @@ impl PromptSwap {
         PromptSwap {
             font: FontRef::try_from_slice(FONT_TTF).expect("bundled font"),
             cache: HashMap::new(),
+            last: HashMap::new(),
             not_icons: HashMap::new(),
         }
     }
@@ -250,8 +253,17 @@ impl PromptSwap {
             return None;
         }
         let key = (t.id, set.id());
-        if let Some(c) = self.cache.get(&key) {
-            return c.clone();
+        if let Some(c) = self.cache.get_mut(&key) {
+            let r = c.get();
+            // Another device's icons are being drawn: the last ones stay
+            // until they are made.
+            return match r {
+                Some(r) => {
+                    self.last.insert(t.id, r.clone());
+                    Some(r)
+                }
+                None => self.last.get(&t.id).cloned(),
+            };
         }
         let Some(atlas) = Self::recognise(t) else {
             if self.not_icons.len() > 4096 {
@@ -262,10 +274,13 @@ impl PromptSwap {
         };
         if self.cache.len() > 32 {
             self.cache.clear();
+            self.last.clear();
         }
-        let r = Some(Arc::new(self.build(t, atlas, set, key.1)));
-        self.cache.insert(key, r.clone());
-        r
+        let (sheet, set) = (t.clone(), set.clone());
+        let mut made = Made::start(move || Some(PromptSwap::new().build(&sheet, atlas, &set, key.1)));
+        let r = made.get();
+        self.cache.insert(key, made);
+        r.or_else(|| self.last.get(&t.id).cloned())
     }
 
     fn build(&self, t: &Texture, atlas: &Atlas, set: &PromptSet, set_id: u64) -> Swapped {
@@ -729,7 +744,13 @@ mod atlas_preview {
             title: "Press Enter".into(),
         };
         let set = if std::env::var_os("SOR_PROMPT_KB").is_some() { kb } else { PromptSet::playstation() };
-        let r = s.hires(&t, &set).expect("recognised");
+        // (Made on a worker thread.)
+        let r = (0..1000)
+            .find_map(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                s.hires(&t, &set)
+            })
+            .expect("recognised");
         let bytes: Vec<u8> = r.hires.texels.iter().flat_map(|v| v.to_le_bytes()).collect();
         std::fs::write(out, bytes).unwrap();
     }

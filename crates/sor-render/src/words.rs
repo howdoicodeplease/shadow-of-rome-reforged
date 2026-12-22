@@ -83,7 +83,7 @@ impl WordSwap {
     }
 
     /// Whether `t` is the title-menu word texture (by where its ink is).
-    fn recognise(t: &Texture) -> bool {
+    pub(super) fn recognise(t: &Texture) -> bool {
         if t.width != 256 || t.height != 256 || !matches!(t.tex0.psm(), psm::T8 | psm::T8H) {
             return false;
         }

@@ -234,6 +234,32 @@ pub struct RtView {
     fresh: bool,
 }
 
+/// The view's shader sources (one text per source, so
+/// [`super::game::GameRt::warm`] prepares exactly what is asked for later).
+pub(super) mod sources {
+    use super::COMMON;
+
+    pub fn temporal() -> String {
+        format!("{COMMON}{}", include_str!("../backend/rt_temporal.wgsl"))
+    }
+
+    pub fn atrous() -> String {
+        format!("{COMMON}{}", include_str!("../backend/rt_atrous.wgsl"))
+    }
+
+    pub fn resolve() -> String {
+        format!("{COMMON}{}", include_str!("../backend/rt_resolve.wgsl"))
+    }
+
+    pub fn trace() -> String {
+        format!("enable wgpu_ray_query;\n{COMMON}{}", include_str!("../backend/rt_trace.wgsl"))
+    }
+
+    pub fn screen() -> String {
+        format!("{COMMON}{}", include_str!("../backend/rt_screen.wgsl"))
+    }
+}
+
 const FRAME_SIZE: u64 = std::mem::size_of::<GpuFrame>() as u64;
 
 fn t(binding: u32, image: Image) -> Bind {
@@ -264,9 +290,9 @@ impl RtView {
             iter_bufs,
             trace: None,
             screen: None,
-            temporal: gpu.compute_pipeline("rt temporal", &format!("{COMMON}{}", include_str!("../backend/rt_temporal.wgsl")), "main"),
-            atrous: gpu.compute_pipeline("rt atrous", &format!("{COMMON}{}", include_str!("../backend/rt_atrous.wgsl")), "main"),
-            resolve: gpu.compute_pipeline("rt resolve", &format!("{COMMON}{}", include_str!("../backend/rt_resolve.wgsl")), "main"),
+            temporal: gpu.compute_pipeline("rt temporal", &sources::temporal(), "main"),
+            atrous: gpu.compute_pipeline("rt atrous", &sources::atrous(), "main"),
+            resolve: gpu.compute_pipeline("rt resolve", &sources::resolve(), "main"),
             frame_index: 0,
             fresh: true,
         }
@@ -428,14 +454,14 @@ impl RtView {
         match tracer {
             Tracer::Rays(scene) => {
                 let trace = *self.trace.get_or_insert_with(|| {
-                    gpu.compute_pipeline("rt trace", &format!("enable wgpu_ray_query;\n{COMMON}{}", include_str!("../backend/rt_trace.wgsl")), "main")
+                    gpu.compute_pipeline("rt trace", &sources::trace(), "main")
                 });
                 binds.extend(scene.binds(1));
                 gpu.dispatch(trace, &binds, groups);
             }
             Tracer::Screen(sc) => {
                 let (pipeline, buf) = *self.screen.get_or_insert_with(|| {
-                    let p = gpu.compute_pipeline("rt screen trace", &format!("{COMMON}{}", include_str!("../backend/rt_screen.wgsl")), "main");
+                    let p = gpu.compute_pipeline("rt screen trace", &sources::screen(), "main");
                     (p, gpu.create_buffer("rt screen frame", SCREEN_SIZE, BufferUsage::UNIFORM))
                 });
                 let tune = ScreenTune::get();

@@ -355,6 +355,11 @@ impl Renderer {
             rt.disable_rays();
         }
         rt.set_effects(effects.0, effects.1);
+        {
+            // The same for the hybrid tracer's.
+            let GameRt { gpu, rt, .. } = &mut **rt;
+            rt.warm(gpu.dyn_gpu());
+        }
         if !rt.can_trace() && (level > 0 || pt) {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| eprintln!("sor-render: this device can't trace rays: shadows, bounce light and path tracing stay off; reflections and ambient occlusion run screen-space"));

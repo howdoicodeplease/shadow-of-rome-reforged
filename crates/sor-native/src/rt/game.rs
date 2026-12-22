@@ -1255,6 +1255,22 @@ pub fn prepare_maps(maps: &[PackMap]) -> Option<PreparedMaps> {
     })
 }
 
+/// The hybrid prepass and composite shaders' source.
+fn game_source() -> String {
+    format!("{}\n{}", include_str!("../backend/pbr.wgsl"), include_str!("../backend/rt_game.wgsl"))
+}
+
+/// The volumetric shadow shader's source.
+fn volume_source() -> String {
+    format!(
+        "enable wgpu_ray_query;\n{}\n{}\n{}\n{}",
+        include_str!("../backend/pbr.wgsl"),
+        include_str!("../backend/rt_common.wgsl"),
+        include_str!("../backend/rt_trace.wgsl"),
+        include_str!("../backend/rt_volume.wgsl")
+    )
+}
+
 impl GameRt {
     /// Whether ray tracing can run on this backend.
     pub fn supported(gpu: &dyn RtGpu) -> bool {
@@ -1263,7 +1279,7 @@ impl GameRt {
 
     /// `color_format` is the format of the frame buffers it composites into.
     pub fn new(gpu: &mut dyn RtGpu, color_format: Format) -> Self {
-        let source = format!("{}\n{}", include_str!("../backend/pbr.wgsl"), include_str!("../backend/rt_game.wgsl"));
+        let source = game_source();
         let map_sampler = gpu.create_sampler(true, true);
         let pre_pipeline = gpu.raster_pipeline(&RasterDesc {
             label: "rt prepass",
@@ -1832,7 +1848,9 @@ impl GameRt {
         let t = self.textures.get(&tex)?;
         static SWAP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let swap = *SWAP.get_or_init(|| std::env::var("SOR_RT_OMM_SWAP").as_deref() == Ok("1"));
+        let at = std::time::Instant::now();
         let m = super::omm::bake_texture(&AlbedoImage { width: t.w, height: t.h, rgba: &t.rgba }, verts, indices, swap).and_then(|b| gpu.create_micromap(&b.as_data()));
+        step_since("micromaps", at);
         self.omm.insert(key, m);
         if m.is_some() {
             omm_count(1);
@@ -1889,16 +1907,46 @@ impl GameRt {
             height: t.h,
             rgba: &t.rgba,
         });
+        let at = std::time::Instant::now();
         self.scene.set_material(pid, &m, albedo);
+        step_since("materials", at);
         self.scene_materials.insert(key, pid);
         (pid, m.roughness, m.metallic)
+    }
+
+    /// Starts preparing the shaders the first traced frame will ask for on
+    /// the backend's worker thread (call when the settings are applied, as
+    /// `pt::warm`): made on that frame, they were part of the freeze after
+    /// a load. Cheap to call again.
+    pub fn warm(&self, gpu: &mut dyn RtGpu) {
+        use super::gpu::WarmEntry::{Compute, Raster};
+        if !self.enabled() {
+            return;
+        }
+        let mut jobs = Vec::new();
+        if !(self.path_tracing && self.can_trace) {
+            use super::view::sources;
+            jobs.push(if self.uses_rays() { (sources::trace(), vec![Compute("main")]) } else { (sources::screen(), vec![Compute("main")]) });
+            jobs.push((sources::temporal(), vec![Compute("main")]));
+            jobs.push((sources::atrous(), vec![Compute("main")]));
+            jobs.push((sources::resolve(), vec![Compute("main")]));
+            jobs.push((game_source(), vec![Raster("vs_pre_lit", "fs_pre_lit")]));
+            if self.uses_rays() {
+                let dynamic = if dynlights::dyn_shadows_full() { vec![Compute("dyn_lights")] } else { vec![Compute("dyn_resolve"), Compute("dyn_half")] };
+                jobs.push((dynlights::source(), dynamic));
+            }
+        }
+        if self.can_trace {
+            jobs.push((volume_source(), vec![Compute("volume")]));
+        }
+        gpu.warm_pipelines(jobs);
     }
 
     /// The prepass pipeline and target that keep the game's light, for an
     /// area lit by real lights.
     fn lit_prepass(&mut self, gpu: &mut dyn RtGpu, size: [u32; 2]) {
         self.pre_lit_pipeline.get_or_insert_with(|| {
-            let source = format!("{}\n{}", include_str!("../backend/pbr.wgsl"), include_str!("../backend/rt_game.wgsl"));
+            let source = game_source();
             gpu.raster_pipeline(&RasterDesc {
                 label: "rt prepass with light",
                 wgsl: &source,
@@ -2227,7 +2275,9 @@ impl GameRt {
                 v.set_settings(gpu, s);
             }
         }
+        let at = std::time::Instant::now();
         self.ensure_targets(gpu, size);
+        step_since("targets", at);
 
         // Geometry: scene instances and prepass draws.
         let identity: Mat4 = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
@@ -2564,7 +2614,10 @@ impl GameRt {
                 }
                 Collected::Stage(set) => {
                     for d in &set.draws {
-                        if !self.stage_geo(gpu, d.mesh) {
+                        let at = std::time::Instant::now();
+                        let made = self.stage_geo(gpu, d.mesh);
+                        step_since("level-meshes", at);
+                        if !made {
                             continue;
                         }
                         // Object to world: the scene camera's inverse after
@@ -2743,9 +2796,13 @@ impl GameRt {
             gpu.write_buffer(self.model_vbuf, 0, bytemuck::cast_slice(&model_verts));
             gpu.write_buffer(self.model_ibuf, 0, bytemuck::cast_slice(&model_idx));
         }
+        let at = std::time::Instant::now();
         let map_image = self.maps.sync(gpu);
+        step_since("pack-maps", at);
+        let at = std::time::Instant::now();
         // Cut-out draws' alpha (`cut_pad`).
         let albedo_image = self.sync_albedo(gpu);
+        step_since("albedo", at);
         let bank_bufs = if bank_calls.is_empty() { None } else { self.bank_pool.sync(gpu, false) };
 
         // 1. Acceleration structures (the screen-space tracer needs none).
@@ -2768,6 +2825,7 @@ impl GameRt {
         let tg = self.targets.as_ref().expect("made above");
         // 2. Prepass.
         gpu.timer("prepass");
+        let at = std::time::Instant::now();
         {
             let frame = Bind::new(0, 0, uniform(self.pre_frame_buf, PRE_FRAME_SIZE));
             let maps = Bind::new(2, 0, Res::Texture(map_image));
@@ -2819,6 +2877,8 @@ impl GameRt {
             );
         }
 
+        step_since("prepass", at);
+        let at = std::time::Instant::now();
         // 3. Trace and denoise ("trace", "temporal", "atrous", "resolve").
         let reset = std::mem::take(&mut self.reset_history);
         let prev = self.prev_jittered(pfw_raw);
@@ -2861,6 +2921,7 @@ impl GameRt {
         let tg = self.targets.as_ref().expect("made above");
         let view = self.view.as_mut().expect("made with the targets");
 
+        step_since("trace", at);
         // 4. Composite onto the game's picture.
         gpu.timer("copy");
         gpu.copy_image(target.color, tg.color_copy);
@@ -2948,6 +3009,7 @@ impl GameRt {
         gpu.end_timer();
         cpu_part(4, &mut lap);
         cpu_parts_frame();
+        steps_frame(t0);
         st.cpu_ms = t0.elapsed().as_secs_f32() * 1000.0;
         self.stats = st;
         true
@@ -3203,7 +3265,9 @@ impl GameRt {
         let mut point_lights = point_lights;
         self.pt_fire_lights(&mut point_lights);
         self.vol = VolFrame::new(wfp, eye, &lights, size, self.relight);
+        let at = std::time::Instant::now();
         self.ensure_pt(gpu, size);
+        step_since("pt-setup", at);
         let prev = self.prev_jittered(pfw_raw);
 
         // Uploads.
@@ -3229,8 +3293,12 @@ impl GameRt {
             }
             gpu.write_buffer(self.model_ibuf, 0, bytemuck::cast_slice(&model_idx));
         }
+        let at = std::time::Instant::now();
         let map_image = self.maps.sync(gpu);
+        step_since("pack-maps", at);
+        let at = std::time::Instant::now();
         let albedo_image = self.sync_albedo(gpu);
+        step_since("albedo", at);
         let bank_bufs = if bank_calls.is_empty() { None } else { self.bank_pool.sync(gpu, true) };
         {
             let (room_lo, room_hi) = self.relight.map_or(([0.0; 4], [0.0; 4]), |r| ([r.lo[0], r.lo[1], r.lo[2], r.characters], [r.hi[0], r.hi[1], r.hi[2], 0.0]));
@@ -3337,6 +3405,7 @@ impl GameRt {
         let sky = ptm::linear(ps.sky_color.unwrap_or(ambient)).map(|c| c * ps.sky_intensity);
         st.lights = all.len() as u32;
         let reset = std::mem::take(&mut self.reset_history);
+        let at = std::time::Instant::now();
         p.view.render(
             gpu,
             &self.scene,
@@ -3357,6 +3426,7 @@ impl GameRt {
                 reset_history: reset,
             },
         );
+        step_since("pt-trace", at);
         p.pending = true;
         p.pixel_from_world = pfw_raw;
         p.jitter = self.jitter;
@@ -3364,6 +3434,7 @@ impl GameRt {
         self.prev_pixel_from_world = Some(pfw_raw);
         cpu_part(4, &mut lap);
         cpu_parts_frame();
+        steps_frame(t0);
         st.cpu_ms = t0.elapsed().as_secs_f32() * 1000.0;
         self.stats = st;
         true
@@ -3406,14 +3477,7 @@ impl GameRt {
             return false;
         }
         let pipeline = *self.vol_pipeline.get_or_insert_with(|| {
-            let src = format!(
-                "enable wgpu_ray_query;\n{}\n{}\n{}\n{}",
-                include_str!("../backend/pbr.wgsl"),
-                include_str!("../backend/rt_common.wgsl"),
-                include_str!("../backend/rt_trace.wgsl"),
-                include_str!("../backend/rt_volume.wgsl")
-            );
-            gpu.compute_pipeline("rt volume", &src, "volume")
+            gpu.compute_pipeline("rt volume", &volume_source(), "volume")
         });
         let size = std::mem::size_of::<GpuVolFrame>() as u64;
         let buf = *self.vol_buf.get_or_insert_with(|| gpu.create_buffer("rt volume frame", size, BufferUsage::UNIFORM));
@@ -3711,7 +3775,50 @@ fn game_light(d: &ModelDraw, geo: &ModelGeo) -> Vec<[u8; 4]> {
 /// 60 frames): setup, skinning, per-draw loop, scene build, the rest.
 static CPU_PARTS: std::sync::Mutex<([f64; 5], u32)> = std::sync::Mutex::new(([0.0; 5], 0));
 
+thread_local! {
+    /// The frame's CPU steps by name (`SOR_PERF_SLOW_MS`): ms and calls.
+    static STEPS: std::cell::RefCell<Vec<(&'static str, f64, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// `SOR_PERF_SLOW_MS`: a ray-traced frame that takes this long on the CPU
+/// prints its steps.
+fn slow_ms() -> Option<f64> {
+    static MS: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| std::env::var("SOR_PERF_SLOW_MS").ok().and_then(|v| v.parse().ok()))
+}
+
+/// Adds the time since `t` to a step of the slow-frame line.
+pub(crate) fn step_since(name: &'static str, t: std::time::Instant) {
+    if slow_ms().is_none() {
+        return;
+    }
+    let ms = t.elapsed().as_secs_f64() * 1000.0;
+    STEPS.with_borrow_mut(|v| match v.iter_mut().find(|e| e.0 == name) {
+        Some(e) => {
+            e.1 += ms;
+            e.2 += 1;
+        }
+        None => v.push((name, ms, 1)),
+    });
+}
+
+/// Ends the frame's steps: printed when the frame was slow. Steps can lie
+/// inside each other (materials and micromaps inside draws).
+fn steps_frame(t0: std::time::Instant) {
+    let Some(limit) = slow_ms() else { return };
+    let total = t0.elapsed().as_secs_f64() * 1000.0;
+    STEPS.with_borrow_mut(|v| {
+        if total >= limit {
+            v.sort_by(|a, b| b.1.total_cmp(&a.1));
+            let l: Vec<String> = v.iter().filter(|e| e.1 >= 0.5).map(|e| format!("{} {:.1} (x{})", e.0, e.1, e.2)).collect();
+            eprintln!("ray tracing slow frame: {total:.1} ms cpu: {}", l.join(" "));
+        }
+        v.clear();
+    });
+}
+
 fn cpu_part(i: usize, since: &mut std::time::Instant) {
+    step_since(["setup", "skinning", "draws", "build", "rest"][i], *since);
     let now = std::time::Instant::now();
     if let Ok(mut p) = CPU_PARTS.lock() {
         p.0[i] += now.duration_since(*since).as_secs_f64() * 1000.0;

@@ -422,10 +422,14 @@ impl RtScene {
         if self.albedo_sampler.is_none() {
             self.albedo_sampler = Some(gpu.create_sampler(true, true));
         }
+        let at = std::time::Instant::now();
         self.upload_albedo(gpu);
+        super::game::step_since("scene-textures", at);
 
+        let at = std::time::Instant::now();
         self.statics.upload(gpu);
         self.dynamics.upload(gpu);
+        super::game::step_since("scene-meshes", at);
 
         if self.materials_dirty || self.material_buf.is_none() {
             let bytes: &[u8] = bytemuck::cast_slice(&self.materials);
@@ -453,6 +457,7 @@ impl RtScene {
         let (sv, si) = self.statics.buffers();
         let (dv, di) = self.dynamics.buffers();
         let mut builds = Vec::new();
+        let at = std::time::Instant::now();
         for m in self.meshes.values_mut() {
             if m.blas.is_none() {
                 m.blas = Some(gpu.create_blas(&m.desc));
@@ -471,6 +476,8 @@ impl RtScene {
                 m.dirty = false;
             }
         }
+
+        super::game::step_since("make-blas", at);
 
         let mut table = Vec::with_capacity(placed.len().max(1));
         let mut tlas_instances = Vec::with_capacity(placed.len());
@@ -494,7 +501,9 @@ impl RtScene {
         }
         gpu.write_buffer(self.instance_buf.expect("made"), 0, bytes);
 
+        let at = std::time::Instant::now();
         gpu.build_acceleration_structures(&builds, self.tlas.expect("made"), &tlas_instances);
+        super::game::step_since("acceleration", at);
 
         self.stats = SceneStats {
             static_meshes: self.meshes.values().filter(|m| !m.dynamic).count() as u32,

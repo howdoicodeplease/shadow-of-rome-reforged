@@ -52,13 +52,15 @@ pub(crate) enum Part {
     FrameOp,
     /// Post effects (`draw_post`).
     Post,
+    /// High-resolution text and button pictures made (`font`, `prompts`).
+    TextArt,
 }
 
-pub(crate) const PARTS: usize = 21;
+pub(crate) const PARTS: usize = 22;
 const NAMES: [&str; PARTS] = [
     "rhi-flush", "efx", "draw", "tex-get", "upload", "target-tex", "flush", "ensure-target",
     "clamp", "bind", "native-ui", "draw-native", "models-prep", "models-rt", "models-note", "models-encode",
-    "rt-run", "taa", "sky", "frame-op", "post",
+    "rt-run", "taa", "sky", "frame-op", "post", "text-art",
 ];
 
 thread_local! {

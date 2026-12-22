@@ -30,6 +30,7 @@ mod words;
 mod hud;
 
 use std::collections::HashMap;
+use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::Arc;
 
 use ab_glyph::{Font, FontRef, PxScale};
@@ -90,19 +91,68 @@ pub struct HiRes {
     pub texels: Vec<u32>,
 }
 
+/// Something drawn for a game texture on a worker thread. Until it is made
+/// the game's own texture is drawn: making a sheet's copy where it was first
+/// needed held up the first picture after a load.
+pub(crate) enum Made<T> {
+    /// (`None`: not a texture that gets a copy.)
+    Ready(Option<Arc<T>>),
+    Making(Receiver<Option<Arc<T>>>),
+}
+
+impl<T: Send + Sync + 'static> Made<T> {
+    /// `SOR_TEXT_ART_SYNC=1`: made in place, as before.
+    pub(crate) fn start(make: impl FnOnce() -> Option<T> + Send + 'static) -> Self {
+        if std::env::var("SOR_TEXT_ART_SYNC").as_deref() == Ok("1") {
+            let _prof = crate::prof::time(crate::prof::Part::TextArt);
+            return Made::Ready(make().map(Arc::new));
+        }
+        let (tx, rx) = channel();
+        let spawned = std::thread::Builder::new().name("text art".into()).spawn(move || {
+            let t0 = std::time::Instant::now();
+            let r = make().map(Arc::new);
+            if std::env::var_os("SOR_PERF_SLOW_MS").is_some() {
+                eprintln!("text art: made in the background in {:.1} ms", t0.elapsed().as_secs_f64() * 1000.0);
+            }
+            let _ = tx.send(r);
+        });
+        if spawned.is_ok() {
+            Made::Making(rx)
+        } else {
+            Made::Ready(None)
+        }
+    }
+
+    /// The copy, when it is made.
+    pub(crate) fn get(&mut self) -> Option<Arc<T>> {
+        if let Made::Making(rx) = self {
+            match rx.try_recv() {
+                Ok(r) => *self = Made::Ready(r),
+                Err(TryRecvError::Empty) => return None,
+                Err(TryRecvError::Disconnected) => *self = Made::Ready(None),
+            }
+        }
+        match self {
+            Made::Ready(r) => r.clone(),
+            Made::Making(_) => None,
+        }
+    }
+
+    /// Known to have no copy.
+    pub(crate) fn is_none(&self) -> bool {
+        matches!(self, Made::Ready(None))
+    }
+}
+
 /// Recognises font sheets and keeps their high-resolution copies.
 pub struct FontSwap {
     font: FontRef<'static>,
     chars: Vec<(u32, char)>,
-    /// The title menu's word pictures.
-    words: words::WordSwap,
-    /// The arena HUD's words and digits.
-    hud: hud::HudSwap,
     /// The title screen's start line for the device in use (see
     /// [`words::WordSwap::build`]).
     title: Option<String>,
     /// Original texture id -> its copy (`None`: not the font sheet).
-    cache: HashMap<u64, Option<Arc<HiRes>>>,
+    cache: HashMap<u64, Made<HiRes>>,
     debug: bool,
 }
 
@@ -117,8 +167,6 @@ impl FontSwap {
         FontSwap {
             font: FontRef::try_from_slice(FONT_TTF).expect("bundled font"),
             chars: charset(),
-            words: words::WordSwap::new(),
-            hud: hud::HudSwap::new(),
             title: None,
             cache: HashMap::new(),
             debug: std::env::var_os("SOR_FONT_DEBUG").is_some(),
@@ -140,46 +188,51 @@ impl FontSwap {
         // 4-bit letter sheet of the bonus names.
         let hud_psm = matches!(t.tex0.psm(), psm::T8 | psm::T8H) || (t.height == 256 && matches!(t.tex0.psm(), psm::T4 | psm::T4HL | psm::T4HH));
         if t.width == 256 && (t.height == 256 || t.height == 128) && hud_psm {
-            if let Some(c) = self.cache.get(&t.id) {
-                return c.clone();
+            if let Some(c) = self.cache.get_mut(&t.id) {
+                return c.get();
             }
-            let r = match self.words.build(t, self.title.as_deref()) {
-                Some(h) => {
-                    if self.debug {
-                        eprintln!("font: title-menu words at {:#x}", t.tex0.tbp0());
-                    }
-                    Some(h)
+            let words = words::WordSwap::recognise(t);
+            let made = if words || hud::HudSwap::recognise(t).is_some() {
+                if self.debug {
+                    eprintln!("font: {} words at {:#x}", if words { "title-menu" } else { "HUD" }, t.tex0.tbp0());
                 }
-                None => self.hud.build(t).inspect(|_| {
-                    if self.debug {
-                        eprintln!("font: HUD words at {:#x}", t.tex0.tbp0());
+                let (t, title) = (t.clone(), self.title.clone());
+                Made::start(move || {
+                    let r = if words { words::WordSwap::new().build(&t, title.as_deref()) } else { hud::HudSwap::new().build(&t) };
+                    if let (Some(h), Some(dir)) = (&r, std::env::var_os("SOR_FONT_DUMP")) {
+                        // Raw RGBA8 of the copy, for checking it by eye.
+                        let raw: Vec<u8> = h.texels.iter().flat_map(|v| v.to_le_bytes()).collect();
+                        let name = format!("hires_{:x}_{}x{}.rgba", t.tex0.tbp0(), h.width, h.height);
+                        let _ = std::fs::write(std::path::Path::new(&dir).join(name), raw);
                     }
-                }),
-            }
-            .map(Arc::new);
-            if let (Some(h), Some(dir)) = (&r, std::env::var_os("SOR_FONT_DUMP")) {
-                // Raw RGBA8 of the copy, for checking it by eye.
-                let raw: Vec<u8> = h.texels.iter().flat_map(|v| v.to_le_bytes()).collect();
-                let name = format!("hires_{:x}_{}x{}.rgba", t.tex0.tbp0(), h.width, h.height);
-                let _ = std::fs::write(std::path::Path::new(&dir).join(name), raw);
-            }
-            if self.cache.len() > 64 {
-                self.cache.clear();
-            }
-            self.cache.insert(t.id, r.clone());
-            return r;
+                    r
+                })
+            } else {
+                Made::Ready(None)
+            };
+            return self.keep(t.id, made);
         }
         if t.width != 512 || t.height < 3 * CELL_H || !matches!(t.tex0.psm(), psm::T4 | psm::T4HL | psm::T4HH) {
             return None;
         }
-        if let Some(c) = self.cache.get(&t.id) {
-            return c.clone();
+        if let Some(c) = self.cache.get_mut(&t.id) {
+            return c.get();
         }
-        let r = self.build(t).map(Arc::new);
+        let sheet = t.clone();
+        self.keep(t.id, Made::start(move || FontSwap::new().build(&sheet)))
+    }
+
+    /// Remembers a sheet's copy. A full cache drops the textures that have
+    /// none first, so an area change does not make the sheets again.
+    fn keep(&mut self, id: u64, mut made: Made<HiRes>) -> Option<Arc<HiRes>> {
         if self.cache.len() > 64 {
-            self.cache.clear();
+            self.cache.retain(|_, m| !m.is_none());
+            if self.cache.len() > 32 {
+                self.cache.clear();
+            }
         }
-        self.cache.insert(t.id, r.clone());
+        let r = made.get();
+        self.cache.insert(id, made);
         r
     }
 

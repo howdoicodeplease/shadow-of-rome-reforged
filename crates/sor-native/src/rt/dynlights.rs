@@ -91,6 +91,17 @@ pub fn set_dyn_shadows_full(on: bool) {
     DYN_FULL.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// The dynamic lights' shader source (all entry points).
+pub(super) fn source() -> String {
+    format!(
+        "enable wgpu_ray_query;\n{}\n{}\n{}\n{}",
+        include_str!("../backend/pbr.wgsl"),
+        include_str!("../backend/rt_common.wgsl"),
+        include_str!("../backend/rt_trace.wgsl"),
+        include_str!("../backend/rt_dyn.wgsl")
+    )
+}
+
 pub fn dyn_shadows_full() -> bool {
     match std::env::var("SOR_DYN_SHADOWS").as_deref() {
         Ok("full") | Ok("1") => true,
@@ -564,20 +575,11 @@ impl GameRt {
                 i
             }
         };
-        let src = || {
-            format!(
-                "enable wgpu_ray_query;\n{}\n{}\n{}\n{}",
-                include_str!("../backend/pbr.wgsl"),
-                include_str!("../backend/rt_common.wgsl"),
-                include_str!("../backend/rt_trace.wgsl"),
-                include_str!("../backend/rt_dyn.wgsl")
-            )
-        };
         let full = dyn_shadows_full();
         let pipeline = if full {
-            *self.dynl.pipeline.get_or_insert_with(|| gpu.compute_pipeline("rt dynamic lights", &src(), "dyn_lights"))
+            *self.dynl.pipeline.get_or_insert_with(|| gpu.compute_pipeline("rt dynamic lights", &source(), "dyn_lights"))
         } else {
-            *self.dynl.resolve_pipeline.get_or_insert_with(|| gpu.compute_pipeline("rt dynamic lights resolve", &src(), "dyn_resolve"))
+            *self.dynl.resolve_pipeline.get_or_insert_with(|| gpu.compute_pipeline("rt dynamic lights resolve", &source(), "dyn_resolve"))
         };
         let half = if full {
             None
@@ -601,7 +603,7 @@ impl GameRt {
                     i
                 }
             };
-            let hp = *self.dynl.half_pipeline.get_or_insert_with(|| gpu.compute_pipeline("rt dynamic lights half", &src(), "dyn_half"));
+            let hp = *self.dynl.half_pipeline.get_or_insert_with(|| gpu.compute_pipeline("rt dynamic lights half", &source(), "dyn_half"));
             Some((hi, hs, hp))
         };
         let fsize = std::mem::size_of::<GpuVolFrame>() as u64;
