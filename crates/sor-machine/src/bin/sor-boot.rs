@@ -614,6 +614,20 @@ fn main() {
                 let b = m.ram.rd(0x4ea16d);
                 w8(m, 0x4ea16d, b | 0x08);
                 println!("TRAVEL f{f}: exit to the map requested (scenario {:?})", sc);
+                // SOR_TRAVEL_EARLY=N: the PC answers at once (travel::exit_to_map).
+                if let (Some(n), Some(h)) = (std::env::var("SOR_TRAVEL_EARLY").ok().and_then(|v| v.parse::<usize>().ok()), &travel_h) {
+                    match sor_machine::travel::exit_to_map(m, h) {
+                        Some(r) => {
+                            for (i, p) in r.places.iter().enumerate() {
+                                println!("TRAVEL EARLY f{f} {i}: {:03x} \"{}\"{}", p.area, p.name, if p.here { " (here)" } else { "" });
+                            }
+                            if let Some(p) = r.places.get(n) {
+                                sor_machine::travel::pick(h, p.area);
+                            }
+                        }
+                        None => println!("TRAVEL EARLY f{f}: no map asked for"),
+                    }
+                }
             }
             if let Some((_, sc, n)) = travel_here.filter(|t| t.0 == f) {
                 m.ram.wr(0x552b30, sc as u8);

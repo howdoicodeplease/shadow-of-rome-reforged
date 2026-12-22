@@ -266,7 +266,7 @@ impl CallHook for Hook {
                         let at = (0..num as u32).find(|&i| g.read_u16(list + i * AREA_ROW) == to);
                         if let Some(i) = at {
                             g.write_u16(this + CUR, i as u16);
-                            c.notes.push(format!("[travel] from the hub to {to:03x}\n"));
+                            c.notes.push(format!("[travel] picked on the PC map: {to:03x}, no map screen\n"));
                             c.hold = false;
                             g.write_u8(this + RNO1, 2);
                             g.write_u8(this + RNO2, 0);
@@ -355,6 +355,8 @@ const BUSY: u32 = 0x4000_0000 | 0x0100_0000 | 0x800;
 const AREA_STEP: u32 = 0x004e_a0d0 + 0x35;
 const EXIT_MODE: u32 = 0x004b_e2f8;
 const NEXT_AREA: u32 = 0x004b_e2ea;
+/// `classGAME_TASK` step (1 = in an area).
+const GAME_RNO: u32 = 0x004c_45b0;
 
 /// The travel map the player can open where they stand: in a hub area
 /// (one the map itself offers at this point of the story, as a free
@@ -380,13 +382,58 @@ pub fn here(m: &mut crate::Machine) -> Option<Request> {
     if sel0 >= 0 {
         return None;
     }
+    let num = list_len(g, list);
+    let places = places(g, list, num as usize);
+    let cursor = places.iter().position(|p| p.here)?;
+    Some(Request { places, cursor })
+}
+
+/// The game has just asked for its map (an exit event set exit mode 5/0
+/// and the leave flag) and has not left the area yet: the places it will
+/// offer, so the host can show the map at once instead of after the
+/// game's fade out. `None` for a story trip, in [`Mode::Original`], or
+/// when a trip is already picked.
+pub fn exit_to_map(m: &mut crate::Machine, ctl: &Handle) -> Option<Request> {
+    if mode() != Mode::Menu || ctl.lock().ok()?.pending.is_some() {
+        return None;
+    }
+    let mut g = crate::debug::RamGuest(&mut m.ram);
+    let g: &mut dyn Guest = &mut g;
+    if g.read_u8(EXIT_MODE) != 5
+        || g.read_u8(EXIT_MODE + 1) != 0
+        || g.read_u16(NEXT_AREA) != 0xffff
+        || g.read_u32(AREA_FLAGS) & 0x800 == 0
+        || g.read_u8(GAME_RNO) != 1
+    {
+        return None;
+    }
+    let scen = g.read_u16(SCENARIO);
+    let (list, sel0, _) = set_for(g, scen)?;
+    if sel0 >= 0 {
+        return None;
+    }
+    let num = list_len(g, list);
+    let places = places(g, list, num as usize);
+    let cursor = places.iter().position(|p| p.here).unwrap_or(0);
+    Some(Request { places, cursor })
+}
+
+fn list_len(g: &mut dyn Guest, list: u32) -> u32 {
     let mut num = 0;
     while num < 32 && g.read_u16(list + num * AREA_ROW) != 4095 {
         num += 1;
     }
-    let places = places(g, list, num as usize);
-    let cursor = places.iter().position(|p| p.here)?;
-    Some(Request { places, cursor })
+    num
+}
+
+/// Picks the place for a map the game asked for but the host already
+/// answered ([`exit_to_map`]): the task takes it at once, as after [`go`],
+/// without leaving again (the game is already on its way).
+pub fn pick(ctl: &Handle, area: u16) {
+    if let Ok(mut c) = ctl.lock() {
+        c.pending = Some(area);
+        c.notes.push(format!("[travel] map answered early: {area:03x}\n"));
+    }
 }
 
 /// Leaves for `area` (one of [`here`]'s places) the way the game leaves

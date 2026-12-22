@@ -592,7 +592,8 @@ impl Game {
             && self.modern.photo.is_none()
             && !self.menus.active(self.ticks)
             && !self.loading_was
-            && self.loading_alpha == 0.0;
+            && self.loading_alpha == 0.0
+            && !self.travel_menu.showing();
         p.step = match p.step {
             PicStep::Wait if self.ticks >= p.next && clear => match (self.gpu.as_mut(), self.picture.clone()) {
                 (Some(gpu), Some(tex)) => {

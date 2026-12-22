@@ -366,6 +366,10 @@ struct Game {
     /// The tick a trip picked in the hub was asked for (the picture is
     /// held until the game's map step takes it, at most `HUB_WAIT`).
     hub_since: Option<u64>,
+    /// An exit's request for the map was already shown (once per request).
+    early_done: bool,
+    /// Pointer position (window pixels), for the travel map.
+    travel_pointer: (f32, f32),
     ui_shown: UiShown,
     /// After the settings menu closes, the pad stays neutral until every
     /// button is let go, so the key that closed it does not reach the game.
@@ -734,6 +738,8 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         hub_tap: 0,
         hub_open: false,
         hub_since: None,
+        early_done: false,
+        travel_pointer: (0.0, 0.0),
         ui_shown: UiShown::Nothing,
         hold_pad: false,
         options_from_pause: false,
@@ -2952,28 +2958,32 @@ impl Game {
         let Some(h) = self.travel_hook.clone() else { return false };
         // Opened in the hub: only where the game allows it, now.
         let mut hub = None;
-        if std::mem::take(&mut self.hub_open) && !self.travel_menu.active() && !self.settings.open && !self.recap.active() {
+        if std::mem::take(&mut self.hub_open) && !self.travel_menu.showing() && !self.settings.open && !self.recap.active() {
             match self.boot.machine().and_then(sor_machine::travel::here) {
                 Some(r) => hub = Some(r),
                 None => println!("reforged: travel map: not here (outdoors in the hub only)"),
             }
         }
         let mut go = None;
+        let mut pick = None;
         let Ok(mut c) = h.lock() else { return false };
         for n in c.notes.drain(..) {
             print!("reforged: {n}");
         }
         if let Some(a) = self.travel_menu.take_answer() {
-            if a.hub {
-                go = a.area;
-            } else {
-                c.answer = Some(a.answer);
+            use crate::travel_menu::Kind;
+            match a.kind {
+                Kind::Hub => go = a.area,
+                // An exit's map answered before the game's fade out: the
+                // game is leaving anyway, so staying reloads the place left.
+                Kind::Early => pick = if a.answer == sor_machine::travel::Answer::Stay { a.here } else { a.area },
+                Kind::Game => c.answer = Some(a.answer),
             }
         }
         if hub.is_some() {
             c.pending = None;
         }
-        if go.is_some() {
+        if go.is_some() || pick.is_some() {
             self.hub_since = Some(self.ticks);
         }
         if c.pending.is_none() {
@@ -2986,16 +2996,40 @@ impl Game {
         }
         // From a trip picked in the hub until the game's own map step
         // takes it, the picture stays (no fade-out).
-        let hold = c.hold || self.travel_menu.active() || hub.is_some() || go.is_some() || c.pending.is_some();
+        let hold = c.hold || self.travel_menu.active() || hub.is_some() || go.is_some() || pick.is_some() || c.pending.is_some();
         let open = if c.answer.is_none() && !self.travel_menu.active() { c.open.clone() } else { None };
         drop(c);
         if let (Some(area), Some(m)) = (go, self.boot.machine()) {
             sor_machine::travel::go(m, &h, area);
         }
-        let open = match hub {
-            Some(r) => {
+        if let Some(area) = pick {
+            sor_machine::travel::pick(&h, area);
+        }
+        // An exit just asked for the map: show it now, before the game's
+        // fade out (the game waits; the pick goes to its map step).
+        let mut early = None;
+        if hub.is_none() && open.is_none() && !self.travel_menu.showing() {
+            let asked = self.boot.machine().and_then(|m| sor_machine::travel::exit_to_map(m, &h));
+            if asked.is_none() {
+                self.early_done = false;
+            } else if !self.early_done {
+                self.early_done = true;
+                early = asked;
+            }
+        }
+        let opened = match (hub, early) {
+            (Some(r), _) => Some((r, crate::travel_menu::Kind::Hub)),
+            (None, Some(r)) => Some((r, crate::travel_menu::Kind::Early)),
+            _ => None,
+        };
+        let open = match opened {
+            Some((r, kind)) => {
                 self.travel_menu.language = self.display.language;
-                self.travel_menu.open_hub(r);
+                if kind == crate::travel_menu::Kind::Hub {
+                    self.travel_menu.open_hub(r);
+                } else {
+                    self.travel_menu.open_early(r);
+                }
                 self.set_capture(false);
                 self.ui_shown = UiShown::Nothing;
                 self.travel_hold = true;
@@ -3389,6 +3423,12 @@ impl Game {
             self.loading_play_since = Some(self.ticks);
         }
         let in_play = self.loading_play_since.is_some_and(|t| self.ticks.saturating_sub(t) >= LOADING_PLAY_TICKS);
+        // A trip picked on the travel map: the map stays up (no loading
+        // card) until the place picked is on screen.
+        if self.travel_menu.travelling() {
+            let left = self.boot.machine().is_some_and(|m| !sor_machine::transition::travel(m).in_area);
+            self.travel_menu.trip_update(left, playing && !self.travel.active && !self.travel_hold);
+        }
         // An area change takes a couple of seconds of game time (~135
         // ticks measured, fewer seen with fast transitions). A loading
         // signal that stays on for much longer while the game runs on is
@@ -3403,7 +3443,7 @@ impl Game {
         let too_long = self.loading_between_since.is_some_and(|t| self.ticks.saturating_sub(t) >= LOADING_SIGNAL_TICKS);
         let loading = if let Some(what) = self.start_card.what() {
             Some(what)
-        } else if signal && !in_play && !too_long {
+        } else if signal && !in_play && !too_long && !self.travel_menu.travelling() {
             Some("Loading")
         } else {
             None
@@ -3429,7 +3469,7 @@ impl Game {
             UiShown::Panel(w, h)
         } else if self.recap.active() {
             UiShown::Recap(w, h)
-        } else if self.travel_menu.active() {
+        } else if self.travel_menu.showing() {
             UiShown::Travel(w, h)
         } else if (self.menus.options_active(self.ticks) && self.controls.original_options) || (self.menus.pause_active(self.ticks) && !self.menus.pause_screen_open(self.ticks)) {
             UiShown::Strip(w, h)
@@ -3601,7 +3641,7 @@ impl Game {
                 break;
             }
             let behind = self.gpu.as_ref().is_some_and(|g| g.rt.pending() > 2);
-            if behind || self.boot.state != RunState::Running || self.start_card.fresh() {
+            if behind || self.boot.state != RunState::Running || self.start_card.fresh() || self.travel_menu.active() {
                 break;
             }
             self.sound_out.set_discard(true);
@@ -4460,6 +4500,23 @@ impl ApplicationHandler for Game {
                     self.apply_settings(fx);
                     return;
                 }
+                // The travel map: a left click travels to the place under
+                // the pointer, a right click stays; the game never sees them.
+                if self.travel_menu.showing() {
+                    if self.travel_menu.active() && pressed {
+                        let (x, y) = self.travel_pointer;
+                        let closed = match button {
+                            MouseButton::Left => self.travel_menu.click(x, y),
+                            MouseButton::Right => self.travel_menu.back(),
+                            _ => false,
+                        };
+                        if closed {
+                            self.hold_pad = true;
+                            self.take_travel();
+                        }
+                    }
+                    return;
+                }
                 if pressed && button == MouseButton::Left && self.debug.open {
                     if let Some(gpu) = &self.gpu {
                         let r = gpu.settings.picture_rect(gpu.config.width, gpu.config.height);
@@ -4523,6 +4580,8 @@ impl ApplicationHandler for Game {
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
+                self.travel_pointer = (position.x as f32, position.y as f32);
+                self.travel_menu.hover(position.x as f32, position.y as f32);
                 self.debug.mouse_moved(position.x as f32, position.y as f32);
                 self.lobby_ui.pointer(Some((position.x as f32, position.y as f32)));
                 let mut ctx = Ctx { display: &mut self.display, controls: &mut self.controls, pad: &mut self.gamepads.opts, device: self.device };
