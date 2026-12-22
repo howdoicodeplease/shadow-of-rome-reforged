@@ -291,9 +291,52 @@ pub(crate) fn is_cut(prev: &Mat4, cur: &Mat4) -> bool {
     if !trace.is_finite() || trace < 1.0 + 2.0 * 45f32.to_radians().cos() {
         return true;
     }
+    // How far the eye moved. The translation of `m` is not that: `m` turns
+    // about the frame's origin, so a camera orbiting the player far from
+    // the world's origin "moved" by distance x angle, and a quick turn in
+    // the arena (10 degrees a frame) counted as a cut every frame, which
+    // threw away the anti-aliasing history (DLSS/TAA reset each frame:
+    // a soft, swimming picture while turning). SOR_TAA_CUT=old = that.
+    if !cut_old() {
+        if let (Some(a), Some(b)) = (eye(prev), eye(cur)) {
+            let d = [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+            return (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt() > CUT_MOVE;
+        }
+    }
     let w = if m[3][3].abs() > 1e-6 { m[3][3] } else { 1.0 };
     let t = [m[3][0] / w, m[3][1] / w, m[3][2] / w];
     (t[0] * t[0] + t[1] * t[1] + t[2] * t[2]).sqrt() > CUT_MOVE
+}
+
+fn cut_old() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("SOR_TAA_CUT").is_ok_and(|v| v.trim() == "old"))
+}
+
+/// The eye of a perspective screen matrix (row vectors): the one point
+/// whose x, y and w all come out 0. `None` without perspective.
+fn eye(ws: &Mat4) -> Option<[f32; 3]> {
+    // p . col_c + row3_c = 0 for c in x, y, w: A^T p = b.
+    let cols = [0usize, 1, 3];
+    let a: [[f64; 3]; 3] = std::array::from_fn(|j| std::array::from_fn(|i| f64::from(ws[i][cols[j]])));
+    let b: [f64; 3] = std::array::from_fn(|j| -f64::from(ws[3][cols[j]]));
+    let det = |m: &[[f64; 3]; 3]| {
+        m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+    };
+    let d = det(&a);
+    // Scale-aware singularity test (no perspective: the w column is constant).
+    let norm: f64 = a.iter().flatten().map(|x| x.abs()).fold(0.0, f64::max);
+    if !d.is_finite() || d.abs() <= 1e-9 * norm.powi(3) {
+        return None;
+    }
+    let p: [f64; 3] = std::array::from_fn(|k| {
+        let mut m = a;
+        for (r, row) in m.iter_mut().enumerate() {
+            row[k] = b[r];
+        }
+        det(&m) / d
+    });
+    p.iter().all(|x| x.is_finite()).then(|| p.map(|x| x as f32))
 }
 
 const SHADER: &str = r#"
@@ -1336,7 +1379,7 @@ impl Renderer {
         };
         self.taa.t_dlss = Some(now);
         let f = f.max(1e-4);
-        dlss_log(|| format!("dlss frame {} src {src:#x} now {now:.3} f {f:.3} jitter {:?} reset {} zkey {:#x} render {render:?}", self.frame, self.taa.jitter_px, self.taa.reset, self.taa.motion[&mkey].zkey));
+        dlss_log(|| format!("dlss frame {} src {src:#x} replay {:?} now {now:.3} f {f:.3} jitter {:?} reset {} cuts {} mv_scale {:?} base {base:?} zkey {:#x} render {render:?} out {out:?}", self.frame, self.replay_alpha(), self.taa.jitter_px, self.taa.reset, self.taa.cuts, [k[0] * f, k[1] * f], self.taa.motion[&mkey].zkey));
         let m = &self.taa.motion[&mkey];
         let depth = self.depths.get(&m.zkey).ok_or("no depth buffer for the frame")?;
         let color = self.targets[&src].tex.create_view(&Default::default());
@@ -1459,6 +1502,26 @@ mod tests {
         let mut m = ident();
         m[3] = [3000.0, 0.0, 0.0, 1.0];
         assert!(is_cut(&ident(), &m));
+    }
+
+    #[test]
+    fn an_orbit_far_from_the_origin_is_not_a_cut() {
+        // Camera 300 units from a player 5000 units from the world's
+        // origin, turning 10 degrees about the player in one frame.
+        let proj: Mat4 = [[300.0, 0.0, 0.0, 0.0], [0.0, 300.0, 0.0, 0.0], [2048.0, 2048.0, 1.0, 1.0], [0.0, 0.0, -1.0, 0.0]];
+        let view = |deg: f32| {
+            let v = sor_native::interp::View {
+                pos: [5000.0 + 300.0 * deg.to_radians().sin(), 100.0, 5000.0 - 300.0 * deg.to_radians().cos()],
+                target: [5000.0, 50.0, 5000.0],
+                up: [0.0, 1.0, 0.0],
+            };
+            sor_native::interp::mul(&sor_native::interp::look_at(&v).unwrap(), &proj)
+        };
+        assert!(!is_cut(&view(0.0), &view(10.0)));
+        assert!(!is_cut(&view(0.0), &view(40.0)));
+        assert!(is_cut(&view(0.0), &view(90.0)), "a big turn still is");
+        let e = eye(&view(0.0)).unwrap();
+        assert!((e[0] - 5000.0).abs() < 0.5 && (e[1] - 100.0).abs() < 0.5 && (e[2] - 4700.0).abs() < 0.5, "{e:?}");
     }
 
     #[test]
