@@ -801,6 +801,9 @@ pub struct GameRt {
     /// The frame's skinned-position maps, kept (emptied) for the next
     /// frame so they keep their room (`SOR_RT_ONE_COPY`).
     skinned_spare: (HashMap<u64, u32>, HashMap<(u64, u32), std::sync::Arc<Skinned>>),
+    /// This frame is an in-between frame drawn at this alpha between the
+    /// last two game frames (`set_between`; None: a game frame).
+    between: Option<f32>,
     /// Detailed crowd stand-ins (F1 "Crowd in ray tracing"): bank poses by
     /// id, this frame's people by (instance, j), and each (mesh, pose)'s
     /// geometry in person space, made once.
@@ -1542,6 +1545,7 @@ impl GameRt {
             albedo: AlbedoStore::default(),
             prev_skinned: HashMap::new(),
             skinned_spare: (HashMap::new(), HashMap::new()),
+            between: None,
             crowd_poses: HashMap::new(),
             crowd_people: HashMap::new(),
             crowd_bank: HashMap::new(),
@@ -1727,6 +1731,13 @@ impl GameRt {
     /// The prepass draws with it (so depths match the picture's and the
     /// composite lines up), and the path tracer hands it to Ray
     /// Reconstruction. Motion stays jitter-free.
+    /// The frame about to be collected is an in-between frame at `alpha`
+    /// (the newest game frame's draws with joints lerped from the game
+    /// frame before), or a game frame (None).
+    pub fn set_between(&mut self, alpha: Option<f32>) {
+        self.between = alpha;
+    }
+
     pub fn set_jitter(&mut self, jitter: [f32; 2]) {
         self.jitter = if rt_jitter_on() && jitter.iter().all(|v| v.is_finite()) { jitter } else { [0.0; 2] };
     }
@@ -2580,7 +2591,14 @@ impl GameRt {
             // Draws skinned last frame with the same inputs come from the
             // cache (`SOR_RT_DRAW_CACHE`); the rest are skinned below.
             let cache_on = draw_cache_on();
-            self.skin_frame += 1;
+            // An in-between frame reads the cache but leaves it as the game
+            // frame left it (`SOR_RT_BETWEEN_KEEP`): its lerped draws would
+            // only push out the game frame's, which the next game frame
+            // mostly draws again (each in-between made it skin every part).
+            let keep = self.between.is_some() && between_keep_on();
+            if !keep {
+                self.skin_frame += 1;
+            }
             let now_f = self.skin_frame;
             let empty: std::sync::Arc<Skinned> = std::sync::Arc::new(Default::default());
             let mut out: Vec<Option<std::sync::Arc<Skinned>>> = Vec::with_capacity(jobs.len());
@@ -2594,7 +2612,9 @@ impl GameRt {
                 let k = if cache_on { skin_key(d, fill) } else { 0 };
                 if cache_on {
                     if let Some(e) = self.skin_cache.get_mut(&k) {
-                        e.1 = now_f;
+                        if !keep {
+                            e.1 = now_f;
+                        }
                         out.push(Some(std::sync::Arc::clone(&e.0)));
                         continue;
                     }
@@ -2621,14 +2641,17 @@ impl GameRt {
             };
             for ((i, k, mesh), s) in slots.into_iter().zip(done) {
                 let s = std::sync::Arc::new(s);
-                if cache_on {
+                if cache_on && !keep {
                     self.skin_cache.insert(k, (std::sync::Arc::clone(&s), now_f, mesh));
                 }
                 out[i] = Some(s);
             }
             drop(jobs);
-            // Only this frame's draws are kept.
-            self.skin_cache.retain(|_, e| e.1 == now_f);
+            // Only this frame's draws are kept (an in-between keeps the
+            // game frame's).
+            if !keep {
+                self.skin_cache.retain(|_, e| e.1 == now_f);
+            }
             out.into_iter().map(|s| s.expect("skinned above"))
         };
         cpu_part(1, &mut lap);
@@ -4527,6 +4550,14 @@ fn par_draws_on() -> bool {
 fn skin_all(d: &ModelDraw, g: &ModelGeo, fill: bool) -> Skinned {
     let (rv, pv) = skin_model(d, g);
     (rv, pv, if fill { game_light(d, g) } else { Vec::new() })
+}
+
+/// `SOR_RT_BETWEEN_KEEP`, on by default: an in-between frame uses the skin
+/// cache but neither adds to it nor drops the game frame's entries. `=0`:
+/// as a game frame (the old way).
+fn between_keep_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOR_RT_BETWEEN_KEEP").map_or(true, |v| v.trim() != "0"))
 }
 
 /// `SOR_RT_DRAW_CACHE`, on by default: a model draw whose inputs match one

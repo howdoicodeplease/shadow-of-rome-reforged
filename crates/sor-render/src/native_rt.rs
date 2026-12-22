@@ -693,6 +693,7 @@ impl Renderer {
         let jitter = if self.taa.active() { self.taa.jitter() } else { [0.0; 2] };
         let rt = self.scene.rt.as_mut().expect("enabled");
         rt.set_jitter(jitter);
+        rt.set_between(self.replay.alpha);
         rt.set_wetness(wet);
         rt.set_dynamic_lights(dyn_mode);
         rt.set_fire_flicker(flicker);
