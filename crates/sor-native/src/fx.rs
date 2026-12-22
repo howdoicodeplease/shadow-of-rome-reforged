@@ -79,6 +79,9 @@ pub enum FxDraw {
     /// combat effects of `classEFFECT`), with the GS write state the
     /// [`FxDraw::Triangles`] form has no room for.
     Screen(ScreenDraw),
+    /// A fire's smoke as lit balls ([`crate::smoke`]); it has no triangles
+    /// of its own (`prep_more` makes them).
+    Smoke(crate::smoke::SmokeDraw),
 }
 
 /// See [`FxDraw::Screen`].
@@ -134,6 +137,7 @@ impl FxDraw {
             FxDraw::Triangles { camera, .. } => camera,
             FxDraw::Strip(d) => &mut d.camera,
             FxDraw::Screen(d) => &mut d.camera,
+            FxDraw::Smoke(d) => &mut d.camera,
         }
     }
 
@@ -143,6 +147,7 @@ impl FxDraw {
             FxDraw::Triangles { camera, .. } => *camera,
             FxDraw::Strip(d) => d.camera,
             FxDraw::Screen(d) => d.camera,
+            FxDraw::Smoke(d) => d.camera,
         }
     }
 
@@ -152,6 +157,7 @@ impl FxDraw {
             FxDraw::Triangles { material, .. } => *material,
             FxDraw::Strip(d) => d.material,
             FxDraw::Screen(d) => d.material,
+            FxDraw::Smoke(d) => d.material,
         }
     }
 
@@ -188,6 +194,7 @@ impl FxDraw {
             FxDraw::Triangles { gs_alpha, .. } => *gs_alpha,
             FxDraw::Strip(d) => d.gs_alpha,
             FxDraw::Screen(d) => d.gs_alpha,
+            FxDraw::Smoke(_) => None,
         }
     }
 
@@ -197,6 +204,7 @@ impl FxDraw {
             FxDraw::Triangles { material, .. } => material,
             FxDraw::Strip(d) => &mut d.material,
             FxDraw::Screen(d) => &mut d.material,
+            FxDraw::Smoke(d) => &mut d.material,
         }
     }
 
@@ -215,6 +223,7 @@ impl FxDraw {
             FxDraw::Triangles { verts, .. } => out.extend_from_slice(verts),
             FxDraw::Strip(d) => strip_triangles(d, out),
             FxDraw::Screen(d) => out.extend_from_slice(&d.verts),
+            FxDraw::Smoke(_) => {}
         }
     }
 }

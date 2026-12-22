@@ -178,7 +178,7 @@ fn model_src_material(persist: bool) -> String {
 /// The shaders made when something is first drawn, those of an area's first
 /// picture first: got ready while the title shows instead.
 fn warm_shaders(persist: bool) -> Vec<rhi_dx12::shader::WarmShader> {
-    use crate::prep_more::{DECAL_WGSL, FX_WGSL};
+    use crate::prep_more::{DECAL_WGSL, FX_WGSL, SMOKE_WGSL};
     use rhi_dx12::shader::WarmShader;
     use std::borrow::Cow;
     use Stage::{Fragment as F, Vertex as V};
@@ -194,7 +194,7 @@ fn warm_shaders(persist: bool) -> Vec<rhi_dx12::shader::WarmShader> {
         v.push((crate::prep_shadows::SHADOW_WGSL.into(), F, e.into()));
     }
     v.push((model.into(), F, "fs_mask".into()));
-    for src in [FX_WGSL, crate::gs::GS_WGSL, DECAL_WGSL] {
+    for src in [FX_WGSL, crate::gs::GS_WGSL, DECAL_WGSL, SMOKE_WGSL] {
         v.push((src.into(), V, "vs".into()));
         v.push((src.into(), F, "fs".into()));
     }

@@ -187,6 +187,8 @@ pub(crate) fn rhi_wanted() -> bool {
 mod fx;
 #[path = "native_efx.rs"]
 pub(crate) mod efx;
+#[path = "native_smoke.rs"]
+pub(crate) mod smoke;
 #[path = "native_water.rs"]
 mod water;
 #[path = "native_foliage.rs"]

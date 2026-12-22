@@ -309,6 +309,7 @@ impl Renderer {
     /// each RT point (after the 3D scene), with that point's GS context.
     pub(crate) fn embers_run(&mut self, enc: &mut gpu::CommandEncoder, b: &mut Batch, ctx: &NativeCtx, mem: &LocalMemory) {
         self.fixtures_note_camera();
+        self.smoke_note_camera();
         if !embers_on() {
             if !self.embers.sparks.is_empty() {
                 self.embers = Embers::default();

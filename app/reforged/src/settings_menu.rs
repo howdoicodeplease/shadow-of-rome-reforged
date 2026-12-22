@@ -345,6 +345,8 @@ pub(crate) enum Item {
     BloodPools,
     /// Blood on the ground realistic / original (`Display::blood_decals`).
     BloodLook,
+    /// Smoke over fires realistic / original (`Display::smoke_realistic`).
+    SmokeLook,
     /// Sand footprints on / off (`Display::world.footprints`).
     Footprints,
     /// Dust puffs on / off (`Display::world.dust`).
@@ -644,7 +646,7 @@ fn group_of(tab: usize, item: Item) -> Option<&'static str> {
             ToneMapping | AutoExposure | Hdr | HdrBrightness => "Light and colour",
             Fog | Sky | VolumetricLight | CloudShadows | DriftingMist => "Atmosphere",
             MotionBlur3d | LensDof | LensFocus | LensGlare | Chromatic | Vignette => "Camera",
-            Textures | TextureEdges | DrawDistance | ShadowOverlap | BloodPools | BloodLook | Footprints | Dust | WetSurfaces | Foliage => "World",
+            Textures | TextureEdges | DrawDistance | ShadowOverlap | BloodPools | BloodLook | SmokeLook | Footprints | Dust | WetSurfaces | Foliage => "World",
             FxPreset | FullFont | Effect(_) | Strength(_) => "Effects",
             GameFx(_) => "Game effects",
             _ => return None,
@@ -1050,6 +1052,7 @@ fn gfx_preset_sets(item: Item) -> bool {
             | Foliage
             | BloodPools
             | BloodLook
+            | SmokeLook
             | Footprints
             | Dust
             | WetSurfaces
@@ -1088,7 +1091,7 @@ fn base_items_all(tab: usize) -> Vec<Item> {
     use Item::*;
     match tab {
         0 => {
-            let mut v = vec![Header("Screen"), Mode, Resolution, Aspect, HudArea, Shape2d, Fov, Cutscenes, Menus, TitleScreen, PauseScreen, Movies, Text, HudRenderer, HudStyle, TextureSource, Fps, FpsGraph, FpsCap, VSync, Inbetween, FrameTiming, KeepSpeed, Renderer3d, Meshlets, Header("Ray tracing"), RayTracing, RayTracingStyle, PathTracing, RayReconstruction, Parallax, Materials, EyeGloss, Sweat, SkinBlood, StrandHair, HdModels, AgrippaLook, OctavianusLook, Header("Anti-aliasing"), AntiAliasing, Upscaling, Sharpening, Header("Light and colour"), ToneMapping, AutoExposure, Fog, VolumetricLight, CloudShadows, Hdr, HdrBrightness, Header("World"), DrawDistance, ShadowOverlap, Bodies, BloodPools, BloodLook, Footprints, Dust, WetSurfaces];
+            let mut v = vec![Header("Screen"), Mode, Resolution, Aspect, HudArea, Shape2d, Fov, Cutscenes, Menus, TitleScreen, PauseScreen, Movies, Text, HudRenderer, HudStyle, TextureSource, Fps, FpsGraph, FpsCap, VSync, Inbetween, FrameTiming, KeepSpeed, Renderer3d, Meshlets, Header("Ray tracing"), RayTracing, RayTracingStyle, PathTracing, RayReconstruction, Parallax, Materials, EyeGloss, Sweat, SkinBlood, StrandHair, HdModels, AgrippaLook, OctavianusLook, Header("Anti-aliasing"), AntiAliasing, Upscaling, Sharpening, Header("Light and colour"), ToneMapping, AutoExposure, Fog, VolumetricLight, CloudShadows, Hdr, HdrBrightness, Header("World"), DrawDistance, ShadowOverlap, Bodies, BloodPools, BloodLook, SmokeLook, Footprints, Dust, WetSurfaces];
             // Upscaled texture set, first in World (its own line, so other rows' edits merge).
             // One row per enemy/NPC with an imported model.
             if let Some(i) = v.iter().position(|x| matches!(x, OctavianusLook)) {
@@ -2379,6 +2382,11 @@ impl SettingsMenu {
             }
             Item::Footprints => {
                 d.world.footprints = !d.world.footprints;
+                fx.rt = true;
+            }
+            Item::SmokeLook => {
+                d.smoke_realistic = !d.smoke_realistic;
+                sor_machine::native::lights::set_enabled(d.fire_lights_read());
                 fx.rt = true;
             }
             Item::BloodLook => {
@@ -4441,6 +4449,7 @@ fn save(item: Item, ctx: &mut Ctx) {
         | Item::SkinBlood
         | Item::StrandHair
         | Item::BloodLook
+        | Item::SmokeLook
         | Item::Footprints
         | Item::Dust
         | Item::WetSurfaces
@@ -4599,6 +4608,7 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::StrandHair => "Strand hair".into(),
         Item::Footprints => "Footprints in sand".into(),
         Item::BloodLook => "Blood look".into(),
+        Item::SmokeLook => "Smoke look".into(),
         Item::Dust => "Dust".into(),
         Item::WetSurfaces => "Wet surfaces".into(),
         Item::VolumetricLight => "Volumetric light".into(),
@@ -4889,6 +4899,7 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         Item::SkinBlood => ["Off", "Light", "Heavy"][d.skin_blood.min(2) as usize].into(),
         Item::StrandHair => if d.strand_hair { "On" } else { "Off" }.into(),
         Item::Footprints => if d.world.footprints { "On" } else { "Off" }.into(),
+        Item::SmokeLook => if d.smoke_realistic { "Realistic" } else { "Original" }.into(),
         Item::BloodLook => if d.blood_decals { "Realistic" } else { "Original" }.into(),
         Item::Dust => if d.world.dust { "On" } else { "Off" }.into(),
         Item::WetSurfaces => ["Off", "Damp", "Puddles", "Rain"][d.world.wet.min(3) as usize].into(),
@@ -5118,6 +5129,7 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::OctavianusLook => "Female draws Octavianus as a woman in every outfit: a remade figure and face on the same skeleton and animations, with a Roman hairstyle (mods\\octavianus-female). Male is the game's Octavianus. Models you imported (Game > Modding > Import character model) follow. Only the picture changes; the story, voice and gameplay stay as they are. Native renderer only.".into(),
         Item::HdModels => "Draws the high-detail versions of characters and props that mods bring (remade models in a mod's hd-models folder, built with sor-extract --hd) in place of the game's own. Only the picture changes: the game loads, animates and plays with its original models. Native renderer only.".into(),
         Item::BloodLook => "Realistic: blood on the ground lies on the real surface (over bumps in the sand, down steps, on slopes) instead of flat squares floating over it, with rounded liquid edges. Fresh blood is wet and glossy dark red and catches the light; it dries to a matte brown over a few minutes. Original: the game's own flat splats. Only the picture changes. Needs the Vulkan or Direct3D 12 renderer.".into(),
+        Item::SmokeLook => "Realistic: the smoke over fires is a soft cloud with depth. It glows orange near the flames, darkens as it rises, takes the light of the sun or moon, and fades softly where it meets walls, the ground and people. Original: the game's own flat puffs. The flames stay the same. Only the picture changes. Needs the Vulkan or Direct3D 12 renderer.".into(),
         Item::Footprints => "Feet press prints into sand as people walk and run, and a body that falls leaves its outline. Prints fade after about a minute and a half. Only the picture changes; the game is the same. Needs the Vulkan or Direct3D 12 renderer.".into(),
         Item::Dust => "Puffs of dust kicked up by running steps, hard landings and falls, in the colour of the ground and lit by the sun. Only the picture changes. Needs the Vulkan or Direct3D 12 renderer.".into(),
         Item::WetSurfaces => "Wet ground: Damp makes stone, marble and sand darker and glossy, Puddles adds standing water that mirrors the scene and the sky, Rain adds ripples on top. Reflections come from the screen (and ray tracing, when on). Needs the Vulkan or Direct3D 12 renderer.".into(),

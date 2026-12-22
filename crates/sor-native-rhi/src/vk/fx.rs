@@ -13,7 +13,7 @@ use rhi_vk::Context;
 use sor_native::fx::FxSet;
 
 use super::{compare, Draw, DrawPipe, Kind3, VkNative, Writes, COLOR_FORMAT, DEPTH_FORMAT};
-use crate::prep_more::{Factor, FxKey, Op, DECAL_ATTRS, DECAL_STRIDE, DECAL_WGSL, FX_ATTRS, FX_STRIDE, FX_WGSL};
+use crate::prep_more::{Factor, FxKey, Op, DECAL_ATTRS, DECAL_STRIDE, DECAL_WGSL, SMOKE_WGSL, DecalKind, FX_ATTRS, FX_STRIDE, FX_WGSL};
 use crate::{Target, Tex};
 
 /// The fx shaders, set layout and pipelines.
@@ -27,6 +27,9 @@ pub(super) struct FxState {
     pub(super) decal_set: SetLayout,
     pub(super) decal: Option<Pipeline>,
     decal_tried: bool,
+    /// Fire smoke (`smoke.wgsl`), as `decal`.
+    pub(super) smoke: Option<Pipeline>,
+    smoke_tried: bool,
 }
 
 fn factor(f: Factor) -> vk::BlendFactor {
@@ -65,22 +68,27 @@ impl FxState {
             )?,
             decal: None,
             decal_tried: false,
+            smoke: None,
+            smoke_tried: false,
         })
     }
 
-    /// The realistic blood pipeline: `dst * src` over the colour, no depth
-    /// attachment (rendering is begun without it while the depth is read).
-    fn decal_pipeline(&mut self, ctx: &Arc<Context>, tex_set: &SetLayout) -> bool {
-        if self.decal_tried {
-            return self.decal.is_some();
+    /// The realistic blood pipeline (`dst * src` over the colour) or the
+    /// fire smoke one (premultiplied over it); no depth attachment
+    /// (rendering is begun without it while the depth is read).
+    fn decal_pipeline(&mut self, ctx: &Arc<Context>, tex_set: &SetLayout, kind: DecalKind) -> bool {
+        let smoke = kind == DecalKind::Smoke;
+        let tried = if smoke { &mut self.smoke_tried } else { &mut self.decal_tried };
+        if std::mem::replace(tried, true) {
+            return if smoke { self.smoke.is_some() } else { self.decal.is_some() };
         }
-        self.decal_tried = true;
+        let src = if smoke { SMOKE_WGSL } else { DECAL_WGSL };
         let made = (|| -> rhi_vk::Result<Pipeline> {
-            let vs = Shader::from_wgsl(ctx, DECAL_WGSL, Stage::Vertex, "vs")?;
-            let fs = Shader::from_wgsl(ctx, DECAL_WGSL, Stage::Fragment, "fs")?;
+            let vs = Shader::from_wgsl(ctx, src, Stage::Vertex, "vs")?;
+            let fs = Shader::from_wgsl(ctx, src, Stage::Fragment, "fs")?;
             let blend = Some(p::Blend {
-                src: vk::BlendFactor::ZERO,
-                dst: vk::BlendFactor::SRC_COLOR,
+                src: if smoke { vk::BlendFactor::ONE } else { vk::BlendFactor::ZERO },
+                dst: if smoke { vk::BlendFactor::ONE_MINUS_SRC_ALPHA } else { vk::BlendFactor::SRC_COLOR },
                 op: vk::BlendOp::ADD,
                 src_alpha: vk::BlendFactor::ZERO,
                 dst_alpha: vk::BlendFactor::ONE,
@@ -112,10 +120,11 @@ impl FxState {
             )
         })();
         match made {
+            Ok(pp) if smoke => self.smoke = Some(pp),
             Ok(pp) => self.decal = Some(pp),
-            Err(e) => eprintln!("native vk: blood decal pipeline: {e}"),
+            Err(e) => eprintln!("native vk: {kind:?} pipeline: {e}"),
         }
-        self.decal.is_some()
+        if smoke { self.smoke.is_some() } else { self.decal.is_some() }
     }
 
     fn pipeline(&mut self, ctx: &Arc<Context>, tex_set: &SetLayout, key: FxKey) -> bool {
@@ -239,12 +248,12 @@ impl VkNative {
             instances: 1,
             });
         }
-        // Realistic blood, after the item's other draws.
+        // Realistic blood and smoke, after the item's other draws.
         let Some(depth_view) = depth_view else { return };
-        if prepared.decals.is_empty() || !self.fx.as_mut().expect("made above").decal_pipeline(ctx, &self.tex_set) {
-            return;
-        }
         for r in &prepared.decals {
+            if !self.fx.as_mut().expect("made above").decal_pipeline(ctx, &self.tex_set, r.kind) {
+                continue;
+            }
             let view = match r.tex {
                 Tex::Dummy => self.dummy.view,
                 Tex::Native(k) => match self.textures.get(&k) {
@@ -267,7 +276,7 @@ impl VkNative {
             w.imgs.push((set1, view, self.samplers[r.sampler]));
             out.push(Draw {
                 mat: None,
-                pipe: DrawPipe::Decal,
+                pipe: DrawPipe::Decal(r.kind),
                 sets: [set0, set1],
                 first: 0,
                 count: verts.len() as u32,

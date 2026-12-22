@@ -1459,6 +1459,7 @@ impl VkNative {
         let pipes = &self.pipes;
         let fx_pipes = self.fx.as_ref().map(|f| &f.pipes);
         let decal_pipe = self.fx.as_ref().and_then(|f| f.decal.as_ref());
+        let smoke_pipe = self.fx.as_ref().and_then(|f| f.smoke.as_ref());
         let (w, h) = (target.t.size[0], target.t.size[1]);
         let has_shadows = draws.iter().any(|d| d.shadow.is_some());
         let shadow_rec = match (has_shadows, self.shadow_state(), Some(target.color.raw_vk())) {
@@ -1546,7 +1547,7 @@ impl VkNative {
                 let mut in_decals = false;
                 begin(cur_mv);
                 for dr in &draws {
-                    let decal = matches!(dr.pipe, DrawPipe::Decal);
+                    let decal = matches!(dr.pipe, DrawPipe::Decal(_));
                     if decal != in_decals {
                         d.cmd_end_rendering(cb);
                         if decal {
@@ -1578,7 +1579,8 @@ impl VkNative {
                     let p = match dr.pipe {
                         DrawPipe::Scene(k) => pipes.get(&k),
                         DrawPipe::Fx(k) => fx_pipes.and_then(|f| f.get(&k)),
-                        DrawPipe::Decal => decal_pipe,
+                        DrawPipe::Decal(crate::prep_more::DecalKind::Blood) => decal_pipe,
+                        DrawPipe::Decal(crate::prep_more::DecalKind::Smoke) => smoke_pipe,
                         DrawPipe::Shadow => None,
                     };
                     let Some(p) = p else { continue };
@@ -1648,9 +1650,10 @@ enum Kind3 {
 enum DrawPipe {
     Scene(PipeKey),
     Fx(FxKey),
-    /// Realistic blood (`fx::FxState::decal`): colour only, the target's
-    /// depth sampled, so rendering is begun again without it.
-    Decal,
+    /// Realistic blood and fire smoke (`fx::FxState::decal`, `smoke`):
+    /// colour only, the target's depth sampled, so rendering is begun
+    /// again without it.
+    Decal(crate::prep_more::DecalKind),
     /// A shadow item (`Draw::shadow`).
     Shadow,
 }

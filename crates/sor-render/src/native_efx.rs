@@ -39,8 +39,10 @@ pub(crate) struct State {
     /// Indices in this frame's expanded command list of draws made by the
     /// effect table's native list.
     pub(crate) idx: HashSet<usize>,
-    /// Draws queued for one fx pass: the GS context they share and the set.
-    pending: Option<(NativeCtx, Key, FxSet)>,
+    /// Draws queued for one fx pass: the GS context they share and the
+    /// sets, in order (realistic smoke is a set of its own: a set's draws
+    /// that read the depth come after its others).
+    pending: Option<(NativeCtx, Key, Vec<FxSet>)>,
     pub(crate) stats: Stats,
 }
 
@@ -278,10 +280,17 @@ impl Renderer {
         }
         let size = d.texture.as_ref().map_or([1.0, 1.0], |t| [t.width as f32, t.height as f32]);
         let verts = vertices(d, size);
-        let (ctx, _, set) = self.efx.pending.get_or_insert_with(|| {
+        let smoke = self.smoke_draw(i, d, &verts, mem);
+        let new_set = |draws| FxSet { instance: EFFECT_OT, draws, target: TargetKey { fbp: 0, fbw: 8, psm: 0, zbuf: None } };
+        let (ctx, _, sets) = self.efx.pending.get_or_insert_with(|| {
             let ctx = NativeCtx { frame: s.frame, zbuf: s.zbuf, scissor: s.scissor, texa: s.texa, fogcol: s.fogcol, path: d.path, ..Default::default() };
-            (ctx, key, FxSet { instance: EFFECT_OT, draws: Vec::new(), target: TargetKey { fbp: 0, fbw: 8, psm: 0, zbuf: None } })
+            (ctx, key, vec![new_set(Vec::new())])
         });
+        if let Some(s) = smoke {
+            sets.push(new_set(vec![FxDraw::Smoke(s)]));
+            sets.push(new_set(Vec::new()));
+            return true;
+        }
         if let Some(t) = &d.texture {
             if ctx.texture(s.tex0.0).is_none() {
                 ctx.textures.push(NativeTex {
@@ -294,6 +303,7 @@ impl Renderer {
                 });
             }
         }
+        let Some(set) = sets.last_mut() else { return true };
         set.draws.push(FxDraw::Screen(ScreenDraw {
             camera: Camera::default(),
             material: m.material,
@@ -309,9 +319,9 @@ impl Renderer {
     /// Draws the queued effect draws (before any other command).
     pub(crate) fn efx_flush(&mut self, enc: &mut gpu::CommandEncoder, b: &mut Batch, mem: &LocalMemory) {
         let _prof = crate::prof::time(crate::prof::Part::Efx);
-        let Some((ctx, _, set)) = self.efx.pending.take() else { return };
+        let Some((ctx, _, sets)) = self.efx.pending.take() else { return };
         if std::env::var_os("SOR_NATIVE_FX_TRACE").is_some() {
-            eprintln!("efx: {} native draws in one pass ({} so far, {} left to GS)", set.draws.len(), self.efx.stats.native, self.efx.stats.gs);
+            eprintln!("efx: {} native draws in one pass ({} so far, {} left to GS)", sets.iter().map(|s| s.draws.len()).sum::<usize>(), self.efx.stats.native, self.efx.stats.gs);
         }
         // SOR_NATIVE_HIDE_EFX=1: drop them (to see that they are drawn here).
         if std::env::var_os("SOR_NATIVE_HIDE_EFX").is_some() {
@@ -322,7 +332,16 @@ impl Renderer {
         self.fb_copy = None;
         // The vertices are frame-buffer pixels already squeezed by `wide`
         // (offset 0); the view changes only touch the unused camera.
-        self.draw_fx(enc, b, &set, &ctx, mem);
+        for set in sets.iter().filter(|s| !s.draws.is_empty()) {
+            // Smoke is in the world (GS coordinates, the view's offset);
+            // the rest are frame-buffer pixels (offset 0).
+            if let [FxDraw::Smoke(s)] = set.draws.as_slice() {
+                let world = NativeCtx { offset: s.camera.offset, ..ctx.clone() };
+                self.draw_fx(enc, b, set, &world, mem);
+                continue;
+            }
+            self.draw_fx(enc, b, set, &ctx, mem);
+        }
         // Drawn now, before the command that flushed it records anything
         // (on D3D12 the item would otherwise wait for the next flush).
         self.rhi_flush(enc);

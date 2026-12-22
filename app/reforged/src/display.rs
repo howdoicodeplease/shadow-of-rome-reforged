@@ -564,6 +564,10 @@ pub struct Display {
     /// ground, wet and glossy dark red drying to matte brown
     /// (`sor_native::decal`); original the game's flat splats.
     pub blood_decals: bool,
+    /// Smoke over fires (`smoke_look = realistic|original`): realistic draws
+    /// each puff as a ball of lit smoke in the world (`sor_native::smoke`);
+    /// original the game's flat puffs.
+    pub smoke_realistic: bool,
     /// Material shading on native characters (`materials = on|off`):
     /// normal maps, skin subsurface and specular from a material pack
     /// (Make materials.bat). Vulkan or DX12 renderer only.
@@ -853,8 +857,8 @@ impl Display {
     /// dynamic lights, fire flicker or embers need it.
     pub fn fire_lights_read(&self) -> bool {
         // Stable lighting lights the ray-traced level from the game's sun.
-        // Realistic blood takes its highlight from the level's sun.
-        self.dyn_lights > 0 || self.fire_flicker || self.fire_embers || self.stable_lighting || self.blood_decals
+        // Realistic blood and smoke take their light from the level's sun.
+        self.dyn_lights > 0 || self.fire_flicker || self.fire_embers || self.stable_lighting || self.blood_decals || self.smoke_realistic
     }
 
     /// Reads `display.ini` in `dir`, writing it with the defaults if it is
@@ -951,6 +955,7 @@ impl Display {
             sky: 0,
             blood_pools: 256,
             blood_decals: true,
+            smoke_realistic: true,
             materials: false,
             hd_models: false,
             octavianus_female: false,
@@ -1202,6 +1207,11 @@ impl Display {
                     "realistic" | "on" => self.blood_decals = true,
                     "original" | "off" => self.blood_decals = false,
                     other => eprintln!("display.ini: blood_look {other} is not realistic or original"),
+                },
+                "smoke_look" => match v.trim().to_ascii_lowercase().as_str() {
+                    "realistic" | "on" => self.smoke_realistic = true,
+                    "original" | "off" => self.smoke_realistic = false,
+                    other => eprintln!("display.ini: smoke_look {other} is not realistic or original"),
                 },
                 "blood_pools" => {
                     let v = v.trim().to_ascii_lowercase();
@@ -1574,6 +1584,7 @@ impl Display {
             self.sweat = 0;
             self.skin_blood = 0;
             self.blood_decals = false;
+            self.smoke_realistic = false;
             self.strand_hair = false;
             self.tone_mapping = 0;
             self.fog = 0;
@@ -1849,6 +1860,9 @@ impl Display {
              # blood on the ground: realistic (lies on the real ground, wet and glossy, dries to brown)\n\
              # or original (the game's flat splats)\n\
              blood_look = {}\n\
+             # smoke over fires: realistic (soft, with depth, lit by the fire and the sun)\n\
+             # or original (the game's flat puffs)\n\
+             smoke_look = {}\n\
              # textures: original (the game's own), enhanced (mods\\enhanced-textures) or remastered\n\
              # (mods\\remastered-textures from Enhance.bat; missing ones fall back to enhanced)\n\
              textures = {}\n\
@@ -2012,6 +2026,7 @@ impl Display {
             CROWD_RT_NAMES[self.crowd_rt.min(2) as usize],
             self.blood_pools,
             if self.blood_decals { "realistic" } else { "original" },
+            if self.smoke_realistic { "realistic" } else { "original" },
             sor_mod::texpack::SET_NAMES[self.textures.min(2) as usize],
             if self.texture_edges { "smooth" } else { "original" },
             sor_render::SKY_MODES[self.sky.min(2) as usize],
@@ -2473,6 +2488,7 @@ ambient_occlusion = ray-traced
             sky: 0,
             blood_pools: 256,
             blood_decals: true,
+            smoke_realistic: true,
             materials: false,
             hd_models: false,
             octavianus_female: false,

@@ -386,6 +386,7 @@ impl Renderer {
         sor_native::items::RT_SHADOWS_ACTIVE.store(traces_shadows, std::sync::atomic::Ordering::Relaxed);
         if !self.rt_enabled() && !self.atmos_on() && !self.world_fx_on() && !self.sky_on()
             && !crate::embers::embers_on()
+            && !self.smoke_on()
             && !crate::fixtures::fixtures_on()
         {
             return Vec::new();

@@ -39,6 +39,7 @@ pub mod crowd;
 pub mod foliage;
 pub mod cluster;
 pub mod decal;
+pub mod smoke;
 pub mod declared;
 pub mod parallax;
 pub mod pbr;

@@ -825,6 +825,7 @@ impl Renderer {
         if !self.atmos_on() && !self.world_fx_on() && !self.sky_on()
             && !crate::embers::embers_on()
             && !crate::fixtures::fixtures_on()
+            && !self.smoke_on()
         {
             return;
         }

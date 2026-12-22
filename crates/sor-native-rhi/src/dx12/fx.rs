@@ -16,7 +16,7 @@ use sor_native::fx::FxSet;
 use sor_native::items::DepthTest;
 
 use super::{Draw, Dx12Native, COLOR_FORMAT, DEPTH_FORMAT};
-use crate::prep_more::{Factor, FxKey, Op, DECAL_ATTRS, DECAL_STRIDE, DECAL_WGSL, FX_ATTRS, FX_STRIDE, FX_WGSL};
+use crate::prep_more::{Factor, FxKey, Op, DECAL_ATTRS, DECAL_STRIDE, DECAL_WGSL, SMOKE_WGSL, DecalKind, FX_ATTRS, FX_STRIDE, FX_WGSL};
 use crate::{Target, Tex};
 
 /// The fx shaders, set layout and pipelines (made on first use).
@@ -30,6 +30,9 @@ pub(super) struct FxState {
     pub(super) decal_set: SetLayout,
     decal: Option<Pipeline>,
     decal_tried: bool,
+    /// Fire smoke (`smoke.wgsl`), as `decal`.
+    smoke: Option<Pipeline>,
+    smoke_tried: bool,
 }
 
 fn factor(f: Factor) -> D3D12_BLEND {
@@ -86,22 +89,27 @@ impl FxState {
             )?,
             decal: None,
             decal_tried: false,
+            smoke: None,
+            smoke_tried: false,
         })
     }
 
-    /// The realistic blood pipeline: `dst * src` over the colour, no depth
-    /// (rendering is begun without it while the depth is read).
-    fn decal_pipeline(&mut self, ctx: &std::sync::Arc<rhi_dx12::Context>, tex_set: &SetLayout) -> bool {
-        if self.decal_tried {
-            return self.decal.is_some();
+    /// The realistic blood pipeline (`dst * src` over the colour) or the
+    /// fire smoke one (premultiplied over it); no depth (rendering is begun
+    /// without it while the depth is read).
+    fn decal_pipeline(&mut self, ctx: &std::sync::Arc<rhi_dx12::Context>, tex_set: &SetLayout, kind: DecalKind) -> bool {
+        let smoke = kind == DecalKind::Smoke;
+        let tried = if smoke { &mut self.smoke_tried } else { &mut self.decal_tried };
+        if std::mem::replace(tried, true) {
+            return if smoke { self.smoke.is_some() } else { self.decal.is_some() };
         }
-        self.decal_tried = true;
+        let src = if smoke { SMOKE_WGSL } else { DECAL_WGSL };
         let made = (|| -> rhi_dx12::Result<Pipeline> {
-            let vs = Shader::from_wgsl(ctx, DECAL_WGSL, Stage::Vertex, "vs")?;
-            let fs = Shader::from_wgsl(ctx, DECAL_WGSL, Stage::Fragment, "fs")?;
+            let vs = Shader::from_wgsl(ctx, src, Stage::Vertex, "vs")?;
+            let fs = Shader::from_wgsl(ctx, src, Stage::Fragment, "fs")?;
             let blend = Some(p::Blend {
-                src: D3D12_BLEND_ZERO,
-                dst: D3D12_BLEND_SRC_COLOR,
+                src: if smoke { D3D12_BLEND_ONE } else { D3D12_BLEND_ZERO },
+                dst: if smoke { D3D12_BLEND_INV_SRC_ALPHA } else { D3D12_BLEND_SRC_COLOR },
                 op: D3D12_BLEND_OP_ADD,
                 src_alpha: D3D12_BLEND_ZERO,
                 dst_alpha: D3D12_BLEND_ONE,
@@ -137,10 +145,11 @@ impl FxState {
             )
         })();
         match made {
+            Ok(pp) if smoke => self.smoke = Some(pp),
             Ok(pp) => self.decal = Some(pp),
-            Err(e) => eprintln!("native dx12: blood decal pipeline: {e}"),
+            Err(e) => eprintln!("native dx12: {kind:?} pipeline: {e}"),
         }
-        self.decal.is_some()
+        if smoke { self.smoke.is_some() } else { self.decal.is_some() }
     }
 
     fn pipeline(
@@ -237,6 +246,8 @@ pub(super) struct FxDraw {
     /// Realistic blood (the decal pipeline): rendered colour only, with
     /// this depth (the target's) read as a texture.
     pub(super) decal: Option<ID3D12Resource>,
+    /// With `decal`: which of the two pipelines.
+    kind: DecalKind,
 }
 
 impl Dx12Native {
@@ -312,14 +323,15 @@ impl Dx12Native {
                 n: prepared.vertices[r.verts].len() as u32,
                 fix: r.fix,
                 decal: None,
+                kind: DecalKind::Blood,
             }));
         }
-        // Realistic blood, after the item's other draws.
+        // Realistic blood and smoke, after the item's other draws.
         let Some(depth) = depth else { return };
-        if prepared.decals.is_empty() || !self.fx.as_mut().expect("made above").decal_pipeline(&ctx, &self.tex_set) {
-            return;
-        }
         for r in &prepared.decals {
+            if !self.fx.as_mut().expect("made above").decal_pipeline(&ctx, &self.tex_set, r.kind) {
+                continue;
+            }
             if let Tex::Native(k) = r.tex {
                 if !self.textures.contains_key(&k) {
                     continue;
@@ -361,6 +373,7 @@ impl Dx12Native {
                 n: verts.len() as u32,
                 fix: 1.0,
                 decal: Some(depth.clone()),
+                kind: r.kind,
             }));
         }
     }
@@ -368,7 +381,7 @@ impl Dx12Native {
     /// Records one fx draw inside the hand-over's rendering.
     pub(super) fn record_fx(&self, cl: &ID3D12GraphicsCommandList, d: &FxDraw) {
         let p = match d.decal {
-            Some(_) => self.fx.as_ref().and_then(|f| f.decal.as_ref()),
+            Some(_) => self.fx.as_ref().and_then(|f| if d.kind == DecalKind::Smoke { f.smoke.as_ref() } else { f.decal.as_ref() }),
             None => self.fx.as_ref().and_then(|f| f.pipes.get(&d.key)),
         };
         let Some(p) = p else {

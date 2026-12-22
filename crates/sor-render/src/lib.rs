@@ -880,6 +880,8 @@ pub struct Renderer {
     /// Footprints, dust, wet surfaces (`ground`).
     ground: ground::Ground,
     embers: embers::Embers,
+    /// Realistic fire smoke (`native_smoke`).
+    smoke: native_scene::smoke::Smoke,
     fixtures: fixtures::Fixtures,
     /// Volumetric light and cloud shadows (`volume`).
     volume: volume::Volume,
@@ -1256,6 +1258,7 @@ impl Renderer {
             sky: Default::default(),
             ground: Default::default(),
             embers: Default::default(),
+            smoke: Default::default(),
             fixtures: Default::default(),
             volume: Default::default(),
             post,

@@ -32,7 +32,11 @@ pub struct FxParams {
 /// `decal.wgsl`, the realistic blood decals ([`sor_native::decal`]).
 pub const DECAL_WGSL: &str = include_str!("../../sor-native/src/backend/decal.wgsl");
 
-/// `decal.wgsl`'s `Params`.
+/// `smoke.wgsl`, the realistic fire smoke ([`sor_native::smoke`]).
+pub const SMOKE_WGSL: &str = include_str!("../../sor-native/src/backend/smoke.wgsl");
+
+/// `decal.wgsl`'s `Params` (`smoke.wgsl`'s has the same size, its own
+/// meaning: see [`Prep::smoke_draw`]).
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable, Debug, PartialEq)]
 pub struct DecalParams {
@@ -52,11 +56,22 @@ pub struct DecalParams {
 pub const DECAL_ATTRS: [(u32, u32); 7] = [(0, 0), (1, 8), (2, 16), (3, 32), (4, 48), (5, 64), (6, 80)];
 pub const DECAL_STRIDE: u32 = std::mem::size_of::<DecalVertex>() as u32;
 
+/// What a [`DecalRec`] draws: both read the scene depth and draw colour
+/// only, with the same sets and vertex layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DecalKind {
+    /// `decal.wgsl`, `dst * src`.
+    Blood,
+    /// `smoke.wgsl`, premultiplied over the picture.
+    Smoke,
+}
+
 /// One realistic blood draw: its box corners are
 /// [`FxPrepared::decal_vertices`]`[verts]`; drawn colour only with
 /// `dst * src` blending and the scene depth bound (group 0 binding 1).
 #[derive(Debug, Clone, Copy)]
 pub struct DecalRec {
+    pub kind: DecalKind,
     pub params: DecalParams,
     pub tex: Tex,
     pub sampler: usize,
@@ -234,6 +249,12 @@ impl Prep {
         self.stats.items += 1;
         let mut out = FxPrepared::default();
         for d in &set.draws {
+            if let FxDraw::Smoke(sm) = d {
+                if t.has_depth {
+                    self.smoke_draw(t, sm, &mut out);
+                }
+                continue;
+            }
             if self.blood_decals.realistic && t.has_depth && self.decal_draw(t, d, &mut out) {
                 continue;
             }
@@ -330,7 +351,57 @@ impl Prep {
     }
 }
 
+/// `SOR_SMOKE_TUNE=density,lumps,erode,shadow,churn,albedo,glow,fire`.
+fn smoke_tuning() -> [f32; 8] {
+    static T: std::sync::OnceLock<[f32; 8]> = std::sync::OnceLock::new();
+    *T.get_or_init(|| {
+        let mut t = [4.5, 0.55, 1.45, 1.9, 0.10, 0.5, 0.4, 0.6];
+        if let Ok(v) = std::env::var("SOR_SMOKE_TUNE") {
+            for (o, x) in t.iter_mut().zip(v.split(',')) {
+                if let Ok(f) = x.trim().parse::<f32>() {
+                    *o = f;
+                }
+            }
+        }
+        t
+    })
+}
+
 impl Prep {
+    /// Realistic fire smoke: one fire's puffs, far to near.
+    fn smoke_draw(&mut self, t: &Target, d: &sor_native::smoke::SmokeDraw, out: &mut FxPrepared) {
+        let (tex, _, true) = (match self.fx_tex(&d.material) {
+            Ok(v) => v,
+            Err(why) => return crate::skip(&mut self.stats, why),
+        }) else {
+            return;
+        };
+        let Some((rel, inv, eye)) = sor_native::smoke::eye_view(&d.camera.ws) else { return };
+        let mut verts = Vec::with_capacity(d.puffs.len() * 6);
+        sor_native::smoke::vertices(d, &rel, eye, &mut verts);
+        if verts.is_empty() {
+            return;
+        }
+        self.stats.triangles += verts.len() as u64 / 3;
+        let k = smoke_tuning();
+        let fire = [1.0, 0.56, 0.24].map(|c| c * d.fire_light * k[7]);
+        let v4 = |v: [f32; 3], w: f32| [v[0], v[1], v[2], w];
+        // `smoke.wgsl`'s names: misc.w seconds, fire, sun_dir, sun, ambient.
+        let params = DecalParams {
+            inv_ws: inv,
+            view: [t.gs_size[0], t.gs_size[1], d.camera.offset[0], d.camera.offset[1]],
+            misc: [depth_scale(t.zpsm), self.jitter[0] + self.pixel_shift[0], self.jitter[1] + self.pixel_shift[1], d.time],
+            eye: v4(fire, d.up),
+            light: v4(d.sun_dir, 0.0),
+            light_col: v4(d.sun, 0.0),
+            fog: v4(d.ambient, 0.0),
+            tune: [k[0], k[1], k[2], k[3]],
+            tune2: [k[4], k[5], k[6], 0.0],
+        };
+        out.decals.push(DecalRec { kind: DecalKind::Smoke, params, tex, sampler: 1, verts: out.decal_vertices.len() });
+        out.decal_vertices.push(verts);
+    }
+
     /// Realistic blood: a blood strip as projected decals (`false`: the
     /// draw is not one, or cannot be; it is drawn the game's way).
     fn decal_draw(&mut self, t: &Target, d: &FxDraw, out: &mut FxPrepared) -> bool {
@@ -379,7 +450,7 @@ impl Prep {
             tune: [k[0], k[1], k[2], k[3]],
             tune2: [k[4], k[5], 0.0, 0.0],
         };
-        out.decals.push(DecalRec { params, tex, sampler: 1, verts: out.decal_vertices.len() });
+        out.decals.push(DecalRec { kind: DecalKind::Blood, params, tex, sampler: 1, verts: out.decal_vertices.len() });
         out.decal_vertices.push(verts);
         true
     }
