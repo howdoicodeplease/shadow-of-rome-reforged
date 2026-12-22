@@ -123,7 +123,8 @@ route endless-arena
   until pause 15
   menu-last
   maybe choice 8
-  menu-first
+  # The quit question: row 0 = No, last row = Yes.
+  menu-last
   until title-or-press 180 mash CROSS 2
   watch 4
   expect-clear

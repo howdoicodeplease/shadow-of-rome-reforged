@@ -625,8 +625,10 @@ impl Game {
                     return self.play_test_end_route(el, Some("FAIL"));
                 }
                 // A load: watched like one.
-                t.grace_tick = self.ticks + 10;
-                t.grace_pics = 3;
+                // The picture before the snapshot can stay up a while
+                // (seen: the last route's dark cell 0.1 s after a town load).
+                t.grace_tick = self.ticks + 45;
+                t.grace_pics = 10;
                 t.after = None;
                 t.was_playing = false;
                 t.recent.clear();
@@ -1104,7 +1106,14 @@ impl Game {
                     }
                 }
             }
-            if cells > 0 && close && t.limiter.ok("flicker", at) {
+            // A turning camera or a moving scene changes most of the
+            // picture each frame; a cell's texture then goes up and down
+            // as it slides past (seen in town at 60 fps). Not flicker.
+            let moving = seq.windows(2).any(|w| {
+                let n = (0..GX * GY).filter(|&c| (w[1].grid[c] - w[0].grid[c]).abs() > 18.0).count();
+                n as f32 > 0.2 * (GX * GY) as f32
+            });
+            if cells > 0 && close && !moving && t.limiter.ok("flicker", at) {
                 let srcs: Vec<&str> = seq.iter().map(|f| f.src).collect();
                 let d = format!("{cells} parts of the picture flicker (up/down every picture, pictures {}; at x,y {})", srcs.join(","), at_cell.join(" "));
                 let strip = strip(&seq);
