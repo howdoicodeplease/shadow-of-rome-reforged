@@ -63,8 +63,8 @@ pub static LOOKS: AtomicU32 = AtomicU32::new(0);
 /// area's first frame could hold the game up for seconds).
 pub static BACKGROUND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Replacements asked of the background readers and not yet taken
-/// ([`reading`]).
+/// Replacements the background readers are reading now, in every
+/// texture-pack set ([`reading`]): counted up when asked, down when read.
 static READING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// How many replacements the background readers ([`BACKGROUND`]) are
@@ -158,6 +158,7 @@ impl Loader {
                     let job = jobs.lock().unwrap_or_else(|e| e.into_inner()).recv();
                     let Ok((gen, plan)) = job else { break };
                     let r = plan.run(false);
+                    READING.fetch_sub(1, Relaxed);
                     if done.send((gen, plan.id, plan.look, r)).is_err() {
                         break;
                     }
@@ -719,13 +720,14 @@ impl TextureReplacer for TexturePacks {
                 self.loader = Loader::new();
             }
             if let Some(l) = self.loader.as_mut() {
+                READING.fetch_add(1, Relaxed);
                 match l.tx.send((l.gen, plan)) {
                     Ok(()) => {
                         l.look_asked.insert((t.id, bit));
-                        READING.store(l.asked.len() + l.look_asked.len(), Relaxed);
                         return None;
                     }
                     Err(e) => {
+                        READING.fetch_sub(1, Relaxed);
                         let r = e.0 .1.run(true);
                         self.look_loaded.insert((t.id, bit), r.clone());
                         return r;
@@ -824,7 +826,6 @@ impl TexturePacks {
                 l.gen += 1;
                 l.asked.clear();
                 l.look_asked.clear();
-                READING.store(0, Relaxed);
             }
         }
     }
@@ -861,11 +862,12 @@ impl TexturePacks {
             self.loader = Loader::new();
         }
         let Some(l) = self.loader.as_mut() else { return false };
+        READING.fetch_add(1, Relaxed);
         if l.tx.send((l.gen, plan)).is_err() {
+            READING.fetch_sub(1, Relaxed);
             return false;
         }
         l.asked.insert(t.id);
-        READING.store(l.asked.len() + l.look_asked.len(), Relaxed);
         true
     }
 
@@ -885,7 +887,6 @@ impl TexturePacks {
                 self.loaded.insert(id, r);
             }
         }
-        READING.store(l.asked.len() + l.look_asked.len(), Relaxed);
     }
 
     /// The replacement for `t` from the files (no cache). `parallel`:

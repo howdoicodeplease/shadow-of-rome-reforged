@@ -15,6 +15,7 @@
 //!   (made at once under a warm-up instead of after the size has lasted),
 //! - the texture packs' background readers have nothing left to read, their
 //!   results all turned into GPU data (no per-frame budget under a warm-up),
+//!   or `PACK_WAIT` has passed,
 //! - and three replays in a row were steady on the render thread: under a
 //!   tick, or (a heavy scene) within 20% of the one before and under three
 //!   ticks (first ray tracing builds, Vulkan's first-use pipelines, ...),
@@ -39,6 +40,10 @@ const FAST: Duration = Duration::from_micros(16_667);
 const SLOW: Duration = Duration::from_millis(50);
 /// Replays that gave no picture in a row: nothing to warm with.
 const NO_REPLAY: u32 = 3;
+/// The longest a warm-up waits for the texture packs' reading (a big area
+/// reads for many seconds: the street in run20 for over 6 s; what is not
+/// read by then streams in during play as before).
+const PACK_WAIT: Duration = Duration::from_millis(1500);
 /// No new warm-up this soon after the last one ended.
 const GAP: Duration = Duration::from_secs(2);
 
@@ -205,7 +210,7 @@ impl LoadWarm {
     fn done(&mut self, now: Instant, w: Waiting) -> Option<&'static str> {
         let r = self.run.as_mut()?;
         let at = now.saturating_duration_since(r.start);
-        let ready = [!w.pipelines, !w.dlss, w.packs == 0, r.fast >= FAST_STREAK];
+        let ready = [!w.pipelines, !w.dlss, w.packs == 0 || at >= PACK_WAIT, r.fast >= FAST_STREAK];
         for (p, ok) in r.parts.iter_mut().zip(ready) {
             if ok {
                 p.done_at.get_or_insert(at);
