@@ -52,6 +52,10 @@ pub(super) struct State {
     ch_due: Option<(u8, u64)>,
     /// A checkpoint is being written.
     ch_writing: Option<Receiver<()>>,
+    /// Memory for the next checkpoint, made on another thread.
+    ch_room: Option<Receiver<Vec<u8>>>,
+    /// The last checkpoint's picture, still to take.
+    pub ch_pic: Option<ChapterPic>,
     /// Tick the chapter was last looked at.
     ch_check: u64,
     /// The chapter list was read from the folder.
@@ -98,6 +102,42 @@ impl ChapterWatch {
         self.done = Some(chapter);
         Some(chapter)
     }
+}
+
+/// A chapter checkpoint's picture: taken from what the screen shows once
+/// that is no longer black (a chapter begins under a fade or a loading
+/// screen), without the game waiting for the graphics card.
+pub(super) struct ChapterPic {
+    chapter: u8,
+    /// The checkpoint's file.
+    file: PathBuf,
+    /// The next look, and when to stop looking.
+    next: u64,
+    until: u64,
+    step: PicStep,
+}
+
+pub(super) enum PicStep {
+    /// Nothing asked for.
+    Wait,
+    /// Copied on the graphics card; read back at this tick.
+    Copied(Receiver<sor_render::Readback>, u64),
+    /// Being read back.
+    Read(Receiver<(u32, u32, Vec<u8>)>),
+}
+
+/// Ticks between looks for a picture that is not black.
+const PIC_EVERY: u64 = 30;
+/// How long to look.
+const PIC_FOR: u64 = 60 * 60;
+/// Ticks between copying a picture on the graphics card and reading it.
+const PIC_READ: u64 = 6;
+
+/// Nothing on the picture (RGBA8): under one pixel in fifty is lit. A
+/// fade's first dark steps and a lone loading mark count as nothing.
+fn black(px: &[u8]) -> bool {
+    let lit = px.chunks_exact(4).filter(|p| p[..3].iter().any(|&c| c > 24)).count();
+    lit * 50 < px.len() / 4
 }
 
 /// A chapter checkpoint's file.
@@ -204,6 +244,8 @@ impl State {
             unlocks: Default::default(),
             ch_due: None,
             ch_writing: None,
+            ch_room: None,
+            ch_pic: None,
             ch_check: 0,
             ch_listed: false,
         }
@@ -429,6 +471,7 @@ impl Game {
                 self.chapters_relist();
             }
         }
+        self.chapter_pic_frame();
         // The title's More Modes screen: its chapter list, and a pick.
         if let Some(cm) = self.coop_menu.as_mut() {
             if cm.open {
@@ -462,6 +505,11 @@ impl Game {
         if area != 0 && usize::from(chapter) < sor_machine::debug::CHAPTER_MSG.len() {
             if let Some(c) = self.modern.watch.see(chapter, time) {
                 self.modern.ch_due = Some((c, self.ticks + 60 * 300));
+                let (tx, rx) = channel();
+                std::thread::spawn(move || {
+                    let _ = tx.send(sor_machine::snap::snapshot_room());
+                });
+                self.modern.ch_room = Some(rx);
                 // Reached in play: open for this difficulty and every
                 // easier one.
                 if let Some(level) = sor_machine::difficulty::current(m) {
@@ -486,25 +534,38 @@ impl Game {
         if busy || self.snap_writing.is_some() || self.modern.ch_writing.is_some() {
             return;
         }
-        match self.boot.snapshot() {
+        // Its memory is ready by the next look.
+        let room = match self.modern.ch_room.take().map(|rx| (rx.try_recv(), rx)) {
+            Some((Ok(room), _)) => room,
+            Some((Err(std::sync::mpsc::TryRecvError::Empty), rx)) => {
+                self.modern.ch_room = Some(rx);
+                return;
+            }
+            _ => Vec::new(),
+        };
+        match self.boot.snapshot_into(room) {
             Ok(game) => {
                 self.modern.ch_due = None;
-                let Some(fe) = self.fe.save_state() else { return };
-                let thumb = self.capture_thumb();
+                let Some(fe) = self.fe.save_state_later() else { return };
                 let name = self.boot.machine().and_then(|m| sor_machine::debug::chapter_name(m, c)).unwrap_or_default();
                 let frame = self.boot.frames;
                 let dir = self.chapter_dir();
+                self.modern.ch_pic = Some(ChapterPic {
+                    chapter: c,
+                    file: chapter_file(&dir, c),
+                    next: self.ticks,
+                    until: self.ticks + PIC_FOR,
+                    step: PicStep::Wait,
+                });
                 let (tx, rx) = channel();
                 std::thread::spawn(move || {
+                    let Ok(fe) = fe.recv() else { return };
                     let path = chapter_file(&dir, c);
                     let _ = std::fs::create_dir_all(&dir);
                     let bytes = crate::snapshots::encode(&game, &fe, frame);
                     match crate::snapshots::write(&path, &bytes) {
                         Ok(()) => {
                             let _ = std::fs::write(path.with_extension("txt"), name.trim());
-                            if let Some(t) = &thumb {
-                                crate::save_browser::SaveBrowser::snapshot_thumb(&path, t);
-                            }
                             println!("reforged: chapter {} checkpoint kept ({})", c + 1, name.trim());
                         }
                         Err(e) => eprintln!("reforged: chapter checkpoint {}: {e}", path.display()),
@@ -516,6 +577,58 @@ impl Game {
             Err(_) if self.ticks >= deadline => self.modern.ch_due = None,
             Err(_) => {}
         }
+    }
+
+    /// Takes the last checkpoint's picture, a step at a time.
+    fn chapter_pic_frame(&mut self) {
+        let Some(mut p) = self.modern.ch_pic.take() else { return };
+        if self.ticks >= p.until {
+            return println!("reforged: chapter {} checkpoint has no picture (the screen stayed black)", p.chapter + 1);
+        }
+        let clear = !self.settings.open && self.modern.photo.is_none() && !self.menus.active(self.ticks);
+        p.step = match p.step {
+            PicStep::Wait if self.ticks >= p.next && clear => match (self.gpu.as_mut(), self.picture.clone()) {
+                (Some(gpu), Some(tex)) => {
+                    let (tx, rx) = channel();
+                    gpu.rt.run(move |r| {
+                        let _ = tx.send(r.start_read(&tex));
+                    });
+                    PicStep::Copied(rx, self.ticks + PIC_READ)
+                }
+                _ => PicStep::Wait,
+            },
+            PicStep::Copied(rx, at) if self.ticks >= at => match (rx.try_recv(), self.gpu.as_mut()) {
+                (Ok(b), Some(gpu)) => {
+                    let (tx, out) = channel();
+                    gpu.rt.run(move |r| {
+                        // About four samples each way per thumbnail pixel.
+                        let step = (b.width() / (crate::save_browser::THUMB_W * 4)).max(1);
+                        let _ = tx.send(r.finish_read(b, step));
+                    });
+                    PicStep::Read(out)
+                }
+                (Err(std::sync::mpsc::TryRecvError::Empty), _) => PicStep::Copied(rx, at),
+                _ => return,
+            },
+            PicStep::Read(rx) => match rx.try_recv() {
+                Ok((w, h, px)) => {
+                    if !black(&px) {
+                        std::thread::spawn(move || {
+                            if let Some(t) = crate::save_browser::Thumb::from_frame(w, h, &px) {
+                                crate::save_browser::SaveBrowser::snapshot_thumb(&p.file, &t);
+                            }
+                        });
+                        return;
+                    }
+                    p.next = self.ticks + PIC_EVERY;
+                    PicStep::Wait
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => PicStep::Read(rx),
+                Err(_) => return,
+            },
+            same => same,
+        };
+        self.modern.ch_pic = Some(p);
     }
 
     /// The chapter list and each chapter's open difficulties, again.
@@ -939,6 +1052,14 @@ mod bench_tests {
 #[cfg(test)]
 mod chapter_tests {
     use super::ChapterWatch;
+
+    #[test]
+    fn a_black_picture_is_told_from_a_dark_one() {
+        let dark = |lit: usize| (0..1000).flat_map(|i| if i < lit { [40, 20, 8, 255] } else { [3, 3, 3, 255] }).collect::<Vec<u8>>();
+        assert!(super::black(&dark(0)));
+        assert!(super::black(&dark(19)));
+        assert!(!super::black(&dark(20)));
+    }
 
     #[test]
     fn checkpoints_on_new_game_and_chapter_change_only() {

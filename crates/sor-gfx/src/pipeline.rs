@@ -222,6 +222,16 @@ impl Pipeline {
         self.await_reply(rx)
     }
 
+    /// [`Pipeline::save_state`] without waiting: the state after every
+    /// frame submitted so far arrives here once the stages reach it
+    /// (another thread may wait for it; frames must still be taken as
+    /// usual).
+    pub fn save_state_later(&mut self) -> Option<Receiver<Vec<u8>>> {
+        let (tx, rx) = sync_channel(1);
+        self.to_vu1.as_ref()?.send(ToVu1::Save(tx)).ok()?;
+        Some(rx)
+    }
+
     /// Replaces the VU1 and GS state (snapshot load). Frames submitted
     /// before still come out first.
     pub fn load_state(&mut self, data: Vec<u8>) -> Result<(), String> {

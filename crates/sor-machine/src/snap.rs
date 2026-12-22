@@ -36,6 +36,17 @@ const TAG_IOP: u32 = u32::from_le_bytes(*b"IOP1");
 /// end before it.
 const TAG_TEXTURES: u32 = u32::from_le_bytes(*b"TEX1");
 
+/// Room for a snapshot (they are about 36.5 MB).
+const SNAPSHOT_ROOM: usize = 40 << 20;
+
+/// Memory for [`Boot::snapshot_into`], every page already handed over.
+/// Takes tens of milliseconds: make it on another thread.
+pub fn snapshot_room() -> Vec<u8> {
+    let mut v = vec![1u8; SNAPSHOT_ROOM];
+    v.clear();
+    v
+}
+
 /// The arguments one guest call was entered with.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Args {
@@ -259,10 +270,18 @@ impl Boot {
     /// Takes a snapshot now, between frames. `Err` says why it cannot be
     /// taken at this frame (try again on a later one).
     pub fn snapshot(&mut self) -> Result<Vec<u8>, String> {
+        self.snapshot_into(Vec::with_capacity(SNAPSHOT_ROOM))
+    }
+
+    /// [`Boot::snapshot`] into memory made before ([`snapshot_room`]):
+    /// most of a snapshot's time is the system handing over 36 MB of new
+    /// memory page by page.
+    pub fn snapshot_into(&mut self, mut buf: Vec<u8>) -> Result<Vec<u8>, String> {
         let chains = self.parked_chains()?;
         let m = self.m.as_deref().ok_or("machine not at the host")?;
         let t0 = std::time::Instant::now();
-        let mut w = Writer::new();
+        buf.clear();
+        let mut w = Writer { buf };
         w.buf.extend_from_slice(MAGIC);
         w.u32(VERSION);
         w.u64(self.frames);

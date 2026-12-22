@@ -732,6 +732,23 @@ struct Bind {
     texs: Vec<gpu::Texture>,
 }
 
+/// A picture on its way to the CPU ([`Renderer::start_read`]).
+pub struct Readback {
+    buf: gpu::Buffer,
+    sent: gpu::SubmissionIndex,
+    w: u32,
+    h: u32,
+    row: u32,
+    half: bool,
+    unorm16: bool,
+}
+
+impl Readback {
+    pub fn width(&self) -> u32 {
+        self.w
+    }
+}
+
 /// The renderer. Feed it commands with [`Renderer::execute`]; get the
 /// picture with [`Renderer::present`].
 pub struct Renderer {
@@ -5292,6 +5309,12 @@ impl Renderer {
     }
 
     pub fn read_rgba(&self, tex: &gpu::Texture) -> (u32, u32, Vec<u8>) {
+        self.finish_read(self.start_read(tex), 1)
+    }
+
+    /// Copies a picture to memory the CPU can read, without waiting for
+    /// it: [`Renderer::finish_read`] a few frames later costs no wait.
+    pub fn start_read(&self, tex: &gpu::Texture) -> Readback {
         let (w, h) = (tex.width(), tex.height());
         let half = tex.format() == gpu::TextureFormat::Rgba16Float;
         // 16-bit unorm (the HUD layer's floor and ceiling): 8 bytes a texel
@@ -5322,16 +5345,33 @@ impl Renderer {
                 depth_or_array_layers: 1,
             },
         );
-        self.queue.submit([enc.finish()]);
-        let slice = buf.slice(..);
-        slice.map_async(gpu::MapMode::Read, |_| {});
-        let _ = self.device.poll(gpu::PollType::wait_indefinitely());
+        let sent = self.queue.submit([enc.finish()]);
+        Readback { buf, sent, w, h, row, half, unorm16 }
+    }
+
+    /// A [`Renderer::start_read`] picture as RGBA8, every `step`-th pixel
+    /// of every `step`-th line (1: all of it).
+    pub fn finish_read(&self, b: Readback, step: u32) -> (u32, u32, Vec<u8>) {
+        let Readback { buf, sent, w, h, row, half, unorm16 } = b;
+        let step = step.max(1) as usize;
+        let bpp = if half || unorm16 { 8 } else { 4 };
+        let (ow, oh) = ((w as usize).div_ceil(step), (h as usize).div_ceil(step));
+        buf.slice(..).map_async(gpu::MapMode::Read, |_| {});
+        let _ = self.device.poll(gpu::PollType::Wait { submission_index: Some(sent), timeout: None });
         let Ok(data) = buf.get_mapped_range(..) else {
-            return (w, h, Vec::new());
+            return (ow as u32, oh as u32, Vec::new());
         };
-        let mut out = Vec::with_capacity((w * h * 4) as usize);
-        for y in 0..h as usize {
-            let line = &data[y * row as usize..y * row as usize + (w * bpp) as usize];
+        let mut out = Vec::with_capacity(ow * oh * 4);
+        let mut thin = Vec::new();
+        for y in (0..h as usize).step_by(step) {
+            let mut line = &data[y * row as usize..y * row as usize + w as usize * bpp];
+            if step > 1 {
+                thin.clear();
+                for px in line.chunks_exact(bpp).step_by(step) {
+                    thin.extend_from_slice(px);
+                }
+                line = &thin;
+            }
             if half {
                 out.extend(line.chunks_exact(2).map(|c| {
                     let v = f16_to_f32(u16::from_le_bytes([c[0], c[1]]));
@@ -5345,7 +5385,7 @@ impl Renderer {
         }
         drop(data);
         buf.unmap();
-        (w, h, out)
+        (ow as u32, oh as u32, out)
     }
 
     /// Reads every render target back as RGBA8 (alpha as the GS stores it,

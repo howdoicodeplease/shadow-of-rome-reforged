@@ -1814,6 +1814,7 @@ impl Game {
         self.snap_pending = None;
         self.hold_pad = true;
         self.modern.watch.jumped();
+        self.modern.ch_pic = None;
         Ok(())
     }
 
