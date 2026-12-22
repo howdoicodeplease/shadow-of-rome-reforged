@@ -166,6 +166,44 @@ fn slow_on() -> bool {
 /// The slowest watched render frame since `take_slowest` (ms, its line).
 static SLOWEST: std::sync::Mutex<Option<(f64, String)>> = std::sync::Mutex::new(None);
 
+thread_local! {
+    /// Where the native drawing is: (step, since), and each step's time in
+    /// this watched frame (with `SOR_PERF_SLOW_MS`).
+    static STEP: Cell<Option<(&'static str, Instant)>> = const { Cell::new(None) };
+    static STEPS: std::cell::RefCell<Vec<(&'static str, u64, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The native drawing enters `name`: the time since the last call goes to
+/// the step named then. Steps don't nest; `step("")` ends the last one.
+pub(crate) fn step(name: &'static str) {
+    if !slow_on() {
+        return;
+    }
+    let now = Instant::now();
+    if let Some((n, t)) = STEP.with(|s| s.replace((!name.is_empty()).then_some((name, now)))) {
+        let ns = now.duration_since(t).as_nanos() as u64;
+        STEPS.with(|s| {
+            let mut s = s.borrow_mut();
+            match s.iter_mut().find(|e| e.0 == n) {
+                Some(e) => {
+                    e.1 += ns;
+                    e.2 += 1;
+                }
+                None => s.push((n, ns, 1)),
+            }
+        });
+    }
+}
+
+/// Ends the running step when a function returns, however it does.
+pub(crate) struct Steps;
+
+impl Drop for Steps {
+    fn drop(&mut self) {
+        step("");
+    }
+}
+
 /// Watches one `execute` until dropped: with `SOR_PERF_SLOW_MS` the frame's
 /// time, the parts it spent it in and its loads are kept when it is the
 /// slowest since the last `take_slowest`.
@@ -181,6 +219,9 @@ fn device_work() -> Vec<(&'static str, u64, u64)> {
 }
 
 pub(crate) fn watch() -> Watch {
+    if slow_on() {
+        STEPS.with(|s| s.borrow_mut().clear());
+    }
     Watch(slow_on().then(|| (Instant::now(), SUM.with(|s| s.get()), COUNT.with(|c| c.get()), LOADS.with(|c| c.get()), device_work())))
 }
 
@@ -198,6 +239,15 @@ impl Drop for Watch {
         parts.sort_by(|a, b| b.1.total_cmp(&a.1));
         for (n, v) in parts.iter().take(6) {
             line += &format!(" {n} {v:.1}");
+        }
+        let mut steps = STEPS.with(|s| s.borrow().clone());
+        steps.retain(|s| s.1 >= 300_000);
+        steps.sort_by(|a, b| b.1.cmp(&a.1));
+        if !steps.is_empty() {
+            line += "; native steps:";
+            for (n, ns, c) in steps.iter().take(8) {
+                line += &format!(" {n} {:.1} (x{c})", *ns as f64 / 1e6);
+            }
         }
         let up = c1[0].saturating_sub(c0[0]);
         if up > 0 {

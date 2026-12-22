@@ -339,8 +339,23 @@ pub(crate) fn make_parallax(t: &sor_gs::tex::Texture, rep: Option<&sor_gs::tex::
     }))
 }
 
-/// Frames a native texture may go undrawn before it is dropped.
-const TEXTURE_FRAMES: u64 = 120;
+/// Frames a native texture may go undrawn before it is dropped: a minute.
+/// Characters walk out of view and back, and a texture that comes back has
+/// its pack picture, material maps and ray tracing copy uploaded again in
+/// the frame that draws it (the cell: four of them at once, a 24 ms picture).
+const TEXTURE_FRAMES: u64 = 3600;
+
+/// With more textures than this held (the largest areas draw about 135),
+/// ones undrawn for [`TEXTURE_FRAMES_FULL`] frames go too: a few area
+/// changes in a minute don't pile up.
+const TEXTURES_HELD: usize = 256;
+const TEXTURE_FRAMES_FULL: u64 = 120;
+
+/// The textures to drop at `frame`, from the frame each was last drawn in.
+fn idle_textures(textures: &std::collections::HashMap<u64, u64>, frame: u64) -> Vec<u64> {
+    let keep = if textures.len() > TEXTURES_HELD { TEXTURE_FRAMES_FULL } else { TEXTURE_FRAMES };
+    textures.iter().filter(|(_, &f)| f + keep < frame).map(|(&k, _)| k).collect()
+}
 
 impl Renderer {
     /// The view change `scene_prep` applies to every native camera
@@ -532,8 +547,7 @@ impl Renderer {
                 }
             }
             r.end_frame();
-            let old: Vec<u64> =
-                self.scene.textures.iter().filter(|(_, &f)| f + TEXTURE_FRAMES < frame).map(|(&k, _)| k).collect();
+            let old = idle_textures(&self.scene.textures, frame);
             if let Some(be) = self.scene.backend.as_mut() {
                 be.end_frame();
             }
@@ -566,8 +580,7 @@ impl Renderer {
         }
         let Some(be) = self.scene.backend.as_mut() else { return };
         be.end_frame();
-        let old: Vec<u64> =
-            self.scene.textures.iter().filter(|(_, &f)| f + TEXTURE_FRAMES < frame).map(|(&k, _)| k).collect();
+        let old = idle_textures(&self.scene.textures, frame);
         for k in old {
             be.drop_texture(k);
             self.scene.textures.remove(&k);
@@ -829,14 +842,18 @@ impl Renderer {
     ) {
         let rhi = self.scene.rhi.is_some() && !(self.taa_wgpu() && !rhi_motion());
         if rhi {
+            crate::prof::step("models: flush before");
             self.rhi_flush_unless_joins(enc, b, ctx);
         }
+        crate::prof::step("models: target");
         let p = self.scene_prep(enc, b, ctx, mem);
         let frame = self.frame;
         let mut out = ModelSet { instance: set.instance, draws: Vec::with_capacity(set.draws.len()) };
         let wgpu_too = !rhi || !set.draws.iter().all(sor_native_rhi::supports_model);
+        crate::prof::step("models: ask packs");
         self.prefetch_packs(set.draws.iter().map(|d| &d.material), ctx, mem);
         let prep_prof = crate::prof::time(crate::prof::Part::ModelsPrep);
+        crate::prof::step("models: rest");
         for d in &set.draws {
             let mut d = d.clone();
             p.view(&mut d.camera);
@@ -849,13 +866,16 @@ impl Renderer {
                 Some(TexRef::Gs { texa, .. }) => Some(texa),
                 _ => None,
             };
+            crate::prof::step("models: game texture");
             if !self.scene.native_texture_for(&mut d.material, ctx, mem, frame, wgpu_too) {
                 continue;
             }
             if let Some(tex0) = tex0 {
+                crate::prof::step("models: ray tracing maps");
                 self.rt_pack_maps(tex0, ctx, mem);
                 // A character look's own mesh wears the look's textures.
                 let look = self.scene.hd.get(&d.mesh).filter(|e| e.look.is_some()).map(|e| e.hash);
+                crate::prof::step("models: pack colour");
                 self.pack_colour(&mut d.material, tex0, texa, look, ctx, mem, frame, wgpu_too);
                 if rhi {
                     // Under the id the draw uses (a pack's colour has its own).
@@ -863,9 +883,11 @@ impl Renderer {
                         Some(TexRef::Native(k)) => Some(k),
                         _ => None,
                     };
+                    crate::prof::step("models: material maps");
                     self.material_maps_for(tex0, key, ctx, mem);
                 }
             }
+            crate::prof::step("models: rest");
             out.draws.push(d);
         }
         drop(prep_prof);
@@ -876,6 +898,7 @@ impl Renderer {
             }
             {
                 let _prof = crate::prof::time(crate::prof::Part::ModelsRt);
+                crate::prof::step("models: ray tracing");
                 self.rt_collect_models(p.key, p.zkey, &out);
             }
             let note_prof = crate::prof::time(crate::prof::Part::ModelsNote);
@@ -886,9 +909,11 @@ impl Renderer {
                 let cam = out.draws.iter().find(|d| !matches!(d.program, sor_native::items::ModelProgram::Effect(_))).map(|d| d.camera);
                 self.photo_note(p.key, p.zkey, cam.as_ref(), lit.map(|d| &d.lights));
             }
+            crate::prof::step("models: footprints");
             self.ground_note_models(&out);
             drop(note_prof);
             let _prof = crate::prof::time(crate::prof::Part::ModelsEncode);
+            crate::prof::step("models: record");
             self.scene_encode(enc, &p, Item::Models(out));
         }
     }
@@ -927,8 +952,10 @@ impl Renderer {
     ) {
         let rhi = self.scene.rhi.is_some() && !(self.taa_wgpu() && !rhi_motion());
         if rhi {
+            crate::prof::step("level: flush before");
             self.rhi_flush_unless_joins(enc, b, ctx);
         }
+        crate::prof::step("level: target");
         let p = self.scene_prep(enc, b, ctx, mem);
         let frame = self.frame;
         let fog = ctx.fogcol.to_le_bytes();
@@ -941,6 +968,7 @@ impl Renderer {
         let foliage_on = foliage::enabled();
         let relief_on = self.relief_on();
         let mut heights: Vec<Option<Option<std::sync::Arc<sor_native::relief::Relief>>>> = Vec::new();
+        crate::prof::step("level: ask packs");
         self.prefetch_packs(set.draws.iter().flat_map(|d| d.groups.iter()), ctx, mem);
         for d in &set.draws {
             let mut d = d.clone();
@@ -986,6 +1014,7 @@ impl Renderer {
                     _ => None,
                 };
                 let game = m.texture;
+                crate::prof::step("level: game texture");
                 let drawn = self.scene.native_texture_for(m, ctx, mem, frame, wgpu_too);
                 // A shadow the game paints on the level, where ray tracing
                 // casts the real one: left out like an unresolved group.
@@ -994,15 +1023,19 @@ impl Renderer {
                     continue;
                 }
                 if let (true, Some(tex0)) = (relief_on, tex0) {
+                    crate::prof::step("level: 3D wall heights");
                     let h = self.relief_height(m, tex0, ctx, mem);
                     *heights.last_mut().expect("just pushed") = h;
                 }
                 if let (true, Some(tex0)) = (drawn, tex0) {
+                    crate::prof::step("level: ray tracing maps");
                     self.rt_pack_maps(tex0, ctx, mem);
+                    crate::prof::step("level: pack colour");
                     self.pack_colour(m, tex0, texa, None, ctx, mem, frame, wgpu_too);
                 }
                 // Foliage: what the texture shows (worked out once).
                 if let (true, true, Some(tex0), Some(TexRef::Native(id))) = (drawn, foliage_on, tex0, m.texture) {
+                    crate::prof::step("level: foliage kind");
                     self.scene.foliage.kind(id, || {
                         let t = ctx.texture(tex0)?.texture.get(mem);
                         Some((t.width, t.height, t.texels.to_vec()))
@@ -1010,15 +1043,18 @@ impl Renderer {
                 }
                 if drawn && depth > 0.0 && !(in_relief && relief::takes_relief(m)) {
                     if let Some(tex0) = tex0 {
+                        crate::prof::step("level: parallax");
                         self.parallax_for(m, tex0, ctx, mem, frame, wgpu_too, depth);
                     }
                 }
                 // Material maps under the key the group draws with (a
                 // parallax variant's own key too).
                 if let (true, true, Some(tex0), Some(TexRef::Native(k))) = (rhi, drawn, tex0, m.texture) {
+                    crate::prof::step("level: material maps");
                     self.material_maps_for(tex0, Some(k), ctx, mem);
                 }
             }
+            crate::prof::step("level: rest");
             if d.groups.iter().all(|m| matches!(m.texture, Some(TexRef::Gs { .. }))) {
                 continue;
             }
@@ -1035,16 +1071,19 @@ impl Renderer {
             if let Some((j, cut)) = self.taa_frame_parts(&parts) {
                 self.scene.backend_begin_frame(j, cut);
             }
+            crate::prof::step("level: ray tracing");
             self.rt_collect_stage(p.key, p.zkey, &out);
             if !unseen.is_empty() {
                 self.rt_collect_stage(p.key, p.zkey, &StageSet { instance: set.instance, draws: unseen });
             }
             // Foliage copies after ray tracing took the game's meshes.
             if foliage_on {
+                crate::prof::step("level: foliage");
                 self.scene.foliage_apply(&mut out, frame, wgpu_too);
             }
             let cam = out.draws.first().map(|d| d.camera);
             self.photo_note(p.key, p.zkey, cam.as_ref(), None);
+            crate::prof::step("level: record");
             self.scene_encode(enc, &p, Item::Stage(out));
         }
     }
@@ -1999,6 +2038,20 @@ mod tests {
         assert_eq!(ws[0][0], 0.75);
         assert_eq!(wc[0][0], 0.75);
         assert_eq!(ws[3][1], 2048.0);
+    }
+
+    #[test]
+    fn textures_stay_a_minute_unless_many_are_held() {
+        // Out of view for 565 frames, as in the cell: still held.
+        let mut t = std::collections::HashMap::from([(1, 100), (2, 665)]);
+        assert!(super::idle_textures(&t, 665).is_empty());
+        // More than a minute: dropped, the one in use kept.
+        t.insert(2, 3701);
+        assert_eq!(super::idle_textures(&t, 3701), [1]);
+        // Many held (area changes): the ones undrawn for two seconds go.
+        t.extend((10..10 + super::TEXTURES_HELD as u64).map(|k| (k, 3701)));
+        t.insert(3, 3580);
+        assert_eq!(super::idle_textures(&t, 3701).iter().copied().collect::<std::collections::BTreeSet<_>>(), std::collections::BTreeSet::from([1, 3]));
     }
 }
 

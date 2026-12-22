@@ -4975,6 +4975,8 @@ impl Renderer {
         mem: &LocalMemory,
     ) {
         let _prof = prof::time(prof::Part::DrawNative);
+        let _steps = prof::Steps;
+        prof::step("free old frames");
         // Frames two older than this one are done. One older is kept: the
         // game's frame clear and display copy (claimed by capture frame N)
         // come in the stream before frame N-1's scene items.
@@ -4984,8 +4986,10 @@ impl Renderer {
             popped = true;
         }
         if popped {
+            prof::step("forget meshes");
             self.flush_forget();
         }
+        prof::step("copy item");
         let Some(item) = self
             .native
             .get(&frame)
@@ -5000,6 +5004,7 @@ impl Renderer {
         if let Some(f) = self.native.get(&frame) {
             self.atmos.depth_fx.area = f.area_fx;
         }
+        prof::step("replay item");
         let item = self.replay_item(item);
         // A VR eye (`vr`): the eye's camera on top.
         let item = self.vr_move(item, ctx);
@@ -5008,6 +5013,17 @@ impl Renderer {
         if std::env::var_os("SOR_NATIVE_HIDE").is_some() {
             return;
         }
+        prof::step(match &item {
+            sor_native::Item::Movie(_) => "movie",
+            sor_native::Item::Models(_) => "models: rest",
+            sor_native::Item::Stage(_) => "level: rest",
+            sor_native::Item::Fx(_) => "effects",
+            sor_native::Item::Shadows(_) => "shadows",
+            sor_native::Item::Water(_) => "water",
+            sor_native::Item::Post(_) => "screen effect",
+            sor_native::Item::Frame(_) => "clear or copy",
+            _ => "other item",
+        });
         match item {
             sor_native::Item::Movie(m) if self.draw_movie_native(enc, b, &m, mem) => {}
             sor_native::Item::Movie(m) => {
