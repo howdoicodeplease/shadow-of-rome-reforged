@@ -126,6 +126,9 @@ pub(super) enum PicStep {
     Read(Receiver<(u32, u32, Vec<u8>)>),
 }
 
+/// Ticks from the checkpoint to the first look. Right after a load the
+/// picture on screen can still be the one from before it (the title's map).
+const PIC_AFTER: u64 = 120;
 /// Ticks between looks for a picture that is not black.
 const PIC_EVERY: u64 = 30;
 /// How long to look.
@@ -553,7 +556,7 @@ impl Game {
                 self.modern.ch_pic = Some(ChapterPic {
                     chapter: c,
                     file: chapter_file(&dir, c),
-                    next: self.ticks,
+                    next: self.ticks + PIC_AFTER,
                     until: self.ticks + PIC_FOR,
                     step: PicStep::Wait,
                 });
@@ -585,7 +588,11 @@ impl Game {
         if self.ticks >= p.until {
             return println!("reforged: chapter {} checkpoint has no picture (the screen stayed black)", p.chapter + 1);
         }
-        let clear = !self.settings.open && self.modern.photo.is_none() && !self.menus.active(self.ticks);
+        let clear = !self.settings.open
+            && self.modern.photo.is_none()
+            && !self.menus.active(self.ticks)
+            && !self.loading_was
+            && self.loading_alpha == 0.0;
         p.step = match p.step {
             PicStep::Wait if self.ticks >= p.next && clear => match (self.gpu.as_mut(), self.picture.clone()) {
                 (Some(gpu), Some(tex)) => {
