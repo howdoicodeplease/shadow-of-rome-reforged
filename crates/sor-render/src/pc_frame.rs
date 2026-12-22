@@ -117,6 +117,11 @@ pub(crate) struct Clear {
     pub colour: [f32; 4],
     /// Depth32Float value, when the clear writes depth.
     pub depth: Option<f32>,
+    /// No clear this tick: the slot starts from the last tick's picture
+    /// (the PS2 back buffer still held it; the loading bar is drawn over
+    /// the last picture like this), and frames between ticks show the
+    /// tick's picture as it is instead of drawing it again.
+    pub seed: bool,
 }
 
 #[derive(Default)]
@@ -179,6 +184,16 @@ pub(crate) struct PcFrame {
     /// the next tick draws them again (else the screen went black under
     /// the settings menu, where the game does not draw).
     pub scales: BTreeMap<u32, [f32; 2]>,
+    /// This tick has no clear: its slot still has to be started from the
+    /// last tick's picture (`pc_seed`).
+    pub seed_pending: bool,
+}
+
+/// `SOR_PC_SEED=0`: a tick with no clear (or with draws into the back
+/// buffer before it) goes the original way, as before Dec 22.
+fn pc_seed_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOR_PC_SEED").map_or(true, |v| v.trim() != "0"))
 }
 
 /// `SOR_PC_FRAME=1|0` overrides the setting.
@@ -318,6 +333,12 @@ impl Renderer {
         self.pc.efx_at.clear();
         let mut clear = None;
         let mut items = Vec::new();
+        // The last tick was drawn the PC way (its picture is in a slot): a
+        // tick without a clear can start from it (`Clear::seed`).
+        let seedable = pc_seed_on() && self.pc.kept.is_some();
+        // Draws into the picture taken before any clear (dropped if a
+        // clear comes after them: on the PS2 it wiped them).
+        let mut before_clear = false;
         for (i, c) in cmds.iter().enumerate() {
             match c {
                 Command::Draw(d) => {
@@ -347,13 +368,21 @@ impl Renderer {
                     if k == l.scene && !route && clear.is_none() {
                         if let Some(c) = Self::pc_clear_draw(d, l) {
                             clear = Some(c);
+                            if before_clear {
+                                before_clear = false;
+                                items.clear();
+                                self.pc.efx_at.clear();
+                                self.pc.art_items.clear();
+                            }
                             continue;
                         }
                     }
                     // Native combat effects go to the picture too (as the
                     // fx item they become, `native_efx`).
                     if k == l.scene && !route && self.efx.idx.contains(&i) && self.efx_native(d, route) {
-                        if clear.is_none() {
+                        if clear.is_none() && seedable {
+                            before_clear = true;
+                        } else if clear.is_none() {
                             if std::env::var_os("SOR_PC_DEBUG").is_some() {
                                 eprintln!("pc: draw {i} into the picture before the clear: tme {} tbp {:#x} abe {} n {} kind {:?} fst {} prim {:?} efx {}", d.state.tme, d.state.tex0.tbp0(), d.state.abe, d.vertices.len(), d.kind, d.state.fst, d.vertices.iter().map(|v| (v.x, v.y, v.z, v.rgba)).collect::<Vec<_>>(), self.efx.idx.contains(&i));
                                 eprintln!("pc:   frame {:#x} fbmsk {:#x} zbuf {:#x} test {:#x} alpha {:#x} scissor {:?} prev {:?}", d.state.frame.0, d.state.frame.fbmsk(), d.state.zbuf.0, d.state.test.0, d.state.alpha.0, d.state.scissor, cmds.get(i.wrapping_sub(1)).map(|c| matches!(c, Command::Native{..})));
@@ -376,7 +405,9 @@ impl Renderer {
                     let other_target = !reads_own(l.scene) && !reads_own(l.shown)
                         && (!pc_reads_old() || (plain_read(d) && plain_copies.iter().any(|&p| d.state.tex0.tbp0() / 32 == p & 0xffff && d.state.tex0.tbw() == (p >> 16) & 0x3f)));
                     if k == l.scene && !route && l.shift == [0.0, 0.0] && (!self.samples_target(d) || other_target) {
-                        if clear.is_none() {
+                        if clear.is_none() && seedable {
+                            before_clear = true;
+                        } else if clear.is_none() {
                             if std::env::var_os("SOR_PC_DEBUG").is_some() {
                                 eprintln!("pc: draw {i} into the picture before the clear: tme {} tbp {:#x} abe {} n {} kind {:?} fst {} prim {:?} efx {}", d.state.tme, d.state.tex0.tbp0(), d.state.abe, d.vertices.len(), d.kind, d.state.fst, d.vertices.iter().map(|v| (v.x, v.y, v.z, v.rgba)).collect::<Vec<_>>(), self.efx.idx.contains(&i));
                                 eprintln!("pc:   frame {:#x} fbmsk {:#x} zbuf {:#x} test {:#x} alpha {:#x} scissor {:?} prev {:?}", d.state.frame.0, d.state.frame.fbmsk(), d.state.zbuf.0, d.state.test.0, d.state.alpha.0, d.state.scissor, cmds.get(i.wrapping_sub(1)).map(|c| matches!(c, Command::Native{..})));
@@ -468,7 +499,14 @@ impl Renderer {
                                 clear = Some(Clear {
                                     colour: [rgba[0] as f32 / 255.0, rgba[1] as f32 / 255.0, rgba[2] as f32 / 255.0, rgba[3] as f32 / 128.0],
                                     depth: (!ctx.zbuf.zmsk()).then(|| (z as f32).min(max) / 2f32.powf(zbits)),
+                                    seed: false,
                                 });
+                                if before_clear {
+                                    before_clear = false;
+                                    items.clear();
+                                    self.pc.efx_at.clear();
+                                    self.pc.art_items.clear();
+                                }
                             }
                             FrameOpKind::Copy { .. } => return Err("copy into the picture"),
                         },
@@ -549,6 +587,9 @@ impl Renderer {
         }
         match clear {
             Some(c) => Ok((c, items)),
+            // Only screen-space draws (3D items before a clear returned
+            // above): the slot starts from the last tick's picture.
+            None if seedable => Ok((Clear { seed: true, ..Clear::default() }, items)),
             None => Err("no clear"),
         }
     }
@@ -586,6 +627,7 @@ impl Renderer {
         Some(Clear {
             colour: [v0.rgba[0] as f32 / 255.0, v0.rgba[1] as f32 / 255.0, v0.rgba[2] as f32 / 255.0, v0.rgba[3] as f32 / 128.0],
             depth: writes_z.then(|| ((v0.z as f64).min(max) / 2f64.powf(zbits)) as f32),
+            seed: false,
         })
     }
 
@@ -722,9 +764,11 @@ impl Renderer {
         self.pc.frame_copy = None;
         self.pc.copied = false;
         self.pc.tick_copied = false;
+        self.pc.seed_pending = false;
         match self.pc_check(cmds, hud, rt_points, Some(plan)) {
             Ok((clear, items)) => {
                 self.pc.active = true;
+                self.pc.seed_pending = clear.seed;
                 self.pc.clear = Some(clear);
                 self.pc.kept = Some(KeptScene { items: items.clone(), clear, efx_at: self.pc.efx_at.clone(), copy: self.pc.copy.clone(), frame_copy: self.pc.frame_copy.clone(), art: self.pc.art_items.clone() });
                 self.pc.items = items;
@@ -871,10 +915,40 @@ impl Renderer {
     pub(crate) fn pc_prep(&mut self, enc: &mut gpu::CommandEncoder, b: &mut Batch, key: u32) -> Option<(u32, u32, u32, u32, [f32; 2])> {
         let slot = self.pc_target_for(key)?;
         self.flush(enc, b);
+        self.pc_seed(enc);
         let (k, z) = self.pc_ensure(slot);
         let l = self.pc.layout?;
         let (w, h) = { let t = &self.targets[&k]; (t.width, t.height) };
         Some((k, z, w, h, l.shift))
+    }
+
+    /// A tick with no clear (`Clear::seed`): copies the last tick's picture
+    /// into the slot this tick draws, once, before the first draw into it
+    /// (or before the display copy, when nothing is drawn). The depth
+    /// buffer is shared by the slots and still holds the last tick's.
+    pub(crate) fn pc_seed(&mut self, enc: &mut gpu::CommandEncoder) {
+        if !self.pc.seed_pending || self.replay.alpha.is_some() || self.pc.layout.is_none() {
+            return;
+        }
+        self.pc.seed_pending = false;
+        let dst = self.pc_draw_slot();
+        self.pc_copy_slot(enc, dst ^ 1, dst);
+    }
+
+    /// Copies picture slot `src` into slot `dst` (made if missing); skipped
+    /// when `src` is missing or its size differs.
+    fn pc_copy_slot(&mut self, enc: &mut gpu::CommandEncoder, src: u32, dst: u32) {
+        let (dk, _) = self.pc_ensure(dst);
+        let Some(s) = self.targets.get(&(PC_KEY + src)) else { return };
+        let d = &self.targets[&dk];
+        if (s.tex.width(), s.tex.height()) != (d.tex.width(), d.tex.height()) {
+            return;
+        }
+        fn at(tex: &gpu::Texture) -> gpu::TexelCopyTextureInfo<'_> {
+            gpu::TexelCopyTextureInfo { texture: tex, mip_level: 0, origin: gpu::Origin3d::ZERO, aspect: gpu::TextureAspect::All }
+        }
+        enc.copy_texture_to_texture(at(&s.tex), at(&d.tex), gpu::Extent3d { width: d.tex.width(), height: d.tex.height(), depth_or_array_layers: 1 });
+        self.work[1] += 1;
     }
 
     /// Clears picture slot `slot` (colour and depth).
@@ -915,7 +989,16 @@ impl Renderer {
         let Some(l) = self.pc.layout else { return };
         let key = tkey(ctx.frame.fbp(), ctx.frame.fbw());
         match op.kind {
-            FrameOpKind::Copy { fbp, fbw, .. } if tkey(fbp, fbw) == l.scene && key == l.shown => self.pc_on_copy(),
+            FrameOpKind::Copy { fbp, fbw, .. } if tkey(fbp, fbw) == l.scene && key == l.shown => {
+                // A tick with no clear and nothing drawn before the copy:
+                // the slot it makes current must hold the last picture.
+                if self.pc.seed_pending {
+                    self.flush(enc, b);
+                    self.rhi_flush(enc);
+                    self.pc_seed(enc);
+                }
+                self.pc_on_copy()
+            }
             FrameOpKind::Clear { .. } if key == l.scene && self.pc.active => {
                 self.flush(enc, b);
                 self.rhi_flush(enc);
@@ -1107,7 +1190,15 @@ impl Renderer {
         self.scene.motion_replay_begin();
         let mut b = Batch::default();
         let mut enc = self.device.create_command_encoder(&Default::default());
-        self.pc_clear(&mut enc, 2, kept.clear);
+        // A tick with no clear (`Clear::seed`) is shown as it was drawn: its
+        // draws went over the last picture, and drawing them again would
+        // draw them twice.
+        if kept.clear.seed {
+            let tick_slot = self.pc_draw_slot();
+            self.pc_copy_slot(&mut enc, tick_slot, 2);
+        } else {
+            self.pc_clear(&mut enc, 2, kept.clear);
+        }
         if std::env::var_os("SOR_PC_LIST").is_some() && self.pc.replays % 50 == 0 {
             for (c, f) in &kept.items {
                 let what = match c {
@@ -1120,7 +1211,7 @@ impl Renderer {
         }
         let mut efx = kept.efx_at.iter();
         self.gmark(&mut enc, "pc clear");
-        for (n, (c, rt)) in kept.items.iter().enumerate() {
+        for (n, (c, rt)) in kept.items.iter().enumerate().filter(|_| !kept.clear.seed) {
             if self.gprof.is_some() {
                 let l = self.gprof_label(c);
                 self.gmark(&mut enc, l);

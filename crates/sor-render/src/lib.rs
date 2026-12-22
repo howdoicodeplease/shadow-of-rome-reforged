@@ -2715,6 +2715,7 @@ impl Renderer {
         let pc_depth = match self.pc_target_for(fbp) {
             Some(slot) if self.clamping == 0 && !self.converting && !self.ui.route => {
                 self.flush(enc, b);
+                self.pc_seed(enc);
                 Some(self.pc_ensure(slot))
             }
             _ => None,
