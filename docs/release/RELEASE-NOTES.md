@@ -1,4 +1,17 @@
-# Shadow of Rome: Reforged v0.1.0 (first public release)
+# Shadow of Rome: Reforged v0.1.1 (first-save fix)
+
+**Fixed since v0.1.0:** a new player with no saves got stuck at the game's
+first save. Answering "No" to "Create a save file?" asked the same question
+again forever, and answering "Yes" saved but never left the save screen. The
+game now makes the save file by itself and carries on. This is the only change
+since v0.1.0.
+
+**Updating:** copy the files from this zip over your v0.1.0 folder. Your
+installed game, settings and saves there are kept.
+
+**Stuck in v0.1.0 right now?** Answer "Yes", wait a few seconds and close the
+game: the save was written. Then update and load it. If you already had saves,
+you were not affected.
 
 **Early pre-release: it plays, but expect bugs.** A native PC port of
 *Shadow of Rome* (PS2, 2005, PAL SLES-52950), rebuilt in Rust from a
@@ -7,7 +20,7 @@ game from your own disc image.
 
 ## Getting started
 
-1. Download the `ShadowOfRome-Reforged-v0.1.0-windows-x64...zip` below and unzip it
+1. Download the `ShadowOfRome-Reforged-v0.1.1-windows-x64...zip` below and unzip it
    into its own folder.
 2. Run `Shadow of Rome.exe`, click **Install from disc image** and pick
    your `.iso` (PAL, SLES-52950).
@@ -39,12 +52,11 @@ Full instructions: `README.txt` in the zip.
 
 ## Known issues
 
-- Fill in before publishing.
 - DLSS works with the Vulkan API only; with DirectX 12 it falls back to TAA.
 - The 16:9 menu art generator needs an NVIDIA GPU and Python; without it,
   menus fill the screen sides with a soft edge blend.
 
 ## Checksums
 
-`ShadowOfRome-Reforged-v0.1.0-windows-x64.zip.sha256` (written by the
+`ShadowOfRome-Reforged-v0.1.1-windows-x64.zip.sha256` (written by the
 release script).

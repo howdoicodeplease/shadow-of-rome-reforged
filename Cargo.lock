@@ -250,7 +250,7 @@ dependencies = [
 
 [[package]]
 name = "boot-shot"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "flate2",
  "png",
@@ -577,7 +577,7 @@ checksum = "0c87e182de0887fd5361989c677c4e8f5000cd9491d6d563161a8f3a5519fc7f"
 
 [[package]]
 name = "decomp2rs"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "digest"
@@ -687,11 +687,11 @@ checksum = "edf234dd1594d6dd434a8fb8cada51ddbbc593e40e4a01556a0b31c62da2775b"
 
 [[package]]
 name = "dwarf2rs"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "ee-capture"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ee-oracle",
  "miniz_oxide 0.8.9",
@@ -703,7 +703,7 @@ dependencies = [
 
 [[package]]
 name = "ee-oracle"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "sor-ps2",
  "sor-sim",
@@ -834,7 +834,7 @@ dependencies = [
 
 [[package]]
 name = "fpu-probe"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ee-oracle",
  "sor-ps2",
@@ -911,7 +911,7 @@ dependencies = [
 
 [[package]]
 name = "gfx-replay"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "png",
  "ruzstd",
@@ -1025,7 +1025,7 @@ dependencies = [
 
 [[package]]
 name = "gs-replay"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "png",
  "sor-gpu",
@@ -1591,14 +1591,14 @@ dependencies = [
 
 [[package]]
 name = "native-diff"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "png",
 ]
 
 [[package]]
 name = "native-vk-scene"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "flate2",
  "png",
@@ -2287,7 +2287,7 @@ checksum = "7e9b9cf600136f5b976fbc5727d58c26e1ecab8ee23088d44ef1c7af793550ab"
 
 [[package]]
 name = "port-check"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ee-oracle",
  "sor-platform",
@@ -2367,7 +2367,7 @@ dependencies = [
 
 [[package]]
 name = "ps2-census"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "flate2",
  "native-diff",
@@ -2493,7 +2493,7 @@ dependencies = [
 
 [[package]]
 name = "reforged"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ab_glyph",
  "cpal",
@@ -2564,7 +2564,7 @@ dependencies = [
 
 [[package]]
 name = "rhi-dx12"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "gpu-allocator",
  "libloading 0.8.9",
@@ -2577,7 +2577,7 @@ dependencies = [
 
 [[package]]
 name = "rhi-vk"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ash",
  "gpu-allocator",
@@ -2653,7 +2653,7 @@ dependencies = [
 
 [[package]]
 name = "scene-test"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "flate2",
  "native-diff",
@@ -2697,7 +2697,7 @@ dependencies = [
 
 [[package]]
 name = "sdk-check"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ee-oracle",
  "sor-ps2",
@@ -2891,14 +2891,14 @@ dependencies = [
 
 [[package]]
 name = "sor-audio"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "sor-platform",
 ]
 
 [[package]]
 name = "sor-enhance"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "filmcraft-mpeg2v",
  "ort",
@@ -2910,7 +2910,7 @@ dependencies = [
 
 [[package]]
 name = "sor-extract"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "gltf",
  "jpeg-decoder",
@@ -2922,14 +2922,14 @@ dependencies = [
 
 [[package]]
 name = "sor-framegen"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "libloading 0.8.9",
 ]
 
 [[package]]
 name = "sor-gfx"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "sor-gs",
  "sor-native",
@@ -2939,7 +2939,7 @@ dependencies = [
 
 [[package]]
 name = "sor-gpu"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "naga",
  "rhi-dx12",
@@ -2948,7 +2948,7 @@ dependencies = [
 
 [[package]]
 name = "sor-gs"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "lzma-rs",
  "ruzstd",
@@ -2956,14 +2956,14 @@ dependencies = [
 
 [[package]]
 name = "sor-hudart"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "tiny-skia",
 ]
 
 [[package]]
 name = "sor-install"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "sha1",
  "sor-platform",
@@ -2971,7 +2971,7 @@ dependencies = [
 
 [[package]]
 name = "sor-machine"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "sor-audio",
  "sor-install",
@@ -2983,7 +2983,7 @@ dependencies = [
 
 [[package]]
 name = "sor-matgen"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "png",
  "sor-native",
@@ -2991,7 +2991,7 @@ dependencies = [
 
 [[package]]
 name = "sor-mod"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "png",
  "serde",
@@ -3007,7 +3007,7 @@ dependencies = [
 
 [[package]]
 name = "sor-modtool"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "sor-machine",
  "sor-mod",
@@ -3016,7 +3016,7 @@ dependencies = [
 
 [[package]]
 name = "sor-native"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bevy_mikktspace",
  "bytemuck",
@@ -3028,7 +3028,7 @@ dependencies = [
 
 [[package]]
 name = "sor-native-rhi"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytemuck",
  "naga",
@@ -3044,7 +3044,7 @@ dependencies = [
 
 [[package]]
 name = "sor-net"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bincode",
  "flate2",
@@ -3059,7 +3059,7 @@ dependencies = [
 
 [[package]]
 name = "sor-platform"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ee-oracle",
  "filmcraft-mpeg2v",
@@ -3067,11 +3067,11 @@ dependencies = [
 
 [[package]]
 name = "sor-ps2"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "sor-render"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ab_glyph",
  "bytemuck",
@@ -3091,11 +3091,11 @@ dependencies = [
 
 [[package]]
 name = "sor-runtime"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "sor-sim"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "sor-ps2",
  "sor-types",
@@ -3103,7 +3103,7 @@ dependencies = [
 
 [[package]]
 name = "sor-texcomp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bcdec_rs",
  "intel_tex_2",
@@ -3114,14 +3114,14 @@ dependencies = [
 
 [[package]]
 name = "sor-types"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "sor-ps2",
 ]
 
 [[package]]
 name = "sor-ui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytemuck",
  "naga",
@@ -3131,7 +3131,7 @@ dependencies = [
 
 [[package]]
 name = "sor-upscale"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ash",
  "libloading 0.8.9",
@@ -3143,7 +3143,7 @@ dependencies = [
 
 [[package]]
 name = "sor-vr"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "log",
  "openxr",
@@ -3153,7 +3153,7 @@ dependencies = [
 
 [[package]]
 name = "sor-vu1"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "sor-ps2",
  "vu1-dis",
@@ -3219,7 +3219,7 @@ dependencies = [
 
 [[package]]
 name = "structgen"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "dwarf2rs",
  "ee-capture",
@@ -3533,7 +3533,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vu1-dis"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "sor-ps2",
 ]
