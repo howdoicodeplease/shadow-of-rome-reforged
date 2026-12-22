@@ -27,6 +27,7 @@ pub mod libdma;
 pub mod libgraph;
 pub mod mc;
 pub mod hdmovie;
+pub mod hle_stats;
 pub mod mem;
 pub mod mpeg;
 pub mod pad;

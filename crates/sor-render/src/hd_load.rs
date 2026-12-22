@@ -101,6 +101,7 @@ impl LoadBudget {
             Load::Pack => self.pack.add(d),
             Load::Hd => self.hd.add(d),
         }
+        crate::prof::load(matches!(kind, Load::Hd) as usize, d.as_nanos() as u64);
     }
 
     /// Every 120 calls (frames): the stats line, then the counts restart.

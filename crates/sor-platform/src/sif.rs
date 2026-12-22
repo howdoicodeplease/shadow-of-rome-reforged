@@ -162,7 +162,11 @@ impl Sif {
         if recv != 0 {
             m.read_bytes(recv, &mut reply);
         }
+        let t0 = crate::hle_stats::on().then(std::time::Instant::now);
         iop.rpc(rpc_id, fno, &data, &mut reply, &mut self.iop_ram);
+        if let Some(t0) = t0 {
+            crate::hle_stats::rpc(rpc_id, fno, t0.elapsed());
+        }
         if recv != 0 {
             m.write_bytes(recv, &reply);
         }

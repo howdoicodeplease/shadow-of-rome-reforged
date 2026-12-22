@@ -27,6 +27,7 @@ static RECENT_READS: std::sync::Mutex<std::collections::VecDeque<(u32, u32, u32)
     std::sync::Mutex::new(std::collections::VecDeque::new());
 
 fn note_read(lsn: u32, sectors: u32, buf: u32) {
+    crate::hle_stats::cd_read(sectors);
     if let Ok(mut q) = RECENT_READS.lock() {
         if q.len() >= 32 {
             q.pop_front();

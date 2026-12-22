@@ -140,6 +140,9 @@ pub struct Timing {
     /// `SOR_PERF_SLOW_MS=N`: a game frame further than N ms from the one
     /// before prints where that time went (harness only; unset: nothing).
     slow_ms: Option<f32>,
+    /// The slow line also names the slowest render frame and the game's
+    /// HLE calls since the frame before (off in unit tests).
+    slow_extras: bool,
 }
 
 /// Every game-frame and shown-frame interval of a perf test, with the
@@ -302,6 +305,7 @@ impl Timing {
             record: None,
             tick_parts: [Duration::ZERO; PARTS],
             slow_ms: std::env::var("SOR_PERF_SLOW_MS").ok().and_then(|v| v.trim().parse().ok()),
+            slow_extras: true,
         }
     }
 
@@ -352,6 +356,8 @@ impl Timing {
     fn slow_line(&mut self, ms: f32) -> Option<String> {
         let parts = std::mem::replace(&mut self.tick_parts, [Duration::ZERO; PARTS]);
         let limit = self.slow_ms?;
+        // Taken every frame, so a slow one names only its own.
+        let (render, hle) = if self.slow_extras { (sor_render::slowest_render_frame(), sor_platform::hle_stats::take()) } else { (None, String::new()) };
         if ms <= limit {
             return None;
         }
@@ -368,6 +374,12 @@ impl Timing {
             }
         }
         line += &format!(" other {:.1}", (f64::from(ms) - sum.as_secs_f64() * 1000.0).max(0.0));
+        if let Some(r) = render {
+            line += &format!(" | {r}");
+        }
+        if !hle.is_empty() {
+            line += &format!(" | game asked:{hle}");
+        }
         Some(line)
     }
 
@@ -518,6 +530,7 @@ mod tests {
     fn slow_tick_line_names_the_parts() {
         let mut t = Timing::new();
         t.slow_ms = None;
+        t.slow_extras = false;
         t.add(Part::Sim, Duration::from_millis(30));
         assert_eq!(t.slow_line(40.0), None);
         t.slow_ms = Some(25.0);

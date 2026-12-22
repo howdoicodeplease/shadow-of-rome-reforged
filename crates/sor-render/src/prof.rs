@@ -74,7 +74,7 @@ fn on() -> bool {
         0 => false,
         1 => true,
         _ => {
-            let v = std::env::var_os("SOR_RENDER_STATS").is_some();
+            let v = std::env::var_os("SOR_RENDER_STATS").is_some() || std::env::var_os("SOR_PERF_SLOW_MS").is_some();
             ON.store(v as u8, Ordering::Relaxed);
             v
         }
@@ -116,4 +116,80 @@ pub(crate) fn take(frames: f64) -> String {
         c[2] as f64 / frames
     ));
     out
+}
+
+thread_local! {
+    /// Loads on the render thread: [pack items, pack ns, hd items, hd ns].
+    static LOADS: Cell<[u64; 4]> = const { Cell::new([0; 4]) };
+}
+
+/// A pack (0) or detailed-model (1) load that ran on the render thread.
+pub(crate) fn load(kind: usize, ns: u64) {
+    if slow_on() {
+        LOADS.with(|c| {
+            let mut a = c.get();
+            a[kind * 2] += 1;
+            a[kind * 2 + 1] += ns;
+            c.set(a);
+        });
+    }
+}
+
+static SLOW_ON: AtomicU8 = AtomicU8::new(2);
+
+/// `SOR_PERF_SLOW_MS` set: render frames are watched (see `watch`).
+fn slow_on() -> bool {
+    match SLOW_ON.load(Ordering::Relaxed) {
+        0 => false,
+        1 => true,
+        _ => {
+            let v = std::env::var_os("SOR_PERF_SLOW_MS").is_some();
+            SLOW_ON.store(v as u8, Ordering::Relaxed);
+            v
+        }
+    }
+}
+
+/// The slowest watched render frame since `take_slowest` (ms, its line).
+static SLOWEST: std::sync::Mutex<Option<(f64, String)>> = std::sync::Mutex::new(None);
+
+/// Watches one `execute` until dropped: with `SOR_PERF_SLOW_MS` the frame's
+/// time, the parts it spent it in and its loads are kept when it is the
+/// slowest since the last `take_slowest`.
+pub(crate) struct Watch(Option<(Instant, [u64; PARTS], [u64; 4], [u64; 4])>);
+
+pub(crate) fn watch() -> Watch {
+    Watch(slow_on().then(|| (Instant::now(), SUM.with(|s| s.get()), COUNT.with(|c| c.get()), LOADS.with(|c| c.get()))))
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        let Some((t, s0, c0, l0)) = self.0 else { return };
+        let ms = t.elapsed().as_secs_f64() * 1000.0;
+        let mut g = SLOWEST.lock().unwrap_or_else(|e| e.into_inner());
+        if g.as_ref().is_some_and(|(w, _)| *w >= ms) {
+            return;
+        }
+        let (s1, c1, l1) = (SUM.with(|s| s.get()), COUNT.with(|c| c.get()), LOADS.with(|c| c.get()));
+        let mut line = format!("render frame {ms:.1} ms:");
+        let mut parts: Vec<(&str, f64)> = NAMES.iter().zip(s0.iter().zip(s1)).map(|(n, (a, b))| (*n, b.saturating_sub(*a) as f64 / 1e6)).filter(|p| p.1 >= 0.5).collect();
+        parts.sort_by(|a, b| b.1.total_cmp(&a.1));
+        for (n, v) in parts.iter().take(6) {
+            line += &format!(" {n} {v:.1}");
+        }
+        let up = c1[0].saturating_sub(c0[0]);
+        if up > 0 {
+            line += &format!("; {up} uploads {} K texels", c1[1].saturating_sub(c0[1]) / 1000);
+        }
+        let l: Vec<u64> = (0..4).map(|i| l1[i].saturating_sub(l0[i])).collect();
+        if l[0] + l[2] > 0 {
+            line += &format!("; loads pack {} {:.1} ms, hd {} {:.1} ms", l[0], l[1] as f64 / 1e6, l[2], l[3] as f64 / 1e6);
+        }
+        *g = Some((ms, line));
+    }
+}
+
+/// The slowest watched render frame's line since the last call.
+pub fn take_slowest() -> Option<String> {
+    SLOWEST.lock().unwrap_or_else(|e| e.into_inner()).take().map(|(_, l)| l)
 }

@@ -56,6 +56,11 @@ pub fn set_foliage(on: bool) {
 }
 mod native_rt;
 pub use native_rt::{RT_LEVELS, RT_STYLES};
+/// `SOR_PERF_SLOW_MS`: the slowest render frame since the last call, with
+/// its parts and loads (`prof::watch`).
+pub fn slowest_render_frame() -> Option<String> {
+    prof::take_slowest()
+}
 pub use native_rt::{dynamic_lights_mode, DYN_LIGHTS};
 pub use native_rt::RT_EFFECT_MODES;
 pub use embers::{embers_on, fire_flicker_on, stable_lights_on};
@@ -1721,6 +1726,7 @@ impl Renderer {
     /// Runs a list of GS commands. `mem` is the GS local memory as it is
     /// now (used to seed new render targets).
     pub fn execute(&mut self, cmds: &[Command], mem: &LocalMemory) {
+        let _watch = prof::watch();
         self.movie_clock += 1;
         // Buffers kept through a rescale are at the old scale: drawing goes
         // into fresh ones.
