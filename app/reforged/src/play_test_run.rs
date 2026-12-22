@@ -269,6 +269,7 @@ pub(super) struct Child {
     menu_prev: i32,
     debug: Option<sor_machine::debug::Handle>,
     hunt: bool,
+    fall: bool,
     /// Enemies' life total at the last hunt step, and hunt steps since it
     /// last changed (a line-up waiting for Cross takes no hits).
     hunt_life: i64,
@@ -363,6 +364,7 @@ impl Child {
             menu_prev: -99,
             debug: None,
             hunt: false,
+            fall: false,
             hunt_life: -1,
             hunt_still: 0,
             shot_n: 0,
@@ -513,6 +515,9 @@ impl Game {
         if self.play_test.as_ref().is_some_and(|t| t.hunt) {
             self.play_test_hunt();
         }
+        if self.play_test.as_ref().is_some_and(|t| t.fall) {
+            self.play_test_fall();
+        }
         let Some(t) = self.play_test.as_mut() else { return };
         match t.phase {
             Phase::Boot if now.ready && t.since.elapsed().as_secs_f64() >= 3.0 => {
@@ -573,6 +578,7 @@ impl Game {
         t.taps.clear();
         t.mash = None;
         t.hunt = false;
+        t.fall = false;
         t.log(&format!("begin\t{r}"));
         t.log(&format!("info\t{r}\troute {}", t.routes[r].name));
         t.phase = Phase::Next;
@@ -596,6 +602,7 @@ impl Game {
         t.hold = Hold::default();
         t.mash = None;
         t.hunt = false;
+        t.fall = false;
         t.perf = None;
         t.sweep_ref = None;
         self.play_test_begin_route(el);
@@ -680,6 +687,10 @@ impl Game {
             }
             Cmd::Hunt(on) => {
                 t.hunt = *on;
+                t.phase = Phase::Next;
+            }
+            Cmd::Fall(on) => {
+                t.fall = *on;
                 t.phase = Phase::Next;
             }
             Cmd::Warp(area, door) => {
@@ -1208,6 +1219,17 @@ impl Game {
                 t.log(&format!("info\t{r}\t{at:.1} s: bug report saved ({why})"));
                 self.bug_report();
             }
+        }
+    }
+
+    /// `fall on`: player 1 is kept at 1 life, so the next hit is the last.
+    fn play_test_fall(&mut self) {
+        let Some(m) = self.boot.machine() else { return };
+        let p1 = (0..4).fold(0u32, |v, i| v | (m.ram.rd(sor_machine::coop::PLAYER_SLOTS + i) as u32) << (8 * i));
+        let life = p1.wrapping_add(0x382);
+        if p1 != 0 && i16::from_le_bytes([m.ram.rd(life), m.ram.rd(life + 1)]) > 1 {
+            m.ram.wr(life, 1);
+            m.ram.wr(life + 1, 0);
         }
     }
 

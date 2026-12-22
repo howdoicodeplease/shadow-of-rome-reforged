@@ -43,6 +43,7 @@
 //!   maker at X Z             ... or a place on its map
 //!   cheat god|onehit on|off  no damage / one-hit kills (debug tools)
 //!   hunt on|off              player 1 put next to an enemy now and then
+//!   fall on|off              player 1 has 1 life left: the next hit ends it
 //!   warp here|AREA [DOOR]    through the real loading screen
 //!   expect-clear             no loading card, mode overlay, menu left
 //!   note TEXT
@@ -136,6 +137,7 @@ pub enum Cmd {
     Friend(bool),
     Cheat(String, bool),
     Hunt(bool),
+    Fall(bool),
     Warp(Option<u16>, u8),
     ExpectClear,
     Note(String),
@@ -274,6 +276,7 @@ pub fn parse_script(text: &str) -> Result<Vec<Route>, String> {
                 Cmd::Cheat(which.into(), w.get(2) == Some(&"on"))
             }
             "hunt" => Cmd::Hunt(w.get(1) == Some(&"on")),
+            "fall" => Cmd::Fall(w.get(1) == Some(&"on")),
             "warp" => {
                 let area = match w.get(1) {
                     Some(&"here") | None => None,

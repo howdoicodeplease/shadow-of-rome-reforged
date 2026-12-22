@@ -609,6 +609,8 @@ struct ModelGeo {
     tris: Vec<[u32; 3]>,
     /// `tris` flattened (every draw of the mesh hands these over).
     indices: Vec<u32>,
+    /// [`omm_shape`] of the mesh, for `micromap_for`.
+    shape: u64,
 }
 
 // One copy (`SOR_RT_ONE_COPY`): a skinned draw's vertices and its mesh's
@@ -616,6 +618,16 @@ struct ModelGeo {
 // scene's arena.
 impl super::scene::SharedIndices for ModelGeo {
     fn rt_indices(&self) -> &[u32] {
+        &self.indices
+    }
+}
+
+impl super::skin::SkinMesh for ModelGeo {
+    fn vertices(&self) -> &[crate::items::ModelVertex] {
+        &self.mesh.vertices
+    }
+
+    fn indices(&self) -> &[u32] {
         &self.indices
     }
 }
@@ -747,6 +759,10 @@ pub struct GameRt {
     /// not skinned again (`SOR_RT_DRAW_CACHE`). A mesh's entries go when it
     /// is sent again or forgotten; only the frame's own draws are kept.
     skin_cache: HashMap<u64, (std::sync::Arc<Skinned>, u64, MeshKey)>,
+    /// Skinning on the GPU ([`super::skin`]): the model meshes kept there
+    /// and the frame's draws.
+    gskin: super::skin::GpuSkin,
+    gskin_on: bool,
     /// Frames skinned (`skin_cache` ages).
     skin_frame: u64,
     stage_src: HashMap<MeshKey, StageMesh>,
@@ -814,7 +830,7 @@ pub struct GameRt {
     crowd_poses: HashMap<u64, Vec<Mat4>>,
     crowd_people: HashMap<(u32, u32), (u64, Mat4)>,
     crowd_bank: HashMap<(u64, u64), std::sync::Arc<BankGeo>>,
-    /// Opacity micromaps of cut-out meshes, by (mesh, texture, triangles);
+    /// Opacity micromaps of cut-out meshes, by (shape, texture, indices);
     /// `None` = baked, nothing to gain. Dropped at area loads.
     omm: HashMap<(u64, u64, u64), Option<super::gpu::Micromap>>,
     bank_pool: BankPool,
@@ -866,6 +882,18 @@ struct PtState {
     reset: bool,
 }
 
+/// One prepass draw of a model part, or of water: `count` indices from
+/// `first`.
+#[derive(Clone, Copy)]
+struct ModelCall {
+    draw: u32,
+    /// Vertices and indices are the GPU skinning's, the part's own from this
+    /// vertex on; `None`: in the frame's own buffers.
+    skinned: Option<u32>,
+    first: u32,
+    count: u32,
+}
+
 /// This frame's camera, lights and prepass draws ([`GameRt::collect`]).
 struct Frame {
     lap: std::time::Instant,
@@ -882,7 +910,9 @@ struct Frame {
     ambient: [f32; 3],
     draws: Vec<PreDraw>,
     stage_calls: Vec<StageCall>,
-    model_calls: Vec<(u32, u32, u32)>,
+    model_calls: Vec<ModelCall>,
+    /// The model draws are skinned on the GPU ([`super::skin`]).
+    gpu_skin: bool,
     /// Crowd people: (draw slot, first vertex, first index, count) in the
     /// bank pool.
     bank_calls: Vec<(u32, u32, u32, u32)>,
@@ -1171,6 +1201,20 @@ fn hash64(parts: &[u64]) -> u64 {
         }
     }
     h.max(1)
+}
+
+/// `SOR_RT_OMM_SHAPE=0`: micromaps kept by mesh key, the way before.
+fn omm_by_shape() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOR_RT_OMM_SHAPE").as_deref() != Ok("0"))
+}
+
+/// All of a mesh a micromap is baked from, besides the texture: the texture
+/// coordinates and the indices, not the positions.
+fn omm_shape(mesh: &ModelMesh, indices: &[u32]) -> u64 {
+    let step = |h: u64, w: u64| (h ^ w).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29);
+    let h = mesh.vertices.iter().fold(mesh.vertices.len() as u64, |h, v| step(h, v.uv[0] as u16 as u64 | (v.uv[1] as u16 as u64) << 16));
+    indices.iter().fold(h, |h, &i| step(h, i as u64)).max(1)
 }
 
 fn mesh_word(k: MeshKey) -> u64 {
@@ -1516,6 +1560,8 @@ impl GameRt {
             textures: HashMap::new(),
             models: HashMap::new(),
             skin_cache: HashMap::new(),
+            gskin: Default::default(),
+            gskin_on: super::skin::on(),
             skin_frame: 0,
             stage_src: HashMap::new(),
             relief_src: HashMap::new(),
@@ -1577,6 +1623,7 @@ impl GameRt {
         self.trash.empty(gpu);
         self.dyn_destroy(gpu);
         self.scene.destroy(gpu);
+        self.gskin.destroy(gpu);
         self.bank_pool.destroy(gpu);
         if let Some(b) = self.vol_buf.take() {
             gpu.destroy_buffer(b);
@@ -1888,10 +1935,26 @@ impl GameRt {
     /// A model mesh the renderer received (each once).
     pub fn add_model_mesh(&mut self, key: MeshKey, mesh: &ModelMesh) {
         let tris = reference::strip_indices_continuous(mesh);
-        let indices = tris.iter().flatten().copied().collect();
-        self.models.insert(key, std::sync::Arc::new(ModelGeo { mesh: mesh.clone(), tris, indices }));
+        let indices: Vec<u32> = tris.iter().flatten().copied().collect();
+        self.models.insert(key, std::sync::Arc::new(ModelGeo { mesh: mesh.clone(), tris, shape: omm_shape(mesh, &indices), indices }));
         // The key's vertices may have changed: its skinned draws go.
         self.skin_cache.retain(|_, e| e.2 != key);
+    }
+
+    /// Skins on the GPU, or on the CPU (`SOR_RT_GPU_SKIN` sets the start).
+    pub fn set_gpu_skin(&mut self, on: bool) {
+        self.gskin_on = on;
+    }
+
+    /// Whether the tracer's models are skinned on the GPU.
+    pub fn gpu_skin(&self) -> bool {
+        self.gskin_on && self.gskin.works()
+    }
+
+    /// Makes the GPU skinning fail to set up, as a driver might (tests).
+    #[doc(hidden)]
+    pub fn break_gpu_skin(&mut self, gpu: &mut dyn RtGpu) {
+        self.gskin.ready_with(gpu, "not a shader");
     }
 
     /// Drops these meshes (model or level): `NativeFrame::forget`.
@@ -2039,25 +2102,31 @@ impl GameRt {
     /// The opacity micromap of a cut-out mesh (baked once per mesh and
     /// texture from the tracer's albedo layer), when the setting is on and
     /// the device has them.
-    fn micromap_for(&mut self, gpu: &mut dyn RtGpu, mesh: u64, tex: Option<u64>, verts: &[RtVertex], indices: &[u32]) -> Option<super::gpu::Micromap> {
+    fn micromap_for(&mut self, gpu: &mut dyn RtGpu, mesh: u64, shape: u64, tex: Option<u64>, verts: &dyn Fn() -> Vec<RtVertex>, indices: &[u32]) -> Option<super::gpu::Micromap> {
         omm_count(0);
         OMM_STATS[3].store(if gpu.micromaps() { 1 } else { 2 }, std::sync::atomic::Ordering::Relaxed);
         if !super::omm::opacity_micromaps_on() || !gpu.micromaps() {
             return None;
         }
         let tex = tex?;
-        let key = (mesh, tex, indices.len() as u64);
+        let t = self.textures.get(&tex)?;
+        // Cloth in motion has a new mesh key every tick: keyed by mesh, its
+        // micromaps were baked, built and kept again every tick (60 or more
+        // a second until the next area, Vulkan only). What a micromap holds
+        // depends only on the texture and on where the triangles lie in it
+        // (`shape`, made once per mesh).
+        let shape = if omm_by_shape() { shape } else { mesh };
+        let key = (shape, hash64(&[tex, t.w as u64, t.h as u64]), indices.len() as u64);
         if let Some(m) = self.omm.get(&key) {
             if m.is_some() {
                 omm_count(1);
             }
             return *m;
         }
-        let t = self.textures.get(&tex)?;
         static SWAP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let swap = *SWAP.get_or_init(|| std::env::var("SOR_RT_OMM_SWAP").as_deref() == Ok("1"));
         let at = std::time::Instant::now();
-        let m = super::omm::bake_texture(&AlbedoImage { width: t.w, height: t.h, rgba: &t.rgba }, verts, indices, swap).and_then(|b| gpu.create_micromap(&b.as_data()));
+        let m = super::omm::bake_texture(&AlbedoImage { width: t.w, height: t.h, rgba: &t.rgba }, &verts(), indices, swap).and_then(|b| gpu.create_micromap(&b.as_data()));
         step_since("micromaps", at);
         self.omm.insert(key, m);
         if m.is_some() {
@@ -2133,6 +2202,9 @@ impl GameRt {
             return;
         }
         let mut jobs = Vec::new();
+        if self.gskin_on {
+            jobs.push((super::skin::SHADER.to_string(), vec![Compute("main")]));
+        }
         if !(self.path_tracing && self.can_trace) {
             use super::view::sources;
             jobs.push(if self.uses_rays() { (sources::trace(), vec![Compute("main")]) } else { (sources::screen(), vec![Compute("main")]) });
@@ -2525,7 +2597,7 @@ impl GameRt {
         let mut draws: Vec<PreDraw> = Vec::new();
         // (draw slot, stage mesh, group) and (draw slot, first index, count).
         let mut stage_calls: Vec<StageCall> = Vec::new();
-        let mut model_calls: Vec<(u32, u32, u32)> = Vec::new();
+        let mut model_calls: Vec<ModelCall> = Vec::new();
         let mut model_verts: Vec<PreVertex> = Vec::new();
         let mut model_idx: Vec<u32> = Vec::new();
         let mut st = GameRtStats {
@@ -2540,6 +2612,11 @@ impl GameRt {
         let debug = std::env::var_os("SOR_RT_DEBUG").is_some();
         let debug2 = std::env::var("SOR_RT_DEBUG").as_deref() == Ok("2");
         let fill_on = game_fill_on();
+        // (The debug lines read the vertices.)
+        let gpu_skin = self.gskin_on && !debug && self.gskin.ready(gpu);
+        if gpu_skin {
+            self.gskin.begin();
+        }
         // Path tracing: prepass vertices with last frame's positions, the
         // stage point lights, and this frame's skinned positions for the
         // next frame's motion vectors (by draw key and occurrence).
@@ -2579,7 +2656,9 @@ impl GameRt {
             Some((pose, place))
         };
         let mut bank_calls: Vec<(u32, u32, u32, u32)> = Vec::new();
-        let mut skinned = {
+        let mut skinned = if gpu_skin {
+            Vec::new()
+        } else {
             let jobs: Vec<(&ModelDraw, &std::sync::Arc<ModelGeo>)> = items
                 .iter()
                 .filter_map(|c| match c {
@@ -2713,9 +2792,17 @@ impl GameRt {
             if !keep {
                 self.skin_cache.retain(|_, e| e.1 == now_f);
             }
-            out.into_iter().map(|s| s.expect("skinned above"))
-        };
+            out
+        }
+        .into_iter()
+        .map(|s: Option<std::sync::Arc<Skinned>>| s.expect("skinned above"));
+        if gpu_skin && !self.game_sk[1].is_empty() {
+            // Left from CPU skinning (the debug lines went off).
+            self.game_sk = Default::default();
+            self.skin_cache.clear();
+        }
         cpu_part(1, &mut lap);
+        let no_skin: std::sync::Arc<Skinned> = Default::default();
         let mut dumped = dump::due(self.dynl.lights().area).then(dump::Level::default);
         // SOR_RENDER_STATS: the loop's time by kind of item (models, level,
         // water), each kind's from its start to the next item's.
@@ -2766,7 +2853,7 @@ impl GameRt {
                             continue;
                         }
                         let geo = &geo;
-                        let sk = skinned.next().expect("skinned above, same order");
+                        let sk = if gpu_skin { std::sync::Arc::clone(&no_skin) } else { skinned.next().expect("skinned above, same order") };
                         let (rv, pv): (&[RtVertex], &[PreVertex]) = (&sk.0, &sk.1);
                         if let Some((pose, place)) = crowd_hint(d) {
                             if !opaque_blend {
@@ -2807,7 +2894,7 @@ impl GameRt {
                             let transform: [f32; 12] = std::array::from_fn(|i| place[i % 4][i / 4]);
                             if crowd_mode == CROWD_RT_INSTANCED {
                                 let opaque = self.tuning.force_opaque || cutout_free;
-                                let micromap = if opaque { None } else { self.micromap_for(gpu, bk.0, tex, &bank.rv, &bank.indices) };
+                                let micromap = if opaque { None } else { self.micromap_for(gpu, bk.0, geo.shape, tex, &|| bank.rv.clone(), &bank.indices) };
                                 // Static: a new key when the micromap
                                 // setting changes.
                                 let key = hash64(&[bk.0, bk.1, 0xba4c, micromap.is_some() as u64]);
@@ -2882,12 +2969,27 @@ impl GameRt {
                             None => true,
                             Some(r) => !d.material.tcc || tex.and_then(|id| self.textures.get(&id)).is_some_and(|t| t.min_alpha >= r),
                         };
+                        // Path tracing: the draw and which of its kind this
+                        // is, for last frame's positions.
+                        let motion = (pt && opaque_blend && (gpu_skin || d.program != ModelProgram::Unlit)).then(|| {
+                            let key = hash64(&[d.part.instance as u64, d.part.part as u64, mesh_word(d.mesh), 0x4d4f]);
+                            let seen = skinned_seen.entry(key).or_insert(0);
+                            let occ = *seen;
+                            *seen += 1;
+                            (key, occ)
+                        });
+                        let placed = (gpu_skin && opaque_blend).then(|| {
+                            let mesh: std::sync::Arc<dyn super::skin::SkinMesh> = std::sync::Arc::<ModelGeo>::clone(geo);
+                            self.gskin.draw(d, &mesh, fill, motion)
+                        });
                         if opaque_blend {
                             let key = hash64(&[d.part.instance as u64, d.part.part as u64, mesh_word(d.mesh), 0x4d4f]);
                             let opaque = self.tuning.force_opaque || cutout_free;
-                            let micromap = if opaque { None } else { self.micromap_for(gpu, hash64(&[mesh_word(d.mesh), d.part.part as u64]), tex, rv, indices) };
+                            let micromap = if opaque { None } else { self.micromap_for(gpu, hash64(&[mesh_word(d.mesh), d.part.part as u64]), geo.shape, tex, &|| skin_model(d, geo).0, indices) };
                             let _t = PartTimer::start(5);
-                            if one_copy {
+                            if let Some(p) = placed {
+                                self.scene.set_dynamic_placed(key, &p, opaque, micromap);
+                            } else if one_copy {
                                 let sv: std::sync::Arc<dyn super::scene::SharedVertices> = std::sync::Arc::<Skinned>::clone(&sk);
                                 let si: std::sync::Arc<dyn super::scene::SharedIndices> = std::sync::Arc::<ModelGeo>::clone(geo);
                                 self.scene.set_dynamic_shared(key, sv, si, opaque, micromap);
@@ -2910,14 +3012,17 @@ impl GameRt {
                         if opaque_blend && d.program != ModelProgram::Unlit {
                             // The vertices are made after the loop (on the
                             // pool, `vjobs`); their indices land here.
-                            let first = idx_total;
-                            idx_total += indices.len() as u32;
+                            let mut first = idx_total;
+                            if let Some(p) = placed {
+                                first = p.first_index;
+                            } else {
+                                idx_total += indices.len() as u32;
+                            }
                             let mut pad = [0.0; 40];
-                            if pt {
-                                let key = hash64(&[d.part.instance as u64, d.part.part as u64, mesh_word(d.mesh), 0x4d4f]);
-                                let seen = skinned_seen.entry(key).or_insert(0);
-                                let occ = *seen;
-                                *seen += 1;
+                            if placed.is_some() {
+                                // Written by the skinning dispatch.
+                            } else if pt {
+                                let (key, occ) = motion.expect("a path traced draw");
                                 // Last frame's skinned positions when the
                                 // same draw had the same vertex count, else
                                 // the current ones (camera motion only).
@@ -2926,12 +3031,14 @@ impl GameRt {
                                 // character lights), the fill that keeps
                                 // characters lit like the PS2 indoors.
                                 vjobs.push(VJob::Pt { sk: std::sync::Arc::clone(&sk), geo: std::sync::Arc::clone(geo), prev, key: (key, occ) });
-                                pad = self.pt_pad(tex, false);
-                                pad[1] = if fill_on { 0.5 } else { 0.0 };
                             } else {
                                 vjobs.push(VJob::Pre { sk: std::sync::Arc::clone(&sk), geo: std::sync::Arc::clone(geo) });
                             }
-                            model_calls.push((draws.len() as u32, first, indices.len() as u32));
+                            if pt {
+                                pad = self.pt_pad(tex, false);
+                                pad[1] = if fill_on { 0.5 } else { 0.0 };
+                            }
+                            model_calls.push(ModelCall { draw: draws.len() as u32, skinned: placed.map(|p| p.first_vertex), first, count: indices.len() as u32 });
                             self.cut_pad(&d.material, tex, &mut pad);
                             draws.push(PreDraw {
                                 model: identity,
@@ -2976,7 +3083,7 @@ impl GameRt {
                     idx_total += n;
                     // In order with the model draws' vertices (`vjobs`).
                     vjobs.push(VJob::Ready { verts: wverts, idx: (0..n).collect() });
-                    model_calls.push((draws.len() as u32, first, n));
+                    model_calls.push(ModelCall { draw: draws.len() as u32, skinned: None, first, count: n });
                     draws.push(PreDraw {
                         model: identity,
                         params: [WATER_ROUGHNESS, 0.0, KIND_LEVEL, 0.5],
@@ -3167,6 +3274,9 @@ impl GameRt {
         self.crowd_people = people;
         self.crowd_poses = poses;
         if draws.is_empty() {
+            // Nothing will be built from this frame's instances and dynamic
+            // meshes: they must not wait for the next frame's buffers.
+            self.scene.skip();
             return None;
         }
         if let Some(t) = vertex_at {
@@ -3186,6 +3296,7 @@ impl GameRt {
             draws,
             stage_calls,
             model_calls,
+            gpu_skin,
             bank_calls,
             model_verts,
             model_idx,
@@ -3213,7 +3324,7 @@ impl GameRt {
         if !self.enabled() || items.is_empty() {
             return false;
         }
-        let Some(Frame { mut lap, t0, size, pfw, pfw_raw, wfp, eye, lights, ambient, draws, stage_calls, model_calls, bank_calls, model_verts, model_idx, mut st, .. }) = self.collect(gpu, target, &items, false) else {
+        let Some(Frame { mut lap, t0, size, pfw, pfw_raw, wfp, eye, lights, ambient, draws, stage_calls, model_calls, gpu_skin, bank_calls, model_verts, model_idx, mut st, .. }) = self.collect(gpu, target, &items, false) else {
             return false;
         };
         let rays = self.uses_rays();
@@ -3265,6 +3376,10 @@ impl GameRt {
 
         // 1. Acceleration structures (the screen-space tracer needs none).
         gpu.timer("build");
+        if gpu_skin {
+            self.gskin.run(gpu, false);
+            self.scene.set_dynamic_buffers(self.gskin.traced(), self.gskin.indices());
+        }
         if rays {
             cpu_part(4, &mut lap);
             self.scene.build(gpu);
@@ -3293,7 +3408,7 @@ impl GameRt {
             let binds: Vec<[Bind; 5]> = stage_calls
                 .iter()
                 .map(|c| c.draw)
-                .chain(model_calls.iter().map(|c| c.0))
+                .chain(model_calls.iter().map(|c| c.draw))
                 .chain(bank_calls.iter().map(|c| c.0))
                 .map(|slot| [frame, per_draw(slot), maps, sampler, albedo])
                 .collect();
@@ -3303,11 +3418,15 @@ impl GameRt {
                 let grp = &geo.groups[g];
                 calls.push(Draw { binds: &binds[k], vertices: Some((geo.vbuf, (grp.first + skip) as u64 * PRE_VERTEX_SIZE)), indices: None, count });
             }
-            for (k, &(_, first, count)) in model_calls.iter().enumerate() {
+            for (k, &ModelCall { skinned, first, count, .. }) in model_calls.iter().enumerate() {
+                let (vertices, ibuf) = match skinned {
+                    Some(v) => ((self.gskin.prepass(), v as u64 * PRE_VERTEX_SIZE), self.gskin.indices()),
+                    None => ((self.model_vbuf, 0), self.model_ibuf),
+                };
                 calls.push(Draw {
                     binds: &binds[stage_calls.len() + k],
-                    vertices: Some((self.model_vbuf, 0)),
-                    indices: Some((self.model_ibuf, first as u64 * 4)),
+                    vertices: Some(vertices),
+                    indices: Some((ibuf, first as u64 * 4)),
                     count,
                 });
             }
@@ -3732,7 +3851,7 @@ impl GameRt {
             return false;
         }
         let Some(f) = self.collect(gpu, target, &items, true) else { return false };
-        let Frame { mut lap, t0, size, pfw, pfw_raw, wfp, eye, lights, ambient, draws, stage_calls, model_calls, bank_calls, model_idx, mut st, pt_model_verts, point_lights, .. } = f;
+        let Frame { mut lap, t0, size, pfw, pfw_raw, wfp, eye, lights, ambient, draws, stage_calls, model_calls, gpu_skin, bank_calls, model_idx, mut st, pt_model_verts, point_lights, .. } = f;
         // Fires flicker in the path tracer too (F1 "Fire flicker").
         let mut point_lights = point_lights;
         self.pt_fire_lights(&mut point_lights);
@@ -3800,6 +3919,10 @@ impl GameRt {
 
         // 1. Acceleration structures.
         gpu.timer("build");
+        if gpu_skin {
+            self.gskin.run(gpu, true);
+            self.scene.set_dynamic_buffers(self.gskin.traced(), self.gskin.indices());
+        }
         cpu_part(4, &mut lap);
         self.scene.build(gpu);
         cpu_part(3, &mut lap);
@@ -3822,7 +3945,7 @@ impl GameRt {
             let binds: Vec<[Bind; 5]> = stage_calls
                 .iter()
                 .map(|c| c.draw)
-                .chain(model_calls.iter().map(|c| c.0))
+                .chain(model_calls.iter().map(|c| c.draw))
                 .chain(bank_calls.iter().map(|c| c.0))
                 .map(|slot| [frame, per_draw(slot), maps, sampler, albedo])
                 .collect();
@@ -3832,11 +3955,15 @@ impl GameRt {
                 let grp = &self.stages[&key].groups[g];
                 calls.push(Draw { binds: &binds[k], vertices: Some((vbuf, (grp.first + skip) as u64 * PT_VERTEX_SIZE)), indices: None, count });
             }
-            for (k, &(_, first, count)) in model_calls.iter().enumerate() {
+            for (k, &ModelCall { skinned, first, count, .. }) in model_calls.iter().enumerate() {
+                let (vertices, ibuf) = match skinned {
+                    Some(v) => ((self.gskin.prepass(), v as u64 * PT_VERTEX_SIZE), self.gskin.indices()),
+                    None => ((p.model_vbuf, 0), self.model_ibuf),
+                };
                 calls.push(Draw {
                     binds: &binds[stage_calls.len() + k],
-                    vertices: Some((p.model_vbuf, 0)),
-                    indices: Some((self.model_ibuf, first as u64 * 4)),
+                    vertices: Some(vertices),
+                    indices: Some((ibuf, first as u64 * 4)),
                     count,
                 });
             }
@@ -4735,6 +4862,18 @@ mod tests {
         let one = lerp_skinned(&s0, &s1, 1.0);
         assert_eq!(one.0, s1.0);
         assert_eq!(bytemuck::bytes_of(&one.1[0]), bytemuck::bytes_of(&s1.1[0]));
+    }
+
+    /// Cloth in motion: new positions under a new key every tick, the same
+    /// texture coordinates and strips. Its micromap must be found again.
+    #[test]
+    fn a_moved_mesh_keeps_its_micromap_shape() {
+        let v = |x: f32, u: u16| crate::items::ModelVertex { pos: [x, 1.0, 2.0], mat_a: 0, normal: [0.0, 1.0, 0.0], mat_b: 0, uv: [u, 7], h: 0 };
+        let mesh = |x: f32, u: u16| ModelMesh { vertices: vec![v(x, 0), v(x + 1.0, u), v(x, 9), v(x + 1.0, 12)], batches: vec![4], ..Default::default() };
+        let shape = |m: &ModelMesh| omm_shape(m, &reference::strip_indices_continuous(m).into_iter().flatten().collect::<Vec<_>>());
+        assert_eq!(shape(&mesh(0.0, 5)), shape(&mesh(30.0, 5)));
+        assert_ne!(shape(&mesh(0.0, 5)), shape(&mesh(0.0, 6)));
+        assert_ne!(omm_shape(&mesh(0.0, 5), &[0, 1, 2]), omm_shape(&mesh(0.0, 5), &[0, 2, 1]));
     }
 
     #[test]

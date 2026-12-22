@@ -783,6 +783,7 @@ const ALL: vk::PipelineStageFlags2 = vk::PipelineStageFlags2::ALL_COMMANDS;
 impl Rec<'_> {
     /// Everything before finishes (and is visible) before anything after.
     pub fn barrier(&self) {
+        crate::BARRIERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mb = [vk::MemoryBarrier2::default()
             .src_stage_mask(ALL)
             .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)

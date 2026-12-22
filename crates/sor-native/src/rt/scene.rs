@@ -251,6 +251,9 @@ struct MeshEntry {
     dynamic: bool,
     /// Needs a build this frame.
     dirty: bool,
+    /// [`Placed::shape`](super::skin::Placed::shape) it was last built from
+    /// (meshes skinned on the GPU).
+    shape: u64,
     /// Frame the mesh was last submitted in (dynamic meshes not submitted
     /// this frame are dropped).
     frame: u64,
@@ -272,6 +275,10 @@ pub struct SceneStats {
 pub struct RtScene {
     statics: Pool,
     dynamics: Pool,
+    /// The buffers of dynamic meshes skinned on the GPU
+    /// ([`Self::set_dynamic_buffers`]), and whether they are this frame's.
+    placed: Option<(Buffer, Buffer)>,
+    placed_now: bool,
     meshes: HashMap<u64, MeshEntry>,
     /// BLASes to free at the next build (meshes dropped since).
     dead: Vec<Blas>,
@@ -333,6 +340,8 @@ impl RtScene {
         let mut scene = RtScene {
             statics: Pool::new("rt static"),
             dynamics: Pool::new("rt dynamic"),
+            placed: None,
+            placed_now: false,
             meshes: HashMap::new(),
             dead: Vec::new(),
             instances: Vec::new(),
@@ -382,7 +391,7 @@ impl RtScene {
         }
         let desc = Self::desc(mesh, false);
         let (first_vertex, first_index) = self.statics.push(mesh);
-        self.meshes.insert(key, MeshEntry { blas: None, desc, first_vertex, first_index, dynamic: false, dirty: true, frame: self.frame });
+        self.meshes.insert(key, MeshEntry { blas: None, desc, first_vertex, first_index, dynamic: false, dirty: true, shape: 0, frame: self.frame });
     }
 
     /// Hands over this frame's shape of an animated mesh, vertices in world
@@ -413,6 +422,40 @@ impl RtScene {
         self.dynamic_entry(key, desc, first_vertex, first_index);
     }
 
+    /// [`set_dynamic`](Self::set_dynamic) for a mesh skinned on the GPU
+    /// ([`super::skin`]): its place in the buffers handed over with
+    /// [`set_dynamic_buffers`](Self::set_dynamic_buffers) before the build.
+    pub fn set_dynamic_placed(&mut self, key: u64, at: &super::skin::Placed, opaque: bool, micromap: Option<super::gpu::Micromap>) {
+        if at.indices < 3 {
+            return;
+        }
+        let desc = BlasDesc { vertex_count: at.vertices, index_count: at.indices, opaque, fast_build: true, micromap: if opaque { None } else { micromap } };
+        // A mesh that did not move keeps its BLAS: only its vertices' place
+        // changed, which the instance table tells the shaders.
+        let still = match self.meshes.get(&key) {
+            Some(m) => m.dynamic && m.desc == desc && !m.dirty && m.shape == at.shape && m.blas.is_some(),
+            None => false,
+        };
+        self.dynamic_entry(key, desc, at.first_vertex, at.first_index);
+        let m = self.meshes.get_mut(&key).expect("just made");
+        m.shape = at.shape;
+        m.dirty = !still;
+    }
+
+    /// This frame's dynamic meshes (all of them, placed with
+    /// [`set_dynamic_placed`](Self::set_dynamic_placed)) are in these
+    /// buffers, until the frame after.
+    pub fn set_dynamic_buffers(&mut self, vertices: Buffer, indices: Buffer) {
+        debug_assert_eq!(self.dynamics.len, (0, 0), "a frame's dynamic meshes are all placed or none");
+        self.placed = Some((vertices, indices));
+        self.placed_now = true;
+    }
+
+    /// The dynamic meshes' vertices and indices this frame.
+    fn dynamic_buffers(&self) -> (Buffer, Buffer) {
+        self.placed.unwrap_or_else(|| self.dynamics.buffers())
+    }
+
     fn dynamic_entry(&mut self, key: u64, desc: BlasDesc, first_vertex: u32, first_index: u32) {
         let frame = self.frame;
         match self.meshes.get_mut(&key) {
@@ -423,7 +466,7 @@ impl RtScene {
                 m.frame = frame;
             }
             _ => {
-                if let Some(old) = self.meshes.insert(key, MeshEntry { blas: None, desc, first_vertex, first_index, dynamic: true, dirty: true, frame }) {
+                if let Some(old) = self.meshes.insert(key, MeshEntry { blas: None, desc, first_vertex, first_index, dynamic: true, dirty: true, shape: 0, frame }) {
                     self.dead.extend(old.blas);
                 }
             }
@@ -519,7 +562,10 @@ impl RtScene {
 
         let at = std::time::Instant::now();
         self.statics.upload(gpu);
-        self.dynamics.upload(gpu);
+        if !std::mem::take(&mut self.placed_now) {
+            self.placed = None;
+            self.dynamics.upload(gpu);
+        }
         super::game::step_since("scene-meshes", at);
 
         if self.materials_dirty || self.material_buf.is_none() {
@@ -546,7 +592,7 @@ impl RtScene {
 
         // BLASes: make missing ones, build the dirty ones.
         let (sv, si) = self.statics.buffers();
-        let (dv, di) = self.dynamics.buffers();
+        let (dv, di) = self.dynamic_buffers();
         let mut builds = Vec::new();
         let at = std::time::Instant::now();
         for m in self.meshes.values_mut() {
@@ -624,6 +670,7 @@ impl RtScene {
             keep
         });
         self.dead = dead;
+        self.placed_now = false;
         self.instances.clear();
         self.dynamics.reset();
         self.frame += 1;
@@ -637,7 +684,7 @@ impl RtScene {
     /// `rt_trace.wgsl`). Valid after [`build`](Self::build).
     pub fn binds(&self, group: u32) -> Vec<Bind> {
         let (sv, si) = self.statics.buffers();
-        let (dv, di) = self.dynamics.buffers();
+        let (dv, di) = self.dynamic_buffers();
         vec![
             Bind::new(group, 0, Res::Tlas(self.tlas.expect("built"))),
             Bind::new(group, 1, Res::Storage(sv)),

@@ -113,7 +113,9 @@ fn coc_smooth(p: vec2<i32>) -> f32 {
 // without depth covers the background the blur is for.
 fn uncovered(p: vec2<i32>) -> f32 {
     let t = clamp(vec2<i32>(floor(u.map.xy + (vec2<f32>(p) + 0.5) * u.map.zw)), vec2<i32>(0), vec2<i32>(textureDimensions(before)) - 1);
-    let d = abs(textureLoad(after, t, 0).rgb - textureLoad(before, t, 0).rgb);
+    // Both held at 1, as the picture given to the upscaler is.
+    let one = vec3<f32>(1.0);
+    let d = abs(min(textureLoad(after, t, 0).rgb, one) - min(textureLoad(before, t, 0).rgb, one));
     return 1.0 - smoothstep(0.02, 0.12, max(d.r, max(d.g, d.b)));
 }
 

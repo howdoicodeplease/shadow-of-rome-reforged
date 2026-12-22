@@ -57,6 +57,11 @@ const MDR_MAN: u32 = 0x004b_1bf8;
 const AREA_NO: u32 = 0x004b_e2e8;
 /// classAREA: +0x65 warp request, +0x66 door, +0x67 scene, +0x68 area.
 const AREA: u32 = 0x004e_a0d0;
+/// The game's running save block, and the copy Continue after Game Over
+/// reloads (`Load_ContinueData`).
+const SAVE_NOW: u32 = 0x0055_1c00;
+const SAVE_CONTINUE: u32 = 0x0055_2f60;
+const SAVE_LEN: u32 = 0x1360;
 
 /// `classCOLOSSEUM`: +0x1c the round's win rule (`mpProg_adr`), +0x28 its
 /// set piece (`mpBattle_ctrl_prog_adr`); the game skips either when 0.
@@ -614,6 +619,10 @@ impl CallHook for MakerHooks {
                 let mut s = lock(&self.st);
                 s.begin();
                 s.log.push(format!("MAKER area {now:03x} (asked for {next:03x}) from {:x}", call.caller));
+                drop(s);
+                if self.here(g).is_some() {
+                    continue_here(g);
+                }
             }
             PLAYER_MOVE => self.frame(g),
             CHARACTER_SET | UNIT_SET => {
@@ -772,6 +781,15 @@ fn ask_for(g: &mut dyn Guest, area: u16, scene: u8) -> bool {
     g.write_u16(AREA + 0x68, area);
     g.write_u8(AREA + 0x65, 1);
     true
+}
+
+/// Continue after Game Over starts this area again. The game only takes
+/// that copy at its story's own steps, so it would go back to the story.
+fn continue_here(g: &mut dyn Guest) {
+    for i in (0..SAVE_LEN).step_by(4) {
+        let v = g.read_u32(SAVE_NOW + i);
+        g.write_u32(SAVE_CONTINUE + i, v);
+    }
 }
 
 /// The fighters stand in line and wait for Cross before the fight may

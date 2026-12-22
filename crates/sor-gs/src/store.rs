@@ -154,6 +154,72 @@ pub struct Store {
     clean: Vec<u32>,
     /// After a load: 256-byte blocks kept uploads wrote since.
     written: Vec<bool>,
+    /// What was uploaded lately, to know it again.
+    recent: Recent,
+}
+
+/// Where an upload goes: base, width, format, rectangle.
+type Place = (u32, u32, u8, [u32; 4]);
+
+/// The last few different contents uploaded to each place, with their
+/// serials. The game takes turns with one piece of GS memory (two textures
+/// at the same address, or a texture and the palettes over it) every frame:
+/// each comes back with the serial it had, so its decode stays cached
+/// instead of being made again, and kept, sixty times a second.
+#[derive(Debug, Default, Clone)]
+struct Recent {
+    by_place: HashMap<Place, Vec<Known>>,
+    bytes: usize,
+    /// Counts uploads, for `Known::used`.
+    now: u64,
+}
+
+#[derive(Debug, Clone)]
+struct Known {
+    serial: u64,
+    data: Arc<[u8]>,
+    used: u64,
+}
+
+/// Contents remembered for one place.
+const RECENT_EACH: usize = 8;
+/// Bytes remembered in all.
+const RECENT_BYTES: usize = 32 << 20;
+/// Past that, what was not uploaded within this many uploads goes.
+const RECENT_AGE: u64 = 4096;
+
+impl Recent {
+    /// Gives `up` the serial (and the bytes) of the same upload made
+    /// before, or remembers it.
+    fn know(&mut self, up: &mut Upload) {
+        self.now += 1;
+        let now = self.now;
+        let list = self.by_place.entry((up.dbp, up.dbw, up.psm, [up.x0, up.y0, up.w, up.h])).or_default();
+        if let Some(k) = list.iter_mut().find(|k| k.data == up.data) {
+            k.used = now;
+            up.serial = k.serial;
+            up.data = k.data.clone();
+            return;
+        }
+        if list.len() >= RECENT_EACH {
+            if let Some(i) = (0..list.len()).min_by_key(|&i| list[i].used) {
+                self.bytes -= list.swap_remove(i).data.len();
+            }
+        }
+        self.bytes += up.data.len();
+        list.push(Known { serial: up.serial, data: up.data.clone(), used: now });
+        if self.bytes > RECENT_BYTES {
+            self.by_place.retain(|_, l| {
+                l.retain(|k| k.used + RECENT_AGE > now);
+                !l.is_empty()
+            });
+            self.bytes = self.by_place.values().flatten().map(|k| k.data.len()).sum();
+            if self.bytes > RECENT_BYTES {
+                self.by_place.clear();
+                self.bytes = 0;
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -409,14 +475,7 @@ impl Store {
         let mut up = up;
         // The same pixels to the same place again (the game re-uploads its
         // textures every frame): keep the serial, so decodes stay cached.
-        if let Some(old) = self.by_base.get(&key).and_then(|l| {
-            l.iter().rev().find(|u| u.dbw == up.dbw && (u.x0, u.y0, u.w, u.h) == (up.x0, up.y0, up.w, up.h) && !u.imported)
-        }) {
-            if old.data == up.data {
-                up.serial = old.serial;
-                up.data = old.data.clone();
-            }
-        }
+        self.recent.know(&mut up);
         let mut freed = 0;
         // The 256-byte blocks the new upload wrote (worked out when an
         // older upload shares one of its pages).
@@ -737,6 +796,45 @@ mod tests {
         upload(&mut gs, psm::CT32, 0x1ee4, 1, 0, 0, 8, 8, 4);
         upload(&mut gs, psm::T8, 0x1ee4, 1, 0, 0, 16, 16, 5);
         assert!(gs.store.find(psm::CT32, 0x1ee4, 1, 0, 0, 16, 16, &gs.mem.clone()).is_none());
+    }
+
+    /// Two textures taking turns at one address, and one under palettes
+    /// written over it every frame, keep their serials: decoded once.
+    #[test]
+    fn textures_taking_turns_keep_their_serials() {
+        let mut gs = Gs::new();
+        let serial = |gs: &mut Gs, w: u32, h: u32| gs.store.find(psm::T8, 0xf00, 4, 0, 0, w, h, &gs.mem.clone()).unwrap().uploads[0].serial;
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            for seed in [11, 22] {
+                upload(&mut gs, psm::T8, 0xf00, 4, 0, 0, 256, 256, seed);
+                assert!(same_as_memory(&mut gs, psm::T8, 0xf00, 4, 256, 256));
+                seen.push(serial(&mut gs, 256, 256));
+                upload(&mut gs, psm::CT32, 0xf00, 1, 0, 0, 64, 32, seed + 5);
+            }
+        }
+        assert_ne!(seen[0], seen[1]);
+        assert_eq!(seen[2..4], seen[..2]);
+        assert_eq!(seen[4..], seen[..2]);
+        // The same bytes at another place are another upload.
+        upload(&mut gs, psm::T8, 0xf00, 4, 0, 0, 256, 128, 11);
+        assert!(!seen.contains(&serial(&mut gs, 256, 128)));
+    }
+
+    /// What is remembered stays bounded.
+    #[test]
+    fn remembered_uploads_are_bounded() {
+        let mut r = Recent::default();
+        let up = |dbp: u32, fill: u32| Upload {
+            serial: next_serial(), dbp, dbw: 4, psm: psm::T8, x0: 0, y0: 0, w: 256, h: 256,
+            data: fill.to_le_bytes().repeat(1 << 14).into(), pages: Vec::new(), imported: false,
+        };
+        for i in 0..3000u32 {
+            r.know(&mut up(i % 100, i));
+            assert!(r.bytes <= RECENT_BYTES);
+            assert_eq!(r.bytes, r.by_place.values().flatten().map(|k| k.data.len()).sum::<usize>());
+            assert!(r.by_place.values().all(|l| l.len() <= RECENT_EACH));
+        }
     }
 
     #[test]

@@ -1326,17 +1326,21 @@ impl RtGpu for RtDx12 {
     }
 
     fn compute_pipeline(&mut self, label: &str, wgsl: &str, entry: &str) -> Pipeline {
+        self.try_compute_pipeline(label, wgsl, entry).unwrap_or_else(|e| panic!("rt_dx12: {label}: {e}"))
+    }
+
+    fn try_compute_pipeline(&mut self, label: &str, wgsl: &str, entry: &str) -> Result<Pipeline, String> {
         // Parsing, reflection and DXIL: memoised, maybe done already by the
         // warm-up thread, and kept on disk (crate::pipe_memo).
         let minor = self.ctx.info.shader_model_minor;
-        let p = crate::pipe_memo::dx::prepare(wgsl, &[(Stage::Compute, entry)], minor).unwrap_or_else(|e| panic!("rt_dx12: {label}: {e}"));
+        let p = crate::pipe_memo::dx::prepare(wgsl, &[(Stage::Compute, entry)], minor).map_err(|e| e.to_string())?;
         let groups = p.groups.clone();
         // The worker may have made the device objects too.
         let (pso, rl) = match crate::pipe_memo::dx::take_built(wgsl, entry, minor) {
             Some(b) => b,
-            None => compute_pso(&self.ctx, &p).unwrap_or_else(|e| panic!("rt_dx12: {label}: {e}")),
+            None => compute_pso(&self.ctx, &p).map_err(|e| e.to_string())?,
         };
-        self.add_pipe(label, pso, rl, groups, true, 0, None)
+        Ok(self.add_pipe(label, pso, rl, groups, true, 0, None))
     }
 
     fn raster_pipeline(&mut self, d: &RasterDesc) -> Pipeline {

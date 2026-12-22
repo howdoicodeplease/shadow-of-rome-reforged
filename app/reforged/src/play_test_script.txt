@@ -196,6 +196,43 @@ route arena-maker
   until playing 600 mash CROSS 1
   watch 4
 
+# Beaten in a made arena: Continue starts it again, Quit goes back to the
+# title and its list.
+route arena-maker-fall
+  boot
+  until title 180 mash START 3
+  title-line
+  until modes-open 15
+  press DOWN 4
+  press CROSS
+  maker Make a new arena
+  maker The Statue Ground
+  maker Fighters
+  maker Gladiator
+  maker at 3500 -2900
+  maker at 3300 -2900
+  maker Save and leave
+  maker Play
+  until playing 600 mash CROSS 1
+  press CROSS 4
+  fall on
+  hunt on
+  until menu 600
+  hunt off
+  fall off
+  menu-first
+  until playing 600
+  press CROSS 4
+  wait 3
+  fall on
+  hunt on
+  until menu 600
+  hunt off
+  fall off
+  menu-last
+  until modes-open 120
+  watch 3
+
 route arena-maker-together
   boot
   until title 180 mash START 3

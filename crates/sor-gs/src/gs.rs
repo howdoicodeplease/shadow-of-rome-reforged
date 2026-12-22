@@ -136,6 +136,9 @@ pub struct Gs {
     commands: Vec<Command>,
     tex_cache: HashMap<u64, Arc<TexRef>>,
     tex_cache_bytes: usize,
+    /// Textures dropped from the cache and not freed yet (all at once held
+    /// the whole game up, see [`crate::tex`]'s decode cache).
+    tex_dying: Vec<Arc<TexRef>>,
     /// Textures not decoded yet (see `settle_textures`).
     lazy: Vec<std::sync::Weak<TexRef>>,
     lazy_epoch: u64,
@@ -228,6 +231,7 @@ impl Gs {
             commands: Vec::new(),
             tex_cache: HashMap::new(),
             tex_cache_bytes: 0,
+            tex_dying: Vec::new(),
             lazy: Vec::new(),
             lazy_epoch: 0,
             dropped: 0,
@@ -1174,9 +1178,11 @@ vsyncs_seen: 0,
         // Bounded by count and by decoded size (a texture rewritten every
         // frame leaves its old entries behind until the cache is cleared).
         if self.tex_cache.len() > 1024 || self.tex_cache_bytes > TEX_CACHE_BYTES {
-            self.tex_cache.clear();
+            self.tex_dying.extend(self.tex_cache.drain().map(|(_, t)| t));
             self.tex_cache_bytes = 0;
         }
+        // A few freed with each one added, so they never pile up.
+        self.tex_dying.truncate(self.tex_dying.len().saturating_sub(4));
         self.decodes += 1;
         let src = self.store.find(t.psm(), t.tbp0(), t.tbw(), 0, 0, t.width(), t.height(), &self.mem);
         // Decoded when a backend first asks (see `TexRef`).

@@ -208,6 +208,12 @@ pub(crate) struct Taa {
     history: Option<History>,
     pipe: Option<(gpu::RenderPipeline, gpu::BindGroupLayout, gpu::Sampler)>,
     sharpen_pipe: Option<gpu::RenderPipeline>,
+    /// Holds the picture at 1 before an upscaler reads it
+    /// ([`Renderer::upscaler_range`]).
+    range_pipe: Option<gpu::RenderPipeline>,
+    /// Display values to linear light and back, around DLSS in HDR mode
+    /// ([`Renderer::light_copy`]), with the picture each one draws.
+    light: [Option<(gpu::RenderPipeline, gpu::Texture, gpu::TextureView)>; 2],
     /// The sharpened picture the display copy reads.
     shown: Option<(gpu::Texture, gpu::TextureView)>,
     /// Real frames jittered so far (picks the Halton phase).
@@ -472,7 +478,7 @@ const SHARPEN: f32 = 0.5;
 
 const SHARPEN_SHADER: &str = r#"
 struct U {
-    // x: sharpness 0..1.
+    // x: sharpness 0..1, y: 1 = what is above white is kept (DLSS in HDR mode).
     k: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> u: U;
@@ -505,9 +511,65 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let peak = -1.0 / mix(8.0, 5.0, clamp(u.k.x, 0.0, 1.0));
     let w = amp * peak;
     let o = (e + (b + d + f + h) * w) / (1.0 + 4.0 * w);
-    return vec4<f32>(clamp(o, vec3<f32>(0.0), vec3<f32>(1.0)), e4.a);
+    return vec4<f32>(clamp(o, vec3<f32>(0.0), vec3<f32>(1.0)) + max(e4.rgb - 1.0, vec3<f32>(0.0)) * u.k.y, e4.a);
 }
 "#;
+
+/// Drawn with a `Min` blend: every channel of the picture at most 1.
+const RANGE_SHADER: &str = r#"
+@vertex
+fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+    return vec4<f32>(p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, 0.0, 1.0);
+}
+@fragment
+fn fs() -> @location(0) vec4<f32> {
+    return vec4<f32>(1.0);
+}
+"#;
+
+/// The picture as linear light (`fs_light`) or display values again
+/// (`fs_display`), with the same gamma as the tone mapping.
+const LIGHT_SHADER: &str = r#"
+@group(0) @binding(0) var src: texture_2d<f32>;
+@vertex
+fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+    return vec4<f32>(p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, 0.0, 1.0);
+}
+@fragment
+fn fs_light(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let c = textureLoad(src, vec2<i32>(pos.xy), 0);
+    return vec4<f32>(pow(max(c.rgb, vec3<f32>(0.0)), vec3<f32>(2.2)), c.a);
+}
+@fragment
+fn fs_display(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let c = textureLoad(src, vec2<i32>(pos.xy), 0);
+    return vec4<f32>(pow(max(c.rgb, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2)), c.a);
+}
+"#;
+
+/// What an upscaler is given where flames add up to more than white
+/// (`SOR_UPSCALE_RANGE`).
+#[derive(Clone, Copy, PartialEq)]
+enum Range {
+    /// `0`: the picture as it is.
+    Raw,
+    /// The picture held at white ([`Renderer::upscaler_range`]).
+    Held,
+    /// `hdr`: DLSS in its HDR mode, on linear light, so nothing is cut off.
+    /// FSR and XeSS get the held picture.
+    Hdr,
+}
+
+fn range() -> Range {
+    static R: std::sync::OnceLock<Range> = std::sync::OnceLock::new();
+    *R.get_or_init(|| match std::env::var("SOR_UPSCALE_RANGE").as_deref().map(str::trim) {
+        Ok("0") => Range::Raw,
+        Ok("hdr") => Range::Hdr,
+        _ => Range::Held,
+    })
+}
 
 impl Taa {
     /// A motion target and the key of the depth buffer drawn with it
@@ -1180,7 +1242,8 @@ impl Renderer {
             let view = tex.create_view(&Default::default());
             self.taa.shown = Some((tex, view));
         }
-        let u = [amount, 0.0, 0.0, 0.0];
+        let keep = self.taa.mode == AntiAliasing::Dlss && range() == Range::Hdr;
+        let u = [amount, keep as u32 as f32, 0.0, 0.0];
         let ubuf = gpu::util::DeviceExt::create_buffer_init(
             &device,
             &gpu::util::BufferInitDescriptor { label: Some("taa sharpen"), contents: bytemuck::cast_slice(&u), usage: gpu::BufferUsages::UNIFORM },
@@ -1214,6 +1277,125 @@ impl Renderer {
         }
         self.work[0] += 1;
         view
+    }
+
+    /// Holds picture `src` at 1 (white) for the upscalers. They are made for
+    /// a normal-range picture, 0 to 1, but flames add up in the float target
+    /// to 2.5; out of range input is the likely cause of the squares DLSS
+    /// drew in a fire on Antonius' ship (seen on a PC, Dec 22 2026). With
+    /// sharpening on nothing shown changes, since it stops at 1 too; without
+    /// it, tone mapping has less of a highlight to work with.
+    fn upscaler_range(&mut self, enc: &mut gpu::CommandEncoder, src: u32) {
+        let Some(t) = self.targets.get(&src) else { return };
+        let view = t.tex.create_view(&Default::default());
+        let device = &self.device;
+        let pipe = self.taa.range_pipe.get_or_insert_with(|| {
+            let module = device.create_shader_module(gpu::ShaderModuleDescriptor {
+                label: Some("upscaler range"),
+                source: gpu::ShaderSource::Wgsl(RANGE_SHADER.into()),
+            });
+            let min = gpu::BlendComponent { src_factor: gpu::BlendFactor::One, dst_factor: gpu::BlendFactor::One, operation: gpu::BlendOperation::Min };
+            device.create_render_pipeline(&gpu::RenderPipelineDescriptor {
+                label: Some("upscaler range"),
+                layout: None,
+                vertex: gpu::VertexState { module: &module, entry_point: Some("vs"), buffers: &[], compilation_options: Default::default() },
+                fragment: Some(gpu::FragmentState {
+                    module: &module,
+                    entry_point: Some("fs"),
+                    targets: &[Some(gpu::ColorTargetState { format: TARGET_FORMAT, blend: Some(gpu::BlendState { color: min, alpha: min }), write_mask: gpu::ColorWrites::COLOR })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: gpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: gpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        });
+        let mut pass = enc.begin_render_pass(&gpu::RenderPassDescriptor {
+            label: Some("upscaler range"),
+            color_attachments: &[Some(gpu::RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: gpu::Operations { load: gpu::LoadOp::Load, store: gpu::StoreOp::Store },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(pipe);
+        pass.draw(0..3, 0..1);
+    }
+
+    /// Picture `src` as linear light (`back` false) or display values again
+    /// (`back` true), in a picture of its own of the same size.
+    fn light_copy(&mut self, enc: &mut gpu::CommandEncoder, src: &gpu::TextureView, back: bool) -> gpu::TextureView {
+        let device = &self.device;
+        let (w, h) = (src.texture().width(), src.texture().height());
+        let label = if back { "dlss light to display" } else { "dlss display to light" };
+        let slot = &mut self.taa.light[back as usize];
+        if slot.as_ref().is_none_or(|(_, t, _)| t.width() != w || t.height() != h) {
+            let pipe = slot.take().map(|s| s.0).unwrap_or_else(|| {
+                let module = device.create_shader_module(gpu::ShaderModuleDescriptor {
+                    label: Some(label),
+                    source: gpu::ShaderSource::Wgsl(LIGHT_SHADER.into()),
+                });
+                device.create_render_pipeline(&gpu::RenderPipelineDescriptor {
+                    label: Some(label),
+                    layout: None,
+                    vertex: gpu::VertexState { module: &module, entry_point: Some("vs"), buffers: &[], compilation_options: Default::default() },
+                    fragment: Some(gpu::FragmentState {
+                        module: &module,
+                        entry_point: Some(if back { "fs_display" } else { "fs_light" }),
+                        targets: &[Some(gpu::ColorTargetState { format: TARGET_FORMAT, blend: None, write_mask: gpu::ColorWrites::ALL })],
+                        compilation_options: Default::default(),
+                    }),
+                    primitive: gpu::PrimitiveState::default(),
+                    depth_stencil: None,
+                    multisample: gpu::MultisampleState::default(),
+                    multiview_mask: None,
+                    cache: None,
+                })
+            });
+            let tex = device.create_texture(&gpu::TextureDescriptor {
+                label: Some(label),
+                size: gpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: gpu::TextureDimension::D2,
+                format: TARGET_FORMAT,
+                usage: gpu::TextureUsages::RENDER_ATTACHMENT | gpu::TextureUsages::TEXTURE_BINDING | gpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            let view = tex.create_view(&Default::default());
+            *slot = Some((pipe, tex, view));
+        }
+        let (pipe, _, view) = slot.as_ref().expect("made above");
+        let bind = device.create_bind_group(&gpu::BindGroupDescriptor {
+            label: Some(label),
+            layout: &pipe.get_bind_group_layout(0),
+            entries: &[gpu::BindGroupEntry { binding: 0, resource: gpu::BindingResource::TextureView(src) }],
+        });
+        let mut pass = enc.begin_render_pass(&gpu::RenderPassDescriptor {
+            label: Some(label),
+            color_attachments: &[Some(gpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: gpu::Operations { load: gpu::LoadOp::Clear(gpu::Color::TRANSPARENT), store: gpu::StoreOp::Store },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(pipe);
+        pass.set_bind_group(0, &bind, &[]);
+        pass.draw(0..3, 0..1);
+        view.clone()
     }
 
     /// NGX for DLSS started ahead of the first DLSS frame (`prewarm`).
@@ -1284,6 +1466,10 @@ impl Renderer {
     ) -> Result<gpu::TextureView, String> {
         let src = mkey.0;
         let mode = self.taa.mode;
+        let hdr = mode == AntiAliasing::Dlss && range() == Range::Hdr;
+        if !hdr && range() != Range::Raw {
+            self.upscaler_range(enc, src);
+        }
         // SOR_DLSS_FAKE=1 (builds without DLSS, DLAA only): DLSS's input
         // picture is shown as it is, with the log of what DLSS would be
         // told; for checking the inputs in the cloud.
@@ -1296,7 +1482,12 @@ impl Renderer {
             dlss_log(|| format!("dlss(fake) frame {} src {src:#x} replay {:?} now {now:.3} f {f:.3} jitter {:?} reset {}", self.frame, self.replay_alpha(), self.taa.jitter_px, self.taa.reset));
             self.taa.reset = false;
             let _ = k;
-            return Ok(self.targets[&src].tex.create_view(&Default::default()));
+            let v = self.targets[&src].tex.create_view(&Default::default());
+            if hdr {
+                let light = self.light_copy(enc, &v, false);
+                return Ok(self.light_copy(enc, &light, true));
+            }
+            return Ok(v);
         }
         if mode == AntiAliasing::Dlss && !sor_upscale::DLSS_BUILT {
             return Err("this build has no DLSS".into());
@@ -1359,7 +1550,7 @@ impl Renderer {
                         self.taa.dlss_spare = if two { old } else { None };
                         let sdk = self.taa.dlss_sdk.as_ref().expect("made above");
                         let t0 = std::time::Instant::now();
-                        let made = sor_upscale::Dlss::new(sdk, &self.queue, render, out, quality.ngx());
+                        let made = sor_upscale::Dlss::new(sdk, &self.queue, render, out, quality.ngx(), hdr);
                         eprintln!("dlss: made {}x{} -> {}x{} in {:.1} ms", render[0], render[1], out[0], out[1], t0.elapsed().as_secs_f64() * 1000.0);
                         self.taa.dlss = Some(made?);
                     }
@@ -1396,9 +1587,12 @@ impl Renderer {
         self.taa.t_dlss = Some(now);
         let f = f.max(1e-4);
         dlss_log(|| format!("dlss frame {} src {src:#x} replay {:?} now {now:.3} f {f:.3} jitter {:?} reset {} cuts {} mv_scale {:?} base {base:?} zkey {:#x} render {render:?} out {out:?}", self.frame, self.replay_alpha(), self.taa.jitter_px, self.taa.reset, self.taa.cuts, [k[0] * f, k[1] * f], self.taa.motion[&mkey].zkey));
+        let mut color = self.targets[&src].tex.create_view(&Default::default());
+        if hdr {
+            color = self.light_copy(enc, &color, false);
+        }
         let m = &self.taa.motion[&mkey];
         let depth = self.depths.get(&m.zkey).ok_or("no depth buffer for the frame")?;
-        let color = self.targets[&src].tex.create_view(&Default::default());
         // The picture moved by +jitter, and DLSS takes that same offset:
         // measured on an RTX 5080 (Dec 17 2026), the other sign left DLAA
         // a quarter to half a pixel off and much softer.
@@ -1456,7 +1650,8 @@ impl Renderer {
         self.taa.reset = false;
         self.taa.dlss_frames += 1;
         self.work[0] += 1;
-        Ok(self.taa.dlss_out.as_ref().expect("made above").1.clone())
+        let v = self.taa.dlss_out.as_ref().expect("made above").1.clone();
+        Ok(if hdr { self.light_copy(enc, &v, true) } else { v })
     }
 }
 

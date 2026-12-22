@@ -34,7 +34,8 @@
 //!
 //! # Synchronisation
 //!
-//! Kept simple: every recorded command is preceded by a full memory barrier
+//! Kept simple: every recorded command (but a run of `write_buffer`s into
+//! different buffers: one for all) is preceded by a full memory barrier
 //! (all commands to all commands), which also orders it after earlier
 //! submissions on the queue (host commands included). RT-owned images live
 //! in `GENERAL`. Imported images (the host's targets, [`RtVk::import_image`])
@@ -399,6 +400,10 @@ pub struct RtVk {
     next_serial: u64,
     retired: VecDeque<Retired>,
     staging_free: Vec<VkBuffer>,
+    /// While the open batch ends in a barrier then `write_buffer` copies:
+    /// the buffers those wrote. A copy into another one needs no barrier
+    /// of its own.
+    copies: Option<std::collections::HashSet<vk::Buffer>>,
     pools_free: Vec<vk::DescriptorPool>,
     queries_free: Vec<vk::QueryPool>,
     cmd_pool: vk::CommandPool,
@@ -412,6 +417,12 @@ pub struct RtVk {
     time_order: Vec<&'static str>,
 
     messenger: Option<Messenger>,
+}
+
+/// `SOR_VK_RING=0` (as in sor-gpu): a barrier before every copy.
+fn copy_runs() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOR_VK_RING").as_deref() != Ok("0"))
 }
 
 impl RtVk {
@@ -460,6 +471,7 @@ impl RtVk {
             next_serial: 1,
             retired: VecDeque::new(),
             staging_free: Vec::new(),
+            copies: None,
             pools_free: Vec::new(),
             queries_free: Vec::new(),
             cmd_pool,
@@ -697,6 +709,7 @@ impl RtVk {
     }
 
     fn open(&mut self, host_cb: Option<vk::CommandBuffer>) {
+        self.copies = None;
         self.collect();
         let serial = self.next_serial;
         self.next_serial += 1;
@@ -752,6 +765,7 @@ impl RtVk {
     /// Last commands of a batch: ends a timer phase, sends imported images
     /// home, and makes everything visible to what follows.
     fn close_commands(&mut self) {
+        self.copies = None;
         self.end_timer();
         let cb = self.rec.as_ref().unwrap().cb;
         let mut barriers = Vec::new();
@@ -814,6 +828,7 @@ impl RtVk {
     /// The barrier before every command: all earlier work done and visible,
     /// and `images` in `GENERAL`.
     fn barrier(&mut self, images: &[g::Image]) {
+        self.copies = None;
         let cb = self.cb();
         let mut ibs = Vec::new();
         for i in images {
@@ -1143,7 +1158,10 @@ impl RtGpu for RtVk {
         }
         let dst = self.buffer(buffer).buf.raw;
         assert!(offset + data.len() as u64 <= self.buffer(buffer).buf.size, "rt_vk: write_buffer past the end");
-        self.barrier(&[]);
+        if !self.copies.as_mut().is_some_and(|c| c.insert(dst)) {
+            self.barrier(&[]);
+            self.copies = copy_runs().then(|| std::collections::HashSet::from([dst]));
+        }
         let (src, at) = self.stage(data, 4);
         let cb = self.cb();
         let region = [vk::BufferCopy { src_offset: at, dst_offset: offset, size: data.len() as u64 }];
@@ -1218,12 +1236,16 @@ impl RtGpu for RtVk {
     }
 
     fn compute_pipeline(&mut self, label: &str, wgsl: &str, entry: &str) -> g::Pipeline {
-        let c = compiled(wgsl, &[(naga::ShaderStage::Compute, entry)]).unwrap_or_else(|e| panic!("rt_vk: {label}: {e}"));
-        let shader = Shader::from_spirv(&self.ctx, &c.words[0], Stage::Compute, entry).unwrap_or_else(|e| panic!("rt_vk: {label}: {e}"));
+        self.try_compute_pipeline(label, wgsl, entry).unwrap_or_else(|e| panic!("rt_vk: {label}: {e}"))
+    }
+
+    fn try_compute_pipeline(&mut self, label: &str, wgsl: &str, entry: &str) -> Result<g::Pipeline, String> {
+        let c = compiled(wgsl, &[(naga::ShaderStage::Compute, entry)]).map_err(|e| e.to_string())?;
+        let shader = Shader::from_spirv(&self.ctx, &c.words[0], Stage::Compute, entry).map_err(|e| e.to_string())?;
         let sets = self.make_pipeline_layouts(&c.groups, vk::ShaderStageFlags::COMPUTE);
         let refs: Vec<&SetLayout> = sets.iter().collect();
-        let pipe = VkPipeline::compute(&self.ctx, &shader, &refs, 0).unwrap_or_else(|e| panic!("rt_vk: {label}: {e}"));
-        self.add_pipeline(label, pipe, sets, c.groups.clone(), 0)
+        let pipe = VkPipeline::compute(&self.ctx, &shader, &refs, 0).map_err(|e| e.to_string())?;
+        Ok(self.add_pipeline(label, pipe, sets, c.groups.clone(), 0))
     }
 
     fn raster_pipeline(&mut self, d: &g::RasterDesc) -> g::Pipeline {

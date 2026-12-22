@@ -287,6 +287,8 @@ pub struct Editor {
     pub way: bool,
     /// The place is up.
     pub there: bool,
+    /// The place is being played: not Game Over, a load or the title.
+    pub playing: bool,
     base: Option<(u64, Canvas)>,
 }
 
@@ -366,6 +368,7 @@ impl Editor {
             painted: [0; LAYERS],
             shown: [false; LAYERS],
             cover: false,
+            playing: true,
             way: false,
             there: true,
             base: None,
@@ -1154,6 +1157,8 @@ impl Editor {
                 self.pressed.clear();
                 self.hold = (pad.buttons & btn::SELECT != 0).then(|| self.hold.unwrap_or_else(Instant::now));
                 let mut back = self.hold.is_some_and(|t| t.elapsed() >= HOLD) || self.keys.drain(..).any(|k| k == Key::Flip);
+                // On Game Over the game takes no move: its Continue first.
+                back &= self.playing;
                 pad.buttons &= !btn::SELECT;
                 if self.seated && self.screen == Screen::Try {
                     // The place starts over with the fight in it.
@@ -1814,7 +1819,7 @@ impl Editor {
         let edit = self.screen == Screen::Edit;
         let full = [0.0, 0.0, self.width(), 1080.0];
         let cover = self.cover && self.in_place() && !edit;
-        let card = self.card().filter(|_| !cover && (self.there || self.online));
+        let card = self.card().filter(|_| !cover && self.playing && (self.there || self.online));
         let rects: [Option<[f32; 4]>; LAYERS] = if self.waiting_assign {
             [None; LAYERS]
         } else if edit {

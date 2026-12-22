@@ -580,11 +580,13 @@ impl Context {
         v.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
         let mb = |b: u64| b as f64 / (1024.0 * 1024.0);
         let mut out = format!(
-            "video memory (allocator): {:.0} MB in {} allocations, {:.0} MB in {} blocks",
+            "video memory (allocator): {:.0} MB in {} allocations, {:.0} MB in {} blocks; so far {} buffers made, {} full barriers",
             mb(r.total_allocated_bytes),
             r.allocations.len(),
             mb(r.total_capacity_bytes),
-            r.blocks.len()
+            r.blocks.len(),
+            BUFFERS_MADE.load(std::sync::atomic::Ordering::Relaxed),
+            BARRIERS.load(std::sync::atomic::Ordering::Relaxed),
         );
         for (name, (bytes, n)) in v.into_iter().take(top) {
             out.push_str(&format!("\n  {:8.1} MB {n:5}x {name}", mb(bytes)));
@@ -644,7 +646,13 @@ pub(crate) fn image_scheme(raw: vk::Image, size: u64) -> gpu_allocator::vulkan::
     }
 }
 
+/// Buffers made and full barriers recorded (`gpu::Rec::barrier`) since the
+/// device opened, for [`Context::memory_report`].
+pub(crate) static BUFFERS_MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static BARRIERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub(crate) fn buffer_scheme(raw: vk::Buffer, size: u64) -> gpu_allocator::vulkan::AllocationScheme {
+    BUFFERS_MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if size >= dedicated_from() && dedicated_on() {
         gpu_allocator::vulkan::AllocationScheme::DedicatedBuffer(raw)
     } else {

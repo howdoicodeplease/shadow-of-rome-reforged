@@ -109,6 +109,53 @@ struct Pending {
     cb: Option<vk::CommandBuffer>,
     keep: Vec<Keep>,
     waits: Vec<(vk::Semaphore, vk::PipelineStageFlags2)>,
+    /// While the commands end in a barrier then `write_buffer` copies: the
+    /// buffers those wrote. A copy into another buffer joins them without
+    /// a barrier of its own (as on Direct3D 12).
+    copies: Option<std::collections::HashSet<vk::Buffer>>,
+}
+
+/// Upload memory: chunks that stay mapped and are written front to back.
+#[derive(Default)]
+struct Ring {
+    chunks: Vec<Arc<vkg::Buffer>>,
+    /// The chunk being written and where its free part starts.
+    cur: Option<(usize, u64)>,
+}
+
+/// Device buffers whose last user let go, by size and usage.
+#[derive(Default)]
+struct BufferPool {
+    free: std::collections::HashMap<(u64, vk::BufferUsageFlags), Vec<vkg::Buffer>>,
+    bytes: u64,
+}
+
+const RING_CHUNK: u64 = 16 << 20;
+const POOL_MAX: u64 = 256 << 20;
+
+/// `SOR_VK_RING=0`: every upload and buffer gets memory of its own and
+/// every `write_buffer` a barrier, the way before. That took the
+/// allocator's lock (shared by the window and render threads) for each.
+fn vk_ring() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOR_VK_RING").as_deref() != Ok("0"))
+}
+
+/// `SOR_VK_OWN_WAIT=0`: whichever submission comes after the window's image
+/// is acquired waits for it, the way before. That was often the render
+/// thread's game frame, not the commands that draw the window.
+fn vk_own_wait() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOR_VK_OWN_WAIT").as_deref() != Ok("0"))
+}
+
+/// What one encoder brings to a submission.
+#[derive(Default)]
+struct Recorded {
+    cb: Option<vk::CommandBuffer>,
+    keep: Vec<Keep>,
+    waits: Vec<(vk::Semaphore, vk::PipelineStageFlags2)>,
+    signals: Vec<(vk::Semaphore, u64)>,
 }
 
 struct InFlight {
@@ -125,6 +172,10 @@ struct Shared {
     queue: vkg::Queue,
     sets: Arc<vkg::SetAllocator>,
     pending: Mutex<Pending>,
+    /// Held while a submission is put together and queued.
+    submitting: Mutex<()>,
+    ring: Mutex<Ring>,
+    pool: Mutex<BufferPool>,
     inflight: Mutex<VecDeque<InFlight>>,
     maps: Mutex<Vec<(u64, MapCallback)>>,
     /// Images and views whose last owner let go (`bury`): freed with the
@@ -146,12 +197,48 @@ impl Shared {
     /// Records into the upload command buffer (begun on first use).
     fn with_pending<R>(&self, f: impl FnOnce(&vkg::Rec, &mut Vec<Keep>) -> R) -> R {
         let mut p = self.pending.lock().unwrap();
-        if p.cb.is_none() {
-            p.cb = Some(must(self.queue.begin(), "begin upload commands"));
-        }
-        let cb = p.cb.unwrap();
+        // Anything else recorded ends a run of `write_buffer` copies.
+        p.copies = None;
+        let cb = self.pending_cb(&mut p);
         let rec = vkg::Rec { ctx: &self.ctx, cb };
         f(&rec, &mut p.keep)
+    }
+
+    fn pending_cb(&self, p: &mut Pending) -> vk::CommandBuffer {
+        *p.cb.get_or_insert_with(|| must(self.queue.begin(), "begin upload commands"))
+    }
+
+    /// Copies `data` into upload memory: the buffer and the offset (a
+    /// multiple of 256). Hold the buffer until the GPU has read it.
+    fn stage(&self, data: &[u8], name: &str) -> (Arc<vkg::Buffer>, u64) {
+        let n = data.len() as u64;
+        let make = |size| Arc::new(must(vkg::Buffer::new(&self.ctx, size, vk::BufferUsageFlags::TRANSFER_SRC, vkg::MemoryLocation::CpuToGpu, name), "staging buffer"));
+        if n > RING_CHUNK / 2 || !vk_ring() {
+            let b = make(n);
+            b.write(0, data);
+            return (b, 0);
+        }
+        let (b, at) = {
+            let mut ring = self.ring.lock().unwrap();
+            let next = ring.cur.map(|(i, at)| (i, at.next_multiple_of(256))).filter(|&(_, at)| at + n <= RING_CHUNK);
+            let (i, at) = next.unwrap_or_else(|| {
+                let cur = ring.cur.map(|c| c.0);
+                // A chunk only the ring holds: the GPU has read its uploads.
+                let free = (0..ring.chunks.len()).find(|&i| Some(i) != cur && Arc::strong_count(&ring.chunks[i]) == 1);
+                std::sync::atomic::fence(Ordering::Acquire);
+                let i = free.unwrap_or_else(|| {
+                    ring.chunks.push(make(RING_CHUNK));
+                    ring.chunks.len() - 1
+                });
+                (i, 0)
+            });
+            ring.cur = Some((i, at + n));
+            (ring.chunks[i].clone(), at)
+        };
+        // Outside the lock: the range is this call's alone, and the chunk
+        // is not reused while `b` is held.
+        b.write(at, data);
+        (b, at)
     }
 
     /// Keeps `k` alive until the second submission after now is done.
@@ -179,16 +266,20 @@ impl Shared {
         fire_maps(&self.maps, done);
     }
 
-    fn submit_inner(&self, user: Vec<(Option<vk::CommandBuffer>, Vec<Keep>, Vec<(vk::Semaphore, u64)>)>, signals: &[(vk::Semaphore, u64)]) -> u64 {
-        // The pending uploads stay locked until this submission is on the
-        // queue. Two threads submit (main thread: window; render thread:
-        // frames), and either may carry the other's uploads, layout set-ups
-        // and acquire waits. Unlocked, the other thread could submit work
-        // that needs those uploads in between, ahead of them on the queue,
-        // and draw from stale or uninitialised textures (glitches across
-        // the screen).
-        let mut p = self.pending.lock().unwrap();
-        let (pending_cb, mut keep, waits) = (p.cb.take(), std::mem::take(&mut p.keep), std::mem::take(&mut p.waits));
+    fn submit_inner(&self, user: Vec<Recorded>) -> u64 {
+        // One submission is put together at a time. Two threads submit (main
+        // thread: window; render thread: frames), and either may carry the
+        // other's uploads and layout set-ups. Without this, the other thread
+        // could submit work that needs those uploads in between, ahead of
+        // them on the queue, and draw from stale or uninitialised textures
+        // (glitches across the screen). `pending` itself is only locked while
+        // it is taken, so uploads do not wait for vkQueueSubmit2.
+        let order = self.submitting.lock().unwrap();
+        let (pending_cb, mut keep, mut waits) = {
+            let mut p = self.pending.lock().unwrap();
+            p.copies = None;
+            (p.cb.take(), std::mem::take(&mut p.keep), std::mem::take(&mut p.waits))
+        };
         // Buried two submissions ago: freed once this one is done.
         {
             let mut g = self.grave.lock().unwrap_or_else(|e| e.into_inner());
@@ -197,17 +288,16 @@ impl Shared {
             g[0] = newer;
         }
         let mut cbs = Vec::with_capacity(user.len() + 1);
-        let mut signals = signals.to_vec();
+        let mut signals = Vec::new();
         if let Some(cb) = pending_cb {
             must(self.queue.end(cb), "end upload commands");
             cbs.push(cb);
         }
-        for (cb, k, s) in user {
-            if let Some(cb) = cb {
-                cbs.push(cb);
-            }
-            keep.extend(k);
-            signals.extend(s);
+        for r in user {
+            cbs.extend(r.cb);
+            keep.extend(r.keep);
+            waits.extend(r.waits);
+            signals.extend(r.signals);
         }
         if cbs.is_empty() && waits.is_empty() && signals.is_empty() {
             return self.queue.last_submitted();
@@ -215,7 +305,7 @@ impl Shared {
         let value = must(self.queue.submit(&cbs, &waits, &signals), "submit");
         self.inflight.lock().unwrap().push_back(InFlight { value, cbs, _keep: keep });
         // Unlocked before `retire`: buffer-map callbacks may upload.
-        drop(p);
+        drop(order);
         self.retire();
         value
     }
@@ -357,7 +447,10 @@ pub fn from_context(ctx: Arc<rhi_vk::Context>) -> Result<(Device, Queue), Error>
         ctx,
         queue,
         sets,
-        pending: Mutex::new(Pending { cb: None, keep: Vec::new(), waits: Vec::new() }),
+        pending: Mutex::new(Pending { cb: None, keep: Vec::new(), waits: Vec::new(), copies: None }),
+        submitting: Mutex::new(()),
+        ring: Mutex::default(),
+        pool: Mutex::default(),
         inflight: Mutex::new(VecDeque::new()),
         maps: Mutex::new(Vec::new()),
         grave: Mutex::new([Vec::new(), Vec::new()]),
@@ -489,7 +582,7 @@ impl Device {
                 usage,
                 mips: 1,
                 dimension: TextureDimension::D2,
-                imp: TexImp::Vk { image: None, swap: Some(raw), shared: self.vk().clone() },
+                imp: TexImp::Vk { image: None, swap: Some(raw), acquired: Mutex::new(None), shared: self.vk().clone() },
             }),
         }
     }
@@ -649,7 +742,7 @@ impl Device {
 
     pub fn create_command_encoder(&self, _desc: &CommandEncoderDescriptor) -> CommandEncoder {
         let imp = match &self.be {
-            Be::Vk(s) => EncImp::Vk { shared: s.clone(), cb: None, signals: Vec::new() },
+            Be::Vk(s) => EncImp::Vk { shared: s.clone(), cb: None, waits: Vec::new(), signals: Vec::new() },
             #[cfg(windows)]
             Be::Dx(s) => EncImp::Dx(dxb::Enc::new(s.clone())),
         };
@@ -697,7 +790,7 @@ fn vk_create_texture(s: &Arc<Shared>, desc: &TextureDescriptor) -> TexImp {
     let aspect = image.aspect();
     let raw = image.raw;
     s.with_pending(|r, _| r.layout(raw, aspect, vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL));
-    TexImp::Vk { image: Some(image), swap: None, shared: s.clone() }
+    TexImp::Vk { image: Some(image), swap: None, acquired: Mutex::new(None), shared: s.clone() }
 }
 
 fn vk_create_buffer(s: &Arc<Shared>, desc: &BufferDescriptor) -> BufImp {
@@ -724,8 +817,18 @@ fn vk_create_buffer(s: &Arc<Shared>, desc: &BufferDescriptor) -> BufImp {
     } else {
         vkg::MemoryLocation::GpuOnly
     };
-    let buf = must(vkg::Buffer::new(&s.ctx, desc.size, usage, location, desc.label.unwrap_or("buffer")), "create buffer");
-    BufImp::Vk { buf, shared: s.clone() }
+    let mut size = desc.size;
+    let pooled = location == vkg::MemoryLocation::GpuOnly && vk_ring();
+    if pooled {
+        size = size.max(1).next_multiple_of(256);
+        let mut p = s.pool.lock().unwrap();
+        if let Some(buf) = p.free.get_mut(&(size, usage)).and_then(Vec::pop) {
+            p.bytes -= size;
+            return BufImp::Vk { buf: Some(buf), pooled: Some(usage), shared: s.clone() };
+        }
+    }
+    let buf = must(vkg::Buffer::new(&s.ctx, size, usage, location, desc.label.unwrap_or("buffer")), "create buffer");
+    BufImp::Vk { buf: Some(buf), pooled: pooled.then_some(usage), shared: s.clone() }
 }
 
 fn vk_create_sampler(s: &Arc<Shared>, desc: &SamplerDescriptor) -> vkg::Sampler {
@@ -954,12 +1057,12 @@ impl Queue {
                 let user = cbs
                     .into_iter()
                     .map(|c| match c.imp {
-                        CbImp::Vk { cb, signals } => (cb, c.keep, signals),
+                        CbImp::Vk { cb, waits, signals } => Recorded { cb, keep: c.keep, waits, signals },
                         #[cfg(windows)]
                         CbImp::Dx(_) => panic!("sor-gpu: Direct3D 12 commands on a Vulkan queue"),
                     })
                     .collect();
-                SubmissionIndex(s.submit_inner(user, &[]))
+                SubmissionIndex(s.submit_inner(user))
             }
             #[cfg(windows)]
             Be::Dx(s) => SubmissionIndex(dxb::submit(s, cbs.into_iter().collect())),
@@ -984,20 +1087,19 @@ impl Queue {
             #[cfg(windows)]
             Be::Dx(s) => return dxb::write_buffer(s, buffer, offset, data),
         };
-        let BufImp::Vk { buf, .. } = &buffer.inner.imp else { panic!("sor-gpu: buffer of another device") };
-        let staging = must(
-            vkg::Buffer::new(&s.ctx, data.len() as u64, vk::BufferUsageFlags::TRANSFER_SRC, vkg::MemoryLocation::CpuToGpu, "write_buffer staging"),
-            "staging buffer",
-        );
-        staging.write(0, data);
-        let staging = Arc::new(staging);
-        let dst = buf.raw;
-        s.with_pending(|r, keep| {
+        let BufImp::Vk { buf: Some(buf), .. } = &buffer.inner.imp else { panic!("sor-gpu: buffer of another device") };
+        let (staging, at) = s.stage(data, "write_buffer staging");
+        let mut p = s.pending.lock().unwrap();
+        let cb = s.pending_cb(&mut p);
+        let r = vkg::Rec { ctx: &s.ctx, cb };
+        // One barrier for a run of copies, until a buffer comes up again.
+        if !p.copies.as_mut().is_some_and(|c| c.insert(buf.raw)) {
             r.barrier();
-            r.copy_buffer(staging.raw, 0, dst, offset, data.len() as u64);
-            keep.push(staging.clone());
-            keep.push(buffer.inner.clone());
-        });
+            p.copies = vk_ring().then(|| std::collections::HashSet::from([buf.raw]));
+        }
+        r.copy_buffer(staging.raw, at, buf.raw, offset, data.len() as u64);
+        p.keep.push(staging);
+        p.keep.push(buffer.inner.clone());
     }
 
     pub fn write_texture(&self, dst: TexelCopyTextureInfo, data: &[u8], layout: TexelCopyBufferLayout, size: Extent3d) {
@@ -1010,18 +1112,14 @@ impl Queue {
             Be::Dx(s) => return dxb::write_texture(s, dst, data, layout, size),
         };
         let t = &dst.texture.inner;
+        t.acquire_in_pending();
         let bpp = t.format.block_copy_size(None).unwrap_or(4);
         let bpr = layout.bytes_per_row.unwrap_or(size.width * bpp);
         let rows = layout.rows_per_image.unwrap_or(size.height);
         let layers = size.depth_or_array_layers.max(1);
         let need = layout.offset as usize + (bpr as usize) * (rows as usize) * (layers as usize - 1) + (bpr as usize) * (size.height as usize - 1) + (size.width * bpp) as usize;
         let data = &data[..need.min(data.len())];
-        let staging = must(
-            vkg::Buffer::new(&s.ctx, data.len() as u64, vk::BufferUsageFlags::TRANSFER_SRC, vkg::MemoryLocation::CpuToGpu, "write_texture staging"),
-            "staging buffer",
-        );
-        staging.write(0, data);
-        let staging = Arc::new(staging);
+        let (staging, at) = s.stage(data, "write_texture staging");
         let image = t.raw();
         let aspect = aspect_vk(t.format, dst.aspect);
         s.with_pending(|r, keep| {
@@ -1029,7 +1127,7 @@ impl Queue {
             for layer in 0..layers {
                 r.copy_buffer_to_image(
                     staging.raw,
-                    layout.offset + (layer as u64) * (bpr as u64) * (rows as u64),
+                    at + layout.offset + (layer as u64) * (bpr as u64) * (rows as u64),
                     bpr / bpp,
                     rows,
                     image,
@@ -1039,7 +1137,7 @@ impl Queue {
                     [size.width, size.height, 1],
                 );
             }
-            keep.push(staging.clone());
+            keep.push(staging);
             keep.push(dst.texture.inner.clone());
         });
     }
@@ -1083,6 +1181,9 @@ enum TexImp {
         image: Option<vkg::Image>,
         /// A swapchain image (not owned).
         swap: Option<vk::Image>,
+        /// A swapchain image nothing has touched since it was acquired: the
+        /// semaphore the first commands that use it wait for.
+        acquired: Mutex<Option<vk::Semaphore>>,
         shared: Arc<Shared>,
     },
     #[cfg(windows)]
@@ -1107,6 +1208,24 @@ impl TextureInner {
         }
     }
 
+    /// A swapchain image's acquire semaphore, for its first user.
+    fn take_acquired(&self) -> Option<vk::Semaphore> {
+        match &self.imp {
+            TexImp::Vk { acquired, .. } => acquired.lock().unwrap_or_else(|e| e.into_inner()).take(),
+            #[cfg(windows)]
+            TexImp::Dx { .. } => None,
+        }
+    }
+
+    /// Before a use sor-gpu does not record in an encoder: the next
+    /// submission waits for the image and moves it to `GENERAL`.
+    fn acquire_in_pending(&self) {
+        let TexImp::Vk { shared, .. } = &self.imp else { return };
+        if let Some(sem) = self.take_acquired() {
+            shared.pending.lock().unwrap().waits.push((sem, vk::PipelineStageFlags2::ALL_COMMANDS));
+            shared.with_pending(|r, _| r.layout(self.raw(), vk::ImageAspectFlags::COLOR, vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL));
+        }
+    }
 }
 /// A texture.
 #[derive(Clone)]
@@ -1207,6 +1326,7 @@ impl Texture {
     /// The Vulkan image (for `sor-native-rhi`, DLSS, Streamline). It is in
     /// `GENERAL` layout between commands. Null on Direct3D 12.
     pub fn raw_vk(&self) -> vk::Image {
+        self.inner.acquire_in_pending();
         self.inner.raw()
     }
 
@@ -1282,7 +1402,13 @@ impl Drop for ViewInner {
 
 impl Drop for TextureInner {
     fn drop(&mut self) {
+        // Acquired and never drawn to: the semaphore must still be waited on
+        // before the swapchain can use it again.
+        let unused = self.take_acquired();
         if let TexImp::Vk { image, shared, .. } = &mut self.imp {
+            if let Some(sem) = unused {
+                shared.pending.lock().unwrap_or_else(|e| e.into_inner()).waits.push((sem, vk::PipelineStageFlags2::ALL_COMMANDS));
+            }
             if let Some(i) = image.take() {
                 shared.bury(Arc::new(i));
             }
@@ -1343,7 +1469,9 @@ pub struct BufferDescriptor<'a> {
 }
 
 enum BufImp {
-    Vk { buf: vkg::Buffer, shared: Arc<Shared> },
+    /// `buf` is None only while dropping; `pooled`: the usage it goes back
+    /// to the pool under.
+    Vk { buf: Option<vkg::Buffer>, pooled: Option<vk::BufferUsageFlags>, shared: Arc<Shared> },
     #[cfg(windows)]
     /// None only while dropping (the buffer goes back to the pool).
     Dx { buf: Option<rhi_dx12::gpu::Buffer>, shared: Arc<dxb::Shared> },
@@ -1359,8 +1487,17 @@ struct BufferInner {
 
 impl Drop for BufferInner {
     fn drop(&mut self) {
-        // Direct3D 12: the last holder is gone, so the GPU is done with it
-        // (submissions keep their buffers until they retire): reuse it.
+        // The last holder is gone, so the GPU is done with it (submissions
+        // keep their buffers until they retire): reuse it.
+        if let BufImp::Vk { buf, pooled: Some(usage), shared } = &mut self.imp {
+            if let Some(b) = buf.take() {
+                let mut p = shared.pool.lock().unwrap_or_else(|e| e.into_inner());
+                if p.bytes + b.size <= POOL_MAX {
+                    p.bytes += b.size;
+                    p.free.entry((b.size, *usage)).or_default().push(b);
+                }
+            }
+        }
         #[cfg(windows)]
         if let BufImp::Dx { buf, shared } = &mut self.imp {
             if let Some(b) = buf.take() {
@@ -1381,7 +1518,7 @@ impl BufferInner {
 
     fn read(&self, offset: u64, out: &mut [u8]) -> bool {
         match &self.imp {
-            BufImp::Vk { buf, .. } => buf.read(offset, out),
+            BufImp::Vk { buf, .. } => buf.as_ref().is_some_and(|b| b.read(offset, out)),
             #[cfg(windows)]
             BufImp::Dx { buf, .. } => buf.as_ref().is_some_and(|b| b.read(offset, out)),
         }
@@ -1443,7 +1580,7 @@ impl Buffer {
     /// The Vulkan buffer (null on Direct3D 12).
     pub fn raw_vk(&self) -> vk::Buffer {
         match &self.inner.imp {
-            BufImp::Vk { buf, .. } => buf.raw,
+            BufImp::Vk { buf, .. } => buf.as_ref().map_or(vk::Buffer::null(), |b| b.raw),
             #[cfg(windows)]
             BufImp::Dx { .. } => vk::Buffer::null(),
         }
@@ -1888,7 +2025,7 @@ pub struct CommandEncoder {
 }
 
 enum EncImp {
-    Vk { shared: Arc<Shared>, cb: Option<vk::CommandBuffer>, signals: Vec<(vk::Semaphore, u64)> },
+    Vk { shared: Arc<Shared>, cb: Option<vk::CommandBuffer>, waits: Vec<(vk::Semaphore, vk::PipelineStageFlags2)>, signals: Vec<(vk::Semaphore, u64)> },
     #[cfg(windows)]
     Dx(dxb::Enc),
 }
@@ -1900,7 +2037,7 @@ pub struct CommandBuffer {
 }
 
 enum CbImp {
-    Vk { cb: Option<vk::CommandBuffer>, signals: Vec<(vk::Semaphore, u64)> },
+    Vk { cb: Option<vk::CommandBuffer>, waits: Vec<(vk::Semaphore, vk::PipelineStageFlags2)>, signals: Vec<(vk::Semaphore, u64)> },
     #[cfg(windows)]
     Dx(dxb::Cb),
 }
@@ -1976,6 +2113,17 @@ impl CommandEncoder {
         self.keep.lock().unwrap().push(k);
     }
 
+    /// Before the first use of a window's image: these commands wait for
+    /// it (nothing else does) and move it to `GENERAL`.
+    fn acquire(&mut self, t: &TextureInner) {
+        let Some(sem) = t.take_acquired() else { return };
+        let (shared, cb) = self.vk();
+        vkg::Rec { ctx: &shared.ctx, cb }.layout(t.raw(), vk::ImageAspectFlags::COLOR, vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL);
+        if let EncImp::Vk { waits, .. } = &mut self.imp {
+            waits.push((sem, vk::PipelineStageFlags2::ALL_COMMANDS));
+        }
+    }
+
     /// The API these commands are recorded for.
     pub fn backend(&self) -> Backend {
         match &self.imp {
@@ -2048,6 +2196,7 @@ impl CommandEncoder {
             return RenderPass { keep, imp: Some(imp), _p: PhantomData };
         }
         for a in desc.color_attachments.iter().flatten() {
+            self.acquire(&a.view.inner.texture.inner);
             self.keep(a.view.inner.clone());
         }
         if let Some(d) = &desc.depth_stencil_attachment {
@@ -2116,6 +2265,8 @@ impl CommandEncoder {
     }
 
     pub fn copy_texture_to_texture(&mut self, src: TexelCopyTextureInfo, dst: TexelCopyTextureInfo, size: Extent3d) {
+        self.acquire(&src.texture.inner);
+        self.acquire(&dst.texture.inner);
         self.keep(src.texture.inner.clone());
         self.keep(dst.texture.inner.clone());
         #[cfg(windows)]
@@ -2142,6 +2293,7 @@ impl CommandEncoder {
     }
 
     pub fn copy_texture_to_buffer(&mut self, src: TexelCopyTextureInfo, dst: TexelCopyBufferInfo, size: Extent3d) {
+        self.acquire(&src.texture.inner);
         self.keep(src.texture.inner.clone());
         self.keep(dst.buffer.inner.clone());
         #[cfg(windows)]
@@ -2171,6 +2323,7 @@ impl CommandEncoder {
     }
 
     pub fn copy_buffer_to_texture(&mut self, src: TexelCopyBufferInfo, dst: TexelCopyTextureInfo, size: Extent3d) {
+        self.acquire(&dst.texture.inner);
         self.keep(src.buffer.inner.clone());
         self.keep(dst.texture.inner.clone());
         #[cfg(windows)]
@@ -2265,12 +2418,12 @@ impl CommandEncoder {
     pub fn finish(mut self) -> CommandBuffer {
         let keep = std::mem::take(&mut *self.keep.lock().unwrap());
         let imp = match &mut self.imp {
-            EncImp::Vk { shared, cb, signals } => {
+            EncImp::Vk { shared, cb, waits, signals } => {
                 let cb = cb.take();
                 if let Some(cb) = cb {
                     must(shared.queue.end(cb), "end commands");
                 }
-                CbImp::Vk { cb, signals: std::mem::take(signals) }
+                CbImp::Vk { cb, waits: std::mem::take(waits), signals: std::mem::take(signals) }
             }
             #[cfg(windows)]
             EncImp::Dx(e) => CbImp::Dx(e.finish()),
@@ -2281,7 +2434,10 @@ impl CommandEncoder {
 
 impl Drop for CommandEncoder {
     fn drop(&mut self) {
-        if let EncImp::Vk { shared, cb, .. } = &mut self.imp {
+        if let EncImp::Vk { shared, cb, waits, .. } = &mut self.imp {
+            if !waits.is_empty() {
+                shared.pending.lock().unwrap_or_else(|e| e.into_inner()).waits.append(waits);
+            }
             if let Some(cb) = cb.take() {
                 // Never submitted: end and free it.
                 let _ = shared.queue.end(cb);
@@ -2684,12 +2840,12 @@ impl Surface {
         let format = from_vk_format(sc.format);
         let (w, h) = (sc.extent.width, sc.extent.height);
         drop(guard);
-        // The next submit waits for the image and moves it to GENERAL.
-        {
-            let mut p = s.shared.pending.lock().unwrap();
-            p.waits.push((a.acquired, vk::PipelineStageFlags2::ALL_COMMANDS));
+        // The commands that first use the image wait for it and move it to
+        // GENERAL (`CommandEncoder::acquire`); the old way: the next submit.
+        if !vk_own_wait() {
+            s.shared.pending.lock().unwrap().waits.push((a.acquired, vk::PipelineStageFlags2::ALL_COMMANDS));
+            s.shared.with_pending(|r, _| r.layout(raw, vk::ImageAspectFlags::COLOR, vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL));
         }
-        s.shared.with_pending(|r, _| r.layout(raw, vk::ImageAspectFlags::COLOR, vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL));
         let texture = Texture {
             inner: Arc::new(TextureInner {
                 size: Extent3d { width: w, height: h, depth_or_array_layers: 1 },
@@ -2697,7 +2853,7 @@ impl Surface {
                 usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_DST | TextureUsages::COPY_SRC,
                 mips: 1,
                 dimension: TextureDimension::D2,
-                imp: TexImp::Vk { image: None, swap: Some(raw), shared: s.shared.clone() },
+                imp: TexImp::Vk { image: None, swap: Some(raw), acquired: Mutex::new(vk_own_wait().then_some(a.acquired)), shared: s.shared.clone() },
             }),
         };
         let st = SurfaceTexture { texture, imp: SurfTexImp::Vk { surface: s.clone(), acquired: a } };
@@ -2718,12 +2874,28 @@ impl SurfaceTexture {
             SurfTexImp::Dx { surface, acquired } => return surface.present(&self.texture, *acquired),
         };
         let raw = self.texture.inner.raw();
-        s.shared.with_pending(|r, keep| {
+        let signals = vec![(acquired.render_done, 0)];
+        let show = |r: &vkg::Rec| {
             r.barrier();
             r.layout(raw, vk::ImageAspectFlags::COLOR, vk::ImageLayout::GENERAL, vk::ImageLayout::PRESENT_SRC_KHR);
-            keep.push(self.texture.inner.clone());
-        });
-        let at = s.shared.submit_inner(Vec::new(), &[(acquired.render_done, 0)]);
+        };
+        let last = if vk_own_wait() {
+            // In commands of its own: from the shared upload commands the
+            // render thread could take it into a whole game frame's
+            // submission, and the present then waited for that frame.
+            self.texture.inner.acquire_in_pending();
+            let cb = must(s.shared.queue.begin(), "begin present commands");
+            show(&vkg::Rec { ctx: &s.shared.ctx, cb });
+            must(s.shared.queue.end(cb), "end present commands");
+            Recorded { cb: Some(cb), keep: vec![self.texture.inner.clone()], waits: Vec::new(), signals }
+        } else {
+            s.shared.with_pending(|r, keep| {
+                show(r);
+                keep.push(self.texture.inner.clone());
+            });
+            Recorded { signals, ..Default::default() }
+        };
+        let at = s.shared.submit_inner(vec![last]);
         s.presented.store(at, Ordering::Relaxed);
         let mut guard = s.swapchain.lock().unwrap();
         if let Some(sc) = guard.as_mut() {

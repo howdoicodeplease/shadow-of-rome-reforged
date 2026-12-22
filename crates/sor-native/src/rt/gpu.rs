@@ -315,6 +315,11 @@ pub trait RtGpu {
     /// trace start with `enable wgpu_ray_query;` themselves. Panics on a
     /// shader that does not compile (they are compiled in).
     fn compute_pipeline(&mut self, label: &str, wgsl: &str, entry: &str) -> Pipeline;
+    /// [`compute_pipeline`](Self::compute_pipeline) for work that has
+    /// another way of being done: an error instead of a panic.
+    fn try_compute_pipeline(&mut self, label: &str, wgsl: &str, entry: &str) -> Result<Pipeline, String> {
+        Ok(self.compute_pipeline(label, wgsl, entry))
+    }
     fn raster_pipeline(&mut self, desc: &RasterDesc) -> Pipeline;
     /// Starts the CPU side of these pipelines' shaders (parsing, SPIR-V or
     /// DXIL) on a worker thread, so a later [`RtGpu::compute_pipeline`] /

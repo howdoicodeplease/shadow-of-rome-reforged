@@ -106,7 +106,7 @@ mod stub {
 
     pub struct Dlss;
     impl Dlss {
-        pub fn new(_sdk: &Arc<Mutex<Sdk>>, _queue: &gpu::Queue, _render: [u32; 2], _out: [u32; 2], _quality: i32) -> Result<Self, String> {
+        pub fn new(_sdk: &Arc<Mutex<Sdk>>, _queue: &gpu::Queue, _render: [u32; 2], _out: [u32; 2], _quality: i32, _hdr: bool) -> Result<Self, String> {
             Err(NOT_BUILT.into())
         }
         pub fn size(&self) -> ([u32; 2], [u32; 2], i32) {

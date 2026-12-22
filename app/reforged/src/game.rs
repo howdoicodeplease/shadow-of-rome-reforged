@@ -2184,6 +2184,8 @@ impl Game {
                         cm.maker_sky(self.maker.sky());
                     }
                 }
+                let trip = sor_machine::transition::travel(m);
+                self.maker.playing = trip.in_area;
                 // Arena Maker: its screens over the title and over the
                 // place an arena is made in.
                 if let Some(h) = self.maker_game.as_ref().filter(|_| self.online.is_none()) {
@@ -2204,6 +2206,11 @@ impl Game {
                     // the place) is up; the difficulty question stays in view.
                     let there = crate::arena_editor::arrived(h);
                     self.maker.there = there;
+                    // Quit (Game Over, pause menu) goes on to the game's
+                    // opening movie: back to the list instead.
+                    if there && trip.movie && self.maker.in_place() {
+                        cm.end_maker = true;
+                    }
                     self.maker.way = self.maker.in_place() && !there && (cm.at_title || self.maker.way);
                     self.maker.cover = self.maker.way && !self.diff.active && !cm.assigning();
                     if self.maker.up() && self.controls.captured {

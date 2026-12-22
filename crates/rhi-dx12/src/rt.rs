@@ -880,6 +880,19 @@ mod tests {
         }
     }
 
+    /// The skinning pass of the ray tracing scene (`sor_native::rt::skin`).
+    #[test]
+    fn skin_shader() {
+        const RW: BindKind = BindKind::StorageReadWrite;
+        let r = check(
+            include_str!("../../sor-native/src/backend/rt_skin.wgsl"),
+            &[(Stage::Compute, "main")],
+            &[(0, 0, SR), (0, 1, SR), (0, 2, SR), (0, 3, SR), (0, 4, RW), (0, 5, RW), (0, 6, SR)],
+        );
+        let g = group_layouts(&r);
+        assert_eq!(g.iter().map(|g| (g.group, g.table_len, g.sampler_slots)).collect::<Vec<_>>(), vec![(0, 7, 0)]);
+    }
+
     #[test]
     fn game_shaders() {
         let src = format!("{PBR}\n{}", include_str!("../../sor-native/src/backend/rt_game.wgsl"));

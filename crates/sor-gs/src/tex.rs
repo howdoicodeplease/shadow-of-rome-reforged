@@ -219,39 +219,85 @@ const DECODE_CACHE_MIN_TEXELS: u32 = 64 * 64;
 /// Decoded bytes the cache keeps in each of its two generations.
 const DECODE_CACHE_BYTES: usize = 192 << 20;
 
+/// Dropped textures freed with each one added: a full generation is a
+/// couple of hundred megabytes, and handing all of it back to Windows at
+/// once held every thread of the game up for 10-20 ms.
+const DECODE_CACHE_FREES: usize = 4;
+
 /// Decoded textures by [`TexRef::raw_key`], shared by every GS model and
 /// renderer thread. Two generations: entries used since the newer one was
-/// started stay, the rest go when it fills up.
+/// started stay, the rest go when it fills up, a few at a time.
 #[derive(Default)]
 struct DecodeCache {
     new: std::collections::HashMap<(u64, u64), std::sync::Arc<Texture>>,
     old: std::collections::HashMap<(u64, u64), std::sync::Arc<Texture>>,
     new_bytes: usize,
+    /// Dropped textures not freed yet.
+    dying: Vec<std::sync::Arc<Texture>>,
+}
+
+impl DecodeCache {
+    fn get(&mut self, k: (u64, u64)) -> Option<std::sync::Arc<Texture>> {
+        if let Some(t) = self.new.get(&k) {
+            return Some(t.clone());
+        }
+        let t = self.old.remove(&k)?;
+        self.new_bytes += t.texels.len() * 4;
+        self.new.insert(k, t.clone());
+        Some(t)
+    }
+
+    /// Adds `t`, starting a new generation of at most `max` bytes when the
+    /// last is full; returns the dropped textures to free now.
+    fn put(&mut self, k: (u64, u64), t: &std::sync::Arc<Texture>, max: usize) -> Vec<std::sync::Arc<Texture>> {
+        if self.new_bytes > max {
+            if log_turnover() {
+                println!("{}", self.turnover_line());
+            }
+            let old = std::mem::replace(&mut self.old, std::mem::take(&mut self.new));
+            self.dying.extend(old.into_values());
+            self.new_bytes = 0;
+        }
+        self.new_bytes += t.texels.len() * 4;
+        self.new.insert(k, t.clone());
+        self.dying.split_off(self.dying.len().saturating_sub(DECODE_CACHE_FREES))
+    }
+
+    /// What filled the generation that is full now (`SOR_PERF_SLOW_MS`):
+    /// the places in GS memory with the most decoded bytes.
+    fn turnover_line(&self) -> String {
+        let mut by: std::collections::HashMap<(u32, u32, u32), usize> = Default::default();
+        for t in self.new.values() {
+            *by.entry((t.tex0.tbp0(), t.width, t.height)).or_default() += 1;
+        }
+        let mut by: Vec<_> = by.into_iter().collect();
+        by.sort_by_key(|((_, w, h), n)| std::cmp::Reverse(*w as usize * *h as usize * n));
+        let mb = |t: &std::collections::HashMap<(u64, u64), std::sync::Arc<Texture>>| t.values().map(|t| t.texels.len() * 4).sum::<usize>() >> 20;
+        let mut line = format!("decoded textures: {} ({} MB) fill the cache, {} ({} MB) dropped; most:", self.new.len(), mb(&self.new), self.old.len(), mb(&self.old));
+        for ((tbp, w, h), n) in by.iter().take(4) {
+            line += &format!(" {tbp:#x} {w}x{h} x{n};");
+        }
+        line
+    }
+}
+
+fn log_turnover() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("SOR_PERF_SLOW_MS").is_some())
 }
 
 static DECODE_CACHE: std::sync::Mutex<Option<DecodeCache>> = std::sync::Mutex::new(None);
 
 fn decode_cache_get(k: (u64, u64)) -> Option<std::sync::Arc<Texture>> {
-    let mut g = DECODE_CACHE.lock().ok()?;
-    let c = g.as_mut()?;
-    if let Some(t) = c.new.get(&k) {
-        return Some(t.clone());
-    }
-    let t = c.old.remove(&k)?;
-    c.new_bytes += t.texels.len() * 4;
-    c.new.insert(k, t.clone());
-    Some(t)
+    DECODE_CACHE.lock().ok()?.as_mut()?.get(k)
 }
 
 fn decode_cache_put(k: (u64, u64), t: &std::sync::Arc<Texture>) {
     let Ok(mut g) = DECODE_CACHE.lock() else { return };
-    let c = g.get_or_insert_with(DecodeCache::default);
-    if c.new_bytes > DECODE_CACHE_BYTES {
-        c.old = std::mem::take(&mut c.new);
-        c.new_bytes = 0;
-    }
-    c.new_bytes += t.texels.len() * 4;
-    c.new.insert(k, t.clone());
+    let freed = g.get_or_insert_with(DecodeCache::default).put(k, t, DECODE_CACHE_BYTES);
+    // Freed without the lock, so other threads' lookups don't wait.
+    drop(g);
+    drop(freed);
 }
 
 /// Version of the texture id scheme below. Texture packs, model swaps,
@@ -537,6 +583,31 @@ mod texture_id_tests {
 
     fn tex(width: u32, height: u32, texels: Vec<u32>) -> Texture {
         Texture { id: 0, width, height, texels, tex0: Tex0(0) }
+    }
+
+    /// A full generation is freed a few textures at a time, never at once,
+    /// and what is still used stays.
+    #[test]
+    fn a_full_decode_cache_is_freed_a_little_at_a_time() {
+        let mut c = DecodeCache::default();
+        let mut made = Vec::new();
+        let kept = std::sync::Arc::new(tex(64, 64, vec![7; 64 * 64]));
+        c.put((0, 0), &kept, 1 << 20);
+        // 64 KB each: a generation is full after 17.
+        for i in 1..=200u64 {
+            let t = std::sync::Arc::new(tex(128, 128, vec![i as u32; 128 * 128]));
+            made.push(std::sync::Arc::downgrade(&t));
+            let before = made.iter().filter(|w| w.strong_count() > 0).count();
+            let freed = c.put((i, 0), &t, 1 << 20);
+            assert!(freed.len() <= DECODE_CACHE_FREES);
+            drop((freed, t));
+            let after = made.iter().filter(|w| w.strong_count() > 0).count();
+            assert!(before - after <= DECODE_CACHE_FREES);
+            assert!(c.get((0, 0)).is_some());
+            assert!(c.get((i, 0)).is_some());
+        }
+        // Two generations and what is still to free, not everything.
+        assert!(made.iter().filter(|w| w.strong_count() > 0).count() <= 3 * 17);
     }
 
     /// Published texture packs are named by `content_hash`: these values

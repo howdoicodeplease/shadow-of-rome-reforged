@@ -330,8 +330,9 @@ fn preset_value(v: &str) -> Option<u32> {
 impl Dlss {
     /// Makes DLSS from `render` to `out` pixels at NGX quality `quality`
     /// (`PerfQualityValue`: 0 performance, 1 balanced, 2 quality, 3 ultra
-    /// performance, 5 DLAA with render = out).
-    pub fn new(sdk: &Arc<Mutex<Sdk>>, queue: &gpu::Queue, render: [u32; 2], out: [u32; 2], quality: i32) -> Result<Self, String> {
+    /// performance, 5 DLAA with render = out). `hdr`: the picture is linear
+    /// light and may go above 1; otherwise display values, 0 to 1.
+    pub fn new(sdk: &Arc<Mutex<Sdk>>, queue: &gpu::Queue, render: [u32; 2], out: [u32; 2], quality: i32, hdr: bool) -> Result<Self, String> {
         let s = sdk.lock().map_err(|_| "NGX lock")?;
         let p = s.params;
         set_ui(p, name::CREATION_NODE_MASK, 1);
@@ -341,7 +342,8 @@ impl Dlss {
         set_ui(p, name::OUT_WIDTH, out[0]);
         set_ui(p, name::OUT_HEIGHT, out[1]);
         set_i(p, name::PERF_QUALITY_VALUE, quality);
-        set_i(p, name::DLSS_FEATURE_CREATE_FLAGS, ngx::DLSS_FLAG_DEPTH_INVERTED | ngx::DLSS_FLAG_AUTO_EXPOSURE);
+        let hdr = if hdr { ngx::DLSS_FLAG_IS_HDR } else { 0 };
+        set_i(p, name::DLSS_FEATURE_CREATE_FLAGS, ngx::DLSS_FLAG_DEPTH_INVERTED | ngx::DLSS_FLAG_AUTO_EXPOSURE | hdr);
         // The transformer model (preset K: least ghosting and smearing) for
         // DLAA and the quality modes, NVIDIA's own picks (M, L) for the
         // performance ones. SOR_DLSS_PRESET=J..M (or 0, the driver's

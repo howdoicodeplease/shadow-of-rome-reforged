@@ -43,6 +43,7 @@ pub mod omm;
 pub mod reference;
 pub mod relight;
 mod scene;
+pub mod skin;
 mod view;
 
 pub use lod::ClusterLod;
