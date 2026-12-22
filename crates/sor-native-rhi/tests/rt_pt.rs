@@ -15,7 +15,10 @@ use sor_native_rhi::rt_vk::RtVk;
 
 fn gpu() -> Option<RtVk> {
     match RtVk::standalone_with(&Options { validation: true, ..Default::default() }) {
-        Ok(g) if g.ray_tracing() => Some(g),
+        Ok(mut g) if g.ray_tracing() => {
+            wait_pt(&mut g);
+            Some(g)
+        }
         Ok(_) => {
             eprintln!("skipped: the Vulkan device has no ray queries");
             None
@@ -24,6 +27,19 @@ fn gpu() -> Option<RtVk> {
             eprintln!("skipped: no Vulkan device ({e})");
             None
         }
+    }
+}
+
+/// Waits for the path tracer's pipelines (pt-async-v1: until the warm-up
+/// worker is done a frame is not path traced, so `render` would say it
+/// traced nothing). The async path is what is tested: the worker makes
+/// them, the test polls (`pt::ready` itself gives way after 5 s, the old
+/// way, logged); 30 s at most.
+fn wait_pt(gpu: &mut RtVk) {
+    let from = std::time::Instant::now();
+    while !sor_native::rt::pt::ready(gpu) {
+        assert!(from.elapsed() < std::time::Duration::from_secs(30), "path tracer pipelines not ready after 30 s");
+        std::thread::sleep(std::time::Duration::from_millis(20));
     }
 }
 
