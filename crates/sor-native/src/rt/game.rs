@@ -607,7 +607,14 @@ pub struct GameRt {
     /// Material keys already handed to the scene.
     scene_materials: HashMap<u64, PbrId>,
     textures: HashMap<u64, TexInfo>,
-    models: HashMap<MeshKey, ModelGeo>,
+    models: HashMap<MeshKey, std::sync::Arc<ModelGeo>>,
+    /// Skinned vertices of last frame's model draws by their inputs
+    /// (`skin_key`): a draw whose mesh, joints and light are unchanged is
+    /// not skinned again (`SOR_RT_DRAW_CACHE`). A mesh's entries go when it
+    /// is sent again or forgotten; only the frame's own draws are kept.
+    skin_cache: HashMap<u64, (std::sync::Arc<Skinned>, u64, MeshKey)>,
+    /// Frames skinned (`skin_cache` ages).
+    skin_frame: u64,
     stage_src: HashMap<MeshKey, StageMesh>,
     stages: HashMap<MeshKey, StageGeo>,
     items: Vec<Collected>,
@@ -1340,6 +1347,8 @@ impl GameRt {
             scene_materials: HashMap::new(),
             textures: HashMap::new(),
             models: HashMap::new(),
+            skin_cache: HashMap::new(),
+            skin_frame: 0,
             stage_src: HashMap::new(),
             stages: HashMap::new(),
             items: Vec::new(),
@@ -1699,11 +1708,16 @@ impl GameRt {
     /// A model mesh the renderer received (each once).
     pub fn add_model_mesh(&mut self, key: MeshKey, mesh: &ModelMesh) {
         let tris = reference::strip_indices_continuous(mesh);
-        self.models.insert(key, ModelGeo { mesh: mesh.clone(), tris });
+        self.models.insert(key, std::sync::Arc::new(ModelGeo { mesh: mesh.clone(), tris }));
+        // The key's vertices may have changed: its skinned draws go.
+        self.skin_cache.retain(|_, e| e.2 != key);
     }
 
     /// Drops these meshes (model or level): `NativeFrame::forget`.
     pub fn forget_meshes(&mut self, keys: &[MeshKey]) {
+        if !keys.is_empty() {
+            self.skin_cache.retain(|_, e| !keys.contains(&e.2));
+        }
         for k in keys {
             self.models.remove(k);
             self.stage_src.remove(k);
@@ -2328,7 +2342,7 @@ impl GameRt {
         };
         let mut bank_calls: Vec<(u32, u32, u32, u32)> = Vec::new();
         let mut skinned = {
-            let jobs: Vec<(&ModelDraw, &ModelGeo)> = items
+            let jobs: Vec<(&ModelDraw, &std::sync::Arc<ModelGeo>)> = items
                 .iter()
                 .filter_map(|c| match c {
                     Collected::Models(set) => Some(set.draws.iter()),
@@ -2341,24 +2355,59 @@ impl GameRt {
                 .filter(|d| crowd_mode == CROWD_RT_FULL || d.mesh.generation != 0xc20d_c20d)
                 .filter_map(|d| self.models.get(&d.mesh).filter(|g| !g.tris.is_empty()).map(|g| (d, g)))
                 .collect();
-            let work = |(d, g): &(&ModelDraw, &ModelGeo)| {
+            // Draws skinned last frame with the same inputs come from the
+            // cache (`SOR_RT_DRAW_CACHE`); the rest are skinned below.
+            let cache_on = draw_cache_on();
+            self.skin_frame += 1;
+            let now_f = self.skin_frame;
+            let empty: std::sync::Arc<Skinned> = std::sync::Arc::new(Default::default());
+            let mut out: Vec<Option<std::sync::Arc<Skinned>>> = Vec::with_capacity(jobs.len());
+            let mut slots: Vec<(usize, u64, MeshKey)> = Vec::new();
+            let mut todo: Vec<(&ModelDraw, &std::sync::Arc<ModelGeo>)> = Vec::new();
+            for &(d, g) in &jobs {
                 if crowd_hint(d).is_some() {
-                    return (Vec::new(), Vec::new(), Vec::new());
+                    out.push(Some(std::sync::Arc::clone(&empty)));
+                    continue;
                 }
-                let (rv, pv) = skin_model(d, g);
-                (rv, pv, if fill { game_light(d, g) } else { Vec::new() })
-            };
+                let k = if cache_on { skin_key(d, fill) } else { 0 };
+                if cache_on {
+                    if let Some(e) = self.skin_cache.get_mut(&k) {
+                        e.1 = now_f;
+                        out.push(Some(std::sync::Arc::clone(&e.0)));
+                        continue;
+                    }
+                }
+                slots.push((out.len(), k, d.mesh));
+                out.push(None);
+                todo.push((d, g));
+            }
             let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 8);
-            let out: Vec<(Vec<RtVertex>, Vec<PreVertex>, Vec<[u8; 4]>)> = if threads == 1 || jobs.len() < 32 {
-                jobs.iter().map(work).collect()
+            let work = |(d, g): &(&ModelDraw, &std::sync::Arc<ModelGeo>)| skin_all(d, g, fill);
+            let done: Vec<Skinned> = if threads == 1 || todo.len() < 32 {
+                todo.iter().map(work).collect()
+            } else if crate::pool::on() {
+                // On the persistent workers (no thread starts a frame):
+                // each job owns its draw and shares the mesh.
+                let owned: Vec<(ModelDraw, std::sync::Arc<ModelGeo>)> = todo.iter().map(|(d, g)| ((*d).clone(), std::sync::Arc::clone(g))).collect();
+                crate::pool::global().try_map(owned, threads, move |(d, g)| skin_all(&d, &g, fill)).expect("rt skinning pool")
             } else {
-                let chunk = jobs.len().div_ceil(threads);
+                let chunk = todo.len().div_ceil(threads);
                 std::thread::scope(|sc| {
-                    let hs: Vec<_> = jobs.chunks(chunk).map(|c| sc.spawn(move || c.iter().map(work).collect::<Vec<_>>())).collect();
+                    let hs: Vec<_> = todo.chunks(chunk).map(|c| sc.spawn(move || c.iter().map(work).collect::<Vec<_>>())).collect();
                     hs.into_iter().flat_map(|h| h.join().expect("rt skinning thread")).collect()
                 })
             };
-            out.into_iter()
+            for ((i, k, mesh), s) in slots.into_iter().zip(done) {
+                let s = std::sync::Arc::new(s);
+                if cache_on {
+                    self.skin_cache.insert(k, (std::sync::Arc::clone(&s), now_f, mesh));
+                }
+                out[i] = Some(s);
+            }
+            drop(jobs);
+            // Only this frame's draws are kept.
+            self.skin_cache.retain(|_, e| e.1 == now_f);
+            out.into_iter().map(|s| s.expect("skinned above"))
         };
         cpu_part(1, &mut lap);
         for c in items {
@@ -2397,7 +2446,8 @@ impl GameRt {
                         if geo.tris.is_empty() {
                             continue;
                         }
-                        let (rv, pv, lit) = skinned.next().expect("skinned above, same order");
+                        let sk = skinned.next().expect("skinned above, same order");
+                        let (rv, pv, lit): (&[RtVertex], &[PreVertex], &[[u8; 4]]) = (&sk.0, &sk.1, &sk.2);
                         if let Some((pose, place)) = crowd_hint(d) {
                             if !opaque_blend {
                                 continue;
@@ -2487,7 +2537,7 @@ impl GameRt {
                         if debug && st.model_draws == 0 {
                             let mut lo = [f32::MAX; 3];
                             let mut hi = [f32::MIN; 3];
-                            for v in &rv {
+                            for v in rv.iter() {
                                 for k in 0..3 {
                                     lo[k] = lo[k].min(v.pos[k]);
                                     hi[k] = hi[k].max(v.pos[k]);
@@ -2515,11 +2565,11 @@ impl GameRt {
                         if opaque_blend {
                             let key = hash64(&[d.part.instance as u64, d.part.part as u64, mesh_word(d.mesh), 0x4d4f]);
                             let opaque = self.tuning.force_opaque || cutout_free;
-                            let micromap = if opaque { None } else { self.micromap_for(gpu, hash64(&[mesh_word(d.mesh), d.part.part as u64]), tex, &rv, &indices) };
+                            let micromap = if opaque { None } else { self.micromap_for(gpu, hash64(&[mesh_word(d.mesh), d.part.part as u64]), tex, rv, &indices) };
                             self.scene.set_dynamic(
                                 key,
                                 &RtMesh {
-                                    vertices: &rv,
+                                    vertices: rv,
                                     indices: &indices,
                                     opaque,
                                     micromap,
@@ -3871,6 +3921,57 @@ fn cpu_parts_frame() {
         }
         *p = ([0.0; 5], 0);
     }
+}
+
+/// A model draw's skinned vertices: ray tracing, prepass, and the game's
+/// light on each (empty without the path tracer's fill).
+type Skinned = (Vec<RtVertex>, Vec<PreVertex>, Vec<[u8; 4]>);
+
+/// Skins one draw (and lights it when `fill`).
+fn skin_all(d: &ModelDraw, g: &ModelGeo, fill: bool) -> Skinned {
+    let (rv, pv) = skin_model(d, g);
+    (rv, pv, if fill { game_light(d, g) } else { Vec::new() })
+}
+
+/// `SOR_RT_DRAW_CACHE`, on by default: a model draw whose inputs match one
+/// of last frame's reuses its skinned vertices (`skin_key`). `=0`: every
+/// draw is skinned every frame (the old way).
+fn draw_cache_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOR_RT_DRAW_CACHE").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Everything `skin_all` reads from a draw: mesh, part, every joint, the
+/// program's two cases (World skips the joints, Unlit lights flat) and,
+/// with `fill`, the lights. Same key, same vertices (the mesh's own
+/// vertices: the cache drops a mesh's entries when it is sent again).
+fn skin_key(d: &ModelDraw, fill: bool) -> u64 {
+    // splitmix64 over the words.
+    let mix = |h: u64, w: u64| {
+        let mut z = (h ^ w).wrapping_add(0x9e37_79b9_7f4a_7c15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    };
+    let mut h = mix(0x534b_494e, mesh_word(d.mesh));
+    h = mix(h, ((d.part.instance as u64) << 32) | d.part.part as u64);
+    let flags = (d.program == ModelProgram::World) as u64 | ((d.program == ModelProgram::Unlit) as u64) << 1 | (fill as u64) << 2;
+    h = mix(h, flags | (d.joints.len() as u64) << 8);
+    for m in &d.joints {
+        for c in m {
+            h = mix(h, (c[0].to_bits() as u64) | (c[1].to_bits() as u64) << 32);
+            h = mix(h, (c[2].to_bits() as u64) | (c[3].to_bits() as u64) << 32);
+        }
+    }
+    if fill {
+        for m in [&d.lights.lv, &d.lights.lc] {
+            for c in m {
+                h = mix(h, (c[0].to_bits() as u64) | (c[1].to_bits() as u64) << 32);
+                h = mix(h, (c[2].to_bits() as u64) | (c[3].to_bits() as u64) << 32);
+            }
+        }
+    }
+    h
 }
 
 fn skin_model(d: &ModelDraw, geo: &ModelGeo) -> (Vec<RtVertex>, Vec<PreVertex>) {
