@@ -639,6 +639,7 @@ impl Renderer {
     /// Traces this frame's collected items and composites the result into
     /// the frame buffer most of them were drawn to.
     pub(crate) fn rt_run(&mut self, enc: &mut gpu::CommandEncoder, b: &mut Batch) {
+        let _prof = crate::prof::time(crate::prof::Part::RtRun);
         let frame = std::mem::take(&mut self.scene.rt_frame);
         // The settings stay; only the items are per frame.
         self.scene.rt_frame.path_tracing = frame.path_tracing;

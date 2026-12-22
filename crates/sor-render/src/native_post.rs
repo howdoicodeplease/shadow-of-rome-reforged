@@ -343,6 +343,7 @@ impl Renderer {
         mem: &LocalMemory,
         frame: u64,
     ) {
+        let _prof = crate::prof::time(crate::prof::Part::Post);
         if !p.draw {
             return;
         }

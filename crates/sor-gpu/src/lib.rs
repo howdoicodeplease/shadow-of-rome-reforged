@@ -2895,3 +2895,11 @@ fn vk_blend(b: Option<BlendState>, mask: ColorWrites) -> vk::PipelineColorBlendA
     s
 }
 
+/// (name, ns, calls) of each kind of Direct3D 12 device work since the
+/// start, with `SOR_PERF_SLOW_MS` set (empty off Windows).
+pub fn dx12_work_totals() -> Vec<(&'static str, u64, u64)> {
+    #[cfg(windows)]
+    return dxb::work_totals();
+    #[cfg(not(windows))]
+    Vec::new()
+}

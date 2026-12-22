@@ -42,12 +42,23 @@ pub(crate) enum Part {
     ModelsNote,
     /// `draw_models`: encode into the scene (`scene_encode`).
     ModelsEncode,
+    /// Ray tracing run (`rt_run`).
+    RtRun,
+    /// TAA / DLSS resolve (`taa_resolve`).
+    Taa,
+    /// The sky (`sky_run`).
+    Sky,
+    /// The frame's clears and display copy (`draw_frame_op`).
+    FrameOp,
+    /// Post effects (`draw_post`).
+    Post,
 }
 
-pub(crate) const PARTS: usize = 16;
+pub(crate) const PARTS: usize = 21;
 const NAMES: [&str; PARTS] = [
     "rhi-flush", "efx", "draw", "tex-get", "upload", "target-tex", "flush", "ensure-target",
     "clamp", "bind", "native-ui", "draw-native", "models-prep", "models-rt", "models-note", "models-encode",
+    "rt-run", "taa", "sky", "frame-op", "post",
 ];
 
 thread_local! {
@@ -156,15 +167,24 @@ static SLOWEST: std::sync::Mutex<Option<(f64, String)>> = std::sync::Mutex::new(
 /// Watches one `execute` until dropped: with `SOR_PERF_SLOW_MS` the frame's
 /// time, the parts it spent it in and its loads are kept when it is the
 /// slowest since the last `take_slowest`.
-pub(crate) struct Watch(Option<(Instant, [u64; PARTS], [u64; 4], [u64; 4])>);
+pub(crate) struct Watch(Option<(Instant, [u64; PARTS], [u64; 4], [u64; 4], Vec<(&'static str, u64, u64)>)>);
+
+/// Device work since the start: sor-gpu's kinds and the native renderer's
+/// own pipelines (DX12 only).
+fn device_work() -> Vec<(&'static str, u64, u64)> {
+    let mut v = gpu::dx12_work_totals();
+    let (ns, n) = sor_native_rhi::dx12_pipelines_made();
+    v.push(("native_pipelines", ns, n));
+    v
+}
 
 pub(crate) fn watch() -> Watch {
-    Watch(slow_on().then(|| (Instant::now(), SUM.with(|s| s.get()), COUNT.with(|c| c.get()), LOADS.with(|c| c.get()))))
+    Watch(slow_on().then(|| (Instant::now(), SUM.with(|s| s.get()), COUNT.with(|c| c.get()), LOADS.with(|c| c.get()), device_work())))
 }
 
 impl Drop for Watch {
     fn drop(&mut self) {
-        let Some((t, s0, c0, l0)) = self.0 else { return };
+        let Some((t, s0, c0, l0, d0)) = self.0.take() else { return };
         let ms = t.elapsed().as_secs_f64() * 1000.0;
         let mut g = SLOWEST.lock().unwrap_or_else(|e| e.into_inner());
         if g.as_ref().is_some_and(|(w, _)| *w >= ms) {
@@ -184,6 +204,19 @@ impl Drop for Watch {
         let l: Vec<u64> = (0..4).map(|i| l1[i].saturating_sub(l0[i])).collect();
         if l[0] + l[2] > 0 {
             line += &format!("; loads pack {} {:.1} ms, hd {} {:.1} ms", l[0], l[1] as f64 / 1e6, l[2], l[3] as f64 / 1e6);
+        }
+        let mut dev: Vec<(&str, f64, u64)> = d0
+            .iter()
+            .zip(device_work())
+            .map(|(a, b)| (b.0, b.1.saturating_sub(a.1) as f64 / 1e6, b.2.saturating_sub(a.2)))
+            .filter(|p| p.1 >= 0.5)
+            .collect();
+        dev.sort_by(|a, b| b.1.total_cmp(&a.1));
+        if !dev.is_empty() {
+            line += "; device:";
+            for (n, v, c) in dev.iter().take(8) {
+                line += &format!(" {n} {v:.1} (x{c})");
+            }
         }
         *g = Some((ms, line));
     }

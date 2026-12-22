@@ -1176,3 +1176,11 @@ mod meshlet_tests {
         assert_eq!(meshlet_spheres(&pos, &[0, 0, 1])[0][3], -1.0);
     }
 }
+
+/// (ns, count) spent making the native renderer's own DX12 pipelines.
+pub fn dx12_pipelines_made() -> (u64, u64) {
+    #[cfg(windows)]
+    return rhi_dx12::pipeline::made();
+    #[cfg(not(windows))]
+    (0, 0)
+}

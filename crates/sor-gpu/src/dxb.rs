@@ -52,19 +52,36 @@ mod prof {
     static COUNT: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
     static SUBMITS: AtomicU64 = AtomicU64::new(0);
 
+    /// The same since the start, for `SOR_PERF_SLOW_MS` ([`totals`]).
+    static ALL_NS: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
+    static ALL_COUNT: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
+
     fn on() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| std::env::var("SOR_GPU_PROF_DX").is_ok_and(|v| v == "1"))
     }
 
+    fn timed() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| on() || std::env::var_os("SOR_PERF_SLOW_MS").is_some())
+    }
+
     pub fn start() -> Option<Instant> {
-        on().then(Instant::now)
+        timed().then(Instant::now)
+    }
+
+    /// (name, ns, calls) of each kind of device work since the start.
+    pub fn totals() -> Vec<(&'static str, u64, u64)> {
+        (0..N).map(|i| (NAMES[i], ALL_NS[i].load(Ordering::Relaxed), ALL_COUNT[i].load(Ordering::Relaxed))).collect()
     }
 
     pub fn add(i: usize, t0: Option<Instant>) {
         if let Some(t) = t0 {
-            NS[i].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            let ns = t.elapsed().as_nanos() as u64;
+            NS[i].fetch_add(ns, Ordering::Relaxed);
             COUNT[i].fetch_add(1, Ordering::Relaxed);
+            ALL_NS[i].fetch_add(ns, Ordering::Relaxed);
+            ALL_COUNT[i].fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -87,6 +104,11 @@ mod prof {
         }
         eprintln!("{line}");
     }
+}
+
+/// [`prof::totals`] (all zero without `SOR_PERF_SLOW_MS` or `SOR_GPU_PROF_DX`).
+pub(crate) fn work_totals() -> Vec<(&'static str, u64, u64)> {
+    prof::totals()
 }
 
 /// The device, for the debug layer's messages when something fails.

@@ -358,6 +358,14 @@ fn make_root(ctx: &Context, sets: &[&SetLayout], push: u32, graphics: bool) -> R
     Ok(RootLayout { root, push_param, sampler_param, set_params, root_params })
 }
 
+static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MADE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// (ns, count) the driver has spent making [`Pipeline::graphics`] states.
+pub fn made() -> (u64, u64) {
+    (MADE_NS.load(std::sync::atomic::Ordering::Relaxed), MADE.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 impl Pipeline {
     pub fn graphics(ctx: &Arc<Context>, d: &GraphicsDesc) -> Result<Self> {
         let rl = make_root(ctx, d.sets, d.push, true)?;
@@ -465,7 +473,10 @@ impl Pipeline {
         let t0 = std::time::Instant::now();
         // SAFETY: every struct and array above lives through the call.
         let raw: ID3D12PipelineState = unsafe { ctx.device.CreateGraphicsPipelineState(&desc) }.ctx("CreateGraphicsPipelineState")?;
-        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let took = t0.elapsed();
+        MADE_NS.fetch_add(took.as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let ms = took.as_secs_f64() * 1000.0;
         if ms > 20.0 {
             eprintln!("rhi-dx12: the driver took {ms:.0} ms to make a pipeline");
         }

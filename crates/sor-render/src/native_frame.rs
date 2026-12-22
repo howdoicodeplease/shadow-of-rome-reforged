@@ -176,6 +176,7 @@ impl FramePool {
 impl Renderer {
     /// Draws a frame clear or display copy into the frame at the mark.
     pub(crate) fn draw_frame_op(&mut self, enc: &mut gpu::CommandEncoder, b: &mut Batch, op: &FrameOp, ctx: &NativeCtx, mem: &LocalMemory) {
+        let _prof = crate::prof::time(crate::prof::Part::FrameOp);
         if op.inner {
             self.draw_frame_op_inner(enc, b, op, ctx, mem);
             return;

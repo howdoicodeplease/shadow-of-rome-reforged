@@ -904,6 +904,7 @@ impl Renderer {
     /// given, the output-size picture is kept for `present`; the copy then
     /// gets the TAA picture at the render scale (FSR) or `None` (DLSS).
     pub(crate) fn taa_resolve(&mut self, enc: &mut gpu::CommandEncoder, src: u32, region: Option<crate::upscale::CopyRegion>) -> Option<gpu::TextureView> {
+        let _prof = crate::prof::time(crate::prof::Part::Taa);
         if !self.taa.active() {
             return None;
         }

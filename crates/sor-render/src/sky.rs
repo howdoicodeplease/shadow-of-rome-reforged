@@ -250,6 +250,7 @@ impl Renderer {
     /// Draws the sky into this frame's main 3D buffer. Reads the frame's
     /// notes (`photo_note`) without taking them; the fog runs after.
     pub(crate) fn sky_run(&mut self, enc: &mut gpu::CommandEncoder, b: &mut crate::Batch) {
+        let _prof = crate::prof::time(crate::prof::Part::Sky);
         let mode = self.sky.mode();
         if mode == 0 {
             return;
