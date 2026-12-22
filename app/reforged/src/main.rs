@@ -69,6 +69,7 @@ mod travel_art;
 mod travel_menu;
 mod trial_card;
 mod inbetween;
+mod bg_work;
 mod pacer;
 mod pad;
 mod prompts;

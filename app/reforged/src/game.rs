@@ -5096,6 +5096,7 @@ impl Game {
                 }
                 // Every frame from here on, for the play figures and the CSV.
                 self.timing.record = Some(crate::timing::Record::new());
+                crate::bg_work::start_clock();
                 match self.load_snapshot(&path) {
                     Ok(()) => println!("perf test: loaded {}", path.display()),
                     Err(e) => {

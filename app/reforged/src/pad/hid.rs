@@ -156,7 +156,7 @@ fn run(shared: Arc<Mutex<Shared>>, stop: Arc<AtomicBool>) {
     while !stop.load(Ordering::Relaxed) {
         if Instant::now() >= scan_at {
             scan_at = Instant::now() + Duration::from_secs(2);
-            scan(&mut api, &mut devs, &mut next_id, &shared);
+            crate::bg_work::timed("controller scan", || scan(&mut api, &mut devs, &mut next_id, &shared));
         }
         if devs.is_empty() {
             std::thread::sleep(Duration::from_millis(50));

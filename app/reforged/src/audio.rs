@@ -368,16 +368,15 @@ fn run(out: AudioOut, stop: &AtomicBool) {
         if reopen || current.is_none() || last_check.elapsed() >= Duration::from_secs(2) {
             last_check = Instant::now();
             // Device list for the menu.
-            let names: Vec<String> = host
-                .output_devices()
-                .map(|i| i.map(|d| name_of(&d)).filter(|n| !n.is_empty()).collect())
-                .unwrap_or_default();
+            let names: Vec<String> = crate::bg_work::timed("sound device list", || {
+                host.output_devices().map(|i| i.map(|d| name_of(&d)).filter(|n| !n.is_empty()).collect()).unwrap_or_default()
+            });
             let choice = {
                 let mut o = options();
                 o.devices = names;
                 o.device.clone()
             };
-            let want = pick(&host, &choice);
+            let want = crate::bg_work::timed("sound device pick", || pick(&host, &choice));
             let want_name = want.as_ref().map(name_of);
             let same = matches!((&current, &want_name), (Some((a, _)), Some(b)) if a == b);
             if reopen || !same {

@@ -968,6 +968,9 @@ pub struct Renderer {
     fg: framegen::FrameGen,
 }
 
+/// Renderer frames between two buffers freed by `drop_idle_targets`.
+const IDLE_DROP_EVERY: u64 = 8;
+
 impl Renderer {
     /// Creates a renderer on the best available GPU (headless), on the
     /// engine's own GPU layer (`sor-gpu`): Vulkan, or Direct3D 12 with
@@ -1496,20 +1499,27 @@ impl Renderer {
     /// Graphics style) left the buffers of the other way cached for good:
     /// the settings test came back to defaults at 13.5 GB against 5-7 GB
     /// at the start (and every kept buffer is copied aside per replay).
+    /// One buffer at a time, [`IDLE_DROP_EVERY`] frames apart: a load leaves
+    /// several behind that all run out together, and the frame that freed them
+    /// all (about 10.8 s after every load) took twice as long as the others.
     fn drop_idle_targets(&mut self) {
         static IDLE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
         let idle = *IDLE.get_or_init(|| std::env::var("SOR_TARGET_IDLE_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(600));
         let frame = self.frame;
-        if idle == 0 || frame % 60 != 0 {
+        if idle == 0 || frame % IDLE_DROP_EVERY != 0 {
             return;
         }
-        let old: Vec<u32> = self.targets.iter().filter(|(k, t)| **k < pc_frame::PC_KEY && t.last_used + idle <= frame).map(|(k, _)| *k).collect();
-        for k in old {
+        let target = self.targets.iter().filter(|(k, t)| **k < pc_frame::PC_KEY && t.last_used + idle <= frame).min_by_key(|(k, t)| (t.last_used, **k)).map(|(k, _)| *k);
+        if let Some(k) = target {
             self.ui.layers.remove(&k);
             self.targets.remove(&k);
             self.churn[0] += 1;
+            return;
         }
-        self.depths.retain(|k, d| *k == pc_frame::PC_ZKEY || d.last_used + idle > frame);
+        let depth = self.depths.iter().filter(|(k, d)| **k != pc_frame::PC_ZKEY && d.last_used + idle <= frame).min_by_key(|(k, d)| (d.last_used, **k)).map(|(k, _)| *k);
+        if let Some(k) = depth {
+            self.depths.remove(&k);
+        }
     }
 
     /// Frees frame and depth buffers not used in the last two frames, oldest
