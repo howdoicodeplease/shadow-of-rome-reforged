@@ -205,7 +205,7 @@ impl Swapchain {
             // SAFETY: plain calls on the live swapchain, made with the
             // waitable flag; the handle is ours to close (Drop).
             unsafe {
-                let _ = sc.SetMaximumFrameLatency(if vsync { 3 } else { 1 });
+                let _ = sc.SetMaximumFrameLatency(frame_latency(vsync));
                 let h = sc.GetFrameLatencyWaitableObject();
                 (!h.is_invalid() && !h.0.is_null()).then_some(h.0 as isize)
             }
@@ -320,7 +320,7 @@ impl Swapchain {
         if self.waitable.is_some() {
             // SAFETY: plain call on the live swapchain (made with the
             // waitable flag).
-            let _ = unsafe { self.swapchain.SetMaximumFrameLatency(if vsync { 3 } else { 1 }) };
+            let _ = unsafe { self.swapchain.SetMaximumFrameLatency(frame_latency(vsync)) };
         }
         self.slot = false;
         self.extent = (width.max(1), height.max(1));
@@ -439,4 +439,19 @@ impl Drop for Swapchain {
             let _ = unsafe { CloseHandle(HANDLE(h as *mut core::ffi::c_void)) };
         }
     }
+}
+
+/// Frames the swap chain may have queued (DXGI's maximum frame latency):
+/// 3 with VSync on; with it off `SOR_DX12_FRAME_LATENCY` (default 2, the
+/// old value 1). With 1, a game frame could not be presented until the GPU
+/// had finished the one before, so a frame whose render-thread work ended
+/// ~17 ms after the last present waited ~8 ms more for the GPU (arena with
+/// path tracing and DLSS, run20 picture log: 287 of 605 pictures 20-50 ms
+/// apart waited there, then the next came ~7 ms later: 25/8 ms judder).
+fn frame_latency(vsync: bool) -> u32 {
+    if vsync {
+        return 3;
+    }
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("SOR_DX12_FRAME_LATENCY").ok().and_then(|v| v.trim().parse().ok()).filter(|n| (1..=3).contains(n)).unwrap_or(2))
 }
