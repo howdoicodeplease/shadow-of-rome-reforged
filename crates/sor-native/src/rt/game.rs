@@ -532,6 +532,29 @@ struct ModelGeo {
     indices: Vec<u32>,
 }
 
+// One copy (`SOR_RT_ONE_COPY`): a skinned draw's vertices and its mesh's
+// indices go to the GPU from where they were made, not through the
+// scene's arena.
+impl super::scene::SharedIndices for ModelGeo {
+    fn rt_indices(&self) -> &[u32] {
+        &self.indices
+    }
+}
+
+impl super::scene::SharedVertices for Skinned {
+    fn rt_vertices(&self) -> &[RtVertex] {
+        &self.0
+    }
+}
+
+/// Skinned meshes handed to the scene without its CPU copy, and the
+/// per-frame maps of skinned positions kept across frames instead of
+/// made new (`SOR_RT_ONE_COPY=0`: the copy and new maps, as before).
+fn one_copy_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("SOR_RT_ONE_COPY").map_or(true, |v| v.trim() != "0"))
+}
+
 /// A texture as the tracer needs it: a small albedo copy and what the
 /// texture says about its material.
 struct TexInfo {
@@ -691,6 +714,9 @@ pub struct GameRt {
     albedo: AlbedoStore,
     /// Last frame's skinned world positions per (draw key, occurrence).
     prev_skinned: HashMap<(u64, u32), std::sync::Arc<Vec<[f32; 3]>>>,
+    /// The frame's skinned-position maps, kept (emptied) for the next
+    /// frame so they keep their room (`SOR_RT_ONE_COPY`).
+    skinned_spare: (HashMap<u64, u32>, HashMap<(u64, u32), std::sync::Arc<Vec<[f32; 3]>>>),
     /// Detailed crowd stand-ins (F1 "Crowd in ray tracing"): bank poses by
     /// id, this frame's people by (instance, j), and each (mesh, pose)'s
     /// geometry in person space, made once.
@@ -1410,6 +1436,7 @@ impl GameRt {
             pt: None,
             albedo: AlbedoStore::default(),
             prev_skinned: HashMap::new(),
+            skinned_spare: (HashMap::new(), HashMap::new()),
             crowd_poses: HashMap::new(),
             crowd_people: HashMap::new(),
             crowd_bank: HashMap::new(),
@@ -2359,8 +2386,15 @@ impl GameRt {
         // next frame's motion vectors (by draw key and occurrence).
         let mut pt_model_verts: Vec<PtVertex> = Vec::new();
         let mut point_lights: Vec<RtLight> = Vec::new();
-        let mut skinned_seen: HashMap<u64, u32> = HashMap::new();
-        let mut skinned_now: HashMap<(u64, u32), std::sync::Arc<Vec<[f32; 3]>>> = HashMap::new();
+        let one_copy = one_copy_on();
+        let (mut skinned_seen, mut skinned_now): (HashMap<u64, u32>, HashMap<(u64, u32), std::sync::Arc<Vec<[f32; 3]>>>) = if one_copy {
+            let (mut a, mut b) = std::mem::take(&mut self.skinned_spare);
+            a.clear();
+            b.clear();
+            (a, b)
+        } else {
+            (HashMap::new(), HashMap::new())
+        };
         // Prepass vertices of the model draws (and water), made after the
         // loop in this order; `idx_total` counts their indices meanwhile.
         let mut vjobs: Vec<VJob> = Vec::new();
@@ -2626,15 +2660,21 @@ impl GameRt {
                             let opaque = self.tuning.force_opaque || cutout_free;
                             let micromap = if opaque { None } else { self.micromap_for(gpu, hash64(&[mesh_word(d.mesh), d.part.part as u64]), tex, rv, indices) };
                             let _t = PartTimer::start(5);
-                            self.scene.set_dynamic(
-                                key,
-                                &RtMesh {
-                                    vertices: rv,
-                                    indices,
-                                    opaque,
-                                    micromap,
-                                },
-                            );
+                            if one_copy {
+                                let sv: std::sync::Arc<dyn super::scene::SharedVertices> = std::sync::Arc::<Skinned>::clone(&sk);
+                                let si: std::sync::Arc<dyn super::scene::SharedIndices> = std::sync::Arc::<ModelGeo>::clone(geo);
+                                self.scene.set_dynamic_shared(key, sv, si, opaque, micromap);
+                            } else {
+                                self.scene.set_dynamic(
+                                    key,
+                                    &RtMesh {
+                                        vertices: rv,
+                                        indices,
+                                        opaque,
+                                        micromap,
+                                    },
+                                );
+                            }
                             self.scene.add_instance(RtInstance {
                                 mask: model_mask,
                                 ..RtInstance::new(key, pid)
@@ -2875,7 +2915,18 @@ impl GameRt {
         debug_assert_eq!(model_idx.len() as u32, idx_total);
         step_since("prepass-vertices", at);
         if pt {
-            self.prev_skinned = skinned_now;
+            let mut old = std::mem::replace(&mut self.prev_skinned, skinned_now);
+            if one_copy {
+                // Emptied now, so last frame's positions are let go here
+                // as before.
+                old.clear();
+                skinned_seen.clear();
+                self.skinned_spare = (skinned_seen, old);
+            }
+        } else if one_copy {
+            skinned_seen.clear();
+            skinned_now.clear();
+            self.skinned_spare = (skinned_seen, skinned_now);
         }
         self.crowd_people = people;
         self.crowd_poses = poses;

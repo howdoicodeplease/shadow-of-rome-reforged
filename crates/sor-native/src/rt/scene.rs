@@ -108,6 +108,37 @@ struct GpuInstance {
     flags: u32,
 }
 
+/// Vertices a dynamic mesh keeps with its maker
+/// ([`RtScene::set_dynamic_shared`]): written to the GPU from there, with
+/// no copy into the scene's own arena first.
+pub trait SharedVertices: Send + Sync {
+    fn rt_vertices(&self) -> &[RtVertex];
+}
+
+/// Indices kept with their maker (a mesh's, the same every frame).
+pub trait SharedIndices: Send + Sync {
+    fn rt_indices(&self) -> &[u32];
+}
+
+/// A run of the pool's own vertices and indices and where it sits in the
+/// GPU buffers (once shared pieces sit between runs, the two differ).
+struct Run {
+    v_at: usize,
+    i_at: usize,
+    vs: usize,
+    vn: usize,
+    is: usize,
+    ins: usize,
+}
+
+/// A shared mesh's place in the GPU buffers.
+struct SharedPiece {
+    v_at: usize,
+    i_at: usize,
+    verts: std::sync::Arc<dyn SharedVertices>,
+    indices: std::sync::Arc<dyn SharedIndices>,
+}
+
 struct Pool {
     verts: Vec<RtVertex>,
     indices: Vec<u32>,
@@ -116,23 +147,45 @@ struct Pool {
     /// How much of the CPU copy the GPU buffers already hold.
     uploaded: (usize, usize),
     label: &'static str,
+    /// Vertices and indices in the GPU buffers this frame: the pool's own
+    /// and the shared pieces'.
+    len: (usize, usize),
+    /// The pool's own runs (used to place them once shared pieces exist).
+    runs: Vec<Run>,
+    shared: Vec<SharedPiece>,
 }
 
 impl Pool {
     fn new(label: &'static str) -> Self {
-        Pool { verts: Vec::new(), indices: Vec::new(), vbuf: None, ibuf: None, uploaded: (0, 0), label }
+        Pool { verts: Vec::new(), indices: Vec::new(), vbuf: None, ibuf: None, uploaded: (0, 0), label, len: (0, 0), runs: Vec::new(), shared: Vec::new() }
     }
 
     fn push(&mut self, mesh: &RtMesh) -> (u32, u32) {
-        let at = (self.verts.len() as u32, self.indices.len() as u32);
+        let at = (self.len.0 as u32, self.len.1 as u32);
+        self.runs.push(Run { v_at: self.len.0, i_at: self.len.1, vs: self.verts.len(), vn: mesh.vertices.len(), is: self.indices.len(), ins: mesh.indices.len() });
         self.verts.extend_from_slice(mesh.vertices);
         self.indices.extend_from_slice(mesh.indices);
+        self.len.0 += mesh.vertices.len();
+        self.len.1 += mesh.indices.len();
+        at
+    }
+
+    /// Places a shared mesh after everything so far (no CPU copy).
+    fn push_shared(&mut self, verts: std::sync::Arc<dyn SharedVertices>, indices: std::sync::Arc<dyn SharedIndices>) -> (u32, u32) {
+        let at = (self.len.0 as u32, self.len.1 as u32);
+        let (vn, ins) = (verts.rt_vertices().len(), indices.rt_indices().len());
+        self.shared.push(SharedPiece { v_at: self.len.0, i_at: self.len.1, verts, indices });
+        self.len.0 += vn;
+        self.len.1 += ins;
         at
     }
 
     fn reset(&mut self) {
         self.verts.clear();
         self.indices.clear();
+        self.runs.clear();
+        self.shared.clear();
+        self.len = (0, 0);
         self.uploaded = (0, 0);
     }
 
@@ -142,25 +195,44 @@ impl Pool {
 
     /// Brings the GPU buffers up to date with the CPU copy.
     fn upload(&mut self, gpu: &mut dyn RtGpu) {
-        let need_v = self.verts.len().max(1) as u64 * VERTEX_STRIDE;
+        let (nv, ni) = self.len;
+        let need_v = nv.max(1) as u64 * VERTEX_STRIDE;
         if self.vbuf.is_none_or(|b| gpu.buffer_size(b) < need_v) {
             if let Some(old) = self.vbuf.take() {
                 gpu.destroy_buffer(old);
             }
-            let size = (self.verts.len().max(1024).next_power_of_two()) as u64 * VERTEX_STRIDE;
+            let size = (nv.max(1024).next_power_of_two()) as u64 * VERTEX_STRIDE;
             self.vbuf = Some(gpu.create_buffer(self.label, size, BufferUsage::GEOMETRY));
             self.uploaded.0 = 0;
         }
-        let need_i = self.indices.len().max(1) as u64 * 4;
+        let need_i = ni.max(1) as u64 * 4;
         if self.ibuf.is_none_or(|b| gpu.buffer_size(b) < need_i) {
             if let Some(old) = self.ibuf.take() {
                 gpu.destroy_buffer(old);
             }
-            let size = (self.indices.len().max(4096).next_power_of_two()) as u64 * 4;
+            let size = (ni.max(4096).next_power_of_two()) as u64 * 4;
             self.ibuf = Some(gpu.create_buffer(self.label, size, BufferUsage::GEOMETRY));
             self.uploaded.1 = 0;
         }
         let (vbuf, ibuf) = self.buffers();
+        if !self.shared.is_empty() {
+            // Shared pieces between the pool's own runs: every piece at
+            // its place (the pool is rebuilt each frame, so all of it).
+            for r in &self.runs {
+                if r.vn > 0 {
+                    gpu.write_buffer(vbuf, r.v_at as u64 * VERTEX_STRIDE, bytemuck::cast_slice(&self.verts[r.vs..r.vs + r.vn]));
+                }
+                if r.ins > 0 {
+                    gpu.write_buffer(ibuf, r.i_at as u64 * 4, bytemuck::cast_slice(&self.indices[r.is..r.is + r.ins]));
+                }
+            }
+            for p in &self.shared {
+                gpu.write_buffer(vbuf, p.v_at as u64 * VERTEX_STRIDE, bytemuck::cast_slice(p.verts.rt_vertices()));
+                gpu.write_buffer(ibuf, p.i_at as u64 * 4, bytemuck::cast_slice(p.indices.rt_indices()));
+            }
+            self.uploaded = (nv, ni);
+            return;
+        }
         if self.verts.len() > self.uploaded.0 {
             gpu.write_buffer(vbuf, self.uploaded.0 as u64 * VERTEX_STRIDE, bytemuck::cast_slice(&self.verts[self.uploaded.0..]));
         }
@@ -323,6 +395,25 @@ impl RtScene {
         }
         let (first_vertex, first_index) = self.dynamics.push(mesh);
         let desc = Self::desc(mesh, true);
+        self.dynamic_entry(key, desc, first_vertex, first_index);
+    }
+
+    /// [`set_dynamic`](Self::set_dynamic) with vertices and indices kept
+    /// by their maker: written straight to the GPU at upload, never copied
+    /// into the scene's arena. The same bytes land at the same places.
+    pub fn set_dynamic_shared(&mut self, key: u64, verts: std::sync::Arc<dyn SharedVertices>, indices: std::sync::Arc<dyn SharedIndices>, opaque: bool, micromap: Option<super::gpu::Micromap>) {
+        let desc = {
+            let mesh = RtMesh { vertices: verts.rt_vertices(), indices: indices.rt_indices(), opaque, micromap };
+            if mesh.indices.len() < 3 {
+                return;
+            }
+            Self::desc(&mesh, true)
+        };
+        let (first_vertex, first_index) = self.dynamics.push_shared(verts, indices);
+        self.dynamic_entry(key, desc, first_vertex, first_index);
+    }
+
+    fn dynamic_entry(&mut self, key: u64, desc: BlasDesc, first_vertex: u32, first_index: u32) {
         let frame = self.frame;
         match self.meshes.get_mut(&key) {
             Some(m) if m.dynamic && m.desc == desc => {
