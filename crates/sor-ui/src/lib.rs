@@ -211,6 +211,24 @@ pub fn no_ceiling(device: &gpu::Device, queue: &gpu::Queue) -> (gpu::Texture, gp
     no_bound(device, queue, 0xffff)
 }
 
+/// The game's depth test with the buffer stored upside down: the shader
+/// writes `1 - z` (see `ui.wgsl`). The HUD's depths sit a few steps
+/// under the maximum (text halos 0xfffffb, letters 0xfffffc of 2^24):
+/// near 1.0 those are neighbouring floats, and a GPU's depth
+/// interpolation may round them together, so the letters lost to their
+/// own dark halos (seen on the PC, not on a software rasteriser). Near
+/// 0 they are far apart in float terms.
+fn flipped(c: gpu::CompareFunction) -> gpu::CompareFunction {
+    use gpu::CompareFunction as C;
+    match c {
+        C::Less => C::Greater,
+        C::LessEqual => C::GreaterEqual,
+        C::Greater => C::Less,
+        C::GreaterEqual => C::LessEqual,
+        o => o,
+    }
+}
+
 /// The depth format of the layer's depth buffers.
 const DEPTH_FORMAT: gpu::TextureFormat = gpu::TextureFormat::Depth32Float;
 
@@ -237,7 +255,8 @@ pub struct UiDraw<'a> {
     /// Scissor in layer pixels: x, y, width, height.
     pub scissor: [u32; 4],
     /// Depth test and write (z is `pos.z * params.rt.z`, 0..1), against a
-    /// depth buffer of the layer's own that starts at 0 with the layer.
+    /// depth buffer of the layer's own that starts at 0 with the layer
+    /// (stored as `1 - z`: see `flipped`).
     pub depth: Option<(gpu::CompareFunction, bool)>,
     /// Colour written (false: depth only).
     pub color: bool,
@@ -475,7 +494,7 @@ impl UiRenderer {
             depth_stencil: Some(gpu::DepthStencilState {
                 format: DEPTH_FORMAT,
                 depth_write_enabled: Some(k.depth.is_some_and(|d| d.1)),
-                depth_compare: Some(k.depth.map(|d| d.0).unwrap_or(gpu::CompareFunction::Always)),
+                depth_compare: Some(k.depth.map(|d| flipped(d.0)).unwrap_or(gpu::CompareFunction::Always)),
                 stencil: Default::default(),
                 bias: Default::default(),
             }),
@@ -562,7 +581,8 @@ impl UiRenderer {
             ],
             depth_stencil_attachment: Some(gpu::RenderPassDepthStencilAttachment {
                 view: &a.depth_view,
-                depth_ops: Some(gpu::Operations { load: gpu::LoadOp::Clear(0.0), store: gpu::StoreOp::Store }),
+                // 1.0 is depth 0 (see `flipped`).
+                depth_ops: Some(gpu::Operations { load: gpu::LoadOp::Clear(1.0), store: gpu::StoreOp::Store }),
                 stencil_ops: None,
             }),
             timestamp_writes: None,

@@ -58,7 +58,9 @@ fn vs(v: VIn) -> VOut {
     var o: VOut;
     let p = v.pos.xy + u.sc.zw * u.rt.w;
     // Depth as the game's: z scaled to 0..1 by the depth format's range.
-    let z = clamp(v.pos.z * u.rt.z, 0.0, 1.0);
+    // Stored as 1 - z, where floats are dense (lib.rs `flipped`); the
+    // subtraction is exact for z in 0.5..1.
+    let z = 1.0 - clamp(v.pos.z * u.rt.z, 0.0, 1.0);
     o.pos = vec4<f32>(p.x / u.rt.x * 2.0 - 1.0, 1.0 - p.y / u.rt.y * 2.0, z, 1.0);
     o.color = v.color * 255.0;
     o.stq = v.stq;
