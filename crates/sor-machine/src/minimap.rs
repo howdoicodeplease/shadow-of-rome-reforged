@@ -85,8 +85,9 @@ pub enum Awareness {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Guard {
-    /// Position (x, z) on the ground, game units.
+    /// Position (x, z) on the ground, game units, and height (y, up).
     pub pos: [f32; 2],
+    pub y: f32,
     /// Where the head points: radians, `(sin, cos)` = (x, z) direction.
     pub look: f32,
     /// Sight reach and half the view width (radians).
@@ -138,17 +139,26 @@ pub fn rad(a: i32) -> f32 {
     (a & 0xfff) as f32 * std::f32::consts::TAU / 4096.0
 }
 
-struct Rd<'a>(&'a mut Machine);
+/// Main RAM read from the host (every address read here is in it; out of
+/// range reads 0).
+struct Rd<'a>(&'a [u8]);
 
 impl Rd<'_> {
+    fn n<const N: usize>(&self, a: u32) -> [u8; N] {
+        let a = (a & (RAM_END - 1)) as usize;
+        self.0.get(a..a + N).and_then(|b| b.try_into().ok()).unwrap_or([0; N])
+    }
     fn u8(&mut self, a: u32) -> u8 {
-        self.0.ram.rd(a)
+        self.n::<1>(a)[0]
     }
     fn i16(&mut self, a: u32) -> i16 {
-        i16::from_le_bytes(self.0.ram.read_n::<2>(a))
+        i16::from_le_bytes(self.n::<2>(a))
+    }
+    fn u16(&mut self, a: u32) -> u16 {
+        u16::from_le_bytes(self.n::<2>(a))
     }
     fn u32(&mut self, a: u32) -> u32 {
-        u32::from_le_bytes(self.0.ram.read_n::<4>(a))
+        u32::from_le_bytes(self.n::<4>(a))
     }
     fn f32(&mut self, a: u32) -> f32 {
         f32::from_bits(self.u32(a))
@@ -200,7 +210,13 @@ pub fn read(m: &mut Machine) -> Option<View> {
     if !playing(m) {
         return None;
     }
-    let mut r = Rd(m);
+    read_ram(&m.ram.main)
+}
+
+/// [`read`] from a copy of main RAM (a RAM dump in tests), without the
+/// "playing" check.
+pub fn read_ram(ram: &[u8]) -> Option<View> {
+    let mut r = Rd(ram);
     let pl = r.ptr(PLAYER)?;
     let player = [r.f32(pl + POS), r.f32(pl + POS + 4), r.f32(pl + POS + 8)];
     if !player.iter().all(|v| v.is_finite()) {
@@ -232,6 +248,7 @@ pub fn read(m: &mut Machine) -> Option<View> {
             // Scripts blind a guard with a reach of 1 (or 0): a dot, no cone.
             let (sight, ang) = if sight.is_finite() && sight > 1.0 && sight < 1e5 && ang > 0 { (sight, ang) } else { (0.0, 0) };
             let pos = [r.f32(em + POS), r.f32(em + POS + 8)];
+            let y = r.f32(em + POS + 4);
             if !pos.iter().all(|v| v.is_finite()) || (pos[0] - player[0]).hypot(pos[1] - player[2]) > RANGE {
                 continue;
             }
@@ -250,6 +267,7 @@ pub fn read(m: &mut Machine) -> Option<View> {
             };
             guards.push(Guard {
                 pos,
+                y: if y.is_finite() { y } else { player[1] },
                 look,
                 sight,
                 half: rad(ang.min(0x800)),
@@ -260,6 +278,86 @@ pub fn read(m: &mut Machine) -> Option<View> {
         }
     }
     Some(View { player, facing, fwd, right, guards })
+}
+
+/// One collision triangle of the stage: corners (x, y, z; y up) and
+/// normal.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Tri {
+    pub v: [[f32; 3]; 3],
+    pub n: [f32; 3],
+}
+
+/// The stage's collision (walls and floors) as the game tests movement
+/// and sight against it: `classADJ_SCR_MAN` at 0x4c8ad0 (the one
+/// `Obstruct_check_near` passes to `Adj_scr_line_check` 0x153d20). Its
+/// `mpModel_work_tag` (+0x58) chains `ADJ_SCR_MODEL_WORK`s (+0 poly
+/// count, +8 the `ADJ_SCR_PRIM_POLY3` array, +0x18 next) that
+/// `new_model_entry` 0x1461c0 fills from the area's SCA data: 0x70 bytes
+/// a triangle, normal at +0x30, corners in world space at +0x40 (vec4s).
+/// Cube, fence and tetra models the area adds (gates, crates) are on the
+/// same chain.
+pub const ADJ_SCR_MAN: u32 = 0x004c_8ad0;
+const MODEL_TOP: u32 = 0x58;
+const POLY_SIZE: u32 = 0x70;
+/// `Global` area number.
+const AREA_NO: u32 = 0x004b_e2e8;
+
+/// A cheap fingerprint of the loaded collision (area number, the model
+/// chain and its triangle counts and a few corners), to tell when to read
+/// [`level`] again.
+pub fn level_key(ram: &[u8]) -> u64 {
+    let mut r = Rd(ram);
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |v: u32| h = (h ^ v as u64).wrapping_mul(0x0100_0000_01b3);
+    mix(r.u16(AREA_NO) as u32);
+    let mut w = r.u32(ADJ_SCR_MAN + MODEL_TOP);
+    let mut n = 0;
+    while w != 0 && w < RAM_END && n < 256 {
+        let (pn, pp) = (r.u32(w), r.u32(w + 8));
+        mix(w);
+        mix(pn);
+        mix(pp);
+        if pn > 0 && pp < RAM_END {
+            // First and last triangle's first corner (moving gates).
+            for i in [0, pn - 1] {
+                let a = pp.wrapping_add(i.wrapping_mul(POLY_SIZE)) + 0x40;
+                mix(r.u32(a));
+                mix(r.u32(a + 8));
+            }
+        }
+        w = r.u32(w + 0x18);
+        n += 1;
+    }
+    h
+}
+
+/// Every collision triangle of the stage (read only).
+pub fn level(ram: &[u8]) -> Vec<Tri> {
+    let mut r = Rd(ram);
+    let mut out = Vec::new();
+    let mut w = r.u32(ADJ_SCR_MAN + MODEL_TOP);
+    let mut n = 0;
+    while w != 0 && w < RAM_END && n < 256 {
+        let (pn, pp) = (r.u32(w).min(65_536), r.u32(w + 8));
+        if pp != 0 && pp < RAM_END {
+            for i in 0..pn {
+                let a = pp + i * POLY_SIZE;
+                let f = |r: &mut Rd<'_>, o: u32| r.f32(a + o);
+                let nrm = [f(&mut r, 0x30), f(&mut r, 0x34), f(&mut r, 0x38)];
+                let mut v = [[0f32; 3]; 3];
+                for (j, c) in v.iter_mut().enumerate() {
+                    *c = [f(&mut r, 0x40 + 16 * j as u32), f(&mut r, 0x44 + 16 * j as u32), f(&mut r, 0x48 + 16 * j as u32)];
+                }
+                if nrm.iter().chain(v.iter().flatten()).all(|x| x.is_finite() && x.abs() < 1e6) {
+                    out.push(Tri { v, n: nrm });
+                }
+            }
+        }
+        w = r.u32(w + 0x18);
+        n += 1;
+    }
+    out
 }
 
 /// One line per guard for headless logs.
@@ -320,7 +418,7 @@ mod tests {
     use super::*;
 
     fn guard() -> Guard {
-        Guard { pos: [0.0, 0.0], look: 0.0, sight: 1000.0, half: rad(0x200), hearing: 300.0, awareness: Awareness::Calm, stealth: true }
+        Guard { pos: [0.0, 0.0], y: 0.0, look: 0.0, sight: 1000.0, half: rad(0x200), hearing: 300.0, awareness: Awareness::Calm, stealth: true }
     }
 
     #[test]

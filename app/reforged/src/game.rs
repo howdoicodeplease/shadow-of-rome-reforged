@@ -426,6 +426,9 @@ struct Game {
     p2_bar: Option<crate::coop_hud::P2Bar>,
     /// The mini map's view (F1 > Game > Mini map), when shown.
     minimap: Option<sor_machine::minimap::View>,
+    /// The stage's collision for the mini map's layout, read again only
+    /// when its fingerprint changes (a new area, a gate moving).
+    minimap_level: Option<crate::minimap::Level>,
     /// HUD style Modern: the crowd meter the game drew last (its frame
     /// counter and the tick it changed), and the PC meter's animation.
     crowd: Option<sor_machine::native::hud::pc::Crowd>,
@@ -743,6 +746,7 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         split_on: false,
         p2_bar: None,
         minimap: None,
+        minimap_level: None,
         crowd: None,
         crowd_seen: None,
         crowd_hud: Default::default(),
@@ -2524,6 +2528,12 @@ impl Game {
             } else {
                 None
             };
+            if self.minimap.is_some() {
+                let key = sor_machine::minimap::level_key(&m.ram.main);
+                if self.minimap_level.as_ref().map(|l| l.0) != Some(key) {
+                    self.minimap_level = Some(std::sync::Arc::new((key, sor_machine::minimap::level(&m.ram.main))));
+                }
+            }
             self.marker = if self.controls.lockon_marker && !self.menus.active(tick) {
                 m.lock_out
                     .filter(|l| l.held)
@@ -3760,10 +3770,14 @@ impl Game {
         // shows moves by a pixel or a degree.
         let minimap_shown = self.minimap.as_ref().map(|v| {
             let (w, h) = (gpu.config.width, gpu.config.height);
-            let r = gpu.settings.picture_rect(w, h);
+            // Inside the HUD area (F1 > Display > HUD area), like the rest
+            // of the HUD on an ultrawide screen.
+            let spread = if gpu.settings.fix_2d { gpu.settings.hud_aspect } else { f32::INFINITY };
+            let r = crate::coop_hud::hud_area(gpu.settings.picture_rect(w, h), spread);
             let (side, x, y) = crate::minimap::layout(r, self.display.minimap_size);
             let range = crate::minimap::RANGES[(self.display.minimap_range as usize).min(2)].1;
-            let key = (crate::minimap::key(v, side, range), x, y);
+            let lkey = self.minimap_level.as_ref().map_or(0, |l| l.0);
+            let key = (crate::minimap::key(v, side, range, lkey), x, y);
             if gpu.minimap_key.as_ref() != Some(&key) {
                 // Painted on its own thread (see `minimap::Painter`): the
                 // main loop never waits for it.
@@ -3772,6 +3786,7 @@ impl Game {
                     side,
                     range,
                     stealth_only: self.display.minimap == crate::minimap::Mode::Stealth,
+                    level: self.minimap_level.clone(),
                     tag: key.clone(),
                 });
                 gpu.minimap_key = Some(key);
