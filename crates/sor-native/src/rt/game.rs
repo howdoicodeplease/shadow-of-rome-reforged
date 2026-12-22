@@ -713,10 +713,10 @@ pub struct GameRt {
     /// The game's textures at full size for the path tracer's prepass.
     albedo: AlbedoStore,
     /// Last frame's skinned world positions per (draw key, occurrence).
-    prev_skinned: HashMap<(u64, u32), std::sync::Arc<Vec<[f32; 3]>>>,
+    prev_skinned: HashMap<(u64, u32), std::sync::Arc<Skinned>>,
     /// The frame's skinned-position maps, kept (emptied) for the next
     /// frame so they keep their room (`SOR_RT_ONE_COPY`).
-    skinned_spare: (HashMap<u64, u32>, HashMap<(u64, u32), std::sync::Arc<Vec<[f32; 3]>>>),
+    skinned_spare: (HashMap<u64, u32>, HashMap<(u64, u32), std::sync::Arc<Skinned>>),
     /// Detailed crowd stand-ins (F1 "Crowd in ray tracing"): bank poses by
     /// id, this frame's people by (instance, j), and each (mesh, pose)'s
     /// geometry in person space, made once.
@@ -2387,7 +2387,7 @@ impl GameRt {
         let mut pt_model_verts: Vec<PtVertex> = Vec::new();
         let mut point_lights: Vec<RtLight> = Vec::new();
         let one_copy = one_copy_on();
-        let (mut skinned_seen, mut skinned_now): (HashMap<u64, u32>, HashMap<(u64, u32), std::sync::Arc<Vec<[f32; 3]>>>) = if one_copy {
+        let (mut skinned_seen, mut skinned_now): (HashMap<u64, u32>, HashMap<(u64, u32), std::sync::Arc<Skinned>>) = if one_copy {
             let (mut a, mut b) = std::mem::take(&mut self.skinned_spare);
             a.clear();
             b.clear();
@@ -2694,7 +2694,7 @@ impl GameRt {
                                 // Last frame's skinned positions when the
                                 // same draw had the same vertex count, else
                                 // the current ones (camera motion only).
-                                let prev = self.prev_skinned.get(&(key, occ)).filter(|p| p.len() == pv.len()).map(std::sync::Arc::clone);
+                                let prev = self.prev_skinned.get(&(key, occ)).filter(|p| p.1.len() == pv.len()).map(std::sync::Arc::clone);
                                 // The game's own light on each vertex (its
                                 // character lights), the fill that keeps
                                 // characters lit like the PS2 indoors.
@@ -2885,7 +2885,16 @@ impl GameRt {
         // joined in draw order, so the buffers are the same either way.
         let at = std::time::Instant::now();
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 8);
-        let built: Vec<VOut> = if par_draws_on() && crate::pool::on() && threads > 1 && vjobs.len() >= 16 {
+        if fused_on() {
+            // Every job's place in the frame's buffers first, then each
+            // job writes its vertices and rebased indices straight there
+            // (no per-draw buffers, no copy after).
+            fill_vjobs(&vjobs, threads, &mut model_verts, &mut pt_model_verts, &mut model_idx, &mut skinned_now);
+            vjobs.clear();
+        }
+        let built: Vec<VOut> = if vjobs.is_empty() {
+            Vec::new()
+        } else if par_draws_on() && crate::pool::on() && threads > 1 && vjobs.len() >= 16 {
             crate::pool::global().try_map(vjobs, threads, run_vjob).expect("rt prepass vertex pool")
         } else {
             vjobs.into_iter().map(run_vjob).collect()
@@ -4158,7 +4167,7 @@ type Skinned = (Vec<RtVertex>, Vec<PreVertex>, Vec<[u8; 4]>);
 /// (with last frame's positions), or water already made.
 enum VJob {
     Pre { sk: std::sync::Arc<Skinned>, geo: std::sync::Arc<ModelGeo> },
-    Pt { sk: std::sync::Arc<Skinned>, geo: std::sync::Arc<ModelGeo>, prev: Option<std::sync::Arc<Vec<[f32; 3]>>>, key: (u64, u32) },
+    Pt { sk: std::sync::Arc<Skinned>, geo: std::sync::Arc<ModelGeo>, prev: Option<std::sync::Arc<Skinned>>, key: (u64, u32) },
     Ready { verts: Vec<PreVertex>, idx: Vec<u32> },
 }
 
@@ -4178,7 +4187,7 @@ enum VVerts {
 struct VOut {
     verts: VVerts,
     idx: VIdx,
-    now: Option<((u64, u32), std::sync::Arc<Vec<[f32; 3]>>)>,
+    now: Option<((u64, u32), std::sync::Arc<Skinned>)>,
 }
 
 /// Makes a [`VJob`]'s vertices, as the per-draw loop made them inline.
@@ -4199,14 +4208,159 @@ fn run_vjob(j: VJob) -> VOut {
                     pos: v.pos,
                     normal: v.normal,
                     uv: v.uv,
-                    prev: prev.map_or(v.pos, |p| p[i]),
+                    prev: prev.map_or(v.pos, |p| p.1[i].pos),
                     color: lit.get(i).copied().unwrap_or([255; 4]),
                 })
                 .collect();
-            let now = std::sync::Arc::new(pv.iter().map(|v| v.pos).collect());
+            // This frame's positions for the next: the skinned vertices
+            // themselves (shared, not copied).
+            let now = std::sync::Arc::clone(&sk);
             VOut { verts: VVerts::Pt(verts), idx: VIdx::Mesh(geo), now: Some((key, now)) }
         }
         VJob::Ready { verts, idx } => VOut { verts: VVerts::Pre(verts), idx: VIdx::Own(idx), now: None },
+    }
+}
+
+/// `SOR_RT_FUSED`, on by default: the prepass vertices and indices are
+/// written by their jobs straight into the frame's buffers (`fill_vjobs`).
+/// `=0`: each job makes its own, then they are copied in (`run_vjob`).
+fn fused_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOR_RT_FUSED").map_or(true, |v| v.trim() != "0"))
+}
+
+impl VJob {
+    /// Vertices, indices, and whether they are path tracer vertices.
+    fn sizes(&self) -> (usize, usize, bool) {
+        match self {
+            VJob::Pre { sk, geo } => (sk.1.len(), geo.indices.len(), false),
+            VJob::Pt { sk, geo, .. } => (sk.1.len(), geo.indices.len(), true),
+            VJob::Ready { verts, idx } => (verts.len(), idx.len(), false),
+        }
+    }
+}
+
+/// Where a job writes its vertices.
+enum VSlot<'a> {
+    Pre(&'a mut [PreVertex]),
+    Pt(&'a mut [PtVertex]),
+}
+
+/// One job's writes: its vertices and its indices (`base` added), the same
+/// values `run_vjob` and the merge make. Gives this frame's positions for
+/// the path tracer's next frame.
+fn fill_vjob(j: &VJob, out: VSlot<'_>, idx: &mut [u32], base: u32) -> Option<((u64, u32), std::sync::Arc<Skinned>)> {
+    let src: &[u32] = match j {
+        VJob::Pre { geo, .. } | VJob::Pt { geo, .. } => &geo.indices,
+        VJob::Ready { idx, .. } => idx,
+    };
+    for (o, i) in idx.iter_mut().zip(src) {
+        *o = i + base;
+    }
+    match (j, out) {
+        (VJob::Pre { sk, .. }, VSlot::Pre(out)) => {
+            let (pv, lit) = (&sk.1, &sk.2);
+            for (i, (o, v)) in out.iter_mut().zip(pv).enumerate() {
+                *o = PreVertex { color: lit.get(i).copied().unwrap_or([128; 4]), ..*v };
+            }
+            None
+        }
+        (VJob::Pt { sk, prev, key, .. }, VSlot::Pt(out)) => {
+            let (pv, lit) = (&sk.1, &sk.2);
+            let prev = prev.as_deref();
+            for (i, (o, v)) in out.iter_mut().zip(pv).enumerate() {
+                *o = PtVertex {
+                    pos: v.pos,
+                    normal: v.normal,
+                    uv: v.uv,
+                    prev: prev.map_or(v.pos, |p| p.1[i].pos),
+                    color: lit.get(i).copied().unwrap_or([255; 4]),
+                };
+            }
+            Some((*key, std::sync::Arc::clone(sk)))
+        }
+        (VJob::Ready { verts, .. }, VSlot::Pre(out)) => {
+            out.copy_from_slice(verts);
+            None
+        }
+        _ => unreachable!("slot kind follows VJob::sizes"),
+    }
+}
+
+/// The frame's prepass vertices and indices of `jobs`, in job order (the
+/// layout the merge after `run_vjob` makes), written in place: with more
+/// than one thread and enough jobs, contiguous runs of jobs of about the
+/// same vertex count on scoped threads, each into its own part of the
+/// buffers.
+fn fill_vjobs(
+    jobs: &[VJob],
+    threads: usize,
+    pre: &mut Vec<PreVertex>,
+    ptv: &mut Vec<PtVertex>,
+    idx: &mut Vec<u32>,
+    now: &mut HashMap<(u64, u32), std::sync::Arc<Skinned>>,
+) {
+    let sizes: Vec<(usize, usize, bool)> = jobs.iter().map(VJob::sizes).collect();
+    let (mut np, mut nt, mut ni) = (pre.len(), ptv.len(), idx.len());
+    let (p0, t0, i0) = (np, nt, ni);
+    for &(v, i, is_pt) in &sizes {
+        if is_pt {
+            nt += v;
+        } else {
+            np += v;
+        }
+        ni += i;
+    }
+    pre.resize(np, PreVertex::zeroed());
+    ptv.resize(nt, PtVertex::zeroed());
+    idx.resize(ni, 0);
+    // Each job's slices, carved in order.
+    let (mut rp, mut rt, mut ri) = (&mut pre[p0..], &mut ptv[t0..], &mut idx[i0..]);
+    let (mut bp, mut bt) = (p0 as u32, t0 as u32);
+    let mut work: Vec<(&VJob, VSlot<'_>, &mut [u32], u32)> = Vec::with_capacity(jobs.len());
+    for (j, &(v, i, is_pt)) in jobs.iter().zip(&sizes) {
+        let (slot, base) = if is_pt {
+            let (a, b) = std::mem::take(&mut rt).split_at_mut(v);
+            rt = b;
+            bt += v as u32;
+            (VSlot::Pt(a), bt - v as u32)
+        } else {
+            let (a, b) = std::mem::take(&mut rp).split_at_mut(v);
+            rp = b;
+            bp += v as u32;
+            (VSlot::Pre(a), bp - v as u32)
+        };
+        let (a, b) = std::mem::take(&mut ri).split_at_mut(i);
+        ri = b;
+        work.push((j, slot, a, base));
+    }
+    let total: usize = sizes.iter().map(|s| s.0).sum();
+    fn run(w: Vec<(&VJob, VSlot<'_>, &mut [u32], u32)>) -> Vec<((u64, u32), std::sync::Arc<Skinned>)> {
+        w.into_iter().filter_map(|(j, s, i, b)| fill_vjob(j, s, i, b)).collect()
+    }
+    let outs: Vec<Vec<((u64, u32), std::sync::Arc<Skinned>)>> = if threads > 1 && jobs.len() >= 16 && par_draws_on() {
+        // Contiguous groups of about total / threads vertices.
+        let share = total.div_ceil(threads).max(1);
+        let mut groups: Vec<Vec<(&VJob, VSlot<'_>, &mut [u32], u32)>> = vec![Vec::new()];
+        let mut acc = 0;
+        for w in work {
+            let v = w.0.sizes().0;
+            if acc >= share && groups.len() < threads {
+                groups.push(Vec::new());
+                acc = 0;
+            }
+            acc += v;
+            groups.last_mut().expect("one group").push(w);
+        }
+        std::thread::scope(|s| {
+            let hs: Vec<_> = groups.into_iter().map(|g| s.spawn(move || run(g))).collect();
+            hs.into_iter().map(|h| h.join().expect("rt prepass vertex thread")).collect()
+        })
+    } else {
+        vec![run(work)]
+    };
+    for (k, p) in outs.into_iter().flatten() {
+        now.insert(k, p);
     }
 }
 
