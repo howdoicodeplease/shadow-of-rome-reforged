@@ -2253,19 +2253,15 @@ ambient_occlusion = ray-traced
         o.parse("sky = blend\n");
         assert_eq!(o.sky, 2);
         assert!(o.texture_edges, "edges repaired by default");
-        o.parse("texture_edges = original\n");
-        assert!(!o.texture_edges);
-        o.parse("texture_edges = smooth\n");
         std::fs::create_dir_all(&dir).unwrap();
-        o.save();
-        assert!(Display::load(&dir).texture_edges);
         o.parse("texture_edges = original\n");
         o.save();
-        assert!(!Display::load(&dir).texture_edges);
+        // The seams were a PS2 fault: an old "original" no longer brings them back.
+        assert!(Display::load(&dir).texture_edges);
         let _ = std::fs::remove_dir_all(&dir);
         o.texture_edges = true;
         o.apply_preset(FxPreset::Original);
-        assert_eq!((o.textures, o.sky, o.texture_edges), (0, 0, false));
+        assert_eq!((o.textures, o.sky, o.texture_edges), (0, 0, true));
     }
 
     #[test]
