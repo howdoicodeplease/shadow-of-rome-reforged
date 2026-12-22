@@ -214,6 +214,33 @@ fn compiled(src: &str, entries: &[(naga::ShaderStage, &str)]) -> Result<Arc<Comp
     COMPILED.get(compiled_key(src, entries), || compile(src, entries))
 }
 
+/// The device objects of a compute pipeline.
+type Built = (VkPipeline, Vec<SetLayout>);
+/// Compute pipelines the warm-up threads made or are making, by
+/// `compiled_key`, until `compute_pipeline` takes them.
+type BuiltMemo = crate::pipe_memo::Memo<std::sync::Mutex<Option<Built>>>;
+
+fn set_layouts(ctx: &Arc<Context>, groups: &[Vec<Slot>], stages: vk::ShaderStageFlags) -> rhi_vk::Result<Vec<SetLayout>> {
+    groups
+        .iter()
+        .map(|slots| {
+            let b: Vec<Binding> = slots.iter().map(|s| Binding { binding: s.binding, kind: s.ty, count: 1, stages }).collect();
+            SetLayout::new(ctx, &b)
+        })
+        .collect()
+}
+
+/// The slow part is the driver compiling the shader: up to 0.5 s each the
+/// first time after an update, almost nothing once its own cache has it.
+fn build_compute(ctx: &Arc<Context>, wgsl: &str, entry: &str) -> Result<Built, String> {
+    let c = compiled(wgsl, &[(naga::ShaderStage::Compute, entry)])?;
+    let shader = Shader::from_spirv(ctx, &c.words[0], Stage::Compute, entry).map_err(|e| e.to_string())?;
+    let sets = set_layouts(ctx, &c.groups, vk::ShaderStageFlags::COMPUTE).map_err(|e| e.to_string())?;
+    let refs: Vec<&SetLayout> = sets.iter().collect();
+    let pipe = VkPipeline::compute(ctx, &shader, &refs, 0).map_err(|e| e.to_string())?;
+    Ok((pipe, sets))
+}
+
 fn warm_entries(e: crate::pipe_memo::WarmEntry) -> Vec<(naga::ShaderStage, &'static str)> {
     match e {
         crate::pipe_memo::WarmEntry::Compute(c) => vec![(naga::ShaderStage::Compute, c)],
@@ -388,6 +415,9 @@ pub struct RtVk {
     blases: Vec<Option<BlasRes>>,
     tlases: Vec<Option<TlasRes>>,
     pipelines: Vec<PipeRes>,
+    built: Arc<BuiltMemo>,
+    /// Pipelines `warm_pipelines` has handed to its threads.
+    warm_asked: std::collections::HashSet<u64>,
     scratch: Option<Scratch>,
     /// Opacity micromaps (cut-out BLASes), and their functions when the
     /// device has them.
@@ -463,6 +493,8 @@ impl RtVk {
             blases: Vec::new(),
             tlases: Vec::new(),
             pipelines: Vec::new(),
+            built: Arc::new(BuiltMemo::new()),
+            warm_asked: Default::default(),
             scratch: None,
             micromaps: Vec::new(),
             omm_fn: None,
@@ -1009,16 +1041,7 @@ impl RtVk {
     }
 
     fn make_pipeline_layouts(&self, groups: &[Vec<Slot>], stages: vk::ShaderStageFlags) -> Vec<SetLayout> {
-        groups
-            .iter()
-            .map(|slots| {
-                let b: Vec<Binding> = slots
-                    .iter()
-                    .map(|s| Binding { binding: s.binding, kind: s.ty, count: 1, stages })
-                    .collect();
-                SetLayout::new(&self.ctx, &b).expect("rt_vk: vkCreateDescriptorSetLayout")
-            })
-            .collect()
+        set_layouts(&self.ctx, groups, stages).expect("rt_vk: vkCreateDescriptorSetLayout")
     }
 
     fn add_pipeline(&mut self, label: &str, pipe: VkPipeline, sets: Vec<SetLayout>, groups: Vec<Vec<Slot>>, vertex_stride: u32) -> g::Pipeline {
@@ -1240,12 +1263,16 @@ impl RtGpu for RtVk {
     }
 
     fn try_compute_pipeline(&mut self, label: &str, wgsl: &str, entry: &str) -> Result<g::Pipeline, String> {
-        let c = compiled(wgsl, &[(naga::ShaderStage::Compute, entry)]).map_err(|e| e.to_string())?;
-        let shader = Shader::from_spirv(&self.ctx, &c.words[0], Stage::Compute, entry).map_err(|e| e.to_string())?;
-        let sets = self.make_pipeline_layouts(&c.groups, vk::ShaderStageFlags::COMPUTE);
-        let refs: Vec<&SetLayout> = sets.iter().collect();
-        let pipe = VkPipeline::compute(&self.ctx, &shader, &refs, 0).map_err(|e| e.to_string())?;
-        Ok(self.add_pipeline(label, pipe, sets, c.groups.clone(), 0))
+        let entries = [(naga::ShaderStage::Compute, entry)];
+        // A warm-up thread may have made it, or be making it (waited for).
+        let k = compiled_key(wgsl, &entries);
+        let made = if self.built.known(k) { self.built.get(k, || Ok(std::sync::Mutex::new(None)))?.lock().unwrap_or_else(|e| e.into_inner()).take() } else { None };
+        let (pipe, sets) = match made {
+            Some(b) => b,
+            None => build_compute(&self.ctx, wgsl, entry)?,
+        };
+        let groups = compiled(wgsl, &entries)?.groups.clone();
+        Ok(self.add_pipeline(label, pipe, sets, groups, 0))
     }
 
     fn raster_pipeline(&mut self, d: &g::RasterDesc) -> g::Pipeline {
@@ -1300,22 +1327,53 @@ impl RtGpu for RtVk {
     }
 
     fn pipelines_ready(&mut self, jobs: &[(String, Vec<crate::pipe_memo::WarmEntry>)]) -> bool {
-        crate::pipe_memo::warm_failed() || jobs.iter().all(|(src, es)| es.iter().all(|e| COMPILED.ready(compiled_key(src, &warm_entries(*e)))))
+        let objects = sor_native::rt::pt::async_on();
+        crate::pipe_memo::warm_failed()
+            || jobs.iter().all(|(src, es)| {
+                es.iter().all(|e| {
+                    let k = compiled_key(src, &warm_entries(*e));
+                    match e {
+                        crate::pipe_memo::WarmEntry::Compute(_) if objects => self.built.ready(k),
+                        _ => COMPILED.ready(k),
+                    }
+                })
+            })
     }
 
+    /// Compute pipelines are made whole on the warm-up threads, driver
+    /// compile included: on the render thread, that froze the first traced
+    /// frame after an update for 5 s (real game, Dec 22). `SOR_PT_ASYNC=0`:
+    /// only their SPIR-V, as before.
     fn warm_pipelines(&mut self, jobs: Vec<(String, Vec<crate::pipe_memo::WarmEntry>)>) {
+        use crate::pipe_memo::WarmEntry;
+        let objects = sor_native::rt::pt::async_on();
         let mut todo = Vec::new();
         for (src, es) in jobs {
             let src: Arc<str> = src.into();
             for e in es {
-                if !COMPILED.known(compiled_key(&src, &warm_entries(e))) {
+                let k = compiled_key(&src, &warm_entries(e));
+                let whole = objects && matches!(e, WarmEntry::Compute(_));
+                // Asked again every frame while a caller waits.
+                if self.warm_asked.insert(k) && !(if whole { self.built.known(k) } else { COMPILED.known(k) }) {
                     todo.push((src.clone(), e));
                 }
             }
         }
-        crate::pipe_memo::spawn_warm("rt_vk", todo, |src, e| {
-            let _ = compiled(src, &warm_entries(e));
-        });
+        // The driver compiles on the calling thread: a few at once.
+        let threads = if objects { todo.len().min(3) } else { 1 };
+        for n in 0..threads {
+            let part = todo.iter().skip(n).step_by(threads).cloned().collect();
+            let (ctx, built) = (self.ctx.clone(), self.built.clone());
+            crate::pipe_memo::spawn_warm("rt_vk", part, move |src, e| match e {
+                WarmEntry::Compute(c) if objects => {
+                    let k = compiled_key(src, &warm_entries(e));
+                    let _ = built.get(k, || build_compute(&ctx, src, c).map(|b| std::sync::Mutex::new(Some(b))));
+                }
+                _ => {
+                    let _ = compiled(src, &warm_entries(e));
+                }
+            });
+        }
     }
 
     fn create_blas(&mut self, desc: &g::BlasDesc) -> g::Blas {
