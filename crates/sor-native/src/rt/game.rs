@@ -804,6 +804,10 @@ pub struct GameRt {
     /// This frame is an in-between frame drawn at this alpha between the
     /// last two game frames (`set_between`; None: a game frame).
     between: Option<f32>,
+    /// The last two game frames' skinned draws (older first) by (draw
+    /// key, occurrence among the skinned draws): an in-between frame
+    /// lerps them instead of skinning (`SOR_RT_BETWEEN_REUSE`).
+    game_sk: [HashMap<(u64, u32), std::sync::Arc<Skinned>>; 2],
     /// Detailed crowd stand-ins (F1 "Crowd in ray tracing"): bank poses by
     /// id, this frame's people by (instance, j), and each (mesh, pose)'s
     /// geometry in person space, made once.
@@ -1546,6 +1550,7 @@ impl GameRt {
             prev_skinned: HashMap::new(),
             skinned_spare: (HashMap::new(), HashMap::new()),
             between: None,
+            game_sk: [HashMap::new(), HashMap::new()],
             crowd_poses: HashMap::new(),
             crowd_people: HashMap::new(),
             crowd_bank: HashMap::new(),
@@ -2604,10 +2609,40 @@ impl GameRt {
             let mut out: Vec<Option<std::sync::Arc<Skinned>>> = Vec::with_capacity(jobs.len());
             let mut slots: Vec<(usize, u64, MeshKey)> = Vec::new();
             let mut todo: Vec<(&ModelDraw, &std::sync::Arc<ModelGeo>)> = Vec::new();
+            // In-betweens: skinning is linear in the joints and the replay
+            // lerps the joints, so a draw's skinned vertices are the lerp of
+            // the last two game frames' (`lerp_skinned`).
+            let reuse = between_reuse_on();
+            let between = self.between.filter(|_| reuse);
+            let mut occ_seen: HashMap<u64, u32> = HashMap::new();
+            let mut game_now: HashMap<(u64, u32), std::sync::Arc<Skinned>> = HashMap::new();
+            let mut gk_of: Vec<Option<(u64, u32)>> = Vec::new();
+            let mut lerps: Vec<(usize, std::sync::Arc<Skinned>, std::sync::Arc<Skinned>)> = Vec::new();
             for &(d, g) in &jobs {
                 if crowd_hint(d).is_some() {
                     out.push(Some(std::sync::Arc::clone(&empty)));
+                    gk_of.push(None);
                     continue;
+                }
+                let gk = if reuse {
+                    let key = hash64(&[d.part.instance as u64, d.part.part as u64, mesh_word(d.mesh), 0x4d4f]);
+                    let seen = occ_seen.entry(key).or_insert(0);
+                    let occ = *seen;
+                    *seen += 1;
+                    Some((key, occ))
+                } else {
+                    None
+                };
+                gk_of.push(gk);
+                if let (Some(_), Some(gk)) = (between, gk) {
+                    let n = g.mesh.vertices.len();
+                    if let (Some(s0), Some(s1)) = (self.game_sk[0].get(&gk), self.game_sk[1].get(&gk)) {
+                        if s0.0.len() == n && s1.0.len() == n && s0.1.len() == n && s1.1.len() == n {
+                            lerps.push((out.len(), std::sync::Arc::clone(s0), std::sync::Arc::clone(s1)));
+                            out.push(None);
+                            continue;
+                        }
+                    }
                 }
                 let k = if cache_on { skin_key(d, fill) } else { 0 };
                 if cache_on {
@@ -2645,6 +2680,32 @@ impl GameRt {
                     self.skin_cache.insert(k, (std::sync::Arc::clone(&s), now_f, mesh));
                 }
                 out[i] = Some(s);
+            }
+            if let Some(a) = between {
+                let lerped: Vec<Skinned> = if threads == 1 || lerps.len() < 32 {
+                    lerps.iter().map(|(_, s0, s1)| lerp_skinned(s0, s1, a)).collect()
+                } else if crate::pool::on() {
+                    let owned: Vec<(std::sync::Arc<Skinned>, std::sync::Arc<Skinned>)> = lerps.iter().map(|(_, s0, s1)| (std::sync::Arc::clone(s0), std::sync::Arc::clone(s1))).collect();
+                    crate::pool::global().try_map(owned, threads, move |(s0, s1)| lerp_skinned(&s0, &s1, a)).expect("rt in-between pool")
+                } else {
+                    let chunk = lerps.len().div_ceil(threads);
+                    std::thread::scope(|sc| {
+                        let hs: Vec<_> = lerps.chunks(chunk).map(|c| sc.spawn(move || c.iter().map(|(_, s0, s1)| lerp_skinned(s0, s1, a)).collect::<Vec<_>>())).collect();
+                        hs.into_iter().flat_map(|h| h.join().expect("rt in-between thread")).collect()
+                    })
+                };
+                for ((i, _, _), s) in lerps.iter().zip(lerped) {
+                    out[*i] = Some(std::sync::Arc::new(s));
+                }
+            } else if reuse {
+                // A game frame: its skinned draws for the in-betweens after it.
+                for (gk, s) in gk_of.iter().zip(&out) {
+                    if let (Some(gk), Some(s)) = (gk, s) {
+                        game_now.insert(*gk, std::sync::Arc::clone(s));
+                    }
+                }
+                let older = std::mem::replace(&mut self.game_sk[1], game_now);
+                self.game_sk[0] = older;
             }
             drop(jobs);
             // Only this frame's draws are kept (an in-between keeps the
@@ -4552,6 +4613,36 @@ fn skin_all(d: &ModelDraw, g: &ModelGeo, fill: bool) -> Skinned {
     (rv, pv, if fill { game_light(d, g) } else { Vec::new() })
 }
 
+/// `SOR_RT_BETWEEN_REUSE`, on by default: an in-between frame's skinned
+/// draws are lerped from the last two game frames' (`lerp_skinned`)
+/// instead of skinned again. `=0`: skinned (the old way).
+fn between_reuse_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOR_RT_BETWEEN_REUSE").map_or(true, |v| v.trim() != "0"))
+}
+
+/// One draw's skinned vertices at `a` between two game frames' (same
+/// mesh, same order). Skinning is linear in the joint matrices and the
+/// replay lerps the joints, so positions are those of skinning with the
+/// lerped joints (to rounding); normals are lerped and normalized (skinning
+/// normalizes each frame's, so these differ a little); the game light is
+/// lerped. At `a` = 1 the newest game frame's vertices, exactly.
+fn lerp_skinned(s0: &Skinned, s1: &Skinned, a: f32) -> Skinned {
+    if a >= 1.0 {
+        return s1.clone();
+    }
+    let b = 1.0 - a;
+    let l3 = |p: [f32; 3], q: [f32; 3]| [p[0] * b + q[0] * a, p[1] * b + q[1] * a, p[2] * b + q[2] * a];
+    let rv = s0.0.iter().zip(&s1.0).map(|(x, y)| RtVertex { pos: l3(x.pos, y.pos), normal: normalize(l3(x.normal, y.normal)), ..*y }).collect();
+    let pv = s0.1.iter().zip(&s1.1).map(|(x, y)| PreVertex { pos: l3(x.pos, y.pos), normal: normalize(l3(x.normal, y.normal)), ..*y }).collect();
+    let lit = if s0.2.len() == s1.2.len() {
+        s0.2.iter().zip(&s1.2).map(|(x, y)| std::array::from_fn(|i| (f32::from(x[i]) * b + f32::from(y[i]) * a).round().clamp(0.0, 255.0) as u8)).collect()
+    } else {
+        s1.2.clone()
+    };
+    (rv, pv, lit)
+}
+
 /// `SOR_RT_BETWEEN_KEEP`, on by default: an in-between frame uses the skin
 /// cache but neither adds to it nor drops the game frame's entries. `=0`:
 /// as a game frame (the old way).
@@ -4626,6 +4717,25 @@ fn skin_model(d: &ModelDraw, geo: &ModelGeo) -> (Vec<RtVertex>, Vec<PreVertex>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn in_between_vertices_are_the_lerp_of_two_game_frames() {
+        let rv = |p: [f32; 3], n: [f32; 3]| RtVertex { pos: p, color: [9, 8, 7, 6], normal: n, _pad0: 0, uv: [0.25, 0.5], _pad1: [0.0; 2] };
+        let pv = |p: [f32; 3], n: [f32; 3]| PreVertex { pos: p, normal: n, uv: [0.25, 0.5], color: [1, 2, 3, 4] };
+        let s0: Skinned = (vec![rv([0.0, 0.0, 0.0], [1.0, 0.0, 0.0])], vec![pv([0.0, 0.0, 0.0], [1.0, 0.0, 0.0])], vec![[0, 100, 200, 255]]);
+        let s1: Skinned = (vec![rv([10.0, -4.0, 2.0], [0.0, 1.0, 0.0])], vec![pv([10.0, -4.0, 2.0], [0.0, 1.0, 0.0])], vec![[100, 100, 0, 255]]);
+        let h = lerp_skinned(&s0, &s1, 0.5);
+        assert_eq!(h.0[0].pos, [5.0, -2.0, 1.0]);
+        assert_eq!(h.1[0].pos, [5.0, -2.0, 1.0]);
+        let n = h.0[0].normal;
+        assert!((n[0] - n[1]).abs() < 1e-6 && ((n[0] * n[0] + n[1] * n[1]) - 1.0).abs() < 1e-5, "{n:?}");
+        assert_eq!((h.0[0].color, h.0[0].uv, h.1[0].color), ([9, 8, 7, 6], [0.25, 0.5], [1, 2, 3, 4]));
+        assert_eq!(h.2[0], [50, 100, 100, 255]);
+        // At 1: the newest game frame's vertices, bit for bit.
+        let one = lerp_skinned(&s0, &s1, 1.0);
+        assert_eq!(one.0, s1.0);
+        assert_eq!(bytemuck::bytes_of(&one.1[0]), bytemuck::bytes_of(&s1.1[0]));
+    }
 
     #[test]
     fn crowd_pool_starts_again_only_between_frames() {
