@@ -80,6 +80,26 @@ use rhi_dx12::windows::Win32::Graphics::Dxgi::Common::*;
 use rhi_dx12::{Context, Options};
 use sor_native::rt::gpu::*;
 
+/// A compute pipeline's root signature and pipeline state from its prepared
+/// shader. D3D12 devices are free-threaded: the warm-up thread calls this too
+/// (`pipe_memo::dx::warm`).
+pub(crate) fn compute_pso(ctx: &Context, p: &crate::pipe_memo::dx::Prepared) -> Result<(ID3D12PipelineState, dxr::RootLayout), String> {
+    let rl = dxr::root_signature(ctx, &p.groups, false).map_err(|e| e.to_string())?;
+    let cs = &p.code[0];
+    let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+        pRootSignature: std::mem::ManuallyDrop::new(Some(rl.root.clone())),
+        CS: D3D12_SHADER_BYTECODE { pShaderBytecode: cs.as_ptr() as *const _, BytecodeLength: cs.len() },
+        ..Default::default()
+    };
+    // SAFETY: `desc` and the bytecode live through the call; the device is
+    // free-threaded (ID3D12Device methods may be called from any thread).
+    let pso: rhi_dx12::windows::core::Result<ID3D12PipelineState> = unsafe { ctx.device.CreateComputePipelineState(&desc) };
+    // The description held one reference to the root signature.
+    drop(std::mem::ManuallyDrop::into_inner(desc.pRootSignature));
+    let pso = pso.map_err(|e| format!("CreateComputePipelineState: {e}"))?;
+    Ok((pso, rl))
+}
+
 /// Bytes per upload ring chunk (larger writes get a buffer of their own).
 const UPLOAD_CHUNK: u64 = 4 << 20;
 /// Descriptors per view ring chunk.
@@ -1308,21 +1328,14 @@ impl RtGpu for RtDx12 {
     fn compute_pipeline(&mut self, label: &str, wgsl: &str, entry: &str) -> Pipeline {
         // Parsing, reflection and DXIL: memoised, maybe done already by the
         // warm-up thread, and kept on disk (crate::pipe_memo).
-        let p = crate::pipe_memo::dx::prepare(wgsl, &[(Stage::Compute, entry)], self.ctx.info.shader_model_minor)
-            .unwrap_or_else(|e| panic!("rt_dx12: {label}: {e}"));
+        let minor = self.ctx.info.shader_model_minor;
+        let p = crate::pipe_memo::dx::prepare(wgsl, &[(Stage::Compute, entry)], minor).unwrap_or_else(|e| panic!("rt_dx12: {label}: {e}"));
         let groups = p.groups.clone();
-        let rl = dxr::root_signature(&self.ctx, &groups, false).unwrap_or_else(|e| panic!("rt_dx12: {label}: {e}"));
-        let cs = &p.code[0];
-        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
-            pRootSignature: std::mem::ManuallyDrop::new(Some(rl.root.clone())),
-            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: cs.as_ptr() as *const _, BytecodeLength: cs.len() },
-            ..Default::default()
+        // The worker may have made the device objects too.
+        let (pso, rl) = match crate::pipe_memo::dx::take_built(wgsl, entry, minor) {
+            Some(b) => b,
+            None => compute_pso(&self.ctx, &p).unwrap_or_else(|e| panic!("rt_dx12: {label}: {e}")),
         };
-        // SAFETY: `desc` and the bytecode live through the call.
-        let pso: rhi_dx12::windows::core::Result<ID3D12PipelineState> = unsafe { self.ctx.device.CreateComputePipelineState(&desc) };
-        // The description held one reference to the root signature.
-        drop(std::mem::ManuallyDrop::into_inner(desc.pRootSignature));
-        let pso = pso.unwrap_or_else(|e| panic!("rt_dx12: {label}: CreateComputePipelineState: {e}"));
         self.add_pipe(label, pso, rl, groups, true, 0, None)
     }
 
@@ -1422,7 +1435,11 @@ impl RtGpu for RtDx12 {
     }
 
     fn warm_pipelines(&mut self, jobs: Vec<(String, Vec<crate::pipe_memo::WarmEntry>)>) {
-        crate::pipe_memo::dx::warm(jobs, self.ctx.info.shader_model_minor);
+        crate::pipe_memo::dx::warm(jobs, self.ctx.info.shader_model_minor, Arc::clone(&self.ctx));
+    }
+
+    fn pipelines_ready(&mut self, jobs: &[(String, Vec<crate::pipe_memo::WarmEntry>)]) -> bool {
+        crate::pipe_memo::dx::ready(jobs, self.ctx.info.shader_model_minor)
     }
 
     fn create_blas(&mut self, desc: &BlasDesc) -> Blas {

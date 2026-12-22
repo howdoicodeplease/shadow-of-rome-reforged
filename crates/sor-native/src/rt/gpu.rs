@@ -322,6 +322,14 @@ pub trait RtGpu {
     /// makes the device objects. Returns at once; a backend without it
     /// ignores the call.
     fn warm_pipelines(&mut self, _jobs: Vec<(String, Vec<WarmEntry>)>) {}
+    /// Whether every pipeline `jobs` names (as for [`RtGpu::warm_pipelines`])
+    /// is ready to be made without compiling on the caller's thread: its
+    /// shaders done and, where the backend makes them on the worker too, its
+    /// device objects. Never waits. A backend with nothing to wait for says
+    /// true.
+    fn pipelines_ready(&mut self, _jobs: &[(String, Vec<WarmEntry>)]) -> bool {
+        true
+    }
 
     fn create_blas(&mut self, desc: &BlasDesc) -> Blas;
     /// True when [`RtGpu::create_micromap`] can make micromaps.

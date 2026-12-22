@@ -1277,6 +1277,10 @@ impl RtGpu for RtVk {
         self.add_pipeline(label, pipe, sets, c.groups.clone(), d.vertex_stride)
     }
 
+    fn pipelines_ready(&mut self, jobs: &[(String, Vec<crate::pipe_memo::WarmEntry>)]) -> bool {
+        crate::pipe_memo::warm_failed() || jobs.iter().all(|(src, es)| es.iter().all(|e| COMPILED.ready(compiled_key(src, &warm_entries(*e)))))
+    }
+
     fn warm_pipelines(&mut self, jobs: Vec<(String, Vec<crate::pipe_memo::WarmEntry>)>) {
         let mut todo = Vec::new();
         for (src, es) in jobs {

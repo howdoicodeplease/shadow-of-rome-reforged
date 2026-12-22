@@ -63,6 +63,13 @@ impl<T> Memo<T> {
         self.slot(key).get_or_init(|| make().map(Arc::new)).clone()
     }
 
+    /// `key` has a result (made, not being made). Never waits.
+    pub(crate) fn ready(&self, key: u64) -> bool {
+        let map = self.map.get_or_init(|| Mutex::new(HashMap::new()));
+        let slot = map.lock().unwrap_or_else(|p| p.into_inner()).get(&key).cloned();
+        slot.is_some_and(|s| s.get().is_some())
+    }
+
     /// `key` has a result or is being computed.
     pub(crate) fn known(&self, key: u64) -> bool {
         let map = self.map.get_or_init(|| Mutex::new(HashMap::new()));
@@ -95,20 +102,39 @@ pub use sor_native::rt::gpu::WarmEntry;
 /// Runs `job` for each (source, entry) on one worker thread, in order (the
 /// first are needed first). Errors are left in the memo for the caller that
 /// asks for that pipeline, which panics with them as it always did.
-pub(crate) fn spawn_warm(label: &'static str, jobs: Vec<(Arc<str>, WarmEntry)>, job: impl Fn(&str, WarmEntry) + Send + 'static) {
+/// A warm-up job panicked (see [`spawn_warm`]).
+static WARM_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a warm-up job failed: callers waiting on the worker stop waiting.
+pub(crate) fn warm_failed() -> bool {
+    WARM_FAILED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Returns whether the thread started (false: no jobs, `SOR_PIPE_WARM=0` or
+/// no thread).
+pub(crate) fn spawn_warm(label: &'static str, jobs: Vec<(Arc<str>, WarmEntry)>, job: impl Fn(&str, WarmEntry) + Send + 'static) -> bool {
     if jobs.is_empty() || std::env::var("SOR_PIPE_WARM").is_ok_and(|v| v == "0") {
-        return;
+        return false;
     }
     let spawned = std::thread::Builder::new().name(format!("{label} warm")).spawn(move || {
         let t0 = std::time::Instant::now();
         let n = jobs.len();
         for (src, e) in jobs {
-            job(&src, e);
+            // A job that panics is noted and skipped: the caller then makes
+            // that pipeline itself (`warm_failed`).
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(&src, e))).is_err() {
+                WARM_FAILED.store(true, std::sync::atomic::Ordering::Release);
+                eprintln!("{label}: a warm-up job failed; that pipeline is made when first used");
+            }
         }
         eprintln!("{label}: {n} pipelines' shaders prepared in the background in {:.1} ms", t0.elapsed().as_secs_f64() * 1000.0);
     });
-    if let Err(e) = spawned {
-        eprintln!("{label}: no warm-up thread ({e}); shaders are made when first used");
+    match spawned {
+        Ok(_) => true,
+        Err(e) => {
+            eprintln!("{label}: no warm-up thread ({e}); shaders are made when first used");
+            false
+        }
     }
 }
 
@@ -152,6 +178,7 @@ pub(crate) mod dx {
     use super::*;
     use rhi_dx12::rt::{self as dxr, GroupLayout};
     use rhi_dx12::shader::{Model, Stage};
+    use rhi_dx12::windows::Win32::Graphics::Direct3D12::ID3D12PipelineState;
 
     /// A pipeline's binding tables and one DXIL blob per entry point (in the
     /// order asked).
@@ -198,8 +225,41 @@ pub(crate) mod dx {
         })
     }
 
-    /// Starts [`prepare`] for the jobs not prepared yet.
-    pub(crate) fn warm(jobs: Vec<(String, Vec<WarmEntry>)>, minor: u8) {
+    /// A compute pipeline's device objects made on the warm-up thread.
+    struct Built(ID3D12PipelineState, dxr::RootLayout);
+    // SAFETY: D3D12 pipeline states and root signatures are free-threaded
+    // COM objects; `Built` only moves them from the warm-up thread to the
+    // render thread (behind `BUILT`'s lock), never used by both at once.
+    unsafe impl Send for Built {}
+
+    /// Compute pipelines made by the warm-up thread, by `prep_key`, until
+    /// `take_built` hands them out.
+    static BUILT: Mutex<Option<HashMap<u64, Built>>> = Mutex::new(None);
+    /// Warm-up jobs still making device objects.
+    static BUILDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// The device objects the warm-up thread made for this compute entry.
+    pub(crate) fn take_built(wgsl: &str, entry: &str, minor: u8) -> Option<(ID3D12PipelineState, dxr::RootLayout)> {
+        let k = prep_key(wgsl, &[(Stage::Compute, entry)], minor);
+        let b = BUILT.lock().unwrap_or_else(|p| p.into_inner()).as_mut()?.remove(&k)?;
+        Some((b.0, b.1))
+    }
+
+    /// Whether every pipeline of `jobs` has its shaders and the warm-up
+    /// thread is done making device objects (see `RtGpu::pipelines_ready`).
+    /// Never waits.
+    pub(crate) fn ready(jobs: &[(String, Vec<WarmEntry>)], minor: u8) -> bool {
+        if warm_failed() {
+            return true;
+        }
+        BUILDING.load(std::sync::atomic::Ordering::Acquire) == 0
+            && jobs.iter().all(|(src, es)| es.iter().all(|e| PREPARED.ready(prep_key(src, &entries(*e), minor))))
+    }
+
+    /// Starts [`prepare`] for the jobs not prepared yet; for compute entries
+    /// it also makes the root signature and pipeline state there (`ctx`),
+    /// so the render thread makes none (`SOR_PT_ASYNC=0`: shaders only).
+    pub(crate) fn warm(jobs: Vec<(String, Vec<WarmEntry>)>, minor: u8, ctx: Arc<rhi_dx12::Context>) {
         let mut todo = Vec::new();
         for (src, es) in jobs {
             let src: Arc<str> = src.into();
@@ -209,9 +269,34 @@ pub(crate) mod dx {
                 }
             }
         }
-        spawn_warm("rt_dx12", todo, move |src, e| {
-            let _ = prepare(src, &entries(e), minor);
+        let objects = sor_native::rt::pt::async_on();
+        let n = todo.len();
+        if objects {
+            BUILDING.fetch_add(n, std::sync::atomic::Ordering::AcqRel);
+        }
+        let started = spawn_warm("rt_dx12", todo, move |src, e| {
+            // Counted down even if this job panics (the thread ends; the
+            // render thread then makes what is left itself).
+            struct Done(bool);
+            impl Drop for Done {
+                fn drop(&mut self) {
+                    if self.0 {
+                        BUILDING.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                    }
+                }
+            }
+            let _done = Done(objects);
+            let p = prepare(src, &entries(e), minor);
+            if let (true, Ok(p), WarmEntry::Compute(c)) = (objects, p.as_ref(), e) {
+                if let Ok(b) = crate::rt_dx12::compute_pso(&ctx, p) {
+                    let k = prep_key(src, &[(Stage::Compute, c)], minor);
+                    BUILT.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert_with(HashMap::new).insert(k, Built(b.0, b.1));
+                }
+            }
         });
+        if objects && !started {
+            BUILDING.fetch_sub(n, std::sync::atomic::Ordering::AcqRel);
+        }
     }
 
     /// `rhi_dx12::rt::compile_entry` with DXC's output kept on disk.
@@ -242,6 +327,24 @@ pub(crate) mod dx {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU32, Ordering};
+
+    #[test]
+    fn memo_ready_only_once_made() {
+        static M: Memo<u32> = Memo::new();
+        assert!(!M.ready(1));
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let h = std::thread::spawn(move || *M.get(1, || {
+            let _ = rx.recv();
+            Ok(5)
+        }).unwrap());
+        while !M.known(1) {
+            std::thread::yield_now();
+        }
+        assert!(!M.ready(1), "being made is not ready");
+        tx.send(()).unwrap();
+        assert_eq!(h.join().unwrap(), 5);
+        assert!(M.ready(1));
+    }
 
     #[test]
     fn memo_computes_once_across_threads() {

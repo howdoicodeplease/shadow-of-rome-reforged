@@ -3259,6 +3259,13 @@ impl GameRt {
         if !self.path_tracing || items.is_empty() {
             return false;
         }
+        // Its pipelines are made once, and only when the worker has their
+        // shaders: until then this frame is not path traced (`pt::async_on`).
+        if self.pt.is_none() && ptm::async_on() && !ptm::ready(gpu) {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| eprintln!("pt: shaders not ready yet; frames are drawn without path tracing until they are"));
+            return false;
+        }
         let Some(f) = self.collect(gpu, target, &items, true) else { return false };
         let Frame { mut lap, t0, size, pfw, pfw_raw, wfp, eye, lights, ambient, draws, stage_calls, model_calls, bank_calls, model_idx, mut st, pt_model_verts, point_lights, .. } = f;
         // Fires flicker in the path tracer too (F1 "Fire flicker").

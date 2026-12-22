@@ -505,15 +505,58 @@ pub mod sources {
 /// on the render thread (1.2-3.2 s in the real game, Dec 21). Cheap to call
 /// again.
 pub fn warm(gpu: &mut dyn RtGpu) {
+    gpu.warm_pipelines(warm_jobs().to_vec());
+}
+
+/// The path tracer's pipelines, as [`warm`] hands them to the backend.
+fn warm_jobs() -> &'static [(String, Vec<super::gpu::WarmEntry>)] {
     use super::gpu::WarmEntry::{Compute, Raster};
-    gpu.warm_pipelines(vec![
-        (sources::gi(), vec![Compute("gi_initial"), Compute("gi_spatial")]),
-        (sources::di(), vec![Compute("di_initial"), Compute("di_spatial")]),
-        (sources::spec(), vec![Compute("spec_main")]),
-        (sources::game(), vec![Raster("vs_pt", "fs_pt"), Raster("vs_pt_full", "fs_pt_comp")]),
-        (sources::sharc(), vec![Compute("sharc_resolve")]),
-        (sources::denoise(), vec![Compute("dn_temporal"), Compute("dn_atrous"), Compute("dn_remod")]),
-    ]);
+    static JOBS: std::sync::OnceLock<Vec<(String, Vec<super::gpu::WarmEntry>)>> = std::sync::OnceLock::new();
+    JOBS.get_or_init(|| {
+        vec![
+            (sources::gi(), vec![Compute("gi_initial"), Compute("gi_spatial")]),
+            (sources::di(), vec![Compute("di_initial"), Compute("di_spatial")]),
+            (sources::spec(), vec![Compute("spec_main")]),
+            (sources::game(), vec![Raster("vs_pt", "fs_pt"), Raster("vs_pt_full", "fs_pt_comp")]),
+            (sources::sharc(), vec![Compute("sharc_resolve")]),
+            (sources::denoise(), vec![Compute("dn_temporal"), Compute("dn_atrous"), Compute("dn_remod")]),
+        ]
+    })
+}
+
+/// `SOR_PT_ASYNC` (default on): the path tracer's pipelines are never made
+/// on the render thread while their shaders are still being prepared: until
+/// [`warm`]'s worker is done the frame is drawn without path tracing
+/// (rasterised). `SOR_PT_ASYNC=0`: made when first traced, waiting for the
+/// worker (the old way).
+pub fn async_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // Without the worker (`SOR_PIPE_WARM=0`) nothing would make them.
+    *ON.get_or_init(|| std::env::var("SOR_PT_ASYNC").map_or(true, |v| v.trim() != "0") && std::env::var("SOR_PIPE_WARM").map_or(true, |v| v != "0"))
+}
+
+/// How long frames go without path tracing waiting for the worker before
+/// the render thread makes the pipelines itself (once; path tracing never
+/// stays off while it is turned on).
+const WAIT_AT_MOST: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Whether the path tracer's pipelines can be made now without waiting or
+/// compiling (see [`async_on`]); starts the worker if it has not run. After
+/// [`WAIT_AT_MOST`] from the first ask it says yes anyway (the old way, logged).
+pub fn ready(gpu: &mut dyn RtGpu) -> bool {
+    static FIRST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    if gpu.pipelines_ready(warm_jobs()) {
+        *FIRST.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        return true;
+    }
+    let first = *FIRST.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(std::time::Instant::now);
+    if first.elapsed() >= WAIT_AT_MOST {
+        eprintln!("pt: the warm-up worker is not done after {} s; making the path tracer's pipelines on the render thread", WAIT_AT_MOST.as_secs());
+        *FIRST.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        return true;
+    }
+    warm(gpu);
+    false
 }
 
 fn tex(gpu: &mut dyn RtGpu, label: &str, size: [u32; 2], format: Format) -> Image {
