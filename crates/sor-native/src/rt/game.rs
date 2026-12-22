@@ -528,6 +528,8 @@ fn stage_tris<'a>(mesh: &'a StageMesh, strip: &[(u32, u32)], g: u32) -> (Vec<[&'
 struct ModelGeo {
     mesh: ModelMesh,
     tris: Vec<[u32; 3]>,
+    /// `tris` flattened (every draw of the mesh hands these over).
+    indices: Vec<u32>,
 }
 
 /// A texture as the tracer needs it: a small albedo copy and what the
@@ -688,7 +690,7 @@ pub struct GameRt {
     /// The game's textures at full size for the path tracer's prepass.
     albedo: AlbedoStore,
     /// Last frame's skinned world positions per (draw key, occurrence).
-    prev_skinned: HashMap<(u64, u32), Vec<[f32; 3]>>,
+    prev_skinned: HashMap<(u64, u32), std::sync::Arc<Vec<[f32; 3]>>>,
     /// Detailed crowd stand-ins (F1 "Crowd in ray tracing"): bank poses by
     /// id, this frame's people by (instance, j), and each (mesh, pose)'s
     /// geometry in person space, made once.
@@ -1738,7 +1740,8 @@ impl GameRt {
     /// A model mesh the renderer received (each once).
     pub fn add_model_mesh(&mut self, key: MeshKey, mesh: &ModelMesh) {
         let tris = reference::strip_indices_continuous(mesh);
-        self.models.insert(key, std::sync::Arc::new(ModelGeo { mesh: mesh.clone(), tris }));
+        let indices = tris.iter().flatten().copied().collect();
+        self.models.insert(key, std::sync::Arc::new(ModelGeo { mesh: mesh.clone(), tris, indices }));
         // The key's vertices may have changed: its skinned draws go.
         self.skin_cache.retain(|_, e| e.2 != key);
     }
@@ -2356,7 +2359,11 @@ impl GameRt {
         let mut pt_model_verts: Vec<PtVertex> = Vec::new();
         let mut point_lights: Vec<RtLight> = Vec::new();
         let mut skinned_seen: HashMap<u64, u32> = HashMap::new();
-        let mut skinned_now: HashMap<(u64, u32), Vec<[f32; 3]>> = HashMap::new();
+        let mut skinned_now: HashMap<(u64, u32), std::sync::Arc<Vec<[f32; 3]>>> = HashMap::new();
+        // Prepass vertices of the model draws (and water), made after the
+        // loop in this order; `idx_total` counts their indices meanwhile.
+        let mut vjobs: Vec<VJob> = Vec::new();
+        let mut idx_total: u32 = 0;
         // Skinning (and the game's vertex light for the path tracer) is
         // most of the CPU cost with hundreds of model parts (the detailed
         // crowd): done up front on several threads, used in order below.
@@ -2480,12 +2487,14 @@ impl GameRt {
                         // scalp showed through the hair as a skin patch).
                         let blend_cut = !opaque_blend_old() && cutout_prepass_on() && matches!(d.material.blend, Blend::Alpha) && d.material.alpha_ref.is_some() && d.material.tcc && crowd_hint(d).is_none();
                         let opaque_blend = matches!(d.material.blend, Blend::Opaque) || blend_cut;
-                        let Some(geo) = self.models.get(&d.mesh) else { continue };
+                        // Shared (the vertex jobs below keep it).
+                        let Some(geo) = self.models.get(&d.mesh).map(std::sync::Arc::clone) else { continue };
                         if geo.tris.is_empty() {
                             continue;
                         }
+                        let geo = &geo;
                         let sk = skinned.next().expect("skinned above, same order");
-                        let (rv, pv, lit): (&[RtVertex], &[PreVertex], &[[u8; 4]]) = (&sk.0, &sk.1, &sk.2);
+                        let (rv, pv): (&[RtVertex], &[PreVertex]) = (&sk.0, &sk.1);
                         if let Some((pose, place)) = crowd_hint(d) {
                             if !opaque_blend {
                                 continue;
@@ -2583,9 +2592,9 @@ impl GameRt {
                             }
                             eprintln!("rt debug: first model part {:?}..{:?}, eye {:?}, lights {:?}", lo, hi, eye, lights);
                         }
-                        let indices: Vec<u32> = geo.tris.iter().flatten().copied().collect();
+                        let indices: &[u32] = &geo.indices;
                         if debug2 && st.frames % 60 == 1 {
-                            eprintln!("rt debug2: model {:#x} part {}: {}", mesh_word(d.mesh), d.part.part, tri_report(&|i| rv[i as usize].pos, &indices, 150.0));
+                            eprintln!("rt debug2: model {:#x} part {}: {}", mesh_word(d.mesh), d.part.part, tri_report(&|i| rv[i as usize].pos, indices, 150.0));
                         }
                         let ntris = geo.tris.len() as u64;
                         let tex = match d.material.texture {
@@ -2603,12 +2612,12 @@ impl GameRt {
                         if opaque_blend {
                             let key = hash64(&[d.part.instance as u64, d.part.part as u64, mesh_word(d.mesh), 0x4d4f]);
                             let opaque = self.tuning.force_opaque || cutout_free;
-                            let micromap = if opaque { None } else { self.micromap_for(gpu, hash64(&[mesh_word(d.mesh), d.part.part as u64]), tex, rv, &indices) };
+                            let micromap = if opaque { None } else { self.micromap_for(gpu, hash64(&[mesh_word(d.mesh), d.part.part as u64]), tex, rv, indices) };
                             self.scene.set_dynamic(
                                 key,
                                 &RtMesh {
                                     vertices: rv,
-                                    indices: &indices,
+                                    indices,
                                     opaque,
                                     micromap,
                                 },
@@ -2619,8 +2628,10 @@ impl GameRt {
                             });
                         }
                         if opaque_blend && d.program != ModelProgram::Unlit {
-                            let base = if pt { pt_model_verts.len() } else { model_verts.len() } as u32;
-                            let first = model_idx.len() as u32;
+                            // The vertices are made after the loop (on the
+                            // pool, `vjobs`); their indices land here.
+                            let first = idx_total;
+                            idx_total += indices.len() as u32;
                             let mut pad = [0.0; 40];
                             if pt {
                                 let key = hash64(&[d.part.instance as u64, d.part.part as u64, mesh_word(d.mesh), 0x4d4f]);
@@ -2630,24 +2641,16 @@ impl GameRt {
                                 // Last frame's skinned positions when the
                                 // same draw had the same vertex count, else
                                 // the current ones (camera motion only).
-                                let prev = self.prev_skinned.get(&(key, occ)).filter(|p| p.len() == pv.len());
+                                let prev = self.prev_skinned.get(&(key, occ)).filter(|p| p.len() == pv.len()).map(std::sync::Arc::clone);
                                 // The game's own light on each vertex (its
                                 // character lights), the fill that keeps
                                 // characters lit like the PS2 indoors.
-                                pt_model_verts.extend(pv.iter().enumerate().map(|(i, v)| PtVertex {
-                                    pos: v.pos,
-                                    normal: v.normal,
-                                    uv: v.uv,
-                                    prev: prev.map_or(v.pos, |p| p[i]),
-                                    color: lit.get(i).copied().unwrap_or([255; 4]),
-                                }));
-                                skinned_now.insert((key, occ), pv.iter().map(|v| v.pos).collect());
+                                vjobs.push(VJob::Pt { sk: std::sync::Arc::clone(&sk), geo: std::sync::Arc::clone(geo), prev, key: (key, occ) });
                                 pad = self.pt_pad(tex, false);
                                 pad[1] = if fill_on { 0.5 } else { 0.0 };
                             } else {
-                                model_verts.extend(pv.iter().enumerate().map(|(i, v)| PreVertex { color: lit.get(i).copied().unwrap_or([128; 4]), ..*v }));
+                                vjobs.push(VJob::Pre { sk: std::sync::Arc::clone(&sk), geo: std::sync::Arc::clone(geo) });
                             }
-                            model_idx.extend(indices.iter().map(|i| i + base));
                             model_calls.push((draws.len() as u32, first, indices.len() as u32));
                             self.cut_pad(&d.material, tex, &mut pad);
                             draws.push(PreDraw {
@@ -2674,8 +2677,8 @@ impl GameRt {
                     if local.is_empty() {
                         continue;
                     }
-                    let base = model_verts.len() as u32;
-                    let first = model_idx.len() as u32;
+                    let mut wverts: Vec<PreVertex> = Vec::with_capacity(local.len());
+                    let first = idx_total;
                     for t in local.chunks_exact(3) {
                         let w: [[f32; 3]; 3] = std::array::from_fn(|i| {
                             let h = xform(&model, [t[i][0], t[i][1], t[i][2], 1.0]);
@@ -2686,11 +2689,13 @@ impl GameRt {
                         let e2 = [w[2][0] - w[0][0], w[2][1] - w[0][1], w[2][2] - w[0][2]];
                         let n = crate::pbr::normalize([e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]]);
                         for p in w {
-                            model_verts.push(PreVertex { pos: p, normal: n, uv: [0.0; 2], color: [128; 4] });
+                            wverts.push(PreVertex { pos: p, normal: n, uv: [0.0; 2], color: [128; 4] });
                         }
                     }
-                    let n = model_verts.len() as u32 - base;
-                    model_idx.extend(base..base + n);
+                    let n = wverts.len() as u32;
+                    idx_total += n;
+                    // In order with the model draws' vertices (`vjobs`).
+                    vjobs.push(VJob::Ready { verts: wverts, idx: (0..n).collect() });
                     model_calls.push((draws.len() as u32, first, n));
                     draws.push(PreDraw {
                         model: identity,
@@ -2821,6 +2826,39 @@ impl GameRt {
         if let Some(l) = dumped {
             l.write(self.dynl.lights(), eye);
         }
+        // The prepass vertices: built on the pool (`SOR_RT_PAR_DRAWS`),
+        // joined in draw order, so the buffers are the same either way.
+        let at = std::time::Instant::now();
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 8);
+        let built: Vec<VOut> = if par_draws_on() && crate::pool::on() && threads > 1 && vjobs.len() >= 16 {
+            crate::pool::global().try_map(vjobs, threads, run_vjob).expect("rt prepass vertex pool")
+        } else {
+            vjobs.into_iter().map(run_vjob).collect()
+        };
+        for o in built {
+            let base = match &o.verts {
+                VVerts::Pre(v) => {
+                    let b = model_verts.len() as u32;
+                    model_verts.extend_from_slice(v);
+                    b
+                }
+                VVerts::Pt(v) => {
+                    let b = pt_model_verts.len() as u32;
+                    pt_model_verts.extend_from_slice(v);
+                    b
+                }
+            };
+            let idx: &[u32] = match &o.idx {
+                VIdx::Mesh(g) => &g.indices,
+                VIdx::Own(v) => v,
+            };
+            model_idx.extend(idx.iter().map(|i| i + base));
+            if let Some((k, p)) = o.now {
+                skinned_now.insert(k, p);
+            }
+        }
+        debug_assert_eq!(model_idx.len() as u32, idx_total);
+        step_since("prepass-vertices", at);
         if pt {
             self.prev_skinned = skinned_now;
         }
@@ -3990,6 +4028,71 @@ fn cpu_parts_frame() {
 /// A model draw's skinned vertices: ray tracing, prepass, and the game's
 /// light on each (empty without the path tracer's fill).
 type Skinned = (Vec<RtVertex>, Vec<PreVertex>, Vec<[u8; 4]>);
+
+/// One draw's prepass vertices to make (after the per-draw loop, on the
+/// pool): a skinned model part for the hybrid prepass or the path tracer
+/// (with last frame's positions), or water already made.
+enum VJob {
+    Pre { sk: std::sync::Arc<Skinned>, geo: std::sync::Arc<ModelGeo> },
+    Pt { sk: std::sync::Arc<Skinned>, geo: std::sync::Arc<ModelGeo>, prev: Option<std::sync::Arc<Vec<[f32; 3]>>>, key: (u64, u32) },
+    Ready { verts: Vec<PreVertex>, idx: Vec<u32> },
+}
+
+/// A [`VOut`]'s indices: its mesh's, or its own (water).
+enum VIdx {
+    Mesh(std::sync::Arc<ModelGeo>),
+    Own(Vec<u32>),
+}
+
+enum VVerts {
+    Pre(Vec<PreVertex>),
+    Pt(Vec<PtVertex>),
+}
+
+/// A [`VJob`]'s vertices, its indices (from 0) and, for the path tracer,
+/// this frame's positions for next frame's motion vectors.
+struct VOut {
+    verts: VVerts,
+    idx: VIdx,
+    now: Option<((u64, u32), std::sync::Arc<Vec<[f32; 3]>>)>,
+}
+
+/// Makes a [`VJob`]'s vertices, as the per-draw loop made them inline.
+fn run_vjob(j: VJob) -> VOut {
+    match j {
+        VJob::Pre { sk, geo } => {
+            let (pv, lit) = (&sk.1, &sk.2);
+            let verts = pv.iter().enumerate().map(|(i, v)| PreVertex { color: lit.get(i).copied().unwrap_or([128; 4]), ..*v }).collect();
+            VOut { verts: VVerts::Pre(verts), idx: VIdx::Mesh(geo), now: None }
+        }
+        VJob::Pt { sk, geo, prev, key } => {
+            let (pv, lit) = (&sk.1, &sk.2);
+            let prev = prev.as_deref();
+            let verts = pv
+                .iter()
+                .enumerate()
+                .map(|(i, v)| PtVertex {
+                    pos: v.pos,
+                    normal: v.normal,
+                    uv: v.uv,
+                    prev: prev.map_or(v.pos, |p| p[i]),
+                    color: lit.get(i).copied().unwrap_or([255; 4]),
+                })
+                .collect();
+            let now = std::sync::Arc::new(pv.iter().map(|v| v.pos).collect());
+            VOut { verts: VVerts::Pt(verts), idx: VIdx::Mesh(geo), now: Some((key, now)) }
+        }
+        VJob::Ready { verts, idx } => VOut { verts: VVerts::Pre(verts), idx: VIdx::Own(idx), now: None },
+    }
+}
+
+/// `SOR_RT_PAR_DRAWS`, on by default: the prepass vertices of the frame's
+/// model draws are made on the pool. `=0`: one after another on the render
+/// thread (same buffers).
+fn par_draws_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOR_RT_PAR_DRAWS").map_or(true, |v| v.trim() != "0"))
+}
 
 /// Skins one draw (and lights it when `fill`).
 fn skin_all(d: &ModelDraw, g: &ModelGeo, fill: bool) -> Skinned {
