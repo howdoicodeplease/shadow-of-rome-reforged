@@ -1907,6 +1907,7 @@ impl GameRt {
     }
 
     fn material(&mut self, tex: Option<u64>, level: bool, shiny: bool) -> (PbrId, f32, f32) {
+        let _t = PartTimer::start(4);
         let Some(id) = tex else { return (PbrId(0), 0.8, 0.0) };
         let key = id ^ if level { KEY_LEVEL } else { 0 } ^ if shiny { KEY_SHINY } else { 0 };
         let info = self.textures.get(&id);
@@ -2455,7 +2456,18 @@ impl GameRt {
         };
         cpu_part(1, &mut lap);
         let mut dumped = dump::due(self.dynl.lights().area).then(dump::Level::default);
+        // SOR_RENDER_STATS: the loop's time by kind of item (models, level,
+        // water), each kind's from its start to the next item's.
+        let mut part_at: Option<(usize, std::time::Instant)> = None;
         for c in items {
+            draw_part_flush(&mut part_at);
+            if stats_on() {
+                part_at = Some((match c {
+                    Collected::Models(_) => 0,
+                    Collected::Stage(_) => 1,
+                    _ => 2,
+                }, std::time::Instant::now()));
+            }
             match c {
                 Collected::Models(set) => {
                     // Only skinned models (characters, animals) cast shadow
@@ -2613,6 +2625,7 @@ impl GameRt {
                             let key = hash64(&[d.part.instance as u64, d.part.part as u64, mesh_word(d.mesh), 0x4d4f]);
                             let opaque = self.tuning.force_opaque || cutout_free;
                             let micromap = if opaque { None } else { self.micromap_for(gpu, hash64(&[mesh_word(d.mesh), d.part.part as u64]), tex, rv, indices) };
+                            let _t = PartTimer::start(5);
                             self.scene.set_dynamic(
                                 key,
                                 &RtMesh {
@@ -2823,9 +2836,11 @@ impl GameRt {
                 }
             }
         }
+        draw_part_flush(&mut part_at);
         if let Some(l) = dumped {
             l.write(self.dynl.lights(), eye);
         }
+        let vertex_at = stats_on().then(std::time::Instant::now);
         // The prepass vertices: built on the pool (`SOR_RT_PAR_DRAWS`),
         // joined in draw order, so the buffers are the same either way.
         let at = std::time::Instant::now();
@@ -2866,6 +2881,9 @@ impl GameRt {
         self.crowd_poses = poses;
         if draws.is_empty() {
             return None;
+        }
+        if let Some(t) = vertex_at {
+            draw_part_add(3, t);
         }
         cpu_part(2, &mut lap);
         Some(Frame {
@@ -3993,12 +4011,67 @@ fn omm_count(i: usize) {
     OMM_STATS[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// `SOR_RENDER_STATS`, read once.
+fn stats_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("SOR_RENDER_STATS").is_some())
+}
+
+/// The per-draw loop's time (SOR_RENDER_STATS, printed with the CPU
+/// parts): model items, level items, water and the rest, the prepass
+/// vertex jobs, and inside those material look-ups and the scene's
+/// dynamic meshes + instances.
+static DRAW_PARTS: std::sync::Mutex<[f64; 6]> = std::sync::Mutex::new([0.0; 6]);
+
+fn draw_part_add(i: usize, since: std::time::Instant) {
+    let ms = since.elapsed().as_secs_f64() * 1000.0;
+    if let Ok(mut p) = DRAW_PARTS.lock() {
+        p[i] += ms;
+    }
+}
+
+fn draw_part_flush(at: &mut Option<(usize, std::time::Instant)>) {
+    if let Some((i, t)) = at.take() {
+        draw_part_add(i, t);
+    }
+}
+
+/// Adds the time until it is dropped to a `DRAW_PARTS` entry (nothing
+/// without SOR_RENDER_STATS).
+struct PartTimer(usize, Option<std::time::Instant>);
+
+impl PartTimer {
+    fn start(i: usize) -> PartTimer {
+        PartTimer(i, stats_on().then(std::time::Instant::now))
+    }
+}
+
+impl Drop for PartTimer {
+    fn drop(&mut self) {
+        if let Some(t) = self.1 {
+            draw_part_add(self.0, t);
+        }
+    }
+}
+
 fn cpu_parts_frame() {
     let Ok(mut p) = CPU_PARTS.lock() else { return };
     p.1 += 1;
     if p.1 >= 60 {
         if std::env::var_os("SOR_RENDER_STATS").is_some() {
             let n = p.1 as f64;
+            if let Ok(mut d) = DRAW_PARTS.lock() {
+                eprintln!(
+                    "ray tracing draws ms/frame: models {:.2} level {:.2} water/other {:.2} prepass vertices {:.2} (inside: materials {:.2}, dynamic meshes + instances {:.2})",
+                    d[0] / n,
+                    d[1] / n,
+                    d[2] / n,
+                    d[3] / n,
+                    d[4] / n,
+                    d[5] / n
+                );
+                *d = [0.0; 6];
+            }
             eprintln!(
                 "ray tracing cpu ms/frame: setup {:.2} skinning {:.2} draws {:.2} build {:.2} rest {:.2}",
                 p.0[0] / n,
