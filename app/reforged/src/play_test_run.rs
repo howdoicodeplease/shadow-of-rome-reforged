@@ -196,6 +196,9 @@ struct AfterLoad {
     first: Option<Frame>,
     dark: Option<(Frame, Vec<usize>)>,
     reported: bool,
+    /// Pictures checked since (slow machines take seconds per picture
+    /// right after a load).
+    pics: u32,
 }
 
 pub(super) struct Child {
@@ -242,6 +245,7 @@ pub(super) struct Child {
     /// first pictures are the load itself, not something a player sees
     /// in the game's own flow).
     grace_tick: u64,
+    grace_pics: u32,
     /// A finding that wants the picture of this moment (stuck).
     pending: Option<(String, String)>,
 }
@@ -326,6 +330,7 @@ impl Child {
             hunt: false,
             shot_n: 0,
             grace_tick: 0,
+            grace_pics: 0,
             pending: None,
         })
     }
@@ -574,6 +579,7 @@ impl Game {
                 }
                 // A load: watched like one.
                 t.grace_tick = self.ticks + 10;
+                t.grace_pics = 3;
                 t.after = None;
                 t.was_playing = false;
                 t.recent.clear();
@@ -841,6 +847,10 @@ impl Game {
                         let gpu = if p.gpu.is_empty() { "n/a".to_string() } else { format!("{:.2}", p.gpu.iter().sum::<f32>() / p.gpu.len() as f32) };
                         let worst = p.shown.iter().copied().fold(0f32, f32::max);
                         let api = std::env::var("SOR_PLAY_TEST_API").unwrap_or_default();
+                        let api = match self.gpu.as_ref() {
+                            Some(g) => format!("{api} {}x{} {}", g.config.width, g.config.height, self.display.mode.name()),
+                            None => api,
+                        };
                         t.log(&format!(
                             "perf\t{r}\t{}\t{api}\tarea 0x{:x}\tfps {fps:.1}\t1% low {low:.1}\t0.1% low {low01:.1}\tpass {}\tgame frames/s {game:.1}\tgame 1% low {glow:.1}\tgame 0.1% low {glow01:.1}\tGPU ms {gpu}\tworst frame {worst:.1} ms\t{:.0} s",
                             p.label,
@@ -958,11 +968,14 @@ impl Game {
         if t.phase != Phase::Run && t.phase != Phase::Next {
             return;
         }
-        let playing = now.playing() && ticks >= t.grace_tick;
+        if t.grace_pics > 0 {
+            t.grace_pics -= 1;
+        }
+        let playing = now.playing() && ticks >= t.grace_tick && t.grace_pics == 0;
         // A load or cutscene just ended: watch the next seconds.
         if playing && !t.was_playing {
             let what = format!("area 0x{:x} scene {}", now.area, now.scene);
-            t.after = Some(AfterLoad { since: t.t(), what, first: None, dark: None, reported: false });
+            t.after = Some(AfterLoad { since: t.t(), what, first: None, dark: None, reported: false, pics: 0 });
             t.recent.clear();
         }
         t.was_playing = playing;
@@ -985,8 +998,12 @@ impl Game {
         let at = f.at;
         // Black / one colour.
         let just_in = t.after.as_ref().map(|a| at - a.since);
+        let early = t.after.as_ref().is_some_and(|a| a.pics < 4 || at - a.since < 2.5);
+        if let Some(a) = t.after.as_mut() {
+            a.pics += 1;
+        }
         if f.mean < 3.0 && f.black > 0.97 && t.limiter.ok("black", at) {
-            if just_in.is_some_and(|s| s < 2.5) {
+            if early {
                 // The first pictures after a load: the game may still be
                 // fading in from black (counted, said once).
                 t.check(false, "BLACK FIRST PICTURE", &format!("whole picture black {:.2} s after the load ended ({} picture)", just_in.unwrap_or(0.0), f.src), Some(&f));

@@ -630,7 +630,7 @@ fn write_index(out: &Path, apis: &[String], routes: &[Route], took: Duration) ->
     let _ = write!(h, "<h1>Play test</h1><p class=\"d\">Real game, {} API(s), took {:.0} min. Frames per second are from the real exe in these areas, with no picture read-backs during the timed windows.</p>", apis.len(), took.as_secs_f64() / 60.0);
     let mut summary = String::new();
     // Fps table across APIs.
-    let _ = write!(h, "<h2>Frames per second</h2><table><tr><th>API</th><th>Where</th><th>Area</th><th>fps</th><th>1% low</th><th>0.1% low</th><th>Both lows over 60</th><th>Game frames/s</th><th>Game 1% low</th><th>Game 0.1% low</th><th>GPU ms</th><th>Worst frame</th></tr>");
+    let _ = write!(h, "<h2>Frames per second</h2><table><tr><th>API, window size, display mode</th><th>Where</th><th>Area</th><th>fps</th><th>1% low</th><th>0.1% low</th><th>Both lows over 60</th><th>Game frames/s</th><th>Game 1% low</th><th>Game 0.1% low</th><th>GPU ms</th><th>Worst frame</th></tr>");
     for api in apis {
         let dir = out.join(api);
         let (res, _) = read_progress(&dir.join("progress.txt"));
@@ -640,7 +640,7 @@ fn write_index(out: &Path, apis: &[String], routes: &[Route], took: Duration) ->
                 let _ = write!(
                     h,
                     "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td class=\"{}\">{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
-                    esc(api),
+                    esc(p.get(1).map_or(api.as_str(), |s| s.as_str())),
                     esc(p.first().map_or("", |s| s.as_str())),
                     esc(&cell("area")),
                     esc(&cell("fps")),
