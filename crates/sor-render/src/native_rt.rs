@@ -594,6 +594,36 @@ impl Renderer {
         ran
     }
 
+    /// A load is starting (a loading screen, a snapshot load): NGX for
+    /// DLSS and for Ray Reconstruction start now, while nothing moves, not
+    /// on the first frame of play. Driver work only: no picture or game
+    /// state changes. `SOR_RT_PREWARM=0`: off.
+    pub fn prewarm(&mut self) {
+        if std::env::var("SOR_RT_PREWARM").is_ok_and(|v| v.trim() == "0") {
+            return;
+        }
+        let t0 = std::time::Instant::now();
+        let mut did: Vec<&str> = Vec::new();
+        if self.dlss_prewarm() {
+            did.push("DLSS");
+        }
+        let rr = self.scene.rt_frame.path_tracing && self.scene.rt_frame.ray_reconstruction;
+        if let (true, Some(host)) = (rr, self.scene.rt.as_mut()) {
+            let host = &mut **host;
+            let started = match &mut host.gpu {
+                RtBe::Vk(g) => host.pt.start(g),
+                #[cfg(windows)]
+                RtBe::Dx(g) => std::env::var("SOR_RR_DX12").map_or(true, |v| v != "0") && host.pt.start(g),
+            };
+            if started {
+                did.push("ray reconstruction");
+            }
+        }
+        if !did.is_empty() {
+            eprintln!("prewarm: {} started during the load in {:.1} ms", did.join(" and "), t0.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+
     /// Traces this frame's collected items and composites the result into
     /// the frame buffer most of them were drawn to.
     pub(crate) fn rt_run(&mut self, enc: &mut gpu::CommandEncoder, b: &mut Batch) {
@@ -694,7 +724,10 @@ impl Renderer {
             0
         };
         let zpsm = d.psm;
+        let tick = self.taa.ticks;
         let host = &mut **self.scene.rt.as_mut().expect("enabled");
+        // Real frames, for holding RR back on one-frame sizes.
+        host.pt.note_tick(tick);
         let mut ran = false;
         let mut signal = None;
         #[cfg(windows)]

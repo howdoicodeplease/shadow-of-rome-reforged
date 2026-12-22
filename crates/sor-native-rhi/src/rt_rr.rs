@@ -145,6 +145,11 @@ impl PtRrVk {
         Ok(PtRrVk { features: Vec::new(), made: 0, sdk, _ctx: ctx.clone() })
     }
 
+    /// Whether a feature for render size `size` exists.
+    pub fn has(&self, size: [u32; 2]) -> bool {
+        self.features.iter().any(|f| f.render_size() == size)
+    }
+
     /// Records RR over `outputs` (after [`GameRt::render_pt`]) into
     /// `denoised` (Rgba16Float, storage, the outputs' size, made by `rt`),
     /// in `rt`'s open batch. Then `GameRt::composite_pt(.., Some(denoised))`.
@@ -244,6 +249,11 @@ impl PtRrDx12 {
         Ok(PtRrDx12 { features: Vec::new(), made: 0, sdk, _ctx: ctx.clone() })
     }
 
+    /// Whether a feature for render size `size` exists.
+    pub fn has(&self, size: [u32; 2]) -> bool {
+        self.features.iter().any(|f| f.render_size() == size)
+    }
+
     /// As [`PtRrVk::denoise`], on the Direct3D 12 tracer.
     pub fn denoise(&mut self, rt: &mut RtDx12, outputs: &PtOutputs, denoised: g::Image, frame: &RrFrameInfo) -> Result<(), String> {
         let size = outputs.size;
@@ -312,6 +322,17 @@ pub enum RrBe {
     Dx(PtRrDx12),
 }
 
+impl RrBe {
+    /// Whether a feature for render size `size` exists.
+    pub fn has(&self, size: [u32; 2]) -> bool {
+        match self {
+            RrBe::Vk(r) => r.has(size),
+            #[cfg(windows)]
+            RrBe::Dx(r) => r.has(size),
+        }
+    }
+}
+
 /// A ray tracing backend RR runs on ([`RtVk`], and `RtDx12` on Windows).
 pub trait RrHost: RtGpu {
     /// Starts NGX for RR on this backend's device.
@@ -371,6 +392,11 @@ pub struct PtDenoiser {
     last: Option<Instant>,
     /// RR denoised the previous frame (if not, its history is stale).
     was_active: bool,
+    /// The game frame being traced (`note_tick`), and the render sizes
+    /// that wait to be wanted on a few frames before a feature is made
+    /// for them (`crate::settle`); None = no ticks known, made at once.
+    tick: Option<u64>,
+    settle: crate::settle::Settle<[u32; 2]>,
 }
 
 impl PtDenoiser {
@@ -381,6 +407,11 @@ impl PtDenoiser {
     /// Why RR is not used, once it failed (stays failed).
     pub fn unavailable(&self) -> Option<&str> {
         self.unavailable.as_deref()
+    }
+
+    /// The game frame (real frames only) the next `render` traces.
+    pub fn note_tick(&mut self, tick: u64) {
+        self.tick = Some(tick);
     }
 
     /// Whether RR denoised the last frame.
@@ -413,6 +444,18 @@ impl PtDenoiser {
                 Ok(r) => self.rr = Some(r),
                 Err(e) => return self.fail(gpu, e),
             }
+        }
+        // A size only seen on one frame (the full-resolution first frame
+        // after a load) gets the path tracer's own denoiser, not a feature
+        // of its own (crate::settle).
+        let has = self.rr.as_ref().is_some_and(|r| r.has(outputs.size));
+        if !has {
+            if let Some(t) = self.tick {
+                if !self.settle.ready(outputs.size, t, crate::settle::stable_frames()) {
+                    return None;
+                }
+            }
+            self.settle.made(outputs.size);
         }
         let out = match self.out.filter(|&i| gpu.image_size(i) == outputs.size) {
             Some(i) => i,
@@ -463,6 +506,25 @@ impl PtDenoiser {
             gpu.drop_rr(rr);
         }
         None
+    }
+
+    /// Starts NGX for RR ahead of the first frame that wants it (a
+    /// loading screen): that frame then only makes its feature. Nothing
+    /// is drawn. Returns whether RR was started now.
+    pub fn start<G: RrHost>(&mut self, gpu: &mut G) -> bool {
+        if self.rr.is_some() || self.unavailable.is_some() {
+            return false;
+        }
+        match gpu.start_rr() {
+            Ok(r) => {
+                self.rr = Some(r);
+                true
+            }
+            Err(e) => {
+                self.fail(gpu, e);
+                false
+            }
+        }
     }
 
     /// Frees the denoised image and RR.

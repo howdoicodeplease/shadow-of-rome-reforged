@@ -233,6 +233,9 @@ pub(crate) struct Taa {
     /// PS2-shaped buffer) and back does not remake it each time: making
     /// one stalls for up to seconds. `SOR_DLSS_SIZES=1`: one feature only.
     pub(crate) dlss_spare: Option<sor_upscale::Dlss>,
+    /// DLSS sizes waiting to last a few game frames before a feature is
+    /// made for them (`sor_native_rhi::settle`; TAA meanwhile).
+    dlss_settle: sor_native_rhi::settle::Settle<([u32; 2], [u32; 2], i32)>,
     pub(crate) fsr: Option<sor_upscale::ffx::Fsr>,
     pub(crate) xess: Option<sor_upscale::xess::Xess>,
     dlss_out: Option<(gpu::Texture, gpu::TextureView)>,
@@ -926,7 +929,7 @@ impl Renderer {
                 self.taa.real_copies as f64
             }
         };
-        if self.taa.vendor() {
+        if self.taa.vendor() && !self.dlss_settling(size, plan.as_ref()) {
             match self.dlss_resolve(enc, mkey, size, k, plan.as_ref(), now) {
                 Ok(v) => {
                     // DLSS keeps its own history: the sharpened picture is
@@ -1161,6 +1164,51 @@ impl Renderer {
         }
         self.work[0] += 1;
         view
+    }
+
+    /// NGX for DLSS started ahead of the first DLSS frame (`prewarm`).
+    /// Returns whether it was started now; a failure is left for the
+    /// first frame to find and report as before.
+    pub(crate) fn dlss_prewarm(&mut self) -> bool {
+        if self.taa.mode != AntiAliasing::Dlss || !sor_upscale::DLSS_BUILT || self.taa.dlss_sdk.is_some() || self.taa.dlss_error.is_some() {
+            return false;
+        }
+        match sor_upscale::Sdk::new(&self.device) {
+            Ok(s) => {
+                self.taa.dlss_sdk = Some(s);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Whether this frame's DLSS size has no feature yet and has not lasted
+    /// `settle::stable_frames` game frames: then TAA resolves it (the first
+    /// full-resolution frame after a load used to get a feature of its own,
+    /// made and thrown away a frame later). The feature made once it has
+    /// settled starts with its history reset.
+    fn dlss_settling(&mut self, size: (u32, u32), plan: Option<&crate::upscale::Plan>) -> bool {
+        if self.taa.mode != AntiAliasing::Dlss || !sor_upscale::DLSS_BUILT {
+            return false;
+        }
+        let want = match plan {
+            Some(p) => (p.render, p.out, self.taa.quality.ngx()),
+            None => ([size.0, size.1], [size.0, size.1], crate::UpscaleQuality::Native.ngx()),
+        };
+        let have = |d: &Option<sor_upscale::Dlss>| d.as_ref().is_some_and(|d| d.size() == want);
+        if have(&self.taa.dlss) || (dlss_sizes() >= 2 && have(&self.taa.dlss_spare)) {
+            return false;
+        }
+        if self.taa.dlss_settle.ready(want, self.taa.ticks, sor_native_rhi::settle::stable_frames()) {
+            self.taa.dlss_settle.made(want);
+            return false;
+        }
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+            eprintln!("anti-aliasing: DLSS waits for {}x{} -> {}x{} to last (frame {}, TAA meanwhile)", want.0[0], want.0[1], want.1[0], want.1[1], self.frame);
+        }
+        self.taa.reset = true;
+        true
     }
 
     /// DLSS (DLAA) in place of the TAA resolve: same inputs plus the depth

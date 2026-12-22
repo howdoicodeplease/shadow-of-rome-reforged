@@ -30,6 +30,7 @@ pub mod prep_more;
 pub mod prep_shadows;
 pub mod pipe_memo;
 pub mod rt_rr;
+pub mod settle;
 pub mod rt_vk;
 pub mod vk;
 #[cfg(windows)]

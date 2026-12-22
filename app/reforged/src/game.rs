@@ -331,6 +331,9 @@ struct Game {
     /// Tick the game was first seen playing an area uncovered (the card
     /// never stays up over that, see `LOADING_PLAY_TICKS`).
     loading_play_since: Option<u64>,
+    /// A load was on last frame (for starting the upscalers' NGX when one
+    /// begins: `Renderer::prewarm`).
+    loading_was: bool,
     /// Tick the current loading signal began (`LOADING_SIGNAL_TICKS`).
     loading_between_since: Option<u64>,
     /// Octavianus missions skip (`sor_machine::octavian`) and its recap
@@ -707,6 +710,7 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         loading_card: crate::loading_facts::LoadingCard::new(&crate::display::game_folder()),
         loading_alpha: 0.0,
         loading_play_since: None,
+        loading_was: false,
         loading_between_since: None,
         octavian,
         recap: crate::octavian_recap::Recap::new(),
@@ -3368,6 +3372,12 @@ impl Game {
         } else {
             None
         };
+        // A load begins: NGX for DLSS / Ray Reconstruction starts now, on
+        // the render thread, not on the first frame of play.
+        if loading.is_some() && !self.loading_was {
+            gpu.rt.run(|r| r.prewarm());
+        }
+        self.loading_was = loading.is_some();
         let online = self.online.is_some();
         self.loading_card.update(self.display.loading_facts && !online, loading, self.start_card.active(), w, h);
         if let Some((cw, ch, bytes)) = self.loading_card.take_upload() {
@@ -4680,6 +4690,10 @@ impl Game {
         match t.phase {
             0 if waited >= 10.0 && self.gpu.is_some() && self.boot.state == RunState::Running => {
                 let path = t.snapshot.clone();
+                // A snapshot load has no loading screen: start NGX now.
+                if let Some(gpu) = self.gpu.as_mut() {
+                    gpu.rt.run(|r| r.prewarm());
+                }
                 // Every frame from here on, for the play figures and the CSV.
                 self.timing.record = Some(crate::timing::Record::new());
                 match self.load_snapshot(&path) {
