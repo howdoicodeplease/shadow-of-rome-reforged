@@ -907,7 +907,7 @@ impl Game {
         println!("reforged: vsync {} -> {:?}, fps cap {}", self.display.vsync.name(), config.present_mode, self.display.fps_cap);
         let monitor = window.current_monitor().map(|m| m.size()).unwrap_or(window.inner_size());
         let mut settings = Settings::for_display(monitor.width.max(1), monitor.height.max(1));
-        settings.output = Some((config.width, config.height));
+        settings.output = Some(perf_render_size((config.width, config.height)));
         settings.widescreen = self.widescreen;
         self.display.apply_shape(&mut settings, config.width, config.height);
         self.fe.set_aspect(settings.aspect);
@@ -932,8 +932,8 @@ impl Game {
             self.display.mode.name(),
             settings.scale[0],
             settings.scale[1],
-            config.width,
-            config.height
+            settings.output.map_or(config.width, |o| o.0),
+            settings.output.map_or(config.height, |o| o.1)
         );
         let blit = Blit::new(&device, config.format);
         let mut perf = crate::perf_overlay::PerfOverlay::new(&device, config.format);
@@ -4154,7 +4154,7 @@ impl ApplicationHandler for Game {
                     if let Some(f) = gpu.fg.as_mut() {
                         f.resume((gpu.config.width, gpu.config.height));
                     }
-                    let out = Some((gpu.config.width, gpu.config.height));
+                    let out = Some(perf_render_size((gpu.config.width, gpu.config.height)));
                     gpu.set(move |r| r.set_output(out));
                     self.picture = None;
                     // An automatic shape follows the window.
@@ -4680,6 +4680,22 @@ impl PerfTest {
     }
 }
 
+/// The size the renderer draws the picture for: the window's, or with
+/// `SOR_PERF_RENDER_SIZE=WxH` (perf tests only) that size whatever the
+/// window is, so a run on a smaller screen still costs what 4K does (DLSS
+/// output, picture targets and ray tracing at WxH; the present scales it
+/// to the window). Not set: the window's size, as before.
+fn perf_render_size(window: (u32, u32)) -> (u32, u32) {
+    parse_size(std::env::var("SOR_PERF_RENDER_SIZE").ok().as_deref()).unwrap_or(window)
+}
+
+/// `WxH` (both 64..=16384).
+fn parse_size(v: Option<&str>) -> Option<(u32, u32)> {
+    let (w, h) = v?.trim().split_once(['x', 'X'])?;
+    let (w, h): (u32, u32) = (w.trim().parse().ok()?, h.trim().parse().ok()?);
+    ((64..=16384).contains(&w) && (64..=16384).contains(&h)).then_some((w, h))
+}
+
 /// `SOR_PERF_PRESS` (see `PerfTest::presses`).
 fn perf_presses() -> Vec<(u64, u16)> {
     let Ok(v) = std::env::var("SOR_PERF_PRESS") else { return Vec::new() };
@@ -5005,6 +5021,25 @@ impl Travel {
             return false;
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod perf_size_tests {
+    use super::*;
+
+    /// SOR_PERF_RENDER_SIZE: only a sane WxH is taken; else the window's.
+    #[test]
+    fn render_size_parses_and_falls_back() {
+        assert_eq!(parse_size(Some("3840x2160")), Some((3840, 2160)));
+        assert_eq!(parse_size(Some(" 2560 X 1440 ")), Some((2560, 1440)));
+        for bad in ["", "4k", "3840", "0x0", "3840x99999", "-1x2"] {
+            assert_eq!(parse_size(Some(bad)), None, "{bad}");
+        }
+        assert_eq!(parse_size(None), None);
+        if std::env::var_os("SOR_PERF_RENDER_SIZE").is_none() {
+            assert_eq!(perf_render_size((1920, 1080)), (1920, 1080));
+        }
     }
 }
 
