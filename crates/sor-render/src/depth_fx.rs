@@ -405,6 +405,8 @@ impl crate::Renderer {
         let ok = self.atmos.depth_fx.blur(&device, enc, &mut hook, &uni, &v, &depth, Some([&before, &after]), (&dst, out, None));
         drop(hook);
         crate::gpu_prof::mark(&mut self.gprof, enc, "depth fx: lens blur");
+        // A tick's blur is the first thing in its frame.
+        self.gmark_wait(enc);
         if ok { dst } else { v }
     }
 

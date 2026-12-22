@@ -20,6 +20,11 @@ const RING: usize = 3;
 /// One presented frame in this many is timed (without `SOR_GPU_PROF`).
 const EVERY: u64 = 8;
 
+/// The step from a submit in the middle of a frame to the next work: the GPU
+/// may stand idle there until the frame's rest is recorded. Listed, but not
+/// part of the frame's time (in-between frames are paced by that).
+pub(crate) const WAIT: &str = "waiting for the CPU";
+
 /// The last table (see [`gpu_profile_text`]).
 static TEXT: Mutex<String> = Mutex::new(String::new());
 
@@ -139,7 +144,8 @@ impl GpuProf {
                     e.0 += ms(ts[j - 1], ts[j]);
                     e.1 += 1;
                 }
-                let total = ms(ts[0], ts[n - 1]);
+                let idle: f64 = (1..n).filter(|&j| w.labels[j] == WAIT).map(|j| ms(ts[j - 1], ts[j])).sum();
+                let total = ms(ts[0], ts[n - 1]) - idle;
                 self.totals[k] += total;
                 self.frames[k] += 1;
                 let mut f = FRAME_MS.lock().unwrap_or_else(|e| e.into_inner());
@@ -189,6 +195,20 @@ pub(crate) fn mark(prof: &mut Option<GpuProf>, enc: &mut gpu::CommandEncoder, la
 }
 
 impl Renderer {
+    /// After a step whose work is on the queue before the frame's rest is
+    /// recorded (full-screen passes on Direct3D 12, see `fs_hook`): ends its
+    /// time here, and counts what follows until the next work as [`WAIT`].
+    pub(crate) fn gmark_wait(&mut self, enc: &mut gpu::CommandEncoder) {
+        #[cfg(windows)]
+        if self.gprof.as_ref().is_some_and(|p| p.cur.is_some()) && matches!(self.scene.rhi, Some(crate::native_scene::Rhi::Dx12(_))) {
+            let done = std::mem::replace(enc, self.device.create_command_encoder(&Default::default()));
+            self.submit_with_native(done);
+            self.gmark(enc, WAIT);
+        }
+        #[cfg(not(windows))]
+        let _ = enc;
+    }
+
     /// A timestamp in `enc` closing the work recorded since the last mark.
     pub(crate) fn gmark(&mut self, enc: &mut gpu::CommandEncoder, label: &'static str) {
         mark(&mut self.gprof, enc, label);
