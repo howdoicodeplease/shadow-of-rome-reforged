@@ -220,6 +220,9 @@ struct Comp {
     // inside, w 0 = off, else how much lighter characters' textures are taken; xyz highest corner, w exposure.
     room_lo: vec4<f32>,
     room_hi: vec4<f32>,
+    // xy: where the denoised layers hold a pixel's value, from the pixel
+    // (texels): minus the frame's jitter.
+    shift: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> c: Comp;
@@ -283,6 +286,48 @@ fn highlight(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, f0: vec3<f32>, roughness:
     return pbr_d_ggx(n_dot_h, a) * pbr_v_smith(n_dot_l, n_dot_v, a) * pbr_f_schlick(f0, v_dot_h) * n_dot_l;
 }
 
+struct Layers {
+    vis: vec4<f32>,
+    irr: vec3<f32>,
+}
+
+// Shadows, occlusion and bounce light at pixel `p` (prepass depth `pd`).
+// The denoiser averages frames drawn with different jitters texel by texel,
+// so its result sits still while the picture moves by the jitter: read at
+// the shifted spot it moves along. Without that, DLSS/TAA got the same
+// texels every frame there, and soft shadows came out in steps of one
+// render pixel. Bilinear, from taps on the same surface only.
+fn layers_at(p: vec2<i32>, pd: f32) -> Layers {
+    let here = Layers(textureLoad(rt_vis, p, 0), textureLoad(rt_irr, p, 0).rgb);
+    if all(c.shift.xy == vec2<f32>(0.0)) {
+        return here;
+    }
+    let hi = vec2<i32>(textureDimensions(rt_vis)) - vec2<i32>(1);
+    let q = vec2<f32>(p) + c.shift.xy;
+    let q0 = floor(q);
+    let f = q - q0;
+    let n = pbr_oct_decode(textureLoad(pre_normal, p, 0).xy);
+    var vis = vec4<f32>(0.0);
+    var irr = vec3<f32>(0.0);
+    var wsum = 0.0;
+    for (var k = 0; k < 4; k++) {
+        let o = vec2<i32>(k & 1, k >> 1);
+        let t = clamp(vec2<i32>(q0) + o, vec2<i32>(0), hi);
+        let w = select(1.0 - f.x, f.x, o.x == 1) * select(1.0 - f.y, f.y, o.y == 1);
+        let td = textureLoad(pre_depth, t, 0);
+        let tn = pbr_oct_decode(textureLoad(pre_normal, t, 0).xy);
+        if w > 0.0 && td > 0.0 && abs(td - pd) <= pd * 0.02 + 4e-6 && dot(tn, n) > 0.8 {
+            vis += textureLoad(rt_vis, t, 0) * w;
+            irr += textureLoad(rt_irr, t, 0).rgb * w;
+            wsum += w;
+        }
+    }
+    if wsum < 1e-3 {
+        return here;
+    }
+    return Layers(vis / wsum, irr / wsum);
+}
+
 @fragment
 fn fs_comp(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let p = vec2<i32>(pos.xy);
@@ -323,8 +368,9 @@ fn fs_comp(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let flags = u32(c.misc.w);
     let lights = u32(c.misc.z);
 
-    let vis_ao = textureLoad(rt_vis, p, 0);
-    let irr = textureLoad(rt_irr, p, 0).rgb;
+    let layers = layers_at(p, pd);
+    let vis_ao = layers.vis;
+    let irr = layers.irr;
     let refl = textureLoad(rt_refl, p, 0);
     let ao = select(1.0, vis_ao.a, (flags & 2u) != 0u);
     let ao_k = mix(1.0, ao, c.tune0.y);

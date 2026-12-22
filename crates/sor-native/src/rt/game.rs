@@ -467,6 +467,9 @@ struct Comp {
     tune1: [f32; 4],
     room_lo: [f32; 4],
     room_hi: [f32; 4],
+    /// xy: where the denoised layers hold a pixel's value, from the pixel
+    /// (texels): minus the jitter ([`layers_rejitter`]).
+    shift: [f32; 4],
 }
 
 const KIND_MODEL: f32 = 0.5;
@@ -1224,6 +1227,25 @@ fn rt_jitter_on() -> bool {
 fn rr_rejitter() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| rt_jitter_on() && std::env::var("SOR_RR_REJITTER").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Whether the denoised shadows, occlusion and bounce light go on the
+/// picture moved by its jitter. `SOR_RT_REJITTER=0`: not, as before Dec 22
+/// 2026; `SOR_RT_REJITTER=ab:SECONDS`: off and on by the clock (on in odd
+/// stretches of Unix time / SECONDS), to compare both in one run.
+pub fn layers_rejitter() -> bool {
+    static V: std::sync::OnceLock<Result<bool, u64>> = std::sync::OnceLock::new();
+    let v = V.get_or_init(|| {
+        let v = std::env::var("SOR_RT_REJITTER").unwrap_or_default();
+        match v.trim().strip_prefix("ab:").and_then(|s| s.parse::<u64>().ok()).filter(|&s| s > 0) {
+            Some(s) if rt_jitter_on() => Err(s),
+            _ => Ok(rt_jitter_on() && v.trim() != "0"),
+        }
+    });
+    match v {
+        Ok(on) => *on,
+        Err(s) => std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) / s % 2 == 1,
+    }
 }
 
 /// The eye of a perspective screen matrix: the point it sends to x = y =
@@ -3334,6 +3356,7 @@ impl GameRt {
             tune1: [tu.reflections, tu.metal_darken, tu.character_shadows, tu.floor],
             room_lo: self.relight.map_or([0.0; 4], |r| [r.lo[0], r.lo[1], r.lo[2], r.characters]),
             room_hi: self.relight.map_or([0.0; 4], |r| [r.hi[0], r.hi[1], r.hi[2], r.gain()]),
+            shift: if layers_rejitter() { [-self.jitter[0], -self.jitter[1], 0.0, 0.0] } else { [0.0; 4] },
         };
         gpu.write_buffer(self.comp_buf, 0, bytemuck::bytes_of(&comp));
         let out = view.outputs();

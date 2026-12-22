@@ -844,9 +844,10 @@ impl Renderer {
                     .map(|(n, ms)| format!("{n} {ms:.2}"))
                     .collect();
                 eprintln!(
-                    "ray tracing gpu ms: {} (total {:.2})",
+                    "ray tracing gpu ms: {} (total {:.2}; layers follow the jitter: {})",
                     parts.join(", "),
-                    t.iter().sum::<f32>()
+                    t.iter().sum::<f32>(),
+                    sor_native::rt::game::layers_rejitter()
                 );
             }
         }
