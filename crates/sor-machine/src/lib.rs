@@ -873,6 +873,20 @@ fn recv_soon<T>(rx: &Receiver<T>) -> Result<T, std::sync::mpsc::RecvError> {
     }
 }
 
+/// As [`recv_soon`], calling `waiting` about every millisecond the wait
+/// goes on (the guest threads run meanwhile). A message still wakes it at
+/// once; it is taken late only by what a running `waiting` call takes.
+fn recv_waiting<T>(rx: &Receiver<T>, waiting: &mut dyn FnMut()) -> Result<T, std::sync::mpsc::RecvError> {
+    use std::sync::mpsc::RecvTimeoutError;
+    loop {
+        match rx.recv_timeout(Duration::from_millis(1)) {
+            Ok(v) => return Ok(v),
+            Err(RecvTimeoutError::Disconnected) => return Err(std::sync::mpsc::RecvError),
+            Err(RecvTimeoutError::Timeout) => waiting(),
+        }
+    }
+}
+
 /// Gives the machine to guest thread `tid` (host thread started on demand).
 fn hand_to(sched: &Arc<Sched>, m: Box<Machine>, tid: i32) {
     let t = m
@@ -2336,8 +2350,31 @@ impl Boot {
         self.m.as_deref_mut()
     }
 
-    /// Runs guest threads until all of them wait, then returns.
-    fn run_until_idle(&mut self) {
+    /// A boot without a machine, to stand in the owner's place while the
+    /// real one runs a frame ([`Boot::frame_waiting`]): `machine()` is None,
+    /// as it is while the guest threads hold it.
+    pub fn stand_in(&self) -> Boot {
+        let (host, rx) = channel();
+        Boot {
+            m: None,
+            sched: Arc::new(Sched {
+                threads: Mutex::new(HashMap::new()),
+                host,
+                status: Default::default(),
+                lenient: self.sched.lenient,
+                parked: Mutex::new(HashMap::new()),
+            }),
+            rx,
+            state: self.state.clone(),
+            frames: self.frames,
+            saves: None,
+            saves_off: None,
+        }
+    }
+
+    /// Runs guest threads until all of them wait, then returns. `waiting`
+    /// is called now and then while they run.
+    fn run_until_idle(&mut self, mut waiting: Option<&mut dyn FnMut()>) {
         loop {
             // Handlers queued by the VBlank run here, on the host loop.
             let m = self.m.take().expect("machine at host");
@@ -2383,7 +2420,11 @@ impl Boot {
             }
             let cur = m.plat.kernel.running();
             hand_to(&self.sched, m, cur);
-            match recv_soon(&self.rx) {
+            let msg = match waiting.as_deref_mut() {
+                Some(w) => recv_waiting(&self.rx, w),
+                None => recv_soon(&self.rx),
+            };
+            match msg {
                 Ok(HostMsg::Idle(m)) => {
                     self.m = Some(m);
                     // New handlers may be queued (an alarm set this frame
@@ -2429,6 +2470,17 @@ impl Boot {
     /// One field: the first call runs boot up to the first wait; each later
     /// call moves time one VBlank and runs the guest until it waits again.
     pub fn frame(&mut self) -> FrameOut {
+        self.run_frame(None)
+    }
+
+    /// [`Boot::frame`], calling `waiting` about once a millisecond while
+    /// the guest threads run the game (the host thread has nothing to do
+    /// then). It cannot reach the machine, so the frame is the same.
+    pub fn frame_waiting(&mut self, waiting: &mut dyn FnMut()) -> FrameOut {
+        self.run_frame(Some(waiting))
+    }
+
+    fn run_frame(&mut self, waiting: Option<&mut dyn FnMut()>) -> FrameOut {
         if self.state != RunState::Running {
             return FrameOut::default();
         }
@@ -2448,7 +2500,7 @@ impl Boot {
             }
         }
         self.frames += 1;
-        self.run_until_idle();
+        self.run_until_idle(waiting);
         let Some(m) = self.m.as_mut() else {
             return FrameOut::default();
         };

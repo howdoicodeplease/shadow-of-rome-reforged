@@ -4,7 +4,9 @@
 //! native renderer draws; plus an optional frame-time graph.
 //!
 //! The text is painted on a small [`Canvas`] with the menus' font twice a
-//! second (when the numbers change); the graph's bars are drawn by a
+//! second (when the numbers change), on a worker thread: at 4K it takes
+//! about 5 ms, which made a game frame late every half second
+//! (`SOR_OVERLAY_THREAD=0`: at once, as before). The graph's bars are drawn by a
 //! shader every redraw from the newest frame times, so it scrolls smoothly
 //! without repainting anything on the CPU.
 //!
@@ -15,6 +17,7 @@
 //! drawing off so the PS2 graphics state stays exactly as the game left it.
 
 use std::collections::HashMap;
+use std::sync::mpsc;
 
 use sor_native::items::MeshKey;
 use sor_native::{Item, NativeFrame};
@@ -189,6 +192,13 @@ struct Painted {
     size: (u32, u32),
 }
 
+impl Painted {
+    /// The same panel but for the numbers in it.
+    fn same_layout(&self, o: &Painted) -> bool {
+        (self.level, self.graph, &self.toast, self.size) == (o.level, o.graph, &o.toast, o.size)
+    }
+}
+
 /// Where the graph's plot sits in the window, and its scale.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Plot {
@@ -196,7 +206,53 @@ struct Plot {
     max_ms: f32,
 }
 
+/// New numbers to paint, and what they are painted for.
+struct Job {
+    want: Painted,
+    stats: PerfStats,
+    info: RenderInfo,
+    samples: Vec<f32>,
+}
+
+/// A finished panel: what it was painted for, its size, premultiplied RGBA8
+/// pixels and the graph's plot.
+type Panel = (Painted, u32, u32, Vec<u8>, Option<Plot>);
+
+/// The worker that paints new numbers.
+struct Worker {
+    tx: mpsc::Sender<Job>,
+    rx: mpsc::Receiver<Panel>,
+    /// A panel is being painted (one at a time).
+    busy: bool,
+}
+
+impl Worker {
+    fn new() -> Option<Worker> {
+        if !crate::overlay_paint::on() {
+            return None;
+        }
+        let (tx, jobs) = mpsc::channel::<Job>();
+        let (done, rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("perf overlay paint".into())
+            .spawn(move || {
+                let fonts = Fonts::new();
+                for j in jobs {
+                    let w = &j.want;
+                    let (c, plot) = paint(&fonts, w.size, w.level, w.graph, &j.stats, &j.info, w.toast.as_deref(), &j.samples);
+                    let bytes = c.bytes();
+                    if done.send((j.want, c.w, c.h, bytes, plot)).is_err() {
+                        break;
+                    }
+                }
+            })
+            .ok()?;
+        Some(Worker { tx, rx, busy: false })
+    }
+}
+
 pub struct PerfOverlay {
+    worker: Option<Worker>,
     text: UiPass,
     graph: GraphPass,
     fonts: Fonts,
@@ -208,6 +264,7 @@ pub struct PerfOverlay {
 impl PerfOverlay {
     pub fn new(device: &gpu::Device, format: gpu::TextureFormat) -> PerfOverlay {
         PerfOverlay {
+            worker: Worker::new(),
             text: UiPass::new(device, format),
             graph: GraphPass::new(device, format),
             fonts: Fonts::new(),
@@ -238,16 +295,51 @@ impl PerfOverlay {
             return;
         }
         let want = Painted { serial: stats.serial, level, graph, toast: toast.map(str::to_owned), size };
+        let margin = margin(size);
+        let place = |mut p: Plot| {
+            p.rect[0] += margin as f32;
+            p.rect[1] += margin as f32;
+            p
+        };
+        // The worker's panel, if it is still for the layout shown.
+        let mut gone = false;
+        if let Some(w) = self.worker.as_mut().filter(|w| w.busy) {
+            match w.rx.try_recv() {
+                Ok((of, pw, ph, bytes, plot)) => {
+                    w.busy = false;
+                    if self.painted.as_ref().is_some_and(|p| p.same_layout(&of) && p.serial <= of.serial) {
+                        self.text.upload_bytes(device, queue, pw, ph, &bytes, margin, margin);
+                        self.plot = plot.map(place);
+                        self.painted = Some(of);
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => gone = true,
+            }
+        }
+        if gone {
+            self.worker = None;
+        }
         if self.painted.as_ref() != Some(&want) {
-            let (canvas, plot) = paint(&self.fonts, size, level, graph, stats, &self.info, toast, samples);
-            let margin = margin(size);
-            self.text.upload(device, queue, &canvas, margin, margin);
-            self.plot = plot.map(|mut p| {
-                p.rect[0] += margin as f32;
-                p.rect[1] += margin as f32;
-                p
-            });
-            self.painted = Some(want);
+            // Only the numbers are new: painted on the worker, the panel
+            // shown stays until then. A new layout is painted at once.
+            let numbers_only = self.painted.as_ref().is_some_and(|p| p.same_layout(&want));
+            match self.worker.as_mut().filter(|_| numbers_only) {
+                Some(w) if w.busy => {}
+                Some(w) => {
+                    let job = Job { want, stats: stats.clone(), info: self.info.clone(), samples: samples.to_vec() };
+                    w.busy = w.tx.send(job).is_ok();
+                    if !w.busy {
+                        self.worker = None;
+                    }
+                }
+                None => {
+                    let (canvas, plot) = paint(&self.fonts, size, level, graph, stats, &self.info, toast, samples);
+                    self.text.upload(device, queue, &canvas, margin, margin);
+                    self.plot = plot.map(place);
+                    self.painted = Some(want);
+                }
+            }
         }
         self.text.draw(queue, enc, dst, size, 0.0);
         if let Some(p) = self.plot {
@@ -623,6 +715,30 @@ mod tests {
         assert_eq!(w[8], 0.0);
         let many: Vec<f32> = (0..500).map(|i| i as f32).collect();
         assert_eq!(graph_words(p, &many)[8], 260.0);
+    }
+
+    #[test]
+    fn worker_paints_the_same_panel() {
+        let Some(w) = Worker::new() else { return };
+        let (stats, info, samples) = (sample_stats(), sample_info(), vec![16.7, 21.0, 16.6]);
+        let want = Painted { serial: 3, level: Level::Compact, graph: true, toast: None, size: (1920, 1080) };
+        let job = Job { want: want.clone(), stats: stats.clone(), info: info.clone(), samples: samples.clone() };
+        assert!(w.tx.send(job).is_ok());
+        let (of, pw, ph, bytes, plot) = w.rx.recv_timeout(std::time::Duration::from_secs(20)).expect("worker answers");
+        let (c, p) = paint(&Fonts::new(), want.size, want.level, want.graph, &stats, &info, None, &samples);
+        assert!(of == want);
+        assert_eq!((pw, ph), (c.w, c.h));
+        assert!(bytes == c.bytes(), "the same pixels");
+        assert_eq!(plot, p);
+    }
+
+    #[test]
+    fn only_new_numbers_keep_the_layout() {
+        let a = Painted { serial: 3, level: Level::Compact, graph: true, toast: None, size: (1920, 1080) };
+        assert!(a.same_layout(&Painted { serial: 4, ..a.clone() }));
+        assert!(!a.same_layout(&Painted { graph: false, ..a.clone() }));
+        assert!(!a.same_layout(&Painted { size: (3840, 2160), ..a.clone() }));
+        assert!(!a.same_layout(&Painted { toast: Some("x".into()), ..a.clone() }));
     }
 
     fn sample_stats() -> PerfStats {

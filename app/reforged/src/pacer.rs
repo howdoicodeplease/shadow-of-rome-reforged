@@ -51,6 +51,11 @@ impl Pacer {
         Ok(())
     }
 
+    /// Whether a frame may be drawn now, without waiting for its time.
+    pub fn due(&self, cap: u32) -> bool {
+        Self::period(cap).is_none() || cap != self.cap || self.next.is_none_or(|next| Instant::now() >= next)
+    }
+
     /// A frame was drawn at `now`: the next one is due one period after
     /// this one's slot.
     pub fn drawn(&mut self, cap: u32, now: Instant) {
@@ -117,5 +122,17 @@ mod tests {
         let mut q = Pacer::default();
         q.drawn(1000, Instant::now());
         assert!(q.ready(1000).is_ok());
+    }
+
+    #[test]
+    fn due_never_waits() {
+        let mut p = Pacer::default();
+        assert!(p.due(0) && p.due(60));
+        p.drawn(60, Instant::now());
+        assert!(!p.due(60));
+        assert!(p.due(0), "no cap");
+        p.drawn(60, Instant::now() - Duration::from_millis(40));
+        p.next = Some(Instant::now());
+        assert!(p.due(60));
     }
 }

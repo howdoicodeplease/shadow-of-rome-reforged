@@ -452,6 +452,70 @@ mod tests {
         (shown, b)
     }
 
+    /// One main loop, as in the game: every TICK the game runs for `sim`
+    /// (the loop waits for it), then its picture is handed over and drawn
+    /// in `lat`; replays take `cost`. `show_in_sim`: finished pictures are
+    /// taken and in-betweens asked for during `sim` too. Returns the
+    /// moments pictures were shown, in ms, and the scheduler.
+    fn run_loop(frames: u32, sim: Duration, lat: Duration, cost: Duration, show_in_sim: bool) -> (Vec<f32>, Inbetween) {
+        let mut b = Inbetween::default();
+        b.set_free(true);
+        b.set_budget(Some(ms(3)));
+        let t0 = Instant::now();
+        let step = Duration::from_micros(100);
+        let (mut shown, mut now, mut next_tick) = (Vec::new(), t0, t0);
+        // Jobs of the render thread, in order: done at, and a game frame's
+        // hand-over or an in-between's `gen`.
+        let mut jobs: std::collections::VecDeque<(Instant, Result<Instant, u64>)> = Default::default();
+        let mut sim_end: Option<Instant> = None;
+        while now < t0 + TICK * frames {
+            if sim_end.is_none() && now >= next_tick {
+                sim_end = Some(now + sim);
+                next_tick += TICK;
+            }
+            if sim_end.is_some_and(|e| now >= e) {
+                sim_end = None;
+                let from = jobs.back().map_or(now, |j| j.0.max(now));
+                jobs.push_back((from + lat, Ok(now)));
+            }
+            if sim_end.is_none() || show_in_sim {
+                while jobs.front().is_some_and(|j| j.0 <= now) {
+                    match jobs.pop_front().expect("job").1 {
+                        Ok(submitted) => b.real(now, true, submitted, 0),
+                        Err(gen) => assert!(b.done(gen, cost, now)),
+                    }
+                    shown.push((now - t0).as_secs_f32() * 1000.0);
+                }
+                if let Some(Want::Replay(g, _, _)) = b.want_free(true, jobs.is_empty(), now, 0) {
+                    jobs.push_back((now + cost, Err(g)));
+                }
+            }
+            now += step;
+        }
+        (shown, b)
+    }
+
+    #[test]
+    fn pictures_shown_during_the_game_leave_room_for_in_betweens() {
+        // Burning street, Dec 22: the game 7.7 ms, its picture 10.3 ms,
+        // replays 7 ms. Together over a tick: the picture always came while
+        // the loop waited for the game, and no in-between ever started.
+        let (sim, lat, cost) = (Duration::from_micros(7700), Duration::from_micros(10300), ms(7));
+        let (old, b) = run_loop(200, sim, lat, cost, false);
+        assert_eq!(b.stats.shown, 0);
+        assert!((old.len() as i32 - 200).abs() <= 3, "{}", old.len());
+        let (new, b) = run_loop(200, sim, lat, cost, true);
+        assert!(b.stats.shown > 130, "{}", b.stats.shown);
+        let worst = |v: &[f32]| v[20..].windows(2).map(|w| w[1] - w[0]).fold(0.0f32, f32::max);
+        assert!(worst(&old) > 16.0 && worst(&new) < 16.0, "{} {}", worst(&old), worst(&new));
+        // Town: the two fit in a tick; nothing gets worse.
+        let (sim, lat, cost) = (Duration::from_micros(4800), Duration::from_micros(7300), Duration::from_micros(6800));
+        let (old, _) = run_loop(200, sim, lat, cost, false);
+        let (new, _) = run_loop(200, sim, lat, cost, true);
+        assert!(new.len() + 3 >= old.len(), "{} {}", new.len(), old.len());
+        assert!(worst(&new) <= worst(&old) + 0.5, "{} {}", worst(&new), worst(&old));
+    }
+
     #[test]
     fn budget_skips_in_betweens_that_would_make_the_next_game_frame_late() {
         // Arena, ray tracing at 4K: 16 ms game frame on the render thread,

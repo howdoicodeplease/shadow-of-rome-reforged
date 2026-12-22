@@ -40,7 +40,9 @@ pub struct Painter {
     stale: [bool; 2],
 }
 
-fn on() -> bool {
+/// Overlays are painted on worker threads (this one and the performance
+/// overlay's).
+pub fn on() -> bool {
     !std::env::var("SOR_OVERLAY_THREAD").is_ok_and(|v| v.trim() == "0")
 }
 

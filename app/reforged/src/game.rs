@@ -2488,8 +2488,7 @@ impl Game {
             }
             outs
         } else {
-            let boot = &mut self.boot;
-            vec![self.timing.time(Part::Sim, || boot.frame())]
+            vec![self.game_frame()]
         };
         let out = outs.pop().unwrap_or_default();
         // Frames played again after going back (online) are not drawn:
@@ -3523,6 +3522,63 @@ impl Game {
         self.ui_shown = want;
     }
 
+    /// Runs the game to its next VBlank. The game runs on its own threads
+    /// meanwhile, so finished pictures are shown and in-between frames asked
+    /// for during it: in the cell and the burning street the game's 6-8 ms
+    /// and the render thread's 10-12 ms do not fit in one tick one after
+    /// the other, so every picture came just after the game was done, waited
+    /// for the next tick to be shown, and no in-between frame ever fitted.
+    fn game_frame(&mut self) -> sor_machine::FrameOut {
+        if !show_in_sim() || !self.pump_ok() {
+            let boot = &mut self.boot;
+            return self.timing.time(Part::Sim, || boot.frame());
+        }
+        let stand_in = self.boot.stand_in();
+        let mut boot = std::mem::replace(&mut self.boot, stand_in);
+        let start = Instant::now();
+        let mut away = std::time::Duration::ZERO;
+        let out = boot.frame_waiting(&mut || {
+            let t = Instant::now();
+            self.show_waiting();
+            away += t.elapsed();
+        });
+        self.boot = boot;
+        self.timing.add(Part::Sim, start.elapsed().saturating_sub(away));
+        out
+    }
+
+    /// Whether pictures may be shown while the game runs its frame: in plain
+    /// play with VSync off (with it on, a second present in a tick can block
+    /// until the next refresh and hold the game up). Not with frame
+    /// generation or VR, which time their own presents.
+    fn pump_ok(&self) -> bool {
+        self.vr.is_none()
+            && !self.travel.active
+            && !self.travel_hold
+            && !self.start_card.fresh()
+            && self.loading_alpha <= 0.0
+            // Perf-test shots are taken between redraws: every picture there.
+            && self.perf_test.as_ref().is_none_or(|t| t.shots == 0)
+            && self.gpu.as_ref().is_some_and(|g| g.fg.is_none() && no_vsync(g.config.present_mode))
+    }
+
+    /// The game is running its frame: shows a picture that came in, asks
+    /// for the next in-between frame.
+    fn show_waiting(&mut self) {
+        let now = Instant::now();
+        let cap = self.frame_cap();
+        if !self.pacer.due(cap) || !self.gpu.as_ref().is_some_and(|g| g.surface.ready()) {
+            return;
+        }
+        let gen = self.picture_gen;
+        self.take_pictures();
+        self.inbetween_frames(now);
+        if self.picture_gen != gen {
+            self.pacer.drawn(cap, now);
+            self.show_picture();
+        }
+    }
+
     /// Takes the game's finished pictures from the render thread.
     fn take_pictures(&mut self) {
         let Some(gpu) = self.gpu.as_mut() else { return };
@@ -3766,6 +3822,13 @@ impl Game {
         }
         self.debug.prepare(&gpu.rt.device, &gpu.rt.queue, gpu.config.format, (gpu.config.width, gpu.config.height), self.frames);
         self.rprof.mark(RP_PREPARE);
+        self.show_picture();
+    }
+
+    /// Brings the overlays up to date and shows them over the newest
+    /// picture (nothing when both are as last shown, see `present_pace`).
+    fn show_picture(&mut self) {
+        let Some(gpu) = self.gpu.as_mut() else { return };
         let tail0 = Instant::now();
         // The overlays below are brought up to date first (none of them
         // draws yet), then the swap chain image is acquired: a redraw that
@@ -4002,7 +4065,7 @@ impl Game {
             && gpu.fg.is_none()
             && self.vr.is_none()
             // As the Direct3D 12 swapchain counts VSync off (latency 1).
-            && matches!(gpu.config.present_mode, gpu::PresentMode::Immediate | gpu::PresentMode::AutoNoVsync | gpu::PresentMode::Mailbox);
+            && no_vsync(gpu.config.present_mode);
         let shown_now = (
             marker.is_some(),
             tags_shown,
@@ -4837,6 +4900,18 @@ struct Presented {
     gen: u64,
     shown: Option<OverlaysShown>,
     at: Instant,
+}
+
+/// A present mode that never waits for the screen's refresh.
+fn no_vsync(m: gpu::PresentMode) -> bool {
+    matches!(m, gpu::PresentMode::Immediate | gpu::PresentMode::AutoNoVsync | gpu::PresentMode::Mailbox)
+}
+
+/// Pictures shown while the game runs its frame (`Game::game_frame`).
+/// `SOR_SHOW_IN_SIM=0`: only between game frames (old).
+fn show_in_sim() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOR_SHOW_IN_SIM").map_or(true, |v| v.trim() != "0"))
 }
 
 /// The crowd meter and the lock-on wreath are painted (on the CPU, then
