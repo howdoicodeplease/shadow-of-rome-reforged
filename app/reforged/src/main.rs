@@ -34,6 +34,7 @@ mod win_sched;
 mod cheats;
 mod coop_hud;
 mod crowd_hud;
+mod overlay_paint;
 mod coop_tags;
 mod coop_menu;
 mod chapter_unlocks;

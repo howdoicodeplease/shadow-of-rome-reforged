@@ -453,6 +453,9 @@ struct Game {
     crowd_painted: Instant,
     /// When the lock-on wreath was last painted (`overlay_throttle`).
     marker_painted: Instant,
+    /// The crowd meter's and wreath's animation repaints on a worker
+    /// (`overlay_paint`, `SOR_OVERLAY_THREAD=0`: None).
+    painter: Option<crate::overlay_paint::Painter>,
     /// What the last present showed (`present_pace`).
     presented: Presented,
     /// Main-loop time per window redraw by phase (`RedrawProf`), printed
@@ -782,6 +785,7 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         crowd_clock: Instant::now(),
         crowd_painted: Instant::now(),
         marker_painted: Instant::now(),
+        painter: crate::overlay_paint::Painter::new(),
         presented: Presented { gen: 0, shown: None, at: Instant::now() },
         rprof: RedrawProf::default(),
         look_locked: false,
@@ -3790,6 +3794,16 @@ impl Game {
             crate::cursor::MarkerLife { style, now, ghost: g.1 }
         });
         let marker_div = [18.0, 14.0, 11.0][self.controls.lockon_size.min(2) as usize];
+        // Repaints the worker finished since the last redraw.
+        let [mut crowd_done, mut wreath_done] = match self.painter.as_mut().map(|p| p.take()) {
+            Some((done, true)) => done,
+            Some((done, false)) => {
+                eprintln!("overlay paint: the worker stopped; painting on the render thread");
+                self.painter = None;
+                done
+            }
+            None => [None, None],
+        };
         let marker = self.marker.map(|(u, v)| {
             let (w, h) = (gpu.config.width, gpu.config.height);
             let st = &gpu.settings;
@@ -3809,12 +3823,32 @@ impl Game {
                 && (!overlay_throttle()
                     || gpu.marker_paint.is_none_or(|p| p.0 != paint.0 || p.1 != paint.1)
                     || self.marker_painted.elapsed().as_secs_f32() >= 1.0 / 62.0);
-            if gpu.marker_at != Some(at) || repaint {
+            // The worker's wreath, if it is still the size shown.
+            if let Some(c) = wreath_done.take().filter(|c| c.w == size && gpu.marker_paint.is_some_and(|p| p.0 == size)) {
+                gpu.marker_ui.upload(&gpu.rt.device, &gpu.rt.queue, &c, at.0, at.1);
+                gpu.marker_at = Some(at);
+            }
+            // Only the life draining (same size and style): painted on
+            // the worker, shown when it is done.
+            let drain_only = repaint && gpu.marker_paint.is_some_and(|p| p.0 == paint.0 && p.1 == paint.1);
+            if drain_only && self.painter.is_some() {
+                if self.painter.as_mut().is_some_and(|p| p.send(crate::overlay_paint::Job::Wreath { size, life })) {
+                    self.marker_painted = Instant::now();
+                    gpu.marker_paint = Some(paint);
+                }
+                if gpu.marker_at != Some(at) {
+                    gpu.marker_ui.place(at.0, at.1);
+                    gpu.marker_at = Some(at);
+                }
+            } else if gpu.marker_at != Some(at) || repaint {
                 // The wreath only changes with its size and the life on
                 // it: a move is a new place, not a new paint (it follows
                 // the target every frame while locked on).
                 if repaint {
                     self.marker_painted = Instant::now();
+                    if let Some(p) = self.painter.as_mut() {
+                        p.forget(crate::overlay_paint::WREATH);
+                    }
                     let canvas = crate::cursor::wreath(size, life);
                     gpu.marker_ui.upload(&gpu.rt.device, &gpu.rt.queue, &canvas, at.0, at.1);
                     gpu.marker_paint = Some(paint);
@@ -3886,7 +3920,23 @@ impl Game {
             } else {
                 (look.animating() && due) || moved
             };
-            if repaint {
+            // The worker's picture, if it is still the size and place
+            // shown.
+            if let Some(c) = crowd_done.take().filter(|c| c.w == cw && c.h == ch && gpu.crowd_key.is_some_and(|k| k.3 == cw && k.4 == x && k.5 == y)) {
+                gpu.crowd_ui.upload(&gpu.rt.device, &gpu.rt.queue, &c, x, y);
+            }
+            // Animation (same size and place as shown): on the worker. A
+            // new place or the first paint: here, at once.
+            let placed = gpu.crowd_key.is_some_and(|k| k.3 == key.3 && k.4 == key.4 && k.5 == key.5);
+            if repaint && placed && self.painter.is_some() {
+                if self.painter.as_mut().is_some_and(|p| p.send(crate::overlay_paint::Job::Crowd { cw, ch, look: look.clone() })) {
+                    gpu.crowd_key = Some(key);
+                    self.crowd_painted = Instant::now();
+                }
+            } else if repaint {
+                if let Some(p) = self.painter.as_mut() {
+                    p.forget(crate::overlay_paint::CROWD);
+                }
                 let canvas = crate::crowd_hud::paint(&gpu.coop_fonts, cw, ch, &look);
                 gpu.crowd_ui.upload(&gpu.rt.device, &gpu.rt.queue, &canvas, x, y);
                 gpu.crowd_key = Some(key);
