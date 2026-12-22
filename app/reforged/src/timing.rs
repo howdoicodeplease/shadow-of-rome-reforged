@@ -135,6 +135,11 @@ pub struct Timing {
     last_shown: Option<Instant>,
     /// Every interval since a perf test's snapshot loaded (`SOR_PERF_TEST`).
     pub record: Option<Record>,
+    /// Each part's time since the last game frame, for `SOR_PERF_SLOW_MS`.
+    tick_parts: [Duration; PARTS],
+    /// `SOR_PERF_SLOW_MS=N`: a game frame further than N ms from the one
+    /// before prints where that time went (harness only; unset: nothing).
+    slow_ms: Option<f32>,
 }
 
 /// Every game-frame and shown-frame interval of a perf test, with the
@@ -295,6 +300,8 @@ impl Timing {
             shown_intervals: std::collections::VecDeque::with_capacity(HISTORY),
             last_shown: None,
             record: None,
+            tick_parts: [Duration::ZERO; PARTS],
+            slow_ms: std::env::var("SOR_PERF_SLOW_MS").ok().and_then(|v| v.trim().parse().ok()),
         }
     }
 
@@ -305,6 +312,7 @@ impl Timing {
         let d = t.elapsed();
         self.sums[part as usize] += d;
         self.live.sums[part as usize] += d;
+        self.tick_parts[part as usize] += d;
         r
     }
 
@@ -312,6 +320,7 @@ impl Timing {
     pub fn add(&mut self, part: Part, d: Duration) {
         self.sums[part as usize] += d;
         self.live.sums[part as usize] += d;
+        self.tick_parts[part as usize] += d;
     }
 
     /// GPU time of drawn frames (see `crate::gpu_timer`).
@@ -338,6 +347,30 @@ impl Timing {
         self.live.native_on |= native_on;
     }
 
+    /// The `SOR_PERF_SLOW_MS` line for a game frame `ms` after the one
+    /// before (None: not slow or not asked for); starts the next frame's sums.
+    fn slow_line(&mut self, ms: f32) -> Option<String> {
+        let parts = std::mem::replace(&mut self.tick_parts, [Duration::ZERO; PARTS]);
+        let limit = self.slow_ms?;
+        if ms <= limit {
+            return None;
+        }
+        let t = self.record.as_ref().and_then(|r| r.start).map(|s| s.elapsed().as_secs_f64());
+        let mut line = format!("perf slow tick: {ms:.1} ms");
+        if let Some(t) = t {
+            line += &format!(" at {t:.2} s");
+        }
+        let mut sum = Duration::ZERO;
+        for (i, name) in NAMES.iter().enumerate() {
+            if !parts[i].is_zero() {
+                line += &format!(" {name} {:.1}", parts[i].as_secs_f64() * 1000.0);
+                sum += parts[i];
+            }
+        }
+        line += &format!(" other {:.1}", (f64::from(ms) - sum.as_secs_f64() * 1000.0).max(0.0));
+        Some(line)
+    }
+
     pub fn tick(&mut self) {
         self.ticks += 1;
         self.live.ticks += 1;
@@ -352,6 +385,9 @@ impl Timing {
                 self.intervals.pop_front();
             }
             let ms = (now - t).as_secs_f32() * 1000.0;
+            if let Some(line) = self.slow_line(ms) {
+                println!("{line}");
+            }
             self.intervals.push_back(ms);
             if let Some(r) = self.record.as_mut() {
                 r.push(false, now, ms);
@@ -475,6 +511,24 @@ pub fn low_fps(intervals: impl Iterator<Item = f32>, share: f64) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// SOR_PERF_SLOW_MS: a slow frame names its parts; a quick one or no
+    /// limit prints nothing, and each frame starts its sums afresh.
+    #[test]
+    fn slow_tick_line_names_the_parts() {
+        let mut t = Timing::new();
+        t.slow_ms = None;
+        t.add(Part::Sim, Duration::from_millis(30));
+        assert_eq!(t.slow_line(40.0), None);
+        t.slow_ms = Some(25.0);
+        t.add(Part::Execute, Duration::from_millis(5));
+        assert_eq!(t.slow_line(20.0), None);
+        t.add(Part::Sim, Duration::from_millis(30));
+        t.add(Part::Execute, Duration::from_millis(4));
+        let l = t.slow_line(40.0).expect("slow");
+        assert_eq!(l, "perf slow tick: 40.0 ms sim 30.0 execute 4.0 other 6.0");
+        assert_eq!(t.slow_line(40.0).expect("slow"), "perf slow tick: 40.0 ms other 40.0");
+    }
 
     #[test]
     fn one_percent_low_takes_the_slowest_frames() {

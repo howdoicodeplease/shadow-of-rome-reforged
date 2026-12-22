@@ -1199,7 +1199,7 @@ impl Renderer {
         if have(&self.taa.dlss) || (dlss_sizes() >= 2 && have(&self.taa.dlss_spare)) {
             return false;
         }
-        if self.taa.dlss_settle.ready(want, self.taa.ticks, sor_native_rhi::settle::stable_frames()) {
+        if !self.size_is_transient() && self.taa.dlss_settle.ready(want, self.taa.ticks, sor_native_rhi::settle::stable_frames()) {
             self.taa.dlss_settle.made(want);
             return false;
         }

@@ -725,9 +725,11 @@ impl Renderer {
         };
         let zpsm = d.psm;
         let tick = self.taa.ticks;
+        let transient = self.size_is_transient();
         let host = &mut **self.scene.rt.as_mut().expect("enabled");
         // Real frames, for holding RR back on one-frame sizes.
         host.pt.note_tick(tick);
+        host.pt.hold_new_sizes(transient);
         let mut ran = false;
         let mut signal = None;
         #[cfg(windows)]

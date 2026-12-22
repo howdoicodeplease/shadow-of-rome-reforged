@@ -397,6 +397,9 @@ pub struct PtDenoiser {
     /// for them (`crate::settle`); None = no ticks known, made at once.
     tick: Option<u64>,
     settle: crate::settle::Settle<[u32; 2]>,
+    /// The frame being traced is drawn at a size the renderer is about to
+    /// leave (`hold_new_sizes`): no new feature for it.
+    hold: bool,
 }
 
 impl PtDenoiser {
@@ -412,6 +415,14 @@ impl PtDenoiser {
     /// The game frame (real frames only) the next `render` traces.
     pub fn note_tick(&mut self, tick: u64) {
         self.tick = Some(tick);
+    }
+
+    /// The next `render` is at a size that lasts this frame only (the
+    /// renderer changes its render scale right after it, e.g. the full-size
+    /// first 3D frame after a load): it gets the path tracer's own denoiser
+    /// unless a feature for that size already exists.
+    pub fn hold_new_sizes(&mut self, on: bool) {
+        self.hold = on;
     }
 
     /// Whether RR denoised the last frame.
@@ -450,6 +461,9 @@ impl PtDenoiser {
         // of its own (crate::settle).
         let has = self.rr.as_ref().is_some_and(|r| r.has(outputs.size));
         if !has {
+            if self.hold {
+                return None;
+            }
             if let Some(t) = self.tick {
                 if !self.settle.ready(outputs.size, t, crate::settle::stable_frames()) {
                     return None;

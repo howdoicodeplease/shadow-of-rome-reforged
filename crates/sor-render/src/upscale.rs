@@ -437,21 +437,38 @@ impl Renderer {
     /// second without 3D).
     pub(crate) fn upscale_ratio_update(&mut self) {
         let three_d = self.taa.last_3d + 30 >= self.frame && self.taa.last_3d > 0;
-        // VR: the eyes' own resolution (lower with foveated rendering).
-        let vr = self.vr_ratio().filter(|_| three_d);
-        let want = if let Some(r) = vr {
-            r
-        } else if self.taa.upscaling() && three_d {
-            self.taa.quality.ratio()
-        } else {
-            1.0
-        };
+        let want = self.render_ratio_for(three_d);
         if (want - self.settings.render_ratio).abs() > 1e-3 {
             self.settings.render_ratio = want;
             self.taa.reset = true;
             self.taa.up.result = None;
             self.refit();
         }
+    }
+
+    /// The render scale `upscale_ratio_update` moves to, with or without
+    /// 3D on screen.
+    fn render_ratio_for(&self, three_d: bool) -> f32 {
+        // VR: the eyes' own resolution (lower with foveated rendering).
+        let vr = self.vr_ratio().filter(|_| three_d);
+        if let Some(r) = vr {
+            r
+        } else if self.taa.upscaling() && three_d {
+            self.taa.quality.ratio()
+        } else {
+            1.0
+        }
+    }
+
+    /// A 3D frame drawn now is at a size that lasts this frame only: the
+    /// render scale is still the no-3D one (menus, a load) and moves to the
+    /// upscaler's right after this frame's present. DLSS and Ray
+    /// Reconstruction make no feature for it (hundreds of ms, used once).
+    /// `SOR_HOLD_TRANSIENT=0`: off (the old way).
+    pub(crate) fn size_is_transient(&self) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on = *ON.get_or_init(|| std::env::var("SOR_HOLD_TRANSIENT").map_or(true, |v| v.trim() != "0"));
+        on && (self.render_ratio_for(true) - self.settings.render_ratio).abs() > 1e-3
     }
 
     /// Picks the upscaler's render resolution (F1 > Display > Upscaling).
