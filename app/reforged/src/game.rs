@@ -447,6 +447,8 @@ struct Game {
     crowd_hud: crate::crowd_hud::CrowdHud,
     crowd_clock: Instant,
     crowd_painted: Instant,
+    /// When the lock-on wreath was last painted (`overlay_throttle`).
+    marker_painted: Instant,
     /// Main-loop time per window redraw by phase (`RedrawProf`), printed
     /// every 10 s next to the timing line.
     rprof: RedrawProf,
@@ -771,6 +773,7 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         crowd_hud: Default::default(),
         crowd_clock: Instant::now(),
         crowd_painted: Instant::now(),
+        marker_painted: Instant::now(),
         rprof: RedrawProf::default(),
         look_locked: false,
         look_delta: LookDelta::default(),
@@ -3770,11 +3773,18 @@ impl Game {
             let at = ((x - size as f32 / 2.0).max(0.0) as u32, (y - size as f32 / 2.0).max(0.0) as u32, size);
             let q = |f: f32| (f * 200.0).round() as u16;
             let paint = (size, life.map_or(0, |l| l.style), life.map_or(0, |l| q(l.now)), life.map_or(0, |l| q(l.ghost)));
-            if gpu.marker_at != Some(at) || gpu.marker_paint != Some(paint) {
+            // While the life on it drains, about 60 paints a second (not
+            // one per redraw, 300+ a second); a new size or style at once.
+            let repaint = gpu.marker_paint != Some(paint)
+                && (!overlay_throttle()
+                    || gpu.marker_paint.is_none_or(|p| p.0 != paint.0 || p.1 != paint.1)
+                    || self.marker_painted.elapsed().as_secs_f32() >= 1.0 / 62.0);
+            if gpu.marker_at != Some(at) || repaint {
                 // The wreath only changes with its size and the life on
                 // it: a move is a new place, not a new paint (it follows
                 // the target every frame while locked on).
-                if gpu.marker_paint != Some(paint) {
+                if repaint {
+                    self.marker_painted = Instant::now();
                     let canvas = crate::cursor::wreath(size, life);
                     gpu.marker_ui.upload(&gpu.rt.device, &gpu.rt.queue, &canvas, at.0, at.1);
                     gpu.marker_paint = Some(paint);
@@ -3836,7 +3846,17 @@ impl Game {
             // While it moves, about 60 repaints a second is plenty, at
             // any frame rate.
             let due = self.crowd_painted.elapsed().as_secs_f32() >= 1.0 / 62.0;
-            if (look.animating() && due) || gpu.crowd_key != Some(key) {
+            // The fill moving is animation too (it changed the key on every
+            // redraw, so it was painted 300+ times a second): only a new
+            // count, state or place is painted at once.
+            let moved = gpu.crowd_key != Some(key);
+            let repaint = if overlay_throttle() {
+                let same_place = gpu.crowd_key.is_some_and(|k| k.1 == key.1 && k.2 == key.2 && k.3 == key.3 && k.4 == key.4 && k.5 == key.5);
+                !same_place || ((moved || look.animating()) && due)
+            } else {
+                (look.animating() && due) || moved
+            };
+            if repaint {
                 let canvas = crate::crowd_hud::paint(&gpu.coop_fonts, cw, ch, &look);
                 gpu.crowd_ui.upload(&gpu.rt.device, &gpu.rt.queue, &canvas, x, y);
                 gpu.crowd_key = Some(key);
@@ -4593,6 +4613,15 @@ pub(crate) fn open_window_gpu_api(
     // The PS2 picture is already gamma encoded: write it as is.
     config.format = surface.format().unwrap_or(config.format).remove_srgb_suffix();
     Ok((device, queue, surface, config))
+}
+
+/// The crowd meter and the lock-on wreath are painted (on the CPU, then
+/// uploaded) about 60 times a second while they animate, not on every
+/// window redraw (0.8-1.2 ms a redraw at 300 redraws a second in the arena,
+/// Dec 22). `SOR_OVERLAY_THROTTLE=0`: every redraw that changes them (old).
+fn overlay_throttle() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOR_OVERLAY_THROTTLE").map_or(true, |v| v.trim() != "0"))
 }
 
 /// The native handles of `window` (Win32 on Windows and under Proton; X11
