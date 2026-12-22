@@ -1846,6 +1846,8 @@ impl Game {
             self.vr_watch = None;
             self.say(format!("{rt} is running: restart the game to play in VR"));
         }
+        // Game frames so far, for SOR_PERF_PRESS (read before the machine is borrowed).
+        let perf_frames = self.boot.frames as u64;
         if let Some(m) = self.boot.machine() {
             // The game's own menus read the controller in the PS2 layout
             // (Cross / A confirms wherever a preset put the main attack).
@@ -1907,6 +1909,16 @@ impl Game {
                 self.vr_snap += vp.snap;
                 for _ in 0..vp.parries {
                     sor_machine::parry::global().press(0);
+                }
+            }
+            // SOR_PERF_PRESS: a perf test's scripted presses (pause and
+            // resume, to time a paused frame), held 6 game frames each.
+            if let Some(t) = self.perf_test.as_ref().filter(|t| t.phase == 1) {
+                let f = perf_frames.saturating_sub(t.start_frame);
+                for &(at, b) in &t.presses {
+                    if (at..at + 6).contains(&f) {
+                        pad.buttons |= b;
+                    }
                 }
             }
             // Modern menu buttons: Circle backs out (the game's Triangle)
@@ -4644,6 +4656,9 @@ struct PerfTest {
     shot_frame: Option<u64>,
     /// Game frame counter when the snapshot loaded.
     start_frame: u64,
+    /// `SOR_PERF_PRESS=FRAME:HEXBUTTONS[,...]`: pad 1 buttons (libpad bits,
+    /// 800 = Start) held for 6 game frames from FRAME after the load.
+    presses: Vec<(u64, u16)>,
 }
 
 impl PerfTest {
@@ -4651,8 +4666,19 @@ impl PerfTest {
         let v = std::env::var("SOR_PERF_TEST").ok()?;
         let (path, secs) = v.rsplit_once(',').unwrap_or((&v, "30"));
         let shots = std::env::var("SOR_PERF_SHOTS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
-        Some(PerfTest { snapshot: path.into(), seconds: secs.trim().parse().unwrap_or(30.0), phase: 0, since: std::time::Instant::now(), shots, shot_n: 0, shot_last: 0, shot_src: "", shot_frame: std::env::var("SOR_PERF_SHOT_FRAME").ok().and_then(|v| v.trim().parse().ok()), start_frame: 0 })
+        Some(PerfTest { snapshot: path.into(), seconds: secs.trim().parse().unwrap_or(30.0), phase: 0, since: std::time::Instant::now(), shots, shot_n: 0, shot_last: 0, shot_src: "", shot_frame: std::env::var("SOR_PERF_SHOT_FRAME").ok().and_then(|v| v.trim().parse().ok()), start_frame: 0, presses: perf_presses() })
     }
+}
+
+/// `SOR_PERF_PRESS` (see `PerfTest::presses`).
+fn perf_presses() -> Vec<(u64, u16)> {
+    let Ok(v) = std::env::var("SOR_PERF_PRESS") else { return Vec::new() };
+    v.split(',')
+        .filter_map(|p| {
+            let (f, b) = p.trim().split_once(':')?;
+            Some((f.trim().parse().ok()?, u16::from_str_radix(b.trim(), 16).ok()?))
+        })
+        .collect()
 }
 
 /// One `SOR_PERF_SHOTS` picture: a quarter-size PNG and a log line with
