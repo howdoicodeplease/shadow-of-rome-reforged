@@ -126,7 +126,26 @@ fn gi_initial(@builtin(global_invocation_id) id: vec3<u32>) {
     // or traces together; a per-pixel checkerboard left half of every
     // warp idle and saved little), or the old per-pixel checkerboard.
     let cell = select((u32(p.x) >> 3u) + (u32(p.y) >> 3u), u32(p.x + p.y), pt_flag(PT_GI_HALF_PIXEL));
-    let skip = reused && pt_flag(PT_GI_HALF) && ((cell + pt.counts2.z) & 1u) == 1u;
+    var skip = reused && pt_flag(PT_GI_HALF) && ((cell + pt.counts2.z) & 1u) == 1u;
+    // A kept sample that something now blocks (a character walked in front
+    // of the bounce, its shadow moved) is stale: this pixel traces anew
+    // this frame. Without it the kept half showed last frame's bounce in
+    // 8x8 blocks next to the fresh half, a checkerboard DLSS RR shows
+    // raw where it has no history (disocclusion; Dec 22). One shadow ray
+    // instead of a path (PT_GI_HALF_CHECK, SOR_PT_GI_HALF_CHECK=0 = old).
+    if skip && pt_flag(PT_GI_HALF_CHECK) {
+        let dq = r.pos - s.pos;
+        let dist_q = length(dq);
+        if dist_q > 1e-3 {
+            let far = dist_q > 0.5 * pt.misc.w;
+            let bias = ray_bias(s.pos);
+            let reach = select(dist_q - 2.0 * bias, pt.misc.w, far);
+            if trace(origin, dq / dist_q, max(reach, bias), MASK_ALL, true).kind != RAY_QUERY_INTERSECTION_NONE {
+                skip = false;
+                r = gi_empty();
+            }
+        }
+    }
     let paths = select(max(pt.counts2.x, 1u), 0u, skip);
     for (var k = 0u; k < paths; k += 1u) {
         let dir = rt_cosine_dir(s.n, pt_blue2());

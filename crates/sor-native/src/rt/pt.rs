@@ -327,6 +327,9 @@ const FLAG_GI_HALF: u32 = 128;
 const FLAG_SHARC_ALL: u32 = 256;
 const FLAG_GI_HALF_PIXEL: u32 = 512;
 const FLAG_SHARC_OLD: u32 = 1024;
+/// GI half per frame: a kept bounce sample is checked with one shadow ray
+/// and traced anew when blocked (`gi_half_check`).
+const FLAG_GI_HALF_CHECK: u32 = 2048;
 
 /// F1 > Display > "Bounce light rays" (path tracing): Half per frame (on)
 /// traces new bounce rays for alternate pixels each frame, the rest keep
@@ -352,6 +355,17 @@ pub fn gi_half_on() -> bool {
 fn gi_half_pixel() -> bool {
     static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENV.get_or_init(|| std::env::var("SOR_PT_GI_HALF_PATTERN").is_ok_and(|v| v == "pixel"))
+}
+
+/// `SOR_PT_GI_HALF_CHECK` (on by default): with bounce light rays at half
+/// per frame, the pixels keeping last frame's bounce sample check it with
+/// one shadow ray and trace anew when something now blocks it (a
+/// character moved in front, its shadow moved): the kept half no longer
+/// shows stale bounce light in 8x8 blocks, which DLSS Ray Reconstruction
+/// showed as a checkerboard where it had no history. `=0`: kept unchecked.
+fn gi_half_check() -> bool {
+    static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENV.get_or_init(|| std::env::var("SOR_PT_GI_HALF_CHECK").map_or(true, |v| v.trim() != "0"))
 }
 
 /// SOR_PT_GI_VIS=each: old GI spatial reuse with one shadow ray per
@@ -897,7 +911,7 @@ impl PtView {
         gpu.write_buffer(self.frame_buf, 0, bytemuck::bytes_of(&frame));
         let mut flags = 0;
         let sharc = s.sharc && sharc_on();
-        for (on, bit) in [(s.restir, FLAG_RESTIR), (s.multi_bounce, FLAG_FEEDBACK), (s.denoise, FLAG_DENOISE), (sharc, FLAG_SHARC), (s.blue_noise && blue_noise_on(), FLAG_BLUE), (s.restir && s.spec_reuse && spec_reuse_on(), FLAG_SPEC_REUSE), (gi_vis_each(), FLAG_GI_VIS_EACH), (s.restir && gi_half_on(), FLAG_GI_HALF), (sharc_all(), FLAG_SHARC_ALL), (gi_half_pixel(), FLAG_GI_HALF_PIXEL), (sharc_old(), FLAG_SHARC_OLD)] {
+        for (on, bit) in [(s.restir, FLAG_RESTIR), (s.multi_bounce, FLAG_FEEDBACK), (s.denoise, FLAG_DENOISE), (sharc, FLAG_SHARC), (s.blue_noise && blue_noise_on(), FLAG_BLUE), (s.restir && s.spec_reuse && spec_reuse_on(), FLAG_SPEC_REUSE), (gi_vis_each(), FLAG_GI_VIS_EACH), (s.restir && gi_half_on(), FLAG_GI_HALF), (sharc_all(), FLAG_SHARC_ALL), (gi_half_pixel(), FLAG_GI_HALF_PIXEL), (sharc_old(), FLAG_SHARC_OLD), (gi_half_check(), FLAG_GI_HALF_CHECK)] {
             if on {
                 flags |= bit;
             }

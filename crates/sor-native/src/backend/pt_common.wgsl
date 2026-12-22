@@ -88,6 +88,8 @@ const PT_GI_HALF: u32 = 128u;
 // Old GI half pattern: a per-pixel checkerboard (SOR_PT_GI_HALF_PATTERN=pixel).
 // Default: 8x8 blocks, so whole GPU warps skip their bounce rays.
 const PT_GI_HALF_PIXEL: u32 = 512u;
+// GI half per frame: a kept sample is checked with one shadow ray.
+const PT_GI_HALF_CHECK: u32 = 2048u;
 
 fn pt_seed_init(pixel: vec2<i32>, salt: u32) {
     pt_seed = rt_pcg(u32(pixel.x) * 1973u + rt_pcg(u32(pixel.y) * 9277u + rt_pcg(pt.counts2.z * 26699u + salt)));
