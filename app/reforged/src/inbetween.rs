@@ -74,6 +74,22 @@ pub struct Inbetween {
     /// The game frame (`gen`) last counted as having no time (counted once
     /// a game frame).
     no_time_gen: u64,
+    /// Free timing: the guard (`set_guard`, `SOR_BETWEEN_GUARD`): an
+    /// in-between starts only when the next game picture can still come on
+    /// time after it (`guard_fits`), and not while paused by the feedback.
+    guard: bool,
+    /// Feedback: no in-betweens until then (too many game pictures came
+    /// late after one).
+    guard_until: Option<Instant>,
+    /// The game frame (`gen`) whose in-betweens were last asked for, and
+    /// the one last counted as refused by the guard.
+    asked_gen: u64,
+    guard_gen: u64,
+    /// Feedback: whether the game picture after each of the last game
+    /// frames with in-betweens came late (newest in bit 0), and how many
+    /// of those bits are filled.
+    late_bits: u32,
+    late_n: u32,
     /// Counts since start, for bug reports (`line`).
     pub stats: Stats,
 }
@@ -96,7 +112,23 @@ pub struct Stats {
     /// Free timing with a budget: game frames whose in-betweens did not
     /// start, as one would have made the next game frame late.
     pub skip_no_time: u64,
+    /// The guard: game frames whose in-betweens it refused, and pauses the
+    /// feedback took.
+    pub skip_guard: u64,
+    pub guard_pauses: u64,
 }
+
+/// The guard's feedback: a game picture after a game frame with
+/// in-betweens counts as late past this many ticks since the one before.
+const GUARD_LATE: f32 = 1.25;
+/// The feedback pauses in-betweens when more than one in this many of the
+/// last `GUARD_WINDOW` game frames with in-betweens had a late picture
+/// after them (and at least `GUARD_MIN` were seen).
+const GUARD_SHARE: u32 = 4;
+const GUARD_WINDOW: u32 = 32;
+const GUARD_MIN: u32 = 8;
+/// How long the feedback pauses in-betweens.
+const GUARD_PAUSE: Duration = Duration::from_secs(2);
 
 /// Leave at least this much of a game frame free: the render thread must
 /// be idle again before the next game frame is handed over, or that frame
@@ -139,6 +171,9 @@ impl Inbetween {
             }
         }
         self.busy_seen = false;
+        if self.guard {
+            self.guard_feedback(now);
+        }
         // At most two game frames: one hitch (a load) must not stop
         // in-between frames for long.
         self.latency = Some(ema(self.latency, now.saturating_duration_since(submitted).min(TICK * 2)));
@@ -206,6 +241,13 @@ impl Inbetween {
                 return None;
             }
         }
+        if self.guard && (self.guard_until.is_some_and(|u| now < u) || !self.guard_fits(cost)) {
+            if self.guard_gen != self.gen {
+                self.guard_gen = self.gen;
+                self.stats.skip_guard += 1;
+            }
+            return None;
+        }
         let at = now + cost;
         let alpha = at.saturating_duration_since(anchor).as_secs_f32() / TICK.as_secs_f32();
         // Within half a replay of the next game frame's moment its own
@@ -215,8 +257,55 @@ impl Inbetween {
         }
         self.asked_at = Some(now);
         self.last_ask = Some(now);
+        self.asked_gen = self.gen;
         self.stats.asked += 1;
         Some(Want::Replay(self.gen, alpha.clamp(0.0, 1.0), at))
+    }
+
+    /// The guard: whether the next game picture still comes on time after
+    /// one more in-between. A game picture takes `latency` from hand-over
+    /// to screen; an in-between's work (its GPU time, or its render thread
+    /// time when that is unknown or longer) lands in front of the next one.
+    /// In the arena with path tracing at 4K (game frame drawn in ~16 ms,
+    /// in-between ~6 ms) none fit: each made the next game picture ~8 ms
+    /// late and the one after ~8 ms early, 25 / 9 ms judder with no extra
+    /// pictures (run18, Dec 22). In town (drawn in ~8 ms) they still run.
+    ///
+    /// The same slack as the budget (`set_budget`, 3 ms) is allowed: with
+    /// the pictures shown during the game's step (show-in-sim-v1) the
+    /// burning street (drawn in 10.3 ms, in-betweens 7 ms) runs them
+    /// without late game pictures; the feedback catches the rest.
+    fn guard_fits(&self, cost: Duration) -> bool {
+        let lat = self.latency.unwrap_or(TICK).as_secs_f32() * 1000.0;
+        let gpu = self.gpu[1].filter(|b| *b > 0.0).unwrap_or(0.0);
+        let work = gpu.max(cost.as_secs_f32() * 1000.0);
+        let slack = self.budget.unwrap_or(Duration::ZERO).as_secs_f32() * 1000.0;
+        lat + work + GPU_MARGIN_MS <= TICK.as_secs_f32() * 1000.0 + slack
+    }
+
+    /// The guard's feedback, as game picture `now` comes in: when the game
+    /// frame before had in-betweens, notes whether this picture came late;
+    /// with too many late ones, pauses in-betweens for `GUARD_PAUSE`.
+    fn guard_feedback(&mut self, now: Instant) {
+        let Some(prev) = self.real_at else { return };
+        if self.gen == 0 || self.asked_gen != self.gen {
+            return;
+        }
+        let late = now.saturating_duration_since(prev) > TICK.mul_f32(GUARD_LATE);
+        let mask = (1u32 << GUARD_WINDOW.min(31)) - 1;
+        self.late_bits = ((self.late_bits << 1) | late as u32) & mask;
+        self.late_n = (self.late_n + 1).min(GUARD_WINDOW.min(31));
+        if self.late_n >= GUARD_MIN && self.late_bits.count_ones() * GUARD_SHARE > self.late_n {
+            self.guard_until = Some(now + GUARD_PAUSE);
+            self.late_bits = 0;
+            self.late_n = 0;
+            self.stats.guard_pauses += 1;
+        }
+    }
+
+    /// Free timing: the guard on or off (`guard_fits`, feedback).
+    pub fn set_guard(&mut self, on: bool) {
+        self.guard = on;
     }
 
     /// Free timing with a budget (`SOR_BETWEEN_BUDGET`): an in-between is
@@ -317,7 +406,7 @@ impl Inbetween {
         let s = self.stats;
         let ms = |d: Option<Duration>| d.map_or("n/a".into(), |c| format!("{:.1} ms", c.as_secs_f32() * 1000.0));
         format!(
-            "in-between frames ({}): game frames {} (replayable {}), {} per game frame now, asked {}, shown {}, late {}, skipped {} (render thread busy {}, still drawing {}, too late {}), game frames without in-betweens (no time) {}, cost {}, game frame drawn in {}",
+            "in-between frames ({}): game frames {} (replayable {}), {} per game frame now, asked {}, shown {}, late {}, skipped {} (render thread busy {}, still drawing {}, too late {}), game frames without in-betweens (no time) {}, refused by the guard {}, guard pauses {}, cost {}, game frame drawn in {}",
             if self.free { "free timing" } else { "fit timing" },
             s.real,
             s.replayable,
@@ -330,6 +419,8 @@ impl Inbetween {
             s.skip_running,
             s.skip_late,
             s.skip_no_time,
+            s.skip_guard,
+            s.guard_pauses,
             ms(self.cost),
             ms(self.latency),
         )
@@ -418,7 +509,10 @@ mod tests {
 
     /// `run_free` with a budget (`set_budget`); also the scheduler.
     fn run_free_budget(frames: u32, lat: Duration, cost: Duration, gpu: [Option<f32>; 2], budget: Option<Duration>) -> (Vec<(Instant, f64)>, Inbetween) {
-        let mut b = Inbetween::default();
+        run_free_with(Inbetween::default(), frames, lat, cost, gpu, budget)
+    }
+
+    fn run_free_with(mut b: Inbetween, frames: u32, lat: Duration, cost: Duration, gpu: [Option<f32>; 2], budget: Option<Duration>) -> (Vec<(Instant, f64)>, Inbetween) {
         b.set_free(true);
         b.set_gpu(gpu);
         b.set_budget(budget);
@@ -530,6 +624,73 @@ mod tests {
         let with = run_free_budget(120, ms(3), ms(2), [Some(4.0), Some(2.0)], Some(ms(3))).0.len();
         let without = run_free_budget(120, ms(3), ms(2), [Some(4.0), Some(2.0)], None).0.len();
         assert!(with + 120 >= without, "{with} vs {without}");
+    }
+
+    /// `run_free_budget` with the guard on.
+    fn run_free_guard(frames: u32, lat: Duration, cost: Duration, gpu: [Option<f32>; 2]) -> (Vec<(Instant, f64)>, Inbetween) {
+        let mut b = Inbetween::default();
+        b.set_guard(true);
+        run_free_with(b, frames, lat, cost, gpu, Some(ms(3)))
+    }
+
+    #[test]
+    fn guard_skips_in_betweens_when_the_next_game_picture_would_come_late() {
+        // Arena-like: game picture 12 ms after hand-over, in-between 4 ms
+        // on the render thread and 8 ms of GPU, game frame 8 ms of GPU.
+        // The budget lets them through (render thread done in time, 16 ms
+        // of GPU a tick); the guard does not (12 + 8 ms is past a tick
+        // and its slack). (run18's arena: drawn in 15.8, ~6 ms of GPU.)
+        let gpu = [Some(8.0), Some(8.0)];
+        let (shown, _) = run_free_budget(120, ms(12), ms(4), gpu, Some(ms(3)));
+        let mut b = Inbetween::default();
+        b.set_budget(Some(ms(3)));
+        b.latency = Some(Duration::from_micros(15_800));
+        b.set_gpu(gpu);
+        assert!(!b.guard_fits(ms(4)), "15.8 + 6 ms is past a tick and the slack");
+        // Burning street with show-in-sim (drawn in 10.3 ms, 7 ms
+        // in-betweens): within the slack, they run.
+        b.latency = Some(Duration::from_micros(10_300));
+        b.set_gpu([None, None]);
+        assert!(b.guard_fits(ms(7)));
+        let before = shown.iter().filter(|(_, k)| k.fract() != 0.0).count();
+        let (shown, g) = run_free_guard(120, ms(12), ms(4), gpu);
+        let after = shown.iter().filter(|(_, k)| k.fract() != 0.0).count();
+        assert!(before > 0, "the budget alone let some through");
+        assert_eq!(after, 0, "the guard lets none through");
+        assert!(g.stats.skip_guard > 100, "{}", g.stats.skip_guard);
+        // Town: drawn in 8 ms, in-between 3 ms of GPU: they still run.
+        let (shown, g) = run_free_guard(120, ms(5), ms(3), [Some(4.0), Some(3.0)]);
+        assert!(shown.iter().filter(|(_, k)| k.fract() != 0.0).count() > 60, "{:?}", g.stats);
+    }
+
+    #[test]
+    fn guard_pauses_when_game_pictures_keep_coming_late() {
+        let mut b = Inbetween::default();
+        b.set_free(true);
+        b.set_guard(true);
+        b.set_gpu([Some(4.0), Some(2.0)]);
+        let t0 = Instant::now();
+        let mut at = t0;
+        let mut asked = 0;
+        // Each game frame with an in-between is followed by a picture 8 ms
+        // late (estimates said it fits, the GPU says otherwise).
+        for f in 0..40u32 {
+            let late = if b.asked_gen == b.gen && b.gen > 0 { ms(8) } else { Duration::ZERO };
+            at += TICK + late;
+            b.real(at, true, at - ms(3), 0);
+            if let Some(Want::Replay(g, _, _)) = b.want_free(true, true, at + ms(4), 0) {
+                asked += 1;
+                assert!(b.done(g, ms(2), at + ms(6)));
+            }
+            let _ = f;
+        }
+        assert!(b.stats.guard_pauses >= 1, "{:?}", b.stats);
+        assert!(asked < 40, "paused: {asked}");
+        assert!(b.stats.skip_guard > 0);
+        // After the pause they come back.
+        let later = at + GUARD_PAUSE + ms(20);
+        b.real(later, true, later - ms(3), 0);
+        assert!(b.want_free(true, true, later + ms(4), 0).is_some());
     }
 
     #[test]

@@ -3646,6 +3646,7 @@ impl Game {
         gpu.free_now = on && self.display.free_frames;
         self.inbetween.set_free(gpu.free_now);
         self.inbetween.set_budget(between_budget());
+        self.inbetween.set_guard(between_guard());
         let tx = gpu.replay_tx.clone();
         let idle = gpu.rt.pending() == 0;
         let want = if gpu.free_now {
@@ -4863,6 +4864,15 @@ pub(crate) fn open_window_gpu_api(
 fn present_pace() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("SOR_PRESENT_PACE").map_or(true, |v| v.trim() != "0"))
+}
+
+/// `SOR_BETWEEN_GUARD` (on by default): a free-timing in-between starts
+/// only when the next game picture can still come on time after it, and
+/// in-betweens pause for 2 s when game pictures keep coming late after them
+/// (`Inbetween::guard_fits`, feedback). `=0`: off (the old way).
+fn between_guard() -> bool {
+    static G: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *G.get_or_init(|| std::env::var("SOR_BETWEEN_GUARD").map_or(true, |v| v.trim() != "0"))
 }
 
 /// `SOR_BETWEEN_BUDGET` (on by default): free-timing in-between frames
