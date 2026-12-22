@@ -451,6 +451,11 @@ impl Capture {
                 }
             }
             0x2e2ae0 => post::note_module(int),
+            stage::MAKE_SCIS => {
+                if self.active.as_ref().is_some_and(|a| a.hook.addr == 0x223e30) {
+                    stage::note_scis(int);
+                }
+            }
             SHADOW_OBJ_DRAW | SHADOW_SCR_DRAW => {
                 // Inside a native planar shadow pass the pass is claimed
                 // whole, its calls into the parts' chains with it: the parts

@@ -27,7 +27,10 @@
 //! drawn by the water reflection go native with it when water is native
 //! (`mirror_entry`, the mirrored camera and program stage[11]/[12]);
 //! `SOR_NATIVE_MIRROR=0` leaves both passes of those on the GS path. A clipped part's per-frame scissor packet
-//! (`make_scis_parts_trans`, VU constants only, no draws) is left to run.
+//! (`make_scis_parts_trans`: VU constants, the part's chain called again
+//! through the clipping program) is claimed with the part (`note_scis`):
+//! it left 18 VU1 program calls a frame running for nothing in the street
+//! (Dec 22; `SOR_NATIVE_STAGE_SCIS=0` leaves it to run as before).
 
 use std::ops::Range;
 
@@ -226,10 +229,38 @@ thread_local! {
     /// are claimed, so the water reflection must draw them too.
     static TAKEN: std::cell::RefCell<std::collections::HashMap<u32, (u64, Vec<u32>)>> = Default::default();
     static DUMPED: std::cell::RefCell<std::collections::HashSet<u32>> = Default::default();
+    /// `make_scis_parts_trans(this, pBuf, pParts, wb)` calls seen inside
+    /// the running `classSCR::entry`: (part, packet).
+    static SCIS: std::cell::RefCell<Vec<(u32, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Size of `MD_SCIS_PARTS_TRANS` (its last tag, `Head`, is at 0xa0).
+const SCIS_SIZE: u32 = 0xb0;
+
+/// `classMODEL_BASE::make_scis_parts_trans` (0x2207f0).
+pub(super) const MAKE_SCIS: u32 = 0x2207f0;
+
+fn native_stage_scis() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOR_NATIVE_STAGE_SCIS").map_or(true, |v| v != "0"))
+}
+
+/// A clipped part's scissor packet built inside `classSCR::entry`.
+pub(super) fn note_scis(int: &[u64]) {
+    if let (Some(&buf), Some(&part)) = (int.get(1), int.get(2)) {
+        if std::env::var_os("SOR_SCIS_LOG").is_some() {
+            eprintln!("scis: part {part:#x} buf {buf:#x}");
+        }
+        SCIS.with(|s| s.borrow_mut().push((part as u32, buf as u32)));
+    }
 }
 
 /// `classSCR::entry(this, no)` at 0x223e30, after it ran.
 pub(super) fn entry(g: &mut dyn Guest, int: &[u64], seen: &Seen) -> Option<Built> {
+    let scis = SCIS.with(|s| std::mem::take(&mut *s.borrow_mut()));
+    if std::env::var_os("SOR_SCIS_LOG").is_some() {
+        eprintln!("scis: stage entry {:#x} with {} noted", int.first().copied().unwrap_or(0), scis.len());
+    }
     let this = *int.first()? as u32;
     if (seen.mirrored.contains(&this) && !(mirror_native() && seen.water_native)) || g.read_u32(SYSTEM_FLAG) & 0x8000_0000 != 0 {
         return None;
@@ -342,6 +373,11 @@ pub(super) fn entry(g: &mut dyn Guest, int: &[u64], seen: &Seen) -> Option<Built
             continue;
         };
         stage_why(g, part, wb, "STAGE NATIVE");
+        // Its scissor packet goes with it (see the module notes).
+        if std::env::var_os("SOR_SCIS_LOG").is_some() && !scis.is_empty() {
+            eprintln!("scis: entry part {part:#x} vu {vu} of {:x?}", scis.iter().map(|x| x.0).collect::<Vec<_>>());
+        }
+        let scis_range = scis.iter().find(|&&(p, _)| p == part).filter(|_| native_stage_scis()).map(|&(_, b)| b..b + SCIS_SIZE);
         meshes.push(MeshSource { key, group: ct, kind: MeshKind::Stage { groups, wb } });
         let lit = matches!(program, StageProgram::Lit | StageProgram::LitBackFace);
         let draw = StageDraw {
@@ -367,16 +403,17 @@ pub(super) fn entry(g: &mut dyn Guest, int: &[u64], seen: &Seen) -> Option<Built
             // Its own item: marked where the GS draws it, and its camera
             // kept by `late_camera` (instance bit 30).
             let draws = std::iter::once(draw).chain(fail).collect();
-            semis.push(Built { item: Item::Stage(StageSet { instance: model | 0x4000_0000, draws }), claims: vec![range], meshes: Vec::new() });
+            semis.push(Built { item: Item::Stage(StageSet { instance: model | 0x4000_0000, draws }), claims: std::iter::once(range).chain(scis_range).collect(), meshes: Vec::new() });
             continue;
         }
         taken.push(p);
         if semi {
             let draws = std::iter::once(draw).chain(fail).collect();
-            semis.push(Built { item: Item::Stage(StageSet { instance: model, draws }), claims: vec![range], meshes: Vec::new() });
+            semis.push(Built { item: Item::Stage(StageSet { instance: model, draws }), claims: std::iter::once(range).chain(scis_range).collect(), meshes: Vec::new() });
             continue;
         }
         claims.push(range);
+        claims.extend(scis_range);
         draws.push(draw);
         draws.extend(fail);
     }
