@@ -246,6 +246,9 @@ pub(super) struct Child {
     tap_frame: u32,
     mash: Option<(u16, f64, f64)>,
     last_gen: u64,
+    /// When the last new picture came, and the game frame then.
+    last_new: Instant,
+    last_new_tick: u64,
     /// Recent steady pictures (flicker and flash checks).
     recent: VecDeque<Frame>,
     limiter: Limiter,
@@ -341,6 +344,8 @@ impl Child {
             tap_frame: 0,
             mash: None,
             last_gen: 0,
+            last_new: Instant::now(),
+            last_new_tick: 0,
             recent: VecDeque::new(),
             limiter: Limiter::default(),
             after: None,
@@ -997,9 +1002,21 @@ impl Game {
         let ticks = self.ticks;
         let Some(t) = self.play_test.as_mut() else { return };
         if gen == t.last_gen {
+            // The game runs on but no picture comes (a render thread that
+            // died, a lost device): fail the route and let the parent
+            // start the game again for the next one.
+            let still = t.last_new.elapsed().as_secs_f32();
+            if t.last_gen != 0 && still > 6.0 && ticks.saturating_sub(t.last_new_tick) > 120 {
+                let d = format!("{:.1} s: no new picture for {still:.1} s while the game ran {} frames", t.t(), ticks - t.last_new_tick);
+                t.check(true, "PICTURE STOPPED", &d, None);
+                eprintln!("play test: picture stopped, quitting so the next route starts fresh");
+                std::process::exit(3);
+            }
             return;
         }
         t.last_gen = gen;
+        t.last_new = Instant::now();
+        t.last_new_tick = ticks;
         if let Some(p) = t.perf.as_mut() {
             let n = Instant::now();
             if let Some(l) = p.last.replace(n) {
