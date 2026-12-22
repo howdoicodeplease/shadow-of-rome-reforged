@@ -33,7 +33,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, Weak};
 
 use sor_platform::cdvd::{Disc, SECTOR};
 use sor_platform::GuestMem;
@@ -187,14 +187,28 @@ impl Track {
         !wrapped && (moved < -0x4000 || moved > SEEK_FRAMES)
     }
 
-    fn start_at(&mut self, frame: u32) {
+    fn start_with(&mut self, frame: u32, read: impl Fn(u32) -> Option<Box<[u8; SECTOR]>>) {
         // The game's state at a frame is only known at the start and the
         // loop begin; from anywhere else decode up from the nearer one.
         let from = if self.h.begin <= frame { self.h.begin } else { 0 };
         self.pos = from;
         self.st = [(0, 0), (0, 0)];
         self.done = false;
-        self.skip_to(frame);
+        while self.pos < frame && !self.done {
+            let (lsn, ..) = self.data_lsn(self.pos);
+            if let std::collections::hash_map::Entry::Vacant(e) = self.sectors.entry(lsn) {
+                let Some(s) = read(lsn) else { return };
+                e.insert(s);
+            }
+            if self.next_raw().is_none() {
+                break;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn start_at(&mut self, frame: u32) {
+        self.start_with(frame, read_sector);
     }
 
     fn skip_to(&mut self, frame: u32) {
@@ -282,6 +296,8 @@ struct Job {
     /// The reads searched for the file's start (none when it was known).
     lsns: Vec<u32>,
     rx: Receiver<Option<Track>>,
+    /// Dropped with the job: tells its thread to stop.
+    _alive: Arc<()>,
 }
 
 #[derive(Default)]
@@ -300,19 +316,32 @@ static SHARED: Mutex<Option<Shared>> = Mutex::new(None);
 static SOURCE: Mutex<Option<Box<dyn Disc + Send>>> = Mutex::new(None);
 static CLAIMED: [AtomicBool; STREAMS] = [const { AtomicBool::new(false) }; STREAMS];
 
-/// The disc the player reads (its own handle on the game's data, opened by
-/// the host). Without one nothing is ever claimed.
-pub fn set_source(disc: Box<dyn Disc + Send>) {
-    if let Ok(mut s) = SOURCE.lock() {
-        *s = Some(disc);
+/// A second handle for [`Job`]s. A search reads thousands of sectors with
+/// hardly a gap between them; on one lock the game's tick could wait for all
+/// of it.
+static SEARCH: Mutex<Option<Box<dyn Disc + Send>>> = Mutex::new(None);
+/// A source is set (asked every tick: takes no lock).
+static HAS_SOURCE: AtomicBool = AtomicBool::new(false);
+
+/// The disc the player reads: two handles of its own on the game's data,
+/// opened by the host. Without them nothing is ever claimed.
+pub fn set_source(play: Box<dyn Disc + Send>, search: Box<dyn Disc + Send>) {
+    if let (Ok(mut p), Ok(mut s)) = (SOURCE.lock(), SEARCH.lock()) {
+        *p = Some(play);
+        *s = Some(search);
+        HAS_SOURCE.store(true, Ordering::Release);
     }
 }
 
-fn read_sector(lsn: u32) -> Option<Box<[u8; SECTOR]>> {
-    let mut g = SOURCE.lock().ok()?;
+fn read_from(from: &Mutex<Option<Box<dyn Disc + Send>>>, lsn: u32) -> Option<Box<[u8; SECTOR]>> {
+    let mut g = from.lock().ok()?;
     let d = g.as_mut()?;
     let mut b = Box::new([0u8; SECTOR]);
     d.read_sector(lsn, &mut b).then_some(b)
+}
+
+fn read_sector(lsn: u32) -> Option<Box<[u8; SECTOR]>> {
+    read_from(&SOURCE, lsn)
 }
 
 /// True when the player plays IOP stream `idx` itself: the tick mix
@@ -395,13 +424,20 @@ fn ring_reads(d: &Desc) -> Vec<u32> {
 fn find_base(d: &Desc, lsns: &[u32], read: impl Fn(u32) -> Option<Box<[u8; SECTOR]>>) -> Option<(u32, Header)> {
     let bytes = if d.stereo { d.nsamp } else { d.nsamp / 2 } + HEADER;
     let span = bytes / SECTOR as u32 + 2;
+    let mut seen = std::collections::HashSet::new();
     for &lsn in lsns {
         for k in 0..=span.min(lsn) {
+            // Reads of one file follow each other: search each part once.
+            if !seen.insert(lsn - k) {
+                break;
+            }
             let Some(s) = read(lsn - k) else { break };
             if let Some(h) = parse_header(&s) {
                 if h.nsamp == d.nsamp {
                     return Some((lsn - k, h));
                 }
+                // The read was of this other track.
+                break;
             }
         }
     }
@@ -472,8 +508,10 @@ fn join_at(t: &Track, steps: &Steps, lineup: Option<(u64, u32)>) -> Option<(u32,
 
 /// Finds the track (unless `base` is known), decodes it up to where it is
 /// joined and reads the sectors after that.
-fn prepare(d: &Desc, base: Option<(u32, Header)>, lsns: &[u32], steps: Steps, lineup: Option<(u64, u32)>) -> Option<Track> {
-    let (base, h) = base.or_else(|| find_base(d, lsns, read_sector))?;
+fn prepare(d: &Desc, base: Option<(u32, Header)>, lsns: &[u32], steps: Steps, lineup: Option<(u64, u32)>, wanted: &Weak<()>) -> Option<Track> {
+    // Nothing more is read once the stream has been dropped.
+    let read = |l: u32| if wanted.strong_count() > 0 { read_from(&SEARCH, l) } else { None };
+    let (base, h) = base.or_else(|| find_base(d, lsns, read))?;
     let mut t = Track {
         key: (d.fid, d.bank),
         base,
@@ -497,10 +535,10 @@ fn prepare(d: &Desc, base: Option<(u32, Header)>, lsns: &[u32], steps: Steps, li
     };
     // Not told yet where to join: somewhere before it, to catch up from.
     let at = join_at(&t, &steps, lineup).map_or(d.pos.saturating_sub(2 * BEHIND), |(at, _)| at);
-    t.start_at(at);
+    t.start_with(at, read);
     let need = t.wanted();
     for l in need {
-        if let Some(s) = read_sector(l) {
+        if let Some(s) = read(l) {
             t.sectors.insert(l, s);
         }
     }
@@ -511,10 +549,12 @@ fn prepare(d: &Desc, base: Option<(u32, Header)>, lsns: &[u32], steps: Steps, li
 fn start_job(d: Desc, base: Option<(u32, Header)>, lsns: Vec<u32>, steps: Steps, lineup: Option<(u64, u32)>) -> Option<Job> {
     static SYNC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let (tx, rx) = channel();
-    let job = Job { key: (d.fid, d.bank), nsamp: d.nsamp, jumped: false, lsns: lsns.clone(), rx };
+    let alive = Arc::new(());
+    let wanted = Arc::downgrade(&alive);
+    let job = Job { key: (d.fid, d.bank), nsamp: d.nsamp, jumped: false, lsns: lsns.clone(), rx, _alive: alive };
     let run = move || {
         // A stream dropped meanwhile has no receiver left.
-        let _ = tx.send(prepare(&d, base, &lsns, steps, lineup));
+        let _ = tx.send(prepare(&d, base, &lsns, steps, lineup, &wanted));
     };
     if *SYNC.get_or_init(|| std::env::var_os("SOR_RTMUSIC_SYNC").is_some()) {
         run();
@@ -600,7 +640,7 @@ pub fn sync(
     lineup: impl Fn(usize) -> Option<(u64, u32)>,
     frames: u32,
 ) {
-    let on = enabled() && SOURCE.lock().map(|s| s.is_some()).unwrap_or(false);
+    let on = enabled() && HAS_SOURCE.load(Ordering::Acquire);
     let Ok(mut g) = SHARED.lock() else { return };
     let sh = g.get_or_insert_with(Shared::default);
     let mut want: [Option<Desc>; STREAMS] = [None; STREAMS];
@@ -776,6 +816,16 @@ mod tests {
         // Off the disc or before the file: nothing, and the next is tried.
         assert_eq!(find_base(&d, &[900, 3, 6], read).map(|(l, _)| l), Some(5));
         assert!(find_base(&d, &[3], read).is_none());
+        // Another track's file: not searched past its start, and no sector
+        // is read twice.
+        let other = Desc { nsamp: 5999, ..d };
+        let reads = std::cell::Cell::new(0);
+        let counted = |l: u32| {
+            reads.set(reads.get() + 1);
+            read(l)
+        };
+        assert!(find_base(&other, &[8, 7, 6], counted).is_none());
+        assert_eq!(reads.get(), 4);
     }
 
     #[test]
@@ -803,7 +853,7 @@ mod tests {
             let (tx, rx) = channel();
             tx.send(Some(t)).unwrap();
             let mut sh = Shared::default();
-            sh.jobs[0] = Some(Job { key: (7, 0), nsamp: 6000, jumped: false, lsns: Vec::new(), rx });
+            sh.jobs[0] = Some(Job { key: (7, 0), nsamp: 6000, jumped: false, lsns: Vec::new(), rx, _alive: Arc::new(()) });
             let got = sh.ready(0, &desc((0, 1)), false, Some((3000, 800)));
             (got, sh.jobs[0].is_some())
         };

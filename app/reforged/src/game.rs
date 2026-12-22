@@ -526,8 +526,9 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
     // Real-time music reads its own handle on the game data (not when mods
     // change the files: then the game's own stream plays).
     if !mods.replaces_files() {
-        if let Ok(d) = crate::launcher::open_disc(&args.iso) {
-            sor_audio::rtmusic::set_source(d);
+        let open = || crate::launcher::open_disc(&args.iso);
+        if let (Ok(play), Ok(search)) = (open(), open()) {
+            sor_audio::rtmusic::set_source(play, search);
         }
     }
     crate::bootlog::mark("mods loaded");
