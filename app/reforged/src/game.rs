@@ -474,6 +474,8 @@ struct Game {
     pacer: crate::pacer::Pacer,
     /// When to ask for in-between frames (`display.ini` `inbetween_frames`).
     inbetween: crate::inbetween::Inbetween,
+    /// Holds the game after a load while first-use work is done (crate::load_warm).
+    load_warm: crate::load_warm::LoadWarm,
     /// Seamless area travel in progress (see `seamless_travel`).
     travel: Travel,
     /// One-key bug reports (the ` key; see `bugreport`).
@@ -794,6 +796,7 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         look_delta: LookDelta::default(),
         pacer: Default::default(),
         inbetween: Default::default(),
+        load_warm: Default::default(),
         travel: Default::default(),
         sound_out: sound.clone(),
         _audio: crate::audio::start(sound),
@@ -3647,7 +3650,15 @@ impl Game {
         let vr = self.vr.as_ref().is_some_and(|v| v.running());
         // DLSS frame generation makes the in-between frames itself.
         let fg_on = gpu.fg.as_ref().is_some_and(|f| f.active);
-        let on = self.display.inbetween && !fg_on && !vr && !self.settings.open && self.modern.photo.is_none() && self.boot.state == RunState::Running;
+        let on = self.display.inbetween && !fg_on && !vr && !self.settings.open && self.modern.photo.is_none() && self.boot.state == RunState::Running && !self.load_warm.active();
+        // A load warm-up: the newest frame drawn again, never shown.
+        if let Some(tx) = self.load_warm.want_replay(gpu.rt.pending() == 0) {
+            gpu.rt.run(move |r| {
+                let t = Instant::now();
+                let p = r.replay(1.0);
+                let _ = tx.send(p.is_some().then(|| t.elapsed()));
+            });
+        }
         if !on {
             gpu.held.clear();
         }
@@ -3760,6 +3771,10 @@ impl Game {
             // ... and while the travel menu is up.
             self.last = now;
             self.travel_pad();
+        } else if self.load_warm.hold(now, self.online.is_none() && self.boot.state == RunState::Running) {
+            // ... and right after a load while the renderer does its
+            // first-use work out of sight (`crate::load_warm`).
+            self.last = now;
         } else {
             let mut step = self.clock.advance(now - self.last);
             self.last = now;

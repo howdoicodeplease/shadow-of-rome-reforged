@@ -1848,6 +1848,20 @@ impl Renderer {
             })
             .count() as u32;
         self.movie_3d = self.movie_3d.saturating_add(native_3d);
+        // The area drawn (its level's mesh generation, as ray tracing reads
+        // it), for the load warm-up (`sor_native::warm`): real frames only.
+        if self.replay.alpha.is_none() {
+            let area = cmds.iter().find_map(|c| match c {
+                Command::Native { frame, anchor, .. } => match self.native.get(frame).and_then(|f| f.entries.get(*anchor as usize)).map(|e| &e.item) {
+                    Some(sor_native::Item::Stage(s)) => s.draws.first().map(|d| d.mesh.generation),
+                    _ => None,
+                },
+                _ => None,
+            });
+            if let Some(g) = area {
+                sor_native::warm::note_area(g);
+            }
+        }
         // The HUD's draws, for its own layer.
         let hud = if self.ui.on { ui_layer::split(cmds, &self.ui.displayed, &|c| self.native_mark(c)) } else { Vec::new() };
         // The debug tools name HUD draws even with the UI layer off.

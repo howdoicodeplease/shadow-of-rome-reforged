@@ -53,6 +53,7 @@ pub mod system;
 pub mod tangent;
 pub mod textab;
 pub mod upscale;
+pub mod warm;
 pub mod water;
 
 pub use frame::{Anchor, NativeFrame};

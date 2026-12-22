@@ -1238,7 +1238,9 @@ impl Renderer {
     /// made and thrown away a frame later). The feature made once it has
     /// settled starts with its history reset.
     fn dlss_settling(&mut self, size: (u32, u32), plan: Option<&crate::upscale::Plan>) -> bool {
+        use sor_native::warm;
         if self.taa.mode != AntiAliasing::Dlss || !sor_upscale::DLSS_BUILT {
+            warm::set_pending(warm::DLSS, false);
             return false;
         }
         let want = match plan {
@@ -1247,12 +1249,19 @@ impl Renderer {
         };
         let have = |d: &Option<sor_upscale::Dlss>| d.as_ref().is_some_and(|d| d.size() == want);
         if have(&self.taa.dlss) || (dlss_sizes() >= 2 && have(&self.taa.dlss_spare)) {
+            warm::set_pending(warm::DLSS, false);
             return false;
         }
-        if !self.size_is_transient() && self.taa.dlss_settle.ready(want, self.taa.ticks, sor_native_rhi::settle::stable_frames()) {
+        // Under a load warm-up the held frame is drawn again and again at
+        // this size (`sor_native::warm`): it has lasted; make it now.
+        let transient = self.size_is_transient();
+        if !transient && (warm::warming() || self.taa.dlss_settle.ready(want, self.taa.ticks, sor_native_rhi::settle::stable_frames())) {
             self.taa.dlss_settle.made(want);
+            warm::set_pending(warm::DLSS, false);
             return false;
         }
+        // A transient size gets no feature: nothing for a warm-up to wait for.
+        warm::set_pending(warm::DLSS, !transient);
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
             eprintln!("anti-aliasing: DLSS waits for {}x{} -> {}x{} to last (frame {}, TAA meanwhile)", want.0[0], want.0[1], want.1[0], want.1[1], self.frame);

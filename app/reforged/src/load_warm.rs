@@ -1,0 +1,344 @@
+//! load-warm-v1: the first-use work after a load (an area change, which
+//! snapshot and chapter loads and a new game are too) is done while the
+//! game is held, instead of as stutters in the first second of play.
+//!
+//! Once the render thread has drawn two frames of a new area
+//! (`sor_native::warm::note_area`: its level's mesh generation changed;
+//! the first frame of an area can be drawn at a passing size), the game's
+//! ticks stop (the clock owes nothing for the wait, as with the settings
+//! menu open; the game itself is unchanged, its ticks only come later) and
+//! the render thread draws the newest frame again, out of sight, until:
+//!
+//! - the path tracer's pipelines are made (`rt::pt::ready`; under a warm-up
+//!   the render thread makes them after 1 s instead of 5),
+//! - DLSS and Ray Reconstruction have their features for the frame's size
+//!   (made at once under a warm-up instead of after the size has lasted),
+//! - the texture packs' background readers have nothing left to read, their
+//!   results all turned into GPU data (no per-frame budget under a warm-up),
+//! - and three replays in a row were steady on the render thread: under a
+//!   tick, or (a heavy scene) within 20% of the one before and under three
+//!   ticks (first ray tracing builds, Vulkan's first-use pipelines, ...),
+//!
+//! at most `CAP`. Each warm-up logs one line: what it waited for and how
+//! long each part took. `SOR_LOAD_WARM=0` = old (no hold).
+
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::time::{Duration, Instant};
+
+use sor_native::warm;
+
+/// The longest a warm-up holds the game.
+const CAP: Duration = Duration::from_secs(6);
+/// Real frames of a new area drawn before the hold starts.
+const AREA_FRAMES: u64 = 2;
+/// Steady replays in a row that count as warm.
+const FAST_STREAK: u32 = 3;
+/// A replay under this (render-thread time) is steady.
+const FAST: Duration = Duration::from_micros(16_667);
+/// A replay over this is never steady.
+const SLOW: Duration = Duration::from_millis(50);
+/// Replays that gave no picture in a row: nothing to warm with.
+const NO_REPLAY: u32 = 3;
+/// No new warm-up this soon after the last one ended.
+const GAP: Duration = Duration::from_secs(2);
+
+/// `SOR_LOAD_WARM` (default on; 0 = off).
+pub fn on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOR_LOAD_WARM").map_or(true, |v| v.trim() != "0"))
+}
+
+/// What a warm-up waits for (also the log's order).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Part {
+    Pipelines,
+    Dlss,
+    Packs,
+    Replays,
+}
+
+const PARTS: [(Part, &str); 4] = [
+    (Part::Pipelines, "path tracer pipelines"),
+    (Part::Dlss, "DLSS / ray reconstruction feature"),
+    (Part::Packs, "texture pack reading"),
+    (Part::Replays, "steady replays"),
+];
+
+/// What the renderer says is still waiting (one look).
+#[derive(Clone, Copy, Default, Debug)]
+pub(crate) struct Waiting {
+    pub pipelines: bool,
+    pub dlss: bool,
+    pub packs: usize,
+}
+
+impl Waiting {
+    fn now() -> Waiting {
+        let p = warm::pending();
+        Waiting { pipelines: p & warm::PT_PIPELINES != 0, dlss: p & warm::DLSS != 0, packs: sor_mod::texpack::reading() }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct PartState {
+    /// It was waited for at some point.
+    waited: bool,
+    /// Since when (from the start) it has been done.
+    done_at: Option<Duration>,
+}
+
+struct Run {
+    start: Instant,
+    area: Option<u32>,
+    in_flight: bool,
+    replays: u32,
+    no_picture: u32,
+    fast: u32,
+    worst: Duration,
+    first: Option<Duration>,
+    prev: Option<Duration>,
+    parts: [PartState; 4],
+}
+
+pub(crate) struct LoadWarm {
+    /// Area changes handled.
+    seen: u64,
+    last_end: Option<Instant>,
+    run: Option<Run>,
+    tx: Sender<Option<Duration>>,
+    rx: Receiver<Option<Duration>>,
+    /// The latest warm-up's log line (tests).
+    pub(crate) last_line: Option<String>,
+    /// Tests: the switch regardless of `SOR_LOAD_WARM`.
+    force_on: Option<bool>,
+}
+
+impl Default for LoadWarm {
+    fn default() -> Self {
+        let (tx, rx) = channel();
+        LoadWarm { seen: warm::area_changes(), last_end: None, run: None, tx, rx, last_line: None, force_on: None }
+    }
+}
+
+impl LoadWarm {
+    /// Whether a warm-up holds the game now.
+    pub(crate) fn active(&self) -> bool {
+        self.run.is_some()
+    }
+
+    /// Each redraw, before the game's ticks: whether they wait. `allowed`:
+    /// a warm-up may start (playing, not online).
+    pub(crate) fn hold(&mut self, now: Instant, allowed: bool) -> bool {
+        self.step(now, allowed, warm::area_changes(), warm::area_frames(), Waiting::now())
+    }
+
+    fn step(&mut self, now: Instant, allowed: bool, changes: u64, frames: u64, w: Waiting) -> bool {
+        if self.run.is_some() {
+            while let Ok(r) = self.rx.try_recv() {
+                self.replayed(r);
+            }
+            if !allowed {
+                self.end(now, "stopped");
+                return false;
+            }
+            if let Some(reason) = self.done(now, w) {
+                self.end(now, reason);
+                return false;
+            }
+            return true;
+        }
+        if changes == self.seen || frames < AREA_FRAMES {
+            return false;
+        }
+        self.seen = changes;
+        let enabled = self.force_on.unwrap_or_else(on);
+        if !enabled || !allowed || self.last_end.is_some_and(|e| now.saturating_duration_since(e) < GAP) {
+            return false;
+        }
+        // Replay results of an earlier warm-up are stale.
+        while self.rx.try_recv().is_ok() {}
+        self.run = Some(Run {
+            start: now,
+            area: warm::area(),
+            in_flight: false,
+            replays: 0,
+            no_picture: 0,
+            fast: 0,
+            worst: Duration::ZERO,
+            first: None,
+            prev: None,
+            parts: Default::default(),
+        });
+        warm::set_warming(true);
+        true
+    }
+
+    /// A replay for the render thread when it is idle: the sender for its
+    /// time (None: it gave no picture).
+    pub(crate) fn want_replay(&mut self, idle: bool) -> Option<Sender<Option<Duration>>> {
+        let r = self.run.as_mut()?;
+        if r.in_flight || !idle {
+            return None;
+        }
+        r.in_flight = true;
+        Some(self.tx.clone())
+    }
+
+    fn replayed(&mut self, took: Option<Duration>) {
+        let Some(r) = self.run.as_mut() else { return };
+        r.in_flight = false;
+        let Some(t) = took else {
+            r.no_picture += 1;
+            r.fast = 0;
+            return;
+        };
+        r.no_picture = 0;
+        r.replays += 1;
+        r.first.get_or_insert(t);
+        r.worst = r.worst.max(t);
+        let steady = t < FAST || (t < SLOW && r.prev.is_some_and(|p| t.as_secs_f64() <= p.as_secs_f64() * 1.2 + 0.001));
+        r.fast = if steady { r.fast + 1 } else { 0 };
+        r.prev = Some(t);
+    }
+
+    /// Why the warm-up ends now, if it does.
+    fn done(&mut self, now: Instant, w: Waiting) -> Option<&'static str> {
+        let r = self.run.as_mut()?;
+        let at = now.saturating_duration_since(r.start);
+        let ready = [!w.pipelines, !w.dlss, w.packs == 0, r.fast >= FAST_STREAK];
+        for (p, ok) in r.parts.iter_mut().zip(ready) {
+            if ok {
+                p.done_at.get_or_insert(at);
+            } else {
+                p.waited = true;
+                p.done_at = None;
+            }
+        }
+        if ready.iter().all(|x| *x) {
+            return Some("ready");
+        }
+        if r.no_picture >= NO_REPLAY {
+            return Some("the frame cannot be drawn again");
+        }
+        (at >= CAP).then_some("the cap")
+    }
+
+    fn end(&mut self, now: Instant, reason: &str) {
+        warm::set_warming(false);
+        self.last_end = Some(now);
+        let Some(r) = self.run.take() else { return };
+        let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+        let held = now.saturating_duration_since(r.start);
+        let parts: Vec<String> = PARTS
+            .iter()
+            .zip(r.parts)
+            .filter(|((p, _), s)| s.waited || *p == Part::Replays)
+            .map(|((_, name), s)| match s.done_at {
+                Some(d) => format!("{name} {:.0} ms", ms(d)),
+                None => format!("{name} not done"),
+            })
+            .collect();
+        let line = format!(
+            "load warm-up: area {}: held the game {:.0} ms, {} replays (first {:.1} ms, worst {:.1} ms); waited for: {}; ended by {reason}",
+            r.area.map_or("?".into(), |a| format!("{a:08x}")),
+            ms(held),
+            r.replays,
+            r.first.map_or(0.0, ms),
+            ms(r.worst),
+            parts.join(", "),
+        );
+        eprintln!("{line}");
+        self.last_line = Some(line);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn warm() -> LoadWarm {
+        LoadWarm { seen: 0, force_on: Some(true), ..Default::default() }
+    }
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    #[test]
+    fn holds_from_the_second_frame_of_a_new_area_until_warm() {
+        let mut w = warm();
+        let t0 = Instant::now();
+        let busy = Waiting { pipelines: true, dlss: true, packs: 5 };
+        // The first frame of the area: not yet.
+        assert!(!w.step(t0, true, 1, 1, busy));
+        // The second: the hold starts.
+        assert!(w.step(t0, true, 1, 2, busy));
+        assert!(w.active());
+        // A replay is asked for only when the render thread is idle, one at a time.
+        assert!(w.want_replay(false).is_none());
+        let tx = w.want_replay(true).expect("replay");
+        assert!(w.want_replay(true).is_none());
+        tx.send(Some(ms(80))).unwrap();
+        assert!(w.step(t0 + ms(100), true, 1, 2, busy));
+        // Pipelines and DLSS done, packs still reading.
+        let packs = Waiting { packs: 2, ..Default::default() };
+        for i in 0..3 {
+            w.want_replay(true).expect("replay").send(Some(ms(8))).unwrap();
+            assert!(w.step(t0 + ms(200 + i * 20), true, 1, 2, packs));
+        }
+        // Everything done: the hold ends and says what it waited for.
+        w.want_replay(true).expect("replay").send(Some(ms(8))).unwrap();
+        assert!(!w.step(t0 + ms(400), true, 1, 2, Waiting::default()));
+        assert!(!w.active());
+        let line = w.last_line.clone().expect("line");
+        assert!(line.contains("held the game 400 ms"), "{line}");
+        assert!(line.contains("path tracer pipelines 200 ms"), "{line}");
+        assert!(line.contains("texture pack reading 400 ms"), "{line}");
+        assert!(line.contains("steady replays 240 ms"), "{line}");
+        assert!(line.contains("ended by ready"), "{line}");
+        // The same area again: nothing.
+        assert!(!w.step(t0 + ms(5000), true, 1, 9, Waiting::default()));
+    }
+
+    #[test]
+    fn heavy_scenes_count_as_steady_once_replays_stop_shrinking() {
+        let mut w = warm();
+        let t0 = Instant::now();
+        assert!(w.step(t0, true, 1, 2, Waiting::default()));
+        // 4K path tracing: every replay over a tick, the first ones far over.
+        for (i, took) in [90, 60, 24, 23, 24].into_iter().enumerate() {
+            w.want_replay(true).expect("replay").send(Some(ms(took))).unwrap();
+            let held = w.step(t0 + ms(100 * (i as u64 + 1)), true, 1, 2, Waiting::default());
+            assert_eq!(held, i < 4, "replay {i}");
+        }
+    }
+
+    #[test]
+    fn ends_at_the_cap_and_when_nothing_can_be_replayed() {
+        let mut w = warm();
+        let t0 = Instant::now();
+        let busy = Waiting { pipelines: true, ..Default::default() };
+        assert!(w.step(t0, true, 1, 2, busy));
+        assert!(w.step(t0 + ms(5900), true, 1, 2, busy));
+        assert!(!w.step(t0 + CAP, true, 1, 2, busy));
+        assert!(w.last_line.as_deref().is_some_and(|l| l.contains("path tracer pipelines not done") && l.contains("ended by the cap")));
+        // A new area soon after: no hold (GAP); later: a hold.
+        assert!(!w.step(t0 + CAP + ms(100), true, 2, 2, busy));
+        assert!(w.step(t0 + CAP + ms(3000), true, 3, 2, busy));
+        for _ in 0..NO_REPLAY {
+            w.want_replay(true).expect("replay").send(None).unwrap();
+            w.step(t0 + CAP + ms(3100), true, 3, 2, busy);
+        }
+        assert!(!w.active());
+        assert!(w.last_line.as_deref().is_some_and(|l| l.contains("cannot be drawn again")));
+    }
+
+    #[test]
+    fn off_or_online_never_holds() {
+        let mut w = LoadWarm { seen: 0, force_on: Some(false), ..Default::default() };
+        assert!(!w.step(Instant::now(), true, 1, 2, Waiting::default()));
+        let mut w = warm();
+        assert!(!w.step(Instant::now(), false, 1, 2, Waiting::default()));
+        assert!(!w.active());
+    }
+}

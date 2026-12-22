@@ -36,6 +36,7 @@ mod coop_hud;
 mod crowd_hud;
 mod overlay_paint;
 mod picture_log;
+mod load_warm;
 mod coop_tags;
 mod boss_rush;
 mod coop_menu;

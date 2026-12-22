@@ -63,6 +63,16 @@ pub static LOOKS: AtomicU32 = AtomicU32::new(0);
 /// area's first frame could hold the game up for seconds).
 pub static BACKGROUND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Replacements asked of the background readers and not yet taken
+/// ([`reading`]).
+static READING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// How many replacements the background readers ([`BACKGROUND`]) are
+/// still reading for the renderer (a load warm-up waits for them).
+pub fn reading() -> usize {
+    READING.load(Relaxed)
+}
+
 /// Threads reading pack files in the background: a few at once keeps a
 /// hard disk from seeking between many files and still uses the CPU.
 const LOADERS: usize = 3;
@@ -712,6 +722,7 @@ impl TextureReplacer for TexturePacks {
                 match l.tx.send((l.gen, plan)) {
                     Ok(()) => {
                         l.look_asked.insert((t.id, bit));
+                        READING.store(l.asked.len() + l.look_asked.len(), Relaxed);
                         return None;
                     }
                     Err(e) => {
@@ -813,6 +824,7 @@ impl TexturePacks {
                 l.gen += 1;
                 l.asked.clear();
                 l.look_asked.clear();
+                READING.store(0, Relaxed);
             }
         }
     }
@@ -853,6 +865,7 @@ impl TexturePacks {
             return false;
         }
         l.asked.insert(t.id);
+        READING.store(l.asked.len() + l.look_asked.len(), Relaxed);
         true
     }
 
@@ -872,6 +885,7 @@ impl TexturePacks {
                 self.loaded.insert(id, r);
             }
         }
+        READING.store(l.asked.len() + l.look_asked.len(), Relaxed);
     }
 
     /// The replacement for `t` from the files (no cache). `parallel`:

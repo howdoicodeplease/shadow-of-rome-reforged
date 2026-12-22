@@ -464,7 +464,9 @@ impl PtDenoiser {
             if self.hold {
                 return None;
             }
-            if let Some(t) = self.tick {
+            // Under a load warm-up the held frame is drawn again and again
+            // at this size (sor_native::warm): it has lasted; make it now.
+            if let Some(t) = self.tick.filter(|_| !sor_native::warm::warming()) {
                 if !self.settle.ready(outputs.size, t, crate::settle::stable_frames()) {
                     return None;
                 }

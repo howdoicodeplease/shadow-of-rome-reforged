@@ -68,6 +68,11 @@ pub(crate) struct LoadBudget {
 
 impl LoadBudget {
     fn limit(&self) -> Option<Duration> {
+        // A load warm-up (`sor_native::warm`): the picture is held, so the
+        // packs' results all go to the GPU at once.
+        if self.limit.is_none() && sor_native::warm::warming() {
+            return None;
+        }
         self.limit.unwrap_or_else(budget_limit)
     }
 

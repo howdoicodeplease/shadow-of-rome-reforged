@@ -586,22 +586,32 @@ pub fn async_on() -> bool {
 /// the render thread makes the pipelines itself (once; path tracing never
 /// stays off while it is turned on).
 const WAIT_AT_MOST: std::time::Duration = std::time::Duration::from_secs(5);
+/// The same under a load warm-up (crate::warm), with the picture held.
+const WARM_WAIT: std::time::Duration = std::time::Duration::from_millis(1000);
 
 /// Whether the path tracer's pipelines can be made now without waiting or
 /// compiling (see [`async_on`]); starts the worker if it has not run. After
 /// [`WAIT_AT_MOST`] from the first ask it says yes anyway (the old way, logged).
 pub fn ready(gpu: &mut dyn RtGpu) -> bool {
     static FIRST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    use crate::warm as lw;
     if gpu.pipelines_ready(warm_jobs()) {
         *FIRST.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        lw::set_pending(lw::PT_PIPELINES, false);
         return true;
     }
     let first = *FIRST.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(std::time::Instant::now);
-    if first.elapsed() >= WAIT_AT_MOST {
-        eprintln!("pt: the warm-up worker is not done after {} s; making the path tracer's pipelines on the render thread", WAIT_AT_MOST.as_secs());
+    // Under a load warm-up (`crate::warm`) the picture is held: the
+    // render thread makes them after a short wait instead of 5 s of
+    // frames without path tracing and a stall in play (Vulkan, run19).
+    let wait = if lw::warming() { WARM_WAIT } else { WAIT_AT_MOST };
+    if first.elapsed() >= wait {
+        eprintln!("pt: the warm-up worker is not done after {:.1} s; making the path tracer's pipelines on the render thread", wait.as_secs_f32());
         *FIRST.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        lw::set_pending(lw::PT_PIPELINES, false);
         return true;
     }
+    lw::set_pending(lw::PT_PIPELINES, true);
     warm(gpu);
     false
 }
