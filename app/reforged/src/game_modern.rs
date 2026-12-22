@@ -614,7 +614,7 @@ impl Game {
     pub(super) fn modern_focus(&mut self, focused: bool) {
         // The settings test keeps playing whatever window has the focus
         // (its own steps switch "pause in the background").
-        self.modern.focused = focused || self.settings_test.is_some();
+        self.modern.focused = focused || self.settings_test.is_some() || self.play_test.is_some();
         if !focused {
             self.modern.held.clear();
         }

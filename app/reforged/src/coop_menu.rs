@@ -1155,6 +1155,31 @@ impl CoopMenu {
     }
 
     /// A mode run (started from here or online) is on.
+    /// For the play test: (More Modes screen open, a mode run on, wave
+    /// number, what is drawn over the game).
+    pub fn test_state(&self) -> (bool, bool, u32, &'static str) {
+        let wave = self.modes.lock().unwrap_or_else(|e| e.into_inner()).wave;
+        let view = match &self.view {
+            View::None => "none",
+            View::Word(_) => "title words",
+            View::Screen(..) => "modes screen",
+            View::Banner(..) => "wave banner",
+            View::Chapters(_) => "chapter select",
+            View::Versus(_) => "versus score",
+            View::Assign(_) => "assign screen",
+            View::Results(_) => "kills card",
+            View::Trial(_) => "trial pick card",
+            View::TrialOver(..) => "trial over card",
+        };
+        (self.open, self.in_run, wave, view)
+    }
+
+    /// For the play test: the title's More Modes line is on screen (and
+    /// whether the cursor is on it).
+    pub fn test_title_line(&self) -> Option<bool> {
+        self.title.lock().unwrap_or_else(|e| e.into_inner()).line.map(|l| l.lit)
+    }
+
     pub fn running(&self) -> bool {
         self.in_run
     }

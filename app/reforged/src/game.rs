@@ -399,6 +399,8 @@ struct Game {
     options_test: Option<OptionsTest>,
     /// `SOR_SETTINGS_TEST` (see `settings_test_run`).
     settings_test: Option<settings_test_run::Child>,
+    /// `SOR_PLAY_TEST` (see `play_test_run`).
+    play_test: Option<play_test_run::Child>,
     /// A snapshot being written on a worker thread.
     snap_writing: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
     /// A short message in the corner ("Saved", "Loaded", why not).
@@ -473,6 +475,8 @@ const SNAP_PATIENCE: u64 = 300;
 /// The game side of `--settings-test` (`crate::settings_test`).
 #[path = "settings_test_run.rs"]
 mod settings_test_run;
+#[path = "play_test_run.rs"]
+mod play_test_run;
 
 pub fn run(mut args: GameArgs) -> Result<(), String> {
     let dir = std::env::current_dir().unwrap_or_default();
@@ -737,6 +741,7 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         perf_test: PerfTest::from_env(),
         online_test: crate::online_test::OnlineTest::from_env(),
         settings_test: settings_test_run::Child::from_env(),
+        play_test: play_test_run::Child::from_env(),
         options_test: std::env::var("SOR_OPTIONS_TEST").ok().map(|_| OptionsTest { phase: 0, at: 0, buttons: 0, since: Instant::now(), saw_game: false, on_row: false, downs: 0, last: 0 }),
         snap_writing: None,
         toast: None,
@@ -1987,6 +1992,10 @@ impl Game {
                     t.buttons = 0;
                     t.on_row = on_row;
                 }
+            }
+            // The play test presses the controller itself.
+            if let Some(t) = self.play_test.as_mut() {
+                t.pad(&mut pad);
             }
             // Options on the title or pause menu: the PC settings open on
             // their Game page and the confirm never reaches the game, so
@@ -4482,6 +4491,7 @@ impl ApplicationHandler for Game {
         self.online_test_step(el);
         self.options_test_step(el);
         self.settings_test_step(el);
+        self.play_test_step(el);
         self.rprof.sums[RP_WAITHOOK] += hook.elapsed();
         let Some(gpu) = &self.gpu else { return };
         // The frame cap: sleep (still taking input) until close to the

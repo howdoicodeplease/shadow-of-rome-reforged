@@ -378,6 +378,17 @@ impl MenuMouse {
         self.active(tick) && matches!(self.menu, Some((Menu::Title { .. }, _)))
     }
 
+    /// The menu taking input with its cursor, first and last row (play
+    /// test).
+    pub fn test_cursor(&self, m: &mut Machine, tick: u64) -> Option<(String, i32, i32, i32)> {
+        if !self.active(tick) {
+            return None;
+        }
+        let (menu, _) = self.menu?;
+        let (c, a, b) = menu.range(m);
+        Some((format!("{menu:?}"), c, a, b))
+    }
+
     /// The menu taking input, for test logs.
     pub fn describe(&self) -> String {
         format!("{:?}", self.menu.map(|m| m.0))

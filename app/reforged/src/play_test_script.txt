@@ -1,0 +1,129 @@
+# Play test script (see play_test.rs for every command). One route per
+# block; a route that starts with "boot" gets a freshly started game.
+# Snapshot paths are from the game folder. Pictures are also checked for
+# 12 s after every load or cutscene, wherever that happens.
+
+route title
+  boot
+  until press-start 180 mash START 3
+  watch 4
+  press START
+  until title 30
+  watch 3
+  expect-clear
+
+route new-game
+  boot
+  until title 180 mash START 3
+  # New Game is the first row; then the difficulty select and any Yes/No.
+  menu-first
+  until movie 120 mash CROSS 1
+  watch 8
+  press START
+  until playing 600 mash CROSS 1.5
+  watch 10
+  sweep 8
+  perf 20 new-game
+  expect-clear
+
+route town
+  snap tests/scenes/snapshots/town.sorsnap
+  wait 2
+  watch 8
+  sweep 10
+  perf 30 town
+  # The same area again through the real loading screen.
+  warp here
+  until loading 30
+  until playing 180
+  watch 14
+  sweep 8
+  expect-clear
+
+route cell
+  snap tests/scenes/snapshots/cell.sorsnap
+  wait 2
+  watch 8
+  sweep 10
+  perf 30 cell
+  warp here
+  until loading 30
+  until playing 180
+  watch 14
+  expect-clear
+
+route arena
+  snap tests/scenes/snapshots/arena-fight.sorsnap
+  wait 2
+  watch 8
+  sweep 10
+  perf 30 arena
+  warp here
+  until loading 30
+  until playing 180
+  watch 14
+  expect-clear
+
+route ray-tracing-off-on
+  # The same moment with ray tracing off and on: saturation, dark parts.
+  set Display/Ray tracing = Off
+  snap tests/scenes/snapshots/arena-fight.sorsnap
+  wait 3
+  capture arena-rt-off
+  perf 15 arena-rt-off
+  set Display/Ray tracing = High
+  snap tests/scenes/snapshots/arena-fight.sorsnap
+  wait 3
+  capture arena-rt-high
+  compare arena-rt-off arena-rt-high
+  sweep 10
+  perf 15 arena-rt-high
+  set Display/Ray tracing = Off
+  snap tests/scenes/snapshots/town.sorsnap
+  wait 3
+  capture town-rt-off
+  set Display/Ray tracing = High
+  snap tests/scenes/snapshots/town.sorsnap
+  wait 3
+  capture town-rt-high
+  compare town-rt-off town-rt-high
+  sweep 10
+  perf 15 town-rt-high
+  set Display/Ray tracing = Off
+  snap tests/scenes/snapshots/cell.sorsnap
+  wait 3
+  capture cell-rt-off
+  set Display/Ray tracing = High
+  snap tests/scenes/snapshots/cell.sorsnap
+  wait 3
+  capture cell-rt-high
+  compare cell-rt-off cell-rt-high
+  sweep 10
+  restore
+
+route endless-arena
+  boot
+  until title 180 mash START 3
+  title-line
+  until modes-open 15
+  # Endless Arena is the first entry of More Modes.
+  press CROSS
+  until playing 600 mash CROSS 1
+  watch 10
+  # Past the arena's opening (the fighters wait in a line until then).
+  press CROSS 6
+  cheat god on
+  cheat onehit on
+  hunt on
+  until wave 3 480 mash SQUARE 0.3
+  hunt off
+  perf 20 endless
+  # Back to the title through the pause menu (last row, then Yes).
+  press START
+  until pause 15
+  menu-last
+  maybe choice 8
+  menu-first
+  until title-or-press 180 mash CROSS 2
+  watch 4
+  expect-clear

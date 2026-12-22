@@ -75,6 +75,7 @@ mod save_browser;
 mod saves;
 mod settings_menu;
 mod settings_test;
+mod play_test;
 mod snapshots;
 mod starting;
 mod startup;
@@ -266,6 +267,22 @@ fn main() {
                 Ok(false) => std::process::exit(1),
                 Err(e) => {
                     eprintln!("settings test: {e}");
+                    std::process::exit(2);
+                }
+            }
+        }
+    }
+    // `--play-test ...`: the play test (runs this exe again as the game,
+    // see `play_test`).
+    {
+        let mut it = std::env::args().skip(1);
+        if it.next().as_deref() == Some("--play-test") {
+            let a = play_test::parse(&mut it);
+            match play_test::run(a) {
+                Ok(true) => std::process::exit(0),
+                Ok(false) => std::process::exit(1),
+                Err(e) => {
+                    eprintln!("play test: {e}");
                     std::process::exit(2);
                 }
             }

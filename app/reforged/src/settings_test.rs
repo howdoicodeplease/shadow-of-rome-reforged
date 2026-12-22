@@ -960,7 +960,7 @@ pub fn run(a: Args) -> Result<bool, String> {
 }
 
 /// How the game ended, in words (a crash's signal or Windows code).
-fn exit_text(s: &std::process::ExitStatus) -> String {
+pub(crate) fn exit_text(s: &std::process::ExitStatus) -> String {
     #[cfg(unix)]
     {
         use std::os::unix::process::ExitStatusExt;
@@ -999,7 +999,7 @@ fn phase_counts(plan: &Plan) -> String {
 }
 
 /// Lines in a run log that mean something went wrong.
-fn is_error_line(l: &str) -> bool {
+pub(crate) fn is_error_line(l: &str) -> bool {
     l.contains("Validation Error")
         || l.contains("VUID-")
         || l.contains("panicked at")
