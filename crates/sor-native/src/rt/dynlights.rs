@@ -336,6 +336,7 @@ impl GameRt {
                 let lift = if small { 0.0 } else { tu.lift };
                 let position = [l.pos[0] + wob[0], l.pos[1] + (lift + wob[1].abs()) * self.up, l.pos[2] + wob[2]];
                 let color = [l.color[0] * tint[0] * gain, l.color[1] * tint[1] * gain, l.color[2] * tint[2] * gain];
+                let color = if old || self.relight.is_some() { color } else { fire_hue(color) };
                 added.push(point_lights.len());
                 point_lights.push(RtLight { kind: RtLightKind::Point { position, range, radius: fire_radius }, color });
             }
@@ -789,6 +790,21 @@ impl GameRt {
     }
 }
 
+/// A flame's colour (display-referred) so that the path tracer's decoding
+/// (`pt::linear`) keeps its brightness but gives the hue the game's numbers
+/// have as linear light. Decoded like a texture, a candle's red over blue
+/// went from 2.3 to 6 and the light turned deep orange, while the game lights
+/// the walls round the same candles almost white.
+fn fire_hue(c: [f32; 3]) -> [f32; 3] {
+    let luma = |c: [f32; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+    let given = luma(c);
+    if given <= 1e-6 {
+        return c;
+    }
+    let k = luma(crate::rt::pt::linear(c)) / given;
+    c.map(|x| (x.max(0.0) * k).powf(1.0 / 2.2))
+}
+
 /// `SOR_PT_FIRES=old`: path tracing's added flames as before Dec 21 (full
 /// strength, 2.5x the game's reach, candles included).
 fn pt_fires_old() -> bool {
@@ -822,4 +838,22 @@ pub(super) fn light_hold() -> std::time::Duration {
 
 fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fire_hue;
+    use crate::rt::pt::linear;
+
+    #[test]
+    fn a_flames_light_keeps_its_brightness_and_the_games_hue() {
+        let luma = |c: [f32; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+        // A library candle and a deep orange camp fire.
+        for c in [[0.79, 0.57, 0.35], [2.0, 0.96, 0.2]] {
+            let l = linear(fire_hue(c));
+            assert!((luma(l) / luma(linear(c)) - 1.0).abs() < 1e-3);
+            assert!((l[0] / l[2] - c[0] / c[2]).abs() < 1e-2);
+        }
+        assert_eq!(fire_hue([0.0; 3]), [0.0; 3]);
+    }
 }
