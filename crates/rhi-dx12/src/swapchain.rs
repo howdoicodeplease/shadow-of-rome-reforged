@@ -18,7 +18,8 @@ use crate::resource::{Image, ImageUsage};
 use crate::{Context, Error, Result};
 use std::sync::Arc;
 use windows::core::Interface;
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, WAIT_OBJECT_0};
+use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
@@ -94,6 +95,28 @@ fn tearing_supported(factory: &IDXGIFactory6) -> bool {
         && allow.as_bool()
 }
 
+/// Present pacing (`SOR_PRESENT_PACE`, on by default): the swapchain gets
+/// a frame-latency waitable object (latency 1 with VSync off, 3 = DXGI's
+/// default with VSync on) and 3 buffers with VSync off, and
+/// [`Swapchain::ready`] says whether a present now would wait on the GPU
+/// (the window's present shares the one direct queue with the frame's ray
+/// tracing: it blocked the main thread 5-17 ms, Dec 22). Never with
+/// Streamline (frame generation). `SOR_PRESENT_PACE=0`: 2 buffers, no
+/// waitable (the old way).
+pub fn present_pace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOR_PRESENT_PACE").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Back buffers: 3 when paced with VSync off (tearing flip model), else 2.
+fn buffers(paced: bool, vsync: bool) -> u32 {
+    if paced && !vsync {
+        3
+    } else {
+        2
+    }
+}
+
 /// A flip-model swapchain and its back buffers.
 pub struct Swapchain {
     ctx: Arc<Context>,
@@ -108,6 +131,11 @@ pub struct Swapchain {
     pub upgraded: bool,
     /// HDR in use (`Off` when the display or system cannot).
     pub hdr: Hdr,
+    /// The frame-latency waitable object (`present_pace`), as an integer
+    /// so the swapchain stays `Send`.
+    waitable: Option<isize>,
+    /// The waitable was taken for the next present (`ready`).
+    slot: bool,
 }
 
 impl Swapchain {
@@ -146,6 +174,11 @@ impl Swapchain {
             None => factory,
         };
         let format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        let paced = present_pace() && !upgraded;
+        let mut flags = if tearing { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32 } else { 0 };
+        if paced {
+            flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32;
+        }
         let desc = DXGI_SWAP_CHAIN_DESC1 {
             Width: width.max(1),
             Height: height.max(1),
@@ -153,13 +186,14 @@ impl Swapchain {
             Stereo: false.into(),
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-            BufferCount: 2,
+            BufferCount: buffers(paced, vsync),
             Scaling: DXGI_SCALING_STRETCH,
             SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
             AlphaMode: DXGI_ALPHA_MODE_IGNORE,
             // Always made with tearing allowed when the system has it, so
             // VSync can be switched without a new swapchain.
-            Flags: if tearing { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32 } else { 0 },
+            // Paced: also the frame-latency waitable object.
+            Flags: flags,
         };
         // SAFETY: the queue and HWND are live; the description is complete.
         let sc = unsafe {
@@ -167,6 +201,17 @@ impl Swapchain {
         }
         .map_err(|e| Error::NoDevice(format!("CreateSwapChainForHwnd: {e}")))?;
         let sc: IDXGISwapChain4 = sc.cast().map_err(|e| Error::NoDevice(format!("swapchain 4: {e}")))?;
+        let waitable = if paced {
+            // SAFETY: plain calls on the live swapchain, made with the
+            // waitable flag; the handle is ours to close (Drop).
+            unsafe {
+                let _ = sc.SetMaximumFrameLatency(if vsync { 3 } else { 1 });
+                let h = sc.GetFrameLatencyWaitableObject();
+                (!h.is_invalid() && !h.0.is_null()).then_some(h.0 as isize)
+            }
+        } else {
+            None
+        };
         let mut s = Swapchain {
             ctx: ctx.clone(),
             swapchain: sc,
@@ -177,6 +222,8 @@ impl Swapchain {
             tearing,
             upgraded,
             hdr: Hdr::Off,
+            waitable,
+            slot: false,
         };
         s.make_images()?;
         Ok(s)
@@ -219,8 +266,27 @@ impl Swapchain {
         &self.images[a.image as usize]
     }
 
+    /// Whether a present now would not wait (`present_pace`, VSync off):
+    /// false while the frame-latency slot is still taken by the last
+    /// present (the GPU has not shown it yet), so the caller can skip this
+    /// redraw instead of blocking in `Present`. Once true it stays true
+    /// until the next [`Swapchain::present`] (the slot is taken here).
+    /// Always true without pacing or with VSync on.
+    pub fn ready(&mut self) -> bool {
+        let Some(h) = self.waitable else { return true };
+        if self.vsync || self.slot {
+            return true;
+        }
+        // SAFETY: the swapchain's live waitable handle; a zero timeout
+        // only polls it.
+        let got = unsafe { WaitForSingleObject(HANDLE(h as *mut core::ffi::c_void), 0) } == WAIT_OBJECT_0;
+        self.slot = got;
+        got
+    }
+
     /// Presents the current buffer after the frame's commands were submitted.
     pub fn present(&mut self, _a: Acquired) -> Result<()> {
+        self.slot = false;
         let sync = if self.vsync { 1 } else { 0 };
         let flags = if self.vsync || !self.tearing { DXGI_PRESENT(0) } else { DXGI_PRESENT_ALLOW_TEARING };
         // SAFETY: the frame's command lists were executed before this call.
@@ -241,14 +307,22 @@ impl Swapchain {
         self.ctx.wait_idle()?;
         self.images.clear();
         // Must match the flags the swapchain was made with.
-        let flags = if self.tearing { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) };
-        // SAFETY: the GPU is idle; zero keeps the existing buffer count and
-        // format.
+        let flags = self.flags();
+        // Paced: 3 buffers with VSync off, 2 with it on (as before); not
+        // paced, zero keeps the existing count.
+        let count = if self.waitable.is_some() { buffers(true, vsync) } else { 0 };
+        // SAFETY: the GPU is idle; DXGI_FORMAT_UNKNOWN keeps the format.
         unsafe {
             self.swapchain
-                .ResizeBuffers(0, width.max(1), height.max(1), DXGI_FORMAT_UNKNOWN, flags)
+                .ResizeBuffers(count, width.max(1), height.max(1), DXGI_FORMAT_UNKNOWN, flags)
         }
         .map_err(|e| Error::NoDevice(format!("ResizeBuffers: {e}")))?;
+        if self.waitable.is_some() {
+            // SAFETY: plain call on the live swapchain (made with the
+            // waitable flag).
+            let _ = unsafe { self.swapchain.SetMaximumFrameLatency(if vsync { 3 } else { 1 }) };
+        }
+        self.slot = false;
         self.extent = (width.max(1), height.max(1));
         self.vsync = vsync;
         self.make_images()
@@ -265,7 +339,7 @@ impl Swapchain {
         }
         self.ctx.wait_idle()?;
         self.images.clear();
-        let flags = if self.tearing { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) };
+        let flags = self.flags();
         let apply = |s: &IDXGISwapChain4, h: Hdr, extent: (u32, u32)| -> bool {
             let (format, space) = h.format();
             // SAFETY: the GPU is idle and no back buffer is referenced.
@@ -333,6 +407,16 @@ impl Swapchain {
         })
     }
 
+    /// The flags the swapchain was made with (ResizeBuffers must repeat
+    /// them).
+    fn flags(&self) -> DXGI_SWAP_CHAIN_FLAG {
+        let mut f = if self.tearing { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 } else { 0 };
+        if self.waitable.is_some() {
+            f |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0;
+        }
+        DXGI_SWAP_CHAIN_FLAG(f)
+    }
+
     /// The swapchain (Streamline's proxy when [`Swapchain::upgraded`]).
     pub fn raw(&self) -> &IDXGISwapChain4 {
         &self.swapchain
@@ -349,5 +433,10 @@ impl Drop for Swapchain {
         // SAFETY: the queue is idle before the buffers and swapchain go.
         let _ = self.ctx.wait_idle();
         self.images.clear();
+        if let Some(h) = self.waitable.take() {
+            // SAFETY: our handle from GetFrameLatencyWaitableObject, closed
+            // once.
+            let _ = unsafe { CloseHandle(HANDLE(h as *mut core::ffi::c_void)) };
+        }
     }
 }

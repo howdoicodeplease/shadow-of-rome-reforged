@@ -1600,6 +1600,11 @@ impl Surface {
         self.swapchain.lock().unwrap().as_ref().map(|c| from_dx_format(c.format))
     }
 
+    /// Whether presenting now would not wait (`Swapchain::ready`).
+    pub fn ready(&self) -> bool {
+        self.swapchain.lock().unwrap().as_mut().is_none_or(|c| c.ready())
+    }
+
     pub fn current(this: &Arc<Self>) -> CurrentSurfaceTexture {
         let mut guard = this.swapchain.lock().unwrap();
         let Some(sc) = guard.as_mut() else { return CurrentSurfaceTexture::Lost };

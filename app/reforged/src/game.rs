@@ -449,6 +449,8 @@ struct Game {
     crowd_painted: Instant,
     /// When the lock-on wreath was last painted (`overlay_throttle`).
     marker_painted: Instant,
+    /// What the last present showed (`present_pace`).
+    presented: Presented,
     /// Main-loop time per window redraw by phase (`RedrawProf`), printed
     /// every 10 s next to the timing line.
     rprof: RedrawProf,
@@ -774,6 +776,7 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         crowd_clock: Instant::now(),
         crowd_painted: Instant::now(),
         marker_painted: Instant::now(),
+        presented: Presented { gen: 0, shown: None, at: Instant::now() },
         rprof: RedrawProf::default(),
         look_locked: false,
         look_delta: LookDelta::default(),
@@ -2998,8 +3001,8 @@ impl Game {
                 self.travel_hold = true;
                 if let Some(p) = self.clean_picture.clone() {
                     self.picture = Some(p);
-                    self.picture_src = "travel";
                     self.picture_gen += 1;
+                    self.picture_src = "travel";
                 }
                 return true;
             }
@@ -3009,8 +3012,8 @@ impl Game {
             // From the map's first frame: the area's last clean picture.
             if let Some(p) = self.clean_picture.clone() {
                 self.picture = Some(p);
-                self.picture_src = "travel";
                 self.picture_gen += 1;
+                self.picture_src = "travel";
             }
         }
         self.travel_hold = hold;
@@ -3489,8 +3492,8 @@ impl Game {
                 // The game shows the frame before: this picture is alpha 0
                 // of the newest frame's in-betweens.
                 self.picture = p;
-                self.picture_src = "tick";
                 self.picture_gen += 1;
+                self.picture_src = "tick";
                 // In-betweens of the frame before that are still held: too late.
                 gpu.held.clear();
                 gpu.shown_key = self.inbetween.gen() as f64;
@@ -3521,8 +3524,8 @@ impl Game {
             let (_, k, p) = gpu.held.drain(..=i).last().expect("found");
             if !self.travel_hold {
                 self.picture = Some(p);
-                self.picture_src = "between";
                 self.picture_gen += 1;
+                self.picture_src = "between";
                 gpu.shown_key = k;
                 self.timing.shown();
             }
@@ -3716,24 +3719,10 @@ impl Game {
         self.debug.prepare(&gpu.rt.device, &gpu.rt.queue, gpu.config.format, (gpu.config.width, gpu.config.height), self.frames);
         self.rprof.mark(RP_PREPARE);
         let tail0 = Instant::now();
-        let acquired = {
-            let _busy = crate::bootlog::open().then(|| crate::bootlog::Busy::new("waiting for a swap chain image"));
-            self.timing.time(Part::Acquire, || gpu.surface.get_current_texture())
-        };
-        let frame = match acquired {
-            gpu::CurrentSurfaceTexture::Success(f)
-            | gpu::CurrentSurfaceTexture::Suboptimal(f) => f,
-            gpu::CurrentSurfaceTexture::Outdated | gpu::CurrentSurfaceTexture::Lost => {
-                gpu.surface.configure(&gpu.rt.device, &gpu.config);
-                return;
-            }
-            _ => return,
-        };
-        let view = frame.texture.create_view(&gpu::TextureViewDescriptor {
-            format: Some(gpu.config.format),
-            ..Default::default()
-        });
-        let tail_acq = Instant::now();
+        // The overlays below are brought up to date first (none of them
+        // draws yet), then the swap chain image is acquired: a redraw that
+        // would show nothing new is skipped before it holds an image
+        // (`present_pace`).
         // The lock-on marker: where the game's 4:3 3D lands on the picture
         // (the widescreen and field-of-view options widen it about the
         // centre), redrawn only when it moves.
@@ -3868,6 +3857,8 @@ impl Game {
         }
         // The mini map, top right of the picture, repainted when what it
         // shows moves by a pixel or a degree.
+        // A new map arrived from the painter this redraw.
+        let mut minimap_new = false;
         let minimap_shown = self.minimap.as_ref().map(|v| {
             let (w, h) = (gpu.config.width, gpu.config.height);
             // Inside the HUD area (F1 > Display > HUD area), like the rest
@@ -3894,6 +3885,7 @@ impl Game {
             if let Some(((_, x, y), side, bytes)) = gpu.minimap_painter.take() {
                 gpu.minimap_ui.upload_bytes(&gpu.rt.device, &gpu.rt.queue, side, side, &bytes, x, y);
                 gpu.minimap_ready = true;
+                minimap_new = true;
             }
         });
         if minimap_shown.is_none() && (gpu.minimap_ready || gpu.minimap_key.is_some()) {
@@ -3905,6 +3897,76 @@ impl Game {
         }
         let minimap_shown = minimap_shown.filter(|_| gpu.minimap_ready);
         let tail_ovl = Instant::now();
+        // Present pacing (VSync off; never with frame generation or VR): no
+        // present when the game picture and every overlay are as last shown
+        // (the arena ran ~300 identical presents a second), and on Direct3D
+        // 12 none while the last present still waits for the GPU (the
+        // window's present shares the queue with the frame's ray tracing:
+        // the main thread blocked 5-17 ms in it). At least one present
+        // every 250 ms all the same.
+        let paced = present_pace()
+            && gpu.fg.is_none()
+            && self.vr.is_none()
+            // As the Direct3D 12 swapchain counts VSync off (latency 1).
+            && matches!(gpu.config.present_mode, gpu::PresentMode::Immediate | gpu::PresentMode::AutoNoVsync | gpu::PresentMode::Mailbox);
+        let shown_now = (
+            marker.is_some(),
+            tags_shown,
+            p2_shown.is_some(),
+            crowd_shown.is_some(),
+            minimap_shown.is_some(),
+            gpu.marker_at,
+            gpu.marker_paint,
+            gpu.coop_at,
+            gpu.crowd_key,
+        );
+        if paced {
+            let plain = !self.settings.open
+                && matches!(self.ui_shown, UiShown::Nothing)
+                && !self.diff_shown
+                && !self.browser_shown
+                && !self.start_shown
+                && self.loading_alpha <= 0.0
+                && !self.title_shown.0
+                && !self.pause_shown
+                && !self.coop_menu_shown
+                && !self.lobby_shown
+                && self.modern.photo.is_none()
+                && self.toast.is_none()
+                && self.online.is_none()
+                && self.display.perf == crate::perf_overlay::Level::Off
+                && !self.display.frame_graph
+                && !self.debug.enabled
+                && tags_shown == [false; 4]
+                && !minimap_new;
+            let same = plain
+                && self.presented.gen == self.picture_gen
+                && self.presented.shown == Some(shown_now)
+                && self.presented.at.elapsed() < std::time::Duration::from_millis(250);
+            if same || !gpu.surface.ready() {
+                self.rprof.skipped += 1;
+                return;
+            }
+        }
+        let acquired = {
+            let _busy = crate::bootlog::open().then(|| crate::bootlog::Busy::new("waiting for a swap chain image"));
+            self.timing.time(Part::Acquire, || gpu.surface.get_current_texture())
+        };
+        let frame = match acquired {
+            gpu::CurrentSurfaceTexture::Success(f)
+            | gpu::CurrentSurfaceTexture::Suboptimal(f) => f,
+            gpu::CurrentSurfaceTexture::Outdated | gpu::CurrentSurfaceTexture::Lost => {
+                gpu.surface.configure(&gpu.rt.device, &gpu.config);
+                return;
+            }
+            _ => return,
+        };
+        let view = frame.texture.create_view(&gpu::TextureViewDescriptor {
+            format: Some(gpu.config.format),
+            ..Default::default()
+        });
+        self.presented = Presented { gen: self.picture_gen, shown: Some(shown_now), at: Instant::now() };
+        let tail_acq = Instant::now();
         let picture = &self.picture;
         // Not before the game has loaded: over the black boot screen the
         // overlay and its graph of boot-length frames look broken.
@@ -4138,7 +4200,7 @@ impl Game {
         let tail_end = Instant::now();
         let t = &mut self.rprof.tail;
         let mut prev = tail0;
-        for (i, at) in [tail_acq, tail_ovl, tail_prep, tail_sub.get(), tail_pres.get(), tail_end].into_iter().enumerate() {
+        for (i, at) in [tail_ovl, tail_acq, tail_prep, tail_sub.get(), tail_pres.get(), tail_end].into_iter().enumerate() {
             t[i] += at.saturating_duration_since(prev);
             prev = at;
         }
@@ -4186,6 +4248,7 @@ impl ApplicationHandler for Game {
                     let out = Some(perf_render_size((gpu.config.width, gpu.config.height)));
                     gpu.set(move |r| r.set_output(out));
                     self.picture = None;
+                    self.picture_gen += 1;
                     // An automatic shape follows the window.
                     self.push_shape();
                 }
@@ -4613,6 +4676,38 @@ pub(crate) fn open_window_gpu_api(
     // The PS2 picture is already gamma encoded: write it as is.
     config.format = surface.format().unwrap_or(config.format).remove_srgb_suffix();
     Ok((device, queue, surface, config))
+}
+
+/// Present pacing (`SOR_PRESENT_PACE`, on by default; VSync off only, never
+/// with frame generation or VR): a redraw whose picture and overlays are
+/// what the last present showed is not presented again, and on Direct3D 12
+/// none is while the last present still waits for the GPU
+/// (`rhi_dx12::swapchain::Swapchain::ready`). `SOR_PRESENT_PACE=0`: every
+/// redraw presents (old).
+fn present_pace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOR_PRESENT_PACE").map_or(true, |v| v.trim() != "0"))
+}
+
+/// What a redraw shows besides the game picture: which overlays are up
+/// and their places and paints (`present_pace`).
+type OverlaysShown = (
+    bool,
+    [bool; 4],
+    bool,
+    bool,
+    bool,
+    Option<(u32, u32, u32)>,
+    Option<(u32, u8, u16, u16)>,
+    Option<(u32, u32, u32, u32, crate::coop_hud::P2Bar)>,
+    Option<(i32, i64, u8, u32, u32, u32)>,
+);
+
+/// The last present: picture generation, overlays, when.
+struct Presented {
+    gen: u64,
+    shown: Option<OverlaysShown>,
+    at: Instant,
 }
 
 /// The crowd meter and the lock-on wreath are painted (on the CPU, then
@@ -5301,7 +5396,7 @@ const RP_OUTSIDE: usize = 6;
 /// `about_to_wait`'s own work (part of outside).
 const RP_WAITHOOK: usize = 7;
 /// The parts of a redraw's tail (`RedrawProf::tail`).
-const TAIL_NAMES: [&str; 6] = ["acquire", "overlays", "text/fg", "encode", "submit", "present"];
+const TAIL_NAMES: [&str; 6] = ["overlays", "acquire", "text/fg", "encode", "submit", "present"];
 const RP_NAMES: [&str; 8] = ["ticks", "pictures", "in-betweens", "ui", "prepare", "tail", "outside", "(of which about_to_wait)"];
 
 /// Main-loop wall time per window redraw, by phase: what keeps the loop
@@ -5321,6 +5416,9 @@ struct RedrawProf {
     /// (`TAIL_NAMES`), and how many did.
     tail: [Duration; 6],
     tail_n: u32,
+    /// Redraws not presented (`present_pace`: nothing new, or the last
+    /// present still waiting for the GPU).
+    skipped: u32,
     period: Duration,
     worst: Duration,
     n: u32,
@@ -5356,7 +5454,7 @@ impl RedrawProf {
             line += &format!(" rest {:.2}; frame-cap sleeps {} asking {:.1} ms in all", ms(self.period.saturating_sub(sum)), self.waits, self.wait_asked.as_secs_f64() * 1000.0);
             println!("{line}");
             if self.tail_n > 0 {
-                let mut l = format!("reforged: redraw tail ms over {} shown:", self.tail_n);
+                let mut l = format!("reforged: redraw tail ms over {} shown ({} not presented):", self.tail_n, self.skipped);
                 for (i, name) in TAIL_NAMES.iter().enumerate() {
                     l += &format!(" {name} {:.2}", self.tail[i].as_secs_f64() * 1000.0 / f64::from(self.tail_n));
                 }

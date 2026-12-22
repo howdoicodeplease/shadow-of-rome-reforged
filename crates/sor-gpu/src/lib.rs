@@ -2644,6 +2644,18 @@ impl Surface {
         sc.as_ref().map(|c| from_vk_format(c.format))
     }
 
+    /// Whether a present now would not wait on the GPU: Direct3D 12 with
+    /// present pacing and VSync off polls the swapchain's frame-latency
+    /// object (`rhi_dx12::swapchain::Swapchain::ready`); always true on
+    /// Vulkan.
+    pub fn ready(&self) -> bool {
+        match &self.imp {
+            SurfImp::Vk(_) => true,
+            #[cfg(windows)]
+            SurfImp::Dx(s) => s.ready(),
+        }
+    }
+
     pub fn get_current_texture(&self) -> CurrentSurfaceTexture {
         let s = match &self.imp {
             SurfImp::Vk(s) => s,
