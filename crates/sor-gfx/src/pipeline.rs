@@ -345,6 +345,8 @@ fn vu1_stage(
     let mut gate = crate::native::Vu1Gate::default();
     let mut stats = Stats::default();
     let mut routing = crate::native::NativeRouting::default();
+    // PATH2 as sent on, to know an upload's pixels from tags.
+    let mut path2 = sor_gs::gif::StreamPos::default();
     while let Ok(msg) = rx.recv() {
         let (writes, packets, field) = match msg {
             ToVu1::Widescreen(on) => {
@@ -377,6 +379,7 @@ fn vu1_stage(
                 ring = ring_cfg.map(|(frames, max)| record::Ring::new(&ring_table, frames, max));
                 match crate::state_unpack(&data).and_then(|(v, _)| vif1.load_state(v)) {
                     Ok(()) => {
+                        path2 = Default::default();
                         if tx.send(GsMsg::Load(data, reply)).is_err() {
                             return;
                         }
@@ -452,6 +455,7 @@ fn vu1_stage(
                     let mut own: Option<((u64, u32), bool)> = None;
                     for (at, out) in outs {
                         let owned = routing.vif_owner(&p, at);
+                        let inside = matches!(&out, Output::Path2(g) if path2.advance(g));
                         if let Some((o, true)) = owned {
                             items.push(Item::Mark(o.frame, o.anchor.0));
                         }
@@ -473,7 +477,9 @@ fn vu1_stage(
                                 if let Output::Path1(g) | Output::Skim(g) | Output::Path2(g) = &out {
                                     let path = if matches!(out, Output::Path2(_)) { 2 } else { 1 };
                                     if !g.is_empty() {
-                                        let u = sor_gs::gif::transfers_only(g).unwrap_or_else(|| g.clone());
+                                        // The pixels of an upload whose header
+                                        // came before go through as they are.
+                                        let u = (!inside).then(|| sor_gs::gif::transfers_only(g)).flatten().unwrap_or_else(|| g.clone());
                                         if !u.is_empty() {
                                             items.push(Item::Path(path, u, false));
                                         }

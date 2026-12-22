@@ -191,11 +191,57 @@ pub struct Elide {
     /// Payload bytes left out since the last [`Elide::take_bytes`].
     bytes: u64,
     /// Texture sends whose pictures the PC side already holds (the
-    /// game's per-frame re-send of an area's textures): tag address ->
-    /// the tag as the game wrote it. A tag read there that is still the
-    /// same and is a bare `DIRECT` of its whole payload leaves both codes
-    /// and its payload out of the capture (see [`Elide::set_direct`]).
-    direct: std::collections::HashMap<u32, (u64, u64)>,
+    /// game's per-frame re-send of an area's textures), by the address of
+    /// the send's first tag. See [`Elide::set_direct`].
+    direct: std::collections::HashMap<u32, TexSend>,
+    /// The image tag of the send whose header was just left out.
+    image_next: Option<u32>,
+}
+
+/// One texture send as the game built it: a `cnt` tag with the GIF header
+/// (where the pixels go, and the IMAGE tag) and, right after it, the tag
+/// that brings the pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TexSend {
+    /// The header's DMA tag (lower and upper half) and payload.
+    pub head: (u64, u64),
+    pub gif: [u64; 2 * TexSend::HEAD_QWC as usize],
+    /// The pixels' DMA tag.
+    pub image: (u64, u64),
+}
+
+impl TexSend {
+    /// Quadwords of the header, and where the pixels' tag is from its tag.
+    pub const HEAD_QWC: u32 = 6;
+    pub const IMAGE_TAG: u32 = 16 + Self::HEAD_QWC * 16;
+
+    /// The send whose first tag is at `at`, read through `read`.
+    pub fn read(at: u32, mut read: impl FnMut(u32) -> u64) -> TexSend {
+        let mut gif = [0; 2 * Self::HEAD_QWC as usize];
+        for (i, w) in gif.iter_mut().enumerate() {
+            *w = read(at.wrapping_add(16 + 8 * i as u32));
+        }
+        let mut tag = |a: u32| (read(a), read(a.wrapping_add(8)));
+        TexSend { head: tag(at), gif, image: tag(at.wrapping_add(Self::IMAGE_TAG)) }
+    }
+
+    /// Whether both tags are what [`Elide`] can leave out: a `cnt` of the
+    /// header (so the pixels' tag is the next one read) and a `ref` or
+    /// `cnt` of pixels, each a `NOP` and a `DIRECT` of its whole payload.
+    fn whole(&self) -> bool {
+        let bare = |(lo, hi): (u64, u64)| {
+            let qwc = lo as u32 & 0xffff;
+            qwc > 0 && hi as u32 == 0 && (hi >> 32) as u32 == 0x5000_0000 | qwc
+        };
+        let id = |(lo, _): (u64, u64)| lo >> 28 & 7;
+        bare(self.head)
+            && bare(self.image)
+            && id(self.head) == 1
+            && self.head.0 & 0xffff == u64::from(Self::HEAD_QWC)
+            && matches!(id(self.image), 1..=4)
+            // An interrupt could end the chain between the two.
+            && self.head.0 >> 31 & 1 == 0
+    }
 }
 
 impl Elide {
@@ -213,16 +259,30 @@ impl Elide {
         self.ranges = merged;
     }
 
-    /// Replaces the texture-send tags (tag address, lower and upper half).
-    pub fn set_direct(&mut self, tags: impl IntoIterator<Item = (u32, u64, u64)>) {
-        self.direct = tags.into_iter().map(|(a, lo, hi)| (a, (lo, hi))).collect();
+    /// Replaces the texture sends (by the address of their first tag).
+    ///
+    /// A send is left out whole or not at all, and only while every word
+    /// of its header and of both tags is as it was handed over. The header
+    /// tag alone says nothing (it is the same for every texture), and the
+    /// game builds other sends in the same memory: pixels that arrive
+    /// without their header are read as GIF tags, and fill the GS
+    /// registers with noise that stays for the rest of the area.
+    pub fn set_direct(&mut self, sends: impl IntoIterator<Item = (u32, TexSend)>) {
+        self.direct = sends.into_iter().filter(|(_, s)| s.whole()).collect();
     }
 
-    /// Whether the tag at `tadr` reads `lo`/`hi`, was handed over by
-    /// [`Elide::set_direct`], and its codes are a `NOP` and a `DIRECT` of
-    /// exactly its `qwc` quadwords.
-    fn direct_ok(&self, tadr: u32, lo: u64, hi: u64, qwc: u32) -> bool {
-        qwc > 0 && self.direct.get(&tadr) == Some(&(lo, hi)) && hi as u32 == 0 && (hi >> 32) as u32 == 0x5000_0000 | qwc
+    /// Whether the payload of the tag at `tadr` is left out: the header of
+    /// a send that is unchanged in memory, or the pixels after one.
+    fn direct_ok(&mut self, tadr: u32, read: impl FnMut(u32) -> u64) -> bool {
+        if self.image_next.take() == Some(tadr) {
+            return true;
+        }
+        let Some(want) = self.direct.get(&tadr) else { return false };
+        if TexSend::read(tadr, read) != *want {
+            return false;
+        }
+        self.image_next = Some(tadr.wrapping_add(TexSend::IMAGE_TAG));
+        true
     }
 
     pub fn covers(&self, addr: u32) -> bool {
@@ -507,21 +567,21 @@ impl Hardware {
                 }
                 1 => {
                     // cnt
-                    if !self.elide_payload(ch, tte, tadr, qwc, hi, out) && !self.elide_direct(ch, tte, tadr, lo, hi, qwc, out) {
+                    if !self.elide_payload(ch, tte, tadr, qwc, hi, out) && !self.elide_direct(mem, ch, tte, tadr, qwc, out) {
                         copy_qw(mem, after, qwc, out);
                     }
                     next = Some(after.wrapping_add(qwc * 16));
                 }
                 2 => {
                     // next
-                    if !self.elide_payload(ch, tte, tadr, qwc, hi, out) && !self.elide_direct(ch, tte, tadr, lo, hi, qwc, out) {
+                    if !self.elide_payload(ch, tte, tadr, qwc, hi, out) && !self.elide_direct(mem, ch, tte, tadr, qwc, out) {
                         copy_qw(mem, after, qwc, out);
                     }
                     next = Some(addr);
                 }
                 3 | 4 => {
                     // ref / refs
-                    if !self.elide_payload(ch, tte, tadr, qwc, hi, out) && !self.elide_direct(ch, tte, tadr, lo, hi, qwc, out) {
+                    if !self.elide_payload(ch, tte, tadr, qwc, hi, out) && !self.elide_direct(mem, ch, tte, tadr, qwc, out) {
                         copy_qw(mem, addr, qwc, out);
                     }
                     next = Some(after);
@@ -585,9 +645,8 @@ impl Hardware {
     /// Leaves out a texture send the PC side already holds (see
     /// [`Elide::set_direct`]): both codes become `NOP`s and its image
     /// data is not captured. False: capture it.
-    #[allow(clippy::too_many_arguments)]
-    fn elide_direct(&mut self, ch: Channel, tte: bool, tadr: u32, lo: u64, hi: u64, qwc: u32, out: &mut [u8]) -> bool {
-        if !(tte && self.track && ch == Channel::Vif1 && self.elide.direct_ok(tadr, lo, hi, qwc)) {
+    fn elide_direct(&mut self, mem: &mut dyn GuestMem, ch: Channel, tte: bool, tadr: u32, qwc: u32, out: &mut [u8]) -> bool {
+        if !(tte && self.track && ch == Channel::Vif1 && self.elide.direct_ok(tadr, |a| mem.read_u64(bus(a) + (a & 8)))) {
             return false;
         }
         let at = out.len() - 8;
@@ -821,20 +880,56 @@ mod tests {
         assert_eq!(elide_codes(0x6900_0000u64 << 32 | 0x000a_0000u64 << 32, 4), Some(0));
         // Filling write (WL 4 > CL 2) changes the size.
         assert_eq!(elide_codes(0x0100_0402u64 | (0x6c18_0000u64 << 32), 24), None);
-        let mut d = Elide::default();
-        d.set_direct([(0x100, 0x3000_0000_1000_0004, 0x5000_0004u64 << 32)]);
-        assert!(d.direct_ok(0x100, 0x3000_0000_1000_0004, 0x5000_0004u64 << 32, 4));
-        // Changed since, another address, or codes that are not a bare
-        // DIRECT of the whole payload: captured.
-        assert!(!d.direct_ok(0x100, 0x3000_0000_1000_0005, 0x5000_0004u64 << 32, 4));
-        assert!(!d.direct_ok(0x110, 0x3000_0000_1000_0004, 0x5000_0004u64 << 32, 4));
-        assert!(!d.direct_ok(0x100, 0x3000_0000_1000_0004, 0x5000_0003u64 << 32, 4));
         let mut e = Elide::default();
         e.set(vec![(0x200, 0x300), (0x100, 0x180), (0x170, 0x210)]);
         assert!(e.covers(0x100) && e.covers(0x20f) && e.covers(0x2ff));
         assert!(!e.covers(0xff) && !e.covers(0x300));
     }
     use crate::mem::PagedMem;
+
+    /// A texture send at `at`: header to `dbp`, `qwc` quadwords of pixels.
+    fn tex_send(m: &mut PagedMem, at: u32, dbp: u64, qwc: u64, pixels: u32) {
+        m.write_u64(at, 6 | 1 << 28);
+        m.write_u64(at + 8, 0x5000_0006 << 32);
+        let gif = [0x1000_0000_0000_0004, 0xe, dbp << 32, 0x50, 0, 0x51, 0, 0x52, 0, 0x53, qwc | 2 << 58, 0];
+        for (i, w) in gif.into_iter().enumerate() {
+            m.write_u64(at + 16 + 8 * i as u32, w);
+        }
+        m.write_u64(at + 0x70, qwc | 3 << 28 | u64::from(pixels) << 32);
+        m.write_u64(at + 0x78, (0x5000_0000 | qwc) << 32);
+    }
+
+    /// The game builds a different texture's send where a skipped one was:
+    /// both parts must come through, never the pixels without the header.
+    #[test]
+    fn a_texture_send_is_left_out_whole_or_not_at_all() {
+        let run = |change: &dyn Fn(&mut PagedMem)| {
+            let mut m = PagedMem::new();
+            fill(&mut m, 0x8000, 8, 0xaa);
+            fill(&mut m, 0x9000, 8, 0xbb);
+            tex_send(&mut m, 0x1000, 0x3000, 8, 0x8000);
+            m.write_u64(0x1080, 7 << 28);
+            m.write_u64(0x1088, 0);
+            let mut hw = Hardware::new();
+            hw.set_tracking(true);
+            let send = TexSend::read(0x1000, |a| m.read_u64(a));
+            hw.elide.set_direct([(0x1000, send)]);
+            change(&mut m);
+            hw.write(&mut m, 0x1000_9030, 0x1000);
+            hw.write(&mut m, 0x1000_9000, 0x145); // chain, TTE, STR
+            hw.take_packets().remove(0).data
+        };
+        // Unchanged: three tags, no payload, no codes.
+        assert_eq!(run(&|_| {}), vec![0; 48]);
+        let whole = 48 + 6 * 16 + 8 * 16;
+        // Other pixels (the header tag reads the same as before).
+        let d = run(&|m| tex_send(m, 0x1000, 0x3000, 8, 0x9000));
+        assert_eq!((d.len(), d[12..16].to_vec()), (whole, vec![6, 0, 0, 0x50]));
+        // The same pixels sent somewhere else.
+        assert_eq!(run(&|m| tex_send(m, 0x1000, 0x3100, 8, 0x8000)).len(), whole);
+        // A different size.
+        assert_eq!(run(&|m| tex_send(m, 0x1000, 0x3000, 4, 0x8000)).len(), whole - 4 * 16);
+    }
 
     fn tag(m: &mut PagedMem, at: u32, id: u64, qwc: u64, addr: u32, irq: bool) {
         let lo = qwc | (id << 28) | (u64::from(irq) << 31) | (u64::from(addr) << 32);

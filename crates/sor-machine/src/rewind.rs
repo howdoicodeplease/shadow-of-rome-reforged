@@ -224,7 +224,8 @@ impl Rewind {
         // Decode the platform first: a bad buffer leaves the game alone.
         let p = &self.points[at];
         m.plat.load_state(&mut Reader::new(&p.plat)).map_err(|e| format!("platform: {e}"))?;
-        if m.native.is_some() {
+        if let Some(c) = m.native.as_mut() {
+            c.forget_elide();
             m.plat.hw.set_tracking(true);
         }
         let t_plat = t.elapsed();

@@ -354,6 +354,13 @@ impl Capture {
         Some(self.elide.iter().map(|(_, r)| (r.start, r.end)).collect())
     }
 
+    /// After a snapshot load or a rewind: the lines noted so far belong to
+    /// the run being replaced; the loaded memory holds other packets there.
+    pub fn forget_elide(&mut self) {
+        self.elide.clear();
+        self.elide_dirty = true;
+    }
+
     /// Whether levels and characters draw natively with textures from the
     /// table (their vertex lines are left out, see [`elide_ok`]): the
     /// GS-memory copies of the area's textures then have no reader.

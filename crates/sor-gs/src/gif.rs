@@ -204,8 +204,61 @@ pub fn transfers_only(data: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Where a path's stream is between chunks, without a GS: how much of the
+/// current packet is still to come. A texture upload's header and pixels
+/// arrive as separate chunks, and [`transfers_only`] must never see the
+/// pixels: some of them parse as tags, and what it then makes of them
+/// leaves the GS reading the packets after them as pixels, and pixels as
+/// register writes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StreamPos {
+    /// Quadwords left of the packet the stream is inside of.
+    left: u64,
+}
+
+impl StreamPos {
+    /// Moves over a chunk; true when it starts inside a packet that an
+    /// earlier chunk opened.
+    pub fn advance(&mut self, data: &[u8]) -> bool {
+        let inside = self.left > 0;
+        let n = (data.len() / 16) as u64;
+        let mut at = 0u64;
+        while at < n {
+            if self.left == 0 {
+                let i = at as usize * 16;
+                let tag = GifTag::parse(&data[i..i + 16]);
+                let words = u64::from(tag.nloop) * u64::from(tag.nreg);
+                self.left = match tag.flg {
+                    Flg::Packed => words,
+                    Flg::Reglist => words.div_ceil(2),
+                    Flg::Image => u64::from(tag.nloop),
+                };
+                at += 1;
+            }
+            let k = self.left.min(n - at);
+            self.left -= k;
+            at += k;
+        }
+        inside
+    }
+}
+
 #[cfg(test)]
 mod transfers_tests {
+    /// Zero pixels parse as empty tags: filtered on their own they vanish.
+    #[test]
+    fn pixels_in_a_chunk_of_their_own_are_known_as_such() {
+        let head = [q(1 | 1 << 60, 0xe), q(0, 0x53), q(4 | 2 << 58, 0)].concat();
+        let pixels = [q(0, 0), q(0, 0), q(0, 0), q(0, 0)].concat();
+        assert_eq!(transfers_only(&head), None);
+        assert_eq!(transfers_only(&pixels), Some(Vec::new()));
+        let mut p = super::StreamPos::default();
+        assert!(!p.advance(&head));
+        assert!(p.advance(&pixels[..16]));
+        assert!(p.advance(&pixels[16..]));
+        assert!(!p.advance(&head));
+    }
+
     use super::transfers_only;
 
     fn q(lo: u64, hi: u64) -> Vec<u8> {

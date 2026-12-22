@@ -374,7 +374,8 @@ impl Boot {
         // The loaded hardware starts with DMA tracking off; the native
         // renderer needs it back on, or every native system silently falls
         // back to the GS path after a load.
-        if m.native.is_some() {
+        if let Some(c) = m.native.as_mut() {
+            c.forget_elide();
             m.plat.hw.set_tracking(true);
         }
         let tp = t0.elapsed();

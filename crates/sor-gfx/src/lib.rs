@@ -171,7 +171,10 @@ impl Frontend {
                             if let Output::Path1(g) | Output::Skim(g) | Output::Path2(g) = &out {
                                 let path = if matches!(out, Output::Path2(_)) { 2 } else { 1 };
                                 if !g.is_empty() {
-                                    let u = sor_gs::gif::transfers_only(g).unwrap_or_else(|| g.clone());
+                                    // The pixels of an upload whose header
+                                    // came before go through as they are.
+                                    let inside = self.gs.paths[path].nloop > 0;
+                                    let u = (!inside).then(|| sor_gs::gif::transfers_only(g)).flatten().unwrap_or_else(|| g.clone());
                                     if !u.is_empty() {
                                         self.gs.draws_enabled = false;
                                         self.gs.feed_path(path, &u);

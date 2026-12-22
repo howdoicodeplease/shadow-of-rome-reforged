@@ -20,6 +20,7 @@
 use std::sync::{Arc, Mutex};
 
 use sor_native::textab::{self, psm, Entry, Pixels};
+use sor_platform::hw::TexSend;
 use sor_platform::snapshot::{Reader, SnapError, Writer};
 use sor_sim::guest::Guest;
 
@@ -606,7 +607,7 @@ impl CallHook for VramTexHook {
                 let now = FRAME.load(std::sync::atomic::Ordering::Relaxed);
                 let mut r = lock(&RELOADS);
                 r.0.retain(|(f, ..)| *f + 1 >= now);
-                r.0.extend(tags.into_iter().map(|(a, lo, hi)| (now, a, lo, hi)));
+                r.0.extend(tags.into_iter().map(|(a, s)| (now, a, s)));
                 r.1 = true;
             }
             return;
@@ -646,9 +647,9 @@ impl CallHook for VramTexHook {
     }
 }
 
-/// Re-sent texture tags (frame they were built in, tag address, lower and
-/// upper half), and whether they changed since [`take_reload_tags`].
-static RELOADS: Mutex<(Vec<(u64, u32, u64, u64)>, bool)> = Mutex::new((Vec::new(), false));
+/// Texture re-sends (frame they were built in, address of the first tag,
+/// the send), and whether they changed since [`take_reload_tags`].
+static RELOADS: Mutex<(Vec<(u64, u32, TexSend)>, bool)> = Mutex::new((Vec::new(), false));
 
 /// `SOR_DMA_ELIDE=0` captures the texture re-sends too.
 fn reload_elide_on() -> bool {
@@ -656,9 +657,9 @@ fn reload_elide_on() -> bool {
     *ON.get_or_init(|| std::env::var("SOR_DMA_ELIDE").map_or(true, |v| v != "0"))
 }
 
-/// The re-send tags of this frame and the one before, when they changed
+/// The re-sends of this frame and the one before, when they changed
 /// (see `sor_platform::hw::Elide::set_direct`).
-pub fn take_reload_tags() -> Option<Vec<(u32, u64, u64)>> {
+pub fn take_reload_tags() -> Option<Vec<(u32, TexSend)>> {
     let now = FRAME.load(std::sync::atomic::Ordering::Relaxed);
     let mut r = lock(&RELOADS);
     let before = r.0.len();
@@ -666,13 +667,13 @@ pub fn take_reload_tags() -> Option<Vec<(u32, u64, u64)>> {
     if !std::mem::take(&mut r.1) && r.0.len() == before {
         return None;
     }
-    Some(r.0.iter().map(|&(_, a, lo, hi)| (a, lo, hi)).collect())
+    Some(r.0.iter().map(|&(_, a, s)| (a, s)).collect())
 }
 
-/// The tags of a re-send packet built at `top` for VRAM frame `frame`
+/// The sends of a re-send packet built at `top` for VRAM frame `frame`
 /// whose every picture the texture table holds (as filed from the same
 /// frame at the same GS address); none when any is missing.
-fn reload_tags(g: &mut dyn Guest, vram: u32, frame: u8, top: u32) -> Vec<(u32, u64, u64)> {
+fn reload_tags(g: &mut dyn Guest, vram: u32, frame: u8, top: u32) -> Vec<(u32, TexSend)> {
     let Some(fi) = frame_info(g, vram, frame) else { return Vec::new() };
     let table = textab::current();
     let held: std::collections::HashSet<u16> = table
@@ -697,9 +698,7 @@ fn reload_tags(g: &mut dyn Guest, vram: u32, frame: u8, top: u32) -> Vec<(u32, u
             }
             return Vec::new();
         }
-        for a in [at, at.wrapping_add(0x70)] {
-            out.push((a, g.read_u64(a), g.read_u64(a.wrapping_add(8))));
-        }
+        out.push((at, TexSend::read(at, |a| g.read_u64(a))));
         at = at.wrapping_add(TW_PACKET);
         wk = g.read_u32(wk.wrapping_add(TW_NEXT));
     }
@@ -794,6 +793,8 @@ pub fn load(r: &mut Reader) -> Result<Vec<(u64, Entry)>, SnapError> {
 pub fn reset_to(entries: Vec<(u64, Entry)>) {
     lock(&ANIM).clear();
     lock(&ANIM_DELAY).clear();
+    // The re-sends of the run being replaced are not in the loaded memory.
+    *lock(&RELOADS) = (Vec::new(), true);
     textab::update(|t| {
         t.clear();
         for (k, e) in entries {
