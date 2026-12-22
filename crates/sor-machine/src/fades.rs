@@ -44,11 +44,25 @@ impl Handle {
 /// Hooks the fade; the host turns it on and off through `shared`.
 pub fn install(m: &mut crate::Machine, shared: Handle) {
     let set = m.hooks.get_or_insert_with(|| Box::new(crate::hooks::Hooks::new()));
-    set.add(Box::new(Fades { shared }));
+    set.add(Box::new(Fades { shared, ran: 0 }));
 }
 
 struct Fades {
     shared: Handle,
+    /// Ticks the current fade has run as the game has it.
+    ran: u8,
+}
+
+/// Ticks a black fade runs as the game has it before it is cut short.
+/// The game starts an area's fade-in a tick before it draws the area, and
+/// that first drawn tick is not ready (cell to arena: every fighter's
+/// additive shine pass at full, skin and blades burnt white); on the PS2
+/// the fade hides it. Three ticks keep it ~90% covered; the fade ends on
+/// the fourth (about 50 ms, not the game's 0.5 s).
+/// `SOR_FADE_KEEP_TICKS=0`: the old way (cut on the first tick).
+fn keep_ticks() -> u8 {
+    static V: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("SOR_FADE_KEEP_TICKS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(3))
 }
 
 impl CallHook for Fades {
@@ -71,8 +85,17 @@ impl CallHook for Fades {
         if g.read_u32(this + RGBA) & 0x00ff_ffff != 0 {
             return;
         }
-        if g.read_u16(this + TIMER) != 0 {
-            g.write_u16(this + TIMER, 0);
+        if g.read_u16(this + TIMER) == 0 {
+            self.ran = 0;
+            return;
         }
+        if self.ran < keep_ticks() {
+            self.ran += 1;
+            return;
+        }
+        g.write_u16(this + TIMER, 0);
+        // Finished: the game stops moving the fade, so the next one may
+        // start without a tick at 0 in between.
+        self.ran = 0;
     }
 }
