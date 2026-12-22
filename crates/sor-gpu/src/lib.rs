@@ -2655,7 +2655,7 @@ impl Surface {
     /// pass on the queue the game frames use): town with DLSS took 15.5 ms
     /// of GPU and 16.8 ms from hand-over to picture per game frame vs 7.0 /
     /// 8.6 on Direct3D 12 (effects thread run4, Dec 22).
-    /// `SOR_VK_PRESENT_READY=0`: always true on Vulkan (old).
+    /// Off by default (`vk_present_ready`): `SOR_VK_PRESENT_READY=1` opts in.
     pub fn ready(&self) -> bool {
         match &self.imp {
             SurfImp::Vk(s) => !vk_present_ready() || s.shared.queue.completed() >= s.presented.load(Ordering::Relaxed),
@@ -2732,11 +2732,14 @@ impl SurfaceTexture {
     }
 }
 
-/// `SOR_VK_PRESENT_READY` (on by default): `Surface::ready` on Vulkan waits
-/// for the last present's submission. `=0`: always ready (old).
+/// `SOR_VK_PRESENT_READY=1` (off by default since run19, Dec 22: it cut
+/// Vulkan's presents by a quarter but not its GPU time per game frame or
+/// "drawn in", and the pictures came less evenly): `Surface::ready` on
+/// Vulkan waits for the last present's submission. Unset or `0`: always
+/// ready.
 fn vk_present_ready() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("SOR_VK_PRESENT_READY").map_or(true, |v| v.trim() != "0"))
+    *ON.get_or_init(|| std::env::var("SOR_VK_PRESENT_READY").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// A native window to present to (from the windowing library's raw
