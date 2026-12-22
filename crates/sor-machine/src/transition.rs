@@ -45,6 +45,13 @@ pub fn covered(m: &Machine) -> bool {
     ram[GAME_RNO] == 1 && matches!(ram[GAME_RNO + 1], 0 | 2 | 3)
 }
 
+/// The game's own task has started: a game is loading, playing or between
+/// areas. Not while the game boots, nor at the title before New Game,
+/// Continue or a save is picked.
+pub fn game_on(m: &Machine) -> bool {
+    m.ram.main[GAME_RNO] == 1
+}
+
 /// Where an area change stands, for seamless travel (see [`travel`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Travel {

@@ -74,6 +74,8 @@ pub(super) struct ChapterWatch {
     last: Option<(u8, u32)>,
     /// The chapter that has its checkpoint (or that was loaded into).
     done: Option<u8>,
+    /// A game was started or loaded since the boot or the title.
+    playing: bool,
 }
 
 /// Play time (game frames) a new game may have and still count as its start.
@@ -87,6 +89,20 @@ impl ChapterWatch {
     /// decides afresh.
     pub fn jumped(&mut self) {
         self.last = None;
+    }
+
+    /// Whether a game is on. The game sets its first area, chapter and play
+    /// time already while it boots, so these alone kept a "chapter 1" of the
+    /// boot or the title menu (over the real one). Nothing counts until the
+    /// game's own task runs (`game`), and the title's menu ends the run.
+    pub fn on(&mut self, title: bool, game: bool) -> bool {
+        if title {
+            self.playing = false;
+            self.jumped();
+        } else if game {
+            self.playing = true;
+        }
+        self.playing
     }
 
     /// One look while playing; the chapter to checkpoint now, if any.
@@ -507,6 +523,12 @@ impl Game {
         let i = sor_machine::debug::info(m);
         let (chapter, area, time) = (i.chapter, i.area, i.game_time as u32);
         let busy = m.pc_save.busy();
+        let t = sor_machine::transition::travel(m);
+        let game = sor_machine::transition::game_on(m);
+        if !self.modern.watch.on(self.menus.title_up(self.ticks), game) {
+            self.modern.ch_due = None;
+            return;
+        }
         if area != 0 && usize::from(chapter) < sor_machine::debug::CHAPTER_MSG.len() {
             if let Some(c) = self.modern.watch.see(chapter, time) {
                 self.modern.ch_due = Some((c, self.ticks + 60 * 300));
@@ -534,6 +556,10 @@ impl Game {
         if c != chapter {
             // Moved on before a checkpoint could be taken.
             self.modern.ch_due = None;
+            return;
+        }
+        // Not from the black between areas or a movie: the area itself.
+        if !t.in_area || t.covered || t.movie {
             return;
         }
         if busy || self.snap_writing.is_some() || self.modern.ch_writing.is_some() {
@@ -1069,6 +1095,32 @@ mod chapter_tests {
         assert!(super::black(&dark(0)));
         assert!(super::black(&dark(19)));
         assert!(!super::black(&dark(20)));
+    }
+
+    #[test]
+    fn no_checkpoint_before_a_game_is_played() {
+        let mut w = ChapterWatch::default();
+        // Boot (area and chapter 1 are set already), then the title menu
+        // and its difficulty screen.
+        assert!(!w.on(false, false));
+        assert!(!w.on(true, false));
+        assert!(!w.on(false, false));
+        // New Game: its loading, the opening movie, the first area.
+        assert!(w.on(false, true));
+        assert_eq!(w.see(0, 24), Some(0));
+        assert!(w.on(false, true));
+        assert_eq!(w.see(0, 3_470), None);
+        // Results and menus outside the areas: still the same run.
+        assert!(w.on(false, false));
+        assert_eq!(w.see(1, 3_900), Some(1));
+        // Back at the title, then a new game: chapter 1 again.
+        assert!(!w.on(true, true));
+        assert!(w.on(false, true));
+        assert_eq!(w.see(0, 24), Some(0));
+        // A save picked at the title, mid-chapter: none.
+        assert!(!w.on(true, false));
+        assert!(w.on(false, true));
+        assert_eq!(w.see(4, 90_000), None);
     }
 
     #[test]
