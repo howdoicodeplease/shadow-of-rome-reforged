@@ -91,6 +91,13 @@ pub struct HiRes {
     pub texels: Vec<u32>,
 }
 
+/// `SOR_TEXT_ART_SYNC=1`: sheets are made, and sent to the GPU, in the
+/// picture that first needs them.
+pub(crate) fn made_in_place() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOR_TEXT_ART_SYNC").as_deref() == Ok("1"))
+}
+
 /// Something drawn for a game texture on a worker thread. Until it is made
 /// the game's own texture is drawn: making a sheet's copy where it was first
 /// needed held up the first picture after a load.
@@ -103,7 +110,7 @@ pub(crate) enum Made<T> {
 impl<T: Send + Sync + 'static> Made<T> {
     /// `SOR_TEXT_ART_SYNC=1`: made in place, as before.
     pub(crate) fn start(make: impl FnOnce() -> Option<T> + Send + 'static) -> Self {
-        if std::env::var("SOR_TEXT_ART_SYNC").as_deref() == Ok("1") {
+        if made_in_place() {
             let _prof = crate::prof::time(crate::prof::Part::TextArt);
             return Made::Ready(make().map(Arc::new));
         }

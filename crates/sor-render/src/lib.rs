@@ -764,6 +764,8 @@ pub struct Renderer {
     samplers: [gpu::Sampler; 2],
     dummy_depth: gpu::Texture,
     frame: u64,
+    /// The last picture that took a big sheet (see `sheet_turn`).
+    sheet_sent: Option<u64>,
     /// Draws seen since creation (for statistics).
     pub draws: u64,
     /// Ids for textures created from memory writes.
@@ -1297,6 +1299,7 @@ impl Renderer {
             dummy_depth,
             samplers,
             frame: 0,
+            sheet_sent: None,
             draws: 0,
             next_upload_id: 1 << 62,
             fresh_depth: Vec::new(),
@@ -1648,6 +1651,23 @@ impl Renderer {
         self.upload_as(id, w, h, texels, false);
     }
 
+    /// Whether the PC copy of a game sheet (text, button icons, HUD art) may
+    /// be drawn in this picture: when it is in video memory already, or
+    /// when no other big one goes there in this picture. They tend to be
+    /// ready together, right after a load, and one takes several
+    /// milliseconds; the game's own sheet is drawn for a picture more.
+    fn sheet_turn(&mut self, h: &font::HiRes) -> bool {
+        const BIG: u32 = 1 << 20;
+        if h.width * h.height < BIG || self.textures.contains_key(&h.id) || font::made_in_place() {
+            return true;
+        }
+        if self.sheet_sent == Some(self.frame) {
+            return false;
+        }
+        self.sheet_sent = Some(self.frame);
+        true
+    }
+
     /// [`Self::upload`]; `one_shot` textures are dropped at the next
     /// submit. Texture ids are content hashes over all 64 bits, so being
     /// one-shot is kept as a flag: telling them apart by id range dropped
@@ -1699,9 +1719,9 @@ impl Renderer {
                 depth_or_array_layers: 1,
             },
         );
-        let (mut lw, mut lh, mut level) = (w, h, texels.to_vec());
+        let (mut lw, mut lh, mut level) = (w, h, Vec::new());
         for mip in 1..levels {
-            (lw, lh, level) = downsample(lw, lh, &level);
+            (lw, lh, level) = downsample(lw, lh, if mip == 1 { texels } else { &level });
             self.queue.write_texture(
                 gpu::TexelCopyTextureInfo {
                     texture: &tex,
@@ -3004,6 +3024,7 @@ impl Renderer {
                 })
                 .map(|(sw, _, _)| sw)
                 .map(|sw| sw.hires.clone())
+                .filter(|h| self.sheet_turn(h))
             {
                 // PC button prompts: an icon of the message or HUD texture,
                 // redrawn for the keys or controller in use.
@@ -3015,7 +3036,7 @@ impl Renderer {
             } else if let Some(h) = d.texture.as_ref().filter(|_| self.settings.hud_art && st.fst).and_then(|t| {
                 let t = t.get(mem);
                 self.hud_art.hires(t, self.texture_replacer.as_mut())
-            }) {
+            }).filter(|h| self.sheet_turn(h)) {
                 // The life-bar frame drawn from vector art: the sheet's 8x
                 // copy, read through the upscaled-source path.
                 self.upload(h.id, h.width, h.height, &h.texels);
@@ -3028,6 +3049,7 @@ impl Renderer {
                 .as_ref()
                 .filter(|_| self.settings.crisp_text && st.fst)
                 .and_then(|t| self.font.hires(t.get(mem)))
+                .filter(|h| self.sheet_turn(h))
             {
                 // Crisp text: the font sheet's high-resolution copy, read
                 // through the upscaled-source path with bilinear filtering.
@@ -5530,23 +5552,24 @@ fn _assert_texture_type(_: &GsTexture) {}
 /// One mip level down: 2x2 box filter on RGBA8 texels (edges repeat).
 fn downsample(w: u32, h: u32, src: &[u32]) -> (u32, u32, Vec<u32>) {
     let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
+    // Two channels at a time: a sum of four fits its 16 bits.
+    const LANES: u32 = 0x00ff_00ff;
+    let mean = |a: u32, b: u32, c: u32, d: u32| {
+        let even = (a & LANES) + (b & LANES) + (c & LANES) + (d & LANES) + 0x0002_0002;
+        let odd = (a >> 8 & LANES) + (b >> 8 & LANES) + (c >> 8 & LANES) + (d >> 8 & LANES) + 0x0002_0002;
+        (even >> 2 & LANES) | (odd >> 2 & LANES) << 8
+    };
+    let row = |y: u32| {
+        let at = (y.min(h - 1) * w) as usize;
+        &src[at..at + w as usize]
+    };
     let mut out = Vec::with_capacity((nw * nh) as usize);
     for y in 0..nh {
-        for x in 0..nw {
-            let mut acc = [0u32; 4];
-            for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-                let sx = (x * 2 + dx).min(w - 1);
-                let sy = (y * 2 + dy).min(h - 1);
-                let p = src[(sy * w + sx) as usize];
-                for (c, a) in acc.iter_mut().enumerate() {
-                    *a += (p >> (c * 8)) & 0xff;
-                }
-            }
-            out.push(
-                acc.iter()
-                    .enumerate()
-                    .fold(0u32, |v, (c, a)| v | (((a + 2) / 4) << (c * 8))),
-            );
+        let (top, bottom) = (row(y * 2), row(y * 2 + 1));
+        if w == 1 {
+            out.push(mean(top[0], top[0], bottom[0], bottom[0]));
+        } else {
+            out.extend(top.chunks_exact(2).zip(bottom.chunks_exact(2)).map(|(t, b)| mean(t[0], t[1], b[0], b[1])));
         }
     }
     (nw, nh, out)
@@ -5784,6 +5807,55 @@ fn fs(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
     return textureLoad(src, clamp(vec2<i32>(p.xy), vec2<i32>(0), d), 0);
 }
 "#;
+
+#[cfg(test)]
+mod downsample_tests {
+    /// Channel by channel, every texel looked up.
+    fn plain(w: u32, h: u32, src: &[u32]) -> Vec<u32> {
+        let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
+        let mut out = Vec::new();
+        for (x, y) in (0..nh).flat_map(|y| (0..nw).map(move |x| (x, y))) {
+            let at = |dx: u32, dy: u32| src[((y * 2 + dy).min(h - 1) * w + (x * 2 + dx).min(w - 1)) as usize];
+            let four = [at(0, 0), at(1, 0), at(0, 1), at(1, 1)];
+            out.push((0..4).fold(0, |v, c| {
+                let sum: u32 = four.iter().map(|p| p >> (c * 8) & 0xff).sum();
+                v | (sum + 2) / 4 << (c * 8)
+            }));
+        }
+        out
+    }
+
+    #[test]
+    fn a_mip_level_is_the_rounded_mean_of_each_channel() {
+        let mut seed = 1u32;
+        for (w, h) in [(1, 1), (2, 1), (1, 2), (1, 7), (7, 1), (2, 2), (5, 3), (6, 4), (33, 17), (64, 64)] {
+            let src: Vec<u32> = (0..w * h)
+                .map(|i| {
+                    seed = seed.wrapping_mul(0x9e37_79b1).wrapping_add(0x7f4a_7c15);
+                    [seed, seed ^ seed >> 15, u32::MAX, 0][(i % 7).min(3) as usize]
+                })
+                .collect();
+            let (nw, nh, got) = super::downsample(w, h, &src);
+            assert_eq!((nw, nh), ((w / 2).max(1), (h / 2).max(1)));
+            assert_eq!(got, plain(w, h, &src), "{w}x{h}");
+        }
+    }
+
+    /// `cargo test --release -p sor-render mip_speed -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn mip_speed() {
+        let src = vec![0x1234_5678u32; 2048 * 2048];
+        let ms = |f: &dyn Fn() -> Vec<u32>| {
+            let t = std::time::Instant::now();
+            std::hint::black_box(f());
+            t.elapsed().as_secs_f64() * 1000.0
+        };
+        ms(&|| super::downsample(2048, 2048, &src).2);
+        println!("write 4 MB {:.1} ms", ms(&|| vec![1u32; 1 << 20]));
+        println!("plain {:.1} ms, downsample {:.1} ms", ms(&|| plain(2048, 2048, &src)), ms(&|| super::downsample(2048, 2048, &src).2));
+    }
+}
 
 #[cfg(test)]
 mod display_tests {
