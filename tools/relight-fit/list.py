@@ -45,8 +45,8 @@ NAMES={'011': 'Underground Arena',
 f=lambda v,d=3:' '.join(('%.*f'%(d,x)).rstrip('0').rstrip('.') if d else '%d'%round(x) for x in v)
 # Added by hand: daylight coming in at the door, which the solver leaves out.
 MORE={'020':['lamp 5400 600 6050 1300 30 0.75 0.66 0.5']}
-# Some rooms read darker than their numbers say.
-GAIN={'0e9':1.9}
+# Brighter or darker than the solver's own number, by eye.
+GAIN={}
 # The burning city and ships: flames everywhere that the stored light hardly
 # shows.
 FIRE={a:2.2 for a in '0c0 0c1 0c5 0c7 0c9 0cd 0cf'.split()}
