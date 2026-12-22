@@ -311,6 +311,10 @@ pub(crate) enum Item {
     LensGlare,
     Chromatic,
     Vignette,
+    /// Modern depth of field, focus blur, drifting mist.
+    LensDof,
+    LensFocus,
+    DriftingMist,
     /// HDR output off / HDR10 / scRGB (`Display::hdr`).
     Hdr,
     /// HDR paper white, nits (`Display::hdr_paper`).
@@ -638,8 +642,8 @@ fn group_of(tab: usize, item: Item) -> Option<&'static str> {
             Parallax | Materials | EyeGloss | Sweat | SkinBlood | StrandHair => "Materials",
             HdModels | AgrippaLook | OctavianusLook | CharacterLook(_) | Cloth | DetailedCrowd | CrowdRt | Bodies => "Characters",
             ToneMapping | AutoExposure | Hdr | HdrBrightness => "Light and colour",
-            Fog | Sky | VolumetricLight | CloudShadows => "Atmosphere",
-            MotionBlur3d | LensGlare | Chromatic | Vignette => "Camera",
+            Fog | Sky | VolumetricLight | CloudShadows | DriftingMist => "Atmosphere",
+            MotionBlur3d | LensDof | LensFocus | LensGlare | Chromatic | Vignette => "Camera",
             Textures | TextureEdges | DrawDistance | ShadowOverlap | BloodPools | BloodLook | Footprints | Dust | WetSurfaces | Foliage => "World",
             FxPreset | FullFont | Effect(_) | Strength(_) => "Effects",
             GameFx(_) => "Game effects",
@@ -1036,6 +1040,9 @@ fn gfx_preset_sets(item: Item) -> bool {
             | LensGlare
             | Chromatic
             | Vignette
+            | LensDof
+            | LensFocus
+            | DriftingMist
             | Textures
             | TextureEdges
             | DrawDistance
@@ -1166,6 +1173,14 @@ fn base_items_all(tab: usize) -> Vec<Item> {
             }
             if let Some(i) = v.iter().position(|x| matches!(x, HdrBrightness)) {
                 v.splice(i + 1..i + 1, [Header("Camera"), MotionBlur3d, LensGlare, Chromatic, Vignette]);
+            }
+            // Depth of field and focus blur after Motion blur, mist after
+            // Fog (own lines).
+            if let Some(i) = v.iter().position(|x| matches!(x, MotionBlur3d)) {
+                v.splice(i + 1..i + 1, [LensDof, LensFocus]);
+            }
+            if let Some(i) = v.iter().position(|x| matches!(x, Fog)) {
+                v.insert(i + 1, DriftingMist);
             }
             for i in 0..sor_render::effects::Effect::ALL.len() {
                 v.extend([Item::Effect(i), Item::Strength(i)]);
@@ -2405,6 +2420,18 @@ impl SettingsMenu {
             }
             Item::MotionBlur3d => {
                 d.motion_blur = cycle(d.motion_blur.min(2) as usize, 3) as u8;
+                fx.rt = true;
+            }
+            Item::LensDof => {
+                d.depth_of_field = cycle(d.depth_of_field.min(2) as usize, sor_render::DOF_LEVELS.len()) as u8;
+                fx.rt = true;
+            }
+            Item::LensFocus => {
+                d.focus_blur = !d.focus_blur;
+                fx.rt = true;
+            }
+            Item::DriftingMist => {
+                d.mist = !d.mist;
                 fx.rt = true;
             }
             Item::LensGlare => {
@@ -4426,6 +4453,9 @@ fn save(item: Item, ctx: &mut Ctx) {
         | Item::LensGlare
         | Item::Chromatic
         | Item::Vignette
+        | Item::LensDof
+        | Item::LensFocus
+        | Item::DriftingMist
         | Item::Hdr
         | Item::HdrBrightness
         | Item::Bodies
@@ -4580,6 +4610,9 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::LensGlare => "Lens glare".into(),
         Item::Chromatic => "Chromatic aberration".into(),
         Item::Vignette => "Vignette".into(),
+        Item::LensDof => "Depth of field".into(),
+        Item::LensFocus => "Focus blur".into(),
+        Item::DriftingMist => "Drifting mist".into(),
         Item::Hdr => "HDR".into(),
         Item::HdrBrightness => "HDR brightness".into(),
         Item::Bodies => "Persistent bodies".into(),
@@ -4868,6 +4901,9 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         Item::LensGlare => ["Off", "Low", "High"][d.lens_glare.min(2) as usize].into(),
         Item::Chromatic => ["Off", "Low", "High"][d.chromatic.min(2) as usize].into(),
         Item::Vignette => ["Off", "Low", "High"][d.vignette.min(2) as usize].into(),
+        Item::LensDof => ["Off", "Low", "High"][d.depth_of_field.min(2) as usize].into(),
+        Item::LensFocus => on_off(d.focus_blur),
+        Item::DriftingMist => on_off(d.mist),
         Item::Hdr => match d.hdr {
             sor_render::HdrOut::Off => "Off".into(),
             h => format!("{} (with the native window)", if h == sor_render::HdrOut::Hdr10 { "HDR10" } else { "scRGB" }),
@@ -5067,6 +5103,9 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::MotionBlur3d => "Modern motion blur on the 3D, like a film camera's shutter: every pixel blurs along its own motion, so turning the camera smears the world and a swinging sword, arm or running fighter blurs along its own path, while still things stay sharp. The blur is the same length at any frame rate (in-between frames at high fps included). Low is a short shutter, High a longer one. Camera cuts are never blurred. The HUD stays sharp. Off in the Original style. Separate from the game's own blur effect. Needs the Vulkan or Direct3D 12 renderer.".into(),
         Item::LensGlare => "Glare from a real lens: faint coloured ghosts mirrored across the screen and a soft halo from the brightest spots (sun, fire, bright sky). Separate from the game's own lens flare effect. Needs the Vulkan or Direct3D 12 renderer.".into(),
         Item::Chromatic => "Colour fringes that grow towards the edges of the screen, as a real lens splits red and blue slightly. The middle of the screen stays sharp. Needs the Vulkan or Direct3D 12 renderer.".into(),
+        Item::LensDof => "A real lens's blur on the far distance: bright spots open into soft discs, and nearer things keep clean edges. It starts and ends where the game's designers set it for each area. Low is gentle; High is wider and also softens what is right in front of the camera. Your character, enemies near you and the HUD stay sharp. Separate from the game's own Depth of field under Effects. Needs the Vulkan or Direct3D 12 renderer.".into(),
+        Item::LensFocus => "In the places where the game focuses on one spot (parts of the villas and some scenes), what lies behind it goes softly out of focus, with the same lens blur as Depth of field. Elsewhere it does nothing. Separate from the game's own Focus blur under Game effects. Needs the Vulkan or Direct3D 12 renderer.".into(),
+        Item::DriftingMist => "In the few places where the game has mist, it hangs in the world as slow drifting banks: thin around you, thicker with distance, lying low, with things standing in it. Elsewhere it does nothing. Separate from the game's own Mist under Game effects, which slides a flat pattern over the screen. Needs the Vulkan or Direct3D 12 renderer.".into(),
         Item::Vignette => "Corners slightly darker than the middle, as a real lens shades them, drawing the eye to the centre. Needs the Vulkan or Direct3D 12 renderer.".into(),
         Item::Hdr => "HDR output for an HDR display (turn HDR on in Windows display settings): highlights go brighter than white, up to your display's peak. HDR10 suits most displays and works with frame generation; scRGB is the same picture in 16-bit. Takes effect once the game presents through its own Vulkan / Direct3D 12 window, which is being finished now; until then the picture stays SDR.".into(),
         Item::HdrBrightness => "With HDR: how bright white menus, text and the game's normal brightness are, in nits. Raise it in a bright room, lower it in the dark. Highlights above that use the rest of your display's range.".into(),
@@ -5275,7 +5314,7 @@ fn effect_text(e: Effect) -> (&'static str, &'static str) {
         Effect::LightHaze => ("Depth fog", "The coloured fog that fades distant parts of a place."),
         Effect::MotionBlur => ("Depth of field", "The blur on things far from (or very near) the camera."),
         Effect::EdgeSmoothing => ("Edge smoothing", "The PS2's edge anti-aliasing. Softens the whole picture and leaves faint lines at high resolution."),
-        Effect::FilmGrain => ("Film grain", "The fine moving noise laid over the picture."),
+        Effect::FilmGrain => ("Film grain", "The fine moving noise laid over the picture. Modern is a film-like grain of the same size on every screen; Original is the PS2's repeating tile."),
         Effect::ColourGrading => ("Colour grading", "The game's colour tint. Off shows the colours untouched."),
         Effect::Haze => ("Haze", "The sand haze, dust and fog over the arenas and other outdoor places."),
         Effect::LightRays => ("Light rays", "The sun's shafts of light over the sky."),

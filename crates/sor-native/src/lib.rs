@@ -23,6 +23,7 @@
 #![forbid(unsafe_code)]
 
 #[cfg(feature = "gpu")]
+pub mod areafx;
 pub mod backend;
 pub mod frame;
 pub mod fx;

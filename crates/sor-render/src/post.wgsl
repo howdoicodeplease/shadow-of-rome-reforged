@@ -228,7 +228,18 @@ fn fs_final(i: VOut) -> @location(0) vec4<f32> {
         c = grade(c);
     }
     if p.misc.y > 0.0 {
-        let n = hash(vec3<u32>(vec2<u32>(px), u32(p.misc.w))) - 0.5;
+        // Grains of one size on every screen (900 of them down the picture),
+        // soft-edged: single texels at 4K are too fine to see.
+        let g = vec2<f32>(px) / max(p.src_size.y / 900.0, 1.0);
+        let b = floor(g);
+        let f = g - b;
+        let q = vec2<u32>(b);
+        let t = u32(p.misc.w);
+        let n = (mix(
+            mix(hash(vec3<u32>(q, t)), hash(vec3<u32>(q + vec2<u32>(1u, 0u), t)), f.x),
+            mix(hash(vec3<u32>(q + vec2<u32>(0u, 1u), t)), hash(vec3<u32>(q + vec2<u32>(1u, 1u), t)), f.x),
+            f.y,
+        ) - 0.5) * 1.4;
         // Stronger in the mid-tones and shadows, as film is.
         let l = luma(c);
         let w = mix(1.0, 0.4, l * l);

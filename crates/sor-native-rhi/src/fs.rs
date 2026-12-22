@@ -14,6 +14,10 @@ pub const ATMOS_WGSL: &str = include_str!("../../sor-render/src/atmos.wgsl");
 pub const BLUR_WGSL: &str = include_str!("../../sor-render/src/blur.wgsl");
 /// Lens glare, chromatic aberration, vignette (`sor-render` `photo.rs`).
 pub const LENS_WGSL: &str = include_str!("../../sor-render/src/lens.wgsl");
+/// Depth of field and focus blur, drifting mist (`sor-render`
+/// `depth_fx.rs`).
+pub const DOF_WGSL: &str = include_str!("../../sor-render/src/dof.wgsl");
+pub const MIST_WGSL: &str = include_str!("../../sor-render/src/mist.wgsl");
 /// Footprints, dust and wet surfaces (`sor-render` `ground.rs`).
 pub const GROUND_WGSL: &str = concat!(include_str!("../../sor-render/src/depth_copy.wgsl"), include_str!("../../sor-render/src/ground.wgsl"));
 /// The same reading the depth buffer itself (no copy; Vulkan).
@@ -53,10 +57,12 @@ pub enum FsShader {
     Sky,
     Precip,
     PrecipZ,
+    Dof,
+    Mist,
 }
 
 impl FsShader {
-    pub const ALL: [FsShader; 13] = [
+    pub const ALL: [FsShader; 15] = [
         FsShader::Post,
         FsShader::Present,
         FsShader::Tonemap,
@@ -70,6 +76,8 @@ impl FsShader {
         FsShader::Sky,
         FsShader::Precip,
         FsShader::PrecipZ,
+        FsShader::Dof,
+        FsShader::Mist,
     ];
 
     pub fn wgsl(self) -> &'static str {
@@ -87,6 +95,8 @@ impl FsShader {
             FsShader::Sky => SKY_WGSL,
             FsShader::Precip => PRECIP_WGSL,
             FsShader::PrecipZ => PRECIP_Z_WGSL,
+            FsShader::Dof => DOF_WGSL,
+            FsShader::Mist => MIST_WGSL,
         }
     }
 }

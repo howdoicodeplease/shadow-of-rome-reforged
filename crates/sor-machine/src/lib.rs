@@ -1293,7 +1293,7 @@ impl Ctx {
             }
             Some((hook, native::Build::Post(post))) => {
                 let quiet = self.quiet_reads;
-                let peek = native::pre_peek(self, addr);
+                let peek = native::pre_peek(self, addr, int.get(1).copied().unwrap_or(0) as u32);
                 self.quiet_reads = quiet;
                 let m = self.m();
                 m.plat.hw.take_dma_writes();

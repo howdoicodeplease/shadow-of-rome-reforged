@@ -375,6 +375,11 @@ fn run_inner(scene: &Scene, d: Box<dyn Disc + Send>, disc: &DiscArgs, out: &Path
             }
             continue;
         }
+        // `modern:film_grain`: one of the PC ones alone.
+        if let Some(e) = n.strip_prefix("modern:").and_then(sor_render::effects::Effect::from_name) {
+            settings.modern_effects.set(e, true);
+            continue;
+        }
         match sor_render::effects::Effect::from_name(n) {
             Some(e) => settings.effects.set(e, true),
             None => return Err(format!("effects: unknown effect `{n}`")),

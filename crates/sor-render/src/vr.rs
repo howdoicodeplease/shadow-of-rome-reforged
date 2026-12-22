@@ -212,6 +212,11 @@ impl Renderer {
         self.vr.kept_at = Some(Instant::now());
     }
 
+    /// Whether a VR eye is being drawn.
+    pub(crate) fn vr_eye(&self) -> bool {
+        self.vr.eye.is_some()
+    }
+
     /// While a VR eye is drawn, the kept tick's GS-path draws are left out
     /// (`pc_replay`; `SOR_VR_GS_DRAWS=1` keeps them, for comparing).
     pub(crate) fn vr_drops_gs_draws(&self) -> bool {

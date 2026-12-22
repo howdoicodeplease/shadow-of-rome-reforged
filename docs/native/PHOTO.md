@@ -105,3 +105,21 @@ TAA and the lens look see.
 
 Checks (cloud, arena-swing, Vulkan lavapipe): all off = 5/5 shots and RAM
 hashes identical to the tree before; blur/lens on = RAM hashes identical.
+
+## Depth of field, focus blur, mist (Dec 22)
+Modern versions of the game's screen effects 3, 4 and 19, separate from them.
+- Where and how much: the game's own per-area values (`sor-native/src/areafx.rs`,
+  noted in `sor-machine` even when the PS2 effect is off). An area without a
+  depth of field gets `PLAIN` (slight, far away). Focus blur and mist show only
+  where the game has them (mist: areas 030-035, 0f3, 102).
+- `sor-render/src/depth_fx.rs`, `dof.wgsl` (half-size lens blur, linear light),
+  `mist.wgsl` (quarter-size march through world noise). Order: fog, mist, blur,
+  motion blur, HUD. Not drawn in VR eyes.
+- F1: Depth of field (off/low/high) and Focus blur under Camera, Drifting mist
+  under Atmosphere. display.ini: camera_depth_of_field, camera_focus_blur,
+  drifting_mist. Off in every preset
+  until their GPU cost is measured in the real game.
+- Env: SOR_DOF=off|low|high, SOR_FOCUS_BLUR=0|1, SOR_MIST=0|1,
+  SOR_DEPTH_FX_FORCE=1 (focus and mist everywhere), SOR_DEPTH_FX_AB=SECONDS (off/on by
+  the clock, for timing; "depth fx" lines in SOR_GPU_PROF), SOR_DEPTH_FX_LOG=1, SOR_DEPTH_FX_TUNE=radius=..,near=..,mist=..
+- Modern film grain: same grain size on every screen, 30 changes a second.

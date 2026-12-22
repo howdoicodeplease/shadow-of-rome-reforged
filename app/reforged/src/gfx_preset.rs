@@ -85,6 +85,9 @@ struct Sig {
     fog: u8,
     mblur: u8,
     lens: (u8, u8, u8),
+    /// Modern depth of field, focus blur, mist: off in every level until
+    /// their GPU cost is measured in the real game.
+    deep: (u8, bool, bool),
     bodies: u32,
     cloth: bool,
     crowd: bool,
@@ -149,6 +152,7 @@ fn sig(d: &Display) -> Sig {
         fog: d.fog,
         mblur: d.motion_blur,
         lens: (d.lens_glare, d.chromatic, d.vignette),
+        deep: (d.depth_of_field, d.focus_blur, d.mist),
         bodies: d.bodies,
         cloth: d.cloth,
         crowd: d.crowd,
@@ -202,6 +206,7 @@ fn values(l: Level) -> Sig {
         fog: 0,
         mblur: 0,
         lens: (0, 0, 0),
+        deep: (0, false, false),
         bodies: 0,
         cloth: false,
         crowd: false,
@@ -304,6 +309,7 @@ pub fn apply(d: &mut Display, l: Level) {
     d.fog = s.fog;
     d.motion_blur = s.mblur;
     (d.lens_glare, d.chromatic, d.vignette) = s.lens;
+    (d.depth_of_field, d.focus_blur, d.mist) = s.deep;
     d.bodies = s.bodies;
     d.cloth = s.cloth;
     d.crowd = s.crowd;

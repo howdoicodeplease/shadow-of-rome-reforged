@@ -177,16 +177,21 @@ impl GpuProf {
     }
 }
 
+/// [`Renderer::gmark`] where other parts of the renderer are borrowed.
+pub(crate) fn mark(prof: &mut Option<GpuProf>, enc: &mut gpu::CommandEncoder, label: &'static str) {
+    let Some(p) = prof.as_mut() else { return };
+    let Some(slot) = p.cur else { return };
+    let i = p.labels.len() as u32;
+    if i < N {
+        enc.write_timestamp(&p.slots[slot].set, i);
+        p.labels.push(label);
+    }
+}
+
 impl Renderer {
     /// A timestamp in `enc` closing the work recorded since the last mark.
     pub(crate) fn gmark(&mut self, enc: &mut gpu::CommandEncoder, label: &'static str) {
-        let Some(p) = self.gprof.as_mut() else { return };
-        let Some(slot) = p.cur else { return };
-        let i = p.labels.len() as u32;
-        if i < N {
-            enc.write_timestamp(&p.slots[slot].set, i);
-            p.labels.push(label);
-        }
+        mark(&mut self.gprof, enc, label);
     }
 
     /// [`gmark`] in an encoder of its own (no encoder at hand).

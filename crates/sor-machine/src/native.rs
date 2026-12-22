@@ -209,11 +209,19 @@ pub fn note_frame_copy(g: &mut dyn Guest, int: &[u64]) {
     water::note_frame_copy(g, int);
 }
 
-pub fn pre_peek(g: &mut dyn Guest, addr: u32) -> Option<u64> {
+/// See [`post::note_area_fx`].
+pub fn note_area_fx(g: &mut dyn Guest, wk: u32) {
+    post::note_area_fx(g, wk);
+}
+
+pub fn pre_peek(g: &mut dyn Guest, addr: u32, slot: u32) -> Option<u64> {
     match addr {
         hud::DRAW => Some(hud::packet_start(g)),
         shadow::PLANNER_DRAW | shadow::PANEL_DRAW | shadow::SHADOWMAP_DRAW | shadow::REFLECT_DRAW => Some(shadow::packet_start(g)),
-        post::APPLY_EFFECT => Some(post::packet_start(g)),
+        post::APPLY_EFFECT => {
+            post::note_area_fx(g, slot);
+            Some(post::packet_start(g))
+        }
         _ => None,
     }
 }
@@ -619,6 +627,7 @@ impl Capture {
         let mut f = std::mem::take(&mut self.items);
         f.vsync = vsync;
         f.frame = self.frame;
+        f.area_fx = sor_native::areafx::take();
         if sor_native::textab::enabled() {
             f.tex_table = Some(sor_native::textab::current());
         }

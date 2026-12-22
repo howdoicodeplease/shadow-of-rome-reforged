@@ -490,6 +490,13 @@ pub struct Display {
     pub lens_glare: u8,
     pub chromatic: u8,
     pub vignette: u8,
+    /// Modern depth of field (`camera_depth_of_field`): 0 off, 1 low,
+    /// 2 high (`sor_render::DOF_LEVELS`), focus blur (`camera_focus_blur`)
+    /// and mist in the world (`drifting_mist`). The game's own versions are
+    /// `effects` / `game_fx`.
+    pub depth_of_field: u8,
+    pub focus_blur: bool,
+    pub mist: bool,
     /// HDR output (`hdr`): off, hdr10, scrgb. Used once the window
     /// presents through the native swap chain.
     pub hdr: sor_render::HdrOut,
@@ -912,6 +919,9 @@ impl Display {
             lens_glare: 0,
             chromatic: 0,
             vignette: 0,
+            depth_of_field: 0,
+            focus_blur: false,
+            mist: false,
             hdr: sor_render::HdrOut::Off,
             hdr_paper: 200,
             hdr_peak: 0,
@@ -1235,6 +1245,17 @@ impl Display {
                         None => eprintln!("display.ini: unknown {key} {v}"),
                     }
                 }
+                "camera_depth_of_field" => match sor_render::DOF_LEVELS.iter().position(|&n| n == v.trim().to_ascii_lowercase()) {
+                    Some(i) => self.depth_of_field = i as u8,
+                    None => eprintln!("display.ini: unknown camera_depth_of_field {v}"),
+                },
+                key @ ("camera_focus_blur" | "drifting_mist") => match v.trim().to_ascii_lowercase().as_str() {
+                    v @ ("on" | "1" | "true" | "off" | "0" | "false") => {
+                        let on = matches!(v, "on" | "1" | "true");
+                        if key == "drifting_mist" { self.mist = on } else { self.focus_blur = on }
+                    }
+                    v => eprintln!("display.ini: {key} {v} is not on or off"),
+                },
                 "hdr" => match sor_render::HdrOut::parse(v) {
                     Some(h) => self.hdr = h,
                     None => eprintln!("display.ini: unknown hdr {v}"),
@@ -1560,6 +1581,9 @@ impl Display {
             self.lens_glare = 0;
             self.chromatic = 0;
             self.vignette = 0;
+            self.depth_of_field = 0;
+            self.focus_blur = false;
+            self.mist = false;
             self.world = Default::default();
         }
         // Cloth physics (its own lines, so other rows' edits merge).
@@ -1764,6 +1788,12 @@ impl Display {
              lens_glare = {}\n\
              chromatic_aberration = {}\n\
              vignette = {}\n\
+             # modern depth of field (native renderer): off, low or high; focus blur and\n\
+             # drifting mist: on or off, shown where the game has them (the game's own\n\
+             # versions are the switches focus_blur and mist)\n\
+             camera_depth_of_field = {}\n\
+             camera_focus_blur = {}\n\
+             drifting_mist = {}\n\
              # HDR output: off, hdr10 or scrgb (needs Windows HDR on and the native window)\n\
              hdr = {}\n\
              # HDR brightness of white (menus, text, 18% grey at 18%), in nits\n\
@@ -1955,6 +1985,9 @@ impl Display {
             sor_render::LENS_LEVELS[self.lens_glare.min(2) as usize],
             sor_render::LENS_LEVELS[self.chromatic.min(2) as usize],
             sor_render::LENS_LEVELS[self.vignette.min(2) as usize],
+            sor_render::DOF_LEVELS[self.depth_of_field.min(2) as usize],
+            if self.focus_blur { "on" } else { "off" },
+            if self.mist { "on" } else { "off" },
             self.hdr.name(),
             self.hdr_paper,
             if self.hdr_peak == 0 { "auto".to_string() } else { self.hdr_peak.to_string() },
@@ -2408,6 +2441,9 @@ ambient_occlusion = ray-traced
             lens_glare: 0,
             chromatic: 0,
             vignette: 0,
+            depth_of_field: 0,
+            focus_blur: false,
+            mist: false,
             hdr: sor_render::HdrOut::Off,
             hdr_paper: 200,
             hdr_peak: 0,

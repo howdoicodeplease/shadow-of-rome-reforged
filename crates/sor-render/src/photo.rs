@@ -491,6 +491,8 @@ pub(crate) struct Atmos {
     /// Lens glare, chromatic aberration, vignette: each 0 off, 1 low,
     /// 2 high ([`LENS_LEVELS`]).
     pub(crate) lens: [u8; 3],
+    /// Depth of field, focus blur and mist (`depth_fx`).
+    pub(crate) depth_fx: crate::depth_fx::DepthFx,
 }
 
 struct PrevFrame {
@@ -638,6 +640,7 @@ impl Default for Atmos {
             cut_at: None,
             blur_tex: None,
             lens: [0; 3],
+            depth_fx: Default::default(),
         }
     }
 }
@@ -844,10 +847,10 @@ impl Renderer {
         }
     }
 
-    /// Whether the atmosphere or motion blur runs after the frame's 3D
+    /// Whether the atmosphere, depth effects or motion blur run after the frame's 3D
     /// (see `rt_points`).
     pub(crate) fn atmos_on(&self) -> bool {
-        self.atmos.level() > 0 || self.atmos.blur() > 0
+        self.atmos.level() > 0 || self.atmos.blur() > 0 || self.atmos.depth_fx.on()
     }
 
     /// Draws the atmosphere into this frame's main 3D buffer.
@@ -855,9 +858,16 @@ impl Renderer {
         let frame = std::mem::take(&mut self.atmos.frame);
         let level = self.atmos.level();
         let blur = self.atmos.blur();
+        // Depth of field, focus blur, mist: not in a VR eye (the eyes focus
+        // for themselves, and a blur they do not control tires them).
+        let real = self.replay.alpha.is_none();
+        let cut = self.atmos.cut_at == Some(self.frame);
+        let depth_fx = self.atmos.depth_fx.begin(real, cut) && !self.vr_eye();
         if level == 0 && blur == 0 {
             self.atmos.prev = None;
-            return;
+            if !depth_fx {
+                return;
+            }
         }
         let Some(&((key, zkey), _)) = frame.counts.iter().max_by_key(|c| c.1) else { return };
         let Some((camera, _)) = frame.camera else { return };
@@ -1025,8 +1035,9 @@ impl Renderer {
         let motion = if blur > 0 { self.motion_now(key) } else { None };
         let cam_move = self.replay.cam_move;
         let taa_on = self.taa.active();
-        let real = self.replay.alpha.is_none();
         let frame_no = self.frame;
+        // Game time, between ticks too.
+        let time = (frame_no as f64 % 216_000.0 + self.replay.alpha.map_or(0.0, |a| a as f64 - 1.0)) as f32 / 60.0;
         let t = &self.targets[&key];
         let Some(mut f) = crate::native_gs::fs_hook(&mut self.scene, &self.device, &self.queue) else {
             if !self.atmos.warned {
@@ -1062,6 +1073,17 @@ impl Renderer {
             let sh = if shafts_on { &shv } else { &mv };
             pass(&device, l, enc, &mut *hook, FsShader::Atmos, "fs_apply", (&target_view, [tw, th], vp), ub, &[(1, &cv), (3, &dv), (4, sky1), (5, sh)], true)
         })();
+        // Mist, depth of field and focus blur, on the picture with its fog.
+        let mut deep = false;
+        if ok && depth_fx {
+            let job = crate::depth_fx::Job { target: (&t.tex, &target_view), area: (w, h), colour, depth: &dv, wfp, eye, forward, up, time };
+            crate::gpu_prof::mark(&mut self.gprof, enc, "depth fx: copies");
+            let mist = self.atmos.depth_fx.draw_mist(&device, enc, &mut *hook, &job);
+            crate::gpu_prof::mark(&mut self.gprof, enc, "depth fx: mist");
+            let lens = self.atmos.depth_fx.draw_blur(&device, enc, &mut *hook, &job);
+            crate::gpu_prof::mark(&mut self.gprof, enc, "depth fx: lens blur");
+            deep = mist || lens;
+        }
         // Motion blur: on the picture as it is now (fog included).
         let mut blurred = false;
         if ok && blur > 0 && self.atmos.cut_at != Some(frame_no) {
@@ -1075,7 +1097,7 @@ impl Renderer {
             eprintln!("sor-render: fog and light shafts: a pass could not be drawn natively; they stay off this frame");
             self.atmos.warned = true;
         }
-        if (ok && level > 0) || blurred {
+        if (ok && level > 0) || deep || blurred {
             self.fb_copy = None;
             self.work[0] += 1;
         }

@@ -38,6 +38,65 @@ pub fn packet_start(g: &mut dyn Guest) -> u64 {
     tag << 32 | (g.read_u32(SCREFC + PKT_CUR) & 0x0fff_ffff) as u64
 }
 
+/// Notes what the game set effect slot `wk` to when it is one the renderer
+/// has a modern version of (`sor_native::areafx`). Reads RAM only. Called
+/// where the game applies the effect, also when it is switched off there.
+pub fn note_area_fx(g: &mut dyn Guest, wk: u32) {
+    use sor_native::areafx::{note_dof, note_focus, note_mist, Dof, Focus, Mist};
+    if wk == 0 {
+        return;
+    }
+    // `power` rounds, each laying the blurred picture over the sharp one
+    // with the colour's alpha: how much of the sharp one is gone.
+    let cover = |colour: u32, rounds: u32| {
+        let a = ((colour >> 24) as f32 / 128.0).min(1.0);
+        1.0 - (1.0 - a).powi(rounds.min(64) as i32)
+    };
+    match g.read_u8(wk) {
+        // SCREFC_DEPTH_OF_FIELD: start_z, end_z, power (two passes each),
+        // colour. Some areas have the two distances swapped: the nearer one
+        // is where the game's first step shows.
+        3 => {
+            let (a, b) = (float(g, wk + 0x10), float(g, wk + 0x14));
+            let strength = cover(g.read_u32(wk + 0x1c), g.read_u32(wk + 0x18).saturating_mul(2));
+            if strength > 0.0 {
+                note_dof(Dof { start: a.min(b).max(0.0), end: a.max(b), strength });
+            }
+        }
+        // SCREFC_FOCUS. Its other types (a target, a scope) are in no area.
+        4 => {
+            let far = [float(g, wk + 0x14), float(g, wk + 0x18)];
+            let dist = float(g, wk + 0x34);
+            let strength = cover(g.read_u32(wk + 0x28), g.read_u32(wk + 0x24));
+            if strength > 0.0 && g.read_u32(wk + 0x3c) == 0 {
+                note_focus(Focus { dist, far, strength });
+            }
+        }
+        // SCREFC_PROCEDURAL_MIST: colour keys, alpha keys; each effect lays
+        // two layers.
+        19 => {
+            let (cn, an) = (g.read_u32(wk + 0x64).min(16), g.read_u32(wk + 0x88).min(16));
+            if cn < 2 || an < 2 {
+                return;
+            }
+            let mut rgb = |k: u32| {
+                let c = g.read_u32(wk + 0x14 + k * 4);
+                [c & 255, c >> 8 & 255, c >> 16 & 255].map(|v| v as f32 / 255.0)
+            };
+            let (thin, thick) = (rgb(0), rgb(cn - 1));
+            let alpha = (0..an).map(|k| g.read_u8(wk + 0x68 + k) as f32).sum::<f32>() / an as f32 / 128.0;
+            note_mist(wk, Mist { thin, thick, cover: alpha * 2.0 });
+        }
+        _ => {}
+    }
+}
+
+/// A float of an effect's parameters (0 when it is not a number).
+fn float(g: &mut dyn Guest, at: u32) -> f32 {
+    let v = f32::from_bits(g.read_u32(at));
+    if v.is_finite() { v } else { 0.0 }
+}
+
 /// True when `tag` is an A+D GIF tag a little before `start` and the
 /// qwords between set only registers that draw nothing.
 fn open_state_only(g: &mut dyn Guest, tag: u32, start: u32) -> bool {

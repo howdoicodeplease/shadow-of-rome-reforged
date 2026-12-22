@@ -78,6 +78,10 @@ pub struct NativeFrame {
     /// back to the GS path. `None` with the table off.
     #[serde(skip)]
     pub tex_table: Option<std::sync::Arc<crate::textab::Table>>,
+    /// What the game set its depth of field, focus blur and mist to
+    /// (`areafx`), for the modern versions of them.
+    #[serde(skip)]
+    pub area_fx: crate::areafx::AreaFx,
 }
 
 /// One view of the scene. The game's camera stays the logic camera; a view

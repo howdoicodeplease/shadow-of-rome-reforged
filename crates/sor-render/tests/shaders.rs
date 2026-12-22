@@ -21,5 +21,7 @@ fn shaders_validate() {
     check("tonemap.wgsl", include_str!("../src/tonemap.wgsl"));
     check("atmos.wgsl", include_str!("../src/atmos.wgsl"));
     check("blur.wgsl", include_str!("../src/blur.wgsl"));
+    check("dof.wgsl", include_str!("../src/dof.wgsl"));
+    check("mist.wgsl", include_str!("../src/mist.wgsl"));
     check("lens.wgsl", include_str!("../src/lens.wgsl"));
 }

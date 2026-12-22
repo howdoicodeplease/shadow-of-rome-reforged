@@ -1016,6 +1016,7 @@ impl Game {
         renderer.set_sky(self.display.sky);
         renderer.set_motion_blur(self.display.motion_blur);
         renderer.set_lens(self.display.lens_glare, self.display.chromatic, self.display.vignette);
+        renderer.set_depth_fx(self.display.depth_of_field, self.display.focus_blur, self.display.mist);
         crate::bootlog::mark("renderer settings applied");
         if let Some(vk) = vk {
             renderer.set_vulkan(vk);
@@ -3222,7 +3223,9 @@ impl Game {
                 let (tone, auto_ev, fog) = (self.display.tone_mapping, self.display.auto_exposure, self.display.fog);
                 let sky = self.display.sky;
                 let (mblur, lens) = (self.display.motion_blur, (self.display.lens_glare, self.display.chromatic, self.display.vignette));
+                let deep = (self.display.depth_of_field, self.display.focus_blur, self.display.mist);
                 gpu.set(move |r| {
+                    r.set_depth_fx(deep.0, deep.1, deep.2);
                     r.set_tone_mapping(tone, auto_ev);
                     r.set_fog(fog);
                     r.set_sky(sky);

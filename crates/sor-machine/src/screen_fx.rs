@@ -196,6 +196,8 @@ impl CallHook for ScreenFx {
         let id = cx.guest().read_u8(slot);
         let Some(k) = Kind::from_id(id) else { return };
         self.shared.0[1].fetch_or(k.bit(), Ordering::Relaxed);
+        // Off or not: the renderer's modern versions follow the area's values.
+        crate::native::note_area_fx(cx.guest(), slot);
         if self.shared.is_off(k) {
             // apply_effect's result is not used by its caller.
             call.ret = Some((0, sor_ps2::Ps2F32::ZERO));

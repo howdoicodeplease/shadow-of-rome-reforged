@@ -27,6 +27,7 @@
 #![forbid(unsafe_code)]
 
 pub mod debug_draws;
+mod depth_fx;
 pub mod effects;
 pub mod font;
 pub mod hud_art;
@@ -78,6 +79,7 @@ mod upscale;
 mod photo;
 mod sky;
 pub use sky::{CloudParams, SkyLight, SKY_MODES};
+pub use depth_fx::DOF_LEVELS;
 pub use photo::{HdrDisplay, HdrOut, FOG_LEVELS, HDR_MODES, LENS_LEVELS, MOTION_BLUR, TONE_MAPPING};
 mod ground;
 pub use ground::{puddle_at, wetness_at, GroundStep, GroundSteps, WorldFx, WET_LEVELS};
@@ -4093,7 +4095,9 @@ impl Renderer {
             bloom: strength(effects::Effect::Bloom),
             grain: strength(effects::Effect::FilmGrain),
             grade: if fx.on(effects::Effect::ColourGrading) { self.grade_lut.as_ref() } else { None },
-            frame: self.presents as u32,
+            // The grain changes at a film's pace (30 a second), however
+            // many pictures are shown.
+            frame: (self.frame / 2) as u32,
         };
         let main_key = tkey(circ[main].fbp, circ[main].fbw);
         let post_src = match &up {
@@ -4911,6 +4915,9 @@ impl Renderer {
         // The textures as the game had them loaded when this frame was
         // captured (`sor_native::textab`).
         self.scene.tex_table = self.native.get(&frame).and_then(|f| f.tex_table.clone()).filter(|_| sor_native::textab::enabled());
+        if let Some(f) = self.native.get(&frame) {
+            self.atmos.depth_fx.area = f.area_fx;
+        }
         let item = self.replay_item(item);
         // A VR eye (`vr`): the eye's camera on top.
         let item = self.vr_move(item, ctx);
