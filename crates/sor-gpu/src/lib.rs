@@ -2572,6 +2572,8 @@ struct SurfaceInner {
     swapchain: Mutex<Option<rhi_vk::swapchain::Swapchain>>,
     window: WindowHandle,
     frame: AtomicU64,
+    /// The queue value of the last present's submission (`ready`).
+    presented: AtomicU64,
 }
 
 /// What `Surface::get_current_texture` returns.
@@ -2605,7 +2607,7 @@ impl Surface {
             Be::Dx(s) => return Ok(Surface { imp: SurfImp::Dx(Arc::new(dxb::Surface::new(s.clone(), window)?)) }),
         };
         Ok(Surface {
-            imp: SurfImp::Vk(Arc::new(SurfaceInner { shared, swapchain: Mutex::new(None), window, frame: AtomicU64::new(0) })),
+            imp: SurfImp::Vk(Arc::new(SurfaceInner { shared, swapchain: Mutex::new(None), window, frame: AtomicU64::new(0), presented: AtomicU64::new(0) })),
         })
     }
 
@@ -2646,11 +2648,17 @@ impl Surface {
 
     /// Whether a present now would not wait on the GPU: Direct3D 12 with
     /// present pacing and VSync off polls the swapchain's frame-latency
-    /// object (`rhi_dx12::swapchain::Swapchain::ready`); always true on
-    /// Vulkan.
+    /// object (`rhi_dx12::swapchain::Swapchain::ready`); Vulkan: the last
+    /// present's submission is done on the GPU (one present in flight, as
+    /// Direct3D 12's latency 1). Without it, Vulkan with VSync off presented
+    /// every redraw (~600 a second with the frame graph on, each a window
+    /// pass on the queue the game frames use): town with DLSS took 15.5 ms
+    /// of GPU and 16.8 ms from hand-over to picture per game frame vs 7.0 /
+    /// 8.6 on Direct3D 12 (effects thread run4, Dec 22).
+    /// `SOR_VK_PRESENT_READY=0`: always true on Vulkan (old).
     pub fn ready(&self) -> bool {
         match &self.imp {
-            SurfImp::Vk(_) => true,
+            SurfImp::Vk(s) => !vk_present_ready() || s.shared.queue.completed() >= s.presented.load(Ordering::Relaxed),
             #[cfg(windows)]
             SurfImp::Dx(s) => s.ready(),
         }
@@ -2715,12 +2723,20 @@ impl SurfaceTexture {
             r.layout(raw, vk::ImageAspectFlags::COLOR, vk::ImageLayout::GENERAL, vk::ImageLayout::PRESENT_SRC_KHR);
             keep.push(self.texture.inner.clone());
         });
-        s.shared.submit_inner(Vec::new(), &[(acquired.render_done, 0)]);
+        let at = s.shared.submit_inner(Vec::new(), &[(acquired.render_done, 0)]);
+        s.presented.store(at, Ordering::Relaxed);
         let mut guard = s.swapchain.lock().unwrap();
         if let Some(sc) = guard.as_mut() {
             let _ = s.shared.queue.present(sc, acquired);
         }
     }
+}
+
+/// `SOR_VK_PRESENT_READY` (on by default): `Surface::ready` on Vulkan waits
+/// for the last present's submission. `=0`: always ready (old).
+fn vk_present_ready() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOR_VK_PRESENT_READY").map_or(true, |v| v.trim() != "0"))
 }
 
 /// A native window to present to (from the windowing library's raw
