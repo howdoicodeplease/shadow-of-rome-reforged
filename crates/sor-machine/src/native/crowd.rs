@@ -112,6 +112,9 @@ mod tune {
     pub const SPACING: f32 = 0.25;
     /// Send meshes and textures again this often (frames), for replays.
     pub const RESEND: u64 = 600;
+    /// Card meshes sent a frame on entering the arena (the first send,
+    /// `resend_spread`): about 0.8 ms of render-thread uploads each.
+    pub const FIRST_SEND: usize = 8;
 }
 
 /// The crowd picture's format: `TEX0` TW 8, TH 7 (256x128), PSM 0x14 (T4).
@@ -185,6 +188,10 @@ pub struct CrowdPass {
     next_card: u32,
     /// Card meshes sent since the last resend.
     card_sent: HashSet<MeshKey>,
+    /// Every card mesh in view went out once since entering the arena (the
+    /// first send, a few a frame): until then the stands keep their flat
+    /// cards and no spectator is drawn.
+    warmed: bool,
     /// Every card's world base once seen: the arena centre is their
     /// middle (from the cards drawn this frame alone it moved with the
     /// camera, and the people turned and slid with it).
@@ -200,10 +207,14 @@ pub struct CrowdPass {
     crowd_tex: HashSet<u64>,
 }
 
-/// Sends the resend's meshes and textures a few a frame over the whole`n/// [`tune::RESEND`] window instead of all in one frame (that frame cost the
+/// Sends the resend's meshes and textures a few a frame over the whole
+/// [`tune::RESEND`] window instead of all in one frame (that frame cost the
 /// game thread 15-30 ms and the render thread 130 ms of uploads every 10 s
 /// in the arena, Dec 22). Each still goes out once per window, so a
-/// recording or replay starting mid-way has them as before.
+/// recording or replay starting mid-way has them as before. The first send
+/// in the arena is spread too ([`tune::FIRST_SEND`] card meshes a frame,
+/// the stands keep their flat cards until all are out: it cost the render
+/// thread 150 ms in one frame after a load).
 /// `SOR_CROWD_RESEND_SPREAD=0`: all at once (the old way).
 fn resend_spread() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -288,6 +299,7 @@ impl Default for CrowdPass {
             card_meshes: HashMap::new(),
             next_card: 0,
             card_sent: HashSet::new(),
+            warmed: false,
             bases: HashMap::new(),
             free_keys: VecDeque::new(),
             gone: Vec::new(),
@@ -483,6 +495,7 @@ impl CrowdPass {
                 self.gone.extend(self.card_meshes.drain().map(|(_, cm)| cm.key));
                 self.gone.extend(self.flats.drain().map(|(_, f)| f.key));
                 self.card_sent.clear();
+                self.warmed = false;
             }
             return;
         }
@@ -689,8 +702,12 @@ impl CrowdPass {
                 by_mesh.entry(m).or_default().push((g, first));
             }
         }
+        // The first send in the arena, a few card meshes a frame: until
+        // every one in view is out the stands stay as the game draws them
+        // (no cut, no spectators: a mix looks worse than either).
+        let warming = resend_spread() && !self.warmed;
         let mut swap: HashMap<MeshKey, MeshKey> = HashMap::new();
-        for (m, firsts) in by_mesh {
+        for (m, firsts) in by_mesh.into_iter().filter(|_| !warming) {
             let Some((mesh, _)) = self.stage.get(&m) else { continue };
             let flat = self.flats.entry(m).or_insert_with(|| {
                 self.next_flat += 1;
@@ -850,6 +867,8 @@ impl CrowdPass {
         if let Some(f) = fog {
             material.fog = f;
         }
+        let mut budget = tune::FIRST_SEND;
+        let mut unsent = 0usize;
         for (mesh, first, _, range, _) in &plans {
             let picks: Vec<usize> = jobs[range.clone()].iter().map(|j| j.pick).collect();
             let live: HashSet<MeshKey> = if self.card_meshes.contains_key(&(*mesh, *first)) && self.card_meshes[&(*mesh, *first)].picks == picks {
@@ -859,25 +878,39 @@ impl CrowdPass {
             };
             let (next, free, gone) = (&mut self.next_card, &mut self.free_keys, &mut self.gone);
             let cm = self.card_meshes.entry((*mesh, *first)).or_insert_with(|| CardMesh { key: card_key(next, free, now, &live), picks: Vec::new(), joints: Vec::new() });
-            if cm.picks != picks {
+            let send = if cm.picks != picks {
                 // Never replace a mesh under a key in use: a new key.
                 if !cm.picks.is_empty() {
                     release(cm.key, now, free, gone);
                     cm.key = card_key(next, free, now, &live);
                 }
+                // A reused key may still be marked from its last card.
+                self.card_sent.remove(&cm.key);
                 cm.picks = picks;
                 cm.joints.clear();
-                frame.uploads.push((cm.key, card_mesh(&ready, &cm.picks)));
-                self.card_sent.insert(cm.key);
-            } else if self.card_sent.insert(cm.key) || (spread && mesh_slot(cm.key) == slot) {
-                // Again after a resend (for replays).
-                frame.uploads.push((cm.key, card_mesh(&ready, &cm.picks)));
+                true
+            } else {
+                // Not sent yet (a later frame of the first send), or again
+                // after a resend (for replays).
+                !self.card_sent.contains(&cm.key) || (spread && mesh_slot(cm.key) == slot)
+            };
+            if send {
+                if warming && budget == 0 {
+                    unsent += 1; // a later frame
+                } else {
+                    budget = budget.saturating_sub(1);
+                    frame.uploads.push((cm.key, card_mesh(&ready, &cm.picks)));
+                    self.card_sent.insert(cm.key);
+                }
             }
             if range.clone().all(|i| poses.contains_key(&i)) {
                 cm.joints.clear();
                 for i in range.clone() {
                     cm.joints.extend(poses.remove(&i).unwrap_or_default());
                 }
+            }
+            if warming {
+                continue;
             }
             let tex = ready.people.get(cm.picks[0]).and_then(|p| p.0.meshes.first()).map_or(0, |m| m.1);
             draws.push(ModelDraw {
@@ -894,6 +927,11 @@ impl CrowdPass {
                 material: sor_native::items::Material { texture: Some(TexRef::Native(tex)), ..material },
                 target: rd.target,
             });
+        }
+        // Every card mesh in view is out: from the next frame the stands are
+        // cut and the spectators drawn.
+        if warming && unsent == 0 && !plans.is_empty() {
+            self.warmed = true;
         }
         let people = jobs.len();
         if self.trace {
