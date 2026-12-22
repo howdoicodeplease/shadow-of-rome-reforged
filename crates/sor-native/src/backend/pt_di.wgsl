@@ -37,6 +37,15 @@
 @group(0) @binding(25) var out_sig_d: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(26) var out_sig_s: texture_storage_2d<rgba16float, write>;
 
+// Whether `di_initial` weighs every light at every pixel (no random
+// candidates). Its pick is then already drawn exactly by the target, and
+// merging other pixels' or frames' picks can't improve it: it only makes
+// neighbours and frames pick alike.
+fn di_exact(count: u32) -> bool {
+    let dirs = select(min(pt.counts3.x, count), min(2u, count), rt_room());
+    return pt_flag2(PT2_DI_EXACT) && count - dirs <= max(pt.counts.y, 1u);
+}
+
 struct DiRes {
     y: i32,
     w_sum: f32,
@@ -120,7 +129,7 @@ fn di_initial(@builtin(global_invocation_id) id: vec3<u32>) {
     r.m = 1.0;
 
     // Temporal reuse.
-    if pt_flag(PT_RESTIR) && pt.counts2.w == 0u {
+    if pt_flag(PT_RESTIR) && pt.counts2.w == 0u && !di_exact(count) {
         let mv = textureLoad(g_motion, p, 0).xy;
         let pp = vec2<i32>(floor(pt_prev_pixel(p, mv)));
         if pt_in_bounds(pp) {
@@ -203,7 +212,7 @@ fn di_spatial(@builtin(global_invocation_id) id: vec3<u32>) {
     } else {
         r.m = q.z;
     }
-    if pt_flag(PT_RESTIR) {
+    if pt_flag(PT_RESTIR) && !di_exact(count) {
         for (var k = 0u; k < pt.counts.z; k += 1u) {
             let u = pt_rand2();
             let rad = pt.reuse.z * sqrt(u.x);

@@ -331,6 +331,39 @@ const FLAG_SHARC_OLD: u32 = 1024;
 /// and traced anew when blocked (`gi_half_check`).
 const FLAG_GI_HALF_CHECK: u32 = 2048;
 
+/// Second flag word (`counts3.w`, `pt_flag2`).
+const FLAG2_DI_EXACT: u32 = 1;
+const FLAG2_SHARC_LEAN: u32 = 2;
+const FLAG2_GI_QUARTER: u32 = 4;
+const FLAG2_GI_QUAD: u32 = 8;
+
+/// The path tracer's cheaper methods, on by default; `NAME=0` turns one off
+/// for comparison:
+/// - `SOR_PT_DI_EXACT`: with every light weighed at every pixel, neighbours'
+///   and last frame's light picks add nothing, so they aren't read;
+/// - `SOR_PT_SHARC_LEAN`: settled radiance cache cells train on 1 in 16
+///   hits instead of 1 in 4;
+/// - `SOR_PT_GI_QUAD`: bounce-light neighbours one per quarter of the disc.
+///
+/// `SOR_PT_GI_QUARTER=1` (off: about a fifth more noise) traces new bounce
+/// rays in a quarter of the blocks per frame instead of half.
+fn flags2() -> u32 {
+    static ENV: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *ENV.get_or_init(|| {
+        let is = |name: &str, v: &str| std::env::var(name).is_ok_and(|x| x == v);
+        let mut f = 0;
+        for (name, bit) in [("SOR_PT_DI_EXACT", FLAG2_DI_EXACT), ("SOR_PT_SHARC_LEAN", FLAG2_SHARC_LEAN), ("SOR_PT_GI_QUAD", FLAG2_GI_QUAD)] {
+            if !is(name, "0") {
+                f |= bit;
+            }
+        }
+        if is("SOR_PT_GI_QUARTER", "1") {
+            f |= FLAG2_GI_QUARTER;
+        }
+        f
+    })
+}
+
 /// F1 > Display > "Bounce light rays" (path tracing): Half per frame (on)
 /// traces new bounce rays for alternate pixels each frame, the rest keep
 /// their temporally reused sample. `SOR_PT_GI_HALF=0|1` overrides.
@@ -925,7 +958,7 @@ impl PtView {
             misc: [s.firefly_clamp.max(0.01), s.history.max(1.0), s.exposure, s.max_distance],
             counts3: {
                 let scale = s.skin_sss * [0.0, 1.0, 3.0][skin_sss() as usize];
-                [dirs, (scale > 0.0) as u32, (scale * 1000.0).round() as u32, 0]
+                [dirs, (scale > 0.0) as u32, (scale * 1000.0).round() as u32, flags2()]
             },
         };
         gpu.write_buffer(self.params_buf, 0, bytemuck::bytes_of(&params));

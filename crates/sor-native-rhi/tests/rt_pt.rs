@@ -8,7 +8,7 @@ use sor_native::items::{
     StageProgram, StageSet, StageVertex, TargetKey, TexRef,
 };
 use sor_native::rt::game::{GameRt, PackMap, RtTarget};
-use sor_native::rt::gpu::{Format, Image, ImageDesc, ImageUsage, RtGpu};
+use sor_native::rt::gpu::{uniform, Bind, BufferUsage, Format, Image, ImageDesc, ImageUsage, Res, RtGpu};
 use sor_native::rt::reference::f16_to_f32;
 use sor_native::rt::{PtSettings, RtQuality};
 use sor_native_rhi::rt_vk::RtVk;
@@ -854,6 +854,59 @@ fn radiance_cache_adds_further_bounces() {
     assert!(on > 0.0 && off > 0.0);
     assert!(on >= off * 0.97, "cache darkened the scene: {off} -> {on}");
     assert!(on <= off * 2.0, "cache blew up: {off} -> {on}");
+}
+
+/// A radiance cache cell that takes in far more samples in a frame than its
+/// history holds settles on their mean. (Before Dec 22 it blended by more
+/// than 1 and, from 128 samples a frame on, swung out further every frame.)
+#[test]
+fn radiance_cache_settles_in_a_busy_cell() {
+    let Some(mut gpu) = gpu() else { return };
+    let resolve = gpu.compute_pipeline("sharc resolve", &sor_native::rt::pt::sources::sharc(), "sharc_resolve");
+    let show = gpu.compute_pipeline(
+        "show cell",
+        "@group(0) @binding(0) var<storage, read> rad: array<vec4<f32>>;\n\
+         @group(0) @binding(1) var out: texture_storage_2d<rgba16float, write>;\n\
+         @compute @workgroup_size(1) fn show() { textureStore(out, vec2<i32>(0), rad[0]); }",
+        "show",
+    );
+    let params = gpu.create_buffer("params", 16, BufferUsage::UNIFORM);
+    let keys = gpu.create_buffer("keys", 64 * 4, BufferUsage::STORAGE);
+    let acc = gpu.create_buffer("acc", 64 * 20, BufferUsage::STORAGE);
+    let rad = gpu.create_buffer("rad", 64 * 16, BufferUsage::STORAGE);
+    let out = gpu.create_image(&ImageDesc {
+        label: "cell",
+        width: 1,
+        height: 1,
+        layers: 1,
+        format: Format::Rgba16Float,
+        usage: ImageUsage { sampled: true, storage: true, target: false },
+    });
+    let binds = [
+        Bind::new(0, 0, uniform(params, 16)),
+        Bind::new(0, 1, Res::Storage(keys)),
+        Bind::new(0, 2, Res::Storage(acc)),
+        Bind::new(0, 3, Res::Storage(rad)),
+    ];
+    for samples in [40u32, 140, 256] {
+        // A clear, then frames whose mean goes 0.9, 1.1, 0.9, ...
+        gpu.write_buffer(params, 0, bytemuck::cast_slice(&[64u32, 64, 120, 1]));
+        gpu.dispatch(resolve, &binds, [1, 1, 1]);
+        gpu.flush();
+        gpu.write_buffer(params, 0, bytemuck::cast_slice(&[64u32, 64, 120, 0]));
+        gpu.write_buffer(keys, 0, bytemuck::cast_slice(&[1u32]));
+        for f in 0..30 {
+            let sum = (if f % 2 == 0 { 0.9 } else { 1.1 } * 1024.0 * samples as f32) as u32;
+            gpu.write_buffer(acc, 0, bytemuck::cast_slice(&[sum, sum, sum, samples, 0]));
+            gpu.dispatch(resolve, &binds, [1, 1, 1]);
+            gpu.flush();
+        }
+        gpu.dispatch(show, &[Bind::new(0, 0, Res::Storage(rad)), Bind::new(0, 1, Res::StorageImage(out))], [1, 1, 1]);
+        let c = rgba16(&mut gpu, out)[0];
+        assert!((0.85..=1.15).contains(&c[0]), "{samples} samples a frame: cell holds {c:?}");
+    }
+    gpu.flush();
+    assert_eq!(gpu.validation_errors(), 0, "Vulkan validation errors");
 }
 
 /// Reflection path reuse: same reflections on average, finite, and steadier

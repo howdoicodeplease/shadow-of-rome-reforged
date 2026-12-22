@@ -127,6 +127,11 @@ fn gi_initial(@builtin(global_invocation_id) id: vec3<u32>) {
     // warp idle and saved little), or the old per-pixel checkerboard.
     let cell = select((u32(p.x) >> 3u) + (u32(p.y) >> 3u), u32(p.x + p.y), pt_flag(PT_GI_HALF_PIXEL));
     var skip = reused && pt_flag(PT_GI_HALF) && ((cell + pt.counts2.z) & 1u) == 1u;
+    if reused && pt_flag2(PT2_GI_QUARTER) {
+        // One 8x8 block of every 2x2 blocks per frame.
+        let turn = ((u32(p.x) >> 3u) & 1u) + 2u * ((((u32(p.x) >> 3u) + (u32(p.y) >> 3u))) & 1u);
+        skip = ((turn + pt.counts2.z) & 3u) != 0u;
+    }
     // A kept sample that something now blocks (a character walked in front
     // of the bounce, its shadow moved) is stale: this pixel traces anew
     // this frame. Without it the kept half showed last frame's bounce in
@@ -199,7 +204,11 @@ fn gi_spatial(@builtin(global_invocation_id) id: vec3<u32>) {
         for (var k = 0u; k < pt.counts.z; k += 1u) {
             let u = pt_rand2();
             let rad = pt.reuse.z * sqrt(u.x);
-            let off = vec2<i32>(round(rad * vec2<f32>(cos(6.2831853 * u.y), sin(6.2831853 * u.y))));
+            // One neighbour per quarter of the disc, in the same order at
+            // every pixel: better spread, and pixels side by side read
+            // memory side by side.
+            let turn = 6.2831853 * select(u.y, (f32(k & 3u) + u.y) * 0.25, pt_flag2(PT2_GI_QUAD));
+            let off = vec2<i32>(round(rad * vec2<f32>(cos(turn), sin(turn))));
             let np = p + off;
             if !pt_in_bounds(np) || all(off == vec2<i32>(0)) {
                 continue;

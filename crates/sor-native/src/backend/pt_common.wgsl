@@ -35,7 +35,8 @@ struct PtParams {
     // w: longest ray.
     misc: vec4<f32>,
     // x: how many of the first lights are directional (weighed every frame
-    // at every pixel; the rest are point lights, sampled).
+    // at every pixel; the rest are point lights, sampled), y: skin
+    // scattering on, z: its radius x 1000, w: more flags (PT2_*).
     counts3: vec4<u32>,
 }
 
@@ -47,6 +48,16 @@ const PT_DENOISE: u32 = 4u;
 
 fn pt_flag(bit: u32) -> bool {
     return (pt.counts.w & bit) != 0u;
+}
+
+// Second flag word (`flags2` in pt.rs).
+const PT2_DI_EXACT: u32 = 1u;
+const PT2_SHARC_LEAN: u32 = 2u;
+const PT2_GI_QUARTER: u32 = 4u;
+const PT2_GI_QUAD: u32 = 8u;
+
+fn pt_flag2(bit: u32) -> bool {
+    return (pt.counts3.w & bit) != 0u;
 }
 
 // Display-referred colour to linear.

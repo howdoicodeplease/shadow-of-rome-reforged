@@ -51,7 +51,10 @@ fn sharc_resolve(@builtin(global_invocation_id) id: vec3<u32>) {
     let mean = vec3<f32>(f32(acc[b]), f32(acc[b + 1u]), f32(acc[b + 2u])) / (1024.0 * f32(n));
     let old = rad[i];
     let total = min(old.w + f32(n), f32(sp.p.y));
-    let k = f32(n) / max(total, 1.0);
+    // At most 1: a busy cell takes in more samples in one frame than the
+    // history holds, and a bigger share would overshoot past their mean
+    // (and, from twice the history on, swing further out every frame).
+    let k = min(f32(n) / max(total, 1.0), 1.0);
     rad[i] = vec4<f32>(mix(old.rgb, mean, k), total);
     acc[b] = 0u;
     acc[b + 1u] = 0u;

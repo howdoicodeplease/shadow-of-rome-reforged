@@ -41,6 +41,9 @@ const SHARC_FIXED: f32 = 1024.0;
 const SHARC_MIN_SAMPLES: f32 = 16.0;
 // Share of cache-eligible hits still shaded in full (keeps it learning).
 const SHARC_TRAIN: f32 = 0.25;
+// The same for a cell with a full history (`SHARC_HISTORY` in pt.rs).
+const SHARC_TRAIN_FULL: f32 = 0.0625;
+const SHARC_FULL_SAMPLES: f32 = 64.0;
 
 fn sharc_hash(x: u32) -> u32 {
     var h = x * 747796405u + 2891336453u;
@@ -132,7 +135,8 @@ fn sharc_update(pos: vec3<f32>, n: vec3<f32>, lo: vec3<f32>) {
 
 // The cached radiance leaving `pos` toward a ray that travelled `dist`
 // to it, when the cell is trained and small next to the ray's spread.
-fn sharc_query(pos: vec3<f32>, n: vec3<f32>, dist: f32, result: ptr<function, vec3<f32>>) -> bool {
+// `skip` (0..1, random): a settled cell answers only above its training share.
+fn sharc_query(pos: vec3<f32>, n: vec3<f32>, dist: f32, skip: f32, result: ptr<function, vec3<f32>>) -> bool {
     if dist < sharc_cell_size(pos) * 2.0 {
         return false;
     }
@@ -142,6 +146,10 @@ fn sharc_query(pos: vec3<f32>, n: vec3<f32>, dist: f32, result: ptr<function, ve
     }
     let r = sharc_rad[u32(slot)];
     if r.w < SHARC_MIN_SAMPLES {
+        return false;
+    }
+    let lean = pt_flag2(PT2_SHARC_LEAN) && r.w >= SHARC_FULL_SAMPLES;
+    if skip < select(SHARC_TRAIN, SHARC_TRAIN_FULL, lean) {
         return false;
     }
     *result = r.rgb;
@@ -353,9 +361,9 @@ fn pt_shade_hit(h: Surface, dist: f32) -> vec3<f32> {
     let sharc = pt_flag(PT_SHARC) && pt_cacheable(h);
     // Radiance cache: a trained cell stands in for the whole path (no
     // light sample, no further bounce), except a share kept for training.
-    if sharc && pt_rand() >= SHARC_TRAIN {
+    if sharc {
         var c = vec3<f32>(0.0);
-        if sharc_query(h.position, h.normal, dist, &c) {
+        if sharc_query(h.position, h.normal, dist, pt_rand(), &c) {
             return c;
         }
     }
@@ -372,7 +380,7 @@ fn pt_shade_hit(h: Surface, dist: f32) -> vec3<f32> {
         if hit.kind != RAY_QUERY_INTERSECTION_NONE {
             let h2 = surface_at(hit, o, dir);
             var c = vec3<f32>(0.0);
-            if pt_cacheable(h2) && sharc_query(h2.position, h2.normal, length(h2.position - o), &c) {
+            if pt_cacheable(h2) && sharc_query(h2.position, h2.normal, length(h2.position - o), 1.0, &c) {
                 let a = select(min(albedo, vec3<f32>(SHARC_BOUNCE_ALBEDO)), albedo, pt_flag(PT_SHARC_OLD));
                 lo += a * c;
             } else {
