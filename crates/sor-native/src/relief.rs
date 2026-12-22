@@ -198,9 +198,10 @@ impl Relief {
         Relief { depth: self.ground.clone(), ..self.clone() }
     }
 
-    /// Change of the depth per unit of u and v.
-    fn slope(&self, uv: [f32; 2]) -> [f32; 2] {
-        let (x, y) = (1.0 / self.w as f32, 1.0 / self.h as f32);
+    /// Change of the depth per unit of u and v, over `step` to each side (at
+    /// least a texel).
+    fn slope(&self, uv: [f32; 2], step: f32) -> [f32; 2] {
+        let (x, y) = (step.max(1.0 / self.w as f32), step.max(1.0 / self.h as f32));
         [
             (self.sample([uv[0] + x, uv[1]]) - self.sample([uv[0] - x, uv[1]])) / (2.0 * x),
             (self.sample([uv[0], uv[1] + y]) - self.sample([uv[0], uv[1] - y])) / (2.0 * y),
@@ -315,6 +316,8 @@ struct Face {
     parity: bool,
     /// Full depth here; 0 = no relief.
     amp: f32,
+    /// World units per repeat of the texture.
+    repeat: f32,
     /// Side k runs from corner k to k + 1.
     side: [u32; 3],
     /// Edges of other faces that end on this one ([`Topology::cap`]).
@@ -423,7 +426,7 @@ fn triangles(mesh: &StageMesh) -> (Vec<Face>, usize) {
         }
         let parity = vs[2].rgbf[3] & 1 != 0;
         let n = mul(m, if parity { 1.0 } else { -1.0 } / l);
-        faces.push(Face { c, n, group: g, bits: vs[2].rgbf[3] & !3, parity, amp: 0.0, side: [0; 3], ends: Vec::new(), rims: Vec::new(), still: Vec::new() });
+        faces.push(Face { c, n, group: g, bits: vs[2].rgbf[3] & !3, parity, amp: 0.0, repeat: 1.0, side: [0; 3], ends: Vec::new(), rims: Vec::new(), still: Vec::new() });
     }
     cut_at_corners(&mut faces);
     (faces, ids.len())
@@ -708,6 +711,28 @@ impl Topology {
             let c = &faces[f].c;
             area[find(&mut root, f as u32) as usize] += 0.5 * len(cross(sub(c[1].pos, c[0].pos), sub(c[2].pos, c[0].pos)));
         }
+        // How narrow the patch is, and which way it runs: its border and its
+        // extents.
+        let mut border = vec![0.0f32; faces.len()];
+        let mut lo = vec![[f32::MAX; 3]; faces.len()];
+        let mut hi = vec![[f32::MIN; 3]; faces.len()];
+        let mut on_border: Vec<_> = by_side.values().collect();
+        on_border.sort_unstable();
+        for on in on_border {
+            let of: Vec<u32> = on.iter().map(|&(f, _)| find(&mut root, f)).collect();
+            for (i, &(f, k)) in on.iter().enumerate() {
+                let c = &faces[f as usize].c;
+                let (a, b) = (c[k as usize].pos, c[(k as usize + 1) % 3].pos);
+                let it = of[i] as usize;
+                if of.iter().filter(|&&o| o == of[i]).count() == 1 {
+                    border[it] += len(sub(b, a));
+                }
+                for x in 0..3 {
+                    lo[it][x] = lo[it][x].min(a[x]).min(b[x]);
+                    hi[it][x] = hi[it][x].max(a[x]).max(b[x]);
+                }
+            }
+        }
         // Textures that mostly lie on the ground.
         let mut lying = vec![0.0f32; relief.len()];
         for f in &faces {
@@ -716,7 +741,8 @@ impl Topology {
         }
         let relief: Vec<_> = relief.into_iter().zip(lying).map(|(r, l)| if l > 0.0 { r.map(|r| Arc::new(r.on_ground())) } else { r }).collect();
         for f in 0..faces.len() {
-            let a = area[find(&mut root, f as u32) as usize].sqrt();
+            let patch = find(&mut root, f as u32) as usize;
+            let a = area[patch].sqrt();
             let face = &mut faces[f];
             if relief[face.group as usize].is_none() {
                 continue;
@@ -739,7 +765,17 @@ impl Topology {
             };
             // Depth follows the scale of the picture; one stretched over a
             // huge area is painted distance, not a wall.
+            face.repeat = repeat;
             face.amp = full.min(0.08 * repeat) * ((a - 40.0) / 80.0).clamp(0.0, 1.0) * if repeat > 900.0 { 0.0 } else { 1.0 };
+            // Door frames, posts and mouldings are cut stone, often with a
+            // piece of the wall's own picture on them: nearly smooth. Dented
+            // like the wall they look crumpled.
+            let size = sub(hi[patch], lo[patch]);
+            let (tall, wide) = (size[1], size[0].max(size[2]));
+            if face.n[1].abs() < 0.7 && (tall > 2.0 * wide || wide > 8.0 * tall) {
+                let narrow = 2.0 * area[patch] / border[patch].max(1.0);
+                face.amp *= 0.12 + 0.88 * ((narrow - 55.0) / 30.0).clamp(0.0, 1.0);
+            }
         }
         if faces.iter().all(|f| f.amp <= 0.0) {
             return None;
@@ -820,7 +856,13 @@ impl Topology {
                 }
             }
         }
-        let backs = deep.iter().map(|p| Some(mitre(p)).filter(|&o| p.iter().all(|&(n, d)| dot(o, n) < -0.6 * d))).collect();
+        // Nowhere less deep than the front can be.
+        let back = |p: &Vec<(V3, f32)>| {
+            let o = mitre(p);
+            let short = p.iter().fold(1.0f32, |m, &(n, d)| m.max(d / (-dot(o, n)).max(1e-6)));
+            (short < 1.0 / 0.6).then(|| mul(o, short))
+        };
+        let backs = deep.iter().map(back).collect();
 
         // 3. Pieces: faces cut to half a piece's size, grouped by place.
         let mut t = Topology { faces, sides, corners, backs, relief, groups: mesh.groups.len(), pieces: Vec::new(), bounds: Vec::new() };
@@ -960,8 +1002,10 @@ impl Topology {
         (add(p, mul(face.n, -d)), d / face.amp.max(1e-3))
     }
 
-    /// The normal ray tracing shades a point of face `f` with.
-    fn normal(&self, f: usize, b: [f64; 3]) -> V3 {
+    /// The normal ray tracing shades a point of face `f` with: no finer than
+    /// the mesh is. One that leans another way than its triangle sends the
+    /// path tracer's rays into the wall (black shards on far walls).
+    fn normal(&self, f: usize, b: [f64; 3], lod: &Lod) -> V3 {
         let face = &self.faces[f];
         let Some(r) = self.relief[face.group as usize].as_ref().filter(|r| r.slopes > 0.0 && face.amp > 0.0) else { return face.n };
         // On walls the light grazes the stones, and the normal maps alone
@@ -976,7 +1020,7 @@ impl Topology {
         let (p, uv, _) = self.flat(f, b);
         let near = face.still.iter().chain(&face.ends).fold(f32::MAX, |m, &e| m.min(line_distance(p, e)));
         let share = ((near - 4.0) / 8.0).clamp(0.0, 1.0);
-        let g = r.slope(uv).map(|v| v * share);
+        let g = r.slope(uv, lod.min_side * 0.5 / face.repeat).map(|v| v * share);
         let along = |t: [f32; 2]| g[0] * t[0] + g[1] * t[1];
         let (g1, g2) = (along(t(1)), along(t(2)));
         let vol = dot(face.n, cross(e1, e2));
@@ -1204,7 +1248,7 @@ impl Topology {
             }
         };
         let made: Vec<StageVertex> = verts.iter().map(|&b| make(b)).collect();
-        let normals: Vec<V3> = verts.iter().map(|&b| self.normal(f, b)).collect();
+        let normals: Vec<V3> = verts.iter().map(|&b| self.normal(f, b, lod)).collect();
         out.triangles += list.len() as u32;
         // A skirt behind the piece's cut borders, against slits where the
         // next piece is drawn at another detail.
@@ -1430,7 +1474,7 @@ fn cut_at_corners(faces: &mut Vec<Face>) {
                 let (a, b, o) = (c[k], c[(k + 1) % 3], c[(k + 2) % 3]);
                 let m = Corner { pos, uv: lerp2(a.uv, b.uv, t), rgb: lerp3(a.rgb, b.rgb, t), id };
                 let f = &faces[i];
-                let other = Face { c: [m, b, o], n: f.n, group: f.group, bits: f.bits, parity: f.parity, amp: 0.0, side: [0; 3], ends: Vec::new(), rims: Vec::new(), still: Vec::new() };
+                let other = Face { c: [m, b, o], n: f.n, group: f.group, bits: f.bits, parity: f.parity, amp: 0.0, repeat: 1.0, side: [0; 3], ends: Vec::new(), rims: Vec::new(), still: Vec::new() };
                 faces[i].c = [a, m, o];
                 faces.push(other);
             }

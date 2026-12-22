@@ -263,3 +263,39 @@ fn a_thin_wall_is_not_dented_through() {
     let d = deepest(&[&Borders::new(&other)]);
     assert!((4.0..6.0).contains(&d), "{d}");
 }
+
+/// A wall in the plane z = 0, facing +z, `w` wide and `h` high.
+fn wall(w: f32, h: f32) -> StageMesh {
+    let (u, v) = (w / 200.0, h / 200.0);
+    let mut m = StageMesh::default();
+    quad(&mut m, [[0.0, h, 0.0], [w, h, 0.0], [0.0, 0.0, 0.0], [w, 0.0, 0.0]], [[0.0, 0.0], [u, 0.0], [0.0, v], [u, v]], false);
+    m.groups = vec![4];
+    m
+}
+
+#[test]
+fn a_door_frame_stays_nearly_smooth() {
+    let deepest = |w: f32, h: f32| {
+        let t = Topology::new(&wall(w, h), vec![Some(bricks())], &[], &Options::default()).unwrap();
+        t.faces.iter().fold(0.0f32, |m, f| m.max(f.amp))
+    };
+    let full = deepest(400.0, 300.0);
+    assert!(full > 10.0, "{full}");
+    // Upright (the cell gate's frame) and lying along a wall.
+    assert!(deepest(63.0, 295.0) < 0.2 * full);
+    assert!(deepest(900.0, 60.0) < 0.2 * full);
+}
+
+#[test]
+fn coarse_normals_follow_the_coarse_mesh() {
+    // Fine noise-like joints that a coarse mesh cannot follow.
+    let h: Vec<u8> = (0..256 * 256).map(|i| if (i % 256) % 8 < 2 || (i / 256) % 8 < 2 { 0 } else { 255 }).collect();
+    let r = Arc::new(Relief::from_height(256, 256, &h));
+    let t = Topology::new(&wall(400.0, 400.0), vec![Some(r)], &[], &Options::default()).unwrap();
+    let lean = |lod: usize| {
+        let all: Vec<f32> = (0..t.pieces.len()).flat_map(|i| t.chunk(i, &LODS[lod]).normals).map(|n| n[2].abs()).collect();
+        all.iter().sum::<f32>() / all.len() as f32
+    };
+    // (1 = straight out of the wall.)
+    assert!(lean(2) > 0.95 && lean(2) > lean(0), "{} {}", lean(0), lean(2));
+}
