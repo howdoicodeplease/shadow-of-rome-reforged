@@ -77,18 +77,18 @@ fn has_picture(tab: usize) -> bool {
 // The palette of the game's own Options page: sepia parchment, a darker
 // inner panel, light text on it, dark ink on the lit row.
 /// Bright accent on the dark panel (lit text, frames, sliders).
-const GOLD: Rgba = rgb(0xf3e7cd, 1.0);
+pub(crate) const GOLD: Rgba = rgb(0xf3e7cd, 1.0);
 /// Quiet accent: frames, rules, leader lines.
 const GOLD_DIM: Rgba = rgb(0xb49d7e, 1.0);
 const PARCH: Rgba = rgb(0xe9dcc2, 1.0);
 const MUTED: Rgba = rgb(0xc6b598, 1.0);
 const GREY: Rgba = rgb(0x968369, 1.0);
 /// The lit row's bar, as in the game.
-const RED: Rgba = rgb(0xb5a28a, 1.0);
+pub(crate) const RED: Rgba = rgb(0xb5a28a, 1.0);
 /// Dark ink: the title, and text on the lit row.
-const INK: Rgba = rgb(0x2a1a0d, 1.0);
+pub(crate) const INK: Rgba = rgb(0x2a1a0d, 1.0);
 /// A row's bar.
-const BAR: Rgba = rgb(0x7a6652, 0.55);
+pub(crate) const BAR: Rgba = rgb(0x7a6652, 0.55);
 
 const TABS: [&str; 8] = ["Display", "Keyboard", "Controller", "Game", "Audio", "Extras", "Cheats", "Advanced"];
 /// The order the tabs are shown in (indices into `TABS`): the game's own
@@ -209,6 +209,8 @@ pub(crate) enum Item {
     Cutscenes,
     Menus,
     TitleScreen,
+    /// The pause menu: drawn by the PC, or the game's own.
+    PauseScreen,
     Movies,
     Text,
     /// HUD and menus on their own renderer or the PS2 path (`Display::hud_native`).
@@ -538,7 +540,7 @@ fn advanced_group(item: Item) -> Option<&'static str> {
     Some(match item {
         SeamlessTravel | InstantFades | FastTransitions | FastDecompress | SkipLogos | CardMessages => "Loading",
         Skip | MoreSaves => "Cutscenes and saves",
-        Confirm | OptionsScreen | Text | Shape2d | TitleScreen | Menus | Movies | HudStyle => "Menus and screens",
+        Confirm | OptionsScreen | Text | Shape2d | TitleScreen | PauseScreen | Menus | Movies | HudStyle => "Menus and screens",
         Hz | Delta => "Game speed",
         GfxRenderer | GfxApi | HudRenderer | TextureSource | Renderer3d | Meshlets | TextureCompression | DebugTools => "Renderer",
         StableLighting | DynShadows | OpacityMicromaps => "Ray tracing tuning",
@@ -625,7 +627,7 @@ fn group_of(tab: usize, item: Item) -> Option<&'static str> {
     use Item::*;
     match tab {
         0 => Some(match item {
-            Mode | Resolution | Aspect | HudArea | Shape2d | Fov | Cutscenes | Menus | TitleScreen | Movies | Text => "Screen",
+            Mode | Resolution | Aspect | HudArea | Shape2d | Fov | Cutscenes | Menus | TitleScreen | PauseScreen | Movies | Text => "Screen",
             Fps | FpsGraph | FpsCap | VSync | Inbetween | FrameTiming | KeepSpeed | FrameGen => "Frame rate",
             HudRenderer | HudStyle | TextureSource | Renderer3d | Meshlets | TextureCompression => "Renderer",
             SetupPreset | GfxPreset | GfxQuality => "Graphics preset",
@@ -998,6 +1000,7 @@ fn gfx_preset_sets(item: Item) -> bool {
             | GfxQuality
             | Menus
             | TitleScreen
+            | PauseScreen
             | Movies
             | Text
             | HudRenderer
@@ -1078,7 +1081,7 @@ fn base_items_all(tab: usize) -> Vec<Item> {
     use Item::*;
     match tab {
         0 => {
-            let mut v = vec![Header("Screen"), Mode, Resolution, Aspect, HudArea, Shape2d, Fov, Cutscenes, Menus, TitleScreen, Movies, Text, HudRenderer, HudStyle, TextureSource, Fps, FpsGraph, FpsCap, VSync, Inbetween, FrameTiming, KeepSpeed, Renderer3d, Meshlets, Header("Ray tracing"), RayTracing, RayTracingStyle, PathTracing, RayReconstruction, Parallax, Materials, EyeGloss, Sweat, SkinBlood, StrandHair, HdModels, AgrippaLook, OctavianusLook, Header("Anti-aliasing"), AntiAliasing, Upscaling, Sharpening, Header("Light and colour"), ToneMapping, AutoExposure, Fog, VolumetricLight, CloudShadows, Hdr, HdrBrightness, Header("World"), DrawDistance, ShadowOverlap, Bodies, BloodPools, BloodLook, Footprints, Dust, WetSurfaces];
+            let mut v = vec![Header("Screen"), Mode, Resolution, Aspect, HudArea, Shape2d, Fov, Cutscenes, Menus, TitleScreen, PauseScreen, Movies, Text, HudRenderer, HudStyle, TextureSource, Fps, FpsGraph, FpsCap, VSync, Inbetween, FrameTiming, KeepSpeed, Renderer3d, Meshlets, Header("Ray tracing"), RayTracing, RayTracingStyle, PathTracing, RayReconstruction, Parallax, Materials, EyeGloss, Sweat, SkinBlood, StrandHair, HdModels, AgrippaLook, OctavianusLook, Header("Anti-aliasing"), AntiAliasing, Upscaling, Sharpening, Header("Light and colour"), ToneMapping, AutoExposure, Fog, VolumetricLight, CloudShadows, Hdr, HdrBrightness, Header("World"), DrawDistance, ShadowOverlap, Bodies, BloodPools, BloodLook, Footprints, Dust, WetSurfaces];
             // Upscaled texture set, first in World (its own line, so other rows' edits merge).
             // One row per enemy/NPC with an imported model.
             if let Some(i) = v.iter().position(|x| matches!(x, OctavianusLook)) {
@@ -2020,6 +2023,7 @@ impl SettingsMenu {
                 fx.widescreen = true;
             }
             Item::TitleScreen => d.title_modern = !d.title_modern,
+            Item::PauseScreen => d.pause_modern = !d.pause_modern,
             Item::Movies => {
                 // HD <-> Original (the PS2 way of decoding them only made
                 // them worse: gone).
@@ -4360,6 +4364,7 @@ fn save(item: Item, ctx: &mut Ctx) {
         | Item::Cutscenes
         | Item::Menus
         | Item::TitleScreen
+        | Item::PauseScreen
         | Item::Movies
         | Item::Text
         | Item::HudRenderer
@@ -4510,6 +4515,7 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::Cutscenes => "Cutscenes".into(),
         Item::Menus => "Menu screens".into(),
         Item::TitleScreen => "Title screen".into(),
+        Item::PauseScreen => "Pause menu".into(),
         Item::Movies => "Movies".into(),
         Item::Text => "Text".into(),
         Item::HudRenderer => "HUD and menus".into(),
@@ -4732,6 +4738,7 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         Item::Cutscenes => if d.cutscenes_43 { "Original 4:3" } else { "Wide" }.into(),
         Item::TitleScreen => if d.title_modern { "Modern 16:9" } else { "Original" }.into(),
         Item::Movies => if d.hd_movies { "HD" } else { "Original" }.into(),
+        Item::PauseScreen => if d.pause_modern { "Modern" } else { "Original" }.into(),
         Item::Menus => match (d.fill_menus, d.wide_pictures) {
             (true, true) => "16:9 pictures",
             (true, false) => "Fill screen",
@@ -5029,6 +5036,7 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::Fov => "How much of the scene the camera shows. Only the picture changes; the game's own camera is not touched.".into(),
         Item::Menus => "16:9 pictures draws the title, menus, briefings and other 2D screens from 16:9 versions of their pictures (wide-art folder, or a mod's), so they fill the screen like the game; screens without one use Fill screen. Fill screen keeps them their shape in the middle with the sides carrying on their edges softly. Original 4:3 shows black bars at the sides.".into(),
         Item::Movies => "HD plays the upscaled movies the launcher's Upscale movies extra made (the original where a movie has none yet). Original plays the game's own movies, decoded straight to the graphics card and drawn smoothly at your resolution.".into(),
+        Item::PauseScreen => "Modern draws the pause menu at your screen's resolution, in the same style as these settings. Every line does what it always did. Original shows the game's own menu.".into(),
         Item::TitleScreen => "Modern 16:9 draws the title screen at your screen's resolution: the picture fills a wide screen from the first frame, \"Shadow of Rome\" is drawn as sharp metal letters, and the menu lines are spaced so they never overlap. Original shows the game's own title (its 4:3 picture and sprite menu).".into(),
         Item::Cutscenes => "Wide shows in-game cutscenes as wide as the screen. Original 4:3 keeps the game's framing, with bars at the sides.".into(),
         Item::Text => "Crisp redraws the game's text with a sharp font at any size. F8 also switches.".into(),
@@ -5372,17 +5380,16 @@ fn noise(x: f32, y: f32) -> f32 {
     a + (b - a) * sy
 }
 
-/// The page behind the PC options, drawn like the game's Options page:
-/// mottled sepia parchment with torn, darkened edges, Greek-key bands down
-/// both sides, "OPTIONS" engraved top left and a darker panel inside.
-fn page_canvas(cw: u32, ch: u32, s: f32, f: &Fonts) -> Canvas {
-    let mut c = Canvas::new(cw, ch);
-    let (w, h) = (cw as f32, ch as f32);
+/// A page of mottled sepia parchment over the whole canvas, `pw` x `ph`
+/// design units at scale `s`: torn, darkened edges and Greek-key bands
+/// `band` wide down both sides.
+pub(crate) fn torn_page(c: &mut Canvas, pw: f32, ph: f32, s: f32, band: f32) {
+    let (w, h) = (c.w as f32, c.h as f32);
     c.rect_with(0.0, 0.0, w, h, |u, v| {
-        let (x, y) = (u * PW, v * PH);
+        let (x, y) = (u * pw, v * ph);
         // Distance in from the nearest edge, roughened for the tear.
         let tear = noise(x / 9.0, y / 9.0) * 12.0 + noise(x / 31.0 + 7.0, y / 31.0) * 14.0;
-        let d = x.min(PW - x).min(y).min(PH - y) - tear;
+        let d = x.min(pw - x).min(y).min(ph - y) - tear;
         let a = (d / 2.0).clamp(0.0, 1.0);
         let m = 0.82 + 0.18 * (noise(x / 60.0, y / 60.0) * 0.6 + noise(x / 14.0, y / 14.0) * 0.4);
         // Burnt edges.
@@ -5390,11 +5397,18 @@ fn page_canvas(cw: u32, ch: u32, s: f32, f: &Fonts) -> Canvas {
         let k = m * (0.55 + 0.45 * burn);
         [0.47 * k, 0.39 * k, 0.31 * k, a]
     });
-    let r = |v: f32| v * s;
-    // Greek-key bands down both sides.
-    for x in [24.0, PW - 66.0] {
-        meander_v(&mut c, r(x), r(40.0), r(42.0), r(PH - 80.0), [INK[0], INK[1], INK[2], 0.55]);
+    for x in [24.0, pw - 24.0 - band] {
+        meander_v(c, x * s, 40.0 * s, band * s, (ph - 80.0) * s, [INK[0], INK[1], INK[2], 0.55]);
     }
+}
+
+/// The page behind the PC options, drawn like the game's Options page:
+/// mottled sepia parchment with torn, darkened edges, Greek-key bands down
+/// both sides, "OPTIONS" engraved top left and a darker panel inside.
+fn page_canvas(cw: u32, ch: u32, s: f32, f: &Fonts) -> Canvas {
+    let mut c = Canvas::new(cw, ch);
+    torn_page(&mut c, PW, PH, s, 42.0);
+    let r = |v: f32| v * s;
     // Engraved title: a light edge under dark letters.
     c.text(f, Face::Cinzel, r(62.0), r(98.0) + 1.5 * s, r(92.0) + 1.5 * s, "OPTIONS", [0.86, 0.79, 0.68, 0.45]);
     c.text(f, Face::Cinzel, r(62.0), r(98.0), r(92.0), "OPTIONS", rgb(0x31241a, 1.0));

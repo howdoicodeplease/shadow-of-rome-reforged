@@ -51,6 +51,11 @@ pub const EFFANIM_BLT: u32 = 0x003e_5180;
 /// the `sceGsLoadImage` set-up (`DIRECT` 6) and a `ref` tag to the image
 /// data (`DIRECT` n) at +0x70.
 pub const RELOAD: u32 = 0x0012_fcb0;
+/// The frames whose re-sends may be left out: 4 and 5, the area's textures,
+/// which only levels and characters draw with. Frames 6 to 9 (event
+/// pictures, menus and their sub-screens) sit at the same GS addresses and
+/// are read by 2D draws, some of them on the GS path.
+const RELOAD_SKIP: std::ops::RangeInclusive<u8> = 4..=5;
 const FI_TEX_TRANS_TOP: u32 = 0x34;
 const TW_NEXT: u32 = 0x0;
 const TW_BITBLTBUF: u32 = 0x30;
@@ -597,7 +602,7 @@ impl CallHook for VramTexHook {
             let top = call.ret.map_or(0, |r| r.0 as u32);
             if top != 0 && textab::enabled() && reload_elide_on() {
                 let (this, frame) = (call.int.first().copied().unwrap_or(0) as u32, call.int.get(1).copied().unwrap_or(0) as u8);
-                let tags = quiet(cx, |g| reload_tags(g, this, frame, top));
+                let tags = if RELOAD_SKIP.contains(&frame) { quiet(cx, |g| reload_tags(g, this, frame, top)) } else { Vec::new() };
                 let now = FRAME.load(std::sync::atomic::Ordering::Relaxed);
                 let mut r = lock(&RELOADS);
                 r.0.retain(|(f, ..)| *f + 1 >= now);

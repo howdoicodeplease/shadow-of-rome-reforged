@@ -168,6 +168,8 @@ struct Gpu {
     /// lines (menu, difficulty, copyright), Press Start.
     title_back_ui: crate::ui::UiPass,
     title_low_ui: crate::ui::UiPass,
+    /// The PC pause menu (`pause_screen`).
+    pause_ui: crate::ui::UiPass,
     title_press_ui: crate::ui::UiPass,
 }
 
@@ -309,6 +311,9 @@ struct Game {
     coop_menu_shown: bool,
     /// The PC title screen (F1 > Display > Title screen).
     title: Option<crate::title_screen::TitleScreen>,
+    /// The PC pause menu, and whether it is on screen.
+    pause_screen: Option<crate::pause_screen::PauseScreen>,
+    pause_shown: bool,
     /// What the title showed at the last paint: (shown, Press Start).
     title_shown: (bool, bool),
     /// Esc went Back in a menu: swallowed until let go.
@@ -611,6 +616,7 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
     let title = boot
         .machine()
         .map(|m| crate::title_screen::TitleScreen::new(m, display.title_modern, &crate::display::game_folder()));
+    let pause_screen = boot.machine().map(crate::pause_screen::PauseScreen::new);
     // Movies the PC way (F1 Movies): the decoder's pictures go straight to
     // the renderer; each movie is known by its first video bytes (for the
     // HD pack).
@@ -691,6 +697,8 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         coop_menu_shown: false,
         title,
         title_shown: (false, false),
+        pause_screen,
+        pause_shown: false,
         esc_back: false,
         browser,
         browser_shown: false,
@@ -942,6 +950,7 @@ impl Game {
         let lobby_ui = crate::ui::UiPass::new(&device, config.format);
         let title_back_ui = crate::ui::UiPass::new(&device, config.format);
         let title_low_ui = crate::ui::UiPass::new(&device, config.format);
+        let pause_ui = crate::ui::UiPass::new(&device, config.format);
         let title_press_ui = crate::ui::UiPass::new(&device, config.format);
         crate::bootlog::mark("overlay and menu passes made");
         let mut renderer = Renderer::with_device(device, queue, settings);
@@ -1090,6 +1099,7 @@ impl Game {
             lobby_ui,
             title_back_ui,
             title_low_ui,
+            pause_ui,
             title_press_ui,
             coop_at: None,
             coop_fonts: crate::ui::Fonts::new(),
@@ -1159,6 +1169,7 @@ impl Game {
             octavian_recap: d.octavian_recap,
             octavian_coins: d.octavian_coins,
             title_modern: d.title_modern,
+            pause_modern: d.pause_modern,
             draw_distance: d.draw_distance,
             circle_back: self.controls.circle_back,
             shake: d.modern.shake,
@@ -1186,6 +1197,7 @@ impl Game {
         d.octavian_recap = s.octavian_recap;
         d.octavian_coins = s.octavian_coins;
         d.title_modern = s.title_modern;
+        d.pause_modern = s.pause_modern;
         d.draw_distance = s.draw_distance;
         d.modern.shake = s.shake;
         d.modern.sub_size = s.sub_size;
@@ -1897,8 +1909,9 @@ impl Game {
             // Esc means Back in menus and Pause / Resume in play, never
             // "go": in a menu (the title, its More Modes screens, Options,
             // a Yes / No choice...) its Start becomes the game's Back
-            // (Triangle); on Press Start it does nothing. The pause menu
-            // keeps Start (Esc resumes), and so do cutscenes (Esc skips).
+            // (Triangle); on Press Start it does nothing. The pause menu's
+            // list keeps Start (Esc resumes; from its Memo, Stats... Esc
+            // goes back to the list), and so do cutscenes (Esc skips).
             // One press is one thing: once Esc went Back (or did nothing),
             // it stays swallowed until let go, so the screen it lands on
             // never sees it as Start.
@@ -1912,7 +1925,7 @@ impl Game {
                 } else if press && !more {
                     pad.buttons &= !btn::START;
                     self.esc_back = true;
-                } else if (menu && !self.menus.pause_active(tick)) || more {
+                } else if (menu && (!self.menus.pause_active(tick) || self.menus.pause_screen_open(tick) || self.menus.choice_up(tick))) || more {
                     pad.buttons = (pad.buttons & !btn::START) | btn::TRIANGLE;
                     self.esc_back = true;
                 }
@@ -1929,7 +1942,9 @@ impl Game {
                 open_game_page = true;
                 println!("reforged: the game's Options list is up: PC settings open in its place ({})", self.menus.describe());
             }
-            if self.menus.options_active(tick) || self.menus.pause_active(tick) {
+            // On the pause menu's list too, but not on its screens: there
+            // L1 / R1 turn the Salvo List's pages.
+            if self.menus.options_active(tick) || (self.menus.pause_active(tick) && !self.menus.pause_screen_open(tick)) {
                 let bits = pad.buttons & (btn::L1 | btn::R1);
                 let new = bits & !self.tab_bits;
                 self.tab_bits = bits;
@@ -2488,6 +2503,17 @@ impl Game {
                 // own title next frame, so the message shows.
                 t.set_enabled(self.display.title_modern);
                 t.before_frame(self.menus.choice_up(tick));
+            }
+            if let Some(p) = &mut self.pause_screen {
+                p.update(tick);
+                self.menus.pause_rows = self.gpu.as_ref().and_then(|g| {
+                    let (w, h) = (g.config.width, g.config.height);
+                    p.rows(w, h, g.settings.menu_rect(w, h))
+                });
+                // The headset shows the game's picture only, so there the
+                // game draws its own menu (a session's PCs draw alike).
+                let headset = self.online.is_none() && self.vr.as_ref().is_some_and(|v| v.running());
+                p.set_enabled(self.display.pause_modern && !headset);
             }
             // Each character's own controls, switched as the game switches.
             if let Some(ch) = crate::game_options::after_frame(m) {
@@ -3268,6 +3294,16 @@ impl Game {
         } else {
             self.title_shown = (false, false);
         }
+        // The pause menu, except under the settings it opened.
+        self.pause_shown = false;
+        if let Some(p) = self.pause_screen.as_mut().filter(|p| p.shown() && !self.settings.open && self.resume_hold == 0) {
+            let (x, y) = p.place(w, h);
+            if let Some(canvas) = p.paint(w, h) {
+                gpu.pause_ui.upload(&gpu.rt.device, &gpu.rt.queue, &canvas, x, y);
+            }
+            gpu.pause_ui.place(x, y);
+            self.pause_shown = true;
+        }
         if let Some(cm) = &mut self.coop_menu {
             if let Some((canvas, x, y)) = cm.paint(w, h, gpu.settings.menu_rect(w, h)) {
                 gpu.coop_menu_ui.upload(&gpu.rt.device, &gpu.rt.queue, &canvas, x, y);
@@ -3345,7 +3381,7 @@ impl Game {
             UiShown::Recap(w, h)
         } else if self.travel_menu.active() {
             UiShown::Travel(w, h)
-        } else if (self.menus.options_active(self.ticks) && self.controls.original_options) || self.menus.pause_active(self.ticks) {
+        } else if (self.menus.options_active(self.ticks) && self.controls.original_options) || (self.menus.pause_active(self.ticks) && !self.menus.pause_screen_open(self.ticks)) {
             UiShown::Strip(w, h)
         } else {
             UiShown::Nothing
@@ -3827,6 +3863,7 @@ impl Game {
             || self.start_shown
             || self.loading_alpha > 0.0
             || self.title_shown.0
+            || self.pause_shown
             || self.coop_menu_shown
             || self.lobby_shown
             || self.modern.photo.is_some();
@@ -3869,6 +3906,7 @@ impl Game {
         let coop_menu_shown = self.coop_menu_shown
             && !(self.title_shown.0 && self.coop_menu.as_ref().is_some_and(|c| c.word_shown()));
         let title_shown = self.title_shown;
+        let pause_alpha = self.pause_screen.as_ref().filter(|_| self.pause_shown).map(|p| p.alpha());
         // A More Modes screen open over the title: the title's own list is
         // not drawn under it (one screen at a time).
         let title_list = !self.coop_menu.as_ref().is_some_and(|c| c.open);
@@ -3963,6 +4001,10 @@ impl Game {
                     &samples,
                     toast,
                 );
+            }
+            if let Some(alpha) = pause_alpha {
+                let size = (gpu.config.width, gpu.config.height);
+                gpu.pause_ui.draw_alpha(&gpu.rt.queue, &mut enc, &view, size, 0.0, alpha);
             }
             if diff_shown {
                 let size = (gpu.config.width, gpu.config.height);

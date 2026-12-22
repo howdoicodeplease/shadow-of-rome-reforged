@@ -275,6 +275,12 @@ impl Default for HudSwap {
     }
 }
 
+/// Most of a sheet's letter areas that may be fill. A letter fills under
+/// half of its box and less of its area; a picture that is light all over
+/// (the pause menu's parchment) fills them completely, and would pass for
+/// any sheet by its boxes' edges alone.
+const MAX_FILLED: f32 = 0.7;
+
 /// Light, solid texel: part of a letter's fill.
 fn is_fill(c: u32) -> bool {
     let [r, g, b, a] = rgba(c);
@@ -306,7 +312,21 @@ impl HudSwap {
                         row(y0) && row(y1 - 1) && col(x0) && col(x1 - 1)
                     })
                 })
+                && Self::filled(t, s) < MAX_FILLED
         })
+    }
+
+    /// How much of the sheet's letter areas is fill in `t`, 0 to 1.
+    fn filled(t: &Texture, s: &Sheet) -> f32 {
+        let (mut fill, mut all) = (0u32, 0u32);
+        for (x0, y0, x1, y1) in s.groups.iter().map(|g| g.area) {
+            for y in y0..y1 {
+                let row = (y * t.width) as usize;
+                fill += t.texels[row + x0 as usize..row + x1 as usize].iter().filter(|c| is_fill(**c)).count() as u32;
+            }
+            all += (x1 - x0) * (y1 - y0);
+        }
+        fill as f32 / all.max(1) as f32
     }
 
     pub fn build(&self, t: &Texture) -> Option<HiRes> {
@@ -475,6 +495,24 @@ fn upscale_bilinear(t: &Texture, s: u32) -> Vec<u32> {
 mod tests {
     use super::*;
     use sor_gs::regs::Tex0;
+
+    fn picture(texel: impl Fn(u32, u32) -> u32) -> Texture {
+        let texels = (0..256 * 256).map(|i| texel(i % 256, i / 256)).collect();
+        Texture { id: 1, width: 256, height: 256, texels, tex0: Tex0(u64::from(psm::T4) << 20) }
+    }
+
+    #[test]
+    fn a_plain_light_picture_is_no_letter_sheet() {
+        // The pause menu's parchment: light and solid all over.
+        assert!(HudSwap::recognise(&picture(|x, y| 0x8060_80a0 + (x ^ y) % 8)).is_none());
+        // Outlines of the digits' and "Salvos!" boxes on a clear sheet.
+        let boxes = |x: u32, y: u32| {
+            SALVOS.groups.iter().flat_map(|g| g.glyphs).any(|&(x0, y0, x1, y1, _)| {
+                (x0..x1).contains(&x) && (y0..y1).contains(&y) && (x == x0 || x == x1 - 1 || y == y0 || y == y1 - 1)
+            })
+        };
+        assert!(HudSwap::recognise(&picture(|x, y| if boxes(x, y) { 0x80ff_ffff } else { 0 })).is_some());
+    }
 
     /// Redraws a dumped sheet for checking by eye: SOR_HUD_SHEET = raw
     /// RGBA8 file named `<id>_<w>x<h>_p<psm hex>.rgba`; writes `<file>.hires`

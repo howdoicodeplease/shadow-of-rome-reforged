@@ -291,6 +291,12 @@ pub struct MenuMouse {
     /// the window height), in place of the game's title and difficulty
     /// layouts.
     pub title_rows: Option<(f32, f32)>,
+    /// The PC pause menu's rows (`crate::pause_screen`; shares of the menu
+    /// picture), in place of the game's layout.
+    pub pause_rows: Option<crate::pause_screen::Rows>,
+    /// The pause menu shows one of its screens (Memo, Stats, Profile,
+    /// Salvo List, Map), not its list.
+    pause_screen: bool,
     /// Leave the game's Options screen (its list's OK) as soon as its
     /// list is up: the PC settings were shown in its place.
     leave_options: bool,
@@ -320,6 +326,12 @@ impl MenuMouse {
     /// its Options page is not.
     pub fn pause_active(&self, tick: u64) -> bool {
         !self.options_active(tick) && self.pause_seen.is_some_and(|t| tick.saturating_sub(t) <= LINGER)
+    }
+
+    /// True while one of the pause menu's own screens (Memo, Stats,
+    /// Profile, Salvo List, Map) is open in place of its list.
+    pub fn pause_screen_open(&self, tick: u64) -> bool {
+        self.pause_screen && self.pause_active(tick)
     }
 
     /// True while the cursor of the title menu or the pause menu is on
@@ -465,13 +477,31 @@ impl MenuMouse {
             self.overlay_input = (moved, clicked);
             return buttons;
         }
+        if let Menu::Task { kind: Kind::Pause, this } = menu {
+            // The list takes the pointer only while it waits for a choice
+            // (mSub_rno0/1 = 1, 0). Once a row is chosen its cursor also
+            // says which screen runs: moving it then would switch the game
+            // to another screen half way through. On a screen a click is
+            // the game's confirm.
+            if (m.ram.rd(this), m.ram.rd(this.wrapping_add(1))) != (1, 0) {
+                if clicked && self.pause_screen {
+                    self.confirm_delay = 0;
+                    self.confirm = 2;
+                    self.confirm_button = crate::input::btn::CROSS;
+                }
+                return buttons;
+            }
+        }
         let (cursor, min, max) = menu.range(m);
         let n = max - min + 1;
         let layout = match (menu, self.title_rows) {
             (Menu::Title { .. } | Menu::Task { kind: Kind::Difficulty, .. }, Some((y0, step))) => {
                 Some(Layout::Column { y0, step, x0: 0.25, x1: 0.75 })
             }
-            _ => menu.layout(m, n),
+            _ => match (menu, self.pause_rows) {
+                (Menu::Task { kind: Kind::Pause, .. }, Some(r)) => Some(Layout::Column { y0: r.y0, step: r.step, x0: r.x0, x1: r.x1 }),
+                _ => menu.layout(m, n),
+            },
         };
         let item = match (layout, self.pos) {
             (Some(l), Some(p)) => l.hit(p, max - min + 1).map(|i| min + i),
@@ -531,6 +561,10 @@ impl MenuMouse {
             }
         }
         let last = |m: &Machine, f: u32| m.menu.calls.iter().rev().find(|c| c.0 == f).map(|c| c.1);
+        if let Some(this) = last(m, PAUSE_MAIN) {
+            // mTrans_flag: 1 draws the list, 2 the chosen row's screen.
+            self.pause_screen = m.ram.rd(this.wrapping_add(4)) == 2;
+        }
         // A choice in a message window sits over whatever opened it.
         if let Some(this) = last(m, CHOICE_CURSOR) {
             if m.ram.rd(this.wrapping_add(0x4f04)) > 1 {

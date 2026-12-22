@@ -134,12 +134,13 @@ impl Frontend {
                 let t_vu = self.times.is_some().then(std::time::Instant::now);
                 let active = native.active(p);
                 self.vif1.programs_off = self.vu1_gate.off() && active;
+                self.vif1.kept_calls_ok = self.vu1_gate.calls_left();
                 let outs = self.vif1.feed_owned_free(&p.data, &mut |at| native.vif_owned(p, at), &mut |at| native.vif_free(p, at));
                 let kept: usize = outs.iter().map(|(at, o)| match o {
                     Output::Path1(g) if !native.vif_owned(p, *at) => g.len(),
                     _ => 0,
                 }).sum();
-                self.vu1_gate.note(active, kept);
+                self.vu1_gate.note(active, kept, std::mem::take(&mut self.vif1.kept_calls));
                 if let (Some(t), Some(x)) = (t_vu, self.times.as_mut()) {
                     x.0 += t.elapsed().as_nanos() as u64;
                 }

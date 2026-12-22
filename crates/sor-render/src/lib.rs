@@ -882,6 +882,8 @@ pub struct Renderer {
     scene: native_scene::NativeScene,
     /// Native 2D lists drawn (see `native_ui`), for SOR_RENDER_STATS.
     ui_native: native_ui::Stats,
+    /// The texture table's pictures, ready for 2D lists.
+    ui_table_tex: native_ui::TableTex,
     /// Native combat effects (`native_scene::efx`).
     efx: native_scene::efx::State,
     /// The game's colour grade, gathered while a frame is drawn.
@@ -1243,6 +1245,7 @@ impl Renderer {
             movie_3d: 0,
             scene: native_scene::NativeScene::default(),
             ui_native: native_ui::Stats::default(),
+            ui_table_tex: native_ui::TableTex::default(),
             efx: Default::default(),
             grade: effects::GradeCapture::default(),
             grade_lut: None,
@@ -4730,9 +4733,11 @@ impl Renderer {
             return None;
         }
         let mut out = Vec::with_capacity(cmds.len() + 64);
+        let mut table_tex = std::mem::take(&mut self.ui_table_tex);
         for c in cmds {
             out.push(c.clone());
             let Command::Native { frame, anchor, ctx } = c else { continue };
+            let table = self.native.get(frame).and_then(|f| f.tex_table.clone()).filter(|_| sor_native::textab::enabled());
             let item = self.native.get(frame).and_then(|f| f.entries.get(*anchor as usize)).map(|e| &e.item);
             if std::env::var_os("SOR_NATIVE_HIDE").is_some() {
                 continue;
@@ -4740,7 +4745,7 @@ impl Renderer {
             // The PC HUD: drawn from the game's records, each draw tagged
             // with its HUD element for the wide placement (`wide`).
             if let Some(sor_native::Item::Hud(list)) = item {
-                let (draws, elems, missing) = native_ui::assemble_hud(list, ctx);
+                let (draws, elems, missing) = native_ui::assemble_hud(list, ctx, table.as_deref().map(|t| (t, &mut table_tex)));
                 for (i, e) in elems.into_iter().enumerate() {
                     self.wide.hud_elems.insert(out.len() + i, e);
                 }
@@ -4753,7 +4758,7 @@ impl Renderer {
             let Some(sor_native::Item::Ui(list)) = item else {
                 continue;
             };
-            let (draws, missing) = native_ui::assemble(list, ctx);
+            let (draws, missing) = native_ui::assemble(list, ctx, table.as_deref().map(|t| (t, &mut table_tex)));
             if list.ot == native_scene::efx::EFFECT_OT && self.efx.on() {
                 self.efx.idx.extend(out.len()..out.len() + draws.len());
             }
@@ -4762,6 +4767,7 @@ impl Renderer {
             self.ui_native.missing += missing;
             out.extend(draws);
         }
+        self.ui_table_tex = table_tex;
         Some(out)
     }
 

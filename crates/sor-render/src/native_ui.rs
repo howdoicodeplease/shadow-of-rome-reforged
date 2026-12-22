@@ -8,15 +8,19 @@
 //! of the item in the frame's command list before anything looks at it.
 //! The 2D passes (widescreen HUD anchoring, the UI layer, crisp text, the
 //! PC button prompts) then see exactly the draws the GS path would have
-//! made. Textures are the ones the GS model captured from the replaced
-//! packets.
+//! made. Game pictures come from the texture table (`TableTex`), anything
+//! else (render targets, pictures the table lacks) from what the GS model
+//! captured for the replaced packets.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use sor_gs::draw::{Command, Draw, DrawKind, DrawState, NativeCtx, Vertex};
 use sor_gs::gs::{Context, Env, VertexRegs};
 use sor_gs::regs::*;
+use sor_gs::tex::{TexRef, Texture};
 use sor_native::items::{HudList, UiList, UiOp};
+use sor_native::textab::Table;
 
 /// Lists assembled, the draws they made, and textured primitives with no
 /// captured texture (should stay 0).
@@ -48,6 +52,7 @@ struct Asm<'a> {
     whole_lines: bool,
     path: u8,
     ctx: &'a NativeCtx,
+    table: Option<(&'a Table, &'a mut TableTex)>,
     out: Vec<Command>,
     /// Textured draws whose texture was not among the replaced packets'.
     missing: u64,
@@ -57,9 +62,39 @@ struct Asm<'a> {
     elems: Vec<u32>,
 }
 
+/// The texture table's pictures as the renderer's textures, by content id.
+///
+/// 2D lists take a game picture's texels from the table, as levels and
+/// characters do. The game keeps several menus' and areas' pictures at the
+/// same GS addresses and sends the ones it needs again before each use, so
+/// GS memory holds the right one only while every send arrives.
+#[derive(Default)]
+pub(crate) struct TableTex(HashMap<u64, Arc<TexRef>>);
+
+/// Pictures kept ready (a few screens' worth; dropped together).
+const TABLE_TEX_MAX: usize = 256;
+
+impl TableTex {
+    /// The table's picture for `tex0` in the draw's own palette. `None`:
+    /// not a game picture the table holds (render targets, true-colour
+    /// pictures).
+    fn get(&mut self, table: &Table, tex0: Tex0, texa: Texa, palette: Option<&[u32; 256]>) -> Option<Arc<TexRef>> {
+        let t = table.lookup_pal(tex0.0, texa.0, palette?)?;
+        if let Some(r) = self.0.get(&t.id) {
+            return Some(r.clone());
+        }
+        if self.0.len() >= TABLE_TEX_MAX {
+            self.0.clear();
+        }
+        let r = Arc::new(TexRef::decoded(Texture { id: t.id, width: t.width, height: t.height, texels: t.texels.clone(), tex0 }));
+        self.0.insert(t.id, r.clone());
+        Some(r)
+    }
+}
+
 /// The draws a list makes from the state at its mark, and how many
 /// textured primitives found no texture.
-pub(crate) fn assemble(list: &UiList, ctx: &NativeCtx) -> (Vec<Command>, u64) {
+pub(crate) fn assemble(list: &UiList, ctx: &NativeCtx, table: Option<(&Table, &mut TableTex)>) -> (Vec<Command>, u64) {
     let mut a = Asm {
         env: ctx.env,
         vregs: ctx.vregs,
@@ -68,6 +103,7 @@ pub(crate) fn assemble(list: &UiList, ctx: &NativeCtx) -> (Vec<Command>, u64) {
         whole_lines: ctx.whole_lines,
         path: ctx.path,
         ctx,
+        table,
         out: Vec::new(),
         missing: 0,
         elem: 0,
@@ -81,7 +117,7 @@ pub(crate) fn assemble(list: &UiList, ctx: &NativeCtx) -> (Vec<Command>, u64) {
 
 /// The draws of the PC HUD (`HudList`): its records as register writes
 /// on the state at its mark, with the HUD element of each draw.
-pub(crate) fn assemble_hud(list: &HudList, ctx: &NativeCtx) -> (Vec<Command>, Vec<u32>, u64) {
+pub(crate) fn assemble_hud(list: &HudList, ctx: &NativeCtx, table: Option<(&Table, &mut TableTex)>) -> (Vec<Command>, Vec<u32>, u64) {
     let mut a = Asm {
         env: ctx.env,
         vregs: ctx.vregs,
@@ -90,6 +126,7 @@ pub(crate) fn assemble_hud(list: &HudList, ctx: &NativeCtx) -> (Vec<Command>, Ve
         whole_lines: ctx.whole_lines,
         path: ctx.path,
         ctx,
+        table,
         out: Vec::new(),
         missing: 0,
         elem: 0,
@@ -302,7 +339,10 @@ impl Asm<'_> {
         }
         let (texture, palette, clut_hash) = if tme {
             match self.ctx.texture(c.tex0.0) {
-                Some(t) => (Some(t.texture.clone()), t.palette.clone(), t.clut_hash),
+                Some(t) => {
+                    let held = self.table.as_mut().and_then(|(table, seen)| seen.get(table, c.tex0, self.env.texa, t.palette.as_deref()));
+                    (Some(held.unwrap_or_else(|| t.texture.clone())), t.palette.clone(), t.clut_hash)
+                }
                 None => {
                     self.missing += 1;
                     return;
@@ -451,7 +491,7 @@ mod tests {
                 op(XYZ2, x(70, 80)),
             ],
         };
-        let (cmds, missing) = assemble(&list, &ctx);
+        let (cmds, missing) = assemble(&list, &ctx, None);
         assert_eq!(missing, 0);
         assert_eq!(cmds.len(), 1, "two sprites with one state merge");
         let Command::Draw(d) = &cmds[0] else { panic!() };

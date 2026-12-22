@@ -442,12 +442,13 @@ fn vu1_stage(
                     let r = &routing;
                     let active = r.active(&p);
                     vif1.programs_off = gate.off() && active;
+                    vif1.kept_calls_ok = gate.calls_left();
                     let outs = vif1.feed_owned_free(&p.data, &mut |at| r.vif_owned(&p, at), &mut |at| r.vif_free(&p, at));
                     let kept: usize = outs.iter().map(|(at, o)| match o {
                         Output::Path1(g) if !r.vif_owned(&p, *at) => g.len(),
                         _ => 0,
                     }).sum();
-                    gate.note(active, kept);
+                    gate.note(active, kept, std::mem::take(&mut vif1.kept_calls));
                     let mut own: Option<((u64, u32), bool)> = None;
                     for (at, out) in outs {
                         let owned = routing.vif_owner(&p, at);

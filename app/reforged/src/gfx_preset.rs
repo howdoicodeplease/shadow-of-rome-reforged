@@ -113,6 +113,7 @@ struct RemakeOnly {
     tex_store: bool,
     tex_table: bool,
     title_modern: bool,
+    pause_modern: bool,
     crisp_text: bool,
     wide_pictures: bool,
     hd_movies: bool,
@@ -124,6 +125,7 @@ const REMAKE_ONLY: RemakeOnly = RemakeOnly {
     tex_store: true,
     tex_table: true,
     title_modern: true,
+    pause_modern: true,
     crisp_text: true,
     wide_pictures: true,
     hd_movies: true,
@@ -174,6 +176,7 @@ fn remake_only(d: &Display) -> RemakeOnly {
         tex_store: d.tex_store,
         tex_table: d.tex_table,
         title_modern: d.title_modern,
+        pause_modern: d.pause_modern,
         crisp_text: d.crisp_text,
         wide_pictures: d.wide_pictures,
         hd_movies: d.hd_movies,
@@ -325,6 +328,7 @@ pub fn apply(d: &mut Display, l: Level) {
         d.tex_store = r.tex_store;
         d.tex_table = r.tex_table;
         d.title_modern = r.title_modern;
+        d.pause_modern = r.pause_modern;
         d.crisp_text = r.crisp_text;
         d.wide_pictures = r.wide_pictures;
         d.hd_movies = r.hd_movies;

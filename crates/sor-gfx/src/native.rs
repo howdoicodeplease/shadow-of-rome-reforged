@@ -188,11 +188,15 @@ mod tests {
 /// item owns drew nothing through VU1 (the first frame after a load still
 /// draws most of the scene the PS2 way). One frame in [`Vu1Gate::CHECK`]
 /// runs it again to check; a frame with VU1 output from kept data turns
-/// it back on until a frame without.
+/// it back on until a frame without. A transfer with more kept program
+/// calls than that checked frame made runs at once, and the gate opens.
 #[derive(Debug, Default)]
 pub struct Vu1Gate {
     ok: bool,
     kept: u64,
+    /// Kept program calls this frame, and in the last clean frame that ran.
+    calls: u64,
+    clean_calls: u64,
     active: bool,
     frames: u64,
 }
@@ -205,10 +209,17 @@ impl Vu1Gate {
         sor_native::declared::vu1_off() && self.ok && self.frames % Self::CHECK != 0
     }
 
-    /// A transfer of this frame: whether native items were routed in it
-    /// and how many bytes of VU1 output its kept data made.
-    pub fn note(&mut self, active: bool, kept_vu1_bytes: usize) {
+    /// How many more kept program calls this frame may skip.
+    pub fn calls_left(&self) -> u64 {
+        self.clean_calls.saturating_sub(self.calls)
+    }
+
+    /// A transfer of this frame: whether native items were routed in it,
+    /// how many bytes of VU1 output its kept data made and how many
+    /// program calls that data has.
+    pub fn note(&mut self, active: bool, kept_vu1_bytes: usize, kept_calls: u64) {
         self.active |= active;
+        self.calls += kept_calls;
         self.kept += kept_vu1_bytes as u64;
     }
 
@@ -219,7 +230,11 @@ impl Vu1Gate {
             self.ok = false;
         } else if ran {
             self.ok = self.kept == 0;
+            self.clean_calls = self.calls;
+        } else if self.calls > self.clean_calls {
+            self.ok = false;
         }
+        self.calls = 0;
         self.kept = 0;
         self.active = false;
         self.frames += 1;
@@ -238,16 +253,24 @@ mod gate_tests {
         let mut g = Vu1Gate::default();
         g.vsync(); // frame 0 (a check frame): nothing routed
         assert!(!g.off());
-        g.note(true, 100); // routed, but kept data drew through VU1
+        g.note(true, 100, 5); // routed, but kept data drew through VU1
         g.vsync();
         assert!(!g.off());
-        g.note(true, 0);
+        g.note(true, 0, 2);
         g.vsync();
         assert!(g.off());
-        g.note(true, 0);
+        assert_eq!(g.calls_left(), 2);
+        g.note(true, 0, 2);
+        assert_eq!(g.calls_left(), 0);
         g.vsync();
         assert!(g.off());
-        g.note(false, 0); // a frame with nothing routed: back on
+        g.note(true, 0, 3); // more kept calls than the clean frame: back on
+        g.vsync();
+        assert!(!g.off());
+        g.note(true, 0, 3);
+        g.vsync();
+        assert!(g.off());
+        g.note(false, 0, 0); // a frame with nothing routed: back on
         g.vsync();
         assert!(!g.off());
     }

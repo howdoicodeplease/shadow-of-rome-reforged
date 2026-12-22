@@ -271,6 +271,14 @@ fn main() {
         sor_machine::title_screen::lock(&h).enabled = true;
         h
     });
+    // SOR_PAUSE_SCREEN=1: the PC pause menu (the game's list hidden; what
+    // it would draw is printed when it changes).
+    let pause_screen = std::env::var_os("SOR_PAUSE_SCREEN").map(|_| {
+        let h = sor_machine::pause_screen::install(boot.machine().expect("machine"));
+        sor_machine::pause_screen::lock(&h).enabled = true;
+        h
+    });
+    let mut pause_last = String::new();
     let mut title_last = String::new();
     let coop_h = coop.map(|n| {
         let h = sor_machine::coop::install(boot.machine().expect("machine"));
@@ -626,6 +634,13 @@ fn main() {
             if line != title_last {
                 println!("TITLE f{f}: {line}");
                 title_last = line;
+            }
+        }
+        if let Some(h) = &pause_screen {
+            let line = format!("{:?}", sor_machine::pause_screen::lock(h).view);
+            if line != pause_last {
+                println!("PAUSE f{f}: {line}");
+                pause_last = line;
             }
         }
         if std::env::var_os("BOOT_SHOT_LOG").is_some() {

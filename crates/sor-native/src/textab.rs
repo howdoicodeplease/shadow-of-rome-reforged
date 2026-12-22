@@ -446,6 +446,22 @@ impl Table {
         Some(self.get(tex0)?.texture(Texa(texa)))
     }
 
+    /// The palettized texture filed under `tex0`, in the colours `pal`
+    /// (index order) instead of its entry's own: for 2D lists, which may
+    /// draw with a palette an earlier `TEX0` loaded.
+    pub fn lookup_pal(&self, tex0: u64, texa: u64, pal: &[u32]) -> Option<Arc<Texture>> {
+        let p = tf::psm(tex0);
+        if !psm::palettized(p) {
+            return None;
+        }
+        let pal = pal.get(..if psm::eight(p) { 256 } else { 16 })?;
+        let e = self.get(tex0)?;
+        if e.palette.as_deref() == Some(pal) {
+            return Some(e.texture(Texa(texa)));
+        }
+        Some(compose(&e.pixels, Some(pal), Texa(texa)))
+    }
+
     /// The texture a draw samples given the palette buffer as `clut`
     /// holds it (2D lists that load palettes with `CLD`/`CSA`/`CT16`).
     /// Pixels come from the entry filed under `tex0`, or else the last

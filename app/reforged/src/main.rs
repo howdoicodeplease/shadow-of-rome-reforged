@@ -78,6 +78,7 @@ mod settings_test;
 mod snapshots;
 mod starting;
 mod startup;
+mod pause_screen;
 mod title_screen;
 mod ui;
 mod viewer;

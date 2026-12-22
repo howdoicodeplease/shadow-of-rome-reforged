@@ -331,6 +331,9 @@ pub struct Display {
     /// The title screen drawn by the PC, 16:9 with a sharp drawn logo and
     /// menu (true, `title = modern`), or the game's own (`original`).
     pub title_modern: bool,
+    /// The pause menu drawn by the PC in the settings' style (true,
+    /// `pause = modern`), or the game's own (`original`).
+    pub pause_modern: bool,
     /// Text drawn from the high-resolution font (true) or the PS2's
     /// bitmap font (false); F8 switches in game.
     pub crisp_text: bool,
@@ -863,6 +866,7 @@ impl Display {
             fill_menus: true,
             wide_pictures: true,
             title_modern: true,
+            pause_modern: true,
             crisp_text: true,
             hud_native: true,
             hud_pc: true,
@@ -1038,6 +1042,7 @@ impl Display {
                 "menus" => self.fill_menus = v.trim() != "4:3",
                 "pictures" => self.wide_pictures = v.trim() != "original",
                 "title" => self.title_modern = v.trim() != "original",
+                "pause" => self.pause_modern = v.trim() != "original",
                 // The old dust-layer switch, now part of the Haze effect. Every
                 // file had it on (the default), so it is not read as a choice.
                 "dust_layers" => {}
@@ -1647,6 +1652,8 @@ impl Display {
              pictures = {}\n\
              # title screen: modern (16:9, sharp drawn logo and menu) or original (the game's own)\n\
              title = {}\n\
+             # pause menu: modern (drawn by the PC, in the settings' style) or original (the game's own)\n\
+             pause = {}\n\
              # text: crisp (sharp at any resolution) or original (the PS2's bitmap font); F8 switches in game\n\
              text = {}\n\
              # HUD, menus and text: pc (own renderer; the gameplay HUD drawn from the game's HUD\n\
@@ -1905,6 +1912,7 @@ impl Display {
             if self.fill_menus { "fill" } else { "4:3" },
             if self.wide_pictures { "16:9" } else { "original" },
             if self.title_modern { "modern" } else { "original" },
+            if self.pause_modern { "modern" } else { "original" },
             if self.crisp_text { "crisp" } else { "original" },
             if !self.hud_native { "original" } else if self.hud_pc { "pc" } else { "native" },
             if self.hud_modern { "modern" } else { "exact" },
@@ -2358,6 +2366,7 @@ ambient_occlusion = ray-traced
             fill_menus: true,
             wide_pictures: true,
             title_modern: true,
+            pause_modern: true,
             crisp_text: true,
             hud_native: true,
             hud_pc: true,

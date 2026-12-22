@@ -53,6 +53,7 @@ pub struct NetSettings {
     pub octavian_recap: bool,
     pub octavian_coins: bool,
     pub title_modern: bool,
+    pub pause_modern: bool,
     pub draw_distance: u32,
     pub circle_back: bool,
     pub shake: u32,
@@ -67,7 +68,7 @@ pub struct NetSettings {
 impl NetSettings {
     pub fn encode(&self) -> Vec<u8> {
         let mut w = Writer::new();
-        w.u8(1);
+        w.u8(2);
         w.bool(self.instant_fades);
         w.u32(self.blood_pools);
         w.bool(self.fast_decompress);
@@ -76,6 +77,7 @@ impl NetSettings {
         w.bool(self.octavian_recap);
         w.bool(self.octavian_coins);
         w.bool(self.title_modern);
+        w.bool(self.pause_modern);
         w.u32(self.draw_distance);
         w.bool(self.circle_back);
         w.u32(self.shake);
@@ -90,7 +92,7 @@ impl NetSettings {
     pub fn decode(b: &[u8]) -> Result<NetSettings, String> {
         let e = |e: sor_platform::SnapError| format!("settings: {e:?}");
         let mut r = Reader::new(b);
-        if r.u8().map_err(e)? != 1 {
+        if r.u8().map_err(e)? != 2 {
             return Err("settings from a different version".into());
         }
         Ok(NetSettings {
@@ -102,6 +104,7 @@ impl NetSettings {
             octavian_recap: r.bool().map_err(e)?,
             octavian_coins: r.bool().map_err(e)?,
             title_modern: r.bool().map_err(e)?,
+            pause_modern: r.bool().map_err(e)?,
             draw_distance: r.u32().map_err(e)?,
             circle_back: r.bool().map_err(e)?,
             shake: r.u32().map_err(e)?,

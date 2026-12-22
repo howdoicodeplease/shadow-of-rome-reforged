@@ -45,6 +45,7 @@ pub mod trial;
 pub mod arena_mix;
 pub mod parry;
 pub mod vr_physical;
+pub mod pause_screen;
 pub mod title_screen;
 pub mod hud_census;
 pub mod disc;

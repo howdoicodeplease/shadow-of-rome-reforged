@@ -109,6 +109,12 @@ pub struct Vif1 {
     /// uploads (MPG) are still taken, so turning this off again later
     /// finds the programs in place.
     pub programs_off: bool,
+    /// With `programs_off`: how many program calls no item owns may still
+    /// be skipped (as many as a checked frame made without drawing). A
+    /// packet with more of them than are left is run in full.
+    pub kept_calls_ok: u64,
+    /// Program calls no item owns, counted until taken.
+    pub kept_calls: u64,
     /// Testing (`SOR_PS2_SKIM_CHECK`): check each batch size the packet
     /// scan predicted for a skimmed call's successor.
     skim_check: bool,
@@ -274,6 +280,8 @@ impl Vif1 {
             skim_check: std::env::var_os("SOR_PS2_SKIM_CHECK").is_some(),
             free_unpacks_none: false,
             programs_off: false,
+            kept_calls_ok: 0,
+            kept_calls: 0,
             runs: 0,
             keep_last: std::env::var("SOR_PS2_SKIM_KEEP").ok().and_then(|v| v.parse().ok()).unwrap_or(SKIM_KEEP),
             scanned: 0,
@@ -330,7 +338,17 @@ impl Vif1 {
         };
         // Program calls in this packet (for skimming: a call followed by
         // another of the same run needs none of its own end state).
-        let calls = if self.skim { self.scan_calls(data) } else { Vec::new() };
+        let mut calls = if self.skim || self.programs_off { self.scan_calls(data) } else { Vec::new() };
+        if self.programs_off {
+            let kept = calls.iter().filter(|c| !owned(c.at)).count() as u64;
+            // Something is drawn again that was not there when VU1 was
+            // turned off (the ground, back from a full-screen menu).
+            self.programs_off = kept <= self.kept_calls_ok;
+            self.kept_calls_ok = self.kept_calls_ok.saturating_sub(kept);
+            if !self.skim {
+                calls.clear();
+            }
+        }
         let mut next_call = 0usize;
         let mut i = 0usize;
         while i + 4 <= data.len() {
@@ -357,6 +375,7 @@ impl Vif1 {
                 0x05 => self.mode = imm & 3,
                 0x14 | 0x15 | 0x17 => {
                     let o = owned(code_at);
+                    self.kept_calls += u64::from(!o);
                     // Skimmed to one vertex when the next call continues
                     // this one (MSCNT) on owned data with a batch of at
                     // least SKIM_KEEP vertices: that call alone then makes
