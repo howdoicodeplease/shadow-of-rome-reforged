@@ -45,6 +45,8 @@ const MAX_REPORTS: u32 = 3;
 #[derive(Clone)]
 struct Frame {
     at: f64,
+    /// Game frame it was read at.
+    tick: u64,
     src: &'static str,
     mean: f32,
     std: f32,
@@ -95,6 +97,7 @@ fn measure(w: u32, h: u32, px: &[u8], at: f64, src: &'static str) -> Option<Fram
     let mean = sum / n;
     Some(Frame {
         at,
+        tick: 0,
         src,
         mean: mean as f32,
         std: (sq / n - mean * mean).max(0.0).sqrt() as f32,
@@ -103,6 +106,28 @@ fn measure(w: u32, h: u32, px: &[u8], at: f64, src: &'static str) -> Option<Fram
         grid,
         small: (sw as u32, sh as u32, small),
     })
+}
+
+/// Pictures side by side (half size), for findings over several frames.
+fn strip(seq: &[&Frame]) -> Frame {
+    let last = seq[seq.len() - 1];
+    let (w, h) = (last.small.0 as usize / 2, last.small.1 as usize / 2);
+    let n = seq.len();
+    let mut px = vec![0u8; w * n * h * 4];
+    for (k, f) in seq.iter().enumerate() {
+        let (sw, sh, sp) = (&f.small.0, &f.small.1, &f.small.2);
+        if *sw as usize / 2 != w || *sh as usize / 2 != h {
+            continue;
+        }
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * 2) * *sw as usize + x * 2) * 4;
+                let o = (y * w * n + k * w + x) * 4;
+                px[o..o + 4].copy_from_slice(&sp[i..i + 4]);
+            }
+        }
+    }
+    Frame { small: ((w * n) as u32, h as u32, px), ..last.clone() }
 }
 
 /// Share of the lower two thirds of the picture that is black (cells).
@@ -216,7 +241,8 @@ pub(super) struct Child {
     started: Instant,
     /// Pad the script holds; tap presses count down in game frames.
     hold: Hold,
-    taps: VecDeque<u16>,
+    /// Buttons to tap, and game frames each is held (then let go as long).
+    taps: VecDeque<(u16, u32)>,
     tap_frame: u32,
     mash: Option<(u16, f64, f64)>,
     last_gen: u64,
@@ -240,6 +266,10 @@ pub(super) struct Child {
     menu_prev: i32,
     debug: Option<sor_machine::debug::Handle>,
     hunt: bool,
+    /// Enemies' life total at the last hunt step, and hunt steps since it
+    /// last changed (a line-up waiting for Cross takes no hits).
+    hunt_life: i64,
+    hunt_still: u32,
     shot_n: u32,
     /// No checks before this game frame (a snapshot just loaded: its
     /// first pictures are the load itself, not something a player sees
@@ -328,6 +358,8 @@ impl Child {
             menu_prev: -99,
             debug: None,
             hunt: false,
+            hunt_life: -1,
+            hunt_still: 0,
             shot_n: 0,
             grace_tick: 0,
             grace_pics: 0,
@@ -377,12 +409,12 @@ impl Child {
     /// game's pause).
     pub(super) fn pad(&mut self, pad: &mut sor_platform::pad::PadInput) {
         let mut b = self.hold.buttons;
-        if let Some(&bits) = self.taps.front() {
-            if self.tap_frame < 8 {
+        if let Some(&(bits, down)) = self.taps.front() {
+            if self.tap_frame < down {
                 b |= bits;
             }
             self.tap_frame += 1;
-            if self.tap_frame >= 16 {
+            if self.tap_frame >= 2 * down {
                 self.taps.pop_front();
                 self.tap_frame = 0;
             }
@@ -396,8 +428,14 @@ impl Child {
 
     fn tap(&mut self, bits: u16, n: u32) {
         for _ in 0..n.max(1) {
-            self.taps.push_back(bits);
+            self.taps.push_back((bits, 8));
         }
+    }
+
+    /// A quick tap (3 frames down, 3 up), for mashed attacks: the game
+    /// attacks on each new press.
+    fn quick_tap(&mut self, bits: u16) {
+        self.taps.push_back((bits, 3));
     }
 
     fn taps_busy(&self) -> bool {
@@ -459,7 +497,11 @@ impl Game {
         if let Some((bits, every, next)) = t.mash {
             let at = t.t();
             if at >= next && !t.taps_busy() {
-                t.tap(bits, 1);
+                if bits & (btn::START | btn::SELECT) != 0 {
+                    t.tap(bits, 1);
+                } else {
+                    t.quick_tap(bits);
+                }
                 t.mash = Some((bits, every, at + every));
             }
         }
@@ -992,7 +1034,8 @@ impl Game {
         let Some(gpu) = self.gpu.as_mut() else { return };
         let Some((w, h, px)) = gpu.rt.call(move |r| r.read_rgba(&tex)) else { return };
         let Some(t) = self.play_test.as_mut() else { return };
-        let Some(f) = measure(w, h, &px, t.t(), src) else { return };
+        let Some(mut f) = measure(w, h, &px, t.t(), src) else { return };
+        f.tick = ticks;
         drop(px);
         let mut want_report: Option<String> = None;
         let at = f.at;
@@ -1029,6 +1072,10 @@ impl Game {
         if t.recent.len() >= 5 {
             let n = t.recent.len();
             let seq: Vec<&Frame> = t.recent.iter().skip(n - 5).chain(std::iter::once(&f)).collect();
+            // Only pictures a game frame or two apart: further apart (a
+            // slow machine) a walking leg or a swung arm goes up and down
+            // too.
+            let close = seq.windows(2).all(|w| w[1].tick.saturating_sub(w[0].tick) <= 2);
             let mut cells = 0;
             let mut at_cell = Vec::new();
             for c in 0..GX * GY {
@@ -1040,10 +1087,11 @@ impl Game {
                     }
                 }
             }
-            if cells > 0 && t.limiter.ok("flicker", at) {
+            if cells > 0 && close && t.limiter.ok("flicker", at) {
                 let srcs: Vec<&str> = seq.iter().map(|f| f.src).collect();
                 let d = format!("{cells} parts of the picture flicker (up/down every picture, pictures {}; at x,y {})", srcs.join(","), at_cell.join(" "));
-                t.check(true, "FLICKER", &d, Some(&f));
+                let strip = strip(&seq);
+                t.check(true, "FLICKER", &d, Some(&strip));
                 want_report.get_or_insert("flicker".into());
             }
         }
@@ -1120,7 +1168,43 @@ impl Game {
         let Some(m) = self.boot.machine() else { return };
         let rd = |m: &mut sor_machine::Machine, a: u32| (0..4).fold(0u32, |v, i| v | (m.ram.rd(a + i) as u32) << (8 * i));
         let p1 = rd(m, sor_machine::coop::PLAYER_SLOTS);
-        let target = sor_machine::enemies::works_in(m, sor_machine::enemies::NPC_LIST).into_iter().chain(sor_machine::enemies::works_in(m, sor_machine::enemies::EM_LIST)).find(|w| w.4 > 0 && w.2 & 8 == 0);
+        let live: Vec<_> = sor_machine::enemies::works_in(m, sor_machine::enemies::NPC_LIST)
+            .into_iter()
+            .chain(sor_machine::enemies::works_in(m, sor_machine::enemies::EM_LIST))
+            .filter(|w| w.4 > 0 && w.2 & 8 == 0)
+            .collect();
+        let life: i64 = live.iter().map(|w| i64::from(w.4)).sum();
+        let target = live.first().copied();
+        let all: Vec<String> = sor_machine::enemies::works_in(m, sor_machine::enemies::NPC_LIST)
+            .into_iter()
+            .chain(sor_machine::enemies::works_in(m, sor_machine::enemies::EM_LIST))
+            .map(|w| {
+                let f = |m: &mut sor_machine::Machine, a: u32| f32::from_bits((0..4).fold(0u32, |v, i| v | (m.ram.rd(a + i) as u32) << (8 * i)));
+                let (x, z) = (f(m, w.0 + 0x90), f(m, w.0 + 0x98));
+                format!("{:x}:f{:02x}/g{}/hp{}@({x:.0},{z:.0})", w.0, w.2, w.3, w.4)
+            })
+            .collect();
+        let wave = self.coop_menu.as_ref().map_or(0, |c| c.test_state().2);
+        let ticks = self.ticks;
+        if let Some(t) = self.play_test.as_mut() {
+            if ticks % 200 == 0 {
+                let r = t.route;
+                t.log(&format!("info\t{r}\t{:.1} s: hunt: wave {wave} enemies {}", t.t(), all.join(" ")));
+            }
+            // No one hurt for ~10 s: the fighters may still stand in their
+            // opening line-up, which waits for Cross (and takes no hits).
+            if life == t.hunt_life {
+                t.hunt_still += 1;
+            } else {
+                t.hunt_still = 0;
+                t.hunt_life = life;
+            }
+            if t.hunt_still >= 5 && !live.is_empty() {
+                t.hunt_still = 0;
+                t.tap(btn::CROSS, 2);
+            }
+        }
+        let Some(m) = self.boot.machine() else { return };
         if let (true, Some(t)) = (p1 != 0, target) {
             for base in [0x90u32, 0xa0, 0x390] {
                 for i in 0..12u32 {

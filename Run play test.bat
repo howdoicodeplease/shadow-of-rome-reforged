@@ -25,7 +25,7 @@ rem   "Run play test.bat" --write-script my.txt write the default script to edit
 cd /d "%~dp0"
 set "EXE=%~dp0Shadow of Rome.exe"
 if not exist "%EXE%" goto noexe
-findstr /m /c:"--play-test" "%EXE%" >nul 2>&1 || goto oldexe
+findstr /m /c:"play test: report in" "%EXE%" >nul 2>&1 || goto oldexe
 for /f %%t in ('powershell -NoProfile -Command "Get-Date -Format yyyy-MM-dd_HH-mm"') do set "STAMP=%%t"
 set "OUT=play-test-out\%STAMP%"
 echo Play test, results in %OUT%
