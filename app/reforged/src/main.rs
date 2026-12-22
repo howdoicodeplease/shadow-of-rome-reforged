@@ -38,6 +38,7 @@ mod overlay_paint;
 mod picture_log;
 mod load_warm;
 mod coop_tags;
+mod arena_editor;
 mod boss_rush;
 mod coop_menu;
 mod chapter_unlocks;

@@ -285,6 +285,7 @@ fn main() {
         sor_machine::pause_screen::lock(&h).enabled = true;
         h
     });
+    let mut pages: Option<Vec<sor_machine::arena_file::Item>> = None;
     let mut pause_last = String::new();
     let mut title_last = String::new();
     let coop_h = coop.map(|n| {
@@ -356,6 +357,11 @@ fn main() {
         drop(s);
         Some(h)
     });
+    // SOR_ARENA_FILE=F: an Arena Maker file (sor_machine::arena_maker).
+    let maker = sor_machine::arena_maker::from_env(boot.machine().expect("machine"));
+    if std::env::var("SOR_ARENA_TIPS").is_ok_and(|v| v == "0") {
+        sor_machine::arena_tips::install(boot.machine().expect("machine")).0.set(true);
+    }
     // SOR_DEBUG_START=AREA (hex): the next new game starts there.
     let start_area = std::env::var("SOR_DEBUG_START").ok().and_then(|v| u16::from_str_radix(&v, 16).ok());
     if !warps.is_empty() || start_area.is_some() {
@@ -407,6 +413,7 @@ fn main() {
         settings.widescreen = true;
         settings.aspect = w / h;
     }
+    let quick: Option<u64> = std::env::var("BOOT_SHOT_QUICK").ok().and_then(|v| v.parse().ok());
     let mut r = Renderer::new(settings).expect("renderer");
     r.set_hd_movies(std::env::var("SOR_HD_MOVIES").is_ok_and(|v| v == "1"), movie_game.as_ref().map(|g| g.join("movies-hd")));
     // BOOT_SHOT_VIEW=normal|tint|wire|overdraw|only:N|hide:N (N = position
@@ -602,6 +609,26 @@ fn main() {
             }
             r.add_native(nf);
         }
+        if let Some(h) = &maker {
+            let mut s = sor_machine::arena_maker::lock(h);
+            for l in s.log.drain(..) {
+                println!("f{f} {l}");
+            }
+            // SOR_ARENA_EDIT with --every N: the next wave after each
+            // picture (a wave a page).
+            if let (Some(_), Some(a)) = (s.editing, s.arena.clone()) {
+                let page = ((f + 1) / every) as usize;
+                s.editing = Some(page % a.waves.len());
+                // SOR_ARENA_ITEMS=1: one item a page.
+                if std::env::var_os("SOR_ARENA_ITEMS").is_some() && (f + 1) % every == 0 {
+                    let all = pages.get_or_insert_with(|| a.items.clone());
+                    let mut one = (*a).clone();
+                    one.items = vec![all[page % all.len()]];
+                    println!("page f{f}: {:?}", one.items[0].what);
+                    s.set(one, Some(0));
+                }
+            }
+        }
         if let Some(h) = &trial {
             for l in sor_machine::trial::lock(h).log.drain(..) {
                 println!("f{f} {l}");
@@ -664,6 +691,12 @@ fn main() {
         }
         if split_shots {
             r.before_frame(&cmds);
+        }
+        // BOOT_SHOT_QUICK=N: only the N frames up to each saved one are
+        // drawn (the front end still runs them all).
+        if quick.is_some_and(|n| every - 1 - f % every >= n) {
+            f += 1;
+            continue;
         }
         r.execute(&cmds, &fe.gs.mem);
         let tex = r.present(&fe.gs.priv_regs, &fe.gs.mem);

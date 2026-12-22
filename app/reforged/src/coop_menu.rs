@@ -100,7 +100,7 @@ struct AssignScreen {
 
 impl AssignScreen {
     fn need(&self) -> usize {
-        if self.item == Item::Versus {
+        if matches!(self.item, Item::Versus | Item::ArenaMaker) {
             2
         } else {
             1
@@ -321,6 +321,8 @@ pub enum Item {
     HostOnline,
     JoinOnline,
     Back,
+    /// Arena Maker (`crate::arena_editor`): make, play and share arenas.
+    ArenaMaker,
 }
 
 /// Which entries the screen offers (F1 switches).
@@ -331,13 +333,15 @@ pub struct Offer {
     pub chapters: bool,
     /// Gladiator's Trial.
     pub trial: bool,
+    /// Arena Maker.
+    pub maker: bool,
     /// Boss Rush.
     pub rush: bool,
 }
 
 impl Default for Offer {
     fn default() -> Offer {
-        Offer { coop: true, endless: false, chapters: false, trial: false, rush: false }
+        Offer { coop: true, endless: false, chapters: false, trial: false, rush: false, maker: false }
     }
 }
 
@@ -348,7 +352,7 @@ impl Offer {
 
     /// The title line reads "More Modes" (not just "Co-op").
     pub fn solo(self) -> bool {
-        self.endless || self.chapters || self.trial || self.rush
+        self.endless || self.chapters || self.trial || self.rush || self.maker
     }
 
     /// The screen's lines, in order.
@@ -365,6 +369,9 @@ impl Offer {
         }
         if self.trial {
             v.push(Item::Trial);
+        }
+        if self.maker {
+            v.push(Item::ArenaMaker);
         }
         if self.coop {
             v.extend([Item::Story, Item::Survive, Item::Versus, Item::HostOnline, Item::JoinOnline]);
@@ -399,6 +406,7 @@ impl Item {
             Item::HostOnline => "Host an Online Game",
             Item::JoinOnline => "Join an Online Game",
             Item::Back => "Back",
+            Item::ArenaMaker => "Arena Maker",
         }
     }
 
@@ -414,6 +422,7 @@ impl Item {
             Item::HostOnline => "Up to 4 players over the internet: open a lobby, friends join, you pick the mode.",
             Item::JoinOnline => "Join a friend's lobby: type the address they see when hosting.",
             Item::Back => "Back to the title menu.",
+            Item::ArenaMaker => "Build your own fights: pick a place, put in the fighters, set the waves, play it alone or together, share the file.",
         }
     }
 
@@ -663,6 +672,14 @@ pub struct CoopMenu {
     pub trial_records: Option<PathBuf>,
     /// The run is a Trial.
     trial_run: bool,
+    /// Arena Maker's own screens are up in place of this one.
+    pub maker_up: bool,
+    /// The run is an arena of its own (made, tried or played).
+    maker_run: bool,
+    /// The assign screen for a made arena began the game.
+    pub maker_begin: bool,
+    /// The editor asked to be back on the title (the host does it).
+    pub end_maker: bool,
     /// Boss Rush, and the difficulty the game is on (the host fills it
     /// while a rush is on).
     pub rush: crate::boss_rush::BossRush,
@@ -705,6 +722,10 @@ impl CoopMenu {
             trial_best: 0,
             trial_records: None,
             trial_run: false,
+            maker_up: false,
+            maker_run: false,
+            maker_begin: false,
+            end_maker: false,
             rush: crate::boss_rush::BossRush::new(sor_machine::boss_rush::install(m)),
             level: None,
             stats,
@@ -830,9 +851,14 @@ impl CoopMenu {
         }
         if self.open && !at_main {
             self.open = false;
+            self.maker_up = false;
         }
         let mut take = false;
-        if self.open && self.chap.is_some() {
+        if self.open && self.maker_up && self.assign.is_none() {
+            // Arena Maker's screens have the input (`crate::arena_editor`).
+            take = true;
+            self.prev = pad.buttons;
+        } else if self.open && self.chap.is_some() {
             take = true;
             let mut new = pad.buttons & !self.prev;
             self.prev = pad.buttons;
@@ -876,21 +902,7 @@ impl CoopMenu {
                 self.assign = None;
                 println!("reforged: co-op assign screen closed");
             } else if begin {
-                let a = self.assign.take().expect("assign");
-                let mut chosen: Assign = [None; 4];
-                self.names = Default::default();
-                self.chars = [0; 4];
-                self.gear = [[0; 3]; 4];
-                for (k, s) in a.seats.iter().enumerate().take(4) {
-                    chosen[k] = Some(s.dev);
-                    self.names[k] = Some(s.name.clone());
-                    self.colours[k] = s.colour;
-                    self.chars[k] = s.ch;
-                    self.gear[k] = s.gear;
-                    println!("reforged: co-op player {} = {} ({})", k + 1, s.name, COLOURS[s.colour as usize % COLOURS.len()].0);
-                }
-                self.chosen = Some(chosen);
-                self.start(a.item);
+                self.seats_taken();
             }
         } else if self.open {
             take = true;
@@ -942,6 +954,8 @@ impl CoopMenu {
             View::Chapters(c.view(&self.chapters))
         } else if let Some(a) = self.assign.as_ref().filter(|_| self.open) {
             View::Assign(a.view())
+        } else if self.open && self.maker_up {
+            View::None
         } else if self.open {
             View::Screen(self.cursor, p2_seated)
         } else if at_main && !words.is_empty() {
@@ -970,7 +984,7 @@ impl CoopMenu {
     /// Rain or snow for the renderer (none outside a wave run).
     pub fn weather(&self) -> sor_render::precip::Weather {
         let s = arena_mix::lock(&self.mix);
-        let on = s.on && self.in_run && self.mode() == Mode::Waves;
+        let on = s.on && self.in_run && (self.mode() == Mode::Waves || self.maker_run);
         match s.weather {
             arena_mix::Weather::Rain if on => sor_render::precip::Weather { kind: 1, strength: 1.0 },
             arena_mix::Weather::Snow if on => sor_render::precip::Weather { kind: 2, strength: 1.0 },
@@ -991,6 +1005,7 @@ impl CoopMenu {
         if std::mem::take(&mut self.trial_run) {
             trial::lock(&self.trial).stop();
         }
+        self.maker_run = false;
         self.rush.stop();
         arena_mix::lock(&self.mix).stop();
         coop_stats::lock(&self.stats).reset();
@@ -1016,7 +1031,121 @@ impl CoopMenu {
         self.open = false;
         self.assign = None;
         self.chap = None;
+        self.maker_up = false;
         println!("reforged: co-op menu closed");
+    }
+
+    /// Arena Maker: back to the list of modes.
+    pub fn leave_maker(&mut self) {
+        self.maker_up = false;
+        self.prev = 0xffff;
+    }
+
+    /// Arena Maker: the title is back after a run: its list again.
+    pub fn reopen_maker(&mut self) {
+        self.open = true;
+        self.maker_up = true;
+        self.assign = None;
+        self.prev = 0xffff;
+        self.title.lock().unwrap_or_else(|e| e.into_inner()).hold = true;
+    }
+
+    /// Arena Maker, "Play together": who plays with what.
+    pub fn assign_maker(&mut self, devices: &[DevIn]) {
+        self.maker_begin = false;
+        self.pick(Item::ArenaMaker, devices);
+    }
+
+    /// Begins with the seats of the assign screen.
+    fn seats_taken(&mut self) {
+        let Some(a) = self.assign.take() else { return };
+        let mut chosen: Assign = [None; 4];
+        self.names = Default::default();
+        self.chars = [0; 4];
+        self.gear = [[0; 3]; 4];
+        for (k, s) in a.seats.iter().enumerate().take(4) {
+            chosen[k] = Some(s.dev);
+            self.names[k] = Some(s.name.clone());
+            self.colours[k] = s.colour;
+            self.chars[k] = s.ch;
+            self.gear[k] = s.gear;
+            println!("reforged: co-op player {} = {} ({})", k + 1, s.name, COLOURS[s.colour as usize % COLOURS.len()].0);
+        }
+        self.chosen = Some(chosen);
+        if a.item == Item::ArenaMaker {
+            self.maker_begin = true;
+        } else {
+            self.start(a.item);
+        }
+    }
+
+    /// The play test: a second player with a controller that isn't there
+    /// (player 2 stands still), and begins.
+    pub fn test_seats(&mut self) -> bool {
+        let Some(a) = self.assign.as_mut().filter(|_| self.open) else { return false };
+        let ghost = Device::Pad(crate::gamepad::Active::Sony(u64::MAX));
+        a.seats = vec![Seat::new(Device::Keyboard, "Keyboard".into(), 0), Seat::new(ghost, "Test controller".into(), 1)];
+        self.seats_taken();
+        true
+    }
+
+    pub fn assigning(&self) -> bool {
+        self.open && self.assign.is_some()
+    }
+
+    /// Online: the shared game is a made arena, or no longer is (every PC
+    /// sees that in the game itself).
+    pub fn maker_shared(&mut self, on: bool) {
+        self.maker_run = on;
+    }
+
+    /// Arena Maker, "Play online": the lobby opens.
+    pub fn host_maker(&mut self) {
+        self.online_pick = Some(Item::HostOnline);
+        self.close();
+    }
+
+    /// The run an arena was started for has ended.
+    pub fn maker_over(&self) -> bool {
+        !self.maker_run
+    }
+
+    /// Starts a new game in a made arena's place (the game side already
+    /// has the arena, `sor_machine::arena_maker`).
+    pub fn start_maker(&mut self, area: u16, scene: u8, together: bool) {
+        if !together {
+            self.solo = true;
+            self.chosen = None;
+            self.names = Default::default();
+            self.colours = [0; 4];
+        }
+        self.modes.lock().unwrap_or_else(|e| e.into_inner()).mode = Mode::Off;
+        self.debug.lock().unwrap_or_else(|e| e.into_inner()).start =
+            Some(sor_machine::debug::Place { area, scene: (scene != 0xff).then_some(scene as i16), ..Default::default() });
+        self.maker_run = true;
+        self.maker_up = false;
+        self.maker_begin = false;
+        self.assign = None;
+        self.session = true;
+        self.open = false;
+        self.title.lock().unwrap_or_else(|e| e.into_inner()).pick_new_game = true;
+        println!("reforged: arena maker: area {area:03x} starts");
+    }
+
+    /// The made arena's weather, footing included (every frame: it can be
+    /// changed while the place is up).
+    pub fn maker_sky(&mut self, sky: sor_machine::arena_file::Sky) {
+        use sor_machine::arena_file::Sky;
+        if !self.maker_run {
+            return;
+        }
+        let mut s = arena_mix::lock(&self.mix);
+        (s.on, s.places_on, s.weather_on, s.modifiers_on) = (true, false, false, false);
+        s.weather = match sky {
+            Sky::Clear => arena_mix::Weather::Clear,
+            Sky::Rain => arena_mix::Weather::Rain,
+            Sky::Snow => arena_mix::Weather::Snow,
+        };
     }
 
     fn pick(&mut self, item: Item, devices: &[DevIn]) {
@@ -1029,6 +1158,10 @@ impl CoopMenu {
         if item == Item::Chapters {
             self.chap = Some(ChapterScreen::default());
             println!("reforged: chapter select opened");
+            return;
+        }
+        if item == Item::ArenaMaker && !self.maker_up {
+            self.maker_up = true;
             return;
         }
         if matches!(item, Item::Endless | Item::BossRush) {
@@ -1057,7 +1190,7 @@ impl CoopMenu {
 
     fn start(&mut self, item: Item) {
         match item {
-            Item::Back | Item::HostOnline | Item::JoinOnline | Item::Chapters => return self.close(),
+            Item::Back | Item::HostOnline | Item::JoinOnline | Item::Chapters | Item::ArenaMaker => return self.close(),
             Item::Trial => {
                 self.modes.lock().unwrap_or_else(|e| e.into_inner()).mode = Mode::Waves;
                 self.debug.lock().unwrap_or_else(|e| e.into_inner()).start =
@@ -1109,7 +1242,7 @@ impl CoopMenu {
     fn extras_frame(&mut self) {
         // Wave runs start in the story's first arena: its tutorial boxes
         // stay closed there (F1 > Extras can show them).
-        self.tips.set(self.in_run && !self.arena_tips_shown && self.mode() == Mode::Waves);
+        self.tips.set(self.in_run && !self.arena_tips_shown && (self.mode() == Mode::Waves || self.maker_run));
         let players = self.names.iter().filter(|n| n.is_some()).count().max(1) as u8;
         let (seq, last, total) = {
             let mut st = coop_stats::lock(&self.stats);
@@ -1400,7 +1533,7 @@ pub(crate) fn shadowed(c: &mut Canvas, f: &Fonts, face: Face, size: f32, cx: f32
 
 fn paint_screen(f: &Fonts, w: u32, h: u32, items: &[Item], cursor: usize, p2: bool) -> Canvas {
     let (head_y, list_y, step) = layout(items.len());
-    let solo = items.iter().any(|i| matches!(i, Item::Endless | Item::Chapters | Item::BossRush | Item::Trial));
+    let solo = items.iter().any(|i| matches!(i, Item::Endless | Item::Chapters | Item::BossRush | Item::Trial | Item::ArenaMaker));
     let solo_only = items.iter().any(|i| matches!(i, Item::Endless | Item::Chapters | Item::BossRush));
     let coop = items.contains(&Item::Story);
     let head = if solo { "More Modes" } else { "Co-op" };
@@ -1424,6 +1557,7 @@ fn paint_screen(f: &Fonts, w: u32, h: u32, items: &[Item], cursor: usize, p2: bo
         let group = match item {
             Item::Endless | Item::Chapters | Item::BossRush if i == 0 && coop => Some("Solo"),
             Item::Trial if coop || solo_only => Some("Trial"),
+            Item::ArenaMaker => Some("Build"),
             Item::Story if solo => Some("Co-op"),
             _ => None,
         };
@@ -1653,7 +1787,7 @@ fn paint_assign(f: &Fonts, w: u32, h: u32, a: &AssignView) -> Canvas {
     let (text, col) = if a.ready {
         ("Press Start / Enter to begin".to_string(), GOLD)
     } else {
-        (format!("Needs {need} players"), DIM)
+        (format!("Needs {need} player{}", if need == 1 { "" } else { "s" }), DIM)
     };
     shadowed(&mut c, f, Face::Cinzel, hf * 0.038, cx, hf * 0.8, &text, col);
     shadowed(&mut c, f, Face::Belleza, hf * 0.026, cx, hf * 0.87, "Circle / B or Esc with nobody seated: back", DIM);
@@ -1818,7 +1952,7 @@ mod tests {
     #[test]
     fn offer_lists_and_word() {
         assert_eq!(Offer::default().items().first(), Some(&Item::Story));
-        let solo = Offer { coop: false, endless: true, chapters: false, trial: false, rush: false };
+        let solo = Offer { coop: false, endless: true, chapters: false, trial: false, rush: false, maker: false };
         assert_eq!(solo.items(), vec![Item::Endless, Item::Back]);
         let rush = Offer { endless: false, rush: true, ..solo };
         assert_eq!(rush.items(), vec![Item::BossRush, Item::Back]);
@@ -1837,7 +1971,7 @@ mod tests {
             assert_eq!(hit((0.5, y0 - st), n), None);
         }
         // Everything fits above the note line with all entries.
-        let n = Offer { coop: true, endless: true, chapters: true, trial: true, rush: true }.items().len();
+        let n = Offer { coop: true, endless: true, chapters: true, trial: true, rush: true, maker: true }.items().len();
         let (_, y0, st) = layout(n);
         assert!(y0 + st * (n as f32) < 0.85);
     }
@@ -1857,11 +1991,11 @@ mod tests {
             e.write_header().unwrap().write_image_data(&c.bytes()).unwrap();
         };
         let coop = Offer::default().items();
-        let all = Offer { coop: true, endless: true, chapters: true, trial: true, rush: true }.items();
+        let all = Offer { coop: true, endless: true, chapters: true, trial: true, rush: true, maker: true }.items();
         save(&paint_screen(&f, sw, sh, &coop, 1, false), "coop-screen.png");
         save(&paint_screen(&f, sw, sh, &coop, 0, true), "coop-screen-p2.png");
         save(&paint_screen(&f, sw, sh, &all, 0, false), "more-modes.png");
-        save(&paint_screen(&f, sw, sh, &Offer { coop: false, endless: true, chapters: true, trial: true, rush: true }.items(), 2, false), "more-modes-solo.png");
+        save(&paint_screen(&f, sw, sh, &Offer { coop: false, endless: true, chapters: true, trial: true, rush: true, maker: true }.items(), 2, false), "more-modes-solo.png");
         save(&paint_over(&f, sw, sh, "Trial over: 7 waves cleared", "A new best!").0, "trial-over.png");
         save(&paint_banner(&f, sw, sh, 7, Some(12), &[]).0, "endless-banner.png");
         let mix: Vec<String> = ["The Arena: the siege engines", "Snow", "Twice the gladiators", "Burning blades: every blow sets fire"].map(String::from).to_vec();

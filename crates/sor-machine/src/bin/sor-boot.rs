@@ -409,6 +409,10 @@ fn main() {
         h.lock().expect("mode").test_reach = std::env::var_os("SOR_PVP_REACH").is_some();
         Some(h)
     });
+    // SOR_ARENA_FILE=F: plays an Arena Maker file (warp to its place with
+    // --debug-warp). SOR_ARENA_EDIT=W: wave W stands still, as in the
+    // editor. SOR_ARENA_SLAY=N: one foe falls every N ticks.
+    let maker = boot.machine().and_then(sor_machine::arena_maker::from_env);
     // SOR_BOSS_RUSH=N: Boss Rush from boss N (0 = first) once the game is
     // in an area; "off" = the hook installed but off. SOR_RUSH_SLAY=F: the
     // bosses fall F frames into each fight. SOR_RUSH_DIE=F: the player
@@ -739,6 +743,20 @@ fn main() {
                 }
             }
         }
+        // SOR_ARENA_CATALOG=F[,F..]: what the loaded area could place.
+        if let Ok(v) = std::env::var("SOR_ARENA_CATALOG") {
+            if v.split(',').any(|x| x.parse::<u64>().ok() == Some(f as u64)) {
+                if let Some(m) = boot.machine() {
+                    let t = sor_machine::arena_catalog::tables_of(m);
+                    for (k, l) in [("FIGHTER", &t.fighters), ("OBJECT", &t.objects), ("WEAPON", &t.weapons)] {
+                        for e in l {
+                            let hex: String = e.bytes.iter().map(|b| format!("{b:02x}")).collect();
+                            println!("CAT {k} f{} l{} {hex} at {:?}", e.file, e.level, e.spots);
+                        }
+                    }
+                }
+            }
+        }
         if let Ok(v) = std::env::var("SOR_WORK_DUMP") {
             if v.split(',').any(|x| x.parse::<u64>().ok() == Some(f as u64)) {
                 if let Some(m) = boot.machine() {
@@ -868,6 +886,15 @@ fn main() {
         if let Some(h) = &trial {
             for l in h.lock().expect("trial").log.drain(..) {
                 println!("f{f} {l}");
+            }
+        }
+        if let Some(h) = &maker {
+            let mut s = sor_machine::arena_maker::lock(h);
+            for l in s.log.drain(..) {
+                println!("f{f} {l}");
+            }
+            if f % 300 == 0 {
+                println!("f{f} MAKER {:?} wave {} foes {} champions {} clock {} missing {} loaded F{:x?} W{:x?} O{:x?}", s.phase, s.wave, s.foes, s.champions, s.clock, s.missing, s.loaded.fighters, s.loaded.weapons, s.loaded.objects);
             }
         }
         if let Some(h) = &mix {

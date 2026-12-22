@@ -515,7 +515,9 @@ impl Game {
             return;
         }
         self.modern.ch_check = self.ticks;
+        // A made arena is no part of the story.
         let playing = !self.settings.open
+            && !self.maker.in_place()
             && self.modern.photo.is_none()
             && self.modern.bench.is_none()
             && !self.menus.active(self.ticks);

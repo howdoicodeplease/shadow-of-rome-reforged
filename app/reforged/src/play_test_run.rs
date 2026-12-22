@@ -730,7 +730,7 @@ impl Game {
                 }
                 t.phase = Phase::Next;
             }
-            Cmd::MenuFirst | Cmd::MenuLast | Cmd::TitleLine | Cmd::Wait(_) | Cmd::Watch(_) | Cmd::Maybe(..) => {}
+            Cmd::MenuFirst | Cmd::MenuLast | Cmd::TitleLine | Cmd::Maker(_) | Cmd::Friend(_) | Cmd::Wait(_) | Cmd::Watch(_) | Cmd::Maybe(..) => {}
         }
         if let Some(t) = self.play_test.as_mut() {
             if t.phase == Phase::Next {
@@ -816,6 +816,7 @@ impl Game {
         let Some(cmd) = t.routes[r].cmds.get(t.cmd).cloned() else { return };
         let waited = t.since.elapsed().as_secs_f64();
         let mut finished = false;
+        let mut begin_online = false;
         match &cmd {
             Cmd::Press(..) => finished = !t.taps_busy(),
             Cmd::Hold(_, s) | Cmd::Look(_, _, s) | Cmd::Walk(_, _, s) => {
@@ -952,6 +953,28 @@ impl Game {
                     t.tap(if cur > want { btn::UP } else { btn::DOWN }, 1);
                 }
             }
+            Cmd::Maker(what) => {
+                if self.maker.test_click(what) {
+                    finished = true;
+                } else if waited > 240.0 {
+                    t.check(true, "STUCK", &format!("arena maker: no {what:?} ({})", now.text()), None);
+                    finished = true;
+                }
+            }
+            Cmd::Friend(online) => {
+                let begun = if *online {
+                    begin_online = self.online.as_ref().is_some_and(|o| o.host && matches!(o.phase, crate::online::Phase::Lobby) && o.seated() >= 2);
+                    begin_online
+                } else {
+                    self.coop_menu.as_mut().is_some_and(|c| c.test_seats())
+                };
+                if begun {
+                    finished = true;
+                } else if waited > 240.0 {
+                    t.check(true, "STUCK", &format!("no second player ({})", now.text()), None);
+                    finished = true;
+                }
+            }
             Cmd::TitleLine => {
                 if t.taps_busy() {
                     return;
@@ -975,6 +998,9 @@ impl Game {
             _ => finished = true,
         }
         finish(t, finished);
+        if begin_online {
+            self.lobby_act(crate::online_lobby::Act::Begin);
+        }
     }
 
     /// The picture on screen now, measured.

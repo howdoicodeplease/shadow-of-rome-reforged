@@ -158,3 +158,81 @@ route boss-rush
   until title-or-press 180 mash CROSS 2
   watch 4
   expect-clear
+
+route arena-maker
+  boot
+  until title 180 mash START 3
+  title-line
+  until modes-open 15
+  # Arena Maker is the line after Gladiator's Trial.
+  press DOWN 4
+  press CROSS
+  maker Make a new arena
+  maker Under the North Wall
+  # The place loads; then the map is up.
+  maker Fighters
+  maker Gladiator
+  maker at 2600 -4300
+  maker at 2500 -4100
+  maker Add a wave
+  maker Giant
+  maker at 2600 -4300
+  maker Things
+  maker Wooden crate
+  maker at 2500 -4500
+  wait 3
+  maker Look around
+  watch 4
+  hold SELECT 5
+  maker Try it
+  until playing 120
+  wait 3
+  press CROSS 4
+  watch 4
+  hold SELECT 5
+  # Back on the map: leave, play it from the list, leave again.
+  maker Save and leave
+  maker Play
+  until playing 600 mash CROSS 1
+  watch 4
+
+route arena-maker-together
+  boot
+  until title 180 mash START 3
+  title-line
+  until modes-open 15
+  press DOWN 4
+  press CROSS
+  maker Make a new arena
+  maker The Statue Ground
+  maker Fighters
+  maker Gladiator
+  maker at 3500 -2900
+  maker Save and leave
+  maker Play together
+  friend here
+  until playing 600 mash CROSS 1
+  wait 6
+  press CROSS 6
+  watch 20
+  press SQUARE 4
+  watch 20
+
+# Needs a second copy of the game that joins (SOR_ONLINE_TEST=join,127.0.0.1,60).
+route arena-maker-online
+  boot
+  until title 180 mash START 3
+  title-line
+  until modes-open 15
+  press DOWN 4
+  press CROSS
+  maker Make a new arena
+  maker The Statue Ground
+  maker Fighters
+  maker Gladiator
+  maker at 3500 -2900
+  maker Save and leave
+  maker Play online
+  friend online
+  until playing 600 mash CROSS 1
+  watch 30

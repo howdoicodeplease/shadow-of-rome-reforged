@@ -32,7 +32,7 @@ use crate::Machine;
 /// `classWORK_MAN` character lists (enemies, NPCs).
 const LISTS: [u32; 2] = [0x004e_69e4, 0x004e_69e8];
 /// Pointer to the player work.
-const PLAYER: u32 = 0x004e_6e60;
+pub const PLAYER: u32 = 0x004e_6e60;
 /// `classOBJ_MODEL::mPos` / `mDir_y` / `mpMtx`.
 const POS: u32 = 0x90;
 const DIR_Y: u32 = 0xb2;

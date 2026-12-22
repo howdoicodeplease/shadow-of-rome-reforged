@@ -12,14 +12,17 @@ use crate::ui::{Canvas, Face, Fonts, Rgba};
 use winit::keyboard::KeyCode;
 
 /// The modes the host can pick (index = `LobbyState::mode`).
-pub const MODES: [(&str, &str); 4] = [
+pub const MODES: [(&str, &str); 5] = [
     ("Story Together", "The whole story from the start, side by side."),
     ("Survive Together", "Endless arena waves, one more gladiator each time. Stand by a fallen friend to revive them."),
     ("Fight Each Other", "An empty arena, last one standing takes the round. First to 3 rounds wins."),
     ("Carry On Here", "Everyone joins the host's game where it is now."),
+    ("A Made Arena", "The arena the host picked in the Arena Maker, fought together."),
 ];
 /// `MODES` index of "carry on with the host's game".
 pub const MODE_HERE: u8 = 3;
+/// `MODES` index of a made arena (Arena Maker, "Play online").
+pub const MODE_ARENA: u8 = 4;
 
 /// What the lobby shows this frame (made by the game from `Online`).
 #[derive(Debug, Clone, PartialEq, Default, Hash)]
@@ -31,7 +34,7 @@ pub struct View {
     pub seats: [Option<(String, u8, u8, [u8; 3])>; 4],
     pub mode: u8,
     /// Which modes can be picked now (the new-game ones need the title).
-    pub modes: [bool; 4],
+    pub modes: [bool; MODES.len()],
     /// The line under the seats ("Waiting for players", "Starting...").
     pub status: String,
     /// For the host: where friends join.
@@ -152,10 +155,10 @@ pub fn rows(v: &View, form: bool) -> Vec<Row> {
 }
 
 /// The next mode the host may pick from `from` in direction `dir`.
-pub fn next_mode(modes: [bool; 4], from: u8, dir: i32) -> u8 {
+pub fn next_mode(modes: [bool; MODES.len()], from: u8, dir: i32) -> u8 {
     let mut m = from as i32;
-    for _ in 0..4 {
-        m = (m + dir).rem_euclid(4);
+    for _ in 0..MODES.len() {
+        m = (m + dir).rem_euclid(MODES.len() as i32);
         if modes[m as usize] {
             return m as u8;
         }
@@ -274,7 +277,7 @@ impl LobbyUi {
                 Act::None
             }
             Row::Begin if confirm => {
-                if seated(v) >= 2 && v.modes[v.mode as usize % 4] {
+                if seated(v) >= 2 && v.modes[v.mode as usize % MODES.len()] {
                     Act::Begin
                 } else {
                     Act::None
@@ -838,12 +841,12 @@ fn paint(f: &Fonts, w: u32, h: u32, v: &View, form: Option<&Form>, cursor: Row, 
             }),
             Row::Colour => me.map(|s| format!("<  {}  >", COLOURS[s.1 as usize % COLOURS.len()].0)),
             Row::Character => me.map(|s| format!("<  {}  >", char_name(v.me, s.2))),
-            Row::Mode if v.starting || !v.host => Some(MODES[v.mode as usize % 4].0.to_string()),
-            Row::Mode => Some(format!("<  {}  >", MODES[v.mode as usize % 4].0)),
+            Row::Mode if v.starting || !v.host => Some(MODES[v.mode as usize % MODES.len()].0.to_string()),
+            Row::Mode => Some(format!("<  {}  >", MODES[v.mode as usize % MODES.len()].0)),
             _ => None,
         };
         let enabled = match r {
-            Row::Begin => n >= 2 && v.modes[v.mode as usize % 4],
+            Row::Begin => n >= 2 && v.modes[v.mode as usize % MODES.len()],
             _ => true,
         };
         let col = if !enabled { OFF } else if lit { LIT } else { DIM };
@@ -874,7 +877,7 @@ fn paint(f: &Fonts, w: u32, h: u32, v: &View, form: Option<&Form>, cursor: Row, 
     }
     // The mode's blurb (everyone sees what was picked).
     let blurb_y = row_top + step * centre.len() as f32 + hf * 0.005;
-    let blurb = if v.host { MODES[v.mode as usize % 4].1.to_string() } else { format!("{}: {}", MODES[v.mode as usize % 4].0, MODES[v.mode as usize % 4].1) };
+    let blurb = if v.host { MODES[v.mode as usize % MODES.len()].1.to_string() } else { format!("{}: {}", MODES[v.mode as usize % MODES.len()].0, MODES[v.mode as usize % MODES.len()].1) };
     let bs = fit(f, Face::Belleza, hf * 0.026, &blurb, wf * 0.7);
     shadowed(&mut c, f, Face::Belleza, bs, cx, blurb_y, &blurb, NOTE);
     // Status and where friends join.
@@ -967,7 +970,7 @@ mod tests {
             me: 0,
             seats: [Some(("Titus".into(), 1, 0, [1, 0, 0])), Some(("Marcus".into(), 2, 9, [3, 2, 1])), None, None],
             mode: 0,
-            modes: [true, true, true, false],
+            modes: [true, true, true, false, false],
             status: "Waiting for players".into(),
             ..Default::default()
         }

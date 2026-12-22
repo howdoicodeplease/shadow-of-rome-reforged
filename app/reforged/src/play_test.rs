@@ -36,6 +36,11 @@
 //!   walk X Y SECS            left stick
 //!   menu-first / menu-last   cursor to the first / last row, confirm
 //!   title-line               the title's More Modes line, confirm
+//!   maker WORDS              Arena Maker: click the button or line that
+//!                            begins with WORDS (once it is there)
+//!   friend here              the assign screen: a second player, begin
+//!   friend online            the lobby: begin once a friend is seated
+//!   maker at X Z             ... or a place on its map
 //!   cheat god|onehit on|off  no damage / one-hit kills (debug tools)
 //!   hunt on|off              player 1 put next to an enemy now and then
 //!   warp here|AREA [DOOR]    through the real loading screen
@@ -126,6 +131,9 @@ pub enum Cmd {
     MenuFirst,
     MenuLast,
     TitleLine,
+    Maker(String),
+    /// A second player: on the assign screen, or (true) in the lobby.
+    Friend(bool),
     Cheat(String, bool),
     Hunt(bool),
     Warp(Option<u16>, u8),
@@ -259,6 +267,8 @@ pub fn parse_script(text: &str) -> Result<Vec<Route>, String> {
             "menu-first" => Cmd::MenuFirst,
             "menu-last" => Cmd::MenuLast,
             "title-line" => Cmd::TitleLine,
+            "friend" => Cmd::Friend(w.get(1) == Some(&"online")),
+            "maker" => Cmd::Maker(line[5..].trim().into()),
             "cheat" => {
                 let which = w.get(1).copied().filter(|x| matches!(*x, "god" | "onehit")).ok_or_else(|| err("cheat god|onehit on|off"))?;
                 Cmd::Cheat(which.into(), w.get(2) == Some(&"on"))

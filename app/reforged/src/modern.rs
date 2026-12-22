@@ -63,6 +63,7 @@ pub enum Id {
     ChapterTitle,
     BossRushTitle,
     TrialTitle,
+    MakerTitle,
     MixPlaces,
     MixWeather,
     MixMods,
@@ -189,6 +190,7 @@ pub const ROWS: &[Row] = &[
     Row { id: Id::ChapterTitle, label: "Chapter select on the title", help: "Adds Chapter Select to the title menu's More Modes screen, the same list and difficulty choice as the rows above. Off: only here in F1.", kind: Kind::Toggle },
     Row { id: Id::BossRushTitle, label: "Boss Rush on the title", help: "Adds Boss Rush to the title menu's More Modes screen: you alone against every boss of the story in a row, from Barca to Antonius, against the clock. You start each fight with full life; fall and you face the same boss again while your total keeps counting. Loads and the pause menu do not count. Your best times are kept for each difficulty. Off: the entry is gone and the game is untouched.", kind: Kind::Toggle },
     Row { id: Id::TrialTitle, label: "Gladiator's Trial on the title", help: "Adds Gladiator's Trial to the title menu's More Modes screen: endless arena waves, alone or with up to 3 friends, and after each cleared wave every player picks one of three abilities (Flaming Blade, Triple Shot, Iron Skin and more), with a rare pick every 5th. Your best wave is kept. Off: the entry is gone and the game is untouched.", kind: Kind::Toggle },
+    Row { id: Id::MakerTitle, label: "Arena Maker on the title", help: "Adds Arena Maker to the title menu's More Modes screen: pick one of the game's arenas, put in fighters, weapons, crates and catapults, set the waves, the weather and how it is won, try it at once, and play it alone or with up to 3 friends. Arenas are small files in the arenas folder that you can share. Off: the entry is gone and the game is untouched.", kind: Kind::Toggle },
     Row { id: Id::MixPlaces, label: "Wave runs move between arenas", help: "Endless Arena, Survive Together and Gladiator's Trial: every 3 cleared waves the fight moves on to another of the game's arenas, in a new shuffled order each run, and that arena's own opening fight is the next wave. Off: the whole run stays in the first arena.", kind: Kind::Toggle },
     Row { id: Id::MixWeather, label: "Wave runs have weather", help: "Wave runs roll the weather for each arena: clear, rain or snow. Rain makes the sand slippery (your steps slide on a little), snow slows every step. Drawn falling over the arena by the PC renderer. Off: always clear.", kind: Kind::Toggle },
     Row { id: Id::MixMods, label: "Wave modifiers", help: "From wave 3 each wave can bring a twist, more of them the longer you last: twice the gladiators, glass bones (every hit hurts more), gifts from the stands (weapons thrown in), brittle steel, burning blades (every blow sets fire) or starting at half life. Shown under the wave number. Off: plain waves.", kind: Kind::Toggle },
@@ -264,6 +266,8 @@ pub struct Modern {
     pub boss_rush_title: bool,
     /// Gladiator's Trial on the title's More Modes screen.
     pub trial_title: bool,
+    /// Arena Maker.
+    pub maker_title: bool,
     /// Wave runs: move between arenas, weather, wave modifiers.
     pub mix_places: bool,
     pub mix_weather: bool,
@@ -328,6 +332,7 @@ impl Default for Modern {
             chapter_title: true,
             boss_rush_title: true,
             trial_title: true,
+            maker_title: true,
             mix_places: true,
             mix_weather: true,
             mix_mods: true,
@@ -443,6 +448,7 @@ impl Modern {
                 "chapter_select_title" => m.chapter_title = on(v),
                 "boss_rush_title" => m.boss_rush_title = on(v),
                 "gladiators_trial_title" => m.trial_title = on(v),
+                "arena_maker_title" => m.maker_title = on(v),
                 "wave_runs_move" => m.mix_places = on(v),
                 "wave_runs_weather" => m.mix_weather = on(v),
                 "wave_modifiers" => m.mix_mods = on(v),
@@ -516,6 +522,8 @@ impl Modern {
              boss_rush_title = {}\n\
              # Gladiator's Trial (waves with ability picks, solo or co-op) on the title's More Modes screen\n\
              gladiators_trial_title = {}\n\
+             # Arena Maker (make, play and share arenas) on the title's More Modes screen\n\
+             arena_maker_title = {}\n\
              # Wave runs (Endless Arena, Survive Together, Gladiator's Trial): move between arenas every 3 waves, rain/snow, wave modifiers\n\
              wave_runs_move = {}\n\
              wave_runs_weather = {}\n\
@@ -554,6 +562,7 @@ impl Modern {
             oo(self.chapter_title),
             oo(self.boss_rush_title),
             oo(self.trial_title),
+            oo(self.maker_title),
             oo(self.mix_places),
             oo(self.mix_weather),
             oo(self.mix_mods),
@@ -601,6 +610,7 @@ impl Modern {
             Id::ChapterTitle => b(self.chapter_title),
             Id::BossRushTitle => b(self.boss_rush_title),
             Id::TrialTitle => b(self.trial_title),
+            Id::MakerTitle => b(self.maker_title),
             Id::MixPlaces => b(self.mix_places),
             Id::MixWeather => b(self.mix_weather),
             Id::MixMods => b(self.mix_mods),
@@ -695,6 +705,7 @@ impl Modern {
             Id::ChapterTitle => self.chapter_title = on,
             Id::BossRushTitle => self.boss_rush_title = on,
             Id::TrialTitle => self.trial_title = on,
+            Id::MakerTitle => self.maker_title = on,
             Id::MixPlaces => self.mix_places = on,
             Id::MixWeather => self.mix_weather = on,
             Id::MixMods => self.mix_mods = on,

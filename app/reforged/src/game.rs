@@ -162,6 +162,7 @@ struct Gpu {
     /// Co-op from the title: the "Co-op" word, the co-op screen, the wave
     /// banner (see `coop_menu`).
     coop_menu_ui: crate::ui::UiPass,
+    maker_ui: [crate::ui::UiPass; crate::arena_editor::LAYERS],
     /// The online lobby (`online_lobby`).
     lobby_ui: crate::ui::UiPass,
     /// The PC title screen (`title_screen`): backdrop and logo, the lower
@@ -310,6 +311,13 @@ struct Game {
     /// Co-op modes from the title (`coop_menu`).
     coop_menu: Option<crate::coop_menu::CoopMenu>,
     coop_menu_shown: bool,
+    /// Arena Maker: its screens, the game side, and the title as it was
+    /// when they opened (leaving goes straight back to it).
+    maker: crate::arena_editor::Editor,
+    maker_game: Option<sor_machine::arena_maker::MakerHandle>,
+    maker_home: Option<Vec<u8>>,
+    /// Ctrl is held (the editor's shortcuts).
+    ctrl: bool,
     /// The PC title screen (F1 > Display > Title screen).
     title: Option<crate::title_screen::TitleScreen>,
     /// The PC pause menu, and whether it is on screen.
@@ -635,6 +643,7 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         cm.set_trial_records(dir.join("trial.ini"));
         cm.rush.set_records(crate::boss_rush::records_in(&dir));
     }
+    let maker_game = boot.machine().map(sor_machine::arena_maker::install);
     // After the co-op line's hook: the title's lines (its own included)
     // are drawn by the PC title when it is on.
     let title = boot
@@ -719,6 +728,10 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         diff_shown: false,
         coop_menu,
         coop_menu_shown: false,
+        maker: crate::arena_editor::Editor::new(dir.join("arenas")),
+        maker_game,
+        maker_home: None,
+        ctrl: false,
         title,
         title_shown: (false, false),
         pause_screen,
@@ -979,6 +992,7 @@ impl Game {
         let minimap_ui = crate::ui::UiPass::new(&device, config.format);
         let crowd_ui = crate::ui::UiPass::new(&device, config.format);
         let coop_menu_ui = crate::ui::UiPass::new(&device, config.format);
+        let maker_ui = std::array::from_fn(|_| crate::ui::UiPass::new(&device, config.format));
         let lobby_ui = crate::ui::UiPass::new(&device, config.format);
         let title_back_ui = crate::ui::UiPass::new(&device, config.format);
         let title_low_ui = crate::ui::UiPass::new(&device, config.format);
@@ -1133,6 +1147,7 @@ impl Game {
             crowd_ui,
             crowd_key: None,
             coop_menu_ui,
+            maker_ui,
             lobby_ui,
             title_back_ui,
             title_low_ui,
@@ -1283,7 +1298,11 @@ impl Game {
                 // At the title: a new game in a co-op mode; in a game:
                 // everyone joins it.
                 let at_title = self.coop_menu.as_ref().is_some_and(|c| c.at_title);
-                o.set_mode(if at_title { 0 } else { crate::online_lobby::MODE_HERE });
+                o.set_mode(match at_title {
+                    true if self.maker.for_online.is_some() => crate::online_lobby::MODE_ARENA,
+                    true => 0,
+                    false => crate::online_lobby::MODE_HERE,
+                });
                 self.online = Some(o);
                 self.lobby_ui.form = None;
                 self.lobby_ui.dirty();
@@ -1353,7 +1372,7 @@ impl Game {
     }
 
     fn lobby_view(&self) -> crate::online_lobby::View {
-        lobby_view_of(self.online.as_ref(), self.coop_menu.as_ref())
+        lobby_view_of(self.online.as_ref(), self.coop_menu.as_ref(), self.maker.for_online.is_some())
     }
 
     /// The lobby's buttons and choices, once a tick (before the game
@@ -1433,9 +1452,12 @@ impl Game {
                 // The game's own screens from now on (a PC-only screen in
                 // the new game's start would wait for a press).
                 self.online_screens(true);
-                println!("reforged: online: {} players begin {}", cfg.players, crate::online_lobby::MODES[mode as usize % 4].0);
+                println!("reforged: online: {} players begin {}", cfg.players, crate::online_lobby::MODES[mode as usize % crate::online_lobby::MODES.len()].0);
                 if mode != crate::online_lobby::MODE_HERE {
-                    if let Some(cm) = self.coop_menu.as_mut() {
+                    if let (Some(cm), Some(h), crate::online_lobby::MODE_ARENA) = (self.coop_menu.as_mut(), self.maker_game.as_ref(), mode) {
+                        cm.online_seats(&cfg.names, &cfg.colour_ids, &cfg.chars, &cfg.gear);
+                        self.maker.start_online(cm, h);
+                    } else if let Some(cm) = self.coop_menu.as_mut() {
                         cm.start_online(mode, &cfg.names, &cfg.colour_ids, &cfg.chars, &cfg.gear);
                     }
                 }
@@ -1638,6 +1660,41 @@ impl Game {
                     o.ended = Some(format!("Could not load the host's game: {e}"));
                 }
             }
+        }
+    }
+
+    /// Arena Maker: the title is kept while its list is up, and put back
+    /// when the editor is left.
+    fn maker_title(&mut self) {
+        let Some(cm) = self.coop_menu.as_mut() else { return };
+        if cm.end_maker && self.maker.in_place() {
+            if let Some(b) = self.maker_home.as_ref() {
+                match crate::snapshots::decode(b) {
+                    Ok((game, fe)) => {
+                        if let Err(e) = self.boot.restore_keep_cards(&game) {
+                            eprintln!("reforged: arena maker: back to the title: {e}");
+                        }
+                        if let Err(e) = self.fe.load_state(fe) {
+                            eprintln!("reforged: arena maker: graphics state: {e}");
+                        }
+                    }
+                    Err(e) => eprintln!("reforged: arena maker: the title: {e}"),
+                }
+                self.hold_pad = true;
+                self.modern.watch.jumped();
+                self.modern.ch_pic = None;
+                self.maker_home = None;
+                return;
+            }
+            cm.end_maker = false;
+            self.maker.no_way_back();
+        } else if self.maker.up() && cm.maker_up {
+            if self.maker_home.is_none() && self.ticks % 10 == 0 && self.boot.rewind_ready().is_ok() {
+                self.maker_home = self.snapshot_bytes().ok();
+                println!("reforged: arena maker: title kept: {}", self.maker_home.is_some());
+            }
+        } else if !self.maker.in_place() && !cm.assigning() && self.maker_home.is_some() {
+            self.maker_home = None;
         }
     }
 
@@ -1875,6 +1932,7 @@ impl Game {
         let mut open_game_page = false;
         let mut want_thumb = false;
         let mut release_capture = false;
+        let mut maker_capture = false;
         let mut thumb_for = None;
         if let Some(rt) = self.vr_watch.as_ref().and_then(|w| w.take()) {
             self.vr_watch = None;
@@ -1885,7 +1943,7 @@ impl Game {
         if let Some(m) = self.boot.machine() {
             // The game's own menus read the controller in the PS2 layout
             // (Cross / A confirms wherever a preset put the main attack).
-            let state = if menu {
+            let state = if menu || self.maker.up() {
                 let map = std::mem::take(&mut self.gamepads.map);
                 let s = self.gamepads.state();
                 self.gamepads.map = map;
@@ -2045,6 +2103,11 @@ impl Game {
                 println!("reforged: Options chosen: PC settings open in place of the game's screen");
             }
             let (moved, clicked) = self.menus.overlay_input;
+            // Going to the Arena Maker's map: the difficulty is asked when
+            // an arena is played, not when one is made.
+            if self.diff.active && self.maker.loading() {
+                pad.buttons = if tick % 16 < 4 { btn::CROSS } else { 0 };
+            }
             pad.buttons |= self.diff.before_frame(&pad, self.menus.pos, moved, clicked);
             // Co-op from the title: its screen takes the input while open.
             if let Some(cm) = &mut self.coop_menu {
@@ -2057,6 +2120,7 @@ impl Game {
                     endless: self.display.modern.endless_title && local,
                     chapters: self.display.modern.chapter_title && local,
                     trial: self.display.modern.trial_title && local,
+                    maker: self.display.modern.maker_title && local,
                     rush: self.display.modern.boss_rush_title && local,
                 };
                 cm.set_offer(offer, starting);
@@ -2087,9 +2151,49 @@ impl Game {
                 } else {
                     Vec::new()
                 };
+                let mut maker_pad = pad;
                 if cm.before_frame(&pad, self.menus.pos, moved, clicked, self.gamepads.seat2.is_some(), &devs) {
                     pad.buttons = 0;
                     pad.sticks = [0x80; 4];
+                }
+                // A made arena online: the same card on every PC; the
+                // weather is set while the host still has the game alone.
+                if let (Some(h), Some(o)) = (self.maker_game.as_ref(), self.online.as_ref()) {
+                    self.maker.online_frame(h, cm);
+                    if matches!(o.phase, crate::online::Phase::Starting) && self.maker.in_place() {
+                        cm.maker_sky(self.maker.sky());
+                    }
+                }
+                // Arena Maker: its screens over the title and over the
+                // place an arena is made in.
+                if let Some(h) = self.maker_game.as_ref().filter(|_| self.online.is_none()) {
+                    if cm.maker_up && !self.maker.up() && !self.maker.in_place() && !cm.assigning() && !cm.maker_begin {
+                        self.maker.open();
+                    }
+                    let was = self.maker.up();
+                    if self.maker.up() || self.maker.in_place() || cm.assigning() || cm.maker_begin {
+                        self.maker.before_frame(m, h, cm, &mut maker_pad, &devs);
+                        if self.maker.in_place() || self.maker.up() {
+                            pad = maker_pad;
+                        }
+                    }
+                    if self.maker.in_place() {
+                        cm.maker_sky(self.maker.sky());
+                    }
+                    // From the title until the game's own loading screen (or
+                    // the place) is up; the difficulty question stays in view.
+                    let there = crate::arena_editor::arrived(h);
+                    self.maker.there = there;
+                    self.maker.way = self.maker.in_place() && !there && (cm.at_title || self.maker.way);
+                    self.maker.cover = self.maker.way && !self.diff.active && !cm.assigning();
+                    if self.maker.up() && self.controls.captured {
+                        release_capture = true;
+                    }
+                    if was != self.maker.up() {
+                        self.controls.clear();
+                        // Walking off with the mouse in use: it looks around.
+                        maker_capture = !self.maker.up() && self.maker.walking() && !self.maker.by_pad();
+                    }
                 }
                 self.gamepads.assign = if cm.session && self.online.is_none() { cm.chosen } else { None };
                 // Cheats: the title's Cheats line and Disco armour.
@@ -2457,7 +2561,10 @@ impl Game {
         }
         if release_capture {
             self.set_capture(false);
+        } else if maker_capture {
+            self.set_capture(true);
         }
+        self.maker_title();
         if open_game_page {
             self.open_settings(false, 3);
             return;
@@ -3403,9 +3510,14 @@ impl Game {
             }
             self.coop_menu_shown = cm.shown;
         }
+        for (l, canvas, x, y) in self.maker.paint(w, h) {
+            gpu.maker_ui[l].upload(&gpu.rt.device, &gpu.rt.queue, &canvas, x, y);
+        }
+        let (x, y) = self.maker.pointer_px();
+        gpu.maker_ui[crate::arena_editor::LAYERS - 1].place(x, y);
         let lobby_up = lobby_up_of(self.online.as_ref(), &self.lobby_ui);
         if lobby_up {
-            let v = lobby_view_of(self.online.as_ref(), self.coop_menu.as_ref());
+            let v = lobby_view_of(self.online.as_ref(), self.coop_menu.as_ref(), self.maker.for_online.is_some());
             if let Some(canvas) = self.lobby_ui.paint(w, h, &v) {
                 gpu.lobby_ui.upload(&gpu.rt.device, &gpu.rt.queue, &canvas, 0, 0);
             }
@@ -4116,6 +4228,7 @@ impl Game {
                 && !self.title_shown.0
                 && !self.pause_shown
                 && !self.coop_menu_shown
+                && !self.maker.shown.contains(&true)
                 && !self.lobby_shown
                 && self.modern.photo.is_none()
                 && self.toast.is_none()
@@ -4178,6 +4291,7 @@ impl Game {
             || self.title_shown.0
             || self.pause_shown
             || self.coop_menu_shown
+            || self.maker.shown.contains(&true)
             || self.lobby_shown
             || self.modern.photo.is_some();
         if gpu.fg.as_ref().is_some_and(|f| !f.wants_present(fg_picture, fg_plain)) {
@@ -4219,6 +4333,7 @@ impl Game {
         let coop_menu_shown = self.coop_menu_shown
             && !(self.title_shown.0 && self.coop_menu.as_ref().is_some_and(|c| c.word_shown()));
         let title_shown = self.title_shown;
+        let maker_shown = self.maker.shown;
         let pause_alpha = self.pause_screen.as_ref().filter(|_| self.pause_shown).map(|p| p.alpha());
         // A More Modes screen open over the title: the title's own list is
         // not drawn under it (one screen at a time).
@@ -4330,6 +4445,10 @@ impl Game {
             if coop_menu_shown {
                 let size = (gpu.config.width, gpu.config.height);
                 gpu.coop_menu_ui.draw(&gpu.rt.queue, &mut enc, &view, size, 0.0);
+            }
+            for (p, _) in gpu.maker_ui.iter().zip(maker_shown).filter(|(_, on)| *on) {
+                let size = (gpu.config.width, gpu.config.height);
+                p.draw(&gpu.rt.queue, &mut enc, &view, size, 0.0);
             }
             if lobby_shown {
                 let size = (gpu.config.width, gpu.config.height);
@@ -4458,6 +4577,28 @@ impl ApplicationHandler for Game {
                 let typed = if pressed { crate::settings_menu::typed(text.as_deref()) } else { None };
                 if matches!(code, KeyCode::ShiftLeft | KeyCode::ShiftRight) {
                     self.shift = pressed;
+                }
+                if matches!(code, KeyCode::ControlLeft | KeyCode::ControlRight) {
+                    self.ctrl = pressed;
+                }
+                // Arena Maker's screens take the whole keyboard (but the
+                // PC keys).
+                if !self.settings.open && !matches!(code, OPEN_KEY | KeyCode::F7 | KeyCode::F8 | KeyCode::F9 | KeyCode::F11 | crate::bugreport::KEY) {
+                    if self.maker.up() {
+                        if pressed {
+                            self.maker.key(code, typed.as_deref(), self.ctrl, repeat);
+                        } else {
+                            self.controls.release(Input::Key(code));
+                        }
+                        return;
+                    }
+                    if pressed && self.maker.play_key(code, repeat) {
+                        return;
+                    }
+                    // No quick save in a made arena, no quick load over it.
+                    if self.maker.in_place() && matches!(code, KeyCode::F5 | KeyCode::F6) {
+                        return;
+                    }
                 }
                 // The lobby's name / address rows being typed.
                 if pressed && self.lobby_ui.editing.is_some() && !self.settings.open {
@@ -4678,6 +4819,13 @@ impl ApplicationHandler for Game {
                         return;
                     }
                 }
+                if self.maker.up() {
+                    if pressed && self.controls.captured {
+                        self.set_capture(false);
+                    }
+                    self.maker.mouse(button, pressed);
+                    return;
+                }
                 // The online lobby / join form: a left click goes to it,
                 // never to the title's rows underneath.
                 if self.lobby_up() {
@@ -4731,6 +4879,7 @@ impl ApplicationHandler for Game {
                 self.travel_menu.hover(position.x as f32, position.y as f32);
                 self.debug.mouse_moved(position.x as f32, position.y as f32);
                 self.lobby_ui.pointer(Some((position.x as f32, position.y as f32)));
+                self.maker.pointer(position.x as f32, position.y as f32);
                 let mut ctx = Ctx { display: &mut self.display, controls: &mut self.controls, pad: &mut self.gamepads.opts, device: self.device };
                 let fx = self.settings.cursor(Some((position.x as f32, position.y as f32)), &mut ctx);
                 self.apply_settings(fx);
@@ -4759,7 +4908,16 @@ impl ApplicationHandler for Game {
                     self.settings.wheel(y, &mut ctx);
                     return;
                 }
+                if self.maker.up() {
+                    self.maker.wheel(y);
+                    return;
+                }
                 self.controls.wheel(y);
+            }
+            WindowEvent::DroppedFile(p) => {
+                if let Some(t) = self.maker.dropped(&p) {
+                    self.say(t);
+                }
             }
             WindowEvent::Focused(false) => {
                 self.set_capture(false);
@@ -5316,7 +5474,7 @@ fn lobby_up_of(online: Option<&crate::online::Online>, ui: &crate::online_lobby:
 }
 
 /// What the lobby screen shows.
-fn lobby_view_of(online: Option<&crate::online::Online>, cm: Option<&crate::coop_menu::CoopMenu>) -> crate::online_lobby::View {
+fn lobby_view_of(online: Option<&crate::online::Online>, cm: Option<&crate::coop_menu::CoopMenu>, arena: bool) -> crate::online_lobby::View {
     use crate::online::Phase;
     let mut v = crate::online_lobby::View::default();
     let Some(o) = online else { return v };
@@ -5327,7 +5485,7 @@ fn lobby_view_of(online: Option<&crate::online::Online>, cm: Option<&crate::coop
     }
     v.mode = o.lobby.mode;
     let at_title = cm.is_some_and(|c| c.at_title);
-    v.modes = [at_title, at_title, at_title, !at_title];
+    v.modes = [at_title, at_title, at_title, !at_title, at_title && arena];
     v.starting = o.lobby.starting || !matches!(o.phase, Phase::Lobby | Phase::Connecting(_));
     let n = o.seated();
     v.status = match &o.phase {

@@ -54,7 +54,24 @@ pub struct Canvas {
     px: Vec<[f32; 4]>,
 }
 
+fn cores() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 16)
+}
+
 impl Canvas {
+    /// The same picture, copied by several cores (a whole 4K screen is
+    /// 130 MB here).
+    pub fn copy(&self) -> Canvas {
+        let mut c = Canvas::new(self.w, self.h);
+        let n = self.px.len().div_ceil(cores()).max(1);
+        std::thread::scope(|t| {
+            for (o, p) in c.px.chunks_mut(n).zip(self.px.chunks(n)) {
+                t.spawn(move || o.copy_from_slice(p));
+            }
+        });
+        c
+    }
+
     pub fn new(w: u32, h: u32) -> Canvas {
         Canvas { w: w.max(1), h: h.max(1), px: vec![[0.0; 4]; (w.max(1) * h.max(1)) as usize] }
     }
@@ -96,6 +113,28 @@ impl Canvas {
                 self.blend(px, py, f(u, v), cx * cy);
             }
         }
+    }
+
+    /// Every pixel from `f(u, v)` (0..1 across and down), rows shared out
+    /// over the processor's cores: for pictures worked out per pixel.
+    pub fn fill_with(&mut self, f: impl Fn(f32, f32) -> Rgba + Sync) {
+        let (w, h) = (self.w as usize, self.h as usize);
+        if w == 0 || h == 0 {
+            return;
+        }
+        let rows = h.div_ceil(cores());
+        std::thread::scope(|t| {
+            for (k, part) in self.px.chunks_mut(rows * w).enumerate() {
+                let f = &f;
+                t.spawn(move || {
+                    for (i, p) in part.iter_mut().enumerate() {
+                        let (x, y) = (i % w, k * rows + i / w);
+                        let c = f((x as f32 + 0.5) / w as f32, (y as f32 + 0.5) / h as f32);
+                        *p = [c[0] * c[3], c[1] * c[3], c[2] * c[3], c[3]];
+                    }
+                });
+            }
+        });
     }
 
     /// A rectangle outline `t` thick, inside the given bounds.
@@ -367,10 +406,26 @@ impl Canvas {
 
     /// Premultiplied RGBA8 bytes for upload.
     pub fn bytes(&self) -> Vec<u8> {
-        self.px
-            .iter()
-            .flat_map(|p| p.map(|v| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8))
-            .collect()
+        let mut out = vec![0u8; self.px.len() * 4];
+        let turn = |o: &mut [u8], px: &[[f32; 4]]| {
+            for (o, p) in o.chunks_exact_mut(4).zip(px) {
+                for (o, v) in o.iter_mut().zip(p) {
+                    *o = (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                }
+            }
+        };
+        // Big ones (a whole 4K screen) are shared out over the cores.
+        if self.px.len() < 1 << 18 {
+            turn(&mut out, &self.px);
+        } else {
+            let n = self.px.len().div_ceil(cores());
+            std::thread::scope(|t| {
+                for (o, p) in out.chunks_mut(n * 4).zip(self.px.chunks(n)) {
+                    t.spawn(move || turn(o, p));
+                }
+            });
+        }
+        out
     }
 
     /// Straight-alpha RGBA8 (for saving pictures).
