@@ -599,6 +599,18 @@ impl Renderer {
     /// on the first frame of play. Driver work only: no picture or game
     /// state changes. `SOR_RT_PREWARM=0`: off.
     pub fn prewarm(&mut self) {
+        self.prewarm_when("during the load");
+    }
+
+    /// At boot, as the render thread's first job (before the first title
+    /// frame): the same as [`Self::prewarm`] when DLSS or Ray Reconstruction
+    /// is set, so the first load no longer waits for NGX; the load-time
+    /// prewarm then finds it started and does nothing. `SOR_RT_PREWARM=0`: off.
+    pub fn prewarm_boot(&mut self) {
+        self.prewarm_when("at boot");
+    }
+
+    fn prewarm_when(&mut self, when: &str) {
         if std::env::var("SOR_RT_PREWARM").is_ok_and(|v| v.trim() == "0") {
             return;
         }
@@ -620,7 +632,7 @@ impl Renderer {
             }
         }
         if !did.is_empty() {
-            eprintln!("prewarm: {} started during the load in {:.1} ms", did.join(" and "), t0.elapsed().as_secs_f64() * 1000.0);
+            eprintln!("prewarm: {} started {when} in {:.1} ms", did.join(" and "), t0.elapsed().as_secs_f64() * 1000.0);
         }
     }
 

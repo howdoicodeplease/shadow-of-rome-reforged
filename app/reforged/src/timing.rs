@@ -357,7 +357,7 @@ impl Timing {
         let parts = std::mem::replace(&mut self.tick_parts, [Duration::ZERO; PARTS]);
         let limit = self.slow_ms?;
         // Taken every frame, so a slow one names only its own.
-        let (render, hle) = if self.slow_extras { (sor_render::slowest_render_frame(), sor_platform::hle_stats::take()) } else { (None, String::new()) };
+        let (render, hle, jobs) = if self.slow_extras { (sor_render::slowest_render_frame(), sor_platform::hle_stats::take(), sor_render::thread::take_slow_jobs()) } else { (None, String::new(), String::new()) };
         if ms <= limit {
             return None;
         }
@@ -379,6 +379,9 @@ impl Timing {
         }
         if !hle.is_empty() {
             line += &format!(" | game asked:{hle}");
+        }
+        if !jobs.is_empty() {
+            line += &format!(" | render jobs:{jobs}");
         }
         Some(line)
     }

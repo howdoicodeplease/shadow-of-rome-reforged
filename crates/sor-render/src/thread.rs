@@ -14,7 +14,42 @@ use std::time::{Duration, Instant};
 
 use crate::Renderer;
 
-type Job = Box<dyn FnOnce(&mut Renderer) + Send>;
+type Job = (Box<dyn FnOnce(&mut Renderer) + Send>, &'static std::panic::Location<'static>);
+
+/// `SOR_PERF_SLOW_MS`: every render-thread job's time by where it was
+/// sent from (`run`/`call`'s caller), kept until `take_slow_jobs`.
+static JOB_TIMES: std::sync::Mutex<Vec<(&'static std::panic::Location<'static>, u32, Duration, Duration)>> = std::sync::Mutex::new(Vec::new());
+
+fn slow_jobs_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("SOR_PERF_SLOW_MS").is_some())
+}
+
+fn note_job(at: &'static std::panic::Location<'static>, d: Duration) {
+    let mut v = JOB_TIMES.lock().unwrap_or_else(|e| e.into_inner());
+    match v.iter_mut().find(|e| std::ptr::eq(e.0, at)) {
+        Some(e) => {
+            e.1 += 1;
+            e.2 += d;
+            e.3 = e.3.max(d);
+        }
+        None => v.push((at, 1, d, d)),
+    }
+}
+
+/// The render-thread jobs since the last call that took 2 ms or more in all,
+/// slowest first: `file:line xN total (worst)` (`SOR_PERF_SLOW_MS`).
+pub fn take_slow_jobs() -> String {
+    let mut v = std::mem::take(&mut *JOB_TIMES.lock().unwrap_or_else(|e| e.into_inner()));
+    v.sort_by(|a, b| b.2.cmp(&a.2));
+    let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+    let mut out = String::new();
+    for (at, n, total, worst) in v.iter().filter(|e| e.2 >= Duration::from_millis(2)).take(6) {
+        let file = at.file().rsplit(['/', '\\']).next().unwrap_or(at.file());
+        out += &format!(" {file}:{} x{n} {:.1} ({:.1});", at.line(), ms(*total), ms(*worst));
+    }
+    out
+}
 
 /// Owns a [`Renderer`] on a thread. Dropping it stops the thread.
 pub struct RenderThread {
@@ -78,11 +113,16 @@ impl RenderThread {
             .name("sor-render".into())
             .spawn(move || {
                 let mut r = renderer;
-                while let Ok(job) = rx.recv() {
+                let watch = slow_jobs_on();
+                while let Ok((job, at)) = rx.recv() {
                     let t0 = Instant::now();
                     job(&mut r);
+                    let d = t0.elapsed();
+                    if watch {
+                        note_job(at, d);
+                    }
                     left.fetch_sub(1, Ordering::AcqRel);
-                    let _ = done_tx.try_send(t0.elapsed());
+                    let _ = done_tx.try_send(d);
                 }
                 r
             })
@@ -100,10 +140,12 @@ impl RenderThread {
 
     /// Runs `f` on the render thread after everything sent before it.
     /// Blocks only while a job is already waiting behind the running one.
+    #[track_caller]
     pub fn run(&mut self, f: impl FnOnce(&mut Renderer) + Send + 'static) {
+        let at = std::panic::Location::caller();
         if let Some(tx) = &self.jobs {
             self.pending.fetch_add(1, Ordering::AcqRel);
-            if tx.send(Box::new(f)).is_ok() {
+            if tx.send((Box::new(f), at)).is_ok() {
                 self.queued += 1;
             } else {
                 self.pending.fetch_sub(1, Ordering::AcqRel);
@@ -113,6 +155,7 @@ impl RenderThread {
 
     /// Runs `f` on the render thread and waits for its result (for rare
     /// calls such as reading settings or screenshots).
+    #[track_caller]
     pub fn call<T: Send + 'static>(&mut self, f: impl FnOnce(&mut Renderer) -> T + Send + 'static) -> Option<T> {
         let (tx, rx) = sync_channel(1);
         self.run(move |r| {
@@ -175,18 +218,36 @@ pub struct Remote {
 impl Remote {
     /// Runs `f` on the render thread and waits for its result; `None` when
     /// the render thread is gone.
+    #[track_caller]
     pub fn call<T: Send + 'static>(&self, f: impl FnOnce(&mut Renderer) -> T + Send + 'static) -> Option<T> {
         let (tx, rx) = sync_channel(1);
+        let at = std::panic::Location::caller();
         {
             let jobs = self.jobs.upgrade()?;
             self.pending.fetch_add(1, Ordering::AcqRel);
-            if jobs.send(Box::new(move |r: &mut Renderer| {
+            let job: Box<dyn FnOnce(&mut Renderer) + Send> = Box::new(move |r: &mut Renderer| {
                 let _ = tx.send(f(r));
-            })).is_err() {
+            });
+            if jobs.send((job, at)).is_err() {
                 self.pending.fetch_sub(1, Ordering::AcqRel);
                 return None;
             }
         }
         rx.recv().ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slow_jobs_list_by_caller_and_clear() {
+        let a = std::panic::Location::caller();
+        note_job(a, Duration::from_millis(3));
+        note_job(a, Duration::from_millis(5));
+        let line = take_slow_jobs();
+        assert!(line.contains("thread.rs:") && line.contains(" x2 8.0 (5.0);"), "{line}");
+        assert!(take_slow_jobs().is_empty());
     }
 }

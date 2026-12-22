@@ -176,6 +176,7 @@ struct Gpu {
 impl Gpu {
     /// Changes a renderer setting (in order with the frames) and reads the
     /// settings back for picture placement.
+    #[track_caller]
     fn set(&mut self, f: impl FnOnce(&mut Renderer) + Send + 'static) {
         let _busy = crate::bootlog::open().then(|| crate::bootlog::Busy::new("a renderer setting (waits for the render thread)"));
         if let Some(s) = self.rt.call(move |r| {
@@ -1046,8 +1047,11 @@ impl Game {
             }
         }
         let settings = renderer.settings();
-        let rt = RenderThread::new(renderer);
+        let mut rt = RenderThread::new(renderer);
         crate::bootlog::mark("render thread started");
+        // NGX (DLSS, Ray Reconstruction) starts now, before the first title
+        // frame, not during the first load (1.4-1.6 s there, Dec 22).
+        rt.run(|r| r.prewarm_boot());
         if let (Some(x), Some(remote)) = (xr, rt.remote()) {
             let m = &self.display.modern;
             match crate::vr::VrRunner::start(x, rt.device.clone(), remote, m) {
