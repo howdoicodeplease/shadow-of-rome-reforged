@@ -228,3 +228,60 @@ impl Drop for Watch {
 pub fn take_slowest() -> Option<String> {
     SLOWEST.lock().unwrap_or_else(|e| e.into_inner()).take().map(|(_, l)| l)
 }
+
+/// The slowest `Renderer::add_native` since `take_add_native` (ms, its line).
+static SLOW_ADD: std::sync::Mutex<Option<(f64, String)>> = std::sync::Mutex::new(None);
+
+/// Times `Renderer::add_native`'s parts (`SOR_PERF_SLOW_MS`): model meshes,
+/// level meshes, held textures, forget; with the frame's counts.
+pub(crate) struct AddNative {
+    t: Option<(Instant, Instant)>,
+    parts: [f64; 4],
+    what: String,
+}
+
+impl AddNative {
+    pub(crate) fn start(f: &sor_native::NativeFrame) -> Self {
+        if !on() {
+            return AddNative { t: None, parts: [0.0; 4], what: String::new() };
+        }
+        let tex_kb: usize = f.textures.iter().map(|t| t.texels.len() * 4).sum::<usize>() / 1024;
+        let what = format!(
+            "frame {}: {} meshes, {} level meshes, {} textures {} KB, {} forget",
+            f.frame,
+            f.uploads.len(),
+            f.stage_uploads.len(),
+            f.textures.len(),
+            tex_kb,
+            f.forget.len()
+        );
+        let now = Instant::now();
+        AddNative { t: Some((now, now)), parts: [0.0; 4], what }
+    }
+
+    pub(crate) fn lap(&mut self, i: usize) {
+        if let Some((_, last)) = &mut self.t {
+            let now = Instant::now();
+            self.parts[i] += (now - *last).as_secs_f64() * 1000.0;
+            *last = now;
+        }
+    }
+
+    pub(crate) fn done(self) {
+        let Some((t0, _)) = self.t else { return };
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        if ms < 2.0 {
+            return;
+        }
+        let [m, l, t, g] = self.parts;
+        let line = format!("add native {ms:.1} ms ({}): meshes {m:.1} level {l:.1} textures {t:.1} forget {g:.1}", self.what);
+        let mut s = SLOW_ADD.lock().unwrap_or_else(|e| e.into_inner());
+        if s.as_ref().is_none_or(|(w, _)| ms > *w) {
+            *s = Some((ms, line));
+        }
+    }
+}
+
+pub fn take_add_native() -> Option<String> {
+    SLOW_ADD.lock().unwrap_or_else(|e| e.into_inner()).take().map(|(_, l)| l)
+}

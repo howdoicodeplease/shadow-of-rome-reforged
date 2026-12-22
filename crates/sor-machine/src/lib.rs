@@ -20,6 +20,7 @@
 #![forbid(unsafe_code)]
 
 pub mod blood_limit;
+pub mod slow_parts;
 pub mod fades;
 pub mod comfort;
 pub mod subtitles;
@@ -1274,6 +1275,12 @@ impl Ctx {
                 let quiet = self.quiet_reads;
                 let item = match self.movie_from_decoder(addr, int) {
                     Some(item) => Some(item),
+                    None if slow_parts::on() => {
+                        let t = std::time::Instant::now();
+                        let item = build(self, int);
+                        slow_parts::add(hook.system.name(), t.elapsed());
+                        item
+                    }
                     None => build(self, int),
                 };
                 self.quiet_reads = quiet;
@@ -1326,6 +1333,8 @@ impl Ctx {
         // Built after the call: its reads see what the call left. They do
         // not count towards spin detection (see `native_begin`).
         let seen = c.seen.clone();
+        let system = c.active_system();
+        let t_built = slow_parts::on().then(std::time::Instant::now);
         let quiet = self.quiet_reads;
         let built = post(self, &args, &seen);
         let need = match (built.as_ref(), self.m().native.as_mut()) {
@@ -1336,6 +1345,9 @@ impl Ctx {
             c.trace_built(addr, &args, built.as_ref(), need.len());
         }
         let uploads: Vec<_> = need.iter().map(|s| (s.key, native::load_mesh(self, s))).collect();
+        if let (Some(t), Some(sys)) = (t_built, system) {
+            slow_parts::add(sys.name(), t.elapsed());
+        }
         self.quiet_reads = quiet;
         if let Some(c) = self.m().native.as_mut() {
             c.end_built(addr, dma, built, uploads);
@@ -2480,9 +2492,11 @@ impl Boot {
             log: std::mem::take(&mut m.log),
             native: m.native.as_mut().map(|c| {
                 c.keep_bodies(&m.ram);
-                let mut out = c.take_frame(frames);
-                native::late_camera(&mut out.0, &mut m.ram);
-                out
+                slow_parts::time("take frame", || {
+                    let mut out = c.take_frame(frames);
+                    native::late_camera(&mut out.0, &mut m.ram);
+                    out
+                })
             }),
         };
         // Effect animation frames sent this frame go out after its draws:

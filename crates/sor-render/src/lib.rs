@@ -61,6 +61,12 @@ pub use native_rt::{RT_LEVELS, RT_STYLES};
 pub fn slowest_render_frame() -> Option<String> {
     prof::take_slowest()
 }
+
+/// `SOR_PERF_SLOW_MS`: the slowest `add_native` since the last call (its
+/// parts and what the frame carried), when it took 2 ms or more.
+pub fn slowest_add_native() -> Option<String> {
+    prof::take_add_native()
+}
 pub use native_rt::{dynamic_lights_mode, DYN_LIGHTS};
 pub use native_rt::RT_EFFECT_MODES;
 pub use embers::{embers_on, fire_flicker_on, stable_lights_on};
@@ -4670,9 +4676,7 @@ impl Renderer {
     pub fn add_native_uploads(&mut self, mut f: sor_native::NativeFrame) {
         self.native_uploads(&mut f.uploads);
         self.native_stage_uploads(&mut f.stage_uploads);
-        for t in f.textures.drain(..) {
-            self.scene.held.insert(t.id, std::sync::Arc::new(t));
-        }
+        self.hold_textures(&mut f.textures);
         if !f.forget.is_empty() {
             self.forget_wait.push((f.frame, std::mem::take(&mut f.forget)));
         }
@@ -4701,12 +4705,29 @@ impl Renderer {
         }
     }
 
-    pub fn add_native(&mut self, mut f: sor_native::NativeFrame) {
-        self.native_uploads(&mut f.uploads);
-        self.native_stage_uploads(&mut f.stage_uploads);
-        for t in f.textures.drain(..) {
+    /// Keeps a native frame's own textures (the detailed crowd's). One
+    /// already held is kept as it is: the id is the texels' hash, and the
+    /// crowd sends each again every 10 s for replays.
+    /// `SOR_CROWD_RESEND_SPREAD=0`: replaced each time (the old way).
+    fn hold_textures(&mut self, textures: &mut Vec<sor_native::crowd::Texture>) {
+        static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let keep = *KEEP.get_or_init(|| std::env::var("SOR_CROWD_RESEND_SPREAD").map_or(true, |v| v.trim() != "0"));
+        for t in textures.drain(..) {
+            if keep && self.scene.held.contains_key(&t.id) {
+                continue;
+            }
             self.scene.held.insert(t.id, std::sync::Arc::new(t));
         }
+    }
+
+    pub fn add_native(&mut self, mut f: sor_native::NativeFrame) {
+        let mut w = prof::AddNative::start(&f);
+        self.native_uploads(&mut f.uploads);
+        w.lap(0);
+        self.native_stage_uploads(&mut f.stage_uploads);
+        w.lap(1);
+        self.hold_textures(&mut f.textures);
+        w.lap(2);
         if !f.forget.is_empty() {
             self.forget_wait.push((f.frame, std::mem::take(&mut f.forget)));
         }
@@ -4715,6 +4736,8 @@ impl Renderer {
             self.native.pop_first();
         }
         self.flush_forget();
+        w.lap(3);
+        w.done();
     }
 
     /// The frame's commands with each native 2D list's draws after its

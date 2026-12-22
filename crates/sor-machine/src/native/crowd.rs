@@ -200,6 +200,28 @@ pub struct CrowdPass {
     crowd_tex: HashSet<u64>,
 }
 
+/// Sends the resend's meshes and textures a few a frame over the whole`n/// [`tune::RESEND`] window instead of all in one frame (that frame cost the
+/// game thread 15-30 ms and the render thread 130 ms of uploads every 10 s
+/// in the arena, Dec 22). Each still goes out once per window, so a
+/// recording or replay starting mid-way has them as before.
+/// `SOR_CROWD_RESEND_SPREAD=0`: all at once (the old way).
+fn resend_spread() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOR_CROWD_RESEND_SPREAD").map_or(true, |v| v.trim() != "0"))
+}
+
+/// The frame of the [`tune::RESEND`] window (`now % RESEND`) item `i` of `n`
+/// goes out in: spread evenly over the window.
+fn texture_slot(i: usize, n: usize) -> u64 {
+    (i as u64 * tune::RESEND) / n.max(1) as u64
+}
+
+/// The frame of the window a mesh goes out in, from its key.
+fn mesh_slot(k: MeshKey) -> u64 {
+    let h = (u64::from(k.addr) ^ (u64::from(k.generation) << 32)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    (h >> 32) % tune::RESEND
+}
+
 /// One card's spectators joined in one mesh: whose meshes (by person,
 /// each with its joints after the ones before) and their last pose.
 struct CardMesh {
@@ -590,8 +612,14 @@ impl CrowdPass {
         }
         let Some(eye) = cr::eye(&rd.camera.wc) else { return };
 
-        // Meshes and textures: once, then again now and then.
-        if self.sent.is_none_or(|f| f + tune::RESEND <= now) {
+        // Meshes and textures: once, then again now and then (a few a
+        // frame, `resend_spread`).
+        let spread = resend_spread() && self.sent.is_some();
+        let slot = now % tune::RESEND;
+        if spread {
+            let n = ready.textures.len();
+            frame.textures.extend(ready.textures.iter().enumerate().filter(|(i, _)| texture_slot(*i, n) == slot).map(|(_, t)| t.clone()));
+        } else if self.sent.is_none_or(|f| f + tune::RESEND <= now) {
             self.sent = Some(now);
             self.card_sent.clear();
             frame.textures.extend(ready.textures.iter().cloned());
@@ -670,10 +698,10 @@ impl CrowdPass {
             });
             let mut firsts = firsts;
             firsts.sort();
-            if flat.cards != firsts {
+            if flat.cards != firsts || (spread && mesh_slot(flat.key) == slot) {
                 // Never replace a mesh under a key in use: older frames
                 // still draw the old cut.
-                if mesh_forget() && !flat.cards.is_empty() {
+                if mesh_forget() && !flat.cards.is_empty() && flat.cards != firsts {
                     self.gone.push(flat.key);
                     self.next_flat += 1;
                     flat.key = MeshKey { addr: FLAT_ADDR | (self.next_flat & 0xffff), generation: FLAT_GEN ^ (self.next_flat >> 16) };
@@ -841,7 +869,7 @@ impl CrowdPass {
                 cm.joints.clear();
                 frame.uploads.push((cm.key, card_mesh(&ready, &cm.picks)));
                 self.card_sent.insert(cm.key);
-            } else if self.card_sent.insert(cm.key) {
+            } else if self.card_sent.insert(cm.key) || (spread && mesh_slot(cm.key) == slot) {
                 // Again after a resend (for replays).
                 frame.uploads.push((cm.key, card_mesh(&ready, &cm.picks)));
             }
@@ -903,6 +931,26 @@ impl CrowdPass {
 mod tests {
     use super::*;
 
+    #[test]
+    fn spread_resend_sends_each_once_per_window() {
+        for n in [1usize, 7, 64, 600, 1500] {
+            let mut sent = vec![0u32; n];
+            for now in 1000..1000 + tune::RESEND {
+                for (i, c) in sent.iter_mut().enumerate() {
+                    if texture_slot(i, n) == now % tune::RESEND {
+                        *c += 1;
+                    }
+                }
+            }
+            assert!(sent.iter().all(|&c| c == 1), "n {n}");
+        }
+        // The resend no longer lands all in one frame.
+        let busiest = (0..tune::RESEND).map(|s| (0..64).filter(|&i| texture_slot(i, 64) == s).count()).max();
+        assert_eq!(busiest, Some(1));
+        let slots: HashSet<u64> = (0..200u32).map(|a| mesh_slot(MeshKey { addr: 0x0c00_0000 | a, generation: 7 })).collect();
+        assert!(slots.iter().all(|&s| s < tune::RESEND));
+        assert!(slots.len() > 150, "card meshes spread over the window: {}", slots.len());
+    }
     #[test]
     fn inverse_round_trips() {
         let m = cr::mul(&cr::translate([3.0, -2.0, 7.0]), &cr::mul(&cr::rot(1, 0.7), &cr::scale(2.0)));

@@ -357,7 +357,17 @@ impl Timing {
         let parts = std::mem::replace(&mut self.tick_parts, [Duration::ZERO; PARTS]);
         let limit = self.slow_ms?;
         // Taken every frame, so a slow one names only its own.
-        let (render, hle, jobs) = if self.slow_extras { (sor_render::slowest_render_frame(), sor_platform::hle_stats::take(), sor_render::thread::take_slow_jobs()) } else { (None, String::new(), String::new()) };
+        let (render, hle, jobs, add, sim) = if self.slow_extras {
+            (
+                sor_render::slowest_render_frame(),
+                sor_platform::hle_stats::take(),
+                sor_render::thread::take_slow_jobs(),
+                sor_render::slowest_add_native(),
+                sor_machine::slow_parts::take(),
+            )
+        } else {
+            (None, String::new(), String::new(), None, String::new())
+        };
         if ms <= limit {
             return None;
         }
@@ -382,6 +392,12 @@ impl Timing {
         }
         if !jobs.is_empty() {
             line += &format!(" | render jobs:{jobs}");
+        }
+        if !sim.is_empty() {
+            line += &format!(" | sim parts:{sim} (the rest of sim: game code, guest threads)");
+        }
+        if let Some(a) = add {
+            line += &format!(" | {a}");
         }
         Some(line)
     }

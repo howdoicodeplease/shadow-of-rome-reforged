@@ -516,6 +516,11 @@ impl Capture {
 
     /// The post-call builder to run now, when the return from `addr` ends
     /// the active hooked call and it has one.
+    /// The system of the hooked call being captured.
+    pub fn active_system(&self) -> Option<sor_native::System> {
+        self.active.as_ref().map(|a| a.hook.system)
+    }
+
     pub fn post_due(&self, addr: u32) -> Option<(PostBuilder, Vec<u64>)> {
         let a = self.active.as_ref()?;
         if a.hook.addr != addr || a.depth > 0 {
@@ -595,15 +600,16 @@ impl Capture {
     pub fn keep_bodies(&mut self, ram: &crate::mem::Ram) {
         if self.switches.any() {
             // Cloth first, so kept bodies keep their simulated clothes.
-            self.cloth.apply(&mut self.items, ram);
-            self.bodies.apply(&mut self.items, ram);
-            self.crowd.apply(&mut self.items, ram);
+            use crate::slow_parts::time;
+            time("cloth", || self.cloth.apply(&mut self.items, ram));
+            time("bodies", || self.bodies.apply(&mut self.items, ram));
+            time("crowd", || self.crowd.apply(&mut self.items, ram));
             if lights::enabled() {
                 let log = std::env::var_os("SOR_LIGHTS_LOG").is_some() && self.frame % 120 == 0;
-                self.items.lights = lights::read(ram, log);
+                self.items.lights = time("lights", || lights::read(ram, log));
             }
             if blood::enabled() {
-                self.items.blood = blood::read(ram);
+                self.items.blood = time("blood", || blood::read(ram));
             }
         }
     }
