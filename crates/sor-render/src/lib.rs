@@ -2041,6 +2041,7 @@ impl Renderer {
                     }
                     if let Some(slot) = reads {
                         self.flush(&mut enc, &mut b);
+                        self.pc.reads_swapped = false;
                         self.pc_copy_swap(slot);
                     }
                     self.art_now = None;
@@ -2427,8 +2428,11 @@ impl Renderer {
         // height. Growing it to the GS path's 512 lines here (the clamp
         // draw of an unclamped picture did, in arena fights) made the
         // resolve see a 512-line picture: TAA/DLSS dropped out for those
-        // frames. `SOR_PC_AA_GROW=1` = old.
-        if self.pc.aa_swapped && self.pc.layout.is_some_and(|l| l.scene == key) && !pc_aa_grow_old() {
+        // frames. The same while it stands there for a draw that copies the
+        // frame aside (`pc_reads_swap`): the arena's knock-down blur grew it
+        // every tick, and the scene was black behind the HUD until the blur
+        // was over. `SOR_PC_AA_GROW=1` = old.
+        if (self.pc.aa_swapped || self.pc.reads_swapped) && self.pc.layout.is_some_and(|l| l.scene == key) && !pc_aa_grow_old() {
             if let Some(t) = self.targets.get_mut(&key) {
                 t.last_used = frame;
                 return key;

@@ -155,6 +155,9 @@ pub(crate) struct PcFrame {
     pub frame_copy: Option<Command>,
     /// The picture stands in the back buffer's place for the display copy.
     pub aa_swapped: bool,
+    /// The picture stands in the back buffer's place for a draw that reads
+    /// it (`pc_reads_swap`).
+    pub reads_swapped: bool,
     /// This tick's display copy has run (`pc_on_copy`). Until then the
     /// tick draws into the slot the copy will make current (`pc_draw_slot`).
     pub tick_copied: bool,
@@ -913,6 +916,7 @@ impl Renderer {
         let slot = if self.pc.reads_prev.contains(&i) && !self.pc.tick_copied { self.pc.slot } else { self.pc_draw_slot() };
         self.flush(enc, b);
         let ok = self.pc_copy_swap(slot);
+        self.pc.reads_swapped = ok;
         if std::env::var_os("SOR_PC_DEBUG").is_some() {
             let l = self.pc.layout;
             let sz = |k: u32| self.targets.get(&k).map(|t| (t.width, t.height, t.tex.width(), t.tex.height()));
