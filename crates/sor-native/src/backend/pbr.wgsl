@@ -5,6 +5,11 @@
 // file is the specification and `tests/pbr_gpu.rs` checks the two against
 // each other.
 
+// Areas with real lights (`rt::relight`): the faint light characters always
+// get, so that they still stand out in the dark (the game lights them
+// everywhere).
+const ROOM_FIGURE_FILL: f32 = 0.06;
+
 const PBR_PI: f32 = 3.14159265358979;
 const PBR_MIN_ROUGHNESS: f32 = 0.045;
 

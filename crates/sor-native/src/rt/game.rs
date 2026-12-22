@@ -47,6 +47,8 @@ use crate::reference;
 
 #[path = "dynlights.rs"]
 pub mod dynlights;
+#[path = "level_dump.rs"]
+mod dump;
 
 /// How strongly each traced term changes the picture. `SOR_RT_TUNE` can
 /// override them for tuning: `sun=0.6,ao=0.85,...`.
@@ -477,6 +479,8 @@ const KEY_SHINY: u64 = 0xc2b2_ae3d_27d4_eb4f;
 /// A level mesh split by texture group, in its own space.
 struct StageGeo {
     groups: Vec<StageGroup>,
+    /// The prepass vertices, kept only for a level dump ([`dump`]).
+    kept: Vec<PreVertex>,
     vbuf: Buffer,
     /// The path tracer's prepass vertices ([`PtVertex`], same order), made
     /// the first time path tracing draws the mesh.
@@ -487,11 +491,37 @@ struct StageGroup {
     /// Range of the group's prepass vertices in `StageGeo::vbuf`.
     first: u32,
     count: u32,
+    /// How many of them are not evenly lit bright faces ([`stage_tris`]).
+    shaded: u32,
     /// Static mesh key in the scene (0 = nothing to trace).
     key: u64,
     /// Bounds in the mesh's own space (sky domes are skipped).
     lo: [f32; 3],
     hi: [f32; 3],
+}
+
+/// One prepass draw of a level group, or of its last vertices from `skip` on.
+#[derive(Clone, Copy)]
+struct StageCall {
+    draw: u32,
+    mesh: MeshKey,
+    group: usize,
+    skip: u32,
+    count: u32,
+}
+
+/// The least stored light of a window pane (0x80 = 1.0).
+const PANE_LIGHT: u8 = 100;
+
+/// The triangles of group `g`, those lit brightly and evenly at the end, and
+/// how many those are: a window pane has no shading, the wall round it has.
+fn stage_tris<'a>(mesh: &'a StageMesh, strip: &[(u32, u32)], g: u32) -> (Vec<[&'a crate::items::StageVertex; 3]>, usize) {
+    let tris = strip.iter().filter(|(gg, _)| *gg == g).map(|&(_, i)| [2, 1, 0].map(|k| &mesh.vertices[i as usize - k]));
+    let light = |v: &crate::items::StageVertex| [v.rgbf[0], v.rgbf[1], v.rgbf[2]];
+    let (flat, mut all): (Vec<_>, Vec<_>) = tris.partition(|t| t[0].rgbf[1] >= PANE_LIGHT && t.iter().all(|v| light(v) == light(t[0])));
+    let n = flat.len();
+    all.extend(flat);
+    (all, n)
 }
 
 /// A model mesh's triangle list (cached per mesh).
@@ -732,7 +762,7 @@ struct Frame {
     lights: Vec<RtLight>,
     ambient: [f32; 3],
     draws: Vec<PreDraw>,
-    stage_calls: Vec<(u32, MeshKey, usize)>,
+    stage_calls: Vec<StageCall>,
     model_calls: Vec<(u32, u32, u32)>,
     /// Crowd people: (draw slot, first vertex, first index, count) in the
     /// bank pool.
@@ -2020,6 +2050,7 @@ impl GameRt {
         }
         let Some(mesh) = self.stage_src.get(&key) else { return false };
         let strip = reference::stage_strip(mesh);
+        let paint = self.relight.is_some_and(|a| a.paint);
         let mut pre: Vec<PreVertex> = Vec::new();
         let mut groups = Vec::with_capacity(mesh.groups.len());
         for g in 0..mesh.groups.len() as u32 {
@@ -2027,15 +2058,20 @@ impl GameRt {
             let mut verts: Vec<RtVertex> = Vec::new();
             let mut lo = [f32::MAX; 3];
             let mut hi = [f32::MIN; 3];
-            for &(_, i) in strip.iter().filter(|(gg, _)| *gg == g) {
-                let vs = [&mesh.vertices[i as usize - 2], &mesh.vertices[i as usize - 1], &mesh.vertices[i as usize]];
+            let (tris, flat) = stage_tris(mesh, &strip, g);
+            for vs in tris {
                 let n = normalize(cross(sub(vs[1].pos, vs[0].pos), sub(vs[2].pos, vs[0].pos)));
                 for v in vs {
                     let uv = [v.uv[0] as f32 / 4096.0, v.uv[1] as f32 / 4096.0];
                     // Baked light: 0x80 = 1.0 on the PS2.
                     let c = |x: u8| ((x as u32 * 2).min(255)) as u8;
                     verts.push(RtVertex::new(v.pos, n, uv, [c(v.rgbf[0]), c(v.rgbf[1]), c(v.rgbf[2]), 255]));
-                    pre.push(PreVertex { pos: v.pos, normal: n, uv, color: [v.rgbf[0], v.rgbf[1], v.rgbf[2], 255] });
+                    let mut light = [v.rgbf[0], v.rgbf[1], v.rgbf[2], 255];
+                    if paint {
+                        // Only its brightness is light.
+                        light[..3].fill(v.rgbf[0].max(v.rgbf[1]).max(v.rgbf[2]));
+                    }
+                    pre.push(PreVertex { pos: v.pos, normal: n, uv, color: light });
                     for k in 0..3 {
                         lo[k] = lo[k].min(v.pos[k]);
                         hi[k] = hi[k].max(v.pos[k]);
@@ -2062,6 +2098,7 @@ impl GameRt {
             groups.push(StageGroup {
                 first,
                 count,
+                shaded: count - 3 * flat as u32,
                 key: skey,
                 lo,
                 hi,
@@ -2071,7 +2108,7 @@ impl GameRt {
         if !pre.is_empty() {
             gpu.write_buffer(vbuf, 0, bytemuck::cast_slice(&pre));
         }
-        self.stages.insert(key, StageGeo { groups, vbuf, pt_vbuf: None });
+        self.stages.insert(key, StageGeo { groups, kept: if dump::wanted() { pre } else { Vec::new() }, vbuf, pt_vbuf: None });
         true
     }
 
@@ -2239,9 +2276,9 @@ impl GameRt {
             self.reset_history = true;
         }
         self.relight = room;
-        super::relight::set_active(room.is_some());
+        super::relight::set_active(room.is_some() || dump::wanted());
         if let Some(a) = room {
-            lights = a.lights();
+            lights = self.room_lights(&a, eye);
             ambient = a.ambient;
         }
         if std::env::var("SOR_RT_LIGHT_LOG").is_ok_and(|v| v == "1") {
@@ -2297,7 +2334,7 @@ impl GameRt {
         let identity: Mat4 = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
         let mut draws: Vec<PreDraw> = Vec::new();
         // (draw slot, stage mesh, group) and (draw slot, first index, count).
-        let mut stage_calls: Vec<(u32, MeshKey, usize)> = Vec::new();
+        let mut stage_calls: Vec<StageCall> = Vec::new();
         let mut model_calls: Vec<(u32, u32, u32)> = Vec::new();
         let mut model_verts: Vec<PreVertex> = Vec::new();
         let mut model_idx: Vec<u32> = Vec::new();
@@ -2410,6 +2447,7 @@ impl GameRt {
             out.into_iter().map(|s| s.expect("skinned above"))
         };
         cpu_part(1, &mut lap);
+        let mut dumped = dump::due(self.dynl.lights().area).then(dump::Level::default);
         for c in items {
             match c {
                 Collected::Models(set) => {
@@ -2656,7 +2694,7 @@ impl GameRt {
                     model_calls.push((draws.len() as u32, first, n));
                     draws.push(PreDraw {
                         model: identity,
-                        params: [WATER_ROUGHNESS, 0.0, KIND_LEVEL, 0.0],
+                        params: [WATER_ROUGHNESS, 0.0, KIND_LEVEL, 0.5],
                         maps: [-1.0, 0.0, 0.0, 0.0],
                         _pad: [0.0; 40],
                     });
@@ -2688,7 +2726,7 @@ impl GameRt {
                             model[2][2],
                             model[3][2],
                         ];
-                        if pt && matches!(d.program, StageProgram::Lit | StageProgram::LitBackFace) {
+                        if pt && room.is_none() && matches!(d.program, StageProgram::Lit | StageProgram::LitBackFace) {
                             stage_point_lights(&d.lights, &model, &mut point_lights);
                         }
                         let ngroups = self.stages[&d.mesh].groups.len();
@@ -2698,7 +2736,7 @@ impl GameRt {
                         });
                         for g in 0..ngroups.min(d.groups.len()) {
                             let grp = &self.stages[&d.mesh].groups[g];
-                            let (skey, count) = (grp.key, grp.count);
+                            let (skey, count, shaded) = (grp.key, grp.count, grp.shaded);
                             let m = d.groups[g];
                             if skey == 0 || count == 0 {
                                 continue;
@@ -2713,7 +2751,17 @@ impl GameRt {
                                     d.mesh.addr, grp.lo, grp.hi, eye_local
                                 );
                             }
-                            if inside && span > self.tuning.sky_span {
+                            let sky = inside && span > self.tuning.sky_span;
+                            if let Some(l) = &mut dumped {
+                                let t = match d.groups[g].texture {
+                                    Some(TexRef::Native(id)) => self.textures.get(&id).map(|t| (id, t)),
+                                    _ => None,
+                                };
+                                let geo = &self.stages[&d.mesh];
+                                let grp = &geo.groups[g];
+                                l.group(d, g, sky, t.map(|(id, t)| (id, t.w, t.h, &t.rgba[..])), &geo.kept[grp.first as usize..(grp.first + grp.count) as usize], &transform);
+                            }
+                            if sky {
                                 continue;
                             }
                             // Out of the picture: traced only.
@@ -2743,18 +2791,35 @@ impl GameRt {
                             if unseen {
                                 continue;
                             }
-                            stage_calls.push((draws.len() as u32, d.mesh, g));
-                            draws.push(PreDraw {
-                                model,
-                                params: [rough, metal, KIND_LEVEL, 0.0],
-                                maps: self.maps.params(tex),
-                                _pad: pad,
-                            });
+                            // Its own light (a bright window pane, or only
+                            // the panes in a texture with other things):
+                            // drawn, but the game's picture stays.
+                            let has = |l: &[u64]| tex.is_some_and(|t| l.contains(&t));
+                            let shaded = match room {
+                                Some(a) if has(a.glow) => 0,
+                                Some(a) if has(a.panes) => shaded,
+                                _ => count,
+                            };
+                            for (skip, count, glows) in [(0, shaded, 0.0), (shaded, count - shaded, 1.0)] {
+                                if count == 0 {
+                                    continue;
+                                }
+                                stage_calls.push(StageCall { draw: draws.len() as u32, mesh: d.mesh, group: g, skip, count });
+                                draws.push(PreDraw {
+                                    model,
+                                    params: [rough, metal, KIND_LEVEL, glows],
+                                    maps: self.maps.params(tex),
+                                    _pad: pad,
+                                });
+                            }
                         }
                         st.stage_draws += 1;
                     }
                 }
             }
+        }
+        if let Some(l) = dumped {
+            l.write(self.dynl.lights(), eye);
         }
         if pt {
             self.prev_skinned = skinned_now;
@@ -2884,16 +2949,16 @@ impl GameRt {
             let per_draw = |slot: u32| Bind::new(1, 0, Res::Uniform { buffer: self.pre_draw_buf, offset: slot as u64 * PRE_DRAW_STRIDE, size: PRE_DRAW_STRIDE });
             let binds: Vec<[Bind; 5]> = stage_calls
                 .iter()
-                .map(|c| c.0)
+                .map(|c| c.draw)
                 .chain(model_calls.iter().map(|c| c.0))
                 .chain(bank_calls.iter().map(|c| c.0))
                 .map(|slot| [frame, per_draw(slot), maps, sampler, albedo])
                 .collect();
             let mut calls: Vec<Draw> = Vec::with_capacity(binds.len());
-            for (k, &(_, key, g)) in stage_calls.iter().enumerate() {
+            for (k, &StageCall { mesh: key, group: g, skip, count, .. }) in stage_calls.iter().enumerate() {
                 let geo = &self.stages[&key];
                 let grp = &geo.groups[g];
-                calls.push(Draw { binds: &binds[k], vertices: Some((geo.vbuf, grp.first as u64 * PRE_VERTEX_SIZE)), indices: None, count: grp.count });
+                calls.push(Draw { binds: &binds[k], vertices: Some((geo.vbuf, (grp.first + skip) as u64 * PRE_VERTEX_SIZE)), indices: None, count });
             }
             for (k, &(_, first, count)) in model_calls.iter().enumerate() {
                 calls.push(Draw {
@@ -3191,8 +3256,7 @@ impl GameRt {
         let strip = reference::stage_strip(mesh);
         let mut out: Vec<PtVertex> = Vec::new();
         for g in 0..mesh.groups.len() as u32 {
-            for &(_, i) in strip.iter().filter(|(gg, _)| *gg == g) {
-                let vs = [&mesh.vertices[i as usize - 2], &mesh.vertices[i as usize - 1], &mesh.vertices[i as usize]];
+            for vs in stage_tris(mesh, &strip, g).0 {
                 let n = normalize(cross(sub(vs[1].pos, vs[0].pos), sub(vs[2].pos, vs[0].pos)));
                 for v in vs {
                     let c = |x: u8| ((x as u32 * 2).min(255)) as u8;
@@ -3329,7 +3393,7 @@ impl GameRt {
 
         // Uploads.
         let mut stage_vbufs = Vec::with_capacity(stage_calls.len());
-        for &(_, key, _) in &stage_calls {
+        for &StageCall { mesh: key, .. } in &stage_calls {
             stage_vbufs.push(self.pt_stage_vbuf(gpu, key));
         }
         let key_light = match lights.first().map(|l| l.kind) {
@@ -3358,7 +3422,7 @@ impl GameRt {
         step_since("albedo", at);
         let bank_bufs = if bank_calls.is_empty() { None } else { self.bank_pool.sync(gpu, true) };
         {
-            let (room_lo, room_hi) = self.relight.map_or(([0.0; 4], [0.0; 4]), |r| ([r.lo[0], r.lo[1], r.lo[2], r.characters], [r.hi[0], r.hi[1], r.hi[2], 0.0]));
+            let (room_lo, room_hi) = self.relight.map_or(([0.0; 4], [0.0; 4]), |r| ([r.lo[0], r.lo[1], r.lo[2], r.characters], [r.hi[0], r.hi[1], r.hi[2], r.paint as u32 as f32]));
             let p = self.pt.as_mut().expect("made above");
             gpu.write_buffer(
                 p.pre_frame_buf,
@@ -3406,16 +3470,16 @@ impl GameRt {
             let per_draw = |slot: u32| Bind::new(1, 0, Res::Uniform { buffer: pre_draw_buf, offset: slot as u64 * PRE_DRAW_STRIDE, size: PRE_DRAW_STRIDE });
             let binds: Vec<[Bind; 5]> = stage_calls
                 .iter()
-                .map(|c| c.0)
+                .map(|c| c.draw)
                 .chain(model_calls.iter().map(|c| c.0))
                 .chain(bank_calls.iter().map(|c| c.0))
                 .map(|slot| [frame, per_draw(slot), maps, sampler, albedo])
                 .collect();
             let mut calls: Vec<Draw> = Vec::with_capacity(binds.len());
-            for (k, &(_, key, g)) in stage_calls.iter().enumerate() {
+            for (k, &StageCall { mesh: key, group: g, skip, count, .. }) in stage_calls.iter().enumerate() {
                 let Some(vbuf) = stage_vbufs[k] else { continue };
                 let grp = &self.stages[&key].groups[g];
-                calls.push(Draw { binds: &binds[k], vertices: Some((vbuf, grp.first as u64 * PT_VERTEX_SIZE)), indices: None, count: grp.count });
+                calls.push(Draw { binds: &binds[k], vertices: Some((vbuf, (grp.first + skip) as u64 * PT_VERTEX_SIZE)), indices: None, count });
             }
             for (k, &(_, first, count)) in model_calls.iter().enumerate() {
                 calls.push(Draw {

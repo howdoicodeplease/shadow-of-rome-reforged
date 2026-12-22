@@ -180,7 +180,7 @@ fn pt_light_at(i: u32, x: vec3<f32>) -> PtLightSample {
         s.l = d / max(dist, 1e-4);
         // The game's falloff: max(0, 1 - d^2 / range^2), w = 1 / range.
         let k = light.color.w;
-        s.li = light.color.rgb * max(0.0, 1.0 - dist * dist * k * k);
+        s.li = light.color.rgb * select(max(0.0, 1.0 - dist * dist * k * k), rt_lamp(dist, k), rt_room());
         // A glowing ball (pos_dir.w = 1 + radius): its disc as seen from
         // here, for soft shadows.
         let r = light.pos_dir.w - 1.0;

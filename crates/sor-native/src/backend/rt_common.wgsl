@@ -112,6 +112,15 @@ fn rt_window(l: vec3<f32>, d: f32, r: f32, yaw: f32) -> f32 {
     return r * r * c / (d * d + r * r);
 }
 
+// A lamp's or flame's light arriving from distance `d` (`k` = 1 / where it
+// ends): inverse square from a fifth of its reach on, eased out at the end.
+// `fall` in tools/relight-fit is the same.
+fn rt_lamp(d: f32, k: f32) -> f32 {
+    let x = d * k;
+    let e = max(0.0, 1.0 - x * x);
+    return e * e / (1.0 + 25.0 * x * x);
+}
+
 // The full-resolution pixel a trace-resolution pixel stands for this frame.
 fn rt_full_pixel(p: vec2<i32>) -> vec2<i32> {
     let div = i32(frame.counts.w);

@@ -175,6 +175,11 @@ fn pre_targets(i: PreOut) -> PreTargets {
     rough = mix(rough, 0.05, wet);
     o.normal_rough = vec4<f32>(pbr_oct_encode(n), rough, metal);
     // y: skin amount, z: the pack's ambient occlusion, w: bump shading / 2.
+    // A level part that glows by itself (a window pane, 1) and water (0.5)
+    // say so in y.
+    if pd.params.z > 0.75 {
+        skin = pd.params.w;
+    }
     o.info = vec4<f32>(pd.params.z, skin, ao, bump * 0.5);
     return o;
 }
@@ -317,6 +322,19 @@ fn fs_comp(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     // Real lights here: the stored light is divided out of the picture,
     // which leaves the bare surface, and the traced light goes on instead.
     if c.room_lo.w > 0.5 {
+        if level && info.y > 0.5 {
+            // A bright window pane: the game's picture is its light.
+            discard;
+        }
+        if level && info.y > 0.25 {
+            // Water: the game drew what is seen through it; what it mirrors
+            // goes on top.
+            var wet = pow(base, vec3<f32>(2.2));
+            if (flags & 8u) != 0u {
+                wet += max(refl.rgb, vec3<f32>(0.0)) * pbr_env_brdf(vec3<f32>(0.02), clamp(nr.z, PBR_MIN_ROUGHNESS, 1.0), max(abs(dot(n, v)), 1e-4));
+            }
+            return vec4<f32>(pow(wet, vec3<f32>(1.0 / 2.2)), 1.0);
+        }
         if any(world < c.room_lo.xyz) || any(world > c.room_hi.xyz) {
             // The painted view outside a window.
             discard;
@@ -329,6 +347,9 @@ fn fs_comp(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         var light = irr * mix(1.0, info.z, 0.6);
         if dc.on.x > 0.5 {
             light += textureLoad(dyn_light, p, 0).rgb;
+        }
+        if !level {
+            light += ROOM_FIGURE_FILL * info.z;
         }
         var shine = vec3<f32>(0.0);
         let sf0 = mix(pbr_f0(bare, metallic), vec3<f32>(0.028), skin);
@@ -346,7 +367,15 @@ fn fs_comp(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         if rv == 3u { lit = irr; }
         if rv == 9u { lit = textureLoad(dyn_light, p, 0).rgb; }
         if rv == 10u { lit = bare; }
-        return vec4<f32>(room_tone(pow(max(lit * c.room_hi.w, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2))), 1.0);
+        var col = room_tone(pow(max(lit * c.room_hi.w, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2)));
+        if level && rv != 10u {
+            // A surface is never brighter than the light on it: what is more
+            // was drawn over it (water, haze) and stays as the game has it.
+            let most = max(was.r, max(was.g, was.b)) + 0.02;
+            let over = smoothstep(1.05, 1.6, max(base.r, max(base.g, base.b)) / most);
+            col = mix(col, base, over);
+        }
+        return vec4<f32>(col, 1.0);
     }
 
     // 1. Direct light the rays found blocked, and ambient occlusion.

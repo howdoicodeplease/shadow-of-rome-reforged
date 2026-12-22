@@ -14,8 +14,14 @@
 //! Light colours are linear radiance scaled as everywhere in the tracer: a
 //! white surface facing the light reflects that colour.
 //!
+//! The areas set up by hand are below; the rest come from
+//! `relight_areas.txt`, written by `tools/relight-fit`: it takes a level's
+//! shape, its stored light and the game's own light list, and works out
+//! which sun, sky, fires and lamps would light it like that.
+//!
+//! `SOR_RT_RELIGHT_FILE` reads that list from another file while tuning.
 //! `SOR_RT_RELIGHT=0` keeps the stored light; `SOR_RT_RELIGHT_TUNE`
-//! (`sun=,win=,amb=,gain=`) scales the terms while tuning.
+//! (`sun=,win=,lamp=,amb=,gain=`) scales the terms while tuning.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
@@ -35,6 +41,19 @@ pub struct Window {
     pub half: [f32; 2],
     /// Sky seen through it (linear radiance).
     pub sky: [f32; 3],
+}
+
+/// A light with a place in the level: a flame, or a lamp the room implies.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Lamp {
+    pub pos: [f32; 3],
+    /// Where its light ends (`rt_lamp` in `rt_common.wgsl`).
+    pub range: f32,
+    /// Its size, for soft shadows.
+    pub radius: f32,
+    pub color: [f32; 3],
+    /// Flickers.
+    pub fire: bool,
 }
 
 /// One area's real lights.
@@ -57,9 +76,19 @@ pub struct AreaLight {
     pub to_sun: [f32; 3],
     pub sun: [f32; 3],
     pub windows: &'static [Window],
+    pub lamps: &'static [Lamp],
     /// Textures of see-through layers the game paints shadows with; not
     /// drawn where the light is real (the game's texture ids).
     pub painted: &'static [u64],
+    /// Textures that glow by themselves (bright window panes): drawn as the
+    /// game draws them. The light they give is in `windows` and `lamps`.
+    pub glow: &'static [u64],
+    /// Textures where only the evenly and brightly lit faces do (a pane in one
+    /// texture with a candle and a wall).
+    pub panes: &'static [u64],
+    /// The level's stored light also paints it (red boards from one grey
+    /// texture): its hue belongs to the surface.
+    pub paint: bool,
     /// What the light that bounced more often than is traced adds.
     pub ambient: [f32; 3],
     /// Under the open sky: a ray that leaves the level sees `sky`, and every
@@ -116,8 +145,12 @@ pub const AREAS: &[AreaLight] = &[
             corridor_window(1450.0),
             corridor_window(-150.0),
         ],
+        lamps: &[],
         // The gate's bars, painted on the floor in front of it.
         painted: &[0xf0b8_9785_dd4f_8d24],
+        glow: &[],
+        panes: &[],
+        paint: false,
         ambient: [0.060, 0.060, 0.064],
         outdoors: false,
         characters: 3.0,
@@ -135,7 +168,11 @@ pub const AREAS: &[AreaLight] = &[
         sun: [2.05, 1.94, 1.72],
         sky: [0.27, 0.295, 0.345],
         windows: &[],
+        lamps: &[],
         painted: &[],
+        glow: &[],
+        panes: &[],
+        paint: false,
         ambient: [0.05, 0.05, 0.05],
         characters: 3.0,
         gain: 1.0,
@@ -151,7 +188,11 @@ pub const AREAS: &[AreaLight] = &[
         sun: [1.42, 1.37, 1.26],
         sky: [0.36, 0.38, 0.43],
         windows: &[],
+        lamps: &[],
         painted: &[],
+        glow: &[],
+        panes: &[],
+        paint: false,
         ambient: [0.05, 0.05, 0.055],
         characters: 3.0,
         gain: 1.0,
@@ -164,6 +205,9 @@ pub const BRIGHTNESS: f32 = 1.0;
 
 /// Most lights in a frame record (`RtFrame.lights`).
 pub const FRAME_LIGHTS: usize = 16;
+
+/// A lamp this near to the camera counts as if the camera were at it.
+const LAMP_NEAR: f32 = 600.0;
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
@@ -188,13 +232,100 @@ pub fn find(area: u16) -> Option<AreaLight> {
     if *OFF.get_or_init(|| std::env::var("SOR_RT_RELIGHT").is_ok_and(|v| matches!(v.trim(), "0" | "off"))) {
         return None;
     }
-    AREAS.iter().find(|a| a.area == area).copied()
+    AREAS.iter().chain(listed()).find(|a| a.area == area).copied()
 }
+
+/// The areas of `relight_areas.txt`.
+fn listed() -> &'static [AreaLight] {
+    static LIST: OnceLock<Vec<AreaLight>> = OnceLock::new();
+    LIST.get_or_init(|| {
+        let other = std::env::var("SOR_RT_RELIGHT_FILE").ok().and_then(|f| std::fs::read_to_string(f).ok());
+        parse(other.as_deref().unwrap_or(include_str!("relight_areas.txt")))
+    })
+}
+
+/// One area per `area` line (hex number, name), then its `box` (low and
+/// high corner), `sky`, `sun` (direction to it, colour), `ambient`, `gain`,
+/// `glow` and `panes` (texture ids, hex), `paint 1` and any number of `fire`
+/// and `lamp` lines (place, range, radius, colour).
+/// `like NEW OLD`: area NEW is the same place as OLD, with the same light.
+/// The process keeps the list for good, so the lamps are leaked.
+fn parse(text: &str) -> Vec<AreaLight> {
+    let mut out: Vec<(AreaLight, Vec<Lamp>)> = Vec::new();
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        let Some((key, rest)) = line.split_once(' ') else { continue };
+        if key == "area" {
+            let (no, name) = rest.split_once(' ').unwrap_or((rest, ""));
+            let Ok(area) = u16::from_str_radix(no, 16) else { continue };
+            let name: &'static str = Box::leak(name.trim().to_string().into_boxed_str());
+            out.push((AreaLight { area, name, ..NO_LIGHT }, Vec::new()));
+            continue;
+        }
+        if key == "like" {
+            // The same place, lit the same: "like NEW OLD".
+            let mut n = rest.split_whitespace().filter_map(|w| u16::from_str_radix(w, 16).ok());
+            let (Some(new), Some(old)) = (n.next(), n.next()) else { continue };
+            let hand = AREAS.iter().find(|a| a.area == old).map(|a| (*a, Vec::new()));
+            if let Some((a, l)) = hand.or_else(|| out.iter().find(|a| a.0.area == old).cloned()) {
+                out.push((AreaLight { area: new, ..a }, l));
+            }
+            continue;
+        }
+        let Some((a, lamps)) = out.last_mut() else { continue };
+        let v: Vec<f32> = rest.split_whitespace().filter_map(|w| w.parse().ok()).collect();
+        let at = |i: usize| [v[i], v[i + 1], v[i + 2]];
+        match (key, v.len()) {
+            ("box", 6) => (a.lo, a.hi) = (at(0), at(3)),
+            ("sky", 3) => a.sky = at(0),
+            ("sun", 6) => {
+                a.to_sun = crate::pbr::normalize(at(0));
+                a.sun = at(3);
+            }
+            ("glow", _) => a.glow = Box::leak(rest.split_whitespace().filter_map(|w| u64::from_str_radix(w, 16).ok()).collect()),
+            ("panes", _) => a.panes = Box::leak(rest.split_whitespace().filter_map(|w| u64::from_str_radix(w, 16).ok()).collect()),
+            ("paint", _) => a.paint = rest == "1",
+            ("ambient", 3) => a.ambient = at(0),
+            ("gain", 1) => a.gain = v[0],
+            ("fire" | "lamp", 8) => lamps.push(Lamp { pos: at(0), range: v[3], radius: v[4], color: at(5), fire: key == "fire" }),
+            _ => {}
+        }
+    }
+    out.into_iter()
+        .map(|(mut a, lamps)| {
+            a.lamps = Box::leak(lamps.into_boxed_slice());
+            a
+        })
+        .collect()
+}
+
+/// An area of the list before its lines are read.
+const NO_LIGHT: AreaLight = AreaLight {
+    area: 0,
+    name: "",
+    lo: [0.0; 3],
+    hi: [0.0; 3],
+    open: 63,
+    sky: [0.0; 3],
+    to_sun: [0.0, 1.0, 0.0],
+    sun: [0.0; 3],
+    windows: &[],
+    lamps: &[],
+    painted: &[],
+    glow: &[],
+    panes: &[],
+    paint: false,
+    ambient: [0.0; 3],
+    outdoors: true,
+    characters: 3.0,
+    gain: 1.0,
+};
 
 #[derive(Clone, Copy)]
 struct Tune {
     sun: f32,
     win: f32,
+    lamp: f32,
     amb: f32,
     gain: f32,
 }
@@ -202,13 +333,14 @@ struct Tune {
 fn tune() -> Tune {
     static T: OnceLock<Tune> = OnceLock::new();
     *T.get_or_init(|| {
-        let mut t = Tune { sun: 1.0, win: 1.0, amb: 1.0, gain: 1.0 };
+        let mut t = Tune { sun: 1.0, win: 1.0, lamp: 1.0, amb: 1.0, gain: 1.0 };
         for kv in std::env::var("SOR_RT_RELIGHT_TUNE").unwrap_or_default().split(',') {
             let Some((k, v)) = kv.split_once('=') else { continue };
             let Ok(v) = v.trim().parse::<f32>() else { continue };
             match k.trim() {
                 "sun" => t.sun = v,
                 "win" => t.win = v,
+                "lamp" => t.lamp = v,
                 "amb" => t.amb = v,
                 "gain" => t.gain = v,
                 _ => {}
@@ -219,8 +351,12 @@ fn tune() -> Tune {
 }
 
 impl AreaLight {
-    /// The sun, then the windows.
-    pub fn lights(&self) -> Vec<RtLight> {
+    /// The sun, then the windows, then the lamps nearest to `eye` (`more`
+    /// too), as many as a frame has room for. Which ones depends on where
+    /// the camera is, never on where it looks, and the last ones fade out,
+    /// so none pops in on the way there. `flicker`: a flame's strength and
+    /// wobble now, by its number.
+    pub fn lights(&self, eye: [f32; 3], more: &[Lamp], flicker: impl Fn(u32) -> (f32, [f32; 3])) -> Vec<RtLight> {
         let t = tune();
         let mut v = vec![RtLight {
             kind: RtLightKind::Directional { to_light: self.to_sun, angular_radius: 0.006 },
@@ -234,6 +370,31 @@ impl AreaLight {
             },
             color: w.sky.map(|c| c * t.win),
         }));
+        // By how much light they give around the camera.
+        let mut near: Vec<(f32, usize, &Lamp)> = (self.lamps.iter().chain(more).enumerate())
+            .map(|(i, l)| {
+                let d = (0..3).map(|k| (l.pos[k] - eye[k]).powi(2)).sum::<f32>().sqrt();
+                let x = (d - LAMP_NEAR).max(0.0) / l.range.max(1.0);
+                // `rt_lamp`, but never quite nothing.
+                let fall = (1.0 - x * x).max(0.0).powi(2) / (1.0 + 25.0 * x * x) + 1e-4 / (1.0 + x * x);
+                ((l.color[0] + l.color[1] + l.color[2]) * fall, i, l)
+            })
+            .collect();
+        near.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let room = FRAME_LIGHTS - v.len().min(FRAME_LIGHTS);
+        let cut = near.get(room).map_or(0.0, |l| l.0);
+        for &(s, i, l) in near.iter().take(room) {
+            // Those hardly stronger than the first one left out fade.
+            let fade = if cut > 0.0 { ((s / cut - 1.0) / 0.5).clamp(0.0, 1.0) } else { 1.0 };
+            let (k, wob) = if l.fire { flicker(i as u32) } else { (1.0, [0.0; 3]) };
+            // Embers glow redder when the flame drops.
+            let ember = (1.0 - k).max(0.0) * 0.6;
+            let c = l.color.map(|c| c * k * fade * t.lamp);
+            v.push(RtLight {
+                kind: RtLightKind::Point { position: std::array::from_fn(|a| l.pos[a] + wob[a]), range: l.range, radius: l.radius },
+                color: [c[0], c[1] * (1.0 - ember * 0.5), c[2] * (1.0 - ember)],
+            });
+        }
         v
     }
 
@@ -284,5 +445,23 @@ mod tests {
             }
         }
         assert!(find(0x0).is_none());
+    }
+
+    #[test]
+    fn the_list_reads_back() {
+        let l = parse("area e9 Library # note\nbox -1 -2 -3 4 5 6\nsky 0 0 0\nfire 0 1 2 400 18 1 .8 .5\nlike ee e9\nlike 78 70\n");
+        assert_eq!(l.len(), 3);
+        assert_eq!((l[0].area, l[0].name, l[0].hi, l[0].lamps.len()), (0xe9, "Library", [4.0, 5.0, 6.0], 1));
+        assert_eq!((l[1].area, l[1].lamps), (0xee, l[0].lamps));
+        assert_eq!((l[2].area, l[2].windows.len()), (0x78, find(0x70).unwrap().windows.len()));
+    }
+
+    #[test]
+    fn every_listed_area_is_complete() {
+        for a in listed() {
+            assert!((0..3).all(|k| a.lo[k] < a.hi[k]), "{:x}: box", a.area);
+            assert!(!a.lamps.is_empty() || !a.windows.is_empty() || a.sun != [0.0; 3] || a.sky != [0.0; 3], "{:x}: no light", a.area);
+            assert!(a.lamps.iter().all(|l| l.range > 0.0 && l.color.iter().all(|c| c.is_finite() && *c >= 0.0)), "{:x}: lamps", a.area);
+        }
     }
 }

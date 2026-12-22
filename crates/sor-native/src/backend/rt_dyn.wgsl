@@ -100,6 +100,9 @@ fn d_shade(L: DynLight, p: vec3<f32>, n: vec3<f32>, level: bool) -> vec2<f32> {
         f = select(0.0, f, f * rt_luma(L.col.rgb) > 5e-4);
     } else {
         f = d_falloff(dist, L.pos.w, L.col.w);
+        if d_real() {
+            f = rt_lamp(dist, 1.0 / max(L.col.w, 1.0));
+        }
     }
     if f <= 0.0 {
         return vec2<f32>(0.0);

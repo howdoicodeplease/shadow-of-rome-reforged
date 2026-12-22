@@ -258,6 +258,12 @@ fn di_spatial(@builtin(global_invocation_id) id: vec3<u32>) {
     var spec_illum = spec / max(sa, vec3<f32>(1e-3));
     // The baked fill (level geometry: the PS2's own light, scaled).
     let bake = textureLoad(g_bake, p, 0);
+    if rt_room() && bake.a > 0.05 && bake.a < 0.15 {
+        diff += vec3<f32>(ROOM_FIGURE_FILL);
+    } else if rt_room() && bake.a > 0.05 && bake.a < 0.25 {
+        // A bright window pane.
+        diff = pt_lin(bake.rgb);
+    }
     if bake.a > 0.75 {
         diff += pt_lin(bake.rgb) * pt.sky.w;
     } else if bake.a > 0.25 {

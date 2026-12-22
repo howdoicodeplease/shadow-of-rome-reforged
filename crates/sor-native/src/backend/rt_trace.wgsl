@@ -166,7 +166,7 @@ fn room_light(i: u32, p: vec3<f32>) -> RoomLight {
     if g.pos_dir.w >= 1000.0 {
         o.li = g.color.rgb * rt_window(o.l, o.dist, g.pos_dir.w - 1000.0, g.color.w);
     } else {
-        o.li = g.color.rgb * max(0.0, 1.0 - o.dist * o.dist * g.color.w * g.color.w);
+        o.li = g.color.rgb * rt_lamp(o.dist, g.color.w);
     }
     return o;
 }

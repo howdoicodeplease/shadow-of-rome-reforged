@@ -19,6 +19,7 @@ struct PtPreFrame {
     // Direction to the key light (xyz), w = 1 when there is one.
     key_light: vec4<f32>,
     // The inside of an area with real lights (`rt::relight`): xyz corners,
+    // room_hi.w: 1 = the stored light's hue is the surface's paint.
     // room_lo.w 0 = off, else how much lighter characters' textures are taken. The painted view outside it is left as it is.
     room_lo: vec4<f32>,
     room_hi: vec4<f32>,
@@ -150,6 +151,10 @@ fn fs_pt(i: PtPreOut) -> PtPreTargets {
     if pf.room_lo.w > 0.5 && pd.params.z <= 0.75 {
         albedo = min(albedo * pf.room_lo.w, vec3<f32>(0.9));
     }
+    if pf.room_lo.w > 0.5 && pf.room_hi.w > 0.5 && pd.params.z > 0.75 {
+        // This level's stored light is paint too: its hue stays.
+        albedo = albedo * pow(i.color.rgb / max(max(i.color.r, max(i.color.g, i.color.b)), 1e-3), vec3<f32>(2.2));
+    }
     albedo = albedo * mix(1.0, 0.55, wet);
     var mv = vec2<f32>(0.0);
     let c = pf.pixel_from_world * vec4<f32>(i.world, 1.0);
@@ -166,6 +171,14 @@ fn fs_pt(i: PtPreOut) -> PtPreTargets {
     // Baked light: levels' vertex colour (a = 1); characters' game vertex
     // light (a = 0.5, `pt.y` 0.5), so they keep the PS2's lighting share.
     o.bake = select(vec4<f32>(0.0), vec4<f32>(i.color.rgb, select(0.5, 1.0, pd.pt.y > 0.75)), pd.pt.y > 0.25);
+    if pf.room_lo.w > 0.5 && pd.params.z <= 0.75 {
+        // A character in an area with real lights: only the faint fill.
+        o.bake = vec4<f32>(0.0, 0.0, 0.0, 0.1);
+    }
+    if pf.room_lo.w > 0.5 && pd.params.z > 0.75 && pd.params.w > 0.5 {
+        // A bright window pane: its stored light is its own.
+        o.bake = vec4<f32>(i.color.rgb, 0.2);
+    }
     o.motion = vec4<f32>(mv, 0.0, 0.0);
     return o;
 }

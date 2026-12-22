@@ -29,6 +29,7 @@ use bytemuck::{Pod, Zeroable};
 use crate::rt::gpu::{uniform, Bind, Buffer, BufferUsage, Format, Image, ImageDesc, ImageUsage, Pipeline, Res, RtGpu};
 use super::{GameRt, GpuVolFrame, Mat4, RtLight, RtLightKind, MASK_ALL, MASK_SHADOW};
 use crate::lights::{flicker, LightKind, SceneLights};
+use crate::rt::relight::Lamp;
 
 /// Most lights traced per frame (nearest to the camera first).
 pub const MAX_LIGHTS: usize = 16;
@@ -304,6 +305,10 @@ impl GameRt {
     /// scene in the path tracer too (steady when fire flicker is off).
     pub(super) fn pt_fire_lights(&mut self, point_lights: &mut Vec<RtLight>) {
         self.dynl.pt_fires = 0;
+        // Real lights: the flames are among them ([`Self::room_lights`]).
+        if self.relight.is_some() {
+            return;
+        }
         if self.dynl.no_flicker && self.dynl.mode == 0 {
             return;
         }
@@ -380,6 +385,33 @@ impl GameRt {
                 }
             }
         }
+    }
+
+    /// The lights of an area lit by real ones, for the camera at `eye`: its
+    /// own ([`AreaLight::lights`](crate::rt::relight::AreaLight::lights)),
+    /// flames flickering, and any fire of the game's list that has no lamp
+    /// (one the game lit since).
+    pub(super) fn room_lights(&self, a: &crate::rt::relight::AreaLight, eye: [f32; 3]) -> Vec<RtLight> {
+        let tu = self.dynl.tuning.unwrap_or_default();
+        let near = |p: &[f32; 3], q: &[f32; 3]| (0..3).map(|k| (p[k] - q[k]).powi(2)).sum::<f32>() < 200.0 * 200.0;
+        let more: Vec<Lamp> = (self.dynl.lights.points.iter())
+            .filter(|l| l.kind == LightKind::Fire && !a.lamps.iter().any(|o| near(&o.pos, &l.pos)))
+            .map(|l| Lamp {
+                pos: [l.pos[0], l.pos[1] + 0.5 * tu.lift * self.up, l.pos[2]],
+                range: l.end * 2.0,
+                radius: tu.radius,
+                color: l.color,
+                fire: true,
+            })
+            .collect();
+        let bright = fire_brightness();
+        let mut out = a.lights(eye, &more, |i| self.flicker_now(LightKind::Fire, i.wrapping_mul(0x9e37_79b9)));
+        for l in &mut out {
+            if matches!(l.kind, RtLightKind::Point { .. }) {
+                l.color = l.color.map(|c| c * bright);
+            }
+        }
+        out
     }
 
     pub fn dynamic_lights(&self) -> u8 {
@@ -513,23 +545,20 @@ impl GameRt {
         }
         comp.glow_n = [ng as f32, tu.extra_rest, 0.0, 0.0];
         if room.is_some() {
-            // The area's windows first (fast shadows cover the first four
-            // lights), then its fires, all linear.
-            for (_, l) in &mut pts {
-                for c in 0..3 {
-                    l.col[c] = l.col[c].max(0.0).powf(2.2);
-                    l.nominal[c] = l.nominal[c].max(0.0).powf(2.2);
-                }
-            }
-            let windows = lights.iter().filter_map(|l| match l.kind {
+            // The area's own lights ([`Self::room_lights`]), linear already.
+            let own = lights.iter().filter_map(|l| match l.kind {
                 RtLightKind::Window { position, facing, radius } => {
                     let c = l.color;
                     let yaw = super::super::relight::window_words(facing, radius).1;
                     Some((0.0, GpuDynLight { pos: [position[0], position[1], position[2], yaw - 1000.0], col: [c[0], c[1], c[2], 0.0], nominal: [c[0], c[1], c[2], radius] }))
                 }
-                _ => None,
+                RtLightKind::Point { position: p, range, radius } => {
+                    let c = l.color;
+                    Some((0.0, GpuDynLight { pos: [p[0], p[1], p[2], 0.0], col: [c[0], c[1], c[2], range], nominal: [c[0], c[1], c[2], radius] }))
+                }
+                RtLightKind::Directional { .. } => None,
             });
-            pts.splice(0..0, windows);
+            pts = own.collect();
             pts.truncate(MAX_LIGHTS);
         }
         if std::env::var_os("SOR_DYN_LIST").is_some() && self.dynl.frame % 30 == 0 {
