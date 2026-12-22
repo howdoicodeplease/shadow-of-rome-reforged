@@ -18,6 +18,12 @@
 //!   present returned. (GPU completion is not known here: on Direct3D 12
 //!   with pacing, `skips_busy` counts the redraws that waited for it.)
 //!
+//! - `input_event`, `tick_start` (game frames): when the newest key,
+//!   mouse or pad change before the frame's tick came in (a pad change:
+//!   the poll that saw it; empty: none in the 200 ms before) and when that
+//!   tick started. `present_end - input_event` is the input latency up to
+//!   the present (the display's own adds to it).
+//!
 //! A picture replaced by a newer one before any redraw showed it is
 //! written with empty present columns. Nothing here touches the game.
 
@@ -52,6 +58,8 @@ struct Entry {
     skips: [u32; 2],
     /// acquire, submit, present, present_end.
     shown: [Option<f64>; 4],
+    /// input_event, tick_start.
+    input: [Option<f64>; 2],
 }
 
 #[derive(Default)]
@@ -61,6 +69,8 @@ struct Log {
     jobs: VecDeque<Entry>,
     /// The picture taken and waiting for a redraw to show it.
     waiting: Option<Entry>,
+    /// (hand-over, input_event, tick_start) of game frames handed over.
+    inputs: VecDeque<(f64, [Option<f64>; 2])>,
     out: Option<std::io::BufWriter<std::fs::File>>,
     lines: u32,
 }
@@ -72,7 +82,7 @@ fn log() -> &'static Mutex<Log> {
         let out = std::fs::File::create("picture-log.csv").ok().map(std::io::BufWriter::new);
         let mut l = Log { out, ..Default::default() };
         if let Some(o) = l.out.as_mut() {
-            let _ = writeln!(o, "kind,tick,alpha,handover,job_start,executed,kept,job_end,taken,skips_same,skips_busy,acquire,submit,present,present_end");
+            let _ = writeln!(o, "kind,tick,alpha,handover,job_start,executed,kept,job_end,taken,skips_same,skips_busy,acquire,submit,present,present_end,input_event,tick_start");
         }
         Mutex::new(l)
     })
@@ -86,7 +96,7 @@ impl Log {
     fn write(&mut self, e: &Entry) {
         let f = |v: Option<f64>| v.map_or(String::new(), |x| format!("{x:.3}"));
         let line = format!(
-            "{},{},{:.3},{},{},{},{},{},{},{},{},{},{},{},{}",
+            "{},{},{:.3},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
             if e.game { "game" } else { "between" },
             e.tick,
             e.alpha,
@@ -102,6 +112,8 @@ impl Log {
             f(e.shown[1]),
             f(e.shown[2]),
             f(e.shown[3]),
+            f(e.input[0]),
+            f(e.input[1]),
         );
         if let Some(o) = self.out.as_mut() {
             let _ = writeln!(o, "{line}");
@@ -168,6 +180,20 @@ pub fn between_job(tick: u64, alpha: f32, start: Instant, end: Instant) {
     });
 }
 
+/// Main loop: the input behind a game frame handed over at `handover`:
+/// the newest input event before its tick and the tick's start.
+pub fn game_input(handover: Instant, event: Option<Instant>, tick_start: Option<Instant>) {
+    if !on() {
+        return;
+    }
+    with(|l| {
+        l.inputs.push_back((ms(handover), [event.map(ms), tick_start.map(ms)]));
+        while l.inputs.len() > 64 {
+            l.inputs.pop_front();
+        }
+    });
+}
+
 /// Main loop: a game frame's picture (handed over at `handover`) is taken
 /// as game frame `tick`.
 pub fn game_taken(handover: Instant, tick: u64, now: Instant) {
@@ -179,6 +205,11 @@ pub fn game_taken(handover: Instant, tick: u64, now: Instant) {
         e.tick = tick;
         e.at[0] = Some(ms(handover));
         e.at[5] = Some(ms(now));
+        let h = ms(handover);
+        if let Some(i) = l.inputs.iter().position(|x| x.0 == h) {
+            e.input = l.inputs[i].1;
+            l.inputs.drain(..=i);
+        }
         l.replace_waiting(e);
     });
 }

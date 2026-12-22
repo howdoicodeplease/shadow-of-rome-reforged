@@ -1100,7 +1100,23 @@ fn main() {
         if snap_test.is_some() || hash_log.is_some() || taken.is_some() {
             let h = frame_hash(&mut boot, &out);
             if hash_log.is_some() {
-                hashes_out += &format!("{f} {h:016x}\n");
+                if std::env::var_os("SOR_HASH_SPLIT").is_some() {
+                    // `f all ram out`: RAM alone and the frame's GS output alone
+                    // (with the PS2 path: the picture), e.g. to find when a
+                    // press first changes the game and then the picture.
+                    use std::hash::Hasher;
+                    let mut r = std::collections::hash_map::DefaultHasher::new();
+                    if let Some(m) = boot.machine() {
+                        r.write(&m.ram.main);
+                    }
+                    let mut o = std::collections::hash_map::DefaultHasher::new();
+                    for p in &out.packets {
+                        o.write(&p.data);
+                    }
+                    hashes_out += &format!("{f} {h:016x} {:016x} {:016x}\n", r.finish(), o.finish());
+                } else {
+                    hashes_out += &format!("{f} {h:016x}\n");
+                }
             }
             if let Some((s, _)) = &taken {
                 if f > *s && std::env::var_os("SOR_DIFF").map_or(f == *s + 1, |_| true) {

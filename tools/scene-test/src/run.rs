@@ -516,7 +516,9 @@ fn run_inner(scene: &Scene, d: Box<dyn Disc + Send>, disc: &DiscArgs, out: &Path
         }
         if let Some(ds) = &delta_scale { ds.set(delta_pat[f as usize % delta_pat.len()]); }
         let suppressed_before = fe.gs.suppressed;
+        let ts = std::time::Instant::now();
         let o = boot.frame();
+        let sim_ms = ts.elapsed().as_secs_f64() * 1000.0;
         if let Some(h) = &dbg {
             if let Ok(mut c) = h.lock() {
                 for n in c.notes.drain(..) {
@@ -741,6 +743,13 @@ fn run_inner(scene: &Scene, d: Box<dyn Disc + Send>, disc: &DiscArgs, out: &Path
             tsum[2] += ms(t2, t3);
             tsum[3] += ms(t0, t3);
             tn += 1;
+            // SOR_SCENE_SLOW_MS=N: every frame whose game step or render
+            // took over N ms (one-off hunts).
+            if let Some(n) = std::env::var("SOR_SCENE_SLOW_MS").ok().and_then(|v| v.trim().parse::<f64>().ok()) {
+                if ms(t0, t3) > n || sim_ms > n {
+                    eprintln!("SCENE-SLOW frame {f}: sim {sim_ms:.2} execute {:.2} present {:.2} gpu-wait {:.2} render total {:.2} ms", ms(t0, t1), ms(t1, t2), ms(t2, t3), ms(t0, t3));
+                }
+            }
             if tn == 60 {
                 let n = f64::from(tn);
                 eprintln!(

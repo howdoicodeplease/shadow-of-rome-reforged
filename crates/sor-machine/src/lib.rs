@@ -649,6 +649,24 @@ enum HostMsg {
     Exited(Box<Machine>, i32),
     /// A guest thread panicked.
     Crash(Option<Box<Machine>>, String),
+    /// Not from a guest thread: something for the host loop's `waiting`
+    /// call happened (a finished picture, see [`wake_host`]). Changes
+    /// nothing in the game.
+    Wake,
+}
+
+/// The host loop of the frame running with a `waiting` call
+/// ([`Boot::frame_waiting`]), while it runs.
+static WAKE: std::sync::Mutex<Option<Sender<HostMsg>>> = std::sync::Mutex::new(None);
+
+/// Asks the host loop of a frame running with a `waiting` call to call it
+/// now instead of at its next millisecond (the renderer: a picture is
+/// ready to be shown). Nothing when no such frame runs. The guest threads
+/// never see it: their scheduling and the game are unchanged.
+pub fn wake_host() {
+    if let Some(tx) = WAKE.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        let _ = tx.send(HostMsg::Wake);
+    }
 }
 
 /// Unwinding payload that ends a host thread whose guest thread was
@@ -881,10 +899,12 @@ fn recv_soon<T>(rx: &Receiver<T>) -> Result<T, std::sync::mpsc::RecvError> {
 /// As [`recv_soon`], calling `waiting` about every millisecond the wait
 /// goes on (the guest threads run meanwhile). A message still wakes it at
 /// once; it is taken late only by what a running `waiting` call takes.
-fn recv_waiting<T>(rx: &Receiver<T>, waiting: &mut dyn FnMut()) -> Result<T, std::sync::mpsc::RecvError> {
+/// A [`HostMsg::Wake`] calls `waiting` at once and is not returned.
+fn recv_waiting(rx: &Receiver<HostMsg>, waiting: &mut dyn FnMut()) -> Result<HostMsg, std::sync::mpsc::RecvError> {
     use std::sync::mpsc::RecvTimeoutError;
     loop {
         match rx.recv_timeout(Duration::from_millis(1)) {
+            Ok(HostMsg::Wake) => waiting(),
             Ok(v) => return Ok(v),
             Err(RecvTimeoutError::Disconnected) => return Err(std::sync::mpsc::RecvError),
             Err(RecvTimeoutError::Timeout) => waiting(),
@@ -2425,9 +2445,16 @@ impl Boot {
             }
             let cur = m.plat.kernel.running();
             hand_to(&self.sched, m, cur);
-            let msg = match waiting.as_deref_mut() {
-                Some(w) => recv_waiting(&self.rx, w),
-                None => recv_soon(&self.rx),
+            // A wake left over from a frame with a `waiting` call is
+            // dropped (it only ever asks for that call).
+            let msg = loop {
+                let r = match waiting.as_deref_mut() {
+                    Some(w) => recv_waiting(&self.rx, w),
+                    None => recv_soon(&self.rx),
+                };
+                if !matches!(r, Ok(HostMsg::Wake)) {
+                    break r;
+                }
             };
             match msg {
                 Ok(HostMsg::Idle(m)) => {
@@ -2464,6 +2491,7 @@ impl Boot {
                     self.state = RunState::Crashed(msg);
                     return;
                 }
+                Ok(HostMsg::Wake) => unreachable!("wakes are dropped above"),
                 Err(_) => {
                     self.state = RunState::Crashed("all guest threads ended".into());
                     return;
@@ -2482,7 +2510,11 @@ impl Boot {
     /// the guest threads run the game (the host thread has nothing to do
     /// then). It cannot reach the machine, so the frame is the same.
     pub fn frame_waiting(&mut self, waiting: &mut dyn FnMut()) -> FrameOut {
-        self.run_frame(Some(waiting))
+        // [`wake_host`] reaches this frame's host loop while it runs.
+        *WAKE.lock().unwrap_or_else(|e| e.into_inner()) = Some(self.sched.host.clone());
+        let out = self.run_frame(Some(waiting));
+        *WAKE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        out
     }
 
     fn run_frame(&mut self, waiting: Option<&mut dyn FnMut()>) -> FrameOut {
@@ -2568,3 +2600,31 @@ impl Boot {
 /// `classMESSAGE`'s answer (1 yes, 2 no, 3 the save book's "save"; -1
 /// none), cleared by `classMESSAGE::set` (0x218760).
 const MESSAGE_ANSWER_OFFSET: u32 = 0x4f0e;
+
+#[cfg(test)]
+mod wake_tests {
+    use super::*;
+
+    /// A wake calls the waiting call at once (not after the 1 ms timeout)
+    /// and is never handed to the host loop as a message.
+    #[test]
+    fn a_wake_calls_waiting_and_is_not_returned() {
+        let (tx, rx) = channel::<HostMsg>();
+        tx.send(HostMsg::Wake).unwrap();
+        tx.send(HostMsg::Wake).unwrap();
+        drop(tx);
+        let mut calls = 0;
+        let t = std::time::Instant::now();
+        let r = recv_waiting(&rx, &mut || calls += 1);
+        assert!(r.is_err(), "only wakes were sent, then the sender went");
+        assert_eq!(calls, 2);
+        assert!(t.elapsed() < Duration::from_millis(50));
+    }
+
+    /// Without a frame running with a waiting call, a wake goes nowhere.
+    #[test]
+    fn wake_host_without_a_frame_does_nothing() {
+        *WAKE.lock().unwrap() = None;
+        wake_host();
+    }
+}

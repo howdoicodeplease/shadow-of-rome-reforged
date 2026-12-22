@@ -252,7 +252,7 @@ impl Record {
                 from.max(0.0) * 1000.0
             ),
             format!(
-                "play ({:.0} s, {} game frames, {} shown, {} + {} harness frames left out): game 1% low {:.1} FPS, 0.1% low {:.1} FPS, worst {:.1} ms, missed ticks {}; shown 1% low {:.1} FPS, 0.1% low {:.1} FPS, worst {:.1} ms",
+                "play ({:.0} s, {} game frames, {} shown, {} + {} harness frames left out): game 1% low {:.1} FPS, 0.1% low {:.1} FPS, worst {:.1} ms, missed ticks {}; shown 1% low {:.1} FPS, 0.1% low {:.1} FPS, worst {:.1} ms; shown 0.01% low {:.1} FPS, over 16.7 ms {}, over 20 ms {}",
                 self.ticks.last().map_or(0.0, |e| e.0) - from,
                 t.len(),
                 s.len(),
@@ -264,7 +264,10 @@ impl Record {
                 missed,
                 low_fps(s.iter().copied(), 0.01),
                 low_fps(s.iter().copied(), 0.001),
-                worst(&s)
+                worst(&s),
+                low_fps(s.iter().copied(), 0.0001),
+                over(&s, 16.7),
+                over(&s, 20.0)
             ),
             format!(
                 "load window ({:.0} ms): {} game frames, worst {:.1} ms, {} over {LATE_MS} ms; {} shown, worst {:.1} ms, {} over {SHOWN_LATE_MS} ms",
@@ -678,7 +681,7 @@ mod tests {
         let s = r.summary();
         let load: f64 = s[0].trim_start_matches("load: ").split(' ').next().unwrap().parse().unwrap();
         assert!(load >= 850.0, "{}", s[0]);
-        assert!(s[1].contains("shown 1% low") && s[1].ends_with("worst 25.0 ms"), "{}", s[1]);
+        assert!(s[1].contains("shown 1% low") && s[1].contains("worst 25.0 ms;") && s[1].ends_with("over 20 ms 29"), "{}", s[1]);
         assert!(s[2].contains("worst 70.0 ms"), "{}", s[2]);
         assert!(s[3].contains("worst 300.0 ms"), "{}", s[3]);
     }

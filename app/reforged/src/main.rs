@@ -37,6 +37,7 @@ mod crowd_hud;
 mod overlay_paint;
 mod picture_log;
 mod load_warm;
+mod even_pace;
 mod coop_tags;
 mod arena_editor;
 mod boss_rush;

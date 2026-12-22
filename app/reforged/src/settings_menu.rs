@@ -365,6 +365,8 @@ pub(crate) enum Item {
     FrameTiming,
     /// Game stays at 60 when the GPU is behind (`Display::keep_speed`).
     KeepSpeed,
+    /// Game pictures shown evenly on the game's clock (`Display::even_pace`).
+    EvenPace,
     /// DLSS frame generation off / 2x / 3x / 4x (`Display::frame_gen`).
     FrameGen,
     /// 3D drawn the PC way or the original way (`Display::pc_frame`).
@@ -636,7 +638,7 @@ fn group_of(tab: usize, item: Item) -> Option<&'static str> {
     match tab {
         0 => Some(match item {
             Mode | Resolution | Aspect | HudArea | Shape2d | Fov | Cutscenes | Menus | TitleScreen | PauseScreen | Movies | Text => "Screen",
-            Fps | FpsGraph | FpsCap | VSync | Inbetween | FrameTiming | KeepSpeed | FrameGen => "Frame rate",
+            Fps | FpsGraph | FpsCap | VSync | Inbetween | FrameTiming | KeepSpeed | EvenPace | FrameGen => "Frame rate",
             HudRenderer | HudStyle | TextureSource | Renderer3d | Meshlets | TextureCompression => "Renderer",
             SetupPreset | GfxPreset | GfxQuality => "Graphics preset",
             AntiAliasing | Upscaling | Sharpening => "Anti-aliasing",
@@ -853,6 +855,8 @@ const SETUP_ROWS: &[(Item, [Option<&str>; 5])] = {
         (Item::Reverb, all("PS2", "Modern")),
         (Item::MusicTiming, all("Game frames", "Real time")),
         (Item::KeepSpeed, all("Off", "On")),
+        // Off until a timed run shows it wins (run22).
+        (Item::EvenPace, all("Off", "Off")),
         (Item::DynShadows, [N, N, Some("Fast"), Some("Fast"), Some("Full")]),
         (Item::OpacityMicromaps, [N, N, Some("On"), Some("On"), Some("On")]),
         (Item::RadianceCache, [N, N, N, N, Some("On")]),
@@ -1098,7 +1102,7 @@ fn base_items_all(tab: usize) -> Vec<Item> {
     use Item::*;
     match tab {
         0 => {
-            let mut v = vec![Header("Screen"), Mode, Resolution, Aspect, HudArea, Shape2d, Fov, Cutscenes, Menus, TitleScreen, PauseScreen, Movies, Text, HudRenderer, HudStyle, TextureSource, Fps, FpsGraph, FpsCap, VSync, Inbetween, FrameTiming, KeepSpeed, Renderer3d, Meshlets, Header("Ray tracing"), RayTracing, RayTracingStyle, PathTracing, RayReconstruction, Parallax, Materials, EyeGloss, Sweat, SkinBlood, StrandHair, HdModels, AgrippaLook, OctavianusLook, Header("Anti-aliasing"), AntiAliasing, Upscaling, Sharpening, Header("Light and colour"), ToneMapping, AutoExposure, Fog, VolumetricLight, CloudShadows, Hdr, HdrBrightness, Header("World"), DrawDistance, ShadowOverlap, Bodies, BloodPools, BloodLook, SmokeLook, Footprints, Dust, WetSurfaces];
+            let mut v = vec![Header("Screen"), Mode, Resolution, Aspect, HudArea, Shape2d, Fov, Cutscenes, Menus, TitleScreen, PauseScreen, Movies, Text, HudRenderer, HudStyle, TextureSource, Fps, FpsGraph, FpsCap, VSync, Inbetween, FrameTiming, KeepSpeed, EvenPace, Renderer3d, Meshlets, Header("Ray tracing"), RayTracing, RayTracingStyle, PathTracing, RayReconstruction, Parallax, Materials, EyeGloss, Sweat, SkinBlood, StrandHair, HdModels, AgrippaLook, OctavianusLook, Header("Anti-aliasing"), AntiAliasing, Upscaling, Sharpening, Header("Light and colour"), ToneMapping, AutoExposure, Fog, VolumetricLight, CloudShadows, Hdr, HdrBrightness, Header("World"), DrawDistance, ShadowOverlap, Bodies, BloodPools, BloodLook, SmokeLook, Footprints, Dust, WetSurfaces];
             // Upscaled texture set, first in World (its own line, so other rows' edits merge).
             // One row per enemy/NPC with an imported model.
             if let Some(i) = v.iter().position(|x| matches!(x, OctavianusLook)) {
@@ -2108,6 +2112,7 @@ impl SettingsMenu {
             Item::Inbetween => d.inbetween = !d.inbetween,
             Item::FrameTiming => d.free_frames = !d.free_frames,
             Item::KeepSpeed => d.keep_speed = !d.keep_speed,
+            Item::EvenPace => d.even_pace = !d.even_pace,
             Item::Renderer3d => {
                 d.pc_frame = !d.pc_frame;
                 fx.hud = true;
@@ -4428,6 +4433,7 @@ fn save(item: Item, ctx: &mut Ctx) {
         | Item::Inbetween
         | Item::FrameTiming
         | Item::KeepSpeed
+        | Item::EvenPace
         | Item::Renderer3d
         | Item::Meshlets
         | Item::TextureCompression
@@ -4584,6 +4590,7 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::Inbetween => "In-between frames".into(),
         Item::FrameTiming => "Frame timing".into(),
         Item::KeepSpeed => "Keep game speed".into(),
+        Item::EvenPace => "Even frame pacing".into(),
         Item::Renderer3d => "3D renderer".into(),
         Item::Meshlets => "Meshlets".into(),
         Item::TextureCompression => "Texture compression".into(),
@@ -4817,6 +4824,7 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         Item::Inbetween => on_off(d.inbetween),
         Item::FrameTiming => if d.free_frames { "Free" } else { "Fit" }.into(),
         Item::KeepSpeed => on_off(d.keep_speed),
+        Item::EvenPace => on_off(d.even_pace),
         Item::Renderer3d => if d.pc_frame { "PC" } else { "Original" }.into(),
         Item::Meshlets => if d.meshlets { "On" } else { "Off" }.into(),
         Item::TextureCompression => if d.texture_compression { "On" } else { "Off" }.into(),
@@ -5179,6 +5187,7 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::TextureCompression => "On keeps texture packs (Enhanced/Remastered colours and material maps) BC7-compressed in video memory: a quarter of the size, the way PC games ship their textures, very hard to tell apart. A texture's first use draws it uncompressed for a moment while it is compressed in the background; the copy is kept in the texture-cache folder (up to 3 GB), so later visits load it straight away. Off keeps the packs exact, using four times the video memory. Vulkan and Direct3D 12.".into(),
         Item::Meshlets => "On splits big level pieces into small clusters of 64 triangles and lets the GPU skip the ones that are off screen, so less is drawn. Off draws every piece whole. The picture is the same either way. Vulkan only; Direct3D 12 always draws whole pieces.".into(),
         Item::FrameTiming => "Free: like other PC games, every frame shown is drawn for its own moment, one after another as fast as your PC allows, and none waits for room between the game's frames. The picture is about one game frame (17 ms) behind the game. Fit: the game's frame is shown at once and in-between frames are only added where they fit before the next one (the old way).".into(),
+        Item::EvenPace => "On: the game's pictures come evenly spaced, each a fixed time after its moment in the game, so motion feels steady even when the PC takes a few ms more or less for some frames; the picture is about 5-8 ms later. In-between frames are used only while they fit every frame, so the rate is a steady 60 or a steady 120 and more, never mixed. Off: each picture is shown as soon as it is ready (a little sooner, less even). Only with VSync off.".into(),
         Item::KeepSpeed => "On: when your GPU can't draw 60 frames a second, the game itself still runs at full speed and the frames it can't keep up with are skipped, like other PC games. Off: the game slows down with the GPU, as the PS2 did.".into(),
         Item::Renderer3d => "PC draws each game frame's 3D into a picture of its own, the size of your screen, so in-between frames only redraw the 3D (much cheaper, so more of them fit). Original draws into the PS2's frame buffers as before. Both look the same; scenes the PC way cannot draw yet fall back to Original by themselves.".into(),
         Item::Inbetween => "Adds frames between the game's 60 a second, on top of the game's own: characters, level and camera are moved to the moment shown, the HUD stays as the game drew it. The frame rate goes above 60 as far as your GPU allows (Frame rate cap limits it). The game itself always runs at 60, exactly as before.".into(),

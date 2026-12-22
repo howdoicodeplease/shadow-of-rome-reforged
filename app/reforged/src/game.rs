@@ -484,6 +484,19 @@ struct Game {
     inbetween: crate::inbetween::Inbetween,
     /// Holds the game after a load while first-use work is done (crate::load_warm).
     load_warm: crate::load_warm::LoadWarm,
+    /// Even frame pacing (`crate::even_pace`): game pictures shown on the
+    /// game's clock.
+    pace: crate::even_pace::EvenPace<gpu::Texture>,
+    /// When the tick being run was due on the game's clock (even pacing).
+    tick_slot: Option<Instant>,
+    /// Input latency (picture log): when the newest key, mouse or pad
+    /// change came in, when the tick being run started, the pad as last
+    /// handed to the game, and (event, tick start) of each game frame in
+    /// the graphics front end, oldest first (it hands frames back in order).
+    last_input: Option<Instant>,
+    tick_started: Option<Instant>,
+    last_pad: Option<(u16, [u8; 4])>,
+    input_fifo: std::collections::VecDeque<(Option<Instant>, Option<Instant>)>,
     /// Seamless area travel in progress (see `seamless_travel`).
     travel: Travel,
     /// One-key bug reports (the ` key; see `bugreport`).
@@ -810,6 +823,12 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         pacer: Default::default(),
         inbetween: Default::default(),
         load_warm: Default::default(),
+        pace: crate::even_pace::EvenPace::new(),
+        tick_slot: None,
+        last_input: None,
+        tick_started: None,
+        last_pad: None,
+        input_fifo: Default::default(),
         travel: Default::default(),
         sound_out: sound.clone(),
         _audio: crate::audio::start(sound),
@@ -1923,6 +1942,7 @@ impl Game {
             }
         }
         let tick = self.ticks;
+        self.tick_started = Some(Instant::now());
         self.gamepads.poll();
         self.track_device();
         let menu = self.menus.active(tick);
@@ -2470,6 +2490,12 @@ impl Game {
                         pad.buttons |= btn::CROSS;
                     }
                 }
+                // Input latency: a pad change counts from this poll (XInput
+                // keeps no time of its own).
+                if crate::picture_log::on() && self.last_pad.is_some_and(|p| p != (pad.buttons, pad.sticks)) {
+                    self.last_input = self.last_input.max(self.tick_started);
+                }
+                self.last_pad = Some((pad.buttons, pad.sticks));
                 m.plat.pads.set_input(0, pad);
                 if self.selfcheck.is_some() {
                     net_input = Some(sor_net::NetInput::pad(&pad).with_host(m));
@@ -2602,7 +2628,16 @@ impl Game {
             }
             outs
         } else {
-            vec![self.game_frame()]
+            let out = self.game_frame();
+            ram_hash_log(self.ticks, self.boot.machine().map(|m| &m.ram.main[..]));
+            // The end of the game's frame runs without the waiting call (the
+            // frame's draws are taken out of the machine): a picture that
+            // finished meanwhile is shown now, before the frame's own work
+            // (show-wake-v1).
+            if show_wake() && show_in_sim() && self.pump_ok() {
+                self.show_waiting();
+            }
+            vec![out]
         };
         let out = outs.pop().unwrap_or_default();
         // Frames played again after going back (online) are not drawn:
@@ -2751,7 +2786,7 @@ impl Game {
         let mut out = out;
         // The graphics run on the pipeline's workers; the screen shows the
         // frame from two ticks ago (or the last one, once the game stops).
-        let keep = if self.boot.state == RunState::Running { 2 } else { 0 };
+        let keep = if self.boot.state == RunState::Running { fe_keep() } else { 0 };
         // Native renderer (SOR_NATIVE): the front end hands the GS path's
         // copy of what the items own to the GS with drawing off and marks
         // where each item goes; the renderer draws the items there.
@@ -2770,6 +2805,15 @@ impl Game {
                 fe.frames_keeping(keep)
             })
         };
+        if crate::picture_log::on() {
+            // This tick's input goes with its frame; the front end hands
+            // frames back in order, `keep` ticks later.
+            let fresh = self.last_input.filter(|t| self.tick_started.is_some_and(|s| s.saturating_duration_since(*t) < std::time::Duration::from_millis(200)));
+            self.input_fifo.push_back((fresh, self.tick_started));
+            while self.input_fifo.len() > 8 {
+                self.input_fifo.pop_front();
+            }
+        }
         self.snapshot_tick();
         if self.bugs.wants_snapshot() {
             let r = self.snapshot_bytes();
@@ -2795,6 +2839,7 @@ impl Game {
         // picture). Never online: each PC shows its own picture there.
         let split = self.split_views();
         for fr in frames {
+            let input = if crate::picture_log::on() { self.input_fifo.pop_front() } else { None };
             self.timing.add(Part::Vu1, fr.vu1_time);
             self.timing.add(Part::Gs, fr.gs_time);
             self.timing.add_ps2_work(fr.stats.vu1_runs, fr.stats.gs_draws);
@@ -2816,6 +2861,12 @@ impl Game {
                 // about a game frame later (in-between frames must be done
                 // by then, see `inbetween`).
                 let submitted = Instant::now();
+                if let Some(slot) = self.tick_slot {
+                    self.pace.handed_over(submitted, slot);
+                }
+                if let Some((event, start)) = input {
+                    crate::picture_log::game_input(submitted, event, start);
+                }
                 let _busy = crate::bootlog::open().then(|| crate::bootlog::Busy::new("handing a game frame to the render thread (it was busy)"));
                 // Keep game speed: with KEEP_SPEED_DEPTH game frames still
                 // being drawn, this one is not drawn (`execute_light`): the
@@ -2876,6 +2927,7 @@ impl Game {
                             job_lat(submitted, job_start, executed, kept);
                             crate::picture_log::game_job(submitted, job_start, executed, kept, Instant::now());
                             let _ = tx.send((pic, replayable, submitted));
+                            wake_for_picture();
                         } else {
                             let kept = Instant::now();
                             let pic = r.present(&fr.priv_regs, &fr.mem);
@@ -2883,6 +2935,7 @@ impl Game {
                             job_lat(submitted, job_start, executed, kept);
                             crate::picture_log::game_job(submitted, job_start, executed, kept, Instant::now());
                             let _ = tx.send((pic, false, submitted));
+                            wake_for_picture();
                         }
                         if let (Some(t), Some(s)) = (&timer, slot) {
                             t.lock().unwrap_or_else(|e| e.into_inner()).end(s);
@@ -3693,6 +3746,7 @@ impl Game {
         }
         let gen = self.picture_gen;
         self.take_pictures();
+        self.release_paced(true);
         self.inbetween_frames(now);
         if self.picture_gen != gen {
             self.pacer.drawn(cap, now);
@@ -3700,36 +3754,87 @@ impl Game {
         }
     }
 
-    /// Takes the game's finished pictures from the render thread.
+    /// Takes the game's finished pictures from the render thread. With
+    /// even pacing a picture may wait for its time (`crate::even_pace`).
     fn take_pictures(&mut self) {
-        let Some(gpu) = self.gpu.as_mut() else { return };
-        while let Ok((p, replayable, submitted)) = gpu.pictures.try_recv() {
-            if p.is_some() {
-                if self.clean_now {
-                    self.clean_picture = p.clone();
-                }
-                if self.travel_hold {
-                    // The travel menu keeps the area's picture up.
+        let Some(gpu) = self.gpu.as_ref() else { return };
+        let got: Vec<_> = gpu.pictures.try_iter().collect();
+        for (p, replayable, submitted) in got {
+            let Some(p) = p else { continue };
+            if self.clean_now {
+                self.clean_picture = Some(p.clone());
+            }
+            if self.travel_hold {
+                // The travel menu keeps the area's picture up.
+                continue;
+            }
+            if self.pace_on() {
+                let now = Instant::now();
+                if let Some(due) = self.pace.arrive(now, submitted, self.inbetween.cost_ms()) {
+                    // An older picture still waiting is shown now.
+                    if let Some(old) = self.pace.hold(now, p, replayable, submitted, due) {
+                        self.use_game_picture(old.pic, old.replayable, old.submitted);
+                    }
                     continue;
                 }
-                self.inbetween.real(Instant::now(), replayable, submitted, self.display.fps_cap);
-                crate::picture_log::game_taken(submitted, self.inbetween.gen(), Instant::now());
-                // The game shows the frame before: this picture is alpha 0
-                // of the newest frame's in-betweens.
-                self.picture = p;
-                self.picture_gen += 1;
-                self.picture_src = "tick";
-                // In-betweens of the frame before that are still held: too late.
-                gpu.held.clear();
-                gpu.shown_key = self.inbetween.gen() as f64;
-                self.timing.shown();
             }
+            self.use_game_picture(p, replayable, submitted);
         }
+        self.release_paced(false);
+    }
+
+    /// Even pacing is in play: on, with VSync off, no frame generation or
+    /// VR, in plain play.
+    fn pace_on(&self) -> bool {
+        crate::even_pace::enabled(self.display.even_pace)
+            && self.vr.is_none()
+            && !self.travel.active
+            && !self.travel_hold
+            && self.loading_alpha <= 0.0
+            && !self.settings.open
+            && self.modern.photo.is_none()
+            && self.boot.state == RunState::Running
+            && self.gpu.as_ref().is_some_and(|g| g.fg.is_none() && no_vsync(g.config.present_mode))
+    }
+
+    /// Shows the picture even pacing holds once its time has come (at once
+    /// when pacing is no longer in play). `spin`: spin out the last stretch.
+    fn release_paced(&mut self, spin: bool) -> bool {
+        if self.pace.due().is_none() {
+            return false;
+        }
+        let force = !self.pace_on();
+        match self.pace.release(force, spin) {
+            Some(h) => {
+                self.use_game_picture(h.pic, h.replayable, h.submitted);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// A game frame's picture becomes the one shown.
+    fn use_game_picture(&mut self, p: gpu::Texture, replayable: bool, submitted: Instant) {
+        self.inbetween.real(Instant::now(), replayable, submitted, self.display.fps_cap);
+        crate::picture_log::game_taken(submitted, self.inbetween.gen(), Instant::now());
+        // The game shows the frame before: this picture is alpha 0
+        // of the newest frame's in-betweens.
+        self.picture = Some(p);
+        self.picture_gen += 1;
+        self.picture_src = "tick";
+        if let Some(gpu) = self.gpu.as_mut() {
+            // In-betweens of the frame before that are still held: too late.
+            gpu.held.clear();
+            gpu.shown_key = self.inbetween.gen() as f64;
+        }
+        self.timing.shown();
     }
 
     /// In-between frames: takes a finished one, and asks for the next when
     /// the render thread is idle (see `crate::inbetween`).
     fn inbetween_frames(&mut self, now: Instant) {
+        // Even pacing at a steady 60: no in-betweens (all or nothing).
+        let paced = self.pace_on() && !self.pace.between();
         let Some(gpu) = self.gpu.as_mut() else { return };
         while let Ok((gen, took, p, at, alpha)) = gpu.replays.try_recv() {
             if self.inbetween.done(gen, took, now) && !self.travel_hold {
@@ -3762,7 +3867,7 @@ impl Game {
         let vr = self.vr.as_ref().is_some_and(|v| v.running());
         // DLSS frame generation makes the in-between frames itself.
         let fg_on = gpu.fg.as_ref().is_some_and(|f| f.active);
-        let on = self.display.inbetween && !fg_on && !vr && !self.settings.open && self.modern.photo.is_none() && self.boot.state == RunState::Running && !self.load_warm.active();
+        let on = self.display.inbetween && !fg_on && !vr && !self.settings.open && self.modern.photo.is_none() && self.boot.state == RunState::Running && !self.load_warm.active() && !paced;
         // A load warm-up: the newest frame drawn again, never shown.
         if let Some(tx) = self.load_warm.want_replay(gpu.rt.pending() == 0, now) {
             gpu.rt.run(move |r| {
@@ -3795,6 +3900,8 @@ impl Game {
                 let p = r.replay(alpha);
                 crate::picture_log::between_job(gen, alpha, t, Instant::now());
                 let _ = tx.send((gen, t.elapsed(), p, at, alpha));
+                // The render thread is free again: the next one may be asked.
+                wake_for_picture();
             });
         }
     }
@@ -3911,7 +4018,13 @@ impl Game {
             let playing = !self.menus.active(self.ticks);
             let ran = self.cheats.ticks(ran, &self.display.cheats, playing, self.online.is_some());
             let _busy = crate::bootlog::open().then(|| crate::bootlog::Busy::new("game ticks (with fast or seamless area loads)"));
-            for _ in 0..ran {
+            // Even pacing: when each tick was due on the game's clock (the
+            // last one owed `alpha` of a tick ago, the ones before a tick apart).
+            let period = self.clock.tick_duration();
+            let back = period.mul_f32(step.alpha.clamp(0.0, 1.0));
+            for k in 0..ran {
+                let behind = u32::try_from(ran).unwrap_or(u32::MAX).saturating_sub(1 + u32::try_from(k).unwrap_or(0));
+                self.tick_slot = now.checked_sub(back + period * behind);
                 self.tick();
                 if self.take_recap() || self.take_travel() {
                     break;
@@ -3951,6 +4064,7 @@ impl Game {
         }
         self.rprof.mark(RP_TICKS);
         self.take_pictures();
+        self.release_paced(true);
         self.rprof.mark(RP_PICTURES);
         self.inbetween_frames(Instant::now());
         self.rprof.mark(RP_INBETWEEN);
@@ -4538,6 +4652,9 @@ impl ApplicationHandler for Game {
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        if matches!(event, WindowEvent::KeyboardInput { .. } | WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. }) && crate::picture_log::on() {
+            self.last_input = Some(Instant::now());
+        }
         match event {
             WindowEvent::CloseRequested => el.exit(),
             WindowEvent::Resized(size) => {
@@ -4935,6 +5052,9 @@ impl ApplicationHandler for Game {
 
     fn device_event(&mut self, _el: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
         if let DeviceEvent::MouseMotion { delta } = event {
+            if crate::picture_log::on() {
+                self.last_input = Some(Instant::now());
+            }
             if self.modern_mouse(delta.0, delta.1) {
                 return;
             }
@@ -4955,6 +5075,8 @@ impl ApplicationHandler for Game {
         // next frame's time; the pacer spins the last stretch.
         match self.pacer.ready(self.frame_cap()) {
             Err(at) => {
+                // A paced picture due before then: wake for it.
+                let at = self.pace.due().map_or(at, |d| at.min(d.checked_sub(crate::even_pace::SPIN).unwrap_or(d)));
                 self.rprof.waited(at);
                 el.set_control_flow(ControlFlow::WaitUntil(at));
             }
@@ -5110,6 +5232,52 @@ fn no_vsync(m: gpu::PresentMode) -> bool {
 fn show_in_sim() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("SOR_SHOW_IN_SIM").map_or(true, |v| v.trim() != "0"))
+}
+
+/// show-wake-v1: the render thread wakes the game's frame as soon as a
+/// picture is ready, so it is shown at once instead of at the waiting
+/// call's next millisecond (1-3 ms on Windows; run21 arena: +1.7 ms on
+/// average in the intervals over 20 ms). `SOR_SHOW_WAKE=0`: old.
+/// `SOR_RAM_HASH_LOG=FILE`: one line per game tick, `tick hash` of main
+/// RAM after the tick, to prove a host-side change leaves the game alone
+/// (two runs from the same snapshot with the same scripted presses must
+/// write the same file). Costs a few ms a tick: not for timed runs.
+fn ram_hash_log(tick: u64, ram: Option<&[u8]>) {
+    use std::io::Write as _;
+    static OUT: std::sync::OnceLock<Option<std::sync::Mutex<std::io::BufWriter<std::fs::File>>>> = std::sync::OnceLock::new();
+    let Some(ram) = ram else { return };
+    let Some(out) = OUT.get_or_init(|| std::env::var_os("SOR_RAM_HASH_LOG").and_then(|p| std::fs::File::create(p).ok()).map(|f| std::sync::Mutex::new(std::io::BufWriter::new(f)))) else { return };
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for c in ram.chunks_exact(8) {
+        let w = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+        h = (h ^ w).wrapping_mul(0x0000_0100_0000_01b3).rotate_left(29);
+    }
+    let mut o = out.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = writeln!(o, "{tick} {h:016x}");
+    if tick % 60 == 0 {
+        let _ = o.flush();
+    }
+}
+
+/// Game frames the graphics front end keeps in flight while the game runs
+/// (its VU1 and GS workers finish them behind the main loop); each one is a
+/// tick more between a press and its picture. `SOR_FE_KEEP=0|1|2` (test
+/// switch for the input latency work; default 2 as always).
+fn fe_keep() -> usize {
+    static K: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *K.get_or_init(|| std::env::var("SOR_FE_KEEP").ok().and_then(|v| v.trim().parse().ok()).filter(|k| *k <= 2).unwrap_or(2))
+}
+
+fn show_wake() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOR_SHOW_WAKE").map_or(true, |v| v.trim() != "0"))
+}
+
+/// The render thread: a picture (or an in-between frame) is ready.
+fn wake_for_picture() {
+    if show_wake() && show_in_sim() {
+        sor_machine::wake_host();
+    }
 }
 
 /// The crowd meter and the lock-on wreath are painted (on the CPU, then
@@ -5342,6 +5510,7 @@ impl Game {
                     println!("perf test: {l}");
                 }
                 println!("perf test: {}", self.inbetween.line());
+        println!("perf test: {}", self.pace.line());
                 println!("perf test: {}", sor_render::gpu_profile_text());
                 if let Some(r) = self.timing.record.as_ref() {
                     for l in r.summary() {

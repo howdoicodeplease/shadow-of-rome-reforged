@@ -47,13 +47,14 @@ const PACK_WAIT: Duration = Duration::from_millis(1500);
 /// No new warm-up this soon after the last one ended.
 const GAP: Duration = Duration::from_secs(2);
 
-/// `SOR_LOAD_WARM=1` turns it on (default off since the Vulkan boss rush
-/// crash, Dec 22: hidden replays ran ~250 a second with nothing waiting for
-/// the GPU, so submissions and what they keep alive piled up; fixed by
-/// `MIN_GAP` and the GPU wait after each replay, not yet checked in play).
+/// On by default; `SOR_LOAD_WARM=0` turns it off. (It was off for a while
+/// after the Vulkan boss rush crash, Dec 22: hidden replays ran ~250 a
+/// second with nothing waiting for the GPU; fixed by `MIN_GAP` and the GPU
+/// wait after each replay, then checked in a Vulkan boss rush run: 13
+/// warm-ups of at most 412 ms, no crash.)
 pub fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("SOR_LOAD_WARM").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| std::env::var("SOR_LOAD_WARM").map_or(true, |v| v.trim() != "0"))
 }
 
 /// The shortest time between two warm-up replays (one per tick at most:

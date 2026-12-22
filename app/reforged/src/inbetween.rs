@@ -205,6 +205,11 @@ impl Inbetween {
     }
 
     /// The game pictures come in so far: a request's `gen`.
+    /// A replay's smoothed cost on the render thread, ms (4 until measured).
+    pub fn cost_ms(&self) -> f32 {
+        self.cost.map_or(4.0, |c| c.as_secs_f32() * 1000.0)
+    }
+
     pub fn gen(&self) -> u64 {
         self.gen
     }
