@@ -448,7 +448,7 @@ impl Renderer {
 
     /// The render scale `upscale_ratio_update` moves to, with or without
     /// 3D on screen.
-    fn render_ratio_for(&self, three_d: bool) -> f32 {
+    pub(crate) fn render_ratio_for(&self, three_d: bool) -> f32 {
         // VR: the eyes' own resolution (lower with foveated rendering).
         let vr = self.vr_ratio().filter(|_| three_d);
         if let Some(r) = vr {

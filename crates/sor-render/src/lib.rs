@@ -1737,6 +1737,7 @@ impl Renderer {
     pub fn execute(&mut self, cmds: &[Command], mem: &LocalMemory) {
         let _watch = prof::watch();
         self.movie_clock += 1;
+        self.upscale_ratio_early(cmds);
         // Buffers kept through a rescale are at the old scale: drawing goes
         // into fresh ones.
         for k in std::mem::take(&mut self.held).into_keys() {
@@ -4738,6 +4739,31 @@ impl Renderer {
         self.flush_forget();
         w.lap(3);
         w.done();
+    }
+
+    /// The first 3D frame after a load (or a menu, a movie) is drawn at the
+    /// upscaler's render size: the scale moves before the frame instead of
+    /// after its present, so its targets are not made at full size and then
+    /// again at the render size the next frame. `SOR_EARLY_3D_SCALE=0`: off
+    /// (that frame drawn at full size, the old way).
+    fn upscale_ratio_early(&mut self, cmds: &[Command]) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("SOR_EARLY_3D_SCALE").map_or(true, |v| v.trim() != "0")) {
+            return;
+        }
+        let want = self.render_ratio_for(true);
+        if (want - self.settings.render_ratio).abs() <= 1e-3 || self.native.is_empty() {
+            return;
+        }
+        if !cmds.iter().any(|c| matches!(self.native_mark(c), Some(ui_layer::NativeMark::Scene))) {
+            return;
+        }
+        self.settings.render_ratio = want;
+        self.taa.reset = true;
+        self.taa.up.result = None;
+        self.refit();
+        // 3D is on screen from now: the update after the present keeps it.
+        self.taa.last_3d = self.frame;
     }
 
     /// The frame's commands with each native 2D list's draws after its
