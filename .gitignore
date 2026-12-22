@@ -149,3 +149,4 @@ settings-test-out/
 
 # Compressed texture-pack copies the game makes (sor-texcomp)
 /texture-cache/
+play-test-out/
