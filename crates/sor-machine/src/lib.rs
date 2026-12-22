@@ -40,6 +40,7 @@ pub mod coop_look;
 pub mod coop;
 pub mod coop_title;
 pub mod cheats;
+pub mod boss_rush;
 pub mod coop_modes;
 pub mod arena_tips;
 pub mod trial;

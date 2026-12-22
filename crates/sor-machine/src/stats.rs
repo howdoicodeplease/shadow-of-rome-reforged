@@ -115,7 +115,15 @@ impl CallHook for Stats {
             }
             USE_FOOD => self.shared.with(|c| c.food += 1),
             RESULT_TASK_INIT => self.shared.with(|c| c.missions += 1),
-            GAME_OVER => self.shared.with(|c| c.game_overs += 1),
+            GAME_OVER => {
+                // The same fade plays when the player quits to the title:
+                // only leaving because of a fall or a failed fight counts.
+                let g = cx.guest();
+                let left = g.read_u32(crate::boss_rush::LEAVE) & crate::boss_rush::LEAVE_REASON != 0;
+                if left && crate::boss_rush::FAILED.contains(&g.read_u8(crate::boss_rush::REASON)) {
+                    self.shared.with(|c| c.game_overs += 1);
+                }
+            }
             _ => {}
         }
     }

@@ -409,6 +409,21 @@ fn main() {
         h.lock().expect("mode").test_reach = std::env::var_os("SOR_PVP_REACH").is_some();
         Some(h)
     });
+    // SOR_BOSS_RUSH=N: Boss Rush from boss N (0 = first) once the game is
+    // in an area; "off" = the hook installed but off. SOR_RUSH_SLAY=F: the
+    // bosses fall F frames into each fight. SOR_RUSH_DIE=F: the player
+    // falls F frames into the first try at each boss.
+    let rush_env = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u32>().ok());
+    let rush = std::env::var("SOR_BOSS_RUSH").ok().and_then(|v| {
+        let h = sor_machine::boss_rush::install(boot.machine()?);
+        if let Ok(n) = v.parse() {
+            let mut s = sor_machine::boss_rush::lock(&h);
+            s.start(n, true);
+            s.test_slay = rush_env("SOR_RUSH_SLAY");
+            s.test_die = rush_env("SOR_RUSH_DIE");
+        }
+        Some(h)
+    });
     // SOR_ARENA_TIPS=0: the first arena's tutorial boxes stay closed (as
     // in the PC's arena modes); =1: the hook installed but off. The count
     // is printed at the end.
@@ -895,6 +910,12 @@ fn main() {
                         }
                     }
                 }
+            }
+        }
+        if let Some(h) = &rush {
+            let mut s = sor_machine::boss_rush::lock(h);
+            for l in std::mem::take(&mut s.log) {
+                println!("f{f} {l} [clock {} falls {}]", sor_machine::boss_rush::clock_text(s.clock), s.falls);
             }
         }
         if let Some(h) = &coop_title {

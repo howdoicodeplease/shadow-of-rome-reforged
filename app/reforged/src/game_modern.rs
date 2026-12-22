@@ -489,7 +489,9 @@ impl Game {
                 self.chapter_play(i, level);
             }
         }
-        if !self.display.modern.chapter_save {
+        // (A Boss Rush jumps through the story: no chapter is reached.)
+        let rush = self.coop_menu.as_ref().is_some_and(|c| c.rush.on());
+        if !self.display.modern.chapter_save || rush {
             self.modern.ch_due = None;
             return;
         }

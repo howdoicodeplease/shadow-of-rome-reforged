@@ -631,6 +631,7 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
     if let Some(cm) = coop_menu.as_mut() {
         cm.set_records(dir.join("endless.ini"));
         cm.set_trial_records(dir.join("trial.ini"));
+        cm.rush.set_records(crate::boss_rush::records_in(&dir));
     }
     // After the co-op line's hook: the title's lines (its own included)
     // are drawn by the PC title when it is on.
@@ -2053,8 +2054,10 @@ impl Game {
                     endless: self.display.modern.endless_title && local,
                     chapters: self.display.modern.chapter_title && local,
                     trial: self.display.modern.trial_title && local,
+                    rush: self.display.modern.boss_rush_title && local,
                 };
                 cm.set_offer(offer, starting);
+                cm.level = if cm.rush.on() { sor_machine::difficulty::current(m) } else { None };
                 cm.arena_tips_shown = self.display.modern.arena_tips;
                 cm.extras = crate::coop_menu::Extras {
                     kills: self.controls.coop_kills,

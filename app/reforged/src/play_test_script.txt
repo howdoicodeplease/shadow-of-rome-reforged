@@ -128,3 +128,33 @@ route endless-arena
   until title-or-press 180 mash CROSS 2
   watch 4
   expect-clear
+
+route boss-rush
+  boot
+  until title 180 mash START 3
+  title-line
+  until modes-open 15
+  # Boss Rush is the third entry of More Modes.
+  press DOWN
+  press DOWN
+  press CROSS
+  until playing 600 mash CROSS 1
+  watch 10
+  capture rush-boss-1
+  cheat god on
+  cheat onehit on
+  hunt on
+  until wave 2 240 mash SQUARE 0.3
+  until playing 120
+  capture rush-boss-2
+  until wave 3 240 mash SQUARE 0.3
+  hunt off
+  # Back to the title through the pause menu (last row, then Yes).
+  press START
+  until pause 15
+  menu-last
+  maybe choice 8
+  menu-last
+  until title-or-press 180 mash CROSS 2
+  watch 4
+  expect-clear

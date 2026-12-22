@@ -15,6 +15,8 @@
 //! a chapter replays on the difficulty it was reached on or an easier
 //! one). With either on, the title line reads "More Modes".
 //!
+//! Boss Rush (`crate::boss_rush`): every boss in a row, against the clock.
+//!
 //! Everything is drawn here (16:9, PC fonts); the game's title keeps its
 //! own look. All off (F1 > Controller > "Co-op on the title menu", F1 >
 //! Extras > Extra modes) = the game's title untouched.
@@ -309,6 +311,8 @@ pub enum Item {
     Endless,
     /// Solo: replay a reached chapter.
     Chapters,
+    /// Solo: every boss in a row, against the clock.
+    BossRush,
     /// Gladiator's Trial: waves with ability picks, 1 to 4 players.
     Trial,
     Story,
@@ -327,22 +331,24 @@ pub struct Offer {
     pub chapters: bool,
     /// Gladiator's Trial.
     pub trial: bool,
+    /// Boss Rush.
+    pub rush: bool,
 }
 
 impl Default for Offer {
     fn default() -> Offer {
-        Offer { coop: true, endless: false, chapters: false, trial: false }
+        Offer { coop: true, endless: false, chapters: false, trial: false, rush: false }
     }
 }
 
 impl Offer {
     pub fn any(self) -> bool {
-        self.coop || self.endless || self.chapters || self.trial
+        self.coop || self.solo()
     }
 
     /// The title line reads "More Modes" (not just "Co-op").
     pub fn solo(self) -> bool {
-        self.endless || self.chapters || self.trial
+        self.endless || self.chapters || self.trial || self.rush
     }
 
     /// The screen's lines, in order.
@@ -353,6 +359,9 @@ impl Offer {
         }
         if self.chapters {
             v.push(Item::Chapters);
+        }
+        if self.rush {
+            v.push(Item::BossRush);
         }
         if self.trial {
             v.push(Item::Trial);
@@ -382,6 +391,7 @@ impl Item {
         match self {
             Item::Endless => "Endless Arena",
             Item::Chapters => "Chapter Select",
+            Item::BossRush => "Boss Rush",
             Item::Trial => "Gladiator's Trial",
             Item::Story => "Story Together",
             Item::Survive => "Survive Together",
@@ -396,6 +406,7 @@ impl Item {
         match self {
             Item::Endless => "On your own: waves of gladiators that never end, one more each wave. How far can you get?",
             Item::Chapters => "Replay any chapter you have reached, on its difficulty or an easier one.",
+            Item::BossRush => "On your own: every boss of the story in a row, against the clock. Fall and you face the same boss again.",
             Item::Trial => "Alone or with friends: endless waves, and after each one every player picks a new ability. Flaming blades, triple arrows and more.",
             Item::Story => "The whole story with a friend. Player 2 can drop in at any time.",
             Item::Survive => "Endless arena waves, one more gladiator each time. Stand by a fallen friend to revive them.",
@@ -431,6 +442,9 @@ enum View {
     Assign(AssignView),
     /// A level's end: kills per player.
     Results(Results),
+    /// Boss Rush: the boss and the clock, or the end card.
+    Rush(crate::boss_rush::Banner),
+    RushDone(crate::boss_rush::Card),
     /// Gladiator's Trial: the pick card.
     Trial(crate::trial_card::CardScreen),
     /// Gladiator's Trial: everyone fell (waves cleared, best).
@@ -649,6 +663,10 @@ pub struct CoopMenu {
     pub trial_records: Option<PathBuf>,
     /// The run is a Trial.
     trial_run: bool,
+    /// Boss Rush, and the difficulty the game is on (the host fills it
+    /// while a rush is on).
+    pub rush: crate::boss_rush::BossRush,
+    pub level: Option<Level>,
 }
 
 /// Endless Arena's best wave from `endless.ini`.
@@ -687,6 +705,8 @@ impl CoopMenu {
             trial_best: 0,
             trial_records: None,
             trial_run: false,
+            rush: crate::boss_rush::BossRush::new(sor_machine::boss_rush::install(m)),
+            level: None,
             stats,
             look,
             names: Default::default(),
@@ -905,6 +925,9 @@ impl CoopMenu {
             let seats = self.chosen;
             take |= self.picker.frame(&self.trial, pad.buttons, devices, seats.as_ref(), pointer, moved, clicked);
         }
+        if self.in_run && self.rush.on() {
+            take |= self.rush.frame(self.level, pad.buttons);
+        }
         self.extras_frame();
         let card = if self.trial_run && self.in_run {
             let s = trial::lock(&self.trial);
@@ -925,6 +948,10 @@ impl CoopMenu {
             View::Word(words)
         } else if let Some(v) = card {
             v
+        } else if let Some(c) = self.rush.card().filter(|_| self.in_run) {
+            View::RushDone(c)
+        } else if let Some(b) = self.rush.banner().filter(|_| self.in_run) {
+            View::Rush(b)
         } else if let Some((r, _)) = self.results.filter(|_| self.in_run) {
             View::Results(r)
         } else if self.in_run && self.mode() == Mode::Waves {
@@ -964,6 +991,7 @@ impl CoopMenu {
         if std::mem::take(&mut self.trial_run) {
             trial::lock(&self.trial).stop();
         }
+        self.rush.stop();
         arena_mix::lock(&self.mix).stop();
         coop_stats::lock(&self.stats).reset();
         self.modes.lock().unwrap_or_else(|e| e.into_inner()).reset();
@@ -1003,13 +1031,13 @@ impl CoopMenu {
             println!("reforged: chapter select opened");
             return;
         }
-        if item == Item::Endless {
+        if matches!(item, Item::Endless | Item::BossRush) {
             // One player with every device as usual: no seats to pick.
             self.solo = true;
             self.chosen = None;
             self.names = Default::default();
             self.colours = [0; 4];
-            return self.start(Item::Endless);
+            return self.start(item);
         }
         if matches!(item, Item::HostOnline | Item::JoinOnline) {
             self.online_pick = Some(item);
@@ -1039,6 +1067,11 @@ impl CoopMenu {
                 s.best = self.trial_best;
                 s.start(seed);
                 self.trial_run = true;
+            }
+            Item::BossRush => {
+                self.modes.lock().unwrap_or_else(|e| e.into_inner()).mode = Mode::Off;
+                let at = self.rush.start();
+                self.debug.lock().unwrap_or_else(|e| e.into_inner()).start = Some(at);
             }
             Item::Story => {
                 self.modes.lock().unwrap_or_else(|e| e.into_inner()).mode = Mode::Off;
@@ -1158,7 +1191,11 @@ impl CoopMenu {
     /// For the play test: (More Modes screen open, a mode run on, wave
     /// number, what is drawn over the game).
     pub fn test_state(&self) -> (bool, bool, u32, &'static str) {
-        let wave = self.modes.lock().unwrap_or_else(|e| e.into_inner()).wave;
+        // Boss Rush: the number of the boss being fought.
+        let wave = match self.rush.boss_no() {
+            Some(n) => n,
+            None => self.modes.lock().unwrap_or_else(|e| e.into_inner()).wave,
+        };
         let view = match &self.view {
             View::None => "none",
             View::Word(_) => "title words",
@@ -1168,6 +1205,8 @@ impl CoopMenu {
             View::Versus(_) => "versus score",
             View::Assign(_) => "assign screen",
             View::Results(_) => "kills card",
+            View::Rush(_) => "boss rush banner",
+            View::RushDone(_) => "boss rush card",
             View::Trial(_) => "trial pick card",
             View::TrialOver(..) => "trial over card",
         };
@@ -1264,6 +1303,18 @@ impl CoopMenu {
                 r.hash(&mut h);
                 0x2000_0000 | (h.finish() as u32 & 0x1fff_ffff)
             }
+            View::Rush(b) => {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                b.hash(&mut h);
+                0x2000_0000 | (h.finish() as u32 & 0x1fff_ffff)
+            }
+            View::RushDone(v) => {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                v.hash(&mut h);
+                0x2000_0000 | (h.finish() as u32 & 0x1fff_ffff)
+            }
             View::Trial(v) => {
                 use std::hash::{Hash, Hasher};
                 let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -1287,6 +1338,8 @@ impl CoopMenu {
             View::Versus(v) => paint_versus(&self.fonts, w, h, *v),
             View::Assign(a) => (paint_assign(&self.fonts, w, h, a), 0, 0),
             View::Results(r) => paint_results(&self.fonts, w, h, *r),
+            View::Rush(b) => crate::boss_rush::paint_banner(&self.fonts, w, h, b),
+            View::RushDone(v) => (crate::boss_rush::paint_card(&self.fonts, w, h, v), 0, 0),
             View::Trial(v) => (crate::trial_card::paint(&self.fonts, w, h, v), 0, 0),
             View::TrialOver(n, b) => {
                 let (head, sub) = crate::trial_card::over_text(*n, *b);
@@ -1347,8 +1400,8 @@ pub(crate) fn shadowed(c: &mut Canvas, f: &Fonts, face: Face, size: f32, cx: f32
 
 fn paint_screen(f: &Fonts, w: u32, h: u32, items: &[Item], cursor: usize, p2: bool) -> Canvas {
     let (head_y, list_y, step) = layout(items.len());
-    let solo = items.iter().any(|i| matches!(i, Item::Endless | Item::Chapters | Item::Trial));
-    let solo_only = items.iter().any(|i| matches!(i, Item::Endless | Item::Chapters));
+    let solo = items.iter().any(|i| matches!(i, Item::Endless | Item::Chapters | Item::BossRush | Item::Trial));
+    let solo_only = items.iter().any(|i| matches!(i, Item::Endless | Item::Chapters | Item::BossRush));
     let coop = items.contains(&Item::Story);
     let head = if solo { "More Modes" } else { "Co-op" };
     let mut c = Canvas::new(w, h);
@@ -1369,7 +1422,7 @@ fn paint_screen(f: &Fonts, w: u32, h: u32, items: &[Item], cursor: usize, p2: bo
         let y = hf * (list_y + step * i as f32) + hf * 0.015;
         // Solo and co-op entries: a small label left of each group's first.
         let group = match item {
-            Item::Endless | Item::Chapters if i == 0 && coop => Some("Solo"),
+            Item::Endless | Item::Chapters | Item::BossRush if i == 0 && coop => Some("Solo"),
             Item::Trial if coop || solo_only => Some("Trial"),
             Item::Story if solo => Some("Co-op"),
             _ => None,
@@ -1765,14 +1818,17 @@ mod tests {
     #[test]
     fn offer_lists_and_word() {
         assert_eq!(Offer::default().items().first(), Some(&Item::Story));
-        let solo = Offer { coop: false, endless: true, chapters: false, trial: false };
+        let solo = Offer { coop: false, endless: true, chapters: false, trial: false, rush: false };
         assert_eq!(solo.items(), vec![Item::Endless, Item::Back]);
-        assert!(!Offer { coop: false, endless: false, chapters: false, trial: false }.any());
+        let rush = Offer { endless: false, rush: true, ..solo };
+        assert_eq!(rush.items(), vec![Item::BossRush, Item::Back]);
+        assert!(rush.any() && rush.solo());
+        assert!(!Offer { rush: false, ..rush }.any());
     }
 
     #[test]
     fn pointer_hits_each_line() {
-        for n in [4, 6, 8] {
+        for n in [4, 6, 8, 10] {
             let (_, y0, st) = layout(n);
             for i in 0..n {
                 assert_eq!(hit((0.5, y0 + st * i as f32), n), Some(i));
@@ -1780,9 +1836,10 @@ mod tests {
             assert_eq!(hit((0.1, y0), n), None);
             assert_eq!(hit((0.5, y0 - st), n), None);
         }
-        // Everything fits above the note line with all 8 entries.
-        let (_, y0, st) = layout(8);
-        assert!(y0 + st * 8.0 < 0.85);
+        // Everything fits above the note line with all entries.
+        let n = Offer { coop: true, endless: true, chapters: true, trial: true, rush: true }.items().len();
+        let (_, y0, st) = layout(n);
+        assert!(y0 + st * (n as f32) < 0.85);
     }
 
     /// `SOR_MENU_SHOTS=dir cargo test -p reforged coop_menu_shots -- --ignored`
@@ -1800,11 +1857,11 @@ mod tests {
             e.write_header().unwrap().write_image_data(&c.bytes()).unwrap();
         };
         let coop = Offer::default().items();
-        let all = Offer { coop: true, endless: true, chapters: true, trial: true }.items();
+        let all = Offer { coop: true, endless: true, chapters: true, trial: true, rush: true }.items();
         save(&paint_screen(&f, sw, sh, &coop, 1, false), "coop-screen.png");
         save(&paint_screen(&f, sw, sh, &coop, 0, true), "coop-screen-p2.png");
         save(&paint_screen(&f, sw, sh, &all, 0, false), "more-modes.png");
-        save(&paint_screen(&f, sw, sh, &Offer { coop: false, endless: true, chapters: true, trial: true }.items(), 1, false), "more-modes-solo.png");
+        save(&paint_screen(&f, sw, sh, &Offer { coop: false, endless: true, chapters: true, trial: true, rush: true }.items(), 2, false), "more-modes-solo.png");
         save(&paint_over(&f, sw, sh, "Trial over: 7 waves cleared", "A new best!").0, "trial-over.png");
         save(&paint_banner(&f, sw, sh, 7, Some(12), &[]).0, "endless-banner.png");
         let mix: Vec<String> = ["The Arena: the siege engines", "Snow", "Twice the gladiators", "Burning blades: every blow sets fire"].map(String::from).to_vec();

@@ -889,6 +889,7 @@ const SETUP_ROWS: &[(Item, [Option<&str>; 5])] = {
         (Item::ExRow(crate::modern::Id::Parry), [Some("Off"), N, N, N, N]),
         (Item::ExRow(crate::modern::Id::EndlessTitle), all("Off", "On")),
         (Item::ExRow(crate::modern::Id::ChapterTitle), all("Off", "On")),
+        (Item::ExRow(crate::modern::Id::BossRushTitle), all("Off", "On")),
         (Item::ExRow(crate::modern::Id::TrialTitle), all("Off", "On")),
         (Item::ExRow(crate::modern::Id::MixPlaces), all("Off", "On")),
         (Item::ExRow(crate::modern::Id::MixWeather), all("Off", "On")),

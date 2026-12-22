@@ -61,6 +61,7 @@ pub enum Id {
     EndlessTitle,
     ArenaTips,
     ChapterTitle,
+    BossRushTitle,
     TrialTitle,
     MixPlaces,
     MixWeather,
@@ -186,6 +187,7 @@ pub const ROWS: &[Row] = &[
     Row { id: Id::ArenaTips, label: "Tutorial boxes in arena modes", help: "The first arena's how-to-play boxes (attack, pick up weapons, throw...) that the story shows in its first fight. Off (default): Endless Arena, Survive Together and the other wave modes start without them. On: they show as in the story. The story itself always shows them (the game's own Tutorial messages option still applies there).", kind: Kind::Toggle },
     Row { id: Id::EndlessTitle, label: "Endless Arena on the title", help: "Adds Endless Arena to the title menu's More Modes screen: you alone in the first arena against waves of gladiators that never end, one more each wave, until you fall. Your best wave is kept. Off: the entry is gone (the co-op modes stay under their own F1 switch).", kind: Kind::Toggle },
     Row { id: Id::ChapterTitle, label: "Chapter select on the title", help: "Adds Chapter Select to the title menu's More Modes screen, the same list and difficulty choice as the rows above. Off: only here in F1.", kind: Kind::Toggle },
+    Row { id: Id::BossRushTitle, label: "Boss Rush on the title", help: "Adds Boss Rush to the title menu's More Modes screen: you alone against every boss of the story in a row, from Barca to Antonius, against the clock. You start each fight with full life; fall and you face the same boss again while your total keeps counting. Loads and the pause menu do not count. Your best times are kept for each difficulty. Off: the entry is gone and the game is untouched.", kind: Kind::Toggle },
     Row { id: Id::TrialTitle, label: "Gladiator's Trial on the title", help: "Adds Gladiator's Trial to the title menu's More Modes screen: endless arena waves, alone or with up to 3 friends, and after each cleared wave every player picks one of three abilities (Flaming Blade, Triple Shot, Iron Skin and more), with a rare pick every 5th. Your best wave is kept. Off: the entry is gone and the game is untouched.", kind: Kind::Toggle },
     Row { id: Id::MixPlaces, label: "Wave runs move between arenas", help: "Endless Arena, Survive Together and Gladiator's Trial: every 3 cleared waves the fight moves on to another of the game's arenas, in a new shuffled order each run, and that arena's own opening fight is the next wave. Off: the whole run stays in the first arena.", kind: Kind::Toggle },
     Row { id: Id::MixWeather, label: "Wave runs have weather", help: "Wave runs roll the weather for each arena: clear, rain or snow. Rain makes the sand slippery (your steps slide on a little), snow slows every step. Drawn falling over the arena by the PC renderer. Off: always clear.", kind: Kind::Toggle },
@@ -258,6 +260,8 @@ pub struct Modern {
     /// Endless Arena and Chapter Select on the title's More Modes screen.
     pub endless_title: bool,
     pub chapter_title: bool,
+    /// Boss Rush on the title's More Modes screen.
+    pub boss_rush_title: bool,
     /// Gladiator's Trial on the title's More Modes screen.
     pub trial_title: bool,
     /// Wave runs: move between arenas, weather, wave modifiers.
@@ -322,6 +326,7 @@ impl Default for Modern {
             chapter_save: true,
             endless_title: true,
             chapter_title: true,
+            boss_rush_title: true,
             trial_title: true,
             mix_places: true,
             mix_weather: true,
@@ -436,6 +441,7 @@ impl Modern {
                 "chapter_checkpoints" => m.chapter_save = on(v),
                 "endless_arena_title" => m.endless_title = on(v),
                 "chapter_select_title" => m.chapter_title = on(v),
+                "boss_rush_title" => m.boss_rush_title = on(v),
                 "gladiators_trial_title" => m.trial_title = on(v),
                 "wave_runs_move" => m.mix_places = on(v),
                 "wave_runs_weather" => m.mix_weather = on(v),
@@ -506,6 +512,8 @@ impl Modern {
              chapter_checkpoints = {}\n\
              endless_arena_title = {}\n\
              chapter_select_title = {}\n\
+             # Boss Rush (every boss in a row, against the clock) on the title's More Modes screen\n\
+             boss_rush_title = {}\n\
              # Gladiator's Trial (waves with ability picks, solo or co-op) on the title's More Modes screen\n\
              gladiators_trial_title = {}\n\
              # Wave runs (Endless Arena, Survive Together, Gladiator's Trial): move between arenas every 3 waves, rain/snow, wave modifiers\n\
@@ -544,6 +552,7 @@ impl Modern {
             oo(self.chapter_save),
             oo(self.endless_title),
             oo(self.chapter_title),
+            oo(self.boss_rush_title),
             oo(self.trial_title),
             oo(self.mix_places),
             oo(self.mix_weather),
@@ -590,6 +599,7 @@ impl Modern {
             Id::ChapterSave => b(self.chapter_save),
             Id::EndlessTitle => b(self.endless_title),
             Id::ChapterTitle => b(self.chapter_title),
+            Id::BossRushTitle => b(self.boss_rush_title),
             Id::TrialTitle => b(self.trial_title),
             Id::MixPlaces => b(self.mix_places),
             Id::MixWeather => b(self.mix_weather),
@@ -683,6 +693,7 @@ impl Modern {
             Id::ChapterSave => self.chapter_save = on,
             Id::EndlessTitle => self.endless_title = on,
             Id::ChapterTitle => self.chapter_title = on,
+            Id::BossRushTitle => self.boss_rush_title = on,
             Id::TrialTitle => self.trial_title = on,
             Id::MixPlaces => self.mix_places = on,
             Id::MixWeather => self.mix_weather = on,

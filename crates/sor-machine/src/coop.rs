@@ -558,6 +558,15 @@ pub fn stand_up(g: &mut dyn Guest, pl: u32, life: i16) {
     }
 }
 
+/// Headless tests: player 1 falls, as from a deadly blow.
+pub(crate) fn fall(g: &mut dyn Guest) {
+    let pl = g.read_u32(PLAYER_SLOTS);
+    g.write_u16(pl + LIFE, 0xffff);
+    for (i, v) in [1u8, RNO_DIE, 0, 0].into_iter().enumerate() {
+        g.write_u8(pl + RNO + i as u32, v);
+    }
+}
+
 /// Moves a player (position, last position, base position).
 pub fn put(g: &mut dyn Guest, pl: u32, at: [sor_ps2::Ps2F32; 3]) {
     for base in [POS, POS_OLD, POS_B] {

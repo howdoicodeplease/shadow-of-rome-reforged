@@ -74,7 +74,8 @@ fn main() {
     // `--coop N`: N players (sor_machine::coop); `--warp F:AREA` (hex):
     // the debug tools' warp at frame F.
     let mut coop: Option<u8> = None;
-    let mut warps: Vec<(u64, u16)> = Vec::new();
+    // (frame, area, door, scene).
+    let mut warps: Vec<(u64, u16, u8, Option<i16>)> = Vec::new();
     let mut coop_join = false;
     // Player 2's pad: (from, frames, buttons, lx, ly).
     let mut pad2: Vec<(u64, u64, u16, u8, u8)> = Vec::new();
@@ -102,9 +103,15 @@ fn main() {
             }
             "--coop" => coop = it.next().and_then(|v| v.parse().ok()),
             "--warp" => {
-                let v = it.next().expect("--warp F:AREA");
-                let (a, b) = v.split_once(':').expect("--warp F:AREA");
-                warps.push((a.parse().expect("warp frame"), u16::from_str_radix(b, 16).expect("warp area (hex)")));
+                let v = it.next().expect("--warp F:AREA[:DOOR[:SCENE]]");
+                let p: Vec<&str> = v.split(':').collect();
+                assert!((2..=4).contains(&p.len()), "--warp F:AREA[:DOOR[:SCENE]]");
+                warps.push((
+                    p[0].parse().expect("warp frame"),
+                    u16::from_str_radix(p[1], 16).expect("warp area (hex)"),
+                    p.get(2).map_or(0, |d| d.parse().expect("warp door")),
+                    p.get(3).map(|s| s.parse().expect("warp scene")),
+                ));
             }
             "--every" => every = it.next().and_then(|v| v.parse().ok()).expect("every"),
             "--lenient" => opts.lenient = true,
@@ -461,8 +468,8 @@ fn main() {
     let mut f: u64 = if snap_in.is_some() { boot.frames } else { 0 };
     while f < frames {
         if let Some(m) = boot.machine() {
-            for &(_, area) in warps.iter().filter(|w| w.0 == f) {
-                let p = sor_machine::debug::Place { area, ..Default::default() };
+            for &(_, area, door, scene) in warps.iter().filter(|w| w.0 == f) {
+                let p = sor_machine::debug::Place { area, door, scene, ..Default::default() };
                 println!("WARP f{f} area {area:03x}: {}", sor_machine::debug::warp(m, p));
             }
         }
