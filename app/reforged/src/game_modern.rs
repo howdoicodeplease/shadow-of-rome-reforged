@@ -94,13 +94,24 @@ impl ChapterWatch {
     /// Whether a game is on. The game sets its first area, chapter and play
     /// time already while it boots, so these alone kept a "chapter 1" of the
     /// boot or the title menu (over the real one). Nothing counts until the
-    /// game's own task runs (`game`), and the title's menu ends the run.
-    pub fn on(&mut self, title: bool, game: bool) -> bool {
+    /// game's own task runs (`game`), and the title's menu ends the run. So
+    /// does quitting to the title, before its menu is up: the task is over
+    /// and the play time (`time`) starts again, with chapter 1 set (its
+    /// opening movie unlocked chapter 1 on Normal).
+    pub fn on(&mut self, title: bool, game: bool, time: u32) -> bool {
         if title {
             self.playing = false;
             self.jumped();
         } else if game {
             self.playing = true;
+        } else if let Some((_, t)) = self.last.as_mut() {
+            if time < *t {
+                self.playing = false;
+                self.jumped();
+            } else {
+                // Outside the areas in the same run: its time goes on.
+                *t = time;
+            }
         }
         self.playing
     }
@@ -527,8 +538,11 @@ impl Game {
         let busy = m.pc_save.busy();
         let t = sor_machine::transition::travel(m);
         let game = sor_machine::transition::game_on(m);
-        if !self.modern.watch.on(self.menus.title_up(self.ticks), game) {
+        if !self.modern.watch.on(self.menus.title_up(self.ticks), game, time) {
             self.modern.ch_due = None;
+            return;
+        }
+        if !game {
             return;
         }
         if area != 0 && usize::from(chapter) < sor_machine::debug::CHAPTER_MSG.len() {
@@ -1104,24 +1118,29 @@ mod chapter_tests {
         let mut w = ChapterWatch::default();
         // Boot (area and chapter 1 are set already), then the title menu
         // and its difficulty screen.
-        assert!(!w.on(false, false));
-        assert!(!w.on(true, false));
-        assert!(!w.on(false, false));
+        assert!(!w.on(false, false, 45));
+        assert!(!w.on(true, false, 75));
+        assert!(!w.on(false, false, 107));
         // New Game: its loading, the opening movie, the first area.
-        assert!(w.on(false, true));
+        assert!(w.on(false, true, 24));
         assert_eq!(w.see(0, 24), Some(0));
-        assert!(w.on(false, true));
+        assert!(w.on(false, true, 3_470));
         assert_eq!(w.see(0, 3_470), None);
-        // Results and menus outside the areas: still the same run.
-        assert!(w.on(false, false));
-        assert_eq!(w.see(1, 3_900), Some(1));
-        // Back at the title, then a new game: chapter 1 again.
-        assert!(!w.on(true, true));
-        assert!(w.on(false, true));
+        // Something long outside the game's task: still the same run.
+        assert!(w.on(false, false, 3_500));
+        assert!(w.on(false, false, 10_000));
+        assert!(w.on(false, true, 16_000));
+        assert_eq!(w.see(1, 16_000), Some(1));
+        // Quit to the title: chapter 1 is set before its menu is up.
+        assert!(!w.on(false, false, 20));
+        assert!(!w.on(false, false, 50));
+        assert!(!w.on(true, false, 80));
+        // A new game: chapter 1 again.
+        assert!(w.on(false, true, 24));
         assert_eq!(w.see(0, 24), Some(0));
         // A save picked at the title, mid-chapter: none.
-        assert!(!w.on(true, false));
-        assert!(w.on(false, true));
+        assert!(!w.on(true, false, 60));
+        assert!(w.on(false, true, 90_000));
         assert_eq!(w.see(4, 90_000), None);
     }
 
