@@ -160,6 +160,15 @@ pub struct Record {
 
 /// A game frame later than this is a missed tick (half a 60 Hz tick late).
 const LATE_MS: f32 = 25.0;
+/// The load window also lasts until no shown picture is further than this
+/// from the one before (three ticks): after a load the game frames settle
+/// first, the pictures ~0.2 s later (first ray tracing builds, DLSS made,
+/// texture pack uploads: 52-78 ms pictures at 0.66-0.8 s in run18's arena
+/// with DLSS, which were that run's shown 0.1% low). Slow play (native 4K
+/// path tracing, 35-45 ms pictures) and in-between judder stay in play;
+/// at most `SHOWN_SETTLE` more game frames are waited for.
+const SHOWN_LATE_MS: f32 = 50.0;
+const SHOWN_SETTLE: usize = 120;
 
 impl Record {
     pub fn new() -> Self {
@@ -195,15 +204,27 @@ impl Record {
         }
     }
 
-    /// The play figures: the load freeze (until the first second of
-    /// steady 60 Hz game frames), then the lows over the rest with the
-    /// harness frames left out.
+    /// The play figures: the load window (until the first second of
+    /// steady 60 Hz game frames with no shown picture over two ticks
+    /// apart), then the lows over the rest with the harness frames left
+    /// out; then the load window's own figures and the lows of everything
+    /// (load included) for comparison.
     pub fn summary(&self) -> Vec<String> {
-        let Some(si) = self.ticks.windows(60).position(|w| w.iter().all(|e| e.1 <= LATE_MS)) else {
+        let start_of = |e: &(f64, f32, bool)| e.0 - f64::from(e.1) / 1000.0;
+        let steady = |si: usize| -> bool {
+            let w = &self.ticks[si..si + 60];
+            if !w.iter().all(|e| e.1 <= LATE_MS) {
+                return false;
+            }
+            let (a, b) = (start_of(&w[0]), w[59].0);
+            self.shown.iter().filter(|e| e.0 > a && e.0 <= b && !e.2).all(|e| e.1 <= SHOWN_LATE_MS)
+        };
+        let Some(gi) = self.ticks.windows(60).position(|w| w.iter().all(|e| e.1 <= LATE_MS)) else {
             return vec![format!("load: never steady at 60 ({} game frames recorded)", self.ticks.len())];
         };
+        let si = (gi..(gi + SHOWN_SETTLE).min(self.ticks.len().saturating_sub(59))).find(|&si| steady(si)).unwrap_or(gi);
         // The steady second starts where its first interval began.
-        let from = self.ticks[si].0 - f64::from(self.ticks[si].1) / 1000.0;
+        let from = start_of(&self.ticks[si]);
         let play = |v: &[(f64, f32, bool)]| -> (Vec<f32>, usize) {
             let mut out = Vec::new();
             let mut left = 0;
@@ -220,8 +241,16 @@ impl Record {
         let (s, sh) = play(&self.shown);
         let missed = t.iter().filter(|&&ms| ms > LATE_MS).count();
         let worst = |v: &[f32]| v.iter().copied().fold(0.0f32, f32::max);
+        let load = |v: &[(f64, f32, bool)]| -> Vec<f32> { v.iter().filter(|e| e.0 <= from && !e.2).map(|e| e.1).collect() };
+        let all = |v: &[(f64, f32, bool)]| -> Vec<f32> { v.iter().filter(|e| !e.2).map(|e| e.1).collect() };
+        let (lt, ls) = (load(&self.ticks), load(&self.shown));
+        let (at, als) = (all(&self.ticks), all(&self.shown));
+        let over = |v: &[f32], ms: f32| v.iter().filter(|&&x| x > ms).count();
         vec![
-            format!("load: {:.0} ms until steady 60 (the first second with every game frame under {LATE_MS} ms)", from.max(0.0) * 1000.0),
+            format!(
+                "load: {:.0} ms until steady 60 (the first second with every game frame under {LATE_MS} ms and every shown picture under {SHOWN_LATE_MS} ms)",
+                from.max(0.0) * 1000.0
+            ),
             format!(
                 "play ({:.0} s, {} game frames, {} shown, {} + {} harness frames left out): game 1% low {:.1} FPS, 0.1% low {:.1} FPS, worst {:.1} ms, missed ticks {}; shown 1% low {:.1} FPS, 0.1% low {:.1} FPS, worst {:.1} ms",
                 self.ticks.last().map_or(0.0, |e| e.0) - from,
@@ -236,6 +265,25 @@ impl Record {
                 low_fps(s.iter().copied(), 0.01),
                 low_fps(s.iter().copied(), 0.001),
                 worst(&s)
+            ),
+            format!(
+                "load window ({:.0} ms): {} game frames, worst {:.1} ms, {} over {LATE_MS} ms; {} shown, worst {:.1} ms, {} over {SHOWN_LATE_MS} ms",
+                from.max(0.0) * 1000.0,
+                lt.len(),
+                worst(&lt),
+                over(&lt, LATE_MS),
+                ls.len(),
+                worst(&ls),
+                over(&ls, SHOWN_LATE_MS)
+            ),
+            format!(
+                "all-in (load window included, harness frames left out): game 1% low {:.1} FPS, 0.1% low {:.1} FPS, worst {:.1} ms; shown 1% low {:.1} FPS, 0.1% low {:.1} FPS, worst {:.1} ms",
+                low_fps(at.iter().copied(), 0.01),
+                low_fps(at.iter().copied(), 0.001),
+                worst(&at),
+                low_fps(als.iter().copied(), 0.01),
+                low_fps(als.iter().copied(), 0.001),
+                worst(&als)
             ),
         ]
     }
@@ -601,8 +649,38 @@ mod tests {
         // 0.1% of 2998 = the 2 slowest: (30 + 16.7) / 2 ms.
         assert!(s[1].contains("0.1% low 42.8 FPS"), "{}", s[1]);
         assert_eq!(r.csv().lines().count(), 1 + 3003);
+        assert!(s[2].starts_with("load window (1007 ms): 4 game frames, worst 900.0 ms, 3 over"), "{}", s[2]);
+        assert!(s[3].contains("worst 900.0 ms"), "{}", s[3]);
         // 0.1% of 1000 frames is the single slowest.
         assert!((low_fps(std::iter::repeat_n(16.0, 999).chain([40.0]), 0.001) - 25.0).abs() < 0.01);
+    }
+
+    /// The load window lasts until the pictures settle too: game frames
+    /// steady while the first pictures after a load still stall.
+    #[test]
+    fn load_window_waits_for_the_pictures() {
+        let mut r = Record { start: Some(Instant::now()), ..Default::default() };
+        let (mut t, mut st) = (0.0f64, 0.0f64);
+        for i in 0..1200 {
+            let ms = if i == 0 { 300.0 } else { 16.7 };
+            t += f64::from(ms) / 1000.0;
+            r.ticks.push((t, ms, false));
+        }
+        // Pictures: 70 ms stalls for the first 0.6 s of steady game frames,
+        // then a 25 ms in-between pair now and then in play.
+        let mut i = 0;
+        while st < t {
+            let ms = if st < 0.9 && i % 6 == 5 { 70.0 } else if i % 40 == 39 { 25.0 } else { 16.7 };
+            st += f64::from(ms) / 1000.0;
+            r.shown.push((st, ms, false));
+            i += 1;
+        }
+        let s = r.summary();
+        let load: f64 = s[0].trim_start_matches("load: ").split(' ').next().unwrap().parse().unwrap();
+        assert!(load >= 850.0, "{}", s[0]);
+        assert!(s[1].contains("shown 1% low") && s[1].ends_with("worst 25.0 ms"), "{}", s[1]);
+        assert!(s[2].contains("worst 70.0 ms"), "{}", s[2]);
+        assert!(s[3].contains("worst 300.0 ms"), "{}", s[3]);
     }
 
     #[test]
