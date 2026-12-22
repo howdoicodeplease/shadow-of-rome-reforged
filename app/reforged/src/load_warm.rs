@@ -47,11 +47,18 @@ const PACK_WAIT: Duration = Duration::from_millis(1500);
 /// No new warm-up this soon after the last one ended.
 const GAP: Duration = Duration::from_secs(2);
 
-/// `SOR_LOAD_WARM` (default on; 0 = off).
+/// `SOR_LOAD_WARM=1` turns it on (default off since the Vulkan boss rush
+/// crash, Dec 22: hidden replays ran ~250 a second with nothing waiting for
+/// the GPU, so submissions and what they keep alive piled up; fixed by
+/// `MIN_GAP` and the GPU wait after each replay, not yet checked in play).
 pub fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("SOR_LOAD_WARM").map_or(true, |v| v.trim() != "0"))
+    *ON.get_or_init(|| std::env::var("SOR_LOAD_WARM").is_ok_and(|v| v.trim() == "1"))
 }
+
+/// The shortest time between two warm-up replays (one per tick at most:
+/// never back to back).
+const MIN_GAP: Duration = Duration::from_micros(16_667);
 
 /// What a warm-up waits for (also the log's order).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -96,6 +103,7 @@ struct Run {
     start: Instant,
     area: Option<u32>,
     in_flight: bool,
+    last_ask: Option<Instant>,
     replays: u32,
     no_picture: u32,
     fast: u32,
@@ -166,6 +174,7 @@ impl LoadWarm {
             start: now,
             area: warm::area(),
             in_flight: false,
+            last_ask: None,
             replays: 0,
             no_picture: 0,
             fast: 0,
@@ -178,14 +187,17 @@ impl LoadWarm {
         true
     }
 
-    /// A replay for the render thread when it is idle: the sender for its
-    /// time (None: it gave no picture).
-    pub(crate) fn want_replay(&mut self, idle: bool) -> Option<Sender<Option<Duration>>> {
+    /// A replay for the render thread when it is idle, at most one per
+    /// `MIN_GAP`: the sender for its time (None: it gave no picture). The
+    /// job waits for the GPU to finish the replay before it answers, so
+    /// replays never pile up on the GPU.
+    pub(crate) fn want_replay(&mut self, idle: bool, now: Instant) -> Option<Sender<Option<Duration>>> {
         let r = self.run.as_mut()?;
-        if r.in_flight || !idle {
+        if r.in_flight || !idle || r.last_ask.is_some_and(|t| now.saturating_duration_since(t) < MIN_GAP) {
             return None;
         }
         r.in_flight = true;
+        r.last_ask = Some(now);
         Some(self.tx.clone())
     }
 
@@ -280,19 +292,22 @@ mod tests {
         assert!(w.step(t0, true, 1, 2, busy));
         assert!(w.active());
         // A replay is asked for only when the render thread is idle, one at a time.
-        assert!(w.want_replay(false).is_none());
-        let tx = w.want_replay(true).expect("replay");
-        assert!(w.want_replay(true).is_none());
+        assert!(w.want_replay(false, t0).is_none());
+        let tx = w.want_replay(true, t0).expect("replay");
+        assert!(w.want_replay(true, t0).is_none());
         tx.send(Some(ms(80))).unwrap();
+        assert!(w.step(t0 + ms(5), true, 1, 2, busy));
+        // Never two within a tick, even with the render thread idle.
+        assert!(w.want_replay(true, t0 + ms(10)).is_none());
         assert!(w.step(t0 + ms(100), true, 1, 2, busy));
         // Pipelines and DLSS done, packs still reading.
         let packs = Waiting { packs: 2, ..Default::default() };
         for i in 0..3 {
-            w.want_replay(true).expect("replay").send(Some(ms(8))).unwrap();
+            w.want_replay(true, t0 + ms(150 + i * 20)).expect("replay").send(Some(ms(8))).unwrap();
             assert!(w.step(t0 + ms(200 + i * 20), true, 1, 2, packs));
         }
         // Everything done: the hold ends and says what it waited for.
-        w.want_replay(true).expect("replay").send(Some(ms(8))).unwrap();
+        w.want_replay(true, t0 + ms(300)).expect("replay").send(Some(ms(8))).unwrap();
         assert!(!w.step(t0 + ms(400), true, 1, 2, Waiting::default()));
         assert!(!w.active());
         let line = w.last_line.clone().expect("line");
@@ -312,7 +327,7 @@ mod tests {
         assert!(w.step(t0, true, 1, 2, Waiting::default()));
         // 4K path tracing: every replay over a tick, the first ones far over.
         for (i, took) in [90, 60, 24, 23, 24].into_iter().enumerate() {
-            w.want_replay(true).expect("replay").send(Some(ms(took))).unwrap();
+            w.want_replay(true, t0 + ms(100 * i as u64)).expect("replay").send(Some(ms(took))).unwrap();
             let held = w.step(t0 + ms(100 * (i as u64 + 1)), true, 1, 2, Waiting::default());
             assert_eq!(held, i < 4, "replay {i}");
         }
@@ -330,8 +345,8 @@ mod tests {
         // A new area soon after: no hold (GAP); later: a hold.
         assert!(!w.step(t0 + CAP + ms(100), true, 2, 2, busy));
         assert!(w.step(t0 + CAP + ms(3000), true, 3, 2, busy));
-        for _ in 0..NO_REPLAY {
-            w.want_replay(true).expect("replay").send(None).unwrap();
+        for k in 0..NO_REPLAY {
+            w.want_replay(true, t0 + CAP + ms(3000 + 20 * u64::from(k))).expect("replay").send(None).unwrap();
             w.step(t0 + CAP + ms(3100), true, 3, 2, busy);
         }
         assert!(!w.active());

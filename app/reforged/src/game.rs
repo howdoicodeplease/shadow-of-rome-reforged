@@ -3652,10 +3652,14 @@ impl Game {
         let fg_on = gpu.fg.as_ref().is_some_and(|f| f.active);
         let on = self.display.inbetween && !fg_on && !vr && !self.settings.open && self.modern.photo.is_none() && self.boot.state == RunState::Running && !self.load_warm.active();
         // A load warm-up: the newest frame drawn again, never shown.
-        if let Some(tx) = self.load_warm.want_replay(gpu.rt.pending() == 0) {
+        if let Some(tx) = self.load_warm.want_replay(gpu.rt.pending() == 0, now) {
             gpu.rt.run(move |r| {
                 let t = Instant::now();
                 let p = r.replay(1.0);
+                // Nothing is presented, so nothing else waits for the GPU:
+                // without this the hidden replays ran far ahead of it and
+                // their submissions piled up (the Vulkan boss rush crash).
+                r.wait_gpu();
                 let _ = tx.send(p.is_some().then(|| t.elapsed()));
             });
         }

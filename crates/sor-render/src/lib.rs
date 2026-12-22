@@ -1792,6 +1792,12 @@ impl Renderer {
 
     /// Runs a list of GS commands. `mem` is the GS local memory as it is
     /// now (used to seed new render targets).
+    /// Waits until the GPU has finished everything submitted so far (a
+    /// hidden replay, which no present paces: `reforged` load warm-up).
+    pub fn wait_gpu(&self) {
+        let _ = self.device.poll(gpu::PollType::wait_indefinitely());
+    }
+
     pub fn execute(&mut self, cmds: &[Command], mem: &LocalMemory) {
         let _watch = prof::watch();
         self.movie_clock += 1;
