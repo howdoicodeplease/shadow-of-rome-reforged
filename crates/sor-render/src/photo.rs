@@ -1074,13 +1074,16 @@ impl Renderer {
             pass(&device, l, enc, &mut *hook, FsShader::Atmos, "fs_apply", (&target_view, [tw, th], vp), ub, &[(1, &cv), (3, &dv), (4, sky1), (5, sh)], true)
         })();
         // Mist, depth of field and focus blur, on the picture with its fog.
-        let mut deep = false;
+        let (mut deep, mut late) = (false, false);
         if ok && depth_fx {
             let job = crate::depth_fx::Job { target: (&t.tex, &target_view), area: (w, h), colour, depth: &dv, wfp, eye, forward, up, time };
             crate::gpu_prof::mark(&mut self.gprof, enc, "depth fx: copies");
             let mist = self.atmos.depth_fx.draw_mist(&device, enc, &mut *hook, &job);
             crate::gpu_prof::mark(&mut self.gprof, enc, "depth fx: mist");
-            let lens = self.atmos.depth_fx.draw_blur(&device, enc, &mut *hook, &job);
+            // With anti-aliasing the lens blur goes over its result.
+            let wait = if taa_on && crate::pc_frame::pc_aa() { self.atmos.depth_fx.wait(&device, real, &job, self.taa.jitter()) } else { crate::depth_fx::Wait::Now };
+            late = wait == crate::depth_fx::Wait::Later;
+            let lens = wait == crate::depth_fx::Wait::Now && self.atmos.depth_fx.draw_blur(&device, enc, &mut *hook, &job);
             crate::gpu_prof::mark(&mut self.gprof, enc, "depth fx: lens blur");
             deep = mist || lens;
         }
@@ -1089,6 +1092,11 @@ impl Renderer {
         if ok && blur > 0 && self.atmos.cut_at != Some(frame_no) {
             let job = BlurJob { target: (&t.tex, &target_view), area: (w, h), k, sc, camera: &camera, pfw, wfp, eye, level: blur, frame: frame_no, real, motion: motion.as_ref(), cam_move, taa_on };
             blurred = self.atmos.motion_blur(&device, enc, &mut *hook, job);
+        }
+        if late {
+            if let Some(s) = self.atmos.sized.as_mut() {
+                self.atmos.depth_fx.keep(enc, real, &mut s.3, &t.tex);
+            }
         }
         if real {
             self.atmos.prev = (blur > 0).then(|| PrevFrame { pfw, eye, frame: frame_no, size: (w, h) });

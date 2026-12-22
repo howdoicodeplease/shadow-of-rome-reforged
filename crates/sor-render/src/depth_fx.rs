@@ -13,10 +13,13 @@
 //! mist are drawn only where the game has them.
 //!
 //! Drawn by [`crate::photo`]'s `atmos_run`, after the fog and before motion
-//! blur, on the frame buffer. Off: nothing runs.
+//! blur, on the frame buffer. Off: nothing runs. With anti-aliasing the lens
+//! blur waits ([`Late`]) and goes over the resolved picture instead
+//! (`taa_resolve`): blurred before it, the background would go into the
+//! upscaler's history, where trails of what moves in front of it show.
 //!
 //! Environment overrides: `SOR_DOF=off|low|high`, `SOR_FOCUS_BLUR=0|1`,
-//! `SOR_MIST=0|1`, `SOR_DEPTH_FX_LOG=1`, and for looking at a value
+//! `SOR_MIST=0|1`, `SOR_DOF_LATE=0` (lens blur always before anti-aliasing), `SOR_DEPTH_FX_LOG=1`, and for looking at a value
 //! `SOR_DEPTH_FX_TUNE=k=v,..` (radius, near, mist). For timing them in one
 //! run: `SOR_DEPTH_FX_FORCE=1`, `SOR_DEPTH_FX_AB=SECONDS` (below).
 
@@ -54,6 +57,7 @@ struct DofU {
     dof: [f32; 4],
     near: [f32; 4],
     focus_far: [f32; 4],
+    map: [f32; 4],
 }
 
 #[repr(C)]
@@ -110,8 +114,32 @@ pub(crate) struct DepthFx {
     /// looking up and down does not lift the mist.
     ground: Option<f32>,
     dof_tex: Option<[gpu::Texture; 2]>,
+    /// Lens blurs waiting for anti-aliasing: a tick's, and an in-between
+    /// frame's (drawn before the tick's display copy).
+    late: [Option<Late>; 2],
+    /// The last one was not taken: nothing resolves these pictures now, so
+    /// the blur is drawn at once until something does.
+    missed: [bool; 2],
+    late_out: Option<gpu::Texture>,
     mist_tex: Option<gpu::Texture>,
     layouts: Layouts,
+}
+
+/// A lens blur to draw over the anti-aliased picture.
+struct Late {
+    uni: DofU,
+    /// The depth the picture was drawn with, the picture as it was then
+    /// (flames, smoke and sparks come later, with no depth), and its
+    /// jitter in texels.
+    depth: gpu::Texture,
+    before: gpu::Texture,
+    jitter: [f32; 2],
+    waiting: bool,
+}
+
+/// `SOR_DOF_LATE=0`: the lens blur before anti-aliasing, to compare.
+fn late_on() -> bool {
+    std::env::var("SOR_DOF_LATE").map_or(true, |v| v.trim() != "0")
 }
 
 /// One frame's picture, for either effect.
@@ -196,7 +224,11 @@ impl DepthFx {
                 eprintln!("depth fx: area {a:?}, amounts {} {} {}", self.at_dof.amount, self.at_focus.amount, self.at_mist.amount);
             }
         }
-        self.at_dof.value.is_some() || self.at_focus.value.is_some() || self.at_mist.value.is_some()
+        let any = self.at_dof.value.is_some() || self.at_focus.value.is_some() || self.at_mist.value.is_some();
+        if let (false, Some(l)) = (any, &mut self.late[usize::from(!real)]) {
+            l.waiting = false;
+        }
+        any
     }
 
     /// Mist over `job.target`, before the lens blur. True when drawn.
@@ -230,11 +262,11 @@ impl DepthFx {
             && pass(device, l, enc, hook, FsShader::Mist, "fs_mist", whole(job), ub, &[(1, &view(job.colour)), (3, job.depth), (4, &mv)], false)
     }
 
-    /// The lens blur (depth of field, focus blur). True when drawn.
-    pub(crate) fn draw_blur(&mut self, device: &gpu::Device, enc: &mut gpu::CommandEncoder, hook: Hook, job: &Job) -> bool {
+    /// The lens blur's values for a frame; `None` when there is none.
+    fn lens(&self, job: &Job) -> Option<DofU> {
         let (dof, focus) = (self.at_dof.now(), self.at_focus.now());
         if dof.is_none() && focus.is_none() {
-            return false;
+            return None;
         }
         let (w, h) = job.area;
         // Focus blur alone is as wide as Low; switched off, the level the
@@ -244,7 +276,7 @@ impl DepthFx {
         let (d, da) = dof.unwrap_or((PLAIN, 0.0));
         let (f, fa) = focus.unwrap_or_default();
         let near = tune("near").unwrap_or(0.8) * if self.dof() == 2 { da } else { 0.0 };
-        let uni = DofU {
+        Some(DofU {
             world_from_pixel: job.wfp,
             eye: [job.eye[0], job.eye[1], job.eye[2], 0.0],
             forward: [job.forward[0], job.forward[1], job.forward[2], 0.0],
@@ -252,32 +284,77 @@ impl DepthFx {
             dof: [d.start, d.end, blur_share(d.strength) * da, 0.0],
             near: [NEAR[0], NEAR[1], near, blur_share(f.strength) * fa],
             focus_far: [f.dist + f.far[0], f.dist + f.far[1], 0.0, 0.0],
-        };
-        let (hw, hh) = (w.div_ceil(2), h.div_ceil(2));
+            map: [0.0, 0.0, 1.0, 1.0],
+        })
+    }
+
+    /// The lens blur (depth of field, focus blur). True when drawn.
+    pub(crate) fn draw_blur(&mut self, device: &gpu::Device, enc: &mut gpu::CommandEncoder, hook: Hook, job: &Job) -> bool {
+        let Some(uni) = self.lens(job) else { return false };
+        copy(enc, job);
+        self.blur(device, enc, hook, &uni, &view(job.colour), job.depth, None, whole(job))
+    }
+
+    /// The blur's passes: `src` with its depth, onto `dst`. `drawn`: the
+    /// picture before and after what has no depth, which stays sharp.
+    #[allow(clippy::too_many_arguments)]
+    fn blur(&mut self, device: &gpu::Device, enc: &mut gpu::CommandEncoder, hook: Hook, uni: &DofU, src: &gpu::TextureView, depth: &gpu::TextureView, drawn: Option<[&gpu::TextureView; 2]>, dst: Dst) -> bool {
+        let (hw, hh) = ((uni.size[0] as u32).div_ceil(2), (uni.size[1] as u32).div_ceil(2));
         if self.dof_tex.as_ref().is_none_or(|t| (t[0].width(), t[0].height()) != (hw, hh)) {
             self.dof_tex = Some([image(device, "dof half", hw, hh, FORMAT), image(device, "dof blurred", hw, hh, FORMAT)]);
         }
-        copy(enc, job);
-        let ub = bytemuck::bytes_of(&uni);
+        let ub = bytemuck::bytes_of(uni);
         let [half, blurred] = self.dof_tex.as_ref().expect("made above").each_ref().map(view);
-        let cv = view(job.colour);
         let l = &mut self.layouts;
-        pass(device, l, enc, &mut *hook, FsShader::Dof, "fs_pre", (&half, [hw, hh], None), ub, &[(1, &cv), (3, job.depth)], false)
+        let (mut pre, mut apply) = (vec![(1, src), (3, depth)], vec![(1, src), (3, depth), (4, &blurred), (5, &half)]);
+        let mut names = ["fs_pre", "fs_apply"];
+        if let Some([before, after]) = drawn {
+            pre.extend([(6, before), (7, after)]);
+            apply.extend([(6, before), (7, after)]);
+            names = ["fs_pre_late", "fs_apply_late"];
+        }
+        pass(device, l, enc, &mut *hook, FsShader::Dof, names[0], (&half, [hw, hh], None), ub, &pre, false)
             && pass(device, l, enc, &mut *hook, FsShader::Dof, "fs_gather", (&blurred, [hw, hh], None), ub, &[(1, &half)], true)
-            && pass(
-                device,
-                l,
-                enc,
-                hook,
-                FsShader::Dof,
-                "fs_apply",
-                whole(job),
-                ub,
-                &[(1, &cv), (3, job.depth), (4, &blurred), (5, &half)],
-                false,
-            )
+            && pass(device, l, enc, hook, FsShader::Dof, names[1], dst, ub, &apply, false)
+    }
+
+    /// Leaves the frame's lens blur for [`crate::Renderer::lens_late`].
+    /// `Now`: nobody took the last one (nothing resolves these pictures), or
+    /// `SOR_DOF_LATE=0`. `Later`: [`Self::keep`] must follow.
+    pub(crate) fn wait(&mut self, device: &gpu::Device, real: bool, job: &Job, jitter: [f32; 2]) -> Wait {
+        let i = usize::from(!real);
+        self.missed[i] |= self.late[i].as_mut().is_some_and(|l| std::mem::take(&mut l.waiting));
+        let Some(uni) = self.lens(job) else { return Wait::Nothing };
+        if self.missed[i] || !late_on() {
+            return Wait::Now;
+        }
+        let l = &mut self.late[i];
+        let (w, h) = job.area;
+        let old = l.take().map(|l| (l.depth, l.before)).filter(|(t, _)| (t.width(), t.height()) == (w, h));
+        let (depth, before) = old.unwrap_or_else(|| (image(device, "dof depth", w, h, crate::photo::DEPTH_COPY), image(device, "dof before", w, h, FORMAT)));
+        *l = Some(Late { uni, depth, before, jitter, waiting: true });
+        Wait::Later
+    }
+
+    /// Swaps the frame's depth copy into the blur that waits for it, and
+    /// keeps the picture `now`, before anything without depth is drawn.
+    pub(crate) fn keep(&mut self, enc: &mut gpu::CommandEncoder, real: bool, depth: &mut gpu::Texture, now: &gpu::Texture) {
+        if let Some(l) = &mut self.late[usize::from(!real)] {
+            enc.copy_texture_to_texture(now.as_image_copy(), l.before.as_image_copy(), l.before.size());
+            std::mem::swap(&mut l.depth, depth);
+        }
     }
 }
+
+/// What [`DepthFx::wait`] did with a frame's lens blur.
+#[derive(PartialEq, Clone, Copy)]
+pub(crate) enum Wait {
+    Nothing,
+    Later,
+    Now,
+}
+
+type Dst<'a> = (&'a gpu::TextureView, [u32; 2], Option<[f32; 4]>);
 
 /// How wide the blur gets for how much of the sharp picture the game's own
 /// replaced: its faint ones stay faint, none is lost.
@@ -292,7 +369,7 @@ fn paler(c: [f32; 3]) -> [f32; 3] {
     c.map(|v| (v + grey) * 0.5)
 }
 
-fn whole<'a>(job: &Job<'a>) -> (&'a gpu::TextureView, [u32; 2], Option<[f32; 4]>) {
+fn whole<'a>(job: &Job<'a>) -> Dst<'a> {
     let t = job.target;
     (t.1, [t.0.width(), t.0.height()], Some([0.0, 0.0, job.area.0 as f32, job.area.1 as f32]))
 }
@@ -303,6 +380,34 @@ fn copy(enc: &mut gpu::CommandEncoder, job: &Job) {
 }
 
 impl crate::Renderer {
+    /// The waiting lens blur over `v`, buffer `src` anti-aliased to size
+    /// `out`; `base`, `render`: the part of the drawn picture it shows.
+    /// Returns the blurred picture, or `v` when there is no blur.
+    pub(crate) fn lens_late(&mut self, enc: &mut gpu::CommandEncoder, src: u32, v: gpu::TextureView, base: [u32; 2], render: [u32; 2], out: [u32; 2]) -> gpu::TextureView {
+        let after = view(&self.targets[&src].tex);
+        let fx = &mut self.atmos.depth_fx;
+        let i = usize::from(self.replay.alpha.is_some());
+        fx.missed[i] = false;
+        let Some(l) = fx.late[i].as_mut().filter(|l| l.waiting) else { return v };
+        l.waiting = false;
+        let (mut uni, jitter, depth, before) = (l.uni, l.jitter, view(&l.depth), view(&l.before));
+        let k = [render[0] as f32 / out[0].max(1) as f32, render[1] as f32 / out[1].max(1) as f32];
+        // The radius is a share of the shown height.
+        uni.size = [out[0] as f32, out[1] as f32, uni.size[2] / k[1], uni.size[3]];
+        // The drawn picture is moved by the jitter, the resolved one is not.
+        uni.map = [base[0] as f32 + jitter[0], base[1] as f32 + jitter[1], k[0], k[1]];
+        if fx.late_out.as_ref().is_none_or(|t| (t.width(), t.height()) != (out[0], out[1])) {
+            fx.late_out = Some(image(&self.device, "lens blur", out[0], out[1], FORMAT));
+        }
+        let dst = view(fx.late_out.as_ref().expect("made above"));
+        let device = self.device.clone();
+        let Some(mut hook) = crate::native_gs::fs_hook(&mut self.scene, &self.device, &self.queue) else { return v };
+        let ok = self.atmos.depth_fx.blur(&device, enc, &mut hook, &uni, &v, &depth, Some([&before, &after]), (&dst, out, None));
+        drop(hook);
+        crate::gpu_prof::mark(&mut self.gprof, enc, "depth fx: lens blur");
+        if ok { dst } else { v }
+    }
+
     /// Depth of field: 0 off, 1 low, 2 high. Focus blur and mist, drawn in
     /// the places the game has them.
     pub fn set_depth_fx(&mut self, dof: u8, focus: bool, mist: bool) {

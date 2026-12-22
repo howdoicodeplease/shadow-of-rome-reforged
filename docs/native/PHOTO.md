@@ -115,6 +115,11 @@ Modern versions of the game's screen effects 3, 4 and 19, separate from them.
 - `sor-render/src/depth_fx.rs`, `dof.wgsl` (half-size lens blur, linear light),
   `mist.wgsl` (quarter-size march through world noise). Order: fog, mist, blur,
   motion blur, HUD. Not drawn in VR eyes.
+- With anti-aliasing on, the lens blur is drawn after it (`lens_late`, at the
+  output size, with the render-size depth): blurred before DLSS, the background
+  goes into its history. Mist stays before. Flames, smoke and
+  sparks have no depth: where the picture changed after `atmos_run`, nothing is
+  blurred. `SOR_DOF_LATE=0`: the old order.
 - F1: Depth of field (off/low/high) and Focus blur under Camera, Drifting mist
   under Atmosphere. display.ini: camera_depth_of_field, camera_focus_blur,
   drifting_mist. Off in every preset

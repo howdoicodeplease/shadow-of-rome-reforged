@@ -3,7 +3,9 @@
 // is gathered at half size over a disc of that radius, in linear light, so
 // bright spots open up into discs instead of smearing. Sharp things keep
 // clean edges: they never leak into the blur behind them.
-// Runs on the frame buffer after the frame's 3D, before the HUD.
+// Runs before the HUD: on the frame buffer after the frame's 3D, or with
+// anti-aliasing on the resolved (upscaled) picture, whose depth is still
+// the render-size one (`map`).
 
 struct U {
     // Texel (x, y), depth value, 1 -> homogeneous world.
@@ -19,6 +21,8 @@ struct U {
     near: vec4<f32>,
     // Focus blur: starts at, is full at.
     focus_far: vec4<f32>,
+    // Picture position (texels) -> depth texel: xy + position * zw.
+    map: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: U;
@@ -29,6 +33,10 @@ struct U {
 // fs_apply: the gathered blur, and the half-size picture it came from.
 @group(0) @binding(4) var blurred: texture_2d<f32>;
 @group(0) @binding(5) var half_src: texture_2d<f32>;
+// The `_late` entries: the drawn picture (depth's size) before and after
+// what came on top with no depth of its own: flames, smoke, sparks.
+@group(0) @binding(6) var before: texture_2d<f32>;
+@group(0) @binding(7) var after: texture_2d<f32>;
 
 struct VOut {
     @builtin(position) pos: vec4<f32>,
@@ -56,10 +64,11 @@ fn span(v: f32, a: f32, b: f32) -> f32 {
     return clamp((v - a) / max(b - a, 1.0), 0.0, 1.0);
 }
 
-// Signed circle of confusion of texel `p`, in full-size texels: negative
-// in front of the focus, positive behind it.
-fn coc_at(p: vec2<i32>) -> f32 {
-    let d = textureLoad(depth, clamp(p, vec2<i32>(0), vec2<i32>(u.size.xy) - 1), 0).r;
+// Signed circle of confusion at depth texel `t`, in picture texels:
+// negative in front of the focus, positive behind it.
+fn coc_texel(t: vec2<i32>) -> f32 {
+    let p = clamp(t, vec2<i32>(0), vec2<i32>(textureDimensions(depth)) - 1);
+    let d = textureLoad(depth, p, 0).r;
     // Sky and cleared texels: as far as it goes.
     var z = 1.0e6;
     if (d > 0.0) {
@@ -80,19 +89,81 @@ fn coc_at(p: vec2<i32>) -> f32 {
     return select(far, -near, near > far) * u.size.z;
 }
 
+// The same at picture texel `p`.
+fn coc_at(p: vec2<i32>) -> f32 {
+    return coc_texel(vec2<i32>(floor(u.map.xy + (vec2<f32>(p) + 0.5) * u.map.zw)));
+}
+
+// Smoothed between depth texels where the picture is larger than its
+// depth, so edges do not show the depth's steps.
+fn coc_smooth(p: vec2<i32>) -> f32 {
+    if (u.map.z > 0.99 && u.map.w > 0.99) {
+        return coc_at(p);
+    }
+    let h = u.map.xy + (vec2<f32>(p) + 0.5) * u.map.zw - 0.5;
+    let b = floor(h);
+    let f = h - b;
+    let t = vec2<i32>(b);
+    let top = mix(coc_texel(t), coc_texel(t + vec2<i32>(1, 0)), f.x);
+    let low = mix(coc_texel(t + vec2<i32>(0, 1)), coc_texel(t + vec2<i32>(1, 1)), f.x);
+    return mix(top, low, f.y);
+}
+
+// How much of the blur is left at picture texel `p`: none where something
+// without depth covers the background the blur is for.
+fn uncovered(p: vec2<i32>) -> f32 {
+    let t = clamp(vec2<i32>(floor(u.map.xy + (vec2<f32>(p) + 0.5) * u.map.zw)), vec2<i32>(0), vec2<i32>(textureDimensions(before)) - 1);
+    let d = abs(textureLoad(after, t, 0).rgb - textureLoad(before, t, 0).rgb);
+    return 1.0 - smoothstep(0.02, 0.12, max(d.r, max(d.g, d.b)));
+}
+
 // Half size: the 2x2 texels' colour in linear light, the blurred ones
 // counting most; alpha = their circle of confusion in half-size texels.
+// 0 beside something sharper than the blurred texels around picture
+// position `c`: anti-aliasing mixed its colour into them, and spread by the
+// blur that would glow around it.
+fn clean(c: vec2<f32>) -> f32 {
+    let mid = u.map.xy + c * u.map.zw;
+    if (coc_texel(vec2<i32>(floor(mid))) < 0.0) {
+        return 1.0;
+    }
+    let o = u.map.zw + 0.5;
+    var least = 1.0e9;
+    var most = 0.0;
+    for (var k = 0; k < 4; k = k + 1) {
+        let side = vec2<f32>(select(-1.0, 1.0, (k & 1) == 1), select(-1.0, 1.0, k > 1));
+        let r = max(coc_texel(vec2<i32>(floor(mid + side * o))), 0.0);
+        least = min(least, r);
+        most = max(most, r);
+    }
+    return select(smoothstep(0.3, 0.7, least / max(most, 1e-3)), 1.0, most < 0.5);
+}
+
+fn pre_texel(p: vec2<i32>, k: i32) -> vec2<i32> {
+    return min(p * 2 + vec2<i32>(k & 1, k >> 1u), vec2<i32>(u.size.xy) - 1);
+}
+
 @fragment
 fn fs_pre(i: VOut) -> @location(0) vec4<f32> {
-    let p = vec2<i32>(i.pos.xy) * 2;
-    let hi = vec2<i32>(u.size.xy) - 1;
+    return pre(vec2<i32>(i.pos.xy), vec4<f32>(1.0));
+}
+
+@fragment
+fn fs_pre_late(i: VOut) -> @location(0) vec4<f32> {
+    let p = vec2<i32>(i.pos.xy);
+    let edge = clean(vec2<f32>(p) * 2.0 + 1.0);
+    return pre(p, edge * vec4<f32>(uncovered(pre_texel(p, 0)), uncovered(pre_texel(p, 1)), uncovered(pre_texel(p, 2)), uncovered(pre_texel(p, 3))));
+}
+
+fn pre(p: vec2<i32>, share: vec4<f32>) -> vec4<f32> {
+    var left = share;
     var sum = vec3<f32>(0.0);
     var ws = 0.0;
     var coc = 0.0;
     for (var k = 0; k < 4; k = k + 1) {
-        let q = min(p + vec2<i32>(k & 1, k >> 1u), hi);
+        let q = pre_texel(p, k);
         let c = to_linear(textureLoad(src, q, 0).rgb);
-        let r = coc_at(q);
+        let r = coc_at(q) * left[k];
         // One very bright texel must not flicker as a whole disc.
         let w = (abs(r) + 0.01) / (1.0 + max(c.r, max(c.g, c.b)));
         sum = sum + c * w;
@@ -148,13 +219,22 @@ fn fs_gather(i: VOut) -> @location(0) vec4<f32> {
 
 @fragment
 fn fs_apply(i: VOut) -> @location(0) vec4<f32> {
-    let p = vec2<i32>(i.pos.xy);
+    return apply(i.pos.xy, 1.0);
+}
+
+@fragment
+fn fs_apply_late(i: VOut) -> @location(0) vec4<f32> {
+    return apply(i.pos.xy, uncovered(vec2<i32>(i.pos.xy)));
+}
+
+fn apply(pos: vec2<f32>, share: f32) -> vec4<f32> {
+    let p = vec2<i32>(pos);
     let s = textureLoad(src, p, 0);
-    let c = coc_at(p);
+    let c = coc_smooth(p) * share;
     // The four half-size texels around; those that are blurred themselves
     // count, so a sharp thing's edge leaves no rim in the blur next to it.
     let hd = vec2<i32>(textureDimensions(blurred)) - 1;
-    let h = i.pos.xy * 0.5 - 0.5;
+    let h = pos * 0.5 - 0.5;
     let b = floor(h);
     let f = h - b;
     var sum = vec3<f32>(0.0);

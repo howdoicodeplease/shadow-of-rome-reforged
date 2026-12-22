@@ -981,6 +981,8 @@ impl Renderer {
                     let sharpen = if self.taa.mode == AntiAliasing::Fsr { 0.0 } else { self.taa_sharpness() };
                     let out_size = plan.as_ref().map_or(size, |p| (p.out[0], p.out[1]));
                     let v = if sharpen > 0.0 { self.taa_sharpen(enc, &v, out_size, sharpen) } else { v };
+                    let (base, render) = plan.as_ref().map_or(([0, 0], [size.0, size.1]), |p| (p.base, p.render));
+                    let v = self.lens_late(enc, src, v, base, render, [out_size.0, out_size.1]);
                     if let Some(p) = &plan {
                         self.upscale_store(p, v.texture().clone(), v);
                         return None;
@@ -1096,9 +1098,13 @@ impl Renderer {
             // FSR 1: EASU up to the output size, then sharpening there.
             let hi = self.fsr_easu(enc, &out, p);
             let hi = if sharpen > 0.0 { self.taa_sharpen(enc, &hi, (p.out[0], p.out[1]), sharpen) } else { hi };
+            let hi = self.lens_late(enc, src, hi, p.base, p.render, p.out);
             self.upscale_store(p, hi.texture().clone(), hi);
-        } else if sharpen > 0.0 {
-            out = self.taa_sharpen(enc, &out, size, sharpen);
+        } else {
+            if sharpen > 0.0 {
+                out = self.taa_sharpen(enc, &out, size, sharpen);
+            }
+            out = self.lens_late(enc, src, out, [0, 0], [size.0, size.1], [size.0, size.1]);
         }
         self.taa.resolves += 1;
         if reset {
