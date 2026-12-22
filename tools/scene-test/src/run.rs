@@ -392,7 +392,24 @@ fn run_inner(scene: &Scene, d: Box<dyn Disc + Send>, disc: &DiscArgs, out: &Path
             settings.effects.set(e, false);
         }
     }
+    // SOR_SCENE_GAME_HUD=1: the HUD, the PC frame and the effects as the game sets them.
+    let game_hud = std::env::var_os("SOR_SCENE_GAME_HUD").is_some();
+    if game_hud {
+        for e in sor_render::effects::Effect::ALL {
+            if settings.effects.on(e) {
+                settings.modern_effects.set(e, true);
+                settings.effects.set(e, false);
+            }
+        }
+    }
     let mut r = Renderer::new(settings).map_err(|e| e.to_string())?;
+    if game_hud {
+        sor_machine::native::hud::pc::set(true);
+        sor_machine::native::hud::pc::set_modern(true);
+        r.set_hud_art(true);
+        r.set_hud_native(true);
+        r.set_pc_frame(true);
+    }
     // The game's footsteps (read-only hook), as the game hands them over.
     let steps = sor_render::GroundSteps::default();
     if let Some(m) = boot.machine() {

@@ -1088,7 +1088,10 @@ impl Renderer {
         let r = op.rect;
         let w = ctx.frame.fbw().max(1) * 64;
         let whole = r[0] <= w / 20 && r[2] * 20 >= w * 19 && r[1] <= 8;
-        if whole && !self.ui.layers.is_empty() {
+        // An in-between redraws the tick's 3D under the HUD the tick shows:
+        // the layers stay as they are (moving them here put the next tick's
+        // layer, or none, on the picture, and nothing moved them back).
+        if whole && !replay && !self.ui.layers.is_empty() {
             if let Some(lay) = self.ui.layers.remove(&l.scene) {
                 let size = self.targets.get(&l.shown).or_else(|| self.targets.get(&l.scene)).map(|t| t.tex.size());
                 if size.is_none_or(|s| s == lay.tex.size()) {
