@@ -893,6 +893,8 @@ mod tests {
         let mut e = vec![(0, 0, U), (0, 1, T), (0, 2, TD), (0, 3, TD)];
         e.extend((4..=9).map(|b| (0, b, T)));
         e.push((0, 10, U));
+        // pre_light (the prepass's real lights, real-lights-cell-v1).
+        e.push((0, 11, T));
         check(&src, &[(Stage::Vertex, "vs_full"), (Stage::Fragment, "fs_comp")], &e);
         // Pruned: the prepass's HLSL does not declare the composite's
         // uniform at the same register (and the other way round).
