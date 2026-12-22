@@ -181,6 +181,40 @@ fn moving_matrices(g: &mut dyn Guest, model: u32, part: u32, p: u32) -> Option<(
     Some((mat4(g, q + 0x50), mat4(g, q + 0x10)))
 }
 
+/// A solid part the game left out of the picture this frame, for areas lit
+/// by real lights: what is out of view still blocks and bounces light (see
+/// [`STAGE_UNSEEN`]). Not the parts the level itself has switched off
+/// (`classMODEL_SCR::mParts_disp_off`, +0xf0): those are not there.
+fn unseen_part(g: &mut dyn Guest, model: u32, p: u32, wb: u32, fog: [u8; 4], camera: Camera) -> Option<(StageDraw, MeshSource)> {
+    if g.read_u32(model + 0xf0 + (p >> 5) * 4) >> (p & 31) & 1 != 0 {
+        return None;
+    }
+    let part = g.read_u32(model + 0x7c) + p * PART_STRIDE;
+    let program = match g.read_u8(part + 2) {
+        0 | 4 => StageProgram::Prelit,
+        1 | 5 => StageProgram::PrelitBackFace,
+        2 | 6 => StageProgram::Lit,
+        3 | 7 => StageProgram::LitBackFace,
+        _ => return None,
+    };
+    let groups = g.read_u8(part + 1) as u32;
+    let ct = g.read_u32(part + 0x14);
+    let (mats, _) = materials(g, part, wb, fog).ok()?;
+    let key = mesh_key(g, ct, groups, wb)?;
+    let draw = StageDraw {
+        part: PartKey { instance: model, part: p | STAGE_UNSEEN },
+        mesh: key,
+        program,
+        camera,
+        lights: StageLights::default(),
+        alpha: 0,
+        groups: mats,
+        target: TargetKey { fbp: 0, fbw: 8, psm: 0, zbuf: None },
+        clip: false,
+    };
+    Some((draw, MeshSource { key, group: ct, kind: MeshKind::Stage { groups, wb } }))
+}
+
 /// Semi-transparent stage parts go native unless `SOR_NATIVE_STAGE_SEMI=0`.
 fn native_stage_semi() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -244,6 +278,7 @@ pub(super) fn entry(g: &mut dyn Guest, int: &[u64], seen: &Seen) -> Option<Built
     let mut meshes = Vec::new();
     let mut semis: Vec<Built> = Vec::new();
     let mut taken: Vec<u32> = Vec::new();
+    let mut unseen: Vec<StageDraw> = Vec::new();
     // The parts' chains are linked at the head of the model's list, so the
     // GS sees the last linked part first.
     for p in (0..parts_num).rev() {
@@ -268,6 +303,12 @@ pub(super) fn entry(g: &mut dyn Guest, int: &[u64], seen: &Seen) -> Option<Built
         if pa & (0x800_0000 | 0x8000 | 0x1) & !(semi as u32) & !(if moving { 0x8000 } else { 0 }) != 0 || seen.shadowed.contains(&(model, p)) {
             if pa & 0x800_0000 == 0 && !seen.shadowed.contains(&(model, p)) {
                 stage_why(g, part, wb, &format!("stage attr {:#x} vu {vu}", pa & 0x8001));
+            }
+            if pa & (0x800_0000 | 0x8001) == 0x800_0000 && sor_native::rt::relight::active() {
+                if let Some((draw, mesh)) = unseen_part(g, model, p, wb, fog, camera) {
+                    meshes.push(mesh);
+                    unseen.push(draw);
+                }
             }
             continue;
         }
@@ -347,6 +388,7 @@ pub(super) fn entry(g: &mut dyn Guest, int: &[u64], seen: &Seen) -> Option<Built
     });
     let mut items = semis;
     if !draws.is_empty() {
+        draws.append(&mut unseen);
         items.insert(0, Built { item: Item::Stage(StageSet { instance: model, draws }), claims, meshes: Vec::new() });
     }
     if items.is_empty() {

@@ -925,12 +925,23 @@ impl Renderer {
         let fog = ctx.fogcol.to_le_bytes();
         let depth = sor_native::parallax::strength(self.settings.parallax);
         let mut out = StageSet { instance: set.instance, draws: Vec::with_capacity(set.draws.len()) };
+        // Out of the picture, for the ray tracer only.
+        let mut unseen = Vec::new();
         let wgpu_too = !rhi;
         let foliage_on = foliage::enabled();
         self.prefetch_packs(set.draws.iter().flat_map(|d| d.groups.iter()), ctx, mem);
         for d in &set.draws {
             let mut d = d.clone();
             p.view(&mut d.camera);
+            if d.part.part & sor_native::items::STAGE_UNSEEN != 0 {
+                if self.rt_enabled() {
+                    for m in &mut d.groups {
+                        self.scene.native_texture_for(m, ctx, mem, frame, wgpu_too);
+                    }
+                    unseen.push(d);
+                }
+                continue;
+            }
             for m in &mut d.groups {
                 m.depth_write = !p.zmsk;
                 // FOGCOL as the GS has it at the mark (the model's
@@ -991,6 +1002,9 @@ impl Renderer {
                 self.scene.backend_begin_frame(j, cut);
             }
             self.rt_collect_stage(p.key, p.zkey, &out);
+            if !unseen.is_empty() {
+                self.rt_collect_stage(p.key, p.zkey, &StageSet { instance: set.instance, draws: unseen });
+            }
             // Foliage copies after ray tracing took the game's meshes.
             if foliage_on {
                 self.scene.foliage_apply(&mut out, frame, wgpu_too);

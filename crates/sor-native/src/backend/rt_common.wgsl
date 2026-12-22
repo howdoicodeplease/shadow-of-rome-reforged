@@ -72,6 +72,11 @@ fn rt_room() -> bool {
     return frame.room_lo.w > 0.5;
 }
 
+// ... and it lies under the open sky: rays that leave it see `room_sky`.
+fn rt_outdoors() -> bool {
+    return frame.room_lo.w > 1.5;
+}
+
 // Distance along a ray to where it leaves the level's inside (0 when it
 // starts outside): beyond is a painted backdrop.
 fn rt_room_exit(origin: vec3<f32>, dir: vec3<f32>) -> f32 {
@@ -85,6 +90,10 @@ fn rt_room_exit(origin: vec3<f32>, dir: vec3<f32>) -> f32 {
 
 // What a ray that hit nothing inside sees: the sky through an open face.
 fn rt_room_sky(origin: vec3<f32>, dir: vec3<f32>) -> vec3<f32> {
+    if rt_outdoors() {
+        // Below the horizon: the ground beyond the level.
+        return frame.room_sky.rgb * mix(0.3, 1.0, smoothstep(-0.1, 0.1, dir.y));
+    }
     let p = origin + dir * rt_room_exit(origin, dir);
     let a = abs(p - frame.room_lo.xyz);
     let b = abs(p - frame.room_hi.xyz);

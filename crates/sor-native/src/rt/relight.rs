@@ -62,6 +62,13 @@ pub struct AreaLight {
     pub painted: &'static [u64],
     /// What the light that bounced more often than is traced adds.
     pub ambient: [f32; 3],
+    /// Under the open sky: a ray that leaves the level sees `sky`, and every
+    /// surface is lit by the share of it that it sees. Else light comes in
+    /// through `windows` only.
+    pub outdoors: bool,
+    /// How much lighter the characters' textures are taken to be: the game
+    /// draws them darker than its levels' and lights them harder.
+    pub characters: f32,
     /// Exposure of the lit picture.
     pub gain: f32,
 }
@@ -76,43 +83,84 @@ const fn corridor_window(x: f32) -> Window {
 /// Areas lit by real lights. The windows a room gets most from come first
 /// (path tracing gives the first its own shadow ray in every pixel, so put
 /// the smallest there: its shadows are the sharpest; with fast shadows the first twelve are the cheapest to trace).
-pub const AREAS: &[AreaLight] = &[AreaLight {
-    area: 0x70,
-    name: "City Arena cell",
-    lo: [-600.0, -800.0, -3520.0],
-    hi: [1850.0, 520.0, 985.0],
-    open: 32,
-    sky: CORRIDOR_SKY,
-    // Low enough to come through the corridor windows and the gate onto the
-    // cell floor, where the game's painted bar shadows lie.
-    to_sun: [0.0998, 0.5438, 0.8332],
-    sun: [1.7, 1.5, 1.15],
-    windows: &[
-        // Added: the sky's bright patch near the sun, small enough to draw
-        // the gate's bars across the floor as the painted shadows did.
-        Window { what: "bright sky by the sun, in the window facing the gate", center: [650.0, 322.0, 955.0], facing: [0.0, 0.0, -1.0], half: [3.0, 3.0], sky: [4900.0, 4500.0, 3750.0] },
-        Window {
-            what: "daylight up the passage to the arena, behind the arch",
-            center: [225.0, 130.0, -420.0],
-            facing: [0.0, 0.0, 1.0],
-            half: [120.0, 120.0],
-            sky: [9.0, 8.8, 8.1],
-        },
-        corridor_window(650.0),
-        corridor_window(850.0),
-        corridor_window(450.0),
-        corridor_window(1050.0),
-        corridor_window(250.0),
-        corridor_window(1250.0),
-        corridor_window(50.0),
-        corridor_window(1450.0),
-        corridor_window(-150.0),
-    ],
-    // The gate's bars, painted on the floor in front of it.
-    painted: &[0xf0b8_9785_dd4f_8d24],
-    ambient: [0.060, 0.060, 0.064],
-    gain: 4.2,
-}];
+pub const AREAS: &[AreaLight] = &[
+    AreaLight {
+        area: 0x70,
+        name: "City Arena cell",
+        lo: [-600.0, -800.0, -3520.0],
+        hi: [1850.0, 520.0, 985.0],
+        open: 32,
+        sky: CORRIDOR_SKY,
+        // Low enough to come through the corridor windows and the gate onto the
+        // cell floor, where the game's painted bar shadows lie.
+        to_sun: [0.0998, 0.5438, 0.8332],
+        sun: [1.7, 1.5, 1.15],
+        windows: &[
+            // Added: the sky's bright patch near the sun, small enough to draw
+            // the gate's bars across the floor as the painted shadows did.
+            Window { what: "bright sky by the sun, in the window facing the gate", center: [650.0, 322.0, 955.0], facing: [0.0, 0.0, -1.0], half: [3.0, 3.0], sky: [4900.0, 4500.0, 3750.0] },
+            Window {
+                what: "daylight up the passage to the arena, behind the arch",
+                center: [225.0, 130.0, -420.0],
+                facing: [0.0, 0.0, 1.0],
+                half: [120.0, 120.0],
+                sky: [9.0, 8.8, 8.1],
+            },
+            corridor_window(650.0),
+            corridor_window(850.0),
+            corridor_window(450.0),
+            corridor_window(1050.0),
+            corridor_window(250.0),
+            corridor_window(1250.0),
+            corridor_window(50.0),
+            corridor_window(1450.0),
+            corridor_window(-150.0),
+        ],
+        // The gate's bars, painted on the floor in front of it.
+        painted: &[0xf0b8_9785_dd4f_8d24],
+        ambient: [0.060, 0.060, 0.064],
+        outdoors: false,
+        characters: 3.0,
+        gain: 4.6,
+    },
+    AreaLight {
+        area: 0x71,
+        name: "City Arena",
+        lo: [-6000.0, -400.0, -11000.0],
+        hi: [9000.0, 6000.0, 3000.0],
+        open: 63,
+        outdoors: true,
+        // The game's own sun of the area (its light file), and its sky.
+        to_sun: [0.5000, 0.8125, 0.2997],
+        sun: [2.05, 1.94, 1.72],
+        sky: [0.27, 0.295, 0.345],
+        windows: &[],
+        painted: &[],
+        ambient: [0.05, 0.05, 0.05],
+        characters: 3.0,
+        gain: 1.0,
+    },
+    AreaLight {
+        area: 0xa2,
+        name: "Rome, the forum",
+        lo: [-9000.0, -400.0, -9000.0],
+        hi: [9000.0, 6000.0, 12000.0],
+        open: 63,
+        outdoors: true,
+        to_sun: [-0.4051, 0.8438, -0.3521],
+        sun: [1.42, 1.37, 1.26],
+        sky: [0.36, 0.38, 0.43],
+        windows: &[],
+        painted: &[],
+        ambient: [0.05, 0.05, 0.055],
+        characters: 3.0,
+        gain: 1.0,
+    },
+];
+
+/// Every relit area's brightness at once: below 1 gloomier, above 1 brighter
+/// (`gain=` in `SOR_RT_RELIGHT_TUNE` to try one).
+pub const BRIGHTNESS: f32 = 1.0;
 
 /// Most lights in a frame record (`RtFrame.lights`).
 pub const FRAME_LIGHTS: usize = 16;
@@ -190,13 +238,13 @@ impl AreaLight {
     }
 
     pub fn gain(&self) -> f32 {
-        self.gain * tune().gain
+        self.gain * BRIGHTNESS * tune().gain
     }
 
     pub(super) fn gpu(&self) -> GpuRoom {
         let t = tune();
         GpuRoom {
-            lo: [self.lo[0], self.lo[1], self.lo[2], 1.0],
+            lo: [self.lo[0], self.lo[1], self.lo[2], if self.outdoors { 2.0 } else { 1.0 }],
             hi: [self.hi[0], self.hi[1], self.hi[2], self.open as f32],
             sky: [self.sky[0] * t.win, self.sky[1] * t.win, self.sky[2] * t.win, self.gain()],
             ambient: [self.ambient[0] * t.amb, self.ambient[1] * t.amb, self.ambient[2] * t.amb, 0.0],
@@ -235,6 +283,6 @@ mod tests {
                 assert!(w.facing[1] == 0.0 && (w.facing[0].hypot(w.facing[2]) - 1.0).abs() < 1e-3, "{}: {}", a.name, w.what);
             }
         }
-        assert!(find(0x71).is_none());
+        assert!(find(0x0).is_none());
     }
 }

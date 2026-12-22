@@ -202,7 +202,7 @@ struct Comp {
     // brightness floor scale (0 = none, the full style).
     tune1: vec4<f32>,
     // An area with real lights (`rt::relight`): xyz lowest corner of its
-    // inside, w 1 = on; xyz highest corner, w exposure.
+    // inside, w 0 = off, else how much lighter characters' textures are taken; xyz highest corner, w exposure.
     room_lo: vec4<f32>,
     room_hi: vec4<f32>,
 }
@@ -324,9 +324,12 @@ fn fs_comp(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         let was = textureLoad(pre_light, p, 0).rgb * (255.0 / 128.0);
         var bare = pow(clamp(base / max(was, vec3<f32>(0.02)), vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2));
         if !level {
-            bare = min(bare * ROOM_CHARACTER_ALBEDO, vec3<f32>(0.9));
+            bare = min(bare * c.room_lo.w, vec3<f32>(0.9));
         }
-        var light = textureLoad(dyn_light, p, 0).rgb + irr * mix(1.0, info.z, 0.6);
+        var light = irr * mix(1.0, info.z, 0.6);
+        if dc.on.x > 0.5 {
+            light += textureLoad(dyn_light, p, 0).rgb;
+        }
         var shine = vec3<f32>(0.0);
         let sf0 = mix(pbr_f0(bare, metallic), vec3<f32>(0.028), skin);
         if lights > 0u {

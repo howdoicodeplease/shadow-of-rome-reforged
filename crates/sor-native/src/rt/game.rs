@@ -2613,8 +2613,11 @@ impl GameRt {
                             if inside && span > self.tuning.sky_span {
                                 continue;
                             }
+                            // Out of the picture: traced only.
+                            let unseen = d.part.part & crate::items::STAGE_UNSEEN != 0;
                             let tex = match m.texture {
                                 Some(TexRef::Native(id)) => Some(id),
+                                _ if unseen => None,
                                 // Not drawn by the GS this frame.
                                 _ => continue,
                             };
@@ -2633,6 +2636,10 @@ impl GameRt {
                                 cutout,
                                 ..RtInstance::new(skey, pid)
                             });
+                            st.triangles += count as u64 / 3;
+                            if unseen {
+                                continue;
+                            }
                             stage_calls.push((draws.len() as u32, d.mesh, g));
                             draws.push(PreDraw {
                                 model,
@@ -2640,7 +2647,6 @@ impl GameRt {
                                 maps: self.maps.params(tex),
                                 _pad: pad,
                             });
-                            st.triangles += count as u64 / 3;
                         }
                         st.stage_draws += 1;
                     }
@@ -2913,7 +2919,7 @@ impl GameRt {
             light_col,
             tune0: [tu.sun_share, tu.ao, tu.gi, tu.highlights],
             tune1: [tu.reflections, tu.metal_darken, tu.character_shadows, tu.floor],
-            room_lo: self.relight.map_or([0.0; 4], |r| [r.lo[0], r.lo[1], r.lo[2], 1.0]),
+            room_lo: self.relight.map_or([0.0; 4], |r| [r.lo[0], r.lo[1], r.lo[2], r.characters]),
             room_hi: self.relight.map_or([0.0; 4], |r| [r.hi[0], r.hi[1], r.hi[2], r.gain()]),
         };
         gpu.write_buffer(self.comp_buf, 0, bytemuck::bytes_of(&comp));
@@ -3227,7 +3233,7 @@ impl GameRt {
         let albedo_image = self.sync_albedo(gpu);
         let bank_bufs = if bank_calls.is_empty() { None } else { self.bank_pool.sync(gpu, true) };
         {
-            let (room_lo, room_hi) = self.relight.map_or(([0.0; 4], [0.0; 4]), |r| ([r.lo[0], r.lo[1], r.lo[2], 1.0], [r.hi[0], r.hi[1], r.hi[2], 0.0]));
+            let (room_lo, room_hi) = self.relight.map_or(([0.0; 4], [0.0; 4]), |r| ([r.lo[0], r.lo[1], r.lo[2], r.characters], [r.hi[0], r.hi[1], r.hi[2], 0.0]));
             let p = self.pt.as_mut().expect("made above");
             gpu.write_buffer(
                 p.pre_frame_buf,

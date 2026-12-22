@@ -380,6 +380,11 @@ pub struct StageDraw {
     pub clip: bool,
 }
 
+/// [`PartKey::part`] bit of a level part the game left out of the picture
+/// (behind the camera, too far): not drawn, only there for ray tracing, so
+/// that it casts its shadow wherever the camera looks.
+pub const STAGE_UNSEEN: u32 = 0x4_0000;
+
 /// One `classSCR::entry` call: the parts of a level model the native path
 /// draws, in link order. Parts left to the GS path (semi, moving) are not
 /// in `draws`.

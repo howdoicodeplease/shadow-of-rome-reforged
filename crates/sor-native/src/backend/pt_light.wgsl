@@ -307,7 +307,7 @@ fn pt_miss(origin: vec3<f32>, dir: vec3<f32>, mirror: bool) -> vec3<f32> {
     if !rt_room() {
         return pt.sky.rgb;
     }
-    if !mirror {
+    if !mirror && !rt_outdoors() {
         return vec3<f32>(0.0);
     }
     return rt_room_sky(origin, dir);

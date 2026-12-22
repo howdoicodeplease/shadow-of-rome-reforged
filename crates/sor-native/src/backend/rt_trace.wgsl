@@ -224,6 +224,8 @@ fn room_hit(s: Surface, pixel: vec2<i32>, dim: u32) -> vec3<f32> {
     if hit.kind != RAY_QUERY_INTERSECTION_NONE {
         let t = surface_at(hit, o, dir);
         light += room_albedo(t) * (room_direct(t.position, t.normal, u.y) + frame.room_ambient.rgb);
+    } else if rt_outdoors() {
+        light += rt_room_sky(o, dir);
     }
     return s.emissive + room_albedo(s) * light;
 }
@@ -373,6 +375,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
                 let s = surface_at(hit, origin, dir);
                 gi = vec4<f32>(clamp_fireflies(shade_hit(s, full, 11u)), hit.t);
             }
+        } else if want_gi && rt_outdoors() {
+            gi = vec4<f32>(rt_room_sky(origin, dir), reach);
         }
         if !rt_flag(RT_AO) {
             vis.a = 1.0;

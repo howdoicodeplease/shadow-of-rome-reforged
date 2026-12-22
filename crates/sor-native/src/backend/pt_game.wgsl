@@ -19,7 +19,7 @@ struct PtPreFrame {
     // Direction to the key light (xyz), w = 1 when there is one.
     key_light: vec4<f32>,
     // The inside of an area with real lights (`rt::relight`): xyz corners,
-    // room_lo.w 1 = on. The painted view outside it is left as it is.
+    // room_lo.w 0 = off, else how much lighter characters' textures are taken. The painted view outside it is left as it is.
     room_lo: vec4<f32>,
     room_hi: vec4<f32>,
 }
@@ -148,7 +148,7 @@ fn fs_pt(i: PtPreOut) -> PtPreTargets {
         albedo = pow(max(t, vec3<f32>(0.0)), vec3<f32>(2.2));
     }
     if pf.room_lo.w > 0.5 && pd.params.z <= 0.75 {
-        albedo = min(albedo * ROOM_CHARACTER_ALBEDO, vec3<f32>(0.9));
+        albedo = min(albedo * pf.room_lo.w, vec3<f32>(0.9));
     }
     albedo = albedo * mix(1.0, 0.55, wet);
     var mv = vec2<f32>(0.0);
