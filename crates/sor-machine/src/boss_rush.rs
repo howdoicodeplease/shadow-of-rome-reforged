@@ -277,6 +277,8 @@ impl RushHook {
             Phase::Off => return false,
             Phase::Moving if !s.ask => return false,
             Phase::Moving => {}
+            // The boss went down first (or with the player): beaten.
+            Phase::Fight if failed && s.timer > 0 => s.won("down, and the player after it"),
             Phase::Fight if failed => s.lost(why),
             Phase::Fight if cleared => s.won("script"),
             Phase::Fight => {}
