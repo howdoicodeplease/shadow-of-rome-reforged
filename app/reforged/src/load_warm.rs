@@ -63,11 +63,13 @@ pub fn on() -> bool {
 const MIN_GAP: Duration = Duration::from_micros(16_667);
 
 /// Whether the replays also take what the texture helper threads finished,
-/// and the warm-up waits for them (`SOR_LOAD_WARM_TEXTURES=0` = old: that
-/// work came in the first second of play).
+/// and the warm-up waits for them. Off unless `SOR_LOAD_WARM_TEXTURES=1`:
+/// on the PC (Dec 23, DX12) an area's packs take many seconds to read, so
+/// three loads in four waited the whole `PACK_WAIT` (1.5 s, before 0.2 to
+/// 0.5 s) and most textures still came during play.
 pub(crate) fn textures() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("SOR_LOAD_WARM_TEXTURES").map_or(true, |v| v.trim() != "0"))
+    *ON.get_or_init(|| std::env::var("SOR_LOAD_WARM_TEXTURES").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// What a warm-up waits for (also the log's order).
@@ -136,12 +138,14 @@ pub(crate) struct LoadWarm {
     pub(crate) last_line: Option<String>,
     /// Tests: the switch regardless of `SOR_LOAD_WARM`.
     force_on: Option<bool>,
+    /// Tests: the switch regardless of `SOR_LOAD_WARM_TEXTURES`.
+    force_textures: Option<bool>,
 }
 
 impl Default for LoadWarm {
     fn default() -> Self {
         let (tx, rx) = channel();
-        LoadWarm { seen: warm::area_changes(), last_end: None, run: None, tx, rx, last_line: None, force_on: None }
+        LoadWarm { seen: warm::area_changes(), last_end: None, run: None, tx, rx, last_line: None, force_on: None, force_textures: None }
     }
 }
 
@@ -234,12 +238,13 @@ impl LoadWarm {
 
     /// Why the warm-up ends now, if it does.
     fn done(&mut self, now: Instant, w: Waiting) -> Option<&'static str> {
+        let wait_textures = self.force_textures.unwrap_or_else(textures);
         let r = self.run.as_mut()?;
         let at = now.saturating_duration_since(r.start);
         let textures = (w.packs == 0 && !w.preparing) || at >= PACK_WAIT;
         // What was read last is only asked for, prepared and drawn by the
         // replays after it: the steady ones count from there.
-        if !textures && self::textures() {
+        if !textures && wait_textures {
             r.fast = 0;
         }
         let ready = [!w.pipelines, !w.dlss, textures, r.fast >= FAST_STREAK];
@@ -294,7 +299,7 @@ mod tests {
     use super::*;
 
     fn warm() -> LoadWarm {
-        LoadWarm { seen: 0, force_on: Some(true), ..Default::default() }
+        LoadWarm { seen: 0, force_on: Some(true), force_textures: Some(true), ..Default::default() }
     }
 
     fn ms(n: u64) -> Duration {
