@@ -166,6 +166,7 @@ impl PtRrVk {
             outputs.normal_roughness,
             outputs.depth,
             outputs.motion,
+            outputs.specular_hit_distance,
             denoised,
         ];
         // Barrier after the path tracer's last command: its writes visible,
@@ -206,7 +207,7 @@ impl PtRrVk {
             roughness: None,
             depth: image(outputs.depth),
             motion: image(outputs.motion),
-            specular_hit_distance: None,
+            specular_hit_distance: rr_spec_hit().then(|| image(outputs.specular_hit_distance)),
             specular_motion: None,
             output: image(denoised),
             frame: rr_frame(size, &RrFrameInfo { reset, ..*frame }),
@@ -260,7 +261,7 @@ impl PtRrDx12 {
         if rt.image_size(denoised) != size {
             return Err(format!("denoised image is {:?}, the path tracer renders {size:?}", rt.image_size(denoised)));
         }
-        let reads = [outputs.color, outputs.diffuse_albedo, outputs.specular_albedo, outputs.normal_roughness, outputs.depth, outputs.motion];
+        let reads = [outputs.color, outputs.diffuse_albedo, outputs.specular_albedo, outputs.normal_roughness, outputs.depth, outputs.motion, outputs.specular_hit_distance];
         let list = rt.external_commands(&reads, &[denoised]);
         let mut reset = frame.reset;
         if let Some(i) = self.features.iter().position(|f| f.render_size() == size) {
@@ -294,6 +295,7 @@ impl PtRrDx12 {
             raw(outputs.motion),
             raw(denoised),
         );
+        let hit = raw(outputs.specular_hit_distance);
         let i = RrInputsDx12 {
             color: &color,
             diffuse_albedo: &diffuse,
@@ -302,7 +304,7 @@ impl PtRrDx12 {
             roughness: None,
             depth: &depth,
             motion: &motion,
-            specular_hit_distance: None,
+            specular_hit_distance: rr_spec_hit().then_some(&hit),
             specular_motion: None,
             output: &output,
             frame: rr_frame(size, &RrFrameInfo { reset, ..*frame }),
@@ -585,4 +587,12 @@ mod tests {
         let e = PtRrVk::new(&Arc::new(ctx)).err().expect("no DLSS in this build");
         assert!(e.contains("dlss"), "{e}");
     }
+}
+
+/// Whether Ray Reconstruction gets the specular hit distance (so it moves
+/// reflections with what they show, not with the shiny surface).
+/// `SOR_RR_SPEC_HIT=0`: not given (the old way).
+fn rr_spec_hit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("SOR_RR_SPEC_HIT").is_ok_and(|v| v == "0"))
 }

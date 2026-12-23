@@ -2832,11 +2832,11 @@ impl Surface {
         let frame = s.frame.fetch_add(1, Ordering::Relaxed) as usize;
         let a = match sc.acquire(frame) {
             Ok(a) => a,
+            // The window changed: nothing was acquired and the semaphore
+            // will never be signalled, so no commands may wait for it.
+            Err(e) if e.out_of_date() => return CurrentSurfaceTexture::Outdated,
             Err(_) => return CurrentSurfaceTexture::Lost,
         };
-        if a.suboptimal && a.image == 0 && sc.images.is_empty() {
-            return CurrentSurfaceTexture::Outdated;
-        }
         let raw = sc.image(a.image);
         let format = from_vk_format(sc.format);
         let (w, h) = (sc.extent.width, sc.extent.height);

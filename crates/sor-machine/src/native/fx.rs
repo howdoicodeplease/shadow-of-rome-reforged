@@ -174,7 +174,7 @@ pub(super) fn particles(g: &mut dyn Guest, int: &[u64], _seen: &Seen) -> Option<
     if g.read_u32(this) == 0 {
         return None;
     }
-    let trace = std::env::var_os("SOR_NATIVE_FX_TRACE").is_some();
+    let trace = super::env_set!("SOR_NATIVE_FX_TRACE");
     let mut built = Vec::new();
     let mut h = g.read_u32(this + 4);
     let mut guard = 0;
@@ -231,7 +231,7 @@ thread_local! {
 pub(super) const BLOOD_ENTRY: u32 = 0x384f10;
 
 pub(super) fn blood_entry(g: &mut dyn Guest, int: &[u64], seen: &Seen) -> Option<Built> {
-    if std::env::var_os("SOR_NATIVE_BLOOD_ENTRY").is_some_and(|v| v == "0") {
+    if super::env_is!("SOR_NATIVE_BLOOD_ENTRY", "0") {
         return None;
     }
     blood_parts(g, int, seen, true)
@@ -248,7 +248,7 @@ fn blood_parts(g: &mut dyn Guest, int: &[u64], seen: &Seen, entry: bool) -> Opti
     if g.read_u32(this + 0x38) == 0 {
         return None;
     }
-    let trace = std::env::var_os("SOR_NATIVE_FX_TRACE").is_some();
+    let trace = super::env_set!("SOR_NATIVE_FX_TRACE");
     let wb = g.read_u8(this + 0x2b0) as u32 & 1;
     let buf = this + 0x50 + wb * 0xf0;
     // The header as `init` laid it out: TEST, ALPHA and PRIM checked.

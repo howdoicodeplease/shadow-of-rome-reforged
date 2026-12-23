@@ -28,6 +28,8 @@ const MESSDATA_SIZE: u32 = 0x34;
 const REC: u32 = 6;
 const CODE_END: u8 = 0x01;
 const CODE_NEWLINE: u8 = 0x03;
+/// Text colour (its value in the second record).
+const CODE_COLOUR: u8 = 0x11;
 const MAX_RECS: u32 = 2048;
 
 type Rec = [u8; 6];
@@ -38,8 +40,7 @@ type Rec = [u8; 6];
 /// "CAMERA" (the right stick), and "FORWARD", "BACKWARD", "LEFT", "RIGHT"
 /// (the left stick pushed that way), and "ICON0" to "ICON3": the noun
 /// ("key" or "button") for the word "button" after a button icon (the
-/// icon code's value: 0 Triangle, 1 Circle, 2 Cross, 3 Square, the pad's
-/// bit order). A value may hold shorter forms after
+/// icon code's value: 0 Triangle, 1 Square, 2 Cross, 3 Circle). A value may hold shorter forms after
 /// tabs ("Left Shift key\tLShift key\tLShift"): a message that has no room
 /// for the full words takes the next form, for every phrase in it.
 pub type Terms = HashMap<String, String>;
@@ -111,6 +112,9 @@ const PHRASES: &[(&str, &str)] = &[
     ("START button", "START"),
 ];
 
+/// The buttons whose name and the word "button" may be coloured apart.
+const BUTTONS: &[&str] = &["R1", "L1", "R2", "L2", "R3", "L3", "SELECT", "START"];
+
 /// Directions that may follow "left analog stick" (in the next text run,
 /// after its colour code): the stick pushed that way becomes one key.
 const DIRECTIONS: &[(&str, &str)] =
@@ -172,6 +176,39 @@ fn rewrite_at(recs: &[Rec], terms: &Terms, glyphs: &HashMap<u8, Rec>, level: usi
         }
     }
     let mut changed = false;
+    // Arena tutorials colour a phrase word by word ("[red]R1[brown]
+    // [red]button"): one phrase in one colour, as everywhere else.
+    let colour = |parts: &[Part], end: usize| {
+        parts[..end].iter().rev().find_map(|p| match p {
+            Part::Code(r) if r[0] == CODE_COLOUR && r[1] == 1 => Some(r[2]),
+            _ => None,
+        })
+    };
+    let mut i = 0;
+    while i < parts.len() {
+        // The next two text runs, with only colour codes on the way.
+        let next = |from: usize| {
+            let n = from + parts[from..].iter().take_while(|p| matches!(p, Part::Code(r) if r[0] == CODE_COLOUR)).count();
+            (n > from && n < parts.len()).then_some(n)
+        };
+        let split = match &parts[i] {
+            Part::Text(t) if BUTTONS.iter().any(|b| t.ends_with(&b.chars().collect::<Vec<_>>())) => next(i + 1)
+                .filter(|&s| matches!(&parts[s], Part::Text(t) if t[..] == [' ']))
+                .and_then(|s| next(s + 1))
+                .filter(|&b| matches!(&parts[b], Part::Text(t) if t.starts_with(&['b', 'u', 't', 't', 'o', 'n'])))
+                .filter(|&b| colour(&parts, i) == colour(&parts, b)),
+            _ => None,
+        };
+        if let Some(b) = split {
+            let Part::Text(word) = parts.remove(b) else { unreachable!("matched above") };
+            parts.drain(i + 1..b);
+            if let Part::Text(t) = &mut parts[i] {
+                t.push(' ');
+                t.extend(word);
+            }
+        }
+        i += 1;
+    }
     // The icon drawn last before each text run (code 0x32, value in its
     // second record), with only codes between them.
     let mut icon: Option<u8> = None;
@@ -364,6 +401,11 @@ mod tests {
                 '\n' => v.push([CODE_NEWLINE, 0, 0, 0, 0, 4]),
                 '|' => v.push([7, 0, 0, 0, 0, 4]),
                 '#' => v.push([0x32, 1, 2, 0, 0, 4]),
+                // Red and brown, as the arena tutorials' two-record codes.
+                '{' | '}' => {
+                    v.push([CODE_COLOUR, 0, 0, 0, 0, 4]);
+                    v.push([CODE_COLOUR, 1, if c == '{' { 9 } else { 0xc }, 0, 0, 4]);
+                }
                 c => {
                     let r = [c as u8, 0, 0, 0, 10, 0];
                     glyphs.insert(c as u8, r);
@@ -441,10 +483,10 @@ mod tests {
             ("CAMERA", "mouse"),
             ("DPAD", "arrow key"),
             ("DPADS", "arrow keys"),
-            ("ICON0", "button"),
-            ("ICON1", "key"),
-            ("ICON2", "key"),
-            ("ICON3", "button"),
+            ("ICON0", "key"),
+            ("ICON1", "button"),
+            ("ICON2", "button"),
+            ("ICON3", "key"),
         ]
         .into_iter()
         .map(|(a, b)| (a.to_string(), b.to_string()))
@@ -484,6 +526,19 @@ mod tests {
         // has room only if the glyphs are known: B, k are.
         enc("Backspacey", &mut g);
         assert_eq!(dec(&rewrite(&m, &terms(), &g).unwrap()), "Press the ||Backspace key|| to bring up the map.");
+    }
+
+    #[test]
+    fn a_name_and_button_coloured_apart_are_one_phrase() {
+        let mut g = HashMap::new();
+        enc("LeftShiftkey", &mut g);
+        let m = enc("}Hold the {R1} {button}.", &mut g);
+        let out = rewrite(&m, &terms(), &g).expect("rewritten");
+        assert_eq!(dec(&out), "||Hold the ||LShift key||.");
+        assert!(out.len() <= m.len());
+        // A name in another colour than "button" stays.
+        let m = enc("}Hold the {R1} }button.", &mut g);
+        assert!(rewrite(&m, &terms(), &g).is_none());
     }
 
     #[test]

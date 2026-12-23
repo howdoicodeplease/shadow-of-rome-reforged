@@ -17,6 +17,24 @@ use sor_native::ownership::{Owner, WriteRanges};
 use sor_native::{Item, Mode, NativeFrame, Switches};
 use sor_sim::guest::Guest;
 
+/// Whether an environment variable is set, looked up once: builders ask
+/// for every model, and a lookup takes a lock and, on Windows, a system
+/// call.
+macro_rules! env_set {
+    ($name:literal) => {{
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os($name).is_some())
+    }};
+}
+/// Whether an environment variable has this value, looked up once.
+macro_rules! env_is {
+    ($name:literal, $value:literal) => {{
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os($name).is_some_and(|v| v == $value))
+    }};
+}
+use {env_is, env_set};
+
 pub mod bodies;
 pub mod lights;
 pub mod blood;
@@ -87,6 +105,19 @@ const MODEL_DRAW_ENTRY: u32 = 0x1526f0;
 /// part, vu_type, ..)` (see [`Seen::shadowed`]).
 const SHADOW_OBJ_DRAW: u32 = 0x3befa0;
 const SHADOW_SCR_DRAW: u32 = 0x3bedd0;
+/// A screen effect's module step ([`post::note_module`]).
+const SCREFC_MODULE: u32 = 0x2e2ae0;
+/// The functions [`Capture::observe`] looks for.
+pub(crate) const OBSERVED: &[u32] = &[
+    MODEL_DRAW_ENTRY,
+    SCR_MIRROR_ENTRY,
+    OT_SEMI_ENTRY,
+    OT_SEMI_ENTRY_PRIM,
+    SCREFC_MODULE,
+    stage::MAKE_SCIS,
+    SHADOW_OBJ_DRAW,
+    SHADOW_SCR_DRAW,
+];
 
 /// What a [`PostBuilder`] made.
 #[derive(Debug, Clone)]
@@ -311,6 +342,8 @@ pub struct Capture {
     /// payloads need not be captured (`sor_platform::hw::Elide`).
     elide: Vec<(u64, Range<u32>)>,
     elide_dirty: bool,
+    /// How many of `elide` the capture has, while it is not dirty.
+    elide_sent: usize,
 }
 
 /// Whether an item's packets carry vertex data the front end never reads:
@@ -350,16 +383,19 @@ impl Capture {
             crowd: crowd::CrowdPass::default(),
             elide: Vec::new(),
             elide_dirty: false,
+            elide_sent: 0,
         }
     }
 
-    /// The ranges for `sor_platform::hw::Elide` when they changed since
-    /// the last call.
-    pub fn take_elide(&mut self) -> Option<Vec<(u32, u32)>> {
-        if !std::mem::take(&mut self.elide_dirty) {
-            return None;
+    /// Brings `sor_platform::hw::Elide` up to date: the lines noted since
+    /// the last call, or all of them after some were taken away.
+    pub fn send_elide(&mut self, to: &mut sor_platform::hw::Elide) {
+        if std::mem::take(&mut self.elide_dirty) {
+            to.set(self.elide.iter().map(|(_, r)| (r.start, r.end)));
+        } else if self.elide_sent < self.elide.len() {
+            to.add(self.elide[self.elide_sent..].iter().map(|(_, r)| (r.start, r.end)));
         }
-        Some(self.elide.iter().map(|(_, r)| (r.start, r.end)).collect())
+        self.elide_sent = self.elide.len();
     }
 
     /// After a snapshot load or a rewind: the lines noted so far belong to
@@ -381,7 +417,6 @@ impl Capture {
     fn note_elide(&mut self, item: &sor_native::Item, ranges: &[Range<u32>]) {
         if elide_ok(item) && !ranges.is_empty() {
             self.elide.extend(ranges.iter().map(|r| (self.frame, r.clone())));
-            self.elide_dirty = true;
         }
     }
 
@@ -438,7 +473,8 @@ impl Capture {
     }
 
     /// Notes calls builders need to know about (see [`Seen`]). Reads
-    /// nothing from the guest.
+    /// nothing from the guest. Only calls to [`OBSERVED`] and hooked
+    /// functions come here.
     pub fn observe(&mut self, addr: u32, int: &[u64]) {
         self.seen.frame = self.frame;
         self.seen.water_native = self.switches.get(sor_native::System::Water) != Mode::Gs;
@@ -465,7 +501,7 @@ impl Capture {
                     }
                 }
             }
-            0x2e2ae0 => post::note_module(int),
+            SCREFC_MODULE => post::note_module(int),
             stage::MAKE_SCIS => {
                 if self.active.as_ref().is_some_and(|a| a.hook.addr == 0x223e30) {
                     stage::note_scis(int);
@@ -613,7 +649,7 @@ impl Capture {
             time("bodies", || self.bodies.apply(&mut self.items, ram));
             time("crowd", || self.crowd.apply(&mut self.items, ram));
             if lights::enabled() {
-                let log = std::env::var_os("SOR_LIGHTS_LOG").is_some() && self.frame % 120 == 0;
+                let log = env_set!("SOR_LIGHTS_LOG") && self.frame % 120 == 0;
                 self.items.lights = time("lights", || lights::read(ram, log));
             }
             self.items.area = lights::area(ram);

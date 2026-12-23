@@ -4,7 +4,8 @@
 //!
 //! Most pads come through `gilrs`. DualSense and DualShock 4 pads are read
 //! over raw HID instead when possible (`pad::hid`), for gyro, adaptive
-//! triggers, lightbar and proper rumble. Sticks and triggers are shaped by
+//! triggers, lightbar and proper rumble. Under Wine and Proton XInput takes
+//! gilrs' place (`pad::xinput`). Sticks and triggers are shaped by
 //! `pad::shape` (dead zones, curves) with the settings in `controller.ini`;
 //! button bindings live in `controls.ini`. Rumble and haptics go out
 //! through the best route for the pad (`pad::haptics`).
@@ -18,6 +19,7 @@ use crate::pad::hd::HdHaptics;
 use crate::pad::hid::SonyPads;
 use crate::pad::sony::{self, b as sb, Output};
 use crate::pad::xbox::XboxRumble;
+use crate::pad::xinput::{XInputPads, XiPad};
 use crate::pad::{shape, Gyro, PadOptions};
 
 /// Which kind of controller, for button names on screen.
@@ -61,6 +63,8 @@ pub enum Active {
     Gilrs(GamepadId),
     /// A Sony pad on raw HID, by its `pad::hid` id.
     Sony(u64),
+    /// An XInput pad (0..3), under Wine / Proton.
+    XInput(u32),
 }
 
 /// What a co-op player plays with (the assign screen).
@@ -74,7 +78,9 @@ pub enum Device {
 pub type Assign = [Option<Device>; 4];
 
 pub struct Gamepads {
+    /// None when `xi` reads the pads.
     gilrs: Option<Gilrs>,
+    xi: Option<XInputPads>,
     /// The controller used last; it drives pad 1.
     active: Option<Active>,
     /// Kept for `controls.ini`'s older dead-zone keys; `opts` rules.
@@ -261,13 +267,17 @@ pub struct MenuPad {
 
 impl Gamepads {
     pub fn new(settings: PadSettings, map: PadMap) -> Gamepads {
-        let gilrs = match Gilrs::new() {
-            Ok(g) => Some(g),
-            Err(gilrs::Error::NotImplemented(g)) => Some(g),
-            Err(e) => {
-                eprintln!("reforged: controllers unavailable: {e}");
-                None
-            }
+        let xi = XInputPads::start();
+        let gilrs = match (&xi, Gilrs::new as fn() -> _) {
+            (Some(_), _) => None,
+            (None, new) => match new() {
+                Ok(g) => Some(g),
+                Err(gilrs::Error::NotImplemented(g)) => Some(g),
+                Err(e) => {
+                    eprintln!("reforged: controllers unavailable: {e}");
+                    None
+                }
+            },
         };
         let mut opts = PadOptions::default();
         for s in [&mut opts.left, &mut opts.right] {
@@ -278,6 +288,7 @@ impl Gamepads {
         opts.r2_point = settings.trigger;
         let mut pads = Gamepads {
             gilrs,
+            xi,
             active: None,
             settings,
             map,
@@ -304,6 +315,9 @@ impl Gamepads {
                 pads.active.get_or_insert(Active::Gilrs(id));
             }
         }
+        if let Some(x) = &pads.xi {
+            pads.active = x.connected().first().map(|&i| Active::XInput(i));
+        }
         pads
     }
 
@@ -322,7 +336,14 @@ impl Gamepads {
     fn sony_pad(&self) -> Option<crate::pad::hid::Pad> {
         match self.active? {
             Active::Sony(id) => self.sony.as_ref()?.pad(id),
-            Active::Gilrs(_) => None,
+            Active::Gilrs(_) | Active::XInput(_) => None,
+        }
+    }
+
+    fn xinput_pad(&self) -> Option<XiPad> {
+        match self.active? {
+            Active::XInput(i) => self.xi.as_ref()?.pad(i),
+            _ => None,
         }
     }
 
@@ -355,6 +376,9 @@ impl Gamepads {
                 m => m.to_string(),
             };
             v.push((Active::Sony(p.id), name));
+        }
+        for i in self.xi.as_ref().map(|x| x.connected()).unwrap_or_default() {
+            v.push((Active::XInput(i), format!("Controller {}", i + 1)));
         }
         if let Some(g) = self.gilrs.as_ref() {
             for (id, gp) in g.gamepads() {
@@ -393,7 +417,47 @@ impl Gamepads {
         out
     }
 
+    /// XInput has no events: presses are what is held now and was not before.
+    fn poll_xinput(&mut self) {
+        let Some(x) = self.xi.as_mut() else { return };
+        let before = x.poll();
+        for i in 0..4u32 {
+            let me = Active::XInput(i);
+            let Some(now) = x.pad(i) else {
+                if self.seat2 == Some(me) {
+                    self.seat2 = None;
+                }
+                if self.active == Some(me) {
+                    self.active = x.connected().first().map(|&i| Active::XInput(i));
+                }
+                continue;
+            };
+            // Seat 2's controller is player 2's alone.
+            if self.seat2 == Some(me) {
+                continue;
+            }
+            self.active.get_or_insert(me);
+            let was = before[i as usize].unwrap_or(now);
+            let new = now.newly(&was);
+            if self.coop_armed && self.seat2.is_none() && self.active != Some(me) && new.contains(&Button::Start) {
+                self.seat2 = Some(me);
+                self.seat2_joined = true;
+                continue;
+            }
+            if !new.is_empty() || (now != was && now.stick_moved()) {
+                self.active = Some(me);
+                self.used = true;
+            }
+            for b in new {
+                if self.pressed.len() < 16 {
+                    self.pressed.push(b);
+                }
+            }
+        }
+    }
+
     fn poll_events(&mut self) {
+        self.poll_xinput();
         let sony_live = self.sony_live();
         if let Some(g) = self.gilrs.as_mut() {
             while let Some(ev) = g.next_event() {
@@ -476,6 +540,7 @@ impl Gamepads {
             if sp.pad(id).is_none() {
                 self.active = sp.pads().first().map(|p| Active::Sony(p.id)).or_else(|| {
                     self.gilrs.as_ref().and_then(|g| g.gamepads().next().map(|(id, _)| Active::Gilrs(id)))
+                        .or_else(|| self.xi.as_ref().and_then(|x| x.connected().first().map(|&i| Active::XInput(i))))
                 });
             }
         } else if self.active.is_none() {
@@ -511,6 +576,9 @@ impl Gamepads {
             let i = sp.input;
             let p: Box<dyn Fn(Button) -> bool> = Box::new(move |b| sony_bit(b).is_some_and(|bit| i.buttons & bit != 0));
             (p, i.left.0, -i.left.1)
+        } else if let Some(x) = self.xinput_pad() {
+            let p: Box<dyn Fn(Button) -> bool> = Box::new(move |b| x.held(b));
+            (p, x.left.0, -x.left.1)
         } else {
             let g = self.gilrs.as_ref()?;
             let Active::Gilrs(id) = self.active? else { return None };
@@ -543,6 +611,9 @@ impl Gamepads {
         if let Some(p) = self.sony_pad() {
             return Model::from_sony(p.model);
         }
+        if self.xinput_pad().is_some() {
+            return Model::from_ids(None, None, PadKind::Xbox);
+        }
         let Some(g) = self.gilrs.as_ref() else { return Model::None };
         let Some(Active::Gilrs(id)) = self.active else { return Model::None };
         let Some(gp) = g.connected_gamepad(id) else { return Model::None };
@@ -552,6 +623,10 @@ impl Gamepads {
     pub fn kind(&self) -> Option<PadKind> {
         if self.sony_pad().is_some() {
             return Some(PadKind::PlayStation);
+        }
+        // Steam Input's pad and every other one show A / B / X / Y.
+        if self.xinput_pad().is_some() {
+            return Some(PadKind::Xbox);
         }
         let g = self.gilrs.as_ref()?;
         let Active::Gilrs(id) = self.active? else { return None };
@@ -641,6 +716,10 @@ impl Gamepads {
             let i = p.input;
             let held: Box<dyn Fn(Button) -> bool> = Box::new(move |b| sony_bit(b).is_some_and(|bit| i.buttons & bit != 0));
             return Some((held, i.left, i.right, i.l2, i.r2));
+        }
+        if let Active::XInput(i) = a {
+            let p = self.xi.as_ref()?.pad(i)?;
+            return Some((Box::new(move |b| p.held(b)), p.left, p.right, p.l2, p.r2));
         }
         let g = self.gilrs.as_ref()?;
         let Active::Gilrs(id) = a else { return None };
@@ -755,6 +834,16 @@ impl Gamepads {
             f.strong = f.strong.max(f.step * 0.5);
         }
         let kind = self.kind();
+        let on = match self.active {
+            Some(Active::XInput(i)) => Some(i),
+            _ => None,
+        };
+        if let Some(x) = self.xi.as_mut() {
+            x.rumble(on, f.strong, f.weak);
+        }
+        if on.is_some() {
+            return;
+        }
         if let (Some(p), Some(sp)) = (&sony, &self.sony) {
             sp.set_output(p.id, sony_output(&f, p.model.is_dualsense(), coils));
             self.xbox.set(0.0, 0.0, 0.0, 0.0);

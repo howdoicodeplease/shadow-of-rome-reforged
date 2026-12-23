@@ -141,6 +141,10 @@ fn pick_iso() -> Option<PathBuf> {
 
 #[cfg(windows)]
 fn offer_delete(iso: &Path) {
+    if no_dialogs() {
+        println!("  You can delete {} now if you like.", iso.display());
+        return;
+    }
     use rfd::{MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
     let name = iso.file_name().map_or_else(|| iso.display().to_string(), |n| n.to_string_lossy().into_owned());
     let r = MessageDialog::new()
@@ -166,11 +170,20 @@ fn offer_delete(iso: &Path) {
     println!("  You can delete {} now if you like.", iso.display());
 }
 
+/// Set by the launcher on jobs whose output it shows itself: no message
+/// windows (they want a mouse).
+pub const NO_DIALOGS: &str = "SOR_NO_DIALOGS";
+
+#[cfg(windows)]
+fn no_dialogs() -> bool {
+    std::env::var_os(NO_DIALOGS).is_some()
+}
+
 /// Shows an error the player will see even when the console closes.
 pub fn show_error(msg: &str) {
     eprintln!("reforged: {msg}");
     #[cfg(windows)]
-    {
+    if !no_dialogs() {
         let _ = rfd::MessageDialog::new()
             .set_level(rfd::MessageLevel::Error)
             .set_title("Shadow of Rome: Reforged")
@@ -179,6 +192,10 @@ pub fn show_error(msg: &str) {
             .show();
     }
 }
+
+/// Why an extra does not run under Wine / Proton (its tools are set up with
+/// PowerShell or Python).
+pub const WINDOWS_ONLY: &str = "Made on a Windows PC: copy its mods folder here (movies: game\\movies-hd).";
 
 /// `--enhance movies|textures|all`: the optional enhance steps (see
 /// `sor_enhance`). Downloads the upscaler and FFmpeg on first use.
@@ -194,6 +211,9 @@ pub fn enhance(what: &str, fast: bool, only: &[String]) -> Result<(), String> {
         "all" => (true, true),
         other => return Err(format!("--enhance {other}: use movies, textures, remaster or all")),
     };
+    if crate::proton::wine() {
+        return Err(WINDOWS_ONLY.into());
+    }
     let model = if fast { sor_enhance::Model::Fast } else { sor_enhance::Model::Quality };
     let mut log = |m: &str| println!("{m}");
     let tools = sor_enhance::Tools::setup(&folder.join("enhance-tools"), &mut log)?;

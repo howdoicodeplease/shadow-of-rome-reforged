@@ -30,9 +30,12 @@ static PENDING: AtomicU32 = AtomicU32::new(0);
 pub const PT_PIPELINES: u32 = 1;
 /// DLSS has no feature for the frame's size yet (TAA meanwhile).
 pub const DLSS: u32 = 2;
+/// The render thread's helpers still prepare textures or detailed meshes
+/// for what a warm-up replay drew (`sor-render` `warm_replay_end`).
+pub const PREPARING: u32 = 4;
 
 /// Names of the pending bits, for the log.
-pub const NAMES: [(u32, &str); 2] = [(PT_PIPELINES, "path tracer pipelines"), (DLSS, "DLSS feature")];
+pub const NAMES: [(u32, &str); 3] = [(PT_PIPELINES, "path tracer pipelines"), (DLSS, "DLSS feature"), (PREPARING, "texture preparing")];
 
 /// Main loop: a warm-up runs (or ended).
 pub fn set_warming(on: bool) {

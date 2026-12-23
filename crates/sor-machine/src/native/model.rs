@@ -507,7 +507,7 @@ pub(super) fn draw_entry(g: &mut dyn Guest, int: &[u64], seen: &Seen) -> Option<
                 });
             }
         }
-        if sp.is_some() && std::env::var_os("SOR_NATIVE_SPEC_TRACE").is_some() && !ok {
+        if sp.is_some() && super::env_set!("SOR_NATIVE_SPEC_TRACE") && !ok {
             eprintln!("spec: model {this:#x} part {p}: a group's state is not native");
         }
         if !ok {
@@ -560,7 +560,7 @@ pub(super) fn draw_entry(g: &mut dyn Guest, int: &[u64], seen: &Seen) -> Option<
     }
     claims.sort_by_key(|r| r.start);
     // `SOR_MODEL_TRACE=all|ADDR`: a model's claims and parts, per frame.
-    if std::env::var("SOR_MODEL_TRACE").ok().is_some_and(|v| v == "all" || u32::from_str_radix(v.trim_start_matches("0x"), 16).ok() == Some(this)) {
+    if super::env_set!("SOR_MODEL_TRACE") && std::env::var("SOR_MODEL_TRACE").ok().is_some_and(|v| v == "all" || u32::from_str_radix(v.trim_start_matches("0x"), 16).ok() == Some(this)) {
         let sc: Vec<_> = semis.iter().map(|b| b.claims.clone()).collect();
         eprintln!("model trace f{} {this:#x} wb {wb}: claims {claims:x?} semis {sc:x?}", seen.frame);
         for p in 0..parts_num {
@@ -657,7 +657,7 @@ thread_local! {
 /// attributes, program, groups, vertex count, the joints its vertices use
 /// and each group's TEX0), to see how a model is split.
 fn dump_parts(g: &mut dyn Guest, this: u32, parts: u32, parts_num: u32, jnt_num: u32, wb: u32) {
-    if std::env::var_os("SOR_NATIVE_DUMP_PARTS").is_none() || !DUMPED.with(|d| d.borrow_mut().insert(this)) {
+    if !super::env_set!("SOR_NATIVE_DUMP_PARTS") || !DUMPED.with(|d| d.borrow_mut().insert(this)) {
         return;
     }
     let module = g.read_u32(this + 0x78);

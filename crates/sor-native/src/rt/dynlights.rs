@@ -83,8 +83,8 @@ pub(super) const DYN_COMP_SIZE: u64 = std::mem::size_of::<GpuDynComp>() as u64;
 static FIRE_AREA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// Dynamic light shadows: full (every pixel traces its own shadow rays) or
-/// fast (one pixel in four traces, the rest take the shadow from
-/// neighbours on the same surface; edges still trace). F1 "Dynamic light
+/// fast (one pixel in four traces, for every light; the rest take the
+/// shadow from neighbours on the same surface; edges still trace). F1 "Dynamic light
 /// shadows". `SOR_DYN_SHADOWS` = full/fast overrides.
 static DYN_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -625,7 +625,7 @@ impl GameRt {
                         width: hs[0],
                         height: hs[1],
                         layers: 1,
-                        format: Format::Rgba16Float,
+                        format: Format::Rgba32Float,
                         usage: ImageUsage { sampled: true, storage: true, target: false },
                     });
                     self.dynl.half_image = Some((i, hs));

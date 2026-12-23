@@ -33,14 +33,12 @@ type M4 = [V4; 4];
 
 fn ld(g: &mut dyn Guest, at: u32) -> Raw {
     let v = g.read_u128(at & !15);
-    [0, 1, 2, 3].map(|i| (v >> (32 * i)) as u32)
+    [v as u32, (v >> 32) as u32, (v >> 64) as u32, (v >> 96) as u32]
 }
 
 fn st(g: &mut dyn Guest, at: u32, q: Raw) {
-    let v = q
-        .iter()
-        .enumerate()
-        .fold(0u128, |v, (i, &l)| v | (u128::from(l) << (32 * i)));
+    let [x, y, z, w] = q.map(u128::from);
+    let v = x | y << 32 | z << 64 | w << 96;
     g.write_u128(at & !15, v);
 }
 
@@ -73,12 +71,16 @@ fn st_raw4(g: &mut dyn Guest, at: u32, m: [Raw; 4]) {
 /// `MULAx`, `MADDAy`, `MADDAz`, `MADDw` with the quadwords of `m` as `fs`
 /// and the lanes of `v` broadcast: the core of every apply.
 fn apply(m: &M4, v: V4) -> V4 {
-    [0, 1, 2, 3].map(|i| {
+    // A plain loop: `map` left a call per lane here, in the most used
+    // number maths of the game.
+    let mut out = [Z; 4];
+    for i in 0..4 {
         let acc = m[0][i] * v[0];
         let acc = m[1][i].mul_add(v[1], acc);
         let acc = m[2][i].mul_add(v[2], acc);
-        m[3][i].mul_add(v[3], acc)
-    })
+        out[i] = m[3][i].mul_add(v[3], acc);
+    }
+    out
 }
 
 /// Each quadword of `src` times `m`, stored in turn to `dst`. A result is
@@ -289,7 +291,8 @@ fn sin_cos(angle: Ps2F32) -> (Ps2F32, Ps2F32) {
     let neg = angle.ps2_lt(Z);
     let x = if neg { half_pi + angle } else { half_pi - angle };
     let x2 = x * x;
-    let t3 = f(SIN_COEF).map(|k| (k * x) * x2);
+    let k = f(SIN_COEF);
+    let t3 = [(k[0] * x) * x2, (k[1] * x) * x2, (k[2] * x) * x2, (k[3] * x) * x2];
     let t5 = [t3[0] * x2, t3[1] * x2, t3[2] * x2];
     let t7 = [t5[0] * x2, t5[1] * x2];
     let t9 = t7[0] * x2;

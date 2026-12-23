@@ -346,6 +346,8 @@ pub struct PtOutputs {
     pub depth: Image,
     pub linear_depth: Image,
     pub motion: Image,
+    /// World distance to what each pixel's reflection shows (`R32Float`).
+    pub specular_hit_distance: Image,
 }
 
 /// The camera of a path-traced frame ([`GameRt::pt_camera`]), as DLSS Ray
@@ -474,6 +476,9 @@ struct Comp {
 
 const KIND_MODEL: f32 = 0.5;
 const KIND_LEVEL: f32 = 1.0;
+/// How much of a crude body's own normal stays beside the up one
+/// ([`people`]).
+const FIGURE_SHAPE: f32 = 0.8;
 /// Material keys: a texture is a different material on a level part
 /// (prelit) and on a shiny character part.
 const KEY_LEVEL: u64 = 0x9e37_79b9_7f4a_7c15;
@@ -3173,13 +3178,20 @@ impl GameRt {
                             // Alpha-tested groups (foliage): see-through
                             // texels neither block rays nor fill the prepass.
                             let cutout = self.cut_pad(&m, tex, &mut pad) && !self.tuning.force_opaque;
-                            self.scene.add_instance(RtInstance {
-                                transform,
-                                mask,
-                                cutout,
-                                ..RtInstance::new(skey, pid)
-                            });
-                            st.triangles += count as u64 / 3;
+                            // People that are part of the level, under real
+                            // lights ([`people`]).
+                            let figure = room.and(tex).and_then(super::people::figure);
+                            // A flat card would only shade itself and the
+                            // row behind it: rays pass it by.
+                            if !matches!(figure, Some(f) if !f.body) {
+                                self.scene.add_instance(RtInstance {
+                                    transform,
+                                    mask,
+                                    cutout,
+                                    ..RtInstance::new(skey, pid)
+                                });
+                                st.triangles += count as u64 / 3;
+                            }
                             if unseen {
                                 continue;
                             }
@@ -3192,6 +3204,14 @@ impl GameRt {
                                 Some(a) if has(a.panes) => shaded,
                                 _ => count,
                             };
+                            let kind = match figure {
+                                Some(f) => {
+                                    pad[10] = f.lift;
+                                    pad[11] = if f.body { FIGURE_SHAPE } else { 0.0 };
+                                    f.kind()
+                                }
+                                None => KIND_LEVEL,
+                            };
                             for (skip, count, glows) in [(0, shaded, 0.0), (shaded, count - shaded, 1.0)] {
                                 if count == 0 {
                                     continue;
@@ -3199,7 +3219,7 @@ impl GameRt {
                                 stage_calls.push(StageCall { draw: draws.len() as u32, mesh: d.mesh, group: g, skip, count });
                                 draws.push(PreDraw {
                                     model,
-                                    params: [rough, metal, KIND_LEVEL, glows],
+                                    params: [rough, metal, kind, glows],
                                     maps: self.maps.params(tex),
                                     _pad: pad,
                                 });
@@ -4023,6 +4043,7 @@ impl GameRt {
                 sky,
                 room: self.relight,
                 reset_history: reset,
+                between: self.between.is_some(),
             },
         );
         step_since("pt-trace", at);
@@ -4053,6 +4074,7 @@ impl GameRt {
             depth: tg.depth,
             linear_depth: o.linear_depth,
             motion: p.motion,
+            specular_hit_distance: o.specular_hit_distance,
         })
     }
 

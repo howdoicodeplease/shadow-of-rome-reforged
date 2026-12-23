@@ -494,7 +494,8 @@ pub fn paint(side: u32, v: &View, range: f32, stealth_only: bool, plan: Option<&
         let (mx, my) = v.to_map(g.pos);
         let (gx, gy) = (cx + mx * k, cy - my * k);
         let other = (g.y - py).abs() > OTHER_FLOOR;
-        let minor = stealth_only && !g.stealth;
+        // Knocked out (or otherwise not looking): a grey dot, no cone.
+        let minor = (stealth_only && !g.stealth) || g.down;
         let col = if minor || other { 0x8a8478 } else { colour(g.awareness) };
         let dot = if minor || other { dot * 0.7 } else { dot };
         let dist = len((gx - cx), gy - cy);
@@ -706,6 +707,7 @@ pub fn parse_log(text: &str) -> Option<View> {
             hearing: n[7],
             awareness: aw,
             stealth: l.contains("stealth"),
+            down: l.contains(" down"),
         });
     }
     Some(v)
@@ -725,6 +727,7 @@ mod tests {
             hearing: 400.0,
             awareness: a,
             stealth: true,
+            down: false,
         };
         View {
             player: [0.0, 0.0, 0.0],

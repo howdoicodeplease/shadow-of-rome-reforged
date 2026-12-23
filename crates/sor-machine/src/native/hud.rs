@@ -46,7 +46,7 @@ pub fn entry(g: &mut dyn Guest, int: &[u64], _seen: &Seen) -> Option<Built> {
     let this = *int.first()? as u32;
     let start = *int.last()? as u32;
     let end = g.read_u32(BUFFER_PTR);
-    let why = std::env::var_os("SOR_HUD_WHY").is_some();
+    let why = super::env_set!("SOR_HUD_WHY");
     if end <= start || end - start > 0x10_0000 {
         if why {
             eprintln!("hud-why ot {this:x}: buffer {start:x}..{end:x} rejected");
@@ -61,7 +61,7 @@ pub fn entry(g: &mut dyn Guest, int: &[u64], _seen: &Seen) -> Option<Built> {
                     let mut by: std::collections::BTreeMap<u32, usize> = Default::default();
                     recs.iter().for_each(|r| *by.entry(r.elem).or_default() += 1);
                     eprintln!("hud-why ot {this:x}: PC HUD {} records by element {by:x?} crowd {:?}", recs.len(), pc::crowd());
-                    if std::env::var_os("SOR_HUD_PARTS").is_some() {
+                    if super::env_set!("SOR_HUD_PARTS") {
                         for r in &recs {
                             if let HudKind::Prim { verts, tex0, rgba, prim } = &r.kind {
                                 let xs = verts.iter().map(|v| (v.xyz & 0xffff) as f32 / 16.0);
@@ -588,7 +588,7 @@ pub mod pc {
 /// list that starts a VU1 program (`MSCAL`/`MSCNT`), or anything else the
 /// walk does not know, is `None` (left to the GS path).
 fn chain_data(g: &mut dyn Guest, start: u32, end: u32) -> Option<(Vec<u8>, Vec<Range<u32>>)> {
-    let why = std::env::var_os("SOR_HUD_WHY").is_some();
+    let why = super::env_set!("SOR_HUD_WHY");
     let stop = |p: u32, what: &str| {
         if why {
             eprintln!("  chain stop @{p:x}: {what}");

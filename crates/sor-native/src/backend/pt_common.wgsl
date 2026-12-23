@@ -55,6 +55,9 @@ const PT2_DI_EXACT: u32 = 1u;
 const PT2_SHARC_LEAN: u32 = 2u;
 const PT2_GI_QUARTER: u32 = 4u;
 const PT2_GI_QUAD: u32 = 8u;
+// An in-between frame: kept bounce samples only (`gi_initial`). Bits 8-9:
+// the turn of the frames that trace new ones.
+const PT2_GI_KEEP: u32 = 16u;
 
 fn pt_flag2(bit: u32) -> bool {
     return (pt.counts3.w & bit) != 0u;

@@ -188,6 +188,9 @@ pub struct Hardware {
 pub struct Elide {
     /// Sorted, non-overlapping guest ranges (start, end).
     ranges: Vec<(u32, u32)>,
+    /// Ranges not in `ranges` yet, as they came: they are only sorted in
+    /// when a transfer asks (items add theirs hundreds of times a frame).
+    fresh: Vec<(u32, u32)>,
     /// The range the last covered tag was in: a chain's tags follow each
     /// other through memory.
     last: usize,
@@ -249,17 +252,28 @@ impl TexSend {
 
 impl Elide {
     /// Replaces the ranges (any order, may overlap).
-    pub fn set(&mut self, mut ranges: Vec<(u32, u32)>) {
-        ranges.retain(|r| r.0 < r.1);
-        ranges.sort_unstable();
-        let mut merged: Vec<(u32, u32)> = Vec::with_capacity(ranges.len());
-        for r in ranges {
-            match merged.last_mut() {
-                Some(l) if r.0 <= l.1 => l.1 = l.1.max(r.1),
-                _ => merged.push(r),
+    pub fn set(&mut self, ranges: impl IntoIterator<Item = (u32, u32)>) {
+        self.ranges.clear();
+        self.fresh.clear();
+        self.add(ranges);
+    }
+
+    /// Adds ranges (any order, may overlap).
+    pub fn add(&mut self, ranges: impl IntoIterator<Item = (u32, u32)>) {
+        self.fresh.extend(ranges.into_iter().filter(|r| r.0 < r.1));
+    }
+
+    #[cold]
+    fn sort_in(&mut self) {
+        self.ranges.append(&mut self.fresh);
+        self.ranges.sort_unstable();
+        self.ranges.dedup_by(|r, l| {
+            let joins = r.0 <= l.1;
+            if joins {
+                l.1 = l.1.max(r.1);
             }
-        }
-        self.ranges = merged;
+            joins
+        });
     }
 
     /// Replaces the texture sends (by the address of their first tag).
@@ -289,6 +303,9 @@ impl Elide {
     }
 
     pub fn covers(&mut self, addr: u32) -> bool {
+        if !self.fresh.is_empty() {
+            self.sort_in();
+        }
         if self.ranges.get(self.last).is_some_and(|r| r.0 <= addr && addr < r.1) {
             return true;
         }
@@ -310,7 +327,7 @@ impl PartialEq for Elide {
 impl Eq for Elide {}
 impl std::fmt::Debug for Elide {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Elide({} ranges)", self.ranges.len())
+        write!(f, "Elide({} ranges)", self.ranges.len() + self.fresh.len())
     }
 }
 
@@ -362,6 +379,12 @@ impl Hardware {
     /// call, while tracking is on.
     pub fn take_dma_writes(&mut self) -> Vec<(u32, u32)> {
         std::mem::take(&mut self.dma_writes)
+    }
+
+    /// Forgets them.
+    #[inline]
+    pub fn drop_dma_writes(&mut self) {
+        self.dma_writes.clear();
     }
 
     /// How many DMA writes are waiting for [`Hardware::take_dma_writes`],
@@ -544,8 +567,7 @@ impl Hardware {
             if out.len() > MAX_PAYLOAD {
                 return DmaEnd::Fault;
             }
-            let lo = mem.read_u64(bus(tadr));
-            let hi = mem.read_u64(bus(tadr) + 8);
+            let [lo, hi] = mem.read_qw(bus(tadr));
             let qwc = (lo & 0xffff) as u32;
             let id = ((lo >> 28) & 7) as u8;
             let irq = lo >> 31 & 1 != 0;
@@ -787,9 +809,7 @@ fn copy_qw(mem: &mut dyn GuestMem, addr: u32, qwc: u32, out: &mut Vec<u8>) {
     if qwc == 0 {
         return;
     }
-    let start = out.len();
-    out.resize(start + qwc as usize * 16, 0);
-    mem.read_bytes(bus(addr), &mut out[start..]);
+    mem.append_bytes(bus(addr), qwc as usize * 16, out);
 }
 
 /// Walks `qwc` quadwords of the memory side from `madr`: all at once, or in
@@ -889,6 +909,14 @@ mod tests {
         e.set(vec![(0x200, 0x300), (0x100, 0x180), (0x170, 0x210)]);
         assert!(e.covers(0x100) && e.covers(0x20f) && e.covers(0x2ff));
         assert!(!e.covers(0xff) && !e.covers(0x300));
+        // Added later, joining two and standing alone.
+        e.add([(0x500, 0x500), (0x400, 0x480), (0x300, 0x320)]);
+        e.add([(0x90, 0x100)]);
+        assert!(e.covers(0x90) && e.covers(0x31f) && e.covers(0x400));
+        assert!(!e.covers(0x320) && !e.covers(0x480) && !e.covers(0x500));
+        assert_eq!(e.ranges, vec![(0x90, 0x320), (0x400, 0x480)]);
+        e.set([(0x10, 0x20)]);
+        assert!(e.covers(0x10) && !e.covers(0x90));
     }
     use crate::mem::PagedMem;
 

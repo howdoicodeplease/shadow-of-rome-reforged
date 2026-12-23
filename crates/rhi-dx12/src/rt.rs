@@ -854,6 +854,12 @@ mod tests {
                 true,
             ),
             (
+                // Dynamic and real lights' shadows (`rt::game::dynlights`).
+                format!("enable wgpu_ray_query;\n{PBR}\n{COMMON}\n{}\n{}", b("rt_trace.wgsl"), b("rt_dyn.wgsl")),
+                vec![(Stage::Compute, "dyn_lights"), (Stage::Compute, "dyn_half"), (Stage::Compute, "dyn_resolve")],
+                true,
+            ),
+            (
                 format!("{PBR}\n{COMMON}\n{}\n{}", b("pt_common.wgsl"), b("pt_denoise.wgsl")),
                 vec![(Stage::Compute, "dn_temporal"), (Stage::Compute, "dn_atrous"), (Stage::Compute, "dn_remod")],
                 false,

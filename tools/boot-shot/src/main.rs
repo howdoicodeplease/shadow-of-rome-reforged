@@ -259,6 +259,11 @@ fn main() {
         sor_machine::vr_physical::install(boot.machine().expect("machine"), h.clone());
         h
     });
+    // SOR_SUBS_FORCE=CALL:MSG[:LIST] (sor_machine::subtitles): shows a
+    // message at that point, for pictures of text a snapshot does not show.
+    if std::env::var_os("SOR_SUBS_FORCE").is_some() {
+        sor_machine::subtitles::install(boot.machine().expect("machine"), Default::default());
+    }
     if let Some(lv) = parry {
         let h = sor_machine::parry::Handle::default();
         h.set(sor_machine::parry::Timing::from_u32(lv));
@@ -405,6 +410,9 @@ fn main() {
     if std::env::var("BOOT_SHOT_CRISP").as_deref() == Ok("1") {
         settings.crisp_text = true;
     }
+    // BOOT_SHOT_UPSCALE=1: FSR 1 at Performance (half size), as an
+    // upscaler on the PC (needs --display and SOR_PC_FRAME=1).
+    let upscale = std::env::var("BOOT_SHOT_UPSCALE").as_deref() == Ok("1");
     // BOOT_SHOT_ASPECT=W:H: widescreen at that aspect (with --display).
     if let Some((w, h)) = std::env::var("BOOT_SHOT_ASPECT").ok().and_then(|v| {
         let (w, h) = v.split_once(':')?;
@@ -415,6 +423,10 @@ fn main() {
     }
     let quick: Option<u64> = std::env::var("BOOT_SHOT_QUICK").ok().and_then(|v| v.parse().ok());
     let mut r = Renderer::new(settings).expect("renderer");
+    if upscale {
+        r.set_anti_aliasing(sor_render::AntiAliasing::Fsr1);
+        r.set_upscale_quality(sor_render::UpscaleQuality::Performance);
+    }
     r.set_hd_movies(std::env::var("SOR_HD_MOVIES").is_ok_and(|v| v == "1"), movie_game.as_ref().map(|g| g.join("movies-hd")));
     // BOOT_SHOT_VIEW=normal|tint|wire|overdraw|only:N|hide:N (N = position
     // in debug_draws::Class::all()): the debug tools' picture views, with

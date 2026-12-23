@@ -310,9 +310,11 @@ impl CallHook for Subtitles {
                         let this = call.int.first().copied().unwrap_or(0);
                         let g = cx.guest();
                         g.call(0x218eb0, &[this], &[]);
-                        // No window (mWindow_flag bit 2), as subtitles.
+                        // No window (mWindow_flag bit 2), as subtitles;
+                        // `SOR_SUBS_WINDOW=1`: in the message window.
                         let wf = g.read_u8(this as u32 + 0x4f01);
-                        g.write_u8(this as u32 + 0x4f01, wf & !4);
+                        let window = std::env::var_os("SOR_SUBS_WINDOW").is_some();
+                        g.write_u8(this as u32 + 0x4f01, if window { wf | 4 } else { wf & !4 });
                         g.call(0x218760, &[this, msg as u64, kind as u64, 0], &[]);
                         eprintln!("SUBS forced message {msg} type {kind} at move {at}");
                     }

@@ -131,9 +131,10 @@ pub fn message_terms(c: &Controls) -> sor_machine::pcterms::Terms {
         Some(l) => format!("{l} keys\t{l}"),
         None => "movement keys".into(),
     });
-    // "[icon] button": a key's icon reads "key". Icon values follow the
-    // pad's bit order: Triangle, Circle, Cross, Square.
-    for (v, i) in [TRIANGLE, CIRCLE, CROSS, SQUARE].into_iter().enumerate() {
+    // "[icon] button": a key's icon reads "key". Icon values as
+    // `classMESSAGE::disp` (0x215880) reads them: Triangle, Square, Cross,
+    // Circle.
+    for (v, i) in [TRIANGLE, SQUARE, CROSS, CIRCLE].into_iter().enumerate() {
         let noun = match c.bindings(i).first() {
             Some(Input::Key(_)) => "key",
             _ => "button",
@@ -249,8 +250,10 @@ mod tests {
         assert_eq!(t["SELECT"].split('\t').next(), Some("Backspace key"));
         assert_eq!(t["DPADS"], "arrow keys");
         assert_eq!(t["ICON0"], "key");
+        // Square and Cross are mouse buttons, Circle is E.
+        assert_eq!(t["ICON1"], "button");
         assert_eq!(t["ICON2"], "button");
-        assert_eq!(t["ICON3"], "button");
+        assert_eq!(t["ICON3"], "key");
     }
 
     #[test]

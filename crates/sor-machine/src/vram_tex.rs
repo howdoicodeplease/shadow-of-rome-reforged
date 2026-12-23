@@ -609,6 +609,7 @@ impl CallHook for VramTexHook {
                 r.0.retain(|(f, ..)| *f + 1 >= now);
                 r.0.extend(tags.into_iter().map(|(a, s)| (now, a, s)));
                 r.1 = true;
+                RELOADS_SEEN.store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
             }
             return;
         }
@@ -651,6 +652,10 @@ impl CallHook for VramTexHook {
 /// the send), and whether they changed since [`take_reload_tags`].
 static RELOADS: Mutex<(Vec<(u64, u32, TexSend)>, bool)> = Mutex::new((Vec::new(), false));
 
+/// The frame [`take_reload_tags`] last found nothing new in (`u64::MAX`:
+/// it has to look): it is asked after every call inside a native item.
+static RELOADS_SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
 /// `SOR_DMA_ELIDE=0` captures the texture re-sends too.
 fn reload_elide_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -660,8 +665,13 @@ fn reload_elide_on() -> bool {
 /// The re-sends of this frame and the one before, when they changed
 /// (see `sor_platform::hw::Elide::set_direct`).
 pub fn take_reload_tags() -> Option<Vec<(u32, TexSend)>> {
-    let now = FRAME.load(std::sync::atomic::Ordering::Relaxed);
+    use std::sync::atomic::Ordering::Relaxed;
+    let now = FRAME.load(Relaxed);
+    if RELOADS_SEEN.load(Relaxed) == now {
+        return None;
+    }
     let mut r = lock(&RELOADS);
+    RELOADS_SEEN.store(now, Relaxed);
     let before = r.0.len();
     r.0.retain(|(f, ..)| *f + 1 >= now);
     if !std::mem::take(&mut r.1) && r.0.len() == before {
@@ -795,6 +805,7 @@ pub fn reset_to(entries: Vec<(u64, Entry)>) {
     lock(&ANIM_DELAY).clear();
     // The re-sends of the run being replaced are not in the loaded memory.
     *lock(&RELOADS) = (Vec::new(), true);
+    RELOADS_SEEN.store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
     textab::update(|t| {
         t.clear();
         for (k, e) in entries {

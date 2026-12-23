@@ -57,17 +57,16 @@ pub struct Args {
 }
 
 impl Args {
+    #[inline]
     pub fn new(int: &[u64], float: &[Ps2F32]) -> Args {
-        let mut a = Args::default();
-        let ni = int.len().min(8);
-        let nf = float.len().min(8);
-        a.int[..ni].copy_from_slice(&int[..ni]);
-        for (d, s) in a.float.iter_mut().zip(float) {
-            *d = s.to_bits();
+        // One value at a time: a copy of a length only known at run time is
+        // a call to `memcpy`, and every game call comes through here.
+        Args {
+            int: std::array::from_fn(|i| int.get(i).copied().unwrap_or(0)),
+            float: std::array::from_fn(|i| float.get(i).map_or(0, |f| f.to_bits())),
+            n_int: int.len().min(8) as u8,
+            n_float: float.len().min(8) as u8,
         }
-        a.n_int = ni as u8;
-        a.n_float = nf as u8;
-        a
     }
 }
 

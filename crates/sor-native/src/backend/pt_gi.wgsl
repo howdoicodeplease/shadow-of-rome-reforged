@@ -126,12 +126,17 @@ fn gi_initial(@builtin(global_invocation_id) id: vec3<u32>) {
     // or traces together; a per-pixel checkerboard left half of every
     // warp idle and saved little), or the old per-pixel checkerboard.
     let cell = select((u32(p.x) >> 3u) + (u32(p.y) >> 3u), u32(p.x + p.y), pt_flag(PT_GI_HALF_PIXEL));
-    var skip = reused && pt_flag(PT_GI_HALF) && ((cell + pt.counts2.z) & 1u) == 1u;
+    let turn_now = (pt.counts3.w >> 8u) & 3u;
+    var skip = reused && pt_flag(PT_GI_HALF) && ((cell + turn_now) & 1u) == 1u;
     if reused && pt_flag2(PT2_GI_QUARTER) {
         // One 8x8 block of every 2x2 blocks per frame.
         let turn = ((u32(p.x) >> 3u) & 1u) + 2u * ((((u32(p.x) >> 3u) + (u32(p.y) >> 3u))) & 1u);
-        skip = ((turn + pt.counts2.z) & 3u) != 0u;
+        skip = ((turn + turn_now) & 3u) != 0u;
     }
+    // In-between frames: every pixel that found its reservoir keeps it (the
+    // game frames around it trace as many new samples a second as without
+    // in-betweens); only pixels that lost theirs trace.
+    skip = skip || (reused && pt_flag2(PT2_GI_KEEP));
     // A kept sample that something now blocks (a character walked in front
     // of the bounce, its shadow moved) is stale: this pixel traces anew
     // this frame. Without it the kept half showed last frame's bounce in

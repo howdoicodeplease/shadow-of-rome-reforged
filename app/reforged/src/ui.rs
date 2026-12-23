@@ -72,6 +72,20 @@ impl Canvas {
         c
     }
 
+    /// The part `area` (x, y, w, h, inside this canvas) as a canvas.
+    pub fn part(&self, area: [u32; 4]) -> Canvas {
+        let [x, y, w, h] = area;
+        if area == [0, 0, self.w, self.h] {
+            return self.copy();
+        }
+        let mut c = Canvas::new(w, h);
+        for (r, row) in c.px.chunks_mut(c.w as usize).enumerate() {
+            let o = (y as usize + r) * self.w as usize + x as usize;
+            row.copy_from_slice(&self.px[o..o + row.len()]);
+        }
+        c
+    }
+
     pub fn new(w: u32, h: u32) -> Canvas {
         Canvas { w: w.max(1), h: h.max(1), px: vec![[0.0; 4]; (w.max(1) * h.max(1)) as usize] }
     }
@@ -547,6 +561,15 @@ impl UiPass {
     /// pixel (x, y).
     #[allow(clippy::too_many_arguments)]
     pub fn upload_bytes(&mut self, device: &gpu::Device, queue: &gpu::Queue, w: u32, h: u32, bytes: &[u8], x: u32, y: u32) {
+        self.upload_part(device, queue, (w, h), [0, 0, w, h], bytes, x, y);
+    }
+
+    /// Uploads the part `area` (x, y, w, h) of a `whole.0` x `whole.1`
+    /// picture shown at window pixel (x, y); the rest of it stays (or is
+    /// undefined until uploaded, when the picture's size is new).
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_part(&mut self, device: &gpu::Device, queue: &gpu::Queue, whole: (u32, u32), area: [u32; 4], bytes: &[u8], x: u32, y: u32) {
+        let (w, h) = whole;
         let size = gpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
         let fits = self.tex.as_ref().is_some_and(|(t, _)| t.width() == w && t.height() == h);
         if !fits {
@@ -577,16 +600,16 @@ impl UiPass {
             gpu::TexelCopyTextureInfo {
                 texture: tex,
                 mip_level: 0,
-                origin: gpu::Origin3d::ZERO,
+                origin: gpu::Origin3d { x: area[0], y: area[1], z: 0 },
                 aspect: gpu::TextureAspect::All,
             },
             bytes,
             gpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(w * 4),
-                rows_per_image: Some(h),
+                bytes_per_row: Some(area[2] * 4),
+                rows_per_image: Some(area[3]),
             },
-            size,
+            gpu::Extent3d { width: area[2], height: area[3], depth_or_array_layers: 1 },
         );
         self.rect = [x, y, w, h];
     }

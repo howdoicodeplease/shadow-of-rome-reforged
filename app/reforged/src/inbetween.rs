@@ -106,6 +106,15 @@ pub struct Inbetween {
     free_plan: Option<u32>,
     free_asked: u32,
     free_roomy: u32,
+    /// Retry (`set_retry`): the game frame (`gen`) whose in-betweens the
+    /// measured costs last refused, how many game frames in a row they did,
+    /// how many must before the costs are measured again (0 = the first
+    /// time, `RETRY_FIRST`), and game frames in a row with in-betweens.
+    retry: bool,
+    refused_gen: u64,
+    refused: u32,
+    retry_after: u32,
+    ran: u32,
     /// Counts since start, for bug reports (`line`).
     pub stats: Stats,
 }
@@ -132,6 +141,8 @@ pub struct Stats {
     /// feedback took.
     pub skip_guard: u64,
     pub guard_pauses: u64,
+    /// Times the costs of an in-between were measured again.
+    pub retries: u64,
 }
 
 /// The guard's feedback: a game picture after a game frame with
@@ -145,6 +156,20 @@ const GUARD_WINDOW: u32 = 32;
 const GUARD_MIN: u32 = 8;
 /// How long the feedback pauses in-betweens.
 const GUARD_PAUSE: Duration = Duration::from_secs(2);
+
+/// What an in-between costs is only measured while some are drawn. A high
+/// value (a load's first ones, their shaders and textures cold) refused all
+/// that followed, so nothing lowered it: 60 fps until the next load where
+/// 120 fit (area changes on the PC, Dec 22). After this many game frames in
+/// a row without one for that reason, the costs are measured again; each
+/// time that does not help doubles the wait, up to `RETRY_MOST`.
+const RETRY_FIRST: u32 = 30;
+const RETRY_MOST: u32 = 960;
+/// In-betweens this many game frames in a row: the next wait is short again.
+const RETRY_RAN: u32 = 120;
+/// Only worth it while an in-between that costs the GPU no more than a game
+/// frame (it draws the same scene) comes within this share of a tick.
+const RETRY_GPU: f32 = 1.1;
 
 /// Leave at least this much of a game frame free: the render thread must
 /// be idle again before the next game frame is handed over, or that frame
@@ -187,6 +212,7 @@ impl Inbetween {
             }
         }
         self.busy_seen = false;
+        self.count_refused();
         if self.guard {
             self.guard_feedback(now);
         }
@@ -214,6 +240,57 @@ impl Inbetween {
         } else {
             self.roomy = 0;
         }
+    }
+
+    /// As a game picture comes in: whether the game frame before had
+    /// in-betweens, or the measured costs refused them; refused often enough,
+    /// forgets those costs (`RETRY_FIRST`).
+    fn count_refused(&mut self) {
+        if self.gen == 0 {
+            return;
+        }
+        if self.asked_gen == self.gen {
+            self.refused = 0;
+            self.ran += 1;
+            if self.ran >= RETRY_RAN {
+                self.retry_after = RETRY_FIRST;
+            }
+            return;
+        }
+        if self.refused_gen != self.gen {
+            return;
+        }
+        self.ran = 0;
+        self.refused += 1;
+        let after = self.retry_after.max(RETRY_FIRST);
+        if self.retry && self.refused >= after && self.could_fit() {
+            self.refused = 0;
+            self.retry_after = (after * 2).min(RETRY_MOST);
+            self.cost = None;
+            self.gpu[1] = None;
+            self.stats.retries += 1;
+            sor_render::forget_between_gpu_ms();
+        }
+    }
+
+    /// Whether one in-between would fit if it cost no more than a game
+    /// frame does now (`RETRY_GPU`).
+    fn could_fit(&self) -> bool {
+        let t = TICK.as_secs_f32() * 1000.0;
+        let lat = self.latency.unwrap_or(TICK).as_secs_f32() * 1000.0;
+        let slack = self.budget.unwrap_or(Duration::ZERO).as_secs_f32() * 1000.0;
+        let work = match self.gpu {
+            [Some(g), Some(b)] => g.min(b),
+            [Some(g), None] => g,
+            _ => 4.0,
+        };
+        lat + work + GPU_MARGIN_MS <= t + slack && self.gpu[0].unwrap_or(0.0) + work <= t * RETRY_GPU
+    }
+
+    /// Measures the costs again when they refuse every in-between
+    /// (`SOR_BETWEEN_RETRY=0` = off, the old way).
+    pub fn set_retry(&mut self, on: bool) {
+        self.retry = on;
     }
 
     /// Free timing spacing: the number per game frame for the next one. A
@@ -288,6 +365,7 @@ impl Inbetween {
         }
         if let Some(slack) = self.budget {
             if !self.fits(now, cost, slack) {
+                self.refused_gen = self.gen;
                 if self.no_time_gen != self.gen {
                     self.no_time_gen = self.gen;
                     self.stats.skip_no_time += 1;
@@ -295,7 +373,11 @@ impl Inbetween {
                 return None;
             }
         }
-        if self.guard && (self.guard_until.is_some_and(|u| now < u) || !self.guard_fits(cost)) {
+        let paused = self.guard_until.is_some_and(|u| now < u);
+        if self.guard && (paused || !self.guard_fits(cost)) {
+            if !paused {
+                self.refused_gen = self.gen;
+            }
             if self.guard_gen != self.gen {
                 self.guard_gen = self.gen;
                 self.stats.skip_guard += 1;
@@ -385,7 +467,9 @@ impl Inbetween {
         let Some(submitted) = self.submitted else { return true };
         let by_cpu = now + cost + MARGIN <= submitted + TICK + slack;
         let by_gpu = match self.gpu {
-            [Some(g), Some(b)] if b > 0.0 => g + b + GPU_MARGIN_MS <= TICK.as_secs_f32() * 1000.0,
+            [Some(g), Some(b)] if b > 0.0 => {
+                g + b + self.gpu_margin() <= TICK.as_secs_f32() * 1000.0
+            }
             _ => true,
         };
         by_cpu && by_gpu
@@ -397,6 +481,12 @@ impl Inbetween {
         self.budget = slack;
     }
 
+    /// The GPU time to leave free: running in-betweens may use the margin up,
+    /// so a cost near the limit does not switch them on and off.
+    fn gpu_margin(&self) -> f32 {
+        if self.retry && self.ran > 0 { 0.0 } else { GPU_MARGIN_MS }
+    }
+
     /// Free timing: least time between two requests. The GPU has a game
     /// frame (`gpu[0]` ms) every TICK; in-betweens (`gpu[1]` ms each) get
     /// what is left of it.
@@ -404,7 +494,7 @@ impl Inbetween {
         let t = TICK.as_secs_f32() * 1000.0;
         let by_gpu = match self.gpu {
             [Some(g), Some(b)] if b > 0.0 => {
-                let left = t - GPU_MARGIN_MS - g;
+                let left = t - self.gpu_margin() - g;
                 if left <= 0.0 {
                     TICK
                 } else {
@@ -469,8 +559,9 @@ impl Inbetween {
     pub fn line(&self) -> String {
         let s = self.stats;
         let ms = |d: Option<Duration>| d.map_or("n/a".into(), |c| format!("{:.1} ms", c.as_secs_f32() * 1000.0));
+        let gpu = |g: Option<f32>| g.map_or("n/a".into(), |g| format!("{g:.1} ms"));
         format!(
-            "in-between frames ({}): game frames {} (replayable {}), {} per game frame now, asked {}, shown {}, late {}, skipped {} (render thread busy {}, still drawing {}, too late {}), game frames without in-betweens (no time) {}, refused by the guard {}, guard pauses {}, cost {}, game frame drawn in {}",
+            "in-between frames ({}): game frames {} (replayable {}), {} per game frame now, asked {}, shown {}, late {}, skipped {} (render thread busy {}, still drawing {}, too late {}), game frames without in-betweens (no time) {}, refused by the guard {}, guard pauses {}, costs measured again {}, cost {}, game frame drawn in {}, GPU game {} in-between {}",
             if self.free { "free timing" } else { "fit timing" },
             s.real,
             s.replayable,
@@ -485,8 +576,11 @@ impl Inbetween {
             s.skip_no_time,
             s.skip_guard,
             s.guard_pauses,
+            s.retries,
             ms(self.cost),
             ms(self.latency),
+            gpu(self.gpu[0]),
+            gpu(self.gpu[1]),
         )
     }
 
@@ -500,6 +594,9 @@ impl Inbetween {
     /// is idle (drawn ahead, shown at their moment), and only while they
     /// finish before the next game frame is handed over.
     pub fn want(&mut self, show: bool, idle: bool, now: Instant) -> Option<Want> {
+        if show && self.replayable && self.plan == 0 {
+            self.refused_gen = self.gen;
+        }
         if !show || !self.replayable || self.asked_at.is_some() || self.done >= self.plan {
             return None;
         }
@@ -521,6 +618,7 @@ impl Inbetween {
         let slot = self.done + 1;
         let alpha = slot as f32 / (self.plan + 1) as f32;
         self.asked_at = Some(now);
+        self.asked_gen = self.gen;
         self.stats.asked += 1;
         Some(Want::Replay(self.gen, alpha, real_at + TICK.mul_f32(alpha)))
     }
@@ -917,6 +1015,63 @@ mod tests {
         assert!(b.done(g, ms(1), t + ms(3)));
         // The next one is asked at once, not at its moment.
         assert!(matches!(b.want(true, true, t + ms(3)), Some(Want::Replay(_, a2, _)) if a2 == 0.5));
+    }
+
+    /// The game frame 8 ms of GPU, in-betweens really 7, but measured at
+    /// 17.5 in a load. Returns the game frames (of `frames`) that had one.
+    fn run_stale(retry: bool, frames: u32, game: f32, real: f32) -> (Vec<u32>, Inbetween) {
+        let mut b = Inbetween::default();
+        b.set_free(true);
+        b.set_guard(true);
+        b.set_space(true);
+        b.set_retry(retry);
+        b.set_budget(Some(ms(3)));
+        let mut measured = Some(17.5);
+        let t0 = Instant::now();
+        let mut with = Vec::new();
+        for f in 0..frames {
+            let sub = t0 + TICK * f;
+            b.set_gpu([Some(game), measured]);
+            b.real(sub + ms(9), true, sub, 0);
+            measured = b.gpu[1];
+            if let Some(Want::Replay(g, _, _)) = b.want_free(true, true, sub + ms(9), 0) {
+                with.push(f);
+                assert!(b.done(g, ms(2), sub + ms(11)));
+                measured = Some(measured.map_or(real, |o| (o * 3.0 + real) / 4.0));
+            }
+        }
+        (with, b)
+    }
+
+    #[test]
+    fn a_cost_measured_in_a_load_does_not_stop_in_betweens_for_good() {
+        // Dec 22, area 042: none in 8 s, until the next load.
+        let (old, _) = run_stale(false, 600, 8.0, 7.0);
+        assert!(old.is_empty(), "{old:?}");
+        let (new, b) = run_stale(true, 600, 8.0, 7.0);
+        assert!(new[0] <= RETRY_FIRST + 1, "back within half a second: {}", new[0]);
+        assert_eq!(new.len() as u32, 600 - new[0], "and they stay");
+        assert_eq!(b.stats.retries, 1);
+    }
+
+    #[test]
+    fn in_betweens_that_do_not_fit_are_tried_ever_less_often() {
+        // 9 + 8.5 ms never fits: a few tries, further and further apart.
+        let (tried, b) = run_stale(true, 3600, 9.0, 8.5);
+        assert!(b.stats.retries >= 3 && b.stats.retries <= 7, "{}", b.stats.retries);
+        assert!(tried.len() <= 14, "{tried:?}");
+        // A game frame that alone leaves too little: never tried (the arena
+        // with path tracing, 10.5 ms).
+        let (tried, b) = run_stale(true, 3600, 10.5, 6.5);
+        assert_eq!((tried.len(), b.stats.retries), (0, 0));
+    }
+
+    #[test]
+    fn a_cost_near_the_limit_does_not_flicker() {
+        // 8.4 + 7.9: past the margin, within the tick.
+        let (new, b) = run_stale(true, 600, 8.4, 7.9);
+        assert_eq!(b.stats.retries, 1);
+        assert_eq!(new.len() as u32, 600 - new[0]);
     }
 
     #[test]

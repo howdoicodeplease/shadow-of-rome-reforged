@@ -53,6 +53,7 @@ pub enum Region {
     Unmapped,
 }
 
+#[inline]
 pub fn classify(addr: u32) -> Region {
     let a = if addr >= 0x8000_0000 && addr < 0xc000_0000 {
         addr & 0x1fff_ffff
@@ -137,6 +138,10 @@ impl Ram {
     pub fn mark(&mut self, a: usize, n: usize) {
         let first = a >> 12;
         let last = (a + n.max(1) - 1).min(RAM_SIZE - 1) >> 12;
+        if first == last {
+            self.dirty[first >> 6] |= 1 << (first & 63);
+            return;
+        }
         for p in first..=last {
             self.dirty[p >> 6] |= 1 << (p & 63);
         }
@@ -259,33 +264,27 @@ impl Ram {
     /// Fast path for aligned accesses inside main RAM.
     #[inline]
     pub fn read_n<const N: usize>(&mut self, addr: u32) -> [u8; N] {
-        if let Region::Ram(a) = classify(addr) {
-            let a = a as usize;
-            if a + N <= RAM_SIZE {
-                let mut b = [0u8; N];
-                b.copy_from_slice(&self.main[a..a + N]);
+        let mut b = [0u8; N];
+        match classify(addr) {
+            Region::Ram(a) if a as usize + N <= RAM_SIZE => {
+                b.copy_from_slice(&self.main[a as usize..a as usize + N]);
                 return b;
             }
-        } else if let Region::Frame(a) = classify(addr) {
-            let o = (a & 0xfff) as usize;
-            if o + N <= 4096 {
-                let mut b = [0u8; N];
+            Region::Frame(a) if (a & 0xfff) as usize + N <= 4096 => {
+                let o = (a & 0xfff) as usize;
                 if let Some(p) = self.frames.get(a) {
                     b.copy_from_slice(&p[o..o + N]);
                 }
                 return b;
             }
-        } else if let Region::Spr(a) = classify(addr) {
             // Scratchpad: the game builds its packets here (one byte at a
             // time through `rd` cost ~6% of a gameplay tick).
-            let a = a as usize;
-            if a + N <= SPR_SIZE {
-                let mut b = [0u8; N];
-                b.copy_from_slice(&self.spr[a..a + N]);
+            Region::Spr(a) if a as usize + N <= SPR_SIZE => {
+                b.copy_from_slice(&self.spr[a as usize..a as usize + N]);
                 return b;
             }
+            _ => {}
         }
-        let mut b = [0u8; N];
         for (i, x) in b.iter_mut().enumerate() {
             *x = self.rd(addr.wrapping_add(i as u32));
         }
@@ -294,25 +293,23 @@ impl Ram {
 
     #[inline]
     pub fn write_n<const N: usize>(&mut self, addr: u32, b: [u8; N]) {
-        if let Region::Ram(a) = classify(addr) {
-            let a = a as usize;
-            if a + N <= RAM_SIZE {
+        match classify(addr) {
+            Region::Ram(a) if a as usize + N <= RAM_SIZE => {
+                let a = a as usize;
                 self.main[a..a + N].copy_from_slice(&b);
                 self.mark(a, N);
                 return;
             }
-        } else if let Region::Frame(a) = classify(addr) {
-            let o = (a & 0xfff) as usize;
-            if o + N <= 4096 {
+            Region::Frame(a) if (a & 0xfff) as usize + N <= 4096 => {
+                let o = (a & 0xfff) as usize;
                 self.frames.get_mut(a)[o..o + N].copy_from_slice(&b);
                 return;
             }
-        } else if let Region::Spr(a) = classify(addr) {
-            let a = a as usize;
-            if a + N <= SPR_SIZE {
-                self.spr[a..a + N].copy_from_slice(&b);
+            Region::Spr(a) if a as usize + N <= SPR_SIZE => {
+                self.spr[a as usize..a as usize + N].copy_from_slice(&b);
                 return;
             }
+            _ => {}
         }
         for (i, x) in b.iter().enumerate() {
             self.wr(addr.wrapping_add(i as u32), *x);
@@ -326,6 +323,28 @@ impl GuestMem for Ram {
     }
     fn write_u8(&mut self, addr: u32, v: u8) {
         self.wr(addr, v)
+    }
+    // Packet capture reads every DMA tag through these.
+    fn read_u32(&mut self, addr: u32) -> u32 {
+        u32::from_le_bytes(self.read_n::<4>(addr))
+    }
+    fn read_u64(&mut self, addr: u32) -> u64 {
+        u64::from_le_bytes(self.read_n::<8>(addr))
+    }
+    fn read_qw(&mut self, addr: u32) -> [u64; 2] {
+        let v = u128::from_le_bytes(self.read_n::<16>(addr));
+        [v as u64, (v >> 64) as u64]
+    }
+    fn append_bytes(&mut self, addr: u32, n: usize, out: &mut Vec<u8>) {
+        match classify(addr) {
+            Region::Ram(a) if a as usize + n <= RAM_SIZE => out.extend_from_slice(&self.main[a as usize..a as usize + n]),
+            Region::Spr(a) if a as usize + n <= SPR_SIZE => out.extend_from_slice(&self.spr[a as usize..a as usize + n]),
+            _ => {
+                let start = out.len();
+                out.resize(start + n, 0);
+                self.read_bytes(addr, &mut out[start..]);
+            }
+        }
     }
     fn read_bytes(&mut self, addr: u32, out: &mut [u8]) {
         match classify(addr) {

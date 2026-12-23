@@ -10,6 +10,13 @@
 // everywhere).
 const ROOM_FIGURE_FILL: f32 = 0.06;
 
+// How much lighter a figure's texture is taken under real lights: the area's
+// `usual`, or a crowd picture's own, packed in its surface kind
+// (`Figure::kind` in `rt/people.rs`).
+fn figure_lift(kind: f32, usual: f32) -> f32 {
+    return select(usual, (kind - 0.55) / 0.19 * 16.0, kind > 0.54);
+}
+
 const PBR_PI: f32 = 3.14159265358979;
 const PBR_MIN_ROUGHNESS: f32 = 0.045;
 

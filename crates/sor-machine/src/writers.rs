@@ -196,21 +196,18 @@ mod tests {
 }
 
 impl crate::Ctx {
-    /// The guest call path running on this host thread now.
-    fn writer_path() -> Path {
-        crate::STACK.with(|s| {
-            let s = s.borrow();
-            let mut p = [0u32; DEPTH];
-            for (slot, f) in p.iter_mut().zip(s.iter().rev()) {
-                *slot = f.0;
-            }
-            p
-        })
+    /// The guest call path running now.
+    fn writer_path(&self) -> Path {
+        let mut p = [0u32; DEPTH];
+        for (slot, f) in p.iter_mut().zip(self.stack.iter().rev()) {
+            *slot = f.0;
+        }
+        p
     }
 
     /// A guest write of `len` bytes at `addr` (writer map on).
     pub(crate) fn note_write(&mut self, addr: u32, len: u32) {
-        let path = Self::writer_path();
+        let path = self.writer_path();
         if let Some(w) = self.m().writers.as_mut() {
             let site = w.site_of(path);
             w.note(addr, len, site);
@@ -220,7 +217,7 @@ impl crate::Ctx {
     /// DMA writes made by the hardware register write just done (the
     /// waiting list held `before` entries before it).
     pub(crate) fn note_dma(&mut self, before: usize) {
-        let path = Self::writer_path();
+        let path = self.writer_path();
         let m = self.m();
         let new: Vec<(u32, u32)> = m.plat.hw.dma_writes_from(before).to_vec();
         if new.is_empty() {

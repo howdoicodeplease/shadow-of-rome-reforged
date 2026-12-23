@@ -121,6 +121,13 @@ fn booth_product(a: u32, b: u32) -> u64 {
     if b & 0xffff == 0 {
         return exact;
     }
+    // 1.0 (or any power of two) as the multiplicand: what the tree makes of
+    // `b` then depends on its low 16 bits alone (checked against the tree
+    // for every `b` in the tests). The game's matrices are full of ones.
+    if a == HIDDEN {
+        let keeps = b & 0x2aa == 0 && (0x33cc_cccc_3333_3333u64 >> ((b >> 10) & 63)) & 1 != 0;
+        return if keeps { exact } else { exact - 0x8000 };
+    }
     booth_tree(a, b, exact)
 }
 
@@ -229,6 +236,47 @@ fn srt(start: u32, divisor: Option<u32>) -> u32 {
     q
 }
 
+/// The mantissa of `srt(radicand, None)`: its top 24 bits.
+///
+/// The recurrence ends within one step (2 in these units) of the exact
+/// root: at the largest even number not above it, or at the next one. When
+/// both have the same top 24 bits the host's root gives them; the digits
+/// are only worked out for the other half of the inputs.
+fn root(radicand: u32) -> u32 {
+    let n = (radicand as u64) << 26; // below 2^52: exact as f64
+    let r = (n as f64).sqrt() as u64;
+    // `r` could only be off by one, upwards; that matters where it is the
+    // lowest number of its group of four.
+    if r & 2 == 0 && r * r <= n {
+        return (r >> 2) as u32;
+    }
+    srt(radicand, None) >> 2
+}
+
+/// `srt(ma << 2, Some(mb << 2))`, with the last quotients kept: the game
+/// divides by the same numbers over and over (40 to 90% are found here),
+/// and the recurrence takes about 100 ns.
+fn quotient(ma: u32, mb: u32) -> u32 {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    const QUOT: u64 = (1 << 25) - 1;
+    /// One word each, so threads can share it: 33 bits that say which
+    /// operands, 25 bits of quotient (never 0, so 0 is an empty place).
+    static KEPT: [AtomicU64; 1 << 13] = [const { AtomicU64::new(0) }; 1 << 13];
+    let key = ((ma & FRAC_MASK) as u64) << 23 | (mb & FRAC_MASK) as u64;
+    // Times an odd number, modulo 2^46: a different result for every key.
+    // Its top 13 bits are the place, and the rest the tag.
+    let key = key.wrapping_mul(0x2545_F491_4F6D_D1DD) & ((1 << 46) - 1);
+    let place = &KEPT[(key >> 33) as usize];
+    let tag = (key & ((1 << 33) - 1)) << 25;
+    let kept = place.load(Relaxed);
+    if kept & !QUOT == tag && kept & QUOT != 0 {
+        return (kept & QUOT) as u32;
+    }
+    let q = srt(ma << 2, Some(mb << 2));
+    place.store(tag | q as u64, Relaxed);
+    q
+}
+
 impl Ps2F32 {
     pub const ZERO: Self = Self(0);
     pub const NEG_ZERO: Self = Self(SIGN);
@@ -324,63 +372,38 @@ impl Ps2F32 {
     /// `add.s`: one guard bit, then truncation (see the module notes).
     #[inline]
     fn add_impl(self, rhs: Self) -> Self {
-        let (a, b) = match (decode(self.0), decode(rhs.0)) {
-            (Decoded::Zero { neg: na }, Decoded::Zero { neg: nb }) => {
-                return if na && nb { Self::NEG_ZERO } else { Self::ZERO };
-            }
-            (Decoded::Zero { .. }, _) => return rhs,
-            (_, Decoded::Zero { .. }) => return self,
-            (
-                Decoded::Num {
-                    neg: na,
-                    exp: ea,
-                    mant: ma,
-                },
-                Decoded::Num {
-                    neg: nb,
-                    exp: eb,
-                    mant: mb,
-                },
-            ) => ((na, ea, ma), (nb, eb, mb)),
-        };
-        // Order by magnitude so `big` has the larger (exp, mant).
-        let (big, small) = if (a.1, a.2) >= (b.1, b.2) {
-            (a, b)
-        } else {
-            (b, a)
-        };
-        let (neg, exp, mb) = big;
-        let gap = (exp - small.1) as u32;
-        if gap >= 25 {
-            return Self(if neg { SIGN } else { 0 } | (exp as u32) << 23 | (mb & FRAC_MASK));
+        // Signs and sizes of the game's operands are close to random, so
+        // nothing here branches on them: only on results that are zero or
+        // out of range.
+        let (x, y) = (self.0, rhs.0);
+        let (big, small) = if x & MAG_MAX >= y & MAG_MAX { (x, y) } else { (y, x) };
+        let eb = (big >> 23) & 0xff;
+        let es = (small >> 23) & 0xff;
+        if eb == 0 {
+            // Both zero: -0 only from two of them.
+            return Self(x & y & SIGN);
         }
-        // The smaller operand keeps only the bits that survive alignment plus
-        // one guard bit. Work in half-ulp units of `big` so that guard bit is
-        // exact.
-        let ms = if gap == 0 {
-            small.2
-        } else {
-            small.2 & !((1u32 << (gap - 1)) - 1)
-        };
-        let big2 = (mb as u64) << 1;
-        let small2 = ((ms as u64) << 1) >> gap;
-        let sum = if big.0 == small.0 {
-            big2 + small2
-        } else {
-            big2 - small2
-        };
+        // Work in half-ulp units of `big`. The smaller operand keeps only
+        // the bits that survive alignment plus one guard bit, which is
+        // exactly what the shift leaves; from a gap of 25 on nothing is
+        // left of it. A zero adds nothing.
+        let big2 = ((big & FRAC_MASK) | HIDDEN) << 1;
+        let small2 = if es == 0 { 0 } else { ((small & FRAC_MASK) | HIDDEN) << 1 };
+        let small2 = small2 >> (eb - es).min(31);
+        let minus = (((x ^ y) as i32) >> 31) as u32;
+        let sum = big2.wrapping_add((small2 ^ minus).wrapping_sub(minus));
         if sum == 0 {
             return Self::ZERO;
         }
-        // Leading bit position p: value = sum * 2^(exp - 151), so the result
-        // exponent is exp + p - 24 and the mantissa is truncated to 24 bits.
-        let p = 63 - sum.leading_zeros() as i32;
-        let mant = if p >= 23 {
-            (sum >> (p - 23)) as u32
-        } else {
-            (sum << (23 - p)) as u32
-        };
-        encode(neg, exp + p - 24, mant)
+        // Leading bit position p: value = sum * 2^(eb - 151), so the result
+        // exponent is eb + p - 24 and the mantissa is truncated to 24 bits.
+        let lz = sum.leading_zeros();
+        let mant = (sum << lz) >> 8;
+        let exp = (eb + 7).wrapping_sub(lz);
+        if exp.wrapping_sub(1) >= 255 {
+            return encode(big & SIGN != 0, exp as i32, mant);
+        }
+        Self((big & SIGN) | exp << 23 | (mant & FRAC_MASK))
     }
 
     /// `sub.s`: `self + (-rhs)`.
@@ -390,33 +413,28 @@ impl Ps2F32 {
     }
 
     /// `mul.s`. Returns the result and whether the exponent overflowed.
-    #[inline]
+    #[inline(always)]
     fn mul_flagged(self, rhs: Self) -> (Self, bool) {
-        match (decode(self.0), decode(rhs.0)) {
-            (
-                Decoded::Num {
-                    neg: na,
-                    exp: ea,
-                    mant: ma,
-                },
-                Decoded::Num {
-                    neg: nb,
-                    exp: eb,
-                    mant: mb,
-                },
-            ) => {
-                let p = booth_product(ma, mb); // in [2^46, 2^48)
-                let mut e = ea + eb - 127;
-                let m = if p >= 1 << 47 {
-                    e += 1;
-                    (p >> 24) as u32
-                } else {
-                    (p >> 23) as u32
-                };
-                (encode(na ^ nb, e, m), e > 255)
-            }
-            _ => (Self((self.0 ^ rhs.0) & SIGN), false),
+        // About half of the game's products have a zero in them (matrices),
+        // so that is not a branch: the product is formed and masked away.
+        let (x, y) = (self.0, rhs.0);
+        let sign = (x ^ y) & SIGN;
+        let ea = (x >> 23) & 0xff;
+        let eb = (y >> 23) & 0xff;
+        let zero = ((ea == 0) | (eb == 0)) as u32;
+        let (ma, mb) = ((x & FRAC_MASK) | HIDDEN, (y & FRAC_MASK) | HIDDEN);
+        let mut p = ma as u64 * mb as u64; // in [2^46, 2^48)
+        if (p >> 15) as u32 & 0xff | zero == 0 {
+            p = booth_product(ma, mb);
         }
+        let high = (p >> 47) as u32;
+        let mant = ((p >> 23) as u32) >> high;
+        let exp = (ea + eb + high).wrapping_sub(127);
+        if (exp.wrapping_sub(1) >= 255) & (zero == 0) {
+            return (encode(sign != 0, exp as i32, mant), exp as i32 > 255);
+        }
+        let bits = exp << 23 | (mant & FRAC_MASK);
+        (Self(sign | bits & zero.wrapping_sub(1)), false)
     }
 
     #[inline]
@@ -440,7 +458,7 @@ impl Ps2F32 {
                     exp: eb, mant: mb, ..
                 },
             ) => {
-                let mut q = srt(ma << 2, Some(mb << 2));
+                let mut q = quotient(ma, mb);
                 let mut e = ea - eb + 126;
                 if q >= 1 << 24 {
                     e += 1;
@@ -460,8 +478,7 @@ impl Ps2F32 {
                 // Even unbiased exponent (odd biased) keeps the radicand in
                 // [1, 2); otherwise it is doubled into [2, 4).
                 let radicand = if exp & 1 == 0 { mant << 2 } else { mant << 1 };
-                let q = srt(radicand, None);
-                encode(false, (exp + 127) >> 1, ((q >> 2) & FRAC_MASK) | HIDDEN)
+                encode(false, (exp + 127) >> 1, root(radicand))
             }
         }
     }
@@ -683,6 +700,173 @@ mod tests {
     }
 
     use super::*;
+
+    /// Addition and multiplication as first written, one case at a time.
+    impl Ps2F32 {
+    fn add_reference(self, rhs: Self) -> Self {
+        let (a, b) = match (decode(self.0), decode(rhs.0)) {
+            (Decoded::Zero { neg: na }, Decoded::Zero { neg: nb }) => {
+                return if na && nb { Self::NEG_ZERO } else { Self::ZERO };
+            }
+            (Decoded::Zero { .. }, _) => return rhs,
+            (_, Decoded::Zero { .. }) => return self,
+            (
+                Decoded::Num {
+                    neg: na,
+                    exp: ea,
+                    mant: ma,
+                },
+                Decoded::Num {
+                    neg: nb,
+                    exp: eb,
+                    mant: mb,
+                },
+            ) => ((na, ea, ma), (nb, eb, mb)),
+        };
+        // Order by magnitude so `big` has the larger (exp, mant).
+        let (big, small) = if (a.1, a.2) >= (b.1, b.2) {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        let (neg, exp, mb) = big;
+        let gap = (exp - small.1) as u32;
+        if gap >= 25 {
+            return Self(if neg { SIGN } else { 0 } | (exp as u32) << 23 | (mb & FRAC_MASK));
+        }
+        // The smaller operand keeps only the bits that survive alignment plus
+        // one guard bit. Work in half-ulp units of `big` so that guard bit is
+        // exact.
+        let ms = if gap == 0 {
+            small.2
+        } else {
+            small.2 & !((1u32 << (gap - 1)) - 1)
+        };
+        let big2 = (mb as u64) << 1;
+        let small2 = ((ms as u64) << 1) >> gap;
+        let sum = if big.0 == small.0 {
+            big2 + small2
+        } else {
+            big2 - small2
+        };
+        if sum == 0 {
+            return Self::ZERO;
+        }
+        // Leading bit position p: value = sum * 2^(exp - 151), so the result
+        // exponent is exp + p - 24 and the mantissa is truncated to 24 bits.
+        let p = 63 - sum.leading_zeros() as i32;
+        let mant = if p >= 23 {
+            (sum >> (p - 23)) as u32
+        } else {
+            (sum << (23 - p)) as u32
+        };
+        encode(neg, exp + p - 24, mant)
+    }
+    fn mul_reference(self, rhs: Self) -> (Self, bool) {
+        match (decode(self.0), decode(rhs.0)) {
+            (
+                Decoded::Num {
+                    neg: na,
+                    exp: ea,
+                    mant: ma,
+                },
+                Decoded::Num {
+                    neg: nb,
+                    exp: eb,
+                    mant: mb,
+                },
+            ) => {
+                let p = booth_product(ma, mb); // in [2^46, 2^48)
+                let mut e = ea + eb - 127;
+                let m = if p >= 1 << 47 {
+                    e += 1;
+                    (p >> 24) as u32
+                } else {
+                    (p >> 23) as u32
+                };
+                (encode(na ^ nb, e, m), e > 255)
+            }
+            _ => (Self((self.0 ^ rhs.0) & SIGN), false),
+        }
+    }    }
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        /// Numbers of every kind: special ones, short ones, close
+        /// exponents, any bits.
+        fn float(&mut self) -> u32 {
+            const SPECIAL: [u32; 16] = [
+                0, SIGN, 0x3f80_0000, 0xbf80_0000, MAG_MAX, u32::MAX, 1, 0x807f_ffff, 0x0080_0000, 0x7f80_0000,
+                0x3f00_0000, 0x4000_0000, 0x3f80_0001, 0x3f7f_ffff, 0x00ff_ffff, 0x4b80_0000,
+            ];
+            let x = self.next();
+            let bits = (x >> 8) as u32;
+            match x >> 60 {
+                0 => SPECIAL[(x & 15) as usize],
+                1..=9 => (bits & 0x807f_ffff) | (110 + (x & 31) as u32) << 23,
+                10 => (bits & 0x807f_0000) | (120 + (x & 15) as u32) << 23,
+                11 => (bits & 0x8000_00ff) | (120 + (x & 15) as u32) << 23,
+                _ => bits,
+            }
+        }
+    }
+
+    #[test]
+    fn sums_and_products_match_the_reference() {
+        let mut r = Rng(0x9e37_79b9_7f4a_7c15);
+        for i in 0..6_000_000u32 {
+            let a = r.float();
+            // Now and then nearly the same number, for sums that cancel.
+            let b = if i % 13 == 0 { a ^ (r.next() as u32 & 0x8000_0007) } else { r.float() };
+            let (a, b) = (Ps2F32(a), Ps2F32(b));
+            assert_eq!(a.add_impl(b).0, a.add_reference(b).0, "{a:?} + {b:?}");
+            let (p, q) = (a.mul_flagged(b), a.mul_reference(b));
+            assert_eq!((p.0 .0, p.1), (q.0 .0, q.1), "{a:?} * {b:?}");
+        }
+    }
+
+    /// Every multiplier with 1.0 as the multiplicand.
+    #[test]
+    fn times_one_matches_the_tree() {
+        for b in HIDDEN..HIDDEN << 1 {
+            let exact = HIDDEN as u64 * b as u64;
+            if b & 0xffff != 0 {
+                assert_eq!(booth_product(HIDDEN, b), booth_tree(HIDDEN, b, exact), "{b:#x}");
+            }
+        }
+    }
+
+    /// Every square root there is (both exponent parities).
+    #[test]
+    fn roots_match_the_recurrence() {
+        // One in 5 in a debug build, which is slow.
+        for m in (HIDDEN..HIDDEN << 1).step_by(if cfg!(debug_assertions) { 5 } else { 1 }) {
+            for radicand in [m << 1, m << 2] {
+                assert_eq!(root(radicand), srt(radicand, None) >> 2, "{radicand:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn kept_quotients_match_the_recurrence() {
+        let mut r = Rng(0x1234_5678_9abc_def1);
+        // Few enough different operands that many are found again.
+        let some: Vec<u32> = (0..300).map(|_| r.next() as u32 & FRAC_MASK | HIDDEN).collect();
+        for i in 0..1_000_000u32 {
+            let (a, b) = if i % 2 == 0 {
+                (some[r.next() as usize % 300], some[r.next() as usize % 20])
+            } else {
+                (r.next() as u32 & FRAC_MASK | HIDDEN, r.next() as u32 & FRAC_MASK | HIDDEN)
+            };
+            assert_eq!(quotient(a, b), srt(a << 2, Some(b << 2)), "{a:#x} / {b:#x}");
+        }
+    }
 
     fn f(x: f32) -> Ps2F32 {
         Ps2F32::from_f32_bits(x)

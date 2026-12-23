@@ -47,6 +47,10 @@ pub(crate) struct UiLayers {
     pub on: bool,
     /// Set while the current draw is one of the HUD's.
     pub route: bool,
+    /// The game's display copy stretches the picture down: (source lines,
+    /// destination lines), 224 onto 256 on a PAL disc. The layer is laid
+    /// over the stretched picture, see [`reach_bottom`].
+    pub lines: Option<[f32; 2]>,
     /// A frame in which routing stopped (a draw the layer cannot hold).
     pub stopped: Option<u64>,
     /// Target key -> its layer.
@@ -214,6 +218,7 @@ impl UiLayers {
             on: std::env::var("SOR_UI_LAYER").is_ok_and(|v| v == "1" || v == "scene"),
             hide: std::env::var("SOR_UI_LAYER").is_ok_and(|v| v == "scene"),
             route: false,
+            lines: None,
             stopped: None,
             layers: HashMap::new(),
             spare: None,
@@ -438,6 +443,34 @@ pub(crate) fn bbox(d: &Draw) -> [f32; 4] {
     r
 }
 
+/// A wipe or fade as it must be drawn into a layer whose picture the
+/// display copy stretches from `lines[0]` to `lines[1]` lines: the layer is
+/// not stretched, so a cover drawn 224 lines high left the last 32 of the
+/// 256 on screen open (a strip of the scene under the black of the arena's
+/// opening wipe). Only plain shapes from the top of the picture to its
+/// bottom; `None` for the rest of the HUD, which stays where it is.
+pub(crate) fn reach_bottom(d: &Draw, lines: [f32; 2]) -> Option<Draw> {
+    let [from, to] = lines;
+    if d.state.tme || from < 1.0 || to <= from {
+        return None;
+    }
+    let [_, y0, _, y1] = bbox(d);
+    if y0 > 1.0 || y1 < from - 1.0 {
+        return None;
+    }
+    let mut d = d.clone();
+    for v in &mut d.vertices {
+        v.y *= to / from;
+    }
+    // The scissor ends with the picture: it goes down with it.
+    let s = d.state.scissor;
+    if s.y1() as f32 + 1.0 >= from - 1.0 {
+        let y1 = (s.y1()).max(to as u32 - 1) as u64;
+        d.state.scissor = sor_gs::regs::Scissor(s.0 & !(0x7ff << 48) | y1 << 48);
+    }
+    Some(d)
+}
+
 /// Whether a draw covers its whole buffer (a clear, a post pass, a copy).
 pub(crate) fn full_screen(d: &Draw) -> bool {
     let w = d.state.frame.fbw().max(1) as f32 * 64.0;
@@ -573,6 +606,24 @@ fn mark(cmds: &[Command], displayed: &HashSet<u32>, native: &dyn Fn(&Command) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn covers_reach_the_bottom_of_a_stretched_picture() {
+        let lines = [224.0, 256.0];
+        let mut wipe = draw(0, [-15.0, 0.0, 572.0, 224.0], false, false, 0);
+        let Command::Draw(d) = &mut wipe else { unreachable!() };
+        d.state.scissor = sor_gs::regs::Scissor(511 << 16 | 223 << 48);
+        let r = reach_bottom(d, lines).expect("a wipe");
+        assert_eq!(bbox(&r), [-15.0, 0.0, 572.0, 256.0]);
+        assert_eq!((r.state.scissor.x1(), r.state.scissor.y1()), (511, 255));
+        // Not stretched: as drawn.
+        assert!(reach_bottom(d, [224.0, 224.0]).is_none());
+        // A HUD box, and anything textured, stay where they are.
+        for (rect, tme) in [([10.0, 20.0, 100.0, 40.0], false), ([0.0, 0.0, 512.0, 224.0], true)] {
+            let Command::Draw(d) = draw(0, rect, true, tme, 0x1600) else { unreachable!() };
+            assert!(reach_bottom(&d, lines).is_none());
+        }
+    }
     use sor_gs::draw::{DrawKind, Vertex};
     use sor_gs::regs::{Alpha, Frame, Test, Tex0};
 

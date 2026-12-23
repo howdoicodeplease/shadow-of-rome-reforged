@@ -19,6 +19,7 @@ pub mod presets;
 pub mod shape;
 pub mod sony;
 pub mod xbox;
+pub mod xinput;
 
 use std::path::{Path, PathBuf};
 

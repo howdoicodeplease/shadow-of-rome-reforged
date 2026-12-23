@@ -57,6 +57,10 @@ pub(crate) struct UpState {
     blit: Option<(gpu::RenderPipeline, gpu::Sampler)>,
     hi: Option<(gpu::Texture, gpu::TextureView)>,
     ui_hi: Option<(gpu::Texture, gpu::TextureView)>,
+    /// The HUD layer with its floor and ceiling (`sor_ui`).
+    blit_bounds: Option<gpu::RenderPipeline>,
+    floor_hi: Option<(gpu::Texture, gpu::TextureView)>,
+    ceiling_hi: Option<(gpu::Texture, gpu::TextureView)>,
 }
 
 /// The upscaled picture and HUD layer for `present`.
@@ -64,6 +68,9 @@ pub(crate) struct PresentUp {
     pub tex: gpu::Texture,
     pub view: gpu::TextureView,
     pub ui: gpu::TextureView,
+    /// The layer's floor and ceiling at the same size, when it needs them
+    /// (`sor_ui::UiRenderer::bounds`).
+    pub bounds: Option<(gpu::TextureView, gpu::TextureView)>,
     pub origin: [f32; 2],
     pub k: [f32; 2],
 }
@@ -95,6 +102,13 @@ pub(crate) fn keep(device: &gpu::Device, slot: &mut Option<(gpu::Texture, gpu::T
 }
 
 fn pipeline(device: &gpu::Device, label: &str, src: &str) -> gpu::RenderPipeline {
+    pipeline_to(device, label, src, 1)
+}
+
+/// `pipeline` with `n` targets.
+fn pipeline_to(device: &gpu::Device, label: &str, src: &str, n: usize) -> gpu::RenderPipeline {
+    let to = Some(gpu::ColorTargetState { format: TARGET_FORMAT, blend: None, write_mask: gpu::ColorWrites::ALL });
+    let targets = vec![to; n];
     let module = device.create_shader_module(gpu::ShaderModuleDescriptor { label: Some(label), source: gpu::ShaderSource::Wgsl(src.into()) });
     device.create_render_pipeline(&gpu::RenderPipelineDescriptor {
         label: Some(label),
@@ -103,7 +117,7 @@ fn pipeline(device: &gpu::Device, label: &str, src: &str) -> gpu::RenderPipeline
         fragment: Some(gpu::FragmentState {
             module: &module,
             entry_point: Some("fs"),
-            targets: &[Some(gpu::ColorTargetState { format: TARGET_FORMAT, blend: None, write_mask: gpu::ColorWrites::ALL })],
+            targets: &targets,
             compilation_options: Default::default(),
         }),
         primitive: gpu::PrimitiveState::default(),
@@ -115,14 +129,24 @@ fn pipeline(device: &gpu::Device, label: &str, src: &str) -> gpu::RenderPipeline
 }
 
 fn draw(enc: &mut gpu::CommandEncoder, label: &str, pipe: &gpu::RenderPipeline, bind: &gpu::BindGroup, dst: &gpu::TextureView) {
+    draw_to(enc, label, pipe, bind, &[dst]);
+}
+
+fn draw_to(enc: &mut gpu::CommandEncoder, label: &str, pipe: &gpu::RenderPipeline, bind: &gpu::BindGroup, dst: &[&gpu::TextureView]) {
+    let to: Vec<_> = dst
+        .iter()
+        .map(|&view| {
+            Some(gpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: gpu::Operations { load: gpu::LoadOp::Clear(gpu::Color::TRANSPARENT), store: gpu::StoreOp::Store },
+            })
+        })
+        .collect();
     let mut pass = enc.begin_render_pass(&gpu::RenderPassDescriptor {
         label: Some(label),
-        color_attachments: &[Some(gpu::RenderPassColorAttachment {
-            view: dst,
-            depth_slice: None,
-            resolve_target: None,
-            ops: gpu::Operations { load: gpu::LoadOp::Clear(gpu::Color::TRANSPARENT), store: gpu::StoreOp::Store },
-        })],
+        color_attachments: &to,
         depth_stencil_attachment: None,
         timestamp_writes: None,
         occlusion_query_set: None,
@@ -329,6 +353,35 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 }
 "#;
 
+/// [`BLIT`] for a layer whose colours leave 0..1: the layer keeps its
+/// negative part, and its floor and ceiling (`sor_ui`) come along. Without
+/// them the dark rim the game subtracts under a heading came through the
+/// letters drawn over it: black headings whenever the picture was upscaled.
+fn blit_bounds() -> String {
+    let split = BLIT.find("fn s(p").expect("BLIT sampler");
+    let filter = &BLIT[split..];
+    let body = |name: &str, tex: &str, lo: &str| {
+        filter
+            .replace("fn s(", &format!("fn s_{name}("))
+            .replace("s(vec2", &format!("s_{name}(vec2"))
+            .replace("s(o12)", &format!("s_{name}(o12)"))
+            .replace("textureSampleLevel(src", &format!("textureSampleLevel({tex}"))
+            .replace("@fragment\nfn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32>", &format!("fn up_{name}(pos: vec4<f32>) -> vec4<f32>"))
+            .replace("vec4<f32>(0.0), vec4<f32>(8.0)", lo)
+    };
+    // The negative part goes no lower than the texels around it.
+    let low = "min(vec4<f32>(0.0), min(min(s_c(c), s_c(c + vec2<f32>(1.0, 0.0))), min(s_c(c + vec2<f32>(0.0, 1.0)), s_c(c + 1.0)))), vec4<f32>(8.0)";
+    format!(
+        "{}@group(0) @binding(3) var src_m: texture_2d<f32>;\n@group(0) @binding(4) var src_mc: texture_2d<f32>;\n{}{}{}\
+         struct Out {{\n    @location(0) c: vec4<f32>,\n    @location(1) m: vec4<f32>,\n    @location(2) mc: vec4<f32>,\n}};\n\
+         @fragment\nfn fs(@builtin(position) pos: vec4<f32>) -> Out {{\n    return Out(up_c(pos), up_m(pos), up_mc(pos));\n}}\n",
+        &BLIT[..split],
+        body("c", "src", low),
+        body("m", "src_m", "vec4<f32>(0.0), vec4<f32>(1.0)"),
+        body("mc", "src_mc", "vec4<f32>(0.0), vec4<f32>(1.0)"),
+    )
+}
+
 impl Renderer {
     /// What a display copy of `region` from a frame buffer of texture size
     /// `size` (texels per GS pixel `k`) upscales, when upscaling.
@@ -418,7 +471,27 @@ impl Renderer {
         let src = self.ui.view(dst).clone();
         let (uw, uh) = (src.texture().width().max(1), src.texture().height().max(1));
         let (_, ui) = keep(&device, &mut self.taa.up.ui_hi, "hud upscale", [tex.width(), tex.height()], false);
+        let bounds = self.hud2d.as_ref().and_then(|h| h.bounds(&src)).map(|(m, mc)| (m.clone(), mc.clone()));
         let ub = uniforms(&device, &[1.0 / k[0], 1.0 / k[1], origin[0], origin[1], 1.0 / uw as f32, 1.0 / uh as f32, 0.0, 0.0]);
+        if let Some((m, mc)) = bounds {
+            let pipe = self.taa.up.blit_bounds.get_or_insert_with(|| pipeline_to(&device, "hud upscale", &blit_bounds(), 3)).clone();
+            let size = [tex.width(), tex.height()];
+            let (_, floor) = keep(&device, &mut self.taa.up.floor_hi, "hud floor upscale", size, false);
+            let (_, ceiling) = keep(&device, &mut self.taa.up.ceiling_hi, "hud ceiling upscale", size, false);
+            let bind = device.create_bind_group(&gpu::BindGroupDescriptor {
+                label: Some("hud upscale"),
+                layout: &pipe.get_bind_group_layout(0),
+                entries: &[
+                    gpu::BindGroupEntry { binding: 0, resource: ub.as_entire_binding() },
+                    gpu::BindGroupEntry { binding: 1, resource: gpu::BindingResource::TextureView(&src) },
+                    gpu::BindGroupEntry { binding: 2, resource: gpu::BindingResource::Sampler(&smp) },
+                    gpu::BindGroupEntry { binding: 3, resource: gpu::BindingResource::TextureView(&m) },
+                    gpu::BindGroupEntry { binding: 4, resource: gpu::BindingResource::TextureView(&mc) },
+                ],
+            });
+            draw_to(enc, "hud upscale", &pipe, &bind, &[&ui, &floor, &ceiling]);
+            return Some(PresentUp { tex, view, ui, bounds: Some((floor, ceiling)), origin, k });
+        }
         let bind = device.create_bind_group(&gpu::BindGroupDescriptor {
             label: Some("hud upscale"),
             layout: &pipe.get_bind_group_layout(0),
@@ -429,7 +502,7 @@ impl Renderer {
             ],
         });
         draw(enc, "hud upscale", &pipe, &bind, &ui);
-        Some(PresentUp { tex, view, ui, origin, k })
+        Some(PresentUp { tex, view, ui, bounds: None, origin, k })
     }
 
     /// After a present: the render scale follows the upscaler and whether

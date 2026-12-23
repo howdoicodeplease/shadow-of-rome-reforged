@@ -181,6 +181,12 @@ impl Renderer {
             self.draw_frame_op_inner(enc, b, op, ctx, mem);
             return;
         }
+        if matches!(op.kind, FrameOpKind::Clear { .. }) {
+            let now = self.movie_now();
+            if let Some(m) = self.movie.as_mut() {
+                m.native_clear(op.rect, ctx.frame.fbw(), op.fbmsk, now);
+            }
+        }
         self.pc_frame_op(enc, b, op, ctx);
         // A PC tick's display copy needs no GS buffers (`pc_direct_copy`).
         if self.pc_direct_copy(enc, b, op, ctx) || self.pc_direct_clear(op, ctx) {

@@ -71,3 +71,5 @@ rhi-dx12 = { path = "../../crates/rhi-dx12" }
 rfd = "0.18"
 # Xbox impulse triggers (Windows.Gaming.Input).
 windows = { version = "0.62", features = ["Gaming_Input", "Foundation_Collections"] }
+# Controllers under Wine / Proton (Steam Deck): `pad::xinput`. Pure Rust.
+rusty-xinput = "1.3"

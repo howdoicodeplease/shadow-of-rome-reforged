@@ -114,13 +114,8 @@ pub fn ident() -> Mat4 {
 
 /// `a * b` (column-major: `m[c][r]`).
 pub fn mul(a: &Mat4, b: &Mat4) -> Mat4 {
-    let mut o = [[0.0; 4]; 4];
-    for c in 0..4 {
-        for r in 0..4 {
-            o[c][r] = (0..4).map(|k| a[k][r] * b[c][k]).sum();
-        }
-    }
-    o
+    // Whole columns at a time (four sums side by side).
+    b.map(|b| std::array::from_fn(|r| a[0][r] * b[0] + a[1][r] * b[1] + a[2][r] * b[2] + a[3][r] * b[3]))
 }
 
 pub fn translate(t: [f32; 3]) -> Mat4 {
@@ -225,14 +220,21 @@ pub fn bank_pose(mood: Mood) -> (u32, Mood) {
 }
 
 pub fn pose(p: &Person, rig: &Rig, mood: Mood, place: &Mat4) -> Vec<Mat4> {
+    let mut out = Vec::with_capacity(p.bind.len());
+    pose_onto(p, rig, mood, place, &mut out);
+    out
+}
+
+/// [`pose`], its joints added to the end of `out`.
+pub fn pose_onto(p: &Person, rig: &Rig, mood: Mood, place: &Mat4, out: &mut Vec<Mat4>) {
     use std::f32::consts::PI;
     let n = p.bind.len();
     let t = mood.t;
     let tempo = 1.6 + mood.style * 1.4;
     let c = mood.cheer.clamp(0.0, 1.0);
-    // Local rotations.
-    let mut local: Vec<Mat4> = vec![ident(); n];
-    let mut moved = vec![false; n];
+    // Local rotations: the few joints that have one (two arms of two, the
+    // chest, the head), a later one of the same joint in place of an earlier.
+    let mut local = [(usize::MAX, [[0.0f32; 4]; 4]); 6];
     let deg = PI / 180.0;
     // Arms: hang at the sides when calm; raised and pumping when cheering.
     // Some people clap (arms forward) instead of raising them.
@@ -252,60 +254,60 @@ pub fn pose(p: &Person, rig: &Rig, mood: Mood, place: &Mat4) -> Vec<Mat4> {
         };
         let a = down + (shoulder - down) * c;
         // Upper arm: about Z (down / up), then swung forward about Y.
-        local[upper] = mul(&rot(1, -sign * fwd), &rot(2, a));
-        local[elbow] = mul(&rot(1, -sign * bend.abs() * 0.6), &rot(2, bend * 0.4));
-        moved[upper] = true;
-        moved[elbow] = true;
+        local[side * 2] = (upper, mul(&rot(1, -sign * fwd), &rot(2, a)));
+        local[side * 2 + 1] = (elbow, mul(&rot(1, -sign * bend.abs() * 0.6), &rot(2, bend * 0.4)));
     }
     if let Some(ch) = rig.chest {
         let lean = (t * 0.5).sin() * 2.0 * deg + c * 6.0 * deg * (t * tempo * PI).sin().max(0.0);
-        local[ch] = mul(&rot(2, (t * 0.37 + mood.style * 5.0).sin() * 3.0 * deg), &rot(0, -lean));
-        moved[ch] = true;
+        local[4] = (ch, mul(&rot(2, (t * 0.37 + mood.style * 5.0).sin() * 3.0 * deg), &rot(0, -lean)));
     }
     if let Some(hd) = rig.head {
         let look = (t * 0.23 + mood.style * 9.0).sin() * 20.0 * deg;
         let nod = (t * 0.9).sin() * 4.0 * deg - c * 8.0 * deg;
-        local[hd] = mul(&rot(1, look), &rot(0, nod));
-        moved[hd] = true;
+        local[5] = (hd, mul(&rot(1, look), &rot(0, nod)));
     }
     // Bob with the cheering.
     let bob = c * 2.5 * (t * tempo * 2.0 * PI).sin().abs();
     let root = mul(place, &translate([0.0, bob, 0.0]));
     // Forward kinematics (parents come before children in the game's
     // skeletons; done in order with a fallback for any that do not).
-    let mut world: Vec<Option<Mat4>> = vec![None; n];
+    let first = out.len();
+    out.resize(first + n, root);
+    let world = &mut out[first..];
+    let mut buf = [false; 64];
+    let mut long = Vec::new();
+    let done: &mut [bool] = if n <= buf.len() {
+        &mut buf[..n]
+    } else {
+        long.resize(n, false);
+        &mut long
+    };
     for _ in 0..n {
         let mut left = false;
         for j in 0..n {
-            if world[j].is_some() {
+            if done[j] {
                 continue;
             }
             let (pw, pb) = match p.parents[j] {
-                Some(pj) => match world[pj] {
-                    Some(w) => (w, p.bind[pj]),
-                    None => {
-                        left = true;
-                        continue;
-                    }
-                },
+                Some(pj) if done[pj] => (world[pj], p.bind[pj]),
+                Some(_) => {
+                    left = true;
+                    continue;
+                }
                 None => (root, [0.0; 3]),
             };
             let b = p.bind[j];
-            let off = [b[0] - pb[0], b[1] - pb[1], b[2] - pb[2]];
-            let at = shift(&pw, off);
-            world[j] = Some(if moved[j] { mul_affine(&at, &local[j]) } else { at });
+            let at = shift(&pw, [b[0] - pb[0], b[1] - pb[1], b[2] - pb[2]]);
+            world[j] = local.iter().rev().find(|l| l.0 == j).map_or(at, |l| mul_affine(&at, &l.1));
+            done[j] = true;
         }
         if !left {
             break;
         }
     }
-    (0..n)
-        .map(|j| {
-            let w = world[j].unwrap_or(root);
-            let b = p.bind[j];
-            shift(&w, [-b[0], -b[1], -b[2]])
-        })
-        .collect()
+    for (w, b) in world.iter_mut().zip(&p.bind) {
+        *w = shift(w, [-b[0], -b[1], -b[2]]);
+    }
 }
 
 /// `m * translate(t)`.
@@ -319,14 +321,10 @@ fn shift(m: &Mat4, t: [f32; 3]) -> Mat4 {
 
 /// `a * b` for affine matrices (bottom rows 0 0 0 1).
 fn mul_affine(a: &Mat4, b: &Mat4) -> Mat4 {
-    let mut o = [[0.0; 4]; 4];
-    for c in 0..4 {
-        for r in 0..3 {
-            o[c][r] = a[0][r] * b[c][0] + a[1][r] * b[c][1] + a[2][r] * b[c][2];
-        }
-    }
+    let mut o: Mat4 = b.map(|b| std::array::from_fn(|r| a[0][r] * b[0] + a[1][r] * b[1] + a[2][r] * b[2]));
     for r in 0..3 {
         o[3][r] += a[3][r];
+        o[r][3] = 0.0;
     }
     o[3][3] = 1.0;
     o

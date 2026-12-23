@@ -40,9 +40,130 @@ pub fn write_best(path: &std::path::Path, best: u32) {
     }
 }
 
+/// A picture shrunk to each half size (premultiplied, square).
+type Mips = Vec<(u32, Vec<[f32; 4]>)>;
+
+/// Side of one icon in `assets/trial/icons.png` (`tools/trial-icons`): one
+/// per ability in `Ability::ALL` order, then the reroll's.
+const ICON: usize = 256;
+const REROLL_ICON: usize = trial::COUNT;
+
+fn icons() -> &'static [Mips] {
+    static ICONS: std::sync::OnceLock<Vec<Mips>> = std::sync::OnceLock::new();
+    ICONS.get_or_init(|| {
+        let bytes: &[u8] = include_bytes!("../assets/trial/icons.png");
+        let mut rd = png::Decoder::new(std::io::Cursor::new(bytes)).read_info().expect("trial icons");
+        let mut px = vec![0u8; rd.output_buffer_size().expect("trial icons")];
+        let w = rd.next_frame(&mut px).expect("trial icons").width as usize;
+        (0..w / ICON)
+            .map(|i| {
+                let at = |x: usize, y: usize| {
+                    let o = (y * w + i * ICON + x) * 4;
+                    let a = px[o + 3] as f32 / 255.0;
+                    [px[o] as f32 / 255.0 * a, px[o + 1] as f32 / 255.0 * a, px[o + 2] as f32 / 255.0 * a, a]
+                };
+                let mut out: Mips = vec![(ICON as u32, (0..ICON * ICON).map(|k| at(k % ICON, k / ICON)).collect())];
+                while let Some((s, top)) = out.last().filter(|(s, _)| *s > 16) {
+                    let (s, h) = (*s as usize, *s as usize / 2);
+                    let half = (0..h * h)
+                        .map(|k| {
+                            let o = k / h * 2 * s + k % h * 2;
+                            std::array::from_fn(|c| (top[o][c] + top[o + 1][c] + top[o + s][c] + top[o + s + 1][c]) / 4.0)
+                        })
+                        .collect();
+                    out.push((h as u32, half));
+                }
+                out
+            })
+            .collect()
+    })
+}
+
+/// Icon `i` centred on (cx, cy), `size` wide; `light` 1 = as drawn.
+fn icon(c: &mut Canvas, i: usize, cx: f32, cy: f32, size: f32, light: f32) {
+    let Some(m) = icons().get(i) else { return };
+    // The smallest size that is not blown up.
+    let Some((s, px)) = m.iter().rev().find(|(s, _)| *s as f32 >= size).or(m.first()) else { return };
+    let k = *s as f32;
+    c.image_part(px, *s, *s, [0.0, 0.0, k, k], [cx - size / 2.0, cy - size / 2.0, size, size], [light, light, light, 1.0]);
+}
+
+/// Level marks centred on `cx`: `level` of `max` filled.
+fn pips(c: &mut Canvas, cx: f32, cy: f32, r: f32, level: u8, max: u8, on: Rgba) {
+    for i in 0..max {
+        let x = cx + (i as f32 - (max as f32 - 1.0) / 2.0) * r * 3.2;
+        c.diamond(x, cy, r * 1.35, [0.02, 0.015, 0.01, 0.9]);
+        c.diamond(x, cy, r, if i < level { on } else { [OFF[0], OFF[1], OFF[2], 0.35] });
+    }
+}
+
+/// What a line of button help shows.
+enum Hint {
+    /// A key with a word on it.
+    Key(&'static str),
+    /// A key with an arrow, turned by quarter turns from right.
+    Arrow(u8),
+    /// The controller's Cross.
+    Cross,
+    Text(&'static str),
+}
+
+/// The button help, centred on `cx` with its text line at `y`.
+fn hints(c: &mut Canvas, f: &Fonts, size: f32, cx: f32, y: f32, parts: &[Hint]) {
+    let cap = size * 1.35;
+    let small = size * 0.78;
+    let wide = |p: &Hint| match p {
+        Hint::Key(t) => (Canvas::measure(f, Face::Belleza, small, t) + size * 0.8).max(cap) + size * 0.25,
+        Hint::Arrow(_) | Hint::Cross => cap + size * 0.25,
+        Hint::Text(t) => Canvas::measure(f, Face::Belleza, size, t) + size * 1.3,
+    };
+    let mid = y - size * 0.33;
+    let mut x = cx - (parts.iter().map(wide).sum::<f32>() - size * 1.3) / 2.0;
+    let edge = [NOTE[0], NOTE[1], NOTE[2], 0.75];
+    let t = (size * 0.07).max(1.0);
+    for p in parts {
+        let w = wide(p);
+        let kw = w - size * 0.25;
+        let m = x + kw / 2.0;
+        match p {
+            Hint::Text(s) => {
+                c.text(f, Face::Belleza, size, x + size * 0.15, y, s, NOTE);
+            }
+            Hint::Cross => {
+                c.ellipse(m, mid, cap / 2.0, cap / 2.0, [0.1, 0.08, 0.06, 0.95]);
+                c.ellipse_line(m, mid, cap / 2.0, cap / 2.0, t, edge);
+                let k = cap * 0.19;
+                let blue = [0.55, 0.72, 1.0, 1.0];
+                c.line((m - k, mid - k), (m + k, mid + k), t * 1.8, blue);
+                c.line((m - k, mid + k), (m + k, mid - k), t * 1.8, blue);
+            }
+            Hint::Key(_) | Hint::Arrow(_) => {
+                c.rrect(x, mid - cap / 2.0, kw, cap, cap * 0.2, [0.1, 0.08, 0.06, 0.95]);
+                c.rrect_line(x, mid - cap / 2.0, kw, cap, cap * 0.2, t, edge);
+                match p {
+                    Hint::Key(s) => c.text_centred(f, Face::Belleza, small, m, mid + small * 0.33, s, LIT),
+                    Hint::Arrow(q) => {
+                        let k = cap * 0.22;
+                        let turn = |a: f32, b: f32| match q % 4 {
+                            0 => (m + a, mid + b),
+                            1 => (m - b, mid + a),
+                            2 => (m - a, mid - b),
+                            _ => (m + b, mid - a),
+                        };
+                        c.triangle(turn(k, 0.0), turn(-k * 0.7, -k), turn(-k * 0.7, k), LIT);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        x += w;
+    }
+}
+
 /// One card as drawn.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CardView {
+    pub ability: Ability,
     pub name: &'static str,
     /// Level after taking it (1 = new).
     pub level: u8,
@@ -65,8 +186,8 @@ pub struct RowView {
     pub cursor: u8,
     pub chosen: Option<u8>,
     pub rerolls: u8,
-    /// What they hold already (name and level), for the row's footer.
-    pub owned: Vec<(&'static str, u8)>,
+    /// What they hold already, and its level.
+    pub owned: Vec<(Ability, u8)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -235,16 +356,20 @@ impl Picker {
                 colour: colours[k],
                 cards: s.offers[k]
                     .iter()
-                    .filter_map(|&a| Ability::from_u8(a))
-                    .map(|a| {
-                        let level = (s.level(k, a) + 1).min(a.max_level());
-                        CardView { name: a.name(), level, max: a.max_level(), blurb: a.blurb(level), rare: a.rare() }
+                    .enumerate()
+                    .filter_map(|(i, &a)| Some((i, Ability::from_u8(a)?)))
+                    .map(|(i, a)| {
+                        // The level the card gives; once taken, the player
+                        // has it already.
+                        let given = u8::from(s.chosen[k] == Some(i as u8));
+                        let level = (s.level(k, a) + 1 - given).clamp(1, a.max_level());
+                        CardView { ability: a, name: a.name(), level, max: a.max_level(), blurb: a.blurb(level), rare: a.rare() }
                     })
                     .collect(),
                 cursor: if online.is_some_and(|(me, _)| me != k) { s.cursors[k] } else { self.cursor[k] },
                 chosen: s.chosen[k],
                 rerolls: s.rerolls[k],
-                owned: Ability::ALL.iter().filter(|&&a| s.level(k, a) > 0).map(|&a| (a.name(), s.level(k, a))).collect(),
+                owned: Ability::ALL.iter().filter(|&&a| s.level(k, a) > 0).map(|&a| (a, s.level(k, a))).collect(),
             })
             .collect();
         Some(CardScreen { wave: s.wave, rare: s.rare, rows })
@@ -278,10 +403,10 @@ fn geo(n: usize, r: usize, w: f32, h: f32) -> Geo {
     let gap = card_w * 0.08;
     let x0 = left + (col - (3.0 * card_w + 2.0 * gap)) / 2.0;
     if n <= 1 {
-        let card_h = card_w * 0.78;
+        let card_h = card_w * 0.98;
         let bh = h * 0.06;
-        let y = h * 0.24;
-        return Geo { x0, y, card_w, card_h, gap, by: y + card_h + h * 0.04, bh, bw: card_w * 0.8, cx };
+        let y = h * 0.18;
+        return Geo { x0, y, card_w, card_h, gap, by: y + card_h + h * 0.03, bh, bw: card_w * 0.8, cx };
     }
     let top = h * 0.19;
     let row_h = (h * 0.74) / n as f32;
@@ -362,11 +487,25 @@ pub fn paint(f: &Fonts, w: u32, h: u32, v: &CardScreen) -> Canvas {
             if row.me {
                 c.text_right(f, Face::Belleza, full * 0.62, g.x0 - card_w * 0.08, ry + card_h * 0.55 + full * 0.85, "You", NOTE);
             }
+            // What they hold already, small, under the name.
+            let s = (card_h * 0.17).min(hf * 0.034);
+            let per = ((room / (s * 1.12)) as usize).clamp(1, 7);
+            let y0 = ry + card_h * 0.55 + full * if v.rows.iter().any(|r| r.me) { 1.15 } else { 0.4 } + s * 0.5;
+            for (i, (a, lv)) in row.owned.iter().enumerate() {
+                let (x, y) = (g.x0 - card_w * 0.08 - s * (0.5 + 1.12 * (i % per) as f32), y0 + s * 1.38 * (i / per) as f32);
+                icon(&mut c, *a as usize, x, y, s, 1.0);
+                if a.max_level() > 1 {
+                    pips(&mut c, x, y + s * 0.56, s * 0.075, *lv, a.max_level(), GOLD);
+                }
+            }
         }
         let size_name = if n == 1 { hf * 0.036 } else { (card_h * 0.17).min(hf * 0.03) };
         let size_blurb = if n == 1 { hf * 0.025 } else { (card_h * 0.12).min(hf * 0.022) };
-        // Name, level line and blurb, spread over the card.
-        let (name_y, lv_y, blurb_y) = if n == 1 { (0.22, 0.34, 0.52) } else { (0.24, 0.42, 0.62) };
+        // One player: the icon over the name, level line and blurb. More
+        // players: low cards, the icon on the left.
+        let (name_y, lv_y, pip_y, blurb_y) = if n == 1 { (0.52, 0.605, 0.655, 0.76) } else { (0.24, 0.42, 0.5, 0.67) };
+        let icon_s = if n == 1 { card_h * 0.36 } else { (card_h * 0.62).min(card_w * 0.27) };
+        let (text_x, text_w) = if n == 1 { (card_w * 0.5, card_w) } else { ((card_w + icon_s + card_w * 0.03) / 2.0, card_w - icon_s - card_w * 0.03) };
         for (i, card) in row.cards.iter().enumerate() {
             let x = g.x0 + i as f32 * (card_w + g.gap);
             let lit = row.chosen.is_none() && row.cursor == i as u8;
@@ -388,10 +527,19 @@ pub fn paint(f: &Fonts, w: u32, h: u32, v: &CardScreen) -> Canvas {
                 [OFF[0], OFF[1], OFF[2], 0.6]
             };
             c.rrect_line(x, ry, card_w, card_h, card_w * 0.04, if lit || taken { t * 2.0 } else { t }, ec);
-            let mid = x + card_w / 2.0;
+            let (ix, iy) = if n == 1 { (x + card_w / 2.0, ry + card_h * 0.235) } else { (x + card_w * 0.045 + icon_s / 2.0, ry + card_h * 0.5) };
+            if lit || taken {
+                // A glow behind the card's icon.
+                for k in 1..=6 {
+                    let r = icon_s * (0.5 + 0.02 * k as f32);
+                    c.ellipse(ix, iy, r, r, [GOLD[0], GOLD[1], GOLD[2], 0.07]);
+                }
+            }
+            icon(&mut c, card.ability as usize, ix, iy, icon_s * if lit || taken { 1.06 } else { 1.0 }, if dim { 0.4 } else { 1.0 });
+            let mid = x + text_x;
             let tc = if dim { DIM } else { LIT };
             let mut s = size_name;
-            while s > size_name * 0.6 && Canvas::measure(f, Face::Cinzel, s, card.name) > card_w * 0.9 {
+            while s > size_name * 0.6 && Canvas::measure(f, Face::Cinzel, s, card.name) > text_w * 0.9 {
                 s *= 0.92;
             }
             shadowed(&mut c, f, Face::Cinzel, s, mid, ry + card_h * name_y, card.name, if taken || lit { GOLD } else { tc });
@@ -399,10 +547,19 @@ pub fn paint(f: &Fonts, w: u32, h: u32, v: &CardScreen) -> Canvas {
             let lv = if taken { format!("Taken  -  {lv}") } else if card.rare { format!("Rare  -  {lv}") } else { lv };
             let lc = if taken { GOLD } else if card.rare { [0.85, 0.6, 1.0, 1.0] } else { NOTE };
             shadowed(&mut c, f, Face::Belleza, size_blurb, mid, ry + card_h * lv_y, &lv, lc);
-            let lines = wrap(f, Face::Belleza, size_blurb, &card.blurb, card_w * 0.86);
-            let room = (((card_h * (0.97 - blurb_y)) / (size_blurb * 1.25)).floor() as usize).max(1);
-            for (j, l) in lines.iter().take(room).enumerate() {
-                shadowed(&mut c, f, Face::Belleza, size_blurb, mid, ry + card_h * blurb_y + j as f32 * size_blurb * 1.25, l, tc);
+            // Smaller letters if the text needs more lines than there are.
+            let space = card_h * (0.97 - blurb_y);
+            let mut sb = size_blurb;
+            let mut lines = wrap(f, Face::Belleza, sb, &card.blurb, text_w * 0.88);
+            while lines.len() as f32 * sb * 1.25 > space && sb > size_blurb * 0.6 {
+                sb *= 0.94;
+                lines = wrap(f, Face::Belleza, sb, &card.blurb, text_w * 0.88);
+            }
+            if card.max > 1 {
+                pips(&mut c, mid, ry + card_h * pip_y, size_blurb * 0.2, card.level, card.max, if dim { DIM } else { GOLD });
+            }
+            for (j, l) in lines.iter().enumerate() {
+                shadowed(&mut c, f, Face::Belleza, sb, mid, ry + card_h * blurb_y + j as f32 * sb * 1.25, l, tc);
             }
         }
         // Reroll button, or what the player waits for.
@@ -415,22 +572,35 @@ pub fn paint(f: &Fonts, w: u32, h: u32, v: &CardScreen) -> Canvas {
             if on {
                 c.rrect_line(cx - bw / 2.0, by, bw, bh, bh * 0.3, t * 2.0, GOLD);
             }
-            shadowed(&mut c, f, Face::Belleza, bs, cx, by + bh * 0.5 + bs * 0.35, label, if row.rerolls == 0 { OFF } else if on { GOLD } else { LIT });
+            let (is, lw) = (bh * 0.72, Canvas::measure(f, Face::Belleza, bs, label));
+            icon(&mut c, REROLL_ICON, cx - lw / 2.0 - bs * 0.3, by + bh * 0.5, is, if row.rerolls == 0 { 0.4 } else { 1.0 });
+            shadowed(&mut c, f, Face::Belleza, bs, cx + is / 2.0, by + bh * 0.5 + bs * 0.35, label, if row.rerolls == 0 { OFF } else if on { GOLD } else { LIT });
         } else if v.rows.iter().any(|r| r.chosen.is_none()) {
             shadowed(&mut c, f, Face::Belleza, bs, cx, by + bh * 0.5 + bs * 0.35, "Waiting for the others", DIM);
         }
         // One player: what they hold already, under the button.
         if n == 1 && !row.owned.is_empty() {
-            let held = row.owned.iter().map(|(a, l)| if *l > 1 { format!("{a} {l}") } else { a.to_string() }).collect::<Vec<_>>().join(", ");
-            let y = by + bh + hf * 0.07;
+            let y = by + bh + hf * 0.045;
             shadowed(&mut c, f, Face::Belleza, hf * 0.024, cx, y, "Yours so far", [GOLD[0], GOLD[1], GOLD[2], 0.8]);
-            for (j, l) in wrap(f, Face::Belleza, hf * 0.024, &held, wf.min(hf * 16.0 / 9.0) * 0.7).iter().take(2).enumerate() {
-                shadowed(&mut c, f, Face::Belleza, hf * 0.024, cx, y + hf * 0.04 * (j + 1) as f32, l, NOTE);
+            let k = row.owned.len() as f32;
+            let step = (hf * 0.115).min((hf * 16.0 / 9.0).min(wf) * 0.92 / k);
+            let s = (hf * 0.062).min(step * 0.8);
+            for (i, (a, lv)) in row.owned.iter().enumerate() {
+                let (x, y) = (cx + (i as f32 - (k - 1.0) / 2.0) * step, y + hf * 0.018 + s * 0.5);
+                icon(&mut c, *a as usize, x, y, s, 1.0);
+                if a.max_level() > 1 {
+                    pips(&mut c, x, y + s * 0.62, s * 0.065, *lv, a.max_level(), GOLD);
+                }
+                let mut ns = hf * 0.018;
+                while ns > hf * 0.01 && Canvas::measure(f, Face::Belleza, ns, a.name()) > step * 0.95 {
+                    ns *= 0.94;
+                }
+                shadowed(&mut c, f, Face::Belleza, ns, x, y + s * 0.62 + hf * 0.026, a.name(), NOTE);
             }
         }
     }
-    let hint = "Left / Right: choose     Down: reroll     Cross / Space / click: take";
-    shadowed(&mut c, f, Face::Belleza, hf * 0.024, cx, hf * 0.955, hint, DIM);
+    use Hint::{Arrow, Cross, Key, Text};
+    hints(&mut c, f, hf * 0.024, cx, hf * 0.965, &[Arrow(2), Arrow(0), Text("Choose"), Arrow(1), Text("Reroll"), Cross, Key("Space"), Text("Take")]);
     c
 }
 
@@ -446,6 +616,48 @@ pub fn over_text(wave: u32, best: u32) -> (String, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A card offers the next level; once taken it shows the level the
+    /// player has now.
+    #[test]
+    fn a_taken_card_shows_the_level_it_gave() {
+        let mut s = TrialState::default();
+        (s.on, s.picking, s.players) = (true, true, 1);
+        s.offers[0] = [Ability::Bloodthirst as u8, Ability::Vitality as u8, 0xff];
+        let level = |s: &TrialState| Picker::default().view(s, &[0; 4], None).unwrap().rows[0].cards[0].level;
+        assert_eq!(level(&s), 1);
+        s.levels[0][Ability::Bloodthirst as usize] = 1;
+        assert_eq!(level(&s), 2);
+        s.chosen[0] = Some(0);
+        assert_eq!(level(&s), 1);
+    }
+
+    /// The mouse finds each card and the reroll button where they are drawn,
+    /// in every row.
+    #[test]
+    fn mouse_finds_what_is_drawn() {
+        for n in 1..=4 {
+            for r in 0..n {
+                let g = geo(n, r, 1920.0, 1080.0);
+                for i in 0..3u8 {
+                    let x = g.x0 + i as f32 * (g.card_w + g.gap) + g.card_w / 2.0;
+                    assert_eq!(hit((x / 1920.0, (g.y + g.card_h / 2.0) / 1080.0), r, n), Some(i), "{n} players, row {r}");
+                }
+                assert_eq!(hit((g.cx / 1920.0, (g.by + g.bh / 2.0) / 1080.0), r, n), Some(3), "{n} players, row {r}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_ability_has_its_own_icon() {
+        let all = icons();
+        assert_eq!(all.len(), trial::COUNT + 1);
+        for (i, a) in all.iter().enumerate() {
+            assert_eq!(a[0].0 as usize, ICON);
+            assert!(a[0].1.iter().filter(|p| p[3] > 0.9).count() > ICON * ICON / 2, "icon {i} is empty");
+            assert!(all[..i].iter().all(|b| b[0].1 != a[0].1), "icon {i} is drawn twice");
+        }
+    }
 
     #[test]
     fn players_pick_with_their_own_buttons() {
@@ -539,6 +751,10 @@ mod tests {
         // SOR_MENU_SHOTS=dir: writes the card at 16:9 and 21:9.
         let Some(dir) = std::env::var_os("SOR_MENU_SHOTS") else { return };
         let f = Fonts::new();
+        // The longest descriptions, which must fit too.
+        let mut long: Vec<(Ability, u8)> = Ability::ALL.iter().flat_map(|&a| (1..=a.max_level()).map(move |l| (a, l))).collect();
+        long.sort_by_key(|(a, l)| std::cmp::Reverse(a.blurb(*l).len()));
+        long.dedup_by_key(|x| x.0);
         let mk = |n: usize| CardScreen {
             wave: 4,
             rare: true,
@@ -548,18 +764,18 @@ mod tests {
                     name: None,
                     me: false,
                     colour: k as u8 + 1,
-                    cards: [Ability::FlamingBlade, Ability::TripleShot, Ability::SecondWind]
+                    cards: long[k * 3..k * 3 + 3]
                         .iter()
-                        .map(|&a| CardView { name: a.name(), level: 1, max: a.max_level(), blurb: a.blurb(1), rare: a.rare() })
+                        .map(|&(a, l)| CardView { ability: a, name: a.name(), level: l, max: a.max_level(), blurb: a.blurb(l), rare: a.rare() })
                         .collect(),
                     cursor: (k % 4) as u8,
                     chosen: (k == 1).then_some(2),
                     rerolls: 1,
-                    owned: vec![("Heavy Hand", 2), ("Iron Skin", 1), ("Quiver", 1)],
+                    owned: if k == 0 { Ability::ALL.iter().map(|&a| (a, 2.min(a.max_level()))).collect() } else { vec![(Ability::HeavyHand, 2), (Ability::IronSkin, 1), (Ability::Quiver, 1)] },
                 })
                 .collect(),
         };
-        for (n, w, h, online) in [(1usize, 1920u32, 1080u32, false), (2, 1920, 1080, false), (4, 1920, 1080, false), (1, 2560, 1080, false), (2, 1920, 1080, true), (4, 1920, 1080, true), (4, 2560, 1080, true)] {
+        for (n, w, h, online) in [(1usize, 1920u32, 1080u32, false), (2, 1920, 1080, false), (4, 1920, 1080, false), (1, 2560, 1080, false), (2, 1920, 1080, true), (4, 1920, 1080, true), (4, 2560, 1080, true), (1, 1280, 800, false), (2, 1280, 800, true), (4, 1280, 800, true)] {
             let mut v = mk(n);
             if online {
                 for (k, r) in v.rows.iter_mut().enumerate() {

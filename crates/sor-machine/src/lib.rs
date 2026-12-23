@@ -135,6 +135,12 @@ pub struct Report {
 }
 
 impl Report {
+    /// Whether `addr` is in `seen` (false when only the set would know).
+    #[inline]
+    pub fn has_seen(&self, addr: u32) -> bool {
+        let i = (addr >> 2) as usize;
+        self.seen_bits.get(i / 64).is_some_and(|w| w & (1 << (i % 64)) != 0)
+    }
     /// Adds `addr` to `seen`; true the first time.
     #[inline]
     pub fn first_call(&mut self, addr: u32) -> bool {
@@ -229,6 +235,9 @@ pub struct Machine {
     pub pc_save: pcsave::PcSave,
     /// Call hooks (mods, engine features), see [`hooks`]. `None`: none.
     pub hooks: Option<Box<hooks::Hooks>>,
+    /// A debug warp that changes the character first (see
+    /// [`debug::warp`]); `None` until a warp needs it.
+    pub warp_player: Option<debug::WarpPlayer>,
     /// Native renderer capture (see [`native`]); `None` unless `SOR_NATIVE`
     /// turns a system on.
     pub native: Option<native::Capture>,
@@ -576,6 +585,7 @@ impl Machine {
             cam_ticks: [None; 2],
             cam_tick_no: 0,
             hooks: None,
+            warp_player: None,
             native: None,
             pc_movies: false,
             writers: None,
@@ -646,6 +656,57 @@ fn ported(addr: u32) -> Option<GenFn> {
         return t[addr as usize / 4];
     }
     registry().get(&addr).copied()
+}
+
+/// Functions whose calls do more than run the port (see
+/// [`Ctx::call_checked`], `call_inner` and `native_begin`): every function
+/// one of those compares `addr` with belongs here or in the lists
+/// [`plain`] adds, or its check never runs.
+const CHECKED: &[u32] = &[
+    EV_SCHEDULER_MAIN,
+    MOVIE_GET_FRAME,
+    AUDIENCE_MOVE,
+    CAM_SET,
+    pctext::SET_DATA,
+    MOVIE_TASK_MOVE,
+    MENU_INPUT,
+    PAD_ANALOG_GET,
+    native::FRAME_TO_STENCIL,
+    mpeg::SCE_MPEG_DEMUX_PSS_RING,
+    mpeg::SCE_MPEG_GET_PICTURE,
+    MESSAGE_SET,
+];
+
+/// The port of the function at `addr` when a call to it only runs the
+/// port: nothing below looks at it by address. Almost every game call is
+/// one of these, so they skip all of those checks at once.
+#[inline]
+fn plain(addr: u32) -> Option<GenFn> {
+    static T: OnceLock<Box<[Option<GenFn>]>> = OnceLock::new();
+    let t = T.get_or_init(|| {
+        let mut v = vec![None; PORT_WORDS];
+        if std::env::var_os("SOR_CTRACE").is_some() {
+            return v.into_boxed_slice();
+        }
+        for (i, f) in v.iter_mut().enumerate() {
+            let a = i as u32 * 4;
+            let checked = CHECKED.contains(&a)
+                || pcsave::HOOKED.contains(&a)
+                || pcboot::HOOKED.contains(&a)
+                || native::OBSERVED.contains(&a)
+                || mpeg::UNGUARDED.contains(&a)
+                || platform::entry(a).is_some()
+                || sor_native::hooks::lookup(a).is_some();
+            if !checked {
+                *f = ported(a);
+            }
+        }
+        v.into_boxed_slice()
+    });
+    if addr % 4 != 0 {
+        return None;
+    }
+    t.get(addr as usize / 4).copied().flatten()
 }
 
 /// Ports written but not yet comparable on the oracle (`PENDING` lists).
@@ -750,25 +811,6 @@ struct Sched {
     parked: Mutex<HashMap<i32, snap::Parked>>,
 }
 
-thread_local! {
-    /// Guest call stack of this host thread: each call's function and its
-    /// arguments (crash reports, hooks that ask who called, and snapshots,
-    /// which rebuild a parked thread's calls with them).
-    static STACK: std::cell::RefCell<Vec<(u32, snap::Args)>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-fn guest_backtrace() -> String {
-    STACK.with(|s| {
-        s.borrow()
-            .iter()
-            .rev()
-            .take(40)
-            .map(|(a, _)| format!("    {}", describe(*a)))
-            .collect::<Vec<_>>()
-            .join("\n")
-    })
-}
-
 /// Top of a guest thread's frame region (thread 0 is the host loop).
 fn frame_top(tid: i32) -> u32 {
     let top = FRAMES_BASE + (tid as u32 + 1) * FRAME_REGION - 0x1_0000;
@@ -790,6 +832,10 @@ struct Ctx {
     /// Address of the previous load when it was a plain one (0 otherwise),
     /// to see the main loop's VSync wait (see [`SYS_VSYNC_FLAG`]).
     last_read: u32,
+    /// Guest call stack: each call's function and its arguments (crash
+    /// reports, hooks that ask who called, and snapshots, which rebuild a
+    /// parked thread's calls with them).
+    stack: Vec<(u32, snap::Args)>,
     /// Start generation of the guest thread this host thread runs.
     gen: u32,
     /// What this thread is doing when it next waits for its turn.
@@ -817,6 +863,11 @@ const SPIN_READS: u32 = 200_000;
 const SYS_VSYNC_FLAG: u32 = 0x004e_a140;
 
 impl Ctx {
+    fn backtrace(&self) -> String {
+        let calls: Vec<_> = self.stack.iter().rev().take(40).map(|(a, _)| format!("    {}", describe(*a))).collect();
+        calls.join("\n")
+    }
+
     #[inline]
     fn m(&mut self) -> &mut Machine {
         self.m.as_mut().expect("machine held by the running guest thread")
@@ -833,7 +884,7 @@ impl Ctx {
             let p = match &self.pending {
                 Some(r) => snap::Parked { gen: self.gen, ..(**r).clone() },
                 None => {
-                    let (frames, args) = STACK.with(|s| s.borrow().iter().copied().unzip());
+                    let (frames, args) = self.stack.iter().copied().unzip();
                     snap::Parked { gen: self.gen, frames, args, park: self.park }
                 }
             };
@@ -1011,6 +1062,7 @@ fn guest_thread(sched: Arc<Sched>, tid: i32, gen: u32, rx: Receiver<Msg>, start:
         in_handler: 0,
         quiet_reads: 0,
         last_read: 0,
+        stack: Vec::new(),
         gen,
         park: snap::Park::Fresh,
         resume: None,
@@ -1074,7 +1126,7 @@ fn guest_thread(sched: Arc<Sched>, tid: i32, gen: u32, rx: Receiver<Msg>, start:
             .cloned()
             .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
             .unwrap_or_else(|| "panic".into());
-        let msg = format!("guest thread {tid}: {msg}\nguest call stack:\n{}", guest_backtrace());
+        let msg = format!("guest thread {tid}: {msg}\nguest call stack:\n{}", ctx.backtrace());
         let _ = sched.host.send(HostMsg::Crash(ctx.m.take(), msg));
     }
 }
@@ -1088,7 +1140,7 @@ impl Ctx {
         let a = p.args[n];
         let int = &a.int[..a.n_int as usize];
         let float: Vec<Ps2F32> = a.float[..a.n_float as usize].iter().map(|&b| Ps2F32::from_bits(b)).collect();
-        STACK.with(|s| s.borrow_mut().push((addr, a)));
+        self.stack.push((addr, a));
         let last = n + 1 == p.frames.len();
         let r = match (last, p.park) {
             // The innermost frame is the kernel call itself: it already
@@ -1101,7 +1153,7 @@ impl Ctx {
                 run(self, int, &float)
             }
         };
-        STACK.with(|s| s.borrow_mut().pop());
+        self.stack.pop();
         r
     }
 }
@@ -1124,6 +1176,13 @@ impl Guest for Ctx {
     }
     fn read_u128(&mut self, addr: u32) -> u128 {
         self.note_read();
+        if addr as usize + 16 <= mem::RAM_SIZE {
+            let a = addr as usize;
+            return u128::from_le_bytes(self.m().ram.main[a..a + 16].try_into().unwrap());
+        }
+        if let Some(b) = self.m().ram.frame_read::<16>(addr) {
+            return u128::from_le_bytes(b);
+        }
         if let Region::Hw(a) = classify(addr) {
             let m = self.m();
             let lo = m.plat.hw_read(a) as u128;
@@ -1224,7 +1283,7 @@ impl Ctx {
     /// A call to a hooked address: the hooks' `before`, the call (unless a
     /// hook answered it), then their `after` (see [`hooks`]).
     fn call_hooked(&mut self, addr: u32, int: &[u64], float: &[Ps2F32]) -> (u64, Ps2F32) {
-        let caller = STACK.with(|s| s.borrow().last().map_or(0, |f| f.0));
+        let caller = self.stack.last().map_or(0, |f| f.0);
         let mut c = hooks::Call {
             addr,
             caller,
@@ -1249,19 +1308,42 @@ impl Ctx {
     }
 
     /// Every game call goes through here (after the hooks, if any).
+    #[inline]
     fn call_unhooked(&mut self, addr: u32, int: &[u64], float: &[Ps2F32]) -> (u64, Ps2F32) {
         self.quiet_reads = 0;
+        if let Some(f) = plain(addr) {
+            let m = self.m();
+            if m.report.has_seen(addr) && !m.menu.watch.contains(&addr) {
+                m.report.calls += 1;
+                let recording = m.native.as_ref().is_some_and(|c| c.recording());
+                self.stack.push((addr, snap::Args::new(int, float)));
+                let r = f(self, int, float);
+                if recording {
+                    // What `native_end` does for a call inside a hooked one.
+                    self.m().plat.hw.drop_dma_writes();
+                    self.native_elide();
+                }
+                self.stack.pop();
+                return r;
+            }
+        }
+        self.call_checked(addr, int, float)
+    }
+
+    /// A call with everything the runtime does around some functions (see
+    /// [`plain`]).
+    fn call_checked(&mut self, addr: u32, int: &[u64], float: &[Ps2F32]) -> (u64, Ps2F32) {
         {
             static CT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             if *CT.get_or_init(|| std::env::var_os("SOR_CTRACE").is_some()) && self.tid == 1 {
-                let depth = STACK.with(|s| s.borrow().len());
+                let depth = self.stack.len();
                 if depth <= 3 {
                     eprintln!("ct: d{depth} {}", describe(addr));
                 }
             }
         }
         let arg0 = int.first().copied().unwrap_or(0) as u32;
-        STACK.with(|s| s.borrow_mut().push((addr, snap::Args::new(int, float))));
+        self.stack.push((addr, snap::Args::new(int, float)));
         {
             let menu = &mut self.m().menu;
             if menu.watch.contains(&addr) {
@@ -1302,10 +1384,7 @@ impl Ctx {
         let mut set_int = Vec::new();
         let mut lock_after = None;
         if addr == CAM_SET {
-            let caller = STACK.with(|s| {
-                let v = s.borrow();
-                if v.len() >= 2 { v[v.len() - 2].0 } else { 0 }
-            });
+            let caller = self.stack.iter().rev().nth(1).map_or(0, |f| f.0);
             let ty = int.get(1).map(|&t| t as u16).unwrap_or(u16::MAX);
             let ours = (caller == CAM_CTRL_MOVE && ty == 0) || (caller == CAM_FREE_MOVE && ty == 1);
             if ours && self.m().lock_watch {
@@ -1366,7 +1445,7 @@ impl Ctx {
         if addr == PAD_ANALOG_GET && self.m().cam_mouse.is_some() {
             self.mouse_look(int);
         }
-        STACK.with(|s| s.borrow_mut().pop());
+        self.stack.pop();
         r
     }
 }
@@ -1473,8 +1552,8 @@ impl Ctx {
     /// Hands the native items' skipped vertex lines to the DMA capture.
     fn native_elide(&mut self) {
         let m = self.m();
-        if let Some(r) = m.native.as_mut().and_then(|c| c.take_elide()) {
-            m.plat.hw.elide.set(r);
+        if let Some(c) = m.native.as_mut() {
+            c.send_elide(&mut m.plat.hw.elide);
         }
         // The area's per-frame texture re-sends, once levels and
         // characters read their textures from the table (not GS memory).
@@ -1841,7 +1920,7 @@ impl Ctx {
 
     /// After the camera's right-stick read: puts the mouse look in its place.
     fn mouse_look(&mut self, int: &[u64]) {
-        let below = STACK.with(|s| s.borrow().iter().rev().nth(1).copied());
+        let below = self.stack.iter().rev().nth(1).copied();
         let caller = below.map_or(0, |f| f.0);
         let this = below.map_or(0, |f| f.1.int[0] as u32);
         let Some(cm) = self.m().cam_mouse else { return };
@@ -1921,7 +2000,7 @@ impl Ctx {
     /// asked for. Args: this, now, up_key, down_key, num_max, num_min, ...
     fn menu_probe(&mut self, int: &[u64], ret: u64) -> u64 {
         // The caller is the entry below `input_data` on the call stack.
-        let below = STACK.with(|s| s.borrow().iter().rev().nth(1).copied());
+        let below = self.stack.iter().rev().nth(1).copied();
         let caller = below.map_or(0, |f| f.0);
         let caller_this = below.map_or(0, |f| f.1.int[0] as u32);
         let arg = |i: usize| int.get(i).copied().unwrap_or(0) as i32;
@@ -2046,7 +2125,7 @@ impl Ctx {
         self.quiet_reads = 0;
         static LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *LOG.get_or_init(|| std::env::var_os("SOR_SPIN_LOG").is_some()) {
-            let stack: Vec<String> = STACK.with(|s| s.borrow().iter().rev().take(5).map(|f| describe(f.0)).collect());
+            let stack: Vec<String> = self.stack.iter().rev().take(5).map(|f| describe(f.0)).collect();
             eprintln!("spin park: thread {} last read {:#x} in {}", self.tid, self.last_read, stack.join(" < "));
         }
         self.park = snap::Park::Spin;
@@ -2063,6 +2142,38 @@ impl Ctx {
     // cases (hardware, scratchpad, frame regions) stay out of line.
     #[inline(always)]
     fn read_u64_any(&mut self, addr: u32, n: usize) -> u64 {
+        // Nearly every load: main RAM, far from the spin limit. The rest is
+        // out of line, so that this stays a handful of instructions.
+        let quiet = self.quiet_reads + 1;
+        if quiet < SPIN_READS && addr != SYS_VSYNC_FLAG {
+            let a = addr as usize;
+            if let Some(b) = self.m.as_ref().and_then(|m| m.ram.main.get(a..a + n)) {
+                let v = match n {
+                    1 => b[0] as u64,
+                    2 => u16::from_le_bytes([b[0], b[1]]) as u64,
+                    4 => u32::from_le_bytes(b.try_into().unwrap()) as u64,
+                    _ => u64::from_le_bytes(b.try_into().unwrap()),
+                };
+                self.quiet_reads = quiet;
+                self.last_read = addr;
+                return v;
+            }
+        }
+        match n {
+            1 => self.read_slow::<1>(addr),
+            2 => self.read_slow::<2>(addr),
+            4 => self.read_slow::<4>(addr),
+            _ => self.read_slow::<8>(addr),
+        }
+    }
+
+    #[inline(never)]
+    fn read_slow<const N: usize>(&mut self, addr: u32) -> u64 {
+        self.read_checked(addr, N)
+    }
+
+    #[inline(always)]
+    fn read_checked(&mut self, addr: u32, n: usize) -> u64 {
         if addr == SYS_VSYNC_FLAG && self.last_read == SYS_VSYNC_FLAG && self.quiet_reads > 0 {
             self.quiet_reads = self.quiet_reads.max(SPIN_READS - 1);
         }
@@ -2121,6 +2232,40 @@ impl Ctx {
 
     #[inline(always)]
     fn write_any(&mut self, addr: u32, n: usize, v: u64) {
+        // As for loads: main RAM with no tool watching, in line.
+        let m = self.m.as_mut().expect("machine held by the running guest thread");
+        if m.writers.is_none() {
+            let a = addr as usize;
+            if let Some(b) = m.ram.main.get_mut(a..a + n) {
+                match n {
+                    1 => b[0] = v as u8,
+                    2 => b.copy_from_slice(&(v as u16).to_le_bytes()),
+                    4 => b.copy_from_slice(&(v as u32).to_le_bytes()),
+                    _ => b.copy_from_slice(&v.to_le_bytes()),
+                }
+                m.ram.mark(a, n);
+                self.quiet_reads = 0;
+                if let Some(c) = m.native.as_mut() {
+                    c.record(addr, n as u32);
+                }
+                return;
+            }
+        }
+        match n {
+            1 => self.write_slow::<1>(addr, v),
+            2 => self.write_slow::<2>(addr, v),
+            4 => self.write_slow::<4>(addr, v),
+            _ => self.write_slow::<8>(addr, v),
+        }
+    }
+
+    #[inline(never)]
+    fn write_slow<const N: usize>(&mut self, addr: u32, v: u64) {
+        self.write_checked(addr, N, v)
+    }
+
+    #[inline(always)]
+    fn write_checked(&mut self, addr: u32, n: usize, v: u64) {
         self.quiet_reads = 0;
         if let Some(c) = self.m().native.as_mut() {
             c.record(addr, n as u32);
@@ -2180,10 +2325,11 @@ impl Ctx {
 
     fn call_inner(&mut self, addr: u32, int: &[u64], float: &[Ps2F32]) -> (u64, Ps2F32) {
         {
-            let sched = Arc::clone(&self.sched);
             let m = self.m();
             m.report.calls += 1;
             if m.report.first_call(addr) {
+                let sched = Arc::clone(&self.sched);
+                let m = self.m();
                 if sor_sim::sdk::LIBRARY.iter().any(|p| p.addr == addr) {
                     // Library ports: checked by tools/sdk-check, not port-check.
                 } else if pending().any(|p| p.addr == addr) {
@@ -2327,7 +2473,7 @@ impl Ctx {
                 eprintln!(
                     "[unported] call to {} returns 0 (lenient)\n{}",
                     describe(addr),
-                    guest_backtrace()
+                    self.backtrace()
                 );
             }
             return (0, Ps2F32::ZERO);
@@ -2335,7 +2481,7 @@ impl Ctx {
         panic!(
             "call to unported address {}\nguest call stack:\n{}",
             describe(addr),
-            guest_backtrace()
+            self.backtrace()
         );
     }
 }
@@ -2531,6 +2677,7 @@ impl Boot {
                 in_handler: 1,
                 quiet_reads: 0,
                 last_read: 0,
+        stack: Vec::new(),
                 gen: 0,
                 park: snap::Park::Other,
                 resume: None,
@@ -2765,5 +2912,37 @@ mod orbit_wall_tests {
         assert_eq!(orbit_pull_back(40.0, 90.0, 65.0), 0.5);
         // The player stands against the wall too: all the way, no further.
         assert_eq!(orbit_pull_back(5.0, 30.0, 65.0), 1.0);
+    }
+}
+
+#[cfg(test)]
+mod plain_tests {
+    use super::*;
+
+    /// Every `addr == NAME` in this file's call path is a function
+    /// [`plain`] leaves to it.
+    #[test]
+    fn checked_functions_are_listed() {
+        let src = include_str!("lib.rs").replace("\r\n", "\n");
+        let list = src.split("const CHECKED: &[u32] = &[").nth(1).unwrap().split("];").next().unwrap();
+        let mut n = 0;
+        for name in ["fn call_checked(", "fn native_begin(", "fn call_inner("] {
+            let body = src.split(name).nth(1).unwrap();
+            let body = &body[..body.find("\n    }\n").unwrap()];
+            for at in body.split("addr == ").skip(1) {
+                let k: String = at.chars().take_while(|c| c.is_alphanumeric() || *c == '_' || *c == ':').collect();
+                if k == "addr" {
+                    continue;
+                }
+                n += 1;
+                assert!(list.contains(&format!("{k},")) || k.starts_with("pcboot::"), "{k} is missing from CHECKED");
+            }
+        }
+        assert!(n >= 12, "{n} checks found");
+        for a in CHECKED.iter().chain(pcboot::HOOKED).chain(pcsave::HOOKED).chain(native::OBSERVED) {
+            assert!(plain(*a).is_none(), "{a:#x}");
+        }
+        assert!(plain(CAM_CTRL_MOVE).is_some());
+        assert!(plain(CAM_CTRL_MOVE + 1).is_none() && plain(u32::MAX & !3).is_none());
     }
 }

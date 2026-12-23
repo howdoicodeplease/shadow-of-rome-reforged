@@ -41,6 +41,7 @@ pub mod lod;
 pub mod pt;
 pub mod omm;
 pub mod reference;
+pub mod people;
 pub mod relight;
 mod scene;
 pub mod skin;

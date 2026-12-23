@@ -194,7 +194,7 @@ impl Bodies {
                 for d in draws.iter_mut() {
                     d.part.instance = KEPT_INSTANCE | id << 8 | (d.part.instance & 0xff);
                 }
-                if std::env::var_os("SOR_BODIES_TRACE").is_some() {
+                if super::env_set!("SOR_BODIES_TRACE") {
                     eprintln!("bodies: kept enemy {vanish:#x} ({} draws), {} kept", draws.len(), self.kept.len() + 1);
                 }
                 self.kept.push_back(Body { draws });

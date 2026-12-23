@@ -97,6 +97,9 @@ pub const TITLE_STEP_MAIN: u8 = 1;
 pub const STEP_LANGUAGE: u8 = 1;
 const STEP_MEMCARD: u8 = 4;
 
+/// Every function [`hook`] (and the runtime around it) looks at.
+pub(crate) const HOOKED: &[u32] = &[PALSELECT_TASK_MOVE, SAVELOAD_BOOT, ALERT_DISP, CAP_LOGO];
+
 /// Handles a call the PC boot replaces; `None` lets the game run it.
 /// `card` says whether memory card 1 holds saves (from the save folder).
 pub fn hook(g: &mut dyn Guest, pc: PcBoot, card: bool, addr: u32, int: &[u64]) -> Option<u64> {

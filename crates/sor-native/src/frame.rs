@@ -53,7 +53,7 @@ pub struct NativeFrame {
     /// as `TexRef::Native(id)`; the renderer keeps them once sent. Sent
     /// again now and then, so a replay starting mid-way has them.
     #[serde(default)]
-    pub textures: Vec<crate::crowd::Texture>,
+    pub textures: Vec<std::sync::Arc<crate::crowd::Texture>>,
     /// Meshes (model or level, by key) that neither this frame nor any
     /// later one draws: the renderer frees them once every frame before
     /// this one is done (frames reach it ahead of drawing, so a key

@@ -267,6 +267,13 @@ pub(crate) struct Taa {
     real_copies: u64,
     t_dlss: Option<f64>,
     t_hist: Option<f64>,
+    /// The real picture's depth, saved before an in-between frame draws
+    /// over the one PC depth buffer (`taa_save_real_depth`): the real
+    /// picture is resolved at its display copy, after the in-between was
+    /// drawn, and DLSS/FSR/XeSS read depth (the in-between's depth was half
+    /// a tick off the picture: edges several pixels apart while turning).
+    real_z: Option<(gpu::Texture, gpu::TextureView, u32)>,
+    real_z_saved: bool,
     /// In an in-between frame: whether its 3D has been drawn yet (its
     /// first display copy shows the restored real picture and is not
     /// anti-aliased again).
@@ -1593,6 +1600,12 @@ impl Renderer {
         }
         let m = &self.taa.motion[&mkey];
         let depth = self.depths.get(&m.zkey).ok_or("no depth buffer for the frame")?;
+        let depth = &self.taa_depth_view(mkey).unwrap_or_else(|| depth.view.clone());
+        // Used once: the next real picture draws its own depth (a tick that
+        // does not clear its picture would otherwise get this one again).
+        if !mkey.1 {
+            self.taa.real_z_saved = false;
+        }
         // The picture moved by +jitter, and DLSS takes that same offset:
         // measured on an RTX 5080 (Dec 17 2026), the other sign left DLAA
         // a quarter to half a pixel off and much softer.
@@ -1609,7 +1622,7 @@ impl Renderer {
         if mode != AntiAliasing::Dlss {
             let frame = sor_upscale::Frame {
                 color: &color,
-                depth: &depth.view,
+                depth,
                 motion: &m.view,
                 output: &self.taa.dlss_out.as_ref().expect("made above").1,
                 jitter: [j[0] * sign, j[1] * sign],
@@ -1634,7 +1647,7 @@ impl Renderer {
         }
         let inputs = sor_upscale::Inputs {
             color: &color,
-            depth: &depth.view,
+            depth,
             motion: &m.view,
             output: &self.taa.dlss_out.as_ref().expect("made above").1,
             jitter: [j[0] * sign, j[1] * sign],
@@ -1652,6 +1665,52 @@ impl Renderer {
         self.work[0] += 1;
         let v = self.taa.dlss_out.as_ref().expect("made above").1.clone();
         Ok(if hdr { self.light_copy(enc, &v, true) } else { v })
+    }
+}
+
+impl Renderer {
+    /// Saves the PC depth buffer (the real picture's) before an in-between
+    /// frame draws over it. `SOR_DLSS_REAL_DEPTH=0`: off (the old way).
+    pub(crate) fn taa_save_real_depth(&mut self, enc: &mut gpu::CommandEncoder, zkey: u32) {
+        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *OFF.get_or_init(|| std::env::var("SOR_DLSS_REAL_DEPTH").is_ok_and(|v| v == "0")) || !self.taa.vendor() {
+            self.taa.real_z_saved = false;
+            return;
+        }
+        let Some(d) = self.depths.get(&zkey) else { return };
+        let (w, h) = (d._tex.width(), d._tex.height());
+        if self.taa.real_z.as_ref().is_none_or(|(t, _, k)| t.width() != w || t.height() != h || *k != zkey) {
+            let tex = self.device.create_texture(&gpu::TextureDescriptor {
+                label: Some("real picture depth"),
+                size: gpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: gpu::TextureDimension::D2,
+                format: d._tex.format(),
+                usage: gpu::TextureUsages::COPY_DST | gpu::TextureUsages::TEXTURE_BINDING | gpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            let view = tex.create_view(&Default::default());
+            self.taa.real_z = Some((tex, view, zkey));
+        }
+        let (t, ..) = self.taa.real_z.as_ref().expect("made above");
+        enc.copy_texture_to_texture(d._tex.as_image_copy(), t.as_image_copy(), gpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 });
+        self.taa.real_z_saved = true;
+    }
+
+    /// A real tick starts drawing its picture: the PC depth is its own again.
+    pub(crate) fn taa_real_depth_drawn(&mut self) {
+        self.taa.real_z_saved = false;
+    }
+
+    /// The depth view to give the upscaler for `mkey`, when not the motion's own.
+    fn taa_depth_view(&self, mkey: (u32, bool)) -> Option<gpu::TextureView> {
+        if mkey.1 || !self.taa.real_z_saved {
+            return None;
+        }
+        let (_, v, k) = self.taa.real_z.as_ref()?;
+        (self.taa.motion.get(&mkey)?.zkey == *k).then(|| v.clone())
     }
 }
 

@@ -44,6 +44,16 @@ const LIFE: u32 = 0x382;
 /// `classEMNPC_CORE` fields.
 const CTRL_ATTR: u32 = 0x714;
 const DIE_FLAG: u32 = 0x71e;
+/// `classEMNPC_CORE::mRno1` (+0x15), the routine a character is in: 1
+/// normal, 2 damage, 3 die, 5 talk, 6 fall (`damage_start` 0x24a400 sets
+/// 2, `damage_quit` 0x24a390 puts 1 back and resumes the guard's AI). A
+/// knocked-out guard stays in the damage routine (`Em09_damage_swoon`
+/// 0x300810) until it gets up; a dragged, choke-held or limed one too.
+/// The game's AI, and with it the sight test, is paused meanwhile.
+const ROUTINE: u32 = 0x15;
+/// `classEMNPC_CORE::mLive_status`: 0 while alive; set on a kill request
+/// (48) and through the dying states (16-33).
+const LIVE_STATUS: u32 = 0x74f;
 const SUSPICION: u32 = 0x75f;
 const SUSPICION_TIMER: u32 = 0x7c2;
 const ALERT: u32 = 0x7d0;
@@ -97,6 +107,10 @@ pub struct Guard {
     pub awareness: Awareness,
     /// Takes part in the stealth rules (suspicion gauge).
     pub stealth: bool,
+    /// Can't see right now: knocked out, held in a choke hold, dragged,
+    /// blinded by lime, falling or dying. Drawn as a dot without a cone
+    /// until the game puts the guard back on its feet.
+    pub down: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -247,6 +261,9 @@ pub fn read_ram(ram: &[u8]) -> Option<View> {
             let ang = r.i16(ctl + SIGHT_ANG_Y) as i32;
             // Scripts blind a guard with a reach of 1 (or 0): a dot, no cone.
             let (sight, ang) = if sight.is_finite() && sight > 1.0 && sight < 1e5 && ang > 0 { (sight, ang) } else { (0.0, 0) };
+            let routine = r.u8(em + ROUTINE);
+            let down = matches!(routine, 2 | 3 | 6) || r.u8(em + LIVE_STATUS) != 0;
+            let (sight, ang) = if down { (0.0, 0) } else { (sight, ang) };
             let pos = [r.f32(em + POS), r.f32(em + POS + 8)];
             let y = r.f32(em + POS + 4);
             if !pos.iter().all(|v| v.is_finite()) || (pos[0] - player[0]).hypot(pos[1] - player[2]) > RANGE {
@@ -274,6 +291,7 @@ pub fn read_ram(ram: &[u8]) -> Option<View> {
                 hearing: if hearing.is_finite() && hearing > 0.0 && hearing < 1e5 { hearing } else { 0.0 },
                 awareness,
                 stealth,
+                down,
             });
         }
     }
@@ -378,7 +396,7 @@ pub fn describe(v: &View) -> String {
     for g in &v.guards {
         let (x, y) = v.to_map(g.pos);
         s += &format!(
-            "  guard at ({:.0}, {:.0}) map ({:.0}, {:.0}) look {:.0} deg sight {:.0} half {:.0} deg hearing {:.0} {:?}{}\n",
+            "  guard at ({:.0}, {:.0}) map ({:.0}, {:.0}) look {:.0} deg sight {:.0} half {:.0} deg hearing {:.0} {:?}{}{}\n",
             g.pos[0],
             g.pos[1],
             x,
@@ -388,7 +406,8 @@ pub fn describe(v: &View) -> String {
             g.half.to_degrees(),
             g.hearing,
             g.awareness,
-            if g.stealth { " stealth" } else { "" }
+            if g.stealth { " stealth" } else { "" },
+            if g.down { " down" } else { "" }
         );
     }
     s
@@ -418,7 +437,7 @@ mod tests {
     use super::*;
 
     fn guard() -> Guard {
-        Guard { pos: [0.0, 0.0], y: 0.0, look: 0.0, sight: 1000.0, half: rad(0x200), hearing: 300.0, awareness: Awareness::Calm, stealth: true }
+        Guard { pos: [0.0, 0.0], y: 0.0, look: 0.0, sight: 1000.0, half: rad(0x200), hearing: 300.0, awareness: Awareness::Calm, stealth: true, down: false }
     }
 
     #[test]

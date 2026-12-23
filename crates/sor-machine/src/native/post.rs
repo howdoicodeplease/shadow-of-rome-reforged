@@ -144,7 +144,7 @@ pub fn apply_effect(g: &mut dyn Guest, int: &[u64], _seen: &Seen) -> Option<Buil
     if id != 0 && id < sor_native::post::EFFECT_IDS {
         SEEN.with(|m| m.set(m.get() | 1 << id));
     }
-    if std::env::var_os("SOR_POST_HELPER_WHY").is_some() {
+    if super::env_set!("SOR_POST_HELPER_WHY") {
         eprintln!("post apply_effect id {id} own {:#x} drawn {:#x} module {:#x}", sor_native::post::own(), sor_native::post::drawn(), g.read_u32(wk.wrapping_add(HDR_MODULE)));
     }
     if id == 0 || id >= sor_native::post::EFFECT_IDS || sor_native::post::own() & (1 << id) == 0 {
@@ -308,12 +308,12 @@ thread_local! {
 /// switched off): nothing on the GS path reads what they make then.
 /// `SOR_NATIVE_POST_HELPERS=0` keeps them on the GS.
 fn helper_claims(g: &mut dyn Guest, called: &[(u32, u32)], own_module: u32) -> Vec<std::ops::Range<u32>> {
-    if std::env::var("SOR_NATIVE_POST_HELPERS").is_ok_and(|v| v == "0") {
+    if super::env_is!("SOR_NATIVE_POST_HELPERS", "0") {
         return Vec::new();
     }
     // BASE (1) draws nothing of its own.
     if SEEN.with(|m| m.get()) & !sor_native::post::own() & !(1 << 1) != 0 {
-        if std::env::var_os("SOR_POST_HELPER_WHY").is_some() {
+        if super::env_set!("SOR_POST_HELPER_WHY") {
             eprintln!("post helpers kept on GS: seen {:#x} own {:#x} not owned {:#x}", SEEN.with(|m| m.get()), sor_native::post::own(), SEEN.with(|m| m.get()) & !sor_native::post::own() & !(1 << 1));
         }
         return Vec::new();

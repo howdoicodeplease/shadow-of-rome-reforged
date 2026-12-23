@@ -46,6 +46,12 @@ const SUB_LINE: f32 = 34.0;
 /// Sub-tab type size: largest, and smallest before splitting into two lines.
 const SUB_SIZE: f32 = 19.0;
 const SUB_MIN: f32 = 15.0;
+/// The smallest sub-tab size at `s` pixels per design unit: on a small
+/// screen (a Steam Deck's 1280x800) names go on two lines before their
+/// letters get too small to read there (Valve asks for 9 pixels).
+fn sub_min(s: f32) -> f32 {
+    (13.0 / s.max(0.01)).clamp(SUB_MIN, 20.0)
+}
 /// Gap between sub-tab names.
 const SUB_GAP: f32 = 26.0;
 
@@ -1794,7 +1800,7 @@ impl SettingsMenu {
         let (lk, rk) = self.group_keys_plain();
         let s = self.scale.max(0.01);
         let width = x1 - x0 - key_cap_width(&self.fonts, s, &lk) - key_cap_width(&self.fonts, s, &rk) - 48.0;
-        let need = |ns: &[&str]| ns.iter().map(|n| Canvas::measure(&self.fonts, Face::Cinzel, SUB_MIN * s, &n.to_uppercase()) / s + SUB_GAP).sum::<f32>();
+        let need = |ns: &[&str]| ns.iter().map(|n| Canvas::measure(&self.fonts, Face::Cinzel, sub_min(s) * s, &n.to_uppercase()) / s + SUB_GAP).sum::<f32>();
         if need(&names) <= width {
             return vec![(0..names.len()).collect()];
         }
@@ -3559,7 +3565,7 @@ impl SettingsMenu {
                 let (gx0, gx1) = (sx0 + lkw + 24.0, sx1 - rkw - 24.0);
                 for (ln, idx) in lines.iter().enumerate() {
                     let names: Vec<&str> = idx.iter().map(|&g| group_short(gs[g].1)).collect();
-                    let (size, slots) = tab_layout(f, s, &names, gx1 - gx0, SUB_SIZE, SUB_MIN - 2.0, SUB_GAP);
+                    let (size, slots) = tab_layout(f, s, &names, gx1 - gx0, SUB_SIZE.max(sub_min(s)), SUB_MIN - 2.0, SUB_GAP);
                     let base = SUB_Y + ln as f32 * SUB_LINE + 25.0;
                     for (k, &g) in idx.iter().enumerate() {
                         let (tx, tw) = (gx0 + slots[k].0, slots[k].1);

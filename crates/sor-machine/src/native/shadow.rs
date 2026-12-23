@@ -115,7 +115,7 @@ pub(super) fn planner(g: &mut dyn Guest, int: &[u64], seen: &Seen) -> Option<Bui
     let mut darkness = 64u8;
     let n = g.read_u32(this + MODEL_NUM).min(128);
     let detailed = sor_native::items::shadow_quality() >= 2;
-    if std::env::var_os("SOR_SHADOW_DEBUG").is_some() {
+    if super::env_set!("SOR_SHADOW_DEBUG") {
         let types: Vec<u32> = (0..n).map(|i| g.read_u32(this + i * WORK_SIZE + W_TYPE)).collect();
         eprintln!("shadow planner: {n} works, types {types:?}");
     }
@@ -505,7 +505,7 @@ fn work_casters(
     let parts_num = g.read_u16(model + 0x68) as u32;
     let tag_end = g.read_u32(model + 0x14c) & 0x0fff_ffff;
     if mi == 0 {
-    if std::env::var_os("SOR_SHADOW_DEBUG").is_some() {
+    if super::env_set!("SOR_SHADOW_DEBUG") {
         eprintln!(
             "shadow work {work:#x}: model {model:#x} model2 {model2:#x} attr {attr:#x} id {group} alpha {darkness} parts {num} jnt {jnt} plane {plane:?} dir {dir:?}"
         );
@@ -648,7 +648,7 @@ fn panel_as_planar(g: &mut dyn Guest, seen: &Seen, this: u32, packet: Range<u32>
     let mut unused = Vec::new();
     let mut darkness = 0u8;
     let n = g.read_u32(this + MODEL_NUM).min(128);
-    if std::env::var_os("SOR_SHADOW_DEBUG").is_some() {
+    if super::env_set!("SOR_SHADOW_DEBUG") {
         let types: Vec<u32> = (0..n).map(|i| g.read_u32(this + i * WORK_SIZE + W_TYPE)).collect();
         eprintln!("shadow panel: {n} works, types {types:?}");
     }
@@ -859,7 +859,7 @@ pub(super) fn shadowmap(g: &mut dyn Guest, int: &[u64], seen: &Seen) -> Option<B
         let skip = chains_of(g, std::iter::once(model).chain(extra.iter().copied()), wb);
         claims.extend(static_calls(g, top..end, &skip));
     }
-    if std::env::var_os("SOR_SHADOW_DEBUG").is_some() {
+    if super::env_set!("SOR_SHADOW_DEBUG") {
         eprintln!("shadow map: work {work:#x} type {ty} ground {} dir {dir:?} casters {}", low - MAP_GROUND_BELOW_JOINT, casters.len());
     }
     if casters.is_empty() {

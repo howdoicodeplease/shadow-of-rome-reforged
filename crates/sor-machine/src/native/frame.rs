@@ -127,7 +127,7 @@ fn rect(s: &Sprite, xyoffset: u64) -> Option<[u32; 4]> {
 
 /// After `draw_to_disp(this)` returned.
 pub fn draw_to_disp(g: &mut dyn Guest, int: &[u64], _seen: &Seen) -> Option<Built> {
-    if std::env::var("SOR_NATIVE_FRAME").is_ok_and(|v| v == "0") {
+    if super::env_is!("SOR_NATIVE_FRAME", "0") {
         return None;
     }
     let this = *int.first()? as u32;
@@ -135,7 +135,7 @@ pub fn draw_to_disp(g: &mut dyn Guest, int: &[u64], _seen: &Seen) -> Option<Buil
     // Clears first: they are claimed whether or not the copy is ours.
     let clears: Vec<Built> = CLEAR_PKTS.iter().filter_map(|&at| clear(g, at)).collect();
     fx::push_more(clears);
-    if std::env::var("SOR_NATIVE_FRAME").is_ok_and(|v| v == "clear") {
+    if super::env_is!("SOR_NATIVE_FRAME", "clear") {
         return None;
     }
     copy(g, top)

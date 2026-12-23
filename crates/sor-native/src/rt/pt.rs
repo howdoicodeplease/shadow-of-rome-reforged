@@ -228,6 +228,8 @@ pub struct PtFrameInput<'a> {
     /// The area's own real lights, when it has them ([`super::relight`]).
     pub room: Option<super::relight::AreaLight>,
     pub reset_history: bool,
+    /// An in-between frame, drawn again between two game frames.
+    pub between: bool,
 }
 
 /// What the path tracer leaves for DLSS Ray Reconstruction (or any other
@@ -251,6 +253,12 @@ pub struct PtViewOutputs {
     pub diffuse_illumination: Image,
     /// `Rgba16Float`, demodulated specular illumination.
     pub specular_illumination: Image,
+    /// `R32Float`: world distance from the surface to what its reflection
+    /// shows (the chosen reflection path's first hit), 0 on rough surfaces
+    /// (no reflection rays) and where nothing was drawn. Ray Reconstruction
+    /// moves reflections by it: without it, reflections on moving or turning
+    /// shiny surfaces follow the surface and smear or crawl.
+    pub specular_hit_distance: Image,
     /// `Rgba16Float`, the denoised (or accepted) colour the composite uses.
     pub final_color: Image,
 }
@@ -336,6 +344,11 @@ const FLAG2_DI_EXACT: u32 = 1;
 const FLAG2_SHARC_LEAN: u32 = 2;
 const FLAG2_GI_QUARTER: u32 = 4;
 const FLAG2_GI_QUAD: u32 = 8;
+/// An in-between frame that keeps last frame's bounce samples
+/// (`gi_between_keep`).
+const FLAG2_GI_KEEP: u32 = 16;
+/// Bits 8-9: the turn of the frames that trace new bounce samples.
+const FLAG2_GI_TURN: u32 = 8;
 
 /// The path tracer's cheaper methods, on by default; `NAME=0` turns one off
 /// for comparison:
@@ -362,6 +375,15 @@ fn flags2() -> u32 {
         }
         f
     })
+}
+
+/// `SOR_PT_GI_BETWEEN` (on by default): in-between frames trace no new
+/// bounce samples where last frame's can be kept, so they cost less and more
+/// of them fit; the game frames trace as many as without in-betweens. `=0`:
+/// in-between frames trace like game frames.
+fn gi_between_keep() -> bool {
+    static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENV.get_or_init(|| std::env::var("SOR_PT_GI_BETWEEN").map_or(true, |v| v.trim() != "0"))
 }
 
 /// F1 > Display > "Bounce light rays" (path tracing): Half per frame (on)
@@ -646,6 +668,8 @@ struct Targets {
     diff_illum: Image,
     gi_irr: Image,
     spec_illum: Image,
+    /// Distance to the reflected surface (DLSS Ray Reconstruction).
+    spec_hit: Image,
     color: Image,
     /// The own denoiser's history and filter images: made on its first
     /// use, dropped while DLSS Ray Reconstruction denoises (80 bytes per
@@ -708,6 +732,7 @@ impl Targets {
             diff_illum: t("pt diffuse illumination", Rgba16Float),
             gi_irr: t("pt indirect diffuse", Rgba16Float),
             spec_illum: t("pt specular illumination", Rgba16Float),
+            spec_hit: t("pt specular hit distance", R32Float),
             color: t("pt noisy colour", Rgba16Float),
             dn: None,
             final_color: t("pt final colour", Rgba16Float),
@@ -725,6 +750,7 @@ impl Targets {
             self.diff_illum,
             self.gi_irr,
             self.spec_illum,
+            self.spec_hit,
             self.color,
             self.final_color,
         ];
@@ -770,6 +796,10 @@ pub struct PtView {
     sharc_resolve: Pipeline,
     sharc_clear: bool,
     frame_index: u32,
+    /// Frames that traced new bounce samples (`FLAG2_GI_TURN`): counted
+    /// apart, or with an in-between after every game frame the same half of
+    /// the picture would trace every time.
+    gi_turn: u32,
     fresh: bool,
     /// Parity of the frame the last [`PtView::render`] recorded.
     cur: usize,
@@ -836,6 +866,7 @@ impl PtView {
             sharc_resolve: gpu.compute_pipeline("pt sharc resolve", &sources::sharc(), "sharc_resolve"),
             sharc_clear: true,
             frame_index: 0,
+            gi_turn: 0,
             fresh: true,
             cur: 0,
             rendered: false,
@@ -895,6 +926,7 @@ impl PtView {
             linear_depth: t.lin_depth,
             diffuse_illumination: t.diff_illum,
             specular_illumination: t.spec_illum,
+            specular_hit_distance: t.spec_hit,
             final_color: t.final_color,
         }
     }
@@ -916,6 +948,7 @@ impl PtView {
         let s = self.settings;
         let reset = input.reset_history || self.fresh;
         self.was_reset = reset;
+        let gi_keep = input.between && s.restir && gi_between_keep();
         let cur = (self.frame_index & 1) as usize;
         let prev = cur ^ 1;
 
@@ -968,7 +1001,8 @@ impl PtView {
             misc: [s.firefly_clamp.max(0.01), s.history.max(1.0), s.exposure, s.max_distance],
             counts3: {
                 let scale = s.skin_sss * [0.0, 1.0, 3.0][skin_sss() as usize];
-                [dirs, (scale > 0.0) as u32, (scale * 1000.0).round() as u32, flags2()]
+                let keep = if gi_keep { FLAG2_GI_KEEP } else { 0 };
+                [dirs, (scale > 0.0) as u32, (scale * 1000.0).round() as u32, flags2() | keep | (self.gi_turn & 3) << FLAG2_GI_TURN]
             },
         };
         gpu.write_buffer(self.params_buf, 0, bytemuck::bytes_of(&params));
@@ -1065,6 +1099,7 @@ impl PtView {
             w(23, tg.sp_a[cur]),
             w(24, tg.sp_b[cur]),
             w(25, tg.sp_c[cur]),
+            w(26, tg.spec_hit),
         ]);
         gpu.dispatch(self.spec, &b, groups);
         gpu.end_timer();
@@ -1073,6 +1108,9 @@ impl PtView {
         self.rendered = true;
         self.motion = Some(input.motion);
         self.frame_index = self.frame_index.wrapping_add(1);
+        if !gi_keep {
+            self.gi_turn = self.gi_turn.wrapping_add(1);
+        }
         self.fresh = false;
     }
 

@@ -172,6 +172,8 @@ struct Gpu {
     title_low_ui: crate::ui::UiPass,
     /// The PC pause menu (`pause_screen`).
     pause_ui: crate::ui::UiPass,
+    /// The travel map (`travel_map`; its list card goes to `ui`).
+    travel_ui: crate::ui::UiPass,
     title_press_ui: crate::ui::UiPass,
 }
 
@@ -390,6 +392,9 @@ struct Game {
     early_done: bool,
     /// Pointer position (window pixels), for the travel map.
     travel_pointer: (f32, f32),
+    /// Gladiator's Trial's pick card is up and has the pointer; true if the
+    /// mouse goes back to the camera after it.
+    card_mouse: Option<bool>,
     ui_shown: UiShown,
     /// After the settings menu closes, the pad stays neutral until every
     /// button is let go, so the key that closed it does not reach the game.
@@ -478,6 +483,8 @@ struct Game {
     painter: Option<crate::overlay_paint::Painter>,
     /// What the last present showed (`present_pace`).
     presented: Presented,
+    /// When a minimised window was last tried again.
+    minimised_look: Option<Instant>,
     /// Main-loop time per window redraw by phase (`RedrawProf`), printed
     /// every 10 s next to the timing line.
     rprof: RedrawProf,
@@ -794,6 +801,7 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         hub_since: None,
         early_done: false,
         travel_pointer: (0.0, 0.0),
+        card_mouse: None,
         ui_shown: UiShown::Nothing,
         hold_pad: false,
         options_from_pause: false,
@@ -838,6 +846,7 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         marker_painted: Instant::now(),
         painter: crate::overlay_paint::Painter::new(),
         presented: Presented { gen: 0, shown: None, at: Instant::now() },
+        minimised_look: None,
         rprof: RedrawProf::default(),
         look_locked: false,
         look_delta: LookDelta::default(),
@@ -1037,6 +1046,7 @@ impl Game {
         let title_back_ui = crate::ui::UiPass::new(&device, config.format);
         let title_low_ui = crate::ui::UiPass::new(&device, config.format);
         let pause_ui = crate::ui::UiPass::new(&device, config.format);
+        let travel_ui = crate::ui::UiPass::new(&device, config.format);
         let title_press_ui = crate::ui::UiPass::new(&device, config.format);
         crate::bootlog::mark("overlay and menu passes made");
         let mut renderer = Renderer::with_device(device, queue, settings);
@@ -1192,6 +1202,7 @@ impl Game {
             title_back_ui,
             title_low_ui,
             pause_ui,
+            travel_ui,
             title_press_ui,
             coop_at: None,
             coop_fonts: crate::ui::Fonts::new(),
@@ -2168,6 +2179,11 @@ impl Game {
                         pad.buttons |= b;
                     }
                 }
+                for &(from, to, x) in &t.turns {
+                    if (from..to).contains(&f) {
+                        pad.sticks[0] = x;
+                    }
+                }
             }
             // Modern menu buttons: Circle backs out (the game's Triangle)
             // and only Cross confirms.
@@ -2413,7 +2429,16 @@ impl Game {
             // never the title list's underneath.
             let more_open = self.coop_menu.as_ref().is_some_and(|c| c.open);
             let lobby = lobby_up_of(self.online.as_ref(), &self.lobby_ui);
-            self.menus.browser_overlay = self.browser.active || self.start_card.active() || more_open || lobby;
+            self.menus.browser_overlay = self.browser.active || self.start_card.active() || more_open || lobby || self.card_mouse.is_some();
+            // The Trial's pick card: a free pointer while it is up, and the
+            // mouse back to the camera when the fight goes on.
+            let picking = self.coop_menu.as_ref().is_some_and(|c| c.trial_picking());
+            if picking && self.card_mouse.is_none() {
+                self.card_mouse = Some(self.controls.captured);
+                release_capture |= self.controls.captured;
+            } else if !picking && self.card_mouse.take() == Some(true) {
+                maker_capture = true;
+            }
             if (self.browser.active || lobby) && self.controls.captured {
                 // The list is used with a free pointer.
                 release_capture = true;
@@ -3284,7 +3309,7 @@ impl Game {
             .map(|m| (m.size().width, m.size().height))
             .unwrap_or((gpu.config.width, gpu.config.height));
         let modes: Vec<(u32, u32)> = monitor
-            .map(|m| m.video_modes().map(|v| (v.size().width, v.size().height)).collect())
+            .map(|m| crate::display::fullscreen_sizes(&m))
             .unwrap_or_default();
         self.settings.window = Some(gpu.window.clone());
         self.settings.show(modes, desktop, embedded, tab);
@@ -3816,8 +3841,20 @@ impl Game {
         // A trip picked on the travel map: the map stays up (no loading
         // card) until the place picked is on screen.
         if self.travel_menu.travelling() {
-            let left = self.boot.machine().is_some_and(|m| !sor_machine::transition::travel(m).in_area);
-            self.travel_menu.trip_update(left, playing && !self.travel.hiding() && !self.travel_hold);
+            // Left = out of the old area behind a full fade (not the tick
+            // or two between leaving and the fade starting).
+            let left = self.boot.machine().is_some_and(|m| {
+                let t = sor_machine::transition::travel(m);
+                !t.in_area && t.covered
+            });
+            // The map goes as soon as the game shows anything of its own
+            // again: play, a page or screen fading in (a story page with
+            // NEXT), or a movie; never while a fade still covers the load.
+            let showing = self.boot.machine().is_some_and(|m| {
+                let t = sor_machine::transition::travel(m);
+                t.movie || (!t.covered && !t.darkening)
+            });
+            self.travel_menu.trip_update(left, (playing || showing) && !self.travel.hiding() && !self.travel_hold);
         }
         // An area change takes a couple of seconds of game time (~135
         // ticks measured, fewer seen with fast transitions). A loading
@@ -3876,6 +3913,17 @@ impl Game {
             if tab != self.settings.game_tab {
                 self.settings.game_tab = tab;
                 self.ui_shown = UiShown::Nothing;
+            }
+        }
+        if matches!(want, UiShown::Travel(..)) {
+            let hints = Self::travel_hints(self.device, self.controls.circle_back);
+            for p in self.travel_menu.poll(w, h, hints) {
+                let g = p.geom;
+                gpu.travel_ui.upload_part(&gpu.rt.device, &gpu.rt.queue, (g.cw, g.ch), p.rect, &p.bytes, g.x0, g.y0);
+            }
+            if self.travel_menu.on_map() {
+                self.ui_shown = want;
+                return;
             }
         }
         if want == self.ui_shown
@@ -4089,7 +4137,16 @@ impl Game {
                 // area change); this one goes nowhere, but is made whole.
                 let held = r.hold_picture;
                 r.hold_picture = held && !crate::area_ahead::new_changes();
+                r.untimed_replay = between_retry();
+                let take = crate::load_warm::textures();
+                if take {
+                    r.warm_replay_begin();
+                }
                 let p = r.replay(1.0);
+                if take {
+                    r.warm_replay_end();
+                }
+                r.untimed_replay = false;
                 r.hold_picture = held;
                 // Nothing is presented, so nothing else waits for the GPU:
                 // without this the hidden replays ran far ahead of it and
@@ -4106,6 +4163,7 @@ impl Game {
         self.inbetween.set_budget(between_budget());
         self.inbetween.set_guard(between_guard());
         self.inbetween.set_space(between_space());
+        self.inbetween.set_retry(between_retry());
         let tx = gpu.replay_tx.clone();
         let idle = gpu.rt.pending() == 0;
         let want = if gpu.free_now {
@@ -4168,7 +4226,11 @@ impl Game {
         let budget = std::time::Duration::from_millis(if new { 12 } else { 8 });
         let start = if new { Instant::now() } else { redraw };
         let mut n = 0;
-        while n < 600 && start.elapsed() < budget {
+        // At least one look at the area change every redraw: on a slow
+        // machine the redraw's own ticks use up the old way's budget, and
+        // the held picture stayed while the next area played on.
+        let mut first = true;
+        while n < 600 && (std::mem::take(&mut first) || start.elapsed() < budget) {
             let Some((t, area)) = self.boot.machine().map(|m| (sor_machine::transition::travel(m), sor_machine::exits::here(m))) else { break };
             let was = self.travel.active;
             if !self.travel.step(self.display.seamless_travel, t) {
@@ -4632,6 +4694,16 @@ impl Game {
             gpu::CurrentSurfaceTexture::Success(f)
             | gpu::CurrentSurfaceTexture::Suboptimal(f) => f,
             gpu::CurrentSurfaceTexture::Outdated | gpu::CurrentSurfaceTexture::Lost => {
+                // A minimised window (0x0) stays out of date: look now and
+                // then (each look waits for the GPU), not at every redraw.
+                // Its next size comes as `Resized`, which acts at once.
+                let s = gpu.window.inner_size();
+                if s.width == 0 || s.height == 0 {
+                    if self.minimised_look.is_some_and(|t| t.elapsed().as_millis() < 100) {
+                        return;
+                    }
+                    self.minimised_look = Some(Instant::now());
+                }
                 gpu.surface.configure(&gpu.rt.device, &gpu.config);
                 return;
             }
@@ -4704,6 +4776,7 @@ impl Game {
             Vec::new()
         };
         let ui_shown = self.ui_shown;
+        let (travel_map, travel_ready) = (self.travel_menu.on_map(), self.travel_menu.map_ready());
         let diff_shown = self.diff_shown;
         // The PC title draws the co-op line itself.
         let coop_menu_shown = self.coop_menu_shown
@@ -4858,7 +4931,11 @@ impl Game {
                 }
                 UiShown::Travel(..) => {
                     let size = (gpu.config.width, gpu.config.height);
-                    gpu.ui.draw(&gpu.rt.queue, &mut enc, &view, size, 0.5);
+                    if !travel_map {
+                        gpu.ui.draw(&gpu.rt.queue, &mut enc, &view, size, 0.5);
+                    } else if travel_ready {
+                        gpu.travel_ui.draw(&gpu.rt.queue, &mut enc, &view, size, 0.5);
+                    }
                 }
                 UiShown::Nothing => {}
             }
@@ -5225,6 +5302,13 @@ impl ApplicationHandler for Game {
                     // Starting: clicks wait until the game is in.
                     return;
                 }
+                // The Trial's pick card: a left click takes the card under it.
+                if self.card_mouse.is_some() {
+                    if pressed && button == MouseButton::Left {
+                        self.menus.click();
+                    }
+                    return;
+                }
                 if self.browser.active {
                     if pressed && button == MouseButton::Left {
                         self.menus.click();
@@ -5302,6 +5386,8 @@ impl ApplicationHandler for Game {
             }
             WindowEvent::Focused(false) => {
                 self.set_capture(false);
+                // Away from the game: the pointer stays free after a card.
+                self.card_mouse = self.card_mouse.map(|_| false);
                 self.controls.clear();
                 self.modern_focus(false);
             }
@@ -5452,6 +5538,14 @@ fn present_pace() -> bool {
 fn between_guard() -> bool {
     static G: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *G.get_or_init(|| std::env::var("SOR_BETWEEN_GUARD").map_or(true, |v| v.trim() != "0"))
+}
+
+/// `SOR_BETWEEN_RETRY` (on by default): in-betweens refused for what they
+/// cost when last drawn are tried again (`Inbetween::set_retry`), and a load
+/// warm-up's hidden replays do not count as their cost. `=0`: the old way.
+fn between_retry() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOR_BETWEEN_RETRY").map_or(true, |v| v.trim() != "0"))
 }
 
 /// `SOR_BETWEEN_BUDGET` (on by default): free-timing in-between frames
@@ -5651,6 +5745,10 @@ struct PerfTest {
     /// `SOR_PERF_PRESS=FRAME:HEXBUTTONS[,...]`: pad 1 buttons (libpad bits,
     /// 800 = Start) held for 6 game frames from FRAME after the load.
     presses: Vec<(u64, u16)>,
+    /// `SOR_PERF_TURN=FROM:TO:HEX[,...]`: pad 1's right stick held sideways
+    /// at HEX (00 = left, 80 = middle, ff = right) from game frame FROM to TO
+    /// after the load: what comes into view when the camera turns.
+    turns: Vec<(u64, u64, u8)>,
 }
 
 impl PerfTest {
@@ -5658,7 +5756,7 @@ impl PerfTest {
         let v = std::env::var("SOR_PERF_TEST").ok()?;
         let (path, secs) = v.rsplit_once(',').unwrap_or((&v, "30"));
         let shots = std::env::var("SOR_PERF_SHOTS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
-        Some(PerfTest { snapshot: path.into(), seconds: secs.trim().parse().unwrap_or(30.0), phase: 0, since: std::time::Instant::now(), shots, shot_n: 0, shot_last: 0, shot_src: "", shot_frame: std::env::var("SOR_PERF_SHOT_FRAME").ok().and_then(|v| v.trim().parse().ok()), start_frame: 0, presses: perf_presses() })
+        Some(PerfTest { snapshot: path.into(), seconds: secs.trim().parse().unwrap_or(30.0), phase: 0, since: std::time::Instant::now(), shots, shot_n: 0, shot_last: 0, shot_src: "", shot_frame: std::env::var("SOR_PERF_SHOT_FRAME").ok().and_then(|v| v.trim().parse().ok()), start_frame: 0, presses: perf_presses(), turns: perf_turns(std::env::var("SOR_PERF_TURN").ok().as_deref()) })
     }
 }
 
@@ -5685,6 +5783,18 @@ fn perf_presses() -> Vec<(u64, u16)> {
         .filter_map(|p| {
             let (f, b) = p.trim().split_once(':')?;
             Some((f.trim().parse().ok()?, u16::from_str_radix(b.trim(), 16).ok()?))
+        })
+        .collect()
+}
+
+/// `SOR_PERF_TURN` (see `PerfTest::turns`).
+fn perf_turns(v: Option<&str>) -> Vec<(u64, u64, u8)> {
+    v.unwrap_or_default()
+        .split(',')
+        .filter_map(|p| {
+            let mut f = p.trim().split(':');
+            let (from, to, x) = (f.next()?.trim().parse().ok()?, f.next()?.trim().parse().ok()?, u8::from_str_radix(f.next()?.trim(), 16).ok()?);
+            (from < to && f.next().is_none()).then_some((from, to, x))
         })
         .collect()
 }

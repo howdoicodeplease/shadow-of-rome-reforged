@@ -38,6 +38,7 @@ mod native_gs;
 pub mod native_vk;
 mod prof;
 mod native_frame;
+mod movie_caption;
 mod native_movie;
 mod native_post;
 mod post_color;
@@ -104,6 +105,7 @@ pub fn fsr_available() -> bool {
 pub fn xess_available() -> bool {
     sor_upscale::xess::available()
 }
+mod read_out;
 mod replay;
 mod pc_frame;
 pub use pc_frame::pc_frame_text;
@@ -114,7 +116,7 @@ mod vr;
 pub use framegen::{FgFrame, FgImage, FgSlot};
 pub use vr::{split_rects, split_views, SplitView, VrEye, VrFovea, VrShown, VrTargets, VrView};
 mod gpu_prof;
-pub use gpu_prof::{gpu_frame_ms, gpu_profile_text};
+pub use gpu_prof::{forget_between_gpu_ms, gpu_frame_ms, gpu_profile_text};
 pub mod post;
 
 pub use thread::RenderThread;
@@ -805,8 +807,8 @@ pub struct Renderer {
     /// GS read-out size of the last presented picture; with an output set,
     /// the scale follows it so the picture stays 1:1 with the screen.
     display: (u32, u32),
-    /// A new read-out size and how many presents in a row it has been seen.
-    display_next: ((u32, u32), u32),
+    /// Decides when a new read-out size is followed.
+    display_next: read_out::ReadOut,
     /// Next frame to print `stats` at (SOR_RENDER_STATS).
     stats_next: u64,
     /// Textures for the presented picture, least recently drawn first.
@@ -823,6 +825,9 @@ pub struct Renderer {
     /// for reuse (`set_mem_return`).
     mem_back: Option<std::sync::mpsc::SyncSender<Box<LocalMemory>>>,
     pub hold_picture: bool,
+    /// A replay nobody sees (a load warm-up): its GPU time does not count as
+    /// an in-between frame's (`gpu_frame_ms`).
+    pub untimed_replay: bool,
     /// Game frames dropped by `execute_light`.
     light_frames: u64,
     /// Wide screens: which frames have 3D, for the 2D shape fix.
@@ -1349,11 +1354,12 @@ impl Renderer {
             out: Vec::new(),
             out_full_logged: false,
             mem_back: None,
+            untimed_replay: false,
             hold_picture: false,
             light_frames: 0,
             wide: wide::WideState::default(),
             stats_next: 0,
-            display_next: ((0, 0), 0),
+            display_next: read_out::ReadOut::default(),
         };
         r.rt_apply();
         // SOR_AA=off|taa|dlss|fsr|xess|fsr1: anti-aliasing for headless runs and tests.
@@ -1870,6 +1876,9 @@ impl Renderer {
         }
         // The HUD's draws, for its own layer.
         let hud = if self.ui.on { ui_layer::split(cmds, &self.ui.displayed, &|c| self.native_mark(c)) } else { Vec::new() };
+        if let Some(l) = cmds.iter().rev().find_map(|c| self.copy_lines(c)) {
+            self.ui.lines = l;
+        }
         // The debug tools name HUD draws even with the UI layer off.
         let hud_dbg = if self.draw_debug.is_some() && !self.ui.on {
             ui_layer::split(cmds, &self.ui.displayed, &|c| self.native_mark(c))
@@ -2045,6 +2054,14 @@ impl Renderer {
                         Some(x) => {
                             lifted = x;
                             &lifted
+                        }
+                        None => d,
+                    };
+                    let reached;
+                    let d = match self.ui.lines.filter(|_| self.ui.route).and_then(|l| ui_layer::reach_bottom(d, l)) {
+                        Some(x) => {
+                            reached = x;
+                            &reached
                         }
                         None => d,
                     };
@@ -4355,12 +4372,14 @@ impl Renderer {
         let floor_of = |i: usize| -> &gpu::TextureView {
             match (&up, &self.hud2d) {
                 (None, Some(h)) => h.floor(self.ui.view(key_of(i))),
+                (Some(upscale::PresentUp { bounds: Some((m, _)), .. }), _) => m,
                 _ => &self.no_floor.1,
             }
         };
         let ceiling_of = |i: usize| -> &gpu::TextureView {
             match (&up, &self.hud2d) {
                 (None, Some(h)) => h.ceiling(self.ui.view(key_of(i))),
+                (Some(upscale::PresentUp { bounds: Some((_, mc)), .. }), _) => mc,
                 _ => &self.no_ceiling.1,
             }
         };
@@ -4571,18 +4590,9 @@ impl Renderer {
         self.upscale_ratio_update();
         // A new read-out size (a mode change) refits the scale; it takes
         // effect from the next frame.
-        // Only once it has held for half a second: a game that flips the
-        // read-out size every frame must not drop every buffer every frame.
-        if (w, h) == self.display {
-            self.display_next.1 = 0;
-        } else if (w, h) == self.display_next.0 {
-            self.display_next.1 += 1;
-            if self.display_next.1 >= 30 {
-                self.display = (w, h);
-                self.refit();
-            }
-        } else {
-            self.display_next = ((w, h), 1);
+        if self.display_next.seen((w, h), self.display, sor_native::warm::area_changes(), sor_native::warm::area_frames()) {
+            self.display = (w, h);
+            self.refit();
         }
         Some(out)
     }
@@ -4647,14 +4657,19 @@ impl Renderer {
         let presents = self.movie_now();
         // Another picture over the whole buffer (not a clear or a fade to
         // black: the subtitles fading out over it keep the movie's framing).
-        let covers =
-            ui_layer::full_screen(d) && !d.state.abe && d.state.tme && !self.samples_target(d);
+        let full = ui_layer::full_screen(d);
+        let picture = full && d.state.tme && !self.samples_target(d);
+        let (see_through, clears) = (d.state.abe, full && !d.state.tme && !d.state.abe);
         let Some(m) = self.movie.as_mut().filter(|m| m.active(presents)) else {
             return;
         };
         let st = &d.state;
-        if covers && st.frame.fbw() == m.fbw {
-            m.covered = true;
+        if st.frame.fbw() == m.fbw {
+            if clears {
+                m.cleared = Some(presents);
+            } else if picture {
+                m.picture_over(see_through, presents);
+            }
         }
         if !st.tme || st.frame.fbw() != m.fbw || ui_layer::full_screen(d) {
             return;
@@ -4720,6 +4735,7 @@ impl Renderer {
                     seen: now,
                     bottom: cy0 + ch,
                     covered: false,
+                    cleared: None,
                     ..m
                 },
                 _ => Movie {
@@ -4729,6 +4745,7 @@ impl Renderer {
                     seen: now,
                     bottom: cy0 + ch,
                     covered: false,
+                    cleared: None,
                 },
             });
         }
@@ -4800,14 +4817,14 @@ impl Renderer {
     /// already held is kept as it is: the id is the texels' hash, and the
     /// crowd sends each again every 10 s for replays.
     /// `SOR_CROWD_RESEND_SPREAD=0`: replaced each time (the old way).
-    fn hold_textures(&mut self, textures: &mut Vec<sor_native::crowd::Texture>) {
+    fn hold_textures(&mut self, textures: &mut Vec<std::sync::Arc<sor_native::crowd::Texture>>) {
         static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let keep = *KEEP.get_or_init(|| std::env::var("SOR_CROWD_RESEND_SPREAD").map_or(true, |v| v.trim() != "0"));
         for t in textures.drain(..) {
             if keep && self.scene.held.contains_key(&t.id) {
                 continue;
             }
-            self.scene.held.insert(t.id, std::sync::Arc::new(t));
+            self.scene.held.insert(t.id, t);
         }
     }
 
@@ -4858,6 +4875,31 @@ impl Renderer {
 
     /// The frame's commands with each native 2D list's draws after its
     /// mark (see `native_ui`); `None` when the frame has none.
+    /// For the copy into the buffer on screen, whether it stretches the
+    /// picture down (`UiLayers::lines`); `None` for anything else (the
+    /// reflections copy the picture too, into buffers of their own).
+    fn copy_lines(&self, c: &Command) -> Option<Option<[f32; 2]>> {
+        let (from, to) = match c {
+            Command::Draw(d) => {
+                let l = Self::pc_gs_copy_layout(d).filter(|l| self.ui.displayed.contains(&l.shown))?;
+                (l.size[1] as f32, l.size[1] as f32 / l.stretch[1])
+            }
+            Command::Native { ctx, .. } if self.ui.displayed.contains(&tkey(ctx.frame.fbp(), ctx.frame.fbw())) => match self.pc_item(c) {
+                Some(sor_native::Item::Frame(op)) if !op.inner => match op.kind {
+                    sor_native::items::FrameOpKind::Copy { stretch, .. } if op.rect[0] == 0 && op.rect[1] == 0 && op.rect[2] >= 256 && op.rect[3] >= 128 => {
+                        let to = op.rect[3] as f32;
+                        let k = stretch.map_or(1.0, |st| st.affine()[1][1] as f32);
+                        ((to * k).round(), to)
+                    }
+                    _ => return None,
+                },
+                _ => return None,
+            },
+            _ => return None,
+        };
+        Some((to > from + 0.5).then_some([from, to.round()]))
+    }
+
     /// What a native item means for finding the HUD (`ui_layer::split`).
     fn native_mark(&self, c: &Command) -> Option<ui_layer::NativeMark> {
         use sor_native::items::FrameOpKind;
@@ -5598,6 +5640,8 @@ struct Movie {
     /// the fade out of its last frame (and of its subtitles) does not drop
     /// to 4:3.
     covered: bool,
+    /// The game frame the whole buffer was last cleared in since then.
+    cleared: Option<u64>,
 }
 
 /// Game frames a stopped movie keeps its framing while its last frame is
@@ -5607,6 +5651,27 @@ const MOVIE_HOLD: u64 = 240;
 impl Movie {
     fn active(&self, now: u64) -> bool {
         now <= self.seen + 3 || (!self.covered && now <= self.seen + MOVIE_HOLD)
+    }
+
+    /// Another picture drawn over the whole buffer. One that is still fading
+    /// in is see-through: it covers the movie only when the buffer was
+    /// cleared before it in the same frame, so nothing of the movie is left
+    /// under it. (The story page after a movie, "The Ides Of March", faded
+    /// in with the movie's zoom and jumped to its own size once opaque.)
+    fn picture_over(&mut self, see_through: bool, now: u64) {
+        if !see_through || self.cleared == Some(now) {
+            self.covered = true;
+        }
+    }
+
+    /// A native clear of `rect` in a buffer `fbw` wide, keeping the pixel
+    /// bits in `mask`.
+    fn native_clear(&mut self, rect: [u32; 4], fbw: u32, mask: u32, now: u64) {
+        let w = fbw.max(1) * 64;
+        let whole = rect[0] <= w / 20 && rect[2] * 20 >= w * 19 && rect[1] <= 8 && rect[3].saturating_sub(rect[1]) * 5 >= w * 2;
+        if whole && fbw == self.fbw && mask & 0xff_ffff == 0 {
+            self.cleared = Some(now);
+        }
     }
 }
 
@@ -6049,6 +6114,7 @@ mod movie_tests {
             seen: 100,
             bottom: 224,
             covered: false,
+            cleared: None,
         };
         assert!(m.active(103));
         assert!(m.active(150));
@@ -6056,6 +6122,41 @@ mod movie_tests {
         m.covered = true;
         assert!(m.active(103));
         assert!(!m.active(104));
+    }
+
+    #[test]
+    fn a_page_fading_in_ends_a_stopped_movies_framing() {
+        let m = Movie {
+            rect: [0, 32, 512, 192],
+            fbw: 8,
+            over: None,
+            seen: 100,
+            bottom: 224,
+            covered: false,
+            cleared: None,
+        };
+        // Over the movie's last frame (not cleared, or in an older frame):
+        // the movie still shows through.
+        let mut a = m;
+        a.picture_over(true, 110);
+        assert!(a.active(110));
+        a.native_clear([0, 0, 512, 224], 8, 0, 110);
+        a.picture_over(true, 111);
+        assert!(a.active(111));
+        // Over a cleared screen, or opaque.
+        a.native_clear([0, 0, 512, 224], 8, 0, 112);
+        a.picture_over(true, 112);
+        assert!(!a.active(112));
+        let mut b = m;
+        b.picture_over(false, 110);
+        assert!(!b.active(110));
+        // Clears that leave the movie: another buffer, a part, depth only.
+        for (r, fbw, mask) in [([0, 0, 512, 224], 4, 0), ([0, 0, 512, 32], 8, 0), ([0, 0, 512, 224], 8, u32::MAX)] {
+            let mut c = m;
+            c.native_clear(r, fbw, mask, 110);
+            c.picture_over(true, 110);
+            assert!(c.active(110));
+        }
     }
 }
 

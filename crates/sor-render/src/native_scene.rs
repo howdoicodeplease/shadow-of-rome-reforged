@@ -502,6 +502,23 @@ impl Renderer {
         be
     }
 
+    /// Before a load warm-up's hidden replay: takes the textures and
+    /// detailed meshes the helper threads finished since the last one. Only
+    /// the end of a game frame took them, and a warm-up holds the game: the
+    /// pack textures' last step (parallax, material and ray tracing maps)
+    /// then ran in the first second of play, a few milliseconds a frame.
+    pub fn warm_replay_begin(&mut self) {
+        self.hd_take_finished();
+        self.scene.tex_prep.pump(self.frame);
+    }
+
+    /// After it: tells the warm-up whether the helpers still work on
+    /// something the replay asked for (or that waits to be drawn).
+    pub fn warm_replay_end(&mut self) {
+        let busy = self.scene.tex_prep.busy() > 0 || self.scene.hd_loader.busy() > 0;
+        sor_native::warm::set_pending(sor_native::warm::PREPARING, busy);
+    }
+
     /// End of a frame: textures not drawn for a while are dropped, history
     /// moves on.
     pub(crate) fn native_end_frame(&mut self) {

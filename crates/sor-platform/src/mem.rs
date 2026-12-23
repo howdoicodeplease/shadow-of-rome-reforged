@@ -23,6 +23,10 @@ pub trait GuestMem {
         self.read_bytes(addr, &mut b);
         u64::from_le_bytes(b)
     }
+    /// Two words in a row (a DMA tag).
+    fn read_qw(&mut self, addr: u32) -> [u64; 2] {
+        [self.read_u64(addr), self.read_u64(addr.wrapping_add(8))]
+    }
     fn write_u16(&mut self, addr: u32, v: u16) {
         self.write_bytes(addr, &v.to_le_bytes());
     }
@@ -36,6 +40,12 @@ pub trait GuestMem {
         for (i, b) in out.iter_mut().enumerate() {
             *b = self.read_u8(addr.wrapping_add(i as u32));
         }
+    }
+    /// Adds the `n` bytes at `addr` to `out`.
+    fn append_bytes(&mut self, addr: u32, n: usize, out: &mut Vec<u8>) {
+        let start = out.len();
+        out.resize(start + n, 0);
+        self.read_bytes(addr, &mut out[start..]);
     }
     fn write_bytes(&mut self, addr: u32, data: &[u8]) {
         for (i, b) in data.iter().enumerate() {

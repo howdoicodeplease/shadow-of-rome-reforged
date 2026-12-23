@@ -951,12 +951,18 @@ fn paint(f: &Fonts, w: u32, h: u32, v: &View, form: Option<&Form>, cursor: Row, 
             c.text(f, Face::Belleza, hf * 0.019, lx, hf * 0.86, "T: chat", OFF);
         }
     }
-    let hint = if v.starting {
-        "Circle / Esc: leave"
+    let hint = if v.starting { ["", "Circle / Esc: leave"] } else { ["Up / Down: choose   Left / Right: change", "Cross / Enter: select   Circle / Esc: leave"] };
+    let line = hint.join("   ");
+    let line = line.trim_start();
+    // On 16:10 and narrower the one line would run into the mode's text.
+    let room = cx - Canvas::measure(f, Face::Belleza, bs, &blurb) / 2.0 - hf * 0.02 - lx;
+    if v.starting || Canvas::measure(f, Face::Belleza, hf * 0.019, line) <= room {
+        c.text(f, Face::Belleza, hf * 0.019, lx, hf * 0.89, line, OFF);
     } else {
-        "Up / Down: choose   Left / Right: change   Cross / Enter: select   Circle / Esc: leave"
-    };
-    c.text(f, Face::Belleza, hf * 0.019, lx, hf * 0.89, hint, OFF);
+        for (i, t) in hint.iter().enumerate() {
+            c.text(f, Face::Belleza, hf * 0.019, lx, hf * (0.89 + 0.027 * i as f32), t, OFF);
+        }
+    }
     c
 }
 

@@ -75,6 +75,13 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+impl Error {
+    /// The window's swapchain no longer fits the window: make it again.
+    pub fn out_of_date(&self) -> bool {
+        matches!(self, Error::Vk(_, vk::Result::ERROR_OUT_OF_DATE_KHR))
+    }
+}
+
 pub type Result<T> = std::result::Result<T, Error>;
 
 pub(crate) trait VkCtx<T> {

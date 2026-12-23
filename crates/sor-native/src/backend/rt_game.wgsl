@@ -137,6 +137,10 @@ fn pre_targets(i: PreOut) -> PreTargets {
     } else if dot(n, pf.eye.xyz - i.world) < 0.0 {
         n = -n;
     }
+    if pd.cut.z > 0.0 {
+        // People in the level mesh: see `rt/people.rs`.
+        n = normalize(vec3<f32>(0.0, 1.0, 0.0) + n * pd.cut.w);
+    }
     // Texture-pack maps. Derivatives first (uniform control flow).
     let du1 = dpdx(i.uv);
     let du2 = dpdy(i.uv);
@@ -408,7 +412,7 @@ fn fs_comp(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         let was = textureLoad(pre_light, p, 0).rgb * (255.0 / 128.0);
         var bare = pow(clamp(base / max(was, vec3<f32>(0.02)), vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2));
         if !level {
-            bare = min(bare * c.room_lo.w, vec3<f32>(0.9));
+            bare = min(bare * figure_lift(info.x, c.room_lo.w), vec3<f32>(0.9));
         }
         var light = irr * mix(1.0, info.z, 0.6);
         if dc.on.x > 0.5 {

@@ -121,6 +121,26 @@ pub const GAME_FX: [GameFx; 7] = {
     ]
 };
 
+/// The sizes a monitor offers for fullscreen.
+pub fn fullscreen_sizes(m: &MonitorHandle) -> Vec<(u32, u32)> {
+    if crate::proton::wine() {
+        // winit stops the program when a mode comes without a refresh rate,
+        // which Wine's can. The screen is Linux's to switch there anyway
+        // (Fullscreen is borderless), so the sizes are for the picture.
+        return usual_sizes((m.size().width, m.size().height));
+    }
+    m.video_modes().map(|v| (v.size().width, v.size().height)).collect()
+}
+
+/// The screen's own size and the usual ones that fit it in its shape.
+fn usual_sizes(screen: (u32, u32)) -> Vec<(u32, u32)> {
+    const HEIGHTS: [u32; 9] = [2160, 1600, 1440, 1200, 1080, 900, 800, 720, 600];
+    let (w, h) = (screen.0.max(1) as u64, screen.1.max(1) as u64);
+    let mut v = vec![screen];
+    v.extend(HEIGHTS.iter().filter(|&&y| y < screen.1).map(|&y| (((u64::from(y) * w + h / 2) / h) as u32 & !1, y)));
+    v
+}
+
 /// How frames are handed to the screen (`vsync` in `display.ini`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum VSync {
@@ -892,7 +912,9 @@ impl Display {
             perf: crate::perf_overlay::Level::Off,
             frame_graph: false,
             fps_cap: 0,
-            vsync: VSync::Off,
+            // A Steam Deck runs on battery with a 60 to 90 Hz screen: no
+            // frames it never shows. (Any choice in display.ini rules.)
+            vsync: if crate::proton::steam_deck() { VSync::On } else { VSync::Off },
             inbetween: true,
             keep_speed: true,
             even_pace: false,
@@ -2134,6 +2156,9 @@ impl Display {
                 let Some(m) = monitor else {
                     return Some(Fullscreen::Borderless(None));
                 };
+                if crate::proton::wine() {
+                    return Some(Fullscreen::Borderless(Some(m)));
+                }
                 let want = self
                     .resolution
                     .unwrap_or_else(|| (m.size().width, m.size().height));
@@ -2417,6 +2442,12 @@ ambient_occlusion = ray-traced
         let s = SaveChoice::parse("folder = D:\\Games\\SoR saves  # mine\n");
         assert_eq!(s.folder, SaveFolder::Path(PathBuf::from("D:\\Games\\SoR saves")));
         assert_eq!(SaveChoice::parse(&s.to_ini()), s);
+    }
+
+    #[test]
+    fn usual_sizes_keep_the_screens_shape() {
+        assert_eq!(usual_sizes((1280, 800)), [(1280, 800), (1152, 720), (960, 600)]);
+        assert_eq!(usual_sizes((1920, 1080))[..2], [(1920, 1080), (1600, 900)]);
     }
 
     #[test]

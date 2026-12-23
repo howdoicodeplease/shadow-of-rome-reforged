@@ -169,6 +169,9 @@ struct Aux {
     floor_view: gpu::TextureView,
     _ceiling: gpu::Texture,
     ceiling_view: gpu::TextureView,
+    /// A draw since the layer started may have left `c` outside 0..1
+    /// (subtracted or added light), so the floor and ceiling matter.
+    clamps: bool,
     last: u64,
 }
 
@@ -556,13 +559,14 @@ impl UiRenderer {
         let ceiling_view = ceiling.create_view(&Default::default());
         self.aux.insert(
             lk,
-            Aux { depth, depth_view, _floor: floor, floor_view, _ceiling: ceiling, ceiling_view, last: now },
+            Aux { depth, depth_view, _floor: floor, floor_view, _ceiling: ceiling, ceiling_view, clamps: false, last: now },
         );
         true
     }
 
-    fn clear_aux(&self, enc: &mut gpu::CommandEncoder, lk: usize) {
-        let a = &self.aux[&lk];
+    fn clear_aux(&mut self, enc: &mut gpu::CommandEncoder, lk: usize) {
+        let Some(a) = self.aux.get_mut(&lk) else { return };
+        a.clamps = false;
         let _ = enc.begin_render_pass(&gpu::RenderPassDescriptor {
             label: Some("ui start"),
             color_attachments: &[
@@ -608,6 +612,13 @@ impl UiRenderer {
     /// The ceiling `M` that goes with [`UiRenderer::floor`].
     pub fn ceiling(&self, layer: &gpu::TextureView) -> &gpu::TextureView {
         self.aux.get(&key(layer)).map(|a| &a.ceiling_view).unwrap_or(&self.no_ceiling)
+    }
+
+    /// The floor and ceiling of `layer` when its draws need them: some draw
+    /// subtracted or added light (the dark rim of outlined text, glows). A
+    /// layer of plain transparency stays inside them by itself.
+    pub fn bounds(&self, layer: &gpu::TextureView) -> Option<(&gpu::TextureView, &gpu::TextureView)> {
+        self.aux.get(&key(layer)).filter(|a| a.clamps).map(|a| (&a.floor_view, &a.ceiling_view))
     }
 
     /// Queues `d` for `layer` (`layer_size` in pixels). Nothing is recorded
@@ -724,6 +735,10 @@ impl UiRenderer {
             let [lw, lh] = self.pending[i].layer_size;
             if self.aux(device, lk, lw, lh) {
                 self.clear_aux(enc, lk);
+            }
+            let clamps = self.pending[i..j].iter().any(|p| p.neg || matches!(p.keep, Keep::One | Keep::Alpha | Keep::Fix));
+            if let Some(a) = self.aux.get_mut(&lk) {
+                a.clamps |= clamps;
             }
             let (dv, fv, cv) = {
                 let a = &self.aux[&lk];

@@ -230,6 +230,10 @@ fn local_offset_secs() -> i64 {
     use std::sync::OnceLock;
     static OFF: OnceLock<i64> = OnceLock::new();
     *OFF.get_or_init(|| {
+        if crate::proton::wine() {
+            let now = std::time::SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+            return crate::proton::utc_offset(now).unwrap_or(0);
+        }
         let out = std::process::Command::new("powershell")
             .args(["-NoProfile", "-Command", "[int][TimeZoneInfo]::Local.GetUtcOffset([DateTime]::Now).TotalSeconds"])
             .creation_flags_hidden()

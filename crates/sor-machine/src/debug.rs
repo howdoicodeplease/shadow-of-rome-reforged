@@ -60,6 +60,12 @@ pub const MESSAGE: u32 = 0x004f_0830;
 const START_INFO_SET: u32 = 0x0013_d3c0;
 const GAME_TASK_INIT: u32 = 0x0014_3dd0;
 const SET_SCENE_NO: u32 = 0x002f_24d0;
+/// `classGAME_TASK::game_clear_check`: runs every frame of play.
+const GAME_CLEAR_CHECK: u32 = 0x0014_0c10;
+/// `classSAVEDATA::pl_change(id, kind)`: the story's own change of character.
+const PL_CHANGE: u32 = 0x002f_2190;
+/// `classSAVEDATA::mPl_id`.
+const PL_ID: u32 = SAVEDATA + 0xa68;
 const PL_LIFE_SET: u32 = 0x0015_9420;
 const COM_DAMAGE_LIFE_SET: u32 = 0x001b_8bc0;
 
@@ -89,7 +95,8 @@ pub struct Place {
     pub kind: Option<u8>,
     pub area_type: Option<u8>,
     /// Player character id (`PL_CMN_DATA::mode`); `None` keeps the start
-    /// table's (the story's).
+    /// table's (the story's), or for a warp the one being played, unless
+    /// the area needs the other one (see [`warp`]).
     pub player: Option<u16>,
 }
 
@@ -159,7 +166,7 @@ impl CallHook for DebugHook {
                 if let Some(t) = p.area_type {
                     new[4] = t;
                 }
-                if let Some(pl) = p.player {
+                if let Some(pl) = p.player.or_else(|| player_for(p.area, old[6]).map(u16::from)) {
                     new[6..8].copy_from_slice(&pl.to_le_bytes());
                 }
                 for (i, b) in new.iter().enumerate() {
@@ -237,17 +244,92 @@ pub fn install(m: &mut Machine) -> Handle {
 /// Asks the running game for a door jump to `p` (the game's own area
 /// change, as a door or event would make it). Only does something while
 /// an area is being played; returns whether the request was placed.
+/// Changes the character first when `p` names one, or when the one being
+/// played would leave people in the area without their motion data.
 pub fn warp(m: &mut Machine, p: Place) -> bool {
     let r = &mut m.ram;
-    // classAREA: +0x65 request, +0x66 door, +0x67 scene, +0x68 area.
     if r.read_u8(AREA + 0x65) != 0 || !in_game(r) {
         return false;
     }
-    r.write_u8(AREA + 0x66, p.door);
-    r.write_u8(AREA + 0x67, p.scene.map_or(0xff, |s| s.clamp(0, 0xfe) as u8));
-    r.write_u16(AREA + 0x68, p.area);
-    r.write_u8(AREA + 0x65, 1);
+    let now = r.read_u8(PL_ID);
+    let player = match p.player {
+        Some(n) => Some(n as u8).filter(|n| *n != now),
+        None => player_for(p.area, now),
+    };
+    let Some(id) = player else {
+        area_request(&mut RamGuest(&mut m.ram), p);
+        return true;
+    };
+    if m.warp_player.is_none() {
+        let due = WarpPlayer::default();
+        m.hooks.get_or_insert_with(|| Box::new(crate::hooks::Hooks::new())).add(Box::new(WarpPlayerHook(Arc::clone(&due))));
+        m.warp_player = Some(due);
+    }
+    if let Some(Ok(mut due)) = m.warp_player.as_ref().map(|d| d.lock()) {
+        *due = Some((p, id));
+    }
     true
+}
+
+/// Writes the door jump to `p` into `classAREA`: +0x65 request, +0x66
+/// door, +0x67 scene, +0x68 area.
+fn area_request(g: &mut dyn Guest, p: Place) {
+    g.write_u8(AREA + 0x66, p.door);
+    g.write_u8(AREA + 0x67, p.scene.map_or(0xff, |s| s.clamp(0, 0xfe) as u8));
+    g.write_u16(AREA + 0x68, p.area);
+    g.write_u8(AREA + 0x65, 1);
+}
+
+/// Areas with people who move with Agrippa's motion data. That data comes
+/// with his own files, so with Octavianus there these people have none:
+/// they stand in the model's rest pose, arms out and sunk to the waist.
+/// The story never brings Octavianus here. Found by loading every area
+/// with each character (the `pose-check` tool).
+static AGRIPPA_AREAS: &[u16] = &[
+    0x010, 0x011, 0x012, 0x013, 0x054, 0x056, 0x063, 0x070, 0x071, 0x072, 0x074, 0x078, 0x079, 0x080, 0x082, 0x085, 0x087, 0x08a, 0x08d,
+    0x0c0, 0x0c5, 0x0c7, 0x0f1, 0x0f2, 0x101, 0x102, 0x104, 0x106, 0x108, 0x109, 0x111, 0x112, 0x115, 0x116, 0x118, 0x119,
+];
+/// The same the other way round.
+static OCTAVIANUS_AREAS: &[u16] = &[0x020, 0x0a0, 0x0ac];
+
+/// The character to change to so that everyone in `area` has their motion
+/// data; `None` when `now` (a player id) will do.
+fn player_for(area: u16, now: u8) -> Option<u8> {
+    let octavianus = now >> 4 == 1;
+    if octavianus && AGRIPPA_AREAS.contains(&area) {
+        // pl_change picks the outfit that fits the story's progress.
+        Some(0x00)
+    } else if !octavianus && OCTAVIANUS_AREAS.contains(&area) {
+        Some(0x10)
+    } else {
+        None
+    }
+}
+
+/// A [`warp`] that changes the character first, and the character.
+pub type WarpPlayer = Arc<Mutex<Option<(Place, u8)>>>;
+
+/// Changes the character for a warp, from inside the game's own frame
+/// (`pl_change` is game code and needs the running guest), then places the
+/// warp: `pl_change` loads where that character was last, over any area
+/// asked for before it.
+struct WarpPlayerHook(WarpPlayer);
+
+impl CallHook for WarpPlayerHook {
+    fn name(&self) -> &str {
+        "debug warp player"
+    }
+
+    fn addrs(&self) -> Vec<u32> {
+        vec![GAME_CLEAR_CHECK]
+    }
+
+    fn before(&mut self, cx: &mut HookCx<'_>, _call: &mut Call) {
+        let Some((p, id)) = self.0.lock().ok().and_then(|mut d| d.take()) else { return };
+        let g = cx.guest();
+        g.call(PL_CHANGE, &[u64::from(SAVEDATA), u64::from(id), 0], &[]);
+        area_request(g, p);
+    }
 }
 
 /// Whether an area is loaded and running (not the title or a menu task).
@@ -464,4 +546,24 @@ pub fn loaded_messages(m: &mut Machine) -> Vec<(u32, u32, String)> {
 pub fn message(m: &mut Machine, list: u32, no: u32) -> Option<String> {
     let mut g = RamGuest(&mut m.ram);
     crate::pctext::message_text(&mut g, MESSAGE, list, no)
+}
+
+#[cfg(test)]
+mod warp_player_tests {
+    use super::player_for;
+
+    #[test]
+    fn a_warp_brings_the_character_the_area_needs() {
+        // Octavianus to the gladiators' hall (the man sunk in the floor).
+        assert_eq!(player_for(0x011, 0x10), Some(0x00));
+        assert_eq!(player_for(0x011, 0x13), Some(0x00));
+        // Agrippa in any outfit stays as he is there.
+        assert_eq!(player_for(0x011, 0x00), None);
+        assert_eq!(player_for(0x011, 0x02), None);
+        assert_eq!(player_for(0x0a0, 0x01), Some(0x10));
+        assert_eq!(player_for(0x0a0, 0x10), None);
+        // Everywhere else nobody is changed.
+        assert_eq!(player_for(0x041, 0x10), None);
+        assert_eq!(player_for(0x041, 0x01), None);
+    }
 }

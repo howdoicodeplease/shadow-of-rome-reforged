@@ -122,7 +122,7 @@ fn frame_copy(g: &mut dyn Guest, cur: u32) -> Option<Built> {
         regs: c.regs,
         inner: true,
     });
-    if std::env::var_os("SOR_FRAME_COPY_DUMP").is_some() {
+    if super::env_set!("SOR_FRAME_COPY_DUMP") {
         eprintln!("water frame copy {:#x}..{:#x}: rect {rect:?} src {src:?}", c.range.start, c.range.end);
     }
     Some(Built { item, claims: vec![c.range], meshes: Vec::new() })
@@ -287,7 +287,7 @@ fn surface_items(g: &mut dyn Guest, int: &[u64]) -> Option<Vec<Built>> {
             v.rgba = g.read_u32(colors + i as u32 * 4).to_le_bytes();
         }
         let (ds, ls) = WaterDraw::scaling(kind);
-        if std::env::var_os("SOR_WATER_DEBUG").is_some() {
+        if super::env_set!("SOR_WATER_DEBUG") {
             let v0 = verts[0];
             let vl = verts[verts.len() - 1];
             eprintln!(

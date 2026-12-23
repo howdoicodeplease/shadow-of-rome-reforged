@@ -247,7 +247,7 @@ impl Renderer {
         env_override().unwrap_or(self.pc.on)
     }
 
-    fn pc_item(&self, c: &Command) -> Option<&Item> {
+    pub(crate) fn pc_item(&self, c: &Command) -> Option<&Item> {
         let Command::Native { frame, anchor, .. } = c else { return None };
         self.native.get(frame).and_then(|f| f.entries.get(*anchor as usize)).map(|e| &e.item)
     }
@@ -1061,6 +1061,7 @@ impl Renderer {
                 let c = self.pc.clear.unwrap_or_default();
                 let slot = self.pc_draw_slot();
                 self.pc_clear(enc, slot, c);
+                self.taa_real_depth_drawn();
             }
             _ => {}
         }
@@ -1347,6 +1348,11 @@ impl Renderer {
         self.scene.motion_replay_begin();
         let mut b = Batch::default();
         let mut enc = self.device.create_command_encoder(&Default::default());
+        // The real picture is resolved (DLSS) after this frame redraws the
+        // depth buffer: keep its depth.
+        if let Some(z) = self.depths.contains_key(&PC_ZKEY).then_some(PC_ZKEY) {
+            self.taa_save_real_depth(&mut enc, z);
+        }
         // A tick with no clear (`Clear::seed`) is shown as it was drawn: its
         // draws went over the last picture, and drawing them again would
         // draw them twice.

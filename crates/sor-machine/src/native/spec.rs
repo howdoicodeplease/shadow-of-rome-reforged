@@ -63,7 +63,7 @@ pub(super) fn packets(g: &mut dyn Guest, attr: u32, parts: u32, parts_num: u32, 
             // The packet starts with a ref tag to this part's env.
             let want = (((part + 0x90) & 0x0fff_ffff) as u64) << 32 | 0x3000_0007;
             if pkt == 0 || g.read_u64(pkt) != want {
-                if std::env::var_os("SOR_NATIVE_SPEC_TRACE").is_some() {
+                if super::env_set!("SOR_NATIVE_SPEC_TRACE") {
                     eprintln!("spec: part {p} at {part:#x}: tag {tag:#x} packet {pkt:#x} does not start with {want:#x}");
                 }
                 continue;

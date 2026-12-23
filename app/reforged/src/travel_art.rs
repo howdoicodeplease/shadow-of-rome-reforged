@@ -148,7 +148,51 @@ pub fn load(game: &Path, lang: Language) -> Result<Art, String> {
     let names = (LABEL_BASE..lab.len()).map(|i| lab[i].iter().copied().filter(|s| s.w >= 32.0).collect()).collect();
     let mut map = map;
     clear_margins(&mut map, &bare);
+    tear_ends(&mut map, &bare);
     Ok(Art { map, lit, labels, bare, lits, names })
+}
+
+/// The scroll runs off the PS2 screen at the top and bottom, so its art
+/// stops in a straight cut there. Shown as a pop-up, those two ends are
+/// torn like its sides: a ragged edge a few rows deep, fading out.
+fn tear_ends(map: &mut Sheet, bare: &Spr) {
+    // Smooth value noise along x, fixed (same tear every time).
+    let hash = |i: i32, seed: u32| {
+        let mut h = (i as u32).wrapping_mul(0x9e37_79b9) ^ seed.wrapping_mul(0x85eb_ca6b);
+        h ^= h >> 15;
+        h = h.wrapping_mul(0x2c1b_3c6d);
+        h ^= h >> 12;
+        (h & 0xffff) as f32 / 65535.0
+    };
+    let noise = |x: f32, cell: f32, seed: u32| {
+        let p = x / cell;
+        let (i, f) = (p.floor() as i32, p.fract());
+        let f = f * f * (3.0 - 2.0 * f);
+        hash(i, seed) * (1.0 - f) + hash(i + 1, seed) * f
+    };
+    let (u0, v0) = (bare.u.max(0.0) as u32, bare.v.max(0.0) as u32);
+    let (u1, v1) = (((bare.u + bare.w) as u32).min(map.w), ((bare.v + bare.h) as u32).min(map.h));
+    if v1 <= v0 + 32 {
+        return;
+    }
+    for (seed, top) in [(1u32, true), (2u32, false)] {
+        for u in u0..u1 {
+            let x = u as f32;
+            // Depth of the tear (texels): 3..12, rough at two scales.
+            let depth = 3.0 + 6.0 * noise(x, 23.0, seed) + 3.0 * noise(x, 5.0, seed + 10);
+            for k in 0..16u32 {
+                let v = if top { v0 + k } else { v1 - 1 - k };
+                // Alpha 0 inside the tear, 1 past it, 1.5 texels soft.
+                let a = ((k as f32 + 0.5 - depth) / 1.5).clamp(0.0, 1.0);
+                if a < 1.0 {
+                    let p = &mut map.px[(v * map.w + u) as usize];
+                    for c in p.iter_mut() {
+                        *c *= a;
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// The map is a torn scroll on black: the black each row starts and ends
@@ -194,6 +238,13 @@ mod tests {
         // The black round the scroll is see-through, the scroll is not.
         assert_eq!(art.map.px[100 * 512 + 2][3], 0.0);
         assert_eq!(art.map.px[200 * 512 + 256][3], 1.0);
+        // Its straight top and bottom ends are torn: the first rows are
+        // see-through, row 20 is whole.
+        for u in [60usize, 200, 400] {
+            assert_eq!(art.map.px[u][3], 0.0);
+            assert_eq!(art.map.px[447 * 512 + u][3], 0.0);
+            assert_eq!(art.map.px[20 * 512 + u][3], 1.0);
+        }
         assert!(load(Path::new(&dir), Language::Spanish).is_ok());
     }
 }

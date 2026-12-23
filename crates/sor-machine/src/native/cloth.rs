@@ -525,7 +525,7 @@ impl ClothPass {
             frame.forget.extend(self.live.drain().map(|(_, (k, _))| k));
             return;
         }
-        self.trace = std::env::var_os("SOR_CLOTH_TRACE").is_some();
+        self.trace = super::env_set!("SOR_CLOTH_TRACE");
         let area = rd32(ram, AREA_NO) & 0xffff;
         if self.area != Some(area) {
             self.area = Some(area);

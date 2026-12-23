@@ -248,7 +248,7 @@ fn native_stage_scis() -> bool {
 /// A clipped part's scissor packet built inside `classSCR::entry`.
 pub(super) fn note_scis(int: &[u64]) {
     if let (Some(&buf), Some(&part)) = (int.get(1), int.get(2)) {
-        if std::env::var_os("SOR_SCIS_LOG").is_some() {
+        if super::env_set!("SOR_SCIS_LOG") {
             eprintln!("scis: part {part:#x} buf {buf:#x}");
         }
         SCIS.with(|s| s.borrow_mut().push((part as u32, buf as u32)));
@@ -258,7 +258,7 @@ pub(super) fn note_scis(int: &[u64]) {
 /// `classSCR::entry(this, no)` at 0x223e30, after it ran.
 pub(super) fn entry(g: &mut dyn Guest, int: &[u64], seen: &Seen) -> Option<Built> {
     let scis = SCIS.with(|s| std::mem::take(&mut *s.borrow_mut()));
-    if std::env::var_os("SOR_SCIS_LOG").is_some() {
+    if super::env_set!("SOR_SCIS_LOG") {
         eprintln!("scis: stage entry {:#x} with {} noted", int.first().copied().unwrap_or(0), scis.len());
     }
     let this = *int.first()? as u32;
@@ -293,7 +293,7 @@ pub(super) fn entry(g: &mut dyn Guest, int: &[u64], seen: &Seen) -> Option<Built
     let fog_scale = f32::from_bits(g.read_u32(FOG_SCALE));
     let camera = Camera { wc: mat4(g, SCENE_WC), ws: mat4(g, SCENE_WS), offset: [0.0; 2], fog_scale };
 
-    if std::env::var_os("SOR_NATIVE_DUMP_PARTS").is_some() && DUMPED.with(|d| d.borrow_mut().insert(model)) {
+    if super::env_set!("SOR_NATIVE_DUMP_PARTS") && DUMPED.with(|d| d.borrow_mut().insert(model)) {
         eprintln!("scr {this:#x} model {model:#x}: {parts_num} parts");
         for p in 0..parts_num {
             let part = parts + p * PART_STRIDE;
@@ -374,7 +374,7 @@ pub(super) fn entry(g: &mut dyn Guest, int: &[u64], seen: &Seen) -> Option<Built
         };
         stage_why(g, part, wb, "STAGE NATIVE");
         // Its scissor packet goes with it (see the module notes).
-        if std::env::var_os("SOR_SCIS_LOG").is_some() && !scis.is_empty() {
+        if super::env_set!("SOR_SCIS_LOG") && !scis.is_empty() {
             eprintln!("scis: entry part {part:#x} vu {vu} of {:x?}", scis.iter().map(|x| x.0).collect::<Vec<_>>());
         }
         let scis_range = scis.iter().find(|&&(p, _)| p == part).filter(|_| native_stage_scis()).map(|&(_, b)| b..b + SCIS_SIZE);
@@ -478,7 +478,7 @@ fn materials(g: &mut dyn Guest, part: u32, wb: u32, fog: [u8; 4]) -> Result<(Vec
 
 /// `SOR_NATIVE_WHY` for stage parts (see `model::why_add`).
 fn stage_why(g: &mut dyn Guest, part: u32, wb: u32, reason: &str) {
-    if std::env::var_os("SOR_NATIVE_WHY").is_none() {
+    if !super::env_set!("SOR_NATIVE_WHY") {
         return;
     }
     let groups = g.read_u8(part + 1) as u32;
@@ -581,7 +581,7 @@ fn clear_chunk(g: &mut dyn Guest, at: u32) -> Option<Built> {
         regs: c.regs,
         inner: true,
     });
-    if std::env::var_os("SOR_MIRROR_TRACE").is_some() {
+    if super::env_set!("SOR_MIRROR_TRACE") {
         eprintln!("mirror clear {:#x}..{:#x}: {item:?}", c.range.start, c.range.end);
     }
     Some(Built { item, claims: vec![c.range], meshes: Vec::new() })
@@ -625,7 +625,7 @@ fn mirror_entry(g: &mut dyn Guest, int: &[u64], seen: &Seen) -> Option<Built> {
         return None;
     }
     let taken = TAKEN.with(|t| t.borrow().get(&model).filter(|(f, _)| *f + 1 >= seen.frame).map(|(_, p)| p.clone()));
-    if std::env::var_os("SOR_MIRROR_TRACE").is_some() {
+    if super::env_set!("SOR_MIRROR_TRACE") {
         eprintln!("mirror f{}: this {this:#x} model {model:#x} ot {ot:#x} taken {:?}", seen.frame, taken.as_ref().map(|t| t.len()));
     }
     let taken = taken?;
@@ -724,7 +724,7 @@ fn mirror_entry(g: &mut dyn Guest, int: &[u64], seen: &Seen) -> Option<Built> {
         draws.push(draw);
         draws.extend(fail);
     }
-    if std::env::var_os("SOR_MIRROR_TRACE").is_some() {
+    if super::env_set!("SOR_MIRROR_TRACE") {
         eprintln!("mirror f{}: model {model:#x} taken {} blocks {} draws {} claims {:x?} wc {wc:#x} ws {ws:#x}", seen.frame, taken.len(), by_call.len(), draws.len(), claims);
     }
     if draws.is_empty() {

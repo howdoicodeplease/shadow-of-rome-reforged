@@ -13,6 +13,9 @@
 //! instead, decoded ahead on its own thread (`sor_platform::hdmovie`). A
 //! frame not decoded yet (the first moments of a movie, or after a jump)
 //! shows the original field.
+//!
+//! Captions painted into a movie's picture are taken out of it and drawn as
+//! text ([`crate::movie_caption`]).
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -21,18 +24,25 @@ use sor_gs::LocalMemory;
 use sor_native::items::{MovieFrame, MovieSource};
 use sor_platform::hdmovie::{HdMovie, HdPack};
 
+use crate::movie_caption::{self, Art};
 use crate::{Batch, Renderer, TARGET_FORMAT};
 
 const SHADER: &str = r#"
 struct U {
     // The movie's rectangle in target pixels (x0, y0, x1, y1).
     rect: vec4<f32>,
+    // The caption's place in the movie (x0, y0, x1, y1, 0..1), its colour
+    // and how strongly it shows.
+    text: vec4<f32>,
+    ink: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> u: U;
 @group(0) @binding(1) var ty: texture_2d<f32>;
 @group(0) @binding(2) var tcb: texture_2d<f32>;
 @group(0) @binding(3) var tcr: texture_2d<f32>;
 @group(0) @binding(4) var smp: sampler;
+@group(0) @binding(5) var tink: texture_2d<f32>;
+@group(0) @binding(6) var thalo: texture_2d<f32>;
 
 @vertex
 fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
@@ -50,8 +60,16 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     // conversion (`sor_platform::mpeg::ycbcr_to_rgb`).
     let l = (y - 16.0) * 298.0 / 256.0;
     let rgb = vec3<f32>(l + 409.0 / 256.0 * cr, l - (100.0 * cb + 208.0 * cr) / 256.0, l + 516.0 / 256.0 * cb);
+    var c = clamp(rgb, vec3<f32>(0.0), vec3<f32>(255.0)) / 255.0;
+    let q = (uv - u.text.xy) / (u.text.zw - u.text.xy);
+    let ink = textureSample(tink, smp, q).r;
+    let halo = textureSample(thalo, smp, q).r;
+    if (all(q > vec2<f32>(0.0)) && all(q < vec2<f32>(1.0))) {
+        c = c * (1.0 - halo * u.ink.a);
+        c = mix(c, u.ink.rgb, ink * u.ink.a);
+    }
     // Target units: colour value / 255, alpha value / 128 (opaque 0x80).
-    return vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(255.0)) / 255.0, 1.0);
+    return vec4<f32>(c, 1.0);
 }
 "#;
 
@@ -60,6 +78,14 @@ struct Planes {
     size: [u32; 4],
     tex: [gpu::Texture; 3],
     views: [gpu::TextureView; 3],
+}
+
+/// A caption on the GPU.
+struct CaptionTex {
+    caption: usize,
+    movie: [u32; 2],
+    uv: [f32; 4],
+    views: [gpu::TextureView; 2],
 }
 
 #[derive(Default)]
@@ -71,6 +97,9 @@ pub(crate) struct MovieGpu {
     pack: Option<HdPack>,
     pack_dir: Option<PathBuf>,
     playing: Option<((u8, u16), HdMovie)>,
+    caption: Option<CaptionTex>,
+    /// Bound when no caption shows.
+    no_caption: Option<[gpu::TextureView; 2]>,
     /// Fields drawn from the decoder's planes / from the HD pack.
     pub drawn: u64,
     pub drawn_hd: u64,
@@ -157,23 +186,35 @@ impl MovieGpu {
             .clone()
     }
 
+    /// The caption showing in this field, drawn for a movie rectangle of
+    /// `movie` pixels: its textures, place and strength.
+    fn caption(&mut self, device: &gpu::Device, queue: &gpu::Queue, src: Option<&MovieSource>, movie: [u32; 2]) -> ([gpu::TextureView; 2], [f32; 4], f32) {
+        let upload = |size: [u32; 2], data: &[u8]| {
+            let t = plane(device, size[0], size[1]);
+            write_plane(queue, &t, data, size[0], size[1]);
+            t.create_view(&Default::default())
+        };
+        if let Some((i, k)) = src.and_then(|s| movie_caption::showing((s.bank, s.index), s.hd_frame())) {
+            if self.caption.as_ref().is_none_or(|c| c.caption != i || c.movie != movie) {
+                self.caption = movie_caption::draw(i, movie).map(|a: Art| CaptionTex {
+                    caption: a.caption,
+                    movie: a.movie,
+                    uv: a.uv,
+                    views: [upload(a.size, &a.ink), upload(a.size, &a.halo)],
+                });
+            }
+            if let Some(c) = &self.caption {
+                return (c.views.clone(), c.uv, k);
+            }
+        }
+        let none = self.no_caption.get_or_insert_with(|| [upload([1, 1], &[0]), upload([1, 1], &[0])]);
+        (none.clone(), [0.0, 0.0, 1.0, 1.0], 0.0)
+    }
+
     fn upload(&mut self, device: &gpu::Device, queue: &gpu::Queue, s: &Src<'_>) {
         let size = [s.0[0], s.0[1], s.1[0], s.1[1]];
         if self.planes.as_ref().is_none_or(|p| p.size != size) {
-            let make = |w: u32, h: u32| {
-                device.create_texture(&gpu::TextureDescriptor {
-                    label: Some("movie plane"),
-                    size: gpu::Extent3d { width: w.max(1), height: h.max(1), depth_or_array_layers: 1 },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: gpu::TextureDimension::D2,
-                    format: gpu::TextureFormat::R8Unorm,
-                    usage: gpu::TextureUsages::TEXTURE_BINDING | gpu::TextureUsages::COPY_DST,
-                    view_formats: &[],
-                    texture_binding_view_dimension: None,
-                })
-            };
-            let tex = [make(size[0], size[1]), make(size[2], size[3]), make(size[2], size[3])];
+            let tex = [plane(device, size[0], size[1]), plane(device, size[2], size[3]), plane(device, size[2], size[3])];
             let views = [0, 1, 2].map(|i| tex[i].create_view(&Default::default()));
             self.planes = Some(Planes { size, tex, views });
         }
@@ -182,14 +223,32 @@ impl MovieGpu {
             if data.len() < (w * h) as usize {
                 continue;
             }
-            queue.write_texture(
-                gpu::TexelCopyTextureInfo { texture: &p.tex[i], mip_level: 0, origin: gpu::Origin3d::ZERO, aspect: gpu::TextureAspect::All },
-                &data[..(w * h) as usize],
-                gpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w), rows_per_image: Some(h) },
-                gpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-            );
+            write_plane(queue, &p.tex[i], data, w, h);
         }
     }
+}
+
+fn plane(device: &gpu::Device, w: u32, h: u32) -> gpu::Texture {
+    device.create_texture(&gpu::TextureDescriptor {
+        label: Some("movie plane"),
+        size: gpu::Extent3d { width: w.max(1), height: h.max(1), depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: gpu::TextureDimension::D2,
+        format: gpu::TextureFormat::R8Unorm,
+        usage: gpu::TextureUsages::TEXTURE_BINDING | gpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    })
+}
+
+fn write_plane(queue: &gpu::Queue, tex: &gpu::Texture, data: &[u8], w: u32, h: u32) {
+    queue.write_texture(
+        gpu::TexelCopyTextureInfo { texture: tex, mip_level: 0, origin: gpu::Origin3d::ZERO, aspect: gpu::TextureAspect::All },
+        &data[..(w * h) as usize],
+        gpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w), rows_per_image: Some(h) },
+        gpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+    );
 }
 
 impl Renderer {
@@ -211,6 +270,8 @@ impl Renderer {
             Some(p) => ([p.width, p.height], [p.chroma_width(), p.chroma_height()], &p.y, &p.cb, &p.cr),
             None => ([yuv.width, yuv.height], yuv.chroma, &yuv.y, &yuv.cb, &yuv.cr),
         };
+        let clean = m.source.as_ref().and_then(|s| movie_caption::clean((s.bank, s.index), s.hd_frame(), src.0, src.1, [src.2, src.3, src.4]));
+        let src: Src<'_> = clean.as_ref().map_or(src, |p| (p.size, p.chroma, &p.y, &p.cb, &p.cr));
         let (gx, gy) = (m.rect[0].max(0.0) as u32, m.rect[1].max(0.0) as u32);
         let (gw, gh) = (m.width, m.height);
         let key = self.ensure_target(enc, b, m.target.fbp, m.target.fbw, m.target.psm, gy + gh, mem);
@@ -232,8 +293,11 @@ impl Renderer {
         let t = &self.targets[&key];
         let (sx, sy) = (t.tex.width() as f32 / t.width as f32, t.tex.height() as f32 / t.height as f32);
         let rect = [gx as f32 * sx, gy as f32 * sy, (gx + gw) as f32 * sx, (gy + gh) as f32 * sy];
-        let mut bytes = Vec::with_capacity(16);
-        for v in rect {
+        let shown = [(rect[2] - rect[0]).round() as u32, (rect[3] - rect[1]).round() as u32];
+        let (text, place, strength) = self.movie_gpu.caption(&self.device, &self.queue, m.source.as_ref(), shown);
+        let ink = movie_caption::INK;
+        let mut bytes = Vec::with_capacity(48);
+        for v in rect.into_iter().chain(place).chain([ink[0], ink[1], ink[2], strength]) {
             bytes.extend_from_slice(&v.to_le_bytes());
         }
         let ubuf = gpu::util::DeviceExt::create_buffer_init(
@@ -250,6 +314,8 @@ impl Renderer {
                 gpu::BindGroupEntry { binding: 2, resource: gpu::BindingResource::TextureView(&planes.views[1]) },
                 gpu::BindGroupEntry { binding: 3, resource: gpu::BindingResource::TextureView(&planes.views[2]) },
                 gpu::BindGroupEntry { binding: 4, resource: gpu::BindingResource::Sampler(&smp) },
+                gpu::BindGroupEntry { binding: 5, resource: gpu::BindingResource::TextureView(&text[0]) },
+                gpu::BindGroupEntry { binding: 6, resource: gpu::BindingResource::TextureView(&text[1]) },
             ],
         });
         let x0 = (rect[0].round() as u32).min(t.tex.width());

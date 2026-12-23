@@ -284,6 +284,11 @@ impl HdLoader {
     }
 
     /// Answers that arrived for keys still waiting for them.
+    /// Meshes being read now.
+    pub(crate) fn busy(&self) -> usize {
+        self.waiting.len()
+    }
+
     pub(crate) fn finished(&mut self) -> Vec<HdDone> {
         let mut all = std::mem::take(&mut self.inline_done);
         if let Some(rx) = &self.rx {

@@ -367,6 +367,22 @@ fn place_msg(e: &[u8]) -> Option<u16> {
     PLACE_BY_AREA.iter().find(|&&(a, s, _)| a == area && s == e[0x22]).map(|&(_, _, m)| m)
 }
 
+/// Every function [`hook`] looks at.
+pub(crate) const HOOKED: &[u32] = &[
+    SAVE_SUB00,
+    SAVE_SUB01,
+    SAVE_SUB02,
+    ERROR_NO_DATA,
+    LOAD_SUB00,
+    LOAD_SUB01,
+    LOAD_SUB02,
+    LOAD,
+    SAVE,
+    DISP,
+    MESSAGE_PRINT,
+    DISP_SLOT_CURSOR,
+];
+
 /// Handles `addr` when it is a save or load step; `None` lets the call go
 /// on as usual.
 pub(crate) fn hook(cx: &mut crate::Ctx, addr: u32, int: &[u64], float: &[Ps2F32]) -> Option<(u64, Ps2F32)> {

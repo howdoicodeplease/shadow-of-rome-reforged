@@ -20,9 +20,9 @@
 //! target they share), with their own meshes and textures sent with the
 //! frame (`NativeFrame::uploads`, `NativeFrame::textures`).
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use sor_native::crowd::{self as cr, Assets, Card, Mood, Rig};
 use sor_native::items::{Mat4, MeshKey, ModelDraw, ModelProgram, PartKey, StageMesh, TexRef};
@@ -115,6 +115,8 @@ mod tune {
     /// Card meshes sent a frame on entering the arena (the first send,
     /// `resend_spread`): about 0.8 ms of render-thread uploads each.
     pub const FIRST_SEND: usize = 8;
+    /// Cards posed by one core at a time (about 20 people).
+    pub const SHARE: usize = 4;
 }
 
 /// The crowd picture's format: `TEX0` TW 8, TH 7 (256x128), PSM 0x14 (T4).
@@ -128,7 +130,9 @@ fn is_crowd_texture(tex0: u64) -> bool {
 /// Loaded spectators: each with its rig and mesh keys.
 struct Ready {
     people: Vec<(cr::Person, Rig)>,
-    textures: Vec<cr::Texture>,
+    /// Shared with the frames that send them (the picture of all the people
+    /// is several MB: no copy on the game thread).
+    textures: Vec<Arc<cr::Texture>>,
 }
 
 enum Load {
@@ -152,11 +156,90 @@ struct Seen {
     height: f32,
 }
 
-/// One spectator to pose this frame.
-struct Job {
-    pick: usize,
-    place: Mat4,
-    mood: Mood,
+impl Seen {
+    fn seed(&self) -> u32 {
+        cr::hash(self.mesh.addr ^ self.first.wrapping_mul(0x9e37_79b9))
+    }
+
+    /// The `j`th person's own seed.
+    fn person_seed(&self, j: usize) -> u32 {
+        cr::hash(self.seed() ^ (j as u32).wrapping_mul(0x85eb_ca6b))
+    }
+
+    fn person_height(&self) -> f32 {
+        (self.height * tune::HEIGHT_OF_CARD).clamp(tune::MIN_HEIGHT, tune::MAX_HEIGHT)
+    }
+}
+
+/// What every spectator's pose depends on this frame.
+#[derive(Clone, Copy)]
+struct Show {
+    /// The arena's middle (they face it).
+    centre: [f32; 3],
+    /// How loud the crowd is, 0..1.
+    roar: f32,
+    /// Seconds since the start.
+    t: f32,
+}
+
+/// The joints of the people of one card (`picks`), one after another.
+fn pose_card(ready: &Ready, show: &Show, s: &Seen, picks: &[usize]) -> Vec<Mat4> {
+    let count = picks.len();
+    let ph = s.person_height();
+    let mut joints = Vec::with_capacity(picks.iter().map(|&k| ready.people[k].0.bind.len()).sum());
+    for (j, &pick) in picks.iter().enumerate() {
+        let seed = s.person_seed(j);
+        let (p, rig) = &ready.people[pick];
+        let along = -0.5 * s.width + (j as f32 + 0.5 + (cr::unit(seed ^ 1) - 0.5) * 0.4) * s.width / count as f32;
+        // Two rows, as the picture has: every other person a step
+        // back from the arena.
+        let to = [show.centre[0] - s.base[0], show.centre[2] - s.base[2]];
+        let tl = (to[0] * to[0] + to[1] * to[1]).sqrt().max(1e-3);
+        let back = if j % 2 == 1 { tune::ROW * ph } else { 0.0 };
+        let pos = [s.base[0] + s.along[0] * along - to[0] / tl * back, s.base[1], s.base[2] + s.along[2] * along - to[1] / tl * back];
+        // Face the arena, give or take.
+        let to = [show.centre[0] - pos[0], show.centre[2] - pos[2]];
+        let yaw = to[0].atan2(to[1]) + (cr::unit(seed ^ 2) - 0.5) * 0.7;
+        let size = ph * (0.92 + 0.16 * cr::unit(seed ^ 3)) / (p.max_y - p.min_y).max(1.0);
+        let place = cr::mul(&cr::mul(&cr::translate(pos), &cr::rot(1, yaw)), &cr::mul(&cr::scale(size), &cr::translate([0.0, -p.min_y, 0.0])));
+        // Each person cheers or not (half-raised arms look like a
+        // T-pose), for spells of 3-6 s: the fuller the meter, the
+        // more of them; a short blend between spells.
+        let temper = 0.6 + 0.6 * cr::unit(seed ^ 4);
+        let want = (show.roar * temper).min(1.0);
+        let spell = 3.0 + 3.0 * cr::unit(seed ^ 7);
+        let tt = show.t + spell * cr::unit(seed ^ 8);
+        let k = (tt / spell).floor() as u32;
+        let on = |k: u32| if cr::unit(seed ^ k.wrapping_mul(0x2545_f491)) < want { 1.0f32 } else { 0.0 };
+        let blend = ((tt - k as f32 * spell) / 0.5).clamp(0.0, 1.0);
+        let blend = blend * blend * (3.0 - 2.0 * blend);
+        let cheer = on(k.wrapping_sub(1)) + (on(k) - on(k.wrapping_sub(1))) * blend;
+        let mood = Mood { t: show.t + 10.0 * cr::unit(seed ^ 5), cheer, style: cr::unit(seed ^ 6) };
+        cr::pose_onto(p, rig, mood, &place, &mut joints);
+    }
+    joints
+}
+
+/// One card's joints this frame: posed anew, or its last pose again.
+enum Todo {
+    Pose(Seen, Vec<usize>),
+    Copy(Arc<Vec<Mat4>>),
+}
+
+/// A card's joints: the frame's own and the ones kept for the next frame.
+struct Posed {
+    joints: Vec<Mat4>,
+    keep: Arc<Vec<Mat4>>,
+}
+
+impl Todo {
+    fn run(&self, ready: &Ready, show: &Show) -> Posed {
+        let keep = match self {
+            Todo::Pose(s, picks) => Arc::new(pose_card(ready, show, s, picks)),
+            Todo::Copy(last) => Arc::clone(last),
+        };
+        Posed { joints: (*keep).clone(), keep }
+    }
 }
 
 /// A level mesh's flattened copy.
@@ -174,8 +257,6 @@ pub struct CrowdPass {
     /// Frame the meshes and textures were last sent in.
     sent: Option<u64>,
     chosen: Vec<(MeshKey, u32)>,
-    /// Each chosen card's group.
-    groups: HashMap<(MeshKey, u32), usize>,
     flats: HashMap<MeshKey, Flat>,
     next_flat: u32,
     frame: u64,
@@ -195,7 +276,7 @@ pub struct CrowdPass {
     /// Every card's world base once seen: the arena centre is their
     /// middle (from the cards drawn this frame alone it moved with the
     /// camera, and the people turned and slid with it).
-    bases: HashMap<(MeshKey, u32), [f32; 3]>,
+    bases: BTreeMap<(MeshKey, u32), [f32; 3]>,
     /// Keys of card meshes no longer drawn, with the frame they were let
     /// go: reused only after `KEY_REST` frames.
     free_keys: VecDeque<(MeshKey, u64)>,
@@ -238,7 +319,7 @@ fn mesh_slot(k: MeshKey) -> u64 {
 struct CardMesh {
     key: MeshKey,
     picks: Vec<usize>,
-    joints: Vec<Mat4>,
+    joints: Arc<Vec<Mat4>>,
 }
 
 /// Frames a card mesh key rests before it is used again. The renderer
@@ -289,7 +370,6 @@ impl Default for CrowdPass {
             load: Load::Idle,
             sent: None,
             chosen: Vec::new(),
-            groups: HashMap::new(),
             flats: HashMap::new(),
             next_flat: 0,
             frame: 0,
@@ -300,7 +380,7 @@ impl Default for CrowdPass {
             next_card: 0,
             card_sent: HashSet::new(),
             warmed: false,
-            bases: HashMap::new(),
+            bases: BTreeMap::new(),
             free_keys: VecDeque::new(),
             gone: Vec::new(),
             crowd_tex: HashSet::new(),
@@ -432,7 +512,7 @@ impl CrowdPass {
                     self.load = Load::Failed;
                     return None;
                 }
-                let r = Arc::new(Ready { people, textures: a.textures });
+                let r = Arc::new(Ready { people, textures: a.textures.into_iter().map(Arc::new).collect() });
                 self.load = Load::Ready(r.clone());
                 Some(r)
             }
@@ -473,7 +553,6 @@ impl CrowdPass {
                 }
                 keep
             });
-            self.groups.retain(|(k, _), _| live.contains(k));
             self.bases.retain(|(k, _), _| live.contains(k));
             let (free, gone) = (&mut self.free_keys, &mut self.gone);
             self.card_meshes.retain(|(k, _), cm| {
@@ -530,6 +609,7 @@ impl CrowdPass {
         // The crowd cards drawn this frame, in world space.
         let world_of = anchor.as_ref().and_then(|c| invert(&c.wc));
         let mut seen: Vec<Seen> = Vec::new();
+        let mut taken: Vec<(MeshKey, usize)> = Vec::new();
         let mut alpha = None;
         // The crowd group's fog (its colour, when the level part fogs).
         let mut fog = None;
@@ -591,15 +671,16 @@ impl CrowdPass {
                             );
                         }
                     }
+                    // The same part can be drawn twice in a frame (two
+                    // passes): one set of people per card.
+                    if taken.contains(&(d.mesh, gi)) {
+                        continue;
+                    }
+                    taken.push((d.mesh, gi));
+                    let up = len(dir(&ms, [0.0, 1.0, 0.0]));
                     for c in cards.iter() {
-                        // The same part can be drawn twice in a frame
-                        // (two passes): one set of people per card.
-                        if seen.iter().any(|x| x.mesh == d.mesh && x.first == c.first) {
-                            continue;
-                        }
                         let along = dir(&ms, c.along);
                         let k = len(along).max(1e-6);
-                        let up = len(dir(&ms, [0.0, 1.0, 0.0]));
                         seen.push(Seen {
                             mesh: d.mesh,
                             group: gi,
@@ -662,7 +743,7 @@ impl CrowdPass {
             // On screen: the card's middle within the frame (Ws gives GS
             // primitive pixels, the screen centred on 2048), widened by a
             // margin (and for wide screens).
-            let c: Vec<f32> = (0..4).map(|r| ws[0][r] * mid[0] + ws[1][r] * mid[1] + ws[2][r] * mid[2] + ws[3][r]).collect();
+            let c: [f32; 4] = std::array::from_fn(|r| ws[0][r] * mid[0] + ws[1][r] * mid[1] + ws[2][r] * mid[2] + ws[3][r]);
             let on_screen = c[3] > 0.0 && {
                 let (x, y) = (c[0] / c[3] - 2048.0, c[1] / c[3] - 2048.0);
                 x.abs() <= 460.0 && y.abs() <= 260.0
@@ -674,33 +755,40 @@ impl CrowdPass {
         };
         let mut order: Vec<(f32, usize)> = seen.iter().enumerate().map(|(i, s)| (score(s), i)).collect();
         order.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let want = std::env::var("SOR_CROWD_CARDS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(tune::CARDS);
+        static CARDS: OnceLock<usize> = OnceLock::new();
+        let want = *CARDS.get_or_init(|| std::env::var("SOR_CROWD_CARDS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(tune::CARDS));
         let want = if want == 0 { usize::MAX } else { want };
-        let rank: HashMap<(MeshKey, u32), usize> = order.iter().enumerate().map(|(r, &(_, i))| ((seen[i].mesh, seen[i].first), r)).collect();
-        let keep_rank = if want == usize::MAX { usize::MAX } else { (want as f32 * tune::KEEP) as usize };
-        let mut chosen: Vec<(MeshKey, u32)> = self.chosen.iter().copied().filter(|c| rank.get(c).is_some_and(|&r| r < keep_rank)).collect();
-        for &(_, i) in &order {
-            if chosen.len() >= want {
-                break;
+        // Rank of each card of `seen`, nearest first, and whether it is drawn
+        // as people.
+        let mut rank = vec![0usize; seen.len()];
+        for (r, &(_, i)) in order.iter().enumerate() {
+            rank[i] = r;
+        }
+        let mut chosen = vec![want >= seen.len(); seen.len()];
+        if want < seen.len() {
+            // The ones already chosen stay a little longer.
+            let keep_rank = (want as f32 * tune::KEEP) as usize;
+            let before: HashSet<(MeshKey, u32)> = self.chosen.iter().copied().collect();
+            let mut n = 0;
+            for (i, s) in seen.iter().enumerate() {
+                chosen[i] = rank[i] < keep_rank && before.contains(&(s.mesh, s.first));
+                n += chosen[i] as usize;
             }
-            let id = (seen[i].mesh, seen[i].first);
-            if !chosen.contains(&id) {
-                chosen.push(id);
+            for &(_, i) in &order {
+                if n >= want {
+                    break;
+                }
+                n += !chosen[i] as usize;
+                chosen[i] = true;
             }
         }
-        chosen.sort();
-        self.chosen = chosen.clone();
-        let chosen_set: HashSet<(MeshKey, u32)> = chosen.iter().copied().collect();
+        self.chosen.clear();
+        self.chosen.extend(seen.iter().zip(&chosen).filter(|(_, c)| **c).map(|(s, _)| (s.mesh, s.first)));
 
         // Flatten the chosen cards in copies of their level meshes.
-        for s in &seen {
-            self.groups.insert((s.mesh, s.first), s.group);
-        }
-        let mut by_mesh: HashMap<MeshKey, Vec<(usize, u32)>> = HashMap::new();
-        for &(m, first) in &chosen {
-            if let Some(&g) = self.groups.get(&(m, first)) {
-                by_mesh.entry(m).or_default().push((g, first));
-            }
+        let mut by_mesh: BTreeMap<MeshKey, Vec<(usize, u32)>> = BTreeMap::new();
+        for s in seen.iter().zip(&chosen).filter(|(_, c)| **c).map(|(s, _)| s) {
+            by_mesh.entry(s.mesh).or_default().push((s.group, s.first));
         }
         // The first send in the arena, a few card meshes a frame: until
         // every one in view is out the stands stay as the game draws them
@@ -763,10 +851,11 @@ impl CrowdPass {
             }
         }
         let mut draws: Vec<ModelDraw> = Vec::new();
-        let mut jobs: Vec<Job> = Vec::new();
-        // Per card: its key, seed, people (`jobs` range) and whether it is
-        // posed this frame.
-        let mut plans: Vec<(MeshKey, u32, u32, std::ops::Range<usize>, bool)> = Vec::new();
+        // Everyone's model, card after card.
+        let mut picks: Vec<usize> = Vec::new();
+        // Per card: its place in `seen`, its people (`picks` range) and
+        // whether it is posed this frame.
+        let mut plans: Vec<(usize, std::ops::Range<usize>, bool)> = Vec::new();
         // Near cards: any full-detail person; far ones: the low-detail
         // versions of the townsfolk (the game's own LOD models).
         let full: Vec<usize> = (0..ready.people.len()).filter(|&i| !ready.people[i].0.low).collect();
@@ -781,96 +870,63 @@ impl CrowdPass {
                 [s.base[0], s.base[1] + s.height, s.base[2]],
             ];
             pts.iter().any(|m| {
-                let c: Vec<f32> = (0..4).map(|r| ws[0][r] * m[0] + ws[1][r] * m[1] + ws[2][r] * m[2] + ws[3][r]).collect();
+                let c: [f32; 4] = std::array::from_fn(|r| ws[0][r] * m[0] + ws[1][r] * m[1] + ws[2][r] * m[2] + ws[3][r]);
                 c[3] > 0.0 && (c[0] / c[3] - 2048.0).abs() <= tune::VIEW_X && (c[1] / c[3] - 2048.0).abs() <= tune::VIEW_Y
             })
         };
-        for s in seen.iter().filter(|s| chosen_set.contains(&(s.mesh, s.first)) && in_view(s)) {
-            let near = rank.get(&(s.mesh, s.first)).is_some_and(|&r| r < tune::NEAR);
-            let ph = (s.height * tune::HEIGHT_OF_CARD).clamp(tune::MIN_HEIGHT, tune::MAX_HEIGHT);
-            let count = ((s.width / (ph * tune::SPACING)).floor() as usize).clamp(1, 16);
-            let card_seed = cr::hash(s.mesh.addr ^ s.first.wrapping_mul(0x9e37_79b9));
-            let first_job = jobs.len();
+        for (si, s) in seen.iter().enumerate().filter(|(i, s)| chosen[*i] && in_view(s)) {
+            let near = rank[si] < tune::NEAR;
+            let count = ((s.width / (s.person_height() * tune::SPACING)).floor() as usize).clamp(1, 16);
+            let first_pick = picks.len();
             for j in 0..count {
-                let seed = cr::hash(card_seed ^ (j as u32).wrapping_mul(0x85eb_ca6b));
+                let seed = s.person_seed(j);
                 // The same person near or far (no swap of clothes when a
                 // card changes rank as the camera moves): the robes have
                 // no low-detail version and stay as they are.
                 // A fifth in the togas and robes (the well-off).
                 let hi = if !robes.is_empty() && cr::unit(seed ^ 9) < 0.2 { robes[seed as usize % robes.len()] } else { full[seed as usize % full.len()] };
-                let pick = if near { hi } else { ready.people[hi].0.lod.unwrap_or(hi) };
-                let p = &ready.people[pick].0;
-                let along = -0.5 * s.width + (j as f32 + 0.5 + (cr::unit(seed ^ 1) - 0.5) * 0.4) * s.width / count as f32;
-                // Two rows, as the picture has: every other person a step
-                // back from the arena.
-                let to = [centre[0] - s.base[0], centre[2] - s.base[2]];
-                let tl = (to[0] * to[0] + to[1] * to[1]).sqrt().max(1e-3);
-                let back = if j % 2 == 1 { tune::ROW * ph } else { 0.0 };
-                let pos = [s.base[0] + s.along[0] * along - to[0] / tl * back, s.base[1], s.base[2] + s.along[2] * along - to[1] / tl * back];
-                // Face the arena, give or take.
-                let to = [centre[0] - pos[0], centre[2] - pos[2]];
-                let yaw = to[0].atan2(to[1]) + (cr::unit(seed ^ 2) - 0.5) * 0.7;
-                let size = ph * (0.92 + 0.16 * cr::unit(seed ^ 3)) / (p.max_y - p.min_y).max(1.0);
-                let place = cr::mul(&cr::mul(&cr::translate(pos), &cr::rot(1, yaw)), &cr::mul(&cr::scale(size), &cr::translate([0.0, -p.min_y, 0.0])));
-                // Each person cheers or not (half-raised arms look like a
-                // T-pose), for spells of 3-6 s: the fuller the meter, the
-                // more of them; a short blend between spells.
-                let temper = 0.6 + 0.6 * cr::unit(seed ^ 4);
-                let want = (roar * temper).min(1.0);
-                let spell = 3.0 + 3.0 * cr::unit(seed ^ 7);
-                let tt = t + spell * cr::unit(seed ^ 8);
-                let k = (tt / spell).floor() as u32;
-                let on = |k: u32| if cr::unit(seed ^ k.wrapping_mul(0x2545_f491)) < want { 1.0f32 } else { 0.0 };
-                let blend = ((tt - k as f32 * spell) / 0.5).clamp(0.0, 1.0);
-                let blend = blend * blend * (3.0 - 2.0 * blend);
-                let cheer = on(k.wrapping_sub(1)) + (on(k) - on(k.wrapping_sub(1))) * blend;
-                let mood = Mood { t: t + 10.0 * cr::unit(seed ^ 5), cheer, style: cr::unit(seed ^ 6) };
-                jobs.push(Job { pick, place, mood });
+                picks.push(if near { hi } else { ready.people[hi].0.lod.unwrap_or(hi) });
             }
             // Far cards are re-posed every other frame (half of them each
             // frame); the renderer blends in-between frames anyway.
-            let fresh = near || (now + card_seed as u64) % 2 == 0;
-            plans.push((s.mesh, s.first, card_seed, first_job..jobs.len(), fresh));
+            let fresh = near || (now + s.seed() as u64) % 2 == 0;
+            plans.push((si, first_pick..picks.len(), fresh));
         }
         let tp = std::time::Instant::now();
-        // Whose cards need a pose this frame (new cards too).
-        let mut todo: Vec<usize> = Vec::new();
-        for (mesh, first, _, range, fresh) in &plans {
-            let picks: Vec<usize> = jobs[range.clone()].iter().map(|j| j.pick).collect();
-            let known = self.card_meshes.get(&(*mesh, *first)).is_some_and(|c| c.picks == picks && !c.joints.is_empty());
-            if *fresh || !known {
-                todo.extend(range.clone());
+        // Whose cards need a pose this frame (new cards too); the others
+        // take a copy of their last one.
+        let todo: Vec<Todo> = plans
+            .iter()
+            .map(|(si, range, fresh)| {
+                let (s, picks) = (seen[*si], &picks[range.clone()]);
+                match self.card_meshes.get(&(s.mesh, s.first)) {
+                    Some(c) if !*fresh && c.picks == picks && !c.joints.is_empty() => Todo::Copy(Arc::clone(&c.joints)),
+                    _ => Todo::Pose(s, picks.to_vec()),
+                }
+            })
+            .collect();
+        // Posing (hundreds of people): a few cards at a time, shared with
+        // the persistent workers (no thread starts a frame).
+        let show = Show { centre, roar, t };
+        let posed: Vec<Option<Posed>> = if todo.len() < tune::SHARE || !sor_native::pool::on() {
+            todo.iter().map(|c| Some(c.run(&ready, &show))).collect()
+        } else {
+            let n = todo.len();
+            let todo = Arc::new(todo);
+            let ready = Arc::clone(&ready);
+            let parts: Vec<usize> = (0..n).step_by(tune::SHARE).collect();
+            let done = sor_native::pool::global()
+                .share_map(parts, move |at| todo[at..(at + tune::SHARE).min(n)].iter().map(|c| c.run(&ready, &show)).collect::<Vec<_>>());
+            // (A part that was lost: nobody on its cards this frame.)
+            let mut posed = Vec::with_capacity(n);
+            for (k, part) in done.into_iter().enumerate() {
+                match part {
+                    Some(p) => posed.extend(p.into_iter().map(Some)),
+                    None => posed.resize_with(((k + 1) * tune::SHARE).min(n), || None),
+                }
             }
-        }
-        // Posing (hundreds of people): spread over the cores.
-        let posed: Vec<Vec<Mat4>> = {
-            let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 4);
-            let pose = |&i: &usize| {
-                let j = &jobs[i];
-                let (p, rig) = &ready.people[j.pick];
-                cr::pose(p, rig, j.mood, &j.place)
-            };
-            if threads == 1 || todo.len() < 64 {
-                todo.iter().map(pose).collect()
-            } else if sor_native::pool::on() {
-                // On the persistent workers (no thread starts a frame).
-                let items: Vec<(usize, Mood, Mat4)> = todo.iter().map(|&i| (jobs[i].pick, jobs[i].mood, jobs[i].place)).collect();
-                let ready = Arc::clone(&ready);
-                sor_native::pool::global()
-                    .try_map(items, threads, move |(pick, mood, place)| {
-                        let (p, rig) = &ready.people[pick];
-                        cr::pose(p, rig, mood, &place)
-                    })
-                    .unwrap_or_default()
-            } else {
-                let chunk = todo.len().div_ceil(threads);
-                std::thread::scope(|sc| {
-                    let hs: Vec<_> = todo.chunks(chunk).map(|c| sc.spawn(move || c.iter().map(pose).collect::<Vec<_>>())).collect();
-                    hs.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
-                })
-            }
+            posed
         };
-        let mut poses: HashMap<usize, Vec<Mat4>> = todo.into_iter().zip(posed).collect();
         // No ray-tracing stand-ins: the spectators stay out of the rays
         // (and every other effect), to cost next to nothing.
         let mut material = rd.material;
@@ -879,15 +935,16 @@ impl CrowdPass {
         }
         let mut budget = tune::FIRST_SEND;
         let mut unsent = 0usize;
-        for (mesh, first, _, range, _) in &plans {
-            let picks: Vec<usize> = jobs[range.clone()].iter().map(|j| j.pick).collect();
-            let live: HashSet<MeshKey> = if self.card_meshes.contains_key(&(*mesh, *first)) && self.card_meshes[&(*mesh, *first)].picks == picks {
+        for ((si, range, _), posed) in plans.iter().zip(posed) {
+            let id = (seen[*si].mesh, seen[*si].first);
+            let picks = &picks[range.clone()];
+            let live: HashSet<MeshKey> = if self.card_meshes.get(&id).is_some_and(|c| c.picks == picks) {
                 HashSet::new()
             } else {
                 self.card_meshes.values().map(|c| c.key).collect()
             };
             let (next, free, gone) = (&mut self.next_card, &mut self.free_keys, &mut self.gone);
-            let cm = self.card_meshes.entry((*mesh, *first)).or_insert_with(|| CardMesh { key: card_key(next, free, now, &live), picks: Vec::new(), joints: Vec::new() });
+            let cm = self.card_meshes.entry(id).or_insert_with(|| CardMesh { key: card_key(next, free, now, &live), picks: Vec::new(), joints: Arc::default() });
             let send = if cm.picks != picks {
                 // Never replace a mesh under a key in use: a new key.
                 if !cm.picks.is_empty() {
@@ -896,8 +953,8 @@ impl CrowdPass {
                 }
                 // A reused key may still be marked from its last card.
                 self.card_sent.remove(&cm.key);
-                cm.picks = picks;
-                cm.joints.clear();
+                cm.picks = picks.to_vec();
+                cm.joints = Arc::default();
                 true
             } else {
                 // Not sent yet (a later frame of the first send), or again
@@ -913,12 +970,8 @@ impl CrowdPass {
                     self.card_sent.insert(cm.key);
                 }
             }
-            if range.clone().all(|i| poses.contains_key(&i)) {
-                cm.joints.clear();
-                for i in range.clone() {
-                    cm.joints.extend(poses.remove(&i).unwrap_or_default());
-                }
-            }
+            let Some(posed) = posed else { continue };
+            cm.joints = posed.keep;
             if warming {
                 continue;
             }
@@ -930,7 +983,7 @@ impl CrowdPass {
                 part: PartKey { instance: cm.key.addr, part: 0 },
                 mesh: cm.key,
                 program: ModelProgram::Base,
-                joints: cm.joints.clone(),
+                joints: posed.joints,
                 camera: rd.camera,
                 lights,
                 alpha: alpha.unwrap_or(rd.alpha),
@@ -943,7 +996,7 @@ impl CrowdPass {
         if warming && unsent == 0 && !plans.is_empty() {
             self.warmed = true;
         }
-        let people = jobs.len();
+        let people = picks.len();
         if self.trace {
             self.pose_cost += tp.elapsed().as_secs_f64();
         }

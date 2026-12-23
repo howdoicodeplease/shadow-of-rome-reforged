@@ -43,6 +43,11 @@ pub fn gpu_frame_ms() -> [Option<f32>; 2] {
     *FRAME_MS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Forgets the in-between frames' time: the next one timed counts alone.
+pub fn forget_between_gpu_ms() {
+    FRAME_MS.lock().unwrap_or_else(|e| e.into_inner())[1] = None;
+}
+
 
 struct Slot {
     set: gpu::QuerySet,
@@ -56,6 +61,8 @@ struct Waiting {
     slot: usize,
     labels: Vec<&'static str>,
     between: bool,
+    /// A hidden replay of a load warm-up: not counted.
+    untimed: bool,
     ready: Arc<AtomicBool>,
 }
 
@@ -135,6 +142,9 @@ impl GpuProf {
             };
             s.read.unmap();
             s.busy.store(false, Ordering::Release);
+            if w.untimed {
+                continue;
+            }
             let k = w.between as usize;
             let period = f64::from(self.period);
             let ms = |a: u64, b: u64| b.saturating_sub(a) as f64 * period / 1e6;
@@ -253,6 +263,7 @@ impl Renderer {
     /// timed), adds up the frames whose marks arrived, and picks whether
     /// the next frame is timed.
     pub(crate) fn gprof_end(&mut self, between: bool) {
+        let untimed = between && self.untimed_replay;
         let Some(p) = self.gprof.as_mut() else { return };
         if let Some(slot) = p.cur.take() {
             let labels = std::mem::take(&mut p.labels);
@@ -266,7 +277,7 @@ impl Renderer {
                 let ready = Arc::new(AtomicBool::new(false));
                 let r = Arc::clone(&ready);
                 s.read.map_async(gpu::MapMode::Read, .., move |_| r.store(true, Ordering::Release));
-                p.waiting.push(Waiting { slot, labels, between, ready });
+                p.waiting.push(Waiting { slot, labels, between, untimed, ready });
             } else {
                 p.slots[slot].busy.store(false, Ordering::Release);
             }

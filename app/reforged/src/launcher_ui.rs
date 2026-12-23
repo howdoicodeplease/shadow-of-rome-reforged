@@ -18,6 +18,7 @@ use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
@@ -168,6 +169,10 @@ impl Job {
             Job::Export => "Every texture as PNG and every model as glTF, for modding.",
         }
     }
+    /// Its tools are Windows programs set up with PowerShell or Python.
+    fn windows_only(self) -> bool {
+        matches!(self, Job::Textures | Job::Movies | Job::WideArt)
+    }
     fn args(self, iso: Option<&Path>) -> Vec<String> {
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         match self {
@@ -228,6 +233,11 @@ struct Model {
     show_at_start: bool,
     running: Option<(Job, Child)>,
     message: String,
+    /// The last line a running job wrote, when its output comes here.
+    output: Option<Arc<Mutex<String>>>,
+    /// A controller drives the launcher: show its buttons in the help line.
+    pad: bool,
+    wine: bool,
     hover: Option<Hit>,
     hits: Vec<([f32; 4], Hit)>,
 }
@@ -252,7 +262,7 @@ impl Model {
         }
         let status = scan(&folder);
         let show_at_start = wanted(&folder);
-        Model { folder, settings, status, show_at_start, running: None, message: String::new(), hover: None, hits: Vec::new() }
+        Model { folder, settings, status, show_at_start, running: None, message: String::new(), output: None, pad: false, wine: crate::proton::wine(), hover: None, hits: Vec::new() }
     }
 
     fn installed(&self) -> bool {
@@ -276,10 +286,20 @@ impl Model {
         if self.running.is_some() {
             return;
         }
+        if self.wine && job.windows_only() {
+            self.message = crate::launcher::WINDOWS_ONLY.into();
+            return;
+        }
         let iso = if job == Job::Install {
-            match pick_iso() {
+            // The file window wants a mouse: look in the usual places first
+            // where there may be none (Steam Deck).
+            let found = if self.wine || self.pad { crate::proton::find_iso(&self.folder) } else { None };
+            match found.or_else(|| if self.pad { None } else { pick_iso() }) {
                 Some(p) => Some(p),
-                None => return,
+                None => {
+                    self.message = "No disc image chosen. Put your .iso beside the game or in Downloads, then Install (or click it to choose a file).".into();
+                    return;
+                }
             }
         } else {
             None
@@ -288,9 +308,22 @@ impl Model {
             self.message = "Install the game from your disc image first.".into();
             return;
         }
-        match spawn_job(&self.folder, &job.args(iso.as_deref())) {
+        self.output = None;
+        let spawned = if self.wine {
+            spawn_piped(&self.folder, &job.args(iso.as_deref())).map(|(c, out)| {
+                self.output = Some(out);
+                c
+            })
+        } else {
+            spawn_job(&self.folder, &job.args(iso.as_deref()))
+        };
+        match spawned {
             Ok(child) => {
-                self.message = format!("{}: running in its own window. Close that window to stop it.", job.name());
+                self.message = if self.wine {
+                    format!("{}: starting", job.name())
+                } else {
+                    format!("{}: running in its own window. Close that window to stop it.", job.name())
+                };
                 self.running = Some((job, child));
             }
             Err(e) => self.message = format!("Could not start {}: {e}", job.name()),
@@ -301,10 +334,20 @@ impl Model {
     fn poll(&mut self) -> bool {
         let Some((job, child)) = &mut self.running else { return false };
         match child.try_wait() {
-            Ok(None) => false,
+            Ok(None) => {
+                let Some(line) = self.output.as_ref().map(|o| o.lock().unwrap().clone()) else { return false };
+                let new = !line.is_empty() && line != self.message;
+                if new {
+                    self.message = line;
+                }
+                new
+            }
             Ok(Some(st)) => {
                 self.message = if st.success() {
                     format!("{}: done.", job.name())
+                } else if let Some(o) = &self.output {
+                    // Its last line says why.
+                    o.lock().unwrap().trim_start_matches("reforged: ").to_string()
                 } else {
                     format!("{}: stopped (see its window).", job.name())
                 };
@@ -322,6 +365,31 @@ impl Model {
 
     fn hit(&self, x: f32, y: f32) -> Option<Hit> {
         self.hits.iter().find(|(r, _)| x >= r[0] && y >= r[1] && x < r[0] + r[2] && y < r[1] + r[3]).map(|(_, h)| *h)
+    }
+
+    /// Moves the highlight one step with the d-pad: to the nearest thing
+    /// straight in that direction.
+    fn step(&mut self, dx: f32, dy: f32) {
+        let Some(from) = self.hover.and_then(|h| self.hits.iter().find(|x| x.1 == h)).map(|x| x.0) else {
+            self.hover = [Hit::Play, Hit::Job(Job::Install)].into_iter().find(|h| self.hits.iter().any(|x| x.1 == *h)).or(self.hits.first().map(|x| x.1));
+            return;
+        };
+        let mid = |r: &[f32; 4]| (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
+        let (fx, fy) = mid(&from);
+        let best = self
+            .hits
+            .iter()
+            .filter_map(|(r, h)| {
+                let (x, y) = mid(r);
+                let along = (x - fx) * dx + (y - fy) * dy;
+                let share = |a: f32, al: f32, b: f32, bl: f32| b < a + al && a < b + bl;
+                let line = if dy != 0.0 { share(from[0], from[2], r[0], r[2]) } else { share(from[1], from[3], r[1], r[3]) };
+                (along > 1.0 && line).then_some((along, *h))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0));
+        if let Some((_, h)) = best {
+            self.hover = Some(h);
+        }
     }
 
     /// Draws the whole window at `scale` (physical pixels per logical).
@@ -372,8 +440,13 @@ impl Model {
             c.triangle(((rx + 7.0) * s, (y + 13.5) * s), (rx * s, (y + 9.0) * s), (rx * s, (y + 18.0) * s), GOLD_DIM);
             y += rh;
         }
-        text(&mut c, Face::Belleza, 14.0, x0, y + 14.0, "Click: next value. Right-click: previous. Saved to display.ini.", MUTED);
-        text(&mut c, Face::Belleza, 14.0, x0, y + 32.0, "Everything else (HUD, effects, controls, mods) is in game: press F1.", MUTED);
+        let help = if self.pad {
+            "Left / right: change. A: press. Menu: play. B: quit. Saved to display.ini."
+        } else {
+            "Click: next value. Right-click: previous. Saved to display.ini."
+        };
+        text(&mut c, Face::Belleza, 14.0, x0, y + 14.0, help, MUTED);
+        text(&mut c, Face::Belleza, 14.0, x0, y + 32.0, "Everything else (HUD, effects, controls, mods) is in game: press F1, or pause > Options.", MUTED);
 
         // Right column: game data.
         let (x1, w1) = (580.0, 380.0);
@@ -399,7 +472,8 @@ impl Model {
             (Job::Export, self.status.export),
         ];
         for (job, done) in extras {
-            let enabled = !busy && self.installed();
+            let here = !(self.wine && job.windows_only());
+            let enabled = !busy && self.installed() && here;
             let r = [x1, y, w1, 54.0];
             button(&mut c, r, Hit::Job(job), enabled);
             text(&mut c, Face::Belleza, 17.0, x1 + 14.0, y + 22.0, job.name(), if enabled { TEXT } else { MUTED });
@@ -411,7 +485,7 @@ impl Model {
                 ("not run", MUTED)
             };
             c.text_right(fonts, Face::Belleza, 14.0 * s, (x1 + w1 - 12.0) * s, (y + 21.0) * s, tag, tc);
-            text(&mut c, Face::Belleza, 13.0, x1 + 14.0, y + 42.0, job.blurb(), MUTED);
+            text(&mut c, Face::Belleza, 13.0, x1 + 14.0, y + 42.0, if here { job.blurb() } else { crate::launcher::WINDOWS_ONLY }, MUTED);
             y += 62.0;
         }
         if !self.status.wide_art {
@@ -466,7 +540,7 @@ fn default_index(s: &Setting) -> Option<usize> {
         "upscaling" => "quality",
         "ray_tracing" => "off",
         "fps_cap" => "1000",
-        "vsync" => "off",
+        "vsync" => if crate::proton::steam_deck() { "on" } else { "off" },
         "movies" => "hd",
         "pictures" => "16:9",
         "language" => "english",
@@ -509,6 +583,49 @@ fn spawn_job(folder: &Path, args: &[String]) -> std::io::Result<Child> {
     Command::new(std::env::current_exe()?).args(args).current_dir(folder).spawn()
 }
 
+/// Runs this exe with `args` without a window of its own and keeps the last
+/// line it wrote (Wine and Proton: there a console window needs a keyboard).
+fn spawn_piped(folder: &Path, args: &[String]) -> std::io::Result<(Child, Arc<Mutex<String>>)> {
+    use std::process::Stdio;
+    let mut child = Command::new(std::env::current_exe()?)
+        .args(args)
+        .current_dir(folder)
+        .env(crate::launcher::NO_DIALOGS, "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let last = Arc::new(Mutex::new(String::new()));
+    if let Some(o) = child.stdout.take() {
+        keep_last_line(o, last.clone());
+    }
+    if let Some(e) = child.stderr.take() {
+        keep_last_line(e, last.clone());
+    }
+    Ok((child, last))
+}
+
+/// Reads `from` to its end on a thread of its own; `last` holds the newest
+/// line (progress lines rewrite themselves with a carriage return).
+fn keep_last_line(mut from: impl std::io::Read + Send + 'static, last: Arc<Mutex<String>>) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let (mut line, mut buf) = (Vec::new(), [0u8; 512]);
+        while let Ok(n) = from.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            line.extend_from_slice(&buf[..n]);
+            let text = String::from_utf8_lossy(&line).into_owned();
+            if let Some(t) = text.split(['\r', '\n']).map(str::trim).filter(|t| !t.is_empty()).last() {
+                *last.lock().unwrap() = t.to_string();
+            }
+            if let Some(i) = line.iter().rposition(|&b| b == b'\r' || b == b'\n') {
+                line.drain(..=i);
+            }
+        }
+    })
+}
+
 /// Starts the game as its own process.
 fn spawn_game(folder: &Path) -> std::io::Result<Child> {
     Command::new(std::env::current_exe()?)
@@ -525,7 +642,49 @@ struct App {
     surface: Option<softbuffer::Surface<Rc<Window>, Rc<Window>>>,
     cursor: (f32, f32),
     dirty: bool,
+    pads: Pads,
+    focused: bool,
+    /// The game, once Play started it.
+    game: Option<Child>,
     result: Result<(), String>,
+}
+
+/// Controllers in the launcher.
+struct Pads {
+    pads: crate::gamepad::Gamepads,
+    was: crate::gamepad::MenuPad,
+    /// When a held direction repeats next.
+    again: Instant,
+}
+
+/// How often the controllers are read.
+const PAD_POLL: Duration = Duration::from_millis(16);
+
+impl Pads {
+    /// What was pressed since the last look (a held direction repeats).
+    fn read(&mut self) -> crate::gamepad::MenuPad {
+        self.pads.poll();
+        let now = self.pads.menu_pad().unwrap_or_default();
+        let was = std::mem::replace(&mut self.was, now);
+        let t = Instant::now();
+        let any = |m: &crate::gamepad::MenuPad| m.up || m.down || m.left || m.right;
+        let repeat = any(&now) && any(&was) && t >= self.again;
+        if any(&now) && !any(&was) {
+            self.again = t + Duration::from_millis(400);
+        } else if repeat {
+            self.again = t + Duration::from_millis(110);
+        }
+        crate::gamepad::MenuPad {
+            up: now.up && (!was.up || repeat),
+            down: now.down && (!was.down || repeat),
+            left: now.left && (!was.left || repeat),
+            right: now.right && (!was.right || repeat),
+            confirm: now.confirm && !was.confirm,
+            back: now.back && !was.back,
+            close: now.close && !was.close,
+            ..Default::default()
+        }
+    }
 }
 
 impl App {
@@ -536,15 +695,16 @@ impl App {
         if surface.resize(w, h).is_err() {
             return;
         }
-        let scale = size.width as f32 / W;
+        let (scale, ox, oy) = fit(size);
         let canvas = self.model.draw(&self.fonts, scale);
         let bytes = canvas.bytes();
         let Ok(mut buf) = surface.buffer_mut() else { return };
         let cw = canvas.w as usize;
         for y in 0..size.height as usize {
             for x in 0..size.width as usize {
-                let v = if x < cw && y < canvas.h as usize {
-                    let i = (y * cw + x) * 4;
+                let (cx, cy) = (x.wrapping_sub(ox as usize), y.wrapping_sub(oy as usize));
+                let v = if cx < cw && cy < canvas.h as usize {
+                    let i = (cy * cw + cx) * 4;
                     (bytes[i] as u32) << 16 | (bytes[i + 1] as u32) << 8 | bytes[i + 2] as u32
                 } else {
                     0
@@ -556,9 +716,51 @@ impl App {
         self.dirty = false;
     }
 
+    fn under_mouse(&self) -> Option<Hit> {
+        let (s, ox, oy) = self.window.as_ref().map_or((1.0, 0.0, 0.0), |w| fit(w.inner_size()));
+        self.model.hit((self.cursor.0 - ox) / s, (self.cursor.1 - oy) / s)
+    }
+
     fn click(&mut self, el: &ActiveEventLoop, back: bool) {
-        let s = self.window.as_ref().map_or(1.0, |w| w.inner_size().width as f32 / W);
-        let Some(hit) = self.model.hit(self.cursor.0 / s, self.cursor.1 / s) else { return };
+        self.model.pad = false;
+        self.dirty = true;
+        let Some(hit) = self.under_mouse() else { return };
+        self.press(el, hit, back);
+    }
+
+    /// One look at the controllers: the d-pad or left stick moves the
+    /// highlight and changes settings, A presses, Menu plays, B quits.
+    fn controller(&mut self, el: &ActiveEventLoop) {
+        let p = self.pads.read();
+        if !self.focused || !(p.up || p.down || p.left || p.right || p.confirm || p.back || p.close) {
+            return;
+        }
+        if !std::mem::replace(&mut self.model.pad, true) {
+            // Not from wherever the mouse pointer happened to rest.
+            self.model.hover = None;
+        }
+        self.dirty = true;
+        let hover = self.model.hover;
+        if p.up || p.down {
+            self.model.step(0.0, if p.down { 1.0 } else { -1.0 });
+        } else if p.left || p.right {
+            match hover {
+                Some(Hit::Setting(i)) => self.model.cycle(i, p.left),
+                _ => self.model.step(if p.right { 1.0 } else { -1.0 }, 0.0),
+            }
+        } else if p.confirm {
+            match hover {
+                Some(h) => self.press(el, h, false),
+                None => self.model.step(0.0, 1.0),
+            }
+        } else if p.close {
+            self.play(el);
+        } else if p.back {
+            el.exit();
+        }
+    }
+
+    fn press(&mut self, el: &ActiveEventLoop, hit: Hit, back: bool) {
         self.model.message.clear();
         match hit {
             Hit::Setting(i) => self.model.cycle(i, back),
@@ -579,7 +781,10 @@ impl App {
             return;
         }
         match spawn_game(&self.model.folder) {
-            Ok(_) => el.exit(),
+            Ok(c) => {
+                self.game = Some(c);
+                el.exit();
+            }
             Err(e) => self.model.message = format!("Could not start the game: {e}"),
         }
     }
@@ -619,12 +824,12 @@ impl ApplicationHandler for App {
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, ev: WindowEvent) {
         match ev {
             WindowEvent::CloseRequested => el.exit(),
+            WindowEvent::Focused(on) => self.focused = on,
             WindowEvent::RedrawRequested => self.redraw(),
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => self.dirty = true,
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor = (position.x as f32, position.y as f32);
-                let s = self.window.as_ref().map_or(1.0, |w| w.inner_size().width as f32 / W);
-                let h = self.model.hit(self.cursor.0 / s, self.cursor.1 / s);
+                let h = self.under_mouse();
                 if h != self.model.hover {
                     self.model.hover = h;
                     self.dirty = true;
@@ -645,6 +850,7 @@ impl ApplicationHandler for App {
     }
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        self.controller(el);
         if self.model.poll() {
             self.dirty = true;
         }
@@ -653,9 +859,17 @@ impl ApplicationHandler for App {
                 w.request_redraw();
             }
         }
-        let next = if self.model.running.is_some() { Duration::from_millis(500) } else { Duration::from_secs(2) };
-        el.set_control_flow(ControlFlow::WaitUntil(Instant::now() + next));
+        el.set_control_flow(ControlFlow::WaitUntil(Instant::now() + PAD_POLL));
     }
+}
+
+/// Physical pixels per logical one, and where the launcher starts: all of
+/// it stays in the window, in the middle, whatever shape that was given
+/// (SteamOS makes windows fill the screen).
+fn fit(size: winit::dpi::PhysicalSize<u32>) -> (f32, f32, f32) {
+    let (w, h) = (size.width as f32, size.height as f32);
+    let s = (w / W).min(h / H).max(0.1);
+    (s, ((w - W * s) / 2.0).max(0.0).floor(), ((h - H * s) / 2.0).max(0.0).floor())
 }
 
 /// Shows the launcher until the player presses Play (the game starts as
@@ -669,10 +883,25 @@ pub fn run(folder: PathBuf) -> Result<(), String> {
         surface: None,
         cursor: (0.0, 0.0),
         dirty: true,
+        pads: Pads {
+            pads: crate::gamepad::Gamepads::new(Default::default(), Default::default()),
+            was: Default::default(),
+            again: Instant::now(),
+        },
+        focused: true,
+        game: None,
         result: Ok(()),
     };
     el.run_app(&mut app).map_err(|e| e.to_string())?;
-    app.result
+    let (wine, game, result) = (app.model.wine, app.game.take(), std::mem::replace(&mut app.result, Ok(())));
+    // Its window and controllers too: they are the game's now.
+    drop(app);
+    // Steam takes the game for closed when the program it started is gone,
+    // so under Proton the launcher stays, without a window, until then.
+    if let (true, Some(mut g)) = (wine, game) {
+        let _ = g.wait();
+    }
+    result
 }
 
 #[cfg(test)]
@@ -705,6 +934,61 @@ mod tests {
         set_wanted(&dir, false);
         assert!(!wanted(&dir));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn controller_reaches_everything() {
+        let mut m = Model::new(std::env::temp_dir().join("sor-launcher-none"));
+        m.status.installed = Ok(());
+        m.wine = false;
+        m.draw(&Fonts::new(), 1.0);
+        m.step(0.0, 1.0);
+        assert_eq!(m.hover, Some(Hit::Play), "the first press lands on Play");
+        // Walk everywhere the four directions lead.
+        let all = [(0.0, 1.0), (0.0, -1.0), (1.0, 0.0), (-1.0, 0.0)];
+        let mut seen = vec![Hit::Play];
+        let mut i = 0;
+        while i < seen.len() {
+            for (dx, dy) in all {
+                // Sideways on a setting changes its value instead.
+                if dx != 0.0 && matches!(seen[i], Hit::Setting(_)) {
+                    continue;
+                }
+                m.hover = Some(seen[i]);
+                m.step(dx, dy);
+                let h = m.hover.unwrap();
+                if !seen.contains(&h) {
+                    seen.push(h);
+                }
+            }
+            i += 1;
+        }
+        for (_, h) in &m.hits {
+            assert!(seen.contains(h), "{h:?} cannot be reached with a controller");
+        }
+        m.hover = Some(Hit::Play);
+        m.step(0.0, -1.0);
+        assert!(matches!(m.hover, Some(Hit::Job(_))), "up from Play stays on its side");
+        // Down the settings and back up is one row at a time.
+        m.hover = Some(Hit::Setting(3));
+        m.step(0.0, 1.0);
+        assert_eq!(m.hover, Some(Hit::Setting(4)));
+        m.step(0.0, -1.0);
+        assert_eq!(m.hover, Some(Hit::Setting(3)));
+        // And out of the settings again: from the last row to Play.
+        m.hover = Some(Hit::ShowAtStart);
+        m.step(1.0, 0.0);
+        assert!(matches!(m.hover, Some(Hit::Quit | Hit::Play)));
+    }
+
+    #[test]
+    fn job_output_keeps_the_newest_line() {
+        let last = Arc::new(Mutex::new(String::new()));
+        let text: &[u8] = b"Setup\n\r  Copying:   1%  \r  Copying:   2%  ";
+        keep_last_line(text, last.clone()).join().unwrap();
+        assert_eq!(*last.lock().unwrap(), "Copying:   2%");
+        keep_last_line(&b"reforged: no space\n"[..], last.clone()).join().unwrap();
+        assert_eq!(*last.lock().unwrap(), "reforged: no space");
     }
 
     /// Draws the launcher into launcher-preview.png (target dir) to look at.

@@ -322,6 +322,15 @@ impl Swapchain {
             }
         };
         let present_mode = pick_present_mode(&modes, mode);
+        if extent.width == 0 || extent.height == 0 {
+            // A minimised window: no swapchain can be made for it. `acquire`
+            // says out of date until the window has a size again.
+            self.format = format;
+            self.color_space = color_space;
+            self.extent = extent;
+            self.present_mode = present_mode;
+            return Ok(());
+        }
         let mut count = caps.min_image_count + 1;
         if caps.max_image_count != 0 {
             count = count.min(caps.max_image_count);
@@ -426,6 +435,7 @@ impl Swapchain {
     /// swapchain is SDR.
     pub fn set_hdr_metadata(&self, m: HdrMetadata) -> bool {
         if self.hdr == Hdr::Off
+            || self.swapchain == vk::SwapchainKHR::null()
             || !has_extension(&self.ctx.device_extensions, ash::ext::hdr_metadata::NAME)
         {
             return false;
@@ -482,7 +492,14 @@ impl Swapchain {
 
     /// Acquires the next image, with the semaphores the submit and present
     /// need. `frame` selects the acquire semaphore (a frame-in-flight slot).
+    ///
+    /// When the window changed ([`Error::out_of_date`]) there is no image and
+    /// the semaphore is never signalled: commands that waited for it would
+    /// wait forever. Recreate and acquire again.
     pub fn acquire(&mut self, frame: usize) -> Result<Acquired> {
+        if self.images.is_empty() {
+            return Err(Error::Vk("vkAcquireNextImageKHR", vk::Result::ERROR_OUT_OF_DATE_KHR));
+        }
         let acquired = self.acquire[frame % self.acquire.len()];
         let r = unsafe {
             // SAFETY: valid swapchain; the semaphore is ours and not in use
@@ -501,14 +518,6 @@ impl Swapchain {
                 render_done: self.render_done[image as usize],
                 suboptimal,
             }),
-            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) | Err(vk::Result::SUBOPTIMAL_KHR) => {
-                Ok(Acquired {
-                    image: 0,
-                    acquired,
-                    render_done: self.render_done[0],
-                    suboptimal: true,
-                })
-            }
             Err(e) => Err(Error::Vk("vkAcquireNextImageKHR", e)),
         }
     }

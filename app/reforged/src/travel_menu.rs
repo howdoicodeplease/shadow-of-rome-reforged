@@ -13,8 +13,10 @@
 //!
 //! Without the game data (no `IMAGE0/0098.bin`) it falls back to a 16:9
 //! card listing the places. Painted on the same software canvas as the PC
-//! menus.
+//! menus; the map itself on a worker thread, and only the parts that
+//! changed (`travel_map`): the game runs on under it during a trip.
 
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use std::sync::Arc;
@@ -23,19 +25,17 @@ use sor_machine::pcboot::Language;
 use sor_machine::travel::{Answer, Request};
 
 use crate::travel_art::Art;
+use crate::travel_map::{Foot, Geom, Look, Patch, Worker};
 
 use crate::gamepad::MenuPad;
 use crate::ui::{rgb, Canvas, Face, Fonts, Rgba};
 
-const INK: Rgba = rgb(0xf3e7cd, 1.0);
-const SOFT: Rgba = rgb(0xd8ccb6, 0.92);
+pub(crate) const INK: Rgba = rgb(0xf3e7cd, 1.0);
+pub(crate) const SOFT: Rgba = rgb(0xd8ccb6, 0.92);
 const NOTE: Rgba = rgb(0xb49d7e, 1.0);
-const GOLD: Rgba = rgb(0xe0b25c, 1.0);
-const RULE: Rgba = rgb(0xb49d7e, 0.7);
-const SHADOW: Rgba = [0.0, 0.0, 0.0, 0.75];
-/// The map's lit buildings: offered places dimmed (the map's own
-/// 0x60/0x80), the one under the cursor glowing.
-const DIM: f32 = 0.75;
+pub(crate) const GOLD: Rgba = rgb(0xe0b25c, 1.0);
+pub(crate) const RULE: Rgba = rgb(0xb49d7e, 0.7);
+pub(crate) const SHADOW: Rgba = [0.0, 0.0, 0.0, 0.75];
 /// The glow's beat and how often the map is repainted for it.
 const GLOW_PERIOD: f32 = 1.2;
 const GLOW_FRAME: Duration = Duration::from_millis(50);
@@ -85,16 +85,22 @@ pub struct TravelMenu {
     /// has left the area yet. The map stays up (and no loading card
     /// shows) until the new place is on screen.
     trip: Option<(String, Instant, bool)>,
-    /// Window position of the map and its scale (layout units to pixels),
-    /// for the mouse.
-    geom: Option<(f32, f32, f32, f32)>,
-    /// The game's map art: read on first use (`None` = not tried yet).
+    /// Where the map is in the window, for the mouse.
+    geom: Option<Geom>,
+    /// The game's map art, from the worker (`None` = not read yet).
     art: Option<Result<Arc<Art>, String>>,
+    /// Paints the map (started when it first opens).
+    worker: Option<Worker>,
+    /// Which painting of the whole map the window shows or waits for.
+    gen: u64,
+    /// The whole map of `gen` is on the GPU.
+    ready: bool,
+    /// What the worker was last asked for, and when.
+    asked: Option<(Look, Instant)>,
+    /// Painted, not uploaded yet.
+    patches: VecDeque<Patch>,
     /// The labels' language.
     pub language: Language,
-    /// The map with the offered places dimly lit, for the size and the
-    /// places it was painted for.
-    base: Option<(u32, u32, Vec<u16>, Canvas)>,
     /// Test pictures: read the art from here instead of the game folder.
     #[cfg(test)]
     art_dir: Option<std::path::PathBuf>,
@@ -109,7 +115,6 @@ pub struct TravelMenu {
     pad_next: Option<Instant>,
     /// The answer for the game, taken by the host.
     answer: Option<Closed>,
-    last_paint: Instant,
 }
 
 /// The pad buttons as the menu reads them: `modern` = Cross / A confirms
@@ -133,8 +138,12 @@ impl TravelMenu {
             trip: None,
             geom: None,
             art: None,
+            worker: None,
+            gen: 0,
+            ready: false,
+            asked: None,
+            patches: VecDeque::new(),
             language: Language::English,
-            base: None,
             #[cfg(test)]
             art_dir: None,
             cursor: 0,
@@ -145,7 +154,6 @@ impl TravelMenu {
             pad_dir: 0,
             pad_next: None,
             answer: None,
-            last_paint: Instant::now(),
         }
     }
 
@@ -199,17 +207,15 @@ impl TravelMenu {
         println!("reforged: travel map ({kind:?}): {}", names.join(", "));
         self.kind = kind;
         self.trip = None;
-        if self.art.is_none() {
+        if self.worker.is_none() && self.art.is_none() {
             #[cfg(test)]
             let dir = self.art_dir.clone().unwrap_or_else(crate::launcher::data_dir);
             #[cfg(not(test))]
             let dir = crate::launcher::data_dir();
-            let art = crate::travel_art::load(&dir, self.language).map(Arc::new);
-            if let Err(e) = &art {
-                println!("reforged: travel map: no map art ({e}): showing the list");
-            }
-            self.art = Some(art);
+            self.worker = Some(Worker::new(dir, self.language));
         }
+        // A new map: nothing of the last one may show.
+        self.renew();
         self.cursor = req.cursor.min(req.places.len().saturating_sub(1));
         self.req = Some(req);
         self.opened = Instant::now();
@@ -279,10 +285,10 @@ impl TravelMenu {
     /// The place under the pointer (window pixels), if any: a lit
     /// building, or the label shown.
     fn hit(&self, x: f32, y: f32) -> Option<usize> {
-        let (ox, oy, sx, sy) = self.geom?;
+        let Geom { x0, y0, sx, sy, .. } = self.geom?;
         let Some(Ok(art)) = &self.art else { return None };
         let r = self.req.as_ref()?;
-        let (u, v) = ((x - ox) / sx, (y - oy) / sy);
+        let (u, v) = ((x - x0 as f32) / sx, (y - y0 as f32) / sy);
         let inside = |s: &crate::travel_art::Spr, pad: f32| u >= s.x - pad && u < s.x + s.w + pad && v >= s.y - pad && v < s.y + s.h + pad;
         if let Some(l) = r.places.get(self.cursor).and_then(|p| art.names.get(usize::from(p.name_no))) {
             if l.iter().any(|s| inside(s, 0.0)) {
@@ -370,25 +376,107 @@ impl TravelMenu {
         false
     }
 
+    /// The list card wants painting (the map has [`Self::poll`]).
     pub fn needs_paint(&self, w: u32, h: u32) -> bool {
-        self.dirty || self.painted != Some((w, h)) || (self.req.is_some() && self.has_art() && self.last_paint.elapsed() >= GLOW_FRAME)
+        !self.on_map() && (self.dirty || self.painted != Some((w, h)))
     }
 
-    fn has_art(&self) -> bool {
-        matches!(self.art, Some(Ok(_)))
+    /// The game's map shows (or is being painted), not the list card.
+    pub fn on_map(&self) -> bool {
+        !matches!(self.art, Some(Err(_)))
     }
 
-    /// Paints the card for a `w` x `h` window: the canvas and its top-left
-    /// corner. The card is 16:9, at most 62% of the window's height.
+    /// The whole map is on the GPU and may be drawn.
+    pub fn map_ready(&self) -> bool {
+        self.ready
+    }
+
+    /// The map on the GPU no longer counts: painted whole again.
+    fn renew(&mut self) {
+        self.gen += 1;
+        self.ready = false;
+        self.asked = None;
+        self.patches.clear();
+    }
+
+    /// Once a redraw while the map is up: takes what the worker painted,
+    /// asks for what has changed since, and returns what to upload now.
+    /// The whole map comes in strips, one a redraw, so no redraw waits
+    /// for 18 MB; the small parts (glow, label, footer) all at once.
+    pub fn poll(&mut self, w: u32, h: u32, hints: (&str, &str)) -> Vec<Patch> {
+        let geom = Geom::new(w, h);
+        if self.geom != Some(geom) {
+            self.geom = Some(geom);
+            self.renew();
+        }
+        let Some(worker) = self.worker.as_mut() else { return Vec::new() };
+        if let Some(done) = worker.take() {
+            if self.art.is_none() {
+                if let Err(e) = &done.art {
+                    println!("reforged: travel map: no map art ({e}): showing the list");
+                }
+                self.art = Some(done.art);
+            }
+            if done.gen == self.gen {
+                self.patches.extend(done.patches);
+            }
+        }
+        if !self.on_map() {
+            self.worker = None;
+            self.dirty = true;
+            return Vec::new();
+        }
+        // The next picture: only once this one is on the GPU, and the glow
+        // on its own beat.
+        if self.patches.is_empty() && self.worker.as_ref().is_some_and(|w| !w.busy()) {
+            let due = self.dirty || self.asked.as_ref().is_none_or(|(_, t)| t.elapsed() >= GLOW_FRAME);
+            if let Some(look) = due.then(|| self.look(geom, hints)).flatten() {
+                self.dirty = false;
+                if self.asked.as_ref().is_none_or(|(l, _)| *l != look) {
+                    if let Some(worker) = self.worker.as_mut() {
+                        worker.ask(look.clone());
+                    }
+                }
+                self.asked = Some((look, Instant::now()));
+            }
+        }
+        let n = match self.patches.front() {
+            Some(p) if p.whole => 1,
+            _ => self.patches.len(),
+        };
+        let out: Vec<Patch> = self.patches.drain(..n).collect();
+        self.ready |= out.last().is_some_and(|p| p.whole && p.last);
+        out
+    }
+
+    /// What the map should show now.
+    fn look(&self, geom: Geom, hints: (&str, &str)) -> Option<Look> {
+        let r = self.req.as_ref()?;
+        let place = r.places.get(self.cursor)?;
+        // The place under the cursor glows (the map's blink, smoothed).
+        let t = self.opened.elapsed().as_secs_f32();
+        let glow = 0.55 + 0.45 * (0.5 + 0.5 * (t * std::f32::consts::TAU / GLOW_PERIOD).sin());
+        let foot = match &self.trip {
+            Some((t, since, _)) => Foot::Trip(format!("{t}{}", ".".repeat(1 + (since.elapsed().as_millis() / 400 % 3) as usize))),
+            None => Foot::Hints(hints.0.into(), hints.1.into()),
+        };
+        Some(Look {
+            gen: self.gen,
+            geom,
+            places: r.places.iter().map(|p| p.name_no).collect(),
+            here: r.places.iter().find(|p| p.here).map(|p| p.name_no),
+            cursor: (place.name_no, place.name.clone()),
+            glow,
+            foot,
+        })
+    }
+
+    /// Paints the list card for a `w` x `h` window: the canvas and its
+    /// top-left corner. The card is 16:9, at most 62% of the window's height.
     /// `hints` = (travel, stay) button names for the footer.
     pub fn paint(&mut self, w: u32, h: u32, hints: (&str, &str)) -> Option<(Canvas, u32, u32)> {
         self.dirty = false;
         self.painted = Some((w, h));
-        self.last_paint = Instant::now();
-        if let Some(Ok(art)) = &self.art {
-            let art = Arc::clone(art);
-            return self.paint_map(&art, w, h, hints);
-        }
         let r = self.req.as_ref()?;
         let (ww, wh) = (w as f32, h as f32);
         let ch = (wh * 0.62).min(ww * 0.9 * 9.0 / 16.0).max(180.0);
@@ -443,108 +531,6 @@ impl TravelMenu {
         }
         let x0 = ((ww - cw) / 2.0).max(0.0) as u32;
         let y0 = ((wh - ch) / 2.0).max(0.0) as u32;
-        Some((c, x0, y0))
-    }
-}
-
-impl TravelMenu {
-    /// The game's map, 4:3 as the game draws it, as large as fits above a
-    /// footer line, centred in the window (the scene shows dimmed at the
-    /// sides, so the screen stays 16:9).
-    fn paint_map(&mut self, art: &Art, w: u32, h: u32, hints: (&str, &str)) -> Option<(Canvas, u32, u32)> {
-        use crate::travel_art::{H, LIT, W};
-        let r = self.req.as_ref()?;
-        let (ww, wh) = (w as f32, h as f32);
-        let foot = (wh * 0.065).max(22.0);
-        let ph = (wh * 0.9 - foot).min(ww * 0.94 * 3.0 / 4.0).max(120.0);
-        let pw = ph * 4.0 / 3.0;
-        let (sx, sy) = (pw / W, ph / H);
-        let (cw, ch) = (pw.ceil() as u32, (ph + foot).ceil() as u32);
-        let at = |s: &crate::travel_art::Spr| [s.x * sx, s.y * sy, s.w * sx, s.h * sy];
-        let src = |s: &crate::travel_art::Spr| [s.u, s.v, s.w, s.h];
-        let nos: Vec<u16> = r.places.iter().map(|p| p.name_no).collect();
-        let fresh = !matches!(&self.base, Some((bw, bh, bn, _)) if (*bw, *bh) == (cw, ch) && *bn == nos);
-        if fresh {
-            let mut b = Canvas::new(cw, ch);
-            b.image_part(&art.map.px, art.map.w, art.map.h, src(&art.bare), at(&art.bare), [1.0; 4]);
-            for &no in &nos {
-                if let Some(s) = art.lits.get(usize::from(no)).filter(|_| usize::from(no) < LIT) {
-                    b.image_part(&art.lit.px, art.lit.w, art.lit.h, src(s), at(s), [DIM, DIM, DIM, 1.0]);
-                }
-            }
-            self.base = Some((cw, ch, nos.clone(), b));
-        }
-        let mut c = self.base.as_ref()?.3.clone();
-        let f = &self.fonts;
-        let place = r.places.get(self.cursor)?;
-        let no = usize::from(place.name_no);
-        // The place under the cursor glows (the map's blink, smoothed).
-        let t = self.opened.elapsed().as_secs_f32();
-        let k = 0.55 + 0.45 * (0.5 + 0.5 * (t * std::f32::consts::TAU / GLOW_PERIOD).sin());
-        if let Some(s) = art.lits.get(no).filter(|_| no < LIT) {
-            c.image_part(&art.lit.px, art.lit.w, art.lit.h, src(s), at(s), [k * 1.3, k * 1.2, k * 1.05, k]);
-        }
-        let labels = art.names.get(no).filter(|l| !l.is_empty());
-        match labels {
-            Some(l) => {
-                for s in l {
-                    c.image_part(&art.labels.px, art.labels.w, art.labels.h, src(s), at(s), [1.0; 4]);
-                }
-            }
-            None => {
-                // No label of its own: its name on a plate near the bottom.
-                let size = ph * 0.045;
-                let tw = Canvas::measure(f, Face::Cinzel, size, &place.name);
-                let (bx, by, bw, bh) = ((pw - tw) / 2.0 - size, ph * 0.84, tw + size * 2.0, size * 1.6);
-                c.rrect(bx, by, bw, bh, bh * 0.2, [0.06, 0.045, 0.03, 0.85]);
-                c.rrect_line(bx, by, bw, bh, bh * 0.2, (ph * 0.003).max(1.0), RULE);
-                c.text_centred(f, Face::Cinzel, size, pw / 2.0, by + bh * 0.5 + size * 0.36, &place.name, INK);
-            }
-        }
-        // "You are here" under the building of the place the player is in.
-        if let Some(s) = r.places.iter().find(|p| p.here).and_then(|p| art.lits.get(usize::from(p.name_no)).filter(|_| usize::from(p.name_no) < LIT)) {
-            let size = (ph * 0.03).max(11.0);
-            let text = "You are here";
-            let tw = Canvas::measure(f, Face::Belleza, size, text);
-            let cx = (s.x + s.w / 2.0) * sx;
-            let top = ((s.y + s.h) * sy + size * 0.2).min(ph - size * 2.0);
-            let (bw, bh) = (tw + size * 1.2, size * 1.5);
-            let bx = (cx - bw / 2.0).clamp(0.0, pw - bw);
-            let pin = size * 0.35;
-            c.triangle((cx - pin, top + pin), (cx + pin, top + pin), (cx, top), GOLD);
-            c.rrect(bx, top + pin, bw, bh, bh * 0.25, [0.06, 0.045, 0.03, 0.88]);
-            c.rrect_line(bx, top + pin, bw, bh, bh * 0.25, (ph * 0.0025).max(1.0), GOLD);
-            c.text_centred(f, Face::Belleza, size, bx + bw / 2.0, top + pin + bh * 0.5 + size * 0.34, text, GOLD);
-        }
-        // Footer: the buttons, or the trip under way.
-        let fs = (foot * 0.42).max(12.0);
-        let base = ph + foot * 0.62;
-        let shadowed = |c: &mut Canvas, x: f32, t: &str, col: Rgba, side: i32| {
-            let o = (fs * 0.07).max(1.0);
-            for (dx, cc) in [(o, SHADOW), (0.0, col)] {
-                match side {
-                    -1 => {
-                        c.text(f, Face::Belleza, fs, x + dx, base + dx, t, cc);
-                    }
-                    0 => c.text_centred(f, Face::Belleza, fs, x + dx, base + dx, t, cc),
-                    _ => c.text_right(f, Face::Belleza, fs, x + dx, base + dx, t, cc),
-                }
-            }
-        };
-        match &self.trip {
-            Some((t, since, _)) => {
-                let dots = ".".repeat(1 + (since.elapsed().as_millis() / 400 % 3) as usize);
-                shadowed(&mut c, pw / 2.0, &format!("{t}{dots}"), GOLD, 0);
-            }
-            None => {
-                let (travel, stay) = hints;
-                shadowed(&mut c, pw * 0.03, stay, SOFT, -1);
-                shadowed(&mut c, pw * 0.97, travel, SOFT, 1);
-            }
-        }
-        let x0 = ((ww - cw as f32) / 2.0).max(0.0) as u32;
-        let y0 = ((wh - ch as f32) / 2.0).max(0.0) as u32;
-        self.geom = Some((x0 as f32, y0 as f32, sx, sy));
         Some((c, x0, y0))
     }
 }
@@ -657,26 +643,101 @@ mod tests {
         let mut m = TravelMenu::new();
         m.art_dir = Some(dir.into());
         m.open_hub(req());
-        assert!(m.has_art());
         for (w, h) in [(1280, 720), (3440, 1440), (1280, 1024), (800, 450), (1920, 1080)] {
-            let (c, x, y) = m.paint(w, h, ("Enter: travel", "Esc: stay here")).expect("painted");
-            assert!(x + c.w <= w && y + c.h <= h, "{w}x{h}");
-            assert!(c.w < w, "the scene shows at the sides: {w}x{h}");
+            let p = whole_map(&mut m, w, h);
+            assert!(m.on_map());
+            let g = m.geom.unwrap();
+            assert!(g.x0 + g.cw <= w && g.y0 + g.ch <= h, "{w}x{h}");
+            assert!(g.cw < w, "the scene shows at the sides: {w}x{h}");
+            assert_eq!(p.iter().map(|p| p.rect[3]).sum::<u32>(), g.ch, "strips cover the map");
         }
         // The mouse: Pansa's House lit building (layout 334,228 56x56).
-        let _ = m.paint(1920, 1080, ("", "")).unwrap();
-        let (ox, oy, sx, sy) = m.geom.unwrap();
-        m.hover(ox + 362.0 * sx, oy + 256.0 * sy);
+        let g = m.geom.unwrap();
+        m.hover(g.x0 as f32 + 362.0 * g.sx, g.y0 as f32 + 256.0 * g.sy);
         assert_eq!(m.cursor, 1);
-        m.hover(ox + 2.0, oy + 2.0);
+        m.hover(g.x0 as f32 + 2.0, g.y0 as f32 + 2.0);
         assert_eq!(m.cursor, 1, "nothing under the pointer: the cursor stays");
-        // The glow repaints; a closed map does not.
-        m.last_paint = Instant::now() - GLOW_FRAME;
-        assert!(m.needs_paint(1920, 1080));
+        // From here on only parts of it are painted.
+        let start = Instant::now();
+        let mut n = 0;
+        while start.elapsed() < Duration::from_millis(400) {
+            for p in m.poll(1920, 1080, ("Enter: travel", "Esc: stay here")) {
+                assert!(!p.whole && p.rect[2] * p.rect[3] < g.cw * g.ch / 8, "a part: {:?}", p.rect);
+                n += 1;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(n >= 2, "the glow goes on: {n} parts");
+        assert!(m.map_ready());
+        // Opened again: not shown until it is painted anew.
         armed(&mut m);
         m.back();
-        m.dirty = false;
-        assert!(!m.needs_paint(1920, 1080));
+        m.open_hub(req());
+        assert!(!m.map_ready());
+        whole_map(&mut m, 1920, 1080);
+    }
+
+    /// Polls until the whole map has come.
+    fn whole_map(m: &mut TravelMenu, w: u32, h: u32) -> Vec<Patch> {
+        let start = Instant::now();
+        let mut out = Vec::new();
+        loop {
+            let p = m.poll(w, h, ("Cross: travel", "Circle / Start: stay here"));
+            assert!(p.len() <= 1, "one strip a redraw");
+            out.extend(p);
+            if m.map_ready() {
+                return out;
+            }
+            assert!(m.on_map() && start.elapsed().as_secs() < 30, "the map comes");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// `SOR_GAME_DIR=<game folder> [SOR_TRIP_SECONDS=20]`: a trip at 4K as
+    /// the main loop runs it: a tick every 1/60 s, the map brought up to
+    /// date between them. Prints the tick intervals; none may be late for
+    /// the map's sake (it painted all of itself 20 times a second here
+    /// once: every third tick 10 ms and more late).
+    #[test]
+    #[ignore]
+    fn trip_ticks() {
+        let Some(dir) = std::env::var_os("SOR_GAME_DIR") else { return };
+        let secs: u64 = std::env::var("SOR_TRIP_SECONDS").ok().and_then(|v| v.parse().ok()).unwrap_or(20);
+        let mut m = TravelMenu::new();
+        m.art_dir = Some(dir.into());
+        m.open_hub(req());
+        whole_map(&mut m, 3840, 2160);
+        m.step(1);
+        armed(&mut m);
+        assert!(m.confirm());
+        let tick = Duration::from_nanos(16_666_667);
+        let (start, mut due, mut last) = (Instant::now(), Instant::now() + tick, Instant::now());
+        let (mut ticks, mut longest, mut bytes) = (Vec::new(), Duration::ZERO, 0usize);
+        while start.elapsed().as_secs() < secs {
+            if Instant::now() >= due {
+                let now = Instant::now();
+                ticks.push((now - last).as_secs_f32() * 1000.0);
+                last = now;
+                due += tick;
+            }
+            let t = Instant::now();
+            for p in m.poll(3840, 2160, ("", "")) {
+                bytes += p.bytes.len();
+            }
+            longest = longest.max(t.elapsed());
+            std::thread::sleep(Duration::from_micros(300));
+        }
+        let late = ticks.iter().filter(|&&t| t > 25.0).count();
+        println!(
+            "trip at 4K: {} ticks, 1% low {:.1}, 0.1% low {:.1} fps, {late} late, worst {:.1} ms; longest map step {:.2} ms, {:.1} MB uploaded a second",
+            ticks.len(),
+            crate::timing::low_fps(ticks.iter().copied(), 0.01),
+            crate::timing::low_fps(ticks.iter().copied(), 0.001),
+            ticks.iter().copied().fold(0.0, f32::max),
+            longest.as_secs_f32() * 1000.0,
+            bytes as f32 / 1e6 / secs as f32
+        );
+        println!("first ticks, ms: {:?}", ticks.iter().skip(60).take(60).map(|t| t.round() as u32).collect::<Vec<_>>());
     }
 
     /// `SOR_TRAVEL_SHOT=out.png [SOR_TRAVEL_BACKDROP=frame.png]`: the
@@ -721,20 +782,17 @@ mod tests {
             armed(&mut m);
             m.confirm();
         }
-        let t = std::time::Instant::now();
-        let (c, x0, y0) = m.paint(w, h, ("Cross: travel", "Circle / Start: stay here")).unwrap();
-        let first = t.elapsed();
-        let t = std::time::Instant::now();
-        let _ = m.paint(w, h, ("Cross: travel", "Circle / Start: stay here")).unwrap();
-        println!("paint: first {first:?}, again {:?}", t.elapsed());
-        let px = c.bytes();
-        for y in 0..c.h {
-            for x in 0..c.w {
-                let s = ((y * c.w + x) * 4) as usize;
-                let o = (((y + y0) * w + x + x0) * 4) as usize;
-                let a = px[s + 3] as u32;
+        let t = Instant::now();
+        let parts = whole_map(&mut m, w, h);
+        println!("whole map: {:?}", t.elapsed());
+        let g = m.geom.unwrap();
+        for p in parts {
+            let [px, py, pw, _] = p.rect;
+            for (i, c) in p.bytes.chunks(4).enumerate() {
+                let (x, y) = (g.x0 + px + i as u32 % pw, g.y0 + py + i as u32 / pw);
+                let o = ((y * w + x) * 4) as usize;
                 for k in 0..3 {
-                    back[o + k] = (px[s + k] as u32 + back[o + k] as u32 * (255 - a) / 255).min(255) as u8;
+                    back[o + k] = (c[k] as u32 + back[o + k] as u32 * (255 - c[3] as u32) / 255).min(255) as u8;
                 }
             }
         }

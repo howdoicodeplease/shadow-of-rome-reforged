@@ -117,6 +117,10 @@ fn fs_pt(i: PtPreOut) -> PtPreTargets {
     } else if dot(n, pf.eye.xyz - i.world) < 0.0 {
         n = -n;
     }
+    if pd.cut.z > 0.0 {
+        // People in the level mesh: see `rt/people.rs`.
+        n = normalize(vec3<f32>(0.0, 1.0, 0.0) + n * pd.cut.w);
+    }
     let du1 = dpdx(i.uv);
     let du2 = dpdy(i.uv);
     // See-through texels of alpha-tested draws: no surface here.
@@ -173,7 +177,7 @@ fn fs_pt(i: PtPreOut) -> PtPreTargets {
         albedo = pow(max(t, vec3<f32>(0.0)), vec3<f32>(2.2));
     }
     if pf.room_lo.w > 0.5 && pd.params.z <= 0.75 {
-        albedo = min(albedo * pf.room_lo.w, vec3<f32>(0.9));
+        albedo = min(albedo * select(pf.room_lo.w, pd.cut.z, pd.cut.z > 0.0), vec3<f32>(0.9));
     }
     if pf.room_lo.w > 0.5 && pf.room_hi.w > 0.5 && pd.params.z > 0.75 {
         // This level's stored light is paint too: its hue stays.
