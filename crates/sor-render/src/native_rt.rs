@@ -694,6 +694,7 @@ impl Renderer {
         let rt = self.scene.rt.as_mut().expect("enabled");
         rt.set_jitter(jitter);
         rt.set_between(self.replay.alpha);
+        rt.set_area(Some(self.level_seen.changes()).filter(|n| *n > 0));
         rt.set_wetness(wet);
         rt.set_strand_hair(self.scene.hair);
         rt.set_dynamic_lights(dyn_mode);

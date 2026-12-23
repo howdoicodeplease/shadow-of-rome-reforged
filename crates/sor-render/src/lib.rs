@@ -932,6 +932,8 @@ pub struct Renderer {
     movie_clock: u64,
     /// 3D (VU1) draws since the last present.
     movie_3d: u32,
+    /// Tells area loads by the level's meshes.
+    level_seen: sor_native::warm::LevelSeen,
     /// Native scene items (characters, levels; see `native_scene`).
     scene: native_scene::NativeScene,
     /// Native 2D lists drawn (see `native_ui`), for SOR_RENDER_STATS.
@@ -1301,6 +1303,7 @@ impl Renderer {
             presents: 0,
             movie_clock: 0,
             movie_3d: 0,
+            level_seen: Default::default(),
             scene: native_scene::NativeScene::default(),
             ui_native: native_ui::Stats::default(),
             ui_table_tex: native_ui::TableTex::default(),
@@ -1865,17 +1868,18 @@ impl Renderer {
             })
             .count() as u32;
         self.movie_3d = self.movie_3d.saturating_add(native_3d);
-        // The area drawn (its level's mesh generation, as ray tracing reads
-        // it), for the load warm-up (`sor_native::warm`): real frames only.
+        // The area drawn, told by its level's meshes, for the load warm-up
+        // (`sor_native::warm`) and ray tracing: real frames only.
         if self.replay.alpha.is_none() {
-            let area = cmds.iter().find_map(|c| match c {
+            let stages = cmds.iter().filter_map(|c| match c {
                 Command::Native { frame, anchor, .. } => match self.native.get(frame).and_then(|f| f.entries.get(*anchor as usize)).map(|e| &e.item) {
-                    Some(sor_native::Item::Stage(s)) => s.draws.first().map(|d| d.mesh.generation),
+                    Some(sor_native::Item::Stage(s)) => Some(s),
                     _ => None,
                 },
                 _ => None,
             });
-            if let Some(g) = area {
+            self.level_seen.frame(stages.flat_map(|s| s.draws.iter().map(|d| d.mesh)));
+            if let Some(g) = self.level_seen.name() {
                 sor_native::warm::note_area(g);
             }
         }

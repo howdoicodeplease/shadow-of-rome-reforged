@@ -3,8 +3,8 @@
 //! done under a held picture instead of as stutters in the first second
 //! of play.
 //!
-//! The render thread notes the area it draws (`note_area`: the mesh
-//! generation of the frame's level, which every area load changes) and
+//! The render thread notes the area it draws (`note_area`, told apart by
+//! `LevelSeen`: an area load changes the level's meshes) and
 //! what first-use work is still waiting (`set_pending`). The main loop
 //! (`reforged` `load_warm`) holds the game and has the newest frame drawn
 //! again out of sight until nothing waits (texture-pack reading too:
@@ -16,6 +16,8 @@
 //!
 //! Nothing here is read by the game: holding it only moves its ticks later.
 
+use crate::items::MeshKey;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 static WARMING: AtomicBool = AtomicBool::new(false);
@@ -47,8 +49,70 @@ pub fn warming() -> bool {
     WARMING.load(Ordering::Acquire)
 }
 
+/// Tells an area load from the camera turning, by the level meshes drawn.
+///
+/// A mesh's generation is a hash of that mesh alone, so "the first level
+/// mesh drawn has another generation" is not a new area: it is also what
+/// happens whenever turning the camera brings another part of the level to
+/// the front of the list. Taken for an area load, it dropped the path
+/// tracer's history (the picture went dark and brightened again over about
+/// ten frames) and held the game for a load warm-up, over and over while
+/// the camera turned.
+///
+/// A new area is a frame that keeps almost nothing of the frame before it
+/// and shows almost nothing seen since the last area load.
+#[derive(Default)]
+pub struct LevelSeen {
+    known: HashSet<MeshKey>,
+    last: HashSet<MeshKey>,
+    changes: u64,
+    first: u32,
+}
+
+impl LevelSeen {
+    /// The level meshes of one real frame, in draw order. Frames without a
+    /// level (menus, movies) change nothing.
+    pub fn frame(&mut self, keys: impl IntoIterator<Item = MeshKey>) {
+        let mut first = None;
+        let now: HashSet<MeshKey> = keys.into_iter().inspect(|k| { first.get_or_insert(k.generation); }).collect();
+        let Some(first) = first else { return };
+        let few = |n: usize, of: usize| n * 4 < of;
+        let kept = self.last.iter().filter(|k| now.contains(k)).count();
+        let seen = now.iter().filter(|k| self.known.contains(k)).count();
+        let new_area = if first_mesh_way() {
+            self.changes == 0 || first != self.first
+        } else {
+            self.last.is_empty() || (few(kept, self.last.len()) && few(seen, now.len()))
+        };
+        if new_area {
+            self.known.clear();
+            self.changes += 1;
+            self.first = first;
+        }
+        self.known.extend(&now);
+        self.last = now;
+    }
+
+    /// Area loads seen so far (0: no level drawn yet).
+    pub fn changes(&self) -> u64 {
+        self.changes
+    }
+
+    /// A name for the area in logs: the generation of the first mesh drawn
+    /// in it.
+    pub fn name(&self) -> Option<u32> {
+        (self.changes > 0).then_some(self.first)
+    }
+}
+
+/// `SOR_AREA_FIRST_MESH=1`: the old way (another first mesh = new area).
+fn first_mesh_way() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOR_AREA_FIRST_MESH").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// Render thread: the real (not replayed) frame being drawn shows the
-/// level of mesh generation `gen`. A new one counts as an area change.
+/// level named `gen` ([`LevelSeen::name`]). A new one counts as an area change.
 pub fn note_area(gen: u32) {
     let v = u64::from(gen) + 1;
     let old = AREA.swap(v, Ordering::AcqRel);
@@ -92,6 +156,43 @@ pub fn pending() -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn keys(ids: std::ops::Range<u32>) -> Vec<MeshKey> {
+        ids.map(|i| MeshKey { addr: i * 0x100, generation: i.wrapping_mul(0x9e37_79b9) }).collect()
+    }
+
+    #[test]
+    fn turning_the_camera_is_not_a_new_area() {
+        let mut s = LevelSeen::default();
+        s.frame([]);
+        assert_eq!((s.changes(), s.name()), (0, None));
+        // A window of 20 parts slides over a level of 100, there and back:
+        // another first mesh every frame.
+        for i in (0..80).chain((0..80).rev()) {
+            s.frame(keys(i..i + 20));
+        }
+        assert_eq!(s.changes(), 1);
+        // A cut back to a part seen before; a frame without a level.
+        s.frame(keys(70..90));
+        s.frame([]);
+        s.frame(keys(0..20));
+        assert_eq!(s.changes(), 1);
+    }
+
+    #[test]
+    fn another_level_is_a_new_area_once() {
+        let mut s = LevelSeen::default();
+        s.frame(keys(0..60));
+        // The new level comes in bit by bit and shares two parts.
+        s.frame(keys(1000..1005));
+        for n in [30, 60, 90] {
+            s.frame(keys(1000..1000 + n).into_iter().chain(keys(0..2)));
+        }
+        assert_eq!(s.changes(), 2);
+        // And back.
+        s.frame(keys(0..60));
+        assert_eq!(s.changes(), 3);
+    }
 
     #[test]
     fn area_changes_count_new_generations_only() {

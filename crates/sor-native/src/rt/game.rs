@@ -805,8 +805,11 @@ pub struct GameRt {
     /// the raster scene's, which the prepass and path tracer follow so the
     /// traced picture lines up with the jittered one ([`Self::set_jitter`]).
     jitter: [f32; 2],
-    /// Mesh generation the static scene was built for (area loads bump it).
-    generation: Option<u32>,
+    /// The area the static scene was built for ([`Self::set_area`], else
+    /// the first mesh's generation).
+    generation: Option<u64>,
+    /// See [`Self::set_area`].
+    area: Option<u64>,
     reset_history: bool,
     /// The preset changed: the view takes the new settings at the next
     /// render.
@@ -1613,6 +1616,7 @@ impl GameRt {
             prev_pixel_from_world: None,
             jitter: [0.0; 2],
             generation: None,
+            area: None,
             reset_history: true,
             settings_changed: false,
             trash: Trash::default(),
@@ -1817,6 +1821,14 @@ impl GameRt {
     /// frame before), or a game frame (None).
     pub fn set_between(&mut self, alpha: Option<f32>) {
         self.between = alpha;
+    }
+
+    /// The area this frame shows, as a count of area loads
+    /// (`warm::LevelSeen::changes`): another one starts the static scene and
+    /// the picture's history again. None: the first mesh's generation
+    /// tells, as before (tools that never set it).
+    pub fn set_area(&mut self, area: Option<u64>) {
+        self.area = area;
     }
 
     pub fn set_jitter(&mut self, jitter: [f32; 2]) {
@@ -2589,15 +2601,15 @@ impl GameRt {
             eprintln!("rt lights: world {from_world} model {:?} ambient [{:.2} {:.2} {:.2}] {}", lit.map(|d| d.part), ambient[0], ambient[1], ambient[2], l.join(" | "));
         }
 
-        // Area loads give meshes a new generation: the static scene starts
-        // again.
-        let gen = items.iter().find_map(|c| match c {
-            Collected::Stage(s) => s.draws.first().map(|d| d.mesh.generation),
-            Collected::Models(s) => s.draws.first().map(|d| d.mesh.generation),
+        // An area load: the static scene starts again.
+        let gen = self.area.or_else(|| items.iter().find_map(|c| match c {
+            Collected::Stage(s) => s.draws.first().map(|d| u64::from(d.mesh.generation)),
+            Collected::Models(s) => s.draws.first().map(|d| u64::from(d.mesh.generation)),
             Collected::Water(_) => None,
-        });
+        }));
         if gen.is_some() && gen != self.generation {
             if self.generation.is_some() {
+                eprintln!("ray tracing: another area, the scene and its history start again");
                 self.scene.clear();
                 for (_, m) in self.omm.drain() {
                     if let Some(m) = m {
